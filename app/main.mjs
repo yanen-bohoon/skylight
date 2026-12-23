@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
 import { homedir } from 'node:os';
@@ -11,7 +11,7 @@ import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
 import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
-import { createHostLiveness, defaultIsProcessAlive, protectedWorkOf } from '../host/host-liveness.js';
+import { createHostLiveness, defaultIsProcessAlive, IDLE_KEEP_ALIVE_MS, protectedWorkOf } from '../host/host-liveness.js';
 import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
@@ -551,8 +551,8 @@ export async function createMainHost({
   readLock,
   isProcessAlive,
   hello,
-  idleGraceMs = 1500,
-  idleExitDelayMs = 900,
+  /** 空闲保活（毫秒）：无客户端且无活跃任务时 Host 等待多久自行退出；默认 45s（30–60s 区间）。 */
+  idleKeepAliveMs = IDLE_KEEP_ALIVE_MS,
   warn = (message) => console.warn(message),
 } = {}) {
   if (shellMode !== 'never' && shellMode !== 'auto') {
@@ -595,7 +595,7 @@ export async function createMainHost({
       stats: () => host.dispatcher?.operationStats?.({ excludeActions: controlOperations }) ?? { active: 0 },
     },
   });
-  const liveness = createHostLiveness({ isProcessAlive: aliveProbe, now, idleGraceMs });
+  const liveness = createHostLiveness({ isProcessAlive: aliveProbe, now, idleKeepAliveMs });
   const host = {
     state: 'starting',
     pid: process.pid,
@@ -607,6 +607,7 @@ export async function createMainHost({
     // 只 new：锁 → 注册表（会话）→ 注册表（令牌）→ 事件 → 动作面 → HTTP 服务器。
     // 服务留空占位（U9/U13 接），动作面先把 39 个名字与信封立起来。
     lock: null,
+    announcementFile: null,
     registry: new SessionRegistry(),
     clients,
     liveness,
@@ -720,6 +721,7 @@ export async function createMainHost({
   }
 
   const announcement = createAnnouncement({ directory: resolvedDirectory, token, lock: paths.lockFile, now });
+  host.announcementFile = announcement.file;
 
   // ③ 真实服务（§2.1 L5）：缺省装配 `app/services.mjs`（生产就是它），测试可换替身或显式
   //    `services: null`（U5 的启动顺序用例只看迁移/锁与占位）。这里**不造 null 占位**：
@@ -885,74 +887,66 @@ export async function createMainHost({
   host.dispose = () => closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
 
   /**
-   * 自带 Host 自行判空闲退出：最后客户端离开且无需要续跑的任务时，
-   * 经过短暂去抖（避免窗口重开时把刚要退的 Host 杀掉）后自然停机。
-   * 关窗本身不触发任何停机：只发本窗口的 /events 断开事件。
+   * 自带 Host 空闲保活退出：无客户端（shell /events 或存活 MCP/CLI）且无受保护任务
+   * （烧录/调试/在飞操作）时，由 liveness 按 `idleKeepAliveMs` 计时（默认 45s，30–60s 区间）；
+   * 到期后走原子复核 + 关闸门（`requestShutdown` → `beginStop`），受理后新连接按既有
+   * 409 host/shutting-down 语义。保活期间窗口重开/新客户端连接只会清零计时并复用原 Host，
+   * 不会收到 shutting-down。关窗本身不发任何停机。
+   *
+   * 定时器只保留 `idlePoll`（500ms：刷新占用签名 + 判定空闲），旧的 `idleExitDelayMs`
+   * 二段延时定时器已删除，不留双轨。
    */
-  let idleTimer = null;
   let idleExitHook = null;
+  let idleShutdownInFlight = false;
   const evaluateIdle = () => {
-    if (host.state !== 'running' || host.shutdown.stopping) return;
-    const projected = liveness.snapshot({
+    if (host.state !== 'running' || host.shutdown.stopping || idleShutdownInFlight) return;
+    const current = liveness.snapshot({
       shellAttached: hostShellStatus().attached === true,
       protectedWork: protectedWork(),
     });
-    if (!projected.canIdleExit) {
-      if (idleTimer !== null) {
-        clearTimeout(idleTimer);
-        idleTimer = null;
-      }
+    if (!current.canIdleExit) return;
+    idleShutdownInFlight = true;
+    const release = () => { idleShutdownInFlight = false; };
+    let accepted;
+    try {
+      // requestShutdown 在第一个 await 之前同步调用 liveness.beginStop：复核与关闸门同一拍。
+      accepted = host.requestShutdown(ROOT_SHELL_IDENTITY, { reason: 'idle' });
+    } catch (error) {
+      liveness.cancelStop();
+      release();
+      warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
       return;
     }
-    if (idleTimer !== null) return;
-    idleTimer = setTimeout(async () => {
-      idleTimer = null;
-      if (host.state !== 'running' || host.shutdown.stopping) return;
-      const current = liveness.snapshot({
-        shellAttached: hostShellStatus().attached === true,
-        protectedWork: protectedWork(),
-      });
-      if (!current.canIdleExit) return;
-      // 内部空闲退出同样走原子复核 + 关上闸门（AUD-0458）：受理后重开窗口/新客户端
-      // 只能收到 409 host/shutting-down，不能在 drain 期间抢入刚停下的 Host。
-      let accepted;
-      try {
-        accepted = await host.requestShutdown(ROOT_SHELL_IDENTITY, { reason: 'idle' });
-      } catch (error) {
+    Promise.resolve(accepted).then((result) => {
+      if (result?.ok !== true) {
         liveness.cancelStop();
-        warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+        release();
         return;
       }
-      if (accepted.ok !== true) {
-        liveness.cancelStop();
+      if (result.value?.alreadyStopping === true) {
+        release();
         return;
       }
-      if (accepted.value?.alreadyStopping === true) return;
       host.shutdown.run({ reason: 'idle' }).then(
-        async (result) => {
+        async (outcome) => {
           await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
-          if (idleExitHook !== null) idleExitHook(result);
-          host.onShutdownDone?.(result);
+          if (idleExitHook !== null) idleExitHook(outcome);
+          host.onShutdownDone?.(outcome);
         },
         (error) => {
           liveness.cancelStop();
+          release();
           warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
         },
       );
-    }, idleExitDelayMs);
-    idleTimer.unref?.();
+    }, (error) => {
+      liveness.cancelStop();
+      release();
+      warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+    });
   };
   /** 进程入口注入的退出调度（测试可传 stub，默认 process.exitCode）。 */
   host.onIdleExit = (callback) => { idleExitHook = callback; };
-  const originalShutdownRequest = host.shutdown.request;
-  host.shutdown.request = (...args) => {
-    const result = originalShutdownRequest(...args);
-    if (result?.ok === true && idleTimer !== null) {
-      clearTimeout(idleTimer);
-      idleTimer = null;
-    }
-    return result;
-  };
   liveness.onOccupancyChange?.(() => {
     if (host.state !== 'running') return;
     host.events.publish('host.state', { host: { state: host.state, pid: process.pid, startedAt: host.startedAt } });
@@ -975,13 +969,11 @@ export async function createMainHost({
   idlePoll.unref?.();
   const disposeOriginal = host.dispose;
   host.dispose = () => {
-    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
     clearInterval(idlePoll);
     return disposeOriginal();
   };
   const runShutdownOriginal = host.runShutdown;
   host.runShutdown = async (...args) => {
-    if (idleTimer !== null) { clearTimeout(idleTimer); idleTimer = null; }
     clearInterval(idlePoll);
     return runShutdownOriginal(...args);
   };
@@ -1011,6 +1003,67 @@ async function closeShared(host, announcement, logsDir, lockFile, warn, { remove
   await clearOwnLeases(logsDir);
   if (removeLock) await rm(lockFile, { force: true });
   host.state = 'stopped';
+}
+
+/** 同步清理本进程持有的锁与发现文件（进程退出兜底；只删 pid 属于自己的锁）。 */
+export function cleanupOwnHostFilesSync({ lockFile, announcementFile, pid = process.pid } = {}) {
+  let removedLock = false;
+  let removedAnnouncement = false;
+  if (typeof lockFile === 'string' && lockFile !== '') {
+    try {
+      const parsed = JSON.parse(readFileSync(lockFile, 'utf8'));
+      if (parsed?.pid === pid) {
+        rmSync(lockFile, { force: true });
+        removedLock = true;
+      }
+    } catch {
+      // 锁不存在/损坏/不是自己的：不动别人的线索。
+    }
+  }
+  if (typeof announcementFile === 'string' && announcementFile !== '') {
+    try {
+      rmSync(announcementFile, { force: true });
+      removedAnnouncement = true;
+    } catch {
+      // 发现文件已被清理：忽略。
+    }
+  }
+  return { removedLock, removedAnnouncement };
+}
+
+/**
+ * 进程退出/系统关机信号兜底：收到信号先走正常 dispose（关 HTTP/管道、清发现文件与锁、
+ * 收尾服务），再退出。Windows 关机通常直接终止进程（不保证投递 JS 信号），此时由入口注册的
+ * `process.once('exit')` 同步兜底删本进程的锁与发现文件。
+ */
+export function installProcessSignalCleanup(host, { proc = process, exit = (code) => proc.exit?.(code) } = {}) {
+  let handling = false;
+  const handler = () => {
+    if (handling) return;
+    handling = true;
+    Promise.resolve()
+      .then(() => host?.dispose?.())
+      .catch(() => {})
+      .finally(() => {
+        cleanupOwnHostFilesSync({
+          lockFile: host?.paths?.lockFile,
+          announcementFile: host?.announcementFile,
+          pid: process.pid,
+        });
+        try { exit(0); } catch { /* 测试桩 */ }
+      });
+  };
+  const signals = process.platform === 'win32'
+    ? ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']
+    : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of signals) {
+    try { proc.on?.(signal, handler); } catch { /* 平台不支持该信号 */ }
+  }
+  return () => {
+    for (const signal of signals) {
+      try { proc.off?.(signal, handler); } catch { /* 忽略 */ }
+    }
+  };
 }
 
 /* ───────────────────────────── 进程入口（U39） ───────────────────────────── */
@@ -1199,6 +1252,14 @@ async function main() {
   }
 
   installShutdownRunner(host);
+  installProcessSignalCleanup(host);
+  process.once('exit', () => {
+    cleanupOwnHostFilesSync({
+      lockFile: host.paths?.lockFile,
+      announcementFile: host.announcementFile,
+      pid: process.pid,
+    });
+  });
 }
 
 if (invokedDirectly()) {

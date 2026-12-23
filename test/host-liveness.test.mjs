@@ -5,12 +5,13 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { WebSocket } from 'ws';
-import { createMainHost } from '../app/main.mjs';
-import { createHostLiveness, protectedWorkOf, defaultIsProcessAlive } from '../host/host-liveness.js';
+import { cleanupOwnHostFilesSync, createMainHost, installProcessSignalCleanup } from '../app/main.mjs';
+import { createHostLiveness, defaultIsProcessAlive, IDLE_KEEP_ALIVE_MS, protectedWorkOf } from '../host/host-liveness.js';
 import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { ENDPOINTS, TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
 
@@ -36,8 +37,7 @@ async function fixture(overrides = {}) {
     storageMigration: null,
     now: () => clock,
     isProcessAlive: (pid) => alive.has(pid),
-    idleGraceMs: 0,
-    idleExitDelayMs: 20,
+    idleKeepAliveMs: 0,
     warn: () => {},
     ...overrides,
   });
@@ -68,7 +68,11 @@ async function fixture(overrides = {}) {
     await host.dispose?.();
     await rm(directory, { recursive: true, force: true });
   };
-  return { host, directory, alive, clock, rpc, register , shellEvents, waitIdleExit, cleanup };
+  return {
+    host, directory, alive, rpc, register, shellEvents, waitIdleExit, cleanup,
+    get clock() { return clock; },
+    set clock(value) { clock = value; },
+  };
 }
 
 /** 推进虚拟时钟并唤醒空闲巡检（巡检每 500ms 一次；这里直接触发事件总线）。 */
@@ -269,13 +273,18 @@ test('liveness: 进程退出后残留登记不再算占用；未知 pid 保守�
   const unit = createHostLiveness({
     now: () => clock,
     isProcessAlive: (pid) => alive.has(pid),
-    idleGraceMs: 100,
+    idleKeepAliveMs: 100,
   });
   unit.touch('mcp-dead', { record: { kind: 'mcp', pid: 11 } });
   assert.equal(unit.snapshot().exclusive, false, '存活 MCP 占用');
   alive.delete(11);
   clock += 150;
   assert.equal(unit.snapshot().exclusive, true, '进程退出后残留登记不再算占用');
+  assert.equal(unit.snapshot().idle, false, '进入无占用的第一拍才开始保活计时');
+  clock += 99;
+  assert.equal(unit.snapshot().idle, false, '保活期未满不得空闲退出');
+  clock += 1;
+  assert.equal(unit.snapshot().idle, true, '保活期满才可空闲退出');
 
   unit.touch('mcp-unknown', { record: { kind: 'mcp', pid: null } });
   assert.equal(unit.snapshot().exclusive, false, 'pid 未知保守当作仍占用');
@@ -490,7 +499,7 @@ test('liveness: refresh 在客户端进程退出时通知变化，无变化不�
   const unit = createHostLiveness({
     now: () => clock,
     isProcessAlive: (pid) => alive.has(pid),
-    idleGraceMs: 0,
+    idleKeepAliveMs: 0,
   });
   unit.onOccupancyChange(() => snapshots.push(unit.snapshot()));
   unit.touch('mcp-1', { record: { kind: 'mcp', pid: 22 } });
@@ -502,4 +511,140 @@ test('liveness: refresh 在客户端进程退出时通知变化，无变化不�
   assert.equal(snapshots.length, 2);
   assert.equal(snapshots[1].exclusive, true);
   assert.equal(unit.refresh(), false, '签名无变化时不重复通知');
+});
+
+
+test('保活: 默认 45s 在 30–60s 区间；无客户端且无任务满保活才退出，期间重开窗口复用并取消退出', async () => {
+  assert.ok(IDLE_KEEP_ALIVE_MS >= 30_000 && IDLE_KEEP_ALIVE_MS <= 60_000, '保活时长必须在 30–60s');
+  assert.equal(IDLE_KEEP_ALIVE_MS, 45_000);
+  const env = await fixture({ idleKeepAliveMs: IDLE_KEEP_ALIVE_MS });
+  try {
+    // 启动后无客户端：先观察占用起点，未满 45s 不退出。
+    advance(env, 0);
+    await sleep(30);
+    advance(env, 30_000);
+    await sleep(40);
+    assert.equal(env.host.state, 'running', '保活 30s 内不得退出');
+    assert.equal(await env.waitIdleExit(120), null);
+
+    // 保活期内打开窗口：复用同一 Host，不关闸门，也不会收到 shutting-down。
+    const first = await env.shellEvents();
+    const firstStatus = await env.rpc('host.status', {});
+    assert.equal(firstStatus.status, 200);
+    assert.equal(env.host.liveness.gateClosed, false, '保活期重开不得关闸门');
+    const pid = firstStatus.body.value.host.pid;
+    advance(env, 60_000);
+    await sleep(40);
+    assert.equal(env.host.state, 'running', '窗口连着时即使超过保活期也不退出');
+    first.close();
+    await waitFor(() => env.host.http.bindings.hostStatus().shell.attached === false, 'first shell detached');
+    advance(env, 0);
+
+    // 关窗后重新计时：44s 仍不退出。
+    advance(env, 44_000);
+    await sleep(40);
+    assert.equal(env.host.state, 'running', '关窗后未满 45s 不得退出');
+
+    // 保活期内再次打开窗口：复用原 Host，计时清零。
+    const second = await env.shellEvents();
+    const secondStatus = await env.rpc('host.status', {});
+    assert.equal(secondStatus.body.value.host.pid, pid, '保活期内重开复用同一 Host');
+    assert.equal(env.host.liveness.gateClosed, false);
+    second.close();
+    await waitFor(() => env.host.http.bindings.hostStatus().shell.attached === false, 'second shell detached');
+    advance(env, 0);
+    advance(env, 44_000);
+    await sleep(40);
+    assert.equal(env.host.state, 'running', '重开后保活期重新计满 45s');
+
+    // 满 45s 才自行退出并清理锁/发现文件。
+    advance(env, 1_000);
+    const result = await env.waitIdleExit();
+    assert.ok(result !== null, '无客户端且无任务满 45s 后应退出');
+    assert.equal(env.host.state, 'stopped');
+    assert.equal(existsSync(env.host.paths.lockFile), false, '退出后锁已清理');
+    assert.equal(existsSync(env.host.announcementFile), false, '退出后发现文件已清理');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('无主会话（含串口）不延长保活：到期退出并释放会话/端口/锁', async () => {
+  let closed = 0;
+  const env = await fixture({
+    services: () => ({
+      sessions: {
+        listSessions: () => [{ id: 's-open', state: 'open', presence: 'online', sessionType: 'serial' }],
+        getSession: () => null,
+        subscribe: () => () => {},
+        dispose: async () => {},
+      },
+    }),
+  });
+  try {
+    env.host.registry.add({
+      id: 's-open',
+      kind: 'serial',
+      session: { close: async () => { closed += 1; }, getInfo: () => ({ id: 's-open', openedAt: 1 }) },
+      meta: { projectKey: null, openedAt: 1 },
+    });
+    const ws = await env.shellEvents();
+    const status = await env.rpc('host.status', {});
+    assert.equal(status.body.value.host.occupancy.exclusive, true, '未挂起的人开会话不算受保护任务');
+    assert.deepEqual(status.body.value.host.occupancy.tasks, []);
+    ws.close();
+    const result = await env.waitIdleExit();
+    assert.ok(result !== null, '无主会话不得延长保活');
+    assert.equal(closed, 1, '空闲退出时关闭无主会话以释放端口');
+    assert.equal(env.host.state, 'stopped');
+    assert.equal(existsSync(env.host.paths.lockFile), false, '锁已清理');
+    assert.equal(existsSync(env.host.announcementFile), false, '发现文件已清理');
+  } finally {
+    await env.cleanup();
+  }
+});
+
+test('进程信号/退出兜底：dispose 后退出，只删本进程的锁与发现文件', async () => {
+  const dir = await mkdtemp(join(tmpdir(), `rune-signal-${process.pid}-`));
+  try {
+    const lock = join(dir, 'host.lock.json');
+    const foreign = join(dir, 'foreign.lock.json');
+    const discovery = join(dir, 'host-1-abc.json');
+    await writeFile(lock, JSON.stringify({ v: 1, pid: process.pid }));
+    await writeFile(foreign, JSON.stringify({ v: 1, pid: process.pid + 1 }));
+    await writeFile(discovery, '{}');
+    assert.deepEqual(
+      cleanupOwnHostFilesSync({ lockFile: lock, announcementFile: discovery }),
+      { removedLock: true, removedAnnouncement: true },
+    );
+    assert.equal(existsSync(lock), false);
+    assert.equal(existsSync(discovery), false);
+    assert.deepEqual(
+      cleanupOwnHostFilesSync({ lockFile: foreign }),
+      { removedLock: false, removedAnnouncement: false },
+      '别人的锁不得删除',
+    );
+    assert.equal(existsSync(foreign), true);
+
+    const listeners = new Map();
+    const proc = {
+      on(signal, fn) { listeners.set(signal, fn); },
+      off(signal) { listeners.delete(signal); },
+    };
+    let disposed = 0;
+    let exitCode = null;
+    const off = installProcessSignalCleanup(
+      { dispose: async () => { disposed += 1; }, paths: { lockFile: lock }, announcementFile: discovery },
+      { proc, exit: (code) => { exitCode = code; } },
+    );
+    assert.ok(listeners.has('SIGTERM'));
+    listeners.get('SIGTERM')();
+    await sleep(20);
+    assert.equal(disposed, 1, '收到信号先走正常 dispose');
+    assert.equal(exitCode, 0, 'dispose 后退出');
+    off();
+    assert.equal(listeners.size, 0, '解绑信号监听');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

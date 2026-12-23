@@ -1,14 +1,21 @@
 /**
- * 自带 Host 的占用与空闲判定（嵌入式专家方案）。
+ * 自带 Host 的占用与空闲保活判定（嵌入式专家方案）。
  *
  * 判据只来自运行期事实，不看启动参数、`openedBy` 或登记时的自报 `kind`：
  * - 本应用窗口：`/events?client=shell` 的活跃连接；
  * - 其他客户端：已登记且**进程仍存活**的 MCP/CLI 令牌，以及进行中的有界操作；
  * - 需要续跑的任务：串口烧录、调试工具在飞工作、未收尾的操作。
  *
+ * 空闲保活（30–60 秒，取 45s）：**无客户端且无活跃任务**（`exclusive` 且无 shell 连接）
+ * 时，从进入无占用那一刻起计时；期间窗口/新客户端重新连接会把计时清零并复用原 Host，
+ * 不会收到 shutting-down。未关闭的人开会话不算受保护任务，不延长保活。
+ *
  * 显式停止时 `beginStop()` 在**同一拍**里复核占用并关闭新连接闸门；
  * 任何条件变化都返回 `host/occupancy-changed`，由调用方拒绝并留在原窗口。
  */
+
+/** 空闲保活时长：无客户端且无活跃任务时，Host 等待多久再自行退出。 */
+export const IDLE_KEEP_ALIVE_MS = 45_000;
 
 
 /** 进程探活：ESRCH = 已退出，EPERM = 还活着但无权发信号，其它错误保守当作活着。 */
@@ -26,20 +33,21 @@ export function defaultIsProcessAlive(pid) {
  * @param {{
  *   isProcessAlive?: (pid: number | null) => boolean,
  *   now?: () => number,
- *   idleGraceMs?: number,
+ *   idleKeepAliveMs?: number,
  * }} [options]
  */
 export function createHostLiveness({
   isProcessAlive = defaultIsProcessAlive,
   now = Date.now,
-  idleGraceMs = 1500,
+  idleKeepAliveMs = IDLE_KEEP_ALIVE_MS,
 } = {}) {
   /** token → { clientId, record, lastSeen } */
   const sessions = new Map();
   /** operationId → { token, clientId, startedAt, kind } */
   const operations = new Map();
   let gateClosed = false;
-  let lastOccupiedAt = now();
+  /** 无占用起始时刻（毫秒）；有 shell 客户端、其他客户端或受保护任务时为 null。 */
+  let unoccupiedSince = now();
   let changeListener = null;
 
   const alive = (pid) => (Number.isInteger(pid) && pid > 0 ? isProcessAlive(pid) === true : true);
@@ -76,7 +84,7 @@ export function createHostLiveness({
     };
     const isNew = previous === undefined;
     sessions.set(token, entry);
-    lastOccupiedAt = entry.lastSeen;
+    unoccupiedSince = null;
     if (isNew) notifyChange();
     return entry;
   }
@@ -106,7 +114,7 @@ export function createHostLiveness({
   function operationBegin(operationId, { token = null, clientId = null, kind = 'rpc' } = {}) {
     if (typeof operationId !== 'string' || operationId === '') return;
     operations.set(operationId, { token, clientId, kind, startedAt: now() });
-    lastOccupiedAt = now();
+    unoccupiedSince = null;
     notifyChange();
   }
 
@@ -115,7 +123,8 @@ export function createHostLiveness({
   }
 
   /**
-   * 当前占用快照。纯读、无副作用；`protectedWork` 由组合根提供
+   * 当前占用快照；同时按本次观察刷新空闲保活计时起点（纯投影之外的唯一簿记）：
+   * 有占用就清零，进入无占用的第一拍记下 `unoccupiedSince`。`protectedWork` 由组合根提供
    * （`{ flash: boolean, debug: boolean, operations: number, details: string[] }`）。
    */
   function snapshot({ shellAttached = false, protectedWork = null } = {}) {
@@ -155,7 +164,13 @@ export function createHostLiveness({
     if (gateClosed) reasons.push('主机正在停止');
 
     const exclusive = clients.length === 0 && tasks.length === 0;
-    const idle = !shellAttached && exclusive && now() - lastOccupiedAt >= idleGraceMs;
+    const occupied = shellAttached || !exclusive;
+    if (occupied) {
+      unoccupiedSince = null;
+    } else if (unoccupiedSince === null) {
+      unoccupiedSince = now();
+    }
+    const idle = !occupied && unoccupiedSince !== null && now() - unoccupiedSince >= idleKeepAliveMs;
     return Object.freeze({
       shellAttached,
       clients,
@@ -199,7 +214,7 @@ export function createHostLiveness({
 
   function cancelStop() {
     gateClosed = false;
-    lastOccupiedAt = now();
+    unoccupiedSince = now();
     notifyChange();
   }
 
@@ -220,7 +235,8 @@ export function createHostLiveness({
     onOccupancyChange,
     admitsNewConnection,
     get gateClosed() { return gateClosed; },
-    get lastOccupiedAt() { return lastOccupiedAt; },
+    get idleSince() { return unoccupiedSince; },
+    get idleKeepAliveMs() { return idleKeepAliveMs; },
   });
 }
 
