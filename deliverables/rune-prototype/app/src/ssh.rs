@@ -116,6 +116,10 @@ pub fn failure(code: &str) -> String {
     format!("{label} · {code}")
 }
 fn enqueue(s: &mut State, id: String, op: Op) -> bool {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.into());
+        return false;
+    }
     if s.host_cmd
         .as_ref()
         .is_some_and(|tx| tx.try_send(HostCommand::Ssh(id, op)).is_ok())

@@ -2,7 +2,7 @@
 //! 会话控制命令（activate/rename/close/retry）、Host 事件投影与按区域标记脏状态。
 use rune::{TextEdit, Waker};
 use std::sync::Arc;
-use std::sync::mpsc::sync_channel;
+use std::sync::mpsc::{channel, sync_channel};
 use std::thread;
 
 use crate::event_hub::{EventHub, EventSink};
@@ -30,20 +30,47 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
         host_source::spawn(discovery, tx, cmd_rx);
         return;
     }
-    // 生产入口：先解析/拉起/附着 Host（可能耗时），不能阻塞 UI 线程，因此整体放到后台线程。
+    // 生产入口：首帧不等待 Host。数据面先起并静默等待共享发现；生命周期线程在后台
+    // 解析/附着/拉起 Host，失败后停在重试通道上，由「重试」按钮重新执行发现/启动。
+    let shared: host_source::SharedDiscovery = Arc::new(std::sync::Mutex::new(None));
+    let (retry_tx, retry_rx) = channel::<()>();
+    s.host_retry = Some(retry_tx);
+    host_source::spawn_shared(Arc::clone(&shared), tx.clone(), cmd_rx);
     let control = Arc::new(HostControl::new());
     s.host_control = Some(Arc::clone(&control));
-    thread::spawn(move || match host_lifecycle::ensure_host() {
-        Ok(session) => {
-            let discovery = session.discovery.clone();
-            // 窗口可能在启动期间关闭：install 返回 false 时它会关掉刚拉起的 Host，
-            // 这里不能再起数据面线程（否则会连一个正在退出的 Host）。
-            if control.install(session) {
-                host_source::spawn_resolved(discovery.url, discovery.token, discovery.pid, tx, cmd_rx);
+    thread::spawn(move || loop {
+        if let Ok(mut guard) = shared.lock() {
+            *guard = None;
+        }
+        match host_lifecycle::ensure_host() {
+            Ok(session) => {
+                let discovery = session.discovery.clone();
+                // 窗口可能在启动期间关闭：install 返回 false 时只丢弃句柄，不杀子进程，
+                // 这里也不能再写共享发现（否则数据面会连一个正在退出的 Host）。
+                if !control.install(session) {
+                    break;
+                }
+                if let Ok(mut guard) = shared.lock() {
+                    *guard = Some(host_source::Discovery {
+                        url: discovery.url,
+                        token: discovery.token,
+                        pid: discovery.pid,
+                    });
+                }
+                // 本次尝试期间用户点过重试：成功后吸收掉，不再重复拉起/断开。
+                while retry_rx.try_recv().is_ok() {}
+            }
+            Err(error) => {
+                tx.publish(HostEvent::Error(error));
+                // 尝试期间点过重试：立即再试一次；否则等待下一次重试。
+                if retry_rx.try_recv().is_ok() {
+                    continue;
+                }
             }
         }
-        Err(error) => {
-            tx.publish(HostEvent::Error(error));
+        // 等待「重试」；关窗时 host_retry 被丢弃，recv 返回 Err，线程退出。
+        if retry_rx.recv().is_err() {
+            break;
         }
     });
 }
@@ -51,8 +78,10 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
 /// 关窗（×/Alt+F4/系统关窗/析构）：只断开本窗口的 Host 订阅与连接；
 /// 不发 `host.shutdown`、不杀子进程。Host 由自己判空闲退出（最后客户端离开且无续跑任务）。
 pub(crate) fn on_close(s: &mut State) {
+    crate::layout::persist(s);
     s.host_cmd = None;
     s.host_hub = None;
+    s.host_retry = None;
     if let Some(control) = s.host_control.take() {
         control.disconnect();
     }
@@ -61,8 +90,38 @@ pub(crate) fn on_close(s: &mut State) {
 // ────────────────────────────── 关窗 ──────────────────────────────
 
 /// 窗口 ×/Alt+F4/系统关窗一律直接关窗：不弹确认、不发停机。
-pub(crate) fn on_close_request(_s: &mut State, _tx: &mut rune::Tx) -> rune::CloseResponse {
+pub(crate) fn on_close_request(s: &mut State, _tx: &mut rune::Tx) -> rune::CloseResponse {
+    crate::layout::persist(s);
     rune::CloseResponse::Close
+}
+
+/// 重试入口（>10s 或失败时可见）：重新执行 Host 发现/启动（后台线程），保留现有内容与布局。
+pub(crate) fn retry_host(s: &mut State) {
+    if !s.host_mode {
+        return;
+    }
+    s.startup_retry_count = s.startup_retry_count.saturating_add(1);
+    let attempt = s.startup_retry_count;
+    s.host_error = None;
+    s.host_stopped = false;
+    s.host_running = false;
+    s.host_sessions_loaded = false;
+    s.host_projects_requested = false;
+    s.host_action_error = None;
+    crate::startup::reset_cycle_metrics(s);
+    crate::startup::push_diag(s, format!("retry attempt={attempt}"));
+    crate::startup::emit(
+        "retry",
+        &[
+            ("attempt", attempt.to_string()),
+            ("phase", crate::startup::phase_name(crate::startup::phase(s)).to_string()),
+        ],
+    );
+    if let Some(tx) = &s.host_retry {
+        let _ = tx.send(());
+    }
+    // 隔离只读路径没有生命周期线程：数据面每秒重读发现文件，这里只清状态等它自动重连。
+    s.mark_dirty(region::ALL);
 }
 
 pub(crate) fn host_subscribed_to(s: &State, id: &str) -> bool {
@@ -148,9 +207,11 @@ pub(crate) fn clear_host_log(s: &mut State) {
 }
 
 fn reset_buffer(s: &mut State, id: &str) {
+    // 新订阅代次：保留现有缓冲内容直到新快照（LogReset）原地替换，只重置流连接代次/状态。
     if let Some(buffer) = s.host_buffers.get_mut(id) {
-        let lines_revision = buffer.lines_revision.wrapping_add(1);
-        *buffer = SessionBuffer { lines_revision, ..SessionBuffer::default() };
+        buffer.host_connection = 0;
+        buffer.host_status = LogStatus::default();
+        buffer.pending_count = 0;
     }
     if s.host_split.as_deref() == Some(id) {
         s.clear_log_row_cache();
@@ -159,6 +220,10 @@ fn reset_buffer(s: &mut State, id: &str) {
 }
 
 fn send_command(s: &mut State, command: HostCommand) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     if let Some(tx) = &s.host_cmd {
         if tx.try_send(command).is_err() {
             s.host_action_error = Some("会话命令队列已满或 Host 未就绪".to_string());
@@ -232,6 +297,10 @@ pub(crate) fn host_retry_session(s: &mut State, id: &str) {
 }
 
 pub(crate) fn host_open_rename(s: &mut State) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     let Some(id) = s.host_selected.clone() else { return };
     let Some(session) = host_session(s, &id) else { return };
     let name = session.name.clone();
@@ -239,6 +308,10 @@ pub(crate) fn host_open_rename(s: &mut State) {
 }
 
 pub(crate) fn host_submit_rename(s: &mut State) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     let Some((id, edit)) = s.host_rename.take() else { return };
     let name = edit.text.trim().to_string();
     if name.is_empty() {
@@ -261,6 +334,10 @@ pub(crate) fn host_cancel_rename(s: &mut State) {
 
 /// 打开会话编辑模态（右键会话「编辑」）：预填会话名与串口参数。
 pub(crate) fn host_open_session_edit(s: &mut State, id: &str) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     let Some(session) = host_session(s, id).cloned() else { return };
     s.host_menu = None;
     s.project_menu = None;
@@ -272,6 +349,15 @@ pub(crate) fn host_open_session_edit(s: &mut State, id: &str) {
 
 /// 校验并提交会话编辑：只有发生变化的字段会发给 Host（先改名、再串口参数）。
 pub(crate) fn host_submit_session_edit(s: &mut State) {
+    if !crate::startup::can_operate(s) {
+        if let Some(edit) = s.session_edit.as_mut() {
+            edit.submitting = false;
+            edit.error = Some(crate::startup::RESTORING_TEXT.to_string());
+        } else {
+            s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        }
+        return;
+    }
     let mut close = false;
     let mut prepared: Option<(u64, String, Option<String>, Option<host_source::SerialConfigPatch>)> = None;
     if let Some(edit) = s.session_edit.as_mut() {
@@ -325,6 +411,10 @@ pub(crate) fn host_cancel_session_edit(s: &mut State) {
 
 /// 打开项目原地改名（右键项目组标题「编辑」）；未注册/旧项目不可编辑。
 pub(crate) fn host_open_project_rename(s: &mut State, key: &str) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     let Some(project) = s.host_projects.iter().find(|project| project.key == key) else { return };
     if project.legacy {
         return;
@@ -338,6 +428,10 @@ pub(crate) fn host_open_project_rename(s: &mut State, key: &str) {
 
 /// 项目原地改名提交（Enter/失焦）：本地先按 Host 同口径校验与查重，再发 `projects.rename`。
 pub(crate) fn host_submit_project_rename(s: &mut State) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     let Some((key, edit)) = s.project_rename_inline.take() else { return };
     let name = match crate::projects::normalize_project_name(&edit.text) {
         Ok(name) => name,
@@ -415,7 +509,71 @@ fn normalize_split(s: &mut State) {
         .iter()
         .find(|id| Some(*id) != active.as_ref() && s.host_sessions.iter().any(|session| &session.id == *id))
         .cloned();
+    if replacement.is_none() {
+        s.host_split_vertical = false;
+    }
     s.host_split = replacement;
+}
+
+/// 启动确认后的簿记：首次确认发 `sessions_confirmed` 指标/诊断；恢复后自动收起诊断面板。
+fn note_startup_confirmed(s: &mut State) {
+    if !s.host_mode || !crate::startup::confirmed(s) {
+        return;
+    }
+    if !s.startup_metrics_sessions {
+        s.startup_metrics_sessions = true;
+        let count = s.host_sessions.len();
+        let selected = s.host_selected.clone().unwrap_or_default();
+        crate::startup::push_diag(
+            s,
+            format!("sessions_confirmed count={count} selected={selected}"),
+        );
+        crate::startup::emit(
+            "sessions_confirmed",
+            &[
+                ("count", count.to_string()),
+                ("selected", selected),
+                ("tabs", s.host_tabs.len().to_string()),
+            ],
+        );
+    }
+    if s.startup_diag_open {
+        s.startup_diag_open = false;
+        s.mark_dirty(region::OVERLAY | region::TOPBAR | region::SIDEBAR | region::STATUS);
+    }
+}
+
+fn note_log_attached(s: &mut State, session_id: &str, connection: u64) {
+    if !s.host_mode || s.startup_metrics_log_attached {
+        return;
+    }
+    s.startup_metrics_log_attached = true;
+    crate::startup::push_diag(
+        s,
+        format!("log_attached session={session_id} connection={connection}"),
+    );
+    crate::startup::emit(
+        "first_log_attached",
+        &[
+            ("session", session_id.to_string()),
+            ("connection", connection.to_string()),
+        ],
+    );
+}
+
+fn note_first_log_line(s: &mut State, session_id: &str, lines: usize) {
+    if !s.host_mode || s.startup_metrics_log_line || lines == 0 {
+        return;
+    }
+    s.startup_metrics_log_line = true;
+    crate::startup::push_diag(s, format!("first_log_line session={session_id} lines={lines}"));
+    crate::startup::emit(
+        "first_log_line_applied",
+        &[
+            ("session", session_id.to_string()),
+            ("lines", lines.to_string()),
+        ],
+    );
 }
 
 fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
@@ -493,6 +651,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
     }
     normalize_split(s);
     crate::flash::sync(s);
+    note_startup_confirmed(s);
     s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::SEND | region::OBSERVE | region::OVERLAY);
 }
 
@@ -565,6 +724,7 @@ fn apply_log_state(s: &mut State, session_id: &str, generation: u64, connection:
         s.host_stale_discarded += 1;
         return;
     }
+    note_log_attached(s, session_id, connection);
     if s.host_selected.as_deref() == Some(session_id) {
         if connection < s.host_connection {
             s.host_stale_discarded += 1;
@@ -592,6 +752,7 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
         s.host_stale_discarded += 1;
         return;
     }
+    note_log_attached(s, session_id, connection);
     if s.host_selected.as_deref() == Some(session_id) {
         if connection < s.host_connection {
             s.host_stale_discarded += 1;
@@ -611,6 +772,7 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
         s.log_revision = s.log_revision.wrapping_add(1);
         s.log_key_revision = s.log_key_revision.wrapping_add(1);
         s.clear_log_row_cache();
+        let applied = s.lines.len();
         let following = s.auto_scroll && s.pin_bottom;
         if following {
             s.pin_bottom = true;
@@ -620,6 +782,7 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
             s.last_visible = s.lines.len();
             s.thumb_top = 13.0;
         }
+        note_first_log_line(s, session_id, applied);
         s.mark_dirty(region::LOG | region::SPLIT | region::STATUS);
     } else {
         let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
@@ -636,6 +799,7 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
         s.host_stale_discarded += 1;
         return;
     }
+    note_log_attached(s, session_id, connection);
     if s.host_selected.as_deref() == Some(session_id) {
         if connection < s.host_connection {
             s.host_stale_discarded += 1;
@@ -662,6 +826,8 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
             // 键前缀在溢出丢最旧行后整体前移，需要让虚拟列表全量重核 key。
             s.log_key_revision = s.log_key_revision.wrapping_add(1);
         }
+        let applied = s.lines.len();
+        note_first_log_line(s, session_id, applied);
         s.mark_dirty(region::LOG | region::SPLIT | region::STATUS);
     } else {
         let current = s.host_buffers.get(session_id).map_or(0, |buffer| buffer.host_connection);
@@ -681,15 +847,25 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             }
             if running {
                 s.host_stopped = false;
+            } else {
+                // 未知态：运行中标志/会话确认失效，保留已有内容直到重新确认。
+                s.host_sessions_loaded = false;
             }
             s.host_running = running;
-            s.host_version = version;
+            s.host_version = version.clone();
             if running {
                 s.host_error = None;
+                if !s.startup_metrics_host_ready {
+                    s.startup_metrics_host_ready = true;
+                    crate::startup::push_diag(s, format!("host_ready version={version}"));
+                    crate::startup::emit("host_ready", &[("version", version.clone())]);
+                }
             } else {
                 // 重连后重新拉取项目注册表（就绪时 poll 只发一次并 latch）。
                 s.host_projects_requested = false;
+                crate::startup::reset_cycle_metrics(s);
             }
+            note_startup_confirmed(s);
             s.mark_dirty(region::TOPBAR | region::SIDEBAR | region::STATUS);
         }
         HostEvent::Sessions(list) => {
@@ -713,7 +889,12 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     s.ssh.note.clear();
                 }
                 if s.host_selected.as_deref() == Some(id.as_str()) {
-                    clear_host_log(s);
+                    // 日志原地更新：保留现有行直到新代次快照（LogReset）替换，只重置连接代次/流状态。
+                    s.host_connection = 0;
+                    s.host_status = LogStatus::default();
+                    s.host_dropped_lines = 0;
+                    s.pending_count = 0;
+                    s.mark_dirty(region::LOG | region::STATUS | region::SPLIT);
                 } else {
                     reset_buffer(s, &id);
                 }
@@ -723,8 +904,13 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::OVERLAY);
             }
             None => {
+                let confirmed = crate::startup::confirmed(s);
                 s.host_subscriptions.clear();
-                s.host_buffers.clear();
+                // 异常/重试期间保留可见日志与分栏缓冲，恢复后由新快照原地替换；
+                // 正常连接下端点变化仍按旧规则清空。
+                if confirmed {
+                    s.host_buffers.clear();
+                }
                 s.host_queue_drops.clear();
                 s.host_control_drops = Default::default();
                 if s.host_action_error
@@ -734,7 +920,14 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     s.host_action_error = None;
                 }
                 s.host_projects_requested = false;
-                clear_host_log(s);
+                if confirmed {
+                    clear_host_log(s);
+                } else {
+                    s.host_connection = 0;
+                    s.host_status = LogStatus::default();
+                    s.pending_count = 0;
+                    s.mark_dirty(region::LOG | region::STATUS | region::SPLIT);
+                }
                 let active_present = s
                     .host_selected
                     .as_ref()
@@ -973,17 +1166,30 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         // 本应用不再提供显式停止入口，Host 的停止进度/占用事件仅保留协议投影。
         HostEvent::HostStopping { .. } => {}
-        HostEvent::HostStopped { .. } => {
+        HostEvent::HostStopped { reason } => {
             s.host_stopped = true;
             s.host_running = false;
+            s.host_sessions_loaded = false;
             s.host_projects_requested = false;
+            crate::startup::reset_cycle_metrics(s);
+            crate::startup::push_diag(s, format!("host_stopped reason={reason}"));
             s.mark_dirty(region::OVERLAY | region::TOPBAR | region::SIDEBAR | region::STATUS);
         }
         HostEvent::Occupancy { .. } => {}
         HostEvent::Error(message) => {
-            s.host_error = Some(message);
+            s.host_error = Some(message.clone());
             s.host_running = false;
+            s.host_sessions_loaded = false;
             s.host_projects_requested = false;
+            crate::startup::reset_cycle_metrics(s);
+            crate::startup::push_diag(s, format!("error: {message}"));
+            crate::startup::emit(
+                "host_error",
+                &[
+                    ("phase", crate::startup::phase_name(crate::startup::phase(s)).to_string()),
+                    ("error", message),
+                ],
+            );
             s.mark_dirty(region::TOPBAR | region::SIDEBAR | region::STATUS | region::OVERLAY);
         }
     }

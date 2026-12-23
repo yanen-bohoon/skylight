@@ -481,17 +481,16 @@ pub fn spawn(
     spawn_with_commands(DiscoverySource::Legacy { explicit: discovery }, tx, Some(commands));
 }
 
-/// B1/B2：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件），
-/// 这里直接用固定地址连数据面；不再要求 `SKYLIGHT_HOME`/隔离标记。
-pub(crate) fn spawn_resolved(
-    url: String,
-    token: String,
-    pid: u32,
+/// B1/B2：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件）。
+/// 数据面共用一份可更新的发现（重试/重新拉起 Host 后由生命周期线程写入新地址），
+/// 等待期间静默轮询，不把「尚未就绪」当成连接错误。
+pub(crate) fn spawn_shared(
+    discovery: SharedDiscovery,
     tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
     spawn_with_commands(
-        DiscoverySource::Fixed(Discovery { url, token, pid }),
+        DiscoverySource::Shared(discovery),
         tx,
         Some(commands),
     );
@@ -1050,16 +1049,20 @@ pub(crate) fn json_escape(text: &str) -> String {
     out
 }
 
-/// discovery 来源：旧的隔离只读路径每次重读文件；生产入口用生命周期层给的一份固定结果。
+/// discovery 来源：旧的隔离只读路径每次重读文件；生产入口用生命周期线程写入的共享发现。
 enum DiscoverySource {
     Legacy { explicit: Option<String> },
-    Fixed(Discovery),
+    Shared(SharedDiscovery),
 }
 
 impl DiscoverySource {
-    fn load(&self) -> Result<Discovery, String> {
+    /// `Ok(None)` 表示生产入口的 Host 尚未就绪/正在重试：静默等待，不报连接错误。
+    fn load(&self) -> Result<Option<Discovery>, String> {
         match self {
-            DiscoverySource::Fixed(discovery) => Ok(discovery.clone()),
+            DiscoverySource::Shared(discovery) => Ok(discovery
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone())),
             DiscoverySource::Legacy { explicit } => {
                 let home = match std::env::var("SKYLIGHT_HOME") {
                     Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
@@ -1079,7 +1082,7 @@ impl DiscoverySource {
                         );
                     }
                 };
-                load_discovery(explicit.as_deref(), &home, &instance)
+                load_discovery(explicit.as_deref(), &home, &instance).map(Some)
             }
         }
     }
@@ -1102,7 +1105,24 @@ fn run(
     let mut last_endpoint: Option<(String, u16, String)> = None;
     loop {
         let discovered = match source.load() {
-            Ok(value) => value,
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                // 生产入口：生命周期线程尚未给出可用 Host（首次启动/重试中）。
+                // 清掉旧连接状态并静默等待，由生命周期线程负责报告错误与重试。
+                if !subscriptions.is_empty() || last_endpoint.is_some() {
+                    cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
+                    last_endpoint = None;
+                    if let Ok(mut guard) = shared_endpoint.lock() {
+                        *guard = None;
+                    }
+                    if let Ok(mut guard) = shared_sessions.lock() {
+                        guard.clear();
+                    }
+                }
+                last_error.clear();
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
             Err(error) => {
                 if !subscriptions.is_empty() {
                     cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
@@ -1114,7 +1134,7 @@ fn run(
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
-                            }
+                }
                 thread::sleep(Duration::from_secs(1));
                 continue;
             }
@@ -1123,15 +1143,16 @@ fn run(
             Ok(pair) => pair,
             Err(error) => {
                 send_main(&tx, HostEvent::Error(error));
-                        return;
+                return;
             }
         };
         let endpoint = (host.clone(), port, discovered.token.clone());
         if last_endpoint.as_ref() != Some(&endpoint) {
             if last_endpoint.is_some() || !subscriptions.is_empty() {
                 cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
-                    }
+            }
             last_endpoint = Some(endpoint);
+            last_error.clear();
         }
         if let Ok(mut guard) = shared_endpoint.lock() {
             *guard = Some(Endpoint {
@@ -1145,7 +1166,8 @@ fn run(
             let (exclusive, reasons) = project_host_occupancy(&value);
             send_main(&tx, HostEvent::Status { running, version });
             send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
-            }
+            last_error.clear();
+        }
         match fetch_sessions(&host, port, &discovered.token) {
             Ok(sessions) => {
                 if let Ok(mut guard) = shared_sessions.lock() {
@@ -1161,12 +1183,13 @@ fn run(
                     &discovered.token,
                     &tx,
                 );
-                    }
+                last_error.clear();
+            }
             Err(error) => {
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
-                            }
+                }
             }
         }
         // /events：首帧 sessions.reset；之后任何 session/host 事件都重新拉一次快照并核对订阅。
@@ -1217,6 +1240,7 @@ fn run(
                     let (exclusive, reasons) = project_host_occupancy(&value);
                     send_main(&tx, HostEvent::Status { running, version });
                     send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
+                    last_error.clear();
                 }
                 match fetch_sessions(&host, port, &discovered.token) {
                     Ok(sessions) => {
@@ -1791,12 +1815,15 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
 // ────────────────────────────── discovery 与隔离校验（R1） ──────────────────────────────
 
 #[derive(Clone, Debug)]
-struct Discovery {
-    url: String,
-    token: String,
+pub(crate) struct Discovery {
+    pub(crate) url: String,
+    pub(crate) token: String,
     /// Host 进程 pid（旧壳 `/events` 的 `shellPid` 报的是主机 pid，见 shell/main.mjs:195）。
-    pid: u32,
+    pub(crate) pid: u32,
 }
+
+/// 生产入口生命周期线程与数据面共享的当前发现（`None` = 尚未就绪/重试中）。
+pub(crate) type SharedDiscovery = Arc<Mutex<Option<Discovery>>>;
 
 #[derive(Clone, Debug)]
 struct IsolationMarker {

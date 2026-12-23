@@ -362,6 +362,10 @@ fn next_request_id(s: &mut State) -> u64 {
 }
 
 fn send(s: &mut State, op: B6Op) -> Option<u64> {
+    if !crate::startup::can_operate(s) {
+        s.history.error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return None;
+    }
     let request_id = next_request_id(s);
     let Some(tx) = &s.host_cmd else {
         s.history.error = Some("Host 命令通道未就绪".to_string());

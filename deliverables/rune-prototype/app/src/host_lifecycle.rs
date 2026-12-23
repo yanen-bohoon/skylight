@@ -115,6 +115,46 @@ pub(crate) fn ensure_host() -> Result<HostSession, String> {
     }
 }
 
+/// 诊断入口用：只报告管道/锁/发现目录的技术状态，不输出 token 或发现文件内容。
+pub(crate) fn diagnostics_lines() -> Vec<String> {
+    let mut lines = Vec::new();
+    match resolve_paths() {
+        Ok(paths) => {
+            lines.push(format!("管道: {}", paths.pipe));
+            lines.push(format!(
+                "锁文件: {}（{}）",
+                paths.lock_file.display(),
+                if paths.lock_file.exists() { "存在" } else { "不存在" }
+            ));
+            let discoveries = fs::read_dir(&paths.directory)
+                .map(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .filter(|entry| {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            name.starts_with("host-") && name.ends_with(".json")
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            lines.push(format!(
+                "发现目录: {}（{discoveries} 个 host-*.json）",
+                paths.directory.display()
+            ));
+            lines.push(format!(
+                "实例: {}",
+                if paths.instance.is_empty() {
+                    "(默认)"
+                } else {
+                    paths.instance.as_str()
+                }
+            ));
+        }
+        Err(error) => lines.push(format!("生命周期路径解析失败: {error}")),
+    }
+    lines
+}
+
 // ────────────────────────────── 路径与管道 ──────────────────────────────
 
 fn resolve_paths() -> Result<HostPaths, String> {

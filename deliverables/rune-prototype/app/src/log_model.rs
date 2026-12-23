@@ -249,7 +249,9 @@ impl State {
     }
 
     pub(crate) fn send_placeholder(&self) -> &'static str {
-        if crate::flash::flashing_now(self) {
+        if self.host_mode && !crate::startup::can_operate(self) {
+            crate::startup::RESTORING_TEXT
+        } else if crate::flash::flashing_now(self) {
             "烧录中，串口暂停，不能发送"
         } else if self.host_mode && crate::serial::target(self).is_none() {
             "当前会话不可发送"

@@ -28,6 +28,11 @@ use crate::vt::{VtColor, VtSnapshot};
 pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // R3 61：跟随系统 = 读系统偏好（`cx.system_dark()` 是 `prefers-color-scheme` 的 Rune 等价）。
     crate::theme::set_system_dark(cx.system_dark());
+    // 布局持久化：记录当前窗口尺寸（view 只有 &State，用 Cell 回写，poll 防抖落盘）。
+    let window_size = cx.window_size();
+    if window_size.0.is_finite() && window_size.1.is_finite() && window_size.0 > 0.0 && window_size.1 > 0.0 {
+        s.layout_window.set(window_size);
+    }
     let dark = crate::theme::is_dark(s);
     let t = if dark { tokens::dark() } else { tokens::light() };
     // P2：主题切换时仅清理依赖主题的已构建行元素（主副栏/终端共用）。
@@ -1105,18 +1110,17 @@ fn brand_row(s: &State, t: &tokens::Tokens) -> El {
 }
 
 /// R1 item 10：旧版 `shell-wiring.js:85-112` + `i18n.js:602-607` 的 HOST 胶囊文案/颜色。
-/// 逐状态覆盖：已连接 / 正在启动主机… / 正在重连（N/3） / 主机异常 / 已停止。
+/// 启动体验：Host 确认前一律「恢复中」（不误报在线/离线）；确认后 已连接 / 正在重连（N/3），
+/// 失败/停止显示 主机异常 / 已停止。
 pub(crate) fn host_status_label(s: &State) -> String {
-    if s.startup_skeleton {
-        "正在启动主机…".to_string()
-    } else if !s.host_mode {
+    if !s.host_mode {
         "已连接".to_string()
     } else if s.host_error.is_some() {
         "主机异常".to_string()
     } else if s.host_stopped {
         "已停止".to_string()
-    } else if !s.host_running {
-        "正在启动主机…".to_string()
+    } else if !crate::startup::confirmed(s) {
+        crate::startup::PILL_RESTORING_TEXT.to_string()
     } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
         let attempt = s.host_status.reconnects.clamp(1, 3);
         format!("正在重连（{attempt}/3）")
@@ -1127,15 +1131,15 @@ pub(crate) fn host_status_label(s: &State) -> String {
 
 fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
     let label = host_status_label(s);
-    let (ink, fill) = if s.startup_skeleton {
-        (t.warn_ink, t.warn_soft)
-    } else if !s.host_mode {
+    let (ink, fill) = if !s.host_mode {
         (t.shell_success_ink, t.success_soft)
     } else if s.host_error.is_some() {
         (t.danger_ink, t.danger_soft)
     } else if s.host_stopped {
         (t.text3, t.bg3)
-    } else if !s.host_running || s.host_status.state == host_source::LogStreamState::Reconnecting {
+    } else if !crate::startup::confirmed(s)
+        || s.host_status.state == host_source::LogStreamState::Reconnecting
+    {
         (t.warn_ink, t.warn_soft)
     } else {
         (t.shell_success_ink, t.success_soft)
@@ -1151,9 +1155,9 @@ fn host_status_pill(s: &State, t: &tokens::Tokens) -> El {
         .child(text(label).font(tokens::UI_11_TIGHT).color(ink))
 }
 
-/// 新会话入口可用：旧版 `shellView.hostRunning = !crashed && !stopped && phase !== loading`。
+/// 新会话入口可用：仅 Host 已确认（未知/失败/停止态禁用并提示「本地服务恢复中」）。
 fn host_can_new_session(s: &State) -> bool {
-    !s.host_mode || (s.host_running && s.host_error.is_none() && !s.host_stopped)
+    !s.host_mode || crate::startup::can_operate(s)
 }
 
 fn reset_new_session_draft(s: &mut State) {
@@ -1373,9 +1377,6 @@ fn header_icon(
 }
 
 fn tree(s: &State, t: &tokens::Tokens) -> El {
-    if s.startup_skeleton {
-        return col().key("tree").w_full().child(tree_skeleton(t));
-    }
     if s.host_mode || s.preview_host_tree {
         return host_tree(s, t);
     }
@@ -1516,7 +1517,11 @@ fn is_rename_key(ev: &rune::KeyEvent) -> bool {
     matches!(ev.key, rune::Key::Function(2)) && ev.mods.is_empty()
 }
 
-fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
+pub(crate) fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
+        return;
+    }
     if name.is_empty() {
         s.host_action_error = Some("名称不能为空".into());
         return;
@@ -1532,8 +1537,45 @@ fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
     }
 }
 
-fn is_startup_loading(s: &State) -> bool {
-    s.startup_skeleton || (s.host_mode && !s.host_sessions_loaded && s.host_error.is_none())
+/// Host 确认前按未知态展示上次布局里的会话（只读占位，不触发任何 RPC）。
+fn host_unknown_session_row(s: &State, id: &str, t: &tokens::Tokens) -> El {
+    let selected = s.host_selected.as_deref() == Some(id);
+    col()
+        .key(format!("host-session-{id}"))
+        .w_full()
+        .h(46.0)
+        .pl(31.0)
+        .pr(5.0)
+        .py(3.0)
+        .radius(12.0)
+        .fill(if selected { t.hover } else { Color::TRANSPARENT })
+        .justify_center()
+        .gap(1.0)
+        .focusable(true)
+        .role("treeitem")
+        .label(format!("{id}（恢复中）"))
+        .opacity(0.85)
+        .child(
+            row()
+                .h(20.0)
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, t.warn)))
+                .child(
+                    text(id.to_string())
+                        .font(tokens::UI_14_MED)
+                        .color(t.text1)
+                        .truncate()
+                        .grow(1.0),
+                ),
+        )
+        .child(
+            text("恢复中 · 状态未知")
+                .font(tokens::UI_12)
+                .color(t.text3)
+                .truncate(),
+        )
 }
 
 fn origin_badge(session: &host_source::SessionInfo, t: &tokens::Tokens) -> (String, Color, Color) {
@@ -1571,10 +1613,28 @@ fn session_state_dot(session: &host_source::SessionInfo, t: &tokens::Tokens) -> 
 
 fn host_tree(s: &State, t: &tokens::Tokens) -> El {
     let mut tree = col().key("tree").w_full().gap(2.0);
-    if is_startup_loading(s) {
-        return tree.child(tree_skeleton(t));
+    let confirmed = !s.host_mode || crate::startup::confirmed(s);
+    if !confirmed && s.host_sessions.is_empty() && s.host_projects.is_empty() {
+        // 未确认：无恢复布局 → 骨架；有恢复布局 → 上次 tab 会话按未知态展示。
+        if s.host_tabs.is_empty() {
+            return tree.child(tree_skeleton(t));
+        }
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(selected) = &s.host_selected {
+            ids.push(selected.clone());
+        }
+        for id in &s.host_tabs {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        for id in ids {
+            tree = tree.child(host_unknown_session_row(s, &id, t));
+        }
+        return tree;
     }
     if s.host_sessions.is_empty() && s.host_projects.is_empty() {
+        // 只有 Host 确认「确实没有会话」才显示空态。
         return tree.child(tree_empty(s, t));
     }
     let query = if s.tree_search_open { s.tree_search.text.trim().to_lowercase() } else { String::new() };
@@ -1773,7 +1833,9 @@ fn host_project_row(
 fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
     let selected = s.host_selected.as_deref() == Some(session.id.as_str());
     let hovered = s.host_session_hover.as_deref() == Some(session.id.as_str());
-    let dot = session_state_dot(session, t);
+    // Host 确认前状态未知：点用 warn，不显示在线/失败/打开中等过期状态。
+    let known = crate::startup::confirmed(s);
+    let dot = if known { session_state_dot(session, t) } else { t.warn };
     let (origin_label, origin_bg, origin_fg) = origin_badge(session, t);
     let id = session.id.clone();
     let id_for_hover = session.id.clone();
@@ -1781,7 +1843,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
     let id_for_key = session.id.clone();
     let id_for_drag = session.id.clone();
     let editing = s.host_rename_inline.as_ref().is_some_and(|(eid, _)| eid == &session.id);
-    let failed = session.state == "error";
+    let failed = known && session.state == "error";
     let rename_failed = s.rename_failed.as_deref() == Some(session.id.as_str());
     let dragging = s.host_drag_id.as_deref() == Some(session.id.as_str());
     let is_drop = s.host_drop_id.as_deref() == Some(session.id.as_str());
@@ -1925,6 +1987,9 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         })
         .on_key(move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
             if is_rename_key(ev) {
+                if !crate::startup::can_operate(s) {
+                    return true;
+                }
                 if let Some(session) = s.host_sessions.iter().find(|x| x.id == id_for_key).cloned() {
                     s.host_menu = None;
                     s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
@@ -1958,7 +2023,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, dot)))
         .child(name_node);
     // 旧 SSH 卡片 aside：.dsl-key-status（managed/external/warn）与 hostkey 警示点。
-    if session.session_type == "ssh" && !session.key_status.is_empty() {
+    if known && session.session_type == "ssh" && !session.key_status.is_empty() {
         let (label, fg, bg) = match session.key_status.as_str() {
             "managed" => ("托管密钥", t.success_ink, t.success_soft),
             "external" => ("已有密钥", t.agent, t.agent_soft),
@@ -1975,7 +2040,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
                 .child(text(label).font(tokens::UI_10_5).color(fg)),
         );
     }
-    if session.host_key_notice {
+    if known && session.host_key_notice {
         top = top.child(
             el().key("tree-hostkey-warn")
                 .size(16.0, 16.0)
@@ -1986,7 +2051,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
                 .child(text("!").font(tokens::UI_10_STRONG).color(t.warn)),
         );
     }
-    if session.state == "opening" {
+    if known && session.state == "opening" {
         top = top.child(
             el().key("tree-opening-pill")
                 .px(6.0)
@@ -2056,6 +2121,7 @@ fn host_optimistic_row(optimistic: &OptimisticOpen, t: &tokens::Tokens) -> El {
 fn host_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
     let (id, x, y) = s.host_menu.as_ref().cloned().unwrap_or_default();
     let _name = host_session(s, &id).map(|session| session.title()).unwrap_or_default();
+    let can_operate = crate::startup::can_operate(s);
     // 旧 placeMenu：先贴触发点，再按视口夹住（宽 max-content 144..360）。
     let px = x.clamp(12.0, (win_w - 12.0 - 360.0).max(12.0));
     let py = y.clamp(12.0, (win_h - 12.0 - 44.0).max(12.0));
@@ -2093,9 +2159,12 @@ fn host_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> E
                 .radius(12.0)
                 .items_center()
                 .hover_fill(if crate::theme::is_dark(s) { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
-                .focusable(true)
+                .focusable(can_operate)
+                .disabled(!can_operate)
                 .role("menuitem")
                 .label("编辑")
+                .help(if can_operate { "编辑会话" } else { crate::startup::RESTORING_TEXT })
+                .opacity(if can_operate { 1.0 } else { 0.55 })
                 .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
                     crate::host_adapter::host_open_session_edit(s, &id);
                 })
@@ -2117,6 +2186,7 @@ fn host_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> E
 /// 项目组标题右键菜单：只有「编辑」（原地改名）。未注册/旧项目不会打开此菜单。
 fn project_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
     let (key, x, y) = s.project_menu.as_ref().cloned().unwrap_or_default();
+    let can_operate = crate::startup::can_operate(s);
     let px = x.clamp(12.0, (win_w - 12.0 - 360.0).max(12.0));
     let py = y.clamp(12.0, (win_h - 12.0 - 44.0).max(12.0));
     let fill = if crate::theme::is_dark(s) { Color::srgba(0x303136A3) } else { Color::srgba(0xFCFDFEB3) };
@@ -2151,9 +2221,12 @@ fn project_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -
                 .radius(12.0)
                 .items_center()
                 .hover_fill(if crate::theme::is_dark(s) { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
-                .focusable(true)
+                .focusable(can_operate)
+                .disabled(!can_operate)
                 .role("menuitem")
                 .label("编辑")
+                .help(if can_operate { "重命名项目" } else { crate::startup::RESTORING_TEXT })
+                .opacity(if can_operate { 1.0 } else { 0.55 })
                 .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
                     crate::host_adapter::host_open_project_rename(s, &key);
                 })
@@ -2271,7 +2344,11 @@ fn host_hovercard(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
         crate::projects::project_display_name(&session.project, &s.host_projects)
     };
     let time = relative_time_label(session.opened_at);
-    let (state_label, dot_color) = hover_status_row(t, &session.state);
+    let (state_label, dot_color) = if crate::startup::confirmed(s) {
+        hover_status_row(t, &session.state)
+    } else {
+        ("状态未知".to_string(), Color::srgb(0xF59E0B))
+    };
     let mut status_rows: Vec<(String, Color)> = vec![(state_label, dot_color)];
     if session.external {
         status_rows.push((
@@ -2525,6 +2602,10 @@ pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerT
     if !s.host_mode {
         return None;
     }
+    // 启动/恢复/失败由 startup_banner 统一呈现；未知态不叠加旧连接/错误条。
+    if !crate::startup::confirmed(s) {
+        return None;
+    }
     let control_overflow = (s.host_control_drops.dropped_events > 0
         || s.host_control_drops.dropped_lines > 0)
         .then(|| {
@@ -2533,27 +2614,6 @@ pub(crate) fn host_stream_banner_state(s: &State) -> Option<(String, HostBannerT
                 s.host_control_drops.dropped_events, s.host_control_drops.dropped_lines
             )
         });
-    if let Some(error) = &s.host_error {
-        let mut text = format!("Host 连接失败：{error}");
-        if let Some(control) = &control_overflow {
-            text.push_str(" · ");
-            text.push_str(control);
-        }
-        return Some((text, HostBannerTone::Danger));
-    }
-    if !s.host_running {
-        let mut text = "正在连接 Host…".to_string();
-        let tone = if control_overflow.is_some() {
-            HostBannerTone::Warn
-        } else {
-            HostBannerTone::Muted
-        };
-        if let Some(control) = &control_overflow {
-            text.push_str(" · ");
-            text.push_str(control);
-        }
-        return Some((text, tone));
-    }
     let active_id = s.host_selected.as_deref();
     let ssh_active = active_id.is_some_and(|id| {
         host_session(s, id).is_some_and(|session| session.session_type == "ssh")
@@ -2715,7 +2775,7 @@ fn presence_banner(
 fn host_presence_banners(s: &State, t: &tokens::Tokens) -> Vec<El> {
     use host_source::LogStreamState;
     let mut out = Vec::new();
-    if !s.host_mode {
+    if !s.host_mode || !crate::startup::confirmed(s) {
         return out;
     }
     if let Some(session) = s.host_selected.as_deref().and_then(|id| host_session(s, id)) {
@@ -2809,6 +2869,221 @@ fn host_stream_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
         HostBannerTone::Danger => PresenceTone::Danger,
     };
     Some(presence_banner(t, tone, title, body).key("host-stream-banner"))
+}
+
+/// 启动提示条投影：<1s 无提示；>=1s 轻提示；>=3s 恢复中；>=10s 或失败带重试/诊断入口。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StartupBannerState {
+    pub text: String,
+    pub tone: HostBannerTone,
+    pub retry: bool,
+    pub diagnostics: bool,
+}
+
+pub(crate) fn startup_banner_state(s: &State) -> Option<StartupBannerState> {
+    use crate::startup::HintLevel;
+    if !s.host_mode || crate::startup::confirmed(s) {
+        return None;
+    }
+    let level = crate::startup::hint_level(s);
+    if level == HintLevel::None && !s.startup_diag_open {
+        return None;
+    }
+    let (text, tone, retry, diagnostics) = match level {
+        HintLevel::None | HintLevel::Light => (
+            crate::startup::LIGHT_HINT_TEXT.to_string(),
+            HostBannerTone::Muted,
+            false,
+            false,
+        ),
+        HintLevel::Recovering => (
+            crate::startup::RECOVERING_TEXT.to_string(),
+            HostBannerTone::Warn,
+            false,
+            false,
+        ),
+        HintLevel::Retry => {
+            if s.host_stopped {
+                (
+                    crate::startup::STOPPED_TEXT.to_string(),
+                    HostBannerTone::Danger,
+                    true,
+                    true,
+                )
+            } else if s.host_error.is_some() {
+                (
+                    crate::startup::FAILED_TEXT.to_string(),
+                    HostBannerTone::Danger,
+                    true,
+                    true,
+                )
+            } else {
+                (
+                    crate::startup::RECOVERING_TEXT.to_string(),
+                    HostBannerTone::Warn,
+                    true,
+                    true,
+                )
+            }
+        }
+    };
+    Some(StartupBannerState {
+        text,
+        tone,
+        retry,
+        diagnostics: diagnostics || s.startup_diag_open,
+    })
+}
+
+fn startup_banner_button(
+    key: &'static str,
+    label: &'static str,
+    t: &tokens::Tokens,
+    ink: Color,
+    handler: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .h(24.0)
+        .px(8.0)
+        .radius(6.0)
+        .border(0.5, t.border1.mix(ink, 0.4))
+        .fill(t.bg1)
+        .center()
+        .focusable(true)
+        .role("button")
+        .label(label)
+        .hover_fill(t.bg3)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| handler(s))
+        .child(text(label).font(tokens::UI_12).color(ink))
+}
+
+/// 分级启动提示条 + 可展开诊断面板（技术细节只在诊断面板展示）。
+fn startup_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
+    let state = startup_banner_state(s)?;
+    let (bg, border, ink) = match state.tone {
+        HostBannerTone::Muted => (t.bg1.mix(t.text3, 0.08), t.border1.mix(t.text3, 0.30), t.text3),
+        HostBannerTone::Warn => (t.warn_soft, t.border1.mix(t.warn, 0.35), t.warn),
+        HostBannerTone::Danger => (t.danger_soft, t.border1.mix(t.danger, 0.35), t.danger),
+    };
+    let mut bar = row()
+        .key("startup-banner")
+        .w_full()
+        .min_h(34.0)
+        .fill(bg)
+        .border_sides([0.0, 0.0, 0.5, 0.0], border)
+        .pl(9.0)
+        .pr(8.0)
+        .py(5.0)
+        .gap(7.0)
+        .items_center()
+        .child(icons::dot(6.0, ink))
+        .child(
+            text(state.text)
+                .key("startup-banner-text")
+                .font(tokens::UI_12_MED)
+                .color(ink)
+                .max_lines(1)
+                .truncate()
+                .grow(1.0),
+        );
+    if state.retry {
+        bar = bar.child(startup_banner_button(
+            "startup-retry",
+            "重试",
+            t,
+            ink,
+            |s| crate::host_adapter::retry_host(s),
+        ));
+    }
+    if state.diagnostics {
+        let label = if s.startup_diag_open { "收起诊断" } else { "诊断" };
+        bar = bar.child(startup_banner_button(
+            "startup-diagnostics-toggle",
+            label,
+            t,
+            ink,
+            |s| crate::startup::toggle_diagnostics(s),
+        ));
+    }
+    let mut out = col().key("startup-banner-wrap").w_full().child(bar);
+    if s.startup_diag_open {
+        let mut panel = col()
+            .key("startup-diagnostics")
+            .w_full()
+            .fill(t.bg1)
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+            .px(10.0)
+            .py(6.0)
+            .gap(2.0);
+        for (index, line) in crate::startup::diagnostics_lines(s).into_iter().enumerate() {
+            panel = panel.child(
+                text(line)
+                    .key(format!("startup-diagnostics-{index}"))
+                    .font(tokens::MONO_11)
+                    .color(t.text2)
+                    .max_lines(2)
+                    .wrap_anywhere()
+                    .selectable(true),
+            );
+        }
+        out = out.child(panel);
+    }
+    Some(out)
+}
+
+/// 首帧完整框架的内容骨架（未确认且无恢复选中时）：标签条 + 日志区骨架，不写任何占位文案。
+fn content_skeleton(t: &tokens::Tokens) -> El {
+    let mut tabs = row()
+        .key("tabs-skeleton")
+        .w_full()
+        .min_h(40.0)
+        .fill(t.sidebar)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .pl(8.0)
+        .pr(8.0)
+        .pt(5.0)
+        .pb(5.0)
+        .gap(6.0)
+        .items_center();
+    for (index, width) in [96.0f32, 72.0, 84.0].iter().enumerate() {
+        tabs = tabs.child(
+            el().key(format!("tabs-skeleton-{index}"))
+                .h(24.0)
+                .w(*width)
+                .radius(8.0)
+                .fill(t.bg3),
+        );
+    }
+    let mut log = col()
+        .key("log-skeleton")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(t.bg1)
+        .px(16.0)
+        .py(14.0)
+        .gap(11.0);
+    for (index, width) in [420.0f32, 560.0, 330.0, 640.0, 480.0, 380.0, 600.0, 360.0]
+        .iter()
+        .enumerate()
+    {
+        log = log.child(
+            el().key(format!("log-skeleton-row-{index}"))
+                .h(10.0)
+                .w(*width)
+                .max_w_full()
+                .radius(5.0)
+                .fill(t.bg3),
+        );
+    }
+    col()
+        .key("content-skeleton")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(tabs)
+        .child(log)
 }
 
 /// R2 33：旧版 `.dsl-debug-chip > summary` —— 日志工具栏内 22px 高、999 圆角胶囊。
@@ -3160,7 +3435,11 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     // R2 36：SSH 草稿卡回侧栏（ssh_form_card）。
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
-        if s.host_mode && !is_startup_loading(s) {
+        // 启动提示条在标签条下方（恢复布局时也先展示标签/内容骨架，不整页替换）。
+        if let Some(banner) = startup_banner(s, t) {
+            page = page.child(banner);
+        }
+        if s.host_mode && crate::startup::confirmed(s) {
             if let Some(banner) = host_stream_banner(s, t) {
                 page = page.child(banner);
             }
@@ -3168,19 +3447,21 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
                 page = page.child(banner);
             }
         }
-        if s.ssh.id.is_some() && s.ssh.id==s.host_selected{
-            let terminal=ssh_terminal(s,t);
-            if let Some(id)=&s.host_split {
+        if crate::startup::confirmed(s) && s.ssh.id.is_some() && s.ssh.id == s.host_selected {
+            let terminal = ssh_terminal(s, t);
+            if let Some(id) = &s.host_split {
                 return if s.host_split_vertical {
-                    page.child(col().grow(1.).min_h(0.).padding(6.).gap(1.).fill(t.bg0).child(terminal).child(split_pane(s,id,t)))
+                    page.child(col().grow(1.).min_h(0.).padding(6.).gap(1.).fill(t.bg0).child(terminal).child(split_pane(s, id, t)))
                 } else {
-                    page.child(row().grow(1.).min_h(0.).padding(6.).gap(1.).fill(t.bg0).child(terminal).child(split_pane(s,id,t)))
+                    page.child(row().grow(1.).min_h(0.).padding(6.).gap(1.).fill(t.bg0).child(terminal).child(split_pane(s, id, t)))
                 };
             }
-            return page.child(terminal)
+            return page.child(terminal);
         }
-        if let Some(banner) = flash_banner(s, t) {
-            page = page.child(banner);
+        if !s.host_mode || crate::startup::confirmed(s) {
+            if let Some(banner) = flash_banner(s, t) {
+                page = page.child(banner);
+            }
         }
         if s.host_mode {
             if let Some(split_id) = s.host_split.clone() {
@@ -3240,17 +3521,12 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
             .child(send_bar(s, t))
     } else {
         let mut page = body;
-        if s.host_mode && !is_startup_loading(s) {
-            if let Some(banner) = host_stream_banner(s, t) {
-                page = page.child(banner);
-            }
-            for banner in host_presence_banners(s, t) {
-                page = page.child(banner);
-            }
+        if let Some(banner) = startup_banner(s, t) {
+            page = page.child(banner);
         }
-        if is_startup_loading(s) {
-            // R1 item 7：旧 shell/window.html:909-911 + panel.js:1357-1361 的「正在启动主机…」。
-            page.child(startup_placeholder(t))
+        if s.host_mode && !crate::startup::confirmed(s) {
+            // 首帧完整框架：标签条骨架 + 日志区骨架；Host 确认无会话后才显示空态。
+            page.child(content_skeleton(t))
         } else if s.scene == Scene::TerminalReplay {
             page.child(terminal_replay_view(s, t))
         } else {
@@ -3259,15 +3535,6 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     }
 }
 
-fn startup_placeholder(t: &tokens::Tokens) -> El {
-    col()
-        .key("startup-placeholder")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .center()
-        .child(text("正在启动主机…").font(tokens::UI_12).color(t.text3))
-}
 
 /// P2：统一行构建规格（主日志/副栏共用同一行缓存与模型）。
 struct RowSpec {
@@ -3652,10 +3919,15 @@ fn split_pane_inner(s: &State, id: &str, t: &tokens::Tokens) -> El {
         .overscroll_behavior(OverscrollBehavior::None)
         .scroll_drag_pointer_kinds(std::iter::empty::<rune::PointerKind>());
     if line_count == 0 {
-        log = log.child(
-            text(split_empty_label(
+        let label = if s.host_mode && !crate::startup::confirmed(s) {
+            "正在恢复会话…"
+        } else {
+            split_empty_label(
                 host_session(s, id).is_some_and(|session| session.session_type == "ssh"),
-            ))
+            )
+        };
+        log = log.child(
+            text(label)
             .font(tokens::UI_12)
             .color(t.text3),
         );
@@ -3886,9 +4158,9 @@ fn tab_name(session: &host_source::SessionInfo) -> String {
     }
 }
 
-/// 旧 shell-wiring.js:116 `readOnly: crashed || stopped`：主机崩溃/停止时整屏只读。
+/// 旧 shell-wiring.js:116 `readOnly: crashed || stopped`：Host 未确认/失败/停止时整屏只读。
 fn host_read_only(s: &State) -> bool {
-    s.host_mode && (s.host_error.is_some() || s.host_stopped)
+    s.host_mode && !crate::startup::can_operate(s)
 }
 
 fn tabs(s: &State, t: &tokens::Tokens) -> El {
@@ -3934,17 +4206,23 @@ fn tabs(s: &State, t: &tokens::Tokens) -> El {
             Some(session) => tab_name(session),
             None => id.clone(),
         };
+        let known = crate::startup::confirmed(s);
         // 旧 log-view.js dotClassForState：open/connected 绿；closing/closed/disconnected 灰（border2）；
         // connecting/reconnecting/flashing/resuming/disconnecting 蓝（accent）；ambiguous/error 红；其余琥珀。
-        let dot = match session {
-            Some(session) => match session.state.as_str() {
-                "connected" | "open" => t.success,
-                "closing" | "closed" | "disconnected" => t.border2,
-                "connecting" | "reconnecting" | "flashing" | "resuming" | "disconnecting" => t.accent,
-                "ambiguous" | "error" => t.danger,
-                _ => t.warn,
-            },
-            None => t.warn,
+        // Host 确认前状态未知：一律 warn，不误报在线/离线。
+        let dot = if !known {
+            t.warn
+        } else {
+            match session {
+                Some(session) => match session.state.as_str() {
+                    "connected" | "open" => t.success,
+                    "closing" | "closed" | "disconnected" => t.border2,
+                    "connecting" | "reconnecting" | "flashing" | "resuming" | "disconnecting" => t.accent,
+                    "ambiguous" | "error" => t.danger,
+                    _ => t.warn,
+                },
+                None => t.warn,
+            }
         };
         let active = s.host_selected.as_deref() == Some(id.as_str());
         let split = s.host_split.as_deref() == Some(id.as_str());
@@ -4486,6 +4764,9 @@ fn log_area(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn log_empty_text(s: &State) -> String {
+    if s.host_mode && !crate::startup::confirmed(s) {
+        return "正在恢复会话…".to_string();
+    }
     if s.paused && s.pending_count > 0 {
         return format!("已暂停 · {} 条新日志", s.pending_count);
     }
@@ -7101,8 +7382,12 @@ fn project_create_dialog(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
 }
 
 /// 本地校验通过后发 `projects.create`（壳专用动作）；错误留在对话框内。
-fn submit_project_create(s: &mut State) {
+pub(crate) fn submit_project_create(s: &mut State) {
     if s.project_dialog.submitting {
+        return;
+    }
+    if !crate::startup::can_operate(s) {
+        s.project_dialog.error = Some(crate::startup::RESTORING_TEXT.to_string());
         return;
     }
     match s.project_dialog.validate(&s.host_projects) {
@@ -7153,15 +7438,6 @@ fn session_edit_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         .px(16.0)
         .py(12.0)
         .gap(10.0)
-        .child(
-            text(if edit.is_serial {
-                "修改会话名称与串口参数；已打开的串口会话改波特率会在线生效，改数据位/校验/停止位/流控时会自动关闭并按新参数重开。"
-            } else {
-                "SSH 会话只支持修改会话名称。"
-            })
-            .font(tokens::UI_12)
-            .color(t.text2),
-        )
         .child(modal_field(
             "会话名",
             input_control(&edit.name, tokens::UI_12, t)
@@ -7405,7 +7681,13 @@ fn new_session_advanced_rows(s: &State, t: &tokens::Tokens) -> Vec<El> {
     rows
 }
 
-fn submit_new_session(s: &mut State) {
+pub(crate) fn submit_new_session(s: &mut State) {
+    if s.host_mode && !crate::startup::can_operate(s) {
+        s.new_session_error = Some(crate::SessionError::message(
+            crate::startup::RESTORING_TEXT,
+        ));
+        return;
+    }
     let ssh = s.new_session_modal && s.new_session_modal_type == 1;
     if ssh {
         let host = s.new_session_host.text.trim().to_string();
@@ -8619,6 +8901,9 @@ mod r5_tests {
     #[test]
     fn new_session_validation_errors_match_old_copy() {
         let mut s = crate::State::default();
+        // 本地校验路径：先视为 Host 已确认，避免被未知态「本地服务恢复中」拦截。
+        s.host_running = true;
+        s.host_sessions_loaded = true;
         s.new_session_error = None;
         submit_new_session(&mut s);
         let error = s.new_session_error.clone().expect("空 path 严格在线应报错");

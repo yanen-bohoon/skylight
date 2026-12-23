@@ -35,12 +35,19 @@ impl Default for Panel {
     }
 }
 pub fn target(s: &State) -> Option<String> {
+    if !crate::startup::can_operate(s) {
+        return None;
+    }
     let id = s.host_selected.as_ref()?;
     let session = host_session(s, id)?;
     (s.host_mode && session.session_type == "serial" && session.online())
         .then(|| id.clone())
 }
 fn enqueue(s: &mut State, id: String, op: Op) -> bool {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.into());
+        return false;
+    }
     if s.host_cmd
         .as_ref()
         .is_some_and(|tx| tx.try_send(HostCommand::Serial(id, op)).is_ok())
@@ -208,6 +215,8 @@ mod tests {
         let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
         let mut s = State::default();
         s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
         s.host_selected = Some("S".into());
         s.host_sessions.push(host_source::SessionInfo {
             id: "S".into(),

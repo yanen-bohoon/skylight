@@ -18,11 +18,13 @@ mod event_hub;
 mod flash;
 mod guard;
 mod history;
+mod layout;
 mod observe;
 mod projects;
 mod rows;
 mod serial;
 mod ssh;
+mod startup;
 mod theme;
 mod vt;
 mod host_adapter;
@@ -277,10 +279,26 @@ struct State {
     sidebar_resizing: bool,
     sidebar_resizer_hover: bool,
     sidebar_drag_base: f32,
-    /// R1（item 7）：启动骨架/「正在启动主机…」的夹具开关；Host 模式用 host_sessions_loaded。
-    startup_skeleton: bool,
+    /// 启动体验：Host 确认前状态未知（host_sessions_loaded=false 时不显示空态/不报在线）。
     host_sessions_loaded: bool,
     host_stopped: bool,
+    /// 启动体验：进程启动时刻（`s.now` 时钟；首拍 poll 对齐进程启动）与分级提示状态。
+    startup_epoch: f64,
+    startup_hint_level: startup::HintLevel,
+    startup_diag_open: bool,
+    startup_diag: Vec<String>,
+    startup_retry_count: u32,
+    startup_metrics_host_ready: bool,
+    startup_metrics_sessions: bool,
+    startup_metrics_log_attached: bool,
+    startup_metrics_log_line: bool,
+    /// 启动体验：布局持久化（生产入口启用；测试/场景/隔离路径关闭）与防抖写入。
+    layout_enabled: bool,
+    layout_saved: layout::Layout,
+    layout_write_at: f64,
+    layout_window: std::cell::Cell<(f32, f32)>,
+    /// 重试入口：唤醒后台生命周期线程重新执行 Host 发现/启动。
+    host_retry: Option<std::sync::mpsc::Sender<()>>,
     /// R1 截图夹具：非 Host 模式也渲染 host_tree（只给 --scene r1-tree-hover）。
     preview_host_tree: bool,
     /// R1（item 18）：项目展开状态（缺省展开）。
@@ -819,7 +837,8 @@ impl Default for State {
             crate::theme::MODE_DARK => true,
             _ => true,
         };
-        Self {
+        let layout_enabled = host_mode && !host_legacy && !cfg!(test);
+        let mut state = Self {
             scene: Scene::LogActive,
             dark,
             sidebar_open: true,
@@ -827,9 +846,22 @@ impl Default for State {
             sidebar_resizing: false,
             sidebar_resizer_hover: false,
             sidebar_drag_base: 302.0,
-            startup_skeleton: false,
             host_sessions_loaded: false,
             host_stopped: false,
+            startup_epoch: f64::NAN,
+            startup_hint_level: startup::HintLevel::None,
+            startup_diag_open: false,
+            startup_diag: Vec::new(),
+            startup_retry_count: 0,
+            startup_metrics_host_ready: false,
+            startup_metrics_sessions: false,
+            startup_metrics_log_attached: false,
+            startup_metrics_log_line: false,
+            layout_enabled,
+            layout_saved: layout::Layout::default(),
+            layout_write_at: 0.0,
+            layout_window: std::cell::Cell::new((1280.0, 820.0)),
+            host_retry: None,
             preview_host_tree: false,
             host_project_collapsed: std::collections::HashSet::new(),
             tree_hover_project: None,
@@ -1018,7 +1050,37 @@ impl Default for State {
             host_projects_requested: false,
             projects_seq: 0,
             project_dialog: projects::ProjectDialog::default(),
+        };
+        // 首帧布局恢复（≤500ms 目标：同步小文件读取）：只恢复布局 id，不等待 Host 确认。
+        // 损坏/缺失回默认；恢复的会话在 Host 确认前按未知态展示，确认后按 sessions.list 对账。
+        if state.layout_enabled {
+            let loaded = layout::load();
+            let restored = loaded.is_some();
+            if let Some(loaded) = &loaded {
+                layout::apply(&mut state, loaded);
+            }
+            state.layout_saved = layout::snapshot(&state, state.layout_window.get());
+            startup::emit(
+                "layout_restored",
+                &[
+                    ("restored", restored.to_string()),
+                    ("tabs", state.host_tabs.len().to_string()),
+                    ("selected", state.host_selected.clone().unwrap_or_default()),
+                    ("sidebar_open", state.sidebar_open.to_string()),
+                    ("width", format!("{:.0}", state.sidebar_width)),
+                    ("split", state.host_split.clone().unwrap_or_default()),
+                    ("vertical", state.host_split_vertical.to_string()),
+                    (
+                        "window",
+                        format!(
+                            "{:.0}x{:.0}",
+                            state.layout_window.get().0, state.layout_window.get().1
+                        ),
+                    ),
+                ],
+            );
         }
+        state
     }
 }
 
@@ -1328,15 +1390,28 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.send_focused = true;
     }),
     ("r1-startup", |s| {
-        // R1 screenshot 场景：启动骨架 + 内容区「正在启动主机…」。
+        // 启动体验场景：Host 尚未确认（未知态）首帧——顶栏/侧栏骨架/内容骨架完整框架，
+        // 不再有「正在启动主机…」整页等待占位。
         s.scene = Scene::Idle;
-        s.startup_skeleton = true;
+        s.host_mode = true;
+        s.host_legacy = false;
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_error = None;
+        s.host_stopped = false;
+        s.host_sessions.clear();
+        s.host_tabs.clear();
+        s.host_selected = None;
+        s.host_split = None;
+        s.host_split_vertical = false;
         s.selected = false;
         s.tab_open = false;
         s.live = false;
         s.auto_scroll = false;
         s.pin_bottom = false;
         s.pending_bottom = false;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
     }),
     ("r1-tree-hover", |s| {
         // R1 screenshot 场景：Host 树 hover + 右键菜单。
@@ -1911,6 +1986,14 @@ pub(crate) fn window_visibility(s: &mut State, visible: bool, tx: &mut rune::Tx)
 
 fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     s.now = now;
+    // 启动提示从进程启动起算：首拍把 `now` 时钟对齐到 PROCESS_START 的实际经过时间。
+    if !s.startup_epoch.is_finite() {
+        let process = PROCESS_START
+            .get()
+            .map(|start| start.elapsed().as_secs_f64())
+            .unwrap_or(now);
+        s.startup_epoch = now - process;
+    }
     // 隐藏/最小化：on_visibility 钩子为主，这里用 Tx::window_visible 兜底同步。
     let tx_visible = tx.window_visible();
     if tx_visible != s.window_visible {
@@ -2075,8 +2158,42 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             }
         }
     }
-    // 项目注册表：host 数据面就绪后拉一次（启动时/重连后；创建成功后再刷新）。
-    if s.host_mode && s.host_running && s.host_cmd.is_some() && !s.host_projects_requested {
+    // 分级启动提示：阈值切换时标脏并安排下一次唤醒（1s / 3s / 10s，从进程启动起算）。
+    let hint_level = startup::hint_level(s);
+    if hint_level != s.startup_hint_level {
+        s.startup_hint_level = hint_level;
+        s.mark_dirty(region::ALL);
+    }
+    if s.host_mode && startup::phase(s) == startup::Phase::Starting {
+        if let Some(due) = startup::next_wake(s) {
+            tx.wake_at(due);
+        }
+    }
+    // 布局防抖落盘：变更后 250ms 写入；关闭窗口时由 on_close/on_close_request 同步兜底。
+    if s.layout_enabled {
+        let current = layout::snapshot(s, s.layout_window.get());
+        if current != s.layout_saved {
+            if s.layout_write_at <= 0.0 {
+                s.layout_write_at = now + 0.25;
+                tx.wake_at(s.layout_write_at);
+            } else if now >= s.layout_write_at {
+                if layout::save(&current) {
+                    s.layout_saved = current;
+                }
+                s.layout_write_at = 0.0;
+            } else {
+                tx.wake_at(s.layout_write_at);
+            }
+        } else if s.layout_write_at > 0.0 {
+            s.layout_write_at = 0.0;
+        }
+    }
+    // 项目注册表：Host 确认后拉一次（启动时/重连后；创建成功后再刷新）。
+    if s.host_mode
+        && startup::confirmed(s)
+        && s.host_cmd.is_some()
+        && !s.host_projects_requested
+    {
         let request_id = s.projects_seq + 1;
         if let Some(command_tx) = &s.host_cmd {
             if command_tx
@@ -2093,7 +2210,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     // R5 §5：新建会话卡/480 模态的串口步骤打开期间，每 1500ms 请求一次 `ports.list`。
     let serial_draft_ports = (s.new_session_open && s.new_session_stage == 1)
         || (s.new_session_modal && s.new_session_modal_type == 0);
-    if s.host_mode && serial_draft_ports && s.host_cmd.is_some() {
+    if s.host_mode && serial_draft_ports && s.host_cmd.is_some() && startup::can_operate(s) {
         if s.ports_poll_at <= 0.0 {
             s.ports_poll_at = now;
         }
@@ -2280,12 +2397,22 @@ fn log_p1_metrics(s: &State) {
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
+/// 进程启动至今的毫秒数（启动指标/首帧对齐用；PROCESS_START 未初始化时为 0）。
+pub(crate) fn process_elapsed_ms() -> f64 {
+    PROCESS_START
+        .get()
+        .map(|start| start.elapsed().as_secs_f64() * 1000.0)
+        .unwrap_or(0.0)
+}
+
 /// R5 §1：release 的 GUI 进程没有控制台；诊断输出只在 debug 构建、显式
 /// `SKYLIGHT_STDERR_LOG` 或性能帧日志（`SKYLIGHT_R3_FRAME_LOG`，perf-p4 的既有用法）下写 stderr。
+/// 启动指标开关 `SKYLIGHT_STARTUP_METRICS` 打开时也允许 FIRST_SCREEN_MS 等诊断输出。
 pub(crate) fn stderr_diagnostics_enabled() -> bool {
     cfg!(debug_assertions)
         || std::env::var_os("SKYLIGHT_STDERR_LOG").is_some_and(|value| !value.is_empty())
         || std::env::var_os("SKYLIGHT_R3_FRAME_LOG").is_some_and(|value| !value.is_empty())
+        || startup::metrics_enabled()
 }
 
 /// R3 性能复测用的可选真窗口帧日志（仅设置 `SKYLIGHT_R3_FRAME_LOG` 时打开/注册回调；
@@ -2375,6 +2502,7 @@ fn main() {
     let r3_log_ready = r3_log.clone();
     let r3_log_encoded = r3_log.clone();
     let r3_log_presented = r3_log;
+    let (initial_width, initial_height) = layout::initial_window_size();
     let app = rune::App::new(AppSpec::<State> {
         scenes: SCENES,
         min_size: Some((1024.0, 640.0)),
@@ -2389,7 +2517,12 @@ fn main() {
         ),
         poll: Some(poll),
         on_key: Some(escape_dropdown),
-        ..AppSpec::new("Skylight", (1280.0, 820.0), State::default, display::view)
+        ..AppSpec::new(
+            "Skylight",
+            (initial_width, initial_height),
+            State::default,
+            display::view,
+        )
     });
     let app = app
         .color_scheme(crate::theme::initial_color_scheme())
@@ -2418,9 +2551,12 @@ fn main() {
     let app = app
         .on_close_request(host_adapter::on_close_request)
         .on_close(|s: &mut State, _tx: &mut rune::Tx| host_adapter::on_close(s))
-        // headless 截图/证据：--settle 等到 Host 接入完成（或明确报错）再取帧，避免拍到"连接中"。
+        // headless 截图/证据：--settle 等到 Host 会话已确认（或明确失败）再取帧。
         .settle_ready(Duration::from_secs(20), |s: &State| {
-            !s.host_mode || s.host_running || s.host_error.is_some()
+            !s.host_mode
+                || startup::confirmed(s)
+                || s.host_error.is_some()
+                || s.host_stopped
         });
     let mut app = app;
     if let Some(log) = r3_log_encoded {
@@ -2453,21 +2589,27 @@ fn main() {
             log.borrow_mut().line(&r3_row(&fields));
         });
     }
-    if let Some(log) = r3_log_presented {
+    if r3_log_presented.is_some() || startup::metrics_enabled() {
         app = app.on_frame_presented(move |p| {
             let presented = p.presented_at().map(|at| r3_ms_since(at, start));
             let presented_text = presented.map(|v| format!("{v:.3}")).unwrap_or_default();
-            let mut fields = vec![
-                "pres".to_string(),
-                p.seq().to_string(),
-                r3_epoch_ms().to_string(),
-                presented_text.clone(),
-                if presented.is_some() { "presented" } else { "none" }.to_string(),
-            ];
-            fields.resize(11, String::new());
-            fields.push(presented_text); // presented_ms (column 12)
-            fields.resize(16, String::new());
-            log.borrow_mut().line(&r3_row(&fields));
+            if let Some(log) = &r3_log_presented {
+                let mut fields = vec![
+                    "pres".to_string(),
+                    p.seq().to_string(),
+                    r3_epoch_ms().to_string(),
+                    presented_text.clone(),
+                    if presented.is_some() { "presented" } else { "none" }.to_string(),
+                ];
+                fields.resize(11, String::new());
+                fields.push(presented_text.clone()); // presented_ms (column 12)
+                fields.resize(16, String::new());
+                log.borrow_mut().line(&r3_row(&fields));
+            }
+            if startup::metrics_enabled() {
+                let ms = presented.unwrap_or_else(|| start.elapsed().as_secs_f64() * 1000.0);
+                startup::emit_first_frame_presented(ms);
+            }
         });
     }
     app.font_smoothing(rune::FontSmoothing::ClearType).run();
@@ -2561,6 +2703,10 @@ mod tests {
     fn host_state() -> State {
         let mut s = State::default();
         s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
         s.selected = false;
         s.tab_open = false;
         s.lines.clear();
@@ -2944,8 +3090,12 @@ mod tests {
         s.host_mode = false;
         assert_eq!(display::host_status_label(&s), "已连接");
         s.host_mode = true;
-        assert_eq!(display::host_status_label(&s), "正在启动主机…");
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        assert_eq!(display::host_status_label(&s), "恢复中", "Host 确认前状态未知");
         s.host_running = true;
+        assert_eq!(display::host_status_label(&s), "恢复中", "运行中但会话未确认仍为恢复中");
+        s.host_sessions_loaded = true;
         assert_eq!(display::host_status_label(&s), "已连接");
         s.host_status.state = host_source::LogStreamState::Reconnecting;
         s.host_status.reconnects = 2;
@@ -2962,13 +3112,16 @@ mod tests {
         use display::HostBannerTone;
 
         let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
         assert_eq!(
             display::host_stream_banner_state(&s),
-            Some(("正在连接 Host…".to_string(), HostBannerTone::Muted)),
-            "Host 未运行时显示连接中"
+            None,
+            "未确认状态由 startup_banner 呈现，不再显示旧「正在连接 Host…」"
         );
 
         s.host_running = true;
+        s.host_sessions_loaded = true;
         assert_eq!(
             display::host_stream_banner_state(&s),
             None,
@@ -3024,9 +3177,46 @@ mod tests {
         }
 
         s.host_error = Some("discovery 缺失".into());
-        let (text, tone) = display::host_stream_banner_state(&s).expect("Host 错误必须显示");
-        assert_eq!(tone, HostBannerTone::Danger);
-        assert!(text.starts_with("Host 连接失败：discovery 缺失"));
+        assert_eq!(
+            display::host_stream_banner_state(&s),
+            None,
+            "失败态由 startup_banner 统一呈现，旧流横幅不叠加"
+        );
+        let banner = display::startup_banner_state(&s).expect("Host 错误必须显示启动失败条");
+        assert_eq!(banner.tone, HostBannerTone::Danger);
+        assert_eq!(banner.text, "本地服务连接失败");
+        assert!(banner.retry && banner.diagnostics, "失败态提供重试与诊断入口");
+        assert!(!banner.text.contains("discovery"), "技术细节只在诊断入口");
+        let details = crate::startup::diagnostics_lines(&s).join("\n");
+        assert!(details.contains("discovery 缺失"));
+    }
+
+    #[test]
+    fn startup_banner_thresholds_and_recovery_withdraw() {
+        use display::HostBannerTone;
+        let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.startup_epoch = 0.0;
+        s.now = 0.5;
+        assert_eq!(display::startup_banner_state(&s), None, "<1s 无提示");
+        s.now = 1.0;
+        let banner = display::startup_banner_state(&s).expect("1s 轻提示");
+        assert_eq!(banner.tone, HostBannerTone::Muted);
+        assert!(!banner.retry && !banner.diagnostics);
+        s.now = 3.0;
+        let banner = display::startup_banner_state(&s).expect("3s 恢复中");
+        assert_eq!(banner.text, "本地服务正在恢复");
+        assert_eq!(banner.tone, HostBannerTone::Warn);
+        assert!(!banner.retry && !banner.diagnostics);
+        s.now = 10.0;
+        let banner = display::startup_banner_state(&s).expect("10s 重试+诊断");
+        assert_eq!(banner.text, "本地服务正在恢复");
+        assert!(banner.retry && banner.diagnostics);
+        // Host 确认后提示自动撤下。
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        assert_eq!(display::startup_banner_state(&s), None);
     }
 
     // ────────── S3：本地交互模型测试 ──────────
@@ -4063,5 +4253,461 @@ mod tests {
             s.host_buffers["B"].lines_revision,
             before_reset.wrapping_add(1)
         );
+    }
+
+    // ────────── 启动体验：首帧完整框架 / 布局恢复 / 未知态 / 分级提示 / 失败保留与恢复 ──────────
+
+    fn render_view(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
+        let mut rt = rune::Runtime::new(s, display::view, (w, h), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.elements()
+    }
+
+    fn has_key(elements: &[rune::ElementInfo], key: &str) -> bool {
+        elements
+            .iter()
+            .any(|element| !element.exiting && element.key.as_deref() == Some(key))
+    }
+
+    fn has_text(elements: &[rune::ElementInfo], needle: &str) -> bool {
+        elements.iter().any(|element| {
+            !element.exiting
+                && (element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(needle))
+                    || element
+                        .label
+                        .as_deref()
+                        .is_some_and(|label| label.contains(needle)))
+        })
+    }
+
+    fn element_disabled(elements: &[rune::ElementInfo], key: &str) -> Option<bool> {
+        elements
+            .iter()
+            .find(|element| !element.exiting && element.key.as_deref() == Some(key))
+            .map(|element| element.disabled)
+    }
+
+    fn restored_layout_state() -> State {
+        let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_sessions.clear();
+        s.host_projects.clear();
+        s.host_tabs.clear();
+        s.host_selected = None;
+        s.host_split = None;
+        s.host_split_vertical = false;
+        s.selected = false;
+        s.tab_open = false;
+        layout::apply(
+            &mut s,
+            &layout::Layout {
+                sidebar_open: true,
+                sidebar_width: 420.0,
+                selected: Some("s2".into()),
+                tabs: vec!["s1".into(), "s2".into(), "s3".into()],
+                split: Some("s3".into()),
+                split_vertical: true,
+                window: Some((1360.0, 860.0)),
+            },
+        );
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        s
+    }
+
+    fn failed_host_state() -> State {
+        let mut s = host_state();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("s1", "serial"),
+                host_si("s2", "serial"),
+            ]),
+        );
+        subscribe(&mut s, "s1", 1);
+        log_state(&mut s, "s1", 1, 1, status_with(host_source::LogStreamState::Streaming));
+        log_reset(
+            &mut s,
+            "s1",
+            1,
+            1,
+            vec![(1, "line-one".into()), (2, "line-two".into())],
+        );
+        s.host_split = Some("s2".into());
+        s.host_split_vertical = true;
+        s.startup_epoch = 0.0;
+        s.now = 0.5;
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Error("discovery 缺失".into()),
+        );
+        s
+    }
+
+    #[test]
+    fn startup_first_frame_has_full_framework_without_waiting_page() {
+        let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_sessions.clear();
+        s.host_projects.clear();
+        s.host_tabs.clear();
+        s.host_selected = None;
+        s.host_split = None;
+        s.selected = false;
+        s.tab_open = false;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        let elements = render_view(s, 1280.0, 820.0);
+        for key in [
+            "sh-topbar",
+            "sh-sidebar",
+            "tree-skeleton",
+            "content-skeleton",
+            "tabs-skeleton",
+            "log-skeleton",
+        ] {
+            assert!(has_key(&elements, key), "首帧缺少完整框架元素 {key}");
+        }
+        assert!(!has_key(&elements, "startup-placeholder"), "旧整页等待占位必须删除");
+        assert!(!has_key(&elements, "empty-state"), "未确认不得显示空态");
+        assert!(!has_key(&elements, "tree-empty"), "未确认不得显示空树态");
+        assert!(!has_text(&elements, "正在启动主机…"));
+        assert!(!has_text(&elements, "正在连接 Host…"));
+        assert!(!has_text(&elements, "暂无活动会话"));
+        assert!(has_text(&elements, "恢复中"), "顶栏胶囊显示未知/恢复中");
+        assert!(!has_text(&elements, "已连接"), "未确认不得误报已连接");
+        assert_eq!(element_disabled(&elements, "new-session"), Some(true), "未知态禁用新建会话");
+    }
+
+    #[test]
+    fn startup_restores_layout_unknown_then_reconciles_without_rpc() {
+        let elements = render_view(restored_layout_state(), 1360.0, 860.0);
+        for key in [
+            "tab-s1",
+            "tab-s2",
+            "tab-s3",
+            "host-session-s1",
+            "host-session-s2",
+            "host-session-s3",
+            "split-pane-s3",
+        ] {
+            assert!(has_key(&elements, key), "恢复布局缺少 {key}");
+        }
+        assert!(!has_key(&elements, "content-skeleton"), "有恢复选中时直接展示标签与日志骨架");
+        assert!(!has_key(&elements, "empty-state"));
+        assert!(!has_key(&elements, "tree-empty"));
+        assert!(has_text(&elements, "恢复中"));
+        assert!(has_text(&elements, "状态未知"));
+        assert!(has_text(&elements, "正在恢复会话…"));
+        assert!(!has_text(&elements, "已连接"));
+        assert!(!has_text(&elements, "在线"));
+        assert!(!has_text(&elements, "离线"));
+        assert_eq!(element_disabled(&elements, "tab-close-s1"), Some(true), "未知态禁用关闭会话");
+        assert_eq!(element_disabled(&elements, "send-button"), Some(true), "未知态禁用发送");
+
+        // 未知态下所有设备/写操作都不产生 RPC。
+        let mut s = restored_layout_state();
+        let (tx, rx) = std::sync::mpsc::sync_channel(32);
+        s.host_cmd = Some(tx);
+        s.send = TextEdit::new("hi");
+        serial::send(&mut s);
+        ssh::request(&mut s, ssh::Op::Guard);
+        history::open(&mut s);
+        display::host_submit_inline_rename(&mut s, "s2", "new".into());
+        s.project_dialog.open_new();
+        display::submit_project_create(&mut s);
+        s.new_session_error = None;
+        display::submit_new_session(&mut s);
+        host_adapter::host_close_session(&mut s, "s2");
+        host_adapter::host_retry_session(&mut s, "s2");
+        host_adapter::host_open_rename(&mut s);
+        host_adapter::host_open_session_edit(&mut s, "s2");
+        host_adapter::host_open_project_rename(&mut s, "p1");
+        s.host_rename = Some(("s2".into(), TextEdit::new("new")));
+        host_adapter::host_submit_rename(&mut s);
+        s.project_rename_inline = Some(("p1".into(), TextEdit::new("P1")));
+        host_adapter::host_submit_project_rename(&mut s);
+        s.session_edit = Some(SessionEdit::open(&host_si("s2", "serial")));
+        host_adapter::host_submit_session_edit(&mut s);
+        assert!(rx.try_recv().is_err(), "未知态不得产生任何 RPC");
+        assert_eq!(
+            s.session_edit.as_ref().and_then(|edit| edit.error.as_deref()),
+            Some("本地服务恢复中")
+        );
+        assert_eq!(s.history.error.as_deref(), Some("本地服务恢复中"));
+        assert_eq!(
+            s.new_session_error.as_ref().map(|error| error.body.as_str()),
+            Some("本地服务恢复中")
+        );
+        assert_eq!(s.project_dialog.error.as_deref(), Some("本地服务恢复中"));
+
+        // 已有旧会话投影但未确认：点击激活也不得发 RPC。
+        let mut stale = host_state();
+        stale.host_sessions_loaded = false;
+        stale.host_sessions = vec![host_si("s1", "serial")];
+        stale.host_selected = Some("s1".into());
+        let (tx2, rx2) = std::sync::mpsc::sync_channel(8);
+        stale.host_cmd = Some(tx2);
+        assert!(host_adapter::activate_host_session(&mut stale, "s1"));
+        assert!(rx2.try_recv().is_err());
+        assert_eq!(stale.host_action_error.as_deref(), Some("本地服务恢复中"));
+
+        // Host 确认后按 sessions.list 对账：保留选中/tab/分栏方向，丢弃消失的 s3，追加 s4；不重连/不激活设备。
+        let mut s = restored_layout_state();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Status {
+                running: true,
+                version: "0.4.0".into(),
+            },
+        );
+        assert!(!startup::confirmed(&s), "仅 Status 运行中仍等 sessions.list");
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("s1", "serial"),
+                host_si("s2", "serial"),
+                host_si("s4", "serial"),
+            ]),
+        );
+        assert!(startup::confirmed(&s));
+        assert_eq!(s.host_selected.as_deref(), Some("s2"), "恢复的选中会话保留");
+        assert_eq!(
+            s.host_tabs,
+            vec!["s1".to_string(), "s2".to_string(), "s4".to_string()],
+            "保留存在 tab、丢弃消失 s3、追加新 s4"
+        );
+        assert_eq!(s.host_split.as_deref(), Some("s1"), "消失的分栏换成另一个 tab");
+        assert!(s.host_split_vertical, "分栏方向保留");
+        assert!(s.selected && s.tab_open);
+        assert!(rx.try_recv().is_err(), "对账不重连设备、不激活会话");
+        let elements = render_view(s, 1360.0, 860.0);
+        for key in ["tab-s1", "tab-s2", "tab-s4"] {
+            assert!(has_key(&elements, key), "对账后缺少 {key}");
+        }
+        assert!(!has_key(&elements, "tab-s3"));
+        assert!(has_text(&elements, "已连接"));
+        assert!(!has_text(&elements, "正在恢复会话…"));
+        assert!(!has_key(&elements, "startup-banner"));
+    }
+
+    #[test]
+    fn unknown_state_blocks_rpc_and_empty_state_only_after_confirmed_empty() {
+        let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_sessions.clear();
+        s.host_projects.clear();
+        s.host_tabs.clear();
+        s.host_selected = None;
+        s.selected = false;
+        s.tab_open = false;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(tx);
+        s.send = TextEdit::new("hi");
+        serial::send(&mut s);
+        ssh::request(&mut s, ssh::Op::Guard);
+        history::open(&mut s);
+        display::host_submit_inline_rename(&mut s, "s1", "x".into());
+        s.project_dialog.open_new();
+        display::submit_project_create(&mut s);
+        s.new_session_error = None;
+        display::submit_new_session(&mut s);
+        host_adapter::host_close_session(&mut s, "s1");
+        host_adapter::host_retry_session(&mut s, "s1");
+        host_adapter::host_open_rename(&mut s);
+        host_adapter::host_open_session_edit(&mut s, "s1");
+        host_adapter::host_open_project_rename(&mut s, "p1");
+        assert!(rx.try_recv().is_err(), "未知态不得产生任何 RPC");
+        assert_eq!(s.history.error.as_deref(), Some("本地服务恢复中"));
+        assert_eq!(s.project_dialog.error.as_deref(), Some("本地服务恢复中"));
+        assert_eq!(
+            s.new_session_error.as_ref().map(|error| error.body.as_str()),
+            Some("本地服务恢复中")
+        );
+        let elements = render_view(s, 1280.0, 820.0);
+        assert!(has_key(&elements, "content-skeleton"));
+        assert!(has_key(&elements, "tree-skeleton"));
+        assert!(!has_key(&elements, "empty-state"));
+        assert!(!has_key(&elements, "tree-empty"));
+        assert!(!has_text(&elements, "暂无活动会话"));
+
+        // 只有 Host 确认列表为空才显示空态。
+        let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_sessions.clear();
+        s.host_projects.clear();
+        s.host_tabs.clear();
+        s.host_selected = None;
+        s.selected = false;
+        s.tab_open = false;
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Status {
+                running: true,
+                version: "0.4.0".into(),
+            },
+        );
+        assert!(!startup::confirmed(&s));
+        apply_host_event(&mut s, host_source::HostEvent::Sessions(Vec::new()));
+        assert!(startup::confirmed(&s));
+        let elements = render_view(s, 1280.0, 820.0);
+        assert!(has_key(&elements, "empty-state"));
+        assert!(has_key(&elements, "tree-empty"));
+        assert!(!has_key(&elements, "content-skeleton"));
+        assert!(!has_text(&elements, "正在恢复会话…"));
+    }
+
+    #[test]
+    fn host_failure_preserves_content_and_recovery_withdraws_banner_and_diagnostics() {
+        let mut s = failed_host_state();
+        assert!(!startup::confirmed(&s));
+        assert_eq!(s.host_selected.as_deref(), Some("s1"), "失败保留选中");
+        assert_eq!(s.host_tabs, vec!["s1".to_string(), "s2".to_string()]);
+        assert_eq!(s.host_split.as_deref(), Some("s2"), "失败保留分栏");
+        assert_eq!(s.lines.len(), 2, "失败保留日志内容");
+        assert_eq!(s.host_sessions.len(), 2, "失败保留会话投影（未知态展示）");
+        let banner = display::startup_banner_state(&s).expect("失败提示条");
+        assert_eq!(banner.text, "本地服务连接失败");
+        assert!(banner.retry && banner.diagnostics);
+        let details = startup::diagnostics_lines(&s).join("\n");
+        assert!(details.contains("discovery 缺失"));
+
+        // 失败态渲染：内容保留 + 失败条（技术细节只在诊断面板）。
+        let elements = render_view(failed_host_state(), 1280.0, 820.0);
+        assert!(has_key(&elements, "startup-banner"));
+        assert!(has_key(&elements, "startup-retry"));
+        assert!(has_key(&elements, "startup-diagnostics-toggle"));
+        assert!(has_text(&elements, "本地服务连接失败"));
+        assert!(!has_text(&elements, "discovery 缺失"), "错误细节只在诊断入口");
+        assert!(has_key(&elements, "tab-s1"));
+        assert!(has_key(&elements, "tab-s2"));
+        assert!(has_key(&elements, "split-pane-s2"));
+        assert!(has_text(&elements, "line-one"), "失败不替换/清空现有日志内容");
+        assert!(!has_key(&elements, "empty-state"));
+        assert!(!has_key(&elements, "startup-placeholder"));
+
+        // 展开诊断后可见错误、锁/发现目录等细节。
+        let mut with_diag = failed_host_state();
+        startup::toggle_diagnostics(&mut with_diag);
+        let elements = render_view(with_diag, 1280.0, 820.0);
+        assert!(has_key(&elements, "startup-diagnostics"));
+        assert!(has_text(&elements, "discovery 缺失"));
+        assert!(has_text(&elements, "锁文件:"));
+        assert!(has_text(&elements, "发现目录:"));
+
+        // 恢复：自动撤下提示/诊断，选中/tabs/分栏/日志原地保留。
+        startup::toggle_diagnostics(&mut s);
+        assert!(s.startup_diag_open);
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Status {
+                running: true,
+                version: "0.4.0".into(),
+            },
+        );
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("s1", "serial"),
+                host_si("s2", "serial"),
+            ]),
+        );
+        assert!(startup::confirmed(&s));
+        assert!(!s.startup_diag_open, "恢复后自动收起诊断");
+        assert_eq!(display::startup_banner_state(&s), None, "恢复后撤下提示");
+        assert_eq!(s.host_selected.as_deref(), Some("s1"));
+        assert_eq!(s.host_tabs, vec!["s1".to_string(), "s2".to_string()]);
+        assert_eq!(s.host_split.as_deref(), Some("s2"));
+        assert_eq!(s.lines.len(), 2, "恢复对账不丢已有日志内容");
+    }
+
+    #[test]
+    fn retry_restarts_host_and_clears_failure_without_clearing_content() {
+        let mut s = failed_host_state();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        s.host_retry = Some(tx);
+        s.host_error = Some("host/spawn-failed".into());
+        s.now = 12.0;
+        let lines_before = s.lines.len();
+        let tabs_before = s.host_tabs.clone();
+        host_adapter::retry_host(&mut s);
+        assert!(rx.try_recv().is_ok(), "重试唤醒后台发现/启动线程");
+        assert_eq!(s.startup_retry_count, 1);
+        assert_eq!(s.host_error, None);
+        assert!(!s.host_running);
+        assert!(!s.host_sessions_loaded);
+        assert_eq!(s.lines.len(), lines_before, "重试不清空日志");
+        assert_eq!(s.host_tabs, tabs_before, "重试不清空布局");
+        assert_eq!(s.host_selected.as_deref(), Some("s1"));
+        let banner = display::startup_banner_state(&s).expect("重试中提示");
+        assert_eq!(banner.text, "本地服务正在恢复");
+        assert!(banner.retry && banner.diagnostics, ">10s 重试中仍保留重试/诊断入口");
+
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Status {
+                running: true,
+                version: "0.4.0".into(),
+            },
+        );
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("s1", "serial"),
+                host_si("s2", "serial"),
+            ]),
+        );
+        assert!(startup::confirmed(&s));
+        assert_eq!(display::startup_banner_state(&s), None);
+        assert_eq!(s.host_selected.as_deref(), Some("s1"));
+        assert_eq!(s.host_tabs, vec!["s1".to_string(), "s2".to_string()]);
+
+        // 隔离只读路径没有重试通道：重试只清状态、不 panic，数据面自行重读发现。
+        let mut legacy = host_state();
+        legacy.host_error = Some("old".into());
+        legacy.host_retry = None;
+        host_adapter::retry_host(&mut legacy);
+        assert_eq!(legacy.startup_retry_count, 1);
+        assert_eq!(legacy.host_error, None);
+    }
+
+    #[test]
+    fn poll_emits_hint_transitions_at_thresholds() {
+        let mut s = host_state();
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_sessions.clear();
+        s.host_tabs.clear();
+        s.host_selected = None;
+        s.selected = false;
+        s.tab_open = false;
+        s.startup_epoch = 0.0;
+        let mut tx = rune::Tx::default();
+        assert!(!poll(&mut s, 0.5, &mut tx), "0.5s 无提示不要求重绘");
+        assert_eq!(s.startup_hint_level, startup::HintLevel::None);
+        assert!(poll(&mut s, 1.0, &mut tx), "1s 轻提示触发重绘");
+        assert_eq!(s.startup_hint_level, startup::HintLevel::Light);
+        assert!(poll(&mut s, 3.0, &mut tx));
+        assert_eq!(s.startup_hint_level, startup::HintLevel::Recovering);
+        assert!(poll(&mut s, 10.0, &mut tx));
+        assert_eq!(s.startup_hint_level, startup::HintLevel::Retry);
+        assert!(!poll(&mut s, 11.0, &mut tx), "阈值不再变化时不重复标脏");
+
+        // 首拍把 now 对齐到进程启动时刻（测试无 PROCESS_START 时 offset=now → epoch=0）。
+        let mut s = host_state();
+        s.startup_epoch = f64::NAN;
+        poll(&mut s, 5.0, &mut tx);
+        assert!(s.startup_epoch.is_finite());
     }
 }
