@@ -201,3 +201,4 @@ PATH="/mnt/c/Users/Administrator/.cargo/bin:$PATH" cargo.exe build --offline --t
 
 后续跟进：[`followup-a2.md`](followup-a2.md)（专家意见跟进一-A：A2 现有记录核对与固定输入对照，结论：现有记录不足、固定输入对照非阻塞）。
 后续跟进：[`followup-official.md`](followup-official.md)（专家意见跟进二：正式包安装版 8513788 真实窗口/授权 Mac SSH 短联合验证；用户中途要求停止弹窗，按中断前落盘证据整理，最小化/SSH 部分已验证，慢显示/重连/串口等未验证）。
+正式包重建与覆盖安装：[`package-install-2.md`](package-install-2.md)（界面修正与会话编辑/项目原地改名正式包重建与覆盖安装，sourceHead 65a8c1d；仅打包/安装/静态核对，运行验证未做，待 owner 手动打开验证）。
