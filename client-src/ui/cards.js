@@ -3,8 +3,8 @@
 // Cards are pure renders over `snapshot` plus the model they are handed; the
 // drag handlers close over the model but never hold state of their own.
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
-import { BAUD_RATES, DEFAULT_PRESENCE_POLICY, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_PORT_MAX, SSH_PORT_MIN } from '../lib/model-constants.js';
-import { ABSENCE_TIMEOUT_CHOICES_MS, normalizePresencePolicy, sshKeyStatusLabelKey } from '../lib/model-normalizers.js';
+import { BAUD_RATES, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_PORT_MAX, SSH_PORT_MIN } from '../lib/model-constants.js';
+import { ABSENCE_TIMEOUT_CHOICES_MS, sshKeyStatusLabelKey } from '../lib/model-normalizers.js';
 import { textValue } from '../lib/values.js';
 import { ChevronGlyph, LayoutGlyph, PanelChevronGlyph, RefreshGlyph, SendGlyph, SerialLogIcon, SettingsGlyph, TerminalGlyph } from './glyphs.js';
 import { connectionErrorInfo, dotClassForState, formatPresenceDuration, kindLabel, presenceStatusBits, sanitizeId, tagClassForState, tagKeyForState } from './log-view.js';
@@ -355,7 +355,6 @@ function renderNewSessionCard(t, snapshot, logModel, card, portSnapshot) {
   const stage = card.stage === 'com' ? 'com' : 'choose';
   const ports = Array.isArray(portSnapshot.ports) ? portSnapshot.ports : [];
   const selectValue = card.path || '';
-  const presencePolicy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
   const errorInfo = card.error === null || card.error === undefined
     ? null
     : connectionErrorInfo(t, card.error.code);
@@ -445,19 +444,6 @@ function renderNewSessionCard(t, snapshot, logModel, card, portSnapshot) {
         },
           h('option', { value: '' }, t('newSessionPortPlaceholder')),
           portOptions.map(option => h('option', { value: option.path, key: option.path }, option.label)),
-        ),
-      ),
-      h('div', { className: 'dsl-field' },
-        h('label', { htmlFor: 'dsl-new-session-presence' }, t('presencePolicy')),
-        h('select', {
-          id: 'dsl-new-session-presence',
-          className: 'dsl-select',
-          value: presencePolicy,
-          'data-dsl-new-presence': 'true',
-          onChange: event => update({ presencePolicy: event.target.value }),
-        },
-          h('option', { value: 'strict' }, t('presenceStrict')),
-          h('option', { value: 'intermittent' }, t('presenceIntermittent')),
         ),
       ),
       h('div', { className: 'dsl-field' },
@@ -635,8 +621,6 @@ export function renderSessionCard(t, snapshot, portSnapshot, logModel, card, can
   const stateLabel = t(tagKeyForState(card.state));
   const portKindLabel = kindLabel(t, card.portKind);
   const baseName = card.name && card.name !== card.path ? card.name : portKindLabel;
-  const presencePolicy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
-  const intermittent = presencePolicy === 'intermittent';
   const offlineState = card.state === 'waiting-device' || card.state === 'ambiguous';
   const statusBits = presenceStatusBits(t, card);
   const subtitleParts = [baseName];
@@ -679,25 +663,7 @@ export function renderSessionCard(t, snapshot, portSnapshot, logModel, card, can
   }
   const connectDisabled = connecting || disconnecting;
   const stableIdText = typeof card.stableId === 'string' ? card.stableId : '';
-  const presencePolicyNode = h('div', { className: 'dsl-field' },
-    h('label', { htmlFor: `${idBase}-presence` }, t('presencePolicy')),
-    sessionCard
-      ? h('code', { id: `${idBase}-presence`, 'data-dsl-presence-policy': card.cardId }, t(
-        intermittent ? 'presenceIntermittent' : 'presenceStrict',
-      ))
-      : h('select', {
-        id: `${idBase}-presence`,
-        className: 'dsl-select',
-        value: presencePolicy,
-        disabled: connecting,
-        'data-dsl-presence-policy': card.cardId,
-        onChange: event => update({ presencePolicy: event.target.value }),
-      },
-        h('option', { value: 'strict' }, t('presenceStrict')),
-        h('option', { value: 'intermittent' }, t('presenceIntermittent')),
-      ),
-  );
-  const presenceStableIdNode = !intermittent ? null : h('div', { className: 'dsl-field' },
+  const presenceStableIdNode = h('div', { className: 'dsl-field' },
     h('label', { htmlFor: `${idBase}-stable-id` }, t('presenceStableId')),
     stableIdText !== ''
       ? h('code', {
@@ -720,7 +686,7 @@ export function renderSessionCard(t, snapshot, portSnapshot, logModel, card, can
           onChange: event => update({ stableId: event.target.value }),
         }),
   );
-  const presenceAbsenceNode = !intermittent || sessionCard ? null : h('div', { className: 'dsl-field' },
+  const presenceAbsenceNode = sessionCard ? null : h('div', { className: 'dsl-field' },
     h('label', { htmlFor: `${idBase}-absence` }, t('presenceAbsenceTimeout')),
     h('select', {
       id: `${idBase}-absence`,
@@ -858,7 +824,6 @@ export function renderSessionCard(t, snapshot, portSnapshot, logModel, card, can
         ),
       ),
       presenceStatusNode,
-      presencePolicyNode,
       presenceStableIdNode,
       presenceAbsenceNode,
       h('div', { className: 'dsl-field' },
@@ -1104,9 +1069,7 @@ function hoverDetailRows(t, card) {
   }
   pushRow('port', t('portLabel'), textValue(card.path));
   pushRow('serial', t('hoverSerialParams'), serialParamsLabel(t, card));
-  const policy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
-  pushRow('presence', t('presencePolicy'), t(policy === 'intermittent' ? 'presenceIntermittent' : 'presenceStrict'));
-  if (policy === 'intermittent') pushRow('stable', t('presenceStableId'), textValue(card.stableId));
+  pushRow('stable', t('presenceStableId'), textValue(card.stableId));
   pushRow('source', t('logViewerSource'), knownOriginLabel(t, card.origin));
   return rows;
 }

@@ -451,7 +451,6 @@ const P_SERIAL_OPEN = {
   rts: () => serialOpenProblem,
   dtr: () => serialOpenProblem,
   stableId: () => serialOpenProblem,
-  presencePolicy: () => serialOpenProblem,
   absenceTimeoutMs: () => serialOpenProblem,
   waitForDeviceMs: () => serialOpenProblem,
   reconnectDelaysMs: () => serialOpenProblem,

@@ -36,8 +36,6 @@ export const SSH_TERMINAL_DEFAULT_ROWS = 30;
 
 export const SEND_MODES = Object.freeze(['composer', 'cli']);
 
-export const DEFAULT_PRESENCE_POLICY = 'strict';
-
 export const DEFAULT_RECONNECT_DELAYS_MS = Object.freeze([250, 500, 1000, 2000, 5000, 10000]);
 
 export const DRAFT_CARD_PREFIX = 'port:';

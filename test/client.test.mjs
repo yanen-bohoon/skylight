@@ -1448,7 +1448,7 @@ test('a new COM session still requires selecting a detected port', async () => {
     0,
     'a new COM card cannot submit without a selected port',
   );
-  assert.match(flattenText(renderPanel(booted).tree), /COM port path is required/);
+  assert.match(flattenText(renderPanel(booted).tree), /COM port path or stable id is required/);
 });
 
 test('SSH login validates host/user/port and feature-detects an unavailable route', async () => {

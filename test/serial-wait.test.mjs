@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { SerialSession } from '../host/serial-session.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { ClientRegistry } from '../host/client-registry.js';
+import { SessionRegistry } from '../host/session-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 import { mcpResult } from '../host/mcp-face.js';
@@ -108,10 +109,11 @@ function makeSession({ id = 'wait-session-1', path = 'COM9', transport = new Fak
   return new SerialSession({ id, path, baudRate: 115200, transport, ...options });
 }
 
-function makeService() {
+function makeService({ registry } = {}) {
   const transports = [];
   let counter = 0;
   const service = new SerialLogService({
+    registry,
     idFactory: () => `serial-wait-${++counter}`,
     createSession: (options) => {
       const transport = new FakeTransport();
@@ -254,11 +256,11 @@ test('waitForPresence: non-matching current presence waits for the next transiti
   assert.equal(result.status, 'event');
   assert.equal(result.event.cursor, 2);
   assert.equal(result.event.type, 'offline');
-  assert.equal(result.event.state, 'error');
+  assert.equal(result.event.state, 'waiting-device');
   assert.equal(result.event.presence, 'offline');
   assert.equal(result.event.reason, 'device/offline');
-  assert.equal(result.event.lineCursor, 1);
-  assert.deepEqual(result.session, { id: 'presence-offline', path: 'COM10', state: 'error', presence: 'offline' });
+  assert.equal(result.event.lineCursor, 2);
+  assert.deepEqual(result.session, { id: 'presence-offline', path: 'COM10', state: 'open', presence: 'offline' });
 });
 
 test('waitForPresence: suspend/resume records only presence changes and scans retained events by cursor', async (t) => {
@@ -307,8 +309,8 @@ test('waitForPresence: lineCursor follows total log lines and does not advance o
   await session.noteDeviceLost('lost');
   const result = await pending;
   assert.equal(result.event.cursor, 2);
-  assert.equal(result.event.lineCursor, 2, 'one log line already existed when the offline event was recorded');
-  assert.equal(session.getSnapshot().lines.length, 1, 'presence events never append text lines');
+  assert.equal(result.event.lineCursor, 3, 'the offline workflow line is the last recorded line');
+  assert.equal(session.getSnapshot().lines.length, 2, 'the offline workflow line is a text line, presence events are not');
 });
 
 test('waitForPresence: timeout resolves with session snapshot fields', async (t) => {
@@ -406,16 +408,16 @@ test('waitForPresence: closing suppresses presence events while the transport re
   await waitFor(() => transport.closeStarted);
   // closing 中掉线：状态变化可见，但不允许新记 offline 事件。
   await session.noteDeviceLost('lost');
-  assert.equal(session.getState(), 'error');
+  assert.equal(session.getState(), 'connected', 'closing 期间不改写状态');
 
   const result = await session.waitForPresence({ event: 'offline', afterCursor: 1, timeoutMs: 25 });
   assertTimeoutShape(result, {
-    state: 'error',
-    presence: 'offline',
+    state: 'connected',
+    presence: 'online',
     id: 'presence-closing',
     path: 'COM16',
-    sessionState: 'error',
-    sessionPresence: 'offline',
+    sessionState: 'open',
+    sessionPresence: 'online',
   });
 
   transport.releaseClose();
@@ -462,7 +464,7 @@ test('waitForPresence: concurrent waiters share one transition and settle indepe
   const [legacy, first, second] = await Promise.all([onlineWaiter, presenceOnline, presenceDefault]);
   assert.equal(legacy.online, true);
   assert.equal(legacy.state, 'connected');
-  assert.equal(legacy.lastSeen, null);
+  assert.equal(Number.isFinite(legacy.lastSeen), true);
   assert.equal(first.event.cursor, 3);
   assert.equal(first.event.type, 'online');
   assert.equal(second.event.cursor, 3);
@@ -489,14 +491,14 @@ test('waitForOnline regression: same waiter primitive resolves, times out and re
   const online = await pending;
   assert.equal(online.online, true);
   assert.equal(online.state, 'connected');
-  assert.equal(online.lastSeen, null);
+  assert.equal(Number.isFinite(online.lastSeen), true);
 
   await session.suspendForFlash();
   const timedOut = await session.waitForOnline({ timeoutMs: 20 });
   assert.equal(timedOut.online, false);
   assert.equal(timedOut.timeout, true);
   assert.equal(timedOut.state, 'flashing');
-  assert.equal(timedOut.lastSeen, null);
+  assert.equal(Number.isFinite(timedOut.lastSeen), true);
 
   await session.close();
   const closed = await captureRejection(session.waitForOnline({ timeoutMs: 20 }));
@@ -510,7 +512,6 @@ test('waitForPresence: intermittent offline → online transition and ambiguous 
     path: '',
     baudRate: 115200,
     stableId: 'usb-wait-presence-1',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [5],
     resolvePort: async () => resolved,
     transportFactory: () => new FakeTransport(),
@@ -540,7 +541,6 @@ test('waitForPresence: intermittent offline → online transition and ambiguous 
     path: '',
     baudRate: 115200,
     stableId: 'usb-wait-presence-2',
-    presencePolicy: 'intermittent',
     resolvePort: async () => ({ ambiguous: true, matches: [{ path: 'COM32' }, { path: 'COM33' }] }),
     transportFactory: () => new FakeTransport(),
   });
@@ -637,11 +637,11 @@ test('serial.wait action: sessionId waits for a presence event and preserves ses
   assert.equal(event.value.status, 'event');
   assert.equal(event.value.event.cursor, 2);
   assert.equal(event.value.event.type, 'offline');
-  assert.equal(event.value.event.state, 'error');
+  assert.equal(event.value.event.state, 'waiting-device');
   assert.equal(event.value.event.presence, 'offline');
   assert.equal(event.value.event.reason, 'device/offline');
   assert.deepEqual(event.value.session, {
-    id: session.id, path: 'COM20', state: 'error', presence: 'offline',
+    id: session.id, path: 'COM20', state: 'open', presence: 'offline',
   });
 
   // 新开一条会话测试关闭等待：关闭时 waiter 被 reject，details 完整带回动作结果。
@@ -722,7 +722,8 @@ test('serial.wait action: timeout, afterCursor validation and cursor-expired kee
 });
 
 test('serial.wait action: stableId lookup never creates sessions; ambiguous stableId reports device/ambiguous', async (t) => {
-  const { service } = makeService();
+  const injectedRegistry = new SessionRegistry();
+  const { service } = makeService({ registry: injectedRegistry });
   t.after(() => service.dispose());
   const { registry } = makeRegistry();
   const tokenA = mcpToken(registry, PROJECT_A);
@@ -743,17 +744,28 @@ test('serial.wait action: stableId lookup never creates sessions; ambiguous stab
     path: 'COM23', baudRate: 115200, stableId: 'usb-stable-1', projectKey: PROJECT_A,
   });
   const found = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'usb-stable-1', event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'usb-stable-1', event: 'offline' }, 'mcp'),
     { token: tokenA },
   );
   assert.equal(found.ok, true);
   assert.equal(found.value.status, 'current');
-  assert.equal(found.value.presence, 'online');
+  assert.equal(found.value.presence, 'offline');
   assert.equal(found.value.session.id, session.id);
   assert.equal(found.value.session.path, 'COM23');
 
-  await service.open({ path: 'COM24', baudRate: 115200, stableId: 'usb-stable-dup', projectKey: PROJECT_A });
-  await service.open({ path: 'COM25', baudRate: 115200, stableId: 'usb-stable-dup', projectKey: PROJECT_A });
+  // 直接向注册表登记两条同身份会话（正常 open 会因身份冲突拒绝），验证查找端绝不静默挑一条。
+  for (const [id, path] of [['dup-a', 'COM24'], ['dup-b', 'COM25']]) {
+    injectedRegistry.add({
+      id, kind: 'serial',
+      session: {
+        getInfo: () => ({ id, path, baudRate: 115200, stableId: 'usb-stable-dup', state: 'waiting-device' }),
+        getState: () => 'waiting-device',
+        close: async () => {},
+        subscribe: () => () => {},
+      },
+      meta: { projectKey: PROJECT_A, origin: 'human', createdAt: 1 },
+    });
+  }
   const ambiguous = await dispatcher.dispatch(
     actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'usb-stable-dup', event: 'online' }, 'mcp'),
     { token: tokenA },

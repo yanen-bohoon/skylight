@@ -245,7 +245,7 @@ async function build(mode) {
     if (mode.newSession === 'com') {
       booted.logModel.chooseNewSessionKind('com');
       booted.logModel.selectNewSessionPort('COM18');
-      booted.logModel.updateNewSessionDraft({ presencePolicy: 'intermittent' });
+      booted.logModel.updateNewSessionDraft({ stableId: 'USB\\VID_303A&PID_1001\\PROTOTYPE' });
     }
   }
 

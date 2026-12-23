@@ -136,7 +136,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'sessions.retry': [['sessionId', 'string', true]],
   'serial.open': [['path', 'string', false], ['baudRate', 'integer', false], ['dataBits', 'integer', false],
     ['parity', 'string', false], ['stopBits', 'integer', false], ['flow', 'string', false], ['rts', 'boolean', false],
-    ['dtr', 'boolean', false], ['stableId', 'string', false], ['presencePolicy', 'string', false],
+    ['dtr', 'boolean', false], ['stableId', 'string', false],
     ['absenceTimeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false], ['reconnectDelaysMs', 'array', false],
     ['autoReconnect', 'boolean', false], ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
     ['name', 'string', false]],
@@ -261,7 +261,7 @@ const DEFAULTED_VALUES = Object.freeze({ 'ssh.read:mode': 'screen' });
 
 /**
  * 契约本身是"条件必填"的两个参数（不是缺陷）：
- *  - `serial.open` 的 `path`：`presencePolicy:'intermittent'` 时可空；
+ *  - `serial.open` 的 `path`：给 stableId 时可空；
  *  - `sessions.activate` 的 `sessionId`：允许 `null`（"没有活动会话"）。
  */
 const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:sessionId']);
@@ -976,7 +976,7 @@ test('returns: value keys match the frozen return shape per action (table-driven
  */
 const SERIAL_OPEN_SPEC_PARAMS = Object.freeze([
   'path', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
-  'stableId', 'presencePolicy', 'absenceTimeoutMs', 'waitForDeviceMs', 'reconnectDelaysMs',
+  'stableId', 'absenceTimeoutMs', 'waitForDeviceMs', 'reconnectDelaysMs',
   'autoReconnect', 'maxLines', 'maxBytes',
 ]);
 /** `parseSerialOpenOptions` 认得的键（词表自己那一份，不许被动作层加宽）。 */
@@ -1011,7 +1011,6 @@ test('open: name is the only added open param; project and agent are not params'
     rts: true,
     dtr: true,
     stableId: 'usb-1',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 500,
     waitForDeviceMs: 500,
     reconnectDelaysMs: [10],
@@ -1285,7 +1284,7 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
   // 必填参数缺失：逐动作、逐参数都只报 session/validation-failed。
   //
   // 三个条件边界（契约本身如此，不是缺陷）：
-  //  - `serial.open` 的 `path` 是**条件必填**（`presencePolicy:'intermittent'` 时可空）；
+  //  - `serial.open` 的 `path` 是**条件必填**（给 stableId 时可空）；
   //  - `sessions.activate` 的 `sessionId` 允许 `null`（"没有活动会话"）；
   //  - `serial.flash` 的 `action`：字段级契约是 `flash-tool.PARAMETERS`，缺必填项由它自己报
   //    `flash/invalid-plan`（§4.4 C："完整字段以 PARAMETERS 为唯一契约"）。动作层再拦一遍

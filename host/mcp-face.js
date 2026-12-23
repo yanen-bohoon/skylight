@@ -84,8 +84,8 @@ const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe, plan, flash
   + 'Example: serial_flash({project:"d",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait for presence on existing session; never creates a session; afterCursor is '
-  + 'event.cursor, never serial_read.nextCursor; current match gives status:"current", observedAt, never the '
-  + 'call time; no session needs serial_open presencePolicy:"intermittent"+stableId. '
+  + 'event.cursor, not serial_read.nextCursor; current match gives status:"current", observedAt, never the call time; '
+  + 'use serial_open for a session that survives offline and recover automatically. '
   + 'Example: serial_wait({project:"d",sessionId:"s1"}) → {ok,status:"current",observedAt}.';
 
 /**
@@ -168,7 +168,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_open',
-    description: 'Open serial; name optional; presencePolicy:"intermittent"+stableId; warnings []. '
+    description: 'Open/reuse one persistent session; name optional; warnings []; offline recovers; stableId optional. '
       + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}) → {ok,session}.',
     inputSchema: withProject({
       type: 'object',
@@ -179,17 +179,13 @@ const TOOL_DEFINITIONS = [
         stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES], description: 'Default 1.' },
         parity: { type: 'string', enum: PARITY_ENUM, description: 'Default "none".' },
         name: nameSchema,
-        presencePolicy: {
-          type: 'string',
-          description: '"strict" (default) or "intermittent".',
-        },
         stableId: {
           type: 'string',
-          description: 'Required with intermittent.',
+          description: 'Stable device identity used for reuse and reconnect.',
         },
       },
-      // port 的必填性取决于 presencePolicy（间歇会话可只凭 stableId 等设备），在
-      // toolArgumentProblem 里判；schema 的静态 required 只留 baudRate。
+      // port 与 stableId 至少给一个，在 toolArgumentProblem 里判；
+      // schema 的静态 required 只留 baudRate。
       required: ['baudRate'],
     }),
   },
@@ -707,7 +703,7 @@ function debugScalarProblem(schema, args) {
 }
 
 /**
- * schema 表达不了的跨字段规则：显式 `project`、serial_open 的 port 与间歇设备约束、
+ * schema 表达不了的跨字段规则：显式 `project`、serial_open 的 port/stableId 至少其一、
  * serial_wait 的 sessionId/stableId 二选一与取值范围。
  */
 export function toolArgumentProblem(tool, args) {
@@ -727,14 +723,9 @@ export function toolArgumentProblem(tool, args) {
     if (scalar !== null) return scalar;
   }
   if (tool?.name === 'serial_open') {
-    const policy = args?.presencePolicy;
-    if (policy !== undefined && policy !== 'strict' && policy !== 'intermittent') {
-      return 'argument presencePolicy must be "strict" or "intermittent"';
-    }
-    // 间歇会话可以只凭 stableId 等设备；严格会话必须有端口。
-    if (policy !== 'intermittent' && (typeof args?.port !== 'string' || args.port.trim() === '')) {
-      return 'missing required argument port';
-    }
+    const hasPort = typeof args?.port === 'string' && args.port.trim() !== '';
+    const hasStableId = typeof args?.stableId === 'string' && args.stableId.trim() !== '';
+    if (!hasPort && !hasStableId) return 'missing required argument port or stableId';
     return null;
   }
   if (tool?.name === 'serial_read') {

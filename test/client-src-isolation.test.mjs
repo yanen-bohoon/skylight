@@ -71,7 +71,6 @@ const CALLS = [
     includeFilter: 'a',
     excludeFilter: '',
   }]],
-  ['lib/model-normalizers.js', 'normalizePresencePolicy', [undefined]],
   ['lib/model-normalizers.js', 'presenceAttempt', ['3']],
   ['lib/model-normalizers.js', 'draftSendState', []],
   ['lib/model-normalizers.js', 'normalizeSshProfile', [{}]],

@@ -499,7 +499,7 @@ test('project scope: wait-online lands the new session in the caller project', a
   const exec = { session: { id: 'dsh-a' } };
 
   const first = await tool.execute(
-    { action: 'wait-online', presencePolicy: 'intermittent', stableId: 'stable-a' },
+    { action: 'wait-online', stableId: 'stable-a' },
     exec,
   );
   assert.equal(first.ok, true);
@@ -518,7 +518,7 @@ test('project scope: wait-online lands the new session in the caller project', a
   assert.equal(written.ok, true, 'write can reach the session wait-online just opened');
 
   const second = await tool.execute(
-    { action: 'wait-online', presencePolicy: 'intermittent', stableId: 'stable-a' },
+    { action: 'wait-online', stableId: 'stable-a' },
     exec,
   );
   assert.equal(second.created, false, 'a second wait-online reuses the session instead of opening another');

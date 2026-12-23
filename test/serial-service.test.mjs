@@ -7,7 +7,7 @@ import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
 /** openedAt 是主机时钟，不稳定；其余字段逐字比。 */
 function strip(entry) {
-  const { openedAt, ...rest } = entry;
+  const { openedAt, lastSeen, offlineSince, reconnectAttempt, ...rest } = entry;
   assert.equal(Number.isInteger(openedAt), true, 'openedAt 是主机时钟，投影里永不为空');
   return rest;
 }
@@ -985,7 +985,7 @@ test('SerialLogService detects a disappearing intermittent port through the cata
     },
   });
 
-  await service.open({ path: 'COM19', baudRate: 115200, presencePolicy: 'intermittent', stableId: 'usb-19' });
+  await service.open({ path: 'COM19', baudRate: 115200, stableId: 'usb-19' });
   ports.length = 0;
   await new Promise((resolve) => setTimeout(resolve, 2300));
 
@@ -1008,7 +1008,6 @@ test('SerialLogService does not guess another device with the same VID/PID', asy
   await service.open({
     path: 'COM19',
     baudRate: 115200,
-    presencePolicy: 'intermittent',
     stableId: 'esp32-two',
   });
 

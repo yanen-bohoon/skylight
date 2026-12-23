@@ -53,7 +53,7 @@ const TOOL_ACTIONS = {
 const TOOL_PARAMETERS = {
   serial_status: ['project'],
   serial_list: ['project'],
-  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'presencePolicy', 'stableId'],
+  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId'],
   serial_write: ['project', 'sessionId', 'text'],
   serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'maxLines', 'waitMs', 'include'],
   serial_close: ['project', 'sessionId'],
@@ -229,36 +229,30 @@ test('tools: explicit project is required and validated on every tool', () => {
   assert.equal(face.rpcRequest('serial_list', { project: ' UNCategorized ' }).params.projectKey, 'UNCategorized');
 });
 
-test('tools: serial_open exposes intermittent-device fields with a conditional port rule', () => {
+test('tools: serial_open exposes one persistent session with identity binding', () => {
   const tool = byName().get('serial_open');
   const props = tool.inputSchema.properties;
-  assert.equal(props.presencePolicy.type, 'string');
   assert.equal(props.stableId.type, 'string');
-  assert.ok(!tool.inputSchema.required.includes('presencePolicy'));
   assert.ok(!tool.inputSchema.required.includes('stableId'));
 
-  // 严格会话必须有端口；间歇会话可以只凭 stableId 等设备。
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200 }), 'missing required argument port');
+  // 端口与稳定身份至少给一个，且没有第二个在线策略开关。
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200 }), 'missing required argument port or stableId');
   assert.equal(
-    face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200, presencePolicy: 'intermittent', stableId: 'USB\\VID_303A&PID_1001\\X' }),
+    face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200, stableId: 'USB\\VID_303A&PID_1001\\X' }),
     null,
   );
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, port: 'COM20', baudRate: 115200, presencePolicy: 'intermittent' }), null);
-  assert.match(
-    face.toolArgumentProblem(tool, { project: PROJECT, port: 'COM20', baudRate: 115200, presencePolicy: 'sometimes' }) ?? '',
-    /presencePolicy/,
-  );
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, port: 'COM20', baudRate: 115200 }), null);
+  assert.equal('presencePolicy' in props, false);
 
   // 两个字段原样进 serial.open 的参数（port → path 的改名照旧，project → projectKey）。
   const rpc = face.rpcRequest('serial_open', {
     project: PROJECT,
-    port: 'COM20', baudRate: 115200, presencePolicy: 'intermittent', stableId: 'USB\\VID_303A&PID_1001\\X',
+    port: 'COM20', baudRate: 115200, stableId: 'USB\\VID_303A&PID_1001\\X',
   });
   assert.equal(rpc.action, 'serial.open');
   assert.equal(rpc.params.projectKey, PROJECT);
   assert.ok(!Object.hasOwn(rpc.params, 'project'));
   assert.equal(rpc.params.path, 'COM20');
-  assert.equal(rpc.params.presencePolicy, 'intermittent');
   assert.equal(rpc.params.stableId, 'USB\\VID_303A&PID_1001\\X');
 });
 
@@ -457,10 +451,10 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   assert.match(waitDesc, /event\.cursor/);
   assert.match(waitDesc, /serial_read\.nextCursor/);
   // MCP 面没有 serial_session 入口：等一个可能尚无会话的设备必须走
-  // serial_open(presencePolicy:"intermittent" + stableId) → serial_wait 两步。
+  // serial_open(stableId) → serial_wait 两步。
   assert.doesNotMatch(waitDesc, /serial_session/);
   assert.match(waitDesc, /serial_open/);
-  assert.match(waitDesc, /presencePolicy/);
+  assert.match(waitDesc, /recover automatically/);
   assert.match(waitDesc, /status:"current"/);
   assert.match(waitDesc, /observedAt/);
   assert.match(waitDesc, /never the call time/);

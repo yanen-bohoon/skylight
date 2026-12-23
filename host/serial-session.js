@@ -15,7 +15,6 @@ import {
   DEFAULT_STOP_BITS,
   FLOW_VALUES,
   PARITY_VALUES,
-  PRESENCE_POLICIES,
   STOP_BITS_VALUES,
   parseSerialConfigureOptions,
 } from './serial-open-options.js';
@@ -34,7 +33,7 @@ const WRITE_FAILED = 'session/write-failed';
 const DEVICE_OFFLINE = 'device/offline';
 const DEVICE_TIMEOUT = 'device/timeout';
 const DEVICE_AMBIGUOUS = 'device/ambiguous';
-const OPEN_STATES = ['connecting', 'connected', 'reconnecting', 'flashing', 'resuming', 'waiting-device', 'ambiguous'];
+const ACTIVE_OPEN_STATES = ['connecting', 'connected', 'flashing', 'resuming'];
 const TRANSIENT_OPEN_CODES = ['port/not-found', 'port/open-failed', 'device/offline'];
 const DEVICE_REAPPEAR_EVENT_KIND = 'presence';
 const DEVICE_OFFLINE_EVENT = '设备离线，等待重新出现';
@@ -252,7 +251,6 @@ export class SerialSession {
   #statsLastAt = 0;
   #statsLastBytes = 0;
   #statsLastLines = 0;
-  #autoReconnect = false;
   #stableId = null;
   #resolvePort = null;
   #reconnectDelaysMs = [...DEFAULT_RECONNECT_DELAYS_MS];
@@ -262,8 +260,6 @@ export class SerialSession {
   #manualClose = false;
   #closing = false;
   #suspendedForFlash = false;
-  #presencePolicy = 'strict';
-  #presencePolicyExplicit = false;
   #absenceTimeoutMs = 0;
   #absenceTimer = null;
   #waitForDeviceMs = 0;
@@ -311,7 +307,6 @@ export class SerialSession {
     resolvePort,
     reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
     writeTimeoutMs = 5000,
-    presencePolicy,
     absenceTimeoutMs = 0,
     waitForDeviceMs = 0,
     maxLines = 100000,
@@ -322,23 +317,12 @@ export class SerialSession {
     if (typeof id !== 'string' || id.length === 0) {
       throw new TypeError('SerialSession requires a non-empty id');
     }
-    if (presencePolicy !== undefined && !PRESENCE_POLICIES.includes(presencePolicy)) {
-      throw new SerialSessionError('session/validation-failed', `presencePolicy must be one of ${PRESENCE_POLICIES.join(', ')}`);
-    }
-
     const hasPath = typeof path === 'string' && path.length > 0;
-    this.#presencePolicy = presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
-    this.#presencePolicyExplicit = presencePolicy !== undefined;
-    if (!hasPath && this.#presencePolicy !== 'intermittent') {
-      throw new TypeError('SerialSession requires a non-empty path');
+    const hasStableId = typeof stableId === 'string' && stableId.length > 0;
+    if (!hasPath && !hasStableId) {
+      throw new TypeError('SerialSession requires a non-empty path or stableId');
     }
-    this.#stableId = typeof stableId === 'string' && stableId.length > 0 ? stableId : null;
-    if (this.#presencePolicy === 'intermittent' && this.#stableId === null) {
-      throw new SerialSessionError(
-        'session/validation-failed',
-        'intermittent presencePolicy requires a stableId',
-      );
-    }
+    this.#stableId = hasStableId ? stableId : null;
 
     this.id = id;
     this.path = hasPath ? path : '';
@@ -361,7 +345,6 @@ export class SerialSession {
       : DEFAULT_STATS_INTERVAL_MS;
     this.#fixedTransport = transport ?? null;
     this.#transportFactory = transportFactory ?? null;
-    this.#autoReconnect = autoReconnect === true || this.#presencePolicy === 'intermittent';
     this.#resolvePort = typeof resolvePort === 'function' ? resolvePort : null;
     this.#reconnectDelaysMs = normalizeReconnectDelays(reconnectDelaysMs);
     this.#writeTimeoutMs = Number.isFinite(writeTimeoutMs) && writeTimeoutMs > 0 ? Math.floor(writeTimeoutMs) : 5000;
@@ -390,21 +373,12 @@ export class SerialSession {
     if (this.chip !== null) info.chip = this.chip;
     if (this.vendorId !== null) info.vendorId = this.vendorId;
     if (this.productId !== null) info.productId = this.productId;
-    if (this.#presencePolicy === 'intermittent' || this.#presencePolicyExplicit) {
-      info.presencePolicy = this.#presencePolicy;
-    }
-    if (this.#presencePolicy === 'intermittent') {
-      info.state = this.#state;
-      info.lastSeen = this.#lastSeen;
-      info.offlineSince = this.#offlineSince;
-      info.reconnectAttempt = this.#reconnectAttempt;
-      info.absenceTimeoutMs = this.#absenceTimeoutMs;
-    }
+    info.state = this.#state;
+    info.lastSeen = this.#lastSeen;
+    info.offlineSince = this.#offlineSince;
+    info.reconnectAttempt = this.#reconnectAttempt;
+    info.absenceTimeoutMs = this.#absenceTimeoutMs;
     return info;
-  }
-
-  getPresencePolicy() {
-    return this.#presencePolicy;
   }
 
   getState() {
@@ -647,24 +621,34 @@ export class SerialSession {
   }
 
   /**
-   * Reopen the original serial path after a flash operation. This always
-   * restores the session to connected on success or error on failure while
-   * preserving the existing listeners and buffered lines.
+   * Reopen the transport after a flash operation. The session id, log buffer,
+   * subscribers and WebSocket stay intact. On failure the session is preserved
+   * in `waiting-device` with automatic recovery, or `ambiguous` if identity
+   * cannot be resolved uniquely.
    */
   async resumeAfterFlash() {
     this.#flushFlashOutput();
     this.#suspendedForFlash = false;
     this.#setState('resuming');
 
+    const resolved = await this.#resolveTarget();
+    if (resolved?.ambiguous === true) {
+      this.#enterAmbiguous(resolved);
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(resolved));
+    }
+    if (resolved === null) {
+      const error = new SerialSessionError(DEVICE_OFFLINE, '设备离线，等待重新出现');
+      this.#enterWaitingDevice(error.message);
+      throw error;
+    }
+    this.path = resolved.path;
+    if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) this.baudRate = resolved.baudRate;
+
     const transport = this.#createTransport();
     if (transport === null || typeof transport.open !== 'function') {
       const error = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
-      if (this.#presencePolicy === 'intermittent') {
-        this.#enterWaitingDevice(error.message);
-        throw new SerialSessionError(DEVICE_OFFLINE, error.message);
-      }
-      this.#setState('error', error.message);
-      throw error;
+      this.#enterWaitingDevice(error.message);
+      throw new SerialSessionError(DEVICE_OFFLINE, error.message);
     }
 
     this.#transport = transport;
@@ -676,24 +660,22 @@ export class SerialSession {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       this.#markSeen();
+      this.#reconnectAttempt = 0;
       this.#offlineSince = null;
+      this.#lossAnnounced = false;
+      this.#lastErrorCode = null;
       this.#cancelAbsenceTimer();
       this.#setState('connected');
       this.#startStats();
       return this;
     } catch (error) {
-      this.#detachTransport();
-      this.#transport = null;
-      try {
-        if (typeof transport.close === 'function') await transport.close();
-      } catch {
-        // Preserve the original resume failure.
-      }
+      await this.#discardTransport(transport);
       const normalized = normalizeOpenError(error);
-      if (this.#presencePolicy === 'intermittent') {
+      if (TRANSIENT_OPEN_CODES.includes(normalized.code)) {
         this.#enterWaitingDevice(normalized.message);
         throw new SerialSessionError(DEVICE_OFFLINE, normalized.message);
       }
+      this.#lastErrorCode = normalized.code;
       this.#setState('error', normalized.message);
       throw normalized;
     }
@@ -774,8 +756,7 @@ export class SerialSession {
         } catch {
           // The transport is already gone; keep the original write error.
         }
-        if (this.#presencePolicy === 'intermittent') this.#enterWaitingDevice(message);
-        else this.#setState('error', message, code);
+        this.#enterWaitingDevice(message);
       }
       throw new SerialSessionError(code, message, {
         cause: error instanceof Error ? error.name : undefined,
@@ -789,8 +770,15 @@ export class SerialSession {
     return { bytesWritten: buffer.length };
   }
 
+  /**
+   * Open the one persistent session kind. With `waitForDeviceMs` = 0 an absent
+   * device returns a preserved `waiting-device` session that recovers
+   * automatically; a positive budget waits for the stable identity to appear
+   * and rejects with `device/timeout` if it never does. Multiple matches are
+   * never guessed (the session enters `ambiguous`).
+   */
   async open() {
-    if (OPEN_STATES.includes(this.#state)) {
+    if (ACTIVE_OPEN_STATES.includes(this.#state)) {
       throw new SerialSessionError('session/already-open', `Session ${this.id} is already open`);
     }
 
@@ -806,52 +794,6 @@ export class SerialSession {
     this.#lastErrorCode = null;
     this.#setState('connecting');
 
-    if (this.#presencePolicy === 'intermittent') {
-      return this.#openIntermittent();
-    }
-    return this.#openStrict();
-  }
-
-  async #openStrict() {
-    const transport = this.#createTransport();
-    if (transport === null || typeof transport.open !== 'function') {
-      const error = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
-      this.#setState('error', error.message);
-      throw error;
-    }
-
-    this.#transport = transport;
-    this.#attachTransport(transport);
-
-    try {
-      await transport.open();
-      if (typeof transport.setSignals === 'function') {
-        await transport.setSignals({ dtr: this.dtr, rts: this.rts });
-      }
-      this.#setState('connected');
-      this.#startStats();
-      return this;
-    } catch (error) {
-      this.#detachTransport();
-      this.#transport = null;
-      try {
-        if (typeof transport.close === 'function') await transport.close();
-      } catch {
-        // Preserve the original open failure.
-      }
-      const normalized = normalizeOpenError(error);
-      this.#setState('error', normalized.message);
-      throw normalized;
-    }
-  }
-
-  /**
-   * Intermittent open. With `waitForDeviceMs` = 0 the request returns a
-   * pending `waiting-device` session even when the device is asleep; with a
-   * positive budget it waits for the stable id to appear or rejects with
-   * `device/timeout`. Multiple matches are never guessed.
-   */
-  async #openIntermittent() {
     const waitMs = this.#waitForDeviceMs;
     const deadline = waitMs > 0 ? Date.now() + waitMs : 0;
     let attempt = 0;
@@ -862,31 +804,20 @@ export class SerialSession {
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
       }
 
-      let resolved = null;
-      if (this.#resolvePort !== null) {
-        try {
-          resolved = await this.#resolvePort();
-        } catch {
-          resolved = null;
-        }
-      } else if (this.path.length > 0) {
-        resolved = { path: this.path };
-      }
-
+      const resolved = await this.#resolveTarget();
       if (this.#manualClose || this.#closing) {
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
       }
-      if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
+      if (resolved?.ambiguous === true) {
         this.#enterAmbiguous(resolved);
         throw new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(resolved));
       }
 
-      const targetPath = resolved !== null && resolved !== undefined && typeof resolved.path === 'string' && resolved.path.length > 0
-        ? resolved.path
-        : (this.#resolvePort === null && this.path.length > 0 ? this.path : null);
-
-      if (targetPath !== null) {
-        this.path = targetPath;
+      if (resolved !== null) {
+        this.path = resolved.path;
+        if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
+          this.baudRate = resolved.baudRate;
+        }
         const transport = this.#createTransport();
         if (transport === null || typeof transport.open !== 'function') {
           lastError = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
@@ -895,16 +826,24 @@ export class SerialSession {
           this.#attachTransport(transport);
           try {
             await transport.open();
+            if (this.#manualClose || this.#closing) {
+              await this.#discardTransport(transport);
+              throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+            }
             if (typeof transport.setSignals === 'function') {
               await transport.setSignals({ dtr: this.dtr, rts: this.rts });
             }
             this.#markSeen();
-            this.#offlineSince = null;
             this.#reconnectAttempt = 0;
+            this.#offlineSince = null;
+            this.#lossAnnounced = false;
+            this.#lastErrorCode = null;
+            this.#cancelAbsenceTimer();
             this.#setState('connected');
             this.#startStats();
             return this;
           } catch (error) {
+            if (error?.code === 'session/closed') throw error;
             await this.#discardTransport(transport);
             lastError = normalizeOpenError(error);
           }
@@ -934,6 +873,23 @@ export class SerialSession {
     this.#lastErrorCode = DEVICE_TIMEOUT;
     this.#setState('error', error.message, DEVICE_TIMEOUT);
     throw error;
+  }
+
+  /**
+   * Resolve the current port for this session. Returns `{path}` on a unique
+   * match, `{ambiguous:true, matches}` on multiple candidates, or `null` when
+   * the device is absent. A path-only session (no stableId, no resolvePort)
+   * always targets its fixed path.
+   */
+  async #resolveTarget() {
+    if (this.#resolvePort !== null) {
+      try {
+        return await this.#resolvePort();
+      } catch {
+        return null;
+      }
+    }
+    return this.path.length > 0 ? { path: this.path } : null;
   }
 
   /** Enter the pending `waiting-device` state for an initially absent device. */
@@ -1078,26 +1034,15 @@ export class SerialSession {
       throw error;
     }
     const failure = outcome.error ?? new SerialSessionError(
-      outcome.unresolved && this.#presencePolicy === 'intermittent' ? DEVICE_OFFLINE : OPEN_FAILED,
+      outcome.unresolved ? DEVICE_OFFLINE : OPEN_FAILED,
       outcome.unresolved ? '重新打开串口时设备不在线' : '重新打开串口失败',
     );
-    if (this.#presencePolicy === 'intermittent') {
-      this.#reconnectAttempt = 0;
-      this.#lossAnnounced = false;
-      this.#onlineAnnounced = false;
-      this.#offlineSince = this.#offlineSince ?? Date.now();
-      this.#enterWaitingDevice(failure.message);
-      throw new SerialSessionError(DEVICE_OFFLINE, failure.message);
-    }
-    if (this.#autoReconnect) {
-      this.#lastErrorCode = failure.code ?? OPEN_FAILED;
-      this.#scheduleReconnect(generation, 0);
-      throw normalizeConfigureError(failure);
-    }
-    this.#lastErrorCode = failure.code ?? OPEN_FAILED;
-    this.#stopStats();
-    this.#setState('error', failure.message, failure.code);
-    throw normalizeConfigureError(failure);
+    this.#reconnectAttempt = 0;
+    this.#lossAnnounced = false;
+    this.#onlineAnnounced = false;
+    this.#offlineSince = this.#offlineSince ?? Date.now();
+    this.#enterWaitingDevice(failure.message);
+    throw new SerialSessionError(DEVICE_OFFLINE, failure.message);
   }
 
   async close() {
@@ -1131,43 +1076,27 @@ export class SerialSession {
 
   /**
    * Report that the physical device disappeared during a flash or probe
-   * operation. An intermittent session becomes a preserved `waiting-device`
-   * session; a strict session reports an error.
+   * operation. The session is preserved in `waiting-device` and recovers when
+   * the device returns.
    *
    * @param {string} [reason]
    * @returns {Promise<string>} the resulting session state
    */
   async noteDeviceLost(reason = '烧录期间设备离线') {
     const message = typeof reason === 'string' && reason.length > 0 ? reason : '烧录期间设备离线';
-    if (this.#presencePolicy === 'intermittent') {
-      if (this.#suspendedForFlash) {
-        this.#suspendedForFlash = false;
-        this.#flushFlashOutput();
-        this.#flush();
-        this.#reconnectAttempt = 0;
-        this.#lossAnnounced = false;
-        this.#onlineAnnounced = false;
-        this.#enterWaitingDevice(message);
-        return this.#state;
-      }
-      if (this.#state === 'connected' || this.#state === 'connecting') {
-        this.#handleTransportLoss(message, true);
-        return this.#state;
-      }
-      return this.#state;
-    }
-
+    if (this.#manualClose || this.#closing) return this.#state;
     if (this.#suspendedForFlash) {
       this.#suspendedForFlash = false;
       this.#flushFlashOutput();
       this.#flush();
-      this.#lastErrorCode = DEVICE_OFFLINE;
-      this.#setState('error', message, DEVICE_OFFLINE);
+      this.#reconnectAttempt = 0;
+      this.#lossAnnounced = false;
+      this.#onlineAnnounced = false;
+      this.#enterWaitingDevice(message);
       return this.#state;
     }
-    if (this.#state === 'connected') {
-      this.#lastErrorCode = DEVICE_OFFLINE;
-      this.#setState('error', message, DEVICE_OFFLINE);
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      this.#handleTransportLoss(message, true);
     }
     return this.#state;
   }
@@ -1544,65 +1473,40 @@ export class SerialSession {
     // waiting-device → 重连，日志里凭空多出「设备离线 / 设备重新上线」两条。
     // 真正拔掉设备时 close/error 会由驱动另行发出，仍走下面的掉线路径。
     if (normalized.code === 'session/write-failed') return;
-    if (this.#presencePolicy === 'intermittent') {
-      if (this.#state === 'connected' || this.#state === 'connecting') {
-        this.#handleTransportLoss(normalized.message, true);
-        return;
-      }
-      if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
-      this.#lastErrorCode = normalized.message;
-      this.#setState('error', normalized.message);
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      this.#handleTransportLoss(normalized.message, true);
       return;
     }
-    if (this.#autoReconnect && this.#state === 'connected') {
-      this.#beginReconnect(normalized.message, true);
-      return;
-    }
+    if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
+    this.#lastErrorCode = normalized.message;
     this.#setState('error', normalized.message);
   }
 
   #handleClose() {
     if (this.#suspendedForFlash || this.#state === 'reconnecting' || this.#manualClose || this.#closing) return;
 
-    if (this.#presencePolicy === 'intermittent') {
-      if (this.#state === 'connected' || this.#state === 'connecting') {
-        this.#handleTransportLoss(DEVICE_OFFLINE_EVENT);
-        return;
-      }
-      if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
-      if (this.#state === 'disconnected' || this.#state === 'error') return;
-      this.#flush();
-      this.#stopStats();
-      this.#setState('disconnected');
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      this.#handleTransportLoss(DEVICE_OFFLINE_EVENT);
       return;
     }
-
-    if (this.#autoReconnect && (this.#state === 'connecting' || this.#state === 'connected')) {
-      this.#beginReconnect();
-      return;
-    }
+    if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
     if (this.#state === 'disconnected' || this.#state === 'error') return;
-    // 句柄已经随驱动消失：监听解绑之外还要把 transport 摘掉。留着它的唯一后果，
-    // 是之后的 close() 去关一个已经关掉的端口（`Port is not open`）→ 会话永远关不掉。
-    this.#detachTransport();
-    this.#transport = null;
     this.#flush();
     this.#stopStats();
     this.#setState('disconnected');
   }
 
   #markSeen() {
-    if (this.#presencePolicy !== 'intermittent') return;
     this.#lastSeen = Date.now();
   }
 
   /**
-   * Handle the loss of an intermittent transport: keep the session, its
-   * subscribers and its buffer; enter `waiting-device`; and start a bounded
-   * backoff discovery loop keyed by the stable id.
+   * Handle the loss of a transport: keep the session, its subscribers and its
+   * buffer; enter `waiting-device`; and start a bounded backoff discovery loop
+   * keyed by the stable id.
    */
   #handleTransportLoss(message, releaseTransport = false) {
-    if (this.#presencePolicy !== 'intermittent' || this.#manualClose || this.#closing || this.#suspendedForFlash) return;
+    if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
 
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
@@ -1634,7 +1538,6 @@ export class SerialSession {
   }
 
   #enterWaitingDevice(message, { generation = null, announceLoss = true } = {}) {
-    if (this.#presencePolicy !== 'intermittent') return;
     let current = generation;
     if (current === null) {
       this.#reconnectGeneration += 1;
@@ -1681,8 +1584,7 @@ export class SerialSession {
   }
 
   #isPresenceCurrent(generation) {
-    return this.#presencePolicy === 'intermittent'
-      && generation === this.#reconnectGeneration
+    return generation === this.#reconnectGeneration
       && !this.#manualClose
       && !this.#closing
       && !this.#suspendedForFlash
@@ -1853,8 +1755,14 @@ export class SerialSession {
     }
   }
 
+  /**
+   * Controlled reopen for `configure()` framing changes: the generation and
+   * cancellation bookkeeping stay shared with the normal recovery loop, but
+   * `defer` leaves the first attempt to `#reconnectOnce` so its result can be
+   * returned directly to the caller.
+   */
   #beginReconnect(message, releaseTransport = false, { force = false, defer = false } = {}) {
-    if (this.#suspendedForFlash || (!this.#autoReconnect && !force) || this.#manualClose || this.#closing) {
+    if (this.#suspendedForFlash || !force || this.#manualClose || this.#closing) {
       return null;
     }
 
@@ -1878,22 +1786,12 @@ export class SerialSession {
     }
 
     this.#setState('reconnecting', message);
-    if (!defer) this.#scheduleReconnect(generation, 0);
+    if (!defer) this.#schedulePresenceAttempt(generation, 0);
     return generation;
   }
 
   #isReconnectCurrent(generation) {
     return generation === this.#reconnectGeneration && !this.#manualClose && !this.#closing && !this.#suspendedForFlash;
-  }
-
-  #scheduleReconnect(generation, attempt) {
-    if (!this.#isReconnectCurrent(generation)) return;
-    const delays = this.#reconnectDelaysMs;
-    const delay = attempt < delays.length ? delays[attempt] : delays[delays.length - 1];
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      void this.#attemptReconnect(generation, attempt);
-    }, delay);
   }
 
   #cancelReconnect() {
@@ -1903,26 +1801,10 @@ export class SerialSession {
     }
   }
 
-  async #attemptReconnect(generation, attempt) {
-    if (!this.#isReconnectCurrent(generation)) return;
-    const outcome = await this.#reconnectOnce(generation);
-    if (outcome.ok || outcome.stale) return;
-    if (!this.#isReconnectCurrent(generation)) return;
-
-    if (outcome.ambiguous) {
-      const message = this.#ambiguousMessage(outcome.resolved);
-      this.#reconnectGeneration += 1;
-      this.#cancelReconnect();
-      this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
-      return;
-    }
-    this.#scheduleReconnect(generation, attempt + 1);
-  }
-
   /**
    * 单次重连尝试：解析目标端口（有 resolvePort 走发现；固定路径会话回落
    * 到当前 path）、用 `#createTransport()` 按当前会话字段建 transport 并打开。
-   * 返回结果而不是自己排下一次重试，供 `#attemptReconnect` 与受控重开共用。
+   * 返回结果而不是自己排下一次重试，供受控重开（configure）与恢复循环共用。
    */
   async #reconnectOnce(generation, { keepBaudRate = false } = {}) {
     if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
@@ -2192,14 +2074,12 @@ export class SerialSession {
     const frame = { type: 'state', state };
     if (message !== undefined) frame.message = message;
     if (code !== undefined) frame.code = code;
-    if (this.#presencePolicy === 'intermittent') {
-      // Additive presence metadata so the panel can show the migrated path,
-      // offline duration, and reconnect attempts without another RPC.
-      frame.path = this.path;
-      frame.lastSeen = this.#lastSeen;
-      frame.offlineSince = this.#offlineSince;
-      frame.reconnectAttempt = this.#reconnectAttempt;
-    }
+    // Additive presence metadata so the panel can show the migrated path,
+    // offline duration, and reconnect attempts without another RPC.
+    frame.path = this.path;
+    frame.lastSeen = this.#lastSeen;
+    frame.offlineSince = this.#offlineSince;
+    frame.reconnectAttempt = this.#reconnectAttempt;
     this.#emit(frame);
     // 先记录本次状态迁移对应的 presence 事件，再 settle waiter：同一 tick 的
     // 迁移若满足等待条件，事件优先于关闭/超时返回。

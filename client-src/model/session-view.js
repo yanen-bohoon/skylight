@@ -6,7 +6,7 @@
 
 import { filterLogLines } from '../lib/model-helpers.js';
 import {
-  DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, EMPTY_SEND_DRAFT, LOG_ROW_HEIGHT,
+  DEFAULT_RECONNECT_DELAYS_MS, EMPTY_SEND_DRAFT, LOG_ROW_HEIGHT,
 } from '../lib/model-constants.js';
 import { isPresenceState, isWriteBlockedState, sessionFilterCount } from '../lib/model-normalizers.js';
 import { followsLogTail } from './serial-log-viewport.js';
@@ -94,7 +94,6 @@ export function buildSessionView(record, { portFor, offlineDurationMs }) {
     baudRate: isSsh ? 0 : record.baudRate,
     kind: isSsh ? 'ssh' : record.kind,
     stableId: record.stableId,
-    presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
     absenceTimeoutMs: Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0,
     reconnectDelaysMs: Array.isArray(record.reconnectDelaysMs)
       ? Object.freeze([...record.reconnectDelaysMs])
@@ -223,7 +222,6 @@ export function createEmptySessionView() {
       baudRate: DEFAULT_BAUD_RATE,
       kind: '',
       stableId: '',
-      presencePolicy: DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: 0,
       reconnectDelaysMs: DEFAULT_RECONNECT_DELAYS_MS,
       lastSeen: null,

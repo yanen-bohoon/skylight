@@ -171,21 +171,20 @@ serial_list({ "project": "demo" })
 
 ### serial_open
 
-把串口打开为 Host 会话，与人类面板共享同一个句柄。
+打开或复用唯一的持久串口会话，与人类面板共享同一个句柄。设备离线时会话仍保留，Host 自动恢复；主动 close 才停止重连。Agent 不需要选择在线策略。
 
 **参数**
 
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `port` | string | 条件 | — | 端口路径，如 `"COM3"`；`strict` 会话必填，`intermittent` 可省略 |
+| `port` | string | 条件 | — | 端口路径，如 `"COM3"`；`port` 与 `stableId` 至少给一个 |
 | `baudRate` | integer | 是 | — | 波特率，如 `115200` |
 | `dataBits` | integer | 否 | 8 | 枚举 `5/6/7/8` |
 | `stopBits` | integer | 否 | 1 | 枚举 `1/2` |
 | `parity` | string | 否 | `"none"` | 枚举 `none/even/odd/mark/space` |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符；省略用默认名 |
-| `presencePolicy` | string | 否 | `"strict"` | `"strict"` 或 `"intermittent"` |
-| `stableId` | string | 条件 | — | 稳定设备身份；`presencePolicy` 为 `"intermittent"` 时必填 |
+| `stableId` | string | 条件 | — | 稳定设备身份（PnP id / 序列号），用于复用会话与跨 COM 号自动恢复；身份不明或冲突时禁止自动接管 |
 
 **返回**
 
@@ -202,7 +201,7 @@ serial_list({ "project": "demo" })
 
 ```json
 serial_open({ "project": "demo", "port": "COM3", "baudRate": 115200 })
-serial_open({ "project": "demo", "baudRate": 115200, "presencePolicy": "intermittent", "stableId": "USB\\VID_303A&PID_1001\\X" })
+serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&PID_1001\\X" })
 ```
 
 ### serial_write
@@ -478,7 +477,7 @@ serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmw
 | `timeoutMs` | integer | 否 | 30000 | 1..60000 |
 
 `sessionId` 与 `stableId` **必须正好提供一个**。设备可能还没有会话时，先调用
-`serial_open({ presencePolicy:"intermittent", stableId, baudRate })` 建立间歇会话，再 `serial_wait`。
+`serial_open({ stableId, baudRate })` 建立持久会话（设备可离线），再 `serial_wait`。
 
 **返回（三种成功结局）**
 
@@ -583,15 +582,15 @@ serial_close({ "project": "demo", "sessionId": "serial-1" })
 每一步的失败都以 `{ok:false, error:{code,...}}` + `isError:true` 返回；`session/not-found` 通常表示
 会话已关闭或不属于本项目。
 
-### 间歇设备：先建会话，再等 presence
+### 离线设备：先建会话，再等 presence
 
 ```json
-serial_open({ "project": "demo", "baudRate": 115200, "presencePolicy": "intermittent", "stableId": "USB\\VID_303A&PID_1001\\X" })
+serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&PID_1001\\X" })
 serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "online" })
 serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "afterCursor": 6 })
 ```
 
-`serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标。
+`serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标，离线时 `serial_read`/`serial_snapshot` 可读历史，`serial_write` 立即报错且不缓存，`serial_wait` 与 `serial_flash` 各自独立超时。
 
 ### SSH open → exec → close
 

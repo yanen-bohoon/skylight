@@ -50,7 +50,6 @@ function flashTool({ state = 'connected', waitOnline = null } = {}) {
       path: current === 'waiting-device' ? '' : 'COM7',
       baudRate: 115200,
       stableId: 'dw-stable',
-      presencePolicy: 'intermittent',
       state: current,
     }),
     getState: () => current,
@@ -123,7 +122,7 @@ function waitingSession({ state = 'waiting-device', onWait = null } = {}) {
     state,
     waitCalls: [],
     getInfo() {
-      return { id: 'session-pending', path: 'COM18', baudRate: 115200, stableId: 'dw-stable', presencePolicy: 'intermittent', state: this.state };
+      return { id: 'session-pending', path: 'COM18', baudRate: 115200, stableId: 'dw-stable', state: this.state };
     },
     getState() {
       return this.state;
@@ -186,7 +185,7 @@ function logSession({ state = 'waiting-device' } = {}) {
       return this.state;
     },
     getInfo() {
-      return { id: 'log-session', path: 'COM18', baudRate: 115200, stableId: 'dw-stable', presencePolicy: 'intermittent', state: this.state };
+      return { id: 'log-session', path: 'COM18', baudRate: 115200, stableId: 'dw-stable', state: this.state };
     },
     getSnapshot() {
       return { type: 'snapshot', session: this.getInfo(), lines: [], droppedLines: 0 };

@@ -32,7 +32,6 @@ function record(overrides = {}) {
     baudRate: 115200,
     kind: 'native',
     stableId: 'COM18',
-    presencePolicy: 'strict',
     absenceTimeoutMs: 0,
     reconnectDelaysMs: [250, 500],
     lastSeen: null,

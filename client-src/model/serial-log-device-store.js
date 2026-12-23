@@ -46,7 +46,6 @@ export function normalizeDeviceEntry(value) {
     entry.stableId = textValue(value.stableId);
     entry.baudRate = Number.isInteger(value.baudRate) && value.baudRate > 0 ? value.baudRate : DEFAULT_BAUD_RATE;
     entry.kind = value.kind === 'native' || value.kind === 'bridge' ? value.kind : 'unknown';
-    entry.presencePolicy = value.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
     entry.dataBits = [5, 6, 7, 8].includes(value.dataBits) ? value.dataBits : 8;
     entry.parity = value.parity === 'even' || value.parity === 'odd' ? value.parity : 'none';
     entry.stopBits = value.stopBits === 2 ? 2 : 1;

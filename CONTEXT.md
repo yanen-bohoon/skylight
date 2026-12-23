@@ -22,7 +22,7 @@ Skylight（明窗）的领域词汇。工程类技能在写 issue、重构提案
 - **原始字节日志（raw log）** — 与 `lines.ndjson` 并行的 RX 字节管线：`raw.bin`（未解码/未换行的原始 chunk）、`raw.index.ndjson`（每批 `{t,o,f,l}`）、`raw.meta.json`（计数与 `gaps`）。`streamOffset` 是含丢失字节的逻辑流偏移，`fileOffset` 是文件偏移；无丢失时相等。每会话默认上限 256 MiB，项目总容量与文本日志共用；raw 打开/写失败只让 raw 不可用，不影响会话与文本日志。对外的分页读工具是 `serial_raw_read`。
 - **ESP-IDF 解析（EspLogParser）** — 把一行日志拆成级别、设备时间、TAG 与消息；无法识别时原样返回。唯一实现在 `host/esp-log.js`，由 `scripts/sync-esp-log.mjs` 内联进 Client；改完必须重跑脚本并让漂移测试通过。
 - **来源标记（source）** — 每条日志行的归属：`serial`/`device`（设备）、`flash`（esptool）、`agent`（AI 时间线）、`human`（人工输入）。
-- **存在策略（presencePolicy）** — `strict`：设备消失即错误；`intermittent`：会话跨离线保留，进入 `waiting-device` 等待设备重新出现。
+- **持久串口会话（统一在线行为）** — 会话跨离线保留，进入 `waiting-device` 并自动恢复；离线可读写历史，发送立即报 `device/offline`，主动关闭才停止重连。
 - **串口操作代理（serial CLI）** — Skylight 独占全部串口会话，`scripts/serial-cli.mjs` 供 Agent 后台脚本通过独立主机的动作面（`POST /rpc`，token 保护）执行 `status/open/close/read/write/ssh-*/tail/flash`；脚本不直接打开 COM，也不产生聊天通知。旧本地桥 `host/serial-cli-bridge.js` 与旧扁平 RPC 已删除（item 86）。
 - **设备（device）** — 可连接的目标：COM 口身份（`stableId`/`path`）或 SSH 端点（`host:port` + 认证）。由 `client-src/model/serial-log-device-store.js` 持久化，供「设备管理」使用。**与历史会话记录是两种东西**：历史记录是一次会话的日志，设备是连接信息；删历史不删设备，删设备不删历史。
 - **可见范围（scope level）** — 调用方能看多少：`global`（全部）/ `project`（当前工作区）/ `session`（当前会话）。一个设置同时作用于设备、会话、归档和历史，因为四者都走同一个 `entryVisible(记录, scope)`。**未知的等级落回 `project`，不是 `global`**；`session` 级别下没有调用方会话 id 时**匹配不到任何记录**，而不是放行全部。
