@@ -67,7 +67,7 @@ D:\rune-target\debug\rune-cjk-smoke.exe --snap cjk.png --scale 1
 | `evidence/r4/` | R4 整改：Standards 2 分层拆分与投影去重、逐项复验（cargo/node/img-diff/npm、专家反例前后、S01 命令前后、纯色区、哈希清单、快照/交互抽查）；说明见 `REPORT.md`、`复验清单.md` |
 | `evidence/perf-p0/` | P0 隔离：慢 WS 消费者/落盘积压不暂停串口采集；设计、删除/审计、隔离回归与前后基准；说明见 `perf-p0/README.md` |
 | `evidence/perf-p1/` | P1 性能改造（含独立复核返工 F1–F4/N1–N9）：每会话有界事件总线/公平调度与溢出记账/代次重置/空队列回收、局部刷新实际边界、后台 VT 锁外解析与代次校验/非阻塞投递、控制/SSH 溢出可见与 Raw 恢复、自适应合帧、隐藏暂停绘制；含设计/删除清单/grep 证明、单测与隔离 fake Host headless 运行指标；说明见 `README.md` |
-| `evidence/perf-p2/` | P2 性能改造：主副栏统一行内容/行缓存/虚拟行与旧行路径删除、终端网格行签名与缓存、失效/容量/双栏洪泛/树对齐/前后对比与边界；含设计、删除清单与 grep 证明、单测/构建/护栏摘要、前后运行日志与静态/分栏树；说明见 `README.md` |
+| `evidence/perf-p2/` | P2 性能改造：主副栏共用行渲染管线/共享行渲染（非功能对等：副栏仍限 120 行、滚轮 no-op、SSH 占位）与旧行路径删除、终端网格行签名与缓存、失效/容量/双栏洪泛/树对齐/前后对比与边界；含设计、删除清单与 grep 证明、单测/构建/护栏摘要、前后运行日志与静态/分栏树；说明见 `README.md` |
 | `evidence/perf-final/` | 合并树最终独立复核（item 156，done-means ④）：交付链与前置复核闭合、旧逻辑独立 grep 残留审计、全量/守卫/cargo/warnings/headless/真实 Host+Rune 联合复跑与未验边界；结论见 `perf-final/README.md` |
 | `screenshots/` | S01/S04/S05 安装版 0.4.0 实拍（深色闸门）；S02/S06 及 `-light` 为对照；R01–R08 为面板形态参考（非 0.4.0 壳） |
 

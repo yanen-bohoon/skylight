@@ -211,9 +211,9 @@ GPU 取 `GPUProcessMemory` 的 Dedicated/Shared；滚动抓 Rune `frame cpu` p50
 | 模块 | 行数 | 职责 |
 |---|---:|---|
 | `main.rs` | 3997 | 共享 `State` 聚合格、场景/夹具、`poll`、P1 事件泵送/隐藏状态、P2 行缓存/VT 行缓存与 key 版本、R3 env-gated 帧日志、`main`、测试 |
-| `display.rs` | 9250 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉；P2 主/副栏统一行入口与虚拟行、副栏滚轮 no-op 视口、VT 行缓存入口、视图外壳 memo |
+| `display.rs` | 9250 | 展示层：`view`、顶栏/侧栏/树/日志视口/弹层/抽屉；P2 主/副栏共用行入口与虚拟行、副栏滚轮 no-op 视口、VT 行缓存入口、视图外壳 memo |
 | `log_model.rs` | 451 | 日志模型：稳定 `seq` 行（`Rc<str>` 行文本）、追加/溢出、暂停/复制/搜索/HEX 投影与格式化、夹具行 |
-| `rows.rs` | 995 | P2 统一行管线：不可变 `RowContent` 投影、`RowKey`/`RowLineKey`、有界 O(1) LRU `RowCache`（行元素 512 / 内容 4096）、`VtRowCache`（2048）与统计 |
+| `rows.rs` | 995 | P2 共用行渲染管线：不可变 `RowContent` 投影、`RowKey`/`RowLineKey`、有界 O(1) LRU `RowCache`（行元素 512 / 内容 4096）、`VtRowCache`（2048）与统计 |
 | `event_hub.rs` | 1062 | P1 总线：每会话独立有界队列 + 控制队列、公平轮转/自适应合帧、按会话溢出记账/代次重置/空队列回收 |
 | `vt.rs` | 1154 | P1/P2 后台 VT：独立解析线程、有界输入队列（UI 非阻塞投递）、锁外解析/快照构建、代次校验快照、`VtRun.text: Arc<str>` 与每行 FNV-1a 签名（item 159 起仅 SSH 终端使用） |
 | `host_adapter.rs` | 965 | Host 适配：事件来源/代次/连接过滤、日志/状态投影、按区域脏标记、`lines_revision`/行缓存清理、订阅 drops 清理/ProjectsList latch |
@@ -239,9 +239,10 @@ readonly/overflow 等既有守卫与 P1/P2 新增用例全过；JS 护栏 37/37�
 - 自适应到达率：`poll` 的到达率时间窗下限为 1/60s，避免相邻帧把 1 个事件算成 1000/s 的假尖峰。
 - 隔离复跑：`SKYLIGHT_P1_METRICS=1` 输出 `P1_METRICS ...` 指标行；r2 复跑 fake Host headless `renders=27/240`（r1 返工 29/240，修复回环前 183/240），`projects.list=1`、`queue_drops=0/0`，静态场景 `renders=0`；证据与 R-F1/R-F2/非阻塞项逐条处置见 `../evidence/perf-p1/README.md`。
 
-## P2 性能改造（2026-12-22）：主副栏统一增量渲染
+## P2 性能改造（2026-12-22）：主副栏共用行渲染管线（共享行渲染；非功能对等）
 
-- 统一行管线（`rows.rs` + `display.rs::log_row_el`）：主日志与分栏副栏共用同一 `RowCache` 实例和同一行入口 `log_row_el`，行内容先经 `cached_content`（`RowContent`，主题无关；普通文本直接 `Rc::clone(&line.text)` 零拷贝，ANSI 颜色码/ESP 解析/折行高度只算一次）。`RowKey` 包含作用域、`ContentKey`（行 `identity`/hex/parse/wrap_cols）、`RowLineKey`（主日志 `seq`、副栏会话 `id`）、字体、时间/级别列、深浅主题、选中、搜索词；`RowCache` 为固定容量 O(1) LRU（哈希索引 + 侵入式双向链表，访问/替换/淘汰/retain 均 O(1)）：行元素 512、内容 4096；主题变化只清行元素保留内容，会话切换/清空/重置/pane-clear 清空全部。
+- 口径：主副栏只共用行渲染管线/行缓存（共享行渲染），**不是主副栏功能对等**：副栏仍限最新 ≤120 行、滚轮 no-op、SSH 副栏仍为占位「SSH 终端」。
+- 共用行渲染管线（`rows.rs` + `display.rs::log_row_el`）：主日志与分栏副栏共用同一 `RowCache` 实例和同一行入口 `log_row_el`，行内容先经 `cached_content`（`RowContent`，主题无关；普通文本直接 `Rc::clone(&line.text)` 零拷贝，ANSI 颜色码/ESP 解析/折行高度只算一次）。`RowKey` 包含作用域、`ContentKey`（行 `identity`/hex/parse/wrap_cols）、`RowLineKey`（主日志 `seq`、副栏会话 `id`）、字体、时间/级别列、深浅主题、选中、搜索词；`RowCache` 为固定容量 O(1) LRU（哈希索引 + 侵入式双向链表，访问/替换/淘汰/retain 均 O(1)）：行元素 512、内容 4096；主题变化只清行元素保留内容，会话切换/清空/重置/pane-clear 清空全部。
 - 虚拟行与 key：主日志 `log_viewport_inner` 改用 `virtual_rows_key_with`（key 回调 `emit_log_key` 输出 `log-{seq}`，栈缓冲无分配）并保留 `virtual_rows_append_only` / `virtual_rows_version(log_key_revision)` / `virtual_row_heights_version((parse_on, hex_view, wrap_cols, log_key_revision))` / `virtual_document_copy`；副栏 `split_pane_inner` 仍取最新 ≤120 行窗口，改用 `virtual_rows_key_with`（key 回调 `emit_split_key` 输出旧语义 `split-line-{会话}-{缓冲枚举下标}`），`virtual_rows_version(lines_revision)`，不再每帧构建全部 120 行。行根 key 由虚拟行运行时按回调写入（缓存行不内嵌 key）。
 - 失效拓扑：`log_key_revision` 只在行身份拓扑变化时递增（活动日志溢出丢弃、reset/load/clear、pane-clear；普通 append 不递增），`SessionBuffer.lines_revision` 只在副栏行集合/顺序变化时递增（不随状态更新）；行高缓存版本同时包含 `parse_on`/`hex_view`/`log_wrap_cols`/`log_key_revision`，同长度重置/会话切换改变行文本后高度会重算；`begin_render_frame(dark)` 在主题切换时清行元素/VT 行缓存；`clear_log_row_cache` 在会话切换/清空/重置时清主副栏行缓存。旧 `SessionBuffer.revision` 已删除。
 - 视图外壳 memo：保留 `memo("log", ...)`、`memo("split-pane-{id}", ...)`、`memo("ssh-vt-grid", ...)` 仅作为“输入未变则复用整棵视图外壳”的门卫；旧逐行 `memo(format!("log-row-{seq}"), ...)`、旧 `rendered_log_text`、旧 `log-extra` 分支、旧副栏直接循环 `text(line.text.to_string())` 已全部删除，行元素统一只经 `log_row_el`/`RowCache`（VT 只经 `vt_row`/`VtRowCache`）。

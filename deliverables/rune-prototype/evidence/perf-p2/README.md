@@ -1,4 +1,4 @@
-# P2 性能改造证据：主副栏统一增量渲染（Rune 侧，含 A1 返工）
+# P2 性能改造证据：主副栏共用行渲染管线/共享行渲染（非功能对等：副栏仍限 120 行、滚轮 no-op、SSH 占位；Rune 侧，含 A1 返工）
 
 - 分支：`rune-recon`；基线：`8aabe77`（P1 r2 最终 + P1 复核 + Host P0 合入）；P2 初版提交：`69ca8ca`；返工提交：`8abc25c`（独立复核 `REVIEW-p2.md`）之后新增提交（新 SHA 见 `worker_done`，`REVIEW-p2.md` 未修改）。
 - 范围：仅 Rune 侧 `deliverables/rune-prototype/app/src/{rows.rs,display.rs,main.rs,log_model.rs,vt.rs,host_adapter.rs}`、`app/README.md`、根 `README.md`、`scripts/b2-fake-host.mjs`（可选洪泛参数，默认行为不变）与 `evidence/perf-p2/**`；未改 `host/**`、`test/**`、`mcp/**`，未改 `Cargo.toml`（无新依赖），未改归档/分段 gzip/raw index；未动任何 REVIEW 文件。
@@ -7,7 +7,8 @@
 
 ## 0. 结论摘要
 
-- 新增 `rows.rs` 统一行管线：`RowContent`（主题无关、普通行共享 `LogLine.text: Rc<str>`）、`ContentKey`/`RowKey`/`RowLineKey`、`RowCache`（行元素 512 / 内容 4096，本轮把 `LruMap` 从 O(n) 扫描改为哈希索引 + 侵入式双向链表 O(1) LRU）、`VtRowCache`（2048 LRU）；主日志与副栏共用同一 `RowCache` 和同一行入口 `log_row_el`。
+- 口径：本 P2 只是主副栏共用行渲染管线/共享行渲染（共用 `RowCache` 与行入口），**不是主副栏功能对等**：副栏仍限最新 ≤120 行、滚轮 no-op、SSH 副栏仍为占位「SSH 终端」。
+- 新增 `rows.rs` 共用行渲染管线：`RowContent`（主题无关、普通行共享 `LogLine.text: Rc<str>`）、`ContentKey`/`RowKey`/`RowLineKey`、`RowCache`（行元素 512 / 内容 4096，本轮把 `LruMap` 从 O(n) 扫描改为哈希索引 + 侵入式双向链表 O(1) LRU）、`VtRowCache`（2048 LRU）；主日志与副栏共用同一 `RowCache` 和同一行入口 `log_row_el`。
 - 主日志与副栏都改为可见行 + overscan 虚拟行（`virtual_rows_key_with`，overscan 0.5/0.25）；副栏仍限制最新 ≤120 行、保留文案/样式/`split-line-{id}-{idx}` key 语义；旧逐行 `memo(format!("log-row-{seq}"), ...)`、`rendered_log_text`、`log-extra`、副栏直接循环与 `buffer.revision` 已删除。主栏行高缓存版本补入 `log_key_revision`（`(parse_on, hex_view, wrap_cols, key_revision)`），同长度重置/会话切换后离屏行改高会重算。
 - **A1 返工**：保留 `split-log-{id}` 的 `.scroll()` 虚拟行视口（树中仍为 `clips:true` + `split-rows-{id}` 包装），在视口根部挂消耗型 `.on_wheel(split_wheel_noop)`（返回 `true`）、`.overscroll_behavior(OverscrollBehavior::None)`、`.scroll_drag_pointer_kinds(std::iter::empty::<rune::PointerKind>())`；无新增可见/可拖拽滚动条。滚轮在副栏上恢复 Rune 基线 no-op、不串滚；`r2-split-v` + `split-wheel.json`（两次 wheel at `(1000,400)` dy=-360）复跑：基线 8aabe77 与 P2 返工滚轮前后副栏可见行均 `split-line-s2-0..36`（37 行）、主栏均 `log-0..23`（24 行），行 rect/key/顺序不变。
 - 终端网格：后台 `VtSnapshot` 增加每行 FNV-1a 签名，UI 经 `vt_row`/`VtRowCache` 只重建变化行；24×80 光标移动仅重建 1 行（misses 25 / hits 47），400×1000 大网格初始 400 行后单行变化仅重建 1 行（misses 401 / hits 799）；UI 线程不解析。
@@ -16,7 +17,7 @@
 
 ## 1. 设计与新入口/数据流（主副栏/VT 共享）
 
-### 1.1 统一行内容与行缓存（`app/src/rows.rs`，995 行）
+### 1.1 共享行内容与行缓存（`app/src/rows.rs`，995 行）
 
 - `RowScope{Main,Split}` / `ContentKey{scope,identity,hex,parse,wrap_cols}`（`rows.rs:30-47`）：内容投影只依赖行 `identity` 与投影选项，与主题、选中、搜索无关。
 - `RowContent`（`rows.rs:89-99`）：`display: Rc<str>`、`color_spans: Rc<[ColorSpan]>`（ANSI 颜色码偏移，主题映射留到行元素构建）、`parsed: Option<ParsedRow>`（ESP `device_time`/`tag` 只解析一次）、`level`、`source`、`row_height`、`hex`、`scope`。`build_content`（`rows.rs:106-187`）：
@@ -26,9 +27,9 @@
 - `LruMap`（`rows.rs:266-422`）：固定容量 O(1) LRU（`HashMap<K,usize>` + `Vec<Option<LruNode<K,V>>>` 槽位 + 空闲表 + 侵入式双向链表 head/tail）；`get_touch`/`insert`（替换踢到表头、满容量淘汰表尾并复用槽位）/`retain`/`clear` 均为 O(1) 或与条目数线性无关的链表操作，不再全表扫描 `min_by_key`。`RowCache`（`rows.rs:439-552`）沿用容量 512（行元素）/4096（内容），`get_row`/`insert_row`/`get_content`/`insert_content` 分别统计主/副栏与内容命中/未命中/淘汰；`begin_frame(dark)` 仅在深浅主题变化时清行元素（`theme_clears`，保留内容投影）；`clear()` 同时清行元素与内容（`row_clears`），会话切换/清空/重置调用。
 - `VtRowCache`（`rows.rs:566-650`）：`VT_ROW_CACHE_CAPACITY=2048`；键 `{pane: Serial|Ssh, generation, row, cols, signature, dark}`；`note_generation` 只清该面板旧代次条目（`generation_purges`），`begin_frame` 主题变化清空，`clear` 重置代次；命中/未命中分面板统计。
 
-### 1.2 主日志/副栏统一行入口（`app/src/display.rs`，9250 行）
+### 1.2 主日志/副栏共用行入口（`app/src/display.rs`，9250 行）
 
-- 统一入口 `log_row_el`（`display.rs:3173-3206`）：先 `cached_content`（`display.rs:3162`）拿 `Rc<RowContent>`；主栏计算搜索命中区间（`highlight_ranges`，命中才把词条放入 `RowKey.highlight`）；按 `RowKey` 查 `s.row_cache.borrow_mut().get_row`，命中直接 `entry.el.clone()`；未命中按 `RowScope` 调 `build_split_row_el`（`display.rs:3208`）或 `build_main_row_el`（`display.rs:3218`）并入缓存。行根 key **不再**在 builder 内写死，统一由虚拟行 key 回调写入（见下）。
+- 共用入口 `log_row_el`（`display.rs:3173-3206`）：先 `cached_content`（`display.rs:3162`）拿 `Rc<RowContent>`；主栏计算搜索命中区间（`highlight_ranges`，命中才把词条放入 `RowKey.highlight`）；按 `RowKey` 查 `s.row_cache.borrow_mut().get_row`，命中直接 `entry.el.clone()`；未命中按 `RowScope` 调 `build_split_row_el`（`display.rs:3208`）或 `build_main_row_el`（`display.rs:3218`）并入缓存。行根 key **不再**在 builder 内写死，统一由虚拟行 key 回调写入（见下）。
 - 主栏流程：`view` 每帧先 `s.begin_render_frame(dark)`（`main.rs:449`）→ `log_area` → `log_viewport` 视图外壳 memo（`display.rs:4443`，键含 `log_revision`、`visible_count`、`log_key_revision`、`log_wrap_cols`、hex/parse/timestamps/levels/pin/selected/dark/搜索词）→ `log_viewport_inner`（`display.rs:4470`）→ `col#log-rows` 的 `.virtual_rows_key_with(total_rows, 27.0, key emit_log_key(seq), build RowSpec Main)`（`display.rs:4521`）：
   - `emit_log_key`（`display.rs:3130`）用栈上 `StackKey`（128B）写 `log-{seq}`，无堆分配；
   - `virtual_row_heights` 直接读 `cached_content(...).row_height`（不再每行 `rendered_log_text` + `log_row_height` 重算）；hex 固定 27；
