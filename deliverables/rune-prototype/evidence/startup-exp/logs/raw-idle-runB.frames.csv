@@ -1,0 +1,13 @@
+kind,seq,epoch_ms,elapsed_ms,outcome,started_ms,at_ms,update_ms,encode_ms,present_returned_ms,target_ms,presented_ms,refresh_hz,exec,pacing,drawable
+enc,0,1798003718775,455.578,Drawn,393.623,455.578,11.711,50.243,455.578,,,60.000,unknown,unknown,
+enc,1,1798003718798,478.695,Drawn,474.080,478.695,2.697,1.918,478.695,,,60.000,unknown,unknown,
+enc,2,1798003718898,578.782,Drawn,524.554,578.782,52.016,2.211,578.782,,,60.000,unknown,unknown,
+ready,,1798003718977,658.117,,,,,,,,,,,,
+enc,3,1798003718979,660.113,Unchanged,,660.113,,,,,,60.000,unknown,unknown,
+enc,4,1798003719701,1377.839,Drawn,1377.753,1377.839,0.065,0.021,1377.839,,,60.000,unknown,unknown,
+enc,5,1798003719709,1388.483,Drawn,1386.079,1388.483,1.598,0.806,1389.419,,,60.000,commit,unpaced_auth,2
+pres,5,1798003719744,1420.209,presented,,,,,,,1420.209,,,,
+enc,6,1798003720953,2633.646,Drawn,2631.734,2633.646,1.146,0.766,2633.779,,,60.000,commit,unpaced_auth,3
+enc,7,1798003720957,2636.571,Drawn,2634.197,2636.571,0.645,1.729,2638.051,,,60.000,paint_keep,unpaced_auth,4
+pres,6,1798003720991,2670.165,presented,,,,,,,2670.165,,,,
+pres,7,1798003721009,2686.836,presented,,,,,,,2686.836,,,,

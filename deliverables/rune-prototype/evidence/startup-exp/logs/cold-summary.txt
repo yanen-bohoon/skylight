@@ -1,0 +1,50 @@
+冷启动 3 次（正式包 payload\明窗.exe，隔离 SKYLIGHT_HOME + USERPROFILE/APPDATA/LOCALAPPDATA/TEMP 等；无布局文件、无 Host）
+
+命令形态：payload\明窗.exe [--window-script ...]；SKYLIGHT_STARTUP_METRICS=1；SKYLIGHT_R3_FRAME_LOG=<out>\frames.csv；窗口约 4s 后由 Win32 WM_CLOSE 关闭（post-wm-close），随后 RPC host.shutdown 仅清理本次隔离 Host。
+
+--- cold-1 ---
+run pid=43892 windowSeenElapsedMs=431 closeMode=post-wm-close exited=True exitElapsedMs=4086 killFallback=False
+  STARTUP_METRICS event=layout_restored ms=14.248 restored=false tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+  STARTUP_METRICS event=host_ready ms=918.763 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=954.785 count=0 tabs=0
+  STARTUP_METRICS event=first_frame_presented ms=1388.783
+  frame: ready=458.222 firstDrawn=385.262 firstPresented=1388.783 drawn=7 presented=3 rows=13
+  hostAfterClose: pid=37488 alive=True file=host-37488-zclz6g75.json
+  cleanup: stopped=True method=rpc pid=37488 exitAfterMs=206 lockExists=False discoveryFiles=[]
+  raw: raw-cold-1.stderr.log / raw-cold-1.frames.csv
+
+--- cold-2 ---
+run pid=23664 windowSeenElapsedMs=682 closeMode=post-wm-close exited=True exitElapsedMs=4075 killFallback=False
+  STARTUP_METRICS event=layout_restored ms=48.041 restored=false tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+  STARTUP_METRICS event=host_ready ms=1189.737 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=1236.905 count=0 tabs=0
+  STARTUP_METRICS event=first_frame_presented ms=1741.765
+  frame: ready=732.261 firstDrawn=652.815 firstPresented=1741.765 drawn=8 presented=3 rows=14
+  hostAfterClose: pid=20192 alive=True file=host-20192-ozm6nj9q.json
+  cleanup: stopped=True method=rpc pid=20192 exitAfterMs=241 lockExists=False discoveryFiles=[]
+  raw: raw-cold-2.stderr.log / raw-cold-2.frames.csv
+
+--- cold-3 ---
+run pid=37720 windowSeenElapsedMs=428 closeMode=post-wm-close exited=True exitElapsedMs=4072 killFallback=False
+  STARTUP_METRICS event=layout_restored ms=16.800 restored=false tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+  STARTUP_METRICS event=host_ready ms=928.388 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=964.528 count=0 tabs=0
+  STARTUP_METRICS event=first_frame_presented ms=1389.687
+  frame: ready=476.617 firstDrawn=394.124 firstPresented=1389.687 drawn=7 presented=3 rows=13
+  hostAfterClose: pid=41512 alive=True file=host-41512-qbrblm0b.json
+  cleanup: stopped=True method=rpc pid=41512 exitAfterMs=239 lockExists=False discoveryFiles=[]
+  raw: raw-cold-3.stderr.log / raw-cold-3.frames.csv
+
+实测汇总（ms）：
+  first_frame_presented: 1388.783, 1741.765, 1389.687 | median=1389.687 range=1388.783-1741.765
+  first Drawn (frame log): 385.262, 652.815, 394.124 | median=394.124 range=385.262-652.815
+  frame ready (frame log): 458.222, 732.261, 476.617 | median=476.617 range=458.222-732.261
+  host_ready: 918.763, 1189.737, 928.388 | median=928.388 range=918.763-1189.737
+  sessions_confirmed: 954.785, 1236.905, 964.528 | median=964.528 range=954.785-1236.905
+  layout_restored: 14.248, 48.041, 16.800
+首帧/提示口径：
+  - first_frame_presented（首次 on_frame_presented）与首个 Drawn 均未达到 200ms 目标（本机 AMD Radeon R5 430 / Dx12）。
+  - cold-1/3 的 sessions_confirmed 为 954.785/964.528ms（<1s，按源码阈值 HintLevel::None，无加载提示）；
+    cold-2 为 1236.905ms（>1s），按 startup.rs 阈值 1.0s → 1.2369s 期间应为 Light 提示（“正在恢复本地服务…”），未见等待页/旧空态（见 headless tree 证据）。
+    metrics 没有单独的 hint 事件；带“事件/帧”的判定依据为 STARTUP_METRICS 确认时刻 + startup.rs 常量/next_wake + frames.csv 在 ~1s/3s/10s 的重绘。
+  - 首帧为完整框架（非等待页）：payload --scene r1-startup --tree 证据见 r1-startup-headless.txt；真实启动 first_frame_presented 前 frame log 已有多次 Drawn。

@@ -1,0 +1,41 @@
+正式包构建与内容校验（Windows 打包；只读校验）
+时间：98.057s 构建耗时；builtAt 见 VERSION
+命令：powershell.exe -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1
+（默认 OutRoot=D:\rune-b7-release，TargetDir=D:\rune-target；WSL 侧保存构建输出）
+
+b7-build.json：
+  ok=True
+  packageRoot=D:\rune-b7-release\明窗 0.4.0 正式包
+  sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807
+  sourceDirty=False
+  fileCount=1049  totalBytes=182906027  productionModules=19
+  nodeVersion=v24.15.0  nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
+  exe=D:\rune-b7-release\明窗 0.4.0 正式包\payload\明窗.exe
+  exeSha256=f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38
+
+payload/VERSION：
+product=Skylight
+version=0.4.0
+sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807
+sourceDirty=False
+builtAt=2026-12-23T12:57:00.0552681+08:00
+nodeVersion=v24.15.0
+nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
+nodeLicenseSha256=8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c
+
+哈希与 PE：
+  实际 明窗.exe SHA256 = f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38（与 b7-build.json exeSha256 一致；与 package-manifest.json 一致）
+  package-manifest.json：files=1049 fileCount=1049 totalBytes=182906027
+  全量复核 1049 个文件 SHA256：0 不匹配，合计 182906027 字节
+  payload 文件数=1045（manifest 中 payload/ 条目），包根 4 个脚本/说明 + manifest = 1049 条目
+  PE：machine=0x8664, optionalMagic=0x020B (PE32+), subsystem=2 (WINDOWS_GUI), sections=7
+      资源目录含 RT_ICON(3) 与 RT_GROUP_ICON(14)，hasIconGroup=true, hasIcon=true；ExtractAssociatedIcon 返回 32x32 图标
+  无 electron / shell 旧目录 / _node-prod / staging 残留；payload/node_modules 为 19 个生产依赖目录；package.json 无 devDependencies/electron
+
+Hook 功能一致性（payload 与仓库逐文件 SHA256 相同）：
+  payload/app/main.mjs           sha256=06cd340f7b195314250861e7ff6c293f394f7fb1e6d48c09947fe90e089f4393
+    == repo app/main.mjs；含 IDLE_KEEP_ALIVE_MS import、liveness.markRunning()、idlePoll(500ms)、cleanupOwnHostFilesSync
+  payload/host/host-liveness.js  sha256=3dcb7db830cfdc442adee3952d80294d644d2b42dc4374e5cf20d68125528120
+    == repo host/host-liveness.js；含 IDLE_KEEP_ALIVE_MS = 45_000、markRunning()、idle-exit 判定
+  payload/runtime/node-real 不存在；payload/runtime/node.exe sha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5（v24.15.0）
+  说明：payload-slow 是短验临时目录，不是正式包内容（见 slow-simulation-summary.txt）。

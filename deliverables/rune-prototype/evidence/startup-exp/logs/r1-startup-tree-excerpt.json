@@ -1,0 +1,74 @@
+{
+  "note": "headless --scene r1-startup --tree --settle excerpt",
+  "viewport": [
+    1280.0,
+    820.0
+  ],
+  "elementCount": 91,
+  "disabledKeys": [
+    "layout-toggle",
+    "new-session"
+  ],
+  "excerpt": [
+    {
+      "key": "sh-topbar",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    },
+    {
+      "key": "sh-sidebar",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    },
+    {
+      "key": "host-status",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    },
+    {
+      "key": null,
+      "role": "text",
+      "text": "恢复中",
+      "disabled": null
+    },
+    {
+      "key": "new-session",
+      "role": "button",
+      "text": null,
+      "disabled": true
+    },
+    {
+      "key": "tree-skeleton",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    },
+    {
+      "key": "layout-toggle",
+      "role": "button",
+      "text": null,
+      "disabled": true
+    },
+    {
+      "key": "content-skeleton",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    },
+    {
+      "key": "tabs-skeleton",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    },
+    {
+      "key": "log-skeleton",
+      "role": "group",
+      "text": null,
+      "disabled": null
+    }
+  ]
+}

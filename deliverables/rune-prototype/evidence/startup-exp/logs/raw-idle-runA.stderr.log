@@ -1,0 +1,5 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+STARTUP_METRICS event=layout_restored ms=23.640 restored=false tabs=0 selected= sidebar_open=true width=302 split= vertical=false window=1280x820
+FIRST_SCREEN_MS=STARTUP_METRICS event=host_ready ms=1035.150 version=0.4.0
+STARTUP_METRICS event=sessions_confirmed ms=1075.900 count=0 selected= tabs=0
+STARTUP_METRICS event=first_frame_presented ms=1525.199

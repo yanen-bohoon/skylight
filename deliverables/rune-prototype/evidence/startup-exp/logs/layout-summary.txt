@@ -1,0 +1,47 @@
+布局恢复 3 次（预先写入 <home>\skylight\io-workbench.shell.layout，无 Host；启动后冷启动）
+
+预写布局文件：{"v":1,"sidebarOpen":true,"sidebarWidth":340.0,"selected":"s-missing","tabs":["s-missing","s-other"],"split":"s-other","splitVertical":true,"window":{"w":1120.0,"h":720.0}}
+命令形态：同冷启动，隔离 SKYLIGHT_HOME；窗口约 4s 后 WM_CLOSE；随后 RPC 清理本次隔离 Host。
+
+--- layout-1 ---
+  STARTUP_METRICS event=layout_restored ms=14.395 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720
+  STARTUP_METRICS event=host_ready ms=1020.475 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=1066.630 count=0 tabs=0
+  STARTUP_METRICS event=first_frame_presented ms=1427.512
+  frame: ready=500.655 firstDrawn=412.730 firstPresented=1427.512
+  layoutAfterClose: {"v":1,"sidebarOpen":true,"sidebarWidth":340.0,"selected":null,"tabs":[],"split":null,"splitVertical":false,"window":{"w":1120.0,"h":720.0}}
+  hostAfterClose pid=33412 alive=True cleanup={'stopped': True, 'method': 'rpc', 'pid': 33412, 'exitAfterMs': 197, 'lockExists': False, 'discoveryFiles': []}
+  raw: raw-layout-1.stderr.log / raw-layout-1.frames.csv
+
+--- layout-2 ---
+  STARTUP_METRICS event=layout_restored ms=15.654 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720
+  STARTUP_METRICS event=host_ready ms=1029.544 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=1064.496 count=0 tabs=0
+  STARTUP_METRICS event=first_frame_presented ms=1777.294
+  frame: ready=492.555 firstDrawn=409.452 firstPresented=1777.294
+  layoutAfterClose: {"v":1,"sidebarOpen":true,"sidebarWidth":340.0,"selected":null,"tabs":[],"split":null,"splitVertical":false,"window":{"w":1120.0,"h":720.0}}
+  hostAfterClose pid=32512 alive=True cleanup={'stopped': True, 'method': 'rpc', 'pid': 32512, 'exitAfterMs': 204, 'lockExists': False, 'discoveryFiles': []}
+  raw: raw-layout-2.stderr.log / raw-layout-2.frames.csv
+
+--- layout-3 ---
+  STARTUP_METRICS event=layout_restored ms=13.653 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720
+  STARTUP_METRICS event=host_ready ms=1141.915 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=1178.232 count=0 tabs=0
+  STARTUP_METRICS event=first_frame_presented ms=1541.727
+  frame: ready=599.116 firstDrawn=513.804 firstPresented=1541.727
+  layoutAfterClose: {"v":1,"sidebarOpen":true,"sidebarWidth":340.0,"selected":null,"tabs":[],"split":null,"splitVertical":false,"window":{"w":1120.0,"h":720.0}}
+  hostAfterClose pid=4316 alive=True cleanup={'stopped': True, 'method': 'rpc', 'pid': 4316, 'exitAfterMs': 183, 'lockExists': False, 'discoveryFiles': []}
+  raw: raw-layout-3.stderr.log / raw-layout-3.frames.csv
+
+实测汇总（ms）：
+  layout_restored: 14.395, 15.654, 13.653 | median=14.395 range=13.653-15.654（目标中位 ≤500ms：达标）
+  host_ready: 1020.475, 1029.544, 1141.915 | median=1029.544
+  sessions_confirmed: 1066.630, 1064.496, 1178.232 | median=1066.630
+  first_frame_presented: 1427.512, 1777.294, 1541.727 | median=1541.727
+对账结果（3/3 一致）：
+  layout_restored 字段均为 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720，均先于 host_ready；
+  Host 确认（sessions_confirmed）时 count=0 selected= tabs=0（不存在的选中/分栏在确认后按规则清除，未发设备 RPC）；
+  关闭后布局文件已持久化对账结果：window 1120x720 与 width 340.0 保留，selected=null/tabs=[]/split=null/splitVertical=false。
+未确认期间显示未知态：由源码（layout::restored → State 默认加载，confirmed 前 skeleton/禁用操作；display.rs/startup.rs confirmed 口径）与 headless r1-startup tree 佐证；
+  真实窗口未截图（约束），慢启动模拟运行把未确认态延长到约 14.2s 仍无 host_ready/sessions_confirmed（见 slow-simulation-summary.txt）。
+偏差：3 次 host_ready/sessions_confirmed 均 >1s（1.02–1.18s），按源码阈值会短暂出现 Light 提示。

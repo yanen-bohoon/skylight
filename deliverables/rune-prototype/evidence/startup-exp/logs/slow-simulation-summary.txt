@@ -1,0 +1,32 @@
+慢启动/分级提示/重试恢复（模拟慢启动；产品代码/正式包未改动）
+
+性质声明（必须如实）：正式包若正常启动无法稳定产生 >10s 慢启动；本轮用短验临时目录 D:\rune-startup-validate\payload-slow 做“慢启动模拟”：
+  - 明窗.exe 与正式包 payload\明窗.exe SHA256 完全相同（f4a452...9b38）；
+  - runtime\node-real.exe 与正式包 runtime\node.exe SHA256 完全相同（3331e1...b4e5）；
+  - 仅 runtime\node.exe 替换为 5KB 包装器 SlowNode.exe：读取 RUNE_SLOW_RELEASE_FILE，等待该文件出现（最多 60s）后再原样启动 node-real.exe 并转发退出码。
+  阻塞是包装器人为延迟，不是 Host 本身慢；用于验证 Rune 启动状态机分级提示/诊断/重试/恢复，不能当作 Host 真实性能证据。
+
+预写布局：{"v":1,"sidebarOpen":true,"sidebarWidth":340.0,"selected":"s-missing","tabs":["s-missing","s-other"],"split":"s-other","splitVertical":true,"window":{"w":1120.0,"h":720.0}}
+窗口脚本（t 为相对首个呈现帧的秒；脚本输出 rune-script-done）：[{"t":10.6,"type":"tap","key":"startup-diagnostics-toggle"},{"t":12.5,"type":"tap","key":"startup-retry"}]
+时间线：harness 在启动后 13529ms 写 release 文件（Timeline ranAtElapsedMs=13529），包装器随后启动真实 Host。
+windowSeenElapsedMs=1127 closeMode=post-wm-close exited=True exitElapsedMs=17575
+STARTUP_METRICS 时间线：
+  STARTUP_METRICS event=layout_restored ms=17.651 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720
+  STARTUP_METRICS event=first_frame_presented ms=1460.492
+  STARTUP_METRICS event=diagnostics_open ms=12098.713 attempt=0 phase=starting
+  STARTUP_METRICS event=retry ms=14016.543 attempt=1 phase=starting
+  STARTUP_METRICS event=host_ready ms=14260.539 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=14301.774 count=0 tabs=0
+关键帧（frames.csv：ready=624.567ms firstDrawn=532.806ms firstPresented=1460.492ms；Drawn=79 presented=72）：
+  Drawn 时间点（前 15 个）：532.806, 557.685, 1006.271, 1406.791, 1420.602, 2607.397, 2612.271, 2628.662, 2645.576, 2952.245, 3003.869, 10004.803, 12022.564, 12158.723, 12163.129
+  10s 后至确认前 Drawn 时间点：10004.803, 12022.564, 12158.723, 12163.129, 12180.400, 12196.687, 12212.632, 12229.249, 12246.574, 12262.315, 12279.359, 12295.970, 12312.441, 12329.064, 12345.738, 12362.329, 12378.860, 12395.472, 12412.228, 12429.045, 12445.375, 12462.118, 12478.782, 12495.591, 12512.252, 12530.198, 12545.475, 12562.073, 12579.004, 12595.549, 12612.383, 12630.812, 12645.618, 12662.256, 12678.663, 12696.295, 12711.905, 12728.699, 12745.199, 12761.625, 12778.353, 12795.838, 12811.412, 12828.127, 12844.734, 12861.772, 12878.170, 13922.350, 13923.473, 13927.947, 13944.643, 13962.352, 13978.460, 13994.711, 14071.307, 14073.985, 14078.739, 14096.125, 14112.492, 14128.807, 14145.608, 14162.086, 14179.892, 14196.133, 14212.136, 14228.984, 14245.366, 14354.926
+阈值与行为核对（源码 startup.rs：LIGHT_HINT_AFTER_S=1.0 / RECOVERING_AFTER_S=3.0 / RETRY_AFTER_S=10.0）：
+  - 帧日志有 ~1.006s、~2.95/3.00s、~10.005s 的重绘（与 next_wake 阈值唤醒一致）；
+  - 12.099s 点击 startup-diagnostics-toggle 生效：diagnostics_open attempt=0 phase=starting（证明 ≥10s 后重试/诊断入口存在且可点）；
+  - 14.017s 点击 startup-retry 生效：retry attempt=1 phase=starting；随后 release 后 Host 就绪：host_ready 14.261s、sessions_confirmed 14.302s count=0；
+  - 单 Host：进程观测到唯一 node-real（pid=42384, parent wrapper 14944）；close 时 hostAfterClose pid=42384 alive=true；
+  - 确认后布局保留并原地对账：layoutAfter 保留 window 1120x720/sidebarWidth 340.0，selected=null/tabs=[]/split=null；与布局恢复轮一致；
+  - 慢启动期间（17.651ms layout_restored → 14260.539ms host_ready 之前）为未确认未知态（骨架/禁操作/无空态，源码与 r1-startup headless tree 佐证）；
+  - 诊断在恢复后自动收起为源码 note_startup_confirmed（host_adapter.rs:577-581）行为；本轮未截图，不能提供 UI 视觉截图证据。
+  清理：RPC host.shutdown 停止真实 Host（cleanup={'stopped': True, 'method': 'rpc', 'pid': 42384, 'exitAfterMs': 194, 'lockExists': False, 'discoveryFiles': []}）；wrapper 随子进程退出，清理后 payload-slow 进程=[]，discovery=[]，lock=False。
+  stdout: 'rune-script-window main\nrune-script-done 12.58 12.581'
