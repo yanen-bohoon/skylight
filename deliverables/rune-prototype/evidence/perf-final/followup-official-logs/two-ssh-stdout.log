@@ -1,0 +1,6 @@
+rune-script-window main
+rune-mark after-tab1 7 7.000
+rune-mark after-tab2 11 11.000
+rune-mark after-split 14 14.000
+rune-mark end 17 17.001
+rune-script-done 17 17.001

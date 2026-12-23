@@ -1,0 +1,23 @@
+[
+ {"t":3.0,"type":"tap","key":"new-session"},
+ {"t":3.8,"type":"tap","key":"new-session-choice-1"},
+ {"t":4.6,"type":"tap","key":"ssh-mode"},
+ {"t":5.2,"type":"tap","key":"dropdown-option-1"},
+ {"t":6.0,"type":"tap","key":"ssh-host"},
+ {"t":6.4,"type":"paste","text":"127.0.0.1"},
+ {"t":7.0,"type":"tap","key":"ssh-port"},
+ {"t":7.4,"type":"key","name":"a","cmd":true},
+ {"t":7.8,"type":"paste","text":"2223"},
+ {"t":8.4,"type":"tap","key":"ssh-user"},
+ {"t":8.8,"type":"paste","text":"a001"},
+ {"t":9.4,"type":"tap","key":"ssh-identity"},
+ {"t":9.8,"type":"paste","text":"C:\\Users\\Administrator\\.ssh\\mac_id_ed25519"},
+ {"t":10.6,"type":"tap","key":"ssh-name"},
+ {"t":11.0,"type":"paste","text":"mac-busy"},
+ {"t":12.0,"type":"tap","key":"ssh-open"},
+ {"t":18.0,"type":"tap","key":"tab-ssh-1"},
+ {"t":19.0,"type":"tap","key":"ssh-input"},
+ {"t":19.4,"type":"paste","text":"echo READY-ONE"},
+ {"t":19.8,"type":"tap","key":"ssh-send"},
+ {"t":23.0,"type":"mark","name":"end"}
+]

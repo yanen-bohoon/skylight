@@ -1,0 +1,14 @@
+rune-script-window main
+rune-mark start 1 1.000
+rune-mark busy-sent 6.8 6.801
+rune-mark idle-ping1-sent 9.7 9.700
+rune-mark idle-ping2-sent 11.7 11.700
+rune-mark back-to-busy 13.2 13.200
+rune-mark quiet-15 15 15.001
+rune-mark quiet-20 20 20.000
+rune-mark quiet-25 25 25.001
+rune-mark split-h 27.3 27.335
+rune-mark split-v 28.8 28.800
+rune-mark split-off 30.3 30.301
+rune-mark idle-split-sent 32.8 32.809
+rune-mark resize-1 35.3 35.301

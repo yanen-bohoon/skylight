@@ -1,0 +1,10 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+P1_METRICS now=0.008 drains=1 events=0 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=0/0 backlog_last=0 apply_ms=0.004 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=0 renders=0 queue_drops=0/0
+P2_METRICS now=0.008 log_rows=0/0/0 main_rows=0/0 split_rows=0/0 content=0/0 log_cache_len=0/0 log_evict=0/0 log_clears=0 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+P1_METRICS now=3.526 drains=2 events=0 lines=0 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=0/0 backlog_last=0 apply_ms=0.002 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=0 renders=0 queue_drops=0/0
+P2_METRICS now=3.526 log_rows=0/0/0 main_rows=0/0 split_rows=0/0 content=0/0 log_cache_len=0/0 log_evict=0/0 log_clears=0 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+FIRST_SCREEN_MS=4259
+P1_METRICS now=5.509 drains=10 events=8 lines=0 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=3/0 backlog_last=0 apply_ms=0.003 arrival_s=44.8 pressure=Low refresh_s=0.000 coalesced=0 max_batch=0 renders=4 queue_drops=0/0
+P2_METRICS now=5.509 log_rows=0/0/0 main_rows=0/0 split_rows=0/0 content=0/0 log_cache_len=0/0 log_evict=0/0 log_clears=2 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0
+P1_METRICS now=8.367 drains=13 events=10 lines=0 drained_last=1 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=3/0 backlog_last=1 apply_ms=0.004 arrival_s=15.8 pressure=Low refresh_s=0.000 coalesced=0 max_batch=0 renders=5 queue_drops=0/0
+P2_METRICS now=8.367 log_rows=0/0/0 main_rows=0/0 split_rows=0/0 content=0/0 log_cache_len=0/0 log_evict=0/0 log_clears=2 row_theme_clears=0 vt_rows=0/0/0 serial_rows=0/0 ssh_rows=0/0 vt_len=0 vt_evict=0 vt_gen_purges=0 vt_theme_clears=0

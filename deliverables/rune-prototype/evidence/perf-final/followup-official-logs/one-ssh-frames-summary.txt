@@ -1,0 +1,3 @@
+source: D:\rune-followup-official\one\out\frames.csv
+rows: 514
+outcomes: {('enc', 'Drawn'): 250, ('ready', '<blank>'): 1, ('pres', 'presented'): 246, ('enc', 'Unchanged'): 16, ('pres', 'none'): 1}

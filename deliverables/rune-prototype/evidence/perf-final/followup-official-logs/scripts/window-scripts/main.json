@@ -1,0 +1,221 @@
+[
+    {
+        "t":  1,
+        "name":  "start",
+        "type":  "mark"
+    },
+    {
+        "key":  "tab-ssh-1",
+        "t":  2.5,
+        "type":  "tap"
+    },
+    {
+        "key":  "ssh-input",
+        "t":  6,
+        "type":  "tap"
+    },
+    {
+        "t":  6.3,
+        "type":  "paste",
+        "text":  "python3 /tmp/rune-followup-official/emit_busy.py 3000 0.005 10 /tmp/rune-followup-official/busy-main.log"
+    },
+    {
+        "key":  "ssh-send",
+        "t":  6.6,
+        "type":  "tap"
+    },
+    {
+        "t":  6.8,
+        "name":  "busy-sent",
+        "type":  "mark"
+    },
+    {
+        "key":  "tab-ssh-2",
+        "t":  8,
+        "type":  "tap"
+    },
+    {
+        "key":  "ssh-input",
+        "t":  9,
+        "type":  "tap"
+    },
+    {
+        "t":  9.3,
+        "type":  "paste",
+        "text":  "echo IDLE-PING-1"
+    },
+    {
+        "key":  "ssh-send",
+        "t":  9.5,
+        "type":  "tap"
+    },
+    {
+        "t":  9.7,
+        "name":  "idle-ping1-sent",
+        "type":  "mark"
+    },
+    {
+        "key":  "ssh-input",
+        "t":  11,
+        "type":  "tap"
+    },
+    {
+        "t":  11.3,
+        "type":  "paste",
+        "text":  "echo IDLE-PING-2"
+    },
+    {
+        "key":  "ssh-send",
+        "t":  11.5,
+        "type":  "tap"
+    },
+    {
+        "t":  11.7,
+        "name":  "idle-ping2-sent",
+        "type":  "mark"
+    },
+    {
+        "y":  420,
+        "dy":  -240,
+        "t":  12.2,
+        "type":  "wheel",
+        "x":  800
+    },
+    {
+        "y":  420,
+        "dy":  240,
+        "t":  12.5,
+        "type":  "wheel",
+        "x":  800
+    },
+    {
+        "key":  "tab-ssh-1",
+        "t":  13,
+        "type":  "tap"
+    },
+    {
+        "t":  13.2,
+        "name":  "back-to-busy",
+        "type":  "mark"
+    },
+    {
+        "t":  15,
+        "name":  "quiet-15",
+        "type":  "mark"
+    },
+    {
+        "t":  20,
+        "name":  "quiet-20",
+        "type":  "mark"
+    },
+    {
+        "t":  25,
+        "name":  "quiet-25",
+        "type":  "mark"
+    },
+    {
+        "key":  "layout-toggle",
+        "t":  27,
+        "type":  "tap"
+    },
+    {
+        "t":  27.3,
+        "name":  "split-h",
+        "type":  "mark"
+    },
+    {
+        "key":  "layout-toggle",
+        "t":  28.5,
+        "type":  "tap"
+    },
+    {
+        "t":  28.8,
+        "name":  "split-v",
+        "type":  "mark"
+    },
+    {
+        "key":  "layout-toggle",
+        "t":  30,
+        "type":  "tap"
+    },
+    {
+        "t":  30.3,
+        "name":  "split-off",
+        "type":  "mark"
+    },
+    {
+        "key":  "tab-ssh-2",
+        "t":  31.5,
+        "type":  "tap"
+    },
+    {
+        "key":  "ssh-input",
+        "t":  32,
+        "type":  "tap"
+    },
+    {
+        "t":  32.3,
+        "type":  "paste",
+        "text":  "echo IDLE-AFTER-SPLIT"
+    },
+    {
+        "key":  "ssh-send",
+        "t":  32.6,
+        "type":  "tap"
+    },
+    {
+        "t":  32.8,
+        "name":  "idle-split-sent",
+        "type":  "mark"
+    },
+    {
+        "key":  "tab-ssh-1",
+        "t":  34,
+        "type":  "tap"
+    },
+    {
+        "key":  "ssh-resize",
+        "t":  35,
+        "type":  "tap"
+    },
+    {
+        "t":  35.3,
+        "name":  "resize-1",
+        "type":  "mark"
+    },
+    {
+        "key":  "ssh-resize",
+        "t":  37.5,
+        "type":  "tap"
+    },
+    {
+        "t":  37.8,
+        "name":  "resize-2",
+        "type":  "mark"
+    },
+    {
+        "key":  "ssh-input",
+        "t":  39,
+        "type":  "tap"
+    },
+    {
+        "t":  39.3,
+        "type":  "paste",
+        "text":  "echo AFTER-RESIZE"
+    },
+    {
+        "key":  "ssh-send",
+        "t":  39.6,
+        "type":  "tap"
+    },
+    {
+        "t":  39.8,
+        "name":  "after-resize-sent",
+        "type":  "mark"
+    },
+    {
+        "t":  42,
+        "name":  "end",
+        "type":  "mark"
+    }
+]
