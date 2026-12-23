@@ -524,25 +524,9 @@ impl RowCache {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum VtPane {
-    Serial,
-    Ssh,
-}
-
-impl VtPane {
-    fn index(self) -> usize {
-        match self {
-            VtPane::Serial => 0,
-            VtPane::Ssh => 1,
-        }
-    }
-}
-
-/// 终端行缓存键：面板 + 代次 + 行号 + 列数 + 后台行签名 + 主题。
+/// 终端行缓存键：代次 + 行号 + 列数 + 后台行签名 + 主题（当前仅 SSH 终端使用）。
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct VtRowKey {
-    pub(crate) pane: VtPane,
     pub(crate) generation: u64,
     pub(crate) row: u16,
     pub(crate) cols: u16,
@@ -554,8 +538,6 @@ pub(crate) struct VtRowKey {
 pub(crate) struct VtRowCacheStats {
     pub(crate) hits: u64,
     pub(crate) misses: u64,
-    pub(crate) serial_hits: u64,
-    pub(crate) serial_misses: u64,
     pub(crate) ssh_hits: u64,
     pub(crate) ssh_misses: u64,
     pub(crate) evictions: u64,
@@ -566,7 +548,7 @@ pub(crate) struct VtRowCacheStats {
 pub(crate) struct VtRowCache {
     entries: LruMap<VtRowKey, El>,
     dark: Option<bool>,
-    pane_generation: [Option<u64>; 2],
+    generation: Option<u64>,
     stats: VtRowCacheStats,
 }
 
@@ -575,7 +557,7 @@ impl VtRowCache {
         Self {
             entries: LruMap::new(capacity),
             dark: None,
-            pane_generation: [None, None],
+            generation: None,
             stats: VtRowCacheStats::default(),
         }
     }
@@ -590,50 +572,35 @@ impl VtRowCache {
         self.dark = Some(dark);
     }
 
-    /// 面板代次变化时清理该面板旧代次条目（切换会话/重连/reset）。
-    pub(crate) fn note_generation(&mut self, pane: VtPane, generation: u64) {
-        let slot = pane.index();
-        if self.pane_generation[slot] == Some(generation) {
+    /// 终端代次变化时清理旧代次条目（切换会话/重连/reset）。
+    pub(crate) fn note_generation(&mut self, generation: u64) {
+        if self.generation == Some(generation) {
             return;
         }
         let removed = self
             .entries
-            .retain(|key| key.pane != pane || key.generation == generation);
+            .retain(|key| key.generation == generation);
         if removed > 0 {
             self.stats.generation_purges = self
                 .stats
                 .generation_purges
                 .saturating_add(removed as u64);
         }
-        self.pane_generation[slot] = Some(generation);
+        self.generation = Some(generation);
     }
 
     pub(crate) fn get(&mut self, key: &VtRowKey) -> Option<El> {
         let value = self.entries.get_touch(key);
         if value.is_some() {
             self.stats.hits = self.stats.hits.saturating_add(1);
-            match key.pane {
-                VtPane::Serial => {
-                    self.stats.serial_hits = self.stats.serial_hits.saturating_add(1);
-                }
-                VtPane::Ssh => {
-                    self.stats.ssh_hits = self.stats.ssh_hits.saturating_add(1);
-                }
-            }
+            self.stats.ssh_hits = self.stats.ssh_hits.saturating_add(1);
         }
         value
     }
 
     pub(crate) fn insert(&mut self, key: VtRowKey, el: El) {
         self.stats.misses = self.stats.misses.saturating_add(1);
-        match key.pane {
-            VtPane::Serial => {
-                self.stats.serial_misses = self.stats.serial_misses.saturating_add(1);
-            }
-            VtPane::Ssh => {
-                self.stats.ssh_misses = self.stats.ssh_misses.saturating_add(1);
-            }
-        }
+        self.stats.ssh_misses = self.stats.ssh_misses.saturating_add(1);
         if self.entries.insert(key, el) {
             self.stats.evictions = self.stats.evictions.saturating_add(1);
         }
@@ -641,7 +608,7 @@ impl VtRowCache {
 
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
-        self.pane_generation = [None, None];
+        self.generation = None;
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -926,12 +893,11 @@ mod tests {
 
         let mut vt = VtRowCache::new(VT_ROW_CACHE_CAPACITY);
         vt.begin_frame(false);
-        vt.note_generation(VtPane::Serial, 1);
+        vt.note_generation(1);
         let vt_total = VT_ROW_CACHE_CAPACITY + 10;
         for i in 0..vt_total {
             vt.insert(
                 VtRowKey {
-                    pane: VtPane::Serial,
                     generation: 1,
                     row: i as u16,
                     cols: 80,
@@ -949,39 +915,35 @@ mod tests {
     fn vt_row_cache_is_bounded_and_purges_old_generation_only() {
         let mut cache = VtRowCache::new(2);
         cache.begin_frame(false);
-        let key = |pane: VtPane, generation: u64, row: u16, signature: u64| VtRowKey {
-            pane,
+        let key = |generation: u64, row: u16, signature: u64| VtRowKey {
             generation,
             row,
             cols: 80,
             signature,
             dark: false,
         };
-        cache.note_generation(VtPane::Serial, 1);
-        let serial_a = key(VtPane::Serial, 1, 0, 10);
-        let serial_b = key(VtPane::Serial, 1, 1, 10);
-        cache.insert(serial_a.clone(), rune::text("serial-a"));
-        cache.insert(serial_b.clone(), rune::text("serial-b"));
+        cache.note_generation(1);
+        let row_a = key(1, 0, 10);
+        let row_b = key(1, 1, 10);
+        cache.insert(row_a.clone(), rune::text("vt-a"));
+        cache.insert(row_b.clone(), rune::text("vt-b"));
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(&serial_a).is_some());
-        assert_eq!(cache.stats().serial_hits, 1);
-        assert_eq!(cache.stats().serial_misses, 2);
+        assert!(cache.get(&row_a).is_some());
+        assert_eq!(cache.stats().ssh_hits, 1);
+        assert_eq!(cache.stats().ssh_misses, 2);
 
-        // 第 3 行淘汰最久未用的 serial_b（serial_a 刚被访问）。
-        cache.insert(key(VtPane::Serial, 1, 2, 10), rune::text("serial-c"));
+        // 第 3 行淘汰最久未用的 row_b（row_a 刚被访问）。
+        cache.insert(key(1, 2, 10), rune::text("vt-c"));
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.stats().evictions, 1);
-        assert!(cache.get(&serial_b).is_none());
+        assert!(cache.get(&row_b).is_none());
 
-        // SSH 面板独立代次；Serial 切到代次 2 只清旧代次 Serial，保留 SSH/新代次。
-        cache.insert(key(VtPane::Ssh, 1, 0, 20), rune::text("ssh"));
-        cache.note_generation(VtPane::Ssh, 1);
-        cache.note_generation(VtPane::Serial, 2);
+        // 切到代次 2 清理旧代次条目；新代次条目正常缓存。
+        cache.note_generation(2);
         assert!(cache.stats().generation_purges >= 1);
-        assert!(cache.get(&key(VtPane::Ssh, 1, 0, 20)).is_some());
-        assert!(cache.get(&serial_a).is_none(), "旧代次条目被清理");
-        cache.insert(key(VtPane::Serial, 2, 0, 10), rune::text("new-gen"));
-        assert!(cache.get(&key(VtPane::Serial, 2, 0, 10)).is_some());
+        assert!(cache.get(&row_a).is_none(), "旧代次条目被清理");
+        cache.insert(key(2, 0, 10), rune::text("new-gen"));
+        assert!(cache.get(&key(2, 0, 10)).is_some());
 
         // 主题切换清空全部终端行条目。
         let before_theme = cache.len();

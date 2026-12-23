@@ -12,7 +12,7 @@ use crate::log_model::{
 use crate::rows::{
     build_content, build_highlights, build_spans, highlight_ranges, main_content_key,
     split_content_key, ContentKey, RowContent, RowEntry, RowFont, RowKey, RowLineKey, RowScope,
-    VtPane, VtRowKey,
+    VtRowKey,
 };
 use std::ops::Range;
 use std::rc::Rc;
@@ -96,13 +96,6 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // R2 39：过滤弹层（dialog 30）。
     if s.filter_open {
         root = root.child(filter_sheet(s, &t));
-    }
-    if s.serial_menu_open {
-        root = root.child(serial_menu_sheet(s, &t));
-    }
-    // R2 38：烧录仅在旧版风格弹层内（最小偏离，非常驻面板）。
-    if s.flash.open {
-        root = root.child(flash_sheet(s, &t));
     }
     // R2 43/44：独立日志查看器与归档查看（旧 sheet）。
     if s.history.viewer_open {
@@ -2961,8 +2954,7 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0]);
-    // R2 36/37/38：SSH 草稿卡回侧栏（ssh_form_card）；串口工具条/烧录面板常驻块已按旧版删除，
-    // 入口收进侧栏卡/发送栏/状态横幅（flash_sheet 为旧版风格弹层的最小偏离，见报告）。
+    // R2 36：SSH 草稿卡回侧栏（ssh_form_card）。
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
         if s.host_mode && !is_startup_loading(s) {
@@ -3597,7 +3589,6 @@ fn flash_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
         // R3 60：旧 #7D581B 是深色下的固定色；改主题混色（浅色下随 warn/bg2 自动对比）。
         crate::flash::BannerTone::Warn => (t.warn, t.warn.alpha(0.12), t.warn.mix(t.bg2, 0.4)),
         crate::flash::BannerTone::Danger => (t.danger, t.danger.alpha(0.12), t.danger.alpha(0.4)),
-        crate::flash::BannerTone::Muted => (t.text2, t.bg2, t.border1),
     };
     Some(
         row()
@@ -3939,7 +3930,6 @@ fn fixture_tab(s: &State, t: &tokens::Tokens) -> El {
 }
 
 fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
-    let term = s.search_term().to_string();
     // 旧 panel-css.js:920-935 + :2098-2111：min-height 34，装不下时 flex-wrap 换行；
     // 三个图标按钮成组，避免单独掉行。
     let mut actions = row()
@@ -4157,23 +4147,6 @@ fn pane_actions(s: &State, t: &tokens::Tokens) -> El {
                 }),
             )),
     );
-    actions = actions.child(
-        el().key("serial-tools-menu")
-            .h(25.0)
-            .px(6.0)
-            .radius(8.0)
-            .border(0.5, t.border4)
-            .fill(t.bg1)
-            .center()
-            .hover_fill(dsl_hover(t))
-            .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
-            .focusable(true)
-            .role("button")
-            .label("串口工具")
-            .on_press(|s: &mut State, _tx: &mut rune::Tx| s.serial_menu_open = !s.serial_menu_open)
-            .child(text("串口").font(tokens::UI_12).color(t.text2)),
-    );
-    let _ = term;
     actions
 }
 
@@ -4235,74 +4208,7 @@ fn pane_icon_button(
     button
 }
 
-fn serial_vt_pane(s: &State, t: &tokens::Tokens) -> El {
-    let screen = &s.serial.screen;
-    let mut pane = col()
-        .key("serial-vt")
-        .grow(1.)
-        .min_h(0.)
-        .fill(t.bg0)
-        .padding(8.)
-        .focusable(true)
-        .on_key(serial::key);
-    let (rows, cols) = (screen.rows, screen.cols);
-    let (y, x) = screen.cursor;
-    pane = pane.child(
-        text(format!(
-            "VT {cols}×{rows} · {} · 光标 {},{}",
-            if screen.alternate_screen { "ALT" } else { "主屏" },
-            y + 1,
-            x + 1
-        ))
-        .font(tokens::UI_12)
-        .color(t.accent),
-    );
-    for r in 0..rows {
-        pane = pane.child(vt_row(s, VtPane::Serial, screen, r, t));
-    }
-    // P1/R-F2：串口 VT 状态/错误（超时、解析失败、队列满、控制队列溢出）接入现有终端
-    // 提示行样式；错误沿用 danger，普通 note 沿用既有 text2。直接展示现有 note/error 文案。
-    let note = if !s.serial.note.is_empty() {
-        s.serial.note.clone()
-    } else {
-        s.host_action_error.clone().unwrap_or_default()
-    };
-    if !note.is_empty() {
-        let error = ["失败", "超时", "溢出", "队列满", "不可用", "越界", "丢失"]
-            .iter()
-            .any(|marker| note.contains(marker));
-        pane = pane.child(
-            text(note)
-                .key("serial-vt-note")
-                .font(tokens::UI_12)
-                .color(if error { t.danger } else { t.text2 })
-                .max_lines(1),
-        );
-    }
-    pane
-}
-
 fn log_area(s: &State, t: &tokens::Tokens) -> El {
-    if s.serial.vt.is_some() && s.serial.vt == serial::target(s) {
-        // 视图级 memo 复用整块面板；行元素由终端行缓存按快照行签名复用。
-        let screen = &s.serial.screen;
-        let dark = crate::theme::is_dark(s);
-        return memo(
-            "serial-vt",
-            (
-                screen.revision,
-                screen.generation,
-                screen.rows,
-                screen.cols,
-                screen.alternate_screen,
-                dark,
-                s.serial.vt.clone(),
-                s.serial.note.clone(),
-                s.host_action_error.clone(),
-            ),
-            || serial_vt_pane(s, t),
-        );
-    }
     let hidden_above = s.first_visible;
     let visible = s.visible_count();
     let hidden_below = s
@@ -4934,48 +4840,6 @@ fn filter_sheet(s: &State, t: &tokens::Tokens) -> El {
     panel_scrim("filter-scrim", t)
         .on_press(|s: &mut State, _tx: &mut rune::Tx| s.filter_open = false)
         .child(apply_elevation_prominent(sheet, t))
-}
-
-fn serial_menu_sheet(s: &State, t: &tokens::Tokens) -> El {
-    // R2 37：旧版没有 38px 横向工具条；把串口 读取/快照/等待/烧录 收进旧版风格小弹层。
-    use serial::Op;
-    let button = |key: &'static str, label: &'static str, f: fn(&mut State)| {
-        el().key(key).h(28.0).px(10.0).radius(8.0).border(0.5, t.border4).fill(t.bg3)
-            .center().hover_fill(dsl_hover(t)).focusable(true).role("button").label(label)
-            .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
-            .child(text(label).font(tokens::UI_12).color(t.text1))
-    };
-    col()
-        .key("serial-menu-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .padding(28.0)
-        .center()
-        .backdrop_blur(2.0)
-        .fill(t.bg0.alpha(0.72))
-        .on_press(|s: &mut State, _: &mut rune::Tx| s.serial_menu_open = false)
-        .child(
-            col()
-                .key("serial-menu-sheet")
-                .w(420.0)
-                .radius(28.0)
-                .fill(t.bg2)
-                .px(14.0)
-                .py(14.0)
-                .gap(6.0)
-                .child(text("串口工具").font(tokens::UI_16_MED).color(t.text1))
-                .child(row().gap(6.0).items_center()
-                    .child(button("serial-read", "读取", |s| serial::request(s, Op::Read)))
-                    .child(button("serial-snapshot", "快照", |s| serial::request(s, Op::Snapshot)))
-                    .child(button("serial-wait", "等待状态", |s| serial::request(s, Op::Wait)))
-                    .child(button("serial-flash", "烧录", crate::flash::toggle)))
-                .child(row().gap(6.0).items_center()
-                    .child(button("serial-toggle", "VT 终端/日志", serial::toggle))
-                    .child(button("serial-cancel", "取消", |s| { s.serial.opening = false; s.serial_menu_open = false; }))
-                    .child(el().grow(1.0))
-                    .child(button("serial-menu-close", "关闭", |s| s.serial_menu_open = false))),
-        )
 }
 
 // ────────────────────────── 设置弹层 ──────────────────────────
@@ -7734,192 +7598,6 @@ fn device_action(label: &'static str, danger: bool, t: &tokens::Tokens) -> El {
         )
 }
 
-fn flash_button(t: &tokens::Tokens, key: &'static str, title: &'static str, f: fn(&mut State)) -> El {
-    row()
-        .key(key)
-        .h(26.)
-        .px(9.)
-        .radius(7.)
-        .center()
-        .fill(t.bg3)
-        .hover_fill(dsl_hover(t))
-        .role("button")
-        .label(title)
-        .on_press(move |s: &mut State, _: &mut rune::Tx| f(s))
-        .child(text(title).font(tokens::UI_12).color(t.text1))
-}
-
-/// B5 烧录面板：计划/校验/确认、取消（安全点）、结果与有界输出摘要。
-/// 进度不合成百分比：只展示 Host 真实会话 presence、日志流里的烧录/工作流来源行计数与结果回包。
-fn flash_panel(s: &State, t: &tokens::Tokens) -> El {
-    let p = &s.flash;
-    let busy = p.busy();
-    let field = |edit: &TextEdit, key: &'static str, hint: &'static str, width: Option<f32>| {
-        let mut input = text_input(edit, tokens::MONO_12)
-            .key(key)
-            .h(DSL_CONTROL_H)
-            .px(8.)
-            .radius(8.)
-            .fill(t.bg3)
-            .border(0.5, t.border4)
-            .color(t.text1)
-            .align_y(Align::Center)
-            .placeholder(hint, t.text3);
-        if let Some(w) = width {
-            input = input.w(w);
-        } else {
-            input = input.grow(1.0);
-        }
-        input
-    };
-    let form = row()
-        .key("flash-form")
-        .w_full()
-        .items_center()
-        .gap(6.)
-        .child(text("烧录").font(tokens::UI_12_MED).color(t.text1))
-        .child(
-            field(&p.firmware, "flash-firmware", "固件路径（如 firmware/ok.bin）", None).on_edit(
-                |s: &mut State| {
-                    s.flash.invalidate_plan();
-                    &mut s.flash.firmware
-                },
-            ),
-        )
-        .child(
-            field(&p.offset, "flash-offset", "偏移 0x10000", Some(110.)).on_edit(|s: &mut State| {
-                s.flash.invalidate_plan();
-                &mut s.flash.offset
-            }),
-        )
-        .child(
-            field(&p.chip, "flash-chip", "期望芯片（可选）", Some(120.)).on_edit(|s: &mut State| {
-                s.flash.invalidate_plan();
-                &mut s.flash.chip
-            }),
-        )
-        .child(
-            field(&p.baud, "flash-baud", "波特率", Some(78.)).on_edit(|s: &mut State| {
-                s.flash.invalidate_plan();
-                &mut s.flash.baud
-            }),
-        )
-        .child(
-            row()
-                .key("flash-verify")
-                .h(26.)
-                .px(6.)
-                .gap(4.)
-                .radius(6.)
-                .items_center()
-                .hover_fill(dsl_hover(t))
-                .role("checkbox")
-                .label("校验")
-                .on_press(|s: &mut State, _: &mut rune::Tx| crate::flash::toggle_verify(s))
-                .child(checkbox(p.verify, 14.0, t))
-                .child(text("校验").font(tokens::UI_12).color(t.text1)),
-        );
-    let can_cancel = busy && p.in_flight_action() == Some("flash") && !p.cancel_requested();
-    let actions = row()
-        .key("flash-actions")
-        .w_full()
-        .items_center()
-        .gap(6.)
-        .child(flash_button(t, "flash-plan", "生成计划", crate::flash::plan).disabled(busy).opacity(if busy { 0.6 } else { 1.0 }))
-        .child(
-            flash_button(t, "flash-start", "确认烧录", crate::flash::start)
-                .disabled(busy || !p.plan_matches())
-                .opacity(if busy || !p.plan_matches() { 0.6 } else { 1.0 }),
-        )
-        .child(flash_button(t, "flash-cancel", "取消烧录", crate::flash::cancel).disabled(!can_cancel).opacity(if can_cancel { 1.0 } else { 0.6 }))
-        .child(
-            text(crate::flash::status_line(s))
-                .key("flash-status")
-                .font(tokens::UI_12)
-                .color(t.text2)
-                .truncate(),
-        );
-    let mut panel = col()
-        .key("flash-panel")
-        .w_full()
-        .fill(t.bg1)
-        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
-        .px(10.)
-        .pt(6.)
-        .pb(7.)
-        .gap(4.)
-        .child(form)
-        .child(actions);
-    if !p.note.is_empty() {
-        panel = panel.child(
-            row()
-                .key("flash-note-row")
-                .w_full()
-                .h(18.0)
-                .items_center()
-                .child(
-                    text(p.note.clone())
-                        .key("flash-note")
-                        .font(tokens::UI_12)
-                        .color(t.warn_ink)
-                        .max_lines(1),
-                ),
-        );
-    }
-    if let Some(plan) = &p.plan {
-        if p.plan_matches() {
-            for (i, line) in crate::flash::plan_lines(plan).into_iter().enumerate() {
-                panel = panel.child(
-                    row()
-                        .key(format!("flash-plan-row-{i}"))
-                        .w_full()
-                        .h(18.0)
-                        .items_center()
-                        .child(
-                            text(line)
-                                .key(format!("flash-plan-line-{i}"))
-                                .font(tokens::MONO_11)
-                                .color(t.text2)
-                                .selectable(true)
-                                .max_lines(1),
-                        ),
-                );
-            }
-        }
-    }
-    if let Some(outcome) = &p.outcome {
-        let color = if outcome.ok {
-            if outcome.cancel_not_honored {
-                t.warn_ink
-            } else {
-                t.success_ink
-            }
-        } else if outcome.cancelled {
-            t.warn_ink
-        } else {
-            t.danger
-        };
-        for (i, line) in crate::flash::result_lines(outcome).into_iter().enumerate() {
-            panel = panel.child(
-                row()
-                    .key(format!("flash-result-row-{i}"))
-                    .w_full()
-                    .h(18.0)
-                    .items_center()
-                    .child(
-                        text(line)
-                            .key(format!("flash-result-line-{i}"))
-                            .font(tokens::MONO_11)
-                            .color(color)
-                            .selectable(true)
-                            .max_lines(1),
-                    ),
-            );
-        }
-    }
-    panel
-}
-
 fn vt_color(c: VtColor, default: Color) -> Color {
     let rgb = match c {
         VtColor::Default => return default,
@@ -7940,10 +7618,9 @@ fn vt_color(c: VtColor, default: Color) -> Color {
 
 // P1：后台快照已按“相邻同风格”合并成 run，并把光标反色/反显解析完；UI 只拼行。
 // P2：终端行按（面板、代次、行号、列数、后台行签名、主题）缓存；未变化的行复用 El。
-fn vt_row(s: &State, pane: VtPane, snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
+fn vt_row(s: &State, snapshot: &VtSnapshot, r: u16, t: &tokens::Tokens) -> El {
     let dark = crate::theme::is_dark(s);
     let key = VtRowKey {
-        pane,
         generation: snapshot.generation,
         row: r,
         cols: snapshot.cols,
@@ -7951,7 +7628,7 @@ fn vt_row(s: &State, pane: VtPane, snapshot: &VtSnapshot, r: u16, t: &tokens::To
         dark,
     };
     let mut cache = s.vt_row_cache.borrow_mut();
-    cache.note_generation(pane, snapshot.generation);
+    cache.note_generation(snapshot.generation);
     if let Some(el) = cache.get(&key) {
         return el;
     }
@@ -8266,7 +7943,6 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
             s.ssh.form = false;
             s.ssh.connecting = false;
             s.ssh.error = None;
-            s.serial.opening = false;
             s.ssh.password = TextEdit::new("").secure();
         })
         .child(text("取消").font(tokens::UI_12).color(t.text1));
@@ -8303,32 +7979,6 @@ fn ssh_form_card(s: &State, t: &tokens::Tokens) -> El {
             .child(connect),
     );
     card.child(body)
-}
-
-fn flash_sheet(s: &State, t: &tokens::Tokens) -> El {
-    // R2 38：旧版没有整块烧录面板；保留的最小表单藏进旧版风格的居中弹层（报告列最小偏离）。
-    col()
-        .key("flash-scrim")
-        .absolute(0.0, 0.0)
-        .w_full()
-        .h_full()
-        .padding(28.0)
-        .center()
-        .backdrop_blur(2.0)
-        .fill(t.bg0.alpha(0.72))
-        .on_press(|s: &mut State, _: &mut rune::Tx| s.flash.open = false)
-        .child(
-            col()
-                .key("flash-sheet")
-                .w(560.0)
-                .radius(28.0)
-                .fill(t.bg2)
-                .px(14.0)
-                .py(14.0)
-                .gap(6.0)
-                .child(text("烧录").font(tokens::UI_16_MED).color(t.text1))
-                .child(flash_panel(s, t)),
-        )
 }
 
 fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
@@ -8397,7 +8047,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
         || {
             let mut grid = col().w_full();
             for r in 0..s.ssh.screen.rows.min(60) {
-                grid = grid.child(vt_row(s, VtPane::Ssh, &s.ssh.screen, r, t));
+                grid = grid.child(vt_row(s, &s.ssh.screen, r, t));
             }
             grid
         },
@@ -9004,16 +8654,16 @@ mod p2_tests {
             .collect();
         assert_eq!(changed_rows, vec![0], "只有原光标着色行签名变化");
         for r in 0..24 {
-            let _ = vt_row(&s, VtPane::Ssh, &snap1, r, &t);
+            let _ = vt_row(&s, &snap1, r, &t);
         }
         let stats = s.vt_row_cache.borrow().stats();
         assert_eq!(stats.ssh_misses, 24);
         for r in 0..24 {
-            let _ = vt_row(&s, VtPane::Ssh, &snap1, r, &t);
+            let _ = vt_row(&s, &snap1, r, &t);
         }
         assert_eq!(s.vt_row_cache.borrow().stats().ssh_hits, 24);
         for r in 0..24 {
-            let _ = vt_row(&s, VtPane::Ssh, &snap2, r, &t);
+            let _ = vt_row(&s, &snap2, r, &t);
         }
         let stats = s.vt_row_cache.borrow().stats();
         assert_eq!(stats.ssh_misses, 25, "光标移动只重建 1 行");
@@ -9030,21 +8680,21 @@ mod p2_tests {
             .collect();
         assert_eq!(changed, vec![199], "大网格单行签名变化");
         for r in 0..400 {
-            let _ = vt_row(&s, VtPane::Serial, &large1, r, &t);
+            let _ = vt_row(&s, &large1, r, &t);
         }
         let stats = s.vt_row_cache.borrow().stats();
-        assert_eq!(stats.serial_misses, 400);
-        assert_eq!(stats.serial_hits, 0);
+        assert_eq!(stats.ssh_misses, 25 + 400);
+        assert_eq!(stats.ssh_hits, 47);
         for r in 0..400 {
-            let _ = vt_row(&s, VtPane::Serial, &large1, r, &t);
+            let _ = vt_row(&s, &large1, r, &t);
         }
-        assert_eq!(s.vt_row_cache.borrow().stats().serial_hits, 400);
+        assert_eq!(s.vt_row_cache.borrow().stats().ssh_hits, 47 + 400);
         for r in 0..400 {
-            let _ = vt_row(&s, VtPane::Serial, &large2, r, &t);
+            let _ = vt_row(&s, &large2, r, &t);
         }
         let stats = s.vt_row_cache.borrow().stats();
-        assert_eq!(stats.serial_misses, 401, "400x1000 仅重建变化行");
-        assert_eq!(stats.serial_hits, 799);
+        assert_eq!(stats.ssh_misses, 25 + 401, "400x1000 仅重建变化行");
+        assert_eq!(stats.ssh_hits, 47 + 400 + 399);
         assert!(s.vt_row_cache.borrow().len() <= crate::rows::VT_ROW_CACHE_CAPACITY);
     }
 }

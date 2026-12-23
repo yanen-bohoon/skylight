@@ -614,9 +614,6 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                 s.host_buffers.clear();
                 s.host_queue_drops.clear();
                 s.host_control_drops = Default::default();
-                if s.serial.note.starts_with("控制队列溢出") {
-                    s.serial.note.clear();
-                }
                 if s.host_action_error
                     .as_deref()
                     .is_some_and(|error| error.contains("控制队列溢出"))
@@ -702,10 +699,6 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         HostEvent::LogAppend { session_id, generation, connection, lines } => {
             apply_log_append(s, &session_id, generation, connection, lines);
-        }
-        HostEvent::Flash { request_id, outcome } => {
-            crate::flash::receive(s, request_id, outcome);
-            s.mark_dirty(region::OVERLAY | region::STATUS | region::SIDEBAR | region::LOG | region::SPLIT | region::TOPBAR);
         }
         HostEvent::DeviceList { json, at } => {
             crate::observe::apply_device_list(&mut s.observe, &json, &s.host_sessions, at);

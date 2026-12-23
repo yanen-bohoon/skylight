@@ -272,7 +272,6 @@ struct State {
     host_tab_drag: Option<String>,
     host_tab_drop: Option<String>,
     /// R2 37：串口工具入口（旧版没有横向工具条，入口收进工具栏弹层）。
-    serial_menu_open: bool,
     /// R2 32：状态横幅夹具开关（旧 terminal-view 的 stream-silent/frozen/close-failed/debug-waiting）。
     stream_silent_secs: u64,
     stream_frozen_skipped: u64,
@@ -512,9 +511,7 @@ impl State {
             control_changed = true;
         }
         if control_changed {
-            // 控制队列溢出必须可见，并让可能丢失回执的串口 raw 请求复位重试。
-            let control = self.host_control_drops;
-            crate::serial::recover_from_control_drops(self, control);
+            // 控制队列溢出必须可见（横幅证据由 host_control_drops 汇总）。
             changed = true;
         }
         if changed {
@@ -802,7 +799,6 @@ impl Default for State {
             log_wrap_cols: 0,
             host_tab_drag: None,
             host_tab_drop: None,
-            serial_menu_open: false,
             stream_silent_secs: 0,
             stream_frozen_skipped: 0,
             close_failed: false,
@@ -1753,75 +1749,6 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.history.open = true;
         s.history.sessions_loaded = true;
     }),
-    ("ui-copy-flash-plan", |s| {
-        r2_scene_base(s);
-        s.dark = true;
-        crate::flash::scene_claim_owner(s);
-        s.flash.open = true;
-        s.flash.firmware = TextEdit::new("C:\\rune-fixture\\app.bin");
-        s.flash.offset = TextEdit::new("0x10000");
-        s.flash.chip = TextEdit::new("esp32s3");
-        s.flash.baud = TextEdit::new("115200");
-        s.flash.plan = Some(crate::flash::Plan {
-            firmware_path: "C:\\rune-fixture\\app.bin".to_string(),
-            size: 65536,
-            sha256: "a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718a1b2c3d4e5f60718".to_string(),
-            port: "COM7".to_string(),
-            chip: "esp32s3".to_string(),
-            offset: "0x10000".to_string(),
-            baud_rate: 115200,
-            verify: true,
-            command_preview: "python -m esptool write_flash 0x10000 C:\\rune-fixture\\app.bin".to_string(),
-            fields: crate::flash::Fields {
-                firmware: "C:\\rune-fixture\\app.bin".to_string(),
-                offset: "0x10000".to_string(),
-                chip: "esp32s3".to_string(),
-                baud: "115200".to_string(),
-                verify: true,
-            },
-        });
-        s.flash.note = "计划已生成".to_string();
-    }),
-    ("ui-copy-flash-cancel", |s| {
-        r2_scene_base(s);
-        s.dark = true;
-        crate::flash::scene_claim_owner(s);
-        s.flash.open = true;
-        if let Some(session) = s.host_sessions.get_mut(0) {
-            session.presence = "suspended".to_string();
-        }
-        crate::flash::scene_mark_cancel_requested(s);
-        s.flash.note = "已请求取消".to_string();
-        s.flash.outcome = Some(crate::flash::Outcome {
-            ok: false,
-            action: "flash".to_string(),
-            code: "session/aborted".to_string(),
-            message: String::new(),
-            cancelled: true,
-            cancel_not_honored: false,
-            verification: String::new(),
-            duration_ms: None,
-            exit_code: None,
-            output_truncated: false,
-            output_omitted_chars: 0,
-            stdout_chars: 0,
-            stderr_chars: 0,
-            stdout_tail: Vec::new(),
-            stderr_tail: Vec::new(),
-        });
-    }),
-    ("ui-copy-flash-device-lost", |s| {
-        r2_scene_base(s);
-        s.dark = true;
-        crate::flash::scene_claim_owner(s);
-        s.flash.open = true;
-        if let Some(session) = s.host_sessions.get_mut(0) {
-            session.state = "error".to_string();
-            session.presence = "offline".to_string();
-        }
-        s.flash.device_lost = true;
-        s.flash.note = "设备丢失".to_string();
-    }),
     ("ui-copy-settings-saved", |s| {
         s.dark = true;
         s.settings_open = true;
@@ -2079,8 +2006,6 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     ssh::sync(s);
     serial::sync_draft(s);
     flash::sync(s);
-    // P1：VT 后台解析线程的快照/结果在此消费；串口 raw 轮询继续（隐藏时也保持采集/解析）。
-    let _ = serial::poll(s, now, tx);
     let _ = ssh::poll_worker(s);
     if s.pending_bottom && visible {
         s.pending_bottom = false;
@@ -2190,7 +2115,7 @@ fn log_p1_metrics(s: &State) {
     let vt = vt_cache.stats();
     let vt_len = vt_cache.len();
     eprintln!(
-        "P2_METRICS now={:.3} log_rows={}/{}/{} main_rows={}/{} split_rows={}/{} content={}/{} log_cache_len={}/{} log_evict={}/{} log_clears={} row_theme_clears={} vt_rows={}/{}/{} serial_rows={}/{} ssh_rows={}/{} vt_len={} vt_evict={} vt_gen_purges={} vt_theme_clears={}",
+        "P2_METRICS now={:.3} log_rows={}/{}/{} main_rows={}/{} split_rows={}/{} content={}/{} log_cache_len={}/{} log_evict={}/{} log_clears={} row_theme_clears={} vt_rows={}/{}/{} ssh_rows={}/{} vt_len={} vt_evict={} vt_gen_purges={} vt_theme_clears={}",
         s.now,
         rows.row_hits,
         rows.row_misses,
@@ -2210,8 +2135,6 @@ fn log_p1_metrics(s: &State) {
         vt.hits,
         vt.misses,
         vt.hits.saturating_add(vt.misses),
-        vt.serial_hits,
-        vt.serial_misses,
         vt.ssh_hits,
         vt.ssh_misses,
         vt_len,
@@ -3352,11 +3275,9 @@ mod tests {
     }
 
     #[test]
-    fn control_overflow_is_visible_and_recovers_serial_busy() {
+    fn control_overflow_is_visible_in_banner() {
         let mut s = host_state();
         s.host_running = true;
-        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
-        s.host_cmd = Some(command_tx);
         apply_host_event(
             &mut s,
             host_source::HostEvent::Sessions(vec![host_si("A", "serial")]),
@@ -3364,12 +3285,6 @@ mod tests {
         subscribe(&mut s, "A", 1);
         let hub = attach_hub(&mut s);
         let mut tx = rune::Tx::default();
-        // 串口 VT 激活且有一个已发出的 Raw 请求等待回执。
-        s.serial.vt = Some("A".into());
-        s.serial.vt_generation = 1;
-        s.serial.busy = true;
-        s.serial.busy_since = 1.0;
-        s.serial.next = 1.0;
         for _ in 0..(event_hub::CONTROL_QUEUE_MAX_EVENTS + 2) {
             hub.publish(host_source::HostEvent::Occupancy {
                 exclusive: true,
@@ -3379,23 +3294,6 @@ mod tests {
         let changed = poll(&mut s, 2.0, &mut tx);
         assert!(changed, "控制队列溢出必须触发重绘");
         assert_eq!(s.host_control_drops.dropped_events, 2);
-        assert!(s.serial.note.contains("控制队列溢出"), "note={}", s.serial.note);
-        assert!(s
-            .host_action_error
-            .as_deref()
-            .is_some_and(|error| error.contains("控制队列溢出")));
-        // 丢失的 Raw 回执复位 busy 后同一轮已重试发送。
-        assert!(s.serial.busy);
-        assert_eq!(s.serial.busy_since, 2.0);
-        let mut retried_raw = false;
-        while let Ok(command) = command_rx.try_recv() {
-            if let host_source::HostCommand::Serial(id, serial::Op::Raw { offset, .. }) = command {
-                assert_eq!(id, "A");
-                assert_eq!(offset, 0);
-                retried_raw = true;
-            }
-        }
-        assert!(retried_raw, "控制队列溢出后必须重试 Op::Raw");
         let (banner, tone) = display::host_stream_banner_state(&s).expect("控制溢出横幅");
         assert!(banner.contains("控制队列溢出 2 事件/0 行"), "banner={banner}");
         assert!(matches!(tone, display::HostBannerTone::Warn));
@@ -3701,7 +3599,6 @@ mod tests {
             dropped_events: 2,
             dropped_lines: 3,
         };
-        s.serial.note = "控制队列溢出 2 事件/3 行".into();
         s.host_queue_drops.insert(
             "A".into(),
             event_hub::QueueDrops {
@@ -3717,7 +3614,6 @@ mod tests {
             },
         );
         assert_eq!(s.host_control_drops, event_hub::QueueDrops::default());
-        assert!(!s.serial.note.contains("控制队列溢出"), "note={}", s.serial.note);
         assert!(s.host_queue_drops.is_empty());
         let banner = display::host_stream_banner_state(&s)
             .map(|(text, _)| text)

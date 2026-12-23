@@ -9,13 +9,13 @@ use crate::event_hub::EventSink;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// B5：会话、串口（含烧录）、SSH 终端和只读配置查询。
 /// B6：壳专用 `devices.list`/`devices.state`（含 `recent`）与只读历史/归档
@@ -29,7 +29,7 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "sessions.rename",
     "sessions.close",
     "sessions.retry",
-        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read", "serial.flash",
+        "serial.open", "serial.write",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
         "devices.list", "devices.state",
@@ -41,9 +41,6 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
 
 /// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
 const DEVICE_POLL_MS: u64 = 2000;
-
-/// B5：`serial.flash` 的动作名（唯一调用点是 `flash_rpc`，带 `x-skylight-operation-id` 与取消重放）。
-const FLASH_ACTION: &str = "serial.flash";
 
 /// 客户端日志模型硬上限；snapshot 进入事件队列前也裁到这里，避免一次事件过大。
 pub(crate) const MAX_SNAPSHOT_LINES: usize = 2000;
@@ -289,8 +286,6 @@ pub enum HostEvent {
         connection: u64,
         lines: Vec<LogEntry>,
     },
-    /// B5：`serial.flash` 的结果（原始工具信封 `{ok,...}` 或传输错误）。
-    Flash { request_id: u64, outcome: FlashRpcOutcome },
     /// B6：`devices.list` 只读投影（壳专用；无任何调试动作调用）。
     DeviceList { json: Json, at: f64 },
     /// R5 §5：`ports.list` 的原始信封结果（只读端口目录）。
@@ -331,22 +326,6 @@ fn log_host_time(row: &Json) -> Option<f64> {
         Some(Json::String(text)) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
         _ => None,
     }
-}
-
-/// B5：一次烧录请求。`params` 是 `serial.flash` 的完整参数对象 JSON（由 `flash` 模块构造）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlashRequest {
-    pub request_id: u64,
-    pub action: String,
-    pub params: String,
-    pub operation_id: String,
-}
-
-/// B5：烧录请求的终态。`Result` 携带 Host 原样的 `{ok,...}` 信封；`cancelled` 表示经由取消后的重放取回。
-#[derive(Debug)]
-pub enum FlashRpcOutcome {
-    Result { json: Json, status: u16, cancelled: bool },
-    Transport(String),
 }
 
 /// B6：Host 信封 `{ok:false,error:{code,message}}` 或传输失败的结构化错误。
@@ -392,7 +371,7 @@ pub enum B6Outcome {
     Failure(RpcFailure),
 }
 
-/// B2/B5：会话控制与烧录命令。烧录走独立的单槽线程，不阻塞输入/会话命令。
+/// B2/B5：会话控制与运行期命令。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HostCommand {
     Ssh(String, crate::ssh::Op),
@@ -401,8 +380,6 @@ pub(crate) enum HostCommand {
     Rename { session_id: String, name: String },
     Close { session_id: String },
     Retry { session_id: String },
-    Flash(FlashRequest),
-    FlashCancel(u64),
     /// B6：历史/归档只读请求（经独立单槽线程，不阻塞输入/会话命令）。
     B6(B6Request),
     /// R5 §5：新建会话打开期间的端口目录轮询（只读 `ports.list`，独立线程）。
@@ -420,80 +397,6 @@ struct Endpoint {
 }
 
 type SharedEndpoint = Arc<Mutex<Option<Endpoint>>>;
-
-/// B5：在飞烧录请求的取消开关与连接句柄。取消 = 断开 HTTP 连接（Host 的取消通道），
-/// 由 Host 按 `finish` 策略在安全点收尾；随后用同一 operationId 重放取回终态。
-struct FlashControl {
-    request_id: AtomicU64,
-    cancelled: AtomicBool,
-    stream: Mutex<Option<TcpStream>>,
-}
-
-impl FlashControl {
-    fn new() -> Self {
-        Self {
-            request_id: AtomicU64::new(0),
-            cancelled: AtomicBool::new(false),
-            stream: Mutex::new(None),
-        }
-    }
-
-    fn begin(&self, request_id: u64) {
-        self.request_id.store(request_id, Ordering::SeqCst);
-        self.cancelled.store(false, Ordering::SeqCst);
-        if let Ok(mut guard) = self.stream.lock() {
-            *guard = None;
-        }
-    }
-
-    fn is_current(&self, request_id: u64) -> bool {
-        self.request_id.load(Ordering::SeqCst) == request_id
-    }
-
-    fn is_cancelled(&self, request_id: u64) -> bool {
-        self.is_current(request_id) && self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn attach(&self, stream: &TcpStream, request_id: u64) -> bool {
-        if !self.is_current(request_id) {
-            return false;
-        }
-        let clone = stream.try_clone().ok();
-        if let Ok(mut guard) = self.stream.lock() {
-            *guard = clone;
-        }
-        if self.cancelled.load(Ordering::SeqCst) {
-            self.shutdown_stream();
-            return false;
-        }
-        true
-    }
-
-    fn clear(&self, request_id: u64) {
-        if self.is_current(request_id) {
-            if let Ok(mut guard) = self.stream.lock() {
-                *guard = None;
-            }
-        }
-    }
-
-    fn cancel(&self, request_id: u64) -> bool {
-        if !self.is_current(request_id) {
-            return false;
-        }
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.shutdown_stream();
-        true
-    }
-
-    fn shutdown_stream(&self) {
-        if let Ok(mut guard) = self.stream.lock() {
-            if let Some(stream) = guard.take() {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
-    }
-}
 
 /// 后台启动 Host 数据面（含多会话订阅与会话控制命令）；数据通过有界 `tx` 回传。
 pub fn spawn(
@@ -538,9 +441,8 @@ fn spawn_with_commands(
     let poll_tx = tx.clone();
     thread::spawn(move || device_poll_loop(poll_endpoint, poll_sessions, poll_tx));
     if let Some(receiver) = commands {
-        let flash_control = Arc::new(FlashControl::new());
         thread::spawn(move || {
-            run_commands(receiver, endpoint, tx, flash_control, shared_sessions)
+            run_commands(receiver, endpoint, tx, shared_sessions)
         });
     }
 }
@@ -554,7 +456,6 @@ fn run_commands(
     commands: Receiver<HostCommand>,
     endpoint: SharedEndpoint,
     tx: EventSink,
-    flash_control: Arc<FlashControl>,
     _shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
 ) {
     // Slow exec/wait must never hold up human input or Ctrl+C.
@@ -563,16 +464,6 @@ fn run_commands(
     thread::spawn(move || while let Ok((ep,id,op))=rx.recv(){
         ssh_rpc(&ep,id,op,&events);
     });
-    // B5：烧录单独一条单槽线程；取消命令由本循环直接处理，不等烧录返回。
-    let (flash_tx, flash_rx) = std::sync::mpsc::sync_channel::<(Endpoint, FlashRequest)>(1);
-    {
-        let (events, control) = (tx.clone(), Arc::clone(&flash_control));
-        thread::spawn(move || while let Ok((ep, request)) = flash_rx.recv() {
-            let outcome = flash_rpc(&ep, &request, &control);
-            control.clear(request.request_id);
-            send_main(&events, HostEvent::Flash { request_id: request.request_id, outcome });
-        });
-    }
     // B6：历史/归档只读请求单独一条小队列线程，不阻塞会话命令与输入。
     let (b6_tx, b6_rx) = std::sync::mpsc::sync_channel::<(Endpoint, B6Request)>(4);
     {
@@ -623,24 +514,6 @@ fn run_commands(
     let stream_generation=Arc::new(AtomicU64::new(0));
     while let Ok(command) = commands.recv() {
         let current = endpoint.lock().ok().and_then(|guard| guard.clone());
-        if let HostCommand::Flash(request) = command {
-            let request_id = request.request_id;
-            match current {
-                Some(ep) => {
-                    flash_control.begin(request_id);
-                    if flash_tx.try_send((ep, request)).is_err() {
-                        flash_control.clear(request_id);
-                        send_main(&tx, HostEvent::ActionError("烧录队列已满：同时只允许一个烧录请求".into()));
-                    }
-                }
-                None => send_main(&tx, HostEvent::ActionError("Host 尚未就绪".into())),
-            }
-            continue;
-        }
-        if let HostCommand::FlashCancel(request_id) = command {
-            flash_control.cancel(request_id);
-            continue;
-        }
         if let HostCommand::B6(request) = command {
             let request_id = request.request_id;
             match current {
@@ -771,16 +644,11 @@ fn run_commands(
                 let (h,p,t) = (&ep.host,ep.port,&ep.token);
                 let id = json_escape(&id);
                 match &op {
-                    Op::Open(baud) => rpc(h,p,t,"serial.open",&format!(r#"{{"path":"{id}","baudRate":{baud}}}"#)),
                     Op::OpenJson(json) => rpc(h,p,t,"serial.open",json),
                     Op::Write(data) => rpc(h,p,t,"serial.write",&format!(r#"{{"sessionId":"{id}","encoding":"base64","data":"{data}"}}"#)),
-                    Op::Read => rpc(h,p,t,"serial.read",&format!(r#"{{"sessionId":"{id}","maxLines":32,"maxBytes":8192}}"#)),
-                    Op::Snapshot => rpc(h,p,t,"serial.snapshot",&format!(r#"{{"sessionId":"{id}","maxLines":32}}"#)),
-                    Op::Wait => rpc(h,p,t,"serial.wait",&format!(r#"{{"sessionId":"{id}","timeoutMs":500}}"#)),
-                    Op::Raw { offset, .. } => rpc(h,p,t,"serial.raw.read",&format!(r#"{{"sessionId":"{id}","byteOffset":{offset},"maxBytes":32768}}"#)),
                 }
             });
-            if matches!(op,Op::Open(_) | Op::OpenJson(_)) && result.is_ok() {
+            if matches!(op,Op::OpenJson(_)) && result.is_ok() {
                 if let Some(ep)=current {
                     if let Ok(list)=fetch_sessions(&ep.host,ep.port,&ep.token) {
                         send_main(&tx,HostEvent::Sessions(list));
@@ -808,7 +676,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::Flash(..) | HostCommand::FlashCancel(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -2255,175 +2123,6 @@ fn device_poll_loop(
     }
 }
 
-enum FlashHttpError {
-    /// 请求还没发出去就取消了（未进入 Host，不能重放）。
-    NotSent(String),
-    Io(String),
-}
-
-/// B5：`serial.flash` 的 HTTP 调用。请求体信封与其它动作一致，但：
-/// - 结果信封是工具级 `{ok:true, ...}` / `{ok:false, error}`（不包 `value`）；
-/// - 带 `x-skylight-operation-id`，取消 = 断开连接（Host 的取消通道，`finish` 策略），
-///   之后按同一请求号重放取回终态（Host 保留 64 条 / 256 KiB 已知终态）；
-/// - 读超时覆盖 Host 的 RPC 期限上限（900s），取消时由 shutdown 立即打断。
-fn flash_rpc(ep: &Endpoint, request: &FlashRequest, control: &FlashControl) -> FlashRpcOutcome {
-    if !ALLOWED_RPC_ACTIONS.contains(&FLASH_ACTION) {
-        return FlashRpcOutcome::Transport(format!("只读守卫：不允许的 Host 动作 {FLASH_ACTION}"));
-    }
-    let body = format!(
-        "{{\"action\":\"{FLASH_ACTION}\",\"params\":{},\"client\":{{\"kind\":\"shell\"}}}}",
-        request.params
-    );
-    let timeout = Duration::from_secs(960);
-    match flash_http_post(ep, &body, &request.operation_id, timeout, Some((control, request.request_id))) {
-        Ok((status, text)) => parse_flash_response(status, &text, false),
-        Err(FlashHttpError::NotSent(message)) => FlashRpcOutcome::Transport(message),
-        Err(FlashHttpError::Io(error)) => {
-            if control.is_cancelled(request.request_id) {
-                replay_flash_after_cancel(ep, &body, &request.operation_id)
-            } else {
-                FlashRpcOutcome::Transport(error)
-            }
-        }
-    }
-}
-
-fn parse_flash_response(status: u16, text: &str, cancelled: bool) -> FlashRpcOutcome {
-    match parse_json(text) {
-        Ok(value) if value.get("ok").and_then(Json::as_bool).is_some() => {
-            FlashRpcOutcome::Result { json: value, status, cancelled }
-        }
-        _ => FlashRpcOutcome::Transport(format!(
-            "serial.flash HTTP {status}: {}",
-            text.chars().take(200).collect::<String>()
-        )),
-    }
-}
-
-fn flash_http_post(
-    ep: &Endpoint,
-    body: &str,
-    operation_id: &str,
-    timeout: Duration,
-    control: Option<(&FlashControl, u64)>,
-) -> Result<(u16, String), FlashHttpError> {
-    let mut stream = TcpStream::connect((ep.host.as_str(), ep.port))
-        .map_err(|error| FlashHttpError::NotSent(format!("连接 Host 失败: {error}")))?;
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|error| FlashHttpError::NotSent(error.to_string()))?;
-    if let Some((ctl, id)) = control {
-        if !ctl.attach(&stream, id) {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Err(FlashHttpError::NotSent("取消发生在请求发送前（未进入 Host）".to_string()));
-        }
-    }
-    let authority = host_authority(&ep.host, ep.port);
-    let mut request = format!(
-        "POST /rpc HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\nx-skylight-token: {}\r\n",
-        body.len(),
-        ep.token
-    );
-    if !operation_id.is_empty() {
-        request.push_str(&format!("x-skylight-operation-id: {operation_id}\r\n"));
-    }
-    request.push_str("\r\n");
-    request.push_str(body);
-    if let Err(error) = stream.write_all(request.as_bytes()) {
-        if let Some((ctl, id)) = control {
-            ctl.clear(id);
-        }
-        let cancelled = control.is_some_and(|(ctl, id)| ctl.is_cancelled(id));
-        let message = if cancelled {
-            "取消发生在请求发送前（未进入 Host）".to_string()
-        } else {
-            format!("写入 Host 失败: {error}")
-        };
-        return Err(FlashHttpError::NotSent(message));
-    }
-    // 读响应时分片等待：取消由另一个线程置位，这里轮询到取消就断开连接（Host 的取消通道）。
-    let started = Instant::now();
-    let poll = Duration::from_millis(150);
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            if let Some((ctl, id)) = control {
-                ctl.clear(id);
-            }
-            return Err(FlashHttpError::Io("等待 Host 响应超时".to_string()));
-        }
-        let _ = stream.set_read_timeout(Some(poll.min(remaining)));
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if let Some((ctl, id)) = control {
-                    if ctl.is_cancelled(id) {
-                        ctl.shutdown_stream();
-                        ctl.clear(id);
-                        return Err(FlashHttpError::Io("取消：已断开 /rpc 连接".to_string()));
-                    }
-                }
-            }
-            Err(error) => {
-                if let Some((ctl, id)) = control {
-                    ctl.clear(id);
-                }
-                if control.is_some_and(|(ctl, id)| ctl.is_cancelled(id)) {
-                    return Err(FlashHttpError::Io("取消：已断开 /rpc 连接".to_string()));
-                }
-                return Err(FlashHttpError::Io(error.to_string()));
-            }
-        }
-    }
-    if let Some((ctl, id)) = control {
-        ctl.clear(id);
-    }
-    parse_http_response(&buffer).map_err(FlashHttpError::Io)
-}
-
-fn replay_flash_after_cancel(ep: &Endpoint, body: &str, operation_id: &str) -> FlashRpcOutcome {
-    let deadline = std::time::Instant::now() + Duration::from_secs(420);
-    loop {
-        thread::sleep(Duration::from_millis(250));
-        if let Ok((status, text)) = flash_http_post(ep, body, operation_id, Duration::from_secs(15), None) {
-            if let Ok(value) = parse_json(&text) {
-                let ok = value.get("ok").and_then(Json::as_bool);
-                if ok == Some(false) {
-                    let code = value.get("error").and_then(|e| e.get("code")).and_then(Json::as_str).unwrap_or("");
-                    let reason = value
-                        .get("error")
-                        .and_then(|e| e.get("details"))
-                        .and_then(|d| d.get("reason"))
-                        .and_then(Json::as_str)
-                        .unwrap_or("");
-                    if code == "session/already-active" && reason == "operation-in-progress" {
-                        if std::time::Instant::now() < deadline {
-                            continue;
-                        }
-                        return FlashRpcOutcome::Transport(
-                            "取消后等待 Host 收尾超时（操作可能仍在 Host 中）".to_string(),
-                        );
-                    }
-                }
-                return FlashRpcOutcome::Result { json: value, status, cancelled: true };
-            }
-        }
-        if std::time::Instant::now() >= deadline {
-            return FlashRpcOutcome::Transport("取消后未能取回 Host 终态".to_string());
-        }
-    }
-}
-
 /// B1 生命周期层复用：/health 用 GET 且要 1.5s 超时；/rpc 的关闭动作用 POST。
 /// 只暴露底层请求原语，动作白名单仍由 `rpc()` 与生命周期模块各自把关。
 #[allow(clippy::too_many_arguments)]
@@ -2885,7 +2584,7 @@ mod readonly_guard {
         "sessions.rename",
         "sessions.close",
         "sessions.retry",
-        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read", "serial.flash",
+        "serial.open", "serial.write",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
         "devices.list", "devices.state",
@@ -2902,7 +2601,7 @@ mod readonly_guard {
         "sessions.rename",
         "sessions.close",
         "sessions.retry",
-        "serial.open", "serial.write", "serial.read", "serial.snapshot", "serial.wait", "serial.raw.read",
+        "serial.open", "serial.write",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
         "devices.list", "devices.state",
@@ -2913,7 +2612,6 @@ mod readonly_guard {
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
-    /// B5 起 `serial.flash` 经 `flash_rpc` 白名单放行，但只允许带 operationId 与取消重放。
     /// B6 起调试五工具只允许 Agent 经 `/mcp` 发起：窗口侧生产代码不得出现任何 `debug.*` 动作名。
     const FORBIDDEN_TOKENS: &[&str] = &[
         "serial.close",
@@ -3093,8 +2791,6 @@ mod readonly_guard {
     #[test]
     fn whitelist_is_exactly_b6_actions() {
         assert_eq!(ALLOWED_RPC_ACTIONS, EXPECTED_RPC_ACTIONS, "动作白名单被改动：新增动作必须重新评审");
-        assert!(ALLOWED_RPC_ACTIONS.contains(&super::FLASH_ACTION));
-        assert_eq!(super::FLASH_ACTION, "serial.flash");
         assert!(
             ALLOWED_RPC_ACTIONS.iter().all(|action| !action.starts_with("debug.")),
             "窗口侧白名单不得出现任何调试工具动作"
@@ -3110,20 +2806,6 @@ mod readonly_guard {
         let mut expected: Vec<String> = EXPECTED_CALL_SITES.iter().map(|action| action.to_string()).collect();
         expected.sort();
         assert_eq!(actions, expected, "host_source.rs 的 rpc/rpc_envelope 调用出现白名单之外/无法静态判定的动作");
-    }
-
-    #[test]
-    fn flash_rpc_is_the_only_flash_call_site_and_uses_operation_headers() {
-        let source = production_source();
-        assert!(source.contains("fn flash_rpc("), "烧录入口必须独立成 flash_rpc");
-        assert!(source.contains("x-skylight-operation-id"), "烧录必须带请求号以支持取消后重放");
-        assert!(source.contains("flash_http_post"), "烧录 HTTP 调用必须走统一入口");
-        assert!(
-            source.contains("\\\"action\\\":\\\"{FLASH_ACTION}\\\""),
-            "烧录请求体的动作名必须来自白名单常量"
-        );
-        let occurrences = source.matches("\"serial.flash\"").count();
-        assert_eq!(occurrences, 2, "serial.flash 字面量只应出现在白名单与 FLASH_ACTION 常量各一次，实际 {occurrences}");
     }
 
     #[test]
@@ -3794,150 +3476,4 @@ mod r1_review_fixes {
         assert_eq!(super::json_escape("a\"b\\c\nd\u{1}"), "a\\\"b\\\\c\\nd\\u0001");
     }
 
-    fn read_http_request(stream: &mut TcpStream) -> String {
-        use std::io::Read;
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let read = stream.read(&mut chunk).unwrap_or(0);
-            if read == 0 {
-                break;
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-            if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&buffer[..head_end]);
-                let length = head
-                    .lines()
-                    .find_map(|line| {
-                        let (key, value) = line.split_once(':')?;
-                        key.eq_ignore_ascii_case("content-length")
-                            .then(|| value.trim().parse::<usize>().ok())?
-                    })
-                    .unwrap_or(0);
-                if buffer.len() >= head_end + 4 + length {
-                    break;
-                }
-            }
-        }
-        String::from_utf8_lossy(&buffer).to_string()
-    }
-
-    fn write_http_response(stream: &mut TcpStream, status: u16, body: &str) {
-        use std::io::Write;
-        let reason = if status == 200 { "OK" } else { "Bad Request" };
-        let response = format!(
-            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(response.as_bytes()).unwrap();
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    }
-
-    #[test]
-    fn flash_rpc_sends_operation_id_and_reads_raw_tool_envelope() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let request = read_http_request(&mut stream);
-            let reply = r#"{"ok":true,"action":"plan","firmwarePath":"C:\\fw\\app.bin","size":4,"sha256":"abcd","port":"COM7","chip":"esp32","offset":"0x10000","baudRate":115200,"verify":true,"commandPreview":"python -m esptool"}"#;
-            write_http_response(&mut stream, 200, reply);
-            request
-        });
-        let endpoint = Endpoint { host: "127.0.0.1".to_string(), port, token: "t".to_string() };
-        let control = FlashControl::new();
-        control.begin(1);
-        let request = FlashRequest {
-            request_id: 1,
-            action: "plan".to_string(),
-            params: r#"{"action":"plan","firmwarePath":"C:\\fw\\app.bin","offset":"0x10000","verify":true}"#.to_string(),
-            operation_id: "op-plan-1".to_string(),
-        };
-        let outcome = flash_rpc(&endpoint, &request, &control);
-        let sent = handle.join().expect("server thread");
-        assert!(sent.starts_with("POST /rpc HTTP/1.1"), "请求行：{sent}");
-        assert!(sent.contains("x-skylight-token: t"), "令牌头：{sent}");
-        assert!(sent.contains("x-skylight-operation-id: op-plan-1"), "请求号头：{sent}");
-        assert!(sent.contains("\"action\":\"serial.flash\""), "动作名：{sent}");
-        assert!(sent.contains("\"client\":{\"kind\":\"shell\"}"), "客户端种类：{sent}");
-        match outcome {
-            FlashRpcOutcome::Result { json, status, cancelled } => {
-                assert_eq!(status, 200);
-                assert!(!cancelled);
-                assert_eq!(json.get("ok").and_then(Json::as_bool), Some(true));
-                assert_eq!(json.get("action").and_then(Json::as_str), Some("plan"));
-                assert_eq!(json.get("sha256").and_then(Json::as_str), Some("abcd"));
-                assert!(json.get("value").is_none(), "serial.flash 不包 value 信封");
-            }
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn flash_rpc_cancel_disconnects_then_replays_until_settled() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().unwrap().port();
-        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-        let seen_server = Arc::clone(&seen);
-        let server = std::thread::spawn(move || {
-            let (mut first, _) = listener.accept().expect("accept first");
-            let first_request = read_http_request(&mut first);
-            seen_server.lock().unwrap().push(format!("first:{first_request}"));
-            // 客户端取消 = 断开连接：读到 EOF 后本连接结束（不写响应）。
-            let mut buf = [0u8; 1];
-            let _ = first.read(&mut buf);
-            let (mut second, _) = listener.accept().expect("accept replay 1");
-            let replay1 = read_http_request(&mut second);
-            seen_server.lock().unwrap().push(format!("replay1:{replay1}"));
-            write_http_response(
-                &mut second,
-                400,
-                r#"{"ok":false,"error":{"code":"session/already-active","message":"operation op-cancel-1 is still in progress","details":{"operationId":"op-cancel-1","reason":"operation-in-progress"}}}"#,
-            );
-            let (mut third, _) = listener.accept().expect("accept replay 2");
-            let replay2 = read_http_request(&mut third);
-            seen_server.lock().unwrap().push(format!("replay2:{replay2}"));
-            write_http_response(
-                &mut third,
-                400,
-                r#"{"ok":false,"error":{"code":"session/aborted","message":"operation cancelled","details":{"operationId":"op-cancel-1","reason":"caller"}},"cancelled":true}"#,
-            );
-        });
-        let endpoint = Endpoint { host: "127.0.0.1".to_string(), port, token: "t".to_string() };
-        let control = Arc::new(FlashControl::new());
-        control.begin(7);
-        let worker = {
-            let endpoint = endpoint.clone();
-            let control = Arc::clone(&control);
-            std::thread::spawn(move || {
-                let request = FlashRequest {
-                    request_id: 7,
-                    action: "flash".to_string(),
-                    params: r#"{"action":"flash","firmwarePath":"C:\\fw\\app.bin","offset":"0x10000","verify":true}"#.to_string(),
-                    operation_id: "op-cancel-1".to_string(),
-                };
-                flash_rpc(&endpoint, &request, &control)
-            })
-        };
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(control.cancel(7), "取消必须命中在飞请求");
-        let outcome = worker.join().expect("worker");
-        server.join().expect("server");
-        let entries = seen.lock().unwrap().clone();
-        assert_eq!(entries.len(), 3, "首次请求 + 两次重放：{entries:?}");
-        assert!(entries[0].starts_with("first:"));
-        assert!(entries[1].contains("x-skylight-operation-id: op-cancel-1"));
-        assert!(entries[2].contains("x-skylight-operation-id: op-cancel-1"));
-        assert_eq!(entries[1].split_once("\r\n\r\n").unwrap().1, entries[2].split_once("\r\n\r\n").unwrap().1, "重放参数必须逐字一致");
-        match outcome {
-            FlashRpcOutcome::Result { json, status, cancelled } => {
-                assert_eq!(status, 400);
-                assert!(cancelled, "经由取消后重放取回的结果标记 cancelled");
-                assert_eq!(json.get("cancelled").and_then(Json::as_bool), Some(true));
-                assert_eq!(json.get("error").and_then(|e| e.get("code")).and_then(Json::as_str), Some("session/aborted"));
-            }
-            other => panic!("unexpected outcome: {other:?}"),
-        }
-    }
 }

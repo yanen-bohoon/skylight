@@ -1,23 +1,20 @@
 //! P1：VT 后台解析器。
 //!
-//! 串口 raw 页的 base64 解码、`vt100` 解析/重排，以及 SSH 终端字节/屏幕快照解析全部放到
-//! 独立后台线程执行；UI 线程只消费不可变快照（行已按样式合并成 run）和串口 raw 结果，
-//! 不再在前台做任何 VT 解析或 base64 解码。输入队列有界（命令数 + 字节数双上限）；
+//! SSH 终端字节/屏幕快照的 `vt100` 解析/重排全部放到独立后台线程执行；
+//! UI 线程只消费不可变快照（行已按样式合并成 run），不在前台做任何 VT 解析。输入队列有界（命令数 + 字节数双上限）；
 //! UI 投递完全非阻塞，队列满时返回失败，由调用方显式设置可见错误/状态，不静默丢字节。
 //! 后台线程只在取批次/发布结果的短临界区内持锁，解析与快照构建都在锁外执行。
 //! 切换会话/重连/resize 通过代次校验；reset 立即以新 revision/代次发布空快照，旧代次
 //! 排队命令与旧结果被丢弃，UI 只接受当前代次且 revision 更新的快照。
-//! （`take_new_snapshot`/`take_outcomes` 使用 try_lock，避免 UI 被后台发布短暂阻塞。）
+//! （`take_new_snapshot` 使用 try_lock，避免 UI 被后台发布短暂阻塞。）
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use rune::Waker;
 
-use crate::host_source::Json;
 
 /// 输入命令数上限。
 pub(crate) const VT_QUEUE_MAX_COMMANDS: usize = 128;
@@ -25,8 +22,6 @@ pub(crate) const VT_QUEUE_MAX_COMMANDS: usize = 128;
 pub(crate) const VT_QUEUE_MAX_BYTES: usize = 512 * 1024;
 /// 后台每批最多处理的命令数，处理完一批就发布一次快照。
 const VT_BATCH_COMMANDS: usize = 32;
-/// 串口 raw 单页上限（与旧前台校验一致）。
-const VT_RAW_PAGE_MAX_BYTES: usize = 32_768;
 
 /// 全局单调递增的快照 revision；空白快照也占用新 revision，绝不复用 0 作为跨代次哨兵。
 static NEXT_SNAPSHOT_REVISION: AtomicU64 = AtomicU64::new(1);
@@ -254,17 +249,6 @@ pub(crate) fn snapshot_for_test(
     snapshot_from_screen(parser.screen(), generation)
 }
 
-/// 串口 raw 页在后台完成解码/解析后的结果（UI 据此推进 offset / 错误 / 归档缺失提示）。
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SerialRawOutcome {
-    pub(crate) generation: u64,
-    pub(crate) session_id: String,
-    pub(crate) offset: u64,
-    pub(crate) new_offset: u64,
-    pub(crate) lost: f64,
-    pub(crate) error: Option<String>,
-}
-
 enum VtCommand {
     Reset {
         generation: u64,
@@ -286,12 +270,6 @@ enum VtCommand {
         generation: u64,
         bytes: Vec<u8>,
     },
-    SerialRaw {
-        generation: u64,
-        session_id: String,
-        offset: u64,
-        result: Result<Json, String>,
-    },
 }
 
 impl VtCommand {
@@ -307,7 +285,6 @@ struct VtShared {
     queue: VecDeque<VtCommand>,
     queued_bytes: usize,
     snapshot: Arc<VtSnapshot>,
-    outcomes: VecDeque<SerialRawOutcome>,
     /// UI 当前期望的代次；reset 同步更新，后台发布结果时校验，旧代次结果丢弃。
     generation: u64,
     waker: Option<Waker>,
@@ -368,7 +345,6 @@ impl VtWorker {
                 queue: VecDeque::new(),
                 queued_bytes: 0,
                 snapshot: Arc::new(VtSnapshot::blank(0, 24, 80)),
-                outcomes: VecDeque::new(),
                 generation: 0,
                 waker,
                 shutdown: false,
@@ -398,7 +374,6 @@ impl VtWorker {
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         inner.queue.clear();
         inner.queued_bytes = 0;
-        inner.outcomes.clear();
         inner.generation = generation;
         inner.snapshot = Arc::new(VtSnapshot::blank(generation, rows, cols));
         inner.queue.push_back(VtCommand::Reset {
@@ -441,22 +416,6 @@ impl VtWorker {
             return true;
         }
         self.try_push(VtCommand::Bytes { generation, bytes })
-    }
-
-    /// 非阻塞投递串口 raw 页结果（含 base64 原文；解码与校验在后台完成）。
-    pub(crate) fn send_serial_raw(
-        &mut self,
-        generation: u64,
-        session_id: String,
-        offset: u64,
-        result: Result<Json, String>,
-    ) -> bool {
-        self.try_push(VtCommand::SerialRaw {
-            generation,
-            session_id,
-            offset,
-            result,
-        })
     }
 
     fn try_push(&mut self, command: VtCommand) -> bool {
@@ -503,20 +462,6 @@ impl VtWorker {
         } else {
             None
         }
-    }
-
-    /// 轮询串口结果；try_lock 避免 UI 等待后台短临界区。
-    pub(crate) fn take_outcomes(&self) -> Vec<SerialRawOutcome> {
-        let Some(shared) = self.shared.as_ref() else {
-            return Vec::new();
-        };
-        let (lock, _) = &**shared;
-        let mut inner = match lock.try_lock() {
-            Ok(inner) => inner,
-            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
-        };
-        inner.outcomes.drain(..).collect()
     }
 
     #[cfg(test)]
@@ -577,7 +522,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
     let (lock, cv) = &*shared;
     let mut parser = vt100::Parser::new(24, 80, 0);
     let mut current_generation = 0u64;
-    let mut raw_next_offset = 0u64;
     loop {
         let mut inner = lock.lock().unwrap_or_else(|e| e.into_inner());
         while inner.queue.is_empty() && !inner.shutdown {
@@ -611,7 +555,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
             thread::sleep(std::time::Duration::from_millis(parse_delay_ms));
         }
         let mut changed = false;
-        let mut outcomes: Vec<SerialRawOutcome> = Vec::new();
         for command in batch {
             match command {
                 VtCommand::Reset {
@@ -620,7 +563,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                     cols,
                 } => {
                     current_generation = generation;
-                    raw_next_offset = 0;
                     parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
                     // reset 已同步发布新代次空快照；只有后续字节/控制命令才需要发布新快照。
                     changed = false;
@@ -632,7 +574,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                     bytes,
                 } => {
                     current_generation = generation;
-                    raw_next_offset = 0;
                     parser = vt100::Parser::new(rows.max(1), cols.max(1), 0);
                     parser.process(&bytes);
                     changed = true;
@@ -652,38 +593,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
                         parser.process(&bytes);
                         changed = true;
                     }
-                }
-                VtCommand::SerialRaw {
-                    generation,
-                    session_id,
-                    offset,
-                    result,
-                } => {
-                    if generation == current_generation && offset < raw_next_offset {
-                        // 重试窗口内重复送达的同一页：不重复解析，也不推进 offset。
-                        outcomes.push(SerialRawOutcome {
-                            generation,
-                            session_id,
-                            offset,
-                            new_offset: raw_next_offset,
-                            lost: 0.0,
-                            error: None,
-                        });
-                        continue;
-                    }
-                    let outcome = decode_serial_raw(
-                        generation,
-                        current_generation,
-                        session_id,
-                        offset,
-                        result,
-                        &mut parser,
-                    );
-                    if generation == current_generation && outcome.error.is_none() {
-                        raw_next_offset = outcome.new_offset;
-                        changed = true;
-                    }
-                    outcomes.push(outcome);
                 }
             }
         }
@@ -705,11 +614,6 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
             if let Some(snapshot) = snapshot {
                 inner.snapshot = snapshot;
             }
-            for outcome in outcomes {
-                if outcome.generation == current_generation {
-                    inner.outcomes.push_back(outcome);
-                }
-            }
         }
         #[cfg(test)]
         {
@@ -727,67 +631,11 @@ fn vt_worker_loop(shared: Arc<(Mutex<VtShared>, Condvar)>) {
     }
 }
 
-fn decode_serial_raw(
-    generation: u64,
-    current_generation: u64,
-    session_id: String,
-    offset: u64,
-    result: Result<Json, String>,
-    parser: &mut vt100::Parser,
-) -> SerialRawOutcome {
-    let fail = |error: String| SerialRawOutcome {
-        generation,
-        session_id: session_id.clone(),
-        offset,
-        new_offset: offset,
-        lost: 0.0,
-        error: Some(error),
-    };
-    let value = match result {
-        Ok(value) => value,
-        Err(error) => return fail(error),
-    };
-    let encoded = value.get("bytes").and_then(Json::as_str).unwrap_or("!");
-    let bytes = match STANDARD.decode(encoded) {
-        Ok(bytes) => bytes,
-        Err(_) => return fail("RX base64 无效".to_string()),
-    };
-    if bytes.len() > VT_RAW_PAGE_MAX_BYTES
-        || value.get("byteOffset").and_then(Json::as_f64) != Some(offset as f64)
-    {
-        return fail("RX 页越界".to_string());
-    }
-    let lost = value.get("lostBytes").and_then(Json::as_f64).unwrap_or(0.0);
-    if generation == current_generation {
-        parser.process(&bytes);
-    }
-    SerialRawOutcome {
-        generation,
-        session_id,
-        offset,
-        new_offset: offset + bytes.len() as u64,
-        lost,
-        error: None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-
-    fn wait_outcomes(worker: &VtWorker, expected: usize) -> Vec<SerialRawOutcome> {
-        let start = Instant::now();
-        loop {
-            worker.wait_idle_for_test();
-            let outcomes = worker.take_outcomes();
-            if outcomes.len() >= expected || start.elapsed() > Duration::from_secs(2) {
-                return outcomes;
-            }
-            std::thread::yield_now();
-        }
-    }
 
     #[test]
     fn parses_chunked_bytes_off_ui_thread_and_publishes_styled_runs() {
@@ -924,73 +772,6 @@ mod tests {
     }
 
     #[test]
-    fn serial_raw_decodes_and_validates_on_worker_and_reports_offset() {
-        let mut worker = VtWorker::default();
-        worker.ensure_started(None);
-        worker.reset(7, 24, 80);
-        worker.wait_idle_for_test();
-        let page = crate::host_source::parse_json(
-            r#"{"bytes":"aGVsbG8=","byteOffset":0,"lostBytes":12}"#,
-        )
-        .unwrap();
-        assert!(worker.send_serial_raw(7, "A".to_string(), 0, Ok(page)));
-        let outcomes = wait_outcomes(&worker, 1);
-        assert_eq!(outcomes.len(), 1);
-        let outcome = &outcomes[0];
-        assert_eq!(outcome.generation, 7);
-        assert_eq!(outcome.offset, 0);
-        assert_eq!(outcome.new_offset, 5);
-        assert_eq!(outcome.lost, 12.0);
-        assert!(outcome.error.is_none());
-        let snapshot = worker.take_new_snapshot(0, 7).expect("snapshot");
-        assert_eq!(snapshot.contents(), "hello");
-
-        let page = crate::host_source::parse_json(
-            r#"{"bytes":"aGVsbG8=","byteOffset":5}"#,
-        )
-        .unwrap();
-        assert!(worker.send_serial_raw(7, "A".to_string(), 5, Ok(page)));
-        let outcomes = wait_outcomes(&worker, 1);
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].new_offset, 10);
-        let snapshot = worker
-            .take_new_snapshot(snapshot.revision, 7)
-            .expect("snapshot2");
-        assert_eq!(snapshot.contents(), "hellohello");
-
-        // 越界/错误在后台判定并返回错误，不再由前台解码。
-        let bad = crate::host_source::parse_json(
-            r#"{"bytes":"aGVsbG8=","byteOffset":99}"#,
-        )
-        .unwrap();
-        assert!(worker.send_serial_raw(7, "A".to_string(), 10, Ok(bad)));
-        let outcomes = wait_outcomes(&worker, 1);
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].error.as_deref(), Some("RX 页越界"));
-        assert_eq!(outcomes[0].new_offset, 10);
-    }
-
-    #[test]
-    fn duplicate_serial_raw_page_is_not_parsed_twice() {
-        let mut worker = VtWorker::default();
-        worker.ensure_started(None);
-        worker.reset(7, 24, 80);
-        worker.wait_idle_for_test();
-        let page = crate::host_source::parse_json(
-            r#"{"bytes":"aGVsbG8=","byteOffset":0}"#,
-        )
-        .unwrap();
-        assert!(worker.send_serial_raw(7, "A".to_string(), 0, Ok(page.clone())));
-        assert!(worker.send_serial_raw(7, "A".to_string(), 0, Ok(page)));
-        let outcomes = wait_outcomes(&worker, 2);
-        assert_eq!(outcomes.len(), 2);
-        assert!(outcomes.iter().all(|o| o.error.is_none()));
-        assert_eq!(outcomes[1].new_offset, 5);
-        let snapshot = worker.take_new_snapshot(0, 7).expect("snapshot");
-        assert_eq!(snapshot.contents(), "hello", "重复页不得二次写入解析器");
-    }
-
-    #[test]
     fn ui_poll_and_enqueue_never_wait_for_background_parse_and_queue_rejects_explicitly() {
         let mut worker = VtWorker::default();
         worker.ensure_started(None);
@@ -1006,7 +787,6 @@ mod tests {
         assert!(worker
             .take_new_snapshot(baseline.revision, 1)
             .is_none());
-        assert!(worker.take_outcomes().is_empty());
         assert!(worker.send_bytes(1, b"tail".to_vec()));
         assert!(
             started.elapsed() < Duration::from_millis(80),
@@ -1067,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn large_snapshot_build_does_not_block_send_bytes_or_take_outcomes() {
+    fn large_snapshot_build_does_not_block_send_bytes_or_poll() {
         let mut worker = VtWorker::default();
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
@@ -1077,13 +857,11 @@ mod tests {
         assert!(worker.screen_snapshot(1, 400, 1000, b"head".to_vec()));
         assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
 
-        // 大表面快照构建期间（锁外），UI 的 send_bytes / take_outcomes / take_new_snapshot
-        // 都必须立即返回且不丢状态。
+        // 大表面快照构建期间（锁外），UI 的 send_bytes / take_new_snapshot 都必须立即返回且不丢状态。
         let started = Instant::now();
         assert!(worker
             .take_new_snapshot(baseline.revision, 1)
             .is_none());
-        assert!(worker.take_outcomes().is_empty());
         assert!(worker.send_bytes(1, b"tail".to_vec()));
         assert!(
             started.elapsed() < Duration::from_millis(50),

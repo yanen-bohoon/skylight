@@ -440,7 +440,6 @@ pub fn receive(s: &mut State, id: String, name: &str, result: Result<Json, Strin
             if let Some(session) = v.get("session") {
                 activate_host_session(s, field(session, "id"));
                 s.ssh.form = false;
-                s.serial.opening = false;
             }
             "已连接".into()
         }
