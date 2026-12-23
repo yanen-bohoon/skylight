@@ -478,8 +478,11 @@ export class SerialPortTransport extends SerialTransport {
    * tcsetattr speed on POSIX). It silently ignores dataBits/parity/stopBits/
    * rtscts. Claiming success for those would leave the session reporting
    * settings the hardware never received, so a framing change on an open port
-   * is rejected with a structured error instead; callers can close and reopen
-   * (the stored values take effect then). Only `baudRate` is changed in place.
+   * is rejected here with a structured error (`port/update-unsupported`).
+   * `SerialSession.configure` handles that case one level up: it commits the
+   * validated fields and performs a controlled close + reopen through the
+   * reconnect machinery, so the new framing really reaches the next open.
+   * Only `baudRate` is changed in place by this transport method.
    */
   async update({ baudRate, dataBits, parity, stopBits, flow } = {}) {
     const port = this.#port;
@@ -504,7 +507,7 @@ export class SerialPortTransport extends SerialTransport {
     if (nextFlow !== currentFlow) unsupported.push('flow');
     if (unsupported.length > 0) {
       const error = new Error(
-        `当前串口驱动不支持在端口打开时修改 ${unsupported.join('/')}；请关闭会话后重新打开`,
+        `当前串口驱动不支持在端口打开时修改 ${unsupported.join('/')}；请通过会话关闭后按新参数重新打开`,
       );
       error.name = 'SerialUpdateUnsupportedError';
       error.code = 'port/update-unsupported';

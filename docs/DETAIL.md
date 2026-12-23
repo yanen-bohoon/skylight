@@ -17,6 +17,7 @@ This release (v0.4.0) provides port discovery, multiple concurrent serial sessio
 - a refreshable list of COM ports with VID, PID, serial number, PNP device ID, stable identity, and native-USB/UART-bridge/unknown classification;
 - multiple concurrent serial sessions, each with independent logs, tabs, streams, and per-pane controls;
 - 5–8 data bits, none/even/odd parity, 1–2 stop bits, none/RTS-CTS flow control, and configurable DTR/RTS; default DTR/RTS stay low so ESP32 boards are not reset;
+- shell-only session editing (`sessions.rename` plus `serial.configure`): baudRate-only changes on an open serial session apply in place via `port.update`, framing changes (data bits/parity/stop bits/flow) commit the validated fields and perform a controlled close + reopen through the reconnect machinery (same session id, ring buffer and log meta; state shows `reconnecting → connected`), offline sessions store values for the next open, and SSH sessions only rename; not part of the public 41 actions or MCP tools;
 - a one-row terminal-internal send composer with text/HEX, CRLF/LF/CR/none, UTF-8/ASCII, and a CLI mode with an inline `❯` prompt;
 - Host-side serial transmit (`session/write`) with human/agent source labels and TX lines in the same shared buffer;
 - SSH remote login in the same session list/tabs/panes, backed by one persistent terminal session and a shared transcript;
@@ -101,6 +102,7 @@ Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远�
 - 可刷新的 COM 口列表，含 VID、PID、序列号、PNP 设备 ID、稳定身份及原生 USB/UART 桥/未知分类；
 - 多个并发串口会话，每个会话有独立日志、标签、数据流和 pane 操作条；
 - 5–8 数据位、无/偶/奇校验、1–2 停止位、无/RTS-CTS 流控，以及可配置 DTR/RTS；默认保持低电平，避免 ESP32 复位；
+- 壳专用会话编辑（`sessions.rename` 与 `serial.configure`）：已打开串口只改波特率时走 `port.update` 在线生效；改数据位/校验/停止位/流控时先提交校验后的字段，再经重连机制受控关闭并按新参数重开（同一 session id、环形缓冲与日志 meta 连续，状态呈 `reconnecting → connected`）；离线会话只存值待重开；SSH 只支持改名；不属于公开 41 动作或 MCP 工具；
 - 终端内单行发送栏：文本/HEX、CRLF/LF/CR/无、UTF-8/ASCII；另有内联 `❯` 命令行模式；
 - Host 串口发送（`session/write`），TX 行带 human/agent 来源，写回同一共享缓冲区；会话创建时会从端口目录补全设备身份（`kind`、`chip`，例如 `native` / `ESP32 USB Serial/JTAG`），写入策略据此选择；
 - SSH 远程登录与串口共用同一会话列表、标签和分栏，由持久终端会话和共享转录支撑；

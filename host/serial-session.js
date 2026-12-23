@@ -952,10 +952,20 @@ export class SerialSession {
   /**
    * Change line settings without replacing the session.
    *
-   * - `connected` with a live transport: apply through `transport.update()`
-   *   (`serialport` `port.update`) and only commit the new values to the
-   *   session after the driver accepts them. A driver rejection leaves every
-   *   stored value untouched.
+   * - `connected`, only `baudRate` changed: apply in place through
+   *   `transport.update()` (`serialport` `port.update`) and commit the new
+   *   value only after the driver accepts it. A driver rejection leaves the
+   *   stored baudRate untouched.
+   * - `connected`, any framing field (`dataBits`/`parity`/`stopBits`/`flow`)
+   *   changed: serialport's native `port.update()` cannot apply framing on an
+   *   open handle. Commit the validated fields first, then reuse the reconnect
+   *   machinery (`#beginReconnect` + `#createTransport`) to close the old port
+   *   and reopen the same session with the new parameters. The session id,
+   *   ring buffer and listeners stay intact; state goes
+   *   `reconnecting → connected`. A reopen failure follows the existing
+   *   reconnect/error path (strict autoReconnect keeps retrying; otherwise
+   *   `error`; intermittent enters `waiting-device`) and is thrown to the
+   *   caller instead of being reported as success.
    * - Offline states (`waiting-device`, `reconnecting`, `ambiguous`, `error`,
    *   `disconnected`, `flashing`): store the new values; the next transport
    *   created by reconnect/reopen picks them up.
@@ -989,6 +999,21 @@ export class SerialSession {
       || merged.flow !== this.flow;
     if (!changed) return this.getInfo();
 
+    const framingChanged = merged.dataBits !== this.dataBits
+      || merged.parity !== this.parity
+      || merged.stopBits !== this.stopBits
+      || merged.flow !== this.flow;
+
+    if (this.#state === 'connected' && framingChanged) {
+      // 先更新会话字段：随后 #createTransport() 必须拿到新参数重开。
+      this.baudRate = merged.baudRate;
+      this.dataBits = merged.dataBits;
+      this.parity = merged.parity;
+      this.stopBits = merged.stopBits;
+      this.flow = merged.flow;
+      return this.#reopenAfterConfigure();
+    }
+
     if (this.#state === 'connected' && this.#transport !== null) {
       const transport = this.#transport;
       if (typeof transport.update !== 'function') {
@@ -1010,6 +1035,69 @@ export class SerialSession {
     this.stopBits = merged.stopBits;
     this.flow = merged.flow;
     return this.getInfo();
+  }
+
+  /**
+   * 受控重开（`configure` 修改 framing 时调用）：字段已更新。
+   *
+   * 复用 `#beginReconnect` 做代次/取消/状态迁移与 `#reconnectOnce` 的
+   * `#createTransport()` 打开流程，但关闭旧端口要等句柄真正释放后再开新端口；
+   * 第一次重开结果直接返回给调用方，失败时再交给现有重连/错误路径继续。
+   */
+  async #reopenAfterConfigure() {
+    const message = '正在应用串口参数并重新打开端口';
+    const oldTransport = this.#transport;
+    const generation = this.#beginReconnect(message, false, { force: true, defer: true });
+    if (generation === null) {
+      throw new SerialSessionError('session/configure-failed', `Session ${this.id} cannot reopen now`);
+    }
+    if (oldTransport !== null) {
+      try {
+        if (typeof oldTransport.close === 'function') await oldTransport.close();
+      } catch (error) {
+        if (!isPortAlreadyClosed(error)) {
+          const normalized = normalizeConfigureError(error);
+          this.#lastErrorCode = normalized.code;
+          this.#stopStats();
+          this.#setState('error', normalized.message, normalized.code);
+          throw normalized;
+        }
+      }
+    }
+    if (!this.#isReconnectCurrent(generation)) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while reopening`);
+    }
+    const outcome = await this.#reconnectOnce(generation, { keepBaudRate: true });
+    if (outcome.ok) return this.getInfo();
+    if (outcome.stale || !this.#isReconnectCurrent(generation)) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while reopening`);
+    }
+    if (outcome.ambiguous) {
+      const error = new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(outcome.resolved));
+      this.#enterAmbiguous(outcome.resolved);
+      throw error;
+    }
+    const failure = outcome.error ?? new SerialSessionError(
+      outcome.unresolved && this.#presencePolicy === 'intermittent' ? DEVICE_OFFLINE : OPEN_FAILED,
+      outcome.unresolved ? '重新打开串口时设备不在线' : '重新打开串口失败',
+    );
+    if (this.#presencePolicy === 'intermittent') {
+      this.#reconnectAttempt = 0;
+      this.#lossAnnounced = false;
+      this.#onlineAnnounced = false;
+      this.#offlineSince = this.#offlineSince ?? Date.now();
+      this.#enterWaitingDevice(failure.message);
+      throw new SerialSessionError(DEVICE_OFFLINE, failure.message);
+    }
+    if (this.#autoReconnect) {
+      this.#lastErrorCode = failure.code ?? OPEN_FAILED;
+      this.#scheduleReconnect(generation, 0);
+      throw normalizeConfigureError(failure);
+    }
+    this.#lastErrorCode = failure.code ?? OPEN_FAILED;
+    this.#stopStats();
+    this.#setState('error', failure.message, failure.code);
+    throw normalizeConfigureError(failure);
   }
 
   async close() {
@@ -1765,8 +1853,10 @@ export class SerialSession {
     }
   }
 
-  #beginReconnect(message, releaseTransport = false) {
-    if (this.#suspendedForFlash || !this.#autoReconnect || this.#manualClose || this.#closing) return;
+  #beginReconnect(message, releaseTransport = false, { force = false, defer = false } = {}) {
+    if (this.#suspendedForFlash || (!this.#autoReconnect && !force) || this.#manualClose || this.#closing) {
+      return null;
+    }
 
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
@@ -1788,7 +1878,8 @@ export class SerialSession {
     }
 
     this.#setState('reconnecting', message);
-    this.#scheduleReconnect(generation, 0);
+    if (!defer) this.#scheduleReconnect(generation, 0);
+    return generation;
   }
 
   #isReconnectCurrent(generation) {
@@ -1814,21 +1905,39 @@ export class SerialSession {
 
   async #attemptReconnect(generation, attempt) {
     if (!this.#isReconnectCurrent(generation)) return;
-
-    let resolved = null;
-    try {
-      if (this.#resolvePort !== null) resolved = await this.#resolvePort();
-    } catch {
-      resolved = null;
-    }
+    const outcome = await this.#reconnectOnce(generation);
+    if (outcome.ok || outcome.stale) return;
     if (!this.#isReconnectCurrent(generation)) return;
 
-    if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
-      const message = this.#ambiguousMessage(resolved);
+    if (outcome.ambiguous) {
+      const message = this.#ambiguousMessage(outcome.resolved);
       this.#reconnectGeneration += 1;
       this.#cancelReconnect();
       this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
       return;
+    }
+    this.#scheduleReconnect(generation, attempt + 1);
+  }
+
+  /**
+   * 单次重连尝试：解析目标端口（有 resolvePort 走发现；固定路径会话回落
+   * 到当前 path）、用 `#createTransport()` 按当前会话字段建 transport 并打开。
+   * 返回结果而不是自己排下一次重试，供 `#attemptReconnect` 与受控重开共用。
+   */
+  async #reconnectOnce(generation, { keepBaudRate = false } = {}) {
+    if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
+
+    let resolved = null;
+    try {
+      if (this.#resolvePort !== null) resolved = await this.#resolvePort();
+      else if (typeof this.path === 'string' && this.path.length > 0) resolved = { path: this.path };
+    } catch {
+      resolved = null;
+    }
+    if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
+
+    if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
+      return { ok: false, ambiguous: true, resolved };
     }
 
     if (
@@ -1837,19 +1946,17 @@ export class SerialSession {
       || typeof resolved.path !== 'string'
       || resolved.path.length === 0
     ) {
-      this.#scheduleReconnect(generation, attempt + 1);
-      return;
+      return { ok: false, unresolved: true };
     }
 
     this.path = resolved.path;
-    if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
+    if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
       this.baudRate = resolved.baudRate;
     }
 
     const transport = this.#createTransport();
     if (transport === null || typeof transport.open !== 'function') {
-      this.#scheduleReconnect(generation, attempt + 1);
-      return;
+      return { ok: false, noTransport: true };
     }
 
     this.#transport = transport;
@@ -1859,23 +1966,24 @@ export class SerialSession {
       await transport.open();
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       this.#setState('connected');
-    } catch {
+      return { ok: true };
+    } catch (error) {
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       await this.#discardTransport(transport);
-      this.#scheduleReconnect(generation, attempt + 1);
+      return { ok: false, error: normalizeOpenError(error) };
     }
   }
 

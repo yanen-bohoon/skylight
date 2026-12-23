@@ -103,6 +103,6 @@ const serialConfigure = defineCapability({
 export const serialConfigureDriver = defineDriver({
   id: 'serial-configure',
   title: '串口参数修改（壳）',
-  description: 'serial.configure：在线修改串口会话的波特率/数据位/校验/停止位/流控，只对已验证的壳身份开放。',
+  description: 'serial.configure：在线修改串口会话的波特率/数据位/校验/停止位/流控（已打开会话改帧参数时按新参数受控重开端口），只对已验证的壳身份开放。',
   capabilities: [serialConfigure],
 });

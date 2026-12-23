@@ -659,9 +659,11 @@ export class SerialLogService {
   /**
    * 在线修改串口会话的线路参数（`serial.configure` 只调它）。
    *
-   * 校验复用 `parseSerialConfigureOptions`；会话自己决定是走 `transport.update`
-   * 还是只存值（离线/等待设备），失败时不留下半改状态。成功后把新值补写进
-   * 日志 writer 的 meta（best effort，meta 写失败不影响已经生效的串口参数）。
+   * 校验复用 `parseSerialConfigureOptions`；已连接会话只改波特率时走
+   * `transport.update`，改数据位/校验/停止位/流控时由会话按新参数关闭端口并
+   * 重开（同一 session id / 日志缓冲不变），离线/等待设备只存值待重开。
+   * 成功后把新值补写进日志 writer 的 meta；重开失败但字段已经提交时也补写
+   * meta（best effort），保证日志头与会话字段连续。
    *
    * @param {string} sessionId
    * @param {{ baudRate?: number, dataBits?: number, parity?: string, stopBits?: number, flow?: string }} patch
@@ -689,9 +691,25 @@ export class SerialLogService {
     }
     this.#configuring.add(sessionId);
     try {
-      const info = await session.configure(parsed.options);
+      const before = typeof session.getInfo === 'function' ? session.getInfo() : null;
+      let info = null;
+      let failure = null;
+      try {
+        info = await session.configure(parsed.options);
+      } catch (error) {
+        failure = error;
+        try {
+          info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+        } catch {
+          info = null;
+        }
+      }
+      const fieldsChanged = before !== null && info !== null
+        && ['baudRate', 'dataBits', 'parity', 'stopBits', 'flow']
+          .some((field) => info[field] !== before[field]);
       const writer = this.#logWriters.get(sessionId);
-      if (writer !== null && writer !== undefined && typeof writer.updateMeta === 'function') {
+      if ((failure === null || fieldsChanged)
+        && writer !== null && writer !== undefined && typeof writer.updateMeta === 'function') {
         try {
           await writer.updateMeta({
             baudRate: info?.baudRate,
@@ -704,6 +722,7 @@ export class SerialLogService {
           // meta 补写失败只是日志头少个新参数，不回滚已经生效的串口设置。
         }
       }
+      if (failure !== null) throw failure;
       return this.#projectionOf(sessionId) ?? info;
     } finally {
       this.#configuring.delete(sessionId);

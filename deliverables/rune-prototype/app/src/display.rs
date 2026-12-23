@@ -7155,7 +7155,7 @@ fn session_edit_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         .gap(10.0)
         .child(
             text(if edit.is_serial {
-                "修改会话名称与串口参数；已打开的串口会话仅支持在线修改波特率，其余参数在重新打开后生效。"
+                "修改会话名称与串口参数；已打开的串口会话改波特率会在线生效，改数据位/校验/停止位/流控时会自动关闭并按新参数重开。"
             } else {
                 "SSH 会话只支持修改会话名称。"
             })
