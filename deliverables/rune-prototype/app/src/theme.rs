@@ -15,6 +15,10 @@ pub const MODE_SYSTEM: usize = 2;
 
 static SYSTEM_DARK: AtomicBool = AtomicBool::new(true);
 
+/// 测试专用：`display::view` 每帧写 `SYSTEM_DARK`，与依赖它的测试共享同一把锁避免全局竞态。
+#[cfg(test)]
+pub(crate) static SYSTEM_DARK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn set_system_dark(dark: bool) {
     SYSTEM_DARK.store(dark, Ordering::Relaxed);
 }
@@ -134,6 +138,9 @@ mod tests {
 
     #[test]
     fn system_mode_reads_the_system_preference_and_explicit_wins() {
+        let _guard = SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         set_system_dark(false);
         let mut s = State::default();
         s.appearance_choice = MODE_SYSTEM;

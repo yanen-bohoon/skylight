@@ -46,8 +46,12 @@ export function createHostLiveness({
   /** operationId → { token, clientId, startedAt, kind } */
   const operations = new Map();
   let gateClosed = false;
-  /** 无占用起始时刻（毫秒）；有 shell 客户端、其他客户端或受保护任务时为 null。 */
-  let unoccupiedSince = now();
+  /**
+   * 无占用起始时刻（毫秒）；有 shell 客户端、其他客户端或受保护任务时为 null。
+   * 不在构造时起算：慢启动（迁移/服务初始化 >45s）期间尚未可服务，进入 running 时由
+   * `markRunning()` 重置起点（或首个无占用 snapshot 起算），保证从可服务起至少保活一整个窗口。
+   */
+  let unoccupiedSince = null;
   let changeListener = null;
 
   const alive = (pid) => (Number.isInteger(pid) && pid > 0 ? isProcessAlive(pid) === true : true);
@@ -218,6 +222,11 @@ export function createHostLiveness({
     notifyChange();
   }
 
+  /** 进入可服务（running）状态：从此刻起算空闲保活，覆盖慢启动超过保活时长的场景。 */
+  function markRunning() {
+    unoccupiedSince = now();
+  }
+
   /** 新连接闸门：停止受理后一律拒绝，直到停止失败回滚或进程退出。 */
   function admitsNewConnection() {
     return !gateClosed;
@@ -232,6 +241,7 @@ export function createHostLiveness({
     snapshot,
     beginStop,
     cancelStop,
+    markRunning,
     onOccupancyChange,
     admitsNewConnection,
     get gateClosed() { return gateClosed; },

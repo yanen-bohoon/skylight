@@ -223,12 +223,14 @@ pub fn open(s: &mut State) {
         }
     }
     let opts = format!("{{{}}}", fields.join(","));
-    p.password = TextEdit::new("").secure();
-    p.error = None;
+    // 仅在成功入队后清密码/错误；未确认或队列满时保留输入，错误由 host_action_error 可见提示。
     if enqueue(s, String::new(), Op::Open(Options(opts))) {
-        s.ssh.connecting = true;
-        s.ssh.origin = "human".into();
-        s.ssh.note = "正在登录…".into();
+        let p = &mut s.ssh;
+        p.password = TextEdit::new("").secure();
+        p.error = None;
+        p.connecting = true;
+        p.origin = "human".into();
+        p.note = "正在登录…".into();
     }
 }
 pub fn request(s: &mut State, op: Op) {
@@ -766,6 +768,23 @@ mod tests {
             assert!(!failure(code).starts_with("SSH 操作失败"));
         }
     }
+    #[test]
+    fn open_failure_keeps_password_and_sets_visible_error() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.ssh.host = TextEdit::new("10.0.0.5");
+        s.ssh.user = TextEdit::new("root");
+        s.ssh.port = TextEdit::new("22");
+        s.ssh.password = TextEdit::new("secret-pw").secure();
+        open(&mut s);
+        assert_eq!(s.ssh.password.text, "secret-pw", "失败保留密码输入");
+        assert!(!s.ssh.connecting);
+        assert_eq!(s.host_action_error.as_deref(), Some(crate::startup::RESTORING_TEXT));
+        assert!(s.ssh.error.is_none(), "提示由 host_action_error 呈现，不额外清空/覆盖");
+    }
+
     #[test]
     fn redact() {
         assert!(!format!("{:?}", Op::Open(Options("secret".into()))).contains("secret"));

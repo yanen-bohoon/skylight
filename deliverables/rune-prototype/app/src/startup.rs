@@ -115,16 +115,14 @@ pub(crate) fn next_wake(s: &State) -> Option<f64> {
     None
 }
 
+/// 仅 `SKYLIGHT_STARTUP_METRICS=1` 时开启（其它任何值一律关闭，与文档一致）。
+fn metrics_flag(raw: Option<&str>) -> bool {
+    matches!(raw.map(str::trim), Some("1"))
+}
+
 pub(crate) fn metrics_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("SKYLIGHT_STARTUP_METRICS")
-            .map(|value| {
-                let value = value.trim();
-                !value.is_empty() && value != "0"
-            })
-            .unwrap_or(false)
-    })
+    *ENABLED.get_or_init(|| metrics_flag(std::env::var("SKYLIGHT_STARTUP_METRICS").ok().as_deref()))
 }
 
 fn metric_value(value: &str) -> String {
@@ -319,6 +317,15 @@ mod tests {
         assert!(joined.contains("管道:"));
         assert!(joined.contains("锁文件:"));
         assert!(joined.contains("retry attempt=2"));
+    }
+
+    #[test]
+    fn metrics_flag_accepts_only_one() {
+        assert!(metrics_flag(Some("1")));
+        assert!(metrics_flag(Some(" 1 ")), "trim 后为 1");
+        for value in [None, Some(""), Some("0"), Some("false"), Some("true"), Some("2")] {
+            assert!(!metrics_flag(value), "仅 =1 开启：{value:?}");
+        }
     }
 
     #[test]

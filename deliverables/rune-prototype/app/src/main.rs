@@ -298,7 +298,7 @@ struct State {
     layout_write_at: f64,
     layout_window: std::cell::Cell<(f32, f32)>,
     /// 重试入口：唤醒后台生命周期线程重新执行 Host 发现/启动。
-    host_retry: Option<std::sync::mpsc::Sender<()>>,
+    host_retry: Option<std::sync::mpsc::SyncSender<()>>,
     /// R1 截图夹具：非 Host 模式也渲染 host_tree（只给 --scene r1-tree-hover）。
     preview_host_tree: bool,
     /// R1（item 18）：项目展开状态（缺省展开）。
@@ -481,6 +481,9 @@ struct State {
     host_mode: bool,
     /// 旧隔离只读路径（SKYLIGHT_SOURCE=host）：保留给定向测试/历史证据，正常入口为 false。
     host_legacy: bool,
+    /// 场景/夹具显式标记（如 `--scene r1-startup`）：保留未知态首帧证据语义，
+    /// 不启动真实 Host 生命周期、不等待真实确认。
+    host_preview: bool,
     /// 生产生命周期句柄（拉起/附着/关闭）；只有生产 Host 模式有值。
     host_control: Option<Arc<crate::host_lifecycle::HostControl>>,
     host_running: bool,
@@ -806,28 +809,59 @@ impl Default for PerfMetrics {
 /// R5 §5：与旧版 `PORT_POLL_INTERVAL_MS` 同口径（1500ms）。
 const PORT_POLL_INTERVAL_S: f64 = 1.5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EntryMode {
+    host_legacy: bool,
+    host_mode: bool,
+}
+
+fn parse_perf_feed(raw: Option<&str>) -> f64 {
+    raw.and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| *value > 0.0)
+        .unwrap_or(0.0)
+}
+
+/// 入口模式（纯函数）：正常启动为生产 Host 入口；`--scene` / `SKYLIGHT_SOURCE=fixture` /
+/// 性能夹具是确定性夹具（不接真实 Host、不读写用户布局）；`SKYLIGHT_SOURCE=host` 保留旧隔离只读路径。
+fn entry_mode_from(source: &str, scene_requested: bool, perf_feed: f64) -> EntryMode {
+    // 生产入口：正常启动（无 --scene/无测试 env）就是 Host 模式。
+    // 保留两种测试路径：SKYLIGHT_SOURCE=host（旧隔离只读）与 --scene /
+    // SKYLIGHT_SOURCE=fixture / 性能夹具（确定性夹具，用于视觉与性能证据）。
+    let host_legacy = source.eq_ignore_ascii_case("host");
+    let host_mode = host_legacy
+        || (!scene_requested
+            && !source.eq_ignore_ascii_case("fixture")
+            && perf_feed == 0.0);
+    EntryMode { host_legacy, host_mode }
+}
+
+fn entry_mode() -> EntryMode {
+    let source = std::env::var("SKYLIGHT_SOURCE").unwrap_or_default();
+    let scene_requested = std::env::args().skip(1).any(|arg| {
+        arg == "--scene" || arg.starts_with("--scene=")
+    });
+    let raw_perf = std::env::var("SKYLIGHT_PERF_FEED").ok();
+    entry_mode_from(&source, scene_requested, parse_perf_feed(raw_perf.as_deref()))
+}
+
 impl Default for State {
     fn default() -> Self {
-        let perf_feed = std::env::var("SKYLIGHT_PERF_FEED")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|value| *value > 0.0)
-            .unwrap_or(0.0);
-        let source = std::env::var("SKYLIGHT_SOURCE").unwrap_or_default();
-        let scene_requested = std::env::args().skip(1).any(|arg| {
-            arg == "--scene" || arg.starts_with("--scene=")
-        });
+        let perf_feed = parse_perf_feed(std::env::var("SKYLIGHT_PERF_FEED").ok().as_deref());
+        let mode = entry_mode();
         // 生产入口：正常启动（无 --scene/无测试 env）就是 Host 模式。
         // 保留两种测试路径：SKYLIGHT_SOURCE=host（旧隔离只读）与 --scene /
         // SKYLIGHT_SOURCE=fixture / 性能夹具（确定性夹具，用于视觉与性能证据）。
-        let host_legacy = source.eq_ignore_ascii_case("host");
-        let host_mode = host_legacy
-            || (!scene_requested
-                && !source.eq_ignore_ascii_case("fixture")
-                && perf_feed == 0.0);
+        let host_legacy = mode.host_legacy;
+        let host_mode = mode.host_mode;
         let recording = terminal_replay::load_recording();
-        // R3 61：生产入口启动先读持久化外观（旧 shell/theme.js:34-40）；场景夹具不用文件。
-        let appearance_choice = match crate::theme::load_mode() {
+        let layout_enabled = layout::enabled(host_mode, host_legacy, cfg!(test));
+        // R3 61：生产入口启动先读持久化外观（旧 shell/theme.js:34-40）；场景夹具/测试不用文件。
+        let persisted_appearance = if host_mode && !cfg!(test) {
+            crate::theme::load_mode()
+        } else {
+            None
+        };
+        let appearance_choice = match persisted_appearance {
             Some(mode) => mode,
             None if host_mode => crate::theme::MODE_SYSTEM,
             None => 1,
@@ -837,7 +871,6 @@ impl Default for State {
             crate::theme::MODE_DARK => true,
             _ => true,
         };
-        let layout_enabled = host_mode && !host_legacy && !cfg!(test);
         let mut state = Self {
             scene: Scene::LogActive,
             dark,
@@ -1014,6 +1047,7 @@ impl Default for State {
             terminal_alt_screen: recording.alt_screen,
             host_mode,
             host_legacy,
+            host_preview: false,
             host_control: None,
             host_running: false,
             host_version: String::new(),
@@ -1395,6 +1429,7 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.scene = Scene::Idle;
         s.host_mode = true;
         s.host_legacy = false;
+        s.host_preview = true;
         s.host_running = false;
         s.host_sessions_loaded = false;
         s.host_error = None;
@@ -2487,6 +2522,16 @@ fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bo
     false
 }
 
+/// `--settle` 的可收帧谓词：非 Host / 场景夹具立即 ready；生产 Host 入口等待
+/// 真实确认或明确失败/停止（避免 `--scene r1-startup` 等真实 Host 确认最多 20s）。
+fn settle_ready_host(s: &State) -> bool {
+    !s.host_mode
+        || s.host_preview
+        || startup::confirmed(s)
+        || s.host_error.is_some()
+        || s.host_stopped
+}
+
 fn main() {
     // R1 F5：Windows 任务栏 / Alt+Tab 窗口图标与旧版 icon.png 一致。
     let _ = rune::set_app_icon(APP_ICON_PNG.to_vec());
@@ -2502,7 +2547,9 @@ fn main() {
     let r3_log_ready = r3_log.clone();
     let r3_log_encoded = r3_log.clone();
     let r3_log_presented = r3_log;
-    let (initial_width, initial_height) = layout::initial_window_size();
+    let mode = entry_mode();
+    let (initial_width, initial_height) =
+        layout::initial_window_size(layout::enabled(mode.host_mode, mode.host_legacy, cfg!(test)));
     let app = rune::App::new(AppSpec::<State> {
         scenes: SCENES,
         min_size: Some((1024.0, 640.0)),
@@ -2551,13 +2598,9 @@ fn main() {
     let app = app
         .on_close_request(host_adapter::on_close_request)
         .on_close(|s: &mut State, _tx: &mut rune::Tx| host_adapter::on_close(s))
-        // headless 截图/证据：--settle 等到 Host 会话已确认（或明确失败）再取帧。
-        .settle_ready(Duration::from_secs(20), |s: &State| {
-            !s.host_mode
-                || startup::confirmed(s)
-                || s.host_error.is_some()
-                || s.host_stopped
-        });
+        // headless 截图/证据：--settle 等到 Host 会话已确认（或明确失败）再取帧；
+        // 场景夹具（host_preview）立即 ready，不等待真实 Host 确认。
+        .settle_ready(Duration::from_secs(20), settle_ready_host);
     let mut app = app;
     if let Some(log) = r3_log_encoded {
         app = app.on_frame_encoded(move |f| {
@@ -4258,6 +4301,10 @@ mod tests {
     // ────────── 启动体验：首帧完整框架 / 布局恢复 / 未知态 / 分级提示 / 失败保留与恢复 ──────────
 
     fn render_view(s: State, w: f32, h: f32) -> Vec<rune::ElementInfo> {
+        // view 会写进程级 SYSTEM_DARK；与依赖该全局的 theme 测试串行，避免并行偶发红。
+        let _guard = crate::theme::SYSTEM_DARK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut rt = rune::Runtime::new(s, display::view, (w, h), rune::Env::new(true, 1.0));
         rt.frame(0.0);
         rt.elements()
@@ -4635,7 +4682,7 @@ mod tests {
     #[test]
     fn retry_restarts_host_and_clears_failure_without_clearing_content() {
         let mut s = failed_host_state();
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
         s.host_retry = Some(tx);
         s.host_error = Some("host/spawn-failed".into());
         s.now = 12.0;
@@ -4683,6 +4730,19 @@ mod tests {
     }
 
     #[test]
+    fn retry_channel_is_bounded_and_coalesces_requests() {
+        let mut s = failed_host_state();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<()>(1);
+        s.host_retry = Some(tx);
+        host_adapter::retry_host(&mut s);
+        host_adapter::retry_host(&mut s);
+        host_adapter::retry_host(&mut s);
+        assert_eq!(s.startup_retry_count, 3, "每次都记诊断/指标");
+        assert!(rx.try_recv().is_ok(), "有界通道里只有一个待处理重试令牌");
+        assert!(rx.try_recv().is_err(), "连点重试合并且不堆积/不阻塞");
+    }
+
+    #[test]
     fn poll_emits_hint_transitions_at_thresholds() {
         let mut s = host_state();
         s.host_running = false;
@@ -4710,4 +4770,195 @@ mod tests {
         poll(&mut s, 5.0, &mut tx);
         assert!(s.startup_epoch.is_finite());
     }
+
+    #[test]
+    fn entry_mode_and_layout_enabled_isolate_scenes_fixtures_and_legacy() {
+        let prod = entry_mode_from("", false, 0.0);
+        assert_eq!(prod, EntryMode { host_legacy: false, host_mode: true });
+        assert!(layout::enabled(prod.host_mode, prod.host_legacy, false));
+        assert!(!layout::enabled(prod.host_mode, prod.host_legacy, true), "测试不读写用户布局");
+
+        for (source, scene, perf) in [
+            ("", true, 0.0),
+            ("fixture", false, 0.0),
+            ("", false, 1.0),
+        ] {
+            let mode = entry_mode_from(source, scene, perf);
+            assert!(!mode.host_mode, "场景/夹具不进入 Host 模式：{source:?}/{scene}/{perf}");
+            assert!(!layout::enabled(mode.host_mode, mode.host_legacy, false));
+        }
+        let legacy = entry_mode_from("host", false, 0.0);
+        assert_eq!(legacy, EntryMode { host_legacy: true, host_mode: true });
+        assert!(!layout::enabled(legacy.host_mode, legacy.host_legacy, false), "旧隔离路径不读写布局");
+        assert_eq!(parse_perf_feed(Some("1.5")), 1.5);
+        assert_eq!(parse_perf_feed(Some("0")), 0.0);
+        assert_eq!(parse_perf_feed(Some("bad")), 0.0);
+        assert_eq!(parse_perf_feed(None), 0.0);
+    }
+
+    #[test]
+    fn r1_startup_preview_skips_host_lifecycle_and_renders_unknown_first_frame() {
+        let scene = SCENES
+            .iter()
+            .find(|(name, _)| *name == "r1-startup")
+            .expect("r1-startup scene")
+            .1;
+        let mut s = State::default();
+        scene(&mut s);
+        assert!(s.host_mode && !s.host_running && s.host_preview);
+        assert!(!host_adapter::should_setup_host(&s), "场景夹具不得启动真实 Host 生命周期/spawn");
+        assert!(settle_ready_host(&s), "场景夹具 --settle 立即 ready，不等真实确认");
+        assert!(!startup::confirmed(&s), "保持未知态首帧证据语义");
+        // 真实调用 setup_host 也必须直接返回：不建命令通道/事件总线/重试通道/生命周期线程（无 spawn 分支）。
+        host_adapter::setup_host(&mut s, std::sync::Arc::new(|| {}));
+        assert!(s.host_hub.is_none(), "夹具不得启动数据面线程");
+        assert!(s.host_cmd.is_none());
+        assert!(s.host_retry.is_none());
+        assert!(s.host_control.is_none(), "夹具不得启动生命周期线程");
+        host_adapter::retry_host(&mut s);
+        assert_eq!(s.startup_retry_count, 0, "夹具场景重试入口不产生副作用");
+        let elements = render_view(s, 1280.0, 820.0);
+        for key in [
+            "sh-topbar",
+            "sh-sidebar",
+            "tree-skeleton",
+            "content-skeleton",
+            "tabs-skeleton",
+            "log-skeleton",
+        ] {
+            assert!(has_key(&elements, key), "r1-startup 首帧缺少完整框架 {key}");
+        }
+        assert!(!has_key(&elements, "startup-placeholder"));
+        assert!(!has_key(&elements, "empty-state"));
+        assert!(!has_text(&elements, "正在启动主机…"));
+        assert!(!has_text(&elements, "暂无活动会话"));
+        assert!(has_text(&elements, "恢复中"));
+        assert!(!has_text(&elements, "已连接"));
+        assert_eq!(element_disabled(&elements, "new-session"), Some(true));
+
+        // 生产 Host 入口与旧隔离路径仍走 setup；启动中 --settle 仍等真实确认/失败。
+        let mut prod = State::default();
+        prod.host_mode = true;
+        prod.host_running = false;
+        prod.host_preview = false;
+        assert!(host_adapter::should_setup_host(&prod));
+        assert!(!settle_ready_host(&prod));
+        prod.host_error = Some("boom".into());
+        assert!(settle_ready_host(&prod), "失败后不再等待真实确认");
+        let mut legacy = State::default();
+        legacy.host_mode = true;
+        legacy.host_legacy = true;
+        legacy.host_preview = false;
+        legacy.host_running = false;
+        assert!(host_adapter::should_setup_host(&legacy), "保留 host_legacy 路径");
+    }
+
+    #[test]
+    fn unconfirmed_subscription_none_keeps_restored_selection_until_reconcile() {
+        let mut s = restored_layout_state();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        s.host_running = true;
+        assert!(!startup::confirmed(&s), "会话列表未到达仍属未确认窗口");
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Subscription {
+                session_id: None,
+                generation: 3,
+            },
+        );
+        assert_eq!(s.host_selected.as_deref(), Some("s2"), "未确认时保留恢复选中");
+        assert!(s.selected && s.tab_open, "保留恢复的选中/tab 展示");
+        assert_eq!(s.host_tabs, vec!["s1".to_string(), "s2".to_string(), "s3".to_string()]);
+        assert_eq!(s.host_split.as_deref(), Some("s3"), "保留恢复分栏");
+        assert!(rx.try_recv().is_err());
+
+        // 随后首次 Sessions 到达：仍以恢复的 s2 为选中，对账剔除 s3、追加 s4。
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Sessions(vec![
+                host_si("s1", "serial"),
+                host_si("s2", "serial"),
+                host_si("s4", "serial"),
+            ]),
+        );
+        assert!(startup::confirmed(&s));
+        assert_eq!(s.host_selected.as_deref(), Some("s2"));
+        assert_eq!(s.host_tabs, vec!["s1".to_string(), "s2".to_string(), "s4".to_string()]);
+        assert_eq!(s.host_split.as_deref(), Some("s1"));
+        assert!(rx.try_recv().is_err(), "对账不产生 RPC");
+    }
+
+    #[test]
+    fn action_error_is_visible_and_failed_rename_keeps_user_input() {
+        let mut s = restored_layout_state();
+        s.host_rename_inline = Some(("s2".into(), TextEdit::new("新名字")));
+        assert!(!display::commit_inline_rename(&mut s));
+        assert_eq!(
+            s.host_rename_inline.as_ref().map(|(id, edit)| (id.as_str(), edit.text.as_str())),
+            Some(("s2", "新名字")),
+            "未确认时内联改名失败保留用户输入"
+        );
+        assert_eq!(s.host_action_error.as_deref(), Some(crate::startup::RESTORING_TEXT));
+
+        s.host_projects = vec![host_source::ProjectInfo {
+            key: "p1".into(),
+            name: "P1".into(),
+            folders: vec![],
+            legacy: false,
+        }];
+        s.project_rename_inline = Some(("p1".into(), TextEdit::new("P1 新名")));
+        assert!(!host_adapter::host_submit_project_rename(&mut s));
+        assert_eq!(
+            s.project_rename_inline
+                .as_ref()
+                .map(|(key, edit)| (key.as_str(), edit.text.as_str())),
+            Some(("p1", "P1 新名")),
+            "未确认时项目改名失败保留编辑内容"
+        );
+        assert_eq!(s.host_action_error.as_deref(), Some(crate::startup::RESTORING_TEXT));
+        let elements = render_view(s, 1360.0, 860.0);
+        assert!(has_key(&elements, "host-action-error"), "动作错误必须可见渲染");
+        assert!(has_text(&elements, crate::startup::RESTORING_TEXT));
+
+        // 已确认时提交成功才关闭编辑并发送命令。
+        let mut ok = host_state();
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        ok.host_cmd = Some(tx);
+        ok.host_rename_inline = Some(("s1".into(), TextEdit::new("改名后")));
+        assert!(display::commit_inline_rename(&mut ok));
+        assert!(ok.host_rename_inline.is_none());
+        assert_eq!(ok.rename_pending.as_deref(), Some("s1"));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(host_source::HostCommand::Rename { .. })
+        ));
+        ok.host_projects = vec![host_source::ProjectInfo {
+            key: "p1".into(),
+            name: "P1".into(),
+            folders: vec![],
+            legacy: false,
+        }];
+        ok.project_rename_inline = Some(("p1".into(), TextEdit::new("P1 新名")));
+        assert!(host_adapter::host_submit_project_rename(&mut ok));
+        assert!(ok.project_rename_inline.is_none());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(host_source::HostCommand::ProjectRename { .. })
+        ));
+    }
+
+    #[test]
+    fn startup_banner_stays_hidden_before_one_second_even_with_diagnostics_open() {
+        let mut s = restored_layout_state();
+        s.startup_epoch = 0.0;
+        s.startup_diag_open = true;
+        s.now = 0.5;
+        assert_eq!(display::startup_banner_state(&s), None, "<1s 不显示任何提示");
+        s.now = 1.0;
+        let banner = display::startup_banner_state(&s).expect(">=1s 轻提示");
+        assert_eq!(banner.text, crate::startup::LIGHT_HINT_TEXT);
+        assert!(banner.diagnostics, "已打开诊断入口仍保留");
+    }
+
 }

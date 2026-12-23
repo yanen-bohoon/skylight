@@ -831,6 +831,8 @@ export async function createMainHost({
     });
     lockWritten = true;
     host.state = 'running';
+    // 慢启动超过保活时长时也保证从可服务起至少保活一个完整窗口。
+    liveness.markRunning();
     host.events.publish('host.state', { host: { state: 'running', pid: process.pid, startedAt: host.startedAt } });
     // §4.3 M7：`--shell=auto`（代理/CLI 拉起的主机）ready 之后 **spawn 壳一次**；壳已 attached
     // 或窗口已开时跳过。异步起，不挡主机对外的可用性；结果留在 `shellLaunch` 供测试等待。
@@ -929,6 +931,7 @@ export async function createMainHost({
       }
       host.shutdown.run({ reason: 'idle' }).then(
         async (outcome) => {
+          clearInterval(idlePoll);
           await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
           if (idleExitHook !== null) idleExitHook(outcome);
           host.onShutdownDone?.(outcome);
@@ -1020,7 +1023,7 @@ export function cleanupOwnHostFilesSync({ lockFile, announcementFile, pid = proc
       // 锁不存在/损坏/不是自己的：不动别人的线索。
     }
   }
-  if (typeof announcementFile === 'string' && announcementFile !== '') {
+  if (typeof announcementFile === 'string' && announcementFile !== '' && isOwnDiscoveryFile(announcementFile, pid)) {
     try {
       rmSync(announcementFile, { force: true });
       removedAnnouncement = true;
@@ -1029,6 +1032,12 @@ export function cleanupOwnHostFilesSync({ lockFile, announcementFile, pid = proc
     }
   }
   return { removedLock, removedAnnouncement };
+}
+
+/** 发现文件归属校验：只看本进程的 `host-<pid>-<token8>.json`（不删其它进程的文件）。 */
+function isOwnDiscoveryFile(file, pid) {
+  const base = String(file).split(/[\\/]/).pop() ?? '';
+  return base.startsWith(`host-${pid}-`) && base.endsWith('.json');
 }
 
 /**

@@ -2,7 +2,7 @@
 //! 会话控制命令（activate/rename/close/retry）、Host 事件投影与按区域标记脏状态。
 use rune::{TextEdit, Waker};
 use std::sync::Arc;
-use std::sync::mpsc::{channel, sync_channel};
+use std::sync::mpsc::sync_channel;
 use std::thread;
 
 use crate::event_hub::{EventHub, EventSink};
@@ -12,9 +12,16 @@ use crate::host_source::{self, HostCommand, HostEvent, LogEntry, LogStatus, Sess
 use crate::log_model::{LogLine, LogSource};
 use crate::{MAX_LINES, SessionBuffer, State, region};
 
+/// 是否应启动真实 Host 数据面/生命周期（纯谓词）：非 Host 模式、已运行的静态夹具与
+/// `host_preview` 场景夹具一律跳过；旧隔离只读路径（`host_legacy`）仍保留启动。
+pub(crate) fn should_setup_host(s: &State) -> bool {
+    s.host_mode && !s.host_running && !s.host_preview
+}
+
 pub(crate) fn setup_host(s: &mut State, waker: Waker) {
-    // R2 截图夹具：场景已把 host_running 置真（静态 Host 投影），不要再拉起真实 Host。
-    if !s.host_mode || s.host_running {
+    // R2 截图夹具：场景已把 host_running 置真（静态 Host 投影）；
+    // r1-startup 等未知态首帧夹具以 host_preview 显式标记：都不启动真实 Host 生命周期。
+    if !should_setup_host(s) {
         return;
     }
     let hub = EventHub::new(Some(waker.clone()));
@@ -33,15 +40,19 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     // 生产入口：首帧不等待 Host。数据面先起并静默等待共享发现；生命周期线程在后台
     // 解析/附着/拉起 Host，失败后停在重试通道上，由「重试」按钮重新执行发现/启动。
     let shared: host_source::SharedDiscovery = Arc::new(std::sync::Mutex::new(None));
-    let (retry_tx, retry_rx) = channel::<()>();
+    // 有界容量 1：连续点击「重试」合并成一个待处理请求，不会堆积令牌。
+    let (retry_tx, retry_rx) = sync_channel::<()>(1);
     s.host_retry = Some(retry_tx);
-    host_source::spawn_shared(Arc::clone(&shared), tx.clone(), cmd_rx);
+    let wake = Arc::new(host_source::SharedWake::new());
+    host_source::spawn_shared(Arc::clone(&shared), Arc::clone(&wake), tx.clone(), cmd_rx);
     let control = Arc::new(HostControl::new());
     s.host_control = Some(Arc::clone(&control));
     thread::spawn(move || loop {
         if let Ok(mut guard) = shared.lock() {
             *guard = None;
         }
+        // 重试立即生效：中止数据面当前 WebSocket 读，不等 15s 读超时。
+        wake.abort();
         match host_lifecycle::ensure_host() {
             Ok(session) => {
                 let discovery = session.discovery.clone();
@@ -97,7 +108,7 @@ pub(crate) fn on_close_request(s: &mut State, _tx: &mut rune::Tx) -> rune::Close
 
 /// 重试入口（>10s 或失败时可见）：重新执行 Host 发现/启动（后台线程），保留现有内容与布局。
 pub(crate) fn retry_host(s: &mut State) {
-    if !s.host_mode {
+    if !s.host_mode || s.host_preview {
         return;
     }
     s.startup_retry_count = s.startup_retry_count.saturating_add(1);
@@ -118,7 +129,8 @@ pub(crate) fn retry_host(s: &mut State) {
         ],
     );
     if let Some(tx) = &s.host_retry {
-        let _ = tx.send(());
+        // 有界通道容量 1：已有待处理重试时返回 Full，合并即可（不堆积令牌、不阻塞 UI）。
+        let _ = tx.try_send(());
     }
     // 隔离只读路径没有生命周期线程：数据面每秒重读发现文件，这里只清状态等它自动重连。
     s.mark_dirty(region::ALL);
@@ -219,17 +231,20 @@ fn reset_buffer(s: &mut State, id: &str) {
     }
 }
 
-fn send_command(s: &mut State, command: HostCommand) {
+fn send_command(s: &mut State, command: HostCommand) -> bool {
     if !crate::startup::can_operate(s) {
         s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
-        return;
+        return false;
     }
     if let Some(tx) = &s.host_cmd {
         if tx.try_send(command).is_err() {
             s.host_action_error = Some("会话命令队列已满或 Host 未就绪".to_string());
+            return false;
         }
+        true
     } else {
         s.host_action_error = Some("Host 命令通道未就绪".to_string());
+        false
     }
 }
 
@@ -279,20 +294,20 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
 pub(crate) fn activate_host_session(s: &mut State, id: &str) -> bool {
     let ok = select_host_session(s, id);
     if ok && s.host_mode {
-        send_command(s, HostCommand::Activate(Some(id.to_string())));
+        let _ = send_command(s, HostCommand::Activate(Some(id.to_string())));
     }
     ok
 }
 
 pub(crate) fn host_close_session(s: &mut State, id: &str) {
     if s.host_mode {
-        send_command(s, HostCommand::Close { session_id: id.to_string() });
+        let _ = send_command(s, HostCommand::Close { session_id: id.to_string() });
     }
 }
 
 pub(crate) fn host_retry_session(s: &mut State, id: &str) {
     if s.host_mode {
-        send_command(s, HostCommand::Retry { session_id: id.to_string() });
+        let _ = send_command(s, HostCommand::Retry { session_id: id.to_string() });
     }
 }
 
@@ -312,8 +327,13 @@ pub(crate) fn host_submit_rename(s: &mut State) {
         s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
         return;
     }
-    let Some((id, edit)) = s.host_rename.take() else { return };
-    let name = edit.text.trim().to_string();
+    let Some((id, name)) = s
+        .host_rename
+        .as_ref()
+        .map(|(id, edit)| (id.clone(), edit.text.trim().to_string()))
+    else {
+        return;
+    };
     if name.is_empty() {
         s.host_action_error = Some("改名后的名字不能为空".to_string());
         return;
@@ -322,10 +342,13 @@ pub(crate) fn host_submit_rename(s: &mut State) {
         s.host_action_error = Some("改名后的名字必须是 1–40 个字符".to_string());
         return;
     }
-    s.rename_pending = Some(id.clone());
-    s.rename_pending_name = name.clone();
-    s.rename_pending_at = s.now + 3.0;
-    send_command(s, HostCommand::Rename { session_id: id, name });
+    // 发送失败/未确认时保留编辑内容（不丢用户输入），由 host_action_error 提示。
+    if send_command(s, HostCommand::Rename { session_id: id.clone(), name: name.clone() }) {
+        s.host_rename = None;
+        s.rename_pending = Some(id);
+        s.rename_pending_name = name;
+        s.rename_pending_at = s.now + 3.0;
+    }
 }
 
 pub(crate) fn host_cancel_rename(s: &mut State) {
@@ -427,26 +450,36 @@ pub(crate) fn host_open_project_rename(s: &mut State, key: &str) {
 }
 
 /// 项目原地改名提交（Enter/失焦）：本地先按 Host 同口径校验与查重，再发 `projects.rename`。
-pub(crate) fn host_submit_project_rename(s: &mut State) {
+/// 返回是否已提交/收尾；未确认或校验/发送失败时保留编辑内容（不丢用户输入）。
+pub(crate) fn host_submit_project_rename(s: &mut State) -> bool {
     if !crate::startup::can_operate(s) {
         s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
-        return;
+        return false;
     }
-    let Some((key, edit)) = s.project_rename_inline.take() else { return };
-    let name = match crate::projects::normalize_project_name(&edit.text) {
+    let Some((key, text)) = s
+        .project_rename_inline
+        .as_ref()
+        .map(|(key, edit)| (key.clone(), edit.text.clone()))
+    else {
+        return false;
+    };
+    let name = match crate::projects::normalize_project_name(&text) {
         Ok(name) => name,
         Err(message) => {
             s.host_action_error = Some(message.to_string());
-            return;
+            return false;
         }
     };
-    let Some(project) = s.host_projects.iter().find(|project| project.key == key) else { return };
+    let Some(project) = s.host_projects.iter().find(|project| project.key == key) else {
+        return false;
+    };
     if project.legacy {
         s.host_action_error = Some(format!("旧项目不支持重命名：{key}"));
-        return;
+        return false;
     }
     if project.name == name {
-        return;
+        s.project_rename_inline = None;
+        return true;
     }
     let lowered = name.to_lowercase();
     if s.host_projects
@@ -454,12 +487,16 @@ pub(crate) fn host_submit_project_rename(s: &mut State) {
         .any(|other| other.key != key && other.name.to_lowercase() == lowered)
     {
         s.host_action_error = Some(format!("项目名称已存在：{name}"));
-        return;
+        return false;
     }
     let request_id = s.project_rename_seq + 1;
     s.project_rename_seq = request_id;
     s.host_action_error = None;
-    send_command(s, HostCommand::ProjectRename { request_id, key, name });
+    if !send_command(s, HostCommand::ProjectRename { request_id, key, name }) {
+        return false;
+    }
+    s.project_rename_inline = None;
+    true
 }
 
 pub(crate) fn host_cancel_project_rename(s: &mut State) {
@@ -932,7 +969,9 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     .host_selected
                     .as_ref()
                     .is_some_and(|id| s.host_sessions.iter().any(|session| &session.id == id));
-                if !active_present {
+                // 仅已确认时按当前会话投影清理不存在的选中；未确认（恢复布局/重试窗口）
+                // 保留恢复的 host_selected/selected/tab_open，等待 Sessions 对账。
+                if confirmed && !active_present {
                     s.host_selected = None;
                     s.selected = false;
                     s.tab_open = false;

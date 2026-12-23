@@ -1517,23 +1517,50 @@ fn is_rename_key(ev: &rune::KeyEvent) -> bool {
     matches!(ev.key, rune::Key::Function(2)) && ev.mods.is_empty()
 }
 
-pub(crate) fn host_submit_inline_rename(s: &mut State, id: &str, name: String) {
+pub(crate) fn host_submit_inline_rename(s: &mut State, id: &str, name: String) -> bool {
     if !crate::startup::can_operate(s) {
         s.host_action_error = Some(crate::startup::RESTORING_TEXT.to_string());
-        return;
+        return false;
     }
     if name.is_empty() {
         s.host_action_error = Some("名称不能为空".into());
-        return;
+        return false;
+    }
+    let Some(tx) = &s.host_cmd else {
+        s.host_action_error = Some("Host 命令通道未就绪".into());
+        return false;
+    };
+    if tx
+        .try_send(host_source::HostCommand::Rename {
+            session_id: id.to_string(),
+            name: name.clone(),
+        })
+        .is_err()
+    {
+        s.host_action_error = Some("会话命令队列已满或 Host 未就绪".into());
+        return false;
     }
     s.rename_pending = Some(id.to_string());
-    s.rename_pending_name = name.clone();
+    s.rename_pending_name = name;
     s.rename_pending_at = s.now + 3.0;
-    if let Some(tx) = &s.host_cmd {
-        let _ = tx.try_send(host_source::HostCommand::Rename {
-            session_id: id.to_string(),
-            name,
-        });
+    true
+}
+
+/// Enter 提交内联改名：只有发送成功才关闭编辑；未确认/校验/队列失败保留输入并显示错误。
+pub(crate) fn commit_inline_rename(s: &mut State) -> bool {
+    let Some((id, name)) = s
+        .host_rename_inline
+        .as_ref()
+        .map(|(id, edit)| (id.clone(), edit.text.trim().to_string()))
+    else {
+        return false;
+    };
+    if host_submit_inline_rename(s, &id, name) {
+        s.host_rename_inline = None;
+        true
+    } else {
+        s.mark_dirty(region::OVERLAY | region::STATUS | region::SIDEBAR | region::TOPBAR);
+        false
     }
 }
 
@@ -1867,8 +1894,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
                 match ev.key {
                     rune::Key::Enter => {
-                        let Some((sid, edit)) = s.host_rename_inline.take() else { return true };
-                        host_submit_inline_rename(s, &sid, edit.text.trim().to_string());
+                        commit_inline_rename(s);
                         true
                     }
                     rune::Key::Escape => {
@@ -2886,11 +2912,13 @@ pub(crate) fn startup_banner_state(s: &State) -> Option<StartupBannerState> {
         return None;
     }
     let level = crate::startup::hint_level(s);
-    if level == HintLevel::None && !s.startup_diag_open {
+    // <1s 不显示任何提示（即使诊断已打开）；阈值提示从 Light 起。
+    if level == HintLevel::None {
         return None;
     }
     let (text, tone, retry, diagnostics) = match level {
-        HintLevel::None | HintLevel::Light => (
+        HintLevel::None => return None,
+        HintLevel::Light => (
             crate::startup::LIGHT_HINT_TEXT.to_string(),
             HostBannerTone::Muted,
             false,
@@ -3422,6 +3450,34 @@ fn observation_scene(
     scene.child(body)
 }
 
+/// 动作/命令失败提示（未确认态、命令队列满、改名校验/失败等）：沿用现有 danger 呈现，
+/// 直接展示 `host_action_error` 原文，不新增解释性副标题。
+fn host_action_error_bar(s: &State, t: &tokens::Tokens) -> Option<El> {
+    let error = s.host_action_error.as_deref()?;
+    Some(
+        row()
+            .key("host-action-error")
+            .w_full()
+            .min_h(28.0)
+            .px(10.0)
+            .py(4.0)
+            .fill(t.danger_soft)
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.border1.mix(t.danger, 0.35))
+            .items_center()
+            .gap(7.0)
+            .role("alert")
+            .child(icons::dot(6.0, t.danger))
+            .child(
+                text(error.to_string())
+                    .key("host-action-error-text")
+                    .font(tokens::UI_12)
+                    .color(t.danger)
+                    .max_lines(2)
+                    .grow(1.0),
+            ),
+    )
+}
+
 fn content(s: &State, t: &tokens::Tokens) -> El {
     let body = col()
         .key("sh-content")
@@ -3437,6 +3493,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         let mut page = body.child(tabs(s, t));
         // 启动提示条在标签条下方（恢复布局时也先展示标签/内容骨架，不整页替换）。
         if let Some(banner) = startup_banner(s, t) {
+            page = page.child(banner);
+        }
+        if let Some(banner) = host_action_error_bar(s, t) {
             page = page.child(banner);
         }
         if s.host_mode && crate::startup::confirmed(s) {
@@ -3522,6 +3581,9 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     } else {
         let mut page = body;
         if let Some(banner) = startup_banner(s, t) {
+            page = page.child(banner);
+        }
+        if let Some(banner) = host_action_error_bar(s, t) {
             page = page.child(banner);
         }
         if s.host_mode && !crate::startup::confirmed(s) {

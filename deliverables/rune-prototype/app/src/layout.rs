@@ -218,6 +218,12 @@ pub(crate) fn to_json(layout: &Layout) -> String {
     )
 }
 
+/// 是否启用布局持久化：仅生产 Host 入口（非旧隔离路径、非测试）启用；
+/// 场景/夹具与测试不读写用户布局文件（`initial_window_size` 与 `State::default` 共用）。
+pub(crate) fn enabled(host_mode: bool, host_legacy: bool, test: bool) -> bool {
+    host_mode && !host_legacy && !test
+}
+
 pub(crate) fn save_to(file: &std::path::Path, layout: &Layout) -> bool {
     let Some(parent) = file.parent() else {
         return false;
@@ -230,7 +236,9 @@ pub(crate) fn save_to(file: &std::path::Path, layout: &Layout) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("layout");
-    let tmp = file.with_file_name(format!("{name}.tmp-{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = file.with_file_name(format!("{name}.tmp-{}-{seq}", std::process::id()));
     if std::fs::write(&tmp, text.as_bytes()).is_ok() && std::fs::rename(&tmp, file).is_ok() {
         return true;
     }
@@ -242,9 +250,14 @@ pub(crate) fn save(layout: &Layout) -> bool {
     path().is_some_and(|file| save_to(&file, layout))
 }
 
-pub(crate) fn initial_window_size() -> (f32, f32) {
+pub(crate) fn initial_window_size(layout_enabled: bool) -> (f32, f32) {
+    if !layout_enabled {
+        return DEFAULT_WINDOW;
+    }
     load().and_then(|layout| layout.window).unwrap_or(DEFAULT_WINDOW)
 }
+
+pub(crate) const DEFAULT_WINDOW_SIZE: (f32, f32) = DEFAULT_WINDOW;
 
 /// 把持久化布局应用到启动状态（Host 确认前先按未知态展示这些会话 id）。
 pub(crate) fn apply(s: &mut State, layout: &Layout) {
@@ -403,4 +416,38 @@ mod tests {
         assert_eq!(s.layout_window.get(), (1360.0, 860.0));
         assert_eq!(snapshot(&s, s.layout_window.get()), layout);
     }
+
+    #[test]
+    fn layout_isolation_predicate_and_initial_window_size() {
+        // 仅生产 Host 入口启用布局；场景/夹具/旧隔离路径/测试一律关闭。
+        assert!(enabled(true, false, false));
+        assert!(!enabled(true, false, true), "cfg(test) 下不启用");
+        assert!(!enabled(true, true, false), "host_legacy 不启用");
+        assert!(!enabled(false, false, false), "场景/夹具（host_mode=false）不启用");
+        assert_eq!(initial_window_size(false), DEFAULT_WINDOW_SIZE, "未启用时不读用户布局文件");
+    }
+
+    #[test]
+    fn concurrent_save_to_uses_unique_temp_files_and_keeps_valid_layout() {
+        let file = temp_file("concurrent");
+        let layout = Layout {
+            sidebar_open: true,
+            sidebar_width: 400.0,
+            selected: Some("s2".into()),
+            tabs: vec!["s1".into(), "s2".into()],
+            ..Default::default()
+        };
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let file = file.clone();
+            let layout = layout.clone();
+            threads.push(std::thread::spawn(move || save_to(&file, &layout)));
+        }
+        for thread in threads {
+            assert!(thread.join().unwrap());
+        }
+        assert_eq!(load_from(&file).expect("有效布局"), layout.sanitize());
+        let _ = std::fs::remove_file(&file);
+    }
+
 }

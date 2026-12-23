@@ -299,6 +299,23 @@ test('liveness: 进程退出后残留登记不再算占用；未知 pid 保守�
   assert.equal(unit.snapshot({ protectedWork }).canStop, false, '烧录中不可停止');
 });
 
+test('liveness: 慢启动超过保活期后进入 running 从可服务起重新起算保活', () => {
+  let clock = 1000;
+  const unit = createHostLiveness({
+    now: () => clock,
+    isProcessAlive: () => true,
+    idleKeepAliveMs: IDLE_KEEP_ALIVE_MS,
+  });
+  // 构造后 Host 慢启动（迁移/初始化）超过 45s 才进入 running。
+  clock += 60_000;
+  unit.markRunning();
+  assert.equal(unit.snapshot().idle, false, '进入 running 的首拍不得立即空闲退出');
+  clock += IDLE_KEEP_ALIVE_MS - 1;
+  assert.equal(unit.snapshot().idle, false, '从可服务起保活窗口未满');
+  clock += 1;
+  assert.equal(unit.snapshot().idle, true, '从可服务起满 45s 才可空闲退出');
+});
+
 test('liveness: defaultIsProcessAlive handles current pid and dead pid', () => {
   assert.equal(defaultIsProcessAlive(process.pid), true);
   assert.equal(defaultIsProcessAlive(0), true, '未知 pid 保守算活着');
@@ -609,10 +626,12 @@ test('进程信号/退出兜底：dispose 后退出，只删本进程的锁与�
   try {
     const lock = join(dir, 'host.lock.json');
     const foreign = join(dir, 'foreign.lock.json');
-    const discovery = join(dir, 'host-1-abc.json');
+    const discovery = join(dir, `host-${process.pid}-abc.json`);
+    const foreignDiscovery = join(dir, `host-${process.pid + 1}-def.json`);
     await writeFile(lock, JSON.stringify({ v: 1, pid: process.pid }));
     await writeFile(foreign, JSON.stringify({ v: 1, pid: process.pid + 1 }));
     await writeFile(discovery, '{}');
+    await writeFile(foreignDiscovery, '{}');
     assert.deepEqual(
       cleanupOwnHostFilesSync({ lockFile: lock, announcementFile: discovery }),
       { removedLock: true, removedAnnouncement: true },
@@ -620,12 +639,16 @@ test('进程信号/退出兜底：dispose 后退出，只删本进程的锁与�
     assert.equal(existsSync(lock), false);
     assert.equal(existsSync(discovery), false);
     assert.deepEqual(
-      cleanupOwnHostFilesSync({ lockFile: foreign }),
+      cleanupOwnHostFilesSync({ lockFile: foreign, announcementFile: foreignDiscovery }),
       { removedLock: false, removedAnnouncement: false },
-      '别人的锁不得删除',
+      '别人的锁与发现文件不得删除',
     );
     assert.equal(existsSync(foreign), true);
+    assert.equal(existsSync(foreignDiscovery), true, '其它 pid 的发现文件保留');
 
+    // 信号兜底：重新写入本进程的文件，handler dispose 后同步清理自己的锁与发现文件。
+    await writeFile(lock, JSON.stringify({ v: 1, pid: process.pid }));
+    await writeFile(discovery, '{}');
     const listeners = new Map();
     const proc = {
       on(signal, fn) { listeners.set(signal, fn); },
@@ -642,6 +665,10 @@ test('进程信号/退出兜底：dispose 后退出，只删本进程的锁与�
     await sleep(20);
     assert.equal(disposed, 1, '收到信号先走正常 dispose');
     assert.equal(exitCode, 0, 'dispose 后退出');
+    assert.equal(existsSync(lock), false, '信号兜底删除本进程锁');
+    assert.equal(existsSync(discovery), false, '信号兜底删除本进程发现文件');
+    assert.equal(existsSync(foreign), true, '信号兜底不删别人锁');
+    assert.equal(existsSync(foreignDiscovery), true, '信号兜底不删别人发现文件');
     off();
     assert.equal(listeners.size, 0, '解绑信号监听');
   } finally {

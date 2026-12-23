@@ -9,9 +9,9 @@ use crate::event_hub::EventSink;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -478,19 +478,26 @@ pub fn spawn(
     tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
-    spawn_with_commands(DiscoverySource::Legacy { explicit: discovery }, tx, Some(commands));
+    spawn_with_commands(
+        DiscoverySource::Legacy { explicit: discovery },
+        None,
+        tx,
+        Some(commands),
+    );
 }
 
 /// B1/B2：生产入口的生命周期模块已经把 discovery 解析/校验完（hello + /health + 发现文件）。
 /// 数据面共用一份可更新的发现（重试/重新拉起 Host 后由生命周期线程写入新地址），
-/// 等待期间静默轮询，不把「尚未就绪」当成连接错误。
+/// 等待期间静默轮询，不把「尚未就绪」当成连接错误；`wake` 让重试立即中止旧 WS 读。
 pub(crate) fn spawn_shared(
     discovery: SharedDiscovery,
+    wake: Arc<SharedWake>,
     tx: EventSink,
     commands: Receiver<HostCommand>,
 ) {
     spawn_with_commands(
         DiscoverySource::Shared(discovery),
+        Some(wake),
         tx,
         Some(commands),
     );
@@ -498,21 +505,36 @@ pub(crate) fn spawn_shared(
 
 fn spawn_with_commands(
     source: DiscoverySource,
+    wake: Option<Arc<SharedWake>>,
     tx: EventSink,
     commands: Option<Receiver<HostCommand>>,
 ) {
     let endpoint: SharedEndpoint = Arc::new(Mutex::new(None));
     let shared_sessions: Arc<Mutex<Vec<SessionInfo>>> = Arc::new(Mutex::new(Vec::new()));
+    let shared_confirmed = Arc::new(AtomicBool::new(false));
     let worker_endpoint = Arc::clone(&endpoint);
     let run_sessions = Arc::clone(&shared_sessions);
+    let run_confirmed = Arc::clone(&shared_confirmed);
     let run_tx = tx.clone();
-    thread::spawn(move || run(source, run_tx, worker_endpoint, run_sessions));
+    thread::spawn(move || {
+        run(
+            source,
+            run_tx,
+            worker_endpoint,
+            run_sessions,
+            run_confirmed,
+            wake,
+        )
+    });
     // B6：只读观测轮询线程（devices.list → 匹配会话的 devices.state），每 2s 一拍；
-    // 没有匹配设备时只发 devices.list，绝不调用任何调试工具动作。
+    // 没有匹配设备时只发 devices.list，绝不调用任何调试工具动作；未确认前不发。
     let poll_endpoint = Arc::clone(&endpoint);
     let poll_sessions = Arc::clone(&shared_sessions);
+    let poll_confirmed = Arc::clone(&shared_confirmed);
     let poll_tx = tx.clone();
-    thread::spawn(move || device_poll_loop(poll_endpoint, poll_sessions, poll_tx));
+    thread::spawn(move || {
+        device_poll_loop(poll_endpoint, poll_sessions, poll_confirmed, poll_tx)
+    });
     if let Some(receiver) = commands {
         thread::spawn(move || {
             run_commands(receiver, endpoint, tx, shared_sessions)
@@ -1098,6 +1120,8 @@ fn run(
     tx: EventSink,
     shared_endpoint: SharedEndpoint,
     shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
+    shared_confirmed: Arc<AtomicBool>,
+    wake: Option<Arc<SharedWake>>,
 ) {
     let mut last_error = String::new();
     let mut next_generation = 0u64;
@@ -1112,6 +1136,7 @@ fn run(
                 if !subscriptions.is_empty() || last_endpoint.is_some() {
                     cancel_all_subscriptions(&mut subscriptions, &mut next_generation, &tx);
                     last_endpoint = None;
+                    shared_confirmed.store(false, Ordering::SeqCst);
                     if let Ok(mut guard) = shared_endpoint.lock() {
                         *guard = None;
                     }
@@ -1131,6 +1156,7 @@ fn run(
                         *guard = None;
                     }
                 }
+                shared_confirmed.store(false, Ordering::SeqCst);
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
@@ -1153,6 +1179,10 @@ fn run(
             }
             last_endpoint = Some(endpoint);
             last_error.clear();
+            shared_confirmed.store(false, Ordering::SeqCst);
+            if let Ok(mut guard) = shared_sessions.lock() {
+                guard.clear();
+            }
         }
         if let Ok(mut guard) = shared_endpoint.lock() {
             *guard = Some(Endpoint {
@@ -1161,13 +1191,23 @@ fn run(
                 token: discovered.token.clone(),
             });
         }
-        if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
-            let (running, version) = project_host_status(&value);
-            let (exclusive, reasons) = project_host_occupancy(&value);
-            send_main(&tx, HostEvent::Status { running, version });
-            send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
-            last_error.clear();
-        }
+        let status_running = match rpc(&host, port, &discovered.token, "host.status", "{}") {
+            Ok(value) => {
+                let (running, version) = project_host_status(&value);
+                let (exclusive, reasons) = project_host_occupancy(&value);
+                send_main(&tx, HostEvent::Status { running, version });
+                send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
+                if !running {
+                    shared_confirmed.store(false, Ordering::SeqCst);
+                }
+                last_error.clear();
+                running
+            }
+            Err(_) => {
+                shared_confirmed.store(false, Ordering::SeqCst);
+                false
+            }
+        };
         match fetch_sessions(&host, port, &discovered.token) {
             Ok(sessions) => {
                 if let Ok(mut guard) = shared_sessions.lock() {
@@ -1183,9 +1223,11 @@ fn run(
                     &discovered.token,
                     &tx,
                 );
+                shared_confirmed.store(status_running, Ordering::SeqCst);
                 last_error.clear();
             }
             Err(error) => {
+                shared_confirmed.store(false, Ordering::SeqCst);
                 if error != last_error {
                     send_main(&tx, HostEvent::Error(error.clone()));
                     last_error = error;
@@ -1201,9 +1243,11 @@ fn run(
                 discovered.pid,
                 percent(&discovered.token)
             );
+            let wake_epoch = wake.as_ref().map(|wake| wake.epoch());
             let mut stream = match ws_connect(&host, port, &path) {
                 Ok(stream) => stream,
                 Err(error) => {
+                    shared_confirmed.store(false, Ordering::SeqCst);
                     if error != last_error {
                         send_main(&tx, HostEvent::Error(error.clone()));
                         last_error = error;
@@ -1212,6 +1256,11 @@ fn run(
                     break;
                 }
             };
+            if let (Some(wake), Some(epoch)) = (wake.as_ref(), wake_epoch) {
+                if !wake.register(&stream, epoch) {
+                    break;
+                }
+            }
             while let Ok(Some(text)) = ws_read_text(&mut stream) {
                 let Ok(frame) = parse_json(&text) else { continue };
                 let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
@@ -1233,15 +1282,26 @@ fn run(
                         .and_then(Json::as_str)
                         .unwrap_or("")
                         .to_string();
+                    shared_confirmed.store(false, Ordering::SeqCst);
                     send_main(&tx, HostEvent::HostStopped { reason });
                             }
-                if let Ok(value) = rpc(&host, port, &discovered.token, "host.status", "{}") {
-                    let (running, version) = project_host_status(&value);
-                    let (exclusive, reasons) = project_host_occupancy(&value);
-                    send_main(&tx, HostEvent::Status { running, version });
-                    send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
-                    last_error.clear();
-                }
+                let status_running = match rpc(&host, port, &discovered.token, "host.status", "{}") {
+                    Ok(value) => {
+                        let (running, version) = project_host_status(&value);
+                        let (exclusive, reasons) = project_host_occupancy(&value);
+                        send_main(&tx, HostEvent::Status { running, version });
+                        send_main(&tx, HostEvent::Occupancy { exclusive, reasons });
+                        if !running {
+                            shared_confirmed.store(false, Ordering::SeqCst);
+                        }
+                        last_error.clear();
+                        running
+                    }
+                    Err(_) => {
+                        shared_confirmed.store(false, Ordering::SeqCst);
+                        false
+                    }
+                };
                 match fetch_sessions(&host, port, &discovered.token) {
                     Ok(sessions) => {
                         if let Ok(mut guard) = shared_sessions.lock() {
@@ -1257,8 +1317,10 @@ fn run(
                             &discovered.token,
                             &tx,
                         );
+                        shared_confirmed.store(status_running, Ordering::SeqCst);
                     }
                     Err(error) => {
+                        shared_confirmed.store(false, Ordering::SeqCst);
                         if error != last_error {
                             send_main(&tx, HostEvent::Error(error.clone()));
                             last_error = error;
@@ -1266,6 +1328,10 @@ fn run(
                     }
                 }
                     }
+            if let (Some(wake), Some(epoch)) = (wake.as_ref(), wake_epoch) {
+                wake.clear(epoch);
+            }
+            shared_confirmed.store(false, Ordering::SeqCst);
             thread::sleep(Duration::from_secs(1));
         }
     }
@@ -1825,6 +1891,59 @@ pub(crate) struct Discovery {
 /// 生产入口生命周期线程与数据面共享的当前发现（`None` = 尚未就绪/重试中）。
 pub(crate) type SharedDiscovery = Arc<Mutex<Option<Discovery>>>;
 
+/// 重试唤醒：生命周期线程清空发现时递增 epoch 并 shutdown 当前数据面 WebSocket，
+/// 让阻塞在 15s 读超时上的 `ws_read_text` 立即返回，不等超时。
+pub(crate) struct SharedWake {
+    epoch: AtomicU64,
+    stream: Mutex<Option<(u64, TcpStream)>>,
+}
+
+impl SharedWake {
+    pub(crate) fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(0),
+            stream: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn abort(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.stream.lock() {
+            if let Some((_, stream)) = guard.take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// 登记当前 WS 的连接句柄；若登记前 epoch 已变化（重试发生在连接过程中），立即中止并返回 false。
+    fn register(&self, stream: &TcpStream, epoch: u64) -> bool {
+        let Ok(clone) = stream.try_clone() else {
+            return false;
+        };
+        let Ok(mut guard) = self.stream.lock() else {
+            return false;
+        };
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            let _ = clone.shutdown(Shutdown::Both);
+            return false;
+        }
+        *guard = Some((epoch, clone));
+        true
+    }
+
+    fn clear(&self, epoch: u64) {
+        if let Ok(mut guard) = self.stream.lock() {
+            if guard.as_ref().is_some_and(|(current, _)| *current == epoch) {
+                *guard = None;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct IsolationMarker {
     pid: u64,
@@ -2253,11 +2372,18 @@ fn b6_rpc(ep: &Endpoint, request: &B6Request) -> B6Outcome {
     }
 }
 
+/// 只读观测轮询的前置谓词：endpoint 已建立且 Host 已确认（未确认窗口不发任何设备 RPC）。
+fn device_poll_allowed(endpoint_present: bool, confirmed: bool) -> bool {
+    endpoint_present && confirmed
+}
+
 /// B6：每拍 `devices.list` 一次，再对当前会话匹配到的设备各 `devices.state` 一次。
 /// 没有任何匹配设备时不会多发请求；全程只读，不触发调试会话/进程/硬件动作。
+/// 未确认（Host 启动/重试窗口）时延后到已确认后再发。
 fn device_poll_loop(
     endpoint: SharedEndpoint,
     shared_sessions: Arc<Mutex<Vec<SessionInfo>>>,
+    confirmed: Arc<AtomicBool>,
     tx: EventSink,
 ) {
     let mut last_error = String::new();
@@ -2267,6 +2393,10 @@ fn device_poll_loop(
             thread::sleep(Duration::from_millis(250));
             continue;
         };
+        if !device_poll_allowed(true, confirmed.load(Ordering::SeqCst)) {
+            thread::sleep(Duration::from_millis(250));
+            continue;
+        }
         let sessions = shared_sessions.lock().map(|guard| guard.clone()).unwrap_or_default();
         let at = now_ms();
         match rpc_envelope(&ep.host, ep.port, &ep.token, "devices.list", "{}", Duration::from_secs(10)) {
@@ -3793,6 +3923,41 @@ mod r1_review_fixes {
         let (action, _) = capture_command(HostCommand::Retry { session_id: "s3".to_string() });
         assert_eq!(action, "sessions.retry");
         assert_eq!(super::json_escape("a\"b\\c\nd\u{1}"), "a\\\"b\\\\c\\nd\\u0001");
+    }
+
+
+    #[test]
+    fn device_poll_waits_for_endpoint_and_confirmation() {
+        assert!(!device_poll_allowed(false, false));
+        assert!(!device_poll_allowed(false, true), "无 endpoint 不发");
+        assert!(!device_poll_allowed(true, false), "未确认窗口不发 devices.*");
+        assert!(device_poll_allowed(true, true), "已确认后照常轮询");
+    }
+
+    #[test]
+    fn shared_wake_abort_unblocks_active_ws_and_rejects_stale_epoch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        let wake = SharedWake::new();
+        let epoch = wake.epoch();
+        assert!(wake.register(&client, epoch));
+        wake.abort();
+        assert_ne!(wake.epoch(), epoch);
+        assert!(!wake.register(&client, epoch), "重试后旧 epoch 不再登记");
+        let mut probe = client.try_clone().expect("clone");
+        probe
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut buf = [0u8; 1];
+        let started = std::time::Instant::now();
+        let outcome = probe.read(&mut buf);
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "abort 立即唤醒阻塞读（不等 15s 超时）：{outcome:?}"
+        );
+        drop(server);
     }
 
 }
