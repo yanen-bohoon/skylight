@@ -75,11 +75,26 @@ const projectsDelete = projectCapability(
   PROJECT_SHELL_HANDLERS.delete,
 );
 
+const projectsRename = projectCapability(
+  PROJECT_ACTION_LIST[3],
+  '重命名项目（壳）',
+  {
+    type: 'object',
+    properties: {
+      key: { type: 'string' },
+      name: { type: 'string' },
+    },
+    required: ['key', 'name'],
+    additionalProperties: false,
+  },
+  PROJECT_SHELL_HANDLERS.rename,
+);
+
 export const projectRegistryDriver = defineDriver({
   id: 'project-registry',
   title: '项目注册表（壳）',
-  description: 'projects.list/create/delete，只对已验证的壳身份开放；持久化项目源文件夹。',
-  capabilities: [projectsList, projectsCreate, projectsDelete],
+  description: 'projects.list/create/delete/rename，只对已验证的壳身份开放；持久化项目源文件夹。',
+  capabilities: [projectsList, projectsCreate, projectsDelete, projectsRename],
 });
 
 void PROJECT_ACTION_NAMES;

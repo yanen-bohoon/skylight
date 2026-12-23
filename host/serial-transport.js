@@ -1,5 +1,12 @@
 import { SerialPort as NativeSerialPort } from 'serialport';
-import { DEFAULT_BAUD_RATE, createSerialOpenOptions } from './serial-open-options.js';
+import {
+  DEFAULT_BAUD_RATE,
+  DEFAULT_DATA_BITS,
+  DEFAULT_FLOW,
+  DEFAULT_PARITY,
+  DEFAULT_STOP_BITS,
+  createSerialOpenOptions,
+} from './serial-open-options.js';
 import { purgeNativeSerialInput } from './serial-native-close.js';
 
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
@@ -57,6 +64,10 @@ export class SerialTransport {
 
   async setSignals() {
     throw new Error('SerialTransport.setSignals must be implemented');
+  }
+
+  async update() {
+    throw new Error('SerialTransport.update must be implemented');
   }
 
   async write() {
@@ -457,6 +468,66 @@ export class SerialPortTransport extends SerialTransport {
   async setSignals({ dtr, rts } = {}) {
     if (this.#port === null) throw new Error('Serial port is not open');
     await invokeCallbackMethod(this.#port, 'set', [{ dtr, rts }]);
+  }
+
+  /**
+   * Apply new line settings to the open port.
+   *
+   * serialport ^13's `port.update()` delegates to the native binding, and that
+   * binding only applies `baudRate` (GetCommState/SetCommState on Windows,
+   * tcsetattr speed on POSIX). It silently ignores dataBits/parity/stopBits/
+   * rtscts. Claiming success for those would leave the session reporting
+   * settings the hardware never received, so a framing change on an open port
+   * is rejected with a structured error instead; callers can close and reopen
+   * (the stored values take effect then). Only `baudRate` is changed in place.
+   */
+  async update({ baudRate, dataBits, parity, stopBits, flow } = {}) {
+    const port = this.#port;
+    if (port === null || port.isOpen !== true) {
+      throw Object.assign(new Error('Serial port is not open'), { code: 'port/not-open' });
+    }
+    const nextBaud = Number.isInteger(baudRate) && baudRate > 0 ? baudRate : this.baudRate;
+    const nextDataBits = Number.isInteger(dataBits) ? dataBits : this.dataBits;
+    const nextParity = typeof parity === 'string' ? parity : this.parity;
+    const nextStopBits = Number.isInteger(stopBits) ? stopBits : this.stopBits;
+    const nextFlow = typeof flow === 'string' ? flow : this.flow;
+    // 传输层未显式记录的字段按 serialport 的默认值比较：null 不是“随便改都行”，
+    // 否则会话字段会改成 7 位而端口仍按默认 8 位收发。
+    const currentDataBits = this.dataBits ?? DEFAULT_DATA_BITS;
+    const currentParity = this.parity ?? DEFAULT_PARITY;
+    const currentStopBits = this.stopBits ?? DEFAULT_STOP_BITS;
+    const currentFlow = this.flow ?? DEFAULT_FLOW;
+    const unsupported = [];
+    if (nextDataBits !== currentDataBits) unsupported.push('dataBits');
+    if (nextParity !== currentParity) unsupported.push('parity');
+    if (nextStopBits !== currentStopBits) unsupported.push('stopBits');
+    if (nextFlow !== currentFlow) unsupported.push('flow');
+    if (unsupported.length > 0) {
+      const error = new Error(
+        `当前串口驱动不支持在端口打开时修改 ${unsupported.join('/')}；请关闭会话后重新打开`,
+      );
+      error.name = 'SerialUpdateUnsupportedError';
+      error.code = 'port/update-unsupported';
+      error.details = { cause: 'FramingUpdateUnsupported', fields: unsupported };
+      throw error;
+    }
+    if (nextBaud !== this.baudRate) {
+      try {
+        await invokeCallbackMethod(port, 'update', [{ baudRate: nextBaud }]);
+      } catch (error) {
+        const normalized = toTransportError(error, 'port/update-failed');
+        if (!normalized.code.startsWith('port/')) normalized.code = 'port/update-failed';
+        throw normalized;
+      }
+    }
+    this.baudRate = nextBaud;
+    return {
+      baudRate: this.baudRate,
+      dataBits: this.dataBits,
+      parity: this.parity,
+      stopBits: this.stopBits,
+      flow: this.flow,
+    };
   }
 
   /**

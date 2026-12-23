@@ -191,7 +191,7 @@ test('v1.3 清理：旧 D4 debug.openocd 壳能力与 debug-openocd 驱动已删
   assert.equal(DRIVER_REGISTRY.getCapability('debug.openocd'), null, '旧 D4 壳能力已删除');
   assert.equal(DRIVERS.some((driver) => driver.id === 'debug-openocd'), false, '驱动清单不再含 debug-openocd');
   const { dispatcher } = actionHarness();
-  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete'], '壳能力为只读设备投影与项目注册表');
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure'], '壳能力为只读设备投影与项目注册表');
   assert.equal(DRIVER_REGISTRY.actionRowFor('debug.openocd'), null);
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'debug.openocd'), false);
   assert.equal(ACTION_LIST.length, 41);
@@ -266,7 +266,7 @@ test('v1.3 清理：五工具动作不能经壳 /rpc 或公开动作进入，只
   }
   assert.equal(toolCalls, 0);
   assert.equal(dispatcher.debugActions().length, 5, '五工具动作面仍只供 /mcp dispatchDebug');
-  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete']);
+  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure']);
 });
 
 test('v1.3 清理：组合根开启真实调试时只装配五工具，不创建旧 D4 服务', async () => {

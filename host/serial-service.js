@@ -5,7 +5,7 @@ import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
-import { DATA_BITS_VALUES, SERIAL_KINDS } from './serial-open-options.js';
+import { DATA_BITS_VALUES, SERIAL_KINDS, parseSerialConfigureOptions } from './serial-open-options.js';
 import { attachLogPersister } from './log-persister.js';
 import { INTERNAL_STATES, presenceOf, publicStateOf } from './session-state.js';
 import { DEVICE_WAIT_CODES } from './device-wait.js';
@@ -122,6 +122,10 @@ export class SerialLogService {
    * 所以不能按 (项目, 动作) 分开记。
    */
   #inflight = new Map();
+  /** 正在改参数的会话 id：与 close/retry 的 #inflight 分开，避免把参数结果混进关闭结果。 */
+  #configuring = new Set();
+  /** 每个会话的落盘写入器（open 时挂上，close/dispose 时移除），改参数后补写 meta。 */
+  #logWriters = new Map();
 
   constructor({
     createSession,
@@ -653,6 +657,60 @@ export class SerialLogService {
   }
 
   /**
+   * 在线修改串口会话的线路参数（`serial.configure` 只调它）。
+   *
+   * 校验复用 `parseSerialConfigureOptions`；会话自己决定是走 `transport.update`
+   * 还是只存值（离线/等待设备），失败时不留下半改状态。成功后把新值补写进
+   * 日志 writer 的 meta（best effort，meta 写失败不影响已经生效的串口参数）。
+   *
+   * @param {string} sessionId
+   * @param {{ baudRate?: number, dataBits?: number, parity?: string, stopBits?: number, flow?: string }} patch
+   * @param {{ scope: { level: string, projectKey: string } }} options
+   * @returns {Promise<object>} 新的会话投影
+   */
+  async configureSerialSession(sessionId, patch, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const parsed = parseSerialConfigureOptions(patch);
+    if (!parsed.ok) throw new SerialSessionError('session/validation-failed', parsed.message);
+    const entry = this.#registry.get(sessionId, { scope: resolved });
+    if (entry === null) throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
+    if (entry.kind !== SESSION_KINDS.SERIAL) {
+      throw new SerialSessionError('session/validation-failed', 'SSH 会话只支持修改会话名');
+    }
+    if (this.#closingFor.has(sessionId) || this.#inflight.has(sessionId)) {
+      throw new SerialSessionError('session/already-active', `Session ${sessionId} has another write action in flight`);
+    }
+    if (this.#configuring.has(sessionId)) {
+      throw new SerialSessionError('session/already-active', `Session ${sessionId} is already being configured`);
+    }
+    const { session } = entry;
+    if (typeof session?.configure !== 'function') {
+      throw new SerialSessionError('session/configure-failed', '会话不支持修改串口参数');
+    }
+    this.#configuring.add(sessionId);
+    try {
+      const info = await session.configure(parsed.options);
+      const writer = this.#logWriters.get(sessionId);
+      if (writer !== null && writer !== undefined && typeof writer.updateMeta === 'function') {
+        try {
+          await writer.updateMeta({
+            baudRate: info?.baudRate,
+            dataBits: info?.dataBits,
+            parity: info?.parity,
+            stopBits: info?.stopBits,
+            flow: info?.flow,
+          });
+        } catch {
+          // meta 补写失败只是日志头少个新参数，不回滚已经生效的串口设置。
+        }
+      }
+      return this.#projectionOf(sessionId) ?? info;
+    } finally {
+      this.#configuring.delete(sessionId);
+    }
+  }
+
+  /**
    * @param {string} sessionId
    * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {SerialSession | SshTerminalSession | null}
@@ -927,6 +985,7 @@ export class SerialLogService {
         createdAt: sessionMeta.createdAt,
         now: this.#now,
       });
+      if (writer !== null) this.#logWriters.set(sessionId, writer);
       await session.open();
       this.#attachLineTap(sessionId, session);
       this.#startPresenceWatch();
@@ -1759,6 +1818,7 @@ export class SerialLogService {
    * 断开会让用户以为端口还占着。失败原因在写入器里已经按 `persist-failed` 上报过。
    */
   async #closeLogPersister(sessionId) {
+    this.#logWriters.delete(sessionId);
     if (this.#logArchive === null) return null;
     try {
       return await this.#logArchive.closeSession(sessionId);

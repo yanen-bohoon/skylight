@@ -146,6 +146,65 @@ test('projects: storage root resolver places projects.json next to ssh/', () => 
   );
 });
 
+test('projects: rename updates name/updatedAt, persists, rejects duplicates, missing and legacy keys', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sky-projects-rename-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'projects.json');
+  let clock = 100;
+  const registry = new ProjectRegistry({
+    documentStore: new JsonFileDocumentStore({ path: file }),
+    legacyKeys: async () => ['legacy-proj'],
+    now: () => clock,
+  });
+  const first = await registry.create({ name: 'Embedded A', folders: ['C:\\Work\\EmbA'] });
+  const second = await registry.create({ name: 'Project B', folders: ['C:\\Work\\ProjB'] });
+  clock = 200;
+  const renamed = await registry.rename({ key: first.key, name: '  嵌入式 A  ' });
+  assert.deepEqual(renamed, { key: first.key, name: '嵌入式 A', folders: ['C:\\Work\\EmbA'] });
+  const persisted = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(persisted.projects[first.key].name, '嵌入式 A');
+  assert.equal(persisted.projects[first.key].updatedAt, 200);
+  assert.equal(persisted.projects[first.key].createdAt, 100);
+
+  // 重启后仍是新名字；大小写不同、同名（排除自身）都允许。
+  const restarted = new ProjectRegistry({
+    documentStore: new JsonFileDocumentStore({ path: file }),
+    legacyKeys: async () => ['legacy-proj'],
+    now: () => 300,
+  });
+  assert.equal((await restarted.list()).find((entry) => entry.key === first.key).name, '嵌入式 A');
+  assert.equal((await restarted.rename({ key: first.key, name: 'embedded a' })).name, 'embedded a');
+
+  // 重名（与其他持久项目 / legacy 键）拒绝，且不写文件。
+  const before = await readFile(file, 'utf8');
+  await assert.rejects(
+    () => restarted.rename({ key: first.key, name: second.name }),
+    (error) => error.code === 'session/validation-failed' && /已存在/.test(error.message),
+  );
+  await assert.rejects(
+    () => restarted.rename({ key: first.key, name: 'LEGACY-PROJ' }),
+    (error) => error.code === 'session/validation-failed' && /已存在/.test(error.message),
+  );
+  // 缺键 → not-found；legacy 条目 → 明确不支持；空名/控制字符 → validation。
+  await assert.rejects(
+    () => restarted.rename({ key: 'missing', name: 'X' }),
+    (error) => error.code === 'session/not-found',
+  );
+  await assert.rejects(
+    () => restarted.rename({ key: 'legacy-proj', name: 'X' }),
+    (error) => error.code === 'session/validation-failed' && error.details?.cause === 'legacy-project',
+  );
+  await assert.rejects(
+    () => restarted.rename({ key: first.key, name: '   ' }),
+    (error) => error.code === 'session/validation-failed',
+  );
+  await assert.rejects(
+    () => restarted.rename({ key: first.key, name: 'bad\u0001name' }),
+    (error) => error.code === 'session/validation-failed',
+  );
+  assert.equal(await readFile(file, 'utf8'), before);
+});
+
 test('composition: createHostServices merges session/SSH legacy keys and persists projects', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'sky-projects-services-'));
   t.after(() => rm(root, { recursive: true, force: true }));

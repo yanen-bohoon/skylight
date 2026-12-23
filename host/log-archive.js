@@ -9,6 +9,12 @@ import { resolveSshDataDirectory } from './ssh-storage.js';
 import { DroppedLineLedger } from './dropped-ledger.js';
 import { SERIAL_RAW_READ_MODES } from './protocol.js';
 import {
+  DATA_BITS_VALUES,
+  FLOW_VALUES,
+  PARITY_VALUES,
+  STOP_BITS_VALUES,
+} from './serial-open-options.js';
+import {
   RawLogWriter,
   RAW_BIN_FILE,
   RAW_INDEX_FILE,
@@ -939,11 +945,15 @@ export class SessionLogWriter {
     }
   }
 
-  /** 补写 meta（例如 intermittent 会话 open 之后才解析出真实端口）。 */
+  /** 补写 meta（例如 intermittent 会话 open 之后才解析出真实端口，或在线改串口参数）。 */
   async updateMeta(patch = {}) {
     if (this.#closed || this.#failed !== null) return;
     if (typeof patch?.path === 'string' && patch.path !== '') this.#meta.path = patch.path;
     if (Number.isFinite(patch?.baudRate) && patch.baudRate > 0) this.#meta.baudRate = patch.baudRate;
+    if (Number.isInteger(patch?.dataBits) && DATA_BITS_VALUES.includes(patch.dataBits)) this.#meta.dataBits = patch.dataBits;
+    if (typeof patch?.parity === 'string' && PARITY_VALUES.includes(patch.parity)) this.#meta.parity = patch.parity;
+    if (Number.isInteger(patch?.stopBits) && STOP_BITS_VALUES.includes(patch.stopBits)) this.#meta.stopBits = patch.stopBits;
+    if (typeof patch?.flow === 'string' && FLOW_VALUES.includes(patch.flow)) this.#meta.flow = patch.flow;
     await this.#writeMeta({ closedAt: this.#meta.closedAt ?? null });
   }
 
@@ -1287,6 +1297,10 @@ export class SessionLogWriter {
       kind: this.#meta.kind,
       path: this.#meta.path,
       baudRate: this.#meta.baudRate,
+      ...this.#meta.dataBits === undefined ? {} : { dataBits: this.#meta.dataBits },
+      ...this.#meta.parity === undefined ? {} : { parity: this.#meta.parity },
+      ...this.#meta.stopBits === undefined ? {} : { stopBits: this.#meta.stopBits },
+      ...this.#meta.flow === undefined ? {} : { flow: this.#meta.flow },
       createdAt: this.#meta.createdAt,
       closedAt: closedAt ?? null,
     };

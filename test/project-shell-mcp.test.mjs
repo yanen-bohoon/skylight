@@ -88,7 +88,7 @@ test('projects: shell-only capability declarations, no public 41 or MCP tool cha
   assert.equal(ACTION_LIST.length, 41);
   assert.equal(TOOLS.length, 17);
   assert.equal(TOOLS.some((tool) => /project/i.test(tool.name)), false);
-  assert.deepEqual([...PROJECT_ACTION_LIST], ['projects.list', 'projects.create', 'projects.delete']);
+  assert.deepEqual([...PROJECT_ACTION_LIST], ['projects.list', 'projects.create', 'projects.delete', 'projects.rename']);
   for (const name of PROJECT_ACTION_LIST) {
     const capability = DRIVER_REGISTRY.getCapability(name);
     assert.ok(capability, `${name} 已声明`);
@@ -171,6 +171,42 @@ test('projects shell actions: root+shell CRUD works; CLI/project/MCP/root+cli ca
   assert.equal(deleted.status, 200);
   assert.equal(deleted.body.value.deleted, true);
   assert.deepEqual(await projects.list(), []);
+
+  // projects.rename：壳可改；重名/缺键/SSH 之外的鉴权仍按同一套规则。
+  const second = await rpc(ROOT_TOKEN, {
+    action: 'projects.create',
+    params: { name: 'Project B', folders: [EMB_B] },
+    client: { kind: 'shell', pid: 1 },
+  });
+  assert.equal(second.status, 200);
+  const secondKey = second.body.value.project.key;
+  const renamed = await rpc(ROOT_TOKEN, {
+    action: 'projects.rename',
+    params: { key: secondKey, name: '  项目 B  ' },
+    client: { kind: 'shell', pid: 1 },
+  });
+  assert.equal(renamed.status, 200, JSON.stringify(renamed.body));
+  assert.equal(renamed.body.value.project.name, '项目 B');
+  assert.equal(renamed.body.value.project.key, secondKey, '改名不换键');
+  const renamedList = await rpc(ROOT_TOKEN, {
+    action: 'projects.list', params: {}, client: { kind: 'shell', pid: 1 },
+  });
+  assert.equal(renamedList.body.value.projects.find((entry) => entry.key === secondKey).name, '项目 B');
+  const missing = await rpc(ROOT_TOKEN, {
+    action: 'projects.rename', params: { key: 'no-such', name: 'X' }, client: { kind: 'shell', pid: 1 },
+  });
+  assert.equal(missing.status, 400);
+  assert.equal(missing.body.error.code, 'session/not-found');
+  const empty = await rpc(ROOT_TOKEN, {
+    action: 'projects.rename', params: { key: secondKey, name: '  ' }, client: { kind: 'shell', pid: 1 },
+  });
+  assert.equal(empty.status, 400);
+  assert.equal(empty.body.error.code, 'session/validation-failed');
+  const renameDenied = await rpc(cliToken, {
+    action: 'projects.rename', params: { key: secondKey, name: 'X' }, client: { kind: 'cli' },
+  });
+  assert.equal(renameDenied.status, 401);
+  assert.equal(renameDenied.body.error.code, 'host/unauthorized');
 
   const tool = await rpc(ROOT_TOKEN, {
     action: 'projects.list', params: {}, client: { kind: 'shell' },

@@ -17,6 +17,7 @@ import {
   PARITY_VALUES,
   PRESENCE_POLICIES,
   STOP_BITS_VALUES,
+  parseSerialConfigureOptions,
 } from './serial-open-options.js';
 import { presenceOf, publicStateOf } from './session-state.js';
 import {
@@ -106,6 +107,30 @@ function normalizeError(error, fallbackCode) {
     ? error.code
     : fallbackCode;
   return new SerialSessionError(code, message, { cause: causeOf(error) });
+}
+
+/**
+ * `configure()` 的失败保留 Host 域的 `port/*` / `session/*` 码（驱动拒绝参数
+ * 与校验失败是两件事），其余底噪折成 `session/configure-failed`，并把驱动给的
+ * `details`（例如 `fields`）原样带出去。
+ */
+function normalizeConfigureError(error) {
+  const message = errorMessage(error);
+  const rawCode = error !== null && typeof error === 'object' && typeof error.code === 'string'
+    ? error.code
+    : '';
+  const code = rawCode.startsWith('port/') || rawCode.startsWith('session/')
+    ? rawCode
+    : 'session/configure-failed';
+  const own = error !== null && typeof error === 'object'
+    && error.details !== null && typeof error.details === 'object'
+    ? { ...error.details }
+    : {};
+  if (own.cause === undefined) {
+    const cause = causeOf(error);
+    if (cause !== undefined) own.cause = cause;
+  }
+  return new SerialSessionError(code, message, own);
 }
 
 /**
@@ -922,6 +947,69 @@ export class SerialSession {
     this.#setState('waiting-device', message ?? DEVICE_OFFLINE_EVENT, DEVICE_OFFLINE);
     this.#armAbsenceTimeout(generation);
     this.#schedulePresenceAttempt(generation, 0);
+  }
+
+  /**
+   * Change line settings without replacing the session.
+   *
+   * - `connected` with a live transport: apply through `transport.update()`
+   *   (`serialport` `port.update`) and only commit the new values to the
+   *   session after the driver accepts them. A driver rejection leaves every
+   *   stored value untouched.
+   * - Offline states (`waiting-device`, `reconnecting`, `ambiguous`, `error`,
+   *   `disconnected`, `flashing`): store the new values; the next transport
+   *   created by reconnect/reopen picks them up.
+   * - `connecting` / `resuming`: the transport is mid-open with the old
+   *   settings; reject instead of silently storing a value that will not apply.
+   *
+   * @param {{ baudRate?: number, dataBits?: number, parity?: string, stopBits?: number, flow?: string }} patch
+   * @returns {Promise<object>} the updated session info
+   */
+  async configure(patch) {
+    const parsed = parseSerialConfigureOptions(patch);
+    if (!parsed.ok) throw new SerialSessionError('session/validation-failed', parsed.message);
+    const options = parsed.options;
+    if (this.#state === 'connecting' || this.#state === 'resuming') {
+      throw new SerialSessionError(
+        'session/already-active',
+        `Session ${this.id} is ${this.#state}; wait until it settles before changing settings`,
+      );
+    }
+    const merged = {
+      baudRate: options.baudRate ?? this.baudRate,
+      dataBits: options.dataBits ?? this.dataBits,
+      parity: options.parity ?? this.parity,
+      stopBits: options.stopBits ?? this.stopBits,
+      flow: options.flow ?? this.flow,
+    };
+    const changed = merged.baudRate !== this.baudRate
+      || merged.dataBits !== this.dataBits
+      || merged.parity !== this.parity
+      || merged.stopBits !== this.stopBits
+      || merged.flow !== this.flow;
+    if (!changed) return this.getInfo();
+
+    if (this.#state === 'connected' && this.#transport !== null) {
+      const transport = this.#transport;
+      if (typeof transport.update !== 'function') {
+        throw new SerialSessionError(
+          'port/update-unsupported',
+          '当前串口传输不支持在线修改参数',
+          { cause: 'TransportUpdateMissing' },
+        );
+      }
+      try {
+        await transport.update({ ...merged });
+      } catch (error) {
+        throw normalizeConfigureError(error);
+      }
+    }
+    this.baudRate = merged.baudRate;
+    this.dataBits = merged.dataBits;
+    this.parity = merged.parity;
+    this.stopBits = merged.stopBits;
+    this.flow = merged.flow;
+    return this.getInfo();
   }
 
   async close() {

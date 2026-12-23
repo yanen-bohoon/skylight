@@ -41,10 +41,16 @@ const P_DELETE = Object.freeze({
   key: (p) => nonEmptyString(p?.key, 'key'),
 });
 
+const P_RENAME = Object.freeze({
+  key: (p) => nonEmptyString(p?.key, 'key'),
+  name: (p) => nonEmptyString(p?.name, 'name'),
+});
+
 export const PROJECT_ACTION_PARAMS = Object.freeze({
   [PROJECT_ACTION_NAMES.LIST]: P_LIST,
   [PROJECT_ACTION_NAMES.CREATE]: P_CREATE,
   [PROJECT_ACTION_NAMES.DELETE]: P_DELETE,
+  [PROJECT_ACTION_NAMES.RENAME]: P_RENAME,
 });
 
 function registryOf(ctx) {
@@ -52,7 +58,8 @@ function registryOf(ctx) {
   if (service === null || typeof service !== 'object'
     || typeof service.list !== 'function'
     || typeof service.create !== 'function'
-    || typeof service.delete !== 'function') {
+    || typeof service.delete !== 'function'
+    || typeof service.rename !== 'function') {
     return null;
   }
   return service;
@@ -101,10 +108,22 @@ async function runProjectsDelete(ctx) {
   }
 }
 
+async function runProjectsRename(ctx) {
+  const registry = registryOf(ctx);
+  if (registry === null) return failure('host/internal', '项目注册表服务不可用');
+  try {
+    const project = await registry.rename({ key: ctx.params.key, name: ctx.params.name });
+    return { ok: true, value: { project } };
+  } catch (error) {
+    return projectFailure(error);
+  }
+}
+
 export const PROJECT_SHELL_HANDLERS = Object.freeze({
   list: runProjectsList,
   create: runProjectsCreate,
   delete: runProjectsDelete,
+  rename: runProjectsRename,
 });
 
 export { isPlainObject };

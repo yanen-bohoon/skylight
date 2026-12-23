@@ -158,6 +158,53 @@ export function parseSerialOpenOptions(request) {
 }
 
 /**
+ * Validate an online reconfiguration request for an existing serial session.
+ *
+ * Reuses the same framing vocabulary as `parseSerialOpenOptions` (dataBits
+ * 5/6/7/8, parity none/even/odd, stopBits 1/2, flow none/rtscts, baudRate a
+ * positive integer). Only supplied fields are returned; at least one of the
+ * five must be present.
+ *
+ * @param {unknown} request
+ * @returns {{ ok: true, options: object } | { ok: false, message: string }}
+ */
+export function parseSerialConfigureOptions(request) {
+  if (request === null || typeof request !== 'object' || Array.isArray(request)) {
+    return invalid('serial.configure payload must be an object');
+  }
+  const { baudRate, dataBits, parity, stopBits, flow } = request;
+  if (baudRate === undefined && dataBits === undefined && parity === undefined
+    && stopBits === undefined && flow === undefined) {
+    return invalid('serial.configure requires at least one of baudRate, dataBits, parity, stopBits, flow');
+  }
+  if (baudRate !== undefined && (!Number.isInteger(baudRate) || baudRate <= 0)) {
+    return invalid('serial.configure baudRate must be a positive integer');
+  }
+  if (dataBits !== undefined && !DATA_BITS_VALUES.includes(dataBits)) {
+    return invalid('serial.configure dataBits must be 5, 6, 7, or 8');
+  }
+  if (parity !== undefined && !PARITY_VALUES.includes(parity)) {
+    return invalid('serial.configure parity must be none, even, or odd');
+  }
+  if (stopBits !== undefined && !STOP_BITS_VALUES.includes(stopBits)) {
+    return invalid('serial.configure stopBits must be 1 or 2');
+  }
+  if (flow !== undefined && !FLOW_VALUES.includes(flow)) {
+    return invalid('serial.configure flow must be none or rtscts');
+  }
+  return {
+    ok: true,
+    options: {
+      ...baudRate === undefined ? {} : { baudRate },
+      ...dataBits === undefined ? {} : { dataBits },
+      ...parity === undefined ? {} : { parity },
+      ...stopBits === undefined ? {} : { stopBits },
+      ...flow === undefined ? {} : { flow },
+    },
+  };
+}
+
+/**
  * Build serialport open options from the framing values shared by the Host
  * session and the direct transport. Omitted values are left out so serialport
  * can apply its own defaults.

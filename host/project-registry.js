@@ -33,6 +33,7 @@ export const PROJECT_ACTION_NAMES = Object.freeze({
   LIST: 'projects.list',
   CREATE: 'projects.create',
   DELETE: 'projects.delete',
+  RENAME: 'projects.rename',
 });
 
 export const PROJECT_ACTION_LIST = Object.freeze(Object.values(PROJECT_ACTION_NAMES));
@@ -440,6 +441,45 @@ export class ProjectRegistry {
 
   async delete(key) {
     return this.#enqueue(() => this.#delete(key));
+  }
+
+  async #rename(input) {
+    const source = input !== null && typeof input === 'object' && !Array.isArray(input) ? input : {};
+    if (typeof source.key !== 'string' || source.key.trim() === '') {
+      throw validationError('项目键必须是非空字符串');
+    }
+    const key = source.key.trim();
+    const name = normalizeProjectName(source.name);
+    const document = await this.#load();
+    if (!Object.hasOwn(document.projects, key)) {
+      const legacy = (await this.#legacySet()).includes(key);
+      if (legacy) {
+        throw validationError(`旧项目不支持重命名：${key}`, { cause: 'legacy-project' });
+      }
+      throw new ProjectRegistryError('session/not-found', `项目不存在：${key}`);
+    }
+    const nameKey = name.toLowerCase();
+    for (const entry of Object.values(document.projects)) {
+      if (entry.key === key) continue;
+      if (entry.name.trim().toLowerCase() === nameKey) {
+        throw validationError(`项目名称已存在：${entry.name}`, { cause: 'name-taken' });
+      }
+    }
+    for (const legacy of await this.#legacySet()) {
+      if (legacy === key) continue;
+      if (legacy.toLowerCase() === nameKey) {
+        throw validationError(`项目名称已存在：${legacy}`, { cause: 'name-taken' });
+      }
+    }
+    const entry = document.projects[key];
+    entry.name = name;
+    entry.updatedAt = this.#now();
+    await this.#write(document);
+    return publicProject(entry);
+  }
+
+  async rename(input) {
+    return this.#enqueue(() => this.#rename(input));
   }
 
   /** Host 入口的路径解析：仅注册项目的 folders 参与（旧合并项没有文件夹）。 */
