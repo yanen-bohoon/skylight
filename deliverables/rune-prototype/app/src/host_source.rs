@@ -29,14 +29,14 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "sessions.rename",
     "sessions.close",
     "sessions.retry",
-        "serial.open", "serial.write",
+        "serial.open", "serial.write", "serial.configure",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
         "ports.list",
-        "projects.list", "projects.create",
+        "projects.list", "projects.create", "projects.rename",
 ];
 
 /// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
@@ -158,6 +158,8 @@ pub struct ProjectInfo {
     pub key: String,
     pub name: String,
     pub folders: Vec<String>,
+    /// 旧数据合并项目（未持久化，不支持重命名）；来自 Host 列表的 `legacy` 标记。
+    pub legacy: bool,
 }
 
 fn parse_project_row(row: &Json) -> Option<ProjectInfo> {
@@ -175,6 +177,7 @@ fn parse_project_row(row: &Json) -> Option<ProjectInfo> {
         name: if name.is_empty() { key.clone() } else { name },
         key,
         folders,
+        legacy: row.get("legacy").and_then(Json::as_bool).unwrap_or(false),
     })
 }
 
@@ -199,6 +202,65 @@ pub(crate) fn project_create_params(name: &str, folders: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!("{{\"name\":\"{}\",\"folders\":[{}]}}", json_escape(name), folders)
+}
+
+/// 构造 `projects.rename` 参数（键与名称都由 Host 再次校验）。
+pub(crate) fn project_rename_params(key: &str, name: &str) -> String {
+    format!(
+        "{{\"key\":\"{}\",\"name\":\"{}\"}}",
+        json_escape(key),
+        json_escape(name)
+    )
+}
+
+/// 串口会话编辑里要提交的帧参数增量（只带发生变化、且非 None 的字段）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SerialConfigPatch {
+    pub baud_rate: Option<u64>,
+    pub data_bits: Option<u8>,
+    pub parity: Option<String>,
+    pub stop_bits: Option<u8>,
+    pub flow: Option<String>,
+}
+
+impl SerialConfigPatch {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.baud_rate.is_none()
+            && self.data_bits.is_none()
+            && self.parity.is_none()
+            && self.stop_bits.is_none()
+            && self.flow.is_none()
+    }
+
+    /// 拼进 `serial.configure` 的 `{...}` 字段串（不含外层花括号，不含 sessionId）。
+    pub(crate) fn json_fields(&self) -> String {
+        let mut fields: Vec<String> = Vec::new();
+        if let Some(rate) = self.baud_rate {
+            fields.push(format!("\"baudRate\":{rate}"));
+        }
+        if let Some(bits) = self.data_bits {
+            fields.push(format!("\"dataBits\":{bits}"));
+        }
+        if let Some(parity) = &self.parity {
+            fields.push(format!("\"parity\":\"{}\"", json_escape(parity)));
+        }
+        if let Some(stop) = self.stop_bits {
+            fields.push(format!("\"stopBits\":{stop}"));
+        }
+        if let Some(flow) = &self.flow {
+            fields.push(format!("\"flow\":\"{}\"", json_escape(flow)));
+        }
+        fields.join(",")
+    }
+}
+
+/// 构造 `serial.configure` 参数（sessionId + 增量字段）。
+pub(crate) fn serial_configure_params(session_id: &str, patch: &SerialConfigPatch) -> String {
+    format!(
+        "{{\"sessionId\":\"{}\",{}}}",
+        json_escape(session_id),
+        patch.json_fields()
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,6 +356,10 @@ pub enum HostEvent {
     ProjectsList { request_id: u64, outcome: Result<Vec<ProjectInfo>, RpcFailure> },
     /// 项目创建结果（壳专用 `projects.create`）。
     ProjectCreated { request_id: u64, outcome: Result<ProjectInfo, RpcFailure> },
+    /// 项目重命名结果（壳专用 `projects.rename`）。
+    ProjectRenamed { request_id: u64, outcome: Result<ProjectInfo, RpcFailure> },
+    /// 会话编辑结果（`sessions.rename` 后可接 `serial.configure`，按序执行）。
+    SessionEdit { request_id: u64, outcome: Result<Json, RpcFailure> },
     /// B6：某匹配设备的 `devices.state` 只读投影（含 `recent`）。
     DeviceState { device_id: String, json: Json, at: f64 },
     /// B6：单设备状态读取失败（保留上一拍数据并提示）。
@@ -384,9 +450,17 @@ pub(crate) enum HostCommand {
     B6(B6Request),
     /// R5 §5：新建会话打开期间的端口目录轮询（只读 `ports.list`，独立线程）。
     PortsList { request_id: u64 },
-    /// 项目注册表查询与创建（壳专用，经独立单槽线程，不阻塞会话命令）。
+    /// 项目注册表查询/创建/重命名（壳专用，经独立单槽线程，不阻塞会话命令）。
     ProjectsList { request_id: u64 },
     ProjectCreate { request_id: u64, name: String, folders: Vec<String> },
+    ProjectRename { request_id: u64, key: String, name: String },
+    /// 编辑会话：改名（可选）→ 串口参数（可选），任一失败返回结构化错误。
+    SessionEdit {
+        request_id: u64,
+        session_id: String,
+        name: Option<String>,
+        serial: Option<SerialConfigPatch>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -450,6 +524,7 @@ fn spawn_with_commands(
 enum ProjectCommand {
     List { request_id: u64 },
     Create { request_id: u64, name: String, folders: Vec<String> },
+    Rename { request_id: u64, key: String, name: String },
 }
 
 fn run_commands(
@@ -507,6 +582,19 @@ fn run_commands(
                         transport: false,
                     }));
                     send_main(&events, HostEvent::ProjectCreated { request_id, outcome });
+                }
+                ProjectCommand::Rename { request_id, key, name } => {
+                    let params = project_rename_params(&key, &name);
+                    let outcome = rpc_envelope(
+                        &ep.host, ep.port, &ep.token, "projects.rename", &params, Duration::from_secs(10),
+                    )
+                    .and_then(|value| parse_project(&value).ok_or_else(|| RpcFailure {
+                        code: "host/invalid-json".to_string(),
+                        message: "projects.rename 响应缺少 project".to_string(),
+                        status: Some(200),
+                        transport: false,
+                    }));
+                    send_main(&events, HostEvent::ProjectRenamed { request_id, outcome });
                 }
             }
         });
@@ -600,6 +688,48 @@ fn run_commands(
             }
             continue;
         }
+        if let HostCommand::ProjectRename { request_id, key, name } = command {
+            match current {
+                Some(ep) => {
+                    if projects_tx.try_send((ep, ProjectCommand::Rename { request_id, key, name })).is_err() {
+                        send_main(
+                            &tx,
+                            HostEvent::ProjectRenamed {
+                                request_id,
+                                outcome: Err(project_failure("window/busy", "项目请求队列已满")),
+                            },
+                        );
+                    }
+                }
+                None => send_main(
+                    &tx,
+                    HostEvent::ProjectRenamed {
+                        request_id,
+                        outcome: Err(project_failure("host/not-ready", "Host 尚未就绪")),
+                    },
+                ),
+            }
+            continue;
+        }
+        if let HostCommand::SessionEdit { request_id, session_id, name, serial } = command {
+            let outcome = match current {
+                Some(ep) => {
+                    let outcome = session_edit_rpc(&ep, &session_id, name, serial);
+                    if let Ok(list) = fetch_sessions(&ep.host, ep.port, &ep.token) {
+                        send_main(&tx, HostEvent::Sessions(list));
+                    }
+                    outcome
+                }
+                None => Err(RpcFailure {
+                    code: "host/not-ready".to_string(),
+                    message: "Host 尚未就绪".to_string(),
+                    status: None,
+                    transport: false,
+                }),
+            };
+            send_main(&tx, HostEvent::SessionEdit { request_id, outcome });
+            continue;
+        }
         if let HostCommand::PortsList { request_id } = command {
             match current {
                 Some(ep) => {
@@ -676,7 +806,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
                 Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
@@ -701,6 +831,40 @@ fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
             rpc(&ep.host, ep.port, &ep.token, "sessions.retry", &params).map(|_| ())
         }
     }
+}
+
+/// 编辑会话的两步 RPC：先 `sessions.rename`（给了新名时），再 `serial.configure`（给了参数增量时）。
+/// 任一失败立即返回结构化 `RpcFailure`；前一步成功、后一步失败时由调用方刷新会话列表，
+/// 弹窗按失败原因保持打开。
+fn session_edit_rpc(
+    ep: &Endpoint,
+    session_id: &str,
+    name: Option<String>,
+    serial: Option<SerialConfigPatch>,
+) -> Result<Json, RpcFailure> {
+    let mut last = Json::Null;
+    if let Some(name) = name {
+        let params = format!(
+            "{{\"sessionId\":\"{}\",\"name\":\"{}\"}}",
+            json_escape(session_id),
+            json_escape(&name)
+        );
+        rpc_envelope(&ep.host, ep.port, &ep.token, "sessions.rename", &params, Duration::from_secs(10))?;
+    }
+    if let Some(patch) = serial {
+        if !patch.is_empty() {
+            let params = serial_configure_params(session_id, &patch);
+            last = rpc_envelope(
+                &ep.host,
+                ep.port,
+                &ep.token,
+                "serial.configure",
+                &params,
+                Duration::from_secs(10),
+            )?;
+        }
+    }
+    Ok(last)
 }
 
 fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
@@ -2584,14 +2748,14 @@ mod readonly_guard {
         "sessions.rename",
         "sessions.close",
         "sessions.retry",
-        "serial.open", "serial.write",
+        "serial.open", "serial.write", "serial.configure",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
         "ports.list",
-        "projects.list", "projects.create",
+        "projects.list", "projects.create", "projects.rename",
     ];
     /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -2601,14 +2765,14 @@ mod readonly_guard {
         "sessions.rename",
         "sessions.close",
         "sessions.retry",
-        "serial.open", "serial.write",
+        "serial.open", "serial.write", "serial.configure",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
         "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
         "ports.list",
-        "projects.list", "projects.create",
+        "projects.list", "projects.create", "projects.rename",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
@@ -3453,6 +3617,134 @@ mod r1_review_fixes {
         let value = parse_json(&body).expect("request json");
         let action = value.get("action").and_then(Json::as_str).unwrap_or("").to_string();
         (action, value.get("params").cloned().unwrap_or(Json::Null))
+    }
+
+    #[test]
+    fn project_rename_and_serial_configure_params_escape() {
+        assert_eq!(
+            super::project_rename_params("k\"1", "新 \"项目\"\n"),
+            r#"{"key":"k\"1","name":"新 \"项目\"\n"}"#
+        );
+        let mut patch = super::SerialConfigPatch::default();
+        assert!(patch.is_empty());
+        patch.baud_rate = Some(115200);
+        patch.data_bits = Some(7);
+        patch.parity = Some("even".to_string());
+        patch.stop_bits = Some(2);
+        patch.flow = Some("rtscts".to_string());
+        assert!(!patch.is_empty());
+        assert_eq!(
+            patch.json_fields(),
+            r#""baudRate":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"rtscts""#
+        );
+        assert_eq!(
+            super::serial_configure_params("s\"1", &patch),
+            r#"{"sessionId":"s\"1","baudRate":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"rtscts"}"#
+        );
+        let only_baud = super::SerialConfigPatch { baud_rate: Some(9600), ..Default::default() };
+        assert_eq!(
+            super::serial_configure_params("s1", &only_baud),
+            r#"{"sessionId":"s1","baudRate":9600}"#
+        );
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = stream.read(&mut chunk).expect("read");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(head_end) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buffer[..head_end]);
+                let length = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                if buffer.len() >= head_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        let split = buffer.windows(4).position(|window| window == b"\r\n\r\n").unwrap();
+        String::from_utf8_lossy(&buffer[split + 4..]).to_string()
+    }
+
+    fn write_reply(stream: &mut std::net::TcpStream, reply: &str) {
+        use std::io::Write;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            reply.len(),
+            reply
+        );
+        stream.write_all(response.as_bytes()).expect("write");
+    }
+
+    #[test]
+    fn session_edit_rpc_runs_rename_then_configure_in_order() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for reply in ["{\"ok\":true,\"value\":{}}", "{\"ok\":true,\"value\":{\"session\":{}}}"] {
+                let (mut stream, _) = listener.accept().expect("accept");
+                seen.push(read_request(&mut stream));
+                write_reply(&mut stream, reply);
+            }
+            seen
+        });
+        let endpoint = Endpoint { host: "127.0.0.1".to_string(), port, token: "t".to_string() };
+        let patch = super::SerialConfigPatch {
+            baud_rate: Some(230400),
+            parity: Some("odd".to_string()),
+            ..Default::default()
+        };
+        let outcome = super::session_edit_rpc(
+            &endpoint,
+            "s1",
+            Some("新名".to_string()),
+            Some(patch),
+        )
+        .expect("edit ok");
+        assert!(outcome.get("session").is_some());
+        let seen = handle.join().expect("server");
+        assert_eq!(seen.len(), 2);
+        let first = parse_json(&seen[0]).expect("json1");
+        assert_eq!(first.get("action").and_then(Json::as_str), Some("sessions.rename"));
+        assert_eq!(first.get("params").and_then(|p| p.get("name")).and_then(Json::as_str), Some("新名"));
+        let second = parse_json(&seen[1]).expect("json2");
+        assert_eq!(second.get("action").and_then(Json::as_str), Some("serial.configure"));
+        let params = second.get("params").expect("params");
+        assert_eq!(params.get("sessionId").and_then(Json::as_str), Some("s1"));
+        assert_eq!(params.get("baudRate").and_then(Json::as_f64), Some(230400.0));
+        assert_eq!(params.get("parity").and_then(Json::as_str), Some("odd"));
+        assert!(params.get("dataBits").is_none());
+    }
+
+    #[test]
+    fn session_edit_rpc_stops_after_rename_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let request = read_request(&mut stream);
+            write_reply(&mut stream, "{\"ok\":false,\"error\":{\"code\":\"session/not-found\",\"message\":\"missing\"}}");
+            drop(listener);
+            request
+        });
+        let endpoint = Endpoint { host: "127.0.0.1".to_string(), port, token: "t".to_string() };
+        let patch = super::SerialConfigPatch { baud_rate: Some(9600), ..Default::default() };
+        let failure = super::session_edit_rpc(&endpoint, "s1", Some("新名".to_string()), Some(patch))
+            .expect_err("rename failure");
+        assert_eq!(failure.code, "session/not-found");
+        let request = handle.join().expect("server");
+        let value = parse_json(&request).expect("json");
+        assert_eq!(value.get("action").and_then(Json::as_str), Some("sessions.rename"));
     }
 
     #[test]

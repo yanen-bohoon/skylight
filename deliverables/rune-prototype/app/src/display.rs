@@ -72,6 +72,9 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.hovercard_show.is_some() {
         root = root.child(host_hovercard(s, &t, cx.window_size().0, cx.window_size().1));
     }
+    if s.project_menu.is_some() {
+        root = root.child(project_context_menu(s, &t, cx.window_size().0, cx.window_size().1));
+    }
     if s.host_menu.is_some() {
         root = root.child(host_context_menu(s, &t, cx.window_size().0, cx.window_size().1));
     }
@@ -92,6 +95,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // 独立「创建项目」对话框（dialog 30）。
     if s.project_dialog.open {
         root = root.child(project_create_dialog(s, &t, cx.window_size().1));
+    }
+    // 会话编辑模态（右键会话「编辑」）。
+    if s.session_edit.is_some() {
+        root = root.child(session_edit_modal(s, &t, cx.window_size().1));
     }
     // R2 39：过滤弹层（dialog 30）。
     if s.filter_open {
@@ -290,6 +297,9 @@ fn dropdown_available(s: &State, id: crate::DropdownId) -> bool {
             s.new_session_modal && s.new_session_modal_type == 1
         }
         NewSessionModalBranch | NewSessionAbsence => s.new_session_modal,
+        SessionEditDataBits | SessionEditParity | SessionEditStopBits | SessionEditFlow => {
+            s.session_edit.as_ref().is_some_and(|edit| edit.is_serial)
+        }
         SshProject | SshAuthMode | SshProfile => s.ssh.form,
         SendEnding | SendEncoding => true,
     }
@@ -650,6 +660,40 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
             flow_items(),
             s.new_session_flow.to_string(),
         ),
+        SessionEditDataBits => {
+            let value = s.session_edit.as_ref().map(|edit| edit.data_bits).unwrap_or(8);
+            ("session-edit-data-bits", 120.0, data_bits_items(), value.to_string())
+        }
+        SessionEditParity => {
+            let value = s
+                .session_edit
+                .as_ref()
+                .map(|edit| edit.parity.clone())
+                .unwrap_or_else(|| "none".to_string());
+            (
+                "session-edit-parity",
+                140.0,
+                vec![item("none", "none"), item("even", "even"), item("odd", "odd")],
+                value,
+            )
+        }
+        SessionEditStopBits => {
+            let value = s.session_edit.as_ref().map(|edit| edit.stop_bits).unwrap_or(1);
+            ("session-edit-stop-bits", 120.0, stop_bits_items(), value.to_string())
+        }
+        SessionEditFlow => {
+            let value = s
+                .session_edit
+                .as_ref()
+                .map(|edit| edit.flow.clone())
+                .unwrap_or_else(|| "none".to_string());
+            (
+                "session-edit-flow",
+                160.0,
+                vec![item("none", "none"), item("rtscts", "rtscts")],
+                value,
+            )
+        }
         NewSessionModalAuthMode => (
             "new-session-modal-auth-mode",
             200.0,
@@ -780,6 +824,28 @@ fn apply_dropdown_pick(s: &mut State, id: crate::DropdownId, value: &str) {
         NewSessionParity => s.new_session_parity = value.parse().unwrap_or(0).min(2),
         NewSessionStopBits => s.new_session_stop_bits = if value == "2" { 2 } else { 1 },
         NewSessionFlow => s.new_session_flow = if value == "1" { 1 } else { 0 },
+        SessionEditDataBits => {
+            if let Some(edit) = s.session_edit.as_mut() {
+                edit.data_bits = value.parse().unwrap_or(8).clamp(5, 8);
+            }
+        }
+        SessionEditParity => {
+            if let Some(edit) = s.session_edit.as_mut() {
+                if matches!(value, "none" | "even" | "odd") {
+                    edit.parity = value.to_string();
+                }
+            }
+        }
+        SessionEditStopBits => {
+            if let Some(edit) = s.session_edit.as_mut() {
+                edit.stop_bits = if value == "2" { 2 } else { 1 };
+            }
+        }
+        SessionEditFlow => {
+            if let Some(edit) = s.session_edit.as_mut() {
+                edit.flow = if value == "rtscts" { "rtscts".to_string() } else { "none".to_string() };
+            }
+        }
         NewSessionModalAuthMode => {
             s.new_session_auth_mode = value.parse().unwrap_or(0).min(2);
             s.new_session_profile.clear();
@@ -1587,6 +1653,13 @@ fn host_project_row(
     let hovered = s.tree_hover_project.as_deref() == Some(project);
     let project_for_toggle = project.to_string();
     let project_for_hover = project.to_string();
+    let project_for_menu = project.to_string();
+    // 只有已注册（且非旧数据）的项目组标题可原地改名；未分组/未知键不可编辑。
+    let editable = s
+        .host_projects
+        .iter()
+        .any(|entry| entry.key == project && !entry.legacy);
+    let editing = s.project_rename_inline.as_ref().is_some_and(|(key, _)| key == project);
     let icon_color = if child_active { t.accent } else { t.text3 };
     // 旧 window.html:467-475：文件夹常驻，悬停换三角（展开时旋转 90°）；文件夹只在子会话被选中时 accent。
     let lead = if hovered {
@@ -1628,8 +1701,60 @@ fn host_project_row(
                 s.tree_hover_project = None;
             }
         })
-        .child(lead)
-        .child(text(label.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1).grow(1.0));
+        .child(lead);
+    let name_node = if editing {
+        let edit = &s.project_rename_inline.as_ref().expect("project rename").1;
+        text_input(edit, tokens::UI_14_MED)
+            .key(format!("project-rename-inline-{project}"))
+            .grow(1.0)
+            .h(24.0)
+            .px(6.0)
+            .radius(4.0)
+            .fill(t.bg1)
+            .border(1.0, t.accent)
+            .border_dash(4.0, 3.0)
+            .color(t.text1)
+            .align_y(Align::Center)
+            .autofocus()
+            .on_edit(|s: &mut State| &mut s.project_rename_inline.as_mut().expect("project rename").1)
+            .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                match ev.key {
+                    rune::Key::Enter => {
+                        crate::host_adapter::host_submit_project_rename(s);
+                        true
+                    }
+                    rune::Key::Escape => {
+                        s.project_rename_inline = None;
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            // 失焦提交；点击输入框外任意位置也提交（Enter/失焦/外点三条路径幂等）。
+            .on_focus_change(|s: &mut State, focused, _tx: &mut rune::Tx| {
+                if !focused && s.project_rename_inline.is_some() {
+                    crate::host_adapter::host_submit_project_rename(s);
+                }
+            })
+            .on_any_press(|s: &mut State, btn, p, _tx: &mut rune::Tx| {
+                if btn == rune::PointerButton::Primary
+                    && (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                    && s.project_rename_inline.is_some()
+                {
+                    crate::host_adapter::host_submit_project_rename(s);
+                }
+            })
+    } else {
+        text(label.to_string()).font(tokens::UI_14).color(t.text1).max_lines(1).grow(1.0)
+    };
+    row = row.child(name_node);
+    if editable {
+        row = row.on_secondary_press(move |s: &mut State, p: rune::PointerPress, _tx: &mut rune::Tx| {
+            s.host_menu = None;
+            s.host_rename_inline = None;
+            s.project_menu = Some((project_for_menu.clone(), p.x, p.y));
+        });
+    }
     if hovered {
         // 旧 window.html:450-456：计数与 ⋯ 只在悬停出现。
         row = row.child(text(count.to_string()).font(tokens::UI_11).color(t.text3));
@@ -1675,6 +1800,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             .border_dash(4.0, 3.0)
             .color(t.text1)
             .align_y(Align::Center)
+            .autofocus()
             .on_edit(|s: &mut State| &mut s.host_rename_inline.as_mut().expect("rename").1)
             .on_input_key(|s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
                 match ev.key {
@@ -1688,6 +1814,19 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
                         true
                     }
                     _ => false,
+                }
+            })
+            // 点击行内输入框之外的任意位置取消（被动观察，不吞掉这一次点击）。
+            .on_any_press(|s: &mut State, btn, p, _tx: &mut rune::Tx| {
+                if btn == rune::PointerButton::Primary
+                    && (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+                {
+                    s.host_rename_inline = None;
+                }
+            })
+            .on_focus_change(|s: &mut State, focused, _tx: &mut rune::Tx| {
+                if !focused {
+                    s.host_rename_inline = None;
                 }
             })
     } else {
@@ -1718,6 +1857,7 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
             let _ = activate_host_session(s, &id);
             s.host_menu = None;
+            s.project_menu = None;
             s.host_rename_inline = None;
             s.rename_failed = None;
         })
@@ -1779,6 +1919,8 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             s.hovercard_anchor = (if ev.window_x > 0.0 { ev.window_x } else { s.sidebar_width }, ev.window_y);
         })
         .on_secondary_press(move |s: &mut State, p: rune::PointerPress, _tx: &mut rune::Tx| {
+            s.project_menu = None;
+            s.host_rename_inline = None;
             s.host_menu = Some((id_for_menu.clone(), p.x, p.y));
         })
         .on_key(move |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
@@ -1920,10 +2062,10 @@ fn host_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> E
     let fill = if crate::theme::is_dark(s) { Color::srgba(0x303136A3) } else { Color::srgba(0xFCFDFEB3) };
     // 旧 window.html:74-77/184-188/650：`--sh-menu-elevation` = 0 0 0 .5px border-3（深）/ border-1（浅）
     // + 0 3px 8px 4% + 0 0 20px 5%；浅色菜单三色 #0F1115 / #353638 / #ADB2B8。
-    let (menu_ring, menu_label, menu_icon, menu_shortcut) = if crate::theme::is_dark(s) {
-        (t.border3, Color::srgb(0xF9FAFB), Color::srgb(0xEBEEF2), Color::srgb(0x81858C))
+    let (menu_ring, menu_label, menu_icon) = if crate::theme::is_dark(s) {
+        (t.border3, Color::srgb(0xF9FAFB), Color::srgb(0xEBEEF2))
     } else {
-        (t.border1, Color::srgb(0x0F1115), Color::srgb(0x353638), Color::srgb(0xADB2B8))
+        (t.border1, Color::srgb(0x0F1115), Color::srgb(0x353638))
     };
     let menu = col()
         .key("tree-context-menu")
@@ -1953,18 +2095,79 @@ fn host_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> E
                 .hover_fill(if crate::theme::is_dark(s) { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
                 .focusable(true)
                 .role("menuitem")
-                .label("重命名")
+                .label("编辑")
                 .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    if let Some(session) = s.host_sessions.iter().find(|x| x.id == id).cloned() {
-                        s.host_menu = None;
-                        s.host_rename_inline = Some((session.id.clone(), TextEdit::new(session.name.clone())));
-                    }
+                    crate::host_adapter::host_open_session_edit(s, &id);
                 })
                 .child(icons::icon_stroke(icons::RENAME, 14.0, menu_icon, 1.6))
-                .child(text("重命名").font(tokens::UI_13).color(menu_label).grow(1.0))
-                .child(text("F2").font(tokens::UI_11).color(menu_shortcut)),
-        );
+                .child(text("编辑").font(tokens::UI_13).color(menu_label).grow(1.0)),
+        )
+        // 左键点击菜单之外的任意位置自动关闭（被动观察，不吞点击/滚轮/选择）。
+        .on_any_press(|s: &mut State, btn, p, _tx: &mut rune::Tx| {
+            if btn == rune::PointerButton::Primary
+                && (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+            {
+                s.host_menu = None;
+            }
+        })
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.host_menu = None);
     menu
+}
+
+/// 项目组标题右键菜单：只有「编辑」（原地改名）。未注册/旧项目不会打开此菜单。
+fn project_context_menu(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
+    let (key, x, y) = s.project_menu.as_ref().cloned().unwrap_or_default();
+    let px = x.clamp(12.0, (win_w - 12.0 - 360.0).max(12.0));
+    let py = y.clamp(12.0, (win_h - 12.0 - 44.0).max(12.0));
+    let fill = if crate::theme::is_dark(s) { Color::srgba(0x303136A3) } else { Color::srgba(0xFCFDFEB3) };
+    let (menu_ring, menu_label, menu_icon) = if crate::theme::is_dark(s) {
+        (t.border3, Color::srgb(0xF9FAFB), Color::srgb(0xEBEEF2))
+    } else {
+        (t.border1, Color::srgb(0x0F1115), Color::srgb(0x353638))
+    };
+    col()
+        .key("project-context-menu")
+        .absolute(px, py)
+        .w_fit()
+        .min_w(144.0)
+        .max_w(360.0)
+        .padding(4.0)
+        .radius(16.0)
+        .fill(fill)
+        .backdrop_blur(rune::BackdropBlur::new(40.0).saturate(1.5))
+        .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 0.0, spread: 0.5, color: menu_ring, inset: false })
+        .box_shadow(Shadow { x: 0.0, y: 3.0, blur: 8.0, spread: 0.0, color: Color::srgba(0x0000000A), inset: false })
+        .box_shadow(Shadow { x: 0.0, y: 0.0, blur: 20.0, spread: 0.0, color: Color::srgba(0x0000000D), inset: false })
+        .transition(rune::Transition::opacity())
+        .transition_motion(rune::Curve::tween(0.04, rune::Easing::EASE_OUT), rune::Curve::tween(0.04, rune::Easing::EASE_OUT))
+        .child(
+            row()
+                .key("project-context-menu-rename")
+                .w_full()
+                .h(34.0)
+                .px(8.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(12.0)
+                .items_center()
+                .hover_fill(if crate::theme::is_dark(s) { Color::srgba(0xFFFFFF14) } else { Color::srgba(0x2631480F) })
+                .focusable(true)
+                .role("menuitem")
+                .label("编辑")
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    crate::host_adapter::host_open_project_rename(s, &key);
+                })
+                .child(icons::icon_stroke(icons::RENAME, 14.0, menu_icon, 1.6))
+                .child(text("编辑").font(tokens::UI_13).color(menu_label).grow(1.0)),
+        )
+        .on_any_press(|s: &mut State, btn, p, _tx: &mut rune::Tx| {
+            if btn == rune::PointerButton::Primary
+                && (p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h)
+            {
+                s.project_menu = None;
+            }
+        })
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.project_menu = None)
 }
 
 fn relative_time_label(opened_at: f64) -> String {
@@ -6925,6 +7128,176 @@ fn submit_project_create(s: &mut State) {
     }
 }
 
+/// 会话编辑模态（右键会话「编辑」）：会话名 + 串口参数（SSH 仅会话名）。
+/// 保存时只提交真正变化的字段；失败错误显示在模态内并保持打开。
+fn session_edit_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
+    let Some(edit) = s.session_edit.as_ref() else {
+        return el().key("session-edit-none");
+    };
+    let submit_keys = |s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+        match ev.key {
+            rune::Key::Enter => {
+                crate::host_adapter::host_submit_session_edit(s);
+                true
+            }
+            rune::Key::Escape => {
+                crate::host_adapter::host_cancel_session_edit(s);
+                true
+            }
+            _ => false,
+        }
+    };
+    let mut body = col()
+        .key("session-edit-body")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(10.0)
+        .child(
+            text(if edit.is_serial {
+                "修改会话名称与串口参数；已打开的串口会话仅支持在线修改波特率，其余参数在重新打开后生效。"
+            } else {
+                "SSH 会话只支持修改会话名称。"
+            })
+            .font(tokens::UI_12)
+            .color(t.text2),
+        )
+        .child(modal_field(
+            "会话名",
+            input_control(&edit.name, tokens::UI_12, t)
+                .key("session-edit-name")
+                .grow(1.0)
+                .max_len(40)
+                .autofocus()
+                .placeholder("会话名称", t.text3)
+                .on_edit(|s: &mut State| &mut s.session_edit.as_mut().expect("session edit").name)
+                .on_input_key(submit_keys),
+            t,
+        ));
+    if edit.is_serial {
+        body = body
+            .child(modal_field(
+                "波特率",
+                input_control(&edit.baud, tokens::UI_12_TNUM, t)
+                    .key("session-edit-baud")
+                    .grow(1.0)
+                    .max_len(10)
+                    .placeholder("例如 115200", t.text3)
+                    .on_edit(|s: &mut State| &mut s.session_edit.as_mut().expect("session edit").baud)
+                    .on_input_key(submit_keys),
+                t,
+            ))
+            .child(modal_field(
+                "数据位",
+                dropdown_trigger(
+                    crate::DropdownId::SessionEditDataBits,
+                    "session-edit-data-bits",
+                    edit.data_bits.to_string(),
+                    t,
+                ),
+                t,
+            ))
+            .child(modal_field(
+                "校验",
+                dropdown_trigger(
+                    crate::DropdownId::SessionEditParity,
+                    "session-edit-parity",
+                    edit.parity.clone(),
+                    t,
+                ),
+                t,
+            ))
+            .child(modal_field(
+                "停止位",
+                dropdown_trigger(
+                    crate::DropdownId::SessionEditStopBits,
+                    "session-edit-stop-bits",
+                    edit.stop_bits.to_string(),
+                    t,
+                ),
+                t,
+            ))
+            .child(modal_field(
+                "流控",
+                dropdown_trigger(
+                    crate::DropdownId::SessionEditFlow,
+                    "session-edit-flow",
+                    edit.flow.clone(),
+                    t,
+                ),
+                t,
+            ));
+    }
+    if let Some(error) = &edit.error {
+        body = body.child(new_session_error_box(&crate::SessionError::message(error), t));
+    }
+    let submitting = edit.submitting;
+    col()
+        .key("session-edit-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(t.bg0.alpha(0.72))
+        .backdrop_blur(2.0)
+        .items_center()
+        .pt((win_h * 0.12).max(12.0))
+        // 不用 `.modal`（它会让根层级的 select 浮层变成 inert）：沿用项目/新建弹层的
+        // scrim 点击关闭 + Esc 关闭，点击面板内部由子节点消费、不会冒泡到 scrim。
+        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+            crate::host_adapter::host_cancel_session_edit(s)
+        })
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| {
+            crate::host_adapter::host_cancel_session_edit(s)
+        })
+        .child(
+            col()
+                .key("session-edit-modal")
+                .w(480.0)
+                .max_h((win_h * 0.72).max(200.0))
+                .radius(28.0)
+                .fill(t.bg2)
+                .box_shadow(shutdown_card_shadow(t)[0])
+                .box_shadow(shutdown_card_shadow(t)[1])
+                .box_shadow(shutdown_card_shadow(t)[2])
+                .child(
+                    row()
+                        .key("session-edit-head")
+                        .w_full()
+                        .h(48.0)
+                        .pl(16.0)
+                        .pr(16.0)
+                        .gap(8.0)
+                        .items_center()
+                        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                        .child(text("编辑会话").font(tokens::UI_16_MED).color(t.text1)),
+                )
+                .child(body)
+                .child(
+                    row()
+                        .key("session-edit-foot")
+                        .w_full()
+                        .h(52.0)
+                        .pl(16.0)
+                        .pr(16.0)
+                        .gap(8.0)
+                        .justify_end()
+                        .items_center()
+                        .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+                        .child(new_session_action("session-edit-cancel", "取消", false, t, |s| {
+                            crate::host_adapter::host_cancel_session_edit(s);
+                        }))
+                        .child(new_session_action_state(
+                            "session-edit-submit",
+                            if submitting { "保存中…" } else { "保存" },
+                            true,
+                            !submitting,
+                            t,
+                            |s| crate::host_adapter::host_submit_session_edit(s),
+                        )),
+                ),
+        )
+}
+
 /// 480px 模态的字段行：旧 SHEET_STYLE.row = 96px 标签列 + gap 8 + 29px 控件、mb 2。
 fn modal_field(label: &'static str, control: El, t: &tokens::Tokens) -> El {
     row()
@@ -8226,6 +8599,7 @@ mod r5_tests {
             key: "embedded-a".into(),
             name: "嵌入式 A".into(),
             folders: vec!["C:\\Work\\EmbA".into()],
+            legacy: false,
         });
         let items = project_items(&s);
         let values: Vec<String> = items.iter().map(|item| item.value.clone()).collect();

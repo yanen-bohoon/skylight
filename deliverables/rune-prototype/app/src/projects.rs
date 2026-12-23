@@ -279,6 +279,7 @@ mod tests {
             key: key.to_string(),
             name: name.to_string(),
             folders: folders.iter().map(|folder| folder.to_string()).collect(),
+            legacy: false,
         }
     }
 

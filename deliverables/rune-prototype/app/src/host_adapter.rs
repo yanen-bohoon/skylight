@@ -259,6 +259,119 @@ pub(crate) fn host_cancel_rename(s: &mut State) {
     s.host_rename = None;
 }
 
+/// 打开会话编辑模态（右键会话「编辑」）：预填会话名与串口参数。
+pub(crate) fn host_open_session_edit(s: &mut State, id: &str) {
+    let Some(session) = host_session(s, id).cloned() else { return };
+    s.host_menu = None;
+    s.project_menu = None;
+    s.host_rename_inline = None;
+    s.project_rename_inline = None;
+    s.host_action_error = None;
+    s.session_edit = Some(crate::SessionEdit::open(&session));
+}
+
+/// 校验并提交会话编辑：只有发生变化的字段会发给 Host（先改名、再串口参数）。
+pub(crate) fn host_submit_session_edit(s: &mut State) {
+    let mut close = false;
+    let mut prepared: Option<(u64, String, Option<String>, Option<host_source::SerialConfigPatch>)> = None;
+    if let Some(edit) = s.session_edit.as_mut() {
+        if edit.submitting {
+            return;
+        }
+        match edit.validate() {
+            Ok(plan) => {
+                if plan.name.is_none() && plan.serial.is_none() {
+                    close = true;
+                } else {
+                    let request_id = s.session_edit_seq + 1;
+                    edit.request_id = request_id;
+                    edit.submitting = true;
+                    edit.error = None;
+                    prepared = Some((request_id, edit.session_id.clone(), plan.name, plan.serial));
+                }
+            }
+            Err(message) => edit.error = Some(message),
+        }
+    } else {
+        return;
+    }
+    if close {
+        s.session_edit = None;
+        return;
+    }
+    let Some((request_id, session_id, name, serial)) = prepared else { return };
+    s.session_edit_seq = request_id;
+    let command = HostCommand::SessionEdit { request_id, session_id, name, serial };
+    let failure = if let Some(tx) = &s.host_cmd {
+        if tx.try_send(command).is_err() {
+            Some("会话命令队列已满或 Host 未就绪".to_string())
+        } else {
+            None
+        }
+    } else {
+        Some("Host 命令通道未就绪".to_string())
+    };
+    if let Some(message) = failure {
+        if let Some(edit) = s.session_edit.as_mut() {
+            edit.submitting = false;
+            edit.error = Some(message);
+        }
+    }
+}
+
+pub(crate) fn host_cancel_session_edit(s: &mut State) {
+    s.session_edit = None;
+}
+
+/// 打开项目原地改名（右键项目组标题「编辑」）；未注册/旧项目不可编辑。
+pub(crate) fn host_open_project_rename(s: &mut State, key: &str) {
+    let Some(project) = s.host_projects.iter().find(|project| project.key == key) else { return };
+    if project.legacy {
+        return;
+    }
+    let name = project.name.clone();
+    s.project_menu = None;
+    s.host_menu = None;
+    s.host_rename_inline = None;
+    s.project_rename_inline = Some((key.to_string(), TextEdit::new(name)));
+}
+
+/// 项目原地改名提交（Enter/失焦）：本地先按 Host 同口径校验与查重，再发 `projects.rename`。
+pub(crate) fn host_submit_project_rename(s: &mut State) {
+    let Some((key, edit)) = s.project_rename_inline.take() else { return };
+    let name = match crate::projects::normalize_project_name(&edit.text) {
+        Ok(name) => name,
+        Err(message) => {
+            s.host_action_error = Some(message.to_string());
+            return;
+        }
+    };
+    let Some(project) = s.host_projects.iter().find(|project| project.key == key) else { return };
+    if project.legacy {
+        s.host_action_error = Some(format!("旧项目不支持重命名：{key}"));
+        return;
+    }
+    if project.name == name {
+        return;
+    }
+    let lowered = name.to_lowercase();
+    if s.host_projects
+        .iter()
+        .any(|other| other.key != key && other.name.to_lowercase() == lowered)
+    {
+        s.host_action_error = Some(format!("项目名称已存在：{name}"));
+        return;
+    }
+    let request_id = s.project_rename_seq + 1;
+    s.project_rename_seq = request_id;
+    s.host_action_error = None;
+    send_command(s, HostCommand::ProjectRename { request_id, key, name });
+}
+
+pub(crate) fn host_cancel_project_rename(s: &mut State) {
+    s.project_rename_inline = None;
+}
+
 pub(crate) fn host_toggle_split(s: &mut State) {
     if !s.host_mode {
         return;
@@ -799,6 +912,62 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     let message = if failure.message.is_empty() { failure.code } else { failure.message };
                     s.project_dialog.error = Some(message);
                 }
+            }
+            s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR);
+        }
+        HostEvent::ProjectRenamed { request_id, outcome } => {
+            if request_id != s.project_rename_seq {
+                return;
+            }
+            match outcome {
+                Ok(project) => {
+                    if let Some(entry) = s.host_projects.iter_mut().find(|entry| entry.key == project.key) {
+                        *entry = project;
+                    } else {
+                        s.host_projects.push(project);
+                    }
+                    let request_id = s.projects_seq + 1;
+                    let sent = s.host_cmd.as_ref().is_some_and(|tx| {
+                        tx.try_send(HostCommand::ProjectsList { request_id }).is_ok()
+                    });
+                    if sent {
+                        s.projects_seq = request_id;
+                        s.host_projects_requested = true;
+                    } else {
+                        s.host_projects_requested = false;
+                    }
+                }
+                Err(failure) => {
+                    let message = if failure.message.is_empty() { failure.code } else { failure.message };
+                    let now = s.now;
+                    s.push_rename_toast("项目改名失败", message.clone(), true, String::new(), now);
+                    s.host_action_error = Some(message);
+                }
+            }
+            s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR);
+        }
+        HostEvent::SessionEdit { request_id, outcome } => {
+            let mut close = false;
+            if let Some(edit) = s.session_edit.as_mut() {
+                if edit.request_id != request_id {
+                    return;
+                }
+                match outcome {
+                    Ok(_) => close = true,
+                    Err(failure) => {
+                        edit.submitting = false;
+                        edit.error = Some(if failure.message.is_empty() {
+                            failure.code
+                        } else {
+                            failure.message
+                        });
+                    }
+                }
+            } else {
+                return;
+            }
+            if close {
+                s.session_edit = None;
             }
             s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR);
         }

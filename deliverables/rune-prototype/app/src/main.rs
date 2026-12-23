@@ -132,6 +132,10 @@ pub(crate) enum DropdownId {
     SshProfile,
     SendEnding,
     SendEncoding,
+    SessionEditDataBits,
+    SessionEditParity,
+    SessionEditStopBits,
+    SessionEditFlow,
 }
 
 /// AUD-0406：旧 rename.js `snapshot.toasts` 的单条记录 —— 标题/原因/失败标记/回滚目标，
@@ -144,6 +148,124 @@ struct RenameToast {
     failed: bool,
     session_id: String,
     deadline: f64,
+}
+
+/// 会话编辑模态的状态（右键菜单「编辑」打开）：会话名必填；串口会话另有
+/// 波特率/数据位/校验/停止位/流控，SSH 会话只显示会话名。
+#[derive(Clone)]
+pub(crate) struct SessionEdit {
+    pub(crate) session_id: String,
+    pub(crate) is_serial: bool,
+    pub(crate) original_name: String,
+    pub(crate) name: TextEdit,
+    pub(crate) original_baud: u64,
+    pub(crate) baud: TextEdit,
+    pub(crate) original_data_bits: u8,
+    pub(crate) data_bits: u8,
+    pub(crate) original_parity: String,
+    pub(crate) parity: String,
+    pub(crate) original_stop_bits: u8,
+    pub(crate) stop_bits: u8,
+    pub(crate) original_flow: String,
+    pub(crate) flow: String,
+    pub(crate) error: Option<String>,
+    pub(crate) submitting: bool,
+    pub(crate) request_id: u64,
+}
+
+/// 会话编辑本地校验通过后的提交计划（只含真正发生变化的字段）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionEditPlan {
+    pub(crate) name: Option<String>,
+    pub(crate) serial: Option<host_source::SerialConfigPatch>,
+}
+
+fn edit_control_char(ch: char) -> bool {
+    let code = ch as u32;
+    code <= 0x1f || (0x7f..=0x9f).contains(&code)
+}
+
+impl SessionEdit {
+    pub(crate) fn open(session: &host_source::SessionInfo) -> Self {
+        let data_bits = if matches!(session.data_bits, 5 | 6 | 7 | 8) { session.data_bits } else { 8 };
+        let parity = if matches!(session.parity.as_str(), "none" | "even" | "odd") {
+            session.parity.clone()
+        } else {
+            "none".to_string()
+        };
+        let stop_bits = if session.stop_bits == 2 { 2 } else { 1 };
+        let flow = if session.flow == "rtscts" { "rtscts".to_string() } else { "none".to_string() };
+        Self {
+            session_id: session.id.clone(),
+            is_serial: session.session_type != "ssh",
+            original_name: session.name.trim().to_string(),
+            name: TextEdit::new(session.name.clone()),
+            original_baud: session.baud,
+            baud: TextEdit::new(session.baud.to_string()),
+            original_data_bits: data_bits,
+            data_bits,
+            original_parity: parity.clone(),
+            parity,
+            original_stop_bits: stop_bits,
+            stop_bits,
+            original_flow: flow.clone(),
+            flow,
+            error: None,
+            submitting: false,
+            request_id: 0,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<SessionEditPlan, String> {
+        let stripped: String = self.name.text.chars().filter(|ch| !edit_control_char(*ch)).collect();
+        let name = stripped.trim().to_string();
+        if name.is_empty() {
+            return Err("会话名不能为空".to_string());
+        }
+        if name.chars().count() > 40 {
+            return Err("会话名最多 40 个字符".to_string());
+        }
+        let name_changed = name != self.original_name;
+        let mut serial = host_source::SerialConfigPatch::default();
+        if self.is_serial {
+            let baud_text = self.baud.text.trim();
+            let baud: u64 = baud_text.parse().map_err(|_| "波特率必须是正整数".to_string())?;
+            if baud == 0 {
+                return Err("波特率必须是正整数".to_string());
+            }
+            if !matches!(self.data_bits, 5 | 6 | 7 | 8) {
+                return Err("数据位必须是 5/6/7/8".to_string());
+            }
+            if !matches!(self.parity.as_str(), "none" | "even" | "odd") {
+                return Err("校验必须是 none/even/odd".to_string());
+            }
+            if !matches!(self.stop_bits, 1 | 2) {
+                return Err("停止位必须是 1 或 2".to_string());
+            }
+            if !matches!(self.flow.as_str(), "none" | "rtscts") {
+                return Err("流控必须是 none/rtscts".to_string());
+            }
+            if baud != self.original_baud {
+                serial.baud_rate = Some(baud);
+            }
+            if self.data_bits != self.original_data_bits {
+                serial.data_bits = Some(self.data_bits);
+            }
+            if self.parity != self.original_parity {
+                serial.parity = Some(self.parity.clone());
+            }
+            if self.stop_bits != self.original_stop_bits {
+                serial.stop_bits = Some(self.stop_bits);
+            }
+            if self.flow != self.original_flow {
+                serial.flow = Some(self.flow.clone());
+            }
+        }
+        Ok(SessionEditPlan {
+            name: if name_changed { Some(name) } else { None },
+            serial: if serial.is_empty() { None } else { Some(serial) },
+        })
+    }
 }
 
 struct State {
@@ -172,6 +294,13 @@ struct State {
     hovercard_anchor: (f32, f32),
     host_menu: Option<(String, f32, f32)>,
     host_rename_inline: Option<(String, TextEdit)>,
+    /// 会话编辑模态（右键会话「编辑」打开）。
+    session_edit: Option<SessionEdit>,
+    session_edit_seq: u64,
+    /// 项目分组右键菜单与原地改名（注册项目才可编辑）。
+    project_menu: Option<(String, f32, f32)>,
+    project_rename_inline: Option<(String, TextEdit)>,
+    project_rename_seq: u64,
     host_drag_id: Option<String>,
     host_drag_from: usize,
     host_drop_id: Option<String>,
@@ -711,6 +840,11 @@ impl Default for State {
             hovercard_anchor: (0.0, 0.0),
             host_menu: None,
             host_rename_inline: None,
+            session_edit: None,
+            session_edit_seq: 0,
+            project_menu: None,
+            project_rename_inline: None,
+            project_rename_seq: 0,
             host_drag_id: None,
             host_drag_from: 0,
             host_drop_id: None,
@@ -3413,6 +3547,7 @@ mod tests {
             key: "p1".into(),
             name: "P1".into(),
             folders: vec!["D:\\work".into()],
+            legacy: false,
         };
         host_adapter::apply_host_event(
             &mut s,
@@ -3524,6 +3659,7 @@ mod tests {
             key: "p1".into(),
             name: "P1".into(),
             folders: vec!["D:\\work".into()],
+            legacy: false,
         };
         s.project_dialog.open_new();
         s.project_dialog.submitting = true;
@@ -3588,6 +3724,203 @@ mod tests {
         );
         assert!(s.project_dialog.submitting);
         assert_eq!(s.project_dialog.error.as_deref(), Some("当前错误"));
+    }
+
+    #[test]
+    fn session_edit_validate_submits_only_changed_fields() {
+        let serial = host_si("S1", "serial");
+        let mut edit = SessionEdit::open(&serial);
+        assert_eq!(edit.validate().unwrap(), SessionEditPlan { name: None, serial: None });
+        edit.name = TextEdit::new("  新名字  ");
+        edit.baud = TextEdit::new("230400");
+        edit.parity = "even".into();
+        let plan = edit.validate().expect("valid serial edit");
+        assert_eq!(plan.name.as_deref(), Some("新名字"));
+        let patch = plan.serial.expect("serial patch");
+        assert_eq!(patch.baud_rate, Some(230400));
+        assert_eq!(patch.parity.as_deref(), Some("even"));
+        assert_eq!(patch.data_bits, None, "未变化的字段不得提交");
+        assert_eq!(patch.stop_bits, None);
+        assert_eq!(patch.flow, None);
+
+        edit.name = TextEdit::new("   ");
+        assert_eq!(edit.validate().unwrap_err(), "会话名不能为空");
+        edit.name = TextEdit::new("ok");
+        edit.baud = TextEdit::new("0");
+        assert_eq!(edit.validate().unwrap_err(), "波特率必须是正整数");
+        edit.baud = TextEdit::new("abc");
+        assert_eq!(edit.validate().unwrap_err(), "波特率必须是正整数");
+
+        // SSH 只改名称：即使结构里带了串口字段也不产生 serial patch。
+        let ssh = host_si("H1", "ssh");
+        let mut ssh_edit = SessionEdit::open(&ssh);
+        assert!(!ssh_edit.is_serial);
+        ssh_edit.name = TextEdit::new("ssh-new");
+        ssh_edit.baud = TextEdit::new("9600");
+        let plan = ssh_edit.validate().expect("valid ssh edit");
+        assert_eq!(plan.name.as_deref(), Some("ssh-new"));
+        assert!(plan.serial.is_none());
+    }
+
+    #[test]
+    fn session_edit_submit_sends_only_changed_fields_and_guards_double_submit() {
+        let mut s = host_state();
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(4);
+        s.host_cmd = Some(command_tx);
+        let serial = host_si("S1", "serial");
+        s.session_edit = Some(SessionEdit::open(&serial));
+        if let Some(edit) = s.session_edit.as_mut() {
+            edit.name = TextEdit::new("新会话名");
+            edit.baud = TextEdit::new("57600");
+        }
+        host_adapter::host_submit_session_edit(&mut s);
+        let command = command_rx.try_recv().expect("提交命令");
+        match command {
+            host_source::HostCommand::SessionEdit { request_id, session_id, name, serial } => {
+                assert_eq!(request_id, 1);
+                assert_eq!(session_id, "S1");
+                assert_eq!(name.as_deref(), Some("新会话名"));
+                let patch = serial.expect("serial patch");
+                assert_eq!(patch.baud_rate, Some(57600));
+                assert!(patch.parity.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let edit = s.session_edit.as_ref().expect("提交中保持弹窗");
+        assert!(edit.submitting);
+        assert_eq!(edit.request_id, 1);
+        // 提交中再次点击保存不得重复发命令。
+        host_adapter::host_submit_session_edit(&mut s);
+        assert!(command_rx.try_recv().is_err());
+
+        // 无变化直接关闭，不发命令。
+        let mut s2 = host_state();
+        let (tx2, rx2) = std::sync::mpsc::sync_channel(4);
+        s2.host_cmd = Some(tx2);
+        s2.session_edit = Some(SessionEdit::open(&serial));
+        host_adapter::host_submit_session_edit(&mut s2);
+        assert!(s2.session_edit.is_none());
+        assert!(rx2.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_edit_event_closes_on_success_and_keeps_error_on_failure() {
+        let mut s = host_state();
+        let serial = host_si("S1", "serial");
+        s.session_edit = Some(SessionEdit::open(&serial));
+        s.session_edit_seq = 3;
+        if let Some(edit) = s.session_edit.as_mut() {
+            edit.request_id = 3;
+            edit.submitting = true;
+        }
+        // 旧请求号的迟到响应被忽略。
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::SessionEdit { request_id: 2, outcome: Ok(host_source::Json::Null) },
+        );
+        assert!(s.session_edit.is_some());
+        assert!(s.session_edit.as_ref().unwrap().submitting);
+
+        let failure = host_source::RpcFailure {
+            code: "port/update-unsupported".into(),
+            message: "已打开的串口会话仅支持在线修改波特率".into(),
+            status: Some(400),
+            transport: false,
+        };
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::SessionEdit { request_id: 3, outcome: Err(failure) },
+        );
+        let edit = s.session_edit.as_ref().expect("失败保持弹窗打开");
+        assert!(!edit.submitting);
+        assert_eq!(
+            edit.error.as_deref(),
+            Some("已打开的串口会话仅支持在线修改波特率")
+        );
+
+        if let Some(edit) = s.session_edit.as_mut() {
+            edit.submitting = true;
+        }
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::SessionEdit { request_id: 3, outcome: Ok(host_source::Json::Null) },
+        );
+        assert!(s.session_edit.is_none(), "成功关闭弹窗");
+    }
+
+    #[test]
+    fn project_rename_event_updates_name_or_reports_failure() {
+        let mut s = host_state();
+        let (command_tx, command_rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(command_tx);
+        let _hub = attach_hub(&mut s);
+        while command_rx.try_recv().is_ok() {}
+        let original = host_source::ProjectInfo {
+            key: "p1".into(),
+            name: "P1".into(),
+            folders: vec!["D:\\work".into()],
+            legacy: false,
+        };
+        s.host_projects = vec![original.clone()];
+        s.project_rename_seq = 4;
+        let renamed = host_source::ProjectInfo { name: "新项目名".into(), ..original.clone() };
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectRenamed { request_id: 4, outcome: Ok(renamed.clone()) },
+        );
+        assert_eq!(s.host_projects, vec![renamed]);
+        assert!(s.host_projects_requested, "改名成功后刷新项目列表");
+        let refresh_id = match command_rx.try_recv().expect("请求 ProjectsList") {
+            host_source::HostCommand::ProjectsList { request_id } => request_id,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(refresh_id, s.projects_seq);
+
+        // 失败：保留旧名称（列表未变），错误进 toast + 顶部错误。
+        s.host_action_error = None;
+        s.rename_toasts.clear();
+        let failure = host_source::RpcFailure {
+            code: "session/validation-failed".into(),
+            message: "项目名称已存在：P2".into(),
+            status: Some(400),
+            transport: false,
+        };
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectRenamed { request_id: 4, outcome: Err(failure.clone()) },
+        );
+        assert_eq!(s.host_projects.len(), 1);
+        assert_eq!(s.host_projects[0].name, "新项目名", "失败保留上一份已生效名称");
+        assert_eq!(s.host_action_error.as_deref(), Some("项目名称已存在：P2"));
+        assert_eq!(s.rename_toasts.len(), 1);
+        assert!(s.rename_toasts[0].failed);
+        assert_eq!(s.rename_toasts[0].text, "项目改名失败");
+
+        // 旧请求号忽略。
+        s.rename_toasts.clear();
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::ProjectRenamed { request_id: 3, outcome: Err(failure) },
+        );
+        assert!(s.rename_toasts.is_empty());
+    }
+
+    #[test]
+    fn project_inline_rename_refuses_legacy_and_unregistered() {
+        let mut s = host_state();
+        s.host_projects = vec![
+            host_source::ProjectInfo { key: "p1".into(), name: "P1".into(), folders: vec![], legacy: false },
+            host_source::ProjectInfo { key: "old".into(), name: "old".into(), folders: vec![], legacy: true },
+        ];
+        host_adapter::host_open_project_rename(&mut s, "old");
+        assert!(s.project_rename_inline.is_none());
+        host_adapter::host_open_project_rename(&mut s, "missing");
+        assert!(s.project_rename_inline.is_none());
+        host_adapter::host_open_project_rename(&mut s, "p1");
+        assert_eq!(
+            s.project_rename_inline.as_ref().map(|(key, edit)| (key.as_str(), edit.text.as_str())),
+            Some(("p1", "P1"))
+        );
     }
 
     #[test]
