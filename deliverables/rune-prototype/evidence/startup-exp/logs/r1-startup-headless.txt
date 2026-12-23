@@ -1,0 +1,8 @@
+headless r1-startup 首帧树证据（正式包 payload\明窗.exe）
+
+命令：payload\明窗.exe --scene r1-startup --tree D:\rune-startup-validate\headless\r1-startup-tree.json --size 1280x820 --scale 1 --settle
+说明：r1-startup 为 host_preview 测试夹具（--scene 下 layout::enabled=false，不启 Host 生命周期/不读用户布局；源码 main.rs/host_adapter.rs + REVIEW-r2 已核）。
+tree elements=91；disabled keys=['layout-toggle', 'new-session']
+包含关键节点：sh-topbar=True, sh-sidebar=True, host-status=True, new-session=True, layout-toggle=True, tree-skeleton=True, content-skeleton=True, tabs-skeleton=True, log-skeleton=True
+文本中出现“恢复中”=True；旧等待页/空态/已连接文案：正在启动=False, 等待=False, 暂无=False, 已连接=False, 本地服务=False
+结论：首帧完整框架骨架 + 禁用操作 + “恢复中”未知态；无等待页/空态/已连接旧路径文案（该夹具证据只覆盖 headless 首帧，不冒充真实窗口截图）。

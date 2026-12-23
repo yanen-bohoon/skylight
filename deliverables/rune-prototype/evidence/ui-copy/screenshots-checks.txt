@@ -1,0 +1,16 @@
+ui-copy 文案收敛截图检查（1280x820 / scale1 / 深色）
+01-log-gap-banner.png         ui-copy-gap-banner          「数据不连续：已丢弃 3 行」只留标题，副文已删
+02-archived-banner.png        ui-copy-archived-banner     「snapshot 截断 2 行/归档 4 行」+「数据不连续：已丢弃 2 行」；无旧副文
+03-frozen-banner.png          ui-copy-frozen-banner       「数据流已中断 42 秒」「正在断开…（已停止刷新）」「冻结期间已跳过 5 帧」「断开失败，已恢复刷新」「调试等待」纯标题
+04-filter-scope.png           ui-copy-filter-scope        「过滤只作用于已加载的 60 行」短句
+05-observe-empty.png          ui-copy-observe-empty       「只读观测」头 +「暂无调试操作记录」无括号
+06-history-empty.png          ui-copy-history-empty       「没有可读日志会话」+「从左侧选择日志会话或 SSH 归档。」
+07-flash-plan.png             ui-copy-flash-plan          「计划已生成」/计划行/命令
+08-flash-cancel.png           ui-copy-flash-cancel        「烧录中 · 已请求取消」+「已请求取消」+「结果：已取消（session/aborted · 安全点）」
+09-flash-device-lost.png      ui-copy-flash-device-lost   「设备丢失 · 严格会话已置错误」+「设备丢失」
+10-settings-saved.png         ui-copy-settings-saved      「设置已保存。」
+11-settings-error.png         ui-copy-settings-error      「设置保存失败。 最大日志行数必须是 1000–1000000 的数字」
+12-shutdown-confirm.png       r3-shutdown-confirm         「退出后所有会话会被剪断…」「有 1 个 Agent 会话正在使用，退出会剪断它们」
+13-shutdown-timeout.png       r3-shutdown-timeout         「退出超时：主机未在 60 秒内停止」事实保留
+14-settings-loaderror.png     r3-settings-loaderror       「2 项本地设置无效，已恢复默认值。」
+15-observe-expired.png        ui-copy-observe-expired     「正文已过期」+「操作标识：op=op-1 · snapshot=snap-1 · state=expired」

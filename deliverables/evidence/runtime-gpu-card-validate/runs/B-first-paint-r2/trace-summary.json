@@ -1,0 +1,436 @@
+{
+  "totalEvents": 119007,
+  "minTs": 0,
+  "maxTs": 1171248050395,
+  "counts": {
+    "RunTask": 11139,
+    "LocalFrameView::UpdateStyleAndLayout": 9365,
+    "Document::UpdateStyleAndLayout": 8513,
+    "Blink.ForcedStyleAndLayout.UpdateTime": 8513,
+    "AnimationFrame": 3408,
+    "AsyncTask Scheduled": 2637,
+    "SendBeginMainFrame": 2556,
+    "ProxyMain::BeginMainFrame": 2556,
+    "auto cc::Scheduler::SendDidNotProduceFrame(const viz::BeginFrameArgs &, FrameSkippedReason)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 2512,
+    "PipelineReporter": 1812,
+    "BeginImplFrameToSendBeginMainFrame": 1812,
+    "AnimationHost::TickAnimations": 1732,
+    "LocalFrameView::ScheduleAnimation": 1731,
+    "auto cc::SchedulerStateMachine::ShouldThrottleSendBeginMainFrame()::(lambda)::operator()(uint32_t) const": 1721,
+    "SendBeginMainFrameToCommit": 1714,
+    "AnimationFrame::Render": 1704,
+    "AnimationFrame::StyleAndLayout": 1704,
+    "UpdateCounters": 1020,
+    "FunctionCall": 1009,
+    "AsyncTask Run": 990,
+    "BeginFrame": 892,
+    "Commit": 879,
+    "Scheduler::BeginFrame": 870,
+    "Scheduler::ScheduleBeginImplFrameDeadline": 869,
+    "Scheduler::BeginImplFrame": 864,
+    "Scheduler::OnBeginImplFrameDeadline": 864,
+    "auto cc::Scheduler::FinishImplFrame()::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 864,
+    "LayerTreeHostImpl::DidNotProduceFrame": 860,
+    "Scheduler::NotifyBeginMainFrameStarted": 857,
+    "LayerTreeHost::ApplyCompositorChanges": 857,
+    "LayerTreeHost::WaitForCommitCompletion": 857,
+    "auto cc::SchedulerStateMachine::SetNeedsBeginMainFrame(bool)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 855,
+    "DidNotSubmitInLastFrame": 853,
+    "ProxyImpl::ScheduledActionSendBeginMainFrame": 852,
+    "RequestMainThreadFrame": 852,
+    "BeginMainThreadFrame": 852,
+    "WebFrameWidgetImpl::BeginMainFrame": 852,
+    "Blink.Animate.UpdateTime": 852,
+    "PageAnimator::serviceScriptedAnimations": 852,
+    "AnimationTimeline::serviceAnimations": 852,
+    "WebFrameWidgetImpl::UpdateLifecycle": 852,
+    "LocalFrameView::WillStartLifecycleUpdate": 852,
+    "LocalFrameView::UpdateLifecyclePhases - start of lifecycle tasks": 852,
+    "LocalFrameView::RunStyleAndLayoutLifecyclePhases": 852,
+    "RootScrollerController::PerformRootScrollerSelection": 852,
+    "SetLayerTreeId": 852,
+    "PrePaint": 852,
+    "LocalFrameView::RunCompositingInputsLifecyclePhase": 852,
+    "Blink.CompositingInputs.UpdateTime": 852,
+    "LayoutView::commitPendingSelection": 852,
+    "LocalFrameView::RunPrePaintLifecyclePhase": 852,
+    "Blink.PrePaint.UpdateTime": 852,
+    "LocalFrameView::NotifyResizeObservers": 852,
+    "LocalFrameView::RunPaintLifecyclePhase": 852,
+    "Blink.Paint.UpdateTime": 852,
+    "CullRectUpdate": 852,
+    "LocalFrameView::pushPaintArtifactToCompositor": 852,
+    "Blink.CompositingCommit.UpdateTime": 852,
+    "Layerize": 852,
+    "LocalFrameView::DidFinishLifecycleUpdate": 852,
+    "BeginCommitCompositorFrame": 852,
+    "LocalFrameView::RunAccessibilitySteps": 852,
+    "Blink.Accessibility.UpdateTime": 852,
+    "LocalFrameView::UpdateViewportIntersectionsForSubtree": 852,
+    "Blink.IntersectionObservation.UpdateTime": 852,
+    "AnimationFrame::Presentation": 852,
+    "RequestAnimationFrame": 851,
+    "FrameRequestCallbackCollection::ExecuteFrameCallbacks": 851,
+    "FireAnimationFrame": 851,
+    "ProxyImpl::SetNeedsCommitOnImplThread": 851,
+    "ScrollTree::CollectScrollDeltas": 851,
+    "ProxyMain::SetNeedsAnimate": 850,
+    "EarlyOut_NoUpdates": 846,
+    "MainFrameAborted": 846,
+    "ProxyImpl::BeginMainFrameAbortedOnImplThread": 846,
+    "Scheduler::BeginMainFrameAborted": 846,
+    "Blink.UpdateViewportIntersection.UpdateTime": 87,
+    "auto cc::(anonymous namespace)::InsertNodeForTask(TaskGraph *, TileTask *, uint16_t, uint16_t, size_t, bool)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 70,
+    "auto cc::LayerTreeHost::SetNeedsCommit(bool)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 67,
+    "ScheduledTasksState": 57,
+    "GPUTask": 40,
+    "TaskSetFinishedTaskImpl::RunOnWorkerThread": 38,
+    "ScheduledTasks": 38,
+    "TileTaskManagerImpl::CheckForCompletedTasks": 37,
+    "TileManager::CheckPendingGpuWorkAndIssueSignals": 37,
+    "TimerBase::run": 37,
+    "thread_name": 36,
+    "ActiveProcesses": 34,
+    "HTMLDocumentParser::PumpTokenizerIfPossible": 34,
+    "LayerTreeHostImpl::CommitComplete": 33,
+    "HTMLDocumentParser::DeferredPumpTokenizerIfPossible": 33,
+    "EndActivateToSubmitCompositorFrame": 32,
+    "SubmitCompositorFrameToPresentationCompositorFrame": 32,
+    "SubmitToReceiveCompositorFrame": 32,
+    "ReceiveCompositorFrameToStartDraw": 32,
+    "StartDrawToSwapStart": 32,
+    "Swap": 32,
+    "SwapEndToPresentationCompositorFrame": 32,
+    "LayerTreeHostImpl::ActivateSyncTree": 31,
+    "TimerFire": 30,
+    "HitTest": 30,
+    "DroppedFrame": 28,
+    "TileManager::CheckForCompletedTasksAndIssueSignals": 26,
+    "EndCommitToActivation": 22,
+    "Activation": 22,
+    "Scheduler:pending_submit_frames": 22,
+    "LayerTreeHostImpl::NotifyTileStateChanged": 21,
+    "TileManager::IsReadyToDraw": 20,
+    "EventDispatch": 20,
+    "SchedulerStateMachine::SetNeedsPrepareTiles": 19,
+    "auto cc::LayerTreeHostImpl::PrepareTiles()::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 19,
+    "auto cc::TileManager::PrepareTiles(const GlobalStateThatImpactsTilePriority &)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 19,
+    "TileManager::PrepareTiles": 19,
+    "TileManager::AssignGpuMemoryToTiles": 19,
+    "TileManager::ScheduleTasks": 19,
+    "TileTaskManagerImpl::ScheduleTasks": 19,
+    "DidPrepareTiles": 19,
+    "TileManager::DidFinishRunningTileTasksRequiredForActivation": 19,
+    "DidFinishRunningAllTilesTask::RunOnWorkerThread": 19,
+    "TileManager::DidFinishRunningTileTasksRequiredForDraw": 19
+  },
+  "layoutCount": 6,
+  "layoutTotalDurationUs": 42376,
+  "layouts": [
+    {
+      "ts": 1171232063141,
+      "dur": 30987,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "beginData": {
+        "dirtyObjects": 50,
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "partialLayout": false,
+        "totalObjects": 50
+      },
+      "endData": null
+    },
+    {
+      "ts": 1171232209312,
+      "dur": 5872,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "beginData": {
+        "dirtyObjects": 9,
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "partialLayout": false,
+        "totalObjects": 43
+      },
+      "endData": null
+    },
+    {
+      "ts": 1171232236705,
+      "dur": 1134,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "beginData": {
+        "dirtyObjects": 45,
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "partialLayout": false,
+        "totalObjects": 90
+      },
+      "endData": null
+    },
+    {
+      "ts": 1171232244955,
+      "dur": 1813,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "beginData": {
+        "dirtyObjects": 28,
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "partialLayout": false,
+        "totalObjects": 108
+      },
+      "endData": null
+    },
+    {
+      "ts": 1171232261017,
+      "dur": 1136,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "beginData": {
+        "dirtyObjects": 21,
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "partialLayout": false,
+        "totalObjects": 88
+      },
+      "endData": null
+    },
+    {
+      "ts": 1171232268239,
+      "dur": 1434,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "beginData": {
+        "dirtyObjects": 15,
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "partialLayout": false,
+        "totalObjects": 96
+      },
+      "endData": null
+    }
+  ],
+  "paintCount": 9,
+  "paintTotalDurationUs": 2504,
+  "paints": [
+    {
+      "ts": 1171232094666,
+      "dur": 379,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 2,
+        "nodeName": "#document"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232450728,
+      "dur": 491,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 2,
+        "nodeName": "#document"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232450748,
+      "dur": 463,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 11,
+        "nodeName": "HTML"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232454294,
+      "dur": 346,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 2,
+        "nodeName": "#document"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232454476,
+      "dur": 145,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          301,
+          0,
+          301,
+          780,
+          0,
+          780
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 9,
+        "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232470049,
+      "dur": 223,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 2,
+        "nodeName": "#document"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232470138,
+      "dur": 118,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          301,
+          0,
+          301,
+          780,
+          0,
+          780
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 9,
+        "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232630117,
+      "dur": 222,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          1280,
+          0,
+          1280,
+          820,
+          0,
+          820
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 2,
+        "nodeName": "#document"
+      },
+      "beginData": null
+    },
+    {
+      "ts": 1171232630188,
+      "dur": 117,
+      "ph": "X",
+      "pid": 19532,
+      "tid": 28112,
+      "data": {
+        "clip": [
+          0,
+          0,
+          301,
+          0,
+          301,
+          780,
+          0,
+          780
+        ],
+        "frame": "2A92D4FC909E27F46042CE343AF3468C",
+        "layerId": 0,
+        "nodeId": 9,
+        "nodeName": "ASIDE id='sh-sidebar' class='sh-sidebar'"
+      },
+      "beginData": null
+    }
+  ],
+  "screenshots": []
+}

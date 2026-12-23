@@ -1,0 +1,20 @@
+MODE startup
+EXE D:\rune-target\release\rune-skylight-prototype.exe
+PROCESS_CREATED_EPOCH_MS 1797639561775
+WINDOW_MAPPED_MS 793
+WINDOW_RECT 182,182,1296,828
+WINDOW_HWND 31262738
+FIRST_ENCODED_MS 407
+FIRST_PRESENTED_MS 911
+PIXEL_VISIBILITY CONFIRMED_BY_FIRST_PRESENT_TIMESTAMP
+FIRST_SCREEN_MS_ON_READY 220
+NOTE WINDOW_MAPPED_MS 仅说明进程拥有可见且未 cloak 的非空窗口矩形，不等于像素可见；像素上屏仅以 FIRST_PRESENTED_MS 为准时由 PIXEL_VISIBILITY 标明，否则 UNDETERMINED。
+FRAME_LOG D:\rune-r3-work\perf-startup-test\startup-frames-20261219-081921.csv
+
+--- startup frame log (head) ---
+kind,seq,epoch_ms,elapsed_ms,outcome,started_ms,at_ms,update_ms,encode_ms,present_returned_ms,target_ms,presented_ms,refresh_hz,exec,pacing,drawable
+enc,0,1797639562182,183.636,Drawn,76.256,183.636,24.947,82.433,183.636,,,60.000,unknown,unknown,
+enc,1,1797639562214,214.737,Drawn,213.458,214.737,0.432,0.847,214.737,,,60.000,unknown,unknown,
+ready,,1797639562343,344.392,,,,,,,,,,,,
+enc,2,1797639562629,625.504,Drawn,625.398,625.504,0.080,0.026,625.504,,,60.000,unknown,unknown,
+enc,3,1797639562640,638.600,Drawn,635.729,638.600,1.338,1.534,640.697,,,60.000,commit,unpaced_auth,2

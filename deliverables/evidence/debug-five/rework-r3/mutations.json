@@ -1,0 +1,130 @@
+{
+  "ok": true,
+  "results": [
+    {
+      "id": "M0-baseline-unmutated",
+      "item": "control",
+      "expected": "pass",
+      "exitCode": 0,
+      "passed": true
+    },
+    {
+      "id": "M1-S2-default-overrides-explicit",
+      "item": "S2",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "R3 S2 external-default-single-line: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-external-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 out-of-order-reason-line: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-watchpoint-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-fault-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-reset-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 conflicting-reasons: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 chunked-lines: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 stdout-stderr-split: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 external-default-single-line: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-external-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 out-of-order-reason-line: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-watchpoint-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-fault-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 split-reset-default: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 conflicting-reasons: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 chunked-lines: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 stdout-stderr-split: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning"
+      ]
+    },
+    {
+      "id": "M2-S2-conflict-first-reason",
+      "item": "S2",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "R3 S2 conflicting-reasons: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning",
+        "R3 S2 conflicting-reasons: explicit external/default stop reason is not claimed; no reg/resume; preserved+warning"
+      ]
+    },
+    {
+      "id": "M3-S6-delete-unknown-after-return",
+      "item": "S6",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "R3 S6: restore_failed/after:unknown survives clean restart; same id reconciles before hardware; other ids still run",
+        "R3 S6 read-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 restore-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 disconnect: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 halt timeout is retained with unknown/partial marker and reconciled after restart",
+        "R3 S6 caller cancellation after halt is retained and reconciled after restart",
+        "R3 S6 adapter exception path is retained as unknown and reconciled after restart",
+        "R3 S6: restore_failed/after:unknown survives clean restart; same id reconciles before hardware; other ids still run",
+        "R3 S6 read-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 restore-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 disconnect: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 halt timeout is retained with unknown/partial marker and reconciled after restart",
+        "R3 S6 caller cancellation after halt is retained and reconciled after restart",
+        "R3 S6 adapter exception path is retained as unknown and reconciled after restart"
+      ]
+    },
+    {
+      "id": "M4-S6-swallow-ledger-persist-failure",
+      "item": "S6",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "R3 S6 ledger persist failure refuses before hardware and is not treated as registered",
+        "R3 S6 ledger persist failure refuses before hardware and is not treated as registered"
+      ]
+    },
+    {
+      "id": "M5-S6-ignore-restart-ledger",
+      "item": "S6",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "R3 S6: restore_failed/after:unknown survives clean restart; same id reconciles before hardware; other ids still run",
+        "R3 S6 read-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 restore-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 disconnect: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 halt timeout is retained with unknown/partial marker and reconciled after restart",
+        "R3 S6 caller cancellation after halt is retained and reconciled after restart",
+        "R3 S6 adapter exception path is retained as unknown and reconciled after restart",
+        "R3 S6: restore_failed/after:unknown survives clean restart; same id reconciles before hardware; other ids still run",
+        "R3 S6 read-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 restore-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 disconnect: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 halt timeout is retained with unknown/partial marker and reconciled after restart",
+        "R3 S6 caller cancellation after halt is retained and reconciled after restart",
+        "R3 S6 adapter exception path is retained as unknown and reconciled after restart"
+      ]
+    },
+    {
+      "id": "M6-S6-dispose-deletes-unresolved",
+      "item": "S6",
+      "expected": "fail",
+      "exitCode": 1,
+      "passed": true,
+      "failedTests": [
+        "R3 S6: restore_failed/after:unknown survives clean restart; same id reconciles before hardware; other ids still run",
+        "R3 S6 read-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 restore-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 disconnect: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 halt timeout is retained with unknown/partial marker and reconciled after restart",
+        "R3 S6 caller cancellation after halt is retained and reconciled after restart",
+        "R3 S6 adapter exception path is retained as unknown and reconciled after restart",
+        "R3 S6: restore_failed/after:unknown survives clean restart; same id reconciles before hardware; other ids still run",
+        "R3 S6 read-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 restore-timeout: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 disconnect: unknown capture result retained and reconciled after restart without hardware",
+        "R3 S6 halt timeout is retained with unknown/partial marker and reconciled after restart",
+        "R3 S6 caller cancellation after halt is retained and reconciled after restart",
+        "R3 S6 adapter exception path is retained as unknown and reconciled after restart"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+budget (R3 working tree)
+tools=17 bytes=12286 limit=12288 margin=2 baseline=11791 delta=+495
+longest=debug_experiment:406 chars
+serial_status	desc=83	schema=141	total=226
+serial_list	desc=67	schema=139	total=208
+serial_open	desc=160	schema=459	total=621
+serial_write	desc=107	schema=218	total=327
+serial_read	desc=167	schema=388	total=557
+serial_close	desc=88	schema=184	total=274
+ssh_open	desc=106	schema=291	total=399
+ssh_exec	desc=143	schema=253	total=398
+ssh_close	desc=74	schema=181	total=257
+serial_flash	desc=257	schema=571	total=830
+serial_wait	desc=349	schema=423	total=774
+serial_raw_read	desc=227	schema=390	total=619
+debug_session	desc=229	schema=569	total=800
+debug_inspect	desc=304	schema=900	total=1206
+debug_control	desc=241	schema=1634	total=1877
+debug_trace	desc=348	schema=830	total=1180
+debug_experiment	desc=406	schema=1307	total=1715
+exit_code: 0

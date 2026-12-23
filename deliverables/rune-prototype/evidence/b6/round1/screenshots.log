@@ -1,0 +1,8 @@
+agent-idle B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\agent-idle.png 1296x828
+no-click B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\no-click.png 1296x828
+conversation-stop B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\conversation-stop.png 1296x828
+after-end-before-expand B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\after-end-before-expand.png 1296x828
+after-end-expanded B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\after-end-expanded.png 1296x828
+history-log B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\history-log.png 1296x828
+history-archive B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\history-archive.png 1296x828
+conversation-stop-final B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6\round1\conversation-stop-final.png 1296x828

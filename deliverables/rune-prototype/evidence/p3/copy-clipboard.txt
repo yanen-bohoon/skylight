@@ -1,0 +1,6 @@
+文本选择 + 复制验证（真实窗口，--window-script）
+脚本：scripts/interaction-copy.json（在日志第 1 行从 x=320 拖到 x=540，然后 Ctrl+C）
+剪贴板内容：
+00000000 xxxxxxxxxxxxxxxxxxxxxxxxx
+结论：选择与复制走 Rune 的 selectable text / 剪贴板路径，内容来自日志模型；无行号/ANSI 污染（本次选中区间不含）。
+截图：copy-window.png（窗口实拍；选择高亮在当前主题下较淡，但剪贴板内容可核）。

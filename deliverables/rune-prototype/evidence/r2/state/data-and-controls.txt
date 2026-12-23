@@ -1,0 +1,15 @@
+Static-scene data & control state probes (from --tree JSON).
+
+[idle] log_rows_mounted=0 first=None last=None hints=[]
+[log-active] log_rows_mounted=42 first=B00000000  last=B00000041  hints=['… 下方还有 979 行 · 跳到底部']
+  search input present=True, hex present=True, copy/pause/clear present=True
+[log-scrolled] log_rows_mounted=62 first=B00000938  last=B00000999  hints=['… 上方还有 979 行']
+  search input present=True, hex present=True, copy/pause/clear present=True
+[settings] log_rows_mounted=0 first=None last=None hints=[]
+[settings-light] log_rows_mounted=0 first=None last=None hints=[]
+[new-session] log_rows_mounted=0 first=None last=None hints=[]
+[device-drawer] log_rows_mounted=0 first=None last=None hints=[]
+[flashing] log_rows_mounted=55 first=B00000945  last=B00000999  hints=['… 上方还有 983 行']
+  rate=['78 B/s'] banner=True
+[log-light] log_rows_mounted=62 first=B00000938  last=B00000999  hints=['… 上方还有 979 行']
+  search input present=True, hex present=True, copy/pause/clear present=True

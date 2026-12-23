@@ -1,0 +1,550 @@
+{
+    "startedAt":  "2026-12-21T15:51:30.8582396+08:00",
+    "checks":  [
+                   {
+                       "name":  "PATH has no system Node",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has the Rune executable",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has bundled runtime/node.exe",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has the Node LICENSE",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has app/main.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has host/",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has mcp/proxy.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has scripts/serial-cli.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has production node_modules/serialport",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has production node_modules/ssh2",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has production node_modules/koffi",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has production node_modules/ws",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has the shortcut icon",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no shell",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no client.js",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no client-src",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no node_modules\\electron",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no node_modules\\electron-builder",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no scripts\\build-client.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload has no electron.exe",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload package.json is an ES module package",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "payload package.json main is the Host entry",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo package.json main is app/main.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo package.json no longer has electron-builder config",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo package.json no longer has an Electron dev script",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo npm start does not launch Electron",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo npm start does not launch the shell",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo package.json files exclude client.js",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo package.json files exclude shell/",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "repo package.json exports exclude ./client",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "package manifest hashes match the package tree",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "installer exits 0",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "installer reports ok",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "isolated install has the Rune executable",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "isolated install writes install-manifest.json",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "installer creates desktop and start-menu shortcuts",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "desktop shortcut targets the installed Rune executable",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "desktop shortcut uses the packaged icon",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "installed file count equals payload plus install manifest",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "install has no shell",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "install has no client.js",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "install has no client-src",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "install has no node_modules\\electron",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "install has no node_modules\\electron-builder",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "install has no scripts\\build-client.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Host is launched by the bundled runtime/node.exe",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Host command line points at the installed app/main.mjs",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Host runs with --shell=never",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "normal entry has no --instance",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Host command line has no Electron",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Rune child process is the bundled Node",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Rune window screenshot captured",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Rune window has the expected geometry",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Rune exits on window close",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "owned Host exits on Rune close",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "external Host owns the discovery file",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "MCP proxy exits 0",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "MCP initialize responds",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "MCP tools/list has 17 tools (12 base + 5 debug, v1.3 freeze)",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "MCP serial_status reaches the installed Host",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "CLI status reaches the installed Host",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "native ABI check runs under the bundled Node",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Electron is not resolvable in the install",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "serialport native binding loads",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "koffi native module loads",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "ssh2 loads",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "cpu-features native module loads",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "ssh2 sshcrypto native module is packaged",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "ws loads",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "external Host stops on host.shutdown",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "existing log history is listed from the unchanged storage root",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "existing SSH profile is listed from the unchanged storage root",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Rune history screenshot captured",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "existing storage files are byte-identical after Rune reads them",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "Rune window script opened history and read the seeded session",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "history Rune exits on window close",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "history Host exits on Rune close",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "uninstaller reports ok",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "uninstaller removes the install directory",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "uninstaller removes the recorded shortcuts",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "uninstaller leaves user data in place",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "forced install over an existing tree reports ok",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "forced install replaces the old tree and keeps it as a backup",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "previous version is preserved in the backup directory",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "rollback reports ok",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "rollback restores the previous version tree",
+                       "ok":  true
+                   },
+                   {
+                       "name":  "rollback consumes the backup directory",
+                       "ok":  true
+                   }
+               ],
+    "failures":  [
+
+                 ],
+    "environment":  {
+                        "path":  "C:\\Windows\\System32;C:\\Windows",
+                        "systemNodeOnPath":  false,
+                        "packageRoot":  "D:\\rune-b7-release\\明窗 0.4.0 正式包",
+                        "installRoot":  "D:\\rune-b7-install",
+                        "evidence":  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\b7-brand\\e2e"
+                    },
+    "package":  {
+                    "fileCount":  1045,
+                    "totalBytes":  181588508,
+                    "sourceHead":  "35a3043d958fc8834605fc667f6a9c309774ca84",
+                    "nodeVersion":  "v24.15.0",
+                    "badEntries":  [
+
+                                   ]
+                },
+    "install":  {
+                    "exitCode":  0,
+                    "target":  "D:\\rune-b7-install\\明窗 安装验证",
+                    "shortcuts":  [
+                                      "D:\\rune-b7-install\\desktop\\明窗.lnk"
+                                  ],
+                    "installedFileCount":  1042,
+                    "payloadFileCount":  1041,
+                    "lnkTarget":  "D:\\rune-b7-install\\明窗 安装验证\\明窗.exe",
+                    "lnkIcon":  "D:\\rune-b7-install\\明窗 安装验证\\icon\\icon.ico,0"
+                },
+    "startup":  {
+                    "hostPid":  7364,
+                    "hostExe":  "D:\\rune-b7-install\\明窗 安装验证\\runtime\\node.exe",
+                    "hostCommandLine":  "\"D:\\rune-b7-install\\明窗 安装验证\\runtime\\node.exe\" \"D:\\rune-b7-install\\明窗 安装验证\\app\\main.mjs\" --shell=never",
+                    "screenshot":  {
+                                       "ok":  true,
+                                       "left":  208,
+                                       "top":  208,
+                                       "right":  1504,
+                                       "bottom":  1036,
+                                       "width":  1296,
+                                       "height":  828
+                                   },
+                    "close":  {
+                                  "closed":  true,
+                                  "exited":  true
+                              },
+                    "hostExited":  true
+                },
+    "mcp":  {
+                "exitCode":  0,
+                "toolCount":  17,
+                "statusOk":  true,
+                "cli":  "{\"ok\":true,\"action\":\"status\",\"sessions\":[]}"
+            },
+    "abi":  {
+                "node":  "24.15.0",
+                "modules":  "137",
+                "electron":  "absent",
+                "loaded":  {
+                               "serialport":  "13.0.0",
+                               "bindingsCpp":  "13.0.0",
+                               "koffi":  "3.4.0",
+                               "ssh2":  "1.17.0",
+                               "ws":  "8.23.1"
+                           },
+                "native":  {
+                               "binding":  true,
+                               "koffiLoad":  true,
+                               "kernel32":  true,
+                               "ssh2Client":  true,
+                               "cpuFeatures":  true,
+                               "sshCrypto":  true,
+                               "wsServer":  true,
+                               "serialportList":  1
+                           }
+            },
+    "existingData":  {
+                         "hashesBefore":  {
+                                              "D:\\rune-b7-install\\work\\home-history\\ssh\\ssh-profiles.json":  "f79598da3571a9660d44d4dc6d9e0d3e24fac6453ae95bd1d50e691523488106",
+                                              "D:\\rune-b7-install\\work\\home-history\\logs\\770a5f097cd8e61e\\seed-history\\meta.json":  "a2ba757a0071995b2d2567ec2d45fc359de7ab395e09bd0355e60e546b6cef92",
+                                              "D:\\rune-b7-install\\work\\home-history\\logs\\770a5f097cd8e61e\\seed-history\\lines.ndjson":  "6d270daf82bbffdf642109885d73ca44d05c75c4ced404fa21cb39e6bd9cc0a3"
+                                          },
+                         "hashesAfter":  {
+                                             "D:\\rune-b7-install\\work\\home-history\\ssh\\ssh-profiles.json":  "f79598da3571a9660d44d4dc6d9e0d3e24fac6453ae95bd1d50e691523488106",
+                                             "D:\\rune-b7-install\\work\\home-history\\logs\\770a5f097cd8e61e\\seed-history\\meta.json":  "a2ba757a0071995b2d2567ec2d45fc359de7ab395e09bd0355e60e546b6cef92",
+                                             "D:\\rune-b7-install\\work\\home-history\\logs\\770a5f097cd8e61e\\seed-history\\lines.ndjson":  "6d270daf82bbffdf642109885d73ca44d05c75c4ced404fa21cb39e6bd9cc0a3"
+                                         },
+                         "unchanged":  true,
+                         "seededSessionListed":  true,
+                         "seededProfileListed":  true,
+                         "historyScreenshot":  {
+                                                   "ok":  true,
+                                                   "left":  26,
+                                                   "top":  26,
+                                                   "right":  1322,
+                                                   "bottom":  854,
+                                                   "width":  1296,
+                                                   "height":  828
+                                               },
+                         "scriptDone":  true,
+                         "logsSessions":  {
+                                              "ok":  true,
+                                              "value":  {
+                                                            "sessions":  [
+                                                                             {
+                                                                                 "sessionId":  "seed-history",
+                                                                                 "directoryName":  "seed-history",
+                                                                                 "directoryIndex":  0,
+                                                                                 "fileKind":  "ndjson",
+                                                                                 "bytes":  109,
+                                                                                 "createdAt":  1700000000000,
+                                                                                 "closedAt":  1700000001000,
+                                                                                 "path":  "COM9",
+                                                                                 "baudRate":  115200
+                                                                             }
+                                                                         ]
+                                                        }
+                                          },
+                         "profiles":  {
+                                          "ok":  true,
+                                          "value":  {
+                                                        "profiles":  [
+                                                                         {
+                                                                             "id":  "seed-profile",
+                                                                             "projectKey":  "uncategorized",
+                                                                             "alias":  "seeded-profile",
+                                                                             "host":  "127.0.0.1",
+                                                                             "port":  22,
+                                                                             "user":  "demo",
+                                                                             "authMode":  "external",
+                                                                             "keyId":  null,
+                                                                             "identityFile":  "C:\\Users\\demo\\.ssh\\id_ed25519",
+                                                                             "hostKeyFingerprint":  null,
+                                                                             "hostKeyPolicy":  "dev-auto",
+                                                                             "keyState":  "ready",
+                                                                             "lastConnectedAt":  null,
+                                                                             "createdAt":  1700000000000,
+                                                                             "updatedAt":  1700000000000,
+                                                                             "keyStatus":  "external",
+                                                                             "keyFingerprint":  null,
+                                                                             "keyAlgorithm":  null
+                                                                         }
+                                                                     ],
+                                                        "hostKeyChanges":  [
+
+                                                                           ],
+                                                        "hostKeyPolicy":  "dev-auto"
+                                                    }
+                                      }
+                     },
+    "uninstall":  {
+                      "exitCode":  0,
+                      "result":  {
+                                     "ok":  true,
+                                     "target":  "D:\\rune-b7-install\\明窗 安装验证",
+                                     "removed":  true,
+                                     "shortcutsRemoved":  [
+                                                              "D:\\rune-b7-install\\desktop\\明窗.lnk",
+                                                              "D:\\rune-b7-install\\startmenu\\明窗.lnk"
+                                                          ],
+                                     "shortcutsAlreadyMissing":  [
+
+                                                                 ],
+                                     "backup":  null,
+                                     "backupPurged":  false
+                                 },
+                      "shortcutsGone":  true,
+                      "dataKept":  true
+                  },
+    "rollback":  {
+                     "install":  {
+                                     "ok":  true,
+                                     "target":  "D:\\rune-b7-install\\明窗 回滚验证",
+                                     "version":  "0.4.0",
+                                     "backup":  "D:\\rune-b7-install\\明窗 回滚验证.rune-backup-20261221-155208",
+                                     "shortcuts":  [
+
+                                                   ],
+                                     "files":  1041,
+                                     "manifest":  "D:\\rune-b7-install\\明窗 回滚验证\\install-manifest.json"
+                                 },
+                     "rollback":  {
+                                      "ok":  true,
+                                      "target":  "D:\\rune-b7-install\\明窗 回滚验证",
+                                      "restoredFrom":  "D:\\rune-b7-install\\明窗 回滚验证.rune-backup-20261221-155208",
+                                      "restored":  true,
+                                      "shortcutsRemoved":  [
+
+                                                           ]
+                                  },
+                     "restored":  true,
+                     "markerBackup":  "D:\\rune-b7-install\\明窗 回滚验证.rune-backup-20261221-155208"
+                 },
+    "pass":  true,
+    "finishedAt":  "2026-12-21T15:52:16.2497941+08:00"
+}
+e2e_exit=0

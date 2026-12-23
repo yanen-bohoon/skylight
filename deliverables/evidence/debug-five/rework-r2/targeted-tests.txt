@@ -1,0 +1,66 @@
+R2 定向离线测试（五工具 + R1 + R2 + grant；工作区 debug-d0，分支 yanen-bohoon/debug-product）
+command: node --test --test-isolation=none test/debug-five-tools.test.mjs test/debug-five-rework-r1.test.mjs test/debug-five-rework-r2.test.mjs test/debug-grants.test.mjs
+
+✔ S1: open requires connect/control grant before spawn; no grant/read-only/wrong probe/device/ambiguous reject (319.661901ms)
+✔ S2 race-probe: external breakpoint wins stop before halt -> no resume, ownership preserved (161.3444ms)
+✔ S2 external stop between precheck and halt is not adopted as our halt (201.104601ms)
+✔ S2 reset during capture: cleanup recheck sees new stop -> no resume, restore_failed top-level (170.0112ms)
+✔ S2 fault during capture: cleanup recheck sees new stop -> no resume, restore_failed top-level (169.2024ms)
+✔ S2 live read compares stop identity: re-stop during read rejected as stale_stop (166.5857ms)
+✔ S2 pre-existing manual halt is not adopted or resumed by capture (152.393101ms)
+✔ S3 reset rotates runId; old plan/control stale; old snapshot stays readable marked stale (186.7667ms)
+✔ S4 maxBytes/maxItems pre-pause rejection and actual adapter budget enforcement (351.430801ms)
+✔ S4 read timeout: not complete, no blind resume, top-level restore_failed + unknown (266.1289ms)
+✔ S4 disconnect on read: not complete, no blind resume, top-level restore_failed + unknown (135.219501ms)
+✔ S4 cancel during capture: not complete, restore_failed top-level, no blind resume (1318.193202ms)
+✔ S3 confirmed firmware change on state refresh also rotates runId (3.6538ms)
+✔ S7 grants: explicit impact validation, no TypeError, expiry boundary (2.2347ms)
+✔ S7 CLI default issue→active service evaluate works; revoke applies before next intervention without restart (445.059501ms)
+✔ S8/Standards1: concurrent close shares one verified cleanup; bp/wp removed and verified before shutdown (144.4752ms)
+✔ S8 close during in-flight capture cancels/awaits before cleanup and never reports capture complete (138.154ms)
+✔ S8 dispose reuses business cleanup: removes/verifies bp/wp before shutdown (144.467401ms)
+✔ S8 remove failure: close/dispose report failure with repair reference, never success; still-listed likewise (416.6938ms)
+✔ S8 repeated close after successful clean close is idempotent with same verified cleanup (133.335901ms)
+✔ S5: trace exclusive-after cursor reads 1,2,3 with limit=1; empty read keeps position; repeat page same; two readers independent (282.4349ms)
+✔ S6: trace/experiment start retries return original operation; conflict on params; source/plan not re-executed (139.966401ms)
+✔ S6: idempotency cache isolated by trusted principal (two project tokens same requestId) (134.0307ms)
+✔ S6: restart reconciliation marks in-flight ledger unknown and refuses auto-replay before hardware (1343.075802ms)
+✔ S9: final-event gap with onGap fail -> failed/gap_failed/audit failed (never completed+gap_failed+success); passed=valid-abnormal (133.1388ms)
+✔ S9: monotonic clock preferred; wall rollback marked invalid (never clamped to 0); clock label matches (137.6676ms)
+✔ S9: late events after terminal update counts without rewriting samples; timeout/cancel retain samples (1515.983603ms)
+✔ S9: unsubscribe failure keeps cleaning/cleanup error and audit failure (trace and experiment) (265.7515ms)
+✔ S10: maxTracesPerSession=2 rejects third active trace; different streams; stop frees slot (137.853801ms)
+✔ S10: retained history TTL expiry -> expired; thousands start/stop and plan expire capped by bytes/counts; dispose clears (3608.734405ms)
+✔ S11: feedback returns structured op/snapshot/evidence + real observedAt; stale/expired separate from view.stale (171.394201ms)
+✔ S11: UI renders operation id separately, full observedAt, expired/stale tags, expandable full result and evidence ref (5.0837ms)
+✔ S12: nested schemas discoverable/validated before resources; 12KB guard; capabilities list shapes (135.0904ms)
+✔ S13: offline resource evidence includes offline close+owned bp/wp cleanup; real hardware 60s remains unverified (11.8606ms)
+✔ A1: tools/list has five independent debug tools; no sixth universal debug (0.5114ms)
+✔ A1: disabled real debug does not start a process or secretly enable (2.5286ms)
+✔ phase 1: open → state → capture → inspect(snapshot) → close, no hardware on history read (403.582601ms)
+✔ capture restore failure: top-level restore_failed with snapshotId; close does not claim idle (655.809801ms)
+✔ A8: unauthorized reset, experiment capture, wrong core, stale stop, expired plan fail before hardware (141.5867ms)
+✔ A6 math: six events form five intervals; only the third is abnormal; gaps/no samples (0.6441ms)
+✔ trace: real serial_event ring, cursors, overwrite accounting, stop idempotent (132.499601ms)
+✔ capture preconditions: idempotent open, live read needs halt, unknown state refuses auto-halt, manual pause survives close (153.14ms)
+✔ capture refuses auto-halt when the original state is unknown (141.8335ms)
+✔ A1: real /mcp path lists and calls the five debug tools with an MCP project token (328.082701ms)
+✔ control: reset/step, owned hardware breakpoint hit with stopId, watchpoint set/remove, close cleanup (241.035201ms)
+✔ grent: action-scoped grants reject expired/wrong-action/missing before hardware (149.3257ms)
+✔ inspect: ELF variables/tasks decode from captured memory, missing variables stay not_captured (152.670701ms)
+✔ A2: no target, device mismatch, same-device contention, stale generation never misoperate (5324.378514ms)
+✔ A3/A4: expired snapshot, unsafe registers/memory, read failure restores, capture idempotency and busy during in-flight (1914.805205ms)
+✔ A5 trace: capacity 4 with 6 events retains 4 and reports 2 overwritten; two readers; stop/read; source lost (139.9428ms)
+✔ A6 experiment: 6 events -> 5 intervals mean 1300, only third 2500 abnormal; context and result (243.858501ms)
+✔ A6 experiment: gap invalid, zero samples timeout retains events, cancel stops next round (1694.212904ms)
+✔ grant: binding covers project/device/action/impact/scope/expiry (1.4982ms)
+✔ grant CLI: issue/list/revoke in an isolated home; loadGrants reads the file (398.022101ms)
+ℹ tests 54
+ℹ suites 0
+ℹ pass 54
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 26096.617055
+exit_code: 0

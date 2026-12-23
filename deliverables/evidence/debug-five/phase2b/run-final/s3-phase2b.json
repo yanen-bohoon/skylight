@@ -1,0 +1,1653 @@
+{
+  "version": 1,
+  "phase": "2B",
+  "date": "2026-12-18T17:28:27.310Z",
+  "project": "debug-five-phase2b",
+  "device": "esp32s3:CC:68:C7:8D:B4:0C",
+  "checks": [
+    {
+      "name": "COM19/MI_00/PnP present",
+      "ok": true
+    },
+    {
+      "name": "MI_02 present",
+      "ok": true
+    },
+    {
+      "name": "no other openocd/electron/skylight process",
+      "ok": true
+    },
+    {
+      "name": "real tool hash",
+      "ok": true,
+      "detail": {
+        "bytes": 4131328,
+        "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878"
+      }
+    },
+    {
+      "name": "serial COM19 pre/open + RX ready",
+      "ok": true,
+      "detail": {
+        "opened": true,
+        "rxReady": 3
+      }
+    },
+    {
+      "name": "grant config file written",
+      "ok": true
+    },
+    {
+      "name": "MCP project token registered",
+      "ok": true
+    },
+    {
+      "name": "debug session open",
+      "ok": true
+    },
+    {
+      "name": "serial COM19 opened through Host session",
+      "ok": true
+    },
+    {
+      "name": "serial session id returned",
+      "ok": true
+    },
+    {
+      "name": "trace source capability table present",
+      "ok": true
+    },
+    {
+      "name": "SWO explicitly unsupported on S3",
+      "ok": true
+    },
+    {
+      "name": "RTT is unsupported/unknown, not faked",
+      "ok": true
+    },
+    {
+      "name": "RTT/SWO start explicitly rejected",
+      "ok": true
+    },
+    {
+      "name": "serial_event trace start",
+      "ok": true
+    },
+    {
+      "name": "real trace reads events",
+      "ok": true
+    },
+    {
+      "name": "two independent readers use cursors",
+      "ok": true
+    },
+    {
+      "name": "stop idempotent and post-stop read retains records",
+      "ok": true
+    },
+    {
+      "name": "real event record has host timestamps and per-source sequence",
+      "ok": true
+    },
+    {
+      "name": "experiment plan ok",
+      "ok": true
+    },
+    {
+      "name": "experiment start/armed",
+      "ok": true
+    },
+    {
+      "name": "experiment reaches terminal state",
+      "ok": true
+    },
+    {
+      "name": "experiment result has samples and host-observed clock",
+      "ok": true
+    },
+    {
+      "name": "experiment samples came from real repeated events",
+      "ok": true
+    },
+    {
+      "name": "experiment reports interval stats",
+      "ok": true
+    },
+    {
+      "name": "serial session closed",
+      "ok": true
+    },
+    {
+      "name": "serial COM19 post/open + RX ready",
+      "ok": true,
+      "detail": {
+        "opened": true,
+        "rxReady": 1
+      }
+    },
+    {
+      "name": "no own OpenOCD/electron process after close",
+      "ok": true,
+      "detail": []
+    },
+    {
+      "name": "Tcl port refused after close",
+      "ok": true,
+      "detail": {
+        "tcpPort": 54902,
+        "tcpAfter": "ECONNREFUSED"
+      }
+    },
+    {
+      "name": "host stopped and no process residue",
+      "ok": true,
+      "detail": []
+    }
+  ],
+  "steps": [
+    {
+      "name": "debug-open",
+      "at": "2026-12-18T17:28:37.273Z",
+      "ok": true,
+      "value": {
+        "operationId": "op-2b-open",
+        "status": "succeeded",
+        "session": {
+          "sessionId": "dbg-1",
+          "generation": 1,
+          "runId": "run-1",
+          "source": "real",
+          "simulated": false,
+          "state": "open",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+          "endpointGeneration": 1,
+          "openedAt": 1797614917268,
+          "observedAt": 1797614917268,
+          "stop": {
+            "stopId": "stop-1",
+            "reason": "connect_halt",
+            "owner": "host-connect",
+            "at": 1797614917268,
+            "cores": {
+              "0": {
+                "before": "unknown",
+                "after": "halted",
+                "haltedByUs": false,
+                "at": 1797614917268
+              }
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "state": "halted",
+              "source": "openocd",
+              "observedAt": 1797614917268
+            },
+            {
+              "core": 1,
+              "state": "unknown",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "reason": "examined-not-operated"
+            }
+          ],
+          "onClose": "leave",
+          "owner": {
+            "actor": "agent",
+            "kind": "mcp"
+          }
+        },
+        "target": {
+          "mac": "CC:68:C7:8D:B4:0C",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+          "targets": [
+            "esp32s3.cpu0",
+            "esp32s3.cpu1"
+          ],
+          "toolVersion": "v0.12.0-esp32-20240318",
+          "cpu0Reachable": true,
+          "cpu0Examined": true,
+          "cpu1Examination": "succeeded",
+          "dualCoreClaim": false
+        },
+        "pauseImpact": {
+          "haltedDuringConnect": true,
+          "resetCause": {
+            "code": 3,
+            "text": "Software core reset"
+          },
+          "automaticResume": false,
+          "note": "target was halted during connect; original state unknown, so the service will not auto-resume"
+        },
+        "elf": {
+          "ref": "receiver",
+          "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+          "size": 219484,
+          "machine": "xtensa",
+          "buildId": null,
+          "symbolCount": 2299,
+          "match": {
+            "verified": false,
+            "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+          }
+        },
+        "authorization": {
+          "scheme": "project token + action grantRef",
+          "grants": 1
+        },
+        "capabilities": {
+          "source": "measured",
+          "capturedAt": 1797614917270,
+          "dimensions": {
+            "hardware": {
+              "status": "declared",
+              "detail": "ESP32-S3 CPU0 via OpenOCD; no dual-core claim"
+            },
+            "driver": {
+              "status": "implemented",
+              "detail": "OpenOCD adapter; capture/live-read/state/reset/step/breakpoint/watchpoint implemented; software breakpoints rejected"
+            },
+            "device": {
+              "status": "observed",
+              "detail": "this session"
+            },
+            "callable": {
+              "status": "available",
+              "reason": null
+            }
+          },
+          "cores": [
+            {
+              "core": 0,
+              "status": "available",
+              "reason": null,
+              "actions": {
+                "capture": "requires_approval",
+                "read": "requires_approval",
+                "registers": "requires_halt",
+                "memory": "requires_halt",
+                "halt": "requires_approval",
+                "resume": "requires_approval",
+                "reset": "requires_approval",
+                "step": "requires_approval",
+                "breakpoint": "requires_approval",
+                "watchpoint": "requires_approval"
+              },
+              "readRanges": [
+                {
+                  "start": "0x3fc88000",
+                  "end": "0x3fcf0000",
+                  "label": "dram"
+                },
+                {
+                  "start": "0x40370000",
+                  "end": "0x403e0000",
+                  "label": "iram"
+                }
+              ],
+              "breakpointSlots": {
+                "used": 0,
+                "total": "unknown",
+                "observedAccepted": 6,
+                "note": "hardware IVA breakpoints only; software breakpoints are rejected"
+              },
+              "watchpointSlots": {
+                "used": 0,
+                "total": "unknown",
+                "observedAccepted": 2,
+                "note": "observed 2 hardware watchpoints accepted on S3; a third failed"
+              },
+              "faultRegisters": [
+                "epc1",
+                "exccause",
+                "excvaddr"
+              ],
+              "resetTypes": [
+                "halt",
+                "run",
+                "init"
+              ],
+              "sampling": "push events only; no polling/halt-resume sampling"
+            },
+            {
+              "core": 1,
+              "status": "unknown",
+              "reason": "examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core",
+              "actions": {}
+            }
+          ],
+          "traceSources": [
+            {
+              "source": "serial_event",
+              "status": "available",
+              "detail": "existing serial session RX events; host monotonic clock; no device time"
+            },
+            {
+              "source": "rtt",
+              "status": "unknown",
+              "reason": "OpenOCD build/firmware RTT channel not verified; no fake Host-log trace"
+            },
+            {
+              "source": "swo",
+              "status": "unsupported",
+              "reason": "ESP32-S3 Xtensa does not expose SWO in this setup"
+            }
+          ],
+          "symbols": {
+            "elf": {
+              "ref": "receiver",
+              "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+              "match": {
+                "verified": false,
+                "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+              }
+            },
+            "variables": "elf-symbol-unverified",
+            "tasks": "pxCurrentTCB-pointer-only",
+            "stack": "raw-words"
+          },
+          "experiment": {
+            "plan": "available",
+            "runtime": "unsupported",
+            "reason": "experiment runtime is not implemented in this unit"
+          },
+          "authorization": {
+            "scheme": "project token + action-scoped grantRef",
+            "grants": 1,
+            "requiredFor": [
+              "capture",
+              "halt",
+              "resume",
+              "reset",
+              "step",
+              "breakpoint",
+              "watchpoint",
+              "inspect-live",
+              "trace",
+              "experiment"
+            ]
+          }
+        },
+        "device": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+          "projectKey": "debug-five-phase2b",
+          "binding": "confirmed",
+          "control": {
+            "allowed": true,
+            "code": null,
+            "reason": null
+          },
+          "endpoints": [
+            {
+              "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+              "kind": "probe",
+              "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+              "generation": 1,
+              "binding": "confirmed",
+              "present": true
+            }
+          ],
+          "axes": {
+            "interface": {
+              "value": "online",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "ttlMs": 30000,
+              "validUntil": 1797614947268,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "probe": {
+              "value": "available",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "ttlMs": 10000,
+              "validUntil": 1797614927268,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "target": {
+              "value": "reachable",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "ttlMs": 5000,
+              "validUntil": 1797614922268,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "cpu": {
+              "value": "halted",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "ttlMs": 5000,
+              "validUntil": 1797614922268,
+              "unavailableReason": null,
+              "lastObservation": null
+            },
+            "firmware": {
+              "value": "unknown",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "ttlMs": 60000,
+              "validUntil": 1797614977268,
+              "unavailableReason": "image-unverified",
+              "lastObservation": null
+            },
+            "occupancy": {
+              "value": "busy",
+              "source": "openocd",
+              "observedAt": 1797614917268,
+              "ttlMs": 5000,
+              "validUntil": 1797614922268,
+              "unavailableReason": null,
+              "lastObservation": null
+            }
+          },
+          "capturedAt": 1797614917270
+        },
+        "runtime": {
+          "pid": 19968,
+          "tclPort": 54902,
+          "source": "openocd"
+        },
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "resume-after-connect-halt",
+      "at": "2026-12-18T17:28:37.297Z",
+      "ok": true,
+      "value": {
+        "action": "resume",
+        "operationId": "op-44712-1",
+        "core": 0,
+        "changed": false,
+        "alreadyRunning": true,
+        "after": "running",
+        "stopId": "stop-1",
+        "source": "real",
+        "simulated": false
+      }
+    },
+    {
+      "name": "serial-open",
+      "at": "2026-12-18T17:28:37.370Z",
+      "ok": true,
+      "value": {
+        "session": {
+          "id": "serial-log-1",
+          "sessionType": "serial",
+          "name": "phase2b-rx",
+          "project": "debug-five-phase2b",
+          "agent": null,
+          "openedBy": "agent",
+          "openedAt": 1797614917314,
+          "state": "open",
+          "presence": "online",
+          "active": false,
+          "unread": false,
+          "path": "COM19",
+          "baudRate": 115200,
+          "kind": "native",
+          "dataBits": 8,
+          "parity": "none",
+          "stopBits": 1,
+          "flow": "none",
+          "rts": false,
+          "dtr": false
+        },
+        "warnings": []
+      }
+    },
+    {
+      "name": "capabilities",
+      "at": "2026-12-18T17:28:37.377Z",
+      "ok": true,
+      "value": {
+        "source": "measured",
+        "capturedAt": 1797614917374,
+        "dimensions": {
+          "hardware": {
+            "status": "declared",
+            "detail": "ESP32-S3 CPU0 via OpenOCD; no dual-core claim"
+          },
+          "driver": {
+            "status": "implemented",
+            "detail": "OpenOCD adapter; capture/live-read/state/reset/step/breakpoint/watchpoint implemented; software breakpoints rejected"
+          },
+          "device": {
+            "status": "observed",
+            "detail": "this session"
+          },
+          "callable": {
+            "status": "available",
+            "reason": null
+          }
+        },
+        "cores": [
+          {
+            "core": 0,
+            "status": "available",
+            "reason": null,
+            "actions": {
+              "capture": "requires_approval",
+              "read": "requires_halt",
+              "registers": "requires_halt",
+              "memory": "requires_halt",
+              "halt": "requires_approval",
+              "resume": "requires_approval",
+              "reset": "requires_approval",
+              "step": "requires_approval",
+              "breakpoint": "requires_approval",
+              "watchpoint": "requires_approval"
+            },
+            "readRanges": [
+              {
+                "start": "0x3fc88000",
+                "end": "0x3fcf0000",
+                "label": "dram"
+              },
+              {
+                "start": "0x40370000",
+                "end": "0x403e0000",
+                "label": "iram"
+              }
+            ],
+            "breakpointSlots": {
+              "used": 0,
+              "total": "unknown",
+              "observedAccepted": 6,
+              "note": "hardware IVA breakpoints only; software breakpoints are rejected"
+            },
+            "watchpointSlots": {
+              "used": 0,
+              "total": "unknown",
+              "observedAccepted": 2,
+              "note": "observed 2 hardware watchpoints accepted on S3; a third failed"
+            },
+            "faultRegisters": [
+              "epc1",
+              "exccause",
+              "excvaddr"
+            ],
+            "resetTypes": [
+              "halt",
+              "run",
+              "init"
+            ],
+            "sampling": "push events only; no polling/halt-resume sampling"
+          },
+          {
+            "core": 1,
+            "status": "unknown",
+            "reason": "examined by OpenOCD, but this unit does not operate CPU1 or claim dual-core",
+            "actions": {}
+          }
+        ],
+        "traceSources": [
+          {
+            "source": "serial_event",
+            "status": "available",
+            "detail": "existing serial session RX events; host monotonic clock; no device time"
+          },
+          {
+            "source": "rtt",
+            "status": "unknown",
+            "reason": "OpenOCD build/firmware RTT channel not verified; no fake Host-log trace"
+          },
+          {
+            "source": "swo",
+            "status": "unsupported",
+            "reason": "ESP32-S3 Xtensa does not expose SWO in this setup"
+          }
+        ],
+        "symbols": {
+          "elf": {
+            "ref": "receiver",
+            "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+            "match": {
+              "verified": false,
+              "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+            }
+          },
+          "variables": "elf-symbol-unverified",
+          "tasks": "pxCurrentTCB-pointer-only",
+          "stack": "raw-words"
+        },
+        "experiment": {
+          "plan": "available",
+          "runtime": "unsupported",
+          "reason": "experiment runtime is not implemented in this unit"
+        },
+        "authorization": {
+          "scheme": "project token + action-scoped grantRef",
+          "grants": 1,
+          "requiredFor": [
+            "capture",
+            "halt",
+            "resume",
+            "reset",
+            "step",
+            "breakpoint",
+            "watchpoint",
+            "inspect-live",
+            "trace",
+            "experiment"
+          ]
+        }
+      }
+    },
+    {
+      "name": "rtt-start",
+      "at": "2026-12-18T17:28:37.386Z",
+      "ok": false,
+      "error": {
+        "code": "unsupported",
+        "message": "trace 来源 rtt 不可用",
+        "stage": "preflight",
+        "executed": false,
+        "retryable": false,
+        "details": {
+          "reason": "trace-source-unavailable",
+          "source": "rtt",
+          "supported": [
+            "serial_event"
+          ],
+          "capabilities": [
+            {
+              "source": "serial_event",
+              "status": "available",
+              "detail": "existing serial session RX events; host monotonic clock; no device time"
+            },
+            {
+              "source": "rtt",
+              "status": "unknown",
+              "reason": "OpenOCD build/firmware RTT channel not verified; no fake Host-log trace"
+            },
+            {
+              "source": "swo",
+              "status": "unsupported",
+              "reason": "ESP32-S3 Xtensa does not expose SWO in this setup"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "swo-start",
+      "at": "2026-12-18T17:28:37.386Z",
+      "ok": false,
+      "error": {
+        "code": "unsupported",
+        "message": "trace 来源 swo 不可用",
+        "stage": "preflight",
+        "executed": false,
+        "retryable": false,
+        "details": {
+          "reason": "trace-source-unavailable",
+          "source": "swo",
+          "supported": [
+            "serial_event"
+          ],
+          "capabilities": [
+            {
+              "source": "serial_event",
+              "status": "available",
+              "detail": "existing serial session RX events; host monotonic clock; no device time"
+            },
+            {
+              "source": "rtt",
+              "status": "unknown",
+              "reason": "OpenOCD build/firmware RTT channel not verified; no fake Host-log trace"
+            },
+            {
+              "source": "swo",
+              "status": "unsupported",
+              "reason": "ESP32-S3 Xtensa does not expose SWO in this setup"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "trace-start",
+      "at": "2026-12-18T17:28:37.392Z",
+      "ok": true,
+      "value": {
+        "action": "start",
+        "traceId": "trace-1",
+        "state": "running",
+        "source": "serial_event",
+        "streamRef": "serial-log-1",
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "clock": "host-monotonic",
+        "precision": "millisecond host arrival time",
+        "actualInterval": "push-events",
+        "dataRatePerSecond": 0,
+        "maxEvents": 64,
+        "produced": 0,
+        "retained": 0,
+        "retainedRange": {
+          "from": 1,
+          "to": 0
+        },
+        "nextCursor": 1,
+        "lost": {
+          "bufferOverwrite": 0,
+          "sourceLost": "unknown",
+          "filtered": 0,
+          "pausedSampling": 0
+        },
+        "filter": {
+          "contains": "RX ready"
+        },
+        "stopReason": null,
+        "stoppedAt": null,
+        "startedAt": 1797614917389,
+        "durationMs": 60000
+      }
+    },
+    {
+      "name": "trace-status-before-stop",
+      "at": "2026-12-18T17:28:51.074Z",
+      "ok": true,
+      "value": {
+        "action": "status",
+        "traceId": "trace-1",
+        "state": "running",
+        "source": "serial_event",
+        "streamRef": "serial-log-1",
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "clock": "host-monotonic",
+        "precision": "millisecond host arrival time",
+        "actualInterval": "push-events",
+        "dataRatePerSecond": 0.219,
+        "maxEvents": 64,
+        "produced": 3,
+        "retained": 3,
+        "retainedRange": {
+          "from": 1,
+          "to": 3
+        },
+        "nextCursor": 4,
+        "lost": {
+          "bufferOverwrite": 0,
+          "sourceLost": "unknown",
+          "filtered": 0,
+          "pausedSampling": 0
+        },
+        "filter": {
+          "contains": "RX ready"
+        },
+        "stopReason": null,
+        "stoppedAt": null,
+        "startedAt": 1797614917389,
+        "durationMs": 60000
+      }
+    },
+    {
+      "name": "experiment-plan",
+      "at": "2026-12-18T17:28:51.101Z",
+      "ok": true,
+      "value": {
+        "action": "plan",
+        "planId": "plan-1",
+        "state": "planned",
+        "fingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+        "createdAt": 1797614931100,
+        "expiresAt": 1797615231100,
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "normalized": {
+          "sessionId": "dbg-1",
+          "generation": 1,
+          "runId": "run-1",
+          "trigger": {
+            "source": "serial_event",
+            "streamRef": "serial-log-1",
+            "contains": "RX ready",
+            "gapThresholdMs": 15000
+          },
+          "collect": [
+            {
+              "kind": "event_interval_ms"
+            }
+          ],
+          "compare": {
+            "metric": "event_interval_ms",
+            "op": "gt",
+            "threshold": 10000
+          },
+          "repeat": 3,
+          "requiredEvents": 4,
+          "timeoutMs": 30000,
+          "onGap": "invalidate",
+          "noRecursive": true,
+          "noArbitraryScript": true
+        },
+        "expectedInterventions": [],
+        "triggerSource": "serial_event",
+        "missingConditions": [],
+        "grant": null
+      }
+    },
+    {
+      "name": "experiment-start",
+      "at": "2026-12-18T17:28:51.105Z",
+      "ok": true,
+      "value": {
+        "action": "start",
+        "experimentId": "experiment-1",
+        "planId": "plan-1",
+        "state": "armed",
+        "fingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+        "planFingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+        "startCursor": null,
+        "cursorAvailable": false,
+        "requiredEvents": 4,
+        "timeoutMs": 30000,
+        "source": "serial_event",
+        "clock": "host-observed",
+        "precision": "millisecond host arrival time; device time not provided",
+        "evidenceRef": "experiment-1",
+        "cleaning": false
+      }
+    },
+    {
+      "name": "serial-close",
+      "at": "2026-12-18T17:29:11.146Z",
+      "ok": true,
+      "value": {
+        "sessionId": "serial-log-1",
+        "closed": true
+      }
+    }
+  ],
+  "failures": [],
+  "preflight": {
+    "pnp": [
+      {
+        "Status": "OK",
+        "Class": "USBDevice",
+        "FriendlyName": "USB JTAG/serial debug unit",
+        "InstanceId": "USB\\VID_303A&PID_1001&MI_02\\7&2A87C208&0&0002",
+        "Service": "WinUSB"
+      },
+      {
+        "Status": "OK",
+        "Class": "USB",
+        "FriendlyName": "USB Composite Device",
+        "InstanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+        "Service": "usbccgp"
+      },
+      {
+        "Status": "OK",
+        "Class": "Ports",
+        "FriendlyName": "USB �����豸 (COM19)",
+        "InstanceId": "USB\\VID_303A&PID_1001&MI_00\\7&2A87C208&0&0000",
+        "Service": "usbser"
+      }
+    ],
+    "processes": []
+  },
+  "grant": {
+    "file": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-2b-4luZ8T\\debug-grants.json",
+    "count": 1,
+    "grant": {
+      "id": "g-phase2b",
+      "projectKey": "debug-five-phase2b",
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "actions": [
+        "trace",
+        "experiment",
+        "inspect",
+        "capture",
+        "halt",
+        "resume"
+      ],
+      "impact": [
+        "all"
+      ],
+      "scope": "device",
+      "issuedAt": 1797614916439,
+      "expiresAt": 1797622116439
+    }
+  },
+  "host": {
+    "pid": 44712,
+    "url": "http://127.0.0.1:54898",
+    "home": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-2b-4luZ8T",
+    "mcpClientId": 1
+  },
+  "debug": {
+    "sessionId": "dbg-1",
+    "generation": 1,
+    "pid": 19968,
+    "tclPort": 54902,
+    "target": {
+      "mac": "CC:68:C7:8D:B4:0C",
+      "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+      "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+      "targets": [
+        "esp32s3.cpu0",
+        "esp32s3.cpu1"
+      ],
+      "toolVersion": "v0.12.0-esp32-20240318",
+      "cpu0Reachable": true,
+      "cpu0Examined": true,
+      "cpu1Examination": "succeeded",
+      "dualCoreClaim": false
+    }
+  },
+  "trace": {
+    "traceId": "trace-1",
+    "status": {
+      "action": "status",
+      "traceId": "trace-1",
+      "state": "running",
+      "source": "serial_event",
+      "streamRef": "serial-log-1",
+      "sessionId": "dbg-1",
+      "generation": 1,
+      "runId": "run-1",
+      "clock": "host-monotonic",
+      "precision": "millisecond host arrival time",
+      "actualInterval": "push-events",
+      "dataRatePerSecond": 0.219,
+      "maxEvents": 64,
+      "produced": 3,
+      "retained": 3,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "nextCursor": 4,
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0,
+        "pausedSampling": 0
+      },
+      "filter": {
+        "contains": "RX ready"
+      },
+      "stopReason": null,
+      "stoppedAt": null,
+      "startedAt": 1797614917389,
+      "durationMs": 60000
+    },
+    "readA": {
+      "action": "read",
+      "traceId": "trace-1",
+      "state": "running",
+      "events": [
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614920995,
+          "hostMonotonic": 4544.2446,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 1
+        },
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614925993,
+          "hostMonotonic": 9544.4825,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 2
+        },
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614930993,
+          "hostMonotonic": 14544.7022,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 3
+        }
+      ],
+      "nextCursor": 4,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "gaps": [],
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0
+      }
+    },
+    "readB": {
+      "action": "read",
+      "traceId": "trace-1",
+      "state": "running",
+      "events": [
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614920995,
+          "hostMonotonic": 4544.2446,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 1
+        }
+      ],
+      "nextCursor": 2,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "gaps": [],
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0
+      }
+    },
+    "readC": {
+      "action": "read",
+      "traceId": "trace-1",
+      "state": "running",
+      "events": [
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614930993,
+          "hostMonotonic": 14544.7022,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 3
+        }
+      ],
+      "nextCursor": 4,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "gaps": [],
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0
+      }
+    },
+    "stopped": {
+      "action": "stop",
+      "alreadyStopped": false,
+      "traceId": "trace-1",
+      "state": "stopped",
+      "source": "serial_event",
+      "streamRef": "serial-log-1",
+      "sessionId": "dbg-1",
+      "generation": 1,
+      "runId": "run-1",
+      "clock": "host-monotonic",
+      "precision": "millisecond host arrival time",
+      "actualInterval": "push-events",
+      "dataRatePerSecond": 0.219,
+      "maxEvents": 64,
+      "produced": 3,
+      "retained": 3,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "nextCursor": 4,
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0,
+        "pausedSampling": 0
+      },
+      "filter": {
+        "contains": "RX ready"
+      },
+      "stopReason": "caller",
+      "stoppedAt": 1797614931086,
+      "startedAt": 1797614917389,
+      "durationMs": 60000
+    },
+    "afterStop": {
+      "action": "read",
+      "traceId": "trace-1",
+      "state": "stopped",
+      "events": [
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614920995,
+          "hostMonotonic": 4544.2446,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 1
+        },
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614925993,
+          "hostMonotonic": 9544.4825,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 2
+        },
+        {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "generation": 1,
+          "runId": "run-1",
+          "hostTime": 1797614930993,
+          "hostMonotonic": 14544.7022,
+          "clock": "host-monotonic",
+          "deviceTime": null,
+          "evidenceRef": "trace-1",
+          "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+          "seq": 3
+        }
+      ],
+      "nextCursor": 4,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "gaps": [],
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0
+      }
+    },
+    "stoppedAgain": {
+      "action": "stop",
+      "alreadyStopped": true,
+      "traceId": "trace-1",
+      "state": "stopped",
+      "source": "serial_event",
+      "streamRef": "serial-log-1",
+      "sessionId": "dbg-1",
+      "generation": 1,
+      "runId": "run-1",
+      "clock": "host-monotonic",
+      "precision": "millisecond host arrival time",
+      "actualInterval": "push-events",
+      "dataRatePerSecond": 0.219,
+      "maxEvents": 64,
+      "produced": 3,
+      "retained": 3,
+      "retainedRange": {
+        "from": 1,
+        "to": 3
+      },
+      "nextCursor": 4,
+      "lost": {
+        "bufferOverwrite": 0,
+        "sourceLost": "unknown",
+        "filtered": 0,
+        "pausedSampling": 0
+      },
+      "filter": {
+        "contains": "RX ready"
+      },
+      "stopReason": "caller",
+      "stoppedAt": 1797614931086,
+      "startedAt": 1797614917389,
+      "durationMs": 60000
+    },
+    "intervalsMs": [
+      4998,
+      5000
+    ]
+  },
+  "experiment": {
+    "plan": {
+      "action": "plan",
+      "planId": "plan-1",
+      "state": "planned",
+      "fingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+      "createdAt": 1797614931100,
+      "expiresAt": 1797615231100,
+      "sessionId": "dbg-1",
+      "generation": 1,
+      "runId": "run-1",
+      "normalized": {
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "trigger": {
+          "source": "serial_event",
+          "streamRef": "serial-log-1",
+          "contains": "RX ready",
+          "gapThresholdMs": 15000
+        },
+        "collect": [
+          {
+            "kind": "event_interval_ms"
+          }
+        ],
+        "compare": {
+          "metric": "event_interval_ms",
+          "op": "gt",
+          "threshold": 10000
+        },
+        "repeat": 3,
+        "requiredEvents": 4,
+        "timeoutMs": 30000,
+        "onGap": "invalidate",
+        "noRecursive": true,
+        "noArbitraryScript": true
+      },
+      "expectedInterventions": [],
+      "triggerSource": "serial_event",
+      "missingConditions": [],
+      "grant": null
+    },
+    "start": {
+      "action": "start",
+      "experimentId": "experiment-1",
+      "planId": "plan-1",
+      "state": "armed",
+      "fingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+      "planFingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+      "startCursor": null,
+      "cursorAvailable": false,
+      "requiredEvents": 4,
+      "timeoutMs": 30000,
+      "source": "serial_event",
+      "clock": "host-observed",
+      "precision": "millisecond host arrival time; device time not provided",
+      "evidenceRef": "experiment-1",
+      "cleaning": false
+    },
+    "status": {
+      "action": "status",
+      "planId": "plan-1",
+      "experimentId": "experiment-1",
+      "state": "completed",
+      "cleaning": false,
+      "fingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+      "planFingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+      "sessionId": "dbg-1",
+      "generation": 1,
+      "runId": "run-1",
+      "progress": {
+        "triggered": 4,
+        "events": 4,
+        "validSamples": 3,
+        "invalidSamples": 0,
+        "duplicates": 0,
+        "filtered": 0,
+        "lateEvents": 0,
+        "missedTriggers": 0,
+        "remainingBudgetMs": 10029
+      },
+      "result": {
+        "experimentId": "experiment-1",
+        "planId": "plan-1",
+        "state": "completed",
+        "reason": "required-events",
+        "planFingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "source": "serial_event",
+        "clock": "host-observed",
+        "precision": "millisecond host arrival time; device time not provided",
+        "window": {
+          "startedAt": 1797614931104,
+          "endedAt": 1797614951038,
+          "timeoutMs": 30000,
+          "startCursor": null,
+          "cursorAvailable": false,
+          "cursorNote": "serial_event push source exposed no retained line cursor"
+        },
+        "counts": {
+          "triggered": 4,
+          "events": 4,
+          "valid": 3,
+          "invalid": 0,
+          "abnormal": 0,
+          "duplicates": 0,
+          "filtered": 0,
+          "lateEvents": 0,
+          "missedTriggers": 0
+        },
+        "samples": [
+          {
+            "index": 1,
+            "fromSeq": 1,
+            "toSeq": 2,
+            "deltaMs": 5001,
+            "valid": true
+          },
+          {
+            "index": 2,
+            "fromSeq": 2,
+            "toSeq": 3,
+            "deltaMs": 5001,
+            "valid": true
+          },
+          {
+            "index": 3,
+            "fromSeq": 3,
+            "toSeq": 4,
+            "deltaMs": 5001,
+            "valid": true
+          }
+        ],
+        "stats": {
+          "minMs": 5001,
+          "maxMs": 5001,
+          "meanMs": 5001
+        },
+        "abnormal": [],
+        "invalid": [],
+        "verdict": "pass",
+        "pass": true,
+        "events": [
+          {
+            "seq": 1,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614935994,
+            "hostMonotonic": 19537.172,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          },
+          {
+            "seq": 2,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614940995,
+            "hostMonotonic": 24538.0908,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          },
+          {
+            "seq": 3,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614945996,
+            "hostMonotonic": 29539.8855,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          },
+          {
+            "seq": 4,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614950997,
+            "hostMonotonic": 34546.3515,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          }
+        ],
+        "snapshots": [],
+        "context": {
+          "runId": "run-1",
+          "generation": 1,
+          "firmware": {
+            "cpu0Examined": true,
+            "cpu1Examination": "succeeded",
+            "resetCause": {
+              "code": 3,
+              "text": "Software core reset"
+            }
+          },
+          "elf": {
+            "ref": "receiver",
+            "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+            "match": {
+              "verified": false,
+              "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+            }
+          },
+          "clock": "host-observed",
+          "crossRunNote": "cross-run comparison must account for firmware, configuration and clock differences; this result carries its own context"
+        },
+        "cleaning": false
+      }
+    },
+    "result": {
+      "action": "result",
+      "planId": "plan-1",
+      "result": {
+        "experimentId": "experiment-1",
+        "planId": "plan-1",
+        "state": "completed",
+        "reason": "required-events",
+        "planFingerprint": "0ed4726ab49febd3b6f579b7eab0b2a06438672e837d0fbf933d93d594b214b1",
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "source": "serial_event",
+        "clock": "host-observed",
+        "precision": "millisecond host arrival time; device time not provided",
+        "window": {
+          "startedAt": 1797614931104,
+          "endedAt": 1797614951038,
+          "timeoutMs": 30000,
+          "startCursor": null,
+          "cursorAvailable": false,
+          "cursorNote": "serial_event push source exposed no retained line cursor"
+        },
+        "counts": {
+          "triggered": 4,
+          "events": 4,
+          "valid": 3,
+          "invalid": 0,
+          "abnormal": 0,
+          "duplicates": 0,
+          "filtered": 0,
+          "lateEvents": 0,
+          "missedTriggers": 0
+        },
+        "samples": [
+          {
+            "index": 1,
+            "fromSeq": 1,
+            "toSeq": 2,
+            "deltaMs": 5001,
+            "valid": true
+          },
+          {
+            "index": 2,
+            "fromSeq": 2,
+            "toSeq": 3,
+            "deltaMs": 5001,
+            "valid": true
+          },
+          {
+            "index": 3,
+            "fromSeq": 3,
+            "toSeq": 4,
+            "deltaMs": 5001,
+            "valid": true
+          }
+        ],
+        "stats": {
+          "minMs": 5001,
+          "maxMs": 5001,
+          "meanMs": 5001
+        },
+        "abnormal": [],
+        "invalid": [],
+        "verdict": "pass",
+        "pass": true,
+        "events": [
+          {
+            "seq": 1,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614935994,
+            "hostMonotonic": 19537.172,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          },
+          {
+            "seq": 2,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614940995,
+            "hostMonotonic": 24538.0908,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          },
+          {
+            "seq": 3,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614945996,
+            "hostMonotonic": 29539.8855,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          },
+          {
+            "seq": 4,
+            "sourceSeq": null,
+            "source": "serial_event",
+            "generation": 1,
+            "runId": "run-1",
+            "hostTime": 1797614950997,
+            "hostMonotonic": 34546.3515,
+            "clock": "host-monotonic",
+            "deviceTime": null,
+            "text": "RX ready EWM22M 115200 frames=0 uart_errors=0",
+            "evidenceRef": "experiment-1"
+          }
+        ],
+        "snapshots": [],
+        "context": {
+          "runId": "run-1",
+          "generation": 1,
+          "firmware": {
+            "cpu0Examined": true,
+            "cpu1Examination": "succeeded",
+            "resetCause": {
+              "code": 3,
+              "text": "Software core reset"
+            }
+          },
+          "elf": {
+            "ref": "receiver",
+            "sha256": "36528f719970e49c03982f8916f7f693c03964b8e7d3ea627a90a83058eccce3",
+            "match": {
+              "verified": false,
+              "basis": "ELF ref receiver loaded; device firmware build-id/ELF was not read from the target"
+            }
+          },
+          "clock": "host-observed",
+          "crossRunNote": "cross-run comparison must account for firmware, configuration and clock differences; this result carries its own context"
+        },
+        "cleaning": false
+      }
+    }
+  },
+  "serial": {
+    "pre": {
+      "label": "pre",
+      "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-five\\phase2b\\run-final\\serial-pre.txt",
+      "exit": 0,
+      "opened": true,
+      "openFailed": 0,
+      "disconnected": 0,
+      "rxReady": 3,
+      "bytes": 388,
+      "text": "# OPEN at=2026-12-18T17:28:30.4286385Z attempt=1\r\n# CHUNK at=2026-12-18T17:28:30.4446446Z chars=30\nRX ready EWM22M 115200 frames=\n# CHUNK at=2026-12-18T17:28:31.0046959Z chars=46\nRX ready EWM22M 115200 frames=0 uart_errors=0\n# CHUNK at=2026-12-18T17:28:35.9997876Z chars=46\nRX ready EWM22M 115200 frames=0 uart_errors=0\n# END at=2026-12-18T17:28:36.4024249Z totalChars=122 disconnects=0\r\n"
+    },
+    "post": {
+      "label": "post",
+      "file": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\deliverables\\evidence\\debug-five\\phase2b\\run-final\\serial-post.txt",
+      "exit": 0,
+      "opened": true,
+      "openFailed": 0,
+      "disconnected": 0,
+      "rxReady": 1,
+      "bytes": 212,
+      "text": "# OPEN at=2026-12-18T17:29:12.1124582Z attempt=1\r\n# CHUNK at=2026-12-18T17:29:16.0185071Z chars=46\nRX ready EWM22M 115200 frames=0 uart_errors=0\n# END at=2026-12-18T17:29:18.0786319Z totalChars=46 disconnects=0\r\n"
+    }
+  },
+  "cleanup": {
+    "processes": [],
+    "tcpAfter": "ECONNREFUSED",
+    "pidAlive": false
+  },
+  "hostShutdown": {
+    "shutdown": {
+      "ok": true,
+      "value": {
+        "accepted": true,
+        "total": 0
+      }
+    },
+    "exit": 0
+  },
+  "ok": true
+}

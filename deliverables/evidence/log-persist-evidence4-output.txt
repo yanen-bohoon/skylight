@@ -1,0 +1,10 @@
+﻿logs dir = C:\Users\Administrator\AppData\Local\Temp\dsh-bibomb\dsh-evidence4-logs
+--- 总账一致（目标消失）---
+session.rejectedLines = 1  writer.linesLost = 1  session.droppedLines = 1  相等 = true
+--- 总账一致（队列溢出）---
+灌了 39 批后：session.rejectedLines = 78000  writer.linesLost = 78000  writer.linesRejected = 2000  相等 = true
+--- flush 超时 details ---
+error.code = logs/drain-timeout  details = {"drainTimeoutMs":1000,"pendingLines":3,"linesLost":3}  耗时 = 1009 ms  writer.linesLost = 3
+--- 小页（maxBytes=16，一行 200 B）---
+maxBytes=16 返回字节 = 238  一行字节 = 238  等于一行 = true  nextOffsetBytes = 238  是否 64 KiB = false
+第二页字节 = 238  eof = true

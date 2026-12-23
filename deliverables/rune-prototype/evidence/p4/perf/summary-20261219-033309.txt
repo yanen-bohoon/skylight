@@ -1,0 +1,5 @@
+﻿MODE startup
+EXE D:\rune-target\release\rune-skylight-prototype.exe
+WINDOW_VISIBLE_MS 136
+FIRST_SCREEN_MS 182
+PRIVATE_BYTES_AFTER_VISIBLE 180412416

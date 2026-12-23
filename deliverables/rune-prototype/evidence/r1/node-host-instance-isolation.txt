@@ -1,0 +1,18 @@
+✔ instanceFrom: 缺省为空，支持两种写法，拒绝非法字符 (1.9549ms)
+✔ instanceFrom: 只认精确形式，近似前缀不吞后面的参数 (0.5583ms)
+✔ 默认管道名/存储路径不变；实例只加后缀 (0.8224ms)
+✔ host-isolated.ps1 纯字符串单测：p4 与 p4-other 精确匹配（不启 Host 进程） (645.1093ms)
+✔ instanceIsolationRefusal: 单独 --instance 落在默认根时拒绝，显式根放行 (2.3747ms)
+✔ createMainHost: 单独 --instance 在默认存储根拒绝，且不跑迁移/拿锁/写目录 (11.9031ms)
+✔ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (5.3175ms)
+✔ 入口: 单独 --instance 退出 1，默认存储根一个文件都不写 (518.3665ms)
+✔ 触发路径: 不隔离时 launcher 偏好迁移确实写隔离外的默认位置 (15.2583ms)
+✔ 隔离实例: 启动不迁移 launcher 偏好，隔离外目录逐字节不变 (599.6667ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1627.1969

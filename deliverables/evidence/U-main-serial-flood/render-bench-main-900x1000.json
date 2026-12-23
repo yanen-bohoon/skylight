@@ -1,0 +1,42 @@
+{
+  "mode": "flood",
+  "renderAll": false,
+  "seconds": 5.002,
+  "linesPerSecond": 900,
+  "charsPerLine": 1000,
+  "frames": 76,
+  "linesPerFrame": 30,
+  "linesSent": 4500,
+  "charsSent": 4500000,
+  "renderedRows": 2000,
+  "renderMs": {
+    "count": 41,
+    "perSecond": 8.196,
+    "avg": 69.232,
+    "p95": 130.037,
+    "worst": 149.016,
+    "worstBudgetPercent": 931.351
+  },
+  "modelMs": {
+    "avg": 1.444,
+    "worst": 13.396
+  },
+  "worstFrameMs": 214.727,
+  "worstFrameParts": {
+    "handlingMs": 95.146,
+    "betweenFrameRenderMs": 119.58,
+    "top5": [
+      131.741,
+      143.512,
+      144.576,
+      150.951,
+      214.727
+    ]
+  },
+  "worstFrameBudgetPercent": 1342.041,
+  "mainThreadDutyPercent": 58.94,
+  "retained": {
+    "linesInModel": 2000,
+    "charsInModel": 2008000
+  }
+}

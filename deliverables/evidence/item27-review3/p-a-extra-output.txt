@@ -1,0 +1,31 @@
+
+=== E1 · 保存无关设置 / 设 3 / 再清空 三步循环 ===
+  ① 只改 maxLines 后 storage = {"dsh.serial-log.settings.v1":"{\"defaultBaudRate\":115200,\"maxLines\":120000,\"maxBytes\":33554432,\"autoReconnect\":true,\"defaultRawMode\":false,\"showTimestamps\":false,\"showLevel\":false,\"sendMode\":\"composer\"}"}
+  [PASS] 保存成功
+  [PASS] 落盘对象里没有 logRetentionDays（默认 3 没被写成用户设置） · {"defaultBaudRate":115200,"maxLines":120000,"maxBytes":33554432,"autoReconnect":true,"defaultRawMode":false,"showTimestamps":false,"showLevel":false,"sendMode":"composer"}
+  [PASS] source 仍是 unset · unset
+  [PASS] 这次 prune 仍然不带 days · {"dryRun":false,"scopeLevel":"project","dshSessionId":"ds-r3e"}
+  ② 设 3 后 storage = {"dsh.serial-log.settings.v1":"{\"defaultBaudRate\":115200,\"maxLines\":120000,\"maxBytes\":33554432,\"autoReconnect\":true,\"defaultRawMode\":false,\"showTimestamps\":false,\"showLevel\":false,\"sendMode\":\"composer\",\"logRetentionDays\":3}"}
+  [PASS] 落盘 logRetentionDays=3 · {"defaultBaudRate":115200,"maxLines":120000,"maxBytes":33554432,"autoReconnect":true,"defaultRawMode":false,"showTimestamps":false,"showLevel":false,"sendMode":"composer","logRetentionDays":3}
+  [PASS] source=user
+  [PASS] 再次打开面板 → days:3 · {"dryRun":false,"days":3,"scopeLevel":"project","dshSessionId":"ds-r3e"}
+  ③ 清空后 storage = {"dsh.serial-log.settings.v1":"{\"defaultBaudRate\":115200,\"maxLines\":120000,\"maxBytes\":33554432,\"autoReconnect\":true,\"defaultRawMode\":false,\"showTimestamps\":false,\"showLevel\":false,\"sendMode\":\"composer\"}","dsh.serial-log.deleted-log-ledger.v1":"{\"five-days\":{\"reason\":\"retention\",\"bytes\":47,\"sessionId\":\"five-days\",\"at\":1797051742438}}"}
+  [PASS] 清空后落盘对象里键被删掉 · {"defaultBaudRate":115200,"maxLines":120000,"maxBytes":33554432,"autoReconnect":true,"defaultRawMode":false,"showTimestamps":false,"showLevel":false,"sendMode":"composer"}
+  [PASS] source 回到 unset
+  [PASS] 草稿回到 null（空框）
+  [PASS] 清空后再 prune 不带 days · {"dryRun":false,"scopeLevel":"project","dshSessionId":"ds-r3e"}
+
+=== E2 · 用户设 0（README：0 或负数 = 不按天删） ===
+  prune 提示 = ["已清理日志：没有需要删除的目录，释放 0 B。按 0 天保留。"]
+  生效值提示 = []
+  [PASS] prune 提示原样写「按 0 天保留」 · 已清理日志：没有需要删除的目录，释放 0 B。按 0 天保留。
+  [PASS] 5 天前目录保留（确实没按天删）
+  [PASS] 0 天口径可读（但未说明「0 = 不按天删」） · 已清理日志：没有需要删除的目录，释放 0 B。按 0 天保留。
+
+=== E2 · 用户设 -1（README：0 或负数 = 不按天删） ===
+  prune 提示 = ["已清理日志：没有需要删除的目录，释放 0 B。按 -1 天保留。"]
+  生效值提示 = []
+  [PASS] prune 提示原样写「按 -1 天保留」 · 已清理日志：没有需要删除的目录，释放 0 B。按 -1 天保留。
+  [PASS] 5 天前目录保留（确实没按天删）
+
+SUMMARY pass=16 fail=0

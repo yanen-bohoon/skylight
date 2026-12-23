@@ -1,6 +1,9 @@
 # Dependencies and build output
 node_modules/
 dist/
+# Rust 原型/前端：构建产物默认落 D:\rune-target；若漏传 --target-dir 会生成在 crate 下，
+# 不允许把这些中间产物误提交（合入准备，item 134）。
+target/
 *.tsbuildinfo
 
 # Local logs and recordings
@@ -25,9 +28,7 @@ id_ed25519
 /PRD.md
 /issues/
 
-# 过程文档、验收报告、证据与截图不入库（归档在仓库外）
-# 代码不放 deliverables；Rune 源码合入前先迁到正式源码目录，不要落在 deliverables/ 下
-deliverables/
+# deliverables/ 当前保留 Rune 源码、脚本与证据并纳入版本库；新增临时过程产物按需归档在仓库外
 
 # OS and editor noise
 .DS_Store

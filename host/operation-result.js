@@ -106,7 +106,13 @@ export function errorDetails(error) {
   if (error === null || typeof error !== 'object') return undefined;
   const own = error.details !== null && typeof error.details === 'object' ? error.details : null;
   const cause = own?.cause ?? (error.cause instanceof Error ? error.cause.name : error.cause);
-  return typeof cause === 'string' && cause !== '' ? { cause } : undefined;
+  if (typeof cause !== 'string' || cause === '') return undefined;
+  // `fields` 是驱动拒绝某一项参数时的结构化清单（serial.configure），与 cause 一起透出；
+  // 其余 details 键仍不进信封，避免把任意负载当契约字段漏出去。
+  const fields = Array.isArray(own?.fields)
+    ? own.fields.filter((field) => typeof field === 'string' && field !== '')
+    : [];
+  return fields.length === 0 ? { cause } : { cause, fields };
 }
 
 /** The message to show for a service error: curated copy first, raw text second. */

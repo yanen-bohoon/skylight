@@ -1,0 +1,6 @@
+Real-window --window-script clipboard results (4s per script):
+  crossline: bytes=158 lines=3
+  selectall: bytes=78999 lines=1000
+  freeze-scroll: bytes=158 lines=3
+  toolbar: bytes=78999 lines=1000
+  overflow-all: bytes=157999 lines=2000

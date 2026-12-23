@@ -1,0 +1,6 @@
+follow tail: wheel up to scroll away from bottom -> auto_scroll turns off; later appends stay off-screen
+auto_scroll_label_color=#cfd3d6ff (expected disabled text #cfd3d6ff)
+hints=['… 上方还有 939 行', '… 下方还有 47 行 · 跳到底部']
+counts=['1,007'] (total grows past 1000)
+last_visible=B00000998 
+ASSERT PASS

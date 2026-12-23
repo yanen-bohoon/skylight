@@ -1,0 +1,5 @@
+release 构建（D:\rune-target，rust-lld，Rune tooling feature）
+- 首次全量（含 tooling feature 触发的 Rune 重编译）：exit 0，395.5 s，exe 49,742,848 B。
+- 最终源码增量重建：exit 0，20.8 s，exe 49,735,680 B。
+- release target 约 1.0 GB。
+- tooling 仅用于 --frames/--trace/--snap 等采样；正式发布可关闭该 feature。

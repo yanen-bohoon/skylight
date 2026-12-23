@@ -354,3 +354,34 @@ test('重复或回退的 streamSeq 不重复计账，也不清掉已有缺口', 
   const session = sessionById(booted.logModel.getSnapshot(), 's1');
   assert.equal(session.streamGapLines, 1000, '回退 seq 既不缺口也不清账');
 });
+
+test('状态帧被丢: 合帧让 streamSeq 跳号时仍用 streamDroppedControlFrames 识别 stale', async () => {
+  const router = makeRouter({ 'sessions.list': { ok: true, value: { sessions: sessionList(['s1']) } } });
+  const booted = await prepare(boot({ router }));
+  emit(booted, {
+    ...snapshotFrame(),
+    streamDroppedControlFrames: 0,
+  });
+  // 5 个 data 帧合并成一帧（seq 2..6 只送 seq 6）+ 500 行显示裁剪，
+  // 同时裁掉 1 个 state（不占序号）。旧判据 lostFrames = 6-1-1 = 4，
+  // droppedFrames 增量 2 会被淹没；新字段直接看出 control 丢了 1。
+  emit(booted, {
+    type: 'data',
+    lines: [line('a'), line('b'), line('c')],
+    streamSeq: 6,
+    streamLines: 503,
+    streamDroppedFrames: 2,
+    streamDroppedControlFrames: 1,
+    streamDroppedLines: 500,
+  });
+  const session = sessionById(booted.logModel.getSnapshot(), 's1');
+  assert.equal(session.streamGapLines, 500, '合帧后缺口仍按 streamLines 精确算出');
+  assert.equal(session.streamStateStale, true, '合帧跳号不能掩盖被裁掉的 state');
+  const pane = paneOf(renderPanel(booted).tree);
+  assert.equal(byClass(pane, 'dsl-presence-stream-stale').length, 1);
+
+  emit(booted, { type: 'state', state: 'connected' });
+  const cleared = sessionById(booted.logModel.getSnapshot(), 's1');
+  assert.equal(cleared.streamStateStale, false);
+  assert.equal(byClass(paneOf(renderPanel(booted).tree), 'dsl-presence-stream-stale').length, 0);
+});

@@ -1,0 +1,19 @@
+tools=17 bytes=12214 limit=12288 margin=74 baseline=11791 delta=+423
+longest=debug_experiment:648 chars
+serial_status	desc=120	schema=141	total=263
+serial_list	desc=104	schema=139	total=245
+serial_open	desc=240	schema=459	total=701
+serial_write	desc=156	schema=220	total=378
+serial_read	desc=226	schema=394	total=622
+serial_close	desc=120	schema=184	total=306
+ssh_open	desc=156	schema=291	total=449
+ssh_exec	desc=183	schema=253	total=438
+ssh_close	desc=100	schema=181	total=283
+serial_flash	desc=443	schema=571	total=1016
+serial_wait	desc=522	schema=423	total=947
+serial_raw_read	desc=350	schema=392	total=744
+debug_session	desc=432	schema=557	total=991
+debug_inspect	desc=482	schema=382	total=866
+debug_control	desc=593	schema=962	total=1557
+debug_trace	desc=533	schema=611	total=1146
+debug_experiment	desc=648	schema=594	total=1244

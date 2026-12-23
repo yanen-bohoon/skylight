@@ -1,0 +1,9 @@
+# npm test 口径（--test-isolation=none "test/*.test.mjs"）
+date=2026-12-18T10:48:24Z
+ℹ tests 1901
+ℹ pass 1884
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 10
+known-red: ensure-electron x4, host-composition x2, intermittent-tools x1
+flakes not red this run: shell-mount, host-migration

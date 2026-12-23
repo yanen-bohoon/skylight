@@ -1,0 +1,9 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+STARTUP_METRICS event=layout_restored ms=14.113 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720
+FIRST_SCREEN_MS=540
+STARTUP_METRICS event=first_frame_presented ms=1491.820
+STARTUP_METRICS event=host_error ms=2671.189 phase=failed error="Host 进程提前退出（exit code: 1）：[host] 启动失败：listen EBUSY: resource busy or locked \\\\.\\pipe\\skylight.91e20c3dcb0e"
+STARTUP_METRICS event=diagnostics_open ms=11040.257 attempt=0 phase=failed
+STARTUP_METRICS event=retry ms=12558.604 attempt=1 phase=starting
+STARTUP_METRICS event=host_ready ms=13258.556 version=0.4.0
+STARTUP_METRICS event=sessions_confirmed ms=13259.656 count=0 selected= tabs=0

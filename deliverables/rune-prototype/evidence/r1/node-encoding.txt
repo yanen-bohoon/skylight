@@ -1,0 +1,14 @@
+✔ client.js 工作区副本无 BOM、无 NUL、不用 CRLF (8.1222ms)
+✔ 会被内联进产物的源文件无 BOM（client-src / scripts / host / shell） (34.8398ms)
+✔ .gitattributes 对产物与源码文本真实生效（text + eol=lf） (62.0554ms)
+✔ 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary (655.1848ms)
+✔ 被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 CR 入库） (1803.8509ms)
+✔ build-client.mjs 写 client.js 时显式指定 utf8 (0.8344ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2693.5095

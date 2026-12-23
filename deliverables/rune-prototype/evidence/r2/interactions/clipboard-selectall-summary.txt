@@ -1,0 +1,6 @@
+script=r2-interaction-copy-selectall.json scene=log-active
+bytes=78999 sha256=ea1f83ee6f9c3a05f3398c349f3b39c2b7242b1ade3d23d172ede2d128b0fccd
+lines=1000
+first='B00000000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+second='B00000001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+last='B00000999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'

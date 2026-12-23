@@ -1,0 +1,11 @@
+# cargo build --offline --target-dir D:\rune-target 警告对比
+
+## 基线 8aabe77（独立归档 D:\rune-base-src，构建到同一 target 后切回）
+warning: `rune-skylight-prototype` (bin "rune-skylight-prototype") generated 47 warnings (run `cargo fix --bin "rune-skylight-prototype" -p rune-skylight-prototype` to apply 6 suggestions)
+
+## P2 返工最终树
+$ cd deliverables/rune-prototype/app && cargo build --offline --target-dir "D:\\rune-target"
+warning: `rune-skylight-prototype` (bin "rune-skylight-prototype") generated 47 warnings (run `cargo fix --bin "rune-skylight-prototype" -p rune-skylight-prototype` to apply 6 suggestions)
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.32s
+
+结论：exit 0；基线 47 warnings，P2 返工最终 47 warnings（未增加），无新增 dead_code/unused。

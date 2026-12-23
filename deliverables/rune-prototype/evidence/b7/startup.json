@@ -1,0 +1,32 @@
+{
+    "hostPid":  27568,
+    "hostExe":  "D:\\rune-b7-install\\明窗 安装验证\\runtime\\node.exe",
+    "hostCommandLine":  "\"D:\\rune-b7-install\\明窗 安装验证\\runtime\\node.exe\" \"D:\\rune-b7-install\\明窗 安装验证\\app\\main.mjs\" --shell=never",
+    "discoveryCount":  1,
+    "children":  [
+                     {
+                         "pid":  21552,
+                         "exe":  "C:\\Windows\\system32\\conhost.exe",
+                         "commandLine":  "\\??\\C:\\Windows\\system32\\conhost.exe 0x4"
+                     },
+                     {
+                         "pid":  27568,
+                         "exe":  "D:\\rune-b7-install\\明窗 安装验证\\runtime\\node.exe",
+                         "commandLine":  "\"D:\\rune-b7-install\\明窗 安装验证\\runtime\\node.exe\" \"D:\\rune-b7-install\\明窗 安装验证\\app\\main.mjs\" --shell=never"
+                     }
+                 ],
+    "screenshot":  {
+                       "ok":  true,
+                       "left":  78,
+                       "top":  78,
+                       "right":  1374,
+                       "bottom":  906,
+                       "width":  1296,
+                       "height":  828
+                   },
+    "close":  {
+                  "closed":  true,
+                  "exited":  true
+              },
+    "hostExited":  true
+}

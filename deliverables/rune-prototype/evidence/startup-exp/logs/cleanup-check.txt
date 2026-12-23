@@ -1,0 +1,28 @@
+清理与残留检查（短验收尾）
+
+时间：2026-12-23T13:38+08:00（05:38 UTC）
+临时目录 D:\rune-startup-validate：
+  removed=true, exists_after=False
+  （已删除：home-*、runs/、logs/、headless/、install/、install.rune-backup-20261223-131429/、shortcuts/、payload-slow/、pipe-holder.exe、SlowNode.cs、辅助 ps1 等；
+   删除前已将 43 个小文本日志复制到 deliverables/rune-prototype/evidence/startup-exp/logs/）
+未删除的保留物：
+  D:\rune-b7-release 存在（b7-build.json + 明窗 0.4.0 正式包；正式包构建产物按要求保留）
+  D:\rune-target 存在（cargo 构建 target 缓存，构建脚本默认目录，非本次短验临时目录，未删除）
+  D:\rune-startup-validate 不存在
+
+进程检查（清理后，2026-12-23T05:38:07Z）：
+  - 无任何隔离验证进程（明窗.exe 从 payload/临时安装目录启动的进程、node Host/ssh/pipe-holder/SlowNode）：0
+  - 仅 owner 的 Skylight 相关进程仍在（未触碰）：
+      明窗.exe pid=38060（C:\Users\Administrator\AppData\Local\Programs\Skylight\明窗.exe）
+      Host node pid=12092（...\Programs\Skylight\app\main.mjs --shell=never）
+      MCP 代理 node pid=33600（dsh-desktop）、40636（codex）、7640（codex）
+  - 其余 node/明窗 列表均为机器原有其它应用（Tabbit/WorkBuddy/Codex/deveco 等），无 SlowNode/pipe-holder/ssh 残留
+  - 测试窗口：无（仅 owner 原明窗窗口进程 38060 存活）
+
+官方安装/备份未触旧：
+  official_version sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5
+  official_backups（9 个，未变）：20261222-095147, 20261222-104853, 20261222-110258, 20261222-125447,
+    20261222-150021, 20261222-155203, 20261222-164904, 20261223-022749, 20261223-103449
+  本次官方覆盖安装失败未产生新备份；旧安装目录与快捷方式未改动；待 owner 关闭后重试
+
+后续补做（2026-12-23 13:46）：owner 关闭明窗与 Host 后官方覆盖安装已补做成功（新备份 Skylight.rune-backup-20261223-134644，新安装 sourceHead 9b85fdc），见 official-install.txt 与 VALIDATION.md §3.1；本文件记录短验收尾时的清理/残留状态。

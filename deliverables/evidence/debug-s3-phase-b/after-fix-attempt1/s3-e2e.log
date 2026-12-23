@@ -1,0 +1,18 @@
+[S3-B] isolated home: C:\Users\Administrator\AppData\Local\Temp\skylight-s3-phase-b-xsIxsb
+[S3-B] preflight: tool hash/version/scripts
+[S3-B] preflight: isolation gate
+[S3-B] preflight: PnP
+[S3-B] preflight: processes
+[S3-B] preflight: serial COM19 before OpenOCD
+[S3-B] preflight passed
+[S3-B] starting isolated host (real OpenOCD enabled)
+[S3-B] starting isolated dev MCP
+[S3-B] open via dev MCP (op-d4-real-open)
+[S3-B] open ok: mac=CC:68:C7:8D:B4:0C pid=11224 tclPort=50964 cpu1=failed
+[S3-B] state via dev MCP after open
+[S3-B] starting Electron window
+[S3-B] run via dev MCP (op-d4-real-run)
+[S3-B] run ok: resumed=true pc=0x42015a3d
+[S3-B] close via dev MCP (op-d4-real-close)
+[S3-B] STOPPED: window did not show the run operation id: {"text":"设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n已暂停\nHost 设备投影 2026-12-18 22:03:05\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:02:25 · validUntil=2026-12-18 22:02:55\ninterface=online · probe=available · target=reachable · cpu=halted · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:02:30.044\n[ocd] debug op=op-d4-real-open · action=debug.open · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据","body":"设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n已暂停\nHost 设备投影 2026-12-18 22:03:05\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-18 22:02:25 · validUntil=2026-12-18 22:02:55\ninterface=online · probe=available · target=reachable · cpu=halted · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[来源未验证] 22:02:30.044\n[ocd] debug op=op-d4-real-open · action=debug.open · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd\n无法定位到原始片段（证据引用未提供）\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据","hasDeviceSummary":true,"showsDevice":true,"operationIdVisible":false,"showsOpenOcdFeedback":false}
+[S3-B] post: reopening COM19

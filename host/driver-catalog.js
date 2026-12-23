@@ -16,6 +16,8 @@ import { assembleDriverRegistry } from './driver-contract.js';
 import { serialPortCatalogDriver } from './drivers/serial-port-catalog.js';
 import { demoProbeDriver } from './drivers/demo-probe.js';
 import { deviceProjectionDriver } from './drivers/device-projection.js';
+import { projectRegistryDriver } from './drivers/project-registry.js';
+import { serialConfigureDriver } from './drivers/serial-configure.js';
 
 /** 参与 Host 装配的驱动。新增驱动只在这里加一行（测试/生成文件另列）。 */
 export const DRIVERS = Object.freeze([
@@ -23,6 +25,10 @@ export const DRIVERS = Object.freeze([
   demoProbeDriver,
   // 阶段 4：devices.list / devices.state 的壳只读入口（action: null，entries: ['shell']）。
   deviceProjectionDriver,
+  // owner 2026-12-22：projects.list/create/delete/rename 的壳入口（action: null，entries: ['shell']）。
+  projectRegistryDriver,
+  // owner 2026-12-23：serial.configure 的壳入口（action: null，entries: ['shell']）。
+  serialConfigureDriver,
   // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
 ]);
 

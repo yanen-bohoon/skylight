@@ -1,0 +1,15 @@
+# OpenOCD halt PC -> ELF
+owner ELF: deliverables/evidence/debug-d0/s3/s2/owner-receiver.elf (SHA256 36528f71...eccce3; owner external image hash unverified)
+isolated ELF: deliverables/evidence/debug-d0/s3/rs-receiver/receiver.elf (SHA256 6a38d55c...a423d9e)
+== PC 0x42015aa2 owner
+<esp_hal::delay::Delay>::delay
+receiver.8226ca29f71cbf15-cgu.0:?
+== PC 0x42015aa2 isolated
+<esp_hal::delay::Delay>::delay
+receiver.8226ca29f71cbf15-cgu.0:?
+== PC 0x42015a2b owner
+<esp_hal::delay::Delay>::delay
+receiver.8226ca29f71cbf15-cgu.0:?
+== PC 0x42015a2b isolated
+<esp_hal::delay::Delay>::delay
+receiver.8226ca29f71cbf15-cgu.0:?

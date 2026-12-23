@@ -1,0 +1,18 @@
+=== USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C
+DEVPKEY_Device_LocationInfo=Port_#0012.Hub_#0001
+DEVPKEY_Device_Parent=USB\ROOT_HUB30\5&8458680&0&0
+DEVPKEY_Device_Service=usbccgp
+DEVPKEY_Device_BusReportedDeviceDesc=USB JTAG/serial debug unit
+DEVPKEY_Device_DriverVersion=10.0.19041.6456
+=== USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000
+DEVPKEY_Device_LocationInfo=0001.0000.0000.012.000.000.000.000.000
+DEVPKEY_Device_Parent=USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C
+DEVPKEY_Device_Service=usbser
+DEVPKEY_Device_BusReportedDeviceDesc=USB JTAG/serial debug unit
+DEVPKEY_Device_DriverVersion=10.0.19041.3636
+=== USB\VID_303A&PID_1001&MI_02\7&2A87C208&0&0002
+DEVPKEY_Device_LocationInfo=0001.0000.0000.012.000.000.000.000.000
+DEVPKEY_Device_Parent=USB\VID_303A&PID_1001\CC:68:C7:8D:B4:0C
+DEVPKEY_Device_Service=WINUSB
+DEVPKEY_Device_BusReportedDeviceDesc=USB JTAG/serial debug unit
+DEVPKEY_Device_DriverVersion=10.0.19041.1

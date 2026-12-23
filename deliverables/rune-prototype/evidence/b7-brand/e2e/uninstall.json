@@ -1,0 +1,14 @@
+{
+    "ok":  true,
+    "target":  "D:\\rune-b7-install\\明窗 安装验证",
+    "removed":  true,
+    "shortcutsRemoved":  [
+                             "D:\\rune-b7-install\\desktop\\明窗.lnk",
+                             "D:\\rune-b7-install\\startmenu\\明窗.lnk"
+                         ],
+    "shortcutsAlreadyMissing":  [
+
+                                ],
+    "backup":  null,
+    "backupPurged":  false
+}

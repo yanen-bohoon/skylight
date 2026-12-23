@@ -1,0 +1,41 @@
+R3 freeze commit: c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e
+Build time (UTC): 2026-12-19T00:14:23.914462Z
+Command: cd deliverables/rune-prototype/app; cargo build --release --target-dir "D:\rune-target"
+Result: exit 0; elapsed 20.6 s (forced rebuild after LastWriteTime touch; clean tree at freeze commit)
+Exe: D:\rune-target\release\rune-skylight-prototype.exe
+Exe bytes: 49991168
+Exe sha256: 31f5137b1776b437c8838cb44fc47f75e0665e70319018c27137a7223b1ffa4a
+Git HEAD at build: c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e
+Git status --short at build: M deliverables/rune-prototype/scripts/r3/suite.mjs
+ M deliverables/rune-prototype/scripts/r3/summarize.mjs
+?? deliverables/rune-prototype/evidence/r3/
+--- cargo output tail ---
+94 |     new_session_type: u8,
+   |     ^^^^^^^^^^^^^^^^
+   |
+   = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: constant `CHECK` is never used
+  --> src\icons.rs:38:11
+   |
+38 | pub const CHECK: &str = "M5 12.5l4.5 4.5L19 7.5";
+   |           ^^^^^
+
+warning: constant `MONO_12_MED` is never used
+   --> src\tokens.rs:157:11
+    |
+157 | pub const MONO_12_MED: rune::TextStyle = rune::TextStyle::new(12.0, 500.0).lh(18.0).mono();
+    |           ^^^^^^^^^^^
+
+warning: `rune-skylight-prototype` (bin "rune-skylight-prototype") generated 7 warnings (run `cargo fix --bin "rune-sky
+light-prototype" -p rune-skylight-prototype` to apply 4 suggestions)
+    Finished `release` profile [optimized] target(s) in 20.37s
+--- host snapshot ---
+Host snapshot root: D:\rune-r3-work\host-snapshot (prepared by scripts/runtime-perf/prepare.mjs from freeze commit; readOnly)
+marker label: R3HOST
+marker commit: c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e
+marker tree: af90072434d676de34028055bd2270e5cb1c9008
+marker archiveSha256: 367756955213675b5604be1eb910e0b7be33a86f877f94749e959194915147cf
+marker packageVersion: 0.4.0
+marker fileCount: 163
+Host snapshot config/env: RETEST_CONFIG_PATH=<persistent longline config>, RETEST_INSTANCE=r3<tag> (Rune) / '' (Electron), SKYLIGHT_HOME=isolated per round.

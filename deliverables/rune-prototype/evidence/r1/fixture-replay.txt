@@ -1,0 +1,13 @@
+Finished `test` profile [unoptimized + debuginfo] target(s) in 0.38s
+     Running unittests src\main.rs (D:\rune-target\debug\build\rune-skylight-prototype/5c0e10f9d324b5b1\out\rune_skylight_prototype-5c0e10f9d324b5b1.exe)
+
+running 1 test
+FIXTURE_R1 A/B/SSH: 首个串口=A（跳过 SSH，固定订阅 A）
+FIXTURE_R1 点击/刷新 B/SSH: 仍订阅 A，不换源
+FIXTURE_R1 A 关闭: 切到首个串口 B 并提升代次（旧 A 事件被丢弃）
+FIXTURE_R1 串口全关: 未订阅，清空日志
+FIXTURE_R1 A 重建: 新订阅 + 新代次 + snapshot 重新基线
+FIXTURE_R1 断线/重复/跳号/忽略: dup=1 gap=2 ignored=1 reconnects=1 snapshot_truncated=5 rebaseline=true
+test host_source::r1_review_fixes::r1_pure_event_fixture_replay ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s

@@ -1,0 +1,4 @@
+clear: empties log buffer, resets pending, scroll to top; next_seq stays monotonic (unit test)
+log_rows_after_clear=0
+texts=['设置', 'DSH', 'PANE', '已连接', '新会话', '工作区', 'baseline-main', 'human', 'log viewport simulated serial', 'BENCH-SIMULATED · 921600', '设备管理', '设备状态', '未发现设备', '重试', 'BENCH-SI…', 'RX', '0 B/s', '0', '行', '自动滚动', 'HEX', '过滤 0', '文本', 'HEX', 'CRLF', 'UTF-8', '发送']
+ASSERT PASS

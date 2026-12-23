@@ -1,0 +1,14 @@
+[
+ {
+  "t": 2.2,
+  "type": "tap",
+  "key": "layout-toggle",
+  "wait_s": 6
+ },
+ {
+  "t": 3.4,
+  "type": "tap",
+  "key": "tab-close-S",
+  "wait_s": 3
+ }
+]

@@ -1,0 +1,32 @@
+已有 Agent 会话附着（隔离 home + 正式包 payload；真实授权 SSH Mac 会话）
+
+1) 先手动启动正式包 Host（payload\runtime\node.exe payload\app\main.mjs --shell=never，隔离 SKYLIGHT_HOME/USERPROFILE），
+   discovery file=host-19956-onhl8d0k.json pid=19956 url=http://127.0.0.1:58819 protocol=2
+   health ok pid=19956 state=running version=0.4.0 lockPipe=\\.\pipe\skylight.efc702e5e5d5
+2) Agent 身份（CLI token / client kind cli；openedBy=agent）：payload\runtime\node.exe payload\scripts\serial-cli.mjs
+   ssh-open --host 127.0.0.1 --port 2223 --user a001 --identity-file C:\Users\Administrator\.ssh\mac_id_ed25519 --name rune-startup-agent
+   exit=0 sessionId=ssh-1 openedBy=agent agent=None openedAt=1798003471254 sessionType=ssh name=a001@127.0.0.1:2223 #1
+   （仅用授权 Mac 127.0.0.1:2223 的 echo 简单命令；未接真机/其它主机）
+3) 打开窗口前：ssh-exec echo ATTACH-BEFORE-1；预写布局 selected=ssh-1 tabs=[ssh-1] width=360 window=1280x820。
+4) 启动正式包 payload\明窗.exe（隔离 home；窗口 4s 后 WM_CLOSE）：
+   windowSeenElapsedMs=409 closeMode=post-wm-close exited=True exitElapsedMs=4288
+   STARTUP_METRICS event=layout_restored ms=14.150 restored=true tabs=1 selected=ssh-1 sidebar_open=true width=360 vertical=false window=1280x820
+   STARTUP_METRICS event=host_ready ms=427.542 version=0.4.0
+   STARTUP_METRICS event=sessions_confirmed ms=465.779 count=1 selected=ssh-1 tabs=1
+   STARTUP_METRICS event=first_frame_presented ms=1418.817
+   注：无 first_log_attached / first_log_line_applied。原因（源码核对）：Rune plan_subscriptions 仅对 session_type == "serial" 订阅 /serialLog/stream 并触发这两项指标；
+   SSH 会话走 start_pty → /serialLog/ssh/terminal/stream?screen=1&sessionId=...（HostEvent::Pty → ssh::frame），不走串口日志流，故这两项按设计不产生。
+   实际附着证据：sessions_confirmed selected=ssh-1；窗口内执行 ssh-exec echo ATTACH-DURING-2；关闭窗口后再执行 echo ATTACH-AFTER-3。
+5) 同一 Host 不重连/不重开核对：
+   Host 启动 pid=19956；窗口关闭后 discovery pid=19956 alive=True file=host-19956-onhl8d0k.json
+   session id 前后均为 ssh-1 / ssh-1；openedAt 前后均为 1798003471254 / 1798003471254（未变）
+   openedBy=agent；active 前后=False/False；state=open presence=online
+   stats before: bytes=598 chunks=48 lines=7 cursor={'x': 25, 'y': 5}
+   stats after : bytes=944 chunks=94 lines=13 cursor={'x': 25, 'y': 9}
+   snapshot before 含 ATTACH-BEFORE-1=True DURING=False AFTER=False
+   snapshot after  含 ATTACH-BEFORE-1=True DURING=True AFTER=True
+   transcript before 含 BEFORE=True DURING=False AFTER=False
+   transcript after  含 BEFORE=True DURING=True AFTER=True
+   layoutAfter: {"v":1,"sidebarOpen":true,"sidebarWidth":360.0,"selected":"ssh-1","tabs":["ssh-1"],"split":null,"splitVertical":false,"window":{"w":1280.0,"h":820.0}}
+   cleanup: {'stopped': True, 'method': 'rpc', 'pid': 19956, 'exitAfterMs': 232, 'lockExists': False, 'discoveryFiles': []}
+   结论：窗口附着已有 Agent SSH 会话，未 reconnect/reopen（Host pid 不变、openedAt 不变、无 ssh.open/activate），日志在窗口关闭前后持续增长；关闭窗口后会话仍在 Host。

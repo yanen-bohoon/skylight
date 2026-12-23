@@ -293,15 +293,25 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，17 个工具、serial_stat
   const health = await getHealth(discovery.url);
   assert.deepEqual({ ok: health.body.ok, pid: health.body.pid }, { ok: true, pid: discovery.pid });
 
+  // 新语义：MCP 代理仍连着时不是独占，Host 原子复核拒绝显式停止。
+  const rejected = await rpc(discovery.url, discovery.token, {
+    action: 'host.shutdown',
+    params: { reason: 'test' },
+    client: { kind: 'shell' },
+  });
+  assert.equal(rejected.body.ok, false, 'MCP 仍连接时不得停止主机');
+  assert.equal(rejected.body.error.code, 'host/human-only');
+  assert.equal(existsSync(discovery.file), true, '拒绝后主机仍在运行');
+
+  child.stdin.end();
+  const result = await waitExit(child);
+  assert.equal(result.code, 0, `代理在 stdin 结束后应正常退出；stderr：\n${tail()}`);
+
   const shutdown = await rpc(discovery.url, discovery.token, {
     action: 'host.shutdown',
     params: { reason: 'test' },
     client: { kind: 'shell' },
   });
-  assert.equal(shutdown.body.ok, true, `关主机失败：${JSON.stringify(shutdown.body)}`);
+  assert.equal(shutdown.body.ok, true, `独占后关主机失败：${JSON.stringify(shutdown.body)}`);
   await waitFor(() => (existsSync(discovery.file) ? null : true), { label: '主机发现文件清理', tail });
-
-  child.stdin.end();
-  const result = await waitExit(child);
-  assert.equal(result.code, 0, `代理在 stdin 结束后应正常退出；stderr：\n${tail()}`);
 });

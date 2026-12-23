@@ -1,0 +1,32 @@
+== MUTATION: host_source.rs 加一条 serial.write 调用 ==
+  let _ = rpc(&host, port, &discovered.token, "serial.write", "{\"sessionId\":\"serial-1\",\"data\":\"00\"}");
+
+test host_source::readonly_guard::whitelist_is_exactly_two_readonly_actions ... ok
+test host_source::readonly_guard::production_source_has_no_write_tokens ... FAILED
+test host_source::readonly_guard::rpc_call_sites_stay_readonly ... FAILED
+test host_source::readonly_guard::rpc_rejects_write_action_before_network ... ok
+
+failures:
+
+---- host_source::readonly_guard::production_source_has_no_write_tokens stdout ----
+
+thread 'host_source::readonly_guard::production_source_has_no_write_tokens' (54332) panicked at src\host_source.rs:931:13:
+只读守卫：生产代码出现写动作 serial.write
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- host_source::readonly_guard::rpc_call_sites_stay_readonly stdout ----
+
+thread 'host_source::readonly_guard::rpc_call_sites_stay_readonly' (3592) panicked at src\host_source.rs:924:9:
+assertion `left == right` failed: host_source.rs 的 rpc 调用出现白名单之外/无法静态判定的动作
+  left: ["host.status", "serial.write", "sessions.list"]
+ right: ["host.status", "sessions.list"]
+
+
+failures:
+    host_source::readonly_guard::production_source_has_no_write_tokens
+    host_source::readonly_guard::rpc_call_sites_stay_readonly
+
+test result: FAILED. 2 passed; 2 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--bin rune-skylight-prototype`
+EXIT=101

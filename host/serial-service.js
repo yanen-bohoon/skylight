@@ -5,7 +5,7 @@ import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
-import { DATA_BITS_VALUES, SERIAL_KINDS } from './serial-open-options.js';
+import { DATA_BITS_VALUES, SERIAL_KINDS, parseSerialConfigureOptions } from './serial-open-options.js';
 import { attachLogPersister } from './log-persister.js';
 import { INTERNAL_STATES, presenceOf, publicStateOf } from './session-state.js';
 import { DEVICE_WAIT_CODES } from './device-wait.js';
@@ -122,6 +122,10 @@ export class SerialLogService {
    * 所以不能按 (项目, 动作) 分开记。
    */
   #inflight = new Map();
+  /** 正在改参数的会话 id：与 close/retry 的 #inflight 分开，避免把参数结果混进关闭结果。 */
+  #configuring = new Set();
+  /** 每个会话的落盘写入器（open 时挂上，close/dispose 时移除），改参数后补写 meta。 */
+  #logWriters = new Map();
 
   constructor({
     createSession,
@@ -653,6 +657,79 @@ export class SerialLogService {
   }
 
   /**
+   * 在线修改串口会话的线路参数（`serial.configure` 只调它）。
+   *
+   * 校验复用 `parseSerialConfigureOptions`；已连接会话只改波特率时走
+   * `transport.update`，改数据位/校验/停止位/流控时由会话按新参数关闭端口并
+   * 重开（同一 session id / 日志缓冲不变），离线/等待设备只存值待重开。
+   * 成功后把新值补写进日志 writer 的 meta；重开失败但字段已经提交时也补写
+   * meta（best effort），保证日志头与会话字段连续。
+   *
+   * @param {string} sessionId
+   * @param {{ baudRate?: number, dataBits?: number, parity?: string, stopBits?: number, flow?: string }} patch
+   * @param {{ scope: { level: string, projectKey: string } }} options
+   * @returns {Promise<object>} 新的会话投影
+   */
+  async configureSerialSession(sessionId, patch, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const parsed = parseSerialConfigureOptions(patch);
+    if (!parsed.ok) throw new SerialSessionError('session/validation-failed', parsed.message);
+    const entry = this.#registry.get(sessionId, { scope: resolved });
+    if (entry === null) throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
+    if (entry.kind !== SESSION_KINDS.SERIAL) {
+      throw new SerialSessionError('session/validation-failed', 'SSH 会话只支持修改会话名');
+    }
+    if (this.#closingFor.has(sessionId) || this.#inflight.has(sessionId)) {
+      throw new SerialSessionError('session/already-active', `Session ${sessionId} has another write action in flight`);
+    }
+    if (this.#configuring.has(sessionId)) {
+      throw new SerialSessionError('session/already-active', `Session ${sessionId} is already being configured`);
+    }
+    const { session } = entry;
+    if (typeof session?.configure !== 'function') {
+      throw new SerialSessionError('session/configure-failed', '会话不支持修改串口参数');
+    }
+    this.#configuring.add(sessionId);
+    try {
+      const before = typeof session.getInfo === 'function' ? session.getInfo() : null;
+      let info = null;
+      let failure = null;
+      try {
+        info = await session.configure(parsed.options);
+      } catch (error) {
+        failure = error;
+        try {
+          info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+        } catch {
+          info = null;
+        }
+      }
+      const fieldsChanged = before !== null && info !== null
+        && ['baudRate', 'dataBits', 'parity', 'stopBits', 'flow']
+          .some((field) => info[field] !== before[field]);
+      const writer = this.#logWriters.get(sessionId);
+      if ((failure === null || fieldsChanged)
+        && writer !== null && writer !== undefined && typeof writer.updateMeta === 'function') {
+        try {
+          await writer.updateMeta({
+            baudRate: info?.baudRate,
+            dataBits: info?.dataBits,
+            parity: info?.parity,
+            stopBits: info?.stopBits,
+            flow: info?.flow,
+          });
+        } catch {
+          // meta 补写失败只是日志头少个新参数，不回滚已经生效的串口设置。
+        }
+      }
+      if (failure !== null) throw failure;
+      return this.#projectionOf(sessionId) ?? info;
+    } finally {
+      this.#configuring.delete(sessionId);
+    }
+  }
+
+  /**
    * @param {string} sessionId
    * @param {{ scope: { level: string, projectKey: string } }} options
    * @returns {SerialSession | SshTerminalSession | null}
@@ -927,6 +1004,7 @@ export class SerialLogService {
         createdAt: sessionMeta.createdAt,
         now: this.#now,
       });
+      if (writer !== null) this.#logWriters.set(sessionId, writer);
       await session.open();
       this.#attachLineTap(sessionId, session);
       this.#startPresenceWatch();
@@ -1463,26 +1541,6 @@ export class SerialLogService {
   }
 
   /**
-   * 源头回压：一条流连接的消费者收不动时，按住它订阅的那个会话的串口读取。
-   *
-   * `consumerToken` 区分消费者，所以慢消费者只影响自己的会话：另一个会话的
-   * 按名是另一套，照常读。会话已经关掉时返回 false——没有可暂停的读取，
-   * 也不是错误：客户端断开和会话关闭本来就并行发生。
-   *
-   * @param {string} sessionId
-   * @param {string} consumerToken
-   * @param {boolean} stalled
-   * @param {{ scope: object }} options
-   * @returns {boolean} 这一次调用是否真的改变了读取状态
-   */
-  setConsumerBackpressure(sessionId, consumerToken, stalled, { scope } = {}) {
-    const session = this.#registry.session(sessionId, { scope: requireScope(scope) });
-    if (session === null) return false;
-    if (stalled === true) return session.holdReading?.(consumerToken) === true;
-    return session.releaseReading?.(consumerToken) === true;
-  }
-
-  /**
    * Write bytes to one open session. An out-of-scope id fails exactly like an
    * unknown one: `session/not-found`.
    *
@@ -1779,6 +1837,7 @@ export class SerialLogService {
    * 断开会让用户以为端口还占着。失败原因在写入器里已经按 `persist-failed` 上报过。
    */
   async #closeLogPersister(sessionId) {
+    this.#logWriters.delete(sessionId);
     if (this.#logArchive === null) return null;
     try {
       return await this.#logArchive.closeSession(sessionId);

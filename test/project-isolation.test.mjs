@@ -384,7 +384,7 @@ test('project scope: a serial lookup without a scope is a TypeError, not a defau
   assert.throws(() => service.findSerialSession({ sessionId: id }), TypeError);
   assert.throws(() => service.findSerialSession({}), TypeError);
   assert.throws(() => service.subscribe(id, () => {}), TypeError);
-  assert.throws(() => service.setConsumerBackpressure(id, 'c1', true), TypeError);
+  assert.equal(typeof service.setConsumerBackpressure, 'undefined', '迫使串口暂停的入口已删除');
   await assert.rejects(service.close(id), TypeError);
   await assert.rejects(service.write(id, 'x'), TypeError);
   await assert.rejects(service.withFlashSuspended('flash', async () => ({ ok: true })), TypeError);

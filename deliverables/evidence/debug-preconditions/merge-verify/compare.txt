@@ -1,0 +1,28 @@
+全量 npm test 对红（Windows / Node v24.15.0 / DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST）
+命令：Windows node.exe npm-cli.js test（package.json: node --test --test-isolation=none "test/*.test.mjs"）
+main  2024 tests / 2015 pass / 3 fail / 6 skip / exit=1
+branch 2028 tests / 2017 pass / 5 fail / 6 skip / exit=1
+
+红项逐名（共同 3，仅分支新增 2，仅 main 0）：
+  [共同] 每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary => git check-attr 启动失败 ENAMETOOLONG（未分批的 test/encoding.test.mjs；分批 encoding.mjs 6/6 通过）
+  [共同] composition: every registered action reaches a real dependency (no *-unavailable) => host-composition.test.mjs:221 断言 false !== true（缺 projectKey，既有稳定红）
+  [共同] serial_session open forwards presence options and permits an intermittent open without portPath => intermittent-tools.test.mjs:110 实参多出 agent/scope，deepEqual 失败（既有稳定红）
+  [新增红] tools: required arrays and enums are identical to the frozen contract for all 17 => mcp-face.test.mjs:126 debug_control properties 多出 cleanupGrantRef（分支 6adbf82 修改 host/mcp-face.js 引入，新增红）
+  [新增红] tools: the v0 limitation paragraph is gone from every description => mcp-face.test.mjs:427 debug_control 描述用 Sample 代替 Example，不匹配 /Example/（分支 6adbf82 引入，新增红）
+
+跳过项逐名（共同 6，仅分支 0，仅 main 0）：
+  [共同] audit: file is 0600 # POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL
+  [共同] B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包 # 当前环境不强制 POSIX 文件权限（可能以 root 运行）
+  [共同] @real-device serial round trip writes and reads back over 60s # no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)
+  [共同] @real-device slow open over 15s is a hint, not a failure # no real device (DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST is not attached)
+  [共同] @real-ssh ssh exec returns real stdout and exitCode # no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)
+  [共同] @real-ssh an agent command matching a guard rule is blocked and audited # no real ssh (DSH_REAL_SSH_USER and DSH_REAL_SSH_PASSWORD/DSH_REAL_SSH_KEY are required)
+
+分支比 main 多 4 项测试，全部通过：
+  [通过] S7 cleanup grant: persisted wide impact [all]/[capture,control] rejected at use; zero commands after main grant expiry
+  [通过] cleanup grant scope: normalized actions exactly [cleanup] and impact exactly [control]
+  [通过] debug.approval rejects wide cleanup grants at issuance; other grants keep generic impact semantics
+  [通过] debug.approval usable grants exclude legacy multi-action cleanup records; raw record stays revocable and audited
+
+波动候选：shell-smoke 与 source-backpressure 在 main/branch 两次全量运行均通过，无需单跑复测。
+结论：新增红 2 项（均为分支侧既有改动相对 main 引入，合并本身未改 host/mcp-face.js 与 test/mcp-face.test.mjs）；不可判定无新增红。

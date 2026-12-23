@@ -1,0 +1,715 @@
+{
+  "schema": "skylight-r3-round/1",
+  "app": "electron",
+  "tag": "p1-1-electron",
+  "startedAt": "2026-12-19T00:05:40.384Z",
+  "finishedAt": "2026-12-19T00:06:36.332Z",
+  "commit": "c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e",
+  "config": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\scripts\\runtime-perf\\runtime-perf.longline.config.json",
+    "sha256": "2170567b6b9469b344e4c438a4f67ca9be864e3b72159a8db926612ca3c1e720",
+    "input": {
+      "linePrefix": "B",
+      "idWidth": 8,
+      "separator": " ",
+      "fillerChar": "x",
+      "fillerLength": 990,
+      "lineEnding": "\r\n",
+      "lineBytes": 1002,
+      "charactersExcludingEol": 1000,
+      "charactersIncludingEol": 1002,
+      "note": "03 计划口径 900 行/s、约 1000 字符/行、33ms 批；与 prototype SKYLIGHT_PERF_FEED 的 990 字符/行一致（本配置行文 1000 字符 + CRLF）。"
+    },
+    "loadProfile": {
+      "linesPerSecond": 900,
+      "batchIntervalMs": 33,
+      "initialLines": 1000,
+      "durationSeconds": 20,
+      "sessionName": "log viewport simulated serial",
+      "project": "baseline-main",
+      "nominalCharsPerSecond": 900000,
+      "nominalBytesPerSecondIncludingCrlf": 901800,
+      "note": "R3 交替复测共用负载；实际吞吐按每轮 feed 响应累计字节与墙钟时间窗记录。"
+    },
+    "lineSamples": {
+      "first": "B00000000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "mid": "B00000500 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "last": "B00000999 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "firstSha256": "c2228b5fbf493d14d59b6436af04bddc9820c3480ae01c6e4f3030fffa1083d0",
+      "midSha256": "f26bc0f055e02a29e693454f8d83d3485084d5f4f4c8008bf7fa6be6d3bb5e57",
+      "lastSha256": "27953bc62ad81a6f47cbb005fd2d772fc5705c63cfe7e128aebc82e8b23f780a"
+    },
+    "derived": {
+      "lineBytes": 1002,
+      "charactersExcludingEol": 1000,
+      "charactersIncludingCrlf": 1002,
+      "nominalLinesPerSecond": 900,
+      "nominalBytesPerSecondIncludingCrlf": 901800
+    }
+  },
+  "snapshot": {
+    "root": "D:\\rune-r3-work\\host-snapshot",
+    "label": "R3HOST",
+    "commit": "c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e",
+    "tree": "af90072434d676de34028055bd2270e5cb1c9008",
+    "archiveSha256": "367756955213675b5604be1eb910e0b7be33a86f877f94749e959194915147cf"
+  },
+  "host": {
+    "pid": 23172,
+    "url": "http://127.0.0.1:59283",
+    "version": {
+      "markerLabel": "R3HOST",
+      "commit": "c0f3457b7dfa4804ebdbf0e78c78ece6ff3dff4e",
+      "tree": "af90072434d676de34028055bd2270e5cb1c9008",
+      "archiveSha256": "367756955213675b5604be1eb910e0b7be33a86f877f94749e959194915147cf",
+      "packageVersion": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+    },
+    "config": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\scripts\\runtime-perf\\runtime-perf.longline.config.json",
+      "name": "skylight-runtime-perf-longline",
+      "input": {
+        "linePrefix": "B",
+        "idWidth": 8,
+        "separator": " ",
+        "fillerChar": "x",
+        "fillerLength": 990,
+        "lineEnding": "\r\n",
+        "lineBytes": 1002,
+        "charactersExcludingEol": 1000,
+        "charactersIncludingEol": 1002,
+        "note": "03 计划口径 900 行/s、约 1000 字符/行、33ms 批；与 prototype SKYLIGHT_PERF_FEED 的 990 字符/行一致（本配置行文 1000 字符 + CRLF）。"
+      }
+    },
+    "loadedHashes": 14,
+    "session": {
+      "id": "serial-log-1",
+      "name": "log viewport simulated serial",
+      "initialLines": 1000,
+      "initialDeliveredBytes": 253506
+    },
+    "stop": {
+      "attempted": true,
+      "exitCode": 0
+    }
+  },
+  "appInfo": {
+    "kind": "electron-installed-0.4.0",
+    "exe": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\Skylight.exe",
+    "exeHash": {
+      "path": "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\Skylight.exe",
+      "bytes": 247711232,
+      "sha256": "4387587ac3aa4124f0fadc2bbb20e6ccdda8cc583542a5e37f871dee61267438"
+    },
+    "pid": 69336,
+    "userDataDir": "D:\\rune-r3-work\\profiles\\p1-1-electron\\ud",
+    "cdpPort": 59285,
+    "domState": {
+      "rows": 12,
+      "header": "RX\n0 B/s\n1,000\n行\n自动滚动\nHEX\n过滤\n0",
+      "innerWidth": 1280,
+      "innerHeight": 820,
+      "dpr": 1,
+      "theme": "dark",
+      "scrollTop": 165051,
+      "scrollHeight": 165604,
+      "clientHeight": 553
+    },
+    "note": "稳定版 0.4.0 安装版壳（C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\Skylight.exe）+ 隔离 user-data-dir + 隔离 fixture Host"
+  },
+  "window": {
+    "beforeBring": {
+      "pid": 69336,
+      "at": 1797638756422,
+      "foregroundHwnd": 17113306,
+      "windows": [
+        {
+          "hwnd": 32443064,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 17113306,
+          "visible": true,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            312,
+            110,
+            1296,
+            828
+          ],
+          "foreground": true
+        },
+        {
+          "hwnd": 58985232,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            234,
+            234,
+            1440,
+            759
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 32902858,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 4857192,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 33882744,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        }
+      ]
+    },
+    "afterBring": {
+      "pid": 69336,
+      "at": 1797638757479,
+      "foregroundHwnd": 17113306,
+      "windows": [
+        {
+          "hwnd": 32443064,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 17113306,
+          "visible": true,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            312,
+            110,
+            1296,
+            828
+          ],
+          "foreground": true
+        },
+        {
+          "hwnd": 58985232,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            234,
+            234,
+            1440,
+            759
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 32902858,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 4857192,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        },
+        {
+          "hwnd": 33882744,
+          "visible": false,
+          "minimized": false,
+          "cloaked": 0,
+          "rect": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "foreground": false
+        }
+      ]
+    }
+  },
+  "load": {
+    "configHash": "2170567b6b9469b344e4c438a4f67ca9be864e3b72159a8db926612ca3c1e720",
+    "linesGenerated": 18008,
+    "streamWindowMs": 20012,
+    "actualLinesPerSecond": 899.86,
+    "actualBytesPerSecond": 901659.8,
+    "generatedBytes": 19046016,
+    "bytesDeliveredReported": 18297522,
+    "deliveredMatchesGenerated": false,
+    "streamBytesGenerated": 18044016,
+    "streamBytesDelivered": 18044016,
+    "lineSamples": {
+      "first": "B00000000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n",
+      "mid": "B00009504 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n",
+      "last": "B00019007 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n"
+    },
+    "batches": 434
+  },
+  "sampler": {
+    "csv": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p1-1-electron\\samples.csv",
+    "csvHash": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r3\\rounds\\p1-1-electron\\samples.csv",
+      "bytes": 7227,
+      "sha256": "27f270083d4a5814613b9f9847b1e58c00b8594b24816cf35c3ca74a0cb8c91e"
+    },
+    "rows": 37,
+    "intervalMs": 500,
+    "firstRow": {
+      "t_ms": "27",
+      "epoch_ms": "1797638757939",
+      "frontend_private": "428580864",
+      "frontend_ws": "466059264",
+      "frontend_cpu_s": "4.390625",
+      "host_private": "103817216",
+      "host_ws": "80322560",
+      "host_cpu_s": "0.71875",
+      "tree_private": "532398080",
+      "tree_ws": "546381824",
+      "tree_cpu_s": "5.109375",
+      "frontend_gpu_dedicated": "147640320",
+      "frontend_gpu_shared": "19705856",
+      "host_gpu_dedicated": "0",
+      "host_gpu_shared": "0",
+      "tree_gpu_dedicated": "147640320",
+      "tree_gpu_shared": "19705856",
+      "frontend_process_count": "4",
+      "host_process_count": "1",
+      "frontend_pids": "26224;44360;47532;69336",
+      "host_pids": "23172"
+    },
+    "lastRow": {
+      "t_ms": "27131",
+      "epoch_ms": "1797638785043",
+      "frontend_private": "580501504",
+      "frontend_ws": "681652224",
+      "frontend_cpu_s": "22.890625",
+      "host_private": "148643840",
+      "host_ws": "127504384",
+      "host_cpu_s": "2.828125",
+      "tree_private": "729145344",
+      "tree_ws": "809156608",
+      "tree_cpu_s": "25.71875",
+      "frontend_gpu_dedicated": "192491520",
+      "frontend_gpu_shared": "20758528",
+      "host_gpu_dedicated": "0",
+      "host_gpu_shared": "0",
+      "tree_gpu_dedicated": "192491520",
+      "tree_gpu_shared": "20758528",
+      "frontend_process_count": "5",
+      "host_process_count": "1",
+      "frontend_pids": "26224;44360;47532;59368;69336",
+      "host_pids": "23172"
+    },
+    "window": {
+      "firstEpochMs": 1797638757939,
+      "lastEpochMs": 1797638785043,
+      "wallMs": 27104,
+      "samplerReadyEpoch": 1797638758822,
+      "streamStartEpoch": 1797638759068,
+      "streamEndEpoch": 1797638779080,
+      "measureEndEpoch": 1797638780591
+    },
+    "endpointsFromCsv": {
+      "note": "CPU 差值与占单核百分比仅由 samples.csv 首行与末行（end 端点，同列写入）复原；不含 CSV 之外端点。",
+      "frontend_cpu_delta_s": 18.5,
+      "host_cpu_delta_s": 2.109375,
+      "tree_cpu_delta_s": 20.609375,
+      "frontend_core_percent": 68.26,
+      "host_core_percent": 7.78,
+      "tree_core_percent": 76.04
+    },
+    "memoryLast": {
+      "frontend_private": 580501504,
+      "frontend_ws": 681652224,
+      "host_private": 148643840,
+      "host_ws": 127504384,
+      "tree_private": 729145344,
+      "tree_ws": 809156608
+    },
+    "memoryMedian": {
+      "frontend_private": 565387264,
+      "host_private": 127467520,
+      "tree_private": 694136832
+    },
+    "gpuLast": {
+      "frontend_gpu_dedicated": 192491520,
+      "frontend_gpu_shared": 20758528,
+      "host_gpu_dedicated": 0,
+      "host_gpu_shared": 0,
+      "tree_gpu_dedicated": 192491520,
+      "tree_gpu_shared": 20758528,
+      "note": "GPUProcessMemory 的精确 PID 计数器之和（该进程/进程树维度），不是全 GPU 显存/利用率。"
+    },
+    "pids": {
+      "frontend": "26224;44360;47532;59368;69336",
+      "host": "23172",
+      "frontendProcessCount": 5,
+      "hostProcessCount": 1
+    }
+  },
+  "frames": {
+    "source": "CDP Tracing real window viz: Display::FrameDisplayed (actual display presentation completion)",
+    "measuredFrom": "electron-frames.csv / trace-summary.json",
+    "traceStartEpoch": 1797638758906,
+    "traceStopRequestedEpoch": 1797638780591,
+    "traceEndEpoch": 1797638784416,
+    "displayedFrames": 212,
+    "duplicateFrameDisplayedTimestamps": 5,
+    "intervalsMs": {
+      "n": 212,
+      "median": 100.076,
+      "p50": 100.073,
+      "p95": 150.068,
+      "p99": 350,
+      "max": 516.642,
+      "mean": 102.119,
+      "over33_4ms": 186,
+      "over50ms": 171,
+      "over100ms": 112,
+      "values": [
+        0,
+        350,
+        66.662,
+        116.613,
+        16.659,
+        100.116,
+        149.963,
+        133.255,
+        100.002,
+        33.309,
+        149.966,
+        133.373,
+        133.332,
+        66.659,
+        66.802,
+        133.342,
+        166.747,
+        83.096,
+        116.7,
+        33.519,
+        133.109,
+        150.055,
+        99.956,
+        33.411,
+        83.202,
+        50.049,
+        150.031,
+        133.407,
+        49.944,
+        83.27,
+        50.008,
+        99.999,
+        116.615,
+        133.287,
+        16.757,
+        133.358,
+        49.904,
+        100.026,
+        116.604,
+        150.05,
+        133.261,
+        16.714,
+        116.619,
+        150.001,
+        49.997,
+        83.387,
+        133.344,
+        16.59,
+        116.651,
+        116.675,
+        50.007,
+        116.669,
+        100.006,
+        50.037,
+        133.305,
+        83.32,
+        49.987,
+        150.022,
+        99.962,
+        133.332,
+        133.466,
+        133.258,
+        99.994,
+        50.013,
+        150.17,
+        33.095,
+        99.989,
+        133.372,
+        66.6,
+        66.66,
+        100.015,
+        133.384,
+        133.248,
+        116.677,
+        33.489,
+        83.173,
+        100.022,
+        150.041,
+        116.569,
+        16.709,
+        116.623,
+        150.068,
+        133.285,
+        133.311,
+        16.735,
+        83.281,
+        50.004,
+        133.339,
+        133.346,
+        133.316,
+        16.67,
+        99.983,
+        133.337,
+        150,
+        116.661,
+        16.668,
+        16.633,
+        100.08,
+        149.944,
+        133.325,
+        133.329,
+        16.645,
+        133.332,
+        149.996,
+        116.67,
+        66.748,
+        33.29,
+        49.928,
+        133.33,
+        150.055,
+        99.975,
+        16.635,
+        66.673,
+        83.383,
+        133.278,
+        133.343,
+        116.671,
+        66.634,
+        50.017,
+        150.031,
+        133.282,
+        133.449,
+        66.539,
+        66.679,
+        133.296,
+        150.092,
+        49.927,
+        83.342,
+        50.065,
+        83.22,
+        150.163,
+        66.523,
+        66.701,
+        133.318,
+        16.657,
+        116.626,
+        150.046,
+        83.298,
+        16.697,
+        133.303,
+        49.998,
+        83.509,
+        149.848,
+        116.638,
+        150.043,
+        33.34,
+        99.989,
+        133.303,
+        66.645,
+        83.306,
+        133.377,
+        16.657,
+        116.647,
+        50.004,
+        83.331,
+        150.02,
+        149.946,
+        16.709,
+        116.672,
+        83.383,
+        49.9,
+        133.39,
+        83.255,
+        50.03,
+        150.016,
+        133.34,
+        133.405,
+        66.526,
+        66.711,
+        149.992,
+        16.797,
+        116.615,
+        149.952,
+        49.978,
+        99.962,
+        116.707,
+        133.337,
+        133.245,
+        33.364,
+        99.957,
+        50.011,
+        100.073,
+        149.926,
+        133.38,
+        133.292,
+        133.302,
+        150.029,
+        99.982,
+        33.339,
+        83.397,
+        66.622,
+        133.361,
+        133.288,
+        49.967,
+        50.078,
+        49.912,
+        133.359,
+        150.221,
+        149.871,
+        49.966,
+        33.267,
+        16.637,
+        99.979,
+        150.047,
+        133.306,
+        83.343,
+        50.001,
+        166.658,
+        283.291,
+        33.338,
+        516.642,
+        466.686
+      ]
+    },
+    "crossCheck": {
+      "DrawFrame": 217,
+      "DCompPresenterPresent": 217,
+      "DisplayDrawAndSwap": 217
+    },
+    "note": "Display::FrameDisplayed 是 Chromium viz 显示合成器的真实窗口呈现完成事件；不是离屏 headless trace。"
+  },
+  "cleanup": {
+    "keptWork": false,
+    "homeRemoved": true,
+    "profileRemoved": true,
+    "shellExit": 0
+  },
+  "warnings": [],
+  "errors": [],
+  "isolation": {
+    "home": "D:\\skylight-retest-round-r3-p1-1-electron",
+    "profile": "D:\\rune-r3-work\\profiles\\p1-1-electron",
+    "instance": "",
+    "userDirsBefore": {
+      "C:\\Users\\Administrator\\AppData\\Roaming\\Skylight": {
+        "count": 82,
+        "sha256": "95886273208a88f8df4017839794a70d6e12dc78e8c315f7ad4aad0883d95bf6"
+      },
+      "C:\\Users\\Administrator\\AppData\\Local\\skylight": {
+        "count": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "C:\\Users\\Administrator\\AppData\\Local\\skylight-cli": {
+        "count": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "C:\\Users\\Administrator\\AppData\\Local\\dsh-serial-log": {
+        "count": 12,
+        "sha256": "bb3ea7b1f971581481a15210d82914b8933936110eb8d98462d7dbaf553f7453"
+      },
+      "C:\\Users\\Administrator\\.dsh": {
+        "count": 94768,
+        "sha256": "6648458665f07d991796b1e25a16465c7986120b484b048a2cdb40fa6f5fa395"
+      }
+    },
+    "userDirsAfter": {
+      "C:\\Users\\Administrator\\AppData\\Roaming\\Skylight": {
+        "count": 82,
+        "sha256": "95886273208a88f8df4017839794a70d6e12dc78e8c315f7ad4aad0883d95bf6"
+      },
+      "C:\\Users\\Administrator\\AppData\\Local\\skylight": {
+        "count": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "C:\\Users\\Administrator\\AppData\\Local\\skylight-cli": {
+        "count": 0,
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      },
+      "C:\\Users\\Administrator\\AppData\\Local\\dsh-serial-log": {
+        "count": 12,
+        "sha256": "bb3ea7b1f971581481a15210d82914b8933936110eb8d98462d7dbaf553f7453"
+      },
+      "C:\\Users\\Administrator\\.dsh": {
+        "count": 94768,
+        "sha256": "6648458665f07d991796b1e25a16465c7986120b484b048a2cdb40fa6f5fa395"
+      }
+    },
+    "realUserDirsUnchanged": true
+  },
+  "loadLoop": {
+    "ticks": 434,
+    "loopMs": 20012
+  },
+  "samplerStdErr": ""
+}

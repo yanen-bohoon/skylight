@@ -1,0 +1,19 @@
+﻿{
+  "path": "COM18",
+  "baudRate": 115200,
+  "bytesWritten": 0,
+  "fdBefore": 708,
+  "destroyMs": 0.2,
+  "firstStreamStillOpenAfterDestroy": true,
+  "reopenAfterDestroy": {
+    "ok": false,
+    "ms": 0.5,
+    "error": "Opening COM18: Access denied"
+  },
+  "lateCloseOfDestroyedHandle": "closed",
+  "reopenAfterLateClose": {
+    "ok": true,
+    "ms": 26,
+    "error": null
+  }
+}

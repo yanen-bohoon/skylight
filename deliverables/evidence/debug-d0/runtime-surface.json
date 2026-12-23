@@ -1,0 +1,62 @@
+{
+  "generatedAt": "2026-12-18T06:39:57.499Z",
+  "protocolVersion": 2,
+  "mcpServerVersion": "0.3.0",
+  "actionCount": 41,
+  "eventCount": 15,
+  "toolCount": 12,
+  "publicActions": 41,
+  "internalActions": [
+    "runs.create",
+    "runs.evidence"
+  ],
+  "shellActions": [
+    "devices.list",
+    "devices.state"
+  ],
+  "drivers": [
+    "serial-port-catalog",
+    "demo-probe",
+    "device-projection"
+  ],
+  "capabilities": [
+    {
+      "name": "port-catalog.read",
+      "action": "ports.list",
+      "entries": [
+        "shell"
+      ],
+      "requires": {},
+      "mcp": null
+    },
+    {
+      "name": "sim.probe",
+      "action": null,
+      "entries": [],
+      "requires": {},
+      "mcp": null
+    },
+    {
+      "name": "devices.list",
+      "action": null,
+      "entries": [
+        "shell"
+      ],
+      "requires": {
+        "humanTerminalInput": true
+      },
+      "mcp": null
+    },
+    {
+      "name": "devices.state",
+      "action": null,
+      "entries": [
+        "shell"
+      ],
+      "requires": {
+        "humanTerminalInput": true
+      },
+      "mcp": null
+    }
+  ]
+}

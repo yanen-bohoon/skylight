@@ -1,0 +1,181 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
+import { readFileSync } from 'node:fs';
+import {
+  actionButton, boot, byClass, createElement, emitData, findAll, flattenText, makeRouter, prepare,
+  renderPanel, sessionList, textOf,
+} from './client-harness.mjs';
+import {
+  LOG_OVERSCAN_ROWS, LOG_ROW_HEIGHT, LOG_FALLBACK_VIEWPORT_ROWS, computeLogViewport, trimmedScrollTop,
+} from '../client-src/lib/log-viewport.js';
+import { buildLogCopyText, copyRangeFromSelection, logSelectionText } from '../client-src/lib/log-copy.js';
+import { buildSessionView, visibleLines } from '../client-src/model/session-view.js';
+import { parseAnsiSegments } from '../client-src/lib/model-helpers.js';
+
+/**
+ * 视口渲染的承诺，以及它不许换走的东西。
+ *
+ * 承诺一：同一可视高度下，200 行与 2 万行的单次重绘**与整帧**（含可见行投影）都
+ *        与缓冲无关——不只是「画多少行」那一半（review B3）。
+ * 承诺二：窗口永远跟着真实滚动位置走；「自动滚动」只决定贴不贴尾，关掉它不许空白
+ *        （review B1）。
+ * 承诺三：拖选 / Ctrl+A 复制的是模型全文，不是画出来的那几十行（review B2）。
+ * 承诺四：锚定、计数、跳到底部、clear、搜索/过滤/暂停、长行全文，一条都不许退化。
+ *
+ * 2 万行今天还进不了模型（MAX_LOG_LINES = 2000，缓冲上限在另一张卡），所以规模
+ * 用例拿「合成会话 / 合成记录」直接喂渲染函数与 buildSessionView：那正是成本发生
+ * 的地方。
+ */
+
+/** 一帧的预算（60 Hz，和聊天 UI 共用主线程）。 */
+const FRAME_BUDGET_MS = 8;
+
+// ui/log-view.js 在 bundle 里从 loader 边界拿 h；单独 import 它时由测试把 h 放进
+// 全局，这样才能对合成会话调渲染函数（client-src-isolation 也是这么单独 import 的）。
+globalThis.h = createElement;
+const { renderLogViewport, applyLogScrollWriteBack, observeLogResize, syncLogScrollWriteBacks } = await import('../client-src/ui/log-view.js');
+
+const syntheticBooted = boot({ router: makeRouter() });
+syntheticBooted.locales.setActive('zh');
+const syntheticT = syntheticBooted.locales.service.bind('serialLog');
+
+const lineOf = (index, chars = 1000) => `T: #${index} ${'A'.repeat(Math.max(0, chars - 8 - String(index).length))}`;
+
+function median(values) {
+  const sorted = [...values].sort((left, right) => left - right);
+  return sorted[Math.floor(sorted.length / 2)];
+}
+
+/** 合成行的下标直接写进文本，缩放/抽样都靠它对齐。 */
+function syntheticLine(index) {
+  const text = index % 500 === 0 ? `L${index} needle` : `L${index} ${'x'.repeat(24)}`;
+  return { id: 900000 + index, text, hostTime: index, source: 'device' };
+}
+
+function syntheticSession(lineCount, overrides = {}) {
+  const visibleLines = Array.from({ length: lineCount }, (_, index) => syntheticLine(index));
+  return {
+    id: 'syn',
+    path: 'COM18',
+    visibleLines,
+    lineCount,
+    logScrollTop: 0,
+    logViewportHeight: 0,
+    logRowHeight: LOG_ROW_HEIGHT,
+    logTrimToken: 0,
+    logFollow: true,
+    logFollowing: true,
+    selectedLineIds: [],
+    search: '',
+    // 单元里单独 import 的 log-view 拿不到 bundle 的 ESP 解析器；rawMode 让它走
+    // 纯文本路径，高亮/裁剪这些和 ESP 前缀无关的逻辑照旧被覆盖。
+    rawMode: true,
+    hexView: false,
+    ...overrides,
+  };
+}
+
+function renderSynthetic(session) {
+  return renderLogViewport({
+    t: syntheticT,
+    logModel: syntheticBooted.logModel,
+    session,
+    emptyNode: null,
+    children: null,
+    logRefs: new Map(),
+  });
+}
+
+function paintedRows(tree) {
+  return byClass(tree, 'dsl-log-row').filter(node => node.props['data-dsl-line'] !== undefined);
+}
+
+function paintedIndexes(tree) {
+  return paintedRows(tree)
+    .map(row => Number(row.props['data-dsl-index']))
+    .filter(index => Number.isInteger(index) && index >= 0);
+}
+
+function hintAbove(tree) {
+  return byClass(tree, 'dsl-log-hint-top')[0];
+}
+
+function hintBelow(tree) {
+  return byClass(tree, 'dsl-log-hint-bottom')[0];
+}
+
+/**
+ * 视口里出现的每一行都必须真的在 DOM 里。
+ *
+ * 这是「不许空白」的判据：按滚动位置算出应该看得见的行号区间，逐个核对是否被画
+ * 出来。B1（关掉自动滚动整屏白）就是这里 missing 17/18。
+ */
+function viewportCoverage(session) {
+  const lineCount = session.visibleLines.length;
+  const rowHeight = session.logRowHeight || LOG_ROW_HEIGHT;
+  const height = session.logViewportHeight > 0 ? session.logViewportHeight : LOG_FALLBACK_VIEWPORT_ROWS * rowHeight;
+  const scrollTop = session.logScrollTop > 0 ? session.logScrollTop : 0;
+  const visibleStart = Math.min(Math.max(0, lineCount - 1), Math.floor(scrollTop / rowHeight));
+  const visibleEnd = Math.min(lineCount, Math.max(visibleStart + 1, Math.ceil((scrollTop + height) / rowHeight)));
+  return { visibleStart, visibleEnd, expected: Math.max(0, visibleEnd - visibleStart) };
+}
+
+function assertViewportFilled(session, tree, label) {
+  const { visibleStart, visibleEnd, expected } = viewportCoverage(session);
+  const painted = new Set(paintedIndexes(tree));
+  const missing = [];
+  for (let index = visibleStart; index < visibleEnd; index += 1) {
+    if (!painted.has(index)) missing.push(index);
+  }
+  assert.deepEqual(
+    missing,
+    [],
+    `${label}: ${missing.length}/${expected} 行视口里没有节点（空白）`,
+  );
+}
+test('2 万行连续滚动 3 秒：单帧 ≤ 8ms，且每帧都有 overscan、视口不缺行', () => {
+  const lineCount = 20000;
+  const viewportHeight = 600;
+  const maxTop = lineCount * LOG_ROW_HEIGHT - viewportHeight;
+  const frames = 180; // 60 Hz × 3 s
+  const session = syntheticSession(lineCount, { logFollowing: false, logFollow: false });
+  const times = [];
+  const rowCounts = new Set();
+  for (let frame = 0; frame < frames; frame += 1) {
+    const scrollTop = Math.round((maxTop * frame) / (frames - 1));
+    const scrolled = { ...session, logScrollTop: scrollTop, logViewportHeight: viewportHeight };
+    const started = performance.now();
+    const tree = renderSynthetic(scrolled);
+    times.push(performance.now() - started);
+    const rows = paintedRows(tree);
+    rowCounts.add(rows.length);
+    assertViewportFilled(scrolled, tree, `scroll frame ${frame}`);
+    // overscan 不是装饰：屏幕上下都必须多画几行，否则滚动时会先露一帧空白。
+    const viewportStart = Math.floor(scrollTop / LOG_ROW_HEIGHT);
+    const viewportEnd = Math.min(lineCount, Math.ceil((scrollTop + viewportHeight) / LOG_ROW_HEIGHT));
+    assert.ok(
+      viewportStart === 0 || Number(rows[0].props['data-dsl-index']) < viewportStart,
+      `frame ${frame} starts painting at ${rows[0].props['data-dsl-index']}, the viewport starts at ${viewportStart}: no overscan above`,
+    );
+    assert.ok(
+      viewportEnd >= lineCount || Number(rows.at(-1).props['data-dsl-index']) >= viewportEnd - 1,
+      `frame ${frame} stops painting at ${rows.at(-1).props['data-dsl-index']}, the viewport ends at ${viewportEnd}: no overscan below`,
+    );
+  }
+  const worst = Math.max(...times);
+  const visibleRows = Math.ceil(viewportHeight / LOG_ROW_HEIGHT);
+  console.log(`[viewport-bench] 2 万行滚动 180 帧：median ${median(times).toFixed(3)}ms，`
+    + `p95 ${[...times].sort((left, right) => left - right)[Math.ceil(0.95 * times.length) - 1].toFixed(3)}ms，`
+    + `worst ${worst.toFixed(3)}ms`);
+  assert.ok(
+    worst <= FRAME_BUDGET_MS,
+    `worst scroll frame ${worst.toFixed(2)}ms over ${frames} frames exceeds ${FRAME_BUDGET_MS}ms`,
+  );
+  for (const count of rowCounts) {
+    assert.ok(
+      count <= visibleRows + 1 + 2 * LOG_OVERSCAN_ROWS && count >= visibleRows,
+      `painted ${count} rows per frame, expected about ${visibleRows + 2 * LOG_OVERSCAN_ROWS}`,
+    );
+  }
+});

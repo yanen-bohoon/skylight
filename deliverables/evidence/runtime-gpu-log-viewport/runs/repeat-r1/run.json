@@ -1,0 +1,3204 @@
+{
+  "schema": "skylight-gpu-log-viewport-run/1",
+  "runTag": "repeat-r1",
+  "condition": "repeat",
+  "overscan": 8,
+  "content": "repeat",
+  "label": "B",
+  "startedAt": "2026-12-18T05:24:09.284Z",
+  "finishedAt": "2026-12-18T05:24:59.620Z",
+  "stopReason": null,
+  "config": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-log-viewport\\scripts\\runtime-gpu-log-viewport\\config.json",
+    "sha256": "45d079aa346a91de92073cadac9fb816a9436332a721d8ca7459d6d769bc0ffb",
+    "runConfig": {
+      "path": "run-config.json",
+      "sha256": "a75a3fc45cbb546f661afd1abd3d70e3fe116a438f3fb0fa547fabdeba8f06c8",
+      "input": {
+        "linePrefix": "B",
+        "idWidth": 8,
+        "separator": " ",
+        "fillerChar": "x",
+        "fillerLength": 68,
+        "lineEnding": "\r\n",
+        "lineBytes": 80,
+        "lineStyle": "repeat",
+        "repeatChar": "A"
+      },
+      "logViewport": {
+        "phases": {
+          "idleMs": 8000,
+          "emptyLogSettleMs": 3000,
+          "feedCount": 1000,
+          "feedDelayMs": 2,
+          "feedSettleMs": 3000,
+          "topSettleMs": 1500,
+          "scrollSettleMs": 2000,
+          "measureMs": 3000,
+          "screenshotSettleMs": 800
+        },
+        "scroll": {
+          "stepPx": 270,
+          "intervalMs": 40,
+          "maxSteps": 500,
+          "note": "顶部→每 40ms 固定 270px（10 行）→到底；到底后停稳 2s，再采样 3s。每轮记录目标/实际 scrollTop 与逐帧 painted/visible 区间。"
+        },
+        "window": {
+          "width": 1280,
+          "height": 820,
+          "contentPixels": "1280x820",
+          "dpr": 1,
+          "scaleFactor": 1,
+          "display": "1920x1080",
+          "note": "与 shell/main.mjs 默认窗口一致；每轮实测 contentBounds/innerWidth/devicePixelRatio。"
+        }
+      }
+    }
+  },
+  "snapshot": {
+    "path": "<temp>",
+    "label": "B",
+    "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+    "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+    "createdAt": "2026-12-18T05:00:44.074Z",
+    "files": 163,
+    "packageVersion": "0.4.0",
+    "variant": null,
+    "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9"
+  },
+  "runtimePerf": {
+    "root": "<repo>/scripts/runtime-perf",
+    "fixtureSha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9"
+  },
+  "scripts": [
+    {
+      "name": "run.mjs",
+      "sha256": "1e9040928717da336808d03ceb7959eb736d295525a5bdcf33aec79e7818937f"
+    },
+    {
+      "name": "shell-probe.mjs",
+      "sha256": "6b593523972d4cb9c0b29c50bd8574e424b85ce1e2de6927610ec10dd297eccd"
+    },
+    {
+      "name": "fixture-log-viewport.mjs",
+      "sha256": "7e25ef157220d298d0579fbac85001c5f7f3e138187e838eea1b22e1fc854014"
+    },
+    {
+      "name": "prepare.mjs",
+      "sha256": "3164f749baacb290898a81daed4660cc0ec6dbe9e517c4aaff56046a47792886"
+    },
+    {
+      "name": "config.json",
+      "sha256": "45d079aa346a91de92073cadac9fb816a9436332a721d8ca7459d6d769bc0ffb"
+    }
+  ],
+  "electron": {
+    "exe": "<repo>/node_modules/electron/dist/electron.exe",
+    "packageElectron": "44.12.2"
+  },
+  "environment": {
+    "capturedAt": "2026-12-18T05:24:11.230Z",
+    "os": {
+      "cpu": {
+        "name": "AMD Ryzen Threadripper 1950X 16-Core Processor ",
+        "cores": 16,
+        "logical": 32
+      },
+      "gpu": [
+        {
+          "Name": "GameViewer Virtual Display Adapter",
+          "DriverVersion": "15.6.5.199",
+          "AdapterRAM": null,
+          "VideoModeDescription": null,
+          "CurrentHorizontalResolution": null,
+          "CurrentVerticalResolution": null
+        },
+        {
+          "Name": "AMD Radeon R5 430",
+          "DriverVersion": "27.20.11044.3005",
+          "AdapterRAM": 2147483648,
+          "VideoModeDescription": "1920 x 1080 x 4294967296 种颜色",
+          "CurrentHorizontalResolution": 1920,
+          "CurrentVerticalResolution": 1080
+        }
+      ],
+      "primaryScreen": {
+        "height": 1080,
+        "width": 1920
+      },
+      "computer": {
+        "manufacturer": "ASUS",
+        "memoryBytes": 34227937280,
+        "model": "System Product Name"
+      },
+      "monitors": [
+        {
+          "Name": "默认监视器",
+          "ScreenWidth": null,
+          "ScreenHeight": null
+        },
+        {
+          "Name": "通用即插即用监视器",
+          "ScreenWidth": null,
+          "ScreenHeight": null
+        }
+      ],
+      "os": {
+        "caption": "Microsoft Windows 10 企业版 LTSC",
+        "build": "19044",
+        "version": "10.0.19044"
+      }
+    },
+    "node": "v24.15.0",
+    "platform": "win32",
+    "arch": "x64",
+    "cpus": 32,
+    "totalmem": 34227937280,
+    "release": "10.0.19044",
+    "controllerPid": 62992
+  },
+  "launch": {
+    "shellProbe": "shell-probe.mjs",
+    "fixture": "fixture-log-viewport.mjs",
+    "env": {
+      "SKYLIGHT_HOME": "<temp>",
+      "USERPROFILE": "<temp>",
+      "APPDATA": "<temp>/roaming",
+      "LOCALAPPDATA": "<temp>/local",
+      "TEMP": "<temp>",
+      "TMP": "<temp>",
+      "SKYLIGHT_ALLOWED_PROJECTS": "baseline-main"
+    },
+    "switches": [],
+    "contentPixels": "1280x820"
+  },
+  "home": "<temp>",
+  "phases": [
+    {
+      "name": "run-start",
+      "note": "controller start",
+      "at": 1797571451326,
+      "atIso": "2026-12-18T05:24:11.326Z",
+      "condition": "repeat",
+      "overscan": 8,
+      "content": "repeat",
+      "intervalMs": 500,
+      "idleMs": 8000,
+      "feedCount": 1000,
+      "feedDelay": 2,
+      "feedSettleMs": 3000,
+      "topSettleMs": 1500,
+      "scrollSettleMs": 2000,
+      "measureMs": 3000,
+      "scrollStepPx": 270,
+      "scrollIntervalMs": 40
+    },
+    {
+      "name": "host-ready",
+      "note": "Host fixture ready",
+      "at": 1797571451683,
+      "atIso": "2026-12-18T05:24:11.683Z",
+      "hostPid": 8984
+    },
+    {
+      "name": "session-created",
+      "note": "Host serial.open (simulated transport)",
+      "at": 1797571451720,
+      "atIso": "2026-12-18T05:24:11.720Z",
+      "sessionId": "serial-log-1"
+    },
+    {
+      "name": "sampler-start",
+      "note": "PowerShell sampler emitted first sample",
+      "at": 1797571452276,
+      "atIso": "2026-12-18T05:24:12.276Z",
+      "samplerPid": 68480,
+      "intervalMs": 500
+    },
+    {
+      "name": "shell-spawn",
+      "note": "shell spawned",
+      "at": 1797571453310,
+      "atIso": "2026-12-18T05:24:13.310Z",
+      "pid": 22988,
+      "debugPort": 64220,
+      "factsPort": 64221,
+      "userData": "<temp>/ud"
+    },
+    {
+      "name": "first-mount",
+      "note": "frontend mount / DOM ready",
+      "at": 1797571454466,
+      "atIso": "2026-12-18T05:24:14.466Z",
+      "mountedMs": 1155.5638999999992,
+      "pid": 22988
+    },
+    {
+      "name": "frontend-ready",
+      "note": "client.js loaded",
+      "at": 1797571454727,
+      "atIso": "2026-12-18T05:24:14.727Z",
+      "readyMs": 1416.6497
+    },
+    {
+      "name": "idle-start",
+      "note": "idle before opening the session row",
+      "at": 1797571455013,
+      "atIso": "2026-12-18T05:24:15.013Z"
+    },
+    {
+      "name": "idle-end",
+      "note": "idle complete",
+      "at": 1797571463018,
+      "atIso": "2026-12-18T05:24:23.018Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logExists": true,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "session-open",
+      "note": "session row clicked and log viewport mounted",
+      "at": 1797571463536,
+      "atIso": "2026-12-18T05:24:23.536Z",
+      "clicked": true,
+      "rows": [
+        "baseline-main1",
+        "humanlog viewport simulated serialBENCH-SIMULATED · 921600"
+      ]
+    },
+    {
+      "name": "empty-log-start",
+      "note": "empty log viewport settled start",
+      "at": 1797571463536,
+      "atIso": "2026-12-18T05:24:23.536Z"
+    },
+    {
+      "name": "empty-log-end",
+      "note": "empty log viewport settled end",
+      "at": 1797571466554,
+      "atIso": "2026-12-18T05:24:26.554Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logExists": true,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "feed-start",
+      "note": "feed injection start",
+      "at": 1797571466560,
+      "atIso": "2026-12-18T05:24:26.560Z",
+      "count": 1000,
+      "delayMs": 2,
+      "bytes": 80000,
+      "content": "repeat"
+    },
+    {
+      "name": "feed-end",
+      "note": "feed injection complete",
+      "at": 1797571481739,
+      "atIso": "2026-12-18T05:24:41.739Z",
+      "count": 1000,
+      "delayMs": 2,
+      "bytes": 80000,
+      "content": "repeat",
+      "startedAt": 1797571466560,
+      "endedAt": 1797571481739,
+      "elapsedMs": 15179,
+      "injectedBytes": 80000,
+      "deliveredBytes": 80000,
+      "queuedChunks": 0,
+      "lineStyle": "repeat"
+    },
+    {
+      "name": "feed-ui-ready",
+      "note": "log viewport reflects all injected lines",
+      "at": 1797571481946,
+      "atIso": "2026-12-18T05:24:41.946Z",
+      "waitedMs": 207
+    },
+    {
+      "name": "feed-settle-start",
+      "note": "post-feed settle start",
+      "at": 1797571481946,
+      "atIso": "2026-12-18T05:24:41.946Z"
+    },
+    {
+      "name": "feed-settle-end",
+      "note": "post-feed settle end",
+      "at": 1797571484958,
+      "atIso": "2026-12-18T05:24:44.958Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logExists": true,
+        "logRows": 29,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "top-settled",
+      "note": "scrollTop reset to top",
+      "at": 1797571484979,
+      "atIso": "2026-12-18T05:24:44.979Z",
+      "waitedMs": 9
+    },
+    {
+      "name": "top-measure-start",
+      "note": "top settled measurement start",
+      "at": 1797571484979,
+      "atIso": "2026-12-18T05:24:44.979Z"
+    },
+    {
+      "name": "top-measure-end",
+      "note": "top settled measurement end",
+      "at": 1797571487989,
+      "atIso": "2026-12-18T05:24:47.989Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logExists": true,
+        "logRows": 29,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "scroll-start",
+      "note": "fixed-step scroll trajectory start",
+      "at": 1797571488001,
+      "atIso": "2026-12-18T05:24:48.001Z",
+      "stepPx": 270,
+      "intervalMs": 40
+    },
+    {
+      "name": "scroll-end",
+      "note": "fixed-step scroll trajectory end",
+      "at": 1797571491984,
+      "atIso": "2026-12-18T05:24:51.984Z",
+      "max": 26451,
+      "completed": true,
+      "steps": 98,
+      "scrollStartAt": 34355,
+      "scrollEndAt": 38276.700000047684,
+      "scrollStartWall": 1797571488061,
+      "scrollEndWall": 1797571491983,
+      "actualEnd": 26451,
+      "rowHeight": 27,
+      "lineCount": 1000,
+      "lineCountFromHints": 1000,
+      "lineCountFromHeight": 1000
+    },
+    {
+      "name": "scroll-measure-start",
+      "note": "bottom settled measurement start",
+      "at": 1797571493991,
+      "atIso": "2026-12-18T05:24:53.991Z"
+    },
+    {
+      "name": "scroll-measure-end",
+      "note": "bottom settled measurement end",
+      "at": 1797571497004,
+      "atIso": "2026-12-18T05:24:57.004Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logExists": true,
+        "logRows": 29,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "run-end",
+      "note": "measurement complete",
+      "at": 1797571498067,
+      "atIso": "2026-12-18T05:24:58.067Z",
+      "validation": {
+        "ok": true,
+        "checks": [
+          {
+            "name": "feed-delivered-1000-lines",
+            "ok": true,
+            "detail": {
+              "feed": {
+                "count": 1000,
+                "delayMs": 2,
+                "bytes": 80000,
+                "content": "repeat",
+                "startedAt": 1797571466560,
+                "endedAt": 1797571481739,
+                "elapsedMs": 15179,
+                "injectedBytes": 80000,
+                "deliveredBytes": 80000,
+                "queuedChunks": 0,
+                "lineStyle": "repeat"
+              }
+            }
+          },
+          {
+            "name": "feed-ui-line-count",
+            "ok": true,
+            "detail": {
+              "lineCountExpected": 1000
+            }
+          },
+          {
+            "name": "top-scrolltop-zero",
+            "ok": true,
+            "detail": {
+              "scrollTop": 0
+            }
+          },
+          {
+            "name": "top-painted-from-zero",
+            "ok": true,
+            "detail": {
+              "paintedStart": 0
+            }
+          },
+          {
+            "name": "top-line-count",
+            "ok": true,
+            "detail": {
+              "lineCountExpected": 1000
+            }
+          },
+          {
+            "name": "bottom-at-end",
+            "ok": true,
+            "detail": {
+              "scrollTop": 26451,
+              "clientHeight": 553,
+              "scrollHeight": 27004
+            }
+          },
+          {
+            "name": "bottom-painted-to-end",
+            "ok": true,
+            "detail": {
+              "paintedEnd": 1000
+            }
+          },
+          {
+            "name": "bottom-last-visible",
+            "ok": true,
+            "detail": {
+              "lastVisible": 999
+            }
+          },
+          {
+            "name": "scroll-completed",
+            "ok": true,
+            "detail": {
+              "completed": true,
+              "actualEnd": 26451,
+              "max": 26451
+            }
+          },
+          {
+            "name": "scroll-monotonic",
+            "ok": true,
+            "detail": {
+              "monotonic": true
+            }
+          },
+          {
+            "name": "snapshot-integrity-before",
+            "ok": true,
+            "detail": {
+              "checked": 163,
+              "changed": [],
+              "variantModifiedPaths": []
+            }
+          },
+          {
+            "name": "snapshot-integrity-after",
+            "ok": true,
+            "detail": {
+              "checked": 163,
+              "changed": [],
+              "variantModifiedPaths": []
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "facts": [
+    {
+      "at": 1797571454998,
+      "phase": "ready",
+      "path": "facts/ready.json",
+      "sha256": "0cc118ea502a18f8a88ff05f51e99a0c83ee0ad88948baf49d47cf3f3d65e216",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      }
+    },
+    {
+      "at": 1797571463021,
+      "phase": "idle-end",
+      "path": "facts/idle-end.json",
+      "sha256": "6899fb491d6d877ee1ad591f21dc601cbfcd2a5f46f2f8c8e345ad6fac2f58b0",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      },
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.338131,
+            "percentCPUUsage": 0.03124701188712597,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 22988,
+          "type": "Browser",
+          "creationTime": 1797571453303.553,
+          "memory": {
+            "workingSetSize": 121672,
+            "peakWorkingSetSize": 127192,
+            "privateBytes": 86780
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.831342,
+            "percentCPUUsage": 0.14164104839733288,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61820,
+          "type": "GPU",
+          "creationTime": 1797571453546.974,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 135412,
+            "peakWorkingSetSize": 137780,
+            "privateBytes": 204228
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.200623,
+            "percentCPUUsage": 4.208028994130205e-05,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61428,
+          "type": "Utility",
+          "creationTime": 1797571453550.065,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55380,
+            "peakWorkingSetSize": 56272,
+            "privateBytes": 12256
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.809038,
+            "percentCPUUsage": 0.04346825721195207,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53300,
+          "type": "Tab",
+          "creationTime": 1797571453725.884,
+          "memory": {
+            "workingSetSize": 111244,
+            "peakWorkingSetSize": 111456,
+            "privateBytes": 48652
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797571466556,
+      "phase": "empty-log-end",
+      "path": "facts/empty-log-end.json",
+      "sha256": "9dc692a7cc057e9b8b785dc2454cb6f4330ec80727df7a529a4cc9964e42d16c",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      },
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.371527,
+            "percentCPUUsage": 0.02952048464934798,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 22988,
+          "type": "Browser",
+          "creationTime": 1797571453303.553,
+          "memory": {
+            "workingSetSize": 121384,
+            "peakWorkingSetSize": 127192,
+            "privateBytes": 86324
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.868965,
+            "percentCPUUsage": 0.03325687749008915,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61820,
+          "type": "GPU",
+          "creationTime": 1797571453546.974,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 135924,
+            "peakWorkingSetSize": 137780,
+            "privateBytes": 230896
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.203302,
+            "percentCPUUsage": 0.0023680999278414584,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61428,
+          "type": "Utility",
+          "creationTime": 1797571453550.065,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55408,
+            "peakWorkingSetSize": 56272,
+            "privateBytes": 12264
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.850665,
+            "percentCPUUsage": 0.03679617449195521,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53300,
+          "type": "Tab",
+          "creationTime": 1797571453725.884,
+          "memory": {
+            "workingSetSize": 111564,
+            "peakWorkingSetSize": 111568,
+            "privateBytes": 48720
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797571484961,
+      "phase": "feed-settle-end",
+      "path": "facts/feed-settle-end.json",
+      "sha256": "dd4d8bff9fc744a782f2d298344eaa057aabe868d69761632d7baac45a8b73d8",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      },
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.748063,
+            "percentCPUUsage": 0.06393004197729113,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 22988,
+          "type": "Browser",
+          "creationTime": 1797571453303.553,
+          "memory": {
+            "workingSetSize": 119508,
+            "peakWorkingSetSize": 127192,
+            "privateBytes": 83388
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.917796,
+            "percentCPUUsage": 0.1780752648516222,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61820,
+          "type": "GPU",
+          "creationTime": 1797571453546.974,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 141304,
+            "peakWorkingSetSize": 141472,
+            "privateBytes": 269728
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.203976,
+            "percentCPUUsage": 0.00011443483913191755,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61428,
+          "type": "Utility",
+          "creationTime": 1797571453550.065,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55412,
+            "peakWorkingSetSize": 56272,
+            "privateBytes": 12268
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.944453,
+            "percentCPUUsage": 0.35549303557001727,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53300,
+          "type": "Tab",
+          "creationTime": 1797571453725.884,
+          "memory": {
+            "workingSetSize": 175916,
+            "peakWorkingSetSize": 176132,
+            "privateBytes": 109672
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797571487991,
+      "phase": "top-measure-end",
+      "path": "facts/top-measure-end.json",
+      "sha256": "6ed5347c64e59162351a7458174ba01173c23fbbca271cd92765408501a13b10",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      },
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.770962,
+            "percentCPUUsage": 0.023622178831622834,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 22988,
+          "type": "Browser",
+          "creationTime": 1797571453303.553,
+          "memory": {
+            "workingSetSize": 119160,
+            "peakWorkingSetSize": 127192,
+            "privateBytes": 83108
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.950899,
+            "percentCPUUsage": 0.03414849017520405,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61820,
+          "type": "GPU",
+          "creationTime": 1797571453546.974,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 141316,
+            "peakWorkingSetSize": 141472,
+            "privateBytes": 297688
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.203976,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61428,
+          "type": "Utility",
+          "creationTime": 1797571453550.065,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55412,
+            "peakWorkingSetSize": 56272,
+            "privateBytes": 12268
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.98821,
+            "percentCPUUsage": 0.04513837883516843,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53300,
+          "type": "Tab",
+          "creationTime": 1797571453725.884,
+          "memory": {
+            "workingSetSize": 176024,
+            "peakWorkingSetSize": 176132,
+            "privateBytes": 109740
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797571497005,
+      "phase": "scroll-measure-end",
+      "path": "facts/scroll-measure-end.json",
+      "sha256": "efe1366c7a33522bf002ad8c84e32e24c2b783f3999b23f07824cde47d911533",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      },
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.866618,
+            "percentCPUUsage": 0.03316067337715708,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 22988,
+          "type": "Browser",
+          "creationTime": 1797571453303.553,
+          "memory": {
+            "workingSetSize": 119996,
+            "peakWorkingSetSize": 127192,
+            "privateBytes": 83796
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.767232,
+            "percentCPUUsage": 0.28299519126609324,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61820,
+          "type": "GPU",
+          "creationTime": 1797571453546.974,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 141580,
+            "peakWorkingSetSize": 141740,
+            "privateBytes": 325992
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.203976,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61428,
+          "type": "Utility",
+          "creationTime": 1797571453550.065,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55412,
+            "peakWorkingSetSize": 56272,
+            "privateBytes": 12268
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 4.522705,
+            "percentCPUUsage": 0.5319591563860877,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53300,
+          "type": "Tab",
+          "creationTime": 1797571453725.884,
+          "memory": {
+            "workingSetSize": 173372,
+            "peakWorkingSetSize": 178016,
+            "privateBytes": 106880
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797571498068,
+      "phase": "run-end",
+      "path": "facts/run-end.json",
+      "sha256": "14065aed673305af4058af9e209348ef865fec24a866f1cb16e1b9fdd9e980b4",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfo": {
+        "displayType": null,
+        "glRenderer": null,
+        "glVendor": null,
+        "glVersion": null,
+        "glImplementationParts": null,
+        "skiaBackendType": null,
+        "inProcessGpu": null
+      },
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.933225,
+            "percentCPUUsage": 0.19597469096921133,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 22988,
+          "type": "Browser",
+          "creationTime": 1797571453303.553,
+          "memory": {
+            "workingSetSize": 120364,
+            "peakWorkingSetSize": 127192,
+            "privateBytes": 83572
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.811064,
+            "percentCPUUsage": 0.12896619903963846,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61820,
+          "type": "GPU",
+          "creationTime": 1797571453546.974,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 150284,
+            "peakWorkingSetSize": 154388,
+            "privateBytes": 373868
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.203976,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 61428,
+          "type": "Utility",
+          "creationTime": 1797571453550.065,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55412,
+            "peakWorkingSetSize": 56272,
+            "privateBytes": 12268
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 4.556117,
+            "percentCPUUsage": 0.09831065271776639,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53300,
+          "type": "Tab",
+          "creationTime": 1797571453725.884,
+          "memory": {
+            "workingSetSize": 174136,
+            "peakWorkingSetSize": 178016,
+            "privateBytes": 107468
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "name": "bottom",
+      "kind": "cdp-page-capture",
+      "path": "screenshots/bottom-cdp.png",
+      "bytes": 50407,
+      "sha256": "ea537623b82114e6b87e4996dfe8e3f8f96a065731a36731c9e56a3aae8cdbb9",
+      "png": {
+        "width": 1280,
+        "height": 820
+      },
+      "at": 1797571497109
+    },
+    {
+      "name": "top",
+      "kind": "cdp-page-capture",
+      "path": "screenshots/top-cdp.png",
+      "bytes": 51878,
+      "sha256": "718fb4a11809f1ca42468ccb42460b4b8b87e917681e6ef5d264ca19b3ee0d62",
+      "png": {
+        "width": 1280,
+        "height": 820
+      },
+      "at": 1797571497982
+    }
+  ],
+  "states": {
+    "emptyLog": {
+      "t": 12846,
+      "scrollTop": 0,
+      "clientHeight": 573,
+      "scrollHeight": 573,
+      "scrollLineCount": 21,
+      "hintAbove": 0,
+      "hintBelow": 0,
+      "lineCountExpected": 21,
+      "lineCountObserved": 0,
+      "rowHeight": null,
+      "paintedStart": null,
+      "paintedEnd": null,
+      "paintedCount": 0,
+      "contiguous": false,
+      "visibleStart": 0,
+      "visibleEnd": 21,
+      "visibleCount": 0,
+      "visibleRows": [],
+      "firstRowText": null,
+      "lastRowText": null,
+      "font": null,
+      "fontSize": null,
+      "lineHeight": null,
+      "fontFamily": null,
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 209.84375,
+        "width": 978,
+        "height": 573.15625
+      },
+      "clientWidth": 978,
+      "columns": "0",
+      "lineHeightAttr": "0",
+      "following": null,
+      "visibleTextSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "feedUiReady": {
+      "t": 28238.89999985695,
+      "scrollTop": 26451,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 979,
+      "hintBelow": 0,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 971,
+      "paintedEnd": 1000,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 979,
+      "visibleEnd": 1000,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 979,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 980,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 981,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 982,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 983,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 984,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 985,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 986,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 987,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 988,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 989,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 990,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 991,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 992,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 993,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 994,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 995,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 996,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 997,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 998,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 999,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 229.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "true",
+      "visibleTextSha256": "3f1289247714f42eaf024d3c911fab9b0d464ecbfec83b02704b43004fc26095"
+    },
+    "feedSettled": {
+      "t": 31249.89999985695,
+      "scrollTop": 26451,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 979,
+      "hintBelow": 0,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 971,
+      "paintedEnd": 1000,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 979,
+      "visibleEnd": 1000,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 979,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 980,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 981,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 982,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 983,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 984,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 985,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 986,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 987,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 988,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 989,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 990,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 991,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 992,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 993,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 994,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 995,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 996,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 997,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 998,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 999,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 229.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "true",
+      "visibleTextSha256": "3f1289247714f42eaf024d3c911fab9b0d464ecbfec83b02704b43004fc26095"
+    },
+    "topSettled": {
+      "t": 31270.200000047684,
+      "scrollTop": 0,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 0,
+      "hintBelow": 979,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 0,
+      "paintedEnd": 29,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 0,
+      "visibleEnd": 21,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 0,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 1,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 2,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 3,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 4,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 5,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 6,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 7,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 8,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 9,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 10,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 11,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 12,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 13,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 14,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 15,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 16,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 17,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 18,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 19,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 20,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 209.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "false",
+      "visibleTextSha256": "259dd8f4f027372932f5266d6e39df63e571ce392e80d72ceda1a846490e461b"
+    },
+    "topMeasured": {
+      "t": 34280.39999985695,
+      "scrollTop": 0,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 0,
+      "hintBelow": 979,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 0,
+      "paintedEnd": 29,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 0,
+      "visibleEnd": 21,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 0,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 1,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 2,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 3,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 4,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 5,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 6,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 7,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 8,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 9,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 10,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 11,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 12,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 13,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 14,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 15,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 16,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 17,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 18,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 19,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 20,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 209.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "false",
+      "visibleTextSha256": "259dd8f4f027372932f5266d6e39df63e571ce392e80d72ceda1a846490e461b"
+    },
+    "bottomSettled": {
+      "t": 40284.200000047684,
+      "scrollTop": 26451,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 979,
+      "hintBelow": 0,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 971,
+      "paintedEnd": 1000,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 979,
+      "visibleEnd": 1000,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 979,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 980,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 981,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 982,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 983,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 984,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 985,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 986,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 987,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 988,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 989,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 990,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 991,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 992,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 993,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 994,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 995,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 996,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 997,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 998,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 999,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 229.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "true",
+      "visibleTextSha256": "3f1289247714f42eaf024d3c911fab9b0d464ecbfec83b02704b43004fc26095"
+    },
+    "bottomMeasured": {
+      "t": 43295.5,
+      "scrollTop": 26451,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 979,
+      "hintBelow": 0,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 971,
+      "paintedEnd": 1000,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 979,
+      "visibleEnd": 1000,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 979,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 980,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 981,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 982,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 983,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 984,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 985,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 986,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 987,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 988,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 989,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 990,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 991,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 992,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 993,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 994,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 995,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 996,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 997,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 998,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 999,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 229.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "true",
+      "visibleTextSha256": "3f1289247714f42eaf024d3c911fab9b0d464ecbfec83b02704b43004fc26095"
+    },
+    "bottomBeforeScreenshot": {
+      "t": 43404.700000047684,
+      "scrollTop": 26451,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 979,
+      "hintBelow": 0,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 971,
+      "paintedEnd": 1000,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 979,
+      "visibleEnd": 1000,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 979,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 980,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 981,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 982,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 983,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 984,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 985,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 986,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 987,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 988,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 989,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 990,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 991,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 992,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 993,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 994,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 995,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 996,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 997,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 998,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 999,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 229.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "true",
+      "visibleTextSha256": "3f1289247714f42eaf024d3c911fab9b0d464ecbfec83b02704b43004fc26095"
+    },
+    "topAfterScreenshot": {
+      "t": 44211.799999952316,
+      "scrollTop": 0,
+      "clientHeight": 553,
+      "scrollHeight": 27004,
+      "scrollLineCount": 1000,
+      "hintAbove": 0,
+      "hintBelow": 979,
+      "lineCountExpected": 1000,
+      "lineCountObserved": 1000,
+      "rowHeight": 27,
+      "paintedStart": 0,
+      "paintedEnd": 29,
+      "paintedCount": 29,
+      "contiguous": true,
+      "visibleStart": 0,
+      "visibleEnd": 21,
+      "visibleCount": 21,
+      "visibleRows": [
+        {
+          "index": 0,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 1,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 2,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 3,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 4,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 5,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 6,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 7,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 8,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 9,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 10,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 11,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 12,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 13,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 14,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 15,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 16,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 17,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 18,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 19,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        },
+        {
+          "index": 20,
+          "text": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+        }
+      ],
+      "firstRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "lastRowText": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "font": "",
+      "fontSize": "12px",
+      "lineHeight": "19.8px",
+      "fontFamily": "ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFont": "12px / 19.8px ui-monospace, \"Cascadia Code\", SFMono-Regular, \"JetBrains Mono\", Consolas, monospace",
+      "logFontSize": "12px",
+      "logLineHeight": "19.8px",
+      "rect": {
+        "x": 302,
+        "y": 209.84375,
+        "width": 978,
+        "height": 553.15625
+      },
+      "clientWidth": 968,
+      "columns": "158",
+      "lineHeightAttr": "19.8",
+      "following": "false",
+      "visibleTextSha256": "259dd8f4f027372932f5266d6e39df63e571ce392e80d72ceda1a846490e461b"
+    }
+  },
+  "feed": {
+    "count": 1000,
+    "delayMs": 2,
+    "bytes": 80000,
+    "content": "repeat",
+    "startedAt": 1797571466560,
+    "endedAt": 1797571481739,
+    "elapsedMs": 15179,
+    "injectedBytes": 80000,
+    "deliveredBytes": 80000,
+    "queuedChunks": 0,
+    "lineStyle": "repeat"
+  },
+  "scroll": {
+    "meta": {
+      "type": "meta",
+      "schema": "skylight-gpu-log-viewport-scroll/1",
+      "rowHeight": 27,
+      "lineCount": 1000,
+      "lineCountFromHints": 1000,
+      "lineCountFromHeight": 1000,
+      "scrollStartAt": 34355,
+      "scrollEndAt": 38276.700000047684,
+      "stepPx": 270,
+      "intervalMs": 40
+    },
+    "steps": 98,
+    "frames": 542,
+    "scrollFrames": 235,
+    "stepTargetSha256": "1a9dd7a998edc243bb39b2f048c731a1bc01c796314d0fe7ec10b8ec29ef7e4f",
+    "stepActualSha256": "1a9dd7a998edc243bb39b2f048c731a1bc01c796314d0fe7ec10b8ec29ef7e4f",
+    "frameScrollTopSha256": "f1fe097e1a5dd2feb41b20cf8f8e7808f60f4ed274f11d38d198d1f8aa6745ab",
+    "frameIntervalMs": {
+      "n": 234,
+      "p50": 16.7,
+      "p95": 16.8,
+      "max": 17,
+      "over33ms": 0,
+      "over50ms": 0
+    },
+    "blankFrames": 0,
+    "missingFrames": 0,
+    "gapFrames": 0,
+    "minVisibleCount": 20,
+    "maxVisibleCount": 21,
+    "actualStart": 270,
+    "actualEnd": 26451,
+    "targetEnd": 26451,
+    "monotonic": true,
+    "raw": {
+      "path": "scroll.ndjson",
+      "bytes": 105800,
+      "sha256": "53576237f6dc6ecc41d4e7006e09a7730aa55b2c63db4cc4fdb42ddc69f64c00"
+    }
+  },
+  "session": {
+    "id": "serial-log-1",
+    "path": "BENCH-SIMULATED",
+    "name": "log viewport simulated serial"
+  },
+  "errors": [],
+  "warnings": [],
+  "samples": {
+    "path": "samples.ndjson",
+    "intervalMs": 500,
+    "lines": 92,
+    "sha256": "6b6b5d5508a60ca82d03093b1dafb98424c981e00f1e44bfb805ce7e24aa4274",
+    "bytes": 561852,
+    "firstAt": 1797571452728,
+    "lastAt": 1797571499243,
+    "lineEndingNormalized": "CRLF->LF",
+    "originalSha256": "e11950c00a977dfa24ef697f5dff3a93271574293b02f61f552468838e546c98",
+    "originalBytes": 561944
+  },
+  "integrity": {
+    "before": {
+      "checked": 163,
+      "changed": [],
+      "variantModifiedPaths": []
+    },
+    "after": {
+      "checked": 163,
+      "changed": [],
+      "variantModifiedPaths": []
+    }
+  },
+  "validation": {
+    "ok": true,
+    "checks": [
+      {
+        "name": "feed-delivered-1000-lines",
+        "ok": true,
+        "detail": {
+          "feed": {
+            "count": 1000,
+            "delayMs": 2,
+            "bytes": 80000,
+            "content": "repeat",
+            "startedAt": 1797571466560,
+            "endedAt": 1797571481739,
+            "elapsedMs": 15179,
+            "injectedBytes": 80000,
+            "deliveredBytes": 80000,
+            "queuedChunks": 0,
+            "lineStyle": "repeat"
+          }
+        }
+      },
+      {
+        "name": "feed-ui-line-count",
+        "ok": true,
+        "detail": {
+          "lineCountExpected": 1000
+        }
+      },
+      {
+        "name": "top-scrolltop-zero",
+        "ok": true,
+        "detail": {
+          "scrollTop": 0
+        }
+      },
+      {
+        "name": "top-painted-from-zero",
+        "ok": true,
+        "detail": {
+          "paintedStart": 0
+        }
+      },
+      {
+        "name": "top-line-count",
+        "ok": true,
+        "detail": {
+          "lineCountExpected": 1000
+        }
+      },
+      {
+        "name": "bottom-at-end",
+        "ok": true,
+        "detail": {
+          "scrollTop": 26451,
+          "clientHeight": 553,
+          "scrollHeight": 27004
+        }
+      },
+      {
+        "name": "bottom-painted-to-end",
+        "ok": true,
+        "detail": {
+          "paintedEnd": 1000
+        }
+      },
+      {
+        "name": "bottom-last-visible",
+        "ok": true,
+        "detail": {
+          "lastVisible": 999
+        }
+      },
+      {
+        "name": "scroll-completed",
+        "ok": true,
+        "detail": {
+          "completed": true,
+          "actualEnd": 26451,
+          "max": 26451
+        }
+      },
+      {
+        "name": "scroll-monotonic",
+        "ok": true,
+        "detail": {
+          "monotonic": true
+        }
+      },
+      {
+        "name": "snapshot-integrity-before",
+        "ok": true,
+        "detail": {
+          "checked": 163,
+          "changed": [],
+          "variantModifiedPaths": []
+        }
+      },
+      {
+        "name": "snapshot-integrity-after",
+        "ok": true,
+        "detail": {
+          "checked": 163,
+          "changed": [],
+          "variantModifiedPaths": []
+        }
+      }
+    ]
+  },
+  "host": {
+    "pid": 8984,
+    "url": "<host>",
+    "port": 64218,
+    "versions": {
+      "node": "24.23.0",
+      "acorn": "8.19.0",
+      "ada": "4.0.0",
+      "amaro": "1.1.11",
+      "ares": "1.34.9",
+      "brotli": "1.2.0",
+      "cldr": "48.0",
+      "icu": "78.2",
+      "llhttp": "9.4.4",
+      "merve": "1.2.2",
+      "modules": "149",
+      "napi": "10",
+      "nbytes": "0.1.4",
+      "ncrypto": "0.0.1",
+      "nghttp2": "1.71.0",
+      "nghttp3": "",
+      "ngtcp2": "",
+      "openssl": "0.0.0",
+      "simdjson": "5.1.1",
+      "simdutf": "7.7.0",
+      "sqlite": "3.54.1",
+      "tz": "2026e",
+      "undici": "7.30.2",
+      "unicode": "17.0",
+      "uv": "1.52.1",
+      "uvwasi": "0.0.23",
+      "v8": "15.2.124.45-electron.0",
+      "zlib": "1.3.2.1-motley",
+      "zstd": "1.6.0",
+      "electron": "44.12.2",
+      "chrome": "152.0.7977.169"
+    },
+    "version": {
+      "markerLabel": "B",
+      "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+      "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+      "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+      "packageVersion": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489",
+      "variant": null
+    },
+    "home": "<temp>",
+    "config": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-log-viewport\\deliverables\\evidence\\runtime-gpu-log-viewport\\runs\\repeat-r1\\run-config.json",
+      "name": "skylight-runtime-gpu-log-viewport",
+      "input": {
+        "linePrefix": "B",
+        "idWidth": 8,
+        "separator": " ",
+        "fillerChar": "x",
+        "fillerLength": 68,
+        "lineEnding": "\r\n",
+        "lineBytes": 80,
+        "lineStyle": "repeat",
+        "repeatChar": "A"
+      }
+    },
+    "loadedHashes": [
+      {
+        "path": "app/main.mjs",
+        "sha256": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508"
+      },
+      {
+        "path": "app/services.mjs",
+        "sha256": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803"
+      },
+      {
+        "path": "host/serial-session.js",
+        "sha256": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7"
+      },
+      {
+        "path": "host/serial-service.js",
+        "sha256": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa"
+      },
+      {
+        "path": "host/host-server.js",
+        "sha256": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae"
+      },
+      {
+        "path": "host/protocol.js",
+        "sha256": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a"
+      },
+      {
+        "path": "host/actions.js",
+        "sha256": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9"
+      },
+      {
+        "path": "shell/main.mjs",
+        "sha256": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b"
+      },
+      {
+        "path": "shell/bridge.mjs",
+        "sha256": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823"
+      },
+      {
+        "path": "mcp/proxy.mjs",
+        "sha256": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc"
+      },
+      {
+        "path": "client.js",
+        "sha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309"
+      },
+      {
+        "path": "client-src/ui/panel.js",
+        "sha256": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1"
+      },
+      {
+        "path": "client-src/lib/i18n.js",
+        "sha256": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf"
+      },
+      {
+        "path": "package.json",
+        "sha256": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+      }
+    ]
+  },
+  "observerState": {
+    "pageAtReady": {
+      "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+      "readyState": "complete",
+      "title": "Skylight",
+      "visibilityState": "visible",
+      "hasFocus": true,
+      "innerWidth": 1280,
+      "innerHeight": 820,
+      "outerWidth": 1296,
+      "outerHeight": 828,
+      "devicePixelRatio": 1,
+      "screenX": 312,
+      "screenY": 110,
+      "scrollX": 0,
+      "scrollY": 0,
+      "treeRows": 2,
+      "treeMount": true,
+      "clientLoaded": true,
+      "bodyChildren": 6,
+      "logExists": true,
+      "logRows": 0,
+      "deviceStatus": 1
+    },
+    "window": {
+      "id": 1,
+      "title": "Skylight",
+      "bounds": {
+        "x": 320,
+        "y": 110,
+        "width": 1280,
+        "height": 820
+      },
+      "contentBounds": {
+        "x": 320,
+        "y": 110,
+        "width": 1280,
+        "height": 820
+      },
+      "visible": true,
+      "focused": true,
+      "minimized": false,
+      "maximized": false,
+      "fullScreen": false,
+      "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-log-viewport/snap-B/shell/window.html",
+      "zoomFactor": 1,
+      "deviceScaleFactor": 1
+    },
+    "treeRows": [
+      "baseline-main1",
+      "humanlog viewport simulated serialBENCH-SIMULATED · 921600"
+    ],
+    "clicked": true
+  },
+  "probe": {
+    "rowHeight": 27,
+    "lineCount": 1000,
+    "lineCountFromHints": 1000,
+    "lineCountFromHeight": 1000,
+    "hintAbove": 0,
+    "hintBelow": 979,
+    "scrollHeight": 27004,
+    "clientHeight": 553
+  },
+  "scrollTrajectory": {
+    "max": 26451,
+    "completed": true,
+    "steps": 98,
+    "scrollStartAt": 34355,
+    "scrollEndAt": 38276.700000047684,
+    "scrollStartWall": 1797571488061,
+    "scrollEndWall": 1797571491983,
+    "actualEnd": 26451,
+    "rowHeight": 27,
+    "lineCount": 1000,
+    "lineCountFromHints": 1000,
+    "lineCountFromHeight": 1000
+  },
+  "shellExit": {
+    "gone": true,
+    "waitedMs": 408
+  },
+  "shellExits": [
+    {
+      "pid": 22988,
+      "code": 1,
+      "signal": null,
+      "at": 1797571498855
+    }
+  ],
+  "shutdown": {
+    "stop": {
+      "before": {
+        "sessionId": "serial-log-1",
+        "state": "connected",
+        "info": {
+          "id": "serial-log-1",
+          "path": "BENCH-SIMULATED",
+          "baudRate": 921600,
+          "dataBits": 8,
+          "parity": "none",
+          "stopBits": 1,
+          "flow": "none",
+          "rts": false,
+          "dtr": false
+        },
+        "stats": {
+          "totalBytes": 78000,
+          "totalLines": 1000,
+          "currentBufferLines": 1000,
+          "currentBufferBytes": 78000,
+          "droppedLines": 0,
+          "archivedLines": 0
+        },
+        "persistence": {
+          "attached": true,
+          "acceptedLines": 1000,
+          "persistedLines": 1000,
+          "durableLines": 1000,
+          "rejectedLines": 0,
+          "queuedBytes": 0,
+          "maxQueuedBytes": 8388608,
+          "fsyncIntervalMs": 1000,
+          "configuredFsyncInterval": 1000,
+          "lastDurableAt": 1797571482671,
+          "durabilityLag": 0,
+          "inFlightBytes": 0,
+          "crashWindowMs": 1000,
+          "drainTimedOut": false,
+          "failure": null
+        },
+        "raw": {
+          "available": true,
+          "fileRef": "raw://serial-log-1/raw.bin",
+          "streamBytes": 80000,
+          "persistedBytes": 80000,
+          "lostBytes": 0,
+          "lostChunks": 0,
+          "gaps": []
+        },
+        "at": 1797571498853
+      },
+      "after": {
+        "state": "disconnected",
+        "stats": {
+          "totalBytes": 78000,
+          "totalLines": 1000,
+          "currentBufferLines": 1000,
+          "currentBufferBytes": 78000,
+          "droppedLines": 0,
+          "archivedLines": 0
+        },
+        "persistence": {
+          "attached": true,
+          "acceptedLines": 1000,
+          "persistedLines": 1000,
+          "durableLines": 1000,
+          "rejectedLines": 0,
+          "queuedBytes": 0,
+          "maxQueuedBytes": 8388608,
+          "fsyncIntervalMs": 1000,
+          "configuredFsyncInterval": 1000,
+          "lastDurableAt": 1797571482671,
+          "durabilityLag": 0,
+          "inFlightBytes": 0,
+          "crashWindowMs": 1000,
+          "drainTimedOut": false,
+          "failure": null
+        },
+        "raw": {
+          "available": false,
+          "reason": "open-failed"
+        }
+      },
+      "disposeStartedAt": 1797571498853,
+      "disposedAt": 1797571498892
+    },
+    "hostExit": {
+      "code": 0,
+      "signal": null,
+      "at": 1797571498906
+    }
+  },
+  "samplerExit": {
+    "gone": true,
+    "waitedMs": 347
+  }
+}

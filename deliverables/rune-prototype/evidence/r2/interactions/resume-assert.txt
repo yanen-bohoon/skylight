@@ -1,0 +1,4 @@
+resume: pending lines become visible; follow tail resumes
+pause_button_label='暂停日志'
+last_visible=B00001007  (expected > B00001000)
+ASSERT PASS

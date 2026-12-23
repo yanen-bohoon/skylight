@@ -1,0 +1,6 @@
+[D1] starting isolated host (enabled)
+[D1] dev MCP initialized with one dev-only debug tool
+[D1] starting isolated host (default off)
+[D1-off] stats → 200 ok
+[D1-off] probe → 400 device/unsupported
+[D1-off] devices.list → 200 ok

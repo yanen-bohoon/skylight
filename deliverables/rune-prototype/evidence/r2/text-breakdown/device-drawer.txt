@@ -1,0 +1,25 @@
+scene=device-drawer  ref=S09-device-drawer-dark-0.4.0.png
+method: per-text-element box (tree rect/textSize + pad1; textbox uses +8px inset); ink = pixels whose max-channel difference from the box's modal background color > 25; bbox = ink bounding box; core color = most frequent ink color by count.
+total: changed=4423 / box_px=15471 ratio=0.2859
+flagged structural (bbox delta >1px or core color delta >25): 8
+  FLAG ch=272 ['CORE_COLOR_DIFF'] text='COM20' size=14.0 wt=400.0 fam=Microsoft YaHei refbbox=(35, 465, 85, 475) ourbbox=(35, 465, 85, 475) refcore=(249, 250, 251) ourcore=(149, 149, 151)
+  FLAG ch=220 ['CORE_COLOR_DIFF'] text='COM20' size=12.0 wt=400.0 fam=Microsoft YaHei refbbox=(35, 488, 78, 496) ourbbox=(35, 488, 78, 496) refcore=(249, 250, 251) ourcore=(169, 170, 172)
+  FLAG ch=228 ['BBOX_DELTA>1'] text='连接' size=11.0 wt=500.0 fam=Microsoft YaHei refbbox=(211, 476, 229, 486) ourbbox=(207, 475, 229, 485) refcore=(243, 240, 245) ourcore=(249, 250, 251)
+  FLAG ch=237 ['BBOX_DELTA>1', 'CORE_COLOR_DIFF'] text='删除' size=11.0 wt=500.0 fam=Microsoft YaHei refbbox=(250, 476, 271, 486) ourbbox=(250, 476, 273, 485) refcore=(169, 218, 238) ourcore=(169, 170, 172)
+  FLAG ch=265 ['CORE_COLOR_DIFF'] text='COM19' size=14.0 wt=400.0 fam=Microsoft YaHei refbbox=(35, 517, 85, 527) ourbbox=(35, 517, 85, 527) refcore=(249, 237, 198) ourcore=(228, 229, 229)
+  FLAG ch=213 ['CORE_COLOR_DIFF'] text='COM19' size=12.0 wt=400.0 fam=Microsoft YaHei refbbox=(35, 540, 78, 548) ourbbox=(35, 540, 78, 548) refcore=(249, 237, 198) ourcore=(169, 170, 172)
+  FLAG ch=228 ['BBOX_DELTA>1'] text='连接' size=11.0 wt=500.0 fam=Microsoft YaHei refbbox=(211, 528, 229, 538) ourbbox=(207, 527, 229, 537) refcore=(243, 240, 245) ourcore=(249, 250, 251)
+  FLAG ch=237 ['BBOX_DELTA>1', 'CORE_COLOR_DIFF'] text='删除' size=11.0 wt=500.0 fam=Microsoft YaHei refbbox=(250, 528, 271, 538) ourbbox=(250, 528, 273, 537) refcore=(169, 218, 238) ourcore=(169, 170, 172)
+top text items by changed pixels (same-geometry raster differences unless flagged):
+  ratio=0.617 ch= 237/ 384 size=11.0 wt=500.0 fam=Microsoft YaHei text='删除' refbbox=(250, 528, 271, 538) ourbbox=(250, 528, 273, 537) refcore=(169, 218, 238) ourcore=(169, 170, 172)
+  ratio=0.617 ch= 237/ 384 size=11.0 wt=500.0 fam=Microsoft YaHei text='删除' refbbox=(250, 476, 271, 486) ourbbox=(250, 476, 273, 485) refcore=(169, 218, 238) ourcore=(169, 170, 172)
+  ratio=0.594 ch= 228/ 384 size=11.0 wt=500.0 fam=Microsoft YaHei text='连接' refbbox=(211, 528, 229, 538) ourbbox=(207, 527, 229, 537) refcore=(243, 240, 245) ourcore=(249, 250, 251)
+  ratio=0.594 ch= 228/ 384 size=11.0 wt=500.0 fam=Microsoft YaHei text='连接' refbbox=(211, 476, 229, 486) ourbbox=(207, 475, 229, 485) refcore=(243, 240, 245) ourcore=(249, 250, 251)
+  ratio=0.453 ch= 279/ 616 size=13.0 wt=400.0 fam=Microsoft YaHei text='重试' refbbox=(777, 104, 804, 115) ourbbox=(777, 105, 804, 116) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.439 ch= 211/ 481 size=11.0 wt=700.0 fam=Microsoft YaHei text='PANE' refbbox=(97, 64, 129, 71) ourbbox=(97, 63, 129, 70) refcore=(21, 21, 23) ourcore=(21, 21, 23)
+  ratio=0.419 ch= 498/1188 size=13.0 wt=500.0 fam=Microsoft YaHei text='设备状态' refbbox=(315, 53, 366, 64) ourbbox=(315, 52, 366, 63) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.280 ch= 141/ 504 size=11.0 wt=500.0 fam=Microsoft YaHei text='已连接' refbbox=(152, 61, 184, 71) ourbbox=(152, 61, 184, 71) refcore=(78, 209, 126) ourcore=(78, 209, 126)
+  ratio=0.258 ch= 380/1474 size=13.0 wt=400.0 fam=Microsoft YaHei text='未发现设备' refbbox=(315, 76, 380, 87) ourbbox=(315, 76, 380, 87) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.223 ch= 272/1219 size=14.0 wt=400.0 fam=Microsoft YaHei text='COM20' refbbox=(35, 465, 85, 475) ourbbox=(35, 465, 85, 475) refcore=(249, 250, 251) ourcore=(149, 149, 151)
+  ratio=0.217 ch= 265/1219 size=14.0 wt=400.0 fam=Microsoft YaHei text='COM19' refbbox=(35, 517, 85, 527) ourbbox=(35, 517, 85, 527) refcore=(249, 237, 198) ourcore=(228, 229, 229)
+  ratio=0.217 ch= 277/1276 size=14.0 wt=400.0 fam=Microsoft YaHei text='设备管理' refbbox=(38, 790, 94, 801) ourbbox=(38, 790, 93, 801) refcore=(204, 208, 211) ourcore=(204, 208, 211)

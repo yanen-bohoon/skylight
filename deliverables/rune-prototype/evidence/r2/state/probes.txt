@@ -1,0 +1,70 @@
+Unified-state pixel probes (reference vs prototype, same canvas 1280x820 scale1).
+Rule: max channel delta <= 8 => MATCH.
+
+[idle] ref=S01-main-dark-empty-0.4.0.png
+  new-session default fill (not hover #353638)         @(150, 110) ref=(67, 69, 74) proto=(67, 69, 74) delta=0 MATCH
+  new-session default icon/text (no hover)             @(50, 110) ref=(67, 69, 74) proto=(67, 69, 74) delta=0 MATCH
+  sidebar background                                   @(150, 300) ref=(27, 27, 28) proto=(27, 27, 28) delta=0 MATCH
+  content background/top                               @(700, 400) ref=(21, 21, 23) proto=(21, 21, 23) delta=0 MATCH
+  device card fill                                     @(700, 60) ref=(44, 44, 46) proto=(44, 44, 46) delta=0 MATCH
+  device card border                                   @(700, 40) ref=(56, 56, 58) proto=(56, 56, 58) delta=0 MATCH
+  empty state background                               @(700, 400) ref=(21, 21, 23) proto=(21, 21, 23) delta=0 MATCH
+
+[log-active] ref=S04-log-active-dark-0.4.0.png
+  selected session row fill (interactive-hover)        @(15, 220) ref=(45, 45, 46) proto=(45, 45, 46) delta=0 MATCH
+  unselected tree area background                      @(150, 300) ref=(27, 27, 28) proto=(27, 27, 28) delta=0 MATCH
+  project row normal background (not hover)            @(250, 185) ref=(27, 27, 28) proto=(27, 27, 28) delta=0 MATCH
+  active tab fill                                      @(400, 150) ref=(53, 54, 56) proto=(53, 54, 56) delta=0 MATCH
+  send input focus border (1px accent)                 @(308, 800) ref=(122, 170, 255) proto=(122, 170, 255) delta=0 MATCH
+  search input fill (non-placeholder)                  @(1050, 190) ref=(53, 54, 56) proto=(53, 54, 56) delta=0 MATCH
+  log viewport background                              @(700, 300) ref=(35, 35, 36) proto=(35, 35, 36) delta=0 MATCH
+  log row border                                       @(700, 236) ref=(48, 48, 49) proto=(48, 48, 49) delta=0 MATCH
+
+[log-scrolled] ref=S05-log-scrolled-dark-0.4.0.png
+  send input focus border (1px accent)                 @(308, 800) ref=(122, 170, 255) proto=(122, 170, 255) delta=0 MATCH
+  hint bar background (top hint)                       @(700, 220) ref=(44, 44, 46) proto=(44, 44, 46) delta=0 MATCH
+  log viewport background                              @(700, 300) ref=(35, 35, 36) proto=(35, 35, 36) delta=0 MATCH
+
+[settings] ref=S07-settings-dark-0.4.0.png
+  scrim over sidebar                                   @(100, 300) ref=(13, 13, 14) proto=(13, 13, 14) delta=0 MATCH
+  scrim over content                                   @(330, 200) ref=(10, 10, 11) proto=(10, 10, 11) delta=0 MATCH
+  dialog fill                                          @(700, 300) ref=(53, 54, 56) proto=(53, 54, 56) delta=0 MATCH
+  selected appearance card fill                        @(700, 200) ref=(67, 69, 74) proto=(67, 69, 74) delta=0 MATCH
+  unselected appearance card fill                      @(450, 200) ref=(53, 54, 56) proto=(53, 54, 56) delta=0 MATCH
+
+[settings-light] ref=S11-settings-light-0.4.0.png
+  scrim over sidebar (light)                           @(100, 300) ref=(173, 173, 173) proto=(173, 173, 173) delta=0 MATCH
+  dialog fill (light)                                  @(700, 300) ref=(242, 244, 247) proto=(242, 244, 247) delta=0 MATCH
+  selected appearance card fill (light)                @(700, 200) ref=(245, 246, 247) proto=(245, 246, 247) delta=0 MATCH
+  unselected appearance card fill (light)              @(450, 200) ref=(235, 238, 242) proto=(235, 238, 242) delta=0 MATCH
+
+[new-session] ref=S08-new-session-dark-0.4.0.png
+  new-session button fill                              @(50, 110) ref=(67, 69, 74) proto=(67, 69, 74) delta=0 MATCH
+  card header fill                                     @(150, 150) ref=(44, 44, 46) proto=(44, 44, 46) delta=0 MATCH
+  card body background                                 @(150, 270) ref=(35, 35, 36) proto=(35, 35, 36) delta=0 MATCH
+  card accent border                                   @(8, 200) ref=(122, 170, 255) proto=(122, 170, 255) delta=0 MATCH
+  choice card fill (not hover)                         @(100, 195) ref=(44, 44, 46) proto=(44, 44, 46) delta=0 MATCH
+
+[device-drawer] ref=S09-device-drawer-dark-0.4.0.png
+  drawer outer border                                  @(6, 500) ref=(78, 78, 80) proto=(78, 78, 80) delta=0 MATCH
+  drawer inner ring                                    @(7, 500) ref=(57, 57, 59) proto=(57, 57, 59) delta=0 MATCH
+  drawer background                                    @(150, 500) ref=(44, 44, 46) proto=(44, 44, 46) delta=0 MATCH
+  drawer bottom outer border                           @(150, 771) ref=(78, 78, 80) proto=(78, 78, 80) delta=0 MATCH
+
+[flashing] ref=S10-flashing-dark-0.4.0.png
+  flash banner background (warn 12%)                   @(700, 195) ref=(47, 37, 21) proto=(48, 37, 22) delta=1 MATCH
+  flash banner bottom border                           @(700, 205) ref=(125, 88, 27) proto=(125, 88, 27) delta=0 MATCH
+  disabled send input fill (opacity .7)                @(500, 800) ref=(48, 48, 50) proto=(48, 48, 50) delta=0 MATCH
+  disabled send input border                           @(308, 800) ref=(76, 76, 78) proto=(76, 76, 78) delta=0 MATCH
+  disabled send button fill                            @(1240, 800) ref=(51, 59, 75) proto=(51, 59, 75) delta=0 MATCH
+  log workflow row background                          @(700, 700) ref=(47, 45, 55) proto=(47, 44, 55) delta=1 MATCH
+  flash row tag fill                                   @(312, 735) ref=(35, 55, 43) proto=(35, 55, 43) delta=0 MATCH
+
+[log-light] ref=S12-log-active-light-0.4.0.png
+  light log viewport background                        @(700, 300) ref=(255, 255, 255) proto=(255, 255, 255) delta=0 MATCH
+  light hint bar background                            @(700, 220) ref=(247, 248, 250) proto=(247, 248, 250) delta=0 MATCH
+  light new-session fill                               @(150, 110) ref=(233, 237, 242) proto=(233, 237, 242) delta=0 MATCH
+  light send focus border                              @(308, 800) ref=(37, 99, 235) proto=(37, 99, 235) delta=0 MATCH
+  light selected row fill                              @(15, 220) ref=(241, 241, 242) proto=(241, 241, 242) delta=0 MATCH
+  light sidebar background                             @(100, 300) ref=(255, 255, 255) proto=(255, 255, 255) delta=0 MATCH
+

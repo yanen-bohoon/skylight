@@ -1,0 +1,780 @@
+{
+  "schema": "skylight-gpu-card-first-paint-run/1",
+  "runTag": "B-first-paint-r4",
+  "startedAt": "2026-12-18T04:29:54.308Z",
+  "finishedAt": "2026-12-18T04:30:15.143Z",
+  "config": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\config.json",
+    "sha256": "dc69a6b65a89de9ccc2a8358aff47fe8fb4f3153e4444c44a8bd6644c9b70a43"
+  },
+  "snapshot": {
+    "path": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-card-validate\\snap-B",
+    "label": "B",
+    "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+    "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+    "packageVersion": "0.4.0",
+    "variant": null,
+    "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+    "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9"
+  },
+  "electron": {
+    "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\node_modules\\electron\\dist\\electron.exe",
+    "packageElectron": "44.12.2"
+  },
+  "environment": {
+    "capturedAt": "2026-12-18T04:29:56.121Z",
+    "os": {
+      "gpu": [
+        {
+          "Name": "GameViewer Virtual Display Adapter",
+          "DriverVersion": "15.6.5.199",
+          "AdapterRAM": null,
+          "VideoModeDescription": null
+        },
+        {
+          "Name": "AMD Radeon R5 430",
+          "DriverVersion": "27.20.11044.3005",
+          "AdapterRAM": 2147483648,
+          "VideoModeDescription": "1920 x 1080 x 4294967296 种颜色"
+        }
+      ],
+      "cpu": {
+        "name": "AMD Ryzen Threadripper 1950X 16-Core Processor ",
+        "cores": 16,
+        "logical": 32
+      },
+      "computer": {
+        "manufacturer": "ASUS",
+        "memoryBytes": 34227937280,
+        "model": "System Product Name"
+      },
+      "os": {
+        "caption": "Microsoft Windows 10 企业版 LTSC",
+        "build": "19044",
+        "version": "10.0.19044"
+      }
+    },
+    "node": "v24.15.0",
+    "platform": "win32",
+    "arch": "x64",
+    "cpus": 32,
+    "totalmem": 34227937280,
+    "release": "10.0.19044",
+    "controllerPid": 19916
+  },
+  "home": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-card-validate-observe-B-RFYAO3",
+  "phases": [
+    {
+      "name": "run-start",
+      "note": "observer start",
+      "at": 1797568196123,
+      "atIso": "2026-12-18T04:29:56.123Z",
+      "snapshotLabel": "B",
+      "variant": "baseline",
+      "idleMs": 6000
+    },
+    {
+      "name": "host-ready",
+      "note": "Host fixture ready",
+      "at": 1797568196473,
+      "atIso": "2026-12-18T04:29:56.473Z",
+      "hostPid": 60872
+    },
+    {
+      "name": "shell-spawn",
+      "note": "shell spawned",
+      "at": 1797568196508,
+      "atIso": "2026-12-18T04:29:56.508Z",
+      "pid": 60316,
+      "debugPort": 57848,
+      "factsPort": 57849
+    },
+    {
+      "name": "trace-start",
+      "note": "browser tracing started",
+      "at": 1797568206918,
+      "atIso": "2026-12-18T04:30:06.918Z",
+      "atPerformance": 12711.5339
+    },
+    {
+      "name": "first-mount",
+      "note": "frontend mount / DOM ready",
+      "at": 1797568206932,
+      "atIso": "2026-12-18T04:30:06.932Z",
+      "mountedMs": 10423.602299999999,
+      "pid": 60316
+    },
+    {
+      "name": "frontend-ready",
+      "note": "client.js loaded",
+      "at": 1797568206934,
+      "atIso": "2026-12-18T04:30:06.934Z",
+      "readyMs": 10425.655999999999
+    },
+    {
+      "name": "observe-end",
+      "note": "observation captured",
+      "at": 1797568213239,
+      "atIso": "2026-12-18T04:30:13.239Z",
+      "states": 3,
+      "cardMutations": 1
+    },
+    {
+      "name": "trace-end",
+      "note": "browser tracing stopped",
+      "at": 1797568215143,
+      "atIso": "2026-12-18T04:30:15.143Z",
+      "events": 118171
+    }
+  ],
+  "observation": {
+    "page": {
+      "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+      "title": "Skylight",
+      "readyState": "complete",
+      "visibilityState": "visible",
+      "hasFocus": true,
+      "innerWidth": 1280,
+      "innerHeight": 820,
+      "devicePixelRatio": 1,
+      "cardCount": 1,
+      "statusNodes": 1,
+      "status": "ready",
+      "cardText": "设备状态未发现设备重试"
+    },
+    "earlyInjected": false,
+    "preloadPresent": true,
+    "observationMode": "preload",
+    "timeOrigin": 1797568196942.7,
+    "capturedAt": 1797568213239,
+    "now": 16273.200000047684,
+    "paintEntries": [
+      {
+        "name": "first-paint",
+        "startTime": 892,
+        "duration": 0
+      },
+      {
+        "name": "first-contentful-paint",
+        "startTime": 892,
+        "duration": 0
+      }
+    ],
+    "navigationEntries": [
+      {
+        "type": "navigate",
+        "startTime": 0,
+        "domContentLoadedEventEnd": 393.60000014305115,
+        "loadEventEnd": 395.10000014305115,
+        "responseEnd": 73.90000009536743,
+        "duration": 395.10000014305115
+      }
+    ],
+    "performanceMetrics": [
+      {
+        "name": "Timestamp",
+        "value": 1171291.780293
+      },
+      {
+        "name": "AudioHandlers",
+        "value": 0
+      },
+      {
+        "name": "AudioWorkletProcessors",
+        "value": 0
+      },
+      {
+        "name": "Documents",
+        "value": 2
+      },
+      {
+        "name": "Frames",
+        "value": 1
+      },
+      {
+        "name": "JSEventListeners",
+        "value": 940
+      },
+      {
+        "name": "LayoutObjects",
+        "value": 133
+      },
+      {
+        "name": "MediaKeySessions",
+        "value": 0
+      },
+      {
+        "name": "MediaKeys",
+        "value": 0
+      },
+      {
+        "name": "Nodes",
+        "value": 239
+      },
+      {
+        "name": "Resources",
+        "value": 5
+      },
+      {
+        "name": "ContextLifecycleStateObservers",
+        "value": 6
+      },
+      {
+        "name": "V8PerContextDatas",
+        "value": 2
+      },
+      {
+        "name": "WorkerGlobalScopes",
+        "value": 0
+      },
+      {
+        "name": "UACSSResources",
+        "value": 0
+      },
+      {
+        "name": "RTCPeerConnections",
+        "value": 0
+      },
+      {
+        "name": "ResourceFetchers",
+        "value": 2
+      },
+      {
+        "name": "AdSubframes",
+        "value": 0
+      },
+      {
+        "name": "DetachedScriptStates",
+        "value": 0
+      },
+      {
+        "name": "ArrayBufferContents",
+        "value": 31
+      },
+      {
+        "name": "LayoutCount",
+        "value": 0
+      },
+      {
+        "name": "RecalcStyleCount",
+        "value": 0
+      },
+      {
+        "name": "LayoutDuration",
+        "value": 0
+      },
+      {
+        "name": "RecalcStyleDuration",
+        "value": 0
+      },
+      {
+        "name": "DevToolsCommandDuration",
+        "value": 0.000019
+      },
+      {
+        "name": "ScriptDuration",
+        "value": 0
+      },
+      {
+        "name": "V8CompileDuration",
+        "value": 0
+      },
+      {
+        "name": "TaskDuration",
+        "value": 0.000025
+      },
+      {
+        "name": "TaskOtherDuration",
+        "value": 0.000006
+      },
+      {
+        "name": "ThreadTime",
+        "value": 0.000082
+      },
+      {
+        "name": "ProcessTime",
+        "value": 1.829878
+      },
+      {
+        "name": "JSHeapUsedSize",
+        "value": 7215420
+      },
+      {
+        "name": "JSHeapTotalSize",
+        "value": 9592832
+      },
+      {
+        "name": "FirstMeaningfulPaint",
+        "value": 1171276.399136
+      },
+      {
+        "name": "DomContentLoaded",
+        "value": 1171275.901231
+      },
+      {
+        "name": "NavigationStart",
+        "value": 1171275.510794
+      }
+    ],
+    "stateTimeline": [
+      {
+        "t": 195.6,
+        "wall": 1797568197138,
+        "source": "mutation",
+        "status": null,
+        "empty": null,
+        "text": null,
+        "rect": null,
+        "offset": null,
+        "buttons": null
+      },
+      {
+        "t": 371.3,
+        "wall": 1797568197313,
+        "source": "mutation",
+        "status": "idle",
+        "empty": "loading",
+        "text": "设备状态正在读取设备投影…",
+        "rect": [
+          302,
+          40,
+          978,
+          61
+        ],
+        "offset": [
+          978,
+          61
+        ],
+        "buttons": []
+      },
+      {
+        "t": 445,
+        "wall": 1797568197387,
+        "source": "mutation-card",
+        "status": "ready",
+        "empty": "true",
+        "text": "设备状态未发现设备重试",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "buttons": [
+          "重试"
+        ]
+      }
+    ],
+    "counts": {
+      "states": 3,
+      "cardMutations": 1,
+      "frames": 843,
+      "paints": 2,
+      "layoutShifts": 1,
+      "longTasks": 1
+    },
+    "cardObsErrors": []
+  },
+  "trace": {
+    "file": "trace-summary.json",
+    "filteredFile": "trace-filtered.ndjson",
+    "filteredEvents": 5197,
+    "totalEvents": 118171,
+    "layoutCount": 6,
+    "paintCount": 7,
+    "screenshotCount": 0,
+    "counts": {
+      "RunTask": 11166,
+      "LocalFrameView::UpdateStyleAndLayout": 9307,
+      "Document::UpdateStyleAndLayout": 8463,
+      "Blink.ForcedStyleAndLayout.UpdateTime": 8463,
+      "AnimationFrame": 3376,
+      "AsyncTask Scheduled": 2613,
+      "SendBeginMainFrame": 2532,
+      "ProxyMain::BeginMainFrame": 2532,
+      "auto cc::Scheduler::SendDidNotProduceFrame(const viz::BeginFrameArgs &, FrameSkippedReason)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 2490,
+      "PipelineReporter": 1844,
+      "BeginImplFrameToSendBeginMainFrame": 1844,
+      "AnimationHost::TickAnimations": 1719,
+      "LocalFrameView::ScheduleAnimation": 1714,
+      "auto cc::SchedulerStateMachine::ShouldThrottleSendBeginMainFrame()::(lambda)::operator()(uint32_t) const": 1709,
+      "SendBeginMainFrameToCommit": 1698,
+      "AnimationFrame::Render": 1688,
+      "AnimationFrame::StyleAndLayout": 1688,
+      "UpdateCounters": 1011,
+      "FunctionCall": 1000,
+      "AsyncTask Run": 982,
+      "BeginFrame": 909,
+      "Commit": 869,
+      "Scheduler::BeginFrame": 866,
+      "Scheduler::ScheduleBeginImplFrameDeadline": 865,
+      "Scheduler::BeginImplFrame": 860,
+      "Scheduler::OnBeginImplFrameDeadline": 860,
+      "auto cc::Scheduler::FinishImplFrame()::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 860,
+      "LayerTreeHostImpl::DidNotProduceFrame": 857,
+      "DidNotSubmitInLastFrame": 850,
+      "Scheduler::NotifyBeginMainFrameStarted": 849,
+      "LayerTreeHost::ApplyCompositorChanges": 849,
+      "LayerTreeHost::WaitForCommitCompletion": 849,
+      "auto cc::SchedulerStateMachine::SetNeedsBeginMainFrame(bool)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 847,
+      "ProxyImpl::ScheduledActionSendBeginMainFrame": 844,
+      "RequestMainThreadFrame": 844,
+      "BeginMainThreadFrame": 844,
+      "WebFrameWidgetImpl::BeginMainFrame": 844,
+      "Blink.Animate.UpdateTime": 844,
+      "PageAnimator::serviceScriptedAnimations": 844,
+      "AnimationTimeline::serviceAnimations": 844,
+      "WebFrameWidgetImpl::UpdateLifecycle": 844,
+      "LocalFrameView::WillStartLifecycleUpdate": 844,
+      "LocalFrameView::UpdateLifecyclePhases - start of lifecycle tasks": 844,
+      "LocalFrameView::RunStyleAndLayoutLifecyclePhases": 844,
+      "RootScrollerController::PerformRootScrollerSelection": 844,
+      "SetLayerTreeId": 844,
+      "PrePaint": 844,
+      "LocalFrameView::RunCompositingInputsLifecyclePhase": 844,
+      "Blink.CompositingInputs.UpdateTime": 844,
+      "LayoutView::commitPendingSelection": 844,
+      "LocalFrameView::RunPrePaintLifecyclePhase": 844,
+      "Blink.PrePaint.UpdateTime": 844,
+      "LocalFrameView::NotifyResizeObservers": 844,
+      "LocalFrameView::RunPaintLifecyclePhase": 844,
+      "Blink.Paint.UpdateTime": 844,
+      "CullRectUpdate": 844,
+      "LocalFrameView::pushPaintArtifactToCompositor": 844,
+      "Blink.CompositingCommit.UpdateTime": 844,
+      "Layerize": 844,
+      "LocalFrameView::DidFinishLifecycleUpdate": 844,
+      "BeginCommitCompositorFrame": 844,
+      "LocalFrameView::RunAccessibilitySteps": 844,
+      "Blink.Accessibility.UpdateTime": 844,
+      "LocalFrameView::UpdateViewportIntersectionsForSubtree": 844,
+      "Blink.IntersectionObservation.UpdateTime": 844,
+      "AnimationFrame::Presentation": 844,
+      "RequestAnimationFrame": 843,
+      "FrameRequestCallbackCollection::ExecuteFrameCallbacks": 843,
+      "FireAnimationFrame": 843,
+      "ProxyImpl::SetNeedsCommitOnImplThread": 843,
+      "ScrollTree::CollectScrollDeltas": 843,
+      "ProxyMain::SetNeedsAnimate": 842,
+      "EarlyOut_NoUpdates": 839,
+      "MainFrameAborted": 839,
+      "ProxyImpl::BeginMainFrameAbortedOnImplThread": 839,
+      "Scheduler::BeginMainFrameAborted": 839,
+      "Blink.UpdateViewportIntersection.UpdateTime": 86,
+      "auto cc::LayerTreeHost::SetNeedsCommit(bool)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 67,
+      "auto cc::(anonymous namespace)::InsertNodeForTask(TaskGraph *, TileTask *, uint16_t, uint16_t, size_t, bool)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 66,
+      "ScheduledTasksState": 54,
+      "DroppedFrame": 47,
+      "GPUTask": 39,
+      "TimerBase::run": 37,
+      "thread_name": 36,
+      "TaskSetFinishedTaskImpl::RunOnWorkerThread": 36,
+      "ScheduledTasks": 36,
+      "ActiveProcesses": 34,
+      "HTMLDocumentParser::PumpTokenizerIfPossible": 34,
+      "HTMLDocumentParser::DeferredPumpTokenizerIfPossible": 33,
+      "TileTaskManagerImpl::CheckForCompletedTasks": 32,
+      "TileManager::CheckPendingGpuWorkAndIssueSignals": 32,
+      "LayerTreeHostImpl::CommitComplete": 30,
+      "TimerFire": 30,
+      "HitTest": 30,
+      "LayerTreeHostImpl::ActivateSyncTree": 28,
+      "EndActivateToSubmitCompositorFrame": 28,
+      "SubmitCompositorFrameToPresentationCompositorFrame": 28,
+      "SubmitToReceiveCompositorFrame": 28,
+      "ReceiveCompositorFrameToStartDraw": 28,
+      "StartDrawToSwapStart": 28,
+      "Swap": 28,
+      "SwapEndToPresentationCompositorFrame": 28,
+      "EventDispatch": 24,
+      "TileManager::CheckForCompletedTasksAndIssueSignals": 22,
+      "EndCommitToActivation": 20,
+      "Activation": 20,
+      "Scheduler:pending_submit_frames": 20,
+      "LayerTreeHostImpl::NotifyTileStateChanged": 19,
+      "TileManager::IsReadyToDraw": 19,
+      "SchedulerStateMachine::SetNeedsPrepareTiles": 18,
+      "auto cc::LayerTreeHostImpl::PrepareTiles()::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 18,
+      "auto cc::TileManager::PrepareTiles(const GlobalStateThatImpactsTilePriority &)::(lambda)::operator()()::(lambda)::operator()(uint32_t) const": 18,
+      "TileManager::PrepareTiles": 18,
+      "TileManager::AssignGpuMemoryToTiles": 18,
+      "TileManager::ScheduleTasks": 18,
+      "TileTaskManagerImpl::ScheduleTasks": 18,
+      "DidPrepareTiles": 18,
+      "DidFinishRunningAllTilesTask::RunOnWorkerThread": 18,
+      "TileManager::DidFinishRunningTileTasksRequiredForActivation": 18,
+      "TileManager::DidFinishRunningTileTasksRequiredForDraw": 18
+    },
+    "minTs": 0,
+    "maxTs": 1171291876807
+  },
+  "page": null,
+  "errors": [],
+  "warnings": [],
+  "factsFile": "facts.json",
+  "factsSummary": {
+    "display": {
+      "id": 4221878568,
+      "bounds": {
+        "x": 0,
+        "y": 0,
+        "width": 1920,
+        "height": 1080
+      },
+      "workArea": {
+        "x": 0,
+        "y": 0,
+        "width": 1920,
+        "height": 1040
+      },
+      "workAreaSize": {
+        "width": 1920,
+        "height": 1040
+      },
+      "size": {
+        "width": 1920,
+        "height": 1080
+      },
+      "scaleFactor": 1,
+      "rotation": 0,
+      "internal": false
+    },
+    "windows": [
+      {
+        "id": 1,
+        "title": "Skylight",
+        "bounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "contentBounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "visible": true,
+        "focused": true,
+        "minimized": false,
+        "maximized": false,
+        "fullScreen": false,
+        "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/window.html",
+        "zoomFactor": 1,
+        "deviceScaleFactor": 1
+      }
+    ],
+    "gpuFeatureStatus": {
+      "2d_canvas": "enabled",
+      "direct_rendering_display_compositor": "disabled_off_ok",
+      "gpu_compositing": "enabled",
+      "multiple_raster_threads": "enabled_on",
+      "opengl": "enabled_on",
+      "rasterization": "enabled",
+      "raw_draw": "disabled_off_ok",
+      "skia_graphite": "unavailable_off",
+      "trees_in_viz": "disabled_off",
+      "video_decode": "enabled",
+      "video_encode": "enabled",
+      "webgl": "enabled",
+      "webgpu": "enabled",
+      "webnn": "disabled_off"
+    },
+    "gpuInfoError": null,
+    "gpuInfoAvailable": true,
+    "events": [
+      {
+        "event": "created",
+        "at": 1797568196938,
+        "id": 1
+      },
+      {
+        "event": "show",
+        "at": 1797568196999,
+        "id": 1,
+        "bounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "contentBounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "visible": false,
+        "focused": true
+      },
+      {
+        "event": "focus",
+        "at": 1797568197017,
+        "id": 1,
+        "bounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "contentBounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "visible": false,
+        "focused": true
+      },
+      {
+        "event": "ready-to-show",
+        "at": 1797568197427,
+        "id": 1,
+        "bounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "contentBounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "visible": false,
+        "focused": true
+      },
+      {
+        "event": "move",
+        "at": 1797568197442,
+        "id": 1,
+        "bounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "contentBounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "visible": true,
+        "focused": true
+      },
+      {
+        "event": "show",
+        "at": 1797568197443,
+        "id": 1,
+        "bounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "contentBounds": {
+          "x": 320,
+          "y": 110,
+          "width": 1280,
+          "height": 820
+        },
+        "visible": true,
+        "focused": true
+      }
+    ]
+  },
+  "shellObservationFile": "shell-observation.json",
+  "snapshotObservation": {
+    "source": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-card-validate\\snap-B",
+    "marker": {
+      "label": "B",
+      "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+      "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+      "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81"
+    },
+    "variant": null,
+    "loaded": {
+      "entryUrl": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-card-validate/snap-B/shell/main.mjs",
+      "entryPath": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-card-validate\\snap-B\\shell\\main.mjs",
+      "entrySha256": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+      "clientSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+      "windowSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+      "hashes": {
+        "app/main.mjs": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508",
+        "app/services.mjs": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803",
+        "host/serial-session.js": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7",
+        "host/serial-service.js": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa",
+        "host/host-server.js": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae",
+        "host/protocol.js": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a",
+        "host/actions.js": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9",
+        "shell/main.mjs": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+        "shell/bridge.mjs": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823",
+        "mcp/proxy.mjs": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc",
+        "client.js": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "client-src/ui/panel.js": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1",
+        "client-src/lib/i18n.js": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf",
+        "package.json": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+      }
+    },
+    "factsPort": 57849,
+    "switches": []
+  },
+  "earlyInjection": null,
+  "earlyPreload": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\early-observe-preload.mjs",
+    "registered": true,
+    "preloadsBefore": [],
+    "preloadsAfter": [
+      {
+        "filePath": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\early-observe-preload.mjs",
+        "id": "326e265d-28f2-4666-9ce2-0d004576db21",
+        "type": "frame"
+      }
+    ],
+    "errors": [],
+    "id": "326e265d-28f2-4666-9ce2-0d004576db21"
+  },
+  "captures": [],
+  "firstPaintObservationFile": "first-paint-observation.json",
+  "flags": {
+    "captureStates": false,
+    "captures": false,
+    "debuggerInject": false,
+    "noTrace": false
+  },
+  "stableScreenshot": {
+    "path": "stable-cdp.png",
+    "bytes": 18468,
+    "sha256": "d73fb99b559fc9baf82163898aea0763d32bf205b5804c54f703977aa11bf225",
+    "width": 1280,
+    "height": 820
+  },
+  "shellExit": {
+    "pid": 60316,
+    "code": 1,
+    "signal": null,
+    "at": 1797568215973
+  },
+  "shutdown": {
+    "stop": {
+      "before": null,
+      "after": null,
+      "disposeStartedAt": 1797568215972,
+      "disposedAt": 1797568215976
+    },
+    "hostExit": {
+      "code": 0,
+      "signal": null,
+      "at": 1797568215990
+    }
+  },
+  "homeCleaned": true
+}

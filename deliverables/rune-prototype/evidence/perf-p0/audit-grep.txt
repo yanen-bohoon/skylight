@@ -1,0 +1,98 @@
+# old-symbol grep (git grep: host app mcp shell client-src demo scripts test docs README.md)
+## ReadBackpressureGate
+(no matches)
+## PAUSED_READ_CAPACITY_BYTES
+(no matches)
+## READ_SAFE_WINDOW_RELEASE_MS
+(no matches)
+## readBackpressureTransition
+(no matches)
+## read-backpressure
+docs/ARCHITECTURE.md:107:6. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与五层**（`app/` `host/` `mcp/` `shell/` `client-src/`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
+scripts/bench-serial-read-backpressure.mjs:8://   node scripts/bench-serial-read-backpressure.mjs [lines] [lineChars]
+## getReadBackpressure
+test/raw-bytes.test.mjs:771:    assert.equal(typeof session.getReadBackpressure, 'undefined', 'raw 积压不再反向按读取');
+## holdReading
+scripts/bench-serial-read-backpressure.mjs:148:  const peer = { pauseReading: transport.pauseReading, sessionHoldReading: session.holdReading };
+test/consumer-isolation.test.mjs:306:    assert.equal(session.holdReading, undefined, '会话不再暴露按名暂停读取');
+test/log-persist.test.mjs:439:    assert.equal(typeof session.holdReading, 'undefined', '会话不再暴露按名暂停读取的入口');
+## releaseReading
+(no matches)
+## setConsumerBackpressure
+test/project-isolation.test.mjs:387:  assert.equal(typeof service.setConsumerBackpressure, 'undefined', '迫使串口暂停的入口已删除');
+## pauseReading
+scripts/bench-serial-read-backpressure.mjs:148:  const peer = { pauseReading: transport.pauseReading, sessionHoldReading: session.holdReading };
+scripts/bench-serial-read-backpressure.mjs:220:      noPauseApiOnTransport: peer.pauseReading === undefined,
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:88:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:102:  pauseReading() { this.paused = true; return true; }
+scripts/runtime-main-retest/fixture.mjs:48:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-main-retest/fixture.mjs:62:  pauseReading() { this.paused = true; return true; }
+scripts/runtime-perf/fixture.mjs:59:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-perf/fixture.mjs:73:  pauseReading() { this.paused = true; return true; }
+test/consumer-isolation.test.mjs:305:    assert.equal(transport.pauseReading, undefined, '传输层没有暂停读取接口');
+test/log-persist.test.mjs:440:    assert.equal(typeof transport.pauseReading, 'undefined', '假传输也没有暂停读取口');
+test/raw-bytes.test.mjs:772:    assert.equal(typeof transport.pauseReading, 'undefined', '传输层没有暂停读接口');
+## resumeReading
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:88:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:103:  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+scripts/runtime-main-retest/fixture.mjs:48:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-main-retest/fixture.mjs:63:  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+scripts/runtime-perf/fixture.mjs:59:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-perf/fixture.mjs:74:  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+## onRawBackpressure
+test/log-persist.test.mjs:1929:  assert.equal(opened.onRawBackpressure, undefined);
+## onBackpressure
+test/log-persist.test.mjs:1928:  assert.equal(opened.onBackpressure, undefined);
+## noteStreamLoss
+(no matches)
+## PERSIST_QUEUE_HIGH_WATERMARK_BYTES
+(no matches)
+## PERSIST_QUEUE_LOW_WATERMARK_BYTES
+(no matches)
+## RAW_QUEUE_HIGH_WATERMARK_BYTES
+(no matches)
+## RAW_QUEUE_LOW_WATERMARK_BYTES
+(no matches)
+## read-paused-overflow
+(no matches)
+## close-while-paused
+(no matches)
+## suspend-while-paused
+(no matches)
+## lost-while-paused
+(no matches)
+## watermarkPollMs
+(no matches)
+## checkWatermark
+(no matches)
+## pushBackpressure
+(no matches)
+
+# runtime fixture 仅测试 harness 兼容（生产码无暂停入口；fixture 恢复基线 Device 以便旧快照验收）
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:88:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:89:// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:92:  paused = false;
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:93:  pending = [];
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:102:  pauseReading() { this.paused = true; return true; }
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:103:  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:104:  feed(b) { if (this.paused) this.pending.push(b); else if (this.opened) { this.delivered += b.length; this.data?.(b); } }
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:192:        queuedChunks: device.pending.length,
+scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs:248:          : { deliveredBytes: device.delivered, queuedChunks: device.pending.length, paused: device.paused, opened: device.opened },
+scripts/runtime-main-retest/fixture.mjs:48:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-main-retest/fixture.mjs:49:// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
+scripts/runtime-main-retest/fixture.mjs:52:  paused = false;
+scripts/runtime-main-retest/fixture.mjs:53:  pending = [];
+scripts/runtime-main-retest/fixture.mjs:62:  pauseReading() { this.paused = true; return true; }
+scripts/runtime-main-retest/fixture.mjs:63:  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+scripts/runtime-main-retest/fixture.mjs:64:  feed(b) { if (this.paused) this.pending.push(b); else if (this.opened) { this.delivered += b.length; this.data?.(b); } }
+scripts/runtime-main-retest/fixture.mjs:150:        queuedChunks: device.pending.length,
+scripts/runtime-main-retest/fixture.mjs:204:          : { deliveredBytes: device.delivered, queuedChunks: device.pending.length, paused: device.paused, opened: device.opened },
+scripts/runtime-perf/fixture.mjs:59:// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
+scripts/runtime-perf/fixture.mjs:60:// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
+scripts/runtime-perf/fixture.mjs:63:  paused = false;
+scripts/runtime-perf/fixture.mjs:64:  pending = [];
+scripts/runtime-perf/fixture.mjs:73:  pauseReading() { this.paused = true; return true; }
+scripts/runtime-perf/fixture.mjs:74:  resumeReading() { this.paused = false; for (const b of this.pending.splice(0)) this.feed(b); return true; }
+scripts/runtime-perf/fixture.mjs:75:  feed(b) { if (this.paused) this.pending.push(b); else if (this.opened) { this.delivered += b.length; this.data?.(b); } }
+scripts/runtime-perf/fixture.mjs:164:        queuedChunks: device.pending.length,
+scripts/runtime-perf/fixture.mjs:219:          : { deliveredBytes: device.delivered, queuedChunks: device.pending.length, paused: device.paused, opened: device.opened },

@@ -1,0 +1,70 @@
+B6 边界核验（2026-12-21）
+=========================
+
+1) 不接真实硬件 / 串口 / SSH / OpenOCD
+---------------------------------------
+夹具 `scripts/b6-fixture-host.mjs` 使用真实 `createMainHost` + 真实 `/rpc`/`/mcp` 事件面，
+只替换传输与调试适配器：
+
+  $ grep -n "class FakeTransport\|const transportFactory\|createHostServices({" \
+      deliverables/rune-prototype/scripts/b6-fixture-host.mjs
+  88:class FakeTransport {
+  110:const transportFactory = (options) => {
+  127:    const wired = createHostServices({
+  131:      transportFactory,
+
+  $ grep -n "FAKE_OPENOCD_MODE\|command: process.execPath\|FIXTURE =" \
+      deliverables/rune-prototype/scripts/b6-fixture-host.mjs
+  31:const FIXTURE = join(ROOT, 'test', 'fixtures', 'debug-fake-openocd.mjs');
+  154:          command: process.execPath,
+  155:          prefixArgs: [FIXTURE],
+  159:            FAKE_OPENOCD_MODE: env.FAKE_OPENOCD_MODE ?? 'normal',
+
+  说明：调试适配器由 node.exe 执行仓库内假 OpenOCD 夹具（`test/fixtures/debug-fake-openocd.mjs`），
+  两台模拟探针 MAC=CC:68:C7:8D:B4:0C / D4:11:22:33:44:55；不执行真实 OpenOCD，也不连接真实探针。
+  `adapterSpawns=2` 即这两个假适配器进程，不是硬件动作。
+
+  串口：`transportFactory` 返回内存 `FakeTransport`（COM7/COM11 仅作为目录/会话标识；
+  `write()` 只记录缓冲区，不打开系统串口）。运行期没有 `serialport`/`ssh2`/`net` 真实连接。
+  SSH 归档：夹具直接注入 `ssh-fixture-1` 的归档投影与会话投影，不发 SSH 连接。
+
+  全脚本真实传输关键词扫描（无命中串口/SSH/网络客户端实现）：
+  $ grep -nE "serialport|ssh2|node-pty|new WebSocket|net\.connect|/dev/tty" \
+      deliverables/rune-prototype/scripts/b6-fixture-host.mjs \
+      deliverables/rune-prototype/scripts/b6-e2e.mjs
+  （无输出）
+
+2) 窗口侧零硬件/零 debug.* 请求
+-------------------------------
+  round1 `summary.json -> zeroDebugAudit`:
+    shellActions = ["devices.list", "devices.state"]
+    shellDebugCalls = []
+    hardwareShellCalls = []
+    debugEntryCalls = 4          # 全部来自测试 MCP 驱动，不是窗口
+    adapterSpawns = 1
+
+  round2 `summary.json -> zeroDebugAudit`:
+    shellActions = ["devices.list", "devices.state"]
+    shellDebugCalls = []
+    hardwareShellCalls = []
+    debugEntryCalls = 24         # 全部来自测试 MCP 驱动（open/close/capture/halt/resume/inspect）
+    adapterSpawns = 2
+
+  历史/归档查看窗口段（round2）：
+    viewerActions = devices.list, devices.state, host.status, logs.read,
+                    logs.sessions, logs.settings, sessions.list, ssh.archive.get
+    hardwareActions = []
+
+3) 真实时间与调试时钟
+---------------------
+  跨最近 16 条用例由夹具控制面 `POST /clock {offsetMs}` 模拟 Host 调试时钟；
+  窗口与 Host 读同一个 `expiresAt`。该控制面只改测试 Host 的 `Date.now()` 偏移，不触碰硬件。
+  到期后 Host `debug.inspect` 明确返回 `expired / snapshot-expired`；
+  窗口下一拍设备轮询撤回正文并保留 `op=b6-r2-capture-a / snapshot=snap-1` 标识。
+
+4) 构建与操作边界
+-----------------
+  - 构建仅使用 `--target-dir D:\rune-target`；未安装/覆盖 Rune，未改打包分发。
+  - 未 push、未合 main、未改其他工作区（devicebar-electron / debug-d0 / 主仓）。
+  - evidence 原件留在 `rune-recon` 分支；§6.6 列出的新增源码文件尚未合入 main。
+  - 未运行真实硬件实测、未启动真实 OpenOCD/串口/SSH 连接。

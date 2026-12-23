@@ -1,0 +1,71 @@
+{
+  "run_exists": true,
+  "states": {},
+  "pc": {
+    "cpu0": [
+      "0x42015a2b"
+    ]
+  },
+  "errors_or_warnings": [
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Warn : target esp32s3.cpu1 examination failed",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "cpu0 curstate error: invalid command name \"curstate\"",
+    "cpu1 curstate error: invalid command name \"curstate\"",
+    "cpu0 curstate error: invalid command name \"curstate\"",
+    "cpu1 curstate error: invalid command name \"curstate\"",
+    "Error: Target not examined yet",
+    "cpu1 pc error: ",
+    "Error: Target not examined yet",
+    "cpu1 ps error: ",
+    "cpu0 curstate error: invalid command name \"curstate\"",
+    "cpu1 curstate error: invalid command name \"curstate\""
+  ],
+  "mappings": {
+    "cpu0": [
+      {
+        "pc": "0x42015a2b",
+        "addr2line": [
+          "<esp_hal::delay::Delay>::delay",
+          "receiver.8226ca29f71cbf15-cgu.0:?"
+        ]
+      }
+    ]
+  },
+  "tail": [
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000",
+    "Error: [esp32s3.cpu1] Examination failed",
+    "== cpu0 after init ==",
+    "cpu0 curstate error: invalid command name \"curstate\"",
+    "== cpu1 after init ==",
+    "cpu1 curstate error: invalid command name \"curstate\"",
+    "== halt ==",
+    "Info : [esp32s3.cpu0] Target halted, PC=0x42015A2B, debug_reason=00000000",
+    "== cpu0 halted ==",
+    "cpu0 curstate error: invalid command name \"curstate\"",
+    "cpu0 pc (/32): 0x42015a2b",
+    "cpu0 ps (/32): 0x00060920",
+    "cpu0 a1 (/32): 0x3fcdb1a0",
+    "== cpu1 halted ==",
+    "cpu1 curstate error: invalid command name \"curstate\"",
+    "Error: Target not examined yet",
+    "cpu1 pc error: ",
+    "Error: Target not examined yet",
+    "cpu1 ps error: ",
+    "== resume ==",
+    "resume ok",
+    "cpu0 curstate error: invalid command name \"curstate\"",
+    "cpu1 curstate error: invalid command name \"curstate\"",
+    "== S2 probe end ==",
+    "shutdown command invoked"
+  ]
+}

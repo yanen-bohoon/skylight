@@ -1,0 +1,63 @@
+source: D:\rune-followup-official\main\out\frames.csv (SKYLIGHT_R3_FRAME_LOG)
+rows: 3397 epoch_range_ms: 1797986782893 1797986820745
+total outcomes: {('enc', 'Drawn'): 793, ('ready', '<blank>'): 1, ('enc', 'Unchanged'): 14, ('pres', 'presented'): 768, ('pres', 'none'): 21, ('enc', 'Skipped'): 1800}
+
+window (relative to launch epoch 1797986779842 ms):
+startup          [  0.0-  4.0s] enc={'Drawn': 3, 'Unchanged': 1} pres={}
+visible-prehide  [  4.0-  5.4s] enc={'Unchanged': 3, 'Drawn': 8} pres={'presented': 5, 'none': 1}
+hidden-period    [  5.4- 22.2s] enc={'Skipped': 1800, 'Drawn': 4} pres={'presented': 2}
+after-restore    [ 22.2- 23.4s] enc={'Drawn': 73} pres={'presented': 71, 'none': 3}
+resizes          [ 23.4- 28.1s] enc={'Drawn': 284, 'Unchanged': 1} pres={'presented': 274, 'none': 8}
+after-restoremax [ 28.1- 31.5s] enc={'Drawn': 196} pres={'none': 8, 'presented': 190}
+split-toggles    [ 31.5- 34.4s] enc={'Drawn': 97, 'Unchanged': 5} pres={'presented': 95, 'none': 1}
+after-split-off  [ 34.4- 40.0s] enc={'Drawn': 115, 'Unchanged': 3} pres={'presented': 118}
+tail             [ 40.0- 45.0s] enc={'Drawn': 13, 'Unchanged': 1} pres={'presented': 13}
+
+first/last non-Skipped enc and pres in hidden window 5.3-22.5s:
+t=5.382 enc seq=14 outcome=Drawn drawable=8
+t=5.409 pres seq=14 outcome=presented drawable=
+t=22.114 enc seq=1815 outcome=Drawn drawable=9
+t=22.121 enc seq=1816 outcome=Drawn drawable=10
+t=22.143 enc seq=1817 outcome=Drawn drawable=11
+t=22.154 pres seq=1815 outcome=presented drawable=
+t=22.160 enc seq=1818 outcome=Drawn drawable=12
+t=22.170 pres seq=1816 outcome=presented drawable=
+t=22.176 enc seq=1819 outcome=Drawn drawable=13
+t=22.187 pres seq=1817 outcome=presented drawable=
+t=22.193 enc seq=1820 outcome=Drawn drawable=14
+t=22.204 pres seq=1818 outcome=presented drawable=
+t=22.209 enc seq=1821 outcome=Drawn drawable=15
+t=22.220 pres seq=1819 outcome=presented drawable=
+t=22.225 enc seq=1822 outcome=Drawn drawable=16
+t=22.237 pres seq=1820 outcome=presented drawable=
+t=22.242 enc seq=1823 outcome=Drawn drawable=17
+t=22.254 pres seq=1821 outcome=presented drawable=
+t=22.260 enc seq=1824 outcome=Drawn drawable=18
+t=22.270 pres seq=1822 outcome=presented drawable=
+t=22.303 enc seq=1825 outcome=Drawn drawable=19
+t=22.303 pres seq=1823 outcome=presented drawable=
+t=22.309 enc seq=1826 outcome=Drawn drawable=20
+t=22.310 pres seq=1824 outcome=presented drawable=
+t=22.314 enc seq=1827 outcome=Drawn drawable=21
+t=22.320 pres seq=1825 outcome=presented drawable=
+t=22.326 enc seq=1828 outcome=Drawn drawable=22
+t=22.337 pres seq=1826 outcome=presented drawable=
+t=22.341 enc seq=1829 outcome=Drawn drawable=23
+t=22.354 pres seq=1827 outcome=presented drawable=
+t=22.359 enc seq=1830 outcome=Drawn drawable=24
+t=22.370 pres seq=1828 outcome=presented drawable=
+t=22.375 enc seq=1831 outcome=Drawn drawable=25
+t=22.387 pres seq=1829 outcome=presented drawable=
+t=22.392 enc seq=1832 outcome=Drawn drawable=26
+t=22.404 pres seq=1830 outcome=presented drawable=
+t=22.409 enc seq=1833 outcome=Drawn drawable=27
+t=22.420 pres seq=1831 outcome=presented drawable=
+t=22.425 enc seq=1834 outcome=Drawn drawable=28
+t=22.437 pres seq=1832 outcome=presented drawable=
+t=22.441 enc seq=1835 outcome=Drawn drawable=29
+t=22.454 pres seq=1833 outcome=presented drawable=
+t=22.458 enc seq=1836 outcome=Drawn drawable=30
+t=22.470 pres seq=1834 outcome=presented drawable=
+t=22.475 enc seq=1837 outcome=Drawn drawable=31
+t=22.487 pres seq=1835 outcome=presented drawable=
+t=22.491 enc seq=1838 outcome=Drawn drawable=32

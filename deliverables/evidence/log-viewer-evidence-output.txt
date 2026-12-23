@@ -1,0 +1,60 @@
+﻿=== 1. 10 万行：从第一页翻到 eof ===
+  文件：C:\Users\Administrator\AppData\Local\Temp\dsh-wrTdX0\dsh-log27-ev-paged-ZscvQw\2a09d8dbdf515a36\huge\lines.ndjson
+  总字节：4788890（4.57 MB），行数 100000
+  分页请求数：74
+  每次 maxBytes：65536
+  单页最大字节：65536（<= 65536 + 一行）
+  峰值驻留行数：40000（上限 40000）
+  进程 RSS：90.6 MB → 112.0 MB
+  eof=true nextOffsetBytes=4788890 badLines=0
+  [PASS] 分页发生（74 次）
+  [PASS] 每次请求都按固定页大小
+  [PASS] 单页 65536 B 未超过 maxBytes + 一行
+  [PASS] 单页 65536 B 远小于整份 4788890 B
+  [PASS] 峰值驻留 40000 行不超过上限
+  [PASS] 翻到底等于文件末尾
+
+=== 2. 过滤：行号区间 / 来源 ===
+  全部行：1:boot 2:AT 3:writing 4:agent 5:ok
+  按来源 rx：1:boot 5:ok
+  按行号 2-3：2:AT 3:writing
+  过滤前后的 Host 请求数：1 → 1（客户端过滤，不额外请求）
+  [PASS] 来源过滤正确
+  [PASS] 行号区间过滤正确
+  [PASS] 过滤不额外打 Host
+  代价：Host 的分页只按字节切；按行号/来源裁剪必须先知道每行是什么，
+        那等于整份读一遍。所以过滤只作用于**已加载的页**，翻页继续按同一条件筛；
+        代价是「还没翻到的行」不在过滤结果里（界面如实显示已加载多少页/多少行）。
+
+=== 3. 同名会话重启产生 ~n 多个目录 ===
+  logs/sessions 返回：serial-log-1(ndjson,43B) serial-log-1~11(ndjson,46B) serial-log-1~2(ndjson,44B)
+  历史行拆成：serial-log-1~11=archived serial-log-1~2=archived serial-log-1=archived
+  [PASS] 三个目录分别显示（含 ~11）
+    打开 serial-log-1~11 → eleventh
+  [PASS] serial-log-1~11 能打开
+    打开 serial-log-1~2 → second
+  [PASS] serial-log-1~2 能打开
+    打开 serial-log-1 → first
+  [PASS] serial-log-1 能打开
+
+=== 4. 面板打开触发一次 prune：界面设置 → days → Host ===
+  Host 构造值：retentionDays=3；界面设置（localStorage）=0
+  下发的请求：{"dryRun":false,"days":0,"scopeLevel":"project","dshSessionId":"ds-evidence"}
+  Host 汇总：{"deleted":0,"days":0,"crashed":0,"evicted":0}
+  实际剩余目录：five-days,fresh,two-days
+  [PASS] 打开面板只清一次
+  [PASS] 请求带 dryRun=false、days=0
+  [PASS] deleted=0（界面设 0 时一个都不许删）
+  [PASS] 5 天前与 2 天前都在，只有界面说的才算
+  失败场景：ok=false code=session/scope-required
+  [PASS] 失败如实带出错误码（不静默）
+
+=== 5. 设置改动后下次打开生效：保存 0 后同一 Host 构造值（3）不再删 ===
+  第一次打开（设置 1，Host 构造 3）：请求 days=1，deleted=1，两天前还在？false
+  [PASS] 改 1 天后下次打开真的删
+  保存后 localStorage：logRetentionDays=0
+  第二次打开（设置 0，Host 构造 3）：请求 days=0，deleted=0，五天前还在？true
+  [PASS] 保存进 localStorage 的就是 0
+  [PASS] 下次打开按 0 生效（5 天前保留）
+
+结论：全部 PASS

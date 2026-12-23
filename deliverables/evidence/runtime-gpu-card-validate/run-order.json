@@ -1,0 +1,240 @@
+{
+  "schema": "skylight-gpu-card-validate-run-order/1",
+  "generatedAt": "2026-12-18T04:33:30.083Z",
+  "purpose": "设备状态摘要卡首绘/稳定观测（只观测，不做候选；矩阵未执行）",
+  "config": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\config.json",
+    "sha256": "dc69a6b65a89de9ccc2a8358aff47fe8fb4f3153e4444c44a8bd6644c9b70a43"
+  },
+  "snapshot": {
+    "schema": "skylight-gpu-card-validate-snapshot/1",
+    "generatedAt": "2026-12-18T04:28:42.382Z",
+    "label": "B",
+    "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+    "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+    "archiveCommitId": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "packageVersion": "0.4.0",
+    "productName": "Skylight",
+    "fileCount": 163,
+    "createdAt": "2026-12-18T04:28:34.473Z",
+    "config": {
+      "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-card-validate\\scripts\\runtime-gpu-card-validate\\config.json",
+      "sha256": "dc69a6b65a89de9ccc2a8358aff47fe8fb4f3153e4444c44a8bd6644c9b70a43"
+    },
+    "attributionHashes": {
+      "app/main.mjs": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508",
+      "app/services.mjs": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803",
+      "host/serial-session.js": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7",
+      "host/serial-service.js": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa",
+      "host/host-server.js": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae",
+      "host/protocol.js": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a",
+      "host/actions.js": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9",
+      "shell/main.mjs": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+      "shell/bridge.mjs": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823",
+      "mcp/proxy.mjs": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc",
+      "client.js": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+      "client-src/ui/panel.js": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1",
+      "client-src/lib/i18n.js": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf",
+      "package.json": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+    }
+  },
+  "planned": [
+    {
+      "index": 1,
+      "name": "B-first-paint-r1",
+      "kind": "primary",
+      "note": "B 原样首绘观测（不启用 capturePage，避免观测促成额外绘制）"
+    },
+    {
+      "index": 2,
+      "name": "B-first-paint-r2",
+      "kind": "primary",
+      "note": "B 原样首绘观测（不启用 capturePage）"
+    },
+    {
+      "index": 3,
+      "name": "B-first-paint-r3",
+      "kind": "primary",
+      "note": "B 原样首绘观测（不启用 capturePage）"
+    },
+    {
+      "index": 4,
+      "name": "B-first-paint-r4",
+      "kind": "primary",
+      "note": "B 原样首绘观测（不启用 capturePage）"
+    },
+    {
+      "index": 5,
+      "name": "B-first-paint-r5",
+      "kind": "primary",
+      "note": "B 原样首绘观测（不启用 capturePage）"
+    },
+    {
+      "index": 6,
+      "name": "B-first-paint-capture-r1",
+      "kind": "capture",
+      "note": "补充：状态变化时抓窗口截图（会额外触发帧，不进入主结论计数）"
+    }
+  ],
+  "actual": [
+    {
+      "index": 1,
+      "name": "B-first-paint-r1",
+      "kind": "primary",
+      "startedAt": "2026-12-18T04:28:46.924Z",
+      "finishedAt": "2026-12-18T04:29:09.353Z",
+      "exitCode": 0,
+      "errors": [],
+      "warnings": [],
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      }
+    },
+    {
+      "index": 2,
+      "name": "B-first-paint-r2",
+      "kind": "primary",
+      "startedAt": "2026-12-18T04:29:10.409Z",
+      "finishedAt": "2026-12-18T04:29:31.321Z",
+      "exitCode": 0,
+      "errors": [],
+      "warnings": [],
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      }
+    },
+    {
+      "index": 3,
+      "name": "B-first-paint-r3",
+      "kind": "primary",
+      "startedAt": "2026-12-18T04:29:32.396Z",
+      "finishedAt": "2026-12-18T04:29:53.280Z",
+      "exitCode": 0,
+      "errors": [],
+      "warnings": [],
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      }
+    },
+    {
+      "index": 4,
+      "name": "B-first-paint-r4",
+      "kind": "primary",
+      "startedAt": "2026-12-18T04:29:54.308Z",
+      "finishedAt": "2026-12-18T04:30:15.143Z",
+      "exitCode": 0,
+      "errors": [],
+      "warnings": [],
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      }
+    },
+    {
+      "index": 5,
+      "name": "B-first-paint-r5",
+      "kind": "primary",
+      "startedAt": "2026-12-18T04:30:16.203Z",
+      "finishedAt": "2026-12-18T04:30:37.154Z",
+      "exitCode": 0,
+      "errors": [],
+      "warnings": [],
+      "flags": {
+        "captureStates": false,
+        "captures": false,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      }
+    },
+    {
+      "index": 6,
+      "name": "B-first-paint-capture-r1",
+      "kind": "capture",
+      "startedAt": "2026-12-18T04:30:38.114Z",
+      "finishedAt": "2026-12-18T04:30:55.723Z",
+      "exitCode": 0,
+      "errors": [],
+      "warnings": [],
+      "flags": {
+        "captureStates": true,
+        "captures": true,
+        "debuggerInject": false,
+        "noTrace": false
+      },
+      "snapshot": {
+        "label": "B",
+        "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+        "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+        "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+        "clientJsSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+        "variant": null
+      }
+    }
+  ],
+  "matrix": {
+    "executed": false,
+    "reason": "首绘观测判定无卡片中间态绘制；按 owner 规则停止，不生成候选、不跑三对矩阵。"
+  },
+  "notes": [
+    "每轮独立临时 SKYLIGHT_HOME / USERPROFILE / APPDATA / LOCALAPPDATA / TEMP / TMP；本文件只记录观测轮。",
+    "primary 5 轮不触发额外截图；capture 1 轮在状态变化时调用 capturePage 取证，仅用于视觉佐证。"
+  ]
+}

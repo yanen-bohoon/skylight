@@ -1,0 +1,56 @@
+# 隔离 Host 启停复验（第四批收尾）
+
+- 日期：2026-12-19（本机）
+- 实例：`p4`；`SKYLIGHT_HOME=D:\skylight-p4-host\home`；入口 `app/main.mjs`（第四批工作区代码）
+- 目的：复核「隔离 Host 启动 / 只读 RPC / `host.shutdown` / 清理」与「真实用户数据前后不变」，
+  补上首批报告里只有结论、没有原始清单的缺口。
+
+## 启动前：真实用户数据清单
+
+`%APPDATA%\skylight`（安装版用户数据；不是隔离 home）：
+
+```
+FILES=82
+BYTES=15298862
+MANIFEST_SHA256=4e504d1537e47f17010fe856b9c2f53184ddadca60b0889fa797c397dd65abaf
+```
+
+口径：递归列出文件，按 `相对路径|字节数|LastWriteTimeUtc` 排序后取 UTF-8 字节的 SHA256。
+
+## start
+
+```
+STARTED pid=9544 url=http://127.0.0.1:51236 discovery=D:\skylight-p4-host\home\skylight
+```
+
+（`start` 的 PowerShell 进程因后台 Host 继承输出句柄没有立即返回，Host 本身已就绪；以下用独立进程复核。）
+
+## 只读 RPC（discovery `host-9544-4qrbwxne.json`，token 已省略）
+
+```
+DISCOVERY host-9544-4qrbwxne.json
+PID 9544 URL http://127.0.0.1:51236 PROTOCOL 2
+HEALTH {"ok":true,"pid":9544,"state":"running","startedAt":1797624024315,"protocol":2,"version":"0.4.0"}
+RPC host.status {"ok":true,"value":{"host":{"state":"running","pid":9544,"startedAt":1797624024315,"protocol":2,"version":"0.4.0","shell":{"attached":false,"pid":null,"windowOpen":false}},"sessions":[]}}
+RPC sessions.list {"ok":true,"value":{"projectKey":null,"sessions":[]}}
+```
+
+## stop -Clean
+
+```
+SHUTDOWN_REQUESTED {"ok":true,"value":{"accepted":true,"total":0}}
+STOPPED
+```
+
+## 清理后：真实用户数据清单与进程/目录核对
+
+```
+FILES=82
+BYTES=15298862
+MANIFEST_SHA256=4e504d1537e47f17010fe856b9c2f53184ddadca60b0889fa797c397dd65abaf
+HOST_PROC_9544=False
+P4_HOME_EXISTS=False
+```
+
+结论：隔离实例可启动、`/health` 与两条只读 RPC 正常、`host.shutdown` accepted（total 0）、
+进程退出且隔离 home 被 `-Clean` 删除；真实用户数据 82 文件 / 15,298,862 字节，前后清单哈希一致。

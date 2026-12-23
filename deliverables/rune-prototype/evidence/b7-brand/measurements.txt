@@ -1,0 +1,31 @@
+B7-brand 实尺寸测量（Windows 10，1920×1080 @96 DPI / 100%）
+截图：1296×828 窗口（含 DWM 透明边）；内容 1280×820，原点 = 截图 (8,0)。
+品牌行：侧栏宽 302，品牌行 h40 / mt6 / pl16；词标画布起点 x=16，y=55（截图坐标）。
+
+颜色采样（词标画布 142×24 区域，核心实色像素计数）
+  dark : brand #FFFFFF 520 px, sidebar #1B1B1C, contrast 17.21:1
+  light: brand #1F2328 520 px, sidebar #FFFFFF, contrast 15.80:1
+
+版本/布局（截图坐标；词标内容右缘为阈值 >200 的白色像素）
+  CN-EN 142×24: content x=26..164, y=59..76; pill fill x=174..220 (47 px), y=57..74 (18 px)
+                lockup element 16..158, row gap 8 -> pill element starts 166+8=174
+                visible gap content->pill = 10 px; pill right slack to sidebar content edge 302 = 90 px
+  EN    104×24: content x=26..124, y=59..76; pill fill x=136..182 (47 px), y=57..74 (18 px)
+                lockup element 16..120, row gap 8 -> pill element starts 128+8=136
+                visible gap content->pill = 12 px; pill right slack = 128 px
+
+与品牌包源 PNG 对照（1× 坐标，alpha >8 的列区间）
+  source Skylight-CN-EN-White.png: icon 2..21, CN 28..43 / 46..61, EN 68..141, y 3..22
+  Rune render (screenshot crop minus lockup origin x=24,y=55): icon 2..21, CN 28..61, EN 69..140
+  （边缘 ±1 px 为截图阈值/抗锯齿差；部件间距与大小一致）
+
+构建/测试
+  cargo test  --target-dir D:\rune-target  -> 75 passed / 0 failed
+  cargo build --target-dir D:\rune-target  -> exit 0, 12 existing warnings (no new)
+  node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs -> 37 passed
+
+正式包
+  1045 files / 181,588,508 B
+  payload/明窗.exe SHA-256 9f19ab317758499044c14d50856adc92271bcfe2c45bf29563b162d559a0dce9
+  release/rune-skylight-prototype.exe SHA-256 identical
+  B7 package E2E: 87/87 checks passed

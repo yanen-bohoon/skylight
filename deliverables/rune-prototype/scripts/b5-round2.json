@@ -1,0 +1,170 @@
+[
+ {
+  "t": 1.8,
+  "type": "tap",
+  "key": "tab-B",
+  "wait_s": 4
+ },
+ {
+  "t": 2.5,
+  "type": "tap",
+  "key": "serial-tools-menu",
+  "wait_s": 4
+ },
+ {
+  "t": 3.0,
+  "type": "tap",
+  "key": "serial-flash",
+  "wait_s": 4
+ },
+ {
+  "t": 3.7,
+  "type": "tap",
+  "key": "flash-firmware",
+  "wait_s": 4
+ },
+ {
+  "t": 4.2,
+  "type": "paste",
+  "text": "C:\\rune-b5\\missing.bin"
+ },
+ {
+  "t": 4.7,
+  "type": "tap",
+  "key": "flash-offset",
+  "wait_s": 4
+ },
+ {
+  "t": 5.2,
+  "type": "paste",
+  "text": "0x10000"
+ },
+ {
+  "t": 5.7,
+  "type": "tap",
+  "key": "flash-plan",
+  "wait_s": 4
+ },
+ {
+  "t": 7.7,
+  "type": "tap",
+  "key": "flash-firmware",
+  "wait_s": 4
+ },
+ {
+  "t": 8.2,
+  "type": "key",
+  "name": "a",
+  "cmd": true
+ },
+ {
+  "t": 8.7,
+  "type": "paste",
+  "text": "C:\\rune-b5\\ok.bin"
+ },
+ {
+  "t": 9.2,
+  "type": "tap",
+  "key": "flash-plan",
+  "wait_s": 4
+ },
+ {
+  "t": 10.8,
+  "type": "tap",
+  "key": "flash-start",
+  "wait_s": 4
+ },
+ {
+  "t": 13.9,
+  "type": "tap",
+  "key": "flash-firmware",
+  "wait_s": 4
+ },
+ {
+  "t": 14.4,
+  "type": "key",
+  "name": "a",
+  "cmd": true
+ },
+ {
+  "t": 14.9,
+  "type": "paste",
+  "text": "C:\\rune-b5\\cancel-write.bin"
+ },
+ {
+  "t": 15.4,
+  "type": "tap",
+  "key": "flash-plan",
+  "wait_s": 4
+ },
+ {
+  "t": 16.3,
+  "type": "tap",
+  "key": "flash-start",
+  "wait_s": 4
+ },
+ {
+  "t": 17.3,
+  "type": "tap",
+  "key": "flash-cancel",
+  "wait_s": 4
+ },
+ {
+  "t": 20.7,
+  "type": "tap",
+  "key": "flash-firmware",
+  "wait_s": 4
+ },
+ {
+  "t": 21.2,
+  "type": "key",
+  "name": "a",
+  "cmd": true
+ },
+ {
+  "t": 21.7,
+  "type": "paste",
+  "text": "C:\\rune-b5\\huge.bin"
+ },
+ {
+  "t": 22.2,
+  "type": "tap",
+  "key": "flash-plan",
+  "wait_s": 4
+ },
+ {
+  "t": 23.1,
+  "type": "tap",
+  "key": "flash-start",
+  "wait_s": 4
+ },
+ {
+  "t": 26.7,
+  "type": "tap",
+  "key": "flash-firmware",
+  "wait_s": 4
+ },
+ {
+  "t": 27.2,
+  "type": "key",
+  "name": "a",
+  "cmd": true
+ },
+ {
+  "t": 27.7,
+  "type": "paste",
+  "text": "C:\\rune-b5\\lost.bin"
+ },
+ {
+  "t": 28.2,
+  "type": "tap",
+  "key": "flash-plan",
+  "wait_s": 4
+ },
+ {
+  "t": 29.1,
+  "type": "tap",
+  "key": "flash-start",
+  "wait_s": 4
+ }
+]

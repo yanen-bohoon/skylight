@@ -1,0 +1,4 @@
+t,wall,source,kind,status,empty,text,x,y,w,h,offsetW,offsetH,buttons
+425.2,1797568241148,mutation,none,,,"",,,,,,,""
+591.7,1797568241315,mutation,loading,idle,loading,"设备状态正在读取设备投影…",302,40,978,61,978,61,""
+649.9,1797568241373,mutation-card,ready-empty,ready,true,"设备状态未发现设备重试",302,40,978,95,978,95,"重试"

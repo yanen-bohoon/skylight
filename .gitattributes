@@ -156,3 +156,12 @@ scripts/debug-d0/s2-summarize.py text eol=lf
 *.ndjson text eol=lf
 *.csv text eol=lf
 *.log text eol=lf
+# 第四批补齐：Rune 原型源码/配置、Python 工具与 JSONL 帧轨迹也是文本，编码守卫要求全部钉住。
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.jsonl text eol=lf
+*.py text eol=lf
+# ui-copy 证据表/校验清单是文本，编码守卫要求按 LF 钉住。
+*.tsv text eol=lf
+*.sha256 text eol=lf

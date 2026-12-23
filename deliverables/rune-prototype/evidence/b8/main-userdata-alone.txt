@@ -1,0 +1,11 @@
+✔ real Electron: 目标已被 Electron 预建成纯缓存空壳时仍迁移旧 userData (1297.6099ms)
+✔ real Electron: 首次启动目标不存在时把 dsh-pane 整目录迁到 Skylight (1269.7684ms)
+✔ real Electron: 目标已有真实新数据时跳过迁移、只告警一次且两份数据都保留 (541.8929ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3172.9805

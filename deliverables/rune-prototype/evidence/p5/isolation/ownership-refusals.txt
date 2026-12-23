@@ -1,0 +1,16 @@
+== -Clean on unmarked dir ==
+REFUSE_CLEAN D:\rune-p5-refuse\home 没有本脚本的隔离标记（D:\rune-p5-refuse\home\.host-isolated.json）；只清理 start 创建并记录过的目录
+exit=1
+keep.txt still present: YES
+
+== stop with a pid file/discovery that belong to an unrelated node (19676) ==
+REFUSE_SHUTDOWN discovery pid=19676 不是本脚本的 --instance=p5 实例
+REFUSE_KILL pid=19676 不是本脚本的 --instance=p5 实例
+STOPPED
+exit=0
+UNRELATED_ALIVE
+
+== -Clean with a marker of another instance ==
+REFUSE_CLEAN 标记实例 'other' 与 -Instance 'p5' 不一致
+exit=1
+keep.txt still present: YES

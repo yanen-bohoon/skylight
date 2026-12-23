@@ -242,10 +242,23 @@ export function createOperationRegistry({
       return { kind: OPERATION_BEGIN.STARTED, operation };
     },
 
-    /** 诊断计数：进行中、保留的终态、仍然挂着的计时器/外部信号监听。 */
-    stats() {
+    /**
+     * 诊断计数：进行中、保留的终态、仍然挂着的计时器/外部信号监听。
+     *
+     * `excludeActions` 只影响 `active`：宿主自身的状态/停止控制请求不是"受保护任务"，
+     * 统计占用时要排除，否则 `host.status` / `host.shutdown` 会把自己算成进行中的工作，
+     * 导致占用永不独占、停止永远被自己拒绝。其余调用方不传该选项时行为不变。
+     */
+    stats({ excludeActions = [] } = {}) {
+      const excluded = excludeActions instanceof Set
+        ? excludeActions
+        : new Set(Array.isArray(excludeActions) ? excludeActions : []);
+      let active = 0;
+      for (const record of running.values()) {
+        if (!excluded.has(record.action)) active += 1;
+      }
       return {
-        active: running.size,
+        active,
         retained: retained.size,
         timers: counters.timers,
         listeners: counters.listeners,

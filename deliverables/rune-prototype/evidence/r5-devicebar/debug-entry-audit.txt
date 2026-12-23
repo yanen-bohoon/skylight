@@ -1,0 +1,157 @@
+# R5 附带审计：Rune 原型 UI 人工调试入口（v1.3 请求，2026-12-19）
+# 范围：app/src（Rune 原型 crate）；不审计 Host 仓库、不修改 Host。
+
+## 1) 调试/附加/断点/烧录字面扫描
+$ grep -rniE "debug|attach|breakpoint|断点|调试|附加|launch|dap|gdb|lldb|openocd|jtag|swd|烧录|flash|burn|download" app/src --include=*.rs
+app/src/log_model.rs:54:        self.visible_count() + if self.flashing { 3 } else { 0 }
+app/src/log_model.rs:59:        self.lines.len() + if self.flashing { 3 } else { 0 }
+app/src/log_model.rs:95:        if self.flashing {
+app/src/log_model.rs:116:        let key = (self.log_revision, self.visible_count(), self.flashing);
+app/src/log_model.rs:122:        if self.flashing {
+app/src/log_model.rs:137:        } else if self.flashing {
+app/src/log_model.rs:138:            "烧录中，串口暂停，不能发送"
+app/src/main.rs:10://! - `host_adapter`：Host 事件 → 状态投影；
+app/src/main.rs:14:mod host_adapter;
+app/src/main.rs:23:use host_adapter::*;
+app/src/main.rs:37:    Flashing,
+app/src/main.rs:79:    flashing: bool,
+app/src/main.rs:125:#[derive(Clone, Debug)]
+app/src/main.rs:179:            flashing: false,
+app/src/main.rs:294:    ("flashing", |s| {
+app/src/main.rs:295:        s.scene = Scene::Flashing;
+app/src/main.rs:299:        s.flashing = true;
+app/src/main.rs:1071:        s.flashing = false;
+app/src/host_source.rs:36:#[derive(Clone, Debug, PartialEq)]
+app/src/host_source.rs:72:#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+app/src/host_source.rs:86:#[derive(Clone, Debug, PartialEq)]
+app/src/host_source.rs:123:#[derive(Debug)]
+app/src/host_source.rs:323:#[derive(Debug, PartialEq, Eq)]
+app/src/host_source.rs:858:#[derive(Clone, Debug)]
+app/src/host_source.rs:864:#[derive(Clone, Debug)]
+app/src/host_source.rs:1340:#[derive(Clone, Debug)]
+app/src/display.rs:4:use crate::host_adapter::{host_subscribed_to, select_host_session};
+app/src/display.rs:517:#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+app/src/display.rs:652:        if s.flashing {
+app/src/display.rs:653:            page = page.child(flash_banner(t));
+app/src/display.rs:673:fn flash_banner(t: &tokens::Tokens) -> El {
+app/src/display.rs:675:        .key("flash-banner")
+app/src/display.rs:684:        .child(text("烧录中").font(tokens::UI_12_MED).color(t.warn))
+app/src/display.rs:759:            if s.flashing { t.accent } else { t.success },
+app/src/display.rs:824:        .pt(if s.flashing { 1.0 } else { 0.0 })
+app/src/display.rs:1046:    let hidden_below = if s.flashing {
+app/src/display.rs:1146:    let flash_tag_bg = t.success.alpha(0.12);
+app/src/display.rs:1147:    let flash_tag_ink = t.success_ink;
+app/src/display.rs:1158:    let flashing = s.flashing;
+app/src/display.rs:1203:                        } else if s.flashing {
+app/src/display.rs:1207:                                format!("log-flash-{}", (i - visible - 1) * 10).into()
+app/src/display.rs:1276:                            .key(format!("log-flash-{percent}"))
+app/src/display.rs:1289:                                    .fill(flash_tag_bg)
+app/src/display.rs:1291:                                    .child(text("烧录").font(tokens::MONO_12_STRONG18).color(flash_tag_ink)),
+app/src/display.rs:1302:                .virtual_rows_version((revision, visible, flashing))
+app/src/display.rs:1343:    let readonly = s.host_mode || s.flashing;
+app/src/display.rs:1346:    let send_bg = if s.flashing || s.host_mode {
+app/src/display.rs:1355:    let send_fg = if s.flashing || s.host_mode { t.text2 } else { Color::WHITE };
+app/src/display.rs:1382:                .opacity(if s.flashing { 0.7 } else { 1.0 })
+app/src/display.rs:1399:        .child(tc_select("send-ending", "CRLF", t, s.flashing))
+app/src/display.rs:1400:        .child(tc_select("send-encoding", "UTF-8", t, s.flashing))
+
+## 2) 菜单/快捷键/右键/上下文菜单扫描
+$ grep -rniE "shortcut|hotkey|accelerator|on_key|key_down|context_menu|secondary|right_click|右键|菜单|menu|on_long_press" app/src --include=*.rs
+
+## 3) 重试/重连扫描
+$ grep -rniE "重试|retry|reconnect|重连|自动重连" app/src --include=*.rs
+app/src/main.rs:764:        let mut down = status_with(host_source::LogStreamState::Reconnecting);
+app/src/main.rs:766:        down.reconnects = 1;
+app/src/main.rs:768:        assert_eq!(s.host_status.state, host_source::LogStreamState::Reconnecting);
+app/src/main.rs:769:        assert_eq!(s.host_status.reconnects, 1);
+app/src/main.rs:776:        up.reconnects = 1;
+app/src/main.rs:943:        let mut reconnecting = status_with(host_source::LogStreamState::Reconnecting);
+app/src/main.rs:944:        reconnecting.reason = "读取失败: timed out".into();
+app/src/main.rs:945:        reconnecting.reconnects = 1;
+app/src/main.rs:946:        log_state(&mut s, "A", 1, 2, reconnecting);
+app/src/main.rs:947:        let (text, tone) = display::host_stream_banner_state(&s).expect("重连中必须显示");
+app/src/main.rs:949:        assert!(text.contains("重连中（stale）"));
+app/src/main.rs:951:        assert!(text.contains("重连 1"));
+app/src/host_source.rs:76:    Reconnecting,
+app/src/host_source.rs:97:    pub reconnects: u64,
+app/src/host_source.rs:115:            reconnects: 0,
+app/src/host_source.rs:129:    /// 日志流状态（连接/重连、忽略帧、重复/缺口、snapshot 截断、队列溢出）。
+app/src/host_source.rs:440:    fn mark_reconnecting(&mut self, reason: String) {
+app/src/host_source.rs:441:        self.status.state = LogStreamState::Reconnecting;
+app/src/host_source.rs:443:        self.status.reconnects += 1;
+app/src/host_source.rs:685:                    tracker.mark_reconnecting(format!("连接失败: {error}"));
+app/src/host_source.rs:784:                        tracker.mark_reconnecting("日志流已关闭".to_string());
+app/src/host_source.rs:801:                        tracker.mark_reconnecting(format!("读取失败: {error}"));
+app/src/host_source.rs:2005:        tracker.mark_reconnecting("断开".to_string());
+app/src/host_source.rs:2006:        assert_eq!(tracker.status.state, LogStreamState::Reconnecting);
+app/src/host_source.rs:2007:        assert_eq!(tracker.status.reconnects, 1);
+app/src/host_source.rs:2010:        let out = result.snapshot.expect("reconnect snapshot");
+app/src/host_source.rs:2012:        assert!(tracker.status.snapshot_rebaseline, "重连后的 snapshot 标记为重新基线");
+app/src/host_source.rs:2162:        // 流层：断线 → 重连 snapshot；重复/跳号/忽略帧计数
+app/src/host_source.rs:2172:        tracker.mark_reconnecting("断线".to_string());
+app/src/host_source.rs:2176:        assert_eq!(tracker.status.reconnects, 1);
+app/src/host_source.rs:2179:            "断线/重复/跳号/忽略: dup={} gap={} ignored={} reconnects={} snapshot_truncated={} rebaseline={}",
+app/src/host_source.rs:2183:            tracker.status.reconnects,
+app/src/display.rs:150:    } else if s.host_status.state == host_source::LogStreamState::Reconnecting {
+app/src/display.rs:151:        ("HOST 重连中".to_string(), t.warn_ink, t.warn_soft)
+app/src/display.rs:541:        LogStreamState::Reconnecting => "重连中（stale）",
+app/src/display.rs:547:    if matches!(st.state, LogStreamState::Reconnecting) && !st.reason.is_empty() {
+app/src/display.rs:550:    if st.reconnects > 0 {
+app/src/display.rs:551:        parts.push(format!("重连 {}", st.reconnects));
+app/src/display.rs:586:    let warn = matches!(st.state, LogStreamState::Reconnecting)
+app/src/display.rs:597:        || st.reconnects > 0
+
+## 4) 交互控件（on_press/on_drag/on_edit/text_input）及禁用态清单
+$ grep -rn "on_press\|on_drag\|on_edit\|text_input(" app/src/display.rs
+app/src/display.rs:65:                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.sidebar_open = !s.sidebar_open)
+app/src/display.rs:79:                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:197:        button = button.on_press(|s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:263:        button = button.on_press(|s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:313:        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.project_open = !s.project_open)
+app/src/display.rs:337:        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:445:        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:494:                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.drawer_open = !s.drawer_open)
+app/src/display.rs:868:            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+app/src/display.rs:900:        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:932:                    text_input(&s.search, tokens::UI_12)
+app/src/display.rs:942:                        .on_edit(|s: &mut State| &mut s.search),
+app/src/display.rs:1033:        button = button.on_press(f);
+app/src/display.rs:1084:                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+app/src/display.rs:1114:                .on_drag(|s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+app/src/display.rs:1368:            text_input(&s.send, tokens::MONO_12)
+app/src/display.rs:1383:                .on_edit(|s: &mut State| &mut s.send),
+app/src/display.rs:1443:        .on_press(move |s: &mut State, _tx: &mut rune::Tx| s.send_mode = mode)
+app/src/display.rs:1482:        .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:1550:                        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.settings_open = false)
+app/src/display.rs:1580:                    select_control("settings-scope", scope, t).on_press(
+app/src/display.rs:1589:                    select_control("settings-send-mode", send_mode, t).on_press(
+app/src/display.rs:1620:                        .on_edit(|s: &mut State| &mut s.max_lines),
+app/src/display.rs:1626:                        .on_edit(|s: &mut State| &mut s.max_bytes),
+app/src/display.rs:1634:                        .on_edit(|s: &mut State| &mut s.retention),
+app/src/display.rs:1705:        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:1746:                .on_press(handler)
+app/src/display.rs:1783:                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+app/src/display.rs:1829:    text_input(edit, tokens::UI_13)
+app/src/display.rs:1901:                        .on_press(|s: &mut State, _tx: &mut rune::Tx| s.new_session_open = false)
+
+## 5) 设置/菜单入口
+$ grep -rn "AppSpec\|titlebar\|menu\|shortcut" app/src/main.rs
+app/src/main.rs:26:use rune::{AppSpec, TextEdit};
+app/src/main.rs:496:    let app = rune::App::new(AppSpec::<State> {
+app/src/main.rs:508:        ..AppSpec::new("Skylight Prototype", (1280.0, 820.0), State::default, display::view)
+app/src/main.rs:510:    let mut app = app.titlebar(rune::Titlebar::new(40.0)).on_ready(move |_| {
+## 6) 元素树/无障碍树字面扫描（after 场景）
+evidence/r5-devicebar/trees/after-device-drawer.json: 0 hit(s)
+evidence/r5-devicebar/trees/after-host-error-banner.json: 0 hit(s)
+evidence/r5-devicebar/trees/after-idle.json: 0 hit(s)
+evidence/r5-devicebar/trees/after-log-2000.json: 0 hit(s)
+evidence/r5-devicebar/trees/after-log-active.json: 0 hit(s)
+说明：烧录中/烧录行只出现在 --scene flashing 的静态夹具，没有发起/重试/附加调试的控件；本次 after 4 场景与 host 错误态均无调试/重试标签。
+
+## 7) `--scene flashing` 静态夹具扫描（补充）
+evidence/r5-devicebar/trees/after-flashing.json: elements=267
+ hit None text '烧录中' False None
+ hit None text '烧录' False None
+ hit None text '烧录' False None
+focusable elements: [('sidebar-toggle', 'button'), ('settings', 'button'), ('new-session', 'button'), ('tree-new', 'button'), ('project-row', 'treeitem'), ('session-row', 'treeitem'), ('device-manage', 'button'), ('autoscroll-toggle', 'button'), ('hex-toggle', 'button'), ('log-search-input', 'textbox'), ('pane-copy', 'button'), ('pane-pause', 'button'), ('pane-clear', 'button'), ('send-input', 'textbox'), ('send-mode-text', 'button'), ('send-mode-hex', 'button')]
+说明：flashing 仅是场景夹具（横幅/行/禁用发送栏），无发起/附加/重试/代发调试控件；所有可交互元素为日志/界面控件。

@@ -1,0 +1,7 @@
+# 单元测试断言同步（随文案改；保持断言含义，不放宽验收）
+observe.rs:1521  assert!(text.contains("正文不可用")) -> assert!(text.contains("正文已过期"))            # 过期状态现在显示「正文已过期」
+observe.rs:1567  assert!(text.contains("正文不可用"), "{text}") -> assert!(text.contains("正文已过期"), "{text}")
+observe.rs:1576  assert!(reference_status_text(reference).contains("正文不可用")); -><- contains("正文已过期")
+observe.rs:1577  assert!(reference_status_text(reference).contains("snapshot-expired"));  -> 删除（状态值 snapshot_state=="expired" 上一行已断言；短句不再带内部码）
+observe.rs:1592  assert!(...contains("无法确认")) -> contains("有效期未知")
+flash.rs:926    assert!(lines.iter().any(|line| line.contains("取消请求未生效"))) -> contains("取消未生效")

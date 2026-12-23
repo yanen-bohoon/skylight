@@ -1,0 +1,4 @@
+release 构建（D:\rune-target，rust-lld）
+命令：cargo build --release（cwd = app）
+结果：exit 0；耗时 612 s（10m11s）；exe 45,005,824 bytes；release target 约 635 MB。
+注意：release 默认不含 Rune 的 headless tooling（--snap/--trace），性能采样走窗口进程采样或 debug headless trace。

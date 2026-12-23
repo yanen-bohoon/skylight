@@ -1,0 +1,4 @@
+/mnt/c/Users/Administrator/AppData/Local/skylight FILES=0 BYTES=0 TREEHASH=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+/mnt/c/Users/Administrator/AppData/Local/skylight-cli MISSING
+/mnt/c/Users/Administrator/AppData/Local/dsh-serial-log FILES=12 BYTES=1247 TREEHASH=2a1f81e111eb1650b61586396dae0e85bfbc3d28c6724e4549989b24cfd5b530
+/mnt/c/Users/Administrator/AppData/Roaming/skylight FILES=82 BYTES=15298862 TREEHASH=f6fef1302544e7fef4107aade195d60550f63f74416931e1e4a456219e81b297

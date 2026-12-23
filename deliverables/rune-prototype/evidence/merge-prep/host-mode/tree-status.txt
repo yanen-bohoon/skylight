@@ -1,0 +1,8 @@
+host-status	help	数据源：Host（只读；discovery/rpc/events）
+None	text	HOST 只读
+new-session	label	新会话（只读）
+None	text	新会话（只读）
+tree-search	label	搜索会话（原型未实现）
+tree-history	label	历史会话（原型未实现）
+tree-new	label	新建项目会话
+tree-new	help	新建项目会话

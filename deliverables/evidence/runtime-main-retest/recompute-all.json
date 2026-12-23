@@ -1,0 +1,564 @@
+{
+  "schema": "skylight-runtime-retest-recompute-all/1",
+  "generatedAt": "2026-12-18T00:51:09.679Z",
+  "evidence": "deliverables/evidence/runtime-main-retest",
+  "method": "同一 recompute.mjs 分别以 --pair 1/2/3 运行，只读逐轮 round.json；本文件合并三对结果，未重新测量、未改原始 round JSON 或 compare.json。",
+  "commands": [
+    "node scripts/runtime-main-retest/recompute.mjs --evidence deliverables/evidence/runtime-main-retest --pair 1",
+    "node scripts/runtime-main-retest/recompute.mjs --evidence deliverables/evidence/runtime-main-retest --pair 2",
+    "node scripts/runtime-main-retest/recompute.mjs --evidence deliverables/evidence/runtime-main-retest --pair 3"
+  ],
+  "pairs": [
+    {
+      "pair": 1,
+      "rounds": [
+        1,
+        2
+      ],
+      "pairOk": true,
+      "pairRounds": [
+        {
+          "round": 1,
+          "label": "A",
+          "domP50Ms": 71,
+          "domP95Ms": 144,
+          "domSamples": 1000,
+          "idleTreeMiB": 340.39453125,
+          "sustainedTreeMiB": 554.515625,
+          "sequencesAllExact": true,
+          "fileSha256": "d628316be783fff36f266efce03db17790972031ce507d231194a3e5633d5f9e"
+        },
+        {
+          "round": 2,
+          "label": "B",
+          "domP50Ms": 71,
+          "domP95Ms": 143,
+          "domSamples": 1000,
+          "idleTreeMiB": 424.34375,
+          "sustainedTreeMiB": 562.375,
+          "sequencesAllExact": true,
+          "fileSha256": "98fb2867c9093b7e3afb25ab48a6b910c9aeed6d75277ea04597fdf86da1c64e"
+        }
+      ]
+    },
+    {
+      "pair": 2,
+      "rounds": [
+        3,
+        4
+      ],
+      "pairOk": true,
+      "pairRounds": [
+        {
+          "round": 3,
+          "label": "B",
+          "domP50Ms": 71,
+          "domP95Ms": 144,
+          "domSamples": 1000,
+          "idleTreeMiB": 426.953125,
+          "sustainedTreeMiB": 566.02734375,
+          "sequencesAllExact": true,
+          "fileSha256": "5a2631e45dbb8379881025f1401f4b09e6ca20bfd4adba5d507b8fed20eac448"
+        },
+        {
+          "round": 4,
+          "label": "A",
+          "domP50Ms": 72,
+          "domP95Ms": 145,
+          "domSamples": 1000,
+          "idleTreeMiB": 339.54296875,
+          "sustainedTreeMiB": 551.06640625,
+          "sequencesAllExact": true,
+          "fileSha256": "6e2783b80d56fb192545e4ab10fef93cf0b9ee10790e13e664ef58cbeeaa5791"
+        }
+      ]
+    },
+    {
+      "pair": 3,
+      "rounds": [
+        5,
+        6
+      ],
+      "pairOk": true,
+      "pairRounds": [
+        {
+          "round": 5,
+          "label": "A",
+          "domP50Ms": 71,
+          "domP95Ms": 144,
+          "domSamples": 1000,
+          "idleTreeMiB": 345.6875,
+          "sustainedTreeMiB": 556.0703125,
+          "sequencesAllExact": true,
+          "fileSha256": "787de16b20349cbc6cafd16584f9e85546eb5168e635fb08e7e5706a7e430a0a"
+        },
+        {
+          "round": 6,
+          "label": "B",
+          "domP50Ms": 70,
+          "domP95Ms": 144,
+          "domSamples": 1000,
+          "idleTreeMiB": 429.625,
+          "sustainedTreeMiB": 568.4140625,
+          "sequencesAllExact": true,
+          "fileSha256": "9ae77369ad055ffa0fb0b1f17db381e2ffd54f600fd1b3d30b7c11abef57fb18"
+        }
+      ]
+    }
+  ],
+  "rounds": [
+    {
+      "round": 1,
+      "label": "A",
+      "pair": 1,
+      "domP50Ms": 71,
+      "domP95Ms": 144,
+      "domSamples": 1000,
+      "domP50Reported": 71,
+      "domP95Reported": 144,
+      "idleTreeMiB": 340.39453125,
+      "sustainedTreeMiB": 554.515625,
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 8300,
+          "expected": 8300,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 8299
+        },
+        "allExact": true
+      },
+      "file": "rounds/round-01-A/round.json",
+      "fileSha256": "d628316be783fff36f266efce03db17790972031ce507d231194a3e5633d5f9e",
+      "recomputeOk": true
+    },
+    {
+      "round": 2,
+      "label": "B",
+      "pair": 1,
+      "domP50Ms": 71,
+      "domP95Ms": 143,
+      "domSamples": 1000,
+      "domP50Reported": 71,
+      "domP95Reported": 143,
+      "idleTreeMiB": 424.34375,
+      "sustainedTreeMiB": 562.375,
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 8300,
+          "expected": 8300,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 8299
+        },
+        "allExact": true
+      },
+      "file": "rounds/round-02-B/round.json",
+      "fileSha256": "98fb2867c9093b7e3afb25ab48a6b910c9aeed6d75277ea04597fdf86da1c64e",
+      "recomputeOk": true
+    },
+    {
+      "round": 3,
+      "label": "B",
+      "pair": 2,
+      "domP50Ms": 71,
+      "domP95Ms": 144,
+      "domSamples": 1000,
+      "domP50Reported": 71,
+      "domP95Reported": 144,
+      "idleTreeMiB": 426.953125,
+      "sustainedTreeMiB": 566.02734375,
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 8300,
+          "expected": 8300,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 8299
+        },
+        "allExact": true
+      },
+      "file": "rounds/round-03-B/round.json",
+      "fileSha256": "5a2631e45dbb8379881025f1401f4b09e6ca20bfd4adba5d507b8fed20eac448",
+      "recomputeOk": true
+    },
+    {
+      "round": 4,
+      "label": "A",
+      "pair": 2,
+      "domP50Ms": 72,
+      "domP95Ms": 145,
+      "domSamples": 1000,
+      "domP50Reported": 72,
+      "domP95Reported": 145,
+      "idleTreeMiB": 339.54296875,
+      "sustainedTreeMiB": 551.06640625,
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 8300,
+          "expected": 8300,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 8299
+        },
+        "allExact": true
+      },
+      "file": "rounds/round-04-A/round.json",
+      "fileSha256": "6e2783b80d56fb192545e4ab10fef93cf0b9ee10790e13e664ef58cbeeaa5791",
+      "recomputeOk": true
+    },
+    {
+      "round": 5,
+      "label": "A",
+      "pair": 3,
+      "domP50Ms": 71,
+      "domP95Ms": 144,
+      "domSamples": 1000,
+      "domP50Reported": 71,
+      "domP95Reported": 144,
+      "idleTreeMiB": 345.6875,
+      "sustainedTreeMiB": 556.0703125,
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 8300,
+          "expected": 8300,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 8299
+        },
+        "allExact": true
+      },
+      "file": "rounds/round-05-A/round.json",
+      "fileSha256": "787de16b20349cbc6cafd16584f9e85546eb5168e635fb08e7e5706a7e430a0a",
+      "recomputeOk": true
+    },
+    {
+      "round": 6,
+      "label": "B",
+      "pair": 3,
+      "domP50Ms": 70,
+      "domP95Ms": 144,
+      "domSamples": 1000,
+      "domP50Reported": 70,
+      "domP95Reported": 144,
+      "idleTreeMiB": 429.625,
+      "sustainedTreeMiB": 568.4140625,
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 1000,
+          "expected": 1000,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 999
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 8300,
+          "expected": 8300,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 8299
+        },
+        "allExact": true
+      },
+      "file": "rounds/round-06-B/round.json",
+      "fileSha256": "9ae77369ad055ffa0fb0b1f17db381e2ffd54f600fd1b3d30b7c11abef57fb18",
+      "recomputeOk": true
+    }
+  ],
+  "domSummary": {
+    "sustainedDomP95Ms": {
+      "A": [
+        144,
+        145,
+        144
+      ],
+      "B": [
+        143,
+        144,
+        144
+      ],
+      "pairDiffs": [
+        -1,
+        -1,
+        0
+      ],
+      "pairedDiffMedian": -1,
+      "groupMedianA": 144,
+      "groupMedianB": 144,
+      "groupMedianDiff": 0,
+      "resolutionMs": 1,
+      "verdict": "未检出稳定差异（测量分辨率内）",
+      "note": "组中位 A/B 均为 144ms；三对配对差 -1/-1/0（配对差中位 -1，属于一个 Date.now 时钟刻度）；按 1ms 分辨率判未检出稳定差异。"
+    },
+    "sustainedDomP50Ms": {
+      "A": [
+        71,
+        72,
+        71
+      ],
+      "B": [
+        71,
+        71,
+        70
+      ],
+      "pairDiffs": [
+        0,
+        -1,
+        -1
+      ],
+      "pairedDiffMedian": -1,
+      "groupMedianA": 71,
+      "groupMedianB": 71,
+      "groupMedianDiff": 0,
+      "resolutionMs": 1,
+      "verdict": "未检出稳定差异（测量分辨率内）"
+    },
+    "treeMemory": {
+      "idleMiB": {
+        "A": [
+          340.39453125,
+          339.54296875,
+          345.6875
+        ],
+        "B": [
+          424.34375,
+          426.953125,
+          429.625
+        ],
+        "groupMedianA": 340.39453125,
+        "groupMedianB": 426.953125
+      },
+      "sustainedMiB": {
+        "A": [
+          554.515625,
+          551.06640625,
+          556.0703125
+        ],
+        "B": [
+          562.375,
+          566.02734375,
+          568.4140625
+        ],
+        "groupMedianA": 554.515625,
+        "groupMedianB": 566.02734375
+      }
+    }
+  },
+  "sequences": {
+    "allRounds": true,
+    "rounds": [
+      {
+        "round": 1,
+        "label": "A",
+        "wsExact": true,
+        "mcpExact": true,
+        "archiveExact": true
+      },
+      {
+        "round": 2,
+        "label": "B",
+        "wsExact": true,
+        "mcpExact": true,
+        "archiveExact": true
+      },
+      {
+        "round": 3,
+        "label": "B",
+        "wsExact": true,
+        "mcpExact": true,
+        "archiveExact": true
+      },
+      {
+        "round": 4,
+        "label": "A",
+        "wsExact": true,
+        "mcpExact": true,
+        "archiveExact": true
+      },
+      {
+        "round": 5,
+        "label": "A",
+        "wsExact": true,
+        "mcpExact": true,
+        "archiveExact": true
+      },
+      {
+        "round": 6,
+        "label": "B",
+        "wsExact": true,
+        "mcpExact": true,
+        "archiveExact": true
+      }
+    ]
+  },
+  "files": [
+    {
+      "round": 1,
+      "label": "A",
+      "file": "rounds/round-01-A/round.json",
+      "sha256": "d628316be783fff36f266efce03db17790972031ce507d231194a3e5633d5f9e"
+    },
+    {
+      "round": 2,
+      "label": "B",
+      "file": "rounds/round-02-B/round.json",
+      "sha256": "98fb2867c9093b7e3afb25ab48a6b910c9aeed6d75277ea04597fdf86da1c64e"
+    },
+    {
+      "round": 3,
+      "label": "B",
+      "file": "rounds/round-03-B/round.json",
+      "sha256": "5a2631e45dbb8379881025f1401f4b09e6ca20bfd4adba5d507b8fed20eac448"
+    },
+    {
+      "round": 4,
+      "label": "A",
+      "file": "rounds/round-04-A/round.json",
+      "sha256": "6e2783b80d56fb192545e4ab10fef93cf0b9ee10790e13e664ef58cbeeaa5791"
+    },
+    {
+      "round": 5,
+      "label": "A",
+      "file": "rounds/round-05-A/round.json",
+      "sha256": "787de16b20349cbc6cafd16584f9e85546eb5168e635fb08e7e5706a7e430a0a"
+    },
+    {
+      "round": 6,
+      "label": "B",
+      "file": "rounds/round-06-B/round.json",
+      "sha256": "9ae77369ad055ffa0fb0b1f17db381e2ffd54f600fd1b3d30b7c11abef57fb18"
+    }
+  ],
+  "ok": true
+}

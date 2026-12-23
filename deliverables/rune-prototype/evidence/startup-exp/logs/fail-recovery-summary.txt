@@ -1,0 +1,28 @@
+失败与重试恢复（真实命名管道占用阻塞，非模拟 Host 失败；正式包 payload 未改动）
+
+构造：独立测试辅助进程 pipe-holder.exe 占用隔离实例的命名管道 \\.\pipe\skylight.91e20c3dcb0e（与正式包 Host 使用的管道名一致），接受连接但不回 hello，直到 release 文件出现才退出并释放管道。
+  holder pid=42444 aliveBefore=True pipeName=skylight.91e20c3dcb0e
+  harness 在启动后 10062ms 写 release 文件（Timeline ranAtElapsedMs=10062）；holder 随后 226ms 内退出（原 summary 中 holderAliveAtRelease 字段在写文件后才采样，存在竞态为 false，以 aliveBefore=true 与退出等待 226ms 为准）；
+  Host 自身因管道被占用启动失败（listen EBUSY）退出，错误为真实 OS/Node 错误，不是包装器模拟。
+预写布局：{"v":1,"sidebarOpen":true,"sidebarWidth":340.0,"selected":"s-missing","tabs":["s-missing","s-other"],"split":"s-other","splitVertical":true,"window":{"w":1120.0,"h":720.0}}
+窗口脚本：[{"t":9.5,"type":"tap","key":"startup-diagnostics-toggle"},{"t":11.0,"type":"tap","key":"startup-retry"}]
+windowSeenElapsedMs=536 closeMode=post-wm-close exited=True exitElapsedMs=16083
+STARTUP_METRICS 时间线：
+  STARTUP_METRICS event=layout_restored ms=14.113 restored=true tabs=2 selected=s-missing sidebar_open=true width=340 split=s-other vertical=true window=1120x720
+  STARTUP_METRICS event=first_frame_presented ms=1491.820
+  STARTUP_METRICS event=host_error ms=2671.189 phase=failed error=Host 进程提前退出（exit code: 1）：[host] 启动失败：listen EBUSY: resource busy or locked \\\\.\\pipe\\skylight.91e20c3dcb0e
+  STARTUP_METRICS event=diagnostics_open ms=11040.257 attempt=0 phase=failed
+  STARTUP_METRICS event=retry ms=12558.604 attempt=1 phase=starting
+  STARTUP_METRICS event=host_ready ms=13258.556 version=0.4.0
+  STARTUP_METRICS event=sessions_confirmed ms=13259.656 count=0 tabs=0
+关键帧（frames.csv：ready=600.938ms firstDrawn=521.901ms firstPresented=1491.820ms；Drawn=104 presented=98）：
+  Drawn 时间点（抽样）：521.901, 538.240, 1007.166, 1447.383, 1462.550, 2724.498, 2734.948, 2744.934, 2759.742, 2776.776, 3089.965, 6779.674, 10963.897, 11103.218, 11108.086, 11128.160, 11144.539, 11160.627 ... 13192.642, 13210.594, 13225.908, 13243.633, 13262.954
+核对：
+  - 失败：host_error ms=2671.189 phase=failed error="Host 进程提前退出（exit code: 1）：[host] 启动失败：listen EBUSY: resource busy or locked \\.\pipe\skylight.91e20c3dcb0e"；
+  - 失败时保留内容/布局：layout_restored 已恢复 selected=s-missing width=340 split=s-other window=1120x720；失败阶段未见清空内容（源码 Error 分支保留内容）；
+  - 诊断：11.040s 点击 startup-diagnostics-toggle 生效（diagnostics_open attempt=0 phase=failed）；诊断面板技术细节由 startup.rs diagnostics_lines 生成（阶段/等待秒/重试次数、Host 状态、最近错误原文、管道/锁/发现目录/实例、生命周期与启动事件尾部）；本轮按约束不截图，不描述视觉像素；
+  - 重试：release 后 12.559s 点击 startup-retry 生效（retry attempt=1 phase=starting），Host 重新启动并在 13.259s 就绪、13.260s sessions_confirmed count=0 tabs=0；
+  - 布局保留并对账：layoutAfter 保留 window 1120x720/sidebarWidth 340.0，selected=null/tabs=[]/split=null；
+  - close 后 Host 仍存活（pid=39400 alive=True）；RPC 清理={'stopped': True, 'method': 'rpc', 'pid': 39400, 'exitAfterMs': 207, 'lockExists': False, 'discoveryFiles': []}；holderProcessAfter=None；skyAfterCleanup={'dirExists': True, 'files': [{'name': 'io-workbench.shell.layout', 'length': 141, 'mtimeMs': 1798003987031}], 'lockExists': False, 'lockPid': None, 'lockPipe': None}
+  - 恢复后 banner 自动撤下为源码 note_startup_confirmed/phase=Ready 行为（host_adapter.rs:577-581、startup.rs:86-100）；本轮没有直接 UI 截图，仅以 STARTUP_METRICS 与帧日志为证据。
+  stdout: 'rune-script-window main\nrune-script-done 11.08 11.080'

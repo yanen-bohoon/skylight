@@ -1,0 +1,23 @@
+命令：GIT_DIR=<worktree gitdir> GIT_WORK_TREE=<worktree> npm test
+时间：2026-12-18
+
+ℹ tests 1941
+ℹ suites 0
+ℹ pass 1924
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 10
+ℹ todo 0
+ℹ duration_ms 370426.617013
+
+失败用例（去重）：
+✖ composition: every registered action reaches a real dependency (no *-unavailable) (48.233201ms)
+✖ composition: profiles, guard and log settings are real files, not placeholders (35.9807ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.9541ms)
+✖ serial_session open forwards presence options and permits an intermittent open without portPath (1.8604ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.8077ms)
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (6.6247ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.7269ms)
+
+既有 7 红（环境/真实文件基线）：ensure-electron 4、host-composition 2、intermittent-tools 1；本单元未新增红。
+编码用例在 GIT_DIR/GIT_WORK_TREE 显式指向 worktree 的 gitdir 后通过（worktree 的 .git 文件是 Windows 路径，WSL 直接 git 会 128）。

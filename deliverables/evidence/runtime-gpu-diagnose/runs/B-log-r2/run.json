@@ -1,0 +1,3850 @@
+{
+  "schema": "skylight-gpu-diagnose-run/1",
+  "runTag": "B-log-r2",
+  "mode": "log",
+  "observer": "sampler",
+  "label": "B",
+  "startedAt": "2026-12-18T02:34:54.211Z",
+  "finishedAt": "2026-12-18T02:36:34.374Z",
+  "config": {
+    "path": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-memory-diagnose\\scripts\\runtime-gpu-diagnose\\config.json",
+    "sha256": "a9e434b379979e2618fcc4895d8e7cba22a1a83a6ad8c5ae499bda622af33d8f",
+    "gpuDiagnose": {
+      "window": {
+        "width": 1280,
+        "height": 820,
+        "backgroundColor": "#ffffff",
+        "titleBarStyle": "hidden",
+        "titleBarOverlay": {
+          "color": "#141a20",
+          "symbolColor": "#c9d1d9",
+          "height": 47
+        },
+        "note": "与 shell/main.mjs 默认窗口一致；实测 innerWidth/innerHeight 必须为 1280x820，DPR=1。"
+      },
+      "phases": {
+        "feedDelayMs": 2,
+        "settleAfterFeedMs": 2000,
+        "reopenIdleMs": 20000,
+        "observerScreenshotEveryMs": 5000
+      },
+      "hideSelectors": {
+        "device-status": "[data-sh-device-summary], [data-sh-device-status], .sh-device-status, .sh-device-status-slot",
+        "sidebar": ".sh-sidebar, [data-sh-sidebar]",
+        "log-view": "[data-dsl-log-view], .dsl-log-view, [data-sh-log-view]",
+        "terminal": "[data-sh-terminal], .dsl-terminal",
+        "all-body": "body > *"
+      },
+      "controls": {
+        "coldRepetitions": 2,
+        "logRepetitions": 2,
+        "blankRepetitions": 2,
+        "reopenWindows": 3
+      },
+      "foreground": "启动后调用 Page.bringToFront 与 BrowserWindow.focus；每阶段记录 hasFocus/visibilityState。"
+    },
+    "sampling": {
+      "intervalMs": 500,
+      "idleMs": 30000,
+      "openSettleMs": 2000,
+      "postFeedMs": 60000,
+      "factsIntervalMs": 1000,
+      "idleMinMs": 5000
+    }
+  },
+  "snapshot": {
+    "path": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-gpu-diag\\snap-B",
+    "label": "B",
+    "windowHtmlSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9",
+    "variant": null,
+    "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+    "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+    "createdAt": "2026-12-18T01:44:06.495Z",
+    "files": 163,
+    "versionMarker": {
+      "schema": "skylight-runtime-retest-version/1",
+      "label": "B",
+      "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+      "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+      "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+      "packageVersion": "0.4.0",
+      "productName": "Skylight",
+      "main": "shell/main.mjs",
+      "createdAt": "2026-12-18T01:44:06.495Z",
+      "attributionHashes": {
+        "app/main.mjs": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508",
+        "app/services.mjs": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803",
+        "host/serial-session.js": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7",
+        "host/serial-service.js": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa",
+        "host/host-server.js": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae",
+        "host/protocol.js": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a",
+        "host/actions.js": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9",
+        "shell/main.mjs": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+        "shell/bridge.mjs": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823",
+        "mcp/proxy.mjs": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc",
+        "client.js": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "client-src/ui/panel.js": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1",
+        "client-src/lib/i18n.js": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf",
+        "package.json": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+      }
+    }
+  },
+  "runtimePerf": {
+    "root": "C:\\Users\\Administrator\\Documents\\projects\\dsh-io-workbench\\scripts\\runtime-perf",
+    "fixtureSha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9"
+  },
+  "scripts": [
+    {
+      "name": "run.mjs",
+      "sha256": "8c75a59693fed4b37c533d8da1cf63ad81ad34121f4a94d3954b2c7fd9b7ff92"
+    },
+    {
+      "name": "shell-probe.mjs",
+      "sha256": "8a4dece9e5dfa1d7ca5d962070e92d0d299ce8e84b3ba168e16361efc75b2408"
+    },
+    {
+      "name": "blank-main.mjs",
+      "sha256": "6723e103b6800fc751087534f7de93868418079a82de2fbc4065072550533cbe"
+    },
+    {
+      "name": "probe-common.mjs",
+      "sha256": "6cbcad62c0a2ea58d3dcb5dcb470ddf105cf5397d89c679ec3dae71b4806a58f"
+    },
+    {
+      "name": "sampler.ps1",
+      "sha256": "5290bc3c62d3766cbb9403de32ee844532138d4c6f89f2f19eca7bf4522673c9"
+    }
+  ],
+  "electron": {
+    "exe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-memory-diagnose\\node_modules\\electron\\dist\\electron.exe",
+    "version": "0.4.0",
+    "packageElectron": "44.12.2"
+  },
+  "environment": {
+    "capturedAt": "2026-12-18T02:34:56.207Z",
+    "os": {
+      "cpu": {
+        "name": "AMD Ryzen Threadripper 1950X 16-Core Processor ",
+        "cores": 16,
+        "logical": 32
+      },
+      "gpu": [
+        {
+          "Name": "GameViewer Virtual Display Adapter",
+          "DriverVersion": "15.6.5.199",
+          "AdapterRAM": null,
+          "VideoModeDescription": null,
+          "CurrentHorizontalResolution": null,
+          "CurrentVerticalResolution": null
+        },
+        {
+          "Name": "AMD Radeon R5 430",
+          "DriverVersion": "27.20.11044.3005",
+          "AdapterRAM": 2147483648,
+          "VideoModeDescription": "1920 x 1080 x 4294967296 种颜色",
+          "CurrentHorizontalResolution": 1920,
+          "CurrentVerticalResolution": 1080
+        }
+      ],
+      "primaryScreen": {
+        "height": 1080,
+        "width": 1920
+      },
+      "computer": {
+        "manufacturer": "ASUS",
+        "memoryBytes": 34227937280,
+        "model": "System Product Name"
+      },
+      "monitors": [
+        {
+          "Name": "默认监视器",
+          "ScreenWidth": null,
+          "ScreenHeight": null
+        },
+        {
+          "Name": "通用即插即用监视器",
+          "ScreenWidth": null,
+          "ScreenHeight": null
+        }
+      ],
+      "os": {
+        "caption": "Microsoft Windows 10 企业版 LTSC",
+        "build": "19044",
+        "version": "10.0.19044"
+      }
+    },
+    "node": "v24.15.0",
+    "platform": "win32",
+    "arch": "x64",
+    "cpus": 32,
+    "totalmem": 34227937280,
+    "release": "10.0.19044",
+    "controllerPid": 63144
+  },
+  "launch": {
+    "electronExe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-memory-diagnose\\node_modules\\electron\\dist\\electron.exe",
+    "fixture": "C:\\Users\\Administrator\\Documents\\projects\\dsh-io-workbench\\scripts\\runtime-perf\\fixture.mjs",
+    "shellProbe": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-memory-diagnose\\scripts\\runtime-gpu-diagnose\\shell-probe.mjs",
+    "blankMain": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\gpu-memory-diagnose\\scripts\\runtime-gpu-diagnose\\blank-main.mjs",
+    "env": {
+      "SKYLIGHT_HOME": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE",
+      "USERPROFILE": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE",
+      "APPDATA": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE\\roaming",
+      "LOCALAPPDATA": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE\\local",
+      "TEMP": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE",
+      "TMP": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE",
+      "SKYLIGHT_ALLOWED_PROJECTS": "baseline-main"
+    },
+    "switches": [],
+    "forceContent": null,
+    "blankBody": null
+  },
+  "home": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE",
+  "phases": [
+    {
+      "name": "run-start",
+      "note": "controller start",
+      "at": 1797561296305,
+      "atIso": "2026-12-18T02:34:56.305Z",
+      "mode": "log",
+      "observer": "sampler",
+      "intervalMs": 500,
+      "requestedIntervalMs": 500,
+      "idleMs": 10000,
+      "postMs": 60000,
+      "feedCount": 1000,
+      "feedDelay": 2,
+      "hide": "",
+      "hideAt": "start",
+      "switch": "",
+      "notes": ""
+    },
+    {
+      "name": "host-ready",
+      "note": "Host fixture ready",
+      "at": 1797561296724,
+      "atIso": "2026-12-18T02:34:56.724Z",
+      "hostPid": 5232
+    },
+    {
+      "name": "session-created",
+      "note": "Host serial.open (simulated transport)",
+      "at": 1797561296762,
+      "atIso": "2026-12-18T02:34:56.762Z",
+      "sessionId": "serial-log-1"
+    },
+    {
+      "name": "sampler-start",
+      "note": "PowerShell sampler emitted first sample",
+      "at": 1797561297330,
+      "atIso": "2026-12-18T02:34:57.330Z",
+      "samplerPid": 60408,
+      "intervalMs": 500,
+      "requestedIntervalMs": 500
+    },
+    {
+      "name": "shell-spawn",
+      "note": "product shell spawned",
+      "at": 1797561298422,
+      "atIso": "2026-12-18T02:34:58.422Z",
+      "pid": 24188,
+      "debugPort": 60713,
+      "factsPort": 60714,
+      "userData": "<home>/ud",
+      "switches": []
+    },
+    {
+      "name": "first-mount",
+      "note": "frontend mount / DOM ready",
+      "at": 1797561299555,
+      "atIso": "2026-12-18T02:34:59.555Z",
+      "mountedMs": 1132.5850999999993,
+      "pid": 24188
+    },
+    {
+      "name": "frontend-ready",
+      "note": "client.js loaded",
+      "at": 1797561300117,
+      "atIso": "2026-12-18T02:35:00.117Z",
+      "readyMs": 1695.121
+    },
+    {
+      "name": "idle-start",
+      "note": "first window idle start",
+      "at": 1797561300421,
+      "atIso": "2026-12-18T02:35:00.421Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "idle-end",
+      "note": "first window idle stable",
+      "at": 1797561310440,
+      "atIso": "2026-12-18T02:35:10.440Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "session-open",
+      "note": "session row clicked",
+      "at": 1797561312463,
+      "atIso": "2026-12-18T02:35:12.463Z",
+      "clicked": true,
+      "rows": [
+        "baseline-main1",
+        "humanGPU diag simulated serialBENCH-SIMULATED · 921600"
+      ]
+    },
+    {
+      "name": "session-empty",
+      "note": "session open before feed",
+      "at": 1797561312465,
+      "atIso": "2026-12-18T02:35:12.465Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "feed-start",
+      "note": "feed injection start",
+      "at": 1797561312474,
+      "atIso": "2026-12-18T02:35:12.474Z",
+      "count": 1000,
+      "delayMs": 2,
+      "bytes": 80000
+    },
+    {
+      "name": "feed-end",
+      "note": "feed injection complete",
+      "at": 1797561327339,
+      "atIso": "2026-12-18T02:35:27.339Z",
+      "count": 1000,
+      "delayMs": 2,
+      "bytes": 80000,
+      "startedAt": 1797561312474,
+      "endedAt": 1797561327339,
+      "elapsedMs": 14865,
+      "injectedBytes": 80000,
+      "deliveredBytes": 80000,
+      "queuedChunks": 0
+    },
+    {
+      "name": "feed-settle",
+      "note": "post-feed settle",
+      "at": 1797561329355,
+      "atIso": "2026-12-18T02:35:29.355Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "feed2-start",
+      "note": "second feed (burst) start",
+      "at": 1797561329355,
+      "atIso": "2026-12-18T02:35:29.355Z",
+      "count": 1000,
+      "delayMs": 0,
+      "first": 1000
+    },
+    {
+      "name": "feed2-end",
+      "note": "second feed complete",
+      "at": 1797561329364,
+      "atIso": "2026-12-18T02:35:29.364Z",
+      "count": 1000,
+      "delayMs": 0,
+      "first": 1000,
+      "startedAt": 1797561329355,
+      "endedAt": 1797561329363,
+      "elapsedMs": 8,
+      "injectedBytes": 80000,
+      "deliveredBytes": 80000
+    },
+    {
+      "name": "feed2-settle",
+      "note": "post-burst settle",
+      "at": 1797561331381,
+      "atIso": "2026-12-18T02:35:31.381Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    },
+    {
+      "name": "hold-start",
+      "note": "hold after feed",
+      "at": 1797561331381,
+      "atIso": "2026-12-18T02:35:31.381Z"
+    },
+    {
+      "name": "hold-end",
+      "note": "held 60000ms after feed",
+      "at": 1797561391393,
+      "atIso": "2026-12-18T02:36:31.393Z",
+      "page": {
+        "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+        "readyState": "complete",
+        "title": "Skylight",
+        "visibilityState": "visible",
+        "hasFocus": true,
+        "innerWidth": 1280,
+        "innerHeight": 820,
+        "outerWidth": 1296,
+        "outerHeight": 828,
+        "devicePixelRatio": 1,
+        "screenX": 312,
+        "screenY": 110,
+        "scrollX": 0,
+        "scrollY": 0,
+        "treeRows": 2,
+        "treeMount": true,
+        "clientLoaded": true,
+        "bodyChildren": 6,
+        "logRows": 0,
+        "deviceStatus": 1
+      }
+    }
+  ],
+  "facts": [
+    {
+      "at": 1797561300409,
+      "phase": "ready",
+      "path": "facts/ready.json",
+      "sha256": "476db606f1da61b8290c39c9cd45b73f125a6a3917f084cdb2db6b5ebae204c8",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null
+    },
+    {
+      "at": 1797561310431,
+      "phase": "idle-stable",
+      "path": "facts/idle-stable.json",
+      "sha256": "ae9444c432267c2800777dd66449e3d31ace0921d6438178814ca46069710ba8",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null,
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.968089,
+            "percentCPUUsage": 0.03088575707143783,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 24188,
+          "type": "Browser",
+          "creationTime": 1797561298411.542,
+          "memory": {
+            "workingSetSize": 124344,
+            "peakWorkingSetSize": 129484,
+            "privateBytes": 92528
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.100076,
+            "percentCPUUsage": 0.16529277627971556,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 49276,
+          "type": "GPU",
+          "creationTime": 1797561298747.573,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 135216,
+            "peakWorkingSetSize": 136876,
+            "privateBytes": 211596
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.296641,
+            "percentCPUUsage": 0.0019693452006730016,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53516,
+          "type": "Utility",
+          "creationTime": 1797561298756.998,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55148,
+            "peakWorkingSetSize": 56024,
+            "privateBytes": 12284
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.247615,
+            "percentCPUUsage": 0.05020876227241447,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 38244,
+          "type": "Tab",
+          "creationTime": 1797561299045.787,
+          "memory": {
+            "workingSetSize": 114556,
+            "peakWorkingSetSize": 114760,
+            "privateBytes": 54344
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797561312458,
+      "phase": "session-open",
+      "path": "facts/session-open.json",
+      "sha256": "a654883bc59733fec45e98bd47386e5fddcde764784e2b139f5d3021a9c5e72a",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null
+    },
+    {
+      "at": 1797561312467,
+      "phase": "session-empty-metrics",
+      "path": "facts/session-empty-metrics.json",
+      "sha256": "94d1c671a0dc8d89505f48e5ba0db96f3f9d9039822025f39a67d2142c1fff12",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null,
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.997843,
+            "percentCPUUsage": 1.8162512574047167,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 24188,
+          "type": "Browser",
+          "creationTime": 1797561298411.542,
+          "memory": {
+            "workingSetSize": 123916,
+            "peakWorkingSetSize": 129484,
+            "privateBytes": 91944
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.126957,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 49276,
+          "type": "GPU",
+          "creationTime": 1797561298747.573,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 135752,
+            "peakWorkingSetSize": 136876,
+            "privateBytes": 224508
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.296756,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53516,
+          "type": "Utility",
+          "creationTime": 1797561298756.998,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55164,
+            "peakWorkingSetSize": 56024,
+            "privateBytes": 12292
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 1.288221,
+            "percentCPUUsage": 0.18920352993744416,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 38244,
+          "type": "Tab",
+          "creationTime": 1797561299045.787,
+          "memory": {
+            "workingSetSize": 115368,
+            "peakWorkingSetSize": 115372,
+            "privateBytes": 54864
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797561329347,
+      "phase": "feed-settle",
+      "path": "facts/feed-settle.json",
+      "sha256": "2707d146d35187e2d6a955512945e685177d66c304ad1e8c526feea63660b1d0",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null,
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.390657,
+            "percentCPUUsage": 0.07272126485349246,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 24188,
+          "type": "Browser",
+          "creationTime": 1797561298411.542,
+          "memory": {
+            "workingSetSize": 121816,
+            "peakWorkingSetSize": 129484,
+            "privateBytes": 89256
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.367891,
+            "percentCPUUsage": 0.22973347514943207,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 49276,
+          "type": "GPU",
+          "creationTime": 1797561298747.573,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 141236,
+            "peakWorkingSetSize": 141260,
+            "privateBytes": 260604
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.297137,
+            "percentCPUUsage": 0.0000705347190770608,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53516,
+          "type": "Utility",
+          "creationTime": 1797561298756.998,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55164,
+            "peakWorkingSetSize": 56024,
+            "privateBytes": 12292
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.754399,
+            "percentCPUUsage": 0.45656232273849495,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 38244,
+          "type": "Tab",
+          "creationTime": 1797561299045.787,
+          "memory": {
+            "workingSetSize": 179284,
+            "peakWorkingSetSize": 179300,
+            "privateBytes": 116224
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797561331375,
+      "phase": "feed2-settle",
+      "path": "facts/feed2-settle.json",
+      "sha256": "3dc15796a2a8fc0d140096b7516449fa1eb553d05eb152462cc5fa5ae8942f07",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null,
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.408987,
+            "percentCPUUsage": 0.02825076445058197,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 24188,
+          "type": "Browser",
+          "creationTime": 1797561298411.542,
+          "memory": {
+            "workingSetSize": 121920,
+            "peakWorkingSetSize": 129484,
+            "privateBytes": 89316
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.399573,
+            "percentCPUUsage": 0.04882773970440862,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 49276,
+          "type": "GPU",
+          "creationTime": 1797561298747.573,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 141248,
+            "peakWorkingSetSize": 141260,
+            "privateBytes": 260616
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.297189,
+            "percentCPUUsage": 0.00008014140395903467,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53516,
+          "type": "Utility",
+          "creationTime": 1797561298756.998,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55168,
+            "peakWorkingSetSize": 56024,
+            "privateBytes": 12296
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.795762,
+            "percentCPUUsage": 0.063748020502441,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 38244,
+          "type": "Tab",
+          "creationTime": 1797561299045.787,
+          "memory": {
+            "workingSetSize": 179460,
+            "peakWorkingSetSize": 179464,
+            "privateBytes": 116272
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797561391386,
+      "phase": "hold-end",
+      "path": "facts/hold-end.json",
+      "sha256": "6f4c6e95598a30c4da4d8eef22ee0675b61f93647bbbbe284079b8d83aa1e3c9",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null,
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.7706,
+            "percentCPUUsage": 0.018830258801438127,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 24188,
+          "type": "Browser",
+          "creationTime": 1797561298411.542,
+          "memory": {
+            "workingSetSize": 122264,
+            "peakWorkingSetSize": 129484,
+            "privateBytes": 88772
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.812774,
+            "percentCPUUsage": 0.021516596441775938,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 49276,
+          "type": "GPU",
+          "creationTime": 1797561298747.573,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 139620,
+            "peakWorkingSetSize": 141260,
+            "privateBytes": 256160
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.307031,
+            "percentCPUUsage": 0.0005125024178533089,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53516,
+          "type": "Utility",
+          "creationTime": 1797561298756.998,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55080,
+            "peakWorkingSetSize": 56024,
+            "privateBytes": 12108
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 4.581658,
+            "percentCPUUsage": 0.04092392105727846,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 38244,
+          "type": "Tab",
+          "creationTime": 1797561299045.787,
+          "memory": {
+            "workingSetSize": 123976,
+            "peakWorkingSetSize": 180292,
+            "privateBytes": 59316
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    },
+    {
+      "at": 1797561391394,
+      "phase": "run-end",
+      "path": "facts/run-end.json",
+      "sha256": "f261ee6739873e06973c8ebe8ccd7fb487e73e9188789ac0718d5fb4022e1a93",
+      "display": {
+        "id": 4221878568,
+        "bounds": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1080
+        },
+        "workArea": {
+          "x": 0,
+          "y": 0,
+          "width": 1920,
+          "height": 1040
+        },
+        "workAreaSize": {
+          "width": 1920,
+          "height": 1040
+        },
+        "size": {
+          "width": 1920,
+          "height": 1080
+        },
+        "scaleFactor": 1,
+        "rotation": 0,
+        "internal": false
+      },
+      "windows": [
+        {
+          "id": 1,
+          "title": "Skylight",
+          "bounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "contentBounds": {
+            "x": 320,
+            "y": 110,
+            "width": 1280,
+            "height": 820
+          },
+          "visible": true,
+          "focused": true,
+          "minimized": false,
+          "maximized": false,
+          "fullScreen": false,
+          "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+          "zoomFactor": 1,
+          "deviceScaleFactor": 1
+        }
+      ],
+      "gpuFeatureStatus": {
+        "2d_canvas": "enabled",
+        "direct_rendering_display_compositor": "disabled_off_ok",
+        "gpu_compositing": "enabled",
+        "multiple_raster_threads": "enabled_on",
+        "opengl": "enabled_on",
+        "rasterization": "enabled",
+        "raw_draw": "disabled_off_ok",
+        "skia_graphite": "unavailable_off",
+        "trees_in_viz": "disabled_off",
+        "video_decode": "enabled",
+        "video_encode": "enabled",
+        "webgl": "enabled",
+        "webgpu": "enabled",
+        "webnn": "disabled_off"
+      },
+      "gpuInfoAvailable": true,
+      "gpuInfoError": null,
+      "metrics": [
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 2.77664,
+            "percentCPUUsage": 2.3874272704275232,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 24188,
+          "type": "Browser",
+          "creationTime": 1797561298411.542,
+          "memory": {
+            "workingSetSize": 122596,
+            "peakWorkingSetSize": 129484,
+            "privateBytes": 89120
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 3.812774,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 49276,
+          "type": "GPU",
+          "creationTime": 1797561298747.573,
+          "serviceName": "GPU",
+          "memory": {
+            "workingSetSize": 139620,
+            "peakWorkingSetSize": 141260,
+            "privateBytes": 256160
+          },
+          "integrityLevel": "low",
+          "sandboxed": true
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 0.307031,
+            "percentCPUUsage": 0,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 53516,
+          "type": "Utility",
+          "creationTime": 1797561298756.998,
+          "serviceName": "network.mojom.NetworkService",
+          "name": "Network Service",
+          "memory": {
+            "workingSetSize": 55080,
+            "peakWorkingSetSize": 56024,
+            "privateBytes": 12108
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        },
+        {
+          "cpu": {
+            "cumulativeCPUUsage": 4.582121,
+            "percentCPUUsage": 0.18363688285315397,
+            "idleWakeupsPerSecond": 0
+          },
+          "pid": 38244,
+          "type": "Tab",
+          "creationTime": 1797561299045.787,
+          "memory": {
+            "workingSetSize": 123976,
+            "peakWorkingSetSize": 180292,
+            "privateBytes": 59316
+          },
+          "integrityLevel": "high",
+          "sandboxed": false
+        }
+      ]
+    }
+  ],
+  "screenshots": [
+    {
+      "name": "run-end",
+      "kind": "cdp-page-capture",
+      "path": "screenshots/run-end-cdp.png",
+      "bytes": 59587,
+      "sha256": "6da084a407bac5f204fca878d2765a1e5af0e70acdb32f60d7138e3e3a60ccdb",
+      "png": {
+        "width": 1280,
+        "height": 820
+      },
+      "at": 1797561391497
+    },
+    {
+      "name": "run-end",
+      "kind": "os-window-capture",
+      "path": "screenshots/run-end-os.png",
+      "ok": true,
+      "width": 1296,
+      "height": 828,
+      "at": 1797561392295
+    }
+  ],
+  "observerState": {
+    "pageAtReady": {
+      "href": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+      "readyState": "complete",
+      "title": "Skylight",
+      "visibilityState": "visible",
+      "hasFocus": true,
+      "innerWidth": 1280,
+      "innerHeight": 820,
+      "outerWidth": 1296,
+      "outerHeight": 828,
+      "devicePixelRatio": 1,
+      "screenX": 312,
+      "screenY": 110,
+      "scrollX": 0,
+      "scrollY": 0,
+      "treeRows": 2,
+      "treeMount": true,
+      "clientLoaded": true,
+      "bodyChildren": 6,
+      "logRows": 0,
+      "deviceStatus": 1
+    },
+    "domAtReady": [
+      {
+        "tag": "BODY",
+        "depth": 0,
+        "rect": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "attrs": {
+          "class": "sh-root",
+          "data-host-state": "running",
+          "data-sh-sidebar": "expanded"
+        },
+        "text": ""
+      },
+      {
+        "tag": "HEADER",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          1280,
+          40
+        ],
+        "attrs": {
+          "class": "sh-topbar"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 2,
+        "rect": [
+          12,
+          6,
+          28,
+          28
+        ],
+        "attrs": {
+          "class": "sh-topbar-toggle",
+          "id": "sh-sidebar-toggle",
+          "data-sh-sidebar-toggle": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "svg",
+        "depth": 3,
+        "rect": [
+          18,
+          12,
+          17,
+          17
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "rect",
+        "depth": 4,
+        "rect": [
+          20,
+          15,
+          12,
+          10
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "path",
+        "depth": 4,
+        "rect": [
+          24,
+          15,
+          0,
+          10
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 2,
+        "rect": [
+          52,
+          7,
+          52,
+          26
+        ],
+        "attrs": {
+          "class": "sh-topbar-actions",
+          "id": "sh-topbar-actions",
+          "data-sh-topbar-actions": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          52,
+          7,
+          52,
+          26
+        ],
+        "attrs": {
+          "class": "sh-topbar-pane-controls",
+          "data-sh-topbar-pane-controls": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 4,
+        "rect": [
+          52,
+          7,
+          52,
+          26
+        ],
+        "attrs": {
+          "class": "sh-topbar-settings",
+          "data-dsl-action": "toggle-settings",
+          "data-sh-topbar-settings": "true"
+        },
+        "text": "设置"
+      },
+      {
+        "tag": "DIV",
+        "depth": 1,
+        "rect": [
+          0,
+          40,
+          1280,
+          780
+        ],
+        "attrs": {
+          "class": "sh-main"
+        },
+        "text": ""
+      },
+      {
+        "tag": "ASIDE",
+        "depth": 2,
+        "rect": [
+          0,
+          40,
+          302,
+          780
+        ],
+        "attrs": {
+          "class": "sh-sidebar",
+          "id": "sh-sidebar",
+          "data-dsl-shell-sidebar": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          8,
+          46,
+          285,
+          40
+        ],
+        "attrs": {
+          "class": "sh-sidebar-brand"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SPAN",
+        "depth": 4,
+        "rect": [
+          16,
+          55,
+          122,
+          24
+        ],
+        "attrs": {
+          "class": "sh-brand"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SPAN",
+        "depth": 4,
+        "rect": [
+          145,
+          57,
+          47,
+          18
+        ],
+        "attrs": {
+          "class": "sh-chip",
+          "id": "sh-host-chip",
+          "data-dsh-host-chip": "true",
+          "data-host-state": "running"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          12,
+          92,
+          277,
+          38
+        ],
+        "attrs": {
+          "class": "sh-sidebar-new",
+          "id": "sh-sidebar-new-slot",
+          "data-sh-sidebar-new-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 4,
+        "rect": [
+          12,
+          92,
+          277,
+          38
+        ],
+        "attrs": {
+          "class": "sh-new-session-btn",
+          "data-sh-new-session": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {
+          "class": "sh-sidebar-sheet",
+          "id": "sh-sidebar-sheet-slot",
+          "data-sh-sidebar-sheet-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          8,
+          136,
+          285,
+          638
+        ],
+        "attrs": {
+          "class": "sh-sidebar-body",
+          "id": "sh-tree-slot",
+          "data-sh-tree-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          8,
+          136,
+          285,
+          116
+        ],
+        "attrs": {
+          "data-sh-tree-mount": "true",
+          "data-sh-tree-expansion": "0",
+          "data-sh-tree-active": ""
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          8,
+          778,
+          285,
+          36
+        ],
+        "attrs": {
+          "class": "sh-device-drawer",
+          "id": "sh-device-drawer",
+          "data-sh-device-drawer": "true",
+          "data-open": "false"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          9,
+          466,
+          283,
+          314
+        ],
+        "attrs": {
+          "class": "sh-device-panel",
+          "id": "sh-device-slot",
+          "data-sh-device-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 4,
+        "rect": [
+          8,
+          778,
+          245,
+          36
+        ],
+        "attrs": {
+          "class": "sh-device-toggle",
+          "id": "sh-device-toggle"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          257,
+          778,
+          36,
+          36
+        ],
+        "attrs": {
+          "class": "sh-sidebar-tools",
+          "id": "sh-sidebar-tools-slot",
+          "data-sh-sidebar-tools-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          295,
+          40,
+          6,
+          780
+        ],
+        "attrs": {
+          "class": "sh-sidebar-resizer",
+          "id": "sh-sidebar-resizer",
+          "data-sh-sidebar-resizer": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "MAIN",
+        "depth": 2,
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "attrs": {
+          "class": "sh-content",
+          "id": "sh-content-slot"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SECTION",
+        "depth": 3,
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "attrs": {
+          "class": "dsl-panel dsl-shell",
+          "data-dsl-send-mode": "composer"
+        },
+        "text": ""
+      },
+      {
+        "tag": "STYLE",
+        "depth": 4,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ".dsl-panel,\n    /* 壳侧栏里的内联会话卡（P3 的侧栏形态）也要同一套 --dsl-* 令牌；只取令牌"
+      },
+      {
+        "tag": "STYLE",
+        "depth": 4,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ".sh-root {\n  --dsw-alias-bg-base: var(--sh-bg-0);\n  --dsw-al"
+      },
+      {
+        "tag": "STYLE",
+        "depth": 4,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ".dsl-quit-bar { display: flex; align-items: center; justify-"
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "attrs": {
+          "class": "dsl-panel-inner"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      }
+    ],
+    "window": {
+      "id": 1,
+      "title": "Skylight",
+      "bounds": {
+        "x": 320,
+        "y": 110,
+        "width": 1280,
+        "height": 820
+      },
+      "contentBounds": {
+        "x": 320,
+        "y": 110,
+        "width": 1280,
+        "height": 820
+      },
+      "visible": true,
+      "focused": true,
+      "minimized": false,
+      "maximized": false,
+      "fullScreen": false,
+      "url": "file:///C:/Users/Administrator/AppData/Local/Temp/skylight-gpu-diag/snap-B/shell/window.html",
+      "zoomFactor": 1,
+      "deviceScaleFactor": 1
+    },
+    "domAtIdle": [
+      {
+        "tag": "BODY",
+        "depth": 0,
+        "rect": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "attrs": {
+          "class": "sh-root",
+          "data-host-state": "running",
+          "data-sh-sidebar": "expanded"
+        },
+        "text": ""
+      },
+      {
+        "tag": "HEADER",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          1280,
+          40
+        ],
+        "attrs": {
+          "class": "sh-topbar"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 2,
+        "rect": [
+          12,
+          6,
+          28,
+          28
+        ],
+        "attrs": {
+          "class": "sh-topbar-toggle",
+          "id": "sh-sidebar-toggle",
+          "data-sh-sidebar-toggle": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "svg",
+        "depth": 3,
+        "rect": [
+          18,
+          12,
+          17,
+          17
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "rect",
+        "depth": 4,
+        "rect": [
+          20,
+          15,
+          12,
+          10
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "path",
+        "depth": 4,
+        "rect": [
+          24,
+          15,
+          0,
+          10
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 2,
+        "rect": [
+          52,
+          7,
+          52,
+          26
+        ],
+        "attrs": {
+          "class": "sh-topbar-actions",
+          "id": "sh-topbar-actions",
+          "data-sh-topbar-actions": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          52,
+          7,
+          52,
+          26
+        ],
+        "attrs": {
+          "class": "sh-topbar-pane-controls",
+          "data-sh-topbar-pane-controls": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 4,
+        "rect": [
+          52,
+          7,
+          52,
+          26
+        ],
+        "attrs": {
+          "class": "sh-topbar-settings",
+          "data-dsl-action": "toggle-settings",
+          "data-sh-topbar-settings": "true"
+        },
+        "text": "设置"
+      },
+      {
+        "tag": "DIV",
+        "depth": 1,
+        "rect": [
+          0,
+          40,
+          1280,
+          780
+        ],
+        "attrs": {
+          "class": "sh-main"
+        },
+        "text": ""
+      },
+      {
+        "tag": "ASIDE",
+        "depth": 2,
+        "rect": [
+          0,
+          40,
+          302,
+          780
+        ],
+        "attrs": {
+          "class": "sh-sidebar",
+          "id": "sh-sidebar",
+          "data-dsl-shell-sidebar": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          8,
+          46,
+          285,
+          40
+        ],
+        "attrs": {
+          "class": "sh-sidebar-brand"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SPAN",
+        "depth": 4,
+        "rect": [
+          16,
+          55,
+          122,
+          24
+        ],
+        "attrs": {
+          "class": "sh-brand"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SPAN",
+        "depth": 4,
+        "rect": [
+          145,
+          57,
+          47,
+          18
+        ],
+        "attrs": {
+          "class": "sh-chip",
+          "id": "sh-host-chip",
+          "data-dsh-host-chip": "true",
+          "data-host-state": "running"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          12,
+          92,
+          277,
+          38
+        ],
+        "attrs": {
+          "class": "sh-sidebar-new",
+          "id": "sh-sidebar-new-slot",
+          "data-sh-sidebar-new-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 4,
+        "rect": [
+          12,
+          92,
+          277,
+          38
+        ],
+        "attrs": {
+          "class": "sh-new-session-btn",
+          "data-sh-new-session": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {
+          "class": "sh-sidebar-sheet",
+          "id": "sh-sidebar-sheet-slot",
+          "data-sh-sidebar-sheet-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          8,
+          136,
+          285,
+          638
+        ],
+        "attrs": {
+          "class": "sh-sidebar-body",
+          "id": "sh-tree-slot",
+          "data-sh-tree-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          8,
+          136,
+          285,
+          116
+        ],
+        "attrs": {
+          "data-sh-tree-mount": "true",
+          "data-sh-tree-expansion": "0",
+          "data-sh-tree-active": ""
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          8,
+          778,
+          285,
+          36
+        ],
+        "attrs": {
+          "class": "sh-device-drawer",
+          "id": "sh-device-drawer",
+          "data-sh-device-drawer": "true",
+          "data-open": "false"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          9,
+          466,
+          283,
+          314
+        ],
+        "attrs": {
+          "class": "sh-device-panel",
+          "id": "sh-device-slot",
+          "data-sh-device-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "BUTTON",
+        "depth": 4,
+        "rect": [
+          8,
+          778,
+          245,
+          36
+        ],
+        "attrs": {
+          "class": "sh-device-toggle",
+          "id": "sh-device-toggle"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          257,
+          778,
+          36,
+          36
+        ],
+        "attrs": {
+          "class": "sh-sidebar-tools",
+          "id": "sh-sidebar-tools-slot",
+          "data-sh-sidebar-tools-mount": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "DIV",
+        "depth": 3,
+        "rect": [
+          295,
+          40,
+          6,
+          780
+        ],
+        "attrs": {
+          "class": "sh-sidebar-resizer",
+          "id": "sh-sidebar-resizer",
+          "data-sh-sidebar-resizer": "true"
+        },
+        "text": ""
+      },
+      {
+        "tag": "MAIN",
+        "depth": 2,
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "attrs": {
+          "class": "sh-content",
+          "id": "sh-content-slot"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SECTION",
+        "depth": 3,
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "attrs": {
+          "class": "dsl-panel dsl-shell",
+          "data-dsl-send-mode": "composer"
+        },
+        "text": ""
+      },
+      {
+        "tag": "STYLE",
+        "depth": 4,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ".dsl-panel,\n    /* 壳侧栏里的内联会话卡（P3 的侧栏形态）也要同一套 --dsl-* 令牌；只取令牌"
+      },
+      {
+        "tag": "STYLE",
+        "depth": 4,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ".sh-root {\n  --dsw-alias-bg-base: var(--sh-bg-0);\n  --dsw-al"
+      },
+      {
+        "tag": "STYLE",
+        "depth": 4,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ".dsl-quit-bar { display: flex; align-items: center; justify-"
+      },
+      {
+        "tag": "DIV",
+        "depth": 4,
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "attrs": {
+          "class": "dsl-panel-inner"
+        },
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      },
+      {
+        "tag": "SCRIPT",
+        "depth": 1,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "attrs": {},
+        "text": ""
+      }
+    ],
+    "styleAtIdle": [
+      {
+        "selector": "body",
+        "tag": "BODY",
+        "className": "sh-root",
+        "rect": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "offset": [
+          1280,
+          820
+        ],
+        "client": [
+          1280,
+          820
+        ],
+        "scroll": [
+          1280,
+          820
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 6
+      },
+      {
+        "selector": ".sh-root",
+        "tag": "BODY",
+        "className": "sh-root",
+        "rect": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "offset": [
+          1280,
+          820
+        ],
+        "client": [
+          1280,
+          820
+        ],
+        "scroll": [
+          1280,
+          820
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 6
+      },
+      {
+        "selector": ".sh-topbar",
+        "tag": "HEADER",
+        "className": "sh-topbar",
+        "rect": [
+          0,
+          0,
+          1280,
+          40
+        ],
+        "offset": [
+          1280,
+          40
+        ],
+        "client": [
+          1280,
+          40
+        ],
+        "scroll": [
+          1280,
+          40
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 2
+      },
+      {
+        "selector": ".sh-sidebar",
+        "tag": "ASIDE",
+        "className": "sh-sidebar",
+        "rect": [
+          0,
+          40,
+          302,
+          780
+        ],
+        "offset": [
+          302,
+          780
+        ],
+        "client": [
+          301,
+          780
+        ],
+        "scroll": [
+          301,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "width, padding",
+        "display": "flex",
+        "font": "14px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 6
+      },
+      {
+        "selector": ".sh-sidebar-body",
+        "tag": "DIV",
+        "className": "sh-sidebar-body",
+        "rect": [
+          8,
+          136,
+          285,
+          638
+        ],
+        "offset": [
+          285,
+          638
+        ],
+        "client": [
+          285,
+          638
+        ],
+        "scroll": [
+          285,
+          638
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden auto",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "block",
+        "font": "14px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1
+      },
+      {
+        "selector": ".sh-device-drawer",
+        "tag": "DIV",
+        "className": "sh-device-drawer",
+        "rect": [
+          8,
+          778,
+          285,
+          36
+        ],
+        "offset": [
+          285,
+          36
+        ],
+        "client": [
+          285,
+          36
+        ],
+        "scroll": [
+          285,
+          36
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "14px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 3
+      },
+      {
+        "selector": ".sh-device-panel",
+        "tag": "DIV",
+        "className": "sh-device-panel",
+        "rect": [
+          9,
+          466,
+          283,
+          314
+        ],
+        "offset": [
+          289,
+          320
+        ],
+        "client": [
+          287,
+          318
+        ],
+        "scroll": [
+          287,
+          318
+        ],
+        "background": "rgb(247, 248, 250)",
+        "boxShadow": "rgba(15, 23, 42, 0.1) 0px 8px 24px 0px, rgba(15, 23, 42, 0.1) 0px 0px 0px 0.5px",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "matrix(0.98, 0, 0, 0.98, 0, 8)",
+        "willChange": "auto",
+        "opacity": "0",
+        "borderRadius": "16px",
+        "overflow": "hidden",
+        "position": "absolute",
+        "zIndex": "20",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "opacity, transform, visibility",
+        "display": "flex",
+        "font": "14px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1
+      },
+      {
+        "selector": ".sh-content",
+        "tag": "MAIN",
+        "className": "sh-content",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "16px 0px 0px",
+        "overflow": "hidden",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1
+      },
+      {
+        "selector": ".dsl-panel",
+        "tag": "SECTION",
+        "className": "dsl-panel dsl-shell",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "auto",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 4
+      },
+      {
+        "selector": ".dsl-panel-inner",
+        "tag": "DIV",
+        "className": "dsl-panel-inner",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1
+      },
+      {
+        "selector": "[data-sh-device-status]",
+        "tag": "SECTION",
+        "className": "sh-device-status",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "client": [
+          976,
+          93
+        ],
+        "scroll": [
+          976,
+          93
+        ],
+        "background": "rgb(247, 248, 250)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "12px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "grid",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 3
+      },
+      {
+        "selector": "ancestor",
+        "tag": "SECTION",
+        "className": "sh-device-status",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "client": [
+          976,
+          93
+        ],
+        "scroll": [
+          976,
+          93
+        ],
+        "background": "rgb(247, 248, 250)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "12px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "grid",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 3,
+        "path": "root"
+      },
+      {
+        "selector": "ancestor",
+        "tag": "DIV",
+        "className": "sh-device-status-slot",
+        "rect": [
+          302,
+          40,
+          978,
+          95
+        ],
+        "offset": [
+          978,
+          95
+        ],
+        "client": [
+          978,
+          95
+        ],
+        "scroll": [
+          978,
+          95
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "block",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1,
+        "path": ""
+      },
+      {
+        "selector": "ancestor",
+        "tag": "DIV",
+        "className": "dsl-app",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 2,
+        "path": ""
+      },
+      {
+        "selector": "ancestor",
+        "tag": "DIV",
+        "className": "dsl-panel-inner",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1,
+        "path": ""
+      },
+      {
+        "selector": "ancestor",
+        "tag": "SECTION",
+        "className": "dsl-panel dsl-shell",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "auto",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 4,
+        "path": ""
+      },
+      {
+        "selector": "ancestor",
+        "tag": "MAIN",
+        "className": "sh-content",
+        "rect": [
+          302,
+          40,
+          978,
+          780
+        ],
+        "offset": [
+          978,
+          780
+        ],
+        "client": [
+          978,
+          780
+        ],
+        "scroll": [
+          978,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "16px 0px 0px",
+        "overflow": "hidden",
+        "position": "relative",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 1,
+        "path": ""
+      },
+      {
+        "selector": "ancestor",
+        "tag": "DIV",
+        "className": "sh-main",
+        "rect": [
+          0,
+          40,
+          1280,
+          780
+        ],
+        "offset": [
+          1280,
+          780
+        ],
+        "client": [
+          1280,
+          780
+        ],
+        "scroll": [
+          1280,
+          780
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 2,
+        "path": ""
+      },
+      {
+        "selector": "ancestor",
+        "tag": "BODY",
+        "className": "sh-root",
+        "rect": [
+          0,
+          0,
+          1280,
+          820
+        ],
+        "offset": [
+          1280,
+          820
+        ],
+        "client": [
+          1280,
+          820
+        ],
+        "scroll": [
+          1280,
+          820
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "hidden",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "flex",
+        "font": "13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 6,
+        "path": ""
+      },
+      {
+        "selector": "device-descendant",
+        "tag": "SPAN",
+        "className": "",
+        "rect": [
+          315,
+          49,
+          952,
+          20
+        ],
+        "offset": [
+          952,
+          20
+        ],
+        "client": [
+          952,
+          20
+        ],
+        "scroll": [
+          952,
+          20
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "block",
+        "font": "500 13px / 20px Inter, \"HarmonyOS Sans SC\", \"PingFang SC\", \"Microsoft YaHei\", system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 0,
+        "depth": 0,
+        "path": "/0"
+      },
+      {
+        "selector": "device-descendant",
+        "tag": "SPAN",
+        "className": "",
+        "rect": [
+          315,
+          73,
+          952,
+          19
+        ],
+        "offset": [
+          952,
+          19
+        ],
+        "client": [
+          952,
+          19
+        ],
+        "scroll": [
+          952,
+          19
+        ],
+        "background": "rgba(0, 0, 0, 0)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "0px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "all",
+        "display": "block",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 0,
+        "depth": 0,
+        "path": "/1"
+      },
+      {
+        "selector": "device-descendant",
+        "tag": "BUTTON",
+        "className": "sh-btn",
+        "rect": [
+          315,
+          96,
+          952,
+          30
+        ],
+        "offset": [
+          952,
+          30
+        ],
+        "client": [
+          950,
+          28
+        ],
+        "scroll": [
+          950,
+          28
+        ],
+        "background": "rgb(255, 255, 255)",
+        "boxShadow": "none",
+        "filter": "none",
+        "backdropFilter": "none",
+        "transform": "none",
+        "willChange": "auto",
+        "opacity": "1",
+        "borderRadius": "8px",
+        "overflow": "visible",
+        "position": "static",
+        "zIndex": "auto",
+        "contain": "none",
+        "contentVisibility": "visible",
+        "isolation": "auto",
+        "mixBlendMode": "normal",
+        "clipPath": "none",
+        "mask": "none",
+        "animation": "none",
+        "transition": "background, border-color",
+        "display": "flex",
+        "font": "13px / 18.85px \"PingFang SC\", \"HarmonyOS Sans SC\", \"Microsoft YaHei\", Inter, system-ui, sans-serif",
+        "color": "rgb(31, 35, 40)",
+        "childCount": 0,
+        "depth": 0,
+        "path": "/2"
+      }
+    ],
+    "treeRows": [
+      "baseline-main1",
+      "humanGPU diag simulated serialBENCH-SIMULATED · 921600"
+    ],
+    "clicked": true
+  },
+  "feed": {
+    "count": 1000,
+    "delayMs": 2,
+    "bytes": 80000,
+    "startedAt": 1797561312474,
+    "endedAt": 1797561327339,
+    "elapsedMs": 14865,
+    "injectedBytes": 80000,
+    "deliveredBytes": 80000,
+    "queuedChunks": 0
+  },
+  "session": {
+    "id": "serial-log-1",
+    "path": "BENCH-SIMULATED",
+    "name": "GPU diag simulated serial"
+  },
+  "errors": [],
+  "warnings": [],
+  "samples": {
+    "path": "samples.ndjson",
+    "intervalMs": 500,
+    "requestedIntervalMs": 500,
+    "lines": 187,
+    "sha256": "2ffcc4395e75f4b6395212f25f771b6c1e051b45a40e942d523bdd5d8ec6bba3",
+    "bytes": 1176003,
+    "firstAt": 1797561298157,
+    "lastAt": 1797561393907
+  },
+  "integrity": {
+    "before": {
+      "checked": 163,
+      "changed": [],
+      "variantModifiedPaths": []
+    },
+    "after": {
+      "checked": 163,
+      "changed": [],
+      "variantModifiedPaths": []
+    }
+  },
+  "host": {
+    "pid": 5232,
+    "url": "http://127.0.0.1:60683",
+    "port": 60683,
+    "versions": {
+      "node": "24.23.0",
+      "acorn": "8.19.0",
+      "ada": "4.0.0",
+      "amaro": "1.1.11",
+      "ares": "1.34.9",
+      "brotli": "1.2.0",
+      "cldr": "48.0",
+      "icu": "78.2",
+      "llhttp": "9.4.4",
+      "merve": "1.2.2",
+      "modules": "149",
+      "napi": "10",
+      "nbytes": "0.1.4",
+      "ncrypto": "0.0.1",
+      "nghttp2": "1.71.0",
+      "nghttp3": "",
+      "ngtcp2": "",
+      "openssl": "0.0.0",
+      "simdjson": "5.1.1",
+      "simdutf": "7.7.0",
+      "sqlite": "3.54.1",
+      "tz": "2026e",
+      "undici": "7.30.2",
+      "unicode": "17.0",
+      "uv": "1.52.1",
+      "uvwasi": "0.0.23",
+      "v8": "15.2.124.45-electron.0",
+      "zlib": "1.3.2.1-motley",
+      "zstd": "1.6.0",
+      "electron": "44.12.2",
+      "chrome": "152.0.7977.169"
+    },
+    "version": {
+      "markerLabel": "B",
+      "commit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+      "tree": "2151c50daf5d81fc033fff279928c211297b62b5",
+      "archiveSha256": "03997ef33d82db3cff7e98f3e225b4e5ac1f3de8926104758720f237787cec81",
+      "packageVersion": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489"
+    },
+    "home": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-retest-round-gpu-diag-B-log-IM7arE",
+    "stderrTail": ""
+  },
+  "feed2": {
+    "count": 1000,
+    "delayMs": 0,
+    "first": 1000,
+    "startedAt": 1797561329355,
+    "endedAt": 1797561329363,
+    "elapsedMs": 8,
+    "injectedBytes": 80000,
+    "deliveredBytes": 80000
+  },
+  "shellExit": {
+    "gone": true,
+    "waitedMs": 517
+  },
+  "shellExits": [
+    {
+      "pid": 24188,
+      "code": 1,
+      "signal": null,
+      "at": 1797561393534,
+      "userDataSuffix": "ud"
+    }
+  ],
+  "shutdown": {
+    "stop": {
+      "before": {
+        "sessionId": "serial-log-1",
+        "state": "connected",
+        "info": {
+          "id": "serial-log-1",
+          "path": "BENCH-SIMULATED",
+          "baudRate": 921600,
+          "dataBits": 8,
+          "parity": "none",
+          "stopBits": 1,
+          "flow": "none",
+          "rts": false,
+          "dtr": false
+        },
+        "stats": {
+          "totalBytes": 156000,
+          "totalLines": 2000,
+          "currentBufferLines": 2000,
+          "currentBufferBytes": 156000,
+          "droppedLines": 0,
+          "archivedLines": 0
+        },
+        "persistence": {
+          "attached": true,
+          "acceptedLines": 2000,
+          "persistedLines": 2000,
+          "durableLines": 2000,
+          "rejectedLines": 0,
+          "queuedBytes": 0,
+          "maxQueuedBytes": 8388608,
+          "fsyncIntervalMs": 1000,
+          "configuredFsyncInterval": 1000,
+          "lastDurableAt": 1797561330371,
+          "durabilityLag": 0,
+          "inFlightBytes": 0,
+          "crashWindowMs": 1000,
+          "drainTimedOut": false,
+          "failure": null
+        },
+        "raw": {
+          "available": true,
+          "fileRef": "raw://serial-log-1/raw.bin",
+          "streamBytes": 160000,
+          "persistedBytes": 160000,
+          "lostBytes": 0,
+          "lostChunks": 0,
+          "gaps": []
+        },
+        "at": 1797561393532
+      },
+      "after": {
+        "state": "disconnected",
+        "stats": {
+          "totalBytes": 156000,
+          "totalLines": 2000,
+          "currentBufferLines": 2000,
+          "currentBufferBytes": 156000,
+          "droppedLines": 0,
+          "archivedLines": 0
+        },
+        "persistence": {
+          "attached": true,
+          "acceptedLines": 2000,
+          "persistedLines": 2000,
+          "durableLines": 2000,
+          "rejectedLines": 0,
+          "queuedBytes": 0,
+          "maxQueuedBytes": 8388608,
+          "fsyncIntervalMs": 1000,
+          "configuredFsyncInterval": 1000,
+          "lastDurableAt": 1797561330371,
+          "durabilityLag": 0,
+          "inFlightBytes": 0,
+          "crashWindowMs": 1000,
+          "drainTimedOut": false,
+          "failure": null
+        },
+        "raw": {
+          "available": false,
+          "reason": "open-failed"
+        }
+      },
+      "disposeStartedAt": 1797561393532,
+      "disposedAt": 1797561393590
+    },
+    "hostExit": {
+      "code": 0,
+      "signal": null,
+      "at": 1797561393604
+    }
+  },
+  "samplerExit": {
+    "gone": true,
+    "waitedMs": 397
+  }
+}

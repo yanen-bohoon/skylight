@@ -1,0 +1,8 @@
+Minimal terminal replay: read fixed TerminalScreen recording -> draw one read-only line -> text + pixel assertions.
+fixture={"cols": 80, "rows": 6, "altScreen": False, "lines": ['$ echo skylight-terminal-replay', 'skylight-terminal-replay']}
+expected_line='skylight-terminal-replay'
+tree_text='skylight-terminal-replay'
+TEXT_ASSERT PASS
+row_rect=[312.0, 167.0, 958.0, 27.0] row_bg=(35, 35, 36) ink_pixels=654 ink_bbox=(322, 175, 480, 185) ink_core=(193, 193, 194)
+max_ink_brightness=251 ink_within_row=True (ink = max-channel delta from row bg > 25)
+PIXEL_ASSERT PASS

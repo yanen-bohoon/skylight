@@ -1,0 +1,19 @@
+fixture static/syntax + Device contract check (WSL Node v24.15.0)
+node --check OK: scripts/runtime-perf/fixture.mjs
+node --check OK: scripts/runtime-main-retest/fixture.mjs
+node --check OK: scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs
+--- baseline 605c5f3 diff for three fixtures (only harness compatibility comment restored; Device code matches baseline) ---
+ scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs | 2 ++
+ scripts/runtime-main-retest/fixture.mjs                   | 2 ++
+ scripts/runtime-perf/fixture.mjs                          | 2 ++
+ 3 files changed, 6 insertions(+)
++// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
++// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
++// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
++// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
++// 仅验收夹具兼容：旧源码快照可能调用 pauseReading/resumeReading 驱动队列；
++// 新 Host 不再调用它们，paused 保持 false、pending 保持空，stats 口径不变。
+--- Device contract (open/feed/pauseReading/pending/resumeReading; stats fields present in feed/stats code) ---
+Device contract OK: scripts/runtime-perf/fixture.mjs
+Device contract OK: scripts/runtime-main-retest/fixture.mjs
+Device contract OK: scripts/runtime-gpu-log-viewport/fixture-log-viewport.mjs

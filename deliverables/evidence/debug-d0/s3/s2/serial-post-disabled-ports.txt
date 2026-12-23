@@ -1,0 +1,36 @@
+# OPEN at=2026-12-18T08:57:09.1715220Z attempt=1
+# CHUNK at=2026-12-18T08:57:09.1863083Z chars=779
+RX ready EWM22M 115200 frames=ESP-ROM:esp32s3-20210327
+Build:Mar 27 2021
+rst:0x15 (USB_UART_CHIP_RESET),boot:0x8 (SPI_FAST_FLASH_BOOT)
+Saved PC:0x42015aca
+SPIWP:0xee
+mode:DIO, clock div:1
+load:0x3fce2820,len:0x13b0
+load:0x403c8700,len:0xd74
+load:0x403cb700,len:0x2ef8
+entry 0x403c88f4
+I (24) boot: ESP-IDF v6.1-829-g9a97f6c54ec 2nd stage bootloader
+I (25) boot: chip revision: v0.2
+I (25) boot.esp32s3: Boot SPI Speed : 80MHz
+I (26) boot.esp32s3: SPI Mode       : DIO
+I (29) boot.esp32s3: SPI Flash Size : 8MB
+I (33) boot: Partition Table:
+I (36) boot: ## Label            Usage          Type ST Offset   Length
+I (42) boot:  0 nvs              WiFi data        01 02 00009000 00006000
+I (49) boot:  1 phy_init         RF data          01 01 0000f000 00001000
+# CHUNK at=2026-12-18T08:57:09.2579986Z chars=559
+I (55) boot:  2 factory          factory app      00 00 00010000 007f0000
+I (62) esp_image: segment 0: paddr=00010020 vaddr=3c000020 size=01d44h (  7492) map
+I (70) esp_image: segment 1: paddr=00011d6c vaddr=3fc89a10 size=00780h (  1920) load
+I (77) esp_image: segment 2: paddr=000124f4 vaddr=40378000 size=01a10h (  6672) load
+I (85) esp_image: segment 3: paddr=00013f0c vaddr=00000000 size=0c10ch ( 49420) 
+I (100) esp_image: segment 4: paddr=00020020 vaddr=42010020 size=064d4h ( 25812) map
+I (106) boot: Loaded app from partition at offset 0x10000
+# CHUNK at=2026-12-18T08:57:09.6275855Z chars=46
+RX ready EWM22M 115200 frames=0 uart_errors=0
+# CHUNK at=2026-12-18T08:57:14.5867695Z chars=46
+RX ready EWM22M 115200 frames=0 uart_errors=0
+# CHUNK at=2026-12-18T08:57:19.6135814Z chars=46
+RX ready EWM22M 115200 frames=0 uart_errors=0
+# END at=2026-12-18T08:57:24.1154493Z totalChars=1476 disconnects=0

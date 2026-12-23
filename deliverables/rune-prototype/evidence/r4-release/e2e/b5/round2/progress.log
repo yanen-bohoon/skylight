@@ -1,0 +1,47 @@
+﻿B5 round 2
+21:03:29.286 start
+21:03:29.340 launch
+21:03:29.380 pid=36496
+21:03:29.392 shot schedule ms=7600 wait=7508
+21:03:36.915 woke
+21:03:36.939 handle=656326
+21:03:37.379 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-7600ms.png
+21:03:37.389 shot schedule ms=11000 wait=2907
+21:03:40.312 woke
+21:03:40.316 handle=656326
+21:03:40.612 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-11000ms.png
+21:03:40.619 shot schedule ms=12800 wait=1477
+21:03:42.107 woke
+21:03:42.111 handle=656326
+21:03:42.554 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-12800ms.png
+21:03:42.565 shot schedule ms=14200 wait=932
+21:03:43.512 woke
+21:03:43.515 handle=656326
+21:03:43.768 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-14200ms.png
+21:03:43.773 shot schedule ms=19300 wait=4823
+21:03:48.604 woke
+21:03:48.607 handle=656326
+21:03:49.108 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-19300ms.png
+21:03:49.112 shot schedule ms=20700 wait=884
+21:03:50.007 woke
+21:03:50.011 handle=656326
+21:03:50.288 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-20700ms.png
+21:03:50.293 shot schedule ms=25300 wait=4303
+21:03:54.614 woke
+21:03:54.619 handle=656326
+21:03:55.388 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-25300ms.png
+21:03:55.395 shot schedule ms=26800 wait=701
+21:03:56.109 woke
+21:03:56.115 handle=656326
+21:03:56.892 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-26800ms.png
+21:03:56.899 shot schedule ms=31000 wait=3398
+21:04:00.318 woke
+21:04:00.321 handle=656326
+21:04:00.899 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-31000ms.png
+21:04:00.903 shot schedule ms=32500 wait=892
+21:04:01.819 woke
+21:04:01.822 handle=656326
+21:04:02.095 saved C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\r4-release\e2e\b5\round2\b2-32500ms.png
+21:04:02.101 closing
+21:04:02.106 wait exit
+21:04:14.687 exited=True

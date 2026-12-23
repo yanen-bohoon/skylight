@@ -1,0 +1,6 @@
+﻿MODE windowed-release
+EXE D:\rune-target\release\rune-skylight-prototype.exe
+SECONDS 6
+LINES_PER_SECOND 900
+SAMPLES D:\rune-ref-work\perf\samples-20261219-025047.csv
+NOTE 数值待第四批统一测；release 不含 Rune tooling，窗口采样只看进程 CPU/内存

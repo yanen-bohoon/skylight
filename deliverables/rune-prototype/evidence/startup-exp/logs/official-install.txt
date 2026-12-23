@@ -1,0 +1,70 @@
+官方覆盖安装补做（owner 已关闭明窗与真实 Host 后；2026-12-23 13:46 +08:00）
+
+1) 前置检查（13:46:15 +08:00）：
+  - Skylight 目录相关进程中无常驻 明窗.exe、无 Host app\main.mjs 进程；
+  - 仍有 3 个既有 MCP proxy 进程（未杀/未操作/未重启）：pid 33600 (--agent-name dsh-desktop)、40636/7640 (--agent-name codex)
+  - 未启动任何真实窗口（按 owner 要求不自动弹窗）。
+  - 正式包未被改动复核：D:\rune-b7-release\b7-build.json ok=true sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807 sourceDirty=false
+    fileCount=1049 totalBytes=182906027 exeSha256=f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38；
+    package-manifest.json 1049 个文件逐一 SHA256 复核 0 不匹配；payload\明窗.exe SHA256 仍为 f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38。
+
+2) 安装命令与输出：
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\rune-b7-release\明窗 0.4.0 正式包\install.ps1" -Target "C:\Users\Administrator\AppData\Local\Programs\Skylight" -Force
+  执行时间：STARTED=2026-12-23T13:46:44.1203062+08:00，FINISHED=2026-12-23T13:46:46.8649120+08:00，EXIT=0
+  输出：
+    {
+        "ok":  true,
+        "target":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight",
+        "version":  "0.4.0",
+        "backup":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight.rune-backup-20261223-134644",
+        "shortcuts":  [
+                          "C:\\Users\\Administrator\\Desktop\\明窗.lnk",
+                          "C:\\Users\\Administrator\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\明窗.lnk"
+                      ],
+        "files":  1045,
+        "manifest":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\install-manifest.json"
+    }
+
+3) 安装结果核对（verifiedAt=2026-12-23T13:47:41.8275918+08:00）：
+  - install-manifest.json: product=Skylight version=0.4.0 installedAt=2026-12-23T13:46:46.6261174+08:00
+    sourcePackage=D:\rune-b7-release\明窗 0.4.0 正式包
+    backup=C:\Users\Administrator\AppData\Local\Programs\Skylight.rune-backup-20261223-134644 files=1045
+  - 安装目录文件数=1046（payload 1045 + install-manifest.json）；与 payload 全部 1045 文件逐一 SHA256 相同，额外文件仅 install-manifest.json。
+  - 安装目录 VERSION：
+      product=Skylight
+      version=0.4.0
+      sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807
+      sourceDirty=False
+      builtAt=2026-12-23T12:57:00.0552681+08:00
+      nodeVersion=v24.15.0
+      nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
+      nodeLicenseSha256=8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c
+  - 哈希对比（安装 = payload = 仓库，除标注外）：
+      明窗.exe             f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38  (== b7-build.json exeSha256 / payload)
+      host/host-liveness.js 3dcb7db830cfdc442adee3952d80294d644d2b42dc4374e5cf20d68125528120  (== payload == repo)
+      app/main.mjs          06cd340f7b195314250861e7ff6c293f394f7fb1e6d48c09947fe90e089f4393  (== payload == repo)
+      mcp/proxy.mjs         db308e75eca96c4218240d80e25cd0620b745b719af5bc7b6228435b0aec2482  (== payload == repo)
+  - 快捷方式：
+      path=C:\Users\Administrator\Desktop\明窗.lnk exists=True
+        targetPath=C:\Users\Administrator\AppData\Local\Programs\Skylight\明窗.exe
+        workingDirectory=C:\Users\Administrator\AppData\Local\Programs\Skylight
+        iconLocation=C:\Users\Administrator\AppData\Local\Programs\Skylight\icon\icon.ico,0 description=Skylight
+      path=C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\明窗.lnk exists=True
+        targetPath=C:\Users\Administrator\AppData\Local\Programs\Skylight\明窗.exe
+        workingDirectory=C:\Users\Administrator\AppData\Local\Programs\Skylight
+        iconLocation=C:\Users\Administrator\AppData\Local\Programs\Skylight\icon\icon.ico,0 description=Skylight
+  - 新备份目录：C:\Users\Administrator\AppData\Local\Programs\Skylight.rune-backup-20261223-134644 exists=True fileCount=1046
+    backup VERSION sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5（旧安装 65a8c1d）
+    backup 明窗.exe SHA256=bb3fa9d590a789e71e8924d5e1aa5d2bb0040eb1473b0f21b10a8dbf8b429d69（旧 exe bb3fa9d5…）
+  - 全部备份目录（10 个；原 9 个不变 + 本次新增 134644）：
+      Skylight.rune-backup-20261222-095147
+      Skylight.rune-backup-20261222-104853
+      Skylight.rune-backup-20261222-110258
+      Skylight.rune-backup-20261222-125447
+      Skylight.rune-backup-20261222-150021
+      Skylight.rune-backup-20261222-155203
+      Skylight.rune-backup-20261222-164904
+      Skylight.rune-backup-20261223-022749
+      Skylight.rune-backup-20261223-103449
+      Skylight.rune-backup-20261223-134644
+  - 安装后进程：未启动 明窗.exe / Host；仅原有 3 个 MCP proxy 进程（33600/40636/7640）仍在（未操作）。

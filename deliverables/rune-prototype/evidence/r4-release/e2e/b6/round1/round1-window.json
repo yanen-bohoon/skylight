@@ -1,0 +1,42 @@
+[
+  {
+    "t": 16,
+    "type": "tap",
+    "key": "b6-chip-serial-log-1",
+    "wait_s": 0.6
+  },
+  {
+    "t": 16.8,
+    "type": "tap",
+    "key": "b6-rec-serial-log-1-op-b6-r1-capture-a",
+    "wait_s": 0.6
+  },
+  {
+    "t": 26,
+    "type": "tap",
+    "key": "tree-history",
+    "wait_s": 0.6
+  },
+  {
+    "t": 29,
+    "type": "tap",
+    "key": "history-session-serial-log-1",
+    "wait_s": 0.6
+  },
+  {
+    "t": 36,
+    "type": "tap",
+    "key": "history-close",
+    "wait_s": 0.6
+  },
+  {
+    "t": 55,
+    "type": "tap",
+    "key": "shutdown-quit"
+  },
+  {
+    "t": 63,
+    "type": "tap",
+    "key": "shutdown-p12-exit"
+  }
+]

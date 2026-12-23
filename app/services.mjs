@@ -11,8 +11,10 @@
  * L5：什么都可以 import，但只在这里 `new`。
  */
 
+import { join } from 'node:path';
 import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
+import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
@@ -28,7 +30,8 @@ import { SshKeyStore } from '../host/ssh-key-store.js';
 import { SshProfileService, SshAuditLog } from '../host/ssh-profile-service.js';
 import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
-import { createSshStorage } from '../host/ssh-storage.js';
+import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js';
+import { ProjectRegistry } from '../host/project-registry.js';
 import { SshTerminalArchiveStore } from '../host/ssh-terminal-archive.js';
 
 /**
@@ -87,6 +90,7 @@ function createActiveSessionTable() {
  *   ssh: object,
  *   logs: { archive: object },
  *   profiles: object,
+ *   projects: object,
  *   guard: object,
  *   catalog: object,
  *   flash: object,
@@ -209,6 +213,43 @@ export function createHostServices({
   // ⑦ v2.0 五工具：唯一真实调试执行入口。默认关闭（三条门见 host/debug-gate.js）；
   //    关闭时只是不建适配器/进程/计时器/监听的普通对象。v1.3 起旧 D1 sim.debug /
   //    D4 debug.openocd 壳入口与专用服务已删除，五工具关闭时不再回退到旧入口。
+  // ⑧ owner 2026-12-22：项目注册表（数据根 `projects.json`）。已有会话 / SSH 记录里
+  //    出现过的 projectKey 只合并展示，不改写旧档案；uncategorized 不当作普通项目。
+  const legacyProjectKeys = async () => {
+    const keys = [];
+    try {
+      const listed = typeof serial.listSessions === 'function'
+        ? serial.listSessions({ scope: GLOBAL_SCOPE })
+        : [];
+      for (const entry of Array.isArray(listed) ? listed : []) {
+        if (typeof entry?.project === 'string') keys.push(entry.project);
+      }
+    } catch {
+      // 旧会话列表读取失败不阻断项目列表。
+    }
+    const addFromDocument = async (store, collect) => {
+      if (store === null || typeof store?.read !== 'function') return;
+      try {
+        const document = await store.read();
+        for (const key of collect(document)) keys.push(key);
+      } catch {
+        // 单份旧档案损坏时忽略该来源，项目注册表自身仍可用。
+      }
+    };
+    await addFromDocument(storage.profiles, (doc) => Object.keys(doc?.projects ?? {}));
+    await addFromDocument(storage.archives, (doc) => Object.values(doc?.archives ?? {}).map((entry) => entry?.projectKey));
+    await addFromDocument(storage.audit, (doc) => (Array.isArray(doc?.events) ? doc.events.map((entry) => entry?.projectKey) : []));
+    await addFromDocument(storage.hostAudit, (doc) => (Array.isArray(doc?.entries) ? doc.entries.map((entry) => entry?.project) : []));
+    return keys;
+  };
+  const projectDocumentStore = storage.projects;
+  const projects = new ProjectRegistry({
+    documentStore: projectDocumentStore,
+    now,
+    legacyKeys: legacyProjectKeys,
+    warn,
+  });
+
   const enabled = debugOpenOcdEnabled(env);
   const approvals = enabled ? createDebugApprovals({ home: env.SKYLIGHT_HOME, audit: hostAudit, now }) : null;
   const debugTools = createDebugToolService({
@@ -232,6 +273,7 @@ export function createHostServices({
     flash,
     audit: hostAudit,
     devices,
+    projects,
     debugTools,
     debugApproval: approvals?.decide,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。

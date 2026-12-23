@@ -1,0 +1,5 @@
+agent-idle B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review\round2\agent-idle.png 1296x828
+dual-pane B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review\round2\dual-pane.png 1296x828
+cross16-expired B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review\round2\cross16-expired.png 1296x828
+history-log B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review\round2\history-log.png 1296x828
+history-archive B6_RECT 312,126 1296x828 screen=1920x1080 | B6_SHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\b6-review\round2\history-archive.png 1296x828

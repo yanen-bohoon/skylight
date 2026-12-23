@@ -1,0 +1,81 @@
+{
+  "schema": "skylight-gpu-card-validate-scripts/1",
+  "generatedAt": "2026-12-18T04:36:03.308Z",
+  "local": {
+    "config.json": {
+      "bytes": 4046,
+      "sha256": "dc69a6b65a89de9ccc2a8358aff47fe8fb4f3153e4444c44a8bd6644c9b70a43"
+    },
+    "README.md": {
+      "bytes": 10641,
+      "sha256": "aa7e1cbe9cad6cec6b67dee45feeaed89b5a30a8eb4bd5221d739ba94e5852f3"
+    },
+    "prepare.mjs": {
+      "bytes": 3412,
+      "sha256": "66fc6db7b0b76a8acc8fab2f1af6f7715a5f1c8218735296328f372d0c8b14a7"
+    },
+    "shell-probe.mjs": {
+      "bytes": 11581,
+      "sha256": "8ed1a493220c74e2a685d7dfa83a663144134ccb9bb19509f8bbc0953a91673c"
+    },
+    "early-observe.js": {
+      "bytes": 6749,
+      "sha256": "1f0522c56c33215fc98aeb0b28f2763d90f6306328423ef98099f6b04327dd1e"
+    },
+    "early-observe-preload.mjs": {
+      "bytes": 7173,
+      "sha256": "d674784a57f27356d6a2945d42890c9077ad14a5744f7ba04c7dd9d629b0c5a1"
+    },
+    "observe-first-paint.mjs": {
+      "bytes": 27032,
+      "sha256": "6d48c766edfb8eab7068f15b49576f7ca6cb9cb19af97f4da422de2247494525"
+    },
+    "summarize.mjs": {
+      "bytes": 20242,
+      "sha256": "1bfc4539941fa88237df7c7554ef1370dbb9f41d693ab7b9c2175c39cb09865e"
+    },
+    "version-check.mjs": {
+      "bytes": 4375,
+      "sha256": "da82f4783a5006764b4e0d7892858cae4d4d983a55b4c5d43e1869d1e238dca9"
+    },
+    "manifest.mjs": {
+      "bytes": 5146,
+      "sha256": "8530232fc76c1a8a908d047edcad89b22062a7712679c6431d7e09880b3384b1"
+    }
+  },
+  "shared": {
+    "scripts/runtime-gpu-diagnose/sampler.ps1": {
+      "bytes": 7771,
+      "sha256": "5290bc3c62d3766cbb9403de32ee844532138d4c6f89f2f19eca7bf4522673c9"
+    },
+    "scripts/runtime-gpu-diagnose/probe-common.mjs": {
+      "bytes": 6598,
+      "sha256": "6cbcad62c0a2ea58d3dcb5dcb470ddf105cf5397d89c679ec3dae71b4806a58f"
+    },
+    "scripts/runtime-gpu-diagnose/version-check.mjs": {
+      "bytes": 2637,
+      "sha256": "04027672cd649974a6acdafa3310fe0a9bc2dae885026f3c5915288092e46d5b"
+    },
+    "scripts/runtime-gpu-diagnose/manifest.mjs": {
+      "bytes": 1343,
+      "sha256": "ffeb90484cc88332e7d68fda89004c43d607910b95ade18c50fb0aa1ca4c2802"
+    },
+    "scripts/runtime-perf/prepare.mjs": {
+      "bytes": 7975,
+      "sha256": "926b4d9266f3e77a8425f6c03d857cbc0081749722aa31e6ec0c8bc88a3b2fde"
+    },
+    "scripts/runtime-perf/fixture.mjs": {
+      "bytes": 9852,
+      "sha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9"
+    },
+    "scripts/runtime-perf/common.mjs": {
+      "bytes": 6049,
+      "sha256": "3f0c006fbbcdbb434e0ce8cdab2a0979c3c3e0c923fc30fec71b0b5e8306dcb1"
+    }
+  },
+  "report": {
+    "path": "deliverables/U-GPU设备卡首绘验证-报告.md",
+    "bytes": 22645,
+    "sha256": "da3e48e01e4d8aa2d64340ed9c30e0d270ad6468388540a50e0f30e1d9fa0ee2"
+  }
+}

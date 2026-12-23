@@ -1,0 +1,20 @@
+{
+  "pid": 21308,
+  "url": "http://127.0.0.1:52916",
+  "token": "q9sKR39cHY_BX94wxXB0Wu84W4z-Cv8QnMB7ZuTwnGQ",
+  "controlUrl": "http://127.0.0.1:52917",
+  "home": "D:\\rune-b6\\run-r2-2026-12-21T13-06-37-207Z",
+  "project": "rune-b6",
+  "mac": "CC:68:C7:8D:B4:0C",
+  "macB": "D4:11:22:33:44:55",
+  "deviceA": "esp32s3:CC:68:C7:8D:B4:0C",
+  "deviceB": "esp32s3:D4:11:22:33:44:55",
+  "probeA": "usb-jtag:CC:68:C7:8D:B4:0C",
+  "probeB": "usb-jtag:D4:11:22:33:44:55",
+  "grantA": "g-b6-a",
+  "grantB": "g-b6-b",
+  "sessionA": "serial-log-1",
+  "sessionB": "serial-log-2",
+  "sshSessionId": "ssh-fixture-1",
+  "startedAt": 1797858399203
+}

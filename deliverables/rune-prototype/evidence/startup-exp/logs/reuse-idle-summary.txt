@@ -1,0 +1,53 @@
+关窗 → 快速重开（保活复用/取消退出）与空闲退出
+
+A. 快速重开复用（3 次窗口，同一隔离 home，不调用清理；每次 WM_CLOSE 后 Rune 自行退出）：
+  run1: closeMode=post-wm-close exited=True exitElapsedMs=3585 discoveryPid=None discoveryFile=None
+    STARTUP_METRICS event=layout_restored ms=15.472 restored=false tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+    STARTUP_METRICS event=host_ready ms=1053.063 version=0.4.0
+    STARTUP_METRICS event=sessions_confirmed ms=1089.512 count=0 tabs=0
+    STARTUP_METRICS event=first_frame_presented ms=1562.399
+  run2: closeMode=post-wm-close exited=True exitElapsedMs=3074 discoveryPid=41508 discoveryFile=host-41508-gpn4onmk.json
+    STARTUP_METRICS event=layout_restored ms=14.683 restored=true tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+    STARTUP_METRICS event=host_ready ms=467.292 version=0.4.0
+    STARTUP_METRICS event=sessions_confirmed ms=508.541 count=0 tabs=0
+    STARTUP_METRICS event=first_frame_presented ms=1402.343
+  run3: closeMode=post-wm-close exited=True exitElapsedMs=3076 discoveryPid=41508 discoveryFile=host-41508-gpn4onmk.json
+    STARTUP_METRICS event=layout_restored ms=14.257 restored=true tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+    STARTUP_METRICS event=host_ready ms=518.836 version=0.4.0
+    STARTUP_METRICS event=sessions_confirmed ms=578.352 count=0 tabs=0
+    STARTUP_METRICS event=first_frame_presented ms=1391.728
+  probe after-close1-plus-2500ms: sinceClose1/sinceClose2=3261ms alive=True pid=41508 discovery=['host-41508-gpn4onmk.json'] lock=True
+  probe after-close2-plus-10000ms: sinceClose1/sinceClose2=10372ms alive=True pid=41508 discovery=['host-41508-gpn4onmk.json'] lock=True
+  说明：run1 关闭时刻与 probe 相差 3261ms（脚本在 Rune 退出后再 sleep 2.5s；窗口关闭后 Rune 退出耗时约 60–80ms，实际重开在关窗后约 3.3s，属 2–4s 范围）；run2 关闭后 probe 在 10372ms（≈10.4s，<45s）仍 alive、同一 pid、同一 discovery 文件；随后 run3 在约 10.4s 时重开并复用成功。
+  Host 一直为同一 pid=41508，discovery 始终只有 host-41508-gpn4onmk.json；run3 关闭后未再拦截，Host 随后自然退出，清理后目录只剩 io-workbench.shell.layout（无 host.lock.json / host-*.json）。
+  注：该轮 harness 的空闲轮询在脚本里误判了一次（把 alive 写成反向表达式），因此本文件不采用它的 idle 字段；精确空闲退出时间以 B 轮（idle-summary）为准。
+
+B. 10s 保活窗口内重开取消退出 + 最后一次关窗后空闲退出（同一隔离 home；无 CLI/MCP/RPC 客户端；仅进程/文件只读观测）：
+  runA: closeMode=post-wm-close exited=True exitElapsedMs=3076 discoveryPid=None discoveryFile=None
+    STARTUP_METRICS event=layout_restored ms=23.640 restored=false tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+    STARTUP_METRICS event=host_ready ms=1035.150 version=0.4.0
+    STARTUP_METRICS event=sessions_confirmed ms=1075.900 count=0 tabs=0
+    STARTUP_METRICS event=first_frame_presented ms=1525.199
+  runB: closeMode=post-wm-close exited=True exitElapsedMs=3079 discoveryPid=31112 discoveryFile=host-31112-amkytvov.json
+    STARTUP_METRICS event=layout_restored ms=15.050 restored=true tabs=0 sidebar_open=true width=302 vertical=false window=1280x820
+    STARTUP_METRICS event=host_ready ms=482.572 version=0.4.0
+    STARTUP_METRICS event=sessions_confirmed ms=524.583 count=0 tabs=0
+    STARTUP_METRICS event=first_frame_presented ms=1420.209
+  probe A-close-plus-10000ms-before-B: sinceCloseA=10013ms alive=True pid=31112 discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=30002ms relCloseB=16751ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=40080ms relCloseB=26829ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=44149ms relCloseB=30898ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=45091ms relCloseB=31840ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=46298ms relCloseB=33047ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=47239ms relCloseB=33988ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=50101ms relCloseB=36850ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=52254ms relCloseB=39003ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=55066ms relCloseB=41815ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=57196ms relCloseB=43945ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  checkpoint relCloseA=58091ms relCloseB=44840ms alive=True discovery=['host-31112-amkytvov.json'] lock=True
+  结果：Host pid=31112；A 关窗后 10013ms 仍 alive；A 关窗后 45091ms/46298ms/... 仍 alive（若未取消应在 A+~45s 退出，说明 10s 重开取消了退出）；
+  最后一次（B）关窗后 45454ms 检测到进程退出（≥45s，符合约 45s 窗口；B 闭合后实际由 idlePoll 500ms 拍判定）；
+  相对 A 关窗为 58705ms（>45s，非 A 的计时）；退出后 processAfter=None，lockExists=False，discoveryFiles=[]，
+  skylight 目录剩余文件=[{'name': 'io-workbench.shell.layout', 'length': 141, 'mtimeMs': 1798003721300}]，对原监听地址 TCP 连接仍开放=False（False=端口已关闭）。
+  未调用 Stop-IsolatedHost；退出为 Host 自行完成（cleanupOwnHostFilesSync）。
+  原始日志：raw-reuse-run*.stderr.log / frames.csv，raw-idle-runA|B.stderr.log / frames.csv

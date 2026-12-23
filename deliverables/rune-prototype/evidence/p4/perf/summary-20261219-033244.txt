@@ -1,0 +1,11 @@
+﻿MODE idle
+EXE D:\rune-target\release\rune-skylight-prototype.exe
+HOST_HOME D:\skylight-p4-host\home
+SECONDS 10
+WINDOW_VISIBLE_MS 446
+FIRST_SCREEN_MS 238
+CPU_DELTA_S 0
+WALL_S 10.205
+CPU_CORE_PERCENT 0
+LAST_SAMPLE 9645,0.515625,166830080,156704768,14,357,62476288,43606016
+SAMPLES D:\rune-ref-work\perf-p4-final\idle-samples-20261219-033244.csv

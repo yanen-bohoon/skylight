@@ -1,0 +1,4 @@
+rune: a focusable text field has no name a screen reader can say (give it El::label or El::labelled_by): #0/#4/#0 (debug builds only; RUNE_A11Y_WARN=0 silences)
+rune: 1 frames at 60 fps, gpu init 0.0 ms, first frame 304.72 ms, frame cpu mean 304.720 ms p50 304.720 p95 304.720 max 304.720, 113 instances
+rune: frame cpu p99 304.720 ms, over budget 0 of 0 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 0 (cpu p50 0.000 p95 0.000 ms), at-rest frames 0 (the window draws none; forced cpu p50 0.000 p95 0.000 ms), layout nodes 7, glyphs 111

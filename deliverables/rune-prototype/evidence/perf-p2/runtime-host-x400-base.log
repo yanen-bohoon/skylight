@@ -1,0 +1,8 @@
+P1_METRICS now=0.000 drains=1 events=0 lines=0 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=0/0 backlog_last=0 apply_ms=0.025 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=0 renders=0 queue_drops=0/0
+P1_METRICS now=0.017 drains=2 events=14 lines=102 drained_last=14 lines_last=102 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/102 backlog_last=14 apply_ms=0.144 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=72 renders=0 queue_drops=0/0
+P1_METRICS now=1.017 drains=59 events=44 lines=2014 drained_last=3 lines_last=516 gated=5 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/606 backlog_last=4 apply_ms=0.181 arrival_s=10453.6 pressure=High refresh_s=0.050 coalesced=3 max_batch=512 renders=7 queue_drops=0/0
+P1_METRICS now=2.033 drains=74 events=95 lines=9758 drained_last=6 lines_last=516 gated=54 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=14/1358 backlog_last=10 apply_ms=0.298 arrival_s=8592.2 pressure=High refresh_s=0.050 coalesced=18 max_batch=512 renders=22 queue_drops=0/0
+rune: 180 frames in 62.05 s wall (2.9 frames/s)
+rune: 180 frames at 60 fps, gpu init 0.0 ms, first frame 60.70 ms, frame cpu mean 345.632 ms p50 52.180 p95 1595.236 max 1633.213, 3700 instances
+rune: frame cpu p99 1623.139 ms, over budget 139 of 179 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 118 (cpu p50 54.299 p95 1599.813 ms), at-rest frames 61 (the window draws none; forced cpu p50 0.915 p95 1411.868 ms), layout nodes 619, glyphs 2825

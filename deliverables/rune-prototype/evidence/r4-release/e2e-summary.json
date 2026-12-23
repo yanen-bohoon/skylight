@@ -1,0 +1,31 @@
+{
+  "b7": {
+    "checks": 87,
+    "passed": 87,
+    "failures": [],
+    "pass": true
+  },
+  "b6": {
+    "round1": 19,
+    "round1_total": 19,
+    "round2": 36,
+    "round2_total": 36,
+    "ok": true
+  },
+  "b2": [
+    "run1",
+    "run2"
+  ],
+  "b3": [
+    "round1",
+    "round2"
+  ],
+  "b4": [
+    "round1",
+    "round2"
+  ],
+  "b5": [
+    "round1",
+    "round2"
+  ]
+}

@@ -1,0 +1,15 @@
+# runs/fixed-base/rune.err 关键行摘录（完整文件未入库；A2_* 为临时埋点，仅本对照使用）
+# floodFirstBatchAtMs=1797985387149 floodLastBatchAtMs=1797985407179 t0=1797985387064
+# --- 首批水位/首个 A2（启动+快照+洪泛开始）
+A2_METRICS epoch_ms=1797985387064 elapsed_ms=0.0 now=0.000 lines=0 events=0 drains=1 backlog_events=0 max_backlog=0/0 hub=0/0/0 renders=0 queue_drops=0/0 target=
+# --- 洪泛结束（最后一批）后首个轮询 A2 与同 now P1/P2
+A2_METRICS epoch_ms=1797985407536 elapsed_ms=20471.7 now=1.417 lines=5197 events=70 drains=65 backlog_events=13 max_backlog=15/2831 hub=13/2920/0 renders=14 queue_drops=0/0 target=8117
+P1_METRICS now=1.417 drains=65 events=70 lines=5197 drained_last=3 lines_last=517 gated=24 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=15/2831 backlog_last=13 apply_ms=0.349 arrival_s=11893.0 pressure=High refresh_s=0.050 coalesced=9 max_batch=512 renders=14 queue_drops=0/0
+# --- A2_REACHED（lines>=target 且 hub=0/0/0、backlog_events=0）与同 now P1/P2
+A2_REACHED epoch_ms=1797985418850 elapsed_ms=31786.4 now=1.817 lines=8117 events=83 drains=72 renders=20 queue_drops=0/0 target=8117
+P1_METRICS now=1.817 drains=72 events=83 lines=8117 drained_last=0 lines_last=0 gated=43 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=15/2920 backlog_last=0 apply_ms=0.012 arrival_s=1300.3 pressure=Medium refresh_s=0.033 coalesced=15 max_batch=512 renders=20 queue_drops=0/0
+# --- A2_STOP（now>=2.9 且静默>=2s，准备由监督器精确终止）与同 now P1/P2
+A2_STOP epoch_ms=1797985421987 elapsed_ms=34922.5 now=2.917 lines=8117 events=86 drains=140 renders=21 queue_drops=0/0 target=8117 reason=caught_up
+P1_METRICS now=2.917 drains=140 events=86 lines=8117 drained_last=0 lines_last=0 gated=43 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=15/2920 backlog_last=0 apply_ms=0.011 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=15 max_batch=512 renders=21 queue_drops=0/0
+# --- 文件末尾最后一条完整 P1/P2（A2_STOP 后监督器宽限期内；非结束指标）
+P1_METRICS now=5.950 drains=140 events=86 lines=8117 drained_last=0 lines_last=0 gated=43 hidden_polls=181 hidden_events=0 hides=1 shows=0 backlog_max=15/2920 backlog_last=0 apply_ms=0.011 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=15 max_batch=512 renders=21 queue_drops=0/0

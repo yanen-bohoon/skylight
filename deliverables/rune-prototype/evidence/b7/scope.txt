@@ -1,0 +1,19 @@
+# B7 scope (working tree on bb6937e)
+ M app/main.mjs
+ M package-lock.json
+ M package.json
+ M shell/main.mjs
+ M test/manifest.test.mjs
+?? app/window-show.mjs
+?? deliverables/rune-prototype/evidence/b7/
+?? deliverables/rune-prototype/scripts/b7-build-release.ps1
+?? deliverables/rune-prototype/scripts/b7-e2e.ps1
+?? deliverables/rune-prototype/scripts/b7-package/
+
+# diff stat
+ app/main.mjs           |    2 +-
+ package-lock.json      | 3914 +++++-------------------------------------------
+ package.json           |   60 +-
+ shell/main.mjs         |   61 +-
+ test/manifest.test.mjs |   46 +-
+ 5 files changed, 447 insertions(+), 3636 deletions(-)

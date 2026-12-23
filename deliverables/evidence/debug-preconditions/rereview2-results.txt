@@ -1,0 +1,62 @@
+[tests]
+✔ S7 cleanup grant: persisted wide impact [all]/[capture,control] rejected at use; zero commands after main grant expiry (767.6447ms)
+✔ cleanup grant scope: normalized actions exactly [cleanup] and impact exactly [control] (1.0277ms)
+✔ debug.approval rejects wide cleanup grants at issuance; other grants keep generic impact semantics (18.9206ms)
+﹣ audit: file is 0600 (0.2949ms) # POSIX file mode only: Windows stat reports 666 and chmod only toggles the read-only bit; owner-only access there comes from writeFileAtomically(mode 0600) + the user profile ACL
+ℹ tests 120
+ℹ suites 0
+ℹ pass 119
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 0
+ℹ duration_ms 43060.0459
+[arch]
+ℹ tests 62
+ℹ suites 0
+ℹ pass 62
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2636.2952
+[expert]
+✔ review S10 boundary: maxRetainedExperiments + 1 simultaneously armed (438.9708ms)
+✔ review S6: completed unknown capture remains reconcilable after restart (2030.8528ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2477.308
+✔ review S2 split external reason overrides generic stop debug_reason default (286.0237ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 293.9906
+{"tools":17,"bytes":12286}
+[encoding]
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5440.18
+[coverage]
+coverage 2970 2970 true true
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4767.6476

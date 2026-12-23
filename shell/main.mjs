@@ -31,6 +31,12 @@ import {
 } from './ipc-channels.mjs';
 import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.mjs';
 import { PRODUCT_NAME, migrateUserDataDirectory, prepareElectronShell } from './userdata-migration.mjs';
+// B7：`host.window.show` 的去抖与失败码搬到了 `app/window-show.mjs`——Host 以
+// `--shell=auto` 启动时也要用同一份实现，静态 import 整个壳会把 Electron 前端带进安装产物。
+// 这里 re-export，既有 import 面（测试/桥）不变。
+import { createWindowShow, SHELL_FAILED_CODE } from '../app/window-show.mjs';
+
+export { createWindowShow, SHELL_FAILED_CODE };
 
 export { PRODUCT_NAME, migrateUserDataDirectory };
 
@@ -79,8 +85,6 @@ export const WINDOW_SHOW_ACTION = actionNamed('host.window.show');
 const HOST_SHUTDOWN_ACTION = actionNamed('host.shutdown');
 /** 数"有没有 agent 在用"：§4.8 订阅表里唯一的会话列表动作。 */
 const SESSIONS_LIST_ACTION = 'sessions.list';
-
-export const SHELL_FAILED_CODE = 'host/shell-failed';
 
 /**
  * 窗口 × 与顶栏 ⏻ 的入口名。U29：两处进的是渲染层**同一个** P6 状态机，所以入口名
@@ -261,59 +265,6 @@ async function countOf(agentSessions, warn) {
     warn(`[shell] 查不到 agent 会话数，按有人用处理：${error?.message ?? error}`);
     return 1;
   }
-}
-
-/**
- * `host.window.show` 的去抖（§4.3 表末两行）：已 attached → 只回 `spawned:false` 并置前
- * （壳自己置前，主机不遥控窗口，所以这里**不 spawn**）；未 attached 且距上次 spawn **超过
- * 30s** → spawn 一次；30s 内重复调用只回 `spawned:false`。spawn 失败 → `host/shell-failed`，
- * 并且**这次也算一次 spawn**，否则每次点击都快重试一遍刚失败的拉起。
- *
- * 「窗口已开」的判据是 `attached()`（壳自己看得见的那个窗口），**不是** `shellState().windowOpen`：
- * 后者是壳报给主机的状态，用它的返回值判会让第一次`window.show`就得出"已经开着"。
- *
- * @param {{
- *   shellState: () => { attached: boolean, pid: number|null, windowOpen: boolean },
- *   spawnShell: (options: object) => Promise<{ show?: Function }>,
- *   now?: () => number,
- *   debounceMs?: number,
- *   attached?: () => boolean,
- *   liveWindow?: () => ({ focus?: () => void } | null),
- *   warn?: (message: string) => void,
- * }} options
- */
-export function createWindowShow({
-  shellState,
-  spawnShell,
-  now = Date.now,
-  debounceMs = TIMEOUTS.WINDOW_SPAWN_DEBOUNCE_MS,
-  attached = () => false,
-  liveWindow = () => null,
-  warn = () => {},
-}) {
-  let lastSpawnAt = null;
-  const answer = (spawned) => ({ ok: true, value: { ...shellState(), spawned } });
-  return Object.freeze({
-    async show() {
-      // 已 attached（或壳自己的窗口已经开着）：置前一次，`spawned:false`——这里不许再拉一个窗口。
-      if (shellState().attached === true || attached() === true) {
-        liveWindow()?.focus?.();
-        return answer(false);
-      }
-      const at = now();
-      if (lastSpawnAt !== null && at - lastSpawnAt < debounceMs) return answer(false);
-      lastSpawnAt = at;
-      try {
-        const shell = await spawnShell({ reason: 'window-show' });
-        shell?.show?.();
-        return answer(true);
-      } catch (error) {
-        warn(`[shell] 窗口拉起失败：${error?.message ?? error}`);
-        return failure(SHELL_FAILED_CODE, `窗口拉起失败：${error?.message ?? error}`);
-      }
-    },
-    lastSpawnAt: () => lastSpawnAt,
-  });
 }
 
 /**

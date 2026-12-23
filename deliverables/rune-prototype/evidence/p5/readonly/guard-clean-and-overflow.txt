@@ -1,0 +1,22 @@
+== cargo test readonly (clean) ==
+   Compiling rune-skylight-prototype v0.1.0 (C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\app)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 16.78s
+     Running unittests src\main.rs (D:\rune-target\debug\build\rune-skylight-prototype/5c0e10f9d324b5b1\out\rune_skylight_prototype-5c0e10f9d324b5b1.exe)
+
+running 4 tests
+test host_source::readonly_guard::whitelist_is_exactly_two_readonly_actions ... ok
+test host_source::readonly_guard::production_source_has_no_write_tokens ... ok
+test host_source::readonly_guard::rpc_call_sites_stay_readonly ... ok
+test host_source::readonly_guard::rpc_rejects_write_action_before_network ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+== cargo test overflow ==
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.34s
+     Running unittests src\main.rs (D:\rune-target\debug\build\rune-skylight-prototype/5c0e10f9d324b5b1\out\rune_skylight_prototype-5c0e10f9d324b5b1.exe)
+
+running 1 test
+test tests::overflow_keeps_stable_line_keys ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s
+

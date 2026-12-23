@@ -1,0 +1,7 @@
+selection_group + freeze_while_selected: drag rows 0..2 -> wheel down 1500 -> wheel up 3000 -> selection unchanged
+selected_elements=3
+  log-0: '000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+  log-1: 'B00000001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+  log-2: 'B00000'
+rows_mounted_after_roundtrip=62
+ASSERT PASS

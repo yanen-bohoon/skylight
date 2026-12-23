@@ -1,0 +1,10 @@
+隔离产品 Host（--instance=p4，SKYLIGHT_HOME=D:\skylight-p4-host\home）
+GET /health:
+{"ok":true,"pid":55780,"state":"running","startedAt":1797620648514,"protocol":2,"version":"0.4.0"}
+POST /rpc host.status:
+{"ok":true,"value":{"host":{"state":"running","pid":55780,"startedAt":1797620648514,"protocol":2,"version":"0.4.0","shell":{"attached":false,"pid":null,"windowOpen":false}},"sessions":[]}}
+POST /rpc sessions.list:
+{"ok":true,"value":{"projectKey":null,"sessions":[]}}
+WS /events?token= 首帧:
+{"v":1,"seq":1,"at":1797620735421,"type":"sessions.reset","data":{"sessions":[],"projectKey":null,"head":1}}
+原型 Host 只读窗口：product-host-empty.png（状态 HOST 只读、未发现设备、空树、新会话禁用）

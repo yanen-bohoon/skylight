@@ -1,0 +1,6 @@
+script=r2-interaction-copy-freeze-scroll.json scene=log-active
+bytes=158 sha256=a53bc9a7b3cda9490cfd53221533882720b50e95d73e322e3b7a384e330ba149
+lines=3
+first='000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+second='B00000001 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+last='B00000'

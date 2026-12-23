@@ -1,0 +1,94 @@
+{
+  "command": "npm test = node --test --test-isolation=none \"test/*.test.mjs\"",
+  "environment": {
+    "platform": "Windows 10 19044",
+    "node": "v24.15.0",
+    "env": "DSH_REAL_SERIAL_PORT=COM_DOES_NOT_EXIST",
+    "serial": true
+  },
+  "main": {
+    "head": "1ba8fb3be189ea60d3a052e69426b4aa89f9dbbf",
+    "tests": 2028,
+    "pass": 2018,
+    "fail": 4,
+    "skipped": 6,
+    "failures": [
+      {
+        "file": "test\\encoding.test.mjs:156:1",
+        "name": "每个被跟踪文本文件都被钉住（text + eol=lf），二进制被标成 binary",
+        "classification": "main-only existing red: git check-attr argv ENAMETOOLONG; branch uses --stdin and is green on final tree"
+      },
+      {
+        "file": "test\\host-composition.test.mjs:161:1",
+        "name": "composition: every registered action reaches a real dependency (no *-unavailable)",
+        "classification": "existing red on both trees: registered action dependency/projectKey composition"
+      },
+      {
+        "file": "test\\intermittent-tools.test.mjs:95:1",
+        "name": "serial_session open forwards presence options and permits an intermittent open without portPath",
+        "classification": "existing red on both trees: serial_session presence-options/multi agent scope"
+      },
+      {
+        "file": "test\\userdata-migration-electron.test.mjs:154:1",
+        "name": "real Electron: 目标已被 Electron 预建成纯缓存空壳时仍迁移旧 userData",
+        "classification": "full-suite flaky on main: real Electron migration warning; passes alone (3/3)"
+      }
+    ],
+    "skips": [
+      "audit: file is 0600",
+      "B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包",
+      "@real-device serial round trip writes and reads back over 60s",
+      "@real-device slow open over 15s is a hint, not a failure",
+      "@real-ssh ssh exec returns real stdout and exitCode",
+      "@real-ssh an agent command matching a guard rule is blocked and audited"
+    ]
+  },
+  "final": {
+    "head": "875ce8f3ebbeb4a5eee599870b2c13cec4900c3e",
+    "tests": 2039,
+    "pass": 2029,
+    "fail": 4,
+    "skipped": 6,
+    "failures": [
+      {
+        "file": "test\\debug-openocd-adapter.test.mjs:296:1",
+        "name": "D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理",
+        "classification": "full-suite flaky on final: examination deadline race under load; passes alone (14/14); file untouched by B7"
+      },
+      {
+        "file": "test\\host-composition.test.mjs:161:1",
+        "name": "composition: every registered action reaches a real dependency (no *-unavailable)",
+        "classification": "existing red on both trees: registered action dependency/projectKey composition"
+      },
+      {
+        "file": "test\\intermittent-tools.test.mjs:95:1",
+        "name": "serial_session open forwards presence options and permits an intermittent open without portPath",
+        "classification": "existing red on both trees: serial_session presence-options/multi agent scope"
+      },
+      {
+        "file": "test\\shell-smoke.test.mjs:42:1",
+        "name": "smoke: 真 electron shell/main.mjs 开窗，标题 Skylight（不可用则明确 skip）",
+        "classification": "full-suite flaky on final: Electron smoke 45s window timeout under load; passes alone (1/1)"
+      }
+    ],
+    "skips": [
+      "audit: file is 0600",
+      "B-1 安全：真实 EACCES 的 fs 错误同样不进动作与 MCP 回包",
+      "@real-device serial round trip writes and reads back over 60s",
+      "@real-device slow open over 15s is a hint, not a failure",
+      "@real-ssh ssh exec returns real stdout and exitCode",
+      "@real-ssh an agent command matching a guard rule is blocked and audited"
+    ]
+  },
+  "verdict": {
+    "stable_reds_on_both": [
+      "host-composition",
+      "intermittent-tools"
+    ],
+    "main_only_red_fixed_on_branch": "encoding (--stdin)",
+    "new_final_reds": "none attributable to the branch: debug-openocd-adapter and shell-smoke are full-suite load flakes and pass single-run; debug adapter is untouched by B7",
+    "skipped_equal": true,
+    "test_delta": 11,
+    "test_delta_reason": "B7 manifest contract test (+1 assertion suite body) and host-instance/host-isolation tests (+10); one pre-existing package contract test renamed"
+  }
+}

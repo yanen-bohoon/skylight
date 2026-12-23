@@ -1,0 +1,51 @@
+{
+    "logsSessions":  {
+                         "ok":  true,
+                         "value":  {
+                                       "sessions":  [
+                                                        {
+                                                            "sessionId":  "seed-history",
+                                                            "directoryName":  "seed-history",
+                                                            "directoryIndex":  0,
+                                                            "fileKind":  "ndjson",
+                                                            "bytes":  109,
+                                                            "createdAt":  1700000000000,
+                                                            "closedAt":  1700000001000,
+                                                            "path":  "COM9",
+                                                            "baudRate":  115200
+                                                        }
+                                                    ]
+                                   }
+                     },
+    "sshProfiles":  {
+                        "ok":  true,
+                        "value":  {
+                                      "profiles":  [
+                                                       {
+                                                           "id":  "seed-profile",
+                                                           "projectKey":  "uncategorized",
+                                                           "alias":  "seeded-profile",
+                                                           "host":  "127.0.0.1",
+                                                           "port":  22,
+                                                           "user":  "demo",
+                                                           "authMode":  "external",
+                                                           "keyId":  null,
+                                                           "identityFile":  "C:\\Users\\demo\\.ssh\\id_ed25519",
+                                                           "hostKeyFingerprint":  null,
+                                                           "hostKeyPolicy":  "dev-auto",
+                                                           "keyState":  "ready",
+                                                           "lastConnectedAt":  null,
+                                                           "createdAt":  1700000000000,
+                                                           "updatedAt":  1700000000000,
+                                                           "keyStatus":  "external",
+                                                           "keyFingerprint":  null,
+                                                           "keyAlgorithm":  null
+                                                       }
+                                                   ],
+                                      "hostKeyChanges":  [
+
+                                                         ],
+                                      "hostKeyPolicy":  "dev-auto"
+                                  }
+                    }
+}

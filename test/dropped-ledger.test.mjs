@@ -7,7 +7,7 @@ import { SerialSession } from '../host/serial-session.js';
  * 丢行账本：一个口径，两个数。
  *
  * - 可补回（归档）= 已落盘：环形缓冲挤出，但该行已经先写进归档文件。
- * - 真丢（丢弃）= 不可补回：暂停溢出、暂停中被清空、落盘失败，以及任何
+ * - 真丢（丢弃）= 不可补回：写队列溢出被拒、落盘失败、显式清空，以及任何
  *   「没进归档就被挤出」的行。
  *
  * 顺序本身是口径的一半：`#appendLines` 先 `#persistLines` 再 `buffer.append`，
@@ -62,27 +62,10 @@ class FakeTransport {
     this.signals.push(signals);
   }
 
-  /**
-   * 与真实 `SerialPortTransport` 同形：暂停只是让下一次交货车停在驱动里。
-   * 这里的假传输会「照做但仍能读到」，所以暂停窗口里的到达量全靠估算式。
-   */
-  pauseReading() {
-    this.paused = true;
-    this.pauseCount = (this.pauseCount ?? 0) + 1;
-    return true;
-  }
-
-  resumeReading() {
-    this.paused = false;
-    this.resumeCount = (this.resumeCount ?? 0) + 1;
-  }
-
   emitData(chunk) {
     this.dataListener?.(chunk);
   }
 }
-
-const sleep = ms => new Promise(resolve => { setTimeout(resolve, ms); });
 
 /**
  * 最小写入器：只回答「这批收下没有」。`accept` 与 `reject` 对应真实写入器的
@@ -157,13 +140,13 @@ test('DroppedLineLedger: 没有写入器裁定的行被挤出时直接计入真�
   assert.equal(ledger.dropped, 2);
 });
 
-test('DroppedLineLedger: 暂停溢出与暂停中清空直接计入真丢，不进归档', () => {
+test('DroppedLineLedger: 显式丢行与零值不制造假账，不进归档', () => {
   const ledger = new DroppedLineLedger();
   ledger.decide('archived', 2);
   ledger.evict(2);
   ledger.lose(3);
   assert.equal(ledger.archived, 2);
-  assert.equal(ledger.dropped, 3, '暂停里丢的字节没有归档副本，只能算真丢');
+  assert.equal(ledger.dropped, 3, '显式丢的行没有归档副本，只能算真丢');
 
   ledger.lose(0);
   assert.equal(ledger.dropped, 3, '0 不制造一次假账');
@@ -254,72 +237,4 @@ test('丢行口径·帧：dropped 帧与快照、stats 都带 archivedLines，dr
   assert.equal(stats.archivedLines, 1);
 
   await session.close();
-});
-
-test('暂停溢出：真实会话停摆到安全窗口上限，丢的字节只进真丢，归档不涨', async () => {
-  // 5 Mbaud：安全窗口 ≈139 ms，吸收容量 69632 B（500 B/ms × 139 ms ≈ 69500 B）。
-  //
-  // 为什么不再拿「暂停恰好顶到窗口的那一刻」当断言对象：到点会先放行 100 ms 再按回
-  // 来，第一段到点时到达量 69500 B 反而比 69632 B 容量少 132 B——生产公式在这条边界
-  // 上算 0 是**对的**（刚好到窗口 ＝ 还没溢出），能不能算出正数全看 setTimeout 实际
-  // 晚了 0.1 ms 还是 0.9 ms。拿它当被测行为，测的其实是调度抖动（实测 100 次里有
-  // 23 次算出 0）。现在等第二段：这一段区间 ≈250 ms、起点余量 0，到达量 ≈123500 B
-  // 远过 69632 B 容量，溢出是确定发生的，与调度抖动无关。
-  const persister = memoryPersister({ accept: true });
-  const { session, transport } = await sessionWith({
-    id: 'ledger-paused-overflow',
-    persister,
-    baudRate: 5000000,
-  });
-  const overflowFrames = [];
-  session.subscribe(frame => {
-    if (frame.cause === 'read-paused-overflow') overflowFrames.push(frame);
-  });
-
-  assert.equal(session.holdReading('slow-consumer'), true, '消费者停摆 → 真的按住了读取');
-  assert.equal(transport.paused, true);
-
-  // 起点余量 0 ⇒ 这一段是从「放行那一刻驱动还满着」起算的，跨过了整个安全窗口。
-  await waitFor(() => overflowFrames.some(frame => frame.freeCapacityBytes === 0), 4000);
-  const warning = overflowFrames.find(frame => frame.freeCapacityBytes === 0);
-
-  assert.equal(warning.intervalMs > warning.safePauseMs, true, '这一段跨过整个安全窗口：溢出是确定的，不是边界抖动');
-  assert.equal(warning.estimatedBytes, Math.max(0, warning.arrivedBytes - warning.readBytes - warning.freeCapacityBytes), '丢字节 = 到达 − 读走 − 起点余量');
-  assert.equal(warning.estimatedBytes > 0, true, '这一段到达量远过容量，必须算出正数');
-  assert.equal(warning.count > 0, true, '算出来的字节要折成行数进真丢');
-
-  const health = session.getStats();
-  const accounted = overflowFrames.reduce((sum, frame) => sum + frame.count, 0);
-  assert.equal(health.archivedLines, 0, '驱动侧丢的字节没有归档副本，不许算成可补回');
-  assert.equal(warning.archivedLines, 0);
-  assert.equal(health.droppedLines, accounted, '同一个数：条条告警帧之和 ＝ 会话总账，不重不漏');
-  assert.equal(health.droppedLines > 0, true, '按码率估算出来的行数必须进真丢');
-
-  session.releaseReading('slow-consumer');
-  await session.close();
-});
-
-test('暂停中关闭：驱动里被清空的尾巴只进真丢，归档不涨', async () => {
-  const persister = memoryPersister({ accept: true });
-  const { session } = await sessionWith({
-    id: 'ledger-paused-close',
-    persister,
-    baudRate: 5000000,
-  });
-  const frames = [];
-  session.subscribe(frame => frames.push(frame));
-
-  assert.equal(session.holdReading('slow-consumer'), true);
-  // 让暂停时长确定大于 0（估算才有正数），又远不到安全窗口上限。
-  await sleep(20);
-  const before = session.getStats();
-  await session.close();
-
-  const purge = frames.find(frame => frame.cause === 'close-while-paused');
-  assert.ok(purge, '暂停中关闭必须留下一条记账，不许静默');
-  assert.equal(purge.count > 0, true, '至少要记一行');
-  assert.equal(purge.archivedLines, before.archivedLines, '告警帧里的归档数就是当时的数');
-  const after = session.getStats();
-  assert.equal(after.archivedLines, before.archivedLines, '清空的尾巴没有归档副本');
-  assert.equal(after.droppedLines, before.droppedLines + purge.count, '只加真丢，且只加这一笔');
 });

@@ -1,0 +1,14 @@
+﻿{
+    "ok":  true,
+    "pid":  22692,
+    "hostPid":  5940,
+    "hostExe":  "D:\\rune-b7-release\\明窗 0.4.0 正式包\\payload\\runtime\\node.exe",
+    "hostCommandLine":  "\"D:\\rune-b7-release\\明窗 0.4.0 正式包\\payload\\runtime\\node.exe\" \"D:\\rune-b7-release\\明窗 0.4.0 正式包\\payload\\app\\main.mjs\" --shell=never",
+    "rect":  [
+                 80,
+                 40,
+                 1376,
+                 868
+             ],
+    "shot":  "D:\\rune-b8\\startup-shot\\install-start-settled.png"
+}

@@ -1,0 +1,274 @@
+{
+  "round": 1,
+  "startedAt": 1797858329026,
+  "home": "D:\\rune-b6\\run-r1-2026-12-21T13-05-29-024Z",
+  "checks": [
+    {
+      "name": "sessions.activate A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "agent idle: zero debug MCP calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "agent idle: zero debug session",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "agent idle: zero adapter spawns",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "agent idle: window only device polls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "open A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "capture A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "same-source: Host snapshot readable while body available",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "no-click: window made no debug calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "conversation stop: no further Agent debug calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "close A ok",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "same-source: expand caused no Host hardware/debug request",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "history: log viewer opened",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "history: zero hardware requests",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "history: no shell debug.*",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "guard: window zero debug.* shell calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "guard: window zero hardware shell calls",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "window script driven all taps",
+      "ok": true,
+      "details": null
+    },
+    {
+      "name": "Rune logs no fatal error",
+      "ok": true,
+      "details": null
+    }
+  ],
+  "screenshots": {},
+  "actions": {
+    "total": 84,
+    "byEntry": {
+      "rpc": 16,
+      "shell": 64,
+      "debug": 4
+    },
+    "names": [
+      "debug.control",
+      "debug.inspect",
+      "debug.session",
+      "devices.list",
+      "devices.state",
+      "host.status",
+      "logs.read",
+      "logs.sessions",
+      "logs.settings",
+      "sessions.activate",
+      "sessions.list"
+    ],
+    "shellDebug": [],
+    "shellHardware": []
+  },
+  "mcp": {
+    "tokenRegistered": true
+  },
+  "host": {
+    "afterCapture": {
+      "feedback": "[dbg] op=b6-r1-capture-a · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real",
+      "snapshotState": "available",
+      "snapshotExpiresAt": 1797858934631,
+      "operations": 2
+    }
+  },
+  "rune": {
+    "pid": 12612,
+    "script": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\round1-window.json",
+    "exited": true,
+    "scriptDone": true,
+    "out": "rune-script-window main\nrune-script-done 63.08 63.147\n",
+    "err": "rune: GPU \"AMD Radeon R5 430\" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display\nFIRST_SCREEN_MS=410\n"
+  },
+  "fixturePid": 5816,
+  "fixture": {
+    "pid": 5816,
+    "url": "http://127.0.0.1:52699",
+    "token": "71FZdCYEcISa4DQTKekHPjHB90Hi8VmYXyO-vcNFIdA",
+    "controlUrl": "http://127.0.0.1:52700",
+    "home": "D:\\rune-b6\\run-r1-2026-12-21T13-05-29-024Z",
+    "project": "rune-b6",
+    "mac": "CC:68:C7:8D:B4:0C",
+    "macB": "D4:11:22:33:44:55",
+    "deviceA": "esp32s3:CC:68:C7:8D:B4:0C",
+    "deviceB": "esp32s3:D4:11:22:33:44:55",
+    "probeA": "usb-jtag:CC:68:C7:8D:B4:0C",
+    "probeB": "usb-jtag:D4:11:22:33:44:55",
+    "grantA": "g-b6-a",
+    "grantB": "g-b6-b",
+    "sessionA": "serial-log-1",
+    "sessionB": "serial-log-2",
+    "sshSessionId": "ssh-fixture-1",
+    "startedAt": 1797858329976
+  },
+  "scenarios": {
+    "agentIdle": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\agent-idle.png",
+      "debugCalls": 0,
+      "adapterSpawns": 0,
+      "debugSessions": 0,
+      "shellActions": [
+        "devices.list"
+      ]
+    },
+    "noClick": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\no-click.png",
+      "shellActionsBeforeTaps": [
+        "devices.list",
+        "devices.state"
+      ],
+      "debugCalls": 3
+    },
+    "conversationStop": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\conversation-stop.png",
+      "mcpCallsAtStop": 3,
+      "mcpCallsAfterIdle": 3
+    },
+    "afterEndBeforeExpand": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\after-end-before-expand.png",
+      "debugCalls": 4
+    },
+    "afterEndExpanded": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\after-end-expanded.png",
+      "windowRequests": [
+        "devices.list",
+        "devices.state",
+        "devices.list",
+        "devices.state"
+      ]
+    },
+    "historyLog": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\history-log.png",
+      "windowActions": [
+        "devices.list",
+        "devices.state"
+      ]
+    },
+    "historyArchive": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\history-archive.png",
+      "windowActions": [
+        "devices.list",
+        "devices.state"
+      ],
+      "rpcActions": [
+        "host.status",
+        "logs.read",
+        "logs.sessions",
+        "logs.settings",
+        "sessions.list"
+      ],
+      "viewerActions": [
+        "devices.list",
+        "devices.state",
+        "host.status",
+        "logs.read",
+        "logs.sessions",
+        "logs.settings",
+        "sessions.list"
+      ],
+      "hardwareActions": []
+    },
+    "conversationStopFinal": {
+      "screenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\conversation-stop-final.png"
+    }
+  },
+  "capture": {
+    "operationId": "b6-r1-capture-a",
+    "snapshotId": "snap-1",
+    "observedAt": 1797858334632,
+    "before": "running",
+    "after": "running",
+    "restore": "resumed",
+    "registerPc": null
+  },
+  "sameSource": {
+    "hostInspectOk": true,
+    "hostRegisters": {
+      "pc": "0x42015a2b",
+      "ps": "0x00060920",
+      "a1": "0x3fcdb1a0"
+    },
+    "windowScreenshot": "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\evidence\\r4-release\\e2e\\b6\\round1\\after-end-expanded.png",
+    "windowRequestsDuringExpand": [
+      "devices.list",
+      "devices.state",
+      "devices.list",
+      "devices.state"
+    ]
+  },
+  "zeroDebugAudit": {
+    "shellActions": [
+      "devices.list",
+      "devices.state"
+    ],
+    "shellDebugCalls": [],
+    "hardwareShellCalls": [],
+    "debugEntryCalls": 4,
+    "adapterSpawns": 1
+  },
+  "ok": true,
+  "finishedAt": 1797858396833,
+  "durationMs": 67807
+}

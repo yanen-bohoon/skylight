@@ -1,0 +1,33 @@
+{
+  "schema": "skylight-runtime-perf-clean-checkout/1",
+  "verifiedAt": "2026-12-18T00:28:02.099Z",
+  "cleanWorkspace": "C:/Users/Administrator/AppData/Local/Temp/skylight-perf-clean (full clone of perf-retest, no tigerfish workspace)",
+  "commit": "59551924a7dc59c2705c725a2c7d2d9775db69ec",
+  "cloneMethod": "git clone --branch perf-retest <main repo> (full object copy)",
+  "dependencies": "existing read-only node_modules via --node-modules; suite created a junction in the clean clone; no npm install/postinstall",
+  "commands": [
+    "node scripts/runtime-perf/run.mjs --profile smoke --node-modules <existing node_modules> --out deliverables/evidence/runtime-perf/smoke",
+    "node scripts/runtime-perf/recompute.mjs --evidence <worktree>/deliverables/evidence/runtime-main-retest --pair 1",
+    "node scripts/runtime-perf/validate.mjs --evidence <worktree>/deliverables/evidence/runtime-main-retest --manifest <worktree>/deliverables/evidence/runtime-main-retest/manifest.json --profile formal"
+  ],
+  "smoke": {
+    "profile": "smoke",
+    "rounds": 2,
+    "validationOk": true,
+    "negativesOk": true,
+    "recomputeOk": true,
+    "configFingerprint": "aba6b8c6119923091cd38645786b0507fca100ce93c8ab8bf15b1ed990272e29",
+    "hostReadyMs": null,
+    "durationNote": "约 1 分 33 秒（含 2 轮冒烟与全部离线步骤）"
+  },
+  "offlineFormalEvidence": {
+    "evidence": "deliverables/evidence/runtime-main-retest",
+    "validateExitCode": 0,
+    "recomputeExitCode": 0,
+    "note": "干净检出中的套件只读既有正式原始数据，未重新跑 6 轮。"
+  },
+  "limits": [
+    "冒烟只验证链路/版本归属/校验器，不能当正式性能数据。",
+    "干净检出复用已有 node_modules，未执行安装器/postinstall。"
+  ]
+}

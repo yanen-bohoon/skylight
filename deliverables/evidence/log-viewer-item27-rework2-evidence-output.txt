@@ -1,0 +1,60 @@
+﻿=== A1. 清空 storage + Host 构造 30 天 ===
+  storage：只有空对象（没有 logRetentionDays 键）
+  Host 构造值：retentionDays=30
+  下发请求：{"dryRun":false,"scopeLevel":"project","dshSessionId":"ds-r2"}
+  快照：logRetentionDays=null source=unset
+  Host 汇总：{"deleted":0,"days":30}
+  5 天前目录还在=true；当天=true
+  [PASS] 请求里没有 days
+  [PASS] 一个都没删
+  [PASS] Host 按自己的 30 天生效
+  [PASS] 5 天前与当天目录都在
+  [PASS] 快照不说成前端默认 3
+
+=== A2. 键不存在 / 键存在且值=3 / 值非法 / getItem 抛异常 ===
+  键不存在：请求 days=（无），source=unset
+  [PASS] 键不存在 的行为正确
+  键存在且值=3：请求 days=3，source=user
+  [PASS] 键存在且值=3 的行为正确
+  值非法：请求 days=（无），source=invalid
+  [PASS] 值非法 的行为正确
+  getItem 抛异常：请求 days=（无），source=unreadable
+  [PASS] getItem 抛异常 的行为正确
+
+=== A3. 界面：未设置跟随 Host，不出现「按 3 天保留」 ===
+  prune 请求：{"dryRun":false,"scopeLevel":"project","projectKey":"io-workbench-default"}
+  [PASS] 请求里没有 days
+  清理提示：已清理日志：没有需要删除的目录，释放 0 B。未设置保留天数（按 Host 当前生效值 30 天）。
+  [PASS] 提示写出 Host 的 30 天
+  [PASS] 不出现「按 3 天保留」
+  设置框值：""；提示：未设置（跟随 Host 当前生效值：30 天）
+  [PASS] 未设置时输入框为空，不是 3
+  [PASS] 设置里写「未设置，跟随 Host 30 天」
+
+=== B1. Host：4 目录混合原因（保留 / 容量 / 崩溃残留 / 保留不动） ===
+  dryRun removed：[{"directoryName":"crash-old","reason":"crash-residue"},{"directoryName":"ret-5d","reason":"retention"},{"directoryName":"cap-1d","reason":"capacity"}]
+  [PASS] dryRun 的 deleted 与 removed.length 自洽
+  [PASS] dryRun 三类原因正确
+  real  removed：[{"directoryName":"crash-old","reason":"crash-residue"},{"directoryName":"ret-5d","reason":"retention"},{"directoryName":"cap-1d","reason":"capacity"}]
+  deleted=3 removed.length=3 crashed=1 evicted=1
+  [PASS] deleted 与 removed.length 自洽（3）
+  [PASS] 三类原因逐目录正确
+  [PASS] 三种原因对应的目录都被删
+  [PASS] 保留不动的目录还在，也不在 removed 里
+
+=== B2. 客户端逐目录照抄 Host，不按顺序猜 ===
+  Host removed：[{"directoryName":"crash-old","reason":"crash-residue"},{"directoryName":"ret-5d","reason":"retention"},{"directoryName":"cap-1d","reason":"capacity"}]
+  前端逐目录：{"crash-old":"crash-residue","ret-5d":"retention","cap-1d":"capacity"}
+  [PASS] deleted 与 removed.length 自洽
+  [PASS] 逐目录原因 = Host（不是按顺序猜）
+  [PASS] 保留的目录不在台账里
+  旧 Host（无 removed）逐目录：["unknown","unknown"]
+  [PASS] 旧 Host 逐目录一律 unknown，不猜
+
+=== C. B 段安全复跑 ===
+  [PASS] 10 种恶意 directoryName 全拒
+  [PASS] logs/settings 只读
+  [PASS] logs/sessions 只列本项目（A）
+  [PASS] logs/sessions 只列本项目（B）
+
+结论：全部 PASS

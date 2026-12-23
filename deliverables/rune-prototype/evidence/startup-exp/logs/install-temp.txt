@@ -1,0 +1,27 @@
+安装验证（按协调者选项 B：不触碰 owner 进程）
+临时安装目录：D:\rune-startup-validate\install；快捷方式重定向到 D:\rune-startup-validate\shortcuts\{desktop,startmenu}
+命令：
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File <package>\install.ps1 -Target D:\rune-startup-validate\install -DesktopShortcutDir ... -StartMenuShortcutDir ...
+  （第二次加 -Force；第三次不加 -Force 验证拒绝覆盖）
+
+1) 首次安装：exit=0 ok=true version=0.4.0 files=1045 backup=null
+   target=D:\rune-startup-validate\install sourcePackage=D:\rune-b7-release\明窗 0.4.0 正式包
+2) 快捷方式（桌面与开始菜单均验证）：
+   targetPath=D:\rune-startup-validate\install\明窗.exe
+   workingDirectory=D:\rune-startup-validate\install
+   iconLocation=D:\rune-startup-validate\install\icon\icon.ico,0
+   description=Skylight
+3) 强制覆盖（-Force）：exit=0 ok=true backup=D:\rune-startup-validate\install.rune-backup-20261223-131429
+   backup 前存在标记文件=True，覆盖后 target 中标记文件=False（旧目录已整体移入备份）
+4) 不加 -Force：exit=1，输出 target is not empty; refusing to overwrite an existing installation（拒绝覆盖，target 未变）
+5) 临时安装目录与 payload 一致性：
+   target 文件数=1046 = payload 1045 + install-manifest.json；VERSION sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807
+   安装后 明窗.exe SHA256=f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38 == payload 明窗.exe SHA256=f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38
+   install-manifest.json files=1045, backup=install.rune-backup-20261223-131429, shortcuts 两项均指向临时安装目录
+6) 官方覆盖安装（C:\Users\Administrator\AppData\Local\Programs\Skylight）：
+   install.ps1 -Target ... -Force 首次尝试 exit=1，Move-Item 报“另一个进程正在使用此文件”（旧目录被 owner 运行中的 明窗.exe 占用）。
+   owner 进程未杀/未关：明窗.exe pid=38060，Host pid=12092，MCP 代理 33600/40636/7640（短验后复查均仍在）。
+   旧安装未被改动：VERSION sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5，明窗.exe sha256=bb3fa9d590a789e71e8924d5e1aa5d2bb0040eb1473b0f21b10a8dbf8b429d69，
+   既有备份仍为 20261222-* 与 20261223-022749/103449（本次失败未产生新备份）。
+   状态：被 owner 运行中的明窗锁定、待 owner 关闭后重试；按协调者指示未反复重试、未杀进程。
+   （后续 owner 关闭明窗后已于 2026-12-23 13:46 补做完成，见 official-install.txt 与 VALIDATION.md §3.1。）

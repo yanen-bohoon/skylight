@@ -1,0 +1,67 @@
+✖ 源头回压: 暂停到安全窗口上限时先放行再告警，驱动侧不再无限期丢字节（分批放行） (2688.7303ms)
+✖ 源头回压: 921600 与 115200 两档都在安全窗口到点先放行（真实窗口、真实分批节奏） (8065.2727ms)
+✖ 源头回压: 放行窗口里驱动排不空时，下一段暂停的告警仍然如实（不重新少报） (2998.5234ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 0
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 13983.6244
+
+✖ failing tests:
+
+test at test\source-backpressure.test.mjs:867:1
+✖ 源头回压: 暂停到安全窗口上限时先放行再告警，驱动侧不再无限期丢字节（分批放行） (2688.7303ms)
+  AssertionError [ERR_ASSERTION]: 停摆 1200ms 里应当发生多次「到点放行」，实际 1 次
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/source-backpressure.test.mjs:937:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test\source-backpressure.test.mjs:976:1
+✖ 源头回压: 921600 与 115200 两档都在安全窗口到点先放行（真实窗口、真实分批节奏） (8065.2727ms)
+  AssertionError [ERR_ASSERTION]: 放行窗口结束后必须重新按住（分批放行，不是一次全放开）
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/source-backpressure.test.mjs:1046:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test\source-backpressure.test.mjs:1071:1
+✖ 源头回压: 放行窗口里驱动排不空时，下一段暂停的告警仍然如实（不重新少报） (2998.5234ms)
+  AssertionError [ERR_ASSERTION]: 要跑出至少两段暂停（放行 + 下一段），实际告警 1 条
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/source-backpressure.test.mjs:1122:10)
+      at runNextTicks (node:internal/process/task_queues:65:5)
+      at listOnTimeout (node:internal/timers:567:9)
+      at process.processTimers (node:internal/timers:541:7)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

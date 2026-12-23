@@ -1,0 +1,44 @@
+﻿=== BEFORE (SHA256) ===
+  client-src/model/serial-log-settings-store.js = 5F80A712FEAD4D978DD74D152E4ABE714CFD9EC2366D56045C446841F73B0662
+  client-src/model/serial-log-model.js = 1331D5EE1D8AFFA095382CE7F87D46E0CD7ED3CFD27ED64573A9A7D1F53E3194
+  client-src/model/history-browser-model.js = B657E09137E4E4B31A592471BF64B2C57BFAE78471EA08D55CD40763DEE6DAE7
+  client-src/ui/sheets.js = 4F2836741DE472F4A08C7BCD501EEF2F327C0FD7260BF9A0A6F83275841B58EE
+  host/log-archive.js = 1CE697D1ADF6A9E078BFE5417DD7897C313D6A21B459CE147EB87873C7611F29
+  host/rpc.js = D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2
+  client.js = 32DC1336237DAD04B13A37267B86009910B38C24A92538A1BB336AAE3F684846
+[R2-A1] 必改A：缺失/非法/读异常时改回下发前端默认 3 → RED(2)
+      打红: item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留 (250.2103ms)
+      打红: item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法 (358.8757ms)
+      打红: failing tests:
+[R2-A2] 必改A：设置框不再标「未设置/跟随 Host」 → RED(2)
+      打红: item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3 (172.3502ms)
+      打红: item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」 (186.78ms)
+      打红: failing tests:
+[R2-B1] 必改B：前端改回按汇总顺序猜原因 → RED(3)
+      打红: item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动） (363.4654ms)
+      打红: item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） (358.2948ms)
+      打红: item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜 (358.2081ms)
+      打红: failing tests:
+[R2-B2] 必改B：Host 把崩溃残留原因压成保留期（三类→一类） → RED(1)
+      打红: prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽 (69.4415ms)
+      打红: failing tests:
+[R2-B3] 必改B：Host 的 removed 字段在 RPC 层被删掉 → RED(1)
+      打红: item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） (390.5831ms)
+      打红: failing tests:
+
+=== RESULTS ===
+R2-A1	RED(2)	必改A：缺失/非法/读异常时改回下发前端默认 3
+R2-A2	RED(2)	必改A：设置框不再标「未设置/跟随 Host」
+R2-B1	RED(3)	必改B：前端改回按汇总顺序猜原因
+R2-B2	RED(1)	必改B：Host 把崩溃残留原因压成保留期（三类→一类）
+R2-B3	RED(1)	必改B：Host 的 removed 字段在 RPC 层被删掉
+
+=== AFTER RESTORE (SHA256) ===
+  client-src/model/serial-log-settings-store.js = 5F80A712FEAD4D978DD74D152E4ABE714CFD9EC2366D56045C446841F73B0662  same=true
+  client-src/model/serial-log-model.js = 1331D5EE1D8AFFA095382CE7F87D46E0CD7ED3CFD27ED64573A9A7D1F53E3194  same=true
+  client-src/model/history-browser-model.js = B657E09137E4E4B31A592471BF64B2C57BFAE78471EA08D55CD40763DEE6DAE7  same=true
+  client-src/ui/sheets.js = 4F2836741DE472F4A08C7BCD501EEF2F327C0FD7260BF9A0A6F83275841B58EE  same=true
+  host/log-archive.js = 1CE697D1ADF6A9E078BFE5417DD7897C313D6A21B459CE147EB87873C7611F29  same=true
+  host/rpc.js = D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2  same=true
+  client.js = 32DC1336237DAD04B13A37267B86009910B38C24A92538A1BB336AAE3F684846  same=true
+ALL_RESTORED = true

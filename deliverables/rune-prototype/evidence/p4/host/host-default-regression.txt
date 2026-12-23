@@ -1,0 +1,61 @@
+✔ hello: a live answer means never spawn a second host (31.4568ms)
+✔ takeover: dead pid is takeable after exactly one hello retry (213.1407ms)
+✔ takeover: all three conditions or host/already-running (358.5549ms)
+✔ hello: never returns the token (8.245ms)
+✔ spawn: exit 2 means another instance won the lock, attach instead (171.9819ms)
+✔ lock: the child subscription sees exit and the stderr tail (15.7878ms)
+✔ exit 1 is host/start-failed with the stderr tail (346.3841ms)
+✔ ready: 60s without ready is host/start-timeout (9093.3793ms)
+✔ lock: a real child that exits 1 becomes host/start-failed with its stderr tail (555.003ms)
+ℹ 真 exit 1：351ms → host/start-failed · 主机进程初始化失败（exit 1）：real host: cannot bind COM3
+✔ lock: a real child that exits 2 sends the launcher back to L1 to attach (573.4516ms)
+ℹ 真 exit 2：347ms → attach pid=6464
+✔ lock: spawn exit 2 goes back to L1 and attaches to the winner that is listening (202.3601ms)
+✔ lock: a fake child process takes the real subscription path and reports exit 1 (166.4259ms)
+✔ lock: a child that emits nothing exits 1 with the stderr tail on the real path (597.1363ms)
+ℹ 真 stderr 尾行：386ms → 主机进程初始化失败（exit 1）：line two: cannot bind COM3
+✔ shutdown: S2 requires verified human capability, otherwise host/human-only (5.5585ms)
+✔ shutdown: sessions close in reverse openedAt order and E2 totals are monotone (11.6519ms)
+✔ shutdown: 60s cap sends reason shutdown-timeout, keeps public states unchanged, audits abandoned (6.8683ms)
+✔ shutdown: a stalled session is given the whole S4 window before being abandoned (60013.0289ms)
+✔ shutdown: a failing session counts as failed and never blocks the rest (6.1824ms)
+✔ shutdown: drain closes in reverse openedAt order within the cap (5.4529ms)
+✔ main: migration runs before the lock and before any route (58.4533ms)
+✔ lock file: deleted on normal exit, kept on crash, always parseable JSON (740.2871ms)
+✔ shutdown: S4 sends host/stopped before closing sockets and exits 0 (64.7297ms)
+✔ ready: waiting means hello running plus /health same pid and protocol (98.8699ms)
+✔ launch: discovery file carries the root token and a live /health (145.6213ms)
+✔ launch: /health pid must match hello before the host is ready (9.8973ms)
+✔ launch: buildHostSpawn hides the window and pins the shell switch (2.9278ms)
+✔ ports.list returns the catalog ports in the action success envelope (5.9404ms)
+✔ ports.list converts catalog failures into port/list-failed (0.7041ms)
+✔ serial.open validates its payload and returns the opened session (1.8466ms)
+✔ serial.open forwards stableId and autoReconnect and keeps the stable id in session info (0.8508ms)
+✔ serial.open forwards serial framing, flow, and signal options (0.7066ms)
+✔ serial.open rejects invalid payloads with session/validation-failed (2.8081ms)
+✔ serial.open converts service failures into session/open-failed (1.2994ms)
+✔ serial.open passes through mapped port error codes (1.0565ms)
+✔ sessions.close closes the matching session and reports missing sessions (1.5358ms)
+✔ sessions.close keeps session/close-timeout and gives the panel actionable copy (0.9275ms)
+✔ sessions.list returns every open session and fails without a service (1.0324ms)
+✔ sessions.list reports the project key it filtered by (1.6567ms)
+✔ sessions.list surfaces a thrown service error as host/internal (0.4931ms)
+✔ serial.write decodes utf8, hex, base64, and byte arrays before delegating (2.2283ms)
+✔ serial.write rejects malformed payloads, invalid bytes, and oversized data (4.3919ms)
+✔ serial.write reports unknown sessions and service write failures (0.6728ms)
+✔ ports.list marks a port in use only while a serial session holds it (0.4206ms)
+✔ ssh.open validates and forwards the frozen SSH options and returns the session (2.1624ms)
+✔ ssh.open rejects malformed payloads before touching the transport (4.9478ms)
+✔ ssh.open passes through SSH error codes and reports unavailable or unknown failures (0.9441ms)
+✔ sessions.close: second concurrent call joins the in-flight one (4.2132ms)
+✔ sessions.retry: only valid from error (2.64ms)
+✔ sessions.rename: refused while the session is closing (S9) (1.4007ms)
+✔ sessions.activate: returns {activeSessionId, unreadCleared} and is idempotent (2.0126ms)
+ℹ tests 50
+ℹ suites 0
+ℹ pass 50
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 74143.6863

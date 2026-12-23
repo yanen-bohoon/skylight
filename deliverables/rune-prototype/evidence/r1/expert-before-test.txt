@@ -1,0 +1,21 @@
+
+running 2 tests
+test independent_review::loopback_only_url ...
+thread 'independent_review::loopback_only_url' (48600) panicked at C:\Users\Administrator\AppData\Local\Temp\rune-r1-audit\before\host_review.rs:950:4:
+assertion failed: split_url("http://192.0.2.1:1234").is_err()
+FAILED
+test independent_review::unicode_surrogate_pair ... FAILED
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'independent_review::unicode_surrogate_pair' (68696) panicked at C:\Users\Administrator\AppData\Local\Temp\rune-r1-audit\before\host_review.rs:947:4:
+assertion `left == right` failed
+  left: Some("")
+ right: Some("😀")
+
+failures:
+
+failures:
+    independent_review::loopback_only_url
+    independent_review::unicode_surrogate_pair
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.00s

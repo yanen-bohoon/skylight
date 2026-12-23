@@ -1,0 +1,254 @@
+{
+  "schema": "skylight-runtime-retest-recompute/1",
+  "generatedAt": "2026-12-18T00:27:41.589Z",
+  "evidence": "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-perf-clean\\deliverables\\evidence\\runtime-perf\\smoke",
+  "pair": 1,
+  "note": "本脚本从逐轮 raw JSON 独立重算；不读取 summary 作为输入。复核者可对任意一对运行同一命令。",
+  "rounds": [
+    {
+      "round": 1,
+      "label": "A",
+      "file": "rounds/round-01-A/round.json",
+      "fileSha256": "c61c372a2bd38bd7c1f912e9924a7e01f77ce9e3dda7b5a9f80bbdbc4dc19030",
+      "sustainedDomP95Ms": {
+        "recomputed": 143,
+        "reported": 143,
+        "n": 50,
+        "reportedN": 50,
+        "match": true
+      },
+      "sustainedDomP50Ms": {
+        "recomputed": 71,
+        "reported": 71,
+        "match": true
+      },
+      "treeMemoryMiB": {
+        "idleEnd": 337.9140625,
+        "sustained": 489.7734375,
+        "reportedProcessCount": 5
+      },
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 330,
+          "expected": 330,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 329
+        },
+        "allExact": true
+      }
+    },
+    {
+      "round": 2,
+      "label": "B",
+      "file": "rounds/round-02-B/round.json",
+      "fileSha256": "242aee025122313f255459d5e683849253ed1fd6d8d9653898148be2a0ec760a",
+      "sustainedDomP95Ms": {
+        "recomputed": 143,
+        "reported": 143,
+        "n": 50,
+        "reportedN": 50,
+        "match": true
+      },
+      "sustainedDomP50Ms": {
+        "recomputed": 57,
+        "reported": 57,
+        "match": true
+      },
+      "treeMemoryMiB": {
+        "idleEnd": 418.328125,
+        "sustained": 494.55859375,
+        "reportedProcessCount": 5
+      },
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 330,
+          "expected": 330,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 329
+        },
+        "allExact": true
+      }
+    }
+  ],
+  "allRounds": [
+    {
+      "round": 1,
+      "label": "A",
+      "file": "rounds/round-01-A/round.json",
+      "fileSha256": "c61c372a2bd38bd7c1f912e9924a7e01f77ce9e3dda7b5a9f80bbdbc4dc19030",
+      "sustainedDomP95Ms": {
+        "recomputed": 143,
+        "reported": 143,
+        "n": 50,
+        "reportedN": 50,
+        "match": true
+      },
+      "treeMemoryMiB": {
+        "idleEnd": 337.9140625,
+        "sustained": 489.7734375,
+        "reportedProcessCount": 5
+      },
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 330,
+          "expected": 330,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 329
+        },
+        "allExact": true
+      }
+    },
+    {
+      "round": 2,
+      "label": "B",
+      "file": "rounds/round-02-B/round.json",
+      "fileSha256": "242aee025122313f255459d5e683849253ed1fd6d8d9653898148be2a0ec760a",
+      "sustainedDomP95Ms": {
+        "recomputed": 143,
+        "reported": 143,
+        "n": 50,
+        "reportedN": 50,
+        "match": true
+      },
+      "treeMemoryMiB": {
+        "idleEnd": 418.328125,
+        "sustained": 494.55859375,
+        "reportedProcessCount": 5
+      },
+      "sequences": {
+        "ws": {
+          "label": "sustained.receivedIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "mcp": {
+          "label": "sustained.mcpIds",
+          "n": 50,
+          "expected": 50,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 49
+        },
+        "archive": {
+          "label": "archive.bLineIds",
+          "n": 330,
+          "expected": 330,
+          "exact": true,
+          "missingCount": 0,
+          "duplicateCount": 0,
+          "firstId": 0,
+          "lastId": 329
+        },
+        "allExact": true
+      }
+    }
+  ],
+  "summaryComparison": {
+    "A": {
+      "roundsRecomputed": 1,
+      "sustainedDomP95Ms": {
+        "recomputedMedian": 143,
+        "summaryMedian": 143,
+        "match": true
+      },
+      "sustainedTreeMiB": {
+        "recomputedMedian": 489.7734375,
+        "summaryMedian": 489.7734375,
+        "match": true
+      }
+    },
+    "B": {
+      "roundsRecomputed": 1,
+      "sustainedDomP95Ms": {
+        "recomputedMedian": 143,
+        "summaryMedian": 143,
+        "match": true
+      },
+      "sustainedTreeMiB": {
+        "recomputedMedian": 494.55859375,
+        "summaryMedian": 494.55859375,
+        "match": true
+      }
+    }
+  },
+  "ok": true
+}

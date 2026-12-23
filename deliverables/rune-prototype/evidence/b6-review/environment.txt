@@ -1,0 +1,14 @@
+B6 独立复核环境（2026-12-21T04:28:30Z UTC）
+初始状态：复核开始时分支 rune-recon、HEAD 344f79e、工作区干净（git status 无输出）。
+workspace: /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon
+uname: Linux DESKTOP-2R8PTOK 6.18.40.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Fri Jul 31 22:12:15 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+node(WSL): v24.15.0
+node(Windows): v24.15.0
+cargo(Windows): cargo 1.100.1 (3acc79c0c 2026-11-05)
+HEAD: 344f79ebdf19a36c96191e99d0e60cd262914cd3
+branch: rune-recon
+提交前状态（复核产物为未跟踪）：
+?? "deliverables/U-Rune\346\233\277\344\273\243\345\211\215\347\253\257-B6-\347\213\254\347\253\213\345\244\215\346\240\270.md"
+?? deliverables/rune-prototype/evidence/b6-review/
+last-commit:
+344f79ebdf19a36c96191e99d0e60cd262914cd3 B6：接入 Rune Debug 只读观测与历史/归档回看，归档两轮正式入口 E2E

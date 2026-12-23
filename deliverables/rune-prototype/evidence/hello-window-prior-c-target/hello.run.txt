@@ -1,0 +1,23 @@
+﻿START 2026-12-19T00:38:48+08:00
+EXE C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-vendor\target\debug\hello.exe
+PID 32440
+WINDOWS_SEEN 7
+WINDOW_RECT 156,156,592,595
+WINDOW_TEXT Hello
+CLOSE_MAIN_WINDOW True
+DURATION_MS 5657
+SCREEN 1920x1080
+GPU_LOG_LINES 4
+--- PROCESS WINDOWS ---
+17176642|False|0,0,16,16|
+53023392|False|0,0,16,16|
+27989892|True|156,156,592,595|Hello
+20909092|True|0,0,16,16|Rune Event Target
+11673816|True|130,130,1123,649|C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-vendor\target\debug\hello.exe
+8982620|False|0,0,0,0|MSCTFIME UI
+37093782|False|0,0,0,0|Default IME
+--- GPU / BACKEND LINES ---
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: first frame took 429 ms (setup 223 ms, init 0 ms, first view 26 ms, window and GPU 180 ms); the slowest is setup in `main` before `run`: start slow work from `on_ready`. (debug builds only; RUNE_PERF_WARN=0 silences)
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display
+rune: a surface draws with wgpu Dx12 on AMD Radeon R5 430

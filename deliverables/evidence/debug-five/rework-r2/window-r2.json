@@ -1,0 +1,308 @@
+{
+  "schema": "skylight-debug-five-window-r2/1",
+  "generatedAt": "2026-12-18T22:55:27.202Z",
+  "scope": "offline-isolated-host-fake-openocd + real electron window",
+  "environment": {
+    "platform": "win32",
+    "node": "v24.15.0",
+    "electron": null
+  },
+  "checks": [
+    {
+      "name": "MCP open ok",
+      "ok": true
+    },
+    {
+      "name": "MCP capture ok",
+      "ok": true
+    },
+    {
+      "name": "archive audit has same capture operationId",
+      "ok": true
+    },
+    {
+      "name": "feedback matches MCP capture operationId/observedAt/snapshotId/restore/core/source",
+      "ok": true
+    },
+    {
+      "name": "window has existing device summary slot",
+      "ok": true
+    },
+    {
+      "name": "window shows operation id outside 52ch truncation",
+      "ok": true,
+      "detail": {
+        "operationIdAttr": "op-r2-window-capture"
+      }
+    },
+    {
+      "name": "window shows real observedAt matching MCP",
+      "ok": true,
+      "detail": {
+        "domObservedAt": "1797634527462",
+        "mcpObservedAt": 1797634527462
+      }
+    },
+    {
+      "name": "window shows snapshotId and snapshot evidenceRef",
+      "ok": true,
+      "detail": {
+        "snapshotIdAttr": "snap-1",
+        "evidenceKind": "snapshot",
+        "evidenceText": "证据：snapshot · snapshotId=snap-1"
+      }
+    },
+    {
+      "name": "window shows core/restore/source consistent with MCP",
+      "ok": true
+    },
+    {
+      "name": "window feedback details starts collapsed",
+      "ok": true
+    },
+    {
+      "name": "screenshot captured",
+      "ok": true
+    },
+    {
+      "name": "real click expands full result details",
+      "ok": true
+    },
+    {
+      "name": "expanded full result contains operation/snapshot/observedAt/evidence fields",
+      "ok": true,
+      "detail": {
+        "fullText": "operationId=op-r2-window-capture\naction=debug.control.capture\nphase=succeeded\ncore=running\nrestore=resumed\nsnapshotId=snap-1\nsnapshotState=available\nexpired=false\nobservedAt=1797634527462\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-2\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-1\",\"sessionId\":\"dbg-1\",\"operationId\":\"op-r2-window-capture\",\"capturedAt\":1797634527462,\"observedAt\":1797634527462,\"expiresAt\":1797635127461,\"expired\":false}\ntext=[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real"
+      }
+    },
+    {
+      "name": "expanded screenshot captured",
+      "ok": true
+    },
+    {
+      "name": "real keyboard (Enter/Space on focused summary) expands details",
+      "ok": true,
+      "detail": {
+        "method": "Enter",
+        "focused": true,
+        "open": true
+      }
+    },
+    {
+      "name": "MCP close ok",
+      "ok": true
+    }
+  ],
+  "failures": [],
+  "mcp": {
+    "capture": {
+      "operationId": "op-r2-window-capture",
+      "snapshotId": "snap-1",
+      "observedAt": 1797634527462,
+      "after": "running",
+      "restore": {
+        "status": "resumed",
+        "haltedByUs": true,
+        "readBack": "running",
+        "ownership": "owned",
+        "stopIdentity": {
+          "seq": 2,
+          "reason": "debug-request",
+          "pc": "0x42015a2b",
+          "at": 1797634527445,
+          "line": "Info : [esp32s3.cpu0] Target halted due to debug-request, PC=0x42015a2b"
+        }
+      },
+      "capture": "complete",
+      "core": 0,
+      "stopId": "stop-2"
+    },
+    "feedback": {
+      "text": "[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real",
+      "hostTime": 1797634527462,
+      "observedAt": 1797634527462,
+      "source": "debug",
+      "sessionId": "dbg-1",
+      "operationId": "op-r2-window-capture",
+      "action": "debug.control.capture",
+      "phase": "succeeded",
+      "coreState": "running",
+      "restore": "resumed",
+      "snapshotId": "snap-1",
+      "snapshotState": "available",
+      "snapshotExpiresAt": 1797635127461,
+      "expired": false,
+      "expiredReason": null,
+      "stale": false,
+      "staleReason": null,
+      "captureStatus": "complete",
+      "before": "running",
+      "after": "running",
+      "stopId": "stop-2",
+      "error": null,
+      "warning": null,
+      "evidenceRef": {
+        "kind": "snapshot",
+        "snapshotId": "snap-1",
+        "sessionId": "dbg-1",
+        "operationId": "op-r2-window-capture",
+        "capturedAt": 1797634527462,
+        "observedAt": 1797634527462,
+        "expiresAt": 1797635127461,
+        "expired": false
+      },
+      "result": {
+        "operationId": "op-r2-window-capture",
+        "action": "debug.control.capture",
+        "phase": "succeeded",
+        "coreState": "running",
+        "restore": "resumed",
+        "snapshotId": "snap-1",
+        "snapshotState": "available",
+        "expired": false,
+        "expiredReason": null,
+        "snapshotExpiresAt": 1797635127461,
+        "observedAt": 1797634527462,
+        "hostTime": 1797634527462,
+        "stale": false,
+        "staleReason": null,
+        "sessionId": "dbg-1",
+        "generation": 1,
+        "runId": "run-1",
+        "source": "real",
+        "simulated": false,
+        "captureStatus": "complete",
+        "before": "running",
+        "after": "running",
+        "stopId": "stop-2",
+        "error": null,
+        "warning": null,
+        "evidenceRef": {
+          "kind": "snapshot",
+          "snapshotId": "snap-1",
+          "sessionId": "dbg-1",
+          "operationId": "op-r2-window-capture",
+          "capturedAt": 1797634527462,
+          "observedAt": 1797634527462,
+          "expiresAt": 1797635127461,
+          "expired": false
+        }
+      },
+      "simulated": false,
+      "step": 1,
+      "steps": 1
+    }
+  },
+  "archive": {
+    "auditRow": {
+      "at": 1797634527461,
+      "actor": "agent",
+      "clientKind": "mcp",
+      "clientPid": 45360,
+      "sessionId": "dbg-1",
+      "sessionType": "device",
+      "project": "debug-five-r2",
+      "action": "debug.control",
+      "outcome": "succeeded",
+      "code": null,
+      "details": {
+        "reason": "capture",
+        "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+        "runId": "run-1",
+        "snapshotId": "snap-1",
+        "stopId": "stop-2",
+        "core": 0,
+        "stage": "complete",
+        "requestId": "win-cap",
+        "grantId": "g-r2-offline",
+        "grantResult": "used",
+        "operationId": "op-r2-window-capture"
+      }
+    }
+  },
+  "window": {
+    "status": "ready",
+    "port": 52258,
+    "pid": 50016,
+    "reason": null,
+    "exit": null,
+    "logs": {
+      "stderrTail": "[shell] userData 迁移失败（Failed to get 'appData' path），继续启动\n\r\nDevTools listening on ws://127.0.0.1:52258/devtools/browser/f5798c0a-f871-4209-99cc-eb0ab8531268\r\n",
+      "stdoutTail": "\r\n"
+    }
+  },
+  "domBefore": {
+    "hasSlot": true,
+    "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 06:55:28\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 06:55:27 · validUntil=2026-12-19 06:55:57\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 06:55:27.462\n操作：op-r2-window-capture\n观测时间：2026-12-19 06:55:27\n快照：snap-1\n[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n证据：snapshot · snapshotId=snap-1\n展开完整结果\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "bodyText": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 06:55:28\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 06:55:27 · validUntil=2026-12-19 06:55:57\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 06:55:27.462\n操作：op-r2-window-capture\n观测时间：2026-12-19 06:55:27\n快照：snap-1\n[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n证据：snapshot · snapshotId=snap-1\n展开完整结果\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "operationIdAttr": "op-r2-window-capture",
+    "operationIdText": "操作：op-r2-window-capture",
+    "observedAtAttr": "1797634527462",
+    "observedAtText": "观测时间：2026-12-19 06:55:27",
+    "snapshotIdAttr": "snap-1",
+    "expiredVisible": false,
+    "evidenceKind": "snapshot",
+    "evidenceText": "证据：snapshot · snapshotId=snap-1",
+    "detailsExists": true,
+    "detailsOpen": false,
+    "detailsSummaryText": "展开完整结果",
+    "detailsFullText": "",
+    "summaryRect": {
+      "x": 315,
+      "y": 197,
+      "width": 952,
+      "height": 18
+    },
+    "detailsRect": {
+      "x": 315,
+      "y": 197,
+      "width": 952,
+      "height": 18
+    }
+  },
+  "domAfterClick": {
+    "hasSlot": true,
+    "text": "设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 06:55:28\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 06:55:27 · validUntil=2026-12-19 06:55:57\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 06:55:27.462\n操作：op-r2-window-capture\n观测时间：2026-12-19 06:55:27\n快照：snap-1\n[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n证据：snapshot · snapshotId=snap-1\n展开完整结果\noperationId=op-r2-window-capture\naction=debug.control.capture\nphase=succeeded\ncore=running\nrestore=resumed\nsnapshotId=snap-1\nsnapshotState=available\nexpired=false\nobservedAt=1797634527462\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-2\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-1\",\"sessionId\":\"dbg-1\",\"operationId\":\"op-r2-window-capture\",\"capturedAt\":1797634527462,\"observedAt\":1797634527462,\"expiresAt\":1797635127461,\"expired\":false}\ntext=[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "bodyText": "设置\nDSH\nPANE\n已连接\n新会话\n工作区\n设备管理\n设备状态 · ESP32-S3 CC:68:C7:8D:B4:0C\n已确认\n真实运行\nHost 设备投影 2026-12-19 06:55:28\n刷新设备投影\n在线证据：interface=online · source=openocd · observedAt=2026-12-19 06:55:27 · validUntil=2026-12-19 06:55:57\ninterface=online · probe=available · target=reachable · cpu=running · firmware=unknown(image-unverified) · occupancy=busy\n操作者 / 当前动作 / 阶段 / 进度 / 等待原因：未提供（批次 2）\n最近设备反馈\n[调试] 06:55:27.462\n操作：op-r2-window-capture\n观测时间：2026-12-19 06:55:27\n快照：snap-1\n[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n证据：snapshot · snapshotId=snap-1\n展开完整结果\noperationId=op-r2-window-capture\naction=debug.control.capture\nphase=succeeded\ncore=running\nrestore=resumed\nsnapshotId=snap-1\nsnapshotState=available\nexpired=false\nobservedAt=1797634527462\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-2\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-1\",\"sessionId\":\"dbg-1\",\"operationId\":\"op-r2-window-capture\",\"capturedAt\":1797634527462,\"observedAt\":1797634527462,\"expiresAt\":1797635127461,\"expired\":false}\ntext=[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real\n最近验证：\n未验证（Host 无验证记录）\n· 最近异常：\n本会话未观测到异常（不代表设备无故障）\n外部编译 / IDE / 仪器：未接入\n展开六轴原值与证据",
+    "operationIdAttr": "op-r2-window-capture",
+    "operationIdText": "操作：op-r2-window-capture",
+    "observedAtAttr": "1797634527462",
+    "observedAtText": "观测时间：2026-12-19 06:55:27",
+    "snapshotIdAttr": "snap-1",
+    "expiredVisible": false,
+    "evidenceKind": "snapshot",
+    "evidenceText": "证据：snapshot · snapshotId=snap-1",
+    "detailsExists": true,
+    "detailsOpen": true,
+    "detailsSummaryText": "展开完整结果",
+    "detailsFullText": "operationId=op-r2-window-capture\naction=debug.control.capture\nphase=succeeded\ncore=running\nrestore=resumed\nsnapshotId=snap-1\nsnapshotState=available\nexpired=false\nobservedAt=1797634527462\nstale=false\ncaptureStatus=complete\nbefore=running\nafter=running\nstopId=stop-2\nevidenceRef={\"kind\":\"snapshot\",\"snapshotId\":\"snap-1\",\"sessionId\":\"dbg-1\",\"operationId\":\"op-r2-window-capture\",\"capturedAt\":1797634527462,\"observedAt\":1797634527462,\"expiresAt\":1797635127461,\"expired\":false}\ntext=[dbg] op=op-r2-window-capture · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real",
+    "summaryRect": {
+      "x": 315,
+      "y": 197,
+      "width": 952,
+      "height": 18
+    },
+    "detailsRect": {
+      "x": 315,
+      "y": 197,
+      "width": 952,
+      "height": 328
+    }
+  },
+  "keyboardExpanded": {
+    "method": "Enter",
+    "focused": true,
+    "open": true
+  },
+  "hostStop": {
+    "shutdown": {
+      "ok": true,
+      "value": {
+        "accepted": true,
+        "total": 0
+      }
+    },
+    "exit": 0
+  },
+  "ok": true
+}

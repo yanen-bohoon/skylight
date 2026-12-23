@@ -1,0 +1,15 @@
+R4 host.status JSON projection dedupe (host_source.rs)
+grep -nE 'fn project_host_status|host.get\("state"\)|host.get\("version"\)|project_host_status\(' host_source.rs
+241:            let (running, version) = project_host_status(&value);
+291:                    let (running, version) = project_host_status(&value);
+804:fn project_host_status(value: &Json) -> (bool, String) {
+807:        .and_then(|host| host.get("state"))
+813:        .and_then(|host| host.get("version"))
+2159:    fn project_host_status_reads_running_and_version() {
+2161:        assert_eq!(project_host_status(&running), (true, "0.4.0".to_string()));
+2163:        assert_eq!(project_host_status(&stopped), (false, String::new()));
+2165:        assert_eq!(project_host_status(&missing), (false, String::new()));
+
+call sites:
+241:            let (running, version) = project_host_status(&value);
+291:                    let (running, version) = project_host_status(&value);

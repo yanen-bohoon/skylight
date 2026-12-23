@@ -1,0 +1,1398 @@
+{
+  "schema": "skylight-runtime-retest-round/1",
+  "meta": {
+    "label": "A",
+    "round": 1,
+    "pair": 1,
+    "position": 1,
+    "attempt": 1,
+    "startedAt": "2026-12-18T00:26:14.002Z",
+    "agentTransport": "http",
+    "hostEngine": "electron",
+    "project": "baseline-main",
+    "profile": "smoke",
+    "configPath": "<user>\\AppData\\Local\\Temp\\skylight-perf-clean\\scripts\\runtime-perf\\runtime-perf.config.json",
+    "scenarioCounts": [
+      50,
+      50,
+      100,
+      100,
+      20,
+      10
+    ],
+    "totalLines": 330,
+    "extraRecords": 13,
+    "snapshot": "<user>\\AppData\\Local\\Temp\\skylight-runtime-perf-snapshot-Vlds9X\\A",
+    "snapshotLabel": "A",
+    "commit": "ce1a8b47ddeb6390a5899f0d9d76cbbeee4afc40",
+    "tree": "474a9f9288ea4fa826b38e65dd57a0b9bba0ce6f",
+    "archiveSha256": "fe6e65e1382385ed26bd896768c1e8b3e24f46ee4ed6d4bb0131d918f6dfe968",
+    "expected": {
+      "label": "A",
+      "commit": "ce1a8b47ddeb6390a5899f0d9d76cbbeee4afc40",
+      "tree": "474a9f9288ea4fa826b38e65dd57a0b9bba0ce6f",
+      "archiveSha256": "fe6e65e1382385ed26bd896768c1e8b3e24f46ee4ed6d4bb0131d918f6dfe968",
+      "attributionHashes": {
+        "app/main.mjs": "46c75d600cb7392c62a90a9a0a75de81dcc9eb0d81fec7a2ce2a2de9a4c88b6b",
+        "app/services.mjs": "eb602830f49b40d1fff00de9ac7b1b4c6b5445d819852beedaaf0411773f9aa7",
+        "host/serial-session.js": "63ecc04db98c3faf17f3de29546bc81e5b5ec27b44043889cabeb9f9bccb2a02",
+        "host/serial-service.js": "d69a872f939d2ca1be98759fbab8997c562a646f6b95fe938b6ea135b817324e",
+        "host/host-server.js": "c3d16fe809cc69a410032ebcc3ad0303cdec1a0f4c91c54e9f6eca07ce57e812",
+        "host/protocol.js": "86eca299f2f6788f9c68f1c578cea06eccf12e1de26b31a0bb3bc76309f3cfba",
+        "host/actions.js": "654f889981bd7adcc791977f2c6248645c87754c075cd171f6447929d3d11f96",
+        "shell/main.mjs": "7d6f4df689f39030831fb6658558868fd8d487f65d556ef91b525f9017132f5f",
+        "shell/bridge.mjs": "f8c6b1bbf7aadc3d37b1c8eb9b60d23fdb71be6519db7eb417fad7ac0de4cd09",
+        "mcp/proxy.mjs": "63b6d623a1f06ba14722fed31b7a0dba40225a01f9cab920f797f6f6e5cd829f",
+        "client.js": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+        "client-src/ui/panel.js": "f85c965d5fa5f8ce585718fbd2102cb8f7afc899652d802691ee4a8b7155dcb2",
+        "client-src/lib/i18n.js": "eef06faa892c668b26ca42c1ddcd3f05e6ef986d4f9dae81c47e095be02185f6",
+        "package.json": "7c3e4e16dbc31d6c5f5d301f296b8e74023a8563a8deac9347be097e685262a6"
+      }
+    },
+    "otherLabel": "B",
+    "otherCommit": "f1630e0252bc4f6054f33adf46f40b464a3259e3",
+    "differingAttributionFiles": [
+      "app/main.mjs",
+      "app/services.mjs",
+      "host/serial-session.js",
+      "host/serial-service.js",
+      "host/host-server.js",
+      "host/protocol.js",
+      "host/actions.js",
+      "shell/main.mjs",
+      "shell/bridge.mjs",
+      "mcp/proxy.mjs",
+      "client.js",
+      "client-src/ui/panel.js",
+      "client-src/lib/i18n.js",
+      "package.json"
+    ],
+    "finishedAt": "2026-12-18T00:26:53.558Z",
+    "wallMs": 39491,
+    "valid": true
+  },
+  "environment": {
+    "capturedAt": "2026-12-18T00:26:14.003Z",
+    "controller": {
+      "node": "v24.15.0",
+      "execPath": "C:\\Program Files\\nodejs\\node.exe",
+      "platform": "win32",
+      "arch": "x64",
+      "cwd": "<user>\\AppData\\Local\\Temp\\skylight-perf-clean"
+    },
+    "os": {
+      "release": "10.0.19044",
+      "version": null,
+      "cpu": "AMD Ryzen Threadripper 1950X 16-Core Processor ",
+      "logicalCpus": 32,
+      "memoryBytes": 34227937280
+    },
+    "electronPackage": "44.12.2",
+    "scripts": [
+      {
+        "name": "prepare.mjs",
+        "sha256": "926b4d9266f3e77a8425f6c03d857cbc0081749722aa31e6ec0c8bc88a3b2fde"
+      },
+      {
+        "name": "fixture.mjs",
+        "sha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9"
+      },
+      {
+        "name": "shell-launch.mjs",
+        "sha256": "707f146ef94ad6284dec1e556044c8e4dec6e1931000a60c159c51bfe4c5942a"
+      },
+      {
+        "name": "run-round.mjs",
+        "sha256": "07746ffbf0f5058aa724b8b8f4a0ed38ffe826d043d0e44d595d6c56ab5e40a9"
+      }
+    ],
+    "gitHead": "59551924a7dc59c2705c725a2c7d2d9775db69ec",
+    "hostProcessGuard": {
+      "Name": "node",
+      "Count": 12
+    }
+  },
+  "config": {
+    "path": "<user>\\AppData\\Local\\Temp\\skylight-perf-clean\\scripts\\runtime-perf\\runtime-perf.config.json",
+    "profile": "smoke",
+    "scenarioCounts": [
+      50,
+      50,
+      100,
+      100,
+      20,
+      10
+    ],
+    "totalLines": 330,
+    "extraRecords": 13,
+    "fingerprint": {
+      "algorithm": "sha256(JSON({parts,env}))",
+      "sha256": "aba6b8c6119923091cd38645786b0507fca100ce93c8ab8bf15b1ed990272e29",
+      "parts": [
+        {
+          "name": "runtime-perf.config.json",
+          "sha256": "78930a8e38f3b54c52088f331e403bf88f24dbfd843864ba47197602c5a96a0b",
+          "bytes": 3875
+        },
+        {
+          "name": "common.mjs",
+          "sha256": "3f0c006fbbcdbb434e0ce8cdab2a0979c3c3e0c923fc30fec71b0b5e8306dcb1",
+          "bytes": 6049
+        },
+        {
+          "name": "prepare.mjs",
+          "sha256": "926b4d9266f3e77a8425f6c03d857cbc0081749722aa31e6ec0c8bc88a3b2fde",
+          "bytes": 7975
+        },
+        {
+          "name": "fixture.mjs",
+          "sha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9",
+          "bytes": 9852
+        },
+        {
+          "name": "shell-launch.mjs",
+          "sha256": "707f146ef94ad6284dec1e556044c8e4dec6e1931000a60c159c51bfe4c5942a",
+          "bytes": 3147
+        },
+        {
+          "name": "run.mjs",
+          "sha256": "fef713c7cf769d7cef6634a5ea2cc96f7b275cdac459c33d17eaa01d637d1873",
+          "bytes": 14508
+        },
+        {
+          "name": "run-round.mjs",
+          "sha256": "07746ffbf0f5058aa724b8b8f4a0ed38ffe826d043d0e44d595d6c56ab5e40a9",
+          "bytes": 61308
+        },
+        {
+          "name": "validate.mjs",
+          "sha256": "40052b0646ea23d06d2eef15bcabcd83a7feac66c175fab089a53b54ca1213a2",
+          "bytes": 31599
+        },
+        {
+          "name": "summarize.mjs",
+          "sha256": "dbba2f6b8722e659af31d263e41f4b7d7ba40bb2d3bd851d6f800c60c3959b26",
+          "bytes": 18739
+        },
+        {
+          "name": "negatives.mjs",
+          "sha256": "9ef6bdb8b7fc386898ed4cb733ceff20183b8ee7aaee6b630531f854fd784ed6",
+          "bytes": 7389
+        },
+        {
+          "name": "recompute.mjs",
+          "sha256": "c1e23b5c1ab818f6042168b67ce8b00674b8fe77686130e1227b21f44ca87593",
+          "bytes": 7043
+        },
+        {
+          "name": "report.mjs",
+          "sha256": "f852d6c51c6bcad864e749e463b4122edd34f0e439b00142341715b049957c4d",
+          "bytes": 8241
+        },
+        {
+          "name": "manifest.mjs",
+          "sha256": "c0afd5e316852def1c220c822da116ab369b148aa3b86b42469122d2c176f2fb",
+          "bytes": 1778
+        }
+      ],
+      "env": {
+        "electron": "44.12.2",
+        "node": "v24.15.0"
+      }
+    }
+  },
+  "versionAttribution": {
+    "host": {
+      "markerLabel": "A",
+      "commit": "ce1a8b47ddeb6390a5899f0d9d76cbbeee4afc40",
+      "tree": "474a9f9288ea4fa826b38e65dd57a0b9bba0ce6f",
+      "archiveSha256": "fe6e65e1382385ed26bd896768c1e8b3e24f46ee4ed6d4bb0131d918f6dfe968",
+      "loadedHashes": [
+        {
+          "path": "app/main.mjs",
+          "sha256": "46c75d600cb7392c62a90a9a0a75de81dcc9eb0d81fec7a2ce2a2de9a4c88b6b"
+        },
+        {
+          "path": "app/services.mjs",
+          "sha256": "eb602830f49b40d1fff00de9ac7b1b4c6b5445d819852beedaaf0411773f9aa7"
+        },
+        {
+          "path": "host/serial-session.js",
+          "sha256": "63ecc04db98c3faf17f3de29546bc81e5b5ec27b44043889cabeb9f9bccb2a02"
+        },
+        {
+          "path": "host/serial-service.js",
+          "sha256": "d69a872f939d2ca1be98759fbab8997c562a646f6b95fe938b6ea135b817324e"
+        },
+        {
+          "path": "host/host-server.js",
+          "sha256": "c3d16fe809cc69a410032ebcc3ad0303cdec1a0f4c91c54e9f6eca07ce57e812"
+        },
+        {
+          "path": "host/protocol.js",
+          "sha256": "86eca299f2f6788f9c68f1c578cea06eccf12e1de26b31a0bb3bc76309f3cfba"
+        },
+        {
+          "path": "host/actions.js",
+          "sha256": "654f889981bd7adcc791977f2c6248645c87754c075cd171f6447929d3d11f96"
+        },
+        {
+          "path": "shell/main.mjs",
+          "sha256": "7d6f4df689f39030831fb6658558868fd8d487f65d556ef91b525f9017132f5f"
+        },
+        {
+          "path": "shell/bridge.mjs",
+          "sha256": "f8c6b1bbf7aadc3d37b1c8eb9b60d23fdb71be6519db7eb417fad7ac0de4cd09"
+        },
+        {
+          "path": "mcp/proxy.mjs",
+          "sha256": "63b6d623a1f06ba14722fed31b7a0dba40225a01f9cab920f797f6f6e5cd829f"
+        },
+        {
+          "path": "client.js",
+          "sha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12"
+        },
+        {
+          "path": "client-src/ui/panel.js",
+          "sha256": "f85c965d5fa5f8ce585718fbd2102cb8f7afc899652d802691ee4a8b7155dcb2"
+        },
+        {
+          "path": "client-src/lib/i18n.js",
+          "sha256": "eef06faa892c668b26ca42c1ddcd3f05e6ef986d4f9dae81c47e095be02185f6"
+        },
+        {
+          "path": "package.json",
+          "sha256": "7c3e4e16dbc31d6c5f5d301f296b8e74023a8563a8deac9347be097e685262a6"
+        }
+      ],
+      "resolvedUrls": {
+        "app/main.mjs": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/app/main.mjs",
+        "app/services.mjs": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/app/services.mjs",
+        "host/serial-session.js": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/host/serial-session.js",
+        "host/project-scope.js": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/host/project-scope.js",
+        "app/announce.mjs": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/app/announce.mjs"
+      }
+    },
+    "shell": {
+      "entryUrl": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/main.mjs",
+      "entryPath": "<user>\\AppData\\Local\\Temp\\skylight-runtime-perf-snapshot-Vlds9X\\A\\shell\\main.mjs",
+      "entrySha256": "7d6f4df689f39030831fb6658558868fd8d487f65d556ef91b525f9017132f5f",
+      "clientSha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+      "windowSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9"
+    },
+    "frontendResource": {
+      "ok": true,
+      "url": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/client.js",
+      "bytes": 1314232,
+      "sha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+      "expectedSha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+      "match": true,
+      "otherSha256": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309"
+    },
+    "windowResource": {
+      "ok": false,
+      "reason": "resource-not-found",
+      "urlSuffix": "/window.html",
+      "match": false
+    },
+    "differingFiles": [
+      {
+        "path": "app/main.mjs",
+        "this": "46c75d600cb7392c62a90a9a0a75de81dcc9eb0d81fec7a2ce2a2de9a4c88b6b",
+        "other": "67cd9482bad234b92da10553014cb86325c6c05fe84d985910add48031510508",
+        "distinguishable": true
+      },
+      {
+        "path": "app/services.mjs",
+        "this": "eb602830f49b40d1fff00de9ac7b1b4c6b5445d819852beedaaf0411773f9aa7",
+        "other": "55a175ddd834cb18785590b19306c91c19c2d7c480b8beb4beabe61958650803",
+        "distinguishable": true
+      },
+      {
+        "path": "host/serial-session.js",
+        "this": "63ecc04db98c3faf17f3de29546bc81e5b5ec27b44043889cabeb9f9bccb2a02",
+        "other": "cec1067c83b9f234ab7826eefd73e3baf9a498b5ab4bca4ae881fb5b7bed23e7",
+        "distinguishable": true
+      },
+      {
+        "path": "host/serial-service.js",
+        "this": "d69a872f939d2ca1be98759fbab8997c562a646f6b95fe938b6ea135b817324e",
+        "other": "86ad5db10f53aae1d379c6a1da277d384d42fcee59840174723f06ca8c22a0aa",
+        "distinguishable": true
+      },
+      {
+        "path": "host/host-server.js",
+        "this": "c3d16fe809cc69a410032ebcc3ad0303cdec1a0f4c91c54e9f6eca07ce57e812",
+        "other": "138baa3cdcdc3dd2864f651c0338f50287daf7a5cf0d82daffba0056d24fc5ae",
+        "distinguishable": true
+      },
+      {
+        "path": "host/protocol.js",
+        "this": "86eca299f2f6788f9c68f1c578cea06eccf12e1de26b31a0bb3bc76309f3cfba",
+        "other": "22b1cdf012edc196f44036dda0345d3913aa2b7487e01b0d4569b415823ac15a",
+        "distinguishable": true
+      },
+      {
+        "path": "host/actions.js",
+        "this": "654f889981bd7adcc791977f2c6248645c87754c075cd171f6447929d3d11f96",
+        "other": "26b516734ff5cc0c660a79713e9ed09cb528a55f8bf224a287b28995c8cc30f9",
+        "distinguishable": true
+      },
+      {
+        "path": "shell/main.mjs",
+        "this": "7d6f4df689f39030831fb6658558868fd8d487f65d556ef91b525f9017132f5f",
+        "other": "03603fa85a8116c1a070ed159230303596ff242fdbda06c7c1754abfba0fd76b",
+        "distinguishable": true
+      },
+      {
+        "path": "shell/bridge.mjs",
+        "this": "f8c6b1bbf7aadc3d37b1c8eb9b60d23fdb71be6519db7eb417fad7ac0de4cd09",
+        "other": "2ad92938289d22743babdf8c1c974a160d6cbbb3ead345be75079a7bde864823",
+        "distinguishable": true
+      },
+      {
+        "path": "mcp/proxy.mjs",
+        "this": "63b6d623a1f06ba14722fed31b7a0dba40225a01f9cab920f797f6f6e5cd829f",
+        "other": "3673a8493ad19b9fd05ef7a7e0118affc8fd82f7f6093b1459ae651b817b02cc",
+        "distinguishable": true
+      },
+      {
+        "path": "client.js",
+        "this": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+        "other": "5dbeba5d73755141c4c94b223a8325f4254e2b6200e3c6055df0b93092a8b309",
+        "distinguishable": true
+      },
+      {
+        "path": "client-src/ui/panel.js",
+        "this": "f85c965d5fa5f8ce585718fbd2102cb8f7afc899652d802691ee4a8b7155dcb2",
+        "other": "72c543684ce0fe70416ff5108014cfead72fbbb575bb2dcfa2f7f7c0646ba5e1",
+        "distinguishable": true
+      },
+      {
+        "path": "client-src/lib/i18n.js",
+        "this": "eef06faa892c668b26ca42c1ddcd3f05e6ef986d4f9dae81c47e095be02185f6",
+        "other": "9a1483fd64c54847905975be0a89a07f9def9f1c5b733f683b8b37f8498b87cf",
+        "distinguishable": true
+      },
+      {
+        "path": "package.json",
+        "this": "7c3e4e16dbc31d6c5f5d301f296b8e74023a8563a8deac9347be097e685262a6",
+        "other": "1a0d7a90a78e4e2a603f5f55ab4ad14bfa5183f83794fb87a2da1d8dc4c0e489",
+        "distinguishable": true
+      }
+    ],
+    "frontendResourceWarm": {
+      "ok": true,
+      "url": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/client.js",
+      "bytes": 1314232,
+      "sha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+      "expectedSha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+      "match": true
+    }
+  },
+  "homeGuard": {
+    "homeRedacted": "<round-temp>",
+    "created": true,
+    "emptyBeforeStart": true,
+    "entriesBeforeStart": 0,
+    "hostDirectory": true,
+    "removed": true
+  },
+  "samples": [],
+  "scenarios": [],
+  "assertions": {
+    "hostListenerOwnedByHost": true,
+    "shellDebugPortOwner": 56516,
+    "shellDebugPortOwnedByShell": true,
+    "shellUnderTemp": true,
+    "versionDistinguishable": true,
+    "clockSkewUnder100ms": true,
+    "archiveIdsExact": true,
+    "archiveContentExact": true,
+    "archiveBytesExact": true,
+    "sourceUnchanged": true
+  },
+  "integrityFailures": [],
+  "errors": [],
+  "warnings": [],
+  "hostLogTail": "",
+  "noiseBefore": {
+    "processCounts": [
+      {
+        "Name": "node",
+        "Count": 12
+      },
+      {
+        "Name": "Orca",
+        "Count": 7
+      }
+    ],
+    "totalCpuPercent": 14,
+    "capturedAt": "2026-12-18T00:26:14.8003837Z"
+  },
+  "sourceIntegrityBefore": {
+    "checked": 147,
+    "attributedChecked": 14,
+    "changed": [],
+    "attributedChanged": [],
+    "ms": 156.2754
+  },
+  "hostReadyMs": 1246.0313,
+  "host": {
+    "pid": 36176,
+    "url": "http://127.0.0.1:63864",
+    "port": 63864,
+    "protocol": 2,
+    "versions": {
+      "node": "24.23.0",
+      "acorn": "8.19.0",
+      "ada": "4.0.0",
+      "amaro": "1.1.11",
+      "ares": "1.34.9",
+      "brotli": "1.2.0",
+      "cldr": "48.0",
+      "icu": "78.2",
+      "llhttp": "9.4.4",
+      "merve": "1.2.2",
+      "modules": "149",
+      "napi": "10",
+      "nbytes": "0.1.4",
+      "ncrypto": "0.0.1",
+      "nghttp2": "1.71.0",
+      "nghttp3": "",
+      "ngtcp2": "",
+      "openssl": "0.0.0",
+      "simdjson": "5.1.1",
+      "simdutf": "7.7.0",
+      "sqlite": "3.54.1",
+      "tz": "2026e",
+      "undici": "7.30.2",
+      "unicode": "17.0",
+      "uv": "1.52.1",
+      "uvwasi": "0.0.23",
+      "v8": "15.2.124.45-electron.0",
+      "zlib": "1.3.2.1-motley",
+      "zstd": "1.6.0",
+      "electron": "44.12.2",
+      "chrome": "152.0.7977.169"
+    },
+    "execPath": "<user>\\orca\\workspaces\\dsh-io-workbench\\wolffish\\node_modules\\electron\\dist\\electron.exe",
+    "argv": [
+      "<user>\\orca\\workspaces\\dsh-io-workbench\\wolffish\\node_modules\\electron\\dist\\electron.exe",
+      "<user>\\AppData\\Local\\Temp\\skylight-perf-clean\\scripts\\runtime-perf\\fixture.mjs"
+    ],
+    "cwd": "<user>\\AppData\\Local\\Temp\\skylight-runtime-perf-snapshot-Vlds9X\\A",
+    "version": {
+      "markerLabel": "A",
+      "commit": "ce1a8b47ddeb6390a5899f0d9d76cbbeee4afc40",
+      "tree": "474a9f9288ea4fa826b38e65dd57a0b9bba0ce6f",
+      "archiveSha256": "fe6e65e1382385ed26bd896768c1e8b3e24f46ee4ed6d4bb0131d918f6dfe968",
+      "packageVersion": "7c3e4e16dbc31d6c5f5d301f296b8e74023a8563a8deac9347be097e685262a6"
+    },
+    "loadedHashes": [
+      {
+        "path": "app/main.mjs",
+        "sha256": "46c75d600cb7392c62a90a9a0a75de81dcc9eb0d81fec7a2ce2a2de9a4c88b6b"
+      },
+      {
+        "path": "app/services.mjs",
+        "sha256": "eb602830f49b40d1fff00de9ac7b1b4c6b5445d819852beedaaf0411773f9aa7"
+      },
+      {
+        "path": "host/serial-session.js",
+        "sha256": "63ecc04db98c3faf17f3de29546bc81e5b5ec27b44043889cabeb9f9bccb2a02"
+      },
+      {
+        "path": "host/serial-service.js",
+        "sha256": "d69a872f939d2ca1be98759fbab8997c562a646f6b95fe938b6ea135b817324e"
+      },
+      {
+        "path": "host/host-server.js",
+        "sha256": "c3d16fe809cc69a410032ebcc3ad0303cdec1a0f4c91c54e9f6eca07ce57e812"
+      },
+      {
+        "path": "host/protocol.js",
+        "sha256": "86eca299f2f6788f9c68f1c578cea06eccf12e1de26b31a0bb3bc76309f3cfba"
+      },
+      {
+        "path": "host/actions.js",
+        "sha256": "654f889981bd7adcc791977f2c6248645c87754c075cd171f6447929d3d11f96"
+      },
+      {
+        "path": "shell/main.mjs",
+        "sha256": "7d6f4df689f39030831fb6658558868fd8d487f65d556ef91b525f9017132f5f"
+      },
+      {
+        "path": "shell/bridge.mjs",
+        "sha256": "f8c6b1bbf7aadc3d37b1c8eb9b60d23fdb71be6519db7eb417fad7ac0de4cd09"
+      },
+      {
+        "path": "mcp/proxy.mjs",
+        "sha256": "63b6d623a1f06ba14722fed31b7a0dba40225a01f9cab920f797f6f6e5cd829f"
+      },
+      {
+        "path": "client.js",
+        "sha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12"
+      },
+      {
+        "path": "client-src/ui/panel.js",
+        "sha256": "f85c965d5fa5f8ce585718fbd2102cb8f7afc899652d802691ee4a8b7155dcb2"
+      },
+      {
+        "path": "client-src/lib/i18n.js",
+        "sha256": "eef06faa892c668b26ca42c1ddcd3f05e6ef986d4f9dae81c47e095be02185f6"
+      },
+      {
+        "path": "package.json",
+        "sha256": "7c3e4e16dbc31d6c5f5d301f296b8e74023a8563a8deac9347be097e685262a6"
+      }
+    ],
+    "resolvedUrls": {
+      "app/main.mjs": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/app/main.mjs",
+      "app/services.mjs": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/app/services.mjs",
+      "host/serial-session.js": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/host/serial-session.js",
+      "host/project-scope.js": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/host/project-scope.js",
+      "app/announce.mjs": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/app/announce.mjs"
+    },
+    "hostReadyMs": 1246.0313
+  },
+  "listenerOwnershipHost": [
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 63864,
+      "OwningProcess": 36176
+    }
+  ],
+  "frontendColdMs": 927.2857000000004,
+  "frontendReadyColdMs": 1164.4718000000003,
+  "shell": {
+    "pid": 56516,
+    "execPath": "<user>\\orca\\workspaces\\dsh-io-workbench\\wolffish\\node_modules\\electron\\dist\\electron.exe",
+    "debugPort": 63865,
+    "cwd": "<user>\\AppData\\Local\\Temp\\skylight-runtime-perf-snapshot-Vlds9X\\A",
+    "argv": [
+      "<user>\\AppData\\Local\\Temp\\skylight-perf-clean\\scripts\\runtime-perf\\shell-launch.mjs",
+      "--user-data-dir=<round-temp>/ud",
+      "--remote-debugging-port=63865"
+    ],
+    "frontendMountedMs": 927.2857000000004,
+    "frontendReadyMs": 1164.4718000000003,
+    "frontendReady": true,
+    "facts": {
+      "title": "Skylight",
+      "href": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/window.html",
+      "readyState": "complete",
+      "visible": "visible",
+      "hasFocus": true,
+      "outerWidth": 1296,
+      "outerHeight": 828,
+      "innerWidth": 1280,
+      "innerHeight": 820,
+      "devicePixelRatio": 1,
+      "screenX": 312,
+      "screenY": 110,
+      "scripts": [
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/theme.js",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/vendor/react.production.min.js",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/vendor/react-dom.production.min.js",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/host.mjs",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/client.js"
+      ],
+      "treeRows": 0,
+      "mount": true
+    },
+    "observation": {
+      "pid": 56516,
+      "versions": {
+        "node": "24.23.0",
+        "acorn": "8.19.0",
+        "ada": "4.0.0",
+        "amaro": "1.1.11",
+        "ares": "1.34.9",
+        "brotli": "1.2.0",
+        "cldr": "48.0",
+        "icu": "78.2",
+        "llhttp": "9.4.4",
+        "merve": "1.2.2",
+        "modules": "149",
+        "napi": "10",
+        "nbytes": "0.1.4",
+        "ncrypto": "0.0.1",
+        "nghttp2": "1.71.0",
+        "nghttp3": "",
+        "ngtcp2": "",
+        "openssl": "0.0.0",
+        "simdjson": "5.1.1",
+        "simdutf": "7.7.0",
+        "sqlite": "3.54.1",
+        "tz": "2026e",
+        "undici": "7.30.2",
+        "unicode": "17.0",
+        "uv": "1.52.1",
+        "uvwasi": "0.0.23",
+        "v8": "15.2.124.45-electron.0",
+        "zlib": "1.3.2.1-motley",
+        "zstd": "1.6.0",
+        "electron": "44.12.2",
+        "chrome": "152.0.7977.169"
+      },
+      "appData": "<round-temp>/roaming",
+      "userData": "<round-temp>/ud",
+      "appPath": "<user>\\AppData\\Local\\Temp\\skylight-perf-clean\\scripts\\runtime-perf",
+      "execPath": "<user>\\orca\\workspaces\\dsh-io-workbench\\wolffish\\node_modules\\electron\\dist\\electron.exe",
+      "argv": [
+        "<user>\\orca\\workspaces\\dsh-io-workbench\\wolffish\\node_modules\\electron\\dist\\electron.exe",
+        "<user>\\AppData\\Local\\Temp\\skylight-perf-clean\\scripts\\runtime-perf\\shell-launch.mjs",
+        "--user-data-dir=<user>\\AppData\\Local\\Temp\\skylight-retest-round-tBLQHq\\ud",
+        "--remote-debugging-port=63865"
+      ],
+      "cwd": "<user>\\AppData\\Local\\Temp\\skylight-runtime-perf-snapshot-Vlds9X\\A",
+      "marker": {
+        "label": "A",
+        "commit": "ce1a8b47ddeb6390a5899f0d9d76cbbeee4afc40",
+        "tree": "474a9f9288ea4fa826b38e65dd57a0b9bba0ce6f",
+        "archiveSha256": "fe6e65e1382385ed26bd896768c1e8b3e24f46ee4ed6d4bb0131d918f6dfe968"
+      },
+      "loaded": {
+        "entryUrl": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/main.mjs",
+        "entryPath": "<user>\\AppData\\Local\\Temp\\skylight-runtime-perf-snapshot-Vlds9X\\A\\shell\\main.mjs",
+        "entrySha256": "7d6f4df689f39030831fb6658558868fd8d487f65d556ef91b525f9017132f5f",
+        "clientSha256": "27d30a2f06f4dbd164df29cfa844f5f341484adcf5408f9f75a2d295559b4b12",
+        "windowSha256": "8b476df64fb6d096abba71784a4d2955244eb378bd6b67f16f7e22513fd974a9"
+      }
+    }
+  },
+  "listenerOwnershipShell": [
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 63865,
+      "OwningProcess": 56516
+    }
+  ],
+  "clockSkewMs": {
+    "pageMinusControllerMs": 0.5,
+    "before": 1797553581038,
+    "after": 1797553581039,
+    "pageNow": 1797553581039
+  },
+  "session": {
+    "id": "serial-log-1",
+    "path": "BENCH-SIMULATED",
+    "name": "Retest simulated serial"
+  },
+  "agent": {
+    "transport": "http",
+    "pid": 56708,
+    "registers": 1,
+    "note": "HTTP MCP client in the controller; reconnect scenario destroys the TCP agent and re-registers a project token."
+  },
+  "frontendTreeRowsBeforeClick": [
+    "baseline-main1",
+    "humanRetest simulated serialBENCH-SIMULATED · 921600"
+  ],
+  "frontendTreeRowsAfterClick": [
+    "baseline-main1",
+    "humanRetest simulated serialBENCH-SIMULATED · 921600"
+  ],
+  "reconnect": {
+    "at": 1797553600983,
+    "atIso": "2026-12-18T00:26:40.985Z",
+    "cursorBefore": 301,
+    "lastIdBefore": 300,
+    "cursorSemantics": "cursor 是 1-based 的下一行游标；行号 id = cursor - 1",
+    "tokenRotated": true,
+    "oldLocalPortCount": 22,
+    "oldLocalPortsSample": [
+      63898,
+      63899,
+      63900,
+      63901,
+      63902,
+      63903,
+      63904,
+      63905,
+      63906,
+      63907,
+      63908,
+      63909,
+      63910,
+      63912,
+      63915,
+      63916,
+      63930,
+      63931,
+      63934,
+      63942
+    ],
+    "oldClientDestroyed": true,
+    "newLocalPortCount": 7,
+    "newLocalPortsSample": [
+      63948,
+      63949,
+      63950,
+      63951,
+      63952,
+      63953,
+      63954
+    ],
+    "firstIdAfter": 300,
+    "firstReadAt": 1797553602160,
+    "note": "HTTP Agent.destroy() then /client/register with a new project token; session and saved cursor kept.",
+    "newPortsDiffer": true,
+    "cursorAfter": 321,
+    "sequenceContinued": true
+  },
+  "hostEvents": [
+    {
+      "event": "flash-state",
+      "phase": "before",
+      "at": 1797553603857,
+      "state": "connected"
+    },
+    {
+      "event": "flash-state",
+      "phase": "suspended",
+      "percent": 0,
+      "at": 1797553603860,
+      "state": "flashing"
+    },
+    {
+      "event": "flash-state",
+      "phase": "suspended",
+      "percent": 50,
+      "at": 1797553604007,
+      "state": "flashing"
+    },
+    {
+      "event": "flash-state",
+      "phase": "suspended",
+      "percent": 100,
+      "at": 1797553604159,
+      "state": "flashing"
+    },
+    {
+      "event": "flash-state",
+      "phase": "after",
+      "at": 1797553604192,
+      "state": "connected"
+    }
+  ],
+  "flash": {
+    "ok": true,
+    "simulated": true,
+    "outputs": [
+      "SIMULATED 0%\n",
+      "SIMULATED 10%\n",
+      "SIMULATED 20%\n",
+      "SIMULATED 30%\n",
+      "SIMULATED 40%\n",
+      "SIMULATED 50%\n",
+      "SIMULATED 60%\n",
+      "SIMULATED 70%\n",
+      "SIMULATED 80%\n",
+      "SIMULATED 90%\n",
+      "SIMULATED 100%\n"
+    ],
+    "startedAt": 1797553603857,
+    "endedAt": 1797553604192,
+    "simulatedPercents": [
+      0,
+      10,
+      20,
+      30,
+      40,
+      50,
+      60,
+      70,
+      80,
+      90,
+      100
+    ],
+    "durationMs": 336.04759999999806,
+    "stateEvents": [
+      {
+        "event": "flash-state",
+        "phase": "before",
+        "at": 1797553603857,
+        "state": "connected"
+      },
+      {
+        "event": "flash-state",
+        "phase": "suspended",
+        "percent": 0,
+        "at": 1797553603860,
+        "state": "flashing"
+      },
+      {
+        "event": "flash-state",
+        "phase": "suspended",
+        "percent": 50,
+        "at": 1797553604007,
+        "state": "flashing"
+      },
+      {
+        "event": "flash-state",
+        "phase": "suspended",
+        "percent": 100,
+        "at": 1797553604159,
+        "state": "flashing"
+      },
+      {
+        "event": "flash-state",
+        "phase": "after",
+        "at": 1797553604192,
+        "state": "connected"
+      }
+    ],
+    "frontendTextHasSimulated": true,
+    "frontendPercentTexts": []
+  },
+  "archive": {
+    "bytes": 39069,
+    "sha256": "1b932d4fb0d01a9059e79ff34a59f6e654f8daaeff6bb6ac922cb6986d16e3ae",
+    "badLines": 0,
+    "badRecords": 0,
+    "badRecordSample": [],
+    "eof": true,
+    "benchmarkLines": 330,
+    "bLineCount": 330,
+    "bLineIds": [
+      0,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18,
+      19,
+      20,
+      21,
+      22,
+      23,
+      24,
+      25,
+      26,
+      27,
+      28,
+      29,
+      30,
+      31,
+      32,
+      33,
+      34,
+      35,
+      36,
+      37,
+      38,
+      39,
+      40,
+      41,
+      42,
+      43,
+      44,
+      45,
+      46,
+      47,
+      48,
+      49,
+      50,
+      51,
+      52,
+      53,
+      54,
+      55,
+      56,
+      57,
+      58,
+      59,
+      60,
+      61,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      68,
+      69,
+      70,
+      71,
+      72,
+      73,
+      74,
+      75,
+      76,
+      77,
+      78,
+      79,
+      80,
+      81,
+      82,
+      83,
+      84,
+      85,
+      86,
+      87,
+      88,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      96,
+      97,
+      98,
+      99,
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112,
+      113,
+      114,
+      115,
+      116,
+      117,
+      118,
+      119,
+      120,
+      121,
+      122,
+      123,
+      124,
+      125,
+      126,
+      127,
+      128,
+      129,
+      130,
+      131,
+      132,
+      133,
+      134,
+      135,
+      136,
+      137,
+      138,
+      139,
+      140,
+      141,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      148,
+      149,
+      150,
+      151,
+      152,
+      153,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      160,
+      161,
+      162,
+      163,
+      164,
+      165,
+      166,
+      167,
+      168,
+      169,
+      170,
+      171,
+      172,
+      173,
+      174,
+      175,
+      176,
+      177,
+      178,
+      179,
+      180,
+      181,
+      182,
+      183,
+      184,
+      185,
+      186,
+      187,
+      188,
+      189,
+      190,
+      191,
+      192,
+      193,
+      194,
+      195,
+      196,
+      197,
+      198,
+      199,
+      200,
+      201,
+      202,
+      203,
+      204,
+      205,
+      206,
+      207,
+      208,
+      209,
+      210,
+      211,
+      212,
+      213,
+      214,
+      215,
+      216,
+      217,
+      218,
+      219,
+      220,
+      221,
+      222,
+      223,
+      224,
+      225,
+      226,
+      227,
+      228,
+      229,
+      230,
+      231,
+      232,
+      233,
+      234,
+      235,
+      236,
+      237,
+      238,
+      239,
+      240,
+      241,
+      242,
+      243,
+      244,
+      245,
+      246,
+      247,
+      248,
+      249,
+      250,
+      251,
+      252,
+      253,
+      254,
+      255,
+      256,
+      257,
+      258,
+      259,
+      260,
+      261,
+      262,
+      263,
+      264,
+      265,
+      266,
+      267,
+      268,
+      269,
+      270,
+      271,
+      272,
+      273,
+      274,
+      275,
+      276,
+      277,
+      278,
+      279,
+      280,
+      281,
+      282,
+      283,
+      284,
+      285,
+      286,
+      287,
+      288,
+      289,
+      290,
+      291,
+      292,
+      293,
+      294,
+      295,
+      296,
+      297,
+      298,
+      299,
+      300,
+      301,
+      302,
+      303,
+      304,
+      305,
+      306,
+      307,
+      308,
+      309,
+      310,
+      311,
+      312,
+      313,
+      314,
+      315,
+      316,
+      317,
+      318,
+      319,
+      320,
+      321,
+      322,
+      323,
+      324,
+      325,
+      326,
+      327,
+      328,
+      329
+    ],
+    "bLineMissingCount": 0,
+    "bLineMissingSample": [],
+    "bLineMismatchCount": 0,
+    "simulatedProgressLines": 11,
+    "simulatedPercents": [
+      0,
+      10,
+      20,
+      30,
+      40,
+      50,
+      60,
+      70,
+      80,
+      90,
+      100
+    ],
+    "recordCount": 343,
+    "recordKinds": {
+      "rx": 330,
+      "sys": 2,
+      "flash": 11
+    },
+    "firstRecord": {
+      "t": 1797553588564,
+      "s": "rx",
+      "x": "B00000000 xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n"
+    },
+    "idsExact": true,
+    "contentExact": true,
+    "contentMismatches": [],
+    "firstId": 0,
+    "lastId": 329,
+    "note": "Readable ndjson file bytes; not fsync completion."
+  },
+  "shellColdExit": {
+    "gone": true,
+    "waitedMs": 463
+  },
+  "shellWarm": {
+    "pid": 52580,
+    "debugPort": 63972,
+    "frontendMountedMs": 825.2184999999954,
+    "frontendReadyMs": 851.174500000001,
+    "frontendReady": true,
+    "facts": {
+      "title": "Skylight",
+      "href": "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/window.html",
+      "readyState": "complete",
+      "visible": "visible",
+      "hasFocus": true,
+      "outerWidth": 1296,
+      "outerHeight": 828,
+      "innerWidth": 1280,
+      "innerHeight": 820,
+      "devicePixelRatio": 1,
+      "screenX": 312,
+      "screenY": 110,
+      "scripts": [
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/theme.js",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/vendor/react.production.min.js",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/vendor/react-dom.production.min.js",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/shell/host.mjs",
+        "file:///<user>/AppData/Local/Temp/skylight-runtime-perf-snapshot-Vlds9X/A/client.js"
+      ],
+      "treeRows": 0,
+      "mount": true
+    }
+  },
+  "frontendWarmMs": 825.2184999999954,
+  "frontendReadyWarmMs": 851.174500000001,
+  "screenshot": {
+    "kind": "cdp-page-capture",
+    "path": "screenshot-A-round-1-cdp.png",
+    "bytes": 65160,
+    "sha256": "d632472ec1663888db34739fe07e983de3ed5d943fb2f3ffe2683a1ba153bc37",
+    "png": {
+      "width": 1280,
+      "height": 820
+    },
+    "badgeText": "RETEST A ce1a8b47ddeb round 1 pair 1 session serial-log-1",
+    "capturedAt": "2026-12-18T00:26:50.241Z",
+    "note": "Captured after all timed phases; badge is test instrumentation only."
+  },
+  "screenshotOs": {
+    "ok": true,
+    "width": 1296,
+    "height": 828,
+    "title": "Skylight",
+    "path": "screenshot-A-round-1-os.png",
+    "capturedAt": "2026-12-18T00:26:50.929Z"
+  },
+  "shellExit": {
+    "gone": true,
+    "waitedMs": 447
+  },
+  "shutdown": {
+    "stats": {
+      "before": {
+        "sessionId": "serial-log-1",
+        "state": "connected",
+        "info": {
+          "id": "serial-log-1",
+          "path": "BENCH-SIMULATED",
+          "baudRate": 921600,
+          "dataBits": 8,
+          "parity": "none",
+          "stopBits": 1,
+          "flow": "none",
+          "rts": false,
+          "dtr": false
+        },
+        "stats": {
+          "totalBytes": 26000,
+          "totalLines": 343,
+          "currentBufferLines": 343,
+          "currentBufferBytes": 26000,
+          "droppedLines": 0,
+          "archivedLines": 0
+        },
+        "persistence": {
+          "attached": true,
+          "acceptedLines": 343,
+          "persistedLines": 343,
+          "durableLines": 343,
+          "rejectedLines": 0,
+          "queuedBytes": 0,
+          "maxQueuedBytes": 8388608,
+          "fsyncIntervalMs": 1000,
+          "crashWindowMs": 1000,
+          "drainTimedOut": false,
+          "failure": null
+        },
+        "raw": {
+          "available": true,
+          "fileRef": "raw://serial-log-1/raw.bin",
+          "streamBytes": 26400,
+          "persistedBytes": 26400,
+          "lostBytes": 0,
+          "lostChunks": 0,
+          "gaps": []
+        },
+        "at": 1797553611713
+      },
+      "after": {
+        "state": "disconnected",
+        "stats": {
+          "totalBytes": 26000,
+          "totalLines": 343,
+          "currentBufferLines": 343,
+          "currentBufferBytes": 26000,
+          "droppedLines": 0,
+          "archivedLines": 0
+        },
+        "persistence": {
+          "attached": true,
+          "acceptedLines": 343,
+          "persistedLines": 343,
+          "durableLines": 343,
+          "rejectedLines": 0,
+          "queuedBytes": 0,
+          "maxQueuedBytes": 8388608,
+          "fsyncIntervalMs": 1000,
+          "crashWindowMs": 1000,
+          "drainTimedOut": false,
+          "failure": null
+        },
+        "raw": {
+          "available": false,
+          "reason": "open-failed"
+        }
+      },
+      "disposeStartedAt": 1797553611713,
+      "disposedAt": 1797553611739
+    },
+    "hostExit": {
+      "code": 0,
+      "signal": null,
+      "at": 1797553611752
+    },
+    "hostGone": {
+      "gone": true,
+      "waitedMs": 354
+    }
+  },
+  "noiseAfter": {
+    "processCounts": [
+      {
+        "Name": "node",
+        "Count": 12
+      },
+      {
+        "Name": "Orca",
+        "Count": 7
+      }
+    ],
+    "totalCpuPercent": 14,
+    "capturedAt": "2026-12-18T00:26:53.3881237Z"
+  },
+  "sourceIntegrityAfter": {
+    "checked": 147,
+    "attributedChecked": 14,
+    "changed": [],
+    "attributedChanged": [],
+    "ms": 84.02679999999964
+  },
+  "shellLogTail": "\r\nDevTools listening on ws://127.0.0.1:63865/devtools/browser/53a4a216-5d57-4d8d-9352-623339c56084\r\n\r\nDevTools listening on ws://127.0.0.1:63972/devtools/browser/ffa5dc6b-521a-4f88-a582-37b88828651c\r\n"
+}

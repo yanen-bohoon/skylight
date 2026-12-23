@@ -1,0 +1,68 @@
+﻿=== BEFORE (SHA256) ===
+  client-src/model/history-browser-model.js = BD527A2127E1C890330E21ADD2E2E6392CF02C996DF548F660097421CDD92B46
+  client-src/model/serial-log-model.js = FF0AA6C66DC523BA7B3FA716169E1C0C11085F074EB9D8AB9BAAC048F3091465
+  client-src/model/serial-log-deleted-ledger.js = 6001C3DA3C0C0F6BE80DA04119B7ABFBF2807642861BD130CAEE73ABE10E490C
+  client-src/ui/sheets.js = E98E47B041CE5C06A29269B61A6DAE51A5CC99669CD0A698ED30CC49352B430E
+  host/log-archive.js = 11180D665B5BE427672F5E3A3A7BDB5C356E6947D0620CCE635E9487F418748A
+  host/rpc.js = D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2
+  client.js = E0EB3B856A8965B603B0CCC1427B39CFD8B1E796169D08992066BCDBE2D419D5
+[R1] 必改1：prune 不再下发 days（Host 回落到构造值） → RED(3)
+      打红: item27 · A4 真实链路：界面设 0 而 Host 构造值 3 时，5 天前的目录必须保留 (256.2351ms)
+      打红: item27 · A4 真实链路：界面设 1 时只删超过 1 天的，2 天前删、当天留 (185.0232ms)
+      打红: item27 · 用户设置里的天数优先：设置 7 时下发的就是 7，即使 Host 生效值是 3 (0.4766ms)
+      打红: failing tests:
+[R2] 必改1：读设置改成读默认值 3（设置项失去读者） → RED(2)
+      打红: item27 · A4 真实链路：界面设 0 而 Host 构造值 3 时，5 天前的目录必须保留 (250.2027ms)
+      打红: item27 · A4 真实链路：界面设 1 时只删超过 1 天的，2 天前删、当天留 (216.9368ms)
+      打红: failing tests:
+[R3] 必改1：没有设置源时猜一个默认 3（不再是「不下发 days」） → RED(1)
+      打红: item27 · 客户端没有猜天数：用户设置读不出来时不下发 days（Host 用自己生效的值） (0.9513ms)
+      打红: failing tests:
+[R4] 必改2：删掉「过滤只作用于已加载的页」提示 → RED(1)
+      打红: item27 界面 · 查看器：过滤生效时必须提示「只过滤已加载的页」 (170.6528ms)
+      打红: failing tests:
+[R5] 必改2：删掉「仅显示最近 N 行」覆盖提示 → RED(1)
+      打红: item27 界面 · 查看器：撞到 40000 行上限时必须提示「只显示最近 N 行」 (1230.9262ms)
+      打红: failing tests:
+[R6] 必改3：崩溃残留重新算进「过期删除」 → RED(1)
+      打红: item27 界面 · 打开一次真的 prune，提示按删除原因分开报 (172.8113ms)
+      打红: failing tests:
+[R6b] 必改3：容量淘汰重新算进「过期删除」 → RED(1)
+      打红: item27 界面 · 打开一次真的 prune，提示按删除原因分开报 (164.4555ms)
+      打红: failing tests:
+[R7] 必改3：台账把崩溃残留记成保留期到期 → RED(1)
+      打红: item27 · 删除原因分三类：保留期 / 容量淘汰 / 崩溃残留，且跨刷新仍在（持久台账） (355.4315ms)
+      打红: failing tests:
+[R8] 必改3：台账不落盘（刷新后已删除退回无记录） → RED(1)
+      打红: item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到期」与「无记录」 (486.4031ms)
+      打红: failing tests:
+[R9] 必改3：「无记录」被写成「无文件」 → RED(2)
+      打红: item27 界面 · 没有落盘记录时显示「无记录」，不冒充「无文件」 (150.8578ms)
+      打红: item27 界面 · 没有台账记录时如实写「无记录」，不猜成「无文件」 (170.0964ms)
+      打红: failing tests:
+[R10] 必改3：「已删除」被写成「无文件」 → RED(1)
+      打红: item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到期」与「无记录」 (493.8444ms)
+      打红: failing tests:
+
+=== RESULTS ===
+R1	RED(3)	必改1：prune 不再下发 days（Host 回落到构造值）
+R2	RED(2)	必改1：读设置改成读默认值 3（设置项失去读者）
+R3	RED(1)	必改1：没有设置源时猜一个默认 3（不再是「不下发 days」）
+R4	RED(1)	必改2：删掉「过滤只作用于已加载的页」提示
+R5	RED(1)	必改2：删掉「仅显示最近 N 行」覆盖提示
+R6	RED(1)	必改3：崩溃残留重新算进「过期删除」
+R6b	RED(1)	必改3：容量淘汰重新算进「过期删除」
+R7	RED(1)	必改3：台账把崩溃残留记成保留期到期
+R8	RED(1)	必改3：台账不落盘（刷新后已删除退回无记录）
+R9	RED(2)	必改3：「无记录」被写成「无文件」
+R10	RED(1)	必改3：「已删除」被写成「无文件」
+
+=== AFTER RESTORE (SHA256) ===
+  client-src/model/history-browser-model.js = BD527A2127E1C890330E21ADD2E2E6392CF02C996DF548F660097421CDD92B46  same=true
+  client-src/model/serial-log-model.js = FF0AA6C66DC523BA7B3FA716169E1C0C11085F074EB9D8AB9BAAC048F3091465  same=true
+  client-src/model/serial-log-deleted-ledger.js = 6001C3DA3C0C0F6BE80DA04119B7ABFBF2807642861BD130CAEE73ABE10E490C  same=true
+  client-src/ui/sheets.js = E98E47B041CE5C06A29269B61A6DAE51A5CC99669CD0A698ED30CC49352B430E  same=true
+  host/log-archive.js = 11180D665B5BE427672F5E3A3A7BDB5C356E6947D0620CCE635E9487F418748A  same=true
+  host/rpc.js = D6A75CD64B529C7B17368AA8EA320B2942991464CC4F2D2374509CABC1A2D4D2  same=true
+  client.js = E0EB3B856A8965B603B0CCC1427B39CFD8B1E796169D08992066BCDBE2D419D5  same=true
+ALL_RESTORED = true

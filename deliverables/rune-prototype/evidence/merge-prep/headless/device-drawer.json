@@ -1,0 +1,2662 @@
+{
+  "t": 0.0,
+  "anim_t": 0.0,
+  "viewport": [
+    1280.0,
+    820.0
+  ],
+  "scale": 1.0,
+  "dark_system": true,
+  "reduced_motion": false,
+  "time_scale": 1.0,
+  "animating": false,
+  "elements": [
+    {
+      "path": "rune-frame",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        1280.0,
+        820.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "rune-frame",
+      "baseline": 28.5
+    },
+    {
+      "path": "rune-frame/window",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        1280.0,
+        820.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#151517ff",
+      "key": "window",
+      "baseline": 28.5
+    },
+    {
+      "path": "rune-frame/window/sh-topbar",
+      "role": "group",
+      "rect": [
+        0.0,
+        0.0,
+        1280.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#1b1b1cff",
+      "key": "sh-topbar",
+      "baseline": 28.5
+    },
+    {
+      "path": "rune-frame/window/sh-topbar/sidebar-toggle",
+      "role": "button",
+      "rect": [
+        12.0,
+        6.0,
+        28.0,
+        28.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "sidebar-toggle",
+      "label": "收起侧栏",
+      "baseline": 28.5
+    },
+    {
+      "path": "rune-frame/window/sh-topbar/sidebar-toggle/#0",
+      "role": "image",
+      "rect": [
+        17.5,
+        11.5,
+        17.0,
+        17.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/sh-topbar/settings",
+      "role": "button",
+      "rect": [
+        52.0,
+        7.0,
+        52.0,
+        26.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "settings",
+      "label": "设置",
+      "baseline": 25.0
+    },
+    {
+      "path": "rune-frame/window/sh-topbar/settings/#0",
+      "role": "text",
+      "rect": [
+        64.0,
+        10.0,
+        28.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "设置",
+      "color": "#cfd3d6ff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        28.0,
+        20.0
+      ],
+      "baseline": 25.0
+    },
+    {
+      "path": "rune-frame/window/sh-topbar/titlebar-drag",
+      "role": "group",
+      "rect": [
+        116.0,
+        0.0,
+        1002.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "titlebar-drag"
+    },
+    {
+      "path": "rune-frame/window/sh-topbar/titlebar-system-inset",
+      "role": "group",
+      "rect": [
+        1130.0,
+        0.0,
+        138.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "titlebar-system-inset"
+    },
+    {
+      "path": "rune-frame/window/body",
+      "role": "group",
+      "rect": [
+        0.0,
+        40.0,
+        1280.0,
+        780.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "body",
+      "baseline": 78.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar",
+      "role": "group",
+      "rect": [
+        0.0,
+        40.0,
+        302.0,
+        780.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#1b1b1cff",
+      "key": "sh-sidebar",
+      "borderColor": "#ffffff0f",
+      "baseline": 78.5,
+      "clips": true
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand",
+      "role": "group",
+      "rect": [
+        0.0,
+        46.0,
+        302.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "brand",
+      "baseline": 78.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#0",
+      "role": "group",
+      "rect": [
+        16.0,
+        54.5,
+        121.78,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 78.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#0/#0",
+      "role": "image",
+      "rect": [
+        16.0,
+        54.5,
+        24.0,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#0/#1",
+      "role": "text",
+      "rect": [
+        45.0,
+        54.5,
+        39.86,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "DSH",
+      "color": "#ffffffff",
+      "textStyle": {
+        "size": 18.0,
+        "weight": 600.0,
+        "lineHeight": 24.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        39.86,
+        24.0
+      ],
+      "baseline": 73.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#0/brand-pane",
+      "role": "group",
+      "rect": [
+        89.86,
+        57.5,
+        47.92,
+        18.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 4.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#ffffffff",
+      "key": "brand-pane",
+      "baseline": 71.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#0/brand-pane/#0",
+      "role": "text",
+      "rect": [
+        96.86,
+        61.0,
+        33.92,
+        11.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "PANE",
+      "color": "#151517ff",
+      "textStyle": {
+        "size": 11.0,
+        "weight": 700.0,
+        "lineHeight": 11.0,
+        "tracking": 0.88,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        33.92,
+        11.0
+      ],
+      "baseline": 71.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#1",
+      "role": "group",
+      "rect": [
+        144.78,
+        57.0,
+        47.0,
+        18.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 70.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#1/host-status",
+      "role": "group",
+      "rect": [
+        144.78,
+        57.0,
+        47.0,
+        18.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 9.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#22c55e24",
+      "key": "host-status",
+      "help": "数据源：夹具（BENCH-SIMULATED）",
+      "baseline": 70.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/brand/#1/host-status/#0",
+      "role": "text",
+      "rect": [
+        151.78,
+        60.5,
+        33.0,
+        11.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "已连接",
+      "color": "#4ed17eff",
+      "textStyle": {
+        "size": 11.0,
+        "weight": 500.0,
+        "lineHeight": 11.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        33.0,
+        11.0
+      ],
+      "baseline": 70.5
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/new-session",
+      "role": "button",
+      "rect": [
+        12.0,
+        92.0,
+        277.0,
+        38.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 12.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#43454aff",
+      "key": "new-session",
+      "label": "新会话",
+      "borderColor": "#ffffff29",
+      "baseline": 119.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/new-session/#0",
+      "role": "image",
+      "rect": [
+        118.5,
+        103.0,
+        16.0,
+        16.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/new-session/#1",
+      "role": "text",
+      "rect": [
+        140.5,
+        100.0,
+        42.0,
+        22.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "新会话",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 500.0,
+        "lineHeight": 22.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        42.0,
+        22.0
+      ],
+      "baseline": 116.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header",
+      "role": "group",
+      "rect": [
+        0.0,
+        136.0,
+        302.0,
+        36.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "workspace-header",
+      "baseline": 159.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#0",
+      "role": "text",
+      "rect": [
+        20.0,
+        144.0,
+        42.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "工作区",
+      "color": "#adb2b8ff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        42.0,
+        20.0
+      ],
+      "baseline": 159.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1",
+      "role": "group",
+      "rect": [
+        197.0,
+        140.0,
+        92.0,
+        28.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 162.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1/tree-search",
+      "role": "button",
+      "rect": [
+        197.0,
+        140.0,
+        28.0,
+        28.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "tree-search",
+      "label": "搜索会话（原型未实现）",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 162.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1/tree-search/#0",
+      "role": "image",
+      "rect": [
+        203.0,
+        146.0,
+        16.0,
+        16.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "disabled": true
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1/tree-history",
+      "role": "button",
+      "rect": [
+        229.0,
+        140.0,
+        28.0,
+        28.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "tree-history",
+      "label": "历史会话（原型未实现）",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 162.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1/tree-history/#0",
+      "role": "image",
+      "rect": [
+        235.0,
+        146.0,
+        16.0,
+        16.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "disabled": true
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1/tree-new",
+      "role": "button",
+      "rect": [
+        261.0,
+        140.0,
+        28.0,
+        28.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 6.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "tree-new",
+      "label": "新建项目会话",
+      "help": "新建项目会话",
+      "baseline": 162.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/workspace-header/#1/tree-new/#0",
+      "role": "image",
+      "rect": [
+        267.0,
+        146.0,
+        16.0,
+        16.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/tree",
+      "role": "group",
+      "rect": [
+        0.0,
+        180.0,
+        302.0,
+        0.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "tree"
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/#4",
+      "role": "group",
+      "rect": [
+        0.0,
+        180.0,
+        302.0,
+        598.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/sidebar-bottom",
+      "role": "group",
+      "rect": [
+        0.0,
+        778.0,
+        302.0,
+        36.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "sidebar-bottom",
+      "baseline": 804.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage",
+      "role": "button",
+      "rect": [
+        8.0,
+        778.0,
+        245.0,
+        36.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 12.0,
+      "focusable": true,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#2c2c2eff",
+      "key": "device-manage",
+      "label": "设备管理",
+      "baseline": 804.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage/#0",
+      "role": "image",
+      "rect": [
+        16.0,
+        788.0,
+        16.0,
+        16.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/sidebar-bottom/device-manage/#1",
+      "role": "text",
+      "rect": [
+        38.0,
+        786.0,
+        56.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "设备管理",
+      "color": "#cfd3d6ff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        56.0,
+        20.0
+      ],
+      "baseline": 801.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/sidebar-bottom/layout-toggle",
+      "role": "button",
+      "rect": [
+        257.0,
+        778.0,
+        36.0,
+        36.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 18.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#2c2c2eff",
+      "key": "layout-toggle",
+      "label": "切换布局（原型未实现）",
+      "borderColor": "#ffffff29",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 804.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-sidebar/sidebar-bottom/layout-toggle/#0",
+      "role": "image",
+      "rect": [
+        267.0,
+        788.0,
+        16.0,
+        16.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "disabled": true
+    },
+    {
+      "path": "rune-frame/window/body/sh-content",
+      "role": "group",
+      "rect": [
+        302.0,
+        40.0,
+        978.0,
+        780.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 16.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#151517ff",
+      "key": "sh-content",
+      "baseline": 450.0,
+      "clips": true
+    },
+    {
+      "path": "rune-frame/window/body/sh-content/empty-state",
+      "role": "group",
+      "rect": [
+        302.0,
+        40.0,
+        978.0,
+        780.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "empty-state",
+      "baseline": 450.0
+    },
+    {
+      "path": "rune-frame/window/body/sh-content/empty-state/#0",
+      "role": "image",
+      "rect": [
+        770.0,
+        408.0,
+        42.0,
+        42.0
+      ],
+      "opacity": 0.44999998807907104,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/device-drawer",
+      "role": "group",
+      "rect": [
+        6.0,
+        452.0,
+        289.0,
+        320.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 16.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#2c2c2eff",
+      "key": "device-drawer",
+      "borderColor": "#ffffff29",
+      "baseline": 484.0,
+      "shadows": [
+        {
+          "x": 0.0,
+          "y": 8.0,
+          "blur": 24.0,
+          "spread": 0.0,
+          "color": "#00000059",
+          "inset": false
+        },
+        {
+          "x": 0.0,
+          "y": 0.0,
+          "blur": 0.0,
+          "spread": 0.5,
+          "color": "#ffffff1f",
+          "inset": true
+        }
+      ]
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0",
+      "role": "group",
+      "rect": [
+        11.0,
+        457.0,
+        279.0,
+        310.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 484.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20",
+      "role": "group",
+      "rect": [
+        11.0,
+        459.0,
+        279.0,
+        44.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "device-COM20",
+      "baseline": 484.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#0",
+      "role": "group",
+      "rect": [
+        21.0,
+        478.0,
+        6.0,
+        6.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#1",
+      "role": "group",
+      "rect": [
+        35.0,
+        460.5,
+        157.0,
+        41.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 475.5
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#1/#0",
+      "role": "text",
+      "rect": [
+        35.0,
+        460.5,
+        157.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "COM20",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        50.69,
+        20.0
+      ],
+      "baseline": 475.5,
+      "truncate": true
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#1/#1",
+      "role": "text",
+      "rect": [
+        35.0,
+        481.5,
+        157.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "COM20",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 12.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        43.44,
+        20.0
+      ],
+      "baseline": 496.5,
+      "truncate": true
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#2",
+      "role": "button",
+      "rect": [
+        200.0,
+        469.0,
+        36.0,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 8.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "连接（原型未实现）",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 485.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#2/#0",
+      "role": "text",
+      "rect": [
+        207.0,
+        474.0,
+        22.0,
+        14.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "连接",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 11.0,
+        "weight": 500.0,
+        "lineHeight": 14.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "disabled": true,
+      "textSize": [
+        22.0,
+        14.0
+      ],
+      "baseline": 485.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#3",
+      "role": "button",
+      "rect": [
+        244.0,
+        469.0,
+        36.0,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 8.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "删除（原型未实现）",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 485.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM20/#3/#0",
+      "role": "text",
+      "rect": [
+        251.0,
+        474.0,
+        22.0,
+        14.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "删除",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 11.0,
+        "weight": 500.0,
+        "lineHeight": 14.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "disabled": true,
+      "textSize": [
+        22.0,
+        14.0
+      ],
+      "baseline": 485.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19",
+      "role": "group",
+      "rect": [
+        11.0,
+        511.0,
+        279.0,
+        44.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "device-COM19",
+      "baseline": 536.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#0",
+      "role": "group",
+      "rect": [
+        21.0,
+        530.0,
+        6.0,
+        6.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000"
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#1",
+      "role": "group",
+      "rect": [
+        35.0,
+        512.5,
+        157.0,
+        41.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "baseline": 527.5
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#1/#0",
+      "role": "text",
+      "rect": [
+        35.0,
+        512.5,
+        157.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "COM19",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 14.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        50.69,
+        20.0
+      ],
+      "baseline": 527.5,
+      "truncate": true
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#1/#1",
+      "role": "text",
+      "rect": [
+        35.0,
+        533.5,
+        157.0,
+        20.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "COM19",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 12.0,
+        "weight": 400.0,
+        "lineHeight": 20.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "textSize": [
+        43.44,
+        20.0
+      ],
+      "baseline": 548.5,
+      "truncate": true
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#2",
+      "role": "button",
+      "rect": [
+        200.0,
+        521.0,
+        36.0,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 8.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "连接（原型未实现）",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 537.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#2/#0",
+      "role": "text",
+      "rect": [
+        207.0,
+        526.0,
+        22.0,
+        14.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "连接",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 11.0,
+        "weight": 500.0,
+        "lineHeight": 14.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "disabled": true,
+      "textSize": [
+        22.0,
+        14.0
+      ],
+      "baseline": 537.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#3",
+      "role": "button",
+      "rect": [
+        244.0,
+        521.0,
+        36.0,
+        24.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 8.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "label": "删除（原型未实现）",
+      "help": "原型未实现",
+      "disabled": true,
+      "baseline": 537.0
+    },
+    {
+      "path": "rune-frame/window/device-drawer/#0/device-COM19/#3/#0",
+      "role": "text",
+      "rect": [
+        251.0,
+        526.0,
+        22.0,
+        14.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "text": "删除",
+      "color": "#f9fafbff",
+      "textStyle": {
+        "size": 11.0,
+        "weight": 500.0,
+        "lineHeight": 14.0,
+        "tracking": 0.0,
+        "italic": false,
+        "family": "Microsoft YaHei"
+      },
+      "disabled": true,
+      "textSize": [
+        22.0,
+        14.0
+      ],
+      "baseline": 537.0
+    },
+    {
+      "path": "rune-frame/rune-caption",
+      "role": "group",
+      "rect": [
+        1142.0,
+        0.0,
+        138.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "rune-caption",
+      "baseline": 40.0
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-minimize",
+      "role": "button",
+      "rect": [
+        1142.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "rune-caption-minimize",
+      "label": "Minimize"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-minimize/hover-wash",
+      "role": "group",
+      "rect": [
+        1142.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#ffffff1a",
+      "key": "hover-wash"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-minimize/press-wash",
+      "role": "group",
+      "rect": [
+        1142.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#ffffff33",
+      "key": "press-wash"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-minimize/symbol",
+      "role": "group",
+      "rect": [
+        1160.0,
+        15.0,
+        10.0,
+        10.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "symbol"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-maximize",
+      "role": "button",
+      "rect": [
+        1188.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "rune-caption-maximize",
+      "label": "Maximize"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-maximize/hover-wash",
+      "role": "group",
+      "rect": [
+        1188.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#ffffff1a",
+      "key": "hover-wash"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-maximize/press-wash",
+      "role": "group",
+      "rect": [
+        1188.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#ffffff33",
+      "key": "press-wash"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-maximize/symbol",
+      "role": "group",
+      "rect": [
+        1206.0,
+        15.0,
+        10.0,
+        10.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "symbol"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-close",
+      "role": "button",
+      "rect": [
+        1234.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "rune-caption-close",
+      "label": "Close"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-close/hover-wash",
+      "role": "group",
+      "rect": [
+        1234.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#e81123ff",
+      "key": "hover-wash"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-close/press-wash",
+      "role": "group",
+      "rect": [
+        1234.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#e8112398",
+      "key": "press-wash"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-close/symbols",
+      "role": "group",
+      "rect": [
+        1234.0,
+        0.0,
+        46.0,
+        40.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "symbols"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-close/symbols/symbol",
+      "role": "group",
+      "rect": [
+        1252.0,
+        15.0,
+        10.0,
+        10.0
+      ],
+      "opacity": 1.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "symbol"
+    },
+    {
+      "path": "rune-frame/rune-caption/rune-caption-close/symbols/symbol-active",
+      "role": "group",
+      "rect": [
+        1252.0,
+        15.0,
+        10.0,
+        10.0
+      ],
+      "opacity": 0.0,
+      "layerOpacity": 1.0,
+      "scale": 1.0,
+      "blur": 0.0,
+      "backdropBlur": 0.0,
+      "radius": 0.0,
+      "focusable": false,
+      "focused": false,
+      "focusVisible": false,
+      "inert": false,
+      "loopPhase": null,
+      "fill": "#00000000",
+      "key": "symbol-active"
+    }
+  ],
+  "warnings": [],
+  "title": "Skylight Prototype",
+  "accessibility": {
+    "bounds": [
+      0.0,
+      0.0,
+      1280.0,
+      820.0
+    ],
+    "children": [
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1280.0,
+          820.0
+        ],
+        "children": [
+          {
+            "bounds": [
+              0.0,
+              0.0,
+              1280.0,
+              820.0
+            ],
+            "children": [
+              {
+                "bounds": [
+                  0.0,
+                  0.0,
+                  1280.0,
+                  40.0
+                ],
+                "children": [
+                  {
+                    "actions": [
+                      "click",
+                      "focus"
+                    ],
+                    "bounds": [
+                      12.0,
+                      6.0,
+                      28.0,
+                      28.0
+                    ],
+                    "key": "sidebar-toggle",
+                    "name": "收起侧栏",
+                    "role": "button"
+                  },
+                  {
+                    "actions": [
+                      "click",
+                      "focus"
+                    ],
+                    "bounds": [
+                      52.0,
+                      7.0,
+                      52.0,
+                      26.0
+                    ],
+                    "key": "settings",
+                    "name": "设置",
+                    "role": "button"
+                  },
+                  {
+                    "bounds": [
+                      116.0,
+                      0.0,
+                      1002.0,
+                      40.0
+                    ],
+                    "key": "titlebar-drag",
+                    "role": "group"
+                  },
+                  {
+                    "bounds": [
+                      1130.0,
+                      0.0,
+                      138.0,
+                      40.0
+                    ],
+                    "key": "titlebar-system-inset",
+                    "role": "group"
+                  }
+                ],
+                "key": "sh-topbar",
+                "role": "group"
+              },
+              {
+                "bounds": [
+                  0.0,
+                  40.0,
+                  1280.0,
+                  780.0
+                ],
+                "children": [
+                  {
+                    "bounds": [
+                      0.0,
+                      40.0,
+                      302.0,
+                      780.0
+                    ],
+                    "children": [
+                      {
+                        "bounds": [
+                          0.0,
+                          46.0,
+                          302.0,
+                          40.0
+                        ],
+                        "children": [
+                          {
+                            "bounds": [
+                              16.0,
+                              54.5,
+                              24.0,
+                              24.0
+                            ],
+                            "role": "image"
+                          },
+                          {
+                            "bounds": [
+                              45.0,
+                              54.5,
+                              39.9,
+                              24.0
+                            ],
+                            "name": "DSH",
+                            "role": "label"
+                          },
+                          {
+                            "bounds": [
+                              89.9,
+                              57.5,
+                              47.9,
+                              18.0
+                            ],
+                            "children": [
+                              {
+                                "bounds": [
+                                  96.9,
+                                  61.0,
+                                  33.9,
+                                  11.0
+                                ],
+                                "name": "PANE",
+                                "role": "label"
+                              }
+                            ],
+                            "key": "brand-pane",
+                            "role": "group"
+                          },
+                          {
+                            "bounds": [
+                              144.8,
+                              57.0,
+                              47.0,
+                              18.0
+                            ],
+                            "children": [
+                              {
+                                "bounds": [
+                                  151.8,
+                                  60.5,
+                                  33.0,
+                                  11.0
+                                ],
+                                "name": "已连接",
+                                "role": "label"
+                              }
+                            ],
+                            "key": "host-status",
+                            "name": "数据源：夹具（BENCH-SIMULATED）",
+                            "role": "group"
+                          }
+                        ],
+                        "key": "brand",
+                        "role": "group"
+                      },
+                      {
+                        "actions": [
+                          "click",
+                          "focus"
+                        ],
+                        "bounds": [
+                          12.0,
+                          92.0,
+                          277.0,
+                          38.0
+                        ],
+                        "key": "new-session",
+                        "name": "新会话",
+                        "role": "button"
+                      },
+                      {
+                        "bounds": [
+                          0.0,
+                          136.0,
+                          302.0,
+                          36.0
+                        ],
+                        "children": [
+                          {
+                            "bounds": [
+                              20.0,
+                              144.0,
+                              42.0,
+                              20.0
+                            ],
+                            "name": "工作区",
+                            "role": "label"
+                          },
+                          {
+                            "bounds": [
+                              197.0,
+                              140.0,
+                              28.0,
+                              28.0
+                            ],
+                            "description": "原型未实现",
+                            "key": "tree-search",
+                            "name": "搜索会话（原型未实现）",
+                            "role": "button",
+                            "states": [
+                              "disabled"
+                            ]
+                          },
+                          {
+                            "bounds": [
+                              229.0,
+                              140.0,
+                              28.0,
+                              28.0
+                            ],
+                            "description": "原型未实现",
+                            "key": "tree-history",
+                            "name": "历史会话（原型未实现）",
+                            "role": "button",
+                            "states": [
+                              "disabled"
+                            ]
+                          },
+                          {
+                            "actions": [
+                              "click",
+                              "focus"
+                            ],
+                            "bounds": [
+                              261.0,
+                              140.0,
+                              28.0,
+                              28.0
+                            ],
+                            "key": "tree-new",
+                            "name": "新建项目会话",
+                            "role": "button"
+                          }
+                        ],
+                        "key": "workspace-header",
+                        "role": "group"
+                      },
+                      {
+                        "bounds": [
+                          0.0,
+                          180.0,
+                          302.0,
+                          0.0
+                        ],
+                        "key": "tree",
+                        "role": "group"
+                      },
+                      {
+                        "bounds": [
+                          0.0,
+                          778.0,
+                          302.0,
+                          36.0
+                        ],
+                        "children": [
+                          {
+                            "actions": [
+                              "click",
+                              "focus"
+                            ],
+                            "bounds": [
+                              8.0,
+                              778.0,
+                              245.0,
+                              36.0
+                            ],
+                            "key": "device-manage",
+                            "name": "设备管理",
+                            "role": "button"
+                          },
+                          {
+                            "bounds": [
+                              257.0,
+                              778.0,
+                              36.0,
+                              36.0
+                            ],
+                            "description": "原型未实现",
+                            "key": "layout-toggle",
+                            "name": "切换布局（原型未实现）",
+                            "role": "button",
+                            "states": [
+                              "disabled"
+                            ]
+                          }
+                        ],
+                        "key": "sidebar-bottom",
+                        "role": "group"
+                      }
+                    ],
+                    "key": "sh-sidebar",
+                    "role": "group"
+                  },
+                  {
+                    "bounds": [
+                      302.0,
+                      40.0,
+                      978.0,
+                      780.0
+                    ],
+                    "children": [
+                      {
+                        "bounds": [
+                          302.0,
+                          40.0,
+                          978.0,
+                          780.0
+                        ],
+                        "children": [
+                          {
+                            "bounds": [
+                              770.0,
+                              408.0,
+                              42.0,
+                              42.0
+                            ],
+                            "role": "image"
+                          }
+                        ],
+                        "key": "empty-state",
+                        "role": "group"
+                      }
+                    ],
+                    "key": "sh-content",
+                    "role": "group"
+                  }
+                ],
+                "key": "body",
+                "role": "group"
+              },
+              {
+                "bounds": [
+                  6.0,
+                  452.0,
+                  289.0,
+                  320.0
+                ],
+                "children": [
+                  {
+                    "bounds": [
+                      11.0,
+                      459.0,
+                      279.0,
+                      44.0
+                    ],
+                    "children": [
+                      {
+                        "bounds": [
+                          35.0,
+                          460.5,
+                          157.0,
+                          20.0
+                        ],
+                        "name": "COM20",
+                        "role": "label"
+                      },
+                      {
+                        "bounds": [
+                          35.0,
+                          481.5,
+                          157.0,
+                          20.0
+                        ],
+                        "name": "COM20",
+                        "role": "label"
+                      },
+                      {
+                        "bounds": [
+                          200.0,
+                          469.0,
+                          36.0,
+                          24.0
+                        ],
+                        "description": "原型未实现",
+                        "name": "连接（原型未实现）",
+                        "role": "button",
+                        "states": [
+                          "disabled"
+                        ]
+                      },
+                      {
+                        "bounds": [
+                          244.0,
+                          469.0,
+                          36.0,
+                          24.0
+                        ],
+                        "description": "原型未实现",
+                        "name": "删除（原型未实现）",
+                        "role": "button",
+                        "states": [
+                          "disabled"
+                        ]
+                      }
+                    ],
+                    "key": "device-COM20",
+                    "role": "group"
+                  },
+                  {
+                    "bounds": [
+                      11.0,
+                      511.0,
+                      279.0,
+                      44.0
+                    ],
+                    "children": [
+                      {
+                        "bounds": [
+                          35.0,
+                          512.5,
+                          157.0,
+                          20.0
+                        ],
+                        "name": "COM19",
+                        "role": "label"
+                      },
+                      {
+                        "bounds": [
+                          35.0,
+                          533.5,
+                          157.0,
+                          20.0
+                        ],
+                        "name": "COM19",
+                        "role": "label"
+                      },
+                      {
+                        "bounds": [
+                          200.0,
+                          521.0,
+                          36.0,
+                          24.0
+                        ],
+                        "description": "原型未实现",
+                        "name": "连接（原型未实现）",
+                        "role": "button",
+                        "states": [
+                          "disabled"
+                        ]
+                      },
+                      {
+                        "bounds": [
+                          244.0,
+                          521.0,
+                          36.0,
+                          24.0
+                        ],
+                        "description": "原型未实现",
+                        "name": "删除（原型未实现）",
+                        "role": "button",
+                        "states": [
+                          "disabled"
+                        ]
+                      }
+                    ],
+                    "key": "device-COM19",
+                    "role": "group"
+                  }
+                ],
+                "key": "device-drawer",
+                "role": "group"
+              }
+            ],
+            "key": "window",
+            "role": "group"
+          },
+          {
+            "bounds": [
+              1142.0,
+              0.0,
+              138.0,
+              40.0
+            ],
+            "children": [
+              {
+                "actions": [
+                  "click"
+                ],
+                "bounds": [
+                  1142.0,
+                  0.0,
+                  46.0,
+                  40.0
+                ],
+                "key": "rune-caption-minimize",
+                "name": "Minimize",
+                "role": "button"
+              },
+              {
+                "actions": [
+                  "click"
+                ],
+                "bounds": [
+                  1188.0,
+                  0.0,
+                  46.0,
+                  40.0
+                ],
+                "key": "rune-caption-maximize",
+                "name": "Maximize",
+                "role": "button"
+              },
+              {
+                "actions": [
+                  "click"
+                ],
+                "bounds": [
+                  1234.0,
+                  0.0,
+                  46.0,
+                  40.0
+                ],
+                "key": "rune-caption-close",
+                "name": "Close",
+                "role": "button"
+              }
+            ],
+            "key": "rune-caption",
+            "role": "group"
+          }
+        ],
+        "key": "rune-frame",
+        "role": "group"
+      },
+      {
+        "bounds": [
+          0.0,
+          0.0,
+          1.0,
+          1.0
+        ],
+        "role": "status",
+        "states": [
+          "live-polite"
+        ]
+      }
+    ],
+    "name": "Skylight Prototype",
+    "role": "window"
+  }
+}

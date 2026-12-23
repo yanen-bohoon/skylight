@@ -1,0 +1,14 @@
+{
+    "windowTitle":  "Skylight",
+    "expectedTitle":  "Skylight",
+    "pid":  32248,
+    "exe":  "D:\\rune-b7-release\\明窗 0.4.0 正式包\\payload\\明窗.exe",
+    "windowRect":  {
+                       "left":  312,
+                       "top":  126,
+                       "width":  1296,
+                       "height":  828
+                   },
+    "consolePid":  13204,
+    "capturedAt":  "2026-12-21T16:28:02.6070780+08:00"
+}

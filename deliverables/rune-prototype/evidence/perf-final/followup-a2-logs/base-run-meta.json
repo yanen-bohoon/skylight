@@ -1,0 +1,14 @@
+{
+  "label": "fixed-base",
+  "exe": "/mnt/d/rune-followup-a2/bin/rune-base.exe",
+  "n": 8000,
+  "lines_per_batch": 20,
+  "every_ms": 50,
+  "start_epoch_ms": 1797985386955,
+  "end_epoch_ms": 1797985423750,
+  "wall_ms": 36795,
+  "host_pid": 762691,
+  "rune_exit": 143,
+  "stop_seen": 1,
+  "killed_by_supervisor": 1
+}

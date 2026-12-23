@@ -1,0 +1,15 @@
+scene=idle  ref=S01-main-dark-empty-0.4.0.png
+method: per-text-element box (tree rect/textSize + pad1; textbox uses +8px inset); ink = pixels whose max-channel difference from the box's modal background color > 25; bbox = ink bounding box; core color = most frequent ink color by count.
+total: changed=2524 / box_px=9381 ratio=0.2691
+flagged structural (bbox delta >1px or core color delta >25): 0
+top text items by changed pixels (same-geometry raster differences unless flagged):
+  ratio=0.453 ch= 279/ 616 size=13.0 wt=400.0 fam=Microsoft YaHei text='重试' refbbox=(777, 104, 804, 115) ourbbox=(777, 105, 804, 116) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.439 ch= 211/ 481 size=11.0 wt=700.0 fam=Microsoft YaHei text='PANE' refbbox=(97, 64, 129, 71) ourbbox=(97, 63, 129, 70) refcore=(21, 21, 23) ourcore=(21, 21, 23)
+  ratio=0.419 ch= 498/1188 size=13.0 wt=500.0 fam=Microsoft YaHei text='设备状态' refbbox=(315, 53, 366, 64) ourbbox=(315, 52, 366, 63) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.280 ch= 141/ 504 size=11.0 wt=500.0 fam=Microsoft YaHei text='已连接' refbbox=(152, 61, 184, 71) ourbbox=(152, 61, 184, 71) refcore=(78, 209, 126) ourcore=(78, 209, 126)
+  ratio=0.258 ch= 380/1474 size=13.0 wt=400.0 fam=Microsoft YaHei text='未发现设备' refbbox=(315, 76, 380, 87) ourbbox=(315, 76, 380, 87) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.218 ch= 278/1276 size=14.0 wt=400.0 fam=Microsoft YaHei text='设备管理' refbbox=(38, 790, 94, 801) ourbbox=(38, 790, 93, 801) refcore=(207, 211, 214) ourcore=(207, 211, 214)
+  ratio=0.206 ch= 234/1134 size=18.0 wt=600.0 fam=Microsoft YaHei text='DSH' refbbox=(46, 60, 83, 74) ourbbox=(46, 60, 83, 73) refcore=(255, 255, 255) ourcore=(255, 255, 255)
+  ratio=0.196 ch= 212/1080 size=14.0 wt=500.0 fam=Microsoft YaHei text='新会话' refbbox=(140, 105, 182, 116) ourbbox=(140, 105, 182, 116) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.191 ch= 126/ 660 size=14.0 wt=400.0 fam=Microsoft YaHei text='设置' refbbox=(64, 14, 92, 25) ourbbox=(64, 14, 92, 25) refcore=(207, 211, 214) ourcore=(207, 211, 214)
+  ratio=0.170 ch= 165/ 968 size=14.0 wt=400.0 fam=Microsoft YaHei text='工作区' refbbox=(20, 148, 61, 159) ourbbox=(20, 148, 61, 159) refcore=(173, 178, 184) ourcore=(173, 178, 184)

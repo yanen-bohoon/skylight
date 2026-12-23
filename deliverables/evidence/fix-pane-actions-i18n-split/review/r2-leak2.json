@@ -1,0 +1,83 @@
+{
+  "leak2": {
+    "cycles": [
+      {
+        "cycle": 0,
+        "afterClose": {
+          "created": 1,
+          "observed": 1,
+          "disconnected": 1,
+          "live": 0,
+          "rows": 0
+        },
+        "afterRemount": {
+          "created": 2,
+          "observed": 2,
+          "disconnected": 1,
+          "live": 1,
+          "rows": 1
+        }
+      },
+      {
+        "cycle": 1,
+        "afterClose": {
+          "created": 2,
+          "observed": 2,
+          "disconnected": 2,
+          "live": 0,
+          "rows": 0
+        },
+        "afterRemount": {
+          "created": 3,
+          "observed": 3,
+          "disconnected": 2,
+          "live": 1,
+          "rows": 1
+        }
+      },
+      {
+        "cycle": 2,
+        "afterClose": {
+          "created": 3,
+          "observed": 3,
+          "disconnected": 3,
+          "live": 0,
+          "rows": 0
+        },
+        "afterRemount": {
+          "created": 4,
+          "observed": 4,
+          "disconnected": 3,
+          "live": 1,
+          "rows": 1
+        }
+      },
+      {
+        "cycle": 3,
+        "afterClose": {
+          "created": 4,
+          "observed": 4,
+          "disconnected": 4,
+          "live": 0,
+          "rows": 0
+        },
+        "afterRemount": {
+          "created": 5,
+          "observed": 5,
+          "disconnected": 4,
+          "live": 1,
+          "rows": 1
+        }
+      }
+    ],
+    "initial": {
+      "created": 1,
+      "observed": 1,
+      "disconnected": 0,
+      "live": 1,
+      "rows": 1
+    },
+    "errors": [],
+    "errorCount": 0
+  }
+}

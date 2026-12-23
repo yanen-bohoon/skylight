@@ -1,6 +1,5 @@
 import { LineAssembler } from './line-assembler.js';
 import { LogRingBuffer } from './log-ring-buffer.js';
-import { ReadBackpressureGate, PAUSED_READ_CAPACITY_BYTES, readBytesPerSecond, safeReadPauseMs } from './read-backpressure.js';
 import {
   DroppedLineLedger,
   DROPPED_LEDGER_ARCHIVED,
@@ -18,6 +17,7 @@ import {
   PARITY_VALUES,
   PRESENCE_POLICIES,
   STOP_BITS_VALUES,
+  parseSerialConfigureOptions,
 } from './serial-open-options.js';
 import { presenceOf, publicStateOf } from './session-state.js';
 import {
@@ -50,13 +50,6 @@ const MAX_PENDING_DATA_LINES = 2000;
 const MAX_PENDING_DATA_BYTES = 256 * 1024;
 const DEFAULT_PANEL_SNAPSHOT_MAX_LINES = 2000;
 const DEFAULT_PANEL_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
-
-// 暂停中被丢掉驱动尾巴的三条路径。三条都记账，cause 各自可分辨。
-const PAUSED_DISCARD_LABELS = Object.freeze({
-  'close-while-paused': '关闭会话',
-  'suspend-while-paused': '烧录挂起',
-  'lost-while-paused': '端口丢失',
-});
 
 function normalizeDataBits(value) {
   return DATA_BITS_VALUES.includes(value) ? value : DEFAULT_DATA_BITS;
@@ -114,6 +107,30 @@ function normalizeError(error, fallbackCode) {
     ? error.code
     : fallbackCode;
   return new SerialSessionError(code, message, { cause: causeOf(error) });
+}
+
+/**
+ * `configure()` 的失败保留 Host 域的 `port/*` / `session/*` 码（驱动拒绝参数
+ * 与校验失败是两件事），其余底噪折成 `session/configure-failed`，并把驱动给的
+ * `details`（例如 `fields`）原样带出去。
+ */
+function normalizeConfigureError(error) {
+  const message = errorMessage(error);
+  const rawCode = error !== null && typeof error === 'object' && typeof error.code === 'string'
+    ? error.code
+    : '';
+  const code = rawCode.startsWith('port/') || rawCode.startsWith('session/')
+    ? rawCode
+    : 'session/configure-failed';
+  const own = error !== null && typeof error === 'object'
+    && error.details !== null && typeof error.details === 'object'
+    ? { ...error.details }
+    : {};
+  if (own.cause === undefined) {
+    const cause = causeOf(error);
+    if (cause !== undefined) own.cause = cause;
+  }
+  return new SerialSessionError(code, message, own);
 }
 
 /**
@@ -228,21 +245,9 @@ export class SerialSession {
   #pendingDataLineBytes = [];
   #pendingDataBytes = 0;
   #pendingDataDropped = 0;
-  // 源头回压：消费者按住读取时，串口的读停在驱动缓冲里。
-  #readBackpressure;
-  // 从传输层读进来的**原始字节**（含还没成行的半行）。`#totalBytes` 只数已装配
-  // 成行的字节，用它判「暂停期间有没有读到东西」会把半行漏掉。
-  #receivedBytes = 0;
   // 丢行账本：两种口径都只在这里累加与查询。顺序是口径的一半——先落盘、
   // 再进环（见 #appendLines），所以归档数只在「挤出且已落盘」时结算。
   #ledger = new DroppedLineLedger();
-  // 最近一段已经记过账的暂停段号（同一段暂停不重复记账）。
-  #accountedEpisodeId = 0;
-  // 估算「暂停期间到达了多少字节」的基准：优先用暂停前的实测吞吐（USB CDC 的
-  // 标称码率往往只是名义值），没有历史就退回标称码率。
-  #statsLastReceivedBytes = 0;
-  #observedBytesPerSecond = 0;
-  #bytesPerSecondAtPause = 0;
   #dataFlushTimer = null;
   #statsLastAt = 0;
   #statsLastBytes = 0;
@@ -278,8 +283,8 @@ export class SerialSession {
   // 落盘写入器（由 SerialLogService 注入）。收数据从此只依赖磁盘：每装配出一行
   // 就同步入队，界面订不订阅、消费快不快都不影响它。
   #linePersister = null;
-  // 原始字节写入器（与行日志同目录、独立队列）。只收 RX 原始 chunk，丢字节时
-  // 通过 noteStreamLoss 把逻辑流偏移补齐（§4.3）。
+  // 原始字节写入器（与行日志同目录、独立有界队列）。只收 RX 原始 chunk；队列
+  // 装不下或写失败时由它自己把缺口记进 lostBytes/gaps（§4.3）。
   #rawPersister = null;
   #enqueuedLines = 0;
   #persistFailure = null;
@@ -349,13 +354,6 @@ export class SerialSession {
     this.rts = rts === true;
     this.dtr = dtr === true;
     this.#buffer = new LogRingBuffer({ maxLines, maxBytes });
-    this.#readBackpressure = new ReadBackpressureGate({
-      pause: () => this.#pauseTransportReading(),
-      resume: () => this.#resumeTransportReading(),
-      safePauseMs: () => safeReadPauseMs(this.baudRate),
-      bytesRead: () => this.#receivedBytes,
-      onOverflow: (info) => this.#reportReadOverflow(info),
-    });
     this.#assembler = new LineAssembler({ maxLineChars });
     this.#flashAssembler = new LineAssembler({ maxLineChars });
     this.#statsIntervalMs = typeof statsIntervalMs === 'number' && Number.isFinite(statsIntervalMs) && statsIntervalMs > 0
@@ -434,7 +432,8 @@ export class SerialSession {
    * 挂上落盘写入器。
    *
    * 写入器是同步入队的：`#appendLines` 调它不会把串口读取路径变成异步，也不等
-   * 界面消费。队列满时写入器通过 `holdReading` 按住串口读（回压），而不是丢行。
+   * 界面消费。写队列有界；装不下时写入器明确拒收并上报，串口读取继续，不被磁盘
+   * 积压反向暂停。
    *
    * @param {{
    *   appendLines: (lines: Array<object>) => { accepted?: number, rejected?: number },
@@ -455,10 +454,10 @@ export class SerialSession {
   /**
    * 挂上原始字节写入器（`serial_read.raw` / `serial_raw_read` 的数据源）。
    *
-   * 与行写入器一样是同步入队，但**不共享**队列与回压令牌：raw 自己的队列由
-   * `RawLogWriter` 用 `raw-persist` 令牌按住读取。挂接失败不在会话侧抛。
+   * 与行写入器一样是同步入队，但不共享队列：raw 自己的有界队列装不下时明确
+   * 记入 `lostBytes`/`gaps`，不反向暂停串口读取。挂接失败不在会话侧抛。
    *
-   * @param {{ append: (chunk: Buffer|Uint8Array) => void, noteStreamLoss?: (bytes: number) => void, stats: () => object } | null} persister
+   * @param {{ append: (chunk: Buffer|Uint8Array) => void, stats: () => object } | null} persister
    */
   setRawPersister(persister) {
     if (persister === null || persister === undefined) {
@@ -578,35 +577,10 @@ export class SerialSession {
       count,
       total: figure.droppedLines,
       archivedLines: figure.archivedLines,
-      message: `日志落盘失败，已停止写盘：${message}`,
+      message: code === 'logs/queue-overflow'
+        ? `日志写队列已满，新行被明确拒收（已收下的行仍继续排空落盘）：${message}`
+        : `日志落盘失败，已停止写盘：${message}`,
     });
-  }
-
-  /**
-   * 源头回压的入口：某个消费者（一条 WebSocket）收不动时按住这条会话的读取。
-   *
-   * 按 token 记名，所以同一会话的多个消费者互不干扰、不同会话也互不干扰：
-   * 全部放开才恢复读取。返回 true 表示这一下真的停住了串口。
-   *
-   * @param {string} token
-   * @returns {boolean}
-   */
-  holdReading(token) {
-    return this.#readBackpressure.hold(token);
-  }
-
-  /** 某个消费者恢复消费（或断开），放开它按住的读取。 */
-  releaseReading(token) {
-    const released = this.#readBackpressure.release(token);
-    // 最后一个消费者也走了：暂停期间攒下的行必须立刻送给新订阅者/重连的客户端，
-    // 不能等下一次 33ms 心跳。
-    if (released) this.#flushDataFrame();
-    return released;
-  }
-
-  /** 读取回压的当前状态与最近一次暂停/恢复的事实（自测与排障用）。 */
-  getReadBackpressure() {
-    return this.#readBackpressure.snapshot();
   }
 
   /**
@@ -626,8 +600,6 @@ export class SerialSession {
     this.#suspendedForFlash = true;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
-    // 烧录挂起要交出端口：暂停中这样做同样会丢掉驱动里的尾巴，先记账。
-    this.#accountPausedDiscard('suspend-while-paused');
     this.#flush();
 
     try {
@@ -977,6 +949,157 @@ export class SerialSession {
     this.#schedulePresenceAttempt(generation, 0);
   }
 
+  /**
+   * Change line settings without replacing the session.
+   *
+   * - `connected`, only `baudRate` changed: apply in place through
+   *   `transport.update()` (`serialport` `port.update`) and commit the new
+   *   value only after the driver accepts it. A driver rejection leaves the
+   *   stored baudRate untouched.
+   * - `connected`, any framing field (`dataBits`/`parity`/`stopBits`/`flow`)
+   *   changed: serialport's native `port.update()` cannot apply framing on an
+   *   open handle. Commit the validated fields first, then reuse the reconnect
+   *   machinery (`#beginReconnect` + `#createTransport`) to close the old port
+   *   and reopen the same session with the new parameters. The session id,
+   *   ring buffer and listeners stay intact; state goes
+   *   `reconnecting → connected`. A reopen failure follows the existing
+   *   reconnect/error path (strict autoReconnect keeps retrying; otherwise
+   *   `error`; intermittent enters `waiting-device`) and is thrown to the
+   *   caller instead of being reported as success.
+   * - Offline states (`waiting-device`, `reconnecting`, `ambiguous`, `error`,
+   *   `disconnected`, `flashing`): store the new values; the next transport
+   *   created by reconnect/reopen picks them up.
+   * - `connecting` / `resuming`: the transport is mid-open with the old
+   *   settings; reject instead of silently storing a value that will not apply.
+   *
+   * @param {{ baudRate?: number, dataBits?: number, parity?: string, stopBits?: number, flow?: string }} patch
+   * @returns {Promise<object>} the updated session info
+   */
+  async configure(patch) {
+    const parsed = parseSerialConfigureOptions(patch);
+    if (!parsed.ok) throw new SerialSessionError('session/validation-failed', parsed.message);
+    const options = parsed.options;
+    if (this.#state === 'connecting' || this.#state === 'resuming') {
+      throw new SerialSessionError(
+        'session/already-active',
+        `Session ${this.id} is ${this.#state}; wait until it settles before changing settings`,
+      );
+    }
+    const merged = {
+      baudRate: options.baudRate ?? this.baudRate,
+      dataBits: options.dataBits ?? this.dataBits,
+      parity: options.parity ?? this.parity,
+      stopBits: options.stopBits ?? this.stopBits,
+      flow: options.flow ?? this.flow,
+    };
+    const changed = merged.baudRate !== this.baudRate
+      || merged.dataBits !== this.dataBits
+      || merged.parity !== this.parity
+      || merged.stopBits !== this.stopBits
+      || merged.flow !== this.flow;
+    if (!changed) return this.getInfo();
+
+    const framingChanged = merged.dataBits !== this.dataBits
+      || merged.parity !== this.parity
+      || merged.stopBits !== this.stopBits
+      || merged.flow !== this.flow;
+
+    if (this.#state === 'connected' && framingChanged) {
+      // 先更新会话字段：随后 #createTransport() 必须拿到新参数重开。
+      this.baudRate = merged.baudRate;
+      this.dataBits = merged.dataBits;
+      this.parity = merged.parity;
+      this.stopBits = merged.stopBits;
+      this.flow = merged.flow;
+      return this.#reopenAfterConfigure();
+    }
+
+    if (this.#state === 'connected' && this.#transport !== null) {
+      const transport = this.#transport;
+      if (typeof transport.update !== 'function') {
+        throw new SerialSessionError(
+          'port/update-unsupported',
+          '当前串口传输不支持在线修改参数',
+          { cause: 'TransportUpdateMissing' },
+        );
+      }
+      try {
+        await transport.update({ ...merged });
+      } catch (error) {
+        throw normalizeConfigureError(error);
+      }
+    }
+    this.baudRate = merged.baudRate;
+    this.dataBits = merged.dataBits;
+    this.parity = merged.parity;
+    this.stopBits = merged.stopBits;
+    this.flow = merged.flow;
+    return this.getInfo();
+  }
+
+  /**
+   * 受控重开（`configure` 修改 framing 时调用）：字段已更新。
+   *
+   * 复用 `#beginReconnect` 做代次/取消/状态迁移与 `#reconnectOnce` 的
+   * `#createTransport()` 打开流程，但关闭旧端口要等句柄真正释放后再开新端口；
+   * 第一次重开结果直接返回给调用方，失败时再交给现有重连/错误路径继续。
+   */
+  async #reopenAfterConfigure() {
+    const message = '正在应用串口参数并重新打开端口';
+    const oldTransport = this.#transport;
+    const generation = this.#beginReconnect(message, false, { force: true, defer: true });
+    if (generation === null) {
+      throw new SerialSessionError('session/configure-failed', `Session ${this.id} cannot reopen now`);
+    }
+    if (oldTransport !== null) {
+      try {
+        if (typeof oldTransport.close === 'function') await oldTransport.close();
+      } catch (error) {
+        if (!isPortAlreadyClosed(error)) {
+          const normalized = normalizeConfigureError(error);
+          this.#lastErrorCode = normalized.code;
+          this.#stopStats();
+          this.#setState('error', normalized.message, normalized.code);
+          throw normalized;
+        }
+      }
+    }
+    if (!this.#isReconnectCurrent(generation)) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while reopening`);
+    }
+    const outcome = await this.#reconnectOnce(generation, { keepBaudRate: true });
+    if (outcome.ok) return this.getInfo();
+    if (outcome.stale || !this.#isReconnectCurrent(generation)) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while reopening`);
+    }
+    if (outcome.ambiguous) {
+      const error = new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(outcome.resolved));
+      this.#enterAmbiguous(outcome.resolved);
+      throw error;
+    }
+    const failure = outcome.error ?? new SerialSessionError(
+      outcome.unresolved && this.#presencePolicy === 'intermittent' ? DEVICE_OFFLINE : OPEN_FAILED,
+      outcome.unresolved ? '重新打开串口时设备不在线' : '重新打开串口失败',
+    );
+    if (this.#presencePolicy === 'intermittent') {
+      this.#reconnectAttempt = 0;
+      this.#lossAnnounced = false;
+      this.#onlineAnnounced = false;
+      this.#offlineSince = this.#offlineSince ?? Date.now();
+      this.#enterWaitingDevice(failure.message);
+      throw new SerialSessionError(DEVICE_OFFLINE, failure.message);
+    }
+    if (this.#autoReconnect) {
+      this.#lastErrorCode = failure.code ?? OPEN_FAILED;
+      this.#scheduleReconnect(generation, 0);
+      throw normalizeConfigureError(failure);
+    }
+    this.#lastErrorCode = failure.code ?? OPEN_FAILED;
+    this.#stopStats();
+    this.#setState('error', failure.message, failure.code);
+    throw normalizeConfigureError(failure);
+  }
+
   async close() {
     this.#manualClose = true;
     this.#closing = true;
@@ -985,11 +1108,6 @@ export class SerialSession {
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    // 暂停中关闭会把驱动里的尾巴 purge 掉：先把这笔账记上，再放开读取/释放端口。
-    this.#accountPausedDiscard('close-while-paused');
-    // 关闭必须放开读取：留下「永远暂停」的会话，下次打开就是读不到数据。
-    this.#readBackpressure.reset();
-
     if (this.#state === 'disconnected' && this.#transport === null) {
       this.#closing = false;
       this.#setState('disconnected');
@@ -1323,9 +1441,6 @@ export class SerialSession {
   }
 
   #detachTransport() {
-    // 端口要走了：暂停状态跟着作废（没有端口就没有「暂停」），但消费者按住的
-    // 意向保留——重连后 #setState('connected') 会重新按住。
-    this.#readBackpressure.detach();
     for (const unsubscribe of this.#transportUnsubscribers.splice(0)) {
       try {
         unsubscribe?.();
@@ -1333,192 +1448,6 @@ export class SerialSession {
         // Cleanup must not mask the session error.
       }
     }
-  }
-
-  /** 按住串口读取。返回 false 表示眼下没有可暂停的端口。 */
-  #pauseTransportReading() {
-    const transport = this.#transport;
-    if (transport === null || typeof transport.pauseReading !== 'function') return false;
-    // 先把「暂停前这一刻的吞吐」记下来：暂停期间没有新字节，每秒的 stats 只会
-    // 把实测吞吐刷成 0，之后估算就没基准了。
-    this.#bytesPerSecondAtPause = this.#observedBytesPerSecond > 0
-      ? this.#observedBytesPerSecond
-      : readBytesPerSecond(this.baudRate);
-    try {
-      return transport.pauseReading() !== false;
-    } catch {
-      return false;
-    }
-  }
-
-  #resumeTransportReading() {
-    const transport = this.#transport;
-    if (transport === null || typeof transport.resumeReading !== 'function') return;
-    try {
-      transport.resumeReading();
-    } catch {
-      // 端口可能已经拔了：恢复只是尽力而为，不能让收尾流程报错。
-    }
-  }
-
-  /**
-   * 暂停到达安全窗口上限：读取闸门已经**先放行**，这里负责把这件事说清楚。
-   *
-   * 丢字节怎么算：不是「暂停比安全窗口晚了几毫秒」（那只是迟到量），而是
-   * **这一段的到达量 − 真正读走的字节 − 起点还空着的容量**。闸门给的区间起点有两种：
-   * - 上一段是自动放行：起点就是放行那一刻，那时驱动是满的（余量 0），所以
-   *   `intervalReadBytes` 里包含了放行窗口里真正交货的字节。驱动**排不空**时
-   *   （resume 之后一个字节都没交货）放行窗口里丢的那批也会被算进来。
-   * - 否则：区间就是这段暂停，起点按「驱动已排空」给整个吸收容量。
-   *
-   * 为什么 0 就报 0：正常放行时公式是 `到达 ≈ 容量 + 放行窗口的新字节`、
-   * `读走 = 容量 + 放行窗口的新字节`，差出来只剩迟到那几毫秒，通常算成 0 字节。
-   * 这时如实报 0，不许凑成 1 行——凑出来的数会让「已丢弃 N 行」在放行之后还一直
-   * 涨，把「晚一点到、能补上」冤枉成「丢了、补不回」，这正好是这张卡要消灭的误判。
-   * 反过来，排不空时这个公式算出来的就是真丢，不会重新少报。
-   *
-   * 告警仍然要发：上限确实被按到了（`pausedMs >= safePauseMs`），这一个事实本身
-   * 就该留痕；只是文案必须写明「已先放行、此后分批放行」，不能只说一句「溢出」。
-   */
-  #reportReadOverflow({
-    pausedMs,
-    safePauseMs: safeMs,
-    releasedMs,
-    intervalMs = pausedMs,
-    intervalReadBytes = 0,
-    freeCapacityBytes = PAUSED_READ_CAPACITY_BYTES,
-  }) {
-    const bytesPerSecond = this.#estimateBytesPerSecond();
-    const arrivedBytes = Math.max(0, Math.round((bytesPerSecond * Math.max(0, intervalMs)) / 1000));
-    const readBytes = Math.max(0, Math.round(intervalReadBytes));
-    const freeBytes = Math.max(0, Math.round(freeCapacityBytes));
-    const lostBytes = Math.max(0, arrivedBytes - readBytes - freeBytes);
-    const estimatedLines = lostBytes > 0 ? this.#linesForBytes(lostBytes) : 0;
-    // 暂停溢出丢的是驱动里的字节：没有归档副本，只能算真丢。
-    this.#ledger.lose(estimatedLines);
-    // raw 侧同样没收到这些字节，但逻辑 RX 流里它们到达过：补进 streamOffset 并记 gap，
-    // 否则 raw 的流偏移会在回压后永久少一段（streamBytes ≈ persistedBytes + lostBytes 不成立）。
-    if (lostBytes > 0) {
-      try {
-        this.#rawPersister?.noteStreamLoss?.(lostBytes);
-      } catch {
-        // raw 记账失败不影响串口/文本路径。
-      }
-    }
-    const estimateNote = `（估算基准 ${Math.round(bytesPerSecond)} B/s、实测平均行长 ${this.#averageLineBytes().toFixed(1)} B）`;
-    const figure = this.#dropFigure();
-    this.#emit({
-      type: 'dropped',
-      count: estimatedLines,
-      total: figure.droppedLines,
-      archivedLines: figure.archivedLines,
-      cause: 'read-paused-overflow',
-      estimated: true,
-      // 到点先放行是这个事件的语义本身：看到这条的人要知道「已经救回来了」，
-      // 而不是照着老文案以为口子还按着、字节还在丢。
-      released: true,
-      releasedMs,
-      pausedMs,
-      safePauseMs: safeMs,
-      // 记账的三个原始量都带上，便于复核这条估算是不是站得住。
-      intervalMs: Math.round(intervalMs),
-      arrivedBytes,
-      readBytes,
-      freeCapacityBytes: freeBytes,
-      estimatedBytes: lostBytes,
-      bytesPerSecond,
-      averageLineBytes: this.#averageLineBytes(),
-      message: `读取已暂停 ${Math.round(pausedMs)}ms，达到驱动缓冲能吸收的安全窗口上限 ${Math.round(safeMs)}ms；`
-        + `已先放行读取 ${releasedMs}ms 再发本条告警，此后按「安全窗口 + ${releasedMs}ms 放行」分批放行、不再无限期按住读取；`
-        + `自上次放行起 ${Math.round(intervalMs)}ms 内到达约 ${arrivedBytes} B、读走 ${readBytes} B、起点余量 ${freeBytes} B，`
-        + (estimatedLines > 0
-          ? `约 ${estimatedLines} 行已在设备/驱动侧丢弃${estimateNote}`
-          : `没有可算的驱动侧丢字节${estimateNote}`),
-    });
-  }
-
-  /**
-   * 暂停中丢掉驱动里的尾巴：close / 烧录挂起 / 端口丢失，三条路径都要记账。
-   *
-   * close 会 purge 是既有 `U-serial-close-rx-abort` 卡的明确语义（断开就是立刻放手，
-   * 尾巴故意丢掉），本卡不改它；但**不许静默**——「断开即冻结」那张卡的重拉对账靠
-   * `snapshot.droppedLines` 的增量判「缺了多少」，不记账它就只能落到 `unknown`
-   * （用户看到「断开期间可能有未显示的数据」，而我们其实能给出量级）。
-   *
-   * 估算式：`吞吐 × 暂停时长 − 暂停期间已读原始字节`，再按链路吸收容量封顶
-   * （驱动里最多存得下这么多；超出部分在暂停期间已按溢出告警记过账）。
-   *
-   * 估算为 0 时**照样发帧**，并把 `quantity` 标成 `unknown`：
-   * - 这个算式 ≤ 0 只说明「暂停期间的在途读取已经把估算吃掉了」，**不等于驱动里
-   *   真的没有剩余字节**（操作系统不透出驱动队列长度）；
-   * - 所以既不许静默跳过（以前那条 `return` 就是「真的清了字节却一条帧都不发」），
-   *   也不许报一个精确的 0 或编一个数——如实标「数量未知」，`estimatedBytes` 为
-   *   `null`，行数按至少 1 行（客户端提示与丢行总账需要的最小下限）。
-   *
-   * @param {'close-while-paused' | 'suspend-while-paused' | 'lost-while-paused'} cause
-   */
-  #accountPausedDiscard(cause) {
-    const episode = this.#readBackpressure.currentEpisode();
-    if (episode === null) return;
-    // 同一段暂停只记一次账：close / 烧录挂起 / 端口丢失三条路径可能前后脚都被
-    // 触发（例如端口先自己断了，随后用户又点了断开）。
-    if (episode.id === this.#accountedEpisodeId) return;
-    this.#accountedEpisodeId = episode.id;
-    const bytesPerSecond = this.#estimateBytesPerSecond();
-    const arrivedBytes = Math.round((bytesPerSecond * episode.pausedMs) / 1000);
-    const estimatedBytes = Math.min(
-      PAUSED_READ_CAPACITY_BYTES,
-      Math.max(0, arrivedBytes - episode.bytesRead),
-    );
-    const quantity = estimatedBytes > 0 ? 'estimated' : 'unknown';
-    const lines = quantity === 'estimated' ? this.#linesForBytes(estimatedBytes) : 1;
-    // 暂停期间被清空/丢弃的字节没有归档副本：真丢。
-    this.#ledger.lose(lines);
-    const label = PAUSED_DISCARD_LABELS[cause] ?? '丢弃';
-    const figure = this.#dropFigure();
-    const frame = {
-      type: 'dropped',
-      count: lines,
-      total: figure.droppedLines,
-      archivedLines: figure.archivedLines,
-      cause,
-      estimated: true,
-      // `estimated` 只说「这不是实测值」；能不能给出数看 `quantity`：
-      // estimated → 有正数估算；unknown → 数量未知（estimatedBytes 为 null）。
-      quantity,
-      pausedMs: episode.pausedMs,
-      estimatedBytes: quantity === 'estimated' ? estimatedBytes : null,
-      bytesPerSecond,
-      averageLineBytes: this.#averageLineBytes(),
-    };
-    frame.message = quantity === 'estimated'
-      ? `暂停中${label}：驱动里约 ${estimatedBytes} 字节（约 ${lines} 行）未读出即被丢弃`
-        + `（估算基准 ${Math.round(bytesPerSecond)} B/s、实测平均行长 ${this.#averageLineBytes().toFixed(1)} B）`
-      : `暂停中${label}：驱动/流缓冲里可能还有未读出的字节，但数量未知`
-        + `（估算到达量 ${arrivedBytes} B ≤ 暂停期间已读 ${episode.bytesRead} B，操作系统的驱动队列长度不透出），`
-        + `按至少 ${lines} 行记账`;
-    this.#emit(frame);
-  }
-
-  /**
-   * 估算用的字节率：优先「暂停前实测吞吐」，没有历史才退回标称码率。
-   *
-   * 为什么不能只用码率：USB CDC 设备（ESP32 原生 USB 就是一例）的 baudRate 只是
-   * 名义值，实际吞吐可以差一个量级；用实测值才不会把「丢了 40 KB」说成「丢了 4 KB」。
-   */
-  #estimateBytesPerSecond() {
-    if (this.#bytesPerSecondAtPause > 0) return this.#bytesPerSecondAtPause;
-    return readBytesPerSecond(this.baudRate);
-  }
-
-  /** 本会话实测的平均行长（字节），用于把估算字节折成行数。 */
-  #averageLineBytes() {
-    return this.#totalLines > 0 ? Math.max(1, this.#totalBytes / this.#totalLines) : 80;
-  }
-
-  /** 估算字节对应的行数：至少 1 行，因为「有字节没读出」本身就是事实。 */
-  #linesForBytes(bytes) {
-    return Math.max(1, Math.ceil(Math.max(0, bytes) / this.#averageLineBytes()));
   }
 
   /**
@@ -1589,7 +1518,6 @@ export class SerialSession {
 
   #handleData(chunk) {
     this.#markSeen();
-    this.#receivedBytes += Buffer.isBuffer(chunk) ? chunk.length : (chunk?.length ?? 0);
     // 先收原始字节、再装配行：boot log 的第一包不能在分帧前漏出 raw 管线。
     // 同步入队，raw 的任何异常都不许挡住串口读与行落盘（§4.5 失败隔离）。
     this.#appendRaw(chunk);
@@ -1654,8 +1582,6 @@ export class SerialSession {
       return;
     }
     if (this.#state === 'disconnected' || this.#state === 'error') return;
-    // 端口自己没了：暂停中寄存的尾巴跟着句柄一起消失，记账后再收尾。
-    this.#accountPausedDiscard('lost-while-paused');
     // 句柄已经随驱动消失：监听解绑之外还要把 transport 摘掉。留着它的唯一后果，
     // 是之后的 close() 去关一个已经关掉的端口（`Port is not open`）→ 会话永远关不掉。
     this.#detachTransport();
@@ -1683,8 +1609,6 @@ export class SerialSession {
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    // 设备丢了：暂停中寄存的尾巴也跟着没了，记账后再交还端口。
-    this.#accountPausedDiscard('lost-while-paused');
     this.#flush();
 
     const transport = this.#transport;
@@ -1929,14 +1853,14 @@ export class SerialSession {
     }
   }
 
-  #beginReconnect(message, releaseTransport = false) {
-    if (this.#suspendedForFlash || !this.#autoReconnect || this.#manualClose || this.#closing) return;
+  #beginReconnect(message, releaseTransport = false, { force = false, defer = false } = {}) {
+    if (this.#suspendedForFlash || (!this.#autoReconnect && !force) || this.#manualClose || this.#closing) {
+      return null;
+    }
 
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
-    // 重连同样要先把端口交出去：暂停中寄存的尾巴跟着旧句柄消失，记账后再放。
-    this.#accountPausedDiscard('lost-while-paused');
     this.#flush();
 
     const transport = this.#transport;
@@ -1954,7 +1878,8 @@ export class SerialSession {
     }
 
     this.#setState('reconnecting', message);
-    this.#scheduleReconnect(generation, 0);
+    if (!defer) this.#scheduleReconnect(generation, 0);
+    return generation;
   }
 
   #isReconnectCurrent(generation) {
@@ -1980,21 +1905,39 @@ export class SerialSession {
 
   async #attemptReconnect(generation, attempt) {
     if (!this.#isReconnectCurrent(generation)) return;
-
-    let resolved = null;
-    try {
-      if (this.#resolvePort !== null) resolved = await this.#resolvePort();
-    } catch {
-      resolved = null;
-    }
+    const outcome = await this.#reconnectOnce(generation);
+    if (outcome.ok || outcome.stale) return;
     if (!this.#isReconnectCurrent(generation)) return;
 
-    if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
-      const message = this.#ambiguousMessage(resolved);
+    if (outcome.ambiguous) {
+      const message = this.#ambiguousMessage(outcome.resolved);
       this.#reconnectGeneration += 1;
       this.#cancelReconnect();
       this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
       return;
+    }
+    this.#scheduleReconnect(generation, attempt + 1);
+  }
+
+  /**
+   * 单次重连尝试：解析目标端口（有 resolvePort 走发现；固定路径会话回落
+   * 到当前 path）、用 `#createTransport()` 按当前会话字段建 transport 并打开。
+   * 返回结果而不是自己排下一次重试，供 `#attemptReconnect` 与受控重开共用。
+   */
+  async #reconnectOnce(generation, { keepBaudRate = false } = {}) {
+    if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
+
+    let resolved = null;
+    try {
+      if (this.#resolvePort !== null) resolved = await this.#resolvePort();
+      else if (typeof this.path === 'string' && this.path.length > 0) resolved = { path: this.path };
+    } catch {
+      resolved = null;
+    }
+    if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
+
+    if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
+      return { ok: false, ambiguous: true, resolved };
     }
 
     if (
@@ -2003,19 +1946,17 @@ export class SerialSession {
       || typeof resolved.path !== 'string'
       || resolved.path.length === 0
     ) {
-      this.#scheduleReconnect(generation, attempt + 1);
-      return;
+      return { ok: false, unresolved: true };
     }
 
     this.path = resolved.path;
-    if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
+    if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
       this.baudRate = resolved.baudRate;
     }
 
     const transport = this.#createTransport();
     if (transport === null || typeof transport.open !== 'function') {
-      this.#scheduleReconnect(generation, attempt + 1);
-      return;
+      return { ok: false, noTransport: true };
     }
 
     this.#transport = transport;
@@ -2025,23 +1966,24 @@ export class SerialSession {
       await transport.open();
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       this.#setState('connected');
-    } catch {
+      return { ok: true };
+    } catch (error) {
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       await this.#discardTransport(transport);
-      this.#scheduleReconnect(generation, attempt + 1);
+      return { ok: false, error: normalizeOpenError(error) };
     }
   }
 
@@ -2199,9 +2141,6 @@ export class SerialSession {
     this.#statsLastAt = Date.now();
     this.#statsLastBytes = this.#totalBytes;
     this.#statsLastLines = this.#totalLines;
-    this.#statsLastReceivedBytes = this.#receivedBytes;
-    this.#observedBytesPerSecond = 0;
-    this.#bytesPerSecondAtPause = 0;
     this.#statsTimer = setInterval(() => this.#emitStats(), this.#statsIntervalMs);
     this.#statsTimer.unref?.();
   }
@@ -2228,10 +2167,6 @@ export class SerialSession {
     this.#statsLastAt = now;
     this.#statsLastBytes = this.#totalBytes;
     this.#statsLastLines = this.#totalLines;
-    // 原始字节口径的实测吞吐：暂停/关闭时按它估算「期间到达了多少字节」。
-    const receivedBytes = this.#receivedBytes - this.#statsLastReceivedBytes;
-    this.#statsLastReceivedBytes = this.#receivedBytes;
-    if (elapsed > 0) this.#observedBytesPerSecond = Math.round(receivedBytes / elapsed);
 
     const figure = this.#dropFigure();
     this.#emit({
@@ -2254,8 +2189,6 @@ export class SerialSession {
     // ends the session, otherwise the pane looks empty right after a burst.
     this.#flushDataFrame();
     this.#state = state;
-    // 新端口刚连上：还有消费者按着就立刻把读取停住，别先灌一批再停。
-    if (state === 'connected') this.#readBackpressure.reapply();
     const frame = { type: 'state', state };
     if (message !== undefined) frame.message = message;
     if (code !== undefined) frame.code = code;

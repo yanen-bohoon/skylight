@@ -1,0 +1,140 @@
+{
+  "phase": "stall → drop → recover",
+  "events": [
+    {
+      "ms": 0,
+      "label": "start 0.65MB/s, consumer stalled"
+    },
+    {
+      "ms": 9865,
+      "label": "bufferedAmount crossed 8MiB → first drop (8.0 MiB)"
+    },
+    {
+      "ms": 11892,
+      "label": "consumer recovers: drain 1.6MiB every 50ms"
+    },
+    {
+      "ms": 11927,
+      "label": "first frame delivered after recovery (buffered 6605 KiB)"
+    },
+    {
+      "ms": 11927,
+      "label": "stop producing"
+    }
+  ],
+  "offeredFrames": 359,
+  "droppedFrames": 62,
+  "offeredLines": 86878,
+  "deliveredLines": 71874,
+  "measuredLinesPerSecond": 8807,
+  "measuredMBPerSecond": 1.03,
+  "hostReported": {
+    "streamSeq": 360,
+    "streamLines": 86878,
+    "streamDroppedFrames": 62,
+    "streamDroppedLines": 15004
+  },
+  "previousDelivered": {
+    "streamSeq": 297,
+    "streamLines": 71632,
+    "lines": 242
+  },
+  "clientComputedGap": 15004,
+  "clientNotice": {
+    "notices": 1,
+    "text": "数据不连续：已丢弃 15004 行 Host 在这条连接上因消费过慢丢弃了日志帧；重载会话会用新快照补齐缓冲区里仍然保留的行。 重新加载会话",
+    "streamGapLines": 15004
+  },
+  "heartbeatAfterRecovery": {
+    "streamSeq": 361,
+    "streamDroppedFrames": 62,
+    "streamDroppedLines": 15004
+  },
+  "normalRate": {
+    "ms": 3023,
+    "frames": 91,
+    "lines": 637,
+    "measuredLinesPerSecond": 211,
+    "sent": 93,
+    "bufferedMiB": 0.08,
+    "notices": 0,
+    "silentNotices": 0,
+    "streamGapLines": 0,
+    "streamSilentMs": 0,
+    "lastFrame": {
+      "type": "stats",
+      "bytesPerSecond": 1200,
+      "linesPerSecond": 150,
+      "totalBytes": 0,
+      "totalLines": 637,
+      "droppedLines": 0,
+      "streamSeq": 93,
+      "streamLines": 637,
+      "streamDroppedFrames": 0,
+      "streamDroppedLines": 0
+    }
+  },
+  "permanentSilence": {
+    "events": [
+      {
+        "ms": 0,
+        "label": "pinned at 8MiB+1 after the subscription snapshot (streamSeq 2)"
+      },
+      {
+        "ms": 4019,
+        "label": "client flags the silence (streamSilentMs 4000)"
+      },
+      {
+        "ms": 4023,
+        "label": "consumer drains; next frame should carry the accounting"
+      },
+      {
+        "ms": 4074,
+        "label": "gap notice after recovery (6050 lines)"
+      }
+    ],
+    "during": {
+      "reportedSilenceLatencyMs": 4019,
+      "hostSentDuringSilence": 0,
+      "bufferedMiB": 8,
+      "session": {
+        "state": "connected",
+        "bytesPerSecond": 1200,
+        "streamGapLines": 0,
+        "streamSilentMs": 4000
+      },
+      "notices": {
+        "gap": {
+          "count": 0,
+          "text": ""
+        },
+        "silent": {
+          "count": 1,
+          "text": "数据流已中断 4 秒（收不到 Host 任何帧） 日志、状态与速率都停在最后一帧上，等待不会自己恢复；连接或消费端可能已卡死。 重新加载会话"
+        },
+        "lost": {
+          "count": 0,
+          "text": ""
+        }
+      }
+    },
+    "afterRecovery": {
+      "hostReportedDroppedLines": 6050,
+      "clientGapLines": 6050,
+      "notices": {
+        "gap": {
+          "count": 1,
+          "text": "数据不连续：已丢弃 6050 行 Host 在这条连接上因消费过慢丢弃了日志帧；重载会话会用新快照补齐缓冲区里仍然保留的行。 重新加载会话"
+        },
+        "silent": {
+          "count": 0,
+          "text": ""
+        },
+        "lost": {
+          "count": 0,
+          "text": ""
+        }
+      }
+    }
+  }
+}

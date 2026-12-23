@@ -1,0 +1,19 @@
+runtime-perf smoke (Windows Node 24.15.0 + Electron 44.12.2, profile=smoke)
+command: node scripts/runtime-perf/run.mjs --profile smoke --out C:\Users\Administrator\AppData\Local\Temp\rune-perf-rework-smoke
+exitCode: 0
+validation.ok: True; failures: []
+round 1 A: ok=True failures=[]
+  sustained-concurrent: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  burst-concurrent: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  slow-agent: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  slow-websocket: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  agent-reconnect: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  flash-recovery: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+round 2 B: ok=True failures=[]
+  sustained-concurrent: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  burst-concurrent: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  slow-agent: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  slow-websocket: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  agent-reconnect: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+  flash-recovery: sessionDevice.queuedChunks=0 paused=False deviceQueuedChunks=0 deviceQueueDrainedAtEnd=True wsExact=True mcpExact=True
+suite: validate=0 summarize=0 negatives=0 recompute=0 report=0 manifest=0 (from run.mjs stdout)

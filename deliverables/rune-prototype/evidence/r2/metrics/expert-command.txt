@@ -1,0 +1,7 @@
+# expert command (exact):
+# python scripts/img-diff.py <S01> <proto-idle> --threshold 8 --max-ratio 0.02 --mask 1142,0,138,40 --out <TEMP>/diff.png
+python3 /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/scripts/img-diff.py /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/screenshots/S01-main-dark-empty-0.4.0.png /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/proto/idle.png --threshold 8 --max-ratio 0.02 --mask 1142,0,138,40 --out /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/expert-idle-diff.png
+SIZE 1280x820 TOTAL 1044080 CHANGED 3117 RATIO 0.002985 MAX_DELTA 234 MEAN_DELTA 0.229 THRESHOLD 8 MASKED 5520 HEATMAP /mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/rune-recon/deliverables/rune-prototype/evidence/r2/diff/expert-idle-diff.png
+TEXT_TOTAL 0 TEXT_CHANGED 0 TEXT_RATIO 0.000000 TEXT_MAX_DELTA 0 TEXT_MEAN_DELTA 0.000
+NONTEXT_TOTAL 1044080 NONTEXT_CHANGED 3117 NONTEXT_RATIO 0.002985 NONTEXT_MAX_DELTA 234 NONTEXT_MEAN_DELTA 0.229
+EXIT 0

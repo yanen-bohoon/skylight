@@ -1,0 +1,235 @@
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] electron 未安装（生产安装或缺 devDependencies），跳过
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 命令失败：npm.cmd install --no-save --ignore-scripts electron@44.12.2（错误 ENOENT）
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (5.2573ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.6702ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.5686ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.5245ms)
+✔ node_modules/electron 缺失 → 「未安装…跳过」容忍分支，退出 0 (0.5674ms)
+✔ npm 启动失败（ENOENT）→ 结果失败，文案含命令与错误码，不误报成版本不对 (0.424ms)
+﹣ 真实子进程：假工程 + 假 npm.cmd 退出 1 → 子进程真起来、失败文案是命令失败而非版本不对 (0.1517ms) # SKIP
+✔ composition: the production root wires real services, not null placeholders (183.531699ms)
+✔ composition: host.status and sessions.list answer ok through the real services (66.6691ms)
+✖ composition: every registered action reaches a real dependency (no *-unavailable) (47.8617ms)
+✔ composition: every ssh.profiles.* action reaches the real profile service (not *-unavailable) (9.3246ms)
+✔ composition: a device-dependent action answers a contract code, never *-unavailable (54.5272ms)
+✖ composition: profiles, guard and log settings are real files, not placeholders (25.0399ms)
+✔ composition: the flash audit log is real and lives in host-audit.json, not ssh-audit.json (41.7945ms)
+✔ composition: activity selection and async service results survive the real wiring (12.7036ms)
+✔ composition: /health answers on the loopback temp port without any device (10.5391ms)
+✖ serial_session open forwards presence options and permits an intermittent open without portPath (1.8792ms)
+✔ serial_session open rejects intermittent without a stableId before calling the service (0.5837ms)
+✔ serial_session wait-online prefers an existing matching session and reports online state (0.8321ms)
+✔ serial_session wait-online reports a bounded timeout without inventing a session (0.2852ms)
+✔ serial_session wait-online opens a pending session when only a stableId is known (0.5119ms)
+✔ serial_session wait-online never falls back to a mismatched active session (0.3008ms)
+✔ serial_session wait-online surfaces device/ambiguous and guidance without a session (0.4513ms)
+✔ serial_session status and list expose state, lastSeen, offlineSince, and reconnectAttempt (0.3335ms)
+✔ serial_log tail and search work on a waiting-device session from the retained buffer (2.0583ms)
+✔ serial_log wait with waitForDevice ignores offline data until the device is online (4.334799ms)
+✔ serial_log wait with waitForDevice still returns a bounded timeout (1001.329997ms)
+✔ serial_log wait fails fast on an ambiguous session (0.2702ms)
+✔ serial_log still returns connection guidance when no session exists (0.2176ms)
+✔ serial_flash: an offline (waiting-device) session fails with device/offline without suspending (1.1531ms)
+✔ serial_flash: probe on an ambiguous session fails with device/ambiguous and never touches esptool (0.2111ms)
+✔ serial_flash: waitForDeviceMs waits for an intermittent device and then flashes on the new path (2.6551ms)
+✔ serial_flash: waitForDeviceMs times out with device/timeout before any port operation (0.3378ms)
+✔ serial_flash: a device lost during the write returns flash/device-lost and keeps the session offline (0.8224ms)
+✔ serial_flash: a device lost during the chip probe also reports flash/device-lost (1.2982ms)
+✔ serial_flash plan: an offline session fails with device/offline without building a plan (0.3503ms)
+✔ serial_flash probe: an offline session is refused before suspending (0.2643ms)
+✔ package.json declares the required client, exports, and files contract (0.5776ms)
+✔ locale metadata is complete in English and Chinese and points at the detail document (0.3831ms)
+✔ icon.svg is a small, well-formed SVG asset (0.4324ms)
+✔ docs/DETAIL.md exists and states the read-only port-discovery scope and privacy boundary (0.6147ms)
+✔ 已删旧插件入口不得回流 (4.4669ms)
+ℹ tests 42
+ℹ suites 0
+ℹ pass 34
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 0
+ℹ duration_ms 3145.72799
+
+✖ failing tests:
+
+test at test/ensure-electron.test.mjs:59:1
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (5.2573ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+  + [
+  +   {
+  +     args: [
+  +       'install',
+  +       '--no-save',
+  +       '--ignore-scripts',
+  +       'electron@44.12.2'
+  +     ],
+  +     command: 'npm.cmd'
+  +   }
+  + ]
+  - []
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/ensure-electron.test.mjs:61:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.start (node:internal/test_runner/test:1096:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:385:17) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: [Array],
+    expected: [],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at test/ensure-electron.test.mjs:66:1
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.6702ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /node(\.exe)?$/. Input:
+
+  'npm.cmd'
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/ensure-electron.test.mjs:69:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'npm.cmd',
+    expected: /node(\.exe)?$/,
+    operator: 'match',
+    diff: 'simple'
+  }
+
+test at test/ensure-electron.test.mjs:75:1
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.5686ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  false !== true
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/ensure-electron.test.mjs:77:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/ensure-electron.test.mjs:89:1
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.5245ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /45\.7\.0/. Input:
+
+  '[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2'
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/ensure-electron.test.mjs:104:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2',
+    expected: /45\.7\.0/,
+    operator: 'match',
+    diff: 'simple'
+  }
+
+test at test/host-composition.test.mjs:161:1
+✖ composition: every registered action reaches a real dependency (no *-unavailable) (47.8617ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+
+  false !== true
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/host-composition.test.mjs:221:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/host-composition.test.mjs:305:1
+✖ composition: profiles, guard and log settings are real files, not placeholders (25.0399ms)
+  AssertionError [ERR_ASSERTION]: {"code":"port/list-failed","message":"spawn udevadm ENOENT"}
+
+  false !== true
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/host-composition.test.mjs:322:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/intermittent-tools.test.mjs:95:1
+✖ serial_session open forwards presence options and permits an intermittent open without portPath (1.8792ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+
+    [
+      {
+        absenceTimeoutMs: 0,
+  +     agent: 'dsh',
+        baudRate: 115200,
+        channel: 'tool',
+        presencePolicy: 'intermittent',
+        reconnectDelaysMs: [
+          5,
+          10
+        ],
+  +     scope: {
+  +       dshSessionId: null,
+  +       level: 'project',
+  +       projectKey: 'uncategorized'
+  +     },
+        stableId: 'tool-stable',
+        waitForDeviceMs: 0
+      }
+    ]
+
+      at TestContext.<anonymous> (file:///tmp/rune-perf-main/test/intermittent-tools.test.mjs:110:10)
+      at process.processTicksAndRejections (node:internal/process/task_queues:104:5)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: [Array],
+    expected: [Array],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }

@@ -1,0 +1,15 @@
+﻿Host 运行时记录（B1，2026-12-19）
+version: v24.15.0 (win-x64, Node.js LTS)
+node.exe sha256: 3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
+official zip: node-v24.15.0-win-x64.zip
+official zip sha256: cc5149eabd53779ce1e7bdc5401643622d0c7e6800ade18928a767e940bb0e62
+zip sha256 matches nodejs.org SHASUMS256.txt: yes
+Authenticode status: Valid
+Authenticode subject: CN=OpenJS Foundation, O=OpenJS Foundation, L=San Francisco, S=California, C=US
+Authenticode thumbprint: 53EFB21DD2F03E171CFF88977C2B0B1E8DF7E2A2
+Authenticode notBefore: 2026-04-15T06:52:09+08:00
+Authenticode notAfter: 2026-04-18T06:52:09+08:00
+Node ABI (process.versions.modules): 137
+license file in official zip: LICENSE (root)
+license sha256: 8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c
+staged layout: runtime/node.exe + runtime/LICENSE

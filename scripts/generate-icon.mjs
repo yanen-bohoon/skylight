@@ -4,10 +4,9 @@
  * Windows 窗口/任务栏用的 256px PNG（`shell/icon.png`），并生成 electron-builder
  * 打包用的多尺寸 `build/icon.ico`（含 256px）。
  *
- * 渲染模板是「白底圆角方块 + 黑色 logo」（对齐 DSH 桌面端风格）：256×256 白色
- * 圆角方块铺满画布（border-radius 56px），`icon.svg` 缩到 234×234 居中（margin
- * 11px，内容宽约 180px），再用 CSS `filter: brightness(0)` 把标志整体压成黑色。
- * `icon.svg` 本身保持蓝色品牌图不动（它是插件 `./icon` 导出）。
+ * R5：`icon.svg` 本身就是成品图标——256×256 深色圆角方底 `#1B1B1C`
+ * （border-radius 56）+ 品牌包 `Skylight-White.svg` 的白色 Skylight 图形（36 视框、
+ * 1.8 描边 + 实心两层，路径原文照搬）。脚本只把它按 256 原样栅格化，不再套白底/压黑。
  *
  * 用法（开发机，Electron 是 devDependency）：
  *
@@ -69,12 +68,10 @@ const page = (svg) => `<!doctype html>
 <meta charset="utf-8">
 <style>
   html, body { margin: 0; padding: 0; width: ${SIZE}px; height: ${SIZE}px; background: transparent; overflow: hidden; }
-  .tile { width: ${SIZE}px; height: ${SIZE}px; background: #ffffff; border-radius: 56px; overflow: hidden; }
-  .mark { width: 234px; height: 234px; margin: 11px; filter: brightness(0); }
-  .mark svg { display: block; width: 234px; height: 234px; }
+  svg { display: block; width: ${SIZE}px; height: ${SIZE}px; }
 </style>
 </head>
-<body><div class="tile"><div class="mark">${svg}</div></div></body>
+<body>${svg}</body>
 </html>`;
 
 async function main() {

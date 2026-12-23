@@ -28,6 +28,7 @@ import {
 import { renderRegion } from '../scripts/build-client.mjs';
 import { ACTION_LIST, ACTION_NAMES, EVENT_NAMES } from '../host/protocol.js';
 import { ACTION_PARAMS } from '../host/actions.js';
+import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 
 /**
  * Structural guards for docs/ARCHITECTURE.md.
@@ -842,10 +843,19 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
     .filter((value) => ACTION_LIST.includes(value));
   assert.deepEqual(retyped, [], 'host/actions.js 不许把动作名写成字面量：按族按下标取 protocol.js 的表');
 
+  // 壳专用能力名（action:null, entries:['shell']）同样由能力声明提供唯一来源；
+  // 把它们列为已知名字，避免与公开族同前缀的壳动作（如 serial.configure）被误报。
+  const shellActionNames = DRIVER_REGISTRY.capabilities
+    .filter((capability) => capability.action === null
+      && Array.isArray(capability.entries)
+      && capability.entries.length === 1
+      && capability.entries[0] === 'shell')
+    .map((capability) => capability.name);
   const offenders = PROTOCOL_NAME_SOURCES()
     .flatMap((file) => protocolNameViolations(readFileSync(file, 'utf8'), relOf(file), {
       actionNames: ACTION_LIST,
       eventNames: EVENT_NAMES,
+      shellActionNames,
     }));
   assert.deepEqual([...new Set(offenders)], [], '动作名/事件名只能来自 host/protocol.js 的常量表');
 });

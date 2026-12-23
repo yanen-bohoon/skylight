@@ -1,0 +1,1514 @@
+openocd.exe : Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26)
+所在位置 行:1 字符: 193
++ ... d\scripts'; & $ocd -s $s -d3 -c 'telnet_port 0' -c 'gdb_port 0' -c 't ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Open On-Chip De...24-03-18-18:26):String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+Licensed under GNU GPL v2
+For bug reports, read
+	http://openocd.org/doc/doxygen/bugs.html
+User : 3 4 options.c:52 configuration_output_handler(): debug_level: 3User : 4 4 options.c:52 configuration_output_hand
+ler(): 
+Debug: 5 4 options.c:346 parse_cmdline_args(): ARGV[0] = "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openo
+cd-esp32\bin\openocd.exe"
+Debug: 6 4 options.c:346 parse_cmdline_args(): ARGV[1] = "-s"
+Debug: 7 4 options.c:346 parse_cmdline_args(): ARGV[2] = "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openo
+cd-esp32\share\openocd\scripts"
+Debug: 8 5 options.c:346 parse_cmdline_args(): ARGV[3] = "-d3"
+Debug: 9 5 options.c:346 parse_cmdline_args(): ARGV[4] = "-c"
+Debug: 10 5 options.c:346 parse_cmdline_args(): ARGV[5] = "telnet_port 0"
+Debug: 11 5 options.c:346 parse_cmdline_args(): ARGV[6] = "-c"
+Debug: 12 5 options.c:346 parse_cmdline_args(): ARGV[7] = "gdb_port 0"
+Debug: 13 5 options.c:346 parse_cmdline_args(): ARGV[8] = "-c"
+Debug: 14 5 options.c:346 parse_cmdline_args(): ARGV[9] = "tcl_port 0"
+Debug: 15 5 options.c:346 parse_cmdline_args(): ARGV[10] = "-f"
+Debug: 16 5 options.c:346 parse_cmdline_args(): ARGV[11] = "board/esp32s3-builtin.cfg"
+Debug: 17 5 options.c:346 parse_cmdline_args(): ARGV[12] = "-c"
+Debug: 18 5 options.c:346 parse_cmdline_args(): ARGV[13] = "init"
+Debug: 19 6 options.c:346 parse_cmdline_args(): ARGV[14] = "-c"
+Debug: 20 6 options.c:346 parse_cmdline_args(): ARGV[15] = "shutdown"
+Debug: 21 6 options.c:233 add_default_dirs(): bindir=/builds/idf/openocd-esp32/_build/../openocd-esp32/bin
+Debug: 22 6 options.c:234 add_default_dirs(): pkgdatadir=/builds/idf/openocd-esp32/_build/../openocd-esp32/share/openoc
+d
+Debug: 23 6 options.c:235 add_default_dirs(): exepath=C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20240318/openocd-e
+sp32/bin
+Debug: 24 6 options.c:236 add_default_dirs(): bin2data=../share/openocd
+Debug: 25 6 configuration.c:33 add_script_search_dir(): adding C:/Users/Administrator/AppData/Roaming/OpenOCD
+Debug: 26 7 configuration.c:33 add_script_search_dir(): adding D:\Cadence\SPB_Data/.config/openocd
+Debug: 27 7 configuration.c:33 add_script_search_dir(): adding D:\Cadence\SPB_Data/.openocd
+Debug: 28 7 configuration.c:33 add_script_search_dir(): adding C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20240318/
+openocd-esp32/bin/../share/openocd/site
+Debug: 29 7 configuration.c:33 add_script_search_dir(): adding C:/Espressif/tools/openocd-esp32/v0.12.0-esp32-20240318/
+openocd-esp32/bin/../share/openocd/scripts
+Debug: 30 8 command.c:152 script_debug(): command - telnet_port 0
+Debug: 31 8 command.c:152 script_debug(): command - gdb_port 0
+Debug: 32 8 command.c:152 script_debug(): command - tcl_port 0
+Debug: 33 8 command.c:152 script_debug(): command - ocd_find board/esp32s3-builtin.cfg
+Debug: 34 9 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32
+\share\openocd\scripts/board/esp32s3-builtin.cfg
+Debug: 35 16 command.c:152 script_debug(): command - ocd_find interface/esp_usb_jtag.cfg
+Debug: 36 17 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/interface/esp_usb_jtag.cfg
+Debug: 37 19 command.c:152 script_debug(): command - adapter driver esp_usb_jtag
+Info : 38 20 transport.c:106 allow_transports(): only one transport option; autoselecting 'jtag'
+Debug: 39 23 command.c:152 script_debug(): command - espusbjtag vid_pid 0x303a 0x1001
+Info : 40 23 esp_usb_jtag.c:901 esp_usb_jtag_vid_pid(): esp_usb_jtag: VID set to 0x303a and PID to 0x1001
+Debug: 41 24 command.c:152 script_debug(): command - espusbjtag caps_descriptor 0x2000
+Info : 42 24 esp_usb_jtag.c:912 esp_usb_jtag_caps_descriptor(): esp_usb_jtag: capabilities descriptor set to 0x2000
+Debug: 43 25 command.c:152 script_debug(): command - adapter speed 40000
+Debug: 44 25 adapter.c:250 adapter_config_khz(): handle adapter khz
+Debug: 45 26 adapter.c:214 adapter_khz_to_speed(): convert khz to adapter specific speed value
+Debug: 46 26 adapter.c:214 adapter_khz_to_speed(): convert khz to adapter specific speed value
+Debug: 47 27 command.c:152 script_debug(): command - ocd_find target/esp32s3.cfg
+Debug: 48 28 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/target/esp32s3.cfg
+Debug: 49 29 command.c:152 script_debug(): command - ocd_find target/esp_common.cfg
+Debug: 50 30 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/target/esp_common.cfg
+Debug: 51 31 command.c:152 script_debug(): command - ocd_find bitsbytes.tcl
+Debug: 52 31 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/bitsbytes.tcl
+Debug: 53 31 command.c:152 script_debug(): command - ocd_find memory.tcl
+Debug: 54 32 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/memory.tcl
+Debug: 55 32 command.c:152 script_debug(): command - ocd_find mmr_helpers.tcl
+Debug: 56 32 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/mmr_helpers.tcl
+Debug: 57 33 command.c:152 script_debug(): command - ocd_find target/esp_version.cfg
+Debug: 58 33 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp3
+2\share\openocd\scripts/target/esp_version.cfg
+Debug: 59 34 command.c:152 script_debug(): command - version
+Debug: 60 34 command.c:152 script_debug(): command - add_help_text program_esp write an image to flash, address is only
+ required for binary images. verify, reset, exit, compress, restore_clock and encrypt are optional
+Debug: 61 35 command.c:152 script_debug(): command - add_usage_text program_esp <filename> [address] [verify] [reset] [
+exit] [compress] [no_clock_boost] [restore_clock] [encrypt]
+Debug: 62 35 command.c:152 script_debug(): command - add_help_text program_esp_bins write all the images at address spe
+cified in flasher_args.json generated while building idf project
+Debug: 63 35 command.c:152 script_debug(): command - add_usage_text program_esp_bins <build_dir> flasher_args.json [ver
+ify] [reset] [exit] [compress] [no_clock_boost] [restore_clock]
+Debug: 64 36 command.c:152 script_debug(): command - add_help_text esp_get_mac Print MAC address of the chip. Use a `fo
+rmat` argument to return formatted MAC value
+Debug: 65 36 command.c:152 script_debug(): command - add_usage_text esp_get_mac [format]
+Debug: 66 37 command.c:152 script_debug(): command - jtag newtap esp32s3 cpu0 -irlen 5 -expected-id 0x120034e5
+Debug: 67 37 tcl.c:402 handle_jtag_newtap_args(): Creating New Tap, Chip: esp32s3, Tap: cpu0, Dotted: esp32s3.cpu0, 4 p
+arams
+Debug: 68 38 core.c:1476 jtag_tap_init(): Created Tap: esp32s3.cpu0 @ abs position 0, irlen 5, capture: 0x1 mask: 0x3
+Debug: 69 38 command.c:152 script_debug(): command - jtag newtap esp32s3 cpu1 -irlen 5 -expected-id 0x120034e5
+Debug: 70 38 tcl.c:402 handle_jtag_newtap_args(): Creating New Tap, Chip: esp32s3, Tap: cpu1, Dotted: esp32s3.cpu1, 4 p
+arams
+Debug: 71 38 core.c:1476 jtag_tap_init(): Created Tap: esp32s3.cpu1 @ abs position 1, irlen 5, capture: 0x1 mask: 0x3
+Debug: 72 39 command.c:152 script_debug(): command - target create esp32s3.cpu0 esp32s3 -chain-position esp32s3.cpu0 -c
+oreid 0 -rtos FreeRTOS
+Debug: 73 39 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 74 39 FreeRTOS.c:1431 freertos_create(): freertos_create
+Debug: 75 39 command.c:258 register_command(): command 'esp' is already registered
+Debug: 76 39 command.c:258 register_command(): command 'esp32s3.cpu0 esp' is already registered
+Debug: 77 40 command.c:152 script_debug(): command - target create esp32s3.cpu1 esp32s3 -chain-position esp32s3.cpu1 -c
+oreid 1 -rtos FreeRTOS
+Debug: 78 40 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 79 40 FreeRTOS.c:1431 freertos_create(): freertos_create
+Debug: 80 40 command.c:258 register_command(): command 'xtensa' is already registered
+Debug: 81 41 command.c:258 register_command(): command 'xtensa xtdef' is already registered
+Debug: 82 41 command.c:258 register_command(): command 'xtensa xtopt' is already registered
+Debug: 83 41 command.c:258 register_command(): command 'xtensa xtmem' is already registered
+Debug: 84 41 command.c:258 register_command(): command 'xtensa xtmmu' is already registered
+Debug: 85 41 command.c:258 register_command(): command 'xtensa xtmpu' is already registered
+Debug: 86 41 command.c:258 register_command(): command 'xtensa xtreg' is already registered
+Debug: 87 42 command.c:258 register_command(): command 'xtensa xtregs' is already registered
+Debug: 88 42 command.c:258 register_command(): command 'xtensa xtregfmt' is already registered
+Debug: 89 42 command.c:258 register_command(): command 'xtensa set_permissive' is already registered
+Debug: 90 42 command.c:258 register_command(): command 'xtensa maskisr' is already registered
+Debug: 91 42 command.c:258 register_command(): command 'xtensa smpbreak' is already registered
+Debug: 92 42 command.c:258 register_command(): command 'xtensa perfmon_enable' is already registered
+Debug: 93 42 command.c:258 register_command(): command 'xtensa perfmon_dump' is already registered
+Debug: 94 43 command.c:258 register_command(): command 'xtensa tracestart' is already registered
+Debug: 95 43 command.c:258 register_command(): command 'xtensa tracestop' is already registered
+Debug: 96 43 command.c:258 register_command(): command 'xtensa tracedump' is already registered
+Debug: 97 43 command.c:258 register_command(): command 'esp' is already registered
+Debug: 98 43 command.c:258 register_command(): command 'esp gdb_detach_handler' is already registered
+Debug: 99 43 command.c:258 register_command(): command 'esp' is already registered
+Debug: 100 44 command.c:258 register_command(): command 'esp apptrace' is already registered
+Debug: 101 44 command.c:258 register_command(): command 'esp sysview' is already registered
+Debug: 102 44 command.c:258 register_command(): command 'esp sysview_mcore' is already registered
+Debug: 103 44 command.c:258 register_command(): command 'esp gcov' is already registered
+Debug: 104 44 command.c:258 register_command(): command 'esp32' is already registered
+Debug: 105 44 command.c:258 register_command(): command 'esp32 smp' is already registered
+Debug: 106 45 command.c:258 register_command(): command 'esp32 smp_gdb' is already registered
+Debug: 107 45 command.c:258 register_command(): command 'arm' is already registered
+Debug: 108 45 command.c:258 register_command(): command 'arm semihosting' is already registered
+Debug: 109 45 command.c:258 register_command(): command 'arm semihosting_redirect' is already registered
+Debug: 110 45 command.c:258 register_command(): command 'arm semihosting_cmdline' is already registered
+Debug: 111 45 command.c:258 register_command(): command 'arm semihosting_fileio' is already registered
+Debug: 112 46 command.c:258 register_command(): command 'arm semihosting_resexit' is already registered
+Debug: 113 46 command.c:258 register_command(): command 'arm semihosting_read_user_param' is already registered
+Debug: 114 46 command.c:258 register_command(): command 'arm semihosting_basedir' is already registered
+Debug: 115 46 command.c:258 register_command(): command 'esp32s3.cpu1 esp' is already registered
+Debug: 116 47 command.c:152 script_debug(): command - target smp esp32s3.cpu0 esp32s3.cpu1
+Debug: 117 47 target.c:6018 handle_target_smp(): 2
+Debug: 118 47 target.c:5974 create_target_list_node(): esp32s3.cpu0 
+Debug: 119 47 target.c:5974 create_target_list_node(): esp32s3.cpu1 
+Debug: 120 47 command.c:152 script_debug(): command - esp32s3.cpu0 configure -work-area-phys 0x3FC9C000 -work-area-virt
+ 0x3FC9C000 -work-area-size 0x24000 -work-area-backup 1
+Debug: 121 47 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 122 47 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 123 48 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 124 48 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 125 48 command.c:152 script_debug(): command - flash bank esp32s3.cpu0.flash esp32s3 0x0 0 0 0 esp32s3.cpu0
+Debug: 126 48 command.c:258 register_command(): command 'esp' is already registered
+Debug: 127 48 tcl.c:1307 handle_flash_bank_command(): 'esp32s3' driver usage field missing
+Debug: 128 49 command.c:152 script_debug(): command - flash bank esp32s3.cpu0.irom esp32s3 0x0 0 0 0 esp32s3.cpu0
+Debug: 129 49 command.c:258 register_command(): command 'esp' is already registered
+Debug: 130 49 command.c:258 register_command(): command 'esp appimage_offset' is already registered
+Debug: 131 49 command.c:258 register_command(): command 'esp compression' is already registered
+Debug: 132 49 command.c:258 register_command(): command 'esp verify_bank_hash' is already registered
+Debug: 133 49 command.c:258 register_command(): command 'esp flash_stub_clock_boost' is already registered
+Debug: 134 50 command.c:258 register_command(): command 'esp encrypt_binary' is already registered
+Debug: 135 50 command.c:258 register_command(): command 'esp stub_log' is already registered
+Debug: 136 50 command.c:258 register_command(): command 'esp32s3' is already registered
+Debug: 137 50 command.c:258 register_command(): command 'esp32s3 appimage_offset' is already registered
+Debug: 138 50 command.c:258 register_command(): command 'esp32s3 compression' is already registered
+Debug: 139 50 command.c:258 register_command(): command 'esp32s3 verify_bank_hash' is already registered
+Debug: 140 50 command.c:258 register_command(): command 'esp32s3 flash_stub_clock_boost' is already registered
+Debug: 141 50 command.c:258 register_command(): command 'esp32s3 encrypt_binary' is already registered
+Debug: 142 50 command.c:258 register_command(): command 'esp32s3 stub_log' is already registered
+Debug: 143 50 tcl.c:1307 handle_flash_bank_command(): 'esp32s3' driver usage field missing
+Debug: 144 51 command.c:152 script_debug(): command - flash bank esp32s3.cpu0.drom esp32s3 0x0 0 0 0 esp32s3.cpu0
+Debug: 145 51 command.c:258 register_command(): command 'esp' is already registered
+Debug: 146 51 command.c:258 register_command(): command 'esp appimage_offset' is already registered
+Debug: 147 51 command.c:258 register_command(): command 'esp compression' is already registered
+Debug: 148 51 command.c:258 register_command(): command 'esp verify_bank_hash' is already registered
+Debug: 149 51 command.c:258 register_command(): command 'esp flash_stub_clock_boost' is already registered
+Debug: 150 51 command.c:258 register_command(): command 'esp encrypt_binary' is already registered
+Debug: 151 51 command.c:258 register_command(): command 'esp stub_log' is already registered
+Debug: 152 51 command.c:258 register_command(): command 'esp32s3' is already registered
+Debug: 153 51 command.c:258 register_command(): command 'esp32s3 appimage_offset' is already registered
+Debug: 154 51 command.c:258 register_command(): command 'esp32s3 compression' is already registered
+Debug: 155 52 command.c:258 register_command(): command 'esp32s3 verify_bank_hash' is already registered
+Debug: 156 52 command.c:258 register_command(): command 'esp32s3 flash_stub_clock_boost' is already registered
+Debug: 157 52 command.c:258 register_command(): command 'esp32s3 encrypt_binary' is already registered
+Debug: 158 52 command.c:258 register_command(): command 'esp32s3 stub_log' is already registered
+Debug: 159 52 tcl.c:1307 handle_flash_bank_command(): 'esp32s3' driver usage field missing
+Debug: 160 52 command.c:152 script_debug(): command - flash bank esp32s3.cpu1.flash esp32s3 0x0 0 0 0 esp32s3.cpu1
+Debug: 161 52 command.c:258 register_command(): command 'esp' is already registered
+Debug: 162 52 command.c:258 register_command(): command 'esp appimage_offset' is already registered
+Debug: 163 52 command.c:258 register_command(): command 'esp compression' is already registered
+Debug: 164 52 command.c:258 register_command(): command 'esp verify_bank_hash' is already registered
+Debug: 165 52 command.c:258 register_command(): command 'esp flash_stub_clock_boost' is already registered
+Debug: 166 52 command.c:258 register_command(): command 'esp encrypt_binary' is already registered
+Debug: 167 53 command.c:258 register_command(): command 'esp stub_log' is already registered
+Debug: 168 53 command.c:258 register_command(): command 'esp32s3' is already registered
+Debug: 169 53 command.c:258 register_command(): command 'esp32s3 appimage_offset' is already registered
+Debug: 170 53 command.c:258 register_command(): command 'esp32s3 compression' is already registered
+Debug: 171 137 command.c:258 register_command(): command 'esp32s3 verify_bank_hash' is already registered
+Debug: 172 137 command.c:258 register_command(): command 'esp32s3 flash_stub_clock_boost' is already registered
+Debug: 173 137 command.c:258 register_command(): command 'esp32s3 encrypt_binary' is already registered
+Debug: 174 137 command.c:258 register_command(): command 'esp32s3 stub_log' is already registered
+Debug: 175 137 tcl.c:1307 handle_flash_bank_command(): 'esp32s3' driver usage field missing
+Debug: 176 137 command.c:152 script_debug(): command - flash bank esp32s3.cpu1.irom esp32s3 0x0 0 0 0 esp32s3.cpu1
+Debug: 177 138 command.c:258 register_command(): command 'esp' is already registered
+Debug: 178 138 command.c:258 register_command(): command 'esp appimage_offset' is already registered
+Debug: 179 138 command.c:258 register_command(): command 'esp compression' is already registered
+Debug: 180 138 command.c:258 register_command(): command 'esp verify_bank_hash' is already registered
+Debug: 181 138 command.c:258 register_command(): command 'esp flash_stub_clock_boost' is already registered
+Debug: 182 138 command.c:258 register_command(): command 'esp encrypt_binary' is already registered
+Debug: 183 138 command.c:258 register_command(): command 'esp stub_log' is already registered
+Debug: 184 138 command.c:258 register_command(): command 'esp32s3' is already registered
+Debug: 185 138 command.c:258 register_command(): command 'esp32s3 appimage_offset' is already registered
+Debug: 186 138 command.c:258 register_command(): command 'esp32s3 compression' is already registered
+Debug: 187 139 command.c:258 register_command(): command 'esp32s3 verify_bank_hash' is already registered
+Debug: 188 139 command.c:258 register_command(): command 'esp32s3 flash_stub_clock_boost' is already registered
+Debug: 189 139 command.c:258 register_command(): command 'esp32s3 encrypt_binary' is already registered
+Debug: 190 139 command.c:258 register_command(): command 'esp32s3 stub_log' is already registered
+Debug: 191 139 tcl.c:1307 handle_flash_bank_command(): 'esp32s3' driver usage field missing
+Debug: 192 139 command.c:152 script_debug(): command - flash bank esp32s3.cpu1.drom esp32s3 0x0 0 0 0 esp32s3.cpu1
+Debug: 193 139 command.c:258 register_command(): command 'esp' is already registered
+Debug: 194 139 command.c:258 register_command(): command 'esp appimage_offset' is already registered
+Debug: 195 139 command.c:258 register_command(): command 'esp compression' is already registered
+Debug: 196 139 command.c:258 register_command(): command 'esp verify_bank_hash' is already registered
+Debug: 197 140 command.c:258 register_command(): command 'esp flash_stub_clock_boost' is already registered
+Debug: 198 140 command.c:258 register_command(): command 'esp encrypt_binary' is already registered
+Debug: 199 140 command.c:258 register_command(): command 'esp stub_log' is already registered
+Debug: 200 140 command.c:258 register_command(): command 'esp32s3' is already registered
+Debug: 201 140 command.c:258 register_command(): command 'esp32s3 appimage_offset' is already registered
+Debug: 202 140 command.c:258 register_command(): command 'esp32s3 compression' is already registered
+Debug: 203 140 command.c:258 register_command(): command 'esp32s3 verify_bank_hash' is already registered
+Debug: 204 140 command.c:258 register_command(): command 'esp32s3 flash_stub_clock_boost' is already registered
+Debug: 205 140 command.c:258 register_command(): command 'esp32s3 encrypt_binary' is already registered
+Debug: 206 141 command.c:258 register_command(): command 'esp32s3 stub_log' is already registered
+Debug: 207 141 tcl.c:1307 handle_flash_bank_command(): 'esp32s3' driver usage field missing
+Debug: 208 141 command.c:152 script_debug(): command - esp32s3.cpu0 configure -event examine-end 
+		# Need to enable to set 'semihosting_basedir'
+		arm semihosting enable
+		arm semihosting_resexit enable
+		if { [info exists _SEMIHOST_BASEDIR] } {
+			if { $_SEMIHOST_BASEDIR != "" } {
+				arm semihosting_basedir $_SEMIHOST_BASEDIR
+			}
+		}
+	
+Debug: 209 143 command.c:152 script_debug(): command - esp32s3.cpu1 configure -event examine-end 
+			# Need to enable to set 'semihosting_basedir'
+			arm semihosting enable
+			arm semihosting_resexit enable
+			if { [info exists _SEMIHOST_BASEDIR] } {
+				if { $_SEMIHOST_BASEDIR != "" } {
+					arm semihosting_basedir $_SEMIHOST_BASEDIR
+				}
+			}
+		
+Debug: 210 143 command.c:152 script_debug(): command - esp32s3.cpu0 configure -event reset-assert-post 
+		global _ESP_SOC_RESET
+		$_ESP_SOC_RESET
+	
+Debug: 211 144 command.c:152 script_debug(): command - esp32s3.cpu1 configure -event reset-assert-post 
+			global _ESP_SOC_RESET
+			$_ESP_SOC_RESET
+		
+Debug: 212 144 command.c:152 script_debug(): command - esp32s3.cpu0 configure -event gdb-attach 
+		if { $_ESP_SMP_BREAK != 0 } {
+			$_TARGETNAME_0 xtensa smpbreak BreakIn BreakOut
+		}
+		# necessary to auto-probe flash bank when GDB is connected and generate proper memory map
+		halt 1000
+		if { [$_ESP_MEMPROT_IS_ENABLED] } {
+			# 'reset halt' to disable memory protection and allow flasher to work correctly
+			echo "Memory protection is enabled. Reset target to disable it..."
+			reset halt
+		}
+
+		if { $_ESP_ARCH == "riscv" } {
+			# by default mask interrupts while stepping
+			riscv set_maskisr steponly
+		}
+	
+Debug: 213 145 command.c:152 script_debug(): command - esp32s3.cpu1 configure -event gdb-attach 
+			if { $_ESP_SMP_BREAK != 0 } {
+				$_TARGETNAME_1 xtensa smpbreak BreakIn BreakOut
+			}
+			# necessary to auto-probe flash bank when GDB is connected
+			halt 1000
+			if { [$_ESP_MEMPROT_IS_ENABLED] } {
+				# 'reset halt' to disable memory protection and allow flasher to work correctly
+				echo "Memory protection is enabled. Reset target to disable it..."
+				reset halt
+			}
+		
+Debug: 214 147 command.c:152 script_debug(): command - esp32s3.cpu0 configure -event gdb-detach 
+		$_TARGETNAME_0 esp gdb_detach_handler
+	
+Debug: 215 147 command.c:152 script_debug(): command - esp32s3.cpu1 configure -event gdb-detach 
+			$_TARGETNAME_1 esp gdb_detach_handler
+		
+Debug: 216 147 command.c:152 script_debug(): command - esp32s3.cpu0 xtensa maskisr on
+Debug: 217 147 command.c:152 script_debug(): command - esp32s3.cpu0 xtensa smpbreak BreakIn BreakOut
+Debug: 218 148 xtensa.c:886 xtensa_smpbreak_set(): [esp32s3.cpu0] set smpbreak=30000, state=1
+Debug: 219 148 xtensa.c:886 xtensa_smpbreak_set(): [esp32s3.cpu1] set smpbreak=30000, state=1
+Debug: 220 148 command.c:152 script_debug(): command - ocd_find target/xtensa-core-esp32s3.cfg
+Debug: 221 148 configuration.c:88 find_file(): found C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-es
+p32\share\openocd\scripts/target/xtensa-core-esp32s3.cfg
+Debug: 222 149 command.c:152 script_debug(): command - xtensa xtdef LX
+Debug: 223 149 command.c:152 script_debug(): command - xtensa xtopt arnum 64
+Debug: 224 149 command.c:152 script_debug(): command - xtensa xtopt windowed 1
+Debug: 225 150 command.c:152 script_debug(): command - xtensa xtopt exceptions 1
+Debug: 226 150 command.c:152 script_debug(): command - xtensa xtopt hipriints 1
+Debug: 227 150 command.c:152 script_debug(): command - xtensa xtopt intlevels 6
+Debug: 228 150 command.c:152 script_debug(): command - xtensa xtopt excmlevel 3
+Debug: 229 150 command.c:152 script_debug(): command - xtensa xtmem irom 0x42000000 0x2000000
+Debug: 230 150 command.c:152 script_debug(): command - xtensa xtmem irom 0x40000000 0x60000
+Debug: 231 150 command.c:152 script_debug(): command - xtensa xtmem iram 0x40370000 0x70000
+Debug: 232 150 command.c:152 script_debug(): command - xtensa xtmem iram 0x600FE000 0x2000
+Debug: 233 150 command.c:152 script_debug(): command - xtensa xtmem drom 0x3C000000 0x1000000
+Debug: 234 150 command.c:152 script_debug(): command - xtensa xtmem drom 0x3FF00000 0x20000
+Debug: 235 150 command.c:152 script_debug(): command - xtensa xtmem dram 0x3FC88000 0x78000
+Debug: 236 150 command.c:152 script_debug(): command - xtensa xtmem dram 0x600FE000 0x2000
+Debug: 237 151 command.c:152 script_debug(): command - xtensa xtmem dram 0x50000000 0x2000
+Debug: 238 153 command.c:152 script_debug(): command - xtensa xtmem dram 0x60000000 0x10000000
+Debug: 239 153 command.c:152 script_debug(): command - xtensa xtopt debuglevel 6
+Debug: 240 154 command.c:152 script_debug(): command - xtensa xtopt ibreaknum 2
+Debug: 241 154 command.c:152 script_debug(): command - xtensa xtopt dbreaknum 2
+Debug: 242 154 command.c:152 script_debug(): command - xtensa xtopt tracemem 0x4000
+Debug: 243 154 command.c:152 script_debug(): command - xtensa xtopt tracememrev 0
+Debug: 244 154 command.c:152 script_debug(): command - xtensa xtopt perfcount 2
+Debug: 245 154 command.c:152 script_debug(): command - xtensa xtregs 228
+Debug: 246 154 command.c:152 script_debug(): command - xtensa xtregfmt contiguous 128
+Debug: 247 154 command.c:152 script_debug(): command - xtensa xtreg pc 0x0020
+Debug: 248 154 command.c:152 script_debug(): command - xtensa xtreg ar0 0x0100
+Debug: 249 154 command.c:152 script_debug(): command - xtensa xtreg ar1 0x0101
+Debug: 250 154 command.c:152 script_debug(): command - xtensa xtreg ar2 0x0102
+Debug: 251 154 command.c:152 script_debug(): command - xtensa xtreg ar3 0x0103
+Debug: 252 155 command.c:152 script_debug(): command - xtensa xtreg ar4 0x0104
+Debug: 253 155 command.c:152 script_debug(): command - xtensa xtreg ar5 0x0105
+Debug: 254 155 command.c:152 script_debug(): command - xtensa xtreg ar6 0x0106
+Debug: 255 155 command.c:152 script_debug(): command - xtensa xtreg ar7 0x0107
+Debug: 256 155 command.c:152 script_debug(): command - xtensa xtreg ar8 0x0108
+Debug: 257 155 command.c:152 script_debug(): command - xtensa xtreg ar9 0x0109
+Debug: 258 155 command.c:152 script_debug(): command - xtensa xtreg ar10 0x010a
+Debug: 259 155 command.c:152 script_debug(): command - xtensa xtreg ar11 0x010b
+Debug: 260 155 command.c:152 script_debug(): command - xtensa xtreg ar12 0x010c
+Debug: 261 155 command.c:152 script_debug(): command - xtensa xtreg ar13 0x010d
+Debug: 262 155 command.c:152 script_debug(): command - xtensa xtreg ar14 0x010e
+Debug: 263 155 command.c:152 script_debug(): command - xtensa xtreg ar15 0x010f
+Debug: 264 156 command.c:152 script_debug(): command - xtensa xtreg ar16 0x0110
+Debug: 265 156 command.c:152 script_debug(): command - xtensa xtreg ar17 0x0111
+Debug: 266 156 command.c:152 script_debug(): command - xtensa xtreg ar18 0x0112
+Debug: 267 156 command.c:152 script_debug(): command - xtensa xtreg ar19 0x0113
+Debug: 268 156 command.c:152 script_debug(): command - xtensa xtreg ar20 0x0114
+Debug: 269 156 command.c:152 script_debug(): command - xtensa xtreg ar21 0x0115
+Debug: 270 156 command.c:152 script_debug(): command - xtensa xtreg ar22 0x0116
+Debug: 271 156 command.c:152 script_debug(): command - xtensa xtreg ar23 0x0117
+Debug: 272 156 command.c:152 script_debug(): command - xtensa xtreg ar24 0x0118
+Debug: 273 156 command.c:152 script_debug(): command - xtensa xtreg ar25 0x0119
+Debug: 274 156 command.c:152 script_debug(): command - xtensa xtreg ar26 0x011a
+Debug: 275 156 command.c:152 script_debug(): command - xtensa xtreg ar27 0x011b
+Debug: 276 156 command.c:152 script_debug(): command - xtensa xtreg ar28 0x011c
+Debug: 277 157 command.c:152 script_debug(): command - xtensa xtreg ar29 0x011d
+Debug: 278 157 command.c:152 script_debug(): command - xtensa xtreg ar30 0x011e
+Debug: 279 157 command.c:152 script_debug(): command - xtensa xtreg ar31 0x011f
+Debug: 280 157 command.c:152 script_debug(): command - xtensa xtreg ar32 0x0120
+Debug: 281 157 command.c:152 script_debug(): command - xtensa xtreg ar33 0x0121
+Debug: 282 157 command.c:152 script_debug(): command - xtensa xtreg ar34 0x0122
+Debug: 283 157 command.c:152 script_debug(): command - xtensa xtreg ar35 0x0123
+Debug: 284 157 command.c:152 script_debug(): command - xtensa xtreg ar36 0x0124
+Debug: 285 157 command.c:152 script_debug(): command - xtensa xtreg ar37 0x0125
+Debug: 286 157 command.c:152 script_debug(): command - xtensa xtreg ar38 0x0126
+Debug: 287 158 command.c:152 script_debug(): command - xtensa xtreg ar39 0x0127
+Debug: 288 167 command.c:152 script_debug(): command - xtensa xtreg ar40 0x0128
+Debug: 289 167 command.c:152 script_debug(): command - xtensa xtreg ar41 0x0129
+Debug: 290 167 command.c:152 script_debug(): command - xtensa xtreg ar42 0x012a
+Debug: 291 167 command.c:152 script_debug(): command - xtensa xtreg ar43 0x012b
+Debug: 292 167 command.c:152 script_debug(): command - xtensa xtreg ar44 0x012c
+Debug: 293 167 command.c:152 script_debug(): command - xtensa xtreg ar45 0x012d
+Debug: 294 167 command.c:152 script_debug(): command - xtensa xtreg ar46 0x012e
+Debug: 295 167 command.c:152 script_debug(): command - xtensa xtreg ar47 0x012f
+Debug: 296 167 command.c:152 script_debug(): command - xtensa xtreg ar48 0x0130
+Debug: 297 167 command.c:152 script_debug(): command - xtensa xtreg ar49 0x0131
+Debug: 298 168 command.c:152 script_debug(): command - xtensa xtreg ar50 0x0132
+Debug: 299 168 command.c:152 script_debug(): command - xtensa xtreg ar51 0x0133
+Debug: 300 168 command.c:152 script_debug(): command - xtensa xtreg ar52 0x0134
+Debug: 301 168 command.c:152 script_debug(): command - xtensa xtreg ar53 0x0135
+Debug: 302 168 command.c:152 script_debug(): command - xtensa xtreg ar54 0x0136
+Debug: 303 168 command.c:152 script_debug(): command - xtensa xtreg ar55 0x0137
+Debug: 304 168 command.c:152 script_debug(): command - xtensa xtreg ar56 0x0138
+Debug: 305 168 command.c:152 script_debug(): command - xtensa xtreg ar57 0x0139
+Debug: 306 168 command.c:152 script_debug(): command - xtensa xtreg ar58 0x013a
+Debug: 307 168 command.c:152 script_debug(): command - xtensa xtreg ar59 0x013b
+Debug: 308 168 command.c:152 script_debug(): command - xtensa xtreg ar60 0x013c
+Debug: 309 168 command.c:152 script_debug(): command - xtensa xtreg ar61 0x013d
+Debug: 310 168 command.c:152 script_debug(): command - xtensa xtreg ar62 0x013e
+Debug: 311 169 command.c:152 script_debug(): command - xtensa xtreg ar63 0x013f
+Debug: 312 169 command.c:152 script_debug(): command - xtensa xtreg lbeg 0x0200
+Debug: 313 169 command.c:152 script_debug(): command - xtensa xtreg lend 0x0201
+Debug: 314 169 command.c:152 script_debug(): command - xtensa xtreg lcount 0x0202
+Debug: 315 169 command.c:152 script_debug(): command - xtensa xtreg sar 0x0203
+Debug: 316 169 command.c:152 script_debug(): command - xtensa xtreg windowbase 0x0248
+Debug: 317 169 command.c:152 script_debug(): command - xtensa xtreg windowstart 0x0249
+Debug: 318 169 command.c:152 script_debug(): command - xtensa xtreg configid0 0x02b0
+Debug: 319 169 command.c:152 script_debug(): command - xtensa xtreg configid1 0x02d0
+Debug: 320 169 command.c:152 script_debug(): command - xtensa xtreg ps 0x02e6
+Debug: 321 169 command.c:152 script_debug(): command - xtensa xtreg threadptr 0x03e7
+Debug: 322 169 command.c:152 script_debug(): command - xtensa xtreg br 0x0204
+Debug: 323 169 command.c:152 script_debug(): command - xtensa xtreg scompare1 0x020c
+Debug: 324 170 command.c:152 script_debug(): command - xtensa xtreg acclo 0x0210
+Debug: 325 170 command.c:152 script_debug(): command - xtensa xtreg acchi 0x0211
+Debug: 326 170 command.c:152 script_debug(): command - xtensa xtreg m0 0x0220
+Debug: 327 170 command.c:152 script_debug(): command - xtensa xtreg m1 0x0221
+Debug: 328 170 command.c:152 script_debug(): command - xtensa xtreg m2 0x0222
+Debug: 329 170 command.c:152 script_debug(): command - xtensa xtreg m3 0x0223
+Debug: 330 170 command.c:152 script_debug(): command - xtensa xtreg gpio_out 0x030c
+Debug: 331 170 command.c:152 script_debug(): command - xtensa xtreg f0 0x0030
+Debug: 332 170 command.c:152 script_debug(): command - xtensa xtreg f1 0x0031
+Debug: 333 170 command.c:152 script_debug(): command - xtensa xtreg f2 0x0032
+Debug: 334 170 command.c:152 script_debug(): command - xtensa xtreg f3 0x0033
+Debug: 335 170 command.c:152 script_debug(): command - xtensa xtreg f4 0x0034
+Debug: 336 170 command.c:152 script_debug(): command - xtensa xtreg f5 0x0035
+Debug: 337 171 command.c:152 script_debug(): command - xtensa xtreg f6 0x0036
+Debug: 338 171 command.c:152 script_debug(): command - xtensa xtreg f7 0x0037
+Debug: 339 175 command.c:152 script_debug(): command - xtensa xtreg f8 0x0038
+Debug: 340 175 command.c:152 script_debug(): command - xtensa xtreg f9 0x0039
+Debug: 341 175 command.c:152 script_debug(): command - xtensa xtreg f10 0x003a
+Debug: 342 175 command.c:152 script_debug(): command - xtensa xtreg f11 0x003b
+Debug: 343 175 command.c:152 script_debug(): command - xtensa xtreg f12 0x003c
+Debug: 344 175 command.c:152 script_debug(): command - xtensa xtreg f13 0x003d
+Debug: 345 176 command.c:152 script_debug(): command - xtensa xtreg f14 0x003e
+Debug: 346 176 command.c:152 script_debug(): command - xtensa xtreg f15 0x003f
+Debug: 347 176 command.c:152 script_debug(): command - xtensa xtreg fcr 0x03e8
+Debug: 348 176 command.c:152 script_debug(): command - xtensa xtreg fsr 0x03e9
+Debug: 349 176 command.c:152 script_debug(): command - xtensa xtreg accx_0 0x0300
+Debug: 350 176 command.c:152 script_debug(): command - xtensa xtreg accx_1 0x0301
+Debug: 351 176 command.c:152 script_debug(): command - xtensa xtreg qacc_h_0 0x0302
+Debug: 352 176 command.c:152 script_debug(): command - xtensa xtreg qacc_h_1 0x0303
+Debug: 353 176 command.c:152 script_debug(): command - xtensa xtreg qacc_h_2 0x0304
+Debug: 354 176 command.c:152 script_debug(): command - xtensa xtreg qacc_h_3 0x0305
+Debug: 355 176 command.c:152 script_debug(): command - xtensa xtreg qacc_h_4 0x0306
+Debug: 356 176 command.c:152 script_debug(): command - xtensa xtreg qacc_l_0 0x0307
+Debug: 357 176 command.c:152 script_debug(): command - xtensa xtreg qacc_l_1 0x0308
+Debug: 358 177 command.c:152 script_debug(): command - xtensa xtreg qacc_l_2 0x0309
+Debug: 359 177 command.c:152 script_debug(): command - xtensa xtreg qacc_l_3 0x030a
+Debug: 360 177 command.c:152 script_debug(): command - xtensa xtreg qacc_l_4 0x030b
+Debug: 361 177 command.c:152 script_debug(): command - xtensa xtreg sar_byte 0x030d
+Debug: 362 177 command.c:152 script_debug(): command - xtensa xtreg fft_bit_width 0x030e
+Debug: 363 177 command.c:152 script_debug(): command - xtensa xtreg ua_state_0 0x030f
+Debug: 364 178 command.c:152 script_debug(): command - xtensa xtreg ua_state_1 0x0310
+Debug: 365 178 command.c:152 script_debug(): command - xtensa xtreg ua_state_2 0x0311
+Debug: 366 178 command.c:152 script_debug(): command - xtensa xtreg ua_state_3 0x0312
+Debug: 367 178 command.c:152 script_debug(): command - xtensa xtreg q0 0x1008
+Debug: 368 178 command.c:152 script_debug(): command - xtensa xtreg q1 0x1009
+Debug: 369 178 command.c:152 script_debug(): command - xtensa xtreg q2 0x100a
+Debug: 370 179 command.c:152 script_debug(): command - xtensa xtreg q3 0x100b
+Debug: 371 179 command.c:152 script_debug(): command - xtensa xtreg q4 0x100c
+Debug: 372 179 command.c:152 script_debug(): command - xtensa xtreg q5 0x100d
+Debug: 373 179 command.c:152 script_debug(): command - xtensa xtreg q6 0x100e
+Debug: 374 179 command.c:152 script_debug(): command - xtensa xtreg q7 0x100f
+Debug: 375 179 command.c:152 script_debug(): command - xtensa xtreg mmid 0x0259
+Debug: 376 179 command.c:152 script_debug(): command - xtensa xtreg ibreakenable 0x0260
+Debug: 377 180 command.c:152 script_debug(): command - xtensa xtreg memctl 0x0261
+Debug: 378 180 command.c:152 script_debug(): command - xtensa xtreg atomctl 0x0263
+Debug: 379 180 command.c:152 script_debug(): command - xtensa xtreg ddr 0x0268
+Debug: 380 180 command.c:152 script_debug(): command - xtensa xtreg ibreaka0 0x0280
+Debug: 381 180 command.c:152 script_debug(): command - xtensa xtreg ibreaka1 0x0281
+Debug: 382 180 command.c:152 script_debug(): command - xtensa xtreg dbreaka0 0x0290
+Debug: 383 180 command.c:152 script_debug(): command - xtensa xtreg dbreaka1 0x0291
+Debug: 384 180 command.c:152 script_debug(): command - xtensa xtreg dbreakc0 0x02a0
+Debug: 385 181 command.c:152 script_debug(): command - xtensa xtreg dbreakc1 0x02a1
+Debug: 386 181 command.c:152 script_debug(): command - xtensa xtreg epc1 0x02b1
+Debug: 387 181 command.c:152 script_debug(): command - xtensa xtreg epc2 0x02b2
+Debug: 388 185 command.c:152 script_debug(): command - xtensa xtreg epc3 0x02b3
+Debug: 389 185 command.c:152 script_debug(): command - xtensa xtreg epc4 0x02b4
+Debug: 390 185 command.c:152 script_debug(): command - xtensa xtreg epc5 0x02b5
+Debug: 391 185 command.c:152 script_debug(): command - xtensa xtreg epc6 0x02b6
+Debug: 392 186 command.c:152 script_debug(): command - xtensa xtreg epc7 0x02b7
+Debug: 393 186 command.c:152 script_debug(): command - xtensa xtreg depc 0x02c0
+Debug: 394 186 command.c:152 script_debug(): command - xtensa xtreg eps2 0x02c2
+Debug: 395 186 command.c:152 script_debug(): command - xtensa xtreg eps3 0x02c3
+Debug: 396 186 command.c:152 script_debug(): command - xtensa xtreg eps4 0x02c4
+Debug: 397 186 command.c:152 script_debug(): command - xtensa xtreg eps5 0x02c5
+Debug: 398 186 command.c:152 script_debug(): command - xtensa xtreg eps6 0x02c6
+Debug: 399 186 xtensa.c:3914 xtensa_cmd_xtreg_do(): Setting PS (eps6) index to 172
+Debug: 400 187 xtensa.c:3914 xtensa_cmd_xtreg_do(): Setting PS (eps6) index to 172
+Debug: 401 187 command.c:152 script_debug(): command - xtensa xtreg eps7 0x02c7
+Debug: 402 187 command.c:152 script_debug(): command - xtensa xtreg excsave1 0x02d1
+Debug: 403 187 command.c:152 script_debug(): command - xtensa xtreg excsave2 0x02d2
+Debug: 404 187 command.c:152 script_debug(): command - xtensa xtreg excsave3 0x02d3
+Debug: 405 187 command.c:152 script_debug(): command - xtensa xtreg excsave4 0x02d4
+Debug: 406 187 command.c:152 script_debug(): command - xtensa xtreg excsave5 0x02d5
+Debug: 407 187 command.c:152 script_debug(): command - xtensa xtreg excsave6 0x02d6
+Debug: 408 187 command.c:152 script_debug(): command - xtensa xtreg excsave7 0x02d7
+Debug: 409 188 command.c:152 script_debug(): command - xtensa xtreg cpenable 0x02e0
+Debug: 410 188 command.c:152 script_debug(): command - xtensa xtreg interrupt 0x02e2
+Debug: 411 188 command.c:152 script_debug(): command - xtensa xtreg intset 0x02e2
+Debug: 412 188 command.c:152 script_debug(): command - xtensa xtreg intclear 0x02e3
+Debug: 413 188 command.c:152 script_debug(): command - xtensa xtreg intenable 0x02e4
+Debug: 414 188 command.c:152 script_debug(): command - xtensa xtreg vecbase 0x02e7
+Debug: 415 188 command.c:152 script_debug(): command - xtensa xtreg exccause 0x02e8
+Debug: 416 188 command.c:152 script_debug(): command - xtensa xtreg debugcause 0x02e9
+Debug: 417 189 command.c:152 script_debug(): command - xtensa xtreg ccount 0x02ea
+Debug: 418 189 command.c:152 script_debug(): command - xtensa xtreg prid 0x02eb
+Debug: 419 189 command.c:152 script_debug(): command - xtensa xtreg icount 0x02ec
+Debug: 420 189 command.c:152 script_debug(): command - xtensa xtreg icountlevel 0x02ed
+Debug: 421 189 command.c:152 script_debug(): command - xtensa xtreg excvaddr 0x02ee
+Debug: 422 189 command.c:152 script_debug(): command - xtensa xtreg ccompare0 0x02f0
+Debug: 423 189 command.c:152 script_debug(): command - xtensa xtreg ccompare1 0x02f1
+Debug: 424 189 command.c:152 script_debug(): command - xtensa xtreg ccompare2 0x02f2
+Debug: 425 190 command.c:152 script_debug(): command - xtensa xtreg misc0 0x02f4
+Debug: 426 190 command.c:152 script_debug(): command - xtensa xtreg misc1 0x02f5
+Debug: 427 190 command.c:152 script_debug(): command - xtensa xtreg misc2 0x02f6
+Debug: 428 190 command.c:152 script_debug(): command - xtensa xtreg misc3 0x02f7
+Debug: 429 190 command.c:152 script_debug(): command - xtensa xtreg pwrctl 0x2028
+Debug: 430 190 command.c:152 script_debug(): command - xtensa xtreg pwrstat 0x2029
+Debug: 431 190 command.c:152 script_debug(): command - xtensa xtreg eristat 0x202a
+Debug: 432 190 command.c:152 script_debug(): command - xtensa xtreg cs_itctrl 0x202b
+Debug: 433 191 command.c:152 script_debug(): command - xtensa xtreg cs_claimset 0x202c
+Debug: 434 191 command.c:152 script_debug(): command - xtensa xtreg cs_claimclr 0x202d
+Debug: 435 191 command.c:152 script_debug(): command - xtensa xtreg cs_lockaccess 0x202e
+Debug: 436 192 command.c:152 script_debug(): command - xtensa xtreg cs_lockstatus 0x202f
+Debug: 437 192 command.c:152 script_debug(): command - xtensa xtreg cs_authstatus 0x2030
+Debug: 438 192 command.c:152 script_debug(): command - xtensa xtreg fault_info 0x203f
+Debug: 439 193 command.c:152 script_debug(): command - xtensa xtreg trax_id 0x2040
+Debug: 440 193 command.c:152 script_debug(): command - xtensa xtreg trax_control 0x2041
+Debug: 441 193 command.c:152 script_debug(): command - xtensa xtreg trax_status 0x2042
+Debug: 442 193 command.c:152 script_debug(): command - xtensa xtreg trax_data 0x2043
+Debug: 443 193 command.c:152 script_debug(): command - xtensa xtreg trax_address 0x2044
+Debug: 444 193 command.c:152 script_debug(): command - xtensa xtreg trax_pctrigger 0x2045
+Debug: 445 193 command.c:152 script_debug(): command - xtensa xtreg trax_pcmatch 0x2046
+Debug: 446 193 command.c:152 script_debug(): command - xtensa xtreg trax_delay 0x2047
+Debug: 447 193 command.c:152 script_debug(): command - xtensa xtreg trax_memstart 0x2048
+Debug: 448 193 command.c:152 script_debug(): command - xtensa xtreg trax_memend 0x2049
+Debug: 449 193 command.c:152 script_debug(): command - xtensa xtreg pmg 0x2057
+Debug: 450 194 command.c:152 script_debug(): command - xtensa xtreg pmpc 0x2058
+Debug: 451 194 command.c:152 script_debug(): command - xtensa xtreg pm0 0x2059
+Debug: 452 194 command.c:152 script_debug(): command - xtensa xtreg pm1 0x205a
+Debug: 453 194 command.c:152 script_debug(): command - xtensa xtreg pmctrl0 0x205b
+Debug: 454 194 command.c:152 script_debug(): command - xtensa xtreg pmctrl1 0x205c
+Debug: 455 194 command.c:152 script_debug(): command - xtensa xtreg pmstat0 0x205d
+Debug: 456 194 command.c:152 script_debug(): command - xtensa xtreg pmstat1 0x205e
+Debug: 457 194 command.c:152 script_debug(): command - xtensa xtreg ocdid 0x205f
+Debug: 458 195 command.c:152 script_debug(): command - xtensa xtreg ocd_dcrclr 0x2060
+Debug: 459 195 command.c:152 script_debug(): command - xtensa xtreg ocd_dcrset 0x2061
+Debug: 460 195 command.c:152 script_debug(): command - xtensa xtreg ocd_dsr 0x2062
+Debug: 461 195 command.c:152 script_debug(): command - xtensa xtreg a0 0x0000
+Debug: 462 195 command.c:152 script_debug(): command - xtensa xtreg a1 0x0001
+Debug: 463 195 command.c:152 script_debug(): command - xtensa xtreg a2 0x0002
+Debug: 464 195 command.c:152 script_debug(): command - xtensa xtreg a3 0x0003
+Debug: 465 195 command.c:152 script_debug(): command - xtensa xtreg a4 0x0004
+Debug: 466 195 command.c:152 script_debug(): command - xtensa xtreg a5 0x0005
+Debug: 467 195 command.c:152 script_debug(): command - xtensa xtreg a6 0x0006
+Debug: 468 196 command.c:152 script_debug(): command - xtensa xtreg a7 0x0007
+Debug: 469 196 command.c:152 script_debug(): command - xtensa xtreg a8 0x0008
+Debug: 470 196 command.c:152 script_debug(): command - xtensa xtreg a9 0x0009
+Debug: 471 196 command.c:152 script_debug(): command - xtensa xtreg a10 0x000a
+Debug: 472 196 command.c:152 script_debug(): command - xtensa xtreg a11 0x000b
+Debug: 473 196 command.c:152 script_debug(): command - xtensa xtreg a12 0x000c
+Debug: 474 196 command.c:152 script_debug(): command - xtensa xtreg a13 0x000d
+Debug: 475 196 command.c:152 script_debug(): command - xtensa xtreg a14 0x000e
+Debug: 476 196 command.c:152 script_debug(): command - xtensa xtreg a15 0x000f
+Debug: 477 196 command.c:152 script_debug(): command - init
+Debug: 478 196 command.c:152 script_debug(): command - target init
+Debug: 479 196 command.c:152 script_debug(): command - target names
+Debug: 480 197 command.c:152 script_debug(): command - esp32s3.cpu0 cget -event gdb-flash-erase-start
+Debug: 481 197 command.c:152 script_debug(): command - esp32s3.cpu0 configure -event gdb-flash-erase-start reset init
+Debug: 482 197 command.c:152 script_debug(): command - esp32s3.cpu0 cget -event gdb-flash-write-end
+Debug: 483 197 command.c:152 script_debug(): command - esp32s3.cpu0 configure -event gdb-flash-write-end reset halt
+Debug: 484 200 command.c:152 script_debug(): command - esp32s3.cpu0 cget -event gdb-attach
+Debug: 485 200 command.c:152 script_debug(): command - esp32s3.cpu1 cget -event gdb-flash-erase-start
+Debug: 486 200 command.c:152 script_debug(): command - esp32s3.cpu1 configure -event gdb-flash-erase-start reset init
+Debug: 487 200 command.c:152 script_debug(): command - esp32s3.cpu1 cget -event gdb-flash-write-end
+Debug: 488 201 command.c:152 script_debug(): command - esp32s3.cpu1 configure -event gdb-flash-write-end reset halt
+Debug: 489 201 command.c:152 script_debug(): command - esp32s3.cpu1 cget -event gdb-attach
+Debug: 490 201 target.c:1593 handle_target_init_command(): Initializing targets...
+Debug: 491 201 xtensa.c:2932 xtensa_build_reg_cache(): [esp32s3.cpu0] xtensa->total_regs_num 228 reg_list_size 228 xten
+sa->dbregs_num 8291
+Debug: 492 203 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pc              , 
+dbreg_num 0x02ff
+Debug: 493 203 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar0             , 
+dbreg_num 0x0100
+Debug: 494 203 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar1             , 
+dbreg_num 0x0101
+Debug: 495 203 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar2             , 
+dbreg_num 0x0102
+Debug: 496 203 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar3             , 
+dbreg_num 0x0103
+Debug: 497 203 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar4             , 
+dbreg_num 0x0104
+Debug: 498 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar5             , 
+dbreg_num 0x0105
+Debug: 499 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar6             , 
+dbreg_num 0x0106
+Debug: 500 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar7             , 
+dbreg_num 0x0107
+Debug: 501 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar8             , 
+dbreg_num 0x0108
+Debug: 502 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar9             , 
+dbreg_num 0x0109
+Debug: 503 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar10            , 
+dbreg_num 0x010a
+Debug: 504 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar11            , 
+dbreg_num 0x010b
+Debug: 505 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar12            , 
+dbreg_num 0x010c
+Debug: 506 204 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar13            , 
+dbreg_num 0x010d
+Debug: 507 205 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar14            , 
+dbreg_num 0x010e
+Debug: 508 205 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar15            , 
+dbreg_num 0x010f
+Debug: 509 205 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar16            , 
+dbreg_num 0x0110
+Debug: 510 205 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar17            , 
+dbreg_num 0x0111
+Debug: 511 205 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar18            , 
+dbreg_num 0x0112
+Debug: 512 205 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar19            , 
+dbreg_num 0x0113
+Debug: 513 206 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar20            , 
+dbreg_num 0x0114
+Debug: 514 206 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar21            , 
+dbreg_num 0x0115
+Debug: 515 206 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar22            , 
+dbreg_num 0x0116
+Debug: 516 207 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar23            , 
+dbreg_num 0x0117
+Debug: 517 207 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar24            , 
+dbreg_num 0x0118
+Debug: 518 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar25            , 
+dbreg_num 0x0119
+Debug: 519 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar26            , 
+dbreg_num 0x011a
+Debug: 520 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar27            , 
+dbreg_num 0x011b
+Debug: 521 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar28            , 
+dbreg_num 0x011c
+Debug: 522 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar29            , 
+dbreg_num 0x011d
+Debug: 523 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar30            , 
+dbreg_num 0x011e
+Debug: 524 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar31            , 
+dbreg_num 0x011f
+Debug: 525 208 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar32            , 
+dbreg_num 0x0120
+Debug: 526 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar33            , 
+dbreg_num 0x0121
+Debug: 527 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar34            , 
+dbreg_num 0x0122
+Debug: 528 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar35            , 
+dbreg_num 0x0123
+Debug: 529 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar36            , 
+dbreg_num 0x0124
+Debug: 530 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar37            , 
+dbreg_num 0x0125
+Debug: 531 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar38            , 
+dbreg_num 0x0126
+Debug: 532 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar39            , 
+dbreg_num 0x0127
+Debug: 533 209 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar40            , 
+dbreg_num 0x0128
+Debug: 534 210 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar41            , 
+dbreg_num 0x0129
+Debug: 535 210 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar42            , 
+dbreg_num 0x012a
+Debug: 536 210 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar43            , 
+dbreg_num 0x012b
+Debug: 537 210 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar44            , 
+dbreg_num 0x012c
+Debug: 538 210 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar45            , 
+dbreg_num 0x012d
+Debug: 539 210 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar46            , 
+dbreg_num 0x012e
+Debug: 540 211 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar47            , 
+dbreg_num 0x012f
+Debug: 541 211 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar48            , 
+dbreg_num 0x0130
+Debug: 542 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar49            , 
+dbreg_num 0x0131
+Debug: 543 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar50            , 
+dbreg_num 0x0132
+Debug: 544 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar51            , 
+dbreg_num 0x0133
+Debug: 545 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar52            , 
+dbreg_num 0x0134
+Debug: 546 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar53            , 
+dbreg_num 0x0135
+Debug: 547 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar54            , 
+dbreg_num 0x0136
+Debug: 548 213 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar55            , 
+dbreg_num 0x0137
+Debug: 549 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar56            , 
+dbreg_num 0x0138
+Debug: 550 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar57            , 
+dbreg_num 0x0139
+Debug: 551 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar58            , 
+dbreg_num 0x013a
+Debug: 552 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar59            , 
+dbreg_num 0x013b
+Debug: 553 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar60            , 
+dbreg_num 0x013c
+Debug: 554 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar61            , 
+dbreg_num 0x013d
+Debug: 555 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar62            , 
+dbreg_num 0x013e
+Debug: 556 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ar63            , 
+dbreg_num 0x013f
+Debug: 557 214 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: lbeg            , 
+dbreg_num 0x0200
+Debug: 558 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: lend            , 
+dbreg_num 0x0201
+Debug: 559 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: lcount          , 
+dbreg_num 0x0202
+Debug: 560 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: sar             , 
+dbreg_num 0x0203
+Debug: 561 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: windowbase      , 
+dbreg_num 0x0248
+Debug: 562 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: windowstart     , 
+dbreg_num 0x0249
+Debug: 563 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: configid0       , 
+dbreg_num 0x02b0
+Debug: 564 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: configid1       , 
+dbreg_num 0x02d0
+Debug: 565 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ps              , 
+dbreg_num 0x02e6
+Debug: 566 215 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: threadptr       , 
+dbreg_num 0x03e7
+Debug: 567 216 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: br              , 
+dbreg_num 0x0204
+Debug: 568 216 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: scompare1       , 
+dbreg_num 0x020c
+Debug: 569 217 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: acclo           , 
+dbreg_num 0x0210
+Debug: 570 217 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: acchi           , 
+dbreg_num 0x0211
+Debug: 571 217 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: m0              , 
+dbreg_num 0x0220
+Debug: 572 217 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: m1              , 
+dbreg_num 0x0221
+Debug: 573 217 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: m2              , 
+dbreg_num 0x0222
+Debug: 574 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: m3              , 
+dbreg_num 0x0223
+Debug: 575 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: gpio_out        , 
+dbreg_num 0x030c
+Debug: 576 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f0              , 
+dbreg_num 0x0030
+Debug: 577 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f1              , 
+dbreg_num 0x0031
+Debug: 578 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f2              , 
+dbreg_num 0x0032
+Debug: 579 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f3              , 
+dbreg_num 0x0033
+Debug: 580 218 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f4              , 
+dbreg_num 0x0034
+Debug: 581 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f5              , 
+dbreg_num 0x0035
+Debug: 582 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f6              , 
+dbreg_num 0x0036
+Debug: 583 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f7              , 
+dbreg_num 0x0037
+Debug: 584 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f8              , 
+dbreg_num 0x0038
+Debug: 585 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f9              , 
+dbreg_num 0x0039
+Debug: 586 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f10             , 
+dbreg_num 0x003a
+Debug: 587 219 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f11             , 
+dbreg_num 0x003b
+Debug: 588 220 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f12             , 
+dbreg_num 0x003c
+Debug: 589 220 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f13             , 
+dbreg_num 0x003d
+Debug: 590 220 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f14             , 
+dbreg_num 0x003e
+Debug: 591 220 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: f15             , 
+dbreg_num 0x003f
+Debug: 592 220 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: fcr             , 
+dbreg_num 0x03e8
+Debug: 593 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: fsr             , 
+dbreg_num 0x03e9
+Debug: 594 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: accx_0          , 
+dbreg_num 0x0300
+Debug: 595 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: accx_1          , 
+dbreg_num 0x0301
+Debug: 596 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_h_0        , 
+dbreg_num 0x0302
+Debug: 597 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_h_1        , 
+dbreg_num 0x0303
+Debug: 598 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_h_2        , 
+dbreg_num 0x0304
+Debug: 599 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_h_3        , 
+dbreg_num 0x0305
+Debug: 600 222 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_h_4        , 
+dbreg_num 0x0306
+Debug: 601 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_l_0        , 
+dbreg_num 0x0307
+Debug: 602 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_l_1        , 
+dbreg_num 0x0308
+Debug: 603 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_l_2        , 
+dbreg_num 0x0309
+Debug: 604 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_l_3        , 
+dbreg_num 0x030a
+Debug: 605 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: qacc_l_4        , 
+dbreg_num 0x030b
+Debug: 606 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: sar_byte        , 
+dbreg_num 0x030d
+Debug: 607 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: fft_bit_width   , 
+dbreg_num 0x030e
+Debug: 608 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ua_state_0      , 
+dbreg_num 0x030f
+Debug: 609 223 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ua_state_1      , 
+dbreg_num 0x0310
+Debug: 610 224 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ua_state_2      , 
+dbreg_num 0x0311
+Debug: 611 224 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ua_state_3      , 
+dbreg_num 0x0312
+Debug: 612 224 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q0              , 
+dbreg_num 0x1008
+Debug: 613 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q1              , 
+dbreg_num 0x1009
+Debug: 614 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q2              , 
+dbreg_num 0x100a
+Debug: 615 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q3              , 
+dbreg_num 0x100b
+Debug: 616 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q4              , 
+dbreg_num 0x100c
+Debug: 617 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q5              , 
+dbreg_num 0x100d
+Debug: 618 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q6              , 
+dbreg_num 0x100e
+Debug: 619 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: q7              , 
+dbreg_num 0x100f
+Debug: 620 225 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: mmid            , 
+dbreg_num 0x0259
+Debug: 621 226 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ibreakenable    , 
+dbreg_num 0x0260
+Debug: 622 226 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: memctl          , 
+dbreg_num 0x0261
+Debug: 623 226 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: atomctl         , 
+dbreg_num 0x0263
+Debug: 624 227 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ddr             , 
+dbreg_num 0x0268
+Debug: 625 227 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ibreaka0        , 
+dbreg_num 0x0280
+Debug: 626 227 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ibreaka1        , 
+dbreg_num 0x0281
+Debug: 627 227 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: dbreaka0        , 
+dbreg_num 0x0290
+Debug: 628 227 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: dbreaka1        , 
+dbreg_num 0x0291
+Debug: 629 228 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: dbreakc0        , 
+dbreg_num 0x02a0
+Debug: 630 228 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: dbreakc1        , 
+dbreg_num 0x02a1
+Debug: 631 228 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc1            , 
+dbreg_num 0x02b1
+Debug: 632 228 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc2            , 
+dbreg_num 0x02b2
+Debug: 633 228 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc3            , 
+dbreg_num 0x02b3
+Debug: 634 228 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc4            , 
+dbreg_num 0x02b4
+Debug: 635 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc5            , 
+dbreg_num 0x02b5
+Debug: 636 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc6            , 
+dbreg_num 0x02b6
+Debug: 637 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: epc7            , 
+dbreg_num 0x02b7
+Debug: 638 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: depc            , 
+dbreg_num 0x02c0
+Debug: 639 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eps2            , 
+dbreg_num 0x02c2
+Debug: 640 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eps3            , 
+dbreg_num 0x02c3
+Debug: 641 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eps4            , 
+dbreg_num 0x02c4
+Debug: 642 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eps5            , 
+dbreg_num 0x02c5
+Debug: 643 229 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eps6            , 
+dbreg_num 0x02c6
+Debug: 644 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eps7            , 
+dbreg_num 0x02c7
+Debug: 645 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave1        , 
+dbreg_num 0x02d1
+Debug: 646 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave2        , 
+dbreg_num 0x02d2
+Debug: 647 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave3        , 
+dbreg_num 0x02d3
+Debug: 648 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave4        , 
+dbreg_num 0x02d4
+Debug: 649 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave5        , 
+dbreg_num 0x02d5
+Debug: 650 230 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave6        , 
+dbreg_num 0x02d6
+Debug: 651 231 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excsave7        , 
+dbreg_num 0x02d7
+Debug: 652 254 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cpenable        , 
+dbreg_num 0x02e0
+Debug: 653 254 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: interrupt       , 
+dbreg_num 0x02e2
+Debug: 654 254 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: intset          , 
+dbreg_num 0x02e2
+Debug: 655 254 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: intclear        , 
+dbreg_num 0x02e3
+Debug: 656 254 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: intenable       , 
+dbreg_num 0x02e4
+Debug: 657 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: vecbase         , 
+dbreg_num 0x02e7
+Debug: 658 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: exccause        , 
+dbreg_num 0x02e8
+Debug: 659 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: debugcause      , 
+dbreg_num 0x02e9
+Debug: 660 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ccount          , 
+dbreg_num 0x02ea
+Debug: 661 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: prid            , 
+dbreg_num 0x02eb
+Debug: 662 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: icount          , 
+dbreg_num 0x02ec
+Debug: 663 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: icountlevel     , 
+dbreg_num 0x02ed
+Debug: 664 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: excvaddr        , 
+dbreg_num 0x02ee
+Debug: 665 255 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ccompare0       , 
+dbreg_num 0x02f0
+Debug: 666 256 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ccompare1       , 
+dbreg_num 0x02f1
+Debug: 667 256 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ccompare2       , 
+dbreg_num 0x02f2
+Debug: 668 256 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: misc0           , 
+dbreg_num 0x02f4
+Debug: 669 256 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: misc1           , 
+dbreg_num 0x02f5
+Debug: 670 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: misc2           , 
+dbreg_num 0x02f6
+Debug: 671 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: misc3           , 
+dbreg_num 0x02f7
+Debug: 672 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pwrctl          , 
+dbreg_num 0x2028
+Debug: 673 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pwrstat         , 
+dbreg_num 0x2029
+Debug: 674 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: eristat         , 
+dbreg_num 0x202a
+Debug: 675 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cs_itctrl       , 
+dbreg_num 0x202b
+Debug: 676 257 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cs_claimset     , 
+dbreg_num 0x202c
+Debug: 677 258 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cs_claimclr     , 
+dbreg_num 0x202d
+Debug: 678 258 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cs_lockaccess   , 
+dbreg_num 0x202e
+Debug: 679 258 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cs_lockstatus   , 
+dbreg_num 0x202f
+Debug: 680 258 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: cs_authstatus   , 
+dbreg_num 0x2030
+Debug: 681 258 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: fault_info      , 
+dbreg_num 0x203f
+Debug: 682 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_id         , 
+dbreg_num 0x2040
+Debug: 683 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_control    , 
+dbreg_num 0x2041
+Debug: 684 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_status     , 
+dbreg_num 0x2042
+Debug: 685 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_data       , 
+dbreg_num 0x2043
+Debug: 686 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_address    , 
+dbreg_num 0x2044
+Debug: 687 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_pctrigger  , 
+dbreg_num 0x2045
+Debug: 688 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_pcmatch    , 
+dbreg_num 0x2046
+Debug: 689 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_delay      , 
+dbreg_num 0x2047
+Debug: 690 259 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_memstart   , 
+dbreg_num 0x2048
+Debug: 691 260 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: trax_memend     , 
+dbreg_num 0x2049
+Debug: 692 260 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pmg             , 
+dbreg_num 0x2057
+Debug: 693 260 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pmpc            , 
+dbreg_num 0x2058
+Debug: 694 260 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pm0             , 
+dbreg_num 0x2059
+Debug: 695 260 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pm1             , 
+dbreg_num 0x205a
+Debug: 696 261 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pmctrl0         , 
+dbreg_num 0x205b
+Debug: 697 261 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pmctrl1         , 
+dbreg_num 0x205c
+Debug: 698 261 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pmstat0         , 
+dbreg_num 0x205d
+Debug: 699 261 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: pmstat1         , 
+dbreg_num 0x205e
+Debug: 700 261 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ocdid           , 
+dbreg_num 0x205f
+Debug: 701 262 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ocd_dcrclr      , 
+dbreg_num 0x2060
+Debug: 702 262 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ocd_dcrset      , 
+dbreg_num 0x2061
+Debug: 703 262 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: ocd_dsr         , 
+dbreg_num 0x2062
+Debug: 704 263 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a0              , 
+dbreg_num 0x0001
+Debug: 705 263 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a1              , 
+dbreg_num 0x0002
+Debug: 706 263 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a2              , 
+dbreg_num 0x0003
+Debug: 707 263 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a3              , 
+dbreg_num 0x0004
+Debug: 708 264 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a4              , 
+dbreg_num 0x0005
+Debug: 709 264 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a5              , 
+dbreg_num 0x0006
+Debug: 710 264 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a6              , 
+dbreg_num 0x0007
+Debug: 711 264 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a7              , 
+dbreg_num 0x0008
+Debug: 712 264 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a8              , 
+dbreg_num 0x0009
+Debug: 713 265 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a9              , 
+dbreg_num 0x000a
+Debug: 714 265 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a10             , 
+dbreg_num 0x000b
+Debug: 715 265 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a11             , 
+dbreg_num 0x000c
+Debug: 716 265 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a12             , 
+dbreg_num 0x000d
+Debug: 717 265 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a13             , 
+dbreg_num 0x000e
+Debug: 718 266 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a14             , 
+dbreg_num 0x000f
+Debug: 719 266 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu0] POPULATE contiguous regs list: a15             , 
+dbreg_num 0x0010
+Debug: 720 266 semihosting_common.c:105 semihosting_common_init():  
+Debug: 721 266 semihosting_common.c:105 semihosting_common_init():  
+Debug: 722 267 xtensa.c:2932 xtensa_build_reg_cache(): [esp32s3.cpu1] xtensa->total_regs_num 228 reg_list_size 228 xten
+sa->dbregs_num 8291
+Debug: 723 269 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pc              , 
+dbreg_num 0x02ff
+Debug: 724 270 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar0             , 
+dbreg_num 0x0100
+Debug: 725 270 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar1             , 
+dbreg_num 0x0101
+Debug: 726 270 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar2             , 
+dbreg_num 0x0102
+Debug: 727 270 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar3             , 
+dbreg_num 0x0103
+Debug: 728 270 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar4             , 
+dbreg_num 0x0104
+Debug: 729 270 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar5             , 
+dbreg_num 0x0105
+Debug: 730 271 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar6             , 
+dbreg_num 0x0106
+Debug: 731 271 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar7             , 
+dbreg_num 0x0107
+Debug: 732 271 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar8             , 
+dbreg_num 0x0108
+Debug: 733 271 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar9             , 
+dbreg_num 0x0109
+Debug: 734 271 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar10            , 
+dbreg_num 0x010a
+Debug: 735 272 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar11            , 
+dbreg_num 0x010b
+Debug: 736 272 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar12            , 
+dbreg_num 0x010c
+Debug: 737 272 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar13            , 
+dbreg_num 0x010d
+Debug: 738 272 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar14            , 
+dbreg_num 0x010e
+Debug: 739 272 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar15            , 
+dbreg_num 0x010f
+Debug: 740 272 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar16            , 
+dbreg_num 0x0110
+Debug: 741 273 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar17            , 
+dbreg_num 0x0111
+Debug: 742 273 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar18            , 
+dbreg_num 0x0112
+Debug: 743 273 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar19            , 
+dbreg_num 0x0113
+Debug: 744 273 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar20            , 
+dbreg_num 0x0114
+Debug: 745 273 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar21            , 
+dbreg_num 0x0115
+Debug: 746 274 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar22            , 
+dbreg_num 0x0116
+Debug: 747 274 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar23            , 
+dbreg_num 0x0117
+Debug: 748 274 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar24            , 
+dbreg_num 0x0118
+Debug: 749 274 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar25            , 
+dbreg_num 0x0119
+Debug: 750 274 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar26            , 
+dbreg_num 0x011a
+Debug: 751 275 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar27            , 
+dbreg_num 0x011b
+Debug: 752 275 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar28            , 
+dbreg_num 0x011c
+Debug: 753 275 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar29            , 
+dbreg_num 0x011d
+Debug: 754 275 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar30            , 
+dbreg_num 0x011e
+Debug: 755 276 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar31            , 
+dbreg_num 0x011f
+Debug: 756 276 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar32            , 
+dbreg_num 0x0120
+Debug: 757 276 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar33            , 
+dbreg_num 0x0121
+Debug: 758 276 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar34            , 
+dbreg_num 0x0122
+Debug: 759 276 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar35            , 
+dbreg_num 0x0123
+Debug: 760 277 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar36            , 
+dbreg_num 0x0124
+Debug: 761 277 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar37            , 
+dbreg_num 0x0125
+Debug: 762 278 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar38            , 
+dbreg_num 0x0126
+Debug: 763 278 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar39            , 
+dbreg_num 0x0127
+Debug: 764 278 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar40            , 
+dbreg_num 0x0128
+Debug: 765 279 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar41            , 
+dbreg_num 0x0129
+Debug: 766 279 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar42            , 
+dbreg_num 0x012a
+Debug: 767 279 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar43            , 
+dbreg_num 0x012b
+Debug: 768 279 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar44            , 
+dbreg_num 0x012c
+Debug: 769 280 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar45            , 
+dbreg_num 0x012d
+Debug: 770 280 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar46            , 
+dbreg_num 0x012e
+Debug: 771 280 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar47            , 
+dbreg_num 0x012f
+Debug: 772 280 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar48            , 
+dbreg_num 0x0130
+Debug: 773 281 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar49            , 
+dbreg_num 0x0131
+Debug: 774 281 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar50            , 
+dbreg_num 0x0132
+Debug: 775 281 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar51            , 
+dbreg_num 0x0133
+Debug: 776 282 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar52            , 
+dbreg_num 0x0134
+Debug: 777 282 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar53            , 
+dbreg_num 0x0135
+Debug: 778 282 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar54            , 
+dbreg_num 0x0136
+Debug: 779 282 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar55            , 
+dbreg_num 0x0137
+Debug: 780 283 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar56            , 
+dbreg_num 0x0138
+Debug: 781 283 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar57            , 
+dbreg_num 0x0139
+Debug: 782 284 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar58            , 
+dbreg_num 0x013a
+Debug: 783 284 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar59            , 
+dbreg_num 0x013b
+Debug: 784 284 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar60            , 
+dbreg_num 0x013c
+Debug: 785 284 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar61            , 
+dbreg_num 0x013d
+Debug: 786 285 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar62            , 
+dbreg_num 0x013e
+Debug: 787 285 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ar63            , 
+dbreg_num 0x013f
+Debug: 788 285 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: lbeg            , 
+dbreg_num 0x0200
+Debug: 789 285 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: lend            , 
+dbreg_num 0x0201
+Debug: 790 286 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: lcount          , 
+dbreg_num 0x0202
+Debug: 791 286 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: sar             , 
+dbreg_num 0x0203
+Debug: 792 286 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: windowbase      , 
+dbreg_num 0x0248
+Debug: 793 287 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: windowstart     , 
+dbreg_num 0x0249
+Debug: 794 287 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: configid0       , 
+dbreg_num 0x02b0
+Debug: 795 287 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: configid1       , 
+dbreg_num 0x02d0
+Debug: 796 288 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ps              , 
+dbreg_num 0x02e6
+Debug: 797 288 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: threadptr       , 
+dbreg_num 0x03e7
+Debug: 798 288 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: br              , 
+dbreg_num 0x0204
+Debug: 799 288 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: scompare1       , 
+dbreg_num 0x020c
+Debug: 800 288 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: acclo           , 
+dbreg_num 0x0210
+Debug: 801 289 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: acchi           , 
+dbreg_num 0x0211
+Debug: 802 289 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: m0              , 
+dbreg_num 0x0220
+Debug: 803 289 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: m1              , 
+dbreg_num 0x0221
+Debug: 804 289 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: m2              , 
+dbreg_num 0x0222
+Debug: 805 289 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: m3              , 
+dbreg_num 0x0223
+Debug: 806 289 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: gpio_out        , 
+dbreg_num 0x030c
+Debug: 807 290 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f0              , 
+dbreg_num 0x0030
+Debug: 808 290 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f1              , 
+dbreg_num 0x0031
+Debug: 809 290 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f2              , 
+dbreg_num 0x0032
+Debug: 810 290 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f3              , 
+dbreg_num 0x0033
+Debug: 811 290 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f4              , 
+dbreg_num 0x0034
+Debug: 812 291 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f5              , 
+dbreg_num 0x0035
+Debug: 813 291 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f6              , 
+dbreg_num 0x0036
+Debug: 814 291 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f7              , 
+dbreg_num 0x0037
+Debug: 815 291 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f8              , 
+dbreg_num 0x0038
+Debug: 816 291 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f9              , 
+dbreg_num 0x0039
+Debug: 817 291 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f10             , 
+dbreg_num 0x003a
+Debug: 818 292 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f11             , 
+dbreg_num 0x003b
+Debug: 819 292 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f12             , 
+dbreg_num 0x003c
+Debug: 820 292 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f13             , 
+dbreg_num 0x003d
+Debug: 821 292 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f14             , 
+dbreg_num 0x003e
+Debug: 822 292 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: f15             , 
+dbreg_num 0x003f
+Debug: 823 293 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: fcr             , 
+dbreg_num 0x03e8
+Debug: 824 293 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: fsr             , 
+dbreg_num 0x03e9
+Debug: 825 293 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: accx_0          , 
+dbreg_num 0x0300
+Debug: 826 293 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: accx_1          , 
+dbreg_num 0x0301
+Debug: 827 293 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_h_0        , 
+dbreg_num 0x0302
+Debug: 828 294 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_h_1        , 
+dbreg_num 0x0303
+Debug: 829 294 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_h_2        , 
+dbreg_num 0x0304
+Debug: 830 295 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_h_3        , 
+dbreg_num 0x0305
+Debug: 831 295 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_h_4        , 
+dbreg_num 0x0306
+Debug: 832 295 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_l_0        , 
+dbreg_num 0x0307
+Debug: 833 296 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_l_1        , 
+dbreg_num 0x0308
+Debug: 834 296 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_l_2        , 
+dbreg_num 0x0309
+Debug: 835 296 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_l_3        , 
+dbreg_num 0x030a
+Debug: 836 296 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: qacc_l_4        , 
+dbreg_num 0x030b
+Debug: 837 297 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: sar_byte        , 
+dbreg_num 0x030d
+Debug: 838 297 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: fft_bit_width   , 
+dbreg_num 0x030e
+Debug: 839 297 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ua_state_0      , 
+dbreg_num 0x030f
+Debug: 840 297 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ua_state_1      , 
+dbreg_num 0x0310
+Debug: 841 298 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ua_state_2      , 
+dbreg_num 0x0311
+Debug: 842 298 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ua_state_3      , 
+dbreg_num 0x0312
+Debug: 843 298 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q0              , 
+dbreg_num 0x1008
+Debug: 844 298 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q1              , 
+dbreg_num 0x1009
+Debug: 845 299 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q2              , 
+dbreg_num 0x100a
+Debug: 846 299 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q3              , 
+dbreg_num 0x100b
+Debug: 847 299 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q4              , 
+dbreg_num 0x100c
+Debug: 848 299 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q5              , 
+dbreg_num 0x100d
+Debug: 849 300 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q6              , 
+dbreg_num 0x100e
+Debug: 850 300 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: q7              , 
+dbreg_num 0x100f
+Debug: 851 300 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: mmid            , 
+dbreg_num 0x0259
+Debug: 852 300 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ibreakenable    , 
+dbreg_num 0x0260
+Debug: 853 300 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: memctl          , 
+dbreg_num 0x0261
+Debug: 854 301 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: atomctl         , 
+dbreg_num 0x0263
+Debug: 855 301 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ddr             , 
+dbreg_num 0x0268
+Debug: 856 301 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ibreaka0        , 
+dbreg_num 0x0280
+Debug: 857 301 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ibreaka1        , 
+dbreg_num 0x0281
+Debug: 858 301 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: dbreaka0        , 
+dbreg_num 0x0290
+Debug: 859 302 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: dbreaka1        , 
+dbreg_num 0x0291
+Debug: 860 302 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: dbreakc0        , 
+dbreg_num 0x02a0
+Debug: 861 302 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: dbreakc1        , 
+dbreg_num 0x02a1
+Debug: 862 302 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc1            , 
+dbreg_num 0x02b1
+Debug: 863 302 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc2            , 
+dbreg_num 0x02b2
+Debug: 864 303 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc3            , 
+dbreg_num 0x02b3
+Debug: 865 303 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc4            , 
+dbreg_num 0x02b4
+Debug: 866 303 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc5            , 
+dbreg_num 0x02b5
+Debug: 867 303 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc6            , 
+dbreg_num 0x02b6
+Debug: 868 303 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: epc7            , 
+dbreg_num 0x02b7
+Debug: 869 304 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: depc            , 
+dbreg_num 0x02c0
+Debug: 870 304 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eps2            , 
+dbreg_num 0x02c2
+Debug: 871 304 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eps3            , 
+dbreg_num 0x02c3
+Debug: 872 304 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eps4            , 
+dbreg_num 0x02c4
+Debug: 873 304 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eps5            , 
+dbreg_num 0x02c5
+Debug: 874 305 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eps6            , 
+dbreg_num 0x02c6
+Debug: 875 305 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eps7            , 
+dbreg_num 0x02c7
+Debug: 876 305 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave1        , 
+dbreg_num 0x02d1
+Debug: 877 305 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave2        , 
+dbreg_num 0x02d2
+Debug: 878 305 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave3        , 
+dbreg_num 0x02d3
+Debug: 879 306 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave4        , 
+dbreg_num 0x02d4
+Debug: 880 306 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave5        , 
+dbreg_num 0x02d5
+Debug: 881 306 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave6        , 
+dbreg_num 0x02d6
+Debug: 882 306 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excsave7        , 
+dbreg_num 0x02d7
+Debug: 883 306 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cpenable        , 
+dbreg_num 0x02e0
+Debug: 884 306 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: interrupt       , 
+dbreg_num 0x02e2
+Debug: 885 307 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: intset          , 
+dbreg_num 0x02e2
+Debug: 886 307 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: intclear        , 
+dbreg_num 0x02e3
+Debug: 887 307 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: intenable       , 
+dbreg_num 0x02e4
+Debug: 888 307 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: vecbase         , 
+dbreg_num 0x02e7
+Debug: 889 307 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: exccause        , 
+dbreg_num 0x02e8
+Debug: 890 308 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: debugcause      , 
+dbreg_num 0x02e9
+Debug: 891 308 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ccount          , 
+dbreg_num 0x02ea
+Debug: 892 308 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: prid            , 
+dbreg_num 0x02eb
+Debug: 893 308 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: icount          , 
+dbreg_num 0x02ec
+Debug: 894 308 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: icountlevel     , 
+dbreg_num 0x02ed
+Debug: 895 309 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: excvaddr        , 
+dbreg_num 0x02ee
+Debug: 896 309 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ccompare0       , 
+dbreg_num 0x02f0
+Debug: 897 309 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ccompare1       , 
+dbreg_num 0x02f1
+Debug: 898 309 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ccompare2       , 
+dbreg_num 0x02f2
+Debug: 899 309 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: misc0           , 
+dbreg_num 0x02f4
+Debug: 900 309 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: misc1           , 
+dbreg_num 0x02f5
+Debug: 901 310 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: misc2           , 
+dbreg_num 0x02f6
+Debug: 902 310 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: misc3           , 
+dbreg_num 0x02f7
+Debug: 903 310 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pwrctl          , 
+dbreg_num 0x2028
+Debug: 904 310 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pwrstat         , 
+dbreg_num 0x2029
+Debug: 905 311 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: eristat         , 
+dbreg_num 0x202a
+Debug: 906 311 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cs_itctrl       , 
+dbreg_num 0x202b
+Debug: 907 311 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cs_claimset     , 
+dbreg_num 0x202c
+Debug: 908 311 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cs_claimclr     , 
+dbreg_num 0x202d
+Debug: 909 312 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cs_lockaccess   , 
+dbreg_num 0x202e
+Debug: 910 312 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cs_lockstatus   , 
+dbreg_num 0x202f
+Debug: 911 312 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: cs_authstatus   , 
+dbreg_num 0x2030
+Debug: 912 313 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: fault_info      , 
+dbreg_num 0x203f
+Debug: 913 313 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_id         , 
+dbreg_num 0x2040
+Debug: 914 313 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_control    , 
+dbreg_num 0x2041
+Debug: 915 314 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_status     , 
+dbreg_num 0x2042
+Debug: 916 314 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_data       , 
+dbreg_num 0x2043
+Debug: 917 314 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_address    , 
+dbreg_num 0x2044
+Debug: 918 314 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_pctrigger  , 
+dbreg_num 0x2045
+Debug: 919 315 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_pcmatch    , 
+dbreg_num 0x2046
+Debug: 920 315 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_delay      , 
+dbreg_num 0x2047
+Debug: 921 315 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_memstart   , 
+dbreg_num 0x2048
+Debug: 922 315 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: trax_memend     , 
+dbreg_num 0x2049
+Debug: 923 316 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pmg             , 
+dbreg_num 0x2057
+Debug: 924 316 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pmpc            , 
+dbreg_num 0x2058
+Debug: 925 316 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pm0             , 
+dbreg_num 0x2059
+Debug: 926 316 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pm1             , 
+dbreg_num 0x205a
+Debug: 927 316 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pmctrl0         , 
+dbreg_num 0x205b
+Debug: 928 317 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pmctrl1         , 
+dbreg_num 0x205c
+Debug: 929 317 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pmstat0         , 
+dbreg_num 0x205d
+Debug: 930 317 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: pmstat1         , 
+dbreg_num 0x205e
+Debug: 931 317 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ocdid           , 
+dbreg_num 0x205f
+Debug: 932 317 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ocd_dcrclr      , 
+dbreg_num 0x2060
+Debug: 933 318 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ocd_dcrset      , 
+dbreg_num 0x2061
+Debug: 934 318 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: ocd_dsr         , 
+dbreg_num 0x2062
+Debug: 935 318 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a0              , 
+dbreg_num 0x0001
+Debug: 936 318 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a1              , 
+dbreg_num 0x0002
+Debug: 937 318 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a2              , 
+dbreg_num 0x0003
+Debug: 938 319 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a3              , 
+dbreg_num 0x0004
+Debug: 939 319 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a4              , 
+dbreg_num 0x0005
+Debug: 940 319 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a5              , 
+dbreg_num 0x0006
+Debug: 941 319 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a6              , 
+dbreg_num 0x0007
+Debug: 942 319 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a7              , 
+dbreg_num 0x0008
+Debug: 943 319 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a8              , 
+dbreg_num 0x0009
+Debug: 944 320 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a9              , 
+dbreg_num 0x000a
+Debug: 945 320 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a10             , 
+dbreg_num 0x000b
+Debug: 946 320 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a11             , 
+dbreg_num 0x000c
+Debug: 947 321 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a12             , 
+dbreg_num 0x000d
+Debug: 948 321 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a13             , 
+dbreg_num 0x000e
+Debug: 949 321 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a14             , 
+dbreg_num 0x000f
+Debug: 950 321 xtensa.c:2978 xtensa_build_reg_cache(): [esp32s3.cpu1] POPULATE contiguous regs list: a15             , 
+dbreg_num 0x0010
+Debug: 951 321 semihosting_common.c:105 semihosting_common_init():  
+Debug: 952 321 semihosting_common.c:105 semihosting_common_init():  
+Error: 953 344 libusb_helper.c:180 jtag_libusb_open(): libusb_open() failed with LIBUSB_ERROR_NOT_FOUND
+Error: 954 346 esp_usb_jtag.c:646 esp_usb_jtag_init(): esp_usb_jtag: could not find or open device!
+Debug: 955 347 command.c:528 exec_command(): Command 'init' failed with error code -4
+User : 956 347 command.c:600 command_run_line(): C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\
+share\openocd\scripts/target/esp_common.cfg:9: Error: 
+at file "C:\Espressif\tools\openocd-esp32\v0.12.0-esp32-20240318\openocd-esp32\share\openocd\scripts/target/esp_common.
+cfg", line 9
+Debug: 957 347 breakpoints.c:328 breakpoint_remove_all_internal(): [esp32s3.cpu0] Delete all breakpoints
+Debug: 958 348 breakpoints.c:328 breakpoint_remove_all_internal(): [esp32s3.cpu1] Delete all breakpoints
+Debug: 959 348 esp_xtensa.c:198 esp_xtensa_target_deinit(): start
+Debug: 960 348 xtensa.c:3423 xtensa_target_deinit(): start
+Debug: 961 349 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas
+Debug: 962 349 breakpoints.c:328 breakpoint_remove_all_internal(): [esp32s3.cpu1] Delete all breakpoints
+Debug: 963 349 esp_xtensa.c:198 esp_xtensa_target_deinit(): start
+Debug: 964 349 xtensa.c:3423 xtensa_target_deinit(): start
+Debug: 965 350 target.c:2135 target_free_all_working_areas_restore(): freeing all working areas

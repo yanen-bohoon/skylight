@@ -1,0 +1,5 @@
+pause (default live scene appends every 350 ms): visible rows frozen, new lines counted as pending
+pause_button_label='继续日志'
+mounted_visible_rows=62 last_visible=B00000999 
+numeric_metric_texts=['1,008'] (lines total includes pending)
+ASSERT PASS

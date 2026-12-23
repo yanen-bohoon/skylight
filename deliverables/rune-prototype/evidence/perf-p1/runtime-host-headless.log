@@ -1,0 +1,11 @@
+rune: GPU "AMD Radeon R5 430" (wgpu; Dx12, DiscreteGpu): the GPU a window would get (it drives the primary display)
+P1_METRICS now=0.000 drains=1 events=16 lines=43 drained_last=16 lines_last=43 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=16/43 backlog_last=16 apply_ms=0.149 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=31 renders=0 queue_drops=0/0
+rune: `poll` blocked 1057 ms (CPU 13 ms) on the main thread: move IO off it with `rune::Latest` or a thread. (debug builds only; RUNE_PERF_WARN=0 silences)
+P1_METRICS now=0.017 drains=2 events=19 lines=48 drained_last=3 lines_last=5 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=16/43 backlog_last=3 apply_ms=0.041 arrival_s=0.0 pressure=Low refresh_s=0.000 coalesced=0 max_batch=31 renders=1 queue_drops=0/0
+P1_METRICS now=1.017 drains=62 events=33 lines=63 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=16/43 backlog_last=0 apply_ms=0.012 arrival_s=18.2 pressure=Low refresh_s=0.000 coalesced=0 max_batch=31 renders=11 queue_drops=0/0
+P1_METRICS now=2.033 drains=123 events=45 lines=75 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=16/43 backlog_last=0 apply_ms=0.012 arrival_s=26.4 pressure=Low refresh_s=0.000 coalesced=0 max_batch=31 renders=19 queue_drops=0/0
+P1_METRICS now=3.050 drains=184 events=57 lines=87 drained_last=0 lines_last=0 gated=0 hidden_polls=0 hidden_events=0 hides=0 shows=0 backlog_max=16/43 backlog_last=0 apply_ms=0.024 arrival_s=4.4 pressure=Low refresh_s=0.000 coalesced=0 max_batch=31 renders=27 queue_drops=0/0
+rune: 240 frames in 15.40 s wall (15.6 frames/s)
+rune: 240 frames at 60 fps, gpu init 436.4 ms, first frame 1318.26 ms, frame cpu mean 41.747 ms p50 34.779 p95 61.759 max 1318.259, 1181 instances
+rune: frame cpu p99 79.623 ms, over budget 239 of 239 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 0 (cpu p50 0.000 p95 0.000 ms), at-rest frames 239 (the window draws none; forced cpu p50 34.698 p95 60.833 ms), layout nodes 369, glyphs 330

@@ -1,0 +1,7 @@
+﻿EXE D:\rune-target\debug\rune-skylight-prototype.exe
+SCENE log-active
+PID 21108
+WINDOW_TITLE Skylight Prototype
+WINDOW_RECT 26,26,1322,854
+SCREENSHOT C:\Users\Administrator\orca\workspaces\dsh-io-workbench\rune-recon\deliverables\rune-prototype\evidence\merge-prep\window\log-active\window.png
+CLOSE_MAIN_WINDOW True

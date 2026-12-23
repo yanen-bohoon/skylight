@@ -908,8 +908,11 @@ export function nameTableViolations({ actionNames, eventNames, registryNames }) 
  */
 const FILE_EXTENSION = /\.(json|ndjson|gz|js|mjs|css|html|htm|txt|md|svg|png|dll|exe|yml|yaml|lock|node)$/;
 
-export function protocolNameViolations(source, importerFile, { actionNames, eventNames }) {
-  const known = new Set([...actionNames, ...eventNames]);
+export function protocolNameViolations(source, importerFile, { actionNames, eventNames, shellActionNames = [] }) {
+  // 壳专用能力（`action: null, entries: ['shell']`）不是公开 41 动作，但它们的名字
+  // 同样只能来自能力声明；调用方传入后允许这些名字，避免 `serial.configure` 这类
+  // 与公开族同前缀的壳动作被误判为“私造公开动作”。
+  const known = new Set([...actionNames, ...eventNames, ...shellActionNames]);
   const families = [...new Set([...known].map((name) => name.slice(0, name.indexOf('.'))))];
   const shape = new RegExp(`^(?:${families.join('|')})\\.[a-z][a-z0-9-]*(?:\\.[a-z][a-z0-9-]*)*$`);
   const offenders = [];

@@ -1,0 +1,172 @@
+{
+  "beforeBring": {
+    "pid": 23816,
+    "at": 1797639026868,
+    "foregroundHwnd": 8658718,
+    "windows": [
+      {
+        "hwnd": 17043548,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          16,
+          16
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 10096536,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          16,
+          16
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 8658718,
+        "visible": true,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          130,
+          130,
+          1296,
+          828
+        ],
+        "foreground": true
+      },
+      {
+        "hwnd": 68554404,
+        "visible": true,
+        "minimized": false,
+        "cloaked": 1,
+        "rect": [
+          0,
+          0,
+          16,
+          16
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 47779618,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 33296074,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "foreground": false
+      }
+    ]
+  },
+  "afterBring": {
+    "pid": 23816,
+    "at": 1797639027853,
+    "foregroundHwnd": 8658718,
+    "windows": [
+      {
+        "hwnd": 17043548,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          16,
+          16
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 10096536,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          16,
+          16
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 8658718,
+        "visible": true,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          130,
+          130,
+          1296,
+          828
+        ],
+        "foreground": true
+      },
+      {
+        "hwnd": 68554404,
+        "visible": true,
+        "minimized": false,
+        "cloaked": 1,
+        "rect": [
+          0,
+          0,
+          16,
+          16
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 47779618,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "foreground": false
+      },
+      {
+        "hwnd": 33296074,
+        "visible": false,
+        "minimized": false,
+        "cloaked": 0,
+        "rect": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "foreground": false
+      }
+    ]
+  }
+}

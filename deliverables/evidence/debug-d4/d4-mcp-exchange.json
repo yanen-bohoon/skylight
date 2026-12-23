@@ -1,0 +1,1597 @@
+{
+  "schema": "skylight-debug-d4-mcp-exchange/1",
+  "generatedAt": "2026-12-18T13:28:13.517Z",
+  "operationId": "op-d4-run-1",
+  "devMcp": [
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+          "protocolVersion": "2024-11-05",
+          "capabilities": {},
+          "clientInfo": {
+            "name": "skylight-debug-d4-e2e",
+            "version": "1.0.0"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+          "protocolVersion": "2024-11-05",
+          "capabilities": {
+            "tools": {
+              "listChanged": false
+            }
+          },
+          "serverInfo": {
+            "name": "skylight-debug-openocd-dev-mcp",
+            "version": "0.0.0-dev"
+          },
+          "instructions": "Isolated dev-only MCP entry for D4 evidence. It exposes one debug tool that forwards debug.openocd to the real Host; it is not the stable MCP surface."
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "result": {
+          "tools": [
+            {
+              "name": "debug",
+              "description": "Isolated development-only OpenOCD debug tool. It forwards one debug.openocd command to the real Host over /rpc with the shell identity and returns the Host result plus the operation id. Not part of the stable 12-tool MCP face; disabled unless SKYLIGHT_DEBUG_OPENOCD=1, an isolated SKYLIGHT_HOME and an explicit SKYLIGHT_OPENOCD_PATH are set.",
+              "inputSchema": {
+                "type": "object",
+                "properties": {
+                  "projectKey": {
+                    "type": "string"
+                  },
+                  "command": {
+                    "type": "string",
+                    "enum": [
+                      "open",
+                      "state",
+                      "read",
+                      "cancel",
+                      "close",
+                      "run",
+                      "stats"
+                    ]
+                  },
+                  "deviceId": {
+                    "type": "string"
+                  },
+                  "generation": {
+                    "type": "integer"
+                  },
+                  "cursor": {
+                    "type": "integer"
+                  },
+                  "maxEntries": {
+                    "type": "integer"
+                  },
+                  "reason": {
+                    "type": "string"
+                  },
+                  "operationId": {
+                    "type": "string",
+                    "description": "Dev-only: Host operation id header; echoed in the response."
+                  }
+                },
+                "required": [
+                  "projectKey",
+                  "command"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "open",
+            "projectKey": "debug-d4",
+            "operationId": "op-d4-open-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 3,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d4-open-1\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":true,\"value\":{\"source\":\"openocd\",\"simulated\":false,\"operationId\":\"op-d4-open-1\",\"summary\":{\"sessionId\":\"openocd-debug-1\",\"state\":\"open\",\"generation\":1,\"projectKey\":\"debug-d4\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"openocd\",\"simulated\":false,\"isolated\":false,\"restartRequired\":false,\"recovery\":null,\"openedAt\":1797600491541,\"closedAt\":null,\"closeReason\":null,\"command\":null,\"progress\":null,\"counters\":{\"commands\":0,\"succeeded\":0,\"cancelled\":0,\"failed\":0},\"cursor\":{\"next\":1,\"earliest\":1,\"retained\":0,\"dropped\":0}},\"run\":{\"runId\":\"run-1\",\"projectKey\":\"debug-d4\",\"deviceRefs\":[\"esp32s3:CC:68:C7:8D:B4:0C\"],\"startedAt\":1797600491540,\"bootEpoch\":0,\"outcome\":\"running\",\"evidenceRefs\":[],\"sessionId\":null,\"endedAt\":null},\"endpoint\":{\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"generation\":1,\"locator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\"},\"device\":{\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"projectKey\":\"debug-d4\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"kind\":\"probe\",\"locator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":30000,\"validUntil\":1797600521539,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":10000,\"validUntil\":1797600501539,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":5000,\"validUntil\":1797600496539,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"halted\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":5000,\"validUntil\":1797600496539,\"unavailableReason\":null,\"lastObservation\":null},\"firmware\":{\"value\":\"unknown\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":60000,\"validUntil\":1797600551539,\"unavailableReason\":\"image-unverified\",\"lastObservation\":null},\"occupancy\":{\"value\":\"busy\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":5000,\"validUntil\":1797600496539,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797600491542},\"target\":{\"source\":\"openocd\",\"toolKind\":\"openocd\",\"toolVersion\":\"v0.12.0-esp32-20240318\",\"mac\":\"CC:68:C7:8D:B4:0C\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"endpointLocator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"target\":\"esp32s3.cpu0\",\"targets\":[\"esp32s3.cpu0\",\"esp32s3.cpu1\"],\"cpu0Reachable\":true,\"cpu0Examined\":true,\"cpu1Examination\":\"failed\",\"dualCoreClaim\":false,\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"},\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"tclPort\":64724,\"pid\":57376,\"startup\":{\"waitedForExam\":true,\"waitMs\":105,\"connectionLogSettleMs\":30,\"connectionLogsObserved\":true},\"serialRelation\":{\"unified\":false,\"note\":\"debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed\"}},\"runtime\":{\"pid\":57376,\"tclPort\":64724,\"toolVersion\":\"v0.12.0-esp32-20240318\",\"args\":[\"C:\\\\Users\\\\Administrator\\\\orca\\\\workspaces\\\\dsh-io-workbench\\\\debug-d0\\\\test\\\\fixtures\\\\debug-fake-openocd.mjs\",\"-s\",\"C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\skylight-debug-d4-enabled-dIyUY0\\\\ocd-scripts\",\"-c\",\"gdb_port disabled\",\"-c\",\"telnet_port disabled\",\"-c\",\"tcl_port 0\",\"-c\",\"bindto 127.0.0.1\",\"-f\",\"board/esp32s3-builtin.cfg\"],\"source\":\"openocd\",\"startup\":{\"waitedForExam\":true,\"waitMs\":105,\"connectionLogSettleMs\":30,\"connectionLogsObserved\":true},\"connectionEvidence\":{\"cpu0Examined\":true,\"cpu1Examination\":\"failed\",\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"}},\"logTail\":\"Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\\nLicensed under GNU GPL v2\\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\\nInfo : [fake] bind 127.0.0.1:64724\\nInfo : Listening on port 64724 for tcl connections\\nInfo : [esp32s3.cpu0] Examination succeed\\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\\nError: [esp32s3.cpu1] Examination failed\\nInfo : [fake] cmd targets examined=1\\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000\\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\\n\"}}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d4-open-1",
+            "tool": "debug",
+            "action": "debug.openocd",
+            "result": {
+              "ok": true,
+              "value": {
+                "source": "openocd",
+                "simulated": false,
+                "operationId": "op-d4-open-1",
+                "summary": {
+                  "sessionId": "openocd-debug-1",
+                  "state": "open",
+                  "generation": 1,
+                  "projectKey": "debug-d4",
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "openocd",
+                  "simulated": false,
+                  "isolated": false,
+                  "restartRequired": false,
+                  "recovery": null,
+                  "openedAt": 1797600491541,
+                  "closedAt": null,
+                  "closeReason": null,
+                  "command": null,
+                  "progress": null,
+                  "counters": {
+                    "commands": 0,
+                    "succeeded": 0,
+                    "cancelled": 0,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 1,
+                    "earliest": 1,
+                    "retained": 0,
+                    "dropped": 0
+                  }
+                },
+                "run": {
+                  "runId": "run-1",
+                  "projectKey": "debug-d4",
+                  "deviceRefs": [
+                    "esp32s3:CC:68:C7:8D:B4:0C"
+                  ],
+                  "startedAt": 1797600491540,
+                  "bootEpoch": 0,
+                  "outcome": "running",
+                  "evidenceRefs": [],
+                  "sessionId": null,
+                  "endedAt": null
+                },
+                "endpoint": {
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "generation": 1,
+                  "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C"
+                },
+                "device": {
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "projectKey": "debug-d4",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                      "kind": "probe",
+                      "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 30000,
+                      "validUntil": 1797600521539,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 10000,
+                      "validUntil": 1797600501539,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600496539,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "halted",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600496539,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 60000,
+                      "validUntil": 1797600551539,
+                      "unavailableReason": "image-unverified",
+                      "lastObservation": null
+                    },
+                    "occupancy": {
+                      "value": "busy",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600496539,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797600491542
+                },
+                "target": {
+                  "source": "openocd",
+                  "toolKind": "openocd",
+                  "toolVersion": "v0.12.0-esp32-20240318",
+                  "mac": "CC:68:C7:8D:B4:0C",
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                  "target": "esp32s3.cpu0",
+                  "targets": [
+                    "esp32s3.cpu0",
+                    "esp32s3.cpu1"
+                  ],
+                  "cpu0Reachable": true,
+                  "cpu0Examined": true,
+                  "cpu1Examination": "failed",
+                  "dualCoreClaim": false,
+                  "resetCause": {
+                    "code": 21,
+                    "text": "USB UART reset"
+                  },
+                  "haltedDuringConnect": true,
+                  "haltedPc": "0x42015a50",
+                  "tclPort": 64724,
+                  "pid": 57376,
+                  "startup": {
+                    "waitedForExam": true,
+                    "waitMs": 105,
+                    "connectionLogSettleMs": 30,
+                    "connectionLogsObserved": true
+                  },
+                  "serialRelation": {
+                    "unified": false,
+                    "note": "debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed"
+                  }
+                },
+                "runtime": {
+                  "pid": 57376,
+                  "tclPort": 64724,
+                  "toolVersion": "v0.12.0-esp32-20240318",
+                  "args": [
+                    "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\debug-d0\\test\\fixtures\\debug-fake-openocd.mjs",
+                    "-s",
+                    "C:\\Users\\Administrator\\AppData\\Local\\Temp\\skylight-debug-d4-enabled-dIyUY0\\ocd-scripts",
+                    "-c",
+                    "gdb_port disabled",
+                    "-c",
+                    "telnet_port disabled",
+                    "-c",
+                    "tcl_port 0",
+                    "-c",
+                    "bindto 127.0.0.1",
+                    "-f",
+                    "board/esp32s3-builtin.cfg"
+                  ],
+                  "source": "openocd",
+                  "startup": {
+                    "waitedForExam": true,
+                    "waitMs": 105,
+                    "connectionLogSettleMs": 30,
+                    "connectionLogsObserved": true
+                  },
+                  "connectionEvidence": {
+                    "cpu0Examined": true,
+                    "cpu1Examination": "failed",
+                    "haltedDuringConnect": true,
+                    "haltedPc": "0x42015a50",
+                    "resetCause": {
+                      "code": 21,
+                      "text": "USB UART reset"
+                    }
+                  },
+                  "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\nLicensed under GNU GPL v2\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\nInfo : [fake] bind 127.0.0.1:64724\nInfo : Listening on port 64724 for tcl connections\nInfo : [esp32s3.cpu0] Examination succeed\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\nError: [esp32s3.cpu1] Examination failed\nInfo : [fake] cmd targets examined=1\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\n"
+                }
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "run",
+            "projectKey": "debug-d4",
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+            "operationId": "op-d4-run-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 4,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d4-run-1\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":true,\"value\":{\"target\":{\"source\":\"openocd\",\"toolKind\":\"openocd\",\"toolVersion\":\"v0.12.0-esp32-20240318\",\"mac\":\"CC:68:C7:8D:B4:0C\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"endpointLocator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"target\":\"esp32s3.cpu0\",\"targets\":[\"esp32s3.cpu0\",\"esp32s3.cpu1\"],\"cpu0Reachable\":true,\"cpu0Examined\":true,\"cpu1Examination\":\"failed\",\"dualCoreClaim\":false,\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"},\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"tclPort\":64724,\"pid\":57376,\"startup\":{\"waitedForExam\":true,\"waitMs\":105,\"connectionLogSettleMs\":30,\"connectionLogsObserved\":true},\"serialRelation\":{\"unified\":false,\"note\":\"debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed\"}},\"halted\":true,\"resumed\":true,\"registers\":{\"pc\":\"0x42015a2b\",\"ps\":\"0x00060920\",\"a1\":\"0x3fcdb1a0\"},\"cpu1Examination\":\"failed\",\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"},\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"targetStateUnknown\":false,\"operationId\":\"op-d4-run-1\",\"sessionId\":\"openocd-debug-1\",\"completed\":true,\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"device\":{\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"projectKey\":\"debug-d4\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"kind\":\"probe\",\"locator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"openocd\",\"observedAt\":1797600491836,\"ttlMs\":30000,\"validUntil\":1797600521836,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"openocd\",\"observedAt\":1797600491836,\"ttlMs\":10000,\"validUntil\":1797600501836,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"running\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null},\"firmware\":{\"value\":\"unknown\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":60000,\"validUntil\":1797600551539,\"unavailableReason\":\"image-unverified\",\"lastObservation\":null},\"occupancy\":{\"value\":\"busy\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797600493414}}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d4-run-1",
+            "tool": "debug",
+            "action": "debug.openocd",
+            "result": {
+              "ok": true,
+              "value": {
+                "target": {
+                  "source": "openocd",
+                  "toolKind": "openocd",
+                  "toolVersion": "v0.12.0-esp32-20240318",
+                  "mac": "CC:68:C7:8D:B4:0C",
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                  "target": "esp32s3.cpu0",
+                  "targets": [
+                    "esp32s3.cpu0",
+                    "esp32s3.cpu1"
+                  ],
+                  "cpu0Reachable": true,
+                  "cpu0Examined": true,
+                  "cpu1Examination": "failed",
+                  "dualCoreClaim": false,
+                  "resetCause": {
+                    "code": 21,
+                    "text": "USB UART reset"
+                  },
+                  "haltedDuringConnect": true,
+                  "haltedPc": "0x42015a50",
+                  "tclPort": 64724,
+                  "pid": 57376,
+                  "startup": {
+                    "waitedForExam": true,
+                    "waitMs": 105,
+                    "connectionLogSettleMs": 30,
+                    "connectionLogsObserved": true
+                  },
+                  "serialRelation": {
+                    "unified": false,
+                    "note": "debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed"
+                  }
+                },
+                "halted": true,
+                "resumed": true,
+                "registers": {
+                  "pc": "0x42015a2b",
+                  "ps": "0x00060920",
+                  "a1": "0x3fcdb1a0"
+                },
+                "cpu1Examination": "failed",
+                "resetCause": {
+                  "code": 21,
+                  "text": "USB UART reset"
+                },
+                "haltedDuringConnect": true,
+                "haltedPc": "0x42015a50",
+                "targetStateUnknown": false,
+                "operationId": "op-d4-run-1",
+                "sessionId": "openocd-debug-1",
+                "completed": true,
+                "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                "device": {
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "projectKey": "debug-d4",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                      "kind": "probe",
+                      "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "openocd",
+                      "observedAt": 1797600491836,
+                      "ttlMs": 30000,
+                      "validUntil": 1797600521836,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "openocd",
+                      "observedAt": 1797600491836,
+                      "ttlMs": 10000,
+                      "validUntil": 1797600501836,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "running",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 60000,
+                      "validUntil": 1797600551539,
+                      "unavailableReason": "image-unverified",
+                      "lastObservation": null
+                    },
+                    "occupancy": {
+                      "value": "busy",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797600493414
+                }
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "state",
+            "projectKey": "debug-d4",
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 5,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"dev-mcp-openocd-25964-1\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":true,\"value\":{\"source\":\"openocd\",\"simulated\":false,\"summary\":{\"sessionId\":\"openocd-debug-1\",\"state\":\"open\",\"generation\":1,\"projectKey\":\"debug-d4\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"openocd\",\"simulated\":false,\"isolated\":false,\"restartRequired\":false,\"recovery\":null,\"openedAt\":1797600491541,\"closedAt\":null,\"closeReason\":null,\"command\":{\"sequence\":1,\"operationId\":\"op-d4-run-1\",\"state\":\"succeeded\",\"step\":1,\"steps\":1,\"startedAt\":1797600491836,\"endedAt\":1797600493414,\"cancelReason\":null},\"progress\":{\"step\":1,\"steps\":1,\"percent\":100},\"counters\":{\"commands\":1,\"succeeded\":1,\"cancelled\":0,\"failed\":0},\"cursor\":{\"next\":4,\"earliest\":1,\"retained\":3,\"dropped\":0}},\"device\":{\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"projectKey\":\"debug-d4\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"kind\":\"probe\",\"locator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"openocd\",\"observedAt\":1797600491836,\"ttlMs\":30000,\"validUntil\":1797600521836,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"openocd\",\"observedAt\":1797600491836,\"ttlMs\":10000,\"validUntil\":1797600501836,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"running\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null},\"firmware\":{\"value\":\"unknown\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":60000,\"validUntil\":1797600551539,\"unavailableReason\":\"image-unverified\",\"lastObservation\":null},\"occupancy\":{\"value\":\"busy\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797600493421},\"target\":{\"source\":\"openocd\",\"toolKind\":\"openocd\",\"toolVersion\":\"v0.12.0-esp32-20240318\",\"mac\":\"CC:68:C7:8D:B4:0C\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"endpointLocator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"target\":\"esp32s3.cpu0\",\"targets\":[\"esp32s3.cpu0\",\"esp32s3.cpu1\"],\"cpu0Reachable\":true,\"cpu0Examined\":true,\"cpu1Examination\":\"failed\",\"dualCoreClaim\":false,\"resetCause\":{\"code\":21,\"text\":\"USB UART reset\"},\"haltedDuringConnect\":true,\"haltedPc\":\"0x42015a50\",\"tclPort\":64724,\"pid\":57376,\"startup\":{\"waitedForExam\":true,\"waitMs\":105,\"connectionLogSettleMs\":30,\"connectionLogsObserved\":true},\"serialRelation\":{\"unified\":false,\"note\":\"debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed\"}},\"restartRequired\":false,\"recovery\":null}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "dev-mcp-openocd-25964-1",
+            "tool": "debug",
+            "action": "debug.openocd",
+            "result": {
+              "ok": true,
+              "value": {
+                "source": "openocd",
+                "simulated": false,
+                "summary": {
+                  "sessionId": "openocd-debug-1",
+                  "state": "open",
+                  "generation": 1,
+                  "projectKey": "debug-d4",
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "openocd",
+                  "simulated": false,
+                  "isolated": false,
+                  "restartRequired": false,
+                  "recovery": null,
+                  "openedAt": 1797600491541,
+                  "closedAt": null,
+                  "closeReason": null,
+                  "command": {
+                    "sequence": 1,
+                    "operationId": "op-d4-run-1",
+                    "state": "succeeded",
+                    "step": 1,
+                    "steps": 1,
+                    "startedAt": 1797600491836,
+                    "endedAt": 1797600493414,
+                    "cancelReason": null
+                  },
+                  "progress": {
+                    "step": 1,
+                    "steps": 1,
+                    "percent": 100
+                  },
+                  "counters": {
+                    "commands": 1,
+                    "succeeded": 1,
+                    "cancelled": 0,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 4,
+                    "earliest": 1,
+                    "retained": 3,
+                    "dropped": 0
+                  }
+                },
+                "device": {
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "projectKey": "debug-d4",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                      "kind": "probe",
+                      "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "openocd",
+                      "observedAt": 1797600491836,
+                      "ttlMs": 30000,
+                      "validUntil": 1797600521836,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "openocd",
+                      "observedAt": 1797600491836,
+                      "ttlMs": 10000,
+                      "validUntil": 1797600501836,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "running",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 60000,
+                      "validUntil": 1797600551539,
+                      "unavailableReason": "image-unverified",
+                      "lastObservation": null
+                    },
+                    "occupancy": {
+                      "value": "busy",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797600493421
+                },
+                "target": {
+                  "source": "openocd",
+                  "toolKind": "openocd",
+                  "toolVersion": "v0.12.0-esp32-20240318",
+                  "mac": "CC:68:C7:8D:B4:0C",
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                  "target": "esp32s3.cpu0",
+                  "targets": [
+                    "esp32s3.cpu0",
+                    "esp32s3.cpu1"
+                  ],
+                  "cpu0Reachable": true,
+                  "cpu0Examined": true,
+                  "cpu1Examination": "failed",
+                  "dualCoreClaim": false,
+                  "resetCause": {
+                    "code": 21,
+                    "text": "USB UART reset"
+                  },
+                  "haltedDuringConnect": true,
+                  "haltedPc": "0x42015a50",
+                  "tclPort": 64724,
+                  "pid": 57376,
+                  "startup": {
+                    "waitedForExam": true,
+                    "waitMs": 105,
+                    "connectionLogSettleMs": 30,
+                    "connectionLogsObserved": true
+                  },
+                  "serialRelation": {
+                    "unified": false,
+                    "note": "debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed"
+                  }
+                },
+                "restartRequired": false,
+                "recovery": null
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "read",
+            "projectKey": "debug-d4",
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+            "cursor": 0
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 6,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"dev-mcp-openocd-25964-2\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":true,\"value\":{\"source\":\"openocd\",\"simulated\":false,\"entries\":[{\"cursor\":1,\"at\":1797600491837,\"operationId\":\"op-d4-run-1\",\"phase\":\"started\",\"step\":0,\"steps\":1,\"note\":null},{\"cursor\":2,\"at\":1797600493414,\"operationId\":\"op-d4-run-1\",\"phase\":\"progress\",\"step\":1,\"steps\":1,\"note\":null},{\"cursor\":3,\"at\":1797600493414,\"operationId\":\"op-d4-run-1\",\"phase\":\"succeeded\",\"step\":1,\"steps\":1,\"note\":null}],\"nextCursor\":4,\"earliestCursor\":1,\"dropped\":0}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "dev-mcp-openocd-25964-2",
+            "tool": "debug",
+            "action": "debug.openocd",
+            "result": {
+              "ok": true,
+              "value": {
+                "source": "openocd",
+                "simulated": false,
+                "entries": [
+                  {
+                    "cursor": 1,
+                    "at": 1797600491837,
+                    "operationId": "op-d4-run-1",
+                    "phase": "started",
+                    "step": 0,
+                    "steps": 1,
+                    "note": null
+                  },
+                  {
+                    "cursor": 2,
+                    "at": 1797600493414,
+                    "operationId": "op-d4-run-1",
+                    "phase": "progress",
+                    "step": 1,
+                    "steps": 1,
+                    "note": null
+                  },
+                  {
+                    "cursor": 3,
+                    "at": 1797600493414,
+                    "operationId": "op-d4-run-1",
+                    "phase": "succeeded",
+                    "step": 1,
+                    "steps": 1,
+                    "note": null
+                  }
+                ],
+                "nextCursor": 4,
+                "earliestCursor": 1,
+                "dropped": 0
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    },
+    {
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+          "name": "debug",
+          "arguments": {
+            "command": "close",
+            "projectKey": "debug-d4",
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+            "operationId": "op-d4-close-1"
+          }
+        }
+      },
+      "response": {
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"operationId\":\"op-d4-close-1\",\"tool\":\"debug\",\"action\":\"debug.openocd\",\"result\":{\"ok\":true,\"value\":{\"source\":\"openocd\",\"simulated\":false,\"closed\":true,\"alreadyClosed\":false,\"targetState\":\"unverified\",\"occupancy\":\"idle\",\"restartRequired\":false,\"recovery\":null,\"summary\":{\"sessionId\":\"openocd-debug-1\",\"state\":\"closed\",\"generation\":1,\"projectKey\":\"debug-d4\",\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"endpointGeneration\":1,\"runId\":\"run-1\",\"source\":\"openocd\",\"simulated\":false,\"isolated\":false,\"restartRequired\":false,\"recovery\":null,\"openedAt\":1797600491541,\"closedAt\":1797600493493,\"closeReason\":\"caller\",\"command\":{\"sequence\":1,\"operationId\":\"op-d4-run-1\",\"state\":\"succeeded\",\"step\":1,\"steps\":1,\"startedAt\":1797600491836,\"endedAt\":1797600493414,\"cancelReason\":null},\"progress\":{\"step\":1,\"steps\":1,\"percent\":100},\"counters\":{\"commands\":1,\"succeeded\":1,\"cancelled\":0,\"failed\":0},\"cursor\":{\"next\":5,\"earliest\":1,\"retained\":4,\"dropped\":0}},\"device\":{\"deviceId\":\"esp32s3:CC:68:C7:8D:B4:0C\",\"projectKey\":\"debug-d4\",\"binding\":\"confirmed\",\"control\":{\"allowed\":true,\"code\":null,\"reason\":null},\"endpoints\":[{\"endpointId\":\"usb-jtag:CC:68:C7:8D:B4:0C\",\"kind\":\"probe\",\"locator\":\"usb-jtag://303A:1001/CC:68:C7:8D:B4:0C\",\"generation\":1,\"binding\":\"confirmed\",\"present\":true}],\"axes\":{\"interface\":{\"value\":\"online\",\"source\":\"openocd\",\"observedAt\":1797600491836,\"ttlMs\":30000,\"validUntil\":1797600521836,\"unavailableReason\":null,\"lastObservation\":null},\"probe\":{\"value\":\"available\",\"source\":\"openocd\",\"observedAt\":1797600491836,\"ttlMs\":10000,\"validUntil\":1797600501836,\"unavailableReason\":null,\"lastObservation\":null},\"target\":{\"value\":\"reachable\",\"source\":\"openocd\",\"observedAt\":1797600493414,\"ttlMs\":5000,\"validUntil\":1797600498414,\"unavailableReason\":null,\"lastObservation\":null},\"cpu\":{\"value\":\"unknown\",\"source\":\"openocd\",\"observedAt\":1797600493494,\"ttlMs\":5000,\"validUntil\":1797600498494,\"unavailableReason\":\"debug-closed\",\"lastObservation\":{\"value\":\"running\",\"source\":\"openocd\",\"observedAt\":1797600493414}},\"firmware\":{\"value\":\"unknown\",\"source\":\"openocd\",\"observedAt\":1797600491539,\"ttlMs\":60000,\"validUntil\":1797600551539,\"unavailableReason\":\"image-unverified\",\"lastObservation\":null},\"occupancy\":{\"value\":\"idle\",\"source\":\"openocd\",\"observedAt\":1797600493494,\"ttlMs\":5000,\"validUntil\":1797600498494,\"unavailableReason\":null,\"lastObservation\":null}},\"capturedAt\":1797600493495}}}}"
+            }
+          ],
+          "structuredContent": {
+            "operationId": "op-d4-close-1",
+            "tool": "debug",
+            "action": "debug.openocd",
+            "result": {
+              "ok": true,
+              "value": {
+                "source": "openocd",
+                "simulated": false,
+                "closed": true,
+                "alreadyClosed": false,
+                "targetState": "unverified",
+                "occupancy": "idle",
+                "restartRequired": false,
+                "recovery": null,
+                "summary": {
+                  "sessionId": "openocd-debug-1",
+                  "state": "closed",
+                  "generation": 1,
+                  "projectKey": "debug-d4",
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "endpointGeneration": 1,
+                  "runId": "run-1",
+                  "source": "openocd",
+                  "simulated": false,
+                  "isolated": false,
+                  "restartRequired": false,
+                  "recovery": null,
+                  "openedAt": 1797600491541,
+                  "closedAt": 1797600493493,
+                  "closeReason": "caller",
+                  "command": {
+                    "sequence": 1,
+                    "operationId": "op-d4-run-1",
+                    "state": "succeeded",
+                    "step": 1,
+                    "steps": 1,
+                    "startedAt": 1797600491836,
+                    "endedAt": 1797600493414,
+                    "cancelReason": null
+                  },
+                  "progress": {
+                    "step": 1,
+                    "steps": 1,
+                    "percent": 100
+                  },
+                  "counters": {
+                    "commands": 1,
+                    "succeeded": 1,
+                    "cancelled": 0,
+                    "failed": 0
+                  },
+                  "cursor": {
+                    "next": 5,
+                    "earliest": 1,
+                    "retained": 4,
+                    "dropped": 0
+                  }
+                },
+                "device": {
+                  "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                  "projectKey": "debug-d4",
+                  "binding": "confirmed",
+                  "control": {
+                    "allowed": true,
+                    "code": null,
+                    "reason": null
+                  },
+                  "endpoints": [
+                    {
+                      "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                      "kind": "probe",
+                      "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                      "generation": 1,
+                      "binding": "confirmed",
+                      "present": true
+                    }
+                  ],
+                  "axes": {
+                    "interface": {
+                      "value": "online",
+                      "source": "openocd",
+                      "observedAt": 1797600491836,
+                      "ttlMs": 30000,
+                      "validUntil": 1797600521836,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "probe": {
+                      "value": "available",
+                      "source": "openocd",
+                      "observedAt": 1797600491836,
+                      "ttlMs": 10000,
+                      "validUntil": 1797600501836,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "target": {
+                      "value": "reachable",
+                      "source": "openocd",
+                      "observedAt": 1797600493414,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498414,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    },
+                    "cpu": {
+                      "value": "unknown",
+                      "source": "openocd",
+                      "observedAt": 1797600493494,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498494,
+                      "unavailableReason": "debug-closed",
+                      "lastObservation": {
+                        "value": "running",
+                        "source": "openocd",
+                        "observedAt": 1797600493414
+                      }
+                    },
+                    "firmware": {
+                      "value": "unknown",
+                      "source": "openocd",
+                      "observedAt": 1797600491539,
+                      "ttlMs": 60000,
+                      "validUntil": 1797600551539,
+                      "unavailableReason": "image-unverified",
+                      "lastObservation": null
+                    },
+                    "occupancy": {
+                      "value": "idle",
+                      "source": "openocd",
+                      "observedAt": 1797600493494,
+                      "ttlMs": 5000,
+                      "validUntil": 1797600498494,
+                      "unavailableReason": null,
+                      "lastObservation": null
+                    }
+                  },
+                  "capturedAt": 1797600493495
+                }
+              }
+            }
+          },
+          "isError": false
+        }
+      }
+    }
+  ],
+  "hostRpc": [
+    {
+      "name": "devices.state (after open)",
+      "request": {
+        "action": "devices.state",
+        "params": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+            "projectKey": "debug-d4",
+            "alias": "ESP32-S3 CC:68:C7:8D:B4:0C",
+            "identityEvidence": [
+              {
+                "kind": "device-identity",
+                "value": "CC:68:C7:8D:B4:0C",
+                "source": "openocd",
+                "observedAt": 1797600491537
+              }
+            ],
+            "binding": "confirmed",
+            "control": {
+              "allowed": true,
+              "code": null,
+              "reason": null
+            },
+            "endpoints": [
+              {
+                "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                "projectKey": "debug-d4",
+                "kind": "probe",
+                "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                "generation": 1,
+                "binding": "confirmed",
+                "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                "present": true,
+                "bindingEvidence": [
+                  {
+                    "kind": "device-identity",
+                    "value": "CC:68:C7:8D:B4:0C",
+                    "source": "openocd",
+                    "observedAt": 1797600491538
+                  }
+                ],
+                "observedAt": 1797600491538,
+                "source": "openocd"
+              }
+            ],
+            "candidates": [],
+            "history": [],
+            "axes": {
+              "interface": {
+                "value": "online",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 30000,
+                "validUntil": 1797600521539,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "probe": {
+                "value": "available",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 10000,
+                "validUntil": 1797600501539,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "target": {
+                "value": "reachable",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 5000,
+                "validUntil": 1797600496539,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "cpu": {
+                "value": "halted",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 5000,
+                "validUntil": 1797600496539,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "firmware": {
+                "value": "unknown",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 60000,
+                "validUntil": 1797600551539,
+                "unavailableReason": "image-unverified",
+                "lastObservation": null
+              },
+              "occupancy": {
+                "value": "busy",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 5000,
+                "validUntil": 1797600496539,
+                "unavailableReason": null,
+                "lastObservation": null
+              }
+            },
+            "capturedAt": 1797600491564,
+            "recent": {
+              "feedback": {
+                "text": "[ocd] debug op=op-d4-open-1 · action=debug.open · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd",
+                "hostTime": 1797600491568,
+                "source": "debug",
+                "sessionId": "openocd-debug-1",
+                "operationId": "op-d4-open-1",
+                "phase": "succeeded",
+                "step": 1,
+                "steps": 1
+              },
+              "evidenceRef": null,
+              "capturedAt": 1797600491568
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "debug.openocd state (during run, Host /rpc)",
+      "request": {
+        "action": "debug.openocd",
+        "params": {
+          "command": "state",
+          "projectKey": "debug-d4",
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "source": "openocd",
+            "simulated": false,
+            "summary": {
+              "sessionId": "openocd-debug-1",
+              "state": "open",
+              "generation": 1,
+              "projectKey": "debug-d4",
+              "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+              "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+              "endpointGeneration": 1,
+              "runId": "run-1",
+              "source": "openocd",
+              "simulated": false,
+              "isolated": false,
+              "restartRequired": false,
+              "recovery": null,
+              "openedAt": 1797600491541,
+              "closedAt": null,
+              "closeReason": null,
+              "command": {
+                "operationId": "op-d4-run-1",
+                "state": "running",
+                "step": 0,
+                "steps": 1,
+                "startedAt": 1797600491836,
+                "endedAt": null,
+                "cancelReason": null
+              },
+              "progress": {
+                "step": 0,
+                "steps": 1,
+                "percent": 0
+              },
+              "counters": {
+                "commands": 1,
+                "succeeded": 0,
+                "cancelled": 0,
+                "failed": 0
+              },
+              "cursor": {
+                "next": 2,
+                "earliest": 1,
+                "retained": 1,
+                "dropped": 0
+              }
+            },
+            "device": {
+              "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+              "projectKey": "debug-d4",
+              "binding": "confirmed",
+              "control": {
+                "allowed": true,
+                "code": null,
+                "reason": null
+              },
+              "endpoints": [
+                {
+                  "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                  "kind": "probe",
+                  "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                  "generation": 1,
+                  "binding": "confirmed",
+                  "present": true
+                }
+              ],
+              "axes": {
+                "interface": {
+                  "value": "online",
+                  "source": "openocd",
+                  "observedAt": 1797600491836,
+                  "ttlMs": 30000,
+                  "validUntil": 1797600521836,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "probe": {
+                  "value": "available",
+                  "source": "openocd",
+                  "observedAt": 1797600491836,
+                  "ttlMs": 10000,
+                  "validUntil": 1797600501836,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "target": {
+                  "value": "reachable",
+                  "source": "openocd",
+                  "observedAt": 1797600491836,
+                  "ttlMs": 5000,
+                  "validUntil": 1797600496836,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "cpu": {
+                  "value": "halted",
+                  "source": "openocd",
+                  "observedAt": 1797600491539,
+                  "ttlMs": 5000,
+                  "validUntil": 1797600496539,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                },
+                "firmware": {
+                  "value": "unknown",
+                  "source": "openocd",
+                  "observedAt": 1797600491539,
+                  "ttlMs": 60000,
+                  "validUntil": 1797600551539,
+                  "unavailableReason": "image-unverified",
+                  "lastObservation": null
+                },
+                "occupancy": {
+                  "value": "busy",
+                  "source": "openocd",
+                  "observedAt": 1797600491539,
+                  "ttlMs": 5000,
+                  "validUntil": 1797600496539,
+                  "unavailableReason": null,
+                  "lastObservation": null
+                }
+              },
+              "capturedAt": 1797600491855
+            },
+            "target": {
+              "source": "openocd",
+              "toolKind": "openocd",
+              "toolVersion": "v0.12.0-esp32-20240318",
+              "mac": "CC:68:C7:8D:B4:0C",
+              "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+              "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+              "endpointLocator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+              "target": "esp32s3.cpu0",
+              "targets": [
+                "esp32s3.cpu0",
+                "esp32s3.cpu1"
+              ],
+              "cpu0Reachable": true,
+              "cpu0Examined": true,
+              "cpu1Examination": "failed",
+              "dualCoreClaim": false,
+              "resetCause": {
+                "code": 21,
+                "text": "USB UART reset"
+              },
+              "haltedDuringConnect": true,
+              "haltedPc": "0x42015a50",
+              "tclPort": 64724,
+              "pid": 57376,
+              "startup": {
+                "waitedForExam": true,
+                "waitMs": 105,
+                "connectionLogSettleMs": 30,
+                "connectionLogsObserved": true
+              },
+              "serialRelation": {
+                "unified": false,
+                "note": "debug endpoint is registered separately from any serial endpoint (e.g. COM19); no automatic unification is claimed"
+              }
+            },
+            "restartRequired": false,
+            "recovery": null
+          }
+        }
+      }
+    },
+    {
+      "name": "debug.openocd stats",
+      "request": {
+        "action": "debug.openocd",
+        "params": {
+          "command": "stats",
+          "projectKey": "debug-d4"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 1,
+            "totalSessions": 1,
+            "timers": 1,
+            "listeners": 3,
+            "processes": 1,
+            "pending": 1,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "devices.state (during run)",
+      "request": {
+        "action": "devices.state",
+        "params": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+            "projectKey": "debug-d4",
+            "alias": "ESP32-S3 CC:68:C7:8D:B4:0C",
+            "identityEvidence": [
+              {
+                "kind": "device-identity",
+                "value": "CC:68:C7:8D:B4:0C",
+                "source": "openocd",
+                "observedAt": 1797600491537
+              }
+            ],
+            "binding": "confirmed",
+            "control": {
+              "allowed": true,
+              "code": null,
+              "reason": null
+            },
+            "endpoints": [
+              {
+                "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                "projectKey": "debug-d4",
+                "kind": "probe",
+                "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                "generation": 1,
+                "binding": "confirmed",
+                "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                "present": true,
+                "bindingEvidence": [
+                  {
+                    "kind": "device-identity",
+                    "value": "CC:68:C7:8D:B4:0C",
+                    "source": "openocd",
+                    "observedAt": 1797600491538
+                  }
+                ],
+                "observedAt": 1797600491538,
+                "source": "openocd"
+              }
+            ],
+            "candidates": [],
+            "history": [],
+            "axes": {
+              "interface": {
+                "value": "online",
+                "source": "openocd",
+                "observedAt": 1797600491836,
+                "ttlMs": 30000,
+                "validUntil": 1797600521836,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "probe": {
+                "value": "available",
+                "source": "openocd",
+                "observedAt": 1797600491836,
+                "ttlMs": 10000,
+                "validUntil": 1797600501836,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "target": {
+                "value": "reachable",
+                "source": "openocd",
+                "observedAt": 1797600491836,
+                "ttlMs": 5000,
+                "validUntil": 1797600496836,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "cpu": {
+                "value": "halted",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 5000,
+                "validUntil": 1797600496539,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "firmware": {
+                "value": "unknown",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 60000,
+                "validUntil": 1797600551539,
+                "unavailableReason": "image-unverified",
+                "lastObservation": null
+              },
+              "occupancy": {
+                "value": "busy",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 5000,
+                "validUntil": 1797600496539,
+                "unavailableReason": null,
+                "lastObservation": null
+              }
+            },
+            "capturedAt": 1797600491870,
+            "recent": {
+              "feedback": {
+                "text": "[ocd] debug op=op-d4-run-1 · action=debug.run · phase=running · progress=0/1 · session=openocd-debug-1 · source=openocd",
+                "hostTime": 1797600491870,
+                "source": "debug",
+                "sessionId": "openocd-debug-1",
+                "operationId": "op-d4-run-1",
+                "phase": "running",
+                "step": 0,
+                "steps": 1
+              },
+              "evidenceRef": null,
+              "capturedAt": 1797600491870
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "debug.openocd stats",
+      "request": {
+        "action": "debug.openocd",
+        "params": {
+          "command": "stats",
+          "projectKey": "debug-d4"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "source": "openocd",
+            "simulated": false,
+            "enabled": true,
+            "gate": "enabled",
+            "sessions": 0,
+            "totalSessions": 1,
+            "timers": 0,
+            "listeners": 0,
+            "processes": 0,
+            "pending": 0,
+            "opening": false,
+            "isolated": 0,
+            "stranded": 0
+          }
+        }
+      }
+    },
+    {
+      "name": "devices.state (after close)",
+      "request": {
+        "action": "devices.state",
+        "params": {
+          "deviceId": "esp32s3:CC:68:C7:8D:B4:0C"
+        }
+      },
+      "response": {
+        "status": 200,
+        "body": {
+          "ok": true,
+          "value": {
+            "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+            "projectKey": "debug-d4",
+            "alias": "ESP32-S3 CC:68:C7:8D:B4:0C",
+            "identityEvidence": [
+              {
+                "kind": "device-identity",
+                "value": "CC:68:C7:8D:B4:0C",
+                "source": "openocd",
+                "observedAt": 1797600491537
+              }
+            ],
+            "binding": "confirmed",
+            "control": {
+              "allowed": true,
+              "code": null,
+              "reason": null
+            },
+            "endpoints": [
+              {
+                "endpointId": "usb-jtag:CC:68:C7:8D:B4:0C",
+                "projectKey": "debug-d4",
+                "kind": "probe",
+                "locator": "usb-jtag://303A:1001/CC:68:C7:8D:B4:0C",
+                "generation": 1,
+                "binding": "confirmed",
+                "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+                "present": true,
+                "bindingEvidence": [
+                  {
+                    "kind": "device-identity",
+                    "value": "CC:68:C7:8D:B4:0C",
+                    "source": "openocd",
+                    "observedAt": 1797600491538
+                  }
+                ],
+                "observedAt": 1797600491538,
+                "source": "openocd"
+              }
+            ],
+            "candidates": [],
+            "history": [],
+            "axes": {
+              "interface": {
+                "value": "online",
+                "source": "openocd",
+                "observedAt": 1797600491836,
+                "ttlMs": 30000,
+                "validUntil": 1797600521836,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "probe": {
+                "value": "available",
+                "source": "openocd",
+                "observedAt": 1797600491836,
+                "ttlMs": 10000,
+                "validUntil": 1797600501836,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "target": {
+                "value": "reachable",
+                "source": "openocd",
+                "observedAt": 1797600493414,
+                "ttlMs": 5000,
+                "validUntil": 1797600498414,
+                "unavailableReason": null,
+                "lastObservation": null
+              },
+              "cpu": {
+                "value": "unknown",
+                "source": "openocd",
+                "observedAt": 1797600493494,
+                "ttlMs": 5000,
+                "validUntil": 1797600498494,
+                "unavailableReason": "debug-closed",
+                "lastObservation": {
+                  "value": "running",
+                  "source": "openocd",
+                  "observedAt": 1797600493414
+                }
+              },
+              "firmware": {
+                "value": "unknown",
+                "source": "openocd",
+                "observedAt": 1797600491539,
+                "ttlMs": 60000,
+                "validUntil": 1797600551539,
+                "unavailableReason": "image-unverified",
+                "lastObservation": null
+              },
+              "occupancy": {
+                "value": "idle",
+                "source": "openocd",
+                "observedAt": 1797600493494,
+                "ttlMs": 5000,
+                "validUntil": 1797600498494,
+                "unavailableReason": null,
+                "lastObservation": null
+              }
+            },
+            "capturedAt": 1797600493510,
+            "recent": {
+              "feedback": {
+                "text": "[ocd] debug op=op-d4-run-1 · action=debug.run · phase=succeeded · progress=1/1 · session=openocd-debug-1 · source=openocd",
+                "hostTime": 1797600493511,
+                "source": "debug",
+                "sessionId": "openocd-debug-1",
+                "operationId": "op-d4-run-1",
+                "phase": "succeeded",
+                "step": 1,
+                "steps": 1
+              },
+              "evidenceRef": null,
+              "capturedAt": 1797600493511
+            }
+          }
+        }
+      }
+    }
+  ]
+}

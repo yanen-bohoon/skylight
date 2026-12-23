@@ -1,0 +1,83 @@
+
+=== 界面 ① missing（storage 清空） ===
+  storage = {}
+  RPC payload = {"dryRun":false,"scopeLevel":"project","projectKey":"proj-r3ui","dshSessionId":"ds-r3ui"}
+  输入框 value="" placeholder="未设置"
+  来源 = unset / 快照天数 = null
+  跟随 Host 提示（1 条）= ["未设置（跟随 Host 当前生效值：30 天）"]
+  Host 生效值提示 = ["Host 生效值：30 天（0 = 不按天删，仍受容量上限约束）"]
+  prune 提示 = ["已清理日志：没有需要删除的目录，释放 0 B。未设置保留天数（按 Host 当前生效值 30 天）。"]
+  prune 失败提示 = []
+  Host 汇总 = {"ok":true,"deleted":0,"expired":0,"evicted":0,"crashed":0,"freedBytes":0,"keptActive":0,"scanned":2,"removed":[],"removedSupported":true,"requestedDays":null,"days":30,"errors":0}
+  [PASS] 请求里没有 days
+  [PASS] 输入框为空 · ""
+  [PASS] placeholder=未设置 · 未设置
+  [PASS] 显示「未设置（跟随 Host 当前生效值：30 天）」 · 未设置（跟随 Host 当前生效值：30 天）
+  [PASS] prune 成功 · {"ok":true,"deleted":0,"expired":0,"evicted":0,"crashed":0,"freedBytes":0,"keptActive":0,"scanned":2,"removed":[],"removedSupported":true,"requestedDays":null,"days":30,"errors":0}
+  [PASS] prune 提示写「按 Host 当前生效值 30 天」 · 已清理日志：没有需要删除的目录，释放 0 B。未设置保留天数（按 Host 当前生效值 30 天）。
+  [PASS] 整块面板文本里不出现「按 3 天保留」
+  [PASS] deleted=0 · 0
+  [PASS] 5 天前目录保留
+  [PASS] Host 生效值写 30 天 · Host 生效值：30 天（0 = 不按天删，仍受容量上限约束）
+
+=== 界面 ② user（键存在且值=3） ===
+  storage = {"dsh.serial-log.settings.v1":"{\"logRetentionDays\":3}","dsh.serial-log.deleted-log-ledger.v1":"{\"five-days\":{\"reason\":\"retention\",\"bytes\":47,\"sessionId\":\"five-days\",\"at\":1797051185535}}"}
+  RPC payload = {"dryRun":false,"days":3,"scopeLevel":"project","projectKey":"proj-r3ui","dshSessionId":"ds-r3ui"}
+  输入框 value=3 placeholder="未设置"
+  来源 = user / 快照天数 = 3
+  跟随 Host 提示（0 条）= []
+  Host 生效值提示 = ["Host 生效值：30 天（0 = 不按天删，仍受容量上限约束）"]
+  prune 提示 = ["已清理日志：保留期到期 1 个，释放 173 B。按 3 天保留。"]
+  prune 失败提示 = []
+  Host 汇总 = {"ok":true,"deleted":1,"expired":1,"evicted":0,"crashed":0,"freedBytes":173,"keptActive":0,"scanned":2,"removed":[{"directoryName":"five-days","reason":"retention"}],"removedSupported":true,"requestedDays":3,"days":3,"errors":0}
+  [PASS] 请求里 days:3 · {"dryRun":false,"days":3,"scopeLevel":"project","projectKey":"proj-r3ui","dshSessionId":"ds-r3ui"}
+  [PASS] 输入框显示 3 · 3
+  [PASS] 用户设过 → 不显示「跟随 Host」 · 0
+  [PASS] prune 提示写按 3 天保留 · 已清理日志：保留期到期 1 个，释放 173 B。按 3 天保留。
+  [PASS] deleted=1 · 1
+  [PASS] 5 天前被删（days:3 真生效）
+
+=== 界面 ③ invalid（值 "abc"） ===
+  storage = {"dsh.serial-log.settings.v1":"{\"logRetentionDays\":\"abc\"}"}
+  RPC payload = {"dryRun":false,"scopeLevel":"project","projectKey":"proj-r3ui","dshSessionId":"ds-r3ui"}
+  输入框 value="" placeholder="未设置"
+  来源 = invalid / 快照天数 = null
+  跟随 Host 提示（1 条）= ["设置值无效（跟随 Host 当前生效值：30 天）"]
+  Host 生效值提示 = ["Host 生效值：30 天（0 = 不按天删，仍受容量上限约束）"]
+  prune 提示 = ["已清理日志：没有需要删除的目录，释放 0 B。未设置保留天数（按 Host 当前生效值 30 天）。"]
+  prune 失败提示 = []
+  Host 汇总 = {"ok":true,"deleted":0,"expired":0,"evicted":0,"crashed":0,"freedBytes":0,"keptActive":0,"scanned":2,"removed":[],"removedSupported":true,"requestedDays":null,"days":30,"errors":0}
+  [PASS] 请求里没有 days
+  [PASS] 输入框为空 · ""
+  [PASS] 显示「设置值无效（跟随 Host 当前生效值：30 天）」 · 设置值无效（跟随 Host 当前生效值：30 天）
+  [PASS] 不出现「按 3 天保留」
+  [PASS] deleted=0 · 0
+  [PASS] 5 天前目录保留
+
+=== 界面 ④ unavailable（getItem 抛异常） ===
+  storage = {}
+  RPC payload = {"dryRun":false,"scopeLevel":"project","projectKey":"proj-r3ui","dshSessionId":"ds-r3ui"}
+  输入框 value="" placeholder="未设置"
+  来源 = unreadable / 快照天数 = null
+  跟随 Host 提示（1 条）= ["设置读不到（跟随 Host 当前生效值：30 天）"]
+  Host 生效值提示 = ["Host 生效值：30 天（0 = 不按天删，仍受容量上限约束）"]
+  prune 提示 = ["已清理日志：没有需要删除的目录，释放 0 B。未设置保留天数（按 Host 当前生效值 30 天）。"]
+  prune 失败提示 = []
+  Host 汇总 = {"ok":true,"deleted":0,"expired":0,"evicted":0,"crashed":0,"freedBytes":0,"keptActive":0,"scanned":2,"removed":[],"removedSupported":true,"requestedDays":null,"days":30,"errors":0}
+  [PASS] 请求里没有 days
+  [PASS] 输入框为空 · ""
+  [PASS] 显示「设置读不到（跟随 Host 当前生效值：30 天）」 · 设置读不到（跟随 Host 当前生效值：30 天）
+  [PASS] 不出现「按 3 天保留」
+  [PASS] deleted=0 · 0
+  [PASS] 5 天前目录保留
+
+=== 界面 ⑤ Host 的 logs/settings 读不到（归档不可用） ===
+  跟随 Host 提示 = ["未设置（跟随 Host 当前生效值；当前读不到）"]
+  Host 生效值提示 = ["读不到 Host 的生效设置，暂不显示生效天数。"]
+  prune 提示 = []
+  [PASS] 跟随提示明说「当前读不到」 · 未设置（跟随 Host 当前生效值；当前读不到）
+  [PASS] 生效值提示写「读不到」，不显示 3 · 读不到 Host 的生效设置，暂不显示生效天数。
+  [PASS] 两种提示都不出现 3 天
+  [PASS] 整块文本不出现「按 3 天保留」
+
+SUMMARY pass=32 fail=0

@@ -1,0 +1,35 @@
+{
+  "schema": "skylight-terminal-screen-recording/1",
+  "source": {
+    "module": "host/terminal-screen.js",
+    "class": "TerminalScreen",
+    "note": "固定输入字节写入 headless xterm 屏幕镜像后取 snapshot()；不连接 SSH/串口/Host。",
+    "input": {
+      "cols": 80,
+      "rows": 6,
+      "scrollback": 0,
+      "utf8": "\u001b[2J\u001b[H$ echo skylight-terminal-replay\r\nskylight-terminal-replay\r\n",
+      "hex": "1b5b324a1b5b4824206563686f20736b796c696768742d7465726d696e616c2d7265706c61790d0a736b796c696768742d7465726d696e616c2d7265706c61790d0a"
+    },
+    "regeneratedBy": "node deliverables/rune-prototype/scripts/make-terminal-recording.mjs"
+  },
+  "snapshot": {
+    "cols": 80,
+    "rows": 6,
+    "cursor": {
+      "x": 0,
+      "y": 2
+    },
+    "altScreen": false,
+    "title": "",
+    "lines": [
+      "$ echo skylight-terminal-replay",
+      "skylight-terminal-replay"
+    ],
+    "lineCount": 2,
+    "totalLines": 2,
+    "truncatedRows": 0,
+    "truncatedChars": false,
+    "truncated": false
+  }
+}

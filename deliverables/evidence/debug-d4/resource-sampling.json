@@ -1,0 +1,96 @@
+{
+  "schema": "skylight-debug-d4-resource-sampling/1",
+  "generatedAt": "2026-12-18T13:43:36.860Z",
+  "tool": {
+    "kind": "fake-openocd",
+    "fixture": "test/fixtures/debug-fake-openocd.mjs",
+    "realOpenOcdExecuted": false,
+    "boardConnected": false
+  },
+  "open": {
+    "deviceId": "esp32s3:CC:68:C7:8D:B4:0C",
+    "pid": 3306109,
+    "tclPort": 44121,
+    "runtime": {
+      "pid": 3306109,
+      "tclPort": 44121,
+      "toolVersion": "v0.12.0-esp32-20240318",
+      "args": [
+        "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0/test/fixtures/debug-fake-openocd.mjs",
+        "-s",
+        "/mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/debug-d0",
+        "-c",
+        "gdb_port disabled",
+        "-c",
+        "telnet_port disabled",
+        "-c",
+        "tcl_port 0",
+        "-c",
+        "bindto 127.0.0.1",
+        "-f",
+        "board/esp32s3-builtin.cfg"
+      ],
+      "source": "openocd",
+      "startup": {
+        "waitedForExam": true,
+        "waitMs": 72,
+        "connectionLogSettleMs": 25,
+        "connectionLogsObserved": true
+      },
+      "connectionEvidence": {
+        "cpu0Examined": true,
+        "cpu1Examination": "failed",
+        "haltedDuringConnect": true,
+        "haltedPc": "0x42015a50",
+        "resetCause": {
+          "code": 21,
+          "text": "USB UART reset"
+        }
+      },
+      "logTail": "Open On-Chip Debugger v0.12.0-esp32-20240318 (2024-03-18-18:26) (fake)\nLicensed under GNU GPL v2\nInfo : esp_usb_jtag: serial (CC:68:C7:8D:B4:0C)\nInfo : esp_usb_jtag: Device found. Base speed 40000KHz, div range 1 to 255\nInfo : JTAG tap: esp32s3.cpu0 tap/device found: 0x120034e5\nInfo : [fake] bind 127.0.0.1:44121\nInfo : Listening on port 44121 for tcl connections\nInfo : [esp32s3.cpu0] Examination succeed\nWarn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000\nError: [esp32s3.cpu1] Examination failed\nInfo : [fake] cmd targets examined=1\nInfo : [esp32s3.cpu0] Target halted, PC=0x42015A50, debug_reason=00000000\nInfo : [esp32s3.cpu0] Reset cause (21) - (USB UART reset)\n"
+    }
+  },
+  "run": {
+    "registers": {
+      "pc": "0x42015a2b",
+      "ps": "0x00060920",
+      "a1": "0x3fcdb1a0"
+    },
+    "resumed": true
+  },
+  "closed": {
+    "targetState": "unverified",
+    "occupancy": "idle"
+  },
+  "verdict": {
+    "exactlyOneProcessWhileOpen": true,
+    "listenerWhileOpen": true,
+    "pidAliveWhileOpen": true,
+    "portOpenWhileOpen": true,
+    "zeroRuntimeAfterClose": true,
+    "pidGoneAfterClose": true,
+    "portClosedAfterClose": true
+  },
+  "last": {
+    "schema": "skylight-debug-d4-port-process-sample/1",
+    "seq": 12,
+    "at": "2026-12-18T13:43:38.465Z",
+    "phase": "closed",
+    "stats": {
+      "enabled": true,
+      "gate": "enabled",
+      "sessions": 0,
+      "totalSessions": 1,
+      "timers": 0,
+      "listeners": 0,
+      "processes": 0,
+      "pending": 0,
+      "opening": false,
+      "isolated": 0,
+      "stranded": 0
+    },
+    "pid": 3306109,
+    "pidAlive": false,
+    "tcp": "ECONNREFUSED"
+  }
+}

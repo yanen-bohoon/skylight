@@ -1,0 +1,5 @@
+rune-script-window main
+rune-mark start 1 1.000
+rune-mark mid 6 6.001
+rune-mark end 12 12.000
+rune-script-done 12 12.000

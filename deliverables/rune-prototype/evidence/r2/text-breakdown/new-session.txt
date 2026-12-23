@@ -1,0 +1,19 @@
+scene=new-session  ref=S08-new-session-dark-0.4.0.png
+method: per-text-element box (tree rect/textSize + pad1; textbox uses +8px inset); ink = pixels whose max-channel difference from the box's modal background color > 25; bbox = ink bounding box; core color = most frequent ink color by count.
+total: changed=3936 / box_px=14049 ratio=0.2802
+flagged structural (bbox delta >1px or core color delta >25): 2
+  FLAG ch=501 ['BBOX_DELTA>1'] text='新建会话' size=12.0 wt=500.0 fam=Microsoft YaHei refbbox=(33, 153, 80, 164) ourbbox=(31, 154, 80, 165) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  FLAG ch=291 ['BBOX_DELTA>1', 'CORE_COLOR_DIFF'] text='取消' size=13.0 wt=400.0 fam=Microsoft YaHei refbbox=(138, 268, 161, 278) ourbbox=(137, 266, 162, 277) refcore=(35, 130, 195) ourcore=(249, 250, 251)
+top text items by changed pixels (same-geometry raster differences unless flagged):
+  ratio=0.477 ch= 501/1050 size=12.0 wt=500.0 fam=Microsoft YaHei text='新建会话' refbbox=(33, 153, 80, 164) ourbbox=(31, 154, 80, 165) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.456 ch= 291/ 638 size=13.0 wt=400.0 fam=Microsoft YaHei text='取消' refbbox=(138, 268, 161, 278) ourbbox=(137, 266, 162, 277) refcore=(35, 130, 195) ourcore=(249, 250, 251)
+  ratio=0.453 ch= 279/ 616 size=13.0 wt=400.0 fam=Microsoft YaHei text='重试' refbbox=(777, 104, 804, 115) ourbbox=(777, 105, 804, 116) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.439 ch= 211/ 481 size=11.0 wt=700.0 fam=Microsoft YaHei text='PANE' refbbox=(97, 64, 129, 71) ourbbox=(97, 63, 129, 70) refcore=(21, 21, 23) ourcore=(21, 21, 23)
+  ratio=0.419 ch= 498/1188 size=13.0 wt=500.0 fam=Microsoft YaHei text='设备状态' refbbox=(315, 53, 366, 64) ourbbox=(315, 52, 366, 63) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.280 ch= 141/ 504 size=11.0 wt=500.0 fam=Microsoft YaHei text='已连接' refbbox=(152, 61, 184, 71) ourbbox=(152, 61, 184, 71) refcore=(78, 209, 126) ourcore=(78, 209, 126)
+  ratio=0.258 ch= 380/1474 size=13.0 wt=400.0 fam=Microsoft YaHei text='未发现设备' refbbox=(315, 76, 380, 87) ourbbox=(315, 76, 380, 87) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.218 ch= 278/1276 size=14.0 wt=400.0 fam=Microsoft YaHei text='设备管理' refbbox=(38, 790, 94, 801) ourbbox=(38, 790, 93, 801) refcore=(207, 211, 214) ourcore=(207, 211, 214)
+  ratio=0.211 ch= 299/1420 size=12.0 wt=500.0 fam=Microsoft YaHei text='COM 口连接' refbbox=(29, 225, 98, 235) ourbbox=(29, 225, 98, 235) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.206 ch= 234/1134 size=18.0 wt=600.0 fam=Microsoft YaHei text='DSH' refbbox=(46, 60, 83, 74) ourbbox=(46, 60, 83, 73) refcore=(255, 255, 255) ourcore=(255, 255, 255)
+  ratio=0.206 ch= 321/1560 size=12.0 wt=500.0 fam=Microsoft YaHei text='SSH 远程登录' refbbox=(163, 225, 238, 235) ourbbox=(163, 225, 238, 235) refcore=(249, 250, 251) ourcore=(249, 250, 251)
+  ratio=0.196 ch= 212/1080 size=14.0 wt=500.0 fam=Microsoft YaHei text='新会话' refbbox=(140, 105, 182, 116) ourbbox=(140, 105, 182, 116) refcore=(249, 250, 251) ourcore=(249, 250, 251)

@@ -1,0 +1,40 @@
+{
+  "schema": "skylight-gpu-log-viewport-replacements/1",
+  "generatedAt": "2026-12-18T05:25:00Z",
+  "replacements": [
+    {
+      "runName": "repeat-r1",
+      "reason": "window lost focus during original run (facts/page hasFocus=false)",
+      "archivedAt": "attempts/repeat-r1-focus-false",
+      "original": {
+        "startedAt": "2026-12-18T05:09:50.923Z",
+        "finishedAt": "2026-12-18T05:10:43.312Z",
+        "wallMs": 51558,
+        "exitCode": 0
+      },
+      "replacement": {
+        "startedAt": "2026-12-18T05:24:09.284Z",
+        "finishedAt": "2026-12-18T05:24:59.620Z",
+        "exitCode": 0,
+        "validationOk": true
+      }
+    },
+    {
+      "runName": "ov0-r2",
+      "reason": "window lost focus during original run (facts/page hasFocus=false)",
+      "archivedAt": "attempts/ov0-r2-focus-false",
+      "original": {
+        "startedAt": "2026-12-18T05:10:44.262Z",
+        "finishedAt": "2026-12-18T05:11:37.705Z",
+        "wallMs": 52481,
+        "exitCode": 0
+      },
+      "replacement": {
+        "startedAt": "2026-12-18T05:23:08.374Z",
+        "finishedAt": "2026-12-18T05:23:58.837Z",
+        "exitCode": 0,
+        "validationOk": true
+      }
+    }
+  ]
+}

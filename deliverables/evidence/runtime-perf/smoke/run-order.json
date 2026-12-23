@@ -1,0 +1,202 @@
+{
+  "schema": "skylight-runtime-retest-run-order/1",
+  "generatedAt": "2026-12-18T00:26:13.836Z",
+  "profile": "smoke",
+  "configFingerprint": {
+    "algorithm": "sha256(JSON({parts,env}))",
+    "sha256": "aba6b8c6119923091cd38645786b0507fca100ce93c8ab8bf15b1ed990272e29",
+    "parts": [
+      {
+        "name": "runtime-perf.config.json",
+        "sha256": "78930a8e38f3b54c52088f331e403bf88f24dbfd843864ba47197602c5a96a0b",
+        "bytes": 3875
+      },
+      {
+        "name": "common.mjs",
+        "sha256": "3f0c006fbbcdbb434e0ce8cdab2a0979c3c3e0c923fc30fec71b0b5e8306dcb1",
+        "bytes": 6049
+      },
+      {
+        "name": "prepare.mjs",
+        "sha256": "926b4d9266f3e77a8425f6c03d857cbc0081749722aa31e6ec0c8bc88a3b2fde",
+        "bytes": 7975
+      },
+      {
+        "name": "fixture.mjs",
+        "sha256": "b58b472ba5cb5afcb3990436c47a0c655cd3bb62fc1fd502a7df257e70d13dd9",
+        "bytes": 9852
+      },
+      {
+        "name": "shell-launch.mjs",
+        "sha256": "707f146ef94ad6284dec1e556044c8e4dec6e1931000a60c159c51bfe4c5942a",
+        "bytes": 3147
+      },
+      {
+        "name": "run.mjs",
+        "sha256": "fef713c7cf769d7cef6634a5ea2cc96f7b275cdac459c33d17eaa01d637d1873",
+        "bytes": 14508
+      },
+      {
+        "name": "run-round.mjs",
+        "sha256": "07746ffbf0f5058aa724b8b8f4a0ed38ffe826d043d0e44d595d6c56ab5e40a9",
+        "bytes": 61308
+      },
+      {
+        "name": "validate.mjs",
+        "sha256": "40052b0646ea23d06d2eef15bcabcd83a7feac66c175fab089a53b54ca1213a2",
+        "bytes": 31599
+      },
+      {
+        "name": "summarize.mjs",
+        "sha256": "dbba2f6b8722e659af31d263e41f4b7d7ba40bb2d3bd851d6f800c60c3959b26",
+        "bytes": 18739
+      },
+      {
+        "name": "negatives.mjs",
+        "sha256": "9ef6bdb8b7fc386898ed4cb733ceff20183b8ee7aaee6b630531f854fd784ed6",
+        "bytes": 7389
+      },
+      {
+        "name": "recompute.mjs",
+        "sha256": "c1e23b5c1ab818f6042168b67ce8b00674b8fe77686130e1227b21f44ca87593",
+        "bytes": 7043
+      },
+      {
+        "name": "report.mjs",
+        "sha256": "f852d6c51c6bcad864e749e463b4122edd34f0e439b00142341715b049957c4d",
+        "bytes": 8241
+      },
+      {
+        "name": "manifest.mjs",
+        "sha256": "c0afd5e316852def1c220c822da116ab369b148aa3b86b42469122d2c176f2fb",
+        "bytes": 1778
+      }
+    ],
+    "env": {
+      "electron": "44.12.2",
+      "node": "v24.15.0"
+    }
+  },
+  "plannedOrder": [
+    {
+      "pair": 1,
+      "position": 1,
+      "label": "A",
+      "round": 1
+    },
+    {
+      "pair": 1,
+      "position": 2,
+      "label": "B",
+      "round": 2
+    }
+  ],
+  "attempts": [
+    {
+      "round": 1,
+      "pair": 1,
+      "position": 1,
+      "label": "A",
+      "attempt": 1,
+      "dir": "rounds/round-01-A",
+      "startedAt": "2026-12-18T00:26:13.837Z",
+      "finishedAt": "2026-12-18T00:26:53.594Z",
+      "exitCode": 0,
+      "signal": null,
+      "valid": true,
+      "errors": [],
+      "integrityFailures": [],
+      "stdoutTail": "{\"round\":1,\"label\":\"A\",\"attempt\":1,\"valid\":true,\"errors\":[],\"integrityFailures\":[],\"hostReadyMs\":1246.0313,\"coldMs\":927.2857000000004,\"warmMs\":825.2184999999954,\"scenarios\":[{\"name\":\"sustained-concurrent\",\"ws\":true,\"mcp\":true,\"domN\":50},{\"name\":\"burst-concurrent\",\"ws\":true,\"mcp\":true,\"domN\":32},{\"name\":\"slow-agent\",\"ws\":true,\"mcp\":true,\"domN\":32},{\"name\":\"slow-websocket\",\"ws\":true,\"mcp\":true,\"domN\":32},{\"name\":\"agent-reconnect\",\"ws\":true,\"mcp\":true,\"domN\":20},{\"name\":\"flash-recovery\",\"ws\":true,\"mcp\":true,\"domN\":10}]}\n",
+      "stderrTail": ""
+    },
+    {
+      "round": 2,
+      "pair": 1,
+      "position": 2,
+      "label": "B",
+      "attempt": 1,
+      "dir": "rounds/round-02-B",
+      "startedAt": "2026-12-18T00:26:53.600Z",
+      "finishedAt": "2026-12-18T00:27:39.757Z",
+      "exitCode": 0,
+      "signal": null,
+      "valid": true,
+      "errors": [],
+      "integrityFailures": [],
+      "stdoutTail": "{\"round\":2,\"label\":\"B\",\"attempt\":1,\"valid\":true,\"errors\":[],\"integrityFailures\":[],\"hostReadyMs\":1351.8991,\"coldMs\":886.1098000000002,\"warmMs\":725.3621000000057,\"scenarios\":[{\"name\":\"sustained-concurrent\",\"ws\":true,\"mcp\":true,\"domN\":50},{\"name\":\"burst-concurrent\",\"ws\":true,\"mcp\":true,\"domN\":29},{\"name\":\"slow-agent\",\"ws\":true,\"mcp\":true,\"domN\":29},{\"name\":\"slow-websocket\",\"ws\":true,\"mcp\":true,\"domN\":29},{\"name\":\"agent-reconnect\",\"ws\":true,\"mcp\":true,\"domN\":20},{\"name\":\"flash-recovery\",\"ws\":true,\"mcp\":true,\"domN\":10}]}\n",
+      "stderrTail": ""
+    }
+  ],
+  "validRounds": [
+    {
+      "round": 1,
+      "pair": 1,
+      "position": 1,
+      "label": "A",
+      "dir": "rounds/round-01-A",
+      "startedAt": "2026-12-18T00:26:13.837Z",
+      "finishedAt": "2026-12-18T00:26:53.594Z"
+    },
+    {
+      "round": 2,
+      "pair": 1,
+      "position": 2,
+      "label": "B",
+      "dir": "rounds/round-02-B",
+      "startedAt": "2026-12-18T00:26:53.600Z",
+      "finishedAt": "2026-12-18T00:27:39.757Z"
+    }
+  ],
+  "invalidRounds": [],
+  "suiteSteps": [
+    {
+      "name": "validate",
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "{\n  \"ok\": true,\n  \"failures\": [],\n  \"rounds\": [\n    {\n      \"round\": 1,\n      \"label\": \"A\",\n      \"ok\": true,\n      \"failureCount\": 0\n    },\n    {\n      \"round\": 2,\n      \"label\": \"B\",\n      \"ok\": true,\n      \"failureCount\": 0\n    }\n  ]\n}\n",
+      "stderrTail": ""
+    },
+    {
+      "name": "summarize",
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "{\"ok\":true,\"comparisons\":78,\"counts\":{\"改善\":0,\"退化\":0,\"持平（测量分辨率内）\":0,\"持平（差值在噪声内）\":0,\"证据不足（方向不一致）\":0,\"证据不足（范围重叠）\":0,\"证据不足（样本不足）\":78,\"证据不足（配对缺失）\":0},\"output\":\"C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\skylight-perf-clean\\\\deliverables\\\\evidence\\\\runtime-perf\\\\smoke\\\\compare.md\"}\n",
+      "stderrTail": ""
+    },
+    {
+      "name": "negatives",
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "{\n  \"ok\": true,\n  \"cases\": [\n    {\n      \"name\": \"empty-object\",\n      \"rejected\": true,\n      \"exitCode\": 1,\n      \"codes\": [\n        \"schema\",\n        \"label-mismatch\",\n        \"round-number-mismatch\",\n        \"commit-mismatch\",\n        \"config-fingerprint\",\n        \"tree-mismatch\"\n      ],\n      \"hintObserved\": true\n    },\n    {\n      \"name\": \"empty-scenarios\",\n      \"rejected\": true,\n      \"exitCode\": 1,\n      \"codes\": [\n        \"scenario-count\",\n        \"persistence-missing\",\n        \"raw-missing\",\n        \"sample-missing\",\n        \"sample-missing\",\n        \"sample-missing\"\n      ],\n      \"hintObserved\": true\n    },\n    {\n      \"name\": \"delete-one-line\",\n      \"rejected\": true,\n      \"exitCode\": 1,\n      \"codes\": [\n        \"ws-raw-sequence\",\n        \"ws-summary-tampered\",\n        \"ws-summary-tampered\",\n        \"ws-summary-tampered\",\n        \"ws-summary-tampered\",\n        \"ws-text-count\"\n      ],\n      \"hintObserved\": true\n    },\n    {\n      \"name\": \"duplicate-one-line\",\n      \"rejected\": true,\n      \"exitCode\": 1,\n      \"codes\": [\n        \"mcp-raw-sequence\",\n        \"mcp-summary-tampered\",\n        \"mcp-summary-tampered\",\n        \"mcp-summary-tampered\",\n        \"mcp-summary-tampered\",\n        \"mcp-summary-tampered\"\n      ],\n      \"hintObserved\": true\n    },\n    {\n      \"name\": \"strip-dom\",\n      \"rejected\": true,\n      \"exitCode\": 1,\n      \"codes\": [\n        \"dom-empty\",\n        \"dom-last-missing\"\n      ],\n      \"hintObserved\": true\n    },\n    {\n      \"name\": \"swap-source-b-to-a\",\n      \"rejected\": true,\n      \"exitCode\": 1,\n      \"codes\": [\n        \"commit-mismatch\",\n        \"tree-mismatch\",\n        \"archive-snapshot-mismatch\",\n        \"expected-commit-mismatch\",\n        \"expected-tree-mismatch\",\n        \"host-commit-mismatch\"\n      ],\n      \"hintObserved\": true\n    }\n  ],\n  \"originals\": [\n    {\n      \"round\": 1,\n      \"label\": \"A\",\n      \"accepted\": true,\n      \"exitCode\": 0\n    },\n    {\n      \"round\": 2,\n      \"label\": \"B\",\n      \"accepted\": true,\n      \"exitCode\": 0\n    }\n  ]\n}\n",
+      "stderrTail": ""
+    },
+    {
+      "name": "recompute",
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "{\n  \"ok\": true,\n  \"rounds\": [\n    {\n      \"round\": 1,\n      \"label\": \"A\",\n      \"domP95\": {\n        \"recomputed\": 143,\n        \"reported\": 143,\n        \"n\": 50,\n        \"reportedN\": 50,\n        \"match\": true\n      },\n      \"treeMiB\": {\n        \"idleEnd\": 337.9140625,\n        \"sustained\": 489.7734375,\n        \"reportedProcessCount\": 5\n      },\n      \"sequences\": {\n        \"ws\": {\n          \"label\": \"sustained.receivedIds\",\n          \"n\": 50,\n          \"expected\": 50,\n          \"exact\": true,\n          \"missingCount\": 0,\n          \"duplicateCount\": 0,\n          \"firstId\": 0,\n          \"lastId\": 49\n        },\n        \"mcp\": {\n          \"label\": \"sustained.mcpIds\",\n          \"n\": 50,\n          \"expected\": 50,\n          \"exact\": true,\n          \"missingCount\": 0,\n          \"duplicateCount\": 0,\n          \"firstId\": 0,\n          \"lastId\": 49\n        },\n        \"archive\": {\n          \"label\": \"archive.bLineIds\",\n          \"n\": 330,\n          \"expected\": 330,\n          \"exact\": true,\n          \"missingCount\": 0,\n          \"duplicateCount\": 0,\n          \"firstId\": 0,\n          \"lastId\": 329\n        },\n        \"allExact\": true\n      }\n    },\n    {\n      \"round\": 2,\n      \"label\": \"B\",\n      \"domP95\": {\n        \"recomputed\": 143,\n        \"reported\": 143,\n        \"n\": 50,\n        \"reportedN\": 50,\n        \"match\": true\n      },\n      \"treeMiB\": {\n        \"idleEnd\": 418.328125,\n        \"sustained\": 494.55859375,\n        \"reportedProcessCount\": 5\n      },\n      \"sequences\": {\n        \"ws\": {\n          \"label\": \"sustained.receivedIds\",\n          \"n\": 50,\n          \"expected\": 50,\n          \"exact\": true,\n          \"missingCount\": 0,\n          \"duplicateCount\": 0,\n          \"firstId\": 0,\n          \"lastId\": 49\n        },\n        \"mcp\": {\n          \"label\": \"sustained.mcpIds\",\n          \"n\": 50,\n          \"expected\": 50,\n          \"exact\": true,\n          \"missingCount\": 0,\n          \"duplicateCount\": 0,\n          \"firstId\": 0,\n          \"lastId\": 49\n        },\n        \"archive\": {\n          \"label\": \"archive.bLineIds\",\n          \"n\": 330,\n          \"expected\": 330,\n          \"exact\": true,\n          \"missingCount\": 0,\n          \"duplicateCount\": 0,\n          \"firstId\": 0,\n          \"lastId\": 329\n        },\n        \"allExact\": true\n      }\n    }\n  ],\n  \"summaryComparison\": {\n    \"A\": {\n      \"roundsRecomputed\": 1,\n      \"sustainedDomP95Ms\": {\n        \"recomputedMedian\": 143,\n        \"summaryMedian\": 143,\n        \"match\": true\n      },\n      \"sustainedTreeMiB\": {\n        \"recomputedMedian\": 489.7734375,\n        \"summaryMedian\": 489.7734375,\n        \"match\": true\n      }\n    },\n    \"B\": {\n      \"roundsRecomputed\": 1,\n      \"sustainedDomP95Ms\": {\n        \"recomputedMedian\": 143,\n        \"summaryMedian\": 143,\n        \"match\": true\n      },\n      \"sustainedTreeMiB\": {\n        \"recomputedMedian\": 494.55859375,\n        \"summaryMedian\": 494.55859375,\n        \"match\": true\n      }\n    }\n  }\n}\n",
+      "stderrTail": ""
+    },
+    {
+      "name": "report",
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "{\"ok\":true,\"output\":\"C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\skylight-perf-clean\\\\deliverables\\\\evidence\\\\runtime-perf\\\\smoke\\\\report.md\",\"lines\":158}\n",
+      "stderrTail": ""
+    },
+    {
+      "name": "manifest",
+      "exitCode": 0,
+      "signal": null,
+      "stdoutTail": "{\"ok\":true,\"output\":\"C:\\\\Users\\\\Administrator\\\\AppData\\\\Local\\\\Temp\\\\skylight-perf-clean\\\\deliverables\\\\evidence\\\\runtime-perf\\\\smoke\\\\sha256-manifest.json\",\"fileCount\":29,\"totalBytes\":2317077}\n",
+      "stderrTail": ""
+    }
+  ],
+  "notes": [
+    "profile=smoke；每轮 330 行 + 13 条模拟/工作流记录。",
+    "同机串行交替 A/B；每轮独立临时 home，运行前后核对快照哈希。",
+    "失败轮保留在 attempts/，不静默剔除。",
+    "冒烟数据只验证链路/归属/校验器，不能当正式性能数据。"
+  ],
+  "finishedAt": "2026-12-18T00:27:41.812Z"
+}

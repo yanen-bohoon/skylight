@@ -1,0 +1,16 @@
+{
+    "ok":  true,
+    "packageRoot":  "D:\\rune-b7-release\\明窗 0.4.0 正式包",
+    "payload":  "D:\\rune-b7-release\\明窗 0.4.0 正式包\\payload",
+    "manifest":  "D:\\rune-b7-release\\明窗 0.4.0 正式包\\package-manifest.json",
+    "fileCount":  1045,
+    "totalBytes":  181583900,
+    "exe":  "D:\\rune-b7-release\\明窗 0.4.0 正式包\\payload\\明窗.exe",
+    "exeSha256":  "12c658f5d4a56042ab52837d26cf9a1b650d6a970e8ac13e9f391c2b9193958b",
+    "nodeVersion":  "v24.15.0",
+    "nodeExeSha256":  "3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5",
+    "productionModules":  19,
+    "sourceHead":  "bb6937e49d97db2d5252e2fcf6fe67a84c5a0430",
+    "sourceDirty":  true,
+    "seconds":  29.825
+}

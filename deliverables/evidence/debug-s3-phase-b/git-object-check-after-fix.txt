@@ -1,0 +1,70 @@
+# schema: skylight-debug-s3-phase-b-git-object-check-after-fix/1
+# head: 0ba57d1a43b7bab4881f9ca60b5b36990734912c
+# generatedAt: 2026-12-18T14:11:13Z
+# command: git cat-file -e HEAD:<path>; sha256sum <worktree path>
+# columns: object=OK|MISSING  hash=MATCH|MISMATCH  bytes=MATCH|MISMATCH  path
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/dev-mcp-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/encoding-guard.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/final-residue-check.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/host-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/host-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/mcp-exchange.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/openocd-log-tail.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/pnp-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/pnp-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/port-process-sampling.ndjson
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/processes-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/resource-sampling.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/runner-console.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/s3-e2e.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/s3-e2e.log
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/serial-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/serial-pre.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/targeted-tests.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/window-s3-after-close.png
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/window-s3-device-summary.png
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/window-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix/window-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/dev-mcp-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/host-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/host-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/mcp-exchange.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/openocd-log-tail.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/pnp-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/pnp-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/port-process-sampling.ndjson
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/processes-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/resource-sampling.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/runner-console.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/s3-e2e.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/s3-e2e.log
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/serial-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/serial-pre.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/window-s3-after-close.png
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/window-s3-device-summary.png
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/window-s3-open.png
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/window-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/after-fix-attempt1/window-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/derived-assessment.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/dev-mcp-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/encoding-guard.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/final-residue-check.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/git-object-check.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/host-stderr.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/host-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/mcp-exchange.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/pnp-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/pnp-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/port-process-sampling.ndjson
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/processes-preflight.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/real-tool-check-stdout.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/real-tool-check.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/resource-sampling.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/runner-console.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/s3-e2e.json
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/s3-e2e.log
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/serial-post.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/serial-pre.txt
+object=OK hash=MATCH bytes=MATCH deliverables/evidence/debug-s3-phase-b/targeted-tests.txt
+object=OK deliverables/U-调试专项-S3-真实端到端.md
+object=OK scripts/debug-d4/run-s3-phase-b.mjs

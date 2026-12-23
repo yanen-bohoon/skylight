@@ -1,0 +1,14 @@
+R4 Standards 2 split — line counts (2026-12-19)
+   982 deliverables/rune-prototype/app/src/main.rs
+  2042 deliverables/rune-prototype/app/src/display.rs
+   190 deliverables/rune-prototype/app/src/log_model.rs
+   202 deliverables/rune-prototype/app/src/host_adapter.rs
+  2168 deliverables/rune-prototype/app/src/host_source.rs
+   168 deliverables/rune-prototype/app/src/icons.rs
+   159 deliverables/rune-prototype/app/src/tokens.rs
+    71 deliverables/rune-prototype/app/src/terminal_replay.rs
+  5982 total
+
+Before R4 (HEAD 2bf13dd):
+  main.rs 3388
+  host_source.rs 2163

@@ -1,0 +1,78 @@
+✔ item27 界面 · 历史列表每个会话目录一行落盘状态，~n 不合并 (236.8474ms)
+✔ item27 界面 · 没有落盘记录时显示「无记录」，不冒充「无文件」 (171.3624ms)
+✔ item27 界面 · 目录在但没有日志文件时才是「无文件」 (186.5528ms)
+✔ item27 界面 · 打开一次真的 prune，提示按删除原因分开报 (171.7395ms)
+✔ item27 界面 · prune 失败如实显示错误，不静默 (173.9105ms)
+✔ item27 界面 · 保留天数未设置时为「未设置」并跟随 Host，不显示用户没设过的 3 (186.9809ms)
+✔ item27 界面 · 清空 storage：请求不带 days，提示「未设置跟随 Host 30 天」，不出现「按 3 天保留」 (182.3626ms)
+✔ item27 界面 · 生效设置读不到时写「读不到」，不显示前端默认值 (142.5555ms)
+✔ item27 界面 · 查看器：行号 + 时间 + 来源 + 全文，长行不截断原文 (188.7054ms)
+✔ item27 界面 · 查看器：来源过滤与行号区间真的改变渲染结果 (187.0269ms)
+✔ item27 界面 · 查看器：过滤生效时必须提示「只过滤已加载的页」 (197.536ms)
+✔ item27 界面 · 查看器：撞到 40000 行上限时必须提示「只显示最近 N 行」 (1120.1472ms)
+✔ item27 界面 · 跨刷新：新窗口打开后仍分得清「保留期到期」与「无记录」 (475.8089ms)
+✔ item27 界面 · 没有台账记录时如实写「无记录」，不猜成「无文件」 (187.3289ms)
+✔ item27 · 生效设置：logs/settings 只读给出 Host 真正在用的六项（不猜默认值） (2.6571ms)
+✔ item27 · A4 真实链路：界面设 0 而 Host 构造值 3 时，5 天前的目录必须保留 (294.5123ms)
+✔ item27 · A4 真实链路：界面设 1 时只删超过 1 天的，2 天前删、当天留 (186.2522ms)
+✖ item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留 (297.4751ms)
+✖ item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法 (355.8409ms)
+✔ item27 · prune 失败（无会话上下文）如实进快照，不静默 (0.9801ms)
+✔ item27 · 分页边界：10 万行从第一页翻到 eof，单页不超过 maxBytes，不整份加载 (919.8393ms)
+✔ item27 · 拒绝整份加载：一次只发一个分页请求，eof 之后不再请求 (0.6736ms)
+✔ item27 · 坏行跳过：分页里撕裂写留下的坏行被跳过并计数，前后行照常显示 (9.6847ms)
+✔ item27 · 过滤：按行号区间与按来源各一次，都是客户端过滤、不额外发请求 (0.7132ms)
+✔ item27 · ~n 目录：同名会话重启产生的多个目录分别显示、都能打开 (27.5455ms)
+✔ item27 · 落盘状态四态：有文件 / 无文件 / 已删除（带原因）/ 无记录 (6.9676ms)
+✔ item27 · 逐目录删除原因照抄 Host：4 目录混合（保留 + 容量 + 崩溃残留 + 保留不动） (377.362ms)
+✔ item27 · RPC 链路：logs/prune 的 removed 逐目录透传到前端（真实 handler + 真实归档） (348.5101ms)
+✔ item27 · 旧 Host 没有 removed 字段：逐目录写「原因未知」，不按顺序猜 (350.7684ms)
+✔ item27 · 台账里没有原因时写「无记录原因」，不编一个「过期删除」 (0.4834ms)
+✔ item27 · 客户端没有猜天数：用户设置读不出来时不下发 days（Host 用自己生效的值） (0.4007ms)
+✔ item27 · 用户设置里的天数优先：设置 7 时下发的就是 7，即使 Host 生效值是 3 (0.391ms)
+✔ item27 · parsePageRecords：base64 按 UTF-8 解，中文不碎、坏行计数 (0.3756ms)
+✔ item27 · SerialLogModel 接线：logs/sessions、logs/read、logs/prune 都带调用方作用域 (1.2298ms)
+ℹ tests 34
+ℹ suites 0
+ℹ pass 32
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 7110.6508
+
+✖ failing tests:
+
+test at test\log-viewer.test.mjs:268:1
+✖ item27 · A4 真实链路：storage 被清空时不下发 days，Host 的 30 天生效，5 天前保留 (297.4751ms)
+  AssertionError [ERR_ASSERTION]: 存储里没有用户设置 → 请求里不许出现 days
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/log-viewer.test.mjs:290:14)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: true,
+    expected: false,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test\log-viewer.test.mjs:305:1
+✖ item27 · A4 三种情况分开：键不存在 / 键存在且值=3 / 值非法 (355.8409ms)
+  AssertionError [ERR_ASSERTION]: 键不存在：请求里的 days
+  
+  3 !== undefined
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/log-persist/test/log-viewer.test.mjs:344:16)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: 3,
+    expected: undefined,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

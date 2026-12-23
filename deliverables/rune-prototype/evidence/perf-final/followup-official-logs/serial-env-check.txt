@@ -1,0 +1,13 @@
+串口环境只读复查（仅枚举，未打开任何串口；时间：主运行结束后的清理前复查）
+命令（Windows PowerShell）：
+  [System.IO.Ports.SerialPort]::GetPortNames()
+  Get-CimInstance Win32_SerialPort
+  Get-CimInstance Win32_PnPEntity | ? PNPClass -eq 'Ports'
+最终复查输出：
+  SerialPort.GetPortNames count=1 names=COM19
+  Win32_SerialPort count=1
+  PnP Ports count=1 ; status=OK count=1
+  DeviceID=COM19 Name="USB 串行设备 (COM19)" Description="USB 串行设备"
+  PNPDeviceID=USB\VID_303A&PID_1001&MI_00\7&2A87C208&0&0000 Status=OK Service=usbser
+说明：本轮较早的同类只读检查曾返回 GetPortNames count=0 / Win32_SerialPort 空 / 18 个 PnP Ports 均为 Status=Unknown。
+前后枚举结果不同；本报告未打开、未连接、未写 COM19，也未用其进行任何串口/raw 归档/Agent 读取验证；串口相关项一律列为未验证。

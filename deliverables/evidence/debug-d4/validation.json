@@ -1,0 +1,40 @@
+{
+  "schema": "skylight-debug-d4-validation/1",
+  "generatedAt": "2026-12-18T13:46:10.221Z",
+  "ok": true,
+  "problems": [],
+  "warnings": [],
+  "parts": {
+    "e2e": {
+      "ok": true,
+      "problems": [],
+      "warnings": []
+    },
+    "realTool": {
+      "ok": true,
+      "problems": [],
+      "warnings": []
+    },
+    "exchange": {
+      "ok": true,
+      "problems": [],
+      "warnings": []
+    }
+  },
+  "evidence": {
+    "e2e": {
+      "fakePass": true,
+      "window": "ok",
+      "operationId": "op-d4-run-1"
+    },
+    "realTool": {
+      "available": true,
+      "version": "v0.12.0-esp32-20240318",
+      "sha256": "46ffe44c6121154e5ec69dce81f805c98c4006ba3c04ca2c94530b640d14d878"
+    },
+    "exchange": {
+      "devMcpEntries": 7,
+      "hostRpcEntries": 6
+    }
+  }
+}

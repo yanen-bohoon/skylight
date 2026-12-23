@@ -1,0 +1,30 @@
+{
+  "node": "v24.15.0",
+  "execPath": "D:\\rune-b1-release\\明窗 发布验证\\runtime\\node.exe",
+  "arch": "x64",
+  "modules": "137",
+  "serialport": "13.0.0",
+  "bindingsExports": [
+    "autoDetect",
+    "DarwinBinding",
+    "DarwinPortBinding",
+    "LinuxBinding",
+    "LinuxPortBinding",
+    "WindowsBinding",
+    "WindowsPortBinding",
+    "BindingsError"
+  ],
+  "serialPortCtor": "function",
+  "koffi": "3.4.0",
+  "koffiLoad": "function",
+  "ws": "8.23.1",
+  "ssh2": "1.17.0",
+  "cpuFeatures": "function",
+  "electron": "absent",
+  "nativeModules": [
+    "node_modules\\@serialport\\bindings-cpp\\prebuilds\\win32-x64\\@serialport+bindings-cpp.node",
+    "node_modules\\@koromix\\koffi-win32-x64\\win32_x64\\koffi.node",
+    "node_modules\\ssh2\\lib\\protocol\\crypto\\build\\Release\\sshcrypto.node",
+    "node_modules\\cpu-features\\build\\Release\\cpufeatures.node"
+  ]
+}

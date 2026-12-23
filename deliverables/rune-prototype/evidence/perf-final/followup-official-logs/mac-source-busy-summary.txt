@@ -1,0 +1,16 @@
+Mac 源端（授权 SSH，a001@127.0.0.1:2223）忙栏输出源日志 /tmp/rune-followup-official/busy-main.log
+采集命令（只读；Windows OpenSSH ssh.exe，经 127.0.0.1:2223 登录 Mac）：
+  ssh -p 2223 -o BatchMode=yes -o UserKnownHostsFile=NUL -o StrictHostKeyChecking=no -i C:\Users\Administrator\.ssh\mac_id_ed25519 a001@127.0.0.1 'wc -l .../busy-main.log; head -2; tail -3'
+结果：
+  3001 /tmp/rune-followup-official/busy-main.log
+  1 0.000009
+  2 0.007520
+  2999 21.089299
+  3000 21.096820
+  DONE 21.104374
+连续性核对（awk：前 3000 行首列序号必须等于行号，第 3001 行以 DONE 开头）：
+  lines=3001 bad_seq=0 tailbad=0 last=DONE 21.104374
+sha256：
+  e5fabed07112902ae9a8aa8cc44dcd5e1b2457bf3383ef8b80b902e6360c8c42
+脚本 emit_busy.py（参数 N sleep_s flush_batch source_log；每行向 stdout 写 "BUSY-%05d payload-%s"，payload 为 24 个 x；每 10 行 flush；末尾写 BUSY-DONE-%05d）：
+  见 scripts/emit_busy.py

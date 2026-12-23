@@ -1,0 +1,16 @@
+B8 package/binaries SHA-256 (2026-12-21)
+package: D:\rune-b7-release\明窗 0.4.0 正式包
+manifest fileCount=1045 totalBytes=181583900 sourceHead=bb6937e49d97db2d5252e2fcf6fe67a84c5a0430 sourceDirty=true
+5ca81a78efd05c15560de783df773b4d2c4a5f6328937ba2f2c745d25a9b51d1  D:\rune-b7-release\明窗 0.4.0 正式包/package-manifest.json
+719dd809a2b0a2811f0e247f8b0bc3d3ce71ba702a47a366d354b446e388bb17  D:\rune-b7-release\明窗 0.4.0 正式包/install.ps1
+3cd241c0027e1b3cef98a06bb0865419b4f8611c412f11a40007ec7b51366522  D:\rune-b7-release\明窗 0.4.0 正式包/uninstall.ps1
+1a87fd4d0edb7069dd075bccf8edfbfe36ecf95c6d7283915679f68c6f1b51c0  D:\rune-b7-release\明窗 0.4.0 正式包/rollback.ps1
+12c658f5d4a56042ab52837d26cf9a1b650d6a970e8ac13e9f391c2b9193958b  D:\rune-b7-release\明窗 0.4.0 正式包/payload/明窗.exe
+3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5  D:\rune-b7-release\明窗 0.4.0 正式包/payload/runtime/node.exe
+8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c  D:\rune-b7-release\明窗 0.4.0 正式包/payload/runtime/LICENSE
+--- final-tree release build (D:\rune-target\release\rune-skylight-prototype.exe)
+12c658f5d4a56042ab52837d26cf9a1b650d6a970e8ac13e9f391c2b9193958b  D:\rune-target/release/rune-skylight-prototype.exe
+--- final-tree debug build
+d64a4027efb7509cb2d9348fc9454b1e490ba07a251d5c9c6345570d491ad99d  D:\rune-target/debug/rune-skylight-prototype.exe
+D:\rune-target/release/rune-skylight-prototype.exe 51281408 bytes
+D:\rune-target/debug/rune-skylight-prototype.exe 97665536 bytes

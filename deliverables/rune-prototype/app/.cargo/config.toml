@@ -1,0 +1,4 @@
+# 在仓库内构建时读不到 D:\rune-vendor\.cargo\config.toml；显式用 rust-lld，
+# 避免 MSVC link.exe 的 13 GB 峰值与数分钟链接时间（见 01 手册 §3.2）。
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

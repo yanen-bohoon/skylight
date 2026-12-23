@@ -14,28 +14,62 @@ function readJson(relativePath) {
   return JSON.parse(read(relativePath));
 }
 
-test('package.json declares the required client, exports, and files contract', () => {
+test('package.json declares the Rune entry, exports, and files contract', () => {
   const pkg = readJson('package.json');
 
   assert.equal(pkg.name, '@local/skylight');
   assert.equal(pkg.version, '0.4.0');
   assert.equal(pkg.type, 'module');
 
+  // B7 入口切换：正常启动是 Rune；Node 侧入口只剩 Host，不再有 Electron 壳。
+  assert.equal(pkg.main, 'app/main.mjs');
+  assert.equal(Object.hasOwn(pkg, 'build'), false, 'electron-builder 配置已随 B7 移除');
+
   assert.deepEqual(pkg.exports, {
-    './client': './client.js',
     './locale/*.json': './locale/*.json',
     './icon': './icon.svg',
   });
 
   assert.deepEqual(pkg.files, [
+    'app',
     'host',
-    'scripts',
-    'client.js',
+    'mcp',
+    'scripts/serial-cli.mjs',
     'locale/*.json',
     'docs',
     'icon.svg',
   ]);
 });
+
+test('B7: package scripts and files never lead back to the retired Electron frontend', () => {
+  const pkg = readJson('package.json');
+  const forbidden = ['shell', 'client.js', 'client-src', 'electron shell/main.mjs'];
+
+  for (const name of ['main', 'start', 'dev']) {
+    const value = pkg[name];
+    if (value === undefined) continue;
+    for (const needle of forbidden) {
+      assert.equal(String(value).includes(needle), false, `package.json ${name} 不得再指向 ${needle}`);
+    }
+  }
+  for (const script of ['start', 'dev']) {
+    const value = pkg.scripts?.[script];
+    if (value === undefined) continue;
+    assert.doesNotMatch(value, /\belectron\b/i, `scripts.${script} 不得再启动 Electron`);
+  }
+  for (const needle of forbidden) {
+    assert.equal(pkg.files.includes(needle), false, `files 不得包含 ${needle}`);
+  }
+  assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'pack:win'), false, '不再分发 Electron 安装包');
+  assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'dist:win'), false, '不再分发 Electron 安装包');
+  assert.equal(pkg.devDependencies?.['electron-builder'], undefined, 'electron-builder 已移除');
+
+  // Host 入口不得静态 import 壳：B7 的安装产物不带 shell/ 与 client.js。
+  const hostEntry = read('app/main.mjs');
+  assert.doesNotMatch(hostEntry, /from\s+['"]\.\.\/shell\//, 'app/main.mjs 不得静态 import shell/');
+  assert.match(hostEntry, /from\s+['"]\.\/window-show\.mjs['"]/, 'app/main.mjs 的窗口去抖实现应来自 app/window-show.mjs');
+});
+
 
 test('locale metadata is complete in English and Chinese and points at the detail document', () => {
   const locales = {};
@@ -100,8 +134,8 @@ test('已删旧插件入口不得回流', async () => {
   // package.json：不再声明 DSH 插件段与根导出；发布清单不得重新带上旧插件入口文件。
   assert.equal(Object.hasOwn(pkg, 'dsh'), false, 'package.json 不得再声明 dsh 插件段');
   assert.equal(Object.hasOwn(pkg.exports, '.'), false, 'package.json exports 不得再有 "." 插件入口');
-  for (const listName of ['files', 'build.files']) {
-    const list = listName === 'files' ? pkg.files : pkg.build.files;
+  for (const listName of ['files']) {
+    const list = pkg.files;
     assert.ok(Array.isArray(list), `${listName} 必须是数组`);
     assert.equal(list.includes('index.js'), false, `${listName} 不得包含 index.js`);
     assert.equal(list.includes('cordis.patch.yml'), false, `${listName} 不得包含 cordis.patch.yml`);

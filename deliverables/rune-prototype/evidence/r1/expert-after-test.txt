@@ -1,0 +1,6 @@
+
+running 2 tests
+test independent_review::loopback_only_url ... ok
+test independent_review::unicode_surrogate_pair ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.00s

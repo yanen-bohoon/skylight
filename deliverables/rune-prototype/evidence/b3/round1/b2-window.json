@@ -1,0 +1,13 @@
+{
+    "Exited":  true,
+    "Pid":  68012,
+    "CloseMainWindow":  true,
+    "Shots":  [
+                  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\..\\evidence\\b3\\round1\\b2-3700ms.png",
+                  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\..\\evidence\\b3\\round1\\b2-8800ms.png",
+                  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\..\\evidence\\b3\\round1\\b2-10700ms.png",
+                  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\..\\evidence\\b3\\round1\\b2-12500ms.png",
+                  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\..\\evidence\\b3\\round1\\b2-16000ms.png",
+                  "C:\\Users\\Administrator\\orca\\workspaces\\dsh-io-workbench\\rune-recon\\deliverables\\rune-prototype\\scripts\\..\\evidence\\b3\\round1\\b2-20500ms.png"
+              ]
+}

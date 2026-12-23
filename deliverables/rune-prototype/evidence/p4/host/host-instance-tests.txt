@@ -1,0 +1,10 @@
+✔ instanceFrom: 缺省为空，支持两种写法，拒绝非法字符 (2.5655ms)
+✔ 默认管道名/存储路径不变；实例只加后缀 (1.2004ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 553.7297

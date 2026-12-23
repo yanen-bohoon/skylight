@@ -751,10 +751,13 @@ const invokedDirectly = process.argv[1] !== undefined
 
 if (invokedDirectly) {
   const server = createStdioServer({ host: createHostLink() });
-  server.done.then(() => {
-    process.exitCode = 0;
-  }, (error) => {
+  // stdin 结束且响应写完后退出：池化的 HTTP keep-alive socket 不得把代理拖住。
+  const finish = (code) => {
+    process.exitCode = code;
+    process.stdout.write('', () => process.exit(code));
+  };
+  server.done.then(() => finish(0), (error) => {
     console.error(errorMessage(error));
-    process.exitCode = 1;
+    finish(1);
   });
 }

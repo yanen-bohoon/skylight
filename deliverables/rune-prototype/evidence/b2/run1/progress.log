@@ -1,0 +1,22 @@
+19:17:36.000 start
+19:17:36.029 launch
+19:17:36.166 pid=55356
+19:17:36.233 shot schedule ms=2600 wait=2407
+19:17:38.676 woke
+19:17:38.696 handle=20454062
+19:17:39.094 saved D:\rune-b2\e2e\run1\b2-2600ms.png
+19:17:39.105 shot schedule ms=5400 wait=2325
+19:17:41.440 woke
+19:17:41.448 handle=20454062
+19:17:41.834 saved D:\rune-b2\e2e\run1\b2-5400ms.png
+19:17:41.840 shot schedule ms=7600 wait=1788
+19:17:43.650 woke
+19:17:43.652 handle=20454062
+19:17:43.926 saved D:\rune-b2\e2e\run1\b2-7600ms.png
+19:17:43.930 shot schedule ms=9600 wait=1699
+19:17:45.633 woke
+19:17:45.643 handle=20454062
+19:17:46.030 saved D:\rune-b2\e2e\run1\b2-9600ms.png
+19:17:46.041 closing
+19:17:46.049 wait exit
+19:17:46.238 exited=True
