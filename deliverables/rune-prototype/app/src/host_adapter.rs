@@ -2,6 +2,7 @@
 //! 会话控制命令（activate/rename/close/retry）、Host 事件投影与按区域标记脏状态。
 use rune::{TextEdit, Waker};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
@@ -19,6 +20,11 @@ pub(crate) fn should_setup_host(s: &State) -> bool {
 }
 
 pub(crate) fn setup_host(s: &mut State, waker: Waker) {
+    // 启动隐藏期忙碌光标初值：由 State 状态机持有，避免进程级全局量与重复计算。
+    s.startup_busy_cursor = crate::startup::busy_cursor_state(
+        crate::startup_busy_cursor_enabled(),
+        false,
+    );
     // R2 截图夹具：场景已把 host_running 置真（静态 Host 投影）；
     // r1-startup 等未知态首帧夹具以 host_preview 显式标记：都不启动真实 Host 生命周期。
     if !should_setup_host(s) {
@@ -47,6 +53,8 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
     host_source::spawn_shared(Arc::clone(&shared), Arc::clone(&wake), tx.clone(), cmd_rx);
     let control = Arc::new(HostControl::new());
     s.host_control = Some(Arc::clone(&control));
+    // 后台确认/失败时解除重试中标记（与启动隐藏期的 2s 超时/失败解除等待配合）。
+    let retrying = s.host_retrying.clone();
     thread::spawn(move || loop {
         if let Ok(mut guard) = shared.lock() {
             *guard = None;
@@ -55,6 +63,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
         wake.abort();
         match host_lifecycle::ensure_host() {
             Ok(session) => {
+                retrying.store(false, Ordering::SeqCst);
                 let discovery = session.discovery.clone();
                 // 窗口可能在启动期间关闭：install 返回 false 时只丢弃句柄，不杀子进程，
                 // 这里也不能再写共享发现（否则数据面会连一个正在退出的 Host）。
@@ -72,6 +81,7 @@ pub(crate) fn setup_host(s: &mut State, waker: Waker) {
                 while retry_rx.try_recv().is_ok() {}
             }
             Err(error) => {
+                retrying.store(false, Ordering::SeqCst);
                 tx.publish(HostEvent::Error(error));
                 // 尝试期间点过重试：立即再试一次；否则等待下一次重试。
                 if retry_rx.try_recv().is_ok() {
@@ -113,11 +123,11 @@ pub(crate) fn retry_host(s: &mut State) {
     }
     s.startup_retry_count = s.startup_retry_count.saturating_add(1);
     let attempt = s.startup_retry_count;
+    s.host_retrying.store(true, Ordering::SeqCst);
     s.host_error = None;
     s.host_stopped = false;
     s.host_running = false;
     s.host_sessions_loaded = false;
-    s.host_projects_requested = false;
     s.host_action_error = None;
     crate::startup::reset_cycle_metrics(s);
     crate::startup::push_diag(s, format!("retry attempt={attempt}"));
@@ -891,6 +901,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             s.host_running = running;
             s.host_version = version.clone();
             if running {
+                s.host_retrying.store(false, Ordering::SeqCst);
                 s.host_error = None;
                 if !s.startup_metrics_host_ready {
                     s.startup_metrics_host_ready = true;
@@ -1206,6 +1217,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         // 本应用不再提供显式停止入口，Host 的停止进度/占用事件仅保留协议投影。
         HostEvent::HostStopping { .. } => {}
         HostEvent::HostStopped { reason } => {
+            s.host_retrying.store(false, Ordering::SeqCst);
             s.host_stopped = true;
             s.host_running = false;
             s.host_sessions_loaded = false;
@@ -1216,6 +1228,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
         HostEvent::Occupancy { .. } => {}
         HostEvent::Error(message) => {
+            s.host_retrying.store(false, Ordering::SeqCst);
             s.host_error = Some(message.clone());
             s.host_running = false;
             s.host_sessions_loaded = false;

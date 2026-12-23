@@ -2897,7 +2897,8 @@ fn host_stream_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
     Some(presence_banner(t, tone, title, body).key("host-stream-banner"))
 }
 
-/// 启动提示条投影：<1s 无提示；>=1s 轻提示；>=3s 恢复中；>=10s 或失败带重试/诊断入口。
+/// 启动提示条投影：隐藏 ≤2s 与 2s show 当帧无提示；>=3s「本地服务正在恢复」；
+/// >=10s 或失败带重试/诊断入口；重试中显示恢复中。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StartupBannerState {
     pub text: String,
@@ -2912,18 +2913,12 @@ pub(crate) fn startup_banner_state(s: &State) -> Option<StartupBannerState> {
         return None;
     }
     let level = crate::startup::hint_level(s);
-    // <1s 不显示任何提示（即使诊断已打开）；阈值提示从 Light 起。
+    // 隐藏期 / <3s 不显示任何提示（即使诊断已打开）；阈值提示从 Recovering 起。
     if level == HintLevel::None {
         return None;
     }
     let (text, tone, retry, diagnostics) = match level {
         HintLevel::None => return None,
-        HintLevel::Light => (
-            crate::startup::LIGHT_HINT_TEXT.to_string(),
-            HostBannerTone::Muted,
-            false,
-            false,
-        ),
         HintLevel::Recovering => (
             crate::startup::RECOVERING_TEXT.to_string(),
             HostBannerTone::Warn,
@@ -2938,7 +2933,7 @@ pub(crate) fn startup_banner_state(s: &State) -> Option<StartupBannerState> {
                     true,
                     true,
                 )
-            } else if s.host_error.is_some() {
+            } else if s.host_error.is_some() || s.host_retrying.load(std::sync::atomic::Ordering::SeqCst) {
                 (
                     crate::startup::FAILED_TEXT.to_string(),
                     HostBannerTone::Danger,

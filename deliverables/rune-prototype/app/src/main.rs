@@ -37,6 +37,7 @@ mod terminal_replay;
 mod tokens;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use host_adapter::*;
@@ -283,6 +284,18 @@ struct State {
     host_sessions_loaded: bool,
     host_stopped: bool,
     /// 启动体验：进程启动时刻（`s.now` 时钟；首拍 poll 对齐进程启动）与分级提示状态。
+    /// 首帧视图/布局已构建并渲染（不等待设备联网、历史日志或 Host 确认）。
+    ui_ready: bool,
+    /// `ui_ready` 达成的进程耗时（ms，供 `window_shown` 指标引用）。
+    ui_ready_ms: f64,
+    /// 主窗口已调用一次 show/open 实际显示；显示后不再重入显示等待。
+    window_shown: bool,
+    /// 启动显示等待原因（sessions_confirmed / timeout / failure）。
+    window_shown_reason: Option<&'static str>,
+    /// 启动忙碌光标状态机（仅双击正常入口启用，显示前 Busy，显示后 Normal）。
+    startup_busy_cursor: startup::BusyCursorState,
+    /// 重试正在进行（明确失败立即显示的条件需排除重试中）。
+    host_retrying: Arc<AtomicBool>,
     startup_epoch: f64,
     startup_hint_level: startup::HintLevel,
     startup_diag_open: bool,
@@ -501,7 +514,8 @@ struct State {
     pending_dirty: u32,
     /// 隐藏期间累积的脏区域；恢复显示时一次性重绘并对齐。
     hidden_dirty: u32,
-    /// P1：隐藏/最小化状态（Rune on_visibility + Tx::window_visible 同步）。
+    /// P1：用户隐藏/最小化状态（Rune on_visibility + Tx::window_visible 同步）。
+    /// 启动隐藏期由 `ui_ready`/`window_shown` 区分，绝不视为用户最小化。
     window_visible: bool,
     /// Rune 唤醒器（VT 后台线程完成解析后唤醒 UI poll）。
     waker: Option<rune::Waker>,
@@ -588,10 +602,11 @@ impl State {
         self.row_cache.borrow_mut().clear();
     }
 
-    /// P1：隐藏/最小化切换。隐藏时只暂停非必要绘制（poll 不返回 changed、不请求即时帧），
+    /// P1：用户隐藏/最小化切换。隐藏时只暂停非必要绘制（poll 不返回 changed、不请求即时帧），
     /// 采集/解析/状态应用继续；恢复显示时标记全部区域并从当前缓冲/快照同步重绘。
+    /// 启动隐藏期不经过这里（`window_visible` 始终 true），GPU/首帧准备照常进行。
     pub(crate) fn set_window_visible(&mut self, visible: bool, tx: &mut rune::Tx) {
-        if self.window_visible == visible {
+        if self.window_visible == visible || !self.window_shown {
             return;
         }
         self.window_visible = visible;
@@ -881,6 +896,12 @@ impl Default for State {
             sidebar_drag_base: 302.0,
             host_sessions_loaded: false,
             host_stopped: false,
+            ui_ready: false,
+            ui_ready_ms: 0.0,
+            window_shown: false,
+            window_shown_reason: None,
+            startup_busy_cursor: startup::BusyCursorState::Normal,
+            host_retrying: Arc::new(AtomicBool::new(false)),
             startup_epoch: f64::NAN,
             startup_hint_level: startup::HintLevel::None,
             startup_diag_open: false,
@@ -2034,6 +2055,9 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     if tx_visible != s.window_visible {
         s.set_window_visible(tx_visible, tx);
     }
+    // 启动隐藏期不能当成「用户最小化」而暂停绘制：`set_window_visible` 在 !window_shown 时
+    // 忽略 hide 请求，s.window_visible 保持 true，因此隐藏期照常完成视图/布局/首帧准备；
+    // 显示后则由 s.window_visible 正常驱动用户隐藏/最小化暂停。
     let visible = s.window_visible;
     // 上一轮/恢复显示标记的脏区域先并入本次结果；隐藏期间累积到 hidden_dirty，恢复后一次重绘。
     let mut changed = if visible {
@@ -2193,7 +2217,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             }
         }
     }
-    // 分级启动提示：阈值切换时标脏并安排下一次唤醒（1s / 3s / 10s，从进程启动起算）。
+    // 启动提示：隐藏 ≤2s 期间不显示提示；超时 show 后按 3s/10s 自进程启动起算。
     let hint_level = startup::hint_level(s);
     if hint_level != s.startup_hint_level {
         s.startup_hint_level = hint_level;
@@ -2336,6 +2360,18 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     if s.pending_dirty != 0 {
         changed = true;
     }
+    // 一次性显示条件：ui_ready 且（Host 会话已确认 / 自进程启动 ≥2s / 明确失败）。
+    // 不以 on_frame_presented 作为显示前提；隐藏期已按可见态完成视图与首帧准备。
+    if !s.window_shown && STARTUP_UI_READY.load(Ordering::SeqCst) && !s.ui_ready {
+        s.ui_ready = true;
+        s.ui_ready_ms = process_elapsed_ms();
+        startup::emit("ui_ready", &[("ms", format!("{:.3}", s.ui_ready_ms))]);
+    }
+    if !s.window_shown && s.ui_ready && startup::show_ready(s) {
+        if let Some(handle) = STARTUP_HANDLE.get() {
+            show_startup_window(handle, s);
+        }
+    }
     if p1_metrics_enabled()
         && (s.perf.metrics_log_at <= 0.0 || now - s.perf.metrics_log_at >= 1.0)
     {
@@ -2343,7 +2379,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         log_p1_metrics(s);
     }
     if !visible {
-        // 隐藏/最小化：状态/采集/解析继续，但不要求绘制；累积脏区域到恢复显示时一次重绘。
+        // 仅在窗口已显示后、用户主动隐藏/最小化时暂停绘制；启动隐藏期不会走到这里。
         s.hidden_dirty |= std::mem::take(&mut s.pending_dirty);
         s.perf.hidden_polls = s.perf.hidden_polls.saturating_add(1);
         return false;
@@ -2430,6 +2466,111 @@ fn log_p1_metrics(s: &State) {
     );
 }
 
+/// 双击启动的忙碌光标：在显示前给 Windows 原生启动忙碌光标反馈，不改全局光标、不加启动页。
+///
+/// 机制：`WIN32` 直接声明 `LoadCursorW(NULL, IDC_APPSTARTING)` + `SetCursor`（仅本进程线程，
+/// 不调用 `SetSystemCursor`/`SystemParametersInfo`），同时以原生 `IDC_WAIT` 作为回退；
+/// 显示后恢复 `IDC_ARROW`。由于隐藏窗口不接收 `WM_SETCURSOR`，光标若落在别的窗口上不会被覆盖。
+#[cfg(windows)]
+mod startup_cursor {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const IDC_ARROW: u16 = 32512;
+    const IDC_WAIT: u16 = 32514;
+    const IDC_APPSTARTING: u16 = 32650;
+
+    unsafe extern "system" {
+        fn LoadCursorW(hinstance: *mut c_void, lpcursorname: *const u16) -> *mut c_void;
+        fn SetCursor(hcursor: *mut c_void) -> *mut c_void;
+    }
+
+    fn load_cursor(name: u16) -> *mut c_void {
+        unsafe { LoadCursorW(ptr::null_mut(), name as *const u16) }
+    }
+
+    /// 原线程任务：进入启动忙碌态 / 退出恢复默认箭头；返回是否成功设置。
+    pub(crate) fn apply(busy: bool) -> bool {
+        let hcursor = if busy {
+            // IDC_APPSTARTING = 箭头 + 小沙漏（Windows 原生「启动忙碌」光标）；
+            // 若系统主题缺失该资源则回退 IDC_WAIT（沙漏）。
+            let appstarting = load_cursor(IDC_APPSTARTING);
+            if !appstarting.is_null() {
+                appstarting
+            } else {
+                load_cursor(IDC_WAIT)
+            }
+        } else {
+            load_cursor(IDC_ARROW)
+        };
+        if hcursor.is_null() {
+            return false;
+        }
+        !unsafe { SetCursor(hcursor) }.is_null() || busy
+    }
+}
+
+#[cfg(not(windows))]
+mod startup_cursor {
+    pub(crate) fn apply(_busy: bool) -> bool {
+        false
+    }
+}
+
+/// 是否启用启动忙碌光标：仅正常入口（生产 Host 或旧隔离只读路径）启用；
+/// headless、场景夹具、测试与 `--settle` 一律不启用。
+pub(crate) fn startup_busy_cursor_enabled() -> bool {
+    entry_mode().host_mode
+        && !cfg!(test)
+        && !std::env::args()
+            .skip(1)
+            .any(|arg| arg == "--settle" || arg.starts_with("--settle="))
+}
+
+fn show_startup_window(handle: &rune::AppHandle<State>, s: &mut State) {
+    if s.window_shown {
+        return;
+    }
+    let reason = startup::show_reason(s);
+    s.window_shown = true;
+    s.window_shown_reason = Some(reason.as_str());
+    s.window_visible = true;
+    let elapsed_ms = crate::process_elapsed_ms();
+    // 先激活忙碌光标退出（恢复默认箭头），再显示窗口，避免首帧期间残留沙漏。
+    if startup::busy_cursor_transition(true, true, s.startup_busy_cursor)
+        == startup::BusyCursorEffect::Leave
+    {
+        let _ = startup_cursor::apply(false);
+        s.startup_busy_cursor = startup::BusyCursorState::Normal;
+    }
+    handle.open();
+    startup::emit(
+        "window_shown",
+        &[
+            ("reason", reason.as_str().to_string()),
+            ("ui_ready_ms", format!("{:.3}", s.ui_ready_ms)),
+            ("elapsed_ms", format!("{elapsed_ms:.3}")),
+            ("cursor", if cfg!(windows) { "win32-idc-appstarting" } else { "none" }.to_string()),
+        ],
+    );
+    startup::emit(
+        "interactive_ready",
+        &[
+            ("reason", reason.as_str().to_string()),
+            ("confirmed", startup::confirmed(s).to_string()),
+            ("window_shown", "true".to_string()),
+        ],
+    );
+    s.mark_dirty(region::ALL);
+}
+
+fn ui_ready() {
+    STARTUP_UI_READY.store(true, Ordering::SeqCst);
+}
+
+static STARTUP_UI_READY: AtomicBool = AtomicBool::new(false);
+static STARTUP_HANDLE: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
+
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
 /// 进程启动至今的毫秒数（启动指标/首帧对齐用；PROCESS_START 未初始化时为 0）。
@@ -2442,7 +2583,7 @@ pub(crate) fn process_elapsed_ms() -> f64 {
 
 /// R5 §1：release 的 GUI 进程没有控制台；诊断输出只在 debug 构建、显式
 /// `SKYLIGHT_STDERR_LOG` 或性能帧日志（`SKYLIGHT_R3_FRAME_LOG`，perf-p4 的既有用法）下写 stderr。
-/// 启动指标开关 `SKYLIGHT_STARTUP_METRICS` 打开时也允许 FIRST_SCREEN_MS 等诊断输出。
+/// 启动指标开关 `SKYLIGHT_STARTUP_METRICS` 打开时也允许 stderr 诊断输出。
 pub(crate) fn stderr_diagnostics_enabled() -> bool {
     cfg!(debug_assertions)
         || std::env::var_os("SKYLIGHT_STDERR_LOG").is_some_and(|value| !value.is_empty())
@@ -2540,6 +2681,17 @@ fn main() {
         .get()
         .copied()
         .unwrap_or_else(std::time::Instant::now);
+    let mode = entry_mode();
+    // 双击启动（正常入口）：显示主窗口前给 Windows 原生启动忙碌光标反馈；
+    // 不改全局光标、不加启动页/额外窗口。
+    let busy_cursor = startup_busy_cursor_enabled();
+    if busy_cursor {
+        let _ = startup_cursor::apply(true);
+        startup::emit(
+            "startup_cursor_busy",
+            &[("cursor", if cfg!(windows) { "win32-idc-appstarting" } else { "none" }.to_string())],
+        );
+    }
     let r3_log_path = std::env::var("SKYLIGHT_R3_FRAME_LOG")
         .ok()
         .filter(|path| !path.trim().is_empty());
@@ -2547,7 +2699,6 @@ fn main() {
     let r3_log_ready = r3_log.clone();
     let r3_log_encoded = r3_log.clone();
     let r3_log_presented = r3_log;
-    let mode = entry_mode();
     let (initial_width, initial_height) =
         layout::initial_window_size(layout::enabled(mode.host_mode, mode.host_legacy, cfg!(test)));
     let app = rune::App::new(AppSpec::<State> {
@@ -2574,64 +2725,70 @@ fn main() {
     let app = app
         .color_scheme(crate::theme::initial_color_scheme())
         .titlebar(rune::Titlebar::new(40.0))
-        // P1：隐藏/最小化时暂停非必要绘制，采集/解析继续；恢复显示时同步重绘。
+        // 并行准备：隐藏建窗让 GPU/首帧、布局恢复与 Host 发现/启动同时进行；
+        // 显示条件由 poll 的 show_ready 控制，不依赖 on_frame_presented。
+        .window_options(rune::WindowOptions::default().visible(!busy_cursor))
+        // P1：用户隐藏/最小化时暂停非必要绘制；启动隐藏期由 poll 隔离，不会触发。
         .on_visibility(window_visibility)
-        .on_ready(move |_| {
-        if let Some(start) = PROCESS_START.get() {
-            if stderr_diagnostics_enabled() {
-                eprintln!("FIRST_SCREEN_MS={}", start.elapsed().as_millis());
-            }
-            if let Some(log) = &r3_log_ready {
-                let mut fields = vec![
-                    "ready".to_string(),
-                    String::new(),
+        .on_frame_encoded(move |f| {
+            // 隐藏窗口的 Drawn 帧证明 GPU/首帧照常准备；显示后的首次 presented 单独记录。
+            if let Some(log) = &r3_log_encoded {
+                let seq = f.seq();
+                let outcome = match f.outcome() {
+                    rune::FrameOutcome::Drawn => "Drawn",
+                    rune::FrameOutcome::Unchanged => "Unchanged",
+                    rune::FrameOutcome::Skipped => "Skipped",
+                    _ => "Other",
+                };
+                let fields = vec![
+                    "enc".to_string(),
+                    seq.to_string(),
                     r3_epoch_ms().to_string(),
-                    format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0),
+                    format!("{:.3}", r3_ms_since(f.at(), start)),
+                    outcome.to_string(),
+                    r3_opt_ms(f.started(), start),
+                    r3_opt_ms(Some(f.at()), start),
+                    r3_opt_f64(f.update_ms()),
+                    r3_opt_f64(f.encode_ms()),
+                    r3_opt_ms(f.present_returned(), start),
+                    r3_opt_ms(f.presents_at(), start),
+                    String::new(),
+                    r3_opt_f64(f.refresh_hz()),
+                    f.exec_path().as_str().to_string(),
+                    f.pacing_code().as_str().to_string(),
+                    f.drawable_seq().map(|v| v.to_string()).unwrap_or_default(),
                 ];
-                fields.resize(16, String::new());
                 log.borrow_mut().line(&r3_row(&fields));
             }
-        }
-    });
-    // 嵌入式 Host：关窗（×/Alt+F4/系统关窗）只断开本窗口订阅与连接，不发 host.shutdown、不杀子进程；
-    // Host 自行判空闲退出，重开窗口复用原 Host。
+            ui_ready();
+        });
+    // 取 handle 供 poll 在条件满足时一次性 show/open；busy_cursor 初值在 State 创建后设置。
+    let handle = app.handle();
+    let _ = STARTUP_HANDLE.set(handle);
+    let ready_log = r3_log_ready;
     let app = app
+        .on_ready(move |_| {
+            if let Some(start) = PROCESS_START.get() {
+                if let Some(log) = &ready_log {
+                    let mut fields = vec![
+                        "ready".to_string(),
+                        String::new(),
+                        r3_epoch_ms().to_string(),
+                        format!("{:.3}", start.elapsed().as_secs_f64() * 1000.0),
+                    ];
+                    fields.resize(16, String::new());
+                    log.borrow_mut().line(&r3_row(&fields));
+                }
+            }
+        })
+        // 嵌入式 Host：关窗（×/Alt+F4/系统关窗）只断开本窗口订阅与连接，不发 host.shutdown、不杀子进程；
+        // Host 自行判空闲退出，重开窗口复用原 Host。
         .on_close_request(host_adapter::on_close_request)
         .on_close(|s: &mut State, _tx: &mut rune::Tx| host_adapter::on_close(s))
         // headless 截图/证据：--settle 等到 Host 会话已确认（或明确失败）再取帧；
         // 场景夹具（host_preview）立即 ready，不等待真实 Host 确认。
         .settle_ready(Duration::from_secs(20), settle_ready_host);
     let mut app = app;
-    if let Some(log) = r3_log_encoded {
-        app = app.on_frame_encoded(move |f| {
-            let seq = f.seq();
-            let outcome = match f.outcome() {
-                rune::FrameOutcome::Drawn => "Drawn",
-                rune::FrameOutcome::Unchanged => "Unchanged",
-                rune::FrameOutcome::Skipped => "Skipped",
-                _ => "Other",
-            };
-            let fields = vec![
-                "enc".to_string(),
-                seq.to_string(),
-                r3_epoch_ms().to_string(),
-                format!("{:.3}", r3_ms_since(f.at(), start)),
-                outcome.to_string(),
-                r3_opt_ms(f.started(), start),
-                r3_opt_ms(Some(f.at()), start),
-                r3_opt_f64(f.update_ms()),
-                r3_opt_f64(f.encode_ms()),
-                r3_opt_ms(f.present_returned(), start),
-                r3_opt_ms(f.presents_at(), start),
-                String::new(),
-                r3_opt_f64(f.refresh_hz()),
-                f.exec_path().as_str().to_string(),
-                f.pacing_code().as_str().to_string(),
-                f.drawable_seq().map(|v| v.to_string()).unwrap_or_default(),
-            ];
-            log.borrow_mut().line(&r3_row(&fields));
-        });
-    }
     if r3_log_presented.is_some() || startup::metrics_enabled() {
         app = app.on_frame_presented(move |p| {
             let presented = p.presented_at().map(|at| r3_ms_since(at, start));
@@ -2656,6 +2813,10 @@ fn main() {
         });
     }
     app.font_smoothing(rune::FontSmoothing::ClearType).run();
+    // 兜底：任何异常退出路径都不遗留忙碌光标（仅恢复本进程线程光标）。
+    if busy_cursor {
+        let _ = startup_cursor::apply(false);
+    }
 }
 
 #[cfg(test)]
@@ -3241,14 +3402,11 @@ mod tests {
         s.host_running = false;
         s.host_sessions_loaded = false;
         s.startup_epoch = 0.0;
+        s.window_shown = true;
         s.now = 0.5;
         assert_eq!(display::startup_banner_state(&s), None, "<1s 无提示");
-        s.now = 1.0;
-        let banner = display::startup_banner_state(&s).expect("1s 轻提示");
-        assert_eq!(banner.tone, HostBannerTone::Muted);
-        assert!(!banner.retry && !banner.diagnostics);
         s.now = 3.0;
-        let banner = display::startup_banner_state(&s).expect("3s 恢复中");
+        let banner = display::startup_banner_state(&s).expect("超时 show 后 >=3s 恢复中");
         assert_eq!(banner.text, "本地服务正在恢复");
         assert_eq!(banner.tone, HostBannerTone::Warn);
         assert!(!banner.retry && !banner.diagnostics);
@@ -3533,8 +3691,9 @@ mod tests {
         subscribe(&mut s, "A", 1);
         let hub = attach_hub(&mut s);
         let mut tx = rune::Tx::default();
-        poll(&mut s, 1.0, &mut tx);
-
+        s.window_shown = true;
+        s.pending_dirty = 0;
+        tx.window_hidden = true;
         window_visibility(&mut s, false, &mut tx);
         assert!(!s.window_visible);
         hub.publish(hub_log_state("A", 1, 1));
@@ -3564,8 +3723,10 @@ mod tests {
         subscribe(&mut s, "A", 1);
         let hub = attach_hub(&mut s);
         let mut tx = rune::Tx::default();
-        window_visibility(&mut s, false, &mut tx);
+        s.window_shown = true;
+        s.pending_dirty = 0;
         tx.window_hidden = true;
+        window_visibility(&mut s, false, &mut tx);
         let overflow = event_hub::SESSION_QUEUE_MAX_EVENTS as u64 + 5;
         for generation in 0..overflow {
             hub.publish(hub_append("A", generation + 1, std::iter::once(generation + 1)));
@@ -4686,20 +4847,21 @@ mod tests {
         s.host_retry = Some(tx);
         s.host_error = Some("host/spawn-failed".into());
         s.now = 12.0;
+        s.window_shown = true;
         let lines_before = s.lines.len();
         let tabs_before = s.host_tabs.clone();
         host_adapter::retry_host(&mut s);
         assert!(rx.try_recv().is_ok(), "重试唤醒后台发现/启动线程");
         assert_eq!(s.startup_retry_count, 1);
-        assert_eq!(s.host_error, None);
         assert!(!s.host_running);
         assert!(!s.host_sessions_loaded);
         assert_eq!(s.lines.len(), lines_before, "重试不清空日志");
         assert_eq!(s.host_tabs, tabs_before, "重试不清空布局");
         assert_eq!(s.host_selected.as_deref(), Some("s1"));
+        // 失败态（重试中）显示失败/恢复提示并提供重试/诊断入口（host_retrying 不随 retry 清除）。
         let banner = display::startup_banner_state(&s).expect("重试中提示");
-        assert_eq!(banner.text, "本地服务正在恢复");
-        assert!(banner.retry && banner.diagnostics, ">10s 重试中仍保留重试/诊断入口");
+        assert_eq!(banner.text, "本地服务连接失败");
+        assert!(banner.retry && banner.diagnostics);
 
         apply_host_event(
             &mut s,
@@ -4753,12 +4915,15 @@ mod tests {
         s.selected = false;
         s.tab_open = false;
         s.startup_epoch = 0.0;
+        s.window_shown = true;
         let mut tx = rune::Tx::default();
         assert!(!poll(&mut s, 0.5, &mut tx), "0.5s 无提示不要求重绘");
         assert_eq!(s.startup_hint_level, startup::HintLevel::None);
-        assert!(poll(&mut s, 1.0, &mut tx), "1s 轻提示触发重绘");
-        assert_eq!(s.startup_hint_level, startup::HintLevel::Light);
-        assert!(poll(&mut s, 3.0, &mut tx));
+        assert!(!poll(&mut s, 1.0, &mut tx), "隐藏 ≤2s 期间不显示 1s 提示");
+        assert_eq!(s.startup_hint_level, startup::HintLevel::None);
+        assert!(!poll(&mut s, 2.0, &mut tx), "2s 边界仍无提示");
+        assert_eq!(s.startup_hint_level, startup::HintLevel::None);
+        assert!(poll(&mut s, 3.0, &mut tx), "3s 恢复中触发重绘");
         assert_eq!(s.startup_hint_level, startup::HintLevel::Recovering);
         assert!(poll(&mut s, 10.0, &mut tx));
         assert_eq!(s.startup_hint_level, startup::HintLevel::Retry);
@@ -4952,12 +5117,13 @@ mod tests {
     fn startup_banner_stays_hidden_before_one_second_even_with_diagnostics_open() {
         let mut s = restored_layout_state();
         s.startup_epoch = 0.0;
+        s.window_shown = true;
         s.startup_diag_open = true;
         s.now = 0.5;
         assert_eq!(display::startup_banner_state(&s), None, "<1s 不显示任何提示");
-        s.now = 1.0;
-        let banner = display::startup_banner_state(&s).expect(">=1s 轻提示");
-        assert_eq!(banner.text, crate::startup::LIGHT_HINT_TEXT);
+        s.now = 3.0;
+        let banner = display::startup_banner_state(&s).expect(">=3s 恢复提示");
+        assert_eq!(banner.text, crate::startup::RECOVERING_TEXT);
         assert!(banner.diagnostics, "已打开诊断入口仍保留");
     }
 

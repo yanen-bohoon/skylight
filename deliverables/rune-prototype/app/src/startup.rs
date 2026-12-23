@@ -1,20 +1,27 @@
-//! 启动体验状态机：未知态语义、分级提示、重试/诊断入口与可选启动指标。
+//! 启动策略：并行准备，首次显示即可用（替换「立即可见 / 200ms 首屏」）。
 //!
+//! - 隐藏建窗并并行做 GPU/首帧准备、本地布局恢复与 Host 发现/复用/启动；
+//!   正常情况在 `ui_ready && sessions_confirmed` 时一次性显示完整可用工作区。
+//! - 显示条件：`show_ready = ui_ready && (sessions_confirmed || elapsed >= 2000ms || host_failed)`；
+//!   自进程启动最多等 Host 2 秒；超时解除显示等待并显示局部提示继续后台恢复；
+//!   明确失败（`Error`/`HostStopped` 且非重试中）立即解除等待并提供诊断/重试。
 //! - 未知态：Host 未确认（`host_running && host_sessions_loaded && !host_error && !host_stopped`）
 //!   前不报告在线/离线/已连接，不显示「暂无活动会话」空态，不发送任何设备操作 RPC。
-//! - 分级提示从进程启动起算：<1s 无提示；>=1s 本地轻提示；>=3s「本地服务正在恢复」；
-//!   >=10s 或失败提供重试与诊断入口；恢复后自动撤下。
+//! - 分级提示从进程启动起算：隐藏 ≤2s 期间与 2s 超时 show 当帧不显示提示；
+//!   show 后 >=3s「本地服务正在恢复」、>=10s 或失败带重试与诊断入口；恢复后自动撤下。
+//! - 忙碌光标：双击启动到窗口显示前使用 Windows 原生启动忙碌光标
+//!   (`IDC_APPSTARTING` / `Cursor::Progress`)，不改全局光标、不加启动页。
 //! - 指标默认静默：仅 `SKYLIGHT_STARTUP_METRICS=1` 时向 stderr 输出 `STARTUP_METRICS ...`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::State;
 
-pub(crate) const LIGHT_HINT_AFTER_S: f64 = 1.0;
+/// 自进程启动起最多等待 Host 确认的时长（秒）。
+pub(crate) const SHOW_WAIT_TIMEOUT_S: f64 = 2.0;
 pub(crate) const RECOVERING_AFTER_S: f64 = 3.0;
 pub(crate) const RETRY_AFTER_S: f64 = 10.0;
 
-pub(crate) const LIGHT_HINT_TEXT: &str = "正在恢复本地服务…";
 pub(crate) const RECOVERING_TEXT: &str = "本地服务正在恢复";
 pub(crate) const RESTORING_TEXT: &str = "本地服务恢复中";
 pub(crate) const FAILED_TEXT: &str = "本地服务连接失败";
@@ -31,9 +38,60 @@ pub(crate) enum Phase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HintLevel {
     None,
-    Light,
     Recovering,
     Retry,
+}
+
+/// 一次性显示的原因（与 `window_shown` 指标 `reason` 字段一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShowReason {
+    SessionsConfirmed,
+    Timeout,
+    Failure,
+}
+
+impl ShowReason {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionsConfirmed => "sessions_confirmed",
+            Self::Timeout => "timeout",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+/// 启动忙碌光标的纯状态机（主窗口显示前为 Busy，显示后恢复 Normal；禁用时始终 Normal）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BusyCursorState {
+    Normal,
+    Busy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BusyCursorEffect {
+    None,
+    Enter,
+    Leave,
+}
+
+pub(crate) fn busy_cursor_state(enabled: bool, shown: bool) -> BusyCursorState {
+    if enabled && !shown {
+        BusyCursorState::Busy
+    } else {
+        BusyCursorState::Normal
+    }
+}
+
+pub(crate) fn busy_cursor_transition(
+    enabled: bool,
+    shown: bool,
+    previous: BusyCursorState,
+) -> BusyCursorEffect {
+    match (previous, busy_cursor_state(enabled, shown)) {
+        (BusyCursorState::Normal, BusyCursorState::Busy) => BusyCursorEffect::Enter,
+        (BusyCursorState::Busy, BusyCursorState::Normal) => BusyCursorEffect::Leave,
+        _ => BusyCursorEffect::None,
+    }
 }
 
 pub(crate) fn phase_name(phase: Phase) -> &'static str {
@@ -73,6 +131,11 @@ pub(crate) fn phase(s: &State) -> Phase {
     }
 }
 
+/// 明确失败且不在重试中：立即解除显示等待。
+pub(crate) fn host_failed(s: &State) -> bool {
+    !s.host_retrying.load(Ordering::SeqCst) && phase(s) == Phase::Failed
+}
+
 /// 进程启动以来的秒数（`s.now` 由 poll 注入；`startup_epoch` 在首拍对齐进程启动时刻）。
 pub(crate) fn elapsed(s: &State) -> f64 {
     if s.startup_epoch.is_finite() {
@@ -82,19 +145,42 @@ pub(crate) fn elapsed(s: &State) -> f64 {
     }
 }
 
+/// 显示条件（完全不依赖 `on_frame_presented`）：
+/// `ui_ready && (sessions_confirmed || elapsed >= 2s || host_failed)`。
+pub(crate) fn show_ready(s: &State) -> bool {
+    if s.window_shown || !s.ui_ready {
+        return false;
+    }
+    confirmed(s) || elapsed(s) >= SHOW_WAIT_TIMEOUT_S || host_failed(s)
+}
+
+/// 满足显示条件时的唯一原因（优先级：已确认 > 明确失败 > 2s 超时）。
+pub(crate) fn show_reason(s: &State) -> ShowReason {
+    if confirmed(s) {
+        ShowReason::SessionsConfirmed
+    } else if host_failed(s) {
+        ShowReason::Failure
+    } else {
+        ShowReason::Timeout
+    }
+}
+
 pub(crate) fn hint_level(s: &State) -> HintLevel {
     match phase(s) {
         Phase::Ready => HintLevel::None,
         Phase::Failed => HintLevel::Retry,
         Phase::Starting => {
+            // 隐藏 ≤2s 期间与 2s 超时 show 当帧不显示提示；之后从进程启动起算分级阈值。
+            if !s.window_shown || elapsed(s) <= SHOW_WAIT_TIMEOUT_S {
+                return HintLevel::None;
+            }
             let elapsed = elapsed(s);
             if elapsed >= RETRY_AFTER_S {
                 HintLevel::Retry
             } else if elapsed >= RECOVERING_AFTER_S {
                 HintLevel::Recovering
-            } else if elapsed >= LIGHT_HINT_AFTER_S {
-                HintLevel::Light
             } else {
+                // 隐藏 ≤2s 与 2s 超时 show 当帧不显示提示；之后从 3s「恢复中」开始衔接。
                 HintLevel::None
             }
         }
@@ -106,7 +192,11 @@ pub(crate) fn next_wake(s: &State) -> Option<f64> {
     if phase(s) != Phase::Starting || !s.startup_epoch.is_finite() {
         return None;
     }
-    for threshold in [LIGHT_HINT_AFTER_S, RECOVERING_AFTER_S, RETRY_AFTER_S] {
+    for threshold in [
+        SHOW_WAIT_TIMEOUT_S,
+        RECOVERING_AFTER_S,
+        RETRY_AFTER_S,
+    ] {
         let due = s.startup_epoch + threshold;
         if s.now < due {
             return Some(due);
@@ -151,7 +241,7 @@ pub(crate) fn emit(event: &str, fields: &[(&str, String)]) {
     eprintln!("{line}");
 }
 
-/// 首帧呈现（进程启动 → 首个 `on_frame_presented`），只记一次。
+/// 首次实际显示（首次 presented，进程启动 → `on_frame_presented`），只记一次。
 pub(crate) fn emit_first_frame_presented(ms: f64) {
     static SENT: AtomicBool = AtomicBool::new(false);
     if !metrics_enabled() || SENT.swap(true, Ordering::SeqCst) {
@@ -249,14 +339,147 @@ mod tests {
     }
 
     #[test]
-    fn thresholds_are_one_three_and_ten_seconds() {
+    fn show_waits_for_ui_ready_and_confirmation_until_two_seconds_or_failure() {
         let mut s = starting();
-        s.now = 0.999;
-        assert_eq!(hint_level(&s), HintLevel::None);
-        s.now = 1.0;
-        assert_eq!(hint_level(&s), HintLevel::Light);
+        s.ui_ready = true;
+        assert!(!show_ready(&s), "未确认且 <2s 不显示");
+        s.now = 1.999;
+        assert!(!show_ready(&s));
+        s.now = 2.0;
+        assert!(show_ready(&s));
+        assert_eq!(show_reason(&s), ShowReason::Timeout);
+
+        let mut s = starting();
+        s.ui_ready = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        assert!(show_ready(&s), "ui_ready + confirmed 立即一次性显示");
+        assert_eq!(show_reason(&s), ShowReason::SessionsConfirmed);
+
+        let mut s = starting();
+        s.ui_ready = true;
+        s.host_error = Some("spawn failed".into());
+        assert!(show_ready(&s), "明确失败立即显示");
+        assert_eq!(show_reason(&s), ShowReason::Failure);
+
+        // 重试中不算明确失败。
+        let mut s = starting();
+        s.ui_ready = true;
+        s.host_error = Some("spawn failed".into());
+        s.host_retrying.store(true, Ordering::SeqCst);
+        assert!(!show_ready(&s));
+
+        let mut s = starting();
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        assert!(!show_ready(&s), "ui_ready 未完成不显示");
+    }
+
+    #[test]
+    fn show_ignores_presented_and_stops_after_one_show() {
+        // 显示判断只看 ui_ready + (confirmed|timeout|failure)，与 presented 计数无关；
+        // 一旦 window_shown=true 就不再满足 show_ready（一次性 show，无双实现）。
+        let mut s = starting();
+        s.ui_ready = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        assert!(show_ready(&s));
+        s.window_shown = true;
+        assert!(!show_ready(&s), "显示后不再重入显示等待");
+        s.now = 20.0;
+        assert!(!show_ready(&s), "超时也不能再次触发 show");
+
+        // 2s 超时 show 后后台恢复确认，仍不重入显示等待。
+        let mut s = starting();
+        s.ui_ready = true;
+        s.now = 2.0;
+        assert!(show_ready(&s));
+        s.window_shown = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        assert!(!show_ready(&s));
+    }
+
+    #[test]
+    fn timeout_show_keeps_recovery_hint_until_confirmed() {
+        let mut s = starting();
+        s.ui_ready = true;
+        s.now = 2.0;
+        s.window_shown = true;
+        assert_eq!(hint_level(&s), HintLevel::None, "2s 超时 show 当帧无提示");
+        s.now = 3.0;
+        assert_eq!(hint_level(&s), HintLevel::Recovering, "3s 局部恢复提示");
+        s.now = 9.9;
+        assert_eq!(hint_level(&s), HintLevel::Recovering);
+        s.now = 10.0;
+        assert_eq!(hint_level(&s), HintLevel::Retry, "10s 带重试/诊断入口");
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        assert_eq!(hint_level(&s), HintLevel::None, "恢复后自动撤下提示");
+    }
+
+    #[test]
+    fn host_stopped_is_an_explicit_failure_unless_retrying() {
+        let mut s = starting();
+        s.ui_ready = true;
+        s.host_stopped = true;
+        assert!(show_ready(&s));
+        assert_eq!(show_reason(&s), ShowReason::Failure);
+        s.host_retrying.store(true, Ordering::SeqCst);
+        assert!(!show_ready(&s), "重试中不是明确失败，继续等待");
+    }
+
+    #[test]
+    fn hidden_startup_has_no_banner_and_hint_thresholds_start_after_show() {
+        let mut s = starting();
+        s.ui_ready = true;
+        for t in [0.0, 1.0, 1.999] {
+            s.now = t;
+            assert_eq!(hint_level(&s), HintLevel::None, "隐藏期不显示提示");
+        }
+        s.now = 2.0;
+        s.window_shown = true;
+        assert_eq!(hint_level(&s), HintLevel::None, "2s 超时 show 当帧无提示");
+        s.now = 3.0;
+        assert_eq!(hint_level(&s), HintLevel::Recovering);
+        s.now = 10.0;
+        assert_eq!(hint_level(&s), HintLevel::Retry);
+    }
+
+    #[test]
+    fn busy_cursor_predicate_and_transitions() {
+        assert_eq!(busy_cursor_state(true, false), BusyCursorState::Busy);
+        assert_eq!(busy_cursor_state(true, true), BusyCursorState::Normal);
+        assert_eq!(busy_cursor_state(false, false), BusyCursorState::Normal);
+        assert_eq!(busy_cursor_state(false, true), BusyCursorState::Normal);
+        assert_eq!(
+            busy_cursor_transition(true, false, BusyCursorState::Normal),
+            BusyCursorEffect::Enter
+        );
+        assert_eq!(
+            busy_cursor_transition(true, false, BusyCursorState::Busy),
+            BusyCursorEffect::None
+        );
+        assert_eq!(
+            busy_cursor_transition(true, true, BusyCursorState::Busy),
+            BusyCursorEffect::Leave
+        );
+        assert_eq!(
+            busy_cursor_transition(true, true, BusyCursorState::Normal),
+            BusyCursorEffect::None
+        );
+        assert_eq!(
+            busy_cursor_transition(false, false, BusyCursorState::Normal),
+            BusyCursorEffect::None
+        );
+    }
+
+    #[test]
+    fn thresholds_are_three_and_ten_seconds_after_show() {
+        let mut s = starting();
+        s.window_shown = true;
         s.now = 2.999;
-        assert_eq!(hint_level(&s), HintLevel::Light);
+        assert_eq!(hint_level(&s), HintLevel::None);
         s.now = 3.0;
         assert_eq!(hint_level(&s), HintLevel::Recovering);
         s.now = 9.999;
@@ -292,8 +515,10 @@ mod tests {
     fn next_wake_hits_each_threshold_then_stops() {
         let mut s = starting();
         s.now = 0.2;
-        assert_eq!(next_wake(&s), Some(1.0));
+        assert_eq!(next_wake(&s), Some(2.0));
         s.now = 1.5;
+        assert_eq!(next_wake(&s), Some(2.0));
+        s.now = 2.0;
         assert_eq!(next_wake(&s), Some(3.0));
         s.now = 4.0;
         assert_eq!(next_wake(&s), Some(10.0));
