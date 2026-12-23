@@ -23,6 +23,7 @@ $app = Join-Path $repo 'deliverables\rune-prototype\app'
 $env:CARGO_TARGET_DIR = 'D:\rune-target'
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 if ($Build) {
+  & (Join-Path $PSScriptRoot 'dx12/prepare.ps1')
   Push-Location $app
   try { cargo build --release; if ($LASTEXITCODE -ne 0) { throw "release build exit $LASTEXITCODE" } }
   finally { Pop-Location }

@@ -27,9 +27,12 @@
 ```powershell
 $env:CARGO_TARGET_DIR = 'D:\rune-target'
 Set-Location <repo>\deliverables\rune-prototype\app
+& ../scripts/dx12/prepare.ps1
 cargo build
 # 产物：D:\rune-target\debug\rune-skylight-prototype.exe
 ```
+
+首次运行 Cargo 前先执行上面的准备脚本。脚本从本地 Rune 仓库导出指定提交到同级 `.rune`，仅调整明窗的 DX12 视图堆。切换补丁版本时将旧的生成目录移走再运行。正式打包和带构建的启动、采样脚本会自动准备。见 [DX12 预算与复测](../scripts/dx12/README.md)。
 
 - 仓内 `.cargo/config.toml` 指定 `rust-lld`；否则会退回 MSVC `link.exe`（峰值 ~14 GB、链接数分钟）。
 - 首次成功构建约 223 s（复用 target 中已有的 Rune 依赖）；空 target 约 6–10 分钟。

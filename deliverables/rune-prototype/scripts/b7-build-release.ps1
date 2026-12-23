@@ -43,6 +43,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $NodeRuntime 'node.exe') -PathType L
 
 $buildStarted = Get-Date
 if (-not $SkipBuild) {
+  & (Join-Path $PSScriptRoot 'dx12/prepare.ps1')
   Push-Location $appDir
   try {
     & $Cargo build --release --target-dir $TargetDir
