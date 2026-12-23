@@ -4,7 +4,7 @@
 - 对象：`rune-recon` 分支，源码 HEAD `9b85fdcd6dfa58da89a3f3297aaf4ba688289807`（复核报告提交，`sourceDirty=false`），产品改动为 `321adc4`。短验前工作树干净，未 push、未合 main、未改其它工作区/分支。
 - 方式与约束：所有窗口均为真实 Windows 正式包 `payload\明窗.exe` + 隔离 `SKYLIGHT_HOME`（`D:\rune-startup-validate\*`），每个窗口 3–17.6s 后由 Win32 `WM_CLOSE` 关闭；**不截图**，证据只用 `STARTUP_METRICS`、帧日志（`SKYLIGHT_R3_FRAME_LOG`）、stderr/stdout、进程/发现/锁文件与 RPC 事实。未杀、未关 owner 的真实 `明窗.exe`/Host/MCP 进程。
 - 结论摘要（详见各节与 `logs/`）：
-  - 正式包重建与全部校验通过；临时目录安装（备份/快捷方式/拒绝覆盖/产物一致）通过；**官方覆盖安装被 owner 运行中的明窗锁定，按协调者选项 B 记待办，未重试、未杀进程**。
+  - 正式包重建与全部校验通过；临时目录安装（备份/快捷方式/拒绝覆盖/产物一致）通过；**官方覆盖安装首次被 owner 运行中的明窗锁定（按协调者选项 B 未重试、未杀进程），owner 关闭窗口后已于 2026-12-23 13:46 补做完成并核对通过**（见 §3.1）。
   - 冷启动 3 次：`host_ready` 中位 928.4ms、`sessions_confirmed` 中位 964.5ms，但 cold-2 为 1236.9ms；**`first_frame_presented` 中位 1389.7ms（目标 200ms 未达）**，首个 Drawn 中位 394.1ms。`cold-1/3` 确认 <1s（无提示），`cold-2` 与 3 次布局恢复（确认 1064.5–1178.2ms）按源码阈值会短暂到 Light 提示，如实记录为偏差。
   - 布局恢复 3 次：`layout_restored` 13.7–15.7ms（中位 14.4ms，≤500ms 目标达标），恢复字段完整、确认前未知态、确认后原地对账并按规则清理不存在选中/分栏、关闭持久化正确。
   - 已有 Agent（CLI 身份，`openedBy=agent`）SSH 会话附着：未重连/未重开（Host pid 与 `openedAt` 不变、`active=false`），窗口内/关闭后日志继续增长；SSH 不走 serial 订阅，故 `first_log_attached/first_log_line_applied` 按设计不产生（已核对源码并如实说明）。
@@ -21,7 +21,7 @@
 - **隔离要点**：Rune 管道名 = `SHA256(USERPROFILE)[:12]` → `\\.\pipe\skylight.<hash>`，Node `os.homedir()` 也读 `USERPROFILE`；因此 `USERPROFILE` 必须指向隔离 home，否则会附着到 owner 的真实 Host。所有轮次的管道 hash、发现文件与日志均在各自隔离 home 下，未触碰真实 `%LOCALAPPDATA%\skylight`。
 - owner 进程（短验前后核对均在，未操作）：`明窗.exe` pid 38060、Host node pid 12092（`...\Programs\Skylight\app\main.mjs --shell=never`）、MCP 代理 33600（dsh-desktop）/40636/7640（codex）。
 - 所有临时目录/日志/辅助程序在 `D:\rune-startup-validate\`；证据日志已复制到本目录 `logs/`，临时目录已清理（见 §6 与 `logs/cleanup-check.txt`）。
-- 协调者决策（Orca mail，`msg_a545655f800f`）：选 B——不改 owner 进程；用正式包 payload 内同 SHA 的 `明窗.exe` + 隔离 `SKYLIGHT_HOME` 完成短验，并用 `install.ps1` 装到临时目录验证备份/快捷方式机制；官方覆盖安装记「被 owner 运行中的明窗锁定、待 owner 关闭后重试」，不反复重试/不杀进程。
+- 协调者决策（Orca mail，`msg_a545655f800f`）：选 B——不改 owner 进程；用正式包 payload 内同 SHA 的 `明窗.exe` + 隔离 `SKYLIGHT_HOME` 完成短验，并用 `install.ps1` 装到临时目录验证备份/快捷方式机制；官方覆盖安装记「被 owner 运行中的明窗锁定、待 owner 关闭后重试」，不反复重试/不杀进程。（后续 owner 关闭明窗后已按新任务于 2026-12-23 13:46 补做完成，见 §3.1。）
 
 ---
 
@@ -45,14 +45,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-protot
 
 ---
 
-## 3. 安装验证（选项 B：临时目录机制 + 官方安装受阻记录）
+## 3. 安装验证（临时目录机制 + 官方覆盖安装补做）
 
 - 临时目录验证（命令与完整输出见 `logs/install-temp.txt`）：目标 `D:\rune-startup-validate\install`，快捷方式重定向到 `D:\rune-startup-validate\shortcuts\{desktop,startmenu}`。
   1. 首次安装 `install.ps1 -Target ...`：exit 0，`ok=true`，`files=1045`，`backup=null`，生成桌面/开始菜单 `明窗.lnk`；两者 `TargetPath=D:\rune-startup-validate\install\明窗.exe`、`WorkingDirectory=...\install`、`IconLocation=...\install\icon\icon.ico,0`、`Description=Skylight`。
   2. 加 `-Force` 二次安装：exit 0；旧目录整体移入 `D:\rune-startup-validate\install.rune-backup-20261223-131429`（放入的标记文件在备份中存在、在新 target 中不存在）；`install-manifest.json` 的 `sourcePackage` 指向 `D:\rune-b7-release\明窗 0.4.0 正式包`，`backup` 记录正确。
   3. 不加 `-Force`：exit 1，`target is not empty; refusing to overwrite an existing installation ...`，target 未被改动。
   4. 安装产物一致性：target 文件数 1046 = payload 1045 + `install-manifest.json`；`VERSION` sourceHead 正确；安装 exe SHA256 = payload exe SHA256 = `f4a452fb…9b38`。
-- **官方覆盖安装**（`C:\Users\Administrator\AppData\Local\Programs\Skylight -Force`）：首次尝试 exit 1，`Move-Item` 报“另一个进程正在使用此文件，因此该进程无法访问此文件”（旧安装目录被 owner 运行中的 `明窗.exe` 锁定）。未 kill/未关 owner 进程，未反复重试。核对旧安装未被改动：`VERSION sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5`，旧 exe SHA256 `bb3fa9d5…29d69`；既有备份仍为 `20261222-*` 与 `20261223-022749/103449`，本次失败未产生新备份。**待办：owner 关闭窗口后由协调者/后续重试官方覆盖安装。**
+- **官方覆盖安装（首次尝试，短验阶段）**（`C:\Users\Administrator\AppData\Local\Programs\Skylight -Force`）：首次尝试 exit 1，`Move-Item` 报“另一个进程正在使用此文件，因此该进程无法访问此文件”（旧安装目录被 owner 运行中的 `明窗.exe` 锁定）。未 kill/未关 owner 进程，未反复重试。核对旧安装未被改动：`VERSION sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5`，旧 exe SHA256 `bb3fa9d5…29d69`；既有备份仍为 `20261222-*` 与 `20261223-022749/103449`，本次失败未产生新备份。
+
+### 3.1 官方覆盖安装补做（owner 关闭明窗后，2026-12-23 13:46 +08:00）
+
+- **前置检查**（2026-12-23T13:46:15+08:00）：`C:\Users\Administrator\AppData\Local\Programs\Skylight` 相关进程中已无 `明窗.exe`、无真实 Host（`app\main.mjs --shell=never`）进程；仍有 3 个既有 MCP proxy 进程（pid 33600 `--agent-name dsh-desktop`、40636/7640 `--agent-name codex`），本次未杀/未操作/未重启。未启动任何真实窗口或 Host（按 owner 要求不自动弹窗）。
+- **正式包未被改动复核**：`D:\rune-b7-release\b7-build.json` 仍 `ok=true`、`sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807`、`sourceDirty=false`、`fileCount=1049`、`totalBytes=182906027`、`exeSha256=f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38`；`package-manifest.json` 全部 1049 个文件逐一 SHA256 复核 0 不匹配；`payload\明窗.exe` SHA256 未变。无需重建。
+- **执行命令**：`powershell.exe -NoProfile -ExecutionPolicy Bypass -File "D:\rune-b7-release\明窗 0.4.0 正式包\install.ps1" -Target "C:\Users\Administrator\AppData\Local\Programs\Skylight" -Force`；启动 13:46:44.120、结束 13:46:46.865，`EXIT=0`。
+- **安装输出**（完整见 `logs/official-install.txt`）：`ok=true`、`target=C:\Users\Administrator\AppData\Local\Programs\Skylight`、`version=0.4.0`、`backup=C:\Users\Administrator\AppData\Local\Programs\Skylight.rune-backup-20261223-134644`、`files=1045`、`shortcuts=["C:\Users\Administrator\Desktop\明窗.lnk","C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\明窗.lnk"]`、`manifest=...\Skylight\install-manifest.json`。
+- **安装目录核对**（`verifiedAt=2026-12-23T13:47:41.8275918+08:00`）：
+  - `install-manifest.json`：`installedAt=2026-12-23T13:46:46.6261174+08:00`、`sourcePackage=D:\rune-b7-release\明窗 0.4.0 正式包`、`backup=...Skylight.rune-backup-20261223-134644`、`files=1045`；target 文件数 1046 = payload 1045 + `install-manifest.json`；与 payload 全部 1045 文件逐一 SHA256 对比 0 差异，额外文件仅 `install-manifest.json`。
+  - `VERSION`：`product=Skylight`、`version=0.4.0`、**`sourceHead=9b85fdcd6dfa58da89a3f3297aaf4ba688289807`**、**`sourceDirty=False`**、`builtAt=2026-12-23T12:57:00.0552681+08:00`、`nodeVersion=v24.15.0`、`nodeExeSha256=3331e1ff…b4a5`、`nodeLicenseSha256=8efdacdc…220c`。
+  - SHA256（安装 = payload = 仓库）：`明窗.exe` = **`f4a452fbd125f696941cbf1c3bb7f542694586f758794ee29fa0070363e59b38`**（等于 `b7-build.json` `exeSha256`）；`host/host-liveness.js` = `3dcb7db830cfdc442adee3952d80294d644d2b42dc4374e5cf20d68125528120`；`app/main.mjs` = `06cd340f7b195314250861e7ff6c293f394f7fb1e6d48c09947fe90e089f4393`；`mcp/proxy.mjs` = `db308e75eca96c4218240d80e25cd0620b745b719af5bc7b6228435b0aec2482`。
+  - 快捷方式（两处均存在）：`C:\Users\Administrator\Desktop\明窗.lnk` 与 `C:\Users\Administrator\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\明窗.lnk`；两处均 `TargetPath=C:\Users\Administrator\AppData\Local\Programs\Skylight\明窗.exe`、`WorkingDirectory=C:\Users\Administrator\AppData\Local\Programs\Skylight`、`IconLocation=C:\Users\Administrator\AppData\Local\Programs\Skylight\icon\icon.ico,0`、`Description=Skylight`。
+  - 备份：`C:\Users\Administrator\AppData\Local\Programs\Skylight.rune-backup-20261223-134644` 存在，文件数 1046，备份 `VERSION sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5`、旧 exe SHA256 `bb3fa9d590a789e71e8924d5e1aa5d2bb0040eb1473b0f21b10a8dbf8b429d69`；全部备份共 10 个（原 9 个不变 + 新增 `20261223-134644`）。
+  - 安装后进程：未启动 `明窗.exe` 或 Host；仅原有 3 个 MCP proxy 进程（33600/40636/7640）仍在（未操作）。
+- **结论**：官方覆盖安装补做成功；安装目录与 payload/仓库哈希一致，新备份（旧 65a8c1d）完整，桌面/开始菜单快捷方式指向 `Skylight\明窗.exe`。未自动启动新版本窗口验证（尊重 owner 要求）；下次 owner 手动启动即为 `sourceHead=9b85fdc` 版本。
 
 ---
 
@@ -168,7 +183,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-protot
 4. **SSH 无 `first_log_attached/first_log_line_applied`**：按源码设计仅 serial 会话订阅串口日志流并输出该指标；SSH 走 PTY 终端流，附着与日志增长以 `sessions_confirmed`、`ssh-exec`、snapshot/transcript 证明（§4.3）。
 5. **慢启动为包装器模拟**：明确标注为 `payload-slow` 包装器人为延迟，不是 Host 真实慢启动；慢启动轮点击 retry 时 `ensure_host` 正在等待包装器启动，重试后 Host 仍按 release 时间就绪（重试令牌被成功吸收）；真实重试恢复闭环由 §4.7 的真实管道占用失败轮提供。失败轮 `holderAliveAtRelease` 原始字段有写后采样竞态（记录为不采用，以 aliveBefore=true 与 226ms 内退出为准）。
 6. **UI 视觉未验证**：按任务约束不截图；banner 文本/自动撤下/诊断面板行内容、骨架布局等仅由 `STARTUP_METRICS`（`diagnostics_open`/`retry`/`host_error`）、帧重绘、源码与现有单测、headless `r1-startup` 树佐证，不能替代真实窗口视觉验收。
-7. **官方覆盖安装受阻**：见 §3；未杀 owner 进程、未反复重试，待 owner 关闭后补装。
+7. **官方覆盖安装首次受阻、后补做完成**：短验阶段首次尝试因 owner 运行中的明窗锁定而 exit 1（未杀进程、未反复重试）；owner 关闭明窗与 Host 后已于 2026-12-23 13:46 补做成功，核对见 §3.1。
 8. **harness 一处自纠**：快速重开轮的临时脚本空闲轮询把 alive 判空写反，导致该轮 JSON 的 `idle` 字段无效；已改用独立 `home-idle` 轮次精确测量（§4.5），并在 `reuse-idle-summary.txt` 明示不采用。
 
 ---
@@ -177,7 +192,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-protot
 
 - **临时路径清理**：`D:\rune-startup-validate\`（`home-*`、`runs\`、`logs\`、`headless\`、`install\`、`install.rune-backup-20261223-131429`、`shortcuts\`、`payload-slow\`、`pipe-holder.exe`、`SlowNode.cs`、辅助 ps1 等）已整体删除；删除前已将 43 个小文本日志复制到 `evidence/startup-exp/logs/`。验证结果见 `logs/cleanup-check.txt`。
 - **进程/窗口/端口**：短验结束后无任何隔离 `明窗.exe`/Node Host/ssh/pipe-holder 进程、无测试窗口、无隔离端口/发现文件残留；owner 的真实 `明窗.exe` pid 38060、Host 12092、MCP 代理 33600/40636/7640 均在且未被操作（短验前后一致）。
-- **官方安装/备份未触旧**：官方 `Skylight` 目录仍为旧 version（sourceHead `65a8c1d…`、exe `bb3fa9d5…`），既有备份列表不变；本次失败未产生新备份、未改旧安装。
+- **官方安装/备份**：短验阶段官方 `Skylight` 目录保持旧版（sourceHead `65a8c1d…`、exe `bb3fa9d5…`），既有 9 个备份不变；owner 关窗后补做覆盖安装（§3.1）：旧目录整体移入 `Skylight.rune-backup-20261223-134644`（保留旧 65a8c1d/bb3fa9d5 与 1046 文件），新安装为 9b85fdc/f4a452fb，备份共 10 个。
 - **旧入口/旧路径残留**：正式包无 Electron/`shell`/`_node-prod`/staging；`r1-startup` headless 树无“正在启动/等待/暂无/已连接/本地服务”旧等待页或空态文案（仅骨架、“恢复中”、禁用操作）；Host 空闲退出只删除自己的锁与 `host-<pid>-*.json`，本次实测退出后目录只剩布局文件（无残留锁/发现）。
 - **产品代码零改动**：`git diff 9b85fdc HEAD -- app host mcp scripts deliverables/rune-prototype/app` 为空（本次仅新增证据/README）。
 
@@ -190,13 +205,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-protot
 - **长时间稳定性**：只做 3–17.6s 短窗口与最长 ~58.7s 空闲等待，未做小时级稳定性、反复开关压力或高负载/多会话并发；未验证真实 >10s 的 Host 自身慢启动（4.6 为模拟，4.7 为启动失败+重试）。
 - **UI 视觉/真人输入**：不截图；未真人点击/键盘输入（`--window-script` + Win32 WM_CLOSE/只读观测）；DPI 缩放、多显示器、主题/外观、banner 精确几何与文案视觉、诊断面板滚动/复制等未验证。
 - **布局边界**：有效选中+不存在选中、有效与不存在分栏恢复/对账已测；**存在且有效的 split 双栏实时渲染**、损坏布局文件的降级回退仅依赖源码/现有单测，未在真实窗口覆盖。
-- **安装**：临时目录安装的备份/快捷方式/拒绝覆盖/文件一致性已验证；临时安装目录内 exe 与 payload 同 SHA256 但未从临时安装目录再次启动（短验直接用 payload 同 SHA 可执行文件，按选项 B）；官方覆盖安装未完成（待 owner 关窗）。
+- **安装**：临时目录安装的备份/快捷方式/拒绝覆盖/文件一致性已验证；临时安装目录内 exe 与 payload 同 SHA256 但未从临时安装目录再次启动（短验直接用 payload 同 SHA 可执行文件，按选项 B）；官方覆盖安装已于 2026-12-23 13:46 补做并核对（§3.1），**补做后未启动安装目录的真实窗口/Host（按 owner 要求不自动弹窗），新版本首次启动未在补做后复测**。
 - **指标口径**：`first_frame_presented` 为 Rune 首次 `on_frame_presented`；`first Drawn` 为帧日志首个 Drawn 编码帧；两者与 `FIRST_SCREEN_MS` 口径不同，均在 §4/§5 分列，不混用。
 
 ---
 
 ## 9. 证据文件索引（`logs/`）
 
-- 汇总：`build-package.txt`、`install-temp.txt`、`cold-summary.txt`、`layout-summary.txt`、`attach-summary.txt`、`reuse-idle-summary.txt`、`slow-simulation-summary.txt`、`fail-recovery-summary.txt`、`r1-startup-headless.txt`、`r1-startup-tree-excerpt.json`、`cleanup-check.txt`
+- 汇总：`build-package.txt`、`install-temp.txt`、`official-install.txt`、`cold-summary.txt`、`layout-summary.txt`、`attach-summary.txt`、`reuse-idle-summary.txt`、`slow-simulation-summary.txt`、`fail-recovery-summary.txt`、`r1-startup-headless.txt`、`r1-startup-tree-excerpt.json`、`cleanup-check.txt`
 - 原始 STARTUP_METRICS/帧日志（已规范化 LF/UTF-8，无 NUL）：`raw-cold-1..3.{stderr.log,frames.csv}`、`raw-layout-1..3.*`、`raw-attach.*`、`raw-reuse-run1..3.*`、`raw-idle-runA|B.*`、`raw-slow.*`（含 window-script.json/stdout）、`raw-fail.*`（含 window-script.json/stdout）。
 - 复核文档索引见同目录 [README.md](README.md)。

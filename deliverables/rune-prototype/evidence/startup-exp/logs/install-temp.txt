@@ -24,3 +24,4 @@
    旧安装未被改动：VERSION sourceHead=65a8c1d08f29de521c84f9bfdbdde3d0b8773bc5，明窗.exe sha256=bb3fa9d590a789e71e8924d5e1aa5d2bb0040eb1473b0f21b10a8dbf8b429d69，
    既有备份仍为 20261222-* 与 20261223-022749/103449（本次失败未产生新备份）。
    状态：被 owner 运行中的明窗锁定、待 owner 关闭后重试；按协调者指示未反复重试、未杀进程。
+   （后续 owner 关闭明窗后已于 2026-12-23 13:46 补做完成，见 official-install.txt 与 VALIDATION.md §3.1。）
