@@ -1,0 +1,28 @@
+✖ S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 → 烧录/校验/恢复监听/启动日志 (134.7219ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 0
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 545.9747
+
+✖ failing tests:
+
+test at test\device-lifecycle-stage2.test.mjs:254:1
+✖ S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 → 烧录/校验/恢复监听/启动日志 (134.7219ms)
+  AssertionError [ERR_ASSERTION]: {"ok":false,"error":{"code":"device/ambiguous","message":"烧录窗口目标身份或连接代次已变化，已中止"},"executed":false,"verification":"skipped","exitCode":null,"device":"offline","deviceRecovery":{"state":"waiting-device","path":"COM9","recovered":false,"pending":true,"autoRecover":true,"reason":"resumed","device":"offline","sessionId":"serial-log-1","port":"COM9"},"sessionId":"serial-log-1","port":"COM9","outcome":"not-executed","retry":{"auto":false},"flashId":"flash-0f118956-16cb-4352-81f1-ebeebfeedaae","fingerprint":{"format":"bin","sourceElfSha256":null,"sourceElfSize":null,"imageSha256":"e53b91e37c170fc25746d356ae5dc1d982820deee4389b1ccb295800e7fa255b","imageSize":8,"offset":"0x10000","partition":null,"chip":"esp32s3","flashParams":null,"mapping":null,"chipObserved":null}}
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/AppData/Local/Temp/vendace-r3-basecheck/test/device-lifecycle-stage2.test.mjs:326:10)
+      at async Test.run (node:internal/test_runner/test:1208:7)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }

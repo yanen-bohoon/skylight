@@ -1,0 +1,3 @@
+PASS B2 跨close后按ref.rawByteOffset与ref.offsetBytes取回该行: {"ref":{"sessionId":"serial-log-1","at":"2027-01-15T08:00:00.000Z","source":"serial","lineCursor":2,"offsetBytes":53,"rawByteOffset":17},"txt":"I (5) boot: RX ready persisted\r\n","archFirstLine":"{\"t\":1798151555905,\"s\":\"rx\",\"x\":\"I (5) boot: RX ready persisted\\n\"}"}
+PASS serial_read offsetBytes 在 stdio 与 RPC 均读回 boot 归档行: {"viaStdio":"no callStdio in harness","rpcOk":true,"rpcHasBoot":true}
+PASS B4 两次失败open残留boot缓存不污染第三次成功会话: {"f1ok":false,"f2ok":false,"afterFailEvents":["online"],"boots":[{"sid":"serial-log-3","ref":{"sessionId":"serial-log-3","at":"2027-01-15T08:00:00.000Z","source":"serial","lineCursor":1,"offsetBytes":0,"rawByteOffset":0}}]}

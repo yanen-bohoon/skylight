@@ -1,0 +1,6 @@
+command: C:\Program Files\nodejs\npm.cmd test (real npm.cmd via temp wrapper cmd.exe, working dir C:\Users\Administrator\orca\workspaces\dsh-io-workbench\vendace)
+node version: v24.15.0
+start: 2026-12-24T22:23:17+00:00
+exit_code: 124 (124 = killed by timeout after 900s)
+end: 2026-12-24T22:38:17+00:00
+elapsed_seconds: 900

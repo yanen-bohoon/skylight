@@ -208,6 +208,12 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   首次连接、普通拔插、物理断线、USB 重枚举/换 COM 迁移、烧录挂起恢复、烧录复位/独立 reset 仅凭离线或时长
   不得计 `wakeups`；`online`/`migrated` 事件自身的 `details.wakeup` 恒为 `false`，只是连接段标记。
   `sleep-enter`/`wake-boot` 事件各带 `evidenceRefs`（`sessionId`/`lineCursor`/`offsetBytes`/`rawByteOffset`/`at`）。
+  重连 `open()`/`setSignals()` 窗口（早于会话 `connected` 状态）到达的 ROM 唤醒横幅会先投递新代次
+  `state:'connected'`（`presence:'online'`）再投递窗口内缓存的数据帧，使 `wake-boot` 落在新 `bootEpoch` 的
+  `online`/`migrated` 之后；证据层同时把 `presence:'offline'` 窗口的启动/深睡行先暂存（按 `sessionId`/`generation`
+  归属校验，失败 open 或异会话不残留）并在 `online`/`migrated` 后补记。周期推导对持久化序列中排在紧邻重连
+  `online`/`migrated` 之前的 `wake-boot`（前一序列为 `sleep-enter` 后的 `offline`）兜底确认一次，但跨任何额外
+  断线/重连/reset/边界则不偷接。
   `physicalSleep` 只由设备侧深睡证据推导（本在线段观测到 `sleep-enter` 日志才为 `true`，普通拔插/断线为
   `false`），非物理离线（`nonPhysicalOffline:true`，如烧录窗口中止恢复）以 `non-physical-offline` 收束。
   只有 `sleep-enter` 缺 `wake-boot`、只有 `wake-boot` 缺 `sleep-enter`、或完全无设备侧证据时不增加

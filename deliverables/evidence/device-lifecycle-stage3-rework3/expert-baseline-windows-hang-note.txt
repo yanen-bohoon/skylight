@@ -1,0 +1,1 @@
+killed-after-hang-at-427-tests (stalled >12 min in device-lifecycle-stage2-rework after 阻断1)

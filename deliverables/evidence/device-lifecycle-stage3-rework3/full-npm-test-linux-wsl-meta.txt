@@ -1,0 +1,7 @@
+command: npm test (WSL Linux native node, package.json script: node --test --test-isolation=none "test/*.test.mjs")
+node: v24.15.0 (/home/yanen/.local/node-v24.15.0-linux-x64/bin/node)
+uname: Linux DESKTOP-2R8PTOK 6.18.40.1-microsoft-standard-WSL2 #1 SMP PREEMPT_DYNAMIC Fri Jul 31 22:12:15 UTC 2026 x86_64 x86_64 x86_64 GNU/Linux
+start: 2026-12-24T22:39:00+00:00
+exit_code: 1 (124 = timeout)
+end: 2026-12-24T22:48:28+00:00
+elapsed_seconds: 568

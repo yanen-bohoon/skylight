@@ -1,0 +1,70 @@
+[ensure-electron] 已就绪：C:\repo\node_modules\electron\dist\electron.exe
+[ensure-electron] C:\repo\node_modules\electron\dist\electron.exe 缺失或 dist/version 不符，调用 electron/install.js 补齐…
+[ensure-electron] 已就绪：C:\repo\node_modules\electron\dist\electron.exe
+[ensure-electron] 已装版本 45.7.0 ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] C:\repo\node_modules\electron\dist\electron.exe 缺失或 dist/version 不符，调用 electron/install.js 补齐…
+[ensure-electron] 已就绪：C:\repo\node_modules\electron\dist\electron.exe
+[ensure-electron] 已装版本 45.7.0 ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 45.7.0 ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] electron 未安装（生产安装或缺 devDependencies），跳过
+[ensure-electron] 已装版本 45.7.0 ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 命令失败：npm.cmd install --no-save --ignore-scripts electron@44.12.2（错误 ENOENT）
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+✔ 版本一致 + 二进制在 → 不调用安装，结果 ok (2.8579ms)
+✔ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.663ms)
+✔ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.781ms)
+✔ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.5588ms)
+✔ node_modules/electron 缺失 → 「未安装…跳过」容忍分支，退出 0 (0.7686ms)
+✔ npm 启动失败（ENOENT）→ 结果失败，文案含命令与错误码，不误报成版本不对 (0.9292ms)
+✔ 真实子进程：假工程 + 假 npm.cmd 退出 1 → 子进程真起来、失败文案是命令失败而非版本不对 (99.7175ms)
+✔ instanceIsolationRefusal: 单独 --instance 落在默认根时拒绝，显式根放行 (1.7385ms)
+✔ createMainHost: 单独 --instance 在默认存储根拒绝，且不跑迁移/拿锁/写目录 (12.0464ms)
+✔ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (5.3829ms)
+✔ 入口: 单独 --instance 退出 1，默认存储根一个文件都不写 (462.1007ms)
+✔ 触发路径: 不隔离时 launcher 偏好迁移确实写隔离外的默认位置 (10.9207ms)
+✔ 隔离实例: 启动不迁移 launcher 偏好，隔离外目录逐字节不变 (517.19ms)
+✔ package.json declares the Rune entry, exports, and files contract (2.1928ms)
+✔ B7: package scripts and files never lead back to the retired Electron frontend (2.5461ms)
+✔ locale metadata is complete in English and Chinese and points at the detail document (1.1814ms)
+✖ icon.svg is a small, well-formed SVG asset (1.5729ms)
+✔ docs/DETAIL.md exists and states the read-only port-discovery scope and privacy boundary (0.9122ms)
+✔ 已删旧插件入口不得回流 (28.4854ms)
+ℹ tests 19
+ℹ suites 0
+ℹ pass 18
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1426.8231
+
+✖ failing tests:
+
+test at test\manifest.test.mjs:98:1
+✖ icon.svg is a small, well-formed SVG asset (1.5729ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /viewBox="0 0 36 36"/. Input:
+  
+  '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">\n' +
+    '  <title>明窗 Skylight</title>\n' +
+    '  <rect width="256" height="256" rx="56" fill="#1B1B1C"/>\n' +
+    '  <g transform="translate(30 30) scale(5.44444)">\n' +
+    '    <path d="M4.4 25C4 24.3 4 23.7 4.3 22.3L6.8 10.6C7.4 7.8 9 6.4 11.9 6.4H27.9C30.7 6.4 32.1 8.1 31.5 10.9L28.4 25.4C27.8 28.2 26.2 29.6 23.3 29.6H19.9" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>\n' +
+    '    <path d="M19 11H27L22.49 19H19.9L18.96 15.95Q18.65 14.95 17.98 15.75L15.25 19H13.26ZM5 30.5L11.82 21H15.72Q16.15 21 16.42 20.67L17.78 19.05L18.18 20.35Q18.38 21 19.05 21H21.36L16 30.5Z" fill="#FFFFFF"/>\n' +
+    '  </g>\n' +
+    '</svg>\n'
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/manifest.test.mjs:109:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">\n  <title>明窗 Skylight</title>\n  <rect width="256" height="256" rx="56" fill="#1B1B1C"/>\n  <g transform="translate(30 30) scale(5.44444)">\n    <path d="M4.4 25C4 24.3 4 23.7 4.3 22.3L6.8 10.6C7.4 7.8 9 6.4 11.9 6.4H27.9C30.7 6.4 32.1 8.1 31.5 10.9L28.4 25.4C27.8 28.2 26.2 29.6 23.3 29.6H19.9" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>\n    <path d="M19 11H27L22.49 19H19.9L18.96 15.95Q18.65 14.95 17.98 15.75L15.25 19H13.26ZM5 30.5L11.82 21H15.72Q16.15 21 16.42 20.67L17.78 19.05L18.18 20.35Q18.38 21 19.05 21H21.36L16 30.5Z" fill="#FFFFFF"/>\n  </g>\n</svg>\n',
+    expected: /viewBox="0 0 36 36"/,
+    operator: 'match',
+    diff: 'simple'
+  }

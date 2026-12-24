@@ -1,0 +1,127 @@
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] electron 未安装（生产安装或缺 devDependencies），跳过
+[ensure-electron] 已装版本 (缺失) ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 命令失败：npm.cmd install --no-save --ignore-scripts electron@44.12.2（错误 ENOENT）
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (7.4183ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (3.0821ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (4.1453ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (2.825ms)
+✔ node_modules/electron 缺失 → 「未安装…跳过」容忍分支，退出 0 (1.5143ms)
+✔ npm 启动失败（ENOENT）→ 结果失败，文案含命令与错误码，不误报成版本不对 (4.329899ms)
+﹣ 真实子进程：假工程 + 假 npm.cmd 退出 1 → 子进程真起来、失败文案是命令失败而非版本不对 (0.2791ms) # SKIP
+ℹ tests 7
+ℹ suites 0
+ℹ pass 2
+ℹ fail 4
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 0
+ℹ duration_ms 237.143195
+
+✖ failing tests:
+
+test at test/ensure-electron.test.mjs:59:1
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (7.4183ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly deep-equal:
+  + actual - expected
+  
+  + [
+  +   {
+  +     args: [
+  +       'install',
+  +       '--no-save',
+  +       '--ignore-scripts',
+  +       'electron@44.12.2'
+  +     ],
+  +     command: 'npm.cmd'
+  +   }
+  + ]
+  - []
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/ensure-electron.test.mjs:61:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.start (node:internal/test_runner/test:1096:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:385:17) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: [Array],
+    expected: [],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at test/ensure-electron.test.mjs:66:1
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (3.0821ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /node(\.exe)?$/. Input:
+  
+  'npm.cmd'
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/ensure-electron.test.mjs:69:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async startSubtestAfterBootstrap (node:internal/test_runner/harness:385:3) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 'npm.cmd',
+    expected: /node(\.exe)?$/,
+    operator: 'match',
+    diff: 'simple'
+  }
+
+test at test/ensure-electron.test.mjs:75:1
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (4.1453ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  false !== true
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/ensure-electron.test.mjs:77:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/ensure-electron.test.mjs:89:1
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (2.825ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /45\.7\.0/. Input:
+  
+  '[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2'
+  
+      at TestContext.<anonymous> (file:///mnt/c/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/ensure-electron.test.mjs:104:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '[ensure-electron] 重装失败：已装版本 (缺失) ≠ 固定 44.12.2',
+    expected: /45\.7\.0/,
+    operator: 'match',
+    diff: 'simple'
+  }
