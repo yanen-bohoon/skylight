@@ -2594,9 +2594,11 @@ export class SerialSession {
       this.#settlePresenceWaiters();
       return;
     }
-    // A viewer must see the last received lines before the state frame that
-    // ends the session, otherwise the pane looks empty right after a burst.
-    this.#flushDataFrame();
+    // 首次 open / 重连成功时，打开窗口（open / setSignals）内到达的 ROM 横幅属于新一代次上线后的字节，
+    // 必须先发 state:'connected'（presence:'online'）再 flush 缓存的合并 data 帧，保证证据层在新 epoch 落盘。
+    // 其余状态（尤其是结束会话/进入离线的状态）保持先 flush 旧行再发 state，避免行排到结束状态之后。
+    const connectedTransition = state === 'connected';
+    if (!connectedTransition) this.#flushDataFrame();
     this.#state = state;
     const nowMs = Date.now();
     // 同一毫秒内多次状态变化时把帧时间戳单调递增 1ms，保证证据层事件顺序可排序。
@@ -2615,6 +2617,7 @@ export class SerialSession {
     // 先记录本次状态迁移对应的 presence 事件，再 settle waiter：同一 tick 的
     // 迁移若满足等待条件，事件优先于关闭/超时返回。
     this.#recordPresenceEvent(state, code);
+    if (connectedTransition) this.#flushDataFrame();
     this.#settlePresenceWaiters();
   }
 
