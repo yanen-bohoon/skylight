@@ -248,6 +248,10 @@ export class SerialSession {
   // 丢行账本：两种口径都只在这里累加与查询。顺序是口径的一半——先落盘、
   // 再进环（见 #appendLines），所以归档数只在「挤出且已落盘」时结算。
   #ledger = new DroppedLineLedger();
+  // 行游标（1 起）→ 该行首字节在原始 RX 逻辑流中的起始字节偏移（不含换行符）。
+  #lineStreamOffsets = new Map();
+  #nextStreamByteOffset = 0;
+  #lastStateFrameAt = 0;
   #dataFlushTimer = null;
   #statsLastAt = 0;
   #statsLastBytes = 0;
@@ -398,6 +402,13 @@ export class SerialSession {
     return this.#generation;
   }
 
+  /** 最近一次非烧录挂起的物理掉线/迁移重连原因（供证据层区分烧录恢复与真实离线）。 */
+  getLossCause() {
+    return this.#lastLossCause ?? null;
+  }
+
+  #lastLossCause = null;
+
   /**
    * 唯一可信身份快照：会话持有的稳定身份与实际打开的端口路径成对绑定。
    * 外部动作（probe/erase/flash）每次调用前都用它核对目标，防止「探测后换设备」。
@@ -466,6 +477,15 @@ export class SerialSession {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * 第三阶段：按行游标查该行在原始 RX 字节流中的起始字节偏移（EvidenceRef.rawByteOffset）。
+   * 在行组装源头记录，含跨帧断行/多字节 UTF-8 的精确字节位置；找不到返回 null。
+   */
+  getLineRawByteOffset(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    return this.#lineStreamOffsets.get(lineCursor) ?? null;
   }
 
   /**
@@ -693,6 +713,7 @@ export class SerialSession {
     this.#reconnectAttempt = 0;
     this.#lossAnnounced = false;
     this.#onlineAnnounced = false;
+    this.#lastLossCause = 'flash-suspension-abort';
     this.#enterWaitingDevice(message);
     return this.#state;
   }
@@ -723,6 +744,7 @@ export class SerialSession {
     }
     if (resolved === null) {
       this.#suspendedForFlash = false;
+      this.#lastLossCause = 'flash-recovery-unverified';
       const error = new SerialSessionError(DEVICE_OFFLINE, '设备离线，等待重新出现');
       this.#enterWaitingDevice(error.message);
       throw error;
@@ -1313,6 +1335,7 @@ export class SerialSession {
    */
   async noteDeviceLost(reason = '烧录期间设备离线') {
     const message = typeof reason === 'string' && reason.length > 0 ? reason : '烧录期间设备离线';
+    this.#lastLossCause = 'device-lost';
     if (this.#manualClose || this.#closing) return this.#state;
     if (this.#suspendedForFlash) {
       this.#suspendedForFlash = false;
@@ -1530,6 +1553,21 @@ export class SerialSession {
         state: 'disconnected',
       });
     }
+    // 边界顺序：歧义目标、已中止信号、持久 error 状态都先于 afterCursor 窗口扫描拒绝。
+    if (this.#state === 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The line wait was aborted');
+    }
+    if (this.#state === 'error') {
+      const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : (this.#lastErrorCode ?? DEVICE_OFFLINE);
+      throw new SerialSessionError(code, `Session ${this.id} is in error state`, {
+        status: 'session-error',
+        state: 'error',
+        sessionId: this.id,
+      });
+    }
     let baseline = this.#totalLines;
     if (afterCursor !== undefined) {
       baseline = afterCursor;
@@ -1555,12 +1593,6 @@ export class SerialSession {
         if (!this.#lineMatches(lines[index], contains)) continue;
         return this.#lineWaitHit(lines[index], cursor, startedAt, afterCursor);
       }
-    }
-    if (this.#state === 'ambiguous') {
-      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
-    }
-    if (signal?.aborted === true) {
-      throw new SerialSessionError('session/aborted', 'The line wait was aborted');
     }
     const waiter = { kind: 'line', contains, afterCursor: baseline, startedAt };
     return this.#waitWithPresencePrimitive({
@@ -1601,15 +1633,27 @@ export class SerialSession {
   #lineGapsFor(afterCursor) {
     const gaps = [];
     if (Number.isInteger(afterCursor)) {
-      const { lines, firstSeq } = this.#lineWindow();
-      if (lines.length > 0 && afterCursor + 1 < firstSeq) {
+      const { firstSeq } = this.#lineWindow();
+      if (afterCursor + 1 < firstSeq) {
+        // 区间账本：只统计 (afterCursor, firstSeq) 缺口区间内的行去向，
+        // 不把会话历史累计 archivedLines/droppedLines 冒充本区间值。
+        // 区间账本：统计 (afterCursor, firstSeq) 缺口区间行数（与 afterCursor 语义一致），
+        // 真丢取该区间对应份额，其余为已归档可补回，二者之和恒等于区间行数。
+        const fromCursor = afterCursor + 1;
+        const toCursor = firstSeq - 1;
+        const count = toCursor - fromCursor + 1;
         const figure = this.#dropFigure();
+        const retained = this.#buffer.getStats().lines;
+        const evictedTotal = Math.max(0, this.#totalLines - retained);
+        const beforeGapEvicted = Math.max(0, evictedTotal - count);
+        const lostLines = Math.max(0, Math.min(count, figure.droppedLines - beforeGapEvicted));
         gaps.push({
           reason: 'dropped-lines',
-          fromCursor: afterCursor + 1,
-          toCursor: firstSeq - 1,
-          archivedLines: figure.archivedLines,
-          lostLines: figure.droppedLines,
+          fromCursor,
+          toCursor,
+          count,
+          archivedLines: count - lostLines,
+          lostLines,
         });
       }
     }
@@ -1869,8 +1913,8 @@ export class SerialSession {
     // 先收原始字节、再装配行：boot log 的第一包不能在分帧前漏出 raw 管线。
     // 同步入队，raw 的任何异常都不许挡住串口读与行落盘（§4.5 失败隔离）。
     this.#appendRaw(chunk);
-    const lines = this.#assembler.push(chunk, Date.now());
-    if (lines.length > 0) this.#appendLines(lines, { coalesce: true });
+    const lines = this.#assembler.pushWithOffsets(chunk, Date.now());
+    if (lines.length > 0) this.#appendLines(lines, { coalesce: true, stripByteOffset: true });
   }
 
   #appendRaw(chunk) {
@@ -1926,6 +1970,7 @@ export class SerialSession {
    */
   #handleTransportLoss(message, releaseTransport = false) {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
+    this.#lastLossCause = 'transport-closed';
 
     this.#generation += 1;
     this.#reconnectGeneration += 1;
@@ -2162,10 +2207,16 @@ export class SerialSession {
       }
     }
     if (this.#state === 'error') {
-      const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : DEVICE_OFFLINE;
+      const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : (this.#lastErrorCode ?? DEVICE_OFFLINE);
       for (const waiter of waiters) {
         if (waiter.kind === 'online') {
           waiter.reject(new SerialSessionError(code, `Session ${this.id} is offline`));
+        } else if (waiter.kind === 'line') {
+          waiter.reject(new SerialSessionError(code, `Session ${this.id} is in error state`, {
+            status: 'session-error',
+            state: 'error',
+            sessionId: this.id,
+          }));
         }
       }
     }
@@ -2316,8 +2367,8 @@ export class SerialSession {
   }
 
   #flush() {
-    const lines = this.#assembler.flush(Date.now());
-    if (lines.length > 0) this.#appendLines(lines, { coalesce: true });
+    const lines = this.#assembler.flushWithOffsets(Date.now());
+    if (lines.length > 0) this.#appendLines(lines, { coalesce: true, stripByteOffset: true });
   }
 
   #flushFlashOutput() {
@@ -2339,8 +2390,35 @@ export class SerialSession {
     })));
   }
 
-  #appendLines(lines, { coalesce = false } = {}) {
+  #appendLines(lines, { coalesce = false, stripByteOffset = false } = {}) {
     const firstCursor = this.#totalLines + 1;
+    // 记录每个设备行游标对应的原始 RX 字节流偏移：优先用装配器源头给出的 byteOffset，
+    // 合成行（tx/flash/agent 无 RX byteOffset）记当前逻辑流游标位置。
+    for (let index = 0; index < lines.length; index += 1) {
+      const byteOffset = lines[index]?.byteOffset;
+      const cursor = firstCursor + index;
+      if (Number.isSafeInteger(byteOffset) && byteOffset >= 0) {
+        this.#lineStreamOffsets.set(cursor, byteOffset);
+        this.#nextStreamByteOffset = Math.max(this.#nextStreamByteOffset, byteOffset + Buffer.byteLength(lines[index].text ?? '', 'utf8'));
+      } else if (lines[index]?.source === 'flash' || lines[index]?.source === 'agent' || lines[index]?.kind === 'tx') {
+        continue; // 非 RX 原始字节行不占 RX 字节流偏移。
+      } else {
+        this.#lineStreamOffsets.set(cursor, this.#nextStreamByteOffset);
+      }
+    }
+    if (stripByteOffset) {
+      // 行对象本身保持既有白名单字段（不外泄内部 byteOffset 到快照/持久化行格式）；
+      // 字节偏移已在上方按游标记入 #lineStreamOffsets。
+      for (let index = 0; index < lines.length; index += 1) {
+        const { byteOffset: _ignored, ...rest } = lines[index];
+        lines[index] = rest;
+      }
+    }
+    while (this.#lineStreamOffsets.size > 100000) {
+      const oldestKey = this.#lineStreamOffsets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#lineStreamOffsets.delete(oldestKey);
+    }
     // 落盘先行：这一行能不能留下，只取决于磁盘，不取决于后面有没有人订阅。
     this.#persistLines(lines, firstCursor);
     const bytes = [];
@@ -2498,6 +2576,13 @@ export class SerialSession {
     });
   }
 
+  #lossCauseForFrame(state) {
+    if (state === 'waiting-device' || state === 'reconnecting' || state === 'disconnected') {
+      return this.#lastLossCause ?? 'transport-closed';
+    }
+    return null;
+  }
+
   #setState(state, message, code) {
     if (this.#state === state && message === undefined) {
       this.#settlePresenceWaiters();
@@ -2513,7 +2598,11 @@ export class SerialSession {
     // ends the session, otherwise the pane looks empty right after a burst.
     this.#flushDataFrame();
     this.#state = state;
-    const frame = { type: 'state', state };
+    const nowMs = Date.now();
+    // 同一毫秒内多次状态变化时把帧时间戳单调递增 1ms，保证证据层事件顺序可排序。
+    this.#lastStateFrameAt = nowMs > this.#lastStateFrameAt ? nowMs : this.#lastStateFrameAt + 1;
+    const frame = { type: 'state', state, at: this.#lastStateFrameAt };
+    if (this.#lossCauseForFrame(state) !== null) frame.lossCause = this.#lossCauseForFrame(state);
     if (message !== undefined) frame.message = message;
     if (code !== undefined) frame.code = code;
     // Additive presence metadata so the panel can show the migrated path,

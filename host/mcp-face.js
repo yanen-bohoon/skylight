@@ -767,7 +767,14 @@ export function toolArgumentProblem(tool, args) {
     if (!hasPort && !hasStableId) return 'missing required argument port or stableId';
     return null;
   }
+  if (tool?.name === 'serial_status') {
+    const scalar = debugScalarProblem(tool.inputSchema, args);
+    if (scalar !== null) return scalar;
+  }
   if (tool?.name === 'serial_read') {
+    if (args.maxBytes !== undefined && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
+      return 'argument maxBytes must be an integer between 1 and 1048576';
+    }
     if (args.maxLines !== undefined && (!Number.isInteger(args.maxLines) || args.maxLines <= 0)) {
       return 'argument maxLines must be a positive integer';
     }

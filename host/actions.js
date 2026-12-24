@@ -1250,8 +1250,12 @@ function truncateUtf8ToBytes(text, maxBytes) {
   return bytes.subarray(0, end).toString('utf8');
 }
 
+const SERIAL_READ_DEFAULT_MAX_BYTES = 8192;
+
 export async function runSerialRead(ctx) {
-  const { sessionId, cursor, maxBytes, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  const { sessionId, cursor, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  // 默认 maxBytes 与 schema/文档统一为 8192（活跃行模式与 offsetBytes 归档模式同口径）。
+  const maxBytes = ctx.params.maxBytes === undefined ? SERIAL_READ_DEFAULT_MAX_BYTES : ctx.params.maxBytes;
   // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
   if (offsetBytes !== undefined) {
     const archive = ctx.services.logs?.archive;

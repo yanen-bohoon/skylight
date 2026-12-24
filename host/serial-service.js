@@ -145,6 +145,7 @@ export class SerialLogService {
   #sessionOpenedListeners = new Set();
   #sessionGapListeners = new Set();
   #lineCursors = new Map();
+  #dropLedgers = new Map();
   #catalogGapActive = false;
   #lineTaps = new Map();
   #presenceTimer = null;
@@ -299,6 +300,8 @@ export class SerialLogService {
       ports = await this.#scanner.list();
     }
     if (!Array.isArray(ports)) return [];
+    // 目录枚举缺口的唯一闭合条件：下一次成功扫描（与任意行到达无关）。
+    this.#clearCatalogGap();
     this.#notePortObservation(ports);
     return ports;
   }
@@ -447,7 +450,7 @@ export class SerialLogService {
         if (frame[key] !== undefined) data[key] = frame[key];
       }
       this.#publish('session.presence', data);
-      this.#emitSessionPresence(sessionId, next.presence, data.reason);
+      this.#emitSessionPresence(sessionId, next.presence, data.reason, { at: this.#now(), lossCause: frame.lossCause });
       return;
     }
     // T5（设备消失/写失败）：会话已落成 `error`，投影此刻就是 error。
@@ -459,7 +462,7 @@ export class SerialLogService {
         session: projection,
         error: { code, message: frame.message ?? code },
       });
-      this.#emitSessionPresence(sessionId, 'offline', code);
+      this.#emitSessionPresence(sessionId, 'offline', code, { at: this.#now(), lossCause: frame.lossCause });
     }
   }
 
@@ -1245,13 +1248,15 @@ export class SerialLogService {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
       }
       if (writer !== null) this.#logWriters.set(sessionId, writer);
+      // 与落盘同理：先挂行观测钩子再 open()，打开瞬间到达的启动日志也进入证据时间线；
+      // 此时行游标从当前 totalLines 起算、忽略 attach 时的历史 snapshot，不会重复也不会漏行。
+      this.#attachLineTap(sessionId, session);
       // 离线可建会话：open() 返回 preserved waiting-device 时仍算打开成功，
       // 保留 id、日志与订阅，由 Host 自动恢复。
       await session.open();
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
       }
-      this.#attachLineTap(sessionId, session);
       this.#startPresenceWatch();
       const info = typeof session.getInfo === 'function' ? session.getInfo() : {};
       // 会话在 open 里才解析出真实端口；补一次 meta，不拖慢落盘。
@@ -2437,9 +2442,19 @@ export class SerialLogService {
         offsetBytes = null;
       }
     }
-    const rawByteOffset = detail?.raw?.available === true && Number.isInteger(detail.raw.streamBytes)
-      ? detail.raw.streamBytes
-      : null;
+    let rawByteOffset = null;
+    // 仅当 raw.bin 可用且未发生 raw 丢块时才给出 rawByteOffset：此时逻辑 RX 流偏移与 raw.bin
+    // 文件偏移一一对应，serial_raw_read(byteOffset: rawByteOffset) 能取回该行；raw 有缺口时映射
+    // 不再成立，宁可不给引导偏移（不提供错误坐标）。
+    if (detail?.raw?.available === true && (detail.raw.lostBytes ?? 0) === 0
+      && Number.isInteger(lineCursor) && typeof context?.session?.getLineRawByteOffset === 'function') {
+      try {
+        const value = context.session.getLineRawByteOffset(lineCursor);
+        if (Number.isSafeInteger(value) && value >= 0) rawByteOffset = value;
+      } catch {
+        rawByteOffset = null;
+      }
+    }
     for (const listener of [...this.#lineListeners]) {
       try {
         listener({
@@ -2467,7 +2482,7 @@ export class SerialLogService {
     }
   }
 
-  #emitSessionPresence(sessionId, presence, reason) {
+  #emitSessionPresence(sessionId, presence, reason, extra = null) {
     if (this.#sessionPresenceListeners.size === 0) return;
     const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
     const detail = entry === null ? { sessionId } : this.#timelineDetailOf(sessionId, entry.session, entry);
@@ -2478,6 +2493,8 @@ export class SerialLogService {
           sessionId,
           presence,
           ...typeof reason === 'string' && reason !== '' ? { reason } : {},
+          ...extra !== null && Number.isFinite(extra.at) ? { at: extra.at } : {},
+          ...extra !== null && typeof extra.lossCause === 'string' ? { lossCause: extra.lossCause } : {},
         });
       } catch {
         // Presence listeners are best effort.
@@ -2542,6 +2559,10 @@ export class SerialLogService {
     const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
     const initialStats = typeof session.getStats === 'function' ? session.getStats() : null;
     this.#lineCursors.set(sessionId, Number.isInteger(initialStats?.totalLines) ? initialStats.totalLines : 0);
+    this.#dropLedgers.set(sessionId, {
+      lost: Number.isInteger(initialStats?.droppedLines) ? initialStats.droppedLines : 0,
+      archived: Number.isInteger(initialStats?.archivedLines) ? initialStats.archivedLines : 0,
+    });
     // 状态帧与日志行共用这一个订阅（单接缝、单摘除路径）：再挂第二个订阅只会让
     // 每帧多走一遍回调，也让「关闭成功/dispose 摘除」出现第二份容易漏掉的状态。
     const off = session.subscribe((frame) => {
@@ -2555,20 +2576,33 @@ export class SerialLogService {
         const typedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
         const detail = this.#timelineDetailOf(sessionId, session, typedEntry ?? undefined);
         if (detail.stableId === null) return;
+        // 区间账本：frame.total / frame.archivedLines 是会话累计值，这里按每会话基线做差，
+        // 得到本次缺口区间的新增真丢/已归档行数；累计值另存 cumulative* 字段供对账。
+        const cumulativeLost = Number.isInteger(frame.total) && frame.total >= 0 ? frame.total : 0;
+        const cumulativeArchived = Number.isInteger(frame.archivedLines) && frame.archivedLines >= 0 ? frame.archivedLines : 0;
+        const prior = this.#dropLedgers.get(sessionId) ?? { lost: 0, archived: 0 };
+        const nextLedger = {
+          lost: Math.max(prior.lost, cumulativeLost),
+          archived: Math.max(prior.archived, cumulativeArchived),
+        };
+        this.#dropLedgers.set(sessionId, nextLedger);
         this.#emitSessionGap({
           ...detail,
           kind: 'dropped-lines',
           reason: frame.cause === 'persist-failed' ? 'persist-failed' : 'dropped-lines',
           at: this.#now(),
           count: Number.isInteger(frame.count) ? frame.count : 0,
-          total: Number.isInteger(frame.total) ? frame.total : 0,
-          archivedLines: Number.isInteger(frame.archivedLines) ? frame.archivedLines : 0,
-          lostLines: Number.isInteger(frame.total) ? frame.total : 0,
+          total: cumulativeLost,
+          cumulativeArchivedLines: cumulativeArchived,
+          cumulativeLostLines: cumulativeLost,
+          archivedLines: Math.max(0, cumulativeArchived - prior.archived),
+          lostLines: Math.max(0, cumulativeLost - prior.lost),
           ...(typeof frame.code === 'string' ? { code: frame.code } : {}),
         });
         return;
       }
       if (frame.type !== 'data') return;
+      // 只消费增量 data 帧；订阅时的 snapshot 是 attach 之前的历史窗口（其游标 <= 初始游标），跳过以免重复。
       const lines = Array.isArray(frame.lines) ? frame.lines : [];
       let cursor = this.#lineCursors.get(sessionId) ?? 0;
       const typedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
@@ -2583,6 +2617,7 @@ export class SerialLogService {
 
   #detachLineTap(sessionId) {
     this.#lineCursors.delete(sessionId);
+    this.#dropLedgers.delete(sessionId);
     const off = this.#lineTaps.get(sessionId);
     if (off === undefined) return;
     this.#lineTaps.delete(sessionId);

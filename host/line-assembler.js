@@ -1,5 +1,24 @@
 const DEFAULT_MAX_LINE_CHARS = 64 * 1024;
 
+const utf8Length = (text) => Buffer.byteLength(text, 'utf8');
+
+function trailingIncompleteUtf8Bytes(bytes, previousPending) {
+  // 最多回看 4 字节：找最后一个非续字节（0x80..0xBF 以外）判断其序列是否完整。
+  const startSearch = Math.max(0, bytes.length - 4);
+  let lastStart = -1;
+  for (let index = bytes.length - 1; index >= startSearch; index -= 1) {
+    if ((bytes[index] & 0xc0) !== 0x80) {
+      lastStart = index;
+      break;
+    }
+  }
+  if (lastStart === -1) return previousPending + bytes.length;
+  const lead = bytes[lastStart];
+  const expected = lead < 0x80 ? 1 : lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : lead < 0xf8 ? 4 : 1;
+  const available = bytes.length - lastStart;
+  return available < expected ? available : 0;
+}
+
 /**
  * Assemble a serial byte stream into logical lines.
  *
@@ -19,9 +38,11 @@ const DEFAULT_MAX_LINE_CHARS = 64 * 1024;
 export class LineAssembler {
   #decoder = new TextDecoder('utf-8');
   #buffer = '';
+  #bufferStartByte = 0; // #buffer[0] 在原始 RX 字节流中的精确字节偏移
   #scanIndex = 0;
-  #skipLeadingLf = false;
-  #pendingCr = false;
+  #pendingUtf8Bytes = 0; // 上一块尾部未解码完成的 UTF-8 字节数（TextDecoder 内部暂存）
+  #skipLeadingLf = false; // newline 模式下一块以单独 '\r' 结束：本块首字符 '\n' 需吞掉
+  #pendingCrOverwrite = false; // overwrite 模式下一块以行尾 '\r' 结束：待本块裁决是 CRLF 还是覆盖
   #crMode;
   #maxLineChars;
 
@@ -56,77 +77,123 @@ export class LineAssembler {
    * @returns {Array<{text: string, hostTime: number, truncated?: true}>}
    */
   push(chunk, hostTime = Date.now()) {
-    let decoded;
+    return this.#run(chunk, hostTime).map(stripByteOffset);
+  }
+
+  /**
+   * 与 `push` 行内容完全一致，额外带 `byteOffset`：该行首字符在会话原始 RX
+   * 字节流中的起始字节偏移（跨帧断行、CRLF、多字节 UTF-8 均精确到源字节）。
+   */
+  pushWithOffsets(chunk, hostTime = Date.now()) {
+    return this.#run(chunk, hostTime);
+  }
+
+  flush(hostTime = Date.now()) {
+    return this.flushWithOffsets(hostTime).map(stripByteOffset);
+  }
+
+  flushWithOffsets(hostTime = Date.now()) {
+    const tail = this.#decoder.decode();
+    this.#pendingUtf8Bytes = 0;
+    const lines = [];
+    if (this.#pendingCrOverwrite) {
+      this.#pendingCrOverwrite = false;
+      this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
+      this.#buffer = '';
+      this.#scanIndex = 0;
+      this.#skipLeadingLf = false;
+      return lines;
+    }
+    if (this.#skipLeadingLf) {
+      this.#skipLeadingLf = false;
+      if (tail.startsWith('\n')) tail = tail.slice(1);
+      else if (this.#buffer.length > 0) {
+        this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
+        this.#buffer = '';
+      }
+    }
+    if (tail.length > 0) {
+      this.#drainText(lines, tail, hostTime);
+    } else if (this.#buffer.length > 0) {
+      this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
+      this.#buffer = '';
+    }
+    this.#scanIndex = 0;
+    this.#skipLeadingLf = false;
+    return lines;
+  }
+
+  #run(chunk, hostTime) {
+    let decoded = '';
+    let bytes = null;
     if (typeof chunk === 'string') {
       decoded = chunk;
-    } else if (chunk === undefined || chunk === null) {
-      decoded = '';
-    } else if (chunk instanceof Uint8Array) {
-      decoded = this.#decoder.decode(chunk, { stream: true });
+    } else if (chunk !== undefined && chunk !== null) {
+      bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      decoded = this.#decoder.decode(bytes, { stream: true });
+    }
+
+    const pendingBefore = this.#pendingUtf8Bytes;
+    // 若解码文本接了上一块未完成的 UTF-8 字节，首个字符起始字节在上一块缓冲末尾（含已解码部分）。
+    const decodedStartByte = this.#bufferStartByte + utf8Length(this.#buffer);
+
+    if (bytes !== null) {
+      this.#pendingUtf8Bytes = trailingIncompleteUtf8Bytes(bytes, pendingBefore);
     } else {
-      decoded = this.#decoder.decode(new Uint8Array(chunk), { stream: true });
+      this.#pendingUtf8Bytes = 0;
     }
 
     if (decoded.length === 0) return [];
 
     const lines = [];
-    if (this.#pendingCr) {
-      this.#pendingCr = false;
+    if (this.#pendingCrOverwrite) {
+      this.#pendingCrOverwrite = false;
+      // 上一块保留了 '#buffer'（不含末尾 CR，#bufferStartByte + utf8Length(#buffer) 即 CR 字节偏移）；
+      // 若本块以 LF 开头则 CRLF 成行（余下从 CR+2 字节起），否则覆盖重来（从 CR+1 字节起）。
+      const afterCrByte = this.#bufferStartByte + utf8Length(this.#buffer) + 1;
       if (decoded.startsWith('\n')) {
-        this.#appendSegments(lines, this.#buffer, hostTime);
+        if (this.#buffer.length > 0) this.#appendSegments(lines, this.#buffer, this.#bufferStartByte, hostTime);
+        const rest = decoded.slice(1);
         this.#buffer = '';
-        decoded = decoded.slice(1);
-      } else {
-        this.#buffer = '';
+        this.#bufferStartByte = afterCrByte + 1;
+        this.#scanIndex = 0;
+        if (rest.length > 0) this.#drainText(lines, rest, hostTime);
+        return lines;
       }
-      this.#scanIndex = 0;
-    }
-
-    if (decoded.length === 0) return lines;
-    this.#buffer += decoded;
-    lines.push(...this.#drain(hostTime));
-    return lines;
-  }
-
-  /**
-   * Flush decoder state and return the final partial line, if any.
-   *
-   * @param {number} [hostTime]
-   * @returns {Array<{text: string, hostTime: number, truncated?: true}>}
-   */
-  flush(hostTime = Date.now()) {
-    const tail = this.#decoder.decode();
-    if (tail.length > 0) this.#buffer += tail;
-
-    const lines = [];
-    if (this.#buffer.length > 0) {
-      this.#appendSegments(lines, this.#buffer, hostTime);
+      // 裸 CR 覆盖：丢弃旧 #buffer，本块首字符从 afterCrByte 起。
       this.#buffer = '';
+      this.#bufferStartByte = afterCrByte;
+      this.#drainText(lines, decoded, hostTime);
+      return lines;
     }
-    this.#scanIndex = 0;
-    this.#skipLeadingLf = false;
-    this.#pendingCr = false;
+    if (this.#skipLeadingLf) {
+      this.#skipLeadingLf = false;
+      if (decoded.startsWith('\n')) {
+        const rest = decoded.slice(1);
+        // #bufferStartByte 已越过 '\r' 指向 '\n'，故 '\n' 之后首个字节在 bufferStartByte + 1。
+        this.#buffer = '';
+        this.#bufferStartByte += 1;
+        this.#scanIndex = 0;
+        if (rest.length > 0) this.#drainText(lines, rest, hostTime);
+        return lines;
+      }
+    }
+    this.#drainText(lines, decoded, hostTime);
     return lines;
   }
 
-  #drain(hostTime) {
+  #drainText(lines, incoming, hostTime) {
+    this.#buffer += incoming;
     const text = this.#buffer;
-    const lines = [];
     let start = 0;
+    let startByte = this.#bufferStartByte;
     let index = this.#scanIndex;
-
-    if (this.#skipLeadingLf) {
-      if (text.startsWith('\n')) {
-        start = 1;
-        index = 1;
-      }
-      this.#skipLeadingLf = false;
-    }
 
     while (index < text.length) {
       const char = text[index];
       if (char === '\n') {
-        this.#appendSegments(lines, text.slice(start, index), hostTime);
+        this.#appendSegments(lines, text.slice(start, index), startByte, hostTime);
+        startByte += utf8Length(text.slice(start, index + 1));
         index += 1;
         start = index;
         continue;
@@ -134,73 +201,69 @@ export class LineAssembler {
       if (char === '\r') {
         if (this.#crMode === 'overwrite') {
           if (index + 1 >= text.length) {
-            // Keep the current line until the next chunk tells us whether
-            // this is a CRLF terminator or a bare CR overwrite.
-            this.#pendingCr = true;
             this.#buffer = text.slice(start, index);
+            this.#bufferStartByte = startByte;
             this.#scanIndex = this.#buffer.length;
+            this.#pendingCrOverwrite = true;
             return lines;
           }
           if (text[index + 1] === '\n') {
-            this.#appendSegments(lines, text.slice(start, index), hostTime);
+            this.#appendSegments(lines, text.slice(start, index), startByte, hostTime);
+            startByte += utf8Length(text.slice(start, index + 2));
             index += 2;
           } else {
-            // A bare CR returns to column zero: discard the overwritten text.
+            startByte += utf8Length(text.slice(start, index + 1));
             index += 1;
           }
           start = index;
           continue;
         }
-        this.#appendSegments(lines, text.slice(start, index), hostTime);
+        this.#appendSegments(lines, text.slice(start, index), startByte, hostTime);
         if (index + 1 >= text.length) {
           this.#skipLeadingLf = true;
-          index = text.length;
+          startByte += utf8Length(text.slice(start, index + 1));
+          index += 1;
           start = index;
-          continue;
+          break;
         }
-        index += text[index + 1] === '\n' ? 2 : 1;
+        const step = text[index + 1] === '\n' ? 2 : 1;
+        startByte += utf8Length(text.slice(start, index + step));
+        index += step;
         start = index;
         continue;
       }
       index += 1;
     }
 
-    // Keep only the incomplete tail; already scanned text is never revisited.
     this.#buffer = text.slice(start);
-
-    // A binary stream can go megabytes without a newline. Emit bounded
-    // fragments now instead of letting the pending string grow forever.
-    if (this.#buffer.length > this.#maxLineChars) {
-      const pending = this.#buffer;
-      let offset = 0;
-      while (pending.length - offset > this.#maxLineChars) {
-        lines.push({
-          text: pending.slice(offset, offset + this.#maxLineChars),
-          hostTime,
-          truncated: true,
-        });
-        offset += this.#maxLineChars;
-      }
-      this.#buffer = pending.slice(offset);
-    }
-
+    this.#bufferStartByte = startByte;
     this.#scanIndex = this.#buffer.length;
-    return lines;
+
+    while (this.#buffer.length > this.#maxLineChars) {
+      const piece = this.#buffer.slice(0, this.#maxLineChars);
+      lines.push({ text: piece, hostTime, byteOffset: this.#bufferStartByte, truncated: true });
+      this.#bufferStartByte += utf8Length(piece);
+      this.#buffer = this.#buffer.slice(this.#maxLineChars);
+      this.#scanIndex = 0;
+    }
   }
 
-  #appendSegments(lines, text, hostTime) {
+  #appendSegments(lines, text, startByte, hostTime) {
     if (text.length <= this.#maxLineChars) {
-      lines.push({ text, hostTime });
+      lines.push({ text, hostTime, byteOffset: startByte });
       return;
     }
     let offset = 0;
+    let currentByte = startByte;
     while (offset < text.length) {
-      lines.push({
-        text: text.slice(offset, offset + this.#maxLineChars),
-        hostTime,
-        truncated: true,
-      });
+      const piece = text.slice(offset, offset + this.#maxLineChars);
+      lines.push({ text: piece, hostTime, byteOffset: currentByte, truncated: true });
+      currentByte += utf8Length(piece);
       offset += this.#maxLineChars;
     }
   }
+}
+
+function stripByteOffset({ text, hostTime, truncated }) {
+  return { text, hostTime, ...(truncated === true ? { truncated: true } : {}) };
 }

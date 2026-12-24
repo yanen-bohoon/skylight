@@ -1424,6 +1424,8 @@ async function performFlashAction({
   recordContext = null,
   fileSystem,
   timeline = null,
+  records = null,
+  preAllocatedFlashId = null,
 }) {
   // ② 解析/预备目标：显式 sessionId 或（无会话时）stableId+portPath 的离线预备。
   let target = baseline;
@@ -1752,6 +1754,38 @@ async function performFlashAction({
     }
     result = attachDeviceAxis(result, { session, portAtStart, sessionId: identity.id });
 
+    // 烧录动作本身结束即先落 flash 结果与时间线 flash 事件（早于 resetAfter 产生的 reset/boot），
+    // 保证事件顺序 flash → reset → boot，且 flash 事件沿用烧录期 bootEpoch（reset 之后才推进）。
+    // 先结算执行轴 outcome/retry，保证落盘的 FlashRecord 与时间线 flash 事件 outcome 准确。
+    const earlyOutcome = typeof result.outcome === 'string'
+      ? result.outcome
+      : overallOutcomeOf({
+        executed: result.executed === true,
+        exitCode: result.exitCode ?? null,
+        verification: result.verification,
+        device: result.device,
+      });
+    result = { ...result, outcome: earlyOutcome, retry: { auto: false } };
+    const effectiveFlashId = preAllocatedFlashId ?? `flash-${randomUUID()}`;
+    if (records !== null && recordContext.recorded !== true) {
+      result = await recordFlashOutcome({
+        records,
+        values: args,
+        scope,
+        result,
+        startTime,
+        now,
+        prepared,
+        converted,
+        recordContext: { ...recordContext, preAllocatedFlashId: effectiveFlashId },
+        timeline,
+        flashId: effectiveFlashId,
+      });
+      recordContext.recorded = true;
+      recordContext.recordedFlashId = result.flashId ?? effectiveFlashId;
+    }
+    const flashLinkId = recordContext.recordedFlashId ?? result.flashId ?? effectiveFlashId;
+
     // ⑦ 独立复位（可选）+ 先挂监听再复位再收启动日志。
     if (args.resetAfter === 'hard' && result.executed === true) {
       const onResetApplied = (partialReset) => {
@@ -1763,6 +1797,7 @@ async function performFlashAction({
             port: portAtStart,
             stableId: identity.stableId ?? null,
             reset: partialReset,
+            flashId: flashLinkId,
             at: now(),
           })).catch(() => {});
         } catch {
@@ -1780,6 +1815,8 @@ async function performFlashAction({
         signal: exec?.signal,
         reason: 'resetAfter',
         onResetApplied,
+        flashId: flashLinkId,
+        timeline,
       });
       if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
         try {
@@ -1789,6 +1826,7 @@ async function performFlashAction({
             port: portAtStart,
             stableId: identity.stableId ?? null,
             bootLog,
+            flashId: flashLinkId,
             at: now(),
           });
         } catch {
@@ -1906,23 +1944,27 @@ function buildRecordFirmware(fingerprint, flashId, iso) {
 }
 
 async function recordFlashOutcome({
-  records, values, scope, result, startTime, now, prepared, converted, recordContext, timeline = null,
+  records, values, scope, result, startTime, now, prepared, converted, recordContext, timeline = null, flashId = null,
 }) {
-  const finalFingerprint = converted?.fingerprint ?? prepared?.fingerprint ?? null;
+  if (recordContext?.recorded === true) return result;
+  const finalFingerprint = converted?.fingerprint ?? prepared?.fingerprint ?? result?.fingerprint ?? null;
   if (finalFingerprint === null) return result;
+  if (records === null || typeof records?.appendBestEffort !== 'function') return result;
   const sessionId = result.sessionId ?? recordContext.sessionId ?? null;
   if (sessionId === null) return result;
-  const flashId = typeof result.flashId === 'string' && result.flashId !== '' ? result.flashId : `flash-${randomUUID()}`;
+  const resolvedFlashId = typeof flashId === 'string' && flashId !== ''
+    ? flashId
+    : (typeof result.flashId === 'string' && result.flashId !== '' ? result.flashId : `flash-${randomUUID()}`);
   const finishedAt = now();
   const finishedIso = new Date(finishedAt).toISOString();
   const deviceId = recordContext.stableId ?? null;
   const offset = converted?.offsetHex ?? finalFingerprint.offset ?? prepared?.offset ?? null;
   const record = {
-    flashId,
+    flashId: resolvedFlashId,
     sessionId,
     deviceKey: { projectKey: scope?.projectKey ?? null, deviceId },
     portAtStart: recordContext.portAtStart ?? result.port ?? values.portPath ?? null,
-    firmware: buildRecordFirmware(finalFingerprint, flashId, finishedIso),
+    firmware: buildRecordFirmware(finalFingerprint, resolvedFlashId, finishedIso),
     offset,
     executed: result.executed === true,
     exitCode: typeof result.exitCode === 'number' ? result.exitCode : null,
@@ -1943,7 +1985,7 @@ async function recordFlashOutcome({
   }
   return {
     ...result,
-    flashId,
+    flashId: resolvedFlashId,
     fingerprint: result.fingerprint ?? finalFingerprint,
   };
 }
@@ -1982,10 +2024,14 @@ async function prepareFirmwareForAction({
 }
 
 async function runHistoryAction({ values, scope, records }) {
+  // 与 serial_status 报告同一身份归一口径：PnP 实例 id 大小写不敏感归一（小写查询也能命中规范大写记录）。
+  const normalizedStableId = values.stableId === null || values.stableId === undefined
+    ? values.stableId
+    : (normalizeRequestedIdentity(values.stableId) ?? values.stableId);
   const listed = await records.list({
     projectKey: scope.projectKey,
     sessionId: values.sessionId,
-    stableId: values.stableId,
+    stableId: normalizedStableId,
     limit: 50,
   });
   return {
@@ -1995,7 +2041,7 @@ async function runHistoryAction({ values, scope, records }) {
     total: listed.total,
     truncated: listed.truncated,
     sessionId: values.sessionId ?? null,
-    stableId: values.stableId ?? null,
+    stableId: normalizedStableId ?? null,
     retry: { auto: false },
   };
 }
@@ -2047,6 +2093,7 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
   if (!check.ok) return ensureNotExecutedShape(targetCheckFailure(check.reason));
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
 
+  const resetCorrelationId = `reset-${randomUUID()}`;
   const onResetApplied = (partialReset) => {
     if (timeline === null || typeof timeline.recordResetResult !== 'function') return;
     try {
@@ -2056,6 +2103,7 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
         port,
         stableId: identity.stableId ?? null,
         reset: partialReset,
+        flashId: resetCorrelationId,
         at: now(),
       })).catch(() => {});
     } catch {
@@ -2073,6 +2121,8 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
     signal: exec?.signal,
     reason: 'reset',
     onResetApplied,
+    flashId: resetCorrelationId,
+    timeline,
   });
   if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
     try {
@@ -2082,6 +2132,7 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
         port,
         stableId: identity.stableId ?? null,
         bootLog,
+        flashId: resetCorrelationId,
         at: now(),
       });
     } catch {
@@ -2394,6 +2445,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         fileSystem,
         nextArtifact,
         timeline,
+        records,
+        preAllocatedFlashId: `flash-${randomUUID()}`,
       });
     }
 
@@ -2456,6 +2509,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         fileSystem,
         nextArtifact,
         timeline,
+        records,
+        preAllocatedFlashId: `flash-${randomUUID()}`,
       });
     } catch (error) {
       const code = mapThrownErrorCode(error);
@@ -2733,7 +2788,7 @@ function tryParseBootLine(line) {
  * 避免漏掉最早的启动行；收集有界（行数/字符上限），丢行/截断/缺口如实记录。
  */
 async function resetAndCaptureBootLog({
-  session, service, scope, sessionId, portAtStart, resetTimeoutMs, bootLogMs, signal, reason = 'reset', onResetApplied = null,
+  session, service, scope, sessionId, portAtStart, resetTimeoutMs, bootLogMs, signal, reason = 'reset', onResetApplied = null, flashId = null, timeline = null,
 }) {
   const boot = {
     requestedMs: Number.isInteger(bootLogMs) && bootLogMs >= 0 ? bootLogMs : 0,
@@ -2759,6 +2814,18 @@ async function resetAndCaptureBootLog({
   const recordGap = (reasonKey) => {
     if (!boot.gapReasons.includes(reasonKey)) boot.gapReasons.push(reasonKey);
   };
+  // 在 session.hardReset 发脉冲之前同步挂证据层复位窗口标记：复位瞬间同步吐出的启动行
+  // 先归入本次 reset 启动缓存，绝不落进旧 bootEpoch 或被旧 boot 标记吞掉。
+  if (timeline !== null && typeof timeline.beginResetCapture === 'function') {
+    try {
+      const stableId = typeof session?.getInfo === 'function' ? session.getInfo()?.stableId ?? null : null;
+      timeline.beginResetCapture({ scope, sessionId, port: portAtStart, stableId, flashId });
+    } catch {
+      // 证据标记失败不影响复位主流程。
+    }
+  }
+  let captureSettled = false;
+  let resetAppliedOk = false;
   if (typeof session?.subscribe === 'function') {
     // 先挂监听：订阅回调里的初始 snapshot 是历史行，不能当成复位后的启动日志。
     off = session.subscribe((frame) => {
@@ -2799,6 +2866,10 @@ async function resetAndCaptureBootLog({
       }
     });
   }
+  const settleCapture = (bootState, sentAt) => {
+    captureSettled = true;
+    return finishBoot(bootState, sentAt, { sawOfflineTransition, captureAborted, recordGap });
+  };
   const reset = {
     requested: true,
     type: 'hard',
@@ -2818,11 +2889,11 @@ async function resetAndCaptureBootLog({
       reset.skipped = true;
       boot.aborted = true;
       captureAborted = true;
-      return { reset, bootLog: finishBoot(boot, resetSentAt, { sawOfflineTransition, captureAborted, recordGap }) };
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
     if (typeof session?.hardReset !== 'function') {
       reset.error = 'hardReset is not supported by this session';
-      return { reset, bootLog: finishBoot(boot, resetSentAt, { sawOfflineTransition, captureAborted, recordGap }) };
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
     const localAbort = new AbortController();
     const onOuterAbort = () => localAbort.abort();
@@ -2856,6 +2927,7 @@ async function resetAndCaptureBootLog({
       } else {
         const value = resetOutcome.value ?? {};
         reset.applied = value.applied === true;
+        resetAppliedOk = reset.applied;
         reset.transportLost = value.transportLost === true;
         if (typeof value.error === 'string' && value.error !== '') reset.error = value.error;
       }
@@ -2864,7 +2936,7 @@ async function resetAndCaptureBootLog({
     }
     if (!reset.applied) {
       if (reset.aborted || signal?.aborted === true) captureAborted = true;
-      return { reset, bootLog: finishBoot(boot, resetSentAt, { sawOfflineTransition, captureAborted, recordGap }) };
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
     // 第三阶段：复位已生效立刻落 reset 事件，后续启动日志行属于新的 bootEpoch。
     try {
@@ -2936,9 +3008,17 @@ async function resetAndCaptureBootLog({
       if (waitLeft > 0) await sleepMs(waitLeft, signal);
       if (signal?.aborted === true) captureAborted = true;
     }
-    return { reset, bootLog: finishBoot(boot, resetSentAt, { sawOfflineTransition, captureAborted, recordGap }) };
+    return { reset, bootLog: settleCapture(boot, resetSentAt) };
   } finally {
     if (typeof off === 'function') off();
+    if ((!captureSettled || !resetAppliedOk) && timeline !== null && typeof timeline.abortResetCapture === 'function') {
+      try {
+        const stableId = typeof session?.getInfo === 'function' ? session.getInfo()?.stableId ?? null : null;
+        timeline.abortResetCapture({ scope, stableId, port: portAtStart });
+      } catch {
+        // best effort cleanup of pending reset window
+      }
+    }
   }
 }
 
@@ -2955,7 +3035,11 @@ function finishBoot(boot, resetSentAt, { sawOfflineTransition, captureAborted, r
     recordGap('offline-during-capture');
   }
   if (boot.lost) boot.gap = true;
-  boot.complete = !boot.truncated && !boot.lost && !boot.gap && boot.aborted !== true;
+  if (boot.truncated || boot.omittedLines > 0) {
+    boot.gap = true;
+    recordGap('boot-log-truncated');
+  }
+  boot.complete = !boot.truncated && boot.omittedLines === 0 && !boot.lost && !boot.gap && boot.aborted !== true;
   return boot;
 }
 

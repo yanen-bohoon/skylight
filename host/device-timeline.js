@@ -21,7 +21,7 @@ function emptyDocument() {
   return { version: TIMELINE_DOCUMENT_VERSION, nextSeq: 1, devices: [], evictedDevices: [] };
 }
 
-function normalizeDocument(raw) {
+function normalizeDocument(raw, maxDevices = TIMELINE_MAX_DEVICES) {
   if (raw === null || typeof raw !== 'object' || raw.version !== TIMELINE_DOCUMENT_VERSION) return emptyDocument();
   const nextSeq = Number.isInteger(raw.nextSeq) && raw.nextSeq >= 1 ? raw.nextSeq : 1;
   const devices = [];
@@ -47,7 +47,7 @@ function normalizeDocument(raw) {
   const evictedDevices = Array.isArray(raw.evictedDevices)
     ? raw.evictedDevices.filter((entry) => entry !== null && typeof entry === 'object'
       && typeof entry.projectKey === 'string' && typeof entry.deviceId === 'string')
-      .slice(-TIMELINE_MAX_DEVICES)
+      .slice(-maxDevices)
     : [];
   return { version: TIMELINE_DOCUMENT_VERSION, nextSeq, devices, evictedDevices };
 }
@@ -217,10 +217,23 @@ export class DeviceTimelineStore {
     let raw;
     try {
       raw = await this.#documents.read();
-    } catch {
-      raw = undefined;
+    } catch (error) {
+      // 文件损坏/读取失败绝不静默当空文档继续 append（否则下一次写入直接覆盖掉损坏文件）。
+      const failure = new Error(`device-timeline read failed: ${error instanceof Error ? error.message : String(error)}`);
+      failure.code = error?.code === 'ssh/storage-corrupt' ? 'timeline/corrupt' : 'timeline/read-failed';
+      failure.cause = error;
+      throw failure;
     }
-    this.#document = raw === undefined ? emptyDocument() : normalizeDocument(raw);
+    if (raw === undefined || raw === null) {
+      this.#document = emptyDocument();
+      return this.#document;
+    }
+    if (typeof raw !== 'object' || raw.version !== TIMELINE_DOCUMENT_VERSION || !Array.isArray(raw.devices)) {
+      const failure = new Error('device-timeline document version or shape is not supported');
+      failure.code = 'timeline/version-mismatch';
+      throw failure;
+    }
+    this.#document = normalizeDocument(raw, this.maxDevices);
     return this.#document;
   }
 
@@ -240,7 +253,7 @@ export class DeviceTimelineStore {
 
   /**
    * 追加一条事件（串行化）。`seq` 在这里分配为全局单调递增整数。
-   * bootEpoch：online/reset 自动 +1；其它事件沿用设备当前 bootEpoch。
+   * bootEpoch：物理唤醒 online / reset 自动 +1（除非显式给 bootEpoch 或 advanceBootEpoch:false）；其它事件沿用当前 bootEpoch。
    */
   append(projectKey, deviceId, input) {
     if (typeof projectKey !== 'string' || projectKey === '') {
@@ -284,8 +297,12 @@ export class DeviceTimelineStore {
       const event = normalizeInputEvent(input, nowMs);
       event.seq = document.nextSeq;
       document.nextSeq += 1;
+      // bootEpoch 推进规则：只有真实新启动推进（物理深睡唤醒/掉电重上电的 online、或明确复位 reset），
+      // 且同一启动不重复推进：reset 后的 boot/重启恢复 online 显式携带 reset 的 bootEpoch 或 advanceBootEpoch:false。
+      const isEpochStart = event.kind === 'reset'
+        || (event.kind === 'online' && input.advanceBootEpoch !== false);
       if (event.bootEpoch === null) {
-        if (event.kind === 'online' || event.kind === 'reset') {
+        if (isEpochStart) {
           entry.bootEpoch += 1;
           event.bootEpoch = entry.bootEpoch;
         } else {
@@ -296,7 +313,10 @@ export class DeviceTimelineStore {
       }
       entry.events.push(event);
       entry.updatedAt = nowMs;
-      pruneDevice(entry, nowMs, this.retentionMs, this.maxEventsPerDevice);
+      // 保留期/容量裁剪只在写路径执行并随本次写盘持久化；query 保持纯读不改盘。
+      for (const candidate of document.devices) {
+        pruneDevice(candidate, nowMs, this.retentionMs, this.maxEventsPerDevice);
+      }
       await this.#save(document);
       return { ...event, evidenceRefs: event.evidenceRefs.map((ref) => ({ ...ref })) };
     });
@@ -317,7 +337,7 @@ export class DeviceTimelineStore {
   }
 
   /**
-   * 查询一台设备的时间线（只读，除非为了结算保留期删除而回写元数据）。
+   * 查询一台设备的时间线（纯读：只在内存按保留窗口过滤视图，绝不写盘或改元数据）。
    * 返回的事件已按 from/to/sinceSeq 过滤；过期/截断显式给出最早游标。
    */
   query({ projectKey, deviceId, from = null, to = null, sinceSeq = null, now = null } = {}) {
@@ -330,13 +350,6 @@ export class DeviceTimelineStore {
     return this.#enqueue(async () => {
       const nowMs = Number.isFinite(now) ? Math.trunc(now) : Math.trunc(this.#now());
       const document = await this.#load();
-      let mutated = false;
-      for (const entry of document.devices) {
-        const before = entry.expiredCount;
-        pruneDevice(entry, nowMs, this.retentionMs, this.maxEventsPerDevice);
-        if (entry.expiredCount !== before) mutated = true;
-      }
-      if (mutated) await this.#save(document);
       const newestSeq = document.nextSeq - 1;
       const entry = deviceEntryOf(document, projectKey, deviceId);
       if (entry === null) {
@@ -355,8 +368,10 @@ export class DeviceTimelineStore {
       }
       const fromMs = Number.isFinite(from) ? from : (typeof from === 'string' && !Number.isNaN(Date.parse(from)) ? Date.parse(from) : null);
       const toMs = Number.isFinite(to) ? to : (typeof to === 'string' && !Number.isNaN(Date.parse(to)) ? Date.parse(to) : null);
+      const cutoff = this.retentionMs > 0 ? nowMs - this.retentionMs : null;
       const events = entry.events
         .filter((event) => {
+          if (cutoff !== null && Date.parse(event.at) < cutoff) return false;
           if (Number.isInteger(sinceSeq) && event.seq <= sinceSeq) return false;
           const atMs = Date.parse(event.at);
           if (fromMs !== null && Number.isFinite(atMs) && atMs < fromMs) return false;
@@ -364,7 +379,8 @@ export class DeviceTimelineStore {
           return true;
         })
         .map((event) => ({ ...event, evidenceRefs: event.evidenceRefs.map((ref) => ({ ...ref })) }));
-      const earliestSeq = entry.events.length > 0 ? entry.events[0].seq : null;
+      const retained = cutoff !== null ? entry.events.filter((event) => Date.parse(event.at) >= cutoff) : entry.events;
+      const earliestSeq = retained.length > 0 ? retained[0].seq : null;
       const expiredThroughSeq = entry.expiredThroughSeq;
       // 游标落在已过期区间（含过期边界）时如实标截断：被保留期删掉的数据不能假装还连续。
       const sinceBeforeExpired = Number.isInteger(sinceSeq) && expiredThroughSeq !== null && sinceSeq <= expiredThroughSeq;
