@@ -1,0 +1,13 @@
+{
+  "blocker": "B4",
+  "fixed": true,
+  "verified": true,
+  "assertion": "fixed: open-time boot line is in serial_read (totalLines=1 contains RX ready) and timeline eventKinds=[\"online\",\"boot\"], cycle.boot=true, unverified=[]",
+  "totalLines": 1,
+  "reportEventKinds": [
+    "online",
+    "boot"
+  ],
+  "cycleBoot": true,
+  "unverified": []
+}

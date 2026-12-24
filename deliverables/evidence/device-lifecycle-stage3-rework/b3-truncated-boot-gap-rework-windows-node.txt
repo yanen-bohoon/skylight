@@ -1,0 +1,38 @@
+{
+  "blocker": "B3",
+  "fixed": true,
+  "verified": true,
+  "assertion": "fixed: bootLog truncated=true omitted=60 gap=true complete=false; timeline gaps=1 unverifiedGaps=1; after close cycles.complete=0",
+  "bootLogSummary": {
+    "truncated": true,
+    "omittedLines": 60,
+    "lineCount": 200,
+    "totalLines": 260,
+    "gap": true,
+    "complete": false
+  },
+  "timelineGaps": [
+    {
+      "seq": 5,
+      "at": "2027-01-15T08:00:00.000Z",
+      "until": "2027-01-15T08:00:00.000Z",
+      "reason": "boot-log-gap",
+      "sessionId": "serial-log-1",
+      "port": "COM7",
+      "evidenceRefs": [
+        {
+          "sessionId": "serial-log-1",
+          "at": "2027-01-15T08:00:00.000Z",
+          "source": "reset"
+        }
+      ],
+      "open": false
+    }
+  ],
+  "unverifiedKinds": [
+    "boot",
+    "gap",
+    "boot-cycle"
+  ],
+  "afterCloseComplete": 0
+}

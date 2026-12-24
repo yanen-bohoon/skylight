@@ -1,0 +1,17 @@
+{
+  "blocker": "B2",
+  "fixed": true,
+  "verified": true,
+  "assertion": "fixed: boot rawByteOffset=0 is the boot line's RX start offset (raw total 42); serial_raw_read(byteOffset:rawByteOffset) starts with the boot line text; archive at offsetBytes contains RX ready",
+  "ref": {
+    "sessionId": "serial-log-1",
+    "at": "2027-01-15T08:00:00.000Z",
+    "source": "serial",
+    "lineCursor": 1,
+    "offsetBytes": 0,
+    "rawByteOffset": 0
+  },
+  "rawAllByteLength": 42,
+  "rawAtRefText": "I (1) boot: RX ready\r\nalpha-1\r\nbeta-line\r\n",
+  "archiveFirstLine": "{\"t\":1798130503584,\"s\":\"rx\",\"x\":\"I (1) boot: RX ready\\n\"}"
+}

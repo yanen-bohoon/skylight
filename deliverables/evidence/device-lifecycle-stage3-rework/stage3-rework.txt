@@ -1,0 +1,20 @@
+✔ R1-01 B1 普通烧录挂起恢复、resetAfter hard、独立 reset、COM7→COM9 迁移均不增加 wakeups / 不产 missing-offline；flash→reset→boot 顺序与 bootEpoch/flashId 关联正确 (1940.037392ms)
+✔ R1-02 B1 正向对照：真实物理掉线→重新上线仍计深睡唤醒；session-closed 是观测边界不算完整周期 (1601.767794ms)
+✔ R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨帧断行/多字节 UTF-8 均可按 serial_raw_read(byteOffset) 取回该行 (2084.4521ms)
+✔ R3-01 B3 截断/省略启动日志（无 dropped 帧）必须落 gap/unverified，boot 不得 observed，受影响周期 complete:false (832.011101ms)
+✔ R3-02 B3 正向对照：完整启动日志 + 真实物理掉线仍形成 complete:true 周期 (599.785301ms)
+✔ R4-01 B4 会话 open 期间到达的启动日志进入时间线：online→boot 顺序、周期 boot:true、不重复、无 boot-log-missing (2494.071902ms)
+✔ R5-01 非阻断#3 DeviceTimeline：损坏/版本不符报错且不覆盖；query 纯读不写盘；maxDevices 使用实例值 (2.4707ms)
+✔ R6-01 非阻断#4 serial_read 默认 maxBytes=8192（活跃与归档同口径）；MCP 负 sinceSeq/越界 maxBytes 报 tool/invalid-arguments (1411.216402ms)
+✔ R7-01 非阻断#5 serial_flash history 使用身份归一口径：小写 PnP 查询在 MCP/stdio/RPC 均命中同一记录 (739.344401ms)
+✔ R8-01 非阻断#6 serial_wait line：ambiguous/aborted/error 先于 afterCursor 扫描拒绝；gaps 使用区间账本 (24.3432ms)
+✔ R9-01 非阻断#2 目录枚举缺口只由下一次成功扫描闭合；dropped-lines 时间线 gap 记录区间值 (2188.074192ms)
+✔ R10-01 非阻断#7 启动证据判据收紧：普通应用日志提及 boot:/ESP-IDF/rst 不算启动证据；报告带 evidenceRefs/flashes 截断标志 (6.839ms)
+ℹ tests 12
+ℹ suites 0
+ℹ pass 12
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 15819.909578

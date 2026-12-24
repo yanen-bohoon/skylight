@@ -1,0 +1,14 @@
+== final full npm test (node --test --test-isolation=none "test/*.test.mjs") ==
+ℹ tests 2181
+ℹ pass 2164
+ℹ fail 7
+ℹ skipped 10
+ℹ duration_ms 537119.614982
+-- failing tests: 7, all pre-existing baseline red (baseline: 2169 tests / 2152 pass / 7 fail / 10 skipped; now +12 new regression tests = 2164 pass) --
+112:✖ client.js generated regions match their client-src sources (240.196099ms)
+606:✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (5.5079ms)
+607:✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.6371ms)
+608:✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.5815ms)
+609:✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.4544ms)
+760:✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (2.8226ms)
+1092:✖ icon.svg is a small, well-formed SVG asset (4.2856ms)

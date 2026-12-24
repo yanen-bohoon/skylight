@@ -62,7 +62,12 @@ Host 为每个 `{projectKey, 强稳定身份}` 维护一条只追加、有界、
 最多 64 台设备；过期/截断/淘汰会显式反映为 `expired`、`truncated`、`earliestSeq`、`expiredThroughSeq`，
 不会被伪装成完整历史。缺启动日志、丢行、目录枚举缺口、身份歧义、未确认烧录结果都作为显式缺口或
 `unverified` 项保留（`verified:false`），不计作成功。证据引用只含 `sessionId`、时间、`lineCursor`、
-`offsetBytes`、`rawByteOffset`，**不含宿主路径**。时间线随 Host 注入时钟记录并落盘，Host 重启后仍可读。
+`offsetBytes`、`rawByteOffset`，**不含宿主路径**；`rawByteOffset` 是该行首字符在原始 RX 字节流中的
+起始偏移（`raw.bin` 文件偏移，与 `serial_raw_read.byteOffset` 同一坐标系），只在 raw 可用且无 raw
+丢块时给出。启动证据判据只认 ROM/引导器行首标记（`ESP-ROM:`、`rst:0x`、`configsip:`、`ESP-IDF v…`）、
+`RX ready`、`boot`/`bootloader` 标签行或行首 `boot: <启动阶段>`，普通应用日志正文提到 `boot:`/`ESP-IDF`
+不算启动证据。时间线文档损坏或版本不符时读取/写入报错（`timeline/corrupt`/`timeline/version-mismatch`），
+绝不静默当空文档覆盖。时间线随 Host 注入时钟记录并落盘，Host 重启后仍可读。
 
 ### 返回与错误信封
 
@@ -188,23 +193,37 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   "earliestSeq": 1,
   "expiredThroughSeq": null,
   "evidenceRefs": [ { "sessionId": "serial-1", "at": "...", "lineCursor": 12, "offsetBytes": 512, "rawByteOffset": 0 } ],
+  "evidenceRefsTruncated": false,
+  "flashesTruncated": false,
   "events": [ { "seq": 1, "at": "...", "kind": "online", "validity": "observed", "...": "..." } ],
   "gaps": [ { "seq": 7, "at": "...", "until": "...", "reason": "dropped-lines", "open": false } ]
 }
 ```
 
-- `cycles.items` 从 `online` → 启动证据（`boot`）→ `offline` 推导；缺 `boot`、缺口（`gap`）、歧义
-  （`ambiguous`）、缺离线事件或未闭合时 `complete:false` 并带 `reason`。`unverified` 项永远
-  `verified:false`，覆盖 unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件及缺启动证据的周期；
-  未知烧录结果不会被计入成功。
+- `cycles.items` 从 `online` → 启动证据（`boot`）→ `offline` 推导；只有物理上线（首次上线或真实离线后
+  同端口重新上线，`details.wakeup !== false`）才开启新周期并计入 `wakeups`、推进 `bootEpoch`。
+  烧录挂起恢复不产生新 `online`；USB 重枚举/端口迁移只记 `migrated`（`details.wakeup:false`），
+  作为 `startKind:"migration"` 在线延续段，不增加 `wakeups`，也不产生 `reason:"missing-offline"` 伪周期。
+  `reset` 以 `reset-boundary` 收束前段并开启 `startKind:"reset-restart"` 重启段（`bootEpoch` 只推进一次，
+  随后的 `boot` 与 `reset` 共享同一 `bootEpoch`），同样不计深睡唤醒；`resetAfter:"hard"` 的
+  `flash` 事件先于 `reset`/`boot` 落盘并与 `reset.bootEpoch` 关联 `flashId`。`session-closed` 是宿主观测
+  边界（`observationBoundary:true`、`reason:"session-closed"`、`offlineAt:null`），不算完整睡眠周期；
+  观测末仍保持打开的周期如实标 `open:true`（`complete:false`），不伪造离线。缺 `boot`、缺口（`gap`）、
+  歧义（`ambiguous`）、缺真实物理离线时 `complete:false` 并带 `reason`。启动日志被截断/省略行/不完整
+  （即使没有 dropped 帧）必须落 `gap`（`reason:"boot-log-gap"`）且对应 `boot` 记 `validity:"unverified"`，
+  受影响周期 `complete:false`，不得计入 `cycles.complete`。`unverified` 项永远 `verified:false`，覆盖
+  unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件及缺启动证据的周期；未知烧录结果不会被计入成功。
 - `flashes` 保留同一固件 SHA 的多次烧录，也保留不同 SHA 的记录；`firmware` 来自持久
   `FlashRecord.firmware`，同 SHA 多烧各自成项并带 `flashId`/`outcome`/`verified`/`recordedAt`。
 - 证据引用只含 `sessionId`、时间及可选 `lineCursor`/`offsetBytes`/`rawByteOffset`，不含宿主路径；
-  可用 `serial_read.offsetBytes` 按 `offsetBytes` 读归档行核验。
+  `rawByteOffset` 是该行原始 RX 字节起始偏移，`serial_raw_read(byteOffset: ref.rawByteOffset)` 读回内容
+  以该行文本开头；`serial_read(offsetBytes: ref.offsetBytes)` 可读回归档行核验。
 - `truncated:true` 表示请求的 `sinceSeq` 早于或等于已过期边界（`expiredThroughSeq`），历史不完整；
   `expired:true` 表示保留窗口内已有事件过期（`expiredCount > 0`）。两者都如实返回，不伪装完整。
 - `events` 已按 `from`/`to`/`sinceSeq` 过滤；带过滤时 `flashes` 只保留事件仍在结果中的那些 `flashId`，
-  无过滤时保留该设备持久 `FlashRecord` 的全部（上限 200 条）。
+  无过滤时保留该设备持久 `FlashRecord` 的全部（上限 200 条）；`flashesTruncated:true` 表示超过 200 条被截断；
+  `evidenceRefs` 上限 512 条，超限时 `evidenceRefsTruncated:true`。
+- `query` 只读不写盘：保留期/容量裁剪只在写入（append）时落盘。
 - 时间线在 Host 重启后仍可读；`asOf` 是本次报告的 Host 观测时刻。
 
 **返回（多设备报告，2..8 台）**
@@ -215,9 +234,9 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 ```
 
 **错误**：`host-not-running`、`host-launch-failed`、`host-unauthorized`、`session/scope-required`；
-MCP 工具层 schema 违规（如 `stableIds` 超过 8 个、类型/下限不符）为 `tool/invalid-arguments`；
-动作层对弱身份/COM 端口、身份超过 8 个、时间格式错误或 `from > to`、`sinceSeq`/`sinceCursor` 冲突返回
-`session/validation-failed`，其他失败为 `host/internal`。
+MCP 工具层 schema 违规（如 `stableIds` 超过 8 个、类型/下限不符、负 `sinceSeq`/`sinceCursor`）为
+`tool/invalid-arguments`；动作层对弱身份/COM 端口、身份超过 8 个、时间格式错误或 `from > to`、
+`sinceSeq`/`sinceCursor` 冲突返回 `session/validation-failed`，其他失败为 `host/internal`。
 
 **示例**
 
@@ -334,7 +353,8 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 | `offsetBytes` | integer | 否 | — | 非负归档字节偏移（来自事件 `evidenceRefs[].offsetBytes`）；给了即走归档分页分支 |
 
 `maxBytes` 按整行预算（换行计入）：从第一行起返回完整行，下一行会超预算就停；**第一行自身超预算**时
-按 UTF-8 边界截断该行并标 `truncated: true`，保证调用方拿到一行且游标前进。
+按 UTF-8 边界截断该行并标 `truncated: true`，保证调用方拿到一行且游标前进。活跃行模式与归档模式缺省
+同为 8192；`maxBytes` 非整数、`< 1` 或 `> 1048576` 在 MCP 工具层返回 `tool/invalid-arguments`。
 
 **返回**
 
@@ -371,11 +391,14 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
   `offsetBytes`，`eof:true` 表示到归档末尾。偏移超过可读字节数时 `session/validation-failed`
   （`details.offsetBytes`/`details.sizeBytes`），无归档时 `session/log-not-found`，归档不可用
   `session/log-archive-unavailable`，读取失败 `logs/read-failed`；消息不含宿主路径。
-- 按 `evidenceRefs[].rawByteOffset` 取原始 RX 字节继续用 `serial_raw_read.byteOffset`。
+- 按 `evidenceRefs[].rawByteOffset` 取原始 RX 字节继续用 `serial_raw_read.byteOffset`：该字段是该行
+  首字符的原始 RX 起始字节偏移（`raw.bin` 文件偏移），读回内容以该行文本开头；仅当 raw 可用且无
+  raw 丢块时给出，raw 有缺口时省略以免提供错误坐标。
 
-**错误**：`session/not-found`、`session/validation-failed`、`session/cursor-expired`、
-`session/closed`、`session/aborted`；归档分支另有 `session/log-not-found`、`session/log-archive-unavailable`、
-`logs/read-failed`。
+**错误**：MCP 工具层参数不合法（`maxBytes` 越界/非整数、`maxLines ≤ 0`、`offsetBytes < 0`、`include`
+非法）统一 `tool/invalid-arguments`；动作层另有 `session/not-found`、`session/validation-failed`、
+`session/cursor-expired`、`session/closed`、`session/aborted`；归档分支另有 `session/log-not-found`、
+`session/log-archive-unavailable`、`logs/read-failed`。
 
 **示例**
 
@@ -540,7 +563,7 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 - `flash`：写入实机。BIN 按显式 `offset` 原行为写入；ELF 先由项目烧录配置+分区表确认应用分区，再离线 `esptool elf2image` 生成/核实一个完整应用镜像写入该分区。
 - `erase`：擦除 flash。
 - `reset`：独立复位（硬复位，独立 `resetTimeoutMs`，可配合 `bootLogMs`），不调用 esptool，也不依赖 debug/OpenOCD 五工具。
-- `history`：按项目作用域查询持久 `FlashRecord`（可按 `sessionId` / `stableId` 过滤；不触碰设备，载荷不含宿主路径）。
+- `history`：按项目作用域查询持久 `FlashRecord`（可按 `sessionId` / `stableId` 过滤；不触碰设备，载荷不含宿主路径）。`stableId` 先按与 `serial_status` 相同的身份规则归一（PnP 实例 id 规范为大写、序列号精确），小写 PnP 查询也能命中规范身份记录，返回 `stableId` 为归一后的值；MCP、stdio 代理与 `/rpc` 同一语义。
 
 **无会话单次调用**：`serial_flash` 以 `action:"flash"`、`stableId`、`portPath` 与固件参数发起时，会在一次调用内完成离线预备/复用会话、等上线、独占端口、烧录、校验、恢复监听、可选复位与启动日志；不需要 PowerShell 或手工准备会话。
 
@@ -561,9 +584,9 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 4. 通过现有 `withFlashSuspended` 独占端口：presence=`suspended`、关闭共享传输；另一笔并发烧录立即 `flash/port-busy`，期间普通写入被拒。
 5. 以 argv 数组执行 esptool，有界输出写回同一会话日志（`source:"flash"`），独立 `timeoutMs`。
 6. 执行后复核代次/身份并释放独占；同身份迁移到新端口保留 `sessionId`。
-7. 可选独立复位（`resetAfter:"hard"`）：**先挂好监听/启动日志采集，再发复位，再收日志**；等待同身份重新上线（迁移保留 `sessionId`），超时 → `device.recovered:false`（已执行结果保留）。按 `bootLogMs` 有界捕获启动行（`esp-log` 解析），丢行/截断/缺口如实记 `lost`/`truncated`/`gap`，不当成完整验证。
+7. 可选独立复位（`resetAfter:"hard"`）：**先挂好监听/启动日志采集，再发复位，再收日志**；等待同身份重新上线（迁移保留 `sessionId`），超时 → `device.recovered:false`（已执行结果保留）。按 `bootLogMs` 有界捕获启动行（`esp-log` 解析），丢行/截断/省略行/缺口/捕获不完整如实记 `lost`/`truncated`/`omittedLines`/`gap`，`complete` 仅在完整且无缺口时为 `true`；截断或省略行同样置 `gap:true`，不当成完整验证。
 8. 返回四轴结果并写入持久 `FlashRecord`（`flashId`、`sessionId`、`deviceKey`、`portAtStart`、固件指纹、偏移、`executed`、`exitCode`、`verification`、`deviceAfter`、`outcome`、起止时间、证据引用）；同一固件 SHA 多次烧录保留多条，`unknown` 结果保留且不伪装成功；Host 重启后仍可由 `history` 读取，载荷不含宿主路径。
-9. **跨周期证据**：烧录结果异步追加到该设备的 `DeviceTimeline`（`flash` 事件与持久 `FlashRecord` 按 `flashId` 关联；`outcome:"unknown"` 记 `validity:"unverified"`，永不记为成功）；独立复位或 `resetAfter:"hard"` 在复位生效时追加 `reset` 事件并推进 `bootEpoch`，随后的设备启动日志追加 `boot` 事件（带行游标与字节偏移证据）；启动日志捕获出现缺口时追加显式 `gap`（`boot-log-gap`）。这些只是观测记录，不新增写设备动作；写入失败不打断烧录主流程。
+9. **跨周期证据**：烧录结果先于可选复位追加到该设备的 `DeviceTimeline`（`flash` 事件与持久 `FlashRecord` 按 `flashId` 关联，事件顺序 `flash` → `reset` → `boot`；`outcome:"unknown"` 记 `validity:"unverified"`，永不记为成功）；独立复位或 `resetAfter:"hard"` 在复位生效时追加 `reset` 事件（`flashId` 关联本次烧录或 `reset-…` 关联 id）并推进一次 `bootEpoch`，随后的设备启动日志追加 `boot` 事件并沿用该 `bootEpoch`（带行游标与字节偏移证据）；启动日志不完整（`gap`/`truncated`/`omittedLines>0`/`complete:false`）时 `boot` 记 `validity:"unverified"` 并追加显式 `gap`（`boot-log-gap`），不冒充 `observed`、不使周期完整；复位未生效时已捕获的启动行按原 `bootEpoch` 保留。复位/烧录挂起恢复与 USB 端口迁移不增加深睡 `wakeups`。这些只是观测记录，不新增写设备动作；写入失败不打断烧录主流程。
 
 **四轴结果（明确区分）**
 
@@ -673,7 +696,11 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
 
 **行等待返回**（`event:"line"`，只匹配设备 RX 行，跳过 host TX / `flash` / `agent` 行；包含关系区分大小写）
 
-- 给出 `afterCursor`：先扫描当前保留行窗口内 `cursor > afterCursor` 的匹配行，立即命中则返回；
+- 边界判定顺序：会话已关闭（`session/closed`）、目标歧义（`device/ambiguous`）、调用信号已中止
+  （`session/aborted`）或会话处于持久 `error` 状态（返回对应错误码，`details.status:"session-error"`、
+  `details.state:"error"`）都**先于** `afterCursor` 窗口扫描结算；处于 `error` 状态时 line waiter 立即被拒绝，
+  不会等到超时。
+- 给出 `afterCursor`：扫描当前保留行窗口内 `cursor > afterCursor` 的匹配行，立即命中则返回；
   未命中则继续等待新行。游标超前当前总行数 → `session/validation-failed`（`details.cursor`）；
   游标早于保留窗口 → `session/cursor-expired`（`details.oldestCursor`）。
 - 省略 `afterCursor`：以当前总行数为基线，只等之后到达的新行。
@@ -681,7 +708,9 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
   重连/迁移端口期间**同一会话、同一行游标继续等待**，不新建会话；会话真正关闭或被歧义冲突时才结束。
 - 命中时 `line` 的字段与 `serial_read.events[]` 同源（绝对行 `cursor`、UTC `timestamp`/`hostTime`、
   `source`、`text` 等），另加 `truncated`；`gaps` 标注等待区间内被挤出保留窗口的丢行
-  （`reason:"dropped-lines"`，分账 `fromCursor`/`toCursor`/`archivedLines`/`lostLines`）以及原始字节缺口。
+  （`reason:"dropped-lines"`，区间账本 `fromCursor`/`toCursor`/`count`/`archivedLines`/`lostLines`，
+  满足 `archivedLines + lostLines === count`，只统计 `(afterCursor, firstSeq)` 区间，不把历史累计值
+  冒充区间值）以及原始字节缺口。
 
 ```json
 { "ok": true, "status": "line",
