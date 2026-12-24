@@ -16,10 +16,12 @@
  *   split-race-conflict / split-race-missing / split-race-watchpoint / split-race-fault /
  *   split-race-reset / split-race-chunked / split-race-stdout /
  *   external-stop-precheck / reset-during-capture / fault-during-capture /
- *   restop-during-read / disconnect-on-read / remove-fail / remove-still-listed
+ *   restop-during-read / disconnect-on-read / remove-fail / remove-still-listed /
+ *   crash-during-settle / link-drop-settle / orphan-grandchild
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
- *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1。
+ *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1、
+ *          FAKE_SETTLE_FAIL_MS（crash-during-settle/link-drop-settle 在 targets 后多少 ms 触发，默认 100）。
  */
 
 import { spawn } from 'node:child_process';
@@ -114,6 +116,9 @@ function scheduleExamination() {
 }
 
 let halted = false;
+let targetsCalls = 0;
+const targetsDelayFrom = Math.max(1, Number(process.env.FAKE_TARGETS_DELAY_FROM ?? 1) || 1);
+const targetsDelayMs = Number(process.env.FAKE_TARGETS_DELAY_MS ?? 0) || 0;
 let currentTarget = 'esp32s3.cpu1';
 let pcValue = process.env.FAKE_OPENOCD_PC ?? '0x42015a2b';
 let injected = false;
@@ -129,7 +134,10 @@ if (mode === 'child') {
   say(`Info : fake child pid=${grandchild.pid}`);
 }
 
+const openSockets = new Set();
 const server = net.createServer((socket) => {
+  openSockets.add(socket);
+  socket.once('close', () => openSockets.delete(socket));
   socket.setNoDelay?.(true);
   if (mode === 'crash-on-open') {
     socket.on('error', () => {});
@@ -220,8 +228,12 @@ async function executeCommand(inner) {
     ` 1${currentTarget === 'esp32s3.cpu1' ? '*' : ' '} esp32s3.cpu1       esp32s3    little esp32s3.cpu1       ${halted ? 'halted' : 'running'}`,
   ].join('\n');
   if (inner === 'targets') {
+    targetsCalls += 1;
     await examinedPromise;
-    if (connectLogged !== true) {
+    if (targetsDelayMs > 0 && targetsCalls >= targetsDelayFrom) await sleep(targetsDelayMs);
+    // crash-during-settle / link-drop-settle 默认不在 targets 时打 halt/Reset cause，
+    // 避免 settle 因“证据已齐”提前退出而错过故障注入窗口（R1 回归需要死在 settle 里）。
+    if (connectLogged !== true && mode !== 'crash-during-settle' && mode !== 'link-drop-settle' && mode !== 'orphan-grandchild') {
       connectLogged = true;
       if (mode === 'late-connection-logs') setTimeout(printConnectLogs, lateLogsMs);
       else printConnectLogs();
@@ -502,7 +514,7 @@ async function executeCommand(inner) {
 async function handle(script, socket) {
   if (script === 'shutdown') {
     say('Info : shutdown command invoked (fake)');
-    if (mode === 'no-shutdown' || mode === 'child') return;
+    if (mode === 'no-shutdown' || mode === 'child' || mode === 'orphan-grandchild') return;
     try { socket.end(); } catch { /* closed */ }
     setTimeout(() => process.exit(0), 20);
     return;
@@ -525,12 +537,52 @@ async function handle(script, socket) {
     setTimeout(() => process.exit(3), 20);
     return;
   }
+  // N4：在 targets 回包前先脱离 spawn 一个独立孙进程并打印 pid，随后根进程在回包后退出。
+  if (inner === 'targets' && mode === 'orphan-grandchild' && !connectLogged) {
+    connectLogged = true;
+    let orphanPid = null;
+    if (process.platform === 'win32') {
+      const { execFileSync } = await import('node:child_process');
+      orphanPid = Number(execFileSync('powershell.exe', [
+        '-NoProfile', '-Command',
+        `(Start-Process -FilePath '${process.execPath}' -ArgumentList '-e','setTimeout(()=>{},60000)' -PassThru -WindowStyle Hidden).Id`,
+      ], { encoding: 'utf8' }).trim());
+    } else {
+      const orphan = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], {
+        stdio: 'ignore',
+        detached: true,
+      });
+      orphan.unref();
+      orphanPid = orphan.pid;
+    }
+    say(`Info : orphan grandchild pid=${orphanPid}`);
+  }
   const result = await executeCommand(inner);
   if (inner === process.env.FAKE_DELAY_COMMAND) await sleep(150);
   const branch = result.ok ? wrapper.okBranch : wrapper.errBranch;
   const evaluated = evaluateSet(branch, { __skylight_err: result.ok ? result.value : result.error });
   writeRaw(socket, evaluated.output);
-  if (mode === 'external-stop-precheck' && inner === 'esp32s3.cpu0 curstate'
+  // R1 故障注入必须在 targets 的回包真正写出之后再发生（settle 窗口起点）。
+  if (inner === 'targets' && mode === 'crash-during-settle') {
+    const failMs = Number(process.env.FAKE_SETTLE_FAIL_MS ?? 100) || 100;
+    setTimeout(() => {
+      say('Info : fake crashing during connection settle');
+      process.exit(6);
+    }, failMs);
+  }
+  if (inner === 'targets' && mode === 'link-drop-settle') {
+    const failMs = Number(process.env.FAKE_SETTLE_FAIL_MS ?? 100) || 100;
+    setTimeout(() => {
+      say('Info : fake dropping Tcl link during connection settle');
+      for (const openSocket of [...openSockets]) {
+        try { openSocket.destroy(); } catch { /* closed */ }
+      }
+    }, failMs);
+  }
+  if (inner === 'targets' && mode === 'orphan-grandchild' && connectLogged) {
+    connectLogged = 'done';
+    setTimeout(() => process.exit(0), 80);
+  }  if (mode === 'external-stop-precheck' && inner === 'esp32s3.cpu0 curstate'
     && !injected && !halted && result.ok === true && result.value === 'running') {
     injected = true;
     setTimeout(() => {

@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { actionHarness } from './action-harness.mjs';
@@ -263,6 +263,62 @@ test('v1.3 清理：共用调试门禁拒绝规则保留（真实用户根/相�
   assert.equal(debugOpenOcdEnabled({}), false);
   assert.equal(debugOpenOcdEnabled({ SKYLIGHT_DEBUG_OPENOCD: '1' }), false);
 });
+
+test('item 117 N1：隔离根拒绝真实根本身、任意子目录、.. 回绕、符号链接/junction 指向真实根内部', () => {
+  const realHome = userInfo().homedir;
+  const home = realpathSync.native(realHome);
+  const tempBase = mkdtempSync(join(tmpdir(), 'skylight-n1-gate-'));
+  try {
+    // 反例：真实根本身（含尾随分隔符/大小写变形/子目录/.dsh 子目录）。
+    assert.match(isolatedDebugHomeProblem(realHome, {}), /真实用户数据根/);
+    assert.match(isolatedDebugHomeProblem(`${home}${sep()}`, {}), /真实用户数据根/);
+    assert.match(isolatedDebugHomeProblem(join(home, 'any-subdir-not-created'), {}), /真实用户数据根/);
+    assert.match(isolatedDebugHomeProblem(join(home, '.dsh', 'deep', 'dir'), {}), /真实用户数据根/);
+    assert.match(isolatedDebugHomeProblem(join(home, 'subdir', '..', 'inner'), {}), /真实用户数据根/, '`subdir/..` 词法回绕仍在真实根内');
+    if (process.platform === 'win32') {
+      assert.match(isolatedDebugHomeProblem(home.toUpperCase(), {}), /真实用户数据根/, 'Windows 路径大小写不敏感');
+    }
+    // `<真实 home>/../outside`：规范化后落在真实根之外（C:\Users\outside 或 /home/outside）→ 不因真实根规则拒绝。
+    const outside = join(home, '..', 'outside-isolated-xyz');
+    assert.equal(isolatedDebugHomeProblem(outside, {}), null, '<真实 home>/../outside 不在真实根内部，不应被真实根规则拒绝');
+
+    // 符号链接 / junction 指向真实根内部（链接本身建在临时目录里，只在临时目录建/删，不碰真实 home）。
+    const linkToHome = join(tempBase, 'link-to-home');
+    const linkToDotDsh = join(tempBase, 'link-to-dsh');
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    symlinkSync(home, linkToHome, linkType);
+    symlinkSync(join(home, '.dsh'), linkToDotDsh, linkType);
+    assert.match(isolatedDebugHomeProblem(linkToHome, {}), /真实用户数据根/, '符号链接指向真实根本身必须拒绝');
+    assert.match(isolatedDebugHomeProblem(join(linkToHome, 'nonexistent-subdir-n1'), {}), /真实用户数据根/, '链接指向真实根、子目录尚不存在也必须拒绝');
+    assert.match(isolatedDebugHomeProblem(linkToDotDsh, {}), /真实用户数据根/, '符号链接指向真实 .dsh 必须拒绝');
+    assert.match(isolatedDebugHomeProblem(join(linkToHome, 'deep-sub'), {}), /真实用户数据根/, '链接下再进子目录也必须拒绝');
+    // 悬空符号链接（指向真实根内不存在的子目录）：POSIX symlink 支持悬空目标；Windows 目录符号链接/普通链接
+    // 需要特权，建不了时跳过悬空这一支，用上面的「真实根链接 + 不存在尾段」覆盖同一条代码路径。
+    if (process.platform !== 'win32') {
+      const dangling = join(tempBase, 'dangling-to-home-sub');
+      symlinkSync(join(home, 'dangling-nonexistent-subdir'), dangling);
+      assert.match(isolatedDebugHomeProblem(dangling, {}), /真实用户数据根/, '悬空链接指向真实根内目录必须拒绝');
+    }
+
+    // 正例：临时根下的独立子目录、以及指向临时隔离目录的符号链接（不指向真实数据目录）允许。
+    const goodDir = join(tempBase, 'iso-home');
+    mkdirSync(goodDir, { recursive: true });
+    const goodLink = join(tempBase, 'link-to-good');
+    symlinkSync(goodDir, goodLink, process.platform === 'win32' ? 'junction' : 'dir');
+    assert.equal(isolatedDebugHomeProblem(goodDir, {}), null);
+    assert.equal(isolatedDebugHomeProblem(goodLink, {}), null);
+
+    // 组合门与五工具 gate 同步收紧（不只 isolatedDebugHomeProblem 单函数拒绝）。
+    const gateBase = { SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_OPENOCD_PATH: process.execPath };
+    assert.equal(debugOpenOcdEnabled({ ...gateBase, SKYLIGHT_HOME: linkToHome }), false);
+    assert.equal(debugOpenOcdEnabled({ ...gateBase, SKYLIGHT_HOME: join(home, 'sub') }), false);
+    assert.match(debugGateProblem({ env: gateBase, flag: 'SKYLIGHT_DEBUG_OPENOCD', home: join(linkToHome, 'sub') }), /真实用户数据根/);
+  } finally {
+    rmSync(tempBase, { recursive: true, force: true });
+  }
+});
+
+function sep() { return process.platform === 'win32' ? '\\' : '/'; }
 
 test('v1.3 清理：共享 DebugSession 保留，旧 D1 模拟适配器已删除', () => {
   assert.equal(existsSync(join(ROOT, 'host/debug-session.js')), true, '五工具共享 DebugSession 保留');

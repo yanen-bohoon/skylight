@@ -459,3 +459,153 @@ test('D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定', () =
   assert.match(script, /##SKYLIGHT-ERR:/);
   assert.equal(script.includes('\x1a'), false, '分帧字节由发送路径统一追加');
 });
+
+test('item 117 R1：crash-during-settle —— settle 窗口内工具退出回 tool-crashed，不登记 ok，资源清理归零', async () => {
+  const adapter = adapterFor('crash-during-settle', {
+    connectionLogSettleMs: 600,
+    env: { FAKE_SETTLE_FAIL_MS: '120' },
+  });
+  const result = await adapter.request({ id: 'crash-settle', operationId: 'op-crash-settle', method: 'open' });
+  assert.equal(result.ok, false, `settle 内崩溃不得返回 ok:true: ${JSON.stringify(result)}`);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'tool-crashed');
+  assert.equal(result.error.details.operationId, 'op-crash-settle');
+  await until(() => adapter.stats().processes === 0, 'crash-during-settle process gone');
+  const pid = adapter.stats().pid;
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.deepEqual(
+    { processes: adapter.stats().processes, listeners: adapter.stats().listeners, pending: adapter.stats().pending, timers: adapter.stats().timers },
+    { processes: 0, listeners: 0, pending: 0, timers: 0 },
+  );
+  await until(() => !pidAlive(pid), 'crash-during-settle pid gone');
+});
+
+test('item 117 R1：link-drop-settle —— settle 窗口内 Tcl 断链回 tcl-link-closed，回收进程且不返回 ok:true', async () => {
+  const adapter = adapterFor('link-drop-settle', {
+    connectionLogSettleMs: 600,
+    env: { FAKE_SETTLE_FAIL_MS: '120' },
+  });
+  const result = await adapter.request({ id: 'link-drop-settle', operationId: 'op-link-drop-settle', method: 'open' });
+  assert.equal(result.ok, false, `settle 内断链不得返回 ok:true: ${JSON.stringify(result)}`);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.ok(['tcl-link-closed', 'tcl-link-failed', 'tool-crashed'].includes(result.error.details.reason), JSON.stringify(result.error.details));
+  assert.equal(result.error.details.operationId, 'op-link-drop-settle');
+  await until(() => adapter.stats().processes === 0, 'link-drop-settle tool killed');
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true);
+  assert.deepEqual(
+    { processes: adapter.stats().processes, listeners: adapter.stats().listeners, pending: adapter.stats().pending, timers: adapter.stats().timers },
+    { processes: 0, listeners: 0, pending: 0, timers: 0 },
+  );
+});
+
+test('item 117 R1：open 返回前的零延时窗口复核也不漏掉 settle 刚结束时死亡的工具', async () => {
+  const adapter = adapterFor('crash-during-settle', {
+    connectionLogSettleMs: 150,
+    env: { FAKE_SETTLE_FAIL_MS: '30' },
+  });
+  const result = await adapter.request({ id: 'early-crash-settle', operationId: 'op-early-crash', method: 'open' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  await adapter.close();
+  assert.equal(adapter.stats().processes, 0);
+});
+
+test('item 117 R3：open 窗口内的连接 halt 锁存为 connection 证据，后续 capture/halt 的 halt 只记 haltObserved', async () => {
+  const adapter = adapterFor('no-connect-halt', { connectionLogSettleMs: 100 });
+  const opened = await adapter.request({ id: 'open-r3', operationId: 'op-open-r3', method: 'open' });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.value.haltedDuringConnect, false, 'no-connect-halt 不应有连接期 halt');
+  assert.equal(adapter.diagnostics().evidence.haltedDuringConnect, false);
+
+  // open 之后：先发命令再打印 Target halted 日志 → 属于命令阶段 halt，不得写成 connection halt。
+  const halted = await adapter.request({ id: 'halt-r3', method: 'halt' });
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+  const evidence = adapter.diagnostics().evidence;
+  assert.equal(evidence.haltedDuringConnect, false, '命令阶段 halt 不得污染 haltedDuringConnect');
+  assert.equal(evidence.haltedPc, null, '命令阶段 halt 不得污染 connection haltedPc');
+  assert.equal(evidence.haltObserved, true, '窗口后观测到的 halt 应记入 haltObserved');
+  assert.equal(evidence.haltObservedPc, '0x42015a2b');
+  await adapter.close();
+});
+
+test('item 117 R3：既有 B2 连接期晚到日志（未发 halt/capture 前）仍归连接期证据；服务层六轴口径一致', async () => {
+  const adapter = adapterFor('late-connection-logs', {
+    connectionLogSettleMs: 100,
+    env: { FAKE_LATE_LOGS_MS: '350' },
+  });
+  const opened = await adapter.request({ id: 'open-b2', method: 'open' });
+  assert.equal(opened.ok, true);
+  assert.equal(opened.value.haltedDuringConnect, false, 'open 快照按 settle 窗口如实记 false（不伪造）');
+  // 在没有任何命令发出前等到连接期日志（350ms）到达，仍属于连接期证据。
+  await sleep(600);
+  const evidence = adapter.diagnostics().evidence;
+  assert.equal(evidence.haltedDuringConnect, true, '尚未执行 halt/capture 前到达的连接日志仍归 connection 证据');
+  assert.equal(evidence.haltedPc, '0x42015a50');
+  await adapter.close();
+});
+
+test('item 117 N4：Windows 父进程先退留下脱离孙进程（taskkill /T 失效场景）由 Job Object 整棵回收', { skip: process.platform !== 'win32' }, async () => {
+  const adapter = adapterFor('orphan-grandchild', { closeGraceMs: 500 });
+  const result = await adapter.request({ id: 'open-orphan-tree', method: 'open' });
+  // 根进程在 open 的 settle 前（targets 后）优雅退出，留下脱离孙进程 → open 必须失败（R1），
+  // 且清理路径仍要把 Job 里的脱离孙进程回收干净，不留孤儿。
+  const orphanPid = Number(/orphan grandchild pid=(\d+)/.exec(adapter.output().stderr)?.[1] ?? 0);
+  assert.ok(orphanPid > 0, `孤儿孙进程 pid 应已打印: ${adapter.output().stderr.slice(-500)}`);
+  assert.equal(result.ok, false, `父进程退出后 open 不得 ok:true: ${JSON.stringify(result)}`);
+  const jobApi = adapter.stats();
+  assert.equal(jobApi.jobAssignedRootPid !== null, true, 'Windows 下应已把根进程放入 Job Object');
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  await until(async () => !(await pidReallyAlive(orphanPid)), `orphan grandchild ${orphanPid} reclaimed`, 5_000);
+  assert.equal(adapter.stats().processes, 0);
+  assert.equal(adapter.stats().jobHandleOpen, false);
+});
+
+test('item 117 N4 对照：未挂 Job 的脱离孙进程在父退出后确实存活，且可被显式回收', { skip: process.platform !== 'win32' }, async () => {
+  // 独立直接起根进程（不经适配器），证明测试夹具的“父先退、脱离孙存活”前提成立，
+  // 从而上面适配器用例的回收断言不是“孙本来就死了”的假阳性。
+  const { spawn } = await import('node:child_process');
+  const child = spawn(process.execPath, [FIXTURE, '-s', process.cwd(), '-c', 'gdb_port disabled', '-c', 'telnet_port disabled', '-c', 'tcl_port 0', '-c', 'bindto 127.0.0.1', '-f', 'board/esp32s3-builtin.cfg'], {
+    env: { ...process.env, FAKE_OPENOCD_MODE: 'orphan-grandchild' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let err = '';
+  child.stderr.on('data', (d) => { err += d.toString(); });
+  await until(() => /Listening on port (\d+) for tcl connections/.test(err), 'control orphan root listening');
+  const port = Number(/Listening on port (\d+) for tcl connections/.exec(err)[1]);
+  const sock = net.connect({ host: '127.0.0.1', port });
+  sock.on('error', () => {});
+  await new Promise((resolve) => sock.once('connect', resolve));
+  sock.write(`${tclScriptFor('targets')}${'\x1a'}`);
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`orphan root did not exit\n${err}`)), 8000);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+    child.once('error', (e) => { clearTimeout(timer); reject(e); });
+  });
+  try { sock.destroy(); } catch { /* closed */ }
+  const orphanPid = Number(/orphan grandchild pid=(\d+)/.exec(err)?.[1] ?? 0);
+  assert.ok(orphanPid > 0, err);
+  await sleep(500);
+  try {
+    assert.equal(await pidReallyAlive(orphanPid), true, '未挂 Job 时脱离孙进程在父退出后仍存活');
+  } finally {
+    try { process.kill(orphanPid, 'SIGKILL'); } catch { /* ignore */ }
+  }
+  await until(async () => !(await pidReallyAlive(orphanPid)), 'manual cleanup of control orphan');
+});
+
+async function pidReallyAlive(pid) {
+  if (process.platform !== 'win32') return pidAlive(pid);
+  const { createWindowsJobApi } = await import('../host/debug-process-tree.js');
+  const mod = await import('koffi');
+  const api = createWindowsJobApi({ koffiModule: mod.default ?? mod });
+  const h = api.OpenProcess(0x1000, false, pid);
+  if (!h) return false;
+  const buf = Buffer.alloc(4);
+  const ok = api.GetExitCodeProcess(h, buf);
+  api.CloseHandle(h);
+  return ok === true && buf.readUInt32LE(0) === 259;
+}
