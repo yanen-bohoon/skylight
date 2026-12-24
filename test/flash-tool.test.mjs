@@ -38,7 +38,7 @@ function createProcessRunner() {
   const queue = [];
   const runner = async (command, args, options) => {
     calls.push({ command, args, options });
-    if (queue.length === 0) return { exitCode: 0, stdout: '', stderr: '' };
+    if (queue.length === 0) return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
     const next = queue.shift();
     if (next instanceof Error) throw next;
     return next;
@@ -241,7 +241,7 @@ test('serial_flash probe: reports esptool missing when the resolver has no tool'
 
 test('serial_flash flash: executes directly without approval, closes/suspends the active session, then resumes', async () => {
   const { tool, process, service } = createTool();
-  process.queue.push({ exitCode: 0, stdout: 'wrote 12 bytes', stderr: '' });
+  process.queue.push({ exitCode: 0, stdout: 'wrote 12 bytes\nHash of data verified.\n', stderr: '' });
 
   const result = await tool.execute({
     action: 'flash',

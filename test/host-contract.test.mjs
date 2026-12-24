@@ -147,9 +147,12 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
   'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['sessionId', 'string', false],
-    ['firmwarePath', 'string', false], ['offset', 'string', false], ['expectedChip', 'string', false],
-    ['baudRate', 'integer', false], ['verify', 'boolean', false], ['timeoutMs', 'integer', false],
-    ['waitForDeviceMs', 'integer', false]],
+    ['stableId', 'string', false], ['firmwarePath', 'string', false], ['offset', 'string', false],
+    ['format', 'string', false], ['dryRun', 'boolean', false], ['sha256', 'string', false],
+    ['expectedSha256', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
+    ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false],
+    ['resetAfter', 'boolean|string', false], ['bootLogMs', 'integer', false], ['resetTimeoutMs', 'integer', false],
+    ['resumeTimeoutMs', 'integer', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
@@ -1696,7 +1699,9 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   // ① 动作层的参数表就是 flash-tool 的字段集，多一个少一个都红（动作层不另解释、不加字段）。
   assert.deepEqual(
     Object.keys(FLASH_PARAMETERS.properties).sort(),
-    ['action', 'baudRate', 'expectedChip', 'firmwarePath', 'offset', 'portPath', 'sessionId', 'timeoutMs', 'verify', 'waitForDeviceMs'],
+    ['action', 'baudRate', 'bootLogMs', 'dryRun', 'expectedChip', 'expectedSha256', 'firmwarePath', 'format',
+      'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs', 'sessionId', 'sha256', 'stableId',
+      'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
   assert.deepEqual(
@@ -1708,7 +1713,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   for (const [name, check] of Object.entries(paramsBlock)) {
     assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
   }
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action', 'sessionId'], 'PARAMETERS 必填项原样生效（缺 action/sessionId 由 flash-tool 拒绝）');
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 必填项原样生效（显式目标由 flash-tool 在运行期校验）');
   assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
 
   // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。
@@ -1723,13 +1728,23 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   const params = {
     action: 'flash',
     portPath: 'COM7',
+    sessionId: 's1',
+    stableId: 'USB\\VID_303A&PID_1001\\A',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
+    format: 'bin',
+    dryRun: false,
+    sha256: 'a'.repeat(64),
+    expectedSha256: 'a'.repeat(64),
     expectedChip: 'esp32s3',
     baudRate: 460800,
     verify: false,
     timeoutMs: 90_000,
     waitForDeviceMs: 5_000,
+    resetAfter: 'hard',
+    bootLogMs: 1_000,
+    resetTimeoutMs: 15_000,
+    resumeTimeoutMs: 15_000,
   };
   const result = await dispatcher.dispatch({ action: 'serial.flash', params, client: { kind: 'cli', pid: process.pid } }, { token: ROOT_TOKEN });
 

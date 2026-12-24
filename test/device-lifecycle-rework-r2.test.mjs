@@ -653,12 +653,12 @@ test('R2 P2 生产目录：打开时枚举异常降级离线保留会话，恢�
 
 /* 契约与文档：sessionId 必填标记、MCP 描述和文档示例一致。 */
 
-test('R2 契约与文档：serial_flash 必填 sessionId，示例不再缺 id', () => {
-  assert.ok(FLASH_PARAMETERS.required.includes('sessionId'));
+test('R2 契约与文档：serial_flash 显式目标（sessionId 或 stableId+portPath），示例不再缺目标', () => {
   assert.ok(FLASH_PARAMETERS.required.includes('action'));
+  assert.equal(FLASH_PARAMETERS.required.includes('sessionId'), false, '第二阶段支持无会话时 stableId+portPath 离线预备');
   const flash = face.TOOLS.find((tool) => tool.name === 'serial_flash');
-  assert.ok(flash.inputSchema.required.includes('sessionId'));
-  assert.match(flash.description, /sessionId required/);
+  assert.ok(flash.inputSchema.required.includes('action'));
+  assert.match(flash.description, /sessionId or/);
 
   const docsPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs/MCP-TOOLS.md');
   const docs = readFileSync(docsPath, 'utf8');
@@ -666,7 +666,7 @@ test('R2 契约与文档：serial_flash 必填 sessionId，示例不再缺 id', 
   const end = docs.indexOf('### serial_wait', start);
   assert.ok(start >= 0 && end > start, '文档必须包含 serial_flash 小节');
   const section = docs.slice(start, end);
-  assert.match(section, /\| `sessionId` \| string \| 是 \|/, '参数表必须标记 sessionId 必填');
+  assert.match(section, /\| `sessionId` \| string \| 否 \|/, '参数表必须标记 sessionId 可选（可用 stableId+portPath）');
   const examples = [...section.matchAll(/serial_flash\(\{[^\n]*\}\)/g)].map((match) => match[0]);
   assert.ok(examples.length >= 2, '文档应保留 serial_flash 示例');
   for (const example of examples) {

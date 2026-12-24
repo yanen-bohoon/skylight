@@ -162,9 +162,8 @@ test('场景 3 间歇重连：离线读历史、立即写错、wait 与 flash �
     },
     processRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     fileSystem: {
-      existsSync: () => true,
-      readFileSync: () => Buffer.alloc(0),
-      statSync: () => ({ size: 0 }),
+      async stat() { return { isFile: () => true, size: 1 }; },
+      async readFile() { return Buffer.from([0xe9, 0x01, 0x02, 0x03]); },
     },
     resolveEsptool: () => 'esptool.py',
   });

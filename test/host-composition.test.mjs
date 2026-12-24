@@ -217,7 +217,7 @@ test('composition: every registered action reaches a real dependency (no *-unava
   assert.ok(String(sshOpen.error.code).startsWith('ssh/'), `ssh.open 必须回 ssh/* 领域码，实际 ${sshOpen.error.code}`);
 
   // 项目级令牌同样能走到服务（作用域来自令牌，不是参数）。
-  const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: {}, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
+  const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: { projectKey: 'C:/work/a' }, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
   assert.equal(projectList.ok, true);
   assert.equal(projectList.value.projectKey, 'C:/work/a');
 });

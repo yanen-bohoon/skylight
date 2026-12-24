@@ -57,7 +57,7 @@ function blockingCatalog() {
   return { service: { list }, state };
 }
 
-/** 一次动手的 flash 工具：真实现不在这里，只验证分派器按类别把取消留到安全点。 */
+/** 第二阶段：烧录执行中取消必须中止信号，工具按四轴返回 executed:true + outcome:"unknown"。 */
 function blockingFlash() {
   const state = { calls: 0, signalAborted: null, cancelRequested: null };
   let release = null;
@@ -68,10 +68,26 @@ function blockingFlash() {
       async execute(_params, exec) {
         state.calls += 1;
         entered();
-        await new Promise((resolve) => { release = resolve; });
-        state.signalAborted = exec?.signal?.aborted === true;
-        state.cancelRequested = typeof exec?.cancelRequested === 'function' ? exec.cancelRequested() : null;
-        return { ok: true, action: 'flash', stdout: 'wrote firmware', exitCode: 0 };
+        return await new Promise((resolve) => {
+          release = () => {
+            state.signalAborted = exec?.signal?.aborted === true;
+            state.cancelRequested = typeof exec?.cancelRequested === 'function' ? exec.cancelRequested() : null;
+            resolve({ ok: true, action: 'flash', stdout: 'wrote firmware', exitCode: 0 });
+          };
+          exec?.signal?.addEventListener?.('abort', () => {
+            state.signalAborted = true;
+            state.cancelRequested = typeof exec?.cancelRequested === 'function' ? exec.cancelRequested() : null;
+            resolve({
+              ok: false,
+              error: { code: 'flash/aborted', message: 'esptool operation was aborted' },
+              executed: true,
+              exitCode: null,
+              verification: 'unknown',
+              outcome: 'unknown',
+              retry: { auto: false },
+            });
+          }, { once: true });
+        });
       },
     },
     state,
@@ -190,7 +206,7 @@ test('F2 dispatcher: an explicit deadline ends the wait with a timeout-marked ab
   assert.equal(catalog.state.calls, 1);
 });
 
-test('F2 dispatcher: serial.flash cancellation is a safe finish — signal is never aborted and the write completes once', async () => {
+test('F2 dispatcher: serial.flash cancellation aborts the signal and preserves the four-axis unknown result', async () => {
   const flash = blockingFlash();
   const harness = actionHarness({ services: { flash: flash.service } });
   const controller = new AbortController();
@@ -208,19 +224,14 @@ test('F2 dispatcher: serial.flash cancellation is a safe finish — signal is ne
   await flash.inWrite;
 
   controller.abort();
-  // 烧录类操作取消后仍在执行：调用方拿到终态之前，驱动必须先把这一次写完。
-  const NOT_SETTLED = Symbol('flash settled too early');
-  const early = await Promise.race([
-    pending,
-    new Promise((resolve) => { const timer = setTimeout(() => resolve(NOT_SETTLED), 40); timer.unref?.(); }),
-  ]);
-  assert.equal(early, NOT_SETTLED, '取消不能粗暴中断写闪存');
-
-  flash.release();
   const result = await pending;
-  assert.equal(result.ok, true, 'finish 类操作按驱动结果收尾，不谎报取消');
-  assert.equal(flash.state.signalAborted, false, '信号在写闪存期间不能中止（不 kill esptool）');
-  assert.equal(flash.state.cancelRequested, true, '取消意图可见，工具在安全点自己判断');
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'flash/aborted');
+  assert.equal(result.executed, true, '执行中取消不得被改写成未执行');
+  assert.equal(result.outcome, 'unknown', '执行中取消结果不确定，禁止自动重试');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.equal(flash.state.signalAborted, true, '执行中取消必须中止信号以回收 esptool 进程树');
+  assert.equal(flash.state.cancelRequested, true, '取消意图可见');
   assert.equal(flash.state.calls, 1);
   assert.deepEqual(harness.dispatcher.operationStats(), {
     active: 0, retained: 1, timers: 0, listeners: 0,
@@ -232,8 +243,8 @@ test('F2 dispatcher: serial.flash cancellation is a safe finish — signal is ne
     offset: '0x10000',
     portPath: 'COM7',
   }, { operationId: 'op-flash-1' });
-  assert.deepEqual(replay, result, '烧录重试拿到同一个完成结果');
-  assert.equal(flash.state.calls, 1);
+  assert.deepEqual(replay, result, '重放拿到同一个完成结果');
+  assert.equal(flash.state.calls, 1, 'unknown 结果绝不自动重发');
 });
 
 test('F2 dispatcher: a dispatch without a caller operation id is transient (no retained result)', async () => {
