@@ -664,10 +664,18 @@ test('S3-04 关键字等待：行游标/上下文/断线续等/丢行缺口/超�
   }, projectToken);
   assert.equal(rpcRead.ok, true, JSON.stringify(rpcRead));
   assert.equal(rpcRead.value.bytes, archived.payload.bytes, 'MCP 与 RPC 归档读取一致');
-  const rawRead = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: a.id, byteOffset: 0, maxBytes: 128 });
-  assert.equal(rawRead.isError, undefined, JSON.stringify(rawRead));
-  assert.equal(rawRead.payload.ok, true);
-  assert.equal(typeof rawRead.payload.bytes === 'string' && rawRead.payload.bytes.length > 0, true, '原始字节可按偏移取回');
+  const rawAll = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: a.id, byteOffset: 0, maxBytes: 256 });
+  assert.equal(rawAll.isError, undefined, JSON.stringify(rawAll));
+  assert.equal(rawAll.payload.ok, true);
+  assert.equal(typeof rawAll.payload.bytes === 'string' && rawAll.payload.bytes.length > 0, true, '原始字节可按偏移取回');
+  // B2：EvidenceRef.rawByteOffset 是该行原始 RX 字节起始偏移；按它取回的内容必须以该行文本开头。
+  const rawAtRef = await stack.callMcp(PROJECT, 'serial_raw_read', {
+    sessionId: a.id, byteOffset: ref.rawByteOffset, maxBytes: 256,
+  });
+  assert.equal(rawAtRef.isError, undefined, JSON.stringify(rawAtRef));
+  assert.equal(rawAtRef.payload.ok, true);
+  const rawAtRefText = Buffer.from(rawAtRef.payload.bytes, 'base64').toString('utf8');
+  assert.ok(rawAtRefText.startsWith('I (1) boot: RX ready'), `按 rawByteOffset 读回应以 boot 行开头: ${JSON.stringify(rawAtRefText)}`);
 });
 
 test('S3-05 多设备关联观察：≤8 设备独立时间线、项目隔离无串扰、超限如实拒绝', async (t) => {
