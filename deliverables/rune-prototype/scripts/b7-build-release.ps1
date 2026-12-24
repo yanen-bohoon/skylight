@@ -13,7 +13,7 @@ $ProgressPreference = 'SilentlyContinue'
 # B7 formal build: cargo release + bundled Node LTS + app/host/mcp/CLI + production node_modules.
 # ASCII-only source; Chinese product names are built from code points for PS 5.1 compatibility.
 if ([string]::IsNullOrWhiteSpace($PackageName)) {
-  $PackageName = [string][char]0x660E + [char]0x7A97 + ' 0.4.0 ' + [char]0x6B63 + [char]0x5F0F + [char]0x5305
+  $PackageName = [string][char]0x660E + [char]0x7A97 + ' 0.5.0 ' + [char]0x6B63 + [char]0x5F0F + [char]0x5305
 }
 if ([string]::IsNullOrWhiteSpace($NodeRuntime)) {
   $NodeRuntime = 'D:\rune-b1-release\' + [string][char]0x660E + [char]0x7A97 + ' ' + [char]0x53D1 + [char]0x5E03 + [char]0x9A8C + [char]0x8BC1 + '\runtime'

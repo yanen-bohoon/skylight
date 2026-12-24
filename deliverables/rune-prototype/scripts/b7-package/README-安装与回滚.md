@@ -1,4 +1,4 @@
-# 明窗 0.4.0 正式包（B7）
+# 明窗 0.5.0 正式包（B7）
 
 这是 Rune 前端的正式替代包（便携目录 + 安装脚本）。安装产物只包含 Rune 前端、Host、MCP/CLI
 入口与随包 Node 运行时；**不包含**旧 Electron 前端（`shell/`、`client.js`、`client-src/`、
@@ -9,7 +9,7 @@
 在 PowerShell 中执行（目标目录必须为空或不存在；**不会覆盖**已有安装）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target 'D:\明窗 0.4.0'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target 'D:\明窗 0.5.0'
 ```
 
 可选参数：
@@ -29,7 +29,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Target 'D:\�
 ## 卸载
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Target 'D:\明窗 0.4.0'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Target 'D:\明窗 0.5.0'
 ```
 
 卸载会删除安装目录与 `install-manifest.json` 记录的快捷方式；**不删除**用户数据目录。
@@ -40,7 +40,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -Target 'D:\
 用 `-Force` 安装时，旧版本被整体保留在 `<目标>.rune-backup-<时间戳>`。回滚：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\rollback.ps1 -Target 'D:\明窗 0.4.0'
+powershell -NoProfile -ExecutionPolicy Bypass -File .\rollback.ps1 -Target 'D:\明窗 0.5.0'
 ```
 
 脚本会删除当前安装目录与快捷方式，并把旧版备份移回目标目录。也可用 `-Backup <备份目录>`

@@ -18,7 +18,7 @@ test('package.json declares the Rune entry, exports, and files contract', () => 
   const pkg = readJson('package.json');
 
   assert.equal(pkg.name, '@local/skylight');
-  assert.equal(pkg.version, '0.4.0');
+  assert.equal(pkg.version, '0.5.0');
   assert.equal(pkg.type, 'module');
 
   // B7 入口切换：正常启动是 Rune；Node 侧入口只剩 Host，不再有 Electron 壳。

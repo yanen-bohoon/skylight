@@ -78,7 +78,7 @@ if (-not $NoShortcuts) {
   }
 }
 
-$version = '0.4.0'
+$version = '0.5.0'
 $versionFile = Join-Path $targetFull 'VERSION'
 if (Test-Path -LiteralPath $versionFile) {
   $versionLine = Get-Content -LiteralPath $versionFile -Encoding UTF8 | Where-Object { $_ -like 'version=*' } | Select-Object -First 1

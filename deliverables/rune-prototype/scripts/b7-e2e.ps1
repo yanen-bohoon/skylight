@@ -47,7 +47,7 @@ public class B7E2EWin {
 $exeName = [string][char]0x660E + [char]0x7A97 + '.exe'
 $appName = [string][char]0x660E + [char]0x7A97
 if ([string]::IsNullOrWhiteSpace($PackageRoot)) {
-  $PackageRoot = 'D:\rune-b7-release\' + $appName + ' 0.4.0 ' + [char]0x6B63 + [char]0x5F0F + [char]0x5305
+  $PackageRoot = 'D:\rune-b7-release\' + $appName + ' 0.5.0 ' + [char]0x6B63 + [char]0x5F0F + [char]0x5305
 }
 $installAName = $appName + ' ' + [char]0x5B89 + [char]0x88C5 + [char]0x9A8C + [char]0x8BC1   # install verification
 $installBName = $appName + ' ' + [char]0x56DE + [char]0x6EDA + [char]0x9A8C + [char]0x8BC1   # rollback verification
