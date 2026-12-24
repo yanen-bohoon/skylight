@@ -353,10 +353,10 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证�
 
     current.emitClose();
     await waitUntil(() => session.getState() === 'waiting-device', 3000, 'waiting-device after power loss');
-    const offline = await waitUntil(async () => {
+      const offline = await waitUntil(async () => {
       const events = await stack.timelineEvents('A');
       return events.find((event) => event.kind === 'offline' && event.seq > lastSeq) ?? null;
-    }, 3000, 'offline event');
+    }, 3000, `offline event ${wake}`);
     assert.equal(offline.details?.physicalSleep, true, '观测到设备侧进入深睡日志的离线才标 physicalSleep:true');
     lastSeq = offline.seq;
 
@@ -364,6 +364,14 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证�
     clock.value += 300_000; // 模拟 300s 深睡：虚拟时钟直接推进，不等待真实时间。
     stack.catalog.ports = [pnp('A', 'COM7')];
     await waitUntil(() => session.getState() === 'connected', 5000, `wake ${wake} connected`);
+    // 等本次重连的 online 事件先落盘后再发唤醒横幅，保证时钟推进与在线事件 at 的时间顺序确定（不再偶发平行数组错位）。
+    const onlineEvent = await waitUntil(async () => {
+      const events = await stack.timelineEvents('A');
+      return events.find((event) => event.kind === 'online' && event.seq > lastSeq) ?? null;
+    }, 3000, `online event ${wake}`);
+    assert.equal(Date.parse(onlineEvent.at) - Date.parse(offline.at), 300_000,
+      `第 ${wake} 次重连 online(${onlineEvent.at}) - offline(${offline.at}) 应恰好为深睡推进的 300s`);
+    lastSeq = onlineEvent.seq;
     stack.latestTransport().emitData(`${WAKE_BANNER}I (${wake * 10}) boot: RX ready\r\n`);
     const wakeBoot = await waitUntil(async () => {
       const events = await stack.timelineEvents('A');
@@ -440,13 +448,21 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证�
   assert.equal(report.cycles.items[4].open, true, '第 4 次唤醒后保持在线如实标 open');
   assert.equal(report.unverified.some((entry) => entry.kind === 'boot-cycle' && entry.reason === 'boot-log-missing'), true);
 
-  // 深睡 300s：离线→下次在线间隔 ≥ 300000ms（虚拟时钟）。
-  const onlineAt = events.filter((event) => event.kind === 'online').map((event) => Date.parse(event.at));
-  const offlineAt = events.filter((event) => event.kind === 'offline').map((event) => Date.parse(event.at));
-  assert.equal(onlineAt.length, 5);
-  assert.equal(offlineAt.length, 4);
-  const sleeps = onlineAt.slice(1).map((value, index) => value - offlineAt[index]);
-  assert.ok(sleeps.every((delta) => delta >= 300_000), `深睡间隔 ${JSON.stringify(sleeps)}`);
+  // 深睡 300s：按 seq 顺序把每个 offline 与紧随其后的在线段开启事件（online/migrated）配对，间隔恰为 300000ms（虚拟时钟）。
+  const sleepPairEvents = events.filter((event) => event.kind === 'offline' || event.kind === 'online' || event.kind === 'migrated');
+  assert.deepEqual(sleepPairEvents.map((event) => event.kind),
+    ['online', 'offline', 'online', 'offline', 'online', 'offline', 'online', 'offline', 'online']);
+  const sleeps = [];
+  for (let index = 1; index < sleepPairEvents.length; index += 2) {
+    const offline = sleepPairEvents[index];
+    const nextOnline = sleepPairEvents[index + 1];
+    assert.equal(offline.kind, 'offline');
+    assert.equal(nextOnline?.kind === 'online' || nextOnline?.kind === 'migrated', true);
+    assert.equal(offline.sessionId, nextOnline.sessionId);
+    assert.ok(Date.parse(nextOnline.at) >= Date.parse(offline.at));
+    sleeps.push(Date.parse(nextOnline.at) - Date.parse(offline.at));
+  }
+  assert.deepEqual(sleeps, [300_000, 300_000, 300_000, 300_000], `深睡间隔 ${JSON.stringify(sleeps)}`);
   assert.equal(report.truncated, false);
   assert.equal(report.expired, false);
 });
