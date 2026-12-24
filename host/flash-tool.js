@@ -901,8 +901,9 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
     return failure('flash/invalid-plan', 'esptool does not support --no-verify; verify:false cannot be honored');
   }
 
+  let commandExecuted = false;
   try {
-    return await service.withFlashSuspended(action, async (flash) => {
+    const flashResult = await service.withFlashSuspended(action, async (flash) => {
       let operationResult = null;
       if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
         return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
@@ -976,7 +977,9 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
           : [...esptool.args, '--chip', plan.chip, '--port', plan.port, '--baud', String(plan.baudRate), 'erase_flash'];
 
         let result;
+        let commandStarted = false;
         try {
+          commandStarted = true;
           result = await runEsptool({
             processRunner,
             esptool,
@@ -987,29 +990,43 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
             onStderr: flash.output,
           });
         } catch (error) {
+          const notFound = error?.code === 'ENOENT';
+          commandExecuted = commandStarted && !notFound;
           operationResult = failure(
-            error?.code === 'ENOENT' ? 'flash/esptool-missing' : 'flash/write-failed',
+            notFound ? 'flash/esptool-missing' : 'flash/write-failed',
             error instanceof Error ? error.message : String(error),
+            { executed: commandExecuted, exitCode: null },
           );
           flash.event(`${action} failed: ${operationResult.error.message}`, 'failure');
         }
 
         if (result !== undefined) {
-          if (!await identityStillMatches(session, identity, flash)) {
-            operationResult = failure(DEVICE_WAIT_CODES.ambiguous, 'esptool 执行期间设备身份或端口发生变化，已中止');
-            flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
-          } else {
+          // 执行已经发生：先按 esptool 的真实结果结算「是否执行 / 退出码 / 输出」，
+          // 不在结果之后用事后身份扫描覆写它。设备复位/重枚举、目录暂时失败或身份
+          // 变化属于「会话恢复情况」，由 withFlashSuspended 单独报告；已执行过的
+          // 擦写不能再说成从未执行，也不能因退出码 0 就宣称设备已重新上线。
+          const notSpawned = result.errorCode === 'ENOENT'
+            || (result.exitCode === null && !result.timedOut && !result.aborted && isEsptoolMissing(result));
+          const executed = commandStarted && !notSpawned;
+          commandExecuted = executed;
           if (result.stdoutStreamed === false && result.stdout !== '') flash.output(result.stdout);
           if (result.stderrStreamed === false && result.stderr !== '') flash.output(result.stderr);
 
           const bounded = boundedProcess(result);
+          const exitCode = result.exitCode ?? null;
           if (result.timedOut) {
-            operationResult = { ...failure('flash/timeout', 'esptool operation timed out'), ...bounded, durationMs: now() - startTime };
+            operationResult = {
+              ...failure('flash/timeout', 'esptool operation timed out', { executed, exitCode, ...bounded, durationMs: now() - startTime }),
+            };
           } else if (result.aborted) {
-            operationResult = { ...failure('flash/aborted', 'esptool operation was aborted'), ...bounded, durationMs: now() - startTime };
+            operationResult = {
+              ...failure('flash/aborted', 'esptool operation was aborted', { executed, exitCode, ...bounded, durationMs: now() - startTime }),
+            };
           } else if (result.exitCode !== 0) {
             const code = esptoolFailureCode(result, 'flash/write-failed');
-            operationResult = { ...failure(code, `esptool exited with code ${String(result.exitCode)}`), ...bounded, durationMs: now() - startTime };
+            operationResult = {
+              ...failure(code, `esptool exited with code ${String(result.exitCode)}`, { executed, exitCode, ...bounded, durationMs: now() - startTime }),
+            };
           } else {
             operationResult = {
               ok: true,
@@ -1017,6 +1034,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
               sessionId: identity.id,
               plan,
               port: plan.port,
+              executed,
               exitCode: result.exitCode,
               durationMs: now() - startTime,
               verification: action === 'flash' ? (plan.verify ? 'passed' : 'skipped') : null,
@@ -1042,12 +1060,17 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
               : `${action} failed: ${operationResult.error.code}.`,
             operationResult.ok ? 'success' : 'failure',
           );
-          }
         }
       }
 
-      return operationResult ?? failure('flash/write-failed', 'Flash operation did not complete');
+      return operationResult ?? failure('flash/write-failed', 'Flash operation did not complete', { executed: false });
     }, { scope, sessionId: identity.id, identity });
+    return await finalizeFlashResult({
+      result: flashResult,
+      session,
+      waitForDeviceMs: args.waitForDeviceMs,
+      signal: exec?.signal,
+    });
   } catch (error) {
     const code = error?.code === 'ENOENT'
       ? 'flash/esptool-missing'
@@ -1059,7 +1082,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
             ? 'flash/port-busy'
             : 'flash/write-failed';
     workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
-    return failure(code, error instanceof Error ? error.message : String(error));
+    return failure(code, error instanceof Error ? error.message : String(error), { executed: commandExecuted });
   }
 }
 
@@ -1182,7 +1205,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       });
     }
 
-    return runFlashOperation({
+    const result = await runFlashOperation({
       action: values.action,
       args: values,
       service,
@@ -1194,6 +1217,12 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       now,
       scope,
     });
+    // 执行前拒绝（身份/计划/端口/取消等）在开始 esptool 之前返回，统一明确标为
+    // executed:false，与「已执行（无论退出码）」分开。
+    if (result !== null && typeof result === 'object' && result.ok !== true && result.executed === undefined) {
+      return { ...result, executed: false };
+    }
+    return result;
   }
 }
 
@@ -1294,6 +1323,48 @@ async function defaultProcessRunner(command, args, { signal, timeoutMs, onStdout
       timer.unref?.();
     }
   });
+}
+
+function describeSessionRecovery(session, reason) {
+  const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
+  const state = typeof session?.getState === 'function' ? session.getState() : (info?.state ?? null);
+  const path = typeof info?.path === 'string' && info.path !== '' ? info.path : null;
+  const pending = state === 'waiting-device';
+  return {
+    state,
+    path,
+    recovered: state === 'connected',
+    pending,
+    autoRecover: pending,
+    reason,
+  };
+}
+
+/**
+ * 执行后结果收尾：只补充「会话恢复情况」，不改写「是否执行 / 退出码 / 输出」。
+ * 若命令已执行且会话处于等待重连（例如设备复位后重新枚举），按 waitForDeviceMs
+ * 有界等待并刷新恢复状态；不会因为等待结果替换工具结果，也绝不自动重试命令。
+ */
+async function finalizeFlashResult({ result, session, waitForDeviceMs, signal }) {
+  if (result === null || typeof result !== 'object' || result.executed !== true) return result;
+  let recovery = result.sessionRecovery !== null && typeof result.sessionRecovery === 'object'
+    ? { ...result.sessionRecovery }
+    : describeSessionRecovery(session, 'resumed');
+  if (recovery.pending === true && Number.isInteger(waitForDeviceMs) && waitForDeviceMs > 0
+    && typeof session?.waitForOnline === 'function') {
+    try {
+      const waited = await session.waitForOnline({ timeoutMs: waitForDeviceMs, signal });
+      recovery = waited?.online === true
+        ? { ...describeSessionRecovery(session, 'auto-recovered'), recovered: true, pending: false, autoRecover: false }
+        : describeSessionRecovery(session, recovery.reason);
+    } catch (error) {
+      recovery = describeSessionRecovery(
+        session,
+        error?.code === DEVICE_WAIT_CODES.ambiguous ? 'identity-ambiguous' : recovery.reason,
+      );
+    }
+  }
+  return { ...result, sessionRecovery: recovery };
 }
 
 function createDefaults(deps = {}) {

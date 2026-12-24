@@ -1228,6 +1228,43 @@ export class SerialSession {
   }
 
   /**
+   * 后台目录核对发现已连接设备被换机、降级成弱身份或目录报告身份/端口冲突：
+   * 立即撤销旧连接的可写状态（关闭当前传输并进入 `ambiguous`），由人显式排除
+   * 冲突后重开；不把已经无法确认的句柄继续当成可写目标。
+   */
+  async noteIdentityConflict(reason = '设备身份或端口出现冲突，已撤销连接', { matches = [] } = {}) {
+    if (this.#manualClose || this.#closing || this.#closed) return this.#state;
+    if (this.#suspendedForFlash) return this.#state;
+    if (this.#state !== 'connected' && this.#state !== 'connecting') return this.#state;
+    const message = typeof reason === 'string' && reason !== ''
+      ? reason
+      : '设备身份或端口出现冲突，已撤销连接';
+    this.#generation += 1;
+    this.#reconnectGeneration += 1;
+    this.#cancelReconnect();
+    this.#cancelAbsenceTimer();
+    this.#stopStats();
+    this.#flush();
+    const transport = this.#transport;
+    this.#transport = null;
+    this.#detachTransport();
+    if (transport !== null && typeof transport.close === 'function') {
+      try {
+        const closing = transport.close();
+        if (closing !== null && closing !== undefined && typeof closing.then === 'function') {
+          closing.catch(() => {});
+        }
+      } catch {
+        // Releasing the old handle is best effort; the session is already revoked.
+      }
+    }
+    this.#offlineSince = this.#offlineSince ?? Date.now();
+    this.#lastErrorCode = DEVICE_AMBIGUOUS;
+    this.#enterAmbiguous({ matches }, null, message);
+    return this.#state;
+  }
+
+  /**
    * Resolve once the session reaches `connected`, or with `online:false` and
    * `timeout:true` when the bounded wait expires. Ambiguous matches reject
    * with `device/ambiguous`; a closed or timed-out session rejects with
@@ -1823,7 +1860,7 @@ export class SerialSession {
     return `多个串口匹配稳定标识 ${this.#stableId ?? ''}${suffix}，请人工选择端口`;
   }
 
-  #enterAmbiguous(resolved, generation = null) {
+  #enterAmbiguous(resolved, generation = null, message = null) {
     if (generation !== null && !this.#isPresenceCurrent(generation)) return;
     this.#generation += 1;
     this.#reconnectGeneration += 1;
@@ -1831,9 +1868,9 @@ export class SerialSession {
     this.#cancelAbsenceTimer();
     this.#stopStats();
     this.#lastErrorCode = DEVICE_AMBIGUOUS;
-    const message = this.#ambiguousMessage(resolved);
-    this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
-    this.appendWorkflowEvent(message, DEVICE_REAPPEAR_EVENT_KIND, { eventKind: 'ambiguous' });
+    const text = typeof message === 'string' && message !== '' ? message : this.#ambiguousMessage(resolved);
+    this.#setState('ambiguous', text, DEVICE_AMBIGUOUS);
+    this.appendWorkflowEvent(text, DEVICE_REAPPEAR_EVENT_KIND, { eventKind: 'ambiguous' });
   }
 
   #settlePresenceWaiters() {

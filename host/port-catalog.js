@@ -8,6 +8,10 @@ const KNOWN_USB_DEVICES = new Map([
 ]);
 
 const COM_PATH_PATTERN = /^COM(\d+)$/i;
+// Windows PnP device instance id（`<enumerator>\<device-id>\<instance>`，如
+// `USB\VID_303A&PID_1001\a1b2c3`）：约定不区分大小写。只认三段实例 id 形态，
+// 序列号（哪怕带连字符/字母大小写）不会因此被改写。
+const PNP_INSTANCE_PATTERN = /^[^\\\s]+\\[^\\\s]+\\[^\\\s]+$/;
 const UNKNOWN_DEVICE = { kind: 'unknown', chip: 'Unknown serial' };
 
 function nonEmptyString(value) {
@@ -72,6 +76,12 @@ function canonicalSerialNumber(value) {
   return nonEmptyString(value);
 }
 
+/** 是否为 Windows PnP 设备实例 id 形态（区分大小写语义按不区分处理）。 */
+export function isPnpInstanceId(value) {
+  const text = nonEmptyString(value);
+  return text !== null && PNP_INSTANCE_PATTERN.test(text);
+}
+
 export function portIdentity(port) {
   if (port === null || typeof port !== 'object') return null;
   const pnpId = canonicalPnpId(port.pnpId);
@@ -80,7 +90,8 @@ export function portIdentity(port) {
   if (serialNumber !== null) return serialNumber;
   const stableId = nonEmptyString(port.stableId);
   if (stableId !== null) {
-    return COM_PATH_PATTERN.test(stableId) ? stableId.toUpperCase() : stableId;
+    if (COM_PATH_PATTERN.test(stableId)) return stableId.toUpperCase();
+    return isPnpInstanceId(stableId) ? stableId.toUpperCase() : stableId;
   }
   const path = nonEmptyString(port.path);
   if (path === null) return null;
@@ -92,12 +103,17 @@ export function isStrongPortIdentity(stableId) {
   return typeof stableId === 'string' && stableId.length > 0 && !COM_PATH_PATTERN.test(stableId);
 }
 
-/** 请求侧 stableId 归一：trim；路径形态按 COM 路径不区分大小写。 */
+/**
+ * 请求侧 stableId 归一：trim；COM 路径按不区分大小写统一大写；PnP 实例 id 形态
+ * 按 Windows 约定统一大写（绑定、复用、等待与烧录共用同一身份）；序列号保持
+ * 原大小写精确匹配。
+ */
 export function normalizeRequestedIdentity(value) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (trimmed === '') return null;
-  return COM_PATH_PATTERN.test(trimmed) ? trimmed.toUpperCase() : trimmed;
+  if (COM_PATH_PATTERN.test(trimmed)) return trimmed.toUpperCase();
+  return isPnpInstanceId(trimmed) ? trimmed.toUpperCase() : trimmed;
 }
 
 /**

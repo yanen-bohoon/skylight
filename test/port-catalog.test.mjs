@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listPorts, portIdentity, resolveUniquePort } from '../host/port-catalog.js';
+import {
+  isPnpInstanceId,
+  listPorts,
+  normalizeRequestedIdentity,
+  portIdentity,
+  resolveUniquePort,
+} from '../host/port-catalog.js';
 
 function rawPort(overrides = {}) {
   return {
@@ -263,4 +269,39 @@ test('resolveUniquePort requires identity and port to be unique in both directio
   assert.equal(resolveUniquePort([{ path: 'COM11', stableId: 'COM11' }], { path: 'COM11' }).status, 'unique');
   // 唯一且独占的正例。
   assert.equal(resolveUniquePort([{ path: 'COM12', pnpId: 'D' }], { stableId: 'D' }).status, 'unique');
+});
+
+test('requested identity canonicalizes PnP instance ids only; serial numbers stay case-sensitive', () => {
+  const pnp = 'USB\\VID_303A&PID_1001\\a1b2c3';
+  assert.equal(isPnpInstanceId(pnp), true);
+  assert.equal(isPnpInstanceId(pnp.toUpperCase()), true);
+  assert.equal(isPnpInstanceId('SN-Abc123'), false);
+  assert.equal(isPnpInstanceId('COM7'), false);
+  assert.equal(normalizeRequestedIdentity(pnp), 'USB\\VID_303A&PID_1001\\A1B2C3');
+  assert.equal(normalizeRequestedIdentity(` ${pnp} `), 'USB\\VID_303A&PID_1001\\A1B2C3');
+  assert.equal(normalizeRequestedIdentity('SN-Abc123'), 'SN-Abc123');
+  assert.equal(normalizeRequestedIdentity('sn-abc123'), 'sn-abc123');
+  assert.equal(normalizeRequestedIdentity('com7'), 'COM7');
+  assert.equal(normalizeRequestedIdentity(''), null);
+
+  // 注入行只有 PnP 形态 stableId、没有 pnpId 字段时，也按 PnP 规则归一。
+  assert.equal(
+    portIdentity({ path: 'COM7', stableId: pnp }),
+    'USB\\VID_303A&PID_1001\\A1B2C3',
+  );
+  assert.equal(portIdentity({ path: 'COM7', serialNumber: 'SN-Abc123' }), 'SN-Abc123');
+  assert.equal(portIdentity({ path: 'COM7', stableId: 'SN-Abc123' }), 'SN-Abc123');
+
+  // 同一 PnP 身份的大小写请求都指向唯一目标；序列号 A/a 仍是两枚不同身份。
+  const pnpRows = [{ path: 'COM7', pnpId: pnp }];
+  assert.equal(resolveUniquePort(pnpRows, { stableId: pnp }).status, 'unique');
+  assert.equal(resolveUniquePort(pnpRows, { stableId: pnp.toUpperCase() }).status, 'unique');
+  const serialRows = [
+    { path: 'COM8', serialNumber: 'SN-Abc123' },
+    { path: 'COM9', serialNumber: 'SN-abc123' },
+  ];
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-Abc123' }).status, 'unique');
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-Abc123' }).port.path, 'COM8');
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-abc123' }).port.path, 'COM9');
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-ABC123' }).status, 'missing');
 });

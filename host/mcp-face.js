@@ -79,9 +79,9 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe, plan, flash to COM19 at 0x10000; '
-  + 'sessionId required, portPath optional; --no-verify; suspend/resume, reset. '
-  + 'Example: serial_flash({project:"d",sessionId:"s1",action:"probe"}) → {ok,port}.';
+const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe/plan/flash to COM19 at 0x10000; '
+  + 'sessionId required; --no-verify; suspend/resume,reset; reports executed/exitCode/sessionRecovery, no auto-retry. '
+  + 'Example: serial_flash({project:"d",sessionId:"s1"}).';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait for presence on existing session; never creates a session; afterCursor is '
   + 'event.cursor, not serial_read.nextCursor; current match gives status:"current", observedAt, never the call time; '
@@ -851,13 +851,23 @@ export function mcpResult(result, toolName = undefined) {
   const error = result?.error ?? {};
   const isDebugTool = typeof toolName === 'string' && toolName.startsWith('debug_');
   const isRawFlashSuccess = toolName === 'serial_flash' && result?.ok === true && result.value === undefined;
-  const payload = result?.ok === true
-    ? (isRawFlashSuccess ? { ok: true, ...result } : { ok: true, ...result.value })
-    : isDebugTool
-      // 五工具的错误除 code/message 外还要保留 stage/executed/reference/next 与
-      // operationId/snapshotId 等顶层证据；既有工具的错误形状不变。
-      ? { ...result, error: { ...mcpError(error), code: debugErrorCode(mcpErrorCode(error.code)) } }
-      : failure(mcpErrorCode(error.code), error.message, { details: error.details });
+  const isFlashFailure = toolName === 'serial_flash' && result?.ok !== true;
+  let payload;
+  if (result?.ok === true) {
+    payload = isRawFlashSuccess ? { ok: true, ...result } : { ok: true, ...result.value };
+  } else if (isDebugTool) {
+    // 五工具的错误除 code/message 外还要保留 stage/executed/reference/next 与
+    // operationId/snapshotId 等顶层证据；既有工具的错误形状不变。
+    payload = { ...result, error: { ...mcpError(error), code: debugErrorCode(mcpErrorCode(error.code)) } };
+  } else {
+    payload = failure(mcpErrorCode(error.code), error.message, { details: error.details });
+    if (isFlashFailure) {
+      // serial_flash 执行后的失败（退出码非 0 / 超时 / 掉线）同样要带「是否已执行 /
+      // 退出码 / 会话恢复情况」；信封保留 ok:false + error，其余证据原样透出。
+      const { ok: _ok, value: _value, error: _error, ...extra } = result;
+      if (Object.keys(extra).length > 0) payload = { ...payload, ...extra };
+    }
+  }
   if (result?.ok === true && (toolName === 'serial_open' || Object.hasOwn(payload, 'warnings'))) {
     payload.warnings = [];
   }

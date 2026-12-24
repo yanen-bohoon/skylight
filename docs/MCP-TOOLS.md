@@ -421,7 +421,7 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 | `baudRate` | integer | 否 | 115200 | esptool 使用的波特率 |
 | `verify` | boolean | 否 | `true` | `false` 时给 esptool 传 `--no-verify`，结果 `verification: "skipped"` |
 | `timeoutMs` | integer | 否 | 60000 | 进程最长运行时间 |
-| `waitForDeviceMs` | integer | 否 | 0 | 离线间歇设备最多等待多久上线；0 立即以 `device/offline` 失败 |
+| `waitForDeviceMs` | integer | 否 | 0 | 离线间歇设备最多等待多久上线；0 立即以 `device/offline` 失败。命令已执行后若会话在等待复位/重连，也用同一预算等待并刷新 `sessionRecovery` |
 
 **动作**
 
@@ -433,10 +433,21 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 烧录期间共享会话被**挂起**（presence 变 `suspended`），esptool 输出写回同一份日志；结束后**恢复**原会话，
 日志行与游标保持连续。没有独立的 Host 复位选项：esptool 默认的复位行为生效，然后 Host 重新打开会话。
 
-身份冲突（同端口多身份、同身份多端口）与暂时性目录枚举失败分开处理：
+身份冲突（同端口多身份、同身份多端口）与暂时性目录枚举失败分开处理，且执行前拒绝与执行后结果严格分开：
 
-- 真实身份歧义返回 `device/ambiguous` 并保持 `ambiguous`，不会自动恢复；需先 `serial_close` 该会话，排除冲突后再用 `serial_open` 显式指定端口/身份人工重开。
-- 暂时性端口枚举失败返回 `device/unverified`（`details.reason:"catalog-scan-failed"`），仍立即中止擦写、严格检查不复用旧缓存；会话进入 `waiting-device`，目录恢复且目标身份唯一后自动重连，可直接重试烧录。
+- 执行前：真实身份歧义返回 `device/ambiguous`、暂时性端口枚举失败返回 `device/unverified`
+  （`details.reason:"catalog-scan-failed"`），都发生在 esptool 启动之前（`executed:false`、零进程），
+  严格检查不复用旧缓存。前者保持 `ambiguous`，需先 `serial_close` 排除冲突后再用 `serial_open`
+  显式指定端口/身份人工重开；后者进入 `waiting-device`，目录恢复且目标身份唯一后自动重连。
+- 执行后：`executed:true` 表示 esptool 命令已经启动，`exitCode`、`stdout`/`stderr` 只描述工具进程的
+  退出结果；`sessionRecovery: {state, path, recovered, pending, autoRecover, reason}` 单独描述挂起结束后
+  会话/设备是否重新上线（例如设备复位后离线并在 COM9 重新枚举、目录暂时失败、或身份冲突进入 `ambiguous`）。
+  已执行的结果不会被事后身份扫描改写或丢掉退出码；`exitCode:0` 不等于设备已在线，也不等于经过独立实机验证。
+  `pending:true` 时 Host 会自动重连，可用 `serial_wait` 等待 `online` 或 `serial_list` 核对当前状态。
+  `verification: "passed"` 只表示 esptool 的校验开关结果（`verify:false` 时为 `"skipped"`），不是独立的设备在线或实机成功验证。
+- 禁止自动重试：`executed:true` 的擦写已经作用到设备；退出码非 0、超时、掉线、设备复位未恢复或
+  `sessionRecovery.recovered:false` 都属结果不确定，必须先确认会话/设备状态并交人判断，**不得自动重试擦写**。
+  只有 `executed:false`（执行前被拒，进程未启动）时，修正参数或身份后重试才是安全的。
 
 **返回（按动作）**
 
@@ -450,8 +461,11 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 `plan`：`{ ok:true, action:"plan", firmwarePath, firmware:{path,size,sha256}, size, sha256, hash,
 firmwareSize, firmwareHash, port, chip, baudRate, offset, verify, command:{command,args}, commandPreview }`
 
-`flash` / `erase`：`{ ok:true, action, plan, port, exitCode, durationMs,
-verification: "passed" | "skipped" | null, stdout, stderr, outputTruncated }`
+`flash` / `erase`：`{ ok:true, action, plan, port, executed:true, exitCode, durationMs,
+verification: "passed" | "skipped" | null, sessionRecovery: {state, path, recovered, pending, autoRecover, reason},
+stdout, stderr, outputTruncated }`。执行前被拒的失败结果带 `executed:false`；已执行但工具失败
+（`flash/write-failed` / `flash/device-lost` / `flash/timeout` 等）的结果同样保留 `executed:true`、
+`exitCode` 与 `sessionRecovery`，错误信封不覆盖这些证据。
 
 `serial_flash` 的成功结果是工具级对象（`{ok:true, ...}`），不会被包进 `value`。
 
@@ -649,7 +663,7 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 | `port/not-found` | 端口不存在 | serial_open |
 | `device/offline` | 设备离线 | serial_open、serial_flash、serial_wait |
 | `device/ambiguous` | 身份或端口冲突（多设备/同端口多身份）；不自动恢复，需 `serial_close` 后排除冲突再 `serial_open` 人工重开 | serial_open、serial_write、serial_flash、serial_wait |
-| `device/unverified` | 暂时性端口枚举失败，身份无法验证；擦写已中止、严格检查不复用旧缓存，会话留在 `waiting-device` 并在目录恢复后自动重连 | serial_flash |
+| `device/unverified` | 执行前暂时性端口枚举失败，身份无法验证（`executed:false`，未启动 esptool）；严格检查不复用旧缓存，会话留在 `waiting-device` 并在目录恢复后自动重连 | serial_flash |
 | `device/busy` | 设备忙 | serial_flash 等 |
 | `ssh/auth-failed` | SSH 认证失败 | ssh_open |
 | `ssh/identity-file-failed` | 身份文件不可用 | ssh_open |

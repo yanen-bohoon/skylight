@@ -11,7 +11,7 @@ const DEFAULT_TIMEOUT_MS = 60000;
 /** 烧录动作枚举：顺序与 `TOOL_ACTIONS` / `flash-tool` 的错误文案保持一致。 */
 export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'erase']);
 
-export const FLASH_TOOL_DESCRIPTION = 'Download firmware raw .bin to the caller\'s persistent session: probe, plan, flash to COM19 at 0x10000, or erase. required sessionId pins the target; optional portPath must match it; --no-verify; suspend/resume, default reset. Example: serial_flash({project:"d",sessionId:"serial-1",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
+export const FLASH_TOOL_DESCRIPTION = 'Download firmware raw .bin to the caller\'s persistent session: probe, plan, flash to COM19 at 0x10000, or erase. required sessionId pins the target; optional portPath must match it; --no-verify; suspend/resume, default reset. Results separate executed (whether esptool ran), exitCode/output, and sessionRecovery (state/path/recovered/pending); exit code 0 is not proof the device is online or verified, and an executed flash/erase must never be retried automatically. Example: serial_flash({project:"d",sessionId:"serial-1",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
 
 export const FLASH_PARAMETERS = Object.freeze({
   type: 'object',
@@ -62,7 +62,7 @@ export const FLASH_PARAMETERS = Object.freeze({
       type: 'integer',
       minimum: 0,
       default: 0,
-      description: 'Max ms to wait for an offline device. 0 fails device/offline.',
+      description: 'Max ms to wait for an offline device before flashing (0 fails device/offline), and to wait for the session to recover after an executed command.',
     },
   },
 });
