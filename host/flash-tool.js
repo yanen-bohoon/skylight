@@ -1423,6 +1423,7 @@ async function performFlashAction({
   scope,
   recordContext = null,
   fileSystem,
+  timeline = null,
 }) {
   // ② 解析/预备目标：显式 sessionId 或（无会话时）stableId+portPath 的离线预备。
   let target = baseline;
@@ -1753,6 +1754,21 @@ async function performFlashAction({
 
     // ⑦ 独立复位（可选）+ 先挂监听再复位再收启动日志。
     if (args.resetAfter === 'hard' && result.executed === true) {
+      const onResetApplied = (partialReset) => {
+        if (timeline === null || typeof timeline.recordResetResult !== 'function') return;
+        try {
+          void Promise.resolve(timeline.recordResetResult({
+            scope,
+            sessionId: identity.id,
+            port: portAtStart,
+            stableId: identity.stableId ?? null,
+            reset: partialReset,
+            at: now(),
+          })).catch(() => {});
+        } catch {
+          // Timeline recording must never change the flash outcome.
+        }
+      };
       const { reset, bootLog } = await resetAndCaptureBootLog({
         session,
         service,
@@ -1763,7 +1779,22 @@ async function performFlashAction({
         bootLogMs: args.bootLogMs,
         signal: exec?.signal,
         reason: 'resetAfter',
+        onResetApplied,
       });
+      if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
+        try {
+          await timeline.recordBootLogGap({
+            scope,
+            sessionId: identity.id,
+            port: portAtStart,
+            stableId: identity.stableId ?? null,
+            bootLog,
+            at: now(),
+          });
+        } catch {
+          // Timeline gap recording is best effort.
+        }
+      }
       result = { ...result, reset, bootLog };
       if (reset.recovered === false && reset.targetReason !== undefined) {
         const reason = reset.targetReason === 'ambiguous' || reset.targetReason === 'identity-changed'
@@ -1875,7 +1906,7 @@ function buildRecordFirmware(fingerprint, flashId, iso) {
 }
 
 async function recordFlashOutcome({
-  records, values, scope, result, startTime, now, prepared, converted, recordContext,
+  records, values, scope, result, startTime, now, prepared, converted, recordContext, timeline = null,
 }) {
   const finalFingerprint = converted?.fingerprint ?? prepared?.fingerprint ?? null;
   if (finalFingerprint === null) return result;
@@ -1903,6 +1934,13 @@ async function recordFlashOutcome({
     evidenceRefs: [{ sessionId, at: finishedIso, source: 'flash' }],
   };
   await records.appendBestEffort(record);
+  if (timeline !== null && typeof timeline.recordFlashResult === 'function') {
+    try {
+      await timeline.recordFlashResult({ scope, record });
+    } catch {
+      // 第三阶段证据写入失败不得改写已发生的烧录结果。
+    }
+  }
   return {
     ...result,
     flashId,
@@ -1962,7 +2000,7 @@ async function runHistoryAction({ values, scope, records }) {
   };
 }
 
-async function runResetAction({ values, service, exec, scope, startTime, now }) {
+async function runResetAction({ values, service, exec, scope, startTime, now, timeline = null }) {
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
   const resolved = await resolveOrPrepareTarget({ args: values, service, scope });
   if (!resolved.ok) return ensureNotExecutedShape(resolved.result);
@@ -2009,6 +2047,21 @@ async function runResetAction({ values, service, exec, scope, startTime, now }) 
   if (!check.ok) return ensureNotExecutedShape(targetCheckFailure(check.reason));
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
 
+  const onResetApplied = (partialReset) => {
+    if (timeline === null || typeof timeline.recordResetResult !== 'function') return;
+    try {
+      void Promise.resolve(timeline.recordResetResult({
+        scope,
+        sessionId: identity.id,
+        port,
+        stableId: identity.stableId ?? null,
+        reset: partialReset,
+        at: now(),
+      })).catch(() => {});
+    } catch {
+      // Timeline recording must never change the reset outcome.
+    }
+  };
   const { reset, bootLog } = await resetAndCaptureBootLog({
     session,
     service,
@@ -2019,7 +2072,22 @@ async function runResetAction({ values, service, exec, scope, startTime, now }) 
     bootLogMs: values.bootLogMs,
     signal: exec?.signal,
     reason: 'reset',
+    onResetApplied,
   });
+  if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
+    try {
+      await timeline.recordBootLogGap({
+        scope,
+        sessionId: identity.id,
+        port,
+        stableId: identity.stableId ?? null,
+        bootLog,
+        at: now(),
+      });
+    } catch {
+      // Timeline gap recording is best effort.
+    }
+  }
   let base;
   if (reset.applied === true) {
     base = {
@@ -2078,7 +2146,7 @@ async function runResetAction({ values, service, exec, scope, startTime, now }) 
   return { ...attached, reset, bootLog, retry: { auto: false } };
 }
 
-function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, resolveCallerScope, records }) {
+function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, resolveCallerScope, records, timeline = null }) {
   // 单飞位：一个工具实例就是一台主机上的烧录面，同时只许一次烧录在飞。
   // 它在 `finally` 里放行——烧录失败、抛异常、被取消都算"这次结束了"，
   // 否则一次崩溃会把剩下的烧录全部永久拒成 busy。
@@ -2278,7 +2346,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       return runHistoryAction({ values, scope, records });
     }
     if (values.action === 'reset') {
-      return runResetAction({ values, service, exec, scope, startTime, now });
+      return runResetAction({ values, service, exec, scope, startTime, now, timeline });
     }
     if (values.action === 'probe') {
       if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
@@ -2325,6 +2393,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         recordContext,
         fileSystem,
         nextArtifact,
+        timeline,
       });
     }
 
@@ -2386,6 +2455,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         recordContext,
         fileSystem,
         nextArtifact,
+        timeline,
       });
     } catch (error) {
       const code = mapThrownErrorCode(error);
@@ -2403,6 +2473,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       prepared: firmware,
       converted,
       recordContext,
+      timeline,
     });
     // 防御性收尾：执行前拒绝统一执行轴与重试约束；已执行结果不被改写。
     if (result !== null && typeof result === 'object') {
@@ -2662,7 +2733,7 @@ function tryParseBootLine(line) {
  * 避免漏掉最早的启动行；收集有界（行数/字符上限），丢行/截断/缺口如实记录。
  */
 async function resetAndCaptureBootLog({
-  session, service, scope, sessionId, portAtStart, resetTimeoutMs, bootLogMs, signal, reason = 'reset',
+  session, service, scope, sessionId, portAtStart, resetTimeoutMs, bootLogMs, signal, reason = 'reset', onResetApplied = null,
 }) {
   const boot = {
     requestedMs: Number.isInteger(bootLogMs) && bootLogMs >= 0 ? bootLogMs : 0,
@@ -2794,6 +2865,12 @@ async function resetAndCaptureBootLog({
     if (!reset.applied) {
       if (reset.aborted || signal?.aborted === true) captureAborted = true;
       return { reset, bootLog: finishBoot(boot, resetSentAt, { sawOfflineTransition, captureAborted, recordGap }) };
+    }
+    // 第三阶段：复位已生效立刻落 reset 事件，后续启动日志行属于新的 bootEpoch。
+    try {
+      onResetApplied?.(reset);
+    } catch {
+      // Timeline observer failure must not affect reset capture.
     }
     // 复位信号已发出：等待同身份重新上线（迁移保留 session id），受同一个 resetTimeoutMs 约束。
     if (signal?.aborted === true) {
@@ -2938,6 +3015,7 @@ export function createSerialFlashTool({
   resolveEsptool,
   now,
   records,
+  timeline = null,
   resolveCallerScope = null,
 } = {}) {
   const defaults = createDefaults({ processRunner, fileSystem, resolveEsptool, now });
@@ -2945,6 +3023,7 @@ export function createSerialFlashTool({
     service: service ?? null,
     resolveCallerScope,
     records: records ?? createFlashRecordStore(),
+    timeline,
     ...defaults,
   });
 }

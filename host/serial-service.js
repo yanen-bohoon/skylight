@@ -142,6 +142,10 @@ export class SerialLogService {
   #lineListeners = new Set();
   #sessionEndListeners = new Set();
   #sessionPresenceListeners = new Set();
+  #sessionOpenedListeners = new Set();
+  #sessionGapListeners = new Set();
+  #lineCursors = new Map();
+  #catalogGapActive = false;
   #lineTaps = new Map();
   #presenceTimer = null;
   #presenceChecking = false;
@@ -367,14 +371,15 @@ export class SerialLogService {
    * 一条事件画不出来，不该让已经打开的端口 / 已经关掉的会话跟着失败。
    */
   #publish(type, data) {
-    if (this.#events === null) return;
-    try {
-      this.#events.publish(type, data);
-    } catch {
-      // 见上：通知失败不回滚已经发生的状态迁移。
-      return;
+    if (this.#events !== null) {
+      try {
+        this.#events.publish(type, data);
+      } catch {
+        // 见上：通知失败不回滚已经发生的状态迁移。
+        return;
+      }
     }
-    // 最后已发布投影（唯一闸口）：只有总线真的收下才更新，记录才与壳看到的一致。
+    // 最后已发布投影（唯一闸口）：总线收下（或未装配总线）都更新，记录才与壳看到的一致。
     // `session.presence` 的 data 没有 session（E10），只动 presence；`session.closed`
     // 表达移除，删掉记录；其余带整条投影的事件（opening/opened/closing/error/state/
     // renamed）都从 `data.session` 取同一份状态。
@@ -521,6 +526,7 @@ export class SerialLogService {
     const projection = this.#projectionOf(sessionId);
     if (projection === null || projection.state !== 'open') return;
     this.#publish('session.opened', { session: projection });
+    this.#emitSessionOpened(sessionId, projection);
   }
 
   /**
@@ -1904,12 +1910,15 @@ export class SerialLogService {
     }
     // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
     const closedAt = this.#now();
+    const endDetail = kind === SESSION_KINDS.SERIAL
+      ? this.#timelineDetailOf(sessionId, session, entry)
+      : null;
     this.#registry.remove(sessionId);
     for (const [key, activeId] of this.#activeSshByProject) {
       if (activeId === sessionId) this.#activeSshByProject.delete(key);
     }
     this.#detachLineTap(sessionId);
-    this.#emitSessionEnd(sessionId);
+    this.#emitSessionEnd(sessionId, endDetail);
     this.#endClosing(sessionId);
     this.#openingFor.delete(sessionId);
     this.#rollbackFor.delete(sessionId);
@@ -2338,7 +2347,7 @@ export class SerialLogService {
   /**
    * Subscribe to session-end events (explicit close or plugin dispose).
    *
-   * @param {(event: { sessionId: string }) => void} listener
+   * @param {(event: { sessionId: string, projectKey?: string|null, stableId?: string|null, path?: string }) => void} listener
    * @returns {() => void}
    */
   onSessionEnd(listener) {
@@ -2364,22 +2373,94 @@ export class SerialLogService {
     };
   }
 
-  #emitLine(sessionId, line) {
+  /**
+   * 第三阶段：串口会话首次打开（含离线保留后在线）或就地重试成功时通知证据层。
+   * 只在真实打开路径发出，不轮询、不触发目录/设备操作。
+   */
+  onSessionOpened(listener) {
+    if (typeof listener !== 'function') throw new TypeError('onSessionOpened requires a function');
+    this.#sessionOpenedListeners.add(listener);
+    return () => {
+      this.#sessionOpenedListeners.delete(listener);
+    };
+  }
+
+  /**
+   * 第三阶段：串口证据缺口（丢行/落盘失败/目录枚举失败）。只带公开字段与会话身份，
+   * 不带宿主路径；监听器失败不打断串口管线。
+   */
+  onSessionGap(listener) {
+    if (typeof listener !== 'function') throw new TypeError('onSessionGap requires a function');
+    this.#sessionGapListeners.add(listener);
+    return () => {
+      this.#sessionGapListeners.delete(listener);
+    };
+  }
+
+  #timelineDetailOf(sessionId, session, entry = undefined) {
+    const resolvedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE }) ?? null;
+    const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+    const stats = typeof session?.getStats === 'function' ? session.getStats() : null;
+    const raw = typeof session?.getRawStatus === 'function' ? session.getRawStatus() : null;
+    const meta = resolvedEntry?.meta ?? null;
+    const stable = info?.stableId ?? session?.getIdentity?.()?.stableId ?? null;
+    const internalState = typeof info?.state === 'string' ? info.state : null;
+    let presence = null;
+    try {
+      presence = internalState === null ? null : presenceOf('serial', internalState);
+    } catch {
+      presence = null;
+    }
+    return {
+      sessionId,
+      projectKey: resolveProjectKey(meta?.projectKey),
+      stableId: isStrongIdentity(stable) ? stable : null,
+      path: typeof info?.path === 'string' ? info.path : (typeof session?.path === 'string' ? session.path : ''),
+      state: internalState,
+      presence,
+      generation: info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null),
+      lineCursor: Number.isInteger(stats?.totalLines) ? stats.totalLines : null,
+      raw,
+    };
+  }
+
+  #emitLine(sessionId, line, lineCursor, context = null) {
     if (this.#lineListeners.size === 0) return;
+    const detail = context === null
+      ? { sessionId }
+      : this.#timelineDetailOf(sessionId, context.session, context.entry);
+    let offsetBytes = null;
+    if (context !== null && Number.isInteger(lineCursor) && typeof context.session?.getLineOffset === 'function') {
+      try {
+        offsetBytes = context.session.getLineOffset(lineCursor);
+      } catch {
+        offsetBytes = null;
+      }
+    }
+    const rawByteOffset = detail?.raw?.available === true && Number.isInteger(detail.raw.streamBytes)
+      ? detail.raw.streamBytes
+      : null;
     for (const listener of [...this.#lineListeners]) {
       try {
-        listener({ sessionId, line });
+        listener({
+          ...detail,
+          sessionId,
+          line,
+          ...(Number.isInteger(lineCursor) ? { lineCursor } : {}),
+          ...(Number.isInteger(offsetBytes) ? { offsetBytes } : {}),
+          ...(Number.isInteger(rawByteOffset) ? { rawByteOffset } : {}),
+        });
       } catch {
         // A watch listener must never break the serial pipeline.
       }
     }
   }
 
-  #emitSessionEnd(sessionId) {
+  #emitSessionEnd(sessionId, detail = null) {
     if (this.#sessionEndListeners.size === 0) return;
     for (const listener of [...this.#sessionEndListeners]) {
       try {
-        listener({ sessionId });
+        listener({ ...(detail ?? {}), sessionId });
       } catch {
         // Session-end listeners are best effort.
       }
@@ -2388,17 +2469,79 @@ export class SerialLogService {
 
   #emitSessionPresence(sessionId, presence, reason) {
     if (this.#sessionPresenceListeners.size === 0) return;
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    const detail = entry === null ? { sessionId } : this.#timelineDetailOf(sessionId, entry.session, entry);
     for (const listener of [...this.#sessionPresenceListeners]) {
       try {
-        listener({ sessionId, presence, ...typeof reason === 'string' && reason !== '' ? { reason } : {} });
+        listener({
+          ...detail,
+          sessionId,
+          presence,
+          ...typeof reason === 'string' && reason !== '' ? { reason } : {},
+        });
       } catch {
         // Presence listeners are best effort.
       }
     }
   }
 
+  #emitSessionOpened(sessionId, projection = null) {
+    if (this.#sessionOpenedListeners.size === 0) return;
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    if (entry === null || entry.kind !== SESSION_KINDS.SERIAL) return;
+    const detail = this.#timelineDetailOf(sessionId, entry.session, entry);
+    const event = {
+      ...detail,
+      sessionId,
+      state: projection?.state ?? detail.state,
+      presence: projection?.presence ?? detail.presence,
+    };
+    for (const listener of [...this.#sessionOpenedListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Opened listeners are best effort.
+      }
+    }
+  }
+
+  #emitSessionGap(gap) {
+    if (this.#sessionGapListeners.size === 0) return;
+    for (const listener of [...this.#sessionGapListeners]) {
+      try {
+        listener(gap);
+      } catch {
+        // Gap listeners are best effort.
+      }
+    }
+  }
+
+  #emitCatalogGapToSessions(kind, reason) {
+    const now = this.#now();
+    for (const { id: sessionId, session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
+      const detail = this.#timelineDetailOf(sessionId, session);
+      if (detail.stableId === null) continue;
+      this.#emitSessionGap({ ...detail, kind, reason, at: now });
+    }
+  }
+
+  #noteCatalogGap() {
+    if (this.#catalogGapActive) return;
+    this.#catalogGapActive = true;
+    this.#emitCatalogGapToSessions('catalog-gap-start', 'catalog-scan-failed');
+  }
+
+  #clearCatalogGap() {
+    if (!this.#catalogGapActive) return;
+    this.#catalogGapActive = false;
+    this.#emitCatalogGapToSessions('catalog-gap-end', 'catalog-scan-failed');
+  }
+
   #attachLineTap(sessionId, session) {
     if (typeof session.subscribe !== 'function') return;
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    const initialStats = typeof session.getStats === 'function' ? session.getStats() : null;
+    this.#lineCursors.set(sessionId, Number.isInteger(initialStats?.totalLines) ? initialStats.totalLines : 0);
     // 状态帧与日志行共用这一个订阅（单接缝、单摘除路径）：再挂第二个订阅只会让
     // 每帧多走一遍回调，也让「关闭成功/dispose 摘除」出现第二份容易漏掉的状态。
     const off = session.subscribe((frame) => {
@@ -2407,14 +2550,39 @@ export class SerialLogService {
         this.#onSessionState(sessionId, frame);
         return;
       }
+      if (frame.type === 'dropped') {
+        if (this.#sessionGapListeners.size === 0) return;
+        const typedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+        const detail = this.#timelineDetailOf(sessionId, session, typedEntry ?? undefined);
+        if (detail.stableId === null) return;
+        this.#emitSessionGap({
+          ...detail,
+          kind: 'dropped-lines',
+          reason: frame.cause === 'persist-failed' ? 'persist-failed' : 'dropped-lines',
+          at: this.#now(),
+          count: Number.isInteger(frame.count) ? frame.count : 0,
+          total: Number.isInteger(frame.total) ? frame.total : 0,
+          archivedLines: Number.isInteger(frame.archivedLines) ? frame.archivedLines : 0,
+          lostLines: Number.isInteger(frame.total) ? frame.total : 0,
+          ...(typeof frame.code === 'string' ? { code: frame.code } : {}),
+        });
+        return;
+      }
       if (frame.type !== 'data') return;
       const lines = Array.isArray(frame.lines) ? frame.lines : [];
-      for (const line of lines) this.#emitLine(sessionId, line);
+      let cursor = this.#lineCursors.get(sessionId) ?? 0;
+      const typedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+      for (const line of lines) {
+        cursor += 1;
+        this.#emitLine(sessionId, line, cursor, { session, entry: typedEntry ?? undefined });
+      }
+      this.#lineCursors.set(sessionId, cursor);
     });
     if (typeof off === 'function') this.#lineTaps.set(sessionId, off);
   }
 
   #detachLineTap(sessionId) {
+    this.#lineCursors.delete(sessionId);
     const off = this.#lineTaps.get(sessionId);
     if (off === undefined) return;
     this.#lineTaps.delete(sessionId);
@@ -2447,9 +2615,12 @@ export class SerialLogService {
         // （暂时性错误由发现/恢复路径处理），避免把 connected 会话误判掉线。
         ports = await this.#discover({ fresh: true });
       } catch {
+        // 第三阶段：目录枚举失败是未确认区间，显式记 gap（起止由下一次成功扫描闭合）。
+        this.#noteCatalogGap();
         return;
       }
       if (!Array.isArray(ports)) return;
+      this.#clearCatalogGap();
       for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
         if (typeof session.noteDeviceLost !== 'function') continue;
         const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
@@ -2528,11 +2699,17 @@ export class SerialLogService {
     this.#openReservations.clear();
     this.#openTargets.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
+    const endDetails = new Map();
+    for (const entry of entries) {
+      if (typeof entry.id === 'string' && entry.kind === SESSION_KINDS.SERIAL) {
+        endDetails.set(entry.id, this.#timelineDetailOf(entry.id, entry.session, entry));
+      }
+    }
     this.#registry.clear();
     for (const { id: sessionId, session } of entries) {
       if (typeof sessionId === 'string') {
         this.#detachLineTap(sessionId);
-        this.#emitSessionEnd(sessionId);
+        this.#emitSessionEnd(sessionId, endDetails.get(sessionId) ?? null);
       }
       try {
         if (typeof session.dispose === 'function') await session.dispose();

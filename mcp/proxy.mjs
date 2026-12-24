@@ -585,6 +585,10 @@ export function createHostLink({
       const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
       if (toolName !== 'serial_status' || result.ok !== true) return result;
       const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+      // 第三阶段跨周期报告：带 asOf/cycles/devices 的报告原样透传（不加宿主路径，不丢字段）。
+      if (Object.hasOwn(value, 'asOf') || Object.hasOwn(value, 'cycles') || Object.hasOwn(value, 'devices')) {
+        return { ok: true, value: { ...value } };
+      }
       // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
       return {
         ok: true,

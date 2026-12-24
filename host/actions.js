@@ -65,11 +65,12 @@ import {
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
-import { lineEventOf, PRESENCE_EVENT_TYPES } from './serial-event.js';
+import { lineEventOf, PRESENCE_EVENT_TYPES, SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
 import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
 import { entryVisible, resolveProjectKey } from './project-scope.js';
+import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
@@ -411,8 +412,34 @@ const openNameProblem = (value) => {
  * 每个动作只写一份：`ACTION_PARAMS[action]` 就是分派器入口用的那一张，不另建副本。
  * 参数名拼写、必填/可选的界线都以这张表为准（C7 的表驱动测试逐行核对 §4.4）。
  */
+const TIMELINE_MAX_REPORT_DEVICES = 8;
+const timelineTimeProblem = (value, label) => {
+  if (value === undefined) return null;
+  if (Number.isInteger(value) && value >= 0) return null;
+  if (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Date.parse(value))) return null;
+  return `${label} 必须是 ISO 时间或非负毫秒整数`;
+};
 const P_HOST_STATUS = {
   scope: (p) => hintProblem(p?.scope),
+  deviceId: (p) => (p?.deviceId === undefined ? null : nonEmptyString(p.deviceId, 'deviceId')),
+  stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
+  stableIds: (p) => {
+    if (p?.stableIds === undefined) return null;
+    if (!Array.isArray(p.stableIds) || p.stableIds.length < 1 || p.stableIds.length > TIMELINE_MAX_REPORT_DEVICES) {
+      return `stableIds 必须是 1–${TIMELINE_MAX_REPORT_DEVICES} 个非空字符串`;
+    }
+    return p.stableIds.every((item) => typeof item === 'string' && item.trim() !== '')
+      ? null
+      : 'stableIds 必须是 1–8 个非空字符串';
+  },
+  from: (p) => timelineTimeProblem(p?.from, 'from'),
+  to: (p) => timelineTimeProblem(p?.to, 'to'),
+  sinceSeq: (p) => (p?.sinceSeq === undefined || (Number.isInteger(p.sinceSeq) && p.sinceSeq >= 0)
+    ? null
+    : 'sinceSeq 必须是非负整数'),
+  sinceCursor: (p) => (p?.sinceCursor === undefined || (Number.isInteger(p.sinceCursor) && p.sinceCursor >= 0)
+    ? null
+    : 'sinceCursor 必须是非负整数'),
 };
 const P_HOST_SHUTDOWN = {
   reason: (p) => optionalString(p?.reason, 'reason'),
@@ -470,6 +497,9 @@ const P_SERIAL_READ = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
   cursor: (p) => optionalInteger(p?.cursor, 'cursor'),
   maxBytes: (p) => optionalInteger(p?.maxBytes, 'maxBytes'),
+  offsetBytes: (p) => (p?.offsetBytes === undefined || (Number.isInteger(p.offsetBytes) && p.offsetBytes >= 0)
+    ? null
+    : 'offsetBytes 必须是非负整数'),
   maxLines: (p) => (p?.maxLines === undefined || (Number.isInteger(p.maxLines) && p.maxLines > 0)
     ? null
     : 'maxLines 必须是正整数'),
@@ -530,9 +560,9 @@ for (const name of Object.keys(FLASH_PARAMETERS.properties)) {
 const P_SERIAL_WAIT = {
   sessionId: (p) => (p?.sessionId === undefined ? null : nonEmptyString(p.sessionId, 'sessionId')),
   stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
-  event: (p) => (p?.event === undefined || PRESENCE_EVENT_TYPES.includes(p.event)
+  event: (p) => (p?.event === undefined || SERIAL_WAIT_EVENT_TYPES.includes(p.event)
     ? null
-    : `event 必须是 ${PRESENCE_EVENT_TYPES.join('/')} 之一`),
+    : `event 必须是 ${SERIAL_WAIT_EVENT_TYPES.join('/')} 之一`),
   afterCursor: (p) => (p?.afterCursor === undefined || (Number.isInteger(p.afterCursor) && p.afterCursor >= 0)
     ? null
     : 'afterCursor 必须是非负整数'),
@@ -540,6 +570,17 @@ const P_SERIAL_WAIT = {
     || (Number.isInteger(p.timeoutMs) && p.timeoutMs >= 1 && p.timeoutMs <= 60000)
     ? null
     : 'timeoutMs 必须是 1–60000 的整数'),
+  match: (p) => {
+    if (p?.match === undefined) return null;
+    if (!isPlainObject(p.match)) return 'match 必须是对象';
+    const keys = Object.keys(p.match);
+    if (keys.some((key) => key !== 'contains')) return 'match 只接受 contains';
+    const contains = p.match.contains;
+    if (typeof contains !== 'string' || contains.length < 1 || contains.length > 128) {
+      return 'match.contains 必须是 1–128 字符的字符串';
+    }
+    return null;
+  },
 };
 
 /**
@@ -1210,7 +1251,24 @@ function truncateUtf8ToBytes(text, maxBytes) {
 }
 
 export async function runSerialRead(ctx) {
-  const { sessionId, cursor, maxBytes, maxLines, waitMs, include = 'both' } = ctx.params;
+  const { sessionId, cursor, maxBytes, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
+  if (offsetBytes !== undefined) {
+    const archive = ctx.services.logs?.archive;
+    if (archive === null || typeof archive?.read !== 'function') {
+      return failure('session/log-archive-unavailable', '日志归档不可用');
+    }
+    try {
+      return ok(await archive.read({
+        projectKey: projectKeyOf(ctx),
+        sessionId,
+        offsetBytes,
+        ...(maxBytes === undefined ? {} : { maxBytes }),
+      }));
+    } catch (error) {
+      return serviceFailure(error, 'logs/read-failed');
+    }
+  }
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = resolveSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
@@ -1366,11 +1424,19 @@ function waitFailure(error, fallback) {
  * 同一套 waiter/timer/abort/close settle）。`sessionId`/`stableId` 的查找必须带调用方 scope。
  */
 async function runSerialWait(ctx) {
-  const { sessionId, stableId, event, afterCursor, timeoutMs } = ctx.params;
+  const { sessionId, stableId, event, afterCursor, timeoutMs, match } = ctx.params;
   const hasSessionId = typeof sessionId === 'string' && sessionId.trim() !== '';
   const hasStableId = typeof stableId === 'string' && stableId.trim() !== '';
   if (hasSessionId === hasStableId) {
     return validationFailure('exactly one of sessionId or stableId is required');
+  }
+  const waitEvent = event ?? 'online';
+  if (waitEvent === 'line') {
+    if (!isPlainObject(match) || typeof match.contains !== 'string' || match.contains.length < 1 || match.contains.length > 128) {
+      return validationFailure('event "line" requires match.contains (1–128 chars)');
+    }
+  } else if (match !== undefined) {
+    return validationFailure('match is only valid with event "line"');
   }
   const service = ctx.services.sessions;
   let session = null;
@@ -1391,11 +1457,27 @@ async function runSerialWait(ctx) {
       return failure('session/not-found', `No serial session with stableId ${stableId}`);
     }
   }
+  if (waitEvent === 'line') {
+    if (typeof session.waitForLine !== 'function') {
+      return failure('device/offline', 'Serial session does not support line waiting');
+    }
+    const lineOptions = {
+      contains: match.contains,
+      timeoutMs: timeoutMs ?? 30000,
+      signal: ctx.signal,
+    };
+    if (afterCursor !== undefined) lineOptions.afterCursor = afterCursor;
+    try {
+      return ok(await session.waitForLine(lineOptions));
+    } catch (error) {
+      return waitFailure(error, 'session/validation-failed');
+    }
+  }
   if (typeof session.waitForPresence !== 'function') {
     return failure('device/offline', 'Serial session does not support presence waiting');
   }
   const options = {
-    event: event ?? 'online',
+    event: waitEvent,
     timeoutMs: timeoutMs ?? 30000,
     signal: ctx.signal,
   };
@@ -1988,7 +2070,69 @@ function parseParams(row, params) {
 }
 
 /** `host.status`（§4.4 A）：宿主字段 + 本次令牌作用域下的会话投影（同一份 `listSessions`）。 */
+function reportTimeMs(value, label) {
+  if (value === undefined) return null;
+  if (Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return Date.parse(value);
+  return Number.NaN;
+}
+
+/**
+ * `host.status` 的第三阶段跨周期报告分支：只有调用方给了报告查询参数才启用；
+ * 缺省仍返回 `{host,sessions}`（既有返回形状不变）。只读时间线+烧录记录，
+ * 不调用 sessions/catalog/transport，零设备请求。
+ */
+async function runHostStatusReport(ctx) {
+  const evidence = ctx.services.evidence ?? ctx.services.deviceEvidence ?? null;
+  if (evidence === null || typeof evidence?.report !== 'function') {
+    return failure(INTERNAL, '设备跨周期证据服务不可用');
+  }
+  const params = ctx.params ?? {};
+  const rawIds = [];
+  for (const name of ['deviceId', 'stableId']) {
+    if (params[name] !== undefined) rawIds.push(params[name]);
+  }
+  if (Array.isArray(params.stableIds)) rawIds.push(...params.stableIds);
+  const deviceIds = [];
+  for (const raw of rawIds) {
+    const normalized = normalizeRequestedIdentity(raw);
+    if (normalized === null || !isStrongPortIdentity(normalized)) {
+      return validationFailure('deviceId/stableId 必须是强稳定身份（不能是 COM 端口）');
+    }
+    if (!deviceIds.includes(normalized)) deviceIds.push(normalized);
+  }
+  if (deviceIds.length > TIMELINE_MAX_REPORT_DEVICES) {
+    return validationFailure(`一次最多查询 ${TIMELINE_MAX_REPORT_DEVICES} 台设备`);
+  }
+  const fromMs = reportTimeMs(params.from, 'from');
+  const toMs = reportTimeMs(params.to, 'to');
+  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return validationFailure('from/to 必须是 ISO 时间或非负毫秒整数');
+  if (fromMs !== null && toMs !== null && fromMs > toMs) return validationFailure('from 不能晚于 to');
+  if (params.sinceSeq !== undefined && params.sinceCursor !== undefined && params.sinceSeq !== params.sinceCursor) {
+    return validationFailure('sinceSeq 与 sinceCursor 只能给一个');
+  }
+  const sinceSeq = params.sinceSeq ?? params.sinceCursor ?? null;
+  try {
+    const report = await evidence.report({
+      projectKey: projectKeyOf(ctx),
+      deviceIds: deviceIds.length > 0 ? deviceIds : null,
+      from: fromMs,
+      to: toMs,
+      sinceSeq,
+      now: ctx.now(),
+    });
+    return ok(report);
+  } catch (error) {
+    if (error instanceof RangeError) return validationFailure(error.message);
+    return failure(INTERNAL, operationErrorMessage(error));
+  }
+}
+
 function runHostStatus(ctx) {
+  const params = ctx.params ?? {};
+  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor']
+    .some((name) => params[name] !== undefined);
+  if (reportRequested) return runHostStatusReport(ctx);
   const service = ctx.services.sessions;
   const listed = service !== null && typeof service?.listSessions === 'function'
     ? service.listSessions({ scope: ctx.scope })

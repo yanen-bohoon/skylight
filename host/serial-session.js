@@ -22,6 +22,7 @@ import { presenceOf, publicStateOf } from './session-state.js';
 import {
   hostIsoTime,
   isPresenceEventType,
+  lineEventOf,
   presenceEventOfState,
   presenceEventPayload,
 } from './serial-event.js';
@@ -449,6 +450,22 @@ export class SerialSession {
       throw new TypeError('line persister must provide appendLines()');
     }
     this.#linePersister = persister;
+  }
+
+  /**
+   * 第三阶段：按会话行游标查归档 lines.ndjson 中该行的起始字节偏移（EvidenceRef）。
+   * 写入器未挂接或该行未落入写入器时返回 null；不抛错、不触发 IO。
+   */
+  getLineOffset(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.offsetOfLine !== 'function') return null;
+    try {
+      const offset = persister.offsetOfLine(lineCursor);
+      return Number.isInteger(offset) && offset >= 0 ? offset : null;
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1482,6 +1499,159 @@ export class SerialSession {
     });
   }
 
+  /**
+   * 第三阶段：按关键字等待行（event:"line"）。与 presence 等待共用同一套
+   * waiter/timer/abort/close settle 原语，不轮询；断线/重连期间继续等同一个游标。
+   *
+   * - `afterCursor` 给出：先扫描保留窗口里 cursor > afterCursor 的匹配行，
+   *   未命中则等新行；游标超前 → session/validation-failed，窗口已被挤出 →
+   *   session/cursor-expired（带 oldestCursor）。
+   * - `afterCursor` 省略：以当前总行数为基线，只等之后的新行。
+   * - 只匹配设备 RX 行（跳过 host TX / flash / agent 工作流行）；包含关系区分大小写。
+   * - 命中返回 `{status:'line', line:{cursor,text,timestamp,source,truncated,...}, session, gaps}`；
+   *   超时返回 `{status:'timeout', timeout:true, ...}`（不是错误）。
+   */
+  async waitForLine({ contains, afterCursor, timeoutMs = 30000, signal } = {}) {
+    if (typeof contains !== 'string' || contains.length === 0 || contains.length > 128) {
+      throw new SerialSessionError('session/validation-failed', 'match.contains must be a non-empty string of at most 128 chars');
+    }
+    if (afterCursor !== undefined && (!Number.isInteger(afterCursor) || afterCursor < 0)) {
+      throw new SerialSessionError('session/validation-failed', 'afterCursor must be a non-negative integer');
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) {
+      throw new SerialSessionError('session/validation-failed', 'timeoutMs must be an integer between 1 and 60000');
+    }
+    const startedAt = Date.now();
+    if (this.#state === 'disconnected') {
+      throw new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+        status: 'session-closed',
+        elapsedMs: 0,
+        sessionId: this.id,
+        state: 'disconnected',
+      });
+    }
+    let baseline = this.#totalLines;
+    if (afterCursor !== undefined) {
+      baseline = afterCursor;
+      if (afterCursor > this.#totalLines) {
+        throw new SerialSessionError(
+          'session/validation-failed',
+          `afterCursor ${afterCursor} is ahead of the current line cursor ${this.#totalLines}`,
+          { cursor: this.#totalLines },
+        );
+      }
+      const { lines, firstSeq } = this.#lineWindow();
+      const oldestCursor = lines.length > 0 ? firstSeq : this.#totalLines + 1;
+      if (afterCursor < oldestCursor - 1) {
+        throw new SerialSessionError(
+          'session/cursor-expired',
+          `afterCursor ${afterCursor} is older than the retained line window`,
+          { oldestCursor },
+        );
+      }
+      for (let index = 0; index < lines.length; index += 1) {
+        const cursor = firstSeq + index;
+        if (cursor <= afterCursor) continue;
+        if (!this.#lineMatches(lines[index], contains)) continue;
+        return this.#lineWaitHit(lines[index], cursor, startedAt, afterCursor);
+      }
+    }
+    if (this.#state === 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The line wait was aborted');
+    }
+    const waiter = { kind: 'line', contains, afterCursor: baseline, startedAt };
+    return this.#waitWithPresencePrimitive({
+      waiter,
+      timeoutMs,
+      signal,
+      onTimeout: () => ({
+        status: 'timeout',
+        timeout: true,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        state: this.#state,
+        presence: presenceOf('serial', this.#state),
+        session: this.#presenceSession(),
+        gaps: this.#lineGapsFor(baseline),
+      }),
+    });
+  }
+
+  #lineWindow() {
+    const snapshot = this.#buffer.snapshot();
+    const lines = Array.isArray(snapshot.lines) ? snapshot.lines : [];
+    const firstSeq = this.#totalLines - lines.length + 1;
+    return { lines, firstSeq };
+  }
+
+  #lineIsDeviceLine(line) {
+    if (line === null || typeof line !== 'object') return false;
+    if (line.kind === 'tx' || line.direction === 'tx') return false;
+    if (line.source === 'agent' || line.source === 'flash') return false;
+    return typeof line.text === 'string';
+  }
+
+  #lineMatches(line, contains) {
+    if (!this.#lineIsDeviceLine(line)) return false;
+    return line.text.includes(contains);
+  }
+
+  #lineGapsFor(afterCursor) {
+    const gaps = [];
+    if (Number.isInteger(afterCursor)) {
+      const { lines, firstSeq } = this.#lineWindow();
+      if (lines.length > 0 && afterCursor + 1 < firstSeq) {
+        const figure = this.#dropFigure();
+        gaps.push({
+          reason: 'dropped-lines',
+          fromCursor: afterCursor + 1,
+          toCursor: firstSeq - 1,
+          archivedLines: figure.archivedLines,
+          lostLines: figure.droppedLines,
+        });
+      }
+    }
+    const raw = this.getRawStatus();
+    if (raw?.available === true && Array.isArray(raw.gaps)) {
+      for (const gap of raw.gaps.slice(-8)) {
+        gaps.push({ reason: 'raw-gap', streamOffset: gap.streamOffset, bytes: gap.bytes });
+      }
+    }
+    return gaps;
+  }
+
+  #lineWaitHit(line, cursor, startedAt, afterCursor) {
+    const info = typeof this.getInfo === 'function' ? this.getInfo() : null;
+    const port = typeof info?.path === 'string' ? info.path : '';
+    const event = lineEventOf({ ...line, seq: cursor }, {
+      port,
+      fallbackHostTime: Date.now(),
+    });
+    return {
+      status: 'line',
+      line: { ...event, truncated: line?.truncated === true },
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      session: this.#presenceSession(),
+      gaps: this.#lineGapsFor(afterCursor),
+    };
+  }
+
+  /** 新行到达时结算 line waiter：按行序找第一条匹配行；断线/重连不取消等待。 */
+  #settleLineWaiters(firstCursor, lines) {
+    for (const waiter of [...this.#presenceWaiters]) {
+      if (waiter.kind !== 'line') continue;
+      for (let index = 0; index < lines.length; index += 1) {
+        const cursor = firstCursor + index;
+        if (cursor <= waiter.afterCursor) continue;
+        if (!this.#lineMatches(lines[index], waiter.contains)) continue;
+        waiter.resolve(this.#lineWaitHit(lines[index], cursor, waiter.startedAt, waiter.afterCursor));
+        break;
+      }
+    }
+  }
+
   /** 共用 waiter 原语：同一 settle/cleanup/timer/abort 路径，timer 一律 unref。 */
   #waitWithPresencePrimitive({ waiter, timeoutMs, signal, onTimeout }) {
     return new Promise((resolve, reject) => {
@@ -1663,14 +1833,14 @@ export class SerialSession {
    * 第一批被拒的行在两种来源里都出现，所以必须只算一次——否则会话总账会比
    * 写入器多出正好「首批被拒行数」（评审实测 4001 vs 4000、3 vs 2）。
    */
-  #persistLines(lines) {
+  #persistLines(lines, firstLineCursor = this.#totalLines + 1) {
     const persister = this.#linePersister;
     if (persister === null || lines.length === 0) return;
     let rejected = 0;
     let accepted = 0;
     let reported = false;
     try {
-      const result = persister.appendLines(lines);
+      const result = persister.appendLines(lines, { firstLineCursor });
       rejected = Number.isInteger(result?.rejected) ? result.rejected : 0;
       accepted = Number.isInteger(result?.accepted) ? result.accepted : (rejected > 0 ? 0 : lines.length);
       reported = result?.reported === true;
@@ -1966,6 +2136,13 @@ export class SerialSession {
       for (const waiter of waiters) {
         if (waiter.kind === 'online') {
           waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is not open`));
+        } else if (waiter.kind === 'line') {
+          waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+            status: 'session-closed',
+            elapsedMs: Math.max(0, Date.now() - waiter.startedAt),
+            sessionId: this.id,
+            state: 'disconnected',
+          }));
         } else {
           waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
             status: 'session-closed',
@@ -1979,7 +2156,7 @@ export class SerialSession {
     }
     if (this.#state === 'ambiguous') {
       for (const waiter of waiters) {
-        if (waiter.kind === 'online' || waiter.event !== 'ambiguous') {
+        if (waiter.kind === 'line' || waiter.kind === 'online' || waiter.event !== 'ambiguous') {
           waiter.reject(new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices`));
         }
       }
@@ -2163,8 +2340,9 @@ export class SerialSession {
   }
 
   #appendLines(lines, { coalesce = false } = {}) {
+    const firstCursor = this.#totalLines + 1;
     // 落盘先行：这一行能不能留下，只取决于磁盘，不取决于后面有没有人订阅。
-    this.#persistLines(lines);
+    this.#persistLines(lines, firstCursor);
     const bytes = [];
     for (const line of lines) bytes.push(Buffer.byteLength(line.text, 'utf8'));
     let total = 0;
@@ -2173,6 +2351,7 @@ export class SerialSession {
     this.#totalBytes += total;
 
     const dropped = this.#buffer.append(lines);
+    if (this.#presenceWaiters.size > 0) this.#settleLineWaiters(firstCursor, lines);
     if (coalesce) {
       this.#queueDataFrame(lines, bytes, dropped);
       return;
