@@ -10,7 +10,8 @@
  * - 只连 `127.0.0.1`；Tcl 命令以 0x1A 分帧，响应也以 0x1A 结束；
  * - 命令串行（内部队列），一条在途响应；超时/取消/畸形/超长响应立即废弃整条连接
  *   并回收自己 spawn 的进程树，绝不让晚到帧落到下一条命令；
- * - 只回收自己拥有的进程：Windows 用 `taskkill /PID <pid> /T /F`，POSIX 用独立进程组；
+ * - 只回收自己拥有的进程：Windows 用 Job Object（KILL_ON_JOB_CLOSE）覆盖父进程先退后
+ *   脱离的孙进程，配合 `taskkill /PID <pid> /T /F` 兜底；POSIX 用独立进程组；
  * - 输出有界（复用 F3 的 `createBoundedText`，64 KiB 响应上限 / 256 KiB 尾巴）。
  *
  * 错误只映射到既有 `device/*` / `session/*`；未知方法用 `session/validation-failed`。
@@ -19,10 +20,11 @@
  * L1：外部世界适配器；只 import L0 与既有的有界文本工具。
  */
 
-import { spawn as nodeSpawn, spawnSync } from 'node:child_process';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { connect as netConnect } from 'node:net';
 import { StringDecoder } from 'node:string_decoder';
 import { dirname, resolve } from 'node:path';
+import { createProcessTreeTracker } from './debug-process-tree.js';
 import { createBoundedText } from './flash-tool.js';
 import {
   cancelledResult,
@@ -50,6 +52,7 @@ export const DEBUG_OPENOCD_KILL_WAIT_MS = 1_500;
 const TCL_OK = '##SKYLIGHT-OK:';
 const TCL_ERR = '##SKYLIGHT-ERR:';
 const STATE_CHANGING = new Set(['halt', 'resume']);
+const CONNECT_WINDOW_END_METHODS = new Set(['halt', 'capture', 'step', 'reset']);
 
 export function tclScriptFor(command) {
   // Tcl 的 `catch script resultVar` 在成功和失败时都把结果/错误写进 __skylight_err；
@@ -225,6 +228,7 @@ function debugCommandFailure(reply, { address = null, kind = 'command' } = {}) {
  *   closeGraceMs?: number,
  *   killWaitMs?: number,
  *   expectedVersion?: string,
+ *   processTreeFactory?: Function | null,
  *   setTimer?: Function,
  *   clearTimer?: Function,
  * }} options
@@ -247,6 +251,7 @@ export function createOpenOcdAdapter({
   expectedVersion = DEBUG_OPENOCD_EXPECTED_VERSION,
   expectedSerial = null,
   adapterSerial = expectedSerial,
+  processTreeFactory = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
 } = {}) {
@@ -284,6 +289,12 @@ export function createOpenOcdAdapter({
   let signalListeners = 0;
   let timers = 0;
   let queue = Promise.resolve();
+  let settleWatchers = new Set();
+  const processTree = typeof processTreeFactory === 'function' ? processTreeFactory() : createProcessTreeTracker();
+  // 连接期证据窗口：从 spawn 起到第一次可能 halt 目标的命令（halt/capture/step/reset）发出前。
+  // 这段窗口内的 halt/Reset cause 才算 connection 证据（兼容晚于 settle 才到的连接期日志）；
+  // 进入命令后窗口永久关闭，后续 halt 只记 haltObserved，绝不污染 haltedDuringConnect。
+  let connectWindowOpen = false;
   const evidence = {
     toolVersion: null,
     serial: null,
@@ -293,6 +304,10 @@ export function createOpenOcdAdapter({
     resetCause: null,
     haltedDuringConnect: false,
     haltedPc: null,
+    // 连接期证据窗口关闭之后（如 capture/halt/step/reset 期间或之后）观测到的 CPU0 halt；
+    // 只表示“观测到过 halt”，不指认由谁触发，也不参与 open 的 connectionEvidence。
+    haltObserved: false,
+    haltObservedPc: null,
   };
   // 停止身份台账：从 OpenOCD 日志的 Target halted/Reset cause 行增量解析，用来判断
   // “本次 halt 到底是谁造成的”和“清理前是否仍是同一次停止”，不只比对 halted 布尔值。
@@ -469,6 +484,7 @@ export function createOpenOcdAdapter({
       targetStateUnknown,
       stopSeq: stopLedger.seq,
       stopResets: stopLedger.resets,
+      ...processTree.stats(),
       ...counters,
     };
   }
@@ -547,6 +563,7 @@ export function createOpenOcdAdapter({
   }
 
   function destroySocket() {
+    for (const notify of settleWatchers) notify();
     if (socket === null) return;
     const target = socket;
     socket = null;
@@ -582,22 +599,48 @@ export function createOpenOcdAdapter({
     });
   }
 
-  /** 只回收自己 spawn 的那棵树：Windows 用 taskkill /T，POSIX 用独立进程组。 */
-  async function forceKill() {
-    if (exitInfo !== null) return true;
-    const pid = child?.pid;
-    if (!Number.isInteger(pid)) return exitInfo !== null;
-    counters.kills += 1;
-    if (process.platform === 'win32') {
+  /** 只回收自己 spawn 的那棵树：Windows 用 Job Object + taskkill /T 兜底（异步执行，不阻塞事件循环），POSIX 用独立进程组。 */
+  function runTaskkill(pid) {
+    return new Promise((done) => {
+      let killer = null;
       try {
-        spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        killer = nodeSpawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
           windowsHide: true,
           stdio: 'ignore',
-          timeout: 5_000,
+          shell: false,
         });
       } catch {
-        // 进程可能已退出；下面统一等 exit。
+        done(false);
+        return;
       }
+      let finished = false;
+      const finish = (value) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        done(value);
+      };
+      const timer = setTimeout(() => {
+        try { killer.kill(); } catch { /* ignore */ }
+        finish(false);
+      }, 5_000);
+      timer.unref?.();
+      killer.once('close', () => finish(true));
+      killer.once('error', () => finish(false));
+    });
+  }
+
+  async function forceKill() {
+    const pid = child?.pid;
+    if (!Number.isInteger(pid)) {
+      await processTree.disposeHandle();
+      return exitInfo !== null;
+    }
+    counters.kills += 1;
+    if (process.platform === 'win32') {
+      // 先终止 Job 内成员：即使根进程已退出，脱离的孙进程仍在 Job 内会被一并终止。
+      await processTree.terminate(1);
+      await runTaskkill(pid);
     } else {
       try {
         process.kill(-pid, 'SIGKILL');
@@ -609,7 +652,16 @@ export function createOpenOcdAdapter({
         }
       }
     }
-    return waitForExit(killWaitMs);
+    const rootExited = exitInfo !== null || (typeof child?.exitCode === 'number') ? true : await waitForExit(killWaitMs);
+    // 树回收判定：Job 里没有残留活跃进程，且根进程已退出。这样“父先退、孙残留”会被如实报未收干净。
+    const deadline = Date.now() + killWaitMs;
+    let jobClean = (await processTree.activeProcesses()) === 0;
+    while (!jobClean && Date.now() < deadline) {
+      await new Promise((done) => { setTimeout(done, 30); });
+      jobClean = (await processTree.activeProcesses()) === 0;
+    }
+    await processTree.disposeHandle();
+    return rootExited && jobClean;
   }
 
   function poison(reason, result = null) {
@@ -624,12 +676,17 @@ export function createOpenOcdAdapter({
   }
 
   /**
-   * 增量解析日志并**锁存**第一条证据。
+   * 增量解析日志并按 open 窗口分段**锁存**证据。
    *
    * 真实 OpenOCD 的顺序是 server_init（Tcl 监听）先于 init/examination，连接期的
-   * Target halted / Reset cause 还可能在 targets 回包之后才打印。因此这里在整个
-   * 适配器生命周期持续解析每个输出块（带上 4 KiB 行边界），一旦看到就保持，
-   * 不让有界尾巴的淘汰把已经观测到的证据改回 false。
+   * Target halted / Reset cause 还可能在 targets 回包之后才打印。因此在整个适配器
+   * 生命周期持续解析每个输出块（带 4 KiB 行边界），但按连接期证据窗口分段：
+   * - `connectWindowOpen === true`（spawn 后至第一次 halt/capture/step/reset 前，或 open 失败/close 前）：
+   *   锁存 `haltedDuringConnect/haltedPc/resetCause` 这些**连接期证据**（晚于 settle 才到的连接期
+   *   日志仍按 B2 口径锁存到 `diagnostics().evidence`，不改已冻结的 open 快照）；
+   * - `connectWindowOpen === false`（进入上述命令或 close/失败后）：halt 只记入
+   *   `haltObserved/haltObservedPc`（“窗口关闭后观测到过 halt”，不指认原因），绝不写回
+   *   `haltedDuringConnect/haltedPc/resetCause`，避免后续 capture/probe 的 halt 被误说成“连接导致 halt”。
    */
   function applyLogText(text) {
     if (evidence.toolVersion === null) {
@@ -644,22 +701,42 @@ export function createOpenOcdAdapter({
       if (/\[esp32s3\.cpu1\] Examination succeed/.test(text)) evidence.cpu1Examination = 'succeeded';
       else if (/\[esp32s3\.cpu1\] Examination failed|Unexpected OCD_ID/.test(text)) evidence.cpu1Examination = 'failed';
     }
-    if (evidence.haltedDuringConnect !== true) {
-      const halted = /\[esp32s3\.cpu0\] Target halted, PC=(0x[0-9A-Fa-f]+)/.exec(text);
-      if (halted !== null) {
-        evidence.haltedDuringConnect = true;
-        evidence.haltedPc = halted[1].toLowerCase();
+    if (connectWindowOpen) {
+      if (evidence.haltedDuringConnect !== true) {
+        const halted = /\[esp32s3\.cpu0\] Target halted, PC=(0x[0-9A-Fa-f]+)/.exec(text);
+        if (halted !== null) {
+          evidence.haltedDuringConnect = true;
+          evidence.haltedPc = halted[1].toLowerCase();
+        }
       }
-    }
-    if (evidence.resetCause === null) {
-      const reset = /Reset cause \((\d+)\) - \(([^)]*)\)/.exec(text);
-      if (reset !== null) evidence.resetCause = { code: Number(reset[1]), text: reset[2].trim() };
+      if (evidence.resetCause === null) {
+        const reset = /Reset cause \((\d+)\) - \(([^)]*)\)/.exec(text);
+        if (reset !== null) evidence.resetCause = { code: Number(reset[1]), text: reset[2].trim() };
+      }
+    } else if (evidence.haltObserved !== true) {
+      const halted = /\[esp32s3\.cpu0\] Target halted(?:\s+due to [^,\n]+)?, PC=(0x[0-9A-Fa-f]+)/.exec(text);
+      if (halted !== null) {
+        evidence.haltObserved = true;
+        evidence.haltObservedPc = halted[1].toLowerCase();
+      }
     }
     return evidence;
   }
 
-  function scanTail() {
-    return applyLogText(combinedOutput());
+  /**
+   * 重扫有界尾巴只为拾取启动身份字段（MAC/版本/examination）；halt/reset 按“块首次解析”
+   * 落一次，避免把 open 之前打印的 halt 在窗口关闭后被尾巴重扫成 haltObserved。
+   */
+  function scanIdentityTail() {
+    const tail = combinedOutput();
+    if (evidence.toolVersion === null) {
+      evidence.toolVersion = /Open On-Chip Debugger ([^\s(]+)/.exec(tail)?.[1] ?? null;
+    }
+    if (evidence.serial === null) evidence.serial = macMatchOf(tail);
+    if (evidence.cpu0Examined !== true) {
+      evidence.cpu0Examined = /\[esp32s3\.cpu0\] Examination succeed/.test(tail);
+    }
+    return evidence;
   }
 
   function finishStartup(result) {
@@ -683,6 +760,7 @@ export function createOpenOcdAdapter({
     const scanText = scanCarry + text;
     scanCarry = scanText.slice(-4096);
     applyLogText(scanText);
+    for (const notify of settleWatchers) notify();
     if (startPromise !== null && startPromise.resolve !== null
       && expectedSerial !== null && evidence.serial !== null
       && evidence.serial.toLowerCase() !== expectedSerial.trim().toLowerCase()) {
@@ -771,6 +849,7 @@ export function createOpenOcdAdapter({
         env,
         detached: process.platform !== 'win32',
       });
+      if (Number.isInteger(child?.pid)) void processTree.createForPid(child.pid);
     } catch (error) {
       counters.spawnErrors += 1;
       finishStartup(failure('device/unsupported', `OpenOCD 无法启动：${error?.message ?? error}`, {
@@ -794,7 +873,7 @@ export function createOpenOcdAdapter({
     child.once('exit', (code, signal) => {
       exitInfo = { code: Number.isInteger(code) ? code : null, signal: signal ?? null };
       if (startPromise !== null && startPromise.resolve !== null) {
-        scanTail();
+        scanIdentityTail();
         const textAll = combinedOutput();
         let result;
         if (tclPort !== null && evidence.serial !== null && evidence.cpu0Examined !== true) {
@@ -815,6 +894,7 @@ export function createOpenOcdAdapter({
         settlePending(crash);
         destroySocket();
       }
+      for (const notify of settleWatchers) notify();
     });
     return startPromise.promise;
   }
@@ -981,7 +1061,7 @@ export function createOpenOcdAdapter({
   }
 
   function scanEvidenceOrFailure() {
-    scanTail();
+    scanIdentityTail();
     if (!evidence.cpu0Examined) {
       return failure('device/target-absent', 'OpenOCD 未能完成 CPU0 的 examination', {
         details: { reason: 'cpu0-not-examined', cpu1: evidence.cpu1Examination },
@@ -1010,13 +1090,65 @@ export function createOpenOcdAdapter({
   }
 
   /**
+   * open 未成功（或返回前死亡/取消）的统一失败出口：关闭 open 证据窗口、回收进程与 socket。
+   * 进程已退出时 closeImpl 的 forceKill 直接返回，不会误报 kill 超时。
+   */
+  async function failOpen(result, operationId) {
+    connectWindowOpen = false;
+    const decorated = decorate(result, operationId);
+    await closeNow();
+    return decorated;
+  }
+
+  /**
+   * R1：工具进程退出（failed/exitInfo）或 Tcl 链路断开（linkFailed/socket 已销毁）时
+   * 返回既有 `device/outcome-unknown{tool-crashed|tcl-link-closed}`；存活且链路在则 null。
+   */
+  function livenessFailure(operationId, { requireSocket = true } = {}) {
+    const died = exitInfo !== null || failed !== null;
+    const linkDown = linkFailed !== null || (requireSocket && socket === null);
+    if (!died && !linkDown) return null;
+    // 进程崩溃时 OS 常先投递 Tcl socket close、几毫秒后才投递 child exit；最终分类时以进程退出优先。
+    const reason = died ? 'tool-crashed' : (linkFailed ?? 'tcl-link-closed');
+    return failure('device/outcome-unknown', died ? 'OpenOCD 在 open 完成前已退出' : 'OpenOCD Tcl 链路在 open 完成前已断开', {
+      details: {
+        reason,
+        ...(exitInfo !== null ? { exitCode: exitInfo.code, signal: exitInfo.signal } : {}),
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    });
+  }
+
+  /**
+   * settle 因死亡/断链提前结束时，给 child `exit` 事件最多 250ms 到达窗口：
+   * 进程真退了报 `tool-crashed`，只是 Tcl 链路断了（进程仍活）则报 `tcl-link-closed`。
+   */
+  async function classifyLinkDeath(result, operationId) {
+    if (result.failure !== null && result.failure.error?.details?.reason !== 'tool-crashed') {
+      const started = now();
+      while (exitInfo === null && failed === null && now() - started < 250) {
+        await new Promise((done) => { setTimer(done, 20); });
+      }
+      result.failure = livenessFailure(operationId);
+    }
+    return result;
+  }
+
+  /**
    * 连接期日志（halt/Reset cause）在 targets 回包之后可能晚到；在 open 返回前做一个
    * 有界 settle，看到两条都到就提前结束，否则最多等 connectionLogSettleMs。
+   *
+   * R1：settle 期间在 tick/finish 与事件唤醒（日志/socket/进程退出）时检查
+   * `failed/exitInfo/linkFailed/socket`，一旦工具或链路死亡立即提前结束；调用方据
+   * `failure` 返回失败并走清理，绝不返回 `ok:true`。
    */
-  function waitConnectionLogs(signal) {
-    scanTail();
+  function waitConnectionLogs(signal, operationId) {
+    const initialProblem = livenessFailure(operationId);
+    if (initialProblem !== null) {
+      return Promise.resolve({ observed: connectionEvidenceComplete(), waitedMs: 0, failure: initialProblem });
+    }
     if (connectionLogSettleMs <= 0) {
-      return Promise.resolve({ observed: connectionEvidenceComplete(), waitedMs: 0 });
+      return Promise.resolve({ observed: connectionEvidenceComplete(), waitedMs: 0, failure: null });
     }
     return new Promise((done) => {
       const startedAt = now();
@@ -1027,24 +1159,33 @@ export function createOpenOcdAdapter({
         if (settled) return;
         settled = true;
         timer = dropTimer(timer);
+        settleWatchers.delete(check);
         if (listener !== null) {
           signal?.removeEventListener?.('abort', listener);
           listener = null;
           signalListeners -= 1;
         }
-        done({ observed: connectionEvidenceComplete(), waitedMs: now() - startedAt });
+        done({
+          observed: connectionEvidenceComplete(),
+          waitedMs: now() - startedAt,
+          failure: livenessFailure(operationId),
+        });
       };
       const tick = () => {
         timer = null;
         timers -= 1;
-        scanTail();
-        if (connectionEvidenceComplete() || now() - startedAt >= connectionLogSettleMs || signal?.aborted === true) {
+        if (livenessFailure(operationId) !== null || connectionEvidenceComplete() || now() - startedAt >= connectionLogSettleMs || signal?.aborted === true) {
           finish();
           return;
         }
         timer = setTimer(tick, 25);
         timers += 1;
       };
+      function check() {
+        if (settled) return;
+        if (livenessFailure(operationId) !== null) finish();
+      }
+      settleWatchers.add(check);
       if (signal !== null && signal !== undefined && typeof signal.addEventListener === 'function') {
         listener = () => finish();
         signal.addEventListener('abort', listener, { once: true });
@@ -1081,60 +1222,57 @@ export function createOpenOcdAdapter({
     if (opened) {
       return failure('session/validation-failed', 'OpenOCD 会话已经打开', { details: { reason: 'already-open' } });
     }
+    connectWindowOpen = true;
     const started = await waitWithSignal(start(), signal, operationId);
     if (started.ok !== true) {
-      if (started.cancelled === true) await closeNow();
-      return decorate(started, operationId);
+      if (started.cancelled === true) {
+        await failOpen(cancelledResult({ operationId, reason: 'caller' }), undefined);
+        return cancelledResult({ operationId, reason: 'caller' });
+      }
+      return failOpen(started, operationId);
     }
+    if (signal?.aborted === true) return failOpen(cancelledResult({ operationId, reason: 'caller' }), undefined);
+    let problem = livenessFailure(operationId, { requireSocket: false });
+    if (problem !== null) return failOpen(problem, operationId);
     if (expectedSerial !== null) {
-      scanTail();
+      scanIdentityTail();
       if (evidence.serial === null || evidence.serial.toLowerCase() !== expectedSerial.trim().toLowerCase()) {
-        await closeNow();
-        return failure('device/target-absent', '打开到的探针身份与预绑定不一致', {
+        return failOpen(failure('device/target-absent', '打开到的探针身份与预绑定不一致', {
           details: {
             reason: 'probe-serial-mismatch',
             expected: expectedSerial,
             actual: evidence.serial,
             ...typeof operationId === 'string' ? { operationId } : {},
           },
-        });
+        }), undefined);
       }
     }
     const connected = await waitWithSignal(connectTcl(tclPort, signal), signal, operationId);
-    if (connected.ok !== true) {
-      await closeNow();
-      return decorate(connected, operationId);
-    }
+    if (connected.ok !== true) return failOpen(connected, operationId);
+    problem = livenessFailure(operationId);
+    if (problem !== null) return failOpen(problem, operationId);
     const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
-    if (targets.ok !== true) {
-      const result = decorate(targets, operationId);
-      await closeNow();
-      return result;
-    }
+    if (targets.ok !== true) return failOpen(targets, operationId);
+    problem = livenessFailure(operationId);
+    if (problem !== null) return failOpen(problem, operationId);
     const parsedTargets = parseTargetsOutput(targets.value);
     const list = parsedTargets.names;
     if (!list.includes(DEBUG_OPENOCD_CPU0)) {
-      await closeNow();
-      return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
+      return failOpen(failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
         details: { reason: 'cpu0-target-missing', targets: list, ...typeof operationId === 'string' ? { operationId } : {} },
-      });
+      }), undefined);
     }
     evidence.targets = list;
-    let problem = scanEvidenceOrFailure();
-    if (problem !== null) {
-      await closeNow();
-      return decorate(problem, operationId);
-    }
-    const settle = await waitConnectionLogs(signal);
-    if (signal?.aborted === true) {
-      await closeNow();
-      return cancelledResult({ operationId, reason: 'caller' });
-    }
     problem = scanEvidenceOrFailure();
-    if (problem !== null) {
-      await closeNow();
-      return decorate(problem, operationId);
+    if (problem !== null) return failOpen(problem, operationId);
+    const settle = await classifyLinkDeath(await waitConnectionLogs(signal, operationId), operationId);
+    if (signal?.aborted === true) {
+      return failOpen(cancelledResult({ operationId, reason: 'caller' }), undefined);
     }
+    if (settle.failure !== null) return failOpen(settle.failure, operationId);
+    problem = livenessFailure(operationId) ?? scanEvidenceOrFailure();
+    if (problem !== null) return failOpen(problem, operationId);
+    // 最后一次复核与置 opened 之间无 await：settle 结束瞬间死亡/断链也不会漏检。
     opened = true;
     return {
       ok: true,
@@ -2045,6 +2183,7 @@ export function createOpenOcdAdapter({
 
   async function closeImpl() {
     closing = true;
+    connectWindowOpen = false;
     if (pending !== null) {
       if (STATE_CHANGING.has(pending.command)) targetStateUnknown = true;
       settlePending(cancelledResult({ operationId: pending.operationId, reason: 'close' }));
@@ -2059,7 +2198,10 @@ export function createOpenOcdAdapter({
     }
     let exited = exitInfo !== null || child === null;
     if (!exited) exited = await waitForExit(graceful ? closeGraceMs : 0);
-    if (!exited) exited = await forceKill();
+    // N4：即使根进程已优雅退出，只要 Job 内还有残留孙进程也要走 forceKill 清理它们。
+    const remainingInJob = await processTree.activeProcesses();
+    if (!exited || remainingInJob > 0) exited = await forceKill();
+    else await processTree.disposeHandle();
     destroySocket();
     startupTimer = dropTimer(startupTimer);
     decoder = null;
@@ -2128,6 +2270,8 @@ export function createOpenOcdAdapter({
         return cancelledResult({ operationId: operationIdOf, reason: 'caller' });
       }
       if (name === 'open') return openImpl({ operationId: operationIdOf, signal, timeoutMs });
+      // R3：第一次发出可能 halt 目标的命令后关闭连接期证据窗口；此后日志里的 halt 只记 haltObserved。
+      if (CONNECT_WINDOW_END_METHODS.has(name)) connectWindowOpen = false;
       if (!opened) {
         return failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } });
       }

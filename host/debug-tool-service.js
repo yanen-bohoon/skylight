@@ -781,15 +781,82 @@ export function createDebugToolService({
     });
   }
 
-  /** 在一次控制/采集底层请求期间登记在途 Promise，close 用同一状态取消并等待清理结束。 */
-  async function executeTracked(record, args) {
+  /**
+   * N5：把分派器上下文里的取消意图转成真正的 AbortSignal 传给 DebugSession。
+   *
+   * 背景：F2 操作登记表把五工具动作都归为 `finish` 类（`FINISH_OPERATION_ACTIONS` 含
+   * `DEBUG_ACTION_LIST`）——外部 `signal` 中止时只置 `cancelRequested=true`，**不 abort `ctx.signal`**，
+   * 以便 capture 恢复/close 等在安全点收尾。因此服务层不能只透传 `ctx.signal`：在每条
+   * 只读/普通会话命令的 execute 里，若 `ctx.cancelRequested?.()` 已为真或随后变真，立刻
+   * abort 本地 signal 并调用 `session.cancel`，保证状态查询与 run 前的链路复核**在 status
+   * 期间 cancel 时能真正中止**，同时不改动分派器策略本身（不影响 close/capture 的 finish 语义）。
+   */
+  function executeCancellable(record, args, ctx, { allowDuringClosing = false, skipCancelSignal = false } = {}) {
+    if (skipCancelSignal || typeof ctx?.cancelRequested !== 'function') {
+      return executeSessionCommand(record, args, { allowDuringClosing });
+    }
+    const controller = new AbortController();
+    if (ctx.cancelRequested()) controller.abort();
+    if (ctx?.signal?.aborted === true) controller.abort();
+    const pending = executeSessionCommand(record, { ...args, signal: controller.signal }, { allowDuringClosing });
+    if (!controller.signal.aborted) {
+      const iv = setInterval(() => {
+        if (ctx.cancelRequested?.() === true) {
+          clearInterval(iv);
+          if (!controller.signal.aborted) controller.abort();
+        }
+      }, 20);
+      iv.unref?.();
+      void pending.finally(() => clearInterval(iv)).catch(() => {});
+    }
+    return pending;
+  }
+
+  /**
+   * N5：所有经会话下发到适配器的请求统一入口（含 `state` 刷新的链路复核、run/capture 前的
+   * `state`（内部先发 `targets`）链路复核、控制/采集/断点与 close 清理）。
+   *
+   * 关键点：
+   * 1. `closingProblem` 检查与 `record.session.execute(args)` 之间**没有 await**，在同一
+   *    JS turn 内原子完成：`DebugSession.execute` 同步登记 `#current` 与命令计数/取消句柄，
+   *    因此 close 一旦置 `closing=true` 并跑 `cancelAndWait`，要么能看到并取消这条在途请求，
+   *    要么新请求在进 `session.execute` 前就被 `session-closing` 拒绝，绝不会与 close 自身的
+   *    断点清理 `session.execute` 撞出 `command-in-flight`（孤儿请求/状态错乱根因）。
+   * 2. 在途 Promise 同时登记到 `record.inFlight` 与 `DebugSession.#current`；取消经
+   *    `ctx.signal`（调用方取消）或 `session.cancel`/`close`（会话取消）到达适配器安全点。
+   * 3. 保持只读性：本函数只传 method/params 给适配器，不引入隐式 halt/复位。
+   */
+  let activeSessionCommands = 0;
+  async function executeSessionCommand(record, args, { allowDuringClosing = false } = {}) {
+    const closing = closingProblem(record);
+    if (closing !== null && !allowDuringClosing) return closing;
+    if (record.session.state !== 'open') {
+      if (!allowDuringClosing) {
+        return debugError('stale_session', '会话不在 open 状态，不接受新命令', {
+          stage: 'validate', executed: false,
+          details: { reason: record.session.state === 'isolated' ? 'session-isolated' : 'session-closed', sessionId: record.session.sessionId },
+        });
+      }
+      // close 收尾阶段若会话已进入 isolated，不要再向已关闭/隔离会话派发清理命令。
+      return debugError('stale_session', '会话已非 open 状态，跳过关闭清理命令', {
+        stage: 'close', executed: false,
+        details: { reason: 'session-closing', sessionId: record.session.sessionId },
+      });
+    }
+    activeSessionCommands += 1;
     const pending = record.session.execute(args);
     record.inFlight = pending;
     try {
       return await pending;
     } finally {
+      activeSessionCommands -= 1;
       if (record.inFlight === pending) record.inFlight = null;
     }
+  }
+
+  /** 在一次控制/采集底层请求期间登记在途 Promise，close 用同一状态取消并等待清理结束。 */
+  function executeTracked(record, args) {
+    return executeSessionCommand(record, args);
   }
 
   function completeRunSafe(record, outcome) {
@@ -2051,8 +2118,10 @@ export function createDebugToolService({
       if (record.session.state !== 'open') {
         return debugError('stale_session', '会话不在 open 状态，不能刷新', { stage: 'validate', details: { reason: 'session-not-open' } });
       }
-      const reply = await record.session.execute({ method: 'state', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
-      if (reply?.ok !== true) return mapFailure(reply, { stage: 'observe', executed: true });
+      // N5：state(refresh:true) 与 run 前的 state/targets 复核一样纳入 DebugSession 单在途、
+      // 取消与计数统计；关闭并发时由 executeSessionCommand 的同步守卫拒绝，不产生孤儿请求。
+      const reply = await executeCancellable(record, { method: 'state', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
+      if (reply?.ok !== true) return mapFailure(reply, { stage: 'observe', executed: true, reference: record.session.sessionId });
       const observedFirmware = firmwareFingerprintOf(reply.value);
       if (observedFirmware !== null) {
         if (record.firmwareFingerprint !== null && observedFirmware !== record.firmwareFingerprint) {
@@ -2262,10 +2331,10 @@ export function createDebugToolService({
     for (const breakpoint of [...record.breakpoints.values()]) {
       let reply;
       try {
-        reply = await record.session.execute({
+        reply = await executeSessionCommand(record, {
           method: 'breakpoint-remove', params: { address: breakpoint.address },
           operationId, signal: null, timeoutMs: requestTimeoutMs,
-        });
+        }, { allowDuringClosing: true });
       } catch (error) {
         reply = { ok: false, error: { details: { reason: 'remove-threw', cause: error?.message ?? null } } };
       }
@@ -2282,10 +2351,10 @@ export function createDebugToolService({
     for (const watchpoint of [...record.watchpoints.values()]) {
       let reply;
       try {
-        reply = await record.session.execute({
+        reply = await executeSessionCommand(record, {
           method: 'watchpoint-remove', params: { address: watchpoint.address },
           operationId, signal: null, timeoutMs: requestTimeoutMs,
-        });
+        }, { allowDuringClosing: true });
       } catch (error) {
         reply = { ok: false, error: { details: { reason: 'remove-threw', cause: error?.message ?? null } } };
       }
@@ -2312,12 +2381,12 @@ export function createDebugToolService({
       if (resumable) {
         let reply;
         try {
-          reply = await record.session.execute({
+          reply = await executeSessionCommand(record, {
             method: 'resume',
             operationId,
             signal: null,
             timeoutMs: requestTimeoutMs,
-          });
+          }, { allowDuringClosing: true });
         } catch (error) {
           reply = { ok: false, error: { code: 'device/outcome-unknown', message: error?.message ?? 'resume-threw' } };
         }
@@ -2938,13 +3007,13 @@ export function createDebugToolService({
         if (!duplicate) memory.push(resolved.memory);
       }
     });
-    const reply = await executeTracked(record, {
+    const reply = await executeCancellable(record, {
       method: 'live-read',
       params: { core: 0, registers, memory },
       operationId: textOf(ctx?.operationId),
       signal: ctx?.signal ?? null,
       timeoutMs: requestTimeoutMs,
-    });
+    }, ctx);
     if (reply?.ok !== true) return mapFailure(reply, { stage: 'read', executed: true, reference: record.session.sessionId });
     const data = reply.value?.capture ?? {};
     const items = normalized.items.map((item, index) => {
@@ -3247,12 +3316,12 @@ export function createDebugToolService({
       return true;
     };
     // 预检：先确认链路与 CPU0 状态，不 halt；必需项不可得就到此为止。
-    const preflight = await executeTracked(record, {
+    const preflight = await executeCancellable(record, {
       method: 'state', params: { canCapture },
       operationId,
       signal: ctx?.signal ?? null,
       timeoutMs: requestTimeoutMs,
-    });
+    }, ctx);
     if (preflight?.ok !== true) return mapFailure(preflight, { stage: 'precheck', executed: true, reference: operationId });
     if (record.runId !== initialRunId) {
       return debugError('stale_session', '预检期间运行已切换，旧 capture 请求失效', { stage: 'precheck', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
@@ -3488,7 +3557,7 @@ export function createDebugToolService({
       ctx, projectKey: scope.projectKey, targetKey: `device:${record.deviceId}:session:${record.session.sessionId}:gen:${record.generation}`, requestId: params.requestId,
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'halt', ...params },
       run: async () => {
-        const reply = await record.session.execute({ method: 'halt', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
+        const reply = await executeCancellable(record, { method: 'halt', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'halt', executed: true });
         const before = record.lastCores?.[0]?.state ?? 'unknown';
         if (reply.value?.changed === true) {
@@ -3542,7 +3611,7 @@ export function createDebugToolService({
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'resume', ...params },
       run: async () => {
         const before = record.lastCores?.[0]?.state ?? 'unknown';
-        const reply = await record.session.execute({ method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs });
+        const reply = await executeCancellable(record, { method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
         if (reply.value?.state === 'halted') {
           const pc = reply.value?.pc ?? record.lastPc ?? null;
@@ -3638,7 +3707,7 @@ export function createDebugToolService({
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'reset', ...params },
       run: async () => {
         const before = record.lastCores?.[0]?.state ?? 'unknown';
-        const reply = await record.session.execute({
+        const reply = await executeSessionCommand(record, {
           method: 'reset', params: { resetType }, operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null,
           timeoutMs: requestTimeoutMs * 2,
         });
@@ -3719,7 +3788,7 @@ export function createDebugToolService({
       ctx, projectKey: scope.projectKey, targetKey: `device:${record.deviceId}:session:${record.session.sessionId}:gen:${record.generation}`, requestId: params.requestId,
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'step', ...params },
       run: async () => {
-        const reply = await record.session.execute({
+        const reply = await executeSessionCommand(record, {
           method: 'step', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
         });
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'step', executed: true, reference: textOf(ctx?.operationId) });
@@ -3781,7 +3850,7 @@ export function createDebugToolService({
         if ([...record.breakpoints.values()].some((item) => item.address === address.toLowerCase())) {
           return debugError('busy', `断点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'breakpoint-exists', address } });
         }
-        const reply = await record.session.execute({
+        const reply = await executeSessionCommand(record, {
           method: 'breakpoint-set', params: { address: address.toLowerCase(), length, type: 'hw' },
           operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
         });
@@ -3823,7 +3892,7 @@ export function createDebugToolService({
       ctx, projectKey: scope.projectKey, targetKey: `device:${record.deviceId}:session:${record.session.sessionId}:gen:${record.generation}`, requestId: params.requestId,
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'breakpoint_remove', ...params },
       run: async () => {
-        const reply = await record.session.execute({
+        const reply = await executeSessionCommand(record, {
           method: 'breakpoint-remove', params: { address: owned.address },
           operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
         });
@@ -3883,7 +3952,7 @@ export function createDebugToolService({
         if ([...record.watchpoints.values()].some((item) => item.address === address.toLowerCase())) {
           return debugError('busy', `观察点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'watchpoint-exists', address } });
         }
-        const reply = await record.session.execute({
+        const reply = await executeSessionCommand(record, {
           method: 'watchpoint-set', params: { address: address.toLowerCase(), length, access },
           operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
         });
@@ -3925,7 +3994,7 @@ export function createDebugToolService({
       ctx, projectKey: scope.projectKey, targetKey: `device:${record.deviceId}:session:${record.session.sessionId}:gen:${record.generation}`, requestId: params.requestId,
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'watchpoint_remove', ...params },
       run: async () => {
-        const reply = await record.session.execute({
+        const reply = await executeSessionCommand(record, {
           method: 'watchpoint-remove', params: { address: owned.address },
           operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
         });
@@ -5580,6 +5649,9 @@ export function createDebugToolService({
         total: historyBytes,
       },
       requests: requestCache.size,
+      // N5：所有经 DebugSession 的在途请求（含 state 刷新与 run 前 state/targets 复核）统一可观测；
+      // close 清理自身的断点/观察点移除也算在内，close 完成后应回到 0。
+      inFlightSessionCommands: activeSessionCommands,
       ledgerEntries: ledgerEntries.size,
       ledgerPersistError: ledgerPersistError === null ? null : { ...ledgerPersistError },
       ledgerLoadError: ledgerLoadError === null ? null : { ...ledgerLoadError },
