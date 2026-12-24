@@ -9,7 +9,7 @@
  */
 
 export const TIMELINE_EVENT_KINDS = Object.freeze([
-  'online', 'offline', 'migrated', 'boot', 'flash', 'reset', 'ambiguous', 'gap', 'session-closed',
+  'online', 'offline', 'migrated', 'boot', 'sleep-enter', 'wake-boot', 'flash', 'reset', 'ambiguous', 'gap', 'session-closed',
 ]);
 export const TIMELINE_VALIDITY_STATES = Object.freeze(['observed', 'unverified', 'ambiguous', 'expired']);
 export const TIMELINE_MAX_EVENTS_PER_DEVICE = 500;

@@ -2589,7 +2589,8 @@ export class SerialLogService {
         this.#emitSessionGap({
           ...detail,
           kind: 'dropped-lines',
-          reason: frame.cause === 'persist-failed' ? 'persist-failed' : 'dropped-lines',
+          // 丢行（环形挤出/落盘失败）统一为 dropped-lines 缺口；落盘失败来源保留在 details.code 中。
+          reason: 'dropped-lines',
           at: this.#now(),
           count: Number.isInteger(frame.count) ? frame.count : 0,
           total: cumulativeLost,
