@@ -1,7 +1,9 @@
 //! 启动策略：并行准备，首次显示即可用（替换「立即可见 / 200ms 首屏」）。
 //!
-//! - 隐藏建窗并并行做 GPU/首帧准备、本地布局恢复与 Host 发现/复用/启动；
-//!   正常情况在 `ui_ready && sessions_confirmed` 时一次性显示完整可用工作区。
+//! - 隐藏建窗并并行做本地布局恢复与 Host 发现/复用/启动；隐藏窗口不绘制/编码首帧
+//!   （Rune 对 `visible(false)` 建的窗口不出帧），`ui_ready` 以首个 poll 完成（布局已恢复、
+//!   视图状态就绪）为准，正常情况下在 `ui_ready && sessions_confirmed` 时一次性显示完整可用
+//!   工作区，显示后首帧由 `open()` 触发的重绘绘制并呈现。
 //! - 显示条件：`show_ready = ui_ready && (sessions_confirmed || elapsed >= 2000ms || host_failed)`；
 //!   自进程启动最多等 Host 2 秒；超时解除显示等待并显示局部提示继续后台恢复；
 //!   明确失败（`Error`/`HostStopped` 且非重试中）立即解除等待并提供诊断/重试。
@@ -145,7 +147,7 @@ pub(crate) fn elapsed(s: &State) -> f64 {
     }
 }
 
-/// 显示条件（完全不依赖 `on_frame_presented`）：
+/// 显示条件（完全不依赖 `on_frame_presented` / `on_frame_encoded`；`ui_ready` 由首个 poll 完成置位）：
 /// `ui_ready && (sessions_confirmed || elapsed >= 2s || host_failed)`。
 pub(crate) fn show_ready(s: &State) -> bool {
     if s.window_shown || !s.ui_ready {

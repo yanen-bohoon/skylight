@@ -37,7 +37,7 @@ mod terminal_replay;
 mod tokens;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use host_adapter::*;
@@ -284,7 +284,9 @@ struct State {
     host_sessions_loaded: bool,
     host_stopped: bool,
     /// 启动体验：进程启动时刻（`s.now` 时钟；首拍 poll 对齐进程启动）与分级提示状态。
-    /// 首帧视图/布局已构建并渲染（不等待设备联网、历史日志或 Host 确认）。
+    /// UI 就绪：首个 poll 已完成——本地布局已在 `State::default` 恢复、视图状态已同步，
+    /// 显示后即可渲染首帧。Rune 对 `visible(false)` 建的窗口不绘制/编码首帧（`on_frame_encoded`
+    /// 在隐藏期不会触发），因此这里不以出帧为前提，也不声称隐藏期已编码首帧。
     ui_ready: bool,
     /// `ui_ready` 达成的进程耗时（ms，供 `window_shown` 指标引用）。
     ui_ready_ms: f64,
@@ -604,7 +606,8 @@ impl State {
 
     /// P1：用户隐藏/最小化切换。隐藏时只暂停非必要绘制（poll 不返回 changed、不请求即时帧），
     /// 采集/解析/状态应用继续；恢复显示时标记全部区域并从当前缓冲/快照同步重绘。
-    /// 启动隐藏期不经过这里（`window_visible` 始终 true），GPU/首帧准备照常进行。
+    /// 启动隐藏期不经过这里（`!window_shown` 时忽略可见性变化）：显示前保持 `window_visible=true`，
+    /// 隐藏时不绘制（Rune 隐藏窗口不出帧），显示后由 `tx.window_visible()` 正常驱动暂停/恢复。
     pub(crate) fn set_window_visible(&mut self, visible: bool, tx: &mut rune::Tx) {
         if self.window_visible == visible || !self.window_shown {
             return;
@@ -2055,9 +2058,9 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
     if tx_visible != s.window_visible {
         s.set_window_visible(tx_visible, tx);
     }
-    // 启动隐藏期不能当成「用户最小化」而暂停绘制：`set_window_visible` 在 !window_shown 时
-    // 忽略 hide 请求，s.window_visible 保持 true，因此隐藏期照常完成视图/布局/首帧准备；
-    // 显示后则由 s.window_visible 正常驱动用户隐藏/最小化暂停。
+    // 启动隐藏期不能当成「用户最小化」而暂停绘制状态同步：`set_window_visible` 在
+    // `!window_shown` 时忽略 hide 请求，s.window_visible 保持 true；显示后则由 s.window_visible
+    // 正常驱动用户隐藏/最小化暂停（隐藏窗口本身不出帧，首帧在显示后绘制）。
     let visible = s.window_visible;
     // 上一轮/恢复显示标记的脏区域先并入本次结果；隐藏期间累积到 hidden_dirty，恢复后一次重绘。
     let mut changed = if visible {
@@ -2361,8 +2364,9 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
         changed = true;
     }
     // 一次性显示条件：ui_ready 且（Host 会话已确认 / 自进程启动 ≥2s / 明确失败）。
-    // 不以 on_frame_presented 作为显示前提；隐藏期已按可见态完成视图与首帧准备。
-    if !s.window_shown && STARTUP_UI_READY.load(Ordering::SeqCst) && !s.ui_ready {
+    // ui_ready 以首个 poll 完成为准（布局已恢复、视图状态就绪），不依赖 on_frame_encoded /
+    // on_frame_presented：隐藏建窗的 Rune 窗口不绘制/编码首帧，出帧发生在 open() 显示之后。
+    if !s.ui_ready {
         s.ui_ready = true;
         s.ui_ready_ms = process_elapsed_ms();
         startup::emit("ui_ready", &[("ms", format!("{:.3}", s.ui_ready_ms))]);
@@ -2527,6 +2531,8 @@ pub(crate) fn startup_busy_cursor_enabled() -> bool {
             .any(|arg| arg == "--settle" || arg.starts_with("--settle="))
 }
 
+/// 满足 `show_ready` 后一次性显示主窗口：`open()` 对隐藏建窗的窗口执行 reveal
+/// （order-in + 聚焦 + 请求重绘），显示后首帧由该次重绘绘制并呈现（`first_frame_presented`）。
 fn show_startup_window(handle: &rune::AppHandle<State>, s: &mut State) {
     if s.window_shown {
         return;
@@ -2564,11 +2570,6 @@ fn show_startup_window(handle: &rune::AppHandle<State>, s: &mut State) {
     s.mark_dirty(region::ALL);
 }
 
-fn ui_ready() {
-    STARTUP_UI_READY.store(true, Ordering::SeqCst);
-}
-
-static STARTUP_UI_READY: AtomicBool = AtomicBool::new(false);
 static STARTUP_HANDLE: std::sync::OnceLock<rune::AppHandle<State>> = std::sync::OnceLock::new();
 
 static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -2725,13 +2726,14 @@ fn main() {
     let app = app
         .color_scheme(crate::theme::initial_color_scheme())
         .titlebar(rune::Titlebar::new(40.0))
-        // 并行准备：隐藏建窗让 GPU/首帧、布局恢复与 Host 发现/启动同时进行；
-        // 显示条件由 poll 的 show_ready 控制，不依赖 on_frame_presented。
+        // 并行准备：隐藏建窗让本地布局恢复与 Host 发现/启动并行；隐藏窗口不绘制/编码首帧
+        // （Rune 不为 visible=false 的窗口出帧），显示条件由 poll 的 show_ready 控制，
+        // 显示后由 open() 触发重绘并呈现首帧，不依赖 on_frame_encoded/on_frame_presented。
         .window_options(rune::WindowOptions::default().visible(!busy_cursor))
         // P1：用户隐藏/最小化时暂停非必要绘制；启动隐藏期由 poll 隔离，不会触发。
         .on_visibility(window_visibility)
         .on_frame_encoded(move |f| {
-            // 隐藏窗口的 Drawn 帧证明 GPU/首帧照常准备；显示后的首次 presented 单独记录。
+            // 仅 R3 帧诊断记录；隐藏窗口不出帧，这里不再作为 ui_ready 信号。
             if let Some(log) = &r3_log_encoded {
                 let seq = f.seq();
                 let outcome = match f.outcome() {
@@ -2760,7 +2762,6 @@ fn main() {
                 ];
                 log.borrow_mut().line(&r3_row(&fields));
             }
-            ui_ready();
         });
     // 取 handle 供 poll 在条件满足时一次性 show/open；busy_cursor 初值在 State 创建后设置。
     let handle = app.handle();
@@ -2779,6 +2780,11 @@ fn main() {
                     fields.resize(16, String::new());
                     log.borrow_mut().line(&r3_row(&fields));
                 }
+            }
+            // 隐藏建窗不绘制首帧（on_ready 由 1s 兜底触发），这里主动唤醒一次 poll，
+            // 保证首个 poll 仍会执行并让 ui_ready / 2s 超时唤醒在无 Host 事件时也能推进。
+            if let Some(handle) = STARTUP_HANDLE.get() {
+                handle.wake();
             }
         })
         // 嵌入式 Host：关窗（×/Alt+F4/系统关窗）只断开本窗口订阅与连接，不发 host.shutdown、不杀子进程；
@@ -4934,6 +4940,83 @@ mod tests {
         s.startup_epoch = f64::NAN;
         poll(&mut s, 5.0, &mut tx);
         assert!(s.startup_epoch.is_finite());
+    }
+
+    fn hidden_startup_state() -> State {
+        let mut s = host_state();
+        s.ui_ready = false;
+        s.ui_ready_ms = 0.0;
+        s.window_shown = false;
+        s.window_shown_reason = None;
+        s.window_visible = true;
+        s.host_running = false;
+        s.host_sessions_loaded = false;
+        s.host_error = None;
+        s.host_stopped = false;
+        s.startup_epoch = 0.0;
+        s.startup_hint_level = startup::HintLevel::None;
+        s
+    }
+
+    /// 隐藏建窗路径（`visible(false)`）不会触发 `on_frame_encoded`/`on_frame_presented`：
+    /// 首个 poll 完成即 ui_ready，Host 确认后即可 show，不需要任何隐藏期编码帧。
+    #[test]
+    fn hidden_window_is_ui_ready_on_first_poll_and_shows_when_confirmed_without_encoded_frame() {
+        let mut s = hidden_startup_state();
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 0.05, &mut tx);
+        assert!(s.ui_ready, "首个 poll 完成即置 ui_ready（不依赖隐藏窗口出帧）");
+        assert_finite_ui_ready(&s);
+        assert!(!s.window_shown, "未确认且 <2s 保持隐藏");
+        assert!(!startup::show_ready(&s), "未确认且 <2s 不显示");
+
+        apply_host_event(
+            &mut s,
+            host_source::HostEvent::Status {
+                running: true,
+                version: "0.5.0".into(),
+            },
+        );
+        apply_host_event(&mut s, host_source::HostEvent::Sessions(Vec::new()));
+        assert!(startup::confirmed(&s));
+        assert!(startup::show_ready(&s), "确认后无需隐藏期编码帧即可 show");
+        assert_eq!(startup::show_reason(&s), startup::ShowReason::SessionsConfirmed);
+    }
+
+    /// 2s 超时路径：首个 poll 已置 ui_ready，自进程启动 2s 到点即可 show（无 Host 确认/出帧）。
+    #[test]
+    fn hidden_window_shows_on_two_second_timeout_without_confirmation_or_encoded_frame() {
+        let mut s = hidden_startup_state();
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 0.02, &mut tx);
+        assert!(s.ui_ready);
+        assert!(!startup::show_ready(&s), "隐藏且未确认且 <2s 不显示");
+
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 1.999, &mut tx);
+        assert!(!startup::show_ready(&s), "2s 前仍等待 Host 确认");
+        assert!(!s.window_shown);
+
+        let mut tx = rune::Tx::default();
+        poll(&mut s, 2.0, &mut tx);
+        assert!(startup::show_ready(&s), "2s 超时解除显示等待");
+        assert_eq!(startup::show_reason(&s), startup::ShowReason::Timeout);
+    }
+
+    /// 即使首个 poll 迟到（≥2s 才发生），同一次 poll 也先置 ui_ready 再满足超时显示条件。
+    #[test]
+    fn late_first_poll_marks_ui_ready_and_shows_on_timeout_without_encoded_frame() {
+        let mut s = hidden_startup_state();
+        let mut tx = rune::Tx::default();
+        assert!(!s.ui_ready);
+        poll(&mut s, 2.5, &mut tx);
+        assert!(s.ui_ready, "迟到首个 poll 仍置 ui_ready");
+        assert!(startup::show_ready(&s));
+        assert_eq!(startup::show_reason(&s), startup::ShowReason::Timeout);
+    }
+
+    fn assert_finite_ui_ready(s: &State) {
+        assert!(s.ui_ready_ms.is_finite() && s.ui_ready_ms >= 0.0);
     }
 
     #[test]
