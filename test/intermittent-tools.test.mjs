@@ -490,6 +490,7 @@ test('serial_flash: an offline (waiting-device) session fails with device/offlin
 
   const result = await harness.tool.execute({
     action: 'flash',
+    sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, {});
@@ -504,7 +505,7 @@ test('serial_flash: an offline (waiting-device) session fails with device/offlin
 test('serial_flash: probe on an ambiguous session fails with device/ambiguous and never touches esptool', async () => {
   const harness = createFlashHarness({ state: 'ambiguous' });
 
-  const result = await harness.tool.execute({ action: 'probe' }, {});
+  const result = await harness.tool.execute({ action: 'probe', sessionId: 'flash-session' }, {});
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -524,6 +525,7 @@ test('serial_flash: waitForDeviceMs waits for an intermittent device and then fl
 
   const result = await harness.tool.execute({
     action: 'flash',
+    sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     waitForDeviceMs: 5000,
@@ -546,6 +548,7 @@ test('serial_flash: waitForDeviceMs times out with device/timeout before any por
 
   const result = await harness.tool.execute({
     action: 'erase',
+    sessionId: 'flash-session',
     waitForDeviceMs: 50,
   }, {});
 
@@ -565,6 +568,7 @@ test('serial_flash: a device lost during the write returns flash/device-lost and
 
   const result = await harness.tool.execute({
     action: 'flash',
+    sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, {});
@@ -587,6 +591,7 @@ test('serial_flash: a device lost during the chip probe also reports flash/devic
 
   const result = await harness.tool.execute({
     action: 'flash',
+    sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     expectedChip: 'esp32s3',
@@ -603,6 +608,7 @@ test('serial_flash plan: an offline session fails with device/offline without bu
 
   const result = await harness.tool.execute({
     action: 'plan',
+    sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, {});
@@ -615,7 +621,7 @@ test('serial_flash plan: an offline session fails with device/offline without bu
 test('serial_flash probe: an offline session is refused before suspending', async () => {
   const harness = createFlashHarness({ state: 'waiting-device' });
 
-  const result = await harness.tool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const result = await harness.tool.execute({ action: 'probe', sessionId: 'flash-session', portPath: 'COM7' }, {});
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/offline');

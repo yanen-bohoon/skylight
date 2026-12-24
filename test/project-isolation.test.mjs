@@ -530,8 +530,9 @@ test('project scope: wait-online lands the new session in the caller project', a
 
 test('project scope: flashing picks the session of the caller project', async () => {
   const { service, events } = createSerialService();
-  await openSerialIn(service, PROJECT_A, 'COM1');
+  const a = await openSerialIn(service, PROJECT_A, 'COM1');
   await openSerialIn(service, PROJECT_B, 'COM2');
+  const idA = a.getInfo().id;
   const calls = [];
   const tool = createSerialFlashTool({
     service,
@@ -543,16 +544,20 @@ test('project scope: flashing picks the session of the caller project', async ()
     resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
   });
 
-  const result = await tool.execute({ action: 'probe' }, { projectKey: PROJECT_A });
-  assert.equal(result.ok, true);
+  const result = await tool.execute({ action: 'probe', sessionId: idA, portPath: 'COM1' }, { scope: scopeOf(PROJECT_A) });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
   assert.equal(result.port, 'COM1');
   assert.deepEqual(calls.map((call) => call.args[call.args.indexOf('--port') + 1]), ['COM1']);
-  assert.ok(events.includes('suspend:serial-1'), 'the window opened on the caller project session');
+  assert.ok(events.includes(`suspend:${idA}`), 'the window opened on the caller project session');
   assert.ok(!events.includes('suspend:serial-2'), 'the other project session was never touched');
 
-  const blocked = await tool.execute({ action: 'probe' }, { projectKey: 'project-c' });
+  const blocked = await tool.execute({ action: 'probe', sessionId: idA }, { scope: scopeOf('project-c') });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error.code, 'session/not-found', 'no silent stand-in from another project');
+
+  const noId = await tool.execute({ action: 'probe' }, { scope: scopeOf(PROJECT_A) });
+  assert.equal(noId.ok, false);
+  assert.equal(noId.error.code, 'flash/session-required', 'no implicit latest-session selection');
 
   await service.dispose();
 });

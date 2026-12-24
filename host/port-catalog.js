@@ -53,6 +53,13 @@ function comparePortPaths(left, right) {
   return left.localeCompare(right, 'en', { numeric: true, sensitivity: 'base' });
 }
 
+/**
+ * `stableId` falls back to the COM path when a port has no pnpId/serialNumber.
+ * That fallback is display-only and never a physical identity: callers in the
+ * session/service layers filter path-shaped ids out before auto-reuse or
+ * recovery (`isStrongIdentity`), so plugging another board into the same COM
+ * port cannot claim the old session.
+ */
 function toPortInfo(raw) {
   if (raw === null || typeof raw !== 'object') return null;
 
@@ -65,6 +72,7 @@ function toPortInfo(raw) {
   const productId = normalizeUsbId(raw.productId);
   const classification = classifyUsbDevice(vendorId, productId);
 
+  const stableId = pnpId ?? serialNumber ?? path;
   return {
     path,
     name: nonEmptyString(raw.friendlyName) ?? path,

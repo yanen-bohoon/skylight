@@ -239,7 +239,6 @@ mod tests {
             parity: "none".into(),
             stop_bits: 1,
             flow: "none".into(),
-            presence_policy: "strict".into(),
             port: 0,
             external: false,
             error_code: String::new(),

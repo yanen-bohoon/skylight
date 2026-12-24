@@ -79,9 +79,9 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe, plan, flash to COM19 at 0x10000; '
-  + 'verify default true, verify:false=--no-verify; suspend/resume, default reset. '
-  + 'Example: serial_flash({project:"d",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
+const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin to session: probe, plan, flash to COM19 at 0x10000; '
+  + 'sessionId/portPath pin; --no-verify; suspend/resume, reset. '
+  + 'Example: serial_flash({project:"d",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,port}.';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait for presence on existing session; never creates a session; afterCursor is '
   + 'event.cursor, not serial_read.nextCursor; current match gives status:"current", observedAt, never the call time; '
@@ -723,6 +723,11 @@ export function toolArgumentProblem(tool, args) {
     if (scalar !== null) return scalar;
   }
   if (tool?.name === 'serial_open') {
+    for (const legacy of ['presencePolicy', 'autoReconnect']) {
+      if (args[legacy] !== undefined) {
+        return `argument ${legacy} is no longer supported: persistent sessions always recover`;
+      }
+    }
     const hasPort = typeof args?.port === 'string' && args.port.trim() !== '';
     const hasStableId = typeof args?.stableId === 'string' && args.stableId.trim() !== '';
     if (!hasPort && !hasStableId) return 'missing required argument port or stableId';
@@ -789,6 +794,10 @@ export function rpcRequest(toolName, args = {}) {
   delete params.scope;
   if (project !== undefined) params.projectKey = project;
   switch (toolName) {
+    case 'serial_flash':
+      // 烧录会话身份只能来自可信作用域（令牌 + 显式 sessionId），禁止工具参数注入 scope。
+      delete params.scope;
+      break;
     case 'serial_open':
       if (Object.hasOwn(params, 'port')) {
         params.path = params.port;

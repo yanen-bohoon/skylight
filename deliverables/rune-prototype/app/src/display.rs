@@ -291,17 +291,17 @@ fn dropdown_available(s: &State, id: crate::DropdownId) -> bool {
         SettingsScope | SettingsSendMode => s.settings_open,
         FilterTagMode => s.filter_open,
         HistoryViewerSource => s.history.viewer_open,
-        NewSessionProject | NewSessionPort | NewSessionPresence | NewSessionBaud => {
+        NewSessionProject | NewSessionPort | NewSessionBaud => {
             s.new_session_open && s.new_session_stage == 1
         }
-        NewSessionModalProject | NewSessionModalPort | NewSessionModalPresence | NewSessionModalBaud
+        NewSessionModalProject | NewSessionModalPort | NewSessionModalBaud
         | NewSessionDataBits | NewSessionParity | NewSessionStopBits | NewSessionFlow => {
             s.new_session_modal && s.new_session_modal_type == 0
         }
         NewSessionModalAuthMode | NewSessionModalProfile => {
             s.new_session_modal && s.new_session_modal_type == 1
         }
-        NewSessionModalBranch | NewSessionAbsence => s.new_session_modal,
+        NewSessionModalBranch => s.new_session_modal,
         SessionEditDataBits | SessionEditParity | SessionEditStopBits | SessionEditFlow => {
             s.session_edit.as_ref().is_some_and(|edit| edit.is_serial)
         }
@@ -447,10 +447,6 @@ fn port_items(s: &State, disable_in_use: bool, modal: bool) -> Vec<DropdownItem>
     items
 }
 
-fn presence_items() -> Vec<DropdownItem> {
-    vec![item("0", "严格在线"), item("1", "间歇设备")]
-}
-
 fn data_bits_items() -> Vec<DropdownItem> {
     [5u8, 6, 7, 8].into_iter().map(|bits| item(bits.to_string(), bits.to_string())).collect()
 }
@@ -516,25 +512,6 @@ fn branch_label(s: &State) -> String {
     }
 }
 
-fn absence_items() -> Vec<DropdownItem> {
-    vec![
-        item("0", "无限等待"),
-        item("30000", "30 秒"),
-        item("60000", "1 分钟"),
-        item("300000", "5 分钟"),
-        item("600000", "10 分钟"),
-    ]
-}
-
-fn absence_label(value: u32) -> String {
-    match value {
-        30000 => "30 秒".to_string(),
-        60000 => "1 分钟".to_string(),
-        300000 => "5 分钟".to_string(),
-        600000 => "10 分钟".to_string(),
-        _ => "无限等待".to_string(),
-    }
-}
 
 fn new_session_profile_label(s: &State) -> String {
     if s.new_session_profile.is_empty() {
@@ -605,12 +582,6 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
             port_items(s, false, false),
             s.new_session_port.clone(),
         ),
-        NewSessionPresence => (
-            "new-session-presence",
-            180.0,
-            presence_items(),
-            s.new_session_presence.to_string(),
-        ),
         NewSessionBaud => (
             "new-session-baud",
             160.0,
@@ -628,12 +599,6 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
             280.0,
             port_items(s, true, true),
             s.new_session_port.clone(),
-        ),
-        NewSessionModalPresence => (
-            "new-session-modal-presence",
-            200.0,
-            presence_items(),
-            s.new_session_presence.to_string(),
         ),
         NewSessionModalBaud => (
             "new-session-modal-baud",
@@ -721,12 +686,6 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
             branch_items(s),
             s.new_session_project.clone(),
         ),
-        NewSessionAbsence => (
-            "new-session-absence",
-            180.0,
-            absence_items(),
-            s.new_session_absence.to_string(),
-        ),
         SshProject => (
             "ssh-project",
             200.0,
@@ -764,9 +723,8 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
     }
 }
 
-/// 旧 `selectNewSessionPort`（serial-log-model.js:3336-3354）：写 path/name/stableId/kind，
-/// 并按 kind 重置 baudRate（native→115200；bridge→settings.defaultBaudRate ?? 115200，
-/// 本原型未持久化该设置所以同样回落 115200）、presencePolicy='strict'、autoReconnect。
+/// 统一持久会话的端口选择：写 path/name/stableId/kind 并重置 baudRate；
+/// 自动恢复是会话固有能力，不再由 presencePolicy / autoReconnect 开关控制。
 fn select_new_session_port(s: &mut State, port: Option<&host_source::PortInfo>, value: &str) {
     if let Some(port) = port {
         s.new_session_port = port.path.clone();
@@ -783,15 +741,12 @@ fn select_new_session_port(s: &mut State, port: Option<&host_source::PortInfo>, 
         };
         s.new_session_stable = TextEdit::new(s.new_session_port_stable.clone());
         s.new_session_baud = 115200;
-        s.new_session_presence = 0;
-        s.new_session_auto_reconnect = port.kind == "native";
     } else if value.is_empty() {
         s.new_session_port.clear();
         s.new_session_port_name.clear();
         s.new_session_port_stable.clear();
         s.new_session_port_kind = "unknown".into();
         s.new_session_stable = TextEdit::new("");
-        s.new_session_auto_reconnect = false;
     } else {
         // 端口目录里暂时没有当前值（例如刚拔掉）：保留手填路径，不伪造 kind/native 重连。
         s.new_session_port = value.to_string();
@@ -799,7 +754,6 @@ fn select_new_session_port(s: &mut State, port: Option<&host_source::PortInfo>, 
         s.new_session_port_stable = value.to_string();
         s.new_session_port_kind = "unknown".into();
         s.new_session_stable = TextEdit::new(value.to_string());
-        s.new_session_auto_reconnect = false;
     }
 }
 
@@ -816,9 +770,6 @@ fn apply_dropdown_pick(s: &mut State, id: crate::DropdownId, value: &str) {
         NewSessionPort | NewSessionModalPort => {
             let port = s.ports.iter().find(|port| port.path == value).cloned();
             select_new_session_port(s, port.as_ref(), value);
-        }
-        NewSessionPresence | NewSessionModalPresence => {
-            s.new_session_presence = value.parse().unwrap_or(0).min(1);
         }
         NewSessionBaud | NewSessionModalBaud => {
             if let Ok(rate) = value.parse::<u32>() {
@@ -858,7 +809,6 @@ fn apply_dropdown_pick(s: &mut State, id: crate::DropdownId, value: &str) {
         }
         NewSessionModalProfile => s.new_session_profile = value.to_string(),
         NewSessionModalBranch => s.new_session_project = value.to_string(),
-        NewSessionAbsence => s.new_session_absence = value.parse().unwrap_or(0),
         SshProject => s.ssh.project = value.to_string(),
         SshAuthMode => {
             s.ssh.auth_mode = value.parse().unwrap_or(0).min(2);
@@ -1170,8 +1120,6 @@ fn reset_new_session_draft(s: &mut State) {
     s.new_session_port_kind = "unknown".into();
     s.new_session_stable = TextEdit::new("");
     s.new_session_baud = 115200;
-    s.new_session_presence = 0;
-    s.new_session_auto_reconnect = false;
     s.new_session_host = TextEdit::new("");
     s.new_session_user = TextEdit::new("");
     s.new_session_ssh_port = TextEdit::new("22");
@@ -1183,7 +1131,6 @@ fn reset_new_session_draft(s: &mut State) {
     s.new_session_parity = 0;
     s.new_session_stop_bits = 1;
     s.new_session_flow = 0;
-    s.new_session_absence = 0;
     s.new_session_rts = false;
     s.new_session_dtr = false;
     s.new_session_advanced = false;
@@ -2300,10 +2247,9 @@ fn connection_error_copy(code: &str) -> (String, String) {
         "session/closed" => ("会话已关闭", "会话已经结束；请重新连接以继续查看日志。"),
         "stream/overflow" => ("日志数据被丢弃", "客户端消费过慢，部分日志数据已丢弃；已有日志会保留。"),
         "reconnect/timeout" => ("重连超时", "在超时时间内未能重新连接；请检查连接后重试。"),
-        "device/offline" => ("设备离线", "设备当前不在线。请等待设备唤醒后重试，或对该端口使用间歇设备策略以保持会话。"),
+        "device/offline" => ("设备离线", "设备当前不在线。会话会保留等待设备重新出现，无需重新打开。"),
         "device/timeout" => ("等待设备超时", "在限定时间内没有等到设备唤醒；请检查电源或线缆，然后重试。"),
         "device/ambiguous" => ("多设备匹配歧义", "多个设备匹配同一稳定 ID，面板不会自动选择；请刷新端口并人工确认。"),
-        "device/stable-id-required" => ("间歇设备缺少稳定 ID", "间歇设备必须绑定稳定的设备标识；请选择带序列号或 PnP ID 的端口。"),
         "ssh/validation-failed" | "serialLog/ssh-invalid" => ("SSH 登录信息不完整", "请填写主机和用户；端口必须是 1–65535。"),
         "ssh/terminal-open-failed" | "serialLog/ssh-open-failed" | "ssh/profile-not-found" | "ssh/bootstrap-cancelled" => ("SSH 登录失败", "无法建立 SSH 会话；请检查主机、用户、端口和身份文件。"),
         "serialLog/ssh-unavailable" => ("SSH 登录不可用", "Host 尚未提供 SSH 登录接口；请更新 Host 插件后重试。"),
@@ -2486,9 +2432,7 @@ fn host_hovercard(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
             params.push("RTS/CTS".to_string());
         }
         details.push(("串口参数", params.join(" · ")));
-        let intermittent = session.presence_policy == "intermittent";
-        details.push(("在线策略", if intermittent { "间歇设备".to_string() } else { "严格在线".to_string() }));
-        if intermittent {
+        if !session.stable_id.is_empty() {
             details.push(("稳定 ID", session.stable_id.clone()));
         }
     }
@@ -7070,16 +7014,6 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
                 t,
             ))
             .child(dsl_field(
-                "在线策略",
-                dropdown_trigger(
-                    crate::DropdownId::NewSessionPresence,
-                    "new-session-presence",
-                    if s.new_session_presence == 0 { "严格在线".to_string() } else { "间歇设备".to_string() },
-                    t,
-                ),
-                t,
-            ))
-            .child(dsl_field(
                 "波特率",
                 dropdown_trigger(
                     crate::DropdownId::NewSessionBaud,
@@ -7827,10 +7761,9 @@ pub(crate) fn submit_new_session(s: &mut State) {
     }
     let path = s.new_session_port.trim().to_string();
     let name = s.new_session_name.text.trim().to_string();
-    let policy = if s.new_session_presence == 0 { "strict" } else { "intermittent" };
-    // 旧 submitNewSession 的两条校验（顺序固定）：空 path 且非间歇才报 validation-failed；
-    // 间歇不要求 path，只要求 stableId（device/stable-id-required）。
-    if path.is_empty() && policy != "intermittent" {
+    // 统一持久会话：path 必填，strong stableId 可选（用于跨 COM 重连）；
+    // 旧的 presencePolicy/strict/intermittent 输入不再产生分支。
+    if path.is_empty() {
         s.new_session_error = Some(crate::SessionError::validation("COM port path is required"));
         return;
     }
@@ -7841,18 +7774,15 @@ pub(crate) fn submit_new_session(s: &mut State) {
     } else {
         path.clone()
     };
-    if policy == "intermittent" && (stable.is_empty() || stable.chars().count() > 128) {
-        s.new_session_error = Some(crate::SessionError::stable_id());
+    if stable.chars().count() > 128 {
+        s.new_session_error = Some(crate::SessionError::validation("stableId must be at most 128 characters"));
         return;
     }
     let kind = if s.new_session_port_kind.is_empty() { "unknown" } else { s.new_session_port_kind.as_str() };
-    let auto_reconnect = s.new_session_auto_reconnect || policy == "intermittent";
     let mut fields: Vec<String> = vec![
         format!(r#""path":"{}""#, host_source::json_escape(&path)),
         format!(r#""kind":"{}""#, host_source::json_escape(kind)),
         format!(r#""baudRate":{}"#, s.new_session_baud),
-        format!(r#""presencePolicy":"{policy}""#),
-        format!(r#""autoReconnect":{auto_reconnect}"#),
         format!(r#""dataBits":{}"#, s.new_session_data_bits),
         format!(r#""parity":"{}""#, parity_label(s.new_session_parity)),
         format!(r#""stopBits":{}"#, s.new_session_stop_bits),
@@ -7860,9 +7790,6 @@ pub(crate) fn submit_new_session(s: &mut State) {
     ];
     if !stable.is_empty() {
         fields.push(format!(r#""stableId":"{}""#, host_source::json_escape(&stable)));
-    }
-    if policy == "intermittent" && s.new_session_absence > 0 {
-        fields.push(format!(r#""absenceTimeoutMs":{}"#, s.new_session_absence));
     }
     if s.new_session_rts {
         fields.push(r#""rts":true"#.to_string());
@@ -7963,37 +7890,14 @@ fn new_session_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
                 t,
             ))
             .child(modal_field(
-                "在线策略",
-                dropdown_trigger(
-                    crate::DropdownId::NewSessionModalPresence,
-                    "new-session-modal-presence",
-                    if s.new_session_presence == 0 { "严格在线".to_string() } else { "间歇设备".to_string() },
-                    t,
-                ),
+                "稳定 ID",
+                input_control(&s.new_session_stable, tokens::UI_12_TNUM, t)
+                    .key("new-session-stable-id")
+                    .grow(1.0)
+                    .placeholder("序列号或 PnP ID", t.text3)
+                    .on_edit(|s: &mut State| &mut s.new_session_stable),
                 t,
             ));
-        if s.new_session_presence == 1 {
-            body = body
-                .child(modal_field(
-                    "稳定 ID",
-                    input_control(&s.new_session_stable, tokens::UI_12_TNUM, t)
-                        .key("new-session-stable-id")
-                        .grow(1.0)
-                        .placeholder("序列号或 PnP ID", t.text3)
-                        .on_edit(|s: &mut State| &mut s.new_session_stable),
-                    t,
-                ))
-                .child(modal_field(
-                    "缺席超时",
-                    dropdown_trigger(
-                        crate::DropdownId::NewSessionAbsence,
-                        "new-session-absence",
-                        absence_label(s.new_session_absence),
-                        t,
-                    ),
-                    t,
-                ));
-        }
         body = body.child(
             el()
                 .key("new-session-modal-advanced")
@@ -8841,8 +8745,6 @@ mod r5_tests {
         assert_eq!(s.new_session_port_name, "USB 串行设备 (COM19)");
         assert_eq!(s.new_session_port_kind, "native");
         assert_eq!(s.new_session_baud, 115200);
-        assert_eq!(s.new_session_presence, 0);
-        assert!(s.new_session_auto_reconnect);
         s.ports.clear();
         s.new_session_port.clear();
         assert_eq!(selected_port_label(&s, false), "选择检测到的 COM 口");
@@ -8920,7 +8822,6 @@ mod r5_tests {
             parity: "none".to_string(),
             stop_bits: 1,
             flow: "none".to_string(),
-            presence_policy: "strict".to_string(),
             port: 0,
             external: false,
             error_code: String::new(),
@@ -8963,18 +8864,17 @@ mod r5_tests {
         s.host_sessions_loaded = true;
         s.new_session_error = None;
         submit_new_session(&mut s);
-        let error = s.new_session_error.clone().expect("空 path 严格在线应报错");
+        let error = s.new_session_error.clone().expect("空 path 应报错");
         assert_eq!(error.title, "连接错误");
         assert_eq!(error.body, "无法打开会话。");
         assert_eq!(error.code, "session/validation-failed · COM port path is required");
 
         s.new_session_error = None;
-        s.new_session_presence = 1;
+        s.new_session_stable = TextEdit::new("X".repeat(129));
         submit_new_session(&mut s);
-        let error = s.new_session_error.clone().expect("间歇缺 stableId 应报错");
-        assert_eq!(error.title, "间歇设备缺少稳定 ID");
-        assert_eq!(error.body, "间歇设备必须绑定稳定的设备标识；请选择带序列号或 PnP ID 的端口。");
-        assert_eq!(error.code, "device/stable-id-required · intermittent presence requires a stableId");
+        let error = s.new_session_error.clone().expect("过长 stableId 应报错");
+        assert_eq!(error.title, "连接错误");
+        assert_eq!(error.code, "session/validation-failed · stableId must be at most 128 characters");
     }
 }
 

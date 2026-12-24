@@ -33,9 +33,11 @@ function invalid(message) {
  * defaulted field: 115200 lives here, nowhere else.
  *
  * There is exactly one persistent session kind: an offline device is a
- * recoverable state, not an error. Callers choose neither a presence policy
- * nor an intermittent branch; optional `stableId` binds discovery to a device
- * identity so a returning device can be reclaimed across COM renumbering.
+ * recoverable state, not an error. Recovery is always enabled. Legacy
+ * `presencePolicy` and `autoReconnect` switches are explicitly rejected so an
+ * old caller cannot believe it still controls recovery; optional `stableId`
+ * binds discovery to a device identity so a returning device can be reclaimed
+ * across COM renumbering.
  *
  * @param {unknown} request
  * @returns {{ ok: true, options: object } | { ok: false, message: string }}
@@ -44,13 +46,17 @@ export function parseSerialOpenOptions(request) {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) {
     return invalid('session/open payload must be an object');
   }
+  for (const legacy of ['presencePolicy', 'autoReconnect']) {
+    if (request[legacy] !== undefined) {
+      return invalid(`session/open ${legacy} is no longer supported: persistent sessions always recover`);
+    }
+  }
 
   const {
     path,
     baudRate,
     kind,
     stableId,
-    autoReconnect,
     absenceTimeoutMs,
     waitForDeviceMs,
     reconnectDelaysMs,
@@ -87,10 +93,6 @@ export function parseSerialOpenOptions(request) {
   }
   if (normalizedStableId === undefined && normalizedPath.length === 0) {
     return invalid('session/open requires a non-empty path or stableId');
-  }
-
-  if (autoReconnect !== undefined && typeof autoReconnect !== 'boolean') {
-    return invalid('session/open autoReconnect must be a boolean');
   }
 
   for (const [name, value] of [['absenceTimeoutMs', absenceTimeoutMs], ['waitForDeviceMs', waitForDeviceMs]]) {
@@ -140,7 +142,6 @@ export function parseSerialOpenOptions(request) {
       ...normalizedPath.length === 0 ? {} : { path: normalizedPath },
       ...kind === undefined ? {} : { kind },
       ...normalizedStableId === undefined ? {} : { stableId: normalizedStableId },
-      ...autoReconnect === undefined ? {} : { autoReconnect },
       ...absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs },
       ...waitForDeviceMs === undefined ? {} : { waitForDeviceMs },
       ...reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: [...reconnectDelaysMs] },

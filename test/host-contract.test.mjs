@@ -138,7 +138,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['parity', 'string', false], ['stopBits', 'integer', false], ['flow', 'string', false], ['rts', 'boolean', false],
     ['dtr', 'boolean', false], ['stableId', 'string', false],
     ['absenceTimeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false], ['reconnectDelaysMs', 'array', false],
-    ['autoReconnect', 'boolean', false], ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
+    ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
     ['name', 'string', false]],
   'serial.write': [['sessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['sessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
@@ -146,9 +146,10 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'serial.snapshot': [['sessionId', 'string', true], ['maxLines', 'integer', false]],
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
-  'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['firmwarePath', 'string', false],
-    ['offset', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
-    ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false]],
+  'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['sessionId', 'string', false],
+    ['firmwarePath', 'string', false], ['offset', 'string', false], ['expectedChip', 'string', false],
+    ['baudRate', 'integer', false], ['verify', 'boolean', false], ['timeoutMs', 'integer', false],
+    ['waitForDeviceMs', 'integer', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
@@ -977,7 +978,7 @@ test('returns: value keys match the frozen return shape per action (table-driven
 const SERIAL_OPEN_SPEC_PARAMS = Object.freeze([
   'path', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
   'stableId', 'absenceTimeoutMs', 'waitForDeviceMs', 'reconnectDelaysMs',
-  'autoReconnect', 'maxLines', 'maxBytes',
+  'maxLines', 'maxBytes',
 ]);
 /** `parseSerialOpenOptions` 认得的键（词表自己那一份，不许被动作层加宽）。 */
 const SLEEP_NO_SLEEP = Object.freeze([...SERIAL_OPEN_SPEC_PARAMS]);
@@ -1014,7 +1015,6 @@ test('open: name is the only added open param; project and agent are not params'
     absenceTimeoutMs: 500,
     waitForDeviceMs: 500,
     reconnectDelaysMs: [10],
-    autoReconnect: false,
     maxLines: 100,
     maxBytes: 1024,
   };
@@ -1696,7 +1696,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   // ① 动作层的参数表就是 flash-tool 的字段集，多一个少一个都红（动作层不另解释、不加字段）。
   assert.deepEqual(
     Object.keys(FLASH_PARAMETERS.properties).sort(),
-    ['action', 'baudRate', 'expectedChip', 'firmwarePath', 'offset', 'portPath', 'timeoutMs', 'verify', 'waitForDeviceMs'],
+    ['action', 'baudRate', 'expectedChip', 'firmwarePath', 'offset', 'portPath', 'sessionId', 'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
   assert.deepEqual(

@@ -109,7 +109,7 @@ test('new: serial and ssh bodies match serial.open / ssh.open params exactly', a
   // §4.4 C：serial.open 的可选集；§4.4 D：ssh.open 的全部字段。
   const SERIAL_KEYS = new Set([
     'path', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
-    'stableId', 'absenceTimeoutMs', 'autoReconnect', 'maxLines', 'maxBytes',
+    'stableId', 'absenceTimeoutMs', 'maxLines', 'maxBytes',
     'name',
   ]);
   const SSH_KEYS = new Set(['host', 'port', 'user', 'identityFile', 'password', 'profileId', 'managedKey', 'name']);

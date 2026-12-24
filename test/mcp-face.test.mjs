@@ -61,7 +61,7 @@ const TOOL_PARAMETERS = {
   ssh_exec: ['project', 'sessionId', 'command', 'timeoutMs'],
   ssh_close: ['project', 'sessionId'],
   serial_flash: [
-    'project', 'action', 'portPath', 'firmwarePath', 'offset', 'expectedChip', 'baudRate', 'verify',
+    'project', 'action', 'portPath', 'sessionId', 'firmwarePath', 'offset', 'expectedChip', 'baudRate', 'verify',
     'timeoutMs', 'waitForDeviceMs',
   ],
   serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs'],

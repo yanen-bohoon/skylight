@@ -419,6 +419,7 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
 
   const result = await flashTool.execute({
     action: 'flash',
+    sessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, {});
@@ -465,6 +466,7 @@ test('intermittent service: a device lost during a real flash keeps the session 
 
   const result = await flashTool.execute({
     action: 'flash',
+    sessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, {});

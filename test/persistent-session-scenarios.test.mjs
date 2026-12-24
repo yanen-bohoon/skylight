@@ -150,11 +150,15 @@ test('场景 3 间歇重连：离线读历史、立即写错、wait 与 flash �
   // 同一离线会话的烧录等待走独立超时（waitForDeviceMs），两者计时互不干扰。
   const flashTool = createSerialFlashTool({
     service: {
-      findSerialSession: () => session,
+      findSerialSession: ({ sessionId } = {}) => (sessionId === id ? session : null),
       appendWorkflowEvent: () => {},
-      withFlashSuspended: async (_label, work) => work({
-        output: () => {}, event: () => {}, markDeviceLost: () => {},
-      }),
+      withFlashSuspended: async (_label, work, { sessionId } = {}) => {
+        if (sessionId !== id) throw Object.assign(new Error('session/not-found'), { code: 'session/not-found' });
+        return work({
+          output: () => {}, event: () => {}, markDeviceLost: () => {},
+          identity: async () => session.getIdentity(),
+        });
+      },
     },
     processRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
     fileSystem: {
@@ -165,7 +169,7 @@ test('场景 3 间歇重连：离线读历史、立即写错、wait 与 flash �
     resolveEsptool: () => 'esptool.py',
   });
   const flashResult = await flashTool.execute({
-    action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', waitForDeviceMs: 20,
+    action: 'flash', sessionId: id, firmwarePath: 'C:\\firmware.bin', offset: '0x10000', waitForDeviceMs: 20,
   }, {});
   assert.equal(flashResult.ok, false);
   assert.equal(flashResult.error.code, 'device/timeout');

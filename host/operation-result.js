@@ -311,3 +311,16 @@ export function executionScope(exec = {}, resolveCallerScope = null) {
   const projectKey = typeof derived === 'string' && derived !== '' ? derived : meta.projectKey;
   return resolveScope({ projectKey, dshSessionId: meta.dshSessionId });
 }
+
+/**
+ * 动作面交给烧录工具的可信作用域。P0-1：`exec.scope` 只能来自验证后的令牌，
+ * 绝不能把 `exec` 里其它可能存在的 projectKey/workspace 当回退，否则默认桶
+ * 会借任何执行上下文接管别的项目的会话。
+ *
+ * @param {object} [exec]
+ * @returns {Readonly<{ level: string, projectKey: string, dshSessionId: string | null }>}
+ */
+export function trustedExecutionScope(exec = {}) {
+  const source = exec !== null && typeof exec === 'object' ? exec : {};
+  return resolveScope(source.scope);
+}

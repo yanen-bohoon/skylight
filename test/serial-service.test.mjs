@@ -567,7 +567,7 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
     flash.output('esptool output');
     flash.event('plan ready', 'plan');
     return { ok: true, action: 'flash' };
-  }, { scope: GLOBAL });
+  }, { scope: GLOBAL, sessionId: 'serial-log-1' });
 
   assert.deepEqual(result, { ok: true, action: 'flash' });
   assert.deepEqual(events, [
@@ -591,7 +591,7 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
   await assert.rejects(
     service.withFlashSuspended('flash', async () => {
       throw new Error('esptool exploded');
-    }, { scope: GLOBAL }),
+    }, { scope: GLOBAL, sessionId: 'serial-log-1' }),
     /esptool exploded/,
   );
   assert.ok(events.includes('suspend:serial-log-1'));
@@ -608,7 +608,7 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
   await service.withFlashSuspended('flash', async (flash) => {
     flash.markDeviceLost('烧录期间设备离线');
     return { ok: false, error: { code: 'flash/device-lost', message: 'lost' } };
-  }, { scope: GLOBAL });
+  }, { scope: GLOBAL, sessionId: 'serial-log-1' });
 
   assert.equal(events.includes('resume:serial-log-1'), false, 'a lost device must not be resumed');
   assert.ok(events.includes('device-lost:烧录期间设备离线'));
@@ -625,7 +625,7 @@ test('SerialLogService: withFlashSuspended rewrites a successful result when res
     throw new Error('COM7 disappeared');
   };
 
-  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), { scope: GLOBAL });
+  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), { scope: GLOBAL, sessionId: 'serial-log-1' });
 
   assert.deepEqual(result, {
     ok: false,
@@ -666,13 +666,11 @@ test('SerialLogService: stableId resolves the current path through the catalog',
     baudRate: 115200,
     kind: 'native',
     stableId: 'usb-stable',
-    autoReconnect: true,
     maxLines: 500,
     maxBytes: 65536,
   });
 
   assert.equal(session.options.stableId, 'usb-stable');
-  assert.equal(session.options.autoReconnect, true);
   assert.equal(session.options.maxLines, 500);
   assert.equal(session.options.maxBytes, 65536);
   assert.deepEqual(await session.options.resolvePort(), { path: 'COM7' });

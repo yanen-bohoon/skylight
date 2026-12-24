@@ -454,7 +454,6 @@ const P_SERIAL_OPEN = {
   absenceTimeoutMs: () => serialOpenProblem,
   waitForDeviceMs: () => serialOpenProblem,
   reconnectDelaysMs: () => serialOpenProblem,
-  autoReconnect: () => serialOpenProblem,
   maxLines: () => serialOpenProblem,
   maxBytes: () => serialOpenProblem,
   // §3.5：打开时的 `name` 可选，空串/纯空白 = 缺省（由主机填兜底名）。
@@ -493,6 +492,7 @@ const P_SERIAL_SNAPSHOT = {
 const P_SERIAL_FLASH = {
   action: () => null,
   portPath: () => null,
+  sessionId: () => null,
   firmwarePath: () => null,
   offset: () => null,
   expectedChip: () => null,
@@ -1315,7 +1315,11 @@ async function runSerialFlash(ctx) {
   }
   let result;
   try {
-    result = await tool.execute(ctx.params, {
+    // 作用域字段（projectKey/scope/agent）只用于授权与提示，绝不作为烧录参数下传；
+    // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
+    const { projectKey: _projectKey, scope: _scope, agent: _agent, ...flashParams } = ctx.params;
+    result = await tool.execute(flashParams, {
+      // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
       signal: ctx.signal,
       // F2：flash 的取消是"安全点"取消。signal 对 finish 类操作不会中止（写闪存不能 kill），
@@ -1328,7 +1332,7 @@ async function runSerialFlash(ctx) {
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
     throw error;
   }
-  await recordFlashAudit(ctx, result);
+  await recordFlashAudit(ctx, result, result?.sessionId);
   return result;
 }
 
@@ -1428,18 +1432,22 @@ function flashResultCode(result) {
  * 命中哪台设备的线索留给会话日志。审计失败**不改变返回**——动作已经发生，
  * 写盘坏了也不能把它翻成失败（`recordBestEffort` 的约定），所以这里不 try/catch 抛错以外的分支。
  *
- * `sessionId` 取这次烧录挂载的那个会话（有就填），让"谁在哪个会话上烧的"可追。
+ * `sessionId` 取这次烧录实际解析并锁定的那个会话（有就填），让"谁在哪个会话上烧的"可追；
+ * 没有可用身份时记动作名，不编一个假 id。
  */
-async function recordFlashAudit(ctx, result) {
+async function recordFlashAudit(ctx, result, resolvedSessionId = undefined) {
   const audit = ctx.services.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
   const code = flashResultCode(result);
   const failed = result?.ok === false;
+  // 只绑定实际解析并锁定的目标（成功结果里的 sessionId）；失败且没有目标时记动作名，
+  // 不把调用方请求的 id（可能跨项目/不存在）当成已绑定会话。
+  const sessionId = typeof resolvedSessionId === 'string' && resolvedSessionId !== ''
+    ? resolvedSessionId
+    : (typeof result?.sessionId === 'string' && result.sessionId !== '' ? result.sessionId : ctx.action);
   await audit.recordBestEffort({
     client: auditClient(ctx),
-    // 烧录动作本身没有 sessionId 参数（它是 flash-tool 的字段级契约），只能记本项目的活动会话：
-    // 拿不到就记动作名，不编一个假 id。
-    sessionId: activeSerialSessionId(ctx) ?? ctx.action,
+    sessionId,
     sessionType: 'serial',
     ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
     action: ctx.action,

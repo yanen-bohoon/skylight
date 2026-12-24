@@ -7,7 +7,7 @@ import {
   failure,
   serviceErrorCode,
   sessionState,
-  executionScope,
+  trustedExecutionScope,
 } from './operation-result.js';
 import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from './device-wait.js';
 import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
@@ -90,11 +90,18 @@ function parseArgs(args = {}) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) {
     return { ok: false, result: invalidArguments('arguments must be an object') };
   }
+  const forbidden = Object.keys(args).filter((key) => key === 'scope' || key === 'projectKey' || key === 'project' || key === 'agent');
+  if (forbidden.length > 0) {
+    return { ok: false, result: invalidArguments(`arguments must not carry scope fields: ${forbidden.join(', ')}`) };
+  }
   if (!ACTION_VALUES.includes(args.action)) {
     return { ok: false, result: invalidArguments(`action must be one of ${ACTION_VALUES.join(', ')}`) };
   }
   if (args.portPath !== undefined && typeof args.portPath !== 'string') {
     return { ok: false, result: invalidArguments('portPath must be a string') };
+  }
+  if (args.sessionId !== undefined && typeof args.sessionId !== 'string') {
+    return { ok: false, result: invalidArguments('sessionId must be a string') };
   }
   if (args.firmwarePath !== undefined && typeof args.firmwarePath !== 'string') {
     return { ok: false, result: invalidArguments('firmwarePath must be a string') };
@@ -123,6 +130,7 @@ function parseArgs(args = {}) {
     value: {
       action: args.action,
       portPath: normalizePortPath(args.portPath),
+      sessionId: typeof args.sessionId === 'string' && args.sessionId.trim() !== '' ? args.sessionId.trim() : null,
       firmwarePath: normalizePortPath(args.firmwarePath),
       offset: normalizeOffset(args.offset),
       expectedChip: normalizeChip(args.expectedChip),
@@ -137,14 +145,14 @@ function parseArgs(args = {}) {
 /**
  * Fail fast when a serial session is offline or ambiguous. An intermittent
  * session may be awaited for `waitForDeviceMs`; after a successful wait the
- * returned port reflects the new COM path.
+ * returned identity and port are re-resolved from the one authoritative session.
  *
  * 判定（什么状态算不在线/歧义）与码都在 `device-wait.js`；这里只决定等多久和
  * 烧录这一侧的文案。
  *
- * @returns {Promise<{ok: boolean, result?: object}>}
+ * @returns {Promise<{ok: boolean, result?: object, session?: object, identity?: object, port?: string}>}
  */
-async function ensureDeviceOnline({ session, info, waitForDeviceMs, signal }) {
+async function ensureDeviceOnline({ session, info, identity, waitForDeviceMs, signal, service, scope }) {
   if (session === null || session === undefined) return { ok: true };
   const state = sessionState(session) ?? (typeof info?.state === 'string' ? info.state : null);
   const status = deviceWaitStatus(state);
@@ -180,18 +188,112 @@ async function ensureDeviceOnline({ session, info, waitForDeviceMs, signal }) {
       }),
     };
   }
-  return { ok: true };
+  // 等待期间可能换设备/关闭/重排端口：重新解析同一唯一可信身份，绝不带旧端口继续。
+  const recheck = resolveTarget({ args: { sessionId: identity.id }, service, scope });
+  if (!recheck.ok) return recheck;
+  const currentState = recheck.identity.state ?? sessionState(recheck.session);
+  const strongIdentity = typeof identity.stableId === 'string' && identity.stableId.length > 0;
+  const pathChanged = identity.path !== null && identity.path !== undefined
+    && recheck.port?.toUpperCase() !== identity.path?.toUpperCase();
+  if (recheck.identity.id !== identity.id
+    || recheck.identity.stableId !== identity.stableId
+    || (currentState !== null && currentState !== 'connected')
+    || (pathChanged && !strongIdentity)) {
+    return {
+      ok: false,
+      result: failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止烧录', { state: currentState }),
+    };
+  }
+  return { ok: true, session: recheck.session, identity: recheck.identity, port: recheck.port };
 }
 
-/** The active serial session of the caller's project, or null. */
-function findCallerSession(service, scope) {
-  return typeof service?.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
+/**
+ * 唯一可信目标解析（P0-1 / P0-2）：只从 `exec.scope` 取作用域，按显式 `sessionId`
+ * 或该作用域内唯一活动会话锁定目标；`portPath`、`stableId`、`generation` 必须与
+ * 这一个会话同时吻合。任何歧义、跨项目、端口不符或身份变化都在启动任何进程前拒绝。
+ *
+ * @returns {{ ok: true, session: object, identity: object, port: string }
+ *   | { ok: false, result: object }}
+ */
+function resolveTarget({ args = {}, service, scope }) {
+  const requestedPort = normalizePortPath(args.portPath);
+  const requestedId = typeof args.sessionId === 'string' && args.sessionId.trim() !== ''
+    ? args.sessionId.trim()
+    : null;
+  if (typeof service?.findSerialSession !== 'function') {
+    return { ok: false, result: failure('session/not-found', '请先在 Serial Log 面板连接设备') };
+  }
+  let session;
+  try {
+    // 只按显式 sessionId 查找：scope 内"最新会话"会在换设备/并发打开时漂移，
+    // 必须在调用方解析出唯一目标后显式传入（P0-1 / P0-2）。
+    if (requestedId === null) {
+      return {
+        ok: false,
+        result: failure('flash/session-required', '烧录必须先解析并显式传入 sessionId，禁止使用默认最新会话'),
+      };
+    }
+    session = service.findSerialSession({ sessionId: requestedId, scope });
+  } catch (error) {
+    return {
+      ok: false,
+      result: failure(error?.code === DEVICE_WAIT_CODES.ambiguous ? DEVICE_WAIT_CODES.ambiguous : 'session/not-found',
+        error instanceof Error ? error.message : String(error)),
+    };
+  }
+  if (session === null || session === undefined) {
+    return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
+  }
+  // 显式 sessionId 与活动会话不一致时拒绝（跨项目/歧义目标）。
+  const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+  if (info?.id !== undefined && info?.id !== requestedId) {
+    return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
+  }
+  const identity = typeof session.getIdentity === 'function'
+    ? session.getIdentity()
+    : { id: info?.id ?? requestedId, path: normalizePortPath(info?.path), stableId: info?.stableId ?? null,
+        generation: typeof session.getGeneration === 'function' ? session.getGeneration() : null,
+        state: typeof session.getState === 'function' ? session.getState() : null };
+  const port = normalizePortPath(identity.path ?? info?.path);
+  if (requestedId !== identity.id) {
+    return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
+  }
+  if (requestedPort !== null && port !== null && requestedPort.toUpperCase() !== port.toUpperCase()) {
+    return {
+      ok: false,
+      result: failure(
+        'flash/port-mismatch',
+        `Requested port ${requestedPort} does not match session ${identity.id} on ${port}`,
+        { sessionId: identity.id, path: port, requestedPort },
+      ),
+    };
+  }
+  return { ok: true, session, identity, port };
 }
 
-function activePortPath(service, scope) {
-  const active = findCallerSession(service, scope);
-  const info = typeof active?.getInfo === 'function' ? active.getInfo() : null;
-  return normalizePortPath(info?.path);
+/** 每次外部调用（esptool / 窗口恢复）前重新校验唯一可信身份与路径。 */
+async function identityStillMatches(session, identity, flash) {
+  const checked = await flash?.identity?.();
+  if (checked === null && typeof flash?.identity === 'function') return false;
+  const current = checked ?? null;
+  const live = typeof session?.getIdentity === 'function' ? session.getIdentity() : null;
+  const same = (candidate) => candidate !== null
+    && candidate.id === identity.id
+    && candidate.path?.toUpperCase() === identity.path?.toUpperCase()
+    && candidate.stableId === identity.stableId
+    && candidate.state !== 'closed'
+    && candidate.state !== 'disconnected'
+    // 挂起窗口自身会让 generation +1（取消在飞恢复任务），窗口内的基准是挂起后代次；
+    // 只要窗口内代次未再变化，仍是同一物理连接。
+    && (typeof flash?.generation === 'number'
+      ? candidate.generation === flash.generation
+      : candidate.generation === identity.generation);
+  if (current !== null) {
+    if (!same(current)) return false;
+    return live === null || same(live);
+  }
+  if (live === null) return true; // 测试替身未提供身份实现，沿用窗口绑定结果
+  return same(live);
 }
 
 function outputTail(value) {
@@ -471,18 +573,32 @@ async function readFirmware(fileSystem, firmwarePath) {
   };
 }
 
-async function buildPlan({ args, fileSystem, service, scope }) {
+/**
+ * 唯一可信端口：始终取自锁定身份（plan/probe/erase/flash 都不接受未核对的端口覆盖）。
+ */
+function lockedPortOf(args, identity, port) {
+  const locked = normalizePortPath(identity?.path ?? port);
+  if (args.portPath !== null && args.portPath !== undefined && locked !== null
+    && args.portPath.toUpperCase() !== locked.toUpperCase()) return null;
+  return locked;
+}
+
+async function buildPlan({ args, fileSystem, service, scope, identity, port }) {
   const firmwarePath = args.firmwarePath;
   const offset = args.offset;
-  const port = args.portPath ?? activePortPath(service, scope);
-  if (firmwarePath === null || offset === null || port === null) {
+  const targetPort = lockedPortOf(args, identity, port);
+  if (firmwarePath === null || offset === null || targetPort === null) {
     return {
       ok: false,
       result: failure(
         'flash/invalid-plan',
-        'plan and flash require firmwarePath, an explicit offset, and a portPath or active session',
+        'plan and flash require firmwarePath, an explicit offset, and an active session with a path',
       ),
     };
+  }
+  if (identity !== undefined && identity !== null && identity.path !== null
+    && targetPort.toUpperCase() !== normalizePortPath(identity.path)?.toUpperCase()) {
+    return { ok: false, result: failure('flash/port-mismatch', `Plan port ${targetPort} does not match session ${identity.id}`) };
   }
 
   const firmware = await readFirmware(fileSystem, firmwarePath);
@@ -497,7 +613,7 @@ async function buildPlan({ args, fileSystem, service, scope }) {
     hash: firmware.value.sha256,
     firmwareSize: firmware.value.size,
     firmwareHash: firmware.value.sha256,
-    port,
+    port: targetPort,
     chip,
     baudRate: args.baudRate,
     offset,
@@ -510,7 +626,7 @@ async function buildPlan({ args, fileSystem, service, scope }) {
         '--chip',
         chip,
         '--port',
-        port,
+        targetPort,
         '--baud',
         String(args.baudRate),
         'write_flash',
@@ -519,7 +635,7 @@ async function buildPlan({ args, fileSystem, service, scope }) {
         firmwarePath,
       ],
     },
-    commandPreview: commandPreview(chip, port, args.baudRate, args.verify, offset, firmwarePath),
+    commandPreview: commandPreview(chip, targetPort, args.baudRate, args.verify, offset, firmwarePath),
   };
 
   return { ok: true, value: plan };
@@ -634,25 +750,37 @@ function workflowEvent(service, text, kind, scope) {
 async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId }) {
   const cancelled = () => typeof cancelRequested === 'function' && cancelRequested() === true;
   if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
-  const active = findCallerSession(service, scope);
-  if (active === null || active === undefined) {
-    return failure('session/not-found', '请先在 Serial Log 面板连接设备');
-  }
+  const target = resolveTarget({ args, service, scope });
+  if (!target.ok) return target.result;
+  let { session, identity, port } = target;
 
-  const online = await ensureDeviceOnline({ session: active, info: null, waitForDeviceMs: args.waitForDeviceMs, signal });
+  const online = await ensureDeviceOnline({
+    session, info: null, identity, waitForDeviceMs: args.waitForDeviceMs, signal, service, scope,
+  });
   if (!online.ok) return online.result;
+  if (online.identity !== undefined) {
+    session = online.session;
+    identity = online.identity;
+    port = online.port;
+  }
   // 等待期间可能已经取消：把设备交还（resume）之前停在安全点，不进入 probe。
   if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
 
-  const info = typeof active.getInfo === 'function' ? active.getInfo() : null;
-  const port = normalizePortPath(info?.path) ?? args.portPath;
-  if (port === null) {
-    return failure('flash/invalid-plan', 'probe requires an active serial session with a path');
+  // 等待后重新解析同一唯一可信身份与代次，绝不带旧端口继续。
+  const live = resolveTarget({ args: { sessionId: identity.id, portPath: port }, service, scope });
+  if (!live.ok) return live.result;
+  if (live.identity.id !== identity.id || live.identity.stableId !== identity.stableId
+    || live.identity.generation !== identity.generation
+    || (port !== null && live.port !== null && live.port.toUpperCase() !== port.toUpperCase())) {
+    return failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止探测');
   }
 
   try {
     return await service.withFlashSuspended('probe', async (flash) => {
       if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
+      if (!await identityStillMatches(session, identity, flash)) {
+        return failure(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止探测');
+      }
       flash.event(`Probe plan ready: ${port}.`, 'plan');
       const result = await runProbe({
         args: { ...args, portPath: port, activePort: port },
@@ -661,6 +789,9 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         signal,
         output: flash.output,
       });
+      if (!await identityStillMatches(session, identity, flash)) {
+        return failure(DEVICE_WAIT_CODES.ambiguous, '探测期间设备身份或端口发生变化，已中止');
+      }
       if (resultIsDeviceLost(result)) {
         flash.markDeviceLost('烧录期间设备离线，等待重新出现');
       }
@@ -669,7 +800,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         result.ok ? 'success' : 'failure',
       );
       return result;
-    }, { scope });
+    }, { scope, sessionId: identity.id, identity });
   } catch (error) {
     const code = error?.code === 'session/not-found' ? 'session/not-found' : 'flash/probe-failed';
     workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
@@ -678,36 +809,49 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
 }
 
 async function runFlashOperation({ action, args, service, processRunner, fileSystem, resolveEsptool, exec, startTime, now, scope }) {
-  const active = findCallerSession(service, scope);
-  if (active === null || active === undefined) {
-    return failure('session/not-found', '请先在 Serial Log 面板连接设备');
-  }
+  const target = resolveTarget({ args, service, scope });
+  if (!target.ok) return target.result;
+  let { session, identity, port } = target;
 
   const online = await ensureDeviceOnline({
-    session: active,
+    session,
     info: null,
+    identity,
     waitForDeviceMs: args.waitForDeviceMs,
     signal: exec?.signal,
+    service,
+    scope,
   });
   if (!online.ok) {
     workflowEvent(service, `${action} blocked: ${online.result.error.message}`, 'failure', scope);
     return online.result;
+  }
+  if (online.identity !== undefined) {
+    session = online.session;
+    identity = online.identity;
+    port = online.port;
   }
   // 等待设备期间可能已经取消：确认端口/建计划之前先停在安全点。
   if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
     return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
   }
 
-  const info = typeof active.getInfo === 'function' ? active.getInfo() : null;
-  const port = normalizePortPath(info?.path) ?? args.portPath;
-  if (port === null) {
+  const live = resolveTarget({ args: { sessionId: identity.id, portPath: port }, service, scope });
+  if (!live.ok) return live.result;
+  if (live.identity.id !== identity.id || live.identity.stableId !== identity.stableId
+    || live.identity.generation !== identity.generation
+    || (port !== null && live.port !== null && live.port.toUpperCase() !== port.toUpperCase())) {
+    return failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止烧录');
+  }
+  const confirmedPort = live.port ?? port;
+  if (confirmedPort === null) {
     return failure('flash/invalid-plan', `${action} requires an active serial session with a path`);
   }
-  const operationArgs = { ...args, portPath: port };
+  const operationArgs = { ...args, portPath: confirmedPort };
 
   let plan = null;
   if (action === 'flash') {
-    const built = await buildPlan({ args: operationArgs, fileSystem, service, scope });
+    const built = await buildPlan({ args: operationArgs, fileSystem, identity, port: confirmedPort });
     if (!built.ok) {
       workflowEvent(service, `Flash plan failed: ${built.result.error.message}`, 'failure', scope);
       return built.result;
@@ -721,13 +865,13 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
     );
   } else {
     plan = {
-      port,
+      port: confirmedPort,
       chip: args.expectedChip ?? 'esp32',
       baudRate: args.baudRate,
       offset: null,
       verify: args.verify,
     };
-    workflowEvent(service, `Erase plan ready: ${port} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope);
+    workflowEvent(service, `Erase plan ready: ${confirmedPort} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope);
   }
 
   const esptool = await resolveEsptoolSafe(resolveEsptool);
@@ -746,6 +890,10 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
         return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
       }
+      // 每次外部调用前重新校验唯一可信身份与路径；换设备/关闭/不确定即中止。
+      if (!await identityStillMatches(session, identity, flash)) {
+        return failure(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止');
+      }
 
       if (args.expectedChip !== null) {
         // The probe runs inside the same suspended window as the write so esptool
@@ -754,7 +902,13 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       }
 
       let canWrite = true;
-      if (args.expectedChip !== null) {
+      if (!await identityStillMatches(session, identity, flash)) {
+        operationResult = failure(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止');
+        flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+        canWrite = false;
+      }
+
+      if (canWrite && args.expectedChip !== null) {
         const probe = await runProbe({
           args: { ...operationArgs, activePort: port },
           processRunner,
@@ -781,6 +935,12 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
         } else {
           flash.event(`Chip probe matched ${probe.chip}.`, 'probe');
         }
+      }
+
+      if (canWrite && !await identityStillMatches(session, identity, flash)) {
+        operationResult = failure(DEVICE_WAIT_CODES.ambiguous, '芯片探测后设备身份或端口发生变化，已中止写入');
+        flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+        canWrite = false;
       }
 
       // F2：写闪存之前的最后一个安全点。取消到了这里就停——一次都没有真正写；
@@ -817,6 +977,10 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
         }
 
         if (result !== undefined) {
+          if (!await identityStillMatches(session, identity, flash)) {
+            operationResult = failure(DEVICE_WAIT_CODES.ambiguous, 'esptool 执行期间设备身份或端口发生变化，已中止');
+            flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+          } else {
           if (result.stdoutStreamed === false && result.stdout !== '') flash.output(result.stdout);
           if (result.stderrStreamed === false && result.stderr !== '') flash.output(result.stderr);
 
@@ -832,6 +996,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
             operationResult = {
               ok: true,
               action,
+              sessionId: identity.id,
               plan,
               port: plan.port,
               exitCode: result.exitCode,
@@ -859,11 +1024,12 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
               : `${action} failed: ${operationResult.error.code}.`,
             operationResult.ok ? 'success' : 'failure',
           );
+          }
         }
       }
 
       return operationResult ?? failure('flash/write-failed', 'Flash operation did not complete');
-    }, { scope });
+    }, { scope, sessionId: identity.id, identity });
   } catch (error) {
     const code = error?.code === 'ENOENT'
       ? 'flash/esptool-missing'
@@ -921,21 +1087,42 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     if (typeof exec?.cancelRequested === 'function' && exec.cancelRequested() === true) {
       return cancelledResult({ operationId: exec?.operationId, reason: 'caller' });
     }
-    // The caller's project, resolved once; flashing never borrows another
-    // project's session — go to that project's window instead.
-    const scope = executionScope(exec, resolveCallerScope);
+    // 唯一可信作用域：exec.scope 由动作面从验证后的令牌填入；绝不从 exec 的其它
+    // 项目提示回退，否则默认桶会借执行上下文跨项目接管会话（P0-1）。
+    const scope = trustedExecutionScope(exec);
+    if (scope.level !== 'project') {
+      return failure('session/scope-required', '烧录需要项目级可信作用域，禁止 global/session 作用域直接烧录');
+    }
     const startTime = now();
 
+    // 所有动作先按显式 sessionId 解析同一唯一可信目标；任何跨项目/歧义/端口冲突
+    // 都在启动进程前拒绝（不自动挑"最新会话"）。
+    const target = resolveTarget({ args: values, service, scope });
+    if (!target.ok) return target.result;
+    let { session, identity, port } = target;
+
     if (values.action === 'plan') {
-      const active = findCallerSession(service, scope);
-      if (active !== null && active !== undefined) {
-        const online = await ensureDeviceOnline({
-          session: active,
-          info: null,
-          waitForDeviceMs: values.waitForDeviceMs,
-          signal: exec?.signal,
-        });
-        if (!online.ok) return online.result;
+      const online = await ensureDeviceOnline({
+        session,
+        info: null,
+        identity,
+        waitForDeviceMs: values.waitForDeviceMs,
+        signal: exec?.signal,
+        service,
+        scope,
+      });
+      if (!online.ok) return online.result;
+      if (online.identity !== undefined) {
+        session = online.session;
+        identity = online.identity;
+        port = online.port;
+      }
+      const live = resolveTarget({ args: { sessionId: identity.id, portPath: port }, service, scope });
+      if (!live.ok) return live.result;
+      if (live.identity.id !== identity.id || live.identity.stableId !== identity.stableId
+        || live.identity.generation !== identity.generation
+        || (port !== null && live.port.toUpperCase() !== port.toUpperCase())) {
+        return failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止计划');
       }
       if (values.verify === false) {
         const esptool = await resolveEsptoolSafe(resolveEsptool);
@@ -943,9 +1130,11 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
           return failure('flash/invalid-plan', 'esptool does not support --no-verify; verify:false cannot be honored');
         }
       }
-      const built = await buildPlan({ args: values, fileSystem, service, scope });
+      const built = await buildPlan({
+        args: { ...values, portPath: port }, fileSystem, identity, port,
+      });
       if (!built.ok) return built.result;
-      return { ok: true, action: 'plan', ...built.value };
+      return { ok: true, action: 'plan', sessionId: identity.id, ...built.value };
     }
 
     if (values.action === 'probe') {

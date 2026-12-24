@@ -87,7 +87,7 @@ function flashTool({ state = 'connected', waitOnline = null } = {}) {
 
 test('serial_flash: waitForDeviceMs=0 对离线设备立即报 device/offline，不碰串口', async () => {
   const tool = flashTool({ state: 'waiting-device' });
-  const result = await tool.execute({ action: 'probe' }, {});
+  const result = await tool.execute({ action: 'probe', sessionId: 'flash-session' }, {});
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, DEVICE_WAIT_CODES.offline);
@@ -96,7 +96,7 @@ test('serial_flash: waitForDeviceMs=0 对离线设备立即报 device/offline，
 
 test('serial_flash: 等不到设备报 device/timeout，文案带等了多少毫秒', async () => {
   const tool = flashTool({ state: 'reconnecting' });
-  const result = await tool.execute({ action: 'probe', waitForDeviceMs: 50 }, {});
+  const result = await tool.execute({ action: 'probe', sessionId: 'flash-session', waitForDeviceMs: 50 }, {});
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, DEVICE_WAIT_CODES.timeout);
@@ -106,7 +106,7 @@ test('serial_flash: 等不到设备报 device/timeout，文案带等了多少毫
 test('serial_flash: 多设备歧义报 device/ambiguous，等下去也一样', async () => {
   for (const waitForDeviceMs of [undefined, 5000]) {
     const tool = flashTool({ state: 'ambiguous' });
-    const result = await tool.execute({ action: 'probe', waitForDeviceMs }, {});
+    const result = await tool.execute({ action: 'probe', sessionId: 'flash-session', waitForDeviceMs }, {});
     assert.equal(result.ok, false, String(waitForDeviceMs));
     assert.equal(result.error.code, DEVICE_WAIT_CODES.ambiguous);
     assert.equal(result.state, 'ambiguous');

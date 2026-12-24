@@ -1396,7 +1396,6 @@ mod tests {
             parity: "none".to_string(),
             stop_bits: 1,
             flow: "none".to_string(),
-            presence_policy: "strict".to_string(),
             port: 0,
             external: false,
             error_code: String::new(),

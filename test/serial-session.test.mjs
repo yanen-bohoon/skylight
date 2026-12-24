@@ -84,7 +84,7 @@ test('SerialSession: suspendForFlash keeps the session and subscribers while rel
   assert.equal(session.getState(), 'flashing');
   assert.equal(transport.closed, true);
   const info = session.getInfo();
-  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, state: _state, ...infoCore } = info;
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
   assert.equal(Number.isFinite(_lastSeen), true);
   assert.deepEqual(infoCore, {
     id: 'flash-session',
@@ -140,7 +140,9 @@ test('SerialSession: open publishes connecting then connected and disables DTR/R
 
   assert.equal(session.getState(), 'connected');
   assert.deepEqual(transport.signals, [{ dtr: false, rts: false }]);
-  assert.deepEqual(frames.map((frame) => frame.type === 'state' ? { type: frame.type, state: frame.state } : frame), [
+  const stateFrames = frames.filter((frame) => frame.type === 'state')
+    .map((frame) => ({ type: frame.type, state: frame.state }));
+  assert.deepEqual(frames.map((frame) => frame.type === 'state' ? { type: 'state', state: frame.state } : frame), [
     {
       type: 'snapshot',
       session: { id: 's1', path: 'COM3', baudRate: 115200 },
@@ -152,7 +154,7 @@ test('SerialSession: open publishes connecting then connected and disables DTR/R
     { type: 'state', state: 'connected' },
   ]);
   const info = session.getInfo();
-  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, state: _state, ...infoCore } = info;
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
   assert.equal(Number.isFinite(_lastSeen), true);
   assert.deepEqual(infoCore, {
     id: 's1',
@@ -188,7 +190,7 @@ test('SerialSession: data frames carry assembled lines and subscriber snapshots 
   session.flushPendingData();
   unsubscribe();
 
-  assert.deepEqual(frames.map((frame) => frame.type === 'state' ? { type: frame.type, state: frame.state } : frame), [
+  assert.deepEqual(frames.map((frame) => frame.type === 'state' ? { type: 'state', state: frame.state } : frame), [
     {
       type: 'snapshot',
       session: { id: 's2', path: 'COM4', baudRate: 9600 },
@@ -570,8 +572,10 @@ test('SerialSession: transport errors surface as an error state frame', async ()
   transport.emitError(new Error('read failed'));
 
   assert.equal(session.getState(), 'waiting-device');
+  assert.equal(frames.at(-1).type, 'state');
   assert.equal(frames.at(-1).state, 'waiting-device');
   assert.equal(frames.at(-1).message, 'read failed');
+  assert.equal(frames.at(-1).code, 'device/offline');
 });
 
 test('SerialSession: a write-callback failure does not look like a lost device', async () => {
@@ -607,6 +611,7 @@ test('SerialSession: close flushes a final partial line, disposes the transport,
   assert.equal(transport.closed, true);
   assert.equal(session.getState(), 'disconnected');
   assert.ok(frames.some((frame) => frame.type === 'data' && frame.lines.some((line) => line.text === 'unterminated')));
+  assert.equal(frames.at(-1).type, 'state');
   assert.equal(frames.at(-1).state, 'disconnected');
 });
 
@@ -724,7 +729,7 @@ test('SerialSession: framing options are stored, exposed, and applied to transpo
     dtr: true,
   });
   const info = session.getInfo();
-  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, state: _state, ...infoCore } = info;
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
   assert.equal(Number.isFinite(_lastSeen), true);
   assert.deepEqual(infoCore, {
     id: 'framing-1',
@@ -751,7 +756,7 @@ test('SerialSession: framing options fall back to serialport-safe defaults', asy
   await session.open();
 
   const info = session.getInfo();
-  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, state: _state, ...infoCore } = info;
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
   assert.equal(Number.isFinite(_lastSeen), true);
   assert.deepEqual(infoCore, {
     id: 'framing-2',
@@ -1161,7 +1166,9 @@ test('SerialSession: autoReconnect follows resolvePort to a new COM path and rec
   assert.equal(transports[1].opened, false, 'the reconnect transport is opened by discovery, not factory index 1');
   assert.equal(session.getInfo().path, 'COM9');
   assert.equal(session.getInfo().baudRate, 921600);
+  assert.equal(frames.at(-1).type, 'state');
   assert.equal(frames.at(-1).state, 'connected');
+  assert.equal(session.getInfo().path, 'COM9');
 
   await session.close();
 });
@@ -1264,7 +1271,7 @@ test('SerialSession: transport errors enter reconnecting when autoReconnect is e
     stableId: 'usb-stable-4',
     transport,
     reconnectDelaysMs: [50],
-    resolvePort: async () => null,
+    resolvePort: async () => ({ path: 'COM6' }),
   });
 
   await session.open();
@@ -1273,9 +1280,11 @@ test('SerialSession: transport errors enter reconnecting when autoReconnect is e
   transport.emitError(new Error('read failed'));
 
   assert.equal(session.getState(), 'waiting-device');
-  const stateFrames = frames.filter((frame) => frame.type === 'state');
-  assert.equal(stateFrames.length, 0);
-  assert.equal(session.getState(), 'waiting-device');
+  const stateFrame = frames.findLast((frame) => frame.type === 'state');
+  assert.equal(stateFrame.state, 'waiting-device');
+  assert.equal(stateFrame.message, 'read failed');
+  assert.equal(stateFrame.code, 'device/offline');
+  assert.equal(transport.closed, true);
   await session.close();
 });
 

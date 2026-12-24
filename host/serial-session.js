@@ -215,7 +215,7 @@ function tailLinesByBudget(lines, maxLines, maxBytes) {
  * One active serial session. The session owns the line assembler, the
  * transport lifecycle, and the frame stream consumed by subscribers.
  *
- * When `autoReconnect` is enabled, a transport close or error starts a
+ * Recovery is always enabled: a transport close or error starts a bounded
  * reconnect loop. Every attempt resolves the stable port identity again, so a
  * native USB device that returns under a different COM port can be reopened.
  */
@@ -252,6 +252,11 @@ export class SerialSession {
   #statsLastBytes = 0;
   #statsLastLines = 0;
   #stableId = null;
+  // 单调递增的会话代次：每次释放/重连/挂起/关闭都 +1，供异步恢复步骤与
+  // 外部调用校验「还是不是同一个物理连接」。
+  #generation = 0;
+  // 当前传输实际绑定的设备身份快照，等待/重连/恢复之后都按它重新核对。
+  #attachedIdentity = null;
   #resolvePort = null;
   #reconnectDelaysMs = [...DEFAULT_RECONNECT_DELAYS_MS];
   #writeTimeoutMs = 5000;
@@ -302,7 +307,6 @@ export class SerialSession {
     dtr = false,
     transport,
     transportFactory,
-    autoReconnect = false,
     stableId,
     resolvePort,
     reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
@@ -374,6 +378,7 @@ export class SerialSession {
     if (this.vendorId !== null) info.vendorId = this.vendorId;
     if (this.productId !== null) info.productId = this.productId;
     info.state = this.#state;
+    info.generation = this.#generation;
     info.lastSeen = this.#lastSeen;
     info.offlineSince = this.#offlineSince;
     info.reconnectAttempt = this.#reconnectAttempt;
@@ -383,6 +388,25 @@ export class SerialSession {
 
   getState() {
     return this.#state;
+  }
+
+  /** 当前会话代次；每次传输断开/挂起/恢复/关闭都会递增。 */
+  getGeneration() {
+    return this.#generation;
+  }
+
+  /**
+   * 唯一可信身份快照：会话持有的稳定身份与实际打开的端口路径成对绑定。
+   * 外部动作（probe/erase/flash）每次调用前都用它核对目标，防止「探测后换设备」。
+   */
+  getIdentity() {
+    return {
+      id: this.id,
+      path: this.path.length > 0 ? this.path : null,
+      stableId: this.#stableId,
+      generation: this.#generation,
+      state: this.#state,
+    };
   }
 
   getSnapshot() {
@@ -563,6 +587,9 @@ export class SerialSession {
    * WebSocket. The session id and subscriber set stay intact.
    */
   async suspendForFlash() {
+    if (this.#manualClose || this.#closing) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while suspending`);
+    }
     if (this.#state === 'waiting-device') {
       throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} is waiting for the device; flashing is unavailable`);
     }
@@ -572,6 +599,8 @@ export class SerialSession {
     if (this.#suspendedForFlash) return this;
 
     this.#suspendedForFlash = true;
+    this.#generation += 1;
+    const generation = this.#generation;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
     this.#flush();
@@ -579,10 +608,17 @@ export class SerialSession {
     try {
       await this.#releaseTransport();
     } catch (error) {
+      if (generation !== this.#generation || this.#manualClose || this.#closing) {
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while suspending`);
+      }
       this.#suspendedForFlash = false;
       const normalized = normalizeError(error, CLOSE_FAILED);
       this.#setState('error', normalized.message);
       throw normalized;
+    }
+    // 关掉传输期间设备可能被拔掉或换掉；恢复时按 session+generation 重新核对。
+    if (generation !== this.#generation || this.#manualClose || this.#closing) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while suspending`);
     }
 
     this.#setState('flashing');
@@ -628,15 +664,24 @@ export class SerialSession {
    */
   async resumeAfterFlash() {
     this.#flushFlashOutput();
-    this.#suspendedForFlash = false;
+    const generation = ++this.#generation;
+    const closeGuard = () => this.#manualClose || this.#closing || generation !== this.#generation;
+    if (closeGuard()) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while flashing`);
+    }
     this.#setState('resuming');
 
-    const resolved = await this.#resolveTarget();
+    const resolved = await this.#resolveTarget(generation);
+    if (closeGuard()) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while flashing`);
+    }
     if (resolved?.ambiguous === true) {
+      this.#suspendedForFlash = false;
       this.#enterAmbiguous(resolved);
       throw new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(resolved));
     }
     if (resolved === null) {
+      this.#suspendedForFlash = false;
       const error = new SerialSessionError(DEVICE_OFFLINE, '设备离线，等待重新出现');
       this.#enterWaitingDevice(error.message);
       throw error;
@@ -646,6 +691,7 @@ export class SerialSession {
 
     const transport = this.#createTransport();
     if (transport === null || typeof transport.open !== 'function') {
+      this.#suspendedForFlash = false;
       const error = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
       this.#enterWaitingDevice(error.message);
       throw new SerialSessionError(DEVICE_OFFLINE, error.message);
@@ -656,8 +702,20 @@ export class SerialSession {
 
     try {
       await transport.open();
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
+      }
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
+      }
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
+      }
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
       this.#markSeen();
       this.#reconnectAttempt = 0;
@@ -665,10 +723,16 @@ export class SerialSession {
       this.#lossAnnounced = false;
       this.#lastErrorCode = null;
       this.#cancelAbsenceTimer();
+      this.#suspendedForFlash = false;
       this.#setState('connected');
       this.#startStats();
       return this;
     } catch (error) {
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
+      }
+      this.#suspendedForFlash = false;
       await this.#discardTransport(transport);
       const normalized = normalizeOpenError(error);
       if (TRANSIENT_OPEN_CODES.includes(normalized.code)) {
@@ -716,7 +780,10 @@ export class SerialSession {
    * @param {{source?: string}} [options]
    * @returns {Promise<{bytesWritten: number}>}
    */
-  async write(data, { source = 'human' } = {}) {
+  async write(data, { source = 'human', generation } = {}) {
+    if (typeof generation === 'number' && generation !== this.#generation) {
+      throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
+    }
     if (this.#state === 'waiting-device') {
       throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} is waiting for the device to come back`);
     }
@@ -727,6 +794,7 @@ export class SerialSession {
       throw new SerialSessionError('session/not-connected', `Session ${this.id} is not connected`);
     }
     const transport = this.#transport;
+    const writeGeneration = this.#generation;
     if (transport === null || typeof transport.write !== 'function') {
       throw new SerialSessionError('session/write-unavailable', `Session ${this.id} has no writable transport`);
     }
@@ -742,6 +810,9 @@ export class SerialSession {
       });
       await Promise.race([transport.write(buffer), timeout]);
     } catch (error) {
+      if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
+        throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
+      }
       const message = errorMessage(error);
       const code = error !== null && typeof error === 'object'
         && typeof error.code === 'string'
@@ -765,6 +836,9 @@ export class SerialSession {
       if (writeTimer !== null) clearTimeout(writeTimer);
     }
 
+    if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
+      throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
+    }
     const sourceName = typeof source === 'string' && source.length > 0 ? source : 'human';
     this.#appendWriteLines(buffer, sourceName);
     return { bytesWritten: buffer.length };
@@ -788,6 +862,8 @@ export class SerialSession {
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#reconnectGeneration += 1;
+    this.#generation += 1;
+    const openingGeneration = this.#generation;
     this.#reconnectAttempt = 0;
     this.#lossAnnounced = false;
     this.#onlineAnnounced = false;
@@ -800,12 +876,12 @@ export class SerialSession {
     let lastError = null;
 
     for (;;) {
-      if (this.#manualClose || this.#closing) {
+      if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
       }
 
-      const resolved = await this.#resolveTarget();
-      if (this.#manualClose || this.#closing) {
+      const resolved = await this.#resolveTarget(openingGeneration);
+      if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
       }
       if (resolved?.ambiguous === true) {
@@ -826,12 +902,16 @@ export class SerialSession {
           this.#attachTransport(transport);
           try {
             await transport.open();
-            if (this.#manualClose || this.#closing) {
+            if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
               await this.#discardTransport(transport);
               throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
             }
             if (typeof transport.setSignals === 'function') {
               await transport.setSignals({ dtr: this.dtr, rts: this.rts });
+            }
+            if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+              await this.#discardTransport(transport);
+              throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
             }
             this.#markSeen();
             this.#reconnectAttempt = 0;
@@ -845,12 +925,18 @@ export class SerialSession {
           } catch (error) {
             if (error?.code === 'session/closed') throw error;
             await this.#discardTransport(transport);
+            if (openingGeneration !== this.#generation) {
+              throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+            }
             lastError = normalizeOpenError(error);
           }
         }
       }
 
       if (waitMs === 0) {
+        if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+          throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+        }
         if (lastError !== null && !TRANSIENT_OPEN_CODES.includes(lastError.code)) {
           this.#lastErrorCode = lastError.code;
           this.#setState('error', lastError.message);
@@ -861,6 +947,9 @@ export class SerialSession {
       }
 
       if (Date.now() >= deadline) break;
+      if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+      }
       const delay = this.#reconnectDelaysMs[Math.min(attempt, this.#reconnectDelaysMs.length - 1)];
       attempt += 1;
       await delayOf(delay);
@@ -881,13 +970,18 @@ export class SerialSession {
    * the device is absent. A path-only session (no stableId, no resolvePort)
    * always targets its fixed path.
    */
-  async #resolveTarget() {
+  async #resolveTarget(generation = null) {
+    const isCurrent = () => generation === null
+      || (generation === this.#generation && !this.#manualClose && !this.#closing);
     if (this.#resolvePort !== null) {
+      let resolved;
       try {
-        return await this.#resolvePort();
+        resolved = await this.#resolvePort();
       } catch {
         return null;
       }
+      if (!isCurrent()) return null;
+      return resolved;
     }
     return this.path.length > 0 ? { path: this.path } : null;
   }
@@ -919,8 +1013,8 @@ export class SerialSession {
    *   and reopen the same session with the new parameters. The session id,
    *   ring buffer and listeners stay intact; state goes
    *   `reconnecting → connected`. A reopen failure follows the existing
-   *   reconnect/error path (strict autoReconnect keeps retrying; otherwise
-   *   `error`; intermittent enters `waiting-device`) and is thrown to the
+   *   reconnect/error path (transient opens keep retrying; other errors
+   *   enter `error`) and is thrown to the
    *   caller instead of being reported as success.
    * - Offline states (`waiting-device`, `reconnecting`, `ambiguous`, `error`,
    *   `disconnected`, `flashing`): store the new values; the next transport
@@ -1049,6 +1143,7 @@ export class SerialSession {
     this.#manualClose = true;
     this.#closing = true;
     this.#suspendedForFlash = false;
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
@@ -1060,18 +1155,21 @@ export class SerialSession {
     }
 
     this.#flush();
+    const closingGeneration = this.#generation;
     try {
       await this.#releaseTransport();
     } catch (error) {
       const normalized = normalizeError(error, CLOSE_FAILED);
       this.#closing = false;
-      // 帧里必须带 code：同一条「断开失败」，驱动握句柄和读端进程没退出，处置不是一回事。
-      this.#setState('error', normalized.message, normalized.code);
+      if (closingGeneration === this.#generation) {
+        // 帧里必须带 code：同一条「断开失败」，驱动握句柄和读端进程没退出，处置不是一回事。
+        this.#setState('error', normalized.message, normalized.code);
+      }
       throw normalized;
     }
 
     this.#closing = false;
-    this.#setState('disconnected');
+    if (closingGeneration === this.#generation) this.#setState('disconnected');
   }
 
   /**
@@ -1508,6 +1606,7 @@ export class SerialSession {
   #handleTransportLoss(message, releaseTransport = false) {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
 
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
@@ -1538,8 +1637,10 @@ export class SerialSession {
   }
 
   #enterWaitingDevice(message, { generation = null, announceLoss = true } = {}) {
+    if (this.#manualClose || this.#closing) return;
     let current = generation;
     if (current === null) {
+      this.#generation += 1;
       this.#reconnectGeneration += 1;
       this.#cancelReconnect();
       this.#cancelAbsenceTimer();
@@ -1611,7 +1712,7 @@ export class SerialSession {
     let resolved = null;
     try {
       resolved = this.#resolvePort !== null
-        ? await this.#resolvePort()
+        ? await this.#resolvePort(generation)
         : (this.path.length > 0 ? { path: this.path } : null);
     } catch {
       resolved = null;
@@ -1627,7 +1728,9 @@ export class SerialSession {
       return;
     }
 
-    // Count only real connection attempts, not the 250ms discovery scans.
+    // Count only real connection attempts, not the discovery scans.
+    // A new generation starts on every successful transport open.
+    this.#generation += 1;
     this.#reconnectAttempt += 1;
     const previousPath = this.path;
     this.path = resolved.path;
@@ -1694,6 +1797,7 @@ export class SerialSession {
 
   #enterAmbiguous(resolved, generation = null) {
     if (generation !== null && !this.#isPresenceCurrent(generation)) return;
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
@@ -1766,6 +1870,7 @@ export class SerialSession {
       return null;
     }
 
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
@@ -1811,7 +1916,7 @@ export class SerialSession {
 
     let resolved = null;
     try {
-      if (this.#resolvePort !== null) resolved = await this.#resolvePort();
+      if (this.#resolvePort !== null) resolved = await this.#resolvePort(generation);
       else if (typeof this.path === 'string' && this.path.length > 0) resolved = { path: this.path };
     } catch {
       resolved = null;
@@ -1831,6 +1936,7 @@ export class SerialSession {
       return { ok: false, unresolved: true };
     }
 
+    this.#generation += 1;
     this.path = resolved.path;
     if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
       this.baudRate = resolved.baudRate;
@@ -2064,6 +2170,12 @@ export class SerialSession {
 
   #setState(state, message, code) {
     if (this.#state === state && message === undefined) {
+      this.#settlePresenceWaiters();
+      return;
+    }
+    // 显式关闭过程中的状态由 close() 自己收尾：异步恢复路径不许把已注销会话
+    // 改回 connected 或补发迟到的状态帧（P1-2）。
+    if (this.#closing) {
       this.#settlePresenceWaiters();
       return;
     }

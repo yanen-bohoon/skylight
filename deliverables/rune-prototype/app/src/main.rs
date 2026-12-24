@@ -88,15 +88,6 @@ impl SessionError {
         }
     }
 
-    /// 旧 `device/stable-id-required`（i18n errorStableIdTitle / errorStableIdBody）。
-    pub(crate) fn stable_id() -> Self {
-        Self {
-            title: "间歇设备缺少稳定 ID".into(),
-            body: "间歇设备必须绑定稳定的设备标识；请选择带序列号或 PnP ID 的端口。".into(),
-            code: "device/stable-id-required · intermittent presence requires a stableId".into(),
-        }
-    }
-
     /// 本地校验/Host 错误：标题「连接错误」，正文是具体原因（没有错误码时不画 code 行）。
     pub(crate) fn message(message: &str) -> Self {
         Self {
@@ -116,11 +107,9 @@ pub(crate) enum DropdownId {
     HistoryViewerSource,
     NewSessionProject,
     NewSessionPort,
-    NewSessionPresence,
     NewSessionBaud,
     NewSessionModalProject,
     NewSessionModalPort,
-    NewSessionModalPresence,
     NewSessionModalBaud,
     NewSessionDataBits,
     NewSessionParity,
@@ -129,7 +118,6 @@ pub(crate) enum DropdownId {
     NewSessionModalAuthMode,
     NewSessionModalProfile,
     NewSessionModalBranch,
-    NewSessionAbsence,
     SshProject,
     SshAuthMode,
     SshProfile,
@@ -339,7 +327,7 @@ struct State {
     tree_search_open: bool,
     tree_search: TextEdit,
     /// R1（item 12-16）：侧栏内联新建会话草稿 / 480px 新建模态。
-    /// R5 §4：项目/端口/在线策略/波特率都是旧版 select（下拉弹层），项目留空 = 不分组（默认）。
+    /// R5 §4：项目/端口/稳定 ID/波特率都是旧版 select（下拉弹层），项目留空 = 不分组（默认）。
     new_session_stage: u8,
     new_session_project: String,
     new_session_name: TextEdit,
@@ -349,8 +337,6 @@ struct State {
     new_session_port_kind: String,
     new_session_stable: TextEdit,
     new_session_baud: u32,
-    new_session_presence: u8,
-    new_session_auto_reconnect: bool,
     new_session_host: TextEdit,
     new_session_user: TextEdit,
     new_session_ssh_port: TextEdit,
@@ -362,7 +348,6 @@ struct State {
     new_session_parity: u8,
     new_session_stop_bits: u8,
     new_session_flow: u8,
-    new_session_absence: u32,
     new_session_rts: bool,
     new_session_dtr: bool,
     new_session_advanced: bool,
@@ -946,8 +931,6 @@ impl Default for State {
             new_session_port_kind: "unknown".into(),
             new_session_stable: TextEdit::new(""),
             new_session_baud: 115200,
-            new_session_presence: 0,
-            new_session_auto_reconnect: false,
             new_session_host: TextEdit::new(""),
             new_session_user: TextEdit::new(""),
             new_session_ssh_port: TextEdit::new("22"),
@@ -959,7 +942,6 @@ impl Default for State {
             new_session_parity: 0,
             new_session_stop_bits: 1,
             new_session_flow: 0,
-            new_session_absence: 0,
             new_session_rts: false,
             new_session_dtr: false,
             new_session_advanced: false,
@@ -1174,7 +1156,6 @@ fn r1_scene_session(
         parity: "none".to_string(),
         stop_bits: 1,
         flow: "none".to_string(),
-        presence_policy: "strict".to_string(),
         port: 0,
         external: false,
         error_code: String::new(),
@@ -2955,7 +2936,6 @@ mod tests {
             parity: "none".to_string(),
             stop_bits: 1,
             flow: "none".to_string(),
-            presence_policy: "strict".to_string(),
             port: 0,
             external: false,
             error_code: String::new(),

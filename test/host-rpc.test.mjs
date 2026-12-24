@@ -114,7 +114,7 @@ test('serial.open validates its payload and returns the opened session', async (
   });
 });
 
-test('serial.open forwards stableId and autoReconnect and keeps the stable id in session info', async () => {
+test('serial.open forwards stableId and keeps the stable id in session info', async () => {
   let openedOptions;
   const { call } = actionHarness({
     services: {
@@ -142,7 +142,6 @@ test('serial.open forwards stableId and autoReconnect and keeps the stable id in
     baudRate: 115200,
     kind: 'native',
     stableId: 'usb-stable-1',
-    autoReconnect: true,
   });
 
   assert.deepEqual(openedOptions, {
@@ -150,7 +149,6 @@ test('serial.open forwards stableId and autoReconnect and keeps the stable id in
     baudRate: 115200,
     kind: 'native',
     stableId: 'usb-stable-1',
-    autoReconnect: true,
     channel: 'panel',
     scope: { level: 'global' },
   });

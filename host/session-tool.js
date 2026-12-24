@@ -56,10 +56,6 @@ const PARAMETERS = {
       type: 'string',
       description: 'Stable port identity (PnP id or serial number) used for reuse and reconnect across COM renumbering.',
     },
-    autoReconnect: {
-      type: 'boolean',
-      description: 'Automatic recovery is always enabled; explicit close stops reconnect.',
-    },
     absenceTimeoutMs: {
       type: 'integer',
       minimum: 0,
@@ -160,7 +156,6 @@ function parseArgs(args = {}) {
     baudRate: args.baudRate,
     kind: args.kind,
     stableId: args.stableId,
-    autoReconnect: args.autoReconnect,
     absenceTimeoutMs: args.absenceTimeoutMs,
     waitForDeviceMs: args.waitForDeviceMs,
     reconnectDelaysMs: args.reconnectDelaysMs,
