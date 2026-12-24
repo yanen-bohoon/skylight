@@ -321,48 +321,68 @@ async function emitBootAndWait(stack, projectKey = PROJECT, deviceId = 'A', text
   }, 3000, 'boot event');
 }
 
-test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次唤醒 → wakeups:4、cycles.complete:3、逐条可回溯行/字节证据', async (t) => {
+test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证据唤醒 → wakeups:4、cycles.complete:3、逐条可回溯行/字节证据', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 's3-01-'));
   const clock = { value: 1_800_000_000_000 };
   const stack = await createStack(t, { dir, initialPorts: [pnp('A', 'COM7')], clock });
   await cleanupDir(t, dir);
   const { id, session } = await stack.openSession({ portPath: 'COM7', stableId: 'A' });
 
-  const firstBoot = await emitBootAndWait(stack, PROJECT, 'A');
-  assert.equal(firstBoot.kind, 'boot');
-  assert.equal(firstBoot.validity, 'observed');
-  clock.value += 3000;
-  let lastSeq = firstBoot.seq;
+  const SLEEP_ENTER = 'I (2900) deep_sleep: Entering deep sleep for 300 seconds\r\n';
+  const WAKE_BANNER = 'ESP-ROM:esp32s3-20210327\r\nrst:0x5 (DEEPSLEEP_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)\r\n';
 
-  for (let wake = 2; wake <= 4; wake += 1) {
+  // 首次连接只作为观测起点（无设备侧深睡/唤醒日志，不计 wakeups；本段也没有观测到启动日志，
+  // 因此周期 1 为 boot-log-missing 不完整段，这正是 complete 需要完整启动日志证据的含义）。
+  const initial = await stack.report(PROJECT, { stableId: 'A' });
+  assert.equal(initial.cycles.wakeups, 0, '首次连接无设备侧证据不得计 wakeups');
+  assert.equal(initial.cycles.complete, 0);
+  let lastSeq = -1;
+
+  // 4 次真实深睡→唤醒：每次都有设备侧进入深睡日志 + 物理离线 + 300s + DEEPSLEEP_RESET 启动证据。
+  for (let wake = 1; wake <= 4; wake += 1) {
     const current = stack.latestTransport();
     assert.ok(current !== null);
+    current.emitData(SLEEP_ENTER);
+    const sleepEvent = await waitUntil(async () => {
+      const events = await stack.timelineEvents('A');
+      return events.find((event) => event.kind === 'sleep-enter' && event.seq > lastSeq) ?? null;
+    }, 3000, `sleep-enter ${wake}`);
+    assert.equal(sleepEvent.validity, 'observed');
+    lastSeq = sleepEvent.seq;
+    clock.value += 3000; // 3s 在线窗口
+
     current.emitClose();
     await waitUntil(() => session.getState() === 'waiting-device', 3000, 'waiting-device after power loss');
     const offline = await waitUntil(async () => {
       const events = await stack.timelineEvents('A');
       return events.find((event) => event.kind === 'offline' && event.seq > lastSeq) ?? null;
     }, 3000, 'offline event');
+    assert.equal(offline.details?.physicalSleep, true, '观测到设备侧进入深睡日志的离线才标 physicalSleep:true');
     lastSeq = offline.seq;
 
     stack.catalog.ports = [];
     clock.value += 300_000; // 模拟 300s 深睡：虚拟时钟直接推进，不等待真实时间。
     stack.catalog.ports = [pnp('A', 'COM7')];
     await waitUntil(() => session.getState() === 'connected', 5000, `wake ${wake} connected`);
-    const boot = await emitBootAndWait(stack, PROJECT, 'A', `I (${wake * 10}) boot: RX ready\r\n`, lastSeq);
-    assert.equal(boot.kind, 'boot');
-    lastSeq = boot.seq;
+    stack.latestTransport().emitData(`${WAKE_BANNER}I (${wake * 10}) boot: RX ready\r\n`);
+    const wakeBoot = await waitUntil(async () => {
+      const events = await stack.timelineEvents('A');
+      return events.find((event) => event.kind === 'wake-boot' && event.seq > lastSeq) ?? null;
+    }, 3000, `wake-boot ${wake}`);
+    assert.equal(wakeBoot.validity, 'observed');
+    lastSeq = wakeBoot.seq;
     clock.value += 3000; // 3s 在线窗口
   }
 
-  // 第四次在线保持打开（不离线）：4 次唤醒中 3 次完整周期（online+boot+offline），第 4 次未闭合。
+  // 4 次唤醒计 4 次；周期 2/3/4 具备完整启动日志并闭合（3 个完整周期）；周期 1 缺启动日志不完整，
+  // 第 5 段（第 4 次唤醒后）保持在线未闭合。
   const report = await stack.report(PROJECT, { stableId: 'A' });
   assert.equal(report.device.deviceId, 'A');
   assert.equal(report.cycles.wakeups, 4);
   assert.equal(report.cycles.complete, 3);
   assert.equal(report.cycles.gaps, 0);
-  assert.equal(report.cycles.incomplete, 1);
-  assert.equal(report.cycles.items.length, 4);
+  assert.equal(report.cycles.incomplete, 2);
+  assert.equal(report.cycles.items.length, 5);
 
   const events = report.events;
   const bootEvents = events.filter((event) => event.kind === 'boot');
@@ -375,18 +395,56 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次唤醒 → wak
     assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true, 'boot 行游标可回溯');
     assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true, 'boot 字节偏移可回溯');
   }
+  const sleepEvents = events.filter((event) => event.kind === 'sleep-enter');
+  assert.equal(sleepEvents.length, 4);
+  for (const sleep of sleepEvents) {
+    assert.equal(sleep.validity, 'observed');
+    assert.equal(sleep.evidenceRefs.length >= 1, true);
+    const ref = sleep.evidenceRefs[0];
+    assert.equal(ref.sessionId, id);
+    assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true);
+    assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true);
+    assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
+  }
+  const wakeEvents = events.filter((event) => event.kind === 'wake-boot');
+  assert.equal(wakeEvents.length, 4);
+  for (const wake of wakeEvents) {
+    assert.equal(wake.validity, 'observed');
+    assert.equal(wake.evidenceRefs.length >= 1, true);
+    const ref = wake.evidenceRefs[0];
+    assert.equal(ref.sessionId, id);
+    assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
+  }
+  // 设备侧证据可回溯到原始行/字节：按 sleep-enter / wake-boot ref 读回 raw.bin 内容。
+  const sleepRef = sleepEvents[0].evidenceRefs[0];
+  const sleepRaw = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: id, byteOffset: sleepRef.rawByteOffset, maxBytes: 128 });
+  assert.equal(sleepRaw.payload.ok, true);
+  assert.ok(Buffer.from(sleepRaw.payload.bytes, 'base64').toString('utf8').startsWith('I (2900) deep_sleep: Entering deep sleep'), 'sleep-enter 行可按 rawByteOffset 回读');
+  const wakeRef = wakeEvents[0].evidenceRefs[0];
+  const wakeRaw = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: id, byteOffset: wakeRef.rawByteOffset, maxBytes: 128 });
+  assert.equal(wakeRaw.payload.ok, true);
+  assert.ok(Buffer.from(wakeRaw.payload.bytes, 'base64').toString('utf8').startsWith('rst:0x5 (DEEPSLEEP_RESET)'), 'wake-boot 行可按 rawByteOffset 回读');
+
   const completed = report.cycles.items.filter((item) => item.complete);
   assert.equal(completed.length, 3);
   for (const cycle of completed) {
     assert.equal(cycle.boot, true);
     assert.equal(cycle.offlineAt !== null, true);
+    assert.equal(cycle.wakeupConfirmed, true);
+    assert.equal(cycle.sleepEnterEvidenceRefs.length > 0, true, '完整周期带 sleep-enter 证据引用');
+    assert.equal(cycle.wakeBootEvidenceRefs.length > 0, true, '完整周期带 wake-boot 证据引用');
     assert.equal(cycle.evidenceRefs.length > 0, true);
   }
-  // 深睡 300s：至少一个离线→下次在线间隔 ≥ 300000ms（虚拟时钟）。
+  assert.equal(report.cycles.items[0].complete, false);
+  assert.equal(report.cycles.items[0].reason, 'boot-log-missing', '首次在线段缺少启动日志，不得计为完整周期');
+  assert.equal(report.cycles.items[4].open, true, '第 4 次唤醒后保持在线如实标 open');
+  assert.equal(report.unverified.some((entry) => entry.kind === 'boot-cycle' && entry.reason === 'boot-log-missing'), true);
+
+  // 深睡 300s：离线→下次在线间隔 ≥ 300000ms（虚拟时钟）。
   const onlineAt = events.filter((event) => event.kind === 'online').map((event) => Date.parse(event.at));
   const offlineAt = events.filter((event) => event.kind === 'offline').map((event) => Date.parse(event.at));
-  assert.equal(onlineAt.length, 4);
-  assert.equal(offlineAt.length, 3);
+  assert.equal(onlineAt.length, 5);
+  assert.equal(offlineAt.length, 4);
   const sleeps = onlineAt.slice(1).map((value, index) => value - offlineAt[index]);
   assert.ok(sleeps.every((delta) => delta >= 300_000), `深睡间隔 ${JSON.stringify(sleeps)}`);
   assert.equal(report.truncated, false);
