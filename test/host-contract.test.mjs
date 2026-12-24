@@ -125,7 +125,9 @@ const SPEC_ACTION_NAMES = Object.freeze([
  * 具体规则由各动作的校验给出（§4.4 通用说明：参数缺/形状错只有一个码）。
  */
 const SPEC_ACTION_PARAMS = Object.freeze({
-  'host.status': [['scope', 'object', false]],
+  'host.status': [['scope', 'object', false], ['deviceId', 'string', false], ['stableId', 'string', false],
+    ['stableIds', 'array', false], ['from', 'string|integer', false], ['to', 'string|integer', false],
+    ['sinceSeq', 'integer', false], ['sinceCursor', 'integer', false]],
   'host.shutdown': [['reason', 'string', false]],
   'host.window.show': [],
   'sessions.list': [['scope', 'object', false]],
@@ -142,7 +144,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['name', 'string', false]],
   'serial.write': [['sessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['sessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
-    ['maxLines', 'integer', false], ['waitMs', 'integer', false], ['include', 'string', false]],
+    ['offsetBytes', 'integer', false], ['maxLines', 'integer', false], ['waitMs', 'integer', false],
+    ['include', 'string', false]],
   'serial.snapshot': [['sessionId', 'string', true], ['maxLines', 'integer', false]],
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
@@ -155,7 +158,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['resumeTimeoutMs', 'integer', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
-    ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
+    ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false], ['match', 'object', false]],
   // §4.4 C（v3 第二批）：byteOffset 是 raw.bin 文件偏移，maxBytes 1..1048576。
   // 第三批：mode 缺省 base64，显式 file 才回宿主路径。
   'serial.raw.read': [['sessionId', 'string', true], ['byteOffset', 'integer', false], ['maxBytes', 'integer', false],
@@ -1324,6 +1327,7 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
     ['serial.read', { sessionId: 's1', waitMs: 'soon' }],
     ['serial.read', { sessionId: 's1', waitMs: 30_001 }],
     ['serial.read', { sessionId: 's1', include: 'none' }],
+    ['serial.read', { sessionId: 's1', offsetBytes: -1 }],
     ['serial.raw.read', { sessionId: 's1', mode: 'paths' }],
     ['serial.snapshot', { sessionId: 's1', maxLines: 0 }],
     ['ssh.exec', { sessionId: 's1', command: 3 }],

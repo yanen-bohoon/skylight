@@ -571,7 +571,7 @@ test('serial.wait action: parameter table and validation failures', async () => 
   const registry = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: {} });
   assert.deepEqual(Object.keys(dispatcher.actionFor('serial.wait')), [
-    'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs',
+    'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs', 'match',
   ]);
   const token = registry.rootToken;
 
@@ -582,7 +582,11 @@ test('serial.wait action: parameter table and validation failures', async () => 
     [{ sessionId: '   ' }, 'sessionId：sessionId 必须是非空字符串'],
     [{ sessionId: 7 }, 'sessionId：sessionId 必须是非空字符串'],
     [{ stableId: 7 }, 'stableId：stableId 必须是非空字符串'],
-    [{ sessionId: 's1', event: 'gone' }, 'event：event 必须是 online/offline/ambiguous/suspended 之一'],
+    [{ sessionId: 's1', event: 'gone' }, 'event：event 必须是 online/offline/ambiguous/suspended/line 之一'],
+    [{ sessionId: 's1', event: 'line' }, 'event "line" requires match.contains (1–128 chars)'],
+    [{ sessionId: 's1', event: 'online', match: { contains: 'x' } }, 'match is only valid with event "line"'],
+    [{ sessionId: 's1', event: 'line', match: { contains: '' } }, 'match：match.contains 必须是 1–128 字符的字符串'],
+    [{ sessionId: 's1', event: 'line', match: { contains: 'x', extra: 1 } }, 'match：match 只接受 contains'],
     [{ sessionId: 's1', afterCursor: -1 }, 'afterCursor：afterCursor 必须是非负整数'],
     [{ sessionId: 's1', afterCursor: 1.5 }, 'afterCursor：afterCursor 必须是非负整数'],
     [{ sessionId: 's1', timeoutMs: 0 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],

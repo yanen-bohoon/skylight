@@ -7,7 +7,7 @@ import * as face from '../host/mcp-face.js';
 import * as protocol from '../host/protocol.js';
 import { SerialSession } from '../host/serial-session.js';
 import { FLASH_PARAMETERS, FLASH_ACTION_VALUES } from '../host/flash-parameters.js';
-import { PRESENCE_EVENT_TYPES } from '../host/serial-event.js';
+import { PRESENCE_EVENT_TYPES, SERIAL_WAIT_EVENT_TYPES } from '../host/serial-event.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -51,11 +51,11 @@ const TOOL_ACTIONS = {
 
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
 const TOOL_PARAMETERS = {
-  serial_status: ['project'],
+  serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor'],
   serial_list: ['project'],
   serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId'],
   serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'maxLines', 'waitMs', 'include'],
+  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
   serial_close: ['project', 'sessionId'],
   ssh_open: ['project', 'host', 'port', 'username', 'keyPath', 'name'],
   ssh_exec: ['project', 'sessionId', 'command', 'timeoutMs'],
@@ -65,7 +65,7 @@ const TOOL_PARAMETERS = {
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
     'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
   ],
-  serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs'],
+  serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes', 'mode'],
   debug_session: [
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
@@ -142,7 +142,7 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   assert.deepEqual(tools.get('serial_flash').inputSchema.properties.format.enum, ['auto', 'bin', 'elf']);
   assert.deepEqual(tools.get('serial_flash').inputSchema.properties.resetAfter.type, ['boolean', 'string']);
   assert.deepEqual(tools.get('serial_flash').inputSchema.properties.resetAfter.enum, [false, 'hard']);
-  assert.deepEqual(tools.get('serial_wait').inputSchema.properties.event.enum, [...PRESENCE_EVENT_TYPES]);
+  assert.deepEqual(tools.get('serial_wait').inputSchema.properties.event.enum, [...SERIAL_WAIT_EVENT_TYPES]);
   assert.equal(tools.get('serial_wait').inputSchema.properties.event.default, 'online');
   // 枚举只在冻结的这几处出现：不许多出第二个枚举。
   const enums = [];
