@@ -200,19 +200,34 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 }
 ```
 
-- `cycles.items` 从 `online` → 启动证据（`boot`）→ `offline` 推导；只有物理上线（首次上线或真实离线后
-  同端口重新上线，`details.wakeup !== false`）才开启新周期并计入 `wakeups`、推进 `bootEpoch`。
-  烧录挂起恢复不产生新 `online`；USB 重枚举/端口迁移只记 `migrated`（`details.wakeup:false`），
-  作为 `startKind:"migration"` 在线延续段，不增加 `wakeups`，也不产生 `reason:"missing-offline"` 伪周期。
+- `cycles.items` 由在线段（`online` / 真实离线后的 `migrated`）→ 启动/深睡证据 → `offline` 推导，
+  **`cycles.wakeups` 只统计有设备侧深睡证据的真实深睡唤醒**：同一设备时间线（允许端口迁移）观测到
+  `sleep-enter`（设备明确进入深睡的 RX 日志，如 `I (2900) deep_sleep: Entering deep sleep for 300 seconds`）
+  之后发生物理 `offline`，随后重新上线（同端口或迁移到新端口）并观测到 `wake-boot`
+  （`rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的 `wakeup from deep sleep`）时，才计 1 次 wakeup 并确认该周期。
+  首次连接、普通拔插、物理断线、USB 重枚举/换 COM 迁移、烧录挂起恢复、烧录复位/独立 reset 仅凭离线或时长
+  不得计 `wakeups`；`online`/`migrated` 事件自身的 `details.wakeup` 恒为 `false`，只是连接段标记。
+  `sleep-enter`/`wake-boot` 事件各带 `evidenceRefs`（`sessionId`/`lineCursor`/`offsetBytes`/`rawByteOffset`/`at`）。
+  `physicalSleep` 只由设备侧深睡证据推导（本在线段观测到 `sleep-enter` 日志才为 `true`，普通拔插/断线为
+  `false`），非物理离线（`nonPhysicalOffline:true`，如烧录窗口中止恢复）以 `non-physical-offline` 收束。
+  只有 `sleep-enter` 缺 `wake-boot`、只有 `wake-boot` 缺 `sleep-enter`、或完全无设备侧证据时不增加
+  `wakeups`、周期不 `complete`，并在 `unverified`（`kind:"deep-sleep"`）列明原因
+  `missing-wake-boot-evidence` / `missing-sleep-enter-evidence` / `no-deep-sleep-evidence`。
+  烧录挂起恢复不产生新 `online`；端口迁移只记 `migrated`（`startKind:"migration"`），不吞掉同一设备此前
+  `sleep-enter` + `offline` 证据与随后 `wake-boot` 的真实唤醒计数，也不产生 `reason:"missing-offline"` 伪周期。
   `reset` 以 `reset-boundary` 收束前段并开启 `startKind:"reset-restart"` 重启段（`bootEpoch` 只推进一次，
   随后的 `boot` 与 `reset` 共享同一 `bootEpoch`），同样不计深睡唤醒；`resetAfter:"hard"` 的
   `flash` 事件先于 `reset`/`boot` 落盘并与 `reset.bootEpoch` 关联 `flashId`。`session-closed` 是宿主观测
   边界（`observationBoundary:true`、`reason:"session-closed"`、`offlineAt:null`），不算完整睡眠周期；
-  观测末仍保持打开的周期如实标 `open:true`（`complete:false`），不伪造离线。缺 `boot`、缺口（`gap`）、
-  歧义（`ambiguous`）、缺真实物理离线时 `complete:false` 并带 `reason`。启动日志被截断/省略行/不完整
+  观测末仍保持打开的周期如实标 `open:true`（`complete:false`），不伪造离线。周期 `complete:true` 需同时满足：
+  已确认的设备侧深睡唤醒、完整启动日志（`boot:true`）、真实物理 `offline`、无覆盖周期的 `gap`/`ambiguous`、
+  非观测/复位边界；缺 `boot`、缺口（`gap`）、歧义（`ambiguous`）、缺深睡证据时 `complete:false` 并带 `reason`。
+  catalog 扫描失败 gap（`catalog-scan-failed`）按区间（`startSeq`/闭合 `seq` 或 open）覆盖其间闭合或进行的周期，
+  即使 gap 在离线之后才闭合、或随后重连/迁移，被覆盖周期仍保持 `complete:false` 并列入 `unverified`；
+  gap 只由下一次成功扫描闭合，普通日志行或迁移事件不提前闭合。启动日志被截断/省略行/不完整
   （即使没有 dropped 帧）必须落 `gap`（`reason:"boot-log-gap"`）且对应 `boot` 记 `validity:"unverified"`，
   受影响周期 `complete:false`，不得计入 `cycles.complete`。`unverified` 项永远 `verified:false`，覆盖
-  unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件及缺启动证据的周期；未知烧录结果不会被计入成功。
+  unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件、缺启动证据或深睡证据不完整的周期；未知烧录结果不会被计入成功。
 - `flashes` 保留同一固件 SHA 的多次烧录，也保留不同 SHA 的记录；`firmware` 来自持久
   `FlashRecord.firmware`，同 SHA 多烧各自成项并带 `flashId`/`outcome`/`verified`/`recordedAt`。
 - 证据引用只含 `sessionId`、时间及可选 `lineCursor`/`offsetBytes`/`rawByteOffset`，不含宿主路径；
@@ -221,8 +236,10 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 - `truncated:true` 表示请求的 `sinceSeq` 早于或等于已过期边界（`expiredThroughSeq`），历史不完整；
   `expired:true` 表示保留窗口内已有事件过期（`expiredCount > 0`）。两者都如实返回，不伪装完整。
 - `events` 已按 `from`/`to`/`sinceSeq` 过滤；带过滤时 `flashes` 只保留事件仍在结果中的那些 `flashId`，
-  无过滤时保留该设备持久 `FlashRecord` 的全部（上限 200 条）；`flashesTruncated:true` 表示超过 200 条被截断；
-  `evidenceRefs` 上限 512 条，超限时 `evidenceRefsTruncated:true`。
+  无过滤时保留该设备持久 `FlashRecord` 的全部（上限 200 条）；`flashesTruncated:true` 按查询范围统计总数与
+  返回数——持久 `FlashRecord` 超过 200 条（存储层 `total`/`truncated` 已截断或过滤后仍超上限）时真实置位，
+  不会因 `list(limit:200)` 恒为 `false`；`evidenceRefs` 上限 512 条，超限时 `evidenceRefsTruncated:true`。
+  时间线事件种类含 `online`/`offline`/`migrated`/`boot`/`sleep-enter`/`wake-boot`/`flash`/`reset`/`ambiguous`/`gap`/`session-closed`。
 - `query` 只读不写盘：保留期/容量裁剪只在写入（append）时落盘。
 - 时间线在 Host 重启后仍可读；`asOf` 是本次报告的 Host 观测时刻。
 
@@ -586,7 +603,7 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 6. 执行后复核代次/身份并释放独占；同身份迁移到新端口保留 `sessionId`。
 7. 可选独立复位（`resetAfter:"hard"`）：**先挂好监听/启动日志采集，再发复位，再收日志**；等待同身份重新上线（迁移保留 `sessionId`），超时 → `device.recovered:false`（已执行结果保留）。按 `bootLogMs` 有界捕获启动行（`esp-log` 解析），丢行/截断/省略行/缺口/捕获不完整如实记 `lost`/`truncated`/`omittedLines`/`gap`，`complete` 仅在完整且无缺口时为 `true`；截断或省略行同样置 `gap:true`，不当成完整验证。
 8. 返回四轴结果并写入持久 `FlashRecord`（`flashId`、`sessionId`、`deviceKey`、`portAtStart`、固件指纹、偏移、`executed`、`exitCode`、`verification`、`deviceAfter`、`outcome`、起止时间、证据引用）；同一固件 SHA 多次烧录保留多条，`unknown` 结果保留且不伪装成功；Host 重启后仍可由 `history` 读取，载荷不含宿主路径。
-9. **跨周期证据**：烧录结果先于可选复位追加到该设备的 `DeviceTimeline`（`flash` 事件与持久 `FlashRecord` 按 `flashId` 关联，事件顺序 `flash` → `reset` → `boot`；`outcome:"unknown"` 记 `validity:"unverified"`，永不记为成功）；独立复位或 `resetAfter:"hard"` 在复位生效时追加 `reset` 事件（`flashId` 关联本次烧录或 `reset-…` 关联 id）并推进一次 `bootEpoch`，随后的设备启动日志追加 `boot` 事件并沿用该 `bootEpoch`（带行游标与字节偏移证据）；启动日志不完整（`gap`/`truncated`/`omittedLines>0`/`complete:false`）时 `boot` 记 `validity:"unverified"` 并追加显式 `gap`（`boot-log-gap`），不冒充 `observed`、不使周期完整；复位未生效时已捕获的启动行按原 `bootEpoch` 保留。复位/烧录挂起恢复与 USB 端口迁移不增加深睡 `wakeups`。这些只是观测记录，不新增写设备动作；写入失败不打断烧录主流程。
+9. **跨周期证据**：烧录结果先于可选复位追加到该设备的 `DeviceTimeline`（`flash` 事件与持久 `FlashRecord` 按 `flashId` 关联，事件顺序 `flash` → `reset` → `boot`；`outcome:"unknown"` 记 `validity:"unverified"`，永不记为成功）；独立复位或 `resetAfter:"hard"` 在复位生效时追加 `reset` 事件（`flashId` 关联本次烧录或 `reset-…` 关联 id）并推进一次 `bootEpoch`，随后的设备启动日志追加 `boot` 事件并沿用该 `bootEpoch`（带行游标与字节偏移证据）；启动日志不完整（`gap`/`truncated`/`omittedLines>0`/`complete:false`）时 `boot` 记 `validity:"unverified"` 并追加显式 `gap`（`boot-log-gap`），不冒充 `observed`、不使周期完整；复位未生效时已捕获的启动行按原 `bootEpoch` 保留。复位/烧录挂起恢复与 USB 端口迁移不增加深睡 `wakeups`；`cycles.wakeups` 只由设备侧 `sleep-enter` + 物理 `offline` + `wake-boot`（`DEEPSLEEP_RESET`/`wakeup from deep sleep`）证据推导，普通拔插/断线/重枚举不得计为深睡唤醒或完整周期。这些只是观测记录，不新增写设备动作；写入失败不打断烧录主流程。
 
 **四轴结果（明确区分）**
 

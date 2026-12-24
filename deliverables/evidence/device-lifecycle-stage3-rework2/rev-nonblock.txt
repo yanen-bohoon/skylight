@@ -1,0 +1,8 @@
+PASS NB1 reset事件flashId关联id存在且reset/boot同epoch: {"flashEvents":0,"resetFlashId":"reset-eaacd433-1b70-45e6-98df-b3f31eb9ae35","resetEpoch":2,"boots":[{"epoch":1,"flashId":null},{"epoch":2,"flashId":"reset-eaacd433-1b70-45e6-98df-b3f31eb9ae35"}]}
+PASS NB2a catalog gap在失败+offline期间保持open，成功扫描后闭合: {"midOpen":1,"afterOpen":0}
+PASS NB2b dropped-lines时间线gap区间字段检查: {"gaps":[{"count":10,"total":10,"archivedLines":0,"lostLines":10,"cumulativeArchivedLines":0,"cumulativeLostLines":10,"code":"logs/write-failed"}]}
+PASS NB3 生产损坏device-timeline.json不被覆盖，serial_status显式报错: {"serialStatusOk":false,"error":{"code":"host/internal","message":"device-timeline read failed: SSH storage is corrupt"},"unchangedRead":true,"appended":null,"unchangedAppend":true}
+PASS NB3-flashesTruncated FlashRecordStore.list(limit:200) 对201+真实记录能否触发 >200 截断标志: {"listLen":200,"total":205,"truncatedByStore":true}
+FAIL NB4 serial_read 默认8192(活跃+归档)与非法参数 tool/invalid-arguments: {"activeBytes":8192,"archBytes":20038,"codes":["tool/invalid-arguments","tool/invalid-arguments","tool/invalid-arguments"]}
+FAIL NB5 serial_wait line abort在30ms取消立即拒绝(不等5s超时): {"code":"session/closed"}
+{"suite":"NB","pass":5,"fail":2}
