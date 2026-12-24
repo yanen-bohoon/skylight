@@ -1,0 +1,24 @@
+# npm test（提交 A 120ea5a 之后）
+
+ℹ tests 2076
+ℹ suites 0
+ℹ pass 2057
+ℹ fail 9
+ℹ cancelled 0
+ℹ skipped 10
+ℹ todo 0
+ℹ duration_ms 407928.189945
+
+# 红项（按名去重）
+✖ composition: every registered action reaches a real dependency (no *-unavailable)
+✖ composition: profiles, guard and log settings are real files, not placeholders
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过
+✖ icon.svg is a small, well-formed SVG asset
+✖ serial_session open forwards presence options and permits an intermittent open without portPath
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本
+
+# 与基线红项逐名对比
+IDENTICAL (9/9 同名)

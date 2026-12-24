@@ -1,0 +1,20 @@
+# b7-build-release.ps1 构建结果
+# 命令: powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b7-build-release.ps1 -OutRoot 'D:\rune-050-release'
+# 完整 JSON 见 b7-build.json；日志关键行：
+#   Finished `release` profile [optimized] target(s) in 3m 15s
+#   added 37 packages in 28s
+
+ok=true
+packageRoot="D:\\rune-050-release\\明窗 0.5.0 正式包"
+payload="D:\\rune-050-release\\明窗 0.5.0 正式包\\payload"
+manifest="D:\\rune-050-release\\明窗 0.5.0 正式包\\package-manifest.json"
+fileCount=1049
+totalBytes=183150379
+exe="D:\\rune-050-release\\明窗 0.5.0 正式包\\payload\\明窗.exe"
+exeSha256="2fd703bd6a444b8d79851cbb8a940361f57b901a38d63f2bb8f29ee021f769e4"
+nodeVersion="v24.15.0"
+nodeExeSha256="3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5"
+productionModules=19
+sourceHead="120ea5a742b87814d121618579bcf88d9cc97fef"
+sourceDirty=false
+seconds=252.381

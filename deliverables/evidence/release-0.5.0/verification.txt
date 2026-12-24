@@ -1,0 +1,20 @@
+# 0.5.0 正式包构建与覆盖安装核对（原始读数）
+
+## 构建产物
+packageRoot=D:\rune-050-release\明窗 0.5.0 正式包
+package-manifest: version=0.5.0 sourceHead=120ea5a742b87814d121618579bcf88d9cc97fef sourceDirty=False fileCount=1049 totalBytes=183150379
+payload/明窗.exe bytes=52785664 sha256=2fd703bd6a444b8d79851cbb8a940361f57b901a38d63f2bb8f29ee021f769e4
+payload/icon/icon.ico sha256=e46ac652e93a88c25245727f95860c9f297913d0576568d6980c3729630085e4 (repo build/icon.ico 同值)
+payload/runtime/node.exe sha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
+PE: machine=0x8664 magic=0x20b subsystem=2 (GUI)
+PE resources top-level types=[3, 14] (RT_ICON=3, RT_GROUP_ICON=14)
+
+## 覆盖安装核对
+payload files=1045 installed files=1046
+missing=0 extra=['install-manifest.json'] content_diffs=0
+installed 明窗.exe sha256=2fd703bd6a444b8d79851cbb8a940361f57b901a38d63f2bb8f29ee021f769e4 (与 payload 一致=True)
+backup=C:\Users\Administrator\AppData\Local\Programs\Skylight.rune-backup-20261224-135626 exists=True
+backup VERSION 前四行=['product=Skylight', 'version=0.4.0', 'sourceHead=57fba4da6eaff3c4ae8d2a26182331cab33922e6', 'sourceDirty=False']
+rollback.ps1 exists=True
+uninstall.ps1 exists=True
+package README-安装与回滚.md exists=True
