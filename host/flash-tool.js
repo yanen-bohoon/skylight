@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import {
   ERROR_CODE_FAMILIES,
   cancelledResult,
@@ -14,12 +14,16 @@ import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
 import { parseEspLogLine } from './esp-log.js';
 import { createFlashRecordStore } from './flash-records.js';
 import {
+  ESP32_FLASH_LIMITS,
+  checkEsptoolArgvOrder,
   classifyFirmwareFormat,
   convertElfImage,
   isSupportedEsp32Chip,
   normalizeChipName,
+  parseOffsetValue,
   resolveElfTarget,
 } from './firmware-image.js';
+import { normalizeRequestedIdentity } from './port-catalog.js';
 import {
   FLASH_ACTION_VALUES,
   FLASH_FORMAT_VALUES,
@@ -47,6 +51,8 @@ export { STREAM_TAIL_CHARS };
 /** 增量提取芯片字段时，单行缓冲的上限（超长无换行也不无界累积）。 */
 const PROBE_LINE_MAX_CHARS = 8 * 1024;
 const ACTION_VALUES = FLASH_ACTION_VALUES;
+/** dryRun 统一成 plan 动作，所有入口共用同一条零副作用分派路径（阻断 1）。 */
+const DRY_RUN_ACTION = 'plan';
 
 /** 错误码族只从 operation-result.js 的单一表判断，不在调用点内联前缀。 */
 const codeInFamily = (code, prefixes) => typeof code === 'string'
@@ -104,6 +110,9 @@ function normalizeOffset(value) {
 function normalizeChip(value) {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : null;
 }
+
+/** 调用方给的稳定身份（pnpId / serialNumber / COM 路径）归一到 port-catalog 的同一判据。 */
+const normalizeCallerIdentity = normalizeRequestedIdentity;
 
 function normalizeSha(value, label) {
   if (typeof value !== 'string') return { ok: false, message: `${label} must be a string` };
@@ -353,6 +362,20 @@ function resolveTarget({ args = {}, service, scope }) {
   if (requestedId !== identity.id) {
     return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
   }
+  // 阻断 5：显式 sessionId 与调用方携带的任何目标标识必须指向同一身份；
+  // 冲突（会话绑 A、调用给 B）一律执行前拒绝，零探测、零进程、零设备调用。
+  const requestedStableId = normalizeCallerIdentity(args.stableId);
+  const sessionStableId = normalizeCallerIdentity(identity.stableId);
+  if (requestedStableId !== null && sessionStableId !== null && requestedStableId !== sessionStableId) {
+    return {
+      ok: false,
+      result: failure(
+        DEVICE_WAIT_CODES.ambiguous,
+        `Requested stableId ${args.stableId} does not match session ${identity.id} bound to ${identity.stableId}`,
+        { sessionId: identity.id, stableId: identity.stableId, requestedStableId: args.stableId },
+      ),
+    };
+  }
   if (requestedPort !== null && port !== null && requestedPort.toUpperCase() !== port.toUpperCase()) {
     return {
       ok: false,
@@ -412,7 +435,7 @@ async function resolveOrPrepareTarget({ args, service, scope, allowPrepare = tru
 }
 
 /** 异步准备完成后重核同一目标：id/stableId/generation/端口/状态均不得变化。 */
-function recheckSameTarget({ target, service, scope }) {
+function recheckSameTarget({ target, service, scope, checkGeneration = true }) {
   const live = resolveTarget({
     args: { sessionId: target.identity.id, portPath: target.port },
     service,
@@ -425,7 +448,7 @@ function recheckSameTarget({ target, service, scope }) {
     && live.port.toUpperCase() !== target.port.toUpperCase();
   if (after.id !== before.id
     || after.stableId !== before.stableId
-    || after.generation !== before.generation
+    || (checkGeneration && after.generation !== before.generation)
     || portChanged
     || after.state === 'closed'
     || after.state === 'disconnected') {
@@ -597,7 +620,6 @@ function commandPreview(chip, port, baudRate, verify, offset, firmwarePath) {
     '--baud',
     String(baudRate),
     'write_flash',
-    ...verify === false ? ['--no-verify'] : [],
     offset,
     firmwarePath,
   ].join(' ');
@@ -610,16 +632,16 @@ function esptoolArgs(esptool, extra) {
 function normalizeEsptool(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'string' && value.trim() !== '') {
-    return { command: value.trim(), args: [], supportsNoVerify: true };
+    return { command: value.trim(), args: [], supportsVerify: true };
   }
   if (Array.isArray(value) && value.length > 0 && typeof value[0] === 'string') {
-    return { command: value[0], args: value.slice(1), supportsNoVerify: true };
+    return { command: value[0], args: value.slice(1), supportsVerify: true };
   }
   if (typeof value === 'object' && typeof value.command === 'string' && value.command !== '') {
     return {
       command: value.command,
       args: Array.isArray(value.args) ? value.args.map(String) : [],
-      supportsNoVerify: value.supportsNoVerify !== false && value.noVerify !== false,
+      supportsVerify: value.supportsVerify !== false,
     };
   }
   return null;
@@ -797,6 +819,9 @@ function notExecutedFailure(code, message, details = undefined, extra = {}) {
   };
 }
 
+/** 阻断 4：等上线/接管完成后重新核实已授权镜像字节，并尽量快照到不可变临时路径；
+ *  注入的 fake fs 无 writeFile 时退化为「执行前逐字节复核原路径 + 写前最后复核」，
+ *  两种情况都保证工具读取的字节与授权 expectedSha256 严格一致。 */
 function publicFirmwareRecord(meta) {
   return { path: meta.path, size: meta.size, sha256: meta.sha256 };
 }
@@ -923,6 +948,37 @@ async function validateFirmwareFile({ args, fileSystem, scope }) {
     };
   }
   const offset = args.offset;
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    return {
+      ok: false,
+      result: notExecutedFailure('flash/invalid-plan', 'offset must be a hex offset such as 0x10000'),
+    };
+  }
+  const size = meta.size;
+  if (parsedOffset + size > 0x100000000) {
+    return {
+      ok: false,
+      result: notExecutedFailure(
+        'flash/invalid-plan',
+        `BIN write range ${offset} + ${size} bytes exceeds the 32-bit address space`,
+        { offset, size },
+      ),
+    };
+  }
+  if (args.expectedChip !== null && isSupportedEsp32Chip(args.expectedChip)) {
+    const chipLimit = ESP32_FLASH_LIMITS[normalizeChipName(args.expectedChip)];
+    if (chipLimit !== undefined && parsedOffset + size > chipLimit) {
+      return {
+        ok: false,
+        result: notExecutedFailure(
+          'flash/invalid-plan',
+          `BIN write range ${offset} + ${size} bytes exceeds the flash size limit of ${args.expectedChip}`,
+          { offset, size, flashSizeBytes: chipLimit },
+        ),
+      };
+    }
+  }
   return {
     ok: true,
     value: {
@@ -1105,7 +1161,6 @@ async function buildPlan({ args, fileSystem, identity, port, prepared = null, co
         '--baud',
         String(args.baudRate),
         'write_flash',
-        ...args.verify === false ? ['--no-verify'] : [],
         offset,
         firmwareMeta.path,
       ],
@@ -1367,6 +1422,7 @@ async function performFlashAction({
   now,
   scope,
   recordContext = null,
+  fileSystem,
 }) {
   // ② 解析/预备目标：显式 sessionId 或（无会话时）stableId+portPath 的离线预备。
   let target = baseline;
@@ -1383,6 +1439,9 @@ async function performFlashAction({
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
   let { session, identity, port } = target;
 
+  // 阻断 4：等上线后按已授权 SHA-256 复核原路径字节，并在独占窗口写前最后复核；
+  // 任一阶段原路径被覆盖/替换/删除一律拒绝、零写、零设备调用。
+  let authorizedImage = null;
   // ③ 等目标上线（事件驱动 + 节流扫描，最多 waitForDeviceMs）；等待期间换设备/冲突立即中止。
   const online = await ensureDeviceOnline({
     session,
@@ -1413,11 +1472,11 @@ async function performFlashAction({
   const live = resolveTarget({ args: { sessionId: identity.id, portPath: port }, service, scope });
   if (!live.ok) return ensureNotExecutedShape(live.result);
   if (live.identity.id !== identity.id || live.identity.stableId !== identity.stableId
-    || live.identity.generation !== identity.generation
     || (port !== null && live.port !== null && live.port.toUpperCase() !== port.toUpperCase())
     || live.identity.state === 'closed' || live.identity.state === 'disconnected') {
     return notExecutedFailure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止烧录');
   }
+  // 等待上线期间目录枚举恢复可能递增代次；以复核后的当前代次作为独占窗口基准。
   session = live.session;
   identity = live.identity;
   port = live.port;
@@ -1433,9 +1492,36 @@ async function performFlashAction({
     recordContext.portAtStart = portAtStart;
   }
 
+  const esptool = await resolveEsptoolSafe(resolveEsptool);
+  if (esptool === null) {
+    workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope);
+    return notExecutedFailure('flash/esptool-missing', 'esptool is not available');
+  }
+  if (action === 'flash' && args.verify === false && esptool.supportsVerify === false) {
+    workflowEvent(service, `${action} failed: esptool does not support --verify.`, 'failure', scope);
+    return notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored');
+  }
+  // 异步解析 esptool 之后、进入独占窗口之前重核代次/身份；等待上线期间代次可能因
+  // 枚举恢复递增，故只核对身份/端口/在线状态，代次由独占窗口的 identityStillMatches 把关。
+  const afterResolve = recheckSameTarget({
+    target: { session, identity, port: port },
+    service,
+    scope,
+    checkGeneration: false,
+  });
+  if (!afterResolve.ok) return ensureNotExecutedShape(afterResolve.result);
+
   let plan;
   let execPlan;
   if (action === 'flash') {
+    const authorized = converted !== null
+      ? { path: converted.imagePath, sha256: converted.imageSha256, size: converted.imageSize }
+      : { path: prepared.path, sha256: prepared.sha256, size: prepared.size };
+    const liveCheck = await readFirmware(fileSystem, authorized.path);
+    if (!liveCheck.ok || liveCheck.value.sha256 !== authorized.sha256 || liveCheck.value.size !== authorized.size) {
+      return ensureNotExecutedShape(notExecutedFailure('flash/firmware-mismatch', 'Authorized image changed before execution'));
+    }
+    authorizedImage = authorized;
     const built = await buildPlan({
       args: operationArgs,
       fileSystem: undefined,
@@ -1467,18 +1553,6 @@ async function performFlashAction({
     workflowEvent(service, `Erase plan ready: ${confirmedPort} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope);
   }
 
-  const esptool = await resolveEsptoolSafe(resolveEsptool);
-  if (esptool === null) {
-    workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope);
-    return notExecutedFailure('flash/esptool-missing', 'esptool is not available');
-  }
-  if (action === 'flash' && args.verify === false && esptool.supportsNoVerify === false) {
-    workflowEvent(service, `${action} failed: esptool does not support --no-verify.`, 'failure', scope);
-    return notExecutedFailure('flash/invalid-plan', 'esptool does not support --no-verify; verify:false cannot be honored');
-  }
-  // 异步解析 esptool 之后、进入独占窗口之前重核代次/身份。
-  const afterResolve = recheckSameTarget({ target: { session, identity, port: confirmedPort }, service, scope });
-  if (!afterResolve.ok) return ensureNotExecutedShape(afterResolve.result);
 
   let commandExecuted = false;
   try {
@@ -1544,11 +1618,26 @@ async function performFlashAction({
         canWrite = false;
       }
 
+      if (canWrite && action === 'flash' && authorizedImage !== null) {
+        const last = await readFirmware(fileSystem, authorizedImage.path);
+        if (!last.ok || last.value.sha256 !== authorizedImage.sha256 || last.value.size !== authorizedImage.size) {
+          operationResult = notExecutedFailure('flash/firmware-mismatch', 'Authorized image changed before execution');
+          flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+          canWrite = false;
+        }
+      }
+
       if (canWrite) {
         const commandArgs = action === 'flash'
           ? [...esptool.args, '--chip', execPlan.chip, '--port', confirmedPort, '--baud', String(execPlan.baudRate), 'write_flash',
-              ...execPlan.verify === false ? ['--no-verify'] : [], execPlan.offset, execPlan.writeFile]
+              execPlan.offset, execPlan.writeFile]
           : [...esptool.args, '--chip', execPlan.chip, '--port', confirmedPort, '--baud', String(execPlan.baudRate), 'erase_flash'];
+        const grammar = checkEsptoolArgvOrder(commandArgs);
+        if (!grammar.ok) {
+          operationResult = notExecutedFailure('flash/invalid-plan', `invalid esptool argv: ${grammar.message}`);
+          flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+          canWrite = false;
+        }
 
         const scanner = createVerificationScanner();
         let result;
@@ -2059,6 +2148,12 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         });
       }
       const values = parsed.value;
+      // 阻断 1：所有有副作用动作在分派前统一转计划路径；dryRun 永远不进
+      // performFlashAction / runResetAction / runStandaloneProbe / 任何传输或擦写调用。
+      // ELF 离线转换按 plan 同口径保留，返回 executed:false / outcome:'not-executed'。
+      if (values.dryRun === true && values.action !== 'history') {
+        values.action = DRY_RUN_ACTION;
+      }
       const label = `${values.action}${values.portPath === null || values.portPath === undefined ? '' : ` ${values.portPath}`}`;
       inFlight = label;
       try {
@@ -2134,8 +2229,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     port = live.port;
     if (values.verify === false) {
       const esptool = await resolveEsptoolSafe(resolveEsptool);
-      if (esptool !== null && esptool.supportsNoVerify === false) {
-        return maybeSanitize(notExecutedFailure('flash/invalid-plan', 'esptool does not support --no-verify; verify:false cannot be honored'));
+      if (esptool !== null && esptool.supportsVerify === false) {
+        return maybeSanitize(notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored'));
       }
     }
     const built = await buildPlan({
@@ -2228,6 +2323,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         now,
         scope,
         recordContext,
+        fileSystem,
+        nextArtifact,
       });
     }
 
@@ -2287,6 +2384,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         now,
         scope,
         recordContext,
+        fileSystem,
+        nextArtifact,
       });
     } catch (error) {
       const code = mapThrownErrorCode(error);
@@ -2813,7 +2912,7 @@ async function finalizeFlashResult({ result, session, waitForDeviceMs, signal })
 function createDefaults(deps = {}) {
   return {
     processRunner: deps.processRunner ?? defaultProcessRunner,
-    fileSystem: deps.fileSystem ?? { stat, readFile, readdir, mkdir },
+    fileSystem: deps.fileSystem ?? { stat, readFile, readdir, mkdir, unlink },
     resolveEsptool: deps.resolveEsptool ?? (async () => ({ command: 'python', args: ['-m', 'esptool'] })),
     now: deps.now ?? Date.now,
   };

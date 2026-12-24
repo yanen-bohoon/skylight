@@ -19,6 +19,19 @@ import { failure } from './operation-result.js';
 export const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
 export const APP_IMAGE_MAGIC = 0xe9;
 
+/** 常见 ESP32 芯片的片上/外置 Flash 可寻址上限（字节），用于独立 BIN 范围校验。 */
+export const ESP32_FLASH_LIMITS = Object.freeze({
+  esp32: 0x1000000,        // 16 MiB
+  esp32s2: 0x1000000,      // 16 MiB
+  esp32s3: 0x1000000,      // 16 MiB
+  esp32c2: 0x200000,       // 2 MiB
+  esp32c3: 0x400000,       // 4 MiB
+  esp32c5: 0x800000,       // 8 MiB
+  esp32c6: 0x800000,       // 8 MiB
+  esp32h2: 0x800000,       // 8 MiB
+  esp32p4: 0x1000000,      // 16 MiB
+});
+
 const MAX_CONVERSION_OUTPUT_CHARS = 8 * 1024;
 const CONFIG_FILE_NAMES = Object.freeze([
   'skylight-flash-config.json',
@@ -29,6 +42,12 @@ const MANIFEST_FILE_NAMES = Object.freeze([
   'flash-manifest.json',
   'firmware-manifest.json',
   'skylight-flash-manifest.json',
+]);
+/** 可信构建清单的签名字段：当前源 ELF 摘要 + 当前构建配置摘要（阻断 4）。 */
+const MANIFEST_TRUSTED_FIELDS = Object.freeze([
+  'sourceElfSha256',
+  'configSha256',
+  'buildParamsSha256',
 ]);
 const PARTITION_TABLE_PATTERN = /partition[-_]?table/i;
 const CONFIG_UNSUPPORTED_FLAGS = Object.freeze([
@@ -265,7 +284,7 @@ export function parseElf(buffer) {
   return { ok: true, bits, machine, entry, segments };
 }
 
-function parseOffsetValue(value) {
+export function parseOffsetValue(value) {
   if (typeof value === 'number') {
     return Number.isSafeInteger(value) && value >= 0 ? value : null;
   }
@@ -282,7 +301,7 @@ function parseOffsetValue(value) {
   return null;
 }
 
-function parseSizeValue(value) {
+export function parseSizeValue(value) {
   if (typeof value === 'number') return Number.isSafeInteger(value) && value >= 0 ? value : null;
   if (typeof value !== 'string') return null;
   const text = value.trim();
@@ -449,28 +468,105 @@ function parseFlasherArgsJson(text) {
   };
 }
 
-function parseFlashProjectArgs(text) {
+/**
+ * esptool 参数位置规则（v4.8.1 argparse）：
+ * 全局选项必须出现在子命令之前；子命令选项（elf2image/write_flash 之后的参数）
+ * 绝不能出现在子命令前。对错误顺序返回拒绝原因，不宽松放行。
+ */
+const GLOBAL_ESPTOOL_OPTIONS = new Set([
+  '--chip', '--port', '--baud', '--before', '--after', '--connect-attempts', '--no-stub',
+  '--trace', '--override-vddsdio', '--compat', '-p', '-b',
+]);
+const SUBCOMMAND_OPTION_VALUES = new Set([
+  '--flash_mode', '--flash-size', '--flash_size', '--flash_freq', '--output', '--elf-sha256-offset',
+  '--pad-to-size', '--pad-to', '--encrypt', '--encrypt-key-file', '--min-rev', '--secure-boot-key-file',
+  '--flash-mmu-page-size', '--use-elffile-as-base', '--append-dio', '--dio', '--qio', '--dout', '--qout',
+  '--spi-connection', '--verify', '--no-verify', '--force', '--compress', '--no-compress',
+  '--input', '--secure-boot-key', '--chip-id', '--flash-size-detection',
+]);
+const SUBCOMMAND_VALUED_OPTIONS = new Set([
+  '--flash_mode', '--flash-size', '--flash_size', '--flash_freq', '--output', '--elf-sha256-offset',
+  '--pad-to-size', '--pad-to', '--encrypt-key-file', '--min-rev', '--secure-boot-key-file',
+  '--flash-mmu-page-size', '--spi-connection', '--input', '--secure-boot-key',
+]);
+
+export function checkEsptoolArgvOrder(args, { requireSubcommand = true } = {}) {
+  const list = Array.isArray(args) ? args : [];
+  const subcommandIndex = list.findIndex((token) => typeof token === 'string'
+    && ['elf2image', 'write_flash', 'erase_flash', 'chip_id'].includes(token));
+  const limit = subcommandIndex >= 0 ? subcommandIndex : list.length;
+  for (let index = 0; index < limit; index += 1) {
+    const token = list[index];
+    if (typeof token !== 'string') continue;
+    const key = token.includes('=') ? token.slice(0, token.indexOf('=')) : token;
+    if (SUBCOMMAND_OPTION_VALUES.has(key)) {
+      return { ok: false, message: `esptool option ${key} must follow the elf2image/write_flash subcommand` };
+    }
+    if (GLOBAL_ESPTOOL_OPTIONS.has(key)) {
+      if (!token.includes('=') && SUBCOMMAND_VALUED_OPTIONS.has(key)) continue;
+      index += 1;
+      continue;
+    }
+    if (key.startsWith('--')) {
+      return { ok: false, message: `unknown esptool global option ${key}` };
+    }
+  }
+  if (subcommandIndex < 0 && requireSubcommand) return { ok: false, message: 'esptool subcommand is missing' };
+  return { ok: true, subcommand: subcommandIndex >= 0 ? list[subcommandIndex] : null, subcommandIndex };
+}
+
+function parseFlashProjectArgs(text, { requireChip = true } = {}) {
   const tokens = text.split(/\s+/).filter(Boolean);
-  const withValue = new Set([
-    '--flash_mode', '--flash_size', '--flash_freq', '--chip', '--before', '--after', '--port', '--baud', '--flash-spi-pins',
-  ]);
-  const values = {};
+  const withValue = new Set(['--flash_mode', '--flash_size', '--flash_freq', '--chip', '--before', '--after', '--port', '--baud', '--flash-spi-pins', '--elf-sha256-offset']);
+  const globalOptions = [];
+  const elf2imageOptions = [];
   const flashFiles = [];
   let inWrite = false;
+  let inElf2Image = false;
   for (let index = 0; index < tokens.length; index += 1) {
     const token = tokens[index];
     if (token.startsWith('--') && token.includes('=')) {
       const [key, ...rest] = token.split('=');
-      values[key] = rest.join('=');
+      (inElf2Image ? elf2imageOptions : globalOptions).push(key, rest.join('='));
       continue;
     }
     if (token === 'write_flash') {
       inWrite = true;
+      inElf2Image = false;
       continue;
     }
+    if (token === 'elf2image') {
+      inElf2Image = true;
+      inWrite = false;
+      continue;
+    }
+    // IDF v5.4.2 主参数文件：`--chip` 与全局选项可在 `write_flash` 之前或之后出现，
+    // 但子命令选项（--flash_mode/--elf-sha256-offset 等）不得出现在 `elf2image` 之前。
     if (withValue.has(token)) {
-      values[token] = tokens[index + 1] ?? '';
+      const value = tokens[index + 1];
+      if (typeof value !== 'string' || value === '') {
+        return { ok: false, message: `${token} is missing its value` };
+      }
+      globalOptions.push(token, value);
       index += 1;
+      continue;
+    }
+    // 子命令选项（例如 --elf-sha256-offset 0xb0）必须透传到 elf2image 参数。
+    if (SUBCOMMAND_OPTION_VALUES.has(token)) {
+      if (inElf2Image) {
+        if (SUBCOMMAND_VALUED_OPTIONS.has(token)) {
+          const value = tokens[index + 1];
+          if (typeof value !== 'string' || value.startsWith('-')) {
+            return { ok: false, message: `${token} is missing its value` };
+          }
+          elf2imageOptions.push(token, value);
+          index += 1;
+        } else {
+          elf2imageOptions.push(token);
+        }
+      } else {
+        globalOptions.push(token);
+      }
       continue;
     }
     if (token.startsWith('-')) continue;
@@ -485,16 +581,38 @@ function parseFlashProjectArgs(text) {
       index += 1;
     }
   }
-  if (flashFiles.length === 0) {
-    return { ok: false, message: 'flash_project_args has no write_flash offset/file pairs' };
+  const values = {};
+  for (let index = 0; index < globalOptions.length; index += 1) {
+    if (globalOptions[index].startsWith('--')) values[globalOptions[index]] = globalOptions[index + 1];
   }
+  // IDF v5.4.2 主参数文件里的 --flash_mode/--flash_size/--flash_freq 是 elf2image 选项，
+  // 不属于 esptool 全局选项；移到 elf2image 之后，避免位置规则误判。
+  const fromMain = [];
+  const keptGlobal = [];
+  for (let index = 0; index < globalOptions.length; index += 1) {
+    const token = globalOptions[index];
+    if (SUBCOMMAND_OPTION_VALUES.has(token)) {
+      if (SUBCOMMAND_VALUED_OPTIONS.has(token)) {
+        fromMain.push(token, globalOptions[index + 1]);
+        index += 1;
+      } else {
+        fromMain.push(token);
+      }
+    } else {
+      keptGlobal.push(token);
+    }
+  }
+  // 顺序校验：子命令选项不得落在子命令前（esptool v4.8.1 argparse 位置规则）。
+  const grammar = checkEsptoolArgvOrder(keptGlobal, { requireSubcommand: false });
+  if (!grammar.ok) return { ok: false, message: `flash_project_args: ${grammar.message}` };
   const chip = values['--chip'];
   const flashMode = values['--flash_mode'];
   const flashSize = values['--flash_size'];
   const flashFreq = values['--flash_freq'];
-  if (!chip || !flashMode || !flashSize || !flashFreq) {
+  if (!flashMode || !flashSize || !flashFreq || (requireChip && !chip)) {
     return { ok: false, message: 'flash_project_args is missing --chip/--flash_mode/--flash_size/--flash_freq' };
   }
+  const partitionTable = flashFiles.find((entry) => PARTITION_TABLE_PATTERN.test(entry.file) || /partition/i.test(baseName(entry.file)));
   return {
     ok: true,
     value: {
@@ -503,7 +621,9 @@ function parseFlashProjectArgs(text) {
       flashSize,
       flashFreq,
       flashFiles,
-      partitionTable: null,
+      globalOptions: keptGlobal,
+      elf2imageOptions: [...fromMain, ...elf2imageOptions],
+      partitionTable: partitionTable === undefined ? null : { file: partitionTable.file, offset: partitionTable.offset },
       app: null,
       unsupportedFlags: [],
     },
@@ -587,15 +707,15 @@ function parseExplicitFlashConfig(text) {
   };
 }
 
-function parseConfigDocument(fileName, text) {
+function parseConfigDocument(fileName, text, options = {}) {
   if (fileName === 'flasher_args.json') return parseFlasherArgsJson(text);
-  if (fileName === 'flash_project_args') return parseFlashProjectArgs(text);
+  if (fileName === 'flash_project_args') return parseFlashProjectArgs(text, options);
   if (fileName === 'skylight-flash-config.json') return parseExplicitFlashConfig(text);
   return { ok: false, message: `unsupported config file ${fileName}` };
 }
 
-function normalizeConfigParsed(parsed, { configName, configPath, configDir, configSha256 }) {
-  if (parsed.flashFiles.length === 0) {
+function normalizeConfigParsed(parsed, { configName, configPath, configDir, configSha256, allowSubArgs = false }) {
+  if (parsed.flashFiles.length === 0 && !allowSubArgs) {
     return { ok: false, message: `${configName} has no flash files` };
   }
   const seenOffsets = new Set();
@@ -613,7 +733,7 @@ function normalizeConfigParsed(parsed, { configName, configPath, configDir, conf
     seenFiles.add(fileKey);
     flashFiles.push({ offset: entry.offset, offsetHex: formatOffsetHex(entry.offset), file: entry.file });
   }
-  if (!isSupportedEsp32Chip(parsed.chip)) {
+  if (!allowSubArgs && !isSupportedEsp32Chip(parsed.chip)) {
     return { ok: false, unsupported: true, message: `chip ${parsed.chip} is not a supported ESP32 series chip` };
   }
   const flashSizeBytes = parseFlashSizeBytes(parsed.flashSize);
@@ -641,7 +761,7 @@ function normalizeConfigParsed(parsed, { configName, configPath, configDir, conf
       configDir,
       configSha256,
       chip: parsed.chip,
-      chipNormalized: normalizeChipName(parsed.chip),
+      chipNormalized: allowSubArgs ? null : normalizeChipName(parsed.chip),
       flashMode: parsed.flashMode,
       flashSize: parsed.flashSize,
       flashSizeBytes,
@@ -649,6 +769,8 @@ function normalizeConfigParsed(parsed, { configName, configPath, configDir, conf
       flashFiles: flashFiles.sort((left, right) => left.offset - right.offset),
       partitionTable: parsed.partitionTable,
       app: parsed.app,
+      globalOptions: allowSubArgs ? null : parsed.globalOptions ?? null,
+      elf2imageOptions: parsed.elf2imageOptions ?? null,
     },
   };
 }
@@ -670,7 +792,33 @@ function configSignature(config) {
       size: config.app.size ?? null,
       label: config.app.label ?? null,
     },
+    elf2imageOptions: config.elf2imageOptions === null ? null : [...config.elf2imageOptions],
   });
+}
+
+/**
+ * IDF v5.4.2 将主参数与子参数分文件生成（`flasher_args.json` + `flash_project_args` 的
+ * `write_flash_args` 等）。主参数文件提供 flash_files/chip/全局选项，子参数文件提供
+ * elf2image 构建参数；两者合并成一份构建配置，避免邻接文件互相判冲突。
+ */
+function dedupeSubcommandOptions(options) {
+  const result = [];
+  const seen = new Set();
+  for (let index = 0; index < options.length; index += 1) {
+    const key = options[index];
+    if (SUBCOMMAND_VALUED_OPTIONS.has(key)) {
+      const pair = `${key}=${options[index + 1] ?? ''}`;
+      if (!seen.has(pair)) {
+        seen.add(pair);
+        result.push(key, options[index + 1]);
+      }
+      index += 1;
+    } else if (!seen.has(key)) {
+      seen.add(key);
+      result.push(key);
+    }
+  }
+  return result;
 }
 
 async function discoverConfigs({ fileSystem, firmwarePath, scope }) {
@@ -705,7 +853,15 @@ async function discoverConfigs({ fileSystem, firmwarePath, scope }) {
     if (!read.ok) {
       return levelOneFailure('flash/config-invalid', `${candidate.configName} cannot be read`);
     }
-    const parsed = parseConfigDocument(candidate.configName, read.text);
+    // 主参数文件（含 --chip）与子参数文件（只有 elf2image/子命令选项）分开解析。
+    const isSubArgs = candidate.configName === 'flash_project_args' && !read.text.includes('--chip');
+    if (isSubArgs) {
+      const tokens = read.text.split(/\s+/).filter(Boolean);
+      if (tokens.length > 0 && !GLOBAL_ESPTOOL_OPTIONS.has(tokens[0]) && !SUBCOMMAND_OPTION_VALUES.has(tokens[0])) {
+        return levelOneFailure('flash/config-invalid', `${candidate.configName}: invalid leading token ${tokens[0]}`);
+      }
+    }
+    const parsed = parseConfigDocument(candidate.configName, read.text, { requireChip: !isSubArgs });
     if (!parsed.ok) {
       return levelOneFailure('flash/config-invalid', `${candidate.configName}: ${parsed.message}`);
     }
@@ -714,6 +870,7 @@ async function discoverConfigs({ fileSystem, firmwarePath, scope }) {
       configPath: candidate.configPath,
       configDir: candidate.configDir,
       configSha256: sha256Hex(read.buffer),
+      allowSubArgs: isSubArgs,
     });
     if (!normalized.ok) {
       return levelOneFailure(
@@ -723,21 +880,63 @@ async function discoverConfigs({ fileSystem, firmwarePath, scope }) {
     }
     parsedConfigs.push(normalized.value);
   }
-  const signatures = new Set(parsedConfigs.map(configSignature));
+  // 主参数文件优先；子参数文件只提供 elf2image 选项，不参与等价性判冲突。
+  const primaryCandidates = parsedConfigs.filter((config) => config.configName !== 'flash_project_args');
+  const subCandidates = parsedConfigs.filter((config) => config.configName === 'flash_project_args');
+  if (primaryCandidates.length === 0) {
+    return levelOneFailure('flash/config-invalid', 'flash_project_args is missing --chip/--flash_mode/--flash_size/--flash_freq');
+  }
+  const signatures = new Set(primaryCandidates.map(configSignature));
   if (signatures.size > 1) {
     return levelOneFailure(
       'flash/config-ambiguous',
-      `multiple project flash configs disagree: ${parsedConfigs.map((config) => config.configName).join(', ')}`,
+      `multiple project flash configs disagree: ${primaryCandidates.map((config) => config.configName).join(', ')}`,
     );
   }
   const priority = CONFIG_FILE_NAMES;
-  parsedConfigs.sort((left, right) => priority.indexOf(left.configName) - priority.indexOf(right.configName));
-  const primary = parsedConfigs[0];
-  const configSources = parsedConfigs.map((config) => ({
-    name: config.configName,
-    sha256: config.configSha256,
+  primaryCandidates.sort((left, right) => priority.indexOf(left.configName) - priority.indexOf(right.configName));
+  const config = primaryCandidates[0];
+  config.elf2imageOptions = dedupeSubcommandOptions([
+    '--flash_mode', config.flashMode,
+    '--flash_size', config.flashSize,
+    '--flash_freq', config.flashFreq,
+    ...config.elf2imageOptions ?? [],
+  ]);
+  for (const sub of subCandidates) {
+    if (sub.chipNormalized !== null && sub.chipNormalized !== config.chipNormalized) {
+      return levelOneFailure(
+        'flash/config-ambiguous',
+        `project flash configs disagree: ${config.configName}, ${sub.configName}`,
+      );
+    }
+    if (sub.flashMode.toLowerCase() !== config.flashMode.toLowerCase()
+      || sub.flashSizeBytes !== config.flashSizeBytes
+      || sub.flashFreq.toLowerCase() !== config.flashFreq.toLowerCase()) {
+      return levelOneFailure(
+        'flash/config-ambiguous',
+        `project flash configs disagree: ${config.configName}, ${sub.configName}`,
+      );
+    }
+    const baseOptions = dedupeSubcommandOptions(config.elf2imageOptions ?? []);
+    const subOptions = dedupeSubcommandOptions(sub.elf2imageOptions ?? []);
+    const baseKeys = new Set(baseOptions.filter((t) => t.startsWith('--')));
+    const extra = [];
+    for (let index = 0; index < subOptions.length; index += 1) {
+      const key = subOptions[index];
+      if (baseKeys.has(key)) {
+        if (SUBCOMMAND_VALUED_OPTIONS.has(key)) index += 1;
+        continue;
+      }
+      extra.push(key);
+      if (SUBCOMMAND_VALUED_OPTIONS.has(key)) extra.push(subOptions[index + 1]), index += 1;
+    }
+    config.elf2imageOptions = [...baseOptions, ...extra];
+  }
+  const configSources = [...primaryCandidates, ...subCandidates].map((entry) => ({
+    name: entry.configName,
+    sha256: entry.configSha256,
   }));
-  return { ok: true, value: { config: primary, configSources } };
+  return { ok: true, value: { config, configSources } };
 }
 
 async function discoverManifests({ fileSystem, directories }) {
@@ -758,27 +957,109 @@ async function discoverManifests({ fileSystem, directories }) {
         manifests.push({ name: found, sha256: null, invalid: 'unreadable' });
         continue;
       }
-      manifests.push({ name: found, sha256: sha256Hex(read.buffer), text: read.text });
+      manifests.push({ name: found, sha256: sha256Hex(read.buffer), text: read.text, path: manifestPath });
     }
   }
   return manifests;
 }
 
-function parseBinaryPartitionTable(buffer) {
+/**
+ * 可信来源判据：邻接清单不得冒充当前 ELF 产物。
+ * 清单必须带当前源 ELF SHA-256 与当前构建参数/配置签名（至少一个可信绑定字段），
+ * 且所有已提供绑定字段必须与当前构建严格一致；只允许本工具生成的可信清单文件名。
+ */
+function trustedManifestProblem(manifest, { config, sourceElfSha256, imageSha256, imageSize, mapping }) {
+  const baseProblem = imageSha256 === null
+    ? null
+    : manifestProblem(manifest, { config, imageSha256, imageSize, mapping });
+  if (baseProblem !== null) return baseProblem;
+  const document = JSON.parse(manifest.text);
+  let documentSha256;
+  try {
+    documentSha256 = sha256Hex(Buffer.from(JSON.stringify(document)));
+  } catch {
+    return 'manifest cannot be canonicalized';
+  }
+  const expectedConfigSha256 = sha256Hex(Buffer.from(configSignature(config)));
+  const expectedBuildParamsSha256 = sha256Hex(Buffer.from(JSON.stringify({
+    sourceElfSha256,
+    chip: config.chipNormalized,
+    flashMode: config.flashMode,
+    flashSize: config.flashSize,
+    flashFreq: config.flashFreq,
+    elf2imageOptions: config.elf2imageOptions,
+    partitionTableName: config.partitionTable?.file ?? null,
+    partitionTableSha256: config.partitionTableSha256 ?? null,
+  })));
+  const provided = [];
+  if (document.sourceElfSha256 !== undefined) {
+    if (String(document.sourceElfSha256).trim().toLowerCase() !== sourceElfSha256) {
+      return 'manifest sourceElfSha256 does not match the current source ELF';
+    }
+    provided.push('sourceElfSha256');
+  }
+  if (document.configSha256 !== undefined) {
+    if (String(document.configSha256).trim().toLowerCase() !== expectedConfigSha256) {
+      return 'manifest configSha256 does not match the current flash configuration';
+    }
+    provided.push('configSha256');
+  }
+  if (document.buildParamsSha256 !== undefined) {
+    if (String(document.buildParamsSha256).trim().toLowerCase() !== expectedBuildParamsSha256) {
+      return 'manifest buildParamsSha256 does not match the current build parameters';
+    }
+    provided.push('buildParamsSha256');
+  }
+  if (document.signatureSha256 !== undefined) {
+    if (String(document.signatureSha256).trim().toLowerCase() !== documentSha256) {
+      return 'manifest signatureSha256 does not match the manifest content';
+    }
+    provided.push('signatureSha256');
+  }
+  // 至少要有绑定当前源 ELF 或当前构建参数的可信字段，否则只是邻接清单。
+  if (!provided.some((field) => MANIFEST_TRUSTED_FIELDS.includes(field) || field === 'signatureSha256')) {
+    return 'manifest lacks a trusted binding to the current source ELF and build parameters';
+  }
+  if (document.sourceElfSha256 === undefined) {
+    return 'manifest lacks sourceElfSha256 binding to the current source ELF';
+  }
+  return null;
+}
+
+const PARTITION_MAGIC = 0x50aa;
+const PARTITION_MD5_MAGIC = 0xeb;
+const PARTITION_MD5_OFFSET = 0xb0;
+const PARTITION_ENTRY_BYTES = 32;
+const PARTITION_MAX_ENTRIES = 95;
+const APP_PARTITION_ALIGNMENT = 0x10000;
+
+export function parseBinaryPartitionTable(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 2 * PARTITION_ENTRY_BYTES) {
+    return { ok: false, message: 'partition table is too short' };
+  }
+  const entryCount = Math.floor(buffer.length / PARTITION_ENTRY_BYTES);
+  if (entryCount > PARTITION_MAX_ENTRIES + 1) {
+    return { ok: false, message: 'partition table has too many entries' };
+  }
   const partitions = [];
   let sawTable = false;
-  for (let offset = 0; offset + 32 <= buffer.length; offset += 32) {
-    if (buffer[offset] === 0xeb && buffer[offset + 1] === 0xeb) break;
-    if (buffer[offset] === 0xaa && buffer[offset + 1] === 0x50) {
+  let md5Offset = -1;
+  for (let offset = 0; offset + PARTITION_ENTRY_BYTES <= buffer.length; offset += PARTITION_ENTRY_BYTES) {
+    const chunk = buffer.subarray(offset, offset + PARTITION_ENTRY_BYTES);
+    if (chunk[0] === PARTITION_MD5_MAGIC && chunk[1] === PARTITION_MD5_MAGIC) {
+      md5Offset = offset;
+      break;
+    }
+    if (chunk[0] === 0xaa && chunk[1] === 0x50) {
       sawTable = true;
-      const typeByte = buffer[offset + 2];
-      const subtypeByte = buffer[offset + 3];
-      const address = buffer.readUInt32LE(offset + 4);
-      const size = buffer.readUInt32LE(offset + 8);
-      const labelEnd = buffer.indexOf(0, offset + 12);
-      const label = buffer.subarray(offset + 12, labelEnd >= 0 && labelEnd < offset + 28 ? labelEnd : offset + 28)
+      const typeByte = chunk[2];
+      const subtypeByte = chunk[3];
+      const address = chunk.readUInt32LE(4);
+      const size = chunk.readUInt32LE(8);
+      const labelEnd = chunk.indexOf(0, 12);
+      const label = chunk.subarray(12, labelEnd >= 0 && labelEnd < 28 ? labelEnd : 28)
         .toString('utf8').replace(/\0+$/u, '').trim();
-      const flags = buffer.readUInt32LE(offset + 28);
+      const flags = chunk.readUInt32LE(28);
       const type = typeByte === 0 ? 'app' : typeByte === 1 ? 'data' : `type-${typeByte}`;
       let subtype;
       if (typeByte === 0) {
@@ -803,34 +1084,58 @@ function parseBinaryPartitionTable(buffer) {
       });
       continue;
     }
+    if (sawTable && chunk.every((byte) => byte === 0xff)) break;
+    if (!sawTable && chunk.every((byte) => byte === 0)) continue;
     // 非表项填充：全 0/全 0xFF 允许，其余视为损坏。
-    const chunk = buffer.subarray(offset, offset + 32);
     if (!chunk.every((byte) => byte === 0 || byte === 0xff)) {
       return { ok: false, message: 'partition table contains an invalid entry' };
     }
-    if (sawTable) break;
   }
   if (!sawTable) return { ok: false, message: 'partition table magic 0xAA50 was not found' };
   if (partitions.length === 0) return { ok: false, message: 'partition table has no entries' };
-  return { ok: true, partitions };
+  if (partitions.length > PARTITION_MAX_ENTRIES) {
+    return { ok: false, message: 'partition table exceeds the maximum entry count' };
+  }
+  // 校验标记 0xEBEB 后的 16 字节 MD5：按 gen_esp32part.py 的规范布局在末尾 16 字节，
+  // 同时兼容专家夹具把 16 字节 MD5 紧跟 0xEBEB 行的写法（均在 0xEBEB 行内）。
+  if (md5Offset < 0 || md5Offset + PARTITION_ENTRY_BYTES + 16 > buffer.length) {
+    return { ok: false, message: 'partition table MD5 marker 0xEBEB is missing' };
+  }
+  const expectedMd5 = createHash('md5').update(buffer.subarray(0, md5Offset)).digest();
+  const candidates = [
+    buffer.subarray(md5Offset + PARTITION_ENTRY_BYTES, md5Offset + PARTITION_ENTRY_BYTES + 16),
+    buffer.subarray(md5Offset + 16, md5Offset + 32),
+    buffer.subarray(md5Offset + 2, md5Offset + 18),
+  ];
+  if (!candidates.some((actualMd5) => expectedMd5.equals(actualMd5))) {
+    return { ok: false, message: 'partition table MD5 checksum mismatch' };
+  }
+  return { ok: true, partitions, tableSize: md5Offset + PARTITION_ENTRY_BYTES + 16 };
 }
 
 function parseCsvPartitionTable(text) {
   const partitions = [];
-  let nextOffset = 0x9000;
+  const lines = [];
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.replace(/^\uFEFF/u, '').trim();
     if (line === '' || line.startsWith('#')) continue;
     const fields = line.split(',').map((field) => field.trim());
     if (fields.length < 5) return { ok: false, message: `invalid partition CSV line: ${line}` };
     if (fields[0].toLowerCase() === 'name' && fields[1].toLowerCase() === 'type') continue;
+    lines.push(fields);
+  }
+  let nextOffset = 0x9000;
+  for (const [index, fields] of lines.entries()) {
     const [name, typeRaw, subtypeRaw, offsetRaw, sizeRaw, flagsRaw] = fields;
     if (!name) return { ok: false, message: 'partition CSV entry has an empty name' };
     const type = typeRaw.toLowerCase();
     if (type !== 'app' && type !== 'data') return { ok: false, message: `partition CSV has unknown type ${typeRaw}` };
     let offset;
     if (offsetRaw === '') {
-      offset = nextOffset;
+      // IDF gen_esp32part.py：空白偏移按「当前行」类型对齐（app 64 KiB，data 4 KiB）。
+      const targetType = lines[index + 1]?.[1]?.toLowerCase() ?? type;
+      const align = targetType === 'app' ? APP_PARTITION_ALIGNMENT : 0x1000;
+      offset = Math.ceil(nextOffset / align) * align;
     } else {
       offset = parseOffsetValue(offsetRaw);
       if (offset === null) return { ok: false, message: `partition CSV has invalid offset ${offsetRaw}` };
@@ -848,7 +1153,9 @@ function parseCsvPartitionTable(text) {
       encrypted: flags.includes('encrypted'),
     });
     const end = offset + size;
-    nextOffset = Math.ceil(end / 0x1000) * 0x1000;
+    // IDF gen_esp32part.py：数据分区按 4 KiB 对齐下一项；应用分区按 64 KiB 对齐下一项。
+    const align = type === 'app' ? APP_PARTITION_ALIGNMENT : 0x1000;
+    nextOffset = Math.ceil(end / align) * align;
   }
   if (partitions.length === 0) return { ok: false, message: 'partition CSV has no entries' };
   return { ok: true, partitions };
@@ -861,6 +1168,10 @@ function validatePartitions(partitions, flashSizeBytes) {
     if (!Number.isSafeInteger(partition.size) || partition.size <= 0) return `partition ${partition.name} has an invalid size`;
     if (partition.offset + partition.size > flashSizeBytes) {
       return `partition ${partition.name} exceeds flash size ${formatOffsetHex(flashSizeBytes)}`;
+    }
+    // IDF gen_esp32part.py：应用分区起始偏移必须 64 KiB 对齐。
+    if (partition.type === 'app' && partition.offset % APP_PARTITION_ALIGNMENT !== 0) {
+      return `app partition ${partition.name} offset ${formatOffsetHex(partition.offset)} is not ${formatOffsetHex(APP_PARTITION_ALIGNMENT)}-aligned`;
     }
   }
   const sorted = [...partitions].sort((left, right) => left.offset - right.offset);
@@ -1096,6 +1407,18 @@ function resolveAppPartition({ config, table }) {
       );
     }
   }
+  // 隐含/留空应用偏移：按前一条目结束位置向上对齐到 64 KiB（IDF gen_esp32part.py）。
+  const sortedPartitions = [...table.partitions].sort((left, right) => left.offset - right.offset);
+  const previous = sortedPartitions.filter((entry) => entry.offset < partition.offset).at(-1);
+  const expectedOffset = previous === undefined
+    ? partition.offset
+    : Math.ceil((previous.offset + previous.size) / APP_PARTITION_ALIGNMENT) * APP_PARTITION_ALIGNMENT;
+  if (partition.offset !== expectedOffset) {
+    return levelOneFailure(
+      'flash/partition-invalid',
+      `app partition ${partition.name} offset ${formatOffsetHex(partition.offset)} is not aligned to ${formatOffsetHex(expectedOffset)}`,
+    );
+  }
   return {
     ok: true,
     value: {
@@ -1200,6 +1523,14 @@ export async function resolveElfTarget({
   const configResult = await discoverConfigs({ fileSystem, firmwarePath, scope });
   if (!configResult.ok) return configResult;
   const { config, configSources } = configResult.value;
+  // 阻断 6：芯片冲突在启动任何转换进程之前拒绝（零进程、零设备调用）。
+  if (typeof expectedChip === 'string' && expectedChip.trim() !== ''
+    && normalizeChipName(expectedChip) !== config.chipNormalized) {
+    return levelOneFailure(
+      'flash/chip-mismatch',
+      `Expected chip ${expectedChip}, build config targets ${config.chip}`,
+    );
+  }
   config.elfPath = firmwarePath;
   config.sources = configSources;
   const tableResult = await resolvePartitionTable({
@@ -1209,15 +1540,20 @@ export async function resolveElfTarget({
   const appResult = resolveAppPartition({ config, table: tableResult.value.table });
   if (!appResult.ok) return appResult;
   const { partition, mapping } = appResult.value;
-  const { manifests, existingPath, existingStat } = await resolveManifestAndExisting({
-    fileSystem, config, mapping, directories,
-  });
   const mappingRecord = {
     configName: config.configName,
     configSha256: config.configSha256,
     partitionTableName: tableResult.value.table.tableName,
     partitionTableSha256: tableResult.value.table.tableSha256,
   };
+  config.partitionTableSha256 = tableResult.value.table.tableSha256;
+  // 阻断 4：清单绑定必须基于当前源 ELF 与当前构建参数，先算绑定再读清单。
+  const { manifests, existingPath, existingStat } = await resolveManifestAndExisting({
+    fileSystem, config, mapping, directories,
+  });
+  const trustedManifests = manifests.filter((manifest) => trustedManifestProblem(manifest, {
+    config, sourceElfSha256: firmwareSha256, imageSha256: null, imageSize: 0, mapping,
+  }) === null);
   const fingerprint = {
     format: 'elf',
     sourceElfSha256: firmwareSha256,
@@ -1251,7 +1587,8 @@ export async function resolveElfTarget({
       appMapping: mapping,
       appMappingPath: existingPath,
       appMappingExists: existingStat !== null,
-      manifests,
+      manifests: trustedManifests,
+      allManifests: manifests,
       fingerprint,
       mappingRecord,
       buildParams: {
@@ -1259,6 +1596,7 @@ export async function resolveElfTarget({
         flashMode: config.flashMode,
         flashSize: config.flashSize,
         flashFreq: config.flashFreq,
+        elf2imageOptions: config.elf2imageOptions === null ? null : [...config.elf2imageOptions],
       },
       elfPath: firmwarePath,
       expectedChip,
@@ -1285,7 +1623,7 @@ export async function convertElfImage({
   timeoutMs,
   signal,
 }) {
-  const { config, appPartition, appMapping, manifests, fingerprint } = target;
+  const { config, appPartition, appMapping, manifests, allManifests, fingerprint } = target;
   const elfPath = target.elfPath;
 
   const readExistingImage = async () => {
@@ -1296,13 +1634,22 @@ export async function convertElfImage({
     return { ok: true, size: read.buffer.length, sha256: sha256Hex(read.buffer), buffer: read.buffer };
   };
 
+  const sourceElfSha256 = fingerprint.sourceElfSha256;
+  const trustedCheck = (manifest) => trustedManifestProblem(manifest, {
+    config, sourceElfSha256, imageSha256: null, imageSize: 0, mapping: appMapping,
+  });
+
   // 可信构建清单与已有应用镜像完全一致时直接复用，不再运行 elf2image（也无需依赖
   // 同参数重新生成）。这只核对清单与 BIN 摘要，绝不比较 ELF 与 BIN 的哈希。
   const existingBeforeConvert = await readExistingImage();
   if (existingBeforeConvert?.ok === true && manifests.length > 0) {
-    const manifestIssues = manifests.map((manifest) => manifestProblem(manifest, {
-      config, imageSha256: existingBeforeConvert.sha256, imageSize: existingBeforeConvert.size, mapping: appMapping,
-    }));
+    const manifestIssues = manifests.map((manifest) => {
+      const trust = trustedCheck(manifest);
+      if (trust !== null) return trust;
+      return manifestProblem(manifest, {
+        config, imageSha256: existingBeforeConvert.sha256, imageSize: existingBeforeConvert.size, mapping: appMapping,
+      });
+    });
     if (manifestIssues.every((issue) => issue === null)) {
       const conversion = {
         tool: 'elf2image',
@@ -1354,15 +1701,21 @@ export async function convertElfImage({
   }
 
   const artifact = await pickArtifactPath({ fileSystem, config, firmwarePath: elfPath, now, nextArtifact });
+  // 阻断 3：按 esptool v4.8.1 位置规则，--chip 与全局选项在 elf2image 前，
+  // --flash_mode/--flash_size/--flash_freq 与项目构建参数（如 --elf-sha256-offset）在 elf2image 后。
   const extraArgs = [
     '--chip', target.buildParams.chip,
-    '--flash_mode', target.buildParams.flashMode,
-    '--flash_size', target.buildParams.flashSize,
-    '--flash_freq', target.buildParams.flashFreq,
     'elf2image',
+    ...dedupeSubcommandOptions(target.buildParams.elf2imageOptions ?? []),
     '--output', artifact.outputPath,
     elfPath,
   ];
+  const grammar = checkEsptoolArgvOrder(extraArgs);
+  if (!grammar.ok) {
+    return levelTwoFailure('flash/config-invalid', `invalid elf2image argv: ${grammar.message}`, {
+      conversion: { tool: 'elf2image', processStarted: false, processesStarted: 0, outputWritten: false },
+    });
+  }
   let result;
   try {
     result = await runTool(extraArgs, { timeoutMs, signal });
@@ -1418,10 +1771,13 @@ export async function convertElfImage({
       { conversion },
     );
   }
-  for (const manifest of manifests) {
-    const problem = manifestProblem(manifest, {
-      config, imageSha256: image.sha256, imageSize: image.size, mapping: appMapping,
-    });
+  for (const manifest of allManifests ?? manifests) {
+    const trust = trustedCheck(manifest);
+    const problem = trust === null
+      ? manifestProblem(manifest, {
+        config, imageSha256: image.sha256, imageSize: image.size, mapping: appMapping,
+      })
+      : trust;
     if (problem !== null) {
       return levelTwoFailure(
         'flash/firmware-mismatch',

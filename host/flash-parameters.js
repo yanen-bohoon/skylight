@@ -77,7 +77,7 @@ export const FLASH_PARAMETERS = Object.freeze({
     verify: {
       type: 'boolean',
       default: true,
-      description: 'false passes --no-verify and reports verification:"skipped".',
+      description: 'false omits --verify and reports verification:"skipped"; rejected if esptool lacks --verify.',
     },
     timeoutMs: {
       type: 'integer',

@@ -13,6 +13,7 @@ import {
   OPERATION_ID_HEADER,
   TIMEOUTS,
   TOKEN_HEADER,
+  operationDeadlineMs,
 } from '../host/protocol.js';
 import {
   cancelledResult,
@@ -135,7 +136,7 @@ async function postJson(fetchImpl, url, pathname, {
 export function createHostClient({
   fetchImpl = fetch,
   warn = () => {},
-  deadlineMs = TIMEOUTS.RPC_DEADLINE_MS,
+  deadlineMs = operationDeadlineMs(),
 } = {}) {
   return Object.freeze({
     /**
@@ -230,7 +231,10 @@ export function createHostClient({
     },
 
     async rpc({ url, token }, action, params, options = {}) {
-      const deadlineAt = Number.isFinite(options?.deadlineAt) ? options.deadlineAt : Date.now() + deadlineMs;
+      const effectiveDeadlineMs = Number.isFinite(options?.deadlineMs)
+        ? options.deadlineMs
+        : (action === 'serial.flash' ? operationDeadlineMs(params) : deadlineMs);
+      const deadlineAt = Number.isFinite(options?.deadlineAt) ? options.deadlineAt : Date.now() + effectiveDeadlineMs;
       const answer = await postJson(fetchImpl, url, ENDPOINTS.RPC, {
         token,
         // §4.1 信封；`kind:'mcp'` 只用于分类，权限仍由令牌决定（K3）。
@@ -238,7 +242,7 @@ export function createHostClient({
         signal: options?.signal ?? null,
         operationId: options?.operationId,
         deadlineAt,
-        deadlineMs,
+        deadlineMs: effectiveDeadlineMs,
       });
       if (answer.kind === 'cancelled') return { kind: 'cancelled' };
       if (answer.kind === 'deadline') return { kind: 'deadline' };

@@ -192,7 +192,36 @@ export const TIMEOUTS = Object.freeze({
   RPC_DEADLINE_MS: 300_000,
   /** 主机愿意接受的操作期限上限：调用方写得再大也只等到这里。 */
   RPC_DEADLINE_MAX_MS: 900_000,
+  /** 默认等待设备上线时长（ms）；与总期限关系见 `operationDeadlineMs`。 */
+  DEFAULT_WAIT_FOR_DEVICE_MS: 300_000,
+  /** 总期限在「等上线 + 各阶段预算」之外保留的冗余（ms）。 */
+  DEADLINE_MARGIN_MS: 10_000,
 });
+
+/**
+ * 按调用参数动态计算代理/Host 统一操作总期限（阻断 2）：
+ * 等上线 `waitForDeviceMs` + 准备/执行 `timeoutMs` + 恢复 `resumeTimeoutMs`
+ * + 复位 `resetTimeoutMs` + 启动日志 `bootLogMs` + 余量；截断到主机上限。
+ *
+ * 工具内默认：waitForDeviceMs=0、timeoutMs=60000、resumeTimeoutMs=15000、
+ * resetTimeoutMs=15000、bootLogMs=0；默认 waitForDeviceMs 取 300000，
+ * 因此默认链路总期限为 410000ms，覆盖 300s 深睡 + 3s 窗口与全部后续阶段。
+ */
+export function operationDeadlineMs(params = {}) {
+  const positive = (value, fallback) => (
+    Number.isInteger(value) && value >= 0 ? value : fallback
+  );
+  const waitForDeviceMs = params.waitForDeviceMs === undefined
+    ? TIMEOUTS.DEFAULT_WAIT_FOR_DEVICE_MS
+    : positive(params.waitForDeviceMs, 0);
+  const timeoutMs = positive(params.timeoutMs, 60_000);
+  const resumeTimeoutMs = positive(params.resumeTimeoutMs, 15_000);
+  const resetTimeoutMs = positive(params.resetTimeoutMs, 15_000);
+  const bootLogMs = positive(params.bootLogMs, 0);
+  const total = waitForDeviceMs + 60_000 + timeoutMs + resumeTimeoutMs + resetTimeoutMs
+    + bootLogMs + TIMEOUTS.DEADLINE_MARGIN_MS;
+  return Math.min(total, TIMEOUTS.RPC_DEADLINE_MAX_MS);
+}
 
 /**
  * `serial.read` / MCP `serial_read` 的 `include` 取值（§4.4 C）。

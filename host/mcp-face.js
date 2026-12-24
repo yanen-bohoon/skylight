@@ -561,7 +561,7 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'text-only or events-only; serial_flash validates '
   + 'firmware and an explicit BIN offset, converts ELF via project flash config and partition table to one complete '
   + 'app image for the confirmed app partition, suspends the shared session while esptool runs, honors verify:false '
-  + 'via --no-verify, and reports executed/exitCode/verification/device/outcome with no auto-retry; action reset or '
+  + 'by omitting --verify, and reports executed/exitCode/verification/device/outcome with no auto-retry; action reset or '
   + 'resetAfter:"hard" performs an independent Host reset and bounded boot-log capture. serial_wait waits for presence '
   + 'events on an existing session and never creates one; its afterCursor uses event.cursor, not '
   + 'serial_read.nextCursor. serial_raw_read returns base64 RX bytes by raw.bin file offset by default (raw, '

@@ -691,129 +691,81 @@ test('serial_flash probe: output and workflow events are visible in the shared s
   assert.ok(tail.lines.some((line) => line.source === 'agent' && line.kind === 'success'));
 });
 
-test('serial_flash verify:false: plan preview and flash command carry --no-verify and report verification skipped', async () => {
+test('serial_flash verify:false: omit --verify, never emit invalid --no-verify, report verification skipped', async () => {
   const { tool, process } = createTool();
 
   const planned = await tool.execute({
-    action: 'plan',
-    sessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
-    verify: false,
+    action: 'plan', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
   }, { scope: FLASH_SCOPE });
   assert.equal(planned.ok, true, JSON.stringify(planned));
   assert.equal(planned.verify, false);
   assert.match(
     planned.commandPreview,
-    /^python -m esptool --chip esp32 --port COM7 --baud 115200 write_flash --no-verify 0x10000 C:\\firmware\.bin$/,
-    'commandPreview 必须带 --no-verify',
+    /^python -m esptool --chip esp32 --port COM7 --baud 115200 write_flash 0x10000 C:\\firmware\.bin$/,
+    'commandPreview 省略 --verify 且不带无效的 --no-verify',
   );
   assert.deepEqual(
     planned.command.args.slice(planned.command.args.indexOf('write_flash'), planned.command.args.indexOf('write_flash') + 3),
-    ['write_flash', '--no-verify', '0x10000'],
-    'command.args 在 write_flash 之后、offset 之前带 --no-verify',
+    ['write_flash', '0x10000', 'C:\\firmware.bin'],
   );
 
   const flashed = await tool.execute({
-    action: 'flash',
-    sessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
-    verify: false,
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
   }, { scope: FLASH_SCOPE });
   assert.equal(flashed.ok, true, JSON.stringify(flashed));
   assert.equal(flashed.verification, 'skipped', 'verify:false 时 verification 为 skipped');
   assert.equal(flashed.plan.verify, false);
   const writeCall = process.calls.at(-1);
-  assert.ok(writeCall.args.includes('write_flash'));
   const writeIndex = writeCall.args.indexOf('write_flash');
-  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 4), ['write_flash', '--no-verify', '0x10000', 'C:\\firmware.bin']);
+  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 3), ['write_flash', '0x10000', 'C:\\firmware.bin']);
+  assert.equal(writeCall.args.includes('--no-verify'), false);
+  assert.equal(writeCall.args.includes('--verify'), false);
   assert.equal(process.calls.length, 1);
 
-  // 缺省 verify=true：命令不带 --no-verify，verification 为 passed。
   const verified = await tool.execute({
-    action: 'flash',
-    sessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7',
   }, { scope: FLASH_SCOPE });
   assert.equal(verified.ok, true, JSON.stringify(verified));
   assert.equal(verified.verification, 'passed');
-  const verifiedCall = process.calls.at(-1);
-  assert.equal(verifiedCall.args.includes('--no-verify'), false, 'verify=true 不许带 --no-verify');
+  assert.equal(process.calls.at(-1).args.includes('--no-verify'), false);
   const defaultPreview = await tool.execute({
     action: 'plan', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7',
   }, { scope: FLASH_SCOPE });
   assert.equal(defaultPreview.commandPreview.includes('--no-verify'), false);
 });
 
-test('serial_flash verify:false: esptool lacking --no-verify fails flash/invalid-plan before running or suspending', async () => {
+test('serial_flash verify:false: esptool lacking --verify fails flash/invalid-plan before running or suspending', async () => {
   const unsupported = createTool({
-    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'], supportsNoVerify: false }),
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'], supportsVerify: false }),
   });
   const planned = await unsupported.tool.execute({
-    action: 'plan',
-    sessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
-    verify: false,
+    action: 'plan', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
   }, { scope: FLASH_SCOPE });
-  assert.equal(planned.ok, false, '不支持的 esptool 下 plan + verify:false 必须失败');
+  assert.equal(planned.ok, false, '不支持 --verify 的 esptool 下 plan + verify:false 必须失败');
   assert.equal(planned.error.code, 'flash/invalid-plan');
   assert.equal(unsupported.process.calls.length, 0, 'plan 不运行进程');
   assert.equal(unsupported.service.events.some((event) => event.startsWith('suspend')), false);
 
   const flashed = await unsupported.tool.execute({
-    action: 'flash',
-    sessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
-    verify: false,
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
   }, { scope: FLASH_SCOPE });
-  assert.equal(flashed.ok, false, '不支持的 esptool 下 flash + verify:false 必须失败');
+  assert.equal(flashed.ok, false);
   assert.equal(flashed.error.code, 'flash/invalid-plan');
-  assert.match(flashed.error.message, /--no-verify/);
+  assert.match(flashed.error.message, /--verify/);
   assert.equal(unsupported.process.calls.length, 0, '失败发生在启动 esptool 之前');
   assert.equal(unsupported.service.events.includes('suspend'), false, '失败发生在挂起会话之前');
-  assert.ok(unsupported.service.events.some((event) => event.includes('does not support --no-verify')));
+  assert.ok(unsupported.service.events.some((event) => event.includes('does not support --verify')));
 
-  // verify 缺省为 true 时不使用 --no-verify，不因 supportsNoVerify:false 被拦。
   const stillWorks = await unsupported.tool.execute({
-    action: 'flash',
-    sessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7',
   }, { scope: FLASH_SCOPE });
   assert.equal(stillWorks.ok, true, JSON.stringify(stillWorks));
   assert.equal(stillWorks.verification, 'passed');
   assert.equal(unsupported.process.calls.at(-1).args.includes('--no-verify'), false);
-});
-
-test('serial_flash verify:false: esptool rejecting --no-verify maps to flash/invalid-plan', async () => {
-  for (const stderr of [
-    'usage: esptool ... error: unrecognized arguments: --no-verify',
-    'esptool.py: error: unknown option --no-verify',
-    'esptool: error: no such option: --no-verify',
-  ]) {
-    const { tool, process } = createTool();
-    process.queue.push({ exitCode: 1, stdout: '', stderr });
-    const result = await tool.execute({
-      action: 'flash',
-      sessionId: 'session-1',
-      firmwarePath: 'C:\\firmware.bin',
-      offset: '0x10000',
-      portPath: 'COM7',
-      verify: false,
-    }, { scope: FLASH_SCOPE });
-    assert.equal(result.ok, false, stderr);
-    assert.equal(result.error.code, 'flash/invalid-plan', `${stderr} → flash/invalid-plan`);
-    assert.equal(process.calls.length, 1);
-    assert.ok(process.calls[0].args.includes('--no-verify'));
-  }
 });

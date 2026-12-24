@@ -657,9 +657,8 @@ test('S2-02 elf2image 后失败：未启动烧录进程、零设备调用，保�
       build: () => elfFixture(),
       expectedChip: 'esp32c3',
       check: (result, context) => {
-        assert.equal(result.conversion.outputWritten, true);
-        assert.equal(context.generated.length, 1);
-        assert.equal(context.fs.files.has(context.generated[0]), true);
+        assert.equal(result.processesStarted, 0, '芯片冲突必须在转换进程之前拒绝');
+        assert.equal(context.generated.length, 0);
       },
     },
     {
@@ -726,11 +725,15 @@ test('S2-02 elf2image 后失败：未启动烧录进程、零设备调用，保�
     assert.equal(result.error.code, item.code, `${item.name}: ${result.error.code} ${result.error.message}`);
     assert.equal(result.executed, false, `${item.name} executed`);
     assert.equal(result.outcome, 'not-executed', `${item.name} outcome`);
-    assert.equal(result.processesStarted, 1, `${item.name} 已调用 elf2image，不得标零进程`);
-    assert.equal(result.conversion?.tool, 'elf2image', `${item.name} conversion`);
-    assert.equal(result.conversion?.processStarted, true, `${item.name} conversion.processStarted`);
-    assert.equal(result.sourceElfSha256, sha256(fixture.fs.files.get(fixture.elfPath)), `${item.name} 源 ELF 摘要`);
-    assert.equal(typeof result.fingerprint?.sourceElfSha256, 'string');
+    assert.equal(result.processesStarted, item.name === 'chip-mismatch' ? 0 : 1, `${item.name} 进程数`);
+    if (item.name !== 'chip-mismatch') {
+      assert.equal(result.conversion?.tool, 'elf2image', `${item.name} conversion`);
+      assert.equal(result.conversion?.processStarted, true, `${item.name} conversion.processStarted`);
+    }
+    if (item.name !== 'chip-mismatch') {
+      assert.equal(result.sourceElfSha256, sha256(fixture.fs.files.get(fixture.elfPath)), `${item.name} 源 ELF 摘要`);
+      assert.equal(typeof result.fingerprint?.sourceElfSha256, 'string');
+    }
     assert.deepEqual(result.retry, { auto: false });
     assert.equal(calls.some((entry) => entry.args.includes('write_flash') || entry.args.includes('chip_id')), false, `${item.name} 不得启动烧录/探测进程`);
     assert.equal(device.deviceCalls, 0, `${item.name} 零设备调用`);
@@ -740,8 +743,10 @@ test('S2-02 elf2image 后失败：未启动烧录进程、零设备调用，保�
 
 test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信清单核对，不比较 ELF 与 BIN 哈希', async (t) => {
   const existingImage = Buffer.from([0xe9, 1, 2, 3, 4, 5, 6, 7]);
+  const base = elfFixture();
   const manifest = {
     chip: 'esp32s3', flashMode: 'dio', flashSize: '4MB', flashFreq: '80m',
+    sourceElfSha256: sha256(base.fs.files.get(base.elfPath)),
     imageSha256: sha256(existingImage), imageSize: existingImage.length,
   };
 
@@ -749,10 +754,15 @@ test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信�
   {
     const { service } = await createFastService(t, { initialPorts: [pnp('A', 'COM7')] });
     const session = await openSession(service);
+    const base = elfFixture();
+    const boundManifest = {
+      ...manifest,
+      sourceElfSha256: sha256(base.fs.files.get(base.elfPath)),
+    };
     const { fs, elfPath } = elfFixture({
       extraFiles: {
         'C:/proj/build/app.bin': existingImage,
-        'C:/proj/build/flash-manifest.json': Buffer.from(JSON.stringify(manifest)),
+        'C:/proj/build/flash-manifest.json': Buffer.from(JSON.stringify(boundManifest)),
       },
       dirEntries: ['app.elf', 'flasher_args.json', 'partition-table.csv', 'app.bin', 'flash-manifest.json'],
     });

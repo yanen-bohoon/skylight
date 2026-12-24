@@ -31,6 +31,7 @@ import {
   SERIAL_READ_INCLUDE_VALUES,
   TIMEOUTS,
   VALIDATION_FAILED_CODE,
+  operationDeadlineMs,
 } from './protocol.js';
 import {
   isSafeLogSegment,
@@ -148,10 +149,10 @@ function operationOwnerOf(scope, identity) {
   ].join('\u0000');
 }
 
-/** 调用方期限：没给就是缺省值；给得过大按主机上限截断（回环连接，时钟域相同）。 */
-function operationDeadlineOf(value, now) {
+/** 调用方期限：没给就是按请求参数动态计算的总期限；给得过大按主机上限截断（回环连接，时钟域相同）。 */
+function operationDeadlineOf(value, now, params = {}) {
   const limit = now() + TIMEOUTS.RPC_DEADLINE_MAX_MS;
-  if (!Number.isFinite(value)) return now() + TIMEOUTS.RPC_DEADLINE_MS;
+  if (!Number.isFinite(value)) return now() + operationDeadlineMs(params);
   return Math.min(value, limit);
 }
 
@@ -2295,7 +2296,7 @@ export function createActionDispatcher({
       owner: operationOwnerOf(scope, identity),
       digest: operationId === null ? null : operationDigest(request.action, request.params),
       action: row.action,
-      deadlineAt: operationDeadlineOf(source.deadlineAt, now),
+      deadlineAt: operationDeadlineOf(source.deadlineAt, now, request.params),
       externalSignal: source.signal ?? null,
       policy: operationPolicyOf(row.action),
     });

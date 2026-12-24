@@ -419,14 +419,14 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 | `firmwarePath` | string | 条件 | — | 显式固件路径（裸 `.bin` 或 `.elf`）；`plan` / `dryRun` / `flash` 必填 |
 | `offset` | string | 条件 | — | 只允许 BIN 的显式偏移（如 `"0x10000"`）；BIN 必填、从不推断。**ELF 凡传 `offset`（含等于应用分区 offset）一律在参数校验阶段拒绝** |
 | `format` | string | 否 | `"auto"` | `"auto"` 按 ELF magic/文件头识别；`"bin"` / `"elf"` 显式指定；`"elf"` 额外传 `offset` 直接拒绝 |
-| `dryRun` | boolean | 否 | `false` | 只校验固件并建计划，不碰端口/设备；结果 `executed:false, outcome:"not-executed"` |
+| `dryRun` | boolean | 否 | `false` | 对所有写/擦/复位动作统一转计划路径，只校验固件并建计划，不碰端口/设备；结果 `executed:false, outcome:"not-executed"` |
 | `sha256` | string | 否 | — | 期望的固件文件 SHA-256（64 位 hex）；Host 读取文件后重新计算并比对，不一致在启动任何进程/设备调用前拒绝 |
 | `expectedSha256` | string | 否 | — | `sha256` 的别名；两者同给时必须一致 |
 | `expectedChip` | string | 否 | — | 期望的 esptool 芯片名（如 `esp32s3`）；提供时做不匹配检查；非 ESP32 系列报 `flash/unsupported` |
 | `baudRate` | integer | 否 | 115200 | esptool 使用的波特率 |
-| `verify` | boolean | 否 | `true` | `false` 时给 esptool 传 `--no-verify`，`verification:"skipped"`；默认 `true` 时只有工具输出确认校验通过才记 `"passed"` |
+| `verify` | boolean | 否 | `true` | `false` 时省略 `--verify`（esptool 默认行为，不传无效的 `--no-verify`），`verification:"skipped"`；默认 `true` 时只有工具输出确认校验通过才记 `"passed"` |
 | `timeoutMs` | integer | 否 | 60000 | esptool 执行阶段独立超时（不与等上线/复位/日志预算混用） |
-| `waitForDeviceMs` | integer | 否 | 0 | 等目标上线的最长时间（ms，可用 330000 覆盖 300 秒深睡+余量）；等统一会话 presence=online 事件并配合节流扫描，不忙轮询；0 时离线立即 `device/offline`。命令已执行后若会话等待复位/重连，也用同一预算等待并刷新恢复状态 |
+| `waitForDeviceMs` | integer | 否 | 300000 | 等目标上线的最长时间（ms，可用 330000 覆盖 300 秒深睡+余量）；等统一会话 presence=online 事件并配合节流扫描，不忙轮询；0 时离线立即 `device/offline`。命令已执行后若会话等待复位/重连，也用同一预算等待并刷新恢复状态 |
 | `resetAfter` | boolean/string | 否 | `false` | `false` 时沿用 esptool 默认复位；`"hard"` 在命令结束后执行**独立 Host 硬复位**（不依赖 debug/OpenOCD 五工具）并等待同身份重新上线 |
 | `bootLogMs` | integer | 否 | 0 | 复位后捕获启动日志时长（ms）；有界保存，丢失/截断/缺口如实记录，0 关闭 |
 | `resetTimeoutMs` | integer | 否 | 15000 | 独立复位与重枚举等待的超时（ms），只影响复位阶段 |
@@ -447,14 +447,14 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 
 - ESP32 的 ELF 段加载地址（VMA/LMA）**不是** Flash 物理偏移；绝不把段地址或 ELF 起始地址当写入位置，也不逐段分配偏移/逐段写入。
 - Host 先在进程内解析项目烧录配置（`flasher_args.json` / `flash_project_args` / `skylight-flash-config.json`）与分区表（CSV 或二进制，按 flash 内位置校验），确认应用分区的 `offset` 与 `size` 及构建参数（chip、flash mode/size/freq）。配置缺失/无效/冲突、分区表缺失/损坏/不一致、应用分区歧义/缺失/冲突 → 参数校验阶段拒绝：**零外部进程、零设备调用**、`executed:false, outcome:"not-executed"`。
-- 确认后离线调用 `esptool elf2image`（或按可信构建清单核实已有同参数构建产物）。转换失败、镜像与可信构建清单/同参数生成结果不符、芯片不符、镜像超出应用分区或写范围越界 → **未启动烧录进程、零设备调用**、`executed:false, outcome:"not-executed"`；转换结果（退出码、有界日志、产物摘要）保留在结果 `conversion` 中供诊断，不删除不覆盖，此时 `processesStarted` 如实记 `1`（不标“零进程”）。
-- 源 ELF 与生成/写入的完整应用 BIN **各自计算 SHA-256**，绝不比较 ELF 与 BIN 的哈希；复用已有构建产物 BIN 时必须与同参数生成镜像或可信构建清单核对，核对不了即拒绝。独立提交的 `.bin` 不适用该核对规则，沿用原显式 `offset`、文件 SHA-256、`expectedChip`、范围/格式校验，无需 ELF 或构建清单。
+- 确认后离线调用 `esptool elf2image`（或按可信构建清单核实已有同参数构建产物）。`--chip` 与全局选项只在 `elf2image` 之前，`--flash_mode`/`--flash_size`/`--flash_freq` 及项目构建参数（如 `--elf-sha256-offset`）在其之后；顺序不符或出现未知全局选项直接拒绝。转换失败、镜像与可信构建清单/同参数生成结果不符、芯片不符、镜像超出应用分区或写范围越界 → **未启动烧录进程、零设备调用**、`executed:false, outcome:"not-executed"`；转换结果（退出码、有界日志、产物摘要）保留在结果 `conversion` 中供诊断，不删除不覆盖，此时 `processesStarted` 如实记 `1`（不标“零进程”）。
+- 源 ELF 与生成/写入的完整应用 BIN **各自计算 SHA-256**，绝不比较 ELF 与 BIN 的哈希；复用已有构建产物 BIN 时必须与同参数生成镜像或绑定到当前源 ELF SHA-256 与当前构建参数/配置签名的可信清单核对，核对不了即拒绝。等上线/接管完成后在写前按授权 SHA-256 复核已授权镜像字节，任一阶段原路径被覆盖/替换/删除一律零写、零设备调用拒绝。独立提交的 `.bin` 不适用该核对规则，沿用原显式 `offset`、文件 SHA-256、`expectedChip`、范围/格式校验，无需 ELF 或构建清单。
 - 指纹分别记录：源 ELF SHA-256/大小、实际写入镜像 SHA-256/大小、写入偏移（已确认应用分区 offset）、镜像格式/芯片/flash 参数、配置来源（项目烧录配置与分区表名称及 SHA-256）；**MCP 载荷不出现宿主路径**。
 - 只写已确认的应用分区；其他未授权分区保持不动。压缩/签名/多分区合并镜像、Intel HEX/S-record、其他非 ESP32 芯片如实 `flash/unsupported`。
 
 **流程与独占**
 
-1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查。
+1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查；显式 `sessionId` 与调用方任何目标标识（`stableId`/`portPath`/归一身份）冲突时执行前拒绝，代码 `device/ambiguous` 或 `flash/invalid-plan`，零探测、零进程、零设备调用。
 2. 解析或离线预备目标会话（项目作用域内显式 `sessionId`，或 `stableId`+`portPath`）。
 3. 等目标上线（`waitForDeviceMs`，事件驱动+节流扫描）；每次上线/目录变化复核身份与端口双向唯一，冲突/不确定立即中止（未执行）。
 4. 通过现有 `withFlashSuspended` 独占端口：presence=`suspended`、关闭共享传输；另一笔并发烧录立即 `flash/port-busy`，期间普通写入被拒。
@@ -476,7 +476,7 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 
 **超时/取消/异常**
 
-- 分阶段独立超时：准备、等上线（`waitForDeviceMs`）、执行（`timeoutMs`）、复位（`resetTimeoutMs`）、恢复监听（`resumeTimeoutMs`）、启动日志（`bootLogMs`）；任一超时只影响该阶段，不吞掉已执行结果。
+- 分阶段独立超时：准备、等上线（`waitForDeviceMs`）、执行（`timeoutMs`）、复位（`resetTimeoutMs`）、恢复监听（`resumeTimeoutMs`）、启动日志（`bootLogMs`）；任一超时只影响该阶段，不吞掉已执行结果。代理与 Host 统一操作总期限按 `waitForDeviceMs + 60000 + timeoutMs + resumeTimeoutMs + resetTimeoutMs + bootLogMs + 10000` 动态计算（上限 900000ms），默认 410000ms、`waitForDeviceMs:330000` 时 490000ms，因此 300 秒深睡不会再被 300 秒默认总期限提前取消；显式 `deadlineAt`、超时边界与取消仍生效。
 - 取消：执行前取消 → `not-executed` 并清理；执行中取消 → 中止信号并回收 esptool 进程树，结果 `executed:true, outcome:"unknown"`（不自动重试）；执行后取消 → 只停止等待恢复/日志，不改写执行与校验结果。
 - 执行中掉线/换设备/目录冲突：若 esptool 已启动，按工具真实输出与退出码报告，设备轴单列 `offline/ambiguous/unverified`，`outcome:"unknown"`（不猜成功）；若尚未启动，执行前拒绝。
 - 复位重连超时：`resetAfter:"hard"` 或独立 `reset` 超时 → `reset.recovered:false` / `device.recovered:false`，执行结果仍保留；复位不依赖 debug/OpenOCD 五工具。
