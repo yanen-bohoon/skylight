@@ -1,0 +1,42 @@
+{
+    "exe":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\明窗.exe",
+    "workDir":  "D:\\skylight-window-test\\installed-cold",
+    "home":  "D:\\skylight-diag-home",
+    "pid":  40972,
+    "hostPid":  47356,
+    "killedRune":  true,
+    "runeExited":  true,
+    "hostExited":  true,
+    "firstVisible":  "t=2959.5 alive=True runeWindows=1 visibleRune=1 [hwnd=6099196 title=Skylight visible=True cloaked=0 rect=208,208,1296,828]",
+    "firstFramePresentedObservedAt":  "t=2959.5 alive=True runeWindows=1 visibleRune=1 [hwnd=6099196 title=Skylight visible=True cloaked=0 rect=208,208,1296,828]",
+    "windowsFinal":  [
+                         {
+                             "hwnd":  6099196,
+                             "class":  "RuneWindow",
+                             "title":  "Skylight",
+                             "visible":  true,
+                             "minimized":  false,
+                             "cloaked":  0,
+                             "left":  208,
+                             "top":  208,
+                             "width":  1296,
+                             "height":  828
+                         }
+                     ],
+    "stderr":  "STARTUP_METRICS event=startup_cursor_busy ms=0.102 cursor=win32-idc-appstarting\nrune: GPU \"AMD Radeon R5 430\" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display\nSTARTUP_METRICS event=layout_restored ms=119.403 restored=false tabs=0 selected= sidebar_open=true width=302 split= vertical=false window=1280x820\nSTARTUP_METRICS event=ui_ready ms=939.011 ms=939.007\nSTARTUP_METRICS event=window_shown ms=2000.333 reason=timeout ui_ready_ms=939.007 elapsed_ms=2000.287 cursor=win32-idc-appstarting\nSTARTUP_METRICS event=interactive_ready ms=2073.227 reason=timeout confirmed=false window_shown=true\nSTARTUP_METRICS event=first_frame_presented ms=2252.270\nSTARTUP_METRICS event=host_ready ms=2510.923 version=0.5.0\nSTARTUP_METRICS event=sessions_confirmed ms=2640.217 count=0 selected= tabs=0\n",
+    "stdout":  "",
+    "timelineTail":  [
+                         "t=706.1 alive=True runeWindows=0 visibleRune=0",
+                         "t=957.8 alive=True runeWindows=0 visibleRune=0",
+                         "t=1566.8 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=1736.8 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=1879.8 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2034.5 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2174.1 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2329.7 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2486.5 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2644.5 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2801.8 alive=True runeWindows=1 visibleRune=0 [hwnd=6099196 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=2959.5 alive=True runeWindows=1 visibleRune=1 [hwnd=6099196 title=Skylight visible=True cloaked=0 rect=208,208,1296,828]"
+                     ]
+}

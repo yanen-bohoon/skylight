@@ -2,7 +2,7 @@
     "ok":  true,
     "target":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight",
     "version":  "0.5.0",
-    "backup":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight.rune-backup-20261224-135626",
+    "backup":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight.rune-backup-20261224-171752",
     "shortcuts":  [
                       "C:\\Users\\Administrator\\Desktop\\明窗.lnk",
                       "C:\\Users\\Administrator\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\明窗.lnk"

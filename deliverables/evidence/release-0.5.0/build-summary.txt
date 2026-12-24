@@ -1,20 +1,22 @@
-# b7-build-release.ps1 构建结果
+# b7-build-release.ps1 构建结果（窗口不显示修复后，sourceHead=55e57cd）
 # 命令: powershell -NoProfile -ExecutionPolicy Bypass -File deliverables\rune-prototype\scripts\b7-build-release.ps1 -OutRoot 'D:\rune-050-release'
+# 工作区: main @ 55e57cd4f1874979f2463450bbe38e623f64af99，git status 干净
 # 完整 JSON 见 b7-build.json；日志关键行：
-#   Finished `release` profile [optimized] target(s) in 3m 15s
-#   added 37 packages in 28s
+#     Finished `release` profile [optimized] target(s) in 2m 17s
+#     added 37 packages in 21s
+#   脚本内部已调用 scripts/dx12/prepare.ps1（.rune 已导出）
 
 ok=true
 packageRoot="D:\\rune-050-release\\明窗 0.5.0 正式包"
 payload="D:\\rune-050-release\\明窗 0.5.0 正式包\\payload"
 manifest="D:\\rune-050-release\\明窗 0.5.0 正式包\\package-manifest.json"
 fileCount=1049
-totalBytes=183150379
+totalBytes=183151403
 exe="D:\\rune-050-release\\明窗 0.5.0 正式包\\payload\\明窗.exe"
-exeSha256="2fd703bd6a444b8d79851cbb8a940361f57b901a38d63f2bb8f29ee021f769e4"
+exeSha256="814df0d413f4935e8f2d6212a97f23847cc4d2deb09a64bc2143c84635338bb4"
 nodeVersion="v24.15.0"
 nodeExeSha256="3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5"
 productionModules=19
-sourceHead="120ea5a742b87814d121618579bcf88d9cc97fef"
+sourceHead="55e57cd4f1874979f2463450bbe38e623f64af99"
 sourceDirty=false
-seconds=252.381
+seconds=204.029

@@ -1,0 +1,35 @@
+# 隔离真实窗口实测（已安装 明窗.exe；不接真机、不碰真实用户数据）
+# 环境: SKYLIGHT_HOME=<隔离目录>; SKYLIGHT_STARTUP_METRICS=1; SKYLIGHT_STDERR_LOG=1
+# 脚本: run-debug.ps1（本目录副本）：EnumWindows + IsWindowVisible + IsIconic + GetWindowClassNameW + DwmGetWindowAttribute(DWMWA_CLOAKED=14) 轮询窗口；
+#       到 first_frame_presented 后等 2500ms 再枚举；只 Stop-Process 启动的 Rune pid；等待隔离 Host 在 45s keep-alive 后空闲退出。
+
+## 1) 冷启动（新隔离 home，Host 尚未就绪 → 2s 超时路径）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'D:\skylight-window-test\run-debug.ps1' -InstalledDir 'C:\Users\Administrator\AppData\Local\Programs\Skylight' -HomeDir 'D:\skylight-diag-home' -WorkDir 'D:\skylight-window-test\installed-cold' -WaitMs 9000
+# 原始结果: installed-cold/result.json；stderr: installed-cold/stderr.log
+# pid=40972 hostPid=47356 killedRune=true runeExited=true hostExited=true
+# RuneWindow hwnd=6099196 title=Skylight visible=True minimized=False cloaked=0 rect=208,208,1296,828
+# STARTUP_METRICS event=layout_restored ms=119.403
+# STARTUP_METRICS event=ui_ready ms=939.011 ms=939.007
+# STARTUP_METRICS event=window_shown ms=2000.333 reason=timeout ui_ready_ms=939.007 elapsed_ms=2000.287 cursor=win32-idc-appstarting
+# STARTUP_METRICS event=interactive_ready ms=2073.227 reason=timeout confirmed=false window_shown=true
+# STARTUP_METRICS event=first_frame_presented ms=2252.270
+# STARTUP_METRICS event=host_ready ms=2510.923 version=0.5.0
+# STARTUP_METRICS event=sessions_confirmed ms=2640.217 count=0
+# 首次枚举到 visible=True 的时刻: t=2959.5ms（进程启动起算）
+
+## 2) 暖启动（同一隔离 home 先拉起 Host，再启动 Rune → sessions_confirmed 路径）
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File 'D:\skylight-window-test\run-debug.ps1' -InstalledDir 'C:\Users\Administrator\AppData\Local\Programs\Skylight' -HomeDir 'D:\skylight-diag-home-warm' -WorkDir 'D:\skylight-window-test\installed-warm' -WaitMs 9000 -Prewarm
+# 原始结果: installed-warm/result.json；stderr: installed-warm/stderr.log
+# pid=45504 hostPid=47916 killedRune=true runeExited=true hostExited=true
+# RuneWindow hwnd=59115550 title=Skylight visible=True minimized=False cloaked=0 rect=208,208,1296,828
+# STARTUP_METRICS event=layout_restored ms=44.119
+# STARTUP_METRICS event=host_ready ms=500.178 version=0.5.0
+# STARTUP_METRICS event=sessions_confirmed ms=538.975 count=0
+# STARTUP_METRICS event=ui_ready ms=580.417 ms=580.413
+# STARTUP_METRICS event=window_shown ms=621.905 reason=sessions_confirmed ui_ready_ms=580.413 elapsed_ms=621.881 cursor=win32-idc-appstarting
+# STARTUP_METRICS event=interactive_ready ms=663.705 reason=sessions_confirmed confirmed=true window_shown=true
+# STARTUP_METRICS event=first_frame_presented ms=761.711
+# 首次枚举到 visible=True 的时刻: t=1880.8ms（含 prewarm 准备时间；Rune 自身 window_shown=621.905ms）
+
+## 3) 结束后进程核对（after-all）
+# 无 明窗.exe / rune-test.exe / 已安装 Host app\main.mjs；仅既有 MCP 代理 33600、22504。

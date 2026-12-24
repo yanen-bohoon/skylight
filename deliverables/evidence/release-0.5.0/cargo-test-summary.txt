@@ -1,0 +1,9 @@
+# Rust 单测（窗口显示修复）
+# 工作目录: deliverables/rune-prototype/app
+# 命令: C:\Users\Administrator\.cargo\bin\cargo.exe test --target-dir D:\rune-target
+# 结果（原始日志 D:\rune-test-050-window.log，UTF-16LE）:
+running 183 tests
+test tests::hidden_window_is_ui_ready_on_first_poll_and_shows_when_confirmed_without_encoded_frame ... ok
+test tests::hidden_window_shows_on_two_second_timeout_without_confirmation_or_encoded_frame ... ok
+test tests::late_first_poll_marks_ui_ready_and_shows_on_timeout_without_encoded_frame ... ok
+test result: ok. 182 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.93s

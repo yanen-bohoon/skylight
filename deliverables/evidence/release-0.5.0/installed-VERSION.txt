@@ -1,8 +1,8 @@
 product=Skylight
 version=0.5.0
-sourceHead=120ea5a742b87814d121618579bcf88d9cc97fef
+sourceHead=55e57cd4f1874979f2463450bbe38e623f64af99
 sourceDirty=False
-builtAt=2026-12-24T13:55:10.9233989+08:00
+builtAt=2026-12-24T17:17:21.0851696+08:00
 nodeVersion=v24.15.0
 nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
 nodeLicenseSha256=8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c

@@ -2,8 +2,8 @@
     "product":  "Skylight",
     "version":  "0.5.0",
     "packageName":  "明窗 0.5.0 正式包",
-    "builtAt":  "2026-12-24T13:55:30.2333169+08:00",
-    "sourceHead":  "120ea5a742b87814d121618579bcf88d9cc97fef",
+    "builtAt":  "2026-12-24T17:17:34.9230562+08:00",
+    "sourceHead":  "55e57cd4f1874979f2463450bbe38e623f64af99",
     "sourceDirty":  false,
     "nodeVersion":  "v24.15.0",
     "nodeExeSha256":  "3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5",
@@ -2428,7 +2428,7 @@
                   {
                       "path":  "payload/node_modules/cpu-features/build/binding.sln",
                       "bytes":  1753,
-                      "sha256":  "dceb945faa31ae73bc1962ca072c150bc684ee835db261206640bcb5a2237b0e"
+                      "sha256":  "9a8c94cfd9d9f0bb919c0842b280c594c75910aa622fa3021e7190fc65afa664"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/config.gypi",
@@ -2448,7 +2448,7 @@
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/cpu_features.sln",
                       "bytes":  861,
-                      "sha256":  "d19e0c5d523fcb5777d1d3e61557aefaab1b1c721a2b850ebcf3ced66c20f453"
+                      "sha256":  "c03306fc20371d6c502b1f54283e8f975773e0e534147eab5b18d2854874788d"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/cpu_features.vcxproj",
@@ -2508,97 +2508,97 @@
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/filesystem.obj",
                       "bytes":  11085,
-                      "sha256":  "8f2b9e482220a5f7ee299c2bec75d2103688796af20f8ea12fd34302f80515ae"
+                      "sha256":  "629e9271dc40f76f02b8bbf189f2dc7291caa4c7b84a2eb125a3d4af110fb3df"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_aarch64_linux_or_android.obj",
                       "bytes":  5535,
-                      "sha256":  "f8f7249ae2d96d8f12a613b92275c227e12c5fa091966561bb038215580d2d49"
+                      "sha256":  "33274ab3519ad8eae15914fda60eb5c23ac6c8268ac35ec401828b9b68eea277"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_aarch64_macos_or_iphone.obj",
                       "bytes":  5532,
-                      "sha256":  "76c58a35a532d243e18d9b71537cc88dba27f21249c883846313b0321dd96e4e"
+                      "sha256":  "6ad4fb3013edd86754e71eff494a4cd321bfb8b54b7f2343ce718d0b08403e1c"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_aarch64_windows.obj",
                       "bytes":  5500,
-                      "sha256":  "071915a587c94a73c64e54afa88313aa685c116492e42043c2e23b6ea9256a28"
+                      "sha256":  "e385f68d964816f75bd399cabf4708512aa10f878217a28ebc1fab3fe51e8aa9"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_arm_linux_or_android.obj",
                       "bytes":  5519,
-                      "sha256":  "b56009910ba1f0b8334f437d83ddc860488f8954be4c1814ede353557b9df406"
+                      "sha256":  "29c1eb2bd283d5ad220bcf1dc5fc7ec6c0b35f0a3d2fe0d54bdfe6e35829b26d"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_mips_linux_or_android.obj",
                       "bytes":  5522,
-                      "sha256":  "f1fe3f0a4ad1a054317db357dd115604e17c30eef731beec3c02d69422f81495"
+                      "sha256":  "e5ccb8e91ad7d27dd239fc758ff4dbff56431492b4c2a226c904bb48c0040e3b"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_ppc_linux.obj",
                       "bytes":  5474,
-                      "sha256":  "b478e4ece11c4dbb8b5edf153d5c2a44344fc80554b083aa773c3500405a579f"
+                      "sha256":  "8a21a13da79c01c0556c1f2014550bbaccf9dc5e705d9b19e8a584a4ef2e74d6"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_x86_freebsd.obj",
                       "bytes":  5484,
-                      "sha256":  "05cb5038dfe8f59a1c9e2d00d587ff4d6652a91215666bb98e25bb4d8cb896e8"
+                      "sha256":  "2980b303a1d50cc32f5a0840e005afc06553d054a5dc30a6a66418a484507118"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_x86_linux_or_android.obj",
                       "bytes":  5519,
-                      "sha256":  "2f0f9d0c459a2a194120bbdfd30004ab545d50bb97b654b77d45f17dd6d605fb"
+                      "sha256":  "29387636cdffc195a1669d2838e1d3fa8bbbfe844a961e3649058e8c61d3565e"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_x86_macos.obj",
                       "bytes":  5474,
-                      "sha256":  "f175e9adc2223d272c0f9d57a2ffd496dc9e076629e7d85212500f68900683bc"
+                      "sha256":  "bab1c2200c7b754a2a6cd35971a8a3b972766d4c8783b80eba5705c1b7f2daaa"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/impl_x86_windows.obj",
                       "bytes":  256260,
-                      "sha256":  "bc99e6d3847850ac07aa9671e8ccc5306df8fb76086582f0d46937af4eadff93"
+                      "sha256":  "8c8da0de4a48357cd14612b11575a8a5d592a747514469afde4cc4453489dea5"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/stack_line_reader.obj",
                       "bytes":  95108,
-                      "sha256":  "f366152d863df0073518d4b548fce646e0d8db4f8e63a36264dd8dc8b39ed898"
+                      "sha256":  "e48dacc0ae9302000684494baeabcf8bdb08be94b8c6aaebf42ed8771058012b"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/deps/cpu_features/src/string_view.obj",
                       "bytes":  28803,
-                      "sha256":  "ad1ddf056b98ff8749075238e45a221ab3f41811dfd241f4a8f1b3e76e0c09e2"
+                      "sha256":  "cb24f8f59c6ce3d33170ac6461a9d5e56a17fd83344de6dcb1bd778d1c8b2629"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/deps/cpu_features/Release/obj/cpu_features/win_delay_load_hook.obj",
                       "bytes":  96135,
-                      "sha256":  "89a7c63dfc036847aad11eb716040aa86d86c8b7f2ee67c2f44750f84b0cf0fb"
+                      "sha256":  "8116b999e4a0d635feee59e5b5797877c0511b46576ddab71cab5773df8329f8"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/cpu_features.lib",
                       "bytes":  549622,
-                      "sha256":  "8e33b55274428ad6a237ab9e5fd501b7fe2ed8964e2f7d60b308207a08846a1c"
+                      "sha256":  "dc2395564a07b88fc53ddb21443539651e10ab74af4ce91e9e9eaf1991681f57"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/cpufeatures.iobj",
                       "bytes":  656898,
-                      "sha256":  "cb5bc1834f9b288db3c7cc818a0b5504400b38374bdec46b72606b63e5db2e0c"
+                      "sha256":  "c0a6cd480f5c30a1589dd9372de97da79bf8ced0f22a753d510b6d298ba85a91"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/cpufeatures.ipdb",
                       "bytes":  189728,
-                      "sha256":  "b04f86122c7c662b33a3fbbae09a65d477f4d26f285d1991a1ee5371f263dd8d"
+                      "sha256":  "3aa2070ec514460b62a064eba3c80bf91ea83054bfb27d28d352c85756eb2dd0"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/cpufeatures.node",
                       "bytes":  172032,
-                      "sha256":  "bcf94e65d40bdd4a2009f14326821f20d68436fadc7ef97fa425b62732aa4626"
+                      "sha256":  "e5e27b2c465ca03f7e8c5c8f399e4129cf16f635882df5cbc861ba184c0f0de9"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/cpufeatures.pdb",
                       "bytes":  4796416,
-                      "sha256":  "aaa7dbf13800e2b3dfbd65e418b2022660f6eb15adeb63498def780e5558326e"
+                      "sha256":  "a15dab4a34991971e935ffd6b623785bc4233decd185e7bdf767b631acc730a8"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/obj/cpufeatures/cpufeatures.node.recipe",
@@ -2653,12 +2653,12 @@
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/obj/cpufeatures/src/binding.obj",
                       "bytes":  2680930,
-                      "sha256":  "5c78db0640d717b2f423540656f79445bebc5050a3f636d71fe9b5b7a39566d8"
+                      "sha256":  "207198c2c6a4198e578c504ecdadb1643aa0ee76c0d44f16a2abc2f6bdfbe931"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/build/Release/obj/cpufeatures/win_delay_load_hook.obj",
                       "bytes":  96102,
-                      "sha256":  "8f8f23f21b1020a8e191fbb507844fc9117a93ba5a633a8a2f2c3e69e7fbdbe5"
+                      "sha256":  "9c4e608bfd7accc405bb96973724b0bee63d4556e1cf21f61365803636b3270c"
                   },
                   {
                       "path":  "payload/node_modules/cpu-features/buildcheck.gypi",
@@ -4288,7 +4288,7 @@
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/obj/sshcrypto/src/binding.obj",
                       "bytes":  2889215,
-                      "sha256":  "0c24385cb00322545f5dc5ba0e55af314d70c879125fdd0c6104b3edd7e5698f"
+                      "sha256":  "6dc5e1b030c87da28334103ddfb06746b7473f2de0272829c8c68d1161b77210"
                   },
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/obj/sshcrypto/sshcrypto.node.recipe",
@@ -4343,7 +4343,7 @@
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/obj/sshcrypto/win_delay_load_hook.obj",
                       "bytes":  95980,
-                      "sha256":  "43379e1d443b098e45bf8ebb5be2651e704628c38b300d2dd0c80abcaf9b3414"
+                      "sha256":  "6f5d27f1290fe0ad33ef5a1798d6e6dec17a8b379ac2d9986f843f0f85ec22f6"
                   },
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.exp",
@@ -4353,12 +4353,12 @@
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.iobj",
                       "bytes":  669308,
-                      "sha256":  "652cc5b05797ed987a4625c02987c4fa8c4bdca6328ddaf932fcc793ebeb1a10"
+                      "sha256":  "89ff2778aeeff6fc0a414a32a52557e3f2dcefa3fffd27e473d3c576909b9605"
                   },
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.ipdb",
                       "bytes":  195200,
-                      "sha256":  "59b610ddc0fb6c534a38cf1529d2b3a70d16f3ebf19b3ba798253f91e9fd3eee"
+                      "sha256":  "fa6fed5692b30b29414c6f5e84ca3e1d58cb8aa80b48b64fd17db013807f0c5e"
                   },
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.lib",
@@ -4368,12 +4368,12 @@
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.node",
                       "bytes":  188416,
-                      "sha256":  "8d58b18d0992d7fb019ecfd03443fff2ed590032dd6ffb670a7d03222595eedf"
+                      "sha256":  "77b2bbe66816d8be0f760f8c339b487eafb4419a541b6d118e2598c3cb8b0101"
                   },
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/Release/sshcrypto.pdb",
                       "bytes":  4755456,
-                      "sha256":  "f08f2a53f8035a8a45783e870fcea01e28aa51056a9367a00764ef37149b875c"
+                      "sha256":  "7bbd2bc9a48c9b283d2dd066782e29bc3886ed5832cc70ea8785510ba559601a"
                   },
                   {
                       "path":  "payload/node_modules/ssh2/lib/protocol/crypto/build/sshcrypto.vcxproj",
@@ -5233,12 +5233,12 @@
                   {
                       "path":  "payload/VERSION",
                       "bytes":  326,
-                      "sha256":  "c406164d0bd921d38a49e0e0090c46d7bc06a97a352f6e64a09ea60e2f90c416"
+                      "sha256":  "3154e9a21bcf70cbb5cd38322bad103ebf0051ab69956db4e226c02f31215a2e"
                   },
                   {
                       "path":  "payload/明窗.exe",
-                      "bytes":  52785664,
-                      "sha256":  "2fd703bd6a444b8d79851cbb8a940361f57b901a38d63f2bb8f29ee021f769e4"
+                      "bytes":  52786688,
+                      "sha256":  "814df0d413f4935e8f2d6212a97f23847cc4d2deb09a64bc2143c84635338bb4"
                   },
                   {
                       "path":  "README-安装与回滚.md",
@@ -5257,5 +5257,5 @@
                   }
               ],
     "fileCount":  1049,
-    "totalBytes":  183150379
+    "totalBytes":  183151403
 }

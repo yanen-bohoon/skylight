@@ -1,0 +1,34 @@
+{
+    "exe":  "C:\\Users\\Administrator\\AppData\\Local\\Programs\\Skylight\\明窗.exe",
+    "workDir":  "D:\\skylight-window-test\\installed-warm",
+    "home":  "D:\\skylight-diag-home-warm",
+    "pid":  45504,
+    "hostPid":  47916,
+    "killedRune":  true,
+    "runeExited":  true,
+    "hostExited":  true,
+    "firstVisible":  "t=1880.8 alive=True runeWindows=1 visibleRune=1 [hwnd=59115550 title=Skylight visible=True cloaked=0 rect=208,208,1296,828]",
+    "firstFramePresentedObservedAt":  "t=1880.8 alive=True runeWindows=1 visibleRune=1 [hwnd=59115550 title=Skylight visible=True cloaked=0 rect=208,208,1296,828]",
+    "windowsFinal":  [
+                         {
+                             "hwnd":  59115550,
+                             "class":  "RuneWindow",
+                             "title":  "Skylight",
+                             "visible":  true,
+                             "minimized":  false,
+                             "cloaked":  0,
+                             "left":  208,
+                             "top":  208,
+                             "width":  1296,
+                             "height":  828
+                         }
+                     ],
+    "stderr":  "STARTUP_METRICS event=startup_cursor_busy ms=0.065 cursor=win32-idc-appstarting\nrune: GPU \"AMD Radeon R5 430\" (wgpu; Dx12, DiscreteGpu): the GPU driving the primary display\nSTARTUP_METRICS event=layout_restored ms=44.119 restored=false tabs=0 selected= sidebar_open=true width=302 split= vertical=false window=1280x820\nSTARTUP_METRICS event=host_ready ms=500.178 version=0.5.0\nSTARTUP_METRICS event=sessions_confirmed ms=538.975 count=0 selected= tabs=0\nSTARTUP_METRICS event=ui_ready ms=580.417 ms=580.413\nSTARTUP_METRICS event=window_shown ms=621.905 reason=sessions_confirmed ui_ready_ms=580.413 elapsed_ms=621.881 cursor=win32-idc-appstarting\nSTARTUP_METRICS event=interactive_ready ms=663.705 reason=sessions_confirmed confirmed=true window_shown=true\nSTARTUP_METRICS event=first_frame_presented ms=761.711\n",
+    "stdout":  "",
+    "timelineTail":  [
+                         "t=1104.5 alive=True runeWindows=0 visibleRune=0",
+                         "t=1462.3 alive=True runeWindows=1 visibleRune=0 [hwnd=59115550 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=1632.5 alive=True runeWindows=1 visibleRune=0 [hwnd=59115550 title=Skylight visible=False cloaked=0 rect=208,208,1296,828]",
+                         "t=1880.8 alive=True runeWindows=1 visibleRune=1 [hwnd=59115550 title=Skylight visible=True cloaked=0 rect=208,208,1296,828]"
+                     ]
+}
