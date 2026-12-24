@@ -1,0 +1,86 @@
+# 明窗设备生命周期第三阶段证据摘要
+
+## 12 KB MCP 描述预算实测
+JSON.stringify(TOOLS) bytes = 12241 / 12288, tools = 17 PASS
+
+## 守卫 37/37（encoding 6 + architecture 31，最终状态）
+ℹ tests 37
+ℹ pass 37
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 79565.369185
+
+## S3-01..S3-07 集中验收（最终状态，7/7）
+✔ S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次唤醒 → wakeups:4、cycles.complete:3、逐条可回溯行/字节证据 (2040.457682ms)
+✔ S3-02 上下文变化恢复：按 project+stableId/time/sinceSeq 只取新增；过期/截断显式且 Host 重启后可读 (1198.710072ms)
+✔ S3-03 掉电 + COM7→COM9 迁移 + 烧录 + 启动日志串入同一时间线；不同设备不合并，冲突记 ambiguous (2238.553062ms)
+✔ S3-04 关键字等待：行游标/上下文/断线续等/丢行缺口/超时/游标过期正确，且不建会话不写设备；按 EvidenceRef 取回归档 (1780.081166ms)
+✔ S3-05 多设备关联观察：≤8 设备独立时间线、项目隔离无串扰、超限如实拒绝 (2239.672032ms)
+✔ S3-06 固件指纹与烧录历史：同 SHA 多次保留、不同 SHA 区分、unknown 保留且不计成功并列 unverified (1666.137224ms)
+✔ S3-07 阶段二 unknown 进入时间线后禁止自动重试端到端闭环；Host 重启后时间线仍可读；旧开关/预算/只读零请求 (1098.553516ms)
+ℹ tests 7
+ℹ pass 7
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 14167.014652
+
+## 阶段二验收（20/20）
+ℹ tests 20
+ℹ pass 20
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 8084.015287
+
+## 阶段一/二返工回归（58/58）
+ℹ tests 58
+ℹ pass 58
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 32374.187851
+
+## 关联回归（serial-service/serial-session/log-archive/log-persister/raw-log/ssh-storage/mcp-proxy/host-server 等，106/106）
+ℹ tests 106
+ℹ pass 106
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 6356.62292
+
+## host-contract（42/42）
+ℹ tests 42
+ℹ pass 42
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 4476.054268
+
+## npm test 基线（361b647）
+ℹ tests 2162
+ℹ pass 2144
+ℹ fail 8
+ℹ skipped 10
+ℹ duration_ms 600105.676921
+基线红项：
+✖ client.js generated regions match their client-src sources (261.679398ms)
+✖ 阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默认路径 300s 深睡不提前取消 (813.241093ms)
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (5.6799ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.6959ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.7755ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.6848ms)
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (6.0251ms)
+✖ icon.svg is a small, well-formed SVG asset (6.145099ms)
+
+## npm test 最终全量（第三阶段改动后）
+ℹ tests 2169
+ℹ pass 2152
+ℹ fail 7
+ℹ skipped 10
+ℹ duration_ms 532279.618876
+最终红项（均为基线既有红项）：
+✖ client.js generated regions match their client-src sources (277.964155ms)
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (4.4023ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.5073ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.5817ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.4335ms)
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (2.1244ms)
+✖ icon.svg is a small, well-formed SVG asset (3.2011ms)
+
+结论：总数 2162→2169（+7 新验收），通过 2144→2152，失败 8→7（无新增红；基线中 阻断2 本次通过，余 7 项均为基线既有）。
