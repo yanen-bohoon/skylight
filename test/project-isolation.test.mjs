@@ -107,7 +107,12 @@ function createSerialService() {
   const events = [];
   let nextSerial = 0;
   let nextSsh = 0;
+  const ports = [
+    { path: 'COM1', stableId: 'USB\\TEST\\COM1' },
+    { path: 'COM2', stableId: 'USB\\TEST\\COM2' },
+  ];
   const service = new SerialLogService({
+    catalog: { list: async () => ports },
     createSession: (options) => fakeSerialSession(options, events),
     createSshTerminalSession: (options) => fakeTerminalSession(options),
     idFactory: () => `serial-${++nextSerial}`,

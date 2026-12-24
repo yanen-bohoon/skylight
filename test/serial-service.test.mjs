@@ -559,6 +559,7 @@ test('SerialLogService: open rethrows normalized port errors instead of swallowi
 test('SerialLogService: withFlashSuspended owns suspend, output, workflow events and resume', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   await service.open({ path: 'COM1', baudRate: 115200 });
@@ -584,6 +585,7 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
 test('SerialLogService: withFlashSuspended resumes when the work throws', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   await service.open({ path: 'COM1', baudRate: 115200 });
@@ -601,6 +603,7 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
 test('SerialLogService: withFlashSuspended parks a lost device instead of resuming it', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   await service.open({ path: 'COM1', baudRate: 115200 });
@@ -618,6 +621,7 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
 test('SerialLogService: withFlashSuspended rewrites a successful result when resume fails', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   const session = await service.open({ path: 'COM1', baudRate: 115200 });

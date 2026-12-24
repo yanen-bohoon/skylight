@@ -724,7 +724,7 @@ fn dropdown_data(s: &State, id: crate::DropdownId) -> (&'static str, f32, Vec<Dr
 }
 
 /// 统一持久会话的端口选择：写 path/name/stableId/kind 并重置 baudRate；
-/// 自动恢复是会话固有能力，不再由 presencePolicy / autoReconnect 开关控制。
+/// 自动恢复是会话固有能力，不再由旧开关控制。
 fn select_new_session_port(s: &mut State, port: Option<&host_source::PortInfo>, value: &str) {
     if let Some(port) = port {
         s.new_session_port = port.path.clone();
@@ -7762,7 +7762,7 @@ pub(crate) fn submit_new_session(s: &mut State) {
     let path = s.new_session_port.trim().to_string();
     let name = s.new_session_name.text.trim().to_string();
     // 统一持久会话：path 必填，strong stableId 可选（用于跨 COM 重连）；
-    // 旧的 presencePolicy/strict/intermittent 输入不再产生分支。
+    // 输入校验只按当前契约；旧开关不再产生分支。
     if path.is_empty() {
         s.new_session_error = Some(crate::SessionError::validation("COM port path is required"));
         return;

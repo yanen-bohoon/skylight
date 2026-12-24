@@ -96,7 +96,7 @@ const REQUIRED = {
   ssh_open: ['project', 'host', 'username'],
   ssh_exec: ['project', 'sessionId', 'command'],
   ssh_close: ['project', 'sessionId'],
-  serial_flash: ['project', 'action'],
+  serial_flash: ['project', 'action', 'sessionId'],
   serial_wait: ['project'],
   serial_raw_read: ['project', 'sessionId'],
   debug_session: ['project', 'action'],
@@ -181,7 +181,7 @@ test('schema: withProject puts project first without mutating the source schema'
   );
   assert.equal(flash.inputSchema.additionalProperties, false);
   assert.ok(!Object.hasOwn(FLASH_PARAMETERS.properties, 'project'), 'FLASH_PARAMETERS 保持 L0 原样');
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action']);
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action', 'sessionId']);
 });
 
 test('tools: explicit project is required and validated on every tool', () => {
@@ -835,7 +835,7 @@ test('errors: cli/* never appears in an MCP result', async () => {
     ssh_open: { host: 'dev.example', username: 'dev' },
     ssh_exec: { sessionId: 's1', command: 'ls' },
     ssh_close: { sessionId: 's1' },
-    serial_flash: { action: 'probe' },
+    serial_flash: { action: 'probe', sessionId: 's1' },
     serial_wait: { sessionId: 's1' },
     serial_raw_read: { sessionId: 's1' },
   };

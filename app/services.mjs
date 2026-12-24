@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { listPorts } from '../host/port-catalog.js';
+import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
@@ -37,84 +37,19 @@ import { SshTerminalArchiveStore } from '../host/ssh-terminal-archive.js';
 /**
  * 端口目录：`ports.list` 与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
  *
+ * 扫描缓存/节流/严格新鲜度统一由 `host/port-catalog.js` 的 `createPortCatalog` 维护：
+ * `list` 供读口、`discover` 供打开/重连、`verify` 供烧录执行前检查（必须看到调用之后
+ * 启动且成功的扫描；错误、取消、过旧结果都拒绝）。
+ *
  * `serialport` 在第一次枚举时才被加载（`SerialPort.list`），所以主机起得来不需要插着设备。
  */
-function createPortCatalog() {
-  // 端口目录共享扫描：ports.list、会话打开与离线重连共用同一轮 SerialPort.list。
-  // 最小间隔 250ms 强制生效；`discover` 需要新鲜结果时等待下一轮（合并所有调用方），
-  // 绝不返回过期缓存。
-  const MIN_INTERVAL_MS = 250;
-  let inflight = null;
-  let lastAt = -Number.POSITIVE_INFINITY;
-  let lastPorts = null;
-  let scheduled = null;
-  let scanTimer = null;
-  let resolveScheduled = null;
-  const rawList = ({ signal } = {}) => import('serialport').then(({ SerialPort }) => listPorts({ list: () => SerialPort.list(), signal }));
-  const scanOnce = ({ signal } = {}) => {
-    if (inflight !== null) return inflight;
-    const flight = (async () => {
-      try {
-        return await rawList({ signal });
-      } catch {
-        return lastPorts ?? [];
-      }
-    })().then((ports) => {
-      lastAt = Date.now();
-      lastPorts = ports;
-      return ports;
-    }).finally(() => {
-      inflight = null;
-    });
-    inflight = flight;
-    return flight;
-  };
-  const scheduleFresh = (delayMs, options) => {
-    if (scheduled !== null) return scheduled;
-    if (delayMs <= 0 || typeof setTimeout !== 'function') return scanOnce(options);
-    const promise = new Promise((resolve) => {
-      resolveScheduled = resolve;
-      scanTimer = setTimeout(() => {
-        scanTimer = null;
-        const done = resolveScheduled;
-        resolveScheduled = null;
-        const flight = inflight ?? scanOnce(options);
-        flight.then(
-          (ports) => { scheduled = null; done?.(ports); },
-          () => { scheduled = null; done?.(lastPorts ?? []); },
-        );
-      }, delayMs);
-      scanTimer.unref?.();
-    });
-    scheduled = promise;
-    return promise;
-  };
-  return {
-    list(options = {}) {
-      if (inflight !== null) return inflight;
-      const elapsed = Date.now() - lastAt;
-      if (lastPorts !== null && elapsed >= 0 && elapsed < MIN_INTERVAL_MS) return Promise.resolve(lastPorts);
-      return scanOnce(options);
+function createProductionPortCatalog() {
+  return createPortCatalog({
+    list: async () => {
+      const { SerialPort } = await import('serialport');
+      return listPorts({ list: () => SerialPort.list() });
     },
-    discover(options = {}) {
-      if (inflight !== null) return inflight;
-      const elapsed = Date.now() - lastAt;
-      if (lastPorts !== null && elapsed >= 0 && elapsed < MIN_INTERVAL_MS) {
-        return scheduleFresh(MIN_INTERVAL_MS - elapsed, options);
-      }
-      return scanOnce(options);
-    },
-    dispose() {
-      if (scanTimer !== null) {
-        clearTimeout(scanTimer);
-        scanTimer = null;
-      }
-      const done = resolveScheduled;
-      resolveScheduled = null;
-      scheduled = null;
-      done?.([]);
-    },
-  };
+  });
 }
 
 /**
@@ -184,7 +119,7 @@ export function createHostServices({
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
   }
 
-  const portCatalog = catalog ?? createPortCatalog();
+  const portCatalog = catalog ?? createProductionPortCatalog();
 
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
   //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。

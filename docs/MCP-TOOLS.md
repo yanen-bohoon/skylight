@@ -413,7 +413,8 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
 | `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` |
-| `portPath` | string | 否 | 活动会话路径 | 串口路径，如 `"COM7"` |
+| `sessionId` | string | 是 | — | 本项目内显式会话 id；锁定唯一目标，缺失即拒绝 |
+| `portPath` | string | 否 | 会话路径 | 串口路径，如 `"COM7"`；给出时必须与 `sessionId` 的会话路径一致 |
 | `firmwarePath` | string | 条件 | — | 固件路径；`plan` / `flash` 必填 |
 | `offset` | string | 条件 | — | 显式烧录偏移（如 `"0x10000"`）；`plan` / `flash` 必填，**从不推断** |
 | `expectedChip` | string | 否 | — | 期望的 esptool 芯片名，如 `esp32s3`；提供时做不匹配检查 |
@@ -456,8 +457,8 @@ verification: "passed" | "skipped" | null, stdout, stderr, outputTruncated }`
 **示例**
 
 ```json
-serial_flash({ "project": "demo", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
 ```
 
 ### serial_wait
@@ -603,9 +604,9 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 ### 烧录 probe → plan → flash
 
 ```json
-serial_flash({ "project": "demo", "action": "probe" })
-serial_flash({ "project": "demo", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "probe" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
 ```
 
 ### 原始字节分页

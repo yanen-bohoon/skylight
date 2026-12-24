@@ -1708,7 +1708,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   for (const [name, check] of Object.entries(paramsBlock)) {
     assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
   }
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 里唯一的必填项原样生效（不给就由 flash-tool 报 flash/invalid-plan）');
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action', 'sessionId'], 'PARAMETERS 必填项原样生效（缺 action/sessionId 由 flash-tool 拒绝）');
   assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
 
   // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。

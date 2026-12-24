@@ -264,6 +264,8 @@ export class SerialSession {
   #reconnectGeneration = 0;
   #manualClose = false;
   #closing = false;
+  // 成功关闭是终态：之后再次 open() 必须拒绝，不能把关闭标志重置回可连接。
+  #closed = false;
   #suspendedForFlash = false;
   #absenceTimeoutMs = 0;
   #absenceTimer = null;
@@ -657,6 +659,28 @@ export class SerialSession {
   }
 
   /**
+   * 退出挂起窗口但不重开传输：烧录期间目标变更/关闭时由服务调用。
+   * 目录为空进入 `waiting-device`（自动恢复），身份冲突/不确定进入 `ambiguous`；
+   * 已关闭的会话只清理挂起标记，不产生迟到状态。
+   */
+  async abortFlashSuspension({ ambiguous = false, message = '烧录期间会话目标已变更或已关闭，已中止恢复', resolved = null } = {}) {
+    if (!this.#suspendedForFlash) return this.#state;
+    this.#suspendedForFlash = false;
+    if (this.#manualClose || this.#closing || this.#closed) return this.#state;
+    this.#flushFlashOutput();
+    this.#flush();
+    if (ambiguous) {
+      this.#enterAmbiguous(resolved ?? { matches: [] });
+      return this.#state;
+    }
+    this.#reconnectAttempt = 0;
+    this.#lossAnnounced = false;
+    this.#onlineAnnounced = false;
+    this.#enterWaitingDevice(message);
+    return this.#state;
+  }
+
+  /**
    * Reopen the transport after a flash operation. The session id, log buffer,
    * subscribers and WebSocket stay intact. On failure the session is preserved
    * in `waiting-device` with automatic recovery, or `ambiguous` if identity
@@ -852,12 +876,14 @@ export class SerialSession {
    * never guessed (the session enters `ambiguous`).
    */
   async open() {
+    if (this.#closed || this.#closing) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed`);
+    }
     if (ACTIVE_OPEN_STATES.includes(this.#state)) {
       throw new SerialSessionError('session/already-open', `Session ${this.id} is already open`);
     }
 
     this.#manualClose = false;
-    this.#closing = false;
     this.#suspendedForFlash = false;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
@@ -1150,6 +1176,7 @@ export class SerialSession {
     this.#stopStats();
     if (this.#state === 'disconnected' && this.#transport === null) {
       this.#closing = false;
+      this.#closed = true;
       this.#setState('disconnected');
       return;
     }
@@ -1169,6 +1196,7 @@ export class SerialSession {
     }
 
     this.#closing = false;
+    this.#closed = true;
     if (closingGeneration === this.#generation) this.#setState('disconnected');
   }
 

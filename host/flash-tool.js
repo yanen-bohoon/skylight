@@ -33,6 +33,10 @@ export { STREAM_TAIL_CHARS };
 const PROBE_LINE_MAX_CHARS = 8 * 1024;
 const ACTION_VALUES = FLASH_ACTION_VALUES;
 
+/** 错误码族只从 operation-result.js 的单一表判断，不在调用点内联前缀。 */
+const codeInFamily = (code, prefixes) => typeof code === 'string'
+  && prefixes.some((prefix) => code.startsWith(prefix));
+
 const TOOL_DESCRIPTION = FLASH_TOOL_DESCRIPTION;
 
 /**
@@ -646,11 +650,19 @@ function chipsMatch(actual, expected) {
   return normalize(actual) === normalize(expected);
 }
 
-async function runProbe({ args, processRunner, resolveEsptool, signal, output = null }) {
+async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null }) {
   const port = args.portPath ?? args.activePort;
   if (port === null) return failure('flash/invalid-plan', 'probe requires portPath or an active session');
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) return failure('flash/esptool-missing', 'esptool is not available');
+  // 异步解析工具完成后再核一次身份：解析器可能是异步的（默认也是 async 函数），
+  // 期间换设备/关闭/代次变化都不能把 chip_id 发给新目标。
+  if (typeof beforeRun === 'function') {
+    const allowed = await beforeRun();
+    if (allowed !== true) {
+      return failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止');
+    }
+  }
 
   const fields = createProbeFieldScanner();
   let result;
@@ -788,6 +800,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         resolveEsptool,
         signal,
         output: flash.output,
+        beforeRun: async () => await identityStillMatches(session, identity, flash),
       });
       if (!await identityStillMatches(session, identity, flash)) {
         return failure(DEVICE_WAIT_CODES.ambiguous, '探测期间设备身份或端口发生变化，已中止');
@@ -802,7 +815,11 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
       return result;
     }, { scope, sessionId: identity.id, identity });
   } catch (error) {
-    const code = error?.code === 'session/not-found' ? 'session/not-found' : 'flash/probe-failed';
+    const code = error?.code === 'session/not-found'
+      ? 'session/not-found'
+      : codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)
+        ? error.code
+        : 'flash/probe-failed';
     workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
     return failure(code, error instanceof Error ? error.message : String(error));
   }
@@ -915,6 +932,7 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
           resolveEsptool,
           signal: exec?.signal,
           output: flash.output,
+          beforeRun: async () => await identityStillMatches(session, identity, flash),
         });
         if (!probe.ok) {
           operationResult = probe;
@@ -1035,9 +1053,11 @@ async function runFlashOperation({ action, args, service, processRunner, fileSys
       ? 'flash/esptool-missing'
       : error?.code === 'session/not-found'
         ? 'session/not-found'
-        : typeof error?.code === 'string' && error.code.startsWith('port/')
-          ? 'flash/port-busy'
-          : 'flash/write-failed';
+        : codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)
+          ? error.code
+          : codeInFamily(error?.code, ERROR_CODE_FAMILIES.port)
+            ? 'flash/port-busy'
+            : 'flash/write-failed';
     workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
     return failure(code, error instanceof Error ? error.message : String(error));
   }
@@ -1090,8 +1110,8 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     // 唯一可信作用域：exec.scope 由动作面从验证后的令牌填入；绝不从 exec 的其它
     // 项目提示回退，否则默认桶会借执行上下文跨项目接管会话（P0-1）。
     const scope = trustedExecutionScope(exec);
-    if (scope.level !== 'project') {
-      return failure('session/scope-required', '烧录需要项目级可信作用域，禁止 global/session 作用域直接烧录');
+    if (scope === null || scope.level !== 'project') {
+      return failure('session/scope-required', '烧录需要项目级可信作用域，禁止 global/session/缺失作用域直接烧录');
     }
     const startTime = now();
 
@@ -1134,6 +1154,18 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         args: { ...values, portPath: port }, fileSystem, identity, port,
       });
       if (!built.ok) return built.result;
+      // 读固件/解析工具都是异步准备：完成后重新解析同一目标，关闭/换设备/同身份
+      // 重连（代次变化）都必须中止，不能把旧计划当成当前会话的答案。
+      const after = resolveTarget({ args: { sessionId: identity.id, portPath: port }, service, scope });
+      if (!after.ok) return after.result;
+      if (after.identity.id !== identity.id
+        || after.identity.stableId !== identity.stableId
+        || after.identity.generation !== identity.generation
+        || (port !== null && after.port !== null && after.port.toUpperCase() !== port.toUpperCase())
+        || after.identity.state === 'closed'
+        || after.identity.state === 'disconnected') {
+        return failure(DEVICE_WAIT_CODES.ambiguous, '计划准备期间设备身份或端口发生变化，已中止计划');
+      }
       return { ok: true, action: 'plan', sessionId: identity.id, ...built.value };
     }
 

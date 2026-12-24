@@ -11,12 +11,12 @@ const DEFAULT_TIMEOUT_MS = 60000;
 /** 烧录动作枚举：顺序与 `TOOL_ACTIONS` / `flash-tool` 的错误文案保持一致。 */
 export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'erase']);
 
-export const FLASH_TOOL_DESCRIPTION = 'Download firmware raw .bin to the caller\'s persistent session: probe, plan, flash to COM19 at 0x10000, or erase. optional sessionId/portPath pin the target; --no-verify; suspend/resume, default reset. Example: serial_flash({project:"d",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
+export const FLASH_TOOL_DESCRIPTION = 'Download firmware raw .bin to the caller\'s persistent session: probe, plan, flash to COM19 at 0x10000, or erase. required sessionId pins the target; optional portPath must match it; --no-verify; suspend/resume, default reset. Example: serial_flash({project:"d",sessionId:"serial-1",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
 
 export const FLASH_PARAMETERS = Object.freeze({
   type: 'object',
   additionalProperties: false,
-  required: ['action'],
+  required: ['action', 'sessionId'],
   properties: {
     action: {
       type: 'string',
@@ -25,11 +25,11 @@ export const FLASH_PARAMETERS = Object.freeze({
     },
     portPath: {
       type: 'string',
-      description: 'Explicit COM port of the target session; must match sessionId.',
+      description: 'Optional explicit COM port of the target session; must match sessionId.',
     },
     sessionId: {
       type: 'string',
-      description: 'Explicit session id in the caller project; pins the target.',
+      description: 'Required explicit session id in the caller project; pins the target.',
     },
     firmwarePath: {
       type: 'string',

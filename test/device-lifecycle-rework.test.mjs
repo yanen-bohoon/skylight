@@ -253,7 +253,7 @@ test('P0-2 烧录窗口内同一路径出现新身份：identity() 立刻作废�
   assert.equal(observed, null, '目录确认同路径换设备后窗口身份不再可信');
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
-  assert.equal(a.getState(), 'flashing', '已关闭/替换的会话不得被恢复成 connected');
+  assert.equal(a.getState(), 'ambiguous', '已关闭/替换的会话不得被恢复成 connected，退出挂起进入歧义等待人工处理');
   assert.equal(transports.length, 1, '没有为恢复再开新传输');
   await service.dispose();
 });
@@ -533,10 +533,11 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，�
   assert.equal(audits.length, 2, '失败且未绑定目标时审计记动作名，不冒充已绑定会话');
   assert.equal(audits[1].sessionId, 'serial.flash');
 
-  // 缺显式 sessionId：禁止默认最新会话。
+  // 缺显式 sessionId：MCP 参数契约先拒绝（sessionId 必填），工具层直调也会拒绝默认最新会话。
   const missingId = await callTool('serial_flash', { project: PROJECT_A, action: 'erase' });
   assert.equal(missingId.body.result.isError, true);
-  assert.equal(missingId.payload.error.code, 'flash/session-required');
+  assert.equal(missingId.payload.error.code, 'tool/invalid-arguments');
+  assert.match(missingId.payload.error.message, /sessionId/);
   assert.equal(calls.length, 1);
 
   // 旧开关通过 MCP 输入：工具参数层明确拒绝。

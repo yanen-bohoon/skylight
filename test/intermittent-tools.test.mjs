@@ -493,7 +493,7 @@ test('serial_flash: an offline (waiting-device) session fails with device/offlin
     sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/offline');
@@ -505,7 +505,7 @@ test('serial_flash: an offline (waiting-device) session fails with device/offlin
 test('serial_flash: probe on an ambiguous session fails with device/ambiguous and never touches esptool', async () => {
   const harness = createFlashHarness({ state: 'ambiguous' });
 
-  const result = await harness.tool.execute({ action: 'probe', sessionId: 'flash-session' }, {});
+  const result = await harness.tool.execute({ action: 'probe', sessionId: 'flash-session' }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -529,7 +529,7 @@ test('serial_flash: waitForDeviceMs waits for an intermittent device and then fl
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     waitForDeviceMs: 5000,
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, true);
   assert.equal(result.action, 'flash');
@@ -550,7 +550,7 @@ test('serial_flash: waitForDeviceMs times out with device/timeout before any por
     action: 'erase',
     sessionId: 'flash-session',
     waitForDeviceMs: 50,
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/timeout');
@@ -571,7 +571,7 @@ test('serial_flash: a device lost during the write returns flash/device-lost and
     sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/device-lost');
@@ -595,7 +595,7 @@ test('serial_flash: a device lost during the chip probe also reports flash/devic
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     expectedChip: 'esp32s3',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/device-lost');
@@ -611,7 +611,7 @@ test('serial_flash plan: an offline session fails with device/offline without bu
     sessionId: 'flash-session',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/offline');
@@ -621,7 +621,7 @@ test('serial_flash plan: an offline session fails with device/offline without bu
 test('serial_flash probe: an offline session is refused before suspending', async () => {
   const harness = createFlashHarness({ state: 'waiting-device' });
 
-  const result = await harness.tool.execute({ action: 'probe', sessionId: 'flash-session', portPath: 'COM7' }, {});
+  const result = await harness.tool.execute({ action: 'probe', sessionId: 'flash-session', portPath: 'COM7' }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/offline');

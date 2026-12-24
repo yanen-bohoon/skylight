@@ -170,7 +170,7 @@ test('场景 3 间歇重连：离线读历史、立即写错、wait 与 flash �
   });
   const flashResult = await flashTool.execute({
     action: 'flash', sessionId: id, firmwarePath: 'C:\\firmware.bin', offset: '0x10000', waitForDeviceMs: 20,
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
   assert.equal(flashResult.ok, false);
   assert.equal(flashResult.error.code, 'device/timeout');
   assert.equal(transports.length, 0, '两次超时都没有打开任何串口');

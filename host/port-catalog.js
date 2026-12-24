@@ -88,23 +88,230 @@ function toPortInfo(raw) {
 }
 
 function dedupePorts(ports) {
-  const seenPaths = new Set();
-  const seenPnpIds = new Set();
+  // 只折叠逐字段完全相同的重复枚举项。同一 path 上出现不同身份、或同一
+  // 身份出现在多个 path 上，都是必须保留给上层做安全判定的冲突信息——提前
+  // 丢弃会让 COM7 上的 A/B 或 COM7+COM8 上的 A 看起来像唯一目标。
+  const seen = new Set();
   const result = [];
 
   for (const port of ports) {
-    const pathKey = port.path.toUpperCase();
-    if (seenPaths.has(pathKey)) continue;
-    if (port.pnpId !== null) {
-      const pnpKey = port.pnpId.toUpperCase();
-      if (seenPnpIds.has(pnpKey)) continue;
-      seenPnpIds.add(pnpKey);
-    }
-    seenPaths.add(pathKey);
+    const key = [
+      port.path.toUpperCase(),
+      port.stableId.toUpperCase(),
+      port.pnpId === null ? '' : port.pnpId.toUpperCase(),
+      port.serialNumber === null ? '' : port.serialNumber.toUpperCase(),
+    ].join('\u0000');
+    if (seen.has(key)) continue;
+    seen.add(key);
     result.push(port);
   }
 
   return result;
+}
+
+/**
+ * 端口目录扫描缓存：全主机唯一的新鲜度/节流/合并实现。
+ *
+ * - `list()`：读口（ports.list / presence watch）。合并进行中的扫描，允许在
+ *   最小间隔内返回最近一次成功结果；扫描失败时**拒绝**，绝不把旧结果冒充新结果。
+ * - `discover()`：打开/重连/身份解析用的 fresh 轮。合并进行中的扫描；若最近一次
+ *   扫描仍在最小间隔内，等待下一轮共享扫描（不会各自触发枚举）。
+ * - `verify()`：执行前检查专用的严格轮。结果必须来自**调用之后启动**且成功的扫描：
+ *   不加入调用前已在进行的扫描，不返回缓存，错误、取消（dispose）或过旧结果一律拒绝。
+ * - `dispose()`：拒绝所有在飞/排队的调用方并停止定时器。
+ */
+export const DEFAULT_PORT_SCAN_INTERVAL_MS = 250;
+
+function disposedCatalogError() {
+  const error = new Error('port catalog has been disposed');
+  error.name = 'AbortError';
+  error.code = 'catalog/disposed';
+  return error;
+}
+
+function staleCatalogError() {
+  const error = new Error('port catalog scan started before the checkpoint');
+  error.code = 'catalog/stale';
+  return error;
+}
+
+export function createPortCatalog({
+  list,
+  minIntervalMs = DEFAULT_PORT_SCAN_INTERVAL_MS,
+  now = Date.now,
+} = {}) {
+  if (typeof list !== 'function') throw new TypeError('createPortCatalog requires a list function');
+  if (!Number.isFinite(minIntervalMs) || minIntervalMs < 0) {
+    throw new TypeError('minIntervalMs must be a non-negative number');
+  }
+  let disposed = false;
+  let inflight = null;
+  let lastAt = -Number.POSITIVE_INFINITY;
+  let lastPorts = null;
+  let next = null;
+
+  const startScan = () => {
+    if (disposed) return Promise.reject(disposedCatalogError());
+    const deferred = Promise.withResolvers();
+    const record = { promise: deferred.promise, deferred, startedAt: now() };
+    inflight = record;
+    Promise.resolve()
+      .then(() => list())
+      .then(
+        (ports) => {
+          if (disposed) {
+            deferred.reject(disposedCatalogError());
+            return;
+          }
+          if (!Array.isArray(ports)) {
+            deferred.reject(new TypeError('port catalog list must return an array'));
+            return;
+          }
+          lastAt = now();
+          lastPorts = ports;
+          deferred.resolve(ports);
+        },
+        (error) => {
+          deferred.reject(disposed ? disposedCatalogError() : error);
+        },
+      )
+      .finally(() => {
+        if (inflight === record) inflight = null;
+      });
+    return deferred.promise;
+  };
+
+  const startNextScanFor = (entry) => {
+    if (entry.started) return;
+    if (disposed) {
+      if (next === entry) next = null;
+      entry.reject(disposedCatalogError());
+      return;
+    }
+    if (inflight !== null) {
+      const current = inflight;
+      current.promise.then(
+        () => startNextScanFor(entry),
+        () => startNextScanFor(entry),
+      );
+      return;
+    }
+    entry.started = true;
+    if (next === entry) next = null;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const scan = startScan();
+    scan.then(entry.resolve, entry.reject);
+  };
+
+  const makeNextEntry = () => {
+    const deferred = Promise.withResolvers();
+    return {
+      promise: deferred.promise,
+      resolve: deferred.resolve,
+      reject: deferred.reject,
+      timer: null,
+      started: false,
+    };
+  };
+
+  const scheduleNext = (delayMs) => {
+    if (disposed) return Promise.reject(disposedCatalogError());
+    if (next !== null) return next.promise;
+    const entry = makeNextEntry();
+    next = entry;
+    if (delayMs > 0 && typeof setTimeout === 'function') {
+      entry.timer = setTimeout(() => {
+        entry.timer = null;
+        startNextScanFor(entry);
+      }, delayMs);
+      entry.timer.unref?.();
+    } else {
+      startNextScanFor(entry);
+    }
+    return entry.promise;
+  };
+
+  const waitForNextScan = () => {
+    if (disposed) return Promise.reject(disposedCatalogError());
+    if (next !== null) return next.promise;
+    if (inflight === null) return null;
+    const entry = makeNextEntry();
+    next = entry;
+    const current = inflight;
+    current.promise.then(
+      () => startNextScanFor(entry),
+      () => startNextScanFor(entry),
+    );
+    return entry.promise;
+  };
+
+  return {
+    list() {
+      if (disposed) return Promise.reject(disposedCatalogError());
+      // 读口（ports.list / presence watch）保留旧有的空列表回退：枚举失败不把
+      // 面板变成错误页，但绝不刷新 lastAt/lastPorts，也不把旧结果当成新结果。
+      // 执行前检查走 verify()，那里错误必须阻断。
+      const settle = (promise) => promise.catch((error) => {
+        if (disposed) throw disposedCatalogError();
+        return [];
+      });
+      if (inflight !== null) return settle(inflight.promise);
+      const elapsed = now() - lastAt;
+      if (lastPorts !== null && elapsed >= 0 && elapsed < minIntervalMs) {
+        return Promise.resolve(lastPorts);
+      }
+      return settle(startScan());
+    },
+    discover() {
+      if (disposed) return Promise.reject(disposedCatalogError());
+      if (inflight !== null) return inflight.promise;
+      if (next !== null) return next.promise;
+      const elapsed = now() - lastAt;
+      if (lastPorts !== null && elapsed >= 0 && elapsed < minIntervalMs) {
+        return scheduleNext(minIntervalMs - elapsed);
+      }
+      return startScan();
+    },
+    verify() {
+      if (disposed) return Promise.reject(disposedCatalogError());
+      const checkpoint = now();
+      const pending = waitForNextScan();
+      if (pending !== null) {
+        return pending.then((ports) => {
+          if (disposed) throw disposedCatalogError();
+          return ports;
+        });
+      }
+      const promise = startScan();
+      const record = inflight;
+      return promise.then((ports) => {
+        if (disposed) throw disposedCatalogError();
+        if (record !== null && record.startedAt < checkpoint) throw staleCatalogError();
+        return ports;
+      });
+    },
+    dispose() {
+      disposed = true;
+      if (next !== null) {
+        const entry = next;
+        next = null;
+        if (entry.timer !== null) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
+        }
+        entry.reject(disposedCatalogError());
+      }
+      if (inflight !== null) {
+        const record = inflight;
+        inflight = null;
+        record.deferred.reject(disposedCatalogError());
+      }
+      lastPorts = null;
+    },
+  };
 }
 
 function throwIfAborted(signal) {

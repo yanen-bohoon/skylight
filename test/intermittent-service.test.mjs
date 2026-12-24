@@ -396,6 +396,7 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-flash-offline',
+    projectKey: 'test-project',
     reconnectDelaysMs: [1000],
   });
   let processCalls = 0;
@@ -422,7 +423,7 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
     sessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/offline');
@@ -441,6 +442,7 @@ test('intermittent service: a device lost during a real flash keeps the session 
     path: 'COM7',
     baudRate: 115200,
     stableId: 'svc-stable-flash-lost',
+    projectKey: 'test-project',
     reconnectDelaysMs: [1000],
   });
   transports[0].emitData(Buffer.from('line before flash\n'));
@@ -469,7 +471,7 @@ test('intermittent service: a device lost during a real flash keeps the session 
     sessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/device-lost');
@@ -486,7 +488,9 @@ test('intermittent service: a device lost during a real flash keeps the session 
 
 test('intermittent service: non-transient open errors still remove the failed session', async () => {
   const service = new SerialLogService({
-    catalog: { list: async () => [] },
+    // 纯路径会话现在始终启用目录解析：列出同路径（无强身份）才会真正尝试打开传输，
+    // 从而验证非瞬态打开错误仍会移除失败会话。
+    catalog: { list: async () => [{ path: 'COM18' }] },
     transportFactory: () => {
       const transport = new FakeTransport();
       transport.open = async () => {

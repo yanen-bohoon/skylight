@@ -12,7 +12,7 @@
  * differ. Only the shared vocabulary lives here.
  */
 
-import { resolveScope } from './project-scope.js';
+import { SCOPE_LEVELS, projectKeyProblem, resolveScope } from './project-scope.js';
 
 /**
  * Error-code prefixes the Host owns.
@@ -322,5 +322,15 @@ export function executionScope(exec = {}, resolveCallerScope = null) {
  */
 export function trustedExecutionScope(exec = {}) {
   const source = exec !== null && typeof exec === 'object' ? exec : {};
-  return resolveScope(source.scope);
+  const raw = source.scope;
+  // 先验证、后归一化：缺失 scope、未知 level、空/非法 projectKey 都不能被
+  // resolveScope 的默认值悄悄归一成「默认项目」，否则直调就能绕过项目隔离。
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!SCOPE_LEVELS.includes(raw.level)) return null;
+  if (projectKeyProblem(raw.projectKey) !== null) return null;
+  return resolveScope({
+    level: raw.level,
+    projectKey: raw.projectKey,
+    ...raw.dshSessionId === undefined ? {} : { dshSessionId: raw.dshSessionId },
+  });
 }

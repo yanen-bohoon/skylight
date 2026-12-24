@@ -79,9 +79,9 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin to session: probe, plan, flash to COM19 at 0x10000; '
-  + 'sessionId/portPath pin; --no-verify; suspend/resume, reset. '
-  + 'Example: serial_flash({project:"d",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,port}.';
+const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe, plan, flash to COM19 at 0x10000; '
+  + 'sessionId required, portPath optional; --no-verify; suspend/resume, reset. '
+  + 'Example: serial_flash({project:"d",sessionId:"s1",action:"probe"}) → {ok,port}.';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait for presence on existing session; never creates a session; afterCursor is '
   + 'event.cursor, not serial_read.nextCursor; current match gives status:"current", observedAt, never the call time; '

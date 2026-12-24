@@ -122,7 +122,7 @@ test('keeps unknown-device metadata available with null fallbacks', async () => 
   assert.equal(port.stableId, 'COM7');
 });
 
-test('deduplicates by path and pnpId and sorts COM ports naturally', async () => {
+test('sorts COM ports naturally and preserves conflicting duplicate path/identity rows', async () => {
   const ports = await listPorts({
     list: async () => [
       rawPort({ path: 'COM10', pnpId: 'USB\\PNP-10' }),
@@ -130,10 +130,16 @@ test('deduplicates by path and pnpId and sorts COM ports naturally', async () =>
       rawPort({ path: 'COM1', pnpId: 'USB\\PNP-1' }),
       rawPort({ path: 'COM2', pnpId: 'USB\\PNP-DUPLICATE-PATH' }),
       rawPort({ path: 'COM3', pnpId: 'USB\\PNP-1' }),
+      // 逐字段完全相同的重复枚举项仍折叠。
+      rawPort({ path: 'COM10', pnpId: 'USB\\PNP-10' }),
     ],
   });
 
-  assert.deepEqual(ports.map((port) => port.path), ['COM1', 'COM2', 'COM10']);
+  assert.deepEqual(
+    ports.map((port) => `${port.path}:${port.stableId}`),
+    ['COM1:USB\\PNP-1', 'COM2:USB\\PNP-2', 'COM2:USB\\PNP-DUPLICATE-PATH', 'COM3:USB\\PNP-1', 'COM10:USB\\PNP-10'],
+    '冲突的重复 path / 重复身份必须保留给上层做安全判定，不能提前丢弃',
+  );
 });
 
 test('keeps only COM entries and collapses duplicate PNP entries from a composite ESP32 fixture', async () => {
