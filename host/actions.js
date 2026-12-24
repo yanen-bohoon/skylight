@@ -112,8 +112,10 @@ const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUI
 /**
  * F2：取消策略按操作类别定，而不是"一刀切 abort"。
  *
- * - `serial.flash`：写闪存一旦开始，kill 子进程就是最坏结果；取消只记意图，工具在安全点
- *   （写之前/等待设备时）自己决定停不停，写开始后一律让本次写完并如实报结果；
+ * - `serial.flash` 第二阶段起按可中止处理：执行中取消必须中止信号，由烧录工具回收 esptool
+ *   进程树并在结果里明确 `executed:true, outcome:"unknown"`（绝不自动重试）；执行前取消
+ *   是 `not-executed`，执行后取消只停等恢复/日志、不改写执行与校验结果。工具结果自带
+ *   `executed` 时 `finalResultOf` 原样保留，不再被统一折成无上下文的取消信封；
  * - `host.shutdown`：关闭流程有自己的 60s 预算与落盘收尾，调用方断连不改变它。
  *
  * 其余动作（等待、读取、端口枚举、SSH exec/wait…）都用同一个可中止信号，取消后由分派器
@@ -123,7 +125,6 @@ const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUI
  * `restore_failed`；若让分派器把它折成 `session/aborted`，恢复失败这一事实就被盖掉了。
  */
 const FINISH_OPERATION_ACTIONS = Object.freeze([
-  ACTION_NAMES.SERIAL[4],
   ACTION_NAMES.HOST[1],
   ...DEBUG_ACTION_LIST,
 ]);
@@ -162,6 +163,9 @@ function operationDeadlineOf(value, now) {
  */
 function finalResultOf(operation, result) {
   if (operation.policy === OPERATION_POLICIES.FINISH) return result;
+  // 烧录等四轴结果：工具自己已经把 executed/outcome 写清楚（含执行中取消 -> unknown），
+  // 分派器不能再用通用取消信封覆盖它，否则「已执行」会被改写成「未执行」。
+  if (result !== null && typeof result === 'object' && typeof result.executed === 'boolean') return result;
   if (operation.cancelRequested !== true || result?.ok === true) return result;
   if (operation.deadlineExceeded === true) {
     return deadlineExceededResult({ operationId: operation.id, deadlineAt: operation.deadlineAt });
@@ -493,13 +497,22 @@ const P_SERIAL_FLASH = {
   action: () => null,
   portPath: () => null,
   sessionId: () => null,
+  stableId: () => null,
   firmwarePath: () => null,
   offset: () => null,
+  format: () => null,
+  dryRun: () => null,
+  sha256: () => null,
+  expectedSha256: () => null,
   expectedChip: () => null,
   baudRate: () => null,
   verify: () => null,
   timeoutMs: () => null,
   waitForDeviceMs: () => null,
+  resetAfter: () => null,
+  bootLogMs: () => null,
+  resetTimeoutMs: () => null,
+  resumeTimeoutMs: () => null,
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -1322,8 +1335,8 @@ async function runSerialFlash(ctx) {
       // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
       signal: ctx.signal,
-      // F2：flash 的取消是"安全点"取消。signal 对 finish 类操作不会中止（写闪存不能 kill），
-      // 工具在每次真正开写之前用 cancelRequested() 决定要不要停。
+      // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
+      // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
       operationId: ctx.operationId,
       cancelRequested: ctx.cancelRequested,
     });
@@ -1453,8 +1466,29 @@ async function recordFlashAudit(ctx, result, resolvedSessionId = undefined) {
     action: ctx.action,
     outcome: failed ? 'failed' : 'succeeded',
     code,
-    details: {},
+    details: flashAuditDetails(result),
   });
+}
+
+/** 烧录审计明细：只收白名单里的不透明标识/摘要/四轴值，固件路径与端口内容不进审计。 */
+function flashAuditDetails(result) {
+  if (result === null || typeof result !== 'object') return {};
+  const fingerprint = result.fingerprint ?? result.plan?.fingerprint
+    ?? (result.plan?.firmware !== null && typeof result.plan?.firmware === 'object' ? result.plan.firmware : null);
+  const details = {};
+  if (typeof result.flashId === 'string' && result.flashId !== '') details.flashId = result.flashId;
+  if (typeof fingerprint?.imageSha256 === 'string' && fingerprint.imageSha256 !== '') {
+    details.firmwareSha256 = fingerprint.imageSha256;
+  }
+  if (typeof fingerprint?.sourceElfSha256 === 'string' && fingerprint.sourceElfSha256 !== '') {
+    details.sourceElfSha256 = fingerprint.sourceElfSha256;
+  }
+  if (typeof result.executed === 'boolean') details.executed = result.executed;
+  if (Number.isInteger(result.exitCode)) details.exitCode = result.exitCode;
+  if (typeof result.verification === 'string' && result.verification !== '') details.verification = result.verification;
+  if (typeof result.device === 'string' && result.device !== '') details.device = result.device;
+  if (typeof result.outcome === 'string' && result.outcome !== '') details.outcome = result.outcome;
+  return details;
 }
 
 /**

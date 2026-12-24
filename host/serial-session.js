@@ -769,6 +769,92 @@ export class SerialSession {
     }
   }
 
+  /**
+   * 独立硬复位（第二阶段）：通过已打开的串口控制线发送复位脉冲，不依赖 esptool 的
+   * post-operation reset，也不借用调试工具/OpenOCD。保持会话与订阅不变；如果复位导致
+   * 设备掉线/重枚举，既有传输关闭与重连路径负责迁移并保留 session id。
+   *
+   * @param {{ holdMs?: number, signal?: AbortSignal }} [options]
+   * @returns {Promise<{ applied: boolean, transportLost: boolean, error?: string }>}
+   */
+  async hardReset({ holdMs = 100, signal } = {}) {
+    if (this.#manualClose || this.#closing || this.#closed) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed`);
+    }
+    if (this.#state === 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (this.#state !== 'connected') {
+      throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} is not connected; cannot reset`);
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The reset was aborted');
+    }
+    const transport = this.#transport;
+    if (transport === null || typeof transport.setSignals !== 'function') {
+      throw new SerialSessionError('session/not-connected', `Session ${this.id} has no reset-capable transport`);
+    }
+    const generation = this.#generation;
+    const effectiveHold = Number.isFinite(holdMs) && holdMs >= 0 ? Math.floor(holdMs) : 100;
+    let applied = false;
+    try {
+      await transport.setSignals({ dtr: false, rts: true });
+      applied = true;
+      if (effectiveHold > 0) {
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          let timer = null;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            reject(new SerialSessionError('session/aborted', 'The reset was aborted'));
+          };
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve();
+          }, effectiveHold);
+          timer.unref?.();
+          if (signal?.aborted === true) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener?.('abort', onAbort, { once: true });
+        });
+      }
+      if (this.#manualClose || this.#closing || this.#closed
+        || generation !== this.#generation || this.#transport !== transport) {
+        return { applied: true, transportLost: true };
+      }
+      await transport.setSignals({ dtr: false, rts: false });
+      return { applied: true, transportLost: false };
+    } catch (error) {
+      if (applied && this.#transport === transport && generation === this.#generation
+        && !this.#manualClose && !this.#closing && !this.#closed) {
+        try {
+          await transport.setSignals({ dtr: false, rts: false });
+        } catch {
+          // Restoring the reset line is best effort; the original error is reported.
+        }
+      }
+      if (signal?.aborted === true || error?.code === 'session/aborted') {
+        throw new SerialSessionError('session/aborted', 'The reset was aborted');
+      }
+      if (applied) {
+        return {
+          applied: true,
+          transportLost: true,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      throw error instanceof SerialSessionError
+        ? error
+        : new SerialSessionError('session/reset-failed', error instanceof Error ? error.message : String(error));
+    }
+  }
+
   subscribe(listener) {
     if (typeof listener !== 'function') throw new TypeError('subscribe requires a function');
     // Flush first: the snapshot below already contains the unflushed lines, so

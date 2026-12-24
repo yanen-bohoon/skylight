@@ -79,14 +79,14 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'Download firmware raw .bin: probe/plan/flash to COM19 at 0x10000; '
-  + 'sessionId required; --no-verify; suspend/resume,reset; reports executed/exitCode/sessionRecovery, no auto-retry. '
-  + 'Example: serial_flash({project:"d",sessionId:"s1"}).';
+const SERIAL_FLASH_DESCRIPTION = 'ESP32 BIN/ELF flash: probe/plan/flash/erase/reset/history; sessionId or '
+  + 'stableId+portPath; sha256 precheck; ELF uses project config+partition table -> one app image (offset rejected); '
+  + 'four-axis executed/exitCode/verification/device/outcome, sessionRecovery, retry.auto:false, no auto-retry. '
+  + 'Example: serial_flash({project:"d",sessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}).';
 
-const SERIAL_WAIT_DESCRIPTION = 'Wait for presence on existing session; never creates a session; afterCursor is '
-  + 'event.cursor, not serial_read.nextCursor; current match gives status:"current", observedAt, never the call time; '
-  + 'use serial_open for a session that survives offline and recover automatically. '
-  + 'Example: serial_wait({project:"d",sessionId:"s1"}) → {ok,status:"current",observedAt}.';
+const SERIAL_WAIT_DESCRIPTION = 'Wait presence on existing session; never creates one; afterCursor is event.cursor, '
+  + 'not serial_read.nextCursor; current match: status:"current", observedAt, never the call time; serial_open: '
+  + 'recover automatically. Example: serial_wait({project:"d",sessionId:"s1"}).';
 
 /**
  * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
@@ -169,7 +169,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'serial_open',
     description: 'Open/reuse one persistent session; name optional; warnings []; offline recovers; stableId optional. '
-      + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}) → {ok,session}.',
+      + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -203,8 +203,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_read',
-    description: 'Read after cursor; pass nextCursor; include both|text|events; maxLines bound. '
-      + 'Example: serial_read({project:"d",sessionId:"s",cursor:0}) → {ok,text,events,nextCursor}.',
+    description: 'Read after cursor; nextCursor; include both|text|events; maxLines bound. '
+      + 'Example: serial_read({project:"d",sessionId:"s"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -252,7 +252,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'ssh_exec',
-    description: 'Run command; real stdout, stderr "" and exitCode. Example: ssh_exec({project:"d",sessionId:"s",command:"uname"}) → {ok,stdout,stderr,exitCode}.',
+    description: 'Run command; real stdout, stderr "" and exitCode. Example: ssh_exec({project:"d",sessionId:"s",command:"uname"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -311,8 +311,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_raw_read',
-    description: 'Read raw RX bytes (base64, TX excluded) by offset; pass nextOffset until eof; mode:"file" gives '
-      + 'host-local paths for a local agent. Example: serial_raw_read({project:"d",sessionId:"s",byteOffset:0}) → {ok,bytes,nextOffset,eof}.',
+    description: 'Read raw RX bytes (base64, TX excluded) by offset; nextOffset until eof; mode:"file" gives '
+      + 'host-local paths for local agent. Example: serial_raw_read({project:"d",sessionId:"s",byteOffset:0}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -343,8 +343,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'debug_session',
     description: 'Debug session probes/open/state/capabilities/close; open needs deviceRef/probeRef/profileRef/requestId; '
-      + 'close idempotent, removes own bp/wp, keeps manual pause. Example: '
-      + 'debug_session({project:"d",action:"probes"}) → {ok,probes}.',
+      + 'close idempotent, removes bp/wp, keeps pause. Example: debug_session({project:"d",action:"probes"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -366,9 +365,9 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_inspect',
-    description: 'Read by snapshotId or live sessionId+generation; items registers/memory/stack/'
-      + 'fault/variable/tasks; snapshot never touches hardware; missing=not_captured; live needs halted core. Example: '
-      + 'debug_inspect({project:"d",action:"read",snapshotId:"snap-1",items:[{kind:"registers",names:["pc"]}]}) → {ok,items}.',
+    description: 'Read by snapshotId or live sessionId+generation; items registers/memory/stack/fault/variable/tasks; '
+      + 'snapshot never touches hardware; missing=not_captured; live needs halted core. Example: '
+      + 'debug_inspect({project:"d",action:"read",snapshotId:"snap-1",items:[{kind:"registers"}]}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -385,9 +384,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_control',
-    description: 'Capture preflight/halt/read/resume budget. Changes need '
-      + 'requestId+grantRef; reset/step/bp/wp hw only; pure plan. Example: '
-      + 'debug_control({project:"d",action:"plan",sessionId:"s",generation:1}) → {ok,planId}.',
+    description: 'Capture halt/read/resume budget; changes need requestId+grantRef; reset/step/bp/wp hw only; '
+      + 'plan pure. Example: debug_control({project:"d",action:"plan",sessionId:"s",generation:1}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -423,9 +421,8 @@ const TOOL_DEFINITIONS = [
   {
     name: 'debug_trace',
     description: 'Real trace: start needs grantRef action=trace, source:"serial_event", streamRef, filter.contains, '
-      + 'durationMs, maxEvents; read after/limit returns exclusive nextCursor+gaps; stop idempotent. Example: '
-      + 'debug_trace({project:"d",action:"start",sessionId:"s",generation:1,requestId:"q8",grantRef:"g1",'
-      + 'source:"serial_event",streamRef:"s"}) → {ok,traceId}.',
+      + 'durationMs, maxEvents; read after/limit gives exclusive nextCursor+gaps; stop idempotent. Example: '
+      + 'debug_trace({project:"d",action:"start",sessionId:"s",generation:1,grantRef:"g1"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -449,11 +446,9 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_experiment',
-    description: 'Experiment: plan trigger/collect/compare/repeat/timeout; gaps invalid, no samples never pass; '
-      + 'start needs requestId+grantRef action=experiment. Example: '
-      + 'debug_experiment({project:"d",action:"plan",sessionId:"s",generation:1,'
-      + 'trigger:{source:"serial_event",streamRef:"s",contains:"RX"},collect:[{kind:"event_interval_ms"}],'
-      + 'compare:{metric:"event_interval_ms",op:"gt",threshold:1}}) → {ok,planId,fingerprint}.',
+    description: 'Experiment plan trigger/collect/compare/repeat/timeout; gaps invalid, no samples never pass; '
+      + 'start needs requestId+grantRef action=experiment. Example: debug_experiment({project:"d",action:"plan",'
+      + 'sessionId:"s",generation:1,trigger:{source:"serial_event",streamRef:"s",contains:"RX"}}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -564,8 +559,10 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'second COM handle. serial_status only returns the sessions of your own project, and ssh_exec returns the '
   + 'real stdout and exitCode. serial_read returns normalized events alongside text unless include selects '
   + 'text-only or events-only; serial_flash validates '
-  + 'firmware and an explicit offset, suspends the shared session while esptool runs, honors verify:false via '
-  + '--no-verify, and relies on esptool default reset (no separate reset option). serial_wait waits for presence '
+  + 'firmware and an explicit BIN offset, converts ELF via project flash config and partition table to one complete '
+  + 'app image for the confirmed app partition, suspends the shared session while esptool runs, honors verify:false '
+  + 'via --no-verify, and reports executed/exitCode/verification/device/outcome with no auto-retry; action reset or '
+  + 'resetAfter:"hard" performs an independent Host reset and bounded boot-log capture. serial_wait waits for presence '
   + 'events on an existing session and never creates one; its afterCursor uses event.cursor, not '
   + 'serial_read.nextCursor. serial_raw_read returns base64 RX bytes by raw.bin file offset by default (raw, '
   + 'undecoded, TX excluded); follow nextOffset until eof and treat fileRef as opaque. Only an explicit '
@@ -664,7 +661,18 @@ export function argumentProblem(schema, args) {
   }
   for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
     if (args[key] === undefined) continue;
-    const check = TYPES[propertySchema.type];
+    const typeSpec = propertySchema.type;
+    if (Array.isArray(typeSpec)) {
+      const checks = typeSpec.map((name) => TYPES[name]).filter((check) => check !== undefined);
+      if (checks.length > 0 && !checks.some((check) => check(args[key]))) {
+        return `argument ${key} must be ${typeSpec.join(' or ')}`;
+      }
+      if (Array.isArray(propertySchema.enum) && !propertySchema.enum.includes(args[key])) {
+        return `argument ${key} must be one of ${propertySchema.enum.join(', ')}`;
+      }
+      continue;
+    }
+    const check = TYPES[typeSpec];
     if (check !== undefined && !check(args[key])) return `argument ${key} must be ${propertySchema.type}`;
     if (propertySchema.type === 'object' || propertySchema.type === 'array') {
       const nested = nestedSchemaProblem(propertySchema, args[key], key);
@@ -847,6 +855,30 @@ export function rpcError(result) {
  * @param {{ ok: boolean, value?: object, error?: object }} result 主机 `/rpc` 的回包
  * @param {string} [toolName] 有它才能知道要不要补 `warnings` / 展开 flash 结果
  */
+/** 仅用于 MCP/Agent 返回面：剥掉固件宿主路径，保留摘要、偏移、命令语义。 */
+function redactMcpFirmwarePaths(value, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    return value.replace(/[A-Za-z]:[\\/][^\s"'<>|,;]*/g, '<path>')
+      .replace(/(^|[\s"'(=\[{,:])\/(?:[^\s"'<>|,;]*)/g, '$1<path>');
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Buffer.isBuffer(value) || value instanceof Date) return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((entry) => redactMcpFirmwarePaths(entry, seen));
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) {
+    // 仅有宿主路径形态的值才脱敏；裸文件名（如 "app.bin"，既有单测契约）原样保留。
+    const looksLikeHostPath = typeof entry === 'string'
+      && /(?:[A-Za-z]:[\\/]|\/(?:[A-Za-z0-9_.-]+\/)+)[A-Za-z0-9_.-]+/.test(entry);
+    if (looksLikeHostPath && (key === 'commandPreview' || key === 'path' || key === 'firmwarePath' || key === 'text')) {
+      continue;
+    }
+    out[key] = redactMcpFirmwarePaths(entry, seen);
+  }
+  return out;
+}
+
 export function mcpResult(result, toolName = undefined) {
   const error = result?.error ?? {};
   const isDebugTool = typeof toolName === 'string' && toolName.startsWith('debug_');
@@ -867,6 +899,9 @@ export function mcpResult(result, toolName = undefined) {
       const { ok: _ok, value: _value, error: _error, ...extra } = result;
       if (Object.keys(extra).length > 0) payload = { ...payload, ...extra };
     }
+  }
+  if (toolName === 'serial_flash' && JSON.stringify(payload).match(/(?:[A-Za-z]:[\\/]|\/(?:[A-Za-z0-9_.-]+\/)+)[A-Za-z0-9_.-]+/)) {
+    payload = redactMcpFirmwarePaths(payload);
   }
   if (result?.ok === true && (toolName === 'serial_open' || Object.hasOwn(payload, 'warnings'))) {
     payload.warnings = [];

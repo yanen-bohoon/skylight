@@ -138,6 +138,14 @@ export const INTERNAL_AUDIT_DETAIL_KEYS = Object.freeze(['deviceId', 'endpointId
 /** v2.0 五工具的审计明细键：只放不透明 id、核号、阶段与原因，不放参数值/数据内容。 */
 export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'core', 'stage', 'requestId', 'grantId', 'grantResult', 'elfRef', 'resetType', 'operationId']);
 
+/**
+ * 第二阶段烧录四轴审计明细键：flashId、固件/源 ELF 摘要与四轴结论（不含宿主路径）。
+ * 只对 `serial.flash` 生效；公开动作的 `HOST_AUDIT_DETAIL_KEYS` 仍是 §6 那 6 个键。
+ */
+export const FLASH_AUDIT_DETAIL_KEYS = Object.freeze([
+  'flashId', 'firmwareSha256', 'sourceElfSha256', 'executed', 'exitCode', 'verification', 'device', 'outcome',
+]);
+
 /** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
 function detailKeysFor(action) {
   if (action === 'debug.approval') {
@@ -145,6 +153,9 @@ function detailKeysFor(action) {
   }
   if (DEBUG_ACTION_LIST.includes(action)) {
     return [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS, ...DEBUG_AUDIT_DETAIL_KEYS];
+  }
+  if (action === ACTION_NAMES.SERIAL[4]) {
+    return [...HOST_AUDIT_DETAIL_KEYS, ...FLASH_AUDIT_DETAIL_KEYS];
   }
   return INTERNAL_AUDIT_ACTIONS.includes(action)
     ? [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS]
@@ -277,6 +288,10 @@ function sanitizeDetails(details, keys = HOST_AUDIT_DETAIL_KEYS) {
       continue;
     }
     if (typeof value === 'number' && Number.isFinite(value)) {
+      out[key] = value;
+    }
+    // 四轴里的 executed 等布尔字段只允许出现在烧录白名单键上；其余键仍只收字符串/数字。
+    if (typeof value === 'boolean' && FLASH_AUDIT_DETAIL_KEYS.includes(key)) {
       out[key] = value;
     }
   }

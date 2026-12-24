@@ -99,7 +99,7 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 | `ssh_open` | `ssh.open` | 打开 SSH 登录终端会话 | 是 |
 | `ssh_exec` | `ssh.exec` | 在 SSH 会话里执行一条命令 | 是 |
 | `ssh_close` | `sessions.close` | 关闭 SSH 会话 | 是 |
-| `serial_flash` | `serial.flash` | probe / plan / flash / erase | 是 |
+| `serial_flash` | `serial.flash` | probe / plan / flash / erase / reset / history | 是 |
 | `serial_wait` | `serial.wait` | 等既有串口会话的 presence 事件 | 否 |
 | `serial_raw_read` | `serial.raw.read` | 按文件偏移分页读原始 RX 字节 | 否 |
 
@@ -404,80 +404,117 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 
 ### serial_flash
 
-通过 Host 共享串口会话烧录 ESP32。参数**原样直传**动作层；字段级契约在
-`host/flash-parameters.js`。
+通过 Host 共享串口会话烧录 ESP32（BIN 或 ELF）。参数**原样直传**动作层；字段级契约在
+`host/flash-parameters.js`。不新增工具名；`reset` 与 `history` 也走同一个工具。
 
 **参数**
 
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` |
-| `sessionId` | string | 是 | — | 本项目内显式会话 id；锁定唯一目标，缺失即拒绝 |
-| `portPath` | string | 否 | 会话路径 | 串口路径，如 `"COM7"`；给出时必须与 `sessionId` 的会话路径一致 |
-| `firmwarePath` | string | 条件 | — | 固件路径；`plan` / `flash` 必填 |
-| `offset` | string | 条件 | — | 显式烧录偏移（如 `"0x10000"`）；`plan` / `flash` 必填，**从不推断** |
-| `expectedChip` | string | 否 | — | 期望的 esptool 芯片名，如 `esp32s3`；提供时做不匹配检查 |
+| `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` / `"reset"` / `"history"` |
+| `sessionId` | string | 否 | — | 本项目内显式会话 id；锁定唯一目标。省略时必须给 `stableId` + `portPath` 离线预备/复用同身份会话，绝不隐式挑选默认或“最新”会话 |
+| `stableId` | string | 否 | — | 稳定设备身份（PnP 规范大小写不敏感、序列号精确）；无会话时与 `portPath` 成对提供 |
+| `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `sessionId` 同给时必须与会话路径一致；无会话离线预备时必填 |
+| `firmwarePath` | string | 条件 | — | 显式固件路径（裸 `.bin` 或 `.elf`）；`plan` / `dryRun` / `flash` 必填 |
+| `offset` | string | 条件 | — | 只允许 BIN 的显式偏移（如 `"0x10000"`）；BIN 必填、从不推断。**ELF 凡传 `offset`（含等于应用分区 offset）一律在参数校验阶段拒绝** |
+| `format` | string | 否 | `"auto"` | `"auto"` 按 ELF magic/文件头识别；`"bin"` / `"elf"` 显式指定；`"elf"` 额外传 `offset` 直接拒绝 |
+| `dryRun` | boolean | 否 | `false` | 只校验固件并建计划，不碰端口/设备；结果 `executed:false, outcome:"not-executed"` |
+| `sha256` | string | 否 | — | 期望的固件文件 SHA-256（64 位 hex）；Host 读取文件后重新计算并比对，不一致在启动任何进程/设备调用前拒绝 |
+| `expectedSha256` | string | 否 | — | `sha256` 的别名；两者同给时必须一致 |
+| `expectedChip` | string | 否 | — | 期望的 esptool 芯片名（如 `esp32s3`）；提供时做不匹配检查；非 ESP32 系列报 `flash/unsupported` |
 | `baudRate` | integer | 否 | 115200 | esptool 使用的波特率 |
-| `verify` | boolean | 否 | `true` | `false` 时给 esptool 传 `--no-verify`，结果 `verification: "skipped"` |
-| `timeoutMs` | integer | 否 | 60000 | 进程最长运行时间 |
-| `waitForDeviceMs` | integer | 否 | 0 | 离线间歇设备最多等待多久上线；0 立即以 `device/offline` 失败。命令已执行后若会话在等待复位/重连，也用同一预算等待并刷新 `sessionRecovery` |
+| `verify` | boolean | 否 | `true` | `false` 时给 esptool 传 `--no-verify`，`verification:"skipped"`；默认 `true` 时只有工具输出确认校验通过才记 `"passed"` |
+| `timeoutMs` | integer | 否 | 60000 | esptool 执行阶段独立超时（不与等上线/复位/日志预算混用） |
+| `waitForDeviceMs` | integer | 否 | 0 | 等目标上线的最长时间（ms，可用 330000 覆盖 300 秒深睡+余量）；等统一会话 presence=online 事件并配合节流扫描，不忙轮询；0 时离线立即 `device/offline`。命令已执行后若会话等待复位/重连，也用同一预算等待并刷新恢复状态 |
+| `resetAfter` | boolean/string | 否 | `false` | `false` 时沿用 esptool 默认复位；`"hard"` 在命令结束后执行**独立 Host 硬复位**（不依赖 debug/OpenOCD 五工具）并等待同身份重新上线 |
+| `bootLogMs` | integer | 否 | 0 | 复位后捕获启动日志时长（ms）；有界保存，丢失/截断/缺口如实记录，0 关闭 |
+| `resetTimeoutMs` | integer | 否 | 15000 | 独立复位与重枚举等待的超时（ms），只影响复位阶段 |
+| `resumeTimeoutMs` | integer | 否 | 15000 | 挂起窗口结束后等待会话恢复的超时（ms），只影响恢复阶段 |
 
 **动作**
 
-- `probe`：探测芯片（不断电、不写 flash）。
-- `plan`：校验固件/端口/芯片/偏移并生成烧录计划，不写设备。
-- `flash`：把**一个 raw `.bin`** 写入显式偏移。`.elf` / `.hex`、分区合并、偏移推断都不支持。
+- `probe`：探测芯片（不写 flash）。
+- `plan`：校验固件/目标并生成计划（`dryRun:true` 时完全不碰端口/设备），不写实机。计划含目标指纹与写入项；ELF 只生成**一项完整应用镜像写入计划**（多加载段 ELF 也是 1 项）。
+- `flash`：写入实机。BIN 按显式 `offset` 原行为写入；ELF 先由项目烧录配置+分区表确认应用分区，再离线 `esptool elf2image` 生成/核实一个完整应用镜像写入该分区。
 - `erase`：擦除 flash。
+- `reset`：独立复位（硬复位，独立 `resetTimeoutMs`，可配合 `bootLogMs`），不调用 esptool，也不依赖 debug/OpenOCD 五工具。
+- `history`：按项目作用域查询持久 `FlashRecord`（可按 `sessionId` / `stableId` 过滤；不触碰设备，载荷不含宿主路径）。
 
-烧录期间共享会话被**挂起**（presence 变 `suspended`），esptool 输出写回同一份日志；结束后**恢复**原会话，
-日志行与游标保持连续。没有独立的 Host 复位选项：esptool 默认的复位行为生效，然后 Host 重新打开会话。
+**无会话单次调用**：`serial_flash` 以 `action:"flash"`、`stableId`、`portPath` 与固件参数发起时，会在一次调用内完成离线预备/复用会话、等上线、独占端口、烧录、校验、恢复监听、可选复位与启动日志；不需要 PowerShell 或手工准备会话。
 
-身份冲突（同端口多身份、同身份多端口）与暂时性目录枚举失败分开处理，且执行前拒绝与执行后结果严格分开：
+**ELF 直烧（兼容 BIN，关键约束）**
 
-- 执行前：真实身份歧义返回 `device/ambiguous`、暂时性端口枚举失败返回 `device/unverified`
-  （`details.reason:"catalog-scan-failed"`），都发生在 esptool 启动之前（`executed:false`、零进程），
-  严格检查不复用旧缓存。前者保持 `ambiguous`，需先 `serial_close` 排除冲突后再用 `serial_open`
-  显式指定端口/身份人工重开；后者进入 `waiting-device`，目录恢复且目标身份唯一后自动重连。
-- 执行后：`executed:true` 表示 esptool 命令已经启动，`exitCode`、`stdout`/`stderr` 只描述工具进程的
-  退出结果；`sessionRecovery: {state, path, recovered, pending, autoRecover, reason}` 单独描述挂起结束后
-  会话/设备是否重新上线（例如设备复位后离线并在 COM9 重新枚举、目录暂时失败、或身份冲突进入 `ambiguous`）。
-  已执行的结果不会被事后身份扫描改写或丢掉退出码；`exitCode:0` 不等于设备已在线，也不等于经过独立实机验证。
-  `pending:true` 时 Host 会自动重连，可用 `serial_wait` 等待 `online` 或 `serial_list` 核对当前状态。
-  `verification: "passed"` 只表示 esptool 的校验开关结果（`verify:false` 时为 `"skipped"`），不是独立的设备在线或实机成功验证。
-- 禁止自动重试：`executed:true` 的擦写已经作用到设备；退出码非 0、超时、掉线、设备复位未恢复或
-  `sessionRecovery.recovered:false` 都属结果不确定，必须先确认会话/设备状态并交人判断，**不得自动重试擦写**。
-  只有 `executed:false`（执行前被拒，进程未启动）时，修正参数或身份后重试才是安全的。
+- ESP32 的 ELF 段加载地址（VMA/LMA）**不是** Flash 物理偏移；绝不把段地址或 ELF 起始地址当写入位置，也不逐段分配偏移/逐段写入。
+- Host 先在进程内解析项目烧录配置（`flasher_args.json` / `flash_project_args` / `skylight-flash-config.json`）与分区表（CSV 或二进制，按 flash 内位置校验），确认应用分区的 `offset` 与 `size` 及构建参数（chip、flash mode/size/freq）。配置缺失/无效/冲突、分区表缺失/损坏/不一致、应用分区歧义/缺失/冲突 → 参数校验阶段拒绝：**零外部进程、零设备调用**、`executed:false, outcome:"not-executed"`。
+- 确认后离线调用 `esptool elf2image`（或按可信构建清单核实已有同参数构建产物）。转换失败、镜像与可信构建清单/同参数生成结果不符、芯片不符、镜像超出应用分区或写范围越界 → **未启动烧录进程、零设备调用**、`executed:false, outcome:"not-executed"`；转换结果（退出码、有界日志、产物摘要）保留在结果 `conversion` 中供诊断，不删除不覆盖，此时 `processesStarted` 如实记 `1`（不标“零进程”）。
+- 源 ELF 与生成/写入的完整应用 BIN **各自计算 SHA-256**，绝不比较 ELF 与 BIN 的哈希；复用已有构建产物 BIN 时必须与同参数生成镜像或可信构建清单核对，核对不了即拒绝。独立提交的 `.bin` 不适用该核对规则，沿用原显式 `offset`、文件 SHA-256、`expectedChip`、范围/格式校验，无需 ELF 或构建清单。
+- 指纹分别记录：源 ELF SHA-256/大小、实际写入镜像 SHA-256/大小、写入偏移（已确认应用分区 offset）、镜像格式/芯片/flash 参数、配置来源（项目烧录配置与分区表名称及 SHA-256）；**MCP 载荷不出现宿主路径**。
+- 只写已确认的应用分区；其他未授权分区保持不动。压缩/签名/多分区合并镜像、Intel HEX/S-record、其他非 ESP32 芯片如实 `flash/unsupported`。
 
-**返回（按动作）**
+**流程与独占**
 
-`probe`：
+1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查。
+2. 解析或离线预备目标会话（项目作用域内显式 `sessionId`，或 `stableId`+`portPath`）。
+3. 等目标上线（`waitForDeviceMs`，事件驱动+节流扫描）；每次上线/目录变化复核身份与端口双向唯一，冲突/不确定立即中止（未执行）。
+4. 通过现有 `withFlashSuspended` 独占端口：presence=`suspended`、关闭共享传输；另一笔并发烧录立即 `flash/port-busy`，期间普通写入被拒。
+5. 以 argv 数组执行 esptool，有界输出写回同一会话日志（`source:"flash"`），独立 `timeoutMs`。
+6. 执行后复核代次/身份并释放独占；同身份迁移到新端口保留 `sessionId`。
+7. 可选独立复位（`resetAfter:"hard"`）：**先挂好监听/启动日志采集，再发复位，再收日志**；等待同身份重新上线（迁移保留 `sessionId`），超时 → `device.recovered:false`（已执行结果保留）。按 `bootLogMs` 有界捕获启动行（`esp-log` 解析），丢行/截断/缺口如实记 `lost`/`truncated`/`gap`，不当成完整验证。
+8. 返回四轴结果并写入持久 `FlashRecord`（`flashId`、`sessionId`、`deviceKey`、`portAtStart`、固件指纹、偏移、`executed`、`exitCode`、`verification`、`deviceAfter`、`outcome`、起止时间、证据引用）；同一固件 SHA 多次烧录保留多条，`unknown` 结果保留且不伪装成功；Host 重启后仍可由 `history` 读取，载荷不含宿主路径。
 
-```json
-{ "ok": true, "action": "probe", "port": "COM19", "chip": "esp32", "mac": "...", "flashSize": "...",
-  "exitCode": 0, "stdout": "...", "stderr": "...", "outputTruncated": false }
-```
+**四轴结果（明确区分）**
 
-`plan`：`{ ok:true, action:"plan", firmwarePath, firmware:{path,size,sha256}, size, sha256, hash,
-firmwareSize, firmwareHash, port, chip, baudRate, offset, verify, command:{command,args}, commandPreview }`
+| 轴 | 取值 | 说明 |
+|---|---|---|
+| 命令是否执行 | `executed:false` / `executed:true` | 执行前拒绝/取消 = `false`；esptool 已启动 = `true`，之后任何错误不改写为“未执行”。`executed:false` 表示没有启动擦写（例如探测后拒绝、参数/身份/ELF 校验拒绝） |
+| 工具结果 | `exitCode`、有界输出尾、`verification: passed\|failed\|skipped\|unknown` | 退出码 0 只说明进程成功退出；`passed` 需工具输出确认校验证据（如 `Hash of data verified.`）；`verify:false` 为 `skipped`；未观察到/输出被截断为 `unknown` |
+| 设备恢复 | `device: online\|migrated\|offline\|reconnecting\|ambiguous\|unverified` + 保留的 `sessionId` + 端口，另有 `deviceRecovery` | 复位/重枚举后按强身份迁移；目录冲突/枚举失败/弱身份按阶段一语义记，不冒充成功 |
+| 综合结论 | `outcome: succeeded\|failed\|unknown\|not-executed` + `retry: {auto:false}` | `succeeded` 需 `executed && exitCode==0 && verification!=failed` 且设备已确认（`online`/`migrated`）；`unknown` 不得自动重试，必须先确认设备状态再显式重发 |
 
-`flash` / `erase`：`{ ok:true, action, plan, port, executed:true, exitCode, durationMs,
-verification: "passed" | "skipped" | null, sessionRecovery: {state, path, recovered, pending, autoRecover, reason},
-stdout, stderr, outputTruncated }`。执行前被拒的失败结果带 `executed:false`；已执行但工具失败
-（`flash/write-failed` / `flash/device-lost` / `flash/timeout` 等）的结果同样保留 `executed:true`、
-`exitCode` 与 `sessionRecovery`，错误信封不覆盖这些证据。
+`sessionRecovery: {state, path, recovered, pending, autoRecover, reason}` 仍保留：它描述挂起结束后会话/设备是否重新上线（例如 `pending:true` 时 Host 会自动重连，可用 `serial_wait` 等待 `online` 或 `serial_list` 核对）。已执行结果绝不被事后恢复状态改写；`exitCode:0` 不等于设备已在线，也不等于独立实机验证。
+
+**超时/取消/异常**
+
+- 分阶段独立超时：准备、等上线（`waitForDeviceMs`）、执行（`timeoutMs`）、复位（`resetTimeoutMs`）、恢复监听（`resumeTimeoutMs`）、启动日志（`bootLogMs`）；任一超时只影响该阶段，不吞掉已执行结果。
+- 取消：执行前取消 → `not-executed` 并清理；执行中取消 → 中止信号并回收 esptool 进程树，结果 `executed:true, outcome:"unknown"`（不自动重试）；执行后取消 → 只停止等待恢复/日志，不改写执行与校验结果。
+- 执行中掉线/换设备/目录冲突：若 esptool 已启动，按工具真实输出与退出码报告，设备轴单列 `offline/ambiguous/unverified`，`outcome:"unknown"`（不猜成功）；若尚未启动，执行前拒绝。
+- 复位重连超时：`resetAfter:"hard"` 或独立 `reset` 超时 → `reset.recovered:false` / `device.recovered:false`，执行结果仍保留；复位不依赖 debug/OpenOCD 五工具。
+
+**身份与作用域**：沿用阶段一规则——PnP 规范化（大小写不敏感）、序列号精确、路径备份；身份与端口双向唯一；真实冲突 `device/ambiguous`、暂时枚举失败 `device/unverified`、未确认身份/弱身份拒绝；跨项目/缺显式目标拒绝，不隐式默认项目、不后台自动重试。
+
+**返回**
+
+`probe`：`{ ok:true, action:"probe", port, chip, mac, flashSize, exitCode, stdout, stderr, outputTruncated }`
+
+`plan`（BIN）：`{ ok:true, action:"plan", firmwarePath, firmware:{path,size,sha256}, size, sha256, hash, firmwareSize, firmwareHash, port, chip, baudRate, offset, verify, fingerprint, command:{command,args}, commandPreview, executed:false, outcome:"not-executed", retry:{auto:false} }`
+
+`plan`（ELF，载荷无宿主路径）：`{ ok:true, action:"plan", format:"elf", offset, chip, flashParams, partition:{label,offset,size}, mapping:{configName,configSha256,partitionTableName,partitionTableSha256}, firmware/fingerprint:{format:"elf",sourceElfSha256,sourceElfSize,imageSha256,imageSize,offset,partition,chip,flashParams,mapping}, sourceElfSha256, imageSha256, imageSize, writes:[{offset,size,sha256,format:"bin"}], elfLoadSegmentCount, conversion:{...}, port, baudRate, verify, executed:false, outcome:"not-executed", retry:{auto:false} }`
+
+`flash` / `erase`：`{ ok:true, action, plan, port, executed:true, exitCode, durationMs, verification, device, deviceRecovery, sessionRecovery, outcome, retry:{auto:false}, stdout, stderr, outputTruncated, ... }`；ELF 额外带 `format:"elf", firmware/fingerprint, sourceElfSha256, imageSha256, imageSize, offset, writes, conversion`；带 `resetAfter:"hard"` 或 `bootLogMs` 时附 `reset`、`bootLog`。执行前被拒的失败结果带 `executed:false, outcome:"not-executed"`；执行后失败/取消/超时保留 `executed:true`、`exitCode`、有界输出、`verification`、`device` 与 `outcome`（无法确认则 `"unknown"`）。
+
+`reset`：`{ ok, action:"reset", sessionId, port, reset:{applied,transportLost,recovered,timedOut,aborted,timeoutMs}, bootLog:{...}, device, deviceRecovery, deviceRecovered, outcome, retry:{auto:false} }`
+
+`history`：`{ ok:true, action:"history", records:[FlashRecord...], total, truncated, sessionId, stableId }`
 
 `serial_flash` 的成功结果是工具级对象（`{ok:true, ...}`），不会被包进 `value`。
 
-**错误**：`flash/firmware-missing`、`flash/invalid-plan`、`flash/esptool-missing`、
+**错误**：`flash/firmware-missing`、`flash/firmware-mismatch`、`flash/invalid-plan`、`flash/esptool-missing`、
 `flash/timeout`、`flash/aborted`、`flash/probe-failed`、`flash/write-failed`、`flash/device-lost`、
-`flash/port-busy`、`device/offline`、`device/ambiguous`、`device/unverified`、`session/not-found`。
+`flash/port-busy`、`flash/format-invalid`、`flash/unsupported`、`flash/config-missing`、`flash/config-invalid`、
+`flash/config-ambiguous`、`flash/partition-invalid`、`flash/partition-ambiguous`、`flash/chip-mismatch`、
+`flash/image-invalid`、`flash/image-too-large`、`flash/elf2image-failed`、`flash/session-required`、
+`flash/port-mismatch`、`flash/resume-failed`、`session/reset-failed`、`device/offline`、`device/ambiguous`、
+`device/unverified`、`session/not-found`。
 
 **示例**
 
 ```json
 serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" })
 ```
 
 ### serial_wait

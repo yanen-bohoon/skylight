@@ -7,37 +7,63 @@
 import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
 
 const DEFAULT_TIMEOUT_MS = 60000;
+const DEFAULT_RESET_TIMEOUT_MS = 15000;
+const DEFAULT_RESUME_TIMEOUT_MS = 15000;
 
 /** 烧录动作枚举：顺序与 `TOOL_ACTIONS` / `flash-tool` 的错误文案保持一致。 */
-export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'erase']);
+export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'erase', 'reset', 'history']);
 
-export const FLASH_TOOL_DESCRIPTION = 'Download firmware raw .bin to the caller\'s persistent session: probe, plan, flash to COM19 at 0x10000, or erase. required sessionId pins the target; optional portPath must match it; --no-verify; suspend/resume, default reset. Results separate executed (whether esptool ran), exitCode/output, and sessionRecovery (state/path/recovered/pending); exit code 0 is not proof the device is online or verified, and an executed flash/erase must never be retried automatically. Example: serial_flash({project:"d",sessionId:"serial-1",action:"plan",firmwarePath:"f",offset:"0x10000"}) → {ok,action,port,verify}.';
+/** 固件格式枚举。 */
+export const FLASH_FORMAT_VALUES = Object.freeze(['auto', 'bin', 'elf']);
+
+export const FLASH_TOOL_DESCRIPTION = 'Flash ESP32 BIN/ELF via the caller\'s persistent session: probe/plan/flash/erase/reset/history. Explicit sessionId or stableId+portPath pins the target; sha256 checked before execution; ELF is confirmed by project flash config + partition table, converted offline by elf2image into one complete app image for the confirmed app partition, and offset is rejected for ELF. Reports executed, exitCode/output, verification, device axis and outcome; retry.auto is always false. Example: serial_flash({project:"d",sessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}) → {ok,action,port}.';
 
 export const FLASH_PARAMETERS = Object.freeze({
   type: 'object',
   additionalProperties: false,
-  required: ['action', 'sessionId'],
+  required: ['action'],
   properties: {
     action: {
       type: 'string',
       enum: FLASH_ACTION_VALUES,
-      description: 'probe detects chip; plan builds a checked plan without writing; flash writes firmware; erase erases flash.',
+      description: 'probe detects chip; plan builds a checked plan without writing; flash writes firmware; erase erases flash; reset sends an independent hard reset; history lists saved flash records.',
     },
     portPath: {
       type: 'string',
-      description: 'Optional explicit COM port of the target session; must match sessionId.',
+      description: 'Optional explicit COM port of the target session; must match sessionId. Required with stableId when no session exists yet.',
     },
     sessionId: {
       type: 'string',
-      description: 'Required explicit session id in the caller project; pins the target.',
+      description: 'Explicit session id in the caller project; pins the target. Alternative: stableId + portPath prepares/reuses a persistent session in the same project.',
+    },
+    stableId: {
+      type: 'string',
+      description: 'Strong device identity used with portPath to prepare/reuse a persistent session when sessionId is omitted.',
     },
     firmwarePath: {
       type: 'string',
-      description: 'Explicit raw .bin path. Required for plan and flash.',
+      description: 'Explicit firmware path (raw .bin or .elf). Required for plan/dryRun/flash.',
     },
     offset: {
       type: 'string',
-      description: 'Explicit flash offset; never inferred. Required for plan and flash.',
+      description: 'Explicit flash offset for BIN only; never inferred. Rejected for ELF.',
+    },
+    format: {
+      type: 'string',
+      enum: FLASH_FORMAT_VALUES,
+      description: 'auto detects ELF magic vs raw bin; bin/elf force the format.',
+    },
+    dryRun: {
+      type: 'boolean',
+      description: 'Validate firmware and build the plan without touching a port or device.',
+    },
+    sha256: {
+      type: 'string',
+      description: 'Expected SHA-256 of the firmware file; mismatch is rejected before any process or device call.',
+    },
+    expectedSha256: {
+      type: 'string',
+      description: 'Alias of sha256.',
     },
     expectedChip: {
       type: 'string',
@@ -56,13 +82,29 @@ export const FLASH_PARAMETERS = Object.freeze({
     timeoutMs: {
       type: 'integer',
       default: DEFAULT_TIMEOUT_MS,
-      description: `Max process runtime in ms. Default ${DEFAULT_TIMEOUT_MS}.`,
+      description: `Max esptool execution runtime in ms. Default ${DEFAULT_TIMEOUT_MS}.`,
     },
     waitForDeviceMs: {
       type: 'integer',
-      minimum: 0,
       default: 0,
-      description: 'Max ms to wait for an offline device before flashing (0 fails device/offline), and to wait for the session to recover after an executed command.',
+      description: 'Max ms to wait for an offline device before flashing (0 fails device/offline), and to wait for post-command recovery.',
+    },
+    resetAfter: {
+      type: ['boolean', 'string'],
+      enum: [false, 'hard'],
+      description: 'false (default) leaves reset to esptool default; "hard" performs an independent Host hard reset after the command.',
+    },
+    bootLogMs: {
+      type: 'integer',
+      description: 'Max ms to capture bounded boot log lines after reset (0 disables capture).',
+    },
+    resetTimeoutMs: {
+      type: 'integer',
+      description: `Independent reset/re-enumeration timeout in ms for action:"reset" and resetAfter:"hard". Default ${DEFAULT_RESET_TIMEOUT_MS}.`,
+    },
+    resumeTimeoutMs: {
+      type: 'integer',
+      description: `Max ms to wait for the serial session to resume after esptool. Default ${DEFAULT_RESUME_TIMEOUT_MS}.`,
     },
   },
 });

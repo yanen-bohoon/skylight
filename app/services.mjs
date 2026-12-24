@@ -17,6 +17,7 @@ import { resolveRawLogSettings } from '../host/raw-log.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createFlashRecordStore } from '../host/flash-records.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
@@ -202,7 +203,8 @@ export function createHostServices({
   });
 
   // ④ 烧录：字段级契约是 `flash-tool` 的 `PARAMETERS`，动作面只转发。
-  const flash = createSerialFlashTool({ service: serial, now });
+  const flashRecords = createFlashRecordStore({ documentStore: storage.flashRecords });
+  const flash = createSerialFlashTool({ service: serial, now, records: flashRecords });
 
   // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。

@@ -2035,7 +2035,68 @@ export class SerialLogService {
    * @param {{ scope: object, sessionId?: string, identity?: object }} options
    *   the caller's project plus the explicitly resolved session and its identity
    */
-  async withFlashSuspended(label, work, { scope, sessionId, identity: expectedIdentity } = {}) {
+  /**
+   * 双向唯一身份/端口检查的唯一实现：烧录窗口内（strict）与第二阶段复位前后的
+   * 目标复核共用同一份判据，不另写一套。
+   *
+   * @returns {Promise<{ok: boolean, reason: string | null, path: string | null}>}
+   */
+  async #inspectCatalogTarget({ path: normalizedPath, stableId, strict = true }) {
+    if (normalizedPath === null || stableId === null || this.catalog === null) {
+      return { ok: false, reason: 'unverified', path: null };
+    }
+    let ports;
+    try {
+      ports = strict ? await this.#discover({ fresh: true, strict: true }) : await this.#discover({ fresh: true });
+    } catch {
+      return { ok: false, reason: 'scan-failed', path: null };
+    }
+    if (!Array.isArray(ports)) return { ok: false, reason: 'scan-failed', path: null };
+    const rows = ports.filter((port) => port !== null && typeof port === 'object'
+      && typeof port.path === 'string' && port.path.trim() !== '');
+    const atPath = rows.filter((port) => port.path.trim().toUpperCase() === normalizedPath);
+    if (atPath.length === 0) return { ok: false, reason: 'offline', path: null };
+    if (atPath.length > 1) return { ok: false, reason: 'ambiguous', path: null };
+    const row = atPath[0];
+    const rowIdentity = portIdentity(row);
+    if (!isStrongIdentity(rowIdentity)) return { ok: false, reason: 'weak', path: null };
+    if (rowIdentity !== stableId) return { ok: false, reason: 'identity-changed', path: null };
+    const resolution = resolveUniquePort(rows, { stableId });
+    if (resolution.status === 'ambiguous') return { ok: false, reason: 'ambiguous', path: null };
+    if (resolution.status !== 'unique') return { ok: false, reason: 'identity-changed', path: null };
+    const resolvedPath = normalizedPathOf(resolution.port.path);
+    if (resolvedPath !== normalizedPath) return { ok: false, reason: 'identity-changed', path: null };
+    return { ok: true, reason: null, path: resolvedPath };
+  }
+
+  /**
+   * 第二阶段复位/等待后的目标复核。`strict: true` 要求调用点之后启动且成功的新扫描
+   * （与烧录执行前检查同一口径）；`strict: false` 走共享节流扫描，用于等待恢复期间。
+   * 只按显式 `sessionId` 在调用方项目作用域内解析，不含任何隐式选路。
+   */
+  async verifySerialTarget({ sessionId, scope, strict = true } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof sessionId !== 'string' || sessionId === '') {
+      throw new SerialSessionError('session/not-found', '请先在 Serial Log 面板连接设备');
+    }
+    const session = this.findSerialSession({ sessionId, scope: resolved });
+    if (session === null) return { ok: false, reason: 'session-changed', path: null };
+    const identity = identityOf(session);
+    if (identity.stableId === null) return { ok: false, reason: 'unverified', path: null };
+    return this.#inspectCatalogTarget({ path: identity.path, stableId: identity.stableId, strict });
+  }
+
+  /** 在调用方作用域内按显式 sessionId 报告设备丢失（复位迁移等场景复用同一路径）。 */
+  async markSessionDeviceLost(sessionId, reason, { scope } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    const session = this.findSerialSession({ sessionId, scope: resolved });
+    if (session === null) return null;
+    if (typeof session.noteDeviceLost === 'function') await session.noteDeviceLost(reason);
+    return session;
+  }
+
+  async withFlashSuspended(label, work, { scope, sessionId, identity: expectedIdentity, resumeTimeoutMs } = {}) {
     const action = typeof label === 'string' && label.trim() !== '' ? label.trim() : 'flash';
     if (typeof work !== 'function') throw new TypeError('withFlashSuspended needs a function to run');
 
@@ -2092,33 +2153,8 @@ export class SerialLogService {
     // 过旧结果一律按不通过处理。身份与路径必须双向唯一：绑定路径上恰好一台设备、
     // 该强身份也只出现在这一个路径上，且不能降级成弱身份。
     const inspectCatalog = async () => {
-      if (window.path === null || window.stableId === null || this.catalog === null) {
-        return { ok: false, reason: 'unverified' };
-      }
-      let ports;
-      try {
-        ports = await this.#discover({ fresh: true, strict: true });
-      } catch {
-        return { ok: false, reason: 'scan-failed' };
-      }
-      if (!Array.isArray(ports)) return { ok: false, reason: 'scan-failed' };
-      const rows = ports.filter((port) => port !== null && typeof port === 'object'
-        && typeof port.path === 'string' && port.path.trim() !== '');
-      const atPath = rows.filter((port) => port.path.trim().toUpperCase() === window.path);
-      if (atPath.length === 0) return { ok: false, reason: 'offline' };
-      if (atPath.length > 1) return { ok: false, reason: 'ambiguous' };
-      const row = atPath[0];
-      const rowIdentity = portIdentity(row);
-      if (!isStrongIdentity(rowIdentity)) return { ok: false, reason: 'weak' };
-      if (rowIdentity !== window.stableId) return { ok: false, reason: 'identity-changed' };
-      // 与打开/重连/恢复同一份双向唯一判据：身份全目录唯一且所在端口唯一。
-      const resolution = resolveUniquePort(rows, { stableId: window.stableId });
-      if (resolution.status === 'ambiguous') return { ok: false, reason: 'ambiguous' };
-      if (resolution.status !== 'unique') return { ok: false, reason: 'identity-changed' };
-      if (resolution.port.path.trim().toUpperCase() !== window.path) {
-        return { ok: false, reason: 'identity-changed' };
-      }
-      return { ok: true, reason: null };
+      const checked = await this.#inspectCatalogTarget({ path: window.path, stableId: window.stableId, strict: true });
+      return { ok: checked.ok, reason: checked.reason };
     };
 
     let deviceLostReason = null;
@@ -2252,7 +2288,23 @@ export class SerialLogService {
       if (executed) return annotateRecovery(recoveryOf('device-lost'));
     } else {
       try {
-        await suspended.resumeAfterFlash();
+        const resumed = suspended.resumeAfterFlash();
+        if (Number.isInteger(resumeTimeoutMs) && resumeTimeoutMs > 0) {
+          let timer = null;
+          const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ timedOut: true }), resumeTimeoutMs);
+            timer.unref?.();
+          });
+          const observed = resumed.then(() => ({ resumed: true }), (error) => ({ error }));
+          const outcome = await Promise.race([observed, timeout]);
+          if (timer !== null) clearTimeout(timer);
+          if (outcome.timedOut === true) {
+            throw new SerialSessionError('flash/resume-failed', `serial session resume timed out after ${resumeTimeoutMs}ms`);
+          }
+          if (outcome.error !== undefined) throw outcome.error;
+        } else {
+          await resumed;
+        }
         this.#appendWorkflow(suspended, `Serial session resumed after ${action}.`, 'resume');
       } catch (error) {
         resumeError = error instanceof Error ? error.message : String(error);
