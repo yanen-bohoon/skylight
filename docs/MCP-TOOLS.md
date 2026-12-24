@@ -184,7 +184,7 @@ serial_list({ "project": "demo" })
 | `stopBits` | integer | 否 | 1 | 枚举 `1/2` |
 | `parity` | string | 否 | `"none"` | 枚举 `none/even/odd/mark/space` |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符；省略用默认名 |
-| `stableId` | string | 条件 | — | 稳定设备身份（PnP id / 序列号），用于复用会话与跨 COM 号自动恢复；身份不明或冲突时禁止自动接管 |
+| `stableId` | string | 条件 | — | 稳定设备身份（PnP id / 序列号），用于复用会话与跨 COM 号自动恢复；身份与端口必须双向唯一，身份不明或冲突时禁止自动接管。身份按来源比较：PnP id 不区分大小写（规范为大写），序列号精确区分大小写 |
 
 **返回**
 
@@ -433,6 +433,11 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 烧录期间共享会话被**挂起**（presence 变 `suspended`），esptool 输出写回同一份日志；结束后**恢复**原会话，
 日志行与游标保持连续。没有独立的 Host 复位选项：esptool 默认的复位行为生效，然后 Host 重新打开会话。
 
+身份冲突（同端口多身份、同身份多端口）与暂时性目录枚举失败分开处理：
+
+- 真实身份歧义返回 `device/ambiguous` 并保持 `ambiguous`，不会自动恢复；需先 `serial_close` 该会话，排除冲突后再用 `serial_open` 显式指定端口/身份人工重开。
+- 暂时性端口枚举失败返回 `device/unverified`（`details.reason:"catalog-scan-failed"`），仍立即中止擦写、严格检查不复用旧缓存；会话进入 `waiting-device`，目录恢复且目标身份唯一后自动重连，可直接重试烧录。
+
 **返回（按动作）**
 
 `probe`：
@@ -452,7 +457,7 @@ verification: "passed" | "skipped" | null, stdout, stderr, outputTruncated }`
 
 **错误**：`flash/firmware-missing`、`flash/invalid-plan`、`flash/esptool-missing`、
 `flash/timeout`、`flash/aborted`、`flash/probe-failed`、`flash/write-failed`、`flash/device-lost`、
-`flash/port-busy`、`device/offline`、`session/not-found`。
+`flash/port-busy`、`device/offline`、`device/ambiguous`、`device/unverified`、`session/not-found`。
 
 **示例**
 
@@ -643,7 +648,8 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 | `port/busy` | 端口已被占用（不幂等） | serial_open |
 | `port/not-found` | 端口不存在 | serial_open |
 | `device/offline` | 设备离线 | serial_open、serial_flash、serial_wait |
-| `device/ambiguous` | 稳定身份匹配到多台设备 | serial_open、serial_wait |
+| `device/ambiguous` | 身份或端口冲突（多设备/同端口多身份）；不自动恢复，需 `serial_close` 后排除冲突再 `serial_open` 人工重开 | serial_open、serial_write、serial_flash、serial_wait |
+| `device/unverified` | 暂时性端口枚举失败，身份无法验证；擦写已中止、严格检查不复用旧缓存，会话留在 `waiting-device` 并在目录恢复后自动重连 | serial_flash |
 | `device/busy` | 设备忙 | serial_flash 等 |
 | `ssh/auth-failed` | SSH 认证失败 | ssh_open |
 | `ssh/identity-file-failed` | 身份文件不可用 | ssh_open |

@@ -167,10 +167,17 @@ test('R2 P0-1 生产目录：探测后枚举全部抛错时，旧缓存不得放
     action: 'erase', sessionId: session.getInfo().id, expectedChip: 'esp32-s3',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'device/ambiguous');
+  // 枚举异常与真实身份歧义分开：暂时无法验证身份报 device/unverified，
+  // 会话落到 waiting-device（目录恢复后按唯一性判据自动重连），不是 ambiguous。
+  assert.equal(result.error.code, 'device/unverified');
   probeOnly(calls);
-  assert.equal(session.getState(), 'ambiguous', '不得停留在 flashing，也不得恢复成 connected');
+  assert.equal(session.getState(), 'waiting-device', '不得停留在 flashing，也不得进入身份歧义');
   assert.ok(ports.scans.length >= 3, '执行前检查必须触发新的目录扫描');
+  // 枚举恢复但目录上已是强身份 B：不得用旧缓存把 B 当成 A 自动连上。
+  ports.error = null;
+  await wait(320);
+  assert.equal(session.getState(), 'waiting-device', '身份 A 不在目录里时不得连接到 B');
+  assert.equal(transports.at(-1).sent.length, 0);
 });
 
 test('R2 P0-1 生产目录：检查点前已在飞的扫描（返回旧快照）不得当成新鲜结果', async (t) => {

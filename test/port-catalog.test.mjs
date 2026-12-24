@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listPorts } from '../host/port-catalog.js';
+import { listPorts, portIdentity, resolveUniquePort } from '../host/port-catalog.js';
 
 function rawPort(overrides = {}) {
   return {
@@ -213,4 +213,54 @@ test('rejects with AbortError when the signal is aborted during list', async () 
       return true;
     },
   );
+});
+
+test('identity rules per source: PnP case-insensitive, serial exact; dedupe keeps case variants', async () => {
+  const ports = await listPorts({
+    list: async () => [
+      rawPort({ path: 'COM1', pnpId: 'usb\\pnp-a', serialNumber: 'SER-A' }),
+      rawPort({ path: 'COM2', pnpId: 'USB\\PNP-A', serialNumber: 'SER-A' }),
+      rawPort({ path: 'COM3', pnpId: undefined, serialNumber: 'A' }),
+      rawPort({ path: 'COM4', pnpId: undefined, serialNumber: 'a' }),
+      rawPort({ path: 'COM5', pnpId: undefined, serialNumber: 'A' }),
+      // 逐字段完全相同的重复项仍折叠。
+      rawPort({ path: 'COM5', pnpId: undefined, serialNumber: 'A' }),
+      rawPort({ path: 'COM6', pnpId: 'USB\\PNP-A' }),
+      rawPort({ path: 'COM6', pnpId: 'usb\\pnp-a' }),
+    ],
+  });
+  assert.deepEqual(
+    ports.map((port) => `${port.path}:${port.stableId}`),
+    ['COM1:USB\\PNP-A', 'COM2:USB\\PNP-A', 'COM3:A', 'COM4:a', 'COM5:A', 'COM6:USB\\PNP-A', 'COM6:USB\\PNP-A'],
+    'PnP 身份规范成大写；序列号保留大小写；仅逐字段完全相同的重复项折叠',
+  );
+  assert.equal(portIdentity({ path: 'COM1', pnpId: 'usb\\pnp-a' }), 'USB\\PNP-A');
+  assert.equal(portIdentity({ path: 'COM3', serialNumber: 'A' }), 'A');
+  assert.equal(portIdentity({ path: 'COM4', serialNumber: 'a' }), 'a');
+  assert.equal(portIdentity({ path: 'com7' }), 'COM7');
+});
+
+test('resolveUniquePort requires identity and port to be unique in both directions', () => {
+  const rows = [
+    { path: 'COM7', pnpId: 'A' },
+    { path: 'COM8', pnpId: 'a' },
+    { path: 'COM9', pnpId: 'B' },
+    { path: 'COM9', pnpId: 'C' },
+    { path: 'COM10', serialNumber: 'S' },
+    { path: 'COM10', serialNumber: 's' },
+  ];
+  // PnP A/a 大小写归一后同一身份出现在两个端口：歧义。
+  assert.equal(resolveUniquePort(rows, { stableId: 'A' }).status, 'ambiguous');
+  assert.equal(resolveUniquePort(rows, { stableId: 'a' }).status, 'ambiguous');
+  // B 身份唯一但所在端口 COM9 另有 C：端口不独占，歧义。
+  assert.equal(resolveUniquePort(rows, { stableId: 'B' }).status, 'ambiguous');
+  // 序列号精确：S 唯一且所在 COM10 另有 s，端口不独占。
+  assert.equal(resolveUniquePort(rows, { stableId: 'S' }).status, 'ambiguous');
+  assert.equal(resolveUniquePort(rows, { stableId: 's' }).status, 'ambiguous');
+  // 纯路径上出现强身份不得自动接管。
+  assert.equal(resolveUniquePort(rows, { path: 'COM7' }).status, 'ambiguous');
+  assert.equal(resolveUniquePort(rows, { path: 'COM11' }).status, 'missing');
+  assert.equal(resolveUniquePort([{ path: 'COM11', stableId: 'COM11' }], { path: 'COM11' }).status, 'unique');
+  // 唯一且独占的正例。
+  assert.equal(resolveUniquePort([{ path: 'COM12', pnpId: 'D' }], { stableId: 'D' }).status, 'unique');
 });

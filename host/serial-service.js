@@ -1,7 +1,14 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
 import { GLOBAL_SCOPE, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
 import { SerialPortTransport } from './serial-transport.js';
-import { createPortCatalog } from './port-catalog.js';
+import {
+  createPortCatalog,
+  isStrongPortIdentity,
+  normalizeRequestedIdentity,
+  portIdentity,
+  portMatchesIdentity,
+  resolveUniquePort,
+} from './port-catalog.js';
 import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
@@ -28,6 +35,8 @@ const SESSION_TYPE_OF_KIND = Object.freeze({
 const MAX_SESSION_NAME_LENGTH = 40;
 const MAX_DISCOVERY_IDENTITIES = 128;
 const MAX_DISCOVERY_TRANSITIONS = 64;
+/** 暂时性目录枚举失败：与真实身份歧义（device/ambiguous）分开，不自动接管也不误判为多设备。 */
+const CATALOG_UNVERIFIED_CODE = 'device/unverified';
 // 名字来自调用方与兜底名，进投影前统一去掉 C0/C1 控制字符与 U+007F（§3.1）。
 // eslint-disable-next-line no-control-regex
 const CONTROL_CHARS = /[\u0000-\u001F\u007F-\u009F]/g;
@@ -86,7 +95,11 @@ function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, creat
 export const DEFAULT_DISCOVERY_SCAN_INTERVAL_MS = 250;
 
 function isStrongIdentity(stableId) {
-  return typeof stableId === 'string' && stableId.length > 0 && !/^COM\d+$/i.test(stableId);
+  return isStrongPortIdentity(stableId);
+}
+
+function requestedStableIdOf(value) {
+  return normalizeRequestedIdentity(value);
 }
 
 function normalizedPathOf(value) {
@@ -981,25 +994,39 @@ export class SerialLogService {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
     }
     const requestedPath = hasPath ? path.trim().toUpperCase() : null;
+    const requestedStableId = requestedStableIdOf(stableIdValue);
     const catalogMatches = catalogPorts.filter((port) => port !== null && typeof port === 'object'
       && typeof port.path === 'string' && port.path.trim().toUpperCase() === requestedPath);
     if (requestedPath !== null && catalogMatches.length > 1) {
       throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, `端口 ${path} 匹配到多个设备，无法自动选择`);
     }
     const catalogIdentity = catalogMatches[0] ?? null;
-    if (stableIdValue !== null && catalogIdentity !== null) {
-      const catalogStableId = typeof catalogIdentity.stableId === 'string' ? catalogIdentity.stableId : null;
-      if (catalogStableId !== null && isStrongIdentity(catalogStableId) && catalogStableId !== stableIdValue) {
+    const catalogStableId = catalogIdentity !== null ? portIdentity(catalogIdentity) : null;
+    const catalogMatchesRequested = catalogIdentity !== null && requestedStableId !== null
+      && portMatchesIdentity(catalogIdentity, requestedStableId);
+    if (requestedStableId !== null && catalogIdentity !== null) {
+      if (catalogStableId !== null && isStrongIdentity(catalogStableId) && !catalogMatchesRequested) {
         throw new SerialSessionError(
           DEVICE_WAIT_CODES.ambiguous,
-          `端口 ${path} 当前设备身份为 ${catalogStableId}，与请求的 ${stableIdValue} 不符`,
-          { path, stableId: stableIdValue, actualStableId: catalogStableId },
+          `端口 ${path} 当前设备身份为 ${catalogStableId}，与请求的 ${requestedStableId} 不符`,
+          { path, stableId: requestedStableId, actualStableId: catalogStableId },
         );
       }
     }
-    const strongStableId = stableIdValue !== null && isStrongIdentity(stableIdValue) ? stableIdValue : null;
+    const requestedIsStrong = requestedStableId !== null && isStrongIdentity(requestedStableId);
+    const strongStableId = requestedIsStrong
+      ? (catalogMatchesRequested && catalogStableId !== null ? catalogStableId : requestedStableId)
+      : null;
     const effectiveStableId = strongStableId
-      ?? (catalogIdentity !== null && isStrongIdentity(catalogIdentity.stableId) ? catalogIdentity.stableId : null);
+      ?? (catalogStableId !== null && isStrongIdentity(catalogStableId) ? catalogStableId : null);
+    // 显式强身份在打开前就要求整份目录里身份与端口双向唯一：同身份多路径或
+    // 目标路径上另有记录都直接拒绝，不建会话也不进自动接管。
+    if (strongStableId !== null && catalogPorts.length > 0) {
+      const resolution = resolveUniquePort(catalogPorts, { stableId: strongStableId });
+      if (resolution.status === 'ambiguous') {
+        throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, `设备身份 ${strongStableId} 存在冲突，无法自动选择`);
+      }
+    }
 
     // 并发打开按解析后的规范目标占位：COM7、COM7+A、仅 A 指向同一台设备时只产出一个
     // 会话；原始参数不同（是否带 path/stableId）不再各开一条。目录未确认端口、只带
@@ -1115,52 +1142,20 @@ export class SerialLogService {
     // 后续重连也必须按当轮目录核对同路径，不能被后来出现在同路径上的另一台设备接管。
     const needsPathResolution = effectiveStableId !== null || (requestedPath !== null && this.catalog !== null);
     if (sessionOptions.resolvePort === undefined && needsPathResolution) {
-      // 共享一次扫描；显式注入的 resolvePort（测试桩）原样保留。
+      // 共享一次扫描；显式注入的 resolvePort（测试桩）原样保留。强身份与纯路径
+      // 走同一份双向唯一判据（resolveUniquePort）：身份全目录唯一且所在端口唯一，
+      // 打开、离线恢复、断线重连与烧录恢复期间一个答案。
       sessionOptions.resolvePort = async (generation) => {
         const ports = await this.#discover({ fresh: true });
-        if (effectiveStableId !== null) {
-          const matches = ports.filter((port) => port !== null
-            && typeof port === 'object'
-            && port.stableId === effectiveStableId
-            && typeof port.path === 'string'
-            && port.path.length > 0);
-          if (matches.length === 0) return null;
-          if (matches.length > 1 || !isStrongIdentity(effectiveStableId)) {
-            return {
-              ambiguous: true,
-              matches: matches.map((port) => ({
-                path: port.path,
-                ...typeof port.stableId === 'string' ? { stableId: port.stableId } : {},
-              })),
-            };
-          }
-          return { path: matches[0].path, ...typeof matches[0].baudRate === 'number' ? { baudRate: matches[0].baudRate } : {} };
+        const resolution = resolveUniquePort(
+          ports,
+          effectiveStableId !== null ? { stableId: effectiveStableId } : { path: requestedPath },
+        );
+        if (resolution.status === 'missing') return null;
+        if (resolution.status === 'ambiguous') {
+          return { ambiguous: true, matches: resolution.matches };
         }
-        // 纯路径身份（没有强 stableId）：重连前必须用当轮目录核对同路径；
-        // 该路径上出现带强身份的（另一台）设备，或匹配歧义时，禁止自动接管。
-        if (!hasPath) return null;
-        const atPath = ports.filter((port) => port !== null
-          && typeof port === 'object'
-          && typeof port.path === 'string'
-          && port.path.trim().toUpperCase() === requestedPath);
-        if (atPath.length === 0) return null;
-        if (atPath.length > 1) {
-          return {
-            ambiguous: true,
-            matches: atPath.map((port) => ({
-              path: port.path,
-              ...typeof port.stableId === 'string' ? { stableId: port.stableId } : {},
-            })),
-          };
-        }
-        const port = atPath[0];
-        const catalogStableId = typeof port.stableId === 'string' ? port.stableId : null;
-        if (isStrongIdentity(catalogStableId)) {
-          return {
-            ambiguous: true,
-            matches: [{ path: port.path, stableId: catalogStableId }],
-          };
-        }
+        const port = resolution.port;
         return { path: port.path, ...typeof port.baudRate === 'number' ? { baudRate: port.baudRate } : {} };
       };
     }
@@ -1288,9 +1283,8 @@ export class SerialLogService {
     const seen = new Map();
     for (const port of ports) {
       if (port === null || typeof port !== 'object') continue;
-      const stableId = typeof port.stableId === 'string' && port.stableId.length > 0 && isStrongIdentity(port.stableId)
-        ? port.stableId
-        : null;
+      const stableIdentity = portIdentity(port);
+      const stableId = stableIdentity !== null && isStrongIdentity(stableIdentity) ? stableIdentity : null;
       const path = typeof port.path === 'string' && port.path.length > 0 ? port.path : null;
       if (stableId === null || path === null) continue;
       seen.set(stableId, path);
@@ -1354,8 +1348,9 @@ export class SerialLogService {
       && session !== null && session !== undefined);
     if (candidates.length === 0) return { session: null, conflict: null };
     const normalizedPath = typeof path === 'string' && path.trim().length > 0 ? path.trim().toUpperCase() : null;
-    const catalogStableId = catalogIdentity !== null && isStrongIdentity(catalogIdentity?.stableId)
-      ? catalogIdentity.stableId
+    const catalogStableId = catalogIdentity !== null ? portIdentity(catalogIdentity) : null;
+    const strongCatalogStableId = catalogStableId !== null && isStrongIdentity(catalogStableId)
+      ? catalogStableId
       : null;
     const resolvedPortMatchesCatalog = catalogIdentity !== null
       && typeof catalogIdentity.path === 'string'
@@ -1387,19 +1382,19 @@ export class SerialLogService {
       if (exact.length === 1) {
         const entry = exact[0];
         const info = identityOf(entry.session);
-        if (catalogStableId !== null && catalogStableId !== stableId) {
+        if (strongCatalogStableId !== null && strongCatalogStableId !== stableId) {
           return {
             session: null,
             conflict: {
-              message: `端口 ${path} 当前设备身份为 ${catalogStableId}，与会话 ${entry.id} 的 ${stableId} 不符`,
-              details: { stableId: catalogStableId, sessionId: entry.id, path },
+              message: `端口 ${path} 当前设备身份为 ${strongCatalogStableId}，与会话 ${entry.id} 的 ${stableId} 不符`,
+              details: { stableId: strongCatalogStableId, sessionId: entry.id, path },
             },
           };
         }
         if (normalizedPath !== null && info.path !== normalizedPath) {
           // 强身份未变的端口迁移：当轮目录确认请求端口上就是同一强身份，
           // 会话自己会按 resolvePort 跟踪设备；复用同一 ID，不是静默跨身份接管。
-          if (catalogStableId !== null && catalogStableId === stableId && resolvedPortMatchesCatalog) {
+          if (strongCatalogStableId !== null && strongCatalogStableId === stableId && resolvedPortMatchesCatalog) {
             return { session: entry.session, conflict: null, migrated: true };
           }
           return {
@@ -1417,14 +1412,14 @@ export class SerialLogService {
 
     // 没有显式身份：只认这一轮目录刚确认的强身份与既有会话成对匹配，
     // 纯路径身份与发现账本 lastPath 一律不用于自动接管。
-    if (normalizedPath === null || catalogStableId === null) return { session: null, conflict: null };
-    const exact = candidates.filter(({ session }) => identityOf(session).stableId === catalogStableId);
+    if (normalizedPath === null || strongCatalogStableId === null) return { session: null, conflict: null };
+    const exact = candidates.filter(({ session }) => identityOf(session).stableId === strongCatalogStableId);
     if (exact.length > 1) {
       return {
         session: null,
         conflict: {
-          message: `多个会话共享设备身份 ${catalogStableId}，请显式指定 sessionId`,
-          details: { stableId: catalogStableId, candidates: exact.map(({ id }) => id) },
+          message: `多个会话共享设备身份 ${strongCatalogStableId}，请显式指定 sessionId`,
+          details: { stableId: strongCatalogStableId, candidates: exact.map(({ id }) => id) },
         },
       };
     }
@@ -1434,8 +1429,8 @@ export class SerialLogService {
         return {
           session: null,
           conflict: {
-            message: `设备身份 ${catalogStableId} 已绑定到会话 ${exact[0].id}（${info.path}），不能自动接管 ${path}`,
-            details: { stableId: catalogStableId, sessionId: exact[0].id, path: info.path },
+            message: `设备身份 ${strongCatalogStableId} 已绑定到会话 ${exact[0].id}（${info.path}），不能自动接管 ${path}`,
+            details: { stableId: strongCatalogStableId, sessionId: exact[0].id, path: info.path },
           },
         };
       }
@@ -2089,10 +2084,16 @@ export class SerialLogService {
       if (atPath.length === 0) return { ok: false, reason: 'offline' };
       if (atPath.length > 1) return { ok: false, reason: 'ambiguous' };
       const row = atPath[0];
-      if (!isStrongIdentity(row.stableId)) return { ok: false, reason: 'weak' };
-      if (row.stableId !== window.stableId) return { ok: false, reason: 'identity-changed' };
-      const sameIdentity = rows.filter((port) => port.stableId === window.stableId);
-      if (sameIdentity.length > 1) return { ok: false, reason: 'ambiguous' };
+      const rowIdentity = portIdentity(row);
+      if (!isStrongIdentity(rowIdentity)) return { ok: false, reason: 'weak' };
+      if (rowIdentity !== window.stableId) return { ok: false, reason: 'identity-changed' };
+      // 与打开/重连/恢复同一份双向唯一判据：身份全目录唯一且所在端口唯一。
+      const resolution = resolveUniquePort(rows, { stableId: window.stableId });
+      if (resolution.status === 'ambiguous') return { ok: false, reason: 'ambiguous' };
+      if (resolution.status !== 'unique') return { ok: false, reason: 'identity-changed' };
+      if (resolution.port.path.trim().toUpperCase() !== window.path) {
+        return { ok: false, reason: 'identity-changed' };
+      }
       return { ok: true, reason: null };
     };
 
@@ -2131,10 +2132,17 @@ export class SerialLogService {
       const entry = this.#registry.get(window.id, { scope: resolvedScope });
       if (entry !== null && entry.session === suspended && this.#closingFor.has(window.id) === false
         && typeof suspended.abortFlashSuspension === 'function') {
-        const ambiguous = catalogCheck.reason !== 'offline' && catalogCheck.reason !== 'session-changed';
+        // 暂时枚举失败/离线不是身份歧义：退出到 waiting-device，由目录恢复后的
+        // 唯一性解析自动重连；真实歧义/身份变化/弱身份才进入 ambiguous 等人工处理。
+        const transient = catalogCheck.reason === 'offline'
+          || catalogCheck.reason === 'scan-failed'
+          || catalogCheck.reason === 'session-changed';
+        const ambiguous = !transient;
         const message = catalogCheck.reason === 'offline'
           ? '设备离线，等待重新出现'
-          : '烧录期间会话目标已变更或身份不确定，已中止恢复';
+          : catalogCheck.reason === 'scan-failed'
+            ? '端口枚举暂时失败，已中止烧录，等待目录恢复后重连'
+            : '烧录期间会话目标已变更或身份不确定，已中止恢复';
         try {
           await suspended.abortFlashSuspension({ ambiguous, message });
         } catch {
@@ -2142,6 +2150,18 @@ export class SerialLogService {
         }
       }
       if (workError !== null) throw workError;
+      if (catalogCheck.reason === 'scan-failed'
+        && (result === null || typeof result !== 'object' || result.ok === true
+          || result.error?.code === DEVICE_WAIT_CODES.ambiguous)) {
+        return {
+          ok: false,
+          error: {
+            code: CATALOG_UNVERIFIED_CODE,
+            message: '端口枚举暂时失败，设备身份暂不可验证，已中止烧录；目录恢复后会话将自动重连',
+            details: { reason: 'catalog-scan-failed' },
+          },
+        };
+      }
       if (result !== null && typeof result === 'object' && result.ok === true) {
         return { ok: false, error: { code: 'device/ambiguous', message: '烧录期间会话目标已变更或已关闭，已中止恢复' } };
       }
@@ -2294,8 +2314,9 @@ export class SerialLogService {
     if (this.catalog === null) return;
     let ports;
     try {
-      // 与发现/重连共用同一轮合并扫描，受最小间隔约束。
-      ports = await this.#discover();
+      // 与发现/重连共用同一轮合并扫描，受最小间隔约束；枚举失败不当作设备消失
+      // （暂时性错误由发现/恢复路径处理），避免把 connected 会话误判掉线。
+      ports = await this.#discover({ fresh: true });
     } catch {
       return;
     }
@@ -2303,13 +2324,12 @@ export class SerialLogService {
     const paths = new Set(ports
       .filter(port => port !== null && typeof port === 'object' && typeof port.path === 'string')
       .map(port => port.path.toUpperCase()));
-    const stableIds = new Set(ports
-      .filter(port => port !== null && typeof port === 'object' && typeof port.stableId === 'string')
-      .map(port => port.stableId));
     for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
       if (typeof session.noteDeviceLost !== 'function') continue;
       const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
-      if (info === null || (info.state !== 'connected' && info.state !== 'connecting')) continue;
+      // 只检查已建立的连接：`connecting` 是打开/重连进行中，端口解析尚未完成，
+      // 目录里暂时没有目标端口不能当成掉线（否则会把正常离线打开/迁移打断）。
+      if (info === null || info.state !== 'connected') continue;
       // The open handle belongs to one COM path; if that path is gone the
       // transport is dead even when the same device re-enumerated elsewhere.
       const present = paths.has(String(info.path ?? '').toUpperCase());
