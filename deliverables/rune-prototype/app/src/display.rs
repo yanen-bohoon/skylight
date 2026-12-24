@@ -8870,6 +8870,7 @@ mod r5_tests {
         assert_eq!(error.code, "session/validation-failed · COM port path is required");
 
         s.new_session_error = None;
+        s.new_session_port = "COM3".into();
         s.new_session_stable = TextEdit::new("X".repeat(129));
         submit_new_session(&mut s);
         let error = s.new_session_error.clone().expect("过长 stableId 应报错");
