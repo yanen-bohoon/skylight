@@ -1,5 +1,5 @@
 import { DroppedLineLedger } from './dropped-ledger.js';
-import { resolveScope, UNCATEGORIZED_PROJECT_KEY } from './project-scope.js';
+import { resolveScope } from './project-scope.js';
 import { SERIAL_LOG_STREAM_PATH } from './stream-paths.js';
 
 export { SERIAL_LOG_STREAM_PATH };
@@ -217,7 +217,7 @@ export function registerSerialLogStream({
     let projectKey = null;
     try {
       const url = new URL(request.url ?? '/', 'http://localhost');
-      sessionId = url.searchParams.get('sessionId');
+      sessionId = url.searchParams.get('devSessionId');
       // The caller names a DSH Session; the Host derives the project from it so
       // a client that sends no key, or a stale one, cannot stream across projects.
       const derived = typeof resolveCallerScope === 'function'
@@ -230,13 +230,13 @@ export function registerSerialLogStream({
     }
 
     try {
-      // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
-      // 独立主机按**令牌**定作用域（root=global），查询串里的 projectKey 不生效；
-      // 没有注入口（DSH 路径）时仍按 dshSessionId / 查询串派生，行为不变。
+      // 流也是读：作用域与列表/详情同一套；独立主机按**令牌**定作用域（root=global），
+      // 查询串里的 projectKey 不生效；没有注入口（DSH 路径）时必须显式真实项目键，
+      // 不再回退 uncategorized 默认桶（D9）。
       const providedScope = typeof scopeOfRequest === 'function' ? scopeOfRequest(request) : null;
       const scope = providedScope !== null && providedScope !== undefined
         ? providedScope
-        : resolveScope({ projectKey, fallback: UNCATEGORIZED_PROJECT_KEY });
+        : resolveScope({ projectKey });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;

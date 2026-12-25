@@ -636,7 +636,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     { code: 'session/not-found' },
   );
   const registry = new SessionRegistry();
-  registry.add({ devSessionId: 'ssh-1', channelId: 'ssh-1:ssh', role: CHANNEL_ROLE.SSH, session: { getInfo: () => ({ id: 'ssh-1' }) }, meta: {} });
+  registry.add({ devSessionId: 'ssh-1', channelId: 'ssh-1:ssh', role: CHANNEL_ROLE.SSH, projectKey: 'project-a', session: { getInfo: () => ({ id: 'ssh-1' }) }, meta: {} });
   const serviceWithSsh = new SerialLogService({ registry });
   await assert.rejects(
     () => serviceWithSsh.configureSerialSession('ssh-1', { baudRate: 9600 }, { scope: GLOBAL }),

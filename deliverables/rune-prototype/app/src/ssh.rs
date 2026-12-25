@@ -21,8 +21,7 @@ pub enum Op {
     Interrupt,
     Resize(u16, u16),
     Guard,
-    Profiles,
-    Changes,
+    Profiles(String),
     Watch(u64),
 }
 #[derive(Debug)]
@@ -234,7 +233,7 @@ pub fn open(s: &mut State) {
     }
 }
 pub fn request(s: &mut State, op: Op) {
-    if matches!(op, Op::Guard | Op::Profiles | Op::Changes) {
+    if matches!(op, Op::Guard | Op::Profiles(_)) {
         enqueue(s, String::new(), op);
         return;
     }

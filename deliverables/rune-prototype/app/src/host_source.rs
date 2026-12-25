@@ -6,6 +6,7 @@
 //! - 不按修改时间挑「最新 discovery」；URL 只接受回环地址（127.0.0.1 / ::1）。
 
 use crate::event_hub::EventSink;
+use crate::host_lifecycle::{DEV_SESSION_MODEL_FIELD, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
@@ -31,11 +32,11 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
     "sessions.retry",
         "serial.open", "serial.write", "serial.configure",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
-        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "ssh.interrupt", "ssh.resize", "shell.ssh.guard", "shell.ssh.profiles",
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
-        "ports.list",
+        "shell.ports",
         "projects.list", "projects.create", "projects.rename",
 ];
 
@@ -440,7 +441,7 @@ pub enum B6Outcome {
 pub(crate) enum HostCommand {
     Ssh(String, crate::ssh::Op),
     Serial(String, crate::serial::Op),
-    Activate(Option<String>),
+    Activate(String),
     Rename { session_id: String, name: String },
     Close { session_id: String },
     Retry { session_id: String },
@@ -572,7 +573,7 @@ fn run_commands(
     {
         let events = tx.clone();
         thread::spawn(move || while let Ok((ep, request_id)) = ports_rx.recv() {
-            let outcome = rpc_envelope(&ep.host, ep.port, &ep.token, "ports.list", "{}", Duration::from_secs(10));
+            let outcome = rpc_envelope(&ep.host, ep.port, &ep.token, "shell.ports", "{}", Duration::from_secs(10));
             send_main(&events, HostEvent::Ports { request_id, outcome });
         });
     }
@@ -826,11 +827,8 @@ fn run_commands(
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
         HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } => unreachable!(),
-        HostCommand::Activate(target) => {
-            let params = match target {
-                Some(id) => format!("{{\"devSessionId\":\"{}\"}}", json_escape(&id)),
-                None => "{\"devSessionId\":null}".to_string(),
-            };
+        HostCommand::Activate(id) => {
+            let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(&id));
             rpc(&ep.host, ep.port, &ep.token, "sessions.activate", &params).map(|_| ())
         }
         HostCommand::Rename { session_id, name } => {
@@ -957,11 +955,16 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 &format!(r#"{{"devSessionId":"{sid}","cols":{cols},"rows":{rows}}}"#),
             ),
         ),
-        Op::Guard => ("守卫", rpc(h, p, t, "ssh.guard.get", "{}")),
-        Op::Profiles => ("档案", rpc(h, p, t, "ssh.profiles.list", "{}")),
-        Op::Changes => (
-            "主机密钥",
-            rpc(h, p, t, "ssh.hostkey.changes", r#"{"limit":10}"#),
+        Op::Guard => ("守卫", rpc(h, p, t, "shell.ssh.guard", "{}")),
+        Op::Profiles(project) => (
+            "档案",
+            rpc(
+                h,
+                p,
+                t,
+                "shell.ssh.profiles",
+                &format!(r#"{{"projectKey":"{}"}}"#, json_escape(&project)),
+            ),
         ),
         Op::Watch(_) => unreachable!(),
     };
@@ -990,7 +993,7 @@ fn start_pty(
                 continue;
             };
             let path = format!(
-                "/serialLog/ssh/terminal/stream?screen=1&sessionId={}&token={}",
+                "/serialLog/ssh/terminal/stream?screen=1&devSessionId={}&token={}",
                 percent(&id),
                 percent(&ep.token)
             );
@@ -1675,7 +1678,7 @@ fn start_log(
             }
             connection += 1;
             let path = format!(
-                "/serialLog/stream?sessionId={}&token={}",
+                "/serialLog/stream?devSessionId={}&token={}",
                 percent(&session_id),
                 percent(&token)
             );
@@ -2132,6 +2135,16 @@ fn read_discovery(path: &Path, home: &Path, marker: &IsolationMarker) -> Result<
         return Err("discovery 不在 SKYLIGHT_HOME/skylight 下".to_string());
     }
     let _ = split_url(&url)?;
+    if value.get("protocol").and_then(Json::as_f64) != Some(PROTOCOL_VERSION as f64) {
+        return Err(format!(
+            "discovery 的 protocol 不匹配（要 {PROTOCOL_VERSION}）"
+        ));
+    }
+    if value.get(DEV_SESSION_MODEL_FIELD).and_then(Json::as_f64) != Some(DEV_SESSION_MODEL_VERSION as f64) {
+        return Err(format!(
+            "discovery 的 devSessionModelVersion 不匹配（要 {DEV_SESSION_MODEL_VERSION}）"
+        ));
+    }
     Ok(Discovery { url, token, pid: pid.min(u32::MAX as u64) as u32 })
 }
 
@@ -2904,11 +2917,11 @@ mod readonly_guard {
         "sessions.retry",
         "serial.open", "serial.write", "serial.configure",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
-        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "ssh.interrupt", "ssh.resize", "shell.ssh.guard", "shell.ssh.profiles",
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
-        "ports.list",
+        "shell.ports",
         "projects.list", "projects.create", "projects.rename",
     ];
     /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
@@ -2921,11 +2934,11 @@ mod readonly_guard {
         "sessions.retry",
         "serial.open", "serial.write", "serial.configure",
         "ssh.open", "ssh.write", "ssh.exec", "ssh.snapshot", "ssh.read", "ssh.wait",
-        "ssh.interrupt", "ssh.resize", "ssh.guard.get", "ssh.profiles.list", "ssh.hostkey.changes",
+        "ssh.interrupt", "ssh.resize", "shell.ssh.guard", "shell.ssh.profiles",
         "devices.list", "devices.state",
         "logs.sessions", "logs.read", "logs.prune", "logs.settings",
         "ssh.archive.get", "ssh.archive.now",
-        "ports.list",
+        "shell.ports",
         "projects.list", "projects.create", "projects.rename",
     ];
 
@@ -3158,11 +3171,11 @@ mod readonly_guard {
             host,
             port.parse().expect("port"),
             &token,
-            "ports.list",
+            "shell.ports",
             "{}",
             std::time::Duration::from_secs(10),
         )
-        .expect("ports.list");
+        .expect("shell.ports");
         let ports = super::parse_ports(&value);
         println!(
             "R5_PORTS={:?}",
@@ -3287,7 +3300,7 @@ mod r1_review_fixes {
         let path = home.join("skylight").join(format!("host-{pid}-{suffix}.json"));
         let body_pid = body_pid.unwrap_or(pid);
         let body = format!(
-            "{{\"v\":1,\"pid\":{body_pid},\"url\":\"{}\",\"token\":\"{}\",\"startedAt\":1,\"protocol\":2}}",
+            "{{\"v\":1,\"pid\":{body_pid},\"url\":\"{}\",\"token\":\"{}\",\"startedAt\":1,\"protocol\":{PROTOCOL_VERSION},\"devSessionModelVersion\":{DEV_SESSION_MODEL_VERSION}}}",
             json_escape(url),
             json_escape(token)
         );
@@ -3452,6 +3465,35 @@ mod r1_review_fixes {
         fs::write(&mine, format!("{{\"pid\":100,\"url\":\"http://192.0.2.1:1234\",\"token\":\"{TOKEN}\"}}")).unwrap();
         let error = load_discovery(None, home, "p4").unwrap_err();
         assert!(error.contains("回环"), "非回环 URL 应拒绝：{error}");
+    }
+
+    #[test]
+    fn discovery_rejects_wrong_protocol_or_dev_session_model_version() {
+        let temp = temp_home("versions");
+        let home = temp.path();
+        write_marker(home, "p4", 4242, home);
+        let file = write_discovery(home, 4242, TOKEN, LOOPBACK_URL, None);
+
+        // protocol 999 拒绝
+        fs::write(&file, format!(
+            "{{\"v\":1,\"pid\":4242,\"url\":\"{LOOPBACK_URL}\",\"token\":\"{TOKEN}\",\"startedAt\":1,\"protocol\":999,\"devSessionModelVersion\":{DEV_SESSION_MODEL_VERSION}}}"
+        )).unwrap();
+        let error = load_discovery(Some(file.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("protocol"), "错误 protocol 应拒绝：{error}");
+
+        // devSessionModelVersion 999 拒绝
+        fs::write(&file, format!(
+            "{{\"v\":1,\"pid\":4242,\"url\":\"{LOOPBACK_URL}\",\"token\":\"{TOKEN}\",\"startedAt\":1,\"protocol\":{PROTOCOL_VERSION},\"devSessionModelVersion\":999}}"
+        )).unwrap();
+        let error = load_discovery(Some(file.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("devSessionModelVersion"), "错误 modelVersion 应拒绝：{error}");
+
+        // 缺 devSessionModelVersion 拒绝
+        fs::write(&file, format!(
+            "{{\"v\":1,\"pid\":4242,\"url\":\"{LOOPBACK_URL}\",\"token\":\"{TOKEN}\",\"startedAt\":1,\"protocol\":{PROTOCOL_VERSION}}}"
+        )).unwrap();
+        let error = load_discovery(Some(file.to_str().unwrap()), home, "p4").unwrap_err();
+        assert!(error.contains("devSessionModelVersion"), "缺 modelVersion 应拒绝：{error}");
     }
 
     // ── S4-3/4：流跟踪与缺口/重复/忽略/截断 ──
@@ -3902,12 +3944,9 @@ mod r1_review_fixes {
 
     #[test]
     fn b2_commands_send_exact_action_and_escaped_params() {
-        let (action, params) = capture_command(HostCommand::Activate(Some("a\"b".to_string())));
+        let (action, params) = capture_command(HostCommand::Activate("a\"b".to_string()));
         assert_eq!(action, "sessions.activate");
         assert_eq!(params.get("devSessionId").and_then(Json::as_str), Some("a\"b"));
-        let (action, params) = capture_command(HostCommand::Activate(None));
-        assert_eq!(action, "sessions.activate");
-        assert!(matches!(params.get("devSessionId"), Some(Json::Null)));
         let (action, params) = capture_command(HostCommand::Rename {
             session_id: "s1".to_string(),
             name: "新 \"名\"\n".to_string(),

@@ -5,6 +5,7 @@
 不改变任何 schema。每条工具描述只保留「一句话职责 + 关键限制 + 一个最小示例」，完整细节在这里。
 
 - MCP 协议版本：`2024-11-05` / `2025-03-26` / `2025-06-18`（初始化时回落到最新）
+- 主机协议：`PROTOCOL_VERSION` 3 + `DEV_SESSION_MODEL_VERSION` 1（发现/代理握手同时校验两者）
 - `SERVER_INFO`：`{ name: "skylight", version: MCP_SERVER_VERSION }`（当前 0.3.0）
 - 工具面共 17 个工具（12 既有 + v2.0 五工具），顺序即 `tools/list` 顺序
 - stdio 代理（`mcp/proxy.mjs`）与主机 `POST /mcp` 交出同一份 `TOOLS`
@@ -161,7 +162,8 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
     "state": "running",
     "pid": 12345,
     "startedAt": 1730000000000,
-    "protocol": 2,
+    "protocol": 3,
+    "devSessionModelVersion": 1,
     "version": "0.4.0",
     "shell": { "attached": true, "pid": 23456, "windowOpen": true }
   },
@@ -277,7 +279,7 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 
 ### serial_list
 
-列出本项目的串口与 SSH 会话（与人类面板看到的一致）。想复用已有会话时，从这里取 `sessionId`，
+列出本项目的串口与 SSH 会话（与人类面板看到的一致）。想复用已有会话时，从这里取会话 `id` 作为 `devSessionId`，
 不要重新打开端口。
 
 **参数**
@@ -360,7 +362,7 @@ serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&
 **示例**
 
 ```json
-serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
+serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n" })
 ```
 
 ### serial_read
@@ -432,8 +434,8 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 **示例**
 
 ```json
-serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0, "maxLines": 100 })
-serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "cursor": 0, "maxLines": 100 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "offsetBytes": 512 })
 ```
 
 ### serial_close
@@ -458,7 +460,7 @@ serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
 **示例**
 
 ```json
-serial_close({ "project": "demo", "sessionId": "serial-1" })
+serial_close({ "project": "demo", "devSessionId": "serial-1" })
 ```
 
 ### ssh_open
@@ -527,7 +529,7 @@ ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath":
 **示例**
 
 ```json
-ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
+ssh_exec({ "project": "demo", "devSessionId": "ssh-1", "command": "uname -a" })
 ```
 
 ### ssh_close
@@ -552,7 +554,7 @@ ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
 **示例**
 
 ```json
-ssh_close({ "project": "demo", "sessionId": "ssh-1" })
+ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 ```
 
 ### serial_flash
@@ -566,9 +568,8 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
 | `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` / `"reset"` / `"history"` |
-| `devSessionId` | string | 否 | — | 本项目内显式会话 id；锁定唯一目标。省略时必须给 `stableId` + `portPath` 离线预备/复用同身份会话，绝不隐式挑选默认或“最新”会话 |
-| `stableId` | string | 否 | — | 稳定设备身份（PnP 规范大小写不敏感、序列号精确）；无会话时与 `portPath` 成对提供 |
-| `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `sessionId` 同给时必须与会话路径一致；无会话离线预备时必填 |
+| `devSessionId` | string | 逐 action 必填 | — | 本项目内显式会话 id；锁定唯一目标。`probe` / `plan` / `flash` / `erase` / `reset` 必填（缺省在工具层以 `tool/invalid-arguments` 拒绝）；`history` 可省（按项目查询，传入时按该会话过滤）；绝不隐式挑选默认或“最新”会话 |
+| `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `devSessionId` 指向的会话路径不一致时拒绝；不用于离线预备会话 |
 | `firmwarePath` | string | 条件 | — | 显式固件路径（裸 `.bin` 或 `.elf`）；`plan` / `dryRun` / `flash` 必填 |
 | `offset` | string | 条件 | — | 只允许 BIN 的显式偏移（如 `"0x10000"`）；BIN 必填、从不推断。**ELF 凡传 `offset`（含等于应用分区 offset）一律在参数校验阶段拒绝** |
 | `format` | string | 否 | `"auto"` | `"auto"` 按 ELF magic/文件头识别；`"bin"` / `"elf"` 显式指定；`"elf"` 额外传 `offset` 直接拒绝 |
@@ -592,9 +593,9 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 - `flash`：写入实机。BIN 按显式 `offset` 原行为写入；ELF 先由项目烧录配置+分区表确认应用分区，再离线 `esptool elf2image` 生成/核实一个完整应用镜像写入该分区。
 - `erase`：擦除 flash。
 - `reset`：独立复位（硬复位，独立 `resetTimeoutMs`，可配合 `bootLogMs`），不调用 esptool，也不依赖 debug/OpenOCD 五工具。
-- `history`：按项目作用域查询持久 `FlashRecord`（可按 `sessionId` / `stableId` 过滤；不触碰设备，载荷不含宿主路径）。`stableId` 先按与 `serial_status` 相同的身份规则归一（PnP 实例 id 规范为大写、序列号精确），小写 PnP 查询也能命中规范身份记录，返回 `stableId` 为归一后的值；MCP、stdio 代理与 `/rpc` 同一语义。
+- `history`：按项目作用域查询持久 `FlashRecord`（可选显式 `devSessionId` 过滤；不触碰设备，载荷不含宿主路径）；不指定会话时返回项目内记录；MCP、stdio 代理与 `/rpc` 同一语义。
 
-**无会话单次调用**：`serial_flash` 以 `action:"flash"`、`stableId`、`portPath` 与固件参数发起时，会在一次调用内完成离线预备/复用会话、等上线、独占端口、烧录、校验、恢复监听、可选复位与启动日志；不需要 PowerShell 或手工准备会话。
+**显式会话**：`serial_flash` 只接受显式 `devSessionId` 指向的本项目既有串口会话；不接受 `stableId`/`portPath` 离线预备会话，也不会隐式选择默认/最新会话。
 
 **ELF 直烧（兼容 BIN，关键约束）**
 
@@ -607,8 +608,8 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 
 **流程与独占**
 
-1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查；显式 `sessionId` 与调用方任何目标标识（`stableId`/`portPath`/归一身份）冲突时执行前拒绝，代码 `device/ambiguous` 或 `flash/invalid-plan`，零探测、零进程、零设备调用。
-2. 解析或离线预备目标会话（项目作用域内显式 `sessionId`，或 `stableId`+`portPath`）。
+1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查；旧 `sessionId`/`stableId` 与 scope 字段在参数层拒绝；显式 `devSessionId` 与 `portPath` 不一致时执行前以 `flash/port-mismatch` 拒绝，零探测、零进程、零设备调用。
+2. 解析目标会话（项目作用域内显式 `devSessionId`；不接受 `stableId`+`portPath` 离线预备）。
 3. 等目标上线（`waitForDeviceMs`，事件驱动+节流扫描）；每次上线/目录变化复核身份与端口双向唯一，冲突/不确定立即中止（未执行）。
 4. 通过现有 `withFlashSuspended` 独占端口：presence=`suspended`、关闭共享传输；另一笔并发烧录立即 `flash/port-busy`，期间普通写入被拒。
 5. 以 argv 数组执行 esptool，有界输出写回同一会话日志（`source:"flash"`），独立 `timeoutMs`。
@@ -665,11 +666,11 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 **示例**
 
 ```json
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
+serial_flash({ "project": "demo", "action": "history" })
 ```
 
 ### serial_wait
@@ -683,15 +684,14 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `devSessionId` | string | 二选一 | — | 目标会话 id |
-| `stableId` | string | 二选一 | — | 目标设备的稳定 id（只找既有会话） |
+| `devSessionId` | string | 是 | — | 目标既有串口会话 id |
 | `event` | string | 否 | `"online"` | `online` / `offline` / `ambiguous` / `suspended` / `line` |
 | `match` | object | `line` 必填 | — | 仅 `event:"line"` 可用：`{ contains: string }`，1..128 字符；非 line 事件传会拒绝 |
 | `afterCursor` | integer | 否 | — | presence 事件游标（`event.cursor`）或 line 行游标（`nextCursor`/`line.cursor`），≥0 |
 | `timeoutMs` | integer | 否 | 30000 | 1..60000 |
 
-`sessionId` 与 `stableId` **必须正好提供一个**。设备可能还没有会话时，先调用
-`serial_open({ stableId, baudRate })` 建立持久会话（设备可离线），再 `serial_wait`。
+`devSessionId` **必须显式提供**（不接受 `stableId` 代替，也不查找默认/最新会话）。设备可能还没有会话时，先调用
+`serial_open({ stableId, baudRate })` 建立持久会话并取得会话 id，再把该 id 作为 `devSessionId` 调 `serial_wait`。
 
 **presence 等待返回**（`event` 为 `online`/`offline`/`ambiguous`/`suspended`）
 
@@ -765,9 +765,9 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
 **示例**
 
 ```json
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "online", "afterCursor": 6, "timeoutMs": 30000 })
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
-serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "line", "match": { "contains": "GAMMA-42" } })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "online", "afterCursor": 6, "timeoutMs": 30000 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "match": { "contains": "GAMMA-42" } })
 ```
 
 ### serial_raw_read
@@ -815,7 +815,7 @@ serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event
 **示例**
 
 ```json
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
 ```
 
 ## 典型流程
@@ -825,10 +825,10 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "
 ```json
 serial_status({ "project": "demo" })
 serial_open({ "project": "demo", "port": "COM3", "baudRate": 115200 })
-serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
-serial_read({ "project": "demo", "sessionId": "serial-1", "waitMs": 1000 })
-serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 43 })
-serial_close({ "project": "demo", "sessionId": "serial-1" })
+serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n" })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "waitMs": 1000 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "cursor": 43 })
+serial_close({ "project": "demo", "devSessionId": "serial-1" })
 ```
 
 每一步的失败都以 `{ok:false, error:{code,...}}` + `isError:true` 返回；`session/not-found` 通常表示
@@ -838,8 +838,8 @@ serial_close({ "project": "demo", "sessionId": "serial-1" })
 
 ```json
 serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&PID_1001\\X" })
-serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "online" })
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "afterCursor": 6 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "online" })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "offline", "afterCursor": 6 })
 ```
 
 `serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标，离线时 `serial_read`/`serial_snapshot` 可读历史，`serial_write` 立即报错且不缓存，`serial_wait` 与 `serial_flash` 各自独立超时。
@@ -847,11 +847,11 @@ serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "a
 ### 关键字等待 → 跨周期报告 → 按证据引用取回
 
 ```json
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
 serial_status({ "project": "demo", "deviceId": "USB\\VID_303A&PID_1001\\X", "sinceSeq": 0 })
 serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "USB\\VID_303A&PID_1002\\Y"] })
-serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 256 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "offsetBytes": 512 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 256 })
 ```
 
 `serial_status` 报告里的 `evidenceRefs[]` 给出 `sessionId` 与 `lineCursor`/`offsetBytes`/`rawByteOffset`；
@@ -862,24 +862,24 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "
 
 ```json
 ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
-ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
-ssh_close({ "project": "demo", "sessionId": "ssh-1" })
+ssh_exec({ "project": "demo", "devSessionId": "ssh-1", "command": "uname -a" })
+ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 ```
 
 ### 烧录 probe → plan → flash
 
 ```json
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "probe" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "probe" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
 ```
 
 ### 原始字节分页
 
 ```json
-serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0 })
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 65536, "maxBytes": 65536 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "cursor": 0 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 65536, "maxBytes": 65536 })
 ```
 
 循环到 `eof: true` 为止；需要直接读文件的本地 agent 用 `mode:"file"` 取 `paths`。
@@ -973,7 +973,7 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `additionalProperties:false`），由 `DEBUG_FIVE_TOOL_ACTIONS`（`debug_control` 复用
 `DEBUG_CONTROL_ACTIONS`）单一同源生成；`maxPauseMs` 等
 参数只出现在适用分支（如 `capture`），不再在顶层误导其他 action。经描述压缩与 18KB 守卫
-落地后，`JSON.stringify(TOOLS)` 实测为 **17,636 B / 18,432 B（余 796 B，17 个工具）**；
+落地后，`JSON.stringify(TOOLS)` 实测为 **18,205 B / 18,432 B（余 227 B，17 个工具）**；
 测量脚本：`scripts/debug-five/budget.mjs`。未删工具、未新增工具名、未弱化校验。
 
 **`debug_session.probes` 五种枚举状态**（`enumeration.state` / `capabilities` / docs 同源）：
@@ -1052,7 +1052,7 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
 
 ### A 隔离 Host 审批与预绑定（离线验证）
 
-调试门开启时，生产组合额外装配壳管理动作 `debug.approval`，不属于 MCP 或 41 个公开动作。
+调试门开启时，生产组合额外装配壳管理动作 `debug.approval`，不属于 MCP 或 30 个公开动作。
 只有 F1 核验的 root + shell 可用。经 `/rpc` 提交 `params.projectKey`、`decision` 和 `grant`。
 `approve` 需提供唯一 id、同项目 projectKey、规范大写 MAC 的 esp32s3 设备号 deviceId、
 actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 只需 grant.id 和外层项目键。

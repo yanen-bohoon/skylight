@@ -190,6 +190,29 @@ test('schema: withProject puts project first without mutating the source schema'
   assert.equal(flash.inputSchema.additionalProperties, false);
   assert.ok(!Object.hasOwn(FLASH_PARAMETERS.properties, 'project'), 'FLASH_PARAMETERS 保持 L0 原样');
   assert.deepEqual(FLASH_PARAMETERS.required, ['action']);
+  assert.deepEqual(
+    flash.inputSchema.oneOf,
+    FLASH_PARAMETERS.oneOf,
+    'serial_flash 的逐 action oneOf 原样随 schema 输出',
+  );
+});
+
+test('tools: serial_flash requires devSessionId per action (history optional)', () => {
+  const tool = byName().get('serial_flash');
+  const flash = (extra) => face.toolArgumentProblem(tool, { project: PROJECT, ...extra });
+  for (const action of ['probe', 'plan', 'flash', 'erase', 'reset']) {
+    assert.equal(flash({ action }), 'missing required argument devSessionId', action);
+    assert.equal(flash({ action, devSessionId: 's1' }), null, action);
+    assert.equal(flash({ action, devSessionId: '   ' }), 'argument devSessionId must be a non-empty string', action);
+    assert.equal(flash({ action: action, devSessionId: 42 }), 'argument devSessionId must be string', action);
+  }
+  assert.equal(flash({ action: 'history' }), null, 'history 可不带 devSessionId');
+  assert.equal(flash({ action: 'history', devSessionId: 's1' }), null);
+  assert.equal(flash({ action: 'history', devSessionId: '   ' }), 'argument devSessionId must be a non-empty string');
+  // 逐 action 允许同一 action 的其他契约字段（oneOf 分支不封闭其他属性）。
+  assert.equal(flash({
+    action: 'plan', devSessionId: 's1', firmwarePath: 'f.bin', offset: '0x10000', format: 'bin', expectedChip: 'esp32s3',
+  }), null);
 });
 
 test('tools: explicit project is required and validated on every tool', () => {

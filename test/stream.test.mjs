@@ -133,7 +133,7 @@ test('stream: registers the exact upgrade path and bridges session frames to the
 
   const socket = new FakeSocket();
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=session-1' },
+    { url: '/serialLog/stream?devSessionId=session-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
   );
@@ -188,7 +188,7 @@ test('stream: closes a missing session with code 1008 and releases the admission
   const h = createHarness();
   const socket = new FakeSocket();
 
-  await h.routes[0].handler({ url: '/serialLog/stream' }, socket, Buffer.alloc(0));
+  await h.routes[0].handler({ url: '/serialLog/stream?projectKey=proj-a' }, socket, Buffer.alloc(0));
 
   const wss = FakeWebSocketServer.instances[0];
   assert.deepEqual(wss.lastSocket.closeCalls, [{ code: 1008, reason: 'session not found' }]);
@@ -205,7 +205,7 @@ test('stream: closes with 1008 when service.subscribe throws', async () => {
 
   const socket = new FakeSocket();
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=missing' },
+    { url: '/serialLog/stream?devSessionId=missing&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
   );
@@ -232,7 +232,7 @@ test('stream: rejects a 403 admission with 403', async () => {
   const h = createHarness({ admission: { rejection: 403 } });
   const socket = new FakeSocket();
 
-  await h.routes[0].handler({ url: '/serialLog/stream?sessionId=s' }, socket, Buffer.alloc(0));
+  await h.routes[0].handler({ url: '/serialLog/stream?devSessionId=s&projectKey=proj-a' }, socket, Buffer.alloc(0));
 
   assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
   assert.equal(socket.destroyed, true);
@@ -250,7 +250,7 @@ test('stream: rejects with 403 when admitConnection itself throws', async () => 
   });
   const socket = new FakeSocket();
 
-  await h.routes[0].handler({ url: '/serialLog/stream?sessionId=s' }, socket, Buffer.alloc(0));
+  await h.routes[0].handler({ url: '/serialLog/stream?devSessionId=s&projectKey=proj-a' }, socket, Buffer.alloc(0));
 
   assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
   assert.equal(socket.destroyed, true);
@@ -263,7 +263,7 @@ test('stream: dsh 0.2.x release runs exactly once across raw socket close and ws
   const socket = new FakeSocket();
 
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=session-1' },
+    { url: '/serialLog/stream?devSessionId=session-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
   );
@@ -285,7 +285,7 @@ test('stream: dsh 0.3.x framework admission upgrades with the fourth peer argume
   const socket = new FakeSocket();
 
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=session-1' },
+    { url: '/serialLog/stream?devSessionId=session-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
     { id: 'peer-1' },
@@ -308,7 +308,7 @@ test('stream: dsh 0.3.x framework admission accepts an undefined peer value', as
 
   // 第 4 个参数位存在即可：anonymous 路由允许 peer 为 undefined。
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=session-1' },
+    { url: '/serialLog/stream?devSessionId=session-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
     undefined,
@@ -326,7 +326,7 @@ test('stream: neither admission capability throws a clear TypeError', async () =
 
   // 0.2.x 的三参数调用 + 没有 admitConnection：不能把未准入的连接放行。
   await assert.rejects(
-    h.routes[0].handler({ url: '/serialLog/stream?sessionId=s' }, socket, Buffer.alloc(0)),
+    h.routes[0].handler({ url: '/serialLog/stream?devSessionId=s&projectKey=proj-a' }, socket, Buffer.alloc(0)),
     /registerSerialLogStream requires connection\.admitConnection .*fourth peer argument/,
   );
   assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
@@ -345,7 +345,7 @@ test('stream: a token-scoped caller reads with the token scope, not the query pr
   const globalScope = Object.freeze({ level: 'global', projectKey: null, dshSessionId: null });
   const h = createHarness({ scopeOfRequest: () => globalScope });
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=serial-log-9&projectKey=someone-else' },
+    { url: '/serialLog/stream?devSessionId=serial-log-9&projectKey=someone-else' },
     new FakeSocket(),
     Buffer.alloc(0),
   );
@@ -358,7 +358,7 @@ test('stream: without a token scope hook the query projectKey still selects the 
   FakeWebSocketServer.instances.length = 0;
   const h = createHarness();
   await h.routes[0].handler(
-    { url: '/serialLog/stream?sessionId=session-1&projectKey=proj-a' },
+    { url: '/serialLog/stream?devSessionId=session-1&projectKey=proj-a' },
     new FakeSocket(),
     Buffer.alloc(0),
   );
@@ -366,4 +366,21 @@ test('stream: without a token scope hook the query projectKey still selects the 
   assert.equal(h.subscriptions[0].scope.level, 'project');
   assert.equal(h.subscriptions[0].scope.projectKey, 'proj-a');
   h.cleanup();
+});
+
+test('stream: D9 rejects missing/uncategorized projectKey when no token scope hook is present', async () => {
+  for (const suffix of ['', '&projectKey=uncategorized', '&projectKey=uncategorized&projectKey=proj-a']) {
+    FakeWebSocketServer.instances.length = 0;
+    const h = createHarness();
+    const socket = new FakeSocket();
+    await h.routes[0].handler(
+      { url: `/serialLog/stream?devSessionId=session-1${suffix}` },
+      socket,
+      Buffer.alloc(0),
+    );
+    assert.match(socket.writes[0], /^HTTP\/1\.1 400 /, `suffix=${suffix}`);
+    assert.equal(h.subscriptions.length, 0, '不得订阅任何会话');
+    assert.equal(h.harness.released, true);
+    h.cleanup();
+  }
 });

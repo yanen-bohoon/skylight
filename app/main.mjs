@@ -20,6 +20,7 @@ import { ACTION_NAMES, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } f
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
+import { DevSessionIndex } from '../host/devsession-contract.js';
 import { resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
@@ -582,7 +583,8 @@ export async function createMainHost({
     // 服务留空占位（U9/U13 接），动作面先把 39 个名字与信封立起来。
     lock: null,
     announcementFile: null,
-    registry: new SessionRegistry(),
+    // 唯一会话注册表与唯一 DevSessionIndex：组合根只造这一份，服务与关闭流程共用。
+    registry: new SessionRegistry({ devSessionIndex: new DevSessionIndex() }),
     clients,
     liveness,
     events: new HostEvents({ now, snapshot: (scope) => eventsSnapshotOf(host, scope) }),
@@ -703,7 +705,7 @@ export async function createMainHost({
   // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
-    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events })
+    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events, registry: host.registry })
     : (services ?? null);
   if (wired !== null) {
     host.services = wired;

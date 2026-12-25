@@ -678,7 +678,7 @@ function sessionEntry({ id, openedAt, close }) {
     // 会话自己的公开投影（§3.4）：关闭流程只能读它，不许直接改会话字段。
     getInfo() { return { id, state: this.state, openedAt }; },
   };
-  return { devSessionId: id, role: CHANNEL_ROLE.SERIAL, projectKey: 'uncategorized', session, meta: { projectKey: 'uncategorized' } };
+  return { devSessionId: id, role: CHANNEL_ROLE.SERIAL, projectKey: 'project-a', session, meta: { projectKey: 'project-a' } };
 }
 
 function shutdownFixture({ entries = [], now = () => 1_000_000, warn = () => {} } = {}) {
@@ -802,7 +802,7 @@ test('shutdown: 60s cap sends reason shutdown-timeout, keeps public states uncha
       at: env.now(),
       sessionId: row.sessionId,
       sessionType: 'serial',
-      project: 'uncategorized',
+      project: 'project-a',
       action: 'host.shutdown',
       outcome: 'abandoned',
       code: null,

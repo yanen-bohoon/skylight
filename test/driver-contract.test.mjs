@@ -13,7 +13,7 @@ import { ACTION_LIST, ACTION_NAMES, CLIENT_KINDS } from '../host/protocol.js';
 import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
 import { TOOL_ACTIONS, TOOL_NAMES, TOOLS } from '../host/mcp-face.js';
-const PORT_LIST_ACTION = 'ports.list';
+const PORT_LIST_ACTION = 'shell.ports';
 
 /**
  * F7 契约（item 103）：`defineCapability` / `defineDriver` 的完整性校验、装配期
@@ -305,15 +305,15 @@ test('production: the port capability is shell-only after U7 and keeps the froze
   const capability = DRIVER_REGISTRY.getCapability(PORT_LIST_ACTION);
   assert.ok(capability !== null);
   assert.equal(capability.name, PORT_LIST_ACTION);
-  assert.equal(capability.action, null, 'ports.list 已迁出公开动作表');
-  assert.deepEqual(Object.keys(capability.params.checks), [], 'ports.list 没有参数');
+  assert.equal(capability.action, null, 'shell.ports 是明确壳能力，不在公开动作表');
+  assert.deepEqual(Object.keys(capability.params.checks), [], 'shell.ports 没有参数');
   assert.deepEqual([...capability.entries], ['shell']);
   assert.equal(capability.mcp, null);
   assert.equal(capability.front, null);
   assert.equal(capability.impact.scope, 'global');
   assert.equal(capability.resources.exclusive, false);
   assert.ok(DRIVERS.some((driver) => driver.id === 'serial-port-catalog'));
-  assert.equal(ACTION_PARAMS[PORT_LIST_ACTION], undefined, '公开动作表不再登记 ports.list');
+  assert.equal(ACTION_PARAMS[PORT_LIST_ACTION], undefined, '公开动作表不再登记 ports.list 或 shell.ports');
 });
 
 test('production: no MCP tool is added and the description budget is untouched', () => {
@@ -328,6 +328,6 @@ test('production: no MCP tool is added and the description budget is untouched',
 });
 
 test('production: the front mapping is read-only and no longer exposes the retired port capability', () => {
-  assert.equal(PORT_LIST_ACTION, 'ports.list');
+  assert.equal(PORT_LIST_ACTION, 'shell.ports');
   assert.equal(DRIVER_REGISTRY.frontMapping().some((entry) => entry.action === PORT_LIST_ACTION), false);
 });

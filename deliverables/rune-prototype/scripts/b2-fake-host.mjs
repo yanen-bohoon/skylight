@@ -129,7 +129,7 @@ const server = http.createServer((req, res) => {
           broadcast('session.active',{activeSessionId:'T',unreadCleared:[]});
           return reply({session});
         }
-        if (params.sessionId !== 'T' || !sessions.some(s=>s.id==='T')) return sendReply(res,200,fail('session/not-found','fake only'));
+        if (params.devSessionId !== 'T' || !sessions.some(s=>s.id==='T')) return sendReply(res,200,fail('session/not-found','fake only'));
         const lines = logs.get('T');
         if (action === 'serial.write') {
           const bytes = Buffer.from(params.data,params.encoding);
@@ -156,13 +156,17 @@ const server = http.createServer((req, res) => {
         return;
       }
       if (action === 'sessions.get') {
-        const session = sessions.find((s) => s.id === params.sessionId);
-        sendReply(res, 200, session ? ok({ session: { ...session } }) : fail('session/not-found', `no session ${params.sessionId}`));
+        const session = sessions.find((s) => s.id === params.devSessionId);
+        sendReply(res, 200, session ? ok({ session: { ...session } }) : fail('session/not-found', `no session ${params.devSessionId}`));
         return;
       }
       if (action === 'sessions.activate') {
-        const target = params.sessionId ?? null;
-        if (target !== null && !sessions.some((s) => s.id === target)) {
+        const target = params.devSessionId;
+        if (typeof target !== 'string' || target.trim() === '') {
+          sendReply(res, 200, fail('session/validation-failed', 'devSessionId must be a non-empty string'));
+          return;
+        }
+        if (!sessions.some((s) => s.id === target)) {
           sendReply(res, 200, fail('session/not-found', `no session ${target}`));
           return;
         }
@@ -172,7 +176,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       if (action === 'sessions.rename') {
-        const session = sessions.find((s) => s.id === params.sessionId);
+        const session = sessions.find((s) => s.id === params.devSessionId);
         const name = typeof params.name === 'string' ? params.name.trim() : '';
         if (!session || name.length < 1 || name.length > 40) {
           sendReply(res, 200, fail('session/validation-failed', 'name/not-found'));
@@ -184,7 +188,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       if (action === 'sessions.close') {
-        const index = sessions.findIndex((s) => s.id === params.sessionId);
+        const index = sessions.findIndex((s) => s.id === params.devSessionId);
         if (index < 0) { sendReply(res, 200, fail('session/not-found', 'no session')); return; }
         const [removed] = sessions.splice(index, 1);
         logs.delete(removed.id);
@@ -197,7 +201,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       if (action === 'sessions.retry') {
-        const session = sessions.find((s) => s.id === params.sessionId);
+        const session = sessions.find((s) => s.id === params.devSessionId);
         if (!session) { sendReply(res, 200, fail('session/not-found', 'no session')); return; }
         if (session.state !== 'error') { sendReply(res, 200, fail('session/validation-failed', 'not error')); return; }
         session.state = 'open';
@@ -235,7 +239,7 @@ server.on('upgrade', (req, socket, head) => {
       return;
     }
     if (url.pathname === '/serialLog/stream') {
-      const sessionId = url.searchParams.get('sessionId');
+      const sessionId = url.searchParams.get('devSessionId');
       const lines = logs.get(sessionId) || [];
       const set = logClients.get(sessionId) || new Set();
       logClients.set(sessionId, set);

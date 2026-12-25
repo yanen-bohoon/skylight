@@ -479,7 +479,7 @@ out.native.wsServer = typeof ws.Server === 'function';
   $seedProfile = Join-Path $sshDir 'ssh-profiles.json'
   $seedMeta = Join-Path $seedDir 'meta.json'
   $seedLines = Join-Path $seedDir 'lines.ndjson'
-  Write-Text $seedProfile '{"version":1,"projects":{"uncategorized":{"profiles":{"seed-profile":{"id":"seed-profile","projectKey":"uncategorized","alias":"seeded-profile","host":"127.0.0.1","port":22,"user":"demo","authMode":"external","keyId":null,"identityFile":"C:\\Users\\demo\\.ssh\\id_ed25519","hostKeyFingerprint":null,"hostKeyPolicy":"dev-auto","keyState":"ready","lastConnectedAt":null,"createdAt":1700000000000,"updatedAt":1700000000000}}}}}'
+  Write-Text $seedProfile '{"version":1,"projects":{"b7-e2e":{"profiles":{"seed-profile":{"id":"seed-profile","projectKey":"b7-e2e","alias":"seeded-profile","host":"127.0.0.1","port":22,"user":"demo","authMode":"external","keyId":null,"identityFile":"C:\\Users\\demo\\.ssh\\id_ed25519","hostKeyFingerprint":null,"hostKeyPolicy":"dev-auto","keyState":"ready","lastConnectedAt":null,"createdAt":1700000000000,"updatedAt":1700000000000}}}}}'
   Write-Text $seedMeta '{"sessionId":"seed-history","kind":"serial","path":"COM9","baudRate":115200,"createdAt":1700000000000,"closedAt":1700000001000}'
   $seedLineText = @'
 {"t":1700000000000,"s":"rx","x":"RX seeded boot\r\n"}
@@ -501,7 +501,7 @@ out.native.wsServer = typeof ws.Server === 'function';
   Start-Sleep -Seconds 10
   $historyShot = Save-Shot $runeHistory.Id (Join-Path $EvidenceOut 'history-existing-data.png')
   $logsAnswer = Invoke-Rpc $discHistory.Data.url $discHistory.Data.token 'logs.sessions' '{"projectKey":"uncategorized"}'
-  $profilesAnswer = Invoke-Rpc $discHistory.Data.url $discHistory.Data.token 'ssh.profiles.list' '{"projectKey":"uncategorized"}'
+  $profilesAnswer = Invoke-Rpc $discHistory.Data.url $discHistory.Data.token 'shell.ssh.profiles' '{"projectKey":"b7-e2e"}'
   $seededSession = @($logsAnswer.value.sessions | Where-Object { $_.sessionId -eq 'seed-history' }).Count -eq 1
   $seededProfile = @($profilesAnswer.value.profiles | Where-Object { $_.id -eq 'seed-profile' -and $_.alias -eq 'seeded-profile' }).Count -eq 1
   Check $seededSession 'existing log history is listed from the unchanged storage root'

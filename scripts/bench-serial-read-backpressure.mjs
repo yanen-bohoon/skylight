@@ -140,7 +140,7 @@ try {
     flushPollMs: 5,
   });
   await routes[0].handler(
-    { url: `${SERIAL_LOG_STREAM_PATH}?sessionId=${SESSION_ID}` },
+    { url: `${SERIAL_LOG_STREAM_PATH}?devSessionId=${SESSION_ID}` },
     { write() {}, once() {}, destroy() {} },
     Buffer.alloc(0),
   );

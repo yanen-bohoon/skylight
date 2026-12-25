@@ -21,7 +21,7 @@ export function sshFixture({sessions,setActive,broadcast,record,ok,fail}) {
     send(Buffer.from(text+'\r\n'));
   };
   function attach(ws,query) {
-    if (query.get('sessionId')!=='X' || query.get('screen')!=='1') return ws.close();
+    if (query.get('devSessionId')!=='X' || query.get('screen')!=='1') return ws.close();
     sockets.add(ws);
     ws.on('close',()=>sockets.delete(ws));
     send({type:'ready',session:{state:'connected',input:arbiter.getState()},cols,rows});
@@ -29,9 +29,8 @@ export function sshFixture({sessions,setActive,broadcast,record,ok,fail}) {
   }
   async function rpc(action,p,client) {
     if (client?.kind!=='shell') return fail('host/unauthorized','shell required');
-    if (action==='ssh.profiles.list') return ok({profiles:[{id:'demo'},{id:'demo-ok'}],hostKeyChanges:[]});
-    if (action==='ssh.hostkey.changes') return ok({changes:[{profileId:'demo'}]});
-    if (action==='ssh.guard.get') return ok({guard:guard.snapshot()});
+    if (action==='shell.ssh.profiles') return ok({profiles:[{id:'demo'},{id:'demo-ok'}]});
+    if (action==='shell.ssh.guard') return ok({guard:guard.snapshot()});
     if (action==='ssh.open') {
       if (p.profileId==='demo') {
         const code=SSH_FAILURE_CODES.HOST_KEY_VERIFICATION_FAILED;
@@ -48,7 +47,7 @@ export function sshFixture({sessions,setActive,broadcast,record,ok,fail}) {
       void arbiter.acquireAgent({operation:'queued',queue:true}).catch(e=>record({queuedRejected:e.code}));
       return ok({session});
     }
-    if (p.sessionId!=='X') return fail('session/not-found','fixture only');
+    if (p.devSessionId!=='X') return fail('session/not-found','fixture only');
     if (action==='ssh.write'||action==='ssh.interrupt') {
       const bytes=action==='ssh.write'?Buffer.from(p.data,p.encoding):Buffer.from([3]);
       await arbiter.writeHuman(()=>output(bytes[0]===3?'^C':bytes.toString().trimEnd()));

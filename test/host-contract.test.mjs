@@ -106,19 +106,12 @@ const SPEC_ACTION_NAMES = Object.freeze([
   'ssh.archive.now',
 ]);
 
-/** U7：已迁出公开动作表、只保留壳专用能力的旧 RETIRED 管理动作。 */
+/** 明确壳能力表（非公开动作、非旧 RETIRED 同名）：端口目录、SSH 只读、串口在线配置。 */
 const SHELL_ACTION_NAMES = Object.freeze([
-  'ports.list',
-  'ssh.profiles.list',
-  'ssh.profiles.create',
-  'ssh.profiles.update',
-  'ssh.profiles.delete',
-  'ssh.profiles.repair',
-  'ssh.profiles.rotate',
-  'ssh.profiles.audit',
-  'ssh.guard.get',
-  'ssh.guard.set',
-  'ssh.hostkey.changes',
+  'shell.ports',
+  'shell.ssh.profiles',
+  'shell.ssh.guard',
+  'serial.configure',
 ]);
 
 /**
@@ -136,7 +129,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'host.window.show': [],
   'sessions.list': [['scope', 'object', false]],
   'sessions.get': [['devSessionId', 'string', true], ['include', 'array', false]],
-  'sessions.activate': [['devSessionId', 'string|null', true]],
+  'sessions.activate': [['devSessionId', 'string', true]],
   'sessions.rename': [['devSessionId', 'string', true], ['name', 'string', true]],
   'sessions.close': [['devSessionId', 'string', true]],
   'sessions.retry': [['devSessionId', 'string', true]],
@@ -260,11 +253,11 @@ const DEFAULTED_PARAMS = Object.freeze(['ssh.read:mode']);
 const DEFAULTED_VALUES = Object.freeze({ 'ssh.read:mode': 'screen' });
 
 /**
- * 契约本身是"条件必填"的两个参数（不是缺陷）：
- *  - `serial.open` 的 `path`：给 stableId 时可空；
- *  - `sessions.activate` 的 `devSessionId`：允许 `null`（"没有活动会话"）。
+ * 契约本身是"条件必填"的参数（不是缺陷）：
+ *  - `serial.open` 的 `path`：给 stableId 时可空。
+ * `sessions.activate` 的 `devSessionId` 已收紧为必填非空字符串（禁止 null 清指针/回退）。
  */
-const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:devSessionId']);
+const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path']);
 
 /**
  * 字段级必填由**下层**判的参数：`serial.flash` 的 `action`。
@@ -789,7 +782,7 @@ const RETURN_PARAMS = Object.freeze({
   'serial.write': { devSessionId: 's1', data: 'x' },
   'serial.read': { devSessionId: 's1' },
   'serial.snapshot': { devSessionId: 's1' },
-  'serial.flash': { action: 'probe', portPath: 'COM3' },
+  'serial.flash': { action: 'probe', portPath: 'COM3', devSessionId: 's1' },
   'serial.wait': { devSessionId: 's1', event: 'online' },
   'serial.raw.read': { devSessionId: 's1', projectKey: 'project-a' },
   'ssh.open': { host: 'dev.example', user: 'dev', projectKey: 'project-a' },
@@ -1285,13 +1278,13 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
   //
   // 三个条件边界（契约本身如此，不是缺陷）：
   //  - `serial.open` 的 `path` 是**条件必填**（给 stableId 时可空）；
-  //  - `sessions.activate` 的 `sessionId` 允许 `null`（"没有活动会话"）；
+  //  - `sessions.activate` 的 `devSessionId` 必填且必须是字符串（禁止 null 清指针/回退）；
   //  - `serial.flash` 的 `action`：字段级契约是 `flash-tool.PARAMETERS`，缺必填项由它自己报
   //    `flash/invalid-plan`（§4.4 C："完整字段以 PARAMETERS 为唯一契约"）。动作层再拦一遍
   //    就是"替它解释参数"，恰好是本单元明令不许做的事；它的表只登记"收哪些字段"。
   // `ssh.read` 的 `mode` 在 `main` 里缺省即 `'screen'`，契约表标的是必填但实际是**有默认值**：
   // 它的必填只由在线路上的实现体现（U17），动作层的记录性校验不在此列。
-  const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:devSessionId']);
+  const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path']);
   for (const action of SPEC_ACTION_NAMES) {
     for (const [name, , required] of SPEC_ACTION_PARAMS[action]) {
       if (!required || CONDITIONAL_REQUIRED.includes(`${action}:${name}`)) continue;
@@ -1315,6 +1308,8 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
     ['sessions.close', { devSessionId: '   ' }],
     ['sessions.get', { devSessionId: 's1', include: 'stats' }],
     ['sessions.activate', { devSessionId: 7 }],
+    ['sessions.activate', { devSessionId: null }],
+    ['sessions.activate', {}],
     ['sessions.rename', { devSessionId: 's1', name: 42 }],
     ['serial.write', { devSessionId: 's1', data: 12 }],
     ['serial.write', { devSessionId: 's1', data: 'x', encoding: 'base64' }],
@@ -1707,12 +1702,24 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     'serial.flash 的参数表必须与 PARAMETERS.properties 逐字一致',
   );
-  // 动作层一个字都不自己解释：每个字段的校验都是"交给 flash-tool"（永不在这里拒）。
+  // 动作层只拦住缺少显式目标的 probe/plan/flash/erase/reset；其余字段校验都交给 flash-tool。
   for (const [name, check] of Object.entries(paramsBlock)) {
+    if (name === 'devSessionId') {
+      assert.match(check({ action: 'probe', devSessionId: { definitely: 'not the contract type' } }) ?? '', /devSessionId/);
+      assert.match(check({ action: 'flash' }) ?? '', /devSessionId/);
+      assert.equal(check({ action: 'probe', devSessionId: 's1' }), null);
+      assert.equal(check({ action: 'history' }), null, 'history 可省 devSessionId');
+      continue;
+    }
     assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
   }
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 必填项原样生效（显式目标由 flash-tool 在运行期校验）');
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 顶层必填仍是 action；devSessionId 由逐 action oneOf 约束');
   assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
+  assert.deepEqual(
+    FLASH_PARAMETERS.oneOf.map((branch) => [branch.properties.action.const, branch.required ?? []]),
+    [['probe', ['devSessionId']], ['plan', ['devSessionId']], ['flash', ['devSessionId']], ['erase', ['devSessionId']], ['reset', ['devSessionId']], ['history', []]],
+    '逐 action oneOf：五个目标动作必填 devSessionId，history 可省',
+  );
 
   // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。
   const tool = {
@@ -1759,14 +1766,14 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
 
   tool.execute = async () => ({ ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } });
   const failed = await dispatcher.dispatch(
-    { action: 'serial.flash', params: { action: 'flash' }, client: { kind: 'cli', pid: process.pid } },
+    { action: 'serial.flash', params: { action: 'flash', devSessionId: 's1' }, client: { kind: 'cli', pid: process.pid } },
     { token: ROOT_TOKEN },
   );
   assert.deepEqual(failed, { ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } });
 
   tool.execute = async () => ({ ok: false, error: { code: 'device/offline', message: 'offline' } });
   const device = await dispatcher.dispatch(
-    { action: 'serial.flash', params: { action: 'probe' }, client: { kind: 'cli', pid: process.pid } },
+    { action: 'serial.flash', params: { action: 'probe', devSessionId: 's1' }, client: { kind: 'cli', pid: process.pid } },
     { token: ROOT_TOKEN },
   );
   assert.equal(device.error.code, 'device/offline', '`device/*` 与 `flash/*` 同属可透出的码族');
@@ -1774,7 +1781,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   // ③ 不存在的烧录面回 `flash/unavailable`（契约内的码），不是假装成功、也不是 host/internal。
   const unwiredFlash = assembly({ services: { sessions: emptySessions(), flash: null } });
   const unavailable = await unwiredFlash.dispatcher.dispatch(
-    { action: 'serial.flash', params: { action: 'probe' }, client: { kind: 'cli', pid: process.pid } },
+    { action: 'serial.flash', params: { action: 'probe', devSessionId: 's1' }, client: { kind: 'cli', pid: process.pid } },
     { token: ROOT_TOKEN },
   );
   assert.equal(unavailable.ok, false);
@@ -1917,7 +1924,7 @@ test('/serialLog/stream: the root token streams any project without a query proj
 
   const frames = [];
   const ws = new WebSocket(
-    `ws://127.0.0.1:${port}${SERIAL_LOG_STREAM_PATH}?sessionId=serial-log-9&${TOKEN_QUERY}=${ROOT_TOKEN}`,
+    `ws://127.0.0.1:${port}${SERIAL_LOG_STREAM_PATH}?devSessionId=serial-log-9&${TOKEN_QUERY}=${ROOT_TOKEN}`,
   );
   t.after(() => ws.close());
   await new Promise((resolve, reject) => {
@@ -2438,7 +2445,7 @@ test('logs.settings: value is wrapped in {settings}', async () => {
   }
 });
 
-test('ssh.profiles.list/delete/audit: return keys equal main', async () => {
+test('shell.ssh.profiles / shell.ssh.guard: return keys equal main and reject missing/uncategorized projectKey', async () => {
   const fixture = profileFixture();
   await fixture.profileStore.create('project-a', {
     alias: '温控板',
@@ -2450,7 +2457,7 @@ test('ssh.profiles.list/delete/audit: return keys equal main', async () => {
   });
   const result = await callShellAction(
     assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } }),
-    'ssh.profiles.list',
+    'shell.ssh.profiles',
     { projectKey: 'project-a' },
   );
   assert.equal(result.ok, true, JSON.stringify(result.error));
@@ -2459,102 +2466,47 @@ test('ssh.profiles.list/delete/audit: return keys equal main', async () => {
   assert.equal(result.value.hostKeyPolicy, 'dev-auto');
   assert.deepEqual(result.value.hostKeyChanges, []);
   assert.equal(result.value.profiles.length, 1);
-  assert.equal(result.value.profiles[0].keyStatus, 'external');
 
-  // ---- delete：返回键就是 profileStore.delete() 原样（参数叫 profileId，返回键叫 id）。----
-  {
-
-  const fixture = profileFixture();
-  const created = await fixture.profileStore.create('project-a', {
-    alias: 'board',
-    host: '10.0.0.29',
-    user: 'root',
-    authMode: 'external',
-    identityFile: 'C:\\keys\\id_ed25519',
-  });
-  const assemblyResult = assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } });
-
-  const result = await callShellAction(assemblyResult, 'ssh.profiles.delete', { projectKey: 'project-a', profileId: created.id });
-  assert.equal(result.ok, true, JSON.stringify(result.error));
-  assert.deepEqual(
-    Object.keys(result.value).sort(),
-    ['deleted', 'id', 'keyCleanup', 'keyDeleted', 'keyId', 'keyRetained'],
-    'K2：键就是 profileStore.delete() 原样（参数叫 profileId，返回键叫 id）',
-  );
-  assert.equal(result.value.id, created.id, '返回的是 id，不是 profileId');
-  assert.equal(result.value.deleted, true);
-  assert.equal(result.value.keyId, null);
-  assert.equal(result.value.keyCleanup, 'skipped');
-  assert.equal(result.value.keyDeleted, false);
-  assert.equal(result.value.keyRetained, false);
-
-  const again = await callShellAction(assemblyResult, 'ssh.profiles.delete', { projectKey: 'project-a', profileId: created.id });
-  assert.equal(again.ok, false);
-  assert.equal(again.error.code, 'ssh/profile-not-found', '再删一次就是 not-found（不假装成功）');
-
-  }
-  // ---- audit：返回只有 events（不是 audits / entries）。----
-  {
-
-  const fixture = profileFixture();
-  await fixture.audit.record({ type: 'ssh/profile-created', projectKey: 'uncategorized', profileId: 'profile-a', result: 'succeeded' });
-  await fixture.audit.record({ type: 'ssh/profile-deleted', projectKey: 'uncategorized', profileId: 'profile-a', result: 'succeeded' });
-  const result = await callShellAction(
-    assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } }),
-    'ssh.profiles.audit',
+  const guardResult = await callShellAction(
+    assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles, guard: { snapshot: () => ({ A: true }) } } }),
+    'shell.ssh.guard',
     {},
   );
-  assert.equal(result.ok, true, JSON.stringify(result.error));
-  assert.deepEqual(Object.keys(result.value), ['events'], 'K2：返回只有 events（不是 audits / entries）');
-  assert.equal(result.value.events.length, 2);
-  assert.deepEqual(
-    result.value.events.map((event) => event.type),
-    ['ssh/profile-deleted', 'ssh/profile-created'],
-    'limit 默认 100、新→旧',
-  );
-  assert.deepEqual(result.value, { events: await fixture.profiles.listAudit({ projectKey: 'uncategorized' }) });
+  assert.equal(guardResult.ok, true, JSON.stringify(guardResult.error));
+  assert.deepEqual(guardResult.value, { guard: { A: true } });
+
+  // D9：root/全局壳调用必须显式真实项目键；缺省/空白/uncategorized 一律拒绝，不再落默认桶。
+  for (const params of [{}, { projectKey: '' }, { projectKey: '   ' }, { projectKey: 'uncategorized' }, { projectKey: ' uncategorized ' }]) {
+    const bad = await callShellAction(
+      assembly({ services: { sessions: emptySessions(), profiles: fixture.profiles } }),
+      'shell.ssh.profiles',
+      params,
+    );
+    assert.equal(bad.ok, false, `params=${JSON.stringify(params)} 必须被拒`);
+    assert.equal(bad.error.code, 'session/validation-failed', JSON.stringify(bad.error));
   }
 });
 
-test('ssh.profiles.*: no action rewrites ssh/profile-store-* into ssh/profile-operation-failed', async () => {
-  // ① 真存储层从坏文档里抛 `ssh/profile-store-corrupt`（`SshProfileStore#load` 的判据）。
-  //    `ssh/` 是唯一那根粗前缀：任何 `ssh/*` 都原样透出，只有**不带前缀**的底噪才落 fallback。
+test('shell.ssh.profiles: ssh/* errors pass through, bare errors fall back', async () => {
   const corrupt = profileFixture({ document: { version: 999, projects: {} } });
-  const corruptAssembly = assembly({ services: { sessions: emptySessions(), profiles: corrupt.profiles } });
-  for (const [action, params] of [
-    ['ssh.profiles.list', {}],
-    // create 的字段先过词汇表：给一份**合法**字段，好让它走到存储层的读文档那一步。
-    ['ssh.profiles.create', { profile: { host: '10.0.0.5', user: 'root', authMode: 'external', identityFile: 'id' } }],
-    ['ssh.profiles.update', { profileId: 'profile-a', patch: {} }],
-    ['ssh.profiles.delete', { profileId: 'profile-a' }],
-  ]) {
-    const result = await callShellAction(corruptAssembly, action, params);
-    assert.equal(result.ok, false, `${action} 坏文档必须失败`);
-    assert.equal(
-      result.error.code,
-      'ssh/profile-store-corrupt',
-      `${action}：ssh/* 必须原样透出，收窄成 ssh/profile-operation-failed 就是换码（§9.2 第 3 条）`,
-    );
-  }
-
-  // ② 审计那一份坏文档同理：`ssh/audit-*` 族也不许被改写。
-  const badAudit = profileFixture({ auditDocument: { version: 999, events: [] } });
-  const auditResult = await callShellAction(
-    assembly({ services: { sessions: emptySessions(), profiles: badAudit.profiles } }),
-    'ssh.profiles.audit',
-    {},
+  const corruptResult = await callShellAction(
+    assembly({ services: { sessions: emptySessions(), profiles: corrupt.profiles } }),
+    'shell.ssh.profiles',
+    { projectKey: 'project-a' },
   );
-  assert.equal(auditResult.ok, false);
-  assert.equal(auditResult.error.code, 'ssh/audit-corrupt');
+  assert.equal(corruptResult.ok, false);
+  assert.equal(corruptResult.error.code, 'ssh/profile-store-corrupt', 'ssh/* 必须原样透出');
 
-  // ③ 不带任何前缀的错误才是唯一 fallback。
   const bare = { list: async () => { throw new Error('boom'); } };
-  const bareResult = await callShellAction(assembly({ services: { sessions: emptySessions(), profiles: bare } }), 'ssh.profiles.list', {});
+  const bareResult = await callShellAction(
+    assembly({ services: { sessions: emptySessions(), profiles: bare } }),
+    'shell.ssh.profiles',
+    { projectKey: 'project-a' },
+  );
   assert.equal(bareResult.ok, false);
   assert.equal(bareResult.error.code, 'ssh/profile-operation-failed');
 
-  // ④ 风险②：动作面不许凭空多造 `ssh/profile-list-failed` 的来源——它只在
-  //    `host/ssh-tool.js` 的 fallback 那一处（main 的唯一来源），动作层没有第二处。
+  // 动作面不许凭空多造 `ssh/profile-list-failed` 的来源。
   const actionSource = stripComments(readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8'));
   assert.equal(actionSource.includes('profile-list-failed'), false, '动作面不产出 ssh/profile-list-failed');
 });

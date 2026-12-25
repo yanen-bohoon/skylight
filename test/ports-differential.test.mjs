@@ -5,7 +5,7 @@ import { HOST_AUDIT_ACTIONS } from '../host/host-audit.js';
 import { actionHarness } from './action-harness.mjs';
 
 /**
- * `ports.list` 迁移差分（F7，item 103）。
+ * `shell.ports` 迁移差分（F7，item 103）。
  *
  * 迁移前实现是 main `174b45f` 的 `host/actions.js` 里的 `runPortsList`，下面逐字复制
  * （只把 `ok()` 换成测试内的一行同名函数）。每个场景同时跑"迁移前处理器"与"迁移后
@@ -58,7 +58,7 @@ const PORTS = [
 /** 同一场景：迁移后的真分派器 vs 迁移前的冻结处理器。 */
 async function runBoth(services, params = {}) {
   const harness = actionHarness({ services });
-  const current = await harness.callShell('ports.list', params);
+  const current = await harness.callShell('shell.ports', params);
   const legacy = await legacyPortsList({
     services,
     params,
@@ -161,12 +161,12 @@ test('differential: unknown params are ignored exactly as before; params must be
   // needsObject 行（契约默认），错误码与文案保持冻结动作面的那一份。
   const harness = actionHarness({ services });
   for (const params of ['ports', 42, [], null]) {
-    const result = await harness.callShell('ports.list', params);
+    const result = await harness.callShell('shell.ports', params);
     assert.equal(result.ok, false);
     assert.equal(result.error.code, 'session/validation-failed');
-    assert.equal(result.error.message, 'ports.list 的参数必须是一个对象');
+    assert.equal(result.error.message, 'shell.ports 的参数必须是一个对象');
   }
-  assert.equal('ports.list' in ACTION_PARAMS, false, 'ports.list 已不在 30 个公开动作参数表里');
+  assert.equal('shell.ports' in ACTION_PARAMS, false, 'ports.list 已不在 30 个公开动作参数表里');
 });
 
 test('differential: token, scope and identity checks stay in the original dispatcher', async () => {
@@ -186,7 +186,7 @@ test('differential: token, scope and identity checks stay in the original dispat
   };
   const harness = actionHarness({ services });
   const dispatch = (params, token, kind = 'shell') => harness.dispatcher.dispatchShell(
-    { action: 'ports.list', params, client: { kind } },
+    { action: 'shell.ports', params, client: { kind } },
     { token },
   );
 
@@ -231,7 +231,7 @@ test('differential: token, scope and identity checks stay in the original dispat
 });
 
 test('differential: ports.list never writes host audit, before and after', async () => {
-  assert.equal(HOST_AUDIT_ACTIONS.includes('ports.list'), false, '审计动作词汇在迁移前就不含 ports.list');
+  assert.equal(HOST_AUDIT_ACTIONS.includes('shell.ports'), false, '审计动作词汇在迁移前就不含 ports.list');
   let auditTouches = 0;
   const services = {
     catalog: { list: async () => PORTS },
@@ -246,7 +246,7 @@ test('differential: ports.list never writes host audit, before and after', async
     },
   };
   const harness = actionHarness({ services });
-  const result = await harness.callShell('ports.list', {});
+  const result = await harness.callShell('shell.ports', {});
   assert.equal(result.ok, true);
   assert.equal(auditTouches, 0, '端口列表不写主机审计，迁移前后一致');
 });

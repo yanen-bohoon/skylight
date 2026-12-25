@@ -65,7 +65,7 @@ test('v1.3 清理：旧 D1 sim.debug 壳能力与 debug-sim 驱动已删除，�
   assert.equal(DRIVER_REGISTRY.getCapability('sim.debug'), null, '旧 D1 壳能力已删除');
   assert.equal(DRIVERS.some((driver) => driver.id === 'debug-sim'), false, '驱动清单不再含 debug-sim');
   const { dispatcher } = actionHarness();
-  assert.deepEqual(dispatcher.shellActions(), ['ports.list', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'ssh.profiles.list', 'ssh.profiles.create', 'ssh.profiles.update', 'ssh.profiles.delete', 'ssh.profiles.repair', 'ssh.profiles.rotate', 'ssh.profiles.audit', 'ssh.guard.get', 'ssh.guard.set', 'ssh.hostkey.changes'], '壳能力为只读设备投影与项目注册表');
+  assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard'], '壳能力为只读设备投影与项目注册表');
   assert.equal(DRIVER_REGISTRY.actionRowFor('sim.debug'), null, '动作面没有旧入口');
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'sim.debug'), false);
   assert.equal(ACTION_LIST.length, 30);

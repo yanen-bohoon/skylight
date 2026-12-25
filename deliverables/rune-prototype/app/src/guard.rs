@@ -1,7 +1,7 @@
-//! R3（49）：SSH 命令守卫快照（旧 `ssh.guard.get` 的 `{guard:{enabled,custom,counts,rules}}`）。
+//! R3（49）：SSH 命令守卫快照（`shell.ssh.guard` 的 `{guard:{enabled,custom,counts,rules}}`）。
 //!
 //! 30–45 的 R2 只把守卫返回压成一行 note；R3 的守卫二级弹层（旧 sheets.js:220-335）
-//! 需要规则表格、使用计数、自定义增删的真实数据。数据只来自 Host `ssh.guard.get` 的响应。
+//! 需要规则表格、使用计数、自定义增删的真实数据。数据只来自 Host `shell.ssh.guard` 的响应。
 
 use crate::host_source::Json;
 use crate::State;
@@ -21,7 +21,7 @@ pub struct GuardState {
     pub custom: Vec<String>,
 }
 
-/// 把 `ssh.guard.get` 的 `guard` 对象写进状态（`enabled` → s.blacklist）。
+/// 把 `shell.ssh.guard` 的 `guard` 对象写进状态（`enabled` → s.blacklist）。
 pub fn apply_snapshot(s: &mut State, guard: &Json) {
     let mut state = GuardState::default();
     if let Some(enabled) = guard.get("enabled") {

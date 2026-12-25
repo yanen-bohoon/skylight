@@ -435,9 +435,7 @@ const P_SESSIONS_GET = {
     : "include 只能是 ['stats']"),
 };
 const P_SESSIONS_ACTIVATE = {
-  devSessionId: (p) => (p?.devSessionId === null || typeof p?.devSessionId === 'string'
-    ? null
-    : 'devSessionId 必须是字符串或 null'),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 const P_SESSIONS_RENAME = {
   devSessionId: (p) => sessionIdProblem(p?.devSessionId),
@@ -500,12 +498,21 @@ const P_SERIAL_SNAPSHOT = {
  *
  * 每个键刻意写成一行（而不是 `Object.fromEntries` 循环）：C7 的表驱动守则按"源码里
  * 每个参数一行"逐行核对 §4.4，循环生成的表它看不见，等于给动作面开了一条绕过守则的路。
- * 值一律 `() => null`：校验由 flash-tool 自己做，动作面只登记"这些字段我收"。
+ * 除 `devSessionId` 的逐 action 必填外，值一律 `() => null`：字段校验由 flash-tool 自己做，
+ * 动作面只登记"这些字段我收"并拦住缺少显式目标的 probe/plan/flash/erase/reset。
  */
+const FLASH_TARGET_ACTIONS = new Set(['probe', 'plan', 'flash', 'erase', 'reset']);
+const flashDevSessionIdProblem = (p) => {
+  const required = FLASH_TARGET_ACTIONS.has(p?.action);
+  if (!required && p?.devSessionId === undefined) return null;
+  return typeof p?.devSessionId === 'string' && p.devSessionId.trim() !== ''
+    ? null
+    : 'devSessionId 必须是非空字符串';
+};
 const P_SERIAL_FLASH = {
   action: () => null,
   portPath: () => null,
-  devSessionId: () => null,
+  devSessionId: (p) => flashDevSessionIdProblem(p),
   firmwarePath: () => null,
   offset: () => null,
   format: () => null,
@@ -903,7 +910,8 @@ async function runHostWindowShow(ctx) {
 }
 
 /**
- * `sessions.activate`（§4.4 B）：单机唯一 active，后到者覆盖；`sessionId: null` 表示没有活动会话。
+ * `sessions.activate`（§4.4 B）：单机唯一 active，后到者覆盖；必须显式给出真实 `devSessionId`，
+ * 禁止 `null` 清指针或按活动指针回退选目标（D9 / P1）。
  *
  * **依赖（评审与 U10 补查）**：`SerialLogService` / 两个会话对象上都没有 `activate`/`deactivate`，
  * 投影里的 `active` 恒为 `false`。活动会话是"主机的选择"，不是会话的固有属性，所以由组合根在
@@ -914,8 +922,8 @@ function runSessionsActivate(ctx) {
   const service = ctx.services.sessions;
   const active = service?.activeSessions;
   if (typeof active?.select !== 'function') return failure('session/list-failed', '会话服务不可用');
-  const target = ctx.params.devSessionId ?? null;
-  if (target !== null && sessionTypeOf(ctx.services, target, ctx.scope) === null) return notFound(target);
+  const target = ctx.params.devSessionId;
+  if (sessionTypeOf(ctx.services, target, ctx.scope) === null) return notFound(target);
   const previous = active.current(ctx.scope) ?? null;
   // 幂等（§4.4 B）：同值重复调用无副作用——不清未读、不发事件、不动表。
   if (previous === target) return ok({ activeSessionId: target, unreadCleared: [] });

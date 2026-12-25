@@ -121,6 +121,7 @@ export function createHostServices({
   transportFactory,
   events = null,
   timelineOptions = undefined,
+  registry = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -130,7 +131,13 @@ export function createHostServices({
 
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
   //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。
-  const serial = new SerialLogService({ catalog: portCatalog, now, transportFactory });
+  //    组合根传入唯一的 SessionRegistry（其内嵌唯一 DevSessionIndex），会话 open/close 同步登记。
+  const serial = new SerialLogService({
+    catalog: portCatalog,
+    now,
+    transportFactory,
+    ...(registry === null || registry === undefined ? {} : { registry }),
+  });
   // 活动会话表（§4.4 B `sessions.activate`）：服务本体与两个会话对象都没有"谁被选中"这个概念，
   // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
   // 按项目键各记一个：后到者覆盖；`null` 表示这个项目没有活动会话。

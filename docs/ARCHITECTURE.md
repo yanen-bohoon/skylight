@@ -96,7 +96,7 @@ L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日�
 3. **L0 模块只能 import 其他 L0 模块**。不得 import npm 包、Node 内置模块或任何 L0 以外的 `host/` 模块。核心一旦认识适配器，它就不再是核心。
 4. **G2 代理隔离**：`mcp/` 只能 import `host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`（外加 `app/` 的启动实现）。代理绕过动作面直接碰服务 = 第二条授权路径。
 5. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与三层**（`app/` `host/` `mcp/`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
-6. **G4 名字唯一来源**：动作名与事件名只能来自 `host/protocol.js` 的常量表；`host/actions.js` 的登记表与 §4.4 一一对应（**41** 动作 = A3+B6+C7+D8+E6+F11，**15** 事件）。**在现有族内**（`host`/`sessions`/`serial`/`ssh`/`logs`/`ports`/`session`）新造一个动作名写成字面量，在任何被扫描的产品文件里都会红；**全新族**（例如 `device.reboot`）不在静态守卫的族表里，是已知边界（靠评审兜，见 `test/architecture-guards.mjs` 的 `protocolNameViolations`）。
+6. **G4 名字唯一来源**：动作名与事件名只能来自 `host/protocol.js` 的常量表；`host/actions.js` 的登记表与 §4.4 一一对应（**30** 动作 = A3+B6+C7+D8+E6，**15** 事件；壳专用端口/SSH/串口配置能力经 `SHELL_CAPABILITY_NAMES` 不占公开动作）。**在现有族内**（`host`/`sessions`/`serial`/`ssh`/`logs`/`ports`/`session`）新造一个动作名写成字面量，在任何被扫描的产品文件里都会红；**全新族**（例如 `device.reboot`）不在静态守卫的族表里，是已知边界（靠评审兜，见 `test/architecture-guards.mjs` 的 `protocolNameViolations`）。
 
 前六条之外，`LAYERS` 守卫管的是层与层之间的方向（见上一节）。
 
@@ -128,7 +128,7 @@ L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日�
 1. 驱动文件放 `host/drivers/<name>.js`：文件内 `defineCapability(...)`，再 `defineDriver(...)`。驱动特有的安全检查（芯片/寄存器/命令词表）写在 `handler` 里，公共层不解析它们。
 2. 在 `host/driver-catalog.js` 的 `DRIVERS` 里加一行——这是驱动目录之外**唯一**因新增同类驱动而改的公共文件。
 3. 能力拥有公开动作时：动作名仍只从 `host/protocol.js` 取（G4）；在 `host/actions.js` 对应族加一行 `capabilityRow(ACTION_NAMES.<族>[i])`，不写参数表与处理器。
-4. MCP 默认不新增工具。显式 `mcp: { tool }` 只能引用 `host/mcp-face.js` 的 `TOOL_ACTIONS` 里已存在、且原本就映射到同一个动作的工具；17 个工具与描述预算守卫不变；v2.0 五工具走独立 `debug.*` 动作表，不占 41 个公开动作。
+4. MCP 默认不新增工具。显式 `mcp: { tool }` 只能引用 `host/mcp-face.js` 的 `TOOL_ACTIONS` 里已存在、且原本就映射到同一个动作的工具；17 个工具与描述预算守卫不变；v2.0 五工具走独立 `debug.*` 动作表，不占 30 个公开动作。
 5. `front: { action }` 只是只读映射，声明前端经哪个冻结动作调这个能力（例如 `host/drivers/serial-port-catalog.js` 的 `PORT_LIST_ACTION`，名字仍只来自 `host/protocol.js`）；不改 UI，也不从 Host 侧 import 界面代码。
 6. 测试：契约负例放 `test/driver-contract.test.mjs`，行为差分放 `test/ports-differential.test.mjs`（迁移样例）。
 

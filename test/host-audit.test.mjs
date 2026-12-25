@@ -499,10 +499,10 @@ test('audit: a flash writes one host-audit row', async () => {
       { token: rootToken },
     );
 
-    const succeeded = await dispatch({ action: 'plan', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    const succeeded = await dispatch({ action: 'plan', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
     assert.equal(succeeded.ok, true, JSON.stringify(succeeded));
 
-    const failed = await dispatch({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    const failed = await dispatch({ action: 'flash', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
     assert.equal(failed.ok, false);
     assert.equal(failed.error.code, 'flash/chip-mismatch');
 

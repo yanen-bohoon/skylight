@@ -10,6 +10,12 @@ import {
   resolveUniquePort,
 } from './port-catalog.js';
 import { SessionRegistry, CHANNEL_ROLE, CHANNEL_ROLES } from './session-registry.js';
+import {
+  executionHostIdProblem,
+  identitySeparationProblem,
+  targetDeviceIdProblem,
+} from './devsession-contract.js';
+import { createHash } from 'node:crypto';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
@@ -35,6 +41,14 @@ const SESSION_TYPE_OF_KIND = Object.freeze({
 const MAX_SESSION_NAME_LENGTH = 40;
 const MAX_DISCOVERY_IDENTITIES = 128;
 const MAX_DISCOVERY_TRANSITIONS = 64;
+/**
+ * 执行宿主（本机串口 / SSH 主机）与 targetDeviceId（MCU/板卡）分列，绝不互相推导。
+ * DevSessionIndex 规定 executionHostId 跨项目不得复用，因此同一物理宿主在不同项目下
+ * 生成各自不透明的项目内身份（只取 projectKey 摘要，不把项目键拼进 id）。
+ */
+const executionHostDigest = (prefix, projectKey, detail = '') => `${prefix}:${
+  createHash('sha256').update(`${projectKey}\u0000${detail}`, 'utf8').digest('hex').slice(0, 16)
+}`;
 /** 暂时性目录枚举失败：与真实身份歧义（device/ambiguous）分开，不自动接管也不误判为多设备。 */
 const CATALOG_UNVERIFIED_CODE = 'device/unverified';
 // 名字来自调用方与兜底名，进投影前统一去掉 C0/C1 控制字符与 U+007F（§3.1）。
@@ -1226,7 +1240,7 @@ export class SerialLogService {
       role: CHANNEL_ROLE.SERIAL,
       projectKey: sessionMeta.projectKey,
       targetDeviceId: null,
-      executionHostId: null,
+      executionHostId: executionHostDigest('local-host', sessionMeta.projectKey),
       generation: 0,
       session,
       meta: sessionMeta,
@@ -1588,6 +1602,34 @@ export class SerialLogService {
       throw new SshTerminalError('ssh/validation-failed', error instanceof Error ? error.message : String(error));
     }
     const normalized = normalizeSshOptions(options);
+    // 身份分离（RFC §1.3）：SSH 主机是 executionHostId；targetDeviceId 只能来自已确认的
+    // MCU/板卡逻辑身份（未确认就是 null），绝不拿 host/port/profile/COM/stableId 冒充。
+    const sshTargetDeviceId = options.targetDeviceId === undefined ? null : options.targetDeviceId;
+    const targetProblem = targetDeviceIdProblem(sshTargetDeviceId);
+    if (targetProblem !== null) {
+      throw new SshTerminalError('ssh/validation-failed', targetProblem);
+    }
+    let sshExecutionHostId;
+    if (options.executionHostId !== undefined && options.executionHostId !== null) {
+      if (typeof options.executionHostId !== 'string' || options.executionHostId.trim() === '') {
+        throw new SshTerminalError('ssh/validation-failed', 'executionHostId 必须是非空字符串');
+      }
+      sshExecutionHostId = options.executionHostId.trim();
+    } else {
+      const hostDetail = `${String(normalized.host ?? '')}\u0000${String(normalized.port ?? 22)}`;
+      sshExecutionHostId = executionHostDigest('ssh-host', resolvedProjectKey, hostDetail);
+    }
+    const hostProblem = executionHostIdProblem(sshExecutionHostId);
+    if (hostProblem !== null) {
+      throw new SshTerminalError('ssh/validation-failed', `executionHostId: ${hostProblem}`);
+    }
+    const separationProblem = identitySeparationProblem({
+      targetDeviceId: sshTargetDeviceId,
+      executionHostId: sshExecutionHostId,
+    });
+    if (separationProblem !== null) {
+      throw new SshTerminalError('ssh/validation-failed', separationProblem);
+    }
     const sessionId = this.#uniqueSessionIdFor(this.sshIdFactory);
     // §3.5：打开方给的名字去掉控制字符后存进注册表；没给就不在这里现拼兜底名，
     // 投影时由 #nameOf 补 `${user}@${host}:${port} #${n}`——旧的 `${user}@${host} · ${id}` 退役。
@@ -1618,8 +1660,8 @@ export class SerialLogService {
       channelId: `${sessionId}:${CHANNEL_ROLE.SSH}`,
       role: CHANNEL_ROLE.SSH,
       projectKey: sshMeta.projectKey,
-      targetDeviceId: null,
-      executionHostId: typeof options.executionHostId === 'string' && options.executionHostId !== '' ? options.executionHostId : null,
+      targetDeviceId: sshTargetDeviceId,
+      executionHostId: sshExecutionHostId,
       generation: 0,
       session,
       meta: sshMeta,

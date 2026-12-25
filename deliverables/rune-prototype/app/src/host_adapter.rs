@@ -304,7 +304,7 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
 pub(crate) fn activate_host_session(s: &mut State, id: &str) -> bool {
     let ok = select_host_session(s, id);
     if ok && s.host_mode {
-        let _ = send_command(s, HostCommand::Activate(Some(id.to_string())));
+        let _ = send_command(s, HostCommand::Activate(id.to_string()));
     }
     ok
 }

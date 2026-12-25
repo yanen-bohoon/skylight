@@ -558,6 +558,13 @@ test('serial_status: probes /health for pid and protocol before reporting runnin
   assert.equal(staleProtocol.error.code, 'host-not-running');
   host.health.protocol = PROTOCOL_VERSION;
 
+  // /health 的 devSessionModelVersion 不对：同样不许报 running（B3）。
+  host.health.devSessionModelVersion = DEV_SESSION_MODEL_VERSION + 1;
+  const staleModel = await link.callTool('serial_status', { project: 'C:/work/demo' });
+  assert.equal(staleModel.ok, false);
+  assert.equal(staleModel.error.code, 'host-not-running');
+  host.health.devSessionModelVersion = DEV_SESSION_MODEL_VERSION;
+
   // 端口答的 pid 不是发现文件里那一个：同样不许报 running。
   host.health.pid = HOST_PID + 1;
   const wrongPid = await link.callTool('serial_status', { project: 'C:/work/demo' });
@@ -567,11 +574,44 @@ test('serial_status: probes /health for pid and protocol before reporting runnin
   assert.equal(host.actions.filter((entry) => entry.action === 'host.status').length, 1, '探活失败不落 host.status');
 });
 
-test('probe: /health protocol and pid are read from the body, not assumed', async () => {
-  const live = await probeLiveHost('http://127.0.0.1:1', { fetchImpl: async () => ({ ok: true, async json() { return { ok: true, pid: 7, protocol: 2, state: 'running' }; } }) });
-  assert.deepEqual(live, { alive: true, pid: 7, protocol: 2, state: 'running' });
+test('probe: /health protocol, devSessionModelVersion and pid are read from the body, not assumed', async () => {
+  const body = (extra = {}) => async () => ({
+    ok: true,
+    async json() { return { ok: true, pid: 7, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running', ...extra }; },
+  });
+  const live = await probeLiveHost('http://127.0.0.1:1', { fetchImpl: body() });
+  assert.deepEqual(live, {
+    alive: true, pid: 7, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running',
+  });
+  // B3 负例：protocol 或 devSessionModelVersion 任一不匹配都不是 live（包括 999）。
+  for (const drift of [{ protocol: 999 }, { protocol: PROTOCOL_VERSION - 1 }, { devSessionModelVersion: 999 }, { devSessionModelVersion: undefined }]) {
+    const wrong = await probeLiveHost('http://127.0.0.1:1', { fetchImpl: body(drift) });
+    assert.deepEqual(wrong, { alive: false }, `drift=${JSON.stringify(drift)}`);
+  }
   const dead = await probeLiveHost('http://127.0.0.1:1', { fetchImpl: async () => { throw new Error('ECONNREFUSED'); } });
   assert.deepEqual(dead, { alive: false });
+});
+
+test('discover: hello/discovery protocol or devSessionModelVersion drift is rejected before any RPC', async (t) => {
+  const directory = await tempDir(t);
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url, devSessionModelVersion: 999 });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile), spawn: () => fakeChild() });
+  const result = await link.callTool('serial_list', { project: 'C:/work/demo' });
+  assert.equal(result.ok, false, 'discovery model 版本漂移不得建立连接');
+  assert.match(result.error.code, /^host-/);
+  assert.equal(host.actions.length, 0, 'drift 不落任何主机动作');
+
+  // hello 的 devSessionModelVersion 漂移同样在 waitForHost 就被拒（不探测 /health、不落 RPC）。
+  const helloDrift = linkFor({
+    directory,
+    hello: async () => ({ ...helloFor(discoveryFile), devSessionModelVersion: 999 }),
+    spawn: () => fakeChild(),
+  });
+  const drifted = await helloDrift.callTool('serial_list', { project: 'C:/work/demo' });
+  assert.equal(drifted.ok, false);
+  assert.match(drifted.error.code, /^host-/);
+  assert.equal(host.actions.length, 0);
 });
 
 /* ─────────────────────────── U22：身份解析与令牌 ─────────────────────────── */

@@ -14,7 +14,7 @@ try {
     & "$PSScriptRoot\b2-window-e2e.ps1" -Exe 'D:\rune-target\debug\rune-skylight-prototype.exe' -HostHome $root -Instance b4fake -ScriptPath $scenario -OutDir $out -ShotMs $shots
     Copy-Item "$root\actions.log" "$out\actions.log"
     $events = Get-Content "$out\actions.log" | ForEach-Object { ConvertFrom-Json $_ }
-    foreach ($op in 'ssh.open','ssh.profiles.list','ssh.hostkey.changes','ssh.guard.get','ssh.write','ssh.exec','ssh.snapshot','ssh.read','ssh.wait','ssh.resize','ssh.interrupt','sessions.close') {
+    foreach ($op in 'ssh.open','shell.ssh.profiles','shell.ssh.guard','ssh.write','ssh.exec','ssh.snapshot','ssh.read','ssh.wait','ssh.resize','ssh.interrupt','sessions.close') {
         if ($events.action -notcontains $op) { throw "Missing $op" }
     }
     $journal = Get-Content "$out\actions.log" -Raw

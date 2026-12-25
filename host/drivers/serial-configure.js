@@ -9,6 +9,7 @@
  */
 
 import { defineCapability, defineDriver } from '../driver-contract.js';
+import { SHELL_CAPABILITY_NAMES } from '../protocol.js';
 import {
   DATA_BITS_VALUES,
   FLOW_VALUES,
@@ -71,7 +72,7 @@ async function runSerialConfigure(ctx) {
 }
 
 const serialConfigure = defineCapability({
-  name: 'serial.configure',
+  name: SHELL_CAPABILITY_NAMES.SERIAL_CONFIGURE,
   title: '修改串口参数（壳）',
   action: null,
   params: {

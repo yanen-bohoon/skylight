@@ -36,7 +36,7 @@ test('ports.list returns the catalog ports in the action success envelope', asyn
     },
   });
 
-  const result = await call('ports.list', {});
+  const result = await call('shell.ports', {});
 
   // 动作面的端口投影固定补齐 `inUse`（没有会话服务时全为 false）。
   assert.deepEqual(result, { ok: true, value: { ports: PORTS.map((port) => ({ ...port, inUse: false })) } });
@@ -58,7 +58,7 @@ test('ports.list converts catalog failures into port/list-failed', async () => {
     },
   });
 
-  const result = await call('ports.list', {});
+  const result = await call('shell.ports', {});
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'port/list-failed');
@@ -578,10 +578,10 @@ test('ports.list marks a port in use only while a serial session holds it', asyn
     },
   }).callShell;
 
-  const busy = await makeCall('connected')('ports.list', {});
+  const busy = await makeCall('connected')('shell.ports', {});
   assert.equal(busy.value.ports[0].inUse, true);
 
-  const idle = await makeCall('waiting-device')('ports.list', {});
+  const idle = await makeCall('waiting-device')('shell.ports', {});
   assert.equal(idle.value.ports[0].inUse, false, 'waiting-device and ssh sessions hold no port');
 });
 
@@ -905,7 +905,7 @@ test('sessions.retry: only valid from error', async () => {
     const opened = registry.uniqueId(() => 'serial-log-err');
     const session = controllableSession({ id: opened, path: 'COM3', baudRate: 115200, initialState: 'error' });
     created.push(session);
-    registry.add({ devSessionId: opened, role: CHANNEL_ROLE.SERIAL, session, meta: {} });
+    registry.add({ devSessionId: opened, role: CHANNEL_ROLE.SERIAL, projectKey: 'project-a', session, meta: {} });
     registry.setName(opened, 'COM3 #1');
     assert.equal(publicStateOf(service, opened), 'error');
 
@@ -978,11 +978,15 @@ test('sessions.activate: returns {activeSessionId, unreadCleared} and is idempot
   assert.deepEqual(second, first, '同值重复调用逐字相同');
   assert.equal(clearedCalls.length, clearsBefore, '同值重复调用不再清未读');
 
-  // `null` = 没有活动会话，同样幂等。
+  // B2：禁止用 `devSessionId:null` 清指针或回退到默认/活动指针；必须是显式字符串 id。
   const cleared = await call('sessions.activate', { devSessionId: null });
-  assert.deepEqual(cleared.value, { activeSessionId: null, unreadCleared: [] });
-  const clearedAgain = await call('sessions.activate', { devSessionId: null });
-  assert.deepEqual(clearedAgain, cleared);
+  assert.equal(cleared.ok, false);
+  assert.equal(cleared.error.code, 'session/validation-failed');
+  assert.ok([...byProject.values()].includes(sessionId), '被拒的 null 不得改动活动指针');
+  const omitted = await call('sessions.activate', {});
+  assert.equal(omitted.ok, false);
+  assert.equal(omitted.error.code, 'session/validation-failed');
+  assert.ok([...byProject.values()].includes(sessionId));
 
   // 不存在的 id 是 not-found，且不改活动表。
   const missing = await call('sessions.activate', { devSessionId: 'nope' });

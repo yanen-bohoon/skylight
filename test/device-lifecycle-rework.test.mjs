@@ -469,7 +469,7 @@ test('P2 共享发现扫描：并发合并、最小间隔有界、dispose 后停
 
 
 /* 真实 MCP 分派（/mcp HTTP → 动作分派器 → 烧录工具 → 持久会话）与 Rune 契约。 */
-test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，跨项目/缺 id 被拒', async (t) => {
+test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId，跨项目/缺 id 被拒', async (t) => {
   const { service } = createHarness({
     ports: [
       { path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\MCP-A' },
@@ -533,11 +533,12 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，�
   assert.equal(audits.length, 2, '失败且未绑定目标时审计记动作名，不冒充已绑定会话');
   assert.equal(audits[1].sessionId, 'serial.flash');
 
-  // 缺显式目标：第二阶段允许无会话时用 stableId+portPath 离线预备，但绝不允许隐式默认/最新会话。
+  // 缺显式目标：erase 的逐 action 参数契约要求 devSessionId，工具层直接拒绝，
+  // 不接受 stableId+portPath 离线预备，也绝不隐式选择默认/最新会话。
   const missingId = await callTool('serial_flash', { project: PROJECT_A, action: 'erase' });
   assert.equal(missingId.body.result.isError, true);
-  assert.equal(missingId.payload.error.code, 'flash/session-required');
-  assert.match(missingId.payload.error.message, /devSessionId|sessionId|stableId/);
+  assert.equal(missingId.payload.error.code, 'tool/invalid-arguments');
+  assert.match(missingId.payload.error.message, /devSessionId/);
   assert.equal(calls.length, 1);
 
   // 旧开关通过 MCP 输入：工具参数层明确拒绝。

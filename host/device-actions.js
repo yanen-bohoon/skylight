@@ -101,7 +101,7 @@ const P_DEVICES_STATE = Object.freeze({
 const P_RUNS_CREATE = Object.freeze({
   deviceId: (p) => optionalString(p?.deviceId, 'deviceId'),
   deviceRefs: (p) => deviceRefsProblem(p?.deviceRefs),
-  sessionId: (p) => optionalString(p?.sessionId, 'sessionId'),
+  devSessionId: (p) => optionalString(p?.devSessionId, 'devSessionId'),
   bootEpoch: (p) => optionalNonNegativeInteger(p?.bootEpoch, 'bootEpoch'),
   startedAt: (p) => optionalNonNegativeInteger(p?.startedAt, 'startedAt'),
   evidenceRefs: (p) => evidenceRefProblem(p?.evidenceRefs),
@@ -566,7 +566,7 @@ async function runRunsCreate(ctx) {
       scope: ctx.scope,
       deviceRefs: ctx.params.deviceRefs,
       deviceId: ctx.params.deviceId,
-      sessionId: ctx.params.sessionId,
+      sessionId: ctx.params.devSessionId,
       bootEpoch: ctx.params.bootEpoch,
       evidenceRefs: ctx.params.evidenceRefs,
       startedAt: ctx.params.startedAt,

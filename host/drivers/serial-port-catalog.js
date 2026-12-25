@@ -1,24 +1,21 @@
 /**
  * 串口端口目录驱动（F7 迁移样例，item 103）。
  *
- * 41 个公开动作里的端口列表从 `host/actions.js` 迁移到这里，由能力声明提供参数表
- * 与处理函数；动作名、请求/返回/错误码/权限/审计与 main `174b45f` 逐字相同
- * （差分测试见 `test/ports-differential.test.mjs`）。MCP 面没有为它新增工具：
- * `serial_list` 仍映射 `sessions.list`，本能力 `mcp: null`。
+ * 端口列表从公开动作表迁到这里，由能力声明提供参数表与处理函数；MCP 面没有为它
+ * 新增工具：`serial_list` 仍映射 `sessions.list`，本能力 `mcp: null`。
+ * Rune 壳仍需要机器端口目录，因此以明确的壳专用能力名 `shell.ports` 保留，经 `/rpc`
+ * 的 shell 分派口调用；旧 RETIRED 名 `ports.list` 不再占公开或壳动作名。
  *
  * 驱动特有的安全判定（`inUse` 只认真正占口的四种状态、占用判定读全机）留在本文件；
  * 公共契约层不认识端口、COM 口或会话状态。
  */
 
 import { GLOBAL_SCOPE } from '../project-scope.js';
+import { SHELL_CAPABILITY_NAMES } from '../protocol.js';
 import { errorMessage, failure } from '../operation-result.js';
 import { defineCapability, defineDriver } from '../driver-contract.js';
 
-/**
- * U7 首批迁出：`ports.list` 不再占公开 41 动作表，只保留壳专用能力名（Rune 仍按
- * 同一名字经 `/rpc` 的 shell 分派口调用）。
- */
-const PORT_LIST_ACTION = 'ports.list';
+const PORT_LIST_ACTION = SHELL_CAPABILITY_NAMES.PORTS;
 
 const ok = (value) => ({ ok: true, value });
 
@@ -59,7 +56,7 @@ export const portCatalogCapability = defineCapability({
   front: null,
 
   /**
-   * `ports.list`（§4.4 F）：`inUse` 判据不变——只有真正占着端口的四种状态才算。
+   * `shell.ports`：`inUse` 判据不变——只有真正占着端口的四种状态才算。
    *
    * **为什么这里读全机**（评审复核项 2，记录在案）：`inUse` 回答的是"这个 COM 口现在被**本机**
    * 的哪个会话占着"，是物理事实；另外 `serial.open` 的 `session/already-active` 判定本来也是

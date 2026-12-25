@@ -13,6 +13,7 @@ const add = (registry, devSessionId, role = CHANNEL_ROLE.SERIAL, extra = {}) => 
   devSessionId,
   channelId: `${devSessionId}:${role}`,
   role,
+  projectKey: 'project-a',
   session: fakeSession(devSessionId),
   meta: { origin: 'human', ...(extra.meta ?? {}) },
   ...extra,
@@ -242,4 +243,66 @@ test('has(id) reflects add/remove', () => {
   assert.equal(registry.remove('s1'), true);
   assert.equal(registry.has('s1'), false);
   assert.equal(registry.nameOf('s1'), undefined);
+});
+
+test('B1: add rejects missing/blank/uncategorized projectKey and locator-like targetDeviceId', () => {
+  const registry = new SessionRegistry();
+  const base = {
+    devSessionId: 's1',
+    channelId: 's1:serial',
+    role: CHANNEL_ROLE.SERIAL,
+    session: fakeSession('s1'),
+    meta: {},
+  };
+  assert.throws(() => registry.add(base), /real projectKey/);
+  assert.throws(() => registry.add({ ...base, projectKey: '   ' }), /real projectKey/);
+  assert.throws(() => registry.add({ ...base, projectKey: 'uncategorized' }), /uncategorized/);
+  assert.throws(() => registry.add({ ...base, meta: { projectKey: 'uncategorized' } }), /uncategorized/);
+  assert.throws(() => registry.add({ ...base, projectKey: 'project-a', targetDeviceId: 'COM7' }), /transport locator/);
+  assert.throws(() => registry.add({ ...base, projectKey: 'project-a', targetDeviceId: 'stableId:PNP-1' }), /transport locator/);
+  assert.equal(registry.size, 0, '拒绝不得留下半条登记');
+});
+
+test('B1: devSessionIndex stays synced on add/remove/clear and forbids target/execution identity collapse', () => {
+  const registry = new SessionRegistry();
+  assert.equal(typeof registry.devSessionIndex?.registerDevSession, 'function');
+  const entry = add(registry, 'ds-1', CHANNEL_ROLE.SSH, {
+    projectKey: 'project-a',
+    targetDeviceId: 'board-a',
+    executionHostId: 'host-a',
+  });
+  assert.equal(registry.devSessionIndex.devSession('ds-1')?.projectKey, 'project-a');
+  assert.equal(registry.devSessionIndex.devSession('ds-1')?.targetDeviceId, 'board-a');
+  assert.equal(registry.devSessionIndex.channel(entry.channelId)?.devSessionId, 'ds-1');
+  assert.equal(registry.devSessionIndex.activeDevSessionForTarget('project-a', 'board-a'), 'ds-1');
+  // SSH 主机身份不能当 MCU 目标身份
+  assert.throws(() => add(registry, 'ds-bad', CHANNEL_ROLE.SSH, {
+    projectKey: 'project-b',
+    targetDeviceId: 'host-b',
+    executionHostId: 'host-b',
+  }), /executionHostId must not be used as targetDeviceId/);
+  // U8：同一 targetDeviceId 不能同时有两个 opening/active DevSession
+  assert.throws(() => add(registry, 'ds-2', CHANNEL_ROLE.SSH, {
+    projectKey: 'project-a',
+    targetDeviceId: 'board-a',
+    executionHostId: 'host-b',
+  }), /already has an open DevSession/);
+  assert.equal(registry.remove('ds-1'), true);
+  assert.equal(registry.devSessionIndex.devSession('ds-1')?.state, 'closed');
+  assert.equal(registry.devSessionIndex.activeDevSessionForTarget('project-a', 'board-a'), null);
+  // closed 的 devSessionId 不可复活（即使同项目）
+  assert.throws(() => add(registry, 'ds-1', CHANNEL_ROLE.SSH, {
+    projectKey: 'project-a',
+    targetDeviceId: 'board-a',
+    executionHostId: 'host-a',
+  }), /already belongs to project/);
+  // 同目标在旧 DevSession 关闭后可被新 DevSession 使用
+  add(registry, 'ds-3', CHANNEL_ROLE.SSH, {
+    projectKey: 'project-a',
+    targetDeviceId: 'board-a',
+    executionHostId: 'host-a',
+  });
+  registry.clear();
+  assert.equal(registry.size, 0);
+  assert.equal(registry.devSessionIndex.devSession('ds-3'), null, 'teardown clear 复位索引');
 });

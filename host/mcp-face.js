@@ -743,10 +743,12 @@ export function argumentProblem(schema, args) {
       for (const key of match.required ?? []) {
         if (args[key] === undefined || args[key] === null) return `missing required argument ${key}`;
       }
-      for (const key of Object.keys(args)) {
-        if (key === 'project' || key === 'projectKey' || key === 'action') continue;
-        if (!Object.hasOwn(match.properties, key)) {
-          return `argument ${key} is not supported by ${args.action}`;
+      if (match.additionalProperties === false) {
+        for (const key of Object.keys(args)) {
+          if (key === 'project' || key === 'projectKey' || key === 'action') continue;
+          if (!Object.hasOwn(match.properties, key)) {
+            return `argument ${key} is not supported by ${args.action}`;
+          }
         }
       }
     }
@@ -807,6 +809,12 @@ export function toolArgumentProblem(tool, args) {
     // 领域错误（如 core=1 / source step / 软件断点），不在工具层改写成 invalid_argument。
     const actionProblem = debugFiveToolActionProblem(tool.name, args);
     if (actionProblem !== null && actionProblem.code === 'invalid_argument') return actionProblem.message;
+  }
+  if (tool?.name === 'serial_flash') {
+    if (args.devSessionId !== undefined
+      && (typeof args.devSessionId !== 'string' || args.devSessionId.trim() === '')) {
+      return 'argument devSessionId must be a non-empty string';
+    }
   }
   if (tool?.name === 'serial_open') {
     for (const legacy of ['presencePolicy', 'autoReconnect']) {

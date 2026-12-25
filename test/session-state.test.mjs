@@ -148,7 +148,7 @@ test('closed projection: sessions.close answers not-found, reaps the entry and c
     },
   });
   const session = wiringSession({ id: 'serial-ghost', path: 'COM20', baudRate: 115200, initialState: 'disconnected' });
-  harness.registry.add({ devSessionId: 'serial-ghost', role: CHANNEL_ROLE.SERIAL, session, meta: {} });
+  harness.registry.add({ devSessionId: 'serial-ghost', role: CHANNEL_ROLE.SERIAL, projectKey: 'test-project', session, meta: {} });
   harness.registry.setName('serial-ghost', 'COM20 #1');
 
   const listed = await harness.call('sessions.list');
@@ -181,7 +181,7 @@ test('closed projection: opening the same port reaps the terminal entry instead 
     },
   });
   const stale = wiringSession({ id: 'serial-ghost', path: 'COM20', baudRate: 115200, initialState: 'disconnected' });
-  harness.registry.add({ devSessionId: 'serial-ghost', role: CHANNEL_ROLE.SERIAL, session: stale, meta: {} });
+  harness.registry.add({ devSessionId: 'serial-ghost', role: CHANNEL_ROLE.SERIAL, projectKey: 'test-project', session: stale, meta: {} });
   harness.registry.setName('serial-ghost', 'COM20 #1');
 
   const opened = await harness.call('serial.open', { path: 'COM20', baudRate: 115200, projectKey: 'test-project' });
@@ -202,7 +202,7 @@ test('closed-only: a waiting-device (intermittent) entry is not treated as termi
   // 用户在此时点关闭，仍按正常关闭路径受理（不是 session/not-found，也不许被提前移除）。
   const harness = wiringHarness({});
   const session = wiringSession({ id: 'int-wait', path: 'COM20', baudRate: 115200, initialState: 'waiting-device' });
-  harness.registry.add({ devSessionId: 'int-wait', role: CHANNEL_ROLE.SERIAL, session, meta: {} });
+  harness.registry.add({ devSessionId: 'int-wait', role: CHANNEL_ROLE.SERIAL, projectKey: 'test-project', session, meta: {} });
   harness.registry.setName('int-wait', 'COM20 #2');
 
   const listed = await harness.call('sessions.list');
@@ -367,7 +367,7 @@ function wiringHarness(options = {}) {
 /** 把一条会话连同它的名字直接放进注册表（用来摆出"error 态但还在"的会话）。 */
 function seedErrorSession(service, registry, id = 'serial-err') {
   const session = wiringSession({ id, path: 'COM3', baudRate: 115200, initialState: 'error' });
-  registry.add({ devSessionId: id, role: CHANNEL_ROLE.SERIAL, session, meta: {} });
+  registry.add({ devSessionId: id, role: CHANNEL_ROLE.SERIAL, projectKey: 'test-project', session, meta: {} });
   registry.setName(id, 'COM3 #1');
   return session;
 }

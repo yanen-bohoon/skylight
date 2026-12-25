@@ -244,7 +244,7 @@ test('4A: 设备读落 host-audit（谁/项目/设备/时间），同一轮询�
       assert.equal(document.entries.length, 3);
       assert.equal(document.entries.at(-1).at, T0 + 30_001);
       // 公开 30 动作的审计词汇没有被设备读污染。
-      assert.deepEqual(dispatcher.shellActions(), ['ports.list', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'ssh.profiles.list', 'ssh.profiles.create', 'ssh.profiles.update', 'ssh.profiles.delete', 'ssh.profiles.repair', 'ssh.profiles.rotate', 'ssh.profiles.audit', 'ssh.guard.get', 'ssh.guard.set', 'ssh.hostkey.changes'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
+      assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
       assert.deepEqual(INTERNAL_ACTION_NAMES.DEVICES, ['devices.list', 'devices.state']);
     } finally {
       await rm(directory, { recursive: true, force: true });

@@ -753,7 +753,7 @@ test('tail 单测: 帧解析、流地址/鉴权查询串与命中后关闭', asy
   const url = new URL(ws.url);
   assert.equal(url.protocol, 'ws:');
   assert.equal(url.pathname, '/serialLog/stream');
-  assert.equal(url.searchParams.get('sessionId'), 'serial-1');
+  assert.equal(url.searchParams.get('devSessionId'), 'serial-1');
   assert.equal(url.searchParams.get('token'), 'tok-123');
   // 宿主接受 TCP 但永不完成升级时，tail 不许无限挂住（N7：ws 默认无握手超时）。
   assert.equal(ws.options?.handshakeTimeout, 10_000, 'tail 的 WebSocket 必须带 handshakeTimeout');

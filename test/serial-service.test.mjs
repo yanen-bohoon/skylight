@@ -1242,3 +1242,65 @@ test('open: name is trimmed before the 1–40 check', async () => {
   assert.equal(registry.nameOf(blank.getInfo().id), 'u@h:22 #1');
   await service.dispose();
 });
+
+test('SerialLogService: production registry/DevSessionIndex sync on open/close and SSH host/target separation', async () => {
+  const events = [];
+  const registry = new SessionRegistry();
+  const service = new SerialLogService({
+    registry,
+    createSession: (options) => new FakeSession(options, events),
+    createSshTerminalSession: (options) => new FakeSshTerminalSession(options, events),
+  });
+  const scope = (projectKey) => ({ level: 'project', projectKey });
+
+  // 串口：open 即登记到同一 DevSessionIndex，executionHostId 按项目隔离且不冒充 targetDeviceId。
+  const serialA = await service.open({ projectKey: 'project-a', path: 'COM1', baudRate: 115200 });
+  const serialB = await service.open({ projectKey: 'project-b', path: 'COM2', baudRate: 115200 });
+  const idA = serialA.getInfo().id;
+  const idB = serialB.getInfo().id;
+  const entryA = registry.resolve(idA, { scope: scope('project-a') });
+  const entryB = registry.resolve(idB, { scope: scope('project-b') });
+  assert.equal(entryA.targetDeviceId, null);
+  assert.match(entryA.executionHostId, /^local-host:[0-9a-f]{16}$/);
+  assert.match(entryB.executionHostId, /^local-host:[0-9a-f]{16}$/);
+  assert.notEqual(entryA.executionHostId, entryB.executionHostId, '同一本机执行宿主跨项目不得复用同一 executionHostId');
+  assert.equal(registry.devSessionIndex.devSession(idA)?.projectKey, 'project-a');
+  assert.equal(registry.devSessionIndex.channel(entryA.channelId)?.devSessionId, idA);
+  assert.equal(registry.devSessionIndex.devSession(idB)?.projectKey, 'project-b');
+
+  // SSH：targetDeviceId 是 MCU 逻辑身份，executionHostId 是 SSH 宿主，两者不得相等。
+  await assert.rejects(
+    () => service.openSshTerminal({
+      projectKey: 'project-a', host: '10.0.0.9', user: 'root', targetDeviceId: 'board-a', executionHostId: 'board-a',
+    }),
+    (error) => error?.code === 'ssh/validation-failed' && /executionHostId must not be used as targetDeviceId/.test(error.message),
+  );
+  await assert.rejects(
+    () => service.openSshTerminal({
+      projectKey: 'project-a', host: '10.0.0.9', user: 'root', targetDeviceId: 'COM7',
+    }),
+    (error) => error?.code === 'ssh/validation-failed' && /transport locator/.test(error.message),
+  );
+  const sshA = await service.openSshTerminal({
+    projectKey: 'project-a', host: '10.0.0.9', user: 'root', targetDeviceId: 'board-a',
+  });
+  const sshB = await service.openSshTerminal({ projectKey: 'project-b', host: '10.0.0.9', user: 'root' });
+  const sshIdA = sshA.getInfo().id;
+  const sshEntryA = registry.resolve(sshIdA, { scope: scope('project-a') });
+  const sshEntryB = registry.resolve(sshB.getInfo().id, { scope: scope('project-b') });
+  assert.equal(sshEntryA.targetDeviceId, 'board-a');
+  assert.match(sshEntryA.executionHostId, /^ssh-host:[0-9a-f]{16}$/);
+  assert.notEqual(sshEntryA.targetDeviceId, sshEntryA.executionHostId);
+  assert.equal(sshEntryB.targetDeviceId, null);
+  assert.notEqual(sshEntryA.executionHostId, sshEntryB.executionHostId, '同一 SSH 主机跨项目生成各自 executionHostId');
+  assert.equal(registry.devSessionIndex.devSession(sshIdA)?.targetDeviceId, 'board-a');
+  assert.equal(registry.devSessionIndex.activeDevSessionForTarget('project-a', 'board-a'), sshIdA);
+
+  // close：注册表移除时同步把索引标记 closed，目标活动槽释放。
+  await service.close(idA, { scope: GLOBAL });
+  await service.close(sshIdA, { scope: GLOBAL });
+  assert.equal(registry.devSessionIndex.devSession(idA)?.state, 'closed');
+  assert.equal(registry.devSessionIndex.devSession(sshIdA)?.state, 'closed');
+  assert.equal(registry.devSessionIndex.activeDevSessionForTarget('project-a', 'board-a'), null);
+  await service.dispose();
+});

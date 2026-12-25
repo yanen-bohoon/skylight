@@ -336,7 +336,7 @@ test('ssh terminal stream: screen-capable reconnect gets the snapshot and no raw
   h.fake.transports[0].emitData('dev@buildbox:~$ prior');
   const ws = await connect(
     h.routes,
-    `${SSH_TERMINAL_STREAM_PATH}?sessionId=${h.session.id}&screen=1&projectKey=proj-a`,
+    `${SSH_TERMINAL_STREAM_PATH}?devSessionId=${h.session.id}&screen=1&projectKey=proj-a`,
   );
   await waitFor(() => ws.sent.some((payload) => {
     try {
@@ -368,7 +368,7 @@ test('ssh terminal stream: screen-capable reconnect gets the snapshot and no raw
 test('ssh terminal stream: legacy subscriber still receives bounded raw replay and ignores the screen frame', async () => {
   const h = await createStreamHarness();
   h.fake.transports[0].emitData('legacy-replay');
-  const ws = await connect(h.routes, `${SSH_TERMINAL_STREAM_PATH}?sessionId=${h.session.id}&projectKey=proj-a`);
+  const ws = await connect(h.routes, `${SSH_TERMINAL_STREAM_PATH}?devSessionId=${h.session.id}&projectKey=proj-a`);
   const ready = JSON.parse(ws.sent[0]);
   assert.equal(ready.type, 'ready');
   const binaryFrames = () => ws.sent.filter((payload) => Buffer.isBuffer(payload));

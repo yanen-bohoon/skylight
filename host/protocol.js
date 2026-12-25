@@ -124,6 +124,18 @@ export const ACTION_NAMES = Object.freeze({
 export const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
 
 /**
+ * 壳专用能力名冻结表（action: null、entries: ['shell']）：不是公开动作，不占
+ * ACTION_LIST / MCP 工具面；旧 11 个 RETIRED 同名不再续命，壳仍需要的端口/SSH 只读
+ * 与串口配置能力在这里以明确的新名字存在。
+ */
+export const SHELL_CAPABILITY_NAMES = Object.freeze({
+  SERIAL_CONFIGURE: 'serial.configure',
+  PORTS: 'shell.ports',
+  SSH_PROFILES: 'shell.ssh.profiles',
+  SSH_GUARD: 'shell.ssh.guard',
+});
+
+/**
  * 15 个事件名，E1–E15 顺序即 §4.5 表的顺序。
  *
  * 首帧恒为 `sessions.reset` 是 /events 的规则，与这张表的顺序无关；表在这里只定名字。

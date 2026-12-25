@@ -2,8 +2,13 @@ import { entryVisible, requireScope } from './project-scope.js';
 import {
   CHANNEL_ROLE,
   CHANNEL_ROLES,
+  DevSessionIndex,
   channelIdProblem,
   devSessionIdProblem,
+  devSessionProjectKeyProblem,
+  executionHostIdProblem,
+  identitySeparationProblem,
+  targetDeviceIdProblem,
 } from './devsession-contract.js';
 
 /**
@@ -40,6 +45,24 @@ export class SessionRegistry {
   #endpointSeq = new Map();
   #seenDevSessionIds = new Map(); // devSessionId -> projectKey（跨项目复用拒绝，终态后仍保留归属）
   #seenChannelIds = new Map(); // channelId -> projectKey
+  #index;
+
+  /**
+   * @param {{ devSessionIndex?: DevSessionIndex }} [options] 组合根可注入唯一的索引；
+   *   缺省为本注册表自建的一份（同一注册表内所有 add/remove/clear 与索引同步）。
+   */
+  constructor({ devSessionIndex = undefined } = {}) {
+    if (devSessionIndex !== undefined && devSessionIndex !== null
+      && typeof devSessionIndex?.registerDevSession !== 'function') {
+      throw new TypeError('SessionRegistry devSessionIndex must provide registerDevSession()');
+    }
+    this.#index = devSessionIndex ?? new DevSessionIndex();
+  }
+
+  /** 与注册表同步登记的七对象索引（唯一 DevSessionIndex 实例）。 */
+  get devSessionIndex() {
+    return this.#index;
+  }
 
   get size() {
     return this.#entries.size;
@@ -85,29 +108,66 @@ export class SessionRegistry {
     }
     if (this.#entries.has(devSessionId)) throw new Error(`session ${devSessionId} is already registered`);
 
-    const resolvedProjectKey = typeof projectKey === 'string' && projectKey.trim() !== ''
-      ? projectKey.trim()
-      : (typeof meta?.projectKey === 'string' && meta.projectKey.trim() !== '' ? meta.projectKey.trim() : undefined);
-    if (resolvedProjectKey !== undefined) {
-      const ownerOfSession = this.#seenDevSessionIds.get(devSessionId);
-      if (ownerOfSession !== undefined && ownerOfSession !== resolvedProjectKey) {
-        throw new Error(`session ${devSessionId} belongs to another project`);
-      }
-      const ownerOfChannel = this.#seenChannelIds.get(resolvedChannelId);
-      if (ownerOfChannel !== undefined && ownerOfChannel !== resolvedProjectKey) {
-        throw new Error(`channel ${resolvedChannelId} belongs to another project`);
-      }
-      this.#seenDevSessionIds.set(devSessionId, resolvedProjectKey);
-      this.#seenChannelIds.set(resolvedChannelId, resolvedProjectKey);
-      if (meta.projectKey === undefined) meta = { ...meta, projectKey: resolvedProjectKey };
+    const requestedProjectKey = projectKey !== undefined
+      ? projectKey
+      : meta?.projectKey;
+    const projectKeyProblem = devSessionProjectKeyProblem(
+      typeof requestedProjectKey === 'string' ? requestedProjectKey.trim() : requestedProjectKey,
+    );
+    if (projectKeyProblem !== null) {
+      throw new TypeError(`SessionRegistry.add needs a real projectKey: ${projectKeyProblem}`);
     }
+    const resolvedProjectKey = requestedProjectKey.trim();
+    const targetProblem = targetDeviceIdProblem(targetDeviceId);
+    if (targetProblem !== null) throw new TypeError(`SessionRegistry.add targetDeviceId: ${targetProblem}`);
+    const hostProblem = executionHostId === null ? null : executionHostIdProblem(executionHostId);
+    if (hostProblem !== null) throw new TypeError(`SessionRegistry.add executionHostId: ${hostProblem}`);
+    const separationProblem = identitySeparationProblem({ targetDeviceId, executionHostId });
+    if (separationProblem !== null) throw new TypeError(`SessionRegistry.add: ${separationProblem}`);
+
+    const ownerOfSession = this.#seenDevSessionIds.get(devSessionId);
+    if (ownerOfSession !== undefined && ownerOfSession !== resolvedProjectKey) {
+      throw new Error(`session ${devSessionId} belongs to another project`);
+    }
+    const ownerOfChannel = this.#seenChannelIds.get(resolvedChannelId);
+    if (ownerOfChannel !== undefined && ownerOfChannel !== resolvedProjectKey) {
+      throw new Error(`channel ${resolvedChannelId} belongs to another project`);
+    }
+
+    // 七对象索引与注册表在 open/close 同步登记：目标/宿主项目归属、U8 一目标一会话、
+    // devSessionId/channelId 全局唯一都在这里复用同一份 DevSessionIndex 判据。
+    const registered = this.#index.registerDevSession({
+      devSessionId,
+      projectKey: resolvedProjectKey,
+      targetDeviceId,
+      state: 'opening',
+      generation,
+      executionHostIds: executionHostId === null ? [] : [executionHostId],
+    });
+    if (!registered.ok) {
+      throw new Error(`SessionRegistry.add rejected: ${registered.problem}`);
+    }
+    const channelRegistered = this.#index.registerChannel({
+      channelId: resolvedChannelId,
+      devSessionId,
+      projectKey: resolvedProjectKey,
+      role,
+      generation,
+    });
+    if (!channelRegistered.ok) {
+      this.#index.transitionDevSession(devSessionId, { state: 'closed', generation });
+      throw new Error(`SessionRegistry.add rejected: ${channelRegistered.problem}`);
+    }
+    this.#seenDevSessionIds.set(devSessionId, resolvedProjectKey);
+    this.#seenChannelIds.set(resolvedChannelId, resolvedProjectKey);
+    if (meta.projectKey !== resolvedProjectKey) meta = { ...meta, projectKey: resolvedProjectKey };
 
     const entry = Object.freeze({
       id: devSessionId,
       devSessionId,
       channelId: resolvedChannelId,
       role,
-      projectKey: resolvedProjectKey ?? null,
+      projectKey: resolvedProjectKey,
       targetDeviceId,
       executionHostId,
       generation,
@@ -215,15 +275,24 @@ export class SessionRegistry {
   remove(devSessionId) {
     // 名字随会话消失；#endpointSeq 不动，序号不回收
     this.#names.delete(devSessionId);
-    return this.#entries.delete(devSessionId);
+    const entry = this.#entries.get(devSessionId);
+    if (entry === undefined) return false;
+    this.#entries.delete(devSessionId);
+    // close 与索引同步：closed 终态保留唯一性记录（同 id 不可复活），目标占用随之释放。
+    this.#index.transitionDevSession(devSessionId, { state: 'closed', generation: entry.generation });
+    return true;
   }
 
   clear() {
+    for (const [devSessionId, entry] of this.#entries) {
+      this.#index.transitionDevSession(devSessionId, { state: 'closed', generation: entry.generation });
+    }
     this.#entries.clear();
     this.#names.clear();
     this.#endpointSeq.clear();
     this.#seenDevSessionIds.clear();
     this.#seenChannelIds.clear();
+    this.#index.clear();
   }
 
   /**

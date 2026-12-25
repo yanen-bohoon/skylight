@@ -13,7 +13,7 @@ try {
     Copy-Item "$root\actions.log" "$out\actions.log"
     $events = Get-Content "$out\actions.log" | ForEach-Object { ConvertFrom-Json $_ }
     $writes = @($events | Where-Object action -eq serial.write)
-    if (($writes.params.data -join ',') -ne 'aGVsbG8NCg==,QUINCg==' -or ($writes.params.sessionId -join ',') -ne 'T,T') { throw 'Unexpected serial bytes or target' }
+    if (($writes.params.data -join ',') -ne 'aGVsbG8NCg==,QUINCg==' -or ($writes.params.devSessionId -join ',') -ne 'T,T') { throw 'Unexpected serial bytes or target' }
     foreach ($op in 'serial.open','serial.read','serial.snapshot','serial.wait','serial.raw.read','sessions.close') {
         if ($events.action -notcontains $op) { throw "Missing $op" }
     }

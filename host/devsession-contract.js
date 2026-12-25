@@ -514,6 +514,16 @@ export class DevSessionIndex {
     return this.#activeByTarget.get(`${projectKey}\u0000${targetDeviceId}`) ?? null;
   }
 
+  /** 测试/组合根 teardown 一次性复位；运行期封闭终态仍不可复活。 */
+  clear() {
+    this.#devSessions.clear();
+    this.#channels.clear();
+    this.#operations.clear();
+    this.#targetOwners.clear();
+    this.#hostOwners.clear();
+    this.#activeByTarget.clear();
+  }
+
   snapshot() {
     return {
       devSessionIds: [...this.#devSessions.keys()],

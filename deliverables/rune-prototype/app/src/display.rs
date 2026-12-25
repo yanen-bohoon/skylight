@@ -7110,7 +7110,7 @@ fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
             } else {
                 s.ssh.form = true;
                 s.new_session_open = false;
-                ssh::request(s, ssh::Op::Profiles);
+                ssh::request(s, ssh::Op::Profiles(s.new_session_project.clone()));
             }
             s.new_session_error = None;
         })

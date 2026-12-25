@@ -70,10 +70,10 @@ Agent 通过 SSH 发起的命令会在写入 PTY 之前经过 Host 侧黑名单�
 
 ### 烧录（ESP32）
 
-- `serial_flash`：`probe` / `plan` / `flash` / `erase`，与人工同权、无审批提示；MCP 工具 `serial_flash`（必填 `project`）与动作 `serial.flash` 走同一份实现。
-- 支持格式：单个 raw `.bin` 镜像 + 显式 `offset`（例如烧录到 `COM19` 的 `0x10000`）；不解析 `.elf`/`.hex`，不做多段合并或 offset 推断。
-- `verify` 默认 `true`，走 esptool 默认校验；`verify:false` 在 `write_flash` 参数和命令预览中追加 `--no-verify` 并报 `verification:"skipped"`，解析到的 esptool 不支持 `--no-verify` 时 `plan`/`flash` 返回 `flash/invalid-plan`。
-- 没有独立的 Host reset 选项：`flash`/`erase` 后由 esptool 默认行为复位，随后 Host 重新打开共享会话。
+- `serial_flash`：`probe` / `plan` / `flash` / `erase` / `reset` / `history`，与人工同权、无审批提示；MCP 工具 `serial_flash`（必填 `project`）与动作 `serial.flash` 走同一份实现；`probe`/`plan`/`flash`/`erase`/`reset` 必须显式提供 `devSessionId`（`history` 可省），不接受 `stableId`/`portPath` 离线预备会话。
+- 支持格式：raw `.bin` 镜像 + 显式 `offset`（例如烧录到 `COM19` 的 `0x10000`），以及按项目烧录配置 + 分区表确认应用的 `.elf`（离线 `esptool elf2image` 生成一项完整应用镜像写入已确认应用分区）；不解析 `.hex`，不为 ELF 推断 `offset`。
+- `verify` 默认 `true`，走 esptool 默认校验；`verify:false` 省略 `--verify` 并报 `verification:"skipped"`。
+- 支持独立 Host 复位：`action:"reset"` 或 `resetAfter:"hard"`（含 `bootLogMs` 有界启动日志捕获），不依赖 esptool 默认复位。
 - 烧录期间同一个串口会话被挂起（`suspendForFlash()`）再恢复（`resumeAfterFlash()`），保留原日志行与游标，esptool 输出实时回到面板，标记 `flash` 来源；AI 不另开 COM 口。
 - 烧录前 `plan` 给出固件路径、SHA-256、大小、端口、offset 与命令预览；`plan` 不需要 esptool，`probe` / `flash` / `erase` 需要。
 - 设备在烧录中消失走 `flash/device-lost`；间歇设备离线时 `flash` 立即返回 `device/offline`（除非给 `waitForDeviceMs`）。
@@ -86,23 +86,23 @@ Agent 侧工具（当前实现名，`pane_*` 是后续产品命名）：
 |---|---|---|
 | `serial_log` | `ports` `tail` `search` `wait` | 只读访问同一份串口缓冲 |
 | `serial_session` | `open` `close` `status` `list` `wait-online` `write` | 与人工共享同一个 Host 串口会话；`write` 以 `source:'agent'` 写入 |
-| `serial_flash` | `probe` `plan` `flash` `erase` | 无人审批、与人工同权；共用串口会话 |
+| `serial_flash` | `probe` `plan` `flash` `erase` `reset` `history` | 无人审批、与人工同权；共用串口会话，目标动作必须显式 `devSessionId` |
 | `ssh_terminal` | `profiles` `open` `list` `snapshot` `type` `keys` `write` `read` `wait` `exec` `interrupt` `archive` `close` | 持久 SSH 会话；`profiles` 列出本项目的托管档案，`open` 用 `profileId` 走托管密钥；`read` 默认读屏幕，`mode:"transcript"` 读转录 |
 
 Agent 不需要、也不能另开一个 COM 口或第二条 SSH 连接：所有操作都落在面板看到的同一个会话上。
 
-### MCP 工具面（v3，12 个工具）
+### MCP 工具面（v3，17 个工具）
 
-MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 12 个工具：`serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`、`serial_raw_read`（旧 11 个顺序不变，新工具追加在后；`MCP_SERVER_VERSION` 为 `0.3.0`，主机 `PROTOCOL_VERSION` 仍为 2）。
+MCP 客户端（stdio 代理 `mcp/proxy.mjs` 或 Host `POST /mcp`）看到 17 个工具：12 个核心工具 `serial_status`、`serial_list`、`serial_open`、`serial_write`、`serial_read`、`serial_close`、`ssh_open`、`ssh_exec`、`ssh_close`、`serial_flash`、`serial_wait`、`serial_raw_read`（旧 11 个顺序不变，新工具追加在后）与 5 个 `debug_*` 工具（详见 `docs/MCP-TOOLS.md`）；`MCP_SERVER_VERSION` 为 `0.3.0`，主机 `PROTOCOL_VERSION` 为 3，`DEV_SESSION_MODEL_VERSION` 为 1（握手同时校验两版本）。
 
 - **显式 `project`（所有工具必填）**：`project` 是精确项目键（trim 后 1..512 字符，拒绝 `__proto__`/`constructor`/`prototype`，不做路径规范化/大小写折叠，Host 按逐字比较）。未传/空白/非法在工具层返回 `tool/invalid-arguments`；工具 schema 不暴露 `projectKey`/`agent`/`scope`，`rpcRequest` 把 `project` 映射为 `params.projectKey` 并剥掉身份字段。Host `/client/register` 的 `kind:'mcp'` 必须带合法 `project`/`projectKey`（否则 400 `session/validation-failed`）；`/rpc` 与 `/mcp` 的 `mcp` 调用必须是项目级令牌且 `params.projectKey` 提示与令牌绑定逐字一致，否则 `session/scope-required`。`kind:'cli'`、shell/旧入口的 `uncategorized` 默认仅作非 MCP 兼容保留。
 - **代理不再隐式选项目**：`--project`、`DSH_IO_WORKBENCH_PROJECT` 与 `cwd` 都不再是 MCP 项目来源；旧配置里的 `--project` 会告警并忽略。代理用发现文件里的 root token 按请求的 `project` 调 `/client/register {kind:'mcp', project, agent, pid}` 换项目级令牌（按 URL+项目缓存、同项目并发共享一个 in-flight 请求、LRU 上限 32；401/主机重启时清空并重注册一次），**root token 绝不用于 `/rpc`**。可选白名单：`--allow-project <key>`（可重复）或 `SKYLIGHT_ALLOWED_PROJECTS`（逗号分隔；旧名 `DSH_IO_WORKBENCH_ALLOWED_PROJECTS` 仅在新名未设置时兼容回退），配置后未逐字命中的项目直接返回 `session/scope-required`。`serial_status` 仍返回 `{host:{running}, sessions}`。
 - **接入 MCP 客户端**：见下方「MCP 接入指南」；需要限制可访问项目时在 `args` 里追加 `--allow-project '<真实项目键>'`（必须与面板/`serial_list` 显示的键逐字一致），工具调用仍必须显式传同一个 `project`。
 - **`serial_read.events` 与 `include`**：`serial_read`（及 `/rpc serial.read` 的 `value`）在既有 `text`/`nextCursor`/`lineCount`/`totalLines`/`dropped` 之外新增 `events`，`events.length === lineCount` 且只描述本次实际返回的行。每个事件含 `cursor`（绝对行游标，与 `nextCursor` 同一空间）、`timestamp`（`new Date(hostTime).toISOString()`，UTC `Z`）、`hostTime`、`clock:"host"`、`kind`、`port`（当前会话路径或 `""`）、`source`、`text`，可选 `truncated`、`detail`。`kind` 归一：esptool 输出 `flash`；TX `tx`；Agent 工作流行按 `eventKind` 或 `kind` 归一为 `online`/`offline`/`ambiguous`/`suspended`（烧录 `start`→`suspended`、`resume`→`online`），其余 Agent 行为 `event`（`detail` 保留原 `kind`）；设备 RX 为 `rx`。`maxBytes` 改为整行预算（`\n` 计入；首行超预算时按 UTF-8 边界截断该行并标 `truncated:true`）；`maxLines` 可选且先截取；`serial.snapshot`/`ssh.read` 不新增字段。可选 `include`（`"text"`/`"events"`/`"both"`，默认 `"both"`）在出口裁剪：`"text"` 去掉 `events`，`"events"` 去掉顶层 `text`（`events[].text` 仍逐行保留），`"both"` 与旧回包逐字节相同；非法值在 MCP 工具层 `tool/invalid-arguments`，动作层 `session/validation-failed`。
 - **`serial_read.raw`**：`serial_read` 在既有字段之外再返回 `raw` 摘要（`available`/`fileRef`/`streamBytes`/`persistedBytes`/`lostBytes`/`lostChunks`/`gaps`；未启用或打开失败时只有 `available:false` + `reason:"disabled"|"open-failed"`）。`fileRef` 是不透明的 `raw://<sessionId>/raw.bin`，**不是宿主路径**。
-- **`serial_raw_read`**（动作 `serial.raw.read`）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节，`project`/`sessionId` 必填，`byteOffset` 默认 0（≥0），`maxBytes` 1..1048576 默认 65536；返回 `{ok:true,sessionId,fileRef,byteOffset,bytes(base64),byteLength,nextOffset,eof,streamBytes,persistedBytes,lostBytes,lostChunks,gaps}`。一页可能短于它覆盖的逻辑流区间（丢失的字节不在文件里），`nextOffset = byteOffset + byteLength`；`byteOffset >= persistedBytes` 时返回空 `bytes` + `eof:true`（不是错误）。可选 `mode`：`"base64"`（默认，上述分页行为）或 `"file"`（不返回 base64 字节，返回 `{ok:true,sessionId,mode:"file",fileRef,streamBytes,persistedBytes,lostBytes,lostChunks,gaps,paths:{rawBin,rawIndex,rawMeta}}`，`paths` 是该会话 `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主本地绝对路径，仅本地 agent 直接读文件用、MCP 载荷零字节）。错误码：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、`session/validation-failed`。活跃与已关闭会话都可读；只按项目作用域解析会话；默认/base64 响应与所有错误消息绝不出现宿主绝对路径/日志根/目录名，`paths` 只在显式 `mode:"file"` 时出现，客户端也不能传路径。
-- **`serial_wait`**：等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），按 `sessionId` 或 `stableId` 二选一选中会话，**从不创建会话**。MCP 客户端要等可能尚无会话的设备，先用 `serial_open`（建议带 `stableId`）建会话，再 `serial_wait`；`serial_session wait-online` 是旧宿主入口，不在 MCP 工具面上。`event` 默认 `online`；`afterCursor` 是 **presence 事件游标**（来自上次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`；省略=从当前起，当前 presence 已匹配立即返回）；`timeoutMs` 1..60000 默认 30000。结局四选一：`ok:true,status:"current"`（带 `observedAt`、无 `event`，仅省略 `afterCursor` 且当前 presence 已匹配时）、`ok:true,status:"event"`（含 `event`、`elapsedMs`、`session`；`event.timestamp` 是事件记录时间，不是调用时间）、`ok:true,status:"timeout",timeout:true`（含 `elapsedMs`、`state`、`presence`、`session`）、或 `isError:true` 的 `session/closed`（`details.status:"session-closed"`）。`stableId` 多匹配返回 `device/ambiguous`，未命中/跨项目 `session/not-found`；会话进入 `ambiguous` 且目标不是 `ambiguous` 也返回 `device/ambiguous`；`afterCursor` 超出当前游标 `session/validation-failed`，早于保留窗口（每会话保留最近 256 条）`session/cursor-expired`（`details.oldestCursor`）。`serial_wait` 的 `event.type` 与 `serial_read.events[].kind` 同名同义，但两套 `cursor` 命名空间不同（事件游标 vs 行游标）。
-- **`serial_flash`**：字段与动作层 `serial.flash` 共用 L0 `host/flash-parameters.js`（`action`/`portPath`/`firmwarePath`/`offset`/`expectedChip`/`baudRate`/`verify`/`timeoutMs`/`waitForDeviceMs`，不重命名、不新增别名）；MCP 成功结果为 `{ok:true, ...flashResult}`（不包 `value`），`/rpc serial.flash` 形状不变；失败为 `isError:true` 且错误码经 `mcpErrorCode` 透传。
+- **`serial_raw_read`**（动作 `serial.raw.read`）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节，`project`/`devSessionId` 必填，`byteOffset` 默认 0（≥0），`maxBytes` 1..1048576 默认 65536；返回 `{ok:true,sessionId,fileRef,byteOffset,bytes(base64),byteLength,nextOffset,eof,streamBytes,persistedBytes,lostBytes,lostChunks,gaps}`。一页可能短于它覆盖的逻辑流区间（丢失的字节不在文件里），`nextOffset = byteOffset + byteLength`；`byteOffset >= persistedBytes` 时返回空 `bytes` + `eof:true`（不是错误）。可选 `mode`：`"base64"`（默认，上述分页行为）或 `"file"`（不返回 base64 字节，返回 `{ok:true,sessionId,mode:"file",fileRef,streamBytes,persistedBytes,lostBytes,lostChunks,gaps,paths:{rawBin,rawIndex,rawMeta}}`，`paths` 是该会话 `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主本地绝对路径，仅本地 agent 直接读文件用、MCP 载荷零字节）。错误码：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、`session/validation-failed`。活跃与已关闭会话都可读；只按项目作用域解析会话；默认/base64 响应与所有错误消息绝不出现宿主绝对路径/日志根/目录名，`paths` 只在显式 `mode:"file"` 时出现，客户端也不能传路径。
+- **`serial_wait`**：等待既有串口会话的 presence 事件（`online`/`offline`/`ambiguous`/`suspended`），按显式 `devSessionId` 选中会话，**从不创建会话**。MCP 客户端要等可能尚无会话的设备，先用 `serial_open`（建议带 `stableId`）建会话并取得会话 id，再把它作为 `devSessionId` 调 `serial_wait`；`serial_session wait-online` 是旧宿主入口，不在 MCP 工具面上。`event` 默认 `online`；`afterCursor` 是 **presence 事件游标**（来自上次 `serial_wait` 的 `event.cursor`，不是 `serial_read.nextCursor`；省略=从当前起，当前 presence 已匹配立即返回）；`timeoutMs` 1..60000 默认 30000。结局四选一：`ok:true,status:"current"`（带 `observedAt`、无 `event`，仅省略 `afterCursor` 且当前 presence 已匹配时）、`ok:true,status:"event"`（含 `event`、`elapsedMs`、`session`；`event.timestamp` 是事件记录时间，不是调用时间）、`ok:true,status:"timeout",timeout:true`（含 `elapsedMs`、`state`、`presence`、`session`）、或 `isError:true` 的 `session/closed`（`details.status:"session-closed"`）。未命中/跨项目 `session/not-found`；会话进入 `ambiguous` 且目标不是 `ambiguous` 返回 `device/ambiguous`；`afterCursor` 超出当前游标 `session/validation-failed`，早于保留窗口（每会话保留最近 256 条）`session/cursor-expired`（`details.oldestCursor`）。`serial_wait` 的 `event.type` 与 `serial_read.events[].kind` 同名同义，但两套 `cursor` 命名空间不同（事件游标 vs 行游标）。
+- **`serial_flash`**：字段与动作层 `serial.flash` 共用 L0 `host/flash-parameters.js`（`action`/`devSessionId`/`portPath`/`firmwarePath`/`offset`/`expectedChip`/`baudRate`/`verify`/`timeoutMs`/`waitForDeviceMs` 等，不重命名、不新增别名）；`probe`/`plan`/`flash`/`erase`/`reset` 必须显式提供 `devSessionId`，`history` 可省；不接受 `stableId`/`portPath` 离线预备会话，`portPath` 只用于与 `devSessionId` 会话路径一致性核对；MCP 成功结果为 `{ok:true, ...flashResult}`（不包 `value`），`/rpc serial.flash` 形状不变；失败为 `isError:true` 且错误码经 `mcpErrorCode` 透传。
 
 ### MCP 接入指南
 
@@ -376,13 +376,13 @@ npm start                 # 桌面壳（Rune）：cargo 构建并启动真窗口
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
 node app/main.mjs --shell=never
 
-# stdio 代理：MCP 客户端用，工具面只有 12 个工具，全部打到主机的 POST /rpc（每个工具调用必须显式传 project）
+# stdio 代理：MCP 客户端用，工具面共 17 个工具（核心 12 个打到 /rpc，debug 5 个走 /mcp；每个工具调用必须显式传 project）
 node mcp/proxy.mjs
 ```
 
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\skylight\`；`SKYLIGHT_HOME` 覆盖时发现目录是 `$SKYLIGHT_HOME/skylight`，而存储根是 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 仅在新名未设置时兼容回退），令牌不进命令参数。
 - 命名管道：Windows `\\.\pipe\skylight.<sha256(homedir)[:12]>`；其它平台 `skylight.<sha256(homedir)[:12]>.sock`。
-- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`；鉴权头为 `x-skylight-token`。
+- 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（30 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（17 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`；鉴权头为 `x-skylight-token`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口；该旧名环境变量保留兼容）。
 
@@ -468,7 +468,7 @@ node mcp/proxy.mjs
 
 ## 架构
 
-- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（41 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（12 个工具）。
+- **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（30 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（17 个工具）。
 - **调用方**：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）；桌面壳为 Rune（`明窗.exe`），负责发现/拉起主机、开窗、转发。旧客户端渲染层 `client-src/`、`client.js` 已删除。
 - 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「三个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/` 只能按允许列表依赖，例外逐条登记。守卫 G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
 - `.gitattributes` 把**全部**被跟踪文件按类型分开钉住——文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`host/**`、`test/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`package.json`、`package-lock.json`、`icon.svg`），图片标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。

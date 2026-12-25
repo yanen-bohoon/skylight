@@ -242,8 +242,9 @@ test('e2: 停止受理后新连接抢入被拒；占用变化时绝不进入 sto
     env.host.registry.add({
       devSessionId: 'slow-1',
       role: CHANNEL_ROLE.SERIAL,
+      projectKey: 'project-a',
       session: { close: () => gate, getInfo: () => ({ id: 'slow-1', openedAt: 1 }) },
-      meta: { projectKey: null, openedAt: 1 },
+      meta: { projectKey: 'project-a', openedAt: 1 },
     });
     const accepted = await env.rpc('host.shutdown', { reason: 'menu' });
     assert.equal(accepted.status, 200, '独占时显式停止受理');
@@ -349,7 +350,7 @@ test('AUD-0453: 进行中的有界操作进入受保护任务；状态/停止控
     assert.equal(baseline.body.value.host.occupancy.exclusive, true, 'host.status 自身不算进行中的操作');
     assert.deepEqual(baseline.body.value.host.occupancy.tasks, []);
 
-    const pending = env.rpc('ports.list', {});
+    const pending = env.rpc('shell.ports', {});
     await enteredList;
     const status = await env.rpc('host.status', {});
     const occupancy = status.body.value.host.occupancy;
@@ -408,8 +409,9 @@ test('AUD-0458: 空闲退出受理时同样关上闸门，drain 期间新连接�
     env.host.registry.add({
       devSessionId: 'idle-slow-1',
       role: CHANNEL_ROLE.SERIAL,
+      projectKey: 'project-a',
       session: { close: () => gate, getInfo: () => ({ id: 'idle-slow-1', openedAt: 1 }) },
-      meta: { projectKey: null, openedAt: 1 },
+      meta: { projectKey: 'project-a', openedAt: 1 },
     });
     const ws = await env.shellEvents();
     ws.close();
@@ -447,8 +449,9 @@ test('AUD-0456: 停止受理后项目级令牌的 /events 同样被闸门拒绝 
     env.host.registry.add({
       devSessionId: 'project-events-slow-1',
       role: CHANNEL_ROLE.SERIAL,
+      projectKey: 'project-a',
       session: { close: () => gate, getInfo: () => ({ id: 'project-events-slow-1', openedAt: 1 }) },
-      meta: { projectKey: null, openedAt: 1 },
+      meta: { projectKey: 'project-a', openedAt: 1 },
     });
     // pid 不在 alive 集合里：登记记录存在但进程已退出，不算占用，仍可用其令牌打 /events。
     const registered = await env.register('mcp', 987654);
@@ -603,8 +606,9 @@ test('无主会话（含串口）不延长保活：到期退出并释放会话/�
     env.host.registry.add({
       devSessionId: 's-open',
       role: CHANNEL_ROLE.SERIAL,
+      projectKey: 'project-a',
       session: { close: async () => { closed += 1; }, getInfo: () => ({ id: 's-open', openedAt: 1 }) },
-      meta: { projectKey: null, openedAt: 1 },
+      meta: { projectKey: 'project-a', openedAt: 1 },
     });
     const ws = await env.shellEvents();
     const status = await env.rpc('host.status', {});

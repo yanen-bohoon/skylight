@@ -729,7 +729,7 @@ async function tail(endpoint, flags, { WebSocketImpl = WebSocket, print = (line)
   const maxMatches = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : 1;
   const url = new URL(`${endpoint.url.replace(/\/$/, '')}${SERIAL_LOG_STREAM_PATH}`);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.searchParams.set('sessionId', sessionId);
+  url.searchParams.set('devSessionId', sessionId);
   url.searchParams.set(TOKEN_QUERY, endpoint.token);
 
   return await new Promise((resolve) => {

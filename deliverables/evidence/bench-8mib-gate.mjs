@@ -128,7 +128,7 @@ registerSerialLogStream({
   watermarkPollMs: 20,
 });
 await routes[0].handler(
-  { url: `/serialLog/stream?sessionId=${session.id}` },
+  { url: `/serialLog/stream?devSessionId=${session.id}` },
   { write() {}, once() {}, destroy() {} },
   Buffer.alloc(0),
 );

@@ -457,7 +457,7 @@ test('阻断 6：芯片冲突早于转换进程；二进制分区表 MD5/字段�
   // 独立 BIN 32 位/芯片 Flash 范围校验先于写命令
   fixture.resetCalls();
   const range = await fixture.call('serial_flash', {
-    action: 'flash', firmwarePath: fixture.writeBin(), offset: '0xfffffff0',
+    action: 'flash', devSessionId, firmwarePath: fixture.writeBin(), offset: '0xfffffff0',
   });
   assert.equal(range.error?.code, 'flash/invalid-plan');
   assert.equal(range.executed, false);

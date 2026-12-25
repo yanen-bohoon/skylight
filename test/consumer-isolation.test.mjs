@@ -224,7 +224,7 @@ async function openStreamTo(session) {
     flushPollMs: 5,
   });
   const socket = new FakeSocket();
-  await routes[0].handler({ url: `/serialLog/stream?sessionId=${session.id}` }, socket, Buffer.alloc(0));
+  await routes[0].handler({ url: `/serialLog/stream?devSessionId=${session.id}` }, socket, Buffer.alloc(0));
   return FakeWebSocketServer.instances.at(-1).lastSocket;
 }
 
@@ -501,7 +501,7 @@ test('多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者
     });
     const openWs = async (sessionId) => {
       await routes[0].handler(
-        { url: `/serialLog/stream?sessionId=${sessionId}` },
+        { url: `/serialLog/stream?devSessionId=${sessionId}` },
         { write() {}, once() {}, destroy() {} },
         Buffer.alloc(0),
       );

@@ -1,4 +1,4 @@
-import { resolveScope, UNCATEGORIZED_PROJECT_KEY } from './project-scope.js';
+import { resolveScope } from './project-scope.js';
 import { SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
 // 升级准入的版本差异只判断一次（见 host/stream.js 的 admitUpgrade）。
 import { admitUpgrade, rejectUpgrade } from './stream.js';
@@ -144,7 +144,7 @@ export function registerSshTerminalStream({
     let projectKey = null;
     try {
       const params = new URL(request.url ?? '/', 'http://localhost').searchParams;
-      sessionId = params.get('sessionId');
+      sessionId = params.get('devSessionId');
       const derived = typeof resolveCallerScope === 'function'
         ? resolveCallerScope(params.get('dshSessionId'))
         : null;
@@ -158,13 +158,13 @@ export function registerSshTerminalStream({
     }
 
     try {
-      // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
-      // 独立主机按**令牌**定作用域（root=global），查询串里的 projectKey 不生效；
-      // 没有注入口（DSH 路径）时仍按 dshSessionId / 查询串派生，行为不变。
+      // 流也是读：作用域与列表/详情同一套；独立主机按**令牌**定作用域（root=global），
+      // 查询串里的 projectKey 不生效；没有注入口（DSH 路径）时必须显式真实项目键，
+      // 不再回退 uncategorized 默认桶（D9）。
       const providedScope = typeof scopeOfRequest === 'function' ? scopeOfRequest(request) : null;
       const scope = providedScope !== null && providedScope !== undefined
         ? providedScope
-        : resolveScope({ projectKey, fallback: UNCATEGORIZED_PROJECT_KEY });
+        : resolveScope({ projectKey });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;

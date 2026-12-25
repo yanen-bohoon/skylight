@@ -112,7 +112,7 @@ async function connect(sessionId = 'session-1') {
   FakeWebSocketServer.instances.length = 0;
   const harness = createHarness();
   const socket = new FakeSocket();
-  await harness.routes[0].handler({ url: `/serialLog/stream?sessionId=${sessionId}` }, socket, Buffer.alloc(0));
+  await harness.routes[0].handler({ url: `/serialLog/stream?devSessionId=${sessionId}&projectKey=proj-a` }, socket, Buffer.alloc(0));
   return { harness, ws: harness.wss.lastSocket, listener: harness.subscriptions[0].listener };
 }
 
