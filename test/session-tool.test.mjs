@@ -78,17 +78,17 @@ test('serial_session open/close/status use the shared service without a human ga
     scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   }]);
 
-  const status = await tool.execute({ action: 'status' }, {});
+  const status = await tool.execute({ action: 'status', sessionId: 'session-1' }, {});
   assert.equal(status.ok, true);
   assert.equal(status.session.id, 'session-1');
 
-  const closed = await tool.execute({ action: 'close' }, {});
+  const closed = await tool.execute({ action: 'close', sessionId: 'session-1' }, {});
   assert.equal(closed.ok, true);
   assert.equal(closed.closed, true);
   assert.equal(status.session.id, 'session-1');
   assert.deepEqual(service.calls.at(-1), ['service.close', 'session-1']);
 
-  const empty = await tool.execute({ action: 'status' }, {});
+  const empty = await tool.execute({ action: 'status', sessionId: 'session-1' }, {});
   assert.equal(empty.ok, true);
   assert.equal(empty.session, null);
 });
@@ -155,7 +155,7 @@ test('serial_session opens another port without closing the existing session', a
   assert.equal(sessions.has('s-COM19'), false);
 });
 
-test('serial_session write reuses the active session as source=agent', async () => {
+test('serial_session write targets the explicit session as source=agent', async () => {
   const writes = [];
   const session = {
     getInfo: () => ({ id: 'session-1', path: 'COM18' }),
@@ -169,7 +169,7 @@ test('serial_session write reuses the active session as source=agent', async () 
   };
   const tool = createSerialSessionTool({ service });
 
-  const result = await tool.execute({ action: 'write', data: 'test\r\n' }, {});
+  const result = await tool.execute({ action: 'write', sessionId: 'session-1', data: 'test\r\n' }, {});
   assert.equal(result.ok, true);
   assert.equal(result.action, 'write');
   assert.equal(result.bytesWritten, 6);
@@ -190,7 +190,7 @@ test('serial_session write accepts hex and rejects malformed hex', async () => {
   };
   const tool = createSerialSessionTool({ service });
 
-  const ok = await tool.execute({ action: 'write', data: '01 0A ff', encoding: 'hex' }, {});
+  const ok = await tool.execute({ action: 'write', sessionId: 'session-1', data: '01 0A ff', encoding: 'hex' }, {});
   assert.equal(ok.ok, true);
   assert.deepEqual(writes, ['010aff']);
 

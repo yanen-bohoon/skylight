@@ -1288,10 +1288,10 @@ function boundedProcess(result) {
   };
 }
 
-function workflowEvent(service, text, kind, scope) {
+function workflowEvent(service, text, kind, scope, sessionId = null) {
   try {
     if (typeof service?.appendWorkflowEvent === 'function') {
-      service.appendWorkflowEvent(text, kind, { scope });
+      service.appendWorkflowEvent(text, kind, { scope, sessionId });
     }
   } catch {
     // Workflow annotations must never break the operation.
@@ -1359,7 +1359,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
       : codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)
         ? error.code
         : 'flash/probe-failed';
-    workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
+    workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope, args.sessionId ?? null);
     return failure(code, error instanceof Error ? error.message : String(error));
   }
 }
@@ -1462,7 +1462,7 @@ async function performFlashAction({
       portAtStart: port,
       sessionId: identity.id,
     });
-    workflowEvent(service, `${action} blocked: ${blocked.error?.message ?? 'device not online'}`, 'failure', scope);
+    workflowEvent(service, `${action} blocked: ${blocked.error?.message ?? 'device not online'}`, 'failure', scope, identity.id);
     return blocked;
   }
   if (online.identity !== undefined) {
@@ -1497,11 +1497,11 @@ async function performFlashAction({
 
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) {
-    workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope);
+    workflowEvent(service, `${action} failed: esptool is not available.`, 'failure', scope, identity.id);
     return notExecutedFailure('flash/esptool-missing', 'esptool is not available');
   }
   if (action === 'flash' && args.verify === false && esptool.supportsVerify === false) {
-    workflowEvent(service, `${action} failed: esptool does not support --verify.`, 'failure', scope);
+    workflowEvent(service, `${action} failed: esptool does not support --verify.`, 'failure', scope, identity.id);
     return notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored');
   }
   // 异步解析 esptool 之后、进入独占窗口之前重核代次/身份；等待上线期间代次可能因
@@ -1543,6 +1543,7 @@ async function performFlashAction({
         : `Flash plan ready: ${plan.firmwarePath} (${plan.size} bytes, SHA-256 ${plan.sha256}) to ${plan.port} at ${plan.offset} with ${plan.chip}.`,
       'plan',
       scope,
+      identity.id,
     );
   } else {
     plan = {
@@ -1553,7 +1554,7 @@ async function performFlashAction({
       verify: args.verify,
     };
     execPlan = { format: 'erase', offset: null, chip: plan.chip, baudRate: plan.baudRate, verify: args.verify };
-    workflowEvent(service, `Erase plan ready: ${confirmedPort} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope);
+    workflowEvent(service, `Erase plan ready: ${confirmedPort} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope, identity.id);
   }
 
 
@@ -1857,7 +1858,7 @@ async function performFlashAction({
     return result;
   } catch (error) {
     const code = mapThrownErrorCode(error);
-    workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
+    workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope, identity.id);
     const result = ensureNotExecutedShape(failure(
       code,
       error instanceof Error ? error.message : String(error),
@@ -2514,7 +2515,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       });
     } catch (error) {
       const code = mapThrownErrorCode(error);
-      workflowEvent(service, `${values.action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope);
+      workflowEvent(service, `${values.action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope, values.sessionId ?? null);
       result = ensureNotExecutedShape(failure(code, error instanceof Error ? error.message : String(error)));
     }
     if (firmware.format === 'elf') result = sanitizeFirmwareResult(result, firmware, converted);

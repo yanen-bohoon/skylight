@@ -9,7 +9,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { discoveryFileName } from '../app/announce.mjs';
 import { TOOLS, mcpErrorCode } from '../host/mcp-face.js';
-import { PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
 import { createHostLink, createStdioServer, probeLiveHost, resolveAgent, projectOf } from '../mcp/proxy.mjs';
 import * as proxyModule from '../mcp/proxy.mjs';
 
@@ -38,7 +38,7 @@ const ROOT_TOKEN = token43(9);
  * 替身：root token 换掉、已发的项目级令牌全部失效（§4.1）。
  */
 async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN, registerGate = null } = {}) {
-  const health = { pid, state: 'running', protocol: PROTOCOL_VERSION };
+  const health = { pid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION };
   const actions = [];
   const mcpCalls = [];
   const registers = [];
@@ -158,7 +158,7 @@ function answerFor({ action, params }) {
     return {
       ok: true,
       value: {
-        host: { state: 'running', pid: HOST_PID, startedAt: 1, protocol: PROTOCOL_VERSION, version: '0.0.0-test', shell: {} },
+        host: { state: 'running', pid: HOST_PID, startedAt: 1, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, version: '0.0.0-test', shell: {} },
         sessions: [],
       },
     };
@@ -169,15 +169,15 @@ function answerFor({ action, params }) {
 }
 
 /** 一份真落盘的发现文件（§3.7 的 `host-<pid>-<token8>.json`）。 */
-function writeDiscovery(directory, { url, pid = HOST_PID, token = ROOT_TOKEN, protocol = PROTOCOL_VERSION } = {}) {
+function writeDiscovery(directory, { url, pid = HOST_PID, token = ROOT_TOKEN, protocol = PROTOCOL_VERSION, devSessionModelVersion = DEV_SESSION_MODEL_VERSION } = {}) {
   const file = path.join(directory, discoveryFileName(pid, token));
-  writeFileSync(file, JSON.stringify({ v: 1, pid, url, token, startedAt: 1, protocol }), 'utf8');
+  writeFileSync(file, JSON.stringify({ v: 1, pid, url, token, startedAt: 1, protocol, devSessionModelVersion }), 'utf8');
   return file;
 }
 
 /** 管道 hello 的应答（L1）：说 running 并指向发现文件。 */
 const helloFor = (discoveryFile, { pid = HOST_PID } = {}) => ({
-  v: 1, op: 'hello', ok: true, pid, state: 'running', protocol: PROTOCOL_VERSION, startedAt: 1, discoveryFile,
+  v: 1, op: 'hello', ok: true, pid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, startedAt: 1, discoveryFile,
 });
 
 const aliveHealth = () => async () => ({ state: 'alive', pid: HOST_PID });

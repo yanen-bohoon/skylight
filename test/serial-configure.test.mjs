@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { SerialSession } from '../host/serial-session.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
 import { SerialLogService } from '../host/serial-service.js';
-import { SessionRegistry, SESSION_KINDS } from '../host/session-registry.js';
+import { SessionRegistry, CHANNEL_ROLE } from '../host/session-registry.js';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 import { parseSerialConfigureOptions } from '../host/serial-open-options.js';
 import { ACTION_LIST } from '../host/protocol.js';
@@ -636,7 +636,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     { code: 'session/not-found' },
   );
   const registry = new SessionRegistry();
-  registry.add({ id: 'ssh-1', kind: SESSION_KINDS.SSH_TERMINAL, session: { getInfo: () => ({ id: 'ssh-1' }) }, meta: {} });
+  registry.add({ devSessionId: 'ssh-1', channelId: 'ssh-1:ssh', role: CHANNEL_ROLE.SSH, session: { getInfo: () => ({ id: 'ssh-1' }) }, meta: {} });
   const serviceWithSsh = new SerialLogService({ registry });
   await assert.rejects(
     () => serviceWithSsh.configureSerialSession('ssh-1', { baudRate: 9600 }, { scope: GLOBAL }),

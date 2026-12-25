@@ -7,9 +7,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { SessionRegistry } from '../host/session-registry.js';
+import { CHANNEL_ROLE, SessionRegistry } from '../host/session-registry.js';
 import { HostEvents } from '../host/host-events.js';
 import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { discoveryFileName, probeHostHealth, resolveLockPaths } from '../app/announce.mjs';
@@ -120,7 +120,7 @@ async function fakeHealth(t, { pid = null } = {}) {
   const server = net.createServer((socket) => {
     socket.on('error', () => {});
     socket.on('data', () => {
-      const body = pid === null ? '{"ok":false}' : JSON.stringify({ ok: true, pid, protocol: PROTOCOL_VERSION });
+      const body = pid === null ? '{"ok":false}' : JSON.stringify({ ok: true, pid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION });
       socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
     });
   });
@@ -249,7 +249,7 @@ test('takeover: dead pid is takeable after exactly one hello retry', async (t) =
       await child.health.listening;
       return {
         ready: true,
-        hello: { pid: 4242, state: 'running', protocol: PROTOCOL_VERSION },
+        hello: { pid: 4242, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION },
         url: child.health.url,
         discoveryFile: join(paths.directory, 'host-4242-bbbb2222.json'),
       };
@@ -345,7 +345,7 @@ test('takeover: all three conditions or host/already-running', async (t) => {
       isProcessAlive: () => false,
       probeHealth: health.probe,
       spawn: () => fakeChild({ emitOn: 'never' }),
-      settle: async () => ({ ready: true, hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION }, url: health.url, discoveryFile: join(paths.directory, 'host-4321-dddd4444.json') }),
+      settle: async () => ({ ready: true, hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }, url: health.url, discoveryFile: join(paths.directory, 'host-4321-dddd4444.json') }),
     });
     assert.equal(result.ok, true);
     assert.equal(result.mode, 'spawn');
@@ -400,7 +400,7 @@ test('spawn: exit 2 means another instance won the lock, attach instead', async 
     spawn: () => {
       spawns += 1;
       // 我们的子进程输给了另一个实例：它 exit 2，对方随即把管道监听起来。
-      winner = { v: 1, op: 'hello', ok: true, pid: 6666, state: 'running', protocol: PROTOCOL_VERSION };
+      winner = { v: 1, op: 'hello', ok: true, pid: 6666, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION };
       return fakeChild({ exitCode: 2 });
     },
     shellMode: 'auto',
@@ -678,7 +678,7 @@ function sessionEntry({ id, openedAt, close }) {
     // 会话自己的公开投影（§3.4）：关闭流程只能读它，不许直接改会话字段。
     getInfo() { return { id, state: this.state, openedAt }; },
   };
-  return { id, kind: 'serial', session, meta: { projectKey: 'uncategorized' } };
+  return { devSessionId: id, role: CHANNEL_ROLE.SERIAL, projectKey: 'uncategorized', session, meta: { projectKey: 'uncategorized' } };
 }
 
 function shutdownFixture({ entries = [], now = () => 1_000_000, warn = () => {} } = {}) {
@@ -1011,8 +1011,8 @@ test('ready: waiting means hello running plus /health same pid and protocol', as
   const token = token43(11);
   const health = await fakeHealth(t, { pid: 2468 });
   const discoveryFile = join(root, 'host-2468-eeee5555.json');
-  await writeFile(discoveryFile, JSON.stringify({ v: 1, pid: 2468, url: health.url, token, protocol: PROTOCOL_VERSION }));
-  const hello = { pid: 2468, state: 'running', protocol: PROTOCOL_VERSION };
+  await writeFile(discoveryFile, JSON.stringify({ v: 1, pid: 2468, url: health.url, token, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }));
+  const hello = { pid: 2468, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION };
   const base = { url: health.url, discoveryFile, mustRegister: true, sleep: async () => {} };
 
   const ready = await waitForHost({ ...base, hello });
@@ -1102,11 +1102,11 @@ test('launch: /health pid must match hello before the host is ready', async () =
   try {
     const result = await waitForHost({
       url: 'http://127.0.0.1:1',
-      hello: { pid: 101, state: 'running', protocol: PROTOCOL_VERSION },
+      hello: { pid: 101, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION },
       discoveryFile: discovery,
       sleep: async () => {},
       probeHealth: async () => ({ state: 'alive', pid: 202 }),
-      readDiscovery: async () => ({ url: 'http://127.0.0.1:1', token: token43(9), pid: 202, protocol: PROTOCOL_VERSION }),
+      readDiscovery: async () => ({ url: 'http://127.0.0.1:1', token: token43(9), pid: 202, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }),
     });
     assert.equal(result.ok, false, 'pid 与 hello 不一致 → 不是同一个主机');
     assert.equal(result.error.code, 'host/start-failed');

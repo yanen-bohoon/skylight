@@ -68,7 +68,7 @@ function createSessionService({ active = null, sessions = [], found = undefined,
   return {
     calls,
     getSession: (id) => sessions.find((session) => session.getInfo().id === id) ?? null,
-    listSessions: () => sessions.map((session) => session.getInfo()),
+    listSessions: () => sessions.map((session) => ({ ...session.getInfo(), sessionType: 'serial' })),
     findSerialSession: found ?? (({ sessionId, stableId } = {}) => {
       if (typeof sessionId === 'string' && sessionId !== '') {
         return sessions.find((session) => session.getInfo().id === sessionId) ?? null;
@@ -228,7 +228,7 @@ test('serial_session status and list expose state, lastSeen, offlineSince, and r
   const service = createSessionService({ active: session, sessions: [session] });
   const tool = createSerialSessionTool({ service });
 
-  const status = await tool.execute({ action: 'status' }, {});
+  const status = await tool.execute({ action: 'status', sessionId: 'session-pending' }, {});
   assert.equal(status.ok, true);
   assert.equal(status.session.state, 'waiting-device');
   assert.equal(status.session.lastSeen, null);

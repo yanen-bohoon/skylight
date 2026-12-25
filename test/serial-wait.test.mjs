@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { SerialSession } from '../host/serial-session.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { ClientRegistry } from '../host/client-registry.js';
-import { SessionRegistry } from '../host/session-registry.js';
+import { CHANNEL_ROLE, SessionRegistry } from '../host/session-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 import { mcpResult } from '../host/mcp-face.js';
@@ -760,7 +760,9 @@ test('serial.wait action: stableId lookup never creates sessions; ambiguous stab
   // 直接向注册表登记两条同身份会话（正常 open 会因身份冲突拒绝），验证查找端绝不静默挑一条。
   for (const [id, path] of [['dup-a', 'COM24'], ['dup-b', 'COM25']]) {
     injectedRegistry.add({
-      id, kind: 'serial',
+      devSessionId: id,
+      role: CHANNEL_ROLE.SERIAL,
+      projectKey: PROJECT_A,
       session: {
         getInfo: () => ({ id, path, baudRate: 115200, stableId: 'usb-stable-dup', state: 'waiting-device' }),
         getState: () => 'waiting-device',

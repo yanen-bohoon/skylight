@@ -14,7 +14,7 @@ Host 拥有设备能力，外部调用者（Rune 壳、MCP 代理、CLI）只能
 
 | 层 | 职责 | 允许依赖 | 模块 |
 |---|---|---|---|
-| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` `protocol` `session-state` `flash-parameters` `serial-event` `device-read-actions` |
+| **L0 领域核心** | 纯函数与纯数据结构。不碰 `fs`/`net`/`child_process`/串口/ssh2，也不 import 任何 npm 包 | 只有 L0 | `line-assembler` `log-ring-buffer` `esp-log` `operation-result` `ssh-failure` `ssh-options` `project-scope` `terminal-keys` `terminal-text` `text` `terminal-wait` `terminal-shell-integration` `terminal-input-arbiter` `serial-open-options` `write-data` `dropped-ledger` `device-wait` `stream-paths` `protocol` `session-state` `flash-parameters` `serial-event` `device-read-actions` `devsession-contract` |
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` `raw-log` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |

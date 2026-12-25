@@ -20,7 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 /// 与 `host/protocol.js` 的 `PROTOCOL_VERSION` 对齐；不一致宁可拒绝，不做跨协议猜测。
-pub(crate) const PROTOCOL_VERSION: u64 = 2;
+pub(crate) const PROTOCOL_VERSION: u64 = 3;
+pub(crate) const DEV_SESSION_MODEL_VERSION: u64 = 1;
+pub(crate) const DEV_SESSION_MODEL_FIELD: &str = "devSessionModelVersion";
 const HOST_START_MS: u64 = 60_000;
 const READY_POLL_MS: u64 = 100;
 const HELLO_TIMEOUT_MS: u64 = 1_500;
@@ -299,6 +301,15 @@ fn probe_existing(paths: &HostPaths) -> Probe {
             }
             None => return Probe::Alive("hello 缺少 protocol".to_string()),
         }
+        match hello_model_version(&answer) {
+            Some(version) if version == DEV_SESSION_MODEL_VERSION => {}
+            Some(version) => {
+                return Probe::Alive(format!(
+                    "host/protocol-mismatch: 主机 devSessionModelVersion={version}，启动器要 {DEV_SESSION_MODEL_VERSION}"
+                ));
+            }
+            None => return Probe::Alive("hello 缺少 devSessionModelVersion".to_string()),
+        }
         return match ready_from_hello(&answer, paths, pid) {
             Ok(discovery) => Probe::Attached(HostSession { discovery, owned: false, _child: None }),
             Err(error) => Probe::Alive(error),
@@ -367,6 +378,12 @@ fn read_discovery(path: &Path, expected_pid: Option<u32>) -> Result<ResolvedDisc
         .map_err(|error| format!("发现文件 JSON 无效（{}）：{error}", path.display()))?;
     if value.get("v").and_then(Json::as_f64) != Some(1.0) {
         return Err(format!("发现文件 {} 不是 v1", path.display()));
+    }
+    if value.get("protocol").and_then(Json::as_f64) != Some(PROTOCOL_VERSION as f64) {
+        return Err(format!("发现文件 {} 的 protocol 不匹配（要 {PROTOCOL_VERSION}）", path.display()));
+    }
+    if value.get(DEV_SESSION_MODEL_FIELD).and_then(Json::as_f64) != Some(DEV_SESSION_MODEL_VERSION as f64) {
+        return Err(format!("发现文件 {} 的 devSessionModelVersion 不匹配（要 {DEV_SESSION_MODEL_VERSION}）", path.display()));
     }
     let url = value
         .get("url")
@@ -515,7 +532,9 @@ fn spawn_host(paths: &HostPaths, takeover: Option<LockFile>) -> Result<HostSessi
                 Some(answer) => {
                     silent_hellos = 0;
                     if let Some(pid) = hello_pid(&answer) {
-                        if hello_protocol(&answer) == Some(PROTOCOL_VERSION) {
+                        if hello_protocol(&answer) == Some(PROTOCOL_VERSION)
+                            && hello_model_version(&answer) == Some(DEV_SESSION_MODEL_VERSION)
+                        {
                             match ready_from_hello(&answer, paths, pid) {
                                 Ok(discovery) => {
                                     return Ok(HostSession {
@@ -527,7 +546,7 @@ fn spawn_host(paths: &HostPaths, takeover: Option<LockFile>) -> Result<HostSessi
                                 Err(error) => last_error = error,
                             }
                         } else {
-                            last_error = "hello protocol 不匹配".to_string();
+                            last_error = "hello protocol/devSessionModelVersion 不匹配".to_string();
                         }
                     }
                 }
@@ -679,6 +698,14 @@ fn hello_pid(answer: &Json) -> Option<u32> {
 
 fn hello_protocol(answer: &Json) -> Option<u64> {
     let value = answer.get("protocol")?.as_f64()?;
+    if value < 0.0 || value.fract() != 0.0 {
+        return None;
+    }
+    Some(value as u64)
+}
+
+fn hello_model_version(answer: &Json) -> Option<u64> {
+    let value = answer.get(DEV_SESSION_MODEL_FIELD)?.as_f64()?;
     if value < 0.0 || value.fract() != 0.0 {
         return None;
     }
@@ -863,7 +890,7 @@ mod tests {
         let good = dir.join("host-42-aaaaaaaa.json");
         fs::write(
             &good,
-            format!(r#"{{"v":1,"pid":42,"url":"http://127.0.0.1:12345","token":"{token}"}}"#),
+            format!(r#"{{"v":1,"pid":42,"protocol":{PROTOCOL_VERSION},"devSessionModelVersion":{DEV_SESSION_MODEL_VERSION},"url":"http://127.0.0.1:12345","token":"{token}"}}"#),
         )
         .expect("write");
         let parsed = read_discovery(&good, Some(42)).expect("valid discovery");
@@ -874,7 +901,7 @@ mod tests {
         let bad_url = dir.join("host-43-aaaaaaaa.json");
         fs::write(
             &bad_url,
-            format!(r#"{{"v":1,"pid":43,"url":"http://192.168.1.2:12345","token":"{token}"}}"#),
+            format!(r#"{{"v":1,"pid":43,"protocol":{PROTOCOL_VERSION},"devSessionModelVersion":{DEV_SESSION_MODEL_VERSION},"url":"http://192.168.1.2:12345","token":"{token}"}}"#),
         )
         .expect("write");
         assert!(read_discovery(&bad_url, None).is_err(), "非回环地址必须拒绝");
@@ -882,7 +909,7 @@ mod tests {
         let bad_token = dir.join("host-44-aaaaaaaa.json");
         fs::write(
             &bad_token,
-            r#"{"v":1,"pid":44,"url":"http://127.0.0.1:12345","token":"short"}"#,
+            format!(r#"{{"v":1,"pid":44,"protocol":{PROTOCOL_VERSION},"devSessionModelVersion":{DEV_SESSION_MODEL_VERSION},"url":"http://127.0.0.1:12345","token":"short"}}"#),
         )
         .expect("write");
         assert!(read_discovery(&bad_token, None).is_err(), "非 43 字符 token 必须拒绝");
@@ -890,7 +917,7 @@ mod tests {
         let pid_mismatch = dir.join("host-45-aaaaaaaa.json");
         fs::write(
             &pid_mismatch,
-            format!(r#"{{"v":1,"pid":45,"url":"http://127.0.0.1:12345","token":"{token}"}}"#),
+            format!(r#"{{"v":1,"pid":45,"protocol":{PROTOCOL_VERSION},"devSessionModelVersion":{DEV_SESSION_MODEL_VERSION},"url":"http://127.0.0.1:12345","token":"{token}"}}"#),
         )
         .expect("write");
         assert!(read_discovery(&pid_mismatch, Some(46)).is_err(), "pid 不一致必须拒绝");

@@ -14,6 +14,7 @@ import {
   EVENT_NAMES,
   MCP_PROTOCOL_VERSIONS,
   PROTOCOL_VERSION,
+  DEV_SESSION_MODEL_VERSION,
   RPC_ERROR_KEYS,
   RPC_ERROR_KEY,
   RPC_ERROR_OPTIONAL_KEYS,
@@ -514,8 +515,9 @@ test('protocol: envelope keys and failure shape', () => {
   assert.equal(TOKEN_QUERY, 'token');
 });
 
-test('protocol: PROTOCOL_VERSION is 2', () => {
-  assert.equal(PROTOCOL_VERSION, 2);
+test('protocol: PROTOCOL_VERSION is 3 and DEV_SESSION_MODEL_VERSION is 1', () => {
+  assert.equal(PROTOCOL_VERSION, 3);
+  assert.equal(DEV_SESSION_MODEL_VERSION, 1);
   assert.ok(Array.isArray(MCP_PROTOCOL_VERSIONS), 'MCP 协议版本是日期串列表，不是单个数字');
   assert.ok(MCP_PROTOCOL_VERSIONS.length > 0);
   for (const version of MCP_PROTOCOL_VERSIONS) {
@@ -523,10 +525,12 @@ test('protocol: PROTOCOL_VERSION is 2', () => {
     assert.match(version, /^\d{4}-\d{2}-\d{2}$/, `MCP protocolVersion 必须是 YYYY-MM-DD，实际 ${version}`);
     assert.notEqual(version, 2);
   }
-  // 整份协议常量里只有主机协议版本是独立的整数 2：一旦有人把 MCP 的日期串写成 2，这里红。
+  // 整份协议常量里只有主机协议版本与模型版本是独立整数：一旦有人把 MCP 的日期串写成数字，这里红。
   const source = stripComments(readFileSync(path.join(ROOT, 'host/protocol.js'), 'utf8'));
-  const numericTwos = [...source.matchAll(/(?<![\w./'"-])2(?![\w./'"-])/g)].map((match) => match[0]);
-  assert.equal(numericTwos.length, 1, `host/protocol.js 里只许有一处独立整数 2（PROTOCOL_VERSION），实际 ${numericTwos.length} 处`);
+  const numericTwos = [...source.matchAll(/(?<![\w./'"-])3(?![\w./'"-])/g)].map((match) => match[0]);
+  assert.equal(numericTwos.length, 1, `host/protocol.js 里只许有一处独立整数 3（PROTOCOL_VERSION），实际 ${numericTwos.length} 处`);
+  const numericOnes = [...source.matchAll(/(?<![\w./'"-])1(?![\w./'"-])/g)].map((match) => match[0]);
+  assert.ok(numericOnes.length >= 1, 'DEV_SESSION_MODEL_VERSION 必须是独立整数 1');
 });
 
 /** §4.6：前缀清单是"哪些码算宿主自己的"，v2 在 `main` 的 7 个之后补 `host/`、`logs/`。 */
@@ -1802,9 +1806,10 @@ test('envelope: /health is open, /rpc needs a token, /events upgrades with ?toke
     assert.equal(healthBody.pid, process.pid);
     assert.equal(healthBody.state, 'running');
     assert.equal(healthBody.protocol, PROTOCOL_VERSION);
+    assert.equal(healthBody.devSessionModelVersion, DEV_SESSION_MODEL_VERSION);
     assert.equal(healthBody.version, '0.4.0');
     assert.equal(typeof healthBody.startedAt, 'number');
-    assert.deepEqual(Object.keys(healthBody).sort(), ['ok', 'pid', 'protocol', 'startedAt', 'state', 'version']);
+    assert.deepEqual(Object.keys(healthBody).sort(), ['devSessionModelVersion', 'ok', 'pid', 'protocol', 'startedAt', 'state', 'version']);
 
     const denied = await fetch(`${base}${ENDPOINTS.RPC}`, {
       method: 'POST',

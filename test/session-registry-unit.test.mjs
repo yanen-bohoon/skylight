@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SessionRegistry, SESSION_KINDS } from '../host/session-registry.js';
+import { SessionRegistry, CHANNEL_ROLE } from '../host/session-registry.js';
 import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 
 const fakeSession = (id) => ({ id, getInfo: () => ({ id }) });
@@ -9,11 +9,13 @@ const fakeSession = (id) => ({ id, getInfo: () => ({ id }) });
 // an omission: the registry throws on a missing one.
 const GLOBAL = GLOBAL_SCOPE;
 
-const add = (registry, id, kind = SESSION_KINDS.SERIAL) => registry.add({
-  id,
-  kind,
-  session: fakeSession(id),
-  meta: { origin: 'human' },
+const add = (registry, devSessionId, role = CHANNEL_ROLE.SERIAL, extra = {}) => registry.add({
+  devSessionId,
+  channelId: `${devSessionId}:${role}`,
+  role,
+  session: fakeSession(devSessionId),
+  meta: { origin: 'human', ...(extra.meta ?? {}) },
+  ...extra,
 });
 
 test('SessionRegistry: keeps open order and returns the session itself', () => {
@@ -21,43 +23,57 @@ test('SessionRegistry: keeps open order and returns the session itself', () => {
   add(registry, 's1');
   add(registry, 's2');
 
-  assert.deepEqual(registry.entries({ scope: GLOBAL }).map((entry) => entry.id), ['s1', 's2']);
+  assert.deepEqual(registry.entries({ scope: GLOBAL }).map((entry) => entry.devSessionId), ['s1', 's2']);
   assert.equal(registry.size, 2);
   assert.equal(registry.session('s1', { scope: GLOBAL }).id, 's1');
   assert.equal(registry.session('missing', { scope: GLOBAL }), null);
   assert.equal(registry.get('missing', { scope: GLOBAL }), null);
 });
 
-test('SessionRegistry: active() is the newest session of that kind', () => {
+test('SessionRegistry: DevSession + Channel identity is explicit and frozen on the entry', () => {
+  const registry = new SessionRegistry();
+  const entry = add(registry, 's1', CHANNEL_ROLE.SERIAL, {
+    projectKey: 'project-a',
+    targetDeviceId: 'board-a',
+    executionHostId: 'host-local',
+    generation: 2,
+    meta: { projectKey: 'project-a' },
+  });
+  assert.equal(entry.devSessionId, 's1');
+  assert.equal(entry.channelId, 's1:serial');
+  assert.equal(entry.role, CHANNEL_ROLE.SERIAL);
+  assert.equal(entry.projectKey, 'project-a');
+  assert.equal(entry.targetDeviceId, 'board-a');
+  assert.equal(entry.executionHostId, 'host-local');
+  assert.equal(entry.generation, 2);
+  assert.equal(Object.isFrozen(entry), true);
+  // 显式 resolve 带 channelId；不匹配即 null，绝不按「最新一条」兜底。
+  assert.equal(registry.resolve('s1', { scope: GLOBAL, channelId: 's1:serial' }).devSessionId, 's1');
+  assert.equal(registry.resolve('s1', { scope: GLOBAL, channelId: 'other' }), null);
+  assert.equal(typeof registry.active, 'undefined', '默认最新会话查找已删除（RFC §1.3）');
+});
+
+test('SessionRegistry: rejects missing devSessionId / channelId / unknown role / missing generation', () => {
+  const registry = new SessionRegistry();
+  assert.throws(() => registry.add({ role: CHANNEL_ROLE.SERIAL, session: fakeSession('x') }), TypeError);
+  assert.throws(() => registry.add({ devSessionId: 'x', role: CHANNEL_ROLE.SERIAL, session: fakeSession('x'), channelId: 'bad channel' }), TypeError);
+  assert.throws(() => registry.add({ devSessionId: 'x', role: 'transport', session: fakeSession('x') }), TypeError);
+  assert.throws(() => registry.add({ devSessionId: 'x', role: CHANNEL_ROLE.SERIAL, session: fakeSession('x'), generation: -1 }), TypeError);
+  assert.throws(() => registry.add({ devSessionId: 'x', role: CHANNEL_ROLE.SERIAL, session: null }), TypeError);
+});
+
+test('SessionRegistry: byRole / ofRole / sessionOfRole filter by Channel role', () => {
   const registry = new SessionRegistry();
   add(registry, 'serial-1');
-  add(registry, 'ssh-1', SESSION_KINDS.SSH_TERMINAL);
+  add(registry, 'ssh-1', CHANNEL_ROLE.SSH);
   add(registry, 'serial-2');
-  add(registry, 'ssh-2', SESSION_KINDS.SSH_TERMINAL);
+  add(registry, 'ssh-2', CHANNEL_ROLE.SSH);
 
-  assert.equal(registry.active(SESSION_KINDS.SERIAL, { scope: GLOBAL }).id, 'serial-2');
-  assert.equal(registry.active(SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL }).id, 'ssh-2');
-  assert.deepEqual(
-    registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL }).map((entry) => entry.id),
-    ['serial-1', 'serial-2'],
-  );
-});
-
-test('SessionRegistry: active() is null when that kind has no sessions', () => {
-  const registry = new SessionRegistry();
-  assert.equal(registry.active(SESSION_KINDS.SERIAL, { scope: GLOBAL }), null);
-  add(registry, 'ssh-1', SESSION_KINDS.SSH_TERMINAL);
-  assert.equal(registry.active(SESSION_KINDS.SERIAL, { scope: GLOBAL }), null);
-  assert.equal(registry.active(SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL }).id, 'ssh-1');
-});
-
-test('SessionRegistry: a kind mismatch reads as absent, never as the other kind', () => {
-  const registry = new SessionRegistry();
-  add(registry, 'ssh-1', SESSION_KINDS.SSH_TERMINAL);
-
-  assert.equal(registry.sessionOfKind('ssh-1', SESSION_KINDS.SERIAL, { scope: GLOBAL }), null);
-  assert.equal(registry.sessionOfKind('ssh-1', SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL }).id, 'ssh-1');
-  assert.equal(registry.ofKind('ssh-1', SESSION_KINDS.SERIAL, { scope: GLOBAL }), null);
+  assert.deepEqual(registry.byRole(CHANNEL_ROLE.SERIAL, { scope: GLOBAL }).map((entry) => entry.devSessionId), ['serial-1', 'serial-2']);
+  assert.deepEqual(registry.byRole(CHANNEL_ROLE.SSH, { scope: GLOBAL }).map((entry) => entry.devSessionId), ['ssh-1', 'ssh-2']);
+  assert.equal(registry.ofRole('ssh-1', CHANNEL_ROLE.SERIAL, { scope: GLOBAL }), null);
+  assert.equal(registry.sessionOfRole('ssh-1', CHANNEL_ROLE.SSH, { scope: GLOBAL }).id, 'ssh-1');
+  assert.equal(registry.sessionOfRole('serial-1', CHANNEL_ROLE.SSH, { scope: GLOBAL }), null);
 });
 
 test('SessionRegistry: a lookup without a scope is a TypeError', () => {
@@ -66,12 +82,12 @@ test('SessionRegistry: a lookup without a scope is a TypeError', () => {
 
   for (const lookup of [
     () => registry.get('s1'),
-    () => registry.ofKind('s1', SESSION_KINDS.SERIAL),
+    () => registry.resolve('s1'),
+    () => registry.ofRole('s1', CHANNEL_ROLE.SERIAL),
     () => registry.session('s1'),
-    () => registry.sessionOfKind('s1', SESSION_KINDS.SERIAL),
+    () => registry.sessionOfRole('s1', CHANNEL_ROLE.SERIAL),
     () => registry.entries(),
-    () => registry.byKind(SESSION_KINDS.SERIAL),
-    () => registry.active(SESSION_KINDS.SERIAL),
+    () => registry.byRole(CHANNEL_ROLE.SERIAL),
     () => registry.get('s1', { scope: null }),
     () => registry.get('s1', { scope: 'project-a' }),
   ]) {
@@ -82,34 +98,54 @@ test('SessionRegistry: a lookup without a scope is a TypeError', () => {
 test('SessionRegistry: a project scope only matches its own entries', () => {
   const registry = new SessionRegistry();
   registry.add({
-    id: 'a-1',
-    kind: SESSION_KINDS.SERIAL,
+    devSessionId: 'a-1',
+    channelId: 'a-1:serial',
+    role: CHANNEL_ROLE.SERIAL,
+    projectKey: 'project-a',
     session: fakeSession('a-1'),
     meta: { projectKey: 'project-a' },
   });
   registry.add({
-    id: 'b-1',
-    kind: SESSION_KINDS.SERIAL,
+    devSessionId: 'b-1',
+    channelId: 'b-1:serial',
+    role: CHANNEL_ROLE.SERIAL,
+    projectKey: 'project-b',
     session: fakeSession('b-1'),
     meta: { projectKey: 'project-b' },
   });
 
   const fromA = resolveScope({ level: 'project', projectKey: 'project-a' });
-  assert.deepEqual(registry.entries({ scope: fromA }).map((entry) => entry.id), ['a-1']);
+  assert.deepEqual(registry.entries({ scope: fromA }).map((entry) => entry.devSessionId), ['a-1']);
   assert.equal(registry.get('b-1', { scope: fromA }), null);
 });
 
-test('SessionRegistry: removal frees the id and shrinks the active pointer', () => {
+test('SessionRegistry: cross-project reuse of devSessionId / channelId is rejected', () => {
+  const registry = new SessionRegistry();
+  add(registry, 'a-1', CHANNEL_ROLE.SERIAL, { projectKey: 'project-a' });
+  assert.throws(() => add(registry, 'a-1', CHANNEL_ROLE.SERIAL, { projectKey: 'project-b' }), /already registered/);
+  registry.remove('a-1');
+  assert.throws(() => add(registry, 'a-1', CHANNEL_ROLE.SERIAL, { projectKey: 'project-b' }), /another project/);
+  assert.throws(() => registry.add({
+    devSessionId: 'b-1',
+    channelId: 'a-1:serial',
+    role: CHANNEL_ROLE.SERIAL,
+    projectKey: 'project-b',
+    session: fakeSession('b-1'),
+    meta: { projectKey: 'project-b' },
+  }), /another project/);
+});
+
+test('SessionRegistry: removal frees the id and shrinks the active list', () => {
   const registry = new SessionRegistry();
   add(registry, 's1');
   add(registry, 's2');
 
   assert.equal(registry.remove('s1'), true);
   assert.equal(registry.remove('s1'), false);
-  assert.equal(registry.active(SESSION_KINDS.SERIAL, { scope: GLOBAL }).id, 's2');
+  assert.equal(registry.byRole(CHANNEL_ROLE.SERIAL, { scope: GLOBAL }).length, 1);
 
   registry.remove('s2');
-  assert.equal(registry.active(SESSION_KINDS.SERIAL, { scope: GLOBAL }), null);
+  assert.equal(registry.byRole(CHANNEL_ROLE.SERIAL, { scope: GLOBAL }).length, 0);
   assert.equal(registry.size, 0);
 });
 
@@ -129,16 +165,15 @@ test('SessionRegistry: rejects a duplicate id and malformed entries', () => {
 
   assert.throws(() => add(registry, 's1'), /already registered/);
   assert.throws(() => registry.add({ kind: 'serial', session: fakeSession('x') }), TypeError);
-  assert.throws(() => registry.add({ id: 'x', session: fakeSession('x') }), TypeError);
-  assert.throws(() => registry.add({ id: 'x', kind: 'serial', session: null }), TypeError);
+  assert.throws(() => registry.add({ devSessionId: 'x', role: CHANNEL_ROLE.SERIAL, session: null }), TypeError);
 });
 
-test('SessionRegistry: entries are frozen so a kind cannot be rewritten later', () => {
+test('SessionRegistry: entries are frozen so a role cannot be rewritten later', () => {
   const registry = new SessionRegistry();
   const entry = add(registry, 's1');
   assert.equal(Object.isFrozen(entry), true);
-  assert.throws(() => { 'use strict'; entry.kind = SESSION_KINDS.SSH_TERMINAL; }, TypeError);
-  assert.equal(registry.get('s1', { scope: GLOBAL }).kind, SESSION_KINDS.SERIAL);
+  assert.throws(() => { 'use strict'; entry.role = CHANNEL_ROLE.SSH; }, TypeError);
+  assert.equal(registry.get('s1', { scope: GLOBAL }).role, CHANNEL_ROLE.SERIAL);
 });
 
 test('SessionRegistry: clear() drops every entry', () => {
@@ -162,7 +197,7 @@ test('name: setName is idempotent and only touches the name', () => {
   assert.equal(Object.isFrozen(registry.get('s1', { scope: GLOBAL })), true);
   assert.equal(Object.isFrozen(registry.get('s1', { scope: GLOBAL }).meta), false);
   assert.equal(registry.get('s1', { scope: GLOBAL }), entry);
-  assert.deepEqual(registry.entries({ scope: GLOBAL }).map((e) => e.id), ['s1']);
+  assert.deepEqual(registry.entries({ scope: GLOBAL }).map((e) => e.devSessionId), ['s1']);
   assert.throws(() => registry.setName('s1', ''), TypeError);
 });
 

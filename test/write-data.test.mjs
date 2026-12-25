@@ -163,7 +163,7 @@ function entriesOf() {
     async run(payload) {
       const serial = await call('serial.write', { sessionId: 's1', ...payload });
       const ssh = await call('ssh.write', { sessionId: 'ssh-1', ...payload });
-      const toolResult = await tool.execute({ action: 'write', ...payload }, {});
+      const toolResult = await tool.execute({ action: 'write', sessionId: 'session-1', ...payload }, {});
       return { serial, ssh, toolResult };
     },
   };

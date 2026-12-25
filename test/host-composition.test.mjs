@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
-import { ACTION_LIST, TOKEN_HEADER } from '../host/protocol.js';
+import { ACTION_LIST, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
 import { createHostServices } from '../app/services.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -387,7 +387,8 @@ test('composition: /health answers on the loopback temp port without any device'
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.ok, true);
-  assert.equal(body.protocol, 2);
+  assert.equal(body.protocol, PROTOCOL_VERSION);
+  assert.equal(body.devSessionModelVersion, DEV_SESSION_MODEL_VERSION);
   assert.ok(Number.isInteger(body.pid));
 
   // 裸 http 探针也读得到（`app/announce.mjs` 的 `probeHostHealth` 就是这样探活的）。

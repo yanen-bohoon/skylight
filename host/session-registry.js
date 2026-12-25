@@ -1,51 +1,120 @@
 import { entryVisible, requireScope } from './project-scope.js';
+import {
+  CHANNEL_ROLE,
+  CHANNEL_ROLES,
+  channelIdProblem,
+  devSessionIdProblem,
+} from './devsession-contract.js';
 
 /**
- * The one place that knows which sessions are open.
+ * The one place that knows which DevSessions and Channels are open.
  *
- * A session is registered with its `kind`; the registry never asks a session
- * what it is. That is the whole point: before this existed, `SerialLogService`
- * answered "is this an SSH session?" by inspecting the session object at
- * seventeen call sites, so a third session kind meant editing every one.
+ * P1/G1（RFC §1.3、§2.1、D1）：传输种类不再是会话身份。
+ * 一条登记项 = 一个 DevSession 的主 Channel：
+ *   - `devSessionId` 是会话对外唯一身份（= 既有会话 id，跨 Channel/Operation/Event 引用）；
+ *   - `channelId` 是该 DevSession 上这条能力通道的全局唯一 id；
+ *   - `role` 是 Channel 角色（serial / ssh / debug / flash / observe），角色 ≠ 设备身份；
+ *   - `projectKey` 是归属与授权边界；`targetDeviceId` 与 `executionHostId` 分列互不冒充。
  *
- * Adding a kind now means adding it to `SESSION_KINDS` and giving the service a
- * projection for it. Nothing else has to learn the new shape.
+ * 已删除旧模型（不叠兼容层）：
+ *   - `SESSION_KINDS`（以传输种类作为会话身份）；
+ *   - `active(role)` 默认最新会话查找（禁止「默认最新会话」）；查找必须显式带
+ *     `devSessionId`（或由调用方显式解析出 id）与 scope。
+ * 每个 Channel 独立 generation；状态由会话对象自身承载，本注册表只登记不可变身份。
  */
 
-/** The session kinds the Host can own. */
-export const SESSION_KINDS = Object.freeze({
-  SERIAL: 'serial',
-  SSH_TERMINAL: 'ssh-terminal',
-});
+export { CHANNEL_ROLE, CHANNEL_ROLES };
+
+const DEFAULT_GENERATION = 0;
 
 /**
- * An insertion-ordered set of open sessions, keyed by id.
+ * An insertion-ordered set of open DevSession/Channel entries, keyed by devSessionId.
  *
- * Entries are frozen: a session's kind never changes, and its metadata is
+ * Entries are frozen: a session's identity never changes, and its metadata is
  * written once at open. Everything mutable lives on the session itself.
  */
 export class SessionRegistry {
   #entries = new Map();
   #fallbackId = 0;
-  // 名字与兜底序号都是运行期内存：entry 与 meta 仍冻结，计数器不挂 meta
   #names = new Map();
   #endpointSeq = new Map();
+  #seenDevSessionIds = new Map(); // devSessionId -> projectKey（跨项目复用拒绝，终态后仍保留归属）
+  #seenChannelIds = new Map(); // channelId -> projectKey
 
   get size() {
     return this.#entries.size;
   }
 
   /**
-   * @param {{ id: string, kind: string, session: object, meta?: object }} entry
-   * @returns {Readonly<{ id: string, kind: string, session: object, meta: object }>}
+   * 登记一条 DevSession 主 Channel。显式要求 devSessionId、channelId、role 与 scope 归属。
+   *
+   * @param {{
+   *   devSessionId: string,
+   *   channelId?: string,
+   *   role: string,
+   *   projectKey?: string,
+   *   targetDeviceId?: string | null,
+   *   executionHostId?: string | null,
+   *   generation?: number,
+   *   session: object,
+   *   meta?: object,
+   * }} entry
    */
-  add({ id, kind, session, meta = {} }) {
-    if (typeof id !== 'string' || id.length === 0) throw new TypeError('SessionRegistry.add needs a non-empty id');
-    if (typeof kind !== 'string' || kind.length === 0) throw new TypeError('SessionRegistry.add needs a non-empty kind');
+  add({
+    devSessionId,
+    channelId = undefined,
+    role,
+    projectKey = undefined,
+    targetDeviceId = null,
+    executionHostId = null,
+    generation = DEFAULT_GENERATION,
+    session,
+    meta = {},
+  } = {}) {
+    const idProblem = devSessionIdProblem(devSessionId);
+    if (idProblem !== null) throw new TypeError(`SessionRegistry.add needs a devSessionId: ${idProblem}`);
+    const resolvedChannelId = channelId ?? `${devSessionId}:${role}`;
+    const channelProblem = channelIdProblem(resolvedChannelId);
+    if (channelProblem !== null) throw new TypeError(`SessionRegistry.add needs a channelId: ${channelProblem}`);
+    if (!CHANNEL_ROLES.includes(role)) {
+      throw new TypeError(`SessionRegistry.add needs role one of ${CHANNEL_ROLES.join('/')}`);
+    }
     if (session === null || typeof session !== 'object') throw new TypeError('SessionRegistry.add needs a session object');
-    if (this.#entries.has(id)) throw new Error(`session ${id} is already registered`);
-    const entry = Object.freeze({ id, kind, session, meta });
-    this.#entries.set(id, entry);
+    if (!Number.isInteger(generation) || generation < 0) {
+      throw new TypeError('SessionRegistry.add needs a non-negative integer generation');
+    }
+    if (this.#entries.has(devSessionId)) throw new Error(`session ${devSessionId} is already registered`);
+
+    const resolvedProjectKey = typeof projectKey === 'string' && projectKey.trim() !== ''
+      ? projectKey.trim()
+      : (typeof meta?.projectKey === 'string' && meta.projectKey.trim() !== '' ? meta.projectKey.trim() : undefined);
+    if (resolvedProjectKey !== undefined) {
+      const ownerOfSession = this.#seenDevSessionIds.get(devSessionId);
+      if (ownerOfSession !== undefined && ownerOfSession !== resolvedProjectKey) {
+        throw new Error(`session ${devSessionId} belongs to another project`);
+      }
+      const ownerOfChannel = this.#seenChannelIds.get(resolvedChannelId);
+      if (ownerOfChannel !== undefined && ownerOfChannel !== resolvedProjectKey) {
+        throw new Error(`channel ${resolvedChannelId} belongs to another project`);
+      }
+      this.#seenDevSessionIds.set(devSessionId, resolvedProjectKey);
+      this.#seenChannelIds.set(resolvedChannelId, resolvedProjectKey);
+      if (meta.projectKey === undefined) meta = { ...meta, projectKey: resolvedProjectKey };
+    }
+
+    const entry = Object.freeze({
+      id: devSessionId,
+      devSessionId,
+      channelId: resolvedChannelId,
+      role,
+      projectKey: resolvedProjectKey ?? null,
+      targetDeviceId,
+      executionHostId,
+      generation,
+      session,
+      meta,
+    });
+    this.#entries.set(devSessionId, entry);
     return entry;
   }
 
@@ -65,26 +134,37 @@ export class SessionRegistry {
   }
 
   /** @returns {Readonly<object> | null} */
-  get(id, { scope } = {}) {
+  get(devSessionId, { scope } = {}) {
     const resolved = requireScope(scope);
-    const entry = this.#entries.get(id) ?? null;
+    const entry = this.#entries.get(devSessionId) ?? null;
     return entry !== null && this.#matches(entry, resolved) ? entry : null;
   }
 
-  /** The entry when it exists *and* is of `kind`, otherwise null. */
-  ofKind(id, kind, { scope } = {}) {
-    const entry = this.get(id, { scope });
-    return entry !== null && entry.kind === kind ? entry : null;
+  /**
+   * 显式解析 DevSession（RFC §1.3：禁止默认最新会话）。`channelId` 给出时要求匹配。
+   * @returns {Readonly<object> | null}
+   */
+  resolve(devSessionId, { scope, channelId = undefined } = {}) {
+    const entry = this.get(devSessionId, { scope });
+    if (entry === null) return null;
+    if (channelId !== undefined && entry.channelId !== channelId) return null;
+    return entry;
+  }
+
+  /** The entry when it exists *and* is of `role`, otherwise null. */
+  ofRole(devSessionId, role, { scope } = {}) {
+    const entry = this.get(devSessionId, { scope });
+    return entry !== null && entry.role === role ? entry : null;
   }
 
   /** @returns {object | null} the session itself, or null when the id is unknown */
-  session(id, { scope } = {}) {
-    return this.get(id, { scope })?.session ?? null;
+  session(devSessionId, { scope } = {}) {
+    return this.get(devSessionId, { scope })?.session ?? null;
   }
 
-  /** @returns {object | null} the session when it is of `kind`, otherwise null */
-  sessionOfKind(id, kind, { scope } = {}) {
-    return this.ofKind(id, kind, { scope })?.session ?? null;
+  /** @returns {object | null} the session when it is of `role`, otherwise null */
+  sessionOfRole(devSessionId, role, { scope } = {}) {
+    return this.ofRole(devSessionId, role, { scope })?.session ?? null;
   }
 
   /** Every entry in open order. */
@@ -93,39 +173,28 @@ export class SessionRegistry {
     return [...this.#entries.values()].filter((entry) => this.#matches(entry, resolved));
   }
 
-  /** Every entry of one kind, in open order. */
-  byKind(kind, { scope } = {}) {
-    return this.entries({ scope }).filter((entry) => entry.kind === kind);
+  /** Every entry of one Channel role, in open order. */
+  byRole(role, { scope } = {}) {
+    return this.entries({ scope }).filter((entry) => entry.role === role);
   }
 
-  /**
-   * The most recently opened entry of one kind, or null.
-   *
-   * This replaces the "iterate everything and remember the last non-SSH one"
-   * loops: the question was always "the active session *of this kind*".
-   */
-  active(kind, { scope } = {}) {
-    const list = this.byKind(kind, { scope });
-    return list.length === 0 ? null : list[list.length - 1];
-  }
-
-  has(id) {
-    return this.#entries.has(id);
+  has(devSessionId) {
+    return this.#entries.has(devSessionId);
   }
 
   /** @returns {string | undefined} 未设名或已随会话删除时为 undefined */
-  nameOf(id) {
-    return this.#names.get(id);
+  nameOf(devSessionId) {
+    return this.#names.get(devSessionId);
   }
 
   /**
    * 幂等：同名重复调用不产生任何变化；只改名字，entry 与 meta 保持冻结。
    * @returns {boolean} 名字是否真的变了
    */
-  setName(id, name) {
+  setName(devSessionId, name) {
     if (typeof name !== 'string' || name.length === 0) throw new TypeError('SessionRegistry.setName needs a non-empty name');
-    if (this.#names.get(id) === name) return false;
-    this.#names.set(id, name);
+    if (this.#names.get(devSessionId) === name) return false;
+    this.#names.set(devSessionId, name);
     return true;
   }
 
@@ -143,16 +212,18 @@ export class SessionRegistry {
     return `${endpointBase} #${n}`;
   }
 
-  remove(id) {
+  remove(devSessionId) {
     // 名字随会话消失；#endpointSeq 不动，序号不回收
-    this.#names.delete(id);
-    return this.#entries.delete(id);
+    this.#names.delete(devSessionId);
+    return this.#entries.delete(devSessionId);
   }
 
   clear() {
     this.#entries.clear();
     this.#names.clear();
     this.#endpointSeq.clear();
+    this.#seenDevSessionIds.clear();
+    this.#seenChannelIds.clear();
   }
 
   /**

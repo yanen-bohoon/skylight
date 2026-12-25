@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEV_SESSION_MODEL_VERSION,
   ENDPOINTS,
   HOST_LISTEN_HOST,
   HOST_LISTEN_PORT,
@@ -443,6 +444,7 @@ export function createHostServer({
       state: snapshot.state,
       startedAt: snapshot.startedAt,
       protocol: PROTOCOL_VERSION,
+      devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
       version: codeVersion,
     });
   }

@@ -690,7 +690,8 @@ test('init: serverInfo.version is 0.3.0, protocolVersion is still a date string,
   assert.equal(init.serverInfo.version, '0.3.0');
   assert.match(init.protocolVersion, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(typeof protocol.PROTOCOL_VERSION, 'number');
-  assert.equal(protocol.PROTOCOL_VERSION, 2, '协议版本仍是 2（v3 是工具面升级，不是线上协议破坏）');
+  assert.equal(protocol.PROTOCOL_VERSION, 3, 'P1：协议版本随 DevSession 模型升到 3，devSessionModelVersion=1');
+  assert.equal(protocol.DEV_SESSION_MODEL_VERSION, 1);
   assert.deepEqual([...face.PROTOCOL_VERSIONS], [...protocol.MCP_PROTOCOL_VERSIONS]);
   assert.deepEqual(init.capabilities, { tools: { listChanged: false } });
   // §4.7 N2：agent 侧能看到的两条 v1 变更写进 instructions——serial_status 收窄到本项目、

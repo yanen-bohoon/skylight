@@ -16,7 +16,7 @@ import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
-import { ACTION_NAMES, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { ACTION_NAMES, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
@@ -43,7 +43,7 @@ function abandonedRow(entry, at) {
   return {
     at,
     sessionId: entry.id,
-    sessionType: entry.kind,
+    sessionType: entry.role,
     project: entry.meta?.projectKey ?? null,
     action: 'host.shutdown',
     outcome: 'abandoned',
@@ -287,6 +287,7 @@ export function createAnnouncement({ directory, token, lock, now = Date.now }) {
         token,
         startedAt: now(),
         protocol: PROTOCOL_VERSION,
+        devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
         lock,
       };
       await writeFileAtomically({
@@ -573,6 +574,7 @@ export async function createMainHost({
     pid: process.pid,
     startedAt: now(),
     protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     shellMode,
     token,
     paths,

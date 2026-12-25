@@ -25,6 +25,7 @@ import {
   ACTION_LIST,
   ACTION_NAMES,
   CLIENT_KINDS,
+  DEV_SESSION_MODEL_VERSION,
   PROTOCOL_VERSION,
   SCOPE_REQUIRED_CODE,
   SERIAL_RAW_READ_MODES,
@@ -1618,19 +1619,6 @@ function auditClient(ctx) {
   };
 }
 
-/** 本项目当前的活动串口会话 id（只读、只给审计用；没有就返回 `null`）。 */
-function activeSerialSessionId(ctx) {
-  const service = ctx.services.sessions;
-  if (service === null || typeof service?.findSerialSession !== 'function') return null;
-  try {
-    const session = service.findSerialSession({ scope: ctx.scope });
-    const id = session?.getInfo?.()?.id ?? session?.id;
-    return typeof id === 'string' && id.trim() !== '' ? id : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。
  *
@@ -2148,6 +2136,7 @@ function runHostStatus(ctx) {
       pid: Number.isInteger(reported?.pid) ? reported.pid : process.pid,
       startedAt: reported?.startedAt ?? null,
       protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
       version: typeof reported?.version === 'string' ? reported.version : null,
       shell: {
         attached: reported?.shell?.attached === true,

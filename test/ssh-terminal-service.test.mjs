@@ -36,6 +36,8 @@ test('SerialLogService: openSshTerminal lists terminal metadata', async () => {
   assert.equal(listed[0].rows, 40);
 
   assert.equal(service.getSshTerminalSession(session.id, { scope: GLOBAL }), session);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), null, 'no default latest SSH session');
+  assert.equal(service.setActiveSshTerminal(session.id, { scope: GLOBAL }), true);
   assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), session);
 
   const frames = [];

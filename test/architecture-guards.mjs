@@ -319,7 +319,7 @@ function variableLatestUses(source, name, from, to) {
 }
 
 /**
- * 返回 `byKind(SESSION_KINDS.SERIAL, ...)` 被用来取"最新一条"的位置说明。
+ * 返回 `byRole(CHANNEL_ROLE.SERIAL, ...)` 被用来取"最新一条"的位置说明。
  * 空数组表示这条源码没有第二个「哪个串口会话」入口。
  *
  * @param {string} source 已去注释的源码
@@ -327,7 +327,7 @@ function variableLatestUses(source, name, from, to) {
  */
 export function latestSerialSessionViolations(source) {
   const offenders = [];
-  const callStartPattern = /byKind\(\s*SESSION_KINDS\.SERIAL/g;
+  const callStartPattern = /byRole\(\s*CHANNEL_ROLE\.SERIAL/g;
   for (const match of source.matchAll(callStartPattern)) {
     const callStart = match.index;
     const open = callStart + match[0].indexOf('(');

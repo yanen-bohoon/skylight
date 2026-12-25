@@ -18,7 +18,7 @@ export { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from './stream-paths
  * `ssh_exec` 变成真实结果），按 §9.2 必须升版本。`/health`、管道 hello、
  * `host.status` 三处报的都是这一个数。
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /**
  * MCP `initialize.protocolVersion` 接受的日期串，原样沿用 v0。
@@ -30,6 +30,9 @@ export const MCP_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', 
 
 /** MCP 面 `initialize.serverInfo.version`；与主机代码版本无关（§4.7）。 */
 export const MCP_SERVER_VERSION = '0.3.0';
+
+/** P1/C1 DevSession 统一模型版本；与 PROTOCOL_VERSION 同时握手，跨版本壳/Host 一律拒绝。 */
+export const DEV_SESSION_MODEL_VERSION = 1;
 
 /** 主机 HTTP 端点（§4.1 端点表）。 */
 export const ENDPOINTS = Object.freeze({

@@ -32,7 +32,7 @@ import * as face from '../host/mcp-face.js';
 import { discoveryFileName } from '../app/announce.mjs';
 import { createHostLink, createStdioServer } from '../mcp/proxy.mjs';
 import { writeFileSync } from 'node:fs';
-import { PROTOCOL_VERSION } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION } from '../host/protocol.js';
 
 const PROJECT = 'proj-stage2';
 const SCOPE = resolveScope({ level: 'project', projectKey: PROJECT });
@@ -1754,20 +1754,20 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   const hostPid = process.pid;
   const discoveryFile = path.join(h.dir, discoveryFileName(hostPid, ROOT_TOKEN));
   writeFileSync(discoveryFile, JSON.stringify({
-    v: 1, pid: hostPid, url: h.baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION,
+    v: 1, pid: hostPid, url: h.baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
   }));
   const link = createHostLink({
     directory: h.dir,
     pipe: '\\\\.\\pipe\\s2-proxy-test',
     lockFile: path.join(h.dir, 'host.lock.json'),
-    hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, startedAt: 1, discoveryFile }),
+    hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, startedAt: 1, discoveryFile }),
     readLock: async () => ({ value: undefined }),
     probeHealth: async (url) => {
       const response = await fetch(`${url}${protocol.ENDPOINTS.HEALTH}`);
       const body = await response.json();
       return { state: 'alive', pid: body.pid };
     },
-    probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, state: 'running' }),
+    probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running' }),
     spawn: () => { throw new Error('host already running'); },
     argv: [],
     env: {},

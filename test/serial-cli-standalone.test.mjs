@@ -174,7 +174,7 @@ async function startFakeRpcHost(t) {
       res.end(JSON.stringify(body));
     };
     if (req.method === 'GET' && url.pathname === '/health') {
-      json(200, { ok: true, pid: process.pid, state: 'running', protocol: 2 });
+      json(200, { ok: true, pid: process.pid, state: 'running', protocol: 3, devSessionModelVersion: 1 });
       return;
     }
     if (req.method !== 'POST' || url.pathname !== '/rpc') {
@@ -207,7 +207,7 @@ function writeFakeDiscovery(space, url, token = 'fake-token') {
   const directory = path.join(space.home, 'skylight');
   fs.mkdirSync(directory, { recursive: true });
   const file = path.join(directory, `host-${process.pid}-faketokn.json`);
-  fs.writeFileSync(file, JSON.stringify({ v: 1, pid: process.pid, url, token, protocol: 2 }), 'utf8');
+  fs.writeFileSync(file, JSON.stringify({ v: 1, pid: process.pid, url, token, protocol: 3, devSessionModelVersion: 1 }), 'utf8');
   return file;
 }
 

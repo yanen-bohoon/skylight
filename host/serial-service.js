@@ -9,7 +9,7 @@ import {
   portMatchesIdentity,
   resolveUniquePort,
 } from './port-catalog.js';
-import { SessionRegistry, SESSION_KINDS } from './session-registry.js';
+import { SessionRegistry, CHANNEL_ROLE, CHANNEL_ROLES } from './session-registry.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
@@ -29,8 +29,8 @@ import { originForChannel } from './session-origin.js';
 // 已冻结的会话投影（§3.1）。`sessionType` 说的是会话种类，`kind` 说的是芯片形态：
 // 同一个扁平对象里两个键并存、互不顶替，所以这张表只按 sessionType 分支。
 const SESSION_TYPE_OF_KIND = Object.freeze({
-  [SESSION_KINDS.SERIAL]: 'serial',
-  [SESSION_KINDS.SSH_TERMINAL]: 'ssh',
+  [CHANNEL_ROLE.SERIAL]: 'serial',
+  [CHANNEL_ROLE.SSH]: 'ssh',
 });
 const MAX_SESSION_NAME_LENGTH = 40;
 const MAX_DISCOVERY_IDENTITIES = 128;
@@ -441,7 +441,7 @@ export class SerialLogService {
     const published = this.#publishedStates.get(sessionId);
     if (published === undefined || published.state !== 'open') return;
     // 公开投影走与读口同一张表：`openingFor/closingFor/rollbackFor` 的覆盖自然生效。
-    const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[SESSION_KINDS.SERIAL], frame.state);
+    const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[CHANNEL_ROLE.SERIAL], frame.state);
     if (next.state === 'open') {
       if (next.presence === published.presence) return;
       const data = { id: sessionId, presence: next.presence };
@@ -630,7 +630,7 @@ export class SerialLogService {
    */
   listSessions({ scope } = {}) {
     const sessions = [];
-    for (const { kind: sessionKind, session, meta } of this.#registry.entries({ scope: requireScope(scope) })) {
+    for (const { role: sessionKind, session, meta } of this.#registry.entries({ scope: requireScope(scope) })) {
       const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
       const state = typeof session?.getState === 'function' ? session.getState() : null;
       const sessionType = SESSION_TYPE_OF_KIND[sessionKind] ?? 'serial';
@@ -786,7 +786,7 @@ export class SerialLogService {
     if (!parsed.ok) throw new SerialSessionError('session/validation-failed', parsed.message);
     const entry = this.#registry.get(sessionId, { scope: resolved });
     if (entry === null) throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
-    if (entry.kind !== SESSION_KINDS.SERIAL) {
+    if (entry.role !== CHANNEL_ROLE.SERIAL) {
       throw new SerialSessionError('session/validation-failed', 'SSH 会话只支持修改会话名');
     }
     if (this.#closingFor.has(sessionId) || this.#inflight.has(sessionId)) {
@@ -854,20 +854,23 @@ export class SerialLogService {
    * @returns {SshTerminalSession | null}
    */
   getSshTerminalSession(sessionId, { scope } = {}) {
-    return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: requireScope(scope) });
+    return this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: requireScope(scope) });
   }
 
-  /** The most recently opened SSH terminal session in the caller's scope, or null. */
+  /**
+   * 显式选中的 SSH 终端会话（RFC §1.3：禁止默认最新会话）。
+   * 只返回 `setActiveSshTerminal` 显式选中的那一条；没有显式选择就是 null，
+   * 绝不按「最后打开的一条」兜底。
+   */
   getActiveSshTerminalSession({ scope } = {}) {
     const resolved = requireScope(scope);
     const key = resolved.projectKey;
     const preferred = this.#activeSshByProject.get(key);
-    if (preferred !== undefined) {
-      const session = this.#registry.sessionOfKind(preferred, SESSION_KINDS.SSH_TERMINAL, { scope: resolved });
-      if (session !== null) return session;
-      this.#activeSshByProject.delete(key);
-    }
-    return this.#registry.active(SESSION_KINDS.SSH_TERMINAL, { scope: resolved })?.session ?? null;
+    if (preferred === undefined) return null;
+    const session = this.#registry.sessionOfRole(preferred, CHANNEL_ROLE.SSH, { scope: resolved });
+    if (session !== null) return session;
+    this.#activeSshByProject.delete(key);
+    return null;
   }
 
   /**
@@ -882,7 +885,7 @@ export class SerialLogService {
   setActiveSshTerminal(sessionId, { scope } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return false;
     const resolved = requireScope(scope);
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: resolved });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: resolved });
     if (session === null) return false;
     this.#activeSshByProject.set(resolved.projectKey, sessionId);
     return true;
@@ -1097,7 +1100,7 @@ export class SerialLogService {
     }
     // 目录 await 之后重新读注册表：同一轮扫描里先完成的打开已经登记，不能拿旧快照
     // 再建第二条会话。
-    const candidateEntries = this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: guardScope });
+    const candidateEntries = this.#registry.byRole(CHANNEL_ROLE.SERIAL, { scope: guardScope });
 
     const reuse = this.#findReusableSession({
       entries: candidateEntries,
@@ -1213,8 +1216,13 @@ export class SerialLogService {
       agent,
     }, this.#now);
     this.#registry.add({
-      id: sessionId,
-      kind: SESSION_KINDS.SERIAL,
+      devSessionId: sessionId,
+      channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
+      role: CHANNEL_ROLE.SERIAL,
+      projectKey: sessionMeta.projectKey,
+      targetDeviceId: null,
+      executionHostId: null,
+      generation: 0,
       session,
       meta: sessionMeta,
     });
@@ -1486,12 +1494,12 @@ export class SerialLogService {
   findSerialSession({ sessionId, stableId, scope } = {}) {
     const resolved = requireScope(scope);
     if (typeof sessionId === 'string' && sessionId.length > 0) {
-      return this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SERIAL, { scope: resolved });
+      return this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SERIAL, { scope: resolved });
     }
     if (typeof stableId === 'string' && stableId.length > 0) {
       const requested = requestedStableIdOf(stableId);
       const matches = [];
-      for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: resolved })) {
+      for (const { session } of this.#registry.byRole(CHANNEL_ROLE.SERIAL, { scope: resolved })) {
         const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
         if (sameIdentityValue(info?.stableId, requested)) matches.push(session);
       }
@@ -1500,15 +1508,18 @@ export class SerialLogService {
       }
       return matches[0] ?? null;
     }
-    return this.#registry.active(SESSION_KINDS.SERIAL, { scope: resolved })?.session ?? null;
+    // RFC §1.3：禁止「默认最新会话」。没有显式 sessionId / stableId 就没有目标。
+    return null;
   }
 
   /**
    * Report a device loss that happened during a flash operation so an
    * intermittent session can move to waiting-device instead of tearing down.
+   * RFC §1.3：必须显式给出 sessionId，禁止默认最新会话。
    */
-  async noteDeviceLost(reason, { scope } = {}) {
-    const session = this.findSerialSession({ scope });
+  async noteDeviceLost(reason, { sessionId, scope } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    const session = this.findSerialSession({ sessionId, scope });
     if (session === null) return null;
     if (typeof session.noteDeviceLost === 'function') await session.noteDeviceLost(reason);
     return session;
@@ -1578,18 +1589,24 @@ export class SerialLogService {
     }
     if (this.#commandGuard !== null) sessionOptions.commandGuard = this.#commandGuard;
     const session = this.createSshTerminalSession(sessionOptions);
+    const sshMeta = normalizeSessionMeta({
+      channel: options.channel,
+      origin: options.origin,
+      dshSessionId: scope?.dshSessionId ?? options.dshSessionId,
+      projectKey: scope?.projectKey,
+      createdAt: options.createdAt,
+      agent: options.agent,
+    }, this.#now);
     this.#registry.add({
-      id: sessionId,
-      kind: SESSION_KINDS.SSH_TERMINAL,
+      devSessionId: sessionId,
+      channelId: `${sessionId}:${CHANNEL_ROLE.SSH}`,
+      role: CHANNEL_ROLE.SSH,
+      projectKey: sshMeta.projectKey,
+      targetDeviceId: null,
+      executionHostId: typeof options.executionHostId === 'string' && options.executionHostId !== '' ? options.executionHostId : null,
+      generation: 0,
       session,
-      meta: normalizeSessionMeta({
-        channel: options.channel,
-        origin: options.origin,
-        dshSessionId: scope?.dshSessionId ?? options.dshSessionId,
-        projectKey: scope?.projectKey,
-        createdAt: options.createdAt,
-        agent: options.agent,
-      }, this.#now),
+      meta: sshMeta,
     });
     // 打开方给的名字存进注册表（§3.5 存储值是 1–40），投影与改名读同一份；
     // 没给就在打开时补 `${user}@${host}:${port} #${n}`，不等到第一次列表才发号。
@@ -1626,7 +1643,7 @@ export class SerialLogService {
   subscribeTerminal(sessionId, listener, options = {}) {
     // A stream is a read: the same scope that hides a session from the list must
     // keep its output from being streamed to a caller who guessed the id.
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: requireScope(options.scope) });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: requireScope(options.scope) });
     if (session === null
       || typeof session.subscribeOutput !== 'function') {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
@@ -1645,7 +1662,7 @@ export class SerialLogService {
    * @returns {object}
    */
   getTerminalStats(sessionId) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -1663,7 +1680,7 @@ export class SerialLogService {
    * @returns {boolean}
    */
   noteTerminalOutputDropped(sessionId, bytes) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
     if (session === null
       || typeof session.noteOutputDropped !== 'function') {
       return false;
@@ -1681,7 +1698,7 @@ export class SerialLogService {
    * @returns {Promise<object>}
    */
   async getTerminalSnapshot(sessionId, options = {}) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError(
         'session/not-found',
@@ -1715,7 +1732,7 @@ export class SerialLogService {
    * @returns {Promise<{bytesWritten: number}>}
    */
   async writeTerminalInput(sessionId, data, options = {}) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -1739,7 +1756,7 @@ export class SerialLogService {
    * @returns {{cols: number, rows: number, changed: boolean}}
    */
   resizeTerminal(sessionId, cols, rows) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -1816,7 +1833,7 @@ export class SerialLogService {
 
   /** Archive the current terminal session without closing it. */
   async archiveSshTerminal(sessionId) {
-    const session = this.#registry.sessionOfKind(sessionId, SESSION_KINDS.SSH_TERMINAL, { scope: GLOBAL_SCOPE });
+    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
@@ -1864,7 +1881,7 @@ export class SerialLogService {
   async #closeOnce(sessionId, scope) {
     const entry = this.#registry.get(sessionId, { scope });
     if (entry === null) return false;
-    const { kind, session } = entry;
+    const { role, session } = entry;
 
     const from = this.#beginClosing(sessionId);
     if (from === null) return false;
@@ -1874,7 +1891,7 @@ export class SerialLogService {
     this.#rollbackFor.delete(sessionId);
 
     let archive = null;
-    if (kind === SESSION_KINDS.SSH_TERMINAL) {
+    if (role === CHANNEL_ROLE.SSH) {
       try {
         archive = await this.#buildSshTerminalArchive(session);
       } catch {
@@ -1915,7 +1932,7 @@ export class SerialLogService {
     }
     // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
     const closedAt = this.#now();
-    const endDetail = kind === SESSION_KINDS.SERIAL
+    const endDetail = role === CHANNEL_ROLE.SERIAL
       ? this.#timelineDetailOf(sessionId, session, entry)
       : null;
     this.#registry.remove(sessionId);
@@ -2026,9 +2043,10 @@ export class SerialLogService {
     }
   }
 
-  /** Append an AI workflow event to the active serial session of this scope. */
-  appendWorkflowEvent(text, kind, { scope, eventKind } = {}) {
-    const session = this.findSerialSession({ scope });
+  /** Append an AI workflow event to an explicitly addressed serial session（RFC §1.3：禁止默认最新会话）。 */
+  appendWorkflowEvent(text, kind, { sessionId, scope, eventKind } = {}) {
+    if (typeof sessionId !== 'string' || sessionId === '') return;
+    const session = this.findSerialSession({ sessionId, scope });
     if (session === null) return;
     session.appendWorkflowEvent(text, kind, eventKind === undefined ? {} : { eventKind });
   }
@@ -2506,7 +2524,7 @@ export class SerialLogService {
   #emitSessionOpened(sessionId, projection = null) {
     if (this.#sessionOpenedListeners.size === 0) return;
     const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
-    if (entry === null || entry.kind !== SESSION_KINDS.SERIAL) return;
+    if (entry === null || entry.role !== CHANNEL_ROLE.SERIAL) return;
     const detail = this.#timelineDetailOf(sessionId, entry.session, entry);
     const event = {
       ...detail,
@@ -2536,7 +2554,7 @@ export class SerialLogService {
 
   #emitCatalogGapToSessions(kind, reason) {
     const now = this.#now();
-    for (const { id: sessionId, session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
+    for (const { id: sessionId, session } of this.#registry.byRole(CHANNEL_ROLE.SERIAL, { scope: GLOBAL_SCOPE })) {
       const detail = this.#timelineDetailOf(sessionId, session);
       if (detail.stableId === null) continue;
       this.#emitSessionGap({ ...detail, kind, reason, at: now });
@@ -2658,7 +2676,7 @@ export class SerialLogService {
       }
       if (!Array.isArray(ports)) return;
       this.#clearCatalogGap();
-      for (const { session } of this.#registry.byKind(SESSION_KINDS.SERIAL, { scope: GLOBAL_SCOPE })) {
+      for (const { session } of this.#registry.byRole(CHANNEL_ROLE.SERIAL, { scope: GLOBAL_SCOPE })) {
         if (typeof session.noteDeviceLost !== 'function') continue;
         const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
         // 只检查已建立的连接：`connecting` 是打开/重连进行中，端口解析尚未完成，
@@ -2738,7 +2756,7 @@ export class SerialLogService {
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {
-      if (typeof entry.id === 'string' && entry.kind === SESSION_KINDS.SERIAL) {
+      if (typeof entry.id === 'string' && entry.role === CHANNEL_ROLE.SERIAL) {
         endDetails.set(entry.id, this.#timelineDetailOf(entry.id, entry.session, entry));
       }
     }

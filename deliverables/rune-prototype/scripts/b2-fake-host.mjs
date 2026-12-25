@@ -91,7 +91,7 @@ const flash = args.includes('--flash-fixture') ? flashFixture({sessions,pushLog,
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (req.method === 'GET' && url.pathname === '/health') {
-    sendReply(res, 200, { ok: true, pid: process.pid, protocol: 2, state: 'running' });
+    sendReply(res, 200, { ok: true, pid: process.pid, protocol: 3, devSessionModelVersion: 1, state: 'running' });
     return;
   }
   if (req.method === 'POST' && url.pathname === '/rpc') {
@@ -263,7 +263,8 @@ server.listen(0, '127.0.0.1', () => {
     url,
     token,
     startedAt: 1700000000000,
-    protocol: 2,
+    protocol: 3,
+    devSessionModelVersion: 1,
     lock: join(dir, 'host.lock.json'),
   };
   writeFileSync(join(dir, `host-${process.pid}-${suffix}.json`), JSON.stringify(discovery));

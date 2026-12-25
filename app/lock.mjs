@@ -4,7 +4,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { discoveryFileName, isProcessAlive, probeHostHealth, writeFileAtomically } from './announce.mjs';
 import { waitForHost, readDiscovery } from './launch.mjs';
 
@@ -200,6 +200,7 @@ export function helloPayload({ pid, discoveryFile, state = 'running', startedAt 
     pid,
     state,
     protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     startedAt,
     discoveryFile,
   };

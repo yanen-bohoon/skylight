@@ -27,7 +27,7 @@ import { resolveScope } from '../host/project-scope.js';
 import { discoveryFileName } from '../app/announce.mjs';
 import * as protocol from '../host/protocol.js';
 import { createHostLink, createStdioServer } from '../mcp/proxy.mjs';
-import { PROTOCOL_VERSION } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION } from '../host/protocol.js';
 import { FlashRecordStore } from '../host/flash-records.js';
 import { DeviceEvidenceService, isSleepEnterEvidenceLine, isWakeBootEvidenceLine } from '../host/device-evidence.js';
 import * as face from '../host/mcp-face.js';
@@ -211,20 +211,20 @@ async function createStack(t, {
     const hostPid = process.pid;
     const discoveryFile = path.join(workDir, discoveryFileName(hostPid, ROOT_TOKEN));
     writeFileSync(discoveryFile, JSON.stringify({
-      v: 1, pid: hostPid, url: baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION,
+      v: 1, pid: hostPid, url: baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     }));
     const link = createHostLink({
       directory: workDir,
       pipe: `\\\\.\\pipe\\s3-r2-stdio-${randomUUID()}`,
       lockFile: path.join(workDir, 'host.lock.json'),
-      hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, startedAt: 1, discoveryFile }),
+      hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, startedAt: 1, discoveryFile }),
       readLock: async () => ({ value: undefined }),
       probeHealth: async (url) => {
         const response = await fetch(`${url}${protocol.ENDPOINTS.HEALTH}`);
         const body = await response.json();
         return { state: 'alive', pid: body.pid };
       },
-      probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, state: 'running' }),
+      probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running' }),
       spawn: () => { throw new Error('host already running'); },
       argv: [],
       env: {},

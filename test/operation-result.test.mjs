@@ -275,7 +275,7 @@ test('serial_session: a terminal/ code from the service reaches the caller', asy
     },
   });
 
-  const result = await tool.execute({ action: 'close' }, {});
+  const result = await tool.execute({ action: 'close', sessionId: 'serial-log-1' }, {});
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'terminal/busy');

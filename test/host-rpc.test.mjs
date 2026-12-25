@@ -4,7 +4,7 @@ import { UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { SerialLogService } from '../host/serial-service.js';
-import { SessionRegistry } from '../host/session-registry.js';
+import { CHANNEL_ROLE, SessionRegistry } from '../host/session-registry.js';
 import { SshConnectService } from '../host/ssh-connect.js';
 import { actionHarness } from './action-harness.mjs';
 
@@ -894,7 +894,7 @@ test('sessions.retry: only valid from error', async () => {
     const opened = registry.uniqueId(() => 'serial-log-err');
     const session = controllableSession({ id: opened, path: 'COM3', baudRate: 115200, initialState: 'error' });
     created.push(session);
-    registry.add({ id: opened, kind: 'serial', session, meta: {} });
+    registry.add({ devSessionId: opened, role: CHANNEL_ROLE.SERIAL, session, meta: {} });
     registry.setName(opened, 'COM3 #1');
     assert.equal(publicStateOf(service, opened), 'error');
 

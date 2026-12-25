@@ -24,9 +24,13 @@ const PARAMETERS = {
       enum: ACTION_VALUES,
       description: 'ports lists available serial ports; tail returns recent buffered lines; search finds matching buffered lines; wait waits for a matching new line.',
     },
+    sessionId: {
+      type: 'string',
+      description: 'Explicit DevSession id to target. Required when more than one session matches; never defaults to the latest session.',
+    },
     portStableId: {
       type: 'string',
-      description: 'Stable port id to target. Defaults to the active session.',
+      description: 'Stable port id to target (explicit lookup; never defaults to the latest session).',
     },
     limit: {
       type: 'integer',
@@ -120,6 +124,10 @@ function parseArgs(args = {}) {
     };
   }
 
+  if (args.sessionId !== undefined && typeof args.sessionId !== 'string') {
+    return { ok: false, result: invalidArguments('sessionId must be a string') };
+  }
+
   if (args.portStableId !== undefined && typeof args.portStableId !== 'string') {
     return { ok: false, result: invalidArguments('portStableId must be a string') };
   }
@@ -142,6 +150,9 @@ function parseArgs(args = {}) {
     ok: true,
     value: {
       action: args.action,
+      sessionId: typeof args.sessionId === 'string' && args.sessionId.trim() !== ''
+        ? args.sessionId.trim()
+        : null,
       portStableId: typeof args.portStableId === 'string' && args.portStableId.trim() !== ''
         ? args.portStableId.trim()
         : null,
@@ -230,7 +241,14 @@ function buildTool({ catalog, service, resolveCallerScope }) {
         }
       }
 
-      const active = typeof service?.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
+      // RFC §1.3：显式 sessionId / stableId 查找，禁止默认最新会话。
+      const active = typeof service?.findSerialSession === 'function'
+        ? service.findSerialSession({
+          ...(filters.sessionId !== null ? { sessionId: filters.sessionId } : {}),
+          ...(filters.portStableId !== null ? { stableId: filters.portStableId } : {}),
+          scope,
+        })
+        : null;
       if (active === null) return noSession();
       const info = sessionInfo(active);
       if (filters.portStableId !== null && info?.stableId !== filters.portStableId) {

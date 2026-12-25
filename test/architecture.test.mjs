@@ -70,6 +70,8 @@ const L0_MODULES = Object.freeze([
   // 阶段 4：壳只读设备动作名（devices.list / devices.state）。Host 的 F7 能力声明与
   // 渲染层设备状态模型共读同一份名字；它不是公开 41 动作表。
   'host/device-read-actions.js',
+  // item 178 P1/G1：统一 DevSession 七对象冻结契约（纯数据/校验，只 import protocol.js）。
+  'host/devsession-contract.js',
 ]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
@@ -200,7 +202,7 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
  */
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
-const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
+const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', 'sessionOfRole', 'entries', 'byRole']);
 /**
  * 免 scope 检查的方法：**已授权**的方法与没有 scope 可带的改写法。
  *
@@ -263,7 +265,7 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     // any identifier mixing "Active" and "Serial" is a second entry point.
     for (const match of source.matchAll(bannedName)) offenders.push(`${relOf(file)}: ${match[0]}`);
     // "The latest serial session" may only be asked for in findSerialSession,
-    // i.e. never by sorting/plucking `byKind(SESSION_KINDS.SERIAL)` yourself.
+    // i.e. never by sorting/plucking `byRole(CHANNEL_ROLES.SERIAL)` yourself.
     // 判定按语法结构走（test/architecture-guards.mjs）：括号包一层、拆成两条
     // 语句、`.at (-1)` 带空格都算；`length - 1` 只在**用作下标**时才算，不再把
     // `slice(0, n - 1)` 这类合法用法一起误伤。
@@ -277,11 +279,11 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     !serialService.includes('getActiveSession'),
     'a second "which serial session?" entry point is how a lookup forgets its scope; use findSerialSession({ scope })',
   );
-  const latestSerialLookups = [...serialService.matchAll(/#registry\.active\(SESSION_KINDS\.SERIAL/g)];
+  // P1/G1：`active(role)` 默认最新会话查找已删除（RFC §1.3 禁止默认最新会话）。
   assert.equal(
-    latestSerialLookups.length,
-    1,
-    'only findSerialSession may ask the registry for "the latest serial session"',
+    /#registry\.active\(/.test(serialService),
+    false,
+    '默认最新会话查找已删除：所有调用必须显式 devSessionId',
   );
   assert.deepEqual(
     [...new Set(offenders)],

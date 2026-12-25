@@ -174,8 +174,12 @@ test('project scope: a session id from another project reads as absent', async (
   assert.equal(service.getSshTerminalSession(idA, { scope: scopeOf(PROJECT_A) }), a);
   assert.equal(service.getSshTerminalSession(idB, { scope: scopeOf(PROJECT_A) }), null);
   assert.equal(service.getSession(idB, { scope: scopeOf(PROJECT_A) }), null);
+  // RFC §1.3：禁止默认最新会话；只返回显式选中的那一条。
+  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_A) }), null);
+  assert.equal(service.setActiveSshTerminal(idB, { scope: scopeOf(PROJECT_A) }), false);
+  assert.equal(service.setActiveSshTerminal(idA, { scope: scopeOf(PROJECT_A) }), true);
   assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_A) }), a);
-  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_B) }), b);
+  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_B) }), null);
   assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf('project-c') }), null);
 
   await service.dispose();
@@ -370,10 +374,10 @@ test('project scope: a serial session id from another project reads as absent', 
   assert.equal(service.getSession(idB, { scope: scopeOf(PROJECT_A) }), null);
   assert.equal(service.findSerialSession({ sessionId: idB, scope: scopeOf(PROJECT_A) }), null);
   assert.equal(service.findSerialSession({ sessionId: idA, scope: scopeOf(PROJECT_A) }), a);
-  // "The latest one" is the latest one *in this project*, not the latest overall.
-  assert.equal(service.findSerialSession({ scope: scopeOf(PROJECT_A) }), a);
-  assert.equal(service.findSerialSession({ scope: scopeOf(PROJECT_B) }), b);
-  assert.equal(service.findSerialSession({ scope: scopeOf('project-c') }), null);
+  // RFC §1.3：没有显式 sessionId / stableId 就没有目标，绝不按「最新会话」兜底。
+  assert.equal(service.findSerialSession({ scope: scopeOf(PROJECT_A) }), null);
+  assert.equal(service.findSerialSession({ scope: scopeOf(PROJECT_B) }), null);
+  assert.equal(service.findSerialSession({ stableId: 'nope', scope: scopeOf('project-c') }), null);
 
   await service.dispose();
 });
@@ -517,9 +521,11 @@ test('project scope: wait-online lands the new session in the caller project', a
   );
   assert.equal(service.listSessions({ scope: scopeOf('project-c') }).length, 0);
 
-  const status = await tool.execute({ action: 'status' }, exec);
+  const statusWithoutId = await tool.execute({ action: 'status' }, exec);
+  assert.equal(statusWithoutId.session, null, '未显式给 sessionId 不默认最新会话');
+  const status = await tool.execute({ action: 'status', sessionId: id }, exec);
   assert.equal(status.session?.id, id, 'status sees the session wait-online just opened');
-  const written = await tool.execute({ action: 'write', data: 'x' }, exec);
+  const written = await tool.execute({ action: 'write', sessionId: id, data: 'x' }, exec);
   assert.equal(written.ok, true, 'write can reach the session wait-online just opened');
 
   const second = await tool.execute(
@@ -575,18 +581,18 @@ test('project scope: the serial tools resolve the caller project from the execut
   const resolveCallerScope = (dshSessionId) => (dshSessionId === 'dsh-a' ? PROJECT_A : null);
 
   const sessionTool = createSerialSessionTool({ service, resolveCallerScope });
-  const status = await sessionTool.execute({ action: 'status' }, { session: { id: 'dsh-a' } });
+  const status = await sessionTool.execute({ action: 'status', sessionId: idA }, { session: { id: 'dsh-a' } });
   assert.equal(status.session.id, idA);
   const listed = await sessionTool.execute({ action: 'list' }, { session: { id: 'dsh-a' } });
   assert.deepEqual(listed.sessions.map((entry) => entry.id), [idA]);
 
   const logTool = createSerialLogTool({ service, resolveCallerScope });
-  const read = await logTool.execute({ action: 'tail' }, { session: { id: 'dsh-a' } });
+  const read = await logTool.execute({ action: 'tail', sessionId: idA }, { session: { id: 'dsh-a' } });
   assert.equal(read.ok, true);
   assert.equal(read.session.id, idA);
 
-  const denied = await sessionTool.execute({ action: 'status' }, { session: { id: 'dsh-unknown' } });
-  assert.equal(denied.session, null, 'an unknown caller does not borrow another project session');
+  const crossProject = await sessionTool.execute({ action: 'status', sessionId: idA }, { session: { id: 'dsh-unknown' } });
+  assert.equal(crossProject.session, null, 'an unknown caller does not borrow another project session');
 
   await service.dispose();
 });

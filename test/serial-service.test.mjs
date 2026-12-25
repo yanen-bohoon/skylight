@@ -106,7 +106,8 @@ test('SerialLogService: open assigns unique ids and makes the newest session act
 
   assert.equal(first.options.id, 'serial-log-1');
   assert.equal(second.options.id, 'serial-log-2');
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
+  assert.equal(service.findSerialSession({ sessionId: 'serial-log-2', scope: GLOBAL }), second);
   assert.equal(service.getSession('serial-log-1', { scope: GLOBAL }), first);
   assert.equal(service.getSession('serial-log-2', { scope: GLOBAL }), second);
   assert.equal(service.getSession('missing', { scope: GLOBAL }), null);
@@ -150,7 +151,8 @@ test('SerialLogService: opening a new session keeps the existing session open', 
   assert.equal(first.closed, false);
   assert.equal(first.opened, true);
   assert.equal(second.opened, true);
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
+  assert.equal(service.findSerialSession({ sessionId: second.getInfo().id, scope: GLOBAL }), second);
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-1', 'serial-log-2']);
   assert.deepEqual(events, ['open:serial-log-1', 'open:serial-log-2']);
 });
@@ -331,7 +333,8 @@ test('SerialLogService: two sessions stay open concurrently and closing one leav
   assert.equal(first.closed, false);
   assert.equal(service.getSession(second.getInfo().id, { scope: GLOBAL }), null);
   assert.equal(service.getSession(first.getInfo().id, { scope: GLOBAL }), first);
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), first, 'the remaining session becomes active');
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
+  assert.equal(service.findSerialSession({ sessionId: first.getInfo().id, scope: GLOBAL }), first, 'explicit lookup still resolves the remaining session');
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), [first.getInfo().id]);
 
   assert.equal(await service.close(first.getInfo().id, { scope: GLOBAL }), true);
@@ -432,7 +435,8 @@ test('SerialLogService: real sessions stay independent for RX, TX, list, and dis
       [second.getInfo().id, 'COM2', 'bridge', 'open'],
     ],
   );
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), second);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
+  assert.equal(service.findSerialSession({ sessionId: second.getInfo().id, scope: GLOBAL }), second);
 
   await service.write(second.getInfo().id, 'pong\n', { scope: GLOBAL });
   assert.equal(transports[0].writes.length, 0);
@@ -467,7 +471,8 @@ test('SerialLogService: a close timeout keeps the transport available for retry'
   const { id } = session.getInfo();
 
   await assert.rejects(service.close(id, { scope: GLOBAL }), { code: 'session/close-timeout' });
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), session);
+  assert.equal(service.findSerialSession({ sessionId: id, scope: GLOBAL }), session);
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
   assert.equal(await service.close(id, { scope: GLOBAL }), true);
   assert.equal(closeAttempts, 2);
   assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
@@ -761,11 +766,14 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
   assert.equal(service.getSshTerminalSession('ssh-2', { scope: GLOBAL }), secondSsh);
   assert.equal(service.getSshTerminalSession(serial.getInfo().id, { scope: GLOBAL }), null);
   assert.equal(service.getSession('ssh-2', { scope: GLOBAL }), secondSsh);
-  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), secondSsh);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), null, 'no default latest SSH session');
+  assert.equal(service.setActiveSshTerminal('ssh-2', { scope: GLOBAL }), true);
+  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), secondSsh, 'explicitly selected SSH tab');
   assert.equal(service.setActiveSshTerminal('ssh-1', { scope: GLOBAL }), true);
   assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), firstSsh, 'the panel-selected SSH tab wins over open order');
   assert.equal(service.setActiveSshTerminal('missing', { scope: GLOBAL }), false);
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), serial, 'the latest serial session stays active for serial tools');
+  assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
+  assert.equal(service.findSerialSession({ sessionId: serial.getInfo().id, scope: GLOBAL }), serial, 'explicit serial lookup resolves after SSH opens');
   assert.equal(service.listSessions({ scope: GLOBAL })[0].transport, undefined, 'serial entries keep their existing shape');
   // 两类条目都有 11 个冻结字段：SSH 也有 kind（=unknown，没有芯片分类）与 sessionType（=ssh）。
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip)[1], {
@@ -809,7 +817,7 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
 
   assert.equal(await service.close(secondSsh.getInfo().id, { scope: GLOBAL }), true);
   assert.equal(secondSsh.closed, true);
-  assert.equal(service.findSerialSession({ scope: GLOBAL }), serial);
+  assert.equal(service.findSerialSession({ sessionId: serial.getInfo().id, scope: GLOBAL }), serial);
   assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), firstSsh);
 
   await service.dispose();

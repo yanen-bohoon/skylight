@@ -621,7 +621,7 @@ test('serial_flash: flash output and AI timeline share the serial buffer visible
     service,
     catalog: { list: async () => [{ path: 'COM7', name: 'COM7', stableId: null, vendorId: null, productId: null, kind: 'bridge', chip: 'CP210x' }] },
   });
-  const tail = await serialLog.execute({ action: 'tail', limit: 50 }, { projectKey: FLASH_SCOPE.projectKey });
+  const tail = await serialLog.execute({ action: 'tail', limit: 50, sessionId: openedId }, { projectKey: FLASH_SCOPE.projectKey });
   assert.equal(tail.ok, true);
   assert.ok(tail.lines.some((line) => line.text === 'Flashing...' && line.source === 'flash'));
   assert.ok(tail.lines.some((line) => line.source === 'agent'));
@@ -686,7 +686,7 @@ test('serial_flash probe: output and workflow events are visible in the shared s
   assert.equal(session.getState(), 'connected');
 
   const serialLog = createSerialLogTool({ service, catalog: { list: async () => [] } });
-  const tail = await serialLog.execute({ action: 'tail', limit: 50 }, { projectKey: FLASH_SCOPE.projectKey });
+  const tail = await serialLog.execute({ action: 'tail', limit: 50, sessionId: openedId }, { projectKey: FLASH_SCOPE.projectKey });
   assert.ok(tail.lines.some((line) => line.source === 'flash' && line.text.includes('Chip is ESP32-S3')));
   assert.ok(tail.lines.some((line) => line.source === 'agent' && line.kind === 'success'));
 });

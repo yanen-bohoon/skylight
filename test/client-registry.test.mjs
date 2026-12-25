@@ -13,7 +13,7 @@ import {
   scopeOf,
   TOKEN_LENGTH,
 } from '../host/client-registry.js';
-import { PROTOCOL_VERSION, TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
 import { discoveryFileName, resolveHostDirectory } from '../app/announce.mjs';
 import { createMainHost } from '../app/main.mjs';
 
@@ -82,11 +82,12 @@ test('token: root token is 43 base64url chars and never persisted outside the di
   assert.equal(discovery.token, rootToken);
   assert.equal(discovery.pid, pid);
   assert.equal(discovery.protocol, PROTOCOL_VERSION);
+  assert.equal(discovery.devSessionModelVersion, DEV_SESSION_MODEL_VERSION);
   assert.ok(Object.hasOwn(discovery, 'url'), '契约内容 = url + root token + pid + 协议版本');
   // 发现文件里没有会话内容（只有 url/pid/令牌/协议/时间戳/锁线索）。
   assert.deepEqual(
     Object.keys(discovery).sort(),
-    ['lock', 'pid', 'protocol', 'startedAt', 'token', 'url', 'v'],
+    ['devSessionModelVersion', 'lock', 'pid', 'protocol', 'startedAt', 'token', 'url', 'v'],
   );
   // 0600 / 0700：POSIX 上可测，Windows 上 chmod 是空操作（`writeFileAtomically` 的既有口径）。
   if (process.platform !== 'win32') {

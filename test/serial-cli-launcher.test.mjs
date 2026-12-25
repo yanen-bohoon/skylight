@@ -114,7 +114,7 @@ test('serial-cli unit: 发现文件解析校验形状，坏文件一律不认', 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'serial-cli-discovery-'));
   try {
     const good = path.join(dir, 'host-1-abcdefgh.json');
-    fs.writeFileSync(good, JSON.stringify({ v: 1, pid: 1, url: 'http://127.0.0.1:1', token: 'tok', protocol: 2 }));
+    fs.writeFileSync(good, JSON.stringify({ v: 1, pid: 1, url: 'http://127.0.0.1:1', token: 'tok', protocol: 3, devSessionModelVersion: 1 }));
     const parsed = readDiscoveryFile(good);
     assert.equal(parsed.url, 'http://127.0.0.1:1');
     assert.equal(parsed.token, 'tok');
@@ -576,7 +576,7 @@ async function bootHost(space) {
 function writeLiveDiscovery(space, endpoint, file = space.discovery) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({
-    v: 1, pid: endpoint.pid ?? process.pid, url: endpoint.url, token: endpoint.token, protocol: 2,
+    v: 1, pid: endpoint.pid ?? process.pid, url: endpoint.url, token: endpoint.token, protocol: 3, devSessionModelVersion: 1,
   }));
 }
 

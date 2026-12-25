@@ -220,8 +220,11 @@ async function waitOnline({ service, values, exec, scope }) {
   let created = false;
 
   if (session === null && values.open?.stableId !== undefined && typeof service.open === 'function') {
-    const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
-    if (active === null || active === undefined) {
+    // 禁止「默认最新会话」：这里只做显式枚举，确认本项目没有已打开的串口会话再新建。
+    const activeSerial = typeof service.listSessions === 'function'
+      ? service.listSessions({ scope }).some((entry) => entry.sessionType === 'serial')
+      : false;
+    if (!activeSerial) {
       // 建会话也只有一套规则：离线可建、不等待设备。
       const validation = parseSerialOpenOptions({
         ...values.open,
@@ -311,7 +314,10 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
       }
 
       if (values.action === 'status') {
-        const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
+        // RFC §1.3：只认显式 sessionId / stableId，禁止默认最新会话。
+        const active = typeof service.findSerialSession === 'function' && (values.sessionId !== undefined || values.stableId !== undefined)
+          ? service.findSerialSession({ ...values, scope })
+          : null;
         return {
           ok: true,
           action: 'status',
@@ -349,7 +355,10 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
       }
 
       if (values.action === 'write') {
-        const target = service.findSerialSession({ ...values, scope });
+        // RFC §1.3：只认显式 sessionId / stableId，禁止默认最新会话。
+        const target = values.sessionId !== undefined || values.stableId !== undefined
+          ? service.findSerialSession({ ...values, scope })
+          : null;
         if (target === null) {
           return failure('session/not-found', values.sessionId !== undefined
             ? `No serial session ${values.sessionId}`
@@ -378,7 +387,7 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
 
       const target = values.sessionId !== undefined
         ? service.findSerialSession({ sessionId: values.sessionId, scope })
-        : service.findSerialSession({ scope });
+        : null;
       if (target === null || target === undefined) {
         return failure('session/not-found', values.sessionId !== undefined
           ? `No serial session ${values.sessionId}`
