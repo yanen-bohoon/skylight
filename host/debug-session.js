@@ -26,6 +26,7 @@
  */
 
 import { cancelledResult, failure } from './operation-result.js';
+import { channelAxesOf, devSessionStateAfterChannel } from './session-state.js';
 
 export const DEBUG_SESSION_STATES = Object.freeze(['open', 'closing', 'closed', 'isolated']);
 export const DEBUG_COMMAND_STATES = Object.freeze(['running', 'succeeded', 'failed', 'cancelled']);
@@ -152,6 +153,16 @@ export class DebugSession {
 
   get generation() {
     return this.#generation;
+  }
+
+  /** 独立 Channel 轴：debug isolated 只属于本通道，绝不下传 DevSession.state。 */
+  getChannelAxes() {
+    return { ...channelAxesOf('debug', this.#state), generation: this.#generation };
+  }
+
+  /** 给定 DevSession 当前生命周期，返回通道状态不会改变它的可执行判定。 */
+  devSessionStateAfter(currentDevSessionState) {
+    return devSessionStateAfterChannel('debug', this.#state, currentDevSessionState);
   }
 
   /**

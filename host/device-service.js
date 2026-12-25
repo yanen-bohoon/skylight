@@ -22,6 +22,7 @@
 import { entryVisible, requireScope, resolveProjectKey } from './project-scope.js';
 import { isSafeLogSegment } from './log-archive.js';
 import { StateProjection } from './device-observation.js';
+import { projectionAxesOf } from './session-state.js';
 import {
   DeviceModelError,
   aggregateBinding,
@@ -71,6 +72,7 @@ function endpointView(endpoint) {
     binding: endpoint.binding,
     deviceId: endpoint.deviceId,
     present: endpoint.present,
+    reachability: endpoint.reachability,
     bindingEvidence: freezeList(endpoint.bindingEvidence.map((clue) => ({ ...clue }))),
     observedAt: endpoint.observedAt,
     source: endpoint.source,
@@ -225,6 +227,7 @@ export class DeviceService {
     deviceId = null,
     bindingEvidence = [],
     present = true,
+    reachability = undefined,
     observedAt,
     source = 'host:observe',
   } = {}) {
@@ -261,6 +264,7 @@ export class DeviceService {
       deviceId: resolved.deviceId,
       bindingEvidence: resolved.evidence,
       present,
+      reachability,
       observedAt: at,
       source,
     });
@@ -399,7 +403,12 @@ export class DeviceService {
     const endpointId = stableId === null ? `serial:${sessionId}` : `serial:${stableId}`;
     const evidence = [{ kind: 'session-port', value: locator, source: 'session' }];
     if (stableId !== null) evidence.push({ kind: 'pnp', value: stableId, source: 'session' });
-    const present = sessionIsPresent(session);
+    // 三轴分离：interface presence（present）与 Channel.reachability 各自来自独立轴；
+    // 烧录挂起/SSH/深睡都不会被一个 connected 布尔混写。
+    const axes = projectionAxesOf(session);
+    const present = sessionIsPresent(session)
+      && axes.state !== 'closed' && axes.state !== 'error';
+    const reachability = axes.reachability;
     const key = keyOf(project, endpointId);
     // 同一端点可能被新会话重新观察到（换会话 id 重连）：把归属从旧会话移给当前会话，
     // 避免旧会话 id 之后被当成"消失"而立即把刚重连的端点再次隐式断连。
@@ -421,6 +430,7 @@ export class DeviceService {
       locator,
       bindingEvidence: evidence,
       present,
+      reachability,
       observedAt: moment,
       source: `session:${sessionId}`,
     });
@@ -455,6 +465,7 @@ export class DeviceService {
       ...endpoint,
       binding: 'offline',
       present: false,
+      reachability: 'offline',
       observedAt: moment,
       source: 'host:disconnect',
     });
@@ -578,6 +589,7 @@ export class DeviceService {
         ...endpoint,
         binding: 'offline',
         present: false,
+        reachability: 'offline',
         observedAt: moment,
         source: 'host:disconnect',
       });

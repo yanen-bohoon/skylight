@@ -437,6 +437,15 @@ export class DevSessionIndex {
     if (targetProblem !== null) return { ok: false, code: 'session/validation-failed', problem: targetProblem };
     if (nextTarget !== current.targetDeviceId) {
       if (current.state === 'closed') return { ok: false, code: 'session/closed', problem: 'closed DevSession cannot rebind target' };
+      // RFC §2.1 身份合并禁令 / G2.4：不同 targetDeviceId 不得自动合并到同一 DevSession；
+      // 必须显式标 ambiguous 并由人确认。
+      if (current.targetDeviceId !== null && nextTarget !== null) {
+        return {
+          ok: false,
+          code: 'session/ambiguous',
+          problem: `targetDeviceId changed from ${current.targetDeviceId} to ${nextTarget}; mark ambiguous and require human confirmation instead of auto-merging`,
+        };
+      }
       const owner = this.#targetOwners.get(nextTarget);
       if (owner !== undefined && owner !== current.projectKey) {
         return { ok: false, code: 'session/scope-required', problem: `targetDeviceId ${nextTarget} belongs to another project` };

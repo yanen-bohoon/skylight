@@ -306,3 +306,24 @@ test('B1: devSessionIndex stays synced on add/remove/clear and forbids target/ex
   assert.equal(registry.size, 0);
   assert.equal(registry.devSessionIndex.devSession('ds-3'), null, 'teardown clear 复位索引');
 });
+
+test('G2 registry: channel generation sync is scoped, monotonic and updates DevSessionIndex', () => {
+  const registry = new SessionRegistry();
+  const entry = add(registry, 'ds-g2', CHANNEL_ROLE.SERIAL, { projectKey: 'project-a', generation: 1 });
+  const scope = { level: 'project', projectKey: 'project-a' };
+  assert.equal(registry.devSessionIndex.channelGenerationVerdict(entry.channelId, 1).ok, true);
+  const advanced = registry.advanceChannelGeneration('ds-g2', 2, { scope });
+  assert.deepEqual(advanced, { ok: true, changed: true, generation: 2 });
+  assert.equal(registry.get('ds-g2', { scope }).generation, 2);
+  assert.equal(registry.devSessionIndex.channel(entry.channelId).generation, 2);
+  assert.equal(registry.devSessionIndex.channelGenerationVerdict(entry.channelId, 1).stale, true);
+  assert.equal(registry.advanceChannelGeneration('ds-g2', 2, { scope }).changed, false);
+  const stale = registry.advanceChannelGeneration('ds-g2', 1, { scope });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.stale, true);
+  // 作用域错误不能读/改别的项目的 Channel。
+  const other = registry.advanceChannelGeneration('ds-g2', 3, { scope: { level: 'project', projectKey: 'project-b' } });
+  assert.equal(other.ok, false);
+  assert.equal(other.code, 'session/not-found');
+  assert.throws(() => registry.advanceChannelGeneration('ds-g2', 3), /scope/i);
+});

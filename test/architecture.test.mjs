@@ -202,7 +202,7 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
  */
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
-const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', 'sessionOfRole', 'entries', 'byRole']);
+const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', 'sessionOfRole', 'entries', 'byRole', 'advanceChannelGeneration']);
 /**
  * 免 scope 检查的方法：**已授权**的方法与没有 scope 可带的改写法。
  *

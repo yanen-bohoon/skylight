@@ -18,7 +18,7 @@ import {
   STOP_BITS_VALUES,
   parseSerialConfigureOptions,
 } from './serial-open-options.js';
-import { presenceOf, publicStateOf } from './session-state.js';
+import { channelAxesOf, channelStateOf, interfacePresenceOf } from './session-state.js';
 import {
   hostIsoTime,
   isPresenceEventType,
@@ -403,6 +403,11 @@ export class SerialSession {
   /** 当前会话代次；每次传输断开/挂起/恢复/关闭都会递增。 */
   getGeneration() {
     return this.#generation;
+  }
+
+  /** 独立状态轴（Channel.state / reachability / interfacePresence），不合成 connected 布尔。 */
+  getChannelAxes() {
+    return { ...channelAxesOf('serial', this.#state), generation: this.#generation };
   }
 
   /** 当前/最近一次传输打开尝试序号（每次 transport.open() 尝试递增，初开重试亦区分）。 */
@@ -1529,7 +1534,7 @@ export class SerialSession {
         timeout: true,
         elapsedMs: Math.max(0, Date.now() - startedAt),
         state: this.#state,
-        presence: presenceOf('serial', this.#state),
+        presence: interfacePresenceOf('serial', this.#state),
         session: this.#presenceSession(),
       }),
     });
@@ -1617,7 +1622,7 @@ export class SerialSession {
         timeout: true,
         elapsedMs: Math.max(0, Date.now() - startedAt),
         state: this.#state,
-        presence: presenceOf('serial', this.#state),
+        presence: interfacePresenceOf('serial', this.#state),
         session: this.#presenceSession(),
         gaps: this.#lineGapsFor(baseline),
       }),
@@ -1753,8 +1758,8 @@ export class SerialSession {
     return {
       id: info?.id ?? this.id,
       path: typeof info?.path === 'string' ? info.path : (typeof this.path === 'string' ? this.path : ''),
-      state: publicStateOf('serial', this.#state),
-      presence: presenceOf('serial', this.#state),
+      state: channelStateOf('serial', this.#state),
+      presence: interfacePresenceOf('serial', this.#state),
     };
   }
 
@@ -1834,14 +1839,24 @@ export class SerialSession {
   }
 
   #attachTransport(transport) {
+    // 异步传输回调必须钉在 attach 当时的 generation：旧连接/旧代次迟到的 data/error/close
+    // 一律丢弃，不能更新新代次的缓冲、presence 或状态迁移（RFC §2.3.2）。
+    const generation = this.#generation;
+    const current = () => this.#transport === transport && generation === this.#generation;
     if (typeof transport.onData === 'function') {
-      this.#transportUnsubscribers.push(transport.onData((chunk) => this.#handleData(chunk)));
+      this.#transportUnsubscribers.push(transport.onData((chunk) => {
+        if (current()) this.#handleData(chunk);
+      }));
     }
     if (typeof transport.onError === 'function') {
-      this.#transportUnsubscribers.push(transport.onError((error) => this.#handleError(error)));
+      this.#transportUnsubscribers.push(transport.onError((error) => {
+        if (current()) this.#handleError(error);
+      }));
     }
     if (typeof transport.onClose === 'function') {
-      this.#transportUnsubscribers.push(transport.onClose(() => this.#handleClose()));
+      this.#transportUnsubscribers.push(transport.onClose(() => {
+        if (current()) this.#handleClose();
+      }));
     }
   }
 
@@ -2627,6 +2642,7 @@ export class SerialSession {
     // Additive presence metadata so the panel can show the migrated path,
     // offline duration, and reconnect attempts without another RPC.
     frame.path = this.path;
+    frame.generation = this.#generation;
     frame.lastSeen = this.#lastSeen;
     frame.offlineSince = this.#offlineSince;
     frame.reconnectAttempt = this.#reconnectAttempt;

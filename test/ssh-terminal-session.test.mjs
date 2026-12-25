@@ -285,3 +285,61 @@ test('SshTerminalSession: input events attribute human and AI writes without exp
     await session.close();
   }
 });
+
+test('G2 generation: SSH session increments generation on open/close, pins callbacks and stamps state frames', async () => {
+  const { session, fake } = makeSession();
+  const states = [];
+  const outputs = [];
+  session.subscribeOutput((frame) => {
+    if (frame.type === 'state') states.push(frame);
+    if (frame.type === 'output') outputs.push(frame.chunk.toString('utf8'));
+  });
+
+  await session.open();
+  assert.equal(session.getGeneration(), 1);
+  assert.equal(session.getInfo().generation, 1);
+  assert.deepEqual(session.getIdentity(), { id: 'ssh-terminal-1', generation: 1, state: 'connected' });
+  assert.deepEqual(session.getChannelAxes(), {
+    state: 'open', reachability: 'online', interfacePresence: 'online', generation: 1,
+  });
+  fake.transports[0].emitData('first-live');
+
+  // 非手动退出进入 disconnected（非终态）；随后 open() 生成新代次，旧传输迟到回调被丢弃。
+  fake.transports[0].emitExit({ code: 0, signal: null });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(session.getState(), 'disconnected');
+  assert.equal(session.getGeneration(), 1);
+
+  await session.open();
+  assert.equal(session.getGeneration(), 2);
+  // 重新订阅看新代次实时帧。
+  const liveOutputs = [];
+  const reopenStates = [];
+  session.subscribeOutput((frame) => {
+    if (frame.type === 'state') reopenStates.push(frame);
+    if (frame.type === 'output') liveOutputs.push(frame.chunk.toString('utf8'));
+  });
+  fake.transports[0].emitData('stale-from-old-transport');
+  fake.transports[0].emitExit({ code: 1, signal: null });
+  assert.equal(session.getState(), 'connected', 'stale exit must not poison the new generation');
+  fake.transports[1].emitData('fresh-live');
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const live = [...outputs, ...liveOutputs].join('');
+  assert.match(live, /first-live/);
+  assert.match(live, /fresh-live/);
+  assert.equal(live.includes('stale-from-old-transport'), false, 'stale-generation bytes are dropped');
+  assert.deepEqual(states.map((frame) => frame.generation), [1, 1, 1, 2, 2],
+    'each state frame carries the generation that produced it');
+
+  // 显式 close 是终态：生成新代次并盖在状态帧上，之后 open() 不得复活。
+  await session.close();
+  assert.equal(session.getGeneration(), 3);
+  await assert.rejects(
+    () => session.open(),
+    (error) => error.code === 'session/closed',
+  );
+  assert.equal(session.getGeneration(), 3);
+  assert.deepEqual(reopenStates.map((frame) => frame.generation), [3],
+    'close state frame carries the closing generation');
+});

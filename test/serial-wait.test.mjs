@@ -325,7 +325,7 @@ test('waitForPresence: timeout resolves with session snapshot fields', async (t)
     presence: 'suspended',
     id: 'presence-timeout',
     path: 'COM13',
-    sessionState: 'open',
+    sessionState: 'suspended',
     sessionPresence: 'suspended',
   });
 });

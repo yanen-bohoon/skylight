@@ -5,6 +5,7 @@ import { TerminalInputArbiter } from './terminal-input-arbiter.js';
 import { ShellIntegrationTracker } from './terminal-shell-integration.js';
 import { TerminalScreen } from './terminal-screen.js';
 import { waitForTerminal } from './terminal-wait.js';
+import { channelAxesOf } from './session-state.js';
 
 /**
  * One interactive SSH terminal session.
@@ -186,6 +187,10 @@ export class SshTerminalSession {
   #manualClose = false;
   #exitEmitted = false;
   #lastError = null;
+  // 每个 Channel 独立 generation：每次 open/重连/关闭都递增，旧传输回调/旧令牌立即失效。
+  #generation = 0;
+  // 显式 close() 是终态：closed 之后不得再 open/重连复活（RFC §2.2 / G2.3）。
+  #closed = false;
   #password = null;
   #privateKey = null;
   #hostVerifier = null;
@@ -342,6 +347,7 @@ export class SshTerminalSession {
       port: this.port,
       label: this.label,
       state: this.#state,
+      generation: this.#generation,
       cols: this.cols,
       rows: this.rows,
       term: this.term,
@@ -365,6 +371,25 @@ export class SshTerminalSession {
 
   getState() {
     return this.#state;
+  }
+
+  /** 当前 SSH Channel 代次；每次 open/close 单调递增，过期事件/操作凭它丢弃。 */
+  getGeneration() {
+    return this.#generation;
+  }
+
+  /** 独立状态轴（Channel.state / reachability / interfacePresence），不合成 connected 布尔。 */
+  getChannelAxes() {
+    const axes = channelAxesOf('ssh', this.#state);
+    return { ...axes, generation: this.#generation };
+  }
+
+  getIdentity() {
+    return {
+      id: this.id,
+      generation: this.#generation,
+      state: this.#state,
+    };
   }
 
   /**
@@ -496,11 +521,18 @@ export class SshTerminalSession {
 
   /** Start the SSH connection and remote shell. */
   async open() {
+    if (this.#closed) {
+      throw new SshTerminalError('session/closed', `SSH terminal session ${this.id} is closed and cannot be reopened`);
+    }
     if (this.#state === 'connecting' || this.#state === 'connected') {
       throw new SshTerminalError('session/already-open', `SSH terminal session ${this.id} is already open`);
     }
+    if (this.#closing) {
+      throw new SshTerminalError('session/already-closing', `SSH terminal session ${this.id} is closing`);
+    }
     if (this.#openPromise !== null) return this.#openPromise;
 
+    const generation = ++this.#generation;
     this.#manualClose = false;
     this.#closing = false;
     this.#lastError = null;
@@ -530,7 +562,7 @@ export class SshTerminalSession {
           typeof error?.code === 'string' ? error.code : 'ssh/terminal-open-failed',
           `Cannot create SSH terminal transport: ${errorMessage(error)}`,
         );
-        this.#failOpen(wrapped);
+        this.#failOpen(wrapped, generation);
         throw wrapped;
       }
 
@@ -542,13 +574,21 @@ export class SshTerminalSession {
           'ssh/terminal-open-failed',
           'SSH terminal transport does not implement the PTY contract',
         );
-        this.#failOpen(wrapped);
+        this.#failOpen(wrapped, generation);
         throw wrapped;
       }
 
+      if (generation !== this.#generation || this.#closing) {
+        try { transport.close?.(); } catch { /* stale transport cleanup is best effort */ }
+        throw new SshTerminalError('session/stale', 'SSH open was superseded by a newer generation');
+      }
       this.#transport = transport;
-      transport.onData((chunk) => this.#handleOutput(chunk));
-      transport.onExit((event) => this.#handleExit(event));
+      transport.onData((chunk) => {
+        if (this.#transport === transport && generation === this.#generation) this.#handleOutput(chunk, generation);
+      });
+      transport.onExit((event) => {
+        if (this.#transport === transport && generation === this.#generation) this.#handleExit(event, generation);
+      });
       try {
         await transport.open();
       } catch (error) {
@@ -556,8 +596,12 @@ export class SshTerminalSession {
           ? error.code
           : 'ssh/terminal-open-failed';
         const wrapped = new SshTerminalError(code, errorMessage(error), { cause: error?.name });
-        this.#failOpen(wrapped);
+        this.#failOpen(wrapped, generation);
         throw wrapped;
+      }
+      if (generation !== this.#generation || this.#transport !== transport || this.#closing) {
+        this.#disposeTransport();
+        throw new SshTerminalError('session/stale', 'SSH open was superseded by a newer generation');
       }
       this.#setState('connected');
       return this;
@@ -571,9 +615,10 @@ export class SshTerminalSession {
     }
   }
 
-  #failOpen(error) {
+  #failOpen(error, generation = this.#generation) {
+    if (generation !== this.#generation) return;
     this.#lastError = { code: error.code, message: error.message };
-    this.#setState('error', error.message, error.code);
+    this.#setState('error', error.message, error.code, generation);
     this.#disposeTransport();
     this.#rawBuffer.reset();
     this.#transcriptBuffer.clear();
@@ -685,6 +730,7 @@ export class SshTerminalSession {
       altScreen: info.altScreen === true,
       title: typeof info.title === 'string' ? info.title : '',
       state: this.#state,
+      generation: this.#generation,
     };
   }
 
@@ -1113,7 +1159,10 @@ export class SshTerminalSession {
   async close() {
     if (this.#closing) return;
     this.#manualClose = true;
+    this.#closed = true;
     this.#closing = true;
+    // 关闭使旧代次的所有令牌/租约/回调立即失效；迟到字节不得写入关闭后的会话。
+    const closingGeneration = ++this.#generation;
     this.#flushTranscript();
     this.#password = null;
     this.#privateKey?.fill(0);
@@ -1140,7 +1189,7 @@ export class SshTerminalSession {
     }
 
     this.#closing = false;
-    this.#setState('disconnected');
+    if (closingGeneration === this.#generation) this.#setState('disconnected');
     this.#inputArbiter.cancelAll?.('closed');
     if (!this.#exitEmitted) {
       this.#exitEmitted = true;
@@ -1196,7 +1245,8 @@ export class SshTerminalSession {
     }
   }
 
-  #handleOutput(chunk) {
+  #handleOutput(chunk, generation = this.#generation) {
+    if (generation !== this.#generation) return;
     if (this.#state === 'disconnected' || this.#state === 'error') return;
     let buffer;
     try {
@@ -1231,7 +1281,8 @@ export class SshTerminalSession {
     }
   }
 
-  #handleExit(event) {
+  #handleExit(event, generation = this.#generation) {
+    if (generation !== this.#generation) return;
     if (this.#exitEmitted) return;
     this.#exitEmitted = true;
     this.#flushTranscript();
@@ -1252,9 +1303,9 @@ export class SshTerminalSession {
         ? `SSH terminal failed: ${errorMessage(error)}`
         : `SSH terminal exited with code ${String(code)}${signal ? ` (${signal})` : ''}`;
       this.#lastError = { code: 'ssh/terminal-exit', message };
-      this.#setState('error', message, 'ssh/terminal-exit');
+      this.#setState('error', message, 'ssh/terminal-exit', generation);
     } else if (!this.#manualClose) {
-      this.#setState('disconnected');
+      this.#setState('disconnected', undefined, undefined, generation);
     }
     this.#inputArbiter.cancelAll?.(failed ? 'error' : 'closed');
 
@@ -1477,7 +1528,8 @@ export class SshTerminalSession {
     };
   }
 
-  #setState(state, message, code) {
+  #setState(state, message, code, generation = this.#generation) {
+    if (generation !== this.#generation) return;
     if (this.#state === state && message === undefined) return;
     this.#state = state;
     if (state === 'error') {
@@ -1490,7 +1542,7 @@ export class SshTerminalSession {
     } else {
       this.#lastError = null;
     }
-    const frame = { type: 'state', state };
+    const frame = { type: 'state', state, generation: this.#generation };
     if (message !== undefined) frame.message = message;
     if (code !== undefined) frame.code = code;
     this.#emitTranscript(frame);

@@ -35,12 +35,20 @@
  */
 
 import { resolveProjectKey } from './project-scope.js';
+import {
+  CHANNEL_REACHABILITY,
+  ENDPOINT_BINDING,
+  ENDPOINT_KINDS as CONTRACT_ENDPOINT_KINDS,
+} from './devsession-contract.js';
 
-/** Endpoint 的两类接口。批次 2 才会增加 debug 等种类，这里不预留空枚举。 */
-export const ENDPOINT_KINDS = Object.freeze(['serial', 'probe']);
+/** Endpoint 种类与冻结契约共用同一份（serial/ssh/probe/flash），不再维护第二张枚举。 */
+export const ENDPOINT_KINDS = CONTRACT_ENDPOINT_KINDS;
 
-/** 上位 §3 的四种绑定状态。 */
-export const BINDING_STATES = Object.freeze(['confirmed', 'candidate', 'ambiguous', 'offline']);
+/** 上位 §3 的四种绑定状态（与冻结契约 ENDPOINT_BINDING 同一份）。 */
+export const BINDING_STATES = ENDPOINT_BINDING;
+
+/** Endpoint/Channel 可达性词汇（与 Channel.reachability 同一份；独立于 binding/interface presence）。 */
+export const ENDPOINT_REACHABILITY = CHANNEL_REACHABILITY;
 
 /**
  * 独立状态轴的轴名（上位 §3）。
@@ -271,6 +279,7 @@ export function createEndpoint({
   deviceId = null,
   bindingEvidence = [],
   present = true,
+  reachability = undefined,
   observedAt = null,
   source = null,
 } = {}) {
@@ -285,8 +294,13 @@ export function createEndpoint({
   if (binding === 'confirmed' && (deviceId === null || deviceId === undefined)) {
     throw new DeviceModelError('device/invalid', 'confirmed 绑定必须给出 deviceId');
   }
-  if (binding === 'offline' && present === true) {
-    throw new DeviceModelError('device/invalid', 'binding 为 offline 的端点不能同时是 present');
+  // Endpoint.binding、Channel.reachability 与接口 presence(present) 三轴分离：
+  // offline 绑定不再隐含 present=false；调用方显式给三轴，缺省 reachability 才由 present 派生。
+  const resolvedReachability = reachability === undefined
+    ? (present === true ? 'online' : 'offline')
+    : reachability;
+  if (!ENDPOINT_REACHABILITY.includes(resolvedReachability)) {
+    throw new DeviceModelError('device/invalid', `endpoint.reachability 必须是 ${ENDPOINT_REACHABILITY.join(' / ')} 之一`);
   }
   if (!Array.isArray(bindingEvidence)) {
     throw new DeviceModelError('device/invalid', 'bindingEvidence 必须是数组');
@@ -301,6 +315,7 @@ export function createEndpoint({
     deviceId: deviceId === null || deviceId === undefined ? null : cleanText(deviceId, 'deviceId'),
     bindingEvidence: freezeList(bindingEvidence.map((item) => createBindingClue(item))),
     present: present === true,
+    reachability: resolvedReachability,
     observedAt: observedAt === null ? null : assertNonNegativeInteger(observedAt, 'observedAt'),
     source: optionalText(source, 'source'),
   });

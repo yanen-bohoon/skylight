@@ -272,6 +272,36 @@ export class SessionRegistry {
     return `${endpointBase} #${n}`;
   }
 
+  /**
+   * 同步某个 Channel 的 generation（RFC §2.3.1）：只有会话对象自己知道真实代次，
+   * 注册表/DevSessionIndex 在状态迁移点调用这里推进；回退拒绝，不静默接受旧代次。
+   *
+   * @returns {{ ok: boolean, changed?: boolean, generation?: number, code?: string, problem?: string }}
+   */
+  advanceChannelGeneration(devSessionId, generation, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const entry = this.get(devSessionId, { scope: resolved });
+    if (entry === null) return { ok: false, code: 'session/not-found', problem: `no session ${devSessionId}` };
+    if (!Number.isInteger(generation) || generation < 0) {
+      return { ok: false, code: 'session/validation-failed', problem: 'generation must be a non-negative integer' };
+    }
+    if (generation < entry.generation) {
+      return {
+        ok: false,
+        code: 'session/validation-failed',
+        problem: `generation ${generation} is older than ${entry.generation}`,
+        stale: true,
+      };
+    }
+    if (generation === entry.generation) {
+      return { ok: true, changed: false, generation: entry.generation };
+    }
+    const verdict = this.#index.advanceChannel(entry.channelId, generation);
+    if (!verdict.ok) return verdict;
+    this.#entries.set(devSessionId, Object.freeze({ ...entry, generation }));
+    return { ok: true, changed: true, generation };
+  }
+
   remove(devSessionId) {
     // 名字随会话消失；#endpointSeq 不动，序号不回收
     this.#names.delete(devSessionId);

@@ -21,7 +21,7 @@ import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js'
 import { Ssh2PtyTransport } from './ssh-pty.js';
 import { DATA_BITS_VALUES, SERIAL_KINDS, parseSerialConfigureOptions } from './serial-open-options.js';
 import { attachLogPersister } from './log-persister.js';
-import { INTERNAL_STATES, presenceOf, publicStateOf } from './session-state.js';
+import { channelAxesOf, interfacePresenceOf } from './session-state.js';
 import { DEVICE_WAIT_CODES } from './device-wait.js';
 
 /**
@@ -75,11 +75,19 @@ function openedByOf(origin) {
   return origin === 'ai' ? 'agent' : 'human';
 }
 
-/** §3.4：公开状态与 presence 都由同一张表派生，这里只补「还没连上」时的 online。 */
-function publicStateFields(sessionType, internal) {
-  // 内部状态是字符串（connected/waiting-device…），不是数字：先认表，认不出才是还在开。
-  if (!INTERNAL_STATES[sessionType]?.includes(internal)) return { state: 'opening', presence: 'online' };
-  return { state: publicStateOf(sessionType, internal), presence: presenceOf(sessionType, internal) };
+/**
+ * 公开投影仍保留 `state`/`presence` 字段给既有壳与 MCP，但值从角色的独立轴取得
+ * （Channel.state / interfacePresence），不再经过旧的 5 态+4 presence 合并映射表。
+ */
+function stateProjectionOf(sessionType, internal) {
+  let axes;
+  try {
+    axes = channelAxesOf(sessionType, internal);
+  } catch {
+    // 还没连上（内部状态尚未建立）时是 opening；这是投影边界，不是状态源兜底。
+    return { state: 'opening', presence: 'online' };
+  }
+  return { state: axes.state, presence: axes.interfacePresence };
 }
 
 function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt, agent } = {}, now = Date.now()) {
@@ -422,21 +430,21 @@ export class SerialLogService {
    */
   #stateFieldsOf(sessionId, sessionType, internal) {
     if (this.#closingFor.has(sessionId)) {
-      return { ...publicStateFields(sessionType, internal), state: 'closing' };
+      return { ...stateProjectionOf(sessionType, internal), state: 'closing' };
     }
     // §4.2 T11：关闭失败后回到关闭前那一个公开状态（会话对象自己已经成了 `error`，
     // 但契约要的是回滚，不是"顺带把设备状态也算进去"）。
     const rolledBack = this.#rollbackFor.get(sessionId);
     if (rolledBack !== undefined) {
-      return { ...publicStateFields(sessionType, internal), state: rolledBack };
+      return { ...stateProjectionOf(sessionType, internal), state: rolledBack };
     }
     // §4.2 T1：受理之后、`session.open()` 真的开始之前，会话的内部状态还是 `disconnected`，
     // 过 §3.4 表会得到 **`closed`（终态）**——读口就会说"这条已经关了"。所以打开在飞期间
     // 直接报 `opening`，不让"还没开始连"被读成"已经关掉"。
     if (this.#openingFor.has(sessionId)) {
-      return { ...publicStateFields(sessionType, internal), state: 'opening', presence: 'online' };
+      return { ...stateProjectionOf(sessionType, internal), state: 'opening', presence: 'online' };
     }
-    return publicStateFields(sessionType, internal);
+    return stateProjectionOf(sessionType, internal);
   }
 
   /** 一个会话的内部状态（`getState()`）；拿不到就是 `null`。 */
@@ -453,10 +461,17 @@ export class SerialLogService {
    */
   #onSessionState(sessionId, frame) {
     const published = this.#publishedStates.get(sessionId);
-    if (published === undefined || published.state !== 'open') return;
+    if (published === undefined || (published.state !== 'open' && published.state !== 'suspended')) return;
+    // 丢弃旧代次迟到帧：新 generation 已建立时，旧帧不得更新当前投影/presence 事件。
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    const currentGeneration = entry === null ? null : identityOf(entry.session).generation;
+    if (Number.isInteger(frame.generation) && Number.isInteger(currentGeneration)
+      && frame.generation < currentGeneration) return;
+    // Channel 独立 generation：状态迁移点把真实代次同步进注册表/DevSessionIndex。
+    if (Number.isInteger(frame.generation)) this.#registry.advanceChannelGeneration(sessionId, frame.generation, { scope: GLOBAL_SCOPE });
     // 公开投影走与读口同一张表：`openingFor/closingFor/rollbackFor` 的覆盖自然生效。
     const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[CHANNEL_ROLE.SERIAL], frame.state);
-    if (next.state === 'open') {
+    if (next.state === 'open' || next.state === 'suspended') {
       if (next.presence === published.presence) return;
       const data = { id: sessionId, presence: next.presence };
       if (frame.code !== undefined) data.reason = frame.code;
@@ -481,7 +496,7 @@ export class SerialLogService {
   }
 
   /** 一个会话当前对外的公开状态；不在注册表里就是 `null`（与"没有这条"同义）。 */
-  #publicStateOf(sessionId) {
+  #projectedStateOf(sessionId) {
     return this.#projectionOf(sessionId)?.state ?? null;
   }
 
@@ -540,6 +555,14 @@ export class SerialLogService {
   #announceOpened(sessionId) {
     // T2 落地：打开不再在飞，读口回到会话自己的内部状态（此时是 `connected` → `open`）。
     this.#openingFor.delete(sessionId);
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    const observedGeneration = entry === null ? null
+      : (typeof entry.session?.getGeneration === 'function'
+        ? entry.session.getGeneration()
+        : (Number.isInteger(entry.session?.getInfo?.()?.generation) ? entry.session.getInfo().generation : null));
+    if (Number.isInteger(observedGeneration) && observedGeneration > 0) {
+      this.#registry.advanceChannelGeneration(sessionId, observedGeneration, { scope: GLOBAL_SCOPE });
+    }
     const projection = this.#projectionOf(sessionId);
     if (projection === null || projection.state !== 'open') return;
     this.#publish('session.opened', { session: projection });
@@ -1151,7 +1174,7 @@ export class SerialLogService {
       for (const { id: existingId, session: existing } of candidateEntries) {
         const info = identityOf(existing);
         if (info.path === null || info.path !== requestedPath) continue;
-        if (this.#publicStateOf(existingId) === 'closed') {
+        if (this.#projectedStateOf(existingId) === 'closed') {
           stale.push(existingId);
           continue;
         }
@@ -1403,7 +1426,7 @@ export class SerialLogService {
    */
   #findReusableSession({ entries, stableId, path, catalogIdentity, scope, projectKey }) {
     const candidates = entries.filter(({ id, session, meta }) =>
-      this.#publicStateOf(id) !== 'closed'
+      this.#projectedStateOf(id) !== 'closed'
       && this.#closingFor.has(id) === false
       && resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY) === projectKey
       && session !== null && session !== undefined);
@@ -2488,7 +2511,7 @@ export class SerialLogService {
     const internalState = typeof info?.state === 'string' ? info.state : null;
     let presence = null;
     try {
-      presence = internalState === null ? null : presenceOf('serial', internalState);
+      presence = internalState === null ? null : interfacePresenceOf('serial', internalState);
     } catch {
       presence = null;
     }

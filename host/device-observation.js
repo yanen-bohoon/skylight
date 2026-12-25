@@ -29,6 +29,7 @@ import {
   DeviceModelError,
   OBSERVATION_AXES,
 } from './device-model.js';
+import { generationVerdict } from './session-state.js';
 
 const DEFAULT_SOURCE = 'host:unknown';
 
@@ -107,10 +108,56 @@ function lastObservationOf(entry) {
 export class StateProjection {
   #entries = new Map();
   #now;
+  #generation = null;
 
   constructor({ now = Date.now } = {}) {
     if (typeof now !== 'function') throw new TypeError('StateProjection now 必须是函数');
     this.#now = now;
+  }
+
+  /** 当前投影代次（未观测前为 null）。 */
+  currentGeneration() {
+    return this.#generation;
+  }
+
+  /**
+   * 显式推进投影代次（重连/重枚举/新 bootEpoch 后由调用方先推进，再把新代次观测写入）。
+   * 回退返回 stale，不改变当前代次；相等是幂等。
+   */
+  advanceGeneration(generation) {
+    if (!Number.isInteger(generation) || generation < 0) {
+      throw new DeviceModelError('device/invalid', 'generation 必须是非负整数');
+    }
+    if (this.#generation !== null && generation < this.#generation) {
+      return { ok: false, stale: true, reason: 'stale-generation', generation: this.#generation };
+    }
+    this.#generation = generation;
+    return { ok: true, stale: false, reason: null, generation };
+  }
+
+  /**
+   * generation 门（RFC §2.3.2）：旧代次观测/失效/断连一律丢弃，不得更新当前六轴；
+   * 新代次推进当前值；未来代次是协议错误。
+   */
+  #gate(generation) {
+    if (generation === undefined || generation === null) return { ok: true };
+    if (!Number.isInteger(generation) || generation < 0) {
+      throw new DeviceModelError('device/invalid', 'generation 必须是非负整数');
+    }
+    if (this.#generation === null) {
+      this.#generation = generation;
+      return { ok: true };
+    }
+    const verdict = generationVerdict(this.#generation, generation);
+    if (verdict.ok) {
+      this.#generation = generation;
+      return { ok: true };
+    }
+    if (verdict.stale) return { ok: false, stale: true };
+    throw new DeviceModelError(
+      'device/invalid',
+      `future generation ${generation} cannot write current projection (current ${this.#generation})`,
+    );
   }
 
   /**
@@ -123,6 +170,7 @@ export class StateProjection {
    *   observedAt?: number,
    *   ttlMs?: number,
    *   unavailableReason?: string | null,
+   *   generation?: number,
    * }} observation
    * @returns {object} 这条轴的当前视图
    */
@@ -132,8 +180,11 @@ export class StateProjection {
     observedAt,
     ttlMs = AXIS_TTL_MS[axis],
     unavailableReason = null,
+    generation = undefined,
   } = {}) {
     assertAxis(axis);
+    const gate = this.#gate(generation);
+    if (!gate.ok) return this.axis(axis);
     const at = observedAt === undefined ? this.#now() : assertNow(observedAt, 'observedAt');
     const ttl = assertNow(ttlMs, 'ttlMs');
     const prior = this.#entries.get(axis);
@@ -216,8 +267,10 @@ export class StateProjection {
    * @param {string} axis
    * @param {{ at?: number, reason?: string }} [options]
    */
-  invalidate(axis, { at, reason = 'invalidated' } = {}) {
+  invalidate(axis, { at, reason = 'invalidated', generation = undefined } = {}) {
     assertAxis(axis);
+    const gate = this.#gate(generation);
+    if (!gate.ok) return this.axis(axis, at === undefined ? {} : { now: at });
     const moment = at === undefined ? this.#now() : assertNow(at, 'at');
     const prior = this.#entries.get(axis);
     const entry = Object.freeze({
@@ -240,8 +293,10 @@ export class StateProjection {
    * @param {{ at?: number, reason?: string }} [options]
    * @returns {{ axes: object, capturedAt: number }}
    */
-  disconnect({ at, reason = 'disconnected' } = {}) {
+  disconnect({ at, reason = 'disconnected', generation = undefined } = {}) {
+    const gate = this.#gate(generation);
     const moment = at === undefined ? this.#now() : assertNow(at, 'at');
+    if (!gate.ok) return this.snapshot({ now: moment });
     for (const axis of OBSERVATION_AXES) {
       const prior = this.#entries.get(axis);
       this.#entries.set(axis, Object.freeze({

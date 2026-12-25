@@ -755,6 +755,7 @@ export class DeviceEvidenceService {
         path: path ?? null,
         presence: null,
         sessionId: null,
+        generation: null,
         bootEpoch: 0,
         bootRecordedForEpoch: null,
         nonPhysicalOffline: false,
@@ -767,6 +768,44 @@ export class DeviceEvidenceService {
       state.path = path;
     }
     return state;
+  }
+
+  /**
+   * 入站事件的 generation 门（RFC §2.3.2）：
+   * - 同一 sessionId 下 generation < 当前：旧代次迟到事件，一律丢弃（不写投影/时间线）；
+   *   generation > 当前：新代次，允许推进（online/offline/end 由调用方处理，line 先入 preOnline）；
+   * - 换了 sessionId 的新会话由 `resetSession` 允许重置代次基线（新 DevSession 可从 0/1 开始）。
+   *
+   * 返回 `{ accept, stale, future, advance }`；缺 generation 的旧事件按当前代次放行。
+   */
+  #generationGate(detail, state, { resetSession = false } = {}) {
+    if (!Number.isInteger(detail?.generation)) {
+      return { accept: true, stale: false, future: false, advance: false };
+    }
+    const sessionChanged = state.sessionId !== null && detail.sessionId !== null
+      && detail.sessionId !== state.sessionId;
+    if (sessionChanged) {
+      if (resetSession) {
+        return { accept: true, stale: false, future: false, advance: true, resetSession: true };
+      }
+      return { accept: false, stale: false, future: false, advance: false, sessionMismatch: true };
+    }
+    if (state.generation === null) {
+      return { accept: true, stale: false, future: false, advance: true };
+    }
+    if (detail.generation < state.generation) {
+      return { accept: false, stale: true, future: false, advance: false };
+    }
+    if (detail.generation > state.generation) {
+      return { accept: true, stale: false, future: true, advance: true };
+    }
+    return { accept: true, stale: false, future: false, advance: false };
+  }
+
+  #applyGenerationGate(state, detail, gate) {
+    if (gate.advance && Number.isInteger(detail?.generation)) state.generation = detail.generation;
+    if (gate.resetSession) state.generation = Number.isInteger(detail?.generation) ? detail.generation : null;
+    if (gate.future) state.generation = detail.generation;
   }
 
   #append(projectKey, deviceId, event) {
@@ -802,13 +841,20 @@ export class DeviceEvidenceService {
 
   #handleOnline(detail, atIso) {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+    const gate = this.#generationGate(detail, state, { resetSession: true });
+    if (!gate.accept) return; // 旧代次迟到 online 不得改写当前投影
     const priorPath = normalizedPathOf(state.path);
     const nextPath = normalizedPathOf(detail.path);
     const priorPresence = state.presence;
-    // 新会话（sessionId 变化）是新的观测会话：旧会话的 boot 去重/复位窗口等运行时状态不得延续到新会话，
-    // 新会话 open() 窗口暂存的证据按新 bootEpoch 落盘（不写旧 epoch、不因旧 bootRecordedForEpoch 吞掉新 boot）。
-    const sessionChanged = state.sessionId !== null && detail.sessionId !== null
-      && detail.sessionId !== state.sessionId;
+    const generationAdvanced = gate.future === true;
+    // 烧录挂起后恢复会推进 generation，但仍是同一在线窗口（suspended → online），
+    // 不得当成新会话/新 bootEpoch/新 online。只有真实重连或换会话才是新观测窗口。
+    const generationIsReconnect = generationAdvanced && priorPresence !== 'suspended';
+    // 新会话（sessionId 变化）或真实重连的新 generation 都是新的观测窗口：
+    // 旧窗口的 boot 去重/复位状态不得延续。
+    const sessionChanged = (state.sessionId !== null && detail.sessionId !== null
+      && detail.sessionId !== state.sessionId) || generationIsReconnect;
+    this.#applyGenerationGate(state, detail, gate);
     if (sessionChanged) {
       state.pendingReset = null;
       state.bootRecordedForEpoch = null;
@@ -921,6 +967,9 @@ export class DeviceEvidenceService {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     // 新会话已上线后，旧会话迟到的 offline 不得把新会话的证据状态压回离线。
     if (state.sessionId !== null && detail.sessionId !== null && detail.sessionId !== state.sessionId) return;
+    const gate = this.#generationGate(detail, state);
+    if (!gate.accept) return; // 旧 generation 迟到的 offline 丢弃
+    this.#applyGenerationGate(state, detail, gate);
     // 离开 offline 前的暂存只属于当前这一段；失败 open 或切到别的会话残留不得带入后续段。
     if (state.preOnlineBoot !== null && state.preOnlineBoot !== undefined
       && state.preOnlineBoot.sessionId !== detail.sessionId) {
@@ -968,6 +1017,9 @@ export class DeviceEvidenceService {
     }
     if (detail.presence === 'ambiguous') {
       const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+      const gate = this.#generationGate(detail, state);
+      if (!gate.accept) return;
+      this.#applyGenerationGate(state, detail, gate);
       state.presence = 'ambiguous';
       state.sleepEnterInSegment = false;
       state.preOnlineBoot = null;
@@ -987,6 +1039,9 @@ export class DeviceEvidenceService {
     if (detail.presence === 'suspended') {
       // 烧录挂起只改变内部状态，不记 offline 事件、不闭合周期（同一次在线会话延续）。
       const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+      const gate = this.#generationGate(detail, state);
+      if (!gate.accept) return;
+      this.#applyGenerationGate(state, detail, gate);
       state.presence = 'suspended';
     }
   }
@@ -1015,6 +1070,11 @@ export class DeviceEvidenceService {
     if (!bootLine && !sleepEnter && !wakeBoot) return;
     const atIso = isoOf(this.#now());
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+    const gate = this.#generationGate(detail, state);
+    // 旧代次迟到日志行一律丢弃；不得进入当前 epoch 或暂存区。
+    if (gate.stale) return;
+    // 无 sessionId 或首次观测：建立代次基线，不当作新连接。
+    if (state.generation === null && Number.isInteger(detail.generation)) state.generation = detail.generation;
     const ref = this.#lineRef(detail, event, atIso);
     // 复位窗口（hardReset 开始至 bootLog 结论返回）内的启动行先缓存首条启动证据行，
     // 由 recordBootLogGap/recordBootCaptureResult 按 bootLog 完整性一次性落 boot（validity 准确），
@@ -1037,7 +1097,7 @@ export class DeviceEvidenceService {
     const sessionMismatch = state.sessionId !== null && detail.sessionId !== null
       && detail.sessionId !== state.sessionId;
     const preOnlineWindow = state.presence === null || state.presence === 'offline'
-      || state.presence === 'session-closed';
+      || state.presence === 'session-closed' || gate.future === true;
     if (preOnlineWindow || sessionMismatch) {
       // 已关闭旧会话自身的迟到行不得进入任何暂存/新会话证据。
       if (state.presence === 'session-closed' && state.sessionId !== null
@@ -1128,6 +1188,10 @@ export class DeviceEvidenceService {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     // 新会话已上线后，旧会话迟到的关闭不得把新会话标记为 session-closed。
     if (state.sessionId !== null && detail.sessionId !== null && detail.sessionId !== state.sessionId) return;
+    // 同一会话（尤其 retry/重连）旧 generation 迟到的 close 不得标新代次为 session-closed。
+    const gate = this.#generationGate(detail, state);
+    if (!gate.accept) return;
+    this.#applyGenerationGate(state, detail, gate);
     state.presence = 'session-closed';
     state.pendingReset = null;
     state.sleepEnterInSegment = false;
@@ -1139,6 +1203,7 @@ export class DeviceEvidenceService {
       sessionId: detail.sessionId,
       port: detail.path ?? state.path,
       bootEpoch: state.bootEpoch,
+      reason: 'session-closed',
       validity: 'observed',
       evidenceRefs: ref === null ? [] : [ref],
     });
@@ -1150,6 +1215,9 @@ export class DeviceEvidenceService {
     const kind = typeof event?.kind === 'string' ? event.kind : '';
     const atIso = isoOf(event?.at ?? this.#now());
     const key = deviceKeyOf(detail.projectKey, detail.stableId);
+    const state = this.#deviceStates.get(key);
+    if (state !== undefined && Number.isInteger(detail.generation) && Number.isInteger(state.generation)
+      && detail.generation < state.generation) return; // 旧代次 gap 不写当前历史
     if (kind === 'catalog-gap-start') {
       if (this.#openGaps.has(key)) return;
       const ref = evidenceRefOf(detail, { at: atIso, source: 'serial' });
