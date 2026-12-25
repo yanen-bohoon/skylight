@@ -771,41 +771,70 @@ export class DeviceEvidenceService {
   }
 
   /**
-   * 入站事件的 generation 门（RFC §2.3.2）：
-   * - 同一 sessionId 下 generation < 当前：旧代次迟到事件，一律丢弃（不写投影/时间线）；
-   *   generation > 当前：新代次，允许推进（online/offline/end 由调用方处理，line 先入 preOnline）；
-   * - 换了 sessionId 的新会话由 `resetSession` 允许重置代次基线（新 DevSession 可从 0/1 开始）。
+   * 入站事件的 generation 门（RFC §2.3.2）：以 Channel/会话的权威代次为准（可由
+   * `sessions.channelGenerationOf` 查询；关闭事件在注册表移除后回退到已记录代次）。
+   * - incoming < 当前：旧代次迟到事件，一律丢弃（不写投影/时间线/状态）；
+   * - incoming > 当前：未来代次是协议错误，同样拒绝且不得推进当前代次；
+   * - incoming == 当前：接受；`advance` 表示相对上次已记录代次前进（新窗口）。
+   * - 新会话（sessionId 变化）只在 `resetSession` 允许重新建立代次基线。
    *
-   * 返回 `{ accept, stale, future, advance }`；缺 generation 的旧事件按当前代次放行。
+   * 返回 `{ accept, stale, future, protocolError, advance, resetSession? }`；
+   * 缺 generation 的旧事件按当前代次放行。
    */
   #generationGate(detail, state, { resetSession = false } = {}) {
     if (!Number.isInteger(detail?.generation)) {
-      return { accept: true, stale: false, future: false, advance: false };
+      return { accept: true, stale: false, future: false, protocolError: false, advance: false };
     }
+    const authority = this.#authorityGenerationOf(detail.sessionId);
     const sessionChanged = state.sessionId !== null && detail.sessionId !== null
       && detail.sessionId !== state.sessionId;
     if (sessionChanged) {
-      if (resetSession) {
-        return { accept: true, stale: false, future: false, advance: true, resetSession: true };
+      if (authority !== null && detail.generation !== authority) {
+        return detail.generation < authority
+          ? { accept: false, stale: true, future: false, protocolError: false, advance: false }
+          : { accept: false, stale: false, future: true, protocolError: true, advance: false };
       }
-      return { accept: false, stale: false, future: false, advance: false, sessionMismatch: true };
+      if (!resetSession) {
+        // 新会话事件先于 opened 到达（open 窗口日志行）：由其自身 Channel 权威代次判定是否
+        // 过期/未来；代次匹配时仅允许调用方按 preOnline 暂存，不得改写当前会话状态。
+        return {
+          accept: false, stale: false, future: false, protocolError: false, advance: false,
+          sessionMismatch: true, authorityMatched: authority !== null,
+        };
+      }
+      return { accept: true, stale: false, future: false, protocolError: false, advance: true, resetSession: true };
     }
-    if (state.generation === null) {
-      return { accept: true, stale: false, future: false, advance: true };
+    const current = authority !== null ? authority : state.generation;
+    if (current === null) {
+      return { accept: true, stale: false, future: false, protocolError: false, advance: true };
     }
-    if (detail.generation < state.generation) {
-      return { accept: false, stale: true, future: false, advance: false };
+    if (detail.generation < current) {
+      return { accept: false, stale: true, future: false, protocolError: false, advance: false };
     }
-    if (detail.generation > state.generation) {
-      return { accept: true, stale: false, future: true, advance: true };
+    if (detail.generation > current) {
+      return { accept: false, stale: false, future: true, protocolError: true, advance: false };
     }
-    return { accept: true, stale: false, future: false, advance: false };
+    const advances = state.generation === null || detail.generation > state.generation;
+    return { accept: true, stale: false, future: false, protocolError: false, advance: advances };
+  }
+
+  #authorityGenerationOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    if (typeof this.#sessions?.channelGenerationOf !== 'function') return null;
+    try {
+      const generation = this.#sessions.channelGenerationOf(sessionId);
+      return Number.isInteger(generation) && generation >= 0 ? generation : null;
+    } catch {
+      return null;
+    }
   }
 
   #applyGenerationGate(state, detail, gate) {
     if (gate.advance && Number.isInteger(detail?.generation)) state.generation = detail.generation;
-    if (gate.resetSession) state.generation = Number.isInteger(detail?.generation) ? detail.generation : null;
-    if (gate.future) state.generation = detail.generation;
+    if (gate.resetSession) {
+      state.sessionId = detail.sessionId ?? state.sessionId;
+      state.generation = Number.isInteger(detail?.generation) ? detail.generation : null;
+    }
   }
 
   #append(projectKey, deviceId, event) {
@@ -846,7 +875,9 @@ export class DeviceEvidenceService {
     const priorPath = normalizedPathOf(state.path);
     const nextPath = normalizedPathOf(detail.path);
     const priorPresence = state.presence;
-    const generationAdvanced = gate.future === true;
+    const previousGeneration = Number.isInteger(state.generation) ? state.generation : null;
+    const generationAdvanced = Number.isInteger(previousGeneration)
+      && Number.isInteger(detail.generation) && detail.generation > previousGeneration;
     // 烧录挂起后恢复会推进 generation，但仍是同一在线窗口（suspended → online），
     // 不得当成新会话/新 bootEpoch/新 online。只有真实重连或换会话才是新观测窗口。
     const generationIsReconnect = generationAdvanced && priorPresence !== 'suspended';
@@ -1071,10 +1102,11 @@ export class DeviceEvidenceService {
     const atIso = isoOf(this.#now());
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     const gate = this.#generationGate(detail, state);
-    // 旧代次迟到日志行一律丢弃；不得进入当前 epoch 或暂存区。
-    if (gate.stale) return;
-    // 无 sessionId 或首次观测：建立代次基线，不当作新连接。
-    if (state.generation === null && Number.isInteger(detail.generation)) state.generation = detail.generation;
+    // 旧代次迟到日志行与未来代次协议错误都一律丢弃；不得进入当前 epoch 或暂存区。
+    // 新会话 opened 之前的 open 窗口行可由其权威代次匹配后进入 preOnline 暂存。
+    const stageNewSession = gate.sessionMismatch === true && gate.authorityMatched === true;
+    if (!gate.accept && !stageNewSession) return;
+    if (gate.accept) this.#applyGenerationGate(state, detail, gate);
     const ref = this.#lineRef(detail, event, atIso);
     // 复位窗口（hardReset 开始至 bootLog 结论返回）内的启动行先缓存首条启动证据行，
     // 由 recordBootLogGap/recordBootCaptureResult 按 bootLog 完整性一次性落 boot（validity 准确），
@@ -1097,7 +1129,7 @@ export class DeviceEvidenceService {
     const sessionMismatch = state.sessionId !== null && detail.sessionId !== null
       && detail.sessionId !== state.sessionId;
     const preOnlineWindow = state.presence === null || state.presence === 'offline'
-      || state.presence === 'session-closed' || gate.future === true;
+      || state.presence === 'session-closed';
     if (preOnlineWindow || sessionMismatch) {
       // 已关闭旧会话自身的迟到行不得进入任何暂存/新会话证据。
       if (state.presence === 'session-closed' && state.sessionId !== null
@@ -1216,8 +1248,11 @@ export class DeviceEvidenceService {
     const atIso = isoOf(event?.at ?? this.#now());
     const key = deviceKeyOf(detail.projectKey, detail.stableId);
     const state = this.#deviceStates.get(key);
-    if (state !== undefined && Number.isInteger(detail.generation) && Number.isInteger(state.generation)
-      && detail.generation < state.generation) return; // 旧代次 gap 不写当前历史
+    if (state !== undefined) {
+      const gate = this.#generationGate(detail, state);
+      if (!gate.accept) return; // 旧代次/未来代次 gap 不写当前历史
+      this.#applyGenerationGate(state, detail, gate);
+    }
     if (kind === 'catalog-gap-start') {
       if (this.#openGaps.has(key)) return;
       const ref = evidenceRefOf(detail, { at: atIso, source: 'serial' });

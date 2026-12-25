@@ -278,6 +278,10 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
       path: 'COM3',
       stableId: 'PNP-A',
       state: 'connected',
+      channelState: 'open',
+      reachability: 'online',
+      interfacePresence: 'online',
+      generation: 1,
     }, {
       // 同名端点线索的另一个项目会话：壳是 global 令牌看得到，但关联必须逐项目。
       id: 'serial-other',
@@ -286,6 +290,10 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
       path: 'COM3',
       stableId: 'PNP-A',
       state: 'connected',
+      channelState: 'open',
+      reachability: 'online',
+      interfacePresence: 'online',
+      generation: 1,
     }],
     getSession: (id, { scope } = {}) => {
       assert.equal(scope.level, 'global', '壳读用同一份令牌作用域');

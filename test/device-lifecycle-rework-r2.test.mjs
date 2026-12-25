@@ -310,7 +310,7 @@ test('R2 P0-2 探测中目录为空 / 会话被关闭：只探测不擦写，退
       action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
     }, { scope: SCOPE });
     assert.equal(result.ok, false, mode);
-    assert.equal(result.error.code, 'device/ambiguous', mode);
+    assert.equal(result.error.code, mode === 'close' ? 'stale_session' : 'device/ambiguous', mode);
     probeOnly(calls);
     assert.notEqual(session.getState(), 'flashing', mode);
     if (mode === 'missing') {

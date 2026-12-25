@@ -415,7 +415,7 @@ test('binding: 重新枚举 generation+1，旧确认失效，控制被拒', () =
   const service = serviceWithDevice();
   const first = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A' },
+    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 1 },
     at: T0,
   });
   assert.equal(first.endpointId, 'serial:PNP-A');
@@ -433,7 +433,7 @@ test('binding: 重新枚举 generation+1，旧确认失效，控制被拒', () =
 
   const moved = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-2', path: 'COM4', stableId: 'PNP-A' },
+    session: { id: 'serial-log-2', path: 'COM4', stableId: 'PNP-A', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 2 },
     at: T0 + 1000,
   });
   assert.equal(moved.generation, 2, '同一接口重新枚举必须递增 generation');
@@ -466,12 +466,12 @@ test('binding: 同一个 COM 号不代表同一块板（换 stableId 就是另�
 
   const endpointA = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A' },
+    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 1 },
     at: T0,
   });
   const endpointB = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-2', path: 'COM3', stableId: 'PNP-B' },
+    session: { id: 'serial-log-2', path: 'COM3', stableId: 'PNP-B', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 1 },
     at: T0,
   });
   assert.notEqual(endpointA.endpointId, endpointB.endpointId);

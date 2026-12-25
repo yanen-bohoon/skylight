@@ -120,35 +120,6 @@ export const channelStateOf = (role, internal) => roleTableOf(role, internal)[0]
 export const reachabilityOf = (role, internal) => roleTableOf(role, internal)[1];
 export const interfacePresenceOf = (role, internal) => roleTableOf(role, internal)[2];
 
-/**
- * 一条会话投影的独立轴。接受公开投影里的 `state`/`presence`（旧 UI 词汇）或显式
- * `reachability`/`interfacePresence`；只派生轴，不再合成旧 state+presence 对。
- *
- * 用途：device-service 把会话投影接入 Endpoint.binding / Channel.reachability /
- * interface presence 时，三轴各自独立。
- */
-export function projectionAxesOf(session = {}) {
-  const state = typeof session?.state === 'string' ? session.state : null;
-  const presence = typeof session?.presence === 'string' ? session.presence : null;
-  const reachability = typeof session?.reachability === 'string' && CHANNEL_REACHABILITY.includes(session.reachability)
-    ? session.reachability
-    : (presence === 'offline' ? 'offline'
-      : presence === 'ambiguous' ? 'ambiguous'
-        : presence === 'suspended' ? 'unknown'
-          : state === 'error' ? 'offline'
-            : state === 'closed' ? 'offline'
-              : presence === 'online' && (state === 'open' || state === 'opening' || state === undefined) ? 'online'
-                : 'unknown');
-  const interfacePresence = typeof session?.interfacePresence === 'string'
-    && INTERFACE_PRESENCES.includes(session.interfacePresence)
-    ? session.interfacePresence
-    : (presence !== null && INTERFACE_PRESENCES.includes(presence) ? presence : 'unknown');
-  const channelState = typeof session?.channelState === 'string' && CHANNEL_STATES.includes(session.channelState)
-    ? session.channelState
-    : (CHANNEL_STATES.includes(state) ? state : (state === 'closed' ? 'closed' : state === 'error' ? 'error' : 'opening'));
-  return Object.freeze({ state: channelState, reachability, interfacePresence });
-}
-
 /** Channel.state 的合法边表（含 suspended / isolated；closed 是终态）。 */
 const CHANNEL_LEGAL_EDGES = Object.freeze({
   null: Object.freeze(['opening']),
@@ -319,16 +290,22 @@ export function recheckOperationAtLock({ planned, current, phase = 'preflight' }
     return fail('stale_session', 'missing-binding');
   }
   if (typeof planned.targetDeviceId !== 'string' || planned.targetDeviceId === ''
+    || typeof current.targetDeviceId !== 'string' || current.targetDeviceId === ''
     || current.targetDeviceId !== planned.targetDeviceId) {
     return fail('device/stale', 'target-mismatch');
   }
   if (typeof planned.channelId !== 'string' || planned.channelId === ''
+    || typeof current.channelId !== 'string' || current.channelId === ''
     || current.channelId !== planned.channelId) {
     return fail('stale_session', 'channel-mismatch');
   }
   if (!Number.isInteger(planned.generation) || !Number.isInteger(current.generation)
     || planned.generation !== current.generation) {
     return fail('stale_session', 'generation-mismatch');
+  }
+  if (typeof planned.planDigest !== 'string' || planned.planDigest === ''
+    || typeof current.planDigest !== 'string' || current.planDigest === '') {
+    return fail('stale_session', 'missing-plan-digest');
   }
   if (planned.planDigest !== current.planDigest) {
     return fail('stale_session', 'plan-digest-mismatch');

@@ -26,7 +26,6 @@ import {
   isStaleGeneration,
   isTransitionAllowed,
   migrationVerdict,
-  projectionAxesOf,
   reachabilityOf,
   recheckOperationAtLock,
   transition,
@@ -175,23 +174,13 @@ test('G2 axes: flash result is an Operation/FlashRecord concern, not open/online
   assert.equal(ENDPOINT_KINDS.includes('probe'), true);
 });
 
-test('G2 axes: projectionAxesOf keeps reachability/interface presence separate from channel state', () => {
-  assert.deepEqual(projectionAxesOf({ state: 'open', presence: 'online' }), {
-    state: 'open', reachability: 'online', interfacePresence: 'online',
-  });
-  assert.deepEqual(projectionAxesOf({ state: 'open', presence: 'suspended' }), {
-    state: 'open', reachability: 'unknown', interfacePresence: 'suspended',
-  });
-  assert.deepEqual(projectionAxesOf({ state: 'open', presence: 'ambiguous' }), {
-    state: 'open', reachability: 'ambiguous', interfacePresence: 'ambiguous',
-  });
-  assert.deepEqual(projectionAxesOf({ state: 'closed', presence: 'offline' }), {
-    state: 'closed', reachability: 'offline', interfacePresence: 'offline',
-  });
-  // 显式轴优先；未给 reachability 时不从 connected 布尔推断。
-  assert.deepEqual(projectionAxesOf({
-    state: 'open', context: 'x', reachability: 'offline', interfacePresence: 'online',
-  }), { state: 'open', reachability: 'offline', interfacePresence: 'online' });
+test('G2 axes: reverse projection derivation is deleted (new axes come from channelAxesOf only)', () => {
+  const source = hostSource('session-state.js');
+  const deviceService = hostSource('device-service.js');
+  assert.equal(/export\s+function\s+projectionAxesOf\b/.test(source), false);
+  assert.equal(/projectionAxesOf/.test(deviceService), false, 'device-service must consume new axes directly');
+  assert.match(deviceService, /CHANNEL_REACHABILITY/);
+  assert.match(deviceService, /INTERFACE_PRESENCES/);
 });
 
 /* ─────────────────────────── 3. 生命周期与 Channel 终态 ─────────────────────────── */
@@ -368,6 +357,25 @@ test('G2 operation: lock-time recheck rejects target/channel/generation/plan mis
   });
   assert.equal(digest.code, 'stale_session');
   assert.equal(digest.reason, 'plan-digest-mismatch');
+
+  for (const missing of [
+    { ...planned, planDigest: undefined },
+    { ...planned, planDigest: '' },
+    { ...planned, planDigest: null },
+  ]) {
+    const missingPlanned = recheckOperationAtLock({
+      planned: missing, current: { ...missing }, phase: 'preflight',
+    });
+    assert.equal(missingPlanned.ok, false, 'missing planDigest cannot pass');
+    assert.equal(missingPlanned.code, 'stale_session');
+    assert.equal(missingPlanned.reason, 'missing-plan-digest');
+    assert.equal(missingPlanned.autoRetry, false);
+  }
+  const missingCurrent = recheckOperationAtLock({
+    planned, current: { ...planned, planDigest: '' }, phase: 'preflight',
+  });
+  assert.equal(missingCurrent.ok, false);
+  assert.equal(missingCurrent.code, 'stale_session');
 
   // 已开始/可能已有硬件副作用：失配只能落 outcome_unknown，不许改写成功或重放。
   for (const phase of ['executing', 'observing', 'releasing']) {

@@ -79,6 +79,7 @@ export class SessionRegistry {
    *   targetDeviceId?: string | null,
    *   executionHostId?: string | null,
    *   generation?: number,
+   *   state?: 'opening' | 'active' | 'closing' | 'closed',
    *   session: object,
    *   meta?: object,
    * }} entry
@@ -91,6 +92,7 @@ export class SessionRegistry {
     targetDeviceId = null,
     executionHostId = null,
     generation = DEFAULT_GENERATION,
+    state = 'opening',
     session,
     meta = {},
   } = {}) {
@@ -140,7 +142,7 @@ export class SessionRegistry {
       devSessionId,
       projectKey: resolvedProjectKey,
       targetDeviceId,
-      state: 'opening',
+      state,
       generation,
       executionHostIds: executionHostId === null ? [] : [executionHostId],
     });
@@ -171,6 +173,7 @@ export class SessionRegistry {
       targetDeviceId,
       executionHostId,
       generation,
+      devSessionState: state,
       session,
       meta,
     });
@@ -273,12 +276,13 @@ export class SessionRegistry {
   }
 
   /**
-   * 同步某个 Channel 的 generation（RFC §2.3.1）：只有会话对象自己知道真实代次，
-   * 注册表/DevSessionIndex 在状态迁移点调用这里推进；回退拒绝，不静默接受旧代次。
+   * 同步某个 Channel 的 generation 与 DevSession 生命周期（RFC §2.1/§2.3.1）：
+   * 只有会话对象自己知道真实代次，注册表/DevSessionIndex 在状态迁移点调用这里推进；
+   * 回退拒绝，不静默接受旧代次。传 `state` 时同步 DevSession.state（不写进 Channel/设备轴）。
    *
    * @returns {{ ok: boolean, changed?: boolean, generation?: number, code?: string, problem?: string }}
    */
-  advanceChannelGeneration(devSessionId, generation, { scope } = {}) {
+  advanceChannelGeneration(devSessionId, generation, { scope, state = undefined } = {}) {
     const resolved = requireScope(scope);
     const entry = this.get(devSessionId, { scope: resolved });
     if (entry === null) return { ok: false, code: 'session/not-found', problem: `no session ${devSessionId}` };
@@ -293,13 +297,32 @@ export class SessionRegistry {
         stale: true,
       };
     }
-    if (generation === entry.generation) {
-      return { ok: true, changed: false, generation: entry.generation };
+    let changed = false;
+    if (generation > entry.generation) {
+      const verdict = this.#index.advanceChannel(entry.channelId, generation);
+      if (!verdict.ok) return verdict;
+      changed = true;
     }
-    const verdict = this.#index.advanceChannel(entry.channelId, generation);
-    if (!verdict.ok) return verdict;
-    this.#entries.set(devSessionId, Object.freeze({ ...entry, generation }));
-    return { ok: true, changed: true, generation };
+    const nextState = state === undefined ? entry.devSessionState : state;
+    const indexed = this.#index.devSession(devSessionId);
+    const stateChanged = nextState !== entry.devSessionState;
+    const generationChanged = indexed === null || indexed.generation !== generation;
+    if (stateChanged || generationChanged) {
+      const transitioned = this.#index.transitionDevSession(devSessionId, {
+        ...(stateChanged ? { state: nextState } : {}),
+        generation,
+      });
+      if (!transitioned.ok) return transitioned;
+      changed = true;
+    }
+    if (changed) {
+      this.#entries.set(devSessionId, Object.freeze({
+        ...entry,
+        generation,
+        devSessionState: nextState,
+      }));
+    }
+    return { ok: true, changed, generation };
   }
 
   remove(devSessionId) {

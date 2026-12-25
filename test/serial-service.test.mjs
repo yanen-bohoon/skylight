@@ -23,6 +23,11 @@ class FakeSession {
     this.opened = false;
     this.listener = null;
     this.writes = [];
+    this.generation = 0;
+  }
+
+  getGeneration() {
+    return this.generation;
   }
 
   async open() {
@@ -193,6 +198,8 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
       active: false,
       unread: false,
       presence: 'online',
+      reachability: 'online',
+      interfacePresence: 'online',
       path: 'COM7',
       baudRate: 115200,
       kind: 'native',
@@ -215,6 +222,8 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
       active: false,
       unread: false,
       presence: 'online',
+      reachability: 'online',
+      interfacePresence: 'online',
       path: 'COM3',
       baudRate: 9600,
       kind: 'bridge',
@@ -303,6 +312,8 @@ test('SerialLogService: listSessions reports framing and signal values from the 
     active: false,
     unread: false,
     presence: 'online',
+    reachability: 'online',
+    interfacePresence: 'online',
     path: 'COM9',
     baudRate: 115200,
     kind: 'native',
@@ -595,11 +606,13 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
   await service.open({
     projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
 
+  const binding = service.operationBindingOf('serial-log-1', { scope: GLOBAL });
+  const planned = { ...binding, planDigest: 'plan-serial-1' };
   const result = await service.withFlashSuspended('flash', async (flash) => {
     flash.output('esptool output');
     flash.event('plan ready', 'plan');
     return { ok: true, action: 'flash' };
-  }, { scope: GLOBAL, sessionId: 'serial-log-1' });
+  }, { scope: GLOBAL, sessionId: 'serial-log-1', planned, currentPlanDigest: 'plan-serial-1' });
 
   assert.deepEqual(result, { ok: true, action: 'flash' });
   assert.deepEqual(events, [
@@ -625,7 +638,12 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
   await assert.rejects(
     service.withFlashSuspended('flash', async () => {
       throw new Error('esptool exploded');
-    }, { scope: GLOBAL, sessionId: 'serial-log-1' }),
+    }, {
+      scope: GLOBAL,
+      sessionId: 'serial-log-1',
+      planned: { ...service.operationBindingOf('serial-log-1', { scope: GLOBAL }), planDigest: 'plan-serial-2' },
+      currentPlanDigest: 'plan-serial-2',
+    }),
     /esptool exploded/,
   );
   assert.ok(events.includes('suspend:serial-log-1'));
@@ -644,7 +662,12 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
   await service.withFlashSuspended('flash', async (flash) => {
     flash.markDeviceLost('烧录期间设备离线');
     return { ok: false, error: { code: 'flash/device-lost', message: 'lost' } };
-  }, { scope: GLOBAL, sessionId: 'serial-log-1' });
+  }, {
+    scope: GLOBAL,
+    sessionId: 'serial-log-1',
+    planned: { ...service.operationBindingOf('serial-log-1', { scope: GLOBAL }), planDigest: 'plan-serial-3' },
+    currentPlanDigest: 'plan-serial-3',
+  });
 
   assert.equal(events.includes('resume:serial-log-1'), false, 'a lost device must not be resumed');
   assert.ok(events.includes('device-lost:烧录期间设备离线'));
@@ -663,7 +686,12 @@ test('SerialLogService: withFlashSuspended rewrites a successful result when res
     throw new Error('COM7 disappeared');
   };
 
-  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), { scope: GLOBAL, sessionId: 'serial-log-1' });
+  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), {
+    scope: GLOBAL,
+    sessionId: 'serial-log-1',
+    planned: { ...service.operationBindingOf('serial-log-1', { scope: GLOBAL }), planDigest: 'plan-serial-4' },
+    currentPlanDigest: 'plan-serial-4',
+  });
 
   assert.deepEqual(result, {
     ok: false,
@@ -820,6 +848,8 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     active: false,
     unread: false,
     presence: 'online',
+    reachability: 'online',
+    interfacePresence: 'online',
     transport: 'ssh',
     kind: 'unknown',
     terminal: true,
@@ -839,6 +869,8 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     active: false,
     unread: false,
     presence: 'online',
+    reachability: 'online',
+    interfacePresence: 'online',
     transport: 'ssh',
     kind: 'unknown',
     terminal: true,

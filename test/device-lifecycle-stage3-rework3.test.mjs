@@ -312,13 +312,23 @@ test('R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presenc
   };
   const makeService = () => {
     // 用内存 sessions stub 捕获注册的回调直接驱动 #onLine/#onPresence。
+    // 生产服务会先把已观测代次推进到 Channel 权威再发事件；stub 同样按事件代次维护权威表，
+    // 避免把合法的重连代次误判成未来代次。
     let handlers = {};
+    const authority = new Map();
+    const bind = (fn) => (event) => {
+      if (typeof event?.sessionId === 'string' && Number.isInteger(event?.generation)) {
+        authority.set(event.sessionId, event.generation);
+      }
+      return fn(event);
+    };
     const sessions = {
-      onSessionOpened: (fn) => { handlers.opened = fn; return () => {}; },
-      onSessionPresence: (fn) => { handlers.presence = fn; return () => {}; },
-      onSessionEnd: (fn) => { handlers.end = fn; return () => {}; },
-      onLine: (fn) => { handlers.line = fn; return () => {}; },
-      onSessionGap: (fn) => { handlers.gap = fn; return () => {}; },
+      onSessionOpened: (fn) => { handlers.opened = bind(fn); return () => {}; },
+      onSessionPresence: (fn) => { handlers.presence = bind(fn); return () => {}; },
+      onSessionEnd: (fn) => { handlers.end = bind(fn); return () => {}; },
+      onLine: (fn) => { handlers.line = bind(fn); return () => {}; },
+      onSessionGap: (fn) => { handlers.gap = bind(fn); return () => {}; },
+      channelGenerationOf: (sessionId) => (authority.has(sessionId) ? authority.get(sessionId) : null),
     };
     const svc = new DeviceEvidenceService({ timeline, sessions, now: () => fakeNow });
     return { svc, handlers: () => handlers };

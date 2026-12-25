@@ -368,7 +368,7 @@ class CollectingSession {
   }
 }
 
-test('N3: session close event implicitly disconnects endpoint, downgrades binding and invalidates axes', async () => {
+test('G2 N3: session close is only an observation boundary and does not fabricate physical offline', async () => {
   const serial = new SerialLogService({
     createSession: (options) => new CollectingSession(options),
     now: () => T0,
@@ -399,22 +399,21 @@ test('N3: session close event implicitly disconnects endpoint, downgrades bindin
   await serial.close(sessionId, { scope: GLOBAL_SCOPE });
 
   const state = devices.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 });
-  assert.equal(state.binding, 'offline', '会话关闭后绑定必须降级 offline');
-  assert.equal(state.control.allowed, false);
-  assert.ok(state.endpoints.every((item) => item.present === false && item.binding === 'offline'));
-  assert.equal(state.axes.target.value, 'unknown', '断连后六轴立即失效');
+  assert.equal(state.binding, 'confirmed', 'session-closed 不得伪造设备离线');
+  assert.equal(state.control.allowed, true);
+  assert.ok(state.endpoints.every((item) => item.present === true && item.binding === 'confirmed'));
+  assert.equal(state.axes.target.value, 'reachable', 'session-closed 不清六轴');
   assert.equal(state.axes.cpu.value, 'unknown');
-  assert.equal(state.axes.target.lastObservation.value, 'reachable', '保留最后观测');
-  assert.throws(
-    () => devices.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }),
-    (error) => error.code === 'device/target-absent',
-  );
   await serial.dispose();
 });
 
-test('N3: session disappearing from list or presence offline implicitly disconnects; reconnect increments generation', () => {
+test('G2 N3: list absence is observation boundary; presence offline disconnects; reconnect increments generation', () => {
   const devices = makeService();
-  const online = { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online' };
+  const online = {
+    id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A',
+    state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online',
+    generation: 1,
+  };
   devices.observeSession({ projectKey: PROJECT, session: online, at: T0 });
   devices.bindDevice({
     scope: SCOPE,
@@ -426,15 +425,14 @@ test('N3: session disappearing from list or presence offline implicitly disconne
   observeHealthyAxes(devices);
   assert.equal(devices.requireControl({ scope: SCOPE, deviceId: 'board-1', now: T0 }).binding, 'confirmed');
 
-  // 名单里不再有这条会话（没有事件接线时也生效）：隐式断连。
+  // 名单里不再有这条会话只是 session-closed 观测边界，不得伪造物理离线或清六轴。
   const absent = devices.deviceState({ scope: SCOPE, deviceId: 'board-1', sessions: [], now: T0 + 100 });
-  assert.equal(absent.binding, 'offline');
-  assert.equal(absent.control.allowed, false);
-  assert.equal(absent.axes.target.value, 'unknown');
-  assert.equal(absent.axes.target.unavailableReason, 'session-closed');
-  assert.ok(absent.endpoints.every((endpoint) => endpoint.present === false && endpoint.binding === 'offline'));
+  assert.equal(absent.binding, 'confirmed');
+  assert.equal(absent.control.allowed, true);
+  assert.equal(absent.axes.target.value, 'reachable');
+  assert.ok(absent.endpoints.every((endpoint) => endpoint.present === true && endpoint.binding === 'confirmed'));
 
-  // presence offline（会话还在表里但设备已断）：同样失效。
+  // presence offline（会话还在表里但设备已断）：明确物理离线才失效。
   const devices2 = makeService();
   devices2.observeSession({ projectKey: PROJECT, session: online, at: T0 });
   devices2.bindDevice({
@@ -448,7 +446,10 @@ test('N3: session disappearing from list or presence offline implicitly disconne
   const offline = devices2.deviceState({
     scope: SCOPE,
     deviceId: 'board-1',
-    sessions: [{ ...online, presence: 'offline' }],
+    sessions: [{
+      ...online,
+      presence: 'offline', interfacePresence: 'offline', reachability: 'offline', generation: 2,
+    }],
     now: T0 + 100,
   });
   assert.equal(offline.binding, 'offline');
@@ -459,7 +460,11 @@ test('N3: session disappearing from list or presence offline implicitly disconne
   const reconnected = devices2.deviceState({
     scope: SCOPE,
     deviceId: 'board-1',
-    sessions: [{ ...online, id: 'serial-log-2', path: 'COM4', presence: 'online' }],
+    sessions: [{
+      ...online,
+      id: 'serial-log-2', path: 'COM4', presence: 'online', interfacePresence: 'online',
+      reachability: 'online', generation: 3,
+    }],
     now: T0 + 200,
   });
   assert.equal(reconnected.endpoints[0].generation, 2);
@@ -471,7 +476,11 @@ test('N3: requireControl re-checks generation and target reachability before all
   const devices = makeService();
   devices.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A' },
+    session: {
+      id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A',
+      state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online',
+      generation: 1,
+    },
     at: T0,
   });
   devices.bindDevice({
@@ -494,7 +503,11 @@ test('N3: requireControl re-checks generation and target reachability before all
   // 重新枚举到 generation 2 并重新确认。
   devices.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-2', path: 'COM4', stableId: 'PNP-A' },
+    session: {
+      id: 'serial-log-2', path: 'COM4', stableId: 'PNP-A',
+      state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online',
+      generation: 2,
+    },
     at: T0 + 1000,
   });
   devices.bindDevice({
@@ -543,7 +556,11 @@ test('N3: requireControl re-checks generation and target reachability before all
   const fresh = makeService();
   fresh.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A' },
+    session: {
+      id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A',
+      state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online',
+      generation: 1,
+    },
     at: T0,
   });
   fresh.bindDevice({
@@ -616,7 +633,11 @@ test('N3: serial presence offline event (session still listed) implicitly discon
 /* ─────────── 返工非阻断：present 口径统一（ambiguous 断开、suspended 保持在线） ─────────── */
 
 test('N3: presence ambiguity disconnects the device, suspended is still present (list-sync口径)', () => {
-  const online = { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online' };
+  const online = {
+    id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A',
+    state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online',
+    generation: 1,
+  };
   const service = makeService();
   service.observeSession({ projectKey: PROJECT, session: online, at: T0 });
   service.bindDevice({
@@ -631,7 +652,7 @@ test('N3: presence ambiguity disconnects the device, suspended is still present 
   const ambiguous = service.deviceState({
     scope: SCOPE,
     deviceId: 'board-1',
-    sessions: [{ ...online, presence: 'ambiguous' }],
+    sessions: [{ ...online, presence: 'ambiguous', interfacePresence: 'ambiguous', reachability: 'ambiguous' }],
     now: T0 + 100,
   });
   assert.equal(ambiguous.binding, 'offline');
@@ -653,7 +674,7 @@ test('N3: presence ambiguity disconnects the device, suspended is still present 
   const suspended = suspendedService.deviceState({
     scope: SCOPE,
     deviceId: 'board-1',
-    sessions: [{ ...online, presence: 'suspended' }],
+    sessions: [{ ...online, presence: 'suspended', interfacePresence: 'suspended', reachability: 'unknown' }],
     now: T0 + 100,
   });
   assert.equal(suspended.binding, 'confirmed', 'flashing/resuming 的 suspended 不是断连');
@@ -664,7 +685,7 @@ test('N3: presence ambiguity disconnects the device, suspended is still present 
 
 /* ─────────── 返工 M7：生产组合根真的把会话关闭事件接到设备模型 ─────────── */
 
-test('M7: createHostServices wires session close into devices (composition root attach)', async () => {
+test('M7: createHostServices keeps session close as observation boundary, not device offline', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'device-composition-'));
   let services = null;
   try {
@@ -704,10 +725,10 @@ test('M7: createHostServices wires session close into devices (composition root 
     await services.sessions.close(opened.getInfo().id, { scope: GLOBAL_SCOPE });
 
     const state = services.devices.deviceState({ scope: SCOPE, deviceId: 'board-1', now: T0 });
-    assert.equal(state.binding, 'offline', '组合根未接 attachSessionService 时这里仍是 confirmed');
-    assert.equal(state.control.allowed, false);
-    assert.ok(state.endpoints.every((endpoint) => endpoint.present === false && endpoint.binding === 'offline'));
-    assert.equal(state.axes.target.value, 'unknown');
+    assert.equal(state.binding, 'confirmed', 'session-closed 是观测边界，不置 offline/不清六轴');
+    assert.equal(state.control.allowed, true);
+    assert.ok(state.endpoints.every((endpoint) => endpoint.present === true && endpoint.binding === 'confirmed'));
+    assert.equal(state.axes.target.value, 'reachable');
   } finally {
     await services?.dispose?.();
     await rm(root, { recursive: true, force: true });

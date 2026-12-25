@@ -21,7 +21,12 @@ import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js'
 import { Ssh2PtyTransport } from './ssh-pty.js';
 import { DATA_BITS_VALUES, SERIAL_KINDS, parseSerialConfigureOptions } from './serial-open-options.js';
 import { attachLogPersister } from './log-persister.js';
-import { channelAxesOf, interfacePresenceOf } from './session-state.js';
+import {
+  boundCredentialVerdict,
+  channelAxesOf,
+  interfacePresenceOf,
+  recheckOperationAtLock,
+} from './session-state.js';
 import { DEVICE_WAIT_CODES } from './device-wait.js';
 
 /**
@@ -49,6 +54,22 @@ const MAX_DISCOVERY_TRANSITIONS = 64;
 const executionHostDigest = (prefix, projectKey, detail = '') => `${prefix}:${
   createHash('sha256').update(`${projectKey}\u0000${detail}`, 'utf8').digest('hex').slice(0, 16)
 }`;
+
+/**
+ * 串口的逻辑 targetDeviceId：优先采用调用方已确认的 MCU/板卡身份；未显式给出时，
+ * 只有强稳定身份可收敛成本项目内不透明 id；纯 COM 路径会话仍未确认（null），
+ * 绝不把 COM 号当设备身份。
+ */
+const serialTargetDeviceIdOf = ({ explicit = undefined, projectKey, stableId = null } = {}) => {
+  if (explicit !== undefined) {
+    const problem = targetDeviceIdProblem(explicit);
+    if (problem !== null) throw new SerialSessionError('session/validation-failed', problem);
+    return explicit;
+  }
+  if (typeof stableId !== 'string' || !isStrongIdentity(stableId)) return null;
+  if (targetDeviceIdProblem(stableId) === null) return stableId;
+  return `serial-device:${createHash('sha256').update(`${projectKey}\u0000${normalizeRequestedIdentity(stableId)}`, 'utf8').digest('hex').slice(0, 24)}`;
+};
 /** 暂时性目录枚举失败：与真实身份歧义（device/ambiguous）分开，不自动接管也不误判为多设备。 */
 const CATALOG_UNVERIFIED_CODE = 'device/unverified';
 // 名字来自调用方与兜底名，进投影前统一去掉 C0/C1 控制字符与 U+007F（§3.1）。
@@ -85,9 +106,19 @@ function stateProjectionOf(sessionType, internal) {
     axes = channelAxesOf(sessionType, internal);
   } catch {
     // 还没连上（内部状态尚未建立）时是 opening；这是投影边界，不是状态源兜底。
-    return { state: 'opening', presence: 'online' };
+    return {
+      state: 'opening',
+      presence: 'online',
+      reachability: 'unknown',
+      interfacePresence: 'online',
+    };
   }
-  return { state: axes.state, presence: axes.interfacePresence };
+  return {
+    state: axes.state,
+    presence: axes.interfacePresence,
+    reachability: axes.reachability,
+    interfacePresence: axes.interfacePresence,
+  };
 }
 
 function normalizeSessionMeta({ channel, origin, dshSessionId, projectKey, createdAt, agent } = {}, now = Date.now()) {
@@ -442,7 +473,13 @@ export class SerialLogService {
     // 过 §3.4 表会得到 **`closed`（终态）**——读口就会说"这条已经关了"。所以打开在飞期间
     // 直接报 `opening`，不让"还没开始连"被读成"已经关掉"。
     if (this.#openingFor.has(sessionId)) {
-      return { ...stateProjectionOf(sessionType, internal), state: 'opening', presence: 'online' };
+      return {
+        ...stateProjectionOf(sessionType, internal),
+        state: 'opening',
+        presence: 'online',
+        reachability: 'unknown',
+        interfacePresence: 'online',
+      };
     }
     return stateProjectionOf(sessionType, internal);
   }
@@ -460,15 +497,20 @@ export class SerialLogService {
    * 重连循环会重复报同一个 presence，壳只该收到一次变化。
    */
   #onSessionState(sessionId, frame) {
-    const published = this.#publishedStates.get(sessionId);
-    if (published === undefined || (published.state !== 'open' && published.state !== 'suspended')) return;
-    // 丢弃旧代次迟到帧：新 generation 已建立时，旧帧不得更新当前投影/presence 事件。
+    // 丢弃旧代次迟到帧：以注册表/Channel 已建立的代次为准，绝不拿会话对象的 live 代次
+    // 自比（同步帧里两者恒等等于没有守卫）。
     const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
-    const currentGeneration = entry === null ? null : identityOf(entry.session).generation;
+    const currentGeneration = entry === null ? null : entry.generation;
     if (Number.isInteger(frame.generation) && Number.isInteger(currentGeneration)
       && frame.generation < currentGeneration) return;
     // Channel 独立 generation：状态迁移点把真实代次同步进注册表/DevSessionIndex。
-    if (Number.isInteger(frame.generation)) this.#registry.advanceChannelGeneration(sessionId, frame.generation, { scope: GLOBAL_SCOPE });
+    // 打开期间（connecting 帧先于 announceOpened）也要同步，否则 open 窗口内的日志行
+    // 会被误判为未来代次；事件发布仍只从已发布 open/suspended 出发。
+    if (Number.isInteger(frame.generation) && entry !== null && frame.generation >= entry.generation) {
+      this.#registry.advanceChannelGeneration(sessionId, frame.generation, { scope: GLOBAL_SCOPE });
+    }
+    const published = this.#publishedStates.get(sessionId);
+    if (published === undefined || (published.state !== 'open' && published.state !== 'suspended')) return;
     // 公开投影走与读口同一张表：`openingFor/closingFor/rollbackFor` 的覆盖自然生效。
     const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[CHANNEL_ROLE.SERIAL], frame.state);
     if (next.state === 'open' || next.state === 'suspended') {
@@ -560,8 +602,11 @@ export class SerialLogService {
       : (typeof entry.session?.getGeneration === 'function'
         ? entry.session.getGeneration()
         : (Number.isInteger(entry.session?.getInfo?.()?.generation) ? entry.session.getInfo().generation : null));
-    if (Number.isInteger(observedGeneration) && observedGeneration > 0) {
-      this.#registry.advanceChannelGeneration(sessionId, observedGeneration, { scope: GLOBAL_SCOPE });
+    if (entry !== null) {
+      const targetGeneration = Number.isInteger(observedGeneration) && observedGeneration >= entry.generation
+        ? observedGeneration
+        : entry.generation;
+      this.#registry.advanceChannelGeneration(sessionId, targetGeneration, { scope: GLOBAL_SCOPE, state: 'active' });
     }
     const projection = this.#projectionOf(sessionId);
     if (projection === null || projection.state !== 'open') return;
@@ -601,6 +646,13 @@ export class SerialLogService {
     // 已经在 `closing` 的再受理一次不是新迁移（自环），保持同一个"关闭前状态"。
     if (this.#closingFor.has(sessionId)) return from;
     this.#closingFor.set(sessionId, from);
+    const lifecycleEntry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    if (lifecycleEntry !== null) {
+      this.#registry.advanceChannelGeneration(sessionId, lifecycleEntry.generation, {
+        scope: GLOBAL_SCOPE,
+        state: 'closing',
+      });
+    }
     const closing = this.#projectionOf(sessionId);
     if (closing !== null) this.#publish('session.closing', { session: closing });
     return from;
@@ -702,6 +754,7 @@ export class SerialLogService {
       // §3.4 表尾：`closingFor` 置位期间状态就是 `closing`，presence 不变。
       // 这是投影的唯一位置——读口（sessions.get / list / rename 的拒因）全都看得到。
       ...this.#stateFieldsOf(info.id, sessionType, state ?? info.state),
+      ...Number.isInteger(info.generation) ? { generation: info.generation } : {},
       active: false,
       unread: false,
     };
@@ -953,6 +1006,7 @@ export class SerialLogService {
    *   flow?: 'none' | 'rtscts',
    *   rts?: boolean,
    *   dtr?: boolean,
+   *   targetDeviceId?: string | null,
    * }} options
    * @returns {Promise<SerialSession>}
    */
@@ -980,6 +1034,7 @@ export class SerialLogService {
     name,
     agent,
     scope,
+    targetDeviceId,
   } = {}) {
     const stableIdValue = typeof stableId === 'string' && stableId.trim().length > 0 ? stableId.trim() : null;
     const hasPath = typeof path === 'string' && path.length > 0;
@@ -1022,6 +1077,7 @@ export class SerialLogService {
       absenceTimeoutMs, reconnectDelaysMs, waitForDeviceMs,
       channel, origin, dshSessionId, projectKey, createdAt, name, agent,
       scope: guardScope, projectKeyResolved: requestedProjectKey, hasPath,
+      targetDeviceId,
     }))();
     this.#openReservations.set(reservationKey, reservation);
     try {
@@ -1038,7 +1094,7 @@ export class SerialLogService {
     dataBits, parity, stopBits, flow, rts, dtr,
     absenceTimeoutMs, reconnectDelaysMs, waitForDeviceMs,
     channel, origin, dshSessionId, projectKey, createdAt, name, agent,
-    scope: guardScope, projectKeyResolved, hasPath,
+    scope: guardScope, projectKeyResolved, hasPath, targetDeviceId,
   }) {
     // 没有目录时不制造异步边界：T1（session.opening）必须在受理时同步发出（§4.2）。
     let catalogPorts;
@@ -1120,6 +1176,7 @@ export class SerialLogService {
       channel, origin, dshSessionId, projectKey, createdAt, name, agent,
       guardScope, projectKeyResolved, hasPath, requestedPath,
       catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
+      targetDeviceId,
     });
     this.#openTargets.set(targetKey, targetPromise);
     try {
@@ -1136,6 +1193,7 @@ export class SerialLogService {
     channel, origin, dshSessionId, projectKey, createdAt, name, agent,
     guardScope, projectKeyResolved, hasPath, requestedPath,
     catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
+    targetDeviceId: requestedTargetDeviceId,
   }) {
     if (this.#disposed) {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
@@ -1257,14 +1315,31 @@ export class SerialLogService {
       createdAt,
       agent,
     }, this.#now);
+    const localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
+    const serialTargetDeviceId = serialTargetDeviceIdOf({
+      explicit: requestedTargetDeviceId,
+      projectKey: sessionMeta.projectKey,
+      stableId: effectiveStableId,
+    });
+    const separationProblem = identitySeparationProblem({
+      targetDeviceId: serialTargetDeviceId,
+      executionHostId: localHostId,
+    });
+    if (separationProblem !== null) {
+      throw new SerialSessionError('session/validation-failed', separationProblem);
+    }
+    const initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
+      ? session.getGeneration()
+      : 0;
     this.#registry.add({
       devSessionId: sessionId,
       channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
       role: CHANNEL_ROLE.SERIAL,
       projectKey: sessionMeta.projectKey,
-      targetDeviceId: null,
-      executionHostId: executionHostDigest('local-host', sessionMeta.projectKey),
-      generation: 0,
+      targetDeviceId: serialTargetDeviceId,
+      executionHostId: localHostId,
+      generation: initialGeneration,
+      state: 'opening',
       session,
       meta: sessionMeta,
     });
@@ -1397,6 +1472,28 @@ export class SerialLogService {
       record.transitions.push({ at: now, present: false, path: record.lastPath });
       if (record.transitions.length > MAX_DISCOVERY_TRANSITIONS) record.transitions.shift();
     }
+  }
+
+  /**
+   * 当前 Channel 的权威 generation（内部查询）：证据/设备层按此过滤迟到事件与未来事件。
+   * 会话关闭移除后返回 null，由调用方回退到其已记录代次。
+   */
+  channelGenerationOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    return entry === null ? null : entry.generation;
+  }
+
+  /** 操作计划/锁内重验用的绑定摘要（targetDeviceId/channelId/generation）。 */
+  operationBindingOf(sessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const entry = this.#registry.get(sessionId, { scope: resolved });
+    if (entry === null) return null;
+    return Object.freeze({
+      targetDeviceId: entry.targetDeviceId,
+      channelId: entry.channelId,
+      generation: entry.generation,
+    });
   }
 
   /** 按需读取某个稳定身份的上下线规律记录（有界），不触发端口扫描。 */
@@ -1678,6 +1775,9 @@ export class SerialLogService {
       createdAt: options.createdAt,
       agent: options.agent,
     }, this.#now);
+    const sshInitialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
+      ? session.getGeneration()
+      : 0;
     this.#registry.add({
       devSessionId: sessionId,
       channelId: `${sessionId}:${CHANNEL_ROLE.SSH}`,
@@ -1685,7 +1785,8 @@ export class SerialLogService {
       projectKey: sshMeta.projectKey,
       targetDeviceId: sshTargetDeviceId,
       executionHostId: sshExecutionHostId,
-      generation: 0,
+      generation: sshInitialGeneration,
+      state: 'opening',
       session,
       meta: sshMeta,
     });
@@ -1979,6 +2080,11 @@ export class SerialLogService {
         archive = null;
       }
     }
+    // 结束事件带关闭前那一刻的真实代次：session.close() 自身会递增 generation 取消在飞
+    // 重连任务，不能把那个 +1 当成观测事件的代次落盘。
+    const endDetail = role === CHANNEL_ROLE.SERIAL
+      ? this.#timelineDetailOf(sessionId, session, entry)
+      : null;
     try {
       await session.close();
       // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
@@ -2013,9 +2119,6 @@ export class SerialLogService {
     }
     // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
     const closedAt = this.#now();
-    const endDetail = role === CHANNEL_ROLE.SERIAL
-      ? this.#timelineDetailOf(sessionId, session, entry)
-      : null;
     this.#registry.remove(sessionId);
     for (const [key, activeId] of this.#activeSshByProject) {
       if (activeId === sessionId) this.#activeSshByProject.delete(key);
@@ -2209,7 +2312,14 @@ export class SerialLogService {
     return session;
   }
 
-  async withFlashSuspended(label, work, { scope, sessionId, identity: expectedIdentity, resumeTimeoutMs } = {}) {
+  async withFlashSuspended(label, work, {
+    scope,
+    sessionId,
+    identity: expectedIdentity,
+    resumeTimeoutMs,
+    planned = null,
+    currentPlanDigest = undefined,
+  } = {}) {
     const action = typeof label === 'string' && label.trim() !== '' ? label.trim() : 'flash';
     if (typeof work !== 'function') throw new TypeError('withFlashSuspended needs a function to run');
 
@@ -2224,9 +2334,13 @@ export class SerialLogService {
       throw new SerialSessionError('session/not-found', '请先在 Serial Log 面板连接设备');
     }
 
-    // 挂起前代次用于外部动作核对：同身份重连也会递增代次（物理连接已换），
-    // 异步准备期间只要代次变化就必须中止，不能在窗口里悄悄重设基准。
+    // 挂起前代次用于外部动作核对：以注册表/Channel 权威代次为准（没有时退回会话
+    // 观测值），避免拿会话 live generation 自比；同身份重连也会推进代次。
     const bound = identityOf(session);
+    const preSuspendEntry = this.#registry.get(sessionId, { scope: resolvedScope });
+    const boundGeneration = Number.isInteger(preSuspendEntry?.generation)
+      ? preSuspendEntry.generation
+      : (Number.isInteger(bound.generation) ? bound.generation : null);
     if (bound.stableId === null || this.catalog === null) {
       throw new SerialSessionError(
         DEVICE_WAIT_CODES.ambiguous,
@@ -2240,15 +2354,102 @@ export class SerialLogService {
         || (expectedIdentity.path !== null && expectedIdentity.path !== undefined
           && expectedIdentity.path.toUpperCase() !== bound.path)
         || (expectedIdentity.stableId !== null && expectedIdentity.stableId !== undefined
-          && expectedIdentity.stableId !== bound.stableId)
-        || (typeof expectedGeneration === 'number' && expectedGeneration !== bound.generation)) {
+          && expectedIdentity.stableId !== bound.stableId)) {
         throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, '烧录窗口目标身份或连接代次已变化，已中止');
       }
+      if (typeof expectedGeneration === 'number') {
+        const credential = boundCredentialVerdict({
+          boundGeneration: expectedGeneration,
+          currentGeneration: bound.generation,
+          kind: 'flash-window',
+        });
+        if (!credential.valid) {
+          throw new SerialSessionError('stale_session', '烧录窗口目标连接代次已变化，已中止', {
+            reason: credential.reason,
+            expectedGeneration,
+            currentGeneration: bound.generation,
+            retryable: false,
+            autoRetry: false,
+          });
+        }
+      }
+    }
+    const resolveCurrentDigest = async () => {
+      if (typeof currentPlanDigest === 'function') return await currentPlanDigest();
+      if (typeof currentPlanDigest === 'string' && currentPlanDigest !== '') return currentPlanDigest;
+      return planned?.planDigest;
+    };
+    const lockVerdict = async (phase, { currentGeneration, label: lockLabel }) => {
+      const entry = this.#registry.get(sessionId, { scope: resolvedScope });
+      if (entry === null) {
+        return {
+          ok: false,
+          code: 'stale_session',
+          reason: `${lockLabel}-missing-binding`,
+          retryable: false,
+          autoRetry: false,
+          next: 're-plan with the current targetDeviceId, channelId and generation',
+        };
+      }
+      const digest = await resolveCurrentDigest();
+      return recheckOperationAtLock({
+        planned,
+        current: {
+          targetDeviceId: entry.targetDeviceId,
+          channelId: entry.channelId,
+          generation: currentGeneration,
+          planDigest: digest,
+        },
+        phase,
+      });
+    };
+    const preLock = await lockVerdict('preflight', { currentGeneration: boundGeneration, label: 'pre-suspend' });
+    if (!preLock.ok) {
+      throw new SerialSessionError(preLock.code, '烧录窗口锁内重验失败，已中止且不自动重试', {
+        reason: preLock.reason,
+        retryable: false,
+        autoRetry: false,
+        next: preLock.next,
+      });
     }
     const suspended = await session.suspendForFlash();
     const afterSuspend = identityOf(suspended);
     if (afterSuspend.id !== bound.id || afterSuspend.path !== bound.path || afterSuspend.stableId !== bound.stableId) {
+      if (typeof suspended.abortFlashSuspension === 'function') {
+        try { await suspended.abortFlashSuspension({ ambiguous: true, message: '烧录窗口内设备身份或端口发生变化，已中止' }); } catch { /* best effort */ }
+      }
       throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止');
+    }
+    // 挂起使会话自身 generation +1 只用于取消在飞恢复任务；窗口操作仍绑定挂起前锁定的
+    // 代次。这里在真正取得窗口后再次按 targetDeviceId/channelId/generation/计划摘要重验，
+    // 防止挂起 await 期间目标、通道、代次或计划被替换：只豁免本次 suspend 自己带来的
+    // “挂起前代次 + 1”，注册表若被推进到别的代次一律按失配拒绝。
+    const postEntry = this.#registry.get(sessionId, { scope: resolvedScope });
+    const ownSuspendGeneration = Number.isInteger(afterSuspend.generation)
+      && Number.isInteger(boundGeneration) && afterSuspend.generation === boundGeneration + 1
+      ? afterSuspend.generation
+      : null;
+    const postCurrentGeneration = postEntry !== null && Number.isInteger(postEntry.generation)
+      ? (ownSuspendGeneration !== null && postEntry.generation === ownSuspendGeneration
+        ? boundGeneration
+        : postEntry.generation)
+      : boundGeneration;
+    const postLock = await lockVerdict('preflight', {
+      currentGeneration: postCurrentGeneration,
+      label: 'post-suspend',
+    });
+    if (!postLock.ok) {
+      if (typeof suspended.abortFlashSuspension === 'function') {
+        try {
+          await suspended.abortFlashSuspension({ ambiguous: postLock.code === 'device/stale', message: '烧录窗口锁内重验失败，已中止' });
+        } catch { /* best effort */ }
+      }
+      throw new SerialSessionError(postLock.code, '烧录窗口锁内重验失败，已中止且不自动重试', {
+        reason: postLock.reason,
+        retryable: false,
+        autoRetry: false,
+        next: postLock.next,
+      });
     }
     const window = { ...bound, generation: null, suspendedGeneration: afterSuspend.generation };
     this.#flashWindows.set(window.id, window);
@@ -2510,10 +2711,13 @@ export class SerialLogService {
     const stable = info?.stableId ?? session?.getIdentity?.()?.stableId ?? null;
     const internalState = typeof info?.state === 'string' ? info.state : null;
     let presence = null;
+    let axes = null;
     try {
-      presence = internalState === null ? null : interfacePresenceOf('serial', internalState);
+      axes = internalState === null ? null : channelAxesOf('serial', internalState);
+      presence = axes === null ? null : axes.interfacePresence;
     } catch {
       presence = null;
+      axes = null;
     }
     return {
       sessionId,
@@ -2522,6 +2726,9 @@ export class SerialLogService {
       path: typeof info?.path === 'string' ? info.path : (typeof session?.path === 'string' ? session.path : ''),
       state: internalState,
       presence,
+      reachability: axes?.reachability ?? null,
+      interfacePresence: presence,
+      channelState: axes?.state ?? null,
       generation: info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null),
       attempt: typeof session?.getAttempt === 'function' ? session.getAttempt() : null,
       lineCursor: Number.isInteger(stats?.totalLines) ? stats.totalLines : null,

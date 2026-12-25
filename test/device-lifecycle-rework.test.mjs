@@ -244,12 +244,13 @@ test('P0-2 烧录窗口内同一路径出现新身份：identity() 立刻作废�
   });
   const a = await service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A });
   const id = a.getInfo().id;
+  const planned = { ...service.operationBindingOf(id, { scope: scopeOf(PROJECT_A) }), planDigest: 'plan-p0-2-identity' };
   let observed = 'not-called';
   const result = await service.withFlashSuspended('erase', async (flash) => {
     state.ports = [{ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\NEW' }];
     observed = await flash.identity();
     return { ok: true };
-  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: a.getIdentity() });
+  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: a.getIdentity(), planned, currentPlanDigest: planned.planDigest });
   assert.equal(observed, null, '目录确认同路径换设备后窗口身份不再可信');
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -341,10 +342,11 @@ test('P1-2 烧录窗口内关闭会话：不 resume、不泄漏传输', async ()
   });
   const session = await service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A });
   const id = session.getInfo().id;
+  const planned = { ...service.operationBindingOf(id, { scope: scopeOf(PROJECT_A) }), planDigest: 'plan-p1-2-close' };
   const result = await service.withFlashSuspended('erase', async () => {
     await service.close(id, { scope: GLOBAL });
     return { ok: true };
-  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: session.getIdentity() });
+  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: session.getIdentity(), planned, currentPlanDigest: planned.planDigest });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
   assert.equal(session.getState(), 'disconnected');

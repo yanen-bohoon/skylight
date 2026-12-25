@@ -19,13 +19,14 @@ const SCOPE = { level: 'project', projectKey: 'test-project' };
 function harness(runner) {
   const output = [];
   const session = {
-    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, state: 'connected' }),
-    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' }),
+    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, stableId: 'PNP-F3', state: 'connected' }),
+    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: 'PNP-F3', generation: 1, state: 'connected' }),
     getGeneration: () => 1,
   };
   const service = {
     findSerialSession: ({ sessionId } = {}) => (sessionId === 'session-1' ? session : null),
     appendWorkflowEvent() {},
+    operationBindingOf: () => ({ targetDeviceId: 'board-f3', channelId: 'session-1:serial', generation: 1 }),
     async withFlashSuspended(_label, work, { sessionId } = {}) {
       if (sessionId !== 'session-1') throw Object.assign(new Error('session/not-found'), { code: 'session/not-found' });
       return work({

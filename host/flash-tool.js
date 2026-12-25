@@ -24,6 +24,7 @@ import {
   resolveElfTarget,
 } from './firmware-image.js';
 import { normalizeRequestedIdentity } from './port-catalog.js';
+import { cancelOperationVerdict, recheckOperationAtLock } from './session-state.js';
 import {
   FLASH_ACTION_VALUES,
   FLASH_FORMAT_VALUES,
@@ -376,6 +377,102 @@ function resolveTarget({ args = {}, service, scope }) {
   return { ok: true, session, identity, port };
 }
 
+/** 操作绑定：targetDeviceId/channelId/generation 必须来自真实注册表，拒绝缺省占位。 */
+function operationBindingOf(service, sessionId, scope) {
+  if (typeof service?.operationBindingOf !== 'function') return null;
+  try {
+    const binding = service.operationBindingOf(sessionId, { scope });
+    if (binding === null || typeof binding !== 'object') return null;
+    if (typeof binding.targetDeviceId !== 'string' || binding.targetDeviceId === '') return null;
+    if (typeof binding.channelId !== 'string' || binding.channelId === '') return null;
+    if (!Number.isInteger(binding.generation)) return null;
+    return {
+      targetDeviceId: binding.targetDeviceId,
+      channelId: binding.channelId,
+      generation: binding.generation,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 计划摘要：把动作、目标、固件与执行参数规范化后取 SHA-256；缺任一计划字段不可放行。 */
+function planDigestOf({ action, plan = null, execPlan = null, args = null, port = null } = {}) {
+  const source = plan !== null && typeof plan === 'object' ? plan : {};
+  const exec = execPlan !== null && typeof execPlan === 'object' ? execPlan : {};
+  const input = args !== null && typeof args === 'object' ? args : {};
+  const payload = {
+    action: typeof action === 'string' ? action : String(input.action ?? ''),
+    port: String(port ?? source.port ?? input.portPath ?? '').toUpperCase(),
+    chip: exec.chip ?? source.chip ?? input.expectedChip ?? null,
+    baudRate: exec.baudRate ?? source.baudRate ?? input.baudRate ?? null,
+    offset: exec.offset ?? source.offset ?? input.offset ?? null,
+    verify: exec.verify ?? source.verify ?? input.verify ?? null,
+    format: exec.format ?? source.format ?? source.firmware?.format ?? 'bin',
+    firmwareSha256: source.sha256 ?? source.imageSha256 ?? source.firmware?.sha256 ?? source.fingerprint?.imageSha256 ?? null,
+    firmwareSize: source.size ?? source.imageSize ?? source.firmware?.size ?? null,
+    firmwarePath: source.firmwarePath ?? source.firmware?.path ?? null,
+    writeFile: exec.writeFile ?? null,
+    imagePath: exec.imagePath ?? null,
+  };
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+}
+
+function lockVerdictFailure(verdict, { executed = false, exitCode = null, verification = 'unknown' } = {}) {
+  const code = verdict?.code ?? 'stale_session';
+  const details = {
+    reason: verdict?.reason ?? 'lock-recheck-failed',
+    retryable: false,
+    autoRetry: false,
+    ...(typeof verdict?.next === 'string' ? { next: verdict.next } : {}),
+  };
+  if (executed === true || code === 'outcome_unknown') {
+    return {
+      ...failure(code, '锁内重验失败：目标/通道/代次/计划摘要已变化，结果不可自动重放', {
+        details,
+        executed: executed === true,
+        exitCode,
+        verification,
+        outcome: 'unknown',
+        retry: { auto: false },
+      }),
+    };
+  }
+  return notExecutedFailure(code, '锁内重验失败：目标/通道/代次/计划摘要已变化，已中止且不自动重试', details);
+}
+
+function lockCheckAgainst(service, {
+  sessionId,
+  scope,
+  planned,
+  currentPlanDigest = undefined,
+  phase = 'preflight',
+}) {
+  const currentBinding = operationBindingOf(service, sessionId, scope);
+  if (currentBinding === null) {
+    return {
+      ok: false,
+      result: lockVerdictFailure({ code: 'stale_session', reason: 'missing-binding', next: 're-plan with the current targetDeviceId, channelId and generation' }),
+    };
+  }
+  // 当前计划摘要必须由锁前时刻的计划重新推导，不能拿 planned 自带摘要自比。
+  let digest = undefined;
+  try {
+    if (typeof currentPlanDigest === 'function') digest = currentPlanDigest();
+    else if (typeof currentPlanDigest === 'string') digest = currentPlanDigest;
+    else digest = planned?.planDigest;
+  } catch {
+    digest = undefined;
+  }
+  const current = {
+    ...currentBinding,
+    planDigest: digest,
+  };
+  const verdict = recheckOperationAtLock({ planned, current, phase });
+  if (!verdict.ok) return { ok: false, verdict, result: lockVerdictFailure(verdict) };
+  return { ok: true, verdict };
+}
+
 /**
  * 解析目标：只接受显式 devSessionId 对应的同项目唯一会话。
  * 不提供 stableId+portPath 选会话或离线预备路径，也绝不隐式读取默认/最新会话。
@@ -391,8 +488,10 @@ async function resolveOrPrepareTarget({ args, service, scope }) {
   return resolveTarget({ args, service, scope });
 }
 
-/** 异步准备完成后重核同一目标：id/stableId/generation/端口/状态均不得变化。 */
-function recheckSameTarget({ target, service, scope, checkGeneration = true }) {
+/** 异步准备完成后重核同一目标：id/stableId/generation/端口/状态与操作绑定均不得变化。 */
+function recheckSameTarget({
+  target, service, scope, planned = null, currentPlanDigest = undefined, phase = 'preflight',
+}) {
   const live = resolveTarget({
     args: { sessionId: target.identity.id, portPath: target.port },
     service,
@@ -405,7 +504,7 @@ function recheckSameTarget({ target, service, scope, checkGeneration = true }) {
     && live.port.toUpperCase() !== target.port.toUpperCase();
   if (after.id !== before.id
     || after.stableId !== before.stableId
-    || (checkGeneration && after.generation !== before.generation)
+    || after.generation !== before.generation
     || portChanged
     || after.state === 'closed'
     || after.state === 'disconnected') {
@@ -413,6 +512,12 @@ function recheckSameTarget({ target, service, scope, checkGeneration = true }) {
       ok: false,
       result: failure(DEVICE_WAIT_CODES.ambiguous, '准备期间设备身份或端口发生变化，已中止烧录'),
     };
+  }
+  if (planned !== null && typeof planned === 'object') {
+    const lock = lockCheckAgainst(service, {
+      sessionId: before.id, scope, planned, currentPlanDigest, phase,
+    });
+    if (!lock.ok) return lock;
   }
   return live;
 }
@@ -753,13 +858,15 @@ async function readFirmware(fileSystem, firmwarePath) {
   };
 }
 
-function notExecutedCancelled(operationId = undefined) {
+function notExecutedCancelled(operationId = undefined, phase = 'planned') {
+  const verdict = cancelOperationVerdict({ phase, cancelPolicy: 'abortable', outcomeKnown: true });
   return {
     ...cancelledResult({ operationId, reason: 'caller' }),
     executed: false,
     processesStarted: 0,
-    outcome: 'not-executed',
+    outcome: verdict.outcome === 'cancelled' ? 'not-executed' : verdict.outcome,
     retry: { auto: false },
+    ...verdict.autoReplay === false ? { autoReplay: false } : {},
   };
 }
 
@@ -1282,10 +1389,27 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
     || (port !== null && live.port !== null && live.port.toUpperCase() !== port.toUpperCase())) {
     return failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止探测');
   }
+  const probeBinding = operationBindingOf(service, identity.id, scope);
+  if (probeBinding === null) {
+    if (typeof identity.stableId !== 'string' || identity.stableId === '') {
+      return failure(DEVICE_WAIT_CODES.ambiguous, '设备身份不确定，禁止烧录/擦除');
+    }
+    return lockVerdictFailure({ code: 'stale_session', reason: 'missing-binding' });
+  }
+  const probeDigest = () => planDigestOf({ action: 'probe', args: { portPath: port, expectedChip: args.expectedChip }, port });
+  const probePlanned = { ...probeBinding, planDigest: probeDigest() };
+  const probeLock = lockCheckAgainst(service, {
+    sessionId: identity.id, scope, planned: probePlanned, currentPlanDigest: probeDigest, phase: 'preflight',
+  });
+  if (!probeLock.ok) return probeLock.result;
 
   try {
     return await service.withFlashSuspended('probe', async (flash) => {
       if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
+      const windowPlanned = {
+        ...probePlanned,
+        ...Number.isInteger(flash?.generation) ? { generation: flash.generation } : {},
+      };
       if (!await identityStillMatches(session, identity, flash)) {
         return failure(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止探测');
       }
@@ -1296,7 +1420,13 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         resolveEsptool,
         signal,
         output: flash.output,
-        beforeRun: async () => await identityStillMatches(session, identity, flash),
+        beforeRun: async () => {
+          const lock = lockCheckAgainst(service, {
+            sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest: probeDigest, phase: 'preflight',
+          });
+          if (!lock.ok) return false;
+          return await identityStillMatches(session, identity, flash);
+        },
       });
       if (!await identityStillMatches(session, identity, flash)) {
         return failure(DEVICE_WAIT_CODES.ambiguous, '探测期间设备身份或端口发生变化，已中止');
@@ -1309,7 +1439,13 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         result.ok ? 'success' : 'failure',
       );
       return result;
-    }, { scope, sessionId: identity.id, identity });
+    }, {
+      scope,
+      sessionId: identity.id,
+      identity,
+      planned: probePlanned,
+      currentPlanDigest: probeDigest,
+    });
   } catch (error) {
     const code = error?.code === 'session/not-found'
       ? 'session/not-found'
@@ -1451,6 +1587,24 @@ async function performFlashAction({
     recordContext.stableId = identity.stableId ?? null;
     recordContext.portAtStart = portAtStart;
   }
+  // 操作计划绑定真实注册表：targetDeviceId + channelId + generation 与计划摘要一起进入锁内重验。
+  const lockedBinding = operationBindingOf(service, identity.id, scope);
+  if (lockedBinding === null) {
+    if (typeof identity.stableId !== 'string' || identity.stableId === '') {
+      return ensureNotExecutedShape(notExecutedFailure(DEVICE_WAIT_CODES.ambiguous, '设备身份不确定，禁止烧录/擦除'));
+    }
+    return lockVerdictFailure({ code: 'stale_session', reason: 'missing-binding' });
+  }
+  const preliminaryPlanDigest = () => planDigestOf({
+    action, args: operationArgs, prepared, converted, port: confirmedPort,
+  });
+  const preliminaryDigest = preliminaryPlanDigest();
+  const preliminaryPlanned = { ...lockedBinding, planDigest: preliminaryDigest };
+  const initialLock = lockCheckAgainst(service, {
+    sessionId: identity.id, scope, planned: preliminaryPlanned,
+    currentPlanDigest: preliminaryPlanDigest, phase: 'preflight',
+  });
+  if (!initialLock.ok) return ensureNotExecutedShape(initialLock.result);
 
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) {
@@ -1458,16 +1612,17 @@ async function performFlashAction({
     return notExecutedFailure('flash/esptool-missing', 'esptool is not available');
   }
   if (action === 'flash' && args.verify === false && esptool.supportsVerify === false) {
-    workflowEvent(service, `${action} failed: esptool does not support --verify.`, 'failure', scope, identity.id);
+    workflowEvent(service, `${action} failed: esptool does not support --verify; verify:false cannot be honored`, 'failure', scope, identity.id);
     return notExecutedFailure('flash/invalid-plan', 'esptool does not support --verify; verify:false cannot be honored');
   }
-  // 异步解析 esptool 之后、进入独占窗口之前重核代次/身份；等待上线期间代次可能因
-  // 枚举恢复递增，故只核对身份/端口/在线状态，代次由独占窗口的 identityStillMatches 把关。
+  // 异步解析 esptool 之后、进入独占窗口之前按完整操作绑定重核（含 generation 与计划摘要）。
   const afterResolve = recheckSameTarget({
     target: { session, identity, port: port },
     service,
     scope,
-    checkGeneration: false,
+    planned: preliminaryPlanned,
+    currentPlanDigest: preliminaryPlanDigest,
+    phase: 'preflight',
   });
   if (!afterResolve.ok) return ensureNotExecutedShape(afterResolve.result);
 
@@ -1513,7 +1668,12 @@ async function performFlashAction({
     execPlan = { format: 'erase', offset: null, chip: plan.chip, baudRate: plan.baudRate, verify: args.verify };
     workflowEvent(service, `Erase plan ready: ${confirmedPort} with ${plan.chip} at ${plan.baudRate} baud.`, 'plan', scope, identity.id);
   }
-
+  const currentPlanDigest = () => planDigestOf({ action, plan, execPlan, port: confirmedPort });
+  const planned = { ...lockedBinding, planDigest: currentPlanDigest() };
+  const preWindowLock = lockCheckAgainst(service, {
+    sessionId: identity.id, scope, planned, currentPlanDigest, phase: 'preflight',
+  });
+  if (!preWindowLock.ok) return ensureNotExecutedShape(preWindowLock.result);
 
   let commandExecuted = false;
   try {
@@ -1522,6 +1682,16 @@ async function performFlashAction({
       if (isCancelled(exec)) {
         return notExecutedCancelled(exec?.operationId);
       }
+      // 烧录窗口自身 suspend 会推进会话 generation；窗口内以窗口基准代次核对绑定，
+      // 计划到窗口前的代次变化已在 preWindowLock/服务锁内检查拦截。
+      const windowPlanned = {
+        ...planned,
+        ...Number.isInteger(flash?.generation) ? { generation: flash.generation } : {},
+      };
+      const windowLock = lockCheckAgainst(service, {
+        sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest, phase: 'preflight',
+      });
+      if (!windowLock.ok) return windowLock.result;
       if (!await identityStillMatches(session, identity, flash)) {
         return notExecutedFailure(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止');
       }
@@ -1544,7 +1714,13 @@ async function performFlashAction({
           resolveEsptool,
           signal: exec?.signal,
           output: flash.output,
-          beforeRun: async () => await identityStillMatches(session, identity, flash),
+          beforeRun: async () => {
+            const lock = lockCheckAgainst(service, {
+              sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest, phase: 'preflight',
+            });
+            if (!lock.ok) return false;
+            return await identityStillMatches(session, identity, flash);
+          },
         });
         if (!probe.ok) {
           operationResult = probe;
@@ -1567,10 +1743,19 @@ async function performFlashAction({
         }
       }
 
-      if (canWrite && !await identityStillMatches(session, identity, flash)) {
-        operationResult = failure(DEVICE_WAIT_CODES.ambiguous, '芯片探测后设备身份或端口发生变化，已中止写入');
-        flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
-        canWrite = false;
+      if (canWrite) {
+        const afterProbeLock = lockCheckAgainst(service, {
+          sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest, phase: 'preflight',
+        });
+        if (!afterProbeLock.ok) {
+          operationResult = afterProbeLock.result;
+          flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+          canWrite = false;
+        } else if (!await identityStillMatches(session, identity, flash)) {
+          operationResult = failure(DEVICE_WAIT_CODES.ambiguous, '芯片探测后设备身份或端口发生变化，已中止写入');
+          flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+          canWrite = false;
+        }
       }
 
       if (canWrite && isCancelled(exec)) {
@@ -1699,7 +1884,14 @@ async function performFlashAction({
       }
 
       return operationResult ?? notExecutedFailure('flash/write-failed', 'Flash operation did not complete');
-    }, { scope, sessionId: identity.id, identity, resumeTimeoutMs: args.resumeTimeoutMs });
+    }, {
+      scope,
+      sessionId: identity.id,
+      identity,
+      resumeTimeoutMs: args.resumeTimeoutMs,
+      planned,
+      currentPlanDigest,
+    });
 
     let result = ensureNotExecutedShape(flashResult);
     if (result.executed === true) {

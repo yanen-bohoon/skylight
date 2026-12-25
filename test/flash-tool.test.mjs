@@ -59,6 +59,11 @@ function createService() {
       if (scope && scope.level !== 'project') return null;
       return session;
     },
+    operationBindingOf: (id, { scope } = {}) => {
+      if (!active || id !== 'session-1') return null;
+      if (scope && scope.level !== 'project') return null;
+      return { targetDeviceId: 'board-test', channelId: 'session-1:serial', generation: 1 };
+    },
     isSuspended: () => suspended,
     async close(id) {
       events.push(`close:${id}`);
