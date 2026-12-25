@@ -1,0 +1,21 @@
+✔ v1.3 清理：旧 D1 sim.debug 壳能力与 debug-sim 驱动已删除，公开面不变 (3.1391ms)
+✔ v1.3 清理：旧 D1 模块文件已删除，组合根不再创建 debug/debugOpenocd (16.4112ms)
+✔ v1.3 清理：sim.debug 壳入口不可达，root shell 调用只回 host/internal 且零副作用 (2.0188ms)
+✔ v1.3 清理：sim.debug 的项目令牌/MCP/契约 invoke 路径都不存在 (1.2199ms)
+✔ v1.3 清理：SKYLIGHT_DEBUG_SIM 不能重新启用旧入口，也不绕过五工具门禁 (11.3306ms)
+✔ v1.3 清理：五工具关闭态组合根零资源，旧服务键不存在 (2.6437ms)
+✔ v1.3 清理：五工具开启态组合根只装配 debugTools，旧 D4 服务不创建且无进程 (5.6421ms)
+✔ v1.3 清理：设备反馈投影只消费 debugTools，不读取旧 debug/debugOpenocd (1.3018ms)
+✔ v1.3 清理：窗口只读设备投影仍可用，且不触发调试服务 (3.5551ms)
+✔ v1.3 清理：共用调试门禁拒绝规则保留（真实用户根/相对路径/缺条件） (0.8649ms)
+✔ item 117 N1：隔离根拒绝真实根本身、任意子目录、.. 回绕、符号链接/junction 指向真实根内部 (5.8795ms)
+✔ v1.3 清理：共享 DebugSession 保留，旧 D1 模拟适配器已删除 (4.961301ms)
+✔ v1.3 清理：窗口/壳/代理源码不含旧调试入口名（防回归） (233.038803ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2207.62063

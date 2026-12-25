@@ -1,0 +1,14 @@
+✔ R4-01 session-closed 后新会话 open 窗口 ROM 深睡横幅：同端口 COM7 与跨端口 COM7→COM9 均 wakeups:0/complete:0，新会话 boot/wake-boot 归 ep2/新 sessionId 且排在段开启事件之后 (2773.435598ms)
+✔ R4-02 session-closed 后新会话 open 窗口只有普通 boot（无 wake-boot）：新 boot 不丢、旧周期不 complete、wakeups:0 (1256.621426ms)
+✔ R4-03 同会话离线重连（不 serial_close）保留 wakeups:1/complete:1 且 wake-boot 归新 epoch（不回退第 3 轮） (931.490819ms)
+✔ R4-04 纯函数 deriveTimelineCycles：sleep-enter 清空 pendingOfflineWake 是活代码；session-closed 前后序均不得确认旧周期；正向仍 1/1 (1.4052ms)
+✔ R4-05 初次 serial_open({waitForDeviceMs}) 首试吐 BOOT+SLEEP 后抛 access-denied、二试成功只吐 BOOT：最终时间线无失败 sleep-enter，随后物理离线 physicalSleep:false (1415.436428ms)
+✔ R4-06 初次 serial_open({waitForDeviceMs}) 首试失败吐 BOOT+SLEEP、二试成功也吐 BOOT+SLEEP：成功尝试的 sleep-enter 仍正常记录且仅一条，离线 physicalSleep:true (1025.272321ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 9360.521466

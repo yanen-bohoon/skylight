@@ -1,0 +1,8 @@
+head: 2badfac5a83cd5e4e48fac2ac1a3e45a02fbdada
+platform: WSL Linux Linux
+node=v24.15.0
+tools=17 bytes=12241 limit=12288 margin=47 baseline=11791 delta=+450
+bytes=12241
+limit=12288
+margin=47
+count=17

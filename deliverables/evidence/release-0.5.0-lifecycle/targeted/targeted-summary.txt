@@ -1,0 +1,20 @@
+platform: WSL Linux Linux 6.18.40.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+command: node --test --test-isolation=none <file> (per file, serial)
+head: 2badfac5a83cd5e4e48fac2ac1a3e45a02fbdada
+test/device-lifecycle-rework.test.mjs exit=0 tests=16 pass=16 fail=0 skipped=0
+test/device-lifecycle-rework-r2.test.mjs exit=0 tests=22 pass=22 fail=0 skipped=0
+test/device-lifecycle-rework-r3.test.mjs exit=0 tests=7 pass=7 fail=0 skipped=0
+test/device-lifecycle-rework-r4.test.mjs exit=0 tests=6 pass=6 fail=0 skipped=0
+test/device-lifecycle-stage2.test.mjs exit=0 tests=20 pass=20 fail=0 skipped=0
+test/device-lifecycle-stage2-rework.test.mjs exit=0 tests=7 pass=7 fail=0 skipped=0
+test/device-lifecycle-stage3.test.mjs exit=0 tests=7 pass=7 fail=0 skipped=0
+test/device-lifecycle-stage3-rework.test.mjs exit=0 tests=12 pass=12 fail=0 skipped=0
+test/device-lifecycle-stage3-rework2.test.mjs exit=0 tests=6 pass=6 fail=0 skipped=0
+test/device-lifecycle-stage3-rework3.test.mjs exit=0 tests=8 pass=8 fail=0 skipped=0
+test/device-lifecycle-stage3-rework4.test.mjs exit=0 tests=6 pass=6 fail=0 skipped=0
+test/persistent-session-scenarios.test.mjs exit=0 tests=6 pass=6 fail=0 skipped=0
+test/debug-item117-followup.test.mjs exit=0 tests=8 pass=8 fail=0 skipped=0
+test/debug-openocd-adapter.test.mjs exit=0 tests=21 pass=19 fail=0 skipped=2
+test/debug-service.test.mjs exit=0 tests=13 pass=13 fail=0 skipped=0
+test/host-contract.test.mjs exit=0 tests=42 pass=42 fail=0 skipped=0
+test/client-src-drift.test.mjs exit=0 tests=9 pass=9 fail=0 skipped=0

@@ -1,0 +1,11 @@
+# Rust 单测（合并树 2badfac 全量复跑）
+# 平台：Windows 原生 MSVC cargo/rustc，由 WSL 调起 Windows cargo.exe
+# 工作目录：/mnt/c/Users/Administrator/Documents/projects/dsh-io-workbench/deliverables/rune-prototype/app（Windows C:\Users\Administrator\Documents\projects\dsh-io-workbench\deliverables\rune-prototype\app）
+# 命令：C:\Users\Administrator\.cargo\bin\cargo.exe test --target-dir D:\rune-target
+# exit_code: 0
+# 结果：
+running 183 tests
+test tests::hidden_window_is_ui_ready_on_first_poll_and_shows_when_confirmed_without_encoded_frame ... ok
+test tests::hidden_window_shows_on_two_second_timeout_without_confirmation_or_encoded_frame ... ok
+test tests::late_first_poll_marks_ui_ready_and_shows_on_timeout_without_encoded_frame ... ok
+test result: ok. 182 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.14s

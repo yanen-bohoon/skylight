@@ -1,0 +1,24 @@
+✔ P0-1 烧录只认可信项目作用域与显式 sessionId，exec 顶层 projectKey 不能越权 (23.987101ms)
+✔ P0-1 全局/会话级作用域不能直接烧录 (1.1972ms)
+✔ P0-2 等待期间设备迁移到 COM9：erase 跟随同一强身份，不碰其他端口 (35.2864ms)
+✔ P0-2 芯片探测后同一端口换成另一台设备：中止擦除，不再启动 esptool (5.7589ms)
+✔ P0-2 烧录窗口内同一路径出现新身份：identity() 立刻作废且不 resume (2.2425ms)
+✔ P1-1 纯路径身份不自动接管其他端口；同端口换设备不复用旧会话 (2.8038ms)
+✔ P1-1 无身份路径会话遇到新设备：不自动接管，进入 ambiguous (12.4036ms)
+✔ P1-1 并发创建同一端口只产出一个会话 (0.8364ms)
+✔ P1-1 正在关闭的会话不会被新 open 复用 (7.0566ms)
+✔ P1-2 烧录窗口内关闭会话：不 resume、不泄漏传输 (1.3111ms)
+✔ P1-2 setSignals 挂起时关闭会话：open 拒绝且没有迟到 connected 事件 (6.9141ms)
+✔ P1-2 枚举/打开阶段关闭会话：open 拒绝且没有迟到 connected 事件 (5.7682ms)
+✔ P1-3 离线写入立即拒绝；旧连接挂起写入不重放到新连接 (26.2142ms)
+✔ P2 共享发现扫描：并发合并、最小间隔有界、dispose 后停止 (404.070603ms)
+✔ MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，跨项目/缺 id 被拒 (270.913402ms)
+✔ Rune 契约：创建/详情/请求不再发送 presencePolicy/strict/intermittent/autoReconnect (67.870201ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2633.39142

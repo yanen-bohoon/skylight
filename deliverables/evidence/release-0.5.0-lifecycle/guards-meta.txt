@@ -1,0 +1,6 @@
+platform: WSL Linux Linux 6.18.40.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+command: node --test --test-isolation=none test/encoding.test.mjs test/architecture.test.mjs
+head: 2badfac5a83cd5e4e48fac2ac1a3e45a02fbdada
+start: 2026-12-25T01:21:00+00:00
+GUARDS_EXIT=0
+2026-12-25T01:22:25+00:00

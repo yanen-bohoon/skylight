@@ -1,0 +1,28 @@
+✔ S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 → 烧录/校验/恢复监听/启动日志 (136.426502ms)
+✔ S2-02 ELF 直烧：多加载段 → 仅一项完整应用镜像写入已确认应用分区，不按段地址写 (55.3014ms)
+✔ S2-02 ELF dryRun：只校验/建计划，不碰设备且只生成一项完整镜像计划 (3.784001ms)
+✔ S2-02 ELF 传 offset（含等于应用分区 offset）一律参数校验拒绝：零外部进程零设备调用 (1.0918ms)
+✔ S2-02 目标配置/分区无法确认：参数校验拒绝，零外部进程、零设备调用 (8.6351ms)
+✔ S2-02 elf2image 后失败：未启动烧录进程、零设备调用，保留转换结果与产物 (15.7478ms)
+✔ S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信清单核对，不比较 ELF 与 BIN 哈希 (93.221301ms)
+✔ S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，无需 ELF 或构建清单 (51.5695ms)
+✔ S2-03 身份冲突/换设备/目录不确定/跨项目/缺 sessionId/伪造 scope：执行前拒绝、零擦写 (1096.703913ms)
+✔ S2-03 已知强身份离线迁移：等待上线后按新端口正常烧录并保留会话 id (794.590209ms)
+✔ S2-04 等上线超时：未执行、设备轴 offline、保留会话与历史，不自动重试 (647.366608ms)
+✔ S2-04 执行超时：executed:true/exitCode:null/verification:unknown/outcome:unknown，不自动重试 (114.309501ms)
+✔ S2-04 执行前取消/执行中取消：执行前 not-executed 清理；执行中 executed:true outcome unknown 且不自动重试 (104.467401ms)
+✔ S2-04 执行中掉线/换设备：按工具退出码报告，设备轴单列 offline/ambiguous，outcome:unknown (165.695002ms)
+✔ S2-05 resetAfter:"hard" 重枚举换端口：session id 保留、device migrated、先监听再复位捕获最早启动行 (544.155406ms)
+✔ S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 esptool；复位重连超时保留执行结果 (509.307606ms)
+✔ S2-05 启动日志捕获有界：超过 200 行截断并如实记 truncated/lost/gap，不冒充完整验证 (171.910102ms)
+✔ S2-06 并发两笔 flash：一笔成功一笔 flash/port-busy；烧录期间普通写入被拒；离线写入立即报错不缓存 (64.973001ms)
+✔ S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，旧开关被拒，12 KB 预算实测 (1732.267527ms)
+✔ S2-07 12KB 预算实测：JSON.stringify(TOOLS) 字节数不超过 12,288 (0.4009ms)
+ℹ tests 20
+ℹ suites 0
+ℹ pass 20
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 8304.812703

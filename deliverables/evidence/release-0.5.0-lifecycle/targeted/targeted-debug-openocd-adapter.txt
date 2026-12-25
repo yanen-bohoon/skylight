@@ -1,0 +1,29 @@
+✔ D4 适配器：OpenOCD 参数用数组、Tcl 端口自动选择不是禁用、无会话时零进程 (4.2483ms)
+✔ 共享适配器：open 解析实际 Tcl 端口/MAC/targets；capture 完成 halt→reg→resume；close 归零且端口不再监听 (137.4013ms)
+✔ D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功 (790.117402ms)
+✔ D4 适配器：畸形/超长响应映射到既有族并废弃链接 (221.274601ms)
+✔ D4 适配器：端口占用/工具缺失/版本不符/未 examine/无 MAC/无端口 都回既有族并清理进程 (877.849803ms)
+✔ D4 适配器 B1：真实启动顺序 port-before-examine 0/100/400ms 都要等 examination (854.286802ms)
+✔ D4 适配器 B1：examination 超过启动期限回 cpu0-not-examined 并清理 (154.8549ms)
+✔ D4 适配器 B2：targets 之后 300ms 的 halt/Reset cause 会被锁存 (1195.470411ms)
+✔ D4 适配器 B2：settle 窗口之后到达的连接日志仍会被持续扫描锁存 (893.210912ms)
+✔ D4 适配器 N7：crash-on-open 回 tool-crashed，close 视为已退出 (65.098701ms)
+✔ D4 适配器 N7：no-connect-halt 不伪造 halt/Reset cause (194.460603ms)
+✔ D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程树（含孙进程）整棵回收且不误杀别的适配器 (1316.896817ms)
+✔ 五工具共享 DebugSession.execute：capture 在途 close 取消、cancel 两次幂等、关闭后归零 (119.522102ms)
+✔ D4 Tcl 分帧：每个命令都以 0x1A 结尾，结果前缀固定 (0.1519ms)
+✔ item 117 R1：crash-during-settle —— settle 窗口内工具退出回 tool-crashed，不登记 ok，资源清理归零 (208.870503ms)
+✔ item 117 R1：link-drop-settle —— settle 窗口内 Tcl 断链回 tcl-link-closed，回收进程且不返回 ok:true (209.156103ms)
+✔ item 117 R1：open 返回前的零延时窗口复核也不漏掉 settle 刚结束时死亡的工具 (121.252701ms)
+✔ item 117 R3：open 窗口内的连接 halt 锁存为 connection 证据，后续 capture/halt 的 halt 只记 haltObserved (204.585103ms)
+✔ item 117 R3：既有 B2 连接期晚到日志（未发 halt/capture 前）仍归连接期证据；服务层六轴口径一致 (795.759911ms)
+﹣ item 117 N4：Windows 父进程先退留下脱离孙进程（taskkill /T 失效场景）由 Job Object 整棵回收 (0.2266ms) # SKIP
+﹣ item 117 N4 对照：未挂 Job 的脱离孙进程在父退出后确实存活，且可被显式回收 (0.1138ms) # SKIP
+ℹ tests 21
+ℹ suites 0
+ℹ pass 19
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 2
+ℹ todo 0
+ℹ duration_ms 8494.928376

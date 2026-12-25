@@ -1,0 +1,44 @@
+platform: WSL Linux Linux 6.18.40.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+head: 2badfac5a83cd5e4e48fac2ac1a3e45a02fbdada
+=== merge & follow-up commits ===
+2badfac5a83cd5e4e48fac2ac1a3e45a02fbdada 15aaef07272bc16a91ee7ef147f4e889ce957551 合入后收尾：重建 client.js host/protocol 生成区，补 N6 OS 监听查询 lsof 与 /proc/net/tcp 兜底及无工具跳过
+15aaef07272bc16a91ee7ef147f4e889ce957551 558f91a2ec8d536bf33d3cde6fd082885aa297dc c5b18f508b612f5fff86597235059623009c42db 合入 item 117 调试专项后续（debug-followup-117）
+558f91a2ec8d536bf33d3cde6fd082885aa297dc 267bbcc1748f9fe27ce81536770b240aa366fe40 c70159fa66ba1f9b10fe9bc1772c5845abae238d 合入设备生命周期三阶段（device-lifecycle-stage3）
+c70159fa66ba1f9b10fe9bc1772c5845abae238d 05293878259da21eba8f7dbac3bfefbc9ea42686 设备生命周期第三阶段返工第 4 轮：MCP 文档、返工报告与验证证据
+05293878259da21eba8f7dbac3bfefbc9ea42686 8cf90079ee879de074bd94a25a6e3a74ddb8bc5f 设备生命周期第三阶段返工第 4 轮：新增跨会话边界、初开重试与 sleep-enter 反例回归测试
+
+=== 2badfac changes ===
+2badfac 合入后收尾：重建 client.js host/protocol 生成区，补 N6 OS 监听查询 lsof 与 /proc/net/tcp 兜底及无工具跳过
+ client.js                            | 29 +++++++++++++++++
+ test/debug-item117-followup.test.mjs | 61 +++++++++++++++++++++++++++++-------
+ 2 files changed, 78 insertions(+), 12 deletions(-)
+
+=== source: main.rs startup fix ===
+-- removed symbols STARTUP_UI_READY / fn ui_ready() / ui_ready(); (expect none) --
+(none)
+-- ui_ready set on first poll --
+2350:    if !s.ui_ready {
+-- on_ready handle.wake fallback --
+2768:                handle.wake();
+-- startup tests from 55e57cd --
+4944:    fn hidden_window_is_ui_ready_on_first_poll_and_shows_when_confirmed_without_encoded_frame() {
+4968:    fn hidden_window_shows_on_two_second_timeout_without_confirmation_or_encoded_frame() {
+4988:    fn late_first_poll_marks_ui_ready_and_shows_on_timeout_without_encoded_frame() {
+
+=== source: presencePolicy / autoReconnect removal in Rune ===
+-- grep deliverables/rune-prototype/app/src (expect none) --
+(none)
+
+=== Rune src diff vs pre-merge main 267bbcc (equals stage3 changes) ===
+ deliverables/rune-prototype/app/src/display.rs     | 147 ++++-----------------
+ deliverables/rune-prototype/app/src/host_source.rs |   4 -
+ deliverables/rune-prototype/app/src/main.rs        |  22 +--
+ deliverables/rune-prototype/app/src/observe.rs     |   1 -
+ deliverables/rune-prototype/app/src/serial.rs      |   1 -
+ 5 files changed, 25 insertions(+), 150 deletions(-)
+
+=== host/protocol.js vs client.js drift check ===
+changedRegions=[]
+
+=== debug-followup-117 non-test host files vs branch c5b18f5 ===
+(empty = identical)

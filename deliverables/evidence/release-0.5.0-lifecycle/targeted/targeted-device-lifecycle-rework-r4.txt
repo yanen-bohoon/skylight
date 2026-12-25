@@ -1,0 +1,14 @@
+✔ R4 读写与烧录：命令结束设备复位（erase/write 退出码 0）保留已执行结果并报告会话恢复 (1484.856766ms)
+✔ R4 读写与烧录：执行后枚举失败保留已执行结果，执行前枚举失败仍为未执行 device/unverified (723.998484ms)
+✔ R4 读写与烧录：工具非零退出保留 executed/exitCode 与恢复信息，不自动重试 (507.043288ms)
+✔ R4 复用/读写与烧录：真实 PnP 仅按 stableId 打开/离线迁移/等待/烧录统一大写身份，序列号保留大小写 (3564.543486ms)
+✔ R4 复用/读写与烧录：已连接后目录冲突/换机撤销旧连接，同身份迁移 COM8 后写入新端口 (5188.9351ms)
+✔ R4 契约与文档：serial_flash 分离 executed/exitCode/sessionRecovery，不再提示无条件重试 (5.8994ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 13411.598981

@@ -1,0 +1,16 @@
+✔ item 117 R1 服务层：settle 内进程崩溃时 open 失败，不登记在线设备/会话/端点，进程与连接全部回收 (235.110901ms)
+✔ item 117 R1 服务层：settle 内 Tcl 链路断开时 open 失败且不登记在线设备，不留下孤儿进程 (213.5477ms)
+✔ item 117 R3 六轴口径：正常连接 halt 写 open 快照 cpu=halted；后续 state(refresh)/capture 不篡改 open 的 connectionEvidence (352.340701ms)
+✔ item 117 N5：state(refresh:true) 的 targets 复核在途时外部 signal 取消 → 回 cancelled、无孤儿命令、会话状态不损坏 (161.830801ms)
+✔ item 117 N5：status(refresh) 与 close 并发 —— close 先取消并等待在途 status 收尾，断点清理与 status 不互撞 command-in-flight (112.3695ms)
+✔ item 117 N5：run/capture 前的 state（targets 链路复核）与 status 共享 DebugSession 单在途与取消统计 (125.5911ms)
+✔ item 117 CPU1：Unexpected OCD_ID=0 / Examination failed 不误判 CPU0、不强制 examine/halt/reset CPU1、dualCoreClaim=false (121.787201ms)
+✔ item 117 N6：本地 127.0.0.1 监听的 OS 级 LocalAddress 断言方法（用自起 TCP socket 验证断言本身可靠） (139.7821ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1952.655905

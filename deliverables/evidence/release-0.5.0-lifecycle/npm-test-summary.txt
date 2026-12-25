@@ -1,0 +1,50 @@
+# 全量 npm test 汇总与基线红项对比（HEAD 2badfac）
+
+平台：WSL Linux (6.18.40.1-microsoft-standard-WSL2 x86_64)，Node v24.15.0，npm 11.12.1
+命令：npm test（package.json: node --test --test-isolation=none "test/*.test.mjs"），仓库根目录执行，干净串行（不与守卫或其它 suite 并发）
+
+| 运行 | tests | pass | fail | skipped | cancelled | duration_ms |
+|---|---|---|---|---|---|---|
+| main 基线 267bbcc（历史证据 npm-test-after-summary.txt） | 2076 | 2057 | 9 | 10 | 0 | 407928.19 |
+| stage3 基线 c70159f（历史证据 rework4 full-npm-test-linux-wsl.txt） | 2201 | 2184 | 7 | 10 | 0 | 652810.838461 |
+| 合并树 2badfac run1（串行） | 2217 | 2198 | 7 | 12 | 0 | 600180.671139 ms |
+| 合并树 2badfac run2（干净串行） | 2217 | 2199 | 6 | 12 | 0 | 578735.729308 ms |
+
+## run2（干净串行复跑）红项逐名对比
+
+1. `版本一致 + 二进制在 → 不调用安装，结果 ok` — 在 267bbcc 基线 9 项内；在 stage3 基线内
+2. `dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过` — 在 267bbcc 基线 9 项内；在 stage3 基线内
+3. `已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪` — 在 267bbcc 基线 9 项内；在 stage3 基线内
+4. `重装后版本仍不对 → 结果失败，原因含实际版本与固定版本` — 在 267bbcc 基线 9 项内；在 stage3 基线内
+5. `createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移` — 在 267bbcc 基线 9 项内；在 stage3 基线内
+6. `icon.svg is a small, well-formed SVG asset` — 在 267bbcc 基线 9 项内；在 stage3 基线内
+
+结论：run2 的 6 个红项全部属于 main 267bbcc 基线既有 9 项红（相对 267bbcc 新增红 = 0；相对 stage3 c70159f 基线新增红 = 0）。
+相对 267bbcc 消除的基线红：composition×2、serial_session open forwards presence options（stage3 统一持久会话移除 presencePolicy 后过时用例同步更新）。
+相对 stage3 消除的红：client.js generated regions match their client-src sources（由 2badfac 重建生成区修复）。
+item117 N6 在 2badfac 下通过（Linux 无 ss/lsof 时走 /proc/net/tcp 真实断言），在 run1、run2 与定向中均未失败。
+
+## run1 说明（诚实记录，不隐去）
+
+run1 计数：tests 2217 / pass 2198 / fail 7 / skipped 12 / cancelled 0（600180.671139 ms）。
+run1 的 7 项红 = run2 的 6 项基线红 + `阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默认路径 300s 深睡不提前取消`（报 device/ambiguous「烧录窗口目标身份或连接代次已变化，已中止」）。
+该用例属既有偶发波动：stage3 阶段自身 verification-summary.txt 记录的 361b647 基线全量红中也出现过 `阻断 2`（813ms），而随后全量又通过；本任务对该文件（device-lifecycle-stage2-rework.test.mjs）单跑两次均为 7/7 pass，干净串行复跑 run2 中该用例亦通过。因此判定为非合并新增的偶发失败。
+
+## run2 红项原始名单
+
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移
+✖ icon.svg is a small, well-formed SVG asset
+
+## run1 红项原始名单
+
+✖ 阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默认路径 300s 深睡不提前取消
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移
+✖ icon.svg is a small, well-formed SVG asset

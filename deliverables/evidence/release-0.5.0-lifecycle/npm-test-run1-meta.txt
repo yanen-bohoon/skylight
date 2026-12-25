@@ -1,0 +1,10 @@
+command: npm test (WSL Linux native node, package.json script: node --test --test-isolation=none "test/*.test.mjs")
+head: 2badfac5a83cd5e4e48fac2ac1a3e45a02fbdada
+platform: WSL Linux Linux 6.18.40.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+node: v24.15.0 (/home/yanen/.local/node-v24.15.0-linux-x64/bin/node)
+npm: 11.12.1
+note: clean serial run, no concurrent suites
+start: 2026-12-25T01:10:46+00:00
+exit_code: 1
+end: 2026-12-25T01:20:47+00:00
+elapsed_seconds: 601
