@@ -12,7 +12,7 @@
 
 import { TOOLS, TOOL_NAMES } from '../../host/mcp-face.js';
 
-const LIMIT = 12 * 1024;
+const LIMIT = 18 * 1024;
 const baseline = 11_791; // 本期前 12 工具实测（U-批次清理-MCP工具描述压缩-自测记录.md）
 
 const rows = TOOLS.map((tool) => {

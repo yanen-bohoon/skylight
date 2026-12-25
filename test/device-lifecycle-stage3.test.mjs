@@ -974,9 +974,9 @@ test('S3-07 阶段二 unknown 进入时间线后禁止自动重试端到端闭�
     assert.match(viaRpc.error.message, new RegExp(`${legacy} is no longer supported`));
   }
 
-  // 12 KB 预算实测 + 17 工具不增。
+  // 18 KB 预算实测 + 17 工具不增。
   const toolsBytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(toolsBytes <= 12288, `TOOLS ${toolsBytes} > 12288`);
+  assert.ok(toolsBytes <= 18432, `TOOLS ${toolsBytes} > 18432`);
   assert.equal(face.TOOLS.length, 17);
 
   // Host 重启重建：同一 dataDir/logsDir 重新装配，时间线/烧录记录/unknown 仍可读，且重启后零重试。

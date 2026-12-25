@@ -12,10 +12,8 @@ import {
 import { ACTION_LIST, ACTION_NAMES, CLIENT_KINDS } from '../host/protocol.js';
 import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
-
-/** 冻结动作名：`ports.list` 是 RETIRED 族的第一个动作。 */
-const PORT_LIST_ACTION = ACTION_NAMES.RETIRED[0];
 import { TOOL_ACTIONS, TOOL_NAMES, TOOLS } from '../host/mcp-face.js';
+import { PORT_LIST_ACTION } from '../client-src/lib/transport.js';
 
 /**
  * F7 契约（item 103）：`defineCapability` / `defineDriver` 的完整性校验、装配期
@@ -326,7 +324,7 @@ test('production: no MCP tool is added and the description budget is untouched',
   }
   assert.equal(TOOL_ACTIONS.serial_list, ACTION_NAMES.SESSIONS[0], 'serial_list 仍映射 sessions.list，入口不变');
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
-  assert.ok(bytes <= 12 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 12KB 预算`);
+  assert.ok(bytes <= 18 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 18KB 预算`);
 });
 
 test('production: the front mapping is read-only and equals the existing client seam', () => {

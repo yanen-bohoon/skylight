@@ -71,11 +71,11 @@ const TOOL_PARAMETERS = {
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
     'sessionId', 'generation', 'refresh', 'onClose', 'reason',
   ],
-  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'items'],
+  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'runId', 'stopId', 'items'],
   debug_control: [
     'project', 'action', 'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include',
-    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
-    'length', 'width', 'kind', 'type', 'resetType', 'level', 'access', 'handle',
+    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'actionName', 'address',
+    'length', 'width', 'kind', 'type', 'resetType', 'level', 'stepLevel', 'access', 'handle',
   ],
   debug_trace: [
     'project', 'action', 'requestId', 'grantRef', 'sessionId', 'generation', 'source', 'streamRef', 'filter',
@@ -155,7 +155,8 @@ test('tools: required arrays and enums are identical to the frozen contract for 
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
     'serial_read.include', 'serial_flash.action', 'serial_flash.format', 'serial_flash.resetAfter',
     'serial_wait.event', 'serial_raw_read.mode',
-    'debug_session.action', 'debug_inspect.action', 'debug_control.action', 'debug_trace.action',
+    'debug_session.action', 'debug_session.onClose', 'debug_inspect.action', 'debug_control.action',
+    'debug_control.actionName', 'debug_control.stepLevel', 'debug_trace.action',
     'debug_experiment.action',
   ]);
 });
@@ -169,7 +170,7 @@ test('schema: withProject puts project first without mutating the source schema'
   assert.deepEqual(base.required, ['a']);
 
   // serial_flash 的 schema 来自 withProject(FLASH_PARAMETERS)，但参数级 description 在
-  // 导出时被剥掉以守住 12 KB；参数名/类型/必填/枚举仍逐项相等，共享的 L0 表本身不被改动。
+  // 导出时被剥掉以守住 18 KB；参数名/类型/必填/枚举仍逐项相等，共享的 L0 表本身不被改动。
   const flash = byName().get('serial_flash');
   const expectedFlash = face.withProject(FLASH_PARAMETERS);
   assert.deepEqual(Object.keys(flash.inputSchema.properties), Object.keys(expectedFlash.properties));
@@ -470,7 +471,7 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   assert.match(waitDesc, /never the call time/);
 });
 
-test('tools: description budget stays compressed (≤1200 chars each, TOOLS JSON ≤12KB)', () => {
+test('tools: description budget stays compressed (≤1200 chars each, TOOLS JSON ≤18KB)', () => {
   // 防反弹：每个接入的 agent 会话都要为 tools/list 付一次上下文成本。阈值按本卡压缩后的
   // 实测量（最长 887 字符、JSON 11791 字节）留余量；长流程与完整字段在 docs/MCP-TOOLS.md。
   // 工具名集合与 required 的契约断言由上面的「exactly 12 names」和「required arrays」两条复用，不在这里重复。
@@ -484,7 +485,7 @@ test('tools: description budget stays compressed (≤1200 chars each, TOOLS JSON
     assert.ok(tool.description.trim().length > 0, `${tool.name} 必须有描述`);
   }
   const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS));
-  assert.ok(bytes <= 12 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 12KB 预算`);
+  assert.ok(bytes <= 18 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 18KB 预算`);
 });
 
 test('map: each tool maps to the frozen host action', () => {
@@ -816,7 +817,11 @@ test('results: serial_wait immediate hit flattens to status:current with observe
   assert.equal(body.isError, undefined, 'current 是成功结局，不是 isError');
   const payload = JSON.parse(body.content[0].text);
   const { observedAt, ...rest } = payload;
-  assert.deepEqual(rest, {
+  const { connectedAt, onlineAt, firstByteAt, stateReason, stateMessage, ...sessionCore } = rest.session;
+  for (const value of [connectedAt, onlineAt, firstByteAt]) {
+    assert.equal(value === undefined || value === null || Number.isFinite(value), true);
+  }
+  assert.deepEqual({ ...rest, session: sessionCore }, {
     ok: true,
     status: 'current',
     elapsedMs: 0,

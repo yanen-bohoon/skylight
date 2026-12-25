@@ -17,7 +17,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  * 3. MCP 工具面 17 个工具与动作面 41 个动作与代码冻结契约一致，所有工具必填 project；
  * 4. docs/MCP-TOOLS.md 中 12 个核心工具小节的参数表与 schema 参数集合一致（参数名不漂移）；
  * 5. README.md 不再宣称已被移除的 presencePolicy / autoReconnect 开关仍生效；
- * 6. 12KB 工具描述预算下 serial_open 的关键语义词不被压缩丢失（盲法消融中 3 个样本出现该回归）。
+ * 6. 18KB 工具描述预算下 serial_open 的关键语义词不被压缩丢失（盲法消融中 3 个样本出现该回归）。
  */
 
 test('enforced: SSH guard rules are unique and SSH-COMMAND-GUARD.md matches code classes and IDs', () => {
@@ -103,10 +103,10 @@ test('enforced: README does not advertise removed per-session presencePolicy swi
   assert.equal(existsSync(path.join(ROOT, 'host/serial-open-options.js')), true);
 });
 
-test('enforced: serial_open description keeps key semantics when trimming for the 12KB budget', () => {
+test('enforced: serial_open description keeps key semantics when trimming for the 18KB budget', () => {
   const tool = face.TOOLS.find((t) => t.name === 'serial_open');
   for (const word of ['reuse', 'persistent', 'name', 'warnings', 'offline', 'stableId']) {
     assert.match(tool.description, new RegExp(word, 'i'), `serial_open 描述不得在压缩预算时丢失语义: ${word}`);
   }
-  assert.ok(Buffer.byteLength(JSON.stringify(face.TOOLS)) <= 12 * 1024, 'tools/list 仍须守住 12KB 预算');
+  assert.ok(Buffer.byteLength(JSON.stringify(face.TOOLS)) <= 18 * 1024, 'tools/list 仍须守住 18KB 预算');
 });

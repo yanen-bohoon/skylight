@@ -1605,7 +1605,7 @@ test('S2-06 并发两笔 flash：一笔成功一笔 flash/port-busy；烧录期�
   assert.equal(writeStarts, 1, '离线写入不启动进程、不缓存');
 });
 
-/* S2-07：真实入口（MCP HTTP、stdio 代理、shell RPC）与 12 KB 预算实测。 */
+/* S2-07：真实入口（MCP HTTP、stdio 代理、shell RPC）与 18 KB 预算实测。 */
 
 async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 's2-prod-'));
@@ -1709,7 +1709,7 @@ function lineReader(stream) {
   };
 }
 
-test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，旧开关被拒，12 KB 预算实测', async (t) => {
+test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，旧开关被拒，18 KB 预算实测', async (t) => {
   const h = await createProductionHarness(t);
   const opened = await h.callMcp('serial_open', { port: 'COM7', stableId: 'A', baudRate: 115200 });
   assert.equal(opened.payload.ok, true, JSON.stringify(opened));
@@ -1820,15 +1820,15 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
     assert.match(viaRpc.error.message, new RegExp(`${legacy} is no longer supported`));
   }
 
-  // ⑤ MCP TOOLS 描述 12 KB 预算实测（不超 12,288 字节）。
+  // ⑤ MCP TOOLS 描述 18 KB 预算实测（不超 18,432 字节）。
   const toolsBytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(toolsBytes <= 12288, `TOOLS 字节数 ${toolsBytes} 超过 12288`);
+  assert.ok(toolsBytes <= 18432, `TOOLS 字节数 ${toolsBytes} 超过 18432`);
   assert.equal(face.TOOLS.length, 17, '不新增 MCP 工具名');
 });
 
-test('S2-07 12KB 预算实测：JSON.stringify(TOOLS) 字节数不超过 12,288', () => {
+test('S2-07 18KB 预算实测：JSON.stringify(TOOLS) 字节数不超过 18,432', () => {
   const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(bytes <= 12288, `实测 ${bytes} 字节，预算 12,288 字节`);
+  assert.ok(bytes <= 18432, `实测 ${bytes} 字节，预算 18,432 字节`);
   const flash = face.TOOLS.find((tool) => tool.name === 'serial_flash');
   assert.deepEqual(flash.inputSchema.properties.action.enum, ['probe', 'plan', 'flash', 'erase', 'reset', 'history']);
   assert.deepEqual(flash.inputSchema.properties.format.enum, ['auto', 'bin', 'elf']);

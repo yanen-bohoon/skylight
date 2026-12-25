@@ -726,9 +726,9 @@ test('S11: feedback returns structured op/snapshot/evidence + real observedAt; s
 
 /* ───────────────────────── S12 ───────────────────────── */
 
-test('S12: nested schemas discoverable/validated before resources; 12KB guard; capabilities list shapes', async () => {
+test('S12: nested schemas discoverable/validated before resources; 18KB guard; capabilities list shapes', async () => {
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
-  assert.ok(bytes <= 12288, `TOOLS ${bytes} > 12288`);
+  assert.ok(bytes <= 18432, `TOOLS ${bytes} > 18432`);
   const byName = new Map(TOOLS.map((tool) => [tool.name, tool]));
   const inspectItems = byName.get('debug_inspect').inputSchema.properties.items;
   assert.equal(inspectItems.type, 'array');

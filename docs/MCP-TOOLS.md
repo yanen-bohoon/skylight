@@ -968,10 +968,79 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
 `operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
 
-12 KB 预算：工具描述与参数级 description 已压缩；经 R2 嵌套 schema 补全后曾为 12,286 B，
-第三阶段扩展 `serial_status`/`serial_wait`/`serial_read` 参数与描述并同步压缩既有描述后，
-当前 `JSON.stringify(TOOLS)` 实测为 **12,241 B / 12,288 B（余 47 B，17 个工具）**；测量脚本：
-`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未新增工具名、未弱化校验。
+18 KB 预算（owner item 176 后续拍板方案 A：守卫 18,432 B，五工具全部完整 per-action oneOf）：
+`tools/list` 的五个 debug 工具全部暴露完整逐 action `oneOf`（每个分支 `const action` + 该 action 允许参数 + `required`/`anyOf` +
+`additionalProperties:false`），由 `DEBUG_FIVE_TOOL_ACTIONS`（`debug_control` 复用
+`DEBUG_CONTROL_ACTIONS`）单一同源生成；`maxPauseMs` 等
+参数只出现在适用分支（如 `capture`），不再在顶层误导其他 action。经描述压缩与 18KB 守卫
+落地后，`JSON.stringify(TOOLS)` 实测为 **17,636 B / 18,432 B（余 796 B，17 个工具）**；
+测量脚本：`scripts/debug-five/budget.mjs`。未删工具、未新增工具名、未弱化校验。
+
+**`debug_session.probes` 五种枚举状态**（`enumeration.state` / `capabilities` / docs 同源）：
+
+| `enumeration.state` | `executed` | 含义与返回字段 |
+|---|---|---|
+| `debug-disabled` | `false` | 调试门未启用，**未执行**系统枚举（`unenumerated:"debug-disabled"`）；不代表无探针或驱动异常，`touchedHardware:false` |
+| `no-probe` | `true` | 已执行只读枚举但未发现可用探针；带 `matched/authorized/unauthorized/unrecognized` 过滤明细 |
+| `unauthorized` | `true` | 发现设备但当前项目/设备无连接授权；`probes:[]` + `unauthorizedProbes`（仅 `{probeRef,kind,locator}`） |
+| `connectable` | `true` | 发现可用探针，可显式 `debug_session.open`（仍需显式授权） |
+| `target-offline` | `true` | 已知 ESP32-S3 目标串口会话离线/深睡，等待自动重连；`target` 带 `sessionId/stableId/path/state/presence/lastSeen/offlineSince/reconnectAttempt/sleepSuspected` |
+
+`probes` 的 `enumeration` 含 `executed/state/reason/message/matched/authorized/unauthorized/
+unrecognized/target/unauthorizedProbes`；`touchedHardware:false`、
+`startedOpenOcd:false`、`openedSerial:false`、`source:"system-enumeration"` 恒成立。
+
+**五工具逐 action 单一同源表**（`DEBUG_FIVE_TOOL_ACTIONS`，其中 `debug_control` 复用
+`DEBUG_CONTROL_ACTIONS`）：`tools/list` 的五个工具 oneOf、工具层校验、后端校验、
+`capabilities.parameters` 与本表逐字一致。
+
+**`debug_control` 逐 action 参数表**：
+
+| action | 必填（含 oneOf） | 专属/常用可选参数与范围 | 授权 |
+|---|---|---|---|
+| `plan` | 无 | `sessionId,generation,core(0),actionName(9 个非 plan 控制动作，默认 capture),include(仅 actionName=capture)` | 无（纯计算，不触碰硬件） |
+| `capture` | `requestId,sessionId,include` | `generation,runId,stopId,core(0),resume:"if_running",maxPauseMs(50–5000),maxItems(1–32),maxBytes(4–4096)` | `grantRef action=capture` + 可选 `cleanupGrantRef` |
+| `halt` | `requestId,sessionId` | `generation,core(0),expectedState` | `grantRef action=halt` |
+| `resume` | `requestId,sessionId` | `generation,core(0),stopId` | `grantRef action=resume` |
+| `reset` | `requestId,sessionId`, `resetType∣type` | `generation,core(0),expectedState`；`resetType∈halt/run/init` | `grantRef action=reset` |
+| `step` | `requestId,sessionId` | `generation,core(0),level∣stepLevel(instruction；source 明确 unsupported),stopId` | `grantRef action=step` |
+| `breakpoint_set` | `requestId,sessionId,address` | `generation,core(0),length(2/4),type∣kind(仅 hw；软件断点 unsupported)` | `grantRef action=breakpoint` |
+| `breakpoint_remove` | `requestId,sessionId,handle` | `generation,core(0)` | `grantRef action=breakpoint` |
+| `watchpoint_set` | `requestId,sessionId,address` | `generation,core(0),length∣width(1/2/4),access∣type(r/w/a，rw→a)` | `grantRef action=watchpoint` |
+| `watchpoint_remove` | `requestId,sessionId,handle` | `generation,core(0)` | `grantRef action=watchpoint` |
+
+其余四工具逐 action 必填/允许参数摘要：
+
+| 工具 | action | 必填 | 其他允许参数 |
+|---|---|---|---|
+| `debug_session` | `probes` | 无 | 无 |
+| `debug_session` | `open` | `requestId,deviceRef,probeRef,profileRef` | `grantRef,elfRef,onClose(leave\|resume_if_host_paused)` |
+| `debug_session` | `state` | `sessionId` | `generation,refresh` |
+| `debug_session` | `capabilities` | 无 | `sessionId,generation` |
+| `debug_session` | `close` | `sessionId` | `generation,reason` |
+| `debug_inspect` | `read` | `items` | `snapshotId,sessionId,generation,live,grantRef,runId,stopId` |
+| `debug_trace` | `start` | `requestId,sessionId,source,streamRef` | `generation,filter,durationMs,maxEvents,intervalMs,grantRef` |
+| `debug_trace` | `status` / `stop` | `traceId` | 无 |
+| `debug_trace` | `read` | `traceId` | `after,limit` |
+| `debug_experiment` | `plan` | `sessionId,trigger,collect,compare` | `generation,repeat,timeoutMs,onGap,grantRef` |
+| `debug_experiment` | `start` | 无 | `planId,sessionId,generation,grantRef,requestId` |
+| `debug_experiment` | `status` / `result` / `cancel` | 无 | `planId,experimentId` |
+
+非法参数返回 `invalid_argument`（带 `details.reason`），不支持的操作/取值返回 `unsupported`
+（如 `core:1`、`step level:"source"`、软件断点、`trace.start source:rtt/swo`），绝不静默忽略。
+
+**P2 短时在线深睡可观测字段与预检警告**：会话投影（`serial_status`/`serial_list`/
+`sessions.get`）、`serial_wait` 与 presence 事件附加 `connectedAt`（连接建立）、
+`onlineAt`（设备上线）、`firstByteAt`（首字节，未收到为 `null`）、
+`lastOnlineDurationMs`/`lastOfflineDurationMs`、`stateReason` 与 `stateMessage`
+（`target-sleeping` / `waiting-reconnect` / `connection-timeout` / `connected` 等）。
+`serial_read.raw`、`serial_raw_read`、`rawSummary` 附加 `firstByteAt`/`lastByteAt` 与
+`gapStats:{lostBytes,lostChunks,gapCount,capturedDataZeroLoss,completeBootLogNoLoss:false,
+possibleEarlyBootLogGap:true,coverageNote}`：**已捕获数据零丢失 ≠ 完整启动日志无丢失**，
+USB 枚举前早期启动日志可能缺失，缺口显式暴露。`debug_control.plan` 的预检在目标在线窗口
+不足时给出 `warning/warnings`（`code:"online-window-insufficient"`、`estimatedDurationMs`、
+`observedWindowMs`、`autoResetOrHalt:false`、`requiresExplicitAuthorization:true`），
+只读既有投影与证据报告，绝不自动 reset/halt/改固件，真实 JTAG 仍需显式开门与授权。
 
 Phase 2A 入口决策：`/rpc` **不接受五工具执行动作**，五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
@@ -1074,7 +1143,7 @@ actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 
   提示，不把有界摘要当全集。持久归档（`host-audit.json`）按契约只存 `operationId`/`snapshotId` 等
   白名单引用，正文仍在 Host 快照存储；证据以「重新打开归档 → 按 snapshotId 经 MCP 读回同一正文」
   核对，不把内存审计替身当持久归档。
-- **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
+- **S12 嵌套 schema**：`host/mcp-face.js` 在预算守卫内补 `items`/`include`（kind/core/names/address/
   length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
   enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归
   校验嵌套形状，在主机动作/资源之前拒绝；`debug_session.capabilities.parameters` 列出同一形状。

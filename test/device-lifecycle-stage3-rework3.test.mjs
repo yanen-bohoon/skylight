@@ -506,9 +506,9 @@ test('R3-07 重连首次 open 抛 access-denied 且期间吐出 ROM 深睡横幅
 
 /* ───────────────────────── MCP 预算保持 ───────────────────────── */
 
-test('R3-08 MCP TOOLS 字节预算不超 12,288 B 且工具数与工具名不增', () => {
+test('R3-08 MCP TOOLS 字节预算不超 18,432 B 且工具数与工具名不增', () => {
   const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(bytes <= 12_288, `TOOLS ${bytes} > 12288`);
+  assert.ok(bytes <= 18_432, `TOOLS ${bytes} > 18432`);
   assert.equal(face.TOOLS.length, 17);
   assert.deepEqual(face.TOOLS.map((tool) => tool.name), [...face.TOOL_NAMES]);
 });

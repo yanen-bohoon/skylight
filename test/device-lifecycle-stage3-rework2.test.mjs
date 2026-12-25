@@ -749,8 +749,8 @@ test('R2-06 >200 条 FlashRecord 时 flashes 截断到 200 且 flashesTruncated:
   assert.equal(isWakeBootEvidenceLine({ text: 'I (10) boot: normal boot' }), false);
   assert.equal(isWakeBootEvidenceLine({ text: 'rst:0x5 (DEEPSLEEP_RESET)', kind: 'tx' }), false);
 
-  // MCP 12 KB 预算与 17 工具名不增。
+  // MCP 18 KB 预算与 17 工具名不增。
   const toolsBytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(toolsBytes <= 12288, `TOOLS ${toolsBytes} > 12288`);
+  assert.ok(toolsBytes <= 18432, `TOOLS ${toolsBytes} > 18432`);
   assert.equal(face.TOOLS.length, 17);
 });

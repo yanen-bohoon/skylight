@@ -39,8 +39,15 @@ import {
   DEBUG_READ_RANGES,
   DEBUG_REGISTER_NAMES,
   DEBUG_ACTIONS,
+  DEBUG_CONTROL_ACTIONS,
+  DEBUG_CONTROL_ESTIMATED_DURATION_MS,
+  DEBUG_FIVE_TOOL_ACTIONS,
+  DEBUG_PROBE_ENUMERATION_STATES,
   DEBUG_TOOL_ACTIONS,
   canonicalJson,
+  debugControlActionProblem,
+  debugControlValue,
+  debugFiveToolActionProblem,
   debugError,
   debugOk,
   memoryRangeProblem,
@@ -141,6 +148,30 @@ function unknownKeyProblem(params, allowed) {
   return null;
 }
 
+/** 逐 action 校验失败 → 统一 debugError（与 mcp-face 工具层同一张表、同一 reason）。 */
+function controlProblemFailure(problem, toolName = 'debug_control') {
+  const unsupported = problem.code === 'unsupported';
+  return debugError(problem.code, problem.message, {
+    stage: unsupported ? 'preflight' : 'validate',
+    ...(unsupported ? { executed: false } : {}),
+    details: {
+      reason: problem.reason,
+      action: toolName,
+      ...(problem.argument === undefined ? {} : { argument: problem.argument }),
+    },
+  });
+}
+
+function controlProblemOf(params) {
+  const problem = debugControlActionProblem(params);
+  return problem === null ? null : controlProblemFailure(problem);
+}
+
+/** 五工具逐 action 未知参数/必填/取值约束与 tools/list oneOf 同源；unsupported 留给后端领域分支。 */
+function fiveToolProblemOf(toolName, params) {
+  const problem = debugFiveToolActionProblem(toolName, params);
+  return problem === null ? null : controlProblemFailure(problem, toolName);
+}
 
 function freezeDeep(value) {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
@@ -212,11 +243,13 @@ function loadElfRegistry(env, elfs) {
  *   enabled?: boolean,
  *   devices?: object | null,
  *   serial?: object | null,
+ *   evidence?: object | null,
  *   audit?: object | null,
  *   env?: object,
  *   now?: () => number,
  *   adapterFactory?: Function | null,
  *   enumerateProbes?: Function | null,
+ *   listSerialPorts?: Function | null,
  *   grants?: Array<object>,
  *   approvedGrants?: Function | null,
  *   elfs?: object | null,
@@ -229,11 +262,13 @@ export function createDebugToolService({
   enabled = false,
   devices = null,
   serial = null,
+  evidence = null,
   audit = null,
   env = process.env,
   now = Date.now,
   adapterFactory = null,
   enumerateProbes = null,
+  listSerialPorts = null,
   grants = null,
   approvedGrants = null,
   deferLedger = false,
@@ -268,6 +303,89 @@ export function createDebugToolService({
   let traceSequence = 0;
   let planSequence = 0;
   let experimentSequence = 0;
+
+/**
+ * P2 预检：短时在线窗口（ESP32-S3 深睡 ~300s、COM 口仅在线数秒）是否足够完成计划动作。
+ *
+ * 只读既有串口投影与设备证据报告，不触碰串口/适配器/进程，也不自动 reset/halt/改固件；
+ * 仅在 `onlineWindowInsufficient` 给出执行前警告，真实 JTAG 仍须显式开门与授权。
+ */
+const SHORT_ONLINE_WINDOW_MS = 10_000;
+
+function onlineWindowWarning({ projectKey, actionName, estimatedDurationMs, serialList, evidenceReport }) {
+  const entries = (Array.isArray(serialList) ? serialList : []).filter((entry) => {
+    if (entry === null || typeof entry !== 'object') return false;
+    if (entry.sessionType !== undefined && entry.sessionType !== 'serial') return false;
+    return entry.presence === 'online' || entry.state === 'open';
+  });
+  if (entries.length === 0) return null;
+  const current = entries[0];
+  const stateReason = typeof current.stateReason === 'string' ? current.stateReason : null;
+  const sleepSuspected = stateReason === 'target-sleeping';
+  const cycles = evidenceReport?.cycles;
+  const items = Array.isArray(cycles?.items) ? cycles.items : [];
+  const lastCycle = items.length > 0 ? items[items.length - 1] : null;
+  const onlineAt = Number.isFinite(lastCycle?.onlineAt) ? lastCycle.onlineAt : null;
+  const offlineAt = Number.isFinite(lastCycle?.offlineAt) ? lastCycle.offlineAt : null;
+  let observedWindowMs = null;
+  let windowSource = 'unknown';
+  if (onlineAt !== null && offlineAt !== null && offlineAt > onlineAt) {
+    observedWindowMs = offlineAt - onlineAt;
+    windowSource = 'last-complete-cycle';
+  } else if (Number.isFinite(current.lastOnlineDurationMs) && current.lastOnlineDurationMs > 0) {
+    observedWindowMs = current.lastOnlineDurationMs;
+    windowSource = 'last-online-duration';
+  }
+  const insufficient = sleepSuspected
+    || (observedWindowMs !== null && observedWindowMs < Math.max(SHORT_ONLINE_WINDOW_MS, estimatedDurationMs));
+  if (!insufficient) return null;
+  return {
+    code: 'online-window-insufficient',
+    message: `目标在线窗口可能不足以完成 ${actionName}（预计 ${estimatedDurationMs}ms）`
+      + (observedWindowMs !== null ? `；上次观测在线 ${observedWindowMs}ms（${windowSource}）` : '')
+      + '；建议在深睡唤醒后的在线窗口内显式重试，或延长设备唤醒时间。不会自动 reset/halt/改固件。',
+    actionName,
+    estimatedDurationMs,
+    observedWindowMs,
+    windowSource,
+    sleepSuspected,
+    stateReason,
+    requiresExplicitAuthorization: true,
+    autoResetOrHalt: false,
+  };
+}
+
+async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs) {
+  if (estimatedDurationMs <= 0) return null;
+  const current = actionName === 'plan'
+    ? { estimatedDurationMs: DEBUG_CONTROL_ESTIMATED_DURATION_MS[actionName] ?? 0 }
+    : null;
+  const duration = current?.estimatedDurationMs ?? estimatedDurationMs;
+  let serialList = null;
+  let evidenceReport = null;
+  try {
+    if (serial !== null && typeof serial.listSessions === 'function') {
+      serialList = serial.listSessions({ scope });
+    }
+  } catch {
+    serialList = null;
+  }
+  try {
+    if (evidence !== null && typeof evidence.report === 'function') {
+      evidenceReport = await evidence.report({ projectKey: scope.projectKey, now: now() });
+    }
+  } catch {
+    evidenceReport = null;
+  }
+  return onlineWindowWarning({
+    projectKey: scope.projectKey,
+    actionName,
+    estimatedDurationMs: duration,
+    serialList,
+    evidenceReport,
+  });
+}
+
 
   const disabledFailure = () => debugError('unsupported', '真实调试默认关闭', {
     stage: 'preflight',
@@ -384,8 +502,20 @@ export function createDebugToolService({
     if (ledgerFile === null || ownsLedger || ledgerLoadError || disposing) return;
     try {
       mkdirSync(dirname(ledgerFile), { recursive: true });
-      writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
-      ownsLedger = true;
+      try {
+        writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
+        ownsLedger = true;
+      } catch (error) {
+        // 同进程遗留的锁文件（上一轮测试异常中断）不是另一进程持有：核对 pid，
+        // 若就是当前进程且台账可读，则接管，避免整个单进程测试套件级联失败。
+        if (error?.code !== 'EEXIST' || deferLedger) throw error;
+        let owner = null;
+        try { owner = Number(readFileSync(lockFile, 'utf8').trim()); } catch { throw error; }
+        if (owner !== process.pid) throw error;
+        loadRequestLedger();
+        ownsLedger = true;
+        return;
+      }
     } catch (error) {
       ledgerLoadError = { ...ledgerErrorValue(error), ledger: ledgerFile };
       return;
@@ -1370,6 +1500,8 @@ export function createDebugToolService({
             threshold: { type: 'number' },
           },
         },
+        // 逐 action 的完整定义与五工具 tools/list oneOf、后端校验同源（单一事实来源）。
+        ...DEBUG_FIVE_TOOL_ACTIONS,
         bounds: {
           maxEvents: { minimum: 4, maximum: 4096 },
           durationMs: { minimum: 1000, maximum: 600000 },
@@ -1381,6 +1513,7 @@ export function createDebugToolService({
           maxItems: { minimum: 1, maximum: 32 },
           maxBytes: { minimum: 4, maximum: 4096 },
         },
+        probeEnumerationStates: DEBUG_PROBE_ENUMERATION_STATES,
       },
       symbols: {
         elf: record?.elf === null || record?.elf === undefined
@@ -1405,25 +1538,55 @@ export function createDebugToolService({
 
   /* ───────────────────────── debug_session ───────────────────────── */
 
+  /**
+   * 探针枚举结果归一：默认枚举器返回 `{matched, authorized, unauthorized, unrecognized}`；
+   * 测试/旧注入枚举器返回数组时视为已授权探针（matched=authorized）。
+   */
+  function enumerationParts(result) {
+    if (Array.isArray(result)) {
+      return { matched: result, authorized: result, unauthorized: [], unrecognized: 0 };
+    }
+    if (isPlainObject(result)) {
+      const authorized = Array.isArray(result.authorized)
+        ? result.authorized
+        : (Array.isArray(result.probes) ? result.probes : []);
+      const matched = Array.isArray(result.matched) ? result.matched : authorized;
+      const authorizedRefs = new Set(authorized.map((entry) => textOf(entry?.probeRef)).filter((value) => value !== null));
+      const unauthorized = Array.isArray(result.unauthorized)
+        ? result.unauthorized
+        : matched.filter((entry) => !authorizedRefs.has(textOf(entry?.probeRef)));
+      return {
+        matched,
+        authorized,
+        unauthorized,
+        unrecognized: Number.isInteger(result.unrecognized) ? result.unrecognized : 0,
+      };
+    }
+    return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
+  }
+
+  /** 系统只读枚举：serialport.list() 不打开端口、不启动 OpenOCD；默认关闭时不 import 原生模块。 */
+  async function listSystemSerialPorts() {
+    if (typeof listSerialPorts === 'function') return listSerialPorts();
+    const { SerialPort } = await import('serialport');
+    return SerialPort.list();
+  }
+
   async function defaultEnumerateProbes({ scope }) {
-    if (!active) return [];
-    // 只读系统枚举：serialport.list() 不打开端口、不启动 OpenOCD；动态 import 避免
-    // 默认关闭时把原生串口模块带进启动路径。
+    if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
     try {
-      const { SerialPort } = await import('serialport');
-      const ports = await SerialPort.list();
+      const ports = await listSystemSerialPorts();
       const grants = grantsNow();
-      const candidates = ports.filter(port => String(port.vendorId).toUpperCase() === '303A'
+      const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === '303A'
         && String(port.productId) === '1001' && textOf(port.path) !== null);
-      return candidates.filter(port => {
+      const matched = candidates.filter(port => {
         const mac = textOf(port.serialNumber)?.toUpperCase();
         if (!mac || !MAC_PATTERN.test(mac)) return false;
         // 在授权过滤和展示截断之前判重，不能隐藏歧义后再认领目标。
-        if (candidates.filter(other => other.path === port.path
-          || textOf(other.serialNumber)?.toUpperCase() === mac).length !== 1) return false;
-        return grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
-          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
-      }).map((port) => ({
+        return candidates.filter(other => other.path === port.path
+          || textOf(other.serialNumber)?.toUpperCase() === mac).length === 1;
+      });
+      const toProbe = (port) => ({
         probeRef: `usb-serial:${port.path}`,
         kind: 'usb-serial-function',
         locator: port.path,
@@ -1432,23 +1595,57 @@ export function createDebugToolService({
         serialNumber: port.serialNumber ?? null,
         recognized: true,
         identitySource: 'usb-serial-number',
-      }));
+      });
+      const authorized = [];
+      const unauthorized = [];
+      for (const port of matched) {
+        const mac = textOf(port.serialNumber).toUpperCase();
+        const allowed = grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
+          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
+        (allowed ? authorized : unauthorized).push(toProbe(port));
+      }
+      return {
+        matched: matched.map(toProbe),
+        authorized,
+        unauthorized,
+        unrecognized: candidates.length - matched.length,
+      };
     } catch {
-      return [];
+      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
     }
+  }
+
+  /** 已知 ESP32-S3 目标会话当前离线/深睡：用串口会话状态把「目标离线」与「无探针」分开。 */
+  function offlineTargetOf(scope) {
+    if (serial === null || typeof serial.listSessions !== 'function') return null;
+    let list = [];
+    try { list = serial.listSessions({ scope }) ?? []; } catch { return null; }
+    const matches = (Array.isArray(list) ? list : []).filter((entry) => {
+      if (entry === null || typeof entry !== 'object') return false;
+      if (entry.sessionType !== undefined && entry.sessionType !== 'serial') return false;
+      const identity = `${entry.stableId ?? ''} ${entry.path ?? ''}`;
+      if (!/303A/i.test(identity) || !/1001/i.test(identity)) return false;
+      return entry.presence === 'offline' || entry.state === 'error';
+    });
+    if (matches.length === 0) return null;
+    const target = matches[0];
+    return {
+      sessionId: typeof target.id === 'string' ? target.id : null,
+      stableId: typeof target.stableId === 'string' ? target.stableId : null,
+      path: typeof target.path === 'string' ? target.path : null,
+      state: typeof target.state === 'string' ? target.state : null,
+      presence: typeof target.presence === 'string' ? target.presence : null,
+      lastSeen: Number.isFinite(target.lastSeen) ? target.lastSeen : null,
+      offlineSince: Number.isFinite(target.offlineSince) ? target.offlineSince : null,
+      reconnectAttempt: Number.isInteger(target.reconnectAttempt) ? target.reconnectAttempt : null,
+      sleepSuspected: target.state === 'open' && target.presence === 'offline',
+    };
   }
 
   async function actionProbes(ctx, params, scope) {
     const unknown = unknownKeyProblem(params, []);
     if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
-    let probes = [];
-    try {
-      probes = await enumerator({ scope, now });
-    } catch {
-      probes = [];
-    }
-    return debugOk({
+    const base = {
       source: 'system-enumeration',
       touchedHardware: false,
       startedOpenOcd: false,
@@ -1456,26 +1653,91 @@ export function createDebugToolService({
       capturedAt: now(),
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
-      probes: (Array.isArray(probes) ? probes : []).slice(0, 32),
-      unenumerated: (Array.isArray(probes) ? probes : []).length === 0 ? 'no-debug-probe-enumerated' : null,
       limitations: 'system enumeration only; HID/CMSIS-DAP debug interfaces may not appear here',
+    };
+    if (!active) {
+      // ① 调试门未启用：不调用枚举器（含注入/默认枚举），明确“未枚举”，不能读成无探针。
+      return debugOk({
+        ...base,
+        probes: [],
+        unenumerated: 'debug-disabled',
+        enumeration: {
+          executed: false,
+          state: 'debug-disabled',
+          reason: 'debug-disabled',
+          message: DEBUG_PROBE_ENUMERATION_STATES['debug-disabled'].meaning,
+          matched: 0,
+          authorized: 0,
+          unauthorized: 0,
+          unrecognized: 0,
+          target: null,
+          unauthorizedProbes: [],
+        },
+      });
+    }
+    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
+    let result = null;
+    let failure = null;
+    try {
+      result = await enumerator({ scope, now });
+    } catch (error) {
+      failure = error;
+    }
+    const parts = enumerationParts(result);
+    const failed = failure !== null || (isPlainObject(result) && result.failed === true);
+    const authorized = parts.authorized.slice(0, 32);
+    const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed
+      ? offlineTargetOf(scope)
+      : null;
+    let state;
+    let reason;
+    if (authorized.length > 0) {
+      state = 'connectable';
+      reason = null;
+    } else if (parts.matched.length > 0) {
+      state = 'unauthorized';
+      reason = 'probe-not-authorized';
+    } else if (offlineTarget !== null) {
+      state = 'target-offline';
+      reason = 'target-temporarily-offline';
+    } else {
+      state = 'no-probe';
+      reason = failed ? 'enumeration-failed' : 'no-debug-probe-enumerated';
+    }
+    const stateMeaning = DEBUG_PROBE_ENUMERATION_STATES[state].meaning;
+    return debugOk({
+      ...base,
+      probes: authorized,
+      unenumerated: state === 'connectable' ? null : reason,
+      enumeration: {
+        executed: true,
+        state,
+        reason,
+        message: failed && state === 'no-probe'
+          ? '只读枚举失败，无法确认探针是否存在（不是已确认无探针）'
+          : stateMeaning,
+        matched: parts.matched.length,
+        authorized: parts.authorized.length,
+        unauthorized: parts.unauthorized.length,
+        unrecognized: parts.unrecognized,
+        target: offlineTarget,
+        unauthorizedProbes: state === 'unauthorized'
+          ? parts.unauthorized.slice(0, 8).map((probe) => ({
+            probeRef: typeof probe?.probeRef === 'string' ? probe.probeRef : null,
+            kind: typeof probe?.kind === 'string' ? probe.kind : null,
+            locator: typeof probe?.locator === 'string' ? probe.locator : null,
+          }))
+          : [],
+        ...(failure === null ? {} : { error: failure?.message ?? String(failure) }),
+      },
     });
   }
 
   function validateOpenParams(params) {
-    const allowed = ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'open 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
-    if (textOf(params.deviceRef) === null) return debugError('invalid_argument', 'open 需要 deviceRef', { stage: 'validate', details: { reason: 'device-ref-required' } });
-    if (textOf(params.probeRef) === null) return debugError('invalid_argument', 'open 需要 probeRef', { stage: 'validate', details: { reason: 'probe-ref-required' } });
-    if (textOf(params.profileRef) === null) return debugError('invalid_argument', 'open 需要 profileRef', { stage: 'validate', details: { reason: 'profile-ref-required' } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'open', ...params });
+    if (problem !== null) return problem;
     if (textOf(params.profileRef) !== 'esp32s3') {
       return debugError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
-    }
-    const onClose = params.onClose ?? 'leave';
-    if (!['leave', 'resume_if_host_paused'].includes(onClose)) {
-      return debugError('invalid_argument', 'onClose 必须是 leave / resume_if_host_paused', { stage: 'validate', details: { reason: 'on-close-invalid' } });
     }
     if (params.grantRef !== undefined && textOf(params.grantRef) === null) {
       return debugError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
@@ -1517,13 +1779,13 @@ export function createDebugToolService({
   async function resolveProbeBinding(params, scope, target) {
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
-    let probes = [];
+    let result = null;
     try {
-      probes = await enumerator({ scope, now });
+      result = await enumerator({ scope, now });
     } catch {
-      probes = [];
+      result = null;
     }
-    const list = Array.isArray(probes) ? probes : [];
+    const list = enumerationParts(result).authorized;
     const matches = list.filter((entry) => textOf(entry?.probeRef) === probeRef);
     if (matches.length === 0) {
       return {
@@ -2098,9 +2360,8 @@ export function createDebugToolService({
   }
 
   async function actionState(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'refresh'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'state', ...params });
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
@@ -2177,9 +2438,8 @@ export function createDebugToolService({
   }
 
   async function actionCapabilities(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'capabilities', ...params });
+    if (problem !== null) return problem;
     let record = null;
     if (params.sessionId !== undefined) {
       const found = recordOf(params, scope);
@@ -2217,11 +2477,9 @@ export function createDebugToolService({
   }
 
   async function actionClose(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'reason'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'close', ...params });
+    if (problem !== null) return problem;
     const id = textOf(params.sessionId);
-    if (id === null) return debugError('invalid_argument', 'close 需要 sessionId', { stage: 'validate', details: { reason: 'session-id-required' } });
     const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
     if (record === null) return debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
     if (record.projectKey !== scope.projectKey) return debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
@@ -2928,9 +3186,8 @@ export function createDebugToolService({
   }
 
   async function actionInspectRead(ctx, params, scope) {
-    const allowed = ['snapshotId', 'sessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_inspect', { action: 'read', ...params });
+    if (problem !== null) return problem;
     const normalized = normalizeItems(params.items);
     if (normalized.failure !== undefined) return normalized.failure;
     const snapshotId = textOf(params.snapshotId);
@@ -3185,10 +3442,8 @@ export function createDebugToolService({
   }
 
   async function actionCapture(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'capture 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
@@ -3210,19 +3465,14 @@ export function createDebugToolService({
     const captureClosing = closingProblem(record);
     if (captureClosing !== null) return captureClosing;
     if (!active) return disabledFailure();
-    const core = params.core === undefined ? 0 : params.core;
-    if (!Number.isInteger(core) || core < 0 || core > 1) {
-      return debugError('invalid_argument', 'core 必须是 0 或 1', { stage: 'validate', details: { reason: 'core-invalid', core } });
-    }
-    if (core !== 0) return debugError('unsupported', 'CPU1 未确认可达，不能采集', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    const core = debugControlValue('capture', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
       return debugError('stale_session', 'runId 不匹配', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
       return debugError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
-    const resume = params.resume ?? 'if_running';
-    if (resume !== 'if_running') return debugError('invalid_argument', 'resume 必须是 if_running', { stage: 'validate', details: { reason: 'resume-policy-unsupported' } });
+    const resume = debugControlValue('capture', params, 'resume');
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control,
       action: 'capture',
@@ -3236,14 +3486,9 @@ export function createDebugToolService({
     const normalized = normalizeInclude(params, record);
     if (normalized.failure !== undefined) return normalized.failure;
     const plan = normalized.plan;
-    const maxPauseMs = Number.isInteger(params.maxPauseMs) ? params.maxPauseMs : DEBUG_LIMITS.pauseBudgetDefaultMs;
-    if (maxPauseMs < 50 || maxPauseMs > DEBUG_LIMITS.pauseBudgetMaxMs) {
-      return debugError('invalid_argument', `maxPauseMs 必须是 50–${DEBUG_LIMITS.pauseBudgetMaxMs}`, { stage: 'validate', details: { reason: 'pause-budget' } });
-    }
-    const maxItems = Number.isInteger(params.maxItems) ? params.maxItems : DEBUG_LIMITS.maxItems;
-    if (maxItems < 1 || maxItems > DEBUG_LIMITS.maxItems) return debugError('invalid_argument', 'maxItems 超限', { stage: 'validate', details: { reason: 'items-limit' } });
-    const maxBytes = Number.isInteger(params.maxBytes) ? params.maxBytes : DEBUG_LIMITS.maxCaptureBytes;
-    if (maxBytes < 4 || maxBytes > DEBUG_LIMITS.maxCaptureBytes) return debugError('invalid_argument', 'maxBytes 超限', { stage: 'validate', details: { reason: 'bytes-limit' } });
+    const maxPauseMs = debugControlValue('capture', params, 'maxPauseMs');
+    const maxItems = debugControlValue('capture', params, 'maxItems');
+    const maxBytes = debugControlValue('capture', params, 'maxBytes');
     // S4：实际传入的 maxItems/maxBytes 在暂停前核对；必需项本身就超限时直接拒绝，不 halt。
     if (plan.requiredItems > maxItems || plan.requiredBytes > maxBytes) {
       return debugError('invalid_argument', `capture 预算不足：必需 ${plan.requiredItems} 项/${plan.requiredBytes} 字节，超过 maxItems=${maxItems}/maxBytes=${maxBytes}`, {
@@ -3526,10 +3771,8 @@ export function createDebugToolService({
   }
 
   async function actionHalt(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'halt 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
@@ -3537,8 +3780,7 @@ export function createDebugToolService({
     const haltClosing = closingProblem(record);
     if (haltClosing !== null) return haltClosing;
     if (!active) return disabledFailure();
-    const core = params.core === undefined ? 0 : params.core;
-    if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'halt 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    const core = debugControlValue('halt', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
       return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
@@ -3582,10 +3824,8 @@ export function createDebugToolService({
   }
 
   async function actionResume(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'resume 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
@@ -3593,8 +3833,7 @@ export function createDebugToolService({
     const resumeClosing = closingProblem(record);
     if (resumeClosing !== null) return resumeClosing;
     if (!active) return disabledFailure();
-    const core = params.core === undefined ? 0 : params.core;
-    if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'resume 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    const core = debugControlValue('resume', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
       return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
@@ -3662,12 +3901,9 @@ export function createDebugToolService({
     });
   }
 
-  function parseControlTarget(params, scope, allowed, { verb, requestIdRequired = true } = {}) {
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return { failure: debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } }) };
-    if (requestIdRequired && textOf(params.requestId) === null) {
-      return { failure: debugError('invalid_argument', `${verb} 需要 requestId`, { stage: 'validate', details: { reason: 'request-id-required' } }) };
-    }
+  function parseControlTarget(params, scope, { action, verb } = {}) {
+    const problem = controlProblemOf(params);
+    if (problem !== null) return { failure: problem };
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return { failure: found.failure };
     const record = found.record;
@@ -3678,25 +3914,16 @@ export function createDebugToolService({
     if (params.runId !== undefined && params.runId !== record.runId) {
       return { failure: debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } }) };
     }
-    const core = params.core === undefined ? 0 : params.core;
-    if (core !== 0) {
-      return { failure: debugError(core === 1 ? 'unsupported' : 'invalid_argument', `${verb} 只支持 CPU0`, { stage: 'preflight', details: { reason: 'core-not-examined', core } }) };
-    }
+    const core = debugControlValue(action, params, 'core');
     return { record, core };
   }
 
   async function actionReset(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'], { verb: 'reset' });
+    const pre = parseControlTarget(params, scope, { action: 'reset', verb: 'reset' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
-    const resetType = textOf(params.resetType ?? params.type);
-    if (resetType === null || !['halt', 'run', 'init'].includes(resetType)) {
-      return debugError('invalid_argument', 'reset 需要 resetType: halt | run | init', { stage: 'validate', details: { reason: 'reset-type-invalid', resetType } });
-    }
+    const resetType = textOf(debugControlValue('reset', params, 'resetType'));
     const expectedState = params.expectedState === undefined ? null : textOf(params.expectedState);
-    if (expectedState !== null && !['halted', 'running', 'unknown'].includes(expectedState)) {
-      return debugError('invalid_argument', 'expectedState 必须是 halted / running / unknown', { stage: 'validate', details: { reason: 'expected-state-invalid' } });
-    }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'reset', deviceId: record.deviceId, impact: 'reset',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3764,18 +3991,10 @@ export function createDebugToolService({
   }
 
   async function actionStep(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'], { verb: 'step' });
+    const pre = parseControlTarget(params, scope, { action: 'step', verb: 'step' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
-    const level = textOf(params.level ?? params.stepLevel) ?? 'instruction';
-    if (level === 'source') {
-      return debugError('unsupported', '源码级 step 需要 DWARF 行表，当前未解析；拒绝静默降级为指令级', {
-        stage: 'preflight', executed: false, details: { reason: 'source-level-step-requires-dwarf', level },
-      });
-    }
-    if (level !== 'instruction') {
-      return debugError('invalid_argument', 'level 必须是 instruction 或 source', { stage: 'validate', details: { reason: 'step-level-invalid', level } });
-    }
+    const level = textOf(debugControlValue('step', params, 'level')) ?? 'instruction';
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
       return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
@@ -3822,19 +4041,14 @@ export function createDebugToolService({
   }
 
   async function actionBreakpointSet(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'], { verb: 'breakpoint_set' });
+    const pre = parseControlTarget(params, scope, { action: 'breakpoint_set', verb: 'breakpoint_set' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const address = textOf(params.address);
-    const length = Number.isInteger(params.length) ? params.length : 4;
+    const length = debugControlValue('breakpoint_set', params, 'length');
     const problem = breakpointAddressProblem(address, length);
     if (problem !== null) return debugError('invalid_argument', `断点地址无效：${problem}`, { stage: 'validate', details: { reason: 'breakpoint-address-invalid', problem } });
-    const type = textOf(params.type ?? params.kind) ?? 'hw';
-    if (type !== 'hw') {
-      return debugError('unsupported', '只允许硬件断点；软件断点会改写内存数据', {
-        stage: 'preflight', executed: false, details: { reason: 'software-breakpoint-not-allowed', type },
-      });
-    }
+    const type = textOf(debugControlValue('breakpoint_set', params, 'type')) ?? 'hw';
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3876,11 +4090,10 @@ export function createDebugToolService({
   }
 
   async function actionBreakpointRemove(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'], { verb: 'breakpoint_remove' });
+    const pre = parseControlTarget(params, scope, { action: 'breakpoint_remove', verb: 'breakpoint_remove' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const handle = textOf(params.handle);
-    if (handle === null) return debugError('invalid_argument', 'breakpoint_remove 需要 handle', { stage: 'validate', details: { reason: 'handle-required' } });
     const owned = record.breakpoints.get(handle) ?? null;
     if (owned === null) return debugError('invalid_argument', `没有自有断点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
     const auth = requireGrant(ctx, params, scope, {
@@ -3919,24 +4132,13 @@ export function createDebugToolService({
   }
 
   async function actionWatchpointSet(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'], { verb: 'watchpoint_set' });
+    const pre = parseControlTarget(params, scope, { action: 'watchpoint_set', verb: 'watchpoint_set' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const address = textOf(params.address);
-    const length = Number.isInteger(params.length) ? params.length : Number.isInteger(params.width) ? params.width : 4;
-    if (typeof address !== 'string' || !/^0x[0-9a-fA-F]+$/.test(address)) {
-      return debugError('invalid_argument', 'watchpoint address 必须是 hex (0x...)', { stage: 'validate', details: { reason: 'watchpoint-address-invalid' } });
-    }
-    if (![1, 2, 4].includes(length)) return debugError('invalid_argument', 'watchpoint length 必须是 1/2/4', { stage: 'validate', details: { reason: 'watchpoint-length-invalid' } });
-    const value = Number.parseInt(address.slice(2), 16);
-    if (!Number.isSafeInteger(value) || value % length !== 0) {
-      return debugError('invalid_argument', `watchpoint address 必须对齐到 ${length}`, { stage: 'validate', details: { reason: 'watchpoint-alignment' } });
-    }
-    let access = textOf(params.access ?? params.type) ?? 'w';
+    const length = debugControlValue('watchpoint_set', params, 'length');
+    let access = textOf(debugControlValue('watchpoint_set', params, 'access')) ?? 'w';
     if (access === 'rw') access = 'a';
-    if (!['r', 'w', 'a'].includes(access)) {
-      return debugError('invalid_argument', 'watchpoint access 必须是 r / w / a', { stage: 'validate', details: { reason: 'watchpoint-access-invalid' } });
-    }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'watchpoint', deviceId: record.deviceId, impact: 'watchpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3978,11 +4180,10 @@ export function createDebugToolService({
   }
 
   async function actionWatchpointRemove(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'], { verb: 'watchpoint_remove' });
+    const pre = parseControlTarget(params, scope, { action: 'watchpoint_remove', verb: 'watchpoint_remove' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const handle = textOf(params.handle);
-    if (handle === null) return debugError('invalid_argument', 'watchpoint_remove 需要 handle', { stage: 'validate', details: { reason: 'handle-required' } });
     const owned = record.watchpoints.get(handle) ?? null;
     if (owned === null) return debugError('invalid_argument', `没有自有观察点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
     const auth = requireGrant(ctx, params, scope, {
@@ -4020,31 +4221,46 @@ export function createDebugToolService({
     });
   }
 
-  function actionControlPlan(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'core', 'include', 'actionName'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+  async function actionControlPlan(ctx, params, scope) {
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     let record = null;
     if (params.sessionId !== undefined) {
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
     }
+    const actionName = debugControlValue('plan', params, 'actionName');
+    let includePlan = null;
+    if (params.include !== undefined) {
+      if (actionName !== 'capture') {
+        return debugError('invalid_argument', 'include 只适用于 capture 计划', {
+          stage: 'validate', details: { reason: 'include-not-applicable', actionName },
+        });
+      }
+      const normalized = normalizeInclude(params, record);
+      if (normalized.failure !== undefined) return normalized.failure;
+      includePlan = normalized.plan;
+    }
+    const warning = await preflightOnlineWindow(ctx, scope, actionName, DEBUG_CONTROL_ESTIMATED_DURATION_MS[actionName] ?? 0);
     return debugOk({
       action: 'plan',
       planId: `ctrl-plan-${now()}`,
       executable: false,
       note: 'plan 只计算影响/能力/权限，不触碰硬件；计划号不能替代授权',
+      ...(warning === null ? {} : { warning, warnings: [warning] }),
+      actionName,
       session: record === null ? null : { sessionId: record.session.sessionId, generation: record.generation, runId: record.runId },
+      include: includePlan,
       impact: {
-        changesExecution: params.actionName === 'capture' || params.actionName === undefined ? 'halt-then-resume-if-running' : String(params.actionName),
+        changesExecution: actionName === 'capture' ? 'halt-then-resume-if-running' : actionName,
         writesMemory: false,
         writesFlash: false,
         affectsOtherCore: false,
         pauseBudgetMs: DEBUG_LIMITS.pauseBudgetDefaultMs,
       },
       required: {
-        authorization: params.actionName === 'capture'
+        authorization: actionName === 'capture'
           ? 'grantRef action=capture'
           : 'grantRef action=<control verb> for state-changing actions',
         capabilities: ['cpu0 examined', 'target state readable'],
@@ -4110,14 +4326,9 @@ export function createDebugToolService({
 
   async function actionTrace(ctx, params, scope) {
     const action = params.action;
-    const startKeys = ['action', 'requestId', 'sessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs', 'grantRef'];
-    const readKeys = ['action', 'traceId', 'after', 'limit'];
-    const statusKeys = ['action', 'traceId'];
-    const allowed = action === 'start' ? startKeys : action === 'read' ? readKeys : statusKeys;
-    const unknown = unknownKeyProblem(params, allowed.slice(1));
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_trace', params);
+    if (problem !== null) return problem;
     if (action === 'start') {
-      if (textOf(params.requestId) === null) return debugError('invalid_argument', 'trace.start 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       const record = found.record;
@@ -4619,9 +4830,8 @@ export function createDebugToolService({
   }
 
   async function actionExperimentPlan(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_experiment', { action: 'plan', ...params });
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
@@ -4739,15 +4949,12 @@ export function createDebugToolService({
   async function actionExperiment(ctx, params, scope) {
     const action = params.action;
     if (action === 'plan') return actionExperimentPlan(ctx, params, scope);
-    const allowed = action === 'start'
-      ? ['planId', 'sessionId', 'generation', 'grantRef', 'requestId']
-      : action === 'result'
-        ? ['experimentId', 'planId']
-        : ['planId', 'experimentId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_experiment', params);
+    if (problem !== null) return problem;
+    if (action === 'start' && textOf(params.planId) === null) {
+      return debugError('invalid_argument', 'start 需要 planId/experimentId', { stage: 'validate', details: { reason: 'plan-id-required' } });
+    }
     const idParam = textOf(params.experimentId ?? params.planId);
-    if (idParam === null) return debugError('invalid_argument', `${action} 需要 planId/experimentId`, { stage: 'validate', details: { reason: 'plan-id-required' } });
     const existingExperiment = experiments.get(idParam)
       ?? [...experiments.values()].find((entry) => entry.planId === idParam) ?? null;
     const planId = existingExperiment?.planId ?? idParam;
@@ -5020,7 +5227,7 @@ export function createDebugToolService({
         case 'debug_inspect':
           return await actionInspectRead(ctx, source, scoped.scope);
         case 'debug_control':
-          if (verb === 'plan') return actionControlPlan(ctx, source, scoped.scope);
+          if (verb === 'plan') return await actionControlPlan(ctx, source, scoped.scope);
           if (verb === 'capture') return await actionCapture(ctx, source, scoped.scope);
           if (verb === 'halt') return await actionHalt(ctx, source, scoped.scope);
           if (verb === 'resume') return await actionResume(ctx, source, scoped.scope);
