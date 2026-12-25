@@ -230,7 +230,7 @@ impl SerialConfigPatch {
             && self.flow.is_none()
     }
 
-    /// 拼进 `serial.configure` 的 `{...}` 字段串（不含外层花括号，不含 sessionId）。
+    /// 拼进 `serial.configure` 的 `{...}` 字段串（不含外层花括号，不含 devSessionId）。
     pub(crate) fn json_fields(&self) -> String {
         let mut fields: Vec<String> = Vec::new();
         if let Some(rate) = self.baud_rate {
@@ -252,10 +252,10 @@ impl SerialConfigPatch {
     }
 }
 
-/// 构造 `serial.configure` 参数（sessionId + 增量字段）。
+/// 构造 `serial.configure` 参数（devSessionId + 增量字段）。
 pub(crate) fn serial_configure_params(session_id: &str, patch: &SerialConfigPatch) -> String {
     format!(
-        "{{\"sessionId\":\"{}\",{}}}",
+        "{{\"devSessionId\":\"{}\",{}}}",
         json_escape(session_id),
         patch.json_fields()
     )
@@ -794,7 +794,7 @@ fn run_commands(
                 let id = json_escape(&id);
                 match &op {
                     Op::OpenJson(json) => rpc(h,p,t,"serial.open",json),
-                    Op::Write(data) => rpc(h,p,t,"serial.write",&format!(r#"{{"sessionId":"{id}","encoding":"base64","data":"{data}"}}"#)),
+                    Op::Write(data) => rpc(h,p,t,"serial.write",&format!(r#"{{"devSessionId":"{id}","encoding":"base64","data":"{data}"}}"#)),
                 }
             });
             if matches!(op,Op::OpenJson(_)) && result.is_ok() {
@@ -828,25 +828,25 @@ fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
         HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } => unreachable!(),
         HostCommand::Activate(target) => {
             let params = match target {
-                Some(id) => format!("{{\"sessionId\":\"{}\"}}", json_escape(&id)),
-                None => "{\"sessionId\":null}".to_string(),
+                Some(id) => format!("{{\"devSessionId\":\"{}\"}}", json_escape(&id)),
+                None => "{\"devSessionId\":null}".to_string(),
             };
             rpc(&ep.host, ep.port, &ep.token, "sessions.activate", &params).map(|_| ())
         }
         HostCommand::Rename { session_id, name } => {
             let params = format!(
-                "{{\"sessionId\":\"{}\",\"name\":\"{}\"}}",
+                "{{\"devSessionId\":\"{}\",\"name\":\"{}\"}}",
                 json_escape(&session_id),
                 json_escape(&name)
             );
             rpc(&ep.host, ep.port, &ep.token, "sessions.rename", &params).map(|_| ())
         }
         HostCommand::Close { session_id } => {
-            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(&session_id));
+            let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(&session_id));
             rpc(&ep.host, ep.port, &ep.token, "sessions.close", &params).map(|_| ())
         }
         HostCommand::Retry { session_id } => {
-            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(&session_id));
+            let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(&session_id));
             rpc(&ep.host, ep.port, &ep.token, "sessions.retry", &params).map(|_| ())
         }
     }
@@ -864,7 +864,7 @@ fn session_edit_rpc(
     let mut last = Json::Null;
     if let Some(name) = name {
         let params = format!(
-            "{{\"sessionId\":\"{}\",\"name\":\"{}\"}}",
+            "{{\"devSessionId\":\"{}\",\"name\":\"{}\"}}",
             json_escape(session_id),
             json_escape(&name)
         );
@@ -890,7 +890,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
     use crate::ssh::Op;
     let (h, p, t) = (&ep.host, ep.port, &ep.token);
     let sid = json_escape(&id);
-    let params = format!(r#"{{"sessionId":"{sid}"}}"#);
+    let params = format!(r#"{{"devSessionId":"{sid}"}}"#);
     let (name, result) = match op {
         Op::Open(options) => ("连接", rpc(h, p, t, "ssh.open", &options.0)),
         Op::Write(bytes) => (
@@ -900,7 +900,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 p,
                 t,
                 "ssh.write",
-                &format!(r#"{{"sessionId":"{sid}","data":"{bytes}","encoding":"base64"}}"#),
+                &format!(r#"{{"devSessionId":"{sid}","data":"{bytes}","encoding":"base64"}}"#),
             ),
         ),
         Op::Exec(cmd) => (
@@ -911,7 +911,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 t,
                 "ssh.exec",
                 &format!(
-                    r#"{{"sessionId":"{sid}","command":"{}","timeoutMs":6000,"maxChars":4096}}"#,
+                    r#"{{"devSessionId":"{sid}","command":"{}","timeoutMs":6000,"maxChars":4096}}"#,
                     json_escape(&cmd)
                 ),
             ),
@@ -923,7 +923,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 p,
                 t,
                 "ssh.snapshot",
-                &format!(r#"{{"sessionId":"{sid}","maxRows":40,"maxChars":8192}}"#),
+                &format!(r#"{{"devSessionId":"{sid}","maxRows":40,"maxChars":8192}}"#),
             ),
         ),
         Op::Read => (
@@ -933,7 +933,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 p,
                 t,
                 "ssh.read",
-                &format!(r#"{{"sessionId":"{sid}","mode":"transcript","limit":20}}"#),
+                &format!(r#"{{"devSessionId":"{sid}","mode":"transcript","limit":20}}"#),
             ),
         ),
         Op::Wait => (
@@ -943,7 +943,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 p,
                 t,
                 "ssh.wait",
-                &format!(r#"{{"sessionId":"{sid}","timeoutMs":2000}}"#),
+                &format!(r#"{{"devSessionId":"{sid}","timeoutMs":2000}}"#),
             ),
         ),
         Op::Interrupt => ("中断", rpc(h, p, t, "ssh.interrupt", &params)),
@@ -954,7 +954,7 @@ fn ssh_rpc(ep: &Endpoint, id: String, op: crate::ssh::Op, tx: &EventSink) {
                 p,
                 t,
                 "ssh.resize",
-                &format!(r#"{{"sessionId":"{sid}","cols":{cols},"rows":{rows}}}"#),
+                &format!(r#"{{"devSessionId":"{sid}","cols":{cols},"rows":{rows}}}"#),
             ),
         ),
         Op::Guard => ("守卫", rpc(h, p, t, "ssh.guard.get", "{}")),
@@ -2293,7 +2293,7 @@ fn b6_read_params(
     max_bytes: Option<u64>,
     project_key: &Option<String>,
 ) -> String {
-    let mut parts = vec![format!("\"sessionId\":\"{}\"", json_escape(session_id))];
+    let mut parts = vec![format!("\"devSessionId\":\"{}\"", json_escape(session_id))];
     if let Some(directory) = directory_name {
         parts.push(format!("\"directoryName\":\"{}\"", json_escape(directory)));
     }
@@ -2355,11 +2355,11 @@ fn b6_rpc(ep: &Endpoint, request: &B6Request) -> B6Outcome {
             rpc_envelope(host, port, token, "logs.prune", &params, timeout)
         }
         B6Op::SshArchiveGet { session_id } => {
-            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(session_id));
+            let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(session_id));
             rpc_envelope(host, port, token, "ssh.archive.get", &params, timeout)
         }
         B6Op::SshArchiveNow { session_id } => {
-            let params = format!("{{\"sessionId\":\"{}\"}}", json_escape(session_id));
+            let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(session_id));
             rpc_envelope(host, port, token, "ssh.archive.now", &params, timeout)
         }
     };
@@ -3223,11 +3223,11 @@ mod readonly_guard {
         assert_eq!(super::b6_project_params(&None), "{}");
         assert_eq!(
             super::b6_read_params("s1", Some("dir-1"), Some(100), Some(4096), &Some("p".to_string())),
-            r#"{"sessionId":"s1","directoryName":"dir-1","offsetBytes":100,"maxBytes":4096,"projectKey":"p"}"#
+            r#"{"devSessionId":"s1","directoryName":"dir-1","offsetBytes":100,"maxBytes":4096,"projectKey":"p"}"#
         );
         assert_eq!(
             super::b6_read_params("s1", None, None, None, &None),
-            r#"{"sessionId":"s1"}"#
+            r#"{"devSessionId":"s1"}"#
         );
         assert_eq!(
             super::b6_prune_params(&Some("p".to_string()), None, None, true),
@@ -3792,12 +3792,12 @@ mod r1_review_fixes {
         );
         assert_eq!(
             super::serial_configure_params("s\"1", &patch),
-            r#"{"sessionId":"s\"1","baudRate":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"rtscts"}"#
+            r#"{"devSessionId":"s\"1","baudRate":115200,"dataBits":7,"parity":"even","stopBits":2,"flow":"rtscts"}"#
         );
         let only_baud = super::SerialConfigPatch { baud_rate: Some(9600), ..Default::default() };
         assert_eq!(
             super::serial_configure_params("s1", &only_baud),
-            r#"{"sessionId":"s1","baudRate":9600}"#
+            r#"{"devSessionId":"s1","baudRate":9600}"#
         );
     }
 
@@ -3873,7 +3873,7 @@ mod r1_review_fixes {
         let second = parse_json(&seen[1]).expect("json2");
         assert_eq!(second.get("action").and_then(Json::as_str), Some("serial.configure"));
         let params = second.get("params").expect("params");
-        assert_eq!(params.get("sessionId").and_then(Json::as_str), Some("s1"));
+        assert_eq!(params.get("devSessionId").and_then(Json::as_str), Some("s1"));
         assert_eq!(params.get("baudRate").and_then(Json::as_f64), Some(230400.0));
         assert_eq!(params.get("parity").and_then(Json::as_str), Some("odd"));
         assert!(params.get("dataBits").is_none());
@@ -3904,10 +3904,10 @@ mod r1_review_fixes {
     fn b2_commands_send_exact_action_and_escaped_params() {
         let (action, params) = capture_command(HostCommand::Activate(Some("a\"b".to_string())));
         assert_eq!(action, "sessions.activate");
-        assert_eq!(params.get("sessionId").and_then(Json::as_str), Some("a\"b"));
+        assert_eq!(params.get("devSessionId").and_then(Json::as_str), Some("a\"b"));
         let (action, params) = capture_command(HostCommand::Activate(None));
         assert_eq!(action, "sessions.activate");
-        assert!(matches!(params.get("sessionId"), Some(Json::Null)));
+        assert!(matches!(params.get("devSessionId"), Some(Json::Null)));
         let (action, params) = capture_command(HostCommand::Rename {
             session_id: "s1".to_string(),
             name: "新 \"名\"\n".to_string(),

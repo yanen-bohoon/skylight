@@ -68,6 +68,7 @@ test('SerialLogService: closing a terminal records its transcript for History', 
     host: 'example.com',
     user: 'dev',
     origin: 'ai',
+    projectKey: 'proj-a',
   });
   assert.equal(session.id, 'ssh-1');
   assert.equal(await service.close('ssh-1', { scope: GLOBAL }), true);

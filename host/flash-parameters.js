@@ -16,7 +16,7 @@ export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'era
 /** 固件格式枚举。 */
 export const FLASH_FORMAT_VALUES = Object.freeze(['auto', 'bin', 'elf']);
 
-export const FLASH_TOOL_DESCRIPTION = 'Flash ESP32 BIN/ELF via the caller\'s persistent session: probe/plan/flash/erase/reset/history. Explicit sessionId or stableId+portPath pins the target; sha256 checked before execution; ELF is confirmed by project flash config + partition table, converted offline by elf2image into one complete app image for the confirmed app partition, and offset is rejected for ELF. Reports executed, exitCode/output, verification, device axis and outcome; retry.auto is always false. Example: serial_flash({project:"d",sessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}) → {ok,action,port}.';
+export const FLASH_TOOL_DESCRIPTION = 'Flash ESP32 BIN/ELF via the caller\'s persistent session: probe/plan/flash/erase/reset/history. Explicit devSessionId pins a serial session in the caller project; sha256 checked before execution; ELF is confirmed by project flash config + partition table, converted offline by elf2image into one complete app image for the confirmed app partition, and offset is rejected for ELF. Reports executed, exitCode/output, verification, device axis and outcome; retry.auto is always false. Example: serial_flash({devSessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}) → {ok,action,port}.';
 
 export const FLASH_PARAMETERS = Object.freeze({
   type: 'object',
@@ -30,15 +30,11 @@ export const FLASH_PARAMETERS = Object.freeze({
     },
     portPath: {
       type: 'string',
-      description: 'Optional explicit COM port of the target session; must match sessionId. Required with stableId when no session exists yet.',
+      description: 'Optional explicit COM port of the target session; must match devSessionId.',
     },
-    sessionId: {
+    devSessionId: {
       type: 'string',
-      description: 'Explicit session id in the caller project; pins the target. Alternative: stableId + portPath prepares/reuses a persistent session in the same project.',
-    },
-    stableId: {
-      type: 'string',
-      description: 'Strong device identity used with portPath to prepare/reuse a persistent session when sessionId is omitted.',
+      description: 'Explicit DevSession id in the caller project; pins the target. Required for target actions.',
     },
     firmwarePath: {
       type: 'string',

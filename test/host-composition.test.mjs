@@ -164,27 +164,27 @@ test('composition: every registered action reaches a real dependency (no *-unava
 
   // 参数一律给"合法但空"的形状：目的不是业务成功，而是**必须走到服务**、拿到契约内的码。
   const params = {
-    'sessions.get': { sessionId: 'serial-log-404' },
-    'sessions.activate': { sessionId: null },
-    'sessions.rename': { sessionId: 'serial-log-404', name: 'x' },
-    'sessions.close': { sessionId: 'serial-log-404' },
-    'sessions.retry': { sessionId: 'serial-log-404' },
-    'serial.open': {},
-    'serial.write': { sessionId: 'serial-log-404', data: 'x' },
-    'serial.read': { sessionId: 'serial-log-404' },
-    'serial.snapshot': { sessionId: 'serial-log-404' },
-    'serial.flash': { action: 'probe' },
-    'ssh.write': { sessionId: 'ssh-404', data: 'x' },
-    'ssh.exec': { sessionId: 'ssh-404', command: 'ls' },
-    'ssh.snapshot': { sessionId: 'ssh-404' },
-    'ssh.read': { sessionId: 'ssh-404', mode: 'screen' },
-    'ssh.wait': { sessionId: 'ssh-404', timeoutMs: 1 },
-    'ssh.interrupt': { sessionId: 'ssh-404' },
-    'ssh.resize': { sessionId: 'ssh-404', cols: 80, rows: 24 },
-    'logs.read': { sessionId: 'serial-log-404' },
-    'logs.prune': { days: 0, dryRun: true },
-    'ssh.archive.get': { sessionId: 'ssh-404' },
-    'ssh.archive.now': { sessionId: 'ssh-404' },
+    'sessions.get': { devSessionId: 'serial-log-404' },
+    'sessions.activate': { devSessionId: null },
+    'sessions.rename': { devSessionId: 'serial-log-404', name: 'x' },
+    'sessions.close': { devSessionId: 'serial-log-404' },
+    'sessions.retry': { devSessionId: 'serial-log-404' },
+    'serial.open': { projectKey: 'C:/work/a' },
+    'serial.write': { devSessionId: 'serial-log-404', data: 'x' },
+    'serial.read': { devSessionId: 'serial-log-404' },
+    'serial.snapshot': { devSessionId: 'serial-log-404' },
+    'serial.flash': { action: 'probe', projectKey: 'C:/work/a' },
+    'ssh.write': { devSessionId: 'ssh-404', data: 'x' },
+    'ssh.exec': { devSessionId: 'ssh-404', command: 'ls' },
+    'ssh.snapshot': { devSessionId: 'ssh-404' },
+    'ssh.read': { devSessionId: 'ssh-404', mode: 'screen' },
+    'ssh.wait': { devSessionId: 'ssh-404', timeoutMs: 1 },
+    'ssh.interrupt': { devSessionId: 'ssh-404' },
+    'ssh.resize': { devSessionId: 'ssh-404', cols: 80, rows: 24 },
+    'logs.read': { devSessionId: 'serial-log-404', projectKey: 'C:/work/a' },
+    'logs.prune': { days: 0, dryRun: true, projectKey: 'C:/work/a' },
+    'ssh.archive.get': { devSessionId: 'ssh-404', projectKey: 'C:/work/a' },
+    'ssh.archive.now': { devSessionId: 'ssh-404', projectKey: 'C:/work/a' },
     'ssh.profiles.update': { profileId: MISSING_PROFILE, patch: {} },
     'ssh.profiles.delete': { profileId: MISSING_PROFILE },
     'ssh.profiles.repair': { profileId: MISSING_PROFILE },
@@ -212,7 +212,7 @@ test('composition: every registered action reaches a real dependency (no *-unava
   assert.deepEqual(unavailable, [], `这些动作在真实组合根下回了 unavailable：${unavailable.join(', ')}`);
 
   // `ssh.open` 单独测：它需要一个档案或 host/user，不存在就是 ssh/* 的领域码，不是 unavailable。
-  const sshOpen = await dispatcher.dispatch({ action: 'ssh.open', params: { profileId: 'nope' }, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
+  const sshOpen = await dispatcher.dispatch({ action: 'ssh.open', params: { profileId: 'nope', projectKey: 'C:/work/a' }, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
   assert.equal(sshOpen.ok, false);
   assert.ok(String(sshOpen.error.code).startsWith('ssh/'), `ssh.open 必须回 ssh/* 领域码，实际 ${sshOpen.error.code}`);
 
@@ -223,10 +223,11 @@ test('composition: every registered action reaches a real dependency (no *-unava
 });
 
 test('composition: every ssh.profiles.* action reaches the real profile service (not *-unavailable)', async (t) => {
-  const { dispatcher } = await startHost(t);
+  const { rpc } = await startHost(t);
+  // ssh.profiles.* 已从公开动作面迁到仅壳可达的能力（/rpc + dispatchShell），经真 HTTP 路由验证。
   const dispatch = async (action, params) => {
-    const result = await dispatcher.dispatch({ action, params, client: { kind: 'shell', pid: process.pid } }, { token: ROOT_TOKEN });
-    return result.ok === true ? 'ok' : result.error.code;
+    const response = await rpc(action, params);
+    return response.body.ok === true ? 'ok' : response.body.error.code;
   };
 
   // §4.4 F 表：这 7 个动作**没有** `ssh/profile-service-unavailable` 这个码——服务装配好之后，
@@ -272,7 +273,8 @@ test('composition: every ssh.profiles.* action reaches the real profile service 
 
   // 变异红证：把 `profileCall` 的实参改回错序（多传一个标签、方法名落到 label 位），
   // 上面这 7 个断言必须立刻变红——它们不是"看着像在测"的空壳。
-  const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
+  // 退役族迁到仅壳能力后，7 个 ssh.profiles.* 的 profileCall 留在 retired-shell 驱动。
+  const source = readFileSync(path.join(ROOT, 'host/drivers/retired-shell.js'), 'utf8');
   assert.match(
     source,
     /async function profileCall\(ctx, method, key\)/u,
@@ -297,7 +299,7 @@ test('composition: a device-dependent action answers a contract code, never *-un
 
   // 给一个不存在的端口：统一持久会话必须保留离线 pending 会话（state=open,
   // presence=offline），不能退化成宽泛域错误——离线会话与日志是自动恢复的前提。
-  const missingPort = await rpc('serial.open', { path: 'COM__u10_does_not_exist__' });
+  const missingPort = await rpc('serial.open', { path: 'COM__u10_does_not_exist__', projectKey: 'C:/work/a' });
   assert.equal(missingPort.body.ok, true, JSON.stringify(missingPort.body.error));
   assert.equal(missingPort.body.value.session.state, 'open');
   assert.equal(missingPort.body.value.session.presence, 'offline');
@@ -364,7 +366,7 @@ test('composition: activity selection and async service results survive the real
   const { rpc, services } = await startHost(t);
 
   // `sessions.activate`：空机上把活动会话设为 null 是真服务的答案（不是 unavailable）。
-  const cleared = await rpc('sessions.activate', { sessionId: null });
+  const cleared = await rpc('sessions.activate', { devSessionId: null });
   assert.equal(cleared.body.ok, true, JSON.stringify(cleared.body.error));
   assert.deepEqual(cleared.body.value, { activeSessionId: null, unreadCleared: [] });
 

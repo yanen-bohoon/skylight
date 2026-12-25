@@ -14,7 +14,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  * 由文档文字转成可执行判据的规则集合（替代原先靠记忆与评审核对的条款）：
  * 1. SSH 守卫规则 ID 唯一、类别合法，且文档 SSH-COMMAND-GUARD.md 规则表与代码一一对应；
  * 2. docs/ARCHITECTURE.md 分层表登记的模块在代码中真实存在（防旧模块名残留）；
- * 3. MCP 工具面 17 个工具与动作面 41 个动作与代码冻结契约一致，所有工具必填 project；
+ * 3. MCP 工具面 17 个工具与动作面 30 个动作与代码冻结契约一致，所有工具必填 project；
  * 4. docs/MCP-TOOLS.md 中 12 个核心工具小节的参数表与 schema 参数集合一致（参数名不漂移）；
  * 5. README.md 不再宣称已被移除的 presencePolicy / autoReconnect 开关仍生效；
  * 6. 18KB 工具描述预算下 serial_open 的关键语义词不被压缩丢失（盲法消融中 3 个样本出现该回归）。
@@ -72,7 +72,7 @@ test('enforced: MCP tool surface and action surface match the frozen code contra
     'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
     'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',
   ]);
-  assert.equal(protocol.ACTION_LIST.length, 41, '动作面固定 41 个动作');
+  assert.equal(protocol.ACTION_LIST.length, 30, '动作面固定 30 个动作');
   assert.ok(face.TOOLS.every((t) => t.inputSchema.required.includes('project')), '所有工具必填 project');
   assert.equal(mcpProjectKeyProblem('uncategorized') !== null, true);
 });

@@ -346,7 +346,7 @@ serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | `serial_open` 返回的会话 id |
+| `devSessionId` | string | 是 | `serial_open` 返回的会话 id |
 | `text` | string | 是 | 要写的 UTF-8 文本，如 `"help\r\n"` |
 
 **返回**
@@ -373,7 +373,7 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | — | 会话 id |
+| `devSessionId` | string | 是 | — | 会话 id |
 | `cursor` | integer | 否 | — | 上一次的 `nextCursor`；省略表示读取全部保留行 |
 | `maxBytes` | integer | 否 | 8192 | 整行字节预算，1..1048576；归档模式同样作为页大小 |
 | `maxLines` | integer | 否 | — | 最多返回行数（>0），先于 `maxBytes` 生效；仅活跃会话行模式 |
@@ -445,7 +445,7 @@ serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | 会话 id |
+| `devSessionId` | string | 是 | 会话 id |
 
 **返回**
 
@@ -500,7 +500,7 @@ ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath":
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | SSH 会话 id |
+| `devSessionId` | string | 是 | SSH 会话 id |
 | `command` | string | 是 | 一行远端命令 |
 | `timeoutMs` | integer | 否 | 命令超时毫秒数 |
 
@@ -539,7 +539,7 @@ ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | SSH 会话 id |
+| `devSessionId` | string | 是 | SSH 会话 id |
 
 **返回**
 
@@ -566,7 +566,7 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
 | `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` / `"reset"` / `"history"` |
-| `sessionId` | string | 否 | — | 本项目内显式会话 id；锁定唯一目标。省略时必须给 `stableId` + `portPath` 离线预备/复用同身份会话，绝不隐式挑选默认或“最新”会话 |
+| `devSessionId` | string | 否 | — | 本项目内显式会话 id；锁定唯一目标。省略时必须给 `stableId` + `portPath` 离线预备/复用同身份会话，绝不隐式挑选默认或“最新”会话 |
 | `stableId` | string | 否 | — | 稳定设备身份（PnP 规范大小写不敏感、序列号精确）；无会话时与 `portPath` 成对提供 |
 | `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `sessionId` 同给时必须与会话路径一致；无会话离线预备时必填 |
 | `firmwarePath` | string | 条件 | — | 显式固件路径（裸 `.bin` 或 `.elf`）；`plan` / `dryRun` / `flash` 必填 |
@@ -683,7 +683,7 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `sessionId` | string | 二选一 | — | 目标会话 id |
+| `devSessionId` | string | 二选一 | — | 目标会话 id |
 | `stableId` | string | 二选一 | — | 目标设备的稳定 id（只找既有会话） |
 | `event` | string | 否 | `"online"` | `online` / `offline` / `ambiguous` / `suspended` / `line` |
 | `match` | object | `line` 必填 | — | 仅 `event:"line"` 可用：`{ contains: string }`，1..128 字符；非 line 事件传会拒绝 |
@@ -780,7 +780,7 @@ serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | — | 会话 id（活跃或已关闭都可） |
+| `devSessionId` | string | 是 | — | 会话 id（活跃或已关闭都可） |
 | `byteOffset` | integer | 否 | 0 | `raw.bin` 的**文件偏移**（不是逻辑流偏移） |
 | `maxBytes` | integer | 否 | 65536 | 1..1048576 |
 | `mode` | string | 否 | `"base64"` | `"base64"` 或 `"file"` |
@@ -1015,9 +1015,9 @@ unrecognized/target/unauthorizedProbes`；`touchedHardware:false`、
 |---|---|---|---|
 | `debug_session` | `probes` | 无 | 无 |
 | `debug_session` | `open` | `requestId,deviceRef,probeRef,profileRef` | `grantRef,elfRef,onClose(leave\|resume_if_host_paused)` |
-| `debug_session` | `state` | `sessionId` | `generation,refresh` |
+| `debug_session` | `state` | `devSessionId` | `generation,refresh` |
 | `debug_session` | `capabilities` | 无 | `sessionId,generation` |
-| `debug_session` | `close` | `sessionId` | `generation,reason` |
+| `debug_session` | `close` | `devSessionId` | `generation,reason` |
 | `debug_inspect` | `read` | `items` | `snapshotId,sessionId,generation,live,grantRef,runId,stopId` |
 | `debug_trace` | `start` | `requestId,sessionId,source,streamRef` | `generation,filter,durationMs,maxEvents,intervalMs,grantRef` |
 | `debug_trace` | `status` / `stop` | `traceId` | 无 |

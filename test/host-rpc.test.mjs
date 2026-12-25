@@ -25,7 +25,7 @@ const PORTS = [
 
 test('ports.list returns the catalog ports in the action success envelope', async () => {
   let observedOptions;
-  const { call } = actionHarness({
+  const { callShell: call } = actionHarness({
     services: {
       catalog: {
         list: async (options) => {
@@ -48,7 +48,7 @@ test('ports.list returns the catalog ports in the action success envelope', asyn
 });
 
 test('ports.list converts catalog failures into port/list-failed', async () => {
-  const { call } = actionHarness({
+  const { callShell: call } = actionHarness({
     services: {
       catalog: {
         list: async () => {
@@ -95,6 +95,7 @@ test('serial.open validates its payload and returns the opened session', async (
     kind: 'bridge',
     maxLines: 500,
     maxBytes: 65536,
+    projectKey: 'test-project',
   });
 
   assert.deepEqual(result, {
@@ -110,6 +111,7 @@ test('serial.open validates its payload and returns the opened session', async (
     channel: 'panel',
     maxLines: 500,
     maxBytes: 65536,
+    projectKey: 'test-project',
     scope: { level: 'global' },
   });
 });
@@ -142,6 +144,7 @@ test('serial.open forwards stableId and keeps the stable id in session info', as
     baudRate: 115200,
     kind: 'native',
     stableId: 'usb-stable-1',
+    projectKey: 'test-project',
   });
 
   assert.deepEqual(openedOptions, {
@@ -150,6 +153,7 @@ test('serial.open forwards stableId and keeps the stable id in session info', as
     kind: 'native',
     stableId: 'usb-stable-1',
     channel: 'panel',
+    projectKey: 'test-project',
     scope: { level: 'global' },
   });
   assert.deepEqual(result, {
@@ -204,6 +208,7 @@ test('serial.open forwards serial framing, flow, and signal options', async () =
     flow: 'rtscts',
     rts: true,
     dtr: true,
+    projectKey: 'test-project',
   });
 
   assert.deepEqual(openedOptions, {
@@ -217,6 +222,7 @@ test('serial.open forwards serial framing, flow, and signal options', async () =
     rts: true,
     dtr: true,
     channel: 'panel',
+    projectKey: 'test-project',
     scope: { level: 'global' },
   });
   assert.deepEqual(result, {
@@ -297,7 +303,7 @@ test('serial.open converts service failures into session/open-failed', async () 
     },
   });
 
-  const result = await call('serial.open', { path: 'COM3', baudRate: 115200 });
+  const result = await call('serial.open', { path: 'COM3', baudRate: 115200, projectKey: 'test-project' });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'session/open-failed');
@@ -318,7 +324,7 @@ test('serial.open passes through mapped port error codes', async () => {
     },
   });
 
-  const result = await call('serial.open', { path: 'COM3', baudRate: 115200 });
+  const result = await call('serial.open', { path: 'COM3', baudRate: 115200, projectKey: 'test-project' });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'port/busy');
@@ -340,12 +346,12 @@ test('sessions.close closes the matching session and reports missing sessions', 
     },
   });
 
-  assert.deepEqual(await call('sessions.close', { sessionId: 'session-1' }), {
+  assert.deepEqual(await call('sessions.close', { devSessionId: 'session-1' }), {
     ok: true,
     value: { sessionId: 'session-1', closed: true },
   });
 
-  const missing = await call('sessions.close', { sessionId: 'missing' });
+  const missing = await call('sessions.close', { devSessionId: 'missing' });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'session/not-found');
 
@@ -375,7 +381,7 @@ test('sessions.close keeps session/close-timeout and gives the panel actionable 
     },
   });
 
-  const result = await call('sessions.close', { sessionId: 'session-1' });
+  const result = await call('sessions.close', { devSessionId: 'session-1' });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'session/close-timeout');
   assert.match(result.error.message, /驱动仍握有串口句柄/);
@@ -473,15 +479,15 @@ test('serial.write decodes utf8, hex, base64, and byte arrays before delegating'
   });
 
   assert.deepEqual(
-    await call('serial.write', { sessionId: 's1', data: 'AT\r\n' }),
+    await call('serial.write', { devSessionId: 's1', data: 'AT\r\n' }),
     { ok: true, value: { sessionId: 's1', bytesWritten: 4 } },
   );
-  await call('serial.write', { sessionId: 's1', data: '410a', encoding: 'hex' });
+  await call('serial.write', { devSessionId: 's1', data: '410a', encoding: 'hex' });
   // 空白容忍来自工具侧那份更宽的实现：解码统一后动作面也认。
-  await call('serial.write', { sessionId: 's1', data: '41 0A', encoding: 'hex' });
-  await call('serial.write', { sessionId: 's1', data: 'QVQ=', encoding: 'base64' });
-  await call('serial.write', { sessionId: 's1', data: [0x41, 0x42, 0x43] });
-  await call('serial.write', { sessionId: 's1', data: '欢迎' });
+  await call('serial.write', { devSessionId: 's1', data: '41 0A', encoding: 'hex' });
+  await call('serial.write', { devSessionId: 's1', data: 'QVQ=', encoding: 'base64' });
+  await call('serial.write', { devSessionId: 's1', data: [0x41, 0x42, 0x43] });
+  await call('serial.write', { devSessionId: 's1', data: '欢迎' });
 
   assert.deepEqual(writes.map((entry) => entry.sessionId), ['s1', 's1', 's1', 's1', 's1', 's1']);
   assert.deepEqual(writes.map((entry) => entry.data.toString('hex')), [
@@ -512,21 +518,21 @@ test('serial.write rejects malformed payloads, invalid bytes, and oversized data
   const invalidPayloads = [
     null,
     {},
-    { sessionId: '   ', data: 'AT' },
-    { sessionId: 42, data: 'AT' },
+    { devSessionId: '   ', data: 'AT' },
+    { devSessionId: 42, data: 'AT' },
     { data: 'AT' },
-    { sessionId: 's1' },
-    { sessionId: 's1', data: '' },
-    { sessionId: 's1', data: [] },
-    { sessionId: 's1', data: 'abc', encoding: 'hex' },
-    { sessionId: 's1', data: 'zz', encoding: 'hex' },
-    { sessionId: 's1', data: 'abc', encoding: 'base64' },
-    { sessionId: 's1', data: 'AT', encoding: 'utf16' },
-    { sessionId: 's1', data: [0x41, 256] },
-    { sessionId: 's1', data: [-1] },
-    { sessionId: 's1', data: [1.5] },
-    { sessionId: 's1', data: 42 },
-    { sessionId: 's1', data: 'a'.repeat(1024 * 1024 + 1) },
+    { devSessionId: 's1' },
+    { devSessionId: 's1', data: '' },
+    { devSessionId: 's1', data: [] },
+    { devSessionId: 's1', data: 'abc', encoding: 'hex' },
+    { devSessionId: 's1', data: 'zz', encoding: 'hex' },
+    { devSessionId: 's1', data: 'abc', encoding: 'base64' },
+    { devSessionId: 's1', data: 'AT', encoding: 'utf16' },
+    { devSessionId: 's1', data: [0x41, 256] },
+    { devSessionId: 's1', data: [-1] },
+    { devSessionId: 's1', data: [1.5] },
+    { devSessionId: 's1', data: 42 },
+    { devSessionId: 's1', data: 'a'.repeat(1024 * 1024 + 1) },
   ];
 
   for (const payload of invalidPayloads) {
@@ -549,12 +555,12 @@ test('serial.write reports unknown sessions and service write failures', async (
     },
   });
 
-  const missing = await call('serial.write', { sessionId: 'missing', data: 'AT' });
+  const missing = await call('serial.write', { devSessionId: 'missing', data: 'AT' });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'session/not-found');
 
   const unavailable = actionHarness({ services: { sessions: {} } });
-  const noService = await unavailable.call('serial.write', { sessionId: 's1', data: 'AT' });
+  const noService = await unavailable.call('serial.write', { devSessionId: 's1', data: 'AT' });
   assert.equal(noService.ok, false);
   assert.equal(noService.error.code, 'session/write-failed');
 });
@@ -570,7 +576,7 @@ test('ports.list marks a port in use only while a serial session holds it', asyn
         ],
       },
     },
-  }).call;
+  }).callShell;
 
   const busy = await makeCall('connected')('ports.list', {});
   assert.equal(busy.value.ports[0].inUse, true);
@@ -611,6 +617,8 @@ test('ssh.open validates and forwards the frozen SSH options and returns the ses
     port: 2222,
     identityFile: 'C:\\keys\\id_ed25519',
     password: 'secret',
+    // D9：root 壳打开也必须显式给项目键；不进入 ssh-connect 的冻结选项键。
+    projectKey: 'test-project',
     // 不在 §4.4 D 的 8 个键里：动作层不许转发（下面 deepEqual 会拦“多键”）。
     maxLines: 500,
   });
@@ -624,8 +632,8 @@ test('ssh.open validates and forwards the frozen SSH options and returns the ses
     rows: 30,
     identityFile: 'C:\\keys\\id_ed25519',
     password: 'secret',
-    // 壳的 root 作用域只带 level；ssh-connect 对「没有项目键」的请求落默认项目。
-    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
+    // D9：壳显式项目键带进请求作用域，ssh-connect 不再落 default 桶。
+    scope: { level: 'global', projectKey: 'test-project' },
     origin: 'human',
   });
   assert.equal('maxLines' in openedOptions, false, 'maxLines 不是 ssh.open 的 8 键之一');
@@ -688,7 +696,10 @@ test('ssh.open rejects malformed payloads before touching the transport', async 
   ];
 
   for (const [payload, expectedCode] of invalidPayloads) {
-    const result = await call('ssh.open', payload);
+    const withProject = payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+      ? { ...payload, projectKey: 'test-project' }
+      : payload;
+    const result = await call('ssh.open', withProject);
     assert.equal(result.ok, false, JSON.stringify(payload));
     assert.equal(result.error.code, expectedCode, JSON.stringify(payload));
   }
@@ -705,7 +716,7 @@ test('ssh.open passes through SSH error codes and reports unavailable or unknown
       },
     },
   });
-  const auth = await authFailure.call('ssh.open', { host: 'h', user: 'u' });
+  const auth = await authFailure.call('ssh.open', { host: 'h', user: 'u', projectKey: 'test-project' });
   assert.equal(auth.ok, false);
   assert.equal(auth.error.code, 'ssh/auth-failed');
   assert.match(auth.error.message, /Permission denied/);
@@ -719,11 +730,11 @@ test('ssh.open passes through SSH error codes and reports unavailable or unknown
       },
     },
   });
-  const generic = await genericFailure.call('ssh.open', { host: 'h', user: 'u' });
+  const generic = await genericFailure.call('ssh.open', { host: 'h', user: 'u', projectKey: 'test-project' });
   assert.equal(generic.error.code, 'ssh/terminal-open-failed');
 
   const noService = actionHarness({ services: {} });
-  const unavailable = await noService.call('ssh.open', { host: 'h', user: 'u' });
+  const unavailable = await noService.call('ssh.open', { host: 'h', user: 'u', projectKey: 'test-project' });
   assert.equal(unavailable.error.code, 'ssh/terminal-open-failed');
 });
 
@@ -811,15 +822,15 @@ test('sessions.close: second concurrent call joins the in-flight one', async () 
   const gate = new Promise((resolve) => { openGate = resolve; });
   const { service, call } = surfaceHarness({ closeGate: gate });
 
-  const opened = await call('serial.open', { path: 'COM3' });
+  const opened = await call('serial.open', { path: 'COM3', projectKey: 'test-project' });
   assert.equal(opened.ok, true, JSON.stringify(opened.error));
   const sessionId = opened.value.session.id;
   const session = service.getSession(sessionId, { scope: GLOBAL });
 
   // 两次调用在同一拍发出：第二次到达时服务里第一次的 close() 还挂在那道闸上。
-  const first = call('sessions.close', { sessionId });
+  const first = call('sessions.close', { devSessionId: sessionId });
   await Promise.resolve();
-  const second = call('sessions.close', { sessionId });
+  const second = call('sessions.close', { devSessionId: sessionId });
 
   openGate();
   const [a, b] = await Promise.all([first, second]);
@@ -830,7 +841,7 @@ test('sessions.close: second concurrent call joins the in-flight one', async () 
   assert.equal(session.state.closes, 1, '单飞：并发的第二次不许再叠一次关闭');
 
   // 关完之后再调：已不在注册表，`session/not-found`（§4.4 B 的"成功后再调"）。
-  const again = await call('sessions.close', { sessionId });
+  const again = await call('sessions.close', { devSessionId: sessionId });
   assert.equal(again.ok, false);
   assert.equal(again.error.code, 'session/not-found');
   assert.equal(session.state.closes, 1, 'not-found 不触发第二次关闭');
@@ -841,7 +852,7 @@ test('sessions.retry: only valid from error', async () => {
   //    I6（closing→opening）、`opening→opening` 自环（§4.4 B 原话"只对 error 态有效"）。
   for (const state of ['open', 'opening']) {
     const { service, call, created } = surfaceHarness();
-    const opened = await call('serial.open', { path: 'COM3' });
+    const opened = await call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     const sessionId = opened.value.session.id;
     const session = created[0];
     // 摆到被测状态：只改会话内部状态，不经过任何动作。
@@ -849,7 +860,7 @@ test('sessions.retry: only valid from error', async () => {
     assert.equal(publicStateOf(service, sessionId), state);
 
     const before = { opens: session.state.opens, closes: session.state.closes };
-    const result = await call('sessions.retry', { sessionId });
+    const result = await call('sessions.retry', { devSessionId: sessionId });
     assert.equal(result.ok, false, `${state} 态不许 retry`);
     assert.equal(result.error.code, 'session/validation-failed', `${state} → opening 是非法迁移`);
     assert.equal(session.state.opens, before.opens, `${state} 态不许真的重开`);
@@ -861,15 +872,15 @@ test('sessions.retry: only valid from error', async () => {
     let releaseClose;
     const gate = new Promise((resolve) => { releaseClose = resolve; });
     const { service, call, created } = surfaceHarness({ closeGate: gate });
-    const opened = await call('serial.open', { path: 'COM3' });
+    const opened = await call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     const sessionId = opened.value.session.id;
     const session = created[0];
-    const held = call('sessions.close', { sessionId });
+    const held = call('sessions.close', { devSessionId: sessionId });
     await Promise.resolve();
     assert.equal(publicStateOf(service, sessionId), 'closing', '受理后读口必须是 closing（S9）');
 
     const before = { opens: session.state.opens, closes: session.state.closes };
-    const rejected = await call('sessions.retry', { sessionId });
+    const rejected = await call('sessions.retry', { devSessionId: sessionId });
     assert.equal(rejected.ok, false, 'closing 态不许 retry');
     assert.equal(rejected.error.code, 'session/validation-failed', 'I6：closing→opening 是非法迁移');
     assert.equal(session.state.opens, before.opens, 'closing 态不许重开');
@@ -882,7 +893,7 @@ test('sessions.retry: only valid from error', async () => {
   // ② 不存在的 id 是 not-found（与"别人的"同形），不是 validation。
   {
     const { call } = surfaceHarness();
-    const missing = await call('sessions.retry', { sessionId: 'nope' });
+    const missing = await call('sessions.retry', { devSessionId: 'nope' });
     assert.equal(missing.ok, false);
     assert.equal(missing.error.code, 'session/not-found');
   }
@@ -898,7 +909,7 @@ test('sessions.retry: only valid from error', async () => {
     registry.setName(opened, 'COM3 #1');
     assert.equal(publicStateOf(service, opened), 'error');
 
-    const result = await call('sessions.retry', { sessionId: opened });
+    const result = await call('sessions.retry', { devSessionId: opened });
     assert.equal(result.ok, true, JSON.stringify(result.error));
     assert.equal(result.value.session.id, opened, 'T9：同一 id，不是新开一条');
     assert.equal(result.value.session.name, 'COM3 #1', 'T9：同一名字，不消耗新的兜底序号');
@@ -916,16 +927,16 @@ test('sessions.rename: refused while the session is closing (S9)', async () => {
   let releaseClose;
   const gate = new Promise((resolve) => { releaseClose = resolve; });
   const { service, call } = surfaceHarness({ closeGate: gate });
-  const opened = await call('serial.open', { path: 'COM3' });
+  const opened = await call('serial.open', { path: 'COM3', projectKey: 'test-project' });
   const sessionId = opened.value.session.id;
 
   // 挂起一次 close：会话停在 closing（读口事实，不是动作层猜的）。
-  const held = call('sessions.close', { sessionId });
+  const held = call('sessions.close', { devSessionId: sessionId });
   await Promise.resolve();
   assert.equal(publicStateOf(service, sessionId), 'closing', '受理后读口必须是 closing');
 
   // S9：closing 中改名被拒，且名字没变。
-  const renamed = await call('sessions.rename', { sessionId, name: 'too late' });
+  const renamed = await call('sessions.rename', { devSessionId: sessionId, name: 'too late' });
   assert.equal(renamed.ok, false, '关闭中不许改名');
   assert.equal(renamed.error.code, 'session/validation-failed', 'M3：关闭中改名沿用既有 validation 码');
   assert.equal(service.listSessions({ scope: GLOBAL })[0].name, 'COM3 #1', '被拒的改名不留痕');
@@ -952,10 +963,10 @@ test('sessions.activate: returns {activeSessionId, unreadCleared} and is idempot
     onClearUnread: () => { clearedCalls.push(1); return []; },
   });
 
-  const opened = await call('serial.open', { path: 'COM3' });
+  const opened = await call('serial.open', { path: 'COM3', projectKey: 'test-project' });
   const sessionId = opened.value.session.id;
 
-  const first = await call('sessions.activate', { sessionId });
+  const first = await call('sessions.activate', { devSessionId: sessionId });
   assert.equal(first.ok, true, JSON.stringify(first.error));
   assert.deepEqual(Object.keys(first.value).sort(), ['activeSessionId', 'unreadCleared']);
   assert.equal(first.value.activeSessionId, sessionId);
@@ -963,18 +974,18 @@ test('sessions.activate: returns {activeSessionId, unreadCleared} and is idempot
 
   // 幂等：同值重复调用结果相同且无副作用（不清未读）。
   const clearsBefore = clearedCalls.length;
-  const second = await call('sessions.activate', { sessionId });
+  const second = await call('sessions.activate', { devSessionId: sessionId });
   assert.deepEqual(second, first, '同值重复调用逐字相同');
   assert.equal(clearedCalls.length, clearsBefore, '同值重复调用不再清未读');
 
   // `null` = 没有活动会话，同样幂等。
-  const cleared = await call('sessions.activate', { sessionId: null });
+  const cleared = await call('sessions.activate', { devSessionId: null });
   assert.deepEqual(cleared.value, { activeSessionId: null, unreadCleared: [] });
-  const clearedAgain = await call('sessions.activate', { sessionId: null });
+  const clearedAgain = await call('sessions.activate', { devSessionId: null });
   assert.deepEqual(clearedAgain, cleared);
 
   // 不存在的 id 是 not-found，且不改活动表。
-  const missing = await call('sessions.activate', { sessionId: 'nope' });
+  const missing = await call('sessions.activate', { devSessionId: 'nope' });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'session/not-found');
   assert.equal(activeSessions.current({ projectKey: 'uncategorized' }), null);

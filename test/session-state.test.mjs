@@ -117,12 +117,12 @@ test('hard rule: closed is terminal and does not appear in sessions.list', async
 
   // 真服务 + 真分派器：关掉之后 `sessions.list` 里没有它（T10 把会话移出注册表）。
   const harness = wiringHarness({});
-  const opened = await harness.call('serial.open', { path: 'COM3' });
+  const opened = await harness.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
   assert.equal(opened.ok, true, JSON.stringify(opened.error));
   const sessionId = opened.value.session.id;
   const before = await harness.call('sessions.list');
   assert.ok(before.value.sessions.some((entry) => entry.id === sessionId), '关之前能在列表里看到');
-  const closed = await harness.call('sessions.close', { sessionId });
+  const closed = await harness.call('sessions.close', { devSessionId: sessionId });
   assert.equal(closed.ok, true, JSON.stringify(closed.error));
   const after = await harness.call('sessions.list');
   assert.deepEqual(
@@ -158,7 +158,7 @@ test('closed projection: sessions.close answers not-found, reaps the entry and c
     '前置：注册表里有一条投影为 closed 的会话',
   );
 
-  const closed = await harness.call('sessions.close', { sessionId: 'serial-ghost' });
+  const closed = await harness.call('sessions.close', { devSessionId: 'serial-ghost' });
   assert.equal(closed.ok, false);
   assert.equal(closed.error.code, 'session/not-found', 'I7–I10：终态复活的答案是 not-found，不是 host/internal');
 
@@ -184,7 +184,7 @@ test('closed projection: opening the same port reaps the terminal entry instead 
   harness.registry.add({ devSessionId: 'serial-ghost', role: CHANNEL_ROLE.SERIAL, session: stale, meta: {} });
   harness.registry.setName('serial-ghost', 'COM20 #1');
 
-  const opened = await harness.call('serial.open', { path: 'COM20', baudRate: 115200 });
+  const opened = await harness.call('serial.open', { path: 'COM20', baudRate: 115200, projectKey: 'test-project' });
   assert.equal(opened.ok, true, JSON.stringify(opened.error));
   assert.notEqual(opened.value.session.id, 'serial-ghost', '这次打开的是一条新会话');
   assert.equal(stale.state.closes, 1, '终态条目要先收尾，不是只让开');
@@ -212,7 +212,7 @@ test('closed-only: a waiting-device (intermittent) entry is not treated as termi
     '掉线等待中的间歇会话仍是 open，不是终态',
   );
 
-  const closed = await harness.call('sessions.close', { sessionId: 'int-wait' });
+  const closed = await harness.call('sessions.close', { devSessionId: 'int-wait' });
   assert.equal(closed.ok, true, JSON.stringify(closed.error));
   assert.equal(session.state.closes, 1, '正常关闭路径被受理');
   const after = await harness.call('sessions.list');
@@ -404,7 +404,7 @@ test('wiring: events come from the service transition points, not from handlers'
     let releaseOpen;
     const openGate = new Promise((resolve) => { releaseOpen = resolve; });
     const withHandler = wiringHarness({ openGate });
-    const opening = withHandler.call('serial.open', { path: 'COM3' });
+    const opening = withHandler.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     await Promise.resolve();
     // 打开还挂在闸上：T1 已经发出，T2 还没出——这正是"受理即发"与"打开成功才发"的分界。
     assert.deepEqual(withHandler.frames(), ['session.opening'], 'T1 必须在受理时发出，不是打开成功后');
@@ -420,7 +420,7 @@ test('wiring: events come from the service transition points, not from handlers'
     let release2;
     const gate2 = new Promise((resolve) => { release2 = resolve; });
     const noHandler = wiringHarness({ openGate: gate2, withHandlerEvents: false });
-    const opening2 = noHandler.call('serial.open', { path: 'COM3' });
+    const opening2 = noHandler.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     await Promise.resolve();
     assert.deepEqual(noHandler.frames(), ['session.opening'], '摘掉 handler 通道后 T1 仍在（服务发）');
     release2();
@@ -431,7 +431,7 @@ test('wiring: events come from the service transition points, not from handlers'
   // ── ② T3：打开失败。T1 也必须在（opening→error），且以 E7 收尾 ──
   {
     const failure = Object.assign(new Error('no such port'), { code: 'port/not-found' });
-    const withHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9' }), { openError: failure });
+    const withHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9', projectKey: 'test-project' }), { openError: failure });
     assert.equal(withHandler.result.ok, false, '打开失败要以失败返回');
     assert.equal(withHandler.result.error.code, 'port/not-found', '服务给的码原样透出');
     assert.deepEqual(
@@ -457,7 +457,7 @@ test('wiring: events come from the service transition points, not from handlers'
     );
     assert.equal(framesForId.at(-1).type, 'session.closed', '该 id 在事件面的最后一帧是 E7');
 
-    const noHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9' }), {
+    const noHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9', projectKey: 'test-project' }), {
       openError: Object.assign(new Error('no such port'), { code: 'port/not-found' }),
       withHandlerEvents: false,
     });
@@ -469,12 +469,12 @@ test('wiring: events come from the service transition points, not from handlers'
     let releaseOpen;
     const openGate = new Promise((resolve) => { releaseOpen = resolve; });
     const harness = wiringHarness({ openGate });
-    const opening = harness.call('serial.open', { path: 'COM3' });
+    const opening = harness.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     await Promise.resolve();
     const sessionId = harness.registry.entries({ scope: { level: 'global' } })[0].id;
     assert.equal(harness.service.listSessions({ scope: { level: 'global' } })[0].state, 'opening');
 
-    const closing = harness.call('sessions.close', { sessionId });
+    const closing = harness.call('sessions.close', { devSessionId: sessionId });
     await Promise.resolve();
     assert.equal(
       harness.service.listSessions({ scope: { level: 'global' } })[0].state,
@@ -490,10 +490,10 @@ test('wiring: events come from the service transition points, not from handlers'
     let release4;
     const gate4 = new Promise((resolve) => { release4 = resolve; });
     const noHandler = wiringHarness({ openGate: gate4, withHandlerEvents: false });
-    const opening4 = noHandler.call('serial.open', { path: 'COM3' });
+    const opening4 = noHandler.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     await Promise.resolve();
     const id4 = noHandler.registry.entries({ scope: { level: 'global' } })[0].id;
-    const closing4 = noHandler.call('sessions.close', { sessionId: id4 });
+    const closing4 = noHandler.call('sessions.close', { devSessionId: id4 });
     await Promise.resolve();
     release4();
     await Promise.allSettled([opening4, closing4]);
@@ -504,10 +504,10 @@ test('wiring: events come from the service transition points, not from handlers'
   {
     const runClosing = async (withHandlerEvents) => {
       const harness = wiringHarness({ withHandlerEvents });
-      const opened = await harness.call('serial.open', { path: 'COM3' });
+      const opened = await harness.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
       const sessionId = opened.value.session.id;
       const before = harness.bus.head;
-      const closed = await harness.call('sessions.close', { sessionId });
+      const closed = await harness.call('sessions.close', { devSessionId: sessionId });
       assert.equal(closed.ok, true, JSON.stringify(closed.error));
       return { types: harness.since(before).map((frame) => frame.type), harness, sessionId };
     };
@@ -533,7 +533,7 @@ test('wiring: events come from the service transition points, not from handlers'
       const harness = wiringHarness({ withHandlerEvents });
       seedErrorSession(harness.service, harness.registry);
       const before = harness.bus.head;
-      const closed = await harness.call('sessions.close', { sessionId: 'serial-err' });
+      const closed = await harness.call('sessions.close', { devSessionId: 'serial-err' });
       assert.equal(closed.ok, true, `T8b：error 态必须能关，实际 ${JSON.stringify(closed.error)}`);
       return { types: harness.since(before).map((f) => f.type), before, harness };
     };
@@ -551,7 +551,7 @@ test('wiring: events come from the service transition points, not from handlers'
       const harness = wiringHarness({ withHandlerEvents });
       const session = seedErrorSession(harness.service, harness.registry);
       const before = harness.bus.head;
-      const retried = await harness.call('sessions.retry', { sessionId: 'serial-err' });
+      const retried = await harness.call('sessions.retry', { devSessionId: 'serial-err' });
       assert.equal(retried.ok, true, JSON.stringify(retried.error));
       return { types: harness.since(before).map((f) => f.type), retried, session, harness };
     };
@@ -574,10 +574,10 @@ test('wiring: events come from the service transition points, not from handlers'
     const failure = Object.assign(new Error('close timed out'), { code: 'session/close-timeout' });
     const runT11 = async (withHandlerEvents) => {
       const harness = wiringHarness({ closeError: failure, withHandlerEvents });
-      const opened = await harness.call('serial.open', { path: 'COM3' });
+      const opened = await harness.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
       const sessionId = opened.value.session.id;
       const before = harness.bus.head;
-      const closed = await harness.call('sessions.close', { sessionId });
+      const closed = await harness.call('sessions.close', { devSessionId: sessionId });
       assert.equal(closed.ok, false);
       assert.equal(closed.error.code, 'session/close-timeout', 'T11：关闭失败的原因原样返回');
       return { types: harness.since(before).map((f) => f.type), harness, before, sessionId };
@@ -603,11 +603,11 @@ test('wiring: events come from the service transition points, not from handlers'
     let releaseOpen;
     const openGate = new Promise((resolve) => { releaseOpen = resolve; });
     const harness = wiringHarness({ openGate, closeError: closeFailure });
-    const opening = harness.call('serial.open', { path: 'COM3' });
+    const opening = harness.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
     await Promise.resolve();
     const sessionId = harness.registry.entries({ scope: { level: 'global' } })[0].id;
     const before = harness.bus.head;
-    const closing = harness.call('sessions.close', { sessionId });
+    const closing = harness.call('sessions.close', { devSessionId: sessionId });
     await Promise.resolve();
     const closed = await closing;
     releaseOpen();
@@ -678,12 +678,12 @@ test('wiring: E12 session.active comes from the handler, and only when the targe
     { token: WIRING_ROOT_TOKEN },
   );
 
-  const opened = await call('serial.open', { path: 'COM3' });
+  const opened = await call('serial.open', { path: 'COM3', projectKey: 'test-project' });
   const sessionId = opened.value.session.id;
 
   // 首次激活：发 E12。
   const before = bus.head;
-  const activated = await call('sessions.activate', { sessionId });
+  const activated = await call('sessions.activate', { devSessionId: sessionId });
   assert.equal(activated.ok, true, JSON.stringify(activated.error));
   const frames = bus.frames.filter((frame) => frame.seq > before && frame.type === 'session.active');
   assert.equal(frames.length, 1, `换目标必须发一条 session.active，实际 ${frames.length}`);
@@ -691,7 +691,7 @@ test('wiring: E12 session.active comes from the handler, and only when the targe
 
   // 同值重复：幂等，不发。
   const beforeRepeat = bus.head;
-  const repeated = await call('sessions.activate', { sessionId });
+  const repeated = await call('sessions.activate', { devSessionId: sessionId });
   assert.equal(repeated.ok, true);
   assert.equal(
     bus.frames.filter((frame) => frame.seq > beforeRepeat && frame.type === 'session.active').length,
@@ -704,14 +704,14 @@ test('rename during closing is rejected with session/validation-failed', async (
   let releaseClose;
   const closeGate = new Promise((resolve) => { releaseClose = resolve; });
   const harness = wiringHarness({ closeGate });
-  const opened = await harness.call('serial.open', { path: 'COM3' });
+  const opened = await harness.call('serial.open', { path: 'COM3', projectKey: 'test-project' });
   assert.equal(opened.ok, true, JSON.stringify(opened.error));
   const sessionId = opened.value.session.id;
-  const closing = harness.call('sessions.close', { sessionId });
+  const closing = harness.call('sessions.close', { devSessionId: sessionId });
   await Promise.resolve();
   // 读口与服务同一份事实：真的在 closing（closingFor 已置位）。
   assert.equal(harness.service.listSessions({ scope: { level: 'global' } })[0].state, 'closing');
-  const renamed = await harness.call('sessions.rename', { sessionId, name: 'renamed while closing' });
+  const renamed = await harness.call('sessions.rename', { devSessionId: sessionId, name: 'renamed while closing' });
   assert.equal(renamed.ok, false, '关闭中改名必须失败');
   assert.equal(renamed.error.code, 'session/validation-failed');
   assert.equal(harness.service.listSessions({ scope: { level: 'global' } })[0].name, 'COM3 #1', '名字没有被改掉');

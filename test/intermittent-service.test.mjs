@@ -1,8 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
-import { createSerialLogTool } from '../host/agent-tool.js';
-import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
@@ -94,6 +92,7 @@ test('intermittent service: offline open returns a pending session that is activ
   const { service, transports } = createHarness({ ports: [] });
 
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-1',
@@ -125,6 +124,7 @@ test('intermittent service: offline open returns a pending session that is activ
 test('intermittent service: write while waiting-device never touches the transport', async () => {
   const { service, transports } = createHarness({ ports: [] });
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-write',
@@ -143,6 +143,7 @@ test('intermittent service: write while waiting-device never touches the transpo
 test('intermittent service: pending session auto-recovers on a new COM and keeps its id and logs', async () => {
   const { service, transports, state } = createHarness({ ports: [] });
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-2',
@@ -181,6 +182,7 @@ test('intermittent service: a transport loss keeps the same session and then fol
     ports: [{ path: 'COM3', stableId: 'svc-stable-3' }],
   });
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM3',
     baudRate: 115200,
     stableId: 'svc-stable-3',
@@ -213,6 +215,7 @@ test('intermittent service: waitForDeviceMs>0 times out and removes the failed s
 
   await assert.rejects(
     service.open({
+      projectKey: 'test-project',
       path: 'COM18',
       baudRate: 115200,
       stableId: 'svc-stable-timeout',
@@ -237,6 +240,7 @@ test('intermittent service: multiple matching stable ids reject open as device/a
 
   await assert.rejects(
     service.open({
+      projectKey: 'test-project',
       path: 'COM3',
       baudRate: 115200,
       stableId: 'svc-stable-dup',
@@ -254,6 +258,7 @@ test('intermittent service: ambiguity after a loss keeps the session and stops g
     ports: [{ path: 'COM3', stableId: 'svc-stable-amb' }],
   });
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM3',
     baudRate: 115200,
     stableId: 'svc-stable-amb',
@@ -286,6 +291,7 @@ test('intermittent service: noteDeviceLost keeps a flashing session in waiting-d
     ports: [{ path: 'COM7', stableId: 'svc-stable-flash' }],
   });
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM7',
     baudRate: 115200,
     stableId: 'svc-stable-flash',
@@ -328,6 +334,7 @@ test('intermittent service: forwards unified options to the session and requires
   });
 
   await service.open({
+    projectKey: 'test-project',
     baudRate: 115200,
     stableId: 'svc-stable-forward',
     absenceTimeoutMs: 0,
@@ -342,6 +349,7 @@ test('intermittent service: forwards unified options to the session and requires
   assert.deepEqual(events, ['open']);
 
   await assert.rejects(service.open({
+    projectKey: 'test-project',
     path: 'COM1',
     baudRate: 115200,
     stableId: 'x',
@@ -349,43 +357,9 @@ test('intermittent service: forwards unified options to the session and requires
   }), (error) => error.code === 'session/validation-failed');
 
   await assert.rejects(service.open({
+    projectKey: 'test-project',
     baudRate: 115200,
   }), (error) => error.code === 'session/validation-failed');
-
-  await service.dispose();
-});
-
-test('intermittent service: real session, serial_log tail, and serial_session wait-online work together', async () => {
-  const { service, transports, state } = createHarness({ ports: [] });
-  const session = await service.open({
-    path: 'COM18',
-    baudRate: 115200,
-    stableId: 'svc-stable-tools',
-    reconnectDelaysMs: [5],
-  });
-  session.appendWorkflowEvent('buffered before wake', 'event');
-
-  const catalog = { list: async () => state.ports };
-  const logTool = createSerialLogTool({ service, catalog });
-  const offlineTail = await logTool.execute({ action: 'tail', limit: 10, sessionId: session.getInfo().id }, {});
-  assert.equal(offlineTail.ok, true);
-  assert.equal(offlineTail.state, 'waiting-device');
-  assert.ok(offlineTail.lines.some((line) => line.text === 'buffered before wake'));
-
-  const sessionTool = createSerialSessionTool({ service });
-  const waiting = sessionTool.execute({ action: 'wait-online', stableId: 'svc-stable-tools', timeoutMs: 1000 }, {});
-  state.ports = [{ path: 'COM22', stableId: 'svc-stable-tools' }];
-  const waited = await waiting;
-
-  assert.equal(waited.ok, true);
-  assert.equal(waited.online, true);
-  assert.equal(waited.state, 'connected');
-  assert.equal(waited.session.path, 'COM22');
-  assert.equal(transports.length, 1);
-
-  const onlineTail = await logTool.execute({ action: 'tail', limit: 10, sessionId: session.getInfo().id }, {});
-  assert.equal(onlineTail.state, 'connected');
-  assert.ok(onlineTail.lines.some((line) => line.text === '设备重新上线，路径 COM18 → COM22'));
 
   await service.dispose();
 });
@@ -420,7 +394,7 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
 
   const result = await flashTool.execute({
     action: 'flash',
-    sessionId: session.getInfo().id,
+    devSessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, { scope: { level: 'project', projectKey: 'test-project' } });
@@ -468,7 +442,7 @@ test('intermittent service: a device lost during a real flash keeps the session 
 
   const result = await flashTool.execute({
     action: 'flash',
-    sessionId: session.getInfo().id,
+    devSessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
   }, { scope: { level: 'project', projectKey: 'test-project' } });
@@ -501,7 +475,7 @@ test('intermittent service: non-transient open errors still remove the failed se
   });
 
   await assert.rejects(
-    service.open({ path: 'COM18', baudRate: 115200 }),
+    service.open({ path: 'COM18', baudRate: 115200, projectKey: 'test-project' }),
     (error) => error.code === 'port/busy',
   );
   assert.equal(service.findSerialSession({ sessionId: 'missing', scope: GLOBAL }), null);

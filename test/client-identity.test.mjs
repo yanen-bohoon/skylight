@@ -142,7 +142,7 @@ test('F1: project token faking shell cannot shutdown and does not reach human ss
     const write = await dispatcher.dispatch(
       {
         action: 'ssh.write',
-        params: { sessionId: 'ssh-1', data: `${label}\n`, ...hint },
+        params: { devSessionId: 'ssh-1', data: `${label}\n`, ...hint },
         client: { kind: 'shell', pid: 99, name: `${label}-claims-shell` },
       },
       { token },
@@ -157,7 +157,7 @@ test('F1: project token faking shell cannot shutdown and does not reach human ss
 
   // 对照：root shell 的正常路径不回归。
   const human = await dispatcher.dispatch(
-    { action: 'ssh.write', params: { sessionId: 'ssh-1', data: 'human\n' }, client: { kind: 'shell', pid: 1, name: 'panel' } },
+    { action: 'ssh.write', params: { devSessionId: 'ssh-1', data: 'human\n' }, client: { kind: 'shell', pid: 1, name: 'panel' } },
     { token: ROOT_TOKEN },
   );
   assert.equal(human.ok, true, JSON.stringify(human.error));
@@ -271,7 +271,7 @@ test('F1 permission matrix: human vs agent across shutdown, ssh.write, interrupt
     else assert.equal(shutdownResult.error.code, 'host/human-only', row.name);
 
     const write = await dispatcher.dispatch(
-      { action: 'ssh.write', params: { sessionId: 'ssh-1', data: 'x', ...hint }, client: row.client },
+      { action: 'ssh.write', params: { devSessionId: 'ssh-1', data: 'x', ...hint }, client: row.client },
       { token: row.token },
     );
     assert.equal(write.ok, true, `${row.name} ssh.write: ${JSON.stringify(write.error)}`);
@@ -283,7 +283,7 @@ test('F1 permission matrix: human vs agent across shutdown, ssh.write, interrupt
     }
 
     const interrupt = await dispatcher.dispatch(
-      { action: 'ssh.interrupt', params: { sessionId: 'ssh-1', ...hint }, client: row.client },
+      { action: 'ssh.interrupt', params: { devSessionId: 'ssh-1', ...hint }, client: row.client },
       { token: row.token },
     );
     assert.equal(interrupt.ok, true, `${row.name} interrupt: ${JSON.stringify(interrupt.error)}`);
@@ -317,7 +317,7 @@ test('F1 permission matrix: human vs agent across shutdown, ssh.write, interrupt
     const opened = await openDispatcher.dispatch(
       {
         action: 'serial.open',
-        params: { path: 'COM3', baudRate: 115200, ...hint },
+        params: { path: 'COM3', baudRate: 115200, projectKey: row.projectKey ?? 'project-a' },
         client: row.client,
       },
       { token: row.token },
@@ -333,7 +333,7 @@ test('F1: MCP policy uses verified kind; missing projectKey hint is rejected eve
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: { sessions } });
 
   const missing = await dispatcher.dispatch(
-    { action: 'ssh.write', params: { sessionId: 'ssh-1', data: 'x' }, client: { kind: 'shell', pid: 1 } },
+    { action: 'ssh.write', params: { devSessionId: 'ssh-1', data: 'x' }, client: { kind: 'shell', pid: 1 } },
     { token: mcpToken },
   );
   assert.equal(missing.ok, false);
@@ -342,7 +342,7 @@ test('F1: MCP policy uses verified kind; missing projectKey hint is rejected eve
   const allowed = await dispatcher.dispatch(
     {
       action: 'ssh.write',
-      params: { sessionId: 'ssh-1', data: 'x', projectKey: PROJECT },
+      params: { devSessionId: 'ssh-1', data: 'x', projectKey: PROJECT },
       client: { kind: 'shell', pid: 1 },
     },
     { token: mcpToken },
@@ -351,7 +351,7 @@ test('F1: MCP policy uses verified kind; missing projectKey hint is rejected eve
 
   // 对照：项目 cli 令牌不需要 projectKey 提示（不是 mcp 面），且伪报 shell 仍按 agent 路由。
   const cliWrite = await dispatcher.dispatch(
-    { action: 'ssh.write', params: { sessionId: 'ssh-1', data: 'x' }, client: { kind: 'shell', pid: 1 } },
+    { action: 'ssh.write', params: { devSessionId: 'ssh-1', data: 'x' }, client: { kind: 'shell', pid: 1 } },
     { token: cliToken },
   );
   assert.equal(cliWrite.ok, true, JSON.stringify(cliWrite.error));
@@ -374,7 +374,7 @@ test('F1: audit keeps verified actor/kind and optional display label for a proje
     const result = await dispatcher.dispatch(
       {
         action: 'ssh.write',
-        params: { sessionId: 'ssh-1', data: 'echo hi\n' },
+        params: { devSessionId: 'ssh-1', data: 'echo hi\n' },
         client: { kind: 'shell', pid: 777, name: 'claims-shell' },
       },
       { token: cliToken },
@@ -427,7 +427,7 @@ test('F1: SerialLogService.writeTerminalInput rejects callers without verified h
     createSshTerminalSession: () => fakeSession,
     sshIdFactory: () => 'ssh-direct-1',
   });
-  const session = await service.openSshTerminal({ host: 'h', user: 'u' });
+  const session = await service.openSshTerminal({ host: 'h', user: 'u', projectKey: PROJECT });
   await assert.rejects(
     service.writeTerminalInput(session.id, 'x'),
     (error) => error.code === 'host/unauthorized',

@@ -20,7 +20,7 @@ import { JsonFileDocumentStore } from '../host/ssh-storage.js';
  *
  * 覆盖：能力声明的入口/授权词汇；`/rpc` 的壳专用分派口（root+shell 可读，项目 token /
  * root+cli / mcp 一律拒绝）；MCP 面没有新工具；读审计落盘（谁/项目/设备/时间）；
- * 公开 41 动作与内部 runs.* 入口不受影响。
+ * 公开 30 动作与内部 runs.* 入口不受影响。
  */
 
 const PROJECT = 'project-a';
@@ -62,8 +62,8 @@ function rpcOf(base, token) {
 
 /* ─────────────────────────── 能力声明 ─────────────────────────── */
 
-test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开 41 动作', () => {
-  assert.equal(ACTION_LIST.length, 41, '公开动作仍是 41 个');
+test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开 30 动作', () => {
+  assert.equal(ACTION_LIST.length, 30, '公开动作仍是 30 个');
   assert.deepEqual(INTERNAL_ACTION_LIST, [
     'devices.list',
     'devices.state',
@@ -76,7 +76,7 @@ test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开
   ));
   assert.equal(writable.length, 2, '两个能力都由驱动清单声明');
   for (const capability of writable) {
-    assert.equal(capability.action, null, '没有公开动作（不占 §4.4 的 41 个）');
+    assert.equal(capability.action, null, '没有公开动作（不占 §4.4 的 30 个）');
     assert.deepEqual([...capability.entries], ['shell'], '只有壳入口');
     assert.deepEqual({ ...capability.requires }, { humanTerminalInput: true }, '用已验证的壳身份能力授权');
     assert.equal(capability.mcp, null, '不新增 MCP 工具');
@@ -147,7 +147,7 @@ test('4A: /rpc 壳入口可读；MCP/CLI/项目令牌与未知动作都被拒', 
     assert.equal(rootMcp.status, 400);
     assert.equal((await rootMcp.json()).error.code, 'session/scope-required');
 
-    // 公开动作面不变：sessions.list 仍按 41 动作分派。
+    // 公开动作面不变：sessions.list 仍按 30 动作分派。
     const sessions = await rpcOf(base, ROOT_TOKEN)({
       action: 'sessions.list', params: {}, client: { kind: 'shell' },
     });
@@ -243,8 +243,8 @@ test('4A: 设备读落 host-audit（谁/项目/设备/时间），同一轮询�
       document = JSON.parse(await readFile(file, 'utf8'));
       assert.equal(document.entries.length, 3);
       assert.equal(document.entries.at(-1).at, T0 + 30_001);
-      // 公开 41 动作的审计词汇没有被设备读污染。
-      assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
+      // 公开 30 动作的审计词汇没有被设备读污染。
+      assert.deepEqual(dispatcher.shellActions(), ['ports.list', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'ssh.profiles.list', 'ssh.profiles.create', 'ssh.profiles.update', 'ssh.profiles.delete', 'ssh.profiles.repair', 'ssh.profiles.rotate', 'ssh.profiles.audit', 'ssh.guard.get', 'ssh.guard.set', 'ssh.hostkey.changes'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
       assert.deepEqual(INTERNAL_ACTION_NAMES.DEVICES, ['devices.list', 'devices.state']);
     } finally {
       await rm(directory, { recursive: true, force: true });

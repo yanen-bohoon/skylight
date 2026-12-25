@@ -83,7 +83,8 @@ export const EVENT_REPLAY_WINDOW_MS = 15 * 60 * 1000;
 export const EVENT_FRAME_MAX_BYTES = 256 * 1024;
 
 /**
- * 41 个动作名，按 §4.4 的 A3 + B6 + C7 + D8 + E6 + F11 分族逐字抄。
+ * 30 个公开动作名（原 41 个中的 11 个 RETIRED 管理动作已按 U7 迁出到壳专用能力，
+ * `ports.list`/`ssh.profiles.*`/`ssh.guard.*`/`ssh.hostkey.changes` 不再占公开表）。
  *
  * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
  */
@@ -117,22 +118,9 @@ export const ACTION_NAMES = Object.freeze({
     'ssh.resize',
   ]),
   LOGS: Object.freeze(['logs.sessions', 'logs.read', 'logs.prune', 'logs.settings', 'ssh.archive.get', 'ssh.archive.now']),
-  RETIRED: Object.freeze([
-    'ports.list',
-    'ssh.profiles.list',
-    'ssh.profiles.create',
-    'ssh.profiles.update',
-    'ssh.profiles.delete',
-    'ssh.profiles.repair',
-    'ssh.profiles.rotate',
-    'ssh.profiles.audit',
-    'ssh.guard.get',
-    'ssh.guard.set',
-    'ssh.hostkey.changes',
-  ]),
 });
 
-/** 41 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
+/** 30 个公开动作名的扁平顺序表（§4.4 表的阅读顺序，RETIRED 已迁出）。 */
 export const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
 
 /**

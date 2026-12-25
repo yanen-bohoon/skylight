@@ -38,7 +38,7 @@ const controlTool = byName.get('debug_control');
 
 const SAMPLE_VALUES = Object.freeze({
   requestId: 'req-1',
-  sessionId: 'sess-1',
+  devSessionId: 'sess-1',
   generation: 1,
   runId: 'run-1',
   stopId: 'stop-1',
@@ -314,7 +314,7 @@ test('P1 schema: backend command uses the same table (invalid/unsupported/plan/i
     assert.equal(unknown.error.code, 'invalid_argument');
     assert.equal(unknown.error.details?.reason, 'unknown-argument');
     assert.equal(unknown.error.executed, false);
-    // 缺必填：同样在资源之前拒绝（sessionId 缺失时不会进入会话查找）。
+    // 缺必填：同样在资源之前拒绝（devSessionId 缺失时不会进入会话查找）。
     for (const key of entry.required) {
       const missing = structuredClone(validArgsFor(action));
       delete missing[key];
@@ -325,19 +325,19 @@ test('P1 schema: backend command uses the same table (invalid/unsupported/plan/i
     }
   }
   const bad = [
-    [{ action: 'capture', sessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], core: 9 }, 'invalid_argument', 'core-invalid'],
-    [{ action: 'capture', sessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 10 }, 'invalid_argument', 'pause-budget'],
-    [{ action: 'capture', sessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], resume: 'always' }, 'invalid_argument', 'resume-policy-unsupported'],
-    [{ action: 'capture', sessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], core: 1 }, 'unsupported', 'core-not-examined'],
-    [{ action: 'halt', sessionId: 's', requestId: 'r', core: 1 }, 'unsupported', 'core-not-examined'],
-    [{ action: 'halt', sessionId: 's', requestId: 'r', maxPauseMs: 1500 }, 'invalid_argument', 'unknown-argument'],
-    [{ action: 'reset', sessionId: 's', requestId: 'r', resetType: 'bogus' }, 'invalid_argument', 'reset-type-invalid'],
-    [{ action: 'reset', sessionId: 's', requestId: 'r', resetType: 'halt', type: 'run' }, 'invalid_argument', 'alias-conflict'],
-    [{ action: 'step', sessionId: 's', requestId: 'r', level: 'source' }, 'unsupported', 'source-level-step-requires-dwarf'],
-    [{ action: 'breakpoint_set', sessionId: 's', requestId: 'r', address: '0x42000000', type: 'sw' }, 'unsupported', 'software-breakpoint-not-allowed'],
-    [{ action: 'breakpoint_set', sessionId: 's', requestId: 'r', address: '0x42000000', length: 3 }, 'invalid_argument', 'breakpoint-length-invalid'],
-    [{ action: 'watchpoint_set', sessionId: 's', requestId: 'r', address: '0x3fc88001' }, 'invalid_argument', 'watchpoint-alignment'],
-    [{ action: 'watchpoint_set', sessionId: 's', requestId: 'r', address: '0x3fc88000', access: 'x' }, 'invalid_argument', 'watchpoint-access-invalid'],
+    [{ action: 'capture', devSessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], core: 9 }, 'invalid_argument', 'core-invalid'],
+    [{ action: 'capture', devSessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 10 }, 'invalid_argument', 'pause-budget'],
+    [{ action: 'capture', devSessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], resume: 'always' }, 'invalid_argument', 'resume-policy-unsupported'],
+    [{ action: 'capture', devSessionId: 's', requestId: 'r', include: [{ kind: 'registers', names: ['pc'] }], core: 1 }, 'unsupported', 'core-not-examined'],
+    [{ action: 'halt', devSessionId: 's', requestId: 'r', core: 1 }, 'unsupported', 'core-not-examined'],
+    [{ action: 'halt', devSessionId: 's', requestId: 'r', maxPauseMs: 1500 }, 'invalid_argument', 'unknown-argument'],
+    [{ action: 'reset', devSessionId: 's', requestId: 'r', resetType: 'bogus' }, 'invalid_argument', 'reset-type-invalid'],
+    [{ action: 'reset', devSessionId: 's', requestId: 'r', resetType: 'halt', type: 'run' }, 'invalid_argument', 'alias-conflict'],
+    [{ action: 'step', devSessionId: 's', requestId: 'r', level: 'source' }, 'unsupported', 'source-level-step-requires-dwarf'],
+    [{ action: 'breakpoint_set', devSessionId: 's', requestId: 'r', address: '0x42000000', type: 'sw' }, 'unsupported', 'software-breakpoint-not-allowed'],
+    [{ action: 'breakpoint_set', devSessionId: 's', requestId: 'r', address: '0x42000000', length: 3 }, 'invalid_argument', 'breakpoint-length-invalid'],
+    [{ action: 'watchpoint_set', devSessionId: 's', requestId: 'r', address: '0x3fc88001' }, 'invalid_argument', 'watchpoint-alignment'],
+    [{ action: 'watchpoint_set', devSessionId: 's', requestId: 'r', address: '0x3fc88000', access: 'x' }, 'invalid_argument', 'watchpoint-access-invalid'],
     [{ action: 'plan', actionName: 'bogus' }, 'invalid_argument', 'action-name-invalid'],
     [{ action: 'plan', actionName: 'halt', include: [{ kind: 'registers', names: ['pc'] }] }, 'invalid_argument', 'include-not-applicable'],
   ];
@@ -417,22 +417,22 @@ test('P1 schema: five-tool per-action consistency — tools/list ↔ tool valida
     debug_session: {
       probes: { action: 'probes' },
       open: { action: 'open', requestId: 'r1', deviceRef: `esp32s3:${'AA'.repeat(6)}`, probeRef: `usb-jtag:${'AA'.repeat(6)}`, profileRef: 'esp32s3', grantRef: 'g1', elfRef: 'elf-1', onClose: 'leave' },
-      state: { action: 'state', sessionId: 'sess-1', generation: 1, refresh: true },
-      capabilities: { action: 'capabilities', sessionId: 'sess-1', generation: 1 },
-      close: { action: 'close', sessionId: 'sess-1', generation: 1, reason: 'done' },
+      state: { action: 'state', devSessionId: 'sess-1', generation: 1, refresh: true },
+      capabilities: { action: 'capabilities', devSessionId: 'sess-1', generation: 1 },
+      close: { action: 'close', devSessionId: 'sess-1', generation: 1, reason: 'done' },
     },
     debug_inspect: {
       read: { action: 'read', snapshotId: 'snap-1', items: [{ kind: 'registers', names: ['pc'] }] },
     },
     debug_trace: {
-      start: { action: 'start', requestId: 'r1', sessionId: 'sess-1', generation: 1, source: 'serial_event', streamRef: 's1', grantRef: 'g1', durationMs: 30000, maxEvents: 64, filter: { contains: 'RX' } },
+      start: { action: 'start', requestId: 'r1', devSessionId: 'sess-1', generation: 1, source: 'serial_event', streamRef: 's1', grantRef: 'g1', durationMs: 30000, maxEvents: 64, filter: { contains: 'RX' } },
       status: { action: 'status', traceId: 't1' },
       read: { action: 'read', traceId: 't1', after: 0, limit: 16 },
       stop: { action: 'stop', traceId: 't1' },
     },
     debug_experiment: {
-      plan: { action: 'plan', sessionId: 'sess-1', generation: 1, trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX' }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 }, repeat: 2, timeoutMs: 30000 },
-      start: { action: 'start', planId: 'p1', sessionId: 'sess-1', generation: 1, requestId: 'r1', grantRef: 'g1' },
+      plan: { action: 'plan', devSessionId: 'sess-1', generation: 1, trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX' }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 }, repeat: 2, timeoutMs: 30000 },
+      start: { action: 'start', planId: 'p1', devSessionId: 'sess-1', generation: 1, requestId: 'r1', grantRef: 'g1' },
       status: { action: 'status', planId: 'p1', experimentId: 'e1' },
       result: { action: 'result', experimentId: 'e1', planId: 'p1' },
       cancel: { action: 'cancel', planId: 'p1', experimentId: 'e1' },
@@ -477,7 +477,7 @@ test('P1 schema: five-tool per-action consistency — tools/list ↔ tool valida
     ['debug_session', 'close', {}],
     ['debug_inspect', 'read', { items: [] }],
     ['debug_trace', 'status', {}],
-    ['debug_experiment', 'plan', { sessionId: 'sess-1' }],
+    ['debug_experiment', 'plan', { devSessionId: 'sess-1' }],
   ];
   for (const [toolName, action, params] of cases) {
     const result = await service.command({

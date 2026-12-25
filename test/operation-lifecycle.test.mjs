@@ -96,10 +96,13 @@ function blockingFlash() {
   };
 }
 
-const dispatch = (harness, action, params, options = {}) => harness.dispatcher.dispatch(
-  { action, params, client: { kind: 'shell', pid: 1 } },
-  { token: harness.clients.rootToken, ...options },
-);
+const dispatch = (harness, action, params, options = {}) => {
+  const run = harness.dispatcher.handlesShell(action) ? harness.dispatcher.dispatchShell : harness.dispatcher.dispatch;
+  return run(
+    { action, params, client: { kind: 'shell', pid: 1 } },
+    { token: harness.clients.rootToken, ...options },
+  );
+};
 
 test('F2 dispatcher: abort reaches the service, returns one unified cancelled envelope, and timers/listeners drop to zero', async () => {
   const catalog = blockingCatalog();
@@ -145,37 +148,43 @@ test('F2 dispatcher: abort reaches the service, returns one unified cancelled en
 });
 
 test('F2 dispatcher: a same-id retry while running answers in-progress; another project cannot claim the id', async () => {
-  const catalog = blockingCatalog();
-  const harness = actionHarness({ services: { catalog: catalog.service } });
+  const flash = blockingFlash();
+  const harness = actionHarness({ services: { flash: flash.service } });
+  const params = {
+    action: 'flash',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+  };
   const controller = new AbortController();
-  const pending = dispatch(harness, 'ports.list', {}, {
+  const pending = dispatch(harness, 'serial.flash', params, {
     operationId: 'op-running-1',
     deadlineAt: Date.now() + 5000,
     signal: controller.signal,
   });
-  await until(() => catalog.state.listeners === 1, 'service abort listener');
+  await flash.inWrite;
 
-  const duplicate = await dispatch(harness, 'ports.list', {}, { operationId: 'op-running-1' });
+  const duplicate = await dispatch(harness, 'serial.flash', params, { operationId: 'op-running-1' });
   assert.equal(duplicate.ok, false);
   assert.equal(duplicate.error.code, 'session/already-active');
   assert.equal(duplicate.error.details.reason, 'operation-in-progress');
   assert.equal(duplicate.error.details.operationId, 'op-running-1');
-  assert.equal(catalog.state.calls, 1, '进行中的请求号不会并发发第二次');
+  assert.equal(flash.state.calls, 1, '进行中的请求号不会并发发第二次');
 
   // 另一个项目拿同一个请求号：归属不同，按参数变化拒绝，连"是否存在"都不透露。
   const otherToken = harness.tokenForProject('project-b');
   const foreign = await harness.dispatcher.dispatch(
-    { action: 'ports.list', params: {}, client: { kind: 'cli', pid: 2 } },
+    { action: 'serial.flash', params, client: { kind: 'cli', pid: 2 } },
     { token: otherToken, operationId: 'op-running-1' },
   );
   assert.equal(foreign.ok, false);
   assert.equal(foreign.error.code, 'session/validation-failed');
   assert.equal(foreign.error.details.reason, 'operation-mismatch');
-  assert.equal(catalog.state.calls, 1);
+  assert.equal(flash.state.calls, 1);
 
   controller.abort();
   const result = await pending;
-  assert.equal(result.error.code, 'session/aborted');
+  assert.equal(result.error.code, 'flash/aborted');
   assert.deepEqual(harness.dispatcher.operationStats(), {
     active: 0, retained: 1, timers: 0, listeners: 0,
   });

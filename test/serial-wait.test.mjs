@@ -571,30 +571,28 @@ test('serial.wait action: parameter table and validation failures', async () => 
   const registry = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: {} });
   assert.deepEqual(Object.keys(dispatcher.actionFor('serial.wait')), [
-    'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs', 'match',
+    'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match',
   ]);
   const token = registry.rootToken;
 
   const cases = [
     [null, 'serial.wait 的参数必须是一个对象'],
     ['not-an-object', 'serial.wait 的参数必须是一个对象'],
-    [{ sessionId: '' }, 'sessionId：sessionId 必须是非空字符串'],
-    [{ sessionId: '   ' }, 'sessionId：sessionId 必须是非空字符串'],
-    [{ sessionId: 7 }, 'sessionId：sessionId 必须是非空字符串'],
-    [{ stableId: 7 }, 'stableId：stableId 必须是非空字符串'],
-    [{ sessionId: 's1', event: 'gone' }, 'event：event 必须是 online/offline/ambiguous/suspended/line 之一'],
-    [{ sessionId: 's1', event: 'line' }, 'event "line" requires match.contains (1–128 chars)'],
-    [{ sessionId: 's1', event: 'online', match: { contains: 'x' } }, 'match is only valid with event "line"'],
-    [{ sessionId: 's1', event: 'line', match: { contains: '' } }, 'match：match.contains 必须是 1–128 字符的字符串'],
-    [{ sessionId: 's1', event: 'line', match: { contains: 'x', extra: 1 } }, 'match：match 只接受 contains'],
-    [{ sessionId: 's1', afterCursor: -1 }, 'afterCursor：afterCursor 必须是非负整数'],
-    [{ sessionId: 's1', afterCursor: 1.5 }, 'afterCursor：afterCursor 必须是非负整数'],
-    [{ sessionId: 's1', timeoutMs: 0 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],
-    [{ sessionId: 's1', timeoutMs: 60001 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],
-    [{ sessionId: 's1', timeoutMs: 1.5 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],
-    [{}, 'exactly one of sessionId or stableId is required'],
-    [{ sessionId: 's1', stableId: 'd1' }, 'exactly one of sessionId or stableId is required'],
-    [{ sessionId: 's1', stableId: '   ' }, 'stableId：stableId 必须是非空字符串'],
+    [{ devSessionId: '' }, 'devSessionId：devSessionId 必须是非空字符串'],
+    [{ devSessionId: '   ' }, 'devSessionId：devSessionId 必须是非空字符串'],
+    [{ devSessionId: 7 }, 'devSessionId：devSessionId 必须是非空字符串'],
+    [{ devSessionId: 's1', event: 'gone' }, 'event：event 必须是 online/offline/ambiguous/suspended/line 之一'],
+    [{ devSessionId: 's1', event: 'line' }, 'event "line" requires match.contains (1–128 chars)'],
+    [{ devSessionId: 's1', event: 'online', match: { contains: 'x' } }, 'match is only valid with event "line"'],
+    [{ devSessionId: 's1', event: 'line', match: { contains: '' } }, 'match：match.contains 必须是 1–128 字符的字符串'],
+    [{ devSessionId: 's1', event: 'line', match: { contains: 'x', extra: 1 } }, 'match：match 只接受 contains'],
+    [{ devSessionId: 's1', afterCursor: -1 }, 'afterCursor：afterCursor 必须是非负整数'],
+    [{ devSessionId: 's1', afterCursor: 1.5 }, 'afterCursor：afterCursor 必须是非负整数'],
+    [{ devSessionId: 's1', timeoutMs: 0 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],
+    [{ devSessionId: 's1', timeoutMs: 60001 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],
+    [{ devSessionId: 's1', timeoutMs: 1.5 }, 'timeoutMs：timeoutMs 必须是 1–60000 的整数'],
+    [{}, 'devSessionId：devSessionId 必须是非空字符串'],
+    [{ stableId: 'd1' }, 'devSessionId：devSessionId 必须是非空字符串'],
   ];
   for (const [params, expected] of cases) {
     const result = await dispatcher.dispatch(actionRequest('serial.wait', params), { token });
@@ -613,7 +611,7 @@ test('serial.wait action: sessionId waits for a presence event and preserves ses
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: { sessions: service } });
 
   const immediate = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_A, sessionId: session.id, event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_A, devSessionId: session.id, event: 'online' }, 'mcp'),
     { token: tokenA },
   );
   assert.equal(immediate.ok, true);
@@ -630,7 +628,7 @@ test('serial.wait action: sessionId waits for a presence event and preserves ses
 
   const pending = dispatcher.dispatch(
     actionRequest('serial.wait', {
-      projectKey: PROJECT_A, sessionId: session.id, event: 'offline', afterCursor: 1, timeoutMs: 500,
+      projectKey: PROJECT_A, devSessionId: session.id, event: 'offline', afterCursor: 1, timeoutMs: 500,
     }, 'mcp'),
     { token: tokenA },
   );
@@ -652,7 +650,7 @@ test('serial.wait action: sessionId waits for a presence event and preserves ses
   const closingSession = await service.open({ path: 'COM21', baudRate: 115200, projectKey: PROJECT_A });
   const waiting = dispatcher.dispatch(
     actionRequest('serial.wait', {
-      projectKey: PROJECT_A, sessionId: closingSession.id, event: 'offline', timeoutMs: 1000,
+      projectKey: PROJECT_A, devSessionId: closingSession.id, event: 'offline', timeoutMs: 1000,
     }, 'mcp'),
     { token: tokenA },
   );
@@ -677,7 +675,7 @@ test('serial.wait action: timeout, afterCursor validation and cursor-expired kee
 
   const timedOut = await dispatcher.dispatch(
     actionRequest('serial.wait', {
-      projectKey: PROJECT_A, sessionId: session.id, event: 'offline', timeoutMs: 20,
+      projectKey: PROJECT_A, devSessionId: session.id, event: 'offline', timeoutMs: 20,
     }, 'mcp'),
     { token: tokenA },
   );
@@ -693,7 +691,7 @@ test('serial.wait action: timeout, afterCursor validation and cursor-expired kee
 
   const ahead = await dispatcher.dispatch(
     actionRequest('serial.wait', {
-      projectKey: PROJECT_A, sessionId: session.id, event: 'online', afterCursor: 5, timeoutMs: 20,
+      projectKey: PROJECT_A, devSessionId: session.id, event: 'online', afterCursor: 5, timeoutMs: 20,
     }, 'mcp'),
     { token: tokenA },
   );
@@ -707,7 +705,7 @@ test('serial.wait action: timeout, afterCursor validation and cursor-expired kee
   }
   const expired = await dispatcher.dispatch(
     actionRequest('serial.wait', {
-      projectKey: PROJECT_A, sessionId: session.id, event: 'online', afterCursor: 0, timeoutMs: 20,
+      projectKey: PROJECT_A, devSessionId: session.id, event: 'online', afterCursor: 0, timeoutMs: 20,
     }, 'mcp'),
     { token: tokenA },
   );
@@ -717,7 +715,7 @@ test('serial.wait action: timeout, afterCursor validation and cursor-expired kee
 
   const newest = await dispatcher.dispatch(
     actionRequest('serial.wait', {
-      projectKey: PROJECT_A, sessionId: session.id, event: 'online', afterCursor: 256, timeoutMs: 20,
+      projectKey: PROJECT_A, devSessionId: session.id, event: 'online', afterCursor: 256, timeoutMs: 20,
     }, 'mcp'),
     { token: tokenA },
   );
@@ -725,30 +723,35 @@ test('serial.wait action: timeout, afterCursor validation and cursor-expired kee
   assert.equal(newest.value.event.cursor, 257);
 });
 
-test('serial.wait action: stableId lookup never creates sessions; ambiguous stableId reports device/ambiguous', async (t) => {
-  const injectedRegistry = new SessionRegistry();
-  const { service } = makeService({ registry: injectedRegistry });
+test('serial.wait action: stableId is never a selector; explicit devSessionId never creates sessions', async (t) => {
+  const { service } = makeService();
   t.after(() => service.dispose());
   const { registry } = makeRegistry();
   const tokenA = mcpToken(registry, PROJECT_A);
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: { sessions: service } });
 
   const before = service.listSessions({ scope: scopeA }).length;
-  for (const params of [
-    { projectKey: PROJECT_A, stableId: 'missing-stable' },
-    { projectKey: PROJECT_A, sessionId: 'missing-session' },
-  ]) {
-    const result = await dispatcher.dispatch(actionRequest('serial.wait', params, 'mcp'), { token: tokenA });
-    assert.equal(result.ok, false, JSON.stringify(params));
-    assert.equal(result.error.code, 'session/not-found', JSON.stringify(params));
-  }
+  const stableOnly = await dispatcher.dispatch(
+    actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'missing-stable', event: 'online' }, 'mcp'),
+    { token: tokenA },
+  );
+  assert.equal(stableOnly.ok, false);
+  assert.equal(stableOnly.error.code, 'session/validation-failed');
+  assert.match(stableOnly.error.message, /devSessionId/);
+
+  const missing = await dispatcher.dispatch(
+    actionRequest('serial.wait', { projectKey: PROJECT_A, devSessionId: 'missing-session' }, 'mcp'),
+    { token: tokenA },
+  );
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'session/not-found');
   assert.equal(service.listSessions({ scope: scopeA }).length, before, 'wait must never create a session');
 
   const session = await service.open({
     path: 'COM23', baudRate: 115200, stableId: 'usb-stable-1', projectKey: PROJECT_A,
   });
   const found = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'usb-stable-1', event: 'offline' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_A, devSessionId: session.id, event: 'offline' }, 'mcp'),
     { token: tokenA },
   );
   assert.equal(found.ok, true);
@@ -756,32 +759,9 @@ test('serial.wait action: stableId lookup never creates sessions; ambiguous stab
   assert.equal(found.value.presence, 'offline');
   assert.equal(found.value.session.id, session.id);
   assert.equal(found.value.session.path, 'COM23');
-
-  // 直接向注册表登记两条同身份会话（正常 open 会因身份冲突拒绝），验证查找端绝不静默挑一条。
-  for (const [id, path] of [['dup-a', 'COM24'], ['dup-b', 'COM25']]) {
-    injectedRegistry.add({
-      devSessionId: id,
-      role: CHANNEL_ROLE.SERIAL,
-      projectKey: PROJECT_A,
-      session: {
-        getInfo: () => ({ id, path, baudRate: 115200, stableId: 'usb-stable-dup', state: 'waiting-device' }),
-        getState: () => 'waiting-device',
-        close: async () => {},
-        subscribe: () => () => {},
-      },
-      meta: { projectKey: PROJECT_A, origin: 'human', createdAt: 1 },
-    });
-  }
-  const ambiguous = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'usb-stable-dup', event: 'online' }, 'mcp'),
-    { token: tokenA },
-  );
-  assert.equal(ambiguous.ok, false);
-  assert.equal(ambiguous.error.code, 'device/ambiguous');
-  assert.match(ambiguous.error.message, /usb-stable-dup/);
 });
 
-test('serial.wait action: project scope isolates sessionId and stableId lookups and enforces mcp project hint', async (t) => {
+test('serial.wait action: project scope isolates devSessionId lookups and enforces mcp project hint', async (t) => {
   const { service } = makeService();
   t.after(() => service.dispose());
   const { registry } = makeRegistry();
@@ -789,15 +769,16 @@ test('serial.wait action: project scope isolates sessionId and stableId lookups 
   const tokenB = mcpToken(registry, PROJECT_B);
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: { sessions: service } });
 
+  // 无目录夹具下显式路径打开走固定传输直接在线；隔离由项目作用域 + devSessionId 查表验证。
   const sessionA = await service.open({
-    path: 'COM26', baudRate: 115200, stableId: 'usb-shared-stable', projectKey: PROJECT_A,
+    path: 'COM26', baudRate: 115200, projectKey: PROJECT_A,
   });
   const sessionB = await service.open({
-    path: 'COM27', baudRate: 115200, stableId: 'usb-shared-stable', projectKey: PROJECT_B,
+    path: 'COM27', baudRate: 115200, projectKey: PROJECT_B,
   });
 
   const fromA = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_A, stableId: 'usb-shared-stable', event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_A, devSessionId: sessionA.id, event: 'online' }, 'mcp'),
     { token: tokenA },
   );
   assert.equal(fromA.ok, true);
@@ -805,7 +786,7 @@ test('serial.wait action: project scope isolates sessionId and stableId lookups 
   assert.equal(fromA.value.session.path, 'COM26');
 
   const fromB = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_B, stableId: 'usb-shared-stable', event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_B, devSessionId: sessionB.id, event: 'online' }, 'mcp'),
     { token: tokenB },
   );
   assert.equal(fromB.ok, true);
@@ -813,7 +794,7 @@ test('serial.wait action: project scope isolates sessionId and stableId lookups 
   assert.equal(fromB.value.session.path, 'COM27');
 
   const crossSession = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_B, sessionId: sessionA.id, event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_B, devSessionId: sessionA.id, event: 'online' }, 'mcp'),
     { token: tokenB },
   );
   assert.equal(crossSession.ok, false);
@@ -821,21 +802,21 @@ test('serial.wait action: project scope isolates sessionId and stableId lookups 
 
   // mcp 调用必须有与令牌绑定一致的项目提示；root token 冒充 mcp 也不行。
   const missingHint = await dispatcher.dispatch(
-    actionRequest('serial.wait', { sessionId: sessionA.id, event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { devSessionId: sessionA.id, event: 'online' }, 'mcp'),
     { token: tokenA },
   );
   assert.equal(missingHint.ok, false);
   assert.equal(missingHint.error.code, 'session/scope-required');
 
   const wrongHint = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_B, sessionId: sessionA.id, event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_B, devSessionId: sessionA.id, event: 'online' }, 'mcp'),
     { token: tokenA },
   );
   assert.equal(wrongHint.ok, false);
   assert.equal(wrongHint.error.code, 'session/scope-required');
 
   const rootAsMcp = await dispatcher.dispatch(
-    actionRequest('serial.wait', { projectKey: PROJECT_A, sessionId: sessionA.id, event: 'online' }, 'mcp'),
+    actionRequest('serial.wait', { projectKey: PROJECT_A, devSessionId: sessionA.id, event: 'online' }, 'mcp'),
     { token: registry.rootToken },
   );
   assert.equal(rootAsMcp.ok, false);
@@ -843,7 +824,7 @@ test('serial.wait action: project scope isolates sessionId and stableId lookups 
 
   // 根令牌 shell 调用跨项目可见（既有全局作用域语义不变）。
   const rootShell = await dispatcher.dispatch(
-    actionRequest('serial.wait', { sessionId: sessionB.id, event: 'online' }, 'shell'),
+    actionRequest('serial.wait', { devSessionId: sessionB.id, event: 'online' }, 'shell'),
     { token: registry.rootToken },
   );
   assert.equal(rootShell.ok, true);
@@ -862,11 +843,11 @@ test('serial.wait action: non-serial or session without waitForPresence fails cl
   };
   const dispatcher = createActionDispatcher({ clientRegistry: registry, services: { sessions } });
 
-  const ssh = await dispatcher.dispatch(actionRequest('serial.wait', { sessionId: 'ssh-1' }), { token });
+  const ssh = await dispatcher.dispatch(actionRequest('serial.wait', { devSessionId: 'ssh-1' }), { token });
   assert.equal(ssh.ok, false);
   assert.equal(ssh.error.code, 'session/not-found');
 
-  const stub = await dispatcher.dispatch(actionRequest('serial.wait', { sessionId: 'serial-stub' }), { token });
+  const stub = await dispatcher.dispatch(actionRequest('serial.wait', { devSessionId: 'serial-stub' }), { token });
   assert.equal(stub.ok, false);
   assert.equal(stub.error.code, 'device/offline');
   assert.match(stub.error.message, /does not support presence waiting/);

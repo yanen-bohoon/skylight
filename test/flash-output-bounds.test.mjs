@@ -95,7 +95,7 @@ test('F3 probe: huge streamed output keeps chip fields (incremental) and returns
   };
   const { tool, output } = harness(runner);
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7', sessionId: 'session-1' }, { scope: SCOPE });
+  const result = await tool.execute({ action: 'probe', portPath: 'COM7', devSessionId: 'session-1' }, { scope: SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.chip, 'ESP32-S3', '芯片字段在输出开头，不能因为尾巴里没有就丢');
@@ -127,7 +127,7 @@ test('F3 probe: small streamed output is not marked truncated and fields split a
   };
   const { tool, output } = harness(runner);
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7', sessionId: 'session-1' }, { scope: SCOPE });
+  const result = await tool.execute({ action: 'probe', portPath: 'COM7', devSessionId: 'session-1' }, { scope: SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.chip, 'ESP32-S3', '跨 chunk 的行拼接后才能匹配');
@@ -146,7 +146,7 @@ test('F3 flash: a runner returning static output still gets the bounded tail and
 
   const result = await tool.execute({
     action: 'flash',
-    sessionId: 'session-1',
+    devSessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',

@@ -1334,7 +1334,7 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
     let offset = 0;
     for (;;) {
       const result = await read({
-        sessionId: 'serial-log-7',
+        devSessionId: 'serial-log-7',
         offsetBytes: offset,
         // 1 KiB 一页：页数够多（20+），文件句柄开关不至于把整套测试拖慢。
         maxBytes: 1024,
@@ -1355,13 +1355,13 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
     const joined = Buffer.concat(chunks);
     assert.equal(joined.equals(expected), true, '分页拼接必须和文件逐字节相等');
 
-    const atEnd = await read({ sessionId: 'serial-log-7', offsetBytes: expected.length });
+    const atEnd = await read({ devSessionId: 'serial-log-7', offsetBytes: expected.length });
     assert.equal(atEnd.ok, true);
     assert.equal(atEnd.value.bytes, '');
     assert.equal(atEnd.value.eof, true);
 
     const pastEnd = await read({
-      sessionId: 'serial-log-7',
+      devSessionId: 'serial-log-7',
       offsetBytes: expected.length + 1,
     });
     assert.equal(pastEnd.ok, false);
@@ -1374,11 +1374,11 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
     );
 
     for (const payload of [
-      { sessionId: 'serial-log-7', offsetBytes: -1 },
-      { sessionId: 'serial-log-7', offsetBytes: 1.5 },
-      { sessionId: 'serial-log-7', maxBytes: 0 },
-      { sessionId: 'serial-log-7', maxBytes: 8 * 1024 * 1024 },
-      { sessionId: '../escape' },
+      { devSessionId: 'serial-log-7', offsetBytes: -1 },
+      { devSessionId: 'serial-log-7', offsetBytes: 1.5 },
+      { devSessionId: 'serial-log-7', maxBytes: 0 },
+      { devSessionId: 'serial-log-7', maxBytes: 8 * 1024 * 1024 },
+      { devSessionId: '../escape' },
       {},
     ]) {
       const result = await read(payload);
@@ -1386,7 +1386,7 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
       assert.equal(result.error.code, 'session/validation-failed');
     }
 
-    const missing = await read({ sessionId: 'nope' });
+    const missing = await read({ devSessionId: 'nope' });
     assert.equal(missing.ok, false);
     assert.equal(missing.error.code, 'session/log-not-found');
   } finally {
@@ -1534,7 +1534,7 @@ test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 
     // 2) 伪造 projectKey：与令牌绑定值不一致 → 授权点拒（K3），一个都不许删。
     for (const action of ['logs.prune', 'logs.read']) {
       const forged = await call(action, {
-        sessionId: 'sess-1',
+        devSessionId: 'sess-1',
         projectKey: 'someone-elses-project',
         ...(action === 'logs.prune' ? { days: 3 } : {}),
       }, { token: tokenReal });
@@ -1543,15 +1543,15 @@ test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 
     }
     assert.equal(fs.existsSync(seeded), true, '伪造 key 不许产生任何删除');
 
-    // 3) root 令牌不指定项目：落 uncategorized（动作面契约），绝不回落到 proj-real。
+    // 3) root 令牌不指定项目：D9 下是参数错，绝不落兼容桶、也绝不回落到 proj-real。
     const rootPrune = await call('logs.prune', { days: 3 });
-    assert.equal(rootPrune.ok, true);
-    assert.equal(rootPrune.value.deleted, 0, 'root 未指定项目时不许碰 proj-real');
+    assert.equal(rootPrune.ok, false, 'root 未指定项目必须被拒');
+    assert.equal(rootPrune.error.code, 'session/validation-failed');
     assert.equal(fs.existsSync(seeded), true);
 
-    const rootRead = await call('logs.read', { sessionId: 'sess-1' });
+    const rootRead = await call('logs.read', { devSessionId: 'sess-1' });
     assert.equal(rootRead.ok, false);
-    assert.equal(rootRead.error.code, 'session/log-not-found', '另一个项目的日志读不到');
+    assert.equal(rootRead.error.code, 'session/validation-failed', 'D9：root 读日志也必须显式给项目键');
   } finally {
     cleanup(deniedDir);
   }

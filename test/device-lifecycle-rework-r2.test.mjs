@@ -164,7 +164,7 @@ test('R2 P0-1 生产目录：探测后枚举全部抛错时，旧缓存不得放
     },
   });
   const result = await tool.execute({
-    action: 'erase', sessionId: session.getInfo().id, expectedChip: 'esp32-s3',
+    action: 'erase', devSessionId: session.getInfo().id, expectedChip: 'esp32-s3',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
   // 枚举异常与真实身份歧义分开：暂时无法验证身份报 device/unverified，
@@ -209,7 +209,7 @@ test('R2 P0-1 生产目录：检查点前已在飞的扫描（返回旧快照）
     },
   });
   const result = await tool.execute({
-    action: 'erase', sessionId: session.getInfo().id, expectedChip: 'esp32-s3',
+    action: 'erase', devSessionId: session.getInfo().id, expectedChip: 'esp32-s3',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -238,7 +238,7 @@ test('R2 P0-2 强身份换成强 B / 降级为纯路径 / 同身份多路径：�
       },
     });
     const result = await tool.execute({
-      action: 'erase', sessionId: id, expectedChip: 'esp32-s3',
+      action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
     }, { scope: SCOPE });
     assert.equal(result.ok, false, item.name);
     assert.equal(result.error.code, 'device/ambiguous', item.name);
@@ -257,7 +257,7 @@ test('R2 P0-2 弱身份（仅路径）在探测前拒绝，零进程调用', asy
   const calls = [];
   const tool = flashToolFor(service, calls);
   const result = await tool.execute({
-    action: 'erase', sessionId: session.getInfo().id, expectedChip: 'esp32-s3',
+    action: 'erase', devSessionId: session.getInfo().id, expectedChip: 'esp32-s3',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -279,7 +279,7 @@ test('R2 P0-2 生产目录：同 COM7 出现 A/B 两个身份时保留冲突并�
     },
   });
   const result = await tool.execute({
-    action: 'flash', sessionId: session.getInfo().id, firmwarePath: 'x.bin',
+    action: 'flash', devSessionId: session.getInfo().id, firmwarePath: 'x.bin',
     offset: '0x10000', expectedChip: 'esp32-s3',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
@@ -307,7 +307,7 @@ test('R2 P0-2 探测中目录为空 / 会话被关闭：只探测不擦写，退
       },
     });
     const result = await tool.execute({
-      action: 'erase', sessionId: id, expectedChip: 'esp32-s3',
+      action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
     }, { scope: SCOPE });
     assert.equal(result.ok, false, mode);
     assert.equal(result.error.code, 'device/ambiguous', mode);
@@ -318,7 +318,7 @@ test('R2 P0-2 探测中目录为空 / 会话被关闭：只探测不擦写，退
       ref.ports = [row('A')];
       await waitFor(() => session.getState() === 'connected');
       const retry = await tool.execute({
-        action: 'erase', sessionId: id, expectedChip: 'esp32-s3',
+        action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
       }, { scope: SCOPE });
       assert.equal(retry.ok, true, JSON.stringify(retry.error));
       assert.ok(calls.some((call) => call.args.includes('erase_flash')));
@@ -348,7 +348,7 @@ test('R2 P0-3 工具解析期间换 B：解析完成后重核，零进程调用'
     },
   });
   const result = await tool.execute({
-    action: 'erase', sessionId: session.getInfo().id, expectedChip: 'esp32-s3',
+    action: 'erase', devSessionId: session.getInfo().id, expectedChip: 'esp32-s3',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -373,7 +373,7 @@ test('R2 P0-3 读取固件期间同身份重连（generation 1→3）：不得�
     },
   });
   const result = await tool.execute({
-    action: 'flash', sessionId: id, firmwarePath: 'x.bin', offset: '0x10000',
+    action: 'flash', devSessionId: id, firmwarePath: 'x.bin', offset: '0x10000',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
   assert.ok(after > before, `代次必须前进：${before} → ${after}`);
@@ -394,7 +394,7 @@ test('R2 P0-3 plan 读取固件期间关闭会话：plan 不得成功', async (t
     readFile: async () => { await service.close(id, { scope: GLOBAL }); },
   });
   const result = await tool.execute({
-    action: 'plan', sessionId: id, firmwarePath: 'x.bin', offset: '0x10000',
+    action: 'plan', devSessionId: id, firmwarePath: 'x.bin', offset: '0x10000',
   }, { scope: SCOPE });
   assert.equal(result.ok, false);
   assert.equal(calls.length, 0);
@@ -412,7 +412,7 @@ test('R2 P0-4 缺省/坏 level/空 exec/跨项目直调全部拒绝，零进程�
   const id = session.getInfo().id;
   const calls = [];
   const tool = flashToolFor(service, calls);
-  const args = { action: 'flash', sessionId: id, firmwarePath: 'x.bin', offset: '0x10000' };
+  const args = { action: 'flash', devSessionId: id, firmwarePath: 'x.bin', offset: '0x10000' };
   const contexts = [
     [{}, 'session/scope-required'],
     [{ projectKey: PROJECT }, 'session/scope-required'],
@@ -574,7 +574,7 @@ test('R2 P1 同工具并发擦除：只进入一次执行器，另一次 flash/p
     },
     resolveEsptool: async () => ({ command: 'stub', args: [] }),
   });
-  const run = () => tool.execute({ action: 'erase', sessionId: id }, { scope: SCOPE });
+  const run = () => tool.execute({ action: 'erase', devSessionId: id }, { scope: SCOPE });
   const first = run();
   await ready.promise;
   const second = run();
@@ -651,25 +651,17 @@ test('R2 P2 生产目录：打开时枚举异常降级离线保留会话，恢�
 });
 
 
-/* 契约与文档：sessionId 必填标记、MCP 描述和文档示例一致。 */
+/* 契约：serial_flash 只接受显式 devSessionId，旧 sessionId/stableId 不回到工具面。 */
 
-test('R2 契约与文档：serial_flash 显式目标（sessionId 或 stableId+portPath），示例不再缺目标', () => {
+test('R2 契约：serial_flash 显式目标统一为 devSessionId，不再提供 sessionId/stableId', () => {
   assert.ok(FLASH_PARAMETERS.required.includes('action'));
-  assert.equal(FLASH_PARAMETERS.required.includes('sessionId'), false, '第二阶段支持无会话时 stableId+portPath 离线预备');
+  assert.equal('sessionId' in FLASH_PARAMETERS.properties, false);
+  assert.equal('stableId' in FLASH_PARAMETERS.properties, false);
+  assert.ok('devSessionId' in FLASH_PARAMETERS.properties);
   const flash = face.TOOLS.find((tool) => tool.name === 'serial_flash');
   assert.ok(flash.inputSchema.required.includes('action'));
-  assert.match(flash.description, /sessionId or/);
-
-  const docsPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'docs/MCP-TOOLS.md');
-  const docs = readFileSync(docsPath, 'utf8');
-  const start = docs.indexOf('### serial_flash');
-  const end = docs.indexOf('### serial_wait', start);
-  assert.ok(start >= 0 && end > start, '文档必须包含 serial_flash 小节');
-  const section = docs.slice(start, end);
-  assert.match(section, /\| `sessionId` \| string \| 否 \|/, '参数表必须标记 sessionId 可选（可用 stableId+portPath）');
-  const examples = [...section.matchAll(/serial_flash\(\{[^\n]*\}\)/g)].map((match) => match[0]);
-  assert.ok(examples.length >= 2, '文档应保留 serial_flash 示例');
-  for (const example of examples) {
-    assert.match(example, /"sessionId"\s*:/, `示例缺少 sessionId：${example}`);
-  }
+  assert.equal('sessionId' in flash.inputSchema.properties, false);
+  assert.equal('stableId' in flash.inputSchema.properties, false);
+  assert.ok('devSessionId' in flash.inputSchema.properties);
+  assert.match(flash.description, /devSessionId/);
 });

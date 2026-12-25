@@ -14,8 +14,6 @@ import {
   sessionStats,
   snapshotOf,
 } from '../host/operation-result.js';
-import { createSshTerminalTool } from '../host/ssh-tool.js';
-import { createSerialSessionTool } from '../host/session-tool.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { SerialLogService } from '../host/serial-service.js';
@@ -101,7 +99,7 @@ test('SSH_TERMINAL_CODE_FAMILIES: ssh 终端动作把会话层与传输层的码
         },
       },
     });
-    const result = await call('ssh.write', { sessionId: 'ssh-terminal-1', data: 'x' });
+    const result = await call('ssh.write', { devSessionId: 'ssh-terminal-1', data: 'x' });
     assert.equal(result.ok, false, code);
     assert.equal(result.error.code, code);
   }
@@ -247,40 +245,6 @@ test('failure: a non-object details value is dropped instead of serialised', () 
   }
 });
 
-test('ssh_terminal: a device/ code from the service reaches the caller', async () => {
-  const tool = createSshTerminalTool({
-    service: {},
-    sshConnect: {
-      async open() {
-        throw Object.assign(new Error('the device went away'), { code: 'device/offline' });
-      },
-    },
-  });
-
-  const result = await tool.execute({ action: 'open', host: 'h', user: 'u' }, {});
-
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'device/offline');
-});
-
-test('serial_session: a terminal/ code from the service reaches the caller', async () => {
-  const session = { getInfo: () => ({ id: 'serial-log-1', state: 'connected' }) };
-  const tool = createSerialSessionTool({
-    service: {
-      findSerialSession: () => session,
-      getSession: () => session,
-      async close() {
-        throw Object.assign(new Error('the agent still holds this terminal'), { code: 'terminal/busy' });
-      },
-    },
-  });
-
-  const result = await tool.execute({ action: 'close', sessionId: 'serial-log-1' }, {});
-
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'terminal/busy');
-});
-
 /**
  * U14：`serial.snapshot` 的行对象**原样透传**（§4.4 C）——动作层不重拼 `source`/`kind`，
  * 只按 `maxLines` 截尾。真 `SerialLogService` + 真 `SerialSession` + 假串口。
@@ -335,7 +299,7 @@ test('serial.snapshot: line objects pass through untouched', async () => {
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
   const request = (action, params) => ({ action, params, client: { kind: 'shell', pid: 1 } });
 
-  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200 }), { token: SNAPSHOT_ROOT_TOKEN });
+  const opened = await dispatcher.dispatch(request('serial.open', { path: 'COM3', baudRate: 115200, projectKey: 'project-a' }), { token: SNAPSHOT_ROOT_TOKEN });
   assert.equal(opened.ok, true, JSON.stringify(opened));
   const sessionId = opened.value.session.id;
   transports[0].emitData('alpha\nbeta\ngamma\n');
@@ -343,7 +307,7 @@ test('serial.snapshot: line objects pass through untouched', async () => {
   // 收行经合并定时器落账：轮询到 3 行为止。
   let snapshot = null;
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    snapshot = await dispatcher.dispatch(request('serial.snapshot', { sessionId }), { token: SNAPSHOT_ROOT_TOKEN });
+    snapshot = await dispatcher.dispatch(request('serial.snapshot', { devSessionId: sessionId }), { token: SNAPSHOT_ROOT_TOKEN });
     assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
     if (snapshot.value.lines.length === 3) break;
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -357,7 +321,7 @@ test('serial.snapshot: line objects pass through untouched', async () => {
   assert.deepEqual(snapshot.value.stats, session.getStats(), 'stats 也原样带出');
 
   // `maxLines` 只截尾：取最后 2 行，行对象本身仍原样。
-  const tailed = await dispatcher.dispatch(request('serial.snapshot', { sessionId, maxLines: 2 }), { token: SNAPSHOT_ROOT_TOKEN });
+  const tailed = await dispatcher.dispatch(request('serial.snapshot', { devSessionId: sessionId, maxLines: 2 }), { token: SNAPSHOT_ROOT_TOKEN });
   assert.equal(tailed.ok, true, JSON.stringify(tailed));
   assert.deepEqual(tailed.value.lines, snapshot.value.lines.slice(-2), 'maxLines 截尾，不改变行对象');
 });

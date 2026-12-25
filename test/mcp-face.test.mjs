@@ -54,35 +54,35 @@ const TOOL_PARAMETERS = {
   serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor'],
   serial_list: ['project'],
   serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId'],
-  serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
-  serial_close: ['project', 'sessionId'],
+  serial_write: ['project', 'devSessionId', 'text'],
+  serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
+  serial_close: ['project', 'devSessionId'],
   ssh_open: ['project', 'host', 'port', 'username', 'keyPath', 'name'],
-  ssh_exec: ['project', 'sessionId', 'command', 'timeoutMs'],
-  ssh_close: ['project', 'sessionId'],
+  ssh_exec: ['project', 'devSessionId', 'command', 'timeoutMs'],
+  ssh_close: ['project', 'devSessionId'],
   serial_flash: [
-    'project', 'action', 'portPath', 'sessionId', 'stableId', 'firmwarePath', 'offset', 'format', 'dryRun',
+    'project', 'action', 'portPath', 'devSessionId', 'firmwarePath', 'offset', 'format', 'dryRun',
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
     'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
   ],
-  serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs', 'match'],
-  serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes', 'mode'],
+  serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
+  serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes', 'mode'],
   debug_session: [
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
-    'sessionId', 'generation', 'refresh', 'onClose', 'reason',
+    'devSessionId', 'generation', 'refresh', 'onClose', 'reason',
   ],
-  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'runId', 'stopId', 'items'],
+  debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'grantRef', 'runId', 'stopId', 'items'],
   debug_control: [
-    'project', 'action', 'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include',
+    'project', 'action', 'requestId', 'devSessionId', 'generation', 'runId', 'stopId', 'core', 'include',
     'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'actionName', 'address',
     'length', 'width', 'kind', 'type', 'resetType', 'level', 'stepLevel', 'access', 'handle',
   ],
   debug_trace: [
-    'project', 'action', 'requestId', 'grantRef', 'sessionId', 'generation', 'source', 'streamRef', 'filter',
+    'project', 'action', 'requestId', 'grantRef', 'devSessionId', 'generation', 'source', 'streamRef', 'filter',
     'durationMs', 'maxEvents', 'intervalMs', 'traceId', 'after', 'limit',
   ],
   debug_experiment: [
-    'project', 'action', 'requestId', 'sessionId', 'generation', 'planId', 'experimentId', 'trigger',
+    'project', 'action', 'requestId', 'devSessionId', 'generation', 'planId', 'experimentId', 'trigger',
     'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef',
   ],
 };
@@ -91,15 +91,15 @@ const REQUIRED = {
   serial_status: ['project'],
   serial_list: ['project'],
   serial_open: ['project', 'baudRate'],
-  serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId'],
-  serial_close: ['project', 'sessionId'],
+  serial_write: ['project', 'devSessionId', 'text'],
+  serial_read: ['project', 'devSessionId'],
+  serial_close: ['project', 'devSessionId'],
   ssh_open: ['project', 'host', 'username'],
-  ssh_exec: ['project', 'sessionId', 'command'],
-  ssh_close: ['project', 'sessionId'],
+  ssh_exec: ['project', 'devSessionId', 'command'],
+  ssh_close: ['project', 'devSessionId'],
   serial_flash: ['project', 'action'],
-  serial_wait: ['project'],
-  serial_raw_read: ['project', 'sessionId'],
+  serial_wait: ['project', 'devSessionId'],
+  serial_raw_read: ['project', 'devSessionId'],
   debug_session: ['project', 'action'],
   debug_inspect: ['project', 'action', 'items'],
   debug_control: ['project', 'action'],
@@ -288,7 +288,7 @@ test('tools: serial_read maxLines must be a positive integer and stays optional'
   assert.ok(!tool.inputSchema.required.includes('maxLines'));
   for (const bad of [0, -1]) {
     assert.equal(
-      face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1', maxLines: bad }),
+      face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: bad }),
       'argument maxLines must be a positive integer',
       `maxLines ${JSON.stringify(bad)}`,
     );
@@ -296,67 +296,64 @@ test('tools: serial_read maxLines must be a positive integer and stays optional'
   // 非整数先被通用类型校验挡住（同样是工具层 invalid-arguments）。
   for (const bad of [1.5, '3']) {
     assert.equal(
-      face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1', maxLines: bad }),
+      face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: bad }),
       'argument maxLines must be integer',
       `maxLines ${JSON.stringify(bad)}`,
     );
   }
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1' }), null);
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1', maxLines: 1 }), null);
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1' }), null);
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: 1 }), null);
 });
 
-test('tools: serial_wait cross-field rules (exactly one of sessionId/stableId, enum, ranges)', () => {
+test('tools: serial_wait requires explicit devSessionId and validates enum/ranges', () => {
   const tool = byName().get('serial_wait');
   const wait = (extra) => face.toolArgumentProblem(tool, { project: PROJECT, ...extra });
 
-  assert.equal(wait({}), 'exactly one of sessionId or stableId is required');
-  assert.equal(wait({ sessionId: 's1', stableId: 'usb-1' }), 'exactly one of sessionId or stableId is required');
-  assert.equal(wait({ sessionId: '   ', stableId: 'usb-1' }), null, 'blank sessionId does not count as provided');
-  assert.equal(wait({ sessionId: 's1', stableId: '   ' }), null, 'blank stableId does not count as provided');
-  assert.equal(wait({ sessionId: 's1' }), null);
-  assert.equal(wait({ stableId: 'USB\\VID_303A&PID_1001\\X' }), null);
+  assert.equal(wait({}), 'missing required argument devSessionId');
+  assert.equal(wait({ devSessionId: '   ' }), 'argument devSessionId must be a non-empty string');
+  assert.equal(wait({ devSessionId: 's1' }), null);
 
-  assert.match(wait({ sessionId: 's1', event: 'gone' }) ?? '', /argument event must be one of/);
-  for (const event of PRESENCE_EVENT_TYPES) assert.equal(wait({ sessionId: 's1', event }), null, event);
+  assert.match(wait({ devSessionId: 's1', event: 'gone' }) ?? '', /argument event must be one of/);
+  for (const event of PRESENCE_EVENT_TYPES) assert.equal(wait({ devSessionId: 's1', event }), null, event);
 
   for (const bad of [-1]) {
     assert.equal(
-      wait({ sessionId: 's1', afterCursor: bad }),
+      wait({ devSessionId: 's1', afterCursor: bad }),
       'argument afterCursor must be a non-negative integer',
       `afterCursor ${JSON.stringify(bad)}`,
     );
   }
   for (const bad of [1.5, '0']) {
     assert.equal(
-      wait({ sessionId: 's1', afterCursor: bad }),
+      wait({ devSessionId: 's1', afterCursor: bad }),
       'argument afterCursor must be integer',
       `afterCursor ${JSON.stringify(bad)}`,
     );
   }
-  assert.equal(wait({ sessionId: 's1', afterCursor: 0 }), null);
-  assert.equal(wait({ sessionId: 's1', afterCursor: 12 }), null);
+  assert.equal(wait({ devSessionId: 's1', afterCursor: 0 }), null);
+  assert.equal(wait({ devSessionId: 's1', afterCursor: 12 }), null);
 
   for (const bad of [0, 60001]) {
     assert.equal(
-      wait({ sessionId: 's1', timeoutMs: bad }),
+      wait({ devSessionId: 's1', timeoutMs: bad }),
       'argument timeoutMs must be an integer between 1 and 60000',
       `timeoutMs ${JSON.stringify(bad)}`,
     );
   }
   assert.equal(
-    wait({ sessionId: 's1', timeoutMs: 1.5 }),
+    wait({ devSessionId: 's1', timeoutMs: 1.5 }),
     'argument timeoutMs must be integer',
     'timeoutMs non-integer is rejected by the base type check',
   );
   assert.equal(
-    wait({ sessionId: 's1', timeoutMs: '30000' }),
+    wait({ devSessionId: 's1', timeoutMs: '30000' }),
     'argument timeoutMs must be integer',
     'timeoutMs string is rejected by the base type check',
   );
-  assert.equal(wait({ sessionId: 's1', timeoutMs: 1 }), null);
-  assert.equal(wait({ sessionId: 's1', timeoutMs: 60000 }), null);
+  assert.equal(wait({ devSessionId: 's1', timeoutMs: 1 }), null);
+  assert.equal(wait({ devSessionId: 's1', timeoutMs: 60000 }), null);
   // 缺 project 先报 project。
-  assert.equal(face.toolArgumentProblem(tool, { sessionId: 's1' }), 'missing required argument project');
+  assert.equal(face.toolArgumentProblem(tool, { devSessionId: 's1' }), 'missing required argument project');
 });
 
 test('tools: serial_read.include and serial_raw_read.mode enums keep the old defaults', () => {
@@ -364,16 +361,16 @@ test('tools: serial_read.include and serial_raw_read.mode enums keep the old def
   assert.deepEqual(read.inputSchema.properties.include.enum, ['text', 'events', 'both']);
   assert.equal(read.inputSchema.properties.include.default, 'both');
   assert.ok(!read.inputSchema.required.includes('include'), 'include 必须可选（缺省 both 就是旧行为）');
-  assert.equal(face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1' }), null, '缺省 both');
+  assert.equal(face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1' }), null, '缺省 both');
   for (const include of ['text', 'events', 'both']) {
-    assert.equal(face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include }), null, include);
+    assert.equal(face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include }), null, include);
   }
   assert.equal(
-    face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include: 'none' }),
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include: 'none' }),
     'argument include must be one of text, events, both',
   );
   assert.equal(
-    face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include: 1 }),
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include: 1 }),
     'argument include must be string',
     '非字符串先被通用类型校验挡住',
   );
@@ -382,28 +379,28 @@ test('tools: serial_read.include and serial_raw_read.mode enums keep the old def
   assert.deepEqual(raw.inputSchema.properties.mode.enum, ['base64', 'file']);
   assert.equal(raw.inputSchema.properties.mode.default, 'base64');
   assert.ok(!raw.inputSchema.required.includes('mode'), 'mode 必须可选（缺省 base64 不回宿主路径）');
-  assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1' }), null, '缺省 base64');
+  assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1' }), null, '缺省 base64');
   for (const mode of ['base64', 'file']) {
-    assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode }), null, mode);
+    assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1', mode }), null, mode);
   }
   assert.equal(
-    face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode: 'paths' }),
+    face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1', mode: 'paths' }),
     'argument mode must be one of base64, file',
   );
   assert.equal(
-    face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode: true }),
+    face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1', mode: true }),
     'argument mode must be string',
     '非字符串先被通用类型校验挡住',
   );
 
   // /rpc 参数同名透传：新参数不改变 project → projectKey 的映射，也不新增身份字段。
-  assert.deepEqual(face.rpcRequest('serial_read', { project: PROJECT, sessionId: 's1', include: 'events' }), {
+  assert.deepEqual(face.rpcRequest('serial_read', { project: PROJECT, devSessionId: 's1', include: 'events' }), {
     action: protocol.ACTION_NAMES.SERIAL[2],
-    params: { projectKey: PROJECT, sessionId: 's1', include: 'events' },
+    params: { projectKey: PROJECT, devSessionId: 's1', include: 'events' },
   });
-  assert.deepEqual(face.rpcRequest('serial_raw_read', { project: PROJECT, sessionId: 's1', mode: 'file' }), {
+  assert.deepEqual(face.rpcRequest('serial_raw_read', { project: PROJECT, devSessionId: 's1', mode: 'file' }), {
     action: protocol.ACTION_NAMES.SERIAL[6],
-    params: { projectKey: PROJECT, sessionId: 's1', mode: 'file' },
+    params: { projectKey: PROJECT, devSessionId: 's1', mode: 'file' },
   });
 });
 
@@ -626,18 +623,18 @@ test('tools: serial_flash / serial_wait / serial_raw_read are the v3 additions i
     params: { projectKey: PROJECT, action: 'plan', firmwarePath: 'C:\\build\\app.bin', offset: '0x10000', verify: false },
   });
   const waitRpc = face.rpcRequest('serial_wait', {
-    project: PROJECT, sessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000,
+    project: PROJECT, devSessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000,
   });
   assert.deepEqual(waitRpc, {
     action: 'serial.wait',
-    params: { projectKey: PROJECT, sessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000 },
+    params: { projectKey: PROJECT, devSessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000 },
   });
   const rawRpc = face.rpcRequest('serial_raw_read', {
-    project: PROJECT, sessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096,
+    project: PROJECT, devSessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096,
   });
   assert.deepEqual(rawRpc, {
     action: 'serial.raw.read',
-    params: { projectKey: PROJECT, sessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096 },
+    params: { projectKey: PROJECT, devSessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096 },
   });
 });
 
@@ -810,7 +807,7 @@ test('results: serial_wait immediate hit flattens to status:current with observe
   const { call } = mcpHarness(services);
 
   const before = Date.now();
-  const result = await call('serial_wait', { sessionId: 'serial-1', event: 'online' });
+  const result = await call('serial_wait', { devSessionId: 'serial-1', event: 'online' });
   const after = Date.now();
   assert.equal(result.ok, true, JSON.stringify(result.error));
 
@@ -845,15 +842,15 @@ test('errors: cli/* never appears in an MCP result', async () => {
     serial_status: {},
     serial_list: {},
     serial_open: { port: 'COM3', baudRate: 115200 },
-    serial_write: { sessionId: 's1', text: 'x' },
-    serial_read: { sessionId: 's1' },
-    serial_close: { sessionId: 's1' },
+    serial_write: { devSessionId: 's1', text: 'x' },
+    serial_read: { devSessionId: 's1' },
+    serial_close: { devSessionId: 's1' },
     ssh_open: { host: 'dev.example', username: 'dev' },
-    ssh_exec: { sessionId: 's1', command: 'ls' },
-    ssh_close: { sessionId: 's1' },
-    serial_flash: { action: 'probe', sessionId: 's1' },
-    serial_wait: { sessionId: 's1' },
-    serial_raw_read: { sessionId: 's1' },
+    ssh_exec: { devSessionId: 's1', command: 'ls' },
+    ssh_close: { devSessionId: 's1' },
+    serial_flash: { action: 'probe', devSessionId: 's1' },
+    serial_wait: { devSessionId: 's1' },
+    serial_raw_read: { devSessionId: 's1' },
   };
   for (const name of TOOL_NAMES) {
     const result = await call(name, validArgs[name]);
@@ -893,7 +890,7 @@ test('results: ssh_exec returns stdout, stderr:\'\', exitCode, exitCodeKnown', a
     audit: { async recordBestEffort() {} },
   };
   const { dispatcher, token } = mcpHarness(services);
-  const rpc = face.rpcRequest('ssh_exec', { project: PROJECT, sessionId: 'ssh-1', command: 'uname -a' });
+  const rpc = face.rpcRequest('ssh_exec', { project: PROJECT, devSessionId: 'ssh-1', command: 'uname -a' });
   const result = await dispatcher.dispatch(
     { action: rpc.action, params: { ...rpc.params, sentinel: false }, client: { kind: 'mcp' } },
     { token },
@@ -1046,7 +1043,7 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
 
   // ② 工具参数错：两条路径都由工具层（mcp-face.toolArgumentProblem）出 `tool/invalid-arguments`，载荷逐字相等。
   // 第一条：缺显式 project。
-  const args = { sessionId: 'serial-1' };
+  const args = { devSessionId: 'serial-1' };
   const tool = face.TOOLS.find((entry) => entry.name === 'serial_write');
   const problem = face.toolArgumentProblem(tool, args);
   assert.equal(problem, 'missing required argument project');
@@ -1060,10 +1057,10 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
 
   // 第二条：带了 project 但缺 text；第三条：project 非法。
   for (const [id, badArgs, expectedProblem] of [
-    [31, { project: PROJECT, sessionId: 'serial-1' }, 'missing required argument text'],
-    [32, { project: '   ', sessionId: 'serial-1', text: 'x' }, 'project: projectKey must be a non-empty string'],
-    [33, { project: 'uncategorized', sessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
-    [34, { project: '  uncategorized  ', sessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
+    [31, { project: PROJECT, devSessionId: 'serial-1' }, 'missing required argument text'],
+    [32, { project: '   ', devSessionId: 'serial-1', text: 'x' }, 'project: projectKey must be a non-empty string'],
+    [33, { project: 'uncategorized', devSessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
+    [34, { project: '  uncategorized  ', devSessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
   ]) {
     const problemForCase = face.toolArgumentProblem(tool, badArgs);
     assert.equal(problemForCase, expectedProblem);
@@ -1142,7 +1139,7 @@ test('http: initialize answers with the mcp-face initializeResult', async (t) =>
 // 逐字相等，缺口才不会随重构漂移。`serial_write` 打不存在的会话是最低成本的主机域失败。
 test('http: a host-domain error through /mcp is byte-identical to face.mcpResult of the dispatcher result', async (t) => {
   const { url, dispatcher, token } = await startMcpHost(t);
-  const args = { project: PROJECT, sessionId: 'serial-404', text: 'ping' };
+  const args = { project: PROJECT, devSessionId: 'serial-404', text: 'ping' };
   // 同一个分派器先走一遍参照路径：这就是 stdio 面将会拿到的载荷。
   const dispatchResult = await dispatcher.dispatch(
     { ...face.rpcRequest('serial_write', args), client: { kind: 'mcp' } },

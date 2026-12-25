@@ -231,7 +231,7 @@ async function openStreamTo(session) {
 function actionContext({ session, archive, params = {}, action = 'serial.read' }) {
   return {
     action,
-    params: { projectKey: PROJECT, sessionId: session.id, ...params },
+    params: { projectKey: PROJECT, devSessionId: session.id, ...params },
     scope: PROJECT_SCOPE,
     services: {
       sessions: {

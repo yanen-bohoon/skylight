@@ -94,9 +94,9 @@ export const TOOL_NAMES = Object.freeze([
   ...DEBUG_TOOL_NAMES,
 ]);
 
-const sessionIdSchema = Object.freeze({
+const devSessionIdSchema = Object.freeze({
   type: 'string',
-  description: 'Session id.',
+  description: 'Explicit DevSession id.',
 });
 
 /** v2 唯一新增的参数：给会话起一个人看得懂的名字（可选，§4.7 D1）。 */
@@ -107,14 +107,14 @@ const nameSchema = Object.freeze({
 
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
-const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash: probe/plan/flash/erase/reset/history; sessionId or stableId+portPath; '
+const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash: probe/plan/flash/erase/reset/history; explicit devSessionId; '
   + 'sha256; ELF uses config+partition table (offset rejected); four-axis '
   + 'executed/exitCode/verification/outcome, sessionRecovery, no auto-retry. '
-  + 'Example: serial_flash({project:"d",action:"plan"}).';
+  + 'Example: serial_flash({project:"d",devSessionId:"s",action:"plan"}).';
 
 const SERIAL_WAIT_DESCRIPTION = 'Wait presence on existing session; never creates one; afterCursor is event.cursor, '
   + 'not serial_read.nextCursor; current: status:"current", observedAt (never the call time); serial_open: '
-  + 'recover automatically; event:"line"+match.contains line wait. Example: serial_wait({project:"d"}).';
+  + 'recover automatically; event:"line"+match.contains line wait. Example: serial_wait({project:"d",devSessionId:"s"}).';
 
 /**
  * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
@@ -232,24 +232,24 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_write',
-    description: "Write text; CR/LF caller. Example: serial_write({project:\"d\",sessionId:\"s\",text:\"x\"}).",
+    description: "Write text; CR/LF caller. Example: serial_write({project:\"d\",devSessionId:\"s\",text:\"x\"}).",
     inputSchema: withProject({
       type: 'object',
       properties: {
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         text: { type: 'string' },
       },
-      required: ['sessionId', 'text'],
+      required: ['devSessionId', 'text'],
     }),
   },
   {
     name: 'serial_read',
     description: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef. '
-      + 'Example: serial_read({project:"d",sessionId:"s"}).',
+      + 'Example: serial_read({project:"d",devSessionId:"s"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         cursor: { type: 'integer', description: 'Opaque nextCursor.' },
         maxBytes: {
           type: 'integer',
@@ -273,13 +273,13 @@ const TOOL_DEFINITIONS = [
           description: '"both" (default) | "text" | "events".',
         },
       },
-      required: ['sessionId'],
+      required: ['devSessionId'],
     }),
   },
   {
     name: 'serial_close',
-    description: 'Close serial session. Example: serial_close({project:"d",sessionId:"s"}).',
-    inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
+    description: 'Close serial session. Example: serial_close({project:"d",devSessionId:"s"}).',
+    inputSchema: withProject({ type: 'object', properties: { devSessionId: devSessionIdSchema }, required: ['devSessionId'] }),
   },
   {
     name: 'ssh_open',
@@ -298,21 +298,21 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'ssh_exec',
-    description: 'Run command; stdout/stderr and exitCode. Example: ssh_exec({project:"d",sessionId:"s",command:"uname"}).',
+    description: 'Run command; stdout/stderr and exitCode. Example: ssh_exec({project:"d",devSessionId:"s",command:"uname"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         command: { type: 'string' },
         timeoutMs: { type: 'integer', description: 'Optional, ms.' },
       },
-      required: ['sessionId', 'command'],
+      required: ['devSessionId', 'command'],
     }),
   },
   {
     name: 'ssh_close',
-    description: 'Close SSH. Example: ssh_close({project:"d",sessionId:"s"}).',
-    inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
+    description: 'Close SSH. Example: ssh_close({project:"d",devSessionId:"s"}).',
+    inputSchema: withProject({ type: 'object', properties: { devSessionId: devSessionIdSchema }, required: ['devSessionId'] }),
   },
   {
     name: 'serial_flash',
@@ -325,13 +325,9 @@ const TOOL_DEFINITIONS = [
     inputSchema: withProject({
       type: 'object',
       properties: {
-        sessionId: {
+        devSessionId: {
           type: 'string',
-          description: 'Exactly one of sessionId/stableId.',
-        },
-        stableId: {
-          type: 'string',
-          description: 'Exactly one of sessionId/stableId.',
+          description: 'Explicit DevSession id of the existing serial session.',
         },
         event: {
           type: 'string',
@@ -360,7 +356,7 @@ const TOOL_DEFINITIONS = [
           description: 'Required for event "line": exact substring.',
         },
       },
-      required: [],
+      required: ['devSessionId'],
     }),
   },
   {
@@ -370,7 +366,7 @@ const TOOL_DEFINITIONS = [
     inputSchema: withProject({
       type: 'object',
       properties: {
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         byteOffset: {
           type: 'integer',
           minimum: 0,
@@ -391,7 +387,7 @@ const TOOL_DEFINITIONS = [
           description: '"base64" (default) | "file" (host paths).',
         },
       },
-      required: ['sessionId'],
+      required: ['devSessionId'],
     }),
   },
   {
@@ -407,7 +403,7 @@ const TOOL_DEFINITIONS = [
         profileRef: { type: 'string' },
         grantRef: { type: 'string' },
         elfRef: { type: 'string' },
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         refresh: { type: 'boolean' },
         onClose: { type: 'string', enum: ['leave', 'resume_if_host_paused'] },
@@ -419,14 +415,14 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_inspect',
-    description: 'Read snapshotId or sessionId+generation. '
+    description: 'Read snapshotId or devSessionId+generation. '
       + 'Example: debug_inspect({project:"d",action:"read",snapshotId:"s",items:[{kind:"registers"}]}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_inspect] },
         snapshotId: { type: 'string' },
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         live: { type: 'boolean' },
         grantRef: { type: 'string' },
@@ -447,7 +443,7 @@ const TOOL_DEFINITIONS = [
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_control] },
         requestId: { type: 'string' },
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         runId: { type: 'string' },
         stopId: { type: 'string' },
@@ -487,7 +483,7 @@ const TOOL_DEFINITIONS = [
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_trace] },
         requestId: { type: 'string' },
         grantRef: { type: 'string' },
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         source: { type: 'string' },
         streamRef: { type: 'string' },
@@ -506,13 +502,13 @@ const TOOL_DEFINITIONS = [
   {
     name: 'debug_experiment',
     description: 'Experiment plan/start; gaps invalid. Example: debug_experiment({project:"d",action:"plan",'
-      + 'sessionId:"s",generation:1,trigger:{contains:"RX"}}).',
+      + 'devSessionId:"s",generation:1,trigger:{contains:"RX"}}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_experiment] },
         requestId: { type: 'string' },
-        sessionId: sessionIdSchema,
+        devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         planId: { type: 'string' },
         experimentId: { type: 'string' },
@@ -788,7 +784,7 @@ function debugScalarProblem(schema, args) {
 
 /**
  * schema 表达不了的跨字段规则：显式 `project`、serial_open 的 port/stableId 至少其一、
- * serial_wait 的 sessionId/stableId 二选一与取值范围。
+ * serial_wait 的必填 devSessionId 与取值范围。
  */
 export function toolArgumentProblem(tool, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
@@ -854,9 +850,9 @@ export function toolArgumentProblem(tool, args) {
     }
   }
   if (tool?.name === 'serial_wait') {
-    const hasSessionId = typeof args.sessionId === 'string' && args.sessionId.trim() !== '';
-    const hasStableId = typeof args.stableId === 'string' && args.stableId.trim() !== '';
-    if (hasSessionId === hasStableId) return 'exactly one of sessionId or stableId is required';
+    if (typeof args.devSessionId !== 'string' || args.devSessionId.trim() === '') {
+      return 'argument devSessionId must be a non-empty string';
+    }
     if (args.event !== undefined && !SERIAL_WAIT_EVENT_TYPES.includes(args.event)) {
       return `argument event must be one of ${SERIAL_WAIT_EVENT_TYPES.join(', ')}`;
     }
@@ -905,7 +901,7 @@ export function rpcRequest(toolName, args = {}) {
   if (project !== undefined) params.projectKey = project;
   switch (toolName) {
     case 'serial_flash':
-      // 烧录会话身份只能来自可信作用域（令牌 + 显式 sessionId），禁止工具参数注入 scope。
+      // 烧录会话身份只能来自可信作用域（令牌 + 显式 devSessionId），禁止工具参数注入 scope。
       delete params.scope;
       break;
     case 'serial_open':

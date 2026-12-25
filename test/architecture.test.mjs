@@ -325,7 +325,7 @@ test('architecture: serial open request rules live only in serial-open-options.j
   const VOCABULARY = 'host/serial-open-options.js';
   // 旧扁平 RPC（host/rpc.js）与旧 CLI 桥（host/serial-cli-bridge.js）已删除；
   // 活着且能打开串口的入口只剩动作面与 Agent 工具，两个都必须走同一份词汇表。
-  const ENTRY_FILES = ['host/actions.js', 'host/session-tool.js'];
+  const ENTRY_FILES = ['host/actions.js'];
   for (const file of ENTRY_FILES) {
     const source = readFileSync(path.join(ROOT, file), 'utf8');
     assert.ok(
@@ -403,7 +403,7 @@ test('architecture: the error-code family boundary lives only in operation-resul
  * 字面量（帧状态、`state: 'connected'` 这类响应字段）不在这里拦。
  */
 test('architecture: waiting for a device is decided only in device-wait.js', () => {
-  const ENTRIES = ['host/session-tool.js', 'host/flash-tool.js', 'host/agent-tool.js'];
+  const ENTRIES = ['host/flash-tool.js'];
   const offenders = [];
   for (const file of ENTRIES) {
     const source = stripJsComments(readFileSync(path.join(ROOT, file), 'utf8'));
@@ -569,13 +569,13 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
       registryNames: Object.keys(ACTION_PARAMS),
     }),
     [],
-    '41 个动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
+    '30 个公开动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
   );
-  // §4.4 的族分布 A3 + B6 + C7 + D8 + E6 + F11，与协议表里的声明顺序一致
+  // §4.4 的公开族分布 A3 + B6 + C7 + D8 + E6（RETIRED 11 已迁出为壳专用能力），与协议表里的声明顺序一致
   assert.deepEqual(
     Object.keys(ACTION_NAMES).map((family) => ACTION_NAMES[family].length),
-    [3, 6, 7, 8, 6, 11],
-    '动作族分布偏了：§4.4 的 A–F 六段',
+    [3, 6, 7, 8, 6],
+    '动作族分布偏了：§4.4 的 A–E 五段',
   );
   // 登记表按协议表的顺序落，动作名一个字都不在 actions.js 里重写
   assert.deepEqual(Object.keys(ACTION_PARAMS), [...ACTION_LIST], 'host/actions.js 的登记顺序必须与 protocol.js 一致');
@@ -711,11 +711,10 @@ test('architecture: the session-service loopback flag is gone from the whole rep
   assert.deepEqual(offenders, [], 'the resolver must not callback the session service; there is nothing left to mark as already resolved');
 });
 
-test('architecture: ssh-tool opens sessions only through the assembly module', () => {
-  const source = readFileSync(path.join(ROOT, 'host/ssh-tool.js'), 'utf8');
+test('architecture: ssh.open opens sessions only through the assembly service', () => {
+  const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
   const secondDoors = ['openTerminal(', 'openSshTerminal(', 'sshProfileService.open'];
   const found = secondDoors.filter((needle) => source.includes(needle));
-  assert.deepEqual(found, [], 'the tool must not pick between the profile service and the session service');
-  assert.ok(source.includes('sshConnect.open('), 'every open goes through the one assembly entry');
-  assert.ok(!source.includes('service?.sshProfileService'), 'the session service no longer carries a profile service to reach through');
+  assert.deepEqual(found, [], 'the action layer must not pick between the profile service and the session service');
+  assert.ok(source.includes('connect.open(request)'), 'every open goes through the one assembly entry');
 });

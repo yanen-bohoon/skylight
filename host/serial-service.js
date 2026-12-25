@@ -1,5 +1,5 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
-import { GLOBAL_SCOPE, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
+import { GLOBAL_SCOPE, UNCATEGORIZED_PROJECT_KEY, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
 import { SerialPortTransport } from './serial-transport.js';
 import {
   createPortCatalog,
@@ -657,7 +657,7 @@ export class SerialLogService {
       id: info.id,
       sessionType,
       name: this.#nameOf(info.id, sessionType, endpointBase),
-      project: resolveProjectKey(meta.projectKey),
+      project: resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY),
       agent: meta.agent ?? null,
       openedBy: openedByOf(meta.origin),
       // openedAt 是主机时钟（§3.1），登记时没记就当场补一个，投影里永不为空。
@@ -968,7 +968,12 @@ export class SerialLogService {
     const guardScope = scope !== null && typeof scope === 'object' && typeof scope.level === 'string'
       ? scope
       : GLOBAL_SCOPE;
-    const requestedProjectKey = resolveProjectKey(this.#projectKeyOf(projectKey, dshSessionId));
+    let requestedProjectKey;
+    try {
+      requestedProjectKey = resolveProjectKey(this.#projectKeyOf(projectKey, dshSessionId));
+    } catch (error) {
+      throw new SerialSessionError('session/validation-failed', error instanceof Error ? error.message : String(error));
+    }
 
     // P1-1：同项目并发创建只产出一个会话；在第一个 await 之前同步占位。
     const reservationKey = `${guardScope.level}\u0000${requestedProjectKey}\u0000${requestedStableIdOf(stableIdValue) ?? ''}\u0000${hasPath ? path.trim().toUpperCase() : ''}`;
@@ -1211,7 +1216,7 @@ export class SerialLogService {
       channel,
       origin,
       dshSessionId,
-      projectKey: this.#projectKeyOf(projectKey, dshSessionId),
+      projectKey: projectKeyResolved,
       createdAt,
       agent,
     }, this.#now);
@@ -1386,7 +1391,7 @@ export class SerialLogService {
     const candidates = entries.filter(({ id, session, meta }) =>
       this.#publicStateOf(id) !== 'closed'
       && this.#closingFor.has(id) === false
-      && resolveProjectKey(meta.projectKey) === projectKey
+      && resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY) === projectKey
       && session !== null && session !== undefined);
     if (candidates.length === 0) return { session: null, conflict: null };
     const normalizedPath = typeof path === 'string' && path.trim().length > 0 ? path.trim().toUpperCase() : null;
@@ -1571,6 +1576,17 @@ export class SerialLogService {
       }
     }
     const scope = this.#sshScopeOf(options);
+    let resolvedProjectKey;
+    try {
+      const explicitProject = typeof options.projectKey === 'string' && options.projectKey.trim() !== ''
+        ? options.projectKey
+        : scope?.projectKey;
+      resolvedProjectKey = resolveProjectKey(
+        scope !== null && scope.level === 'project' ? scope.projectKey : explicitProject,
+      );
+    } catch (error) {
+      throw new SshTerminalError('ssh/validation-failed', error instanceof Error ? error.message : String(error));
+    }
     const normalized = normalizeSshOptions(options);
     const sessionId = this.#uniqueSessionIdFor(this.sshIdFactory);
     // §3.5：打开方给的名字去掉控制字符后存进注册表；没给就不在这里现拼兜底名，
@@ -1593,7 +1609,7 @@ export class SerialLogService {
       channel: options.channel,
       origin: options.origin,
       dshSessionId: scope?.dshSessionId ?? options.dshSessionId,
-      projectKey: scope?.projectKey,
+      projectKey: resolvedProjectKey,
       createdAt: options.createdAt,
       agent: options.agent,
     }, this.#now);
@@ -2436,7 +2452,7 @@ export class SerialLogService {
     }
     return {
       sessionId,
-      projectKey: resolveProjectKey(meta?.projectKey),
+      projectKey: resolveProjectKey(meta?.projectKey, UNCATEGORIZED_PROJECT_KEY),
       stableId: isStrongIdentity(stable) ? stable : null,
       path: typeof info?.path === 'string' ? info.path : (typeof session?.path === 'string' ? session.path : ''),
       state: internalState,

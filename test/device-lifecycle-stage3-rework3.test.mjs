@@ -215,14 +215,14 @@ async function assertSingleWakeEvidence(stack, { stableId, expectedEpoch, expect
   assert.ok(ref && Number.isInteger(ref.rawByteOffset) && Number.isInteger(ref.offsetBytes));
 
   // serial_raw_read(byteOffset: rawByteOffset) 回读原始行。
-  const raw = await stack.callMcp('serial_raw_read', { sessionId: ref.sessionId, byteOffset: ref.rawByteOffset, maxBytes: 120 });
+  const raw = await stack.callMcp('serial_raw_read', { devSessionId: ref.sessionId, byteOffset: ref.rawByteOffset, maxBytes: 120 });
   assert.equal(raw.isError, undefined, JSON.stringify(raw));
   const rawText = Buffer.from(raw.payload.bytes, 'base64').toString('utf8');
   assert.equal(rawText.split(/\r?\n/)[0], WAKE_ROM_LINE, 'rawByteOffset 必须精确回读 ROM 复位原因行');
 
   // serial_read(offsetBytes: offsetBytes) 回读归档行（lines.ndjson 的 x 字段为原始行文本）。
   const arch = await waitUntil(async () => {
-    const res = await stack.callMcp('serial_read', { sessionId: ref.sessionId, offsetBytes: ref.offsetBytes, maxBytes: 512 });
+    const res = await stack.callMcp('serial_read', { devSessionId: ref.sessionId, offsetBytes: ref.offsetBytes, maxBytes: 512 });
     if (res.isError) return null;
     const decoded = Buffer.from(res.payload.bytes, 'base64').toString('utf8');
     const rows = decoded.trim().split('\n').map((line) => JSON.parse(line));

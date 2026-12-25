@@ -18,6 +18,7 @@ import { demoProbeDriver } from './drivers/demo-probe.js';
 import { deviceProjectionDriver } from './drivers/device-projection.js';
 import { projectRegistryDriver } from './drivers/project-registry.js';
 import { serialConfigureDriver } from './drivers/serial-configure.js';
+import { retiredShellDriver } from './drivers/retired-shell.js';
 
 /** 参与 Host 装配的驱动。新增驱动只在这里加一行（测试/生成文件另列）。 */
 export const DRIVERS = Object.freeze([
@@ -29,6 +30,8 @@ export const DRIVERS = Object.freeze([
   projectRegistryDriver,
   // owner 2026-12-23：serial.configure 的壳入口（action: null，entries: ['shell']）。
   serialConfigureDriver,
+  // U7 首批迁出：旧 RETIRED 管理动作只留壳入口（action: null，entries: ['shell']）。
+  retiredShellDriver,
   // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
 ]);
 

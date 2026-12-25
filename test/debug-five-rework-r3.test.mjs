@@ -20,6 +20,12 @@ import { actionHarness } from './action-harness.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
+const withDevSessionId = (params = {}) => {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)
+    || !Object.hasOwn(params, 'sessionId') || Object.hasOwn(params, 'devSessionId')) return params;
+  const { sessionId, ...rest } = params;
+  return { ...rest, devSessionId: sessionId };
+};
 const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
@@ -122,7 +128,7 @@ function makeHarness({
     return harness.dispatcher.dispatchDebug(
       {
         action,
-        params: { projectKey: PROJECT, ...needGrant ? { grantRef: DEFAULT_GRANT.id } : {}, ...params },
+        params: { projectKey: PROJECT, ...needGrant ? { grantRef: DEFAULT_GRANT.id } : {}, ...withDevSessionId(params) },
         client: { kind: 'mcp', pid: 1 },
       },
       {

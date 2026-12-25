@@ -36,6 +36,7 @@ test('serial.open forwards unified session options to the service', async () => 
     absenceTimeoutMs: 0,
     reconnectDelaysMs: [10, 20, 40],
     waitForDeviceMs: 0,
+    projectKey: 'test-project',
   });
 
   assert.deepEqual(openedOptions, {
@@ -46,6 +47,7 @@ test('serial.open forwards unified session options to the service', async () => 
     reconnectDelaysMs: [10, 20, 40],
     waitForDeviceMs: 0,
     channel: 'panel',
+    projectKey: 'test-project',
     scope: { level: 'global' },
   });
   assert.deepEqual(result, {
@@ -82,6 +84,7 @@ test('serial.open allows an offline open with stableId but requires path or stab
     baudRate: 115200,
     stableId: 'rpc-stable-nopath',
     waitForDeviceMs: 0,
+    projectKey: 'test-project',
   });
 
   assert.equal(result.ok, true);
@@ -90,6 +93,7 @@ test('serial.open allows an offline open with stableId but requires path or stab
     stableId: 'rpc-stable-nopath',
     waitForDeviceMs: 0,
     channel: 'panel',
+    projectKey: 'test-project',
     scope: { level: 'global' },
   });
   assert.equal(result.value.session.path, '');
@@ -150,7 +154,8 @@ test('serial.open passes device/* codes through for offline, timeout, and ambigu
       path: 'COM3',
       baudRate: 115200,
       stableId: 'rpc-stable-code',
-      });
+      projectKey: 'test-project',
+    });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, code);
     assert.match(result.error.message, /offline/);
@@ -169,7 +174,7 @@ test('serial.write passes device/* codes through; sessions.close keeps the sessi
       },
     },
   });
-  const writeResult = await write.call('serial.write', { sessionId: 's1', data: 'AT' });
+  const writeResult = await write.call('serial.write', { devSessionId: 's1', data: 'AT' });
   assert.equal(writeResult.ok, false);
   assert.equal(writeResult.error.code, 'device/offline');
 
@@ -185,7 +190,7 @@ test('serial.write passes device/* codes through; sessions.close keeps the sessi
       },
     },
   });
-  const closeResult = await close.call('sessions.close', { sessionId: 's1' });
+  const closeResult = await close.call('sessions.close', { devSessionId: 's1' });
   assert.equal(closeResult.ok, false);
   assert.equal(closeResult.error.code, 'session/close-failed');
 });
@@ -210,6 +215,6 @@ test('sessions.list passes unified presence fields through unchanged', async () 
     },
   });
 
-  const result = await call('sessions.list', {}, { token: tokenForProject('uncategorized') });
-  assert.deepEqual(result, { ok: true, value: { projectKey: 'uncategorized', sessions } });
+  const result = await call('sessions.list', {}, { token: tokenForProject('test-project') });
+  assert.deepEqual(result, { ok: true, value: { projectKey: 'test-project', sessions } });
 });

@@ -63,25 +63,41 @@ export function mcpProjectKeyProblem(value) {
 }
 
 /**
- * The scope a caller acts in. An absent or empty key is *not* "all projects":
- * it falls back to the default project, so omitting the key can never widen
- * what the caller sees.
+ * The scope a caller acts in.
+ *
+ * D9：缺省/空白/`uncategorized` 不再被静默归一成「默认项目」。新会话/新设备等
+ * 入口必须显式给出真实项目键（非 MCP 与 MCP 同一口径）；`uncategorized` 只允许
+ * 由旧档案读取方显式传 `fallback` 时保留，供一次性迁移读取。
  *
  * @param {unknown} value
- * @param {string} [fallback]
+ * @param {string} [fallback] 仅旧档案读取方显式传入的兼容落点
  * @returns {string}
  */
-export function resolveProjectKey(value, fallback = UNCATEGORIZED_PROJECT_KEY) {
-  // Absent means "this caller did not say", which is the default project.
-  // A wrong *type* is a bug, not an absence: silently defaulting it would
-  // change the caller's scope without telling anyone.
+export function resolveProjectKey(value, fallback = undefined) {
   if (value !== undefined && value !== null && typeof value !== 'string') {
     throw new TypeError('projectKey must be a non-empty string');
   }
-  const source = typeof value === 'string' && value.trim().length > 0 ? value : fallback;
-  const problem = projectKeyProblem(source);
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (trimmed === UNCATEGORIZED_PROJECT_KEY) {
+    // 新入口（未传 fallback）一律拒绝；旧档案读取方显式带 fallback 时把它当迁移源读取。
+    if (fallback === undefined || fallback === null) {
+      throw new TypeError('projectKey uncategorized is only a one-time migration source');
+    }
+    const fallbackProblem = projectKeyProblem(fallback);
+    if (fallbackProblem !== null) throw new TypeError(fallbackProblem);
+    return fallback.trim();
+  }
+  if (trimmed.length === 0) {
+    if (fallback === undefined || fallback === null) {
+      throw new TypeError('projectKey must be explicitly provided');
+    }
+    const fallbackProblem = projectKeyProblem(fallback);
+    if (fallbackProblem !== null) throw new TypeError(fallbackProblem);
+    return fallback.trim();
+  }
+  const problem = projectKeyProblem(trimmed);
   if (problem !== null) throw new TypeError(problem);
-  return source.trim();
+  return trimmed;
 }
 
 /**
@@ -95,7 +111,10 @@ export function resolveProjectKey(value, fallback = UNCATEGORIZED_PROJECT_KEY) {
  * @returns {boolean}
  */
 export function scopeAllows(entryScope, callerScope) {
-  return resolveProjectKey(entryScope) === resolveProjectKey(callerScope);
+  // 旧档案/旧会话可能没有 projectKey：读取兼容把它归在 uncategorized 读取桶；新调用方
+  // 仍必须显式给项目键，不会因此看见别人的项目。
+  return resolveProjectKey(entryScope, UNCATEGORIZED_PROJECT_KEY)
+    === resolveProjectKey(callerScope, UNCATEGORIZED_PROJECT_KEY);
 }
 
 /**
@@ -121,13 +140,22 @@ export function normalizeScopeLevel(value) {
  * @param {{ level?: unknown, projectKey?: unknown, dshSessionId?: unknown }} [options]
  * @returns {Readonly<{ level: string, projectKey: string, dshSessionId: string | null }>}
  */
-export function resolveScope({ level, projectKey, dshSessionId } = {}) {
+export function resolveScope({ level, projectKey, dshSessionId, fallback } = {}) {
   const session = typeof dshSessionId === 'string' && dshSessionId.trim() !== ''
     ? dshSessionId.trim()
     : null;
+  const normalizedLevel = normalizeScopeLevel(level);
+  // D9：project 作用域必须显式项目键；global/session 不是新会话落点，保留内部占位
+  // （已解析的 GLOBAL_SCOPE 必须能原样再进 resolveScope），外部显式真实项目键也须合法。
+  const resolvedKey = normalizedLevel === 'project'
+    ? resolveProjectKey(projectKey, fallback)
+    : (typeof projectKey === 'string' && projectKey.trim() !== ''
+      && projectKey.trim() !== UNCATEGORIZED_PROJECT_KEY
+      ? resolveProjectKey(projectKey)
+      : UNCATEGORIZED_PROJECT_KEY);
   return Object.freeze({
-    level: normalizeScopeLevel(level),
-    projectKey: resolveProjectKey(projectKey),
+    level: normalizedLevel,
+    projectKey: resolvedKey,
     dshSessionId: session,
   });
 }

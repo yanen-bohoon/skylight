@@ -424,10 +424,10 @@ test('R2-02 sleep-enter + offline + DEEPSLEEP_RESET：同端口与跨端口迁�
       assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true);
       assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true);
       assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
-      const raw = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: opened.id, byteOffset: ref.rawByteOffset, maxBytes: 160 });
+      const raw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: opened.id, byteOffset: ref.rawByteOffset, maxBytes: 160 });
       assert.equal(raw.payload.ok, true);
       assert.match(Buffer.from(raw.payload.bytes, 'base64').toString('utf8'), new RegExp(expected));
-      const archive = await stack.callMcp(PROJECT, 'serial_read', { sessionId: opened.id, offsetBytes: ref.offsetBytes, maxBytes: 4096 });
+      const archive = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: opened.id, offsetBytes: ref.offsetBytes, maxBytes: 4096 });
       assert.equal(archive.payload.ok, true);
       assert.match(Buffer.from(archive.payload.bytes, 'base64').toString('utf8'), new RegExp(expected));
     }
@@ -494,7 +494,7 @@ test('R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeu
 
   // 1) 普通 flash（suspend/resume，无 reset）：不产生新 online、不增 wakeups、不推进 bootEpoch。
   const plain = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000,
   });
   assert.equal(plain.payload.ok, true, JSON.stringify(plain));
@@ -506,7 +506,7 @@ test('R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeu
 
   // 2) resetAfter hard：flash<reset<boot 顺序，reset/boot 共享新 bootEpoch 与 flashId，wakeups 不变。
   const withReset = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000, resetAfter: 'hard', bootLogMs: 80, resetTimeoutMs: 1000,
   });
   assert.equal(withReset.payload.ok, true, JSON.stringify(withReset));
@@ -526,7 +526,7 @@ test('R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeu
   assert.equal(afterReset.cycles.wakeups, 1, '烧录复位不增加 wakeups');
 
   // 3) 独立 reset：不增加 wakeups，bootEpoch 继续单次推进，携带 reset- 关联 id。
-  const standalone = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', sessionId: id, bootLogMs: 80, resetTimeoutMs: 1000 });
+  const standalone = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', devSessionId: id, bootLogMs: 80, resetTimeoutMs: 1000 });
   assert.equal(standalone.payload.ok, true, JSON.stringify(standalone));
   assert.equal(standalone.payload.reset.applied, true);
   await waitUntil(async () => (await stack.timelineEvents('A')).filter((event) => event.kind === 'reset').length >= 2, 3000, 'second reset');
@@ -632,7 +632,7 @@ test('R2-05 截断/省略启动日志（行数上限与字符上限，均无 dro
   const a = await stack.openSession({ portPath: 'COM7', stableId: 'A' });
   stack.latestTransport().emitData('I (1) boot: RX ready\r\n');
   await waitEvent(stack, 'A', (event) => event.kind === 'boot');
-  const resetA = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', sessionId: a.id, bootLogMs: 100, resetTimeoutMs: 1000 });
+  const resetA = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', devSessionId: a.id, bootLogMs: 100, resetTimeoutMs: 1000 });
   assert.equal(resetA.payload.ok, true, JSON.stringify(resetA));
   const bootLogA = resetA.payload.bootLog;
   assert.equal(bootLogA.truncated, true);
@@ -654,7 +654,7 @@ test('R2-05 截断/省略启动日志（行数上限与字符上限，均无 dro
   const b = await stack.openSession({ portPath: 'COM8', stableId: 'B' });
   stack.latestTransport().emitData('I (1) boot: RX ready\r\n');
   await waitEvent(stack, 'B', (event) => event.kind === 'boot');
-  const resetB = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', sessionId: b.id, bootLogMs: 100, resetTimeoutMs: 1000 });
+  const resetB = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', devSessionId: b.id, bootLogMs: 100, resetTimeoutMs: 1000 });
   assert.equal(resetB.payload.ok, true, JSON.stringify(resetB));
   const bootLogB = resetB.payload.bootLog;
   assert.ok(bootLogB.omittedLines > 0);

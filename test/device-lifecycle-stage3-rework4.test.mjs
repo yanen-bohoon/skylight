@@ -176,7 +176,7 @@ async function driveIntoDeepSleep(stack, stableId, session) {
 
 /** 深睡离线后显式 serial_close，等 session-closed 观测边界落盘。 */
 async function closeClosedSession(stack, stableId, session) {
-  const closed = await stack.callMcp('serial_close', { sessionId: session.id });
+  const closed = await stack.callMcp('serial_close', { devSessionId: session.id });
   assert.equal(closed.payload?.ok, true, JSON.stringify(closed));
   await waitUntil(async () => (await stack.events(stableId)).some((e) => e.kind === 'session-closed'), 3000, 'session-closed');
 }
@@ -185,12 +185,12 @@ async function closeClosedSession(stack, stableId, session) {
 async function assertWakeReadback(stack, wake) {
   const ref = wake.evidenceRefs?.[0];
   assert.ok(ref && Number.isInteger(ref.rawByteOffset) && Number.isInteger(ref.offsetBytes), JSON.stringify(ref));
-  const raw = await stack.callMcp('serial_raw_read', { sessionId: ref.sessionId, byteOffset: ref.rawByteOffset, maxBytes: 120 });
+  const raw = await stack.callMcp('serial_raw_read', { devSessionId: ref.sessionId, byteOffset: ref.rawByteOffset, maxBytes: 120 });
   assert.equal(raw.isError, undefined, JSON.stringify(raw));
   const rawText = Buffer.from(raw.payload.bytes, 'base64').toString('utf8');
   assert.equal(rawText.split(/\r?\n/)[0], WAKE_ROM_LINE, 'rawByteOffset 必须精确回读 ROM 复位原因行');
   const arch = await waitUntil(async () => {
-    const res = await stack.callMcp('serial_read', { sessionId: ref.sessionId, offsetBytes: ref.offsetBytes, maxBytes: 512 });
+    const res = await stack.callMcp('serial_read', { devSessionId: ref.sessionId, offsetBytes: ref.offsetBytes, maxBytes: 512 });
     if (res.isError) return null;
     const decoded = Buffer.from(res.payload.bytes, 'base64').toString('utf8');
     const rows = decoded.trim().split('\n').map((line) => JSON.parse(line));

@@ -190,7 +190,7 @@ const CORE0_CONSTRAINT = {
 
 export const DEBUG_CONTROL_ACTIONS = freezeDeep({
   plan: {
-    allowed: ['sessionId', 'generation', 'core', 'include', 'actionName'],
+    allowed: ['devSessionId', 'generation', 'core', 'include', 'actionName'],
     required: [],
     oneOfRequired: [],
     aliases: {},
@@ -207,10 +207,10 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
   },
   capture: {
     allowed: [
-      'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume',
+      'requestId', 'devSessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume',
       'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes',
     ],
-    required: ['requestId', 'sessionId', 'include'],
+    required: ['requestId', 'devSessionId', 'include'],
     oneOfRequired: [],
     aliases: {},
     defaults: {
@@ -249,8 +249,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'capture', impact: 'capture', cleanupGrantRef: true },
   },
   halt: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'],
-    required: ['requestId', 'sessionId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'],
+    required: ['requestId', 'devSessionId'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
@@ -258,8 +258,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'halt', impact: 'control' },
   },
   resume: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
@@ -267,8 +267,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'resume', impact: 'control' },
   },
   reset: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId'],
     oneOfRequired: [['resetType', 'type']],
     aliases: { resetType: ['type'] },
     defaults: { core: 0 },
@@ -288,8 +288,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'reset', impact: 'reset' },
   },
   step: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId'],
     oneOfRequired: [],
     aliases: { level: ['stepLevel'] },
     defaults: { core: 0, level: 'instruction' },
@@ -307,8 +307,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'step', impact: 'step' },
   },
   breakpoint_set: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId', 'address'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'address'],
     oneOfRequired: [],
     aliases: { type: ['kind'] },
     defaults: { core: 0, length: 4, type: 'hw' },
@@ -337,8 +337,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'breakpoint', impact: 'breakpoint' },
   },
   breakpoint_remove: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId', 'handle'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'handle'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
@@ -346,8 +346,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'breakpoint', impact: 'breakpoint' },
   },
   watchpoint_set: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId', 'address'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'address'],
     oneOfRequired: [],
     aliases: { length: ['width'], access: ['type'] },
     defaults: { core: 0, length: 4, access: 'w' },
@@ -373,8 +373,8 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
     authorization: { grantRef: true, grantAction: 'watchpoint', impact: 'watchpoint' },
   },
   watchpoint_remove: {
-    allowed: ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
-    required: ['requestId', 'sessionId', 'handle'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'handle'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
@@ -406,13 +406,13 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
       },
       authorization: { grantRef: true, grantAction: 'connect', impact: 'control' },
     },
-    state: { allowed: ['sessionId', 'generation', 'refresh'], required: ['sessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
-    capabilities: { allowed: ['sessionId', 'generation'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
-    close: { allowed: ['sessionId', 'generation', 'reason'], required: ['sessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    state: { allowed: ['devSessionId', 'generation', 'refresh'], required: ['devSessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    capabilities: { allowed: ['devSessionId', 'generation'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    close: { allowed: ['devSessionId', 'generation', 'reason'], required: ['devSessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
   },
   debug_inspect: {
     read: {
-      allowed: ['snapshotId', 'sessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'],
+      allowed: ['snapshotId', 'devSessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'],
       required: ['items'],
       oneOfRequired: [], aliases: {}, defaults: {}, constraints: {},
       authorization: { grantRefWhen: 'live', grantAction: 'inspect', impact: 'read' },
@@ -421,8 +421,8 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   debug_control: DEBUG_CONTROL_ACTIONS,
   debug_trace: {
     start: {
-      allowed: ['requestId', 'sessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs', 'grantRef'],
-      required: ['requestId', 'sessionId', 'source', 'streamRef'],
+      allowed: ['requestId', 'devSessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs', 'grantRef'],
+      required: ['requestId', 'devSessionId', 'source', 'streamRef'],
       oneOfRequired: [], aliases: {}, defaults: {},
       constraints: {
         source: {
@@ -442,12 +442,12 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   },
   debug_experiment: {
     plan: {
-      allowed: ['sessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'],
-      required: ['sessionId', 'trigger', 'collect', 'compare'],
+      allowed: ['devSessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'],
+      required: ['devSessionId', 'trigger', 'collect', 'compare'],
       oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null,
     },
     start: {
-      allowed: ['planId', 'sessionId', 'generation', 'grantRef', 'requestId'],
+      allowed: ['planId', 'devSessionId', 'generation', 'grantRef', 'requestId'],
       required: [],
       oneOfRequired: [], aliases: {}, defaults: {}, constraints: {},
       authorization: { grantRef: true, grantAction: 'experiment', impact: 'experiment' },
@@ -482,7 +482,7 @@ export function debugControlActionProblem(params) {
 
 function controlRequiredProblem(toolName, action, key) {
   if (key === 'requestId') return { reason: 'request-id-required', message: `${action} 需要 requestId` };
-  if (key === 'sessionId') return { reason: 'session-id-required', message: 'sessionId 必须是非空字符串' };
+  if (key === 'devSessionId') return { reason: 'session-id-required', message: 'devSessionId 必须是非空字符串' };
   if (key === 'include') return { reason: 'include-required', message: 'capture 需要非空 include' };
   if (key === 'handle') return { reason: 'handle-required', message: `${action} 需要 handle` };
   if (key === 'address') {

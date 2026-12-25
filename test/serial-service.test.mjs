@@ -101,8 +101,10 @@ test('SerialLogService: open assigns unique ids and makes the newest session act
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const first = await service.open({ path: 'COM1', baudRate: 115200 });
-  const second = await service.open({ path: 'COM2', baudRate: 9600 });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
+  const second = await service.open({
+    projectKey: 'test-project', path: 'COM2', baudRate: 9600 });
 
   assert.equal(first.options.id, 'serial-log-1');
   assert.equal(second.options.id, 'serial-log-2');
@@ -120,9 +122,11 @@ test('SerialLogService: refuses a second open of the same serial path', async ()
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const first = await service.open({ path: 'COM18', baudRate: 115200, kind: 'native' });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM18', baudRate: 115200, kind: 'native' });
   await assert.rejects(
-    service.open({ path: 'com18', baudRate: 921600, kind: 'native' }),
+    service.open({
+    projectKey: 'test-project', path: 'com18', baudRate: 921600, kind: 'native' }),
     (error) => {
       assert.equal(error.code, 'session/already-active');
       assert.equal(error.details.sessionId, 'serial-log-1');
@@ -134,7 +138,8 @@ test('SerialLogService: refuses a second open of the same serial path', async ()
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-1']);
 
   await service.close('serial-log-1', { scope: GLOBAL });
-  const reopened = await service.open({ path: 'COM18', baudRate: 921600, kind: 'native' });
+  const reopened = await service.open({
+    projectKey: 'test-project', path: 'COM18', baudRate: 921600, kind: 'native' });
   assert.equal(reopened.opened, true);
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map((session) => session.id), ['serial-log-2']);
 });
@@ -145,8 +150,10 @@ test('SerialLogService: opening a new session keeps the existing session open', 
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const first = await service.open({ path: 'COM1', baudRate: 115200, kind: 'bridge' });
-  const second = await service.open({ path: 'COM2', baudRate: 115200 });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200, kind: 'bridge' });
+  const second = await service.open({
+    projectKey: 'test-project', path: 'COM2', baudRate: 115200 });
 
   assert.equal(first.closed, false);
   assert.equal(first.opened, true);
@@ -164,12 +171,14 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
   });
 
   await service.open({
+    projectKey: 'test-project',
     path: 'COM7',
     baudRate: 115200,
     kind: 'native',
     stableId: 'usb-stable-1',
   });
-  const second = await service.open({ path: 'COM3', baudRate: 9600, kind: 'bridge' });
+  const second = await service.open({
+    projectKey: 'test-project', path: 'COM3', baudRate: 9600, kind: 'bridge' });
 
   // 投影里 state 是公开状态（§3.4），名字在打开时已落进注册表（§3.5）。
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip), [
@@ -177,7 +186,7 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
       id: 'serial-log-1',
       sessionType: 'serial',
       name: 'COM7 #1',
-      project: UNCATEGORIZED_PROJECT_KEY,
+      project: 'test-project',
       agent: null,
       openedBy: 'human',
       state: 'open',
@@ -199,7 +208,7 @@ test('SerialLogService: listSessions reports id, path, baudRate, kind, state, an
       id: 'serial-log-2',
       sessionType: 'serial',
       name: 'COM3 #1',
-      project: UNCATEGORIZED_PROJECT_KEY,
+      project: 'test-project',
       agent: null,
       openedBy: 'human',
       state: 'open',
@@ -232,6 +241,7 @@ test('SerialLogService: open forwards framing and signal options to the session'
   });
 
   await service.open({
+    projectKey: 'test-project',
     path: 'COM7',
     baudRate: 115200,
     dataBits: 7,
@@ -249,7 +259,8 @@ test('SerialLogService: open forwards framing and signal options to the session'
   assert.equal(sessionOptions.rts, true);
   assert.equal(sessionOptions.dtr, true);
 
-  await service.open({ path: 'COM8', baudRate: 9600 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM8', baudRate: 9600 });
   assert.equal('dataBits' in sessionOptions, false, 'omitted framing must fall back in SerialSession');
   assert.equal('parity' in sessionOptions, false);
   assert.equal('stopBits' in sessionOptions, false);
@@ -279,12 +290,13 @@ test('SerialLogService: listSessions reports framing and signal values from the 
     }),
   });
 
-  await service.open({ path: 'COM9', baudRate: 115200 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM9', baudRate: 115200 });
   assert.deepEqual(service.listSessions({ scope: GLOBAL }).map(strip), [{
     id: 'serial-log-1',
     sessionType: 'serial',
     name: 'COM9 #1',
-    project: UNCATEGORIZED_PROJECT_KEY,
+    project: 'test-project',
     agent: null,
     openedBy: 'human',
     state: 'open',
@@ -309,7 +321,8 @@ test('SerialLogService: close releases only the matching session', async () => {
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const session = await service.open({ path: 'COM1', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
   const id = session.getInfo().id;
 
   assert.equal(await service.close('missing', { scope: GLOBAL }), false);
@@ -325,8 +338,10 @@ test('SerialLogService: two sessions stay open concurrently and closing one leav
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const first = await service.open({ path: 'COM1', baudRate: 115200 });
-  const second = await service.open({ path: 'COM2', baudRate: 9600 });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
+  const second = await service.open({
+    projectKey: 'test-project', path: 'COM2', baudRate: 9600 });
 
   assert.equal(await service.close(second.getInfo().id, { scope: GLOBAL }), true);
   assert.equal(second.closed, true);
@@ -348,8 +363,10 @@ test('SerialLogService: subscribe and write work for any open session', async ()
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const first = await service.open({ path: 'COM1', baudRate: 115200 });
-  await service.open({ path: 'COM2', baudRate: 115200 });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM2', baudRate: 115200 });
   const firstId = first.getInfo().id;
 
   const frames = [];
@@ -425,8 +442,10 @@ test('SerialLogService: real sessions stay independent for RX, TX, list, and dis
     },
   });
 
-  const first = await service.open({ path: 'COM1', baudRate: 115200, kind: 'native' });
-  const second = await service.open({ path: 'COM2', baudRate: 9600, kind: 'bridge' });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200, kind: 'native' });
+  const second = await service.open({
+    projectKey: 'test-project', path: 'COM2', baudRate: 9600, kind: 'bridge' });
 
   assert.deepEqual(
     service.listSessions({ scope: GLOBAL }).map((session) => [session.id, session.path, session.kind, session.state]),
@@ -467,7 +486,8 @@ test('SerialLogService: a close timeout keeps the transport available for retry'
     },
   };
   const service = new SerialLogService({ transportFactory: () => transport });
-  const session = await service.open({ path: 'COM18', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM18', baudRate: 115200 });
   const { id } = session.getInfo();
 
   await assert.rejects(service.close(id, { scope: GLOBAL }), { code: 'session/close-timeout' });
@@ -484,7 +504,8 @@ test('SerialLogService: subscribe delegates to the active session and reports un
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const session = await service.open({ path: 'COM1', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
   const frames = [];
   const unsubscribe = service.subscribe(session.getInfo().id, (frame) => frames.push(frame), { scope: GLOBAL });
 
@@ -512,7 +533,8 @@ test('SerialLogService: dispose closes the active session once', async () => {
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const session = await service.open({ path: 'COM1', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
   await service.dispose();
   assert.equal(session.closed, true);
   assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
@@ -526,8 +548,10 @@ test('SerialLogService: dispose closes every open session', async () => {
     createSession: (options) => new FakeSession(options, events),
   });
 
-  const first = await service.open({ path: 'COM1', baudRate: 115200 });
-  const second = await service.open({ path: 'COM2', baudRate: 9600 });
+  const first = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
+  const second = await service.open({
+    projectKey: 'test-project', path: 'COM2', baudRate: 9600 });
   await service.dispose();
 
   assert.equal(first.closed, true);
@@ -554,7 +578,8 @@ test('SerialLogService: open rethrows normalized port errors instead of swallowi
     }),
   });
 
-  await assert.rejects(service.open({ path: 'COM1', baudRate: 115200 }), (error) => {
+  await assert.rejects(service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 }), (error) => {
     assert.equal(error.code, 'port/busy');
     return true;
   });
@@ -567,7 +592,8 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
     catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
-  await service.open({ path: 'COM1', baudRate: 115200 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
 
   const result = await service.withFlashSuspended('flash', async (flash) => {
     flash.output('esptool output');
@@ -593,7 +619,8 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
     catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
-  await service.open({ path: 'COM1', baudRate: 115200 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
 
   await assert.rejects(
     service.withFlashSuspended('flash', async () => {
@@ -611,7 +638,8 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
     catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
-  await service.open({ path: 'COM1', baudRate: 115200 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
 
   await service.withFlashSuspended('flash', async (flash) => {
     flash.markDeviceLost('烧录期间设备离线');
@@ -629,7 +657,8 @@ test('SerialLogService: withFlashSuspended rewrites a successful result when res
     catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
-  const session = await service.open({ path: 'COM1', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
   session.resumeAfterFlash = async () => {
     throw new Error('COM7 disappeared');
   };
@@ -671,6 +700,7 @@ test('SerialLogService: stableId resolves the current path through the catalog',
   });
 
   const session = await service.open({
+    projectKey: 'test-project',
     path: 'COM7',
     baudRate: 115200,
     kind: 'native',
@@ -756,9 +786,12 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     createSshTerminalSession: (options) => new FakeSshTerminalSession(options, events),
   });
 
-  const serial = await service.open({ path: 'COM1', baudRate: 115200 });
-  const firstSsh = await service.openSshTerminal({ host: 'example.com', user: 'alice' });
-  const secondSsh = await service.openSshTerminal({ host: '10.0.0.2', user: 'bob', port: 2222 });
+  const serial = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
+  const firstSsh = await service.openSshTerminal({
+    projectKey: 'test-project', host: 'example.com', user: 'alice' });
+  const secondSsh = await service.openSshTerminal({
+    projectKey: 'test-project', host: '10.0.0.2', user: 'bob', port: 2222 });
 
   assert.equal(firstSsh.getInfo().id, 'ssh-1');
   assert.equal(secondSsh.getInfo().id, 'ssh-2');
@@ -780,7 +813,7 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     id: 'ssh-1',
     sessionType: 'ssh',
     name: 'alice@example.com:22 #1',
-    project: UNCATEGORIZED_PROJECT_KEY,
+    project: 'test-project',
     agent: null,
     openedBy: 'human',
     state: 'open',
@@ -799,7 +832,7 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
     id: 'ssh-2',
     sessionType: 'ssh',
     name: 'bob@10.0.0.2:2222 #1',
-    project: UNCATEGORIZED_PROJECT_KEY,
+    project: 'test-project',
     agent: null,
     openedBy: 'human',
     state: 'open',
@@ -833,7 +866,8 @@ test('SerialLogService: openSshTerminal publishes session.opening then session.o
   });
   service.setEvents({ publish: (type, data) => frames.push({ type, data }) });
 
-  const session = await service.openSshTerminal({ host: 'example.com', user: 'alice', name: '生产机', scope: GLOBAL });
+  const session = await service.openSshTerminal({
+    projectKey: 'test-project', host: 'example.com', user: 'alice', name: '生产机', scope: GLOBAL });
 
   // 壳树只靠这两帧实时长出新行；少一帧就要等下一次连接重置才看得到。
   assert.deepEqual(frames.map((frame) => frame.type), ['session.opening', 'session.opened']);
@@ -863,7 +897,8 @@ test('SerialLogService: a failed SSH open publishes session.error and leaves no 
   });
   service.setEvents({ publish: (type, data) => frames.push({ type, data }) });
 
-  await assert.rejects(() => service.openSshTerminal({ host: '10.0.0.9', user: 'dev', scope: GLOBAL }), /connect refused/);
+  await assert.rejects(() => service.openSshTerminal({
+    projectKey: 'test-project', host: '10.0.0.9', user: 'dev', scope: GLOBAL }), /connect refused/);
 
   // T1 → T3 成对：先出现"打开中"那一行，再用同一条 id 的失败投影收掉它。
   assert.deepEqual(frames.map((frame) => frame.type), ['session.opening', 'session.error']);
@@ -877,7 +912,8 @@ test('SerialLogService: SSH subscriptions and writes reuse the per-session API',
     createSession: (options) => new FakeSession(options, []),
     createSshTerminalSession: (options) => new FakeSshTerminalSession(options, []),
   });
-  const ssh = await service.openSshTerminal({ host: 'h', user: 'u' });
+  const ssh = await service.openSshTerminal({
+    projectKey: 'test-project', host: 'h', user: 'u' });
   const id = ssh.getInfo().id;
 
   const frames = [];
@@ -922,7 +958,8 @@ test('SerialLogService: onLine forwards data frames only and onSessionEnd fires 
   const service = new SerialLogService({ createSession: (options) => new TapSession(options) });
   const offLine = service.onLine(({ sessionId, line }) => lines.push(`${sessionId}:${line.text}`));
   const offEnd = service.onSessionEnd(({ sessionId }) => ends.push(sessionId));
-  const session = await service.open({ path: 'COM1', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM1', baudRate: 115200 });
   const id = session.getInfo().id;
 
   session.emit({ type: 'data', lines: [{ text: 'new-1' }, { text: 'new-2' }] });
@@ -941,7 +978,8 @@ test('SerialLogService.write serialises concurrent writes to one session', async
   const service = new SerialLogService({
     createSession: (options) => new FakeSession(options, events),
   });
-  const session = await service.open({ path: 'COM18', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM18', baudRate: 115200 });
   const order = [];
   session.write = async (data) => {
     order.push(`start:${data}`);
@@ -971,7 +1009,8 @@ test('SerialLogService.open resolves kind and chip from the port catalog', async
     },
   });
 
-  await service.open({ path: 'COM18', baudRate: 115200 });
+  await service.open({
+    projectKey: 'test-project', path: 'COM18', baudRate: 115200 });
 
   assert.equal(seen.length, 1);
   assert.equal(seen[0].kind, 'native');
@@ -995,7 +1034,8 @@ test('SerialLogService detects a disappearing intermittent port through the cata
     },
   });
 
-  await service.open({ path: 'COM19', baudRate: 115200, stableId: 'usb-19' });
+  await service.open({
+    projectKey: 'test-project', path: 'COM19', baudRate: 115200, stableId: 'usb-19' });
   ports.length = 0;
   await new Promise((resolve) => setTimeout(resolve, 2300));
 
@@ -1016,6 +1056,7 @@ test('SerialLogService does not guess another device with the same VID/PID', asy
   });
 
   await service.open({
+    projectKey: 'test-project',
     path: 'COM19',
     baudRate: 115200,
     stableId: 'esp32-two',
@@ -1045,7 +1086,8 @@ test('SerialLogService: a bad reconnect backoff is refused with the vocabulary c
 
     const service = new SerialLogService({ createSession: (options) => new FakeSession(options, []) });
     await assert.rejects(
-      service.open({ path: 'COM3', baudRate: 115200, reconnectDelaysMs }),
+      service.open({
+    projectKey: 'test-project', path: 'COM3', baudRate: 115200, reconnectDelaysMs }),
       (error) => {
         assert.equal(error.code, 'session/validation-failed', JSON.stringify(reconnectDelaysMs));
         assert.equal(error.message, vocabulary.message, JSON.stringify(reconnectDelaysMs));
@@ -1058,7 +1100,8 @@ test('SerialLogService: a bad reconnect backoff is refused with the vocabulary c
   // 合法值两边都接受：收紧的是「非整数」，不是整条字段。
   assert.equal(parseSerialOpenOptions({ path: 'COM3', baudRate: 115200, reconnectDelaysMs: [10, 20] }).ok, true);
   const service = new SerialLogService({ createSession: (options) => new FakeSession(options, []) });
-  const session = await service.open({ path: 'COM3', baudRate: 115200, reconnectDelaysMs: [10, 20] });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM3', baudRate: 115200, reconnectDelaysMs: [10, 20] });
   assert.equal(session.getInfo().path, 'COM3');
   service.dispose();
 });
@@ -1106,8 +1149,10 @@ test('listSessions without scope throws (main behavior preserved)', async () => 
     createSshTerminalSession: (options) => new FakeSshTerminalSession(options, []),
     registry,
   });
-  await service.open({ path: 'COM3', baudRate: 115200 });
-  await service.openSshTerminal({ host: 'h', user: 'u' });
+  await service.open({
+    projectKey: 'test-project', path: 'COM3', baudRate: 115200 });
+  await service.openSshTerminal({
+    projectKey: 'test-project', host: 'h', user: 'u' });
 
   // 省略 scope 不是「所有项目」：有人真这么读，那就是越权读取，必须抛。
   assert.throws(() => service.listSessions(), TypeError);
@@ -1124,7 +1169,8 @@ test('renameSession requires a scope: a missing one is refused, never widened', 
     createSession: (options) => new FakeSession(options, []),
     registry,
   });
-  const session = await service.open({ path: 'COM3', baudRate: 115200 });
+  const session = await service.open({
+    projectKey: 'test-project', path: 'COM3', baudRate: 115200 });
   const id = session.getInfo().id;
 
   assert.throws(() => service.renameSession(id, '新名字'), TypeError);
@@ -1163,7 +1209,8 @@ test('open: name is trimmed before the 1–40 check', async () => {
       createSession: (options) => new FakeSession(options, []),
       registry,
     });
-    const session = await service.open({ path: 'COM3', baudRate: 115200, name: input });
+    const session = await service.open({
+    projectKey: 'test-project', path: 'COM3', baudRate: 115200, name: input });
     const stored = registry.nameOf(session.getInfo().id);
     assert.equal(stored, expected, `串口打开：${JSON.stringify(input)}`);
     assert.equal(stored, stored.trim(), '存储值不带首尾空白');
@@ -1180,15 +1227,18 @@ test('open: name is trimmed before the 1–40 check', async () => {
     registry,
   });
   const padded = '  ' + 'X'.repeat(45) + '  ';
-  const ssh = await service.openSshTerminal({ host: 'h', user: 'u', name: padded, scope: GLOBAL });
+  const ssh = await service.openSshTerminal({
+    projectKey: 'test-project', host: 'h', user: 'u', name: padded, scope: GLOBAL });
   assert.equal(registry.nameOf(ssh.getInfo().id), 'X'.repeat(40), 'SSH 打开同样先 trim 再截断');
 
-  const serial = await service.open({ path: 'COM4', baudRate: 115200 });
+  const serial = await service.open({
+    projectKey: 'test-project', path: 'COM4', baudRate: 115200 });
   assert.equal(service.renameSession(serial.getInfo().id, padded, { scope: GLOBAL }), true);
   assert.equal(registry.nameOf(serial.getInfo().id), 'X'.repeat(40), '改名同样先 trim 再截断');
 
   // 纯空白仍只表示「没给」，走兜底名而不是存一个空串。
-  const blank = await service.openSshTerminal({ host: 'h', user: 'u', name: '    ', scope: GLOBAL });
+  const blank = await service.openSshTerminal({
+    projectKey: 'test-project', host: 'h', user: 'u', name: '    ', scope: GLOBAL });
   assert.equal(registry.nameOf(blank.getInfo().id), 'u@h:22 #1');
   await service.dispose();
 });

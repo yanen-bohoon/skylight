@@ -349,15 +349,15 @@ test('serial-cli unit: RPC 信封与鉴权头（action/params/client + x-skyligh
   });
   assert.deepEqual(buildActionRequest('close', { session: 's1' }), {
     action: 'sessions.close',
-    params: { sessionId: 's1' },
+    params: { devSessionId: 's1' },
   });
   assert.deepEqual(buildActionRequest('write', { session: 's1', data: 'AT' }), {
     action: 'serial.write',
-    params: { sessionId: 's1', data: 'AT' },
+    params: { devSessionId: 's1', data: 'AT' },
   });
   assert.deepEqual(buildActionRequest('read', { session: 's1', limit: '2' }), {
     action: 'serial.snapshot',
-    params: { sessionId: 's1', maxLines: 2 },
+    params: { devSessionId: 's1', maxLines: 2 },
   });
 });
 

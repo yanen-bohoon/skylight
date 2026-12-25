@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSerialSessionTool } from '../host/session-tool.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
@@ -73,23 +72,7 @@ async function driveHost(input) {
   const service = createFakeService();
   // 旧扁平 RPC 的 `session/open` 由冻结动作 `serial.open` 承载：同一份词汇表、同一个码。
   const { call } = actionHarness({ services: { sessions: service } });
-  const result = await call('serial.open', input);
-  return outcome(result, service.calls.at(-1));
-}
-
-function toolArgs(action, input) {
-  const args = { action };
-  for (const [field, name] of Object.entries(OPEN_FIELD_NAMES)) {
-    if (input[field] !== undefined) args[name] = input[field];
-  }
-  if (action === 'wait-online') args.timeoutMs = 1000;
-  return args;
-}
-
-async function driveTool(action, input) {
-  const service = createFakeService();
-  const tool = createSerialSessionTool({ service });
-  const result = await tool.execute(toolArgs(action, input), {});
+  const result = await call('serial.open', { ...input, projectKey: 'project-a' });
   return outcome(result, service.calls.at(-1));
 }
 
@@ -106,6 +89,7 @@ async function driveCli(input) {
   for (const [field] of Object.entries(OPEN_FIELD_NAMES)) {
     if (input[field] !== undefined) params[field] = input[field];
   }
+  params.projectKey = 'project-a';
   const body = await dispatcher.dispatch(
     { action: 'serial.open', params, client: { kind: 'cli', pid: 1 } },
     { token: VOCAB_ROOT_TOKEN },
@@ -195,10 +179,8 @@ test('serial open: the same input gets the same verdict at all four entry points
       const label = `${row.field}/${row.variant}`;
       const results = {
         host: await driveHost(row.input),
-        toolOpen: await driveTool('open', row.input),
         cli: await driveCli(row.input),
       };
-      if (row.expect.waitOnlineOptions !== false) results.waitOnline = await driveTool('wait-online', row.input);
 
       for (const [name, result] of Object.entries(results)) {
         assert.equal(result.ok, row.expect.ok, `${label} ${name}: ok mismatch (message=${result.message})`);
@@ -207,7 +189,6 @@ test('serial open: the same input gets the same verdict at all four entry points
       if (row.expect.ok) {
         for (const [name, result] of Object.entries(results)) {
           assert.ok(result.options !== undefined, `${label} ${name}: service.open must be called`);
-          if (name === 'waitOnline' && !row.expect.waitOnlineOptions) continue;
           if (row.expect.absent) {
             assert.equal(row.field in result.options, false, `${label} ${name}: omitted field must stay absent`);
             continue;
@@ -262,7 +243,7 @@ function nameHarness() {
   const service = new SerialLogService({ createSession: (options) => new NameOnlySession({ baudRate: 115200, ...options }), registry });
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
   const open = (params) => dispatcher.dispatch(
-    { action: 'serial.open', params, client: { kind: 'shell', pid: 1 } },
+    { action: 'serial.open', params: { projectKey: 'project-a', ...params }, client: { kind: 'shell', pid: 1 } },
     { token: VOCAB_ROOT_TOKEN },
   );
   const names = () => service.listSessions({ scope: GLOBAL_SCOPE }).map((entry) => entry.name);
@@ -326,7 +307,7 @@ test('open: fallback name is COM3 #1 then COM3 #2 with no recycle', async () => 
 
   // 关掉 #1 再开同一端口：序号**不回收**（G4），下一个是 #2，不是 #1。
   const closed = await dispatcher.dispatch(
-    { action: 'sessions.close', params: { sessionId: first.value.session.id }, client: { kind: 'shell', pid: 1 } },
+    { action: 'sessions.close', params: { devSessionId: first.value.session.id }, client: { kind: 'shell', pid: 1 } },
     { token: VOCAB_ROOT_TOKEN },
   );
   assert.equal(closed.ok, true, JSON.stringify(closed.error));
@@ -344,17 +325,12 @@ test('open: fallback name is COM3 #1 then COM3 #2 with no recycle', async () => 
   assert.deepEqual(names().sort(), ['COM3 #2', 'COM7 #1'], '被拒的那次没有消耗序号、也没多出一条会话');
 });
 
-test('serial open: the agent tool now accepts full 7E1 framing', async () => {
+test('serial open: action and CLI accept full 7E1 framing', async () => {
   const input = { path: 'COM7', baudRate: 115200, dataBits: 7, parity: 'even', stopBits: 2 };
   const host = await driveHost(input);
-  const toolOpen = await driveTool('open', input);
-  const waitOnline = await driveTool('wait-online', {
-    ...input,
-    stableId: 'usb-1',
-    });
   const cli = await driveCli(input);
 
-  for (const [name, result] of Object.entries({ host, toolOpen, waitOnline, cli })) {
+  for (const [name, result] of Object.entries({ host, cli })) {
     assert.equal(result.ok, true, `${name}: 7E1 must be accepted`);
     assert.equal(result.options.dataBits, 7, `${name}: dataBits`);
     assert.equal(result.options.parity, 'even', `${name}: parity`);

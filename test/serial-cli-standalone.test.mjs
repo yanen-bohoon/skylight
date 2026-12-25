@@ -453,7 +453,7 @@ test('standalone host: status/open/read/write/close 全链路经真 CLI 与真�
   assert.deepEqual(JSON.parse(status.stdout), { ok: true, action: 'status', sessions: [] });
 
   const opened = await runCli(space, [
-    'open', '--port', 'COM18', '--baud', '115200',
+    'open', '--port', 'COM18', '--baud', '115200', '--project-key', 'project-a',
     '--data-bits', '7', '--parity', 'even', '--stop-bits', '2',
   ]);
   assert.equal(opened.code, 0, opened.stderr);
@@ -468,6 +468,7 @@ test('standalone host: status/open/read/write/close 全链路经真 CLI 与真�
   assert.equal(service.openCalls[0].parity, 'even');
   assert.equal(service.openCalls[0].stopBits, 2);
   assert.equal(service.openCalls[0].channel, 'cli');
+  assert.equal(service.openCalls[0].projectKey, 'project-a');
 
   const written = await runCli(space, ['write', '--session', sessionId, '--data', 'AT\r\n']);
   assert.equal(written.code, 0, written.stderr);
@@ -506,7 +507,7 @@ test('standalone host: tail 订阅 /serialLog/stream 匹配新行、忽略 snaps
   const space = tempHome(t, 'tail');
   const service = createFakeSerialService();
   await startFakeHost(t, space, service);
-  const opened = JSON.parse((await runCli(space, ['open', '--port', 'COM18'])).stdout);
+  const opened = JSON.parse((await runCli(space, ['open', '--port', 'COM18', '--project-key', 'project-a'])).stdout);
   const sessionId = opened.session.id;
   // 订阅前的旧行在 snapshot 里：旧 CLI 语义只匹配订阅后的新行。
   service.appendLine(sessionId, 'RX_MATCH old-before-tail');
@@ -527,7 +528,7 @@ test('standalone host: tail 超时无命中退出码 2，并关闭流', { timeou
   const space = tempHome(t, 'tail-timeout');
   const service = createFakeSerialService();
   await startFakeHost(t, space, service);
-  const opened = JSON.parse((await runCli(space, ['open', '--port', 'COM18'])).stdout);
+  const opened = JSON.parse((await runCli(space, ['open', '--port', 'COM18', '--project-key', 'project-a'])).stdout);
   const sessionId = opened.session.id;
 
   const { result } = spawnCli(space, [

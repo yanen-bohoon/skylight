@@ -129,17 +129,17 @@ function parseArgs(args = {}) {
   if (forbidden.length > 0) {
     return { ok: false, result: invalidArguments(`arguments must not carry scope fields: ${forbidden.join(', ')}`) };
   }
+  if (args.sessionId !== undefined || args.stableId !== undefined) {
+    return { ok: false, result: invalidArguments('sessionId/stableId are not accepted; pass explicit devSessionId') };
+  }
   if (!ACTION_VALUES.includes(args.action)) {
     return { ok: false, result: invalidArguments(`action must be one of ${ACTION_VALUES.join(', ')}`) };
   }
   if (args.portPath !== undefined && typeof args.portPath !== 'string') {
     return { ok: false, result: invalidArguments('portPath must be a string') };
   }
-  if (args.sessionId !== undefined && typeof args.sessionId !== 'string') {
-    return { ok: false, result: invalidArguments('sessionId must be a string') };
-  }
-  if (args.stableId !== undefined && typeof args.stableId !== 'string') {
-    return { ok: false, result: invalidArguments('stableId must be a string') };
+  if (args.devSessionId !== undefined && typeof args.devSessionId !== 'string') {
+    return { ok: false, result: invalidArguments('devSessionId must be a string') };
   }
   if (args.firmwarePath !== undefined && typeof args.firmwarePath !== 'string') {
     return { ok: false, result: invalidArguments('firmwarePath must be a string') };
@@ -210,8 +210,8 @@ function parseArgs(args = {}) {
     value: {
       action: args.action,
       portPath: normalizePortPath(args.portPath),
-      sessionId: typeof args.sessionId === 'string' && args.sessionId.trim() !== '' ? args.sessionId.trim() : null,
-      stableId: typeof args.stableId === 'string' && args.stableId.trim() !== '' ? args.stableId.trim() : null,
+      sessionId: typeof args.devSessionId === 'string' && args.devSessionId.trim() !== '' ? args.devSessionId.trim() : null,
+      stableId: null,
       firmwarePath: normalizePortPath(args.firmwarePath),
       offset: normalizeOffset(args.offset),
       offsetProvided,
@@ -312,7 +312,7 @@ async function ensureDeviceOnline({ session, info, identity, waitForDeviceMs, si
 }
 
 /**
- * 唯一可信目标解析（P0-1 / P0-2）：只从 `exec.scope` 取作用域，按显式 `sessionId`
+ * 唯一可信目标解析（P0-1 / P0-2）：只从 `exec.scope` 取作用域，按显式 `devSessionId`
  * 或该作用域内唯一活动会话锁定目标；`portPath`、`stableId`、`generation` 必须与
  * 这一个会话同时吻合。任何歧义、跨项目、端口不符或身份变化都在启动任何进程前拒绝。
  *
@@ -329,12 +329,12 @@ function resolveTarget({ args = {}, service, scope }) {
   }
   let session;
   try {
-    // 只按显式 sessionId 查找：scope 内"最新会话"会在换设备/并发打开时漂移，
+    // 只按显式 devSessionId 查找：scope 内"最新会话"会在换设备/并发打开时漂移，
     // 必须在调用方解析出唯一目标后显式传入（P0-1 / P0-2）。
     if (requestedId === null) {
       return {
         ok: false,
-        result: failure('flash/session-required', '烧录必须先解析并显式传入 sessionId，禁止使用默认最新会话'),
+        result: failure('flash/session-required', '烧录必须先解析并显式传入 devSessionId，禁止使用默认最新会话'),
       };
     }
     session = service.findSerialSession({ sessionId: requestedId, scope });
@@ -348,7 +348,7 @@ function resolveTarget({ args = {}, service, scope }) {
   if (session === null || session === undefined) {
     return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
   }
-  // 显式 sessionId 与活动会话不一致时拒绝（跨项目/歧义目标）。
+  // 显式 devSessionId 与活动会话不一致时拒绝（跨项目/歧义目标）。
   const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
   if (info?.id !== undefined && info?.id !== requestedId) {
     return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
@@ -362,20 +362,7 @@ function resolveTarget({ args = {}, service, scope }) {
   if (requestedId !== identity.id) {
     return { ok: false, result: failure('session/not-found', `当前项目内没有会话 ${requestedId}`) };
   }
-  // 阻断 5：显式 sessionId 与调用方携带的任何目标标识必须指向同一身份；
-  // 冲突（会话绑 A、调用给 B）一律执行前拒绝，零探测、零进程、零设备调用。
-  const requestedStableId = normalizeCallerIdentity(args.stableId);
-  const sessionStableId = normalizeCallerIdentity(identity.stableId);
-  if (requestedStableId !== null && sessionStableId !== null && requestedStableId !== sessionStableId) {
-    return {
-      ok: false,
-      result: failure(
-        DEVICE_WAIT_CODES.ambiguous,
-        `Requested stableId ${args.stableId} does not match session ${identity.id} bound to ${identity.stableId}`,
-        { sessionId: identity.id, stableId: identity.stableId, requestedStableId: args.stableId },
-      ),
-    };
-  }
+  // 目标身份只来自这个显式 devSessionId 解析出的唯一会话。
   if (requestedPort !== null && port !== null && requestedPort.toUpperCase() !== port.toUpperCase()) {
     return {
       ok: false,
@@ -390,48 +377,18 @@ function resolveTarget({ args = {}, service, scope }) {
 }
 
 /**
- * 解析或离线预备目标：
- * - 显式 sessionId：按项目作用域解析唯一会话（stage1 规则）；
- * - 无会话：仅当同时给出强身份 stableId 与显式 portPath 时，用统一会话服务离线预备
- *   （或复用同项目里同一目标的既有会话）；绝不隐式读默认项目或“最新会话”。
+ * 解析目标：只接受显式 devSessionId 对应的同项目唯一会话。
+ * 不提供 stableId+portPath 选会话或离线预备路径，也绝不隐式读取默认/最新会话。
  */
-async function resolveOrPrepareTarget({ args, service, scope, allowPrepare = true }) {
+async function resolveOrPrepareTarget({ args, service, scope }) {
   const hasSessionId = typeof args.sessionId === 'string' && args.sessionId !== '';
-  if (hasSessionId) return resolveTarget({ args, service, scope });
-  const hasStableId = typeof args.stableId === 'string' && args.stableId !== '';
-  const hasPort = typeof args.portPath === 'string' && args.portPath !== '';
-  if (!allowPrepare || !hasStableId || !hasPort) {
+  if (!hasSessionId) {
     return {
       ok: false,
-      result: failure('flash/session-required', '烧录必须先解析并显式传入 sessionId，或在无会话时提供 stableId 与 portPath'),
+      result: failure('flash/session-required', '烧录必须先解析并显式传入 devSessionId'),
     };
   }
-  if (typeof service?.open !== 'function') {
-    return { ok: false, result: failure('flash/session-required', '当前服务不支持离线预备会话，请显式传入 sessionId') };
-  }
-  let session;
-  try {
-    session = await service.open({
-      path: hasPort ? args.portPath : undefined,
-      stableId: args.stableId,
-      baudRate: args.baudRate,
-      channel: 'tool',
-      origin: 'flash',
-      projectKey: scope?.projectKey,
-      scope,
-    });
-  } catch (error) {
-    const code = typeof error?.code === 'string' && error.code !== ''
-      ? error.code
-      : 'flash/write-failed';
-    return { ok: false, result: failure(code, error instanceof Error ? error.message : String(error)) };
-  }
-  const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
-  const sessionId = info?.id ?? session?.id ?? null;
-  if (typeof sessionId !== 'string' || sessionId === '') {
-    return { ok: false, result: failure('session/not-found', '离线预备会话未返回会话标识') };
-  }
-  return resolveTarget({ args: { sessionId, portPath: args.portPath }, service, scope });
+  return resolveTarget({ args, service, scope });
 }
 
 /** 异步准备完成后重核同一目标：id/stableId/generation/端口/状态均不得变化。 */
@@ -1427,7 +1384,7 @@ async function performFlashAction({
   records = null,
   preAllocatedFlashId = null,
 }) {
-  // ② 解析/预备目标：显式 sessionId 或（无会话时）stableId+portPath 的离线预备。
+  // ② 解析目标：只接受显式 devSessionId。
   let target = baseline;
   if (target === null) {
     const resolved = await resolveOrPrepareTarget({ args, service, scope });
@@ -2414,7 +2371,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       });
     }
 
-    // ① 参数/固件校验（不碰串口）。显式 sessionId 先捕获目标基准代次，供异步读文件/
+    // ① 参数/固件校验（不碰串口）。显式 devSessionId 先捕获目标基准代次，供异步读文件/
     // ELF 转换完成后重核（读取期间换设备/关闭不能把旧计划落到新连接上）。
     let baseline = null;
     if (values.sessionId !== null) {

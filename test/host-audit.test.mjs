@@ -66,6 +66,7 @@ const SPEC_CLIENT_KINDS = Object.freeze(['shell', 'mcp', 'cli']);
 const CLI_CLIENT = Object.freeze({ kind: 'cli', pid: 4242, name: 'serial-cli' });
 const MCP_CLIENT = Object.freeze({ kind: 'mcp', pid: 4343, name: 'dsh-agent' });
 const PANEL_CLIENT = Object.freeze({ kind: 'shell', pid: 4444, name: 'io-workbench-shell' });
+const AUDIT_PROJECT = 'audit-project';
 
 function createClock(start = 1_760_000_000_000) {
   let value = start;
@@ -590,13 +591,13 @@ async function createGuardedAuditHarness({ store, client }) {
     }),
   });
   service.setCommandGuard(guard);
-  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev' });
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', projectKey: AUDIT_PROJECT });
   const clock = createClock();
   const audit = new HostAuditLog({ documentStore: store, now: clock.now });
   const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 29 + 11) & 0xff)).toString('base64url');
   const clients = new ClientRegistry({ rootToken });
-  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；会话直接开在默认项目。
-  const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；D9 会话显式落在项目。
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: AUDIT_PROJECT }).token;
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: { sessions: service, guard, audit },
@@ -609,7 +610,7 @@ async function createGuardedAuditHarness({ store, client }) {
     dispatch: (action, params, clientOverride = client) => dispatcher.dispatch(
       {
         action,
-        params: clientOverride.kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+        params: clientOverride.kind === 'mcp' ? { ...params, projectKey: AUDIT_PROJECT } : params,
         client: clientOverride,
       },
       { token: clientOverride.kind === 'mcp' ? mcpToken : rootToken },
@@ -629,7 +630,7 @@ test('audit: a blocked exec writes rule name and command digest, never the full 
     const harness = await createGuardedAuditHarness({ store, client: MCP_CLIENT });
     try {
       const result = await harness.dispatch('ssh.exec', {
-        sessionId: harness.session.id,
+        devSessionId: harness.session.id,
         command,
         timeoutMs: 1000,
       });
@@ -677,7 +678,7 @@ test('audit: a blocked ssh.write writes rule name and command digest, never the 
     const harness = await createGuardedAuditHarness({ store, client: CLI_CLIENT });
     try {
       const result = await harness.dispatch('ssh.write', {
-        sessionId: harness.session.id,
+        devSessionId: harness.session.id,
         data: `${command}\r`,
       });
 
@@ -724,7 +725,7 @@ test('audit: a blocked exec stays blocked and audited after the notice ring is f
       const rounds = 21;
       for (let round = 1; round <= rounds; round += 1) {
         const result = await harness.dispatch('ssh.exec', {
-          sessionId: harness.session.id,
+          devSessionId: harness.session.id,
           command,
           timeoutMs: 1000,
         });
@@ -837,7 +838,7 @@ test('audit: an agent serial.write writes one succeeded row and no serial payloa
     const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + 3) & 0xff)).toString('base64url');
     const clients = new ClientRegistry({ rootToken });
     // §5.4.3：agent（mcp）走项目级令牌；壳/CLI 仍用 root（非 MCP 兼容）。
-    const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
+    const mcpToken = clients.register({ kind: 'mcp', projectKey: AUDIT_PROJECT }).token;
     const dispatcher = createActionDispatcher({
       clientRegistry: clients,
       services: { sessions: service, audit },
@@ -845,21 +846,21 @@ test('audit: an agent serial.write writes one succeeded row and no serial payloa
     const dispatch = (action, params, client) => dispatcher.dispatch(
       {
         action,
-        params: client.kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+        params: client.kind === 'mcp' ? { ...params, projectKey: AUDIT_PROJECT } : params,
         client,
       },
       { token: client.kind === 'mcp' ? mcpToken : rootToken },
     );
 
     try {
-      const opened = await dispatch('serial.open', { path: 'COM3', baudRate: 115200 }, MCP_CLIENT);
+      const opened = await dispatch('serial.open', { path: 'COM3', baudRate: 115200, projectKey: AUDIT_PROJECT }, MCP_CLIENT);
       assert.equal(opened.ok, true, JSON.stringify(opened));
       const sessionId = opened.value.session.id;
 
-      const agentWrite = await dispatch('serial.write', { sessionId, data: 'AT+RST\r' }, MCP_CLIENT);
+      const agentWrite = await dispatch('serial.write', { devSessionId: sessionId, data: 'AT+RST\r' }, MCP_CLIENT);
       assert.equal(agentWrite.ok, true, JSON.stringify(agentWrite));
       // 人类面板写同一会话：不属于 §6 的「agent 写入」。
-      const humanWrite = await dispatch('serial.write', { sessionId, data: 'AT+GMR\r' }, PANEL_CLIENT);
+      const humanWrite = await dispatch('serial.write', { devSessionId: sessionId, data: 'AT+GMR\r' }, PANEL_CLIENT);
       assert.equal(humanWrite.ok, true, JSON.stringify(humanWrite));
 
       const document = await readDocument(file);
@@ -897,7 +898,7 @@ test('audit: agent ssh.write and ssh.exec each write one succeeded row, the shel
     try {
       const sessionId = harness.session.id;
 
-      const write = await harness.dispatch('ssh.write', { sessionId, data: 'echo hi\r' });
+      const write = await harness.dispatch('ssh.write', { devSessionId: sessionId, data: 'echo hi\r' });
       assert.equal(write.ok, true, JSON.stringify(write));
 
       // 成功 exec 走 shell integration 的 D 标记收尾（与动作面 exec 用例同一套假 PTY 手法）：
@@ -908,11 +909,11 @@ test('audit: agent ssh.write and ssh.exec each write one succeeded row, the shel
         transport.emitData('uname -a\r\nLinux buildbox 6.1.0\r\n');
         transport.emitData('\x1b]133;D;0\x07\x1b]133;A\x07dev@buildbox:~$ ');
       };
-      const exec = await harness.dispatch('ssh.exec', { sessionId, command: 'uname -a', timeoutMs: 1000 });
+      const exec = await harness.dispatch('ssh.exec', { devSessionId: sessionId, command: 'uname -a', timeoutMs: 1000 });
       assert.equal(exec.ok, true, JSON.stringify(exec));
 
       // 人类在同一个会话上写：`client.kind === 'shell'`，不算「agent 写入」。
-      const human = await harness.dispatch('ssh.write', { sessionId, data: 'ls\r' }, PANEL_CLIENT);
+      const human = await harness.dispatch('ssh.write', { devSessionId: sessionId, data: 'ls\r' }, PANEL_CLIENT);
       assert.equal(human.ok, true, JSON.stringify(human));
 
       const document = await readDocument(file);

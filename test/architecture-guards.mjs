@@ -859,8 +859,8 @@ export function compositionRootViolations(source, importerFile) {
   return offenders;
 }
 
-/** §4.4/§4.5 的冻结数量：动作 41（A3+B6+C7+D8+E6+F11）、事件 15（E1–E15）。 */
-export const ACTION_COUNT = 41;
+/** §4.4/§4.5 的冻结数量：公开动作 30（A3+B6+C7+D8+E6；11 个 RETIRED 管理动作已迁为壳专用能力）、事件 15（E1–E15）。 */
+export const ACTION_COUNT = 30;
 export const EVENT_COUNT = 15;
 
 /**

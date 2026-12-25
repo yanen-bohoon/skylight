@@ -318,7 +318,7 @@ test('stdio: newline framing, stdout carries protocol messages only, diagnostics
   assert.deepEqual(seen, [{ name: 'serial_list', args: { project: 'C:/work/demo' } }]);
 
   // 参数错由工具层直接拒：不落主机。缺显式 project 与缺业务字段都算。
-  input.write(`${JSON.stringify(toolCall(3, 'serial_write', { sessionId: 'serial-1' }))}\n`);
+  input.write(`${JSON.stringify(toolCall(3, 'serial_write', { devSessionId: 'serial-1' }))}\n`);
   const rejected = await client.next();
   assert.equal(rejected.result.isError, true);
   const rejectedPayload = JSON.parse(rejected.result.content[0].text);
@@ -326,7 +326,7 @@ test('stdio: newline framing, stdout carries protocol messages only, diagnostics
   assert.match(rejectedPayload.error.message, /missing required argument project/);
   assert.equal(seen.length, 1, '参数错不落主机');
 
-  input.write(`${JSON.stringify(toolCall(4, 'serial_write', { project: 'C:/work/demo', sessionId: 'serial-1' }))}\n`);
+  input.write(`${JSON.stringify(toolCall(4, 'serial_write', { project: 'C:/work/demo', devSessionId: 'serial-1' }))}\n`);
   const missingText = await client.next();
   assert.equal(missingText.result.isError, true);
   assert.match(JSON.parse(missingText.result.content[0].text).error.message, /missing required argument text/);

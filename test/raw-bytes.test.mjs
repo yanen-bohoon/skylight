@@ -355,7 +355,7 @@ function directoryBytes(directory) {
 function actionContext({ session, archive, sessionId, params = {}, action = 'serial.read' }) {
   return {
     action,
-    params: { projectKey: PROJECT, sessionId, ...params },
+    params: { projectKey: PROJECT, devSessionId: sessionId, ...params },
     scope: { level: 'project', projectKey: PROJECT },
     services: {
       sessions: {

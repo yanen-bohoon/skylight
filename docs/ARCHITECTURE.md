@@ -18,7 +18,7 @@ Host 拥有设备能力，外部调用者（Rune 壳、MCP 代理、CLI）只能
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` `raw-log` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |
-| **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `stream` `ssh-terminal-stream` `xterm-assets` `agent-tool` `session-tool` `flash-tool` `ssh-tool` `host-events` `actions` `operation-registry` `host-server` `mcp-face` `client-registry` |
+| **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `stream` `ssh-terminal-stream` `xterm-assets` `flash-tool` `host-events` `actions` `operation-registry` `host-server` `mcp-face` `client-registry` |
 | **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83） |
 
 `app/`、`mcp/` 是**顶层目录**，它们不在 `host/` 的 L0–L4 里，而是各自一个进程（见下一节）。`host/`、`mcp/` 与 `app/` 一起构成三个交付目录；`docs/`、`scripts/`、`test/` 与根文件不在这张分层表里。界面由 Rune 原生壳提供（`deliverables/rune-prototype/`）；旧 Electron 壳 `shell/` 与旧客户端渲染层 `client-src/`、`client.js` 已随 Rune 切换整体删除。
@@ -182,14 +182,14 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 | 依赖方向与核心纯度 | `test/architecture.test.mjs` | Host 反向依赖旧客户端渲染层或 `scripts/`、L0 认识适配器、会话种类谓词回流 |
 | **G2 代理隔离** | 同上 | 代理 import `mcp-face` / `protocol` / `operation-result` 之外的 host 模块（同一套解码后的说明符判据） |
 | **G3 单一组合根** | 同上 | 三个服务类在扫描集（`app/` `host/` `mcp/`，**不含 `scripts/`**）里被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须**按登记的构造次数**真实存在，多一处/少一处都红 |
-| **G4 名字唯一来源** | 同上 | 协议表与 `host/actions.js` 登记表对不上（动作数 ≠ 41 / 事件数 ≠ 15 / 缺行 / 多行 / 重名）；**现有族内**的 `<族>.<成员>` 新名字以字面量出现在被扫描的产品文件里（全新族不在静态守卫范围，边界已明示） |
+| **G4 名字唯一来源** | 同上 | 协议表与 `host/actions.js` 登记表对不上（动作数 ≠ 30 / 事件数 ≠ 15 / 缺行 / 多行 / 重名）；**现有族内**的 `<族>.<成员>` 新名字以字面量出现在被扫描的产品文件里（全新族不在静态守卫范围，边界已明示） |
 | **分层 `LAYERS`** | 同上 | 三个交付目录之间反向或跨层 import（`host/` 跨到 `app/`、`mcp/` 越出允许列表、`app/` 外的组合根越界）；登记的反向边必须真实存在 |
 | 会话查找必须带 scope | `test/architecture.test.mjs` | 注册表查找漏传 scope、`#registry` 的别名/括号/未登记方法、第二个「找活动串口会话」入口（含跨行与链上多跳取最后一个） |
 | 错误码族只有一处 | `test/architecture.test.mjs` | `actions` / `flash-tool` 内联 `startsWith('ssh/')` 之类的族判断（单引号、双引号、模板串都算；族表在 `operation-result.js`） |
 | 等设备只有一个判定口 | `test/architecture.test.mjs` | 三个入口各自写死 `device/*` 的码（判定表在 `device-wait.js`；入口里残留的状态字面量不在这条守卫里） |
 | 打开规则只有一处 | `test/architecture.test.mjs` | 打开词汇表之外的第二份同规则校验（现存三份副本记在守卫的债务名单里，删一份要销账） |
 | 作用域规则只有一份 | `test/architecture.test.mjs` | `requireScope` 之外的重复校验、同一条报错文案出现两次 |
-| SSH 打开只有一个入口 | `test/architecture.test.mjs` | `serial-service` 又引用档案服务、`ssh-tool` 自己判 profileId、`profileResolved` 回流标志复活 |
+| SSH 打开只有一个入口 | `test/architecture.test.mjs` | `serial-service` 又引用档案服务、旧 ssh 工具面自己判 profileId、`profileResolved` 回流标志复活 |
 | SSH 存储装配只有一处 | `test/architecture.test.mjs` | `dataDir`、路径拼接或 credentials 三选一在 `ssh-storage.js` 之外出现 |
 | 守卫本身的有效性 | `test/architecture-guard-mutations.test.mjs` | 每条结构守卫都配「故意违规」夹具：换写法（别名、跨行、`\u`/`\x` 转义、模板插值、拼接、`createRequire`/`getBuiltinModule`、静态 `file:` URL）必须报红，还原后必须绿 |
 | 全部行为 | `npm test` | 其余一切 |

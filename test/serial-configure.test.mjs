@@ -562,7 +562,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     },
   });
   service.setLogArchive(archive);
-  const session = await service.open({ path: 'COM9', baudRate: 115200, name: 'Board' });
+  const session = await service.open({ path: 'COM9', baudRate: 115200, name: 'Board', projectKey: 'test-project' });
   const id = session.getInfo().id;
   transports[0].emitData(Buffer.from('before reopen\r\n'));
   session.flushPendingData();
@@ -646,7 +646,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
 });
 
 test('serial.configure: shell-only capability, no public 41/MCP tool change, root+shell only', async () => {
-  assert.equal(ACTION_LIST.length, 41);
+  assert.equal(ACTION_LIST.length, 30);
   assert.equal(TOOLS.some((tool) => /configure/i.test(tool.name)), false);
   const capability = DRIVER_REGISTRY.getCapability('serial.configure');
   assert.ok(capability);
@@ -670,22 +670,22 @@ test('serial.configure: shell-only capability, no public 41/MCP tool change, roo
     },
   };
   const { dispatcher, callShell, clients, tokenForProject } = actionHarness({ services: { sessions } });
-  const ok = await callShell('serial.configure', { sessionId: 's1', baudRate: 921600 });
+  const ok = await callShell('serial.configure', { devSessionId: 's1', baudRate: 921600 });
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.equal(ok.value.session.baudRate, 921600);
   assert.equal(calls[0].scope.level, 'global');
   assert.deepEqual(calls[0].patch, { baudRate: 921600 });
 
-  const rejected = await callShell('serial.configure', { sessionId: 'bad', dataBits: 7 });
+  const rejected = await callShell('serial.configure', { devSessionId: 'bad', dataBits: 7 });
   assert.equal(rejected.ok, false);
   assert.equal(rejected.error.code, 'port/update-unsupported');
   assert.deepEqual(rejected.error.details, { cause: 'FramingUpdateUnsupported', fields: ['dataBits'] });
 
   for (const [params, pattern] of [
-    [{}, /sessionId/],
-    [{ sessionId: 's1' }, /at least one/],
-    [{ sessionId: 's1', baudRate: 0 }, /baudRate/],
-    [{ sessionId: 's1', dataBits: 4 }, /dataBits/],
+    [{}, /devSessionId/],
+    [{ devSessionId: 's1' }, /at least one/],
+    [{ devSessionId: 's1', baudRate: 0 }, /baudRate/],
+    [{ devSessionId: 's1', dataBits: 4 }, /dataBits/],
   ]) {
     const result = await callShell('serial.configure', params);
     assert.equal(result.ok, false, JSON.stringify(params));
@@ -694,13 +694,13 @@ test('serial.configure: shell-only capability, no public 41/MCP tool change, roo
   }
   // 公开动作面看不到它；项目令牌经壳分派口被拒。
   const viaPublic = await dispatcher.dispatch(
-    { action: 'serial.configure', params: { sessionId: 's1', baudRate: 9600 }, client: { kind: 'shell' } },
+    { action: 'serial.configure', params: { devSessionId: 's1', baudRate: 9600 }, client: { kind: 'shell' } },
     { token: clients.rootToken },
   );
   assert.equal(viaPublic.ok, false);
   assert.equal(viaPublic.error.code, 'host/internal');
   const projectToken = tokenForProject('embedded-a', 'cli');
-  const denied = await callShell('serial.configure', { sessionId: 's1', baudRate: 9600 }, { token: projectToken });
+  const denied = await callShell('serial.configure', { devSessionId: 's1', baudRate: 9600 }, { token: projectToken });
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, 'host/unauthorized');
 });

@@ -158,10 +158,7 @@ test('已删旧插件入口不得回流', async () => {
 
   // 四个工具模块：只保留 create* 工厂，不得重新导出 register* 插件入口。
   const toolModules = [
-    ['host/agent-tool.js', ['registerSerialLogTool']],
     ['host/flash-tool.js', ['registerSerialFlashTool']],
-    ['host/session-tool.js', ['registerSerialSessionTool']],
-    ['host/ssh-tool.js', ['registerSshTerminalTool']],
   ];
   for (const [file, forbidden] of toolModules) {
     const mod = await import(pathToFileURL(path.join(root, file)).href);

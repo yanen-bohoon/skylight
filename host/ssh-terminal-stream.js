@@ -1,4 +1,4 @@
-import { resolveScope } from './project-scope.js';
+import { resolveScope, UNCATEGORIZED_PROJECT_KEY } from './project-scope.js';
 import { SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
 // 升级准入的版本差异只判断一次（见 host/stream.js 的 admitUpgrade）。
 import { admitUpgrade, rejectUpgrade } from './stream.js';
@@ -164,7 +164,7 @@ export function registerSshTerminalStream({
       const providedScope = typeof scopeOfRequest === 'function' ? scopeOfRequest(request) : null;
       const scope = providedScope !== null && providedScope !== undefined
         ? providedScope
-        : resolveScope({ projectKey });
+        : resolveScope({ projectKey, fallback: UNCATEGORIZED_PROJECT_KEY });
       wss.handleUpgrade(request, socket, head, (ws) => {
         let unsubscribe = null;
         let cleanedUp = false;

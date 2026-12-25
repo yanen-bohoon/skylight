@@ -183,7 +183,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
       transportFactory: fake.factory,
     }),
   });
-  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols: 120, rows: 30 });
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols: 120, rows: 30, projectKey: 'proj-a' });
   const routes = [];
   const webServer = {
     registerUpgrade(route) {
@@ -199,7 +199,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
   });
   const socket = new FakeSocket();
   await routes[0].handler(
-    { url: `${SSH_TERMINAL_STREAM_PATH}?sessionId=${session.id}` },
+    { url: `${SSH_TERMINAL_STREAM_PATH}?sessionId=${session.id}&projectKey=proj-a` },
     socket,
     Buffer.alloc(0),
   );

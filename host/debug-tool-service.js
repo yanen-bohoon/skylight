@@ -1111,9 +1111,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function recordOf(params, scope) {
-    const id = textOf(params?.sessionId);
+    const id = textOf(params?.devSessionId);
     if (id === null) {
-      return { failure: debugError('invalid_argument', 'sessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
+      return { failure: debugError('invalid_argument', 'devSessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
     }
     const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
     if (record === null) {
@@ -2441,7 +2441,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = fiveToolProblemOf('debug_session', { action: 'capabilities', ...params });
     if (problem !== null) return problem;
     let record = null;
-    if (params.sessionId !== undefined) {
+    if (params.devSessionId !== undefined) {
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
@@ -2479,7 +2479,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function actionClose(ctx, params, scope) {
     const problem = fiveToolProblemOf('debug_session', { action: 'close', ...params });
     if (problem !== null) return problem;
-    const id = textOf(params.sessionId);
+    const id = textOf(params.devSessionId);
     const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
     if (record === null) return debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
     if (record.projectKey !== scope.projectKey) return debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
@@ -3192,7 +3192,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (normalized.failure !== undefined) return normalized.failure;
     const snapshotId = textOf(params.snapshotId);
     if (snapshotId !== null) {
-      if (params.sessionId !== undefined || params.live === true) {
+      if (params.devSessionId !== undefined || params.live === true) {
         return debugError('invalid_argument', 'snapshotId 与 sessionId/live 只能二选一', { stage: 'validate', details: { reason: 'read-source-ambiguous' } });
       }
       const snapshot = snapshots.get(snapshotId) ?? null;
@@ -4225,7 +4225,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = controlProblemOf(params);
     if (problem !== null) return problem;
     let record = null;
-    if (params.sessionId !== undefined) {
+    if (params.devSessionId !== undefined) {
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
@@ -5061,7 +5061,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (!sessions.has(plan.normalized.sessionId)) {
       return debugError('stale_session', '计划绑定的会话已关闭', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
     }
-    if (plan.normalized.sessionId !== textOf(params.sessionId) || plan.normalized.generation !== params.generation) {
+    if (plan.normalized.sessionId !== textOf(params.devSessionId) || plan.normalized.generation !== params.generation) {
       return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
     }
     const planRecord = sessions.get(plan.normalized.sessionId) ?? null;

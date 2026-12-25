@@ -9,7 +9,6 @@ import { SshAuditLog, SshProfileService } from '../host/ssh-profile-service.js';
 import { SshConnectService } from '../host/ssh-connect.js';
 import { resolveScope } from '../host/project-scope.js';
 import { SerialLogService } from '../host/serial-service.js';
-import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import {
@@ -342,32 +341,6 @@ test('SshConnectService: first-connection open failure rolls back the new profil
   assert.equal(env.target.lines.length, 0);
 });
 
-test('SshProfileService: AI ssh_terminal open by profileId returns no secret and never needs host/user/key params', async () => {
-  const env = createEnvironment();
-  const first = await env.connect.open({
-    managedKey: true,
-    projectKey: 'project-a',
-    host: '10.0.0.26',
-    user: 'root',
-    password: 'secret',
-  });
-  const tool = createSshTerminalTool({ service: null, sshProfileService: env.service, sshConnect: env.connect });
-  const result = await tool.execute({ action: 'open', profileId: first.profile.id }, { projectKey: 'project-a' });
-  assert.equal(result.ok, true);
-  assert.equal(result.action, 'open');
-  assert.equal(result.profileId, first.profile.id);
-  assert.equal(result.session.terminal, true);
-  const serialized = JSON.stringify(result);
-  assert.equal(serialized.includes('PRIVATE KEY'), false);
-  assert.equal(serialized.includes('encryptedPrivateKey'), false);
-  assert.equal(serialized.includes('password'), false);
-  assert.equal(serialized.includes('secret'), false);
-
-  const missing = await tool.execute({ action: 'open', profileId: 'profile-does-not-exist' }, { projectKey: 'project-a' });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.error.code, 'ssh/profile-not-found');
-});
-
 /**
  * 档案七个动作走**动作面**（`host/actions.js` 的 39 个之一）而不是旧的 RPC 路由：
  * 端点随 §8.3 退役，字段名与语义不变，断言逐条保留。
@@ -383,11 +356,16 @@ function actionSurface(env) {
     clientRegistry: clients,
     services: { sessions: { listSessions: () => [] }, profiles: env.service, ssh: env.connect },
   });
-  const call = (action, params) => dispatcher.dispatch(
-    { action, params, client: { kind: 'mcp', pid: 4242 } },
-    { token },
+  const callShell = (action, params = {}) => dispatcher.dispatchShell(
+    { action, params, client: { kind: 'shell', pid: 4242 } },
+    { token: ROOT_TOKEN },
   );
-  return { call, clients, token, dispatcher };
+  const call = (action, params) => (
+    action.startsWith('ssh.profiles.') || action === 'ssh.hostkey.changes'
+      ? callShell(action, params)
+      : dispatcher.dispatch({ action, params, client: { kind: 'mcp', pid: 4242 } }, { token })
+  );
+  return { call, callShell, clients, token, dispatcher };
 }
 
 test('Host actions: profile routes list/create/update/delete/repair/rotate/host-key changes and profileId open', async () => {
@@ -399,24 +377,27 @@ test('Host actions: profile routes list/create/update/delete/repair/rotate/host-
     user: 'root',
     password: 'secret',
   });
-  const { call, dispatcher } = actionSurface(env);
+  const { call, dispatcher, token } = actionSurface(env);
 
   const listed = await call('ssh.profiles.list', { projectKey: 'project-a' });
   assert.equal(listed.ok, true);
   assert.equal(listed.value.profiles.length, 1);
   assert.equal(listed.value.profiles[0].keyStatus, 'managed');
 
-  // §5.4.3：mcp 调用缺少与令牌一致的 projectKey 提示时一律越权。
-  const rejectedWithoutProject = await call('ssh.profiles.list', { projectKey: null });
-  assert.equal(rejectedWithoutProject.ok, false, 'mcp 缺 projectKey 提示必须被拒');
-  assert.equal(rejectedWithoutProject.error.code, 'session/scope-required');
+  // U7：RETIRED 档案动作只留在壳专用面；项目级 mcp 令牌 / 非 shell 身份不能调用。
+  const rejectedByProjectToken = await dispatcher.dispatchShell(
+    { action: 'ssh.profiles.list', params: { projectKey: 'project-a' }, client: { kind: 'mcp', pid: 4242 } },
+    { token },
+  );
+  assert.equal(rejectedByProjectToken.ok, false, '非 root shell 令牌不能调用壳专属档案动作');
+  assert.equal(rejectedByProjectToken.error.code, 'host/unauthorized');
 
-  // 非 MCP（CLI）仍保留 uncategorized 默认：兼容旧客户端，只收紧 mcp。
-  const listedWithoutProject = await dispatcher.dispatch(
-    { action: 'ssh.profiles.list', params: { projectKey: null }, client: { kind: 'cli', pid: 4242 } },
+  // root 壳未显式给 projectKey 时，档案服务仍按旧默认桶读取（不是"全部项目"）。
+  const listedWithoutProject = await dispatcher.dispatchShell(
+    { action: 'ssh.profiles.list', params: { projectKey: null }, client: { kind: 'shell', pid: 4242 } },
     { token: ROOT_TOKEN },
   );
-  assert.equal(listedWithoutProject.ok, true, 'a non-MCP client without a project key still lists the default scope');
+  assert.equal(listedWithoutProject.ok, true, 'root shell without explicit project keeps legacy profile fallback');
 
   const created = await call('ssh.profiles.create', {
     projectKey: 'project-a',

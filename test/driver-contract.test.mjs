@@ -13,7 +13,7 @@ import { ACTION_LIST, ACTION_NAMES, CLIENT_KINDS } from '../host/protocol.js';
 import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
 import { TOOL_ACTIONS, TOOL_NAMES, TOOLS } from '../host/mcp-face.js';
-const PORT_LIST_ACTION = ACTION_NAMES.RETIRED[0];
+const PORT_LIST_ACTION = 'ports.list';
 
 /**
  * F7 契约（item 103）：`defineCapability` / `defineDriver` 的完整性校验、装配期
@@ -87,7 +87,7 @@ test('contract: illegal or duplicate entries are rejected', () => {
   assert.throws(() => definedCapability({ entries: ['panel'] }), /illegal entry/);
   assert.throws(() => definedCapability({ entries: ['shell', 'shell'] }), /duplicates/);
   assert.throws(
-    () => definedCapability({ action: ACTION_NAMES.RETIRED[1], entries: [] }),
+    () => definedCapability({ action: ACTION_NAMES.SSH[0], entries: [] }),
     /at least one entry/,
   );
 });
@@ -131,7 +131,7 @@ test('contract: impact, resources and requires use closed vocabularies', () => {
 });
 
 test('contract: MCP and front mappings must agree with the action and entries', () => {
-  const action = ACTION_NAMES.RETIRED[1];
+  const action = ACTION_NAMES.SSH[0];
   assert.throws(
     () => definedCapability({ action, entries: ['shell'], mcp: { tool: 'serial_list' } }),
     /"mcp" entry/,
@@ -141,7 +141,7 @@ test('contract: MCP and front mappings must agree with the action and entries', 
     /requires an action/,
   );
   assert.throws(
-    () => definedCapability({ action, entries: ['shell'], front: { action: ACTION_NAMES.RETIRED[2] } }),
+    () => definedCapability({ action, entries: ['shell'], front: { action: ACTION_NAMES.SSH[1] } }),
     /front\.action must equal/,
   );
   assert.throws(
@@ -190,7 +190,7 @@ test('assembly: duplicate ids, names, actions, unknown actions and MCP tools are
     /duplicate capability/,
   );
 
-  const action = ACTION_NAMES.RETIRED[1];
+  const action = ACTION_NAMES.SSH[0];
   const actionCapability = (name, overrides = {}) => definedCapability({
     name,
     action,
@@ -301,19 +301,19 @@ test('assembly: requires denies before the driver handler and allows when satisf
 
 /* ───────────────────────── 生产装配 ───────────────────────── */
 
-test('production: the port capability owns the frozen action and keeps the frozen param table', () => {
-  const capability = DRIVER_REGISTRY.getCapability('port-catalog.read');
+test('production: the port capability is shell-only after U7 and keeps the frozen param table', () => {
+  const capability = DRIVER_REGISTRY.getCapability(PORT_LIST_ACTION);
   assert.ok(capability !== null);
-  assert.equal(capability.action, PORT_LIST_ACTION);
-  assert.equal(capability.action, ACTION_NAMES.RETIRED[0]);
-  assert.equal(ACTION_PARAMS[capability.action], capability.params.checks, '导出的参数表必须就是能力声明的那一张');
-  assert.deepEqual(Object.keys(ACTION_PARAMS[capability.action]), [], 'ports.list 没有参数');
+  assert.equal(capability.name, PORT_LIST_ACTION);
+  assert.equal(capability.action, null, 'ports.list 已迁出公开动作表');
+  assert.deepEqual(Object.keys(capability.params.checks), [], 'ports.list 没有参数');
   assert.deepEqual([...capability.entries], ['shell']);
   assert.equal(capability.mcp, null);
-  assert.deepEqual({ ...capability.front }, { action: PORT_LIST_ACTION });
+  assert.equal(capability.front, null);
   assert.equal(capability.impact.scope, 'global');
   assert.equal(capability.resources.exclusive, false);
   assert.ok(DRIVERS.some((driver) => driver.id === 'serial-port-catalog'));
+  assert.equal(ACTION_PARAMS[PORT_LIST_ACTION], undefined, '公开动作表不再登记 ports.list');
 });
 
 test('production: no MCP tool is added and the description budget is untouched', () => {
@@ -327,10 +327,7 @@ test('production: no MCP tool is added and the description budget is untouched',
   assert.ok(bytes <= 18 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 18KB 预算`);
 });
 
-test('production: the front mapping is read-only and equals the existing client seam', () => {
-  assert.equal(PORT_LIST_ACTION, ACTION_NAMES.RETIRED[0]);
-  assert.deepEqual(DRIVER_REGISTRY.frontMapping(), [{
-    capability: 'port-catalog.read',
-    action: PORT_LIST_ACTION,
-  }]);
+test('production: the front mapping is read-only and no longer exposes the retired port capability', () => {
+  assert.equal(PORT_LIST_ACTION, 'ports.list');
+  assert.equal(DRIVER_REGISTRY.frontMapping().some((entry) => entry.action === PORT_LIST_ACTION), false);
 });

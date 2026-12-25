@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
-import { GLOBAL_SCOPE as GLOBAL, UNCATEGORIZED_PROJECT_KEY } from '../host/project-scope.js';
+import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 /** Minimal session the service can register and describe. */
 class FakeSession {
@@ -59,25 +59,29 @@ test('service: an explicit project key wins over the derived one', async () => {
   service.dispose();
 });
 
-test('service: an unknown caller records no project rather than a wrong one', async () => {
+test('service: D9 rejects a new session with no resolvable project instead of placing it in uncategorized', async () => {
   const service = new SerialLogService({ createSession: (options) => new FakeSession(options) });
   service.setCallerScopeResolver(() => null);
 
-  await service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 'missing' });
-
-  const [session] = service.listSessions({ scope: GLOBAL });
-  assert.equal(session.project, UNCATEGORIZED_PROJECT_KEY, '没记项目 = 未分类项目，不是空串也不是乱指一个项目');
+  await assert.rejects(
+    () => service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 'missing' }),
+    (error) => error.code === 'session/validation-failed',
+  );
+  assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
 
   service.dispose();
 });
 
-test('service: without a resolver the caller project stays unknown', async () => {
+test('service: without a resolver a new session must pass an explicit project key', async () => {
   const service = new SerialLogService({ createSession: (options) => new FakeSession(options) });
 
-  await service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 's1' });
-
+  await assert.rejects(
+    () => service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 's1' }),
+    (error) => error.code === 'session/validation-failed',
+  );
+  await service.open({ path: 'COM1', baudRate: 115200, dshSessionId: 's1', projectKey: workspace });
   const [session] = service.listSessions({ scope: GLOBAL });
-  assert.equal(session.projectKey, undefined);
+  assert.equal(session.project, workspace);
 
   service.dispose();
 });

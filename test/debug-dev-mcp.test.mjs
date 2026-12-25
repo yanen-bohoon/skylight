@@ -27,7 +27,7 @@ test('B1 dev MCP: 门禁与产品公开面分离', () => {
   assert.equal(DEV_MCP_TOOL.name, DEV_MCP_TOOL_NAME);
   assert.equal(DEV_MCP_TOOL_NAME, 'debug');
   assert.equal(TOOL_NAMES.includes(DEV_MCP_TOOL_NAME), false, '不在产品 17 工具里');
-  assert.equal(ACTION_LIST.length, 41);
+  assert.equal(ACTION_LIST.length, 30);
   assert.equal(TOOL_NAMES.length, 17);
   const command = DEV_MCP_TOOL.inputSchema.properties.command;
   assert.deepEqual([...command.enum], ['probe', 'open', 'state', 'read', 'cancel', 'close', 'run', 'stats']);
