@@ -1107,8 +1107,12 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             // 只有列表实际变化（或对话框可见错误）时才标记脏，避免每帧空重绘污染指标。
             match outcome {
                 Ok(projects) => {
-                    if projects != s.host_projects {
+                    let changed = projects != s.host_projects;
+                    if changed {
                         s.host_projects = projects;
+                    }
+                    let filled = crate::display::fill_new_session_project_default(s);
+                    if changed || filled {
                         s.mark_dirty(
                             region::OVERLAY | region::SIDEBAR | region::STATUS | region::TOPBAR,
                         );
@@ -1134,6 +1138,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
                     if !s.host_projects.iter().any(|entry| entry.key == project.key) {
                         s.host_projects.push(project);
                     }
+                    crate::display::fill_new_session_project_default(s);
                     s.project_dialog.close();
                     let request_id = s.projects_seq + 1;
                     let sent = s.host_cmd.as_ref().is_some_and(|tx| {

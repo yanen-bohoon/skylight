@@ -167,6 +167,10 @@ pub fn sync(s: &mut State) {
     s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::TOPBAR | region::SIDEBAR);
 }
 pub fn open(s: &mut State) {
+    if !crate::startup::can_operate(s) {
+        s.host_action_error = Some(crate::startup::RESTORING_TEXT.into());
+        return;
+    }
     let p = &mut s.ssh;
     let host = p.host.text.trim().to_string();
     let user = p.user.text.trim().to_string();
@@ -178,14 +182,18 @@ pub fn open(s: &mut State) {
         p.error = Some("ssh/invalid-port · SSH 端口无效".into());
         return;
     };
+    let Some(project) = crate::projects::selectable_project_key(&p.project) else {
+        let message = crate::projects::project_key_problem(&p.project)
+            .unwrap_or("projectKey must be explicitly provided");
+        p.error = Some(format!("ssh/project-required · {message}"));
+        return;
+    };
     let mut fields: Vec<String> = vec![
         format!(r#""host":"{}""#, json_escape(&host)),
         format!(r#""user":"{}""#, json_escape(&user)),
         format!(r#""port":{port}"#),
+        format!(r#""projectKey":"{}""#, json_escape(&project)),
     ];
-    if !p.project.trim().is_empty() {
-        fields.push(format!(r#""projectKey":"{}""#, json_escape(p.project.trim())));
-    }
     if !p.name.text.trim().is_empty() {
         fields.push(format!(r#""name":"{}""#, json_escape(p.name.text.trim())));
     }
@@ -233,7 +241,17 @@ pub fn open(s: &mut State) {
     }
 }
 pub fn request(s: &mut State, op: Op) {
-    if matches!(op, Op::Guard | Op::Profiles(_)) {
+    if let Op::Profiles(raw_project) = op {
+        let Some(project) = crate::projects::selectable_project_key(&raw_project) else {
+            let message = crate::projects::project_key_problem(&raw_project)
+                .unwrap_or("projectKey must be explicitly provided");
+            s.ssh.error = Some(format!("ssh/project-required · {message}"));
+            return;
+        };
+        enqueue(s, String::new(), Op::Profiles(project));
+        return;
+    }
+    if matches!(op, Op::Guard) {
         enqueue(s, String::new(), op);
         return;
     }
@@ -782,6 +800,77 @@ mod tests {
         assert!(!s.ssh.connecting);
         assert_eq!(s.host_action_error.as_deref(), Some(crate::startup::RESTORING_TEXT));
         assert!(s.ssh.error.is_none(), "提示由 host_action_error 呈现，不额外清空/覆盖");
+    }
+
+    #[test]
+    fn open_requires_real_project_and_never_omits_project_key() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.host_error = None;
+        s.host_stopped = false;
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        s.ssh.host = TextEdit::new("10.0.0.5");
+        s.ssh.user = TextEdit::new("root");
+        s.ssh.port = TextEdit::new("22");
+
+        for bad in ["", "   ", "uncategorized"] {
+            s.ssh.project = bad.into();
+            s.ssh.error = None;
+            open(&mut s);
+            assert!(rx.try_recv().is_err(), "bad={bad:?} 不得发送 ssh.open");
+            assert!(s
+                .ssh
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("ssh/project-required · ")));
+            assert!(!s.ssh.connecting);
+        }
+
+        s.ssh.project = " alpha ".into();
+        s.ssh.error = None;
+        open(&mut s);
+        match rx.try_recv() {
+            Ok(HostCommand::Ssh(id, Op::Open(Options(json)))) => {
+                assert!(id.is_empty());
+                assert!(json.contains(r#""projectKey":"alpha""#), "json={json}");
+            }
+            _ => panic!("应发送含真实项目键的 ssh.open"),
+        }
+        assert!(s.ssh.connecting);
+        assert!(s.ssh.error.is_none());
+    }
+
+    #[test]
+    fn request_profiles_guards_empty_or_uncategorized_project() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.host_error = None;
+        s.host_stopped = false;
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        for bad in ["", "   ", "uncategorized"] {
+            s.ssh.error = None;
+            request(&mut s, Op::Profiles(bad.into()));
+            assert!(rx.try_recv().is_err(), "bad={bad:?} 不得发送档案请求");
+            assert!(s
+                .ssh
+                .error
+                .as_deref()
+                .is_some_and(|error| error.starts_with("ssh/project-required · ")));
+        }
+        request(&mut s, Op::Profiles(" alpha ".into()));
+        match rx.try_recv() {
+            Ok(HostCommand::Ssh(id, Op::Profiles(project))) => {
+                assert!(id.is_empty());
+                assert_eq!(project, "alpha");
+            }
+            _ => panic!("应发送真实项目的档案请求"),
+        }
     }
 
     #[test]

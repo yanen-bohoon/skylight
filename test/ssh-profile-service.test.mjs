@@ -576,3 +576,26 @@ test('shell.ssh.profiles capability: project-scoped token wins over params and r
     assert.equal(denied.error.code, 'session/validation-failed');
   }
 });
+
+test('shell.ssh.profiles negative: empty or uncategorized projectKey never reaches the profile service', async () => {
+  let listed = 0;
+  const profiles = {
+    list: async () => {
+      listed += 1;
+      return { profiles: [], hostKeyPolicy: 'dev-auto', hostKeyChanges: [] };
+    },
+  };
+  // B5：Rune 曾以 {"projectKey":""} 调用壳档案列表；空/空白/uncategorized 必须在驱动层拒绝。
+  for (const params of [{}, { projectKey: '' }, { projectKey: '   ' }, { projectKey: 'uncategorized' }, { projectKey: ' uncategorized ' }]) {
+    const result = await DRIVER_REGISTRY.invoke('shell.ssh.profiles', {
+      capabilities: { humanTerminalInput: true },
+      scope: { level: 'global' },
+      params,
+      services: { profiles },
+    });
+    assert.equal(result.ok, false, `params=${JSON.stringify(params)} 必须被拒`);
+    assert.equal(result.error.code, 'session/validation-failed', JSON.stringify(result.error));
+    assert.match(result.error.message, /projectKey/);
+  }
+  assert.equal(listed, 0, '非法项目键不得触达档案服务');
+});

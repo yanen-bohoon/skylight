@@ -69,6 +69,23 @@ pub(crate) fn project_choice_label(key: &str, registered: &[ProjectInfo]) -> Str
     }
 }
 
+/// D9：新会话/SSH 草稿必须提交真实项目键；空/空白/uncategorized 给出与 Host 同口径的提示。
+pub(crate) fn project_key_problem(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Some("projectKey must be explicitly provided")
+    } else if trimmed.eq_ignore_ascii_case(UNCATEGORIZED_KEY) {
+        Some("projectKey uncategorized is only a one-time migration source")
+    } else {
+        None
+    }
+}
+
+/// 可用于新会话/SSH 请求的真实项目键；空/uncategorized 返回 None，绝不发给 Host。
+pub(crate) fn selectable_project_key(raw: &str) -> Option<String> {
+    project_key_problem(raw).is_none().then(|| raw.trim().to_string())
+}
+
 /// 源文件夹的绝对路径词法校验（Windows 盘符 / UNC / POSIX；与 Host 同口径）。
 pub(crate) fn validate_folder(raw: &str) -> Result<String, &'static str> {
     let text = raw.trim();
@@ -296,6 +313,23 @@ mod tests {
         assert_eq!(project_choice_label("", &registered), "不分组（默认）");
         assert_eq!(project_choice_label("embedded-a", &registered), "嵌入式 A");
         assert_eq!(project_choice_label("uncategorized", &registered), "未分组");
+    }
+
+    #[test]
+    fn selectable_project_key_rejects_empty_and_uncategorized() {
+        assert_eq!(selectable_project_key(" embedded-a "), Some("embedded-a".into()));
+        assert_eq!(selectable_project_key(""), None);
+        assert_eq!(selectable_project_key("   "), None);
+        assert_eq!(selectable_project_key("uncategorized"), None);
+        assert_eq!(selectable_project_key(" UNCATEGORIZED "), None);
+        assert_eq!(
+            project_key_problem(""),
+            Some("projectKey must be explicitly provided")
+        );
+        assert_eq!(
+            project_key_problem("uncategorized"),
+            Some("projectKey uncategorized is only a one-time migration source")
+        );
     }
 
     #[test]

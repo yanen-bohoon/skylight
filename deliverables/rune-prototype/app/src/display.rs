@@ -393,44 +393,85 @@ fn ssh_project_label(s: &State) -> String {
     crate::projects::project_choice_label(&s.ssh.project, &s.host_projects)
 }
 
-/// 旧 `#newSessionProjects`：注册项目（含 0 会话）+ 会话项目 + 当前选择，
-/// 排除空/未分组，用注册名显示并按名称排序；永不把原始 `uncategorized` 画出去。
-fn project_items(s: &State) -> Vec<DropdownItem> {
-    let mut items = vec![item("", "不分组（默认）")];
-    let mut keys: Vec<String> = Vec::new();
-    for project in &s.host_projects {
-        if !keys.contains(&project.key) {
-            keys.push(project.key.clone());
-        }
-    }
-    for session in &s.host_sessions {
-        let key = crate::projects::project_group_key(&session.project);
-        if key == crate::projects::UNCATEGORIZED_KEY || keys.contains(&key) {
-            continue;
-        }
-        keys.push(key);
-    }
-    let current = crate::projects::project_group_key(&s.new_session_project);
-    if current != crate::projects::UNCATEGORIZED_KEY && !keys.contains(&current) {
-        keys.push(current);
-    }
-    let current_ssh = crate::projects::project_group_key(&s.ssh.project);
-    if current_ssh != crate::projects::UNCATEGORIZED_KEY && !keys.contains(&current_ssh) {
-        keys.push(current_ssh);
-    }
+fn sort_project_keys(keys: &mut [String], registered: &[host_source::ProjectInfo]) {
     keys.sort_by(|a, b| {
-        let left = crate::projects::project_display_name(a, &s.host_projects);
-        let right = crate::projects::project_display_name(b, &s.host_projects);
+        let left = crate::projects::project_display_name(a, registered);
+        let right = crate::projects::project_display_name(b, registered);
         left.to_lowercase()
             .cmp(&right.to_lowercase())
             .then_with(|| left.cmp(&right))
             .then_with(|| a.cmp(b))
     });
-    for key in keys {
+}
+
+/// 真实可选项目键：注册项目（含 0 会话）+ 会话项目 + 当前选择；
+/// 按显示名排序，空/uncategorized 永不进入候选或发往 Host（D9）。
+fn selectable_project_keys(s: &State) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        if let Some(key) = crate::projects::selectable_project_key(raw) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    };
+    for project in &s.host_projects {
+        push(&project.key);
+    }
+    for session in &s.host_sessions {
+        push(&session.project);
+    }
+    push(&s.new_session_project);
+    push(&s.ssh.project);
+    sort_project_keys(&mut keys, &s.host_projects);
+    keys
+}
+
+/// 旧 `#newSessionProjects`：注册项目（含 0 会话）+ 会话项目 + 当前选择，
+/// 排除空/未分组，用注册名显示并按名称排序；永不把原始 `uncategorized` 画出去。
+fn project_items(s: &State) -> Vec<DropdownItem> {
+    let mut items = vec![item("", "不分组（默认）")];
+    for key in selectable_project_keys(s) {
         let label = crate::projects::project_display_name(&key, &s.host_projects);
         items.push(item(key, label));
     }
     items
+}
+
+/// 新会话草稿的默认项目：优先已注册真实项目，其次已有会话的真实项目（与下拉同排序）。
+fn default_new_session_project(s: &State) -> String {
+    let mut keys: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        if let Some(key) = crate::projects::selectable_project_key(raw) {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    };
+    for project in &s.host_projects {
+        push(&project.key);
+    }
+    for session in &s.host_sessions {
+        push(&session.project);
+    }
+    sort_project_keys(&mut keys, &s.host_projects);
+    keys.into_iter().next().unwrap_or_default()
+}
+
+/// 项目注册表晚到且新会话卡仍停在类型选择时，补上真实项目默认值（不覆盖用户已选）。
+pub(crate) fn fill_new_session_project_default(s: &mut State) -> bool {
+    if !(s.new_session_open && s.new_session_stage == 0) {
+        return false;
+    }
+    if crate::projects::selectable_project_key(&s.new_session_project).is_some() {
+        return false;
+    }
+    let default = default_new_session_project(s);
+    if default.is_empty() {
+        return false;
+    }
+    s.new_session_project = default;
+    true
 }
 
 fn port_items(s: &State, disable_in_use: bool, modal: bool) -> Vec<DropdownItem> {
@@ -1111,8 +1152,9 @@ fn host_can_new_session(s: &State) -> bool {
 }
 
 fn reset_new_session_draft(s: &mut State) {
+    let default_project = default_new_session_project(s);
     s.new_session_stage = 0;
-    s.new_session_project.clear();
+    s.new_session_project = default_project;
     s.new_session_name = TextEdit::new("");
     s.new_session_port.clear();
     s.new_session_port_name.clear();
@@ -2251,6 +2293,7 @@ fn connection_error_copy(code: &str) -> (String, String) {
         "device/timeout" => ("等待设备超时", "在限定时间内没有等到设备唤醒；请检查电源或线缆，然后重试。"),
         "device/ambiguous" => ("多设备匹配歧义", "多个设备匹配同一稳定 ID，面板不会自动选择；请刷新端口并人工确认。"),
         "ssh/validation-failed" | "serialLog/ssh-invalid" => ("SSH 登录信息不完整", "请填写主机和用户；端口必须是 1–65535。"),
+        "ssh/project-required" => ("请选择项目", "新建 SSH 会话需要选择真实项目，不能使用不分组。"),
         "ssh/terminal-open-failed" | "serialLog/ssh-open-failed" | "ssh/profile-not-found" | "ssh/bootstrap-cancelled" => ("SSH 登录失败", "无法建立 SSH 会话；请检查主机、用户、端口和身份文件。"),
         "serialLog/ssh-unavailable" => ("SSH 登录不可用", "Host 尚未提供 SSH 登录接口；请更新 Host 插件后重试。"),
         "ssh/auth-failed" => ("SSH 认证失败", "服务器拒绝了认证。请检查身份文件和密码后重试；密码仅用于本次会话，不会保存。"),
@@ -6978,19 +7021,22 @@ fn new_session_card(s: &State, t: &tokens::Tokens) -> El {
                     .gap(6.0)
                     .child(new_session_choice(0, "COM 口连接", t))
                     .child(new_session_choice(1, "SSH 远程登录", t)),
-            )
-            .child(
-                row()
-                    .key("new-session-actions")
-                    .w_full()
-                    .items_center()
-                    .justify_end()
-                    .gap(6.0)
-                    .mt(2.0)
-                    .child(new_session_action("new-session-cancel", "取消", false, t, |s| {
-                        s.new_session_open = false;
-                    }).w_full()),
             );
+        if let Some(error) = &s.new_session_error {
+            body = body.child(new_session_error_box(error, t));
+        }
+        body = body.child(
+            row()
+                .key("new-session-actions")
+                .w_full()
+                .items_center()
+                .justify_end()
+                .gap(6.0)
+                .mt(2.0)
+                .child(new_session_action("new-session-cancel", "取消", false, t, |s| {
+                    s.new_session_open = false;
+                }).w_full()),
+        );
     } else {
         body = body
             .child(dsl_field(
@@ -7086,6 +7132,22 @@ fn new_session_error_box(error: &crate::SessionError, t: &tokens::Tokens) -> El 
         )
 }
 
+/// D9：从新会话卡打开 SSH 草稿前必须确定真实项目键；空/uncategorized 不请求档案并提示。
+fn open_ssh_from_new_session(s: &mut State) {
+    let Some(project) = crate::projects::selectable_project_key(&s.new_session_project) else {
+        let message = crate::projects::project_key_problem(&s.new_session_project)
+            .unwrap_or("projectKey must be explicitly provided");
+        s.new_session_error = Some(crate::SessionError::validation(message));
+        return;
+    };
+    s.ssh.project = project.clone();
+    s.ssh.form = true;
+    s.new_session_open = false;
+    s.ssh.error = None;
+    s.new_session_error = None;
+    ssh::request(s, ssh::Op::Profiles(project));
+}
+
 fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
     // 旧 `.dsl-new-session-choice`：flex-direction: column; align-items: flex-start; gap: 4px;
     // hover { border-color: primary; background: color-mix(primary 8%, bg1) }。
@@ -7107,12 +7169,10 @@ fn new_session_choice(kind: u8, label: &'static str, t: &tokens::Tokens) -> El {
         .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
             if kind == 0 {
                 s.new_session_stage = 1;
+                s.new_session_error = None;
             } else {
-                s.ssh.form = true;
-                s.new_session_open = false;
-                ssh::request(s, ssh::Op::Profiles(s.new_session_project.clone()));
+                open_ssh_from_new_session(s);
             }
-            s.new_session_error = None;
         })
         .child(if kind == 0 { icons::icon(icons::TERMINAL, 18.0, t.accent) } else { icons::serial_log(18.0, t.accent) })
         .child(text(label.to_string()).font(tokens::UI_12_MED).color(t.text1))
@@ -7693,15 +7753,19 @@ pub(crate) fn submit_new_session(s: &mut State) {
             ));
             return;
         }
+        let Some(project) = crate::projects::selectable_project_key(&s.new_session_project) else {
+            let message = crate::projects::project_key_problem(&s.new_session_project)
+                .unwrap_or("projectKey must be explicitly provided");
+            s.new_session_error = Some(crate::SessionError::validation(message));
+            return;
+        };
         let name = s.new_session_name.text.trim().to_string();
         let mut fields: Vec<String> = vec![
             format!(r#""host":"{}""#, host_source::json_escape(&host)),
             format!(r#""user":"{}""#, host_source::json_escape(&user)),
             format!(r#""port":{port}"#),
+            format!(r#""projectKey":"{}""#, host_source::json_escape(&project)),
         ];
-        if !s.new_session_project.is_empty() {
-            fields.push(format!(r#""projectKey":"{}""#, host_source::json_escape(&s.new_session_project)));
-        }
         if !name.is_empty() {
             fields.push(format!(r#""name":"{}""#, host_source::json_escape(&name)));
         }
@@ -7778,6 +7842,12 @@ pub(crate) fn submit_new_session(s: &mut State) {
         s.new_session_error = Some(crate::SessionError::validation("stableId must be at most 128 characters"));
         return;
     }
+    let Some(project) = crate::projects::selectable_project_key(&s.new_session_project) else {
+        let message = crate::projects::project_key_problem(&s.new_session_project)
+            .unwrap_or("projectKey must be explicitly provided");
+        s.new_session_error = Some(crate::SessionError::validation(message));
+        return;
+    };
     let kind = if s.new_session_port_kind.is_empty() { "unknown" } else { s.new_session_port_kind.as_str() };
     let mut fields: Vec<String> = vec![
         format!(r#""path":"{}""#, host_source::json_escape(&path)),
@@ -7797,9 +7867,7 @@ pub(crate) fn submit_new_session(s: &mut State) {
     if s.new_session_dtr {
         fields.push(r#""dtr":true"#.to_string());
     }
-    if !s.new_session_project.is_empty() {
-        fields.push(format!(r#""projectKey":"{}""#, host_source::json_escape(&s.new_session_project)));
-    }
+    fields.push(format!(r#""projectKey":"{}""#, host_source::json_escape(&project)));
     if !name.is_empty() {
         fields.push(format!(r#""name":"{}""#, host_source::json_escape(&name)));
     }
@@ -8853,6 +8921,157 @@ mod r5_tests {
         s.new_session_project = "uncategorized".into();
         assert_eq!(project_label(&s), "未分组");
         assert_eq!(branch_label(&s), "未分组（不借枝）");
+    }
+
+    fn new_session_host_state() -> (
+        crate::State,
+        std::sync::mpsc::Receiver<host_source::HostCommand>,
+    ) {
+        let mut s = crate::State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.host_error = None;
+        s.host_stopped = false;
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(tx);
+        (s, rx)
+    }
+
+    fn registered_project(key: &str, name: &str) -> host_source::ProjectInfo {
+        host_source::ProjectInfo {
+            key: key.into(),
+            name: name.into(),
+            folders: Vec::new(),
+            legacy: false,
+        }
+    }
+
+    #[test]
+    fn new_session_ssh_defaults_to_real_project_and_never_requests_empty_project() {
+        let (mut s, rx) = new_session_host_state();
+        s.host_projects = vec![
+            registered_project("uncategorized", "未分组"),
+            registered_project("embedded-a", "嵌入式 A"),
+            registered_project("alpha", "Alpha"),
+        ];
+        open_new_session_card(&mut s);
+        assert_eq!(s.new_session_project, "alpha", "默认选中真实项目键（按下拉显示名排序）");
+
+        open_ssh_from_new_session(&mut s);
+        assert!(s.ssh.form);
+        assert_eq!(s.ssh.project, "alpha", "SSH 草稿与请求使用同一个真实项目键");
+        match rx.try_recv() {
+            Ok(host_source::HostCommand::Ssh(id, ssh::Op::Profiles(project))) => {
+                assert!(id.is_empty());
+                assert_eq!(project, "alpha");
+            }
+            _ => panic!("应发送真实项目的档案请求"),
+        }
+        assert!(rx.try_recv().is_err());
+
+        for bad in ["", "   ", "uncategorized", " UNCATEGORIZED "] {
+            let (mut s, rx) = new_session_host_state();
+            s.new_session_project = bad.into();
+            open_ssh_from_new_session(&mut s);
+            assert!(!s.ssh.form, "bad={bad:?} 不得打开 SSH 草稿");
+            assert!(rx.try_recv().is_err(), "bad={bad:?} 不得发送档案请求");
+            let error = s.new_session_error.as_ref().expect("必须给出提示");
+            let expected = if bad.trim().is_empty() {
+                "projectKey must be explicitly provided"
+            } else {
+                "projectKey uncategorized is only a one-time migration source"
+            };
+            assert_eq!(error.code, format!("session/validation-failed · {expected}"));
+        }
+    }
+
+    #[test]
+    fn late_project_registry_fills_new_session_default_only_before_choice() {
+        let (mut s, _rx) = new_session_host_state();
+        open_new_session_card(&mut s);
+        assert!(s.new_session_project.is_empty());
+        s.host_projects.push(registered_project("alpha", "Alpha"));
+        assert!(fill_new_session_project_default(&mut s));
+        assert_eq!(s.new_session_project, "alpha");
+
+        s.new_session_stage = 1;
+        s.new_session_project.clear();
+        s.host_projects.push(registered_project("beta", "Beta"));
+        assert!(!fill_new_session_project_default(&mut s));
+        assert!(s.new_session_project.is_empty(), "用户已进入表单后不覆盖选择");
+    }
+
+    #[test]
+    fn new_session_submit_requires_real_project_for_serial_and_ssh() {
+        let (mut s, rx) = new_session_host_state();
+        s.new_session_port = "COM3".into();
+        s.new_session_project.clear();
+        submit_new_session(&mut s);
+        assert!(s
+            .new_session_error
+            .as_ref()
+            .is_some_and(|error| error.code.contains("projectKey must be explicitly provided")));
+        assert!(rx.try_recv().is_err());
+
+        s.new_session_error = None;
+        s.new_session_project = "uncategorized".into();
+        submit_new_session(&mut s);
+        assert!(s
+            .new_session_error
+            .as_ref()
+            .is_some_and(|error| error.code.contains("uncategorized is only a one-time migration source")));
+        assert!(rx.try_recv().is_err());
+
+        s.new_session_error = None;
+        s.new_session_project = " embedded-a ".into();
+        submit_new_session(&mut s);
+        assert!(s.new_session_error.is_none());
+        match rx.try_recv() {
+            Ok(host_source::HostCommand::Serial(id, serial::Op::OpenJson(json))) => {
+                assert!(id.is_empty());
+                assert!(json.contains(r#""projectKey":"embedded-a""#), "json={json}");
+            }
+            _ => panic!("应发送串口创建请求"),
+        }
+
+        let (mut s, rx) = new_session_host_state();
+        s.new_session_modal = true;
+        s.new_session_modal_type = 1;
+        s.new_session_stage = 2;
+        s.new_session_host = TextEdit::new("10.0.0.5");
+        s.new_session_user = TextEdit::new("root");
+        s.new_session_ssh_port = TextEdit::new("22");
+        s.new_session_auth_mode = 0;
+        s.new_session_password = TextEdit::new("secret").secure();
+        s.new_session_project.clear();
+        submit_new_session(&mut s);
+        assert!(s
+            .new_session_error
+            .as_ref()
+            .is_some_and(|error| error.code.contains("projectKey must be explicitly provided")));
+        assert!(rx.try_recv().is_err());
+
+        s.new_session_error = None;
+        s.new_session_project = "uncategorized".into();
+        submit_new_session(&mut s);
+        assert!(s
+            .new_session_error
+            .as_ref()
+            .is_some_and(|error| error.code.contains("uncategorized is only a one-time migration source")));
+        assert!(rx.try_recv().is_err());
+
+        s.new_session_error = None;
+        s.new_session_project = " embedded-a ".into();
+        submit_new_session(&mut s);
+        assert!(s.new_session_error.is_none());
+        match rx.try_recv() {
+            Ok(host_source::HostCommand::Ssh(id, ssh::Op::Open(ssh::Options(json)))) => {
+                assert!(id.is_empty());
+                assert!(json.contains(r#""projectKey":"embedded-a""#), "json={json}");
+            }
+            _ => panic!("应发送 SSH 创建请求"),
+        }
     }
 
     /// 审计 A7：旧 submitNewSession 的校验顺序与错误文案。
