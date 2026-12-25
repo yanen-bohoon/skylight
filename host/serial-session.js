@@ -260,6 +260,9 @@ export class SerialSession {
   // 单调递增的会话代次：每次释放/重连/挂起/关闭都 +1，供异步恢复步骤与
   // 外部调用校验「还是不是同一个物理连接」。
   #generation = 0;
+  // 单调递增的传输打开尝试序号：初开重试、重连重试与恢复每次真实尝试 transport.open() 都 +1，
+  // 供证据层区分同一代次内失败尝试与成功尝试的窗口行（失败尝试不得泄漏进最终会话）。
+  #attempt = 0;
   // 当前传输实际绑定的设备身份快照，等待/重连/恢复之后都按它重新核对。
   #attachedIdentity = null;
   #resolvePort = null;
@@ -400,6 +403,11 @@ export class SerialSession {
   /** 当前会话代次；每次传输断开/挂起/恢复/关闭都会递增。 */
   getGeneration() {
     return this.#generation;
+  }
+
+  /** 当前/最近一次传输打开尝试序号（每次 transport.open() 尝试递增，初开重试亦区分）。 */
+  getAttempt() {
+    return this.#attempt;
   }
 
   /** 最近一次非烧录挂起的物理掉线/迁移重连原因（供证据层区分烧录恢复与真实离线）。 */
@@ -760,6 +768,7 @@ export class SerialSession {
       throw new SerialSessionError(DEVICE_OFFLINE, error.message);
     }
 
+    this.#attempt += 1;
     this.#transport = transport;
     this.#attachTransport(transport);
 
@@ -1049,6 +1058,7 @@ export class SerialSession {
         if (transport === null || typeof transport.open !== 'function') {
           lastError = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
         } else {
+          this.#attempt += 1;
           this.#transport = transport;
           this.#attachTransport(transport);
           try {
@@ -1075,6 +1085,9 @@ export class SerialSession {
             return this;
           } catch (error) {
             if (error?.code === 'session/closed') throw error;
+            // 失败尝试窗口内尚未冲刷的数据帧先按本次尝试序号投递（证据层会按 attempt 丢弃），
+            // 避免其延迟到下一次成功尝试时被误标记为该次尝试。
+            this.#flushDataFrame();
             await this.#discardTransport(transport);
             if (openingGeneration !== this.#generation) {
               throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
@@ -2097,6 +2110,7 @@ export class SerialSession {
     // Count only real connection attempts, not the discovery scans.
     // A new generation starts on every successful transport open.
     this.#generation += 1;
+    this.#attempt += 1;
     this.#reconnectAttempt += 1;
     const previousPath = this.path;
     this.path = resolved.path;
@@ -2145,6 +2159,7 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return;
       }
+      this.#flushDataFrame();
       await this.#discardTransport(transport);
       this.#lastErrorCode = normalizeOpenError(error).code;
       this.#schedulePresenceAttempt(generation, attempt + 1);
@@ -2316,6 +2331,7 @@ export class SerialSession {
     }
 
     this.#generation += 1;
+    this.#attempt += 1;
     this.path = resolved.path;
     if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
       this.baudRate = resolved.baudRate;
@@ -2349,6 +2365,7 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return { ok: false, stale: true };
       }
+      this.#flushDataFrame();
       await this.#discardTransport(transport);
       return { ok: false, error: normalizeOpenError(error) };
     }

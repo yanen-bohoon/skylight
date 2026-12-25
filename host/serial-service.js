@@ -2424,6 +2424,7 @@ export class SerialLogService {
       state: internalState,
       presence,
       generation: info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null),
+      attempt: typeof session?.getAttempt === 'function' ? session.getAttempt() : null,
       lineCursor: Number.isInteger(stats?.totalLines) ? stats.totalLines : null,
       raw,
     };

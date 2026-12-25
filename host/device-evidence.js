@@ -141,6 +141,7 @@ function detailOf(event) {
     path: typeof event.path === 'string' && event.path !== '' ? event.path : null,
     state: typeof event.state === 'string' ? event.state : null,
     generation: Number.isInteger(event.generation) ? event.generation : null,
+    attempt: Number.isInteger(event.attempt) ? event.attempt : null,
     presence: typeof event.presence === 'string' ? event.presence : null,
     lossCause: typeof event.lossCause === 'string' ? event.lossCause : null,
     reason: typeof event.reason === 'string' ? event.reason : null,
@@ -180,8 +181,10 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   let current = null;
   let awaitingWake = null; // { cycle }：已带 sleep-enter 证据闭合、等待下一在线段 wake-boot 的真实睡眠周期
   // 重连前窗口暂存的 wake-boot：持久化序列 [offline(epN), wake-boot(ep旧), online/migrated(epN+1), boot] 中，
-  // 因行先于 online 落盘而排在紧邻重连前；仅紧邻该次重连（中间无其他 online/migrated/reset/offline/session-closed/gap 边界）时补确认一次。
+  // 因行先于 online 落盘而排在紧邻重连前；仅紧邻该次重连（中间无其他 online/migrated/reset/offline/session-closed/
+  // sleep-enter/gap/ambiguous 等边界）时补确认一次。offlineWakeWindow 记录「wake-boot 与前置 offline 之间尚无边界」。
   let pendingOfflineWake = null;
+  let offlineWakeWindow = false;
   let wakeups = 0;
 
   const confirmWakeup = (target, event) => {
@@ -256,6 +259,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
     if (event.kind === 'online') {
       if (current !== null) {
         pendingOfflineWake = null;
+        offlineWakeWindow = false;
         if (awaitingWake !== null) markAwaitingMissing(awaitingWake.cycle);
         current.closedBy = 'still-online';
         pushCycle(current);
@@ -264,6 +268,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       const cycle = newCycle(event, 'online');
       const early = pendingOfflineWake;
       pendingOfflineWake = null;
+      offlineWakeWindow = false;
       if (awaitingWake !== null) cycle.awaitingCycle = awaitingWake.cycle;
       current = cycle;
       if (early !== null && current.awaitingCycle !== null) {
@@ -280,6 +285,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       if (current !== null) {
         // 同段迁移延续（无真实离线）：只补证据，不切段不计唤醒；早到的 wake-boot 若发生在此刻也已归入本段。
         pendingOfflineWake = null;
+        offlineWakeWindow = false;
         current.evidenceRefs.push(...(event.evidenceRefs ?? []));
         touch(current, event.seq);
         continue;
@@ -287,6 +293,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       const cycle = newCycle(event, 'migration');
       const early = pendingOfflineWake;
       pendingOfflineWake = null;
+      offlineWakeWindow = false;
       if (awaitingWake !== null) cycle.awaitingCycle = awaitingWake.cycle;
       current = cycle;
       if (early !== null && current.awaitingCycle !== null) {
@@ -301,6 +308,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
     }
     if (event.kind === 'reset') {
       pendingOfflineWake = null;
+      offlineWakeWindow = false;
       if (current !== null) {
         if (awaitingWake !== null) markAwaitingMissing(awaitingWake.cycle);
         awaitingWake = null;
@@ -320,6 +328,15 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       continue;
     }
     if (event.kind === 'sleep-enter') {
+      // 新的设备侧入睡证据是显式边界：前一个等待唤醒的周期不能跨过它再被后续 wake-boot 确认，
+      // 紧邻 offline 的 wake-boot 暂存窗口也在此关闭（离线后可持久化的旧序列同样不偷接）。
+      pendingOfflineWake = null;
+      offlineWakeWindow = false;
+      if (awaitingWake !== null) {
+        markAwaitingMissing(awaitingWake.cycle);
+        awaitingWake = null;
+        if (current !== null) current.awaitingCycle = null;
+      }
       if (current !== null) {
         current.sleepEnterObserved = true;
         const refs = event.evidenceRefs ?? [];
@@ -332,11 +349,17 @@ export function deriveTimelineCycles(events, extraGaps = []) {
     if (event.kind === 'wake-boot') {
       const refs = event.evidenceRefs ?? [];
       if (current === null) {
-        // 仅当当前紧邻一次真实离线（离线后尚未插入任何重连/边界）时暂存，等紧随的 online/migrated 补确认。
-        if (awaitingWake !== null) pendingOfflineWake = event;
+        // 仅当当前紧邻一次真实离线（离线后尚未插入任何重连/边界事件）时暂存，等紧随的 online/migrated 补确认；
+        // 若与前置 offline 之间出现过 session-closed/sleep-enter/reset/offline/gap/ambiguous 等边界则丢弃不暂存。
+        if (awaitingWake !== null && offlineWakeWindow === true) {
+          if (pendingOfflineWake === null) pendingOfflineWake = event;
+        } else {
+          pendingOfflineWake = null;
+        }
         continue;
       }
       pendingOfflineWake = null;
+      offlineWakeWindow = false;
       current.evidenceRefs.push(...refs);
       touch(current, event.seq);
       if (current.awaitingCycle !== null) {
@@ -354,9 +377,14 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       continue;
     }
     if (current === null) {
-      // 离线后的普通证据行不算重连边界；但出现显式边界事件时不允许把前序 wake-boot 偷接到下一段。
-      if (event.kind === 'gap' || event.kind === 'ambiguous' || event.kind === 'sleep-enter'
-        || event.kind === 'offline' || event.kind === 'session-closed') pendingOfflineWake = null;
+      // 离线后的普通证据行不算重连边界；但任何非 wake-boot 事件都关闭暂存窗口，不允许把前序 wake-boot 偷接到下一段。
+      pendingOfflineWake = null;
+      offlineWakeWindow = false;
+      if (event.kind === 'session-closed' && awaitingWake !== null) {
+        // 观测边界同样收口等待唤醒的周期：session-closed 之后不得再为前周期确认唤醒或置 complete。
+        markAwaitingMissing(awaitingWake.cycle);
+        awaitingWake = null;
+      }
       continue;
     }
     if (event.kind === 'boot') {
@@ -381,6 +409,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       touch(current, event.seq);
     } else if (event.kind === 'offline') {
       pendingOfflineWake = null;
+      offlineWakeWindow = false;
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
       touch(current, event.seq);
       const nonPhysical = event.details?.nonPhysicalOffline === true
@@ -404,6 +433,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       if (current.sleepEnterObserved) {
         current.pendingWake = true;
         awaitingWake = { cycle: current };
+        offlineWakeWindow = true;
       } else {
         current.deepSleepReason = current.wakeBootUnpaired ? 'missing-sleep-enter-evidence' : 'no-deep-sleep-evidence';
       }
@@ -411,6 +441,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       current = null;
     } else if (event.kind === 'session-closed') {
       pendingOfflineWake = null;
+      offlineWakeWindow = false;
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
       touch(current, event.seq);
       if (awaitingWake !== null) {
@@ -723,6 +754,7 @@ export class DeviceEvidenceService {
         deviceId,
         path: path ?? null,
         presence: null,
+        sessionId: null,
         bootEpoch: 0,
         bootRecordedForEpoch: null,
         nonPhysicalOffline: false,
@@ -773,8 +805,18 @@ export class DeviceEvidenceService {
     const priorPath = normalizedPathOf(state.path);
     const nextPath = normalizedPathOf(detail.path);
     const priorPresence = state.presence;
+    // 新会话（sessionId 变化）是新的观测会话：旧会话的 boot 去重/复位窗口等运行时状态不得延续到新会话，
+    // 新会话 open() 窗口暂存的证据按新 bootEpoch 落盘（不写旧 epoch、不因旧 bootRecordedForEpoch 吞掉新 boot）。
+    const sessionChanged = state.sessionId !== null && detail.sessionId !== null
+      && detail.sessionId !== state.sessionId;
+    if (sessionChanged) {
+      state.pendingReset = null;
+      state.bootRecordedForEpoch = null;
+      state.sleepEnterInSegment = false;
+      state.nonPhysicalOffline = false;
+    }
     // 同在线会话延续：已在线（或从烧录挂起恢复 online）且端口未变 → 不产生新 online/epoch。
-    if ((priorPresence === 'online' || priorPresence === 'suspended') && priorPath === nextPath) {
+    if (!sessionChanged && (priorPresence === 'online' || priorPresence === 'suspended') && priorPath === nextPath) {
       state.presence = 'online';
       return;
     }
@@ -783,7 +825,7 @@ export class DeviceEvidenceService {
     if (priorPath !== null && nextPath !== null && priorPath !== nextPath) {
       // 端口迁移：作为同一设备时间线内的迁移/延续段；真实离线后的迁移开启新段（允许随后的 wake-boot
       // 在同一设备周期内闭合此前 sleep-enter + offline 的真实唤醒），不再吞掉跨端口唤醒。
-      const reconnectAfterOffline = priorPresence === 'offline';
+      const reconnectAfterOffline = priorPresence === 'offline' || sessionChanged;
       if (reconnectAfterOffline && !inResetWindow) state.bootEpoch += 1;
       if (reconnectAfterOffline || inResetWindow) state.bootRecordedForEpoch = null;
       this.#append(detail.projectKey, detail.stableId, {
@@ -799,6 +841,7 @@ export class DeviceEvidenceService {
         evidenceRefs: ref === null ? [] : [ref],
       });
       state.path = detail.path ?? state.path;
+      state.sessionId = detail.sessionId ?? state.sessionId;
       state.presence = 'online';
       state.nonPhysicalOffline = false;
       state.sleepEnterInSegment = false;
@@ -806,12 +849,13 @@ export class DeviceEvidenceService {
       return;
     }
     const firstOnline = priorPresence !== 'online' && priorPresence !== 'suspended' && priorPresence !== 'offline';
-    const reconnectAfterOffline = priorPresence === 'offline';
+    const reconnectAfterOffline = priorPresence === 'offline' || sessionChanged;
     const newConnection = firstOnline || reconnectAfterOffline
       || priorPresence === 'error' || priorPresence === 'ambiguous' || priorPresence === 'session-closed';
     if (newConnection && !inResetWindow) state.bootEpoch += 1;
     if (newConnection || inResetWindow) state.bootRecordedForEpoch = null;
     state.path = detail.path ?? state.path;
+    state.sessionId = detail.sessionId ?? state.sessionId;
     state.presence = 'online';
     state.nonPhysicalOffline = false;
     state.sleepEnterInSegment = false;
@@ -832,9 +876,12 @@ export class DeviceEvidenceService {
   #flushPreOnline(detail, state) {
     const pre = state.preOnlineBoot;
     state.preOnlineBoot = null;
-    // 只认同一会话且同一代次在 open 期间捕获的证据行；上个失败打开/上一次重连尝试遗留的缓存不得冒充本次 boot/证据。
+    // 只认同一会话、同一代次且同一打开尝试在 open 期间捕获的证据行；上个失败打开/上一次重连或初开重试尝试
+    // 遗留的缓存不得冒充本次 boot/证据。
     if (pre === null || pre === undefined || pre.sessionId !== detail.sessionId) return;
     if (pre.generation !== null && detail.generation !== null && pre.generation !== detail.generation) return;
+    if (pre.attempt !== null && pre.attempt !== undefined
+      && detail.attempt !== null && detail.attempt !== undefined && pre.attempt !== detail.attempt) return;
     const epoch = state.bootEpoch;
     const base = {
       sessionId: pre.sessionId,
@@ -872,6 +919,8 @@ export class DeviceEvidenceService {
 
   #handleOffline(detail, atIso) {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+    // 新会话已上线后，旧会话迟到的 offline 不得把新会话的证据状态压回离线。
+    if (state.sessionId !== null && detail.sessionId !== null && detail.sessionId !== state.sessionId) return;
     // 离开 offline 前的暂存只属于当前这一段；失败 open 或切到别的会话残留不得带入后续段。
     if (state.preOnlineBoot !== null && state.preOnlineBoot !== undefined
       && state.preOnlineBoot.sessionId !== detail.sessionId) {
@@ -982,21 +1031,35 @@ export class DeviceEvidenceService {
       return;
     }
     if (state.presence === 'suspended') return; // 烧录挂起期间合成/迟到行不当成新证据。
-    // offline 也先暂存：重连窗口中 open()/setSignals() 到达的启动/深睡行若先于 online/migrated 帧到达，
-    // 不直接落旧 epoch 的 wake-boot，而是等 online/migrated 落盘后在新 bootEpoch 下补记（仅同会话生效）。
-    // 若重连最终未成功（留在 offline），残留缓存会被下一次 online（不同 sessionId）丢弃或由 #handleOffline 保留校验。
-    if (state.presence === null || state.presence === 'offline') {
-      // open 期间行先于 online 事件到达：缓存本次会话首条启动/深睡证据行，待 online 落盘后按 seq 顺序补写。
-      // 失败打开的陈旧缓存会被新会话的首条证据行替换，绝不冒充后来会话的 boot。
-      if (state.preOnlineBoot === undefined || state.preOnlineBoot === null
-        || state.preOnlineBoot.sessionId !== detail.sessionId
-        || (state.preOnlineBoot.generation !== null && detail.generation !== null
-          && state.preOnlineBoot.generation !== detail.generation)) {
+    // offline / session-closed 也先暂存：重连或新会话打开窗口中 open()/setSignals() 到达的启动/深睡行若先于
+    // online/migrated 帧到达，不直接落旧 epoch 的 wake-boot，而是等 online/migrated 落盘后在新 bootEpoch 下补记
+    // （按 sessionId/generation/attempt 归属；新会话 open 窗口行归新会话，旧会话迟到行丢弃）。
+    const sessionMismatch = state.sessionId !== null && detail.sessionId !== null
+      && detail.sessionId !== state.sessionId;
+    const preOnlineWindow = state.presence === null || state.presence === 'offline'
+      || state.presence === 'session-closed';
+    if (preOnlineWindow || sessionMismatch) {
+      // 已关闭旧会话自身的迟到行不得进入任何暂存/新会话证据。
+      if (state.presence === 'session-closed' && state.sessionId !== null
+        && detail.sessionId === state.sessionId) return;
+      // open 期间/离线/跨会话边界后行先于 online 事件到达：缓存本次会话首条启动/深睡证据行，
+      // 待 online 落盘后按 seq 顺序在新 bootEpoch 下补写。
+      // 失败打开的陈旧缓存会被新会话/新尝试的首条证据行替换，绝不冒充后来会话的 boot。
+      const pre = state.preOnlineBoot;
+      const sameSession = pre !== null && pre !== undefined && pre.sessionId === detail.sessionId;
+      const generationDiffers = sameSession
+        && pre.generation !== null && detail.generation !== null && pre.generation !== detail.generation;
+      const attemptBoth = sameSession && pre.attempt !== null && pre.attempt !== undefined
+        && detail.attempt !== null && detail.attempt !== undefined;
+      if (attemptBoth && !generationDiffers && detail.attempt < pre.attempt) return; // 迟到的更早失败尝试行
+      const attemptDiffers = attemptBoth && detail.attempt !== pre.attempt;
+      if (pre === undefined || pre === null || !sameSession || generationDiffers || attemptDiffers) {
         state.preOnlineBoot = {
           ref: bootLine ? ref : null,
           at: atIso,
           sessionId: detail.sessionId,
           generation: detail.generation,
+          attempt: detail.attempt,
           port: detail.path ?? state.path,
           boot: bootLine,
           sleepEnter,
@@ -1007,7 +1070,6 @@ export class DeviceEvidenceService {
           wakeAt: wakeBoot ? atIso : null,
         };
       } else {
-        const pre = state.preOnlineBoot;
         if (bootLine && pre.boot !== true) {
           pre.boot = true;
           if (pre.ref === null) { pre.ref = ref; pre.at = atIso; }
@@ -1064,6 +1126,8 @@ export class DeviceEvidenceService {
     if (detail === null) return;
     const atIso = isoOf(detail.at ?? this.#now());
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+    // 新会话已上线后，旧会话迟到的关闭不得把新会话标记为 session-closed。
+    if (state.sessionId !== null && detail.sessionId !== null && detail.sessionId !== state.sessionId) return;
     state.presence = 'session-closed';
     state.pendingReset = null;
     state.sleepEnterInSegment = false;
