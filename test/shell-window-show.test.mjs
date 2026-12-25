@@ -230,7 +230,7 @@ test('product layout: spawnShellProcess 直接启动安装根 明窗.exe，detac
       unref() { unrefed = true; },
     };
   };
-  const env = { PATH: 'C:\\Windows', ELECTRON_RUN_AS_NODE: '1' };
+  const env = { PATH: 'C:\\Windows' };
   const pending = spawnShellProcess({ spawn: fakeSpawn, env, exists: () => true });
   // spawn 事件到达前不能 resolve：主机必须等系统真的接受了这次启动。
   let settled = false;
@@ -243,12 +243,12 @@ test('product layout: spawnShellProcess 直接启动安装根 明窗.exe，detac
   assert.equal(seen.length, 1);
   assert.equal(seen[0].command, PRODUCT_SHELL_EXECUTABLE);
   assert.ok(seen[0].command.endsWith('明窗.exe'), '应指向 app/ 的兄弟目录 明窗.exe');
-  assert.deepEqual(seen[0].args, [], '产品布局不需要 electron 入口脚本参数');
+  assert.deepEqual(seen[0].args, [], 'Rune 壳不需要入口脚本参数');
   assert.equal(seen[0].options.detached, true);
   assert.equal(seen[0].options.stdio, 'ignore');
   assert.equal(seen[0].options.windowsHide, true, '产品壳无控制台');
-  assert.equal(seen[0].options.env.ELECTRON_RUN_AS_NODE, undefined, '不把 Electron 的 Node 模式传给 Rune');
-  assert.equal(env.ELECTRON_RUN_AS_NODE, '1', '不改写调用方 env');
+  assert.deepEqual(seen[0].options.env, { PATH: 'C:\\Windows' }, '原样传递 env 副本');
+  assert.equal(env.PATH, 'C:\\Windows', '不改写调用方 env');
   assert.equal(unrefed, true);
 });
 
@@ -265,19 +265,12 @@ test('product layout: spawn 失败要 reject（ENOENT/EACCES 不被吞成 spawne
   );
 });
 
-test('dev layout: 无 明窗.exe 时保留 Electron 入口脚本回退；显式 executable 同旧路径', async () => {
-  const seen = [];
-  const fakeSpawn = (command, args, options) => {
-    seen.push({ command, args, options });
-    return {
-      once(event, handler) { if (event === 'spawn') setImmediate(handler); },
-      unref() {},
-    };
-  };
-  await spawnShellProcess({ spawn: fakeSpawn, env: {}, executable: 'C:\\dev\\electron.exe', exists: () => false });
-  assert.equal(seen[0].command, 'C:\\dev\\electron.exe');
-  assert.equal(seen[0].args.length, 2);
-  assert.ok(seen[0].args[0].endsWith('shell\\main.mjs') || seen[0].args[0].endsWith('shell/main.mjs'));
-  assert.equal(seen[0].args[1], '--shell=auto');
-  assert.equal(seen[0].options.windowsHide, undefined, '开发 Electron 路径保持原参数形状');
+test('无 明窗.exe: spawnShellProcess 直接报错，不再回退 Electron 入口脚本', async () => {
+  let spawned = 0;
+  const fakeSpawn = () => { spawned += 1; };
+  await assert.rejects(
+    () => spawnShellProcess({ spawn: fakeSpawn, env: {}, exists: () => false }),
+    /明窗\.exe/,
+  );
+  assert.equal(spawned, 0, '找不到壳时不得尝试 spawn');
 });

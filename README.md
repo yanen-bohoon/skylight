@@ -358,14 +358,14 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 > （`electron shell/main.mjs`、`npm run dev`、`shell/`、`client.js`）的内容是切换前的开发/测试
 > 说明，旧壳不在安装产物与正常启动路径上。
 
-Skylight 是独立设备工作台：桌面壳（Electron）+ 主机（Node）+ 内置 MCP 服务器。直接安装运行即可，不依赖其他宿主，也不需要作为插件安装。
+Skylight 是独立设备工作台：桌面壳（Rune）+ 主机（Node）+ 内置 MCP 服务器。直接安装运行即可，不依赖其他宿主，也不需要作为插件安装。
 
 ### 前置条件
 
 - Node.js 24（`npm start` 下壳优先用 npm 提供的 `node` 拉起主机）
 - Windows 10 / 11 x64（主要开发与验收环境；其它平台有基本分支但未做验收）
 - ESP32 设备通过 USB-UART 桥（CP2102 / CH340 / FTDI）或原生 USB Serial/JTAG 连接
-- Electron 固定为 44.12.2，由 `npm install` / `npm start` 自动校验与修复
+- Rune 壳：`npm start` 用 cargo 构建并启动（`deliverables/rune-prototype`）；正式包用 `npm run package:win` 产出
 
 ### 安装与启动
 
@@ -381,15 +381,13 @@ node app/main.mjs --shell=never
 node mcp/proxy.mjs
 ```
 
-- Electron 固定为 **44.12.2**（本机 Windows 10 LTSC 实测 39–44 的 `--version` 与 GUI 探针都能开窗，44 是其中最高可用；原 pin 45.7.0 由协调人实机记录为 GUI 崩溃 0xC0000005，本轮未重复复现，见 `deliverables/U40-桌面壳-自测记录.md`）。
-- `npm install` 后 electron 的 postinstall 在本机**可能静默不落盘**（42/43/44 实测复现）。`scripts/ensure-electron.mjs` 不只看 `node_modules/electron/dist/` 在不在，还核对**已装版本与 `dist/version` 是否等于 package.json 的固定值**：版本不符就先 `npm install --no-save --ignore-scripts electron@<固定值>` 重装再复验，dist 缺或旧就调 electron 自己的 `install.js`；命令起不来或退出非 0 直接失败并说明原因（不会把「没跑起来」误报成「版本不对」）。它挂在 `postinstall` 与 `prestart` 上，所以 `npm start` 总能自愈。
 - 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\skylight\`；`SKYLIGHT_HOME` 覆盖时发现目录是 `$SKYLIGHT_HOME/skylight`，而存储根是 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 仅在新名未设置时兼容回退），令牌不进命令参数。
 - 命名管道：Windows `\\.\pipe\skylight.<sha256(homedir)[:12]>`；其它平台 `skylight.<sha256(homedir)[:12]>.sock`。
 - 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`；鉴权头为 `x-skylight-token`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
 - 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
-- 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口；该旧名环境变量保留兼容）；真实开窗由 `node scripts/smoke-shell.mjs` 专门验证（Windows + 已装 Electron 才跑，否则打印 SKIP 原因）。
+- 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口；该旧名环境变量保留兼容）。
 - `SKYLIGHT_SHELL_NO_AUTOSTART=1` 只给自动化测试用：在 Electron 主进程里 import `shell/main.mjs` 时跳过生产入口的自启（真实 Electron 集成测试靠它注入假主机）。它**对打包版同样生效**（不区分 `app.isPackaged`）：安装环境不要设置这个变量，否则应用起来后既不开窗口也不拉起主机。改名成本高于误设概率，本卡只补文档、不改行为（取舍见 `deliverables/U-批次清理-运行时与测试-自测记录.md` N-6）。
 - `npm run dev` 与 `npm start` 走同一个入口，只是多带 `--dev`。只有**未打包**（`app.isPackaged === false`）且带 `--dev` 时，`shell/dev-hot-reload.mjs` 才挂 watcher：监听 `client-src/`（递归）与 `shell/window.html`、`shell/theme.js`、`shell/host.mjs`，以及 `CLIENT_REGIONS` 里内联进 `client.js` 的其余构建输入（`shell/tokens.mjs`、`host/stream-paths.js`、`host/protocol.js`、`host/terminal-keys.js`、`host/project-scope.js`），防抖 150ms 后子进程跑 `node scripts/build-client.mjs`（30s 超时，超时终止并算失败）；构建成功后用 `node --check client.js` 校验产物语法，通过才 `reloadIgnoringCache()` 刷新渲染层；构建失败、超时或语法校验失败只打印错误、不刷新（窗口保留上一份可用的 `client.js`）。watcher 在启动主机之前就挂上，首次启动期间的保存也会触发构建；窗口未就绪时刷新安全跳过。它只热刷新窗口，不重启主机（串口 / SSH 会话不断）；`npm start` 与打包版都不建 watcher，也不因 watcher 缺席报错。
 

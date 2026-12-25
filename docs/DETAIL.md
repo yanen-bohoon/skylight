@@ -2,7 +2,7 @@
 
 **Every device operation, in plain sight. / 设备操作，全程可见。**
 
-Skylight（明窗） is a standalone device workbench for local serial ports and SSH remote-login sessions, with a built-in MCP server. Its desktop shell (Electron) presents the panel in a sidebar with a compact header utility button; the panel unifies local serial ports and SSH remote-login sessions in one session list. The sidebar entry opens the panel; there is no left-sidebar "more" entry.
+Skylight（明窗） is a standalone device workbench for local serial ports and SSH remote-login sessions, with a built-in MCP server. Its desktop shell (Rune) presents the panel in a sidebar with a compact header utility button; the panel unifies local serial ports and SSH remote-login sessions in one session list. The sidebar entry opens the panel; there is no left-sidebar "more" entry.
 
 ## UI
 
@@ -12,7 +12,7 @@ The right-sidebar panel is a multi-session workbench: a collapsible left rail li
 
 This release (v0.4.0) provides port discovery, multiple concurrent serial sessions, serial transmit (text/HEX), bounded raw logging, ESP-IDF parsing, filters/search/copy, settings persistence, read-only AI log access, AI session connection parity, no-approval serial flashing, persistent offline-tolerant serial sessions, and shared SSH remote-login sessions:
 
-- a standalone desktop workbench (Electron shell) plus a Host process and a client bundle;
+- a standalone desktop workbench (Rune shell) plus a Host process and a client bundle;
 - an empty state with connection guidance when no serial ports are available;
 - a refreshable list of COM ports with VID, PID, serial number, PNP device ID, stable identity, and native-USB/UART-bridge/unknown classification;
 - multiple concurrent serial sessions, each with independent logs, tabs, streams, and per-pane controls;
@@ -84,7 +84,7 @@ Stage 3 adds read-only cross-cycle evidence without adding any write/reset/flash
 - Human SSH login supports key/agent authentication and an optional in-memory password; the password is never written to settings or logs. The AI `ssh_terminal` tool remains key/agent only: it never supplies a password, so no interactive prompt is exposed to model calls.
 - SSH host keys use the Host's own verifier with a `dev-auto` policy: first contact records the SHA256 fingerprint, a matching fingerprint passes, and a changed fingerprint is accepted and published as an `ssh/host-key-auto-updated` event. `strict` rejects a changed fingerprint instead. This is independent of `~/.ssh/known_hosts`.
 - Every SSH session keeps a bounded line transcript and a headless xterm screen (visible rows, cursor, altScreen, title). The screen represents vim/htop/less and backs both the human xterm.js view and AI `snapshot`; the transcript backs `read` with `mode:"transcript"` and flattens full-screen TUIs.
-- The target platform is Windows 10/11 x64 with a **standalone Host process**: `node app/main.mjs` owns serial/SSH/log/audit behind loopback HTTP + WebSocket, AI clients reach it through the stdio proxy (`mcp/proxy.mjs` → `POST /rpc`), and `shell/main.mjs` is the Electron shell that discovers or spawns that host. DSH Desktop is no longer a prerequisite; the Electron runtime for the shell is a devDependency (`npx electron shell/main.mjs`). The legacy DSH plugin entry (`index.js`) has been retired.
+- The target platform is Windows 10/11 x64 with a **standalone Host process**: `node app/main.mjs` owns serial/SSH/log/audit behind loopback HTTP + WebSocket, AI clients reach it through the stdio proxy (`mcp/proxy.mjs` → `POST /rpc`), and the desktop shell is Rune (`明窗.exe`), which spawns that host; the legacy Electron shell (`shell/main.mjs`) and its devDependency have been retired. DSH Desktop is no longer a prerequisite. The legacy DSH plugin entry (`index.js`) has been retired.
 
 ---
 
@@ -92,7 +92,7 @@ Stage 3 adds read-only cross-cycle evidence without adding any write/reset/flash
 
 **Every device operation, in plain sight. / 设备操作，全程可见。**
 
-Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远程登录会话以及内置 MCP 服务器。桌面壳（Electron）在侧栏呈现面板，并在标题栏添加紧凑入口按钮；面板把本机串口与 SSH 远程登录会话整合进同一个会话列表。侧栏入口打开面板；不使用左侧栏「更多」里的入口。
+Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远程登录会话以及内置 MCP 服务器。桌面壳（Rune）在侧栏呈现面板，并在标题栏添加紧凑入口按钮；面板把本机串口与 SSH 远程登录会话整合进同一个会话列表。侧栏入口打开面板；不使用左侧栏「更多」里的入口。
 
 ## 界面
 
@@ -102,7 +102,7 @@ Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远�
 
 当前版本提供端口发现、多个并发串口会话、SSH 远程登录会话、串口发送（文本/HEX）、有界原始日志、ESP-IDF 解析、过滤/搜索/复制、设置持久化和只读 AI 日志访问：
 
-- 独立桌面工作台（Electron 壳）、Host 进程与客户端 bundle；
+- 独立桌面工作台（Rune 壳）、Host 进程与客户端 bundle；
 - 可刷新的 COM 口列表，含 VID、PID、序列号、PNP 设备 ID、稳定身份及原生 USB/UART 桥/未知分类；
 - 多个并发串口会话，每个会话有独立日志、标签、数据流和 pane 操作条；
 - 5–8 数据位、无/偶/奇校验、1–2 停止位、无/RTS-CTS 流控，以及可配置 DTR/RTS；默认保持低电平，避免 ESP32 复位；
@@ -172,4 +172,4 @@ Skylight（明窗）是独立的设备工作台：提供本机串口与 SSH 远�
 - 人工 SSH 登录支持 key/agent，也可使用可选的内存密码；密码绝不写入设置或日志。AI `ssh_terminal` 工具仍仅支持 key/agent：它从不提供密码，因此不会把交互式提示暴露给模型调用。
 - SSH 主机密钥由 Host 自己的校验器按 `dev-auto` 策略处理：首次连接记录 SHA256 指纹，指纹一致则通过，指纹变化会被接受并发布 `ssh/host-key-auto-updated` 事件；`strict` 策略则拒绝变化的指纹。该机制独立于 `~/.ssh/known_hosts`。
 - 每个 SSH 会话同时维护有界行转录和 headless xterm 屏幕（可见行、光标、altScreen、title）。屏幕用于呈现 vim/htop/less，并同时支撑人类 xterm.js 视图和 AI `snapshot`；转录支撑 `read` 的 `mode:"transcript"`，并会把全屏 TUI 压平。
-- 目标平台为 Windows 10/11 x64 上的**独立主机**：`node app/main.mjs` 一个进程拥有串口 / SSH / 日志 / 审计，对外只开回环 HTTP + WebSocket；AI 客户端经 stdio 代理 `mcp/proxy.mjs` 打到 `POST /rpc`；`shell/main.mjs` 是发现或拉起该主机的 Electron 壳。不再依赖 DSH 桌面端；壳的 Electron 运行时在 `devDependencies`（`npx electron shell/main.mjs`）。旧 DSH 插件入口（`index.js`）已退役。
+- 目标平台为 Windows 10/11 x64 上的**独立主机**：`node app/main.mjs` 一个进程拥有串口 / SSH / 日志 / 审计，对外只开回环 HTTP + WebSocket；AI 客户端经 stdio 代理 `mcp/proxy.mjs` 打到 `POST /rpc`；桌面壳是 Rune（`明窗.exe`），由它拉起该主机；旧 Electron 壳（`shell/main.mjs`）及其 devDependency 已退役。不再依赖 DSH 桌面端。旧 DSH 插件入口（`index.js`）已退役。

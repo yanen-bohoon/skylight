@@ -63,10 +63,14 @@ test('B7: package scripts and files never lead back to the retired Electron fron
   assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'pack:win'), false, '不再分发 Electron 安装包');
   assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'dist:win'), false, '不再分发 Electron 安装包');
   assert.equal(pkg.devDependencies?.['electron-builder'], undefined, 'electron-builder 已移除');
+  assert.equal(pkg.devDependencies?.electron, undefined, 'electron devDependency 已随 Rune 切换移除');
+  assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'postinstall'), false, '不再有 electron postinstall');
+  assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'ensure-electron'), false, 'ensure-electron 已随 Electron 移除');
 
-  // Host 入口不得静态 import 壳：B7 的安装产物不带 shell/ 与 client.js。
+  // Host 入口不得静态 import 壳，也不得再动态 import electron：B7 的安装产物不带 shell/ 与 client.js。
   const hostEntry = read('app/main.mjs');
   assert.doesNotMatch(hostEntry, /from\s+['"]\.\.\/shell\//, 'app/main.mjs 不得静态 import shell/');
+  assert.doesNotMatch(hostEntry, /import\(\s*['"]electron['"]\s*\)/, 'app/main.mjs 不得再动态 import electron');
   assert.match(hostEntry, /from\s+['"]\.\/window-show\.mjs['"]/, 'app/main.mjs 的窗口去抖实现应来自 app/window-show.mjs');
 });
 
