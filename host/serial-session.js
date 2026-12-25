@@ -257,9 +257,11 @@ export class SerialSession {
   #statsLastBytes = 0;
   #statsLastLines = 0;
   #stableId = null;
-  // 单调递增的会话代次：每次释放/重连/挂起/关闭都 +1，供异步恢复步骤与
-  // 外部调用校验「还是不是同一个物理连接」。
+  // 单调递增的会话代次：每次释放/成功重连/挂起/关闭都 +1，供异步恢复步骤与
+  // 外部调用校验「还是不是同一个物理连接」；失败的探测/重连尝试不推进代次。
   #generation = 0;
+  // 当前 transport 回调钉住的代次 pin；transport.open() 成功推进代次时同步更新。
+  #transportPin = null;
   // 单调递增的传输打开尝试序号：初开重试、重连重试与恢复每次真实尝试 transport.open() 都 +1，
   // 供证据层区分同一代次内失败尝试与成功尝试的窗口行（失败尝试不得泄漏进最终会话）。
   #attempt = 0;
@@ -1841,8 +1843,11 @@ export class SerialSession {
   #attachTransport(transport) {
     // 异步传输回调必须钉在 attach 当时的 generation：旧连接/旧代次迟到的 data/error/close
     // 一律丢弃，不能更新新代次的缓冲、presence 或状态迁移（RFC §2.3.2）。
-    const generation = this.#generation;
-    const current = () => this.#transport === transport && generation === this.#generation;
+    // 连接成功建立时同一 transport 会推进代次（#adoptConnectionGeneration），因此钉住的
+    // 代次放在可变 pin 上，随当前 transport 同步；旧 transport 的 pin 永不更新。
+    const pin = { generation: this.#generation };
+    this.#transportPin = pin;
+    const current = () => this.#transport === transport && pin.generation === this.#generation;
     if (typeof transport.onData === 'function') {
       this.#transportUnsubscribers.push(transport.onData((chunk) => {
         if (current()) this.#handleData(chunk);
@@ -1861,6 +1866,7 @@ export class SerialSession {
   }
 
   #detachTransport() {
+    this.#transportPin = null;
     for (const unsubscribe of this.#transportUnsubscribers.splice(0)) {
       try {
         unsubscribe?.();
@@ -2078,6 +2084,12 @@ export class SerialSession {
     }
   }
 
+  #adoptConnectionGeneration() {
+    this.#generation += 1;
+    if (this.#transportPin !== null) this.#transportPin.generation = this.#generation;
+    return this.#generation;
+  }
+
   #isPresenceCurrent(generation) {
     return generation === this.#reconnectGeneration
       && !this.#manualClose
@@ -2122,9 +2134,9 @@ export class SerialSession {
       return;
     }
 
-    // Count only real connection attempts, not the discovery scans.
-    // A new generation starts on every successful transport open.
-    this.#generation += 1;
+    // 探测尝试不是连接代次推进：失败探测不改变 session/Channel generation，
+    // 避免会话内部代次与注册表权威代次各涨各的（close 代次因此失配）。
+    // 只有 open+setSignals 均成功（#setState('connected') 前的真实新连接）才推进 #generation。
     this.#attempt += 1;
     this.#reconnectAttempt += 1;
     const previousPath = this.path;
@@ -2155,13 +2167,17 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return;
       }
+      const openedGeneration = this.#generation;
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
-      if (!this.#isPresenceCurrent(generation)) {
+      if (!this.#isPresenceCurrent(generation) || openedGeneration !== this.#generation) {
         await this.#discardTransport(transport);
         return;
       }
+      // 新连接真正建立（open+setSignals 均成功）才推进代次，并同步传输回调钉住的代次，
+      // 紧接的 connected 状态帧把同一代次同步到注册表；失败尝试不改变 generation。
+      this.#adoptConnectionGeneration();
       this.#markSeen();
       this.#offlineSince = null;
       this.#lossAnnounced = false;
@@ -2345,7 +2361,6 @@ export class SerialSession {
       return { ok: false, unresolved: true };
     }
 
-    this.#generation += 1;
     this.#attempt += 1;
     this.path = resolved.path;
     if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
@@ -2366,13 +2381,15 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return { ok: false, stale: true };
       }
+      const openedGeneration = this.#generation;
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
-      if (!this.#isReconnectCurrent(generation)) {
+      if (!this.#isReconnectCurrent(generation) || openedGeneration !== this.#generation) {
         await this.#discardTransport(transport);
         return { ok: false, stale: true };
       }
+      this.#adoptConnectionGeneration();
       this.#setState('connected');
       return { ok: true };
     } catch (error) {

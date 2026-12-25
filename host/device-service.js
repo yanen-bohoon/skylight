@@ -484,12 +484,12 @@ export class DeviceService {
       ? 'session-error'
       : interfacePresence === 'offline' ? 'session-offline'
         : interfacePresence === 'ambiguous' ? 'session-ambiguous' : 'session-closed';
-    this.#disconnectEndpointByKey(key, { at: moment, reason, generation });
+    this.#disconnectEndpointByKey(key, { at: moment, reason, generation, channelKey: sessionId });
     return endpointView(this.#endpoints.get(key));
   }
 
   /** 沿 key 把一个端点置离线；若它连着设备，走 disconnectDevice 让全部端点与六轴一起失效。 */
-  #disconnectEndpointByKey(key, { at, reason = 'disconnected', generation = undefined } = {}) {
+  #disconnectEndpointByKey(key, { at, reason = 'disconnected', generation = undefined, channelKey = undefined } = {}) {
     const endpoint = this.#endpoints.get(key);
     if (endpoint === undefined) return null;
     const moment = at === undefined ? this.#now() : at;
@@ -502,6 +502,7 @@ export class DeviceService {
           at: moment,
           reason,
           generation,
+          channelKey,
         });
       }
     }
@@ -532,7 +533,7 @@ export class DeviceService {
     const moment = at === undefined ? this.#now() : at;
     const results = [];
     for (const key of [...tracked]) {
-      const view = this.#disconnectEndpointByKey(key, { at: moment, reason, generation });
+      const view = this.#disconnectEndpointByKey(key, { at: moment, reason, generation, channelKey: sessionId });
       if (view !== null) results.push(view);
     }
     this.#sessionEndpoints.delete(sessionId);
@@ -654,7 +655,7 @@ export class DeviceService {
   }
 
   /** 断连：端点全部离线、绑定降级 offline、六条状态轴立即失效并保留最后观测。 */
-  disconnectDevice({ scope, deviceId, at, reason = 'disconnected', generation = undefined } = {}) {
+  disconnectDevice({ scope, deviceId, at, reason = 'disconnected', generation = undefined, channelKey = undefined } = {}) {
     const resolvedScope = requireScope(scope);
     const device = this.#resolveDevice(deviceId, resolvedScope);
     const moment = at === undefined ? this.#now() : at;
@@ -673,6 +674,7 @@ export class DeviceService {
       at: moment,
       reason,
       ...Number.isInteger(generation) ? { generation } : {},
+      ...typeof channelKey === 'string' && channelKey !== '' ? { channelKey } : {},
     });
     return this.deviceState({ scope: resolvedScope, deviceId, now: moment });
   }
@@ -700,6 +702,7 @@ export class DeviceService {
     ttlMs,
     unavailableReason,
     generation = undefined,
+    channelKey = undefined,
   } = {}) {
     const resolvedScope = requireScope(scope);
     const device = this.#resolveDevice(deviceId, resolvedScope);
@@ -710,6 +713,7 @@ export class DeviceService {
       ...ttlMs === undefined ? {} : { ttlMs },
       ...unavailableReason === undefined ? {} : { unavailableReason },
       ...Number.isInteger(generation) ? { generation } : {},
+      ...typeof channelKey === 'string' && channelKey !== '' ? { channelKey } : {},
     });
   }
 

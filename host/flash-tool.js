@@ -418,19 +418,26 @@ function planDigestOf({ action, plan = null, execPlan = null, args = null, port 
   return createHash('sha256').update(JSON.stringify(payload)).digest('hex');
 }
 
+function executedPhaseOf(phase) {
+  return phase === 'executing' || phase === 'observing' || phase === 'releasing';
+}
+
 function lockVerdictFailure(verdict, { executed = false, exitCode = null, verification = 'unknown' } = {}) {
-  const code = verdict?.code ?? 'stale_session';
+  // phase 处于执行/观察/释放（或调用方明确 executed:true）时，任何失配都只能报
+  // outcome_unknown：硬件是否已经动作未知，绝不改写成未执行或成功，也不自动重放。
+  const executedNow = executed === true || verdict?.code === 'outcome_unknown';
+  const code = executedNow ? 'outcome_unknown' : (verdict?.code ?? 'stale_session');
   const details = {
     reason: verdict?.reason ?? 'lock-recheck-failed',
     retryable: false,
     autoRetry: false,
     ...(typeof verdict?.next === 'string' ? { next: verdict.next } : {}),
   };
-  if (executed === true || code === 'outcome_unknown') {
+  if (executedNow) {
     return {
       ...failure(code, '锁内重验失败：目标/通道/代次/计划摘要已变化，结果不可自动重放', {
         details,
-        executed: executed === true,
+        executed: true,
         exitCode,
         verification,
         outcome: 'unknown',
@@ -447,12 +454,20 @@ function lockCheckAgainst(service, {
   planned,
   currentPlanDigest = undefined,
   phase = 'preflight',
+  executed = undefined,
 }) {
+  const executedNow = executed === true || executedPhaseOf(phase);
   const currentBinding = operationBindingOf(service, sessionId, scope);
   if (currentBinding === null) {
     return {
       ok: false,
-      result: lockVerdictFailure({ code: 'stale_session', reason: 'missing-binding', next: 're-plan with the current targetDeviceId, channelId and generation' }),
+      result: lockVerdictFailure({
+        code: 'stale_session',
+        reason: executedNow ? 'post-start-missing-binding' : 'missing-binding',
+        next: executedNow
+          ? 'read evidence/device state; do not auto-replay'
+          : 're-plan with the current targetDeviceId, channelId and generation',
+      }, { executed: executedNow }),
     };
   }
   // 当前计划摘要必须由锁前时刻的计划重新推导，不能拿 planned 自带摘要自比。
@@ -469,7 +484,9 @@ function lockCheckAgainst(service, {
     planDigest: digest,
   };
   const verdict = recheckOperationAtLock({ planned, current, phase });
-  if (!verdict.ok) return { ok: false, verdict, result: lockVerdictFailure(verdict) };
+  if (!verdict.ok) {
+    return { ok: false, verdict, result: lockVerdictFailure(verdict, { executed: executedNow }) };
+  }
   return { ok: true, verdict };
 }
 
@@ -1261,8 +1278,14 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
   // 异步解析工具完成后再核一次身份：解析器可能是异步的（默认也是 async 函数），
   // 期间换设备/关闭/代次变化都不能把 chip_id 发给新目标。
   if (typeof beforeRun === 'function') {
-    const allowed = await beforeRun();
-    if (allowed !== true) {
+    const prepared = await beforeRun();
+    const allowed = prepared === true
+      || (prepared !== null && typeof prepared === 'object' && prepared.ok === true);
+    if (!allowed) {
+      // 锁内失配必须原样返回锁结果（stale_session / outcome_unknown），不能被改写成泛化歧义错误。
+      if (prepared !== null && typeof prepared === 'object' && prepared.result !== undefined) {
+        return prepared.result;
+      }
       return failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止');
     }
   }
@@ -1424,8 +1447,14 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
           const lock = lockCheckAgainst(service, {
             sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest: probeDigest, phase: 'preflight',
           });
-          if (!lock.ok) return false;
-          return await identityStillMatches(session, identity, flash);
+          if (!lock.ok) return { ok: false, result: lock.result };
+          if (!await identityStillMatches(session, identity, flash)) {
+            return {
+              ok: false,
+              result: failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止'),
+            };
+          }
+          return { ok: true };
         },
       });
       if (!await identityStillMatches(session, identity, flash)) {
@@ -1449,11 +1478,14 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
   } catch (error) {
     const code = error?.code === 'session/not-found'
       ? 'session/not-found'
-      : codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)
+      : isLockFailureCode(error?.code) || codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)
         ? error.code
         : 'flash/probe-failed';
     workflowEvent(service, `Probe failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope, args.sessionId ?? null);
-    return failure(code, error instanceof Error ? error.message : String(error));
+    const details = isLockFailureCode(code) && error?.details !== null && typeof error?.details === 'object'
+      ? error.details
+      : undefined;
+    return failure(code, error instanceof Error ? error.message : String(error), details === undefined ? {} : { details });
   }
 }
 
@@ -1462,9 +1494,16 @@ function isCancelled(exec) {
     || exec?.signal?.aborted === true;
 }
 
+function isLockFailureCode(code) {
+  return code === 'stale_session' || code === 'outcome_unknown';
+}
+
 function mapThrownErrorCode(error) {
   if (error?.code === 'ENOENT') return 'flash/esptool-missing';
   if (error?.code === 'session/not-found') return 'session/not-found';
+  // 锁内重验失配由 service/session 侧以 stale_session/outcome_unknown 抛出，必须原样保留，
+  // 不能被兜底改成 flash/write-failed（调用方要靠它判断 stale 与是否可能已执行）。
+  if (isLockFailureCode(error?.code)) return error.code;
   if (codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)) return error.code;
   if (codeInFamily(error?.code, ERROR_CODE_FAMILIES.port)) return 'flash/port-busy';
   return 'flash/write-failed';
@@ -1707,6 +1746,7 @@ async function performFlashAction({
         canWrite = false;
       }
 
+      let probeExecuted = false;
       if (canWrite && args.expectedChip !== null) {
         const probe = await runProbe({
           args: { ...operationArgs, activePort: confirmedPort },
@@ -1718,8 +1758,14 @@ async function performFlashAction({
             const lock = lockCheckAgainst(service, {
               sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest, phase: 'preflight',
             });
-            if (!lock.ok) return false;
-            return await identityStillMatches(session, identity, flash);
+            if (!lock.ok) return { ok: false, result: lock.result };
+            if (!await identityStillMatches(session, identity, flash)) {
+              return {
+                ok: false,
+                result: failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止'),
+              };
+            }
+            return { ok: true };
           },
         });
         if (!probe.ok) {
@@ -1739,13 +1785,17 @@ async function performFlashAction({
           );
           canWrite = false;
         } else {
+          // esptool 已实际执行过 chip_id 探测：此后锁内失配属于执行后失配。
+          probeExecuted = true;
           flash.event(`Chip probe matched ${probe.chip}.`, 'probe');
         }
       }
 
       if (canWrite) {
         const afterProbeLock = lockCheckAgainst(service, {
-          sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest, phase: 'preflight',
+          sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest,
+          phase: probeExecuted ? 'observing' : 'preflight',
+          executed: probeExecuted,
         });
         if (!afterProbeLock.ok) {
           operationResult = afterProbeLock.result;
@@ -2007,21 +2057,32 @@ async function performFlashAction({
     return result;
   } catch (error) {
     const code = mapThrownErrorCode(error);
+    const executed = commandExecuted === true || code === 'outcome_unknown';
+    const details = isLockFailureCode(code) && error?.details !== null && typeof error?.details === 'object'
+      ? error.details
+      : undefined;
     workflowEvent(service, `${action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope, identity.id);
     const result = ensureNotExecutedShape(failure(
       code,
       error instanceof Error ? error.message : String(error),
-      { executed: commandExecuted },
+      {
+        executed,
+        ...(details === undefined ? {} : { details }),
+        ...(executed ? { outcome: 'unknown', verification: 'unknown', exitCode: null } : {}),
+      },
     ));
     const attached = attachDeviceAxis(result, { session, portAtStart, sessionId: identity.id });
-    return {
-      ...attached,
-      outcome: overallOutcomeOf({
+    const outcome = typeof attached.outcome === 'string'
+      ? attached.outcome
+      : overallOutcomeOf({
         executed: attached.executed === true,
         exitCode: attached.exitCode ?? null,
         verification: attached.verification,
         device: attached.device,
-      }),
+      });
+    return {
+      ...attached,
+      outcome,
       retry: { auto: false },
     };
   }
@@ -2664,8 +2725,15 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       });
     } catch (error) {
       const code = mapThrownErrorCode(error);
+      const executed = code === 'outcome_unknown' || error?.details?.executed === true;
+      const details = isLockFailureCode(code) && error?.details !== null && typeof error?.details === 'object'
+        ? error.details
+        : undefined;
       workflowEvent(service, `${values.action} failed: ${error instanceof Error ? error.message : String(error)}`, 'failure', scope, values.sessionId ?? null);
-      result = ensureNotExecutedShape(failure(code, error instanceof Error ? error.message : String(error)));
+      result = ensureNotExecutedShape(failure(code, error instanceof Error ? error.message : String(error), {
+        ...(executed ? { executed: true, outcome: 'unknown', verification: 'unknown', exitCode: null } : {}),
+        ...(details === undefined ? {} : { details }),
+      }));
     }
     if (firmware.format === 'elf') result = sanitizeFirmwareResult(result, firmware, converted);
     result = await recordFlashOutcome({

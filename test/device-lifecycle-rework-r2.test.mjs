@@ -310,7 +310,14 @@ test('R2 P0-2 探测中目录为空 / 会话被关闭：只探测不擦写，退
       action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
     }, { scope: SCOPE });
     assert.equal(result.ok, false, mode);
-    assert.equal(result.error.code, mode === 'close' ? 'stale_session' : 'device/ambiguous', mode);
+    // probe 已实际调用 esptool（chip_id）后失配：close 模式是执行后锁内失配，
+    // 必须报 outcome_unknown + executed:true / outcome:'unknown'，不得说成未执行。
+    assert.equal(result.error.code, mode === 'close' ? 'outcome_unknown' : 'device/ambiguous', mode);
+    if (mode === 'close') {
+      assert.equal(result.executed, true, mode);
+      assert.equal(result.outcome, 'unknown', mode);
+      assert.equal(result.retry.auto, false, mode);
+    }
     probeOnly(calls);
     assert.notEqual(session.getState(), 'flashing', mode);
     if (mode === 'missing') {

@@ -2080,10 +2080,11 @@ export class SerialLogService {
         archive = null;
       }
     }
-    // 结束事件带关闭前那一刻的真实代次：session.close() 自身会递增 generation 取消在飞
-    // 重连任务，不能把那个 +1 当成观测事件的代次落盘。
+    // 结束事件的代次取注册表/Channel 权威 entry.generation：session.close() 自身会递增
+    // generation 取消在飞重连任务，探测/重连尝试也可能让会话内部代次漂移；观测事件必须
+    // 落在注册表已建立的权威代次上，否则证据层会把它当 future 协议错误丢弃。
     const endDetail = role === CHANNEL_ROLE.SERIAL
-      ? this.#timelineDetailOf(sessionId, session, entry)
+      ? this.#endTimelineDetailOf(sessionId, session, entry)
       : null;
     try {
       await session.close();
@@ -2702,6 +2703,14 @@ export class SerialLogService {
     };
   }
 
+  #endTimelineDetailOf(sessionId, session, entry) {
+    const detail = this.#timelineDetailOf(sessionId, session, entry);
+    if (entry !== null && entry !== undefined && Number.isInteger(entry.generation)) {
+      detail.generation = entry.generation;
+    }
+    return detail;
+  }
+
   #timelineDetailOf(sessionId, session, entry = undefined) {
     const resolvedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE }) ?? null;
     const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
@@ -3045,7 +3054,7 @@ export class SerialLogService {
     const endDetails = new Map();
     for (const entry of entries) {
       if (typeof entry.id === 'string' && entry.role === CHANNEL_ROLE.SERIAL) {
-        endDetails.set(entry.id, this.#timelineDetailOf(entry.id, entry.session, entry));
+        endDetails.set(entry.id, this.#endTimelineDetailOf(entry.id, entry.session, entry));
       }
     }
     this.#registry.clear();

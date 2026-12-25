@@ -5,6 +5,8 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { DeviceEvidenceService, deriveTimelineCycles } from '../host/device-evidence.js';
 import { createDeviceService } from '../host/device-service.js';
+import { SerialSession } from '../host/serial-session.js';
+import { createSerialFlashTool } from '../host/flash-tool.js';
 
 const PROJECT = 'project-g2';
 const SCOPE = Object.freeze({ level: 'project', projectKey: PROJECT });
@@ -118,7 +120,7 @@ function makeHarness({ initialGeneration = 0 } = {}) {
   return { events, timeline, registry, service, evidence, sessions, session: () => sessions.at(-1) };
 }
 
-test('G2 real path: future generation end is protocol-rejected; close carries pre-close generation', async () => {
+test('G2 real path: close end generation follows registry authority even when session generation drifted', async () => {
   const { events, registry, service, evidence, session } = makeHarness({ initialGeneration: 1 });
   const opened = await service.open({
     path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT,
@@ -132,17 +134,129 @@ test('G2 real path: future generation end is protocol-rejected; close carries pr
   const endEvents = [];
   service.onSessionEnd((event) => endEvents.push(event));
 
-  // 模拟未来代次：会话对外报告 gen99，但注册表权威仍为 gen2；服务 close 不推进权威。
+  // 会话内部代次漂移到未来代次 99，但注册表权威仍为 gen2：close 的 end 代次必须取权威值，
+  // 不能拿会话内部漂移值或 close 内部 +1 作为观测事件代次（否则证据层 future 门会丢 session-closed）。
   session().generation = 99;
   await service.close(id, { scope: GLOBAL_SCOPE });
   assert.equal(endEvents.length, 1);
-  assert.equal(endEvents[0].generation, 99, '关闭事件保留关闭前观测代次（不是 close 内部 +1）');
+  assert.equal(endEvents[0].generation, 2, '关闭事件代次取注册表权威 entry.generation');
   assert.equal(session().getGeneration(), 100, '会话自身 close 仍会 +1 取消在飞恢复任务');
   assert.deepEqual(
     events.map((event) => event.kind),
-    ['online'],
-    'future generation 的 close 是协议错误，必须拒绝且不伪造 session-closed',
+    ['online', 'session-closed'],
+    '按权威代次关闭必须正常落 session-closed，不得被 future 门丢弃',
   );
+  await evidence.dispose();
+  await service.dispose();
+});
+
+class G2Transport {
+  constructor({ failOpen = false } = {}) {
+    this.failOpen = failOpen;
+    this.opened = false;
+    this.closed = false;
+    this.dataListener = null;
+    this.closeListener = null;
+  }
+
+  async open() {
+    if (this.failOpen) throw Object.assign(new Error('reconnect open failed'), { code: 'device/offline' });
+    this.opened = true;
+  }
+
+  async close() {
+    this.closed = true;
+  }
+
+  onData(listener) { this.dataListener = listener; return () => { if (this.dataListener === listener) this.dataListener = null; }; }
+
+  onError() { return () => {}; }
+
+  onClose(listener) { this.closeListener = listener; return () => { if (this.closeListener === listener) this.closeListener = null; }; }
+
+  async write() {}
+
+  async setSignals() {}
+
+  emitClose() {
+    const listener = this.closeListener;
+    this.closeListener = null;
+    listener?.();
+  }
+}
+
+test('G2 real path: open COM7 -> transport close -> failed reconnect presence attempts -> service.close keeps session-closed', async () => {
+  const events = [];
+  const timeline = {
+    appendBestEffort(projectKey, deviceId, input) {
+      const event = {
+        seq: events.length + 1,
+        at: input.at ?? new Date(T0 + events.length).toISOString(),
+        projectKey,
+        deviceId,
+        ...input,
+      };
+      events.push(event);
+      return { ok: true, event };
+    },
+    async flush() {},
+  };
+  const registry = new SessionRegistry();
+  const transports = [];
+  const sessions = [];
+  const service = new SerialLogService({
+    registry,
+    createSession: (options) => {
+      const session = new SerialSession({
+        ...options,
+        resolvePort: async () => ({ path: 'COM7' }),
+        transportFactory: () => {
+          const transport = new G2Transport({ failOpen: transports.length > 0 });
+          transports.push(transport);
+          return transport;
+        },
+      });
+      sessions.push(session);
+      return session;
+    },
+    now: () => T0,
+    discoveryScanIntervalMs: 0,
+  });
+  const evidence = new DeviceEvidenceService({ timeline, sessions: service, now: () => T0 });
+  const endEvents = [];
+  service.onSessionEnd((event) => endEvents.push(event));
+
+  const opened = await service.open({
+    path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT,
+    reconnectDelaysMs: [5],
+  });
+  const id = opened.getInfo().id;
+  assert.equal(opened.getGeneration(), 1);
+  assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 1);
+  assert.deepEqual(events.map((event) => event.kind), ['online']);
+
+  // 真实 transport close：会话进入 waiting-device，代次推进一次并由状态帧同步到注册表。
+  transports[0].emitClose();
+  assert.equal(opened.getState(), 'waiting-device');
+  assert.equal(opened.getGeneration(), 2);
+  assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 2);
+
+  // 等两次真实 presence 重连失败（旧实现在这里每次静默 +1，把会话内部代次推到 4，
+  // 注册表权威仍停在 2，close 的 end 代次随后被证据层 future 门拒绝）。
+  const deadline = Date.now() + 3000;
+  while (transports.length < 3) {
+    if (Date.now() > deadline) throw new Error('timed out waiting for failed presence attempts');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.equal(transports.length >= 3, true);
+  assert.equal(opened.getState(), 'waiting-device');
+  assert.equal(opened.getGeneration(), 2, '失败的重连探测不得静默推进会话内部代次');
+  assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 2, '注册表权威代次保持在离线帧代次');
+
+  await service.close(id, { scope: GLOBAL_SCOPE });
+  assert.equal(endEvents.length, 1);
+  assert.equal(endEvents[0].generation, 2, 'close end 代次取注册表权威 entry.generation');
+  assert.deepEqual(events.map((event) => event.kind), ['online', 'offline', 'session-closed']);
   await evidence.dispose();
   await service.dispose();
 });
@@ -284,5 +398,153 @@ test('G2 real path: session-closed observation boundary yields no complete deep-
   assert.ok(closed, 'session-closed is represented as an observation boundary');
   assert.equal(closed.reason, 'session-closed');
   await evidence.dispose();
+  await service.dispose();
+});
+
+
+test('G2 observation: per-Channel generation lets a new session gen1 offline clear axes after old gen5', () => {
+  const devices = createDeviceService({ now: () => T0 });
+  devices.addDevice({
+    projectKey: PROJECT, deviceId: 'board-g2', alias: 'G2',
+    identityEvidence: [{ kind: 'device-identity', value: STABLE, source: 'test', observedAt: T0 }],
+    createdAt: T0,
+  });
+  const base = {
+    path: 'COM7', stableId: STABLE, sessionType: 'serial',
+    state: 'open', presence: 'online', reachability: 'online', interfacePresence: 'online',
+  };
+  const oldOnline = { ...base, id: 'serial-old', generation: 5 };
+  const endpoint = devices.observeSession({ projectKey: PROJECT, session: oldOnline, at: T0 });
+  devices.bindDevice({
+    scope: SCOPE, deviceId: 'board-g2', endpointIds: [endpoint.endpointId], userConfirmed: true, at: T0,
+  });
+  // 旧会话 gen5 离线：按旧 Channel 自己的代次记录并失效六轴。
+  devices.observeSession({
+    projectKey: PROJECT,
+    session: { ...oldOnline, state: 'waiting-device', presence: 'offline', reachability: 'offline', interfacePresence: 'offline' },
+    at: T0 + 1,
+  });
+  // 旧会话离线后仍有已知 target/probe 轴观测（例如上一次探测结果仍在 TTL 内）。
+  devices.observeAxis({ scope: SCOPE, deviceId: 'board-g2', axis: 'probe', value: 'available', source: 'test', observedAt: T0 + 2 });
+  devices.observeAxis({ scope: SCOPE, deviceId: 'board-g2', axis: 'target', value: 'reachable', source: 'test', observedAt: T0 + 2 });
+
+  // 新会话是新的 Channel，generation 从 1 开始；它的 offline 断连不得被旧会话 gen5
+  // 当成 stale 丢弃（否则轴会留着旧的 target=reachable）。
+  const newOnline = { ...base, id: 'serial-new', generation: 1 };
+  devices.observeSession({ projectKey: PROJECT, session: newOnline, at: T0 + 3 });
+  devices.observeSession({
+    projectKey: PROJECT,
+    session: { ...newOnline, state: 'waiting-device', presence: 'offline', reachability: 'offline', interfacePresence: 'offline' },
+    at: T0 + 4,
+  });
+  const state = devices.deviceState({ scope: SCOPE, deviceId: 'board-g2', now: T0 + 4 });
+  assert.equal(state.axes.target.value, 'unknown', '新 Channel 的 gen1 offline 断连必须被接受，不能按旧会话 gen5 判 stale');
+  assert.equal(state.axes.probe.value, 'unknown');
+  assert.equal(state.binding, 'offline');
+});
+
+function realFlashHarness({ onSuspend = null, onProcess = null } = {}) {
+  const registry = new SessionRegistry();
+  const transports = [];
+  const calls = [];
+  const service = new SerialLogService({
+    registry,
+    catalog: { list: async () => [{ path: 'COM7', stableId: STABLE, pnpId: STABLE }] },
+    discoveryScanIntervalMs: 0,
+    createSession: (options) => {
+      const session = new SerialSession({
+        ...options,
+        resolvePort: async () => ({ path: 'COM7' }),
+        transportFactory: () => {
+          const transport = new G2Transport();
+          transports.push(transport);
+          return transport;
+        },
+      });
+      if (onSuspend !== null) {
+        const original = session.suspendForFlash.bind(session);
+        session.suspendForFlash = async () => {
+          const suspended = await original();
+          await onSuspend(session, suspended, registry);
+          return suspended;
+        };
+      }
+      return session;
+    },
+    now: () => T0,
+  });
+  const tool = createSerialFlashTool({
+    service,
+    processRunner: async (command, args) => {
+      calls.push({ command, args: [...args] });
+      if (onProcess !== null) return await onProcess(command, args, { calls, registry, service });
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3 (revision v0.2)\n', stderr: '' };
+    },
+    fileSystem: {
+      async stat() { return { isFile: () => true, size: 8 }; },
+      async readFile() { return Buffer.from('firmware'); },
+    },
+    resolveEsptool: async () => ({ command: 'stub-esptool', args: ['-m', 'esptool'] }),
+    now: () => T0,
+  });
+  return { registry, transports, calls, service, tool };
+}
+
+test('G2 real path: external generation+5 during suspendForFlash returns stale_session, not flash/write-failed', async () => {
+  const { registry, calls, service, tool } = realFlashHarness({
+    onSuspend: async (session, _suspended, registry) => {
+      const before = registry.get(session.getInfo().id, { scope: GLOBAL_SCOPE })?.generation ?? 0;
+      // 挂起期间外部把 Channel generation 推进 +5（相对挂起前绑定代次）。
+      registry.advanceChannelGeneration(session.getInfo().id, before + 5, { scope: GLOBAL_SCOPE });
+    },
+  });
+  const opened = await service.open({
+    path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT,
+  });
+  const id = opened.getInfo().id;
+  assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 1);
+
+  const result = await tool.execute({
+    action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
+  }, { scope: SCOPE });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'stale_session', 'postLock 抛出的 stale_session 必须原样保留');
+  assert.equal(result.executed, false);
+  assert.equal(result.outcome, 'not-executed');
+  assert.equal(result.retry.auto, false);
+  assert.equal(result.error.details?.reason, 'generation-mismatch');
+  assert.equal(calls.length, 0, '锁内失配必须零进程调用');
+  await service.dispose();
+});
+
+test('G2 real path: probe executed then generation change reports executed:true and outcome unknown', async () => {
+  let sessionId = null;
+  const { registry, calls, service, tool } = realFlashHarness({
+    onProcess: async (_command, args) => {
+      if (args.includes('chip_id')) {
+        // probe（esptool chip_id）已调用后外部推进 Channel generation。
+        registry.advanceChannelGeneration(sessionId, 3, { scope: GLOBAL_SCOPE });
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (revision v0.2)\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: 'unexpected write', stderr: '' };
+    },
+  });
+  const opened = await service.open({
+    path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT,
+  });
+  sessionId = opened.getInfo().id;
+  assert.equal(service.operationBindingOf(sessionId, { scope: GLOBAL_SCOPE }).generation, 1);
+
+  const result = await tool.execute({
+    action: 'erase', devSessionId: sessionId, expectedChip: 'esp32-s3',
+  }, { scope: SCOPE });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'outcome_unknown');
+  assert.equal(result.executed, true, 'esptool 已调用，失配不得报 executed:false');
+  assert.equal(result.outcome, 'unknown', '已执行后失配必须是 outcome:unknown，不得报 not-executed');
+  assert.equal(result.retry.auto, false);
+  assert.equal(result.error.details?.reason, 'post-start-generation-mismatch');
+  assert.ok(calls.some((call) => call.args.includes('chip_id')), 'probe 必须实际调用 esptool');
+  assert.equal(calls.some((call) => call.args.includes('erase_flash')), false, '失配后不得继续擦写');
   await service.dispose();
 });
