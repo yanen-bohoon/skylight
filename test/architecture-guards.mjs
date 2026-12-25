@@ -482,6 +482,32 @@ export function stringLiterals(source) {
   return literalTokens(stripJsComments(source)).values;
 }
 
+/** 同上，但保留每个字面量之前的原文（用来区分 `.foo` 属性访问与 `'族.成员'` 动作名）。 */
+function stringLiteralsWithContext(source) {
+  const text = stripJsComments(source);
+  const tokens = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char !== "'" && char !== '"' && char !== '`') continue;
+    const literal = readLiteralAt(text, index);
+    if (literal === null) continue;
+    tokens.push({ end: literal.end, start: index, value: literal.value });
+    index = literal.end - 1;
+  }
+  const entries = tokens.map((token) => ({ value: token.value, before: text.slice(0, token.start) }));
+  for (let first = 0; first < tokens.length - 1; first += 1) {
+    let joined = tokens[first].value;
+    let cursor = tokens[first].end;
+    for (let next = first + 1; next < tokens.length; next += 1) {
+      if (!/^\s*\+\s*$/.test(text.slice(cursor, tokens[next].start))) break;
+      joined += tokens[next].value;
+      entries.push({ value: joined, before: text.slice(0, tokens[first].start) });
+      cursor = tokens[next].end;
+    }
+  }
+  return entries;
+}
+
 /** 字面量扫描：位置 + 值；`masked` 里每个字面量被换成等长空白（名字只按真实标识符判）。 */
 function literalTokens(text) {
   const tokens = [];
@@ -856,25 +882,46 @@ export function nameTableViolations({ actionNames, eventNames, registryNames }) 
 }
 
 /**
- * G4 的名字这一半：`<族>.<成员>` 形状的字面量必须来自协议表。
+ * G4 的名字这一半：`<族>.<成员>` 形状的字面量必须来自已登记的协议表。
  *
- * 族从表本身推出来（`host` / `sessions` / `serial` / `ssh` / `logs` / `ports` / `session`），
- * 所以「在现有族内新造第 42 个动作名」写成字面量会红；**全新族**（如 `device.reboot`）
- * 静态守卫看不见——`families` 里没有这个前缀，这是明示的边界，别当成「任何新名字都红」。
- * 文件名（`host.lock.json` 这类以扩展名结尾的）不算名字，否则守卫会被路径常量淹没。
+ * 族表从**所有已登记的名字**（公开 41、事件 15、壳专用、debug 五工具）推出来，
+ * 再叠加「任何新族」的通配分支：`<任意小写族>.<成员>` 都不许凭空写字面量，
+ * 所以 `device.reboot` 这类全新族也会红。
+ *
+ * 只排除两类非动作名：文件扩展名结尾的路径常量（`host.lock.json`），
+ * 以及属性/成员访问链（`ctx.signal`、`body.client.kind`、`import.meta.url`）——
+ * 后者靠检查字面量前一个非空白字符是不是 `.` 或 `?.` 来识别。
  */
 const FILE_EXTENSION = /\.(json|ndjson|gz|js|mjs|css|html|htm|txt|md|svg|png|dll|exe|yml|yaml|lock|node)$/;
+const ACTION_NAME_SHAPE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$/;
+
+/** 形状像动作名但不是动作名的既有常量（参数标签、驱动名、调试目标、路径、dev 夹具动作）。
+ *  新增一格必须同时在代码里真实出现，否则下面的守卫会销账报红。 */
+export const NON_ACTION_LITERALS = Object.freeze([
+  'raw.bin',
+  'ctx.signal',
+  'evidence.at',
+  'client.name',
+  'driver-contract.capability',
+  'driver-contract.driver',
+  'sim.probe',
+  'sim.debug',
+  'port-catalog.read',
+  'debug.openocd',
+  'esp32s3.cpu0',
+  'esp32s3.cpu1',
+]);
 
 export function protocolNameViolations(source, importerFile, { actionNames, eventNames, shellActionNames = [] }) {
-  // 壳专用能力（`action: null, entries: ['shell']`）不是公开 41 动作，但它们的名字
-  // 同样只能来自能力声明；调用方传入后允许这些名字，避免 `serial.configure` 这类
-  // 与公开族同前缀的壳动作被误判为“私造公开动作”。
+  // 壳专用能力（`action: null, entries: ['shell']`）与 debug 五工具不是公开 41 动作，
+  // 但它们的名字同样只能来自各自的表；调用方传入后允许这些名字，
+  // 避免 `serial.configure` 这类同前缀名字被误判为私造公开动作。
   const known = new Set([...actionNames, ...eventNames, ...shellActionNames]);
-  const families = [...new Set([...known].map((name) => name.slice(0, name.indexOf('.'))))];
-  const shape = new RegExp(`^(?:${families.join('|')})\\.[a-z][a-z0-9-]*(?:\\.[a-z][a-z0-9-]*)*$`);
   const offenders = [];
-  for (const value of stringLiterals(source)) {
-    if (!shape.test(value) || FILE_EXTENSION.test(value) || known.has(value)) continue;
+  for (const { value, before } of stringLiteralsWithContext(source)) {
+    if (!ACTION_NAME_SHAPE.test(value) || FILE_EXTENSION.test(value) || known.has(value)) continue;
+    // 属性访问链（`foo.bar` 的 `bar`、或 `a.b.c` 的 `c`）不是动作名
+    if (/\?\.$|\.$/.test(before)) continue;
     offenders.push(`${importerFile}: ${value}`);
   }
   return offenders;

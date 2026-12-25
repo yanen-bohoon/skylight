@@ -346,9 +346,10 @@ test('已知边界：变量拼出来的路由/方法名静态判不了（记录�
 
 /* ── G4 名字唯一来源 ───────────────────────────────────────────────────────── */
 
-const TABLES = Object.freeze({ actionNames: ACTION_LIST, eventNames: EVENT_NAMES });
+import { NON_ACTION_LITERALS } from './architecture-guards.mjs';
+const TABLES = Object.freeze({ actionNames: ACTION_LIST, eventNames: EVENT_NAMES, shellActionNames: NON_ACTION_LITERALS });
 
-test('G4 变异：第 42 个动作名写成字面量就红（转义 / 拼接 / 模板插值都算）', () => {
+test('G4 变异：第 42 个动作名或全新族写成字面量就红（转义 / 拼接 / 模板插值都算）', () => {
   for (const source of [
     "call('serial.erase');",
     String.raw`call('\u0073erial.erase');`,
@@ -356,17 +357,23 @@ test('G4 变异：第 42 个动作名写成字面量就红（转义 / 拼接 / �
     'call(`serial.${"erase"}`);',
     "const a = 'host.reboot';",
     "const b = 'ssh.reconnect';",
+    "call('device.reboot');",
+    "call('device.' + 'erase');",
+    'call(`device.${"reboot"}`);',
+    String.raw`call('\u0064evice.reboot');`,
+    "call('firmware.flash');",
+    "const m = 'debug.session.' + 'erase';",
   ]) {
     assert.equal(protocolNameViolations(source, 'host/actions.js', TABLES).length, 1, source);
   }
 });
 
-test('G4 不误伤：表里有的名字、文件名、别的族的名字都不红', () => {
+test('G4 不误伤：表里有的名字、文件名、属性链、登记过的非动作常量都不红', () => {
   assert.deepEqual(protocolNameViolations("call('sessions.close');\nconst e = 'session.opened';", 'host/actions.js', TABLES), []);
   assert.deepEqual(
-    protocolNameViolations("const f = 'host.lock.json';\nconst g = 'esptool.command';\nconst h = '../host/serial-service.js';", 'app/announce.mjs', TABLES),
+    protocolNameViolations("const f = 'host.lock.json';\nconst g = obj['ctx.signal'];\nconst h = '../host/serial-service.js';\nconst i = 'raw.bin';", 'app/announce.mjs', TABLES),
     [],
-    '文件名与路径常量不是动作名，否则守卫被路径淹没',
+    '文件名、已登记常量与路径常量不是动作名，否则守卫被路径淹没',
   );
 });
 

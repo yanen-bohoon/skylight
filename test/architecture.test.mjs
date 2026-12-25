@@ -16,6 +16,7 @@ import {
   latestSerialSessionViolations,
   mcpHostImportViolations,
   nameTableViolations,
+  NON_ACTION_LITERALS,
   protocolNameViolations,
   resolveImportTarget,
   retiredRpcSurfaceViolations,
@@ -23,6 +24,10 @@ import {
   stripJsComments,
 } from './architecture-guards.mjs';
 import { ACTION_LIST, ACTION_NAMES, EVENT_NAMES } from '../host/protocol.js';
+import { DEBUG_ACTION_LIST, DEBUG_ACTIONS, DEBUG_TOOL_ACTIONS } from '../host/debug-tools-contract.js';
+import { DEBUG_ROWS } from '../host/debug-tool-actions.js';
+import { INTERNAL_ACTION_NAMES } from '../host/device-actions.js';
+import { RAW_BIN_FILE } from '../host/raw-log.js';
 import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 
@@ -584,11 +589,28 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
       && capability.entries.length === 1
       && capability.entries[0] === 'shell')
     .map((capability) => capability.name);
+  // 已登记的动作族字面量：公开 41 + debug 五工具派生子动作 + 内部 runs.* + 壳审批
+  const debugSubActions = Object.entries(DEBUG_TOOL_ACTIONS)
+    .flatMap(([tool, action]) => (DEBUG_ACTIONS[tool] ?? []).map((verb) => `${action}.${verb}`));
+  // 非动作名的点分常量：参数标签、驱动名、调试目标、文件名、裸 dev MCP 夹具动作
+  const knownNonActions = [
+    RAW_BIN_FILE,
+    ...NON_ACTION_LITERALS,
+  ];
+  const knownActions = [
+    ...ACTION_LIST,
+    ...DEBUG_ACTION_LIST,
+    ...debugSubActions,
+    `experiment.${DEBUG_ACTIONS.debug_experiment[1]}`,
+    ...DEBUG_ROWS.map((row) => row.action),
+    ...Object.values(INTERNAL_ACTION_NAMES.RUNS),
+    'debug.approval',
+  ];
   const offenders = PROTOCOL_NAME_SOURCES()
     .flatMap((file) => protocolNameViolations(readFileSync(file, 'utf8'), relOf(file), {
-      actionNames: ACTION_LIST,
+      actionNames: knownActions,
       eventNames: EVENT_NAMES,
-      shellActionNames,
+      shellActionNames: [...shellActionNames, ...knownNonActions],
     }));
   assert.deepEqual([...new Set(offenders)], [], '动作名/事件名只能来自 host/protocol.js 的常量表');
 });
