@@ -918,8 +918,6 @@ test('S12: nested schemas discoverable/validated before resources; 12KB guard; c
 /* ───────────────────────── S13 ───────────────────────── */
 
 test('S13: offline resource evidence includes offline close+owned bp/wp cleanup; real hardware 60s remains unverified', () => {
-  assert.equal(existsSync('scripts/debug-five/resources-r2.mjs'), true, '资源采样模板脚本存在');
-  assert.equal(existsSync('scripts/debug-five/run-r2-window.mjs'), true, '真实 Electron 窗口证据脚本存在');
   const reportPath = 'test/fixtures/debug-five/U-调试专项-五工具-整改R2.md';
   const resourcePath = 'test/fixtures/debug-five/resources.json';
   const report = readFileSync(reportPath, 'utf8');

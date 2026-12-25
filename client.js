@@ -15646,11 +15646,10 @@ window.__ModuleLoader__.load({
     }
     `;
     // @client-src:end
-    // @client-src:shell/tokens
+    // @client-src:lib/tokens
     // 壳的设计令牌（UI 规格 §7，壳自有）。
     //
-    // 挂在 `.sh-root` 上、只此一份：`shell/window.html` 用它画外框，令牌桥
-    // （`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
+    // 只此一份：令牌桥（`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
     // 值逐字取自 §7.1–§7.4，**不许**读任何 DSH 注入的变量——壳里没有 DSH。
     //
     // 0041：令牌源扩为深、浅两套。`SHELL_TOKENS` 是深色（也是缺省）与主题无关的尺寸/字阶；
@@ -15884,8 +15883,8 @@ window.__ModuleLoader__.load({
     // 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌。
     //
     // 0041：桥只保留 `--dsw-* → var(--sh-*)` 映射与两处显式覆盖，不再重复声明 `--sh-*` 的值
-    // ——深/浅两套色板只在 `shell/window.html` 的生成区里声明，桥的同一张映射表因此自动
-    // 跟随根上的 `data-sh-theme`。
+    // ——深/浅两套色板来自 `client-src/lib/tokens.js`，桥的同一张映射表因此自动跟随根上的
+    // `data-sh-theme`。
 
 
     /**
@@ -15974,8 +15973,8 @@ window.__ModuleLoader__.load({
 
     /**
      * 桥的 CSS：`.sh-root` 上的 `--dsw-*` / `--dsl-*`（沿用页面用）。
-     * 0041：不再声明 `--sh-*`——壳令牌的唯一来源是 `shell/tokens.mjs`（生成到
-     * `shell/window.html`），同一张映射表因此跟着 `[data-sh-theme]` 换色板。
+     * 0041：不再声明 `--sh-*`——壳令牌的唯一来源是 `client-src/lib/tokens.js`，
+     * 同一张映射表因此跟着 `[data-sh-theme]` 换色板。
      */
     const SHELL_TOKEN_CSS = [
       '.sh-root {',

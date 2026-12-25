@@ -1,7 +1,6 @@
 // 壳的设计令牌（UI 规格 §7，壳自有）。
 //
-// 挂在 `.sh-root` 上、只此一份：`shell/window.html` 用它画外框，令牌桥
-// （`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
+// 只此一份：令牌桥（`client-src/lib/shell-tokens.js`）用它给沿用页面的 `--dsw-*` 取值。
 // 值逐字取自 §7.1–§7.4，**不许**读任何 DSH 注入的变量——壳里没有 DSH。
 //
 // 0041：令牌源扩为深、浅两套。`SHELL_TOKENS` 是深色（也是缺省）与主题无关的尺寸/字阶；

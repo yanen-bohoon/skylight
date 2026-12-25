@@ -9,12 +9,10 @@
 
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JSDOM } from 'jsdom';
 import { createElement as h, findAll, flattenText } from './client-harness.mjs';
 import {
   PANE_DEBUG_RECORD_LIMIT,
@@ -25,26 +23,13 @@ import {
 } from '../client-src/model/device-status-model.js';
 import { renderPaneDebugRecords, renderPaneDebugStatus } from '../client-src/ui/device-status.js';
 import { translateZh } from '../client-src/lib/i18n.js';
-import { RESET_EVENT_NAME } from '../host/protocol.js';
-import { createPreloadKernel } from '../shell/preload-kernel.mjs';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { actionHarness } from './action-harness.mjs';
 
 const T0 = 1_760_000_000_000;
-const ROOT = new URL('..', import.meta.url);
-const read = (file) => readFileSync(new URL(file, ROOT), 'utf8');
 const tick = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function waitFor(predicate, { timeout = 3000, step = 10 } = {}) {
-  const deadline = Date.now() + timeout;
-  for (;;) {
-    if (predicate()) return;
-    if (Date.now() >= deadline) throw new Error(`waitFor: 等待超时（${timeout}ms）`);
-    await tick(step);
-  }
-}
 
 /* ───────────────────────── 夹具 ───────────────────────── */
 
@@ -1171,197 +1156,5 @@ test('v1.3 隔离：窗口读通道不能创建调试会话；授权 Agent 可�
     await debugTools.dispose();
   } finally {
     await debugTools.dispose().catch(() => {});
-  }
-});
-
-/* ───────────────────────── 真挂载层（jsdom + React UMD + client.js） ───────────────────────── */
-
-function fakeSocket() {
-  const listeners = new Map();
-  const of = (type) => {
-    if (!listeners.has(type)) listeners.set(type, []);
-    return listeners.get(type);
-  };
-  return {
-    addEventListener(type, listener) { of(type).push(listener); },
-    removeEventListener(type, listener) {
-      const list = of(type);
-      const at = list.indexOf(listener);
-      if (at >= 0) list.splice(at, 1);
-    },
-    emit(frame) {
-      for (const listener of [...of('message')]) listener({ data: JSON.stringify(frame) });
-    },
-    close() {},
-  };
-}
-
-function fakeIpcFor(impl) {
-  const handlers = new Map();
-  const emit = (channel, message) => {
-    for (const listener of handlers.get(channel) ?? []) listener({}, message);
-  };
-  return {
-    on(channel, listener) { handlers.set(channel, [...(handlers.get(channel) ?? []), listener]); },
-    removeListener(channel, listener) { handlers.set(channel, (handlers.get(channel) ?? []).filter((item) => item !== listener)); },
-    send(channel, payload) {
-      if (channel !== 'skylight:subscribe' || payload === null || typeof payload !== 'object') return;
-      const stream = payload.kind === 'stream';
-      const target = stream ? `skylight:stream:${payload.sessionId ?? ''}` : 'skylight:events';
-      const connection = stream ? impl.stream(payload.sessionId) : impl.events();
-      connection.socket.addEventListener('message', (frame) => emit(target, frame.data));
-      connection.socket.addEventListener('close', (frame) => emit(target, { close: true, code: frame.code }));
-    },
-    invoke(_channel, action, params) { return impl.rpc(action, params); },
-    emit,
-  };
-}
-
-function mountReadonlyShell({ getFeedback, axesValue }) {
-  const html = read('shell/window.html');
-  const dom = new JSDOM(html, { url: 'http://shell.test/', runScripts: 'outside-only' });
-  const { window } = dom;
-  Object.defineProperty(window.navigator, 'language', { value: 'zh-CN', configurable: true });
-  const calls = [];
-  const eventSockets = [];
-  const sessions = [{
-    id: 's1', sessionType: 'serial', kind: 'bridge', name: 'LoRa 发送', project: 'dsh-io-workbench', projectKey: 'dsh-io-workbench',
-    agent: 'Claude Code', openedBy: 'human', openedAt: T0 - 60_000, state: 'connected', active: true, unread: false,
-    path: 'COM18', stableId: 'PNP-TX', baudRate: 115200,
-  }];
-  const impl = {
-    async rpc(action, params) {
-      const name = String(action);
-      calls.push({ action: name, params: params ?? {} });
-      if (name === 'sessions.list' || name.includes('session/list')) return { ok: true, value: { projectKey: 'dsh-io-workbench', sessions } };
-      if (name.includes('session/current')) return { ok: true, value: { projectKey: 'dsh-io-workbench', session: null } };
-      if (name === 'devices.list') {
-        const axes = { ...TX_DEVICE.axes, occupancy: { ...TX_DEVICE.axes.occupancy, value: axesValue() } };
-        return { ok: true, value: { projectKey: 'dsh-io-workbench', devices: [{ ...TX_DEVICE, axes }], unboundEndpoints: [], capturedAt: T0 } };
-      }
-      if (name === 'devices.state') {
-        const feedback = getFeedback();
-        return {
-          ok: true,
-          value: {
-            deviceId: params.deviceId,
-            axes: TX_DEVICE.axes,
-            recent: feedback === null ? null : { feedback, evidenceRef: feedback.evidenceRef ?? null, capturedAt: T0 },
-          },
-        };
-      }
-      if (name === 'ports.list') return { ok: true, value: { ports: [] } };
-      if (name === 'logs.sessions' || name.includes('logs/sessions')) return { ok: true, value: { sessions: [] } };
-      if (name === 'logs.settings' || name.includes('logs/settings')) return { ok: true, value: { retentionDays: 7, fsyncIntervalMs: 2000, maxProjectBytes: 134217728 } };
-      if (name === 'ssh.profiles.list') return { ok: true, value: { profiles: [] } };
-      if (name === 'ssh.guard.get') return { ok: true, value: { guard: { enabled: { A: true, B: true, C: false, custom: false }, counts: { A: 0, B: 0, C: 0, custom: 0 }, rules: [], custom: [] } } };
-      if (name === 'host.status') return { ok: true, value: { host: { state: 'running' }, sessions } };
-      return { ok: true, value: {} };
-    },
-    events() { const socket = fakeSocket(); eventSockets.push(socket); return { socket, close() {} }; },
-    stream() { const socket = fakeSocket(); return { socket, close() {} }; },
-  };
-  const ipc = fakeIpcFor(impl);
-  window.skylight = createPreloadKernel(ipc);
-  window.eval(read('shell/vendor/react.production.min.js'));
-  window.eval(read('shell/vendor/react-dom.production.min.js'));
-  window.eval(read('shell/host.mjs'));
-  window.eval(read('client.js'));
-  if (typeof window.__ioWorkbenchStart === 'function') window.__ioWorkbenchStart();
-  return { dom, window, calls, eventSockets, sessions };
-}
-
-test('v1.3 真挂载层：新事件不抢占正在阅读的旧现场；展开/收起零 Host 请求；停止三态提示可见且无停止按钮', async () => {
-  let feedback = captureFeedback({ operationId: 'op-mount-1', snapshotId: 'snap-m1', evidenceRef: { kind: 'snapshot', snapshotId: 'snap-m1', sessionId: 'dbg-1', operationId: 'op-mount-1', observedAt: T0 + 1000, expiresAt: T0 + 601_000, expired: false } });
-  let axesTick = 0;
-  const mounted = mountReadonlyShell({ getFeedback: () => feedback, axesValue: () => (axesTick % 2 === 0 ? 'idle' : 'busy') });
-  const { window, dom, calls, eventSockets, sessions } = mounted;
-  const document = window.document;
-  try {
-    await waitFor(() => eventSockets.length >= 1);
-    eventSockets[0].emit({
-      v: 1, seq: 1, at: 1, type: RESET_EVENT_NAME,
-      data: { sessions, projectKey: null, head: 1 },
-    });
-    await waitFor(() => document.querySelector('[data-sh-tree-row="s:s1"]') !== null);
-    document.querySelector('[data-sh-tree-row="s:s1"]').dispatchEvent(new window.MouseEvent('click', { bubbles: true }));
-    await waitFor(() => document.querySelector('[data-dsl-pane="s1"]') !== null);
-    await waitFor(() => document.querySelectorAll('[data-dsh-debug-record]').length === 1);
-    await waitFor(() => document.querySelector('[data-dsh-debug-hint]') === null);
-
-    const firstRecord = () => document.querySelector('[data-dsh-debug-record]');
-    assert.equal(firstRecord().getAttribute('data-dsh-debug-record-key'), 'op:op-mount-1');
-    assert.equal(firstRecord().open, false);
-    assert.ok(document.querySelector('[data-sh-device-summary]'), '调试中标题行细节块仍在');
-
-    // 展开旧记录：同步本地状态，零 Host 请求。
-    const callsBeforeOpen = calls.length;
-    firstRecord().querySelector('summary').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
-    await waitFor(() => firstRecord().open === true);
-    await tick(30);
-    assert.equal(calls.length, callsBeforeOpen, '展开记录产生零 Host 请求');
-    const openedScene = firstRecord().querySelector('[data-dsh-debug-scene]');
-    assert.equal(openedScene.getAttribute('data-dsh-debug-scene-operation-id'), 'op-mount-1');
-    const openedText = openedScene.textContent;
-    assert.ok(openedText.includes('未采集'));
-    assert.ok(openedText.includes('未提供'));
-    assert.equal(/0x[0-9a-f]{4,}/i.test(openedText), false, '不得伪造寄存器/变量值');
-
-    // 新事件到达（不同 operationId）：旧记录保持展开且内容仍是旧现场。
-    feedback = captureFeedback({
-      operationId: 'op-mount-2', observedAt: T0 + 4000, snapshotId: 'snap-m2',
-      evidenceRef: { kind: 'snapshot', snapshotId: 'snap-m2', sessionId: 'dbg-1', operationId: 'op-mount-2', observedAt: T0 + 4000, expiresAt: T0 + 604_000, expired: false },
-    });
-    window.dispatchEvent(new window.Event('focus'));
-    await waitFor(() => document.querySelectorAll('[data-dsh-debug-record]').length === 2);
-    const records = Array.from(document.querySelectorAll('[data-dsh-debug-record]'));
-    assert.equal(records[0].getAttribute('data-dsh-debug-record-key'), 'op:op-mount-1');
-    assert.equal(records[0].open, true, '新事件不抢占正在阅读的旧记录');
-    assert.ok(records[0].querySelector('[data-dsh-debug-scene]').textContent.includes('op-mount-1'));
-    assert.equal(records[0].querySelector('[data-dsh-debug-scene]').getAttribute('data-dsh-debug-scene-snapshot-id'), 'snap-m1');
-    assert.equal(records[1].getAttribute('data-dsh-debug-record-key'), 'op:op-mount-2');
-    assert.equal(records[1].open, false, '新记录默认收起，不抢占阅读');
-
-    // 收起旧记录同样零 Host 请求。
-    const callsBeforeClose = calls.length;
-    records[0].querySelector('summary').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
-    await waitFor(() => document.querySelectorAll('[data-dsh-debug-record]')[0].open === false);
-    await tick(30);
-    assert.equal(calls.length, callsBeforeClose, '收起记录产生零 Host 请求');
-
-    // 通过对话停止（模拟 Host 事件）：停止中 → 清理完成 → 恢复未确认。
-    feedback = closeFeedback({ operationId: 'op-stop-mount', phase: 'closing', coreState: 'unknown', restore: 'unknown', observedAt: T0 + 6000 });
-    window.dispatchEvent(new window.Event('focus'));
-    await waitFor(() => document.querySelector('[data-dsh-debug-hint="stopping"]') !== null);
-    assert.ok(document.querySelector('[data-dsh-debug-hint="stopping"]').textContent.includes('停止中'));
-    assert.equal(document.querySelector('[data-sh-device-summary]'), null, '停止后不显示「调试中」');
-
-    feedback = closeFeedback({ operationId: 'op-clean-mount', phase: 'succeeded', coreState: 'running', restore: 'resumed', observedAt: T0 + 7000 });
-    axesTick += 1;
-    window.dispatchEvent(new window.Event('focus'));
-    await waitFor(() => document.querySelector('[data-dsh-debug-hint]') === null);
-    await waitFor(() => document.querySelectorAll('[data-dsh-debug-record]').length === 4);
-    assert.ok(document.querySelectorAll('[data-dsh-debug-record]')[3].textContent.includes('清理完成'));
-
-    feedback = closeFeedback({ operationId: 'op-unverified-mount', phase: 'succeeded', coreState: 'unknown', restore: 'unverified', observedAt: T0 + 8000 });
-    axesTick += 1;
-    window.dispatchEvent(new window.Event('focus'));
-    await waitFor(() => document.querySelector('[data-dsh-debug-hint="restore-unverified"]') !== null);
-    const unverifiedHint = document.querySelector('[data-dsh-debug-hint="restore-unverified"]');
-    assert.ok(unverifiedHint.textContent.includes('恢复未确认'));
-    assert.equal(unverifiedHint.textContent.includes('已停止'), false);
-
-    // 明窗无停止/继续/单步/读写寄存器/重试入口；全程零 debug.* 调用。
-    const pane = document.querySelector('[data-dsl-pane="s1"]');
-    for (const selector of ['[data-dsh-debug-records] [data-dsh-debug-record]', '[data-dsh-debug-records]', '[data-dsh-debug-hint]']) {
-      for (const node of pane.querySelectorAll(`${selector} button`)) {
-        const label = `${node.getAttribute('data-dsl-action') ?? ''} ${node.textContent ?? ''}`;
-        assert.equal(/stop|停止|暂停|继续|单步|寄存器|breakpoint|retry|重试/i.test(label), false, `不得出现人工调试控制：${label}`);
-      }
-    }
-    assert.equal(calls.some((call) => call.action.startsWith('debug.')), false, '窗口零 debug.* 调用');
-    assert.equal(calls.some((call) => /serial\.write|serial\.read|logs\.read|serial\.raw\.read/.test(call.action)), false, '浏览记录不触发补读/写入');
-  } finally {
-    dom.window.close();
   }
 });

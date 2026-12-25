@@ -12,7 +12,7 @@
  * `SKYLIGHT_OPENOCD_PATH` 三条缺一退出码 2。它只读 discovery 文件、不写用户数据、
  * 不碰设备/驱动/串口。
  *
- * 用法（由 `scripts/debug-d4/run-d4-e2e.mjs` 以 stdio 拉起）：
+ * 用法（手动或测试以 stdio 拉起）：
  *   SKYLIGHT_HOME=<隔离根> SKYLIGHT_DEBUG_OPENOCD=1 SKYLIGHT_OPENOCD_PATH=<exe> \
  *     node scripts/debug-d4/dev-mcp-openocd.mjs
  */

@@ -14,7 +14,6 @@ import {
   cutListOf,
   renderShutdownSheet,
 } from '../client-src/ui/shutdown.js';
-import { createCloseRouter } from '../shell/main.mjs';
 
 /**
  * U29 关主机（P6 确认 + 退出中 + 60s 进 P12）。
@@ -160,22 +159,10 @@ test('shutdown: window x and the power button open the same confirm', async () =
   assert.equal(fromPower.phase, SHUTDOWN_PHASE.confirm, '⏻ 进 P6 默认态');
   assert.equal(fromPower.cut.count, 1);
 
-  // × 一侧：走 U24 的真实路由器（`shell/main.mjs` 的 `createCloseRouter`），它只认
-  // `askNative` 的三选一；这里把「连主机一起关」接成渲染层的入口。
+  // × 一侧：窗口关闭入口走同一个状态机（`entry: windowClose`），停在同一个 P6 确认。
   const windowSide = controllerWith();
   windowSide.model.setSessions([session()]);
-  const routes = [];
-  const router = createCloseRouter({
-    agentSessions: async () => 1,
-    askNative: async () => 'shutdown',
-    shutdownHost: async () => {
-      // 「连主机一起关」= 打开同一个确认弹层，而不是由主进程直接发 host.shutdown。
-      routes.push(windowSide.model.open({ entry: SHUTDOWN_ENTRY.windowClose, hostState: 'running' }));
-      return { ok: true, value: {} };
-    },
-    warn: () => {},
-  });
-  assert.equal(await router.route(), 'shutdown');
+  windowSide.model.open({ entry: SHUTDOWN_ENTRY.windowClose, hostState: 'running' });
   const fromWindow = windowSide.model.getSnapshot();
   assert.equal(fromWindow.phase, SHUTDOWN_PHASE.confirm, '窗口 × 也停在 P6 确认，而不是直接关');
 
@@ -382,8 +369,8 @@ test('shutdown: the shell never exposes any agent path to host.shutdown', () => 
   assert.ok(/rpc\(HOST_SHUTDOWN_ACTION,\s*\{\s*reason:\s*'shell-quit'\s*\}\)/u.test(shutdownModule),
     'the one and only host.shutdown call carries a reason and nothing else');
 
-  // ② 壳里没有第二个关机出口：不许杀进程、不许直接关主机进程。
-  for (const file of ['../shell/main.mjs', '../client-src/ui/shutdown.js', '../client-src/ui/panel.js']) {
+  // ② 没有第二个关机出口：不许杀进程、不许直接关主机进程。
+  for (const file of ['../client-src/ui/shutdown.js', '../client-src/ui/panel.js']) {
     const source = strippedSource(new URL(file, import.meta.url));
     for (const [pattern, why] of [
       [/process\.kill\s*\(/u, 'process.kill()'],

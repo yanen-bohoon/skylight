@@ -5,7 +5,6 @@ client.js text eol=lf
 *.mjs text eol=lf
 *.js text eol=lf
 *.md text eol=lf
-# U24：壳的窗口骨架（shell/*.html）是手写文本，与源码同一条规则钉住。
 *.html text eol=lf
 locale/*.json text eol=lf
 .gitattributes text eol=lf
@@ -15,11 +14,7 @@ package-lock.json text eol=lf
 # icon.svg 是 6 行纯文本 XML（607 字节、无 NUL、严格 UTF-8 可解），按文本钉才能让图标改动出可读 diff；
 # 把真文本标成 binary 等于让评审看不见它怎么改的。
 icon.svg text eol=lf
-# U33 返工：壳内 vendor 的 React 许可证是纯文本（.js 已由 *.js 钉住），按文本钉，编码守卫才不红。
-shell/vendor/LICENSE.* text eol=lf
-# U36：壳内自带的 xterm 资产（.mjs 已由 *.mjs 钉住；CSS 与许可证是新增文本扩展名）。
 *.css text eol=lf
-shell/vendor/xterm/LICENSE* text eol=lf
 # 12-16 归档补丁与证据文本入库（.patch/.txt/.json）：同属文本，按 LF 钉住才能过编码守卫。
 *.patch text eol=lf
 *.txt text eol=lf
@@ -125,7 +120,6 @@ deliverables/evidence/log-viewer-mutations-output.txt binary
 deliverables/evidence/log-viewer-npm-test.txt binary
 deliverables/evidence/npm-test-baseline.txt binary
 deliverables/evidence/npm-test-workspace.txt binary
-# electron-builder 的 Windows 图标（由 scripts/generate-icon.mjs 从 icon.svg 生成，多尺寸 PNG 条目）。
 build/*.ico binary
 
 # 调试专项 D0 的接收/恢复镜像与匹配 ELF 是二进制证据，按 binary 钉住。
@@ -137,18 +131,12 @@ deliverables/evidence/debug-d0/s3/recovery/TEVAE_PROD_full.bin binary
 deliverables/evidence/debug-d0/s3/rs-receiver/receiver.elf binary
 deliverables/evidence/debug-d0/s3/rs-receiver/receiver-app.bin binary
 deliverables/evidence/debug-d0/s3/rs-receiver/partition-table-rs.bin binary
-# 调试专项 D0 的只读脚本与接收源是文本，按 LF 钉住（不改产品源码策略）。
-scripts/debug-d0/openocd-inventory.sh text eol=lf
 deliverables/evidence/debug-d0/s3/c-bench-backup/rx_keepalive_test.c text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/receiver.rs text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/*.toml text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/Cargo.lock text eol=lf
 deliverables/evidence/debug-d0/s3/rs-receiver/partitions.csv text eol=lf
 deliverables/evidence/debug-d0/s3/s2/owner-receiver.elf binary
-scripts/debug-d0/s2-openocd-probe.tcl text eol=lf
-scripts/debug-d0/s2-openocd-run.ps1 text eol=lf
-scripts/debug-d0/s1-summarize.py text eol=lf
-scripts/debug-d0/s2-summarize.py text eol=lf
 
 # 性能复测证据：tar.gz 归档是二进制，按 binary 钉住（编码守卫按内容判定）。
 *.tar.gz binary

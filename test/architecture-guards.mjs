@@ -366,8 +366,8 @@ export function latestSerialSessionViolations(source) {
 const ROOT = path.resolve(import.meta.dirname, '..');
 const toPosix = (value) => value.split(path.sep).join('/');
 
-/** 顶层的五个交付目录（§2.1）。`scripts/`、`test/` 与根文件不在这张分层表里。 */
-export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'shell', 'client-src']);
+/** 顶层的四个交付目录（§2.1）。`scripts/`、`test/` 与根文件不在这张分层表里。 */
+export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'client-src']);
 
 /**
  * 分层表（§2.1 §2.2）：目录 → **允许 import 的目录**。
@@ -375,20 +375,19 @@ export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'shell', 'client-
  * 允许列表，不是禁用列表：新目录不登记就没有调用方可以 import 它，未登记的相对 import
  * 一律算越界；本表之外的例外逐条写进 `LAYER_EDGE_EXEMPTIONS`，加一格就是一次显式声明。
  *
- * `app/` 是 L5 组合根，按定义「什么都可以 import」；其余四层按层序单向依赖。
+ * `app/` 是 L5 组合根，按定义「什么都可以 import」；其余三层按层序单向依赖。
  */
 export const LAYERS = Object.freeze({
-  'app/': Object.freeze(['app/', 'host/', 'mcp/', 'shell/', 'client-src/']),
+  'app/': Object.freeze(['app/', 'host/', 'mcp/', 'client-src/']),
   'host/': Object.freeze(['host/']),
   'mcp/': Object.freeze(['mcp/', 'host/', 'app/']),
-  'shell/': Object.freeze(['shell/', 'host/', 'app/']),
   'client-src/': Object.freeze(['client-src/', 'host/']),
 });
 
 /**
  * 已登记的反向边：每一格都是「为什么这一条可以逆着层序走」的一句话，不是默许。
  *
- * 两条都是**数据单源**（宁可多一条 import 边，也不抄第二份常量），代价是层序出现反向边；
+ * 数据单源（宁可多一条 import 边，也不抄第二份常量），代价是层序出现反向边；
  * 因此记在这里销账：条目必须真实存在（不存在就是忘了销账），且只对写死的那个文件对生效。
  */
 export const LAYER_EDGE_EXEMPTIONS = Object.freeze({
@@ -396,13 +395,6 @@ export const LAYER_EDGE_EXEMPTIONS = Object.freeze({
   // `host/client-registry.js` import 它，而不是抄第二份 43。层序上这是 host(L4) → app(L5) 的回边，
   // 记为债：要么把形状常量下沉到 L0，要么让 announce 反过来从 host/ 取。
   'host/ -> app/': Object.freeze(['host/client-registry.js -> app/announce.mjs']),
-  // 壳令牌表是 `--sh-*` 的唯一取值来源（UI 规格 §7.5），桥必须读它而不是抄一份色值。
-  // 只许这一条边：`client-src` 的其他任何模块都不许碰 `shell/main.mjs`（那是 Electron 主进程）。
-  'client-src/ -> shell/': Object.freeze(['client-src/lib/shell-tokens.js -> shell/tokens.mjs']),
-  // item 82：开发期热加载的监听集必须与 `client.js` 的构建输入同源：watcher 直接读
-  // `scripts/build-client.mjs` 导出的 `CLIENT_REGIONS` 生成监听目标，不手抄一份区域文件表。
-  // `scripts/` 不在五层表里（layerOf 为 null），所以按目标文件登记这一条边。
-  'shell/ -> scripts/build-client.mjs': Object.freeze(['shell/dev-hot-reload.mjs -> scripts/build-client.mjs']),
 });
 
 const SIMPLE_ESCAPES = Object.freeze({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' });
@@ -705,8 +697,7 @@ const RETIRED_RPC_METHOD = /^serialLog\/(?:ports\/list|session\/(?:open|close|cu
  *
  * 已知边界：动态拼出来的方法名（`const m = 'session/' + verb` 且 verb 是变量）静态
  * 判不了；这类写法在 B2 修完后不应存在，评审看代码仍可发现。`scripts/` 不在扫描集：
- * 那里的旧方法名只做本地开发/基准/截图 harness 的 mock（`bench-*`、`u36/capture`、
- * `generate-prototypes`），不是进程入口，Electron 打包也只收 `scripts/build-client.mjs`；
+ * 那里的旧方法名只做本地开发/基准 harness 的 mock（`bench-*`），不是进程入口；
  * 见调用方 `architecture.test.mjs` 的同类注释。
  *
  * @param {string} source
@@ -773,39 +764,6 @@ export function layerViolations(source, importerFile) {
       ?? [];
     if (exempt.includes(`${importerFile} -> ${target}`)) continue;
     offenders.push(`${importerFile} -> ${target}`);
-  }
-  return offenders;
-}
-
-/** G1 前半：壳只许读两张纯数据表，其余一律走 `shell/bridge.mjs`。 */
-export const SHELL_HOST_IMPORTS = Object.freeze(['host/protocol.js', 'host/operation-result.js']);
-
-export function shellHostImportViolations(source, importerFile = 'shell/main.mjs') {
-  const offenders = [];
-  for (const specifier of importSpecifiers(source)) {
-    const target = resolveImportTarget(specifier, importerFile);
-    if (target === null || !target.startsWith('host/')) continue;
-    if (!SHELL_HOST_IMPORTS.includes(target)) offenders.push(`${importerFile} -> ${target}`);
-  }
-  return offenders;
-}
-
-/** G1 后半：设备能力不许出现在壳里（原生包 + 任何 `host/*transport*` 模块）。 */
-const NATIVE_DEVICE_PACKAGES = Object.freeze(['serialport', 'ssh2', 'koffi']);
-const DEVICE_MODULE = /(^|\/)[^/]*transport[^/]*\.(js|mjs)$/;
-
-export function shellDeviceImportViolations(source, importerFile = 'shell/main.mjs') {
-  const offenders = [];
-  for (const specifier of importSpecifiers(source)) {
-    const bare = specifier.replace(/^node:/, '');
-    if (NATIVE_DEVICE_PACKAGES.some((name) => bare === name || bare.startsWith(`${name}/`))) {
-      offenders.push(`${importerFile} -> ${specifier}`);
-      continue;
-    }
-    const target = resolveImportTarget(specifier, importerFile);
-    if (target !== null && target.startsWith('host/') && DEVICE_MODULE.test(target)) {
-      offenders.push(`${importerFile} -> ${target}`);
-    }
   }
   return offenders;
 }

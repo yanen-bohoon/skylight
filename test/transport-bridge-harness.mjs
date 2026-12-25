@@ -10,7 +10,7 @@ import {
 } from '../host/protocol.js';
 
 /**
- * 传输接缝在宿主侧的实现（冻结契约 a00db21 §2.1 的 `shell/bridge.mjs`、§4.1、§4.8）。
+ * 传输接缝在宿主侧的实现（冻结契约 a00db21 §2.1、§4.1、§4.8；原 `shell/bridge.mjs`，随旧壳退役留作测试夹具）。
  *
  * 它只做「怎么连」：回环 HTTP `/rpc` + WebSocket `/events` 与两条数据面流，令牌取
  * `{url, token}`。**发现/拉起主机不在这里**（那是 U24 的活，走 `app/lock.mjs` /

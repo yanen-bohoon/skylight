@@ -559,7 +559,6 @@ test('errors: the 9 host/* codes are the full new set', () => {
     ...listSource(path.join(ROOT, 'host')),
     ...listSource(path.join(ROOT, 'app')),
     ...listSource(path.join(ROOT, 'mcp')),
-    ...listSource(path.join(ROOT, 'shell')),
     ...listSource(path.join(ROOT, 'client-src')),
   ]) {
     const text = stripComments(readFileSync(file, 'utf8'));

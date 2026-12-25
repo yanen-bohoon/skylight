@@ -354,9 +354,9 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 > **B7 入口切换（2026-12-21）**：正式启动/分发已改为 Rune（安装目录 `明窗.exe`）+ 随包
 > `runtime\node.exe` 拉起的 Host；正式包、安装/卸载/回滚与隔离验证见
 > `deliverables/rune-prototype/scripts/b7-*` 与 `deliverables/rune-prototype/evidence/b7/`。
-> `npm start` 已改为 `cargo run` 直接开发期启动 Rune；下文关于 Electron 壳
-> （`electron shell/main.mjs`、`npm run dev`、`shell/`、`client.js`）的内容是切换前的开发/测试
-> 说明，旧壳不在安装产物与正常启动路径上。
+> `npm start` 已改为 `cargo run` 直接开发期启动 Rune；旧 Electron 壳（`shell/`、`electron`
+> devDependency、ensure-electron 与 Electron 专项测试/一次性脚本）已整体删除；`client-src/` →
+> `client.js` 渲染层仍在。
 
 Skylight 是独立设备工作台：桌面壳（Rune）+ 主机（Node）+ 内置 MCP 服务器。直接安装运行即可，不依赖其他宿主，也不需要作为插件安装。
 
@@ -371,8 +371,7 @@ Skylight 是独立设备工作台：桌面壳（Rune）+ 主机（Node）+ 内�
 
 ```powershell
 npm install
-npm start                 # 桌面壳（Electron）：真窗口，标题 Skylight；壳自己用 --shell=never 拉起主机
-npm run dev               # 同上并带 --dev：改 UI 源码自动重建 client.js 并刷新窗口（主机不重启）
+npm start                 # 桌面壳（Rune）：cargo 构建并启动真窗口；壳自己用 --shell=never 拉起主机
 
 # 只跑主机（不开窗）：代理/CLI 用 --shell=auto（ready 后由主机 spawn 壳一次），纯后台用 never
 node app/main.mjs --shell=never
@@ -381,23 +380,18 @@ node app/main.mjs --shell=never
 node mcp/proxy.mjs
 ```
 
-- 壳的入口就是 `shell/main.mjs`（`electron shell/main.mjs`；打包时把应用目录的 `main` 指到它）。**不要用 argv 比对判断入口**：Electron 文件模式下 `process.argv[1]` 是 `electron/js2c/browser_init`；启动点按 `process.versions.electron` + `process.type === 'browser'` 判定，且**禁止顶层 `await app.whenReady()`**（ESM 主入口求值不结束，Electron 不发 `ready`，会死锁）。
 - 主机只监听 `127.0.0.1` 的**临时端口**；真实端口与 root token 只写在发现文件里（`%LOCALAPPDATA%\skylight\`；`SKYLIGHT_HOME` 覆盖时发现目录是 `$SKYLIGHT_HOME/skylight`，而存储根是 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 仅在新名未设置时兼容回退），令牌不进命令参数。
 - 命名管道：Windows `\\.\pipe\skylight.<sha256(homedir)[:12]>`；其它平台 `skylight.<sha256(homedir)[:12]>.sock`。
 - 端点：`GET /health`（免令牌，只回 pid/协议版本）、`POST /rpc`（41 个动作）、`GET /events`（15 个事件 + `seq`）、`POST /mcp`（12 个工具）、`/client/register`（root token 换项目级令牌）。信封与鉴权见 `docs/ARCHITECTURE.md` 指向的协议常量表 `host/protocol.js`；鉴权头为 `x-skylight-token`。
 - 代理在**第一次**连不上主机时按 `app/launch.mjs` 拉一次，之后只报 `host-not-running`，不重试、不自己起第二个主机。
-- 壳拉主机时主机会以 **Node 进程**跑：`npm start` 下 `app/lock.mjs` 优先用 npm 设的 `npm_node_execpath`（真正的 `node.exe`）；直接 `electron shell/main.mjs` 时退回 `process.execPath` 并加 `ELECTRON_RUN_AS_NODE=1`（同一个 exe，按 Node 跑，不是第二个 Electron 应用）。`node app/main.mjs --shell=never` 直跑不受影响（没有这个开关）。
 - 自动化跑测试时用 `IO_WORKBENCH_SHELL_SPAWN=never` 关掉 `--shell=auto` 的自动拉起（否则会真开一个没人收的窗口；该旧名环境变量保留兼容）。
-- `SKYLIGHT_SHELL_NO_AUTOSTART=1` 只给自动化测试用：在 Electron 主进程里 import `shell/main.mjs` 时跳过生产入口的自启（真实 Electron 集成测试靠它注入假主机）。它**对打包版同样生效**（不区分 `app.isPackaged`）：安装环境不要设置这个变量，否则应用起来后既不开窗口也不拉起主机。改名成本高于误设概率，本卡只补文档、不改行为（取舍见 `deliverables/U-批次清理-运行时与测试-自测记录.md` N-6）。
-- `npm run dev` 与 `npm start` 走同一个入口，只是多带 `--dev`。只有**未打包**（`app.isPackaged === false`）且带 `--dev` 时，`shell/dev-hot-reload.mjs` 才挂 watcher：监听 `client-src/`（递归）与 `shell/window.html`、`shell/theme.js`、`shell/host.mjs`，以及 `CLIENT_REGIONS` 里内联进 `client.js` 的其余构建输入（`shell/tokens.mjs`、`host/stream-paths.js`、`host/protocol.js`、`host/terminal-keys.js`、`host/project-scope.js`），防抖 150ms 后子进程跑 `node scripts/build-client.mjs`（30s 超时，超时终止并算失败）；构建成功后用 `node --check client.js` 校验产物语法，通过才 `reloadIgnoringCache()` 刷新渲染层；构建失败、超时或语法校验失败只打印错误、不刷新（窗口保留上一份可用的 `client.js`）。watcher 在启动主机之前就挂上，首次启动期间的保存也会触发构建；窗口未就绪时刷新安全跳过。它只热刷新窗口，不重启主机（串口 / SSH 会话不断）；`npm start` 与打包版都不建 watcher，也不因 watcher 缺席报错。
 
 #### 桌面壳（Skylight）
 
-`npm start` 打开独立窗口 **Skylight**（默认 1280 × 820）：窗口标题、任务栏 / Alt-Tab 图标（`shell/icon.png`）、应用名与 AppUserModelID（`local.skylight`）都取产品名。颜色与尺寸走 `shell/tokens.mjs` 的 `--sh-*` 令牌；面板再经令牌桥接回 `--dsw-*`。
+`npm start` 打开独立窗口 **Skylight**（默认 1280 × 820）：窗口标题、任务栏 / Alt-Tab 图标、应用名与 AppUserModelID（`local.skylight`）都取产品名。
 
-- 首次启动迁移：Electron userData 从旧 `%APPDATA%\dsh-pane`（其它平台为 `appData/dsh-pane`）整目录迁移到 `%APPDATA%\Skylight`；如果 Electron 已抢先建好新目录（空目录或只有 Chromium 缓存），会把旧目录里的真实用户数据合并进去并清掉旧目录，新目录里一旦有真实用户数据就跳过、绝不覆盖；旧目录不存在时跳过，失败只告警、不阻断启动；localStorage 键名不变，迁移后旧数据直接可用。
 - 语言：按系统语言自动选中文 / English（`navigator.language`），壳里没有额外的语言开关。
-- 外观：设置 → 外观三选一——深色 / 浅色 / 跟随系统。切换即时生效并持久化；`shell/theme.js` 在样式与首帧之前把主题落到文档根，启动不闪错色；手动选择不被系统切换覆盖，只有「跟随系统」才随系统变化。
+- 外观：设置 → 外观三选一——深色 / 浅色 / 跟随系统。切换即时生效并持久化；外观状态在样式与首帧之前落到文档根，启动不闪错色；手动选择不被系统切换覆盖，只有「跟随系统」才随系统变化。
 - 骨架：侧栏通高在左，顶栏只盖住右侧内容列（品牌在窗口左上角）。
 - 顶栏：没有 logo、没有关闭主机的按钮；左侧是侧栏开关（侧栏图标）与文字键「设置」，右侧整段留给窗口拖动与 Windows 原生 titleBarOverlay（跟随主题换色）；顶栏与侧栏同色。
 - 会话布局三键（单栏 / 上下分栏 / 左右分栏）下移到侧栏底部工具行；侧栏可用顶栏开关收起/展开，状态重启保留。
@@ -413,7 +407,7 @@ node mcp/proxy.mjs
 
 ## 配置与数据
 
-本地数据位置：Electron userData 在 `%APPDATA%\Skylight`（首次启动从旧 `%APPDATA%\dsh-pane` 整目录迁移，Electron 已预建纯缓存新目录时改为合并旧数据进去；其它平台为 `appData/Skylight`）；运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖：覆盖时发现目录为 `$SKYLIGHT_HOME/skylight`，而存储根为 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 兼容回退）；Host 侧 SSH 档案/审计/主机密钥/终端存档与串口日志在 `%LOCALAPPDATA%\skylight\ssh\` 与 `%LOCALAPPDATA%\skylight\logs\`（设置 `SKYLIGHT_HOME` 时存储根为 `$SKYLIGHT_HOME`，`ssh/` 与 `logs/` 为其直接子目录；其它平台为 `$XDG_STATE_HOME/skylight` 或 `~/.local/state/skylight`；首次启动从旧 `~/.dsh/storages/io-workbench/{ssh,logs}` 一次性迁移，新位置已有数据时只告警、不覆盖不合并，`DSH_HOME` 不再生效）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
+本地数据位置：运行期发现文件在 `%LOCALAPPDATA%\skylight\`（`SKYLIGHT_HOME` 可覆盖：覆盖时发现目录为 `$SKYLIGHT_HOME/skylight`，而存储根为 `$SKYLIGHT_HOME`；旧名 `IO_WORKBENCH_HOME` 兼容回退）；Host 侧 SSH 档案/审计/主机密钥/终端存档与串口日志在 `%LOCALAPPDATA%\skylight\ssh\` 与 `%LOCALAPPDATA%\skylight\logs\`（设置 `SKYLIGHT_HOME` 时存储根为 `$SKYLIGHT_HOME`，`ssh/` 与 `logs/` 为其直接子目录；其它平台为 `$XDG_STATE_HOME/skylight` 或 `~/.local/state/skylight`；首次启动从旧 `~/.dsh/storages/io-workbench/{ssh,logs}` 一次性迁移，新位置已有数据时只告警、不覆盖不合并，`DSH_HOME` 不再生效）；CLI 接头文件在 `%LOCALAPPDATA%\skylight-cli\`，launcher 偏好在 `%LOCALAPPDATA%\skylight-cli\launcher.json`（其它平台 `~/.skylight-cli/launcher.json`；首次启动从旧 `%LOCALAPPDATA%\dsh-serial-log\launcher.json`、其它平台 `~/.dsh-serial-log/launcher.json` 迁移）。localStorage 键名保持不变，旧数据迁移后直接可用。
 
 设置（`dsh.serial-log.settings.v1`，浏览器 localStorage）：
 
@@ -475,8 +469,8 @@ node mcp/proxy.mjs
 ## 架构
 
 - **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（41 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（12 个工具）。
-- **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；壳 `shell/`（Electron）负责发现/拉起主机、开窗、转发。
-- 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「五个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`shell/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G1（壳隔离）、G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
+- **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；桌面壳为 Rune（`明窗.exe`），负责发现/拉起主机、开窗、转发。
+- 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「四个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
 - 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
 - 构建产物的编码与行尾已钉死：`scripts/build-client.mjs` 按 UTF-8 / LF 显式写出 `client.js`；`.gitattributes` 把**全部**被跟踪文件按类型分开钉住——179 个文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`host/**`、`test/**`、`client-src/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`package.json`、`package-lock.json`、`icon.svg`），2 张 png 标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。字节层面另有断言守 `client.js` 工作副本无 BOM、无 NUL、无 CRLF、无孤立 CR。
 - `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 4 个：`.gitignore`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这几个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：

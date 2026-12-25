@@ -6,10 +6,10 @@
 // 所以桥必须自己把 `--dsw-*` 一一定义出来，值全部落到壳令牌。
 //
 // 0041：桥只保留 `--dsw-* → var(--sh-*)` 映射与两处显式覆盖，不再重复声明 `--sh-*` 的值
-// ——深/浅两套色板只在 `shell/window.html` 的生成区里声明，桥的同一张映射表因此自动
-// 跟随根上的 `data-sh-theme`。
+// ——深/浅两套色板来自 `client-src/lib/tokens.js`，桥的同一张映射表因此自动跟随根上的
+// `data-sh-theme`。
 
-import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from '../../shell/tokens.mjs';
+import { SHELL_LIGHT_TOKENS, SHELL_TOKENS } from './tokens.js';
 
 /**
  * §7.5 表的 `--dsw-*` 一行行照抄：左键是插件要的变量，右键是它的壳令牌。
@@ -97,8 +97,8 @@ function renderTokenBridge() {
 
 /**
  * 桥的 CSS：`.sh-root` 上的 `--dsw-*` / `--dsl-*`（沿用页面用）。
- * 0041：不再声明 `--sh-*`——壳令牌的唯一来源是 `shell/tokens.mjs`（生成到
- * `shell/window.html`），同一张映射表因此跟着 `[data-sh-theme]` 换色板。
+ * 0041：不再声明 `--sh-*`——壳令牌的唯一来源是 `client-src/lib/tokens.js`，
+ * 同一张映射表因此跟着 `[data-sh-theme]` 换色板。
  */
 export const SHELL_TOKEN_CSS = [
   '.sh-root {',

@@ -56,14 +56,14 @@ test('enforced: ARCHITECTURE.md L0/layer tables reference only real modules', ()
     assert.ok(names.length >= 20, 'L0 行应列出核心模块清单');
   }
   // L4/L3/L2/L1 行中列举的模块也必须真实存在（退役模块不得继续留在分层表）
-  const allowedDirs = ['host', 'app', 'mcp', 'shell', 'client-src'];
+  const allowedDirs = ['host', 'app', 'mcp', 'client-src'];
   for (const line of doc.split('\n')) {
     if (!/^\| \*\*L[0-5] /.test(line)) continue;
     const lastCell = line.split('|').at(-2) ?? '';
     for (const m of lastCell.matchAll(/`([a-z][a-z0-9-]+)`/g)) {
       const name = m[1];
       const exists = allowedDirs.some((d) => existsSync(path.join(ROOT, `${d}/${name}.js`)) || existsSync(path.join(ROOT, `${d}/${name}.mjs`)));
-      assert.ok(exists, `分层表登记的模块 ${name} 在 app/host/mcp/shell/client-src 下均不存在（陈旧文档）`);
+      assert.ok(exists, `分层表登记的模块 ${name} 在 app/host/mcp/client-src 下均不存在（陈旧文档）`);
     }
   }
 });

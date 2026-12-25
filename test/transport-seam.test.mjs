@@ -16,7 +16,7 @@ import {
   TOKEN_QUERY,
 } from '../host/protocol.js';
 import { createTransportSeam, frozenAction, PORT_LIST_ACTION } from '../client-src/lib/transport.js';
-import { createHostBridge } from '../shell/bridge.mjs';
+import { createHostBridge } from './transport-bridge-harness.mjs';
 
 /**
  * U23 传输接缝：冻结契约（a00db21）§4.1 信封、§4.5 首帧与 `since`、§4.8
@@ -26,7 +26,7 @@ import { createHostBridge } from '../shell/bridge.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SEAM_SOURCES = Object.freeze({
   'client-src/lib/transport.js': readFileSync(path.join(ROOT, 'client-src/lib/transport.js'), 'utf8'),
-  'shell/bridge.mjs': readFileSync(path.join(ROOT, 'shell/bridge.mjs'), 'utf8'),
+  'test/transport-bridge-harness.mjs': readFileSync(path.join(ROOT, 'test/transport-bridge-harness.mjs'), 'utf8'),
 });
 
 /**

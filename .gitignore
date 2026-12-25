@@ -57,8 +57,4 @@ Thumbs.db
 .u36-err.txt
 .u36-out.txt
 # 驱动页：window.html 的逐字副本 + boot 脚本，每次运行由 main.mjs 重写
-shell/drive-u36-*.html
-shell/drive-boot.js
-shell/drive-boot.mjs
-shell/drive-seed.html
 

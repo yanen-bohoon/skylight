@@ -11,7 +11,7 @@
  * 启用条件与产品调试能力相同：`SKYLIGHT_DEBUG_SIM=1` **且**显式隔离 `SKYLIGHT_HOME`；
  * 缺一退出码 2。它只读 discovery 文件、不写用户数据、不碰设备/驱动/串口。
  *
- * 用法（由 `scripts/debug-d1/run-d1-e2e.mjs` 以 stdio 拉起，或手动）：
+ * 用法（手动或测试以 stdio 拉起）：
  *   SKYLIGHT_HOME=<隔离根> SKYLIGHT_DEBUG_SIM=1 node scripts/debug-d1/dev-mcp-server.mjs
  */
 

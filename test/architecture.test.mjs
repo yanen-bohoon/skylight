@@ -8,7 +8,6 @@ import {
   LAYER_EDGE_EXEMPTIONS,
   LAYERS,
   MCP_HOST_IMPORTS,
-  SHELL_HOST_IMPORTS,
   callArgsOf,
   compositionRootViolations,
   importSpecifiers,
@@ -20,8 +19,6 @@ import {
   protocolNameViolations,
   resolveImportTarget,
   retiredRpcSurfaceViolations,
-  shellDeviceImportViolations,
-  shellHostImportViolations,
   stringLiterals,
   stripJsComments,
 } from './architecture-guards.mjs';
@@ -115,8 +112,6 @@ const importsOf = (file) => importSpecifiers(readFileSync(file, 'utf8'));
 const hostFiles = () => listSource(path.join(ROOT, 'host'));
 const clientFiles = () => listSource(path.join(ROOT, 'client-src'));
 const scriptFiles = () => listSource(path.join(ROOT, 'scripts'));
-/** U24：壳的四个文件（§2.1）。G1 守的是这半边的依赖方向。 */
-const shellFiles = () => listSource(path.join(ROOT, 'shell'));
 /** U20：stdio 代理（§2.1）。G2 守的是这半边不许绕过动作面。 */
 const mcpFiles = () => listSource(path.join(ROOT, 'mcp'));
 
@@ -678,33 +673,6 @@ test('architecture: a serial-open rule has exactly one home', () => {
 });
 
 /**
- * G1（§2.3）：壳是客户端，不是主机。它只许读两张纯数据表（`host/protocol.js`、
- * `host/operation-result.js`），其余一律走 `shell/bridge.mjs` 与 `app/`。壳一旦能 import
- * 一个服务模块，就多出一条"壳自己也能开设备"的路，F10 立刻失守。
- *
- * 两条判据都在 `architecture-guards.mjs`（`shellHostImportViolations` /
- * `shellDeviceImportViolations`）：说明符先解码再解析成仓库路径，所以 `\u`/`\x` 转义、
- * 常量模板插值、`createRequire`/`getBuiltinModule`、静态 `file:` URL 换写法不会绕过。
- */
-test('G1 shell isolation: shell/ imports only protocol.js and operation-result.js from host/', () => {
-  const offenders = shellFiles().flatMap((file) => shellHostImportViolations(readFileSync(file, 'utf8'), relOf(file)));
-  assert.deepEqual(
-    offenders,
-    [],
-    `the shell reaches the host through shell/bridge.mjs; only ${SHELL_HOST_IMPORTS.join(', ')} may be imported directly`,
-  );
-});
-
-/**
- * 同一条 G1 的第二半：设备能力不许出现在壳里。按**路径里的一段**判，不只认 prefix——
- * `host/serial-transport.js` 与 `host/ssh-backend-transport.js` 都得落网。
- */
-test('G1 shell isolation: shell/ never imports serialport, ssh2, koffi or host/*transport*', () => {
-  const offenders = shellFiles().flatMap((file) => shellDeviceImportViolations(readFileSync(file, 'utf8'), relOf(file)));
-  assert.deepEqual(offenders, [], 'a device path in the shell is a second session path (F10/G1)');
-});
-
-/**
  * G2（§2.3）：stdio 代理是客户端，只许读工具面与两张纯数据表。代理一旦能 import 一个
  * 服务模块，就绕过动作面直接碰设备——`host/mcp-face.js` 是它认识主机的唯一入口。
  * `app/` 不在守卫里：`app/lock.mjs` / `app/launch.mjs` / `app/announce.mjs` 是“拉主机”的
@@ -737,15 +705,14 @@ const appFiles = () => listSource(path.join(ROOT, 'app'));
  * 与转义标识符都能还原；打包面（`client-src/` + `client.js`）额外禁止旧方法方言
  * （`serialLog/session/list` 等 26 个旧端点名）。
  *
- * 扫描面：`app/`、`host/`、`shell/`、`mcp/`、`client-src/` 与 `client.js`。
- * **不含** `scripts/`：那里出现的旧方法名只在本地开发/基准/截图 harness 的 mock 路由表里
- * （`bench-*`、`u36/capture`、`generate-prototypes`）；它们不是进程入口，Electron 打包也只收
- * `scripts/build-client.mjs`。把 `scripts/` 纳入扫描只会把“基准脚本的假宿主”当成生产调用方，
+ * 扫描面：`app/`、`host/`、`mcp/`、`client-src/` 与 `client.js`。
+ * **不含** `scripts/`：那里出现的旧方法名只在本地开发/基准 harness 的 mock 路由表里
+ * （`bench-*`）；它们不是进程入口。把 `scripts/` 纳入扫描只会把“基准脚本的假宿主”当成生产调用方，
  * 对“旧协议不得回生产”这条红线没有增量。变量说明符是静态分析边界：字面量若
  * 以已删模块路径出现仍会被兜底判红，但 `const m='session/'+verb` 这类动态拼接判不了。
  */
 test('architecture: the retired flat /api/serialLog RPC surface stays out of production', () => {
-  const files = [...appFiles(), ...hostFiles(), ...shellFiles(), ...mcpFiles(), path.join(ROOT, 'client.js')];
+  const files = [...appFiles(), ...hostFiles(), ...mcpFiles(), path.join(ROOT, 'client.js')];
   const offenders = [];
   for (const file of files) {
     const relative = relOf(file);
@@ -789,12 +756,12 @@ test('architecture: the packaged client carries no retired serialLog method dial
  * `COMPOSITION_ROOT_DEBT`，每格登记「文件 + 类名 + 构造次数」，条目必须真实
  * 存在且次数一致——多一处是新的第二组合根，少一处是忘了销账。
  *
- * 扫描集是**产品入口与五层**（app/ host/ mcp/ shell/ client-src/），
+ * 扫描集是**产品入口与四层**（app/ host/ mcp/ client-src/），
  * `scripts/` 下的开发基准 harness 不在内（ARCHITECTURE.md 已明示该范围）。
  */
 test('G3 single composition root: only app/ constructs SerialLogService, SshConnectService and SessionRegistry', () => {
   const files = [
-    ...appFiles(), ...hostFiles(), ...mcpFiles(), ...shellFiles(), ...clientFiles(),
+    ...appFiles(), ...hostFiles(), ...mcpFiles(), ...clientFiles(),
   ];
   const offenders = files.flatMap((file) => compositionRootViolations(readFileSync(file, 'utf8'), relOf(file)));
   assert.deepEqual(offenders, [], '两个组合根 = 两份会话表；这三个服务只许在 app/ 里 new');
@@ -810,7 +777,7 @@ test('G3 single composition root: only app/ constructs SerialLogService, SshConn
 
 /** G4 扫的产品代码：五层加开发脚本（`client.js` 是生成物，源在 `client-src/`）。 */
 const PROTOCOL_NAME_SOURCES = () => [
-  ...hostFiles(), ...appFiles(), ...mcpFiles(), ...shellFiles(), ...clientFiles(), ...scriptFiles(),
+  ...hostFiles(), ...appFiles(), ...mcpFiles(), ...clientFiles(), ...scriptFiles(),
 ];
 
 /**
@@ -870,19 +837,19 @@ const DOCUMENTED_HOST_MODULES = Object.freeze([
   'host/host-audit.js',
   'host/client-registry.js',
 ]);
-const DOCUMENTED_TOP_DIRS = Object.freeze(['app/', 'mcp/', 'shell/']);
+const DOCUMENTED_TOP_DIRS = Object.freeze(['app/', 'mcp/']);
 
 /**
- * 分层（§2.1 §2.2）：五个顶层目录各自能依赖谁，写在一张**允许列表**里，例外逐条登记。
+ * 分层（§2.1 §2.2）：四个顶层目录各自能依赖谁，写在一张**允许列表**里，例外逐条登记。
  *
- * 与 G1/G2 不重复：G1/G2 是"某个目标文件"的白名单（壳只许读两张表、代理只许读工具面），
- * 本条是"层与层之间的方向"——壳不许回指 `client-src/`、渲染层不许碰 `shell/main.mjs`、
- * 主机层不许反向依赖客户端。表与例外都在 `architecture-guards.mjs`，夹具走同一条路径。
+ * 与 G2 不重复：G2 是"某个目标文件"的白名单（代理只许读工具面），
+ * 本条是"层与层之间的方向"——主机层不许反向依赖客户端、代理不许越层。
+ * 表与例外都在 `architecture-guards.mjs`，夹具走同一条路径。
  */
-test('LAYERS: app/ host/ mcp/ shell/ client-src/ documented and enforced', () => {
+test('LAYERS: app/ host/ mcp/ client-src/ documented and enforced', () => {
   const files = LAYER_DIRS.flatMap((dir) => listSource(path.join(ROOT, dir)));
   const layersWithFiles = new Set(files.map(relOf).filter((file) => layerOf(file) !== null).map((file) => file.split('/')[0]));
-  assert.deepEqual([...layersWithFiles].sort(), [...LAYER_DIRS].sort(), '五个层都要有文件，否则这一层没被守住');
+  assert.deepEqual([...layersWithFiles].sort(), [...LAYER_DIRS].sort(), '每一层都要有文件，否则这一层没被守住');
 
   const offenders = files.flatMap((file) => layerViolations(readFileSync(file, 'utf8'), relOf(file)));
   assert.deepEqual(
@@ -906,14 +873,14 @@ test('LAYERS: app/ host/ mcp/ shell/ client-src/ documented and enforced', () =>
     }
   }
 
-  // 文档：分层表、8 个新 host 模块、3 个顶层目录、四条守卫都得在 ARCHITECTURE.md 里
+  // 文档：分层表、8 个新 host 模块、2 个顶层目录、三条守卫都得在 ARCHITECTURE.md 里
   const doc = readFileSync(path.join(ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
   for (const dir of LAYER_DIRS) assert.ok(doc.includes(`\`${dir}/\``), `docs/ARCHITECTURE.md 没写 \`${dir}/\` 是哪一层`);
   for (const modulePath of DOCUMENTED_HOST_MODULES) {
     assert.ok(doc.includes(`\`${modulePath}\``), `docs/ARCHITECTURE.md 没登记新模块 ${modulePath}`);
   }
   for (const dir of DOCUMENTED_TOP_DIRS) assert.ok(doc.includes(`\`${dir}\``), `docs/ARCHITECTURE.md 没登记顶层目录 ${dir}`);
-  for (const guard of ['G1', 'G2', 'G3', 'G4']) assert.ok(doc.includes(guard), `docs/ARCHITECTURE.md 没写守卫 ${guard}`);
+  for (const guard of ['G2', 'G3', 'G4']) assert.ok(doc.includes(guard), `docs/ARCHITECTURE.md 没写守卫 ${guard}`);
 });
 
 test('architecture: the documented L0 list matches the real core', () => {
