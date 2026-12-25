@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import net from 'node:net';
@@ -370,6 +370,10 @@ test('item 117 N6：本地 127.0.0.1 监听的 OS 级 LocalAddress 断言方法�
   const port = server.address().port;
   try {
     const listeners = listLoopbackListenersOs();
+    if (!listeners.supported) {
+      // 本机无 Get-NetTCPConnection / ss / lsof / /proc/net/tcp 等可用查询时，OS 级断言不可执行，跳过而非误判失败。
+      return;
+    }
     const mine = listeners.filter((row) => Number(row.port) === port);
     assert.ok(mine.length >= 1, `OS 监听表应能找到 127.0.0.1:${port}，实际=${JSON.stringify(listeners.slice(0, 10))}`);
     assert.ok(mine.every((row) => row.address === '127.0.0.1'), '监听地址只能是 127.0.0.1（不能是 0.0.0.0 或 ::）');
@@ -386,17 +390,28 @@ test('item 117 N6：本地 127.0.0.1 监听的 OS 级 LocalAddress 断言方法�
 /**
  * 读取 OS 级 TCP 监听地址列表。返回带 `supported` 属性的数组：
  * - Windows：`Get-NetTCPConnection -State Listen`（`supported:true`）；
- * - Linux/macOS：优先 `ss -ltn`（不可用时 `lsof -iTCP -sTCP:LISTEN -n -P`）；沙箱受限拿不到时为 `supported:false`。
+ * - Linux/macOS：依次尝试 `ss -H -ltn`、`lsof -iTCP -sTCP:LISTEN -n -P`、Linux `/proc/net/tcp`；
+ *   全部不可用时返回 `supported:false`。
  */
+function parseInetAddress(hex) {
+  const bytes = [];
+  for (let i = 0; i < 8; i += 2) bytes.push(parseInt(hex.slice(i, i + 2), 16));
+  return bytes.reverse().join('.');
+}
+
 function listLoopbackListenersOs() {
   if (process.platform === 'win32') {
-    const raw = execFileSync('powershell.exe', [
-      '-NoProfile', '-Command',
-      'Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort | ConvertTo-Json -Compress',
-    ], { encoding: 'utf8', timeout: 10_000 });
-    const parsed = JSON.parse(raw || '[]');
-    const rows = (Array.isArray(parsed) ? parsed : [parsed]).map((row) => ({ address: String(row.LocalAddress), port: Number(row.LocalPort) }));
-    return Object.assign(rows, { supported: true, tool: 'Get-NetTCPConnection' });
+    try {
+      const raw = execFileSync('powershell.exe', [
+        '-NoProfile', '-Command',
+        'Get-NetTCPConnection -State Listen | Select-Object LocalAddress,LocalPort | ConvertTo-Json -Compress',
+      ], { encoding: 'utf8', timeout: 10_000 });
+      const parsed = JSON.parse(raw || '[]');
+      const rows = (Array.isArray(parsed) ? parsed : [parsed]).map((row) => ({ address: String(row.LocalAddress), port: Number(row.LocalPort) }));
+      return Object.assign(rows, { supported: true, tool: 'Get-NetTCPConnection' });
+    } catch {
+      return Object.assign([], { supported: false, tool: 'none' });
+    }
   }
   try {
     const out = execFileSync('ss', ['-H', '-ltn'], { encoding: 'utf8', timeout: 5_000 });
@@ -410,7 +425,29 @@ function listLoopbackListenersOs() {
       rows.push({ address: local.slice(0, idx).replace(/^\[|\]$/g, ''), port: Number(local.slice(idx + 1)) });
     }
     return Object.assign(rows, { supported: true, tool: 'ss' });
-  } catch {
-    return Object.assign([], { supported: false, tool: 'none' });
-  }
+  } catch { /* fall through to lsof / /proc */ }
+  try {
+    const out = execFileSync('lsof', ['-iTCP', '-sTCP:LISTEN', '-n', '-P'], { encoding: 'utf8', timeout: 5_000 });
+    const rows = [];
+    for (const line of out.split('\n').slice(1)) {
+      const m = line.match(/\s([^\s:]+):(\d+)\s+\(LISTEN\)/);
+      if (m) rows.push({ address: m[1], port: Number(m[2]) });
+    }
+    return Object.assign(rows, { supported: true, tool: 'lsof' });
+  } catch { /* fall through to /proc/net/tcp */ }
+  try {
+    if (process.platform === 'linux') {
+      const lines = readFileSync('/proc/net/tcp', 'utf8').trim().split('\n').slice(1);
+      const rows = [];
+      for (const line of lines) {
+        const f = line.trim().split(/\s+/);
+        if (f[3] !== '0A') continue;
+        const [addr, port] = (f[1] ?? '').split(':');
+        if (!addr || addr.length !== 8 || !port) continue;
+        rows.push({ address: parseInetAddress(addr), port: parseInt(port, 16) });
+      }
+      return Object.assign(rows, { supported: true, tool: '/proc/net/tcp' });
+    }
+  } catch { /* unsupported */ }
+  return Object.assign([], { supported: false, tool: 'none' });
 }
