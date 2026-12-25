@@ -1,0 +1,30 @@
+=== 0.5.0 package & install verification (lifecycle stage1-3 + item117 merged) ===
+
+[Package]
+packageRoot=D:\rune-050-release\明窗 0.5.0 正式包
+package-manifest: version=0.5.0 sourceHead=cc0438f6163d0db1109b4eadb1180f9b572811dd sourceDirty=False fileCount=1054 totalBytes=183522320
+payload exe bytes=52772864 sha256=d80fc293d758a04fb4f8a2ec62cbd8808c146af6c8f104d2693e29eb4944163b
+payload/icon/icon.ico sha256=e46ac652e93a88c25245727f95860c9f297913d0576568d6980c3729630085e4 (expected e46ac652e93a88c25245727f95860c9f297913d0576568d6980c3729630085e4, match=True)
+payload/runtime/node.exe sha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5
+payload VERSION: product=Skylight | version=0.5.0 | sourceHead=cc0438f6163d0db1109b4eadb1180f9b572811dd | sourceDirty=False | builtAt=2026-12-25T09:38:24.7817141+08:00 | nodeVersion=v24.15.0 | nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5 | nodeLicenseSha256=8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c |
+
+[Install verification]
+installed VERSION: product=Skylight | version=0.5.0 | sourceHead=cc0438f6163d0db1109b4eadb1180f9b572811dd | sourceDirty=False | builtAt=2026-12-25T09:38:24.7817141+08:00 | nodeVersion=v24.15.0 | nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5 | nodeLicenseSha256=8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c |
+backup=C:\Users\Administrator\AppData\Local\Programs\Skylight.rune-backup-20261225-093849 exists=True
+backup VERSION: product=Skylight | version=0.5.0 | sourceHead=55e57cd4f1874979f2463450bbe38e623f64af99 | sourceDirty=False | builtAt=2026-12-24T17:17:21.0851696+08:00 | nodeVersion=v24.15.0 | nodeExeSha256=3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5 | nodeLicenseSha256=8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c |
+payload files=1050 installed files=1051
+missing=0 extra=['install-manifest.json'] content_diffs=0
+installed exe sha256=d80fc293d758a04fb4f8a2ec62cbd8808c146af6c8f104d2693e29eb4944163b (match payload=True)
+package rollback.ps1 exists=True
+package uninstall.ps1 exists=True
+backup rollback.ps1 exists=False (note: rollback.ps1 is package-level, see package path)
+package README files count=1
+install-manifest.json exists=True (version=0.5.0, files=1050)
+
+[Shortcuts]
+shortcut exists target=C:\Users\Administrator\AppData\Local\Programs\Skylight\明窗.exe workdir=C:\Users\Administrator\AppData\Local\Programs\Skylight icon=C:\Users\Administrator\AppData\Local\Programs\Skylight\icon\icon.ico,0
+shortcut exists target=C:\Users\Administrator\AppData\Local\Programs\Skylight\明窗.exe workdir=C:\Users\Administrator\AppData\Local\Programs\Skylight icon=C:\Users\Administrator\AppData\Local\Programs\Skylight\icon\icon.ico,0
+
+[Processes after install - untouched]
+proc 33600 node.exe: C:\Users\Administrator\AppData\Local\Programs\Skylight\runtime\node.exe C:\Users\Administrator\AppData\Local\Programs\Skylight\mcp\proxy.mjs --agent-name dsh-desktop
+mingchuang-exe-process-count=0

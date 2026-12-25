@@ -1,0 +1,17 @@
+{
+  "file": "/mnt/d/rune-050-release/明窗 0.5.0 正式包/payload/明窗.exe",
+  "bytes": 52772864,
+  "sha256": "d80fc293d758a04fb4f8a2ec62cbd8808c146af6c8f104d2693e29eb4944163b",
+  "machine": "0x8664",
+  "magic": "0x20b",
+  "subsystem": 2,
+  "subsystemLabel": "GUI",
+  "resourceTypes": [
+    3,
+    14
+  ],
+  "resourceTypesHex": [
+    "0x3",
+    "0xe"
+  ]
+}
