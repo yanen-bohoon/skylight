@@ -33,13 +33,12 @@ test('package.json declares the required bundle, client, exports, and files cont
     'host',
     'scripts',
     'client.js',
-    'cordis.patch.yml',
     'locale/*.json',
-    'docs',
     'icon.svg',
   ]);
 
-  assert.deepEqual(pkg.dsh.bundle, { patch: './cordis.patch.yml' });
+  assert.equal('bundle' in pkg.dsh, false, 'cordis.patch.yml was retired; dsh.bundle.patch must not reference it');
+  assert.ok(!('patch' in pkg.dsh));
 
   assert.equal(pkg.dsh.client.platform, 'web');
   assert.equal(pkg.dsh.client.immediately, true);
@@ -62,20 +61,15 @@ test('package.json declares the required bundle, client, exports, and files cont
   );
 });
 
-test('cordis.patch.yml inserts the serial-log plugin row', () => {
-  const yaml = read('cordis.patch.yml').replace(/\r\n/g, '\n');
-
-  assert.match(yaml, /^- insert:\s*$/m);
-  assert.match(yaml, /^\s+-\s+id: serial-log\s*$/m);
-  assert.match(yaml, /^\s+name: '@local\/dsh-serial-log'\s*$/m);
-  assert.match(
-    yaml,
-    /-\s+id: serial-log\s*\n\s+name: '@local\/dsh-serial-log'/,
-    'the id and name must belong to the same inserted row',
-  );
+test('every declared package file target exists on disk and excludes retired prose', () => {
+  for (const entry of readJson('package.json').files) {
+    const target = path.join(root, entry.split('*')[0]);
+    assert.ok(existsSync(target), `package.json files entry ${entry} must exist`);
+  }
+  assert.equal(existsSync(path.join(root, 'cordis.patch.yml')), false);
 });
 
-test('locale metadata is complete in English and Chinese and points at the detail document', () => {
+test('locale metadata is complete in English and Chinese', () => {
   const locales = {};
 
   for (const locale of ['en', 'zh']) {
@@ -84,12 +78,10 @@ test('locale metadata is complete in English and Chinese and points at the detai
     const meta = readJson(file).meta;
 
     assert.ok(meta && typeof meta === 'object', `${file} must contain a meta object`);
-    for (const field of ['title', 'description', 'detail']) {
+    for (const field of ['title', 'description']) {
       assert.equal(typeof meta[field], 'string', `${file} meta.${field} must be a string`);
       assert.ok(meta[field].trim().length > 0, `${file} meta.${field} must not be empty`);
     }
-    assert.equal(meta.detail, 'docs/DETAIL.md', `${file} meta.detail must point at docs/DETAIL.md`);
-    assert.ok(existsSync(path.join(root, meta.detail)), `${file} meta.detail target must exist`);
 
     locales[locale] = meta;
   }
@@ -115,21 +107,17 @@ test('icon.svg is a small, well-formed SVG asset', () => {
   assert.doesNotMatch(svg, /<script\b/i, 'icon.svg must not contain scripts');
 });
 
-test('docs/DETAIL.md exists and states the read-only port-discovery scope and privacy boundary', () => {
-  const detailPath = path.join(root, 'docs', 'DETAIL.md');
-  assert.ok(existsSync(detailPath), 'docs/DETAIL.md must exist');
-
-  const detail = readFileSync(detailPath, 'utf8');
-  assert.ok(detail.trim().length > 0, 'docs/DETAIL.md must not be empty');
-  assert.match(detail, /read-only/i, 'the document must describe the read-only port discovery');
-  assert.match(detail, /port discovery/i, 'the document must describe port discovery');
-  assert.match(detail, /reconnect/i, 'the document must describe native USB auto-reconnect');
-  assert.match(detail, /sidebar/i, 'the document must describe the sidebar entry');
-  assert.match(detail, /panel/i, 'the document must describe the global panel');
-  assert.match(detail, /empty state/i, 'the document must describe the empty state');
-  assert.match(detail, /not enabled/i, 'the document must state which capabilities are not enabled');
-  assert.match(detail, /privacy/i, 'the document must describe privacy');
-  assert.match(detail, /serial/i, 'the document must describe its serial access scope');
+test('port discovery is read-only: listPorts only enumerates through the injected list callback', async () => {
+  const { listPorts } = await import(pathToFileURL(path.join(root, 'host/port-catalog.js')).href);
+  const calls = [];
+  const ports = await listPorts({
+    list: async () => {
+      calls.push('list');
+      return [{ path: 'COM3', vendorId: '303A', productId: '1001' }];
+    },
+  });
+  assert.deepEqual(calls, ['list']);
+  assert.deepEqual(ports.map((port) => port.path), ['COM3']);
 });
 
 test('index.js exports the connection-injected Host plugin and its apply function', async () => {

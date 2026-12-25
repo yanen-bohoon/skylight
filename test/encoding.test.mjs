@@ -138,7 +138,6 @@ test('.gitattributes 对产物与源码文本真实生效（text + eol=lf）', (
     'scripts/build-client.mjs',
     'host/rpc.js',
     'test/encoding.test.mjs',
-    'README.md',
     'locale/en.json',
     '.gitattributes',
   ];

@@ -1,7 +1,6 @@
 {
   "meta": {
     "title": "dsh-pane",
-    "description": "Every device operation, in plain sight — serial and SSH live inside DSH, with AI and human operating as equals.",
-    "detail": "docs/DETAIL.md"
+    "description": "Every device operation, in plain sight — serial and SSH live inside DSH, with AI and human operating as equals."
   }
 }

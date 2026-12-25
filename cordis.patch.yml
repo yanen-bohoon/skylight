@@ -1,3 +1,0 @@
-- insert:
-    - id: serial-log
-      name: '@local/dsh-serial-log'
