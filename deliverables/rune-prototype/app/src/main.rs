@@ -2633,8 +2633,8 @@ fn open_r3_frame_log(path: &str) -> Option<std::rc::Rc<std::cell::RefCell<R3Fram
     }
 }
 
-/// R1 F5：旧 shell/main.mjs:783-784 BrowserWindow 的 icon 用 shell/icon.png（256×256 位图）。
-const APP_ICON_PNG: &[u8] = include_bytes!("../../../../shell/icon.png");
+/// R1 F5：窗口图标沿用旧版 icon.png（256×256 位图），已随 Rune 资产迁到 app/assets/icon.png。
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
 /// R5 §7：下拉浮层的键盘关闭（Esc）；没有打开的下拉时不消费按键。
 fn escape_dropdown(s: &mut State, ev: &rune::KeyEvent, _tx: &mut rune::Tx) -> bool {

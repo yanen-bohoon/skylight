@@ -16,8 +16,7 @@ if ($LASTEXITCODE) { throw 'Cannot unpack Rune' }
 python "$PSScriptRoot\instrument.py" "$Work\rune"
 if ($LASTEXITCODE) { throw 'Cannot instrument Rune' }
 $app = "$Work\deliverables\rune-prototype\app"
-New-Item -ItemType Directory "$Work\deliverables\rune-prototype","$Work\shell","$Work\build" | Out-Null
-Copy-Item "$root\shell\icon.png" "$Work\shell"
+New-Item -ItemType Directory "$Work\deliverables\rune-prototype","$Work\build" | Out-Null
 Copy-Item "$root\build\icon.ico" "$Work\build"
 Copy-Item "$root\deliverables\rune-prototype\app" $app -Recurse
 $manifest = "$app\Cargo.toml"
