@@ -14,7 +14,6 @@ import { SerialPort } from 'serialport';
 import { SerialLogService } from '../host/serial-service.js';
 import { listPorts } from '../host/port-catalog.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { NEW_SESSION_OPEN_HINT_MS, NEW_SESSION_TEXT, createNewSessionController } from '../client-src/ui/new-session.js';
 
 /**
  * 没有真设备就返回 skip 原因；有设备就返回要打开的端口。
@@ -114,38 +113,13 @@ test('@real-device serial round trip writes and reads back over 60s', async (t) 
   }
 });
 
-test('@real-device slow open over 15s is a hint, not a failure', async (t) => {
+test('@real-device slow open is not capped at 15s', async (t) => {
   const found = await realPortOrSkipReason();
   if (found.skip !== undefined) {
     t.skip(found.skip);
     return;
   }
   const { port } = found;
-
-  // 壳侧 15s 语义（UI §9.2 / R5）先单独钉死：15s 只点亮「仍在打开…」，状态仍是 opening、
-  // failed 恒为 false。计时器注入（`setTimeout`/`clearTimeout` 两个缝），不真等 15s ——
-  // 真等的是下面那段真开。
-  const timers = [];
-  const controller = createNewSessionController({}, {
-    setTimeout: (callback) => {
-      timers.push(callback);
-      return timers.length;
-    },
-    clearTimeout: () => {},
-  });
-  controller.open({});
-  controller.setType('serial');
-  controller.setField('path', port.path);
-  // 乐观行由 `submit()` 落进树；这里只验证计时器语义，所以只挂计时器、不真提交。
-  const opId = 'u35-slow-open';
-  controller.watch(opId);
-  assert.equal(NEW_SESSION_OPEN_HINT_MS, 15_000, '15s 是壳的提示阈值（UI §9.2）');
-  assert.equal(timers.length, 1, 'watch() 必须挂一个提示计时器');
-  for (const fire of timers) fire();
-  // 计时器只写 hint：`state` 仍是 opening，`failed` 恒为 false（15s 不判失败）。
-  assert.equal(NEW_SESSION_TEXT.openingNote, '仍在打开…');
-  controller.settle(opId);
-  controller.dispose();
 
   // 真开：UART 桥/Windows 驱动慢是物理事实（R5），主机侧**没有** 15s 上限——
   // 只有 `waitForDeviceMs` 与总线超时能失败。慢开只要最终开出来就必须是成功。
@@ -163,7 +137,7 @@ test('@real-device slow open over 15s is a hint, not a failure', async (t) => {
     const token = `U35-SLOW-${Date.now()}`;
     await service.write(session.id, `echo ${token}\n`, { scope: GLOBAL_SCOPE });
     await waitFor(() => linesOf(session).some((line) => line.includes(token)), 10_000, `echo of ${token}`);
-    t.diagnostic(`@real-device slow open: port=${port.path} baud=${baudRate} openMs=${openMs} hintMs=${NEW_SESSION_OPEN_HINT_MS}`);
+    t.diagnostic(`@real-device slow open: port=${port.path} baud=${baudRate} openMs=${openMs}`);
   } finally {
     if (session !== undefined) await service.close(session.id, { scope: GLOBAL_SCOPE });
     await service.dispose();

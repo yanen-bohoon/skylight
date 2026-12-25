@@ -7,7 +7,6 @@ import * as face from '../host/mcp-face.js';
 import * as protocol from '../host/protocol.js';
 import { mcpProjectKeyProblem } from '../host/project-scope.js';
 import { SSH_GUARD_RULES } from '../host/ssh-command-guard.js';
-import { CONNECTION_ERROR_INFO } from '../client-src/lib/error-copy.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -17,9 +16,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
  * 2. docs/ARCHITECTURE.md 分层表登记的模块在代码中真实存在（防旧模块名残留）；
  * 3. MCP 工具面 17 个工具与动作面 41 个动作与代码冻结契约一致，所有工具必填 project；
  * 4. docs/MCP-TOOLS.md 中 12 个核心工具小节的参数表与 schema 参数集合一致（参数名不漂移）；
- * 5. 会话/作用域等用户可见标准错误码在客户端 CONNECTION_ERROR_INFO 中有专门条目；
- * 6. README.md 不再宣称已被移除的 presencePolicy / autoReconnect 开关仍生效；
- * 7. 12KB 工具描述预算下 serial_open 的关键语义词不被压缩丢失（盲法消融中 3 个样本出现该回归）。
+ * 5. README.md 不再宣称已被移除的 presencePolicy / autoReconnect 开关仍生效；
+ * 6. 12KB 工具描述预算下 serial_open 的关键语义词不被压缩丢失（盲法消融中 3 个样本出现该回归）。
  */
 
 test('enforced: SSH guard rules are unique and SSH-COMMAND-GUARD.md matches code classes and IDs', () => {
@@ -56,14 +54,14 @@ test('enforced: ARCHITECTURE.md L0/layer tables reference only real modules', ()
     assert.ok(names.length >= 20, 'L0 行应列出核心模块清单');
   }
   // L4/L3/L2/L1 行中列举的模块也必须真实存在（退役模块不得继续留在分层表）
-  const allowedDirs = ['host', 'app', 'mcp', 'client-src'];
+  const allowedDirs = ['host', 'app', 'mcp'];
   for (const line of doc.split('\n')) {
     if (!/^\| \*\*L[0-5] /.test(line)) continue;
     const lastCell = line.split('|').at(-2) ?? '';
     for (const m of lastCell.matchAll(/`([a-z][a-z0-9-]+)`/g)) {
       const name = m[1];
       const exists = allowedDirs.some((d) => existsSync(path.join(ROOT, `${d}/${name}.js`)) || existsSync(path.join(ROOT, `${d}/${name}.mjs`)));
-      assert.ok(exists, `分层表登记的模块 ${name} 在 app/host/mcp/client-src 下均不存在（陈旧文档）`);
+      assert.ok(exists, `分层表登记的模块 ${name} 在 app/host/mcp 下均不存在（陈旧文档）`);
     }
   }
 });
@@ -96,20 +94,6 @@ test('enforced: MCP-TOOLS.md parameter tables for the 12 core tools match inputS
     const missing = [...schemaParams].filter((p) => !docParams.has(p));
     assert.deepEqual(missing, [], `MCP-TOOLS.md ${tool.name} 参数表缺少 schema 参数：${missing.join(', ')}`);
   }
-});
-
-test('enforced: canonical user-facing error codes have panel copy entries', () => {
-  const info = CONNECTION_ERROR_INFO;
-  for (const code of [
-    'session/open-failed', 'session/close-failed', 'session/close-timeout', 'session/closed',
-    'device/offline', 'device/timeout', 'device/ambiguous',
-    'ssh/auth-failed', 'ssh/host-not-found', 'ssh/connection-failed', 'ssh/terminal-open-failed',
-    'ssh/validation-failed', 'terminal/command-blocked',
-  ]) {
-    assert.ok(info[code], `标准错误码 ${code} 必须出现在 CONNECTION_ERROR_INFO，避免退化通用横幅`);
-  }
-  assert.ok(protocol.ACTION_LIST.length > 0 && face.TOOLS.every((t) => t.inputSchema.required.includes('project')));
-  assert.equal(mcpProjectKeyProblem('uncategorized') !== null, true);
 });
 
 test('enforced: README does not advertise removed per-session presencePolicy switch', () => {

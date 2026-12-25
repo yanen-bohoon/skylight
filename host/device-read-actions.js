@@ -3,9 +3,8 @@
  *
  * 这两个名字**不属于** `host/protocol.js` 的公开 41 个动作，也不对应任何 MCP 工具或
  * CLI 命令：它们只在 Host 的 F7 能力声明里以 `entries: ['shell']` 注册，经 `/rpc`
- * 的壳专用分派口执行。渲染层的设备状态模型与 Host 的能力声明必须读同一份名字，
- * 所以常量放在这个 L0 纯数据模块里，由 `scripts/build-client.mjs` 内联进 `client.js`
- * （与 `host/protocol.js` 同一套共享内核规则：client-src 只许 import 白名单里的 host 模块）。
+ * 的壳专用分派口执行。前端（Rune 壳）与 Host 的能力声明必须读同一份名字，
+ * 所以常量放在这个 L0 纯数据模块里。
  *
  * L0：零 import、零副作用。
  */

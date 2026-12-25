@@ -12,8 +12,10 @@ import {
 import { ACTION_LIST, ACTION_NAMES, CLIENT_KINDS } from '../host/protocol.js';
 import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
+
+/** 冻结动作名：`ports.list` 是 RETIRED 族的第一个动作。 */
+const PORT_LIST_ACTION = ACTION_NAMES.RETIRED[0];
 import { TOOL_ACTIONS, TOOL_NAMES, TOOLS } from '../host/mcp-face.js';
-import { PORT_LIST_ACTION } from '../client-src/lib/transport.js';
 
 /**
  * F7 契约（item 103）：`defineCapability` / `defineDriver` 的完整性校验、装配期

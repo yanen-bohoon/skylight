@@ -5,8 +5,6 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLIENT_REGIONS } from '../scripts/build-client.mjs';
-import { ESP_LOG_SOURCE } from '../scripts/sync-esp-log.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CRLF = Buffer.from([0x0d, 0x0a]);
@@ -96,61 +94,19 @@ function isBinary(relative) {
   return readBytes(relative).subarray(0, 8000).includes(0);
 }
 
-test('client.js 工作区副本无 BOM、无 NUL、不用 CRLF', () => {
-  const bytes = readBytes('client.js');
-
-  assert.equal(
-    bomOf(bytes),
-    null,
-    `client.js 带 ${bomOf(bytes)} BOM：构建修不了编码问题，先 git restore -- client.js 取回快照再重跑构建`,
-  );
-  assert.equal(
-    bytes.includes(0),
-    false,
-    'client.js 含 NUL 字节（多半是 UTF-16）：构建修不了编码问题，先 git restore -- client.js 取回快照再重跑构建',
-  );
-  assert.equal(
-    bytes.includes(CRLF),
-    false,
-    'client.js 含 CRLF：这类行尾问题跑 node scripts/build-client.mjs 会按 LF 重写',
-  );
-  // 成对的 CRLF 挡不住孤立 CR：CR-only 的客户副本 includes(CRLF) 为 false，守卫会绿，
-  // 而构建会因为找不到 region 标记直接抛错，所以「CR 必须紧跟 LF」也单独扫一遍。
-  const loneCr = [];
-  for (let i = 0; i < bytes.length; i += 1) {
-    if (bytes[i] === 0x0d && bytes[i + 1] !== 0x0a) loneCr.push(i);
-  }
-  assert.equal(
-    loneCr.length,
-    0,
-    `client.js 有 ${loneCr.length} 处孤立 CR（首个在偏移 ${loneCr[0]}）：多半是编辑器按 CR 存盘，git restore -- client.js 取回快照再重跑构建`,
-  );
-});
-
-// 会被内联进 client.js 的共享内核都要查：client-src 走生成区、host 里有 @esp-log 的来源和两个生成区来源。
-// host 漏掉时，host/esp-log.js 的 BOM 会被原样内联到产物中部，首字节断言抓不到。
-test('会被内联进产物的源文件无 BOM（client-src / scripts / host）', () => {
-  const files = ['client-src', 'scripts', 'host'].flatMap(dir => sourceFiles(dir));
-  const scanned = new Set(files);
-
-  for (const region of CLIENT_REGIONS) {
-    assert.ok(scanned.has(region.file), `生成区来源 ${region.file} 不在 BOM 扫描范围内，新增 region 时扫描目录要跟着改`);
-  }
-  const espLog = path.relative(root, ESP_LOG_SOURCE).split(path.sep).join('/');
-  assert.ok(scanned.has(espLog), `@esp-log 的来源 ${espLog} 不在 BOM 扫描范围内`);
-
+test('源码无 BOM（scripts / host）', () => {
+  const files = ['scripts', 'host'].flatMap(dir => sourceFiles(dir));
   const offenders = files
     .map(relative => ({ relative, bom: bomOf(readBytes(relative)) }))
     .filter(entry => entry.bom !== null)
     .map(entry => `${entry.relative} (${entry.bom})`);
 
-  assert.deepEqual(offenders, [], `这些源文件带了 BOM，会被原样内联进 client.js：${offenders.join(', ')}`);
+  assert.deepEqual(offenders, [], `这些源文件带了 BOM：${offenders.join(', ')}`);
 });
 
 test('.gitattributes 对产物与源码文本真实生效（text + eol=lf）', () => {
   const samples = [
-    'client.js',
-    'scripts/build-client.mjs',
+    'scripts/serial-cli.mjs',
     'host/actions.js',
     'test/encoding.test.mjs',
     'README.md',
@@ -219,16 +175,3 @@ test('被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 C
 
   assert.deepEqual(offenders, [], `这些文本文件入库的行尾不是纯 LF：\n  ${offenders.join('\n  ')}`);
 });
-
-// Node 的默认写盘编码本来就是 utf8，这个参数在运行时行为上分不出来（评审的 M6 变异全绿就是这个原因），
-// 所以只能锁源码文本：这里锁的是「显式」这个需求本身，不是某一行字的排版。
-test('build-client.mjs 写 client.js 时显式指定 utf8', () => {
-  const source = readFileSync(path.join(root, 'scripts/build-client.mjs'), 'utf8');
-  const writes = source.match(/fs\.writeFileSync\([^)]*clientPath[^)]*\)/g) ?? [];
-
-  assert.equal(writes.length, 1, `应当恰好有 1 处写 client.js，实测 ${writes.length} 处`);
-  assert.match(writes[0], /'utf8'/, `写盘调用没有显式编码：${writes[0] ?? '(未匹配到)'}`);
-});
-
-// 构建产物与 client.js 中生成区、@esp-log 块是否一致，已分别由
-// test/client-src-drift.test.mjs 与 test/esp-log-drift.test.mjs 覆盖，这里不再重写一遍。

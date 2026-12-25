@@ -305,11 +305,11 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 
 既有字段（`data.lines`、`snapshot.lines`/`droppedLines`、`stats.*`、`state.*`）语义一个都没动；`stats.droppedLines` 仍然是环形缓冲丢的行，`streamDroppedLines` 是显示层丢的行，两件事不混，归档/行落盘的 `dropped` 帧与 `droppedLines` 也不会把显示丢弃算进去。正常速率（未越过 socket 1 MiB 高水位）下帧数与改前相同——计数只是字段，不发额外的帧；只有慢消费者才进入待发队列，超过待发上限时按连接显式裁剪（可合帧），占用有上限。
 
-可复核口径（评审 S6）：`node scripts/bench-stream-backpressure.mjs` 的 `normalRate` 段里，150 行/秒、7 行/帧、跑 3 s，每个 `data` 帧各发一次，`sent = 1 个订阅快照 + data 帧数 + 1 个 `stats` 心跳`（不发额外帧；定时器实测帧数随机器速度略有差异）；同段还打印 `notices`/`silentNotices`（都应为 0）与 `bufferedMiB`。换成改前的 `host/stream.js` 跑同一输入，帧型序列相同（唯一差异是 5 个新增字段）。
+可复核口径（评审 S6）：当时的 `normalRate` 段（150 行/秒、7 行/帧、跑 3 s，每个 `data` 帧各发一次）核到 `sent = 1 个订阅快照 + data 帧数 + 1 个 `stats` 心跳`（不发额外帧；定时器实测帧数随机器速度略有差异），`notices`/`silentNotices` 均为 0；该基准脚本已随旧客户端渲染层删除。换成改前的 `host/stream.js` 跑同一输入，帧型序列相同（唯一差异是 5 个新增字段）。
 
 ### 客户端怎么「一定」发现：两个判据，互不依赖
 
-**(a) 有帧 → 用累计计数算缺口。** 客户端把相邻两帧相减（`client-src/model/serial-log-model.js` 的 `#trackStreamAccounting`）：
+**(a) 有帧 → 用累计计数算缺口。** 客户端把相邻两帧相减：
 
 ```
 丢弃行数 = 本帧.streamLines - 上一帧.streamLines - 本帧.lines.length
@@ -322,7 +322,7 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 - 判据：`state === 'connected'` 且距最后一帧 ≥ **3 s**（`STREAM_SILENT_TIMEOUT_MS`）→ 显示「数据流已中断 N 秒」。
 - 为什么是 3 s：Host 连接期间每秒一帧 `stats`，串口空闲也发；3 s 等于连丢 3 个心跳，比一次长重绘（渲染预算是 200 行量级、最坏百毫秒）宽得多，又能赶在用户以为「日志只是没输出」之前点名。判据跑在 1 s ticker 上，所以提示最初出现在 3–4 s（实测 3.06 s）。
 - 任何一帧到达（`data`/`stats`/`snapshot`/`state`）就立刻收掉这条提示；`state` 不是 `connected`（等待设备、重连中、已断开）时不计静默，避免把「预期离线」误报成卡死。
-- 实测：150 行/秒 + 每秒心跳连续 3.6 s，`streamSilentMs` 始终 0、提示 0 条（`test/stream-gap-client.test.mjs` 有回归用例）。
+- 实测：150 行/秒 + 每秒心跳连续 3.6 s，`streamSilentMs` 始终 0、提示 0 条（客户端回归用例已随旧渲染层删除）。
 
 ### 三条提示：语义不同，可以同时出现
 
@@ -355,8 +355,8 @@ host remember [--path exe] [--yes] [--ask always] 记住路径；静默自动启
 > `runtime\node.exe` 拉起的 Host；正式包、安装/卸载/回滚与隔离验证见
 > `deliverables/rune-prototype/scripts/b7-*` 与 `deliverables/rune-prototype/evidence/b7/`。
 > `npm start` 已改为 `cargo run` 直接开发期启动 Rune；旧 Electron 壳（`shell/`、`electron`
-> devDependency、ensure-electron 与 Electron 专项测试/一次性脚本）已整体删除；`client-src/` →
-> `client.js` 渲染层仍在。
+> devDependency、ensure-electron 与 Electron 专项测试/一次性脚本）与旧客户端渲染层
+> （`client-src/`、`client.js`、构建/基准脚本及其专项测试）均已整体删除。
 
 Skylight 是独立设备工作台：桌面壳（Rune）+ 主机（Node）+ 内置 MCP 服务器。直接安装运行即可，不依赖其他宿主，也不需要作为插件安装。
 
@@ -469,15 +469,13 @@ node mcp/proxy.mjs
 ## 架构
 
 - **主机**（`app/` 组合根 + `host/`，Node ESM）拥有全部串口与 SSH 访问：端口目录、会话注册表、传输、SSH PTY、归档、动作面（41 个动作）、事件面（15 个事件）、主机审计、MCP 工具面（12 个工具）。
-- **客户端**两侧：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）、渲染层 `client-src/` → 构建进单文件 `client.js`（只做展示与交互）；桌面壳为 Rune（`明窗.exe`），负责发现/拉起主机、开窗、转发。
-- 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「四个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/`、`client-src/` 只能按允许列表依赖，例外逐条登记。守卫 G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
-- 两半共享的纯模块走“生成区”：`scripts/build-client.mjs` 把 `client-src/**` 与 `host/protocol.js` 等白名单模块内联进 `client.js` 的标记区；`scripts/sync-esp-log.mjs` 把 `host/esp-log.js` 内联并做哈希漂移检查。
-- 构建产物的编码与行尾已钉死：`scripts/build-client.mjs` 按 UTF-8 / LF 显式写出 `client.js`；`.gitattributes` 把**全部**被跟踪文件按类型分开钉住——179 个文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`host/**`、`test/**`、`client-src/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`package.json`、`package-lock.json`、`icon.svg`），2 张 png 标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。字节层面另有断言守 `client.js` 工作副本无 BOM、无 NUL、无 CRLF、无孤立 CR。
+- **调用方**：stdio 代理 `mcp/`（只读工具面与两张纯数据表，全部调用打到 `POST /rpc`）；桌面壳为 Rune（`明窗.exe`），负责发现/拉起主机、开窗、转发。旧客户端渲染层 `client-src/`、`client.js` 已删除。
+- 分层与依赖方向按 `docs/ARCHITECTURE.md` 的「三个交付目录」走：`app/` 是唯一组合根，`host/` 只依赖自己，`mcp/` 只能按允许列表依赖，例外逐条登记。守卫 G2（代理隔离）、G3（单一组合根）、G4（动作名/事件名唯一来源）与 `LAYERS` 全部在 `test/architecture.test.mjs` 里，判据在 `test/architecture-guards.mjs`，红证在 `test/architecture-guard-mutations.test.mjs`。
+- `.gitattributes` 把**全部**被跟踪文件按类型分开钉住——文本文件 `text eol=lf`（`*.js`、`*.mjs`、`*.md`、`locale/*.json` 按通配全仓匹配，`host/**`、`test/**` 都在内，再逐条点名 `.gitattributes`、`.gitignore`、`package.json`、`package-lock.json`、`icon.svg`），图片标 `binary`。这里**不写** `* text=auto`：实测上了它同样是 0 个文件变更、同样要全仓重新检出，却把「哪个是二进制」交给 git 的内容嗅探；改成 `test/encoding.test.mjs` 的守卫去堵「新增文件类型忘了钉」——用 `git check-attr` 批量断言每个文本文件 `text=set` 且 `eol=lf`、每个二进制 `text`/`diff` 都是 `unset`，并用 `git ls-files --eol` 断言仓库里存的行尾是纯 LF（连单 CR 也算），忘了钉就是 `npm test` 红。
 - `.gitattributes` 的改动只对**下一次检出**生效：已经存在的旧工作副本不会被自动改写，每台机器/每个工作区要把**还停在 CRLF 的工作副本先删掉再检出**（本卡钉住的是这 4 个：`.gitignore`、`icon.svg`、`package.json`、`package-lock.json`；更早的检出里可能不止这几个，下面的命令会自己列全）。注意：单独跑 `git checkout -- <文件>` **不会生效**（`git checkout -f --`、`git restore --`、`git checkout-index -f --` 同样不会）——归一化后工作副本与索引内容等价，git 认为不需要重写文件；实测 `icon.svg` 是 607 字节，删掉再检出才落成 601 字节，差的正是 6 个 CRLF 的 `\r`。可直接复制（PowerShell，每个检出各跑一次，先确认列出的文件上没有你自己的未提交改动）：
   `git ls-files --eol | Select-String 'w/crlf' | ForEach-Object { $_.Line.Split([char]9)[1] } | ForEach-Object { Remove-Item -LiteralPath $_; git checkout -- $_ }`
   重检出的目的**不是**消除 diff：属性生效**之后** `git status` / `git diff` 本来就是干净的（CRLF 工作副本经归一化后与索引等价，实测那 4 个文件 `git diff` 为空），重检出是为了把这些文件的**字节**换成 LF，好让 `npm publish` 之类直接按字节读工作副本的工具拿到 LF。历史上那种「整文件噪声 diff」是属性生效**之前**（索引里存的就是 CRLF）的症状。
-- 产物写坏了怎么修，按三种情况分：① 行尾（工作副本是 CRLF）——跑一次 `node scripts/build-client.mjs` 就归一回 LF；② UTF-8 BOM、③ UTF-16——构建**修不了**编码，会直接报 `client.js 不是 UTF-8 文本（检测到 … BOM）`，要用 `git restore -- client.js` 从 git 取回快照（或手动转成无 BOM 的 UTF-8）再重跑构建。发现方式都是 `npm test` 里 `test/encoding.test.mjs` 那条约红；`.gitattributes` 生效之前就已检出的旧工作副本会先红一次，跑一次构建或 `git restore` 即自愈。本卡之后 `git restore -- client.js` 是安全的（`eol=lf` 让它落成 LF）；历史上出现整文件噪声 diff 是因为当时没有这条规则。
-- 测试覆盖单元、Host RPC、Client 渲染、架构守卫、生成区漂移、编码/行尾与字节级一致性。
+- 测试覆盖单元、Host RPC、架构守卫、编码/行尾与字节级一致性。
 
 ## 开发
 
@@ -485,14 +483,8 @@ node mcp/proxy.mjs
 # 全部测试
 npm test
 
-# 改了 client-src 后重建 client.js（不要手改生成区）
-node scripts/build-client.mjs
-
-# 改了 host/esp-log.js 后同步两半并校验
-node scripts/sync-esp-log.mjs
-
-# 慢显示消费者/断流实测：停摆 → 高水位后显式裁剪 → 恢复（真 host/stream.js + 真 client.js，消费者是模拟的）
-node scripts/bench-stream-backpressure.mjs
+# 串口帧率基准（真 host/stream.js）
+node scripts/bench-serial-frame-rate.mjs
 ```
 
 调试正在运行的主机（地址与 token 在 `%LOCALAPPDATA%\skylight-cli\cli-<pid>-*.json`；老宿主仍在 `%TEMP%\skylight-cli.json`）：
@@ -508,11 +500,10 @@ node scripts/serial-cli.mjs status --dsh-session <session-id>
 - **Host 侧 `service.close()`**：量的是「关闭动作本身」多久（脚本先退订再关闭，客户端不参与）。修复前 **0.59–0.74 ms**、修复后 **0.54–0.98 ms**，两批区间重叠、**没有可分辨差别**；它说不了任何关于「点一下要等多久」的事。
 - **用户点「断开」**：代价是「点击排队（等一次在飞的重绘）+ 点击回调里同步重建快照并立即重绘」。渲染预算合入前是**排队 p95 46 ms（最坏 105 ms）+ 同步 60–88 ms**；`5245894` 之后是**排队 p95 17.2–18.6 ms + 同步 1.9–3.1 ms**。
 
-复跑上面两行（不需要真机：假 socket + 真实 `client.js` + 真实面板树）：
+复跑上面两行（不需要真机；点击延迟脚本已随旧客户端渲染层删除，帧率脚本仍在）：
 
 ```powershell
 node scripts/bench-serial-frame-rate.mjs 6 0.65          # 帧率 + Host 侧 closeMs
-node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeSession 同步段
 ```
 
 逐次实测、复现步骤与限制（不含浏览器 layout/paint、未接真机）写在**本机笔记** `docs/SERIAL-FLOOD-DISCONNECT-METRICS.md` 里。注意 `docs/*` 被 `.gitignore` 忽略，那份笔记**不进版本库**，只留在写它的机器上——能随仓库走、供后人查阅的是本节。
@@ -525,7 +516,6 @@ node scripts/bench-serial-click-latency.mjs 4 900 1000   # 点击排队 + closeS
 - 硬件验收矩阵（ESP32-S3 双 USB、C3、CP2102、CH340、FTDI、Windows 10/11、热插拔、1 MB/s 长稳）尚未全部跑完。
 - 二进制录制与 panic 地址解码未启用。
 - 动作栏换行在挂载时量一次、之后靠 `ResizeObserver` 跟随 pane 宽度：**没有尺寸观察器能力的宿主需重新渲染一次才恢复**（宿主拖侧栏 / 窗口变窄后，英文 380–419 与分栏窄栏会保持被裁，切语言包、切分栏或收起 rail 后自动补上）。
-- 动作栏的卸载清理依赖宿主 React ≥19 的 `ref` cleanup：宿主退到 React 18 或更老时卸载不会回调 ref 返回值，`ResizeObserver` 不再断开（观察器数量随开关会话线性增长、已卸载的动作栏仍被持有，且不报错）。发现办法：跑 `test/client.test.mjs` 的 `unmounting an action row disconnects its ResizeObserver and forgets the node`，或在浏览器里数 `ResizeObserver` 的 `disconnect` 次数（每次卸载应 +1）；宿主仍是 18 时需改成「可遍历集合 + effect cleanup」兜底。
 
 ## 状态
 

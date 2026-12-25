@@ -16,7 +16,6 @@
     "budget:debug": "node scripts/debug-five/budget.mjs",
     "grant:debug": "node scripts/debug-five/grant.mjs",
     "demo:agent-loop": "node demo/agent-loop/run.mjs",
-    "bench:log-render": "node scripts/bench-log-render.mjs",
     "start": "cargo run --manifest-path deliverables/rune-prototype/app/Cargo.toml --target-dir D:/rune-target",
     "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1"
   },
@@ -43,10 +42,5 @@
     "serialport": "^13.0.0",
     "ssh2": "^1.17.0",
     "ws": "^8.23.1"
-  },
-  "devDependencies": {
-    "jsdom": "^25.0.1",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
   }
 }

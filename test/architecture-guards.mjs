@@ -366,8 +366,8 @@ export function latestSerialSessionViolations(source) {
 const ROOT = path.resolve(import.meta.dirname, '..');
 const toPosix = (value) => value.split(path.sep).join('/');
 
-/** 顶层的四个交付目录（§2.1）。`scripts/`、`test/` 与根文件不在这张分层表里。 */
-export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'client-src']);
+/** 顶层的三个交付目录（§2.1）。`scripts/`、`test/` 与根文件不在这张分层表里。 */
+export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp']);
 
 /**
  * 分层表（§2.1 §2.2）：目录 → **允许 import 的目录**。
@@ -375,13 +375,12 @@ export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'client-src']);
  * 允许列表，不是禁用列表：新目录不登记就没有调用方可以 import 它，未登记的相对 import
  * 一律算越界；本表之外的例外逐条写进 `LAYER_EDGE_EXEMPTIONS`，加一格就是一次显式声明。
  *
- * `app/` 是 L5 组合根，按定义「什么都可以 import」；其余三层按层序单向依赖。
+ * `app/` 是 L5 组合根，按定义「什么都可以 import」；其余两层按层序单向依赖。
  */
 export const LAYERS = Object.freeze({
-  'app/': Object.freeze(['app/', 'host/', 'mcp/', 'client-src/']),
+  'app/': Object.freeze(['app/', 'host/', 'mcp/']),
   'host/': Object.freeze(['host/']),
   'mcp/': Object.freeze(['mcp/', 'host/', 'app/']),
-  'client-src/': Object.freeze(['client-src/', 'host/']),
 });
 
 /**

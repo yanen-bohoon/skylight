@@ -73,6 +73,9 @@ test('B7: package scripts and files never lead back to the retired Electron fron
   assert.doesNotMatch(hostEntry, /import\(\s*['"]electron['"]\s*\)/, 'app/main.mjs 不得再动态 import electron');
   assert.match(hostEntry, /from\s+['"]\.\/window-show\.mjs['"]/, 'app/main.mjs 的窗口去抖实现应来自 app/window-show.mjs');
   assert.equal(existsSync(path.join(root, 'shell')), false, '旧 Electron shell/ 目录已随 Rune 切换删除，不得回流');
+  assert.equal(existsSync(path.join(root, 'client-src')), false, '旧 Web 渲染层 client-src/ 已删除，不得回流');
+  assert.equal(existsSync(path.join(root, 'client.js')), false, '旧 Web 渲染产物 client.js 已删除，不得回流');
+  assert.equal(existsSync(path.join(root, 'scripts/build-client.mjs')), false, 'client.js 构建脚本已删除，不得回流');
 });
 
 

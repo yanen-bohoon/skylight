@@ -22,7 +22,6 @@ import {
   stringLiterals,
   stripJsComments,
 } from './architecture-guards.mjs';
-import { renderRegion } from '../scripts/build-client.mjs';
 import { ACTION_LIST, ACTION_NAMES, EVENT_NAMES } from '../host/protocol.js';
 import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
@@ -68,25 +67,6 @@ const L0_MODULES = Object.freeze([
   'host/device-read-actions.js',
 ]);
 
-/**
- * Host modules the Client half is allowed to import by source path. Growing
- * this list is an architecture decision: update docs/ARCHITECTURE.md with it.
- *
- * `host/terminal-keys.js` is here because it is a generated region, not a Host
- * module the Client reaches into: the build inlines it into `client.js`, so the
- * import is stripped exactly like a `client-src` one.
- */
-const SHARED_KERNEL = Object.freeze([
-  'host/esp-log.js',
-  'host/terminal-keys.js',
-  'host/project-scope.js',
-  'host/stream-paths.js',
-  // U23：传输接缝与壳桥接共读冻结常量（动作名/事件名/信封/端点），见 §2.1 §2.2。
-  'host/protocol.js',
-  // 阶段 4：壳侧设备读取动作名与 Host 能力声明共读（L0 纯数据；不是公开动作表）。
-  'host/device-read-actions.js',
-]);
-
 const toPosix = (value) => value.split(path.sep).join('/');
 const relOf = (absolute) => toPosix(path.relative(ROOT, absolute));
 
@@ -110,7 +90,6 @@ function listSource(dir, extensions = /\.(js|mjs)$/) {
 const importsOf = (file) => importSpecifiers(readFileSync(file, 'utf8'));
 
 const hostFiles = () => listSource(path.join(ROOT, 'host'));
-const clientFiles = () => listSource(path.join(ROOT, 'client-src'));
 const scriptFiles = () => listSource(path.join(ROOT, 'scripts'));
 /** U20：stdio 代理（§2.1）。G2 守的是这半边不许绕过动作面。 */
 const mcpFiles = () => listSource(path.join(ROOT, 'mcp'));
@@ -125,23 +104,6 @@ test('architecture: host/ never imports client-src/', () => {
     }
   }
   assert.deepEqual(offenders, [], 'the Host half owns the capability and must not depend on the UI');
-});
-
-test('architecture: client-src/ reaches host/ only through the shared kernel', () => {
-  const offenders = [];
-  for (const file of clientFiles()) {
-    for (const spec of importsOf(file)) {
-      if (!spec.startsWith('.')) continue;
-      const target = relOf(path.resolve(path.dirname(file), spec));
-      if (!target.startsWith('host/')) continue;
-      if (!SHARED_KERNEL.includes(target)) offenders.push(`${relOf(file)} -> ${target}`);
-    }
-  }
-  assert.deepEqual(
-    offenders,
-    [],
-    `allowed shared kernel: ${SHARED_KERNEL.join(', ')}; add to the list and to docs/ARCHITECTURE.md if this is deliberate`,
-  );
 });
 
 test('architecture: the L0 core imports only other L0 modules', () => {
@@ -171,68 +133,6 @@ test('architecture: scripts/ never imports client-src/', () => {
   assert.deepEqual(offenders, [], 'build scripts read files; they do not link the two halves');
 });
 
-test('architecture: every client-src module is registered in the build REGIONS table', () => {
-  const buildScript = readFileSync(path.join(ROOT, 'scripts/build-client.mjs'), 'utf8');
-  const unregistered = clientFiles()
-    .map(relOf)
-    .filter((modulePath) => !buildScript.includes(`'${modulePath}'`));
-  assert.deepEqual(unregistered, [], 'a module that is not registered never reaches client.js');
-});
-
-/**
- * U23：传输接缝是 C 层的普通生成区（依据是 `scripts/build-client.mjs` 的 `CLIENT_REGIONS`，
- * 不是模块自己说了算）。登记了却没人重建 `client.js` 时两半会各跑各的——生成区守卫
- * （`test/client-src-drift`）发现不了的正是"源码有了、产物没有"这一步。
- */
-test('REGIONS: client-src/lib/transport.js is registered and client.js is regenerated', () => {
-  const buildScript = readFileSync(path.join(ROOT, 'scripts/build-client.mjs'), 'utf8');
-  const regions = [...buildScript.matchAll(/id: '([^']+)',\s*\n\s*file: '([^']+)'/g)]
-    .map((match) => ({ id: match[1], file: match[2] }));
-  const seam = regions.filter((region) => region.file === 'client-src/lib/transport.js');
-  assert.equal(seam.length, 1, 'client-src/lib/transport.js must be a build region exactly once');
-
-  const bundle = readFileSync(path.join(ROOT, 'client.js'), 'utf8').replace(/\r\n/g, '\n');
-  assert.ok(
-    bundle.includes(`    // @client-src:${seam[0].id}\n`),
-    `client.js has no open marker for ${seam[0].id}: run node scripts/build-client.mjs`,
-  );
-  // 重建的判据是体积不是形状：生成区里必须真的装着接缝的实现，而不只是一个空壳。
-  const rendered = renderRegion(readFileSync(path.join(ROOT, seam[0].file), 'utf8'));
-  assert.ok(rendered.length > 40, 'the seam must be a real module, not a stub');
-  for (const line of rendered) {
-    assert.ok(bundle.includes(`${line}\n`), `client.js is stale: missing "${line.trim().slice(0, 60)}"`);
-  }
-});
-
-/**
- * U23：`host/protocol.js` 是壳、代理、主机、渲染层共读的唯一一份常量表，进 `SHARED_KERNEL`
- * 是这次唯一的放宽。第二条断言守的是"放宽只有这一格"：`client-src` 对 `host/` 的 import
- * 恰好是内核全集，且每个都被构建内联——再长出第二个 `host/` 依赖就会红。
- */
-test('SHARED_KERNEL: host/protocol.js added, client-src imports nothing else from host/', () => {
-  assert.ok(SHARED_KERNEL.includes('host/protocol.js'), 'add host/protocol.js to SHARED_KERNEL');
-
-  const imported = new Set();
-  for (const file of clientFiles()) {
-    for (const spec of importsOf(file)) {
-      if (!spec.startsWith('.')) continue;
-      const target = relOf(path.resolve(path.dirname(file), spec));
-      if (target.startsWith('host/')) imported.add(target);
-    }
-  }
-  // host/ 必须恰好等于内核：多一格就是第二个依赖；少一格说明 import 被剥掉、符号从
-  // 别处借来的（导出下游误判），那种情况这里直接点名。
-  // `host/stream-paths.js` 是唯一例外：`host/protocol.js` 原样转出它，且是唯一入口——
-  // 两边共读同一份路径（§2.1），任何 client-src 模块写的都是 `from '../host/protocol.js'`。
-  const KERNEL_ENTRY = new Set(['host/protocol.js']);
-  const missing = SHARED_KERNEL.filter((modulePath) => !imported.has(modulePath) && ![...KERNEL_ENTRY]
-    .some((entry) => imported.has(entry) && importsOf(path.join(ROOT, entry)).some((spec) => relOf(path.resolve(ROOT, path.dirname(entry), spec)) === modulePath)));
-  assert.deepEqual(missing, [], `these kernel modules are in SHARED_KERNEL but nobody imports them: ${missing.join(', ')}`);
-  const extra = [...imported].filter((modulePath) => !SHARED_KERNEL.includes(modulePath));
-  assert.deepEqual(extra, [], 'client-src reaches host/ only through the shared kernel');
-  assert.ok(imported.has('host/protocol.js'), 'the seam must reach the kernel through host/protocol.js');
-});
-
 test('architecture: host/ never imports scripts/', () => {
   const offenders = [];
   for (const file of hostFiles()) {
@@ -243,116 +143,6 @@ test('architecture: host/ never imports scripts/', () => {
     }
   }
   assert.deepEqual(offenders, [], 'product code must not depend on development scripts');
-});
-
-/**
- * The Client half shares one factory scope, so a region can read another
- * region's symbol without importing it and nothing complains. This rebuilds the
- * dependency graph from the sources and requires every borrowed name to be
- * imported, which is what makes the graph readable and the modules testable on
- * their own.
- */
-const AMBIENT_REGION = 'client-src/lib/ui-runtime.js';
-
-/**
- * U23：生成区里「看起来像这个名字、其实不是这个名字」的用法。
- *
- * 守卫按裸词判借名，而会话记录本来就有 `transport` 字段（`record.transport === 'ssh'`），
- * 于是接缝一旦导出一个叫 `transport` 的函数，这些字段就会记到它头上。这里删掉的是
- * **属性/键用法**（`.transport`、`{ transport: … }`、`'data-dsl-transport'`），留下的
- * 才是真引用；任何一处真的把接缝函数当变量用，仍然会被判为"没 import"。
- */
-const NOT_A_REFERENCE = Object.freeze({
-  'lib/transport': new Set(['transport']),
-  'model/serial-log-history-store': new Set(['transport']),
-  'model/serial-log-device-store': new Set(['transport']),
-  'model/serial-log-model': new Set(['transport']),
-  // 阶段 4：设备模型里的 `transport` 只出现在既有错误码字面量 `transport/rpc-failed`。
-  'model/device-status-model': new Set(['transport']),
-});
-
-const KEYWORDS = new Set(('await async break case catch class const continue debugger default delete do else export ' +
-  'extends false finally for from function get if import in instanceof let new null of return set static super switch ' +
-  'this throw true try typeof undefined var void while with yield').split(' '));
-
-const GLOBALS = new Set(('Array ArrayBuffer BigInt Boolean Buffer CustomEvent DataView Date Error Event Float64Array ' +
-  'Function Headers Infinity Intl JSON KeyboardEvent Map Math MouseEvent MutationObserver NaN Number Object Promise Proxy ' +
-  'RangeError Reflect RegExp Request ResizeObserver Response Set String Symbol TextDecoder TextEncoder TypeError URL ' +
-  'URLSearchParams Uint8Array WeakMap WeakSet WebSocket alert atob btoa cancelAnimationFrame clearInterval clearTimeout ' +
-  'confirm console crypto decodeURIComponent document encodeURIComponent fetch getComputedStyle globalThis isFinite ' +
-  'isNaN localStorage matchMedia navigator parseFloat parseInt performance process prompt queueMicrotask ' +
-  'requestAnimationFrame require sessionStorage setInterval setTimeout structuredClone window').split(' '));
-
-const DECLARATION = /^(?:export\s+)?(?:const|let|var|function|class)\s+([A-Za-z_$][\w$]*)/;
-
-function clientRegions() {
-  const buildScript = readFileSync(path.join(ROOT, 'scripts/build-client.mjs'), 'utf8');
-  return [...buildScript.matchAll(/id: '([^']+)',\s*\n\s*file: '([^']+)'/g)]
-    .map((match) => ({ id: match[1], file: match[2] }));
-}
-
-function stripComments(source) {
-  return source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-}
-
-/**
- * 生成区之间合法的一次"借名"：`host/protocol.js` 把流路径原样转出（§2.1 要求两边共读同一
- * 份），所以它引用 `stream-paths` 声明的名字却不 import——名字就在 re-export 那一行上。
- * 键是**生成区 id**，不是文件路径（符号图的键是 id）。
- */
-const RE_EXPORTS = Object.freeze({
-  'host/protocol': new Set(['SERIAL_LOG_STREAM_PATH', 'SSH_TERMINAL_STREAM_PATH']),
-});
-
-test('architecture: a client-src module imports every symbol it borrows', () => {
-  const regions = clientRegions();
-  const owner = new Map();
-  const declaredBy = new Map();
-  for (const region of regions) {
-    const names = new Set();
-    for (const line of stripComments(readFileSync(path.join(ROOT, region.file), 'utf8')).split('\n')) {
-      const match = DECLARATION.exec(line);
-      if (match) names.add(match[1]);
-    }
-    declaredBy.set(region.id, names);
-    for (const name of names) if (!owner.has(name)) owner.set(name, region.id);
-  }
-  const ambient = declaredBy.get('lib/ui-runtime') ?? new Set();
-
-  const offenders = [];
-  for (const region of regions) {
-    const text = stripComments(readFileSync(path.join(ROOT, region.file), 'utf8'));
-    const imported = new Set([...text.matchAll(/^import\s*\{([^}]*)\}\s*from/gm)]
-      .flatMap((match) => match[1].split(',').map((part) => part.trim().split(/\s+as\s+/).pop()))
-      .filter(Boolean));
-    const local = declaredBy.get(region.id);
-    const notAReference = NOT_A_REFERENCE[region.id] ?? new Set();
-    // `x.y` is a property, `{ x: ... }` is a key — neither is a binding. A field that
-    // shares its name with a seam export (`record.transport`) is the reason the bare-word
-    // pass cannot be taken at face value; those uses are dropped before matching.
-    const masked = text
-      .replace(/[A-Za-z0-9_$-]*-[A-Za-z0-9_$-]*/g, ' ')
-      .replace(/\.[A-Za-z_$][\w$]*/g, '.')
-      .replace(/([A-Za-z_$][\w$]*)\s*:/g, ':')
-      .replace(/^\s*(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=/gm, ' ');
-    for (const match of masked.matchAll(/\b([A-Za-z_$][\w$]*)\b/g)) {
-      const name = match[1];
-      if (KEYWORDS.has(name) || GLOBALS.has(name) || local.has(name) || imported.has(name)) continue;
-      if (ambient.has(name)) continue;
-      if (RE_EXPORTS[region.id]?.has(name)) continue;
-      if (notAReference.has(name)) continue;
-      const target = owner.get(name);
-      if (target === undefined || target === region.id) continue;
-      offenders.push(`${region.file} uses "${name}" from ${target} without importing it`);
-    }
-  }
-  assert.deepEqual([...new Set(offenders)], [], 'add the import (the build strips it; the graph needs it)');
-});
-
-test('architecture: the loader boundary is the only ambient module', () => {
-  const regions = clientRegions();
-  const ambientCandidates = regions.filter((region) => region.file === AMBIENT_REGION);
-  assert.equal(ambientCandidates.length, 1, 'lib/ui-runtime must be a build region');
 });
 
 test('architecture: the project-scope rule lives only in project-scope.js', () => {
@@ -701,18 +491,16 @@ const appFiles = () => listSource(path.join(ROOT, 'app'));
  * 与错误码。
  *
  * 判据全部走解码后的字面量/说明符（`retiredRpcSurfaceViolations`）：
- * `\u`/`\x`/`\u{}`、相邻拼接、常量模板插值、`createRequire(...)(...)`（含嵌套括号）
- * 与转义标识符都能还原；打包面（`client-src/` + `client.js`）额外禁止旧方法方言
- * （`serialLog/session/list` 等 26 个旧端点名）。
+ * `\u`/`\x`/`\u{}`、相邻拼接、常量模板插值、`createRequire(...)(...)`（含嵌套括号）。
  *
- * 扫描面：`app/`、`host/`、`mcp/`、`client-src/` 与 `client.js`。
+ * 扫描面：`app/`、`host/`、`mcp/`。
  * **不含** `scripts/`：那里出现的旧方法名只在本地开发/基准 harness 的 mock 路由表里
  * （`bench-*`）；它们不是进程入口。把 `scripts/` 纳入扫描只会把“基准脚本的假宿主”当成生产调用方，
  * 对“旧协议不得回生产”这条红线没有增量。变量说明符是静态分析边界：字面量若
  * 以已删模块路径出现仍会被兜底判红，但 `const m='session/'+verb` 这类动态拼接判不了。
  */
 test('architecture: the retired flat /api/serialLog RPC surface stays out of production', () => {
-  const files = [...appFiles(), ...hostFiles(), ...mcpFiles(), path.join(ROOT, 'client.js')];
+  const files = [...appFiles(), ...hostFiles(), ...mcpFiles()];
   const offenders = [];
   for (const file of files) {
     const relative = relOf(file);
@@ -726,27 +514,6 @@ test('architecture: the retired flat /api/serialLog RPC surface stays out of pro
 });
 
 /**
- * 同一条红线的打包面：`client-src/` 与 `client.js` 是随安装包发布的渲染层。
- *
- * 它们不许再出现旧方法方言（`serialLog/session/list`、`serialLog/ssh/terminal/*`、
- * `serialLog/logs/*` 等）——这些字符串经 DSH 的 `rpc.call('/api', method)` 会拼出
- * 已删除的 `/api/serialLog/*` 路由。路由字面量与已删模块同样按解码后的值判。
- */
-test('architecture: the packaged client carries no retired serialLog method dialect', () => {
-  const files = [...clientFiles(), path.join(ROOT, 'client.js')];
-  const offenders = [];
-  for (const file of files) {
-    const relative = relOf(file);
-    offenders.push(...retiredRpcSurfaceViolations(readFileSync(file, 'utf8'), relative, { scanMethods: true }));
-  }
-  assert.deepEqual(
-    [...new Set(offenders)],
-    [],
-    '渲染层只许说冻结动作名；旧方法方言会拼出已删除的 /api/serialLog 路由',
-  );
-});
-
-/**
  * G3（§2.3）：三个服务只许在组合根里被构造。组合根分裂成两个的后果是两份会话表、两套活动
  * 指针——界面看到 A 的会话、动作面写进 B 的。
  *
@@ -756,12 +523,12 @@ test('architecture: the packaged client carries no retired serialLog method dial
  * `COMPOSITION_ROOT_DEBT`，每格登记「文件 + 类名 + 构造次数」，条目必须真实
  * 存在且次数一致——多一处是新的第二组合根，少一处是忘了销账。
  *
- * 扫描集是**产品入口与四层**（app/ host/ mcp/ client-src/），
+ * 扫描集是**产品入口与三层**（app/ host/ mcp/），
  * `scripts/` 下的开发基准 harness 不在内（ARCHITECTURE.md 已明示该范围）。
  */
 test('G3 single composition root: only app/ constructs SerialLogService, SshConnectService and SessionRegistry', () => {
   const files = [
-    ...appFiles(), ...hostFiles(), ...mcpFiles(), ...clientFiles(),
+    ...appFiles(), ...hostFiles(), ...mcpFiles(),
   ];
   const offenders = files.flatMap((file) => compositionRootViolations(readFileSync(file, 'utf8'), relOf(file)));
   assert.deepEqual(offenders, [], '两个组合根 = 两份会话表；这三个服务只许在 app/ 里 new');
@@ -775,9 +542,9 @@ test('G3 single composition root: only app/ constructs SerialLogService, SshConn
   assert.deepEqual(stale, [], '这一格债的构造次数变了：还了就销账，多出来就是新的第二组合根');
 });
 
-/** G4 扫的产品代码：五层加开发脚本（`client.js` 是生成物，源在 `client-src/`）。 */
+/** G4 扫的产品代码：三层加开发脚本。 */
 const PROTOCOL_NAME_SOURCES = () => [
-  ...hostFiles(), ...appFiles(), ...mcpFiles(), ...clientFiles(), ...scriptFiles(),
+  ...hostFiles(), ...appFiles(), ...mcpFiles(), ...scriptFiles(),
 ];
 
 /**
@@ -846,7 +613,7 @@ const DOCUMENTED_TOP_DIRS = Object.freeze(['app/', 'mcp/']);
  * 本条是"层与层之间的方向"——主机层不许反向依赖客户端、代理不许越层。
  * 表与例外都在 `architecture-guards.mjs`，夹具走同一条路径。
  */
-test('LAYERS: app/ host/ mcp/ client-src/ documented and enforced', () => {
+test('LAYERS: app/ host/ mcp/ documented and enforced', () => {
   const files = LAYER_DIRS.flatMap((dir) => listSource(path.join(ROOT, dir)));
   const layersWithFiles = new Set(files.map(relOf).filter((file) => layerOf(file) !== null).map((file) => file.split('/')[0]));
   assert.deepEqual([...layersWithFiles].sort(), [...LAYER_DIRS].sort(), '每一层都要有文件，否则这一层没被守住');
@@ -915,8 +682,6 @@ test('architecture: the session-service loopback flag is gone from the whole rep
     ...hostFiles(),
     ...listSource(path.join(ROOT, 'test')),
     ...scriptFiles(),
-    ...clientFiles(),
-    path.join(ROOT, 'client.js'),
   ];
   const offenders = files.filter((file) => readFileSync(file, 'utf8').includes(token)).map(relOf);
   assert.deepEqual(offenders, [], 'the resolver must not callback the session service; there is nothing left to mark as already resolved');

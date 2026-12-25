@@ -328,7 +328,7 @@ test('v1.3 清理：共享 DebugSession 保留，旧 D1 模拟适配器已删除
 
 test('v1.3 清理：窗口/壳/代理源码不含旧调试入口名（防回归）', () => {
   const legacyNames = ['sim.debug', 'debug.openocd', 'SKYLIGHT_DEBUG_SIM', 'SKYLIGHT_DEBUG_OPENOCD'];
-  const files = [...sourceFilesOf('client-src'), ...sourceFilesOf('mcp')];
+  const files = [...sourceFilesOf('mcp')];
   assert.ok(files.length > 0);
   const offenders = [];
   for (const file of files) {

@@ -6,7 +6,7 @@
 
 ## 一句话
 
-Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操作。领域模块不认识外部世界；所有外部世界关在适配器里；组合根是唯一知道全局的地方。
+Host 拥有设备能力，外部调用者（Rune 壳、MCP 代理、CLI）只能通过 RPC / WebSocket 观察和操作。领域模块不认识外部世界；所有外部世界关在适配器里；组合根是唯一知道全局的地方。
 
 ## 分层
 
@@ -20,15 +20,14 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |
 | **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `stream` `ssh-terminal-stream` `xterm-assets` `agent-tool` `session-tool` `flash-tool` `ssh-tool` `host-events` `actions` `operation-registry` `host-server` `mcp-face` `client-registry` |
 | **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83） |
-| **C Client 半** | 状态层 + 界面，只通过传输接缝说话 | L0 的共享部分 | `client-src/lib/`（纯函数、常量、`transport.js` 接缝）、`client-src/model/`（状态）、`client-src/ui/`（呈现）、`client.js`（外壳 + 组合根，44 个生成区） |
 
-`app/`、`mcp/` 是**顶层目录**，它们不在 `host/` 的 L0–L4 里，而是各自一个进程（见下一节）。`host/`、`mcp/`、`client-src/` 与 `app/` 一起构成四个交付目录；`docs/`、`scripts/`、`test/` 与根文件不在这张分层表里。旧 Electron 壳 `shell/` 已随 Rune 切换整体删除。
+`app/`、`mcp/` 是**顶层目录**，它们不在 `host/` 的 L0–L4 里，而是各自一个进程（见下一节）。`host/`、`mcp/` 与 `app/` 一起构成三个交付目录；`docs/`、`scripts/`、`test/` 与根文件不在这张分层表里。界面由 Rune 原生壳提供（`deliverables/rune-prototype/`）；旧 Electron 壳 `shell/` 与旧客户端渲染层 `client-src/`、`client.js` 已随 Rune 切换整体删除。
 
 ### 新增的 8 个 host 模块与各自的位置
 
 | 模块 | 层 | 允许依赖 | 为什么在这一层 |
 |---|---|---|---|
-| `host/protocol.js` | L0 | 只有 L0（转出 `host/stream-paths.js`） | 动作名、事件名、信封形状、协议版本、超时常量的唯一一份。主机、代理、壳、渲染层都要读同一份，属于纯数据且必须跨进程共享 |
+| `host/protocol.js` | L0 | 只有 L0（转出 `host/stream-paths.js`） | 动作名、事件名、信封形状、协议版本、超时常量的唯一一份。主机、代理、壳都要读同一份，属于纯数据且必须跨进程共享 |
 | `host/session-state.js` | L0 | 无 | 内部状态 → 公开状态的**唯一**映射表 + 合法/非法迁移表。纯函数，零外部依赖 |
 | `host/host-events.js` | L4 | L0–L3 | 事件总线：订阅、`seq`、4096 条 / 15 分钟重放环、首帧 `sessions.reset`。它把服务层的变化讲给外部听，是驱动面的一部分 |
 | `host/actions.js` | L4 | L0–L3 | 动作分发：`动作名 → 服务方法`，每个动作自己的参数解析与错误包装。登记表按族按下标取 `protocol.js` 的名字，一个字都不重写 |
@@ -42,16 +41,15 @@ L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日�
 
 `terminal-screen` 看起来像核心，其实不是：它包着 `@xterm/headless`，是适配器。**"纯逻辑"和"不依赖外部"是两件事**，这一层按后者划线。
 
-## 四个交付目录与层间依赖
+## 三个交付目录与层间依赖
 
-代码按进程分目录，依赖方向与进程归属一致：能力的拥有者在中间，客户端在两侧，组合根只在最外面。
+代码按进程分目录，依赖方向与进程归属一致：能力的拥有者在中间，调用方与组合根在外侧。
 
 | 目录 | 跑在哪个进程 | 职责 | 允许 import 的目录 |
 |---|---|---|---|
-| `app/` | 主机进程（组合根） | `main.mjs`（唯一 `new` 全部对象的地方）、`lock.mjs`（管道互斥/握手/接管）、`launch.mjs`（拉起主机并等就绪）、`announce.mjs`（发现文件 + `/health` 探测）、`migrate.mjs`（`uncategorized` 三步迁移）、`services.mjs`（服务装配） | 四个目录全部 |
+| `app/` | 主机进程（组合根） | `main.mjs`（唯一 `new` 全部对象的地方）、`lock.mjs`（管道互斥/握手/接管）、`launch.mjs`（拉起主机并等就绪）、`announce.mjs`（发现文件 + `/health` 探测）、`migrate.mjs`（`uncategorized` 三步迁移）、`services.mjs`（服务装配） | 三个目录全部 |
 | `host/` | 主机进程（L0–L4） | 串口 / SSH / 日志 / 守卫 / 动作面 / 事件面的全部能力 | 只有 `host/` |
 | `mcp/` | stdio 代理进程 | `proxy.mjs`（stdio ↔ 主机 JSON-RPC）、`host-client.mjs`（HTTP 客户端 + 错误翻译） | `mcp/`、`host/`、`app/` |
-| `client-src/` | 渲染进程 | `lib/`（纯函数、常量、`transport.js` 接缝）、`model/`（状态）、`ui/`（呈现） | `client-src/`、`host/` |
 
 这张表由 `test/architecture.test.mjs` 的 `LAYERS` 守卫执行（表与例外在 `test/architecture-guards.mjs`，变异夹具走同一条判据）。它是**允许列表**不是禁用列表：新目录不登记就没有调用方可以 import 它；跨层的相对 import 一律算越界，例外必须逐条登记并写明理由。
 
@@ -86,55 +84,21 @@ L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日�
                        │
                    ┌───▼───┐
                    │  L0   │  稳定核心：零外部依赖
-                   └───▲───┘
-                       │  只读白名单
-                   ┌───┴────────┐
-                   │ Client 半   │  client-src/ → client.js
-                   └────────────┘
+                   └───────┘
 ```
 
-`mcp/` 是**客户端进程**，不在这张金字塔里：它只许读工具面与两张纯数据表（`host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`），其余一律走动作面 / 事件面与 `app/` 的启动实现。DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83），守卫只扫四个交付目录。
+`mcp/` 是**客户端进程**，不在这张金字塔里：它只许读工具面与两张纯数据表（`host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`），其余一律走动作面 / 事件面与 `app/` 的启动实现。DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83），守卫只扫三个交付目录。
 
 六条硬规则，`test/architecture.test.mjs` 会检查：
 
-1. **`host/` 不得 import `client-src/`**。Host 是能力所有者，不能反过来依赖界面。
-2. **`client-src/` 只能 import 共享内核白名单**（`SHARED_KERNEL`：`host/esp-log.js`、`host/terminal-keys.js`、`host/project-scope.js`、`host/stream-paths.js`、`host/protocol.js`、`host/device-read-actions.js`）。新增一项要改测试里的 `SHARED_KERNEL` 并在本文登记；白名单之外的一律算越界。
+1. **`host/` 不得 import `client-src/`**。Host 是能力所有者，不能反过来依赖界面；旧渲染层已删除，此条防止它回流。
+2. **`scripts/` 不得 import `client-src/`**。开发脚本读文件或走公开接口，不链接旧渲染层。
 3. **L0 模块只能 import 其他 L0 模块**。不得 import npm 包、Node 内置模块或任何 L0 以外的 `host/` 模块。核心一旦认识适配器，它就不再是核心。
 4. **G2 代理隔离**：`mcp/` 只能 import `host/mcp-face.js`、`host/protocol.js`、`host/operation-result.js`（外加 `app/` 的启动实现）。代理绕过动作面直接碰服务 = 第二条授权路径。
-5. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与四层**（`app/` `host/` `mcp/` `client-src/`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
+5. **G3 单一组合根**：`SerialLogService` / `SshConnectService` / `SessionRegistry` 只在 `app/` 里被构造。判据是"类名说不说得出来"，所以别名、跨行 `new`、动态 import、`'Session'+'Registry'` 拼接都拦得住；已登记的第二处构造记在 `COMPOSITION_ROOT_DEBT`，每格是「文件 + 类名 + 构造次数」，次数对不上（多一处或少一处）都要销账。扫描集是**产品入口与三层**（`app/` `host/` `mcp/`），**不含 `scripts/`**：`scripts/bench-serial-frame-rate.mjs` 与 `scripts/bench-serial-read-backpressure.mjs` 是开发基准 harness，不在进程入口集合里，不参与 G3。债②（`host/serial-service.js` 的默认 `SessionRegistry`）由 **U38** 承接：删默认值、改为构造注入（或显式 `requireRegistry`），并从 `COMPOSITION_ROOT_DEBT` 删掉该格；在那之前守卫按构造次数兜住文件内新增。
 6. **G4 名字唯一来源**：动作名与事件名只能来自 `host/protocol.js` 的常量表；`host/actions.js` 的登记表与 §4.4 一一对应（**41** 动作 = A3+B6+C7+D8+E6+F11，**15** 事件）。**在现有族内**（`host`/`sessions`/`serial`/`ssh`/`logs`/`ports`/`session`）新造一个动作名写成字面量，在任何被扫描的产品文件里都会红；**全新族**（例如 `device.reboot`）不在静态守卫的族表里，是已知边界（靠评审兜，见 `test/architecture-guards.mjs` 的 `protocolNameViolations`）。
 
-前六条之外，`LAYERS` 守卫管的是层与层之间的方向（见上一节）；另外两条由构建期守卫保证：
-
-7. **生成区不得读手写半**。`scripts/build-client.mjs` 在构建时检查，越界是构建失败，不是风格问题。
-8. **`scripts/` 不得 import `client-src/`**。构建脚本读文件，不 import。
-
-## 跨半共享：只有两条通道
-
-Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**不允许各写一份**。
-
-| 通道 | 适用 | 一致性保证 | 例子 |
-|---|---|---|---|
-| **逐字块** | 必须字节级一致，不能被重排或缩进 | `scripts/sync-esp-log.mjs` 复制 + `test/esp-log-drift.test.mjs` 哈希比对 | `host/esp-log.js` → `client.js` 的 `@esp-log:generated` 块 |
-| **生成区** | 只需逻辑一致，可以被剥 `import`、剥 `export`、重缩进 | `scripts/build-client.mjs` 的 `REGIONS` 登记 + seam guard | `client-src/**` 全部（含接缝 `client-src/lib/transport.js`）；`host/terminal-keys.js`；`host/project-scope.js`；`host/stream-paths.js`；`host/protocol.js` |
-
-选哪条：**有漂移哈希测试用逐字块，否则用生成区。** 新增生成区必须同时改 `REGIONS` 和本文的清单。
-
-一个 L0 模块被两半同时使用时（`project-scope` 就是这样），它必须**注册成生成区**，否则 `renderRegion` 剥掉客户端的 `import` 之后符号在产物里不存在——测试会以 `X is not defined` 的形式告诉你漏了这一步。同时要加进 `test/architecture.test.mjs` 的 `SHARED_KERNEL`，否则 seam guard 会把客户端对 `host/` 的引用判为越界。
-
-### 加载器边界
-
-`client-src/lib/ui-runtime.js` 是唯一调用 DSH loader 的 `require` 去拿 React 的模块，因此它不能被当作普通 ES 模块导入——`test/client-src-isolation.test.mjs` 把它列为显式豁免，其余每个 `client-src` 模块都必须能独立 `import`。
-
-推论：需要 `h` 或 `KIND_LABEL_KEY` 的界面模块**不要** import `ui-runtime`（那会传染不可导入性），把它们当工厂作用域里的自由变量用，并在模块头注释里写明。守卫把 `ui-runtime` 的导出当作**环境符号**，是唯一豁免。
-
-### 生成区之间也必须 import
-
-44 个生成区共享一个工厂作用域，所以 `ui/cards` 不写 import 也能读到 `ui/log-view` 的函数——编译器不会拦，`renderRegion` 也照样工作。这正是耦合能悄悄长出来的地方。
-
-规则：**借用的每个符号都要 import。** 构建时 `renderRegion` 会剥掉 import 行，所以它对产物没有任何影响；它的价值是让依赖图可读、让模块能独立 `import` 进测试。`test/architecture.test.mjs` 会重算依赖图，缺 import 就失败。
-
-`lib/ui-runtime.js` 是唯一例外（见上）。新增豁免必须同时改守卫里的 `AMBIENT_REGION` 和本文。
+前六条之外，`LAYERS` 守卫管的是层与层之间的方向（见上一节）。
 
 ## 扩展点
 
@@ -154,7 +118,6 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 2. 在 `host/actions.js` 的同一族登记表里加一行 `{ P, needsObject, run }`；参数表只写这一处。
 3. 真正的动作写在 `SerialLogService` 或它注入的服务里；动作层只做参数校验、作用域与错误包装。
 4. 新错误码要么落在 `operation-result.js` 的 `SERVICE_ERROR_PREFIXES` 覆盖范围内，要么像 `ssh/` 那样单独成族——「这个码属于哪族」只写在同文件的 `ERROR_CODE_FAMILIES` 里，入口不要自己判前缀。
-5. **人类可见的错误码必须同时加进 `client.js` 的错误表**，否则会退化成通用横幅。
 
 如果这个动作属于某个驱动，优先走下面的「新增一个驱动能力」：参数表与处理器写在驱动声明里，`host/actions.js` 只加一行 `capabilityRow(...)`，不重复一份参数表。
 
@@ -166,7 +129,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 2. 在 `host/driver-catalog.js` 的 `DRIVERS` 里加一行——这是驱动目录之外**唯一**因新增同类驱动而改的公共文件。
 3. 能力拥有公开动作时：动作名仍只从 `host/protocol.js` 取（G4）；在 `host/actions.js` 对应族加一行 `capabilityRow(ACTION_NAMES.<族>[i])`，不写参数表与处理器。
 4. MCP 默认不新增工具。显式 `mcp: { tool }` 只能引用 `host/mcp-face.js` 的 `TOOL_ACTIONS` 里已存在、且原本就映射到同一个动作的工具；17 个工具与描述预算守卫不变；v2.0 五工具走独立 `debug.*` 动作表，不占 41 个公开动作。
-5. `front: { action }` 只是只读映射，声明前端经哪个冻结动作调这个能力（例如 `client-src/lib/transport.js` 的 `PORT_LIST_ACTION`）；不改 UI，也不从 Host 侧 import `client-src/`。
+5. `front: { action }` 只是只读映射，声明前端经哪个冻结动作调这个能力（例如 `host/drivers/serial-port-catalog.js` 的 `PORT_LIST_ACTION`，名字仍只来自 `host/protocol.js`）；不改 UI，也不从 Host 侧 import 界面代码。
 6. 测试：契约负例放 `test/driver-contract.test.mjs`，行为差分放 `test/ports-differential.test.mjs`（迁移样例）。
 
 ### 新增一个 WebSocket 流
@@ -174,22 +137,6 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 1. `host/<name>-stream.js`，导出 `register<Name>Stream({ webServer, connection, service, WebSocketServer })`，返回 dispose 函数。
 2. 组合根（`app/main.mjs`）把流挂到主机服务器上，label 用 `serial-log: <name>`。
 3. 帧格式与现有流同构（`ready` / `snapshot` / `output` / `error`），不要发明第二套握手。
-
-### 新增一个 Client 状态模块
-
-1. 有状态的放 `client-src/model/`，纯函数的放 `client-src/lib/`，界面放 `client-src/ui/`。
-2. 在 `scripts/build-client.mjs` 的 `REGIONS` 里登记 `{ id, file }`——**不登记就不会进 bundle**，`test/architecture.test.mjs` 会拦。
-3. `client.js` 里只通过 `@client-src:<id>` 标记引用它，不要手写副本。
-4. 不 import `host/`（白名单除外）。需要共享纯逻辑就把源文件放进 `host/` 并登记成生成区。
-5. 单元测试直接 `import` 源文件，不必过 bundle。
-
-**`client.js` 里不该再有实现。** 它现在只剩三样东西：加载器外壳、静态赋值与文档注释、以及插件注册（组合根）。新增界面一律进 `client-src/ui/`；如果发现自己在 `client.js` 里写函数，说明生成区还没建。
-
-### 新增一个跨半共享的纯模块
-
-- 需要字节级一致（配哈希漂移测试）→ 学 `host/esp-log.js` + `scripts/sync-esp-log.mjs`。
-- 只需逻辑一致 → 放进 `host/` 并在 `REGIONS` 登记，学 `host/terminal-keys.js`。
-- 两条都不选、在 Client 侧重写一遍 —— 禁止。
 
 ### 新增一个可见性维度
 
@@ -199,10 +146,9 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 2. **注册表的查询必须带 `{ scope }`**：`get` / `sessionOfKind` / `entries` / `byKind` / `active` 都收，缺失或传裸字符串一律抛 `TypeError`。Host 内部要看全部，显式传 `GLOBAL_SCOPE`（同样由 `project-scope.js` 导出）——「省略等于不筛」这个默认值已经删掉，它以前正是跨项目可见的入口。
 3. **驱动面必须把调用方的作用域解析成具体值再往下传。** `ssh_terminal` 的 `resolveSession` 就是那个漏斗：所有 action 都过它，所以筛一处就够。
 4. **省略不等于"看全部"**：`resolveProjectKey(undefined)` 落进默认项目。任何"没传就全给"的默认值都会让隔离失效——测试里有一条专门盯这个。
-5. **流也是读**：`subscribe` 走的是同一套 scope。WS 升级时从查询串取 `projectKey` 解析后传给 `service.subscribe`，否则"列表筛掉了、猜个 id 还能订阅"——数据照样跨边界。客户端也把 scope 带进流地址。
-6. **客户端不推导，只接收**：项目键是 Host 事实（从调用方 DSH Session 的 `cwd` 得来）。`session/list` 的响应必须回传它实际筛选用的那个键，客户端在 `refreshSessions` 里采纳，之后的卡片重查、历史、设备管理都读同一个 `#projectKey`。客户端不认识的项目键一律不显示——"还不知道"不等于默认项目，更不等于全部。浏览器环境（`__DSH_BOOT__`）里没有项目字段，别去那里猜。
+5. **流也是读**：`subscribe` 走的是同一套 scope。WS 升级时从查询串取 `projectKey` 解析后传给 `service.subscribe`，否则"列表筛掉了、猜个 id 还能订阅"——数据照样跨边界。
 
-最容易漏的是第 5 条：列表、详情、操作都挡住了，唯独数据流没挡，而数据流恰恰是内容本身。第 6 条则是"每个消费者各写一遍 null 处理"的根治：只留一个谓词，null 的语义只有一种。
+最容易漏的是第 5 条：列表、详情、操作都挡住了，唯独数据流没挡，而数据流恰恰是内容本身。
 
 新增维度时同理：加一个 scope 参数，不要加一个谓词。谓词会长在每个调用点，作用域参数只长在漏斗上。
 
@@ -212,7 +158,7 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 
 ### 新增一个 SSH 失败码
 
-`host/ssh-failure.js` 加常量与分类规则，**同时**加进 `client.js` 的错误表（见 `client-src/lib/error-copy.js`）。
+`host/ssh-failure.js` 加常量与分类规则。
 
 ### 新增第三种会话类型
 
@@ -221,7 +167,7 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 1. `host/session-registry.js` 的 `SESSION_KINDS` 加一个种类；
 2. `host/serial-service.js` 加一个创建方法（像 `open` / `openSshTerminal`），注册时带上新种类；
 3. `listSessions` 加一个投影分支——这是**唯一**还按种类分支的地方，也是刻意保留的：不同种类的对外字段本来就不同；
-4. `host/protocol.js` + `host/actions.js` 加动作与处理器、一个驱动面工具、`client-src` 加模型。
+4. `host/protocol.js` + `host/actions.js` 加动作与处理器、一个驱动面工具。
 
 `SerialLogService` 里的会话谓词已经没了：活动指针、查找、关闭、归档、presence 都走 `registry.active(kind)` / `registry.byKind(kind)` / `registry.get(id).kind`。所以第 2–3 步是**增量**，不是横切。
 
@@ -233,14 +179,11 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 
 | 守卫 | 位置 | 拦什么 |
 |---|---|---|
-| 依赖方向与核心纯度 | `test/architecture.test.mjs` | Host 反向依赖 Client、Client 越过共享内核白名单、L0 认识适配器、`client-src` 模块漏登记 `REGIONS`、生成区借用符号却不 import、会话种类谓词回流 |
+| 依赖方向与核心纯度 | `test/architecture.test.mjs` | Host 反向依赖旧客户端渲染层或 `scripts/`、L0 认识适配器、会话种类谓词回流 |
 | **G2 代理隔离** | 同上 | 代理 import `mcp-face` / `protocol` / `operation-result` 之外的 host 模块（同一套解码后的说明符判据） |
-| **G3 单一组合根** | 同上 | 三个服务类在扫描集（`app/` `host/` `mcp/` `client-src/`，**不含 `scripts/`**）里被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须**按登记的构造次数**真实存在，多一处/少一处都红 |
+| **G3 单一组合根** | 同上 | 三个服务类在扫描集（`app/` `host/` `mcp/`，**不含 `scripts/`**）里被构造或引用（别名、跨行 `new`、动态 import 取属性、拼接出的类名都算）；已登记的第二处构造必须**按登记的构造次数**真实存在，多一处/少一处都红 |
 | **G4 名字唯一来源** | 同上 | 协议表与 `host/actions.js` 登记表对不上（动作数 ≠ 41 / 事件数 ≠ 15 / 缺行 / 多行 / 重名）；**现有族内**的 `<族>.<成员>` 新名字以字面量出现在被扫描的产品文件里（全新族不在静态守卫范围，边界已明示） |
-| **分层 `LAYERS`** | 同上 | 四个交付目录之间反向或跨层 import（代理回指 `client-src/`、主机依赖客户端、渲染层碰 `app/`）；登记的反向边必须真实存在 |
-| 生成区 seam | `scripts/build-client.mjs` | 生成区读手写半 |
-| 共享块漂移 | `test/esp-log-drift.test.mjs` | `@esp-log` 块与 `host/esp-log.js` 不一致 |
-| 生成区隔离 | `test/client-src-isolation.test.mjs` | 生成区模块不能独立 `import`（`ui-runtime` 豁免）；区域间越权借用由 `architecture.test.mjs` 的依赖图检查拦 |
+| **分层 `LAYERS`** | 同上 | 三个交付目录之间反向或跨层 import（`host/` 跨到 `app/`、`mcp/` 越出允许列表、`app/` 外的组合根越界）；登记的反向边必须真实存在 |
 | 会话查找必须带 scope | `test/architecture.test.mjs` | 注册表查找漏传 scope、`#registry` 的别名/括号/未登记方法、第二个「找活动串口会话」入口（含跨行与链上多跳取最后一个） |
 | 错误码族只有一处 | `test/architecture.test.mjs` | `actions` / `flash-tool` 内联 `startsWith('ssh/')` 之类的族判断（单引号、双引号、模板串都算；族表在 `operation-result.js`） |
 | 等设备只有一个判定口 | `test/architecture.test.mjs` | 三个入口各自写死 `device/*` 的码（判定表在 `device-wait.js`；入口里残留的状态字面量不在这条守卫里） |
@@ -251,22 +194,14 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 | 守卫本身的有效性 | `test/architecture-guard-mutations.test.mjs` | 每条结构守卫都配「故意违规」夹具：换写法（别名、跨行、`\u`/`\x` 转义、模板插值、拼接、`createRequire`/`getBuiltinModule`、静态 `file:` URL）必须报红，还原后必须绿 |
 | 全部行为 | `npm test` | 其余一切 |
 
-### 一个会咬人的坑
-
-`client.js` 是构建产物，工作副本应当保持 LF。如果为了回滚用了 `git restore`，git 会按 `core.autocrlf` 写成 CRLF，而 `host/esp-log.js` 仍是 LF——`@esp-log` 漂移测试会失败，看起来像内容被改坏了，其实只是行尾。跑一次 `node scripts/sync-esp-log.mjs` 规范化即可。
-
-同理：手工删 `client.js` 里的代码块时不要靠行号，也不要用"下一处 `    }`"猜函数结尾——手写半的缩进不统一，且 `@esp-log` 块会混在相邻的 gap 里。用内容锚点加括号匹配，删完立刻跑 `node scripts/build-client.mjs` 让 seam guard 复核。
-
-### 评审五问
+### 评审三问
 每个改动合入前问一遍，答不上来就说明结构没想清楚：
 
 1. 这个改动让哪个模块多知道了什么？它该知道吗？
 2. 新代码属于 L0 还是 L1？**L0 里出现 `fs` / `net` / `child_process` / 真实 `Date.now`，就是放错了层。**
-3. 新增的跨半引用走的是两条通道之一吗？
-4. 新增的错误码进 Client 的错误表了吗？
-5. 这是不是"第三种 X"？现有代码里有没有一张谓词表要跟着改？有的话，先抽扩展点再新增。
+3. 这是不是"第三种 X"？现有代码里有没有一张谓词表要跟着改？有的话，先抽扩展点再新增。
 
-**人机分工（v1.3 起与上面五问一起答）**：逐项写明操作由谁发起、人需要看什么、人工操作的具体便利、与 Agent 同时操作时如何避免冲突。串口/SSH 这类直接输入可保留人工入口；需要持续掌控设备执行状态的调试由 Agent 执行，人只观测并通过对话调整。
+**人机分工（v1.3 起与上面三问一起答）**：逐项写明操作由谁发起、人需要看什么、人工操作的具体便利、与 Agent 同时操作时如何避免冲突。串口/SSH 这类直接输入可保留人工入口；需要持续掌控设备执行状态的调试由 Agent 执行，人只观测并通过对话调整。
 
 ### 什么时候该拆一个文件
 
@@ -278,13 +213,13 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 
 三条都不成立时，拆它会把内聚的代码换成隐式的回调边：调用方从"调一个对象"变成"调三个对象并自己保证顺序"，耦合没减少，只是从文件内部搬到了文件之间。
 
-反例（**不要**照着做）：`serial-log-model.js` 的七个领域共享 `#publish()` 和会话记录，拆开需要为每个领域设计回调；`serial-service.js` 的烧录窗口、终端 I/O、归档共用 `noteDeviceLost` / 归档钩子，且几乎总是一起改。两个文件都大，但都只有**一个**变更理由。
+反例（**不要**照着做）：`serial-service.js` 的烧录窗口、终端 I/O、归档共用 `noteDeviceLost` / 归档钩子，且几乎总是一起改；文件大，但只有**一个**变更理由。
 
-正例：`session-registry`（原来是 17 处谓词，第 1 条成立）、`session-view`（原来是投影混在状态机里，第 2 条成立）、`client.js` 的呈现层（第 2 条：界面能改到状态层，反向不行）。
+正例：`session-registry`（原来是 17 处谓词，第 1 条成立）。
 
 ### 什么时候更新本文
 
-改分层、加共享通道、加扩展点、推翻或新增一条「已接受的决定」——同步改这份文档。依赖方向被破坏时测试会失败；但"扩展点清单"和"重开条件"只能靠人维护，测试管不了。
+改分层、加扩展点、推翻或新增一条「已接受的决定」——同步改这份文档。依赖方向被破坏时测试会失败；但"扩展点清单"和"重开条件"只能靠人维护，测试管不了。
 
 ## 已接受的决定
 
@@ -292,8 +227,5 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 
 | # | 决定 | 理由与重开条件 |
 |---|---|---|
-| 1 | `client.js` 只剩加载器外壳、静态赋值与注释、插件注册（组合根） | 组合根必须知道全局，留在 `client.js` 是有意的。**重开条件**：出现第二条注册路径 |
-| 2 | `serial-service.js` 仍是 Host 门面：会话生命周期 + 烧录窗口 + 终端 I/O + 归档 | 会话簿记已交给 `session-registry`（谓词 17 → 0）。剩下三块共用 `noteDeviceLost`、归档钩子和 `#publish`，且几乎总是一起改——拆开只会让 RPC 从调一个对象变成调三个并自己保证顺序。**重开条件**：烧录窗口或终端 I/O 开始为了与另外两块无关的原因改动。**已按此条件执行一次（item 32）**：只把「打开 SSH」搬进 `ssh-connect`，串口簿记、烧录窗口、终端 I/O、归档仍留在这里 |
-| 3 | 两条跨半共享通道并存（逐字块 / 生成区） | 各有理由：逐字块要求字节一致（有哈希漂移测试），生成区可以被剥 import 和重缩进。选择规则写在「跨半共享」一节。**重开条件**：出现第三类共享需求，或漂移测试开始频繁失败 |
-| 4 | `serial-log-model.js` 保持一个类、七个领域 | 领域图在文件头，所有权已定：`#history` 归 store，投影（`visibleLines` / `lineId` / `buildSessionView`）已是纯函数。七个领域共享 `#publish()` 与会话记录，拆开需要为每个领域设计回调。**重开条件**：某个领域不再需要 `#publish` 或会话记录——那时它就能像 `session-view` 一样搬走 |
-| 5 | `ssh/screen-unavailable` 在真实会话上不可达（`SshTerminalSession` 总有屏幕） | 测试替身用它代替"没有屏幕的会话"。**重开条件**：那批测试改用假 PTY |
+| 1 | `serial-service.js` 仍是 Host 门面：会话生命周期 + 烧录窗口 + 终端 I/O + 归档 | 会话簿记已交给 `session-registry`（谓词 17 → 0）。剩下三块共用 `noteDeviceLost`、归档钩子和 `#publish`，且几乎总是一起改——拆开只会让 RPC 从调一个对象变成调三个并自己保证顺序。**重开条件**：烧录窗口或终端 I/O 开始为了与另外两块无关的原因改动。**已按此条件执行一次（item 32）**：只把「打开 SSH」搬进 `ssh-connect`，串口簿记、烧录窗口、终端 I/O、归档仍留在这里 |
+| 2 | `ssh/screen-unavailable` 在真实会话上不可达（`SshTerminalSession` 总有屏幕） | 测试替身用它代替"没有屏幕的会话"。**重开条件**：那批测试改用假 PTY |

@@ -538,7 +538,7 @@ test('v1.3 清理：失效配置 SKYLIGHT_OPENOCD_PREFIX_ARGS 与旧调试服务
       else if (/\.(?:js|mjs)$/.test(entry.name)) files.push(child);
     }
   };
-  for (const dir of ['host', 'app', 'mcp', 'client-src']) walk(dir);
+  for (const dir of ['host', 'app', 'mcp']) walk(dir);
   const offenders = [];
   for (const file of files) {
     const text = readFileSync(join(ROOT, file), 'utf8');

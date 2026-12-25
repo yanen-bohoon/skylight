@@ -78,7 +78,7 @@ export function errorMessage(error) {
  * User-facing copy for the codes whose raw host message tells the panel the
  * wrong story.
  *
- * The panel titles a code it knows (`client-src/lib/error-copy.js`) and then
+ * The shell titles a code it knows and then
  * appends `code · message`, which is where the panel, the CLI JSON and every
  * agent tool read the same sentence. For `session/close-timeout` that message
  * is this curated line, not host English: the driver still holds the COM

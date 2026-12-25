@@ -559,7 +559,6 @@ test('errors: the 9 host/* codes are the full new set', () => {
     ...listSource(path.join(ROOT, 'host')),
     ...listSource(path.join(ROOT, 'app')),
     ...listSource(path.join(ROOT, 'mcp')),
-    ...listSource(path.join(ROOT, 'client-src')),
   ]) {
     const text = stripComments(readFileSync(file, 'utf8'));
     for (const match of text.matchAll(/'host\/([a-z][a-z-]*)'/g)) found.add(match[1]);
@@ -579,7 +578,7 @@ test('protocol: stream paths come from stream-paths.js', () => {
 test('protocol: action names are defined nowhere else', () => {
   // G4：动作名只能来自 protocol.js。别的模块出现同名常量，就是把冻结表又抄了一份。
   const offenders = [];
-  for (const file of [...listSource(path.join(ROOT, 'host')), ...listSource(path.join(ROOT, 'client-src'))]) {
+  for (const file of listSource(path.join(ROOT, 'host'))) {
     const relative = toPosix(path.relative(ROOT, file));
     if (relative === 'host/protocol.js') continue;
     const text = stripComments(readFileSync(file, 'utf8'));

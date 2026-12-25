@@ -18,9 +18,6 @@ import { DEBUG_LIMITS, DEBUG_ACTIONS } from '../host/debug-tools-contract.js';
 import { summarizeExperiment, intervalsFromEvents } from '../host/debug-experiment-math.js';
 import { TOOLS, TOOL_NAMES, toolArgumentProblem } from '../host/mcp-face.js';
 import { actionHarness } from './action-harness.mjs';
-import { createElement as h, findAll, flattenText } from './client-harness.mjs';
-import { renderPaneDebugStatus } from '../client-src/ui/device-status.js';
-import { translateZh } from '../client-src/lib/i18n.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
@@ -725,84 +722,6 @@ test('S11: feedback returns structured op/snapshot/evidence + real observedAt; s
   assert.equal(oldSnapshot.ok, true, JSON.stringify(oldSnapshot));
   await h.call('debug.session', { action: 'close', sessionId, generation });
   await h.debugTools.dispose();
-});
-
-test('S11: UI renders operation id separately, full observedAt, expired/stale tags, expandable full result and evidence ref', () => {
-  const longText = '[dbg] op=op-long-0123456789 · action=debug.control.capture · phase=succeeded · core=running · restore=resumed · session=dbg-1 · source=real · extra-detail-for-expansion';
-  const observedAt = T0 + 1234;
-  const feedback = {
-    text: longText,
-    fullText: `${longText} FULL-EXPANDED-BODY`,
-    hostTime: observedAt,
-    observedAt,
-    source: 'debug',
-    sessionId: 'dbg-1',
-    operationId: 'op-long-0123456789',
-    action: 'debug.control.capture',
-    phase: 'succeeded',
-    coreState: 'running',
-    restore: 'resumed',
-    snapshotId: 'snap-9',
-    snapshotState: 'expired',
-    expired: true,
-    expiredReason: 'snapshot-expired',
-    stale: true,
-    staleReason: 'observed-older-than-5s',
-    captureStatus: 'complete',
-    evidenceRef: { kind: 'snapshot', snapshotId: 'snap-9', sessionId: 'dbg-1', expired: true, reason: 'snapshot-expired' },
-    result: {
-      operationId: 'op-long-0123456789', action: 'debug.control.capture', phase: 'succeeded',
-      coreState: 'running', restore: 'resumed', snapshotId: 'snap-9', snapshotState: 'expired',
-      expired: true, expiredReason: 'snapshot-expired', observedAt, hostTime: observedAt,
-      stale: true, staleReason: 'observed-older-than-5s', captureStatus: 'complete',
-      source: 'real', simulated: false,
-    },
-  };
-  // A7 选择器随信息搬迁到所属 pane：`[data-sh-device-summary]` 现在是单会话细节块。
-  const { chip, hint } = renderPaneDebugStatus(h, {
-    sessionId: 's1', deviceId: DEVICE, active: true, kind: null,
-    feedback, evidenceRef: feedback.evidenceRef, stale: true, expired: true,
-  }, { t: translateZh });
-  assert.ok(chip, '调试反馈必须渲染到所属会话的细节块');
-  assert.equal(hint, null, '成功 capture 只保留标题行「调试中」，不额外占行');
-  const tree = chip;
-  const text = flattenText(tree);
-  const opNode = findAll(tree, (node) => node?.props?.['data-sh-device-operation-id'] === 'op-long-0123456789');
-  assert.ok(opNode.length >= 1, 'operation id 独立渲染，不被 52ch 截断隐藏');
-  const observedNode = findAll(tree, (node) => node?.props?.['data-sh-device-feedback-observed-at'] === String(observedAt));
-  assert.ok(observedNode.length >= 1, '显示真实 observedAt');
-  const expiredNode = findAll(tree, (node) => node?.props?.['data-sh-device-feedback-expired'] === 'true');
-  assert.ok(expiredNode.length >= 1, '过期按反馈/快照裁决显示，不依赖 view.stale');
-  assert.ok(text.includes('snapshotId=snap-9') || text.includes('快照：snap-9'), '显示 snapshotId');
-  assert.ok(text.includes('snapshot · snapshotId=snap-9'), '显示 evidenceRef');
-  const details = findAll(tree, (node) => node?.props?.['data-sh-device-feedback-details'] === 'true');
-  assert.equal(details.length, 1, '可展开详情（原生 details：键盘/点击可展开）');
-  assert.equal(details[0].type, 'details');
-  assert.equal(details[0].props['data-sh-device-summary'], 'true');
-  assert.equal(details[0].props['data-dsh-debug-session'], 's1');
-  const summary = findAll(details[0], (node) => node?.type === 'summary');
-  assert.ok(summary.length >= 1);
-  const full = findAll(details[0], (node) => node?.props?.['data-sh-device-feedback-full'] === 'true');
-  assert.equal(full.length, 1);
-  const fullText = flattenText(details[0]);
-  assert.ok(fullText.includes('FULL-EXPANDED-BODY'), '展开包含长摘要全文');
-  for (const needle of ['operationId=op-long-0123456789', 'snapshotId=snap-9', 'expired=true', 'stale=true', 'observedAt=' + observedAt, 'core=running', 'restore=resumed', 'source=real', 'evidenceRef=']) {
-    assert.ok(fullText.includes(needle), `完整结果缺 ${needle}`);
-  }
-  // 反馈本身未过期/stale 时不能冒充证据过期/失效。
-  const freshFeedback = {
-    text: 'sensor ok', hostTime: T0 + 1, observedAt: T0 + 1, source: 'debug', sessionId: 'dbg-1',
-    operationId: 'op-fresh', stale: false, expired: false,
-    evidenceRef: { kind: 'operation', operationId: 'op-fresh', sessionId: 'dbg-1', observedAt: T0 + 1 },
-  };
-  const plain = renderPaneDebugStatus(h, {
-    sessionId: 's1', active: true, kind: null, feedback: freshFeedback,
-    evidenceRef: freshFeedback.evidenceRef, stale: false, expired: false,
-  }, { t: translateZh });
-  assert.equal(findAll(plain.chip, (node) => node?.props?.['data-sh-device-feedback-expired'] === 'true').length, 0);
-  assert.equal(findAll(plain.chip, (node) => node?.props?.['data-sh-device-feedback-stale'] === 'true').length, 0);
-  const plainFeedbackNodes = findAll(plain.chip, (node) => node?.props?.['data-sh-device-feedback-source'] !== undefined);
-  assert.ok(plainFeedbackNodes.length >= 1);
 });
 
 /* ───────────────────────── S12 ───────────────────────── */

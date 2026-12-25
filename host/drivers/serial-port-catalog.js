@@ -60,7 +60,7 @@ export const portCatalogCapability = defineCapability({
   resources: { transports: ['serial'], exclusive: false },
   // 唯一既有入口是壳/面板；MCP 与 CLI 都没有这个动作的命令。
   entries: ['shell'],
-  // 前端接口是只读映射：`client-src/lib/transport.js` 的 PORT_LIST_ACTION。
+  // 前端接口是只读映射：冻结动作表里的 ports.list（PORT_LIST_ACTION）。
   front: { action: PORT_LIST_ACTION },
 
   /**
