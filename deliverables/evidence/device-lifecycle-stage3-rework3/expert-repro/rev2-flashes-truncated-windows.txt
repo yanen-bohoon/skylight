@@ -1,0 +1,7 @@
+PASS FlashRecord 201 条：MCP/RPC/stdio 均截到200且 flashesTruncated=true: {"mcp":{"len":200,"trunc":true},"rpc":{"ok":true,"len":200,"trunc":true},"stdio":{"len":200,"trunc":true}}
+PASS FlashRecord 205 条：MCP/RPC/stdio 均截到200且 flashesTruncated=true: {"mcp":{"len":200,"trunc":true},"rpc":{"ok":true,"len":200,"trunc":true},"stdio":{"len":200,"trunc":true}}
+PASS FlashRecord 500 条：MCP/RPC/stdio 均截到200且 flashesTruncated=true: {"mcp":{"len":200,"trunc":true},"rpc":{"ok":true,"len":200,"trunc":true},"stdio":{"len":200,"trunc":true}}
+PASS FlashRecord 199 条边界：flashesTruncated=false: {"len":199,"trunc":false}
+PASS FlashRecord 200 条边界：flashesTruncated=false: {"len":200,"trunc":false}
+PASS FlashRecord 205条 + sinceSeq过滤无时间线事件时 观察 flashes/flashesTruncated: {"len":0,"trunc":true,"ok":true}
+{"suite":"rev2-flashes-truncated","pass":6,"fail":0}

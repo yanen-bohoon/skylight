@@ -33,7 +33,6 @@ function serialEntry(overrides = {}) {
     path: 'COM20',
     baudRate: 115200,
     kind: 'native',
-    presencePolicy: 'strict',
     ...overrides,
   };
 }
@@ -57,7 +56,6 @@ function stableEntry(overrides = {}) {
       deviceLabel: 'CP2102',
       projectKey: PROJECT,
       dshSessionId: 'serial-log-1',
-      presencePolicy: 'intermittent',
       lastUsedAt: 200,
       createdAt: 120,
     }),
@@ -122,7 +120,6 @@ test('同一台设备的「端口身份」与「稳定 ID 身份」加载时并�
   assert.equal(devices[0].lastUsedAt, 200, 'lastUsedAt 取较新的一次连接');
   assert.equal(devices[0].createdAt, 40, 'createdAt 取最早的一次出现');
   assert.equal(devices[0].baudRate, 115200, '串口参数跟稳定 ID 那条走');
-  assert.equal(devices[0].presencePolicy, 'intermittent');
   assert.equal(devices[0].name, 'CP2102', '显示字段取较全的那条');
   assert.equal(devices[0].deviceLabel, 'CP2102');
 

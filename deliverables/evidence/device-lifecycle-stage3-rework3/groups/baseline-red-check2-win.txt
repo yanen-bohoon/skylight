@@ -1,0 +1,132 @@
+✖ client.js generated regions match their client-src sources (61.8924ms)
+✔ client.js keeps the generated-region seam one-way (119.8318ms)
+✔ the seam guard reports a generated region that redeclares a hand-written name (0.7943ms)
+✔ the seam guard reports two regions declaring the same name (0.4147ms)
+✔ the seam guard reports a generated region that reads a hand-written symbol (0.3488ms)
+✔ the seam guard reports a class field whose initializer reads a hand-written symbol (0.3371ms)
+✔ the seam guard treats the generated esp-log block as generated (0.3022ms)
+✔ the token bridge is a registered region and its declarations reach client.js (8.6684ms)
+✔ ui/panel renders the bridge from a generated symbol, not from the hand-written half (112.9454ms)
+✔ client.js loads the serial-log entry and declares the required inject surface (41.7189ms)
+✔ apply registers complete English and Chinese dictionaries with every workbench label (11.2287ms)
+✔ explanatory copy stays out of the dictionaries (20.1565ms)
+✔ slot registrations stay inside slots.inject and keep the main/right-pane/header entry points (13.6748ms)
+✔ models expose the multi-session workbench API and refresh ports through the seam (15.8934ms)
+✔ session/list adopts every server session, one tab each, and one stream per session (31.7535ms)
+✔ session cards show origin badges and the rail keeps a reusable history list (12.8991ms)
+✔ session/list reconciliation removes sessions the Host no longer reports (10.5677ms)
+✔ the sessions.list fallback (active entry) is used when the list read fails (9.3724ms)
+✔ multiple ports open concurrently without auto-closing the previous session (17.2945ms)
+✔ tab clicks, left accordion and pane activation stay in sync; closing a tab closes that session (49.8299ms)
+✔ vertical and horizontal splits render both panes, mark the participant teal and follow pane clicks (17.0137ms)
+✔ activating an SSH tab tells the Host which session the Agent should reuse (12.3893ms)
+✔ settings exposes the SSH command blacklist classes and their rule card (14.6105ms)
+✔ send mode lives in settings; the appbar keeps only the layout switch (9.2889ms)
+✔ composer mode writes the pane payload with the configured mode, ending and encoding (14.5336ms)
+✔ ASCII encoding validates 7-bit payloads, honors draft.encoding and never offers GBK (10.0071ms)
+✔ CLI mode hides the composer and renders an inline prompt per pane; the mode persists (8.948ms)
+✔ TX stream frames render with direction/source and stay inside their own session (10.8001ms)
+✔ snapshot frames cap retained lines so a full Host buffer cannot freeze the panel (18.0405ms)
+✔ a burst of data frames repaints once per interval and still leaves a working disconnect (44.7715ms)
+✔ an oversized log line is clipped for painting but stays whole in the DOM (9.4106ms)
+✔ each pane action bar owns its RX/rows/search/filter/pause/clear/save/AI actions (15.097ms)
+✔ search and filters are scoped per session and the filter sheet edits only that session (13.9881ms)
+✔ the top-left chevron collapses and restores the session rail (13.4868ms)
+✔ the narrow layout drops a collapsed rail and keeps the terminal card full height (0.4339ms)
+✔ a very narrow pane lets its action row wrap instead of clipping the icon buttons (11.2987ms)
+✔ measurePaneActionRow marks a row exactly when its single-line width exceeds the available width (0.3688ms)
+✔ the panel CSS wraps the row on the attribute the measurement actually sets (0.2584ms)
+✔ syncPaneActionRows measures every action row under the panel root (0.2934ms)
+✔ unmounting an action row disconnects its ResizeObserver and forgets the node (0.2639ms)
+✔ without ResizeObserver the row still measures on attach, and only a render can recover a width change (0.175ms)
+✔ the panel re-measures every action row after each render (7.4966ms)
+✔ the appbar keeps the layout switch and settings, without duplicate status/refresh/AI/baud controls (12.3036ms)
+✔ SSH sessions adopt into the same session list, tabs, cards and one stream map (10.1731ms)
+✔ SSH authentication failures render a specific localized error (10.6233ms)
+✔ an unfinished SSH draft survives a client model reload without the password (11.9615ms)
+✔ an SSH draft survives the 2-second session-list refresh (7.622ms)
+✔ the SSH login action opens a draft card in the same list and ssh/terminal/open carries host/user/port/identity (35.7602ms)
+✔ the new-session card chooses COM/SSH and only offers detected COM ports (19.4166ms)
+✔ a new COM session still requires selecting a detected port (31.4157ms)
+✔ SSH login validates host/user/port and feature-detects an unavailable route (8.4291ms)
+✔ serial and SSH sessions share tabs and both split panes (11.3438ms)
+✔ an SSH card reconnects a disconnected session through ssh/terminal/open (27.8744ms)
+✔ SSH panes always use the inline CLI, send text with CRLF and never duplicate input locally (14.5783ms)
+✔ closing an SSH tab closes the SSH session and a failed close keeps the tab (46.4523ms)
+✔ the UI contains no local shell, PTY, local command entry or virtual loopback (20.3803ms)
+✔ unloading effects disposes slots, tabs, dictionaries, sockets and the models idempotently (6.7719ms)
+✔ a failed tab close keeps the tab and session and surfaces localized close diagnostics (35.1153ms)
+✔ the current-session fallback carries the caller scope and abort signal (5.8522ms)
+✔ instanceIsolationRefusal: 单独 --instance 落在默认根时拒绝，显式根放行 (1.7115ms)
+✔ createMainHost: 单独 --instance 在默认存储根拒绝，且不跑迁移/拿锁/写目录 (11.3463ms)
+✔ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (3.747ms)
+✔ 入口: 单独 --instance 退出 1，默认存储根一个文件都不写 (403.0265ms)
+✔ 触发路径: 不隔离时 launcher 偏好迁移确实写隔离外的默认位置 (9.6937ms)
+✔ 隔离实例: 启动不迁移 launcher 偏好，隔离外目录逐字节不变 (508.142ms)
+✔ package.json declares the Rune entry, exports, and files contract (4.4928ms)
+✔ B7: package scripts and files never lead back to the retired Electron frontend (3.1386ms)
+✔ locale metadata is complete in English and Chinese and points at the detail document (1.7848ms)
+✖ icon.svg is a small, well-formed SVG asset (1.9392ms)
+✔ docs/DETAIL.md exists and states the read-only port-discovery scope and privacy boundary (1.3632ms)
+✔ 已删旧插件入口不得回流 (35.986ms)
+ℹ tests 71
+ℹ suites 0
+ℹ pass 69
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3380.665
+
+✖ failing tests:
+
+test at test\client-src-drift.test.mjs:18:1
+✖ client.js generated regions match their client-src sources (61.8924ms)
+  AssertionError [ERR_ASSERTION]: stale generated regions: host/protocol — run node scripts/build-client.mjs
+  + actual - expected
+  
+  + [
+  +   'host/protocol'
+  + ]
+  - []
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/client-src-drift.test.mjs:27:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.start (node:internal/test_runner/test:1096:17)
+      at startSubtestAfterBootstrap (node:internal/test_runner/harness:385:17) {
+    generatedMessage: false,
+    code: 'ERR_ASSERTION',
+    actual: [ 'host/protocol' ],
+    expected: [],
+    operator: 'deepStrictEqual',
+    diff: 'simple'
+  }
+
+test at test\manifest.test.mjs:98:1
+✖ icon.svg is a small, well-formed SVG asset (1.9392ms)
+  AssertionError [ERR_ASSERTION]: The input did not match the regular expression /viewBox="0 0 36 36"/. Input:
+  
+  '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">\n' +
+    '  <title>明窗 Skylight</title>\n' +
+    '  <rect width="256" height="256" rx="56" fill="#1B1B1C"/>\n' +
+    '  <g transform="translate(30 30) scale(5.44444)">\n' +
+    '    <path d="M4.4 25C4 24.3 4 23.7 4.3 22.3L6.8 10.6C7.4 7.8 9 6.4 11.9 6.4H27.9C30.7 6.4 32.1 8.1 31.5 10.9L28.4 25.4C27.8 28.2 26.2 29.6 23.3 29.6H19.9" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>\n' +
+    '    <path d="M19 11H27L22.49 19H19.9L18.96 15.95Q18.65 14.95 17.98 15.75L15.25 19H13.26ZM5 30.5L11.82 21H15.72Q16.15 21 16.42 20.67L17.78 19.05L18.18 20.35Q18.38 21 19.05 21H21.36L16 30.5Z" fill="#FFFFFF"/>\n' +
+    '  </g>\n' +
+    '</svg>\n'
+  
+      at TestContext.<anonymous> (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/test/manifest.test.mjs:109:10)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1201:25)
+      at Test.processPendingSubtests (node:internal/test_runner/test:831:18)
+      at Test.postRun (node:internal/test_runner/test:1330:19)
+      at Test.run (node:internal/test_runner/test:1258:12)
+      at async Test.processPendingSubtests (node:internal/test_runner/test:831:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: '<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">\n  <title>明窗 Skylight</title>\n  <rect width="256" height="256" rx="56" fill="#1B1B1C"/>\n  <g transform="translate(30 30) scale(5.44444)">\n    <path d="M4.4 25C4 24.3 4 23.7 4.3 22.3L6.8 10.6C7.4 7.8 9 6.4 11.9 6.4H27.9C30.7 6.4 32.1 8.1 31.5 10.9L28.4 25.4C27.8 28.2 26.2 29.6 23.3 29.6H19.9" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round"/>\n    <path d="M19 11H27L22.49 19H19.9L18.96 15.95Q18.65 14.95 17.98 15.75L15.25 19H13.26ZM5 30.5L11.82 21H15.72Q16.15 21 16.42 20.67L17.78 19.05L18.18 20.35Q18.38 21 19.05 21H21.36L16 30.5Z" fill="#FFFFFF"/>\n  </g>\n</svg>\n',
+    expected: /viewBox="0 0 36 36"/,
+    operator: 'match',
+    diff: 'simple'
+  }

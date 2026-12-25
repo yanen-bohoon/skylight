@@ -631,6 +631,11 @@ export class SessionLogWriter {
   #linesAccepted = 0;
   #linesPersisted = 0;
   #linesDurable = 0;
+  // 第三阶段：最近被接纳行的会话游标 → lines.ndjson 起始字节偏移（EvidenceRef 回溯）。
+  // 有界 Map，避免长会话无限增长；溢出/未接纳的行返回 null。
+  #lineOffsets = new Map();
+  #lineOffsetOrder = [];
+  #nextLineOffset = 0;
   // 水位计时：每条被接纳的行按批记下接纳时刻，sync 后才从队头扣掉。不能只按
   // 配置周期推导「落后多少」——慢盘上 sync 被在途批次后推时，这个队列就是证据。
   #undurable = [];
@@ -776,6 +781,7 @@ export class SessionLogWriter {
     await this.#repairTail();
     const info = await handle.stat();
     this.#writePosition = Number.isFinite(info?.size) ? info.size : 0;
+    this.#nextLineOffset = this.#writePosition;
     await this.#writeMeta({ closedAt: this.#meta.closedAt ?? null });
     await this.#writeLease();
     this.#startLeaseTimer();
@@ -789,7 +795,7 @@ export class SessionLogWriter {
    * 「静默降级成内存缓冲」，只是把丢数据的时刻往后推。失败由 `onFailure` 上报
    * 一次，之前已收下的行按 `linesLost` 如实计入会话的 dropped 总账。
    */
-  appendLines(lines) {
+  appendLines(lines, meta = undefined) {
     if (!Array.isArray(lines) || lines.length === 0) return { accepted: 0, rejected: 0 };
     if (this.#closed || this.#failed !== null || this.#handle === null) {
       this.#ledger.lose(lines.length);
@@ -843,6 +849,15 @@ export class SessionLogWriter {
       }
       return { accepted: 0, rejected: lines.length, reported };
     }
+    const firstCursor = Number.isInteger(meta?.firstLineCursor) ? meta.firstLineCursor : null;
+    if (firstCursor !== null) {
+      let offset = this.#nextLineOffset;
+      for (let index = 0; index < buffers.length; index += 1) {
+        this.#recordLineOffset(firstCursor + index, offset);
+        offset += buffers[index].length;
+      }
+    }
+    this.#nextLineOffset += bytes;
     for (const buffer of buffers) this.#queue.push(buffer);
     this.#queuedBytes += bytes;
     this.#bytesQueued += bytes;
@@ -851,6 +866,26 @@ export class SessionLogWriter {
     this.#undurable.push({ lines: lines.length, at: this.#now() });
     void this.#drain();
     return { accepted: lines.length, rejected: 0 };
+  }
+
+  /** 记录一行对应的归档字节偏移；只保留最近 4096 行的映射。 */
+  #recordLineOffset(cursor, offset) {
+    const key = Number(cursor);
+    if (!Number.isInteger(key) || key < 1 || !Number.isInteger(offset) || offset < 0) return;
+    this.#lineOffsets.set(key, offset);
+    this.#lineOffsetOrder.push(key);
+    const cap = 4096;
+    while (this.#lineOffsetOrder.length > cap) {
+      const oldest = this.#lineOffsetOrder.shift();
+      this.#lineOffsets.delete(oldest);
+    }
+  }
+
+  /** 会话行游标 → lines.ndjson 起始字节偏移；未跟踪/已淘汰返回 null。 */
+  offsetOfLine(cursor) {
+    const key = Number(cursor);
+    if (!Number.isInteger(key) || key < 1) return null;
+    return this.#lineOffsets.has(key) ? this.#lineOffsets.get(key) : null;
   }
 
   /**

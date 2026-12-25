@@ -31,6 +31,7 @@ import {
   SERIAL_READ_INCLUDE_VALUES,
   TIMEOUTS,
   VALIDATION_FAILED_CODE,
+  operationDeadlineMs,
 } from './protocol.js';
 import {
   isSafeLogSegment,
@@ -64,11 +65,12 @@ import {
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
-import { lineEventOf, PRESENCE_EVENT_TYPES } from './serial-event.js';
+import { lineEventOf, PRESENCE_EVENT_TYPES, SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
 import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
 import { entryVisible, resolveProjectKey } from './project-scope.js';
+import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
@@ -112,8 +114,10 @@ const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUI
 /**
  * F2：取消策略按操作类别定，而不是"一刀切 abort"。
  *
- * - `serial.flash`：写闪存一旦开始，kill 子进程就是最坏结果；取消只记意图，工具在安全点
- *   （写之前/等待设备时）自己决定停不停，写开始后一律让本次写完并如实报结果；
+ * - `serial.flash` 第二阶段起按可中止处理：执行中取消必须中止信号，由烧录工具回收 esptool
+ *   进程树并在结果里明确 `executed:true, outcome:"unknown"`（绝不自动重试）；执行前取消
+ *   是 `not-executed`，执行后取消只停等恢复/日志、不改写执行与校验结果。工具结果自带
+ *   `executed` 时 `finalResultOf` 原样保留，不再被统一折成无上下文的取消信封；
  * - `host.shutdown`：关闭流程有自己的 60s 预算与落盘收尾，调用方断连不改变它。
  *
  * 其余动作（等待、读取、端口枚举、SSH exec/wait…）都用同一个可中止信号，取消后由分派器
@@ -123,7 +127,6 @@ const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUI
  * `restore_failed`；若让分派器把它折成 `session/aborted`，恢复失败这一事实就被盖掉了。
  */
 const FINISH_OPERATION_ACTIONS = Object.freeze([
-  ACTION_NAMES.SERIAL[4],
   ACTION_NAMES.HOST[1],
   ...DEBUG_ACTION_LIST,
 ]);
@@ -147,10 +150,10 @@ function operationOwnerOf(scope, identity) {
   ].join('\u0000');
 }
 
-/** 调用方期限：没给就是缺省值；给得过大按主机上限截断（回环连接，时钟域相同）。 */
-function operationDeadlineOf(value, now) {
+/** 调用方期限：没给就是按请求参数动态计算的总期限；给得过大按主机上限截断（回环连接，时钟域相同）。 */
+function operationDeadlineOf(value, now, params = {}) {
   const limit = now() + TIMEOUTS.RPC_DEADLINE_MAX_MS;
-  if (!Number.isFinite(value)) return now() + TIMEOUTS.RPC_DEADLINE_MS;
+  if (!Number.isFinite(value)) return now() + operationDeadlineMs(params);
   return Math.min(value, limit);
 }
 
@@ -162,6 +165,9 @@ function operationDeadlineOf(value, now) {
  */
 function finalResultOf(operation, result) {
   if (operation.policy === OPERATION_POLICIES.FINISH) return result;
+  // 烧录等四轴结果：工具自己已经把 executed/outcome 写清楚（含执行中取消 -> unknown），
+  // 分派器不能再用通用取消信封覆盖它，否则「已执行」会被改写成「未执行」。
+  if (result !== null && typeof result === 'object' && typeof result.executed === 'boolean') return result;
   if (operation.cancelRequested !== true || result?.ok === true) return result;
   if (operation.deadlineExceeded === true) {
     return deadlineExceededResult({ operationId: operation.id, deadlineAt: operation.deadlineAt });
@@ -406,8 +412,34 @@ const openNameProblem = (value) => {
  * 每个动作只写一份：`ACTION_PARAMS[action]` 就是分派器入口用的那一张，不另建副本。
  * 参数名拼写、必填/可选的界线都以这张表为准（C7 的表驱动测试逐行核对 §4.4）。
  */
+const TIMELINE_MAX_REPORT_DEVICES = 8;
+const timelineTimeProblem = (value, label) => {
+  if (value === undefined) return null;
+  if (Number.isInteger(value) && value >= 0) return null;
+  if (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Date.parse(value))) return null;
+  return `${label} 必须是 ISO 时间或非负毫秒整数`;
+};
 const P_HOST_STATUS = {
   scope: (p) => hintProblem(p?.scope),
+  deviceId: (p) => (p?.deviceId === undefined ? null : nonEmptyString(p.deviceId, 'deviceId')),
+  stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
+  stableIds: (p) => {
+    if (p?.stableIds === undefined) return null;
+    if (!Array.isArray(p.stableIds) || p.stableIds.length < 1 || p.stableIds.length > TIMELINE_MAX_REPORT_DEVICES) {
+      return `stableIds 必须是 1–${TIMELINE_MAX_REPORT_DEVICES} 个非空字符串`;
+    }
+    return p.stableIds.every((item) => typeof item === 'string' && item.trim() !== '')
+      ? null
+      : 'stableIds 必须是 1–8 个非空字符串';
+  },
+  from: (p) => timelineTimeProblem(p?.from, 'from'),
+  to: (p) => timelineTimeProblem(p?.to, 'to'),
+  sinceSeq: (p) => (p?.sinceSeq === undefined || (Number.isInteger(p.sinceSeq) && p.sinceSeq >= 0)
+    ? null
+    : 'sinceSeq 必须是非负整数'),
+  sinceCursor: (p) => (p?.sinceCursor === undefined || (Number.isInteger(p.sinceCursor) && p.sinceCursor >= 0)
+    ? null
+    : 'sinceCursor 必须是非负整数'),
 };
 const P_HOST_SHUTDOWN = {
   reason: (p) => optionalString(p?.reason, 'reason'),
@@ -451,11 +483,9 @@ const P_SERIAL_OPEN = {
   rts: () => serialOpenProblem,
   dtr: () => serialOpenProblem,
   stableId: () => serialOpenProblem,
-  presencePolicy: () => serialOpenProblem,
   absenceTimeoutMs: () => serialOpenProblem,
   waitForDeviceMs: () => serialOpenProblem,
   reconnectDelaysMs: () => serialOpenProblem,
-  autoReconnect: () => serialOpenProblem,
   maxLines: () => serialOpenProblem,
   maxBytes: () => serialOpenProblem,
   // §3.5：打开时的 `name` 可选，空串/纯空白 = 缺省（由主机填兜底名）。
@@ -467,6 +497,9 @@ const P_SERIAL_READ = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
   cursor: (p) => optionalInteger(p?.cursor, 'cursor'),
   maxBytes: (p) => optionalInteger(p?.maxBytes, 'maxBytes'),
+  offsetBytes: (p) => (p?.offsetBytes === undefined || (Number.isInteger(p.offsetBytes) && p.offsetBytes >= 0)
+    ? null
+    : 'offsetBytes 必须是非负整数'),
   maxLines: (p) => (p?.maxLines === undefined || (Number.isInteger(p.maxLines) && p.maxLines > 0)
     ? null
     : 'maxLines 必须是正整数'),
@@ -494,13 +527,23 @@ const P_SERIAL_SNAPSHOT = {
 const P_SERIAL_FLASH = {
   action: () => null,
   portPath: () => null,
+  sessionId: () => null,
+  stableId: () => null,
   firmwarePath: () => null,
   offset: () => null,
+  format: () => null,
+  dryRun: () => null,
+  sha256: () => null,
+  expectedSha256: () => null,
   expectedChip: () => null,
   baudRate: () => null,
   verify: () => null,
   timeoutMs: () => null,
   waitForDeviceMs: () => null,
+  resetAfter: () => null,
+  bootLogMs: () => null,
+  resetTimeoutMs: () => null,
+  resumeTimeoutMs: () => null,
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -517,9 +560,9 @@ for (const name of Object.keys(FLASH_PARAMETERS.properties)) {
 const P_SERIAL_WAIT = {
   sessionId: (p) => (p?.sessionId === undefined ? null : nonEmptyString(p.sessionId, 'sessionId')),
   stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
-  event: (p) => (p?.event === undefined || PRESENCE_EVENT_TYPES.includes(p.event)
+  event: (p) => (p?.event === undefined || SERIAL_WAIT_EVENT_TYPES.includes(p.event)
     ? null
-    : `event 必须是 ${PRESENCE_EVENT_TYPES.join('/')} 之一`),
+    : `event 必须是 ${SERIAL_WAIT_EVENT_TYPES.join('/')} 之一`),
   afterCursor: (p) => (p?.afterCursor === undefined || (Number.isInteger(p.afterCursor) && p.afterCursor >= 0)
     ? null
     : 'afterCursor 必须是非负整数'),
@@ -527,6 +570,17 @@ const P_SERIAL_WAIT = {
     || (Number.isInteger(p.timeoutMs) && p.timeoutMs >= 1 && p.timeoutMs <= 60000)
     ? null
     : 'timeoutMs 必须是 1–60000 的整数'),
+  match: (p) => {
+    if (p?.match === undefined) return null;
+    if (!isPlainObject(p.match)) return 'match 必须是对象';
+    const keys = Object.keys(p.match);
+    if (keys.some((key) => key !== 'contains')) return 'match 只接受 contains';
+    const contains = p.match.contains;
+    if (typeof contains !== 'string' || contains.length < 1 || contains.length > 128) {
+      return 'match.contains 必须是 1–128 字符的字符串';
+    }
+    return null;
+  },
 };
 
 /**
@@ -1196,8 +1250,29 @@ function truncateUtf8ToBytes(text, maxBytes) {
   return bytes.subarray(0, end).toString('utf8');
 }
 
+const SERIAL_READ_DEFAULT_MAX_BYTES = 8192;
+
 export async function runSerialRead(ctx) {
-  const { sessionId, cursor, maxBytes, maxLines, waitMs, include = 'both' } = ctx.params;
+  const { sessionId, cursor, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  // 默认 maxBytes 与 schema/文档统一为 8192（活跃行模式与 offsetBytes 归档模式同口径）。
+  const maxBytes = ctx.params.maxBytes === undefined ? SERIAL_READ_DEFAULT_MAX_BYTES : ctx.params.maxBytes;
+  // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
+  if (offsetBytes !== undefined) {
+    const archive = ctx.services.logs?.archive;
+    if (archive === null || typeof archive?.read !== 'function') {
+      return failure('session/log-archive-unavailable', '日志归档不可用');
+    }
+    try {
+      return ok(await archive.read({
+        projectKey: projectKeyOf(ctx),
+        sessionId,
+        offsetBytes,
+        ...(maxBytes === undefined ? {} : { maxBytes }),
+      }));
+    } catch (error) {
+      return serviceFailure(error, 'logs/read-failed');
+    }
+  }
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = resolveSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
@@ -1316,11 +1391,15 @@ async function runSerialFlash(ctx) {
   }
   let result;
   try {
-    result = await tool.execute(ctx.params, {
+    // 作用域字段（projectKey/scope/agent）只用于授权与提示，绝不作为烧录参数下传；
+    // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
+    const { projectKey: _projectKey, scope: _scope, agent: _agent, ...flashParams } = ctx.params;
+    result = await tool.execute(flashParams, {
+      // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
       signal: ctx.signal,
-      // F2：flash 的取消是"安全点"取消。signal 对 finish 类操作不会中止（写闪存不能 kill），
-      // 工具在每次真正开写之前用 cancelRequested() 决定要不要停。
+      // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
+      // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
       operationId: ctx.operationId,
       cancelRequested: ctx.cancelRequested,
     });
@@ -1329,7 +1408,7 @@ async function runSerialFlash(ctx) {
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
     throw error;
   }
-  await recordFlashAudit(ctx, result);
+  await recordFlashAudit(ctx, result, result?.sessionId);
   return result;
 }
 
@@ -1349,11 +1428,19 @@ function waitFailure(error, fallback) {
  * 同一套 waiter/timer/abort/close settle）。`sessionId`/`stableId` 的查找必须带调用方 scope。
  */
 async function runSerialWait(ctx) {
-  const { sessionId, stableId, event, afterCursor, timeoutMs } = ctx.params;
+  const { sessionId, stableId, event, afterCursor, timeoutMs, match } = ctx.params;
   const hasSessionId = typeof sessionId === 'string' && sessionId.trim() !== '';
   const hasStableId = typeof stableId === 'string' && stableId.trim() !== '';
   if (hasSessionId === hasStableId) {
     return validationFailure('exactly one of sessionId or stableId is required');
+  }
+  const waitEvent = event ?? 'online';
+  if (waitEvent === 'line') {
+    if (!isPlainObject(match) || typeof match.contains !== 'string' || match.contains.length < 1 || match.contains.length > 128) {
+      return validationFailure('event "line" requires match.contains (1–128 chars)');
+    }
+  } else if (match !== undefined) {
+    return validationFailure('match is only valid with event "line"');
   }
   const service = ctx.services.sessions;
   let session = null;
@@ -1374,11 +1461,27 @@ async function runSerialWait(ctx) {
       return failure('session/not-found', `No serial session with stableId ${stableId}`);
     }
   }
+  if (waitEvent === 'line') {
+    if (typeof session.waitForLine !== 'function') {
+      return failure('device/offline', 'Serial session does not support line waiting');
+    }
+    const lineOptions = {
+      contains: match.contains,
+      timeoutMs: timeoutMs ?? 30000,
+      signal: ctx.signal,
+    };
+    if (afterCursor !== undefined) lineOptions.afterCursor = afterCursor;
+    try {
+      return ok(await session.waitForLine(lineOptions));
+    } catch (error) {
+      return waitFailure(error, 'session/validation-failed');
+    }
+  }
   if (typeof session.waitForPresence !== 'function') {
     return failure('device/offline', 'Serial session does not support presence waiting');
   }
   const options = {
-    event: event ?? 'online',
+    event: waitEvent,
     timeoutMs: timeoutMs ?? 30000,
     signal: ctx.signal,
   };
@@ -1429,25 +1532,50 @@ function flashResultCode(result) {
  * 命中哪台设备的线索留给会话日志。审计失败**不改变返回**——动作已经发生，
  * 写盘坏了也不能把它翻成失败（`recordBestEffort` 的约定），所以这里不 try/catch 抛错以外的分支。
  *
- * `sessionId` 取这次烧录挂载的那个会话（有就填），让"谁在哪个会话上烧的"可追。
+ * `sessionId` 取这次烧录实际解析并锁定的那个会话（有就填），让"谁在哪个会话上烧的"可追；
+ * 没有可用身份时记动作名，不编一个假 id。
  */
-async function recordFlashAudit(ctx, result) {
+async function recordFlashAudit(ctx, result, resolvedSessionId = undefined) {
   const audit = ctx.services.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
   const code = flashResultCode(result);
   const failed = result?.ok === false;
+  // 只绑定实际解析并锁定的目标（成功结果里的 sessionId）；失败且没有目标时记动作名，
+  // 不把调用方请求的 id（可能跨项目/不存在）当成已绑定会话。
+  const sessionId = typeof resolvedSessionId === 'string' && resolvedSessionId !== ''
+    ? resolvedSessionId
+    : (typeof result?.sessionId === 'string' && result.sessionId !== '' ? result.sessionId : ctx.action);
   await audit.recordBestEffort({
     client: auditClient(ctx),
-    // 烧录动作本身没有 sessionId 参数（它是 flash-tool 的字段级契约），只能记本项目的活动会话：
-    // 拿不到就记动作名，不编一个假 id。
-    sessionId: activeSerialSessionId(ctx) ?? ctx.action,
+    sessionId,
     sessionType: 'serial',
     ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
     action: ctx.action,
     outcome: failed ? 'failed' : 'succeeded',
     code,
-    details: {},
+    details: flashAuditDetails(result),
   });
+}
+
+/** 烧录审计明细：只收白名单里的不透明标识/摘要/四轴值，固件路径与端口内容不进审计。 */
+function flashAuditDetails(result) {
+  if (result === null || typeof result !== 'object') return {};
+  const fingerprint = result.fingerprint ?? result.plan?.fingerprint
+    ?? (result.plan?.firmware !== null && typeof result.plan?.firmware === 'object' ? result.plan.firmware : null);
+  const details = {};
+  if (typeof result.flashId === 'string' && result.flashId !== '') details.flashId = result.flashId;
+  if (typeof fingerprint?.imageSha256 === 'string' && fingerprint.imageSha256 !== '') {
+    details.firmwareSha256 = fingerprint.imageSha256;
+  }
+  if (typeof fingerprint?.sourceElfSha256 === 'string' && fingerprint.sourceElfSha256 !== '') {
+    details.sourceElfSha256 = fingerprint.sourceElfSha256;
+  }
+  if (typeof result.executed === 'boolean') details.executed = result.executed;
+  if (Number.isInteger(result.exitCode)) details.exitCode = result.exitCode;
+  if (typeof result.verification === 'string' && result.verification !== '') details.verification = result.verification;
+  if (typeof result.device === 'string' && result.device !== '') details.device = result.device;
+  if (typeof result.outcome === 'string' && result.outcome !== '') details.outcome = result.outcome;
+  return details;
 }
 
 /**
@@ -1946,7 +2074,69 @@ function parseParams(row, params) {
 }
 
 /** `host.status`（§4.4 A）：宿主字段 + 本次令牌作用域下的会话投影（同一份 `listSessions`）。 */
+function reportTimeMs(value, label) {
+  if (value === undefined) return null;
+  if (Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return Date.parse(value);
+  return Number.NaN;
+}
+
+/**
+ * `host.status` 的第三阶段跨周期报告分支：只有调用方给了报告查询参数才启用；
+ * 缺省仍返回 `{host,sessions}`（既有返回形状不变）。只读时间线+烧录记录，
+ * 不调用 sessions/catalog/transport，零设备请求。
+ */
+async function runHostStatusReport(ctx) {
+  const evidence = ctx.services.evidence ?? ctx.services.deviceEvidence ?? null;
+  if (evidence === null || typeof evidence?.report !== 'function') {
+    return failure(INTERNAL, '设备跨周期证据服务不可用');
+  }
+  const params = ctx.params ?? {};
+  const rawIds = [];
+  for (const name of ['deviceId', 'stableId']) {
+    if (params[name] !== undefined) rawIds.push(params[name]);
+  }
+  if (Array.isArray(params.stableIds)) rawIds.push(...params.stableIds);
+  const deviceIds = [];
+  for (const raw of rawIds) {
+    const normalized = normalizeRequestedIdentity(raw);
+    if (normalized === null || !isStrongPortIdentity(normalized)) {
+      return validationFailure('deviceId/stableId 必须是强稳定身份（不能是 COM 端口）');
+    }
+    if (!deviceIds.includes(normalized)) deviceIds.push(normalized);
+  }
+  if (deviceIds.length > TIMELINE_MAX_REPORT_DEVICES) {
+    return validationFailure(`一次最多查询 ${TIMELINE_MAX_REPORT_DEVICES} 台设备`);
+  }
+  const fromMs = reportTimeMs(params.from, 'from');
+  const toMs = reportTimeMs(params.to, 'to');
+  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return validationFailure('from/to 必须是 ISO 时间或非负毫秒整数');
+  if (fromMs !== null && toMs !== null && fromMs > toMs) return validationFailure('from 不能晚于 to');
+  if (params.sinceSeq !== undefined && params.sinceCursor !== undefined && params.sinceSeq !== params.sinceCursor) {
+    return validationFailure('sinceSeq 与 sinceCursor 只能给一个');
+  }
+  const sinceSeq = params.sinceSeq ?? params.sinceCursor ?? null;
+  try {
+    const report = await evidence.report({
+      projectKey: projectKeyOf(ctx),
+      deviceIds: deviceIds.length > 0 ? deviceIds : null,
+      from: fromMs,
+      to: toMs,
+      sinceSeq,
+      now: ctx.now(),
+    });
+    return ok(report);
+  } catch (error) {
+    if (error instanceof RangeError) return validationFailure(error.message);
+    return failure(INTERNAL, operationErrorMessage(error));
+  }
+}
+
 function runHostStatus(ctx) {
+  const params = ctx.params ?? {};
+  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor']
+    .some((name) => params[name] !== undefined);
+  if (reportRequested) return runHostStatusReport(ctx);
   const service = ctx.services.sessions;
   const listed = service !== null && typeof service?.listSessions === 'function'
     ? service.listSessions({ scope: ctx.scope })
@@ -2254,7 +2444,7 @@ export function createActionDispatcher({
       owner: operationOwnerOf(scope, identity),
       digest: operationId === null ? null : operationDigest(request.action, request.params),
       action: row.action,
-      deadlineAt: operationDeadlineOf(source.deadlineAt, now),
+      deadlineAt: operationDeadlineOf(source.deadlineAt, now, request.params),
       externalSignal: source.signal ?? null,
       policy: operationPolicyOf(row.action),
     });

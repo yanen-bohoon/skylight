@@ -12,7 +12,7 @@
  * differ. Only the shared vocabulary lives here.
  */
 
-import { resolveScope } from './project-scope.js';
+import { SCOPE_LEVELS, projectKeyProblem, resolveScope } from './project-scope.js';
 
 /**
  * Error-code prefixes the Host owns.
@@ -310,4 +310,27 @@ export function executionScope(exec = {}, resolveCallerScope = null) {
   const derived = typeof resolveCallerScope === 'function' ? resolveCallerScope(meta.dshSessionId) : null;
   const projectKey = typeof derived === 'string' && derived !== '' ? derived : meta.projectKey;
   return resolveScope({ projectKey, dshSessionId: meta.dshSessionId });
+}
+
+/**
+ * 动作面交给烧录工具的可信作用域。P0-1：`exec.scope` 只能来自验证后的令牌，
+ * 绝不能把 `exec` 里其它可能存在的 projectKey/workspace 当回退，否则默认桶
+ * 会借任何执行上下文接管别的项目的会话。
+ *
+ * @param {object} [exec]
+ * @returns {Readonly<{ level: string, projectKey: string, dshSessionId: string | null }>}
+ */
+export function trustedExecutionScope(exec = {}) {
+  const source = exec !== null && typeof exec === 'object' ? exec : {};
+  const raw = source.scope;
+  // 先验证、后归一化：缺失 scope、未知 level、空/非法 projectKey 都不能被
+  // resolveScope 的默认值悄悄归一成「默认项目」，否则直调就能绕过项目隔离。
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (!SCOPE_LEVELS.includes(raw.level)) return null;
+  if (projectKeyProblem(raw.projectKey) !== null) return null;
+  return resolveScope({
+    level: raw.level,
+    projectKey: raw.projectKey,
+    ...raw.dshSessionId === undefined ? {} : { dshSessionId: raw.dshSessionId },
+  });
 }

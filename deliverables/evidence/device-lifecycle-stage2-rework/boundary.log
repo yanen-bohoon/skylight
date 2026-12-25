@@ -1,0 +1,9 @@
+binhang {"ok":false,"err":"flash/timeout","msg":"esptool operation timed out","exec":true,"verify":"unknown","device":"unverified","out":"unknown","tx":1,"sessions":1,"hash":"b1a4091763b57b89422a5d19f0f65ebe76c40ea9ddf7943797c30b07bfd666c2","actual":null,"calls":[["--chip","esp32","--port","COM7","--baud","115200","write_flash","0x10000","~/binhang/fw.bin"]],"retry":{"auto":false}}
+binhangabort {"ok":false,"err":"flash/aborted","msg":"esptool operation was aborted","exec":true,"verify":"unknown","device":"unverified","out":"unknown","tx":1,"sessions":1,"hash":"b1a4091763b57b89422a5d19f0f65ebe76c40ea9ddf7943797c30b07bfd666c2","actual":null,"calls":[["--chip","esp32","--port","COM7","--baud","115200","write_flash","0x10000","~/binhangabort/fw.bin"]],"retry":{"auto":false}}
+binlost {"ok":true,"exec":true,"verify":"passed","device":"offline","out":"unknown","tx":1,"sessions":1,"hash":"b1a4091763b57b89422a5d19f0f65ebe76c40ea9ddf7943797c30b07bfd666c2","actual":"b1a4091763b57b89422a5d19f0f65ebe76c40ea9ddf7943797c30b07bfd666c2","calls":[["--chip","esp32","--port","COM7","--baud","115200","write_flash","0x10000","~/binlost/fw.bin"]],"retry":{"auto":false}}
+history /tmp/s2-repro/run1798115769052 [
+  'ok',        'action',
+  'records',   'total',
+  'truncated', 'sessionId',
+  'stableId',  'retry'
+] 3

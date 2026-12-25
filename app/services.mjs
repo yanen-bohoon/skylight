@@ -15,8 +15,11 @@ import { join } from 'node:path';
 import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { listPorts } from '../host/port-catalog.js';
+import { createPortCatalog, listPorts } from '../host/port-catalog.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createFlashRecordStore } from '../host/flash-records.js';
+import { createDeviceTimelineStore } from '../host/device-timeline.js';
+import { createDeviceEvidenceService } from '../host/device-evidence.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
@@ -37,14 +40,19 @@ import { SshTerminalArchiveStore } from '../host/ssh-terminal-archive.js';
 /**
  * 端口目录：`ports.list` 与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
  *
+ * 扫描缓存/节流/严格新鲜度统一由 `host/port-catalog.js` 的 `createPortCatalog` 维护：
+ * `list` 供读口、`discover` 供打开/重连、`verify` 供烧录执行前检查（必须看到调用之后
+ * 启动且成功的扫描；错误、取消、过旧结果都拒绝）。
+ *
  * `serialport` 在第一次枚举时才被加载（`SerialPort.list`），所以主机起得来不需要插着设备。
  */
-function createPortCatalog() {
-  return {
-    list({ signal } = {}) {
-      return import('serialport').then(({ SerialPort }) => listPorts({ list: () => SerialPort.list(), signal }));
+function createProductionPortCatalog() {
+  return createPortCatalog({
+    list: async () => {
+      const { SerialPort } = await import('serialport');
+      return listPorts({ list: () => SerialPort.list() });
     },
-  };
+  });
 }
 
 /**
@@ -84,6 +92,7 @@ function createActiveSessionTable() {
  *   // 串口传输层的既有注入点（`SerialLogService` 构造参数）原样透传；
  *   // 不传时行为与以前逐字相同（真 `SerialPortTransport`）。演示/测试用它注入假串口。
  *   transportFactory?: Function,
+ *   timelineOptions?: object,
  * }} options `dataDir` 是 SSH 五份档案所在的目录（§3.7）。
  * @returns {{
  *   sessions: object,
@@ -94,6 +103,8 @@ function createActiveSessionTable() {
  *   guard: object,
  *   catalog: object,
  *   flash: object,
+ *   timeline: object,
+ *   evidence: object,
  *   audit: object,
  *   unavailable: string[],
  *   dispose: () => Promise<void>,
@@ -109,12 +120,13 @@ export function createHostServices({
   catalog,
   transportFactory,
   events = null,
+  timelineOptions = undefined,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
   }
 
-  const portCatalog = catalog ?? createPortCatalog();
+  const portCatalog = catalog ?? createProductionPortCatalog();
 
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
   //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。
@@ -196,8 +208,23 @@ export function createHostServices({
     sessionCreator: serial,
   });
 
+  // ③b 第三阶段：跨周期证据时间线（独立持久化文档槽位，Host 重启后可读）。
+  const deviceTimeline = createDeviceTimelineStore({
+    documentStore: storage.deviceTimeline,
+    now,
+    ...(timelineOptions !== null && typeof timelineOptions === 'object' ? timelineOptions : {}),
+  });
+
   // ④ 烧录：字段级契约是 `flash-tool` 的 `PARAMETERS`，动作面只转发。
-  const flash = createSerialFlashTool({ service: serial, now });
+  const flashRecords = createFlashRecordStore({ documentStore: storage.flashRecords });
+  // 第三阶段：证据服务接真实串口生命周期/日志行/缺口钩子；报告只读，不碰传输。
+  const evidence = createDeviceEvidenceService({
+    timeline: deviceTimeline,
+    sessions: serial,
+    flashRecords,
+    now,
+  });
+  const flash = createSerialFlashTool({ service: serial, now, records: flashRecords, timeline: evidence });
 
   // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。
@@ -271,6 +298,8 @@ export function createHostServices({
     guard,
     catalog: portCatalog,
     flash,
+    timeline: deviceTimeline,
+    evidence,
     audit: hostAudit,
     devices,
     projects,
@@ -283,6 +312,8 @@ export function createHostServices({
       await debugTools.dispose?.();
       devices.dispose?.();
       await serial.dispose();
+      await evidence.dispose();
+      portCatalog.dispose?.();
     },
   };
 }

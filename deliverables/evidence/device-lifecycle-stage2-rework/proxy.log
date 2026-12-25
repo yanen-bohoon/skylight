@@ -1,0 +1,84 @@
+http { stableId: 'B' } device/ambiguous false skipped undefined undefined undefined []
+http { portPath: 'COM8' } flash/port-mismatch false skipped undefined undefined undefined []
+http { action: 'plan', dryRun: true } true false undefined undefined undefined undefined []
+http { action: 'erase', dryRun: true } true false undefined undefined undefined undefined []
+http { action: 'reset', dryRun: true, bootLogMs: 100 } true false undefined undefined undefined undefined []
+http { action: 'reset', bootLogMs: 100 } true true skipped true {
+  text: 'EARLY',
+  hostTime: 1798115773156,
+  level: null,
+  deviceTime: null,
+  tag: null,
+  message: 'EARLY',
+  parsed: false
+} true []
+http { verify: false } true true skipped undefined undefined undefined [
+  [ '--port', 'COM7', 'chip_id' ],
+  [
+    '--chip',
+    'esp32s3',
+    '--port',
+    'COM7',
+    '--baud',
+    '115200',
+    'write_flash',
+    '0x10000',
+    '/tmp/s2-repro/run1798115772477/app.bin'
+  ]
+]
+http { resetAfter: 'hard', bootLogMs: 100 } true true passed true {
+  text: 'EARLY',
+  hostTime: 1798115773801,
+  level: null,
+  deviceTime: null,
+  tag: null,
+  message: 'EARLY',
+  parsed: false
+} true [
+  [ '--port', 'COM7', 'chip_id' ],
+  [
+    '--chip',
+    'esp32s3',
+    '--port',
+    'COM7',
+    '--baud',
+    '115200',
+    'write_flash',
+    '0x10000',
+    '/tmp/s2-repro/run1798115772477/app.bin'
+  ]
+]
+rpc cross { code: 'session/not-found', message: '当前项目内没有会话 serial-log-1' } []
+rpc valid true [
+  [ '--port', 'COM7', 'chip_id' ],
+  [
+    '--chip',
+    'esp32s3',
+    '--port',
+    'COM7',
+    '--baud',
+    '115200',
+    'write_flash',
+    '0x10000',
+    '/tmp/s2-repro/run1798115772477/app.bin'
+  ]
+]
+rpc deadline ms 490000
+stdio {"ok":true,"action":"flash","sessionId":"serial-log-1","plan":{"firmware":{"size":256,"sha256":"b1a4091763b57b89422a5d19f0f65ebe76c40ea9ddf7 [
+  [ '--port', 'COM7', 'chip_id' ],
+  [
+    '--chip',
+    'esp32s3',
+    '--port',
+    'COM7',
+    '--baud',
+    '115200',
+    'write_flash',
+    '0x10000',
+    '/tmp/s2-repro/run1798115772477/app.bin'
+  ]
+] 12275
+history 4 /tmp/s2-repro/run1798115772477
+reloaded C:/fake/project 4
+reloaded C:/other 0
+ring 500 5

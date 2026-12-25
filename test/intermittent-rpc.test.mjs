@@ -8,7 +8,6 @@ function pendingSessionInfo(options) {
     path: options.path ?? '',
     baudRate: options.baudRate,
     stableId: options.stableId,
-    presencePolicy: 'intermittent',
     state: 'waiting-device',
     lastSeen: null,
     offlineSince: 1234,
@@ -16,7 +15,7 @@ function pendingSessionInfo(options) {
   };
 }
 
-test('serial.open forwards intermittent presence options to the service', async () => {
+test('serial.open forwards unified session options to the service', async () => {
   let openedOptions = null;
   const { call } = actionHarness({
     services: {
@@ -34,7 +33,6 @@ test('serial.open forwards intermittent presence options to the service', async 
     path: ' COM18 ',
     baudRate: 115200,
     stableId: ' rpc-stable-1 ',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 0,
     reconnectDelaysMs: [10, 20, 40],
     waitForDeviceMs: 0,
@@ -44,7 +42,6 @@ test('serial.open forwards intermittent presence options to the service', async 
     path: 'COM18',
     baudRate: 115200,
     stableId: 'rpc-stable-1',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 0,
     reconnectDelaysMs: [10, 20, 40],
     waitForDeviceMs: 0,
@@ -59,8 +56,7 @@ test('serial.open forwards intermittent presence options to the service', async 
         path: 'COM18',
         baudRate: 115200,
         stableId: 'rpc-stable-1',
-        presencePolicy: 'intermittent',
-        state: 'waiting-device',
+            state: 'waiting-device',
         lastSeen: null,
         offlineSince: 1234,
         reconnectAttempt: 0,
@@ -69,7 +65,7 @@ test('serial.open forwards intermittent presence options to the service', async 
   });
 });
 
-test('serial.open allows an intermittent open without a port path but keeps strict path validation', async () => {
+test('serial.open allows an offline open with stableId but requires path or stableId', async () => {
   let openedOptions = null;
   const { call } = actionHarness({
     services: {
@@ -85,7 +81,6 @@ test('serial.open allows an intermittent open without a port path but keeps stri
   const result = await call('serial.open', {
     baudRate: 115200,
     stableId: 'rpc-stable-nopath',
-    presencePolicy: 'intermittent',
     waitForDeviceMs: 0,
   });
 
@@ -93,7 +88,6 @@ test('serial.open allows an intermittent open without a port path but keeps stri
   assert.deepEqual(openedOptions, {
     baudRate: 115200,
     stableId: 'rpc-stable-nopath',
-    presencePolicy: 'intermittent',
     waitForDeviceMs: 0,
     channel: 'panel',
     scope: { level: 'global' },
@@ -106,7 +100,7 @@ test('serial.open allows an intermittent open without a port path but keeps stri
   assert.equal(strict.error.code, 'session/validation-failed');
 });
 
-test('serial.open rejects invalid presence options before touching the service', async () => {
+test('serial.open rejects invalid options before touching the service', async () => {
   let called = false;
   const { call } = actionHarness({
     services: {
@@ -120,17 +114,17 @@ test('serial.open rejects invalid presence options before touching the service',
   });
 
   const invalidPayloads = [
-    { path: 'COM3', baudRate: 115200, presencePolicy: 'intermittent' },
-    { path: 'COM3', baudRate: 115200, presencePolicy: 'sleepy', stableId: 'x' },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', absenceTimeoutMs: -1 },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', absenceTimeoutMs: 1.5 },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', waitForDeviceMs: -5 },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', waitForDeviceMs: '0' },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', reconnectDelaysMs: [] },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', reconnectDelaysMs: 'fast' },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', reconnectDelaysMs: [10, -1] },
-    { path: 'COM3', baudRate: 115200, stableId: 'x', presencePolicy: 'intermittent', reconnectDelaysMs: [10, '20'] },
-    { path: 'COM3', baudRate: 115200, stableId: 42, presencePolicy: 'intermittent' },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', absenceTimeoutMs: -1 },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', absenceTimeoutMs: 1.5 },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', waitForDeviceMs: -5 },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', waitForDeviceMs: '0' },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', reconnectDelaysMs: [] },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', reconnectDelaysMs: 'fast' },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', reconnectDelaysMs: [10, -1] },
+    { path: 'COM3', baudRate: 115200, stableId: 'x', reconnectDelaysMs: [10, '20'] },
+    { path: 'COM3', baudRate: 115200, stableId: 42 },
+    { baudRate: 115200 },
+    { path: '  ', baudRate: 115200 },
   ];
 
   for (const payload of invalidPayloads) {
@@ -156,8 +150,7 @@ test('serial.open passes device/* codes through for offline, timeout, and ambigu
       path: 'COM3',
       baudRate: 115200,
       stableId: 'rpc-stable-code',
-      presencePolicy: 'intermittent',
-    });
+      });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, code);
     assert.match(result.error.message, /offline/);
@@ -197,7 +190,7 @@ test('serial.write passes device/* codes through; sessions.close keeps the sessi
   assert.equal(closeResult.error.code, 'session/close-failed');
 });
 
-test('sessions.list passes intermittent presence fields through unchanged', async () => {
+test('sessions.list passes unified presence fields through unchanged', async () => {
   const sessions = [{
     id: 'session-pending',
     path: 'COM18',
@@ -205,7 +198,6 @@ test('sessions.list passes intermittent presence fields through unchanged', asyn
     kind: 'native',
     state: 'waiting-device',
     stableId: 'rpc-stable-list',
-    presencePolicy: 'intermittent',
     lastSeen: null,
     offlineSince: 1234,
     reconnectAttempt: 2,

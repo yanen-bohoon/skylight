@@ -1,0 +1,28 @@
+Command: npm test (node --test --test-isolation=none "test/*.test.mjs")
+Date: 2026-12-24
+HEAD: 7757078 + working-tree stage3 rework2 changes
+
+✔ xterm assets: missing assets return 404 and an old webServer without register is tolerated (0.3262ms)
+✔ xterm assets: the packaged ES modules really load and export Terminal/FitAddon/SearchAddon (64.3018ms)
+ℹ tests 2187
+ℹ suites 0
+ℹ pass 2170
+ℹ fail 7
+ℹ cancelled 0
+ℹ skipped 10
+ℹ todo 0
+ℹ duration_ms 553098.487474
+
+
+Failing (same 7 known baseline failures):
+✖ client.js generated regions match their client-src sources (236.1862ms)
+✖ createMainHost: 隔离实例照常拿锁，但跳过存储根/launcher 迁移 (2.2053ms)
+✖ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.5703ms)
+✖ failing tests:
+✖ icon.svg is a small, well-formed SVG asset (3.0642ms)
+✖ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (0.9025ms)
+✖ 版本一致 + 二进制在 → 不调用安装，结果 ok (4.2893ms)
+✖ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (0.7045ms)
+
+Baseline 7757078 (prior report): 2181 tests / 2164 pass / 7 fail / 10 skipped
+This run: 2187 tests (+6 new rework2) / 2170 pass / 7 fail / 10 skipped

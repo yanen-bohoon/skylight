@@ -7,6 +7,8 @@
  */
 
 export const PRESENCE_EVENT_TYPES = Object.freeze(['online', 'offline', 'ambiguous', 'suspended']);
+/** `serial_wait` 可等待事件：presence 四态 + 第三阶段关键字行等待。 */
+export const SERIAL_WAIT_EVENT_TYPES = Object.freeze([...PRESENCE_EVENT_TYPES, 'line']);
 
 /** 会话内部状态 → 可等待的 presence 事件；`connecting`/`disconnected` 没有事件。 */
 const PRESENCE_OF_STATE = Object.freeze({

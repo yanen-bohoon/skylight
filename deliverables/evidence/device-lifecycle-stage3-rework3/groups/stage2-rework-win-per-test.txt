@@ -1,0 +1,29 @@
+pattern=阻断 1： rc=0
+✔ 阻断 1：dryRun 所有入口统一转 plan，零传输/擦写/RTS/设备，executed:false (631.8025ms)
+ℹ pass 1
+ℹ fail 0
+pattern=阻断 2： rc=0
+✔ 阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默认路径 300s 深睡不提前取消 (407.1347ms)
+ℹ pass 1
+ℹ fail 0
+pattern=阻断 3： rc=0
+✔ 阻断 3：elf2image 主/子参数位置严格且保留构建参数，错误顺序拒绝 (725.7267ms)
+ℹ pass 1
+ℹ fail 0
+pattern=阻断 4： rc=0
+✔ 阻断 4：可信清单绑定当前源 ELF 与构建参数；等待期间镜像变更零写拒绝 (469.3542ms)
+ℹ pass 1
+ℹ fail 0
+pattern=阻断 5： rc=0
+✔ 阻断 5：sessionId 与调用方目标标识冲突执行前拒绝，零探测/进程/设备 (382.9383ms)
+ℹ pass 1
+ℹ fail 0
+pattern=阻断 6： rc=0
+✔ 阻断 6：芯片冲突早于转换进程；二进制分区表 MD5/字段、应用分区 64KiB 对齐与隐式偏移、BIN 范围校验 (804.435ms)
+ℹ pass 1
+ℹ fail 0
+pattern=非阻断项： rc=0
+✔ 非阻断项：verify:false 省略 --verify，不再传无效 --no-verify (701.3051ms)
+ℹ pass 1
+ℹ fail 0
+summary: pass=7 fail=0

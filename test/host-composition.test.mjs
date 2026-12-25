@@ -217,7 +217,7 @@ test('composition: every registered action reaches a real dependency (no *-unava
   assert.ok(String(sshOpen.error.code).startsWith('ssh/'), `ssh.open 必须回 ssh/* 领域码，实际 ${sshOpen.error.code}`);
 
   // 项目级令牌同样能走到服务（作用域来自令牌，不是参数）。
-  const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: {}, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
+  const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: { projectKey: 'C:/work/a' }, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
   assert.equal(projectList.ok, true);
   assert.equal(projectList.value.projectKey, 'C:/work/a');
 });
@@ -295,11 +295,15 @@ test('composition: a device-dependent action answers a contract code, never *-un
   assert.equal(open.body.ok, false);
   assert.equal(open.body.error.code, 'session/validation-failed', JSON.stringify(open.body.error));
 
-  // 给一个不存在的端口：走到真实服务后由端口层报 `port/*`（契约内已有的族）。
+  // 给一个不存在的端口：统一持久会话必须保留离线 pending 会话（state=open,
+  // presence=offline），不能退化成宽泛域错误——离线会话与日志是自动恢复的前提。
   const missingPort = await rpc('serial.open', { path: 'COM__u10_does_not_exist__' });
-  assert.equal(missingPort.body.ok, false);
-  assert.match(missingPort.body.error.code, /^(port|session|device)\//u, `必须是契约内的领域码，实际 ${missingPort.body.error.code}`);
-  assert.notEqual(missingPort.body.error.code, 'session/unavailable');
+  assert.equal(missingPort.body.ok, true, JSON.stringify(missingPort.body.error));
+  assert.equal(missingPort.body.value.session.state, 'open');
+  assert.equal(missingPort.body.value.session.presence, 'offline');
+  const openedId = missingPort.body.value.session.id;
+  const listed = await rpc('sessions.list');
+  assert.ok(listed.body.value.sessions.some((entry) => entry.id === openedId), '离线会话必须保留在列表中');
 });
 
 test('composition: profiles, guard and log settings are real files, not placeholders', async (t) => {

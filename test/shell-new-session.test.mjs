@@ -109,7 +109,7 @@ test('new: serial and ssh bodies match serial.open / ssh.open params exactly', a
   // §4.4 C：serial.open 的可选集；§4.4 D：ssh.open 的全部字段。
   const SERIAL_KEYS = new Set([
     'path', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
-    'stableId', 'presencePolicy', 'absenceTimeoutMs', 'autoReconnect', 'maxLines', 'maxBytes',
+    'stableId', 'absenceTimeoutMs', 'maxLines', 'maxBytes',
     'name',
   ]);
   const SSH_KEYS = new Set(['host', 'port', 'user', 'identityFile', 'password', 'profileId', 'managedKey', 'name']);
@@ -371,9 +371,9 @@ test('new: validation failure does not submit', async () => {
   assert.equal(sshInvalid.fields.user, NEW_SESSION_TEXT.errors.user);
   const badPort = validateNewSession(sshForm({ port: '70000' }), { profiles: [] });
   assert.equal(badPort.fields.port, NEW_SESSION_TEXT.errors.portNumber);
-  // 间歇设备必须给稳定 ID（§4.4 在线策略那一行）。
-  const intermittent = validateNewSession(serialForm({ presencePolicy: 'intermittent', stableId: '' }), { ports: ports('COM3') });
-  assert.equal(intermittent.fields.stableId, NEW_SESSION_TEXT.errors.stableId);
+  // 稳定 ID 仍受长度上限约束（过长的稳定 ID 也不许提交）。
+  const longStableId = validateNewSession(serialForm({ stableId: 'x'.repeat(300) }), { ports: ports('COM3') });
+  assert.equal(longStableId.fields.stableId, NEW_SESSION_TEXT.errors.stableId);
 });
 
 test('new: type cards keep their own field values', () => {
@@ -449,13 +449,13 @@ test('new: two opens of the same endpoint get distinct opIds (U26 L2)', async ()
 });
 
 test('new: the absence timeout error has its own copy (U26 L4)', () => {
-  // 缺席超时给的不是稳定 ID 那句「间歇设备必须填写稳定 ID」。
-  const broken = validateNewSession(serialForm({ presencePolicy: 'intermittent', stableId: 'usb-1', absenceTimeoutMs: 'not-a-number' }), { ports: ports('COM3') });
+  // 缺席超时给的不是稳定 ID 那句错误文案。
+  const broken = validateNewSession(serialForm({ stableId: 'usb-1', absenceTimeoutMs: 'not-a-number' }), { ports: ports('COM3') });
   assert.equal(broken.ok, false);
   assert.equal(broken.fields.absenceTimeoutMs, NEW_SESSION_TEXT.errors.absenceTimeoutMs);
   assert.notEqual(broken.fields.absenceTimeoutMs, NEW_SESSION_TEXT.errors.stableId, '不再错用稳定 ID 文案');
   // 合法值（下拉档位）不报。
-  const fine = validateNewSession(serialForm({ presencePolicy: 'intermittent', stableId: 'usb-1', absenceTimeoutMs: 600000 }), { ports: ports('COM3') });
+  const fine = validateNewSession(serialForm({ stableId: 'usb-1', absenceTimeoutMs: 600000 }), { ports: ports('COM3') });
   assert.equal(fine.fields.absenceTimeoutMs, undefined);
 });
 

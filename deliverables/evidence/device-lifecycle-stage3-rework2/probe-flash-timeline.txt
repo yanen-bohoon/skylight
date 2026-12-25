@@ -1,0 +1,4 @@
+reset bootLogMs:0 bootLog: {"lineCount":2,"complete":true,"truncated":false,"gap":false}
+timeline after empty complete bootLog: [{"kind":"online","epoch":1,"validity":"observed"},{"kind":"boot","epoch":1,"validity":"observed"},{"kind":"reset","epoch":2,"validity":"observed"},{"kind":"boot","epoch":2,"validity":"observed"}]
+cycles: {"wakeups":0,"complete":0,"items":[{"boot":true,"complete":false,"reason":"reset-boundary"},{"boot":true,"complete":false,"reason":null}]}
+unverified: [{"kind":"deep-sleep","reason":"no-deep-sleep-evidence"}]

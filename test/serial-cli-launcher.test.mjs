@@ -344,7 +344,6 @@ test('serial-cli unit: RPC 信封与鉴权头（action/params/client + x-skyligh
       dataBits: 7,
       stopBits: undefined,
       parity: undefined,
-      presencePolicy: undefined,
       stableId: undefined,
     },
   });

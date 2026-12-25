@@ -1,0 +1,11 @@
+PASS NB1 reset事件flashId关联id存在且reset/boot同epoch: {"flashEvents":0,"resetFlashId":"reset-38bced60-0e5a-431e-a89f-22c0717e6a6e","resetEpoch":2,"boots":[{"epoch":1,"flashId":null},{"epoch":2,"flashId":"reset-38bced60-0e5a-431e-a89f-22c0717e6a6e"}]}
+PASS NB2a catalog gap在失败+offline期间保持open，成功扫描后闭合: {"midOpen":1,"afterOpen":0}
+PASS NB2b dropped-lines时间线gap区间字段检查: {"gaps":[{"count":10,"total":10,"archivedLines":0,"lostLines":10,"cumulativeArchivedLines":0,"cumulativeLostLines":10,"code":"logs/write-failed"}]}
+NB3 error TypeError: rootToken must be 43 base64url characters
+    at assertRootToken (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/app/announce.mjs:204:11)
+    at new ClientRegistry (file:///C:/Users/Administrator/orca/workspaces/dsh-io-workbench/vendace/host/client-registry.js:90:23)
+    at file:///C:/Users/Administrator/AppData/Local/Temp/dsh-stage3-review-270927b/repro/rev-nonblock.mjs:114:21
+PASS NB3-flashesTruncated FlashRecordStore.list(limit:200) 对201+真实记录能否触发 >200 截断标志: {"listLen":200,"total":205,"truncatedByStore":true}
+FAIL NB4 serial_read 默认8192(活跃+归档)与非法参数 tool/invalid-arguments: {"activeBytes":8192,"archBytes":20038,"codes":["tool/invalid-arguments","tool/invalid-arguments","tool/invalid-arguments"]}
+FAIL NB5 serial_wait line abort在30ms取消立即拒绝(不等5s超时): {"code":"session/closed"}
+{"suite":"NB","pass":4,"fail":2}

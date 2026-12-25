@@ -74,7 +74,7 @@ const CARD_CASES = [
     prepare: (model) => { model.newSession(); },
     required: [
       'cardId', 'sessionId', 'transport', 'kind', 'stage', 'path', 'baudRate',
-      'presencePolicy', 'state', 'expanded', 'active', 'error',
+      'state', 'expanded', 'active', 'error',
     ],
     forbidden: [
       ...SSH_ONLY, ...SSH_SESSION_ONLY, ...SSH_DRAFT_ONLY, ...SERIAL_SESSION_ONLY,
@@ -94,7 +94,7 @@ const CARD_CASES = [
     ],
     forbidden: [
       'stage', ...SSH_SESSION_ONLY, ...SERIAL_SESSION_ONLY, ...SESSION_ONLY,
-      'path', 'portKind', 'baudRate', 'stableId', 'presencePolicy',
+      'path', 'portKind', 'baudRate', 'stableId',
       'absenceTimeoutMs', 'reconnectDelaysMs', 'dataBits', 'parity', 'stopBits',
       'flow', 'rts', 'dtr', 'autoReconnect',
     ],
@@ -106,7 +106,7 @@ const CARD_CASES = [
     prepare: async (model) => { await model.openPort({ path: 'COM18', stableId: 'COM18' }); },
     required: [
       'cardId', 'sessionId', 'transport', 'kind', 'portKind', 'path', 'name',
-      'baudRate', 'stableId', 'presencePolicy', 'absenceTimeoutMs', 'reconnectDelaysMs',
+      'baudRate', 'stableId', 'absenceTimeoutMs', 'reconnectDelaysMs',
       'state', 'expanded', 'active', 'dataBits', 'parity', 'stopBits', 'flow',
       'rts', 'dtr', 'autoReconnect', 'error',
     ],
@@ -128,7 +128,7 @@ const CARD_CASES = [
     },
     required: [
       ...SESSION_FIELDS, 'portKind', 'path', 'name', 'baudRate', 'stableId',
-      'presencePolicy', 'absenceTimeoutMs', 'reconnectDelaysMs',
+      'absenceTimeoutMs', 'reconnectDelaysMs',
       ...SERIAL_SESSION_ONLY, 'dataBits', 'parity', 'stopBits', 'flow',
       'rts', 'dtr', 'autoReconnect',
     ],
@@ -151,7 +151,7 @@ const CARD_CASES = [
     ],
     forbidden: [
       'stage', ...SSH_DRAFT_ONLY, ...SERIAL_SESSION_ONLY, 'path', 'name',
-      'portKind', 'baudRate', 'stableId', 'presencePolicy', 'absenceTimeoutMs',
+      'portKind', 'baudRate', 'stableId', 'absenceTimeoutMs',
       'reconnectDelaysMs', 'dataBits', 'parity', 'stopBits', 'flow', 'rts',
       'dtr', 'autoReconnect',
     ],

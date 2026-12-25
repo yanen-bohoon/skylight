@@ -2,13 +2,11 @@ import { splitFilterTerms, textValue } from './values.js';
 import { normalizeError } from './errors.js';
 import { ESP_LEVELS } from '../../host/esp-log.js';
 import {
-  SESSION_STATE_SET, EMPTY_SEND_DRAFT, DEFAULT_PRESENCE_POLICY,
+  SESSION_STATE_SET, EMPTY_SEND_DRAFT,
   SSH_TERMINAL_DEFAULT_COLS, SSH_TERMINAL_DEFAULT_ROWS,
 } from './model-constants.js';
 import { hostTimeDate } from './model-helpers.js';
 import { DEFAULT_BAUD_RATE } from './settings-constants.js';
-
-export const PRESENCE_POLICIES = Object.freeze(['strict', 'intermittent']);
 
 export const PRESENCE_STATES = Object.freeze(['waiting-device', 'ambiguous']);
 export const PRESENCE_STATE_SET = new Set(PRESENCE_STATES);
@@ -23,12 +21,6 @@ export function normalizeSessionState(value) {
   if (state === 'closed') return 'disconnected';
   if (state === 'failed') return 'error';
   return SESSION_STATE_SET.has(state) ? state : null;
-}
-
-export function normalizePresencePolicy(value) {
-  if (value === 'intermittent') return 'intermittent';
-  if (value === 'strict') return 'strict';
-  return null;
 }
 
 export function presenceTimestamp(value) {
@@ -275,7 +267,6 @@ export function normalizeSessionInfo(value) {
   const baudRate = Number.isInteger(value.baudRate) && value.baudRate > 0
     ? value.baudRate
     : DEFAULT_BAUD_RATE;
-  const presencePolicy = normalizePresencePolicy(value.presencePolicy);
   return Object.freeze({
     transport: 'serial',
     id,
@@ -283,11 +274,10 @@ export function normalizeSessionInfo(value) {
     baudRate,
     kind: value.kind === 'native' || value.kind === 'bridge' ? value.kind : 'unknown',
     stableId: textValue(value.stableId),
-    presencePolicy,
     lastSeen: presenceTimestamp(value.lastSeen),
     offlineSince: presenceTimestamp(value.offlineSince),
     reconnectAttempt: presenceAttempt(value.reconnectAttempt),
-    state: serialStateOf(value, presencePolicy),
+    state: serialStateOf(value),
     external: value.external === true,
     origin,
     dshSessionId,
@@ -302,9 +292,8 @@ export function normalizeSessionInfo(value) {
  * 会把它归一成「已连接」——设备不发电，3 秒后顶部就误报「数据流已中断、不会自己恢复」。
  * 严格会话的掉线是终态 `error`，不经这一映射，行为保持不变。
  */
-function serialStateOf(value, presencePolicy) {
+function serialStateOf(value) {
   const state = normalizeSessionState(value.state);
-  if (presencePolicy !== 'intermittent') return state;
   if (value.presence !== 'offline' && value.presence !== 'ambiguous') return state;
   // 只改写「还在线」的假象：`error`（离线超时/终态）等真实结论优先。
   if (state !== 'connected' && state !== 'reconnecting') return state;
@@ -338,7 +327,6 @@ export function sessionInfoOf(record) {
     baudRate: record.baudRate,
     kind: record.kind,
     stableId: record.stableId,
-    presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
     lastSeen: record.lastSeen ?? null,
     offlineSince: record.offlineSince ?? null,
     reconnectAttempt: record.reconnectAttempt ?? null,

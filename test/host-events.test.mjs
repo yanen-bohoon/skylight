@@ -595,7 +595,6 @@ test('source: an internal reconnect (connected→reconnecting→connected) emits
     path: 'COM3',
     baudRate: 115200,
     stableId: 'usb-stable-h1',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 0,
     waitForDeviceMs: 0,
     reconnectDelaysMs: [10, 10, 10],
@@ -625,22 +624,21 @@ test('source: an internal reconnect (connected→reconnecting→connected) emits
   await session.close();
 });
 
-test('T5: a strict device loss is published by the service as session.error, not presence', async () => {
+test('T5: a device loss is published as a presence change while the session is preserved', async () => {
   const { bus, service } = realSerialHarness({ resolvePort: null, transport: new FakeTransport() });
   const session = await service.open({ path: 'COM8', baudRate: 115200 });
   const openedSeq = bus.frames.find((frame) => frame.type === 'session.opened').seq;
 
   const state = await session.noteDeviceLost('设备已断开');
-  assert.equal(state, 'error', 'strict 会话丢了设备就是 error');
+  assert.equal(state, 'waiting-device', '统一会话掉线后保留，等待自动恢复');
 
   const after = bus.frames.filter((frame) => frame.seq > openedSeq);
-  assert.deepEqual(after.map((frame) => frame.type), ['session.error'], 'T5 只发一条 session.error');
+  assert.deepEqual(after.map((frame) => frame.type), ['session.presence'], '掉线只发一条 presence');
   const frame = after[0];
-  assert.equal(frame.data.session.id, session.getInfo().id);
-  assert.equal(frame.data.session.state, 'error');
-  assert.equal(frame.data.error.code, 'device/offline');
-  assert.equal(frame.data.error.message, '设备已断开');
-  assert.equal(bus.frames.some((entry) => entry.type === 'session.presence'), false, 'T5 不许伪装成 presence');
+  assert.equal(frame.data.id, session.getInfo().id);
+  assert.equal(frame.data.presence, 'offline');
+  assert.equal(frame.data.reason, 'device/offline');
+  assert.equal(bus.frames.some((entry) => entry.type === 'session.error'), false, '离线不是终态错误');
 
   await session.close();
 });
@@ -653,7 +651,6 @@ test('presence: repeated frames with the same presence publish one session.prese
     path: 'COM3',
     baudRate: 115200,
     stableId: 'usb-stable-dedupe',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 0,
     waitForDeviceMs: 0,
     reconnectDelaysMs: [10],

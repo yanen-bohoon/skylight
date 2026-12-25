@@ -277,7 +277,9 @@ test('SerialSession.configure: connected framing change closes and reopens the s
   assert.equal(factoryOptions[1].stopBits, 2);
   assert.equal(factoryOptions[1].flow, 'rtscts');
   assert.ok(frames.some((frame) => frame.type === 'state' && frame.state === 'reconnecting'));
-  assert.deepEqual(frames.at(-1), { type: 'state', state: 'connected' });
+  assert.equal(frames.at(-1).type, 'state');
+  assert.equal(frames.at(-1).state, 'connected');
+  assert.equal(frames.at(-1).path, 'COM9');
   assert.equal(session.getSnapshot().session.id, 's1');
   assert.ok(
     session.getSnapshot().lines.some((line) => line.text === 'boot line'),
@@ -311,7 +313,7 @@ test('SerialSession.configure: framing + baudRate change reopens with both new v
   await session.close();
 });
 
-test('SerialSession.configure: reopen failure follows the strict error path and rejects', async () => {
+test('SerialSession.configure: reopen failure preserves the session in waiting-device and recovers', async () => {
   const transports = [];
   const session = new SerialSession({
     id: 's1',
@@ -333,19 +335,19 @@ test('SerialSession.configure: reopen failure follows the strict error path and 
 
   await assert.rejects(
     () => session.configure({ parity: 'even' }),
-    (error) => error.code === 'port/busy' && /Access denied/.test(error.message),
+    (error) => error.code === 'device/offline' && /Access denied/.test(error.message),
   );
   assert.equal(transports.length, 2);
   assert.equal(transports[0].closed, true);
   assert.equal(transports[1].opened, false);
-  assert.equal(session.getState(), 'error', 'strict session without autoReconnect enters error');
+  assert.equal(session.getState(), 'waiting-device', 'offline session is preserved for automatic recovery');
   assert.equal(session.getInfo().parity, 'even', 'validated fields were committed before reopen');
   assert.ok(frames.some((frame) => frame.type === 'state' && frame.state === 'reconnecting'));
-  assert.ok(frames.some((frame) => frame.type === 'state' && frame.state === 'error' && frame.code === 'port/busy'));
+  assert.ok(frames.some((frame) => frame.type === 'state' && frame.state === 'waiting-device' && frame.code === 'device/offline'));
   await session.close();
 });
 
-test('SerialSession.configure: reopen failure with autoReconnect keeps retrying with the new params', async () => {
+test('SerialSession.configure: reopen failure keeps retrying with the new params', async () => {
   const transports = [];
   const factoryOptions = [];
   let failSecondOpen = true;
@@ -370,8 +372,8 @@ test('SerialSession.configure: reopen failure with autoReconnect keeps retrying 
   const frames = [];
   session.subscribe((frame) => frames.push(frame));
 
-  await assert.rejects(() => session.configure({ dataBits: 7 }), (error) => error.code === 'port/busy');
-  assert.equal(session.getState(), 'reconnecting');
+  await assert.rejects(() => session.configure({ dataBits: 7 }), (error) => error.code === 'device/offline');
+  assert.equal(session.getState(), 'waiting-device');
   assert.ok(frames.some((frame) => frame.type === 'state' && frame.state === 'reconnecting'));
 
   await waitFor(() => session.getState() === 'connected');
@@ -379,7 +381,8 @@ test('SerialSession.configure: reopen failure with autoReconnect keeps retrying 
   assert.equal(transports[2].opened, true);
   assert.equal(factoryOptions[2].dataBits, 7);
   assert.equal(session.getInfo().dataBits, 7);
-  assert.deepEqual(frames.at(-1), { type: 'state', state: 'connected' });
+  assert.equal(frames.at(-1).type, 'state');
+  assert.equal(frames.at(-1).state, 'connected');
   await session.close();
 });
 
@@ -391,7 +394,6 @@ test('SerialSession.configure: intermittent reopen failure enters waiting-device
     id: 'i1',
     path: 'COM9',
     baudRate: 115200,
-    presencePolicy: 'intermittent',
     stableId: 'usb-stable-1',
     reconnectDelaysMs: [0, 0],
     resolvePort: async () => (resolvedPath === null ? null : { path: resolvedPath }),
@@ -494,8 +496,8 @@ test('SerialSession.configure: waiting-device/offline stores values and the next
       return transport;
     },
   });
-  await assert.rejects(() => session.open());
-  assert.equal(session.getState(), 'error');
+  await session.open();
+  assert.equal(session.getState(), 'waiting-device');
   const info = await session.configure({ baudRate: 57600, dataBits: 7, parity: 'odd', stopBits: 2, flow: 'rtscts' });
   assert.equal(info.baudRate, 57600);
   assert.equal(info.dataBits, 7);
@@ -614,11 +616,11 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
   assert.equal(service.listSessions({ scope: GLOBAL })[0].baudRate, 921600);
   assert.equal(metaPatches.length, 2);
 
-  // 重开失败：返回结构化错误（不静默成功），字段与 writer meta 仍连续。
+  // 重开失败：返回结构化错误（不静默成功），字段与 writer meta 仍连续，会话保留等待恢复。
   failNextOpen = true;
   await assert.rejects(
     () => service.configureSerialSession(id, { parity: 'odd' }, { scope: GLOBAL }),
-    (error) => error.code === 'port/busy',
+    (error) => error.code === 'device/offline',
   );
   assert.equal(service.listSessions({ scope: GLOBAL })[0].parity, 'odd');
   assert.equal(metaPatches.length, 3);

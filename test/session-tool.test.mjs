@@ -55,7 +55,6 @@ test('serial_session open/close/status use the shared service without a human ga
     baudRate: 921600,
     kind: 'native',
     stableId: 'stable-7',
-    autoReconnect: true,
   }, {});
 
   assert.equal(opened.ok, true);
@@ -72,7 +71,6 @@ test('serial_session open/close/status use the shared service without a human ga
     baudRate: 921600,
     kind: 'native',
     stableId: 'stable-7',
-    autoReconnect: true,
     channel: 'tool',
     // 工具提交的来源名落进会话投影（壳里徽标显示 dsh，而不是 ai）。
     agent: 'dsh',

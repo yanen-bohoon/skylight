@@ -1,0 +1,19 @@
+Windows 全量 npm test 挂起点说明（本仓库 device-lifecycle-stage3，7970361 测试提交 + 文档改动）
+- 命令：C:\Program Files\nodejs\npm.cmd test（经 cmd.exe 调用真实 npm.cmd，执行脚本 package.json 的 "test": node --test --test-isolation=none "test/*.test.mjs"）。
+- 工作目录：C:\Users\Administrator\orca\workspaces\dsh-io-workbench\vendace（真实工作区，node_modules 完整未动）。
+- Node 版本：v24.15.0（Windows node.exe）。超时上限 900s（15 分钟）。
+- 实测耗时：900s 被外层 timeout -k 15s 900s 强制终止（exit_code=124），随后用 taskkill /F /T 清理了仍在等待的子进程树（PID 44584 / 34272 / 32116）。
+- 到达的最后一行测试输出（full-npm-test-windows.txt 共 434 行，含 427 条 ✔/✖ TAP 行）：
+    ✔ 阻断 1：dryRun 所有入口统一转 plan，零传输/擦写/RTS/设备，executed:false (334.8463ms)
+- 该点之后卡在 test/device-lifecycle-stage2-rework.test.mjs 的第 2 个测试「阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默认路径 300s 深睡不提前取消」（该测试使用 mock.timers.enable({apis:['Date','setTimeout','setInterval']}) 推 300s 虚拟时钟）。
+- 因 --test-isolation=none 单进程卡死，全量运行未输出最终 `ℹ tests / pass / fail / skipped` 汇总行（如实记录，不伪造）。
+- 已达 427 项中 426 ✔ / 1 ✖，唯一失败为既有红项 `client.js generated regions match their client-src sources`（全量中 encoding.test.mjs 尚未执行到）。挂起前执行到的阶段三相关文件只涉及 lifecycle-rework 前几项，stage3（S3-01）在该文件排序下尚未轮到执行（未出现在前 434 行输出中），不据此声称 Windows 全量内 S3-01 已跑过；S3-01 在 Windows 下单跑 7/7、30 次循环 30/30 与隔离组合跑 33/33 均有独立证据。
+- 与专家 270927b 基线对比：专家在干净 git worktree `D:\dsh-s3-r2-full` 用 Windows Node 跑全量同样在 **427 项之后停在 device-lifecycle-stage2-rework 的「阻断 1」之后挂起超过 12 分钟**（见 expert-baseline-windows-hang-note.txt，原样复制自专家目录）。因此该 Windows `--test-isolation=none` 挂起为基线既有现象，非本轮改动引入。
+- 进一步定位（Windows Node v24.15.0 实测，日志见 groups/）：
+  - `device-lifecycle-stage2-rework.test.mjs` 在 Windows 单跑 7 项时稳定停在「阻断 1」之后；但按 7 个测试名逐个用 `--test-name-pattern` 单独跑时 **7/7 全部通过**（`stage2-rework-win-per-test.log`），说明是同一进程内前一个测试夹具遗留的异步句柄/fetch keep-alive 与 mock.timers 相互作用导致的假死，而非「阻断 2」逻辑断言失败。
+  - `device-lifecycle-stage2.test.mjs` 与 `device-lifecycle-stage2-rework.test.mjs` 使用默认进程隔离（`node --test`，不加 `--test-isolation=none`）并行跑时：stage2-rework **7/7 通过**；stage2 为 19/20，唯一失败 `S2-01` 报 `device/ambiguous`（与专家报告的基线/环境异常一致）。
+  - 同一 stage2 + stage2-rework 在 WSL Linux Node 下 `--test-isolation=none` 为 **27/27 全通过**（`stage2-linux-none-isolation.log`）。
+- 基线对照实证（本机 Windows node.exe v24.15.0）：在临时 git worktree 抽取未修复基线 270927b（node_modules 仅以 junction 只读引用本仓库，清理时先 rmdir junction 再 git worktree remove，仓库 node_modules 完好）：
+  - 单跑 `device-lifecycle-stage2-rework.test.mjs`（`--test-isolation=none`）同样 60s 超时卡在「阻断 1」之后（`rc=124`，见 `groups/baseline-270927b-stage2-rework-win.log`）。
+  - 单跑 `S2-01`（`--test-name-pattern=S2-01`）同样报 `device/ambiguous` 失败（`groups/baseline-270927b-S2-01-win.log`）。
+  - 专家三个核心脚本对基线 270927b 运行均复现阻断（`rev2-wake-banner-open-window` 同端口与跨端口均 FAIL w=0/c=0；`rev2-derive-evidence-order` FAIL w=0/c=0；`rev2-reconnect-open-timing` A/C FAIL、pass:1/fail:2，见 `expert-repro/*-baseline-270927b-windows.log`）。

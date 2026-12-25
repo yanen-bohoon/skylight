@@ -11,7 +11,7 @@
 //   §3.5 填兜底名——壳不派生兜底名、也不发空串。
 // - UI §9.2：新建 15s 只提示「仍在打开…」，**绝不判失败**；转错只有一条路——回执
 //   `state=error`。计时器在这里只负责点亮提示。
-import { BAUD_RATES, DEFAULT_PRESENCE_POLICY, SSH_DEFAULT_PORT, SSH_PORT_MAX, SSH_PORT_MIN } from '../lib/model-constants.js';
+import { BAUD_RATES, SSH_DEFAULT_PORT, SSH_PORT_MAX, SSH_PORT_MIN } from '../lib/model-constants.js';
 import { ACTION_NAMES } from '../../host/protocol.js';
 import { UNCATEGORIZED_PROJECT_KEY } from '../../host/project-scope.js';
 import { textValue } from '../lib/values.js';
@@ -95,7 +95,6 @@ export const DEFAULT_NEW_SESSION_FORM = Object.freeze({
   // 串口
   path: '',
   baudRate: 115200,
-  presencePolicy: DEFAULT_PRESENCE_POLICY,
   stableId: '',
   absenceTimeoutMs: 0,
   dataBits: 8,
@@ -122,7 +121,7 @@ export const DEFAULT_NEW_SESSION_FORM = Object.freeze({
  * 把串口的波特率摊进 SSH 表单（评审自测时撞到过）。
  */
 const SERIAL_DRAFT_KEYS = Object.freeze([
-  'path', 'baudRate', 'presencePolicy', 'stableId', 'absenceTimeoutMs',
+  'path', 'baudRate', 'stableId', 'absenceTimeoutMs',
   'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
 ]);
 const SSH_DRAFT_KEYS = Object.freeze([
@@ -309,12 +308,12 @@ export function validateNewSession(form, context = {}) {
     const inList = ports.some((port) => textValue(port?.path) === path || textValue(port?.stableId) === path);
     if (path === '' || (ports.length > 0 && !inList)) problems.path = t('newSessionErrPort');
     if (!BAUD_RATES.includes(Number(source.baudRate))) problems.baudRate = t('newSessionErrBaudRate');
-    const policy = source.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
     const stableId = stripControlChars(textValue(source.stableId)).trim();
     const stableLength = [...stableId].length;
-    if (policy === 'intermittent' && (stableLength < 1 || stableLength > NEW_SESSION_STABLE_ID_MAX)) {
+    if (stableLength > NEW_SESSION_STABLE_ID_MAX) {
       problems.stableId = t('newSessionErrStableId');
     }
+    if (path === '' && stableId === '') problems.path = t('newSessionErrPort');
     const absence = intOf(source.absenceTimeoutMs);
     if (absence === null || absence < 0) problems.absenceTimeoutMs = t('newSessionErrAbsenceTimeout');
   }
@@ -349,7 +348,6 @@ export function validateNewSession(form, context = {}) {
  */
 export function serialOpenParams(form) {
   const path = textValue(form.path);
-  const policy = form.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
   const params = { path };
   const baudRate = intOf(form.baudRate);
   if (baudRate !== null) params.baudRate = baudRate;
@@ -359,13 +357,10 @@ export function serialOpenParams(form) {
   if (textValue(form.flow) !== '') params.flow = textValue(form.flow);
   if (boolOf(form.rts)) params.rts = true;
   if (boolOf(form.dtr)) params.dtr = true;
-  params.presencePolicy = policy;
-  if (policy === 'intermittent') {
-    const stableId = stripControlChars(textValue(form.stableId)).trim();
-    if (stableId !== '') params.stableId = stableId;
-    const absence = intOf(form.absenceTimeoutMs);
-    if (absence !== null && absence > 0) params.absenceTimeoutMs = absence;
-  }
+  const stableId = stripControlChars(textValue(form.stableId)).trim();
+  if (stableId !== '') params.stableId = stableId;
+  const absence = intOf(form.absenceTimeoutMs);
+  if (absence !== null && absence > 0) params.absenceTimeoutMs = absence;
   if (form.autoReconnect === true) params.autoReconnect = true;
   const name = normalizeSessionName(form.name);
   if (name !== '') params.name = name;
@@ -928,30 +923,17 @@ function renderSerialForm(h, snapshot, actions, context) {
       control: selectOf(h, snapshot, actions, 'baudRate', BAUD_RATES.map((rate) => ({ value: rate, label: String(rate) }))),
     }),
     fieldRow(h, {
-      key: 'presencePolicy',
-      label: t('presencePolicy'),
+      key: 'stableId',
+      label: t('presenceStableId'),
       error: snapshot.fields.stableId,
-      control: selectOf(h, snapshot, actions, 'presencePolicy', [
-        { value: 'strict', label: t('presenceStrict') },
-        { value: 'intermittent', label: t('presenceIntermittent') },
-      ]),
+      control: inputOf(h, snapshot, actions, 'stableId'),
     }),
-    form.presencePolicy === 'intermittent'
-      ? fieldRow(h, {
-        key: 'stableId',
-        label: t('presenceStableId'),
-        error: snapshot.fields.stableId,
-        control: inputOf(h, snapshot, actions, 'stableId'),
-      })
-      : null,
-    form.presencePolicy === 'intermittent'
-      ? fieldRow(h, {
-        key: 'absenceTimeoutMs',
-        label: t('newSessionAbsenceTimeout'),
-        error: snapshot.fields.absenceTimeoutMs,
-        control: selectOf(h, snapshot, actions, 'absenceTimeoutMs', absenceOptions),
-      })
-      : null,
+    fieldRow(h, {
+      key: 'absenceTimeoutMs',
+      label: t('newSessionAbsenceTimeout'),
+      error: snapshot.fields.absenceTimeoutMs,
+      control: selectOf(h, snapshot, actions, 'absenceTimeoutMs', absenceOptions),
+    }),
   ];
   // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。RTS/DTR 是开关（boolOf 收值）。
   const advanced = advancedOpen

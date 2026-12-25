@@ -48,6 +48,26 @@ stdio 代理拿它去换项目级令牌，主机再用令牌绑定关系校验�
 `serial_read.cursor` 与 `serial_read.nextCursor` 是**不透明**的行游标：把上一次的 `nextCursor`
 原样作为下一次的 `cursor` 传回，只取新行；不要解析、比较或用其它工具的游标代替。
 `serial_wait.afterCursor` 是另一套 presence 事件游标，只能来自 `serial_wait` 的 `event.cursor`。
+`serial_wait` 的 `event:"line"` 改用**行游标** `afterCursor`（同样来自 `serial_read`/`serial_wait`
+的 `nextCursor` 或 `line.cursor`/`event.lineCursor`）；`serial_read.offsetBytes` 是归档字节偏移，
+来自证据引用 `evidenceRefs[].offsetBytes`，不是行游标也不用于活跃会话分页。
+
+### 跨周期证据（DeviceTimeline）
+
+Host 为每个 `{projectKey, 强稳定身份}` 维护一条只追加、有界、持久化的设备时间线
+（`dataDir` 下的 `device-timeline.json` 文档槽位），不按 COM 号建键，也不跨项目共享。
+事件 `seq` 是跨设备全局单调游标，用于 `serial_status` 报告的 `sinceSeq` 增量读取。
+事件种类为 `online`/`offline`/`migrated`/`boot`/`flash`/`reset`/`ambiguous`/`gap`/`session-closed`，
+`validity` 为 `observed`/`unverified`/`ambiguous`/`expired`。保留窗口默认 30 天、每设备最多 500 条、
+最多 64 台设备；过期/截断/淘汰会显式反映为 `expired`、`truncated`、`earliestSeq`、`expiredThroughSeq`，
+不会被伪装成完整历史。缺启动日志、丢行、目录枚举缺口、身份歧义、未确认烧录结果都作为显式缺口或
+`unverified` 项保留（`verified:false`），不计作成功。证据引用只含 `sessionId`、时间、`lineCursor`、
+`offsetBytes`、`rawByteOffset`，**不含宿主路径**；`rawByteOffset` 是该行首字符在原始 RX 字节流中的
+起始偏移（`raw.bin` 文件偏移，与 `serial_raw_read.byteOffset` 同一坐标系），只在 raw 可用且无 raw
+丢块时给出。启动证据判据只认 ROM/引导器行首标记（`ESP-ROM:`、`rst:0x`、`configsip:`、`ESP-IDF v…`）、
+`RX ready`、`boot`/`bootloader` 标签行或行首 `boot: <启动阶段>`，普通应用日志正文提到 `boot:`/`ESP-IDF`
+不算启动证据。时间线文档损坏或版本不符时读取/写入报错（`timeline/corrupt`/`timeline/version-mismatch`），
+绝不静默当空文档覆盖。时间线随 Host 注入时钟记录并落盘，Host 重启后仍可读。
 
 ### 返回与错误信封
 
@@ -90,17 +110,17 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 
 | 工具 | 主机动作 | 职责 | 写操作 |
 |---|---|---|---|
-| `serial_status` | `host.status` | 宿主状态 + 本项目会话列表 | 否 |
+| `serial_status` | `host.status` | 宿主状态 + 本项目会话列表；带报告参数时返回跨周期证据报告 | 否 |
 | `serial_list` | `sessions.list` | 本项目串口/SSH 会话列表 | 否 |
 | `serial_open` | `serial.open` | 打开串口会话（与人类面板共享） | 是 |
 | `serial_write` | `serial.write` | 向串口会话写文本 | 是 |
-| `serial_read` | `serial.read` | 按游标读行 + `events` + `raw` 摘要 | 否 |
+| `serial_read` | `serial.read` | 按游标读行 + `events` + `raw` 摘要；可按 `offsetBytes` 读归档 | 否 |
 | `serial_close` | `sessions.close` | 关闭串口会话并交还端口 | 是 |
 | `ssh_open` | `ssh.open` | 打开 SSH 登录终端会话 | 是 |
 | `ssh_exec` | `ssh.exec` | 在 SSH 会话里执行一条命令 | 是 |
 | `ssh_close` | `sessions.close` | 关闭 SSH 会话 | 是 |
-| `serial_flash` | `serial.flash` | probe / plan / flash / erase | 是 |
-| `serial_wait` | `serial.wait` | 等既有串口会话的 presence 事件 | 否 |
+| `serial_flash` | `serial.flash` | probe / plan / flash / erase / reset / history | 是 |
+| `serial_wait` | `serial.wait` | 等既有串口会话的 presence 事件或关键字行 | 否 |
 | `serial_raw_read` | `serial.raw.read` | 按文件偏移分页读原始 RX 字节 | 否 |
 
 所有工具都只操作 **Host 会话**，与人类面板共享同一份会话、日志与端口；**永不打开第二个 COM 句柄**。
@@ -109,15 +129,30 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 
 ### serial_status
 
-报告 Host 是否在运行，以及本项目持有的串口/SSH 会话。
+报告 Host 是否在运行，以及本项目持有的串口/SSH 会话。**不传报告参数时返回形状保持不变**
+（`{host, sessions}`）；传了任一报告参数时改为返回本项目的**只读跨周期证据报告**。
 
-**参数**
+**参数（基础）**
 
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
 
-**返回**
+**参数（跨周期报告；任一出现即启用）**
+
+| 名字 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `deviceId` / `stableId` | string | 否 | 强稳定身份（不能是 COM 端口）；可重复给多个身份，去重后最多 8 台 |
+| `stableIds` | string[] | 否 | 1..8 个强稳定身份（与上两项合并去重） |
+| `from` / `to` | string/integer | 否 | ISO 时间或非负毫秒时间戳（含端点）；`from` 不能晚于 `to` |
+| `sinceSeq` | integer | 否 | 只取 `seq > sinceSeq` 的新增事件（把上次报告的 `newestSeq` 原样传回）；`≥0` |
+| `sinceCursor` | integer | 否 | `sinceSeq` 的别名；两者同给时必须相等 |
+
+不给身份过滤时选取本项目时间线中所有已知设备（按 `projectKey` 隔离）。报告只读时间线与持久
+`FlashRecord`，**零传输、零目录枚举、零进程调用**，不创建/打开会话，也不写设备。一次最多 8 台；
+请求身份在项目内无时间线记录时仍返回该设备的空报告（空 `events`、零计数、`earliestSeq:null`），不报错。
+
+**返回（基础，未传报告参数）**
 
 ```json
 {
@@ -134,12 +169,110 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 }
 ```
 
-**错误**：`host-not-running`、`host-launch-failed`、`host-unauthorized`、`session/scope-required`。
+**返回（单设备报告）**
+
+```json
+{
+  "ok": true,
+  "asOf": "2025-03-10T08:00:00.000Z",
+  "newestSeq": 42,
+  "device": { "projectKey": "demo", "deviceId": "USB\\VID_303A&PID_1001\\X", "stableId": "USB\\VID_303A&PID_1001\\X" },
+  "cycles": {
+    "complete": 1, "wakeups": 2, "gaps": 1, "incomplete": 1,
+    "items": [
+      { "index": 1, "bootEpoch": 1, "onlineAt": "...", "onlineSeq": 3, "offlineAt": "...", "offlineSeq": 8,
+        "boot": true, "gap": false, "ambiguous": false, "complete": true, "reason": null,
+        "gapReasons": [], "bootEvidenceRefs": [], "evidenceRefs": [] }
+    ]
+  },
+  "flashes": [ { "flashId": "flash-1", "outcome": "succeeded", "firmware": { "...": "..." } } ],
+  "firmware": [ { "flashId": "flash-1", "outcome": "succeeded", "verified": true, "recordedAt": "...", "...": "固件指纹" } ],
+  "unverified": [ { "kind": "gap", "seq": 7, "reason": "dropped-lines", "verified": false, "evidenceRefs": [] } ],
+  "truncated": false,
+  "expired": false,
+  "earliestSeq": 1,
+  "expiredThroughSeq": null,
+  "evidenceRefs": [ { "sessionId": "serial-1", "at": "...", "lineCursor": 12, "offsetBytes": 512, "rawByteOffset": 0 } ],
+  "evidenceRefsTruncated": false,
+  "flashesTruncated": false,
+  "events": [ { "seq": 1, "at": "...", "kind": "online", "validity": "observed", "...": "..." } ],
+  "gaps": [ { "seq": 7, "at": "...", "until": "...", "reason": "dropped-lines", "open": false } ]
+}
+```
+
+- `cycles.items` 由在线段（`online` / 真实离线后的 `migrated`）→ 启动/深睡证据 → `offline` 推导，
+  **`cycles.wakeups` 只统计有设备侧深睡证据的真实深睡唤醒**：同一设备时间线（允许端口迁移）观测到
+  `sleep-enter`（设备明确进入深睡的 RX 日志，如 `I (2900) deep_sleep: Entering deep sleep for 300 seconds`）
+  之后发生物理 `offline`，随后重新上线（同端口或迁移到新端口）并观测到 `wake-boot`
+  （`rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的 `wakeup from deep sleep`）时，才计 1 次 wakeup 并确认该周期。
+  首次连接、普通拔插、物理断线、USB 重枚举/换 COM 迁移、烧录挂起恢复、烧录复位/独立 reset 仅凭离线或时长
+  不得计 `wakeups`；`online`/`migrated` 事件自身的 `details.wakeup` 恒为 `false`，只是连接段标记。
+  `sleep-enter`/`wake-boot` 事件各带 `evidenceRefs`（`sessionId`/`lineCursor`/`offsetBytes`/`rawByteOffset`/`at`）。
+  重连 `open()`/`setSignals()` 窗口（早于会话 `connected` 状态）到达的 ROM 唤醒横幅会先投递新代次
+  `state:'connected'`（`presence:'online'`）再投递窗口内缓存的数据帧，使 `wake-boot` 落在新 `bootEpoch` 的
+  `online`/`migrated` 之后；证据层同时把 `presence:'offline'` 与 `presence:'session-closed'` 窗口的启动/深睡行先暂存
+  （按 `sessionId`/`generation`/`attempt` 归属校验，初开 `waitForDeviceMs` 重试与重连的失败尝试行不残留、异会话不残留），
+  并在 `online`/`migrated` 后按新 `bootEpoch` 补记。会话切换（`sessionId` 变化或 `session-closed` 后新会话打开）时重置
+  该设备证据运行时状态，新会话 `open()` 窗口的启动行按新会话/新代次落 `boot`/`wake-boot`，不写旧 `bootEpoch`、不被旧
+  `bootRecordedForEpoch` 吞掉。周期推导对持久化序列中排在紧邻重连 `online`/`migrated` 之前的 `wake-boot`
+  （前一序列为 `sleep-enter` 后的 `offline`）兜底确认一次，但 `wake-boot` 与前置 `offline` 之间出现任何边界/中断事件
+  （`session-closed`/`sleep-enter`/`reset`/额外 `offline`/`gap`/`ambiguous` 等）即丢弃不暂存：跨额外断线/重连/reset/边界
+  不偷接。`sleep-enter` 是显式边界，会清空尚未确认的 `wake-boot` 暂存并收口等待唤醒的周期。
+  `physicalSleep` 只由设备侧深睡证据推导（本在线段观测到 `sleep-enter` 日志才为 `true`，普通拔插/断线为
+  `false`），非物理离线（`nonPhysicalOffline:true`，如烧录窗口中止恢复）以 `non-physical-offline` 收束。
+  只有 `sleep-enter` 缺 `wake-boot`、只有 `wake-boot` 缺 `sleep-enter`、或完全无设备侧证据时不增加
+  `wakeups`、周期不 `complete`，并在 `unverified`（`kind:"deep-sleep"`）列明原因
+  `missing-wake-boot-evidence` / `missing-sleep-enter-evidence` / `no-deep-sleep-evidence`。
+  烧录挂起恢复不产生新 `online`；端口迁移只记 `migrated`（`startKind:"migration"`），不吞掉同一设备此前
+  `sleep-enter` + `offline` 证据与随后 `wake-boot` 的真实唤醒计数，也不产生 `reason:"missing-offline"` 伪周期。
+  `reset` 以 `reset-boundary` 收束前段并开启 `startKind:"reset-restart"` 重启段（`bootEpoch` 只推进一次，
+  随后的 `boot` 与 `reset` 共享同一 `bootEpoch`），同样不计深睡唤醒；`resetAfter:"hard"` 的
+  `flash` 事件先于 `reset`/`boot` 落盘并与 `reset.bootEpoch` 关联 `flashId`。`session-closed` 是宿主观测
+  边界（闭合当前活动段时 `observationBoundary:true`、`reason:"session-closed"`、`offlineAt:null`），不算完整睡眠周期；
+  若睡眠周期已由物理 `offline` 闭合而仍在等待 `wake-boot`，`session-closed` 同样收口该等待状态，之后新会话的
+  `wake-boot` 不得跨 `session-closed` 确认旧周期或置 `complete`，旧周期保持 `reason:"missing-wake-boot-evidence"`；
+  新会话 `online`/`migrated` 推进新 `bootEpoch` 并开启新的在线段。观测末仍保持打开的周期如实标 `open:true`（`complete:false`），不伪造离线。周期 `complete:true` 需同时满足：
+  已确认的设备侧深睡唤醒、完整启动日志（`boot:true`）、真实物理 `offline`、无覆盖周期的 `gap`/`ambiguous`、
+  非观测/复位边界；缺 `boot`、缺口（`gap`）、歧义（`ambiguous`）、缺深睡证据时 `complete:false` 并带 `reason`。
+  catalog 扫描失败 gap（`catalog-scan-failed`）按区间（`startSeq`/闭合 `seq` 或 open）覆盖其间闭合或进行的周期，
+  即使 gap 在离线之后才闭合、或随后重连/迁移，被覆盖周期仍保持 `complete:false` 并列入 `unverified`；
+  gap 只由下一次成功扫描闭合，普通日志行或迁移事件不提前闭合。启动日志被截断/省略行/不完整
+  （即使没有 dropped 帧）必须落 `gap`（`reason:"boot-log-gap"`）且对应 `boot` 记 `validity:"unverified"`，
+  受影响周期 `complete:false`，不得计入 `cycles.complete`。`unverified` 项永远 `verified:false`，覆盖
+  unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件、缺启动证据或深睡证据不完整的周期；未知烧录结果不会被计入成功。
+- `flashes` 保留同一固件 SHA 的多次烧录，也保留不同 SHA 的记录；`firmware` 来自持久
+  `FlashRecord.firmware`，同 SHA 多烧各自成项并带 `flashId`/`outcome`/`verified`/`recordedAt`。
+- 证据引用只含 `sessionId`、时间及可选 `lineCursor`/`offsetBytes`/`rawByteOffset`，不含宿主路径；
+  `rawByteOffset` 是该行原始 RX 字节起始偏移，`serial_raw_read(byteOffset: ref.rawByteOffset)` 读回内容
+  以该行文本开头；`serial_read(offsetBytes: ref.offsetBytes)` 可读回归档行核验。
+- `truncated:true` 表示请求的 `sinceSeq` 早于或等于已过期边界（`expiredThroughSeq`），历史不完整；
+  `expired:true` 表示保留窗口内已有事件过期（`expiredCount > 0`）。两者都如实返回，不伪装完整。
+- `events` 已按 `from`/`to`/`sinceSeq` 过滤；带过滤时 `flashes` 只保留事件仍在结果中的那些 `flashId`，
+  无过滤时保留该设备持久 `FlashRecord` 的全部（上限 200 条）；`flashesTruncated:true` 按查询范围统计总数与
+  返回数——持久 `FlashRecord` 超过 200 条（存储层 `total`/`truncated` 已截断或过滤后仍超上限）时真实置位，
+  不会因 `list(limit:200)` 恒为 `false`；`evidenceRefs` 上限 512 条，超限时 `evidenceRefsTruncated:true`。
+  时间线事件种类含 `online`/`offline`/`migrated`/`boot`/`sleep-enter`/`wake-boot`/`flash`/`reset`/`ambiguous`/`gap`/`session-closed`。
+- `query` 只读不写盘：保留期/容量裁剪只在写入（append）时落盘。
+- 时间线在 Host 重启后仍可读；`asOf` 是本次报告的 Host 观测时刻。
+
+**返回（多设备报告，2..8 台）**
+
+```json
+{ "ok": true, "asOf": "...", "newestSeq": 42, "devices": [ { "...": "单设备报告" } ],
+  "truncated": false, "expired": false }
+```
+
+**错误**：`host-not-running`、`host-launch-failed`、`host-unauthorized`、`session/scope-required`；
+MCP 工具层 schema 违规（如 `stableIds` 超过 8 个、类型/下限不符、负 `sinceSeq`/`sinceCursor`）为
+`tool/invalid-arguments`；动作层对弱身份/COM 端口、身份超过 8 个、时间格式错误或 `from > to`、
+`sinceSeq`/`sinceCursor` 冲突返回 `session/validation-failed`，其他失败为 `host/internal`。
 
 **示例**
 
 ```json
 serial_status({ "project": "demo" })
+serial_status({ "project": "demo", "deviceId": "USB\\VID_303A&PID_1001\\X" })
+serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "USB\\VID_303A&PID_1002\\Y"], "sinceSeq": 10 })
 ```
 
 ### serial_list
@@ -171,21 +304,20 @@ serial_list({ "project": "demo" })
 
 ### serial_open
 
-把串口打开为 Host 会话，与人类面板共享同一个句柄。
+打开或复用唯一的持久串口会话，与人类面板共享同一个句柄。设备离线时会话仍保留，Host 自动恢复；主动 close 才停止重连。Agent 不需要选择在线策略。
 
 **参数**
 
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `port` | string | 条件 | — | 端口路径，如 `"COM3"`；`strict` 会话必填，`intermittent` 可省略 |
+| `port` | string | 条件 | — | 端口路径，如 `"COM3"`；`port` 与 `stableId` 至少给一个 |
 | `baudRate` | integer | 是 | — | 波特率，如 `115200` |
 | `dataBits` | integer | 否 | 8 | 枚举 `5/6/7/8` |
 | `stopBits` | integer | 否 | 1 | 枚举 `1/2` |
 | `parity` | string | 否 | `"none"` | 枚举 `none/even/odd/mark/space` |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符；省略用默认名 |
-| `presencePolicy` | string | 否 | `"strict"` | `"strict"` 或 `"intermittent"` |
-| `stableId` | string | 条件 | — | 稳定设备身份；`presencePolicy` 为 `"intermittent"` 时必填 |
+| `stableId` | string | 条件 | — | 稳定设备身份（PnP id / 序列号），用于复用会话与跨 COM 号自动恢复；身份与端口必须双向唯一，身份不明或冲突时禁止自动接管。身份按来源比较：PnP id 不区分大小写（规范为大写），序列号精确区分大小写 |
 
 **返回**
 
@@ -202,7 +334,7 @@ serial_list({ "project": "demo" })
 
 ```json
 serial_open({ "project": "demo", "port": "COM3", "baudRate": 115200 })
-serial_open({ "project": "demo", "baudRate": 115200, "presencePolicy": "intermittent", "stableId": "USB\\VID_303A&PID_1001\\X" })
+serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&PID_1001\\X" })
 ```
 
 ### serial_write
@@ -233,7 +365,8 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 
 ### serial_read
 
-按不透明游标读取会话行；返回文本、归一化事件与原始字节摘要。
+按不透明游标读取会话行；返回文本、归一化事件与原始字节摘要。给出 `offsetBytes` 时改为
+**按字节偏移分页读取该会话的持久日志归档**（活跃或已关闭会话均可，只读归档，不碰传输）。
 
 **参数**
 
@@ -242,13 +375,15 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 | `project` | string | 是 | — | 项目键，逐字匹配 |
 | `sessionId` | string | 是 | — | 会话 id |
 | `cursor` | integer | 否 | — | 上一次的 `nextCursor`；省略表示读取全部保留行 |
-| `maxBytes` | integer | 否 | 8192 | 整行字节预算，1..1048576 |
-| `maxLines` | integer | 否 | — | 最多返回行数（>0），先于 `maxBytes` 生效 |
-| `waitMs` | integer | 否 | 0 | 无新行时最多等待多久，0..30000 |
-| `include` | string | 否 | `"both"` | `"both"` / `"text"` / `"events"` |
+| `maxBytes` | integer | 否 | 8192 | 整行字节预算，1..1048576；归档模式同样作为页大小 |
+| `maxLines` | integer | 否 | — | 最多返回行数（>0），先于 `maxBytes` 生效；仅活跃会话行模式 |
+| `waitMs` | integer | 否 | 0 | 无新行时最多等待多久，0..30000；仅活跃会话行模式 |
+| `include` | string | 否 | `"both"` | `"both"` / `"text"` / `"events"`；仅活跃会话行模式 |
+| `offsetBytes` | integer | 否 | — | 非负归档字节偏移（来自事件 `evidenceRefs[].offsetBytes`）；给了即走归档分页分支 |
 
 `maxBytes` 按整行预算（换行计入）：从第一行起返回完整行，下一行会超预算就停；**第一行自身超预算**时
-按 UTF-8 边界截断该行并标 `truncated: true`，保证调用方拿到一行且游标前进。
+按 UTF-8 边界截断该行并标 `truncated: true`，保证调用方拿到一行且游标前进。活跃行模式与归档模式缺省
+同为 8192；`maxBytes` 非整数、`< 1` 或 `> 1048576` 在 MCP 工具层返回 `tool/invalid-arguments`。
 
 **返回**
 
@@ -275,13 +410,30 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 - `include: "text"` 去掉 `events`；`include: "events"` 去掉顶层 `text`（`events[].text` 仍带每行文本）；
   缺省 `"both"` 与旧回包逐字节相同。
 
-**错误**：`session/not-found`、`session/validation-failed`、`session/cursor-expired`、
-`session/closed`、`session/aborted`。
+**返回（`offsetBytes` 归档分页）**
+
+```json
+{ "ok": true, "bytes": "<base64 的完整 ndjson 行>", "eof": false, "badLines": 0, "nextOffsetBytes": 8192 }
+```
+
+- 页尾对齐到完整换行（至少一整行），坏行剔除并以 `badLines` 计数；`nextOffsetBytes` 作为下一页
+  `offsetBytes`，`eof:true` 表示到归档末尾。偏移超过可读字节数时 `session/validation-failed`
+  （`details.offsetBytes`/`details.sizeBytes`），无归档时 `session/log-not-found`，归档不可用
+  `session/log-archive-unavailable`，读取失败 `logs/read-failed`；消息不含宿主路径。
+- 按 `evidenceRefs[].rawByteOffset` 取原始 RX 字节继续用 `serial_raw_read.byteOffset`：该字段是该行
+  首字符的原始 RX 起始字节偏移（`raw.bin` 文件偏移），读回内容以该行文本开头；仅当 raw 可用且无
+  raw 丢块时给出，raw 有缺口时省略以免提供错误坐标。
+
+**错误**：MCP 工具层参数不合法（`maxBytes` 越界/非整数、`maxLines ≤ 0`、`offsetBytes < 0`、`include`
+非法）统一 `tool/invalid-arguments`；动作层另有 `session/not-found`、`session/validation-failed`、
+`session/cursor-expired`、`session/closed`、`session/aborted`；归档分支另有 `session/log-not-found`、
+`session/log-archive-unavailable`、`logs/read-failed`。
 
 **示例**
 
 ```json
 serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0, "maxLines": 100 })
+serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
 ```
 
 ### serial_close
@@ -405,66 +557,126 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 
 ### serial_flash
 
-通过 Host 共享串口会话烧录 ESP32。参数**原样直传**动作层；字段级契约在
-`host/flash-parameters.js`。
+通过 Host 共享串口会话烧录 ESP32（BIN 或 ELF）。参数**原样直传**动作层；字段级契约在
+`host/flash-parameters.js`。不新增工具名；`reset` 与 `history` 也走同一个工具。
 
 **参数**
 
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` |
-| `portPath` | string | 否 | 活动会话路径 | 串口路径，如 `"COM7"` |
-| `firmwarePath` | string | 条件 | — | 固件路径；`plan` / `flash` 必填 |
-| `offset` | string | 条件 | — | 显式烧录偏移（如 `"0x10000"`）；`plan` / `flash` 必填，**从不推断** |
-| `expectedChip` | string | 否 | — | 期望的 esptool 芯片名，如 `esp32s3`；提供时做不匹配检查 |
+| `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` / `"reset"` / `"history"` |
+| `sessionId` | string | 否 | — | 本项目内显式会话 id；锁定唯一目标。省略时必须给 `stableId` + `portPath` 离线预备/复用同身份会话，绝不隐式挑选默认或“最新”会话 |
+| `stableId` | string | 否 | — | 稳定设备身份（PnP 规范大小写不敏感、序列号精确）；无会话时与 `portPath` 成对提供 |
+| `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `sessionId` 同给时必须与会话路径一致；无会话离线预备时必填 |
+| `firmwarePath` | string | 条件 | — | 显式固件路径（裸 `.bin` 或 `.elf`）；`plan` / `dryRun` / `flash` 必填 |
+| `offset` | string | 条件 | — | 只允许 BIN 的显式偏移（如 `"0x10000"`）；BIN 必填、从不推断。**ELF 凡传 `offset`（含等于应用分区 offset）一律在参数校验阶段拒绝** |
+| `format` | string | 否 | `"auto"` | `"auto"` 按 ELF magic/文件头识别；`"bin"` / `"elf"` 显式指定；`"elf"` 额外传 `offset` 直接拒绝 |
+| `dryRun` | boolean | 否 | `false` | 对所有写/擦/复位动作统一转计划路径，只校验固件并建计划，不碰端口/设备；结果 `executed:false, outcome:"not-executed"` |
+| `sha256` | string | 否 | — | 期望的固件文件 SHA-256（64 位 hex）；Host 读取文件后重新计算并比对，不一致在启动任何进程/设备调用前拒绝 |
+| `expectedSha256` | string | 否 | — | `sha256` 的别名；两者同给时必须一致 |
+| `expectedChip` | string | 否 | — | 期望的 esptool 芯片名（如 `esp32s3`）；提供时做不匹配检查；非 ESP32 系列报 `flash/unsupported` |
 | `baudRate` | integer | 否 | 115200 | esptool 使用的波特率 |
-| `verify` | boolean | 否 | `true` | `false` 时给 esptool 传 `--no-verify`，结果 `verification: "skipped"` |
-| `timeoutMs` | integer | 否 | 60000 | 进程最长运行时间 |
-| `waitForDeviceMs` | integer | 否 | 0 | 离线间歇设备最多等待多久上线；0 立即以 `device/offline` 失败 |
+| `verify` | boolean | 否 | `true` | `false` 时省略 `--verify`（esptool 默认行为，不传无效的 `--no-verify`），`verification:"skipped"`；默认 `true` 时只有工具输出确认校验通过才记 `"passed"` |
+| `timeoutMs` | integer | 否 | 60000 | esptool 执行阶段独立超时（不与等上线/复位/日志预算混用） |
+| `waitForDeviceMs` | integer | 否 | 300000 | 等目标上线的最长时间（ms，可用 330000 覆盖 300 秒深睡+余量）；等统一会话 presence=online 事件并配合节流扫描，不忙轮询；0 时离线立即 `device/offline`。命令已执行后若会话等待复位/重连，也用同一预算等待并刷新恢复状态 |
+| `resetAfter` | boolean/string | 否 | `false` | `false` 时沿用 esptool 默认复位；`"hard"` 在命令结束后执行**独立 Host 硬复位**（不依赖 debug/OpenOCD 五工具）并等待同身份重新上线 |
+| `bootLogMs` | integer | 否 | 0 | 复位后捕获启动日志时长（ms）；有界保存，丢失/截断/缺口如实记录，0 关闭 |
+| `resetTimeoutMs` | integer | 否 | 15000 | 独立复位与重枚举等待的超时（ms），只影响复位阶段 |
+| `resumeTimeoutMs` | integer | 否 | 15000 | 挂起窗口结束后等待会话恢复的超时（ms），只影响恢复阶段 |
 
 **动作**
 
-- `probe`：探测芯片（不断电、不写 flash）。
-- `plan`：校验固件/端口/芯片/偏移并生成烧录计划，不写设备。
-- `flash`：把**一个 raw `.bin`** 写入显式偏移。`.elf` / `.hex`、分区合并、偏移推断都不支持。
+- `probe`：探测芯片（不写 flash）。
+- `plan`：校验固件/目标并生成计划（`dryRun:true` 时完全不碰端口/设备），不写实机。计划含目标指纹与写入项；ELF 只生成**一项完整应用镜像写入计划**（多加载段 ELF 也是 1 项）。
+- `flash`：写入实机。BIN 按显式 `offset` 原行为写入；ELF 先由项目烧录配置+分区表确认应用分区，再离线 `esptool elf2image` 生成/核实一个完整应用镜像写入该分区。
 - `erase`：擦除 flash。
+- `reset`：独立复位（硬复位，独立 `resetTimeoutMs`，可配合 `bootLogMs`），不调用 esptool，也不依赖 debug/OpenOCD 五工具。
+- `history`：按项目作用域查询持久 `FlashRecord`（可按 `sessionId` / `stableId` 过滤；不触碰设备，载荷不含宿主路径）。`stableId` 先按与 `serial_status` 相同的身份规则归一（PnP 实例 id 规范为大写、序列号精确），小写 PnP 查询也能命中规范身份记录，返回 `stableId` 为归一后的值；MCP、stdio 代理与 `/rpc` 同一语义。
 
-烧录期间共享会话被**挂起**（presence 变 `suspended`），esptool 输出写回同一份日志；结束后**恢复**原会话，
-日志行与游标保持连续。没有独立的 Host 复位选项：esptool 默认的复位行为生效，然后 Host 重新打开会话。
+**无会话单次调用**：`serial_flash` 以 `action:"flash"`、`stableId`、`portPath` 与固件参数发起时，会在一次调用内完成离线预备/复用会话、等上线、独占端口、烧录、校验、恢复监听、可选复位与启动日志；不需要 PowerShell 或手工准备会话。
 
-**返回（按动作）**
+**ELF 直烧（兼容 BIN，关键约束）**
 
-`probe`：
+- ESP32 的 ELF 段加载地址（VMA/LMA）**不是** Flash 物理偏移；绝不把段地址或 ELF 起始地址当写入位置，也不逐段分配偏移/逐段写入。
+- Host 先在进程内解析项目烧录配置（`flasher_args.json` / `flash_project_args` / `skylight-flash-config.json`）与分区表（CSV 或二进制，按 flash 内位置校验），确认应用分区的 `offset` 与 `size` 及构建参数（chip、flash mode/size/freq）。配置缺失/无效/冲突、分区表缺失/损坏/不一致、应用分区歧义/缺失/冲突 → 参数校验阶段拒绝：**零外部进程、零设备调用**、`executed:false, outcome:"not-executed"`。
+- 确认后离线调用 `esptool elf2image`（或按可信构建清单核实已有同参数构建产物）。`--chip` 与全局选项只在 `elf2image` 之前，`--flash_mode`/`--flash_size`/`--flash_freq` 及项目构建参数（如 `--elf-sha256-offset`）在其之后；顺序不符或出现未知全局选项直接拒绝。转换失败、镜像与可信构建清单/同参数生成结果不符、芯片不符、镜像超出应用分区或写范围越界 → **未启动烧录进程、零设备调用**、`executed:false, outcome:"not-executed"`；转换结果（退出码、有界日志、产物摘要）保留在结果 `conversion` 中供诊断，不删除不覆盖，此时 `processesStarted` 如实记 `1`（不标“零进程”）。
+- 源 ELF 与生成/写入的完整应用 BIN **各自计算 SHA-256**，绝不比较 ELF 与 BIN 的哈希；复用已有构建产物 BIN 时必须与同参数生成镜像或绑定到当前源 ELF SHA-256 与当前构建参数/配置签名的可信清单核对，核对不了即拒绝。等上线/接管完成后在写前按授权 SHA-256 复核已授权镜像字节，任一阶段原路径被覆盖/替换/删除一律零写、零设备调用拒绝。独立提交的 `.bin` 不适用该核对规则，沿用原显式 `offset`、文件 SHA-256、`expectedChip`、范围/格式校验，无需 ELF 或构建清单。
+- 指纹分别记录：源 ELF SHA-256/大小、实际写入镜像 SHA-256/大小、写入偏移（已确认应用分区 offset）、镜像格式/芯片/flash 参数、配置来源（项目烧录配置与分区表名称及 SHA-256）；**MCP 载荷不出现宿主路径**。
+- 只写已确认的应用分区；其他未授权分区保持不动。压缩/签名/多分区合并镜像、Intel HEX/S-record、其他非 ESP32 芯片如实 `flash/unsupported`。
 
-```json
-{ "ok": true, "action": "probe", "port": "COM19", "chip": "esp32", "mac": "...", "flashSize": "...",
-  "exitCode": 0, "stdout": "...", "stderr": "...", "outputTruncated": false }
-```
+**流程与独占**
 
-`plan`：`{ ok:true, action:"plan", firmwarePath, firmware:{path,size,sha256}, size, sha256, hash,
-firmwareSize, firmwareHash, port, chip, baudRate, offset, verify, command:{command,args}, commandPreview }`
+1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查；显式 `sessionId` 与调用方任何目标标识（`stableId`/`portPath`/归一身份）冲突时执行前拒绝，代码 `device/ambiguous` 或 `flash/invalid-plan`，零探测、零进程、零设备调用。
+2. 解析或离线预备目标会话（项目作用域内显式 `sessionId`，或 `stableId`+`portPath`）。
+3. 等目标上线（`waitForDeviceMs`，事件驱动+节流扫描）；每次上线/目录变化复核身份与端口双向唯一，冲突/不确定立即中止（未执行）。
+4. 通过现有 `withFlashSuspended` 独占端口：presence=`suspended`、关闭共享传输；另一笔并发烧录立即 `flash/port-busy`，期间普通写入被拒。
+5. 以 argv 数组执行 esptool，有界输出写回同一会话日志（`source:"flash"`），独立 `timeoutMs`。
+6. 执行后复核代次/身份并释放独占；同身份迁移到新端口保留 `sessionId`。
+7. 可选独立复位（`resetAfter:"hard"`）：**先挂好监听/启动日志采集，再发复位，再收日志**；等待同身份重新上线（迁移保留 `sessionId`），超时 → `device.recovered:false`（已执行结果保留）。按 `bootLogMs` 有界捕获启动行（`esp-log` 解析），丢行/截断/省略行/缺口/捕获不完整如实记 `lost`/`truncated`/`omittedLines`/`gap`，`complete` 仅在完整且无缺口时为 `true`；截断或省略行同样置 `gap:true`，不当成完整验证。
+8. 返回四轴结果并写入持久 `FlashRecord`（`flashId`、`sessionId`、`deviceKey`、`portAtStart`、固件指纹、偏移、`executed`、`exitCode`、`verification`、`deviceAfter`、`outcome`、起止时间、证据引用）；同一固件 SHA 多次烧录保留多条，`unknown` 结果保留且不伪装成功；Host 重启后仍可由 `history` 读取，载荷不含宿主路径。
+9. **跨周期证据**：烧录结果先于可选复位追加到该设备的 `DeviceTimeline`（`flash` 事件与持久 `FlashRecord` 按 `flashId` 关联，事件顺序 `flash` → `reset` → `boot`；`outcome:"unknown"` 记 `validity:"unverified"`，永不记为成功）；独立复位或 `resetAfter:"hard"` 在复位生效时追加 `reset` 事件（`flashId` 关联本次烧录或 `reset-…` 关联 id）并推进一次 `bootEpoch`，随后的设备启动日志追加 `boot` 事件并沿用该 `bootEpoch`（带行游标与字节偏移证据）；启动日志不完整（`gap`/`truncated`/`omittedLines>0`/`complete:false`）时 `boot` 记 `validity:"unverified"` 并追加显式 `gap`（`boot-log-gap`），不冒充 `observed`、不使周期完整；复位未生效时已捕获的启动行按原 `bootEpoch` 保留。复位/烧录挂起恢复与 USB 端口迁移不增加深睡 `wakeups`；`cycles.wakeups` 只由设备侧 `sleep-enter` + 物理 `offline` + `wake-boot`（`DEEPSLEEP_RESET`/`wakeup from deep sleep`）证据推导，普通拔插/断线/重枚举不得计为深睡唤醒或完整周期。这些只是观测记录，不新增写设备动作；写入失败不打断烧录主流程。
 
-`flash` / `erase`：`{ ok:true, action, plan, port, exitCode, durationMs,
-verification: "passed" | "skipped" | null, stdout, stderr, outputTruncated }`
+**四轴结果（明确区分）**
+
+| 轴 | 取值 | 说明 |
+|---|---|---|
+| 命令是否执行 | `executed:false` / `executed:true` | 执行前拒绝/取消 = `false`；esptool 已启动 = `true`，之后任何错误不改写为“未执行”。`executed:false` 表示没有启动擦写（例如探测后拒绝、参数/身份/ELF 校验拒绝） |
+| 工具结果 | `exitCode`、有界输出尾、`verification: passed\|failed\|skipped\|unknown` | 退出码 0 只说明进程成功退出；`passed` 需工具输出确认校验证据（如 `Hash of data verified.`）；`verify:false` 为 `skipped`；未观察到/输出被截断为 `unknown` |
+| 设备恢复 | `device: online\|migrated\|offline\|reconnecting\|ambiguous\|unverified` + 保留的 `sessionId` + 端口，另有 `deviceRecovery` | 复位/重枚举后按强身份迁移；目录冲突/枚举失败/弱身份按阶段一语义记，不冒充成功 |
+| 综合结论 | `outcome: succeeded\|failed\|unknown\|not-executed` + `retry: {auto:false}` | `succeeded` 需 `executed && exitCode==0 && verification!=failed` 且设备已确认（`online`/`migrated`）；`unknown` 不得自动重试，必须先确认设备状态再显式重发 |
+
+`sessionRecovery: {state, path, recovered, pending, autoRecover, reason}` 仍保留：它描述挂起结束后会话/设备是否重新上线（例如 `pending:true` 时 Host 会自动重连，可用 `serial_wait` 等待 `online` 或 `serial_list` 核对）。已执行结果绝不被事后恢复状态改写；`exitCode:0` 不等于设备已在线，也不等于独立实机验证。
+
+**超时/取消/异常**
+
+- 分阶段独立超时：准备、等上线（`waitForDeviceMs`）、执行（`timeoutMs`）、复位（`resetTimeoutMs`）、恢复监听（`resumeTimeoutMs`）、启动日志（`bootLogMs`）；任一超时只影响该阶段，不吞掉已执行结果。代理与 Host 统一操作总期限按 `waitForDeviceMs + 60000 + timeoutMs + resumeTimeoutMs + resetTimeoutMs + bootLogMs + 10000` 动态计算（上限 900000ms），默认 410000ms、`waitForDeviceMs:330000` 时 490000ms，因此 300 秒深睡不会再被 300 秒默认总期限提前取消；显式 `deadlineAt`、超时边界与取消仍生效。
+- 取消：执行前取消 → `not-executed` 并清理；执行中取消 → 中止信号并回收 esptool 进程树，结果 `executed:true, outcome:"unknown"`（不自动重试）；执行后取消 → 只停止等待恢复/日志，不改写执行与校验结果。
+- 执行中掉线/换设备/目录冲突：若 esptool 已启动，按工具真实输出与退出码报告，设备轴单列 `offline/ambiguous/unverified`，`outcome:"unknown"`（不猜成功）；若尚未启动，执行前拒绝。
+- 复位重连超时：`resetAfter:"hard"` 或独立 `reset` 超时 → `reset.recovered:false` / `device.recovered:false`，执行结果仍保留；复位不依赖 debug/OpenOCD 五工具。
+
+**身份与作用域**：沿用阶段一规则——PnP 规范化（大小写不敏感）、序列号精确、路径备份；身份与端口双向唯一；真实冲突 `device/ambiguous`、暂时枚举失败 `device/unverified`、未确认身份/弱身份拒绝；跨项目/缺显式目标拒绝，不隐式默认项目、不后台自动重试。
+
+**返回**
+
+`probe`：`{ ok:true, action:"probe", port, chip, mac, flashSize, exitCode, stdout, stderr, outputTruncated }`
+
+`plan`（BIN）：`{ ok:true, action:"plan", firmwarePath, firmware:{path,size,sha256}, size, sha256, hash, firmwareSize, firmwareHash, port, chip, baudRate, offset, verify, fingerprint, command:{command,args}, commandPreview, executed:false, outcome:"not-executed", retry:{auto:false} }`
+
+`plan`（ELF，载荷无宿主路径）：`{ ok:true, action:"plan", format:"elf", offset, chip, flashParams, partition:{label,offset,size}, mapping:{configName,configSha256,partitionTableName,partitionTableSha256}, firmware/fingerprint:{format:"elf",sourceElfSha256,sourceElfSize,imageSha256,imageSize,offset,partition,chip,flashParams,mapping}, sourceElfSha256, imageSha256, imageSize, writes:[{offset,size,sha256,format:"bin"}], elfLoadSegmentCount, conversion:{...}, port, baudRate, verify, executed:false, outcome:"not-executed", retry:{auto:false} }`
+
+`flash` / `erase`：`{ ok:true, action, plan, port, executed:true, exitCode, durationMs, verification, device, deviceRecovery, sessionRecovery, outcome, retry:{auto:false}, stdout, stderr, outputTruncated, ... }`；ELF 额外带 `format:"elf", firmware/fingerprint, sourceElfSha256, imageSha256, imageSize, offset, writes, conversion`；带 `resetAfter:"hard"` 或 `bootLogMs` 时附 `reset`、`bootLog`。执行前被拒的失败结果带 `executed:false, outcome:"not-executed"`；执行后失败/取消/超时保留 `executed:true`、`exitCode`、有界输出、`verification`、`device` 与 `outcome`（无法确认则 `"unknown"`）。
+
+`reset`：`{ ok, action:"reset", sessionId, port, reset:{applied,transportLost,recovered,timedOut,aborted,timeoutMs}, bootLog:{...}, device, deviceRecovery, deviceRecovered, outcome, retry:{auto:false} }`
+
+`history`：`{ ok:true, action:"history", records:[FlashRecord...], total, truncated, sessionId, stableId }`
 
 `serial_flash` 的成功结果是工具级对象（`{ok:true, ...}`），不会被包进 `value`。
+跨周期查询用 `serial_status` 报告（`flashes`/`firmware`/`unverified`/`events`），不新增工具名。
 
-**错误**：`flash/firmware-missing`、`flash/invalid-plan`、`flash/esptool-missing`、
+**错误**：`flash/firmware-missing`、`flash/firmware-mismatch`、`flash/invalid-plan`、`flash/esptool-missing`、
 `flash/timeout`、`flash/aborted`、`flash/probe-failed`、`flash/write-failed`、`flash/device-lost`、
-`flash/port-busy`、`device/offline`、`session/not-found`。
+`flash/port-busy`、`flash/format-invalid`、`flash/unsupported`、`flash/config-missing`、`flash/config-invalid`、
+`flash/config-ambiguous`、`flash/partition-invalid`、`flash/partition-ambiguous`、`flash/chip-mismatch`、
+`flash/image-invalid`、`flash/image-too-large`、`flash/elf2image-failed`、`flash/session-required`、
+`flash/port-mismatch`、`flash/resume-failed`、`session/reset-failed`、`device/offline`、`device/ambiguous`、
+`device/unverified`、`session/not-found`。
 
 **示例**
 
 ```json
-serial_flash({ "project": "demo", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" })
 ```
 
 ### serial_wait
 
-等待**既有**串口会话的 presence 事件（`online` / `offline` / `ambiguous` / `suspended`）。
-它等的是 presence 迁移，不是日志行；**从不创建会话、从不打开端口**。
+等待**既有**串口会话的 presence 事件（`online` / `offline` / `ambiguous` / `suspended`），
+或 `event:"line"` 按关键字等待设备 RX 行。**从不创建会话、从不打开端口、从不写设备**，
+等待期间不触发目录扫描。
 
 **参数**
 
@@ -473,14 +685,15 @@ serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmw
 | `project` | string | 是 | — | 项目键，逐字匹配 |
 | `sessionId` | string | 二选一 | — | 目标会话 id |
 | `stableId` | string | 二选一 | — | 目标设备的稳定 id（只找既有会话） |
-| `event` | string | 否 | `"online"` | 等待的 presence 事件 |
-| `afterCursor` | integer | 否 | — | presence 事件游标（来自 `event.cursor`），≥0 |
+| `event` | string | 否 | `"online"` | `online` / `offline` / `ambiguous` / `suspended` / `line` |
+| `match` | object | `line` 必填 | — | 仅 `event:"line"` 可用：`{ contains: string }`，1..128 字符；非 line 事件传会拒绝 |
+| `afterCursor` | integer | 否 | — | presence 事件游标（`event.cursor`）或 line 行游标（`nextCursor`/`line.cursor`），≥0 |
 | `timeoutMs` | integer | 否 | 30000 | 1..60000 |
 
 `sessionId` 与 `stableId` **必须正好提供一个**。设备可能还没有会话时，先调用
-`serial_open({ presencePolicy:"intermittent", stableId, baudRate })` 建立间歇会话，再 `serial_wait`。
+`serial_open({ stableId, baudRate })` 建立持久会话（设备可离线），再 `serial_wait`。
 
-**返回（三种成功结局）**
+**presence 等待返回**（`event` 为 `online`/`offline`/`ambiguous`/`suspended`）
 
 `status:"current"`（省略 `afterCursor` 且当前 presence 已匹配，立即返回，无 `event`）：
 
@@ -508,15 +721,53 @@ serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmw
 
 - `status:"current"` 的 `observedAt` 是本次调用的 Host 观测时刻，不是事件时间；不伪造 `event`。
 - `status:"event"` 的 `event.timestamp` 是记录到的迁移时间，**不是调用时间**。
-- `afterCursor` 只接受 `serial_wait` 的 `event.cursor`，**不要**传 `serial_read.nextCursor`（不同游标空间）。
+- presence 模式的 `afterCursor` 只接受 `serial_wait` 的 `event.cursor`，**不要**传 `serial_read.nextCursor`。
 
-**错误**：`session/closed`（`details.status:"session-closed"`）、`session/not-found`、
-`device/ambiguous`、`session/aborted`、`session/cursor-expired`、`session/validation-failed`。
+**行等待返回**（`event:"line"`，只匹配设备 RX 行，跳过 host TX / `flash` / `agent` 行；包含关系区分大小写）
+
+- 边界判定顺序：会话已关闭（`session/closed`）、目标歧义（`device/ambiguous`）、调用信号已中止
+  （`session/aborted`）或会话处于持久 `error` 状态（返回对应错误码，`details.status:"session-error"`、
+  `details.state:"error"`）都**先于** `afterCursor` 窗口扫描结算；处于 `error` 状态时 line waiter 立即被拒绝，
+  不会等到超时。
+- 给出 `afterCursor`：扫描当前保留行窗口内 `cursor > afterCursor` 的匹配行，立即命中则返回；
+  未命中则继续等待新行。游标超前当前总行数 → `session/validation-failed`（`details.cursor`）；
+  游标早于保留窗口 → `session/cursor-expired`（`details.oldestCursor`）。
+- 省略 `afterCursor`：以当前总行数为基线，只等之后到达的新行。
+- 等待使用与 presence 等待同一套 waiter/timer/abort/close 结算；断线进入 `waiting-device` 或
+  重连/迁移端口期间**同一会话、同一行游标继续等待**，不新建会话；会话真正关闭或被歧义冲突时才结束。
+- 命中时 `line` 的字段与 `serial_read.events[]` 同源（绝对行 `cursor`、UTC `timestamp`/`hostTime`、
+  `source`、`text` 等），另加 `truncated`；`gaps` 标注等待区间内被挤出保留窗口的丢行
+  （`reason:"dropped-lines"`，区间账本 `fromCursor`/`toCursor`/`count`/`archivedLines`/`lostLines`，
+  满足 `archivedLines + lostLines === count`，只统计 `(afterCursor, firstSeq)` 区间，不把历史累计值
+  冒充区间值）以及原始字节缺口。
+
+```json
+{ "ok": true, "status": "line",
+  "line": { "cursor": 9, "timestamp": "2025-03-10T08:00:01.000Z", "hostTime": 1741593601000,
+            "clock": "host", "kind": "rx", "port": "COM11", "source": "device",
+            "text": "beta-line", "truncated": false },
+  "elapsedMs": 12, "session": { "...": "..." },
+  "gaps": [ { "reason": "dropped-lines", "fromCursor": 4, "toCursor": 6, "archivedLines": 3, "lostLines": 0 } ] }
+```
+
+超时是正常结局（`isError` 不置位），同样带 `gaps`：
+
+```json
+{ "ok": true, "status": "timeout", "timeout": true, "elapsedMs": 60,
+  "state": "connected", "presence": "online", "session": { "...": "..." }, "gaps": [] }
+```
+
+**错误**：`session/closed`（`details.status:"session-closed"`，包括等待期间被关闭）、
+`session/not-found`、`device/ambiguous`、`session/aborted`、`session/cursor-expired`、
+`session/validation-failed`（缺 `match`、`match` 配非 line 事件、`contains` 为空或超 128 字符、
+`afterCursor` 超前等）。
 
 **示例**
 
 ```json
 serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "online", "afterCursor": 6, "timeoutMs": 30000 })
+serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
+serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "line", "match": { "contains": "GAMMA-42" } })
 ```
 
 ### serial_raw_read
@@ -583,15 +834,29 @@ serial_close({ "project": "demo", "sessionId": "serial-1" })
 每一步的失败都以 `{ok:false, error:{code,...}}` + `isError:true` 返回；`session/not-found` 通常表示
 会话已关闭或不属于本项目。
 
-### 间歇设备：先建会话，再等 presence
+### 离线设备：先建会话，再等 presence
 
 ```json
-serial_open({ "project": "demo", "baudRate": 115200, "presencePolicy": "intermittent", "stableId": "USB\\VID_303A&PID_1001\\X" })
+serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&PID_1001\\X" })
 serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "online" })
 serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "afterCursor": 6 })
 ```
 
-`serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标。
+`serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标，离线时 `serial_read`/`serial_snapshot` 可读历史，`serial_write` 立即报错且不缓存，`serial_wait` 与 `serial_flash` 各自独立超时。
+
+### 关键字等待 → 跨周期报告 → 按证据引用取回
+
+```json
+serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
+serial_status({ "project": "demo", "deviceId": "USB\\VID_303A&PID_1001\\X", "sinceSeq": 0 })
+serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "USB\\VID_303A&PID_1002\\Y"] })
+serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
+serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 256 })
+```
+
+`serial_status` 报告里的 `evidenceRefs[]` 给出 `sessionId` 与 `lineCursor`/`offsetBytes`/`rawByteOffset`；
+行归档用 `serial_read.offsetBytes` 取回，原始 RX 字节用 `serial_raw_read.byteOffset` 取回。时间线
+（`device-timeline.json`）在 Host 重启后仍可读；下一次增量报告把上次 `newestSeq` 作为 `sinceSeq` 传回。
 
 ### SSH open → exec → close
 
@@ -604,9 +869,9 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 ### 烧录 probe → plan → flash
 
 ```json
-serial_flash({ "project": "demo", "action": "probe" })
-serial_flash({ "project": "demo", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "probe" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
 ```
 
 ### 原始字节分页
@@ -631,9 +896,9 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 | `host-unauthorized` | 令牌缺失或错误 | 所有工具 |
 | `tool/invalid-arguments` | 工具层参数校验失败 | 所有工具 |
 | `session/not-found` | 会话不存在或不属于本项目 | serial_write/read/close、ssh_exec/close、serial_wait、serial_raw_read、serial_flash |
-| `session/validation-failed` | 参数或状态不满足动作要求 | serial_open/read、ssh_open/exec、serial_wait、serial_raw_read、serial_flash |
+| `session/validation-failed` | 参数或状态不满足动作要求 | serial_open/read、serial_status（报告参数）、ssh_open/exec、serial_wait、serial_raw_read、serial_flash |
 | `session/scope-required` | 令牌绑定的项目与调用提示不一致 | 所有工具（主机域） |
-| `session/cursor-expired` | 游标早于保留窗口 | serial_read、serial_wait |
+| `session/cursor-expired` | 游标早于保留窗口 | serial_read、serial_wait（含 `event:"line"`） |
 | `session/closed` | 会话已关闭（等待期间被关也走这里） | serial_read、serial_wait |
 | `session/aborted` | 等待被中止 | serial_read、serial_wait |
 | `session/close-timeout` | 关闭超时（驱动仍握有句柄） | serial_close、ssh_close |
@@ -643,7 +908,8 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 | `port/busy` | 端口已被占用（不幂等） | serial_open |
 | `port/not-found` | 端口不存在 | serial_open |
 | `device/offline` | 设备离线 | serial_open、serial_flash、serial_wait |
-| `device/ambiguous` | 稳定身份匹配到多台设备 | serial_open、serial_wait |
+| `device/ambiguous` | 身份或端口冲突（多设备/同端口多身份）；不自动恢复，需 `serial_close` 后排除冲突再 `serial_open` 人工重开 | serial_open、serial_write、serial_flash、serial_wait |
+| `device/unverified` | 执行前暂时性端口枚举失败，身份无法验证（`executed:false`，未启动 esptool）；严格检查不复用旧缓存，会话留在 `waiting-device` 并在目录恢复后自动重连 | serial_flash |
 | `device/busy` | 设备忙 | serial_flash 等 |
 | `ssh/auth-failed` | SSH 认证失败 | ssh_open |
 | `ssh/identity-file-failed` | 身份文件不可用 | ssh_open |
@@ -661,7 +927,9 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 6553
 | `flash/port-busy` | 已有烧录在飞（单飞） | serial_flash |
 | `logs/raw-not-found` | 该会话没有 `raw.bin` | serial_raw_read |
 | `logs/raw-unavailable` | 原始字节捕获被禁用或不可用 | serial_raw_read |
-| `logs/read-failed` | 读取原始字节失败（消息不带宿主路径） | serial_raw_read |
+| `logs/read-failed` | 读取归档行或原始字节失败（消息不带宿主路径） | serial_read（`offsetBytes`）、serial_raw_read |
+| `session/log-not-found` | 该会话没有可读归档日志 | serial_read（`offsetBytes`） |
+| `session/log-archive-unavailable` | 日志归档不可用 | serial_read（`offsetBytes`）、serial_raw_read |
 
 错误对象形状固定为 `{ code, message, details? }`；`details` 的具体字段随错误而定，例如
 `session/closed` 带 `details.status: "session-closed"`，`session/cursor-expired` 带 `details.oldestCursor`。
@@ -700,8 +968,10 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
 `operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
 
-12 KB 预算：工具描述与参数级 description 已压缩，R2 补嵌套 schema 后 `JSON.stringify(TOOLS)`
-为 **12,286 B / 12,288 B（余 2 B）**；测量脚本：`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未弱化校验。
+12 KB 预算：工具描述与参数级 description 已压缩；经 R2 嵌套 schema 补全后曾为 12,286 B，
+第三阶段扩展 `serial_status`/`serial_wait`/`serial_read` 参数与描述并同步压缩既有描述后，
+当前 `JSON.stringify(TOOLS)` 实测为 **12,241 B / 12,288 B（余 47 B，17 个工具）**；测量脚本：
+`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未新增工具名、未弱化校验。
 
 Phase 2A 入口决策：`/rpc` **不接受五工具执行动作**，五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。

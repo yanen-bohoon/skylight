@@ -16,7 +16,6 @@ import {
   DEFAULT_BAUD_RATE,
   FLOW_VALUES,
   PARITY_VALUES,
-  PRESENCE_POLICIES,
   SERIAL_KINDS,
   STOP_BITS_VALUES,
   parseSerialOpenOptions,
@@ -27,7 +26,7 @@ const DEFAULT_WAIT_ONLINE_MS = 60000;
 const MIN_WAIT_ONLINE_MS = 1000;
 const MAX_WAIT_ONLINE_MS = 2 * 60 * 60 * 1000;
 
-const TOOL_DESCRIPTION = 'Connect, disconnect, wait for, inspect, or write to Serial Log sessions. AI has the same serial-session privileges as the human panel: open, close and write use the same single SerialLogService and shared log buffer, with no human-only gate. An intermittent device (a sender that sleeps and disappears from USB) is opened with presencePolicy=intermittent plus a stableId; when it is offline the session is a preserved waiting-device session instead of an error, and wait-online waits for the next wake-up. Opening a port does not require DSH approval.';
+const TOOL_DESCRIPTION = 'Connect, disconnect, wait for, inspect, or write to Serial Log sessions. AI has the same serial-session privileges as the human panel: open, close and write use the same single SerialLogService and shared log buffer, with no human-only gate. There is one persistent serial session kind: offline devices keep their session id and logs in waiting-device and recover automatically; stableId binds discovery to device identity and ambiguous identity is never auto-taken over. Opening a port does not require DSH approval.';
 
 const PARAMETERS = {
   type: 'object',
@@ -37,11 +36,11 @@ const PARAMETERS = {
     action: {
       type: 'string',
       enum: ACTIONS,
-      description: 'open creates a serial session (multiple ports may stay open at once); close disconnects the given sessionId or the most recent session; status returns the active session or null; list returns every session; wait-online waits for an intermittent device to come online; write sends data through an existing session as source=agent.',
+      description: 'open creates or reuses a serial session (multiple ports may stay open at once); close disconnects the given sessionId or the most recent session and stops reconnect; status returns the active session or null; list returns every session; wait-online waits for the device to come online; write sends data through an existing session as source=agent.',
     },
     portPath: {
       type: 'string',
-      description: 'Serial port path, such as COM7. Required for open unless presencePolicy=intermittent with a stableId.',
+      description: 'Serial port path, such as COM7. Required for open unless stableId is given.',
     },
     baudRate: {
       type: 'integer',
@@ -55,31 +54,22 @@ const PARAMETERS = {
     },
     stableId: {
       type: 'string',
-      description: 'Stable port identity (PnP id or serial number) used for discovery and reconnect. Required for presencePolicy=intermittent.',
-    },
-    autoReconnect: {
-      type: 'boolean',
-      description: 'Enable automatic reconnect after a transport loss.',
-    },
-    presencePolicy: {
-      type: 'string',
-      enum: PRESENCE_POLICIES,
-      description: 'strict (device must be online) or intermittent (device may sleep and disappear; the session survives offline). Defaults to strict.',
+      description: 'Stable port identity (PnP id or serial number) used for reuse and reconnect across COM renumbering.',
     },
     absenceTimeoutMs: {
       type: 'integer',
       minimum: 0,
-      description: 'How long an intermittent session may stay offline before it reports device/timeout. 0 waits forever. Defaults to 0.',
+      description: 'How long a session may stay offline before it reports device/timeout. 0 waits forever. Defaults to 0.',
     },
     reconnectDelaysMs: {
       type: 'array',
       items: { type: 'integer', minimum: 0 },
-      description: 'Backoff delays for intermittent device discovery. Defaults to [250,500,1000,2000,5000,10000].',
+      description: 'Backoff delays for device discovery. Defaults to [250,500,1000,2000,5000,10000].',
     },
     waitForDeviceMs: {
       type: 'integer',
       minimum: 0,
-      description: 'How long open waits for the device to appear. 0 returns a pending waiting-device session for intermittent devices.',
+      description: 'How long open waits for the device to appear; 0 returns a preserved waiting-device session.',
     },
     maxLines: {
       type: 'integer',
@@ -166,8 +156,6 @@ function parseArgs(args = {}) {
     baudRate: args.baudRate,
     kind: args.kind,
     stableId: args.stableId,
-    autoReconnect: args.autoReconnect,
-    presencePolicy: args.presencePolicy,
     absenceTimeoutMs: args.absenceTimeoutMs,
     waitForDeviceMs: args.waitForDeviceMs,
     reconnectDelaysMs: args.reconnectDelaysMs,
@@ -181,13 +169,10 @@ function parseArgs(args = {}) {
     dtr: args.dtr,
   };
   const validatesOpen = args.action === 'open'
-    || (args.action === 'wait-online' && (args.presencePolicy !== undefined || args.stableId !== undefined));
+    || (args.action === 'wait-online' && args.stableId !== undefined);
   let open;
   if (validatesOpen) {
-    const request = args.action === 'wait-online' && args.presencePolicy === undefined
-      ? { ...openRequest, presencePolicy: 'intermittent' }
-      : openRequest;
-    const validation = parseSerialOpenOptions(request);
+    const validation = parseSerialOpenOptions(openRequest);
     if (!validation.ok) return { ok: false, result: failure('session/validation-failed', validation.message) };
     open = validation.options;
   }
@@ -234,13 +219,12 @@ async function waitOnline({ service, values, exec, scope }) {
   }
   let created = false;
 
-  if (session === null && values.open?.stableId !== undefined && values.open.presencePolicy !== 'strict' && typeof service.open === 'function') {
+  if (session === null && values.open?.stableId !== undefined && typeof service.open === 'function') {
     const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
     if (active === null || active === undefined) {
-      // 建会话也只有一套规则：wait-online 固定 intermittent、不等待设备。
+      // 建会话也只有一套规则：离线可建、不等待设备。
       const validation = parseSerialOpenOptions({
         ...values.open,
-        presencePolicy: 'intermittent',
         waitForDeviceMs: 0,
       });
       if (!validation.ok) return failure('session/validation-failed', validation.message);

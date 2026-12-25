@@ -7,11 +7,16 @@
 import { DEFAULT_BAUD_RATE } from './serial-open-options.js';
 
 const DEFAULT_TIMEOUT_MS = 60000;
+const DEFAULT_RESET_TIMEOUT_MS = 15000;
+const DEFAULT_RESUME_TIMEOUT_MS = 15000;
 
 /** 烧录动作枚举：顺序与 `TOOL_ACTIONS` / `flash-tool` 的错误文案保持一致。 */
-export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'erase']);
+export const FLASH_ACTION_VALUES = Object.freeze(['probe', 'plan', 'flash', 'erase', 'reset', 'history']);
 
-export const FLASH_TOOL_DESCRIPTION = 'Download firmware to an ESP32 device through the Host shared serial session: probe the chip, build a plan, flash a raw .bin image to an explicit offset (for example, flash to COM19 at 0x10000), or erase flash. Supported firmware format: raw .bin, one raw binary .bin image passed to esptool write_flash with an explicit offset; .elf, .hex, Intel HEX conversion, partition merging and offset inference are not supported. The tool validates the explicit firmware, port, chip and offset, suspends the shared Serial Log session while esptool runs, streams esptool output into the same log, and resumes the original session with its log lines and cursor intact afterwards. verify defaults to true; verify:false requests esptool verification to be skipped by passing --no-verify and reports verification:"skipped"; an esptool without --no-verify support fails with flash/invalid-plan. There is no separate Host reset option: esptool\'s default post-operation reset behavior applies, then the Host reopens the shared session. Requires an active Host serial session in the caller\'s project (portPath defaults to that session\'s path) and never opens a second COM handle. Example: serial_flash({project:"C:\\\\work\\\\demo", action:"plan", firmwarePath:"C:\\\\build\\\\app.bin", offset:"0x10000"}) → {ok:true, action:"plan", port:"COM19", firmware:{path,size,sha256}, verify:true, ...}; then serial_flash({project:"C:\\\\work\\\\demo", action:"flash", portPath:"COM19", firmwarePath:"C:\\\\build\\\\app.bin", offset:"0x10000"}) → {ok:true, action:"flash", verification:"passed", ...}.';
+/** 固件格式枚举。 */
+export const FLASH_FORMAT_VALUES = Object.freeze(['auto', 'bin', 'elf']);
+
+export const FLASH_TOOL_DESCRIPTION = 'Flash ESP32 BIN/ELF via the caller\'s persistent session: probe/plan/flash/erase/reset/history. Explicit sessionId or stableId+portPath pins the target; sha256 checked before execution; ELF is confirmed by project flash config + partition table, converted offline by elf2image into one complete app image for the confirmed app partition, and offset is rejected for ELF. Reports executed, exitCode/output, verification, device axis and outcome; retry.auto is always false. Example: serial_flash({project:"d",sessionId:"s1",action:"plan",firmwarePath:"f.bin",offset:"0x10000"}) → {ok,action,port}.';
 
 export const FLASH_PARAMETERS = Object.freeze({
   type: 'object',
@@ -21,44 +26,85 @@ export const FLASH_PARAMETERS = Object.freeze({
     action: {
       type: 'string',
       enum: FLASH_ACTION_VALUES,
-      description: 'probe detects an attached chip; plan builds a verified flashing plan without writing; flash writes approved firmware; erase erases approved flash.',
+      description: 'probe detects chip; plan builds a checked plan without writing; flash writes firmware; erase erases flash; reset sends an independent hard reset; history lists saved flash records.',
     },
     portPath: {
       type: 'string',
-      description: 'Serial port path, such as COM7. Defaults to the active Serial Log session path.',
+      description: 'Optional explicit COM port of the target session; must match sessionId. Required with stableId when no session exists yet.',
+    },
+    sessionId: {
+      type: 'string',
+      description: 'Explicit session id in the caller project; pins the target. Alternative: stableId + portPath prepares/reuses a persistent session in the same project.',
+    },
+    stableId: {
+      type: 'string',
+      description: 'Strong device identity used with portPath to prepare/reuse a persistent session when sessionId is omitted.',
     },
     firmwarePath: {
       type: 'string',
-      description: 'Explicit path to a user-provided or build-artifact firmware file. Required for plan and flash.',
+      description: 'Explicit firmware path (raw .bin or .elf). Required for plan/dryRun/flash.',
     },
     offset: {
       type: 'string',
-      description: 'Explicit flash offset supplied by the user or build configuration. Never inferred. Required for plan and flash.',
+      description: 'Explicit flash offset for BIN only; never inferred. Rejected for ELF.',
+    },
+    format: {
+      type: 'string',
+      enum: FLASH_FORMAT_VALUES,
+      description: 'auto detects ELF magic vs raw bin; bin/elf force the format.',
+    },
+    dryRun: {
+      type: 'boolean',
+      description: 'Validate firmware and build the plan without touching a port or device.',
+    },
+    sha256: {
+      type: 'string',
+      description: 'Expected SHA-256 of the firmware file; mismatch is rejected before any process or device call.',
+    },
+    expectedSha256: {
+      type: 'string',
+      description: 'Alias of sha256.',
     },
     expectedChip: {
       type: 'string',
-      description: 'Expected esptool chip name, for example esp32s3. Required for a mismatch check when provided.',
+      description: 'Expected esptool chip name, e.g. esp32s3.',
     },
     baudRate: {
       type: 'integer',
       default: DEFAULT_BAUD_RATE,
-      description: `Serial baud rate used by esptool. Defaults to ${DEFAULT_BAUD_RATE}.`,
+      description: `esptool baud rate. Default ${DEFAULT_BAUD_RATE}.`,
     },
     verify: {
       type: 'boolean',
       default: true,
-      description: 'Run esptool write verification when true (default). When false, pass --no-verify to esptool and report verification:"skipped"; an esptool without --no-verify support fails with flash/invalid-plan.',
+      description: 'false omits --verify and reports verification:"skipped"; rejected if esptool lacks --verify.',
     },
     timeoutMs: {
       type: 'integer',
       default: DEFAULT_TIMEOUT_MS,
-      description: 'Maximum process runtime in milliseconds. Defaults to 60000.',
+      description: `Max esptool execution runtime in ms. Default ${DEFAULT_TIMEOUT_MS}.`,
     },
     waitForDeviceMs: {
       type: 'integer',
-      minimum: 0,
       default: 0,
-      description: 'Wait up to this many milliseconds for an offline intermittent device to come online before flashing. 0 fails immediately with device/offline.',
+      description: 'Max ms to wait for an offline device before flashing (0 fails device/offline), and to wait for post-command recovery.',
+    },
+    resetAfter: {
+      type: ['boolean', 'string'],
+      enum: [false, 'hard'],
+      description: 'false (default) leaves reset to esptool default; "hard" performs an independent Host hard reset after the command.',
+    },
+    bootLogMs: {
+      type: 'integer',
+      description: 'Max ms to capture bounded boot log lines after reset (0 disables capture).',
+    },
+    resetTimeoutMs: {
+      type: 'integer',
+      description: `Independent reset/re-enumeration timeout in ms for action:"reset" and resetAfter:"hard". Default ${DEFAULT_RESET_TIMEOUT_MS}.`,
+    },
+    resumeTimeoutMs: {
+      type: 'integer',
+      description: `Max ms to wait for the serial session to resume after esptool. Default ${DEFAULT_RESUME_TIMEOUT_MS}.`,
     },
   },
 });

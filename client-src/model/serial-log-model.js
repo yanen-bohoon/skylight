@@ -7,7 +7,7 @@ import { DEFAULT_BAUD_RATE, EMPTY_LINES, HISTORY_LINES_PER_SESSION, SETTINGS_DEF
 import { EMPTY_SERIAL_SNAPSHOT } from '../lib/snapshots.js';
 import { EMPTY_GUARD } from '../lib/snapshots.js';
 import {
-  COPY_TTL_MS, DATA_NOTIFY_INTERVAL_MS, DEFAULT_PRESENCE_POLICY, DEFAULT_RECONNECT_DELAYS_MS, DRAFT_CARD_PREFIX,
+  COPY_TTL_MS, DATA_NOTIFY_INTERVAL_MS, DEFAULT_RECONNECT_DELAYS_MS, DRAFT_CARD_PREFIX,
   FREEZE_TIMEOUT_MS, LAYOUTS, LINE_ENDINGS,
   NEW_SESSION_CARD_ID, RESTORED_BANNER_TTL_MS, SEND_MODES, SSH_AUTH_MODES, SSH_DEFAULT_PORT, SSH_DRAFT_CARD_ID,
   SSH_DRAFT_STORAGE_KEY, SSH_LOGIN_DRAFT, SSH_PORT_MAX, SSH_PORT_MIN, SSH_TERMINAL_DEFAULT_COLS,
@@ -18,7 +18,7 @@ import {
   normalizeLines, plainText,
 } from '../lib/model-helpers.js';
 import {
-  normalizeSessionState, normalizePresencePolicy, presenceTimestamp, presenceAttempt, isPresenceState,
+  normalizeSessionState, presenceTimestamp, presenceAttempt, isPresenceState,
   isWriteBlockedState, normalizeTerminalInputState, normalizeSshProfile, normalizeSessionInfo, sessionInfoOf,
   draftSendState, sessionFilterCount,
 } from '../lib/model-normalizers.js';
@@ -1004,7 +1004,6 @@ export class SerialLogModel {
           stableId: record.stableId,
           baudRate: record.baudRate,
           kind: record.kind,
-          presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           dataBits: record.dataBits,
           parity: record.parity,
           stopBits: record.stopBits,
@@ -1099,7 +1098,6 @@ export class SerialLogModel {
       rows: transport === 'ssh' && Number.isInteger(info.rows) ? info.rows : SSH_TERMINAL_DEFAULT_ROWS,
       input: transport === 'ssh' ? normalizeTerminalInputState(info.input) : null,
       sshPassword: '',
-      presencePolicy: info.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       lastSeen: info.lastSeen ?? null,
       offlineSince: info.offlineSince ?? (isPresenceState(state) ? this.#now() : null),
       reconnectAttempt: info.reconnectAttempt ?? null,
@@ -1231,8 +1229,7 @@ export class SerialLogModel {
     if (info.stableId !== '') record.stableId = info.stableId;
     // Presence fields are only replaced when the Host actually reports them,
     // so a sparse session/list poll never erases a reconnect attempt, the
-    // offline window or the policy chosen when the session was opened.
-    if (info.presencePolicy !== null) record.presencePolicy = info.presencePolicy;
+    // offline window or the reconnect attempt observed earlier.
     if (info.lastSeen !== null) {
       record.lastSeen = record.lastSeen === null ? info.lastSeen : Math.max(record.lastSeen, info.lastSeen);
     }
@@ -1414,8 +1411,7 @@ export class SerialLogModel {
           record.baudRate = info.baudRate;
           record.kind = info.kind === 'unknown' ? record.kind : info.kind;
           record.stableId = info.stableId === '' ? record.stableId : info.stableId;
-          if (info.presencePolicy !== null) record.presencePolicy = info.presencePolicy;
-          if (info.lastSeen !== null) record.lastSeen = info.lastSeen;
+                if (info.lastSeen !== null) record.lastSeen = info.lastSeen;
           if (info.offlineSince !== null) record.offlineSince = info.offlineSince;
           if (info.reconnectAttempt !== null) record.reconnectAttempt = info.reconnectAttempt;
           if (info.state !== null) record.state = info.state;
@@ -1504,8 +1500,6 @@ export class SerialLogModel {
         if (typeof frame.path === 'string' && frame.path.trim() !== '') {
           record.path = frame.path.trim();
         }
-        const policy = normalizePresencePolicy(frame.presencePolicy);
-        if (policy !== null) record.presencePolicy = policy;
         const lastSeen = presenceTimestamp(frame.lastSeen);
         if (lastSeen !== null) record.lastSeen = lastSeen;
         const offlineSince = presenceTimestamp(frame.offlineSince);
@@ -1581,7 +1575,7 @@ export class SerialLogModel {
         if (record.offlineSince === null) record.offlineSince = this.#now();
       } else if (error.code === 'device/offline'
         && (isPresenceState(record.state)
-          || (record.presencePolicy === 'intermittent' && record.state !== 'error'))) {
+ || record.state !== 'error')) {
         // Expected absence for an intermittent device: keep (or enter) the
         // non-terminal waiting state and surface only the Host message,
         // never a "connection failed" banner.
@@ -1749,15 +1743,6 @@ export class SerialLogModel {
       this.#drafts.set(stableId, draft);
     }
     draft.visible = true;
-    const policy = normalizePresencePolicy(portRequest.presencePolicy);
-    if (policy !== null) draft.presencePolicy = policy;
-    if (policy === 'intermittent'
-      && Object.prototype.hasOwnProperty.call(portRequest, 'stableId')
-      && requestedStableId === '') {
-      // An explicit empty stable ID must fail rather than silently binding
-      // an intermittent session to a COM path.
-      draft.stableId = '';
-    }
     const absence = Number(portRequest.absenceTimeoutMs);
     if (Number.isInteger(absence) && absence >= 0) draft.absenceTimeoutMs = absence;
     const waitForDevice = Number(portRequest.waitForDeviceMs);
@@ -2235,19 +2220,6 @@ export class SerialLogModel {
 
   #startOpen(cardId, draft) {
     if (this.#opening.has(cardId)) return this.#opening.get(cardId);
-    const presencePolicy = normalizePresencePolicy(draft.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
-    if (presencePolicy === 'intermittent' && textValue(draft.stableId) === '') {
-      const error = normalizeError({
-        code: 'device/stable-id-required',
-        message: 'intermittent presence requires a stableId',
-      }, 'device/stable-id-required');
-      this.#draftStates.set(cardId, { state: 'error', error });
-      this.#cardLayout.expandedId = cardId;
-      this.#cardLayout.touched = true;
-      this.#activeCardId = cardId;
-      this.#publish();
-      return Promise.resolve({ ok: false, error });
-    }
     const controller = new AbortController();
     this.#openControllers.set(cardId, controller);
     this.#draftStates.set(cardId, { state: 'connecting', error: null });
@@ -2281,14 +2253,9 @@ export class SerialLogModel {
       ...this.#dshSessionId === null ? {} : { dshSessionId: this.#dshSessionId },
       ...projectKey === null ? {} : { projectKey },
       scopeLevel: normalizeScopeLevel(this.#settings.scopeLevel),
-      presencePolicy,
-      ...presencePolicy === 'intermittent'
-        ? {
-          absenceTimeoutMs,
-          reconnectDelaysMs,
-          waitForDeviceMs,
-        }
-        : {},
+      absenceTimeoutMs,
+      reconnectDelaysMs,
+      waitForDeviceMs,
       autoReconnect: draft.autoReconnect === true,
       maxLines: this.#settings.maxLines ?? SETTINGS_DEFAULTS.maxLines,
       maxBytes: this.#settings.maxBytes ?? SETTINGS_DEFAULTS.maxBytes,
@@ -2324,7 +2291,6 @@ export class SerialLogModel {
           path: info.path === '' ? draft.path : info.path,
           baudRate: Number.isInteger(info.baudRate) ? info.baudRate : draft.baudRate,
           stableId: info.stableId === '' ? draft.stableId : info.stableId,
-          presencePolicy,
           state: adoptedState,
         }, { external: false, openedHere: true, tab: true, activate: true });
         if (record !== null) {
@@ -2335,7 +2301,6 @@ export class SerialLogModel {
           record.rts = draft.rts === true;
           record.dtr = draft.dtr === true;
           record.autoReconnect = draft.autoReconnect === true;
-          record.presencePolicy = presencePolicy;
           record.absenceTimeoutMs = absenceTimeoutMs;
           record.reconnectDelaysMs = reconnectDelaysMs;
           record.waitForDeviceMs = waitForDeviceMs;
@@ -2612,9 +2577,8 @@ export class SerialLogModel {
       baudRate: record.baudRate,
       kind: record.kind,
       stableId: record.stableId,
-      presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
     };
-    if (record.presencePolicy === 'intermittent') {
+    {
       payload.absenceTimeoutMs = Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0;
       payload.reconnectDelaysMs = Array.isArray(record.reconnectDelaysMs)
         ? [...record.reconnectDelaysMs]
@@ -2710,7 +2674,6 @@ export class SerialLogModel {
       title: '',
       // 空串 = 不分组（沿用调用方作用域），否则是用户选中的项目键。
       projectKey: '',
-      presencePolicy: DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: 0,
       reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
       waitForDeviceMs: 0,
@@ -2734,7 +2697,6 @@ export class SerialLogModel {
       stableId,
       title: '',
       projectKey: '',
-      presencePolicy: normalizePresencePolicy(port.presencePolicy) ?? DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: 0,
       reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
       waitForDeviceMs: 0,
@@ -2871,7 +2833,6 @@ export class SerialLogModel {
       title: textValue(draft.title),
       projectKey: textValue(draft.projectKey),
       baudRate: draft.baudRate,
-      presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       state: status?.state ?? 'idle',
       expanded: true,
       active: this.#activeCardId === NEW_SESSION_CARD_ID,
@@ -2975,7 +2936,6 @@ export class SerialLogModel {
       name: port?.name || record.path,
       baudRate: record.baudRate,
       stableId: record.stableId,
-      presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0,
       reconnectDelaysMs: Array.isArray(record.reconnectDelaysMs)
         ? Object.freeze([...record.reconnectDelaysMs])
@@ -3018,7 +2978,6 @@ export class SerialLogModel {
       name: draft.name || draft.path,
       baudRate: draft.baudRate,
       stableId: draft.stableId,
-      presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
       absenceTimeoutMs: draft.absenceTimeoutMs ?? 0,
       reconnectDelaysMs: draft.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS,
       state,
@@ -3358,7 +3317,6 @@ toggleSession = (cardId) => {
     draft.baudRate = draft.kind === 'native'
       ? DEFAULT_BAUD_RATE
       : (this.#settings.defaultBaudRate ?? DEFAULT_BAUD_RATE);
-    draft.presencePolicy = 'strict';
     draft.autoReconnect = draft.kind === 'native' ? this.#settings.autoReconnect !== false : false;
     this.#publish();
   };
@@ -3366,10 +3324,6 @@ toggleSession = (cardId) => {
   updateNewSessionDraft = (patch) => {
     if (this.#disposed || this.#newSessionDraft === null || patch === null || typeof patch !== 'object') return;
     const draft = this.#newSessionDraft;
-    if (Object.prototype.hasOwnProperty.call(patch, 'presencePolicy')) {
-      const policy = normalizePresencePolicy(patch.presencePolicy);
-      if (policy !== null) draft.presencePolicy = policy;
-    }
     if (Object.prototype.hasOwnProperty.call(patch, 'baudRate')) {
       const baud = Number(patch.baudRate);
       if (Number.isInteger(baud) && baud > 0) draft.baudRate = baud;
@@ -3394,12 +3348,9 @@ toggleSession = (cardId) => {
     const draft = this.#newSessionDraft;
     const path = textValue(draft.path);
     const stableId = textValue(draft.stableId);
-    const presencePolicy = normalizePresencePolicy(draft.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
     let error = null;
-    if (path === '' && presencePolicy !== 'intermittent') {
-      error = normalizeError({ code: 'session/validation-failed', message: 'COM port path is required' }, 'session/validation-failed');
-    } else if (presencePolicy === 'intermittent' && stableId === '') {
-      error = normalizeError({ code: 'device/stable-id-required', message: 'intermittent presence requires a stableId' }, 'device/stable-id-required');
+    if (path === '' && stableId === '') {
+      error = normalizeError({ code: 'session/validation-failed', message: 'COM port path or stable id is required' }, 'session/validation-failed');
     }
     if (error !== null) {
       this.#draftStates.set(NEW_SESSION_CARD_ID, { state: 'error', error });
@@ -3409,10 +3360,9 @@ toggleSession = (cardId) => {
     const requestDraft = {
       ...draft,
       key: NEW_SESSION_CARD_ID,
-      presencePolicy,
       path,
       stableId,
-      autoReconnect: draft.autoReconnect === true || presencePolicy === 'intermittent',
+      autoReconnect: draft.autoReconnect === true,
     };
     const promise = this.#startOpen(NEW_SESSION_CARD_ID, requestDraft);
     return promise.then((result) => {
@@ -3630,7 +3580,6 @@ toggleSession = (cardId) => {
       baudRate: entry.baudRate,
       kind: entry.kind,
       stableId: entry.stableId,
-      presencePolicy: entry.presencePolicy,
       dataBits: entry.dataBits,
       parity: entry.parity,
       stopBits: entry.stopBits,
@@ -3873,10 +3822,6 @@ toggleSession = (cardId) => {
     }
     for (const key of ['rts', 'dtr', 'autoReconnect']) {
       if (Object.prototype.hasOwnProperty.call(patch, key)) draft[key] = patch[key] === true;
-    }
-    if (Object.prototype.hasOwnProperty.call(patch, 'presencePolicy')) {
-      const policy = normalizePresencePolicy(patch.presencePolicy);
-      if (policy !== null) draft.presencePolicy = policy;
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'stableId')) {
       // The card identity stays keyed to the original port identity
@@ -4323,9 +4268,6 @@ toggleSession = (cardId) => {
       const date = hostTimeDate(value);
       return date === null ? 'none' : date.toISOString();
     };
-    const presencePolicyLabel = record === null
-      ? 'none'
-      : (isSshSession ? 'n/a' : record.presencePolicy ?? DEFAULT_PRESENCE_POLICY);
     const presenceStableId = record === null
       ? 'none'
       : (isSshSession ? 'n/a' : (record.stableId || 'none'));
@@ -4358,7 +4300,6 @@ toggleSession = (cardId) => {
       'omittedLines: 0',
       'timeRange: none - none',
       'ansi: preserved',
-      `presencePolicy: ${presencePolicyLabel}`,
       `stableId: ${presenceStableId}`,
       `state: ${presenceState}`,
       `lastSeen: ${presenceLastSeen === null ? 'none' : presenceLastSeen}`,

@@ -1,0 +1,15 @@
+✔ 阻断 1：dryRun 所有入口统一转 plan，零传输/擦写/RTS/设备，executed:false (593.113612ms)
+✔ 阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默认路径 300s 深睡不提前取消 (422.475608ms)
+✔ 阻断 3：elf2image 主/子参数位置严格且保留构建参数，错误顺序拒绝 (767.734314ms)
+✔ 阻断 4：可信清单绑定当前源 ELF 与构建参数；等待期间镜像变更零写拒绝 (335.529906ms)
+✔ 阻断 5：sessionId 与调用方目标标识冲突执行前拒绝，零探测/进程/设备 (280.487606ms)
+✔ 阻断 6：芯片冲突早于转换进程；二进制分区表 MD5/字段、应用分区 64KiB 对齐与隐式偏移、BIN 范围校验 (788.994714ms)
+✔ 非阻断项：verify:false 省略 --verify，不再传无效 --no-verify (693.570113ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 5984.577824

@@ -1,0 +1,5 @@
+PASS A 同端口重连ROM唤醒横幅在open期间到达(早于connected)应计1次唤醒且1完整周期: {"w":1,"complete":1,"events":["1:online(ep1)","2:boot(ep1)","3:sleep-enter(ep1)","4:offline(ep1)","5:online(ep2)","6:boot(ep2)","7:wake-boot(ep2)"],"items":[{"c":true,"b":true,"r":null},{"c":false,"b":true,"r":null}]}
+PASS B 对照：connected后到达ROM唤醒横幅计1次唤醒且1完整周期: {"w":1,"complete":1,"events":["1:online(ep1)","2:boot(ep1)","3:sleep-enter(ep1)","4:offline(ep1)","5:online(ep2)","6:boot(ep2)","7:wake-boot(ep2)"]}
+PASS C 跨端口COM7→COM9唤醒横幅在open期间到达不应漏计: {"w":1,"complete":1,"events":["1:online(ep1,COM7)","2:boot(ep1,COM7)","3:sleep-enter(ep1,COM7)","4:offline(ep1,COM7)","5:migrated(ep2,COM9)","6:boot(ep2,COM9)","7:wake-boot(ep2,COM9)"],"items":[{"k":"online","c":true,"b":true,"r":null},{"k":"migration","c":false,"b":true,"r":null}]}
+{"suite":"rev2-reconnect-open-timing","pass":3,"fail":0}
+D INFO connected后立即emitData(同步同一tick): {"w":1,"c":1,"ev":["1:online(ep1)","2:boot(ep1)","3:sleep-enter(ep1)","4:offline(ep1)","5:online(ep2)","6:boot(ep2)","7:wake-boot(ep2)"]}

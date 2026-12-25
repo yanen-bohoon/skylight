@@ -579,7 +579,6 @@ function buildActionRequest(command, flags = {}) {
           dataBits: numberFlag(flags['data-bits']),
           stopBits: numberFlag(flags['stop-bits']),
           parity: flags.parity,
-          presencePolicy: flags['presence-policy'],
           stableId: flags['stable-id'],
         },
       };

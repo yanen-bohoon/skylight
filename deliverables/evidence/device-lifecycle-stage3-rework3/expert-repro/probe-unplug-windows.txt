@@ -1,0 +1,2 @@
+after first connect: {"wakeups":0,"complete":0,"items":[{"complete":false,"reason":null,"startKind":"online"}]}
+after 2s USB unplug/replug same port (no deep sleep evidence): {"wakeups":0,"complete":0,"items":[{"complete":false,"reason":"no-deep-sleep-evidence","startKind":"online"},{"complete":false,"reason":null,"startKind":"online"}],"offlineEvents":[{"reason":"device/offline","details":{"physicalSleep":false}}],"onlineEvents":[{"wakeup":false,"bootEpoch":1},{"wakeup":false,"bootEpoch":2}]}

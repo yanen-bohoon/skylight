@@ -53,7 +53,7 @@ const PARAMETERS = {
     },
     waitForDevice: {
       type: 'boolean',
-      description: 'For wait: first wait for an intermittent device to come online, then match the query in the lines that follow. Defaults to false.',
+      description: 'For wait: first wait for the device to come online (offline sessions are preserved and recover automatically), then match the query in the lines that follow. Defaults to false.',
     },
   },
 };

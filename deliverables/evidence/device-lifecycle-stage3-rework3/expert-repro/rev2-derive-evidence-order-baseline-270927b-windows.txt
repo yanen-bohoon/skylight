@@ -1,0 +1,1 @@
+FAIL deriveTimelineCycles 对时间线中已落盘的完整 sleep-enter+offline+wake-boot(先于migrated落盘) 应计1唤醒1完整周期: {"wakeups":0,"complete":0,"items":[{"k":"online","c":false,"wc":false,"r":"missing-wake-boot-evidence"},{"k":"migration","c":false,"wc":false,"r":null}]}

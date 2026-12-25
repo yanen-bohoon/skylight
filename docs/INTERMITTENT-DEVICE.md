@@ -19,14 +19,8 @@
 
 ## 2. 总体方案
 
-引入 **presence policy**：
-
-| 模式 | 适用设备 | 行为 |
-|---|---|---|
-| `strict` | 接收机、常在线开发板 | 离线即错误，不自动等待 |
-| `intermittent` | 发送机、深睡节点 | 离线是正常；会话保持；设备回来自动恢复 |
-
-`intermittent` 会话必须绑定 **stableId**，不能绑定 COM 路径。
+统一 **单一持久串口会话**：Agent 不再选择在线策略；离线可建会话，掉线保留 id 与日志，Host 按稳定身份自动恢复，主动 `close()` 才停止重连。
+建议绑定 **stableId**（PnP ID 或序列号），不要只绑定 COM 路径；身份不明或冲突时禁止自动接管或烧录。
 
 ## 3. 会话状态机
 
@@ -63,7 +57,7 @@ connected → flashing → suspended
 1. 由 `SerialPort.list()` / PnP 读取 stableId：
    - 优先序列号；
    - 其次 PnP ID；
-   - 最后路径（仅 strict 模式）。
+   - 最后路径（仅作兜底，不据此猜测另一台设备）。
 2. 设备重新出现时按 stableId 匹配，而不是旧 COM 路径。
 3. 匹配成功后更新 `session.path`，保留原 session id。
 4. 匹配不到时继续等待；如果出现多个相同 VID/PID 设备，进入 `ambiguous`，要求人工选择，不能猜。
@@ -112,7 +106,6 @@ connected → flashing → suspended
   "action": "open",
   "portPath": "COM18",
   "stableId": "USB\\VID_303A&PID_1001...",
-  "presencePolicy": "intermittent",
   "waitForDeviceMs": 0
 }
 ```
@@ -122,7 +115,6 @@ connected → flashing → suspended
 - 设备在线：立即返回 connected；
 - 设备离线且 `waitForDeviceMs=0`：返回 `device/offline`；
 - 设备离线且 `waitForDeviceMs>0`：等待设备出现，再返回；
-- 当 `presencePolicy=intermittent` 时，允许创建 **pending session**（`state=waiting-device`），`status` 可见，`close` 可取消。
 
 新增 `wait-online` 动作：
 
@@ -159,7 +151,7 @@ serial_session wait-online --timeout 360000
 
 ### 6.5 `serial_wait` 与 presence 事件日志
 
-`serial_wait`（动作 `serial.wait`，MCP 工具 `serial_wait`）等待**既有**串口会话的 presence 事件，不创建会话；MCP 客户端要等待一个可能尚无会话的设备时，先用 `serial_open`（`presencePolicy:"intermittent"` + `stableId`）建立间歇会话，再 `serial_wait`；DSH 宿主仍可用 `serial_session wait-online`。
+MCP 客户端要等可能尚无会话的设备时，先用 `serial_open`（建议带 `stableId`）建立持久会话，再 `serial_wait`；`serial_wait` 本身从不创建会话，`serial_session wait-online` 是 DSH 宿主入口，不在 MCP 工具面上。
 
 - 参数：`sessionId` 或 `stableId` 恰好一个；`event` ∈ `online`/`offline`/`ambiguous`/`suspended`（默认 `online`）；`afterCursor`（事件游标，可选，非负整数）；`timeoutMs`（1..60000，默认 30000）；MCP 工具另必填 `project`。
 - 事件源是 `SerialSession` 的状态迁移日志（每会话保留最近 256 条，独立于日志行）：`connected`→`online`；`waiting-device`/`reconnecting`/`error`→`offline`；`ambiguous`→`ambiguous`；`flashing`/`resuming`→`suspended`；`connecting` 无事件；`disconnected` 结束等待（`session/closed`，`details.status:"session-closed"`）。只有 presence 变化才追加事件，记录事件不写文本行、不影响 `lines.ndjson`/UI/缓冲；`closing` 期间不新记事件。
@@ -174,17 +166,12 @@ serial_session wait-online --timeout 360000
 新增 profile/session 选项：
 
 ```text
-presencePolicy: strict | intermittent
 absenceTimeoutMs: 0 = 无限等待，>0 = 超时后转 error
 reconnectDelaysMs: [250,500,1000,2000,5000,10000]
 waitForDeviceMs: open/flash 用
 ```
 
-默认：
-
-- 接收机/桥接板：`strict`
-- USB 原生 ESP32 发送机：由用户选择 `intermittent`
-- 不能仅凭 VID/PID 自动判断某设备一定间歇；显式配置更安全。
+默认：所有串口会话统一为离线保留并自动恢复；不能仅凭 VID/PID 自动判断设备类型，多个候选或身份不符时进入 `ambiguous` 并要求显式选择。
 
 ## 8. 实施拆分
 
@@ -226,18 +213,17 @@ waitForDeviceMs: open/flash 用
 - 不对离线设备执行 flash/erase；
 - 不无限保留已关闭会话。
 
-## 11. 推荐默认策略
+## 11. 推荐用法
 
-接收机：`strict` + autoReconnect 可关闭。  
-发送机：`intermittent` + stableId + 无限等待 + 退避重连。  
-AI 测试发送机时使用 `wait-online`，不要反复 `open` 轮询。
+所有会话统一：按项目作用域 + `stableId` 优先复用；离线保留会话与日志，Host 自动退避恢复，主动 `close()` 停止重连。
+AI 等待设备上线时使用 `wait-online` 或 `serial_wait`，不要反复 `open` 轮询。
 
 ## 12. 实时验证 2026-12-05
 
 已通过：
 
 - `npm test`：**323/323 passed**
-- `serial_session open COM18`（`intermittent` + stableId）：**PASS**
+- `serial_session open COM18`（stableId）：**PASS**
   - state=`connected`
   - stableId 保留
   - lastSeen 更新

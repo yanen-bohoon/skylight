@@ -18,7 +18,6 @@ import {
 
 const WAITING_FIELDS = Object.freeze({
   transport: 'serial',
-  presencePolicy: 'intermittent',
   stableId: 'USB\\VID_303A&PID_1001',
   lastSeen: null,
   offlineSince: null,
@@ -33,7 +32,6 @@ function intermittentSession(overrides = {}) {
     kind: 'native',
     transport: 'serial',
     stableId: 'USB\\VID_303A&PID_1001',
-    presencePolicy: 'intermittent',
     state: 'waiting-device',
     lastSeen: Date.now() - 5000,
     offlineSince: Date.now() - 65000,
@@ -52,7 +50,7 @@ function sleeps(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-test('intermittent open sends presencePolicy/stableId/absence/reconnect and keeps a waiting-device session', async () => {
+test('open sends stableId/absence/reconnect and keeps a waiting-device session', async () => {
   let payload = null;
   const router = makeRouter({
     'serial.open': request => {
@@ -81,15 +79,9 @@ test('intermittent open sends presencePolicy/stableId/absence/reconnect and keep
   logModel.newSession();
   logModel.chooseNewSessionKind('com');
   logModel.selectNewSessionPort('COM18');
-  logModel.updateNewSessionDraft({ presencePolicy: 'intermittent' });
-  let draftTree = renderPanel(booted, 'zh').tree;
-  const presenceSelect = findAll(draftTree, node => node.props?.['data-dsl-new-presence'] === 'true')[0];
-  assert.ok(presenceSelect, 'the new-session card exposes a presence policy control');
-  assert.equal(presenceSelect.props.value, 'intermittent');
 
   const result = await logModel.submitNewSession();
   assert.equal(result.ok, true);
-  assert.equal(payload.presencePolicy, 'intermittent');
   assert.equal(payload.stableId, 'COM18');
   assert.equal(payload.absenceTimeoutMs, 0);
   assert.deepEqual([...payload.reconnectDelaysMs], [250, 500, 1000, 2000, 5000, 10000]);
@@ -107,7 +99,6 @@ test('intermittent open sends presencePolicy/stableId/absence/reconnect and keep
   const session = sessionById(snapshot, 's-offline');
   assert.ok(session);
   assert.equal(session.state, 'waiting-device');
-  assert.equal(session.presencePolicy, 'intermittent');
   assert.equal(session.error, null);
   assert.deepEqual([...snapshot.tabs], ['s-offline']);
   assert.equal(snapshot.activeSessionId, 's-offline');
@@ -124,40 +115,33 @@ test('intermittent open sends presencePolicy/stableId/absence/reconnect and keep
   assert.equal(byClass(pane, 'dsl-presence').length, 1);
 });
 
-test('intermittent presence requires a non-empty stableId before any RPC', async () => {
-  const booted = await prepare(boot());
-  const { logModel } = booted;
-  const callsBefore = booted.calls.filter(call => call.endpoint === 'serial.open').length;
-
-  const result = await logModel.openPort({
-    path: 'COM18',
-    stableId: '',
-    presencePolicy: 'intermittent',
+test('openPort accepts a path-only request and never sends a presence policy', async () => {
+  let payload = null;
+  const router = makeRouter({
+    'serial.open': request => {
+      payload = { ...request };
+      return {
+        ok: true,
+        value: {
+          session: {
+            ...WAITING_FIELDS,
+            id: 's-offline',
+            path: request.path,
+            baudRate: request.baudRate,
+            kind: request.kind,
+            stableId: request.stableId,
+            state: 'waiting-device',
+          },
+        },
+      };
+    },
   });
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, 'device/stable-id-required');
-  assert.equal(
-    booted.calls.filter(call => call.endpoint === 'serial.open').length,
-    callsBefore,
-    'validation must not reach session/open',
-  );
-  const snapshot = logModel.getSnapshot();
-  assert.equal(snapshot.sessions.length, 0);
-  const failed = snapshot.sessionCards.find(item => item.cardId === 'port:COM18');
-  assert.ok(failed);
-  assert.equal(failed.state, 'error');
-  assert.equal(failed.error.code, 'device/stable-id-required');
-
-  const { tree } = renderPanel(booted, 'zh');
-  assert.match(flattenText(tree), /稳定 ID/);
-
-  const explicit = await logModel.openPort({
-    path: 'COM18',
-    stableId: '',
-    presencePolicy: 'intermittent',
-  });
-  assert.equal(explicit.ok, false);
-  assert.equal(explicit.error.code, 'device/stable-id-required');
+  const booted = await prepare(boot({ router }));
+  const result = await booted.logModel.openPort({ path: 'COM18' });
+  assert.equal(result.ok, true);
+  assert.equal(payload.path, 'COM18');
+  assert.equal(payload.stableId, 'COM18');
+  assert.equal('presencePolicy' in payload, false);
 });
 
 test('waiting-device keeps logs, filters, selection and shows localized lastSeen/offline duration while it ticks', async () => {
@@ -371,7 +355,6 @@ test('polling session/list adopts presence sessions without duplicates and never
   assert.deepEqual([...initial.tabs], ['s-intermittent']);
   assert.equal(booted.sockets.length, 1);
   const session = sessionById(initial, 's-intermittent');
-  assert.equal(session.presencePolicy, 'intermittent');
   assert.equal(session.reconnectAttempt, 2);
   assert.notEqual(session.lastSeen, null);
 
@@ -389,7 +372,6 @@ test('polling session/list adopts presence sessions without duplicates and never
   let snapshot = logModel.getSnapshot();
   let record = sessionById(snapshot, 's-intermittent');
   assert.equal(record.state, 'waiting-device');
-  assert.equal(record.presencePolicy, 'intermittent');
   assert.equal(record.reconnectAttempt, 2);
   assert.notEqual(record.lastSeen, null);
   assert.deepEqual([...snapshot.tabs], ['s-intermittent']);
@@ -408,7 +390,6 @@ test('polling session/list adopts presence sessions without duplicates and never
   snapshot = logModel.getSnapshot();
   record = sessionById(snapshot, 's-intermittent');
   assert.equal(record.state, 'waiting-device');
-  assert.equal(record.presencePolicy, 'intermittent');
   assert.deepEqual([...snapshot.tabs], ['s-intermittent']);
   assert.equal(snapshot.sessions.length, 1);
   assert.equal(booted.sockets.length, 1);
@@ -481,11 +462,10 @@ test('presence labels are localized in Chinese and English', async () => {
   assert.ok(flattenText(renderPanel(booted, 'en').tree).includes('Restored'), 'en restored label');
 });
 
-test('the AI summary reports presence policy, stable id, state, lastSeen, offlineSince and reconnectAttempt', async () => {
+test('the AI summary reports stable id, state, lastSeen, offlineSince and reconnectAttempt', async () => {
   const session = intermittentSession({ id: 's-summary' });
   const booted = await prepare(boot({ router: sessionsRouter([session]) }));
   const summary = booted.logModel.getAiSummary({ limit: 5 }, 's-summary');
-  assert.match(summary, /presencePolicy: intermittent/);
   assert.match(summary, /stableId: USB\\VID_303A&PID_1001/);
   assert.match(summary, /state: waiting-device/);
   assert.match(summary, /lastSeen: \d+/);
@@ -494,13 +474,12 @@ test('the AI summary reports presence policy, stable id, state, lastSeen, offlin
   assert.match(summary, /offlineForMs: \d+/);
 
   const none = booted.logModel.getAiSummary({}, 'missing');
-  assert.match(none, /presencePolicy: none/);
   assert.match(none, /lastSeen: none/);
 });
 
 // ──── Host 契约形状（state/presence 两轴）下的等待设备 ────────────────────────────
 // 实测现场（pid 57752，serial-log-1 / COM20 #1）：Host 的 session/list 报
-// `state: 'open', presence: 'offline', presencePolicy: 'intermittent'`。面板只读 state
+// `state: 'open', presence: 'offline'`。面板只读 state
 // 会归一成 connected；等待设备期间 Host 又停了 stats 心跳，3 秒后顶部就误报
 // 「数据流已中断 N 秒（收不到 Host 任何帧）……等待不会自己恢复」。
 
@@ -512,8 +491,7 @@ function hostListedIntermittent(overrides = {}) {
     baudRate: 115200,
     kind: 'native',
     stableId: 'USB\\VID_303A&PID_1001',
-    presencePolicy: 'intermittent',
-    state: 'open',
+      state: 'open',
     presence: 'offline',
     lastSeen: Date.now() - 5000,
     offlineSince: Date.now() - 215000,
@@ -557,7 +535,7 @@ const streamSnapshot = (sessionId, path) => ({
   streamDroppedLines: 0,
 });
 
-test('间歇设备离线：list 的 presence=offline 归一成等待设备，静默 3 秒不报数据流卡死；严格会话照旧报中断', async () => {
+test('间歇设备离线：list 的 presence=offline 归一成等待设备，静默 3 秒不报数据流卡死', async () => {
   const offlineSince = Date.now() - 215000;
   const router = makeRouter({
     'sessions.list': {
@@ -571,11 +549,8 @@ test('间歇设备离线：list 的 presence=offline 归一成等待设备，静
   // ⅲ 状态对齐：Host 报的是 open+offline 两轴，面板必须读成等待设备而不是已连接。
   const offline = sessionById(booted.logModel.getSnapshot(), 's-intermittent');
   assert.equal(offline.state, 'waiting-device');
-  assert.equal(offline.presencePolicy, 'intermittent');
   assert.equal(offline.error, null);
   assert.ok(offline.offlineSince <= offlineSince, 'list 报的离线起点要保留');
-  // 红线：严格会话的 state 不受 presence 两轴影响（它掉线是终态 error）。
-  assert.equal(sessionById(booted.logModel.getSnapshot(), 's-strict').state, 'connected');
 
   // 两条流各先到一帧，静默从这一刻起算（等待设备期间 Host 不再发 stats 心跳）。
   streamOf(booted, 's-intermittent').message(streamSnapshot('s-intermittent', 'COM20'));
@@ -598,14 +573,6 @@ test('间歇设备离线：list 的 presence=offline 归一成等待设备，静
   assert.match(waitingText, /已离线 3 分/);
   assert.doesNotMatch(waitingText, /数据流已中断|不会自己恢复|卡死/);
 
-  // ⅱ 严格 + 3 秒无帧：红线不变，横幅照旧。
-  assert.ok(strictSilentMs >= 3000, `silentMs=${strictSilentMs}`);
-  // 只画当前会话的 pane：切到严格那条再断言，避免把「没渲染」当成「没提示」。
-  booted.logModel.activateSession('s-strict');
-  const strictPane = paneOf(renderPanel(booted, 'zh').tree, 's-strict');
-  assert.ok(strictPane, 'missing pane for s-strict');
-  assert.equal(byClass(strictPane, 'dsl-presence-stream-silent').length, 1);
-  assert.match(flattenText(strictPane), /数据流已中断 \d+ 秒/);
 });
 
 test('间歇设备状态对齐：presence 回到 online 才归一回已连接，稀疏轮询不抹掉等待设备', async () => {
@@ -635,14 +602,8 @@ test('间歇设备状态对齐：presence 回到 online 才归一回已连接，
   assert.notEqual(restored.restoredAt, null, '恢复横幅走既有等待设备 → 已连接路径');
 
   // 再来一次离线：仍按两轴归一成等待设备，不是「已连接但没数据」。
-  // 同一次回答里带上一条严格会话：presence 两轴只对 intermittent 生效，严格会话的
-  // 状态一字不改（红线）——它的掉线由 Host 落成终态 error，不由面板猜。
-  current = [
-    hostListedIntermittent({ presence: 'offline', offlineSince: Date.now() - 1000 }),
-    hostListedStrict({ presence: 'offline' }),
-  ];
+  current = [hostListedIntermittent({ presence: 'offline', offlineSince: Date.now() - 1000 })];
   await booted.logModel.refreshSessions();
   const snapshot = booted.logModel.getSnapshot();
   assert.equal(sessionById(snapshot, 's-intermittent').state, 'waiting-device');
-  assert.equal(sessionById(snapshot, 's-strict').state, 'connected', '严格会话不受 presence 影响');
 });

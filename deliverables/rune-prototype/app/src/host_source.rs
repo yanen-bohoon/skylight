@@ -76,8 +76,6 @@ pub struct SessionInfo {
     pub parity: String,
     pub stop_bits: u8,
     pub flow: String,
-    /// 旧悬停卡「在线策略 / 稳定 ID」行：Host 的 `presencePolicy`（缺省 strict）与 `stableId`。
-    pub presence_policy: String,
     /// SSH 端口（旧悬停卡 SSH 详情行）。
     pub port: u64,
     /// 旧 `card.external`：宿主投影有 `external:true` 时悬停卡多一行「外部」。
@@ -1856,7 +1854,6 @@ fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>
             parity: row.get("parity").and_then(Json::as_str).unwrap_or("none").to_string(),
             stop_bits: row.get("stopBits").and_then(Json::as_f64).unwrap_or(1.0) as u8,
             flow: row.get("flow").and_then(Json::as_str).unwrap_or("none").to_string(),
-            presence_policy: row.get("presencePolicy").and_then(Json::as_str).unwrap_or("strict").to_string(),
             port: row.get("port").and_then(Json::as_f64).unwrap_or(0.0) as u64,
             external: row.get("external").and_then(Json::as_bool).unwrap_or(false),
             error_code: row
@@ -3631,7 +3628,6 @@ mod r1_review_fixes {
             parity: "none".to_string(),
             stop_bits: 1,
             flow: "none".to_string(),
-            presence_policy: "strict".to_string(),
             port: 0,
             external: false,
             error_code: String::new(),

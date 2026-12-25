@@ -1,0 +1,50 @@
+== MCP budget ==
+JSON.stringify(TOOLS) bytes: 12241 / 12288, remaining: 47 , tools: 17
+
+== focused suites ==
+-- stage3 (test/device-lifecycle-stage3.test.mjs) --
+ℹ tests 7
+ℹ pass 7
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 14033.87
+-- stage3-rework (test/device-lifecycle-stage3-rework.test.mjs) --
+ℹ tests 12
+ℹ pass 12
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 15819.909578
+-- stage2 (test/device-lifecycle-stage2.test.mjs) --
+ℹ tests 20
+ℹ pass 20
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 8090.736958
+-- stage2-rework (test/device-lifecycle-stage2-rework.test.mjs) --
+ℹ tests 7
+ℹ pass 7
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 5506.175751
+-- contracts (test/host-contract.test.mjs test/mcp-face.test.mjs test/serial-wait.test.mjs) --
+ℹ tests 93
+ℹ pass 93
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 94892.033457
+-- guards (test/encoding.test.mjs test/architecture.test.mjs) --
+ℹ tests 37
+ℹ pass 37
+ℹ fail 0
+ℹ skipped 0
+ℹ duration_ms 65819.16087
+
+== repro logs (modified copies of expert b1-b4, Windows node v24.15.0) ==
+-- b1-wake-boot-rework-windows-node.txt --
+"blocker":"B1", "fixed":true, "verified":true, 
+-- b2-raw-offset-rework-windows-node.txt --
+"blocker":"B2", "fixed":true, "verified":true, 
+-- b3-truncated-boot-gap-rework-windows-node.txt --
+"blocker":"B3", "fixed":true, "verified":true, "afterCloseComplete":0 
+-- b4-open-boot-rework-windows-node.txt --
+"blocker":"B4", "fixed":true, "verified":true, 

@@ -684,7 +684,6 @@ window.__ModuleLoader__.load({
       stateWaitingDevice: '等待设备唤醒',
       stateAmbiguous: '多设备匹配歧义',
       stateRestored: '已恢复',
-      presencePolicy: '在线策略',
       presenceStrict: '严格在线',
       presenceIntermittent: '间歇设备',
       presenceIntermittentHint: '间歇设备 · 稳定 ID',
@@ -833,7 +832,7 @@ window.__ModuleLoader__.load({
       durationMinutes: '{minutes} 分 {seconds} 秒',
       durationHours: '{hours} 小时 {minutes} 分钟',
       errorDeviceOfflineTitle: '设备离线',
-      errorDeviceOfflineBody: '设备当前不在线。请等待设备唤醒后重试，或对该端口使用间歇设备策略以保持会话。',
+      errorDeviceOfflineBody: '设备当前不在线，会话与日志已保留，等待设备重新出现后自动恢复。',
       errorDeviceTimeoutTitle: '等待设备超时',
       errorDeviceTimeoutBody: '在限定时间内没有等到设备唤醒；请检查电源或线缆，然后重试。',
       errorAmbiguousTitle: '多设备匹配歧义',
@@ -1398,7 +1397,6 @@ window.__ModuleLoader__.load({
       stateWaitingDevice: 'Waiting for device',
       stateAmbiguous: 'Ambiguous device',
       stateRestored: 'Restored',
-      presencePolicy: 'Presence policy',
       presenceStrict: 'Strict',
       presenceIntermittent: 'Intermittent',
       presenceIntermittentHint: 'Intermittent device · stable ID',
@@ -1547,7 +1545,7 @@ window.__ModuleLoader__.load({
       durationMinutes: '{minutes}m {seconds}s',
       durationHours: '{hours}h {minutes}m',
       errorDeviceOfflineTitle: 'Device offline',
-      errorDeviceOfflineBody: 'The device is not online right now. Wait for it to wake and retry, or use the intermittent policy for this port to keep the session.',
+      errorDeviceOfflineBody: 'The device is not online right now. The session and logs are preserved and will recover automatically.',
       errorDeviceTimeoutTitle: 'Waiting for device timed out',
       errorDeviceTimeoutBody: 'The device did not wake within the allowed time. Check power and cabling, then retry.',
       errorAmbiguousTitle: 'Ambiguous device',
@@ -2515,8 +2513,6 @@ window.__ModuleLoader__.load({
     const SSH_TERMINAL_DEFAULT_ROWS = 30;
 
     const SEND_MODES = Object.freeze(['composer', 'cli']);
-
-    const DEFAULT_PRESENCE_POLICY = 'strict';
 
     const DEFAULT_RECONNECT_DELAYS_MS = Object.freeze([250, 500, 1000, 2000, 5000, 10000]);
 
@@ -4404,7 +4400,6 @@ window.__ModuleLoader__.load({
             entry.stableId = textValue(value.stableId);
             entry.baudRate = Number.isInteger(value.baudRate) && value.baudRate > 0 ? value.baudRate : DEFAULT_BAUD_RATE;
             entry.kind = value.kind === 'native' || value.kind === 'bridge' ? value.kind : 'unknown';
-            entry.presencePolicy = value.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
             entry.dataBits = [5, 6, 7, 8].includes(value.dataBits) ? value.dataBits : 8;
             entry.parity = value.parity === 'even' || value.parity === 'odd' ? value.parity : 'none';
             entry.stopBits = value.stopBits === 2 ? 2 : 1;
@@ -4548,7 +4543,6 @@ window.__ModuleLoader__.load({
         entry.stableId = textValue(value.stableId);
         entry.baudRate = Number.isInteger(value.baudRate) && value.baudRate > 0 ? value.baudRate : DEFAULT_BAUD_RATE;
         entry.kind = value.kind === 'native' || value.kind === 'bridge' ? value.kind : 'unknown';
-        entry.presencePolicy = value.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
         entry.dataBits = [5, 6, 7, 8].includes(value.dataBits) ? value.dataBits : 8;
         entry.parity = value.parity === 'even' || value.parity === 'odd' ? value.parity : 'none';
         entry.stopBits = value.stopBits === 2 ? 2 : 1;
@@ -6086,8 +6080,6 @@ window.__ModuleLoader__.load({
 
     // @client-src:lib/model-normalizers
 
-    const PRESENCE_POLICIES = Object.freeze(['strict', 'intermittent']);
-
     const PRESENCE_STATES = Object.freeze(['waiting-device', 'ambiguous']);
     const PRESENCE_STATE_SET = new Set(PRESENCE_STATES);
 
@@ -6101,12 +6093,6 @@ window.__ModuleLoader__.load({
       if (state === 'closed') return 'disconnected';
       if (state === 'failed') return 'error';
       return SESSION_STATE_SET.has(state) ? state : null;
-    }
-
-    function normalizePresencePolicy(value) {
-      if (value === 'intermittent') return 'intermittent';
-      if (value === 'strict') return 'strict';
-      return null;
     }
 
     function presenceTimestamp(value) {
@@ -6353,7 +6339,6 @@ window.__ModuleLoader__.load({
       const baudRate = Number.isInteger(value.baudRate) && value.baudRate > 0
         ? value.baudRate
         : DEFAULT_BAUD_RATE;
-      const presencePolicy = normalizePresencePolicy(value.presencePolicy);
       return Object.freeze({
         transport: 'serial',
         id,
@@ -6361,11 +6346,10 @@ window.__ModuleLoader__.load({
         baudRate,
         kind: value.kind === 'native' || value.kind === 'bridge' ? value.kind : 'unknown',
         stableId: textValue(value.stableId),
-        presencePolicy,
         lastSeen: presenceTimestamp(value.lastSeen),
         offlineSince: presenceTimestamp(value.offlineSince),
         reconnectAttempt: presenceAttempt(value.reconnectAttempt),
-        state: serialStateOf(value, presencePolicy),
+        state: serialStateOf(value),
         external: value.external === true,
         origin,
         dshSessionId,
@@ -6380,9 +6364,8 @@ window.__ModuleLoader__.load({
      * 会把它归一成「已连接」——设备不发电，3 秒后顶部就误报「数据流已中断、不会自己恢复」。
      * 严格会话的掉线是终态 `error`，不经这一映射，行为保持不变。
      */
-    function serialStateOf(value, presencePolicy) {
+    function serialStateOf(value) {
       const state = normalizeSessionState(value.state);
-      if (presencePolicy !== 'intermittent') return state;
       if (value.presence !== 'offline' && value.presence !== 'ambiguous') return state;
       // 只改写「还在线」的假象：`error`（离线超时/终态）等真实结论优先。
       if (state !== 'connected' && state !== 'reconnecting') return state;
@@ -6416,7 +6399,6 @@ window.__ModuleLoader__.load({
         baudRate: record.baudRate,
         kind: record.kind,
         stableId: record.stableId,
-        presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
         lastSeen: record.lastSeen ?? null,
         offlineSince: record.offlineSince ?? null,
         reconnectAttempt: record.reconnectAttempt ?? null,
@@ -8379,7 +8361,6 @@ window.__ModuleLoader__.load({
         baudRate: isSsh ? 0 : record.baudRate,
         kind: isSsh ? 'ssh' : record.kind,
         stableId: record.stableId,
-        presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
         absenceTimeoutMs: Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0,
         reconnectDelaysMs: Array.isArray(record.reconnectDelaysMs)
           ? Object.freeze([...record.reconnectDelaysMs])
@@ -8508,7 +8489,6 @@ window.__ModuleLoader__.load({
           baudRate: DEFAULT_BAUD_RATE,
           kind: '',
           stableId: '',
-          presencePolicy: DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: 0,
           reconnectDelaysMs: DEFAULT_RECONNECT_DELAYS_MS,
           lastSeen: null,
@@ -9567,7 +9547,6 @@ window.__ModuleLoader__.load({
               stableId: record.stableId,
               baudRate: record.baudRate,
               kind: record.kind,
-              presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
               dataBits: record.dataBits,
               parity: record.parity,
               stopBits: record.stopBits,
@@ -9662,7 +9641,6 @@ window.__ModuleLoader__.load({
           rows: transport === 'ssh' && Number.isInteger(info.rows) ? info.rows : SSH_TERMINAL_DEFAULT_ROWS,
           input: transport === 'ssh' ? normalizeTerminalInputState(info.input) : null,
           sshPassword: '',
-          presencePolicy: info.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           lastSeen: info.lastSeen ?? null,
           offlineSince: info.offlineSince ?? (isPresenceState(state) ? this.#now() : null),
           reconnectAttempt: info.reconnectAttempt ?? null,
@@ -9794,8 +9772,7 @@ window.__ModuleLoader__.load({
         if (info.stableId !== '') record.stableId = info.stableId;
         // Presence fields are only replaced when the Host actually reports them,
         // so a sparse session/list poll never erases a reconnect attempt, the
-        // offline window or the policy chosen when the session was opened.
-        if (info.presencePolicy !== null) record.presencePolicy = info.presencePolicy;
+        // offline window or the reconnect attempt observed earlier.
         if (info.lastSeen !== null) {
           record.lastSeen = record.lastSeen === null ? info.lastSeen : Math.max(record.lastSeen, info.lastSeen);
         }
@@ -9977,8 +9954,7 @@ window.__ModuleLoader__.load({
               record.baudRate = info.baudRate;
               record.kind = info.kind === 'unknown' ? record.kind : info.kind;
               record.stableId = info.stableId === '' ? record.stableId : info.stableId;
-              if (info.presencePolicy !== null) record.presencePolicy = info.presencePolicy;
-              if (info.lastSeen !== null) record.lastSeen = info.lastSeen;
+                    if (info.lastSeen !== null) record.lastSeen = info.lastSeen;
               if (info.offlineSince !== null) record.offlineSince = info.offlineSince;
               if (info.reconnectAttempt !== null) record.reconnectAttempt = info.reconnectAttempt;
               if (info.state !== null) record.state = info.state;
@@ -10067,8 +10043,6 @@ window.__ModuleLoader__.load({
             if (typeof frame.path === 'string' && frame.path.trim() !== '') {
               record.path = frame.path.trim();
             }
-            const policy = normalizePresencePolicy(frame.presencePolicy);
-            if (policy !== null) record.presencePolicy = policy;
             const lastSeen = presenceTimestamp(frame.lastSeen);
             if (lastSeen !== null) record.lastSeen = lastSeen;
             const offlineSince = presenceTimestamp(frame.offlineSince);
@@ -10144,7 +10118,7 @@ window.__ModuleLoader__.load({
             if (record.offlineSince === null) record.offlineSince = this.#now();
           } else if (error.code === 'device/offline'
             && (isPresenceState(record.state)
-              || (record.presencePolicy === 'intermittent' && record.state !== 'error'))) {
+     || record.state !== 'error')) {
             // Expected absence for an intermittent device: keep (or enter) the
             // non-terminal waiting state and surface only the Host message,
             // never a "connection failed" banner.
@@ -10312,15 +10286,6 @@ window.__ModuleLoader__.load({
           this.#drafts.set(stableId, draft);
         }
         draft.visible = true;
-        const policy = normalizePresencePolicy(portRequest.presencePolicy);
-        if (policy !== null) draft.presencePolicy = policy;
-        if (policy === 'intermittent'
-          && Object.prototype.hasOwnProperty.call(portRequest, 'stableId')
-          && requestedStableId === '') {
-          // An explicit empty stable ID must fail rather than silently binding
-          // an intermittent session to a COM path.
-          draft.stableId = '';
-        }
         const absence = Number(portRequest.absenceTimeoutMs);
         if (Number.isInteger(absence) && absence >= 0) draft.absenceTimeoutMs = absence;
         const waitForDevice = Number(portRequest.waitForDeviceMs);
@@ -10798,19 +10763,6 @@ window.__ModuleLoader__.load({
 
       #startOpen(cardId, draft) {
         if (this.#opening.has(cardId)) return this.#opening.get(cardId);
-        const presencePolicy = normalizePresencePolicy(draft.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
-        if (presencePolicy === 'intermittent' && textValue(draft.stableId) === '') {
-          const error = normalizeError({
-            code: 'device/stable-id-required',
-            message: 'intermittent presence requires a stableId',
-          }, 'device/stable-id-required');
-          this.#draftStates.set(cardId, { state: 'error', error });
-          this.#cardLayout.expandedId = cardId;
-          this.#cardLayout.touched = true;
-          this.#activeCardId = cardId;
-          this.#publish();
-          return Promise.resolve({ ok: false, error });
-        }
         const controller = new AbortController();
         this.#openControllers.set(cardId, controller);
         this.#draftStates.set(cardId, { state: 'connecting', error: null });
@@ -10844,14 +10796,9 @@ window.__ModuleLoader__.load({
           ...this.#dshSessionId === null ? {} : { dshSessionId: this.#dshSessionId },
           ...projectKey === null ? {} : { projectKey },
           scopeLevel: normalizeScopeLevel(this.#settings.scopeLevel),
-          presencePolicy,
-          ...presencePolicy === 'intermittent'
-            ? {
-              absenceTimeoutMs,
-              reconnectDelaysMs,
-              waitForDeviceMs,
-            }
-            : {},
+          absenceTimeoutMs,
+          reconnectDelaysMs,
+          waitForDeviceMs,
           autoReconnect: draft.autoReconnect === true,
           maxLines: this.#settings.maxLines ?? SETTINGS_DEFAULTS.maxLines,
           maxBytes: this.#settings.maxBytes ?? SETTINGS_DEFAULTS.maxBytes,
@@ -10887,7 +10834,6 @@ window.__ModuleLoader__.load({
               path: info.path === '' ? draft.path : info.path,
               baudRate: Number.isInteger(info.baudRate) ? info.baudRate : draft.baudRate,
               stableId: info.stableId === '' ? draft.stableId : info.stableId,
-              presencePolicy,
               state: adoptedState,
             }, { external: false, openedHere: true, tab: true, activate: true });
             if (record !== null) {
@@ -10898,7 +10844,6 @@ window.__ModuleLoader__.load({
               record.rts = draft.rts === true;
               record.dtr = draft.dtr === true;
               record.autoReconnect = draft.autoReconnect === true;
-              record.presencePolicy = presencePolicy;
               record.absenceTimeoutMs = absenceTimeoutMs;
               record.reconnectDelaysMs = reconnectDelaysMs;
               record.waitForDeviceMs = waitForDeviceMs;
@@ -11175,9 +11120,8 @@ window.__ModuleLoader__.load({
           baudRate: record.baudRate,
           kind: record.kind,
           stableId: record.stableId,
-          presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
         };
-        if (record.presencePolicy === 'intermittent') {
+        {
           payload.absenceTimeoutMs = Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0;
           payload.reconnectDelaysMs = Array.isArray(record.reconnectDelaysMs)
             ? [...record.reconnectDelaysMs]
@@ -11273,7 +11217,6 @@ window.__ModuleLoader__.load({
           title: '',
           // 空串 = 不分组（沿用调用方作用域），否则是用户选中的项目键。
           projectKey: '',
-          presencePolicy: DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: 0,
           reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
           waitForDeviceMs: 0,
@@ -11297,7 +11240,6 @@ window.__ModuleLoader__.load({
           stableId,
           title: '',
           projectKey: '',
-          presencePolicy: normalizePresencePolicy(port.presencePolicy) ?? DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: 0,
           reconnectDelaysMs: [...DEFAULT_RECONNECT_DELAYS_MS],
           waitForDeviceMs: 0,
@@ -11434,7 +11376,6 @@ window.__ModuleLoader__.load({
           title: textValue(draft.title),
           projectKey: textValue(draft.projectKey),
           baudRate: draft.baudRate,
-          presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           state: status?.state ?? 'idle',
           expanded: true,
           active: this.#activeCardId === NEW_SESSION_CARD_ID,
@@ -11538,7 +11479,6 @@ window.__ModuleLoader__.load({
           name: port?.name || record.path,
           baudRate: record.baudRate,
           stableId: record.stableId,
-          presencePolicy: record.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: Number.isInteger(record.absenceTimeoutMs) ? record.absenceTimeoutMs : 0,
           reconnectDelaysMs: Array.isArray(record.reconnectDelaysMs)
             ? Object.freeze([...record.reconnectDelaysMs])
@@ -11581,7 +11521,6 @@ window.__ModuleLoader__.load({
           name: draft.name || draft.path,
           baudRate: draft.baudRate,
           stableId: draft.stableId,
-          presencePolicy: draft.presencePolicy ?? DEFAULT_PRESENCE_POLICY,
           absenceTimeoutMs: draft.absenceTimeoutMs ?? 0,
           reconnectDelaysMs: draft.reconnectDelaysMs ?? DEFAULT_RECONNECT_DELAYS_MS,
           state,
@@ -11921,7 +11860,6 @@ window.__ModuleLoader__.load({
         draft.baudRate = draft.kind === 'native'
           ? DEFAULT_BAUD_RATE
           : (this.#settings.defaultBaudRate ?? DEFAULT_BAUD_RATE);
-        draft.presencePolicy = 'strict';
         draft.autoReconnect = draft.kind === 'native' ? this.#settings.autoReconnect !== false : false;
         this.#publish();
       };
@@ -11929,10 +11867,6 @@ window.__ModuleLoader__.load({
       updateNewSessionDraft = (patch) => {
         if (this.#disposed || this.#newSessionDraft === null || patch === null || typeof patch !== 'object') return;
         const draft = this.#newSessionDraft;
-        if (Object.prototype.hasOwnProperty.call(patch, 'presencePolicy')) {
-          const policy = normalizePresencePolicy(patch.presencePolicy);
-          if (policy !== null) draft.presencePolicy = policy;
-        }
         if (Object.prototype.hasOwnProperty.call(patch, 'baudRate')) {
           const baud = Number(patch.baudRate);
           if (Number.isInteger(baud) && baud > 0) draft.baudRate = baud;
@@ -11957,12 +11891,9 @@ window.__ModuleLoader__.load({
         const draft = this.#newSessionDraft;
         const path = textValue(draft.path);
         const stableId = textValue(draft.stableId);
-        const presencePolicy = normalizePresencePolicy(draft.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
         let error = null;
-        if (path === '' && presencePolicy !== 'intermittent') {
-          error = normalizeError({ code: 'session/validation-failed', message: 'COM port path is required' }, 'session/validation-failed');
-        } else if (presencePolicy === 'intermittent' && stableId === '') {
-          error = normalizeError({ code: 'device/stable-id-required', message: 'intermittent presence requires a stableId' }, 'device/stable-id-required');
+        if (path === '' && stableId === '') {
+          error = normalizeError({ code: 'session/validation-failed', message: 'COM port path or stable id is required' }, 'session/validation-failed');
         }
         if (error !== null) {
           this.#draftStates.set(NEW_SESSION_CARD_ID, { state: 'error', error });
@@ -11972,10 +11903,9 @@ window.__ModuleLoader__.load({
         const requestDraft = {
           ...draft,
           key: NEW_SESSION_CARD_ID,
-          presencePolicy,
           path,
           stableId,
-          autoReconnect: draft.autoReconnect === true || presencePolicy === 'intermittent',
+          autoReconnect: draft.autoReconnect === true,
         };
         const promise = this.#startOpen(NEW_SESSION_CARD_ID, requestDraft);
         return promise.then((result) => {
@@ -12193,7 +12123,6 @@ window.__ModuleLoader__.load({
           baudRate: entry.baudRate,
           kind: entry.kind,
           stableId: entry.stableId,
-          presencePolicy: entry.presencePolicy,
           dataBits: entry.dataBits,
           parity: entry.parity,
           stopBits: entry.stopBits,
@@ -12436,10 +12365,6 @@ window.__ModuleLoader__.load({
         }
         for (const key of ['rts', 'dtr', 'autoReconnect']) {
           if (Object.prototype.hasOwnProperty.call(patch, key)) draft[key] = patch[key] === true;
-        }
-        if (Object.prototype.hasOwnProperty.call(patch, 'presencePolicy')) {
-          const policy = normalizePresencePolicy(patch.presencePolicy);
-          if (policy !== null) draft.presencePolicy = policy;
         }
         if (Object.prototype.hasOwnProperty.call(patch, 'stableId')) {
           // The card identity stays keyed to the original port identity
@@ -12886,9 +12811,6 @@ window.__ModuleLoader__.load({
           const date = hostTimeDate(value);
           return date === null ? 'none' : date.toISOString();
         };
-        const presencePolicyLabel = record === null
-          ? 'none'
-          : (isSshSession ? 'n/a' : record.presencePolicy ?? DEFAULT_PRESENCE_POLICY);
         const presenceStableId = record === null
           ? 'none'
           : (isSshSession ? 'n/a' : (record.stableId || 'none'));
@@ -12921,7 +12843,6 @@ window.__ModuleLoader__.load({
           'omittedLines: 0',
           'timeRange: none - none',
           'ansi: preserved',
-          `presencePolicy: ${presencePolicyLabel}`,
           `stableId: ${presenceStableId}`,
           `state: ${presenceState}`,
           `lastSeen: ${presenceLastSeen === null ? 'none' : presenceLastSeen}`,
@@ -21626,7 +21547,6 @@ window.__ModuleLoader__.load({
       const stage = card.stage === 'com' ? 'com' : 'choose';
       const ports = Array.isArray(portSnapshot.ports) ? portSnapshot.ports : [];
       const selectValue = card.path || '';
-      const presencePolicy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
       const errorInfo = card.error === null || card.error === undefined
         ? null
         : connectionErrorInfo(t, card.error.code);
@@ -21716,19 +21636,6 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: '' }, t('newSessionPortPlaceholder')),
               portOptions.map(option => h('option', { value: option.path, key: option.path }, option.label)),
-            ),
-          ),
-          h('div', { className: 'dsl-field' },
-            h('label', { htmlFor: 'dsl-new-session-presence' }, t('presencePolicy')),
-            h('select', {
-              id: 'dsl-new-session-presence',
-              className: 'dsl-select',
-              value: presencePolicy,
-              'data-dsl-new-presence': 'true',
-              onChange: event => update({ presencePolicy: event.target.value }),
-            },
-              h('option', { value: 'strict' }, t('presenceStrict')),
-              h('option', { value: 'intermittent' }, t('presenceIntermittent')),
             ),
           ),
           h('div', { className: 'dsl-field' },
@@ -21906,8 +21813,6 @@ window.__ModuleLoader__.load({
       const stateLabel = t(tagKeyForState(card.state));
       const portKindLabel = kindLabel(t, card.portKind);
       const baseName = card.name && card.name !== card.path ? card.name : portKindLabel;
-      const presencePolicy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
-      const intermittent = presencePolicy === 'intermittent';
       const offlineState = card.state === 'waiting-device' || card.state === 'ambiguous';
       const statusBits = presenceStatusBits(t, card);
       const subtitleParts = [baseName];
@@ -21950,25 +21855,7 @@ window.__ModuleLoader__.load({
       }
       const connectDisabled = connecting || disconnecting;
       const stableIdText = typeof card.stableId === 'string' ? card.stableId : '';
-      const presencePolicyNode = h('div', { className: 'dsl-field' },
-        h('label', { htmlFor: `${idBase}-presence` }, t('presencePolicy')),
-        sessionCard
-          ? h('code', { id: `${idBase}-presence`, 'data-dsl-presence-policy': card.cardId }, t(
-            intermittent ? 'presenceIntermittent' : 'presenceStrict',
-          ))
-          : h('select', {
-            id: `${idBase}-presence`,
-            className: 'dsl-select',
-            value: presencePolicy,
-            disabled: connecting,
-            'data-dsl-presence-policy': card.cardId,
-            onChange: event => update({ presencePolicy: event.target.value }),
-          },
-            h('option', { value: 'strict' }, t('presenceStrict')),
-            h('option', { value: 'intermittent' }, t('presenceIntermittent')),
-          ),
-      );
-      const presenceStableIdNode = !intermittent ? null : h('div', { className: 'dsl-field' },
+      const presenceStableIdNode = h('div', { className: 'dsl-field' },
         h('label', { htmlFor: `${idBase}-stable-id` }, t('presenceStableId')),
         stableIdText !== ''
           ? h('code', {
@@ -21991,7 +21878,7 @@ window.__ModuleLoader__.load({
               onChange: event => update({ stableId: event.target.value }),
             }),
       );
-      const presenceAbsenceNode = !intermittent || sessionCard ? null : h('div', { className: 'dsl-field' },
+      const presenceAbsenceNode = sessionCard ? null : h('div', { className: 'dsl-field' },
         h('label', { htmlFor: `${idBase}-absence` }, t('presenceAbsenceTimeout')),
         h('select', {
           id: `${idBase}-absence`,
@@ -22129,7 +22016,6 @@ window.__ModuleLoader__.load({
             ),
           ),
           presenceStatusNode,
-          presencePolicyNode,
           presenceStableIdNode,
           presenceAbsenceNode,
           h('div', { className: 'dsl-field' },
@@ -22375,9 +22261,7 @@ window.__ModuleLoader__.load({
       }
       pushRow('port', t('portLabel'), textValue(card.path));
       pushRow('serial', t('hoverSerialParams'), serialParamsLabel(t, card));
-      const policy = normalizePresencePolicy(card.presencePolicy) ?? DEFAULT_PRESENCE_POLICY;
-      pushRow('presence', t('presencePolicy'), t(policy === 'intermittent' ? 'presenceIntermittent' : 'presenceStrict'));
-      if (policy === 'intermittent') pushRow('stable', t('presenceStableId'), textValue(card.stableId));
+      pushRow('stable', t('presenceStableId'), textValue(card.stableId));
       pushRow('source', t('logViewerSource'), knownOriginLabel(t, card.origin));
       return rows;
     }
@@ -25588,7 +25472,6 @@ window.__ModuleLoader__.load({
       // 串口
       path: '',
       baudRate: 115200,
-      presencePolicy: DEFAULT_PRESENCE_POLICY,
       stableId: '',
       absenceTimeoutMs: 0,
       dataBits: 8,
@@ -25615,7 +25498,7 @@ window.__ModuleLoader__.load({
      * 把串口的波特率摊进 SSH 表单（评审自测时撞到过）。
      */
     const SERIAL_DRAFT_KEYS = Object.freeze([
-      'path', 'baudRate', 'presencePolicy', 'stableId', 'absenceTimeoutMs',
+      'path', 'baudRate', 'stableId', 'absenceTimeoutMs',
       'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
     ]);
     const SSH_DRAFT_KEYS = Object.freeze([
@@ -25802,12 +25685,12 @@ window.__ModuleLoader__.load({
         const inList = ports.some((port) => textValue(port?.path) === path || textValue(port?.stableId) === path);
         if (path === '' || (ports.length > 0 && !inList)) problems.path = t('newSessionErrPort');
         if (!BAUD_RATES.includes(Number(source.baudRate))) problems.baudRate = t('newSessionErrBaudRate');
-        const policy = source.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
         const stableId = stripControlChars(textValue(source.stableId)).trim();
         const stableLength = [...stableId].length;
-        if (policy === 'intermittent' && (stableLength < 1 || stableLength > NEW_SESSION_STABLE_ID_MAX)) {
+        if (stableLength > NEW_SESSION_STABLE_ID_MAX) {
           problems.stableId = t('newSessionErrStableId');
         }
+        if (path === '' && stableId === '') problems.path = t('newSessionErrPort');
         const absence = intOf(source.absenceTimeoutMs);
         if (absence === null || absence < 0) problems.absenceTimeoutMs = t('newSessionErrAbsenceTimeout');
       }
@@ -25842,7 +25725,6 @@ window.__ModuleLoader__.load({
      */
     function serialOpenParams(form) {
       const path = textValue(form.path);
-      const policy = form.presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
       const params = { path };
       const baudRate = intOf(form.baudRate);
       if (baudRate !== null) params.baudRate = baudRate;
@@ -25852,13 +25734,10 @@ window.__ModuleLoader__.load({
       if (textValue(form.flow) !== '') params.flow = textValue(form.flow);
       if (boolOf(form.rts)) params.rts = true;
       if (boolOf(form.dtr)) params.dtr = true;
-      params.presencePolicy = policy;
-      if (policy === 'intermittent') {
-        const stableId = stripControlChars(textValue(form.stableId)).trim();
-        if (stableId !== '') params.stableId = stableId;
-        const absence = intOf(form.absenceTimeoutMs);
-        if (absence !== null && absence > 0) params.absenceTimeoutMs = absence;
-      }
+      const stableId = stripControlChars(textValue(form.stableId)).trim();
+      if (stableId !== '') params.stableId = stableId;
+      const absence = intOf(form.absenceTimeoutMs);
+      if (absence !== null && absence > 0) params.absenceTimeoutMs = absence;
       if (form.autoReconnect === true) params.autoReconnect = true;
       const name = normalizeSessionName(form.name);
       if (name !== '') params.name = name;
@@ -26421,30 +26300,17 @@ window.__ModuleLoader__.load({
           control: selectOf(h, snapshot, actions, 'baudRate', BAUD_RATES.map((rate) => ({ value: rate, label: String(rate) }))),
         }),
         fieldRow(h, {
-          key: 'presencePolicy',
-          label: t('presencePolicy'),
+          key: 'stableId',
+          label: t('presenceStableId'),
           error: snapshot.fields.stableId,
-          control: selectOf(h, snapshot, actions, 'presencePolicy', [
-            { value: 'strict', label: t('presenceStrict') },
-            { value: 'intermittent', label: t('presenceIntermittent') },
-          ]),
+          control: inputOf(h, snapshot, actions, 'stableId'),
         }),
-        form.presencePolicy === 'intermittent'
-          ? fieldRow(h, {
-            key: 'stableId',
-            label: t('presenceStableId'),
-            error: snapshot.fields.stableId,
-            control: inputOf(h, snapshot, actions, 'stableId'),
-          })
-          : null,
-        form.presencePolicy === 'intermittent'
-          ? fieldRow(h, {
-            key: 'absenceTimeoutMs',
-            label: t('newSessionAbsenceTimeout'),
-            error: snapshot.fields.absenceTimeoutMs,
-            control: selectOf(h, snapshot, actions, 'absenceTimeoutMs', absenceOptions),
-          })
-          : null,
+        fieldRow(h, {
+          key: 'absenceTimeoutMs',
+          label: t('newSessionAbsenceTimeout'),
+          error: snapshot.fields.absenceTimeoutMs,
+          control: selectOf(h, snapshot, actions, 'absenceTimeoutMs', absenceOptions),
+        }),
       ];
       // 高级项默认折叠（UI §4.4「高级展开」：避免首屏噪声）。RTS/DTR 是开关（boolOf 收值）。
       const advanced = advancedOpen

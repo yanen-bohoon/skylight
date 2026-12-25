@@ -23,7 +23,7 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { cancelledResult, deadlineExceededResult, errorMessage, failure } from '../host/operation-result.js';
-import { ENDPOINTS, PROTOCOL_VERSION } from '../host/protocol.js';
+import { ENDPOINTS, PROTOCOL_VERSION, operationDeadlineMs } from '../host/protocol.js';
 import { createHostClient } from './host-client.mjs';
 import {
   TOOLS,
@@ -501,16 +501,17 @@ export function createHostLink({
    * 失败统一成三种 `kind`：`refused`（本层拒绝：没主机/注册被拒）、`unreachable`（主机死了）、
    * `response`（主机回了契约信封，领域结果）。
    */
-  async function attempt(toolName, request, project, signal = null) {
+  async function attempt(toolName, request, project, signal = null, deadlineMs = undefined) {
     const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
     if (target.ok !== true) return { kind: 'refused', error: target.error };
     const pass = await ensureProjectToken(target, project);
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
     // §8.1：debug.* 不进入公开 /rpc 动作面；MCP 工具经 /mcp 的 tools/call 进入同一个 Host 服务。
+    const options = deadlineMs === undefined ? { signal } : { signal, deadlineMs };
     if (toolName.startsWith('debug_')) {
-      return client.mcp({ url: target.url, token: pass.token }, toolName, request.params, { signal });
+      return client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
     }
-    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params, { signal });
+    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
   }
 
   /**
@@ -524,9 +525,9 @@ export function createHostLink({
    * @param {string} project
    * @param {boolean} [retried]
    */
-  async function exchange(toolName, request, project, retried = false, signal = null) {
+  async function exchange(toolName, request, project, retried = false, signal = null, deadlineMs = undefined) {
     if (signal?.aborted === true) return cancelledResult({ reason: 'caller' });
-    const outcome = await attempt(toolName, request, project, signal);
+    const outcome = await attempt(toolName, request, project, signal, deadlineMs);
     // F2：取消/期限不是"主机死了"——不能折成 host-not-running，否则调用方会以为连不上而重拉。
     if (outcome.kind === 'cancelled') return cancelledResult({ reason: 'caller' });
     if (outcome.kind === 'deadline') return deadlineExceededResult();
@@ -546,7 +547,7 @@ export function createHostLink({
     link = found;
     connectedOnce = true;
     warn(`[mcp] 令牌失效（主机重启过），已重读发现文件并重新注册（pid ${found.pid}）`);
-    return exchange(toolName, request, project, true, signal);
+    return exchange(toolName, request, project, true, signal, deadlineMs);
   }
 
   return Object.freeze({
@@ -580,9 +581,14 @@ export function createHostLink({
       const request = debugTool
         ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
         : rpcRequest(toolName, withoutIdentity(source));
-      const result = await exchange(toolName, request, project, false, options?.signal ?? null);
+      const deadlineMs = operationDeadlineMs(source);
+      const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
       if (toolName !== 'serial_status' || result.ok !== true) return result;
       const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+      // 第三阶段跨周期报告：带 asOf/cycles/devices 的报告原样透传（不加宿主路径，不丢字段）。
+      if (Object.hasOwn(value, 'asOf') || Object.hasOwn(value, 'cycles') || Object.hasOwn(value, 'devices')) {
+        return { ok: true, value: { ...value } };
+      }
       // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
       return {
         ok: true,

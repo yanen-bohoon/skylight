@@ -16,7 +16,6 @@ export const DEFAULT_STOP_BITS = 1;
 export const DEFAULT_FLOW = 'none';
 export const DEFAULT_RECONNECT_DELAYS_MS = Object.freeze([250, 500, 1000, 2000, 5000, 10000]);
 export const SERIAL_KINDS = Object.freeze(['native', 'bridge', 'unknown']);
-export const PRESENCE_POLICIES = Object.freeze(['strict', 'intermittent']);
 export const DATA_BITS_VALUES = Object.freeze([5, 6, 7, 8]);
 export const PARITY_VALUES = Object.freeze(['none', 'even', 'odd']);
 export const STOP_BITS_VALUES = Object.freeze([1, 2]);
@@ -33,6 +32,13 @@ function invalid(message) {
  * cannot change the observable shape of the session. baudRate is the one
  * defaulted field: 115200 lives here, nowhere else.
  *
+ * There is exactly one persistent session kind: an offline device is a
+ * recoverable state, not an error. Recovery is always enabled. Legacy
+ * `presencePolicy` and `autoReconnect` switches are explicitly rejected so an
+ * old caller cannot believe it still controls recovery; optional `stableId`
+ * binds discovery to a device identity so a returning device can be reclaimed
+ * across COM renumbering.
+ *
  * @param {unknown} request
  * @returns {{ ok: true, options: object } | { ok: false, message: string }}
  */
@@ -40,14 +46,17 @@ export function parseSerialOpenOptions(request) {
   if (request === null || typeof request !== 'object' || Array.isArray(request)) {
     return invalid('session/open payload must be an object');
   }
+  for (const legacy of ['presencePolicy', 'autoReconnect']) {
+    if (request[legacy] !== undefined) {
+      return invalid(`session/open ${legacy} is no longer supported: persistent sessions always recover`);
+    }
+  }
 
   const {
     path,
     baudRate,
     kind,
     stableId,
-    autoReconnect,
-    presencePolicy,
     absenceTimeoutMs,
     waitForDeviceMs,
     reconnectDelaysMs,
@@ -61,12 +70,9 @@ export function parseSerialOpenOptions(request) {
     dtr,
   } = request;
 
-  if (presencePolicy !== undefined && !PRESENCE_POLICIES.includes(presencePolicy)) {
-    return invalid('session/open presencePolicy must be strict or intermittent');
-  }
   const normalizedPath = typeof path === 'string' ? path.trim() : '';
-  if (normalizedPath.length === 0 && presencePolicy !== 'intermittent') {
-    return invalid('session/open requires a non-empty path');
+  if (normalizedPath.length === 0 && !(typeof stableId === 'string' && stableId.trim().length > 0)) {
+    return invalid('session/open requires a non-empty path or stableId');
   }
 
   const normalizedBaudRate = baudRate === undefined ? DEFAULT_BAUD_RATE : baudRate;
@@ -85,12 +91,8 @@ export function parseSerialOpenOptions(request) {
     }
     normalizedStableId = stableId.trim();
   }
-  if (presencePolicy === 'intermittent' && normalizedStableId === undefined) {
-    return invalid('session/open intermittent presencePolicy requires a stableId');
-  }
-
-  if (autoReconnect !== undefined && typeof autoReconnect !== 'boolean') {
-    return invalid('session/open autoReconnect must be a boolean');
+  if (normalizedStableId === undefined && normalizedPath.length === 0) {
+    return invalid('session/open requires a non-empty path or stableId');
   }
 
   for (const [name, value] of [['absenceTimeoutMs', absenceTimeoutMs], ['waitForDeviceMs', waitForDeviceMs]]) {
@@ -140,8 +142,6 @@ export function parseSerialOpenOptions(request) {
       ...normalizedPath.length === 0 ? {} : { path: normalizedPath },
       ...kind === undefined ? {} : { kind },
       ...normalizedStableId === undefined ? {} : { stableId: normalizedStableId },
-      ...autoReconnect === undefined ? {} : { autoReconnect },
-      ...presencePolicy === undefined ? {} : { presencePolicy },
       ...absenceTimeoutMs === undefined ? {} : { absenceTimeoutMs },
       ...waitForDeviceMs === undefined ? {} : { waitForDeviceMs },
       ...reconnectDelaysMs === undefined ? {} : { reconnectDelaysMs: [...reconnectDelaysMs] },

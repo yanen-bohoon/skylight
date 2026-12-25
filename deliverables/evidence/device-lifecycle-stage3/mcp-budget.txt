@@ -1,0 +1,1 @@
+MCP TOOLS description budget: 12241 bytes / 12288 bytes; tools: 17

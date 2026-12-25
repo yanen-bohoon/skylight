@@ -1,0 +1,20 @@
+{
+  "blocker": "B1",
+  "fixed": true,
+  "verified": true,
+  "assertion": "fixed: plain flash -> wakeups stay 1, no bogus cycle, bootEpoch unchanged; resetAfter hard -> flash before reset, reset bootEpoch=online+1 with flashId, post-reset boot shares epoch, wakeups stay 1; COM7->COM9 migration -> migrated only, wakeups stay 1",
+  "beforeWakeups": 1,
+  "afterPlainWakeups": 1,
+  "afterResetWakeups": 1,
+  "afterMigrateWakeups": 1,
+  "eventKinds": [
+    "online",
+    "boot",
+    "flash",
+    "flash",
+    "reset",
+    "boot",
+    "offline",
+    "migrated"
+  ]
+}

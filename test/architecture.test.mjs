@@ -552,7 +552,7 @@ test('architecture: serial open request rules live only in serial-open-options.j
     [/\[\s*'none'\s*,\s*'even'\s*,\s*'odd'\s*\]/, 'a second parity enum'],
     [/\[\s*'none'\s*,\s*'rtscts'\s*\]/, 'a second flow enum'],
     [/\[\s*'native'\s*,\s*'bridge'\s*,\s*'unknown'\s*\]/, 'a second kind enum'],
-    [/\[\s*'strict'\s*,\s*'intermittent'\s*\]/, 'a second presencePolicy enum'],
+    [/\[\s*'strict'\s*,\s*'intermittent'\s*\]/, 'a retired presencePolicy enum'],
   ];
   const offenders = [];
   for (const file of hostFiles()) {
@@ -631,8 +631,7 @@ test('architecture: waiting for a device is decided only in device-wait.js', () 
  */
 const KNOWN_OPEN_RULE_COPIES = Object.freeze({
   'host/serial-service.js': Object.freeze([
-    "presencePolicy must be 'strict' or 'intermittent'",
-    'session/open requires a non-empty path',
+    'session/open requires a non-empty path or stableId',
     'session/open reconnectDelaysMs must be a non-empty array',
     'session/open reconnectDelaysMs must contain non-negative integers',
   ]),

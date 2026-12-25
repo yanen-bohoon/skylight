@@ -508,6 +508,10 @@ export function createSshStorage({
     audit: documentAt('audit', 'ssh-audit.json'),
     // 主机级审计（§6 `host-audit.json`）：与 SSH 域审计同目录、不同文件、不同槽位。
     hostAudit: documentAt('hostAudit', 'host-audit.json'),
+    // 第二阶段持久烧录记录（FlashRecord）：同目录、独立文件，Host 重启后可按设备/会话查询。
+    flashRecords: documentAt('flashRecords', 'flash-records.json'),
+    // 第三阶段跨周期证据（DeviceTimeline）：同目录、独立文件，Host 重启后可读。
+    deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json'),
     archives: documentAt('archives', 'terminal-archives.json'),
     projects: documentAt('projects', 'projects.json'),
     secrets: secretStore ?? createSecretStore({ dir, fileSystem, credentials, scope }),

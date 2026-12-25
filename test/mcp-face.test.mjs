@@ -7,7 +7,7 @@ import * as face from '../host/mcp-face.js';
 import * as protocol from '../host/protocol.js';
 import { SerialSession } from '../host/serial-session.js';
 import { FLASH_PARAMETERS, FLASH_ACTION_VALUES } from '../host/flash-parameters.js';
-import { PRESENCE_EVENT_TYPES } from '../host/serial-event.js';
+import { PRESENCE_EVENT_TYPES, SERIAL_WAIT_EVENT_TYPES } from '../host/serial-event.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -51,20 +51,21 @@ const TOOL_ACTIONS = {
 
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
 const TOOL_PARAMETERS = {
-  serial_status: ['project'],
+  serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor'],
   serial_list: ['project'],
-  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'presencePolicy', 'stableId'],
+  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId'],
   serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'maxLines', 'waitMs', 'include'],
+  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
   serial_close: ['project', 'sessionId'],
   ssh_open: ['project', 'host', 'port', 'username', 'keyPath', 'name'],
   ssh_exec: ['project', 'sessionId', 'command', 'timeoutMs'],
   ssh_close: ['project', 'sessionId'],
   serial_flash: [
-    'project', 'action', 'portPath', 'firmwarePath', 'offset', 'expectedChip', 'baudRate', 'verify',
-    'timeoutMs', 'waitForDeviceMs',
+    'project', 'action', 'portPath', 'sessionId', 'stableId', 'firmwarePath', 'offset', 'format', 'dryRun',
+    'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
+    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
   ],
-  serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs'],
+  serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes', 'mode'],
   debug_session: [
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
@@ -125,7 +126,9 @@ test('tools: required arrays and enums are identical to the frozen contract for 
     assert.deepEqual(tool.inputSchema.required, REQUIRED[name], `${name} required`);
     assert.deepEqual(Object.keys(tool.inputSchema.properties), TOOL_PARAMETERS[name], `${name} properties`);
     for (const [key, property] of Object.entries(tool.inputSchema.properties)) {
-      assert.equal(typeof property.type, 'string', `${name}.${key} must declare a type`);
+      assert.ok(typeof property.type === 'string'
+        || (Array.isArray(property.type) && property.type.every((entry) => typeof entry === 'string')),
+      `${name}.${key} must declare a type`);
     }
     // 显式 project 必须是属性与 required 的第一项，所有 17 个工具一致。
     assert.equal(Object.keys(tool.inputSchema.properties)[0], 'project', `${name} project must be first property`);
@@ -136,7 +139,10 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   assert.deepEqual(serial.stopBits.enum, [1, 2]);
   assert.deepEqual(serial.parity.enum, ['none', 'even', 'odd', 'mark', 'space']);
   assert.deepEqual(tools.get('serial_flash').inputSchema.properties.action.enum, [...FLASH_ACTION_VALUES]);
-  assert.deepEqual(tools.get('serial_wait').inputSchema.properties.event.enum, [...PRESENCE_EVENT_TYPES]);
+  assert.deepEqual(tools.get('serial_flash').inputSchema.properties.format.enum, ['auto', 'bin', 'elf']);
+  assert.deepEqual(tools.get('serial_flash').inputSchema.properties.resetAfter.type, ['boolean', 'string']);
+  assert.deepEqual(tools.get('serial_flash').inputSchema.properties.resetAfter.enum, [false, 'hard']);
+  assert.deepEqual(tools.get('serial_wait').inputSchema.properties.event.enum, [...SERIAL_WAIT_EVENT_TYPES]);
   assert.equal(tools.get('serial_wait').inputSchema.properties.event.default, 'online');
   // 枚举只在冻结的这几处出现：不许多出第二个枚举。
   const enums = [];
@@ -147,7 +153,8 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   }
   assert.deepEqual(enums, [
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
-    'serial_read.include', 'serial_flash.action', 'serial_wait.event', 'serial_raw_read.mode',
+    'serial_read.include', 'serial_flash.action', 'serial_flash.format', 'serial_flash.resetAfter',
+    'serial_wait.event', 'serial_raw_read.mode',
     'debug_session.action', 'debug_inspect.action', 'debug_control.action', 'debug_trace.action',
     'debug_experiment.action',
   ]);
@@ -169,7 +176,7 @@ test('schema: withProject puts project first without mutating the source schema'
   assert.deepEqual(flash.inputSchema.required, expectedFlash.required);
   for (const [key, property] of Object.entries(expectedFlash.properties)) {
     const actual = flash.inputSchema.properties[key];
-    assert.equal(actual.type, property.type, key);
+    assert.deepEqual(actual.type, property.type, key);
     assert.deepEqual(actual.enum, property.enum, key);
     assert.equal(actual.default, property.default, key);
     assert.equal(actual.minimum, property.minimum, key);
@@ -229,36 +236,30 @@ test('tools: explicit project is required and validated on every tool', () => {
   assert.equal(face.rpcRequest('serial_list', { project: ' UNCategorized ' }).params.projectKey, 'UNCategorized');
 });
 
-test('tools: serial_open exposes intermittent-device fields with a conditional port rule', () => {
+test('tools: serial_open exposes one persistent session with identity binding', () => {
   const tool = byName().get('serial_open');
   const props = tool.inputSchema.properties;
-  assert.equal(props.presencePolicy.type, 'string');
   assert.equal(props.stableId.type, 'string');
-  assert.ok(!tool.inputSchema.required.includes('presencePolicy'));
   assert.ok(!tool.inputSchema.required.includes('stableId'));
 
-  // 严格会话必须有端口；间歇会话可以只凭 stableId 等设备。
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200 }), 'missing required argument port');
+  // 端口与稳定身份至少给一个，且没有第二个在线策略开关。
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200 }), 'missing required argument port or stableId');
   assert.equal(
-    face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200, presencePolicy: 'intermittent', stableId: 'USB\\VID_303A&PID_1001\\X' }),
+    face.toolArgumentProblem(tool, { project: PROJECT, baudRate: 115200, stableId: 'USB\\VID_303A&PID_1001\\X' }),
     null,
   );
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, port: 'COM20', baudRate: 115200, presencePolicy: 'intermittent' }), null);
-  assert.match(
-    face.toolArgumentProblem(tool, { project: PROJECT, port: 'COM20', baudRate: 115200, presencePolicy: 'sometimes' }) ?? '',
-    /presencePolicy/,
-  );
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, port: 'COM20', baudRate: 115200 }), null);
+  assert.equal('presencePolicy' in props, false);
 
   // 两个字段原样进 serial.open 的参数（port → path 的改名照旧，project → projectKey）。
   const rpc = face.rpcRequest('serial_open', {
     project: PROJECT,
-    port: 'COM20', baudRate: 115200, presencePolicy: 'intermittent', stableId: 'USB\\VID_303A&PID_1001\\X',
+    port: 'COM20', baudRate: 115200, stableId: 'USB\\VID_303A&PID_1001\\X',
   });
   assert.equal(rpc.action, 'serial.open');
   assert.equal(rpc.params.projectKey, PROJECT);
   assert.ok(!Object.hasOwn(rpc.params, 'project'));
   assert.equal(rpc.params.path, 'COM20');
-  assert.equal(rpc.params.presencePolicy, 'intermittent');
   assert.equal(rpc.params.stableId, 'USB\\VID_303A&PID_1001\\X');
 });
 
@@ -437,14 +438,17 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   // v3 口径：serial_flash 覆盖烧录入口、raw .bin、verify、复位、共享会话挂起/恢复；
   // serial_read 写明 events 与 maxLines；serial_wait 写明 presence 事件与 afterCursor 游标空间。
   const flash = tools.get('serial_flash').description;
-  assert.match(flash, /Download firmware/);
-  assert.match(flash, /raw \.bin/);
-  assert.match(flash, /flash to COM19 at 0x10000/);
-  assert.match(flash, /verify/i);
-  assert.match(flash, /reset/i);
-  assert.match(flash, /suspend/i);
-  assert.match(flash, /resume/i);
-  assert.match(flash, /--no-verify/);
+  assert.match(flash, /BIN\/ELF/);
+  assert.match(flash, /probe\/plan\/flash\/erase\/reset\/history/);
+  assert.match(flash, /sha256/);
+  assert.match(flash, /partition table/);
+  assert.match(flash, /offset rejected/);
+  assert.match(flash, /four-axis/);
+  assert.match(flash, /executed/);
+  assert.match(flash, /verification/);
+  assert.match(flash, /sessionRecovery/);
+  assert.match(flash, /no auto-retry/);
+  assert.doesNotMatch(flash, /raw \.bin only|COM19|no separate reset option/i);
   const read = tools.get('serial_read').description;
   assert.match(read, /events/);
   assert.match(read, /maxLines/);
@@ -457,10 +461,10 @@ test('tools: the v0 limitation paragraph is gone from every description', () => 
   assert.match(waitDesc, /event\.cursor/);
   assert.match(waitDesc, /serial_read\.nextCursor/);
   // MCP 面没有 serial_session 入口：等一个可能尚无会话的设备必须走
-  // serial_open(presencePolicy:"intermittent" + stableId) → serial_wait 两步。
+  // serial_open(stableId) → serial_wait 两步。
   assert.doesNotMatch(waitDesc, /serial_session/);
   assert.match(waitDesc, /serial_open/);
-  assert.match(waitDesc, /presencePolicy/);
+  assert.match(waitDesc, /recover automatically/);
   assert.match(waitDesc, /status:"current"/);
   assert.match(waitDesc, /observedAt/);
   assert.match(waitDesc, /never the call time/);
@@ -841,7 +845,7 @@ test('errors: cli/* never appears in an MCP result', async () => {
     ssh_open: { host: 'dev.example', username: 'dev' },
     ssh_exec: { sessionId: 's1', command: 'ls' },
     ssh_close: { sessionId: 's1' },
-    serial_flash: { action: 'probe' },
+    serial_flash: { action: 'probe', sessionId: 's1' },
     serial_wait: { sessionId: 's1' },
     serial_raw_read: { sessionId: 's1' },
   };

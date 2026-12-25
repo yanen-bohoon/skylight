@@ -1,0 +1,14 @@
+✔ R2-01 首次连接不计唤醒；2s 同 COM 普通拔插与换 COM 迁移无设备侧深睡证据时 physicalSleep:false、wakeups:0、complete:0 且列 unverified (1810.2671ms)
+✔ R2-02 sleep-enter + offline + DEEPSLEEP_RESET：同端口与跨端口迁移都计 1 次真实唤醒、周期 complete、证据引用可回溯；仅单侧证据不计唤醒并列 unverified (3365.1085ms)
+✔ R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeups，flash→reset→boot 的 flashId/bootEpoch 关联保持 (1662.836ms)
+✔ R2-04 catalog 扫描失败 gap 覆盖离线周期：离线时与重连后周期均 incomplete/unverified，普通日志不提前闭合；dropped-lines gap 区间字段保留 (1974.6219ms)
+✔ R2-05 截断/省略启动日志（行数上限与字符上限，均无 dropped 帧）落 gap/unverified，周期不得 complete（B3-1/B3-2 不回退） (1162.0532ms)
+✔ R2-06 >200 条 FlashRecord 时 flashes 截断到 200 且 flashesTruncated:true（MCP/stdio/RPC/服务直测）；evidenceRefs 512 截断标记保持；MCP 预算不超 (51.247ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 10408.8916

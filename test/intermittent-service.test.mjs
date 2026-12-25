@@ -97,7 +97,6 @@ test('intermittent service: offline open returns a pending session that is activ
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-1',
-    presencePolicy: 'intermittent',
     waitForDeviceMs: 0,
     reconnectDelaysMs: [10],
   });
@@ -113,7 +112,6 @@ test('intermittent service: offline open returns a pending session that is activ
   // §3.4：等设备是「会话还活着、设备离线」，投影里是 open + offline，不是内部状态名。
   assert.equal(listed.state, 'open');
   assert.equal(listed.presence, 'offline');
-  assert.equal(listed.presencePolicy, 'intermittent');
   assert.equal(listed.stableId, 'svc-stable-1');
   assert.equal(listed.lastSeen, null);
   assert.equal(typeof listed.offlineSince, 'number');
@@ -130,7 +128,6 @@ test('intermittent service: write while waiting-device never touches the transpo
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-write',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [1000],
   });
 
@@ -149,7 +146,6 @@ test('intermittent service: pending session auto-recovers on a new COM and keeps
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-2',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [5],
   });
   const id = session.getInfo().id;
@@ -188,7 +184,6 @@ test('intermittent service: a transport loss keeps the same session and then fol
     path: 'COM3',
     baudRate: 115200,
     stableId: 'svc-stable-3',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [5],
   });
   const id = session.getInfo().id;
@@ -221,8 +216,7 @@ test('intermittent service: waitForDeviceMs>0 times out and removes the failed s
       path: 'COM18',
       baudRate: 115200,
       stableId: 'svc-stable-timeout',
-      presencePolicy: 'intermittent',
-      waitForDeviceMs: 25,
+        waitForDeviceMs: 25,
       reconnectDelaysMs: [5],
     }),
     (error) => error.code === 'device/timeout',
@@ -246,8 +240,7 @@ test('intermittent service: multiple matching stable ids reject open as device/a
       path: 'COM3',
       baudRate: 115200,
       stableId: 'svc-stable-dup',
-      presencePolicy: 'intermittent',
-      waitForDeviceMs: 0,
+        waitForDeviceMs: 0,
     }),
     (error) => error.code === 'device/ambiguous',
   );
@@ -264,7 +257,6 @@ test('intermittent service: ambiguity after a loss keeps the session and stops g
     path: 'COM3',
     baudRate: 115200,
     stableId: 'svc-stable-amb',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [5],
   });
   assert.equal(session.getState(), 'connected');
@@ -280,7 +272,6 @@ test('intermittent service: ambiguity after a loss keeps the session and stops g
   const listed = service.listSessions({ scope: GLOBAL })[0];
   assert.equal(listed.state, 'open');
   assert.equal(listed.presence, 'ambiguous', '歧义是设备状态，会话本身还开着');
-  assert.equal(listed.presencePolicy, 'intermittent');
   await assert.rejects(service.write(session.getInfo().id, 'AT', { scope: GLOBAL }), (error) => error.code === 'device/ambiguous');
 
   const transportsAtAmbiguous = transports.length;
@@ -298,7 +289,6 @@ test('intermittent service: noteDeviceLost keeps a flashing session in waiting-d
     path: 'COM7',
     baudRate: 115200,
     stableId: 'svc-stable-flash',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [1000],
   });
   session.appendWorkflowEvent('flash log stays', 'event');
@@ -319,7 +309,7 @@ test('intermittent service: noteDeviceLost keeps a flashing session in waiting-d
   await service.dispose();
 });
 
-test('intermittent service: forwards presence options to the session and only requires a path for strict', async () => {
+test('intermittent service: forwards unified options to the session and requires path or stableId', async () => {
   let captured = null;
   const events = [];
   const service = new SerialLogService({
@@ -340,14 +330,12 @@ test('intermittent service: forwards presence options to the session and only re
   await service.open({
     baudRate: 115200,
     stableId: 'svc-stable-forward',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 0,
     reconnectDelaysMs: [10, 20],
     waitForDeviceMs: 0,
   });
   assert.equal(captured.path, '');
   assert.equal(captured.stableId, 'svc-stable-forward');
-  assert.equal(captured.presencePolicy, 'intermittent');
   assert.equal(captured.absenceTimeoutMs, 0);
   assert.deepEqual(captured.reconnectDelaysMs, [10, 20]);
   assert.equal(captured.waitForDeviceMs, 0);
@@ -357,20 +345,11 @@ test('intermittent service: forwards presence options to the session and only re
     path: 'COM1',
     baudRate: 115200,
     stableId: 'x',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [],
   }), (error) => error.code === 'session/validation-failed');
 
   await assert.rejects(service.open({
-    path: 'COM1',
     baudRate: 115200,
-    presencePolicy: 'sometimes',
-  }), (error) => error.code === 'session/validation-failed');
-
-  await assert.rejects(service.open({
-    path: 'COM1',
-    baudRate: 115200,
-    presencePolicy: 'intermittent',
   }), (error) => error.code === 'session/validation-failed');
 
   await service.dispose();
@@ -382,7 +361,6 @@ test('intermittent service: real session, serial_log tail, and serial_session wa
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-tools',
-    presencePolicy: 'intermittent',
     reconnectDelaysMs: [5],
   });
   session.appendWorkflowEvent('buffered before wake', 'event');
@@ -418,7 +396,7 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
     path: 'COM18',
     baudRate: 115200,
     stableId: 'svc-stable-flash-offline',
-    presencePolicy: 'intermittent',
+    projectKey: 'test-project',
     reconnectDelaysMs: [1000],
   });
   let processCalls = 0;
@@ -442,9 +420,10 @@ test('intermittent service: serial_flash refuses a real waiting-device session w
 
   const result = await flashTool.execute({
     action: 'flash',
+    sessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/offline');
@@ -463,7 +442,7 @@ test('intermittent service: a device lost during a real flash keeps the session 
     path: 'COM7',
     baudRate: 115200,
     stableId: 'svc-stable-flash-lost',
-    presencePolicy: 'intermittent',
+    projectKey: 'test-project',
     reconnectDelaysMs: [1000],
   });
   transports[0].emitData(Buffer.from('line before flash\n'));
@@ -489,9 +468,10 @@ test('intermittent service: a device lost during a real flash keeps the session 
 
   const result = await flashTool.execute({
     action: 'flash',
+    sessionId: session.getInfo().id,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/device-lost');
@@ -506,21 +486,23 @@ test('intermittent service: a device lost during a real flash keeps the session 
   await service.dispose();
 });
 
-test('intermittent service: strict sessions reject offline open with port errors', async () => {
+test('intermittent service: non-transient open errors still remove the failed session', async () => {
   const service = new SerialLogService({
-    catalog: { list: async () => [] },
+    // 纯路径会话现在始终启用目录解析：列出同路径（无强身份）才会真正尝试打开传输，
+    // 从而验证非瞬态打开错误仍会移除失败会话。
+    catalog: { list: async () => [{ path: 'COM18' }] },
     transportFactory: () => {
       const transport = new FakeTransport();
       transport.open = async () => {
-        throw new Error('cannot find COM18');
+        throw new Error('Access denied');
       };
       return transport;
     },
   });
 
   await assert.rejects(
-    service.open({ path: 'COM18', baudRate: 115200, stableId: 'strict-stable' }),
-    (error) => error.code === 'port/not-found',
+    service.open({ path: 'COM18', baudRate: 115200 }),
+    (error) => error.code === 'port/busy',
   );
   assert.equal(service.findSerialSession({ scope: GLOBAL }), null);
   await service.dispose();

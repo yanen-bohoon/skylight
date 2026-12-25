@@ -55,8 +55,9 @@ export async function attachLogPersister({
     return null;
   }
   session.setLinePersister({
-    appendLines: (lines) => writer.appendLines(lines),
+    appendLines: (lines, meta) => writer.appendLines(lines, meta),
     stats: () => writer.stats(),
+    offsetOfLine: (cursor) => (typeof writer.offsetOfLine === 'function' ? writer.offsetOfLine(cursor) : null),
   });
   // raw 与行日志同目录不同 writer；打开失败时 archival 会给一个不可用替身，
   // 挂上它才能让 `serial_read.raw` 如实报 `open-failed`（失败隔离，§4.5）。

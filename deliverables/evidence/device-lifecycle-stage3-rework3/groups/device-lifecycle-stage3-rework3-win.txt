@@ -1,0 +1,16 @@
+✔ R3-01 重连 transport.open() 内同步到达 ROM DEEPSLEEP_RESET：同端口 COM7 计 wakeups:1/complete:1、单条 wake-boot、新 epoch、refs 精确回读 (760.8847ms)
+✔ R3-02 跨端口 COM7→COM9 重连 transport.open() 内同步到达 ROM DEEPSLEEP_RESET：migrated(ep2) 之后单条 wake-boot、计 1/1、refs 精确回读 (676.6751ms)
+✔ R3-03 重连 setSignals({dtr:false,rts:false}) 阶段到达 ROM 横幅：同端口与跨端口均 wakeups:1、complete:1、无重复 wake-boot (1351.819ms)
+✔ R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presence=offline 收到启动/深睡行先暂存，online 后在新 epoch 落盘且不重复；失败会话残留不带入后续段 (7.4487ms)
+✔ R3-05 纯函数 deriveTimelineCycles：持久化 [offline(ep1), wake-boot(ep1), online/migrated(ep2), boot(ep2)] 确认 1 次唤醒 1 完整周期；online 与 migrated 两种形态均通过 (1.909ms)
+✔ R3-06 纯函数 deriveTimelineCycles：不误接无关重连 —— T4 中间隔一次无证据断开/重连（sleep-enter→offline→online→offline→online→wake-boot 或跨两次 offline 的前序 wake-boot）均 wakeups:0 (1.0814ms)
+✔ R3-07 重连首次 open 抛 access-denied 且期间吐出 ROM 深睡横幅：失败代次行不残留不重复，第二次 open 成功后只记一组新 epoch boot/wake-boot 且计 1/1 (947.0455ms)
+✔ R3-08 MCP TOOLS 字节预算不超 12,288 B 且工具数与工具名不增 (0.4656ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4097.6868

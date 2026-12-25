@@ -125,7 +125,9 @@ const SPEC_ACTION_NAMES = Object.freeze([
  * 具体规则由各动作的校验给出（§4.4 通用说明：参数缺/形状错只有一个码）。
  */
 const SPEC_ACTION_PARAMS = Object.freeze({
-  'host.status': [['scope', 'object', false]],
+  'host.status': [['scope', 'object', false], ['deviceId', 'string', false], ['stableId', 'string', false],
+    ['stableIds', 'array', false], ['from', 'string|integer', false], ['to', 'string|integer', false],
+    ['sinceSeq', 'integer', false], ['sinceCursor', 'integer', false]],
   'host.shutdown': [['reason', 'string', false]],
   'host.window.show': [],
   'sessions.list': [['scope', 'object', false]],
@@ -136,22 +138,27 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'sessions.retry': [['sessionId', 'string', true]],
   'serial.open': [['path', 'string', false], ['baudRate', 'integer', false], ['dataBits', 'integer', false],
     ['parity', 'string', false], ['stopBits', 'integer', false], ['flow', 'string', false], ['rts', 'boolean', false],
-    ['dtr', 'boolean', false], ['stableId', 'string', false], ['presencePolicy', 'string', false],
+    ['dtr', 'boolean', false], ['stableId', 'string', false],
     ['absenceTimeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false], ['reconnectDelaysMs', 'array', false],
-    ['autoReconnect', 'boolean', false], ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
+    ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
     ['name', 'string', false]],
   'serial.write': [['sessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['sessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
-    ['maxLines', 'integer', false], ['waitMs', 'integer', false], ['include', 'string', false]],
+    ['offsetBytes', 'integer', false], ['maxLines', 'integer', false], ['waitMs', 'integer', false],
+    ['include', 'string', false]],
   'serial.snapshot': [['sessionId', 'string', true], ['maxLines', 'integer', false]],
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。
-  'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['firmwarePath', 'string', false],
-    ['offset', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
-    ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false]],
+  'serial.flash': [['action', 'string', true], ['portPath', 'string', false], ['sessionId', 'string', false],
+    ['stableId', 'string', false], ['firmwarePath', 'string', false], ['offset', 'string', false],
+    ['format', 'string', false], ['dryRun', 'boolean', false], ['sha256', 'string', false],
+    ['expectedSha256', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
+    ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false],
+    ['resetAfter', 'boolean|string', false], ['bootLogMs', 'integer', false], ['resetTimeoutMs', 'integer', false],
+    ['resumeTimeoutMs', 'integer', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['sessionId', 'string', false], ['stableId', 'string', false], ['event', 'string', false],
-    ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false]],
+    ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false], ['match', 'object', false]],
   // §4.4 C（v3 第二批）：byteOffset 是 raw.bin 文件偏移，maxBytes 1..1048576。
   // 第三批：mode 缺省 base64，显式 file 才回宿主路径。
   'serial.raw.read': [['sessionId', 'string', true], ['byteOffset', 'integer', false], ['maxBytes', 'integer', false],
@@ -261,7 +268,7 @@ const DEFAULTED_VALUES = Object.freeze({ 'ssh.read:mode': 'screen' });
 
 /**
  * 契约本身是"条件必填"的两个参数（不是缺陷）：
- *  - `serial.open` 的 `path`：`presencePolicy:'intermittent'` 时可空；
+ *  - `serial.open` 的 `path`：给 stableId 时可空；
  *  - `sessions.activate` 的 `sessionId`：允许 `null`（"没有活动会话"）。
  */
 const CONDITIONAL_REQUIRED = Object.freeze(['serial.open:path', 'sessions.activate:sessionId']);
@@ -976,8 +983,8 @@ test('returns: value keys match the frozen return shape per action (table-driven
  */
 const SERIAL_OPEN_SPEC_PARAMS = Object.freeze([
   'path', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr',
-  'stableId', 'presencePolicy', 'absenceTimeoutMs', 'waitForDeviceMs', 'reconnectDelaysMs',
-  'autoReconnect', 'maxLines', 'maxBytes',
+  'stableId', 'absenceTimeoutMs', 'waitForDeviceMs', 'reconnectDelaysMs',
+  'maxLines', 'maxBytes',
 ]);
 /** `parseSerialOpenOptions` 认得的键（词表自己那一份，不许被动作层加宽）。 */
 const SLEEP_NO_SLEEP = Object.freeze([...SERIAL_OPEN_SPEC_PARAMS]);
@@ -1011,11 +1018,9 @@ test('open: name is the only added open param; project and agent are not params'
     rts: true,
     dtr: true,
     stableId: 'usb-1',
-    presencePolicy: 'intermittent',
     absenceTimeoutMs: 500,
     waitForDeviceMs: 500,
     reconnectDelaysMs: [10],
-    autoReconnect: false,
     maxLines: 100,
     maxBytes: 1024,
   };
@@ -1285,7 +1290,7 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
   // 必填参数缺失：逐动作、逐参数都只报 session/validation-failed。
   //
   // 三个条件边界（契约本身如此，不是缺陷）：
-  //  - `serial.open` 的 `path` 是**条件必填**（`presencePolicy:'intermittent'` 时可空）；
+  //  - `serial.open` 的 `path` 是**条件必填**（给 stableId 时可空）；
   //  - `sessions.activate` 的 `sessionId` 允许 `null`（"没有活动会话"）；
   //  - `serial.flash` 的 `action`：字段级契约是 `flash-tool.PARAMETERS`，缺必填项由它自己报
   //    `flash/invalid-plan`（§4.4 C："完整字段以 PARAMETERS 为唯一契约"）。动作层再拦一遍
@@ -1322,6 +1327,7 @@ test('validation: any bad param is session/validation-failed, host/validation-fa
     ['serial.read', { sessionId: 's1', waitMs: 'soon' }],
     ['serial.read', { sessionId: 's1', waitMs: 30_001 }],
     ['serial.read', { sessionId: 's1', include: 'none' }],
+    ['serial.read', { sessionId: 's1', offsetBytes: -1 }],
     ['serial.raw.read', { sessionId: 's1', mode: 'paths' }],
     ['serial.snapshot', { sessionId: 's1', maxLines: 0 }],
     ['ssh.exec', { sessionId: 's1', command: 3 }],
@@ -1697,7 +1703,9 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   // ① 动作层的参数表就是 flash-tool 的字段集，多一个少一个都红（动作层不另解释、不加字段）。
   assert.deepEqual(
     Object.keys(FLASH_PARAMETERS.properties).sort(),
-    ['action', 'baudRate', 'expectedChip', 'firmwarePath', 'offset', 'portPath', 'timeoutMs', 'verify', 'waitForDeviceMs'],
+    ['action', 'baudRate', 'bootLogMs', 'dryRun', 'expectedChip', 'expectedSha256', 'firmwarePath', 'format',
+      'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs', 'sessionId', 'sha256', 'stableId',
+      'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
   assert.deepEqual(
@@ -1709,7 +1717,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   for (const [name, check] of Object.entries(paramsBlock)) {
     assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
   }
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 里唯一的必填项原样生效（不给就由 flash-tool 报 flash/invalid-plan）');
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 必填项原样生效（显式目标由 flash-tool 在运行期校验）');
   assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
 
   // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。
@@ -1724,13 +1732,23 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   const params = {
     action: 'flash',
     portPath: 'COM7',
+    sessionId: 's1',
+    stableId: 'USB\\VID_303A&PID_1001\\A',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
+    format: 'bin',
+    dryRun: false,
+    sha256: 'a'.repeat(64),
+    expectedSha256: 'a'.repeat(64),
     expectedChip: 'esp32s3',
     baudRate: 460800,
     verify: false,
     timeoutMs: 90_000,
     waitForDeviceMs: 5_000,
+    resetAfter: 'hard',
+    bootLogMs: 1_000,
+    resetTimeoutMs: 15_000,
+    resumeTimeoutMs: 15_000,
   };
   const result = await dispatcher.dispatch({ action: 'serial.flash', params, client: { kind: 'cli', pid: process.pid } }, { token: ROOT_TOKEN });
 
