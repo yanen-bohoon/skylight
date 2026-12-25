@@ -181,7 +181,10 @@ test('A1: disabled real debug does not start a process or secretly enable', asyn
   assert.equal(probes.ok, true, JSON.stringify(probes));
   assert.equal(probes.value.startedOpenOcd, false);
   assert.equal(probes.value.openedSerial, false);
-  assert.equal(probes.value.probes.length, 1);
+  assert.equal(probes.value.probes.length, 0);
+  assert.equal(probes.value.enumeration.executed, false);
+  assert.equal(probes.value.unenumerated, 'debug-disabled');
+  assert.equal(enumerated, 0, '调试门关闭时不得调用枚举器');
   assert.equal(created.length, 0, 'probes 不构造适配器/进程');
   const open = await call('debug.session', OPEN_ARGS);
   assert.equal(open.ok, false);
