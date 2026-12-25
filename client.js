@@ -439,6 +439,8 @@ window.__ModuleLoader__.load({
       errorHostShuttingDownBody: '宿主已进入关闭流程，新的写操作不再受理；请等关闭完成后重新启动宿主再试。',
       errorHostUnauthorizedTitle: '宿主拒绝了本次请求',
       errorHostUnauthorizedBody: '请求令牌缺失或与当前宿主不符；请重新启动宿主，让客户端重新取得令牌后再试。',
+      errorCommandBlockedTitle: '命令已被安全守卫拦截',
+      errorCommandBlockedBody: '该命令命中 SSH 安全守卫 A 档规则，未发送到远端。',
       logHeading: '实时日志',
       logEmpty: '连接后开始查看日志。',
       logWaiting: '正在等待日志数据…',
@@ -1152,6 +1154,8 @@ window.__ModuleLoader__.load({
       errorHostShuttingDownBody: 'The host has started shutting down and no longer accepts new writes. Wait for it to finish, restart the host, then retry.',
       errorHostUnauthorizedTitle: 'The host rejected this request',
       errorHostUnauthorizedBody: 'The request token is missing or does not match the running host. Restart the host so the client receives a fresh token, then retry.',
+      errorCommandBlockedTitle: 'Command blocked by safety guard',
+      errorCommandBlockedBody: 'The command matched an SSH safety guard rule and was not sent.',
       logHeading: 'Live log',
       logEmpty: 'Connect to start viewing logs.',
       logWaiting: 'Waiting for log data…',
@@ -2821,6 +2825,7 @@ window.__ModuleLoader__.load({
       'ssh/key-not-authorized': { title: 'sshKeyNotAuthorizedTitle', body: 'sshKeyNotAuthorizedBody', action: 'repair' },
       'ssh/key-missing': { title: 'sshKeyNotAuthorizedTitle', body: 'sshKeyNotAuthorizedBody', action: 'repair' },
       'ssh/bootstrap-blocked': { title: 'sshBootstrapBlockedTitle', body: 'sshBootstrapBlockedBody', action: 'close' },
+      'terminal/command-blocked': { title: 'errorCommandBlockedTitle', body: 'errorCommandBlockedBody', action: 'retry' },
       'ssh/host-key-verification-failed': { title: 'sshHostKeyFailedTitle', body: 'sshHostKeyFailedBody', action: 'retry' },
       'ssh/profile-not-found': { title: 'sshOpenFailedTitle', body: 'sshOpenFailedBody', action: 'retry' },
       'ssh/bootstrap-cancelled': { title: 'sshOpenFailedTitle', body: 'sshOpenFailedBody', action: 'retry' },
@@ -3126,7 +3131,7 @@ window.__ModuleLoader__.load({
     // @client-src:end
 
     // @client-src:lib/theme
-    // Dark/light detection for the Client half (CONTEXT.md: 主题判定).
+    // Dark/light detection for the Client half.
 
     /**
      * True when the DSH shell is rendering dark.
@@ -3177,7 +3182,7 @@ window.__ModuleLoader__.load({
         }
 
     /**
-     * Canonical `source` marker for a log line (CONTEXT.md: 来源标记).
+     * Canonical `source` marker for a log line.
      * Unknown or missing values normalize to null so callers can fall back.
      */
     function normalizeSource(value) {
@@ -15923,7 +15928,7 @@ window.__ModuleLoader__.load({
       ['--dsw-elevation-prominent', '--sh-elevation-prominent'],
       ['--dsw-font-family', '--sh-font-ui'],
       ['--ds-font-family-code', '--sh-font-mono'],
-      // 6 个字体复合 token（UI-TYPOGRAPHY 在用，名字取自 docs/UI-TYPOGRAPHY.md 的阶梯表，§7.5 的
+      // 6 个字体复合 token（名字取自排版阶梯表，§7.5 的
       // 映射顺序是 14-strong / 16-strong / 14-strong / 13-strong / 12-strong / 11；空状态标题与
       // 产品名共用 s-strong-14，所以这里只有 5 个名字，第 6 个条件由 xxxs-strong-11 补齐）：
       ['--dsw-font-s-strong-14', '--sh-font-14-strong'],

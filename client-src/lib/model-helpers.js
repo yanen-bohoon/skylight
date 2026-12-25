@@ -12,7 +12,7 @@ export function isAsciiText(value) {
     }
 
 /**
- * Canonical `source` marker for a log line (CONTEXT.md: 来源标记).
+ * Canonical `source` marker for a log line.
  * Unknown or missing values normalize to null so callers can fall back.
  */
 export function normalizeSource(value) {

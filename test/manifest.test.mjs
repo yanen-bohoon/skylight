@@ -106,7 +106,7 @@ test('icon.svg is a small, well-formed SVG asset', () => {
   const svg = readFileSync(iconPath, 'utf8');
   assert.ok(svg.startsWith('<svg'), 'icon.svg must start with <svg');
   assert.match(svg, /xmlns="http:\/\/www\.w3\.org\/2000\/svg"/);
-  assert.match(svg, /viewBox="0 0 36 36"/);
+  assert.match(svg, /viewBox="0 0 256 256"/);
   assert.match(svg, /<\/svg>\s*$/);
   assert.doesNotMatch(svg, /<script\b/i, 'icon.svg must not contain scripts');
 });

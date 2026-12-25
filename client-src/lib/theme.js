@@ -1,4 +1,4 @@
-// Dark/light detection for the Client half (CONTEXT.md: 主题判定).
+// Dark/light detection for the Client half.
 
 /**
  * True when the DSH shell is rendering dark.

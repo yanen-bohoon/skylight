@@ -424,7 +424,6 @@ node mcp/proxy.mjs
 | `defaultBaudRate` | `115200` | 新会话默认波特率 |
 | `maxLines` | `100000` | 每会话保留行数上限 |
 | `maxBytes` | `33554432` | 每会话保留字节上限（32 MiB） |
-| `autoReconnect` | `true` | 原生 USB 按 `stableId` 自动重连 |
 | `defaultRawMode` | `false` | 默认原始 / 解析视图 |
 | `showTimestamps` | `false` | 行时间戳 |
 | `showLevel` | `false` | 行级别标记 |

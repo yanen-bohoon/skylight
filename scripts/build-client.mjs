@@ -604,10 +604,9 @@ export function splitClientBundle(contents) {
 }
 
 /**
- * Structural guards for the generated-region seam. `CONTEXT.md` states the
- * direction: the hand-written half may read generated symbols, generated
- * regions may not read hand-written ones. These two checks make that a build
- * failure instead of a convention.
+ * Structural guards for the generated-region seam: the hand-written half may
+ * read generated symbols, generated regions may not read hand-written ones.
+ * These two checks make that a build failure instead of a convention.
  *
  * @param {string} contents Client bundle.
  * @returns {{ violations: { check: string, detail: string }[], declarations: number }}

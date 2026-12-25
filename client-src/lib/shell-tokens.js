@@ -51,7 +51,7 @@ const BRIDGE_TABLE = Object.freeze([
   ['--dsw-elevation-prominent', '--sh-elevation-prominent'],
   ['--dsw-font-family', '--sh-font-ui'],
   ['--ds-font-family-code', '--sh-font-mono'],
-  // 6 个字体复合 token（UI-TYPOGRAPHY 在用，名字取自 docs/UI-TYPOGRAPHY.md 的阶梯表，§7.5 的
+  // 6 个字体复合 token（名字取自排版阶梯表，§7.5 的
   // 映射顺序是 14-strong / 16-strong / 14-strong / 13-strong / 12-strong / 11；空状态标题与
   // 产品名共用 s-strong-14，所以这里只有 5 个名字，第 6 个条件由 xxxs-strong-11 补齐）：
   ['--dsw-font-s-strong-14', '--sh-font-14-strong'],

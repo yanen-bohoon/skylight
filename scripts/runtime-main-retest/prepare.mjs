@@ -43,7 +43,7 @@ if (!/^[A-Za-z0-9._-]+$/.test(LABEL)) {
 const ARCHIVE_PATHS = [
   'app', 'host', 'shell', 'mcp', 'client-src', 'locale', 'scripts', 'test',
   'package.json', 'package-lock.json', 'client.js', 'icon.svg', 'build',
-  'docs/ARCHITECTURE.md', 'CONTEXT.md', 'README.md',
+  'docs/ARCHITECTURE.md', 'README.md',
 ];
 // 运行期会实际加载、且在 A/B 之间必须可区分的生产文件。
 // 这些文件在两个提交中都存在；manifest 构建时会断言至少一项哈希不同。

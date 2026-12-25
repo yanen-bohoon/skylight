@@ -2,7 +2,7 @@
 
 这份文档回答四个问题：稳定核心在哪、新能力从哪进来、什么改动算越界、谁在守这些规则。
 
-领域词汇以 [`CONTEXT.md`](../CONTEXT.md) 为准；面向用户的行为以 [`docs/DETAIL.md`](DETAIL.md) 为准。本文只管**结构**。
+面向用户的行为以 [`docs/DETAIL.md`](DETAIL.md) 为准。本文只管**结构**。
 
 ## 一句话
 
@@ -38,7 +38,7 @@ Host 半拥有设备能力，Client 半只能通过 RPC / WebSocket 观察和操
 | `host/host-audit.js` | L3 | L0–L1 | 主机级审计文档 `host-audit.json`（打开/关闭/改名/agent 写入/烧录/退出主机 + 守卫命中），环形保留 2000 条。SSH 域审计仍归 `ssh-audit.json`，两者不重叠 |
 | `host/client-registry.js` | L4 | L0（外加登记过的 `app/announce.mjs` 一条） | 令牌 → 作用域的绑定表：`register` 发项目级令牌、`scopeOf(token)` 解析权威作用域、`revoke`。不 import 任何服务，只回答"这把令牌能看哪个项目" |
 
-L0 大约 2,800 行，是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算、动作与事件叫什么名字"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有五处例外：`terminal-wait` 调 `terminal-text`，`text` 也调 `terminal-text` 做控制字符清洗，`operation-result` 调 `project-scope`，`protocol` 转出 `stream-paths` 的两条路径常量，`flash-parameters` 调 `serial-open-options` 取默认波特率。
+L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算、动作与事件叫什么名字"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有五处例外：`terminal-wait` 调 `terminal-text`，`text` 也调 `terminal-text` 做控制字符清洗，`operation-result` 调 `project-scope`，`protocol` 转出 `stream-paths` 的两条路径常量，`flash-parameters` 调 `serial-open-options` 取默认波特率。
 
 `terminal-screen` 看起来像核心，其实不是：它包着 `@xterm/headless`，是适配器。**"纯逻辑"和"不依赖外部"是两件事**，这一层按后者划线。
 
@@ -147,7 +147,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 
 1. `host/<name>-tool.js`，导出 `create<Name>Tool({ service, ... })` 与 `register<Name>Tool(ctx, deps)`。
 2. 结果一律走 `host/operation-result.js` 的 `failure()` 和四个投影，不要自己拼 `{ ok, error }`。
-3. 参数解析与动作分发留在工具内部——`operation-result` 只管结果的形状（见 CONTEXT.md「操作结果」）。
+3. 参数解析与动作分发留在工具内部——`operation-result` 只管结果的形状。
 4. 由组合根（`app/main.mjs` / `app/services.mjs`）把工具装到动作面或 MCP 面。
 5. 测试用假 service，不起真进程：`test/<name>-tool.test.mjs`。
 
@@ -186,7 +186,7 @@ Host 和 Client 需要共用同一份逻辑时，只能选这两条之一，**�
 4. 不 import `host/`（白名单除外）。需要共享纯逻辑就把源文件放进 `host/` 并登记成生成区。
 5. 单元测试直接 `import` 源文件，不必过 bundle。
 
-**`client.js` 里不该再有实现。** 它现在只剩三样东西：加载器外壳（3 行）、几行静态赋值与文档注释、以及插件注册（`inject` / `apply`，组合根）。新增界面一律进 `client-src/ui/`；如果发现自己在 `client.js` 里写函数，说明生成区还没建。
+**`client.js` 里不该再有实现。** 它现在只剩三样东西：加载器外壳、静态赋值与文档注释、以及插件注册（组合根）。新增界面一律进 `client-src/ui/`；如果发现自己在 `client.js` 里写函数，说明生成区还没建。
 
 ### 新增一个跨半共享的纯模块
 
@@ -215,7 +215,7 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 
 ### 新增一个 SSH 失败码
 
-`host/ssh-failure.js` 加常量与分类规则，**同时**加进 `client.js` 的错误表（CONTEXT.md 已写明）。
+`host/ssh-failure.js` 加常量与分类规则，**同时**加进 `client.js` 的错误表（见 `client-src/lib/error-copy.js`）。
 
 ### 新增第三种会话类型
 
@@ -296,8 +296,8 @@ MCP 面**不推导默认项目**：17 个工具的 `inputSchema` 都由 `withPro
 
 | # | 决定 | 理由与重开条件 |
 |---|---|---|
-| 1 | `client.js` 只剩 3 行加载器外壳、约 11 行静态赋值与注释、102 行插件注册 | 组合根必须知道全局，留在 `client.js` 是有意的。**重开条件**：出现第二条注册路径 |
-| 2 | `serial-service.js`（1,076 行）仍是 Host 门面：会话生命周期 + 烧录窗口 + 终端 I/O + 归档 | 会话簿记已交给 `session-registry`（谓词 17 → 0）。剩下三块共用 `noteDeviceLost`、归档钩子和 `#publish`，且几乎总是一起改——拆开只会让 RPC 从调一个对象变成调三个并自己保证顺序。**重开条件**：烧录窗口或终端 I/O 开始为了与另外两块无关的原因改动。**已按此条件执行一次（item 32）**：只把「打开 SSH」搬进 `ssh-connect`，串口簿记、烧录窗口、终端 I/O、归档仍留在这里 |
+| 1 | `client.js` 只剩加载器外壳、静态赋值与注释、插件注册（组合根） | 组合根必须知道全局，留在 `client.js` 是有意的。**重开条件**：出现第二条注册路径 |
+| 2 | `serial-service.js` 仍是 Host 门面：会话生命周期 + 烧录窗口 + 终端 I/O + 归档 | 会话簿记已交给 `session-registry`（谓词 17 → 0）。剩下三块共用 `noteDeviceLost`、归档钩子和 `#publish`，且几乎总是一起改——拆开只会让 RPC 从调一个对象变成调三个并自己保证顺序。**重开条件**：烧录窗口或终端 I/O 开始为了与另外两块无关的原因改动。**已按此条件执行一次（item 32）**：只把「打开 SSH」搬进 `ssh-connect`，串口簿记、烧录窗口、终端 I/O、归档仍留在这里 |
 | 3 | 两条跨半共享通道并存（逐字块 / 生成区） | 各有理由：逐字块要求字节一致（有哈希漂移测试），生成区可以被剥 import 和重缩进。选择规则写在「跨半共享」一节。**重开条件**：出现第三类共享需求，或漂移测试开始频繁失败 |
-| 4 | `serial-log-model.js`（3,860 行）保持一个类、七个领域 | 领域图在文件头，所有权已定：`#history` 归 store，投影（`visibleLines` / `lineId` / `buildSessionView`）已是纯函数。七个领域共享 `#publish()` 与会话记录，拆开需要为每个领域设计回调。**重开条件**：某个领域不再需要 `#publish` 或会话记录——那时它就能像 `session-view` 一样搬走 |
+| 4 | `serial-log-model.js` 保持一个类、七个领域 | 领域图在文件头，所有权已定：`#history` 归 store，投影（`visibleLines` / `lineId` / `buildSessionView`）已是纯函数。七个领域共享 `#publish()` 与会话记录，拆开需要为每个领域设计回调。**重开条件**：某个领域不再需要 `#publish` 或会话记录——那时它就能像 `session-view` 一样搬走 |
 | 5 | `ssh/screen-unavailable` 在真实会话上不可达（`SshTerminalSession` 总有屏幕） | 测试替身用它代替"没有屏幕的会话"。**重开条件**：那批测试改用假 PTY |
