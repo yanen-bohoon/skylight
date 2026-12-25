@@ -1,0 +1,52 @@
+{
+  "suite": "B2",
+  "pass": 5,
+  "fail": 0,
+  "results": [
+    {
+      "name": "same-frame utf8 multi-line boot #4",
+      "ok": true,
+      "detail": {
+        "problems": [],
+        "bootCount": 1
+      }
+    },
+    {
+      "name": "LineAssembler exhaustive 1/2-split byte offsets with UTF8 + CRLF/LF/CR",
+      "ok": true,
+      "detail": {
+        "asmFails": 0
+      }
+    },
+    {
+      "name": "e2e multi-chunk byte-sliced UTF8 + CRLF split + lone CR",
+      "ok": true,
+      "detail": {
+        "problems": [],
+        "bootCount": 1
+      }
+    },
+    {
+      "name": "unterminated boot tail flushed by #flush()",
+      "ok": true,
+      "detail": {
+        "problems": [],
+        "bootCount": 1
+      }
+    },
+    {
+      "name": "raw lostBytes>0 omits rawByteOffset (not misleading coordinate)",
+      "ok": true,
+      "detail": {
+        "bootExists": true,
+        "ref": {
+          "sessionId": "serial-log-1",
+          "at": "2027-01-15T08:00:00.000Z",
+          "source": "serial",
+          "lineCursor": 2,
+          "offsetBytes": 43
+        }
+      }
+    }
+  ]
+}

@@ -210,10 +210,14 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   `sleep-enter`/`wake-boot` 事件各带 `evidenceRefs`（`sessionId`/`lineCursor`/`offsetBytes`/`rawByteOffset`/`at`）。
   重连 `open()`/`setSignals()` 窗口（早于会话 `connected` 状态）到达的 ROM 唤醒横幅会先投递新代次
   `state:'connected'`（`presence:'online'`）再投递窗口内缓存的数据帧，使 `wake-boot` 落在新 `bootEpoch` 的
-  `online`/`migrated` 之后；证据层同时把 `presence:'offline'` 窗口的启动/深睡行先暂存（按 `sessionId`/`generation`
-  归属校验，失败 open 或异会话不残留）并在 `online`/`migrated` 后补记。周期推导对持久化序列中排在紧邻重连
-  `online`/`migrated` 之前的 `wake-boot`（前一序列为 `sleep-enter` 后的 `offline`）兜底确认一次，但跨任何额外
-  断线/重连/reset/边界则不偷接。
+  `online`/`migrated` 之后；证据层同时把 `presence:'offline'` 与 `presence:'session-closed'` 窗口的启动/深睡行先暂存
+  （按 `sessionId`/`generation`/`attempt` 归属校验，初开 `waitForDeviceMs` 重试与重连的失败尝试行不残留、异会话不残留），
+  并在 `online`/`migrated` 后按新 `bootEpoch` 补记。会话切换（`sessionId` 变化或 `session-closed` 后新会话打开）时重置
+  该设备证据运行时状态，新会话 `open()` 窗口的启动行按新会话/新代次落 `boot`/`wake-boot`，不写旧 `bootEpoch`、不被旧
+  `bootRecordedForEpoch` 吞掉。周期推导对持久化序列中排在紧邻重连 `online`/`migrated` 之前的 `wake-boot`
+  （前一序列为 `sleep-enter` 后的 `offline`）兜底确认一次，但 `wake-boot` 与前置 `offline` 之间出现任何边界/中断事件
+  （`session-closed`/`sleep-enter`/`reset`/额外 `offline`/`gap`/`ambiguous` 等）即丢弃不暂存：跨额外断线/重连/reset/边界
+  不偷接。`sleep-enter` 是显式边界，会清空尚未确认的 `wake-boot` 暂存并收口等待唤醒的周期。
   `physicalSleep` 只由设备侧深睡证据推导（本在线段观测到 `sleep-enter` 日志才为 `true`，普通拔插/断线为
   `false`），非物理离线（`nonPhysicalOffline:true`，如烧录窗口中止恢复）以 `non-physical-offline` 收束。
   只有 `sleep-enter` 缺 `wake-boot`、只有 `wake-boot` 缺 `sleep-enter`、或完全无设备侧证据时不增加
@@ -224,8 +228,10 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   `reset` 以 `reset-boundary` 收束前段并开启 `startKind:"reset-restart"` 重启段（`bootEpoch` 只推进一次，
   随后的 `boot` 与 `reset` 共享同一 `bootEpoch`），同样不计深睡唤醒；`resetAfter:"hard"` 的
   `flash` 事件先于 `reset`/`boot` 落盘并与 `reset.bootEpoch` 关联 `flashId`。`session-closed` 是宿主观测
-  边界（`observationBoundary:true`、`reason:"session-closed"`、`offlineAt:null`），不算完整睡眠周期；
-  观测末仍保持打开的周期如实标 `open:true`（`complete:false`），不伪造离线。周期 `complete:true` 需同时满足：
+  边界（闭合当前活动段时 `observationBoundary:true`、`reason:"session-closed"`、`offlineAt:null`），不算完整睡眠周期；
+  若睡眠周期已由物理 `offline` 闭合而仍在等待 `wake-boot`，`session-closed` 同样收口该等待状态，之后新会话的
+  `wake-boot` 不得跨 `session-closed` 确认旧周期或置 `complete`，旧周期保持 `reason:"missing-wake-boot-evidence"`；
+  新会话 `online`/`migrated` 推进新 `bootEpoch` 并开启新的在线段。观测末仍保持打开的周期如实标 `open:true`（`complete:false`），不伪造离线。周期 `complete:true` 需同时满足：
   已确认的设备侧深睡唤醒、完整启动日志（`boot:true`）、真实物理 `offline`、无覆盖周期的 `gap`/`ambiguous`、
   非观测/复位边界；缺 `boot`、缺口（`gap`）、歧义（`ambiguous`）、缺深睡证据时 `complete:false` 并带 `reason`。
   catalog 扫描失败 gap（`catalog-scan-failed`）按区间（`startSeq`/闭合 `seq` 或 open）覆盖其间闭合或进行的周期，

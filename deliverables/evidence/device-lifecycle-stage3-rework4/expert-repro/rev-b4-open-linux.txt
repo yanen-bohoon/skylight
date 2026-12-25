@@ -1,0 +1,5 @@
+PASS B4-1 open期间单条boot: 事件严格online,boot；同一epoch后续boot不重复；ref精确: {"kinds":["online","boot"],"bootCount":1,"ref":{"sessionId":"serial-log-1","at":"2027-01-15T08:00:00.000Z","source":"serial","lineCursor":1,"offsetBytes":0,"rawByteOffset":0},"rawStartsWith":true}
+PASS B4-2 open期间两次flush发boot(先于lineTap挂载): 不丢失不重复, rawByteOffset精确: {"kinds":["online","boot"],"bootCount":1,"ref":{"sessionId":"serial-log-1","at":"2027-01-15T08:00:00.000Z","source":"serial","lineCursor":2,"offsetBytes":52,"rawByteOffset":16},"expectedOffset":16,"txt":"ESP-ROM:esp32s3-20210327\r\nI (2) boot: second during open\r\n"}
+PASS B4-3 open失败(吐了boot后access-denied)清理无漏无重；重试成功会话独立正确: {"badOk":false,"afterFailEvents":[],"okSessionId":"serial-log-2","refFinal":{"sessionId":"serial-log-2","at":"2027-01-15T08:00:00.000Z","source":"serial","lineCursor":1,"offsetBytes":0,"rawByteOffset":0},"finalBoots":[{"sid":"serial-log-2","cursor":1}]}
+PASS B4-4 离线保留open(无online)不产生online/wakeup/boot: {"openOk":false,"events":[]}
+{"suite":"B4","pass":4,"fail":0}

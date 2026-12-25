@@ -1,0 +1,47 @@
+✔ R1-01 B1 普通烧录挂起恢复、resetAfter hard、独立 reset、COM7→COM9 迁移均不增加 wakeups / 不产 missing-offline；flash→reset→boot 顺序与 bootEpoch/flashId 关联正确 (1835.1287ms)
+✔ R1-02 B1 正向对照：设备侧深睡日志 + 离线 + DEEPSLEEP_RESET 计真实唤醒；session-closed 是观测边界不算完整周期 (1302.3417ms)
+✔ R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨帧断行/多字节 UTF-8 均可按 serial_raw_read(byteOffset) 取回该行 (1479.4725ms)
+✔ R3-01 B3 截断/省略启动日志（无 dropped 帧）必须落 gap/unverified，boot 不得 observed，受影响周期 complete:false (503.1809ms)
+✔ R3-02 B3 正向对照：完整启动日志 + 设备侧深睡证据（sleep-enter/offline/DEEPSLEEP_RESET）仍形成 complete:true 周期 (729.6893ms)
+✔ R4-01 B4 会话 open 期间到达的启动日志进入时间线：online→boot 顺序、周期 boot:true、不重复、无 boot-log-missing (1952.3058ms)
+✔ R5-01 非阻断#3 DeviceTimeline：损坏/版本不符报错且不覆盖；query 纯读不写盘；maxDevices 使用实例值 (3.9028ms)
+✔ R6-01 非阻断#4 serial_read 默认 maxBytes=8192（活跃与归档同口径）；MCP 负 sinceSeq/越界 maxBytes 报 tool/invalid-arguments (930.4253ms)
+✔ R7-01 非阻断#5 serial_flash history 使用身份归一口径：小写 PnP 查询在 MCP/stdio/RPC 均命中同一记录 (675.9827ms)
+✔ R8-01 非阻断#6 serial_wait line：ambiguous/aborted/error 先于 afterCursor 扫描拒绝；gaps 使用区间账本 (37.9456ms)
+✔ R9-01 非阻断#2 目录枚举缺口只由下一次成功扫描闭合；dropped-lines 时间线 gap 记录区间值 (1927.6439ms)
+✔ R10-01 非阻断#7 启动证据判据收紧：普通应用日志提及 boot:/ESP-IDF/rst 不算启动证据；报告带 evidenceRefs/flashes 截断标志 (5.7745ms)
+✔ R2-01 首次连接不计唤醒；2s 同 COM 普通拔插与换 COM 迁移无设备侧深睡证据时 physicalSleep:false、wakeups:0、complete:0 且列 unverified (1730.5524ms)
+✔ R2-02 sleep-enter + offline + DEEPSLEEP_RESET：同端口与跨端口迁移都计 1 次真实唤醒、周期 complete、证据引用可回溯；仅单侧证据不计唤醒并列 unverified (3458.4325ms)
+✔ R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeups，flash→reset→boot 的 flashId/bootEpoch 关联保持 (1676.6515ms)
+✔ R2-04 catalog 扫描失败 gap 覆盖离线周期：离线时与重连后周期均 incomplete/unverified，普通日志不提前闭合；dropped-lines gap 区间字段保留 (1999.4414ms)
+✔ R2-05 截断/省略启动日志（行数上限与字符上限，均无 dropped 帧）落 gap/unverified，周期不得 complete（B3-1/B3-2 不回退） (1197.0594ms)
+✔ R2-06 >200 条 FlashRecord 时 flashes 截断到 200 且 flashesTruncated:true（MCP/stdio/RPC/服务直测）；evidenceRefs 512 截断标记保持；MCP 预算不超 (67.445ms)
+✔ R3-01 重连 transport.open() 内同步到达 ROM DEEPSLEEP_RESET：同端口 COM7 计 wakeups:1/complete:1、单条 wake-boot、新 epoch、refs 精确回读 (680.6498ms)
+✔ R3-02 跨端口 COM7→COM9 重连 transport.open() 内同步到达 ROM DEEPSLEEP_RESET：migrated(ep2) 之后单条 wake-boot、计 1/1、refs 精确回读 (681.4794ms)
+✔ R3-03 重连 setSignals({dtr:false,rts:false}) 阶段到达 ROM 横幅：同端口与跨端口均 wakeups:1、complete:1、无重复 wake-boot (1353.5048ms)
+✔ R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presence=offline 收到启动/深睡行先暂存，online 后在新 epoch 落盘且不重复；失败会话残留不带入后续段 (1.4707ms)
+✔ R3-05 纯函数 deriveTimelineCycles：持久化 [offline(ep1), wake-boot(ep1), online/migrated(ep2), boot(ep2)] 确认 1 次唤醒 1 完整周期；online 与 migrated 两种形态均通过 (0.5588ms)
+✔ R3-06 纯函数 deriveTimelineCycles：不误接无关重连 —— T4 中间隔一次无证据断开/重连（sleep-enter→offline→online→offline→online→wake-boot 或跨两次 offline 的前序 wake-boot）均 wakeups:0 (0.5175ms)
+✔ R3-07 重连首次 open 抛 access-denied 且期间吐出 ROM 深睡横幅：失败代次行不残留不重复，第二次 open 成功后只记一组新 epoch boot/wake-boot 且计 1/1 (1210.3729ms)
+✔ R3-08 MCP TOOLS 字节预算不超 12,288 B 且工具数与工具名不增 (0.4346ms)
+✔ R4-01 session-closed 后新会话 open 窗口 ROM 深睡横幅：同端口 COM7 与跨端口 COM7→COM9 均 wakeups:0/complete:0，新会话 boot/wake-boot 归 ep2/新 sessionId 且排在段开启事件之后 (1716.9439ms)
+✔ R4-02 session-closed 后新会话 open 窗口只有普通 boot（无 wake-boot）：新 boot 不丢、旧周期不 complete、wakeups:0 (853.9326ms)
+✔ R4-03 同会话离线重连（不 serial_close）保留 wakeups:1/complete:1 且 wake-boot 归新 epoch（不回退第 3 轮） (679.5571ms)
+✔ R4-04 纯函数 deriveTimelineCycles：sleep-enter 清空 pendingOfflineWake 是活代码；session-closed 前后序均不得确认旧周期；正向仍 1/1 (1.1154ms)
+✔ R4-05 初次 serial_open({waitForDeviceMs}) 首试吐 BOOT+SLEEP 后抛 access-denied、二试成功只吐 BOOT：最终时间线无失败 sleep-enter，随后物理离线 physicalSleep:false (993.6919ms)
+✔ R4-06 初次 serial_open({waitForDeviceMs}) 首试失败吐 BOOT+SLEEP、二试成功也吐 BOOT+SLEEP：成功尝试的 sleep-enter 仍正常记录且仅一条，离线 physicalSleep:true (787.224ms)
+✔ S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证据唤醒 → wakeups:4、cycles.complete:3、逐条可回溯行/字节证据 (2318.9439ms)
+✔ S3-02 上下文变化恢复：按 project+stableId/time/sinceSeq 只取新增；过期/截断显式且 Host 重启后可读 (867.6553ms)
+✔ S3-03 掉电 + COM7→COM9 迁移 + 烧录 + 启动日志串入同一时间线；不同设备不合并，冲突记 ambiguous (1897.6571ms)
+✔ S3-04 关键字等待：行游标/上下文/断线续等/丢行缺口/超时/游标过期正确，且不建会话不写设备；按 EvidenceRef 取回归档 (1439.0623ms)
+✔ S3-05 多设备关联观察：≤8 设备独立时间线、项目隔离无串扰、超限如实拒绝 (1645.451ms)
+✔ S3-06 固件指纹与烧录历史：同 SHA 多次保留、不同 SHA 区分、unknown 保留且不计成功并列 unverified (1681.7183ms)
+✔ S3-07 阶段二 unknown 进入时间线后禁止自动重试端到端闭环；Host 重启后时间线仍可读；旧开关/预算/只读零请求 (983.3232ms)
+ℹ tests 39
+ℹ suites 0
+ℹ pass 39
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 41856.3197

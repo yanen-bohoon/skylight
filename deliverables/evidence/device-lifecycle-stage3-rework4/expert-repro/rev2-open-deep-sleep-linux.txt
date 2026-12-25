@@ -1,0 +1,2 @@
+PASS O2 open期间BOOT+SLEEP均不丢且不增加wakeup，随后offline physicalSleep:true: {"kinds":["online","boot","sleep-enter","offline"],"offSleep":true,"w":0}
+PASS O3 open失败时BOOT+SLEEP不残留，重试成功仅1条boot: {"badOk":false,"afterFailKinds":[],"finalKinds":["online","boot","sleep-enter"]}

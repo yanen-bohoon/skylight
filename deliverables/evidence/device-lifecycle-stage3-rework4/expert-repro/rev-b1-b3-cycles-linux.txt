@@ -1,0 +1,11 @@
+PASS B1-1 首次上线+2s普通拔插(无深睡证据) wakeups==0 & complete==0 & unverified: {"initialWakeups":0,"wakeups":0,"complete":0,"offlinePhysicalSleep":[false]}
+PASS B1-2 普通拔插换端口COM7->COM9(无深睡证据) 不产生complete周期且offline不标physicalSleep:true: {"wakeups":0,"complete":0,"items":[{"startKind":"online","complete":false,"offlineAt":"2027-01-15T08:00:00.000Z"},{"startKind":"migration","complete":false,"offlineAt":null}]}
+PASS B1-3a 烧录挂起恢复/flash resetAfter:hard 不增加wakeups，flash->reset->boot关联正确: {"wPlain":0,"wReset":0,"onlinesAfterPlain":1,"flashIdOk":true,"bootEpoch":2,"postBootEpoch":2}
+PASS B3-1 仅truncated/omitted(无dropped) -> gap:true + unverified boot + boot-log-gap + 周期complete==0: {"bootLog":{"truncated":true,"omittedLines":60,"lost":false,"gap":true,"complete":false},"epoch3Boots":[{"validity":"unverified","reason":"boot-log-truncated"}],"gaps":["boot-log-gap"],"unverifiedKinds":["boot","gap","deep-sleep","deep-sleep","boot-cycle","deep-sleep"],"cyclesComplete":0}
+PASS B3-2 字符上限省略(60长行>16KB, lineCount<200, 无dropped) 同样降级: {"lineCount":39,"omittedLines":21,"truncated":true,"lost":false,"gap":true,"complete":false,"cycleComplete":0}
+PASS NB2-gap catalog扫描失败区间覆盖物理掉线周期: 周期1不应complete:true: {"cycle1AtOffline":{"complete":false,"reason":"catalog-scan-failed"},"afterReconnectCycle1":false,"cycle2Complete":false,"gaps":[{"seq":4,"at":"2027-01-15T08:00:00.000Z","until":"2027-01-15T08:00:00.000Z","reason":"catalog-scan-failed","sessionId":"serial-log-1","port":"COM7","evidenceRefs":[{"sessionId":"serial-log-1","at":"2027-01-15T08:00:00.000Z","source":"serial"},{"sessionId":"serial-log-1","at":"2027-01-15T08:00:00.000Z","source":"serial"}],"open":false,"startSeq":2}]}
+{
+  "suite": "B1-B3",
+  "pass": 6,
+  "fail": 0
+}

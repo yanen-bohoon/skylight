@@ -1,0 +1,28 @@
+[ensure-electron] 已就绪：C:\repo\node_modules\electron\dist\electron.exe
+[ensure-electron] C:\repo\node_modules\electron\dist\electron.exe 缺失或 dist/version 不符，调用 electron/install.js 补齐…
+[ensure-electron] 已就绪：C:\repo\node_modules\electron\dist\electron.exe
+[ensure-electron] 已装版本 45.7.0 ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] C:\repo\node_modules\electron\dist\electron.exe 缺失或 dist/version 不符，调用 electron/install.js 补齐…
+[ensure-electron] 重装失败：已装版本 45.7.0 ≠ 固定 44.12.2
+[ensure-electron] 已就绪：C:\repo\node_modules\electron\dist\electron.exe
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 45.7.0 ≠ 固定 44.12.2，重装 electron@44.12.2…
+[ensure-electron] 命令失败：npm.cmd install --no-save --ignore-scripts electron@44.12.2（错误 ENOENT）
+[ensure-electron] electron 未安装（生产安装或缺 devDependencies），跳过
+[ensure-electron] 请检查网络/代理后重跑：node scripts/ensure-electron.mjs
+[ensure-electron] 已装版本 45.7.0 ≠ 固定 44.12.2，重装 electron@44.12.2…
+✔ 版本一致 + 二进制在 → 不调用安装，结果 ok (2.5549ms)
+✔ dist/version 缺失但包版本对 → 调一次 install.js，装后复验通过 (0.8273ms)
+✔ 已装 45.7.0 / 固定 44.12.2 → npm install --no-save --ignore-scripts electron@44.12.2，旧 dist 不算就绪 (1.8625ms)
+✔ 重装后版本仍不对 → 结果失败，原因含实际版本与固定版本 (1.0866ms)
+✔ node_modules/electron 缺失 → 「未安装…跳过」容忍分支，退出 0 (0.6694ms)
+✔ npm 启动失败（ENOENT）→ 结果失败，文案含命令与错误码，不误报成版本不对 (1.112ms)
+✔ 真实子进程：假工程 + 假 npm.cmd 退出 1 → 子进程真起来、失败文案是命令失败而非版本不对 (119.8375ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 152.5244

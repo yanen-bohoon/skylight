@@ -1,0 +1,49 @@
+[
+  {
+    "target": "COM7",
+    "emitted": [
+      {
+        "signals": {
+          "dtr": false,
+          "rts": false
+        },
+        "state": true
+      }
+    ],
+    "wakeups": 1,
+    "complete": 1,
+    "events": [
+      "1:online(ep1,COM7)",
+      "2:boot(ep1,COM7)",
+      "3:sleep-enter(ep1,COM7)",
+      "4:offline(ep1,COM7)",
+      "5:online(ep2,COM7)",
+      "6:boot(ep2,COM7)",
+      "7:wake-boot(ep2,COM7)"
+    ]
+  },
+  {
+    "target": "COM9",
+    "emitted": [
+      {
+        "signals": {
+          "dtr": false,
+          "rts": false
+        },
+        "state": true
+      }
+    ],
+    "wakeups": 1,
+    "complete": 1,
+    "events": [
+      "1:online(ep1,COM7)",
+      "2:boot(ep1,COM7)",
+      "3:sleep-enter(ep1,COM7)",
+      "4:offline(ep1,COM7)",
+      "5:migrated(ep2,COM9)",
+      "6:boot(ep2,COM9)",
+      "7:wake-boot(ep2,COM9)"
+    ]
+  }
+]
+PASS rev2-wake-on-setsignals 断言包装: wakeups=1/complete=1、setSignals(dtr:false,rts:false) 窗口、单条 wake-boot: [{"target":"COM7","w":1,"c":1,"wakeBoots":["7:wake-boot(ep2,COM7)"]},{"target":"COM9","w":1,"c":1,"wakeBoots":["7:wake-boot(ep2,COM9)"]}]
