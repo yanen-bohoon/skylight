@@ -478,7 +478,15 @@ export class DeviceService {
       observedAt: moment,
       source: `session:${sessionId}`,
     });
-    if (present) return observed;
+    if (present) {
+      // 同一 Channel 重连后权威代次前进（gen2→gen3）：在真实会话观察路径推进该
+      // Channel 的投影代次，后续同 Channel 离线/观测按新代次接受而不是判 future。
+      if (Number.isInteger(generation) && observed.deviceId !== null && observed.deviceId !== undefined) {
+        const device = this.#devices.get(keyOf(project, observed.deviceId));
+        if (device !== undefined) this.#projectionFor(device).advanceGeneration(generation, sessionId);
+      }
+      return observed;
+    }
     // 会话明确处于 offline/ambiguous/error 等不可用轴时，端点保持离线并让设备投影失效。
     const reason = channelState === 'error'
       ? 'session-error'
@@ -582,6 +590,9 @@ export class DeviceService {
       disposers.push(sessions.onSessionPresence((event) => {
         if (!this.#eventGenerationAccepted(sessions, event)) return;
         const sessionId = event.sessionId;
+        if (Number.isInteger(event.generation)) {
+          this.#advanceSessionChannelGeneration(sessionId, event.generation);
+        }
         const interfacePresence = typeof event.interfacePresence === 'string'
           ? event.interfacePresence
           : event.presence;
@@ -607,6 +618,19 @@ export class DeviceService {
     };
     this.#sessionDisposers.push(dispose);
     return dispose;
+  }
+
+  /** 按该会话已跟踪端点的设备推进对应 Channel 的投影代次。 */
+  #advanceSessionChannelGeneration(sessionId, generation) {
+    const tracked = this.#sessionEndpoints.get(sessionId);
+    if (tracked === undefined) return;
+    for (const key of tracked) {
+      const endpoint = this.#endpoints.get(key);
+      if (endpoint === undefined || endpoint.deviceId === null || endpoint.deviceId === undefined) continue;
+      const device = this.#devices.get(keyOf(endpoint.projectKey, endpoint.deviceId));
+      if (device === undefined) continue;
+      this.#projectionFor(device).advanceGeneration(generation, sessionId);
+    }
   }
 
   /** 释放 attachSessionService 注册的监听（组合根收尾用）。 */
@@ -670,11 +694,18 @@ export class DeviceService {
       });
       this.#endpoints.set(keyOf(endpoint.projectKey, endpoint.endpointId), next);
     }
-    this.#projectionFor(device).disconnect({
+    const projection = this.#projectionFor(device);
+    const hasChannel = typeof channelKey === 'string' && channelKey !== '';
+    if (Number.isInteger(generation) && hasChannel) {
+      // 真实断连路径显式推进该 Channel 的投影代次（同 Channel gen2→gen4）；旧代次
+      // 仍由 disconnect 的 generation 门按 stale 丢弃。
+      projection.advanceGeneration(generation, channelKey);
+    }
+    projection.disconnect({
       at: moment,
       reason,
       ...Number.isInteger(generation) ? { generation } : {},
-      ...typeof channelKey === 'string' && channelKey !== '' ? { channelKey } : {},
+      ...hasChannel ? { channelKey } : {},
     });
     return this.deviceState({ scope: resolvedScope, deviceId, now: moment });
   }

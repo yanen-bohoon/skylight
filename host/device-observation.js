@@ -151,7 +151,9 @@ export class StateProjection {
    * 新代次推进当前值；未来代次是协议错误。
    *
    * 传入 channelKey 时按该 Channel 自己的代次比较（旧会话 gen5 不影响新会话 gen1
-   * 的离线断连）；不传时保留设备全局代次比较（直接投影 API/旧调用方）。
+   * 的离线断连）：同 Channel 的权威代次单调前进（重连/再次离线 gen2→3→4）时投影
+   * 推进到新代次并接受写入，只拒绝低于当前代次的迟到/过期事件。不传 channelKey
+   * 时保留设备全局代次比较（直接投影 API/旧调用方），未来代次仍是协议错误。
    */
   #gate(generation, channelKey = undefined) {
     if (generation === undefined || generation === null) return { ok: true };
@@ -161,20 +163,9 @@ export class StateProjection {
     const hasChannel = typeof channelKey === 'string' && channelKey !== '';
     if (hasChannel) {
       const current = this.#channelGenerations.has(channelKey) ? this.#channelGenerations.get(channelKey) : null;
-      if (current === null) {
-        this.#channelGenerations.set(channelKey, generation);
-        return { ok: true };
-      }
-      const verdict = generationVerdict(current, generation);
-      if (verdict.ok) {
-        this.#channelGenerations.set(channelKey, generation);
-        return { ok: true };
-      }
-      if (verdict.stale) return { ok: false, stale: true };
-      throw new DeviceModelError(
-        'device/invalid',
-        `future generation ${generation} cannot write current projection (current ${current})`,
-      );
+      if (current !== null && generation < current) return { ok: false, stale: true };
+      this.#channelGenerations.set(channelKey, generation);
+      return { ok: true };
     }
     if (this.#generation === null) {
       this.#generation = generation;

@@ -278,7 +278,7 @@ test('G2 real path: close generation is captured before close increments; old cl
   await service.dispose();
 });
 
-test('G2 real path: future generation line/presence is rejected while real offline at current generation is kept', async () => {
+test('G2 real path: line events use registry authority generation while real offline at current generation is kept', async () => {
   const { events, service, evidence, session } = makeHarness({ initialGeneration: 1 });
   const opened = await service.open({
     path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT,
@@ -286,16 +286,26 @@ test('G2 real path: future generation line/presence is rejected while real offli
   const id = opened.getInfo().id;
   assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 2);
   assert.deepEqual(events.map((event) => event.kind), ['online']);
+  const lineEvents = [];
+  service.onLine((event) => lineEvents.push({
+    text: event.line?.text,
+    generation: event.generation,
+    authorityNow: service.channelGenerationOf(id),
+  }));
 
-  // 会话对外报告未来代次 99，但权威代次仍为 2：日志行协议错误必须丢弃。
+  // 会话对外报告伪代次 99，但行事件一律按注册表权威代次 2 落盘（不能把会话
+  // 实时 generation 当成观测事件代次，否则会被证据层 future 门丢弃或伪造新代次）。
   session().generation = 99;
   session().emitLines(['ESP-ROM:esp32s3-20210327']);
-  assert.deepEqual(events.map((event) => event.kind), ['online'], '未来代次日志行不得写入时间线');
+  assert.equal(lineEvents.length, 1);
+  assert.equal(lineEvents[0].generation, 2, '行事件代次取注册表权威 entry.generation');
+  assert.equal(lineEvents[0].authorityNow, 2);
+  assert.deepEqual(events.map((event) => event.kind), ['online', 'boot']);
 
-  // 回到当前代次 2 的真实离线帧：必须被接受，不能被未来代次污染后当陈旧事件丢掉。
+  // 回到当前代次 2 的真实离线帧：必须被接受，不能被伪代次污染后当陈旧事件丢掉。
   session().generation = 2;
   session().emitState({ state: 'waiting-device', generation: 2 });
-  assert.deepEqual(events.map((event) => event.kind), ['online', 'offline']);
+  assert.deepEqual(events.map((event) => event.kind), ['online', 'boot', 'offline']);
 
   await evidence.dispose();
   await service.dispose();
@@ -546,5 +556,204 @@ test('G2 real path: probe executed then generation change reports executed:true 
   assert.equal(result.error.details?.reason, 'post-start-generation-mismatch');
   assert.ok(calls.some((call) => call.args.includes('chip_id')), 'probe 必须实际调用 esptool');
   assert.equal(calls.some((call) => call.args.includes('erase_flash')), false, '失配后不得继续擦写');
+  await service.dispose();
+});
+
+
+async function waitUntil(predicate, timeoutMs = 3000, label = 'condition') {
+  const started = Date.now();
+  for (;;) {
+    if (await predicate()) return;
+    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+}
+
+test('G2 real path: same-session gen2 offline -> gen3 reconnect -> gen4 offline updates axes and listDevices stays healthy', async () => {
+  const transports = [];
+  let failOpen = false;
+  const service = new SerialLogService({
+    createSession: (options) => new SerialSession({
+      ...options,
+      resolvePort: async () => ({ path: 'COM7' }),
+      transportFactory: () => {
+        const transport = new G2Transport({ failOpen });
+        transports.push(transport);
+        return transport;
+      },
+    }),
+    now: () => T0,
+    discoveryScanIntervalMs: 0,
+  });
+  const devices = createDeviceService({ now: () => T0 });
+  devices.addDevice({
+    projectKey: PROJECT, deviceId: 'board-g2', alias: 'G2',
+    identityEvidence: [{ kind: 'device-identity', value: STABLE, source: 'test', observedAt: T0 }],
+    createdAt: T0,
+  });
+  const dispose = devices.attachSessionService(service);
+  const opened = await service.open({
+    path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT, reconnectDelaysMs: [10],
+  });
+  const id = opened.getInfo().id;
+  const bindAndObserve = () => {
+    const listed = service.listSessions({ scope: GLOBAL_SCOPE });
+    const current = listed.find((item) => item.id === id) ?? listed[0];
+    const endpoint = devices.observeSession({ projectKey: PROJECT, session: current, at: T0 });
+    devices.bindDevice({
+      scope: SCOPE, deviceId: 'board-g2', endpointIds: [endpoint.endpointId], userConfirmed: true, at: T0,
+    });
+    devices.observeAxis({
+      scope: SCOPE, deviceId: 'board-g2', axis: 'target', value: 'reachable',
+      source: 'probe', observedAt: T0, ttlMs: 600000,
+    });
+  };
+  bindAndObserve();
+  let state = devices.deviceState({ scope: SCOPE, deviceId: 'board-g2', now: T0 });
+  assert.equal(state.binding, 'confirmed');
+  assert.equal(state.axes.target.value, 'reachable');
+
+  // 首次掉线 gen2：同 Channel 投影按权威代次失效六轴。
+  failOpen = true;
+  transports[0].emitClose();
+  await waitUntil(() => opened.getState() === 'waiting-device', 2000, 'first offline');
+  assert.equal(opened.getGeneration(), 2);
+  state = devices.deviceState({ scope: SCOPE, deviceId: 'board-g2', now: T0 });
+  assert.equal(state.binding, 'offline');
+  assert.equal(state.axes.target.value, 'unknown', '首次掉线 gen2 后 target 轴必须失效');
+  assert.equal(state.endpoints.every((endpoint) => endpoint.binding === 'offline'), true);
+
+  // 重连 gen3：重新观察在线会话与 target=reachable。
+  failOpen = false;
+  await waitUntil(() => opened.getState() === 'connected' && opened.getGeneration() === 3, 3000, 'reconnect gen3');
+  bindAndObserve();
+  state = devices.deviceState({ scope: SCOPE, deviceId: 'board-g2', now: T0 });
+  assert.equal(state.binding, 'confirmed');
+  assert.equal(state.axes.target.value, 'reachable', '重连 gen3 后 target 轴恢复 reachable');
+
+  // 二次掉线 gen4：同一 Channel 代次继续前进，必须推进投影并失效六轴，不能抛 future。
+  failOpen = true;
+  transports.at(-1).emitClose();
+  await waitUntil(() => opened.getState() === 'waiting-device' && opened.getGeneration() === 4, 2000, 'second offline gen4');
+  state = devices.deviceState({ scope: SCOPE, deviceId: 'board-g2', now: T0 });
+  assert.equal(state.binding, 'offline');
+  assert.equal(state.endpoints.every((endpoint) => endpoint.binding === 'offline'
+    && endpoint.reachability === 'offline' && endpoint.present === false), true);
+  assert.equal(state.axes.target.value, 'unknown', '二次掉线 gen4 后 target 轴必须更新为 unknown');
+
+  let listed;
+  assert.doesNotThrow(() => {
+    listed = devices.listDevices({ scope: SCOPE, sessions: service.listSessions({ scope: GLOBAL_SCOPE }), now: T0 });
+  });
+  assert.equal(listed.devices.length, 1);
+  assert.equal(listed.devices[0].binding, 'offline');
+  assert.equal(listed.devices[0].axes.target.value, 'unknown');
+
+  dispose();
+  await service.dispose();
+});
+
+test('G2 real path: close flushes pre-close tail boot line with authority generation before increment', async () => {
+  const transports = [];
+  const service = new SerialLogService({
+    createSession: (options) => new SerialSession({
+      ...options,
+      resolvePort: async () => ({ path: 'COM7' }),
+      transportFactory: () => {
+        const transport = new G2Transport();
+        transports.push(transport);
+        return transport;
+      },
+    }),
+    now: () => T0,
+    discoveryScanIntervalMs: 0,
+  });
+  const events = [];
+  const timeline = {
+    appendBestEffort(projectKey, deviceId, input) {
+      events.push({ ...input, kind: input.kind });
+      return { ok: true, event: input };
+    },
+    async flush() {},
+  };
+  const evidence = new DeviceEvidenceService({ timeline, sessions: service, now: () => T0 });
+  const lineEvents = [];
+  let sessionRef = null;
+  service.onLine((event) => lineEvents.push({
+    text: event.line?.text,
+    generation: event.generation,
+    liveGeneration: sessionRef?.getGeneration?.() ?? null,
+    authorityNow: service.channelGenerationOf(event.sessionId),
+  }));
+  const opened = await service.open({
+    path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT,
+  });
+  sessionRef = opened;
+  const id = opened.getInfo().id;
+  assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 1);
+  assert.deepEqual(events.map((event) => event.kind), ['online']);
+  transports[0].dataListener?.(Buffer.from('ESP-ROM:esp32s3-20210327'));
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  await service.close(id, { scope: GLOBAL_SCOPE });
+  const bootLine = lineEvents.find((event) => event.text === 'ESP-ROM:esp32s3-20210327');
+  assert.ok(bootLine, 'close 前未换行的尾巴行必须被冲刷出来');
+  assert.equal(bootLine.generation, 1, '尾巴行代次取注册表权威，不能是 close 内部 +1 后的 2');
+  assert.equal(bootLine.liveGeneration, 1, '尾巴行必须在 close 递增 generation 之前冲刷');
+  assert.equal(bootLine.authorityNow, 1);
+  assert.deepEqual(events.map((event) => event.kind), ['online', 'boot', 'session-closed']);
+  await evidence.dispose();
+  await service.dispose();
+});
+
+test('G2 real path: transport loss flushes pre-loss boot line with authority generation before offline', async () => {
+  const transports = [];
+  const service = new SerialLogService({
+    createSession: (options) => new SerialSession({
+      ...options,
+      resolvePort: async () => ({ path: 'COM7' }),
+      transportFactory: () => {
+        const transport = new G2Transport();
+        transports.push(transport);
+        return transport;
+      },
+    }),
+    now: () => T0,
+    discoveryScanIntervalMs: 0,
+  });
+  const events = [];
+  const timeline = {
+    appendBestEffort(projectKey, deviceId, input) {
+      events.push({ ...input, kind: input.kind });
+      return { ok: true, event: input };
+    },
+    async flush() {},
+  };
+  const evidence = new DeviceEvidenceService({ timeline, sessions: service, now: () => T0 });
+  const lineEvents = [];
+  let sessionRef = null;
+  service.onLine((event) => lineEvents.push({
+    text: event.line?.text,
+    generation: event.generation,
+    liveGeneration: sessionRef?.getGeneration?.() ?? null,
+    authorityNow: service.channelGenerationOf(event.sessionId),
+  }));
+  const opened = await service.open({
+    path: 'COM7', baudRate: 115200, stableId: STABLE, projectKey: PROJECT, reconnectDelaysMs: [500],
+  });
+  sessionRef = opened;
+  const id = opened.getInfo().id;
+  assert.equal(service.operationBindingOf(id, { scope: GLOBAL_SCOPE }).generation, 1);
+  transports[0].dataListener?.(Buffer.from('ESP-ROM:esp32s3-20210327\n'));
+  transports[0].emitClose();
+  await waitUntil(() => opened.getState() === 'waiting-device', 2000, 'loss offline');
+  const bootLine = lineEvents.find((event) => event.text === 'ESP-ROM:esp32s3-20210327');
+  assert.ok(bootLine, '掉线前行必须保留');
+  assert.equal(bootLine.generation, 1, '掉线前缓冲行代次取注册表权威，不能是掉线 +1 后的 2');
+  assert.equal(bootLine.liveGeneration, 1, '掉线前缓冲行必须在掉线递增 generation 之前冲刷');
+  assert.equal(bootLine.authorityNow, 1);
+  assert.equal(lineEvents.every((event) => event.generation === 1), true, '掉线前触发的缓冲行都必须带权威代次');
+  assert.deepEqual(events.map((event) => event.kind), ['online', 'boot', 'offline']);
+  await evidence.dispose();
   await service.dispose();
 });

@@ -655,6 +655,31 @@ test('G2 observation: StateProjection drops stale-generation observations, rejec
   assert.equal(projection.axis('target', { now }).value, 'reachable');
 });
 
+test('G2 observation: per-Channel projection advances on higher authoritative generation and only rejects stale', () => {
+  let now = T0;
+  const projection = new StateProjection({ now: () => now });
+  projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 2, channelKey: 'ch1',
+  });
+  // 同一 Channel 重连/二次离线：权威代次 2→4 必须推进投影而不是抛 future。
+  const advanced = projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 4, channelKey: 'ch1',
+  });
+  assert.equal(advanced.value, 'reachable');
+  assert.equal(projection.currentGeneration('ch1'), 4);
+  // 只拒低于当前代次的迟到事件。
+  now += 1000;
+  const stale = projection.disconnect({ at: now, reason: 'stale-close', generation: 3, channelKey: 'ch1' });
+  assert.equal(stale.axes.target.value, 'reachable', '低于当前 Channel 代次的断连必须丢弃');
+  const current = projection.disconnect({ at: now, reason: 'offline', generation: 4, channelKey: 'ch1' });
+  assert.equal(current.axes.target.value, 'unknown');
+  // 另一 Channel 独立比较：不会把 ch1 的代次当成 ch2 的当前代次。
+  projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 1, channelKey: 'ch2',
+  });
+  assert.equal(projection.currentGeneration('ch2'), 1);
+});
+
 test('G2 observation: stale-generation invalidate/disconnect cannot clear the current axes', () => {
   let now = T0;
   const projection = new StateProjection({ now: () => now });

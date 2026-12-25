@@ -1314,6 +1314,10 @@ export class SerialSession {
     this.#manualClose = true;
     this.#closing = true;
     this.#suspendedForFlash = false;
+    // 先把未换行的尾巴行与已缓冲的增量 data 帧按旧代次冲刷，再推进 generation：
+    // close 前到达的 boot 行等不能以 authority+1 落盘并被证据层 future 门丢弃。
+    this.#flush();
+    this.#flushDataFrame();
     this.#generation += 1;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
@@ -1326,7 +1330,6 @@ export class SerialSession {
       return;
     }
 
-    this.#flush();
     const closingGeneration = this.#generation;
     try {
       await this.#releaseTransport();
@@ -2006,13 +2009,16 @@ export class SerialSession {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     this.#lastLossCause = 'transport-closed';
 
+    // 掉线前已到达的行/未换行尾巴先按旧代次落盘并冲刷，再推进 generation 与发离线帧；
+    // 否则这些行会带 authority+1 被证据层 future 门丢弃。
+    this.#flush();
+    this.#flushDataFrame();
     this.#generation += 1;
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    this.#flush();
 
     const transport = this.#transport;
     this.#transport = null;

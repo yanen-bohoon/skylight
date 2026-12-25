@@ -2738,7 +2738,12 @@ export class SerialLogService {
       reachability: axes?.reachability ?? null,
       interfacePresence: presence,
       channelState: axes?.state ?? null,
-      generation: info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null),
+      // 行事件/结束帧/状态事件的代次一律取注册表/Channel 权威 entry.generation：
+      // 关闭或掉线时 session 自身可能已先递增 generation 取消在飞任务，不能拿实时
+      // info.generation 落盘（否则尾行会以 authority+1 被证据层 future 门丢弃）。
+      generation: Number.isInteger(resolvedEntry?.generation)
+        ? resolvedEntry.generation
+        : (info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null)),
       attempt: typeof session?.getAttempt === 'function' ? session.getAttempt() : null,
       lineCursor: Number.isInteger(stats?.totalLines) ? stats.totalLines : null,
       raw,
@@ -2889,7 +2894,9 @@ export class SerialLogService {
       }
       if (frame.type === 'dropped') {
         if (this.#sessionGapListeners.size === 0) return;
-        const typedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+        // 每次按当前注册表解析权威 entry（subscribe 时捕获的 entry 代次停留在打开前，
+        // 不能拿来给行事件代次）。
+        const typedEntry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE }) ?? entry ?? null;
         const detail = this.#timelineDetailOf(sessionId, session, typedEntry ?? undefined);
         if (detail.stableId === null) return;
         // 区间账本：frame.total / frame.archivedLines 是会话累计值，这里按每会话基线做差，
@@ -2922,7 +2929,7 @@ export class SerialLogService {
       // 只消费增量 data 帧；订阅时的 snapshot 是 attach 之前的历史窗口（其游标 <= 初始游标），跳过以免重复。
       const lines = Array.isArray(frame.lines) ? frame.lines : [];
       let cursor = this.#lineCursors.get(sessionId) ?? 0;
-      const typedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+      const typedEntry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE }) ?? entry ?? null;
       for (const line of lines) {
         cursor += 1;
         this.#emitLine(sessionId, line, cursor, { session, entry: typedEntry ?? undefined });
