@@ -21,6 +21,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: '24.x'
@@ -35,8 +36,7 @@ jobs:
         shell: bash
         run: |
           if [ -f scripts/debug-five/budget.mjs ]; then
-            node scripts/debug-five/budget.mjs --json > budget.json
-            node -e "const r = require('./budget.json'); if (!(r.totalBytes <= r.limitBytes)) { console.error('budget exceeded:', r.totalBytes, '>', r.limitBytes); process.exit(1); } console.log('budget ok:', r.totalBytes, '<=', r.limitBytes);"
+            node scripts/debug-five/budget.mjs --json | node -e "let s=''; process.stdin.on('data', d => s += d).on('end', () => { const r = JSON.parse(s); if (!(r.totalBytes <= r.limitBytes)) { console.error('budget exceeded:', r.totalBytes, '>', r.limitBytes); process.exit(1); } console.log('budget ok:', r.totalBytes, '<=', r.limitBytes); });"
           else
             echo "scripts/debug-five/budget.mjs not present; skipping"
           fi
