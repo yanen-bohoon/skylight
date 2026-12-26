@@ -29,6 +29,8 @@ import { DEBUG_ROWS } from '../host/debug-tool-actions.js';
 import { INTERNAL_ACTION_NAMES } from '../host/device-actions.js';
 import { RAW_BIN_FILE } from '../host/raw-log.js';
 import { ACTION_PARAMS } from '../host/actions.js';
+import { TIMELINE_EVENT_KINDS, DeviceTimelineStore } from '../host/device-timeline.js';
+import { EVENT_KINDS } from '../host/devsession-contract.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 
 /**
@@ -202,7 +204,7 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
  */
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
-const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', 'sessionOfRole', 'entries', 'byRole', 'advanceChannelGeneration']);
+const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', 'sessionOfRole', 'entries', 'byRole', 'advanceChannelGeneration', 'resolveByWorkspace', 'resolveByTarget', 'channelsOfWorkspace']);
 /**
  * 免 scope 检查的方法：**已授权**的方法与没有 scope 可带的改写法。
  *
@@ -212,7 +214,7 @@ const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', '
  */
 const REGISTRY_SCOPE_EXEMPT = Object.freeze([
   // 改写法：没有 scope 可带（写的是「加一个」还是「删这个 id」）。
-  'add', 'remove', 'clear', 'uniqueId',
+  'add', 'addChannel', 'remove', 'clear', 'uniqueId',
   // 名字与兜底序号是运行期内存、按 id 存取，与 entry/meta 一样不参与作用域过滤
   // （§3.1 归属说明 B6）。`nameOf(id)` 为什么必须在这里而不是 LOOKUPS：它的签名
   // 里没有 scope 位，硬塞一个也没人会读，塞了反而让守卫看起来「查过了」。
@@ -699,4 +701,68 @@ test('architecture: ssh.open opens sessions only through the assembly service', 
   const found = secondDoors.filter((needle) => source.includes(needle));
   assert.deepEqual(found, [], 'the action layer must not pick between the profile service and the session service');
   assert.ok(source.includes('connect.open(request)'), 'every open goes through the one assembly entry');
+});
+
+test('G5 single writer sources: timeline, flash records, audit, and archive bytes have one authority', () => {
+  // ① 生产代码只有 device-evidence.js 调用 DeviceTimelineStore.append/appendBestEffort 写事实；
+  //    唯一构造 DeviceTimelineStore 的地方是 host/device-timeline.js 的工厂。
+  const timelineWriters = [];
+  const archiveWriters = [];
+  const flashStoreWriters = [];
+  const hostAuditFileWriters = [];
+  for (const file of hostFiles()) {
+    const relative = relOf(file);
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    if (relative !== 'host/device-evidence.js' && /\.(?:timeline|deviceTimeline)\s*\??\.\s*(?:append|appendBestEffort)\s*\(/.test(source)) {
+      // 服务私有 #timeline 字段名不是 .timeline，只命中外部对象属性访问。
+      timelineWriters.push(relative);
+    }
+    if (/new\s+ChannelArchiveWriter\s*\(/.test(source) && relative !== 'host/log-archive.js') {
+      archiveWriters.push(relative);
+    }
+    if (/new\s+FlashRecordStore\s*\(/.test(source) && relative !== 'host/flash-records.js') {
+      flashStoreWriters.push(relative);
+    }
+    if (relative !== 'host/host-audit.js' && relative !== 'host/ssh-storage.js' && source.includes('host-audit.json')) {
+      hostAuditFileWriters.push(relative);
+    }
+  }
+  assert.deepEqual(timelineWriters, [], '除 DeviceEvidenceService 外没有模块调用时间线 append');
+  assert.deepEqual(archiveWriters, [], 'ChannelArchiveWriter 只在 log-archive.js 工厂里构造（组合根在 app/）');
+  assert.deepEqual(flashStoreWriters, [], 'FlashRecordStore 只在 flash-records.js 工厂里构造');
+  assert.deepEqual(hostAuditFileWriters, [], 'host-audit.json 文件名只由 host-audit.js 声明，生产其它模块不直写');
+
+  // ② FlashTool 只经 DeviceEvidenceService 的授权入口提交 flash/reset/bootLog 事实，不拿 DeviceTimelineStore。
+  const flashToolSource = stripJsComments(readFileSync(path.join(ROOT, 'host/flash-tool.js'), 'utf8'));
+  assert.equal(/\.append(?:BestEffort)?\s*\(/.test(flashToolSource.replace(/records\.appendBestEffort/g, '')), false,
+    'FlashTool 除 records.appendBestEffort 外不调用任何 append/appendBestEffort');
+  assert.equal(flashToolSource.includes('DeviceTimelineStore'), false);
+  assert.ok(flashToolSource.includes('timeline.recordFlashResult') && flashToolSource.includes('timeline.recordResetResult'));
+
+  // ③ 派生报告 kind（boot-cycle / deep-sleep）绝不进入事实白名单或 Event.kind。
+  assert.equal(TIMELINE_EVENT_KINDS.includes('boot-cycle'), false);
+  assert.equal(TIMELINE_EVENT_KINDS.includes('deep-sleep'), false);
+  assert.equal(EVENT_KINDS.includes('boot-cycle'), false);
+  assert.equal(EVENT_KINDS.includes('deep-sleep'), false);
+
+  // ④ 时间线写入口与 HostEvents / 动作面隔离：host-events.js / actions.js / device-actions.js 不写时间线存储。
+  for (const rel of ['host/host-events.js', 'host/actions.js', 'host/device-actions.js', 'host/device-service.js']) {
+    const source = stripJsComments(readFileSync(path.join(ROOT, rel), 'utf8'));
+    assert.equal(source.includes('appendBestEffort') && source.includes('timeline'), false, `${rel} 不直写时间线`);
+  }
+});
+
+test('G5 derived report kinds never enter timeline store even via direct write or replay', async () => {
+  const writes = [];
+  const store = new DeviceTimelineStore({
+    documentStore: {
+      read: async () => ({ version: 1, nextSeq: 1, devices: [], evictedDevices: [] }),
+      write: async (doc) => { writes.push(JSON.parse(JSON.stringify(doc))); },
+    },
+    now: () => 1_800_000_000_000,
+  });
+  await assert.rejects(store.append('proj-g5', 'board-1', { kind: 'boot-cycle', at: 1_800_000_000_000 }), /kind/);
+  await assert.rejects(store.append('proj-g5', 'board-1', { kind: 'deep-sleep', at: 1_800_000_000_000 }), /kind/);
+  assert.equal(writes.length, 0, '派生 kind 一次写盘都不发生');
+  assert.equal(EVENT_KINDS.length > 0, true);
 });

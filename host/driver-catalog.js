@@ -30,7 +30,7 @@ export const DRIVERS = Object.freeze([
   projectRegistryDriver,
   // owner 2026-12-23：serial.configure 的壳入口（action: null，entries: ['shell']）。
   serialConfigureDriver,
-  // 明确壳能力表：SSH 档案列表与守卫快照只读入口（旧 RETIRED 11 名已删除）。
+  // 明确壳能力表：SSH 档案列表与守卫快照只读入口。
   shellSshDriver,
   // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
 ]);

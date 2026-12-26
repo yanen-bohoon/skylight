@@ -57,6 +57,9 @@ function passthrough(request) {
   for (const name of BOUNDED_OPTIONS) {
     if (request[name] !== undefined) options[name] = request[name];
   }
+  for (const name of ['workspaceDevSessionId', 'targetDeviceId']) {
+    if (request[name] !== undefined) options[name] = request[name];
+  }
   return options;
 }
 

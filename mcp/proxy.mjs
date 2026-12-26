@@ -257,6 +257,7 @@ export function createHostLink({
   argv = process.argv.slice(2),
   env = process.env,
   pid = process.pid,
+  initialLink = null,
 } = {}) {
   const paths = resolveLockPaths({ directory });
   const pipePath = pipe ?? paths.pipe;
@@ -646,6 +647,18 @@ export function createHostLink({
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
+    /** 直连已运行 Host 的入口（子进程测试/诊断用）：跳过发现与拉起，仍走项目令牌注册。 */
+    primeLink(target) {
+      link = linkOf({
+        url: target.url,
+        token: target.token,
+        pid: target.pid ?? pid,
+        protocol: target.protocol ?? PROTOCOL_VERSION,
+        devSessionModelVersion: target.devSessionModelVersion ?? DEV_SESSION_MODEL_VERSION,
+      });
+      if (link !== null) connectedOnce = true;
+      return link !== null;
+    },
   });
 }
 
@@ -796,18 +809,46 @@ export function createStdioServer({
   return { handle, done: new Promise((resolve) => { waiting.push(resolve); settleIfIdle(); }) };
 }
 
+/**
+ * 子进程 stdio 代理入口（供 G5 契约测试与子进程模式共用）：
+ * 支持 `--url=http://127.0.0.1:<port> --root-token=<token>` 直连已运行的 Host（跳过管道发现/拉起），
+ * 同样走 `createStdioServer` + `createHostLink` + `client.rpc` / `client.mcp`。
+ */
+export async function runStdioProxyProcess({
+  input = process.stdin,
+  output = process.stdout,
+  stderr = process.stderr,
+  env = process.env,
+  argv = process.argv.slice(2),
+} = {}) {
+  const argValue = (name) => {
+    const index = argv.indexOf(name);
+    return index !== -1 ? argv[index + 1] : undefined;
+  };
+  const url = argValue('--url') ?? env.SKYLIGHT_MCP_HOST_URL ?? null;
+  const rootToken = argValue('--root-token') ?? env.SKYLIGHT_MCP_ROOT_TOKEN ?? null;
+  const pid = Number(argValue('--pid') ?? env.SKYLIGHT_MCP_HOST_PID ?? process.pid);
+  const host = createHostLink({ env });
+  if (url && rootToken && typeof host.primeLink === 'function') {
+    host.primeLink({ url, token: rootToken, pid });
+  }
+  const server = createStdioServer({ host, input, output, stderr });
+  server.done.then(() => { process.exitCode = 0; }, (error) => {
+    stderr.write(`${errorMessage(error)}\n`);
+    process.exitCode = 1;
+  });
+  return server;
+}
+
 const invokedDirectly = process.argv[1] !== undefined
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (invokedDirectly) {
-  const server = createStdioServer({ host: createHostLink() });
-  // stdin 结束且响应写完后退出：池化的 HTTP keep-alive socket 不得把代理拖住。
-  const finish = (code) => {
-    process.exitCode = code;
-    process.stdout.write('', () => process.exit(code));
-  };
-  server.done.then(() => finish(0), (error) => {
-    console.error(errorMessage(error));
-    finish(1);
+  runStdioProxyProcess().then((server) => {
+    server.done.then(() => process.exit(0), () => process.exit(1));
+  }).catch((error) => {
+    process.stderr.write(`${errorMessage(error)}\n`);
+    process.exit(1);
   });
 }
+

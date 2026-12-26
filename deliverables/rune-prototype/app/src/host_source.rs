@@ -114,7 +114,7 @@ impl SessionInfo {
     }
 }
 
-/// R5 §5：`ports.list` 的单个端口（Host `serial-port-catalog.js` 形状的只读子集）。
+/// R5 §5：`shell.ports` 的单个端口（Host `serial-port-catalog.js` 形状的只读子集）。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortInfo {
     pub path: String,
@@ -126,7 +126,7 @@ pub struct PortInfo {
     pub in_use: bool,
 }
 
-/// 解析 `ports.list` 的 `value.ports`（无参数动作；只读枚举，不打开任何端口）。
+/// 解析 `shell.ports` 的 `value.ports`（无参数动作；只读枚举，不打开任何端口）。
 pub(crate) fn parse_ports(value: &Json) -> Vec<PortInfo> {
     let Some(rows) = value.get("ports").and_then(Json::as_array) else {
         return Vec::new();
@@ -349,7 +349,7 @@ pub enum HostEvent {
     },
     /// B6：`devices.list` 只读投影（壳专用；无任何调试动作调用）。
     DeviceList { json: Json, at: f64 },
-    /// R5 §5：`ports.list` 的原始信封结果（只读端口目录）。
+    /// R5 §5：`shell.ports` 的原始信封结果（只读端口目录）。
     Ports { request_id: u64, outcome: Result<Json, RpcFailure> },
     /// 项目注册表列表结果（壳专用 `projects.list`）。
     ProjectsList { request_id: u64, outcome: Result<Vec<ProjectInfo>, RpcFailure> },
@@ -447,7 +447,7 @@ pub(crate) enum HostCommand {
     Retry { session_id: String },
     /// B6：历史/归档只读请求（经独立单槽线程，不阻塞输入/会话命令）。
     B6(B6Request),
-    /// R5 §5：新建会话打开期间的端口目录轮询（只读 `ports.list`，独立线程）。
+    /// R5 §5：新建会话打开期间的端口目录轮询（只读 `shell.ports`，独立线程）。
     PortsList { request_id: u64 },
     /// 项目注册表查询/创建/重命名（壳专用，经独立单槽线程，不阻塞会话命令）。
     ProjectsList { request_id: u64 },
@@ -3157,7 +3157,7 @@ mod readonly_guard {
         assert!(error.contains("只读守卫"), "写动作必须在发起连接前被拒绝，实际：{error}");
     }
 
-    /// R5 §5 现场验证：对真实运行中的 Host 调 `ports.list`，再用 Rune 的生产解析路径
+    /// R5 §5 现场验证：对真实运行中的 Host 调 `shell.ports`，再用 Rune 的生产解析路径
     /// `parse_ports` 读回。默认忽略；验证时传 `R5_HOST_URL`/`R5_HOST_TOKEN` 后跑
     /// `cargo test -- --ignored live_ports_list`。
     #[test]

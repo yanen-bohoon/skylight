@@ -9,6 +9,8 @@
  * 换成「长度 + sha256 前 12 位」，所以这里整条交过去也写不进文件。
  */
 
+import { GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
+
 export const GUARD_BLOCKED_CODE = 'terminal/command-blocked';
 
 /** 与 `ssh-terminal-session.js` 的 blocked 错误同一句提示（给能跑这条命令的人类）。 */
@@ -91,12 +93,24 @@ export async function recordGuardBlock(ctx, { action, sessionId, rule, command }
     },
     sessionId,
     sessionType: 'ssh',
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== ''
-      ? { project: ctx.scope.projectKey }
-      : {},
+    ...(guardAuditProject(ctx, sessionId) === null ? {} : { project: guardAuditProject(ctx, sessionId) }),
     action,
     outcome: 'blocked',
     code: GUARD_BLOCKED_CODE,
     details: { rule: rule.id, usage: rule.usage, command },
   });
+}
+
+function guardAuditProject(ctx, sessionId) {
+  const direct = ctx?.scope?.projectKey ?? ctx?.params?.projectKey ?? null;
+  if (typeof direct === 'string' && direct.trim() !== '' && direct.trim() !== 'uncategorized') {
+    try { return resolveProjectKey(direct); } catch { /* 试会话归属 */ }
+  }
+  try {
+    const listed = ctx?.services?.sessions?.listSessions?.({ scope: GLOBAL_SCOPE });
+    const found = Array.isArray(listed) ? listed.find((item) => item?.id === sessionId) : null;
+    const project = found?.project ?? found?.projectKey ?? null;
+    if (typeof project === 'string' && project !== 'uncategorized') return resolveProjectKey(project);
+  } catch { /* 不写无项目审计 */ }
+  return null;
 }

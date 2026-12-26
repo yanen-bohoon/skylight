@@ -93,7 +93,7 @@ function serialEntry(client = PANEL_CLIENT, overrides = {}) {
     client,
     sessionId: 'serial-log-7',
     sessionType: 'serial',
-    project: 'uncategorized',
+    project: 'project-a',
     action: 'serial.open',
     outcome: 'succeeded',
     // `code` / `details` 是必写的两个键（可选值）：审计的用处正是"这条为什么失败/

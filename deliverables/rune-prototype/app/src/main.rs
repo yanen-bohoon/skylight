@@ -359,7 +359,7 @@ struct State {
     new_session_modal: bool,
     new_session_modal_type: u8,
     ns_seq: u64,
-    /// R5 §5：新建会话打开期间每 1500ms 拉一次 `ports.list` 的本机串口目录。
+    /// R5 §5：新建会话打开期间每 1500ms 拉一次 `shell.ports` 的本机串口目录。
     ports: Vec<host_source::PortInfo>,
     ports_seq: u64,
     ports_poll_at: f64,
@@ -2250,7 +2250,7 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             }
         }
     }
-    // R5 §5：新建会话卡/480 模态的串口步骤打开期间，每 1500ms 请求一次 `ports.list`。
+    // R5 §5：新建会话卡/480 模态的串口步骤打开期间，每 1500ms 请求一次 `shell.ports`。
     let serial_draft_ports = (s.new_session_open && s.new_session_stage == 1)
         || (s.new_session_modal && s.new_session_modal_type == 0);
     if s.host_mode && serial_draft_ports && s.host_cmd.is_some() && startup::can_operate(s) {

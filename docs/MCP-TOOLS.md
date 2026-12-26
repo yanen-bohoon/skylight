@@ -967,7 +967,7 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `additionalProperties:false`），由 `DEBUG_FIVE_TOOL_ACTIONS`（`debug_control` 复用
 `DEBUG_CONTROL_ACTIONS`）单一同源生成；`maxPauseMs` 等
 参数只出现在适用分支（如 `capture`），不再在顶层误导其他 action。经描述压缩与 18KB 守卫
-落地后，`JSON.stringify(TOOLS)` 实测为 **18,205 B / 18,432 B（余 227 B，17 个工具）**；
+落地后，`JSON.stringify(TOOLS)` 实测为 **18,276 B / 18,432 B（余 156 B，17 个工具）**；
 测量脚本：`scripts/debug-five/budget.mjs`。未删工具、未新增工具名、未弱化校验。
 
 **`debug_session.probes` 五种枚举状态**（`enumeration.state` / `capabilities` / docs 同源）：
@@ -1008,7 +1008,7 @@ unrecognized/target/unauthorizedProbes`；`touchedHardware:false`、
 | 工具 | action | 必填 | 其他允许参数 |
 |---|---|---|---|
 | `debug_session` | `probes` | 无 | 无 |
-| `debug_session` | `open` | `requestId,deviceRef,probeRef,profileRef` | `grantRef,elfRef,onClose(leave\|resume_if_host_paused)` |
+| `debug_session` | `open` | `requestId,deviceRef,probeRef,profileRef` | `grantRef,elfRef,onClose(leave\|resume_if_host_paused),workspaceDevSessionId` |
 | `debug_session` | `state` | `devSessionId` | `generation,refresh` |
 | `debug_session` | `capabilities` | 无 | `sessionId,generation` |
 | `debug_session` | `close` | `devSessionId` | `generation,reason` |

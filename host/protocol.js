@@ -83,8 +83,7 @@ export const EVENT_REPLAY_WINDOW_MS = 15 * 60 * 1000;
 export const EVENT_FRAME_MAX_BYTES = 256 * 1024;
 
 /**
- * 30 个公开动作名（原 41 个中的 11 个 RETIRED 管理动作已按 U7 迁出到壳专用能力，
- * `ports.list`/`ssh.profiles.*`/`ssh.guard.*`/`ssh.hostkey.changes` 不再占公开表）。
+ * 30 个公开动作名（U7 一次性收口后，旧管理动作已全部迁出到壳专用能力表）。
  *
  * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
  */
@@ -120,13 +119,12 @@ export const ACTION_NAMES = Object.freeze({
   LOGS: Object.freeze(['logs.sessions', 'logs.read', 'logs.prune', 'logs.settings', 'ssh.archive.get', 'ssh.archive.now']),
 });
 
-/** 30 个公开动作名的扁平顺序表（§4.4 表的阅读顺序，RETIRED 已迁出）。 */
+/** 30 个公开动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
 export const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
 
 /**
  * 壳专用能力名冻结表（action: null、entries: ['shell']）：不是公开动作，不占
- * ACTION_LIST / MCP 工具面；旧 11 个 RETIRED 同名不再续命，壳仍需要的端口/SSH 只读
- * 与串口配置能力在这里以明确的新名字存在。
+ * ACTION_LIST / MCP 工具面；壳需要的端口/SSH 只读与串口配置能力在这里以明确的壳专用名字存在。
  */
 export const SHELL_CAPABILITY_NAMES = Object.freeze({
   SERIAL_CONFIGURE: 'serial.configure',

@@ -353,6 +353,8 @@ export function defaultChannelIdOf(sessionId, source = 'serial') {
 }
 
 const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/i;
+const ANSI_PATTERN = /\u001b\[/;
 const safeOpaqueSegment = (value) => typeof value === 'string'
   && value.length > 0
   && SAFE_SEGMENT_PATTERN.test(value)
@@ -375,8 +377,17 @@ function evidenceRefFieldsProblem(ref) {
   if (!EVIDENCE_REF_KINDS.includes(ref.kind)) {
     return `evidenceRef.kind must be one of ${EVIDENCE_REF_KINDS.join('/')}`;
   }
+  const ALLOWED_REF_KEYS = [
+    'kind', 'archiveId', 'channelId', 'sessionId', 'source', 'projectKey', 'devSessionId',
+    'targetDeviceId', 'executionHostId', 'generation', 'lineCursor', 'offsetBytes',
+    'byteOffset', 'length', 'sha256', 'at', 'directoryName',
+  ];
   for (const [key, value] of Object.entries(ref)) {
-    if (typeof value === 'string' && ABSOLUTE_PATH_PATTERN.test(value)) {
+    if (!ALLOWED_REF_KEYS.includes(key)) {
+      return `evidenceRef must not carry unknown field ${key}`;
+    }
+    // projectKey 是身份过滤键（DSH 工作区路径可作项目键），不是文件路径字段；其余字段不许宿主绝对路径。
+    if (key !== 'projectKey' && typeof value === 'string' && ABSOLUTE_PATH_PATTERN.test(value)) {
       return `evidenceRef.${key} must not be a host absolute path`;
     }
     if (FORBIDDEN_EVIDENCE_KEYS.includes(key) && value !== undefined) {
@@ -394,8 +405,25 @@ function evidenceRefFieldsProblem(ref) {
       return `evidenceRef.${key} must be an opaque identifier (no paths or whitespace)`;
     }
   }
-  if (typeof ref.sha256 !== 'string' || ref.sha256.length === 0) {
-    return `${ref.kind} evidenceRef requires sha256`;
+  // 身份过滤键（RFC §3.5 / §1.3）：给了就必须是合法不透明标识；devSessionId 与 sessionId
+  // 不同则说明跨通道（同 DevSession 下另一通道的日志），两者都必须存在且可核验。
+  if (ref.projectKey !== undefined && ref.projectKey !== null) {
+    if (typeof ref.projectKey !== 'string' || ref.projectKey.trim() === ''
+      || ref.projectKey.trim() === 'uncategorized' || ANSI_PATTERN.test(ref.projectKey)) {
+      return 'evidenceRef.projectKey must be a real non-empty project key';
+    }
+  }
+  for (const key of ['devSessionId', 'targetDeviceId', 'executionHostId']) {
+    if (ref[key] === undefined || ref[key] === null) continue;
+    if (typeof ref[key] !== 'string' || ref[key].trim() === '' || !safeOpaqueSegment(ref[key])) {
+      return `evidenceRef.${key} must be an opaque identifier`;
+    }
+  }
+  if (ref.generation !== undefined && (!Number.isInteger(ref.generation) || ref.generation < 0)) {
+    return 'evidenceRef.generation must be a non-negative integer';
+  }
+  if (typeof ref.sha256 !== 'string' || !SHA256_HEX_PATTERN.test(ref.sha256)) {
+    return `${ref.kind} evidenceRef requires sha256 (64 hex)`;
   }
   if (normalizeEvidenceAt(ref.at) === null) return `${ref.kind} evidenceRef requires at`;
   if (ref.directoryName !== undefined && !safeOpaqueSegment(ref.directoryName)) {
@@ -485,19 +513,32 @@ export function createChannelEvidenceRef(input = {}) {
   const length = input.length === undefined || input.length === null ? 0 : input.length;
   if (!Number.isInteger(length) || length < 0) throw new TypeError('evidence.length must be a non-negative integer');
   const sha256 = typeof input.sha256 === 'string' && input.sha256 !== '' ? input.sha256 : EMPTY_SHA256;
+  if (!SHA256_HEX_PATTERN.test(sha256)) throw new TypeError('evidence.sha256 must be 64 hex characters');
+  const devSessionId = typeof input.devSessionId === 'string' && input.devSessionId.trim() !== ''
+    ? input.devSessionId.trim()
+    : sessionId;
+  const identity = {
+    ...projectKey !== '' ? { projectKey } : {},
+    devSessionId,
+    ...typeof input.targetDeviceId === 'string' && input.targetDeviceId !== '' ? { targetDeviceId: input.targetDeviceId } : {},
+    ...typeof input.executionHostId === 'string' && input.executionHostId !== '' ? { executionHostId: input.executionHostId } : {},
+    ...Number.isInteger(input.generation) && input.generation >= 0 ? { generation } : {},
+  };
   const common = {
     kind,
     archiveId,
     channelId,
     sessionId,
     source,
+    ...identity,
   };
+  let ref;
   if (kind === 'log') {
     const lineCursor = input.lineCursor === undefined || input.lineCursor === null ? 0 : input.lineCursor;
     const offsetBytes = input.offsetBytes === undefined || input.offsetBytes === null ? 0 : input.offsetBytes;
     if (!Number.isInteger(lineCursor) || lineCursor < 0) throw new TypeError('evidence.lineCursor must be a non-negative integer');
     if (!Number.isInteger(offsetBytes) || offsetBytes < 0) throw new TypeError('evidence.offsetBytes must be a non-negative integer');
-    return Object.freeze({
+    ref = {
       ...common,
       lineCursor,
       offsetBytes,
@@ -505,23 +546,27 @@ export function createChannelEvidenceRef(input = {}) {
       sha256,
       at,
       ...directoryName === null ? {} : { directoryName },
-    });
+    };
+  } else {
+    const byteOffset = input.byteOffset === undefined || input.byteOffset === null ? 0 : input.byteOffset;
+    if (!Number.isInteger(byteOffset) || byteOffset < 0) throw new TypeError('evidence.byteOffset must be a non-negative integer');
+    ref = {
+      ...common,
+      byteOffset,
+      length,
+      sha256,
+      at,
+      ...directoryName === null ? {} : { directoryName },
+    };
   }
-  const byteOffset = input.byteOffset === undefined || input.byteOffset === null ? 0 : input.byteOffset;
-  if (!Number.isInteger(byteOffset) || byteOffset < 0) throw new TypeError('evidence.byteOffset must be a non-negative integer');
-  return Object.freeze({
-    ...common,
-    byteOffset,
-    length,
-    sha256,
-    at,
-    ...directoryName === null ? {} : { directoryName },
-  });
+  const problem = evidenceRefFieldsProblem(ref);
+  if (problem !== null) throw new TypeError(problem);
+  return Object.freeze(ref);
 }
 
 /**
- * 归一化一个持久化/传入的 evidenceRef：只接受统一 log/raw 形状，旧双形状一律丢弃（null）。
- * `at` 统一为 epoch ms 整数；其余字段原样保留（严格校验见 `evidenceRefProblem`）。
+ * 归一化一个持久化/传入的 evidenceRef：只接受统一 log/raw 单形状，旧双形状/多余字段一律丢弃（null）。
+ * `at` 统一为 epoch ms 整数；身份过滤键（projectKey/devSessionId/...）保留。
  */
 export function normalizeEvidenceRef(ref) {
   if (evidenceRefFieldsProblem(ref) !== null) return null;
@@ -532,6 +577,11 @@ export function normalizeEvidenceRef(ref) {
     channelId: ref.channelId,
     sessionId: ref.sessionId,
     source: ref.source,
+    ...ref.projectKey !== undefined ? { projectKey: ref.projectKey } : {},
+    ...ref.devSessionId !== undefined ? { devSessionId: ref.devSessionId } : {},
+    ...ref.targetDeviceId !== undefined ? { targetDeviceId: ref.targetDeviceId } : {},
+    ...ref.executionHostId !== undefined ? { executionHostId: ref.executionHostId } : {},
+    ...ref.generation !== undefined ? { generation: ref.generation } : {},
   };
   if (ref.kind === 'log') {
     return Object.freeze({
@@ -576,6 +626,7 @@ export function generationVerdict(current, incoming) {
 export class DevSessionIndex {
   #devSessions = new Map(); // devSessionId -> { projectKey, targetDeviceId, state, generation }
   #channels = new Map(); // channelId -> { devSessionId, projectKey, generation, role }
+  #primaryByWorkspace = new Map(); // workspaceDevSessionId -> primary entry id (index-level alias only)
   #operations = new Set(); // operationId
   #targetOwners = new Map(); // targetDeviceId -> projectKey
   #hostOwners = new Map(); // executionHostId -> projectKey
@@ -590,7 +641,10 @@ export class DevSessionIndex {
   }
 
   /** 登记一个 DevSession；返回 `{ ok, problem, code }`。 */
-  registerDevSession({ devSessionId, projectKey, targetDeviceId = null, state = 'opening', generation = 0, executionHostIds = [] }) {
+  registerDevSession({
+    devSessionId, projectKey, targetDeviceId = null, state = 'opening', generation = 0, executionHostIds = [],
+    workspaceDevSessionId = undefined,
+  }) {
     const problem = devSessionIdProblem(devSessionId)
       ?? devSessionProjectKeyProblem(projectKey)
       ?? targetDeviceIdProblem(targetDeviceId)
@@ -630,7 +684,128 @@ export class DevSessionIndex {
       if (state === 'opening' || state === 'active') this.#activeByTarget.set(`${projectKey}\u0000${targetDeviceId}`, devSessionId);
     }
     for (const hostId of executionHostIds ?? []) this.#hostOwners.set(hostId, projectKey);
+    if (workspaceDevSessionId !== undefined && workspaceDevSessionId !== devSessionId
+      && this.#devSessions.has(workspaceDevSessionId)) {
+      this.#devSessions.set(devSessionId, Object.freeze({ ...this.#devSessions.get(devSessionId), workspaceDevSessionId }));
+      this.#primaryByWorkspace.set(workspaceDevSessionId, devSessionId);
+    }
     return { ok: true, code: null, problem: null };
+  }
+
+  /**
+   * 单卡多通道（RFC §2.1 Channel 多对一 / §1.3）：
+   * 主会话行以 entryId 索引，卡片工作区 devSessionId 为同一 DevSession 的逻辑 id。
+   * 首个通道建立工作区；后续通道带 `workspaceDevSessionId` 挂到同一工作区下，
+   * 各 Channel 独立 generation/状态，关闭某通道只移除该 Channel 而不关闭工作区。
+   */
+  attachChannel({
+    entryId, workspaceDevSessionId, projectKey, role, generation = 0,
+    targetDeviceId = null, executionHostId = null, state = 'active',
+  }) {
+    if (typeof entryId !== 'string' || entryId === '' || typeof workspaceDevSessionId !== 'string' || workspaceDevSessionId === '') {
+      return { ok: false, code: 'session/validation-failed', problem: 'entryId and workspaceDevSessionId are required' };
+    }
+    const existingWorkspace = this.#devSessions.get(workspaceDevSessionId);
+    if (existingWorkspace === undefined) {
+      if (this.#devSessions.has(entryId)) {
+        return { ok: false, code: 'session/validation-failed', problem: `entryId ${entryId} already exists` };
+      }
+      const created = this.registerDevSession({
+        devSessionId: workspaceDevSessionId,
+        projectKey,
+        targetDeviceId: null, // U8/身份确认在下方显式设置，先不把首通道未确认身份当冲突
+        state,
+        generation: 0,
+        executionHostIds: executionHostId === null ? [] : [executionHostId],
+      });
+      if (!created.ok) return created;
+      return this.#attachAfterWorkspace({
+        entryId, workspaceDevSessionId, projectKey, role, generation, targetDeviceId, state,
+      }, true);
+    }
+    if (existingWorkspace.projectKey !== projectKey) {
+      return { ok: false, code: 'session/scope-required', problem: `workspace ${workspaceDevSessionId} belongs to another project` };
+    }
+    if (existingWorkspace.state === 'closed') {
+      return { ok: false, code: 'session/closed', problem: `workspace ${workspaceDevSessionId} is closed and cannot revive` };
+    }
+    if (targetDeviceId !== null && existingWorkspace.targetDeviceId !== null && existingWorkspace.targetDeviceId !== targetDeviceId) {
+      return { ok: false, code: 'session/ambiguous', problem: `workspace target ${existingWorkspace.targetDeviceId} conflicts with ${targetDeviceId}` };
+    }
+    if (executionHostId !== null) {
+      const hostProblem = executionHostIdProblem(executionHostId);
+      if (hostProblem !== null) return { ok: false, code: 'session/validation-failed', problem: hostProblem };
+      const owner = this.#hostOwners.get(executionHostId);
+      if (owner !== undefined && owner !== projectKey) {
+        return { ok: false, code: 'session/scope-required', problem: `executionHostId ${executionHostId} belongs to another project` };
+      }
+      this.#hostOwners.set(executionHostId, projectKey);
+    }
+    return this.#attachAfterWorkspace({
+      entryId, workspaceDevSessionId, projectKey, role, generation, targetDeviceId, state,
+    }, false);
+  }
+
+  #attachAfterWorkspace({ entryId, workspaceDevSessionId, projectKey, role, generation, targetDeviceId, state }, first) {
+    if (this.#channels.has(entryId) || this.#devSessions.has(entryId)) {
+      return { ok: false, code: 'session/validation-failed', problem: `channel entry ${entryId} already exists` };
+    }
+
+    const workspace = this.#devSessions.get(workspaceDevSessionId);
+    if (targetDeviceId !== null && workspace.targetDeviceId === null) {
+      const targetProblem = targetDeviceIdProblem(targetDeviceId);
+      if (targetProblem !== null) return { ok: false, code: 'session/validation-failed', problem: targetProblem };
+      const owner = this.#targetOwners.get(targetDeviceId);
+      if (owner !== undefined && owner !== projectKey) {
+        return { ok: false, code: 'session/scope-required', problem: `targetDeviceId belongs to another project` };
+      }
+      const activeKey = `${projectKey}\u0000${targetDeviceId}`;
+      const live = this.#activeByTarget.get(activeKey);
+      if (live !== undefined && live !== workspaceDevSessionId) {
+        const liveState = this.#devSessions.get(live)?.state;
+        if (liveState === 'opening' || liveState === 'active') {
+          return { ok: false, code: 'session/conflict', problem: `targetDeviceId ${targetDeviceId} already has an open DevSession ${live}` };
+        }
+      }
+      this.#targetOwners.set(targetDeviceId, projectKey);
+      this.#activeByTarget.set(activeKey, workspaceDevSessionId);
+      this.#devSessions.set(workspaceDevSessionId, Object.freeze({ ...workspace, targetDeviceId }));
+    }
+    this.#channels.set(entryId, Object.freeze({
+      channelId: entryId, devSessionId: workspaceDevSessionId, workspaceDevSessionId, projectKey, generation, role,
+    }));
+    return { ok: true, code: null, problem: null, channelId: entryId, devSessionId: workspaceDevSessionId };
+  }
+
+  channelsOfWorkspace(workspaceDevSessionId) {
+    return [...this.#channels.values()]
+      .filter((channel) => channel.devSessionId === workspaceDevSessionId)
+      .map((channel) => channel.channelId);
+  }
+
+  workspaceOfChannel(entryChannelId) {
+    return this.#channels.get(entryChannelId)?.devSessionId ?? null;
+  }
+
+  /** 关闭一条通道：只标记该 Channel 关闭；仅当工作区下不再有任何通道时工作区才 closed。 */
+  closeWorkspaceChannel(entryChannelId) {
+    const channel = this.#channels.get(entryChannelId);
+    if (channel === undefined) return { ok: true, removed: false, workspaceClosed: false };
+    this.#channels.delete(entryChannelId);
+    const workspaceDevSessionId = channel.devSessionId;
+    const remaining = this.channelsOfWorkspace(workspaceDevSessionId);
+    if (remaining.length === 0) {
+      const current = this.#devSessions.get(workspaceDevSessionId);
+      if (current !== undefined) {
+        this.#devSessions.set(workspaceDevSessionId, Object.freeze({ ...current, state: 'closed' }));
+        if (current.targetDeviceId !== null) {
+          const activeKey = `${current.projectKey}\u0000${current.targetDeviceId}`;
+          if (this.#activeByTarget.get(activeKey) === workspaceDevSessionId) this.#activeByTarget.delete(activeKey);
+        }
+      }
+      return { ok: true, removed: true, workspaceClosed: true };
+    }
+    return { ok: true, removed: true, workspaceClosed: false };
   }
 
   /** 更新 DevSession 状态/代次；封闭终态不可复活（RFC §2.3）。 */
@@ -704,7 +879,7 @@ export class DevSessionIndex {
     if (known !== undefined) {
       return { ok: false, code: 'session/validation-failed', problem: `channelId ${channelId} already belongs to project ${known.projectKey}` };
     }
-    this.#channels.set(channelId, Object.freeze({ devSessionId, projectKey, generation, role }));
+    this.#channels.set(channelId, Object.freeze({ channelId, devSessionId, workspaceDevSessionId: devSessionId, projectKey, generation, role }));
     return { ok: true, code: null, problem: null };
   }
 
@@ -740,6 +915,7 @@ export class DevSessionIndex {
 
   /** 测试/组合根 teardown 一次性复位；运行期封闭终态仍不可复活。 */
   clear() {
+    this.#primaryByWorkspace.clear();
     this.#devSessions.clear();
     this.#channels.clear();
     this.#operations.clear();

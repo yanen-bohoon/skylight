@@ -324,6 +324,7 @@ test('composition: the flash audit log is real and lives in host-audit.json, not
     client: { kind: 'cli', pid: process.pid },
     sessionId: 'serial.flash',
     sessionType: 'serial',
+    project: 'project-a',
     action: 'serial.flash',
     outcome: 'failed',
     code: 'flash/chip-mismatch',

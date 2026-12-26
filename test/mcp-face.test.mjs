@@ -69,7 +69,7 @@ const TOOL_PARAMETERS = {
   serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],
   debug_session: [
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
-    'devSessionId', 'generation', 'refresh', 'onClose', 'reason',
+    'devSessionId', 'generation', 'refresh', 'onClose', 'reason', 'workspaceDevSessionId',
   ],
   debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'grantRef', 'runId', 'stopId', 'items'],
   debug_control: [

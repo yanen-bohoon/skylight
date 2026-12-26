@@ -8780,7 +8780,7 @@ fn ssh_terminal(s: &State, t: &tokens::Tokens) -> El {
 mod r5_tests {
     use super::*;
 
-    /// R5 §5：Host `ports.list` 的 COM19 进入新建卡/模态的下拉选项，标签分别是
+    /// R5 §5：Host `shell.ports` 的 COM19 进入新建卡/模态的下拉选项，标签分别是
     /// `path · name`（卡）和 `path · manufacturer || name`（480 模态）。
     #[test]
     fn port_catalog_projects_com19_into_picker() {

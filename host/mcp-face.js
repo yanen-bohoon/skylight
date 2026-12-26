@@ -401,6 +401,7 @@ const TOOL_DEFINITIONS = [
         refresh: { type: 'boolean' },
         onClose: { type: 'string', enum: ['leave', 'resume_if_host_paused'] },
         reason: { type: 'string' },
+        workspaceDevSessionId: { type: 'string' },
       },
       oneOf: debugToolOneOf('debug_session'),
       required: ['action'],

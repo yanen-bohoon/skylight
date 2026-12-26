@@ -95,6 +95,7 @@ export class SessionRegistry {
     state = 'opening',
     session,
     meta = {},
+    workspaceDevSessionId = undefined,
   } = {}) {
     const idProblem = devSessionIdProblem(devSessionId);
     if (idProblem !== null) throw new TypeError(`SessionRegistry.add needs a devSessionId: ${idProblem}`);
@@ -138,27 +139,52 @@ export class SessionRegistry {
 
     // 七对象索引与注册表在 open/close 同步登记：目标/宿主项目归属、U8 一目标一会话、
     // devSessionId/channelId 全局唯一都在这里复用同一份 DevSessionIndex 判据。
-    const registered = this.#index.registerDevSession({
-      devSessionId,
-      projectKey: resolvedProjectKey,
-      targetDeviceId,
-      state,
-      generation,
-      executionHostIds: executionHostId === null ? [] : [executionHostId],
-    });
+    const resolvedWorkspace = workspaceDevSessionId ?? devSessionId;
+    if (typeof resolvedWorkspace !== 'string' || resolvedWorkspace.trim() === '') {
+      throw new TypeError('SessionRegistry.add workspaceDevSessionId must be a non-empty string');
+    }
+    let registered;
+    let channelRegistered;
+    if (resolvedWorkspace !== devSessionId) {
+      // 多通道同一工作区卡片（RFC §2.1 Channel 多对一）：工作区首次由首个通道建立，
+      // 后续通道挂入同一 workspaceDevSessionId，各自独立 Channel generation 与生命周期。
+      registered = this.#index.attachChannel({
+        entryId: resolvedChannelId,
+        workspaceDevSessionId: resolvedWorkspace,
+        projectKey: resolvedProjectKey,
+        role,
+        generation,
+        targetDeviceId,
+        executionHostId,
+        state,
+      });
+      channelRegistered = registered.ok ? { ok: true } : { ok: false, problem: registered.problem };
+    } else {
+      registered = this.#index.registerDevSession({
+        devSessionId,
+        projectKey: resolvedProjectKey,
+        targetDeviceId,
+        state,
+        generation,
+        executionHostIds: executionHostId === null ? [] : [executionHostId],
+      });
+      if (!registered.ok) {
+        throw new Error(`SessionRegistry.add rejected: ${registered.problem}`);
+      }
+      channelRegistered = this.#index.registerChannel({
+        channelId: resolvedChannelId,
+        devSessionId,
+        projectKey: resolvedProjectKey,
+        role,
+        generation,
+      });
+      if (!channelRegistered.ok) {
+        this.#index.transitionDevSession(devSessionId, { state: 'closed', generation });
+        throw new Error(`SessionRegistry.add rejected: ${channelRegistered.problem}`);
+      }
+    }
     if (!registered.ok) {
       throw new Error(`SessionRegistry.add rejected: ${registered.problem}`);
-    }
-    const channelRegistered = this.#index.registerChannel({
-      channelId: resolvedChannelId,
-      devSessionId,
-      projectKey: resolvedProjectKey,
-      role,
-      generation,
-    });
-    if (!channelRegistered.ok) {
-      this.#index.transitionDevSession(devSessionId, { state: 'closed', generation });
-      throw new Error(`SessionRegistry.add rejected: ${channelRegistered.problem}`);
     }
     this.#seenDevSessionIds.set(devSessionId, resolvedProjectKey);
     this.#seenChannelIds.set(resolvedChannelId, resolvedProjectKey);
@@ -167,6 +193,7 @@ export class SessionRegistry {
     const entry = Object.freeze({
       id: devSessionId,
       devSessionId,
+      workspaceDevSessionId: resolvedWorkspace,
       channelId: resolvedChannelId,
       role,
       projectKey: resolvedProjectKey,
@@ -179,6 +206,81 @@ export class SessionRegistry {
     });
     this.#entries.set(devSessionId, entry);
     return entry;
+  }
+
+  /**
+   * 向已存在的单卡工作区追加一条非主 Channel（例如同卡 debug 旁观通道）：
+   * 注册表条目仍以唯一 `channelId` 为索引键，所有既有方法（get/remove/ofRole/entries）
+   * 语义不变；主会话行 `devSessionId` 与工作区 `devSessionId` 保持原语义。
+   */
+  addChannel({
+    channelId,
+    workspaceDevSessionId,
+    role,
+    projectKey,
+    targetDeviceId = null,
+    executionHostId = null,
+    generation = DEFAULT_GENERATION,
+    state = 'active',
+    session,
+    meta = {},
+  } = {}) {
+    if (this.#entries.has(channelId)) throw new Error(`channel entry ${channelId} is already registered`);
+    const resolvedWorkspace = workspaceDevSessionId ?? channelId;
+    // 首通道建工作区（用 channelId 作临时 key 会在 remove 时误碰同名主会话，故直接用索引 attachChannel）。
+    const attached = this.#index.attachChannel({
+      entryId: channelId,
+      workspaceDevSessionId: resolvedWorkspace,
+      projectKey,
+      role,
+      generation,
+      targetDeviceId,
+      executionHostId,
+      state,
+    });
+    if (!attached.ok) throw new Error(`SessionRegistry.addChannel rejected: ${attached.problem}`);
+    if (resolvedWorkspace !== channelId && !this.#entries.has(resolvedWorkspace)) {
+      // 单卡工作区的外部调用方仍以主会话行 devSessionId 访问：没有主行时补一条索引别名查找映射。
+      this.#workspaceIndexKeys.set(resolvedWorkspace, channelId);
+    }
+    const entry = Object.freeze({
+      id: channelId,
+      devSessionId: resolvedWorkspace,
+      workspaceDevSessionId: resolvedWorkspace,
+      channelId,
+      role,
+      projectKey,
+      targetDeviceId,
+      executionHostId,
+      generation,
+      devSessionState: state,
+      session,
+      meta: { ...meta, projectKey },
+    });
+    this.#entries.set(channelId, entry);
+    return entry;
+  }
+
+  #workspaceIndexKeys = new Map();
+
+  /** 按工作区 devSessionId 或任一通道/主会话 id 找到该卡的主会话条目。 */
+  resolveByWorkspace(workspaceDevSessionId, { scope } = {}) {
+    if (typeof workspaceDevSessionId !== 'string' || workspaceDevSessionId === '') return null;
+    const direct = this.get(workspaceDevSessionId, { scope });
+    if (direct !== null) return direct;
+    return this.entries({ scope }).find((entry) =>
+      entry.devSessionId === workspaceDevSessionId || entry.workspaceDevSessionId === workspaceDevSessionId) ?? null;
+  }
+
+  /** 按目标 targetDeviceId 找同项目当前打开的会话卡主行（供 debug 旁观挂卡）。 */
+  resolveByTarget(targetDeviceId, { scope } = {}) {
+    if (typeof targetDeviceId !== 'string' || targetDeviceId === '') return null;
+    return this.entries({ scope }).find((entry) => entry.targetDeviceId === targetDeviceId) ?? null;
+  }
+
+  channelsOfWorkspace(workspaceDevSessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    return this.entries({ scope: resolved }).filter((entry) => entry.devSessionId === workspaceDevSessionId);
   }
 
   /**
@@ -304,11 +406,13 @@ export class SessionRegistry {
       changed = true;
     }
     const nextState = state === undefined ? entry.devSessionState : state;
-    const indexed = this.#index.devSession(devSessionId);
-    const stateChanged = nextState !== entry.devSessionState;
-    const generationChanged = indexed === null || indexed.generation !== generation;
+    const isSharedWorkspace = entry.workspaceDevSessionId !== devSessionId;
+    const workspaceId = entry.workspaceDevSessionId ?? devSessionId;
+    const indexed = this.#index.devSession(workspaceId);
+    const stateChanged = !isSharedWorkspace && nextState !== entry.devSessionState;
+    const generationChanged = !isSharedWorkspace && (indexed === null || indexed.generation !== generation);
     if (stateChanged || generationChanged) {
-      const transitioned = this.#index.transitionDevSession(devSessionId, {
+      const transitioned = this.#index.transitionDevSession(workspaceId, {
         ...(stateChanged ? { state: nextState } : {}),
         generation,
       });
@@ -331,14 +435,26 @@ export class SessionRegistry {
     const entry = this.#entries.get(devSessionId);
     if (entry === undefined) return false;
     this.#entries.delete(devSessionId);
-    // close 与索引同步：closed 终态保留唯一性记录（同 id 不可复活），目标占用随之释放。
-    this.#index.transitionDevSession(devSessionId, { state: 'closed', generation: entry.generation });
+    const workspaceId = entry.devSessionId ?? devSessionId;
+    if (workspaceId !== devSessionId || this.#index.workspaceOfChannel(entry.channelId) !== null) {
+      const closed = this.#index.closeWorkspaceChannel(entry.channelId);
+      if (closed.workspaceClosed === true) {
+        // 最后一条通道关闭，工作区 closed，不可复活
+        this.#index.transitionDevSession(workspaceId, { state: 'closed', generation: entry.generation });
+      }
+    } else {
+      this.#index.transitionDevSession(devSessionId, { state: 'closed', generation: entry.generation });
+    }
     return true;
   }
 
   clear() {
+    this.#workspaceIndexKeys.clear();
     for (const [devSessionId, entry] of this.#entries) {
-      this.#index.transitionDevSession(devSessionId, { state: 'closed', generation: entry.generation });
+      if (this.#index.workspaceOfChannel(entry.channelId) !== null) {
+        this.#index.closeWorkspaceChannel(entry.channelId);
+      }
+      this.#index.transitionDevSession(entry.workspaceDevSessionId ?? devSessionId, { state: 'closed', generation: entry.generation });
     }
     this.#entries.clear();
     this.#names.clear();

@@ -508,7 +508,7 @@ export async function createMainHost({
   instance = '',
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
-  migrate,
+  migrate = null,
   /** 改名 Skylight：旧 `dsh-serial-log/launcher.json` → `skylight-cli/launcher.json`；测试可传 null 关闭。 */
   launcherMigration = migrateLauncherPrefs,
   /** 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根；测试可传 null 关闭。 */
@@ -659,7 +659,7 @@ export async function createMainHost({
     }
   }
 
-  // ①b 迁移：U6 已落盘的入口，本单元只调用。
+  // ①b 迁移钩子（P5 不再做 U6 默认桶搬运；`uncategorized` 归位只由显式 `app/migrate.mjs --phase P5 --commit` 迁移器处理）。
   if (typeof migrate === 'function') {
     const report = await migrate({ dataDir: resolvedDataDir, logsDir: resolvedLogsDir, sshDir: join(resolvedDataDir, 'ssh'), warn });
     for (const message of report?.warnings ?? []) warn(message);

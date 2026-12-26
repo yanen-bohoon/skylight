@@ -1,5 +1,5 @@
 import { SerialSession, SerialSessionError } from './serial-session.js';
-import { GLOBAL_SCOPE, UNCATEGORIZED_PROJECT_KEY, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
+import { GLOBAL_SCOPE, requireScope, resolveProjectKey, resolveScope } from './project-scope.js';
 import { SerialPortTransport } from './serial-transport.js';
 import {
   createPortCatalog,
@@ -721,7 +721,7 @@ export class SerialLogService {
    */
   #projectSession({ sessionType, info, meta, state, endpointBase, entry = null }) {
     const source = sessionType === 'ssh' ? 'ssh' : (sessionType === 'debug' ? 'debug' : 'serial');
-    const projectKey = resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY);
+    const projectKey = resolveProjectKey(meta?.projectKey);
     const channelId = typeof entry?.channelId === 'string' && entry.channelId !== ''
       ? entry.channelId
       : defaultChannelIdOf(info.id, source);
@@ -730,7 +730,8 @@ export class SerialLogService {
       : (Number.isInteger(info.generation) ? info.generation : null);
     return {
       id: info.id,
-      devSessionId: info.id,
+      devSessionId: entry?.workspaceDevSessionId ?? info.id,
+      workspaceDevSessionId: entry?.workspaceDevSessionId ?? info.id,
       channelId,
       source,
       endpointId: this.#endpointIdOf(source, info, entry),
@@ -1017,6 +1018,7 @@ export class SerialLogService {
     agent,
     scope,
     targetDeviceId,
+    workspaceDevSessionId = undefined,
   } = {}) {
     const stableIdValue = typeof stableId === 'string' && stableId.trim().length > 0 ? stableId.trim() : null;
     const hasPath = typeof path === 'string' && path.length > 0;
@@ -1048,6 +1050,11 @@ export class SerialLogService {
     } catch (error) {
       throw new SerialSessionError('session/validation-failed', error instanceof Error ? error.message : String(error));
     }
+    if (workspaceDevSessionId !== undefined
+      && (typeof workspaceDevSessionId !== 'string' || workspaceDevSessionId.trim() === ''
+        || this.#registry.resolveByWorkspace(workspaceDevSessionId.trim(), { scope: { level: 'project', projectKey: requestedProjectKey } }) === null)) {
+      throw new SerialSessionError('session/validation-failed', 'workspaceDevSessionId 必须是同项目已存在的会话 id');
+    }
 
     // P1-1：同项目并发创建只产出一个会话；在第一个 await 之前同步占位。
     const reservationKey = `${guardScope.level}\u0000${requestedProjectKey}\u0000${requestedStableIdOf(stableIdValue) ?? ''}\u0000${hasPath ? path.trim().toUpperCase() : ''}`;
@@ -1059,7 +1066,7 @@ export class SerialLogService {
       absenceTimeoutMs, reconnectDelaysMs, waitForDeviceMs,
       channel, origin, dshSessionId, projectKey, createdAt, name, agent,
       scope: guardScope, projectKeyResolved: requestedProjectKey, hasPath,
-      targetDeviceId,
+      targetDeviceId, workspaceDevSessionId,
     }))();
     this.#openReservations.set(reservationKey, reservation);
     try {
@@ -1076,7 +1083,7 @@ export class SerialLogService {
     dataBits, parity, stopBits, flow, rts, dtr,
     absenceTimeoutMs, reconnectDelaysMs, waitForDeviceMs,
     channel, origin, dshSessionId, projectKey, createdAt, name, agent,
-    scope: guardScope, projectKeyResolved, hasPath, targetDeviceId,
+    scope: guardScope, projectKeyResolved, hasPath, targetDeviceId, workspaceDevSessionId,
   }) {
     // 没有目录时不制造异步边界：T1（session.opening）必须在受理时同步发出（§4.2）。
     let catalogPorts;
@@ -1158,7 +1165,7 @@ export class SerialLogService {
       channel, origin, dshSessionId, projectKey, createdAt, name, agent,
       guardScope, projectKeyResolved, hasPath, requestedPath,
       catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
-      targetDeviceId,
+      targetDeviceId, workspaceDevSessionId,
     });
     this.#openTargets.set(targetKey, targetPromise);
     try {
@@ -1176,6 +1183,7 @@ export class SerialLogService {
     guardScope, projectKeyResolved, hasPath, requestedPath,
     catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
     targetDeviceId: requestedTargetDeviceId,
+    workspaceDevSessionId,
   }) {
     if (this.#disposed) {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
@@ -1324,6 +1332,7 @@ export class SerialLogService {
       state: 'opening',
       session,
       meta: sessionMeta,
+      ...workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId },
     });
     // 串口也一样：给了名字就存进注册表，没给就按 §3.5 在打开时补 `${path} #${n}`。
     const requestedName = cleanName(name);
@@ -1507,7 +1516,7 @@ export class SerialLogService {
     const candidates = entries.filter(({ id, session, meta }) =>
       this.#projectedStateOf(id) !== 'closed'
       && this.#closingFor.has(id) === false
-      && resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY) === projectKey
+      && resolveProjectKey(meta?.projectKey) === projectKey
       && session !== null && session !== undefined);
     if (candidates.length === 0) return { session: null, conflict: null };
     const normalizedPath = typeof path === 'string' && path.trim().length > 0 ? path.trim().toUpperCase() : null;
@@ -1704,6 +1713,11 @@ export class SerialLogService {
       throw new SshTerminalError('ssh/validation-failed', error instanceof Error ? error.message : String(error));
     }
     const normalized = normalizeSshOptions(options);
+    if (options.workspaceDevSessionId !== undefined
+      && (typeof options.workspaceDevSessionId !== 'string' || options.workspaceDevSessionId.trim() === ''
+        || this.#registry.resolveByWorkspace(options.workspaceDevSessionId.trim(), { scope: { level: 'project', projectKey: resolvedProjectKey } }) === null)) {
+      throw new SshTerminalError('ssh/validation-failed', 'workspaceDevSessionId 必须是同项目已存在的会话 id');
+    }
     // 身份分离（RFC §1.3）：SSH 主机是 executionHostId；targetDeviceId 只能来自已确认的
     // MCU/板卡逻辑身份（未确认就是 null），绝不拿 host/port/profile/COM/stableId 冒充。
     const sshTargetDeviceId = options.targetDeviceId === undefined ? null : options.targetDeviceId;
@@ -1771,6 +1785,9 @@ export class SerialLogService {
       state: 'opening',
       session,
       meta: sshMeta,
+      ...typeof options.workspaceDevSessionId === 'string' && options.workspaceDevSessionId.trim() !== ''
+        ? { workspaceDevSessionId: options.workspaceDevSessionId.trim() }
+        : {},
     });
     // 打开方给的名字存进注册表（§3.5 存储值是 1–40），投影与改名读同一份；
     // 没给就在打开时补 `${user}@${host}:${port} #${n}`，不等到第一次列表才发号。
@@ -1854,6 +1871,10 @@ export class SerialLogService {
     const resolved = requireScope(scope);
     let id = typeof devSessionId === 'string' && devSessionId !== '' ? devSessionId : null;
     let entry = id === null ? null : this.#registry.get(id, { scope: resolved });
+    if (entry === null && id !== null) {
+      const byKey = this.#registry.get(id, { scope: resolved });
+      entry = byKey;
+    }
     if (entry === null && typeof channelId === 'string' && channelId !== '') {
       const match = this.#registry.entries({ scope: resolved }).find((item) => item.channelId === channelId);
       if (match === undefined) return null;
@@ -1867,7 +1888,7 @@ export class SerialLogService {
       ? 'ssh'
       : (entry.role === CHANNEL_ROLE.DEBUG ? 'debug' : 'serial');
     const archiveId = this.#archive.archiveIdOf(entry.devSessionId, () => deriveArchiveId({
-      projectKey: resolveProjectKey(entry.projectKey, UNCATEGORIZED_PROJECT_KEY),
+      projectKey: resolveProjectKey(entry.projectKey),
       devSessionId: entry.devSessionId,
       channelId: entry.channelId,
       generation: entry.generation,
@@ -1929,7 +1950,8 @@ export class SerialLogService {
     }
     const annotated = (frame) => {
       if (frame === null || typeof frame !== 'object') return;
-      const authority = this.#registry.get(descriptor.devSessionId, { scope: requireScope(scope) });
+      const authority = this.#registry.get(descriptor.devSessionId, { scope: requireScope(scope) })
+        ?? this.#registry.entries({ scope: requireScope(scope) }).find((item) => item.channelId === descriptor.channelId);
       const currentGeneration = Number.isInteger(authority?.generation) ? authority.generation : frame.generation;
       try {
         if (structured && descriptor.role === CHANNEL_ROLE.SERIAL) {
@@ -2549,7 +2571,7 @@ export class SerialLogService {
       presence = null;
       axes = null;
     }
-    const projectKey = resolveProjectKey(meta?.projectKey, UNCATEGORIZED_PROJECT_KEY);
+    const projectKey = resolveProjectKey(meta?.projectKey);
     const generation = Number.isInteger(resolvedEntry?.generation)
       ? resolvedEntry.generation
       : (info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null));

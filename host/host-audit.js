@@ -2,8 +2,9 @@ import { createHash } from 'node:crypto';
 import { ACTION_NAMES } from './protocol.js';
 import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
-import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
+import { resolveProjectKey } from './project-scope.js';
 import { originForChannel } from './session-origin.js';
+import { normalizeEvidenceRef } from './devsession-contract.js';
 
 /**
  * 主机级审计（契约 §3.7 布局 + §6「审计存储（M12）/ 审计字段 / 三者关系 / 守卫」）。
@@ -156,11 +157,12 @@ function detailKeysFor(action) {
     return [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS, ...DEBUG_AUDIT_DETAIL_KEYS];
   }
   if (action === ACTION_NAMES.SERIAL[4]) {
-    return [...HOST_AUDIT_DETAIL_KEYS, ...FLASH_AUDIT_DETAIL_KEYS];
+    return [...HOST_AUDIT_DETAIL_KEYS, ...FLASH_AUDIT_DETAIL_KEYS, 'evidenceRefs'];
   }
-  return INTERNAL_AUDIT_ACTIONS.includes(action)
+  const base = INTERNAL_AUDIT_ACTIONS.includes(action)
     ? [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS]
     : HOST_AUDIT_DETAIL_KEYS;
+  return [...base, 'evidenceRefs'];
 }
 
 /**
@@ -242,7 +244,7 @@ function normalizeEntry(input) {
   if (!OUTCOMES.includes(input.outcome)) throw invalid(`outcome must be one of ${OUTCOMES.join(', ')}`);
   let project;
   try {
-    project = resolveProjectKey(input.project, UNCATEGORIZED_PROJECT_KEY);
+    project = resolveProjectKey(input.project);
   } catch (error) {
     throw invalid(error instanceof Error ? error.message : 'project is invalid');
   }
@@ -276,6 +278,12 @@ function sanitizeDetails(details, keys = HOST_AUDIT_DETAIL_KEYS) {
   for (const key of keys) {
     const value = details[key];
     if (value === undefined || value === null) continue;
+    if (key === 'evidenceRefs') {
+      if (!Array.isArray(value)) continue;
+      const refs = value.map((ref) => normalizeEvidenceRef(ref)).filter((ref) => ref !== null).slice(0, 4);
+      if (refs.length > 0) out.evidenceRefs = refs;
+      continue;
+    }
     if (key === 'command') {
       const command = typeof value === 'string' ? value : '';
       if (command.length === 0) continue;

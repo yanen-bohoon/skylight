@@ -240,7 +240,7 @@ export function resolveUniquePort(ports, { stableId = null, path = null } = {}) 
 /**
  * 端口目录扫描缓存：全主机唯一的新鲜度/节流/合并实现。
  *
- * - `list()`：读口（ports.list / presence watch）。合并进行中的扫描，允许在
+ * - `list()`：读口（端口目录 / presence watch）。合并进行中的扫描，允许在
  *   最小间隔内返回最近一次成功结果；扫描失败时**拒绝**，绝不把旧结果冒充新结果。
  * - `discover()`：打开/重连/身份解析用的 fresh 轮。合并进行中的扫描；若最近一次
  *   扫描仍在最小间隔内，等待下一轮共享扫描（不会各自触发枚举）。
@@ -385,7 +385,7 @@ export function createPortCatalog({
   return {
     list() {
       if (disposed) return Promise.reject(disposedCatalogError());
-      // 读口（ports.list / presence watch）保留旧有的空列表回退：枚举失败不把
+      // 读口（端口目录 / presence watch）保留空列表回退：枚举失败不把
       // 面板变成错误页，但绝不刷新 lastAt/lastPorts，也不把旧结果当成新结果。
       // 执行前检查走 verify()，那里错误必须阻断。
       const settle = (promise) => promise.catch((error) => {

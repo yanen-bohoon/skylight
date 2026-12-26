@@ -123,7 +123,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['sinceSeq', 'integer', false], ['sinceCursor', 'integer', false]],
   'host.shutdown': [['reason', 'string', false]],
   'host.window.show': [],
-  'sessions.list': [['scope', 'object', false]],
+  'sessions.list': [['scope', 'object', false], ['groupByWorkspace', 'boolean', false]],
   'sessions.get': [['devSessionId', 'string', true], ['include', 'array', false]],
   'sessions.activate': [['devSessionId', 'string', true]],
   'sessions.rename': [['devSessionId', 'string', true], ['name', 'string', true]],
@@ -134,7 +134,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['dtr', 'boolean', false], ['stableId', 'string', false],
     ['absenceTimeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false], ['reconnectDelaysMs', 'array', false],
     ['maxLines', 'integer', false], ['maxBytes', 'integer', false],
-    ['name', 'string', false]],
+    ['name', 'string', false], ['workspaceDevSessionId', 'string', false], ['targetDeviceId', 'string', false]],
   'serial.write': [['devSessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['devSessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
     ['offsetBytes', 'integer', false], ['maxLines', 'integer', false], ['waitMs', 'integer', false],
@@ -158,7 +158,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['mode', 'string', false]],
   'ssh.open': [['host', 'string', false], ['port', 'integer', false], ['user', 'string', false],
     ['identityFile', 'string', false], ['password', 'string', false], ['profileId', 'string', false],
-    ['managedKey', 'boolean', false], ['name', 'string', false]],
+    ['managedKey', 'boolean', false], ['name', 'string', false],
+    ['workspaceDevSessionId', 'string', false], ['targetDeviceId', 'string', false]],
   'ssh.write': [['devSessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'ssh.exec': [['devSessionId', 'string', true], ['command', 'string', true], ['timeoutMs', 'integer', false],
     ['maxChars', 'integer', false], ['sentinel', 'boolean|string', false]],
@@ -964,10 +965,10 @@ test('open: name is the only added open param; project and agent are not params'
   // ① 动作面的参数表 = 词汇表的键 + `name`，顺序与 §4.4 C 表一致，一个不多一个不少。
   assert.deepEqual(
     declared,
-    [...SERIAL_OPEN_SPEC_PARAMS, 'name'],
-    'serial.open 的参数只能是词汇表的那些键加上唯一新增的 name',
+    [...SERIAL_OPEN_SPEC_PARAMS, 'name', 'workspaceDevSessionId', 'targetDeviceId'],
+    'serial.open 的参数只能是词汇表的键加上 name 与同卡显式关联键',
   );
-  assert.equal(declared.length, SERIAL_OPEN_SPEC_PARAMS.length + 1, '只多一个键');
+  assert.equal(declared.length, SERIAL_OPEN_SPEC_PARAMS.length + 3, 'name + 两个同卡显式关联键');
 
   // ② `name` **不进** `parseSerialOpenOptions`：词表完全不认识它，也就不会把它当串口参数。
   const withName = parseSerialOpenOptions({ path: 'COM3', baudRate: 9600, name: 'board' });
@@ -1090,8 +1091,8 @@ test('ssh.open: params match §4.4 D, name optional, no project/agent', async ()
   // ① 参数表逐字等于 §4.4 D 的那一行，一个不多一个不少。
   assert.deepEqual(
     Object.keys(ACTION_PARAMS['ssh.open']),
-    ['host', 'port', 'user', 'identityFile', 'password', 'profileId', 'managedKey', 'name'],
-    'ssh.open 的参数只能是 §4.4 D 的那八个键',
+    ['host', 'port', 'user', 'identityFile', 'password', 'profileId', 'managedKey', 'name', 'workspaceDevSessionId', 'targetDeviceId'],
+    'ssh.open 的参数只能是 §4.4 D 的八个键加同卡显式关联键',
   );
   assert.equal('project' in ACTION_PARAMS['ssh.open'], false, 'project 不是打开参数');
   assert.equal('agent' in ACTION_PARAMS['ssh.open'], false, 'agent 不是打开参数');

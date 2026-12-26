@@ -29,6 +29,7 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { loadGrants } from '../host/debug-grants.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
 import { SshConnectService } from '../host/ssh-connect.js';
@@ -40,7 +41,7 @@ import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js'
 import { ProjectRegistry } from '../host/project-registry.js';
 
 /**
- * 端口目录：`ports.list` 与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
+ * 端口目录：壳端口目录与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
  *
  * 扫描缓存/节流/严格新鲜度统一由 `host/port-catalog.js` 的 `createPortCatalog` 维护：
  * `list` 供读口、`discover` 供打开/重连、`verify` 供烧录执行前检查（必须看到调用之后
@@ -127,6 +128,10 @@ export function createHostServices({
   debugAdapterFactory = null,
   debugEnumerateProbes = null,
   debugListSerialPorts = null,
+  serialSessionFactory = null,
+  sshSessionFactory = null,
+  flashToolOptions = null,
+  sshTransportFactory = undefined,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -144,6 +149,12 @@ export function createHostServices({
     now,
     transportFactory,
     registry: sharedRegistry,
+    ...(typeof serialSessionFactory === 'function' ? { createSession: serialSessionFactory } : {}),
+    ...(typeof sshSessionFactory === 'function' ? { createSshTerminalSession: sshSessionFactory } : {}),
+    ...(typeof transportFactory === 'function' ? { transportFactory } : {}),
+    ...(typeof sshTransportFactory === 'function' && sshSessionFactory === null ? {
+      createSshTerminalSession: (options) => new SshTerminalSession({ ...options, transportFactory: sshTransportFactory }),
+    } : {}),
   });
   // 活动会话表（§4.4 B `sessions.activate`）：服务本体与两个会话对象都没有"谁被选中"这个概念，
   // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
@@ -237,7 +248,7 @@ export function createHostServices({
     flashRecords,
     now,
   });
-  const flash = createSerialFlashTool({ service: serial, now, records: flashRecords, timeline: evidence });
+  const flash = createSerialFlashTool({ service: serial, now, records: flashRecords, timeline: evidence, ...(flashToolOptions ?? {}) });
 
   // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。

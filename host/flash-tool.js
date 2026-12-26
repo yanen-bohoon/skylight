@@ -2155,8 +2155,51 @@ function buildRecordFirmware(fingerprint, flashId, iso) {
   return { ...fingerprint, flashId, recordedAt: iso };
 }
 
+async function flashEvidenceRefOf({ service, scope, sessionId, projectKey, at }) {
+  const descriptor = typeof service?.channelDescriptor === 'function'
+    ? service.channelDescriptor({ devSessionId: sessionId, scope })
+    : null;
+  const base = {
+    kind: 'log',
+    sessionId,
+    source: 'serial',
+    projectKey,
+    ...(descriptor !== null ? {
+      channelId: descriptor.channelId,
+      archiveId: descriptor.archiveId,
+      generation: descriptor.generation,
+    } : {}),
+    at,
+  };
+  const archive = service?.logArchive ?? null;
+  if (archive !== null && typeof archive.rebuildIndex === 'function') {
+    try {
+      const index = await archive.rebuildIndex({ projectKey, sessionId });
+      const entries = Array.isArray(index?.lines?.entries) ? index.lines.entries : [];
+      const last = entries[entries.length - 1] ?? null;
+      if (last !== null) {
+        return [createChannelEvidenceRef({
+          ...base,
+          lineCursor: last.lineCursor,
+          offsetBytes: last.offsetBytes,
+          length: last.length,
+          sha256: last.sha256,
+        })];
+      }
+    } catch {
+      // 归档尚未落盘或不可读时不阻塞 FlashRecord 落盘。
+    }
+  }
+  return [createChannelEvidenceRef({
+    ...base,
+    lineCursor: 0,
+    offsetBytes: 0,
+    length: 0,
+  })];
+}
+
 async function recordFlashOutcome({
-  records, values, scope, result, startTime, now, prepared, converted, recordContext, timeline = null, flashId = null,
+  records, service = null, values, scope, result, startTime, now, prepared, converted, recordContext, timeline = null, flashId = null,
 }) {
   if (recordContext?.recorded === true) return result;
   const finalFingerprint = converted?.fingerprint ?? prepared?.fingerprint ?? result?.fingerprint ?? null;
@@ -2185,16 +2228,13 @@ async function recordFlashOutcome({
     outcome: typeof result.outcome === 'string' ? result.outcome : 'not-executed',
     startedAt: new Date(startTime).toISOString(),
     finishedAt: finishedIso,
-    evidenceRefs: [createChannelEvidenceRef({
-      kind: 'log',
+    evidenceRefs: await flashEvidenceRefOf({
+      service,
+      scope,
       sessionId,
-      source: 'flash',
       projectKey: scope?.projectKey ?? '',
-      lineCursor: 0,
-      offsetBytes: 0,
-      length: 0,
       at: finishedAt,
-    })],
+    }),
   };
   await records.appendBestEffort(record);
   if (timeline !== null && typeof timeline.recordFlashResult === 'function') {
@@ -2207,6 +2247,7 @@ async function recordFlashOutcome({
   return {
     ...result,
     flashId: resolvedFlashId,
+    evidenceRefs: record.evidenceRefs,
     fingerprint: result.fingerprint ?? finalFingerprint,
   };
 }
@@ -2748,6 +2789,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
     if (firmware.format === 'elf') result = sanitizeFirmwareResult(result, firmware, converted);
     result = await recordFlashOutcome({
       records,
+      service,
       values,
       scope,
       result,

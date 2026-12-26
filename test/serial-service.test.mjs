@@ -9,11 +9,12 @@ import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 function strip(entry) {
   const {
     openedAt, lastSeen, offlineSince, reconnectAttempt,
-    devSessionId, channelId, source, projectKey, endpointId, targetDeviceId, executionHostId,
+    devSessionId, workspaceDevSessionId, channelId, source, projectKey, endpointId, targetDeviceId, executionHostId,
     generation, ...rest
   } = entry;
   assert.equal(Number.isInteger(openedAt), true, 'openedAt 是主机时钟，投影里永不为空');
-  assert.equal(devSessionId, entry.id);
+  assert.equal(devSessionId, workspaceDevSessionId);
+  assert.equal(typeof workspaceDevSessionId, 'string');
   assert.equal(Number.isInteger(generation), true);
   assert.equal(typeof channelId, 'string');
   assert.equal(typeof source, 'string');

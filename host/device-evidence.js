@@ -15,6 +15,7 @@ import {
   defaultChannelIdOf,
   deriveArchiveId,
   normalizeEvidenceRef,
+  normalizeEvidenceAt,
 } from './devsession-contract.js';
 
 const MAX_REPORT_DEVICES = 8;
@@ -79,7 +80,20 @@ function refIdentityOf(detail, source) {
   const archiveId = typeof detail?.archiveId === 'string' && detail.archiveId !== ''
     ? detail.archiveId
     : deriveArchiveId({ projectKey, devSessionId: sessionId, channelId, generation });
-  return { sessionId, source: resolvedSource, projectKey, channelId, generation, archiveId };
+  const devSessionId = typeof detail?.devSessionId === 'string' && detail.devSessionId !== ''
+    ? detail.devSessionId
+    : sessionId;
+  return {
+    sessionId,
+    devSessionId,
+    source: resolvedSource,
+    projectKey,
+    channelId,
+    generation,
+    archiveId,
+    ...typeof detail?.targetDeviceId === 'string' && detail.targetDeviceId !== '' ? { targetDeviceId: detail.targetDeviceId } : {},
+    ...typeof detail?.executionHostId === 'string' && detail.executionHostId !== '' ? { executionHostId: detail.executionHostId } : {},
+  };
 }
 
 /**
@@ -684,7 +698,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   };
 }
 
-function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
+function buildUnverified({ flashes, cycleItems, events, extraGaps, expectedFirmwareSha256 = null }) {
   const out = [];
   for (const record of flashes) {
     const reasons = [];
@@ -696,6 +710,10 @@ function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
       ? (typeof firmware?.sourceElfSha256 === 'string' && /^[0-9a-f]{64}$/i.test(firmware.sourceElfSha256))
       : imageSha;
     if (firmware === null || typeof firmware !== 'object' || !hasSource) reasons.push('firmware-fingerprint-unproven');
+    const wrongElf = expectedFirmwareSha256 !== null
+      && typeof firmware?.imageSha256 === 'string'
+      && firmware.imageSha256.toLowerCase() !== expectedFirmwareSha256.toLowerCase();
+    if (wrongElf) reasons.push('wrong-elf');
     if (reasons.length === 0) continue;
     out.push({
       kind: 'flash',
@@ -703,6 +721,7 @@ function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
       sessionId: record?.sessionId ?? null,
       outcome: record?.outcome ?? 'unknown',
       reasons,
+      ...wrongElf ? { wrongElf: true, expectedSha256: expectedFirmwareSha256, actualSha256: firmware.imageSha256 } : {},
       verified: false,
       at: record?.finishedAt ?? record?.startedAt ?? null,
       evidenceRefs: normalizeRefs(record?.evidenceRefs),
@@ -782,6 +801,86 @@ function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
   return out;
 }
 
+function refsOfReport({ events = [], flashes = [], projectKey }) {
+  const out = [];
+  const seen = new Set();
+  for (const ref of [
+    ...events.flatMap((event) => event.evidenceRefs ?? []),
+    ...flashes.flatMap((record) => normalizeRefs(record.evidenceRefs)),
+  ]) {
+    const normalized = normalizeEvidenceRef(ref);
+    if (normalized === null) continue;
+    const key = JSON.stringify([normalized.kind, normalized.archiveId, normalized.channelId,
+      normalized.kind === 'log' ? normalized.offsetBytes : normalized.byteOffset, normalized.length]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return { refs: out, projectKey };
+}
+
+function buildEvidenceAnomalies({ flashes, events, nowMs, clockDriftThresholdMs }) {
+  const anomalies = [];
+  const anomaliesSeen = new Set();
+  const push = (entry) => {
+    const key = JSON.stringify([entry.kind, entry.at ?? null, entry.evidenceRefs ?? []]);
+    if (anomaliesSeen.has(key)) return;
+    anomaliesSeen.add(key);
+    anomalies.push(entry);
+  };
+  // 时钟漂移：同一条证据链里后发生的事实事件 `at` 早于其引用的归档证据 `at`（超阈值）。
+  for (const event of events) {
+    const eventMs = atMsOf(event.at, null);
+    if (eventMs === null) continue;
+    for (const ref of event.evidenceRefs ?? []) {
+      const refMs = normalizeEvidenceAt(ref.at);
+      if (refMs === null) continue;
+      const driftMs = refMs - eventMs;
+      if (driftMs > clockDriftThresholdMs) {
+        push({
+          kind: 'clock-drift',
+          reason: 'evidence-after-event',
+          at: event.at,
+          evidenceAt: ref.at,
+          driftMs,
+          seq: event.seq ?? null,
+          verified: false,
+          evidenceRefs: [ref],
+        });
+      }
+    }
+  }
+  // 数据丢失：时间线 gap 事件、未闭合缺口或 raw lostBytes/lostChunks 非零。
+  for (const event of events) {
+    if (event.kind !== 'gap') continue;
+    const lost = Number.isFinite(event.details?.lostLines)
+      ? event.details.lostLines
+      : (Number.isFinite(event.details?.count) ? event.details.count : null);
+    push({
+      kind: 'data-loss',
+      reason: event.reason ?? 'gap',
+      at: event.at,
+      lostBytes: null,
+      lostLines: lost,
+      verified: false,
+      evidenceRefs: event.evidenceRefs ?? [],
+    });
+  }
+  for (const record of flashes) {
+    if (record?.verification === 'failed' || (record?.executed === true && record?.outcome === 'failed')) {
+      push({
+        kind: 'flash-failure',
+        reason: record?.outcome ?? 'flash-failed',
+        flashId: record.flashId ?? null,
+        at: record.finishedAt ?? record.startedAt ?? null,
+        verified: false,
+        evidenceRefs: normalizeRefs(record.evidenceRefs),
+      });
+    }
+  }
+  return anomalies;
+}
+
 function buildFirmware(flashes) {
   const out = [];
   for (const record of flashes) {
@@ -804,18 +903,24 @@ export class DeviceEvidenceService {
   #timeline;
   #sessions;
   #flashRecords;
+  #archive;
+  #clockDriftThresholdMs;
   #now;
   #deviceStates = new Map();
   #openGaps = new Map();
   #unsubscribe = [];
 
-  constructor({ timeline, sessions = null, flashRecords = null, now = Date.now } = {}) {
+  constructor({ timeline, sessions = null, flashRecords = null, archive = null, clockDriftThresholdMs = 60_000, now = Date.now } = {}) {
     if (timeline === null || typeof timeline !== 'object' || typeof timeline.appendBestEffort !== 'function') {
       throw new TypeError('DeviceEvidenceService requires a timeline store');
     }
     this.#timeline = timeline;
     this.#sessions = sessions;
     this.#flashRecords = flashRecords;
+    this.#archive = archive ?? (sessions !== null && typeof sessions === 'object' ? (sessions.logArchive ?? null) : null);
+    this.#clockDriftThresholdMs = Number.isFinite(clockDriftThresholdMs) && clockDriftThresholdMs >= 0
+      ? Math.trunc(clockDriftThresholdMs)
+      : 60_000;
     this.#now = typeof now === 'function' ? now : Date.now;
     if (sessions !== null && typeof sessions === 'object') {
       const bind = (name, handler) => {
@@ -1637,7 +1742,10 @@ export class DeviceEvidenceService {
     }];
   }
 
-  #buildDeviceReport({ projectKey, deviceId, query, flashRecords, openGaps, nowMs, hasFilter, flashStoreTruncated = false }) {
+  #buildDeviceReport({
+    projectKey, deviceId, query, flashRecords, openGaps, nowMs, hasFilter,
+    flashStoreTruncated = false, expectedFirmwareSha256 = null, evidenceCheck = null,
+  }) {
     const events = query.events.slice(0, MAX_REPORT_EVENTS);
     const timelineFlashIds = new Set(events.filter((event) => event.kind === 'flash' && typeof event.flashId === 'string').map((event) => event.flashId));
     let flashes = flashRecords;
@@ -1656,6 +1764,7 @@ export class DeviceEvidenceService {
       cycleItems: cycles.items,
       events,
       extraGaps: openGaps,
+      expectedFirmwareSha256,
     });
     const firmware = buildFirmware(flashes);
     const allRefs = [
@@ -1687,6 +1796,16 @@ export class DeviceEvidenceService {
       evidenceRefs: refs,
       events,
       gaps: cycles.gapSummaries,
+      anomalies: [
+        ...buildEvidenceAnomalies({
+          flashes,
+          events,
+          nowMs,
+          clockDriftThresholdMs: this.#clockDriftThresholdMs,
+        }),
+        ...(Array.isArray(evidenceCheck?.losses) ? evidenceCheck.losses : []),
+      ],
+      evidenceCheck: evidenceCheck?.status ?? 'not-requested',
       evidenceRefsTruncated: refsTruncated,
       flashesTruncated,
     };
@@ -1696,7 +1815,10 @@ export class DeviceEvidenceService {
    * 只读跨周期报告。不调用 sessions/catalog/transport；只读时间线存储与 FlashRecordStore。
    * `deviceIds` 为空时取该项目所有已知设备；超过 8 台由动作层拒绝。
    */
-  async report({ projectKey, deviceIds = null, from = null, to = null, sinceSeq = null, now = null } = {}) {
+  async report({
+    projectKey, deviceIds = null, from = null, to = null, sinceSeq = null, now = null,
+    verifyEvidence = false, expectedFirmwareSha256 = null,
+  } = {}) {
     if (typeof projectKey !== 'string' || projectKey === '') {
       throw new TypeError('report requires projectKey');
     }
@@ -1742,7 +1864,16 @@ export class DeviceEvidenceService {
       const flashTotal = Number.isInteger(listed?.total) && listed.total >= 0 ? listed.total : flashRecords.length;
       const flashStoreTruncated = listed?.truncated === true || flashTotal > flashRecords.length;
       const openGaps = this.#openGapsFor(projectKey, deviceId);
+      const evidenceCheck = verifyEvidence === true
+        ? await this.#verifyEvidenceReadOnly(refsOfReport({
+          events: query.events,
+          flashes: flashRecords,
+          projectKey,
+        }), projectKey)
+        : null;
       reports.push(this.#buildDeviceReport({
+        expectedFirmwareSha256,
+        evidenceCheck,
         projectKey,
         deviceId,
         query,
@@ -1762,6 +1893,51 @@ export class DeviceEvidenceService {
       truncated: reports.some((entry) => entry.truncated),
       expired: reports.some((entry) => entry.expired),
     };
+  }
+
+  /**
+   * 只读核验 evidenceRef：逐条调用归档 resolveEvidenceRef 核对 sha256/缺口，
+   * 绝不写索引、不写时间线、不补游标。返回数据丢失与校验失败清单。
+   */
+  async #verifyEvidenceReadOnly({ refs, projectKey }, _projectKey) {
+    if (this.#archive === null || typeof this.#archive.resolveEvidenceRef !== 'function') {
+      return { status: 'unavailable', losses: [] };
+    }
+    const losses = [];
+    for (const ref of refs.slice(0, 200)) {
+      try {
+        const resolved = await this.#archive.resolveEvidenceRef({ projectKey: ref.projectKey ?? projectKey, evidenceRef: ref });
+        if (resolved?.digestVerified === false) {
+          losses.push({ kind: 'checksum-mismatch', at: ref.at, verified: false, evidenceRefs: [ref] });
+        }
+        const lostBytes = Number.isFinite(resolved?.lostBytes) ? resolved.lostBytes : 0;
+        const gaps = Array.isArray(resolved?.gaps) ? resolved.gaps : [];
+        const lostLines = Number.isFinite(resolved?.lostLines) ? resolved.lostLines : 0;
+        if (lostBytes > 0 || gaps.length > 0 || lostLines > 0) {
+          losses.push({
+            kind: 'data-loss',
+            reason: 'archive-loss',
+            lostBytes,
+            lostLines,
+            gaps,
+            at: ref.at,
+            verified: false,
+            evidenceRefs: [ref],
+          });
+        }
+      } catch (error) {
+        const code = typeof error?.code === 'string' ? error.code : 'unknown';
+        losses.push({
+          kind: code === 'logs/evidence-gap' ? 'data-loss' : 'evidence-unresolvable',
+          reason: code,
+          ...error?.details?.gaps !== undefined ? { gaps: error.details.gaps } : {},
+          at: ref.at,
+          verified: false,
+          evidenceRefs: [ref],
+        });
+      }
+    }
+    return { status: 'verified-read-only', losses };
   }
 
   async flush() {

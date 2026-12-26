@@ -349,15 +349,62 @@ export function createDebugToolService({
   const sessionRegistry = registry !== null && typeof registry?.add === 'function' ? registry : null;
   const registeredDebugChannels = new Set();
 
-  /** G4：debug 会话真正登记为共享 SessionRegistry/DevSession 下的 role:'debug' Channel。 */
+  /**
+   * G4 / G5 单卡多通道：debug 会话优先以显式 `workspaceDevSessionId`（或同目标已打开的串口会话 id）
+   * 作为同一 DevSession 工作区下的 `role:'debug'` Channel 登记；没有可挂接工作区时沿用自身 sessionId。
+   * 注册表条目键为该通道的全局唯一 `channelId`，避免与宿主串口会话 id 撞键。
+   */
+  function channelEntryOf(record) {
+    if (sessionRegistry === null) return null;
+    const key = record.registryEntryId ?? record.session.sessionId;
+    try { return sessionRegistry.get(key, { scope: record.scope }); } catch { return null; }
+  }
+
+  function resolveDebugWorkspace(record) {
+    if (sessionRegistry === null) return record.session.sessionId;
+    try {
+      if (record.targetWorkspaceId !== null && record.targetWorkspaceId !== undefined) {
+        const direct = sessionRegistry.resolveByWorkspace(record.targetWorkspaceId, { scope: record.scope });
+        if (direct !== null) return direct.devSessionId;
+      }
+      if (typeof sessionRegistry.resolveByTarget === 'function') {
+        return sessionRegistry.resolveByTarget(record.deviceId, { scope: record.scope })?.devSessionId
+          ?? record.session.sessionId;
+      }
+      return record.session.sessionId;
+    } catch {
+      return record.session.sessionId;
+    }
+  }
+
   function registerDebugChannel(record) {
     if (sessionRegistry === null) return { ok: true };
-    const devSessionId = record.session.sessionId;
-    const channelId = `${devSessionId}:${CHANNEL_ROLE.DEBUG}`;
+    const workspaceId = resolveDebugWorkspace(record);
+    const channelId = `${record.session.sessionId}:${CHANNEL_ROLE.DEBUG}`;
     try {
-      sessionRegistry.add({
-        devSessionId,
+      if (workspaceId === record.session.sessionId) {
+        const solo = sessionRegistry.add({
+          devSessionId: workspaceId,
+          channelId,
+          role: CHANNEL_ROLE.DEBUG,
+          projectKey: record.projectKey,
+          targetDeviceId: record.deviceId,
+          executionHostId: null,
+          generation: record.generation,
+          state: 'active',
+          session: record.session,
+          meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
+        });
+        record.registryEntryId = solo.id;
+        record.workspaceDevSessionId = workspaceId;
+        record.channelId = solo.channelId;
+        record.devSessionId = workspaceId;
+        registeredDebugChannels.add(solo.id);
+        return { ok: true, channelId: solo.channelId, devSessionId: workspaceId, registryEntryId: solo.id };
+      }
+      const entry = sessionRegistry.addChannel({
         channelId,
+        workspaceDevSessionId: workspaceId,
         role: CHANNEL_ROLE.DEBUG,
         projectKey: record.projectKey,
         targetDeviceId: record.deviceId,
@@ -367,36 +414,33 @@ export function createDebugToolService({
         session: record.session,
         meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
       });
-      registeredDebugChannels.add(devSessionId);
-      return { ok: true, channelId, devSessionId };
+      record.registryEntryId = entry.id;
+      record.workspaceDevSessionId = workspaceId;
+      record.channelId = entry.channelId;
+      record.devSessionId = workspaceId;
+      registeredDebugChannels.add(entry.id);
+      return { ok: true, channelId: entry.channelId, devSessionId: workspaceId, registryEntryId: entry.id };
     } catch (error) {
       return { ok: false, problem: error instanceof Error ? error.message : String(error) };
     }
   }
 
-  function unregisterDebugChannel(devSessionId) {
-    if (sessionRegistry === null || typeof devSessionId !== 'string' || devSessionId === '') return;
-    try { sessionRegistry.remove(devSessionId); } catch { /* host teardown best effort */ }
-    registeredDebugChannels.delete(devSessionId);
+  function unregisterDebugChannel(key) {
+    if (sessionRegistry === null || typeof key !== 'string' || key === '') return;
+    try { sessionRegistry.remove(key); } catch { /* host teardown best effort */ }
+    registeredDebugChannels.delete(key);
   }
 
-  /** 锁内重验：只有注册表里同一项目/设备/代次的 debug Channel 才允许继续。 */
   function registryIdentityProblem(record) {
     if (sessionRegistry === null) return null;
-    if (typeof sessionRegistry.get !== 'function') return 'registry-invalid';
-    let entry = null;
-    try {
-      entry = sessionRegistry.get(record.session.sessionId, { scope: record.scope });
-    } catch {
-      entry = null;
-    }
+    const entry = channelEntryOf(record);
     if (entry === null) return 'channel-not-registered';
     if (entry.role !== CHANNEL_ROLE.DEBUG) return 'channel-role-mismatch';
     if (entry.projectKey !== record.projectKey) return 'channel-project-mismatch';
-    if (entry.targetDeviceId !== record.deviceId) return 'channel-device-mismatch';
     if (entry.generation !== record.generation) return 'channel-generation-mismatch';
     return null;
   }
+
 
 /**
  * P2 预检：短时在线窗口（ESP32-S3 深睡 ~300s、COM 口仅在线数秒）是否足够完成计划动作。
@@ -1216,7 +1260,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (id === null) {
       return { failure: debugEnvelopeError('invalid_argument', 'devSessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
     }
-    const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
+    const record = sessions.get(id) ?? closedSessions.get(id) ?? null
+      ?? [...sessions.values()].find((candidate) => candidate.workspaceDevSessionId === id) ?? null;
     if (record === null) {
       return { failure: debugEnvelopeError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found', sessionId: id } }) };
     }
@@ -2339,6 +2384,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       lastAt: now(),
       // G4：debug Channel 与共享 SessionRegistry/DevSession 的关联身份。
       devSessionId: sessionId,
+      workspaceDevSessionId: sessionId,
+      targetWorkspaceId: typeof params.workspaceDevSessionId === 'string' && params.workspaceDevSessionId.trim() !== ''
+        ? params.workspaceDevSessionId.trim()
+        : null,
       channelId: `${sessionId}:${CHANNEL_ROLE.DEBUG}`,
       // N1：窗口只读投影的有界操作列表（内存副本，不新增日志/文件/轮询）。
       operationLog: [],
@@ -2619,7 +2668,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = fiveToolProblemOf('debug_session', { action: 'close', ...params });
     if (problem !== null) return problem;
     const id = textOf(params.devSessionId);
-    const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
+    const record = sessions.get(id) ?? closedSessions.get(id) ?? null
+      ?? [...sessions.values()].find((candidate) => candidate.workspaceDevSessionId === id) ?? null;
     if (record === null) return debugEnvelopeError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
     if (record.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
     if (params.generation !== undefined && params.generation !== record.generation) {
@@ -2846,7 +2896,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       adapterClosed: closed?.ok === true,
       runClosed: true,
     };
-    if (closed?.ok === true) unregisterDebugChannel(id);
+    if (closed?.ok === true) unregisterDebugChannel(record.registryEntryId ?? id);
     if (!debugRegisterCleanupOk) {
       // 进程即使已关，自有断点/观察点/订阅未核验清除也不能报成功；顶层明确并保留修复引用。
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'state_unknown', {
@@ -2914,7 +2964,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       record.closeOutcome = failureResult;
       return failureResult;
     }
-    unregisterDebugChannel(id);
+    unregisterDebugChannel(record.registryEntryId ?? id);
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId: id,
       runId: record.runId,

@@ -422,7 +422,7 @@ function snapshotPayload(session, snapshot, options = {}) {
 const sshCode = (error, fallback) => serviceErrorCode(error, fallback, SSH_TERMINAL_CODE_FAMILIES);
 
 /**
- * `logs.*` / `ssh.profiles.*` 的项目键：项目级令牌只能用绑定项目；root（壳）可指定，
+ * `logs.*` 的项目键：项目级令牌只能用绑定项目；root（壳）可指定，
  * 缺省（含空串/纯空白）落 `uncategorized`，**永不为 global**（§4.4 E `logs.prune`）。
  *
  * 与令牌冲突的提示早在 `authorize()` 就被拒成 `session/scope-required`，这里只取值。
@@ -503,6 +503,7 @@ const P_HOST_WINDOW_SHOW = {};
 
 const P_SESSIONS_LIST = {
   scope: (p) => hintProblem(p?.scope),
+  groupByWorkspace: (p) => optionalBoolean(p?.groupByWorkspace, 'groupByWorkspace'),
 };
 const P_SESSIONS_GET = {
   devSessionId: (p) => sessionIdProblem(p?.devSessionId),
@@ -544,6 +545,8 @@ const P_SERIAL_OPEN = {
   // §3.5：打开时的 `name` 可选，空串/纯空白 = 缺省（由主机填兜底名）。
   // 它**不进** `parseSerialOpenOptions`（§4.4 C 明令），校验只在 `openNameProblem` 一处。
   name: (p) => openNameProblem(p?.name),
+  workspaceDevSessionId: (p) => optionalString(p?.workspaceDevSessionId, 'workspaceDevSessionId'),
+  targetDeviceId: (p) => optionalString(p?.targetDeviceId, 'targetDeviceId'),
 };
 const P_SERIAL_WRITE = writeParams();
 const P_SERIAL_READ = {
@@ -681,6 +684,8 @@ const P_SSH_OPEN = {
   // §3.5：打开时的 `name` 与 `serial.open` 同一判据（openNameProblem）——trim 后 0–40、
   // 去控制字符，空串/纯空白 = 缺省（服务侧落兜底名），不是只查"必须是字符串"。
   name: (p) => openNameProblem(p?.name),
+  workspaceDevSessionId: (p) => optionalString(p?.workspaceDevSessionId, 'workspaceDevSessionId'),
+  targetDeviceId: (p) => optionalString(p?.targetDeviceId, 'targetDeviceId'),
 };
 
 /**
@@ -1204,6 +1209,8 @@ async function runSerialOpen(ctx) {
       projectKey: effectiveProjectKey,
       ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
+      ...ctx.params.workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId: ctx.params.workspaceDevSessionId },
+      ...ctx.params.targetDeviceId === undefined ? {} : { targetDeviceId: ctx.params.targetDeviceId },
       // 冲突判定必须与调用方可见范围一致：否则“看不见、也关不掉”的旧会话会
       // 把新打开挡在 already-active 上（串口同一端口本来就是互斥的资源）。
       scope: ctx.scope,
@@ -1475,16 +1482,39 @@ function authorizeFlashGrant(ctx) {
   return { ok: true, grant, impacts: requiredImpacts, bound: true };
 }
 
+/** 审计归属项目：令牌绑定项目优先；global 调用方用显式 params.projectKey 或会话自身 project。 */
+function auditProjectOf(ctx, sessionId = null) {
+  const candidates = [ctx.scope?.projectKey, ctx.params?.projectKey];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '' && candidate.trim() !== 'uncategorized') {
+      try { return resolveProjectKey(candidate); } catch { /* 试下一来源 */ }
+    }
+  }
+  if (typeof sessionId === 'string' && sessionId !== '') {
+    const found = sessionProjection(ctx.services, sessionId, ctx.scope);
+    const project = found?.project ?? found?.projectKey ?? null;
+    if (typeof project === 'string' && project !== 'uncategorized') {
+      try { return resolveProjectKey(project); } catch { /* 无项目不写审计 */ }
+    }
+  }
+  return null;
+}
+
+function hasSessionIdForAudit(ctx, explicitId = undefined) {
+  return explicitId ?? ctx.params?.devSessionId ?? null;
+}
+
 async function recordFlashBlocked(ctx, auth) {
   const audit = ctx.services.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
   const hasSession = auth.bound === true
     && typeof ctx.params?.devSessionId === 'string' && ctx.params.devSessionId.trim() !== '';
+  const blockedProject = auditProjectOf(ctx, ctx.params?.devSessionId ?? null);
   await audit.recordBestEffort({
     client: auditClient(ctx),
     sessionId: hasSession ? ctx.params.devSessionId.trim() : ctx.action,
     sessionType: 'serial',
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    ...(blockedProject === null ? {} : { project: blockedProject }),
     action: ctx.action,
     outcome: 'blocked',
     code: 'session/scope-required',
@@ -1676,7 +1706,7 @@ async function recordFlashAudit(ctx, result, resolvedSessionId = undefined) {
     client: auditClient(ctx),
     sessionId,
     sessionType: 'serial',
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    ...(auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) === null ? {} : { project: auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) }),
     action: ctx.action,
     outcome: failed ? 'failed' : 'succeeded',
     code,
@@ -1690,6 +1720,7 @@ function flashAuditDetails(result) {
   const fingerprint = result.fingerprint ?? result.plan?.fingerprint
     ?? (result.plan?.firmware !== null && typeof result.plan?.firmware === 'object' ? result.plan.firmware : null);
   const details = {};
+  if (Array.isArray(result.evidenceRefs)) details.evidenceRefs = result.evidenceRefs;
   if (typeof result.flashId === 'string' && result.flashId !== '') details.flashId = result.flashId;
   if (typeof fingerprint?.imageSha256 === 'string' && fingerprint.imageSha256 !== '') {
     details.firmwareSha256 = fingerprint.imageSha256;
@@ -1722,7 +1753,7 @@ async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
     client: auditClient(ctx),
     sessionId,
     sessionType,
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    ...(auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) === null ? {} : { project: auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) }),
     action: ctx.action,
     outcome: 'succeeded',
     code: null,
@@ -1781,6 +1812,8 @@ async function runSshOpen(ctx) {
       ? ctx.scope
       : { ...ctx.scope, projectKey: effectiveProjectKey },
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
+    ...ctx.params.workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId: ctx.params.workspaceDevSessionId },
+    ...ctx.params.targetDeviceId === undefined ? {} : { targetDeviceId: ctx.params.targetDeviceId },
   };
   try {
     const session = await connect.open(request);
@@ -1832,7 +1865,7 @@ async function runSshWrite(ctx) {
     }
     // terminal/*（仲裁的 busy、守卫的 command-blocked）整族透传（§4.6 M2），
     // ssh/session 两族本来就在默认前缀清单里；守卫的 details（规则、提示）原样带出，
-    // 与 `host/ssh-tool.js` 的 `operationFailure` 同一口径。
+    // 与既有 `operationFailure` 同一口径。
     return failure(
       serviceErrorCode(error, 'ssh/terminal-write-failed'),
       operationErrorMessage(error),
@@ -2270,6 +2303,47 @@ function runSessionsList(ctx) {
     return failure('session/list-failed', '会话服务不可用');
   }
   const sessions = service.listSessions({ scope: ctx.scope });
+  const active = withActive(service, ctx.scope, sessions);
+  if (ctx.params.groupByWorkspace === true) {
+    const groups = new Map();
+    for (const row of active) {
+      const workspaceId = row.workspaceDevSessionId ?? row.devSessionId ?? row.id;
+      if (!groups.has(workspaceId)) {
+        groups.set(workspaceId, {
+          devSessionId: workspaceId,
+          projectKey: row.projectKey ?? row.project ?? null,
+          targetDeviceId: row.targetDeviceId ?? null,
+          executionHostIds: [],
+          channels: [],
+          cards: [],
+        });
+      }
+      const group = groups.get(workspaceId);
+      if (row.targetDeviceId != null && group.targetDeviceId === null) group.targetDeviceId = row.targetDeviceId;
+      if (typeof row.executionHostId === 'string' && row.executionHostId !== ''
+        && !group.executionHostIds.includes(row.executionHostId)) {
+        group.executionHostIds.push(row.executionHostId);
+      }
+      group.channels.push({
+        channelId: row.channelId,
+        devSessionId: workspaceId,
+        source: row.source ?? row.sessionType,
+        role: row.sessionType,
+        endpointId: row.endpointId ?? null,
+        targetDeviceId: row.targetDeviceId ?? null,
+        executionHostId: row.executionHostId ?? null,
+        generation: row.generation ?? null,
+        state: row.state,
+        sessionId: row.id,
+      });
+      group.cards.push(row);
+    }
+    return ok({
+      projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
+      sessions: active,
+      workspaces: [...groups.values()],
+    });
+  }
   return ok({
     // 解析后真正用的键：项目级 = 绑定键，壳 global = null（不是"全机列表"的借口）。
     projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,

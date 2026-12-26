@@ -1,12 +1,11 @@
 /**
- * Rune 壳仍需要的 SSH 只读能力（明确壳能力表，非 RETIRED 同名续命）。
+ * Rune 壳仍需要的 SSH 只读能力（明确壳能力表）。
  *
  * - `shell.ssh.profiles`：档案列表（含 host-key 变更摘要）；项目键一律取令牌绑定项目，
  *   或 root/全局调用方显式给出的真实项目键；缺省/uncategorized 一律拒绝（D9）。
  * - `shell.ssh.guard`：命令守卫快照（全局只读事实，不需要项目键）。
  *
- * 旧的 RETIRED 写/管理动作（profile create/update/delete/repair/rotate/audit、
- * guard.set、hostkey.changes）已删除，不再提供同名壳入口。
+ * 只提供只读快照，不提供 profile 写/守卫修改壳入口。
  * L3：只 import L0-L3。
  */
 

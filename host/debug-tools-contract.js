@@ -396,7 +396,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   debug_session: {
     probes: { allowed: [], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
     open: {
-      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose'],
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
       required: ['requestId', 'deviceRef', 'probeRef', 'profileRef'],
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },

@@ -221,7 +221,7 @@ test('G1 shapes: DevSession / Channel / Operation / Event validators accept froz
 
   const logRef = {
     kind: 'log', archiveId: 'ds-1:serial:0', channelId: 'ds-1:serial', sessionId: 'ds-1',
-    source: 'serial', lineCursor: 12, offsetBytes: 1024, length: 64, sha256: 'abc', at: T0,
+    source: 'serial', lineCursor: 12, offsetBytes: 1024, length: 64, sha256: 'a'.repeat(64), at: T0,
   };
   const event = {
     seq: 1,
@@ -250,11 +250,11 @@ test('G1 shapes: DevSession / Channel / Operation / Event validators accept froz
 test('G1 evidenceRef: unified log/raw mapping forbids cross-kind fields and host paths', () => {
   const log = {
     kind: 'log', archiveId: 'ds-1:serial:0', channelId: 'ds-1:serial', sessionId: 'ds-1',
-    source: 'serial', lineCursor: 0, offsetBytes: 0, length: 10, sha256: 'a', at: T0,
+    source: 'serial', lineCursor: 0, offsetBytes: 0, length: 10, sha256: 'a'.repeat(64), at: T0,
   };
   const raw = {
     kind: 'raw', archiveId: 'ds-1:serial:0', channelId: 'ds-1:serial', sessionId: 'ds-1',
-    source: 'serial', byteOffset: 0, length: 10, sha256: 'a', at: T0,
+    source: 'serial', byteOffset: 0, length: 10, sha256: 'a'.repeat(64), at: T0,
   };
   assert.equal(evidenceRefProblem(log), null);
   assert.equal(evidenceRefProblem(raw), null);

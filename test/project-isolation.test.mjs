@@ -125,14 +125,16 @@ async function openSerialIn(service, projectKey, path) {
   return service.open({ path, baudRate: 115200, projectKey });
 }
 
-test('project scope: D9 non-MCP callers must name a real project; legacy uncategorized is read-only fallback', () => {
+test('project scope: D9 all callers must name a real project; uncategorized fallback is removed', () => {
   assert.throws(() => resolveProjectKey(undefined), /explicitly provided/);
   assert.throws(() => resolveProjectKey('   '), /explicitly provided/);
-  assert.throws(() => resolveProjectKey(UNCATEGORIZED_PROJECT_KEY), /migration source/);
+  assert.throws(() => resolveProjectKey(UNCATEGORIZED_PROJECT_KEY), /not an active project/);
+  assert.throws(() => resolveProjectKey(UNCATEGORIZED_PROJECT_KEY, UNCATEGORIZED_PROJECT_KEY), /not an active project/);
   assert.equal(resolveProjectKey(' project-a '), 'project-a');
-  assert.equal(resolveProjectKey(UNCATEGORIZED_PROJECT_KEY, UNCATEGORIZED_PROJECT_KEY), UNCATEGORIZED_PROJECT_KEY);
 
-  assert.equal(scopeAllows(undefined, UNCATEGORIZED_PROJECT_KEY), true, 'legacy record without a key maps to fallback');
+  assert.equal(scopeAllows(undefined, UNCATEGORIZED_PROJECT_KEY), false, 'legacy record without a key never matches');
+  assert.equal(scopeAllows(undefined, undefined), false, 'neither side falls back to uncategorized');
+  assert.equal(scopeAllows(UNCATEGORIZED_PROJECT_KEY, UNCATEGORIZED_PROJECT_KEY), false);
   assert.equal(scopeAllows(PROJECT_A, PROJECT_A), true);
   assert.equal(scopeAllows(PROJECT_A, PROJECT_B), false);
   assert.equal(scopeAllows(PROJECT_A, undefined), false, 'omitting the key must not widen the view');

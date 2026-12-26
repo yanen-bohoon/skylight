@@ -2083,13 +2083,33 @@ export class ChannelArchiveWriter {
         { sessionId: ref.sessionId, archiveId: ref.archiveId },
       );
     }
+    // 身份过滤键核验：跨项目/跨通道引用不能指向同一目录里的别的字节流。
+    const locatedProject = typeof located.projectKey === 'string' && located.projectKey !== ''
+      ? located.projectKey
+      : (typeof located.meta?.projectKey === 'string' ? located.meta.projectKey : null);
+    if (typeof ref.projectKey === 'string' && ref.projectKey !== '' && locatedProject !== null
+      && locatedProject !== ref.projectKey) {
+      throw new ChannelArchiveError(
+        'logs/evidence-mismatch',
+        `projectKey ${ref.projectKey} does not match archive project ${locatedProject}`,
+        { sessionId: ref.sessionId, projectKey: ref.projectKey },
+      );
+    }
+    if (typeof located.meta?.channelId === 'string' && located.meta.channelId !== ''
+      && located.meta.channelId !== ref.channelId) {
+      throw new ChannelArchiveError(
+        'logs/evidence-mismatch',
+        `channelId ${ref.channelId} does not match archive channel ${located.meta.channelId}`,
+        { sessionId: ref.sessionId, channelId: ref.channelId },
+      );
+    }
     if (ref.kind === 'log') {
-      return this.#resolveLogEvidence(ref, located.directory, maxBytes);
+      return this.#resolveLogEvidence(ref, located.directory, maxBytes, located.meta);
     }
     return this.#resolveRawEvidence(ref, located.directory, maxBytes);
   }
 
-  async #resolveLogEvidence(ref, directory, maxBytes) {
+  async #resolveLogEvidence(ref, directory, maxBytes, meta = null) {
     const source = await this.#openLogSource(directory);
     if (source === null) {
       throw new ChannelArchiveError('session/log-not-found', `Session ${ref.sessionId} has no log file`);
@@ -2111,6 +2131,16 @@ export class ChannelArchiveWriter {
           { sessionId: ref.sessionId, length, maxBytes },
         );
       }
+      if (length > 0) {
+        const before = offset === 0 ? null : (await source.read(offset - 1, 1))[0];
+        if (offset > 0 && before !== 0x0a) {
+          throw new ChannelArchiveError(
+            'logs/evidence-mismatch',
+            `log evidence offsetBytes ${offset} is not on a line boundary`,
+            { sessionId: ref.sessionId, offsetBytes: offset, lineCursor: ref.lineCursor },
+          );
+        }
+      }
       const buffer = length === 0 ? Buffer.alloc(0) : await source.read(offset, length);
       const sha256 = sha256Hex(buffer);
       return {
@@ -2129,6 +2159,7 @@ export class ChannelArchiveWriter {
         digestVerified: sha256 === ref.sha256,
         eof: offset + buffer.length >= source.end,
         bytes: buffer.toString('base64'),
+        lostLines: Number.isInteger(meta?.lostLines) ? meta.lostLines : 0,
       };
     } finally {
       await source.close();
@@ -2170,6 +2201,8 @@ export class ChannelArchiveWriter {
         eof: ref.byteOffset >= inspected.streamBytes,
         bytes: '',
         gaps: inspected.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+        lostBytes: inspected.lostBytes ?? 0,
+        lostChunks: inspected.lostChunks ?? 0,
       };
     }
     const start = ref.byteOffset;
