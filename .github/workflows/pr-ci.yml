@@ -49,6 +49,7 @@ jobs:
             test/debug-control-schema.test.mjs
             test/g5-workspace-session.test.mjs
             test/devsession-g1.test.mjs
+            test/b7-package-lifecycle.test.mjs
             test/project-isolation.test.mjs
             test/g3-channel-archive.test.mjs
             test/device-lifecycle-stage2.test.mjs
@@ -104,6 +105,7 @@ jobs:
             test/debug-control-schema.test.mjs \
             test/g5-workspace-session.test.mjs \
             test/devsession-g1.test.mjs \
+            test/b7-package-lifecycle.test.mjs \
             test/project-isolation.test.mjs \
             test/g3-channel-archive.test.mjs \
             test/device-lifecycle-stage2.test.mjs \

@@ -637,6 +637,25 @@ mod tests {
 
     use super::*;
 
+    fn take_new_snapshot_when_ready(
+        worker: &VtWorker,
+        seen_revision: u64,
+        expected_generation: u64,
+        label: &str,
+    ) -> Arc<VtSnapshot> {
+        let started = Instant::now();
+        loop {
+            if let Some(snapshot) = worker.take_new_snapshot(seen_revision, expected_generation) {
+                return snapshot;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{label}: VT snapshot was not published"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn parses_chunked_bytes_off_ui_thread_and_publishes_styled_runs() {
         let mut worker = VtWorker::default();
@@ -644,7 +663,7 @@ mod tests {
         worker.reset(1, 24, 80);
         assert!(worker.send_bytes(1, b"\x1b[31mhi\x1b[0m".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, 0, 1, "snapshot");
         assert_eq!(snapshot.generation, 1);
         assert_eq!(snapshot.contents(), "hi");
         let runs = snapshot.row_runs(0);
@@ -656,7 +675,7 @@ mod tests {
         assert!(worker.send_bytes(1, vec![0xb8]));
         assert!(worker.send_bytes(1, vec![0xad]));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(rev, 1).expect("snapshot2");
+        let snapshot = take_new_snapshot_when_ready(&worker, rev, 1, "snapshot2");
         assert_eq!(snapshot.contents(), "hi中");
     }
 
@@ -670,7 +689,7 @@ mod tests {
             b"hello\x1b[?1049h\x1b[2J\x1b[Htest\x1b[?1h".to_vec()
         ));
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, 0, 1, "snapshot");
         assert!(snapshot.alternate_screen);
         assert_eq!(snapshot.contents(), "test");
         assert!(snapshot.application_cursor);
@@ -682,9 +701,7 @@ mod tests {
         // 离开 alt 屏后恢复主屏。
         assert!(worker.send_bytes(1, b"\x1b[?1049l\x1b[?1l".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker
-            .take_new_snapshot(snapshot.revision, 1)
-            .expect("snapshot3");
+        let snapshot = take_new_snapshot_when_ready(&worker, snapshot.revision, 1, "snapshot3");
         assert!(!snapshot.alternate_screen);
         assert!(!snapshot.application_cursor);
     }
@@ -696,14 +713,12 @@ mod tests {
         worker.reset(1, 24, 80);
         assert!(worker.send_bytes(1, b"old".to_vec()));
         worker.wait_idle_for_test();
-        let old = worker.take_new_snapshot(0, 1).expect("old snapshot");
+        let old = take_new_snapshot_when_ready(&worker, 0, 1, "old snapshot");
         assert_eq!(old.contents(), "old");
 
         // 切换到新代次：立即得到新代次+新 revision 的空快照，旧内容不泄漏。
         worker.reset(2, 30, 100);
-        let blank = worker
-            .take_new_snapshot(old.revision, 2)
-            .expect("blank after reset");
+        let blank = take_new_snapshot_when_ready(&worker, old.revision, 2, "blank after reset");
         assert_eq!(blank.generation, 2);
         assert!(blank.revision > old.revision);
         assert_eq!(blank.contents(), "");
@@ -717,9 +732,7 @@ mod tests {
         assert!(worker.send_bytes(1, b"stale".to_vec()));
         assert!(worker.send_bytes(2, b"new".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker
-            .take_new_snapshot(blank.revision, 2)
-            .expect("new snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, blank.revision, 2, "new snapshot");
         assert_eq!(snapshot.generation, 2);
         assert_eq!(snapshot.contents(), "new");
         assert_eq!((snapshot.rows, snapshot.cols), (30, 100));
@@ -727,9 +740,7 @@ mod tests {
         // 屏幕快照控制（SSH `type:screen`）：重建解析器并喂入快照字节。
         assert!(worker.screen_snapshot(2, 40, 120, b"\x1b[32mok\x1b[0m".to_vec()));
         worker.wait_idle_for_test();
-        let snapshot = worker
-            .take_new_snapshot(snapshot.revision, 2)
-            .expect("screen snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, snapshot.revision, 2, "screen snapshot");
         assert_eq!(snapshot.contents(), "ok");
         assert_eq!((snapshot.rows, snapshot.cols), (40, 120));
         assert_eq!(snapshot.row_runs(0)[0].style.fg, VtColor::Indexed(2));
@@ -737,9 +748,7 @@ mod tests {
         // resize 只改当前代次尺寸。
         assert!(worker.resize(2, 24, 80));
         worker.wait_idle_for_test();
-        let snapshot = worker
-            .take_new_snapshot(snapshot.revision, 2)
-            .expect("resized");
+        let snapshot = take_new_snapshot_when_ready(&worker, snapshot.revision, 2, "resized");
         assert_eq!((snapshot.rows, snapshot.cols), (24, 80));
         assert_eq!(snapshot.contents(), "ok");
     }
@@ -755,7 +764,7 @@ mod tests {
         assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
         worker.reset(2, 24, 80);
         worker.set_parse_delay_for_test(0);
-        let blank = worker.take_new_snapshot(0, 2).expect("new blank");
+        let blank = take_new_snapshot_when_ready(&worker, 0, 2, "new blank");
         assert_eq!(blank.generation, 2);
         assert_eq!(blank.contents(), "");
         worker.wait_idle_for_test();
@@ -765,9 +774,7 @@ mod tests {
         );
         assert!(worker.send_bytes(2, b"fresh".to_vec()));
         worker.wait_idle_for_test();
-        let fresh = worker
-            .take_new_snapshot(blank.revision, 2)
-            .expect("fresh snapshot");
+        let fresh = take_new_snapshot_when_ready(&worker, blank.revision, 2, "fresh snapshot");
         assert_eq!(fresh.contents(), "fresh");
     }
 
@@ -777,7 +784,7 @@ mod tests {
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
         worker.wait_idle_for_test();
-        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+        let baseline = take_new_snapshot_when_ready(&worker, 0, 1, "baseline");
         worker.set_parse_delay_for_test(120);
         assert!(worker.send_bytes(1, b"warm".to_vec()));
         assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
@@ -814,7 +821,7 @@ mod tests {
         );
         worker.set_parse_delay_for_test(0);
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0, 1).expect("snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, 0, 1, "snapshot");
         assert_eq!(snapshot.generation, 1);
         assert_eq!((snapshot.rows, snapshot.cols), (24, 80));
         assert!(!snapshot.contents().is_empty(), "已接受的队列命令应被处理");
@@ -826,7 +833,7 @@ mod tests {
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
         worker.wait_idle_for_test();
-        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+        let baseline = take_new_snapshot_when_ready(&worker, 0, 1, "baseline");
         worker.set_parse_delay_for_test(80);
         assert!(worker.screen_snapshot(1, 400, 1000, b"head".to_vec()));
         assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
@@ -841,7 +848,7 @@ mod tests {
         );
         worker.set_parse_delay_for_test(0);
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0, 1).expect("large snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, 0, 1, "large snapshot");
         assert_eq!((snapshot.rows, snapshot.cols), (400, 1000));
         assert_eq!(snapshot.contents(), "head");
     }
@@ -852,7 +859,7 @@ mod tests {
         worker.ensure_started(None);
         worker.reset(1, 24, 80);
         worker.wait_idle_for_test();
-        let baseline = worker.take_new_snapshot(0, 1).expect("baseline");
+        let baseline = take_new_snapshot_when_ready(&worker, 0, 1, "baseline");
         worker.set_snapshot_build_delay_for_test(120);
         assert!(worker.screen_snapshot(1, 400, 1000, b"head".to_vec()));
         assert!(worker.wait_busy_for_test(Duration::from_secs(2)));
@@ -870,7 +877,7 @@ mod tests {
         );
         worker.set_snapshot_build_delay_for_test(0);
         worker.wait_idle_for_test();
-        let snapshot = worker.take_new_snapshot(0, 1).expect("large snapshot");
+        let snapshot = take_new_snapshot_when_ready(&worker, 0, 1, "large snapshot");
         assert_eq!((snapshot.rows, snapshot.cols), (400, 1000));
         assert_eq!(snapshot.contents(), "headtail");
     }
