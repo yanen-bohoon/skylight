@@ -3,9 +3,13 @@ import { basename, dirname, join } from 'node:path';
 import { resolveStorageRoot } from './storage-paths.js';
 import {
   chmod as nodeChmod,
+  link as nodeLink,
   mkdir as nodeMkdir,
   readFile as nodeReadFile,
   rename as nodeRename,
+  rm as nodeRm,
+  rmdir as nodeRmdir,
+  stat as nodeStat,
   writeFile as nodeWriteFile,
 } from 'node:fs/promises';
 
@@ -240,6 +244,142 @@ const P5_SNAPSHOT_DIR = 'pre-switch-snapshot';
 const P5_SNAPSHOT_INDEX = 'snapshot-files.json';
 export const P5_MAINTENANCE_LOCK_FILE = 'maintenance.lock';
 
+/** P5 维护锁错误：迁移器/存储/回滚共用同一套跨进程锁，各自再映射成自己的对外错误。 */
+export class P5MaintenanceLockError extends Error {
+  constructor(reason, message, details = {}) {
+    super(message);
+    this.name = 'P5MaintenanceLockError';
+    this.code = 'ssh/p5-lock';
+    this.reason = reason;
+    this.details = details;
+  }
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function lockSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** P5 维护锁路径：迁移、生产写入、Host 启动、回滚共用的跨进程排他边界。 */
+export function p5MaintenanceLockPath(sshDir) {
+  return join(assertPath(sshDir, 'sshDir'), P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
+}
+
+/**
+ * 获取 P5 维护锁（真实文件系统 `wx` 原子创建）。
+ *
+ * - 活进程持锁：若其 `kind` 在 `rejectKinds` 中则立即抛 `migration-busy`；否则等待到
+ *   `waitMs` 再抛 `migration-busy`（调用方据此做“等待串行化”或“拒绝写入”）；
+ * - 死进程遗留锁：核对移走的确实是同一份文件后安全退役并重试；
+ * - 释放只删 token 匹配的锁，并尽力清理空目录（并发重试会重新 mkdir）。
+ */
+export async function acquireP5MaintenanceLock({
+  sshDir,
+  waitMs = 10000,
+  pollMs = 25,
+  kind = 'migration',
+  rejectKinds = [],
+} = {}) {
+  const lockPath = p5MaintenanceLockPath(sshDir);
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
+  const deadline = Date.now() + Math.max(0, Number.isFinite(waitMs) ? waitMs : 10000);
+  const rejected = new Set(Array.isArray(rejectKinds) ? rejectKinds : []);
+  let sshDirExisted = true;
+  try { await nodeStat(sshDir); } catch (error) { if (error?.code === 'ENOENT') sshDirExisted = false; }
+  for (;;) {
+    await nodeMkdir(dirname(lockPath), { recursive: true });
+    try {
+      await nodeWriteFile(lockPath, JSON.stringify({
+        version: 1, pid: process.pid, token, startedAt: Date.now(), kind,
+      }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      let released = false;
+      return {
+        path: lockPath,
+        token,
+        kind,
+        async release() {
+          if (released) return;
+          released = true;
+          try {
+            const text = await nodeReadFile(lockPath, 'utf8');
+            const record = JSON.parse(text);
+            if (record?.token === token) {
+              await nodeRm(lockPath, { force: true });
+              try { await nodeRmdir(dirname(lockPath)); } catch { /* 非空或已被并发重试重建：保留目录 */ }
+              if (!sshDirExisted) {
+                try { await nodeRmdir(sshDir); } catch { /* 目录已有内容或已不存在：保留 */ }
+              }
+            }
+          } catch {
+            // 锁已被清理/接管：绝不误删他人的锁。
+          }
+        },
+      };
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue; // 空目录刚被并发释放清掉：重试 mkdir。
+      if (error?.code !== 'EEXIST') {
+        throw new P5MaintenanceLockError('lock-failed', `unable to acquire P5 maintenance lock: ${error?.message ?? String(error)}`, {
+          file: P5_MAINTENANCE_LOCK_FILE, recordId: 'P5',
+        });
+      }
+    }
+    let raw = null;
+    try {
+      raw = await nodeReadFile(lockPath, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw new P5MaintenanceLockError('lock-failed', `unable to read P5 maintenance lock: ${error?.message ?? String(error)}`, {
+        file: P5_MAINTENANCE_LOCK_FILE, recordId: 'P5',
+      });
+    }
+    let record = null;
+    try { record = JSON.parse(raw); } catch { record = null; }
+    const alive = record !== null && Number.isInteger(record.pid) && isProcessAlive(record.pid);
+    if (!alive) {
+      // 死进程留下的维护锁：核对移走的是同一份文件后安全退役，避免误删别人刚建的新锁。
+      const retired = `${lockPath}.stale-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
+      try {
+        await nodeRename(lockPath, retired);
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        throw new P5MaintenanceLockError('lock-failed', `unable to retire stale P5 maintenance lock: ${error?.message ?? String(error)}`, {
+          file: P5_MAINTENANCE_LOCK_FILE, recordId: 'P5',
+        });
+      }
+      let movedRaw = null;
+      try { movedRaw = await nodeReadFile(retired, 'utf8'); } catch { movedRaw = null; }
+      if (movedRaw === raw) {
+        await nodeRm(retired, { force: true }).catch(() => {});
+        continue;
+      }
+      try { await nodeLink(retired, lockPath); } catch { /* 原位已被占用则保留新锁 */ }
+      await nodeRm(retired, { force: true }).catch(() => {});
+      continue;
+    }
+    const holderKind = typeof record.kind === 'string' && record.kind !== '' ? record.kind : 'migration';
+    if (rejected.has(holderKind)) {
+      throw new P5MaintenanceLockError('migration-busy', `P5 maintenance lock is held by ${holderKind} (pid ${record.pid})`, {
+        file: P5_MAINTENANCE_LOCK_FILE, recordId: 'P5', holderKind, pid: record.pid,
+      });
+    }
+    if (Date.now() >= deadline) {
+      throw new P5MaintenanceLockError('migration-busy', `another P5 maintenance operation is running (${holderKind}, pid ${record.pid})`, {
+        file: P5_MAINTENANCE_LOCK_FILE, recordId: 'P5', holderKind, pid: record.pid,
+      });
+    }
+    await lockSleep(pollMs);
+  }
+}
+
 function p5StorageError(message = 'SSH storage is unavailable') {
   return new SshStorageError('ssh/storage-unavailable', message);
 }
@@ -250,7 +390,6 @@ function createP5SwitchAwareDocumentStore({ path, fs, fileName }) {
   const markerPath = join(directory, P5_MARKER_FILE);
   const manifestPath = join(directory, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
   const snapshotDir = join(directory, P5_MIGRATION_DIR, P5_SNAPSHOT_DIR);
-  const maintenanceLockPath = join(directory, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
 
   async function readOptionalText(file) {
     try {
@@ -298,21 +437,34 @@ function createP5SwitchAwareDocumentStore({ path, fs, fileName }) {
       return base.read();
     },
     async write(value) {
-      const markerText = await readOptionalText(markerPath);
-      if (markerText === null) {
-        const manifestText = await readOptionalText(manifestPath);
-        if (manifestText !== null) {
-          const manifest = decodeJsonDocument(manifestText);
-          if (manifest?.inProgress === true) {
-            throw p5StorageError('SSH storage is read-only during P5 migration');
+      // 与迁移共用同一把跨进程维护锁：锁覆盖 marker/manifest 检查、队列排空与完整原子写
+      // （含 temp 写入和 rename）。迁移持锁时立即拒绝；其它生产写持锁时等待串行化。
+      let lock;
+      try {
+        lock = await acquireP5MaintenanceLock({
+          sshDir: directory,
+          kind: 'storage-write',
+          waitMs: 10000,
+          rejectKinds: ['migration', 'host-start', 'rollback'],
+        });
+      } catch {
+        throw p5StorageError('SSH storage is read-only during P5 migration');
+      }
+      try {
+        const markerText = await readOptionalText(markerPath);
+        if (markerText === null) {
+          const manifestText = await readOptionalText(manifestPath);
+          if (manifestText !== null) {
+            const manifest = decodeJsonDocument(manifestText);
+            if (manifest?.inProgress === true) {
+              throw p5StorageError('SSH storage is read-only during P5 migration');
+            }
           }
         }
-        const lockText = await readOptionalText(maintenanceLockPath);
-        if (lockText !== null) {
-          throw p5StorageError('SSH storage is read-only during P5 migration');
-        }
+        return await base.write(value);
+      } finally {
+        await lock.release();
       }
-      return base.write(value);
     },
   };
 }
@@ -321,7 +473,7 @@ function createP5SwitchAwareDocumentStore({ path, fs, fileName }) {
  * Host 启动/运维只读查询：P5 切换未完成（清单 inProgress 或维护锁仍在）时为 active；
  * 完成标记已落盘表示切换已提交，残留锁不再阻塞启动。
  */
-export async function p5MaintenanceStatus({ sshDir, fs = DEFAULT_FILE_SYSTEM } = {}) {
+export async function p5MaintenanceStatus({ sshDir, fs = DEFAULT_FILE_SYSTEM, ignoreLockToken = null } = {}) {
   const directory = assertPath(sshDir, 'sshDir');
   const markerPath = join(directory, P5_MARKER_FILE);
   const manifestPath = join(directory, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
@@ -356,7 +508,15 @@ export async function p5MaintenanceStatus({ sshDir, fs = DEFAULT_FILE_SYSTEM } =
   if (lockText !== null && typeof lockText === 'object' && lockText.unavailable === true) {
     return { active: true, reason: 'lock-unavailable' };
   }
-  if (lockText !== null) return { active: true, reason: 'locked' };
+  if (lockText !== null) {
+    if (typeof ignoreLockToken === 'string' && ignoreLockToken !== '') {
+      try {
+        const record = JSON.parse(lockText);
+        if (record?.token === ignoreLockToken) return { active: false, reason: null };
+      } catch { /* 损坏的锁按 active 处理 */ }
+    }
+    return { active: true, reason: 'locked' };
+  }
   return { active: false, reason: null };
 }
 

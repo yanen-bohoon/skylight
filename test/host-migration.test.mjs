@@ -1,9 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -35,6 +35,7 @@ import { FlashRecordStore } from '../host/flash-records.js';
 import { DeviceEvidenceService } from '../host/device-evidence.js';
 import { JsonFileDocumentStore, createSshStorage, p5MaintenanceStatus } from '../host/ssh-storage.js';
 import { createMainHost } from '../app/main.mjs';
+import { resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
 
 const sha256Hex = (buffer) => createHash('sha256').update(buffer).digest('hex');
 
@@ -127,6 +128,72 @@ async function seedLegacyStorage(paths) {
   await mkdir(join(paths.logsDir, 'hash-a', 'serial-log-1'), { recursive: true });
   await writeFile(join(paths.logsDir, 'hash-a', 'serial-log-1', 'lines.ndjson'), '{"t":1,"s":"in","x":"boot ok\\n"}\n');
   await writeFile(join(paths.logsDir, 'hash-a', 'serial-log-1', 'raw.bin'), Buffer.from([1, 2, 3, 4, 5]));
+}
+
+function waitFor(predicate, { timeoutMs = 10000, intervalMs = 10 } = {}) {
+  return new Promise((resolve, reject) => {
+    const deadline = Date.now() + timeoutMs;
+    const tick = async () => {
+      try {
+        const value = await predicate();
+        if (value) return resolve(value);
+      } catch {
+        // 继续轮询直到超时。
+      }
+      if (Date.now() >= deadline) return reject(new Error('waitFor timeout'));
+      setTimeout(tick, intervalMs);
+    };
+    tick();
+  });
+}
+
+function spawnNodeScript(script, env = {}) {
+  const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: process.cwd(),
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const exited = new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal })));
+  return { child, exited, output: () => stdout, errors: () => stderr };
+}
+
+function killChild(child) {
+  if (child.exitCode === null && child.signalCode === null) {
+    try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+  }
+}
+
+async function stopChild(handle) {
+  killChild(handle.child);
+  await Promise.race([handle.exited, new Promise((resolve) => setTimeout(resolve, 1000))]);
+}
+
+function isolatedCliEnv(baseRoot, home, customRoot = null) {
+  const env = {
+    ...process.env,
+    HOME: home,
+    USERPROFILE: home,
+    XDG_STATE_HOME: join(baseRoot, 'state'),
+    LOCALAPPDATA: join(baseRoot, 'state'),
+  };
+  delete env.SKYLIGHT_HOME;
+  delete env.IO_WORKBENCH_HOME;
+  if (customRoot !== null) env.SKYLIGHT_HOME = customRoot;
+  return env;
+}
+
+function runCli(args, env) {
+  return spawnSync(process.execPath, ['app/migrate.mjs', ...args], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+    env,
+  });
 }
 
 function runP5ChildUntilKill(paths, killStep, timestamp) {
@@ -850,4 +917,375 @@ test('migration P5 P1-b: host startup refuses while P5 maintenance mode is activ
   const rolled = await rollbackP5Migration({ sshDir: paths.sshDir, postSwitchSmokeOk: false });
   assert.equal(rolled.rolledBack, true);
   assert.equal((await p5MaintenanceStatus({ sshDir: paths.sshDir })).active, false);
+});
+
+test('migration P5 P1-a round2: in-flight production write holds maintenance lock across rename; migration waits and keeps both audit entries', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  const auditPath = join(paths.sshDir, 'host-audit.json');
+  let enteredResolve;
+  const renameEntered = new Promise((resolve) => { enteredResolve = resolve; });
+  let releaseResolve;
+  const releaseRename = new Promise((resolve) => { releaseResolve = resolve; });
+  let pausedOnce = false;
+  const gatedFs = {
+    readFile,
+    writeFile,
+    mkdir,
+    chmod,
+    async rename(from, to) {
+      if (!pausedOnce && to === auditPath) {
+        pausedOnce = true;
+        enteredResolve();
+        await releaseRename;
+      }
+      return rename(from, to);
+    },
+  };
+  const storage = createSshStorage({ dataDir: paths.sshDir, fileSystem: gatedFs });
+  const before = await storage.hostAudit.read();
+  assert.equal(before.entries.length, 1);
+  const extra = {
+    ...before.entries[0],
+    at: 1_800_000_000_099,
+    sessionId: 'prod-inflight',
+    action: 'serial.open',
+  };
+  const writePromise = storage.hostAudit.write({ version: 1, entries: [...before.entries, extra] });
+  await renameEntered;
+  assert.equal(
+    existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)),
+    true,
+    '在途生产写必须持有维护锁直到 rename 完成',
+  );
+  const migrationPromise = runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'inflight',
+    projectAssignments: { uncategorized: 'proj-alpha' },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
+  assert.equal(
+    existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE)),
+    false,
+    '迁移必须等待在途写释放维护锁，不得先建立快照/清单',
+  );
+  assert.equal(JSON.parse(await readFile(auditPath, 'utf8')).entries.length, 1, '在途写仍停在 rename 前');
+  releaseResolve();
+  await writePromise;
+  const committed = await migrationPromise;
+  assert.equal(committed.status, 'committed');
+  const auditDoc = JSON.parse(await readFile(auditPath, 'utf8'));
+  assert.equal(auditDoc.entries.length, 2, '迁移必须基于已完成的在途写快照，不得丢行');
+  assert.equal(auditDoc.entries.some((entry) => entry.sessionId === 'prod-inflight'), true);
+  assert.equal((await storage.hostAudit.read()).entries.length, 2);
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+});
+
+test('migration P5 P1-a round2: production write is rejected while migration holds maintenance lock', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  let lockedResolve;
+  const locked = new Promise((resolve) => { lockedResolve = resolve; });
+  let releaseResolve;
+  const release = new Promise((resolve) => { releaseResolve = resolve; });
+  const migrationPromise = runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'live-lock',
+    projectAssignments: { uncategorized: 'proj-alpha' },
+    smokeTest: async () => {
+      lockedResolve();
+      await release;
+      return { ok: true };
+    },
+  });
+  await locked;
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), true);
+  const storage = createSshStorage({ dataDir: paths.sshDir });
+  const before = await storage.hostAudit.read();
+  const extra = { ...before.entries[0], at: 1_800_000_000_199, sessionId: 'prod-while-locked' };
+  await assert.rejects(
+    () => storage.hostAudit.write({ version: 1, entries: [...before.entries, extra] }),
+    (error) => error?.code === 'ssh/storage-unavailable',
+  );
+  assert.equal(JSON.parse(await readFile(join(paths.sshDir, 'host-audit.json'), 'utf8')).entries.length, 1);
+  releaseResolve();
+  const committed = await migrationPromise;
+  assert.equal(committed.status, 'committed');
+  assert.equal(JSON.parse(await readFile(join(paths.sshDir, 'host-audit.json'), 'utf8')).entries.length, 1);
+});
+
+test('migration P5 P1-b round2: real CLI rejects active Host lock under custom SKYLIGHT_HOME', async (t) => {
+  const base = await workspace(t);
+  const customRoot = base.dataDir;
+  const paths = { root: base.root, dataDir: customRoot, sshDir: base.sshDir, logsDir: base.logsDir };
+  await seedLegacyStorage(paths);
+  const home = join(base.root, 'home');
+  const env = isolatedCliEnv(base.root, home, customRoot);
+  const hostDirectory = resolveHostDirectory({ env, platform: process.platform, home });
+  const hostLockFile = resolveLockPaths({ directory: hostDirectory }).lockFile;
+  assert.equal(hostLockFile, join(customRoot, 'skylight', 'host.lock.json'));
+  await writeJson(hostLockFile, {
+    v: 1, pid: process.pid, pipe: 'pipe-custom', discoveryFile: 'discovery-custom', startedAt: Date.now(),
+  });
+  const beforeTimeline = await readFile(join(paths.sshDir, 'device-timeline.json'));
+  const result = runCli(['--phase', 'P5', '--commit'], env);
+  assert.notEqual(result.status, 0, `CLI 必须拒绝活跃 Host：${result.stderr}`);
+  assert.match(result.stderr, /host-active/);
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false, '被拒 CLI 不得写出完成标记');
+  assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+});
+
+test('migration P5 P1-b round2: real CLI rejects active Host lock under default storage root', async (t) => {
+  const base = await workspace(t);
+  const storageRoot = join(base.root, 'state', 'skylight');
+  const paths = { root: base.root, dataDir: storageRoot, sshDir: join(storageRoot, 'ssh'), logsDir: join(storageRoot, 'logs') };
+  await seedLegacyStorage(paths);
+  const home = join(base.root, 'home');
+  const env = isolatedCliEnv(base.root, home, null);
+  const hostDirectory = resolveHostDirectory({ env, platform: process.platform, home });
+  assert.equal(hostDirectory, storageRoot);
+  const hostLockFile = resolveLockPaths({ directory: hostDirectory }).lockFile;
+  assert.equal(hostLockFile, join(storageRoot, 'host.lock.json'));
+  await writeJson(hostLockFile, {
+    v: 1, pid: process.pid, pipe: 'pipe-default', discoveryFile: 'discovery-default', startedAt: Date.now(),
+  });
+  const beforeTimeline = await readFile(join(paths.sshDir, 'device-timeline.json'));
+  const result = runCli(['--phase', 'P5', '--commit'], env);
+  assert.notEqual(result.status, 0, `CLI 必须拒绝活跃 Host：${result.stderr}`);
+  assert.match(result.stderr, /host-active/);
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
+  assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+});
+
+test('migration P5 P1-b round2: rollback acquires maintenance lock and refuses active Host; live migration lock stays intact', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  const committed = await runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'rb-host-active',
+    projectAssignments: { uncategorized: 'proj-alpha' },
+  });
+  assert.equal(committed.status, 'committed');
+  const committedTimeline = await readFile(join(paths.sshDir, 'device-timeline.json'));
+  const hostLockFile = join(paths.dataDir, 'host.lock.json');
+  await writeJson(hostLockFile, {
+    v: 1, pid: process.pid, pipe: 'pipe-rb', discoveryFile: 'discovery-rb', startedAt: Date.now(),
+  });
+  const blocked = await rollbackP5Migration({ sshDir: paths.sshDir, postSwitchSmokeOk: false });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.rolledBack, false);
+  assert.equal(blocked.reason, 'host-active');
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), true, '活跃 Host 时不得撤销标记');
+  assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(committedTimeline), true);
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false, '回滚不得残留自己的锁');
+  await rm(hostLockFile, { force: true });
+  const rolled = await rollbackP5Migration({ sshDir: paths.sshDir, postSwitchSmokeOk: false });
+  assert.equal(rolled.rolledBack, true);
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
+
+  // 另一个活迁移持锁时：回滚必须拒绝且不得删除/覆盖对方的锁。
+  const lockedPaths = await workspace(t);
+  await seedLegacyStorage(lockedPaths);
+  const liveLockPath = join(lockedPaths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
+  const liveLockText = JSON.stringify({
+    version: 1, pid: process.pid, token: 'live-migration-token', startedAt: Date.now(), kind: 'migration',
+  });
+  await mkdir(dirname(liveLockPath), { recursive: true });
+  await writeFile(liveLockPath, liveLockText, 'utf8');
+  const busy = await rollbackP5Migration({ sshDir: lockedPaths.sshDir, postSwitchSmokeOk: false });
+  assert.equal(busy.allowed, false);
+  assert.equal(busy.rolledBack, false);
+  assert.equal(busy.reason, 'migration-busy');
+  assert.equal(existsSync(liveLockPath), true);
+  assert.equal(await readFile(liveLockPath, 'utf8'), liveLockText, '回滚不得删除或覆盖活迁移锁');
+});
+
+test('migration P5 P1-b round2: process-level Host startup and migration are mutually exclusive on maintenance lock', async (t) => {
+  const mainUrl = pathToFileURL(join(process.cwd(), 'app', 'main.mjs')).href;
+  const migratorUrl = pathToFileURL(join(process.cwd(), 'app', 'p5-migrator.mjs')).href;
+  const hostScript = `
+    import { createMainHost } from ${JSON.stringify(mainUrl)};
+    import { existsSync } from 'node:fs';
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitGate = async (name) => {
+      const file = process.env[name];
+      if (!file) return;
+      const deadline = Date.now() + 15000;
+      while (!existsSync(file)) {
+        if (Date.now() > deadline) throw new Error('gate timeout ' + name);
+        await sleep(10);
+      }
+    };
+    const host = await createMainHost({
+      directory: process.env.HOST_DIRECTORY,
+      dataDir: process.env.HOST_DATA_DIR,
+      logsDir: process.env.HOST_LOGS_DIR,
+      shellMode: 'never',
+      services: null,
+      migrate: null,
+      launcherMigration: null,
+      storageMigration: null,
+      acquire: async () => ({ ok: true, mode: 'spawn', pid: process.pid, takeover: false }),
+      listen: async () => {
+        process.stdout.write('HOST_LISTEN_PAUSED\\n');
+        await waitGate('HOST_LISTEN_GATE');
+        return { url: 'http://127.0.0.1:1', close: async () => {} };
+      },
+      warn: () => {},
+    });
+    const startupState = host.state;
+    process.stdout.write('HOST_RESULT ' + JSON.stringify({ state: startupState, error: host.acquireError ?? null }) + '\\n');
+    await waitGate('HOST_EXIT_GATE');
+    await host.dispose?.();
+    process.exit(startupState === 'running' ? 0 : 1);
+  `;
+  const migrationScript = `
+    import { runP5Migration } from ${JSON.stringify(migratorUrl)};
+    import { existsSync } from 'node:fs';
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const waitGate = async (file) => {
+      const deadline = Date.now() + 15000;
+      while (!existsSync(file)) {
+        if (Date.now() > deadline) throw new Error('gate timeout');
+        await sleep(10);
+      }
+    };
+    try {
+      const gate = process.env.MIGRATION_GATE_FILE;
+      const result = await runP5Migration({
+        dataDir: process.env.MIGRATION_DATA_DIR,
+        sshDir: process.env.MIGRATION_SSH_DIR,
+        logsDir: process.env.MIGRATION_LOGS_DIR,
+        commit: true,
+        timestamp: process.env.MIGRATION_TIMESTAMP ?? 'concurrent',
+        projectAssignments: { uncategorized: 'proj-alpha' },
+        ...(gate ? { smokeTest: async () => {
+          process.stdout.write('MIGRATION_LOCKED\\n');
+          await waitGate(gate);
+          return { ok: true };
+        } } : {}),
+      });
+      process.stdout.write('MIGRATION_RESULT ' + JSON.stringify({ status: result.status }) + '\\n');
+    } catch (error) {
+      process.stdout.write('MIGRATION_ERROR ' + JSON.stringify({
+        reason: error?.reason ?? null,
+        message: error?.message ?? String(error),
+      }) + '\\n');
+      process.exitCode = 1;
+    }
+  `;
+
+  // A) 迁移持锁暂停时，Host 启动必须拒绝而非在锁外启动服务；迁移提交后新 Host 才能在完成标记之上启动。
+  const a = await workspace(t);
+  await seedLegacyStorage(a);
+  const migGate = join(a.root, 'migration.gate');
+  const hostExitA = join(a.root, 'host-exit-a.gate');
+  const migA = spawnNodeScript(migrationScript, {
+    MIGRATION_DATA_DIR: a.dataDir,
+    MIGRATION_SSH_DIR: a.sshDir,
+    MIGRATION_LOGS_DIR: a.logsDir,
+    MIGRATION_TIMESTAMP: 'concurrent-mig-first',
+    MIGRATION_GATE_FILE: migGate,
+  });
+  let hostA = null;
+  let hostA2 = null;
+  try {
+    await waitFor(() => migA.output().includes('MIGRATION_LOCKED'));
+    assert.equal(existsSync(join(a.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), true);
+    assert.equal(existsSync(join(a.sshDir, P5_MARKER_FILE)), false);
+    hostA = spawnNodeScript(hostScript, {
+      HOST_DIRECTORY: a.dataDir,
+      HOST_DATA_DIR: a.sshDir,
+      HOST_LOGS_DIR: a.logsDir,
+      HOST_LISTEN_GATE: '',
+      HOST_EXIT_GATE: hostExitA,
+    });
+    await waitFor(() => hostA.output().includes('HOST_RESULT'));
+    assert.match(hostA.output(), /"state":"error"/, '迁移持锁时 Host 必须在同一维护锁上拒绝启动');
+    assert.match(hostA.output(), /host\/start-failed/);
+    assert.match(hostA.output(), /P5 migration maintenance/);
+    await writeFile(hostExitA, 'exit', 'utf8');
+    const refusedExit = await hostA.exited;
+    assert.equal(refusedExit.code, 1, `refused host should exit 1: ${hostA.errors()} ${hostA.output()}`);
+    assert.equal(hostA.output().includes('HOST_LISTEN_PAUSED'), false, '被拒 Host 不得进入服务监听');
+    await writeFile(migGate, 'release', 'utf8');
+    const migExit = await migA.exited;
+    assert.equal(migExit.code, 0, `migration failed: ${migA.errors()} ${migA.output()}`);
+    assert.match(migA.output(), /"status":"committed"/);
+    const hostExitA2 = join(a.root, 'host-exit-a2.gate');
+    hostA2 = spawnNodeScript(hostScript, {
+      HOST_DIRECTORY: a.dataDir,
+      HOST_DATA_DIR: a.sshDir,
+      HOST_LOGS_DIR: a.logsDir,
+      HOST_LISTEN_GATE: '',
+      HOST_EXIT_GATE: hostExitA2,
+    });
+    await waitFor(() => hostA2.output().includes('HOST_RESULT'));
+    assert.match(hostA2.output(), /"state":"running"/);
+    assert.equal(existsSync(join(a.sshDir, P5_MARKER_FILE)), true);
+    await writeFile(hostExitA2, 'exit', 'utf8');
+    const hostExit = await hostA2.exited;
+    assert.equal(hostExit.code, 0, `host failed: ${hostA2.errors()} ${hostA2.output()}`);
+  } finally {
+    await stopChild(migA);
+    if (hostA !== null) await stopChild(hostA);
+    if (hostA2 !== null) await stopChild(hostA2);
+  }
+
+  // B) Host 启动持锁（listen 前暂停）时，迁移必须等待；Host 写出 host.lock 后迁移才拒绝 host-active。
+  const b = await workspace(t);
+  await seedLegacyStorage(b);
+  const beforeTimeline = await readFile(join(b.sshDir, 'device-timeline.json'));
+  const listenGate = join(b.root, 'listen.gate');
+  const hostExitB = join(b.root, 'host-exit-b.gate');
+  const hostB = spawnNodeScript(hostScript, {
+    HOST_DIRECTORY: b.dataDir,
+    HOST_DATA_DIR: b.sshDir,
+    HOST_LOGS_DIR: b.logsDir,
+    HOST_LISTEN_GATE: listenGate,
+    HOST_EXIT_GATE: hostExitB,
+  });
+  let migB = null;
+  try {
+    await waitFor(() => hostB.output().includes('HOST_LISTEN_PAUSED'));
+    assert.equal(existsSync(join(b.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), true, 'Host 启动必须实际持有维护锁');
+    assert.equal(existsSync(join(b.dataDir, 'host.lock.json')), false, 'listen 前尚未写 host.lock.json');
+    migB = spawnNodeScript(migrationScript, {
+      MIGRATION_DATA_DIR: b.dataDir,
+      MIGRATION_SSH_DIR: b.sshDir,
+      MIGRATION_LOGS_DIR: b.logsDir,
+      MIGRATION_TIMESTAMP: 'concurrent-host-first',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(migB.child.exitCode, null, '迁移必须等待 Host 启动释放维护锁');
+    assert.equal(existsSync(join(b.sshDir, P5_MARKER_FILE)), false);
+    await writeFile(listenGate, 'release', 'utf8');
+    await waitFor(() => hostB.output().includes('HOST_RESULT'));
+    assert.match(hostB.output(), /"state":"running"/);
+    assert.equal(existsSync(join(b.dataDir, 'host.lock.json')), true);
+    const migExit = await migB.exited;
+    assert.equal(migExit.code, 1);
+    assert.match(migB.output(), /"reason":"host-active"/);
+    assert.equal(existsSync(join(b.sshDir, P5_MARKER_FILE)), false);
+    assert.equal((await readFile(join(b.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
+    assert.equal(existsSync(join(b.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+    await writeFile(hostExitB, 'exit', 'utf8');
+    const hostExit = await hostB.exited;
+    assert.equal(hostExit.code, 0, `host failed: ${hostB.errors()} ${hostB.output()}`);
+  } finally {
+    if (migB !== null) await stopChild(migB);
+    await stopChild(hostB);
+  }
 });

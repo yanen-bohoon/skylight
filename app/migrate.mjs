@@ -17,7 +17,8 @@ import {
   writeFile as nodeWriteFile,
 } from 'node:fs/promises';
 import { resolveSshDataDirectory, writeFileAtomically } from '../host/ssh-storage.js';
-import { resolveStorageRoot } from '../host/storage-paths.js';
+import { resolveHostDirectory, resolveStorageRoot } from '../host/storage-paths.js';
+import { resolveLockPaths } from './announce.mjs';
 import { pathToFileURL } from 'node:url';
 
 // ---------------------------------------------------------------- 改名 Skylight：CLI 启动器偏好迁移
@@ -857,8 +858,11 @@ export async function main(argv = process.argv.slice(2)) {
     const eq = pair.indexOf('=');
     if (eq > 0) projectAssignments[pair.slice(0, eq)] = pair.slice(eq + 1);
   }
+  // Host 锁目录按统一契约解析：默认根是 `<storageRoot>/host.lock.json`，自定义
+  // SKYLIGHT_HOME 时是 `<SKYLIGHT_HOME>/skylight/host.lock.json`（与 Host 启动同一路径）。
+  const hostLockFile = resolveLockPaths({ directory: resolveHostDirectory() }).lockFile;
   const { runP5Migration } = await import('./p5-migrator.mjs');
-  return runP5Migration({ dataDir, sshDir, logsDir, commit, projectAssignments });
+  return runP5Migration({ dataDir, sshDir, logsDir, commit, projectAssignments, hostLockFile });
 }
 
 const invokedAsScript = process.argv[1]

@@ -26,7 +26,6 @@ import { lstatSync } from 'node:fs';
 import {
   copyFile,
   cp,
-  link,
   lstat,
   mkdir,
   readFile,
@@ -38,7 +37,11 @@ import {
 } from 'node:fs/promises';
 import { TIMELINE_EVENT_KINDS, TIMELINE_VALIDITY_STATES } from '../host/device-timeline.js';
 import { EVIDENCE_REF_KINDS, normalizeEvidenceRef } from '../host/devsession-contract.js';
-import { P5_MAINTENANCE_LOCK_FILE } from '../host/ssh-storage.js';
+import {
+  P5_MAINTENANCE_LOCK_FILE,
+  P5MaintenanceLockError,
+  acquireP5MaintenanceLock as acquireSharedP5MaintenanceLock,
+} from '../host/ssh-storage.js';
 
 export const P5_PHASE = 'P5';
 export const P5_MIGRATION_DIR = 'migration-p5';
@@ -93,90 +96,29 @@ function isProcessAlive(pid) {
   }
 }
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/** P5 迁移维护锁：与 host 启停/生产写入共用的跨进程排他边界（`migration-p5/maintenance.lock`）。 */
-function p5MaintenanceLockPath(sshDir) {
-  return join(sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
-}
-
-async function acquireP5MaintenanceLock({ sshDir, waitMs = 10000, pollMs = 25 }) {
-  const lockPath = p5MaintenanceLockPath(sshDir);
-  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
-  const deadline = Date.now() + Math.max(0, Number.isFinite(waitMs) ? waitMs : 10000);
-  for (;;) {
-    await mkdir(dirname(lockPath), { recursive: true });
-    try {
-      await writeFile(lockPath, JSON.stringify({
-        version: 1, pid: process.pid, token, startedAt: Date.now(),
-      }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
-      return {
-        path: lockPath,
-        token,
-        async release() {
-          try {
-            const text = await readFile(lockPath, 'utf8');
-            const record = JSON.parse(text);
-            if (record?.token === token) await rm(lockPath, { force: true });
-          } catch {
-            // 锁已被清理/接管：绝不误删他人的锁。
-          }
-        },
-      };
-    } catch (error) {
-      if (error?.code !== 'EEXIST') {
-        throw new P5MigrationError('lock-failed', `unable to acquire P5 maintenance lock: ${error?.message ?? String(error)}`, {
-          file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
-        });
-      }
+/** 共用维护锁适配：把存储层的锁错误映射成迁移器稳定 reason。 */
+async function acquireP5MaintenanceLock(options) {
+  try {
+    return await acquireSharedP5MaintenanceLock(options);
+  } catch (error) {
+    if (error instanceof P5MaintenanceLockError) {
+      throw new P5MigrationError(error.reason, error.message, error.details ?? {});
     }
-    let raw = null;
-    try {
-      raw = await readFile(lockPath, 'utf8');
-    } catch (error) {
-      if (error?.code === 'ENOENT') continue;
-      throw new P5MigrationError('lock-failed', `unable to read P5 maintenance lock: ${error?.message ?? String(error)}`, {
-        file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
-      });
-    }
-    let record = null;
-    try { record = JSON.parse(raw); } catch { record = null; }
-    const alive = record !== null && Number.isInteger(record.pid) && isProcessAlive(record.pid);
-    if (!alive) {
-      // 死进程留下的维护锁：与迁移器存储锁同一套安全退役（核对移走的是同一份文件）。
-      const retired = `${lockPath}.stale-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
-      try {
-        await rename(lockPath, retired);
-      } catch (error) {
-        if (error?.code === 'ENOENT') continue;
-        throw new P5MigrationError('lock-failed', `unable to retire stale P5 maintenance lock: ${error?.message ?? String(error)}`, {
-          file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
-        });
-      }
-      let movedRaw = null;
-      try { movedRaw = await readFile(retired, 'utf8'); } catch { movedRaw = null; }
-      if (movedRaw === raw) {
-        await rm(retired, { force: true }).catch(() => {});
-        continue;
-      }
-      try { await link(retired, lockPath); } catch { /* 原位已被占用则保留新锁 */ }
-      await rm(retired, { force: true }).catch(() => {});
-      continue;
-    }
-    if (Date.now() >= deadline) {
-      throw new P5MigrationError('migration-busy', `another P5 migration is running (pid ${record.pid})`, {
-        file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
-      });
-    }
-    await sleep(pollMs);
+    throw error;
   }
 }
 
-/** 迁移前确认 Host 未在运行（活 host.lock.json 视为占用；死 pid 的陈旧线索不阻塞）。 */
+/**
+ * 迁移/回滚前确认 Host 未在运行（活 host.lock.json 视为占用；死 pid 的陈旧线索不阻塞）。
+ * 自定义 SKYLIGHT_HOME 下 Host 锁位于 `<root>/skylight/host.lock.json`（resolveLockPaths），
+ * 所以除显式传入的准确锁路径外，同时检查默认根与自定义根候选。
+ */
 async function assertNoActiveHost({ dataDir, sshDir, hostLockFile = null }) {
-  const candidates = new Set([join(dataDir, 'host.lock.json'), join(dirname(sshDir), 'host.lock.json')]);
+  const candidates = new Set([
+    join(dataDir, 'host.lock.json'),
+    join(dirname(sshDir), 'host.lock.json'),
+    join(dirname(sshDir), 'skylight', 'host.lock.json'),
+  ]);
   if (typeof hostLockFile === 'string' && hostLockFile !== '') candidates.add(hostLockFile);
   for (const file of candidates) {
     let text;
@@ -1697,11 +1639,11 @@ export async function rollbackP5Migration({
   coldBackupCreatedAtMs = Date.now(),
   now = Date.now,
   modifiedByLaterPhase = false,
+  hostLockFile = null,
 } = {}) {
   const markerPath = join(sshDir, P5_MARKER_FILE);
-  const markerExists = await pathExists(markerPath);
-  const decision = evaluateP5Rollback({
-    markerLanded: markerExists,
+  let decision = evaluateP5Rollback({
+    markerLanded: await pathExists(markerPath),
     postSwitchSmokeOk,
     coldBackupCreatedAtMs,
     now,
@@ -1709,72 +1651,103 @@ export async function rollbackP5Migration({
   });
   if (!decision.allowed) return { ...decision, rolledBack: false };
 
-  const resolvedSnapshot = snapshotDir ?? join(sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot');
-  const manifestRead = await readJsonSafe(join(sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE));
-  const migrationInProgress = manifestRead.exists && manifestRead.value?.inProgress === true;
-  // 另一个活着的迁移进程持锁时，回滚不得抢锁/破坏进行中的切换。
-  const lockPath = p5MaintenanceLockPath(sshDir);
+  // 回滚与迁移、生产写入、Host 启动共用同一把维护锁：必须实际取得锁后再恢复/删锁；
+  // 活迁移/启动中的 Host 持锁时立即拒绝，绝不抢锁或只检查后直接删锁。
+  let maintenanceLock;
   try {
-    const lockText = await readFile(lockPath, 'utf8');
-    const lockRecord = JSON.parse(lockText);
-    if (Number.isInteger(lockRecord?.pid) && lockRecord.pid !== process.pid && isProcessAlive(lockRecord.pid)) {
-      return { ...decision, allowed: false, rolledBack: false, reason: 'migration-busy' };
-    }
-  } catch { /* 无锁或陈旧锁：按恢复流程处理 */ }
-  const releaseLock = async () => {
-    await rm(lockPath, { force: true }).catch(() => {});
-  };
-  if (decision.mode === 'discard-temp') {
-    // 判据①：标记未落盘。若中断发生在写出过程中（SIGKILL/钩子失败），生产读侧已由快照视图
-    // 屏蔽半成品；回滚必须把被覆盖文档恢复成快照原字节、删除本阶段新建文件，再清临时文件。
-    // 迁移未完成（manifest inProgress）但快照缺失/恢复失败时保持阻断，绝不 deactivate 回落半成品。
-    if (migrationInProgress && !(await pathExists(join(resolvedSnapshot, 'snapshot-files.json')))) {
-      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing', restoredSnapshot: false };
-    }
-    let removed = 0;
-    let restoredSnapshot = false;
-    try {
-      restoredSnapshot = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
-    } catch {
-      if (migrationInProgress) {
-        return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+    maintenanceLock = await acquireP5MaintenanceLock({
+      sshDir,
+      kind: 'rollback',
+      waitMs: 10000,
+      rejectKinds: ['migration', 'host-start'],
+    });
+  } catch (error) {
+    if (error instanceof P5MigrationError) {
+      if (error.reason === 'migration-busy' && error.details?.holderKind === 'host-start') {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'host-active' };
       }
-      throw new P5MigrationError('snapshot-restore-failed', 'failed to restore pre-switch snapshot', {
-        file: 'snapshot-files.json', recordId: P5_PHASE,
-      });
+      if (error.reason === 'migration-busy') {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'migration-busy' };
+      }
+      return { ...decision, allowed: false, rolledBack: false, reason: error.reason ?? 'lock-failed' };
     }
-    if (migrationInProgress && !restoredSnapshot) {
-      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing', restoredSnapshot: false };
-    }
+    throw error;
+  }
+  try {
+    // 持锁后确认 Host 已停止：活 host.lock.json 拒绝回滚，不修改任何生产文档或锁。
     try {
-      removed = await removeTempFiles(sshDir);
-      await rm(markerPath, { force: true });
-      await deactivateMigrationManifest(sshDir);
-      await releaseLock();
+      await assertNoActiveHost({ dataDir: dirname(sshDir), sshDir, hostLockFile });
     } catch (error) {
-      if (migrationInProgress) {
-        return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+      if (error instanceof P5MigrationError && error.reason === 'host-active') {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'host-active' };
       }
       throw error;
     }
-    return { ...decision, rolledBack: true, removedTempFiles: removed, restoredSnapshot };
-  }
+    // 等锁期间状态可能已变化（另一个迁移提交/回滚）：持锁后重新判定一次。
+    decision = evaluateP5Rollback({
+      markerLanded: await pathExists(markerPath),
+      postSwitchSmokeOk,
+      coldBackupCreatedAtMs,
+      now,
+      modifiedByLaterPhase,
+    });
+    if (!decision.allowed) return { ...decision, rolledBack: false };
 
-  if (!(await pathExists(resolvedSnapshot))
-    || !(await pathExists(join(resolvedSnapshot, 'snapshot-files.json')))) {
-    return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
+    const resolvedSnapshot = snapshotDir ?? join(sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot');
+    const manifestRead = await readJsonSafe(join(sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE));
+    const migrationInProgress = manifestRead.exists && manifestRead.value?.inProgress === true;
+    if (decision.mode === 'discard-temp') {
+      // 判据①：标记未落盘。若中断发生在写出过程中（SIGKILL/钩子失败），生产读侧已由快照视图
+      // 屏蔽半成品；回滚必须把被覆盖文档恢复成快照原字节、删除本阶段新建文件，再清临时文件。
+      // 迁移未完成（manifest inProgress）但快照缺失/恢复失败时保持阻断，绝不 deactivate 回落半成品。
+      if (migrationInProgress && !(await pathExists(join(resolvedSnapshot, 'snapshot-files.json')))) {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing', restoredSnapshot: false };
+      }
+      let removed = 0;
+      let restoredSnapshot = false;
+      try {
+        restoredSnapshot = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
+      } catch {
+        if (migrationInProgress) {
+          return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+        }
+        throw new P5MigrationError('snapshot-restore-failed', 'failed to restore pre-switch snapshot', {
+          file: 'snapshot-files.json', recordId: P5_PHASE,
+        });
+      }
+      if (migrationInProgress && !restoredSnapshot) {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing', restoredSnapshot: false };
+      }
+      try {
+        removed = await removeTempFiles(sshDir);
+        await rm(markerPath, { force: true });
+        await deactivateMigrationManifest(sshDir);
+      } catch (error) {
+        if (migrationInProgress) {
+          return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+        }
+        throw error;
+      }
+      return { ...decision, rolledBack: true, removedTempFiles: removed, restoredSnapshot };
+    }
+
+    if (!(await pathExists(resolvedSnapshot))
+      || !(await pathExists(join(resolvedSnapshot, 'snapshot-files.json')))) {
+      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
+    }
+    let restored = false;
+    try {
+      restored = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
+    } catch {
+      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+    }
+    if (!restored) {
+      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
+    }
+    await rm(markerPath, { force: true });
+    await deactivateMigrationManifest(sshDir);
+    return { ...decision, rolledBack: true, removedMarker: true, restoredSnapshot: true };
+  } finally {
+    await maintenanceLock.release();
   }
-  let restored = false;
-  try {
-    restored = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
-  } catch {
-    return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
-  }
-  if (!restored) {
-    return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
-  }
-  await rm(markerPath, { force: true });
-  await deactivateMigrationManifest(sshDir);
-  await releaseLock();
-  return { ...decision, rolledBack: true, removedMarker: true, restoredSnapshot: true };
 }

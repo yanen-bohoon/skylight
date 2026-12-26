@@ -21,7 +21,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
-import { p5MaintenanceStatus, resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { acquireP5MaintenanceLock, p5MaintenanceStatus, resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
@@ -607,17 +607,6 @@ export async function createMainHost({
     recordAbandoned: (row) => recordAudit(resolvedDataDir, row, now, warn),
   });
 
-  // P5 切换未完成/维护锁仍在时不得启动 Host（与迁移 CLI 的维护锁同一排他边界）。
-  const p5Status = await p5MaintenanceStatus({ sshDir: resolvedDataDir });
-  if (p5Status.active) {
-    host.state = 'error';
-    host.acquireError = {
-      code: 'host/start-failed',
-      message: `P5 migration maintenance mode is active (${p5Status.reason}); finish or roll back migration before starting Host`,
-    };
-    return host;
-  }
-
   /**
    * 主机报的壳三字段（`host.status.host.shell`）：`attached` 由 `/events` 的 `client=shell`
    * 连接数定，`pid`/`windowOpen` 由壳握手时自报。`http.bindings` 要到 ④ 才存在，这里用
@@ -668,6 +657,38 @@ export async function createMainHost({
     } catch (error) {
       warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
     }
+  }
+
+  // P5 切换/回滚与 Host 启动共用同一把跨进程维护锁：先实际取得锁，再检查状态并启动服务，
+  // 持锁直到启动完成/失败返回；避免“只查标志后迁移在服务起来前插入”的竞争窗口。
+  let p5StartupLock;
+  try {
+    p5StartupLock = await acquireP5MaintenanceLock({
+      sshDir: resolvedDataDir,
+      kind: 'host-start',
+      waitMs: 10000,
+      rejectKinds: ['migration', 'rollback'],
+    });
+  } catch (error) {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${error?.reason ?? 'lock-busy'}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  }
+  try {
+  const p5Status = await p5MaintenanceStatus({
+    sshDir: resolvedDataDir,
+    ignoreLockToken: p5StartupLock.token,
+  });
+  if (p5Status.active) {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5Status.reason}); finish or roll back migration before starting Host`,
+    };
+    return host;
   }
 
   // ①b 迁移钩子（P5 不再做 U6 默认桶搬运；`uncategorized` 归位只由显式 `app/migrate.mjs --phase P5 --commit` 迁移器处理）。
@@ -968,6 +989,9 @@ export async function createMainHost({
     return runShutdownOriginal(...args);
   };
   return host;
+  } finally {
+    await p5StartupLock.release();
+  }
 }
 
 async function closeShared(host, announcement, logsDir, lockFile, warn, { removeLock = true } = {}) {
