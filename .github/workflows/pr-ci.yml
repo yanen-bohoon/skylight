@@ -17,6 +17,7 @@ jobs:
     timeout-minutes: 30
     env:
       CI: 'true'
+      DSH_REAL_SERIAL_PORT: __SKYLIGHT_CI_NO_DEVICE__
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,6 +31,9 @@ jobs:
       - name: Check whitespace diff
         shell: bash
         run: git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - name: Pin yml attributes for runner checkout only
+        shell: bash
+        run: printf '\n*.yml text eol=lf\n' >> .git/info/attributes
       - name: Run tests
         run: npm test
       - name: Check MCP description budget
