@@ -642,16 +642,27 @@ test('G3 唯一写入者与旧路径删除：归档文件只由 log-archive.js �
   assert.equal(/serialLog\/stream|serialLog\/ssh\/terminal\/stream|SERIAL_LOG_STREAM_PATH|SSH_TERMINAL_STREAM_PATH/.test(streamPaths), false);
   assert.equal(PROTOCOL_STREAM_PATH, CHANNEL_STREAM_PATH);
 
-  // 阻断 1 防再漂：scripts/*.mjs 不得再 import/new 已删除的旧归档类名或旧流符号。
+  // 阻断 1 防再漂：scripts 下全部 .mjs（含 scripts/debug-* 等子目录）不得再 import/new
+  // 已删除的旧归档类名或旧流符号；只扫顶层会漏掉 debug 子目录里的脚本。
   const scriptsDir = join(ROOT, 'scripts');
+  const scriptFiles = [];
+  const walkScripts = (directory, relative) => {
+    for (const item of readdirSync(directory, { withFileTypes: true })) {
+      const nextRelative = relative === '' ? item.name : `${relative}/${item.name}`;
+      if (item.isDirectory()) walkScripts(join(directory, item.name), nextRelative);
+      else if (item.isFile() && item.name.endsWith('.mjs')) scriptFiles.push(nextRelative);
+    }
+  };
+  walkScripts(scriptsDir, '');
+  assert.ok(scriptFiles.some((name) => name.startsWith('debug-')), '递归扫描必须覆盖 scripts/debug-* 子目录');
   const scriptOffenders = [];
-  for (const name of readdirSync(scriptsDir).filter((item) => item.endsWith('.mjs'))) {
+  for (const name of scriptFiles) {
     const source = readFileSync(join(scriptsDir, name), 'utf8');
     if (/\bSerialLogArchive(?:Error)?\b|\bSERIAL_LOG_STREAM_PATH\b|\bSSH_TERMINAL_STREAM_PATH\b|\bregisterSerialLogStream\b|\bregisterSshTerminalStream\b/.test(source)) {
       scriptOffenders.push(name);
     }
   }
-  assert.deepEqual(scriptOffenders, [], 'scripts 不得引用已删除的 SerialLogArchive/旧流符号');
+  assert.deepEqual(scriptOffenders, [], 'scripts（递归含 scripts/debug-*）不得引用已删除的 SerialLogArchive/旧流符号');
   const benchSource = readFileSync(join(scriptsDir, 'bench-serial-read-backpressure.mjs'), 'utf8');
   assert.match(benchSource, /new ChannelArchiveWriter\(/);
 });

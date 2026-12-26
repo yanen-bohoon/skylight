@@ -96,6 +96,16 @@ function blockingFlash() {
   };
 }
 
+const FLASH_PROJECT = 'project-a';
+const flashGrant = () => [{
+  id: 'grant-op', projectKey: FLASH_PROJECT, deviceId: 'sess-dev',
+  actions: ['flash', 'erase', 'reset'], impact: ['all'], scope: 'device',
+  expiresAt: Date.now() + 600_000,
+}];
+const flashBinding = () => ({
+  operationBindingOf: (id) => ({ targetDeviceId: 'sess-dev', channelId: `${id}:serial`, generation: 0 }),
+});
+
 const dispatch = (harness, action, params, options = {}) => {
   const run = harness.dispatcher.handlesShell(action) ? harness.dispatcher.dispatchShell : harness.dispatcher.dispatch;
   return run(
@@ -149,23 +159,26 @@ test('F2 dispatcher: abort reaches the service, returns one unified cancelled en
 
 test('F2 dispatcher: a same-id retry while running answers in-progress; another project cannot claim the id', async () => {
   const flash = blockingFlash();
-  const harness = actionHarness({ services: { flash: flash.service } });
+  const harness = actionHarness({ services: { flash: flash.service, sessions: flashBinding(), flashGrants: flashGrant } });
   const params = {
     action: 'flash',
     devSessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
+    grantRef: 'grant-op',
   };
+  const projectToken = harness.tokenForProject(FLASH_PROJECT);
   const controller = new AbortController();
   const pending = dispatch(harness, 'serial.flash', params, {
+    token: projectToken,
     operationId: 'op-running-1',
     deadlineAt: Date.now() + 5000,
     signal: controller.signal,
   });
   await flash.inWrite;
 
-  const duplicate = await dispatch(harness, 'serial.flash', params, { operationId: 'op-running-1' });
+  const duplicate = await dispatch(harness, 'serial.flash', params, { token: projectToken, operationId: 'op-running-1' });
   assert.equal(duplicate.ok, false);
   assert.equal(duplicate.error.code, 'session/already-active');
   assert.equal(duplicate.error.details.reason, 'operation-in-progress');
@@ -218,16 +231,20 @@ test('F2 dispatcher: an explicit deadline ends the wait with a timeout-marked ab
 
 test('F2 dispatcher: serial.flash cancellation aborts the signal and preserves the four-axis unknown result', async () => {
   const flash = blockingFlash();
-  const harness = actionHarness({ services: { flash: flash.service } });
+  const harness = actionHarness({ services: { flash: flash.service, sessions: flashBinding(), flashGrants: flashGrant } });
+  const projectToken = harness.tokenForProject(FLASH_PROJECT);
   const controller = new AbortController();
-
-  const pending = dispatch(harness, 'serial.flash', {
+  const flashParams = {
     action: 'flash',
     devSessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {
+    grantRef: 'grant-op',
+  };
+
+  const pending = dispatch(harness, 'serial.flash', flashParams, {
+    token: projectToken,
     operationId: 'op-flash-1',
     deadlineAt: Date.now() + 5000,
     signal: controller.signal,
@@ -248,13 +265,9 @@ test('F2 dispatcher: serial.flash cancellation aborts the signal and preserves t
     active: 0, retained: 1, timers: 0, listeners: 0,
   });
 
-  const replay = await dispatch(harness, 'serial.flash', {
-    action: 'flash',
-    devSessionId: 'session-1',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
-  }, { operationId: 'op-flash-1' });
+  const replay = await dispatch(harness, 'serial.flash', flashParams, {
+    token: projectToken, operationId: 'op-flash-1',
+  });
   assert.deepEqual(replay, result, '重放拿到同一个完成结果');
   assert.equal(flash.state.calls, 1, 'unknown 结果绝不自动重发');
 });

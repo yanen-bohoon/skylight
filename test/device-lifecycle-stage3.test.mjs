@@ -19,6 +19,7 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as wait } from 'node:timers/promises';
 
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -148,6 +149,7 @@ async function createStack(t, {
   stack.dispatcher = dispatcher;
   stack.host = host;
   stack.baseUrl = baseUrl;
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
 
   const originalSpawn = cp.spawn;
   cp.spawn = (_command, args = []) => {
@@ -182,27 +184,31 @@ async function createStack(t, {
   };
   stack.callMcp = async (projectKey, name, params = {}) => {
     const token = stack.tokenFor(projectKey);
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, projectKey) : params;
     const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.MCP}?${protocol.TOKEN_QUERY}=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name, arguments: { project: projectKey, ...params } },
+        params: { name, arguments: { project: projectKey, ...prepared } },
       }),
     });
     const body = await response.json();
+    const payload = grantFixture.recordSession(JSON.parse(body.result.content[0].text), projectKey);
     return {
       isError: body.result?.isError === true ? true : undefined,
-      payload: JSON.parse(body.result.content[0].text),
+      payload,
     };
   };
   stack.callRpc = async (action, params = {}, token = ROOT_TOKEN) => {
+    const projectKey = typeof params?.projectKey === 'string' && params.projectKey !== '' ? params.projectKey : PROJECT;
+    const prepared = action === 'serial.flash' ? grantFixture.prepareFlashParams(params, projectKey) : params;
     const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.RPC}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action, params, client: { kind: 'shell', pid: 42 } }),
+      body: JSON.stringify({ action, params: prepared, client: { kind: 'shell', pid: 42 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json(), projectKey);
   };
   stack.callStdio = async (projectKey, name, params = {}) => {
     const hostPid = process.pid;

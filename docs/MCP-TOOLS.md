@@ -479,7 +479,7 @@ serial_close({ "project": "demo", "devSessionId": "serial-1" })
 | `host` | string | 是 | — | 主机名或 IP |
 | `port` | integer | 否 | 22 | SSH 端口 |
 | `username` | string | 是 | — | 远端用户 |
-| `keyPath` | string | 否 | — | 身份文件；省略时用 Host 托管密钥 |
+| `profileId` | string | 否 | — | Host 托管档案 id；只引用受控档案，不传私钥内容/路径/口令（D7） |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符 |
 
 **返回**
@@ -494,7 +494,7 @@ serial_close({ "project": "demo", "devSessionId": "serial-1" })
 **示例**
 
 ```json
-ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
+ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "profileId": "prod" })
 ```
 
 ### ssh_exec
@@ -589,6 +589,7 @@ ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 | `bootLogMs` | integer | 否 | 0 | 复位后捕获启动日志时长（ms）；有界保存，丢失/截断/缺口如实记录，0 关闭 |
 | `resetTimeoutMs` | integer | 否 | 15000 | 独立复位与重枚举等待的超时（ms），只影响复位阶段 |
 | `resumeTimeoutMs` | integer | 否 | 15000 | 挂起窗口结束后等待会话恢复的超时（ms），只影响恢复阶段 |
+| `grantRef` | string | 逐 action 必填 | — | 人类审批/受控授权源签发的显式 grant id；`flash` / `erase` / `reset` 必填（缺省在 MCP 工具层与动作层均拒绝）。grant 必须与令牌绑定项目一致，并绑定真实会话的 `targetDeviceId`、动作、影响与有效期；`resetAfter:"hard"` 的 `flash` 需要同时具备 `write` 与 `reset` 影响。grant 只用于授权校验，绝不下传烧录工具 |
 
 **动作**
 
@@ -599,7 +600,7 @@ ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 - `reset`：独立复位（硬复位，独立 `resetTimeoutMs`，可配合 `bootLogMs`），不调用 esptool，也不依赖 debug/OpenOCD 五工具。
 - `history`：按项目作用域查询持久 `FlashRecord`（可选显式 `devSessionId` 过滤；不触碰设备，载荷不含宿主路径）；不指定会话时返回项目内记录；MCP、stdio 代理与 `/rpc` 同一语义。
 
-**显式会话**：`serial_flash` 只接受显式 `devSessionId` 指向的本项目既有串口会话；不接受 `stableId`/`portPath` 离线预备会话，也不会隐式选择默认/最新会话。
+**显式会话与显式授权**：`serial_flash` 只接受显式 `devSessionId` 指向的本项目既有串口会话；不接受 `stableId`/`portPath` 离线预备会话，也不会隐式选择默认/最新会话。危险动作 `flash` / `erase` / `reset` 必须携带 `grantRef`：动作层同时校验项目级令牌作用域 + 会话真实绑定（`targetDeviceId`）+ grant 的项目/设备/动作/影响/有效期（双校验）；缺失、未找到、过期、错项目、错设备、错动作、错影响一律以 `session/scope-required` 拒绝，`executed:false`、不调用工具/进程，并写 blocked 审计。审计存储不可持久化时，高影响操作在处理器执行前以 `host/internal`（`details.reason:"audit-unavailable"`）拒绝。
 
 **ELF 直烧（兼容 BIN，关键约束）**
 
@@ -777,7 +778,7 @@ serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "m
 ### serial_raw_read
 
 按页读取串口会话捕获的原始 RX 字节（`transport.onData` 原样块，不解码、不拆行，**不含 TX**），
-默认以 base64 返回。
+只以 base64 返回；响应与所有错误都不包含宿主绝对路径（D7）。
 
 **参数**
 
@@ -787,9 +788,8 @@ serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "m
 | `devSessionId` | string | 是 | — | 会话 id（活跃或已关闭都可） |
 | `byteOffset` | integer | 否 | 0 | `raw.bin` 的**文件偏移**（不是逻辑流偏移） |
 | `maxBytes` | integer | 否 | 65536 | 1..1048576 |
-| `mode` | string | 否 | `"base64"` | `"base64"` 或 `"file"` |
 
-**返回（默认 `mode:"base64"`）**
+**返回**
 
 ```json
 { "ok": true, "sessionId": "serial-1", "fileRef": "raw://serial-1/raw.bin",
@@ -800,18 +800,7 @@ serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "m
 - `byteOffset` 是 `raw.bin` 的文件偏移；从 0 开始，用 `nextOffset` 翻页直到 `eof: true`。
 - `gaps` 是逻辑流里从未落盘的区间（`{streamOffset, bytes}`），因此返回字节可能短于覆盖的流范围。
 - `fileRef` 不透明，不要把它变成宿主路径。
-
-**返回（显式 `mode:"file"`）**
-
-```json
-{ "ok": true, "sessionId": "serial-1", "mode": "file", "fileRef": "raw://serial-1/raw.bin",
-  "streamBytes": 4096, "persistedBytes": 2048, "lostBytes": 0, "lostChunks": 0, "gaps": [],
-  "paths": { "rawBin": "<宿主绝对路径>", "rawIndex": "<宿主绝对路径>", "rawMeta": "<宿主绝对路径>" } }
-```
-
-`mode:"file"` 不返回 base64 字节，只返回 `raw.bin`、`raw.index.ndjson`、`raw.meta.json` 的宿主本地
-绝对路径，供**本地 agent**直接读文件。宿主路径只在这种显式模式下出现；缺省响应和所有错误都绝不包含
-宿主路径。客户端不能传路径：会话只按项目作用域解析。
+- `mode` 参数已按 D7 移除：工具层与动作层拒绝该参数；原始字节只能按 `byteOffset` 分页取回，宿主路径不出现在响应或错误中。客户端不能传路径：会话只按项目作用域解析。
 
 **错误**：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、
 `session/log-archive-unavailable`、`session/validation-failed`。
@@ -866,7 +855,7 @@ serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0
 ### SSH open → exec → close
 
 ```json
-ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
+ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "profileId": "prod" })
 ssh_exec({ "project": "demo", "devSessionId": "ssh-1", "command": "uname -a" })
 ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 ```
@@ -887,7 +876,7 @@ serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0
 serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 65536, "maxBytes": 65536 })
 ```
 
-循环到 `eof: true` 为止；需要直接读文件的本地 agent 用 `mode:"file"` 取 `paths`。
+循环到 `eof: true` 为止；宿主路径不经 MCP 返回，按 `fileRef` + `byteOffset` 取回字节。
 
 ## 错误码总表
 
@@ -1061,7 +1050,7 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
 只有 F1 核验的 root + shell 可用。经 `/rpc` 提交 `params.projectKey`、`decision` 和 `grant`。
 `approve` 需提供唯一 id、同项目 projectKey、规范大写 MAC 的 esp32s3 设备号 deviceId、
 actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 只需 grant.id 和外层项目键。
-决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。生产组合忽略开发 grant 文件和环境授权。
+决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。调试门开启时，debug 与危险烧录动作（`flash`/`erase`/`reset`）只认这份人类审批授权；审批台账为空时烧录授权来源退回隔离根/环境中的 `SKYLIGHT_DEBUG_GRANTS`（`loadGrants`），不叠第二套放行逻辑。人类旁观不自动授权高影响操作，非人类/项目令牌不能写入审批台账。
 
 可为 `debug_control.capture` 单独签发同项目、同设备、仅含动作 `cleanup`、影响为 `control` 的授权，
 调用时通过可选的 `cleanupGrantRef` 指明，不能复用 `grantRef` 或用普通 `resume` 授权代替。

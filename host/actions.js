@@ -28,7 +28,6 @@ import {
   DEV_SESSION_MODEL_VERSION,
   PROTOCOL_VERSION,
   SCOPE_REQUIRED_CODE,
-  SERIAL_RAW_READ_MODES,
   SERIAL_READ_INCLUDE_VALUES,
   TIMEOUTS,
   VALIDATION_FAILED_CODE,
@@ -63,6 +62,7 @@ import {
   createOperationRegistry,
   operationDigest,
 } from './operation-registry.js';
+import { evaluateGrant, findGrant } from './debug-grants.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
@@ -130,6 +130,83 @@ const FINISH_OPERATION_ACTIONS = Object.freeze([
 const operationPolicyOf = (action) => (FINISH_OPERATION_ACTIONS.includes(action)
   ? OPERATION_POLICIES.FINISH
   : OPERATION_POLICIES.ABORTABLE);
+
+/** G4：动作 → RFC impact 白名单（read/write/control/pause/reset/power）。 */
+function operationImpactsOf(action, params) {
+  const safe = params !== null && typeof params === 'object' ? params : {};
+  if (action === ACTION_NAMES.SERIAL[4]) {
+    if (safe.action === 'flash' || safe.action === 'erase') {
+      return safe.action === 'flash' && safe.resetAfter === 'hard' ? ['write', 'reset'] : ['write'];
+    }
+    if (safe.action === 'reset') return ['reset'];
+    return ['read'];
+  }
+  if (action === 'debug.control') return ['control'];
+  if (action === 'debug.inspect' || action === 'debug.trace') return ['read'];
+  if (action === 'debug.session') {
+    return safe.action === 'open' || safe.action === 'close' ? ['control'] : ['read'];
+  }
+  if (action === 'debug.experiment') return safe.action === 'plan' ? ['read'] : ['control'];
+  if (action === ACTION_NAMES.SERIAL[1] || action === ACTION_NAMES.SSH[2]) return ['write'];
+  if (action === ACTION_NAMES.SERIAL[0] || action === ACTION_NAMES.SSH[0]
+    || action === ACTION_NAMES.SESSIONS[4] || action === ACTION_NAMES.HOST[1]) return ['control'];
+  if (action === 'serial.configure') return ['control'];
+  if (typeof action === 'string' && action.startsWith('logs.')) return ['write'];
+  if (typeof action === 'string' && action.startsWith('devices.')) return safe.action === 'status' ? ['read'] : ['read'];
+  return ['read'];
+}
+
+function operationDevSessionIdOf(params) {
+  const safe = params !== null && typeof params === 'object' ? params : {};
+  for (const key of ['devSessionId', 'sessionId']) {
+    if (typeof safe[key] === 'string' && safe[key].trim() !== '') return safe[key].trim();
+  }
+  return null;
+}
+
+function operationMetaOf({ action, params, scope, identity, services, requestId }) {
+  const devSessionId = operationDevSessionIdOf(params);
+  let binding = null;
+  if (devSessionId !== null && typeof services?.sessions?.operationBindingOf === 'function') {
+    try {
+      binding = services.sessions.operationBindingOf(devSessionId, { scope });
+    } catch {
+      binding = null;
+    }
+  }
+  const impacts = operationImpactsOf(action, params);
+  const resources = [];
+  if (devSessionId !== null) resources.push(`dev-session:${devSessionId}`);
+  if (typeof binding?.channelId === 'string' && binding.channelId !== '') resources.push(`channel:${binding.channelId}`);
+  resources.push(`action:${action}`);
+  return {
+    meta: {
+      requestId: typeof requestId === 'string' && requestId !== '' ? requestId : null,
+      projectKey: typeof scope?.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : null,
+      devSessionId: devSessionId ?? null,
+      channelId: typeof binding?.channelId === 'string' ? binding.channelId : null,
+      runId: null,
+      generation: Number.isInteger(binding?.generation) ? binding.generation : null,
+      actor: identity?.actor === 'human' || identity?.actor === 'agent' ? identity.actor : 'agent',
+      authorization: {
+        scope: {
+          level: scope?.level ?? null,
+          projectKey: typeof scope?.projectKey === 'string' ? scope.projectKey : null,
+        },
+        impact: [...impacts],
+        grantId: typeof params?.grantRef === 'string' && params.grantRef.trim() !== '' ? params.grantRef.trim() : null,
+        expiresAt: null,
+      },
+      impact: impacts,
+      resources,
+      cancelPolicy: {
+        mode: operationPolicyOf(action) === OPERATION_POLICIES.FINISH ? 'finish-at-safepoint' : 'abort-wait',
+        releaseLeaseOnCancel: false,
+      },
+    },
+    binding,
+  };
+}
 
 /**
  * 操作的归属键：作用域 + 验证后的身份。
@@ -528,6 +605,8 @@ const P_SERIAL_FLASH = {
   bootLogMs: () => null,
   resetTimeoutMs: () => null,
   resumeTimeoutMs: () => null,
+  grantRef: (p) => (p?.grantRef === undefined
+    || (typeof p.grantRef === 'string' && p.grantRef.trim() !== '') ? null : 'grantRef 必须是非空字符串'),
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -569,7 +648,7 @@ const P_SERIAL_WAIT = {
 /**
  * `serial.raw.read`（§4.4 C）：`byteOffset` 是 `raw.bin` 的**文件偏移**（不是逻辑流偏移），
  * `maxBytes` 上限与 `MAX_RAW_READ_BYTES` 同源；缺省值由归档层给（64 KiB）。
- * `mode` 缺省 `base64`（旧行为）；显式 `file` 才回宿主路径，见归档层 `readRaw`。
+ * D7：已删除 `mode` 参数与 `mode:"file"` 宿主路径返回；只回 base64 页与不透明引用。
  */
 const P_SERIAL_RAW_READ = {
   devSessionId: (p) => sessionIdProblem(p?.devSessionId),
@@ -581,9 +660,8 @@ const P_SERIAL_RAW_READ = {
     || (Number.isInteger(p.maxBytes) && p.maxBytes >= 1 && p.maxBytes <= MAX_RAW_READ_BYTES)
     ? null
     : `maxBytes 必须是 1–${MAX_RAW_READ_BYTES} 的整数`),
-  mode: (p) => (p?.mode === undefined || SERIAL_RAW_READ_MODES.includes(p.mode)
-    ? null
-    : `mode 必须是 ${SERIAL_RAW_READ_MODES.join('/')} 之一`),
+  // D7：不再接受 mode（尤其 mode:"file"）；显式传了就是参数错，不回宿主路径。
+  mode: (p) => (p?.mode === undefined ? null : 'mode 已移除：serial.raw.read 不再返回宿主路径'),
 };
 
 /**
@@ -1296,6 +1374,117 @@ function runSerialSnapshot(ctx) {
   return ok({ lines: selected, stats: sessionStats(session) ?? {} });
 }
 
+/** G4：危险烧录动作的显式授权影响要求（RFC §3.4：flash/erase/reset 必须显式授权）。 */
+const FLASH_DESTRUCTIVE_ACTIONS = Object.freeze(new Set(['flash', 'erase', 'reset']));
+const FLASH_GRANT_IMPACTS = Object.freeze({ flash: ['write'], erase: ['write'], reset: ['reset'] });
+
+/** 哪些请求属于高影响操作（审计不可持久化时必须在执行前拒绝）。 */
+function highImpactActionOf(action, params) {
+  if (action === ACTION_NAMES.SERIAL[4]) {
+    if (params !== null && typeof params === 'object') {
+      if (FLASH_DESTRUCTIVE_ACTIONS.has(params.action) || params.resetAfter === 'hard') return action;
+    }
+    return null;
+  }
+  if (action === 'debug.control') return action;
+  if (action === 'debug.session') {
+    return params?.action === 'open' || params?.action === 'close' ? action : null;
+  }
+  if (action === 'debug.experiment') return params?.action === 'plan' ? null : action;
+  return null;
+}
+
+/** 审计可持久化探针：高影响操作前确认 HostAuditLog 能读能写；真实存储缺席在单测替身里不拦。
+ * 无审计替身时同步返回 true，避免无谓的微任务让并发请求越过同步入口守卫。 */
+function ensureAuditWritable(services) {
+  const audit = services?.audit;
+  if (audit === null || audit === undefined) return true;
+  if (typeof audit.ensureWritable !== 'function') return true;
+  try {
+    return Promise.resolve(audit.ensureWritable()).then(() => true, () => false);
+  } catch {
+    return false;
+  }
+}
+
+/** 烧录显式授权：token scope + 真实会话绑定 + grant 项目/设备/动作/影响/有效期双重校验。 */
+function authorizeFlashGrant(ctx) {
+  const action = ctx.params?.action;
+  const impacts = FLASH_GRANT_IMPACTS[action];
+  if (impacts === undefined) return { ok: true };
+  if (ctx.scope?.level !== 'project' || typeof ctx.scope?.projectKey !== 'string' || ctx.scope.projectKey === '') {
+    return { ok: false, reason: 'token-scope-required', action, impacts, bound: false };
+  }
+  const devSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
+  const sessions = ctx.services?.sessions;
+  const binding = devSessionId !== '' && typeof sessions?.operationBindingOf === 'function'
+    ? sessions.operationBindingOf(devSessionId, { scope: ctx.scope })
+    : null;
+  if (binding === null || typeof binding?.targetDeviceId !== 'string' || binding.targetDeviceId === '') {
+    return { ok: false, reason: 'binding-unavailable', action, impacts, bound: false };
+  }
+  const provider = typeof ctx.services?.flashGrants === 'function'
+    ? ctx.services.flashGrants
+    : (typeof sessions?.flashGrantProvider === 'function' ? sessions.flashGrantProvider : null);
+  if (provider === null) return { ok: false, reason: 'grant-source-unavailable', action, impacts, bound: true };
+  let grants = [];
+  try {
+    grants = provider() ?? [];
+  } catch {
+    grants = [];
+  }
+  const grantRef = typeof ctx.params?.grantRef === 'string' && ctx.params.grantRef.trim() !== ''
+    ? ctx.params.grantRef.trim()
+    : null;
+  if (grantRef === null) return { ok: false, reason: 'grant-missing', action, impacts, bound: true };
+  const grant = findGrant(Array.isArray(grants) ? grants : [], grantRef);
+  if (grant === null) return { ok: false, reason: 'grant-not-found', action, impacts, grantId: grantRef, bound: true };
+  const nowMs = typeof ctx.now === 'function' ? ctx.now() : Date.now();
+  const requiredImpacts = action === 'flash' && ctx.params?.resetAfter === 'hard'
+    ? ['write', 'reset']
+    : impacts;
+  let last = { ok: true, reason: null };
+  for (const impact of requiredImpacts) {
+    last = evaluateGrant(grant, {
+      projectKey: ctx.scope.projectKey,
+      deviceId: binding.targetDeviceId,
+      action,
+      impact,
+      now: nowMs,
+    });
+    if (last.ok !== true) break;
+  }
+  if (last.ok !== true) {
+    return { ok: false, reason: last.reason ?? 'grant-rejected', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
+  }
+  // 额外防扩权：grant 的项目必须逐字等于已验证令牌绑定项目（evaluateGrant 已判，这里再显式收口）。
+  if (grant.projectKey !== ctx.scope.projectKey) {
+    return { ok: false, reason: 'grant-project-mismatch', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
+  }
+  return { ok: true, grant, impacts: requiredImpacts, bound: true };
+}
+
+async function recordFlashBlocked(ctx, auth) {
+  const audit = ctx.services.audit;
+  if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+  const hasSession = auth.bound === true
+    && typeof ctx.params?.devSessionId === 'string' && ctx.params.devSessionId.trim() !== '';
+  await audit.recordBestEffort({
+    client: auditClient(ctx),
+    sessionId: hasSession ? ctx.params.devSessionId.trim() : ctx.action,
+    sessionType: 'serial',
+    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    action: ctx.action,
+    outcome: 'blocked',
+    code: 'session/scope-required',
+    details: {
+      reason: `flash-${auth.reason}`,
+      grantResult: auth.reason,
+      ...auth.grantId === undefined ? {} : { grantId: auth.grantId },
+    },
+  });
+}
+
 /**
  * `serial.flash`（§4.4 C）：字段级契约是 `host/flash-tool.js` 的 `PARAMETERS`，
  * 参数原样交给它的 `execute`，结果原样返回（不在这里重新拼一遍烧录语义）。
@@ -1309,11 +1498,36 @@ async function runSerialFlash(ctx) {
   if (tool === null || typeof tool?.execute !== 'function') {
     return failure('flash/unavailable', '烧录面不可用');
   }
+  const authorization = authorizeFlashGrant(ctx);
+  if (authorization.ok && authorization.grant !== undefined && typeof ctx.recordAuthorization === 'function') {
+    ctx.recordAuthorization({
+      grantId: authorization.grant.id,
+      expiresAt: authorization.grant.expiresAt,
+      impact: [...authorization.impacts],
+    });
+  }
+  if (!authorization.ok) {
+    const denied = failure(
+      'session/scope-required',
+      `烧录动作 ${String(ctx.params?.action)} 需要与项目、设备、动作、影响与有效期匹配的显式 grantRef`,
+      {
+        details: {
+          reason: authorization.reason,
+          action: authorization.action,
+          ...authorization.grantId === undefined ? {} : { grantId: authorization.grantId },
+        },
+      },
+    );
+    await recordFlashBlocked(ctx, authorization);
+    return denied;
+  }
   let result;
   try {
-    // 作用域字段（projectKey/scope/agent）只用于授权与提示，绝不作为烧录参数下传；
+    // 作用域字段（projectKey/scope/agent）与授权引用只用于授权与提示，绝不作为烧录参数下传；
     // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
-    const { projectKey: _projectKey, scope: _scope, agent: _agent, ...flashParams } = ctx.params;
+    const {
+      projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef, ...flashParams
+    } = ctx.params;
     result = await tool.execute(flashParams, {
       // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
@@ -1407,13 +1621,14 @@ export async function runSerialRawRead(ctx) {
   }
   const project = explicitProjectKeyOf(ctx);
   if (project.failure !== undefined) return project.failure;
+  // D7 纵深防线：直接调用处理器（测试/内部）同样拒绝 mode，不依赖外层参数校验。
+  if (ctx.params?.mode !== undefined) return validationFailure('mode 已移除：serial.raw.read 不再返回宿主路径');
   try {
     return ok(await archive.readRaw({
       projectKey: project.projectKey,
       sessionId: ctx.params.devSessionId,
       ...ctx.params.byteOffset === undefined ? {} : { byteOffset: ctx.params.byteOffset },
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
-      ...ctx.params.mode === undefined ? {} : { mode: ctx.params.mode },
     }));
   } catch (error) {
     return serviceFailure(error, 'logs/read-failed');
@@ -2198,6 +2413,12 @@ export function createActionDispatcher({
     signal: operation.signal,
     deadlineAt: operation.deadlineAt,
     cancelRequested: () => operation.cancelRequested === true,
+    recordAuthorization: (patch) => {
+      if (typeof operation.setAuthorization === 'function') operation.setAuthorization(patch);
+    },
+    recordBinding: (patch) => {
+      if (typeof operation.setBinding === 'function') operation.setBinding(patch);
+    },
   });
 
   /**
@@ -2277,6 +2498,18 @@ export function createActionDispatcher({
       }
     }
 
+    // ⑤c G4：高影响操作（烧录/擦除/复位、调试控制/连接）执行前确认审计可持久化；
+    // 写盘失败必须拒绝新操作，不能先动硬件再补审计。
+    if (highImpactActionOf(request.action, request.params) !== null) {
+      const auditProbe = ensureAuditWritable(services);
+      const auditReady = typeof auditProbe?.then === 'function' ? await auditProbe : auditProbe;
+      if (!auditReady) {
+        return failure(INTERNAL, '审计存储不可用，已拒绝高影响操作', {
+          details: { reason: 'audit-unavailable', action: request.action },
+        });
+      }
+    }
+
     // ⑥ 处理器：缺席不假装成功；抛出来的才是主机内部异常。
     //
     // 处理器返回的失败信封已经过 `serviceErrorCode()` 那一层包装（服务码如实透出），原样交回；
@@ -2291,6 +2524,17 @@ export function createActionDispatcher({
     const operationId = typeof source.operationId === 'string' && source.operationId !== ''
       ? source.operationId
       : null;
+    if (operationId !== null && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(operationId)) {
+      return validationFailure('operationId 必须是不透明标识符（不含路径与空白）');
+    }
+    const operationMeta = operationMetaOf({
+      action: row.action,
+      params: request.params,
+      scope,
+      identity,
+      services,
+      requestId: operationId,
+    });
     const began = operationRegistry.begin({
       id: operationId,
       owner: operationOwnerOf(scope, identity),
@@ -2299,6 +2543,7 @@ export function createActionDispatcher({
       deadlineAt: operationDeadlineOf(source.deadlineAt, now, request.params),
       externalSignal: source.signal ?? null,
       policy: operationPolicyOf(row.action),
+      meta: operationMeta.meta,
     });
     if (began.kind === OPERATION_BEGIN.MISMATCH) {
       return failure(
@@ -2324,6 +2569,7 @@ export function createActionDispatcher({
       return began.result;
     }
     const operation = began.operation;
+    if (typeof operation.setPhase === 'function') operation.setPhase('executing');
 
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
@@ -2336,8 +2582,14 @@ export function createActionDispatcher({
       result = failure(INTERNAL, operationErrorMessage(error));
     }
     const finalResult = finalResultOf(operation, result);
-    operation.settle(finalResult);
-    return finalResult;
+    // G4：烧录/调试 Operation 的对外结果带唯一 Host operationId（已自带则不覆盖）。
+    const withOperationIdentity = (row.action === ACTION_NAMES.SERIAL[4] || DEBUG_BOUND.has(row.action))
+      && finalResult !== null && typeof finalResult === 'object'
+      && typeof finalResult.operationId !== 'string'
+      ? { ...finalResult, operationId: operation.id }
+      : finalResult;
+    operation.settle(withOperationIdentity);
+    return withOperationIdentity;
   }
 
   /** 公开动作面：登记表恰好是 `protocol.js` 的 41 个名字。 */
@@ -2398,6 +2650,10 @@ export function createActionDispatcher({
     internalActionFor: (action) => (INTERNAL_BOUND.has(action) ? INTERNAL_ACTION_PARAMS[action] : undefined),
     /** F2 诊断：进行中/保留终态/仍然挂着的计时器与外部信号监听（取消后应回零）。 */
     operationStats: (options) => operationRegistry.stats(options),
+    /** G4：按 operationId 读取 Operation 投影（字段/阶段/四轴结果）。 */
+    operationOf: (operationId) => (typeof operationRegistry.operationOf === 'function'
+      ? operationRegistry.operationOf(operationId)
+      : null),
   };
 }
 

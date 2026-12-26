@@ -57,6 +57,7 @@ import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-mat
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
 import { evaluateGrant, findGrant, isCleanupGrant, loadGrants } from './debug-grants.js';
 import { loadElfFile } from './debug-elf.js';
+import { CHANNEL_ROLE } from './session-registry.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -276,6 +277,7 @@ export function createDebugToolService({
   closeTimeoutMs = undefined,
   openTimeoutMs = 20_000,
   requestTimeoutMs = 5_000,
+  registry = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
@@ -303,6 +305,57 @@ export function createDebugToolService({
   let traceSequence = 0;
   let planSequence = 0;
   let experimentSequence = 0;
+  const sessionRegistry = registry !== null && typeof registry?.add === 'function' ? registry : null;
+  const registeredDebugChannels = new Set();
+
+  /** G4：debug 会话真正登记为共享 SessionRegistry/DevSession 下的 role:'debug' Channel。 */
+  function registerDebugChannel(record) {
+    if (sessionRegistry === null) return { ok: true };
+    const devSessionId = record.session.sessionId;
+    const channelId = `${devSessionId}:${CHANNEL_ROLE.DEBUG}`;
+    try {
+      sessionRegistry.add({
+        devSessionId,
+        channelId,
+        role: CHANNEL_ROLE.DEBUG,
+        projectKey: record.projectKey,
+        targetDeviceId: record.deviceId,
+        executionHostId: null,
+        generation: record.generation,
+        state: 'active',
+        session: record.session,
+        meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
+      });
+      registeredDebugChannels.add(devSessionId);
+      return { ok: true, channelId, devSessionId };
+    } catch (error) {
+      return { ok: false, problem: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  function unregisterDebugChannel(devSessionId) {
+    if (sessionRegistry === null || typeof devSessionId !== 'string' || devSessionId === '') return;
+    try { sessionRegistry.remove(devSessionId); } catch { /* host teardown best effort */ }
+    registeredDebugChannels.delete(devSessionId);
+  }
+
+  /** 锁内重验：只有注册表里同一项目/设备/代次的 debug Channel 才允许继续。 */
+  function registryIdentityProblem(record) {
+    if (sessionRegistry === null) return null;
+    if (typeof sessionRegistry.get !== 'function') return 'registry-invalid';
+    let entry = null;
+    try {
+      entry = sessionRegistry.get(record.session.sessionId, { scope: record.scope });
+    } catch {
+      entry = null;
+    }
+    if (entry === null) return 'channel-not-registered';
+    if (entry.role !== CHANNEL_ROLE.DEBUG) return 'channel-role-mismatch';
+    if (entry.projectKey !== record.projectKey) return 'channel-project-mismatch';
+    if (entry.targetDeviceId !== record.deviceId) return 'channel-device-mismatch';
+    if (entry.generation !== record.generation) return 'channel-generation-mismatch';
+    return null;
+  }
 
 /**
  * P2 预检：短时在线窗口（ESP32-S3 深睡 ~300s、COM 口仅在线数秒）是否足够完成计划动作。
@@ -973,6 +1026,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         details: { reason: 'session-closing', sessionId: record.session.sessionId },
       });
     }
+    const lockProblem = registryIdentityProblem(record);
+    if (lockProblem !== null) {
+      return debugError('stale_session', '调试通道身份/代次已变化，命令已拒绝', {
+        stage: 'validate', executed: false,
+        details: { reason: lockProblem, sessionId: record.session.sessionId, expectedGeneration: record.generation },
+      });
+    }
     activeSessionCommands += 1;
     const pending = record.session.execute(args);
     record.inFlight = pending;
@@ -1132,6 +1192,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (record.session.state === 'closed' && sessions.has(id)) {
       return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed', sessionId: id } }) };
+    }
+    if (sessions.has(id)) {
+      const registryProblem = registryIdentityProblem(record);
+      if (registryProblem !== null) {
+        return {
+          failure: debugError('stale_session', '调试通道身份/代次已变化，旧现场已失效', {
+            stage: 'validate',
+            details: { reason: registryProblem, sessionId: id, expectedGeneration: record.generation },
+          }),
+        };
+      }
     }
     return { record };
   }
@@ -1357,6 +1428,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function sessionValue(record) {
     return {
       sessionId: record.session.sessionId,
+      devSessionId: record.devSessionId ?? record.session.sessionId,
+      channelId: record.channelId ?? null,
       generation: record.generation,
       runId: record.runId,
       source: 'real',
@@ -2223,10 +2296,35 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       lastPhase: 'succeeded',
       lastOperationId: operationId,
       lastAt: now(),
+      // G4：debug Channel 与共享 SessionRegistry/DevSession 的关联身份。
+      devSessionId: sessionId,
+      channelId: `${sessionId}:${CHANNEL_ROLE.DEBUG}`,
       // N1：窗口只读投影的有界操作列表（内存副本，不新增日志/文件/轮询）。
       operationLog: [],
       operationSeq: 0,
     };
+    const channelRegistration = registerDebugChannel(record);
+    if (!channelRegistration.ok) {
+      await session.close({ reason: 'registry-rejected' }).catch(() => {});
+      completeRunSafe(record, 'failed');
+      return debugError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
+        stage: 'connect',
+        executed: true,
+        details: { reason: 'channel-registration-rejected', sessionId, generation },
+        next: 'check the shared DevSession/Channel registry for an identity conflict',
+      });
+    }
+    // G4：open 操作在登记成功后才拿到 devSessionId/channelId/generation/runId，回填 Operation 投影。
+    if (typeof ctx?.recordBinding === 'function') {
+      const channelId = channelRegistration.channelId ?? `${sessionId}:${CHANNEL_ROLE.DEBUG}`;
+      ctx.recordBinding({
+        devSessionId: sessionId,
+        channelId,
+        runId: record.runId,
+        generation,
+        resources: [`dev-session:${sessionId}`, `channel:${channelId}`, `action:${ctx.action ?? 'debug.session'}`],
+      });
+    }
     // `DebugSession` 在构造时绑定了占位 deviceId；会话摘要用会话自己的字段，记录用真实值。
     sessions.set(sessionId, record);
     observe(scope, deviceId, 'interface', 'online');
@@ -2707,6 +2805,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       adapterClosed: closed?.ok === true,
       runClosed: true,
     };
+    if (closed?.ok === true) unregisterDebugChannel(id);
     if (!debugRegisterCleanupOk) {
       // 进程即使已关，自有断点/观察点/订阅未核验清除也不能报成功；顶层明确并保留修复引用。
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'state_unknown', {
@@ -2774,6 +2873,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       record.closeOutcome = failureResult;
       return failureResult;
     }
+    unregisterDebugChannel(id);
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId: id,
       runId: record.runId,
@@ -4488,6 +4588,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         serial,
         scope,
         streamRef,
+        generation: record.generation,
+        channelId: record.channelId ?? null,
         onEvent: (line) => {
           if (trace.state !== 'running') return;
           const text = typeof line?.text === 'string' ? line.text : String(line?.text ?? '');
@@ -5145,6 +5247,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         serial,
         scope,
         streamRef: plan.normalized.trigger.streamRef,
+        generation: experiment.generation,
+        channelId: record?.channelId ?? null,
         onSnapshot: (frame) => {
           let cursor = 0;
           for (const line of Array.isArray(frame?.lines) ? frame.lines : []) {
@@ -5908,6 +6012,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     experiments.clear();
     snapshots.clear();
     closedSessions.clear();
+    for (const devSessionId of [...registeredDebugChannels]) unregisterDebugChannel(devSessionId);
     // 未确认/部分/恢复失败台账跨重启保留：只把本实例仍在途项降级为 unknown，不删除未决项。
     for (const [key, entry] of [...ledgerEntries.entries()]) {
       if (entry.state === 'running') {

@@ -7,7 +7,6 @@ import { gzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { resolveSshDataDirectory } from './ssh-storage.js';
 import { DroppedLineLedger } from './dropped-ledger.js';
-import { SERIAL_RAW_READ_MODES } from './protocol.js';
 import {
   DATA_BITS_VALUES,
   FLOW_VALUES,
@@ -478,31 +477,6 @@ function rawReadFailureMessage(error) {
     : '';
   const errno = /^E[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
   return `Raw byte read failed${errno}`;
-}
-
-/**
- * 显式 `mode:"file"` 的返回：宿主绝对路径 + 与 base64 页同口径的计数。
- *
- * 路径只在这里出现，且 `directory` 已经过项目 hash + realpath + verified-child 校验
- * （活跃会话则来自 writer 自己的会话目录）；缺省 base64 与所有错误消息仍绝不带宿主路径。
- * 三个文件名取自 `raw-log.js` 的常量，不在这里重抄字面量。
- */
-function rawFileResult({ sessionId, stats, directory }) {
-  return {
-    sessionId,
-    mode: 'file',
-    fileRef: stats.fileRef,
-    streamBytes: stats.streamBytes,
-    persistedBytes: stats.persistedBytes,
-    lostBytes: stats.lostBytes,
-    lostChunks: stats.lostChunks,
-    gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
-    paths: {
-      rawBin: join(directory, RAW_BIN_FILE),
-      rawIndex: join(directory, RAW_INDEX_FILE),
-      rawMeta: join(directory, RAW_META_FILE),
-    },
-  };
 }
 
 /**
@@ -1872,8 +1846,7 @@ export class ChannelArchiveWriter {
   /**
    * 读一段 raw 字节（`serial.raw.read`）。`byteOffset` 是 `raw.bin` 文件偏移。
    *
-   * `mode` 缺省 `base64`（旧回包，逐字段不变）；显式 `file` 时不搬字节，只回
-   * `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主绝对路径与同一份计数。
+   * D7：只回 base64 页与不透明引用，永不回宿主路径；`mode` 参数已删除，显式传入按参数错拒绝。
    *
    * 安全：会话目录仍走 `#findSessionDirectory` 的项目 hash + realpath 校验；
    * `raw.bin` 必须是会话目录下的普通文件（符号链接/junction 一律按 raw 不存在处理）。
@@ -1884,7 +1857,7 @@ export class ChannelArchiveWriter {
     sessionId,
     byteOffset = 0,
     maxBytes = DEFAULT_RAW_READ_BYTES,
-    mode = 'base64',
+    mode = undefined,
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
       throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
@@ -1898,10 +1871,10 @@ export class ChannelArchiveWriter {
         `maxBytes must be an integer between 1 and ${MAX_RAW_READ_BYTES}`,
       );
     }
-    if (!SERIAL_RAW_READ_MODES.includes(mode)) {
+    if (mode !== undefined) {
       throw new ChannelArchiveError(
         'session/validation-failed',
-        `mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`,
+        'mode is not supported: raw reads never return host paths',
       );
     }
     if (!this.#rawEnabled) {
@@ -1917,7 +1890,6 @@ export class ChannelArchiveWriter {
       if (stats.available !== true) {
         throw new ChannelArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
       }
-      if (mode === 'file') return rawFileResult({ sessionId, stats, directory: active.directory });
       return this.#rawPage({
         sessionId,
         byteOffset,
@@ -1973,7 +1945,6 @@ export class ChannelArchiveWriter {
       lostChunks: inspected.lostChunks,
       gaps: inspected.gaps,
     };
-    if (mode === 'file') return rawFileResult({ sessionId, stats, directory });
     return this.#rawPage({
       sessionId,
       byteOffset,

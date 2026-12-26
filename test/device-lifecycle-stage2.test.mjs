@@ -1626,10 +1626,11 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
   const transports = [];
   const firmwarePath = path.join(dir, 'fw.bin');
   await writeFile(firmwarePath, BIN);
+  const env = {};
   const root = createHostServices({
     dataDir: path.join(dir, 'data'),
     logsDir: path.join(dir, 'logs'),
-    env: {},
+    env,
     warn: () => {},
     catalog,
     transportFactory: () => {
@@ -1696,7 +1697,7 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
     });
     return response.json();
   };
-  return { dir, root, catalog, transports, firmwarePath, baseUrl, spawnCalls, callMcp, callRpc, granted, clients };
+  return { dir, env, root, catalog, transports, firmwarePath, baseUrl, spawnCalls, callMcp, callRpc, granted, clients };
 }
 
 function lineReader(stream) {
@@ -1729,9 +1730,19 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   const id = opened.payload.session.id;
   const session = h.root.sessions.getSession(id, { scope: SCOPE });
   await waitFor(() => session.getState() === 'connected', 3000);
+  // G4：危险烧录动作显式授权；grant 绑定项目 + 真实会话 targetDeviceId + 动作/影响/有效期。
+  const binding = h.root.sessions.operationBindingOf(id, { scope: SCOPE });
+  assert.equal(typeof binding?.targetDeviceId, 'string', '目标设备绑定必须是逻辑 targetDeviceId');
+  h.env.SKYLIGHT_DEBUG_GRANTS = JSON.stringify([{
+    id: 'grant-e2e', projectKey: PROJECT, deviceId: binding.targetDeviceId,
+    actions: ['flash', 'erase', 'reset'], impact: ['all'], scope: 'device',
+    expiresAt: Date.now() + 600_000,
+  }]);
 
   // ① MCP HTTP：独立 reset + 带 resetAfter/history 的 flash 都走同一动作分派。
-  const reset = await h.callMcp('serial_flash', { action: 'reset', devSessionId: id, resetTimeoutMs: 1000, bootLogMs: 50 });
+  const reset = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, grantRef: 'grant-e2e', resetTimeoutMs: 1000, bootLogMs: 50,
+  });
   assert.equal(reset.payload.ok, true, JSON.stringify(reset));
   assert.equal(reset.payload.action, 'reset');
   assert.equal(reset.payload.executed, true);
@@ -1739,7 +1750,7 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   await waitFor(() => session.getState() === 'connected', 3000);
 
   const flashed = await h.callMcp('serial_flash', {
-    action: 'flash', devSessionId: id, firmwarePath: h.firmwarePath, offset: '0x10000',
+    action: 'flash', devSessionId: id, grantRef: 'grant-e2e', firmwarePath: h.firmwarePath, offset: '0x10000',
     expectedChip: 'esp32s3', sha256: sha256(BIN), resetAfter: 'hard',
     resetTimeoutMs: 1000, bootLogMs: 50,
   });

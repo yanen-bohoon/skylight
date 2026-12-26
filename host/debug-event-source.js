@@ -27,7 +27,10 @@ const LOST_STATES = Object.freeze(['error', 'disconnected', 'waiting-device']);
  *   onSnapshot?: (frame: object) => void,
  * }} options
  */
-export function createSerialEventSource({ serial, scope, streamRef, onEvent, onSourceLost = null, onSnapshot = null } = {}) {
+export function createSerialEventSource({
+  serial, scope, streamRef, onEvent, onSourceLost = null, onSnapshot = null,
+  generation = null, channelId = null,
+} = {}) {
   if (serial === null || typeof serial?.subscribe !== 'function') {
     throw new TypeError('串口事件源需要 serial.subscribe');
   }
@@ -35,14 +38,23 @@ export function createSerialEventSource({ serial, scope, streamRef, onEvent, onS
   if (typeof onEvent !== 'function') throw new TypeError('串口事件源需要 onEvent');
   let closed = false;
   let cleanupError = null;
+  // G2/G4：过期代次的事件一律隔离，绝不写入 trace/实验缓冲或当前投影；未来代次同样按协议错误忽略。
+  const frameIsCurrent = (frame) => {
+    if (typeof channelId === 'string' && channelId !== ''
+      && typeof frame?.channelId === 'string' && frame.channelId !== '' && frame.channelId !== channelId) return false;
+    if (Number.isInteger(generation) && Number.isInteger(frame?.generation) && frame.generation !== generation) return false;
+    return true;
+  };
   const unsubscribe = serial.subscribe(streamRef, (frame) => {
     if (closed) return;
+    if (!frameIsCurrent(frame)) return;
     if (frame?.type === 'snapshot') {
       if (typeof onSnapshot === 'function') onSnapshot(frame);
       return;
     }
     if (frame?.type === 'data' && Array.isArray(frame.lines)) {
       for (const line of frame.lines) {
+        if (Number.isInteger(generation) && Number.isInteger(line?.generation) && line.generation !== generation) continue;
         if (line?.kind === 'tx' || line?.source === 'agent' || line?.source === 'flash') continue;
         onEvent(line);
       }

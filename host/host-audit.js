@@ -144,6 +144,7 @@ export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'c
  */
 export const FLASH_AUDIT_DETAIL_KEYS = Object.freeze([
   'flashId', 'firmwareSha256', 'sourceElfSha256', 'executed', 'exitCode', 'verification', 'device', 'outcome',
+  'grantId', 'grantResult',
 ]);
 
 /** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
@@ -400,6 +401,23 @@ export class HostAuditLog {
    * @param {object} input 同 `record`
    * @returns {Promise<object | null>} 写成功的那一行，否则 `null`
    */
+  /**
+   * G4：高影响操作执行前的可持久化探针（不追加行、不改内容）。
+   * 读取并回写当前文档；任何读写失败都抛 `HostAuditError`，调用方必须拒绝高影响操作。
+   */
+  async ensureWritable() {
+    const operation = async () => {
+      const document = await this.#load();
+      try {
+        await this.#documents.write(document);
+      } catch {
+        throw new HostAuditError('Host audit storage is unavailable');
+      }
+    };
+    this.#queue = this.#queue.then(operation, operation);
+    return this.#queue;
+  }
+
   async recordBestEffort(input) {
     try {
       return await this.record(input);

@@ -20,6 +20,7 @@ import { SerialPort } from 'serialport';
 import { createPortCatalog } from '../host/port-catalog.js';
 import { GLOBAL_SCOPE as GLOBAL, resolveScope } from '../host/project-scope.js';
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -140,7 +141,9 @@ async function createMcpHarness(t, { initialPorts = [] } = {}) {
     await root.dispose();
     await rm(dir, { recursive: true, force: true });
   });
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
   const call = async (name, params = {}) => {
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, PROJECT) : params;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -148,11 +151,11 @@ async function createMcpHarness(t, { initialPorts = [] } = {}) {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name, arguments: { project: PROJECT, ...params } },
+        params: { name, arguments: { project: PROJECT, ...prepared } },
       }),
     });
     const body = await response.json();
-    return JSON.parse(body.result.content[0].text);
+    return grantFixture.recordSession(JSON.parse(body.result.content[0].text), PROJECT);
   };
   return { root, ports, spawn, transports, call, firmwarePath, dir };
 }

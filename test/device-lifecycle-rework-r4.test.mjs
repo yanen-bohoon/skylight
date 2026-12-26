@@ -21,6 +21,7 @@ import { SerialPort } from 'serialport';
 
 import { resolveScope } from '../host/project-scope.js';
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -142,7 +143,9 @@ async function createHarness(t, { initialPorts = [] } = {}) {
     await root.dispose();
     await rm(dir, { recursive: true, force: true });
   });
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
   const call = async (name, params = {}) => {
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, PROJECT) : params;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -150,19 +153,20 @@ async function createHarness(t, { initialPorts = [] } = {}) {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name, arguments: { project: PROJECT, ...params } },
+        params: { name, arguments: { project: PROJECT, ...prepared } },
       }),
     });
     const body = await response.json();
-    return JSON.parse(body.result.content[0].text);
+    return grantFixture.recordSession(JSON.parse(body.result.content[0].text), PROJECT);
   };
   const callRpc = async (action, params = {}, token = ROOT_TOKEN) => {
+    const prepared = action === 'serial.flash' ? grantFixture.prepareFlashParams(params, PROJECT) : params;
     const response = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action, params, client: { kind: 'shell', pid: 42 } }),
+      body: JSON.stringify({ action, params: prepared, client: { kind: 'shell', pid: 42 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json(), PROJECT);
   };
   return { root, ports, spawn, transports, call, callRpc, firmwarePath };
 }

@@ -25,6 +25,9 @@ import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createDebugApprovals } from '../host/debug-approvals.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { DevSessionIndex } from '../host/devsession-contract.js';
+import { loadGrants } from '../host/debug-grants.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -121,12 +124,17 @@ export function createHostServices({
   events = null,
   timelineOptions = undefined,
   registry = null,
+  debugAdapterFactory = null,
+  debugEnumerateProbes = null,
+  debugListSerialPorts = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
   }
 
   const portCatalog = catalog ?? createProductionPortCatalog();
+  // G4：唯一共享注册表（含唯一 DevSessionIndex），串口/SSH/debug Channel 同一份登记。
+  const sharedRegistry = registry ?? new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
 
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
   //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。
@@ -135,7 +143,7 @@ export function createHostServices({
     catalog: portCatalog,
     now,
     transportFactory,
-    ...(registry === null || registry === undefined ? {} : { registry }),
+    registry: sharedRegistry,
   });
   // 活动会话表（§4.4 B `sessions.activate`）：服务本体与两个会话对象都没有"谁被选中"这个概念，
   // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
@@ -292,7 +300,19 @@ export function createHostServices({
     audit: hostAudit,
     env,
     now,
+    registry: sharedRegistry,
+    ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
+    ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
+    ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
   });
+  // G4：高影响烧录操作（flash/erase/reset）的显式 grant 来源。调试门开启时用人类审批台账；
+  // 否则退回受控隔离根/环境里的 grant 文件（loadGrants：debug-approvals 存在时优先）。
+  const flashGrants = () => {
+    const approved = approvals?.grants?.() ?? [];
+    if (approved.length > 0) return approved;
+    return loadGrants({ env });
+  };
+  serial.flashGrantProvider = flashGrants;
 
   return {
     sessions: serial,
@@ -309,6 +329,7 @@ export function createHostServices({
     projects,
     debugTools,
     debugApproval: approvals?.decide,
+    flashGrants,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

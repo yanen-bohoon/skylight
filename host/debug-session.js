@@ -151,6 +151,23 @@ export class DebugSession {
     return this.#sessionId;
   }
 
+  /** 会话在 Channel 注册表/投影里的只读公开面（不暴露适配器句柄或宿主路径）。 */
+  getInfo() {
+    const axes = this.getChannelAxes();
+    return {
+      id: this.#sessionId,
+      sessionType: 'debug',
+      state: this.#state,
+      channelState: axes.state,
+      reachability: axes.reachability,
+      generation: this.#generation,
+    };
+  }
+
+  getState() {
+    return this.#state;
+  }
+
   get generation() {
     return this.#generation;
   }

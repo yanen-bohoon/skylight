@@ -487,11 +487,18 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId�
   const audits = [];
   const clients = new ClientRegistry({ rootToken: MCP_ROOT_TOKEN });
   const granted = clients.register({ kind: 'mcp', projectKey: PROJECT_A });
+  const bindingA = service.operationBindingOf(idA, { scope: scopeOf(PROJECT_A) });
+  const grants = [{
+    id: 'g-rework-a', projectKey: PROJECT_A, deviceId: bindingA.targetDeviceId,
+    actions: ['flash', 'erase', 'reset'], impact: ['all'], scope: 'device',
+    expiresAt: Date.now() + 600_000,
+  }];
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: {
       sessions: service,
       flash: tool,
+      flashGrants: () => grants,
       audit: { recordBestEffort: async (row) => { audits.push(row); } },
     },
   });
@@ -512,7 +519,7 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId�
     return { body, payload: body.result === undefined ? null : JSON.parse(body.result.content[0].text) };
   };
 
-  const ok = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: idA });
+  const ok = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: idA, grantRef: 'g-rework-a' });
   assert.equal(ok.payload.ok, true, JSON.stringify(ok.payload));
   assert.equal(ok.payload.port, 'COM1');
   assert.equal(calls.length, 1);
@@ -522,15 +529,17 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId�
   assert.equal(audits[0].project, PROJECT_A);
 
   // 项目令牌 A 请求项目 B：授权点拒绝，不触碰会话/工具。
-  const crossProject = await callTool('serial_flash', { project: PROJECT_B, action: 'erase', devSessionId: idA });
+  const crossProject = await callTool('serial_flash', { project: PROJECT_B, action: 'erase', devSessionId: idA, grantRef: 'g-rework-a' });
   assert.equal(crossProject.body.result.isError, true);
   assert.equal(crossProject.payload.error.code, 'session/scope-required');
   assert.equal(calls.length, 1);
 
   // 显式 sessionId 指向另一个项目的会话：动作/工具层拒绝，不启动 esptool。
-  const crossSession = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: idB });
+  // G4：授权前先按令牌作用域解析真实绑定；跨项目绑定不可见，按显式授权拒绝，零执行。
+  const crossSession = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: idB, grantRef: 'g-rework-a' });
   assert.equal(crossSession.body.result.isError, true);
-  assert.equal(crossSession.payload.error.code, 'session/not-found');
+  assert.equal(crossSession.payload.error.code, 'session/scope-required');
+  assert.equal(crossSession.payload.error.details.reason, 'binding-unavailable');
   assert.equal(calls.length, 1);
   assert.equal(audits.length, 2, '失败且未绑定目标时审计记动作名，不冒充已绑定会话');
   assert.equal(audits[1].sessionId, 'serial.flash');

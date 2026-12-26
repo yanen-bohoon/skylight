@@ -489,24 +489,39 @@ test('audit: a flash writes one host-audit row', async () => {
     };
     const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 17 + 5) & 0xff)).toString('base64url');
     const clients = new ClientRegistry({ rootToken });
+    const token = clients.register({ kind: 'cli', projectKey: 'proj-audit' }).token;
+    const grants = [{
+      id: 'grant-audit', projectKey: 'proj-audit', deviceId: 'dev-audit', actions: ['flash'],
+      impact: ['write'], scope: 'device', expiresAt: Date.now() + 600_000,
+    }];
     const dispatcher = createActionDispatcher({
       clientRegistry: clients,
-      services: { sessions: { listSessions: () => [] }, flash, audit },
+      services: {
+        sessions: {
+          listSessions: () => [],
+          operationBindingOf: (id) => ({ targetDeviceId: 'dev-audit', channelId: `${id}:serial`, generation: 0 }),
+        },
+        flash,
+        audit,
+        flashGrants: () => grants,
+      },
     });
 
     const dispatch = (params) => dispatcher.dispatch(
       { action: 'serial.flash', params, client: { kind: 'cli', pid: 4242, name: 'serial-cli' } },
-      { token: rootToken },
+      { token },
     );
 
     const succeeded = await dispatch({ action: 'plan', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
     assert.equal(succeeded.ok, true, JSON.stringify(succeeded));
 
-    const failed = await dispatch({ action: 'flash', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    const failed = await dispatch({
+      action: 'flash', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7',
+      grantRef: 'grant-audit',
+    });
     assert.equal(failed.ok, false);
     assert.equal(failed.error.code, 'flash/chip-mismatch');
 
-    // 结论不能改变返回：审计是"事后才读"的东西，写失败也不许让烧录变成失败。
     assert.equal(flashCalls, 2, '两次动作，两次 execute');
 
     const document = await readDocument(file);
@@ -537,6 +552,56 @@ test('audit: a flash writes one host-audit row', async () => {
     assert.equal(flashCalls, 2, '参数错在动作面就被拦住，绝不落到 flash-tool');
     assert.equal((await readDocument(file)).entries.length, 2, '被拒的调用不写审计');
   });
+});
+
+/**
+ * G4：审计无法持久化时，高影响操作（烧录写入）在执行前被拒绝；未写盘的调用不产生硬件动作。
+ */
+test('audit: unwritable audit storage rejects high-impact flash before execute', async () => {
+  const { createActionDispatcher } = await import('../host/actions.js');
+  const { ClientRegistry } = await import('../host/client-registry.js');
+  const failingStore = {
+    read: async () => ({ version: 1, entries: [] }),
+    write: async () => { throw new Error('disk full'); },
+  };
+  const audit = new HostAuditLog({ documentStore: failingStore });
+  const clients = new ClientRegistry({ rootToken: 'b'.repeat(43) });
+  const token = clients.register({ kind: 'cli', projectKey: 'proj-audit' }).token;
+  let flashCalls = 0;
+  const flash = {
+    async execute() {
+      flashCalls += 1;
+      return { ok: true, action: 'flash' };
+    },
+  };
+  const grants = [{
+    id: 'grant-audit', projectKey: 'proj-audit', deviceId: 'dev-audit', actions: ['flash'],
+    impact: ['write'], scope: 'device', expiresAt: Date.now() + 600_000,
+  }];
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: {
+      sessions: {
+        listSessions: () => [],
+        operationBindingOf: (id) => ({ targetDeviceId: 'dev-audit', channelId: `${id}:serial`, generation: 0 }),
+      },
+      flash,
+      audit,
+      flashGrants: () => grants,
+    },
+  });
+  const result = await dispatcher.dispatch(
+    {
+      action: 'serial.flash',
+      params: { action: 'flash', devSessionId: 's1', grantRef: 'grant-audit' },
+      client: { kind: 'cli', pid: 4242 },
+    },
+    { token },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'host/internal');
+  assert.equal(result.error.details?.reason, 'audit-unavailable');
+  assert.equal(flashCalls, 0, '审计不可持久化时不得执行高影响烧录');
 });
 
 /**

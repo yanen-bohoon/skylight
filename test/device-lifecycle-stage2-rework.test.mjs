@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -124,22 +125,25 @@ async function createFixture(t, { now = () => Date.now() } = {}) {
   const url = `http://127.0.0.1:${serverPort}${protocol.ENDPOINTS.MCP}?${protocol.TOKEN_QUERY}=${encodeURIComponent(granted.token)}`;
   const rpcUrl = `http://127.0.0.1:${serverPort}${protocol.ENDPOINTS.RPC}`;
 
-  const call = async (name, params) => {
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
+  const call = async (name, params = {}) => {
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params) : params;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { project: PROJECT, ...params } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { project: PROJECT, ...prepared } } }),
     });
     const body = await response.json();
-    return body.result ? JSON.parse(body.result.content[0].text) : body;
+    return grantFixture.recordSession(body.result ? JSON.parse(body.result.content[0].text) : body);
   };
   const dispatch = async (params, token = ROOT_TOKEN) => {
+    const prepared = grantFixture.prepareFlashParams(params);
     const response = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action: 'serial.flash', params: { ...params, projectKey: PROJECT }, client: { kind: 'mcp', pid: 4 } }),
+      body: JSON.stringify({ action: 'serial.flash', params: { ...prepared, projectKey: PROJECT }, client: { kind: 'mcp', pid: 4 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json());
   };
   const save = (name, data) => {
     const full = path.join(dir, name);

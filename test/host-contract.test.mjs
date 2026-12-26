@@ -148,7 +148,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['expectedSha256', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
     ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false],
     ['resetAfter', 'boolean|string', false], ['bootLogMs', 'integer', false], ['resetTimeoutMs', 'integer', false],
-    ['resumeTimeoutMs', 'integer', false]],
+    ['resumeTimeoutMs', 'integer', false], ['grantRef', 'string', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['devSessionId', 'string', true], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false], ['match', 'object', false]],
@@ -1688,7 +1688,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   assert.deepEqual(
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     ['action', 'baudRate', 'bootLogMs', 'devSessionId', 'dryRun', 'expectedChip', 'expectedSha256', 'firmwarePath', 'format',
-      'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
+      'grantRef', 'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
       'sha256', 'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
@@ -1697,7 +1697,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     'serial.flash 的参数表必须与 PARAMETERS.properties 逐字一致',
   );
-  // 动作层只拦住缺少显式目标的 probe/plan/flash/erase/reset；其余字段校验都交给 flash-tool。
+  // 动作层只拦住缺少显式目标的 probe/plan/flash/erase/reset（危险动作另需 grantRef）；其余字段校验都交给 flash-tool。
   for (const [name, check] of Object.entries(paramsBlock)) {
     if (name === 'devSessionId') {
       assert.match(check({ action: 'probe', devSessionId: { definitely: 'not the contract type' } }) ?? '', /devSessionId/);
@@ -1706,14 +1706,25 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
       assert.equal(check({ action: 'history' }), null, 'history 可省 devSessionId');
       continue;
     }
+    if (name === 'grantRef') {
+      assert.match(check({ grantRef: { definitely: 'not the contract type' } }) ?? '', /grantRef/);
+      assert.match(check({ grantRef: '   ' }) ?? '', /grantRef/);
+      assert.equal(check({ grantRef: 'g1' }), null);
+      assert.equal(check({}), null);
+      continue;
+    }
     assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
   }
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 顶层必填仍是 action；devSessionId 由逐 action oneOf 约束');
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 顶层必填仍是 action；devSessionId/grantRef 由逐 action oneOf 约束');
   assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
   assert.deepEqual(
     FLASH_PARAMETERS.oneOf.map((branch) => [branch.properties.action.const, branch.required ?? []]),
-    [['probe', ['devSessionId']], ['plan', ['devSessionId']], ['flash', ['devSessionId']], ['erase', ['devSessionId']], ['reset', ['devSessionId']], ['history', []]],
-    '逐 action oneOf：五个目标动作必填 devSessionId，history 可省',
+    [
+      ['probe', ['devSessionId']], ['plan', ['devSessionId']],
+      ['flash', ['devSessionId', 'grantRef']], ['erase', ['devSessionId', 'grantRef']],
+      ['reset', ['devSessionId', 'grantRef']], ['history', []],
+    ],
+    '逐 action oneOf：五个目标动作必填 devSessionId，flash/erase/reset 另需显式 grantRef',
   );
 
   // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。
@@ -1724,7 +1735,24 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
       return { ok: true, action: args.action, echo: args };
     },
   };
-  const { dispatcher } = assembly({ services: { sessions: emptySessions(), flash: tool } });
+  const grants = [{
+    id: 'grant-forward', projectKey: 'C:/work/a', deviceId: 'sess-dev', actions: ['flash'],
+    impact: ['write', 'reset'], scope: 'device', expiresAt: Date.now() + 600_000,
+  }];
+  const sessionsWithBinding = {
+    ...emptySessions(),
+    operationBindingOf: (id) => ({ targetDeviceId: 'sess-dev', channelId: `${id}:serial`, generation: 0 }),
+  };
+  const wired = assembly({
+    services: {
+      sessions: sessionsWithBinding,
+      flash: tool,
+      flashGrants: () => grants,
+      audit: { async recordBestEffort() {} },
+    },
+  });
+  const { dispatcher, clients } = wired;
+  const flashToken = clients.register({ kind: 'cli', projectKey: 'C:/work/a' }).token;
   const params = {
     action: 'flash',
     portPath: 'COM7',
@@ -1744,27 +1772,38 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
     bootLogMs: 1_000,
     resetTimeoutMs: 15_000,
     resumeTimeoutMs: 15_000,
+    grantRef: 'grant-forward',
   };
-  const result = await dispatcher.dispatch({ action: 'serial.flash', params, client: { kind: 'cli', pid: process.pid } }, { token: ROOT_TOKEN });
+  const result = await dispatcher.dispatch({ action: 'serial.flash', params, client: { kind: 'cli', pid: process.pid } }, { token: flashToken });
 
   assert.equal(tool.calls.length, 1, '一次 serial.flash = 恰好一次 execute');
-  assert.deepEqual(tool.calls[0].args, params, 'params 必须逐字交给 execute（不补、不改、不丢字段）');
+  const { grantRef: _grantRef, ...toolParams } = params;
+  assert.deepEqual(tool.calls[0].args, toolParams, 'params 必须逐字交给 execute（grantRef 仅用于授权，不下传）');
   // 分派器加的只有作用域与取消上下文：契约字段之外的东西走第二个参数，不混进 params。
   // F2 之后第二个参数 = `{scope, signal, operationId, cancelRequested}`；取消意图是函数，
   // 由 flash-tool 在安全点查询，而不是把请求体字段塞进 params。
   assert.deepEqual(Object.keys(tool.calls[0].exec).sort(), ['cancelRequested', 'operationId', 'scope', 'signal']);
-  assert.equal(tool.calls[0].exec.scope.level, 'global', 'root token（壳）是 global 作用域');
+  assert.equal(tool.calls[0].exec.scope.level, 'project', '项目级令牌是 project 作用域');
   assert.equal(typeof tool.calls[0].exec.cancelRequested, 'function');
   assert.equal(tool.calls[0].exec.cancelRequested(), false);
-  // 烧录工具的信封原样回来：§4.4 的"返回"列就是「现有 flash-tool.execute 结果原样」。
-  assert.deepEqual(result, { ok: true, action: 'flash', echo: params });
+  // 烧录工具的信封原样回来：§4.4 的"返回"列就是「现有 flash-tool.execute 结果原样」，另带唯一 operationId。
+  assert.equal(result.ok, true);
+  assert.equal(result.action, 'flash');
+  assert.deepEqual(result.echo, toolParams);
+  assert.equal(typeof result.operationId, 'string');
 
   tool.execute = async () => ({ ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } });
   const failed = await dispatcher.dispatch(
-    { action: 'serial.flash', params: { action: 'flash', devSessionId: 's1' }, client: { kind: 'cli', pid: process.pid } },
-    { token: ROOT_TOKEN },
+    {
+      action: 'serial.flash',
+      params: { action: 'flash', devSessionId: 's1', grantRef: 'grant-forward' },
+      client: { kind: 'cli', pid: process.pid },
+    },
+    { token: flashToken },
   );
-  assert.deepEqual(failed, { ok: false, error: { code: 'flash/chip-mismatch', message: 'chip mismatch' } });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.error.code, 'flash/chip-mismatch');
+  assert.equal(typeof failed.operationId, 'string');
 
   tool.execute = async () => ({ ok: false, error: { code: 'device/offline', message: 'offline' } });
   const device = await dispatcher.dispatch(

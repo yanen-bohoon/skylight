@@ -10,7 +10,6 @@ import {
   MCP_PROTOCOL_VERSIONS,
   MCP_SERVER_VERSION,
   ACTION_NAMES,
-  SERIAL_RAW_READ_MODES,
   SERIAL_READ_INCLUDE_VALUES,
 } from './protocol.js';
 import { failure } from './operation-result.js';
@@ -283,14 +282,14 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'ssh_open',
-    description: 'Open SSH; name/keyPath optional. Example: ssh_open({project:"d",host:"h",username:"root"}).',
+    description: 'Open SSH; name optional; profileId for managed credentials. Example: ssh_open({project:"d",host:"h",username:"root"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
         host: { type: 'string' },
         port: { type: 'integer', description: 'Default 22.' },
         username: { type: 'string' },
-        keyPath: { type: 'string', description: 'Optional identity file.' },
+        profileId: { type: 'string', description: 'Managed profile id; no key paths.' },
         name: nameSchema,
       },
       required: ['host', 'username'],
@@ -361,8 +360,8 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_raw_read',
-    description: 'Read raw RX bytes (base64, TX excluded) by offset; nextOffset until eof; mode:"file" gives '
-      + 'host paths for local agent. Example: serial_raw_read({project:"d"}).',
+    description: 'Read raw RX bytes (base64, TX excluded) by offset; nextOffset until eof; never returns host paths. '
+      + 'Example: serial_raw_read({project:"d"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -379,12 +378,6 @@ const TOOL_DEFINITIONS = [
           maximum: 1048576,
           default: 65536,
           description: '1..1048576; default 65536.',
-        },
-        mode: {
-          type: 'string',
-          enum: [...SERIAL_RAW_READ_MODES],
-          default: 'base64',
-          description: '"base64" (default) | "file" (host paths).',
         },
       },
       required: ['devSessionId'],
@@ -622,10 +615,9 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'serial_read.nextCursor; serial_wait also supports event:"line" with match.contains and a line afterCursor. '
   + 'serial_status with deviceId/stableId/stableIds (+from/to/sinceSeq) returns a read-only cross-cycle report '
   + '(cycles, flashes, firmware, unverified, evidenceRefs) without touching transport; serial_read offsetBytes '
-  + 'fetches archived log lines at an EvidenceRef byte offset. serial_raw_read returns base64 RX bytes by raw.bin file offset by default (raw, '
-  + 'undecoded, TX excluded); follow nextOffset until eof and treat fileRef as opaque. Only an explicit '
-  + 'mode:"file" returns host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json for a local '
-  + 'agent to read directly; the default response and every error never contain host paths. Real debugging is '
+  + 'fetches archived log lines at an EvidenceRef byte offset. serial_raw_read returns base64 RX bytes by raw.bin file offset '
+  + '(raw, undecoded, TX excluded); follow nextOffset until eof and treat fileRef as opaque; the response and every '
+  + 'error never contain host paths. Real debugging is '
   + 'available only through the five independent tools debug_session, debug_inspect, debug_control, debug_trace and '
   + 'debug_experiment; it is off by default, and open returns unsupported without starting a process until the '
   + 'isolated debug gate is enabled. State-changing debug actions require an action-scoped grantRef issued in the '
@@ -788,6 +780,11 @@ function debugScalarProblem(schema, args) {
  * schema 表达不了的跨字段规则：显式 `project`、serial_open 的 port/stableId 至少其一、
  * serial_wait 的必填 devSessionId 与取值范围。
  */
+/** D7：MCP 面永不接受的宿主凭据/口令参数（只允许 profileId 等受控引用）。 */
+const MCP_FORBIDDEN_ARGUMENTS = Object.freeze(new Set([
+  'keyPath', 'identityFile', 'password', 'passphrase', 'privateKey', 'privateKeyPath', 'keyContent', 'passphraseFile',
+]));
+
 export function toolArgumentProblem(tool, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
   // `project` 的类型错也走项目键判据（消息统一为 project: projectKey ...），
@@ -814,6 +811,10 @@ export function toolArgumentProblem(tool, args) {
     if (args.devSessionId !== undefined
       && (typeof args.devSessionId !== 'string' || args.devSessionId.trim() === '')) {
       return 'argument devSessionId must be a non-empty string';
+    }
+    if (args.grantRef !== undefined
+      && (typeof args.grantRef !== 'string' || args.grantRef.trim() === '')) {
+      return 'argument grantRef must be a non-empty string';
     }
   }
   if (tool?.name === 'serial_open') {
@@ -853,9 +854,6 @@ export function toolArgumentProblem(tool, args) {
       && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
       return 'argument maxBytes must be an integer between 1 and 1048576';
     }
-    if (args.mode !== undefined && !SERIAL_RAW_READ_MODES.includes(args.mode)) {
-      return `argument mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`;
-    }
   }
   if (tool?.name === 'serial_wait') {
     if (typeof args.devSessionId !== 'string' || args.devSessionId.trim() === '') {
@@ -882,6 +880,12 @@ export function toolArgumentProblem(tool, args) {
       return 'argument timeoutMs must be an integer between 1 and 60000';
     }
   }
+  // D7：凭据路径/口令与 raw 宿主路径模式一律拒绝（不能借透传混入 /rpc）；其余未知参数
+  // 保持旧口径交给动作/工具层给出领域错误（例如 legacy stableId → flash/invalid-plan）。
+  for (const key of Object.keys(args)) {
+    if (MCP_FORBIDDEN_ARGUMENTS.has(key)) return `argument ${key} is not supported`;
+    if (tool?.name === 'serial_raw_read' && key === 'mode') return 'argument mode is not supported';
+  }
   return null;
 }
 
@@ -889,9 +893,9 @@ export function toolArgumentProblem(tool, args) {
  * 工具调用 → `/rpc` 请求体。
  *
  * 参数映射按 §4.7：`port → path`、`text → data`（固定 `encoding:'utf8'`）、
- * `username → user`、`keyPath → identityFile`，`name` 其余同名透传。
- * 身份字段（`project`/`projectKey`/`agent`/`scope`）一律不从工具参数透传：
- * `project` 先映射为 `params.projectKey`（trim 后），其余三个直接剥掉，防 `/mcp` HTTP 直连注入。
+ * `username → user`，`name` 其余同名透传。
+ * 身份字段（`project`/`projectKey`/`agent`/`scope`）与凭据路径/口令一律不从工具参数透传：
+ * `project` 先映射为 `params.projectKey`（trim 后），其余直接剥掉，防 `/mcp` HTTP 直连注入。
  *
  * @param {string} toolName
  * @param {Record<string, unknown>} [args]
@@ -930,10 +934,14 @@ export function rpcRequest(toolName, args = {}) {
         params.user = params.username;
         delete params.username;
       }
-      if (Object.hasOwn(params, 'keyPath')) {
-        params.identityFile = params.keyPath;
-        delete params.keyPath;
+      // D7：私钥路径/口令/内容永不经过 MCP；只允许 profileId 等受控引用。
+      for (const credential of ['keyPath', 'identityFile', 'password', 'passphrase', 'privateKey']) {
+        delete params[credential];
       }
+      break;
+    case 'serial_raw_read':
+      // D7：raw 读取只回 base64 页与不透明引用，永不回宿主路径。
+      delete params.mode;
       break;
     default:
       break;
