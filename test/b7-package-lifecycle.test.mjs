@@ -899,7 +899,7 @@ test('b7 install -Force default: manifest write failure restores old tree with z
   assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), [], 'transaction container cleaned after manifest failure');
 });
 
-test('b7 install -Force default: target replacement race preserves external directory and external sentinel', {
+test('b7 install -Force default: target replacement race preserves both foreign target and complete old-version transaction', {
   skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
 }, (t) => {
   const root = createWorkspace(t);
@@ -907,13 +907,12 @@ test('b7 install -Force default: target replacement race preserves external dire
   const target = path.join(root, 'app');
   mkdirSync(target, { recursive: true });
   writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const oldSnapshot = snapshotTree(target);
   const replacement = path.join(root, 'replacement');
   mkdirSync(replacement, { recursive: true });
   writeFileSync(path.join(replacement, 'keep.txt'), 'OTHER-PROCESS-DATA');
   const externalSentinel = path.join(root, 'sentinel.txt');
   writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
-  const replacementSnapshot = snapshotTree(replacement);
-  const oldSnapshot = snapshotTree(target);
 
   const command = [
     '$ErrorActionPreference = "Stop"',
@@ -937,13 +936,15 @@ test('b7 install -Force default: target replacement race preserves external dire
   });
   assert.notEqual(result.status, 0, 'raced target must fail install');
   assert.match(`${result.stdout}\n${result.stderr}`, /install target was replaced or created by another process/);
+  assert.match(`${result.stdout}\n${result.stderr}`, /recovery path:/);
   assert.equal(readFileSync(path.join(target, 'keep.txt'), 'utf8'), 'OTHER-PROCESS-DATA', 'foreign replacement directory must not be deleted');
   assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
   assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
-  assert.deepEqual(listBackupSiblings(root, 'app'), []);
-  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), [], 'short-lived transaction must be cleaned on race');
   assert.deepEqual(snapshotTree(replacement), {}, 'replacement directory must have been moved into target');
-  assert.notDeepEqual(snapshotTree(target), oldSnapshot, 'original old tree must not be silently restored over foreign data');
+  const transactions = readdirSync(root).filter((name) => name.includes('.rune-transaction-'));
+  assert.equal(transactions.length, 1, 'complete old-version transaction must be preserved for recovery');
+  assertTreeUnchanged(path.join(root, transactions[0], 'tree'), oldSnapshot, 'original old tree must remain complete in the preserved transaction');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
 });
 
 test('b7 install without -Force: non-empty target is refused without deleting any content', {
@@ -984,10 +985,207 @@ test('b7 install -Force default: nested junction inside old tree is not traverse
   if (!createJunctionOrSkip(t, junctionPath, victim, 'nested old-tree junction')) return;
 
   const result = installPackage(pkg, target, { force: true });
-  assert.equal(result.status, 0, `default -Force with nested junction failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, `default -Force with nested junction must commit and refuse unsafe cleanup:\n${result.stdout}\n${result.stderr}`);
+  assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
   assert.equal(readFileSync(victimSentinel, 'utf8'), 'VICTIM-KEEP', 'junction target must never be written or deleted');
-  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
-  assert.equal(existsSync(path.join(target, 'nested', 'linked')), false);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'new install must stay intact');
+  assert.equal(existsSync(path.join(target, 'nested', 'linked')), false, 'junction must not be traversed or copied into new tree');
   assert.deepEqual(listBackupSiblings(root, 'app'), []);
-  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), []);
+  const transactions = findTransactionSibling(root, 'app');
+  assert.equal(transactions.length, 1, 'transaction containing reparse point must be preserved with warning');
+  assert.equal(existsSync(path.join(root, transactions[0], 'tree', 'nested', 'linked')), true, 'old reparse point must remain untouched in preserved transaction');
+});
+
+function installWithFault(pkg, target, faultCommand, extraEnv = {}) {
+  const command = [
+    '$ErrorActionPreference = "Stop"',
+    faultCommand,
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  return runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    ...extraEnv,
+  });
+}
+
+function findTransactionSibling(root, leaf) {
+  return readdirSync(root).filter((name) => name.startsWith(`${leaf}.rune-transaction-`));
+}
+
+test('b7 install -Force default: transaction root replaced by junction during cleanup refuses deletion and preserves both trees', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const oldSnapshot = snapshotTree(target);
+  const victim = path.join(root, 'victim');
+  mkdirSync(victim, { recursive: true });
+  writeFileSync(path.join(victim, 'keep.txt'), 'EXTERNAL-SENTINEL-BYTES');
+
+  const fault = [
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
+    '    $tx = Get-ChildItem -LiteralPath $env:SKYLIGHT_TEST_ROOT -Force | Where-Object { $_.Name -like "app.rune-transaction-*" } | Select-Object -First 1',
+    '    if ($tx) {',
+    '      $oldTreePath = Join-Path $tx.FullName "tree"',
+    '      Rename-Item -LiteralPath $oldTreePath -NewName "tree-moved"',
+    '      cmd.exe /d /c mklink /J "$oldTreePath" $env:SKYLIGHT_TEST_VICTIM | Out-Null',
+    '    }',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+  ].join('\n');
+  const result = installWithFault(pkg, target, fault, {
+    SKYLIGHT_TEST_ROOT: root,
+    SKYLIGHT_TEST_VICTIM: victim,
+  });
+  assert.equal(result.status, 0, `commit must succeed despite post-commit cleanup refusal:\n${result.stdout}\n${result.stderr}`);
+  assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
+  assert.equal(parseJson(result.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'committed new install must remain intact');
+  assert.equal(readFileSync(path.join(victim, 'keep.txt'), 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  const transactions = findTransactionSibling(root, 'app');
+  assert.equal(transactions.length, 1, 'unsafe transaction must be retained with warning');
+  assertTreeUnchanged(path.join(root, transactions[0], 'tree-moved'), oldSnapshot, 'old tree must remain complete');
+});
+
+test('b7 install -Force default: nested transaction subtree replaced by foreign directory during cleanup refuses unsafe deletion', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  writeFileSync(path.join(target, 'nested', 'old.txt'), 'old-version');
+  const nestedSnapshot = snapshotTree(path.join(target, 'nested'));
+  const victim = path.join(root, 'victim');
+  mkdirSync(victim, { recursive: true });
+  writeFileSync(path.join(victim, 'keep.txt'), 'EXTERNAL-SENTINEL-BYTES');
+
+  const fault = [
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
+    '    $tx = Get-ChildItem -LiteralPath $env:SKYLIGHT_TEST_ROOT -Force | Where-Object { $_.Name -like "app.rune-transaction-*" } | Select-Object -First 1',
+    '    if ($tx) {',
+    '      $nestedPath = Join-Path $tx.FullName "tree\\nested"',
+    '      Rename-Item -LiteralPath $nestedPath -NewName "nested-moved"',
+    '      New-Item -ItemType Directory -Path $nestedPath | Out-Null',
+    '      Set-Content -LiteralPath (Join-Path $nestedPath "foreign.txt") -Value "FOREIGN-NEW-DATA" -NoNewline',
+    '    }',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+  ].join('\n');
+  const result = installWithFault(pkg, target, fault, {
+    SKYLIGHT_TEST_ROOT: root,
+    SKYLIGHT_TEST_VICTIM: victim,
+  });
+  assert.equal(result.status, 0, `commit must succeed despite nested swap refusal:\n${result.stdout}\n${result.stderr}`);
+  assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
+  assert.equal(parseJson(result.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(readFileSync(path.join(victim, 'keep.txt'), 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  const transactions = findTransactionSibling(root, 'app');
+  assert.equal(transactions.length, 1);
+  assert.equal(readFileSync(path.join(root, transactions[0], 'tree', 'nested', 'foreign.txt'), 'utf8'), 'FOREIGN-NEW-DATA');
+  assertTreeUnchanged(path.join(root, transactions[0], 'tree', 'nested-moved'), nestedSnapshot, 'old nested tree must remain complete');
+});
+
+test('b7 install -Force default: same-name leaf replacement after enumeration is refused without deleting foreign leaf', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const victim = path.join(root, 'victim');
+  mkdirSync(victim, { recursive: true });
+  writeFileSync(path.join(victim, 'keep.txt'), 'EXTERNAL-SENTINEL-BYTES');
+
+  const fault = [
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
+    '    $tx = Get-ChildItem -LiteralPath $env:SKYLIGHT_TEST_ROOT -Force | Where-Object { $_.Name -like "app.rune-transaction-*" } | Select-Object -First 1',
+    '    if ($tx) {',
+    '      $leaf = Join-Path $tx.FullName "tree\\old.txt"',
+    '      Remove-Item -LiteralPath $leaf -Force',
+    '      cmd.exe /d /c mklink $leaf $env:SKYLIGHT_TEST_VICTIM\\keep.txt | Out-Null',
+    '    }',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+  ].join('\n');
+  const result = installWithFault(pkg, target, fault, {
+    SKYLIGHT_TEST_ROOT: root,
+    SKYLIGHT_TEST_VICTIM: victim,
+  });
+  assert.equal(result.status, 0, `commit must succeed despite leaf swap refusal:\n${result.stdout}\n${result.stderr}`);
+  assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
+  assert.equal(parseJson(result.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(readFileSync(path.join(victim, 'keep.txt'), 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.equal(findTransactionSibling(root, 'app').length, 1);
+});
+
+test('b7 install -Force default: partial old-tree deletion before cleanup failure keeps committed install and retains partial transaction', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  writeFileSync(path.join(target, 'nested', 'data.bin'), Buffer.from([0, 1, 2, 255]));
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+
+  const fault = [
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json" -and -not $global:SkylightFaultDone) {',
+    '    $global:SkylightFaultDone = $true',
+    '    $tx = Get-ChildItem -LiteralPath $env:SKYLIGHT_TEST_ROOT -Force | Where-Object { $_.Name -like "app.rune-transaction-*" } | Select-Object -First 1',
+    '    if ($tx) {',
+    '      $oldLeaf = Join-Path $tx.FullName "tree\\old.txt"',
+    '      if (Test-Path -LiteralPath $oldLeaf) { Remove-Item -LiteralPath $oldLeaf -Force }',
+    '      $locked = Join-Path $tx.FullName "tree\\nested\\data.bin"',
+    '      if (Test-Path -LiteralPath $locked) {',
+    '        $global:SkylightFaultLock = [System.IO.File]::Open($locked, "Open", "Read", "Read")',
+    '      }',
+    '    }',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+  ].join('\n');
+  const result = installWithFault(pkg, target, fault, {
+    SKYLIGHT_TEST_ROOT: root,
+  });
+  assert.equal(result.status, 0, `commit must remain successful after cleanup failure:\n${result.stdout}\n${result.stderr}`);
+  assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
+  assert.equal(parseJson(result.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'new install must remain intact');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), true);
+  assert.equal(existsSync(path.join(target, '.skylight-install-committed.json')), true, 'commit marker must be persisted');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  const transactions = findTransactionSibling(root, 'app');
+  assert.equal(transactions.length, 1, 'partial old tree must be retained, not restored over new install');
+  assert.equal(existsSync(path.join(root, transactions[0], 'tree', 'old.txt')), false, 'proof that old tree was partially deleted');
+  assert.equal(existsSync(path.join(root, transactions[0], 'tree', 'nested', 'data.bin')), true, 'blocked old file must remain preserved');
+  // Simulated restart: retry install with lock still present from the interrupted run.
+  const operationLock = path.join(root, '.skylight-install-operation.json');
+  writeFileSync(operationLock, JSON.stringify({ installId: 'deadbeefdeadbeefdeadbeefdeadbeef', target }));
+  const retry = installPackage(pkg, target, { force: true });
+  assert.notEqual(retry.status, 0, 'restart must refuse to proceed while an operation lock exists');
+  assert.match(`${retry.stdout}\n${retry.stderr}`, /another install operation is in progress/);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'new install must remain intact after restart refusal');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  rmSync(operationLock, { force: true });
 });
