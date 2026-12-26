@@ -11,10 +11,13 @@ import {
 } from './port-catalog.js';
 import { SessionRegistry, CHANNEL_ROLE, CHANNEL_ROLES } from './session-registry.js';
 import {
+  defaultChannelIdOf,
+  deriveArchiveId,
   executionHostIdProblem,
   identitySeparationProblem,
   targetDeviceIdProblem,
 } from './devsession-contract.js';
+import { readSshArchiveView } from './ssh-terminal-archive.js';
 import { createHash } from 'node:crypto';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
@@ -32,8 +35,8 @@ import { DEVICE_WAIT_CODES } from './device-wait.js';
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
  * in open order. `findSerialSession({ scope })` is the one way to ask "which
- * serial session?"; SSH sessions are addressed by id or through
- * `getActiveSshTerminalSession({ scope })`.
+ * serial session?"; SSH/debug channels are addressed by id or channelId via
+ * `channelDescriptor({ devSessionId, channelId, scope })` (D5 active pointer removed).
  */
 import { originForChannel } from './session-origin.js';
 
@@ -186,12 +189,10 @@ export class SerialLogService {
    */
   #callerScope = null;
   #commandGuard = null;
-  #activeSshByProject = new Map();
   #nextId = 0;
   #nextSshId = 0;
   #writeQueues = new Map();
   #now;
-  #sshArchiveStore = null;
   #lineListeners = new Set();
   #sessionEndListeners = new Set();
   #sessionPresenceListeners = new Set();
@@ -234,6 +235,10 @@ export class SerialLogService {
   #configuring = new Set();
   /** 每个会话的落盘写入器（open 时挂上，close/dispose 时移除），改参数后补写 meta。 */
   #logWriters = new Map();
+  // 归档身份：archiveId 在写入器创建时由 projectKey+devSessionId+channelId+generation 派生，
+  // 之后事件时间线的 archiveId 一律取实际写入器的值（generation 会随 open/close 推进，
+  // 不能用实时代次重算，否则 evidenceRef 与归档 meta 失配）。
+  #sessionArchiveIds = new Map();
   #discoveryHistory = new Map();
   #scanIntervalMs = DEFAULT_DISCOVERY_SCAN_INTERVAL_MS;
   #scanner = null;
@@ -252,7 +257,6 @@ export class SerialLogService {
     transportFactory,
     catalog,
     now,
-    sshArchiveStore,
     registry,
     discoveryScanIntervalMs,
   } = {}) {
@@ -277,12 +281,6 @@ export class SerialLogService {
     if (catalog !== undefined && (catalog === null || typeof catalog.list !== 'function')) {
       throw new TypeError('catalog must provide a list function');
     }
-    if (sshArchiveStore !== undefined && sshArchiveStore !== null
-      && (typeof sshArchiveStore !== 'object'
-        || typeof sshArchiveStore.record !== 'function'
-        || typeof sshArchiveStore.get !== 'function')) {
-      throw new TypeError('sshArchiveStore must provide record() and get()');
-    }
     if (registry !== undefined && registry !== null && typeof registry.nameOf !== 'function') {
       throw new TypeError('registry must provide nameOf()');
     }
@@ -302,7 +300,6 @@ export class SerialLogService {
     this.idFactory = idFactory ?? (() => `serial-log-${++this.#nextId}`);
     this.sshIdFactory = sshIdFactory ?? (() => `ssh-${++this.#nextSshId}`);
     this.#now = typeof now === 'function' ? now : Date.now;
-    this.#sshArchiveStore = sshArchiveStore ?? null;
     if (discoveryScanIntervalMs !== undefined) {
       if (!Number.isInteger(discoveryScanIntervalMs) || discoveryScanIntervalMs < 0) {
         throw new TypeError('discoveryScanIntervalMs must be a non-negative integer');
@@ -357,16 +354,6 @@ export class SerialLogService {
     this.#clearCatalogGap();
     this.#notePortObservation(ports);
     return ports;
-  }
-
-  /** Attach the persistent archive used when a terminal session closes. */
-  setSshArchiveStore(store) {
-    if (store !== null && (typeof store !== 'object'
-      || typeof store.record !== 'function'
-      || typeof store.get !== 'function')) {
-      throw new TypeError('sshArchiveStore must provide record() and get()');
-    }
-    this.#sshArchiveStore = store;
   }
 
   /**
@@ -719,7 +706,8 @@ export class SerialLogService {
    */
   listSessions({ scope } = {}) {
     const sessions = [];
-    for (const { role: sessionKind, session, meta } of this.#registry.entries({ scope: requireScope(scope) })) {
+    for (const entry of this.#registry.entries({ scope: requireScope(scope) })) {
+      const { role: sessionKind, session, meta } = entry;
       const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
       const state = typeof session?.getState === 'function' ? session.getState() : null;
       const sessionType = SESSION_TYPE_OF_KIND[sessionKind] ?? 'serial';
@@ -728,7 +716,7 @@ export class SerialLogService {
       if (sessionType === 'ssh') endpointFields.transport = 'ssh';
       const { endpointBase, ...endpoint } = endpointFields;
       sessions.push({
-        ...this.#projectSession({ sessionType, info, meta, state, endpointBase }),
+        ...this.#projectSession({ sessionType, info, meta, state, endpointBase, entry }),
         ...endpoint,
       });
     }
@@ -741,12 +729,27 @@ export class SerialLogService {
    * `name` 走 `#nameOf`（注册表优先、兜底名存进注册表），所以投影里永不为空。
    * `sessionType` 与端点里的 `kind` 是两套词，分别由本方法和端点方法给出，互不顶替。
    */
-  #projectSession({ sessionType, info, meta, state, endpointBase }) {
+  #projectSession({ sessionType, info, meta, state, endpointBase, entry = null }) {
+    const source = sessionType === 'ssh' ? 'ssh' : (sessionType === 'debug' ? 'debug' : 'serial');
+    const projectKey = resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY);
+    const channelId = typeof entry?.channelId === 'string' && entry.channelId !== ''
+      ? entry.channelId
+      : defaultChannelIdOf(info.id, source);
+    const generation = Number.isInteger(entry?.generation)
+      ? entry.generation
+      : (Number.isInteger(info.generation) ? info.generation : null);
     return {
       id: info.id,
+      devSessionId: info.id,
+      channelId,
+      source,
+      endpointId: this.#endpointIdOf(source, info, entry),
+      targetDeviceId: entry?.targetDeviceId ?? null,
+      executionHostId: entry?.executionHostId ?? null,
+      projectKey,
       sessionType,
       name: this.#nameOf(info.id, sessionType, endpointBase),
-      project: resolveProjectKey(meta.projectKey, UNCATEGORIZED_PROJECT_KEY),
+      project: projectKey,
       agent: meta.agent ?? null,
       openedBy: openedByOf(meta.origin),
       // openedAt 是主机时钟（§3.1），登记时没记就当场补一个，投影里永不为空。
@@ -754,10 +757,25 @@ export class SerialLogService {
       // §3.4 表尾：`closingFor` 置位期间状态就是 `closing`，presence 不变。
       // 这是投影的唯一位置——读口（sessions.get / list / rename 的拒因）全都看得到。
       ...this.#stateFieldsOf(info.id, sessionType, state ?? info.state),
-      ...Number.isInteger(info.generation) ? { generation: info.generation } : {},
+      ...generation !== null ? { generation } : {},
       active: false,
       unread: false,
     };
+  }
+
+  /** 端点身份：串口按稳定身份/会话 id，SSH 按执行宿主；不暴露宿主绝对路径。 */
+  #endpointIdOf(source, info, entry = null) {
+    if (source === 'ssh') {
+      const hostId = typeof entry?.executionHostId === 'string' && entry.executionHostId !== ''
+        ? entry.executionHostId
+        : `${String(info?.user ?? '')}@${String(info?.host ?? '')}:${String(info?.port ?? 22)}`;
+      return `ssh:${hostId}`;
+    }
+    if (source === 'debug') {
+      return `debug:${typeof entry?.executionHostId === 'string' && entry.executionHostId !== '' ? entry.executionHostId : (info?.id ?? 'local')}`;
+    }
+    const stableId = typeof info?.stableId === 'string' && info.stableId !== '' ? info.stableId : null;
+    return stableId === null ? `serial:${info?.id ?? ''}` : `serial:${stableId}`;
   }
 
   /** 串口端点：帧参数与前缀设备，`kind` 仍是芯片分类（`native`/`bridge`/`unknown`）。 */
@@ -945,40 +963,6 @@ export class SerialLogService {
    */
   getSshTerminalSession(sessionId, { scope } = {}) {
     return this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: requireScope(scope) });
-  }
-
-  /**
-   * 显式选中的 SSH 终端会话（RFC §1.3：禁止默认最新会话）。
-   * 只返回 `setActiveSshTerminal` 显式选中的那一条；没有显式选择就是 null，
-   * 绝不按「最后打开的一条」兜底。
-   */
-  getActiveSshTerminalSession({ scope } = {}) {
-    const resolved = requireScope(scope);
-    const key = resolved.projectKey;
-    const preferred = this.#activeSshByProject.get(key);
-    if (preferred === undefined) return null;
-    const session = this.#registry.sessionOfRole(preferred, CHANNEL_ROLE.SSH, { scope: resolved });
-    if (session !== null) return session;
-    this.#activeSshByProject.delete(key);
-    return null;
-  }
-
-  /**
-   * Remember which SSH terminal the panel is currently showing, so an Agent
-   * that omits `sessionId` attaches to the session the human is looking at
-   * rather than whichever one happened to open last.
-   *
-   * @param {string} sessionId
-   * @param {{ scope: { level: string, projectKey: string } }} options
-   * @returns {boolean}
-   */
-  setActiveSshTerminal(sessionId, { scope } = {}) {
-    if (typeof sessionId !== 'string' || sessionId === '') return false;
-    const resolved = requireScope(scope);
-    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: resolved });
-    if (session === null) return false;
-    this.#activeSshByProject.set(resolved.projectKey, sessionId);
-    return true;
   }
 
   #uniqueSessionIdFor(factory) {
@@ -1372,7 +1356,10 @@ export class SerialLogService {
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
       }
-      if (writer !== null) this.#logWriters.set(sessionId, writer);
+      if (writer !== null) {
+        this.#logWriters.set(sessionId, writer);
+        if (typeof writer.archiveId === 'string') this.#sessionArchiveIds.set(sessionId, writer.archiveId);
+      }
       // 与落盘同理：先挂行观测钩子再 open()，打开瞬间到达的启动日志也进入证据时间线；
       // 此时行游标从当前 totalLines 起算、忽略 attach 时的历史 snapshot，不会重复也不会漏行。
       this.#attachLineTap(sessionId, session);
@@ -1800,6 +1787,39 @@ export class SerialLogService {
     this.#announceOpening(sessionId);
 
     try {
+      // 先挂唯一归档写入器，再开 PTY：连接瞬间的转录行与原始字节都进有界归档；
+      // 打不开/写满只记账（不暂停 SSH 读取）。
+      const sshChannelId = `${sessionId}:${CHANNEL_ROLE.SSH}`;
+      const sshInfo = typeof session.getInfo === 'function' ? (session.getInfo() ?? {}) : {};
+      const sshWriter = await attachLogPersister({
+        archive: this.#logArchive,
+        session,
+        sessionId,
+        projectKey: resolveProjectKey(sshMeta.projectKey),
+        path: `${String(sshInfo.user ?? normalized.user ?? '')}@${String(sshInfo.host ?? normalized.host ?? '')}:${sshInfo.port ?? normalized.port ?? 22}`,
+        createdAt: sshMeta.createdAt,
+        kind: 'ssh',
+        source: 'ssh',
+        channelId: sshChannelId,
+        generation: sshInitialGeneration,
+        now: this.#now,
+      });
+      if (sshWriter !== null) {
+        this.#logWriters.set(sessionId, sshWriter);
+        if (typeof sshWriter.archiveId === 'string') this.#sessionArchiveIds.set(sessionId, sshWriter.archiveId);
+        if (typeof sshWriter.updateMeta === 'function') {
+          await sshWriter.updateMeta({
+            host: sshInfo.host ?? normalized.host,
+            user: sshInfo.user ?? normalized.user,
+            port: sshInfo.port ?? normalized.port ?? 22,
+            name: requestedName ?? sshInfo.name,
+            label: sshInfo.label ?? session.label,
+            cols: sshInfo.cols ?? session.cols,
+            rows: sshInfo.rows ?? session.rows,
+            origin: sshMeta.origin ?? options.origin ?? 'human',
+          });
+        }
+      }
       await session.open();
       // T2（opening → open）：PTY 真的连上了。
       this.#announceOpened(sessionId);
@@ -1809,6 +1829,7 @@ export class SerialLogService {
       this.#announceError(sessionId, error);
       this.#endClosing(sessionId);
       this.#registry.remove(sessionId);
+      await this.#closeLogPersister(sessionId);
       throw error;
     }
   }
@@ -1831,6 +1852,87 @@ export class SerialLogService {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
     return session.subscribeOutput(listener, options);
+  }
+
+  /**
+   * Channel 关联描述（RFC §2.4/§3.6）：按 devSessionId 或 channelId 在一个作用域内解析
+   * 唯一 Channel，带 project/target/endpoint/generation 身份。串口/SSH/debug 各自保留 source。
+   */
+  channelDescriptor({ devSessionId = null, channelId = null, scope } = {}) {
+    const resolved = requireScope(scope);
+    let id = typeof devSessionId === 'string' && devSessionId !== '' ? devSessionId : null;
+    let entry = id === null ? null : this.#registry.get(id, { scope: resolved });
+    if (entry === null && typeof channelId === 'string' && channelId !== '') {
+      const match = this.#registry.entries({ scope: resolved }).find((item) => item.channelId === channelId);
+      if (match === undefined) return null;
+      id = match.id;
+      entry = match;
+    }
+    if (entry === null) return null;
+    if (typeof channelId === 'string' && channelId !== '' && entry.channelId !== channelId) return null;
+    const info = typeof entry.session?.getInfo === 'function' ? (entry.session.getInfo() ?? {}) : {};
+    const source = entry.role === CHANNEL_ROLE.SSH
+      ? 'ssh'
+      : (entry.role === CHANNEL_ROLE.DEBUG ? 'debug' : 'serial');
+    const entrySource = entry.role === CHANNEL_ROLE.SSH
+      ? 'ssh'
+      : (entry.role === CHANNEL_ROLE.DEBUG ? 'debug' : 'serial');
+    const writerArchiveId = this.#sessionArchiveIds.get(entry.devSessionId);
+    const archiveId = typeof writerArchiveId === 'string' && writerArchiveId !== ''
+      ? writerArchiveId
+      : deriveArchiveId({
+        projectKey: resolveProjectKey(entry.projectKey, UNCATEGORIZED_PROJECT_KEY),
+        devSessionId: entry.devSessionId,
+        channelId: entry.channelId,
+        generation: entry.generation,
+      });
+    return {
+      devSessionId: entry.devSessionId,
+      channelId: entry.channelId,
+      role: entry.role,
+      source,
+      projectKey: entry.projectKey,
+      targetDeviceId: entry.targetDeviceId ?? null,
+      executionHostId: entry.executionHostId ?? null,
+      endpointId: this.#endpointIdOf(source, info, entry),
+      generation: entry.generation,
+      archiveId,
+      terminal: source === 'ssh',
+    };
+  }
+
+  /**
+   * 统一 Channel 订阅接缝：串口走行帧（JSON），SSH 走二进制/控制帧；每帧带同一份
+   * Channel 身份（devSessionId/channelId/source/project/target/endpoint/generation）。
+   */
+  subscribeChannel(devSessionId, listener, { scope, channelId = null, screen = false } = {}) {
+    if (typeof listener !== 'function') throw new TypeError('subscribeChannel requires a listener function');
+    const descriptor = this.channelDescriptor({ devSessionId, channelId, scope });
+    if (descriptor === null) {
+      throw new SerialSessionError('session/not-found', `No active channel ${String(devSessionId)}`);
+    }
+    const identity = {
+      devSessionId: descriptor.devSessionId,
+      channelId: descriptor.channelId,
+      source: descriptor.source,
+      projectKey: descriptor.projectKey,
+      targetDeviceId: descriptor.targetDeviceId,
+      executionHostId: descriptor.executionHostId,
+      endpointId: descriptor.endpointId,
+      generation: descriptor.generation,
+    };
+    const annotated = (frame) => {
+      if (frame === null || typeof frame !== 'object') return;
+      try {
+        listener({ ...identity, ...frame });
+      } catch {
+        // 订阅者异常不得打断采集路径。
+      }
+    };
+    if (descriptor.terminal === true) {
+      return this.subscribeTerminal(descriptor.devSessionId, annotated, { scope, screen });
+    }
+    return this.subscribe(descriptor.devSessionId, annotated, { scope });
   }
 
   /**
@@ -1946,92 +2048,57 @@ export class SerialLogService {
   }
 
   /**
-   * Build a bounded archive of a terminal session before it is torn down.
-   * A record failure must never keep the connection open.
+   * 归档当前 SSH 终端会话（不关闭连接）：唯一写入源是 ChannelArchiveWriter。
+   * 先异步排空当前写队列（不影响 SSH 读取），再从归档只读组装视图（无 ANSI/无宿主路径）。
    */
-  async #buildSshTerminalArchive(session) {
-    const info = typeof session.getInfo === 'function' ? (session.getInfo() ?? {}) : {};
-    const meta = this.#registry.get(info.id, { scope: GLOBAL_SCOPE })?.meta ?? {};
-    let snapshot = null;
-    let ansi = '';
-    try {
-      if (typeof session.getScreenSnapshot === 'function') {
-        snapshot = await session.getScreenSnapshot({ maxRows: 2000, maxChars: 200000 });
-      }
-    } catch {
-      snapshot = null;
-    }
-    try {
-      if (typeof session.getSerializedScreen === 'function') {
-        const serialized = await session.getSerializedScreen({ scrollback: 1000 });
-        ansi = typeof serialized === 'string'
-          ? serialized
-          : (typeof serialized?.snapshot === 'string' ? serialized.snapshot : '');
-      }
-    } catch {
-      ansi = '';
-    }
-    let transcriptLines = [];
-    try {
-      if (typeof session.getTranscriptLines === 'function') {
-        transcriptLines = session.getTranscriptLines({ limit: 4000 });
-      }
-    } catch {
-      transcriptLines = [];
-    }
-    let inputEvents = [];
-    try {
-      if (typeof session.getInputEvents === 'function') {
-        inputEvents = session.getInputEvents({ limit: 2000 });
-      }
-    } catch {
-      inputEvents = [];
-    }
-    const lines = Array.isArray(transcriptLines) && transcriptLines.length > 0
-      ? transcriptLines
-      : (Array.isArray(snapshot?.lines) ? snapshot.lines : []);
-    return {
-      sessionId: info.id,
-      host: info.host,
-      user: info.user,
-      port: info.port,
-      name: info.name,
-      label: info.label,
-      profileId: info.profileId,
-      identityFile: info.identityFile,
-      origin: meta.origin ?? info.origin ?? 'human',
-      dshSessionId: meta.dshSessionId,
-      projectKey: meta.projectKey,
-      createdAt: meta.createdAt,
-      closedAt: this.#now(),
-      cols: snapshot?.cols ?? info.cols ?? 80,
-      rows: snapshot?.rows ?? info.rows ?? 24,
-      title: snapshot?.title ?? info.title ?? '',
-      ansi,
-      lines,
-      inputEvents,
-    };
-  }
-
-  /** Archive the current terminal session without closing it. */
   async archiveSshTerminal(sessionId) {
-    const session = this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE });
+    const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+    const session = entry?.role === CHANNEL_ROLE.SSH
+      ? this.#registry.sessionOfRole(sessionId, CHANNEL_ROLE.SSH, { scope: GLOBAL_SCOPE })
+      : null;
     if (session === null) {
       throw new SshTerminalError('session/not-found', `No active SSH terminal session ${sessionId}`);
     }
-    const archive = await this.#buildSshTerminalArchive(session);
-    if (this.#sshArchiveStore === null) {
+    if (this.#logArchive === null) {
       throw new SshTerminalError('ssh/archive-unavailable', 'SSH terminal archive storage is unavailable');
     }
-    await this.#sshArchiveStore.record(archive);
-    return archive;
+    const writer = this.#logWriters.get(sessionId);
+    if (writer !== null && typeof writer.flush === 'function') {
+      try {
+        await writer.flush();
+      } catch {
+        // 排空失败也尽量读取已持久化部分；写入器已按 persist-failed 记账。
+      }
+    }
+    let inputEvents = [];
+    try {
+      if (typeof session.getInputEvents === 'function') inputEvents = session.getInputEvents({ limit: 2000 });
+    } catch {
+      inputEvents = [];
+    }
+    const view = await readSshArchiveView({
+      archive: this.#logArchive,
+      projectKey: entry?.projectKey ?? null,
+      sessionId,
+      inputEvents,
+      requireKind: 'ssh',
+    });
+    if (view === null) {
+      throw new SshTerminalError('ssh/archive-unavailable', 'SSH terminal archive is unavailable');
+    }
+    return view;
   }
 
-  /** Read one closed terminal session record, or null when unavailable. */
+  /** 读取一个 SSH 终端归档视图（活跃或已关闭），无归档返回 null。只读，不写索引/时间线。 */
   async getSshTerminalArchive(sessionId) {
-    if (this.#sshArchiveStore === null) return null;
+    if (this.#logArchive === null) return null;
     if (typeof sessionId !== 'string' || sessionId.trim() === '') return null;
-    return this.#sshArchiveStore.get(sessionId.trim());
+    const id = sessionId.trim();
+    return readSshArchiveView({
+      archive: this.#logArchive,
+      sessionId: id,
+      requireKind: 'ssh',
+    });
   }
 
   /**
@@ -2072,14 +2139,6 @@ export class SerialLogService {
     this.#openingFor.delete(sessionId);
     this.#rollbackFor.delete(sessionId);
 
-    let archive = null;
-    if (role === CHANNEL_ROLE.SSH) {
-      try {
-        archive = await this.#buildSshTerminalArchive(session);
-      } catch {
-        archive = null;
-      }
-    }
     // 结束事件的代次取注册表/Channel 权威 entry.generation：session.close() 自身会递增
     // generation 取消在飞重连任务，探测/重连尝试也可能让会话内部代次漂移；观测事件必须
     // 落在注册表已建立的权威代次上，否则证据层会把它当 future 协议错误丢弃。
@@ -2111,19 +2170,9 @@ export class SerialLogService {
       throw error;
     }
 
-    if (archive !== null && this.#sshArchiveStore !== null) {
-      try {
-        await this.#sshArchiveStore.record(archive);
-      } catch {
-        // Archiving is best effort; closing the live session must still succeed.
-      }
-    }
     // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
     const closedAt = this.#now();
     this.#registry.remove(sessionId);
-    for (const [key, activeId] of this.#activeSshByProject) {
-      if (activeId === sessionId) this.#activeSshByProject.delete(key);
-    }
     this.#detachLineTap(sessionId);
     this.#emitSessionEnd(sessionId, endDetail);
     this.#endClosing(sessionId);
@@ -2728,9 +2777,32 @@ export class SerialLogService {
       presence = null;
       axes = null;
     }
+    const projectKey = resolveProjectKey(meta?.projectKey, UNCATEGORIZED_PROJECT_KEY);
+    const generation = Number.isInteger(resolvedEntry?.generation)
+      ? resolvedEntry.generation
+      : (info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null));
+    const channelId = typeof resolvedEntry?.channelId === 'string' && resolvedEntry.channelId !== ''
+      ? resolvedEntry.channelId
+      : defaultChannelIdOf(sessionId, 'serial');
+    const writerArchiveId = this.#sessionArchiveIds.get(sessionId);
+    const archiveId = typeof writerArchiveId === 'string' && writerArchiveId !== ''
+      ? writerArchiveId
+      : deriveArchiveId({
+        projectKey,
+        devSessionId: sessionId,
+        channelId,
+        generation: Number.isInteger(generation) ? generation : 0,
+      });
     return {
       sessionId,
-      projectKey: resolveProjectKey(meta?.projectKey, UNCATEGORIZED_PROJECT_KEY),
+      devSessionId: sessionId,
+      channelId,
+      source: 'serial',
+      archiveId,
+      endpointId: this.#endpointIdOf('serial', info ?? {}, resolvedEntry),
+      targetDeviceId: resolvedEntry?.targetDeviceId ?? null,
+      executionHostId: resolvedEntry?.executionHostId ?? null,
+      projectKey,
       stableId: isStrongIdentity(stable) ? stable : null,
       path: typeof info?.path === 'string' ? info.path : (typeof session?.path === 'string' ? session.path : ''),
       state: internalState,
@@ -2741,9 +2813,7 @@ export class SerialLogService {
       // 行事件/结束帧/状态事件的代次一律取注册表/Channel 权威 entry.generation：
       // 关闭或掉线时 session 自身可能已先递增 generation 取消在飞任务，不能拿实时
       // info.generation 落盘（否则尾行会以 authority+1 被证据层 future 门丢弃）。
-      generation: Number.isInteger(resolvedEntry?.generation)
-        ? resolvedEntry.generation
-        : (info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null)),
+      generation,
       attempt: typeof session?.getAttempt === 'function' ? session.getAttempt() : null,
       lineCursor: Number.isInteger(stats?.totalLines) ? stats.totalLines : null,
       raw,
@@ -2756,24 +2826,66 @@ export class SerialLogService {
       ? { sessionId }
       : this.#timelineDetailOf(sessionId, context.session, context.entry);
     let offsetBytes = null;
-    if (context !== null && Number.isInteger(lineCursor) && typeof context.session?.getLineOffset === 'function') {
+    let lineLength = null;
+    let lineSha256 = null;
+    let endOffsetBytes = null;
+    if (context !== null && Number.isInteger(lineCursor) && typeof context.session?.getLineArchiveRecord === 'function') {
+      try {
+        const record = context.session.getLineArchiveRecord(lineCursor);
+        if (record !== null && typeof record === 'object') {
+          offsetBytes = Number.isInteger(record.offsetBytes) ? record.offsetBytes : null;
+          lineLength = Number.isInteger(record.length) ? record.length : null;
+          lineSha256 = typeof record.sha256 === 'string' && record.sha256 !== '' ? record.sha256 : null;
+        }
+      } catch {
+        offsetBytes = null;
+      }
+    }
+    if (offsetBytes === null && context !== null && Number.isInteger(lineCursor)
+      && typeof context.session?.getLineOffset === 'function') {
       try {
         offsetBytes = context.session.getLineOffset(lineCursor);
       } catch {
         offsetBytes = null;
       }
     }
-    let rawByteOffset = null;
-    // 仅当 raw.bin 可用且未发生 raw 丢块时才给出 rawByteOffset：此时逻辑 RX 流偏移与 raw.bin
-    // 文件偏移一一对应，serial_raw_read(byteOffset: rawByteOffset) 能取回该行；raw 有缺口时映射
-    // 不再成立，宁可不给引导偏移（不提供错误坐标）。
-    if (detail?.raw?.available === true && (detail.raw.lostBytes ?? 0) === 0
-      && Number.isInteger(lineCursor) && typeof context?.session?.getLineRawByteOffset === 'function') {
+    if (context !== null && typeof context.session?.getLineEndOffset === 'function') {
       try {
-        const value = context.session.getLineRawByteOffset(lineCursor);
-        if (Number.isSafeInteger(value) && value >= 0) rawByteOffset = value;
+        const value = context.session.getLineEndOffset();
+        if (Number.isSafeInteger(value) && value >= 0) endOffsetBytes = value;
       } catch {
-        rawByteOffset = null;
+        endOffsetBytes = null;
+      }
+    }
+    let rawOffset = null;
+    let rawLength = null;
+    let rawSha256 = null;
+    // 仅当 raw.bin 可用且未发生 raw 丢块时才给出 raw 证据区间：此时逻辑 RX 流偏移与 raw.bin
+    // 文件偏移一一对应；raw 有缺口时映射不再成立，宁可不给引导偏移（不提供错误坐标）。
+    if (detail?.raw?.available === true && (detail.raw.lostBytes ?? 0) === 0
+      && Number.isInteger(lineCursor) && typeof context?.session?.getLineRawOffset === 'function') {
+      try {
+        const value = context.session.getLineRawOffset(lineCursor);
+        if (Number.isSafeInteger(value) && value >= 0) rawOffset = value;
+      } catch {
+        rawOffset = null;
+      }
+    }
+    if (rawOffset !== null && typeof context?.session?.getRawEvidence === 'function') {
+      const text = typeof line?.text === 'string' ? line.text : '';
+      const byteLength = Buffer.byteLength(text, 'utf8');
+      try {
+        const evidence = context.session.getRawEvidence(rawOffset, byteLength);
+        if (evidence !== null && typeof evidence === 'object'
+          && Number.isInteger(evidence.length) && evidence.length >= 0
+          && typeof evidence.sha256 === 'string' && evidence.sha256 !== '') {
+          rawLength = evidence.length;
+          rawSha256 = evidence.sha256;
+        } else {
+          rawOffset = null;
+        }
+      } catch {
+        rawOffset = null;
       }
     }
     for (const listener of [...this.#lineListeners]) {
@@ -2784,7 +2896,12 @@ export class SerialLogService {
           line,
           ...(Number.isInteger(lineCursor) ? { lineCursor } : {}),
           ...(Number.isInteger(offsetBytes) ? { offsetBytes } : {}),
-          ...(Number.isInteger(rawByteOffset) ? { rawByteOffset } : {}),
+          ...(lineLength !== null ? { lineLength } : {}),
+          ...(lineSha256 !== null ? { lineSha256 } : {}),
+          ...(endOffsetBytes !== null ? { endOffsetBytes } : {}),
+          ...(rawOffset !== null ? { rawOffset } : {}),
+          ...(rawLength !== null ? { rawLength } : {}),
+          ...(rawSha256 !== null ? { rawSha256 } : {}),
         });
       } catch {
         // A watch listener must never break the serial pipeline.
@@ -3079,6 +3196,7 @@ export class SerialLogService {
       if (typeof sessionId === 'string') await this.#closeLogPersister(sessionId);
     }
     // 兜底：还有没被会话关掉的写入器（例如打开失败中途）一起退役。
+    this.#sessionArchiveIds.clear();
     this.#logArchive?.dispose?.();
   }
 
@@ -3090,11 +3208,16 @@ export class SerialLogService {
    */
   async #closeLogPersister(sessionId) {
     this.#logWriters.delete(sessionId);
-    if (this.#logArchive === null) return null;
+    if (this.#logArchive === null) {
+      this.#sessionArchiveIds.delete(sessionId);
+      return null;
+    }
     try {
       return await this.#logArchive.closeSession(sessionId);
     } catch {
       return null;
+    } finally {
+      this.#sessionArchiveIds.delete(sessionId);
     }
   }
 }

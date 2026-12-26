@@ -7,8 +7,16 @@ import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
 /** openedAt 是主机时钟，不稳定；其余字段逐字比。 */
 function strip(entry) {
-  const { openedAt, lastSeen, offlineSince, reconnectAttempt, ...rest } = entry;
+  const {
+    openedAt, lastSeen, offlineSince, reconnectAttempt,
+    devSessionId, channelId, source, projectKey, endpointId, targetDeviceId, executionHostId,
+    generation, ...rest
+  } = entry;
   assert.equal(Number.isInteger(openedAt), true, 'openedAt 是主机时钟，投影里永不为空');
+  assert.equal(devSessionId, entry.id);
+  assert.equal(Number.isInteger(generation), true);
+  assert.equal(typeof channelId, 'string');
+  assert.equal(typeof source, 'string');
   return rest;
 }
 
@@ -827,12 +835,10 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
   assert.equal(service.getSshTerminalSession('ssh-2', { scope: GLOBAL }), secondSsh);
   assert.equal(service.getSshTerminalSession(serial.getInfo().id, { scope: GLOBAL }), null);
   assert.equal(service.getSession('ssh-2', { scope: GLOBAL }), secondSsh);
-  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), null, 'no default latest SSH session');
-  assert.equal(service.setActiveSshTerminal('ssh-2', { scope: GLOBAL }), true);
-  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), secondSsh, 'explicitly selected SSH tab');
-  assert.equal(service.setActiveSshTerminal('ssh-1', { scope: GLOBAL }), true);
-  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), firstSsh, 'the panel-selected SSH tab wins over open order');
-  assert.equal(service.setActiveSshTerminal('missing', { scope: GLOBAL }), false);
+  // RFC §1.3：没有“默认最新 SSH 会话”；只能显式按 id 解析（Channel 描述符同样按 id）。
+  assert.equal(service.getActiveSshTerminalSession, undefined, '旧 active SSH 指针已删除（D5）');
+  assert.equal(service.channelDescriptor({ devSessionId: 'ssh-2', scope: GLOBAL })?.source, 'ssh');
+  assert.equal(service.channelDescriptor({ devSessionId: 'missing', scope: GLOBAL }), null);
   assert.equal(service.findSerialSession({ scope: GLOBAL }), null, 'no default latest session');
   assert.equal(service.findSerialSession({ sessionId: serial.getInfo().id, scope: GLOBAL }), serial, 'explicit serial lookup resolves after SSH opens');
   assert.equal(service.listSessions({ scope: GLOBAL })[0].transport, undefined, 'serial entries keep their existing shape');
@@ -883,7 +889,6 @@ test('SerialLogService: openSshTerminal stores SSH sessions without replacing th
   assert.equal(await service.close(secondSsh.getInfo().id, { scope: GLOBAL }), true);
   assert.equal(secondSsh.closed, true);
   assert.equal(service.findSerialSession({ sessionId: serial.getInfo().id, scope: GLOBAL }), serial);
-  assert.equal(service.getActiveSshTerminalSession({ scope: GLOBAL }), firstSsh);
 
   await service.dispose();
   assert.equal(serial.closed, true);

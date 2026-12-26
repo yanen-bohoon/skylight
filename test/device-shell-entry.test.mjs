@@ -309,12 +309,20 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
   assert.equal(shellState.value.recent.feedback.text, 'sensor ok, seq=18342');
   assert.equal(shellState.value.recent.feedback.source, 'unknown', 'RX 行没有来源标记，如实标未知');
   assert.equal(shellState.value.recent.feedback.hostTime, T0 + 2);
-  assert.deepEqual(shellState.value.recent.evidenceRef, {
-    kind: 'raw',
-    sessionId: 'serial-7',
-    byteOffset: 64,
-    at: T0,
-  });
+  // G3：统一 raw evidenceRef（单形状，无 log 字段），archiveId 由 projectKey+session+channel 派生。
+  const recentRef = shellState.value.recent.evidenceRef;
+  assert.equal(recentRef.kind, 'raw');
+  assert.equal(recentRef.sessionId, 'serial-7');
+  assert.equal(recentRef.channelId, 'serial-7:serial');
+  assert.equal(recentRef.source, 'serial');
+  assert.match(recentRef.archiveId, /^arc_[0-9a-f]{32}$/);
+  assert.equal(recentRef.byteOffset, 64);
+  assert.equal(recentRef.length, 0);
+  assert.equal(typeof recentRef.sha256, 'string');
+  assert.equal(recentRef.at, T0);
+  assert.equal('offsetBytes' in recentRef, false);
+  assert.equal('lineCursor' in recentRef, false);
+  assert.equal('path' in recentRef, false);
 
   const internalState = await callInternal('runs.evidence', { runId: 'run-1' });
   assert.equal(internalState.ok, false, 'runs.evidence 没有运行记录时如实失败');

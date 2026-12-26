@@ -495,10 +495,47 @@ export class SerialSession {
   }
 
   /**
-   * 第三阶段：按行游标查该行在原始 RX 字节流中的起始字节偏移（EvidenceRef.rawByteOffset）。
+   * 归档行记录：`{offsetBytes, length, sha256}`（evidenceRef log 形状）。
+   * 写入器未挂接或该行未落入写入器时返回 null；不抛错、不触发 IO。
+   */
+  getLineArchiveRecord(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.recordOfLine !== 'function') {
+      return null;
+    }
+    try {
+      const record = persister.recordOfLine(lineCursor);
+      if (record === null || typeof record !== 'object') return null;
+      if (!Number.isInteger(record.offsetBytes) || record.offsetBytes < 0) return null;
+      if (!Number.isInteger(record.length) || record.length < 0) return null;
+      return {
+        offsetBytes: record.offsetBytes,
+        length: record.length,
+        sha256: typeof record.sha256 === 'string' ? record.sha256 : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 当前行归档的末尾字节偏移（gap/结束 evidenceRef 用）；无写入器返回 null。 */
+  getLineEndOffset() {
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.endOffset !== 'function') return null;
+    try {
+      const value = persister.endOffset();
+      return Number.isInteger(value) && value >= 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 第三阶段：按行游标查该行在原始 RX 字节流中的起始字节偏移（raw evidenceRef.byteOffset）。
    * 在行组装源头记录，含跨帧断行/多字节 UTF-8 的精确字节位置；找不到返回 null。
    */
-  getLineRawByteOffset(lineCursor) {
+  getLineRawOffset(lineCursor) {
     if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
     return this.#lineStreamOffsets.get(lineCursor) ?? null;
   }
@@ -520,6 +557,27 @@ export class SerialSession {
       throw new TypeError('raw persister must provide append()');
     }
     this.#rawPersister = persister;
+  }
+
+  /**
+   * raw evidence 查询：按逻辑 RX 流偏移与长度取 `{byteOffset, length, sha256}`。
+   * 未挂接、不可用或区间不在有界证据环内时返回 null（宁可无证据也不给错摘要）。
+   */
+  getRawEvidence(streamOffset, length) {
+    if (!Number.isInteger(streamOffset) || streamOffset < 0) return null;
+    if (!Number.isInteger(length) || length < 0) return null;
+    const persister = this.#rawPersister;
+    if (persister === null || typeof persister.evidenceAt !== 'function') return null;
+    try {
+      const value = persister.evidenceAt(streamOffset, length);
+      if (value === null || typeof value !== 'object') return null;
+      if (!Number.isInteger(value.byteOffset) || value.byteOffset < 0) return null;
+      if (!Number.isInteger(value.length) || value.length < 0) return null;
+      if (typeof value.sha256 !== 'string' || value.sha256 === '') return null;
+      return { byteOffset: value.byteOffset, length: value.length, sha256: value.sha256 };
+    } catch {
+      return null;
+    }
   }
 
   /**

@@ -4,7 +4,7 @@ import {
   DISPLAY_SOCKET_HIGH_WATERMARK_BYTES,
   DISPLAY_PENDING_MAX_LINES,
   DISPLAY_PENDING_MAX_BYTES,
-  registerSerialLogStream,
+  registerChannelStream,
 } from '../host/stream.js';
 
 /**
@@ -98,7 +98,7 @@ function createHarness() {
       return () => {};
     },
   };
-  registerSerialLogStream({
+  registerChannelStream({
     webServer,
     connection,
     service,
@@ -112,7 +112,7 @@ async function connect(sessionId = 'session-1') {
   FakeWebSocketServer.instances.length = 0;
   const harness = createHarness();
   const socket = new FakeSocket();
-  await harness.routes[0].handler({ url: `/serialLog/stream?devSessionId=${sessionId}&projectKey=proj-a` }, socket, Buffer.alloc(0));
+  await harness.routes[0].handler({ url: `/channel/stream?devSessionId=${sessionId}&projectKey=proj-a` }, socket, Buffer.alloc(0));
   return { harness, ws: harness.wss.lastSocket, listener: harness.subscriptions[0].listener };
 }
 

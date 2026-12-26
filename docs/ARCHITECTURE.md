@@ -18,7 +18,7 @@ Host 拥有设备能力，外部调用者（Rune 壳、MCP 代理、CLI）只能
 | **L1 适配器** | 把外部世界翻译成 L0 的形状 | L0 与其他 L1 | `serial-transport` `serial-native-close` `port-catalog` `ssh-pty` `ssh-storage` `ssh-key-store` `ssh-profile-store` `ssh-bootstrap-service` `host-key-verifier` `ssh-terminal-archive` `terminal-screen` `raw-log` |
 | **L2 会话** | 一个资源生命周期：id、有界缓冲、订阅者、状态机 | L0 L1 | `serial-session` `ssh-terminal-session` |
 | **L3 应用服务** | 会话集合、id 分配、烧录窗口、归档、profile 编排、打开 SSH 的连接装配、串口会话的归档挂接、主机级审计 | L0–L2 | `serial-service` `ssh-profile-service` `ssh-connect` `log-persister` `host-audit`；会话集合本身由 `session-registry` 承担 |
-| **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `stream` `ssh-terminal-stream` `xterm-assets` `flash-tool` `host-events` `actions` `operation-registry` `host-server` `mcp-face` `client-registry` |
+| **L4 驱动面** | 把能力暴露给外部调用者 | L0–L3 | `stream` `xterm-assets` `flash-tool` `host-events` `actions` `operation-registry` `host-server` `mcp-face` `client-registry` |
 | **L5 组合根** | 唯一 `new` 所有东西的地方 | 全部 | `app/` 的 `main.mjs` / `launch.mjs` / `lock.mjs` / `announce.mjs` / `migrate.mjs` / `services.mjs`；DSH 插件形态的旧组合根 `index.js` 已随插件层退役删除（item 83） |
 
 `app/`、`mcp/` 是**顶层目录**，它们不在 `host/` 的 L0–L4 里，而是各自一个进程（见下一节）。`host/`、`mcp/` 与 `app/` 一起构成三个交付目录；`docs/`、`scripts/`、`test/` 与根文件不在这张分层表里。界面由 Rune 原生壳提供（`deliverables/rune-prototype/`）；旧 Electron 壳 `shell/` 与旧客户端渲染层 `client-src/`、`client.js` 已随 Rune 切换整体删除。
@@ -32,12 +32,12 @@ Host 拥有设备能力，外部调用者（Rune 壳、MCP 代理、CLI）只能
 | `host/host-events.js` | L4 | L0–L3 | 事件总线：订阅、`seq`、4096 条 / 15 分钟重放环、首帧 `sessions.reset`。它把服务层的变化讲给外部听，是驱动面的一部分 |
 | `host/actions.js` | L4 | L0–L3 | 动作分发：`动作名 → 服务方法`，每个动作自己的参数解析与错误包装。登记表按族按下标取 `protocol.js` 的名字，一个字都不重写 |
 | `host/operation-registry.js` | L4 | 无 | 操作登记表：请求号 → 进行中/已知终态、统一期限与取消信号、`abortable`/`finish` 两类收尾策略。只做生命周期，不 import 服务 |
-| `host/host-server.js` | L4 | L0–L3 | HTTP/WS 挂载：`/health` `/rpc` `/events` `/mcp`，并把 `stream.js` / `ssh-terminal-stream.js` 挂到主机自己的服务器上 |
+| `host/host-server.js` | L4 | L0–L3 | HTTP/WS 挂载：`/health` `/rpc` `/events` `/mcp`，并把统一的 Channel 流 `stream.js`（`/channel/stream`）挂到主机自己的服务器上 |
 | `host/mcp-face.js` | L4 | L0 | 17 个工具（12 既有 + v2.0 五工具）的 schema、参数校验、`工具名 → 动作名` 映射、MCP 结果形状。主机与代理都 import 它，所以它不许 import 任何服务（工具面不认识会话）；只依赖 L0（含 `flash-parameters`、`project-scope`、`serial-event`） |
 | `host/host-audit.js` | L3 | L0–L1 | 主机级审计文档 `host-audit.json`（打开/关闭/改名/agent 写入/烧录/退出主机 + 守卫命中），环形保留 2000 条。SSH 域审计仍归 `ssh-audit.json`，两者不重叠 |
 | `host/client-registry.js` | L4 | L0（外加登记过的 `app/announce.mjs` 一条） | 令牌 → 作用域的绑定表：`register` 发项目级令牌、`scopeOf(token)` 解析权威作用域、`revoke`。不 import 任何服务，只回答"这把令牌能看哪个项目" |
 
-L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算、动作与事件叫什么名字"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有五处例外：`terminal-wait` 调 `terminal-text`，`text` 也调 `terminal-text` 做控制字符清洗，`operation-result` 调 `project-scope`，`protocol` 转出 `stream-paths` 的两条路径常量，`flash-parameters` 调 `serial-open-options` 取默认波特率。
+L0 是**稳定核心**：它不含任何"怎么连设备"的知识，只含"日志长什么样、错误长什么样、终端屏幕怎么算、动作与事件叫什么名字"。换掉 `serialport` 或 `ssh2` 时 L0 一行都不用改。模块绝大多数**零 import**；目前只有五处例外：`terminal-wait` 调 `terminal-text`，`text` 也调 `terminal-text` 做控制字符清洗，`operation-result` 调 `project-scope`，`protocol` 转出 `stream-paths` 的一条流路径常量，`flash-parameters` 调 `serial-open-options` 取默认波特率。
 
 `terminal-screen` 看起来像核心，其实不是：它包着 `@xterm/headless`，是适配器。**"纯逻辑"和"不依赖外部"是两件事**，这一层按后者划线。
 

@@ -24,6 +24,7 @@ import {
   resolveElfTarget,
 } from './firmware-image.js';
 import { normalizeRequestedIdentity } from './port-catalog.js';
+import { createChannelEvidenceRef } from './devsession-contract.js';
 import { cancelOperationVerdict, recheckOperationAtLock } from './session-state.js';
 import {
   FLASH_ACTION_VALUES,
@@ -2184,7 +2185,16 @@ async function recordFlashOutcome({
     outcome: typeof result.outcome === 'string' ? result.outcome : 'not-executed',
     startedAt: new Date(startTime).toISOString(),
     finishedAt: finishedIso,
-    evidenceRefs: [{ sessionId, at: finishedIso, source: 'flash' }],
+    evidenceRefs: [createChannelEvidenceRef({
+      kind: 'log',
+      sessionId,
+      source: 'flash',
+      projectKey: scope?.projectKey ?? '',
+      lineCursor: 0,
+      offsetBytes: 0,
+      length: 0,
+      at: finishedAt,
+    })],
   };
   await records.appendBestEffort(record);
   if (timeline !== null && typeof timeline.recordFlashResult === 'function') {

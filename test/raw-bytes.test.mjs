@@ -7,7 +7,7 @@ import { promises as fsp } from 'node:fs';
 
 import { SerialSession } from '../host/serial-session.js';
 import { attachLogPersister } from '../host/log-persister.js';
-import { SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
 import { ACTION_PARAMS, runSerialRead, runSerialRawRead } from '../host/actions.js';
 import { mcpResult } from '../host/mcp-face.js';
 import {
@@ -295,7 +295,7 @@ class RawTransport {
 }
 
 function makeArchive(directory, options = {}) {
-  return new SerialLogArchive({
+  return new ChannelArchiveWriter({
     directory,
     now: () => FIXED_NOW,
     fsyncIntervalMs: 60000,
@@ -877,7 +877,7 @@ test('M3-5 崩溃修复：半行索引、错位记录、未索引尾部都截掉
   }
 });
 
-test('M3-5 已关闭会话读取前先修复：坏索引不许挡住 raw 读取', async () => {
+test('G3 回放只读：已关闭会话读 raw 不补写/截断坏索引，仍按有效前缀读取', async () => {
   const directory = tempDir('repair-read');
   const archive = makeArchive(directory);
   try {
@@ -895,11 +895,17 @@ test('M3-5 已关闭会话读取前先修复：坏索引不许挡住 raw 读取'
     const indexPath = rawPath(writer.directory, RAW_INDEX_FILE);
     fs.appendFileSync(indexPath, '{"t":0,"o":11,"f":11,"l":');
 
+    const indexBefore = fs.readFileSync(indexPath, 'utf8');
     const page = await archive.readRaw({ projectKey: PROJECT, sessionId: 'serial-raw-repair', maxBytes: 64 });
     assert.equal(Buffer.from(page.bytes, 'base64').toString('utf8'), 'REPAIR-ME');
     assert.equal(page.persistedBytes, 9);
     assert.equal(page.eof, true);
-    assert.equal(fs.readFileSync(indexPath, 'utf8').endsWith('\n'), true, '读前必须把坏索引修好');
+    assert.equal(fs.readFileSync(indexPath, 'utf8'), indexBefore, '回放接口只读：不得补写或截断索引');
+    const index = await archive.rebuildIndex({ projectKey: PROJECT, sessionId: 'serial-raw-repair' });
+    assert.equal(fs.readFileSync(indexPath, 'utf8'), indexBefore, 'rebuildIndex 也只读，不写回索引');
+    assert.equal(index.raw.available, true);
+    assert.equal(index.raw.persistedBytes, 9);
+    assert.equal(index.raw.records.length, 1);
   } finally {
     archive.dispose();
     cleanup(directory);

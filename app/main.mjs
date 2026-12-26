@@ -718,7 +718,7 @@ export async function createMainHost({
   }
 
   // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
-  //    `/events` 要读会话投影，`/serialLog/stream` 要订阅会话，所以 `service` 传同一个会话服务。
+  //    `/events` 要读会话投影，`/channel/stream` 要订阅会话，所以 `service` 传同一个会话服务。
   const http = createServer === undefined
     ? createHostServer({
       clientRegistry: clients,

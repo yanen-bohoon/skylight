@@ -280,7 +280,7 @@ test('旧路由变异：直接 import / 动态 import + 转义标识符也红；
   const green = [
     "import { ACTION_NAMES } from '../host/protocol.js';",
     "const method = 'sessions.list';",
-    "const stream = '/serialLog/stream';",
+    "const stream = '/channel/stream';",
     "const code = 'serialLog/stream-error';",
   ].join('\n');
   assert.deepEqual(retired(green), [], '正常动作名、流路径与错误码不是旧路由');

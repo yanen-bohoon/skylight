@@ -15,7 +15,7 @@ import { tail } from '../scripts/serial-cli.mjs';
  * item 84：本机 CLI 换宿主。
  *
  * 真独立主机（真子进程 `app/main.mjs` / 真 `createMainHost`：真 HTTP、真动作面、真鉴权、
- * 真发现文件、真 `/serialLog/stream`）+ 真 CLI 子进程，全部落在临时 SKYLIGHT_HOME/HOME
+ * 真发现文件、真 `/channel/stream`）+ 真 CLI 子进程，全部落在临时 SKYLIGHT_HOME/HOME
  * 里：不碰真实 `%LOCALAPPDATA%\skylight`、真实命名管道、真实串口/SSH、真实 `~/.dsh`。
  */
 
@@ -503,7 +503,7 @@ test('standalone host: status/open/read/write/close 全链路经真 CLI 与真�
   assert.equal(JSON.parse(afterClose.stdout).error.code, 'session/not-found');
 });
 
-test('standalone host: tail 订阅 /serialLog/stream 匹配新行、忽略 snapshot、命中后关流', { timeout: 40_000 }, async (t) => {
+test('standalone host: tail 订阅 /channel/stream 匹配新行、忽略 snapshot、命中后关流', { timeout: 40_000 }, async (t) => {
   const space = tempHome(t, 'tail');
   const service = createFakeSerialService();
   await startFakeHost(t, space, service);
@@ -515,7 +515,7 @@ test('standalone host: tail 订阅 /serialLog/stream 匹配新行、忽略 snaps
   const { result } = spawnCli(space, [
     'tail', '--session', sessionId, '--pattern', 'RX_MATCH', '--timeout', '5000', '--max', '1',
   ]);
-  await waitFor(() => service.subscriberCount > 0, { label: 'tail 订阅 /serialLog/stream' });
+  await waitFor(() => service.subscriberCount > 0, { label: 'tail 订阅 /channel/stream' });
   service.emitLine(sessionId, 'noise before match');
   service.emitLine(sessionId, '\u001b[33mRX_MATCH 1\u001b[0m');
   const tailed = await result;
@@ -752,7 +752,7 @@ test('tail 单测: 帧解析、流地址/鉴权查询串与命中后关闭', asy
   const ws = FakeWebSocket.last;
   const url = new URL(ws.url);
   assert.equal(url.protocol, 'ws:');
-  assert.equal(url.pathname, '/serialLog/stream');
+  assert.equal(url.pathname, '/channel/stream');
   assert.equal(url.searchParams.get('devSessionId'), 'serial-1');
   assert.equal(url.searchParams.get('token'), 'tok-123');
   // 宿主接受 TCP 但永不完成升级时，tail 不许无限挂住（N7：ws 默认无握手超时）。

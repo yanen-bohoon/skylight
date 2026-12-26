@@ -9,7 +9,7 @@
  */
 
 // 流路径只存在一份（host/stream-paths.js），这里原样转出——禁止在这里再写字面量。
-export { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
+export { CHANNEL_STREAM_PATH } from './stream-paths.js';
 
 /**
  * 主机对外协议版本，不是 MCP 协议版本。

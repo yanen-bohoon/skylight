@@ -181,22 +181,24 @@ async function closeClosedSession(stack, stableId, session) {
   await waitUntil(async () => (await stack.events(stableId)).some((e) => e.kind === 'session-closed'), 3000, 'session-closed');
 }
 
-/** wake-boot 证据引用必须能按 rawByteOffset 与归档 offsetBytes 精确回读 DEEPSLEEP_RESET 行。 */
+/** wake-boot 证据引用必须能按 raw.byteOffset 与 log.offsetBytes 精确回读 DEEPSLEEP_RESET 行。 */
 async function assertWakeReadback(stack, wake) {
-  const ref = wake.evidenceRefs?.[0];
-  assert.ok(ref && Number.isInteger(ref.rawByteOffset) && Number.isInteger(ref.offsetBytes), JSON.stringify(ref));
-  const raw = await stack.callMcp('serial_raw_read', { devSessionId: ref.sessionId, byteOffset: ref.rawByteOffset, maxBytes: 120 });
+  const logRef = wake.evidenceRefs?.find((ref) => ref.kind === 'log');
+  const rawRef = wake.evidenceRefs?.find((ref) => ref.kind === 'raw');
+  assert.ok(logRef && rawRef, JSON.stringify(wake.evidenceRefs));
+  assert.ok(Number.isInteger(rawRef.byteOffset) && Number.isInteger(logRef.offsetBytes), JSON.stringify(wake.evidenceRefs));
+  const raw = await stack.callMcp('serial_raw_read', { devSessionId: rawRef.sessionId, byteOffset: rawRef.byteOffset, maxBytes: 120 });
   assert.equal(raw.isError, undefined, JSON.stringify(raw));
   const rawText = Buffer.from(raw.payload.bytes, 'base64').toString('utf8');
-  assert.equal(rawText.split(/\r?\n/)[0], WAKE_ROM_LINE, 'rawByteOffset 必须精确回读 ROM 复位原因行');
+  assert.equal(rawText.split(/\r?\n/)[0], WAKE_ROM_LINE, 'raw byteOffset 必须精确回读 ROM 复位原因行');
   const arch = await waitUntil(async () => {
-    const res = await stack.callMcp('serial_read', { devSessionId: ref.sessionId, offsetBytes: ref.offsetBytes, maxBytes: 512 });
+    const res = await stack.callMcp('serial_read', { devSessionId: logRef.sessionId, offsetBytes: logRef.offsetBytes, maxBytes: 512 });
     if (res.isError) return null;
     const decoded = Buffer.from(res.payload.bytes, 'base64').toString('utf8');
     const rows = decoded.trim().split('\n').map((line) => JSON.parse(line));
     return rows.some((row) => row.x.replace(/\r?\n$/, '') === WAKE_ROM_LINE) ? rows : null;
   }, 3000, 'archive readback by offsetBytes');
-  assert.equal(arch[0].x.replace(/\r?\n$/, ''), WAKE_ROM_LINE, 'offsetBytes 必须精确指向该 wake-boot 行');
+  assert.equal(arch[0].x.replace(/\r?\n$/, ''), WAKE_ROM_LINE, 'log.offsetBytes 必须精确指向该 wake-boot 行');
 }
 
 /* ───────────────────────── B-R3-1：session-closed 后新会话 open 窗口唤醒跨会话不误计 ───────────────────────── */
@@ -323,14 +325,20 @@ test('R4-03 同会话离线重连（不 serial_close）保留 wakeups:1/complete
 
 /* ───────────────────────── 纯函数 deriveTimelineCycles 反例（5.1 与 session-closed 边界） ───────────────────────── */
 
-const ref = (n, sessionId = 's1') => [{
-  sessionId,
-  at: new Date(1_800_000_000_000 + n * 1000).toISOString(),
-  source: 'serial',
-  lineCursor: n,
-  rawByteOffset: n * 30,
-  offsetBytes: n * 40,
-}];
+const ref = (n, sessionId = 's1') => {
+  const at = 1_800_000_000_000 + n * 1000;
+  const base = {
+    archiveId: 'arc_test_rework4',
+    channelId: `${sessionId}:serial`,
+    sessionId,
+    source: 'serial',
+    at,
+  };
+  return [
+    { kind: 'log', ...base, lineCursor: n, offsetBytes: n * 40, length: 40, sha256: 'f'.repeat(64) },
+    { kind: 'raw', ...base, byteOffset: n * 30, length: 30, sha256: '2'.repeat(64) },
+  ];
+};
 const atIso = (n) => new Date(1_800_000_000_000 + n * 1000).toISOString();
 const baseSleepCycle = () => [
   { seq: 1, kind: 'online', at: atIso(0), bootEpoch: 1, details: { wakeup: false }, evidenceRefs: ref(1) },

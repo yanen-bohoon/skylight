@@ -6,9 +6,9 @@ import path from 'node:path';
 import { promises as fsp } from 'node:fs';
 
 import { SerialSession } from '../host/serial-session.js';
-import { SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
 import { attachLogPersister } from '../host/log-persister.js';
-import { registerSerialLogStream } from '../host/stream.js';
+import { registerChannelStream } from '../host/stream.js';
 import { DISPLAY_PENDING_MAX_LINES } from '../host/stream.js';
 import { MAX_PERSIST_QUEUE_BYTES } from '../host/log-archive.js';
 import { RAW_QUEUE_MAX_BYTES, RAW_BIN_FILE } from '../host/raw-log.js';
@@ -202,7 +202,7 @@ const PROJECT_SCOPE = Object.freeze({ level: 'project', projectKey: PROJECT, dsh
 async function openStreamTo(session) {
   const routes = [];
   FakeWebSocketServer.instances.length = 0;
-  registerSerialLogStream({
+  registerChannelStream({
     webServer: {
       registerUpgrade(route) {
         routes.push(route);
@@ -224,7 +224,7 @@ async function openStreamTo(session) {
     flushPollMs: 5,
   });
   const socket = new FakeSocket();
-  await routes[0].handler({ url: `/serialLog/stream?devSessionId=${session.id}` }, socket, Buffer.alloc(0));
+  await routes[0].handler({ url: `/channel/stream?devSessionId=${session.id}` }, socket, Buffer.alloc(0));
   return FakeWebSocketServer.instances.at(-1).lastSocket;
 }
 
@@ -268,7 +268,7 @@ function memoryPersister({ accept = true } = {}) {
 
 test('慢显示消费者隔离：无流控采集不暂停，归档行+raw完整，Agent读取完整，显示缺口只记在连接上', async () => {
   const directory = tempDir('display');
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory,
     rawEnabled: true,
     fsyncIntervalMs: 50,
@@ -424,7 +424,7 @@ test('慢显示消费者隔离：无流控采集不暂停，归档行+raw完整�
 
 test('多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者和其他会话', async () => {
   const directory = tempDir('multi-session');
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory,
     rawEnabled: false,
     compressOnClose: false,
@@ -486,7 +486,7 @@ test('多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者
 
       close() {}
     }
-    registerSerialLogStream({
+    registerChannelStream({
       webServer: { registerUpgrade(route) { routes.push(route); return () => {}; } },
       connection: { admitConnection: () => ({ peer: { id: 'multi' }, release: () => {} }) },
       service: {
@@ -501,7 +501,7 @@ test('多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者
     });
     const openWs = async (sessionId) => {
       await routes[0].handler(
-        { url: `/serialLog/stream?devSessionId=${sessionId}` },
+        { url: `/channel/stream?devSessionId=${sessionId}` },
         { write() {}, once() {}, destroy() {} },
         Buffer.alloc(0),
       );
@@ -620,7 +620,7 @@ test('多订阅者/多会话隔离：一个慢 WS 连接不影响其他订阅者
 test('落盘积压隔离：行写队列卡住时采集继续，队列有界、拒收与丢失显式上报，Agent 快照仍完整', async () => {
   const directory = tempDir('line-backlog');
   const { fileSystem, release } = fsWithGatedWrite('lines.ndjson');
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory,
     fileSystem,
     compressOnClose: false,
@@ -735,7 +735,7 @@ test('落盘积压隔离：行写队列卡住时采集继续，队列有界、�
 test('队列溢出后恢复（B2 独立复现）：pending 变 durable 后会话/诊断总账回落为真实拒收', async () => {
   const directory = tempDir('overflow-recover');
   const { fileSystem, release } = fsWithGatedWrite('lines.ndjson');
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory,
     fileSystem,
     compressOnClose: false,
@@ -811,7 +811,7 @@ test('队列溢出后恢复（B2 独立复现）：pending 变 durable 后会话
 test('落盘积压隔离：raw 写队列卡住时不暂停采集，队列有界、lostBytes/gaps 显式且流偏移自洽', async () => {
   const directory = tempDir('raw-backlog');
   const { fileSystem, release } = fsWithGatedWrite(RAW_BIN_FILE);
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory,
     rawEnabled: true,
     fileSystem,

@@ -12,7 +12,7 @@
  */
 
 import { join } from 'node:path';
-import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter, resolveLogArchiveDirectory, resolveLogArchiveSettings } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
@@ -35,7 +35,6 @@ import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ProjectRegistry } from '../host/project-registry.js';
-import { SshTerminalArchiveStore } from '../host/ssh-terminal-archive.js';
 
 /**
  * 端口目录：`ports.list` 与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
@@ -154,7 +153,7 @@ export function createHostServices({
   // 原始字节采集：owner 裁定默认开启；raw 与文本日志共用项目容量与会话目录。
   const rawSettings = resolveRawLogSettings(env);
   for (const warning of rawSettings.warnings ?? []) warn(`[serial-raw] ${warning}`);
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory: logsDir,
     retentionDays: logSettings.retentionDays,
     fsyncIntervalMs: logSettings.fsyncIntervalMs,
@@ -182,7 +181,6 @@ export function createHostServices({
   const storage = createSshStorage({ dataDir, fileSystem });
   const guard = new SshCommandGuard({ file: storage.guardFile });
   serial.setCommandGuard(guard);
-  serial.setSshArchiveStore(new SshTerminalArchiveStore({ documentStore: storage.archives }));
 
   const keyStore = new SshKeyStore({ secretStore: storage.secrets });
   const profileStore = new SshProfileStore({ documentStore: storage.profiles, keyStore });
@@ -271,7 +269,6 @@ export function createHostServices({
       }
     };
     await addFromDocument(storage.profiles, (doc) => Object.keys(doc?.projects ?? {}));
-    await addFromDocument(storage.archives, (doc) => Object.values(doc?.archives ?? {}).map((entry) => entry?.projectKey));
     await addFromDocument(storage.audit, (doc) => (Array.isArray(doc?.events) ? doc.events.map((entry) => entry?.projectKey) : []));
     await addFromDocument(storage.hostAudit, (doc) => (Array.isArray(doc?.entries) ? doc.entries.map((entry) => entry?.project) : []));
     return keys;

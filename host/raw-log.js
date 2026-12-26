@@ -21,6 +21,7 @@
 
 import { join } from 'node:path';
 import * as nodeFs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 
 export const RAW_BIN_FILE = 'raw.bin';
 export const RAW_INDEX_FILE = 'raw.index.ndjson';
@@ -35,6 +36,15 @@ export const RAW_QUEUE_MAX_BYTES = 8 * 1024 * 1024;
 /** 单次 `serial_raw_read` 的默认/最大块；base64 后仍受 MCP 报文大小约束。 */
 export const DEFAULT_RAW_READ_BYTES = 64 * 1024;
 export const MAX_RAW_READ_BYTES = 1024 * 1024;
+
+/** 最近 raw 字节的有界证据环：只用于给刚产生的日志行计算 raw evidenceRef 摘要，不改变落盘。 */
+export const RAW_EVIDENCE_RING_MAX_BYTES = 4 * 1024 * 1024;
+export const EMPTY_RAW_SHA256 = createHash('sha256').update(Buffer.alloc(0)).digest('hex');
+
+/** 统一摘要函数：raw 字节证据与归档索引共用。 */
+export function sha256Hex(buffer) {
+  return createHash('sha256').update(buffer).digest('hex');
+}
 
 const LOG_DIRECTORY_MODE = 0o700;
 const LOG_FILE_MODE = 0o600;
@@ -107,6 +117,9 @@ export class RawLogWriter {
   #repairedBytes = 0;
   #metaChain = Promise.resolve();
   #closedAt = null;
+  #evidenceRing = [];
+  #evidenceRingBytes = 0;
+  #evidenceRingMaxBytes;
 
   /**
    * @param {{
@@ -116,6 +129,7 @@ export class RawLogWriter {
    *   maxBytes?: number,
    *   maxQueueBytes?: number,
    *   fsyncIntervalMs?: number,
+   *   evidenceRingMaxBytes?: number,
    *   now?: () => number,
    * }} options
    */
@@ -126,6 +140,7 @@ export class RawLogWriter {
     maxBytes = DEFAULT_RAW_MAX_BYTES_PER_SESSION,
     maxQueueBytes = RAW_QUEUE_MAX_BYTES,
     fsyncIntervalMs = 1000,
+    evidenceRingMaxBytes = RAW_EVIDENCE_RING_MAX_BYTES,
     now = Date.now,
   } = {}) {
     if (typeof directory !== 'string' || directory.trim() === '') {
@@ -145,6 +160,9 @@ export class RawLogWriter {
       ? fsyncIntervalMs
       : 1000;
     this.#now = typeof now === 'function' ? now : Date.now;
+    this.#evidenceRingMaxBytes = Number.isSafeInteger(evidenceRingMaxBytes) && evidenceRingMaxBytes >= 1024
+      ? evidenceRingMaxBytes
+      : RAW_EVIDENCE_RING_MAX_BYTES;
     this.#createdAt = this.#now();
   }
 
@@ -225,11 +243,13 @@ export class RawLogWriter {
         // 统一收尾一次性记 gap，避免和「上限截断」各记一遍造成重复计数。
         accepted = 0;
       } else {
+        const acceptedBuffer = accepted === buffer.length ? buffer : buffer.subarray(0, accepted);
         this.#queue.push({
-          buffer: accepted === buffer.length ? buffer : buffer.subarray(0, accepted),
+          buffer: acceptedBuffer,
           streamOffset: start,
           hostTime: this.#now(),
         });
+        this.#rememberEvidence(start, acceptedBuffer);
         this.#queuedBytes += accepted;
         this.#dirty = true;
         this.#scheduleDrain();
@@ -311,6 +331,48 @@ export class RawLogWriter {
       byteOffset,
       maxBytes,
     });
+  }
+
+  /**
+   * 最近已接收 raw 字节的只读证据查询（同步）：返回逻辑流偏移、长度与 sha256。
+   * 区间跨越丢失段或已滑出有界环时返回 null —— 宁可无证据也不给错的摘要。
+   */
+  evidenceAt(streamOffset, length) {
+    if (!Number.isSafeInteger(streamOffset) || streamOffset < 0) return null;
+    if (!Number.isSafeInteger(length) || length < 0) return null;
+    if (length === 0) {
+      return { byteOffset: streamOffset, length: 0, sha256: EMPTY_RAW_SHA256 };
+    }
+    const end = streamOffset + length;
+    const collected = [];
+    let cursor = streamOffset;
+    let total = 0;
+    for (const entry of this.#evidenceRing) {
+      const entryStart = entry.streamOffset;
+      const entryEnd = entryStart + entry.buffer.length;
+      if (entryEnd <= cursor) continue;
+      if (cursor >= end) break;
+      if (entryStart > cursor) break; // 中间有丢失/缺口，无法连成完整区间
+      const sliceStart = cursor - entryStart;
+      const sliceEnd = Math.min(entry.buffer.length, end - entryStart);
+      const slice = entry.buffer.subarray(sliceStart, sliceEnd);
+      collected.push(slice);
+      total += slice.length;
+      cursor = entryStart + sliceEnd;
+      if (cursor >= end) break;
+    }
+    if (cursor < end || total !== length) return null;
+    const joined = collected.length === 1 ? collected[0] : Buffer.concat(collected, length);
+    return { byteOffset: streamOffset, length, sha256: sha256Hex(joined) };
+  }
+
+  #rememberEvidence(streamOffset, buffer) {
+    this.#evidenceRing.push({ streamOffset, buffer });
+    this.#evidenceRingBytes += buffer.length;
+    while (this.#evidenceRingBytes > this.#evidenceRingMaxBytes && this.#evidenceRing.length > 1) {
+      const dropped = this.#evidenceRing.shift();
+      this.#evidenceRingBytes -= dropped.buffer.length;
+    }
   }
 
   #applyRepair(repaired) {
@@ -598,6 +660,55 @@ export async function repairRawFiles({ fileSystem = nodeFs, directory, sessionId
     }
   }
   return repaired;
+}
+
+/**
+ * 只读检查 raw 文件（回放/证据解析路径）：与 repairRawFiles 同一套解析规则，
+ * 但**绝不截断、绝不补写 meta**；文件与 meta 原样不变。
+ */
+export async function inspectRawFiles({ fileSystem = nodeFs, directory, sessionId, now = Date.now } = {}) {
+  const binPath = join(directory, RAW_BIN_FILE);
+  let binStat;
+  try {
+    binStat = await fileSystem.stat(binPath);
+  } catch (error) {
+    if (isMissing(error)) return null;
+    throw error;
+  }
+  const binSize = Number.isFinite(binStat?.size) ? binStat.size : 0;
+  let indexText = '';
+  try {
+    const content = await fileSystem.readFile(join(directory, RAW_INDEX_FILE), 'utf8');
+    indexText = Buffer.isBuffer(content) ? content.toString('utf8') : String(content);
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+  }
+  const meta = await readRawMetaFile(fileSystem, directory);
+  const parsed = parseRawIndex(indexText, binSize);
+  const derivedGaps = gapsFromIndex(parsed.records);
+  const gaps = mergeGaps(meta?.gaps, derivedGaps);
+  const gapBytes = gaps.reduce((sum, gap) => sum + gap.bytes, 0);
+  const metaLost = Number.isFinite(meta?.lostBytes) && meta.lostBytes > 0 ? Math.round(meta.lostBytes) : 0;
+  const metaChunks = Number.isInteger(meta?.lostChunks) && meta.lostChunks > 0 ? meta.lostChunks : 0;
+  const streamBytes = Math.max(parsed.streamBytes, Number.isFinite(meta?.streamBytes) ? meta.streamBytes : 0);
+  const createdAt = Number.isFinite(meta?.createdAt)
+    ? meta.createdAt
+    : (Number.isFinite(binStat?.birthtimeMs) ? Math.floor(binStat.birthtimeMs) : now());
+  const unindexedTailBytes = Math.max(0, binSize - parsed.persistedBytes);
+  return {
+    sessionId,
+    persistedBytes: parsed.persistedBytes,
+    streamBytes,
+    lostBytes: Math.max(metaLost, gapBytes),
+    lostChunks: Math.max(metaChunks, gaps.length),
+    gaps,
+    truncated: meta?.truncated === true,
+    repairedBytes: (Number.isFinite(meta?.repairedBytes) && meta.repairedBytes > 0 ? meta.repairedBytes : 0) + unindexedTailBytes,
+    createdAt,
+    closedAt: Number.isFinite(meta?.closedAt) ? meta.closedAt : null,
+    unindexedTailBytes,
+    records: parsed.records,
+  };
 }
 
 /** 读 `raw.meta.json`；不存在/坏 JSON 都回 null（调用方按「无 meta」重建）。 */

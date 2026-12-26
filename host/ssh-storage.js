@@ -483,7 +483,6 @@ function createSecretStore({ dir, fileSystem, credentials, scope }) {
  *   hostKeys: object,
  *   audit: object,
  *   hostAudit: object,
- *   archives: object,
  *   projects: object,
  *   secrets: object,
  * }}
@@ -512,7 +511,6 @@ export function createSshStorage({
     flashRecords: documentAt('flashRecords', 'flash-records.json'),
     // 第三阶段跨周期证据（DeviceTimeline）：同目录、独立文件，Host 重启后可读。
     deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json'),
-    archives: documentAt('archives', 'terminal-archives.json'),
     projects: documentAt('projects', 'projects.json'),
     secrets: secretStore ?? createSecretStore({ dir, fileSystem, credentials, scope }),
   };

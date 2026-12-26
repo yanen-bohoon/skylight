@@ -174,13 +174,11 @@ test('project scope: a session id from another project reads as absent', async (
   assert.equal(service.getSshTerminalSession(idA, { scope: scopeOf(PROJECT_A) }), a);
   assert.equal(service.getSshTerminalSession(idB, { scope: scopeOf(PROJECT_A) }), null);
   assert.equal(service.getSession(idB, { scope: scopeOf(PROJECT_A) }), null);
-  // RFC §1.3：禁止默认最新会话；只返回显式选中的那一条。
-  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_A) }), null);
-  assert.equal(service.setActiveSshTerminal(idB, { scope: scopeOf(PROJECT_A) }), false);
-  assert.equal(service.setActiveSshTerminal(idA, { scope: scopeOf(PROJECT_A) }), true);
-  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_A) }), a);
-  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf(PROJECT_B) }), null);
-  assert.equal(service.getActiveSshTerminalSession({ scope: scopeOf('project-c') }), null);
+  // RFC §1.3：禁止默认最新会话；Channel 解析必须显式按 id + scope，跨项目不可见。
+  assert.equal(service.channelDescriptor({ channelId: a.id + ':ssh', scope: scopeOf(PROJECT_A) })?.devSessionId, idA);
+  assert.equal(service.channelDescriptor({ channelId: idB + ':ssh', scope: scopeOf(PROJECT_A) }), null);
+  assert.equal(service.channelDescriptor({ devSessionId: idB, scope: scopeOf(PROJECT_A) }), null);
+  assert.equal(service.channelDescriptor({ devSessionId: idB, scope: scopeOf('project-c') }), null);
 
   await service.dispose();
 });

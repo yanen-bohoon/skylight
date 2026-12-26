@@ -29,7 +29,7 @@ import { stripAnsi } from '../host/text.js';
 import {
   ACTION_NAMES,
   ENDPOINTS,
-  SERIAL_LOG_STREAM_PATH,
+  CHANNEL_STREAM_PATH,
   TOKEN_HEADER,
   TOKEN_QUERY,
 } from '../host/protocol.js';
@@ -727,7 +727,7 @@ async function tail(endpoint, flags, { WebSocketImpl = WebSocket, print = (line)
   const timeoutMs = tailTimeout(flags.timeout);
   const rawMax = flags.max === undefined ? 1 : Number(flags.max);
   const maxMatches = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : 1;
-  const url = new URL(`${endpoint.url.replace(/\/$/, '')}${SERIAL_LOG_STREAM_PATH}`);
+  const url = new URL(`${endpoint.url.replace(/\/$/, '')}${CHANNEL_STREAM_PATH}`);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   url.searchParams.set('devSessionId', sessionId);
   url.searchParams.set(TOKEN_QUERY, endpoint.token);

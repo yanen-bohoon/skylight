@@ -21,7 +21,7 @@ import { channelAxesOf } from './session-state.js';
  * All three taps read exactly the same remote output: the human view and the
  * AI snapshot never involve a second SSH connection. It owns no RPC,
  * WebSocket, or DOM concepts. `SerialLogService` composes it with the
- * session registry; `host/ssh-terminal-stream.js` bridges raw output to a
+ * session registry; `host/stream.js` (unified Channel stream) bridges raw output to a
  * binary WebSocket.
  *
  * Raw input is never decorated with a local `[input]` marker: the remote shell
@@ -211,6 +211,14 @@ export class SshTerminalSession {
   #reconnectScrollback;
   #now;
   #closeTimeoutMs;
+  // ChannelArchiveWriter 挂接（唯一写入源）：转录行与 PTY 原始字节都同步入队，
+  // 打不开/写满只记账，不反向暂停 SSH 读取。
+  #linePersister = null;
+  #rawPersister = null;
+  #persistFailure = null;
+  #persistFailureAnnounced = false;
+  #persistLostLines = 0;
+  #enqueuedLines = 0;
 
   constructor({
     id,
@@ -440,6 +448,148 @@ export class SshTerminalSession {
       // unaffected because the PTY stream itself is never paused or dropped.
       droppedLiveBytes: this.#droppedLiveBytes,
       droppedLiveFrames: this.#droppedLiveFrames,
+    };
+  }
+
+  /** 挂上归档行写入器（同步入队；不暂停 SSH 读取）。 */
+  setLinePersister(persister) {
+    if (persister === null || persister === undefined) {
+      this.#linePersister = null;
+      return;
+    }
+    if (typeof persister.appendLines !== 'function') {
+      throw new TypeError('line persister must provide appendLines()');
+    }
+    this.#linePersister = persister;
+  }
+
+  /** 挂上 raw 字节写入器（同步入队；有界队列满时由写入器记 lostBytes/gaps）。 */
+  setRawPersister(persister) {
+    if (persister === null || persister === undefined) {
+      this.#rawPersister = null;
+      return;
+    }
+    if (typeof persister.append !== 'function') {
+      throw new TypeError('raw persister must provide append()');
+    }
+    this.#rawPersister = persister;
+  }
+
+  /** 落盘失败上报口：只记第一错与累计丢行，不暂停 SSH 读取。 */
+  notePersistFailure(failure, lines = 0) {
+    const code = typeof failure?.code === 'string' && failure.code !== '' ? failure.code : 'logs/write-failed';
+    const message = typeof failure?.message === 'string' && failure.message !== ''
+      ? failure.message
+      : '日志落盘失败';
+    if (this.#persistFailure === null) this.#persistFailure = { code, message };
+    const count = Number.isInteger(lines) && lines > 0 ? lines : 0;
+    this.#persistLostLines += count;
+    if (this.#persistFailureAnnounced) return;
+    this.#persistFailureAnnounced = true;
+  }
+
+  /** 归档行游标 → lines.ndjson 起始字节偏移。 */
+  getLineOffset(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.offsetOfLine !== 'function') return null;
+    try {
+      const offset = persister.offsetOfLine(lineCursor);
+      return Number.isInteger(offset) && offset >= 0 ? offset : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** 归档行记录：`{offsetBytes, length, sha256}`（log evidenceRef）。 */
+  getLineArchiveRecord(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.recordOfLine !== 'function') return null;
+    try {
+      const record = persister.recordOfLine(lineCursor);
+      if (record === null || typeof record !== 'object') return null;
+      if (!Number.isInteger(record.offsetBytes) || record.offsetBytes < 0) return null;
+      if (!Number.isInteger(record.length) || record.length < 0) return null;
+      return {
+        offsetBytes: record.offsetBytes,
+        length: record.length,
+        sha256: typeof record.sha256 === 'string' ? record.sha256 : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 当前行归档的末尾字节偏移。 */
+  getLineEndOffset() {
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.endOffset !== 'function') return null;
+    try {
+      const value = persister.endOffset();
+      return Number.isInteger(value) && value >= 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** raw evidence 查询（逻辑 PTY 流偏移 + 长度 → `{byteOffset,length,sha256}`）。 */
+  getRawEvidence(streamOffset, length) {
+    if (!Number.isInteger(streamOffset) || streamOffset < 0) return null;
+    if (!Number.isInteger(length) || length < 0) return null;
+    const persister = this.#rawPersister;
+    if (persister === null || typeof persister.evidenceAt !== 'function') return null;
+    try {
+      const value = persister.evidenceAt(streamOffset, length);
+      if (value === null || typeof value !== 'object') return null;
+      if (!Number.isInteger(value.byteOffset) || value.byteOffset < 0) return null;
+      if (!Number.isInteger(value.length) || value.length < 0) return null;
+      if (typeof value.sha256 !== 'string' || value.sha256 === '') return null;
+      return { byteOffset: value.byteOffset, length: value.length, sha256: value.sha256 };
+    } catch {
+      return null;
+    }
+  }
+
+  /** raw 归档摘要（有界计数，不可用只回 available/reason）。 */
+  getRawStatus() {
+    const persister = this.#rawPersister;
+    if (persister === null || typeof persister.stats !== 'function') {
+      return { available: false, reason: 'disabled' };
+    }
+    try {
+      const stats = persister.stats();
+      if (stats?.available !== true) {
+        return { available: false, reason: stats?.reason === 'open-failed' ? 'open-failed' : 'disabled' };
+      }
+      return {
+        available: true,
+        fileRef: stats.fileRef,
+        streamBytes: Number.isSafeInteger(stats.streamBytes) ? stats.streamBytes : 0,
+        persistedBytes: Number.isSafeInteger(stats.persistedBytes) ? stats.persistedBytes : 0,
+        lostBytes: Number.isSafeInteger(stats.lostBytes) ? stats.lostBytes : 0,
+        lostChunks: Number.isSafeInteger(stats.lostChunks) ? stats.lostChunks : 0,
+        gaps: Array.isArray(stats.gaps)
+          ? stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes }))
+          : [],
+      };
+    } catch {
+      return { available: false, reason: 'open-failed' };
+    }
+  }
+
+  /** 落盘诊断（与串口会话同口径）。 */
+  getPersistenceStats() {
+    const writer = typeof this.#linePersister?.stats === 'function' ? this.#linePersister.stats() : null;
+    return {
+      attached: this.#linePersister !== null,
+      acceptedLines: Number.isInteger(writer?.linesAccepted) ? writer.linesAccepted : this.#enqueuedLines,
+      persistedLines: Number.isInteger(writer?.linesPersisted) ? writer.linesPersisted : 0,
+      durableLines: Number.isInteger(writer?.linesDurable) ? writer.linesDurable : 0,
+      rejectedLines: this.#persistLostLines,
+      queuedBytes: Number.isInteger(writer?.queuedBytes) ? writer.queuedBytes : 0,
+      maxQueuedBytes: Number.isInteger(writer?.maxQueuedBytes) ? writer.maxQueuedBytes : 0,
+      failure: this.#persistFailure === null ? null : { ...this.#persistFailure },
     };
   }
 
@@ -1245,6 +1395,37 @@ export class SshTerminalSession {
     }
   }
 
+  #appendRaw(buffer) {
+    const persister = this.#rawPersister;
+    if (persister === null) return;
+    try {
+      persister.append(buffer);
+    } catch {
+      // 写入器自身承诺不抛；坏掉只意味着这一段 raw 不可用。
+    }
+  }
+
+  #persistTranscript(lines, firstCursor) {
+    const persister = this.#linePersister;
+    if (persister === null || lines.length === 0) return;
+    let rejected = 0;
+    let accepted = 0;
+    let reported = false;
+    try {
+      const result = persister.appendLines(lines, { firstLineCursor: firstCursor });
+      rejected = Number.isInteger(result?.rejected) ? result.rejected : 0;
+      accepted = Number.isInteger(result?.accepted) ? result.accepted : (rejected > 0 ? 0 : lines.length);
+      reported = result?.reported === true;
+    } catch (error) {
+      this.notePersistFailure({ code: 'logs/write-failed', message: errorMessage(error) }, lines.length);
+      return;
+    }
+    this.#enqueuedLines += accepted;
+    if (rejected > 0 && !reported) {
+      this.notePersistFailure(this.#persistFailure ?? { code: 'logs/write-failed', message: '日志落盘失败' }, rejected);
+    }
+  }
+
   #handleOutput(chunk, generation = this.#generation) {
     if (generation !== this.#generation) return;
     if (this.#state === 'disconnected' || this.#state === 'error') return;
@@ -1258,6 +1439,7 @@ export class SshTerminalSession {
 
     this.#totalOutputBytes += buffer.length;
     this.#totalOutputChunks += 1;
+    this.#appendRaw(buffer);
     this.#rawBuffer.append(buffer);
     // The headless screen mirrors the exact bytes the human xterm.js view gets.
     // A screen failure must not stop the SSH reader or the transcript tap.
@@ -1505,7 +1687,9 @@ export class SshTerminalSession {
 
   #appendTranscript(lines) {
     if (!Array.isArray(lines) || lines.length === 0) return;
+    const firstCursor = this.#totalTranscriptLines + 1;
     this.#totalTranscriptLines += lines.length;
+    this.#persistTranscript(lines, firstCursor);
     const dropped = this.#transcriptBuffer.append(lines);
     this.#emitTranscript({ type: 'data', lines });
     if (dropped > 0) {

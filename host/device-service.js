@@ -958,12 +958,12 @@ export class DeviceService {
 
   /* ─────────────────────────── 运行与证据 ─────────────────────────── */
 
-  #evidenceRefsOf(evidenceRefs) {
+  #evidenceRefsOf(evidenceRefs, projectKey = null) {
     if (!Array.isArray(evidenceRefs)) {
       throw new DeviceModelError('device/evidence-invalid', 'evidenceRefs 必须是数组');
     }
     return evidenceRefs.map((ref) => {
-      const normalized = createEvidenceRef(ref);
+      const normalized = createEvidenceRef({ projectKey, ...ref });
       if (!isSafeLogSegment(normalized.sessionId)) {
         throw new DeviceModelError('device/evidence-invalid', 'evidence.sessionId 不是合法的日志会话 id');
       }
@@ -999,7 +999,7 @@ export class DeviceService {
       startedAt: startedAt === undefined ? at : startedAt,
       bootEpoch,
       outcome: 'running',
-      evidenceRefs: this.#evidenceRefsOf(evidenceRefs),
+      evidenceRefs: this.#evidenceRefsOf(evidenceRefs, resolved[0].projectKey),
       sessionId,
     });
     if (this.#runs.has(run.runId)) throw new DeviceModelError('device/invalid', `运行 ${run.runId} 已存在`);
@@ -1045,7 +1045,7 @@ export class DeviceService {
   attachEvidence({ scope, runId, evidenceRefs } = {}) {
     const resolvedScope = requireScope(scope);
     const run = this.#resolveRun(runId, resolvedScope);
-    const merged = [...run.evidenceRefs, ...this.#evidenceRefsOf(evidenceRefs)];
+    const merged = [...run.evidenceRefs, ...this.#evidenceRefsOf(evidenceRefs, run.projectKey)];
     const next = createRun({ ...run, evidenceRefs: merged });
     this.#runs.set(next.runId, next);
     return runView(next);

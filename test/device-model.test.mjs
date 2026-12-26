@@ -128,10 +128,26 @@ test('endpoint: generation / binding 四态与 binding/reachability/present 三�
 
 test('evidence: 只接受既有日志/raw 游标，不携带宿主路径', () => {
   const log = createEvidenceRef({ kind: 'log', sessionId: 'serial-log-1', offsetBytes: 42, at: T0 });
-  assert.deepEqual({ ...log }, { kind: 'log', sessionId: 'serial-log-1', offsetBytes: 42, at: T0 });
+  assert.equal(log.kind, 'log');
+  assert.equal(log.sessionId, 'serial-log-1');
+  assert.equal(log.offsetBytes, 42);
+  assert.equal(log.at, T0);
+  assert.equal(typeof log.archiveId, 'string');
+  assert.equal(log.channelId, 'serial-log-1:serial');
+  assert.equal(log.source, 'serial');
+  assert.equal(Number.isInteger(log.lineCursor), true);
+  assert.equal(Number.isInteger(log.length), true);
+  assert.equal(typeof log.sha256, 'string');
+  assert.equal('byteOffset' in log, false, 'log 引用不得携带 raw 字段');
+  assert.equal('rawByteOffset' in log, false, '旧双形状已删除');
 
   const raw = createEvidenceRef({ kind: 'raw', sessionId: 'serial-log-1', byteOffset: 1024 });
-  assert.deepEqual({ ...raw }, { kind: 'raw', sessionId: 'serial-log-1', byteOffset: 1024 });
+  assert.equal(raw.kind, 'raw');
+  assert.equal(raw.byteOffset, 1024);
+  assert.equal(raw.channelId, 'serial-log-1:serial');
+  assert.equal('offsetBytes' in raw, false, 'raw 引用不得携带 log 字段');
+  assert.equal('lineCursor' in raw, false, 'raw 引用不得携带 lineCursor');
+  assert.equal(raw.archiveId, log.archiveId, '同一 project/session/channel/generation 派生同一 archiveId');
 
   assert.throws(
     () => createEvidenceRef({ kind: 'log', sessionId: 'C:/logs/serial-log-1' }),

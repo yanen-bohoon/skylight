@@ -17,7 +17,7 @@ test('createSshStorage: one dataDir yields every document store and the guard fi
   assert.equal(storage.profiles.path, join(DATA_DIR, 'ssh-profiles.json'));
   assert.equal(storage.hostKeys.path, join(DATA_DIR, 'ssh-host-keys.json'));
   assert.equal(storage.audit.path, join(DATA_DIR, 'ssh-audit.json'));
-  assert.equal(storage.archives.path, join(DATA_DIR, 'terminal-archives.json'));
+  assert.equal('archives' in storage, false, 'D4：terminal-archives.json 存储槽位已删除');
   assert.equal(storage.secrets.path, join(DATA_DIR, 'ssh-key-secrets.json'));
 });
 

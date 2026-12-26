@@ -22,16 +22,12 @@ import {
   RPC_SUCCESS_KEY,
   RPC_VALUE_KEY,
   SCOPE_REQUIRED_CODE,
-  SERIAL_LOG_STREAM_PATH,
-  SSH_TERMINAL_STREAM_PATH,
+  CHANNEL_STREAM_PATH,
   TOKEN_HEADER,
   TOKEN_QUERY,
   VALIDATION_FAILED_CODE,
 } from '../host/protocol.js';
-import {
-  SERIAL_LOG_STREAM_PATH as STREAM_PATH_SOURCE,
-  SSH_TERMINAL_STREAM_PATH as SSH_STREAM_PATH_SOURCE,
-} from '../host/stream-paths.js';
+import { CHANNEL_STREAM_PATH as STREAM_PATH_SOURCE } from '../host/stream-paths.js';
 import { ACTION_PARAMS, createActionDispatcher } from '../host/actions.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 import { ERROR_CODE_FAMILIES, SERVICE_ERROR_PREFIXES } from '../host/operation-result.js';
@@ -50,7 +46,7 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { screenPayload } from '../host/terminal-text.js';
 // U18 的验收用例走**真**归档与**真**档案服务：pass-through 的键必须由生产实现给出，
 // 用一个桩自证"我抄了我自己"证明不了契约（§4.4 E / F：字段名照抄 `main`）。
-import { SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
 import { SshAuditLog, SshProfileService } from '../host/ssh-profile-service.js';
 import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { SshKeyStore } from '../host/ssh-key-store.js';
@@ -556,12 +552,11 @@ test('errors: the 9 host/* codes are the full new set', () => {
 });
 
 test('protocol: stream paths come from stream-paths.js', () => {
-  assert.equal(SERIAL_LOG_STREAM_PATH, STREAM_PATH_SOURCE);
-  assert.equal(SSH_TERMINAL_STREAM_PATH, SSH_STREAM_PATH_SOURCE);
+  assert.equal(CHANNEL_STREAM_PATH, STREAM_PATH_SOURCE);
 
-  // 来自 re-export，不是字面量：模块源码里不许再出现流路径字面量。
+  // 来自 re-export，不是字面量：模块源码里不许再出现流路径字面量（旧两条路径已删除）。
   const source = stripComments(readFileSync(path.join(ROOT, 'host/protocol.js'), 'utf8'));
-  assert.equal(source.match(/\/serialLog\/(?:ssh\/terminal\/)?stream/g), null, '流路径必须 import 自 stream-paths.js');
+  assert.equal(source.match(/\/serialLog\/(?:ssh\/terminal\/)?stream|\/channel\/stream/g), null, '流路径必须 import 自 stream-paths.js');
 });
 
 test('protocol: action names are defined nowhere else', () => {
@@ -764,7 +759,7 @@ const SPEC_ACTION_RETURNS = Object.freeze({
   'ssh.resize': ['cols', 'rows'],
   'logs.sessions': ['sessions'],
   'logs.read': null, // archive.read(…) 原样
-  'logs.prune': null, // SerialLogArchive.prune() summary 原样
+  'logs.prune': null, // ChannelArchiveWriter.prune() summary 原样
   'logs.settings': ['settings'],
   'ssh.archive.get': ['archive'],
   'ssh.archive.now': ['archived', 'sessionId', 'name', 'lines'],
@@ -1906,7 +1901,7 @@ test('/events: a project subscriber receives live frames only for its own projec
   assert.equal(opened[0].data.session.id, 'serial-log-a');
 });
 
-test('/serialLog/stream: the root token streams any project without a query projectKey', async (t) => {
+test('/channel/stream: the root token streams any project without a query projectKey', async (t) => {
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const seen = [];
   const service = {
@@ -1924,7 +1919,7 @@ test('/serialLog/stream: the root token streams any project without a query proj
 
   const frames = [];
   const ws = new WebSocket(
-    `ws://127.0.0.1:${port}${SERIAL_LOG_STREAM_PATH}?devSessionId=serial-log-9&${TOKEN_QUERY}=${ROOT_TOKEN}`,
+    `ws://127.0.0.1:${port}${CHANNEL_STREAM_PATH}?devSessionId=serial-log-9&${TOKEN_QUERY}=${ROOT_TOKEN}`,
   );
   t.after(() => ws.close());
   await new Promise((resolve, reject) => {
@@ -2293,7 +2288,7 @@ test('ssh.snapshot: shape equals screenPayload including maxRows/maxChars', asyn
 // （§4.4 E 全节 + F 全节）。
 //
 // 这一组只补"动作面 ↔ 生产服务"之间的语义缺口：动作层是薄接线，键名与形状必须与
-// `SerialLogArchive.prune()` / `SshProfileService.*` 逐字一致，所以用**真**实现
+// `ChannelArchiveWriter.prune()` / `SshProfileService.*` 逐字一致，所以用**真**实现
 // （临时 logs 根 + 假存储的档案服务）而不是"自己抄一份期望值"的桩。
 // ---------------------------------------------------------------------------
 
@@ -2372,10 +2367,10 @@ function profileFixture({ document = undefined, auditDocument = undefined } = {}
   return { clock, keyStore, profileStore, hostKeyVerifier, audit, bootstrapService, profiles };
 }
 
-test('logs.prune: summary keys equal SerialLogArchive.prune() and contain no projects/failed', async () => {
+test('logs.prune: summary keys equal ChannelArchiveWriter.prune() and contain no projects/failed', async () => {
   const directory = tempLogsDir('prune-keys');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => U18_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => U18_NOW, compressOnClose: false });
     await seedClosedLogSession(archive, { projectKey: 'project-a', sessionId: 'serial-log-1' });
     // dryRun 只报不删：同一份目录可以先后被"直接调用"和"动作"各数一遍，两边输入逐字段相同。
     const direct = await archive.prune({ projectKey: 'project-a', days: 3, dryRun: true });
@@ -2384,7 +2379,7 @@ test('logs.prune: summary keys equal SerialLogArchive.prune() and contain no pro
     assert.deepEqual(
       Object.keys(result.value).sort(),
       Object.keys(direct).sort(),
-      '§4.4 E：summary 的键与 SerialLogArchive.prune() 逐字一致',
+      '§4.4 E：summary 的键与 ChannelArchiveWriter.prune() 逐字一致',
     );
     assert.equal(Object.hasOwn(result.value, 'projects'), false, '返回里没有 projects（那是 pruneAllProjects() 的定时汇总）');
     assert.equal(Object.hasOwn(result.value, 'failed'), false, '返回里没有 failed（E15 的 failed = errors.length，不是 summary 字段）');
@@ -2397,7 +2392,7 @@ test('logs.prune: summary keys equal SerialLogArchive.prune() and contain no pro
 test('logs.prune: dryRun counts but deletes nothing', async () => {
   const directory = tempLogsDir('prune-dry-run');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => U18_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => U18_NOW, compressOnClose: false });
     const sessionDir = await seedClosedLogSession(archive, { projectKey: 'project-a', sessionId: 'serial-log-1' });
     const assemblyResult = logsAssembly(archive);
 
@@ -2429,7 +2424,7 @@ test('logs.prune: dryRun counts but deletes nothing', async () => {
 test('logs.settings: value is wrapped in {settings}', async () => {
   const directory = tempLogsDir('settings');
   try {
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => U18_NOW,
       retentionDays: 7,

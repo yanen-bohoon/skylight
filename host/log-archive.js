@@ -24,7 +24,17 @@ import {
   MAX_RAW_READ_BYTES,
   readRawRange,
   repairRawFiles,
+  inspectRawFiles,
+  sha256Hex,
+  EMPTY_RAW_SHA256,
 } from './raw-log.js';
+import {
+  createChannelEvidenceRef,
+  defaultChannelIdOf,
+  deriveArchiveId,
+  evidenceRefProblem,
+  normalizeEvidenceRef,
+} from './devsession-contract.js';
 
 /**
  * 串口会话日志落盘 + 保留期清理 + 容量治理。
@@ -179,11 +189,11 @@ const SESSION_DIRECTORY = /^([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?:~([0-9]{1,3}))?
 
 const gzipAsync = promisify(gzip);
 
-/** Error with a stable Serial Log error code (shares the `session/` vocabulary). */
-export class SerialLogArchiveError extends Error {
+/** Error with a stable archive error code (shares the `session/` vocabulary). */
+export class ChannelArchiveError extends Error {
   constructor(code, message, details = {}) {
     super(message);
-    this.name = 'SerialLogArchiveError';
+    this.name = 'ChannelArchiveError';
     this.code = code;
     this.details = details;
   }
@@ -631,10 +641,10 @@ export class SessionLogWriter {
   #linesAccepted = 0;
   #linesPersisted = 0;
   #linesDurable = 0;
-  // 第三阶段：最近被接纳行的会话游标 → lines.ndjson 起始字节偏移（EvidenceRef 回溯）。
+  // 第三阶段：最近被接纳行的会话游标 → 归档内 [起始偏移, 字节长度, sha256]（evidenceRef 回溯）。
   // 有界 Map，避免长会话无限增长；溢出/未接纳的行返回 null。
-  #lineOffsets = new Map();
-  #lineOffsetOrder = [];
+  #lineRecords = new Map();
+  #lineRecordOrder = [];
   #nextLineOffset = 0;
   // 水位计时：每条被接纳的行按批记下接纳时刻，sync 后才从队头扣掉。不能只按
   // 配置周期推导「落后多少」——慢盘上 sync 被在途批次后推时，这个队列就是证据。
@@ -684,6 +694,18 @@ export class SessionLogWriter {
   /** 会话目录（不含文件名）。 */
   get directory() {
     return this.#sessionDir;
+  }
+
+  get archiveId() {
+    return this.#meta.archiveId;
+  }
+
+  get channelId() {
+    return this.#meta.channelId;
+  }
+
+  get generation() {
+    return this.#meta.generation;
   }
 
   get filePath() {
@@ -853,8 +875,13 @@ export class SessionLogWriter {
     if (firstCursor !== null) {
       let offset = this.#nextLineOffset;
       for (let index = 0; index < buffers.length; index += 1) {
-        this.#recordLineOffset(firstCursor + index, offset);
-        offset += buffers[index].length;
+        const length = buffers[index].length;
+        this.#recordLineRecord(firstCursor + index, {
+          offsetBytes: offset,
+          length,
+          sha256: sha256Hex(buffers[index]),
+        });
+        offset += length;
       }
     }
     this.#nextLineOffset += bytes;
@@ -868,16 +895,22 @@ export class SessionLogWriter {
     return { accepted: lines.length, rejected: 0 };
   }
 
-  /** 记录一行对应的归档字节偏移；只保留最近 4096 行的映射。 */
-  #recordLineOffset(cursor, offset) {
+  /** 记录一行对应的归档偏移/长度/摘要；只保留最近 4096 行的映射。 */
+  #recordLineRecord(cursor, record) {
     const key = Number(cursor);
-    if (!Number.isInteger(key) || key < 1 || !Number.isInteger(offset) || offset < 0) return;
-    this.#lineOffsets.set(key, offset);
-    this.#lineOffsetOrder.push(key);
+    if (!Number.isInteger(key) || key < 1) return;
+    if (!Number.isInteger(record?.offsetBytes) || record.offsetBytes < 0) return;
+    if (!Number.isInteger(record?.length) || record.length < 0) return;
+    this.#lineRecords.set(key, Object.freeze({
+      offsetBytes: record.offsetBytes,
+      length: record.length,
+      sha256: typeof record.sha256 === 'string' ? record.sha256 : EMPTY_RAW_SHA256,
+    }));
+    this.#lineRecordOrder.push(key);
     const cap = 4096;
-    while (this.#lineOffsetOrder.length > cap) {
-      const oldest = this.#lineOffsetOrder.shift();
-      this.#lineOffsets.delete(oldest);
+    while (this.#lineRecordOrder.length > cap) {
+      const oldest = this.#lineRecordOrder.shift();
+      this.#lineRecords.delete(oldest);
     }
   }
 
@@ -885,7 +918,20 @@ export class SessionLogWriter {
   offsetOfLine(cursor) {
     const key = Number(cursor);
     if (!Number.isInteger(key) || key < 1) return null;
-    return this.#lineOffsets.has(key) ? this.#lineOffsets.get(key) : null;
+    const record = this.#lineRecords.get(key);
+    return record === undefined ? null : record.offsetBytes;
+  }
+
+  /** 会话行游标 → `{offsetBytes, length, sha256}`；未跟踪/已淘汰返回 null。 */
+  recordOfLine(cursor) {
+    const key = Number(cursor);
+    if (!Number.isInteger(key) || key < 1) return null;
+    return this.#lineRecords.get(key) ?? null;
+  }
+
+  /** 当前已接纳行日志在归档内的末尾字节偏移（用于 gap/结束 evidenceRef）。 */
+  endOffset() {
+    return this.#nextLineOffset;
   }
 
   /**
@@ -902,7 +948,7 @@ export class SessionLogWriter {
       // `#queue.length`，在途批次已经被取走，于是出现过「说 0 行、实际丢 3 行」。
       const pendingLines = Math.max(0, this.#linesAccepted - this.#linesPersisted);
       const linesLost = pendingLines + this.#ledger.dropped;
-      throw new SerialLogArchiveError(
+      throw new ChannelArchiveError(
         'logs/drain-timeout',
         `flush timed out after ${this.#drainTimeoutMs}ms with ${pendingLines} lines not yet written`,
         { drainTimeoutMs: this.#drainTimeoutMs, pendingLines, linesLost },
@@ -989,6 +1035,16 @@ export class SessionLogWriter {
     if (typeof patch?.parity === 'string' && PARITY_VALUES.includes(patch.parity)) this.#meta.parity = patch.parity;
     if (Number.isInteger(patch?.stopBits) && STOP_BITS_VALUES.includes(patch.stopBits)) this.#meta.stopBits = patch.stopBits;
     if (typeof patch?.flow === 'string' && FLOW_VALUES.includes(patch.flow)) this.#meta.flow = patch.flow;
+    if (typeof patch?.host === 'string' && patch.host !== '') this.#meta.host = patch.host;
+    if (typeof patch?.user === 'string' && patch.user !== '') this.#meta.user = patch.user;
+    if ((typeof patch?.port === 'string' && patch.port !== '') || (Number.isInteger(patch?.port) && patch.port > 0)) {
+      this.#meta.port = patch.port;
+    }
+    if (typeof patch?.label === 'string') this.#meta.label = patch.label;
+    if (typeof patch?.name === 'string') this.#meta.name = patch.name;
+    if (Number.isInteger(patch?.cols) && patch.cols > 0) this.#meta.cols = patch.cols;
+    if (Number.isInteger(patch?.rows) && patch.rows > 0) this.#meta.rows = patch.rows;
+    if (typeof patch?.origin === 'string' && patch.origin !== '') this.#meta.origin = patch.origin;
     await this.#writeMeta({ closedAt: this.#meta.closedAt ?? null });
   }
 
@@ -1336,6 +1392,19 @@ export class SessionLogWriter {
       ...this.#meta.parity === undefined ? {} : { parity: this.#meta.parity },
       ...this.#meta.stopBits === undefined ? {} : { stopBits: this.#meta.stopBits },
       ...this.#meta.flow === undefined ? {} : { flow: this.#meta.flow },
+      ...this.#meta.source === undefined ? {} : { source: this.#meta.source },
+      ...this.#meta.projectKey === undefined ? {} : { projectKey: this.#meta.projectKey },
+      ...this.#meta.channelId === undefined ? {} : { channelId: this.#meta.channelId },
+      ...this.#meta.generation === undefined ? {} : { generation: this.#meta.generation },
+      ...this.#meta.archiveId === undefined ? {} : { archiveId: this.#meta.archiveId },
+      ...this.#meta.host === undefined ? {} : { host: this.#meta.host },
+      ...this.#meta.user === undefined ? {} : { user: this.#meta.user },
+      ...this.#meta.port === undefined ? {} : { port: this.#meta.port },
+      ...this.#meta.label === undefined ? {} : { label: this.#meta.label },
+      ...this.#meta.name === undefined ? {} : { name: this.#meta.name },
+      ...this.#meta.cols === undefined ? {} : { cols: this.#meta.cols },
+      ...this.#meta.rows === undefined ? {} : { rows: this.#meta.rows },
+      ...this.#meta.origin === undefined ? {} : { origin: this.#meta.origin },
       createdAt: this.#meta.createdAt,
       closedAt: closedAt ?? null,
     };
@@ -1427,7 +1496,7 @@ export class SessionLogWriter {
  * 所有文件系统原语都可注入（`fileSystem`），所以磁盘满、权限拒绝这些路径能在
  * 测试里精确造出来，而不是去改真实目录的 ACL。
  */
-export class SerialLogArchive {
+export class ChannelArchiveWriter {
   #directory;
   #fs;
   #retentionDays;
@@ -1480,13 +1549,13 @@ export class SerialLogArchive {
     now = Date.now,
   } = {}) {
     if (typeof directory !== 'string' || directory.trim() === '') {
-      throw new TypeError('SerialLogArchive requires a logs directory');
+      throw new TypeError('ChannelArchiveWriter requires a logs directory');
     }
     if (!Number.isInteger(retentionDays)) {
-      throw new TypeError('SerialLogArchive retentionDays must be an integer');
+      throw new TypeError('ChannelArchiveWriter retentionDays must be an integer');
     }
     if (!Number.isInteger(maxProjectBytes) || maxProjectBytes < 0) {
-      throw new TypeError('SerialLogArchive maxProjectBytes must be a non-negative integer');
+      throw new TypeError('ChannelArchiveWriter maxProjectBytes must be a non-negative integer');
     }
     this.#directory = resolvePath(directory);
     this.#fs = fileSystem;
@@ -1605,6 +1674,10 @@ export class SerialLogArchive {
    *   path?: string,
    *   baudRate?: number,
    *   createdAt?: number,
+   *   channelId?: string,
+   *   generation?: number,
+   *   source?: string,
+   *   archiveId?: string,
    *   onFailure?: (failure: { code: string, message: string, lostLines?: number }) => void,
    * }} options
    * @returns {Promise<SessionLogWriter>}
@@ -1616,15 +1689,19 @@ export class SerialLogArchive {
     path = '',
     baudRate = null,
     createdAt = null,
+    channelId = null,
+    generation = null,
+    source = null,
+    archiveId = null,
     onFailure = null,
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
-      throw new SerialLogArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+      throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
     }
     if (this.#writers.has(sessionId)) {
       // 同进程内 id 必须唯一（服务侧 #uniqueSessionId 保证）。真撞了要炸出来，
       // 不能悄悄覆盖：被覆盖的写入器会泄漏句柄，而且不再受清理保护。
-      throw new SerialLogArchiveError('session/validation-failed', `session ${sessionId} already has an open log writer`);
+      throw new ChannelArchiveError('session/validation-failed', `session ${sessionId} already has an open log writer`);
     }
     const projectDir = this.projectDirectory(projectKey);
     await this.#fs.mkdir(projectDir, { recursive: true, mode: LOG_DIRECTORY_MODE });
@@ -1633,6 +1710,21 @@ export class SerialLogArchive {
     const resolvedCreatedAt = Number.isFinite(createdAt)
       ? createdAt
       : (Number.isFinite(allocation.createdAt) ? allocation.createdAt : this.#now());
+    const resolvedSource = typeof source === 'string' && source !== ''
+      ? source
+      : (kind === 'ssh' ? 'ssh' : (kind === 'debug' ? 'debug' : 'serial'));
+    const resolvedChannelId = typeof channelId === 'string' && channelId !== ''
+      ? channelId
+      : defaultChannelIdOf(sessionId, resolvedSource);
+    const resolvedGeneration = Number.isInteger(generation) && generation >= 0 ? generation : 0;
+    const resolvedArchiveId = typeof archiveId === 'string' && archiveId !== ''
+      ? archiveId
+      : deriveArchiveId({
+        projectKey,
+        devSessionId: sessionId,
+        channelId: resolvedChannelId,
+        generation: resolvedGeneration,
+      });
     const holder = { writer: null };
     const writer = new SessionLogWriter({
       sessionDir: allocation.directory,
@@ -1641,6 +1733,11 @@ export class SerialLogArchive {
         kind,
         path: typeof path === 'string' ? path : '',
         baudRate: Number.isFinite(baudRate) ? baudRate : null,
+        source: resolvedSource,
+        projectKey,
+        channelId: resolvedChannelId,
+        generation: resolvedGeneration,
+        archiveId: resolvedArchiveId,
         createdAt: resolvedCreatedAt,
         closedAt: null,
       },
@@ -1723,6 +1820,7 @@ export class SerialLogArchive {
     if (entry.writer === null) {
       return {
         append: () => {},
+        evidenceAt: () => null,
         stats: () => ({
           available: false,
           reason: 'open-failed',
@@ -1740,6 +1838,7 @@ export class SerialLogArchive {
     }
     return {
       append: (chunk) => entry.writer.append(chunk),
+      evidenceAt: (streamOffset, length) => entry.writer.evidenceAt(streamOffset, length),
       stats: () => entry.writer.stats(),
     };
   }
@@ -1788,35 +1887,35 @@ export class SerialLogArchive {
     mode = 'base64',
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
-      throw new SerialLogArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+      throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
     }
     if (!Number.isInteger(byteOffset) || byteOffset < 0) {
-      throw new SerialLogArchiveError('session/validation-failed', 'byteOffset must be a non-negative integer');
+      throw new ChannelArchiveError('session/validation-failed', 'byteOffset must be a non-negative integer');
     }
     if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_RAW_READ_BYTES) {
-      throw new SerialLogArchiveError(
+      throw new ChannelArchiveError(
         'session/validation-failed',
         `maxBytes must be an integer between 1 and ${MAX_RAW_READ_BYTES}`,
       );
     }
     if (!SERIAL_RAW_READ_MODES.includes(mode)) {
-      throw new SerialLogArchiveError(
+      throw new ChannelArchiveError(
         'session/validation-failed',
         `mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`,
       );
     }
     if (!this.#rawEnabled) {
-      throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is disabled');
+      throw new ChannelArchiveError('logs/raw-unavailable', 'Raw byte capture is disabled');
     }
 
     const active = this.#rawWriters.get(sessionId);
     if (active !== undefined && active.projectKey === projectKey) {
       if (active.writer === null) {
-        throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
+        throw new ChannelArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
       }
       const stats = active.writer.stats();
       if (stats.available !== true) {
-        throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
+        throw new ChannelArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
       }
       if (mode === 'file') return rawFileResult({ sessionId, stats, directory: active.directory });
       return this.#rawPage({
@@ -1831,55 +1930,55 @@ export class SerialLogArchive {
 
     const directory = await this.#findSessionDirectory(projectKey, sessionId);
     if (directory === null) {
-      throw new SerialLogArchiveError('session/not-found', `No session ${sessionId} in this project`);
+      throw new ChannelArchiveError('session/not-found', `No session ${sessionId} in this project`);
     }
     const binPath = join(directory, RAW_BIN_FILE);
     const realDirectory = await this.#realpathOrNull(directory);
     if (realDirectory === null) {
-      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+      throw new ChannelArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
     }
     let entry;
     try {
       entry = await this.#fs.lstat(binPath);
     } catch (error) {
       if (isMissing(error)) {
-        throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+        throw new ChannelArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
       }
-      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
+      throw new ChannelArchiveError('logs/read-failed', rawReadFailureMessage(error));
     }
     if (!isRegularFile(entry) || !await this.#isVerifiedChild(realDirectory, binPath, RAW_BIN_FILE)) {
       // 链接/错位文件按“没有 raw”处理：绝不顺着链接读到项目外。
-      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+      throw new ChannelArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
     }
-    let repaired;
+    let inspected;
     try {
-      repaired = await repairRawFiles({
+      inspected = await inspectRawFiles({
         fileSystem: this.#fs,
         directory,
         sessionId,
         now: this.#now,
       });
     } catch (error) {
-      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
+      throw new ChannelArchiveError('logs/read-failed', rawReadFailureMessage(error));
     }
-    if (repaired === null) {
-      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    if (inspected === null) {
+      throw new ChannelArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
     }
     const stats = {
       available: true,
       fileRef: `raw://${sessionId}/raw.bin`,
-      streamBytes: repaired.streamBytes,
-      persistedBytes: repaired.persistedBytes,
-      lostBytes: repaired.lostBytes,
-      lostChunks: repaired.lostChunks,
-      gaps: repaired.gaps,
+      streamBytes: inspected.streamBytes,
+      persistedBytes: inspected.persistedBytes,
+      lostBytes: inspected.lostBytes,
+      lostChunks: inspected.lostChunks,
+      gaps: inspected.gaps,
     };
     if (mode === 'file') return rawFileResult({ sessionId, stats, directory });
     return this.#rawPage({
       sessionId,
       byteOffset,
       maxBytes,
-      persistedBytes: repaired.persistedBytes,
+      persistedBytes: inspected.persistedBytes,
       stats,
       read: (offset, length) => readRawRange({
         fileSystem: this.#fs,
@@ -1914,7 +2013,7 @@ export class SerialLogArchive {
     try {
       buffer = await read(offset, length);
     } catch (error) {
-      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
+      throw new ChannelArchiveError('logs/read-failed', rawReadFailureMessage(error));
     }
     const byteLength = buffer.length;
     return {
@@ -1930,6 +2029,339 @@ export class SerialLogArchive {
       lostBytes: stats.lostBytes,
       lostChunks: stats.lostChunks,
       gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    };
+  }
+
+  /**
+   * 只读读取某会话目录的 meta（供 SSH 归档视图/证据解析使用；不写任何文件）。
+   * 不给 projectKey 时在全部项目目录里按 sessionId/archiveId 查找。
+   */
+  async readSessionMeta({ projectKey = null, sessionId, directoryName = null, archiveId = null } = {}) {
+    if (!isSafeLogSegment(sessionId)) {
+      throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+    }
+    if (typeof projectKey === 'string' && projectKey !== '') {
+      const directory = await this.#findSessionDirectory(projectKey, sessionId, directoryName);
+      if (directory === null) return null;
+      const meta = await this.#readMeta(directory);
+      if (meta === null) return null;
+      if (typeof archiveId === 'string' && archiveId !== '' && typeof meta.archiveId === 'string'
+        && meta.archiveId !== archiveId) return null;
+      return { projectKey, sessionId, directory, directoryName: directory.split(sep).pop() ?? null, meta };
+    }
+    return this.#findSessionAnyProject({ sessionId, directoryName, archiveId });
+  }
+
+  /** 只读 raw 归档状态（SSH 归档视图/回放用）：不依赖 rawEnabled，不写任何文件。 */
+  async rawArchiveStatus({ projectKey = null, sessionId, directoryName = null } = {}) {
+    const located = typeof projectKey === 'string' && projectKey !== ''
+      ? await this.readSessionMeta({ projectKey, sessionId, directoryName })
+      : await this.readSessionMeta({ sessionId, directoryName });
+    if (located === null) return { available: false, reason: 'missing' };
+    const inspected = await inspectRawFiles({
+      fileSystem: this.#fs,
+      directory: located.directory,
+      sessionId,
+      now: this.#now,
+    });
+    if (inspected === null) return { available: false, reason: 'missing' };
+    return {
+      available: true,
+      streamBytes: inspected.streamBytes,
+      persistedBytes: inspected.persistedBytes,
+      lostBytes: inspected.lostBytes,
+      lostChunks: inspected.lostChunks,
+      gaps: inspected.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+      truncated: inspected.truncated,
+      closedAt: inspected.closedAt,
+    };
+  }
+
+  /**
+   * 证据引用解析（只读回放）：verify 引用形状后按归档中的行/字节区间读取并核对摘要。
+   * 不写索引、不写时间线、不修复/截断任何文件。
+   */
+  async resolveEvidenceRef({ projectKey = null, evidenceRef, maxBytes = MAX_LOG_READ_BYTES } = {}) {
+    const problem = evidenceRefProblem(evidenceRef);
+    if (problem !== null) {
+      throw new ChannelArchiveError('evidence/invalid', problem);
+    }
+    const ref = normalizeEvidenceRef(evidenceRef);
+    if (ref === null) {
+      throw new ChannelArchiveError('evidence/invalid', 'evidenceRef is not a valid log/raw reference');
+    }
+    const located = typeof projectKey === 'string' && projectKey !== ''
+      ? await this.readSessionMeta({
+        projectKey,
+        sessionId: ref.sessionId,
+        directoryName: ref.directoryName ?? null,
+        archiveId: ref.archiveId,
+      })
+      : await this.readSessionMeta({
+        sessionId: ref.sessionId,
+        directoryName: ref.directoryName ?? null,
+        archiveId: ref.archiveId,
+      });
+    if (located === null) {
+      throw new ChannelArchiveError('session/log-not-found', `No archive for session ${ref.sessionId}`);
+    }
+    if (typeof located.meta?.archiveId === 'string' && located.meta.archiveId !== ref.archiveId) {
+      throw new ChannelArchiveError(
+        'logs/evidence-mismatch',
+        `archiveId ${ref.archiveId} does not match archive ${located.meta.archiveId}`,
+        { sessionId: ref.sessionId, archiveId: ref.archiveId },
+      );
+    }
+    if (ref.kind === 'log') {
+      return this.#resolveLogEvidence(ref, located.directory, maxBytes);
+    }
+    return this.#resolveRawEvidence(ref, located.directory, maxBytes);
+  }
+
+  async #resolveLogEvidence(ref, directory, maxBytes) {
+    const source = await this.#openLogSource(directory);
+    if (source === null) {
+      throw new ChannelArchiveError('session/log-not-found', `Session ${ref.sessionId} has no log file`);
+    }
+    try {
+      const offset = ref.offsetBytes;
+      const length = ref.length;
+      if (offset > source.end || offset + length > source.end) {
+        throw new ChannelArchiveError(
+          'logs/evidence-out-of-range',
+          `log evidence range ${offset}+${length} exceeds ${source.end} archived bytes`,
+          { sessionId: ref.sessionId, offsetBytes: offset, length, sizeBytes: source.end },
+        );
+      }
+      if (length > maxBytes) {
+        throw new ChannelArchiveError(
+          'logs/evidence-too-large',
+          `log evidence length ${length} exceeds ${maxBytes}`,
+          { sessionId: ref.sessionId, length, maxBytes },
+        );
+      }
+      const buffer = length === 0 ? Buffer.alloc(0) : await source.read(offset, length);
+      const sha256 = sha256Hex(buffer);
+      return {
+        evidenceRef: ref,
+        resolved: true,
+        kind: 'log',
+        archiveId: ref.archiveId,
+        channelId: ref.channelId,
+        sessionId: ref.sessionId,
+        source: ref.source,
+        lineCursor: ref.lineCursor,
+        offsetBytes: offset,
+        length: buffer.length,
+        nextOffsetBytes: offset + buffer.length,
+        sha256,
+        digestVerified: sha256 === ref.sha256,
+        eof: offset + buffer.length >= source.end,
+        bytes: buffer.toString('base64'),
+      };
+    } finally {
+      await source.close();
+    }
+  }
+
+  async #resolveRawEvidence(ref, directory, maxBytes) {
+    const inspected = await inspectRawFiles({
+      fileSystem: this.#fs,
+      directory,
+      sessionId: ref.sessionId,
+      now: this.#now,
+    });
+    if (inspected === null) {
+      throw new ChannelArchiveError('logs/raw-not-found', `Session ${ref.sessionId} has no raw byte file`);
+    }
+    if (ref.length > maxBytes) {
+      throw new ChannelArchiveError(
+        'logs/evidence-too-large',
+        `raw evidence length ${ref.length} exceeds ${maxBytes}`,
+        { sessionId: ref.sessionId, length: ref.length, maxBytes },
+      );
+    }
+    if (ref.length === 0) {
+      const sha256 = EMPTY_RAW_SHA256;
+      return {
+        evidenceRef: ref,
+        resolved: true,
+        kind: 'raw',
+        archiveId: ref.archiveId,
+        channelId: ref.channelId,
+        sessionId: ref.sessionId,
+        source: ref.source,
+        byteOffset: ref.byteOffset,
+        length: 0,
+        nextOffsetBytes: ref.byteOffset,
+        sha256,
+        digestVerified: sha256 === ref.sha256,
+        eof: ref.byteOffset >= inspected.streamBytes,
+        bytes: '',
+        gaps: inspected.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+      };
+    }
+    const start = ref.byteOffset;
+    const end = start + ref.length;
+    const pieces = [];
+    let cursor = start;
+    let fileOffset = null;
+    for (const record of inspected.records) {
+      const recordStart = record.o;
+      const recordEnd = record.o + record.l;
+      if (recordEnd <= cursor) continue;
+      if (cursor >= end) break;
+      if (recordStart > cursor) break; // 命中丢失区间：不猜偏移
+      const sliceStart = cursor - recordStart;
+      const sliceLength = Math.min(record.l - sliceStart, end - cursor);
+      pieces.push({ fileOffset: record.f + sliceStart, length: sliceLength });
+      if (fileOffset === null) fileOffset = record.f + sliceStart;
+      cursor += sliceLength;
+      if (cursor >= end) break;
+    }
+    if (cursor < end || pieces.length === 0) {
+      throw new ChannelArchiveError(
+        'logs/evidence-gap',
+        `raw evidence range ${start}+${ref.length} is not covered by archived raw bytes`,
+        {
+          sessionId: ref.sessionId,
+          byteOffset: start,
+          length: ref.length,
+          gaps: inspected.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+        },
+      );
+    }
+    const parts = [];
+    for (const piece of pieces) {
+      const chunk = await readRawRange({
+        fileSystem: this.#fs,
+        directory,
+        byteOffset: piece.fileOffset,
+        maxBytes: piece.length,
+      });
+      parts.push(chunk);
+    }
+    const buffer = parts.length === 1 ? parts[0] : Buffer.concat(parts, ref.length);
+    const sha256 = sha256Hex(buffer);
+    return {
+      evidenceRef: ref,
+      resolved: true,
+      kind: 'raw',
+      archiveId: ref.archiveId,
+      channelId: ref.channelId,
+      sessionId: ref.sessionId,
+      source: ref.source,
+      byteOffset: start,
+      fileOffset,
+      length: buffer.length,
+      nextOffsetBytes: start + buffer.length,
+      sha256,
+      digestVerified: sha256 === ref.sha256,
+      eof: start + buffer.length >= inspected.streamBytes,
+      bytes: buffer.toString('base64'),
+      gaps: inspected.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    };
+  }
+
+  /**
+   * 只读重建索引：从 lines.ndjson(.gz) 与 raw.bin/raw.index.ndjson 重新算出
+   * lineCursor→[offsetBytes,length,sha256] 与 raw 批次/缺口，不写回任何文件。
+   */
+  async rebuildIndex({ projectKey = null, sessionId, directoryName = null, maxEntries = Infinity } = {}) {
+    if (!isSafeLogSegment(sessionId)) {
+      throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+    }
+    const located = typeof projectKey === 'string' && projectKey !== ''
+      ? await this.readSessionMeta({ projectKey, sessionId, directoryName })
+      : await this.readSessionMeta({ sessionId, directoryName });
+    if (located === null) {
+      throw new ChannelArchiveError('session/log-not-found', `No archive for session ${sessionId}`);
+    }
+    const cap = Number.isInteger(maxEntries) && maxEntries >= 0 ? maxEntries : Infinity;
+    const entries = [];
+    let badLines = 0;
+    let totalBytes = 0;
+    const source = await this.#openLogSource(located.directory);
+    if (source !== null) {
+      try {
+        totalBytes = source.end;
+        let cursor = 0;
+        let carry = Buffer.alloc(0);
+        let carryStart = 0;
+        while (cursor < source.end) {
+          const chunk = await source.read(cursor, Math.min(64 * 1024, source.end - cursor));
+          if (chunk.length === 0) break;
+          cursor += chunk.length;
+          const joined = carry.length === 0 ? chunk : Buffer.concat([carry, chunk]);
+          let position = 0;
+          for (;;) {
+            const newline = joined.indexOf(0x0a, position);
+            if (newline < 0) break;
+            const lineBuffer = joined.subarray(position, newline + 1);
+            const offsetBytes = carryStart + position;
+            let valid = true;
+            try {
+              const text = lineBuffer.toString('utf8').trimEnd();
+              const parsed = JSON.parse(text);
+              valid = parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed);
+            } catch {
+              valid = false;
+            }
+            if (valid) {
+              if (entries.length < cap) {
+                entries.push({
+                  lineCursor: entries.length + 1,
+                  offsetBytes,
+                  length: lineBuffer.length,
+                  sha256: sha256Hex(lineBuffer),
+                });
+              }
+            } else {
+              badLines += 1;
+            }
+            position = newline + 1;
+          }
+          carry = joined.subarray(position);
+          carryStart += position;
+        }
+      } finally {
+        await source.close();
+      }
+    }
+    const inspected = await inspectRawFiles({
+      fileSystem: this.#fs,
+      directory: located.directory,
+      sessionId,
+      now: this.#now,
+    });
+    return {
+      sessionId,
+      directoryName: located.directoryName,
+      archiveId: typeof located.meta?.archiveId === 'string' ? located.meta.archiveId : null,
+      channelId: typeof located.meta?.channelId === 'string' ? located.meta.channelId : null,
+      lines: {
+        count: entries.length,
+        badLines,
+        totalBytes,
+        complete: located.meta?.closedAt !== null && located.meta?.closedAt !== undefined ? true : false,
+        entries,
+      },
+      raw: inspected === null ? { available: false, reason: 'missing' } : {
+        available: true,
+        streamBytes: inspected.streamBytes,
+        persistedBytes: inspected.persistedBytes,
+        lostBytes: inspected.lostBytes,
+        lostChunks: inspected.lostChunks,
+        gaps: inspected.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+        truncated: inspected.truncated,
+        records: inspected.records.map((record, index) => ({
+          index: index + 1,
+          t: record.t,
+          streamOffset: record.o,
+          fileOffset: record.f,
+          length: record.l,
+        })),
+      },
     };
   }
 
@@ -2022,10 +2454,10 @@ export class SerialLogArchive {
     maxBytes = this.#maxProjectBytes,
   } = {}) {
     if (!Number.isInteger(days)) {
-      throw new SerialLogArchiveError('session/validation-failed', 'days must be an integer');
+      throw new ChannelArchiveError('session/validation-failed', 'days must be an integer');
     }
     if (!Number.isInteger(maxBytes) || maxBytes < 0) {
-      throw new SerialLogArchiveError('session/validation-failed', 'maxBytes must be a non-negative integer');
+      throw new ChannelArchiveError('session/validation-failed', 'maxBytes must be a non-negative integer');
     }
     const summary = emptyPruneSummary({ days, dryRun, capacityBytes: maxBytes });
     if (days <= 0 && maxBytes === 0) return summary;
@@ -2035,7 +2467,7 @@ export class SerialLogArchive {
     const realProjectDir = await this.#realpathOrNull(projectDir);
     if (realProjectDir === null) return summary;
     if (realRoot === null || samePath(realRoot, realProjectDir) || !isInside(realRoot, realProjectDir)) {
-      throw new SerialLogArchiveError('session/prune-refused', 'project log directory escapes the logs root');
+      throw new ChannelArchiveError('session/prune-refused', 'project log directory escapes the logs root');
     }
     const result = await this.#pruneDirectory({
       projectDir,
@@ -2063,7 +2495,7 @@ export class SerialLogArchive {
       names = await this.#fs.readdir(this.#directory);
     } catch (error) {
       if (isMissing(error)) return [];
-      throw new SerialLogArchiveError('session/prune-failed', errorMessageOf(error));
+      throw new ChannelArchiveError('session/prune-failed', errorMessageOf(error));
     }
     const summaries = [];
     for (const name of names) {
@@ -2275,7 +2707,7 @@ export class SerialLogArchive {
       names = await this.#fs.readdir(projectDir);
     } catch (error) {
       if (isMissing(error)) return [];
-      throw new SerialLogArchiveError('session/log-read-failed', errorMessageOf(error));
+      throw new ChannelArchiveError('session/log-read-failed', errorMessageOf(error));
     }
     const entries = [];
     for (const name of names) {
@@ -2299,6 +2731,11 @@ export class SerialLogArchive {
           closedAt: Number.isFinite(meta.closedAt) ? meta.closedAt : null,
           path: typeof meta.path === 'string' ? meta.path : '',
           baudRate: Number.isFinite(meta.baudRate) ? meta.baudRate : null,
+          kind: typeof meta.kind === 'string' ? meta.kind : null,
+          source: typeof meta.source === 'string' ? meta.source : null,
+          channelId: typeof meta.channelId === 'string' ? meta.channelId : null,
+          generation: Number.isInteger(meta.generation) ? meta.generation : null,
+          archiveId: typeof meta.archiveId === 'string' ? meta.archiveId : null,
         });
       } catch {
         // 竞态（列目录时被清理掉）与权限问题都只影响这一条。
@@ -2307,6 +2744,103 @@ export class SerialLogArchive {
     entries.sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0)
       || left.directoryName.localeCompare(right.directoryName));
     return entries;
+  }
+
+  /**
+   * 只读列出全项目会话（SSH 归档按 sessionId 查找用）：按项目目录扫描并读 meta.json，
+   * 返回与 listSessions 相同的条目外加 projectKey。不写任何文件。
+   */
+  async listAllSessions() {
+    const realRoot = await this.#realpathOrNull(this.#directory);
+    if (realRoot === null) return [];
+    let projectNames;
+    try {
+      projectNames = await this.#fs.readdir(this.#directory);
+    } catch {
+      return [];
+    }
+    const entries = [];
+    for (const projectName of projectNames) {
+      const projectDir = join(this.#directory, projectName);
+      if (!await this.#isVerifiedChild(realRoot, projectDir, projectName)) continue;
+      let dirEntry;
+      try {
+        dirEntry = await this.#fs.lstat(projectDir);
+      } catch {
+        continue;
+      }
+      if (!isPlainDirectory(dirEntry)) continue;
+      const realProjectDir = await this.#realpathOrNull(projectDir);
+      if (realProjectDir === null) continue;
+      let names;
+      try {
+        names = await this.#fs.readdir(projectDir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const base = logSessionBaseName(name);
+        if (base === null) continue;
+        const target = join(projectDir, name);
+        try {
+          if (!await this.#isVerifiedChild(realProjectDir, target, name)) continue;
+          const entryStat = await this.#fs.lstat(target);
+          if (!isPlainDirectory(entryStat)) continue;
+          const meta = await this.#readMeta(target);
+          if (meta === null) continue;
+          const file = await this.#logFileOf(target);
+          entries.push({
+            projectKey: typeof meta.projectKey === 'string' ? meta.projectKey : null,
+            sessionId: base,
+            directoryName: name,
+            directoryIndex: sessionDirectoryIndex(name) ?? 0,
+            fileKind: file.kind,
+            bytes: file.bytes,
+            createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : null,
+            closedAt: Number.isFinite(meta.closedAt) ? meta.closedAt : null,
+            path: typeof meta.path === 'string' ? meta.path : '',
+            baudRate: Number.isFinite(meta.baudRate) ? meta.baudRate : null,
+            kind: typeof meta.kind === 'string' ? meta.kind : null,
+            source: typeof meta.source === 'string' ? meta.source : null,
+            channelId: typeof meta.channelId === 'string' ? meta.channelId : null,
+            generation: Number.isInteger(meta.generation) ? meta.generation : null,
+            archiveId: typeof meta.archiveId === 'string' ? meta.archiveId : null,
+            meta,
+            directory: target,
+          });
+        } catch {
+          // 竞态/权限问题只跳过该条。
+        }
+      }
+    }
+    entries.sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0)
+      || left.sessionId.localeCompare(right.sessionId)
+      || (right.directoryIndex ?? 0) - (left.directoryIndex ?? 0));
+    return entries;
+  }
+
+  /** 在所有项目目录里找某会话目录（按 sessionId/directoryName/archiveId，只读）。 */
+  async #findSessionAnyProject({ sessionId, directoryName = null, archiveId = null } = {}) {
+    const wanted = typeof directoryName === 'string' && directoryName !== '' ? directoryName : null;
+    if (wanted !== null && logSessionBaseName(wanted) !== sessionId) {
+      throw new ChannelArchiveError(
+        'session/validation-failed',
+        `directoryName ${wanted} does not belong to session ${sessionId}`,
+        { sessionId, directoryName: wanted },
+      );
+    }
+    const entries = await this.listAllSessions();
+    const match = entries.find((entry) => entry.sessionId === sessionId
+      && (wanted === null || entry.directoryName === wanted)
+      && (typeof archiveId !== 'string' || archiveId === '' || entry.archiveId === null || entry.archiveId === archiveId));
+    if (match === undefined) return null;
+    return {
+      projectKey: match.projectKey,
+      sessionId,
+      directory: match.directory,
+      directoryName: match.directoryName,
+      meta: match.meta,
+    };
   }
 
   /** 目录里的日志文件：原文优先，其次压缩；都没有就是 `none`。 */
@@ -2350,24 +2884,24 @@ export class SerialLogArchive {
    */
   async read({ projectKey, sessionId, offsetBytes = 0, maxBytes = DEFAULT_LOG_READ_MAX_BYTES, directoryName = null } = {}) {
     if (!isSafeLogSegment(sessionId)) {
-      throw new SerialLogArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+      throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
     }
     if (!Number.isInteger(offsetBytes) || offsetBytes < 0) {
-      throw new SerialLogArchiveError('session/validation-failed', 'offsetBytes must be a non-negative integer');
+      throw new ChannelArchiveError('session/validation-failed', 'offsetBytes must be a non-negative integer');
     }
     if (!Number.isInteger(maxBytes) || maxBytes <= 0 || maxBytes > MAX_LOG_READ_BYTES) {
-      throw new SerialLogArchiveError(
+      throw new ChannelArchiveError(
         'session/validation-failed',
         `maxBytes must be an integer between 1 and ${MAX_LOG_READ_BYTES}`,
       );
     }
     const directory = await this.#findSessionDirectory(projectKey, sessionId, directoryName);
     if (directory === null) {
-      throw new SerialLogArchiveError('session/log-not-found', `No archived log for session ${sessionId}`);
+      throw new ChannelArchiveError('session/log-not-found', `No archived log for session ${sessionId}`);
     }
     const source = await this.#openLogSource(directory);
     if (source === null) {
-      throw new SerialLogArchiveError('session/log-not-found', `Session ${sessionId} has no log file`);
+      throw new ChannelArchiveError('session/log-not-found', `Session ${sessionId} has no log file`);
     }
     try {
       return await this.#readPage(source, offsetBytes, maxBytes);
@@ -2516,7 +3050,7 @@ export class SerialLogArchive {
    */
   async #readPage(source, offsetBytes, maxBytes) {
     if (offsetBytes > source.end) {
-      throw new SerialLogArchiveError(
+      throw new ChannelArchiveError(
         'session/validation-failed',
         `offsetBytes ${offsetBytes} is past the ${source.end} readable bytes`,
         { offsetBytes, sizeBytes: source.end },
@@ -2675,7 +3209,7 @@ export class SerialLogArchive {
     }
     const wanted = typeof directoryName === 'string' && directoryName !== '' ? directoryName : null;
     if (wanted !== null && logSessionBaseName(wanted) !== sessionId) {
-      throw new SerialLogArchiveError(
+      throw new ChannelArchiveError(
         'session/validation-failed',
         `directoryName ${wanted} does not belong to session ${sessionId}`,
         { sessionId, directoryName: wanted },
@@ -2718,7 +3252,7 @@ export class SerialLogArchive {
       const candidate = `${sessionId}~${index}`;
       if (!taken.has(candidate)) return { directory: join(projectDir, candidate), adopted: false };
     }
-    throw new SerialLogArchiveError('session/log-unavailable', 'No free session log directory name');
+    throw new ChannelArchiveError('session/log-unavailable', 'No free session log directory name');
   }
 
   /** 未收尾会话的 meta：本模块目录、closedAt 为 null、且没有活着的写者租约。 */
@@ -2767,9 +3301,9 @@ export class SerialLogArchive {
       return await this.#fs.open(filePath, 'r');
     } catch (error) {
       if (isMissing(error)) {
-        throw new SerialLogArchiveError('session/log-not-found', 'This session has no readable log file yet');
+        throw new ChannelArchiveError('session/log-not-found', 'This session has no readable log file yet');
       }
-      throw new SerialLogArchiveError('session/log-read-failed', errorMessageOf(error));
+      throw new ChannelArchiveError('session/log-read-failed', errorMessageOf(error));
     }
   }
 

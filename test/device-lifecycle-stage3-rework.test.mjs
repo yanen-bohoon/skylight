@@ -502,15 +502,19 @@ test('R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨�
   const transportA = stack.latestTransport();
   transportA.emitData(frameA);
   const bootA = await waitUntil(async () => (await stack.timelineEvents('A')).find((event) => event.kind === 'boot') ?? null, 3000, 'A boot');
-  const refA = bootA.evidenceRefs[0];
+  const logRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'log');
+  const rawRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.ok(logRefA && rawRefA, 'boot 需要 log/raw 两条单形状引用');
   const expectedA = Buffer.byteLength(prefixA, 'utf8');
   const totalA = Buffer.byteLength(frameA, 'utf8');
-  assert.equal(refA.rawByteOffset, expectedA, `A rawByteOffset 应为行首字节偏移 ${expectedA}（帧总长 ${totalA}）`);
-  assert.notEqual(refA.rawByteOffset, totalA, 'rawByteOffset 不得是帧尾/文件总长');
-  const rawA = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: a.id, byteOffset: refA.rawByteOffset, maxBytes: 128 });
+  assert.equal(rawRefA.byteOffset, expectedA, `A raw byteOffset 应为行首字节偏移 ${expectedA}（帧总长 ${totalA}）`);
+  assert.notEqual(rawRefA.byteOffset, totalA, 'raw byteOffset 不得是帧尾/文件总长');
+  assert.equal(Number.isInteger(logRefA.offsetBytes) && logRefA.offsetBytes >= 0, true);
+  assert.equal(Number.isInteger(logRefA.lineCursor) && logRefA.lineCursor >= 1, true);
+  const rawA = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: a.id, byteOffset: rawRefA.byteOffset, maxBytes: 128 });
   assert.equal(rawA.isError, undefined, JSON.stringify(rawA));
   const rawAText = Buffer.from(rawA.payload.bytes, 'base64').toString('utf8');
-  assert.ok(rawAText.startsWith('I (1) boot: RX ready'), `A 按 rawByteOffset 读回应以该行开头: ${JSON.stringify(rawAText)}`);
+  assert.ok(rawAText.startsWith('I (1) boot: RX ready'), `A 按 raw byteOffset 读回应以该行开头: ${JSON.stringify(rawAText)}`);
   assert.match(rawAText, /tail/, '从行首偏移读到该行及其后续字节');
 
   // B：跨帧断行 + UTF-8 码点跨帧切分（Buffer 级切块）→ rawByteOffset 仍精确到行首源字节。
@@ -526,10 +530,10 @@ test('R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨�
     await wait(8);
   }
   const bootB = await waitUntil(async () => (await stack.timelineEvents('B')).find((event) => event.kind === 'boot') ?? null, 3000, 'B boot');
-  const refB = bootB.evidenceRefs[0];
+  const rawRefB = bootB.evidenceRefs.find((ref) => ref.kind === 'raw');
   const expectedB = Buffer.byteLength(prefixB, 'utf8');
-  assert.equal(refB.rawByteOffset, expectedB, `B rawByteOffset 应为 ${expectedB}（跨帧/多字节均按源字节计）`);
-  const rawB = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: b.id, byteOffset: refB.rawByteOffset, maxBytes: 128 });
+  assert.equal(rawRefB.byteOffset, expectedB, `B raw byteOffset 应为 ${expectedB}（跨帧/多字节均按源字节计）`);
+  const rawB = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: b.id, byteOffset: rawRefB.byteOffset, maxBytes: 128 });
   assert.equal(rawB.isError, undefined, JSON.stringify(rawB));
   const rawBText = Buffer.from(rawB.payload.bytes, 'base64').toString('utf8');
   assert.ok(rawBText.startsWith('I (1) boot: RX ready after split'), `B 读回内容应以该行开头: ${JSON.stringify(rawBText)}`);
@@ -542,15 +546,15 @@ test('R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨�
   const transportC = stack.latestTransport();
   transportC.emitData('I (1) boot: RX ready\r\n中文尾行\r\n');
   const bootC = await waitUntil(async () => (await stack.timelineEvents('C')).find((event) => event.kind === 'boot') ?? null, 3000, 'C boot');
-  const refC = bootC.evidenceRefs[0];
-  assert.equal(refC.rawByteOffset, 0);
-  const rawC = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: c.id, byteOffset: refC.rawByteOffset, maxBytes: 128 });
+  const rawRefC = bootC.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.equal(rawRefC.byteOffset, 0);
+  const rawC = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: c.id, byteOffset: rawRefC.byteOffset, maxBytes: 128 });
   const rawCText = Buffer.from(rawC.payload.bytes, 'base64').toString('utf8');
   assert.ok(rawCText.startsWith('I (1) boot: RX ready'), 'C 按 rawByteOffset=0 读回以 boot 行开头');
   assert.ok(rawCText.includes('中文尾行'), 'C 读回包含同一帧后续行');
 
-  // 归档路径：EvidenceRef.offsetBytes 读回的归档内容仍需包含该 boot 行。
-  const archiveA = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: a.id, offsetBytes: refA.offsetBytes, maxBytes: 4096 });
+  // 归档路径：log evidenceRef.offsetBytes 读回的归档内容仍需包含该 boot 行。
+  const archiveA = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: a.id, offsetBytes: logRefA.offsetBytes, maxBytes: 4096 });
   assert.equal(archiveA.isError, undefined, JSON.stringify(archiveA));
   const archiveTextA = Buffer.from(archiveA.payload.bytes, 'base64').toString('utf8');
   assert.match(archiveTextA, /RX ready/);
@@ -670,9 +674,11 @@ test('R4-01 B4 会话 open 期间到达的启动日志进入时间线：online�
   assert.equal(cycleA.boot, true);
   assert.equal(cycleA.bootEpoch, 1);
   assert.equal(reportA.unverified.some((entry) => entry.kind === 'boot-cycle' && entry.reason === 'boot-log-missing'), false);
-  assert.equal(bootA.evidenceRefs[0].lineCursor, 1);
-  assert.equal(bootA.evidenceRefs[0].rawByteOffset, 0);
-  assert.equal(bootA.evidenceRefs[0].sessionId, a.id);
+  const bootLogRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'log');
+  const bootRawRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.equal(bootLogRefA.lineCursor, 1);
+  assert.equal(bootRawRefA.byteOffset, 0);
+  assert.equal(bootLogRefA.sessionId, a.id);
 
   // B：open 期间同一帧多行（boot 为第 2 行），open 后再来一行 boot → 同一 bootEpoch 只记一条，且按行首字节偏移引用。
   stack.onOpenEmit = 'noise-line\r\nI (2) boot: RX ready\r\nmore-after\r\n';
@@ -683,9 +689,11 @@ test('R4-01 B4 会话 open 期间到达的启动日志进入时间线：online�
   const reportB = await stack.report(PROJECT, { stableId: 'B' });
   assert.deepEqual(reportB.events.map((event) => event.kind), ['online', 'boot'], '同一 bootEpoch 不重复记 boot');
   const bootB = reportB.events.find((event) => event.kind === 'boot');
-  assert.equal(bootB.evidenceRefs[0].lineCursor, 2);
-  assert.equal(bootB.evidenceRefs[0].rawByteOffset, Buffer.byteLength('noise-line\r\n', 'utf8'));
-  assert.equal(bootB.evidenceRefs[0].sessionId, b.id);
+  const bootLogRefB = bootB.evidenceRefs.find((ref) => ref.kind === 'log');
+  const bootRawRefB = bootB.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.equal(bootLogRefB.lineCursor, 2);
+  assert.equal(bootRawRefB.byteOffset, Buffer.byteLength('noise-line\r\n', 'utf8'));
+  assert.equal(bootLogRefB.sessionId, b.id);
   assert.equal(reportB.cycles.items[0].boot, true);
   assert.equal(reportB.unverified.some((entry) => entry.kind === 'boot-cycle'), false);
 
@@ -1121,8 +1129,30 @@ test('R10-01 非阻断#7 启动证据判据收紧：普通应用日志提及 boo
     port: 'COM7',
     bootEpoch: 1,
     evidenceRefs: [
-      { sessionId: 'sess-1', at: iso(baseAt + index * 1000), source: 'serial', lineCursor: index * 2 + 1 },
-      { sessionId: 'sess-1', at: iso(baseAt + index * 1000), source: 'serial', lineCursor: index * 2 + 2 },
+      {
+        kind: 'log',
+        archiveId: 'arc_test_rework',
+        channelId: 'sess-1:serial',
+        sessionId: 'sess-1',
+        source: 'serial',
+        lineCursor: index * 2 + 1,
+        offsetBytes: index * 40,
+        length: 20,
+        sha256: 'a'.repeat(64),
+        at: baseAt + index * 1000,
+      },
+      {
+        kind: 'log',
+        archiveId: 'arc_test_rework',
+        channelId: 'sess-1:serial',
+        sessionId: 'sess-1',
+        source: 'serial',
+        lineCursor: index * 2 + 2,
+        offsetBytes: index * 40 + 20,
+        length: 20,
+        sha256: 'b'.repeat(64),
+        at: baseAt + index * 1000,
+      },
     ],
     validity: 'observed',
   }));

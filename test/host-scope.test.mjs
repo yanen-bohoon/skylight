@@ -8,7 +8,7 @@ import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
 import { createHostServer } from '../host/host-server.js';
 import { ENDPOINTS, SCOPE_REQUIRED_CODE, TOKEN_HEADER } from '../host/protocol.js';
 import { createActionDispatcher } from '../host/actions.js';
-import { SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
 
 /**
  * U7 契约 §4.1 K3 + §9.1 第 12 条：payload 里的 `scope`/`projectKey` **只是提示**。
@@ -391,7 +391,7 @@ const callPrune = (dispatcher, token, params) => dispatcher.dispatch(
 test('scope 3: logs.prune cannot cross projects', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-prune-'));
   try {
-    const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => PRUNE_NOW, compressOnClose: false });
     const ownDir = await seedPrunableDir(archive, { projectKey: 'C:/work/a', sessionId: 'serial-log-a' });
     const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
     const { registry, token } = registered('C:/work/a', 'cli');
@@ -428,7 +428,7 @@ test('scope 3: logs.prune cannot cross projects', async () => {
 test('scope 4: root token must pass an explicit projectKey; missing/blank/uncategorized are rejected', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-root-'));
   try {
-    const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => PRUNE_NOW, compressOnClose: false });
     const uncategorizedDir = await seedPrunableDir(archive, { projectKey: 'uncategorized', sessionId: 'serial-log-u' });
     const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
     const { registry } = registered('C:/work/a');

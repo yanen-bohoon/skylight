@@ -17,9 +17,9 @@ import {
   DISPLAY_PENDING_MAX_BYTES,
   DISPLAY_PENDING_MAX_LINES,
   DISPLAY_SOCKET_HIGH_WATERMARK_BYTES,
-  registerSerialLogStream,
+  registerChannelStream,
 } from '../host/stream.js';
-import { SERIAL_LOG_STREAM_PATH } from '../host/stream-paths.js';
+import { CHANNEL_STREAM_PATH } from '../host/stream-paths.js';
 
 const TOTAL_LINES = Number(process.argv[2] ?? 30000);
 const LINE_CHARS = Number(process.argv[3] ?? 80);
@@ -131,7 +131,7 @@ try {
     now: () => NOW,
   });
   await session.open();
-  registerSerialLogStream({
+  registerChannelStream({
     webServer: { registerUpgrade: (route) => { routes.push(route); return () => {}; } },
     connection: { admitConnection: () => ({ peer: { id: 'bench' }, release: () => {} }) },
     service: { subscribe: (sessionId, listener) => session.subscribe(listener) },
@@ -140,7 +140,7 @@ try {
     flushPollMs: 5,
   });
   await routes[0].handler(
-    { url: `${SERIAL_LOG_STREAM_PATH}?devSessionId=${SESSION_ID}` },
+    { url: `${CHANNEL_STREAM_PATH}?devSessionId=${SESSION_ID}` },
     { write() {}, once() {}, destroy() {} },
     Buffer.alloc(0),
   );

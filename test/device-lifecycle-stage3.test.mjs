@@ -398,7 +398,8 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证�
   for (const boot of bootEvents) {
     assert.equal(boot.validity, 'observed');
     assert.equal(boot.evidenceRefs.length >= 1, true);
-    const ref = boot.evidenceRefs[0];
+    const ref = boot.evidenceRefs.find((item) => item.kind === 'log');
+    assert.ok(ref, 'boot 需要 log evidenceRef');
     assert.equal(ref.sessionId, id);
     assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true, 'boot 行游标可回溯');
     assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true, 'boot 字节偏移可回溯');
@@ -408,30 +409,33 @@ test('S3-01 长休眠跨周期：300s 深睡 × 3s 在线 × 4 次设备侧证�
   for (const sleep of sleepEvents) {
     assert.equal(sleep.validity, 'observed');
     assert.equal(sleep.evidenceRefs.length >= 1, true);
-    const ref = sleep.evidenceRefs[0];
-    assert.equal(ref.sessionId, id);
-    assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true);
-    assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true);
-    assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
+    const logRef = sleep.evidenceRefs.find((item) => item.kind === 'log');
+    const rawRef = sleep.evidenceRefs.find((item) => item.kind === 'raw');
+    assert.ok(logRef && rawRef, 'sleep 需要 log/raw evidenceRef');
+    assert.equal(logRef.sessionId, id);
+    assert.equal(Number.isInteger(logRef.lineCursor) && logRef.lineCursor >= 1, true);
+    assert.equal(Number.isInteger(logRef.offsetBytes) && logRef.offsetBytes >= 0, true);
+    assert.equal(Number.isInteger(rawRef.byteOffset) && rawRef.byteOffset >= 0, true);
   }
   const wakeEvents = events.filter((event) => event.kind === 'wake-boot');
   assert.equal(wakeEvents.length, 4);
   for (const wake of wakeEvents) {
     assert.equal(wake.validity, 'observed');
     assert.equal(wake.evidenceRefs.length >= 1, true);
-    const ref = wake.evidenceRefs[0];
-    assert.equal(ref.sessionId, id);
-    assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
+    const rawRef = wake.evidenceRefs.find((item) => item.kind === 'raw');
+    assert.ok(rawRef, 'wake 需要 raw evidenceRef');
+    assert.equal(rawRef.sessionId, id);
+    assert.equal(Number.isInteger(rawRef.byteOffset) && rawRef.byteOffset >= 0, true);
   }
-  // 设备侧证据可回溯到原始行/字节：按 sleep-enter / wake-boot ref 读回 raw.bin 内容。
-  const sleepRef = sleepEvents[0].evidenceRefs[0];
-  const sleepRaw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: id, byteOffset: sleepRef.rawByteOffset, maxBytes: 128 });
+  // 设备侧证据可回溯到原始行/字节：按 sleep-enter / wake-boot raw ref 读回 raw.bin 内容。
+  const sleepRef = sleepEvents[0].evidenceRefs.find((item) => item.kind === 'raw');
+  const sleepRaw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: id, byteOffset: sleepRef.byteOffset, maxBytes: 128 });
   assert.equal(sleepRaw.payload.ok, true);
-  assert.ok(Buffer.from(sleepRaw.payload.bytes, 'base64').toString('utf8').startsWith('I (2900) deep_sleep: Entering deep sleep'), 'sleep-enter 行可按 rawByteOffset 回读');
-  const wakeRef = wakeEvents[0].evidenceRefs[0];
-  const wakeRaw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: id, byteOffset: wakeRef.rawByteOffset, maxBytes: 128 });
+  assert.ok(Buffer.from(sleepRaw.payload.bytes, 'base64').toString('utf8').startsWith('I (2900) deep_sleep: Entering deep sleep'), 'sleep-enter 行可按 raw byteOffset 回读');
+  const wakeRef = wakeEvents[0].evidenceRefs.find((item) => item.kind === 'raw');
+  const wakeRaw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: id, byteOffset: wakeRef.byteOffset, maxBytes: 128 });
   assert.equal(wakeRaw.payload.ok, true);
-  assert.ok(Buffer.from(wakeRaw.payload.bytes, 'base64').toString('utf8').startsWith('rst:0x5 (DEEPSLEEP_RESET)'), 'wake-boot 行可按 rawByteOffset 回读');
+  assert.ok(Buffer.from(wakeRaw.payload.bytes, 'base64').toString('utf8').startsWith('rst:0x5 (DEEPSLEEP_RESET)'), 'wake-boot 行可按 raw byteOffset 回读');
 
   const completed = report.cycles.items.filter((item) => item.complete);
   assert.equal(completed.length, 3);
@@ -716,14 +720,16 @@ test('S3-04 关键字等待：行游标/上下文/断线续等/丢行缺口/超�
   assert.equal(badRpc.ok, false);
   assert.equal(badRpc.error.code, 'session/validation-failed');
 
-  // 按 EvidenceRef 取回归档行/字节：boot 事件的 offsetBytes 与 rawByteOffset。
+  // 按 EvidenceRef 取回归档行/字节：log 引用的 offsetBytes 与 raw 引用的 byteOffset。
   const report = await stack.report(PROJECT, { stableId: 'A' });
   const bootEvent = report.events.find((event) => event.kind === 'boot');
   assert.ok(bootEvent, '缺少 boot 事件');
-  const ref = bootEvent.evidenceRefs[0];
+  const ref = bootEvent.evidenceRefs.find((item) => item.kind === 'log');
+  const rawRef = bootEvent.evidenceRefs.find((item) => item.kind === 'raw');
+  assert.ok(ref && rawRef, 'boot 需要 log/raw evidenceRef');
   assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true);
   assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true);
-  assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
+  assert.equal(Number.isInteger(rawRef.byteOffset) && rawRef.byteOffset >= 0, true);
   const closed = await stack.callMcp(PROJECT, 'serial_close', { devSessionId: a.id });
   assert.equal(closed.payload.ok, true, JSON.stringify(closed));
   await waitUntil(async () => {
@@ -742,14 +748,14 @@ test('S3-04 关键字等待：行游标/上下文/断线续等/丢行缺口/超�
   assert.equal(rawAll.isError, undefined, JSON.stringify(rawAll));
   assert.equal(rawAll.payload.ok, true);
   assert.equal(typeof rawAll.payload.bytes === 'string' && rawAll.payload.bytes.length > 0, true, '原始字节可按偏移取回');
-  // B2：EvidenceRef.rawByteOffset 是该行原始 RX 字节起始偏移；按它取回的内容必须以该行文本开头。
+  // B2：raw evidenceRef.byteOffset 是该行原始 RX 字节起始偏移；按它取回的内容必须以该行文本开头。
   const rawAtRef = await stack.callMcp(PROJECT, 'serial_raw_read', {
-    devSessionId: a.id, byteOffset: ref.rawByteOffset, maxBytes: 256,
+    devSessionId: a.id, byteOffset: rawRef.byteOffset, maxBytes: 256,
   });
   assert.equal(rawAtRef.isError, undefined, JSON.stringify(rawAtRef));
   assert.equal(rawAtRef.payload.ok, true);
   const rawAtRefText = Buffer.from(rawAtRef.payload.bytes, 'base64').toString('utf8');
-  assert.ok(rawAtRefText.startsWith('I (1) boot: RX ready'), `按 rawByteOffset 读回应以 boot 行开头: ${JSON.stringify(rawAtRefText)}`);
+  assert.ok(rawAtRefText.startsWith('I (1) boot: RX ready'), `按 raw byteOffset 读回应以 boot 行开头: ${JSON.stringify(rawAtRefText)}`);
 });
 
 test('S3-05 多设备关联观察：≤8 设备独立时间线、项目隔离无串扰、超限如实拒绝', async (t) => {

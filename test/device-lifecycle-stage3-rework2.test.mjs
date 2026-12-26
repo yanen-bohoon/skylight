@@ -416,18 +416,22 @@ test('R2-02 sleep-enter + offline + DEEPSLEEP_RESET：同端口与跨端口迁�
       assert.equal(String(migrated.toPort).toUpperCase(), 'COM12');
       assert.equal(migrated.details?.wakeup, false, '迁移事件本身不直接计醒，唤醒由同日时间线 wake-boot 证据推导');
     }
-    // 证据引用可回溯：sleep-enter / wake-boot 均可按 rawByteOffset 与归档 offsetBytes 读回原始文本。
-    const sleepRef = report.events.find((event) => event.kind === 'sleep-enter').evidenceRefs[0];
-    const wakeRef = wakeEvent.evidenceRefs[0];
-    for (const [ref, expected] of [[sleepRef, 'Entering deep sleep'], [wakeRef, 'DEEPSLEEP_RESET']]) {
-      assert.equal(ref.sessionId, opened.id);
-      assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true);
-      assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true);
-      assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
-      const raw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: opened.id, byteOffset: ref.rawByteOffset, maxBytes: 160 });
+    // 证据引用可回溯：sleep-enter / wake-boot 的 log 引用按 offsetBytes、raw 引用按 byteOffset 读回原文。
+    for (const [event, expected] of [
+      [report.events.find((item) => item.kind === 'sleep-enter'), 'Entering deep sleep'],
+      [wakeEvent, 'DEEPSLEEP_RESET'],
+    ]) {
+      const logRef = event.evidenceRefs.find((ref) => ref.kind === 'log');
+      const rawRef = event.evidenceRefs.find((ref) => ref.kind === 'raw');
+      assert.ok(logRef && rawRef, '需要 log/raw 两条单形状引用');
+      assert.equal(logRef.sessionId, opened.id);
+      assert.equal(Number.isInteger(logRef.lineCursor) && logRef.lineCursor >= 1, true);
+      assert.equal(Number.isInteger(logRef.offsetBytes) && logRef.offsetBytes >= 0, true);
+      assert.equal(Number.isInteger(rawRef.byteOffset) && rawRef.byteOffset >= 0, true);
+      const raw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: opened.id, byteOffset: rawRef.byteOffset, maxBytes: 160 });
       assert.equal(raw.payload.ok, true);
       assert.match(Buffer.from(raw.payload.bytes, 'base64').toString('utf8'), new RegExp(expected));
-      const archive = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: opened.id, offsetBytes: ref.offsetBytes, maxBytes: 4096 });
+      const archive = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: opened.id, offsetBytes: logRef.offsetBytes, maxBytes: 4096 });
       assert.equal(archive.payload.ok, true);
       assert.match(Buffer.from(archive.payload.bytes, 'base64').toString('utf8'), new RegExp(expected));
     }
@@ -718,7 +722,16 @@ test('R2-06 >200 条 FlashRecord 时 flashes 截断到 200 且 flashesTruncated:
     bootEpoch: 1,
     validity: 'observed',
     evidenceRefs: Array.from({ length: 4 }, (_, k) => ({
-      sessionId: 's1', at: iso(1_800_000_000_000 + index * 1000 + k), lineCursor: index * 10 + k,
+      kind: 'log',
+      archiveId: 'arc_test_rework2',
+      channelId: 's1:serial',
+      sessionId: 's1',
+      source: 'serial',
+      at: 1_800_000_000_000 + index * 1000 + k,
+      lineCursor: index * 10 + k,
+      offsetBytes: index * 400 + k * 100,
+      length: 40,
+      sha256: 'c'.repeat(64),
     })),
   }));
   const evidence = new DeviceEvidenceService({

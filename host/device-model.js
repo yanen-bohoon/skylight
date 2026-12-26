@@ -39,6 +39,8 @@ import {
   CHANNEL_REACHABILITY,
   ENDPOINT_BINDING,
   ENDPOINT_KINDS as CONTRACT_ENDPOINT_KINDS,
+  EVIDENCE_REF_KINDS as CONTRACT_EVIDENCE_REF_KINDS,
+  createChannelEvidenceRef,
 } from './devsession-contract.js';
 
 /** Endpoint 种类与冻结契约共用同一份（serial/ssh/probe/flash），不再维护第二张枚举。 */
@@ -110,8 +112,8 @@ export const RUN_OUTCOMES = Object.freeze([
   'unknown',
 ]);
 
-/** 证据引用的种类：只允许既有日志与 raw 游标。 */
-export const EVIDENCE_REF_KINDS = Object.freeze(['log', 'raw']);
+/** 证据引用的种类：与 RFC §3.5 冻结契约共用同一份（log / raw）。 */
+export const EVIDENCE_REF_KINDS = CONTRACT_EVIDENCE_REF_KINDS;
 
 /**
  * Device.identityEvidence 允许的种类。
@@ -322,54 +324,23 @@ export function createEndpoint({
 }
 
 /**
- * 证据引用：只指向既有日志/raw 游标。
+ * 证据引用：统一 `log`/`raw` 唯一形状（RFC §3.5）。
  *
- * - `log`：`{ kind:'log', sessionId, offsetBytes, directoryName? }`，来自 `logs.read`
- *   的 `nextOffsetBytes`；
- * - `raw`：`{ kind:'raw', sessionId, byteOffset }`，来自 `serial.raw.read` 的
- *   `nextOffset`（raw.bin 文件偏移）。
+ * - `log`：`{ kind:'log', archiveId, channelId, sessionId, source, lineCursor, offsetBytes,
+ *   length, sha256, at, directoryName? }`，来自 `lines.ndjson(.gz)` 行归档；
+ * - `raw`：`{ kind:'raw', archiveId, channelId, sessionId, source, byteOffset, length,
+ *   sha256, at }`，来自 `raw.bin` 字节归档。
  *
- * 不接受路径字段；`sessionId` 的安全字符集由 `host/device-service.js` 用归档层自己的
- * `isSafeLogSegment` 再验一次（本模块是 L0，不能 import 归档层）。
+ * 构造与校验与 `DeviceTimeline` / `DeviceEvidenceService` 共用 `devsession-contract.js` 的
+ * 同一份实现（`createChannelEvidenceRef` / `evidenceRefProblem`）；旧双形状（同一对象上
+ * `offsetBytes` + `rawByteOffset`）已删除。不接受路径字段或整屏 ANSI。
  */
-export function createEvidenceRef({ kind, sessionId, offsetBytes, byteOffset, directoryName = null, at = null } = {}) {
-  if (!EVIDENCE_REF_KINDS.includes(kind)) {
-    throw new DeviceModelError('device/evidence-invalid', `evidence.kind 必须是 ${EVIDENCE_REF_KINDS.join(' / ')} 之一`);
+export function createEvidenceRef(input = {}) {
+  try {
+    return createChannelEvidenceRef(input);
+  } catch (error) {
+    throw new DeviceModelError('device/evidence-invalid', error instanceof Error ? error.message : String(error));
   }
-  const id = cleanText(sessionId, 'evidence.sessionId');
-  if (PATH_SEPARATOR.test(id)) {
-    throw new DeviceModelError('device/evidence-invalid', 'evidence.sessionId 不能包含路径分隔符');
-  }
-  let directory = null;
-  if (directoryName !== null && directoryName !== undefined) {
-    directory = cleanText(directoryName, 'evidence.directoryName');
-    if (PATH_SEPARATOR.test(directory)) {
-      throw new DeviceModelError('device/evidence-invalid', 'evidence.directoryName 不能包含路径分隔符');
-    }
-  }
-  if (kind === 'log') {
-    if (byteOffset !== undefined && byteOffset !== null) {
-      throw new DeviceModelError('device/evidence-invalid', 'log 证据不接受 byteOffset');
-    }
-    const offset = offsetBytes === undefined || offsetBytes === null ? 0 : offsetBytes;
-    return Object.freeze({
-      kind,
-      sessionId: id,
-      offsetBytes: assertNonNegativeInteger(offset, 'evidence.offsetBytes'),
-      ...directory === null ? {} : { directoryName: directory },
-      ...at === null ? {} : { at: assertNonNegativeInteger(at, 'evidence.at') },
-    });
-  }
-  if (offsetBytes !== undefined && offsetBytes !== null) {
-    throw new DeviceModelError('device/evidence-invalid', 'raw 证据不接受 offsetBytes');
-  }
-  const offset = byteOffset === undefined || byteOffset === null ? 0 : byteOffset;
-  return Object.freeze({
-    kind,
-    sessionId: id,
-    byteOffset: assertNonNegativeInteger(offset, 'evidence.byteOffset'),
-    ...at === null ? {} : { at: assertNonNegativeInteger(at, 'evidence.at') },
-  });
 }
 
 /**
@@ -411,7 +382,7 @@ export function createRun({
     startedAt: assertNonNegativeInteger(startedAt, 'startedAt'),
     bootEpoch: assertNonNegativeInteger(bootEpoch, 'bootEpoch'),
     outcome,
-    evidenceRefs: freezeList(evidenceRefs.map((ref) => createEvidenceRef(ref))),
+    evidenceRefs: freezeList(evidenceRefs.map((ref) => createEvidenceRef({ projectKey: project, ...ref }))),
     sessionId: optionalText(sessionId, 'sessionId'),
     endedAt: endedAt === null ? null : assertNonNegativeInteger(endedAt, 'endedAt'),
   });

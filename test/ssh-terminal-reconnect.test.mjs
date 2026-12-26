@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { TerminalScreen } from '../host/terminal-screen.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
-import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh-terminal-stream.js';
+import { registerChannelStream, CHANNEL_STREAM_PATH } from '../host/stream.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
@@ -295,7 +295,7 @@ async function createStreamHarness() {
       return () => {};
     },
   };
-  const cleanup = registerSshTerminalStream({
+  const cleanup = registerChannelStream({
     webServer,
     connection: { admitConnection: () => ({ peer: {}, release: () => {} }) },
     service,
@@ -336,7 +336,7 @@ test('ssh terminal stream: screen-capable reconnect gets the snapshot and no raw
   h.fake.transports[0].emitData('dev@buildbox:~$ prior');
   const ws = await connect(
     h.routes,
-    `${SSH_TERMINAL_STREAM_PATH}?devSessionId=${h.session.id}&screen=1&projectKey=proj-a`,
+    `${CHANNEL_STREAM_PATH}?devSessionId=${h.session.id}&screen=1&projectKey=proj-a`,
   );
   await waitFor(() => ws.sent.some((payload) => {
     try {
@@ -368,7 +368,7 @@ test('ssh terminal stream: screen-capable reconnect gets the snapshot and no raw
 test('ssh terminal stream: legacy subscriber still receives bounded raw replay and ignores the screen frame', async () => {
   const h = await createStreamHarness();
   h.fake.transports[0].emitData('legacy-replay');
-  const ws = await connect(h.routes, `${SSH_TERMINAL_STREAM_PATH}?devSessionId=${h.session.id}&projectKey=proj-a`);
+  const ws = await connect(h.routes, `${CHANNEL_STREAM_PATH}?devSessionId=${h.session.id}&projectKey=proj-a`);
   const ready = JSON.parse(ws.sent[0]);
   assert.equal(ready.type, 'ready');
   const binaryFrames = () => ws.sent.filter((payload) => Buffer.isBuffer(payload));

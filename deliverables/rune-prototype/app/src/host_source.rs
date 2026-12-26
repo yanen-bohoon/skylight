@@ -993,7 +993,7 @@ fn start_pty(
                 continue;
             };
             let path = format!(
-                "/serialLog/ssh/terminal/stream?screen=1&devSessionId={}&token={}",
+                "/channel/stream?screen=1&devSessionId={}&token={}",
                 percent(&id),
                 percent(&ep.token)
             );
@@ -1678,7 +1678,7 @@ fn start_log(
             }
             connection += 1;
             let path = format!(
-                "/serialLog/stream?devSessionId={}&token={}",
+                "/channel/stream?devSessionId={}&token={}",
                 percent(&session_id),
                 percent(&token)
             );

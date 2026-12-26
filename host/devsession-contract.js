@@ -303,12 +303,74 @@ export function eventShapeProblem(record) {
 /** 宿主绝对路径（RFC §3.5：evidenceRef 永不出现宿主绝对路径）。 */
 const ABSOLUTE_PATH_PATTERN = /^(?:[A-Za-z]:[\\/]|\\\\|\/(?:home|mnt|tmp|var|Users|opt)\/)/;
 
+/** 证据引用里永不出现的字段：路径、整屏 ANSI、原始字节/大块内容。 */
+const FORBIDDEN_EVIDENCE_KEYS = Object.freeze([
+  'path', 'ansi', 'screen', 'bytes', 'rawBytes', 'data', 'chunk', 'content',
+]);
+
+/** 空区间的摘要（RFC §3.5 要求 sha256 字段恒为可验证的 64 位 hex 摘要）。 */
+export const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+
+/** 纯 JS 128-bit cyrb128 摘要：确定性、零 Node 内置依赖（L0 可运行）。 */
+function opaqueDigest(text) {
+  let h1 = 1779033703;
+  let h2 = 3144134277;
+  let h3 = 1013904242;
+  let h4 = 2773480762;
+  for (let i = 0; i < text.length; i += 1) {
+    const k = text.charCodeAt(i);
+    h1 = h2 ^ Math.imul(h1 ^ k, 597399067);
+    h2 = h3 ^ Math.imul(h2 ^ k, 2869860233);
+    h3 = h4 ^ Math.imul(h3 ^ k, 951274213);
+    h4 = h1 ^ Math.imul(h4 ^ k, 2716044179);
+  }
+  h1 = Math.imul(h3 ^ (h1 >>> 18), 597399067);
+  h2 = Math.imul(h4 ^ (h2 >>> 22), 2869860233);
+  h3 = Math.imul(h1 ^ (h3 >>> 17), 951274213);
+  h4 = Math.imul(h2 ^ (h4 >>> 19), 2716044179);
+  const hex = (n) => (n >>> 0).toString(16).padStart(8, '0');
+  return `${hex(h1)}${hex(h2)}${hex(h3)}${hex(h4)}`;
+}
+
 /**
- * 统一 evidenceRef（RFC §3.5）：kind 只有 log/raw。
- * log 用 lineCursor/offsetBytes；raw 用 byteOffset（原 rawByteOffset 统一为此名）。
- * 禁止宿主绝对路径、整屏 ANSI、原始字节内容与跨 kind 字段。
+ * 不透明归档标识（RFC §3.5）：由 `projectKey + devSessionId + channelId + generation` 派生。
+ * 永不包含宿主绝对路径或可读目录名。
  */
-export function evidenceRefProblem(ref) {
+export function deriveArchiveId({ projectKey = '', devSessionId = '', channelId = '', generation = 0 } = {}) {
+  const canonical = JSON.stringify([
+    String(projectKey ?? ''),
+    String(devSessionId ?? ''),
+    String(channelId ?? ''),
+    Number.isInteger(generation) ? generation : 0,
+  ]);
+  return `arc_${opaqueDigest(canonical)}`;
+}
+
+/** 未显式给 channelId 时的确定性通道名：与 SessionRegistry 的 `${devSessionId}:${role}` 同式。 */
+export function defaultChannelIdOf(sessionId, source = 'serial') {
+  const role = source === 'ssh' ? 'ssh' : source === 'debug' ? 'debug' : 'serial';
+  return `${String(sessionId ?? '')}:${role}`;
+}
+
+const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,255}$/;
+const safeOpaqueSegment = (value) => typeof value === 'string'
+  && value.length > 0
+  && SAFE_SEGMENT_PATTERN.test(value)
+  && !value.includes('..')
+  && !ABSOLUTE_PATH_PATTERN.test(value);
+
+/** evidenceRef.at：epoch ms 非负整数或可解析 ISO 时间，统一归一化为 epoch ms 整数。 */
+export function normalizeEvidenceAt(value) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
+  }
+  return null;
+}
+
+function evidenceRefFieldsProblem(ref) {
   if (ref === null || typeof ref !== 'object' || Array.isArray(ref)) return 'evidenceRef must be an object';
   if (!EVIDENCE_REF_KINDS.includes(ref.kind)) {
     return `evidenceRef.kind must be one of ${EVIDENCE_REF_KINDS.join('/')}`;
@@ -317,26 +379,179 @@ export function evidenceRefProblem(ref) {
     if (typeof value === 'string' && ABSOLUTE_PATH_PATTERN.test(value)) {
       return `evidenceRef.${key} must not be a host absolute path`;
     }
+    if (FORBIDDEN_EVIDENCE_KEYS.includes(key) && value !== undefined) {
+      return `evidenceRef must not carry ${key}`;
+    }
+  }
+  const requires = ['archiveId', 'channelId', 'sessionId', 'source'];
+  for (const key of requires) {
+    if (typeof ref[key] !== 'string' || ref[key].length === 0) {
+      return `${ref.kind} evidenceRef requires ${key}`;
+    }
+  }
+  for (const key of ['archiveId', 'channelId', 'sessionId']) {
+    if (!safeOpaqueSegment(ref[key])) {
+      return `evidenceRef.${key} must be an opaque identifier (no paths or whitespace)`;
+    }
+  }
+  if (typeof ref.sha256 !== 'string' || ref.sha256.length === 0) {
+    return `${ref.kind} evidenceRef requires sha256`;
+  }
+  if (normalizeEvidenceAt(ref.at) === null) return `${ref.kind} evidenceRef requires at`;
+  if (ref.directoryName !== undefined && !safeOpaqueSegment(ref.directoryName)) {
+    return 'evidenceRef.directoryName must be an opaque identifier (no paths or whitespace)';
   }
   if (ref.kind === 'log') {
     if ('byteOffset' in ref || 'rawByteOffset' in ref) return 'log evidenceRef must not carry byteOffset/rawByteOffset';
-    for (const key of ['archiveId', 'channelId', 'sessionId', 'source']) {
-      if (typeof ref[key] !== 'string' || ref[key].length === 0) {
-        return `log evidenceRef requires ${key}`;
-      }
-    }
     if (!Number.isInteger(ref.lineCursor) || ref.lineCursor < 0) return 'log evidenceRef requires lineCursor';
+    if (!Number.isInteger(ref.offsetBytes) || ref.offsetBytes < 0) return 'log evidenceRef requires offsetBytes';
+    if (!Number.isInteger(ref.length) || ref.length < 0) return 'log evidenceRef requires length';
     return null;
   }
   // kind === 'raw'
-  if ('offsetBytes' in ref || 'lineCursor' in ref) return 'raw evidenceRef must not carry offsetBytes/lineCursor';
-  for (const key of ['archiveId', 'channelId', 'sessionId', 'source']) {
-    if (typeof ref[key] !== 'string' || ref[key].length === 0) {
-      return `raw evidenceRef requires ${key}`;
-    }
+  if ('offsetBytes' in ref || 'lineCursor' in ref || 'rawByteOffset' in ref) {
+    return 'raw evidenceRef must not carry offsetBytes/lineCursor/rawByteOffset';
   }
   if (!Number.isInteger(ref.byteOffset) || ref.byteOffset < 0) return 'raw evidenceRef requires byteOffset';
+  if (!Number.isInteger(ref.length) || ref.length < 0) return 'raw evidenceRef requires length';
   return null;
+}
+
+/**
+ * 统一 evidenceRef（RFC §3.5）：kind 只有 log/raw，两形共用同一构造与校验。
+ * - log：`archiveId/channelId/sessionId/source/lineCursor/offsetBytes/length/sha256/at`
+ * - raw：`archiveId/channelId/sessionId/source/byteOffset/length/sha256/at`
+ * 禁止宿主绝对路径、整屏 ANSI、原始字节内容与跨 kind 字段（旧双形状已删除）。
+ */
+export function evidenceRefProblem(ref) {
+  return evidenceRefFieldsProblem(ref);
+}
+
+/**
+ * 唯一构造器：Model / Timeline / Evidence / FlashRecord 共用这一份。
+ * 缺省的 archiveId/channelId 由 `projectKey + devSessionId + channelId + generation` 确定性派生，
+ * 调用方给的字段与禁止字段一律严格校验（失败抛 Error，不静默改写）。
+ */
+export function createChannelEvidenceRef(input = {}) {
+  if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+    throw new TypeError('evidenceRef input must be an object');
+  }
+  const kind = input.kind;
+  if (!EVIDENCE_REF_KINDS.includes(kind)) {
+    throw new TypeError(`evidence kind must be one of ${EVIDENCE_REF_KINDS.join(' / ')}`);
+  }
+  for (const key of FORBIDDEN_EVIDENCE_KEYS) {
+    if (input[key] !== undefined) throw new TypeError(`evidenceRef must not carry ${key}`);
+  }
+  if (kind === 'log') {
+    if (input.byteOffset !== undefined && input.byteOffset !== null) throw new TypeError('log evidence must not carry byteOffset');
+    if (input.rawByteOffset !== undefined && input.rawByteOffset !== null) throw new TypeError('log evidence must not carry rawByteOffset');
+  } else {
+    if (input.offsetBytes !== undefined && input.offsetBytes !== null) throw new TypeError('raw evidence must not carry offsetBytes');
+    if (input.lineCursor !== undefined && input.lineCursor !== null) throw new TypeError('raw evidence must not carry lineCursor');
+    if (input.rawByteOffset !== undefined && input.rawByteOffset !== null) throw new TypeError('raw evidence must not carry rawByteOffset');
+  }
+  const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : '';
+  if (!safeOpaqueSegment(sessionId)) {
+    throw new TypeError('evidence.sessionId must be an opaque identifier without path separators');
+  }
+  const source = typeof input.source === 'string' && input.source.trim() !== ''
+    ? input.source.trim()
+    : 'serial';
+  const channelId = typeof input.channelId === 'string' && input.channelId.trim() !== ''
+    ? input.channelId.trim()
+    : defaultChannelIdOf(sessionId, source);
+  if (!safeOpaqueSegment(channelId)) {
+    throw new TypeError('evidence.channelId must be an opaque identifier without path separators');
+  }
+  const projectKey = typeof input.projectKey === 'string' ? input.projectKey : '';
+  const generation = Number.isInteger(input.generation) && input.generation >= 0 ? input.generation : 0;
+  const archiveId = typeof input.archiveId === 'string' && input.archiveId.trim() !== ''
+    ? input.archiveId.trim()
+    : deriveArchiveId({ projectKey, devSessionId: sessionId, channelId, generation });
+  if (!safeOpaqueSegment(archiveId)) {
+    throw new TypeError('evidence.archiveId must be an opaque identifier without path separators');
+  }
+  let directoryName = null;
+  if (input.directoryName !== undefined && input.directoryName !== null) {
+    directoryName = typeof input.directoryName === 'string' ? input.directoryName.trim() : '';
+    if (!safeOpaqueSegment(directoryName)) {
+      throw new TypeError('evidence.directoryName must be an opaque identifier without path separators');
+    }
+  }
+  const atRaw = input.at === undefined || input.at === null ? 0 : input.at;
+  const at = normalizeEvidenceAt(atRaw);
+  if (at === null) throw new TypeError('evidence.at must be a non-negative epoch ms or ISO timestamp');
+  const length = input.length === undefined || input.length === null ? 0 : input.length;
+  if (!Number.isInteger(length) || length < 0) throw new TypeError('evidence.length must be a non-negative integer');
+  const sha256 = typeof input.sha256 === 'string' && input.sha256 !== '' ? input.sha256 : EMPTY_SHA256;
+  const common = {
+    kind,
+    archiveId,
+    channelId,
+    sessionId,
+    source,
+  };
+  if (kind === 'log') {
+    const lineCursor = input.lineCursor === undefined || input.lineCursor === null ? 0 : input.lineCursor;
+    const offsetBytes = input.offsetBytes === undefined || input.offsetBytes === null ? 0 : input.offsetBytes;
+    if (!Number.isInteger(lineCursor) || lineCursor < 0) throw new TypeError('evidence.lineCursor must be a non-negative integer');
+    if (!Number.isInteger(offsetBytes) || offsetBytes < 0) throw new TypeError('evidence.offsetBytes must be a non-negative integer');
+    return Object.freeze({
+      ...common,
+      lineCursor,
+      offsetBytes,
+      length,
+      sha256,
+      at,
+      ...directoryName === null ? {} : { directoryName },
+    });
+  }
+  const byteOffset = input.byteOffset === undefined || input.byteOffset === null ? 0 : input.byteOffset;
+  if (!Number.isInteger(byteOffset) || byteOffset < 0) throw new TypeError('evidence.byteOffset must be a non-negative integer');
+  return Object.freeze({
+    ...common,
+    byteOffset,
+    length,
+    sha256,
+    at,
+    ...directoryName === null ? {} : { directoryName },
+  });
+}
+
+/**
+ * 归一化一个持久化/传入的 evidenceRef：只接受统一 log/raw 形状，旧双形状一律丢弃（null）。
+ * `at` 统一为 epoch ms 整数；其余字段原样保留（严格校验见 `evidenceRefProblem`）。
+ */
+export function normalizeEvidenceRef(ref) {
+  if (evidenceRefFieldsProblem(ref) !== null) return null;
+  const at = normalizeEvidenceAt(ref.at);
+  const common = {
+    kind: ref.kind,
+    archiveId: ref.archiveId,
+    channelId: ref.channelId,
+    sessionId: ref.sessionId,
+    source: ref.source,
+  };
+  if (ref.kind === 'log') {
+    return Object.freeze({
+      ...common,
+      lineCursor: ref.lineCursor,
+      offsetBytes: ref.offsetBytes,
+      length: ref.length,
+      sha256: ref.sha256,
+      at,
+      ...ref.directoryName === undefined ? {} : { directoryName: ref.directoryName },
+    });
+  }
+  return Object.freeze({
+    ...common,
+    byteOffset: ref.byteOffset,
+    length: ref.length,
+    sha256: ref.sha256,
+    at,
+    ...ref.directoryName === undefined ? {} : { directoryName: ref.directoryName },
+  });
 }
 
 /** generation 隔离（RFC §2.3）：incoming < current 即过期；> current 是协议错误。 */
