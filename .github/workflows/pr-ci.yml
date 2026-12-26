@@ -1,0 +1,188 @@
+name: PR CI
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  CI: 'true'
+  DSH_REAL_SERIAL_PORT: __SKYLIGHT_CI_NO_DEVICE__
+
+jobs:
+  node-product-regression:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Check whitespace diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+      - name: Pin yml attributes for runner checkout only
+        shell: bash
+        run: printf '\n*.yml text eol=lf\n' >> .git/info/attributes
+      - name: Verify required regression files exist and are non-empty
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            test/g5-mcp-dispatch-contract.test.mjs
+            test/mcp-proxy.test.mjs
+            test/mcp-face.test.mjs
+            test/debug-control-schema.test.mjs
+            test/g5-workspace-session.test.mjs
+            test/devsession-g1.test.mjs
+            test/project-isolation.test.mjs
+            test/g3-channel-archive.test.mjs
+            test/device-lifecycle-stage2.test.mjs
+            test/device-lifecycle-stage3.test.mjs
+            test/flash-tool.test.mjs
+            test/serial-service.test.mjs
+            test/real-ssh.test.mjs
+            test/ssh-bootstrap-service.test.mjs
+            test/ssh-command-guard-session.test.mjs
+            test/ssh-command-guard.test.mjs
+            test/ssh-connect.test.mjs
+            test/ssh-failure.test.mjs
+            test/ssh-key-store.test.mjs
+            test/ssh-profile-service.test.mjs
+            test/ssh-profile-store.test.mjs
+            test/ssh-pty-profile.test.mjs
+            test/ssh-pty.test.mjs
+            test/ssh-storage.test.mjs
+            test/ssh-terminal-archive-service.test.mjs
+            test/ssh-terminal-archive.test.mjs
+            test/ssh-terminal-real-pty.test.mjs
+            test/ssh-terminal-reconnect.test.mjs
+            test/ssh-terminal-rpc.test.mjs
+            test/ssh-terminal-service.test.mjs
+            test/ssh-terminal-session.test.mjs
+            test/ssh-terminal-stream.test.mjs
+            test/g4-control-authorization.test.mjs
+            test/g4-rework-boundaries.test.mjs
+            test/g5-evidence-and-writers.test.mjs
+            test/host-audit.test.mjs
+            test/host-migration.test.mjs
+            test/storage-root-migration.test.mjs
+            scripts/debug-five/budget.mjs
+          )
+          for file in "${required[@]}"; do
+            if ! test -s "$file"; then
+              echo "::error::required regression file missing or empty: $file" >&2
+              exit 1
+            fi
+          done
+          echo "verified ${#required[@]} required regression files"
+      - name: Run full test suite
+        shell: bash
+        run: npm test
+      - name: Run explicit critical domain regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --test-isolation=none \
+            test/g5-mcp-dispatch-contract.test.mjs \
+            test/mcp-proxy.test.mjs \
+            test/mcp-face.test.mjs \
+            test/debug-control-schema.test.mjs \
+            test/g5-workspace-session.test.mjs \
+            test/devsession-g1.test.mjs \
+            test/project-isolation.test.mjs \
+            test/g3-channel-archive.test.mjs \
+            test/device-lifecycle-stage2.test.mjs \
+            test/device-lifecycle-stage3.test.mjs \
+            test/flash-tool.test.mjs \
+            test/serial-service.test.mjs \
+            test/real-ssh.test.mjs \
+            test/ssh-bootstrap-service.test.mjs \
+            test/ssh-command-guard-session.test.mjs \
+            test/ssh-command-guard.test.mjs \
+            test/ssh-connect.test.mjs \
+            test/ssh-failure.test.mjs \
+            test/ssh-key-store.test.mjs \
+            test/ssh-profile-service.test.mjs \
+            test/ssh-profile-store.test.mjs \
+            test/ssh-pty-profile.test.mjs \
+            test/ssh-pty.test.mjs \
+            test/ssh-storage.test.mjs \
+            test/ssh-terminal-archive-service.test.mjs \
+            test/ssh-terminal-archive.test.mjs \
+            test/ssh-terminal-real-pty.test.mjs \
+            test/ssh-terminal-reconnect.test.mjs \
+            test/ssh-terminal-rpc.test.mjs \
+            test/ssh-terminal-service.test.mjs \
+            test/ssh-terminal-session.test.mjs \
+            test/ssh-terminal-stream.test.mjs \
+            test/g4-control-authorization.test.mjs \
+            test/g4-rework-boundaries.test.mjs \
+            test/g5-evidence-and-writers.test.mjs \
+            test/host-audit.test.mjs \
+            test/host-migration.test.mjs \
+            test/storage-root-migration.test.mjs
+      - name: Run debug-five gate tests
+        shell: bash
+        run: npm run test:debug-five
+
+  mcp-budget:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Verify and enforce MCP tool budget
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/debug-five/budget.mjs
+          out="$RUNNER_TEMP/mcp-budget.json"
+          node scripts/debug-five/budget.mjs --json > "$out"
+          node -e "const fs=require('fs'); const r=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); if(typeof r.totalBytes!=='number'||typeof r.limitBytes!=='number'){console.error('budget output missing numeric totalBytes/limitBytes'); process.exit(1);} if(r.tools!==17){console.error('unexpected MCP tool count:',r.tools,'!= 17'); process.exit(1);} if(!(r.totalBytes<=r.limitBytes)){console.error('MCP budget exceeded:',r.totalBytes,'>',r.limitBytes); process.exit(1);} console.log('MCP budget ok:',r.totalBytes,'<=',r.limitBytes,'tools=',r.tools);" "$out"
+
+  rune-cargo-test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify cargo is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo
+          cargo --version
+          rustc --version
+      - name: Prepare pinned Rune dependency snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f deliverables/rune-prototype/app/Cargo.toml
+          rune_dir="deliverables/rune-prototype/.rune"
+          rm -rf "$rune_dir"
+          git init "$rune_dir"
+          git -C "$rune_dir" fetch --depth 1 https://github.com/anomalyco/rune.git 7fca48d6336c57deee185f34d11bdedbe36d8d48
+          git -C "$rune_dir" checkout --detach FETCH_HEAD
+          test -s "$rune_dir/crates/rune/Cargo.toml"
+      - name: Run Rune cargo tests
+        shell: bash
+        run: cargo test --manifest-path deliverables/rune-prototype/app/Cargo.toml

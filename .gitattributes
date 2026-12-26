@@ -19,6 +19,7 @@ icon.svg text eol=lf
 *.txt text eol=lf
 *.json text eol=lf
 *.ps1 text eol=lf
+*.yml text eol=lf
 # 两张 png 是二进制图片：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
 *.png binary
 # U · 设备摘要栏移除证据的校验清单：无扩展名的纯文本，按 LF 钉住。
