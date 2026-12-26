@@ -21,9 +21,9 @@ test('package.json declares the Rune entry, exports, and files contract', () => 
   assert.equal(pkg.version, '0.5.0');
   assert.equal(pkg.type, 'module');
 
-  // B7 入口切换：正常启动是 Rune；Node 侧入口只剩 Host，不再有 Electron 壳。
   assert.equal(pkg.main, 'app/main.mjs');
   assert.equal(Object.hasOwn(pkg, 'build'), false, 'electron-builder 配置已随 B7 移除');
+  assert.equal(Object.hasOwn(pkg, 'dsh'), false, 'package.json 不得再声明 dsh 插件段');
 
   assert.deepEqual(pkg.exports, {
     './locale/*.json': './locale/*.json',
@@ -36,9 +36,12 @@ test('package.json declares the Rune entry, exports, and files contract', () => 
     'mcp',
     'scripts/serial-cli.mjs',
     'locale/*.json',
-    'docs',
     'icon.svg',
   ]);
+  for (const entry of pkg.files) {
+    const target = path.join(root, entry.split('*')[0]);
+    assert.ok(existsSync(target), `package.json files entry ${entry} must exist`);
+  }
 });
 
 test('B7: package scripts and files never lead back to the retired Electron frontend', () => {
@@ -67,7 +70,6 @@ test('B7: package scripts and files never lead back to the retired Electron fron
   assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'postinstall'), false, '不再有 electron postinstall');
   assert.equal(Object.hasOwn(pkg.scripts ?? {}, 'ensure-electron'), false, 'ensure-electron 已随 Electron 移除');
 
-  // Host 入口不得静态 import 壳，也不得再动态 import electron：B7 的安装产物不带 shell/ 与 client.js。
   const hostEntry = read('app/main.mjs');
   assert.doesNotMatch(hostEntry, /from\s+['"]\.\.\/shell\//, 'app/main.mjs 不得静态 import shell/');
   assert.doesNotMatch(hostEntry, /import\(\s*['"]electron['"]\s*\)/, 'app/main.mjs 不得再动态 import electron');
@@ -78,8 +80,7 @@ test('B7: package scripts and files never lead back to the retired Electron fron
   assert.equal(existsSync(path.join(root, 'scripts/build-client.mjs')), false, 'client.js 构建脚本已删除，不得回流');
 });
 
-
-test('locale metadata is complete in English and Chinese and points at the detail document', () => {
+test('locale metadata is complete in English and Chinese', () => {
   const locales = {};
 
   for (const locale of ['en', 'zh']) {
@@ -88,18 +89,14 @@ test('locale metadata is complete in English and Chinese and points at the detai
     const meta = readJson(file).meta;
 
     assert.ok(meta && typeof meta === 'object', `${file} must contain a meta object`);
-    for (const field of ['title', 'description', 'detail']) {
+    for (const field of ['title', 'description']) {
       assert.equal(typeof meta[field], 'string', `${file} meta.${field} must be a string`);
       assert.ok(meta[field].trim().length > 0, `${file} meta.${field} must not be empty`);
     }
-    assert.equal(meta.detail, 'docs/DETAIL.md', `${file} meta.detail must point at docs/DETAIL.md`);
-    assert.ok(existsSync(path.join(root, meta.detail)), `${file} meta.detail target must exist`);
 
     locales[locale] = meta;
   }
 
-  // A product name may be a locale-invariant brand ("Skylight"); the copy that
-  // must actually be localized is the description.
   assert.notEqual(locales.en.description, locales.zh.description, 'English and Chinese descriptions must be localized');
 });
 
@@ -119,21 +116,17 @@ test('icon.svg is a small, well-formed SVG asset', () => {
   assert.doesNotMatch(svg, /<script\b/i, 'icon.svg must not contain scripts');
 });
 
-test('docs/DETAIL.md exists and states the read-only port-discovery scope and privacy boundary', () => {
-  const detailPath = path.join(root, 'docs', 'DETAIL.md');
-  assert.ok(existsSync(detailPath), 'docs/DETAIL.md must exist');
-
-  const detail = readFileSync(detailPath, 'utf8');
-  assert.ok(detail.trim().length > 0, 'docs/DETAIL.md must not be empty');
-  assert.match(detail, /read-only/i, 'the document must describe the read-only port discovery');
-  assert.match(detail, /port discovery/i, 'the document must describe port discovery');
-  assert.match(detail, /reconnect/i, 'the document must describe native USB auto-reconnect');
-  assert.match(detail, /sidebar/i, 'the document must describe the sidebar entry');
-  assert.match(detail, /panel/i, 'the document must describe the global panel');
-  assert.match(detail, /empty state/i, 'the document must describe the empty state');
-  assert.match(detail, /not enabled/i, 'the document must state which capabilities are not enabled');
-  assert.match(detail, /privacy/i, 'the document must describe privacy');
-  assert.match(detail, /serial/i, 'the document must describe its serial access scope');
+test('port discovery is read-only: listPorts only enumerates through the injected list callback', async () => {
+  const { listPorts } = await import(pathToFileURL(path.join(root, 'host/port-catalog.js')).href);
+  const calls = [];
+  const ports = await listPorts({
+    list: async () => {
+      calls.push('list');
+      return [{ path: 'COM3', vendorId: '303A', productId: '1001' }];
+    },
+  });
+  assert.deepEqual(calls, ['list']);
+  assert.deepEqual(ports.map((port) => port.path), ['COM3']);
 });
 
 test('已删旧插件入口不得回流', async () => {

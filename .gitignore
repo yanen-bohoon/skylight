@@ -23,7 +23,6 @@ id_rsa
 id_ed25519
 
 # Local development docs (kept on disk, not published)
-# docs/ 与 CONTEXT.md 已纳入版本库：测试会读它们，不能让文档与代码走两条路
 /AGENTS.md
 /PRD.md
 /issues/

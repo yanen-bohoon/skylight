@@ -32,7 +32,7 @@ import { ACTION_PARAMS } from '../host/actions.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 
 /**
- * Structural guards for docs/ARCHITECTURE.md.
+ * Executable structural guards.
  *
  * These are the rules a reviewer would otherwise have to remember. Each one is
  * cheap to check and expensive to notice by eye, which is exactly why it lives
@@ -531,7 +531,7 @@ test('architecture: the retired flat /api/serialLog RPC surface stays out of pro
  * 存在且次数一致——多一处是新的第二组合根，少一处是忘了销账。
  *
  * 扫描集是**产品入口与三层**（app/ host/ mcp/），
- * `scripts/` 下的开发基准 harness 不在内（ARCHITECTURE.md 已明示该范围）。
+ * `scripts/` 下的开发基准 harness 不在组合根扫描范围内。
  */
 test('G3 single composition root: only app/ constructs SerialLogService, SshConnectService and SessionRegistry', () => {
   const files = [
@@ -617,19 +617,6 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
   assert.deepEqual([...new Set(offenders)], [], '动作名/事件名只能来自 host/protocol.js 的常量表');
 });
 
-/** §2.2 的 8 个新 host 模块与 §2.1 的 3 个顶层目录：文档必须逐个登记（与 L0 清单同样的口径）。 */
-const DOCUMENTED_HOST_MODULES = Object.freeze([
-  'host/protocol.js',
-  'host/session-state.js',
-  'host/host-events.js',
-  'host/actions.js',
-  'host/host-server.js',
-  'host/mcp-face.js',
-  'host/host-audit.js',
-  'host/client-registry.js',
-]);
-const DOCUMENTED_TOP_DIRS = Object.freeze(['app/', 'mcp/']);
-
 /**
  * 分层（§2.1 §2.2）：四个顶层目录各自能依赖谁，写在一张**允许列表**里，例外逐条登记。
  *
@@ -637,7 +624,7 @@ const DOCUMENTED_TOP_DIRS = Object.freeze(['app/', 'mcp/']);
  * 本条是"层与层之间的方向"——主机层不许反向依赖客户端、代理不许越层。
  * 表与例外都在 `architecture-guards.mjs`，夹具走同一条路径。
  */
-test('LAYERS: app/ host/ mcp/ documented and enforced', () => {
+test('LAYERS: app/ host/ mcp/ layer boundaries are enforced', () => {
   const files = LAYER_DIRS.flatMap((dir) => listSource(path.join(ROOT, dir)));
   const layersWithFiles = new Set(files.map(relOf).filter((file) => layerOf(file) !== null).map((file) => file.split('/')[0]));
   assert.deepEqual([...layersWithFiles].sort(), [...LAYER_DIRS].sort(), '每一层都要有文件，否则这一层没被守住');
@@ -663,23 +650,18 @@ test('LAYERS: app/ host/ mcp/ documented and enforced', () => {
       assert.ok(edges.has(pair), `${edge} 的豁免 ${pair} 已经不存在：从 LAYER_EDGE_EXEMPTIONS 销账`);
     }
   }
-
-  // 文档：分层表、8 个新 host 模块、2 个顶层目录、三条守卫都得在 ARCHITECTURE.md 里
-  const doc = readFileSync(path.join(ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
-  for (const dir of LAYER_DIRS) assert.ok(doc.includes(`\`${dir}/\``), `docs/ARCHITECTURE.md 没写 \`${dir}/\` 是哪一层`);
-  for (const modulePath of DOCUMENTED_HOST_MODULES) {
-    assert.ok(doc.includes(`\`${modulePath}\``), `docs/ARCHITECTURE.md 没登记新模块 ${modulePath}`);
-  }
-  for (const dir of DOCUMENTED_TOP_DIRS) assert.ok(doc.includes(`\`${dir}\``), `docs/ARCHITECTURE.md 没登记顶层目录 ${dir}`);
-  for (const guard of ['G2', 'G3', 'G4']) assert.ok(doc.includes(guard), `docs/ARCHITECTURE.md 没写守卫 ${guard}`);
 });
 
-test('architecture: the documented L0 list matches the real core', () => {
-  const doc = readFileSync(path.join(ROOT, 'docs/ARCHITECTURE.md'), 'utf8');
-  const missing = L0_MODULES
-    .map((modulePath) => path.basename(modulePath, '.js'))
-    .filter((name) => !doc.includes(`\`${name}\``));
-  assert.deepEqual(missing, [], 'docs/ARCHITECTURE.md must list every L0 module');
+test('architecture: every L0 core module exists and imports no I/O or adapter dependency', () => {
+  for (const modulePath of L0_MODULES) {
+    assert.ok(statSync(path.join(ROOT, modulePath)).isFile(), `${modulePath} must exist in L0`);
+    const specs = importsOf(path.join(ROOT, modulePath));
+    for (const spec of specs) {
+      assert.ok(spec.startsWith('.'), `${modulePath} must not import external/builtin module ${spec}`);
+      const target = relOf(path.resolve(ROOT, path.dirname(modulePath), spec));
+      assert.ok(L0_MODULES.includes(target), `${modulePath} must only import L0 modules (got ${target})`);
+    }
+  }
 });
 
 /**

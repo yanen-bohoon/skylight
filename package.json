@@ -29,7 +29,6 @@
     "mcp",
     "scripts/serial-cli.mjs",
     "locale/*.json",
-    "docs",
     "icon.svg"
   ],
   "dependencies": {

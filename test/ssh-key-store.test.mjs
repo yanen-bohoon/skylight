@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import ssh2 from 'ssh2';
 import {
-  DshCredentialSecretStore,
   JsonFileSecretStore,
   createSshStorage,
   resolveSshDataDirectory,
@@ -15,7 +14,6 @@ import {
 } from '../host/ssh-key-store.js';
 import {
   createClock,
-  createFakeDshCredentials,
   createFakeFileSystem,
   createFakeSecretStore,
   parseEd25519PublicKey,
@@ -179,34 +177,6 @@ test('SshKeyStore: decrypt failures and corrupt/missing records return stable co
       return true;
     },
   );
-});
-
-test('SshKeyStore: DSH credential store records carry opaque encrypted payloads under valid keys', async () => {
-  const credentials = createFakeDshCredentials();
-  const store = new SshKeyStore({
-    secretStore: createSshStorage({ credentials }).secrets,
-    idFactory: () => 'key-adapter-1',
-    now: createClock(500).now,
-  });
-  const key = await store.generateKey({ comment: 'adapter-board' });
-
-  const names = [...credentials.records.keys()].sort();
-  assert.deepEqual(names, [
-    'io-workbench/ssh-key-master',
-    'io-workbench/ssh-managed-key-key-adapter-1',
-  ]);
-  for (const [keyName, record] of credentials.records) {
-    assert.equal(record.kind, 'grant');
-    assert.equal(typeof record.payload.value, 'string');
-    assert.equal(record.payload.value.includes('BEGIN PRIVATE KEY'), false, keyName);
-  }
-
-  const adapter = new DshCredentialSecretStore(credentials);
-  assert.equal(await adapter.readSecret('ssh-managed-key-key-adapter-1'), credentials.records.get(
-    'io-workbench/ssh-managed-key-key-adapter-1',
-  ).payload.value);
-  const reopened = new SshKeyStore({ secretStore: createSshStorage({ credentials }).secrets });
-  assert.equal((await reopened.getPublicKey(key.id)).fingerprint, key.fingerprint);
 });
 
 test('JsonFileSecretStore: fallback uses owner-only atomic writes, round-trips, and rejects corrupt files', async () => {
