@@ -753,7 +753,19 @@ export function createHostServer({
           };
         }
         const id = typeof data.id === 'string' && data.id !== '' ? data.id : null;
-        if (id === null) return { devSessionId: null, channelId: null };
+        const explicitDevSessionId = typeof data.devSessionId === 'string' && data.devSessionId !== ''
+          ? data.devSessionId
+          : (typeof frame.devSessionId === 'string' && frame.devSessionId !== '' ? frame.devSessionId : null);
+        const explicitChannelId = typeof data.channelId === 'string' && data.channelId !== ''
+          ? data.channelId
+          : (typeof frame.channelId === 'string' && frame.channelId !== '' ? frame.channelId : null);
+        if (id === null && explicitDevSessionId === null && explicitChannelId === null) {
+          return { devSessionId: null, channelId: null };
+        }
+        if (explicitChannelId !== null) {
+          return { devSessionId: explicitDevSessionId ?? id, channelId: explicitChannelId };
+        }
+        if (id === null) return { devSessionId: explicitDevSessionId, channelId: null };
         let channelId = null;
         if (typeof service?.channelDescriptor === 'function') {
           try {
@@ -781,11 +793,9 @@ export function createHostServer({
         const identity = channelOfFrame(frame);
         if (channelFilter.devSessionId !== null && identity.devSessionId !== channelFilter.devSessionId) return null;
         if (channelFilter.channelId !== null) {
-          if (identity.channelId !== null) {
-            if (identity.channelId !== channelFilter.channelId) return null;
-          } else if (frame.type !== 'session.closed') {
-            return null;
-          }
+          // 无法证明 Channel 身份匹配就拒绝（尤其 session.closed 发布前已从注册表移除，
+          // 旧逻辑对未知 channelId 放行会让只带 channelId 的订阅收到异 Channel 的关闭帧）。
+          if (identity.channelId === null || identity.channelId !== channelFilter.channelId) return null;
         }
         return frame;
       };

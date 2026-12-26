@@ -1,6 +1,6 @@
 // 慢显示消费者隔离实测：停读的 WebSocket 只影响自己的显示流，串口读取与归档完整。
 //
-// 走的都是真代码：真 `SerialSession`、真 `SerialLogArchive`（行日志 + raw）、
+// 走的都是真代码：真 `SerialSession`、真 `ChannelArchiveWriter`（行日志 + raw）、
 // 真 `host/stream.js` 的每连接有界待发队列与合帧/裁剪记账。替身只有两件——
 // 无流控连续推送的串口传输层（没有暂停读取接口）与用 `bufferedAmount` 表示
 // 停读/恢复的 WebSocket 消费者。
@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { SerialSession } from '../host/serial-session.js';
-import { SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
 import { attachLogPersister } from '../host/log-persister.js';
 import {
   DISPLAY_PENDING_MAX_BYTES,
@@ -100,7 +100,7 @@ class FakeWebSocketServer {
 }
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bench-iso-'));
-const archive = new SerialLogArchive({
+const archive = new ChannelArchiveWriter({
   directory,
   rawEnabled: true,
   fsyncIntervalMs: 50,

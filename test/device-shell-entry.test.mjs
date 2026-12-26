@@ -264,11 +264,11 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
         { text: 'sensor ok, seq=18342', hostTime: T0 + 2 },
       ],
     }),
-    getRawStatus: () => ({ available: true, persistedBytes: 64 }),
+    getRawStatus: () => ({ available: true, streamBytes: 80, persistedBytes: 64 }),
   };
   const otherSession = {
     getSnapshot: () => ({ lines: [{ text: 'other project output', hostTime: T0 + 3 }] }),
-    getRawStatus: () => ({ available: true, persistedBytes: 999 }),
+    getRawStatus: () => ({ available: true, streamBytes: 999, persistedBytes: 999 }),
   };
   const sessions = {
     listSessions: () => [{
@@ -316,7 +316,7 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
   assert.equal(recentRef.channelId, 'serial-7:serial');
   assert.equal(recentRef.source, 'serial');
   assert.match(recentRef.archiveId, /^arc_[0-9a-f]{32}$/);
-  assert.equal(recentRef.byteOffset, 64);
+  assert.equal(recentRef.byteOffset, 80, 'evidenceRef raw.byteOffset 用逻辑流偏移 streamBytes，不用文件偏移 persistedBytes');
   assert.equal(recentRef.length, 0);
   assert.equal(typeof recentRef.sha256, 'string');
   assert.equal(recentRef.at, T0);

@@ -62,10 +62,11 @@ Host 为每个 `{projectKey, 强稳定身份}` 维护一条只追加、有界、
 `validity` 为 `observed`/`unverified`/`ambiguous`/`expired`。保留窗口默认 30 天、每设备最多 500 条、
 最多 64 台设备；过期/截断/淘汰会显式反映为 `expired`、`truncated`、`earliestSeq`、`expiredThroughSeq`，
 不会被伪装成完整历史。缺启动日志、丢行、目录枚举缺口、身份歧义、未确认烧录结果都作为显式缺口或
-`unverified` 项保留（`verified:false`），不计作成功。证据引用只含 `sessionId`、时间、`lineCursor`、
-`offsetBytes`、`rawByteOffset`，**不含宿主路径**；`rawByteOffset` 是该行首字符在原始 RX 字节流中的
-起始偏移（`raw.bin` 文件偏移，与 `serial_raw_read.byteOffset` 同一坐标系），只在 raw 可用且无 raw
-丢块时给出。启动证据判据只认 ROM/引导器行首标记（`ESP-ROM:`、`rst:0x`、`configsip:`、`ESP-IDF v…`）、
+`unverified` 项保留（`verified:false`），不计作成功。证据引用统一为 `log`/`raw` 单形状（`evidenceRefs[]`）：`log` 含
+`archiveId`/`channelId`/`sessionId`/`source`/`lineCursor`/`offsetBytes`/`length`/`sha256`/`at`，
+`raw` 含 `archiveId`/`channelId`/`sessionId`/`source`/`byteOffset`/`length`/`sha256`/`at`，**不含宿主路径**；
+`raw.byteOffset` 是该行首字符在逻辑 RX 字节流中的起始偏移（旧双形状字段已删除），
+只在 raw 可用且无 raw 丢块时给出。启动证据判据只认 ROM/引导器行首标记（`ESP-ROM:`、`rst:0x`、`configsip:`、`ESP-IDF v…`）、
 `RX ready`、`boot`/`bootloader` 标签行或行首 `boot: <启动阶段>`，普通应用日志正文提到 `boot:`/`ESP-IDF`
 不算启动证据。时间线文档损坏或版本不符时读取/写入报错（`timeline/corrupt`/`timeline/version-mismatch`），
 绝不静默当空文档覆盖。时间线随 Host 注入时钟记录并落盘，Host 重启后仍可读。
@@ -194,7 +195,8 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   "expired": false,
   "earliestSeq": 1,
   "expiredThroughSeq": null,
-  "evidenceRefs": [ { "sessionId": "serial-1", "at": "...", "lineCursor": 12, "offsetBytes": 512, "rawByteOffset": 0 } ],
+  "evidenceRefs": [ { "kind": "log", "archiveId": "arc_...", "channelId": "serial-1:serial", "sessionId": "serial-1", "source": "serial", "lineCursor": 12, "offsetBytes": 512, "length": 96, "sha256": "...", "at": "..." },
+                    { "kind": "raw", "archiveId": "arc_...", "channelId": "serial-1:serial", "sessionId": "serial-1", "source": "serial", "byteOffset": 0, "length": 12, "sha256": "...", "at": "..." } ],
   "evidenceRefsTruncated": false,
   "flashesTruncated": false,
   "events": [ { "seq": 1, "at": "...", "kind": "online", "validity": "observed", "...": "..." } ],
@@ -209,7 +211,7 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   （`rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的 `wakeup from deep sleep`）时，才计 1 次 wakeup 并确认该周期。
   首次连接、普通拔插、物理断线、USB 重枚举/换 COM 迁移、烧录挂起恢复、烧录复位/独立 reset 仅凭离线或时长
   不得计 `wakeups`；`online`/`migrated` 事件自身的 `details.wakeup` 恒为 `false`，只是连接段标记。
-  `sleep-enter`/`wake-boot` 事件各带 `evidenceRefs`（`sessionId`/`lineCursor`/`offsetBytes`/`rawByteOffset`/`at`）。
+  `sleep-enter`/`wake-boot` 事件各带统一 `log`/`raw` `evidenceRefs`（`archiveId`/`channelId`/`sessionId`/`source`/偏移/`length`/`sha256`/`at`，旧双形状字段已删除）。
   重连 `open()`/`setSignals()` 窗口（早于会话 `connected` 状态）到达的 ROM 唤醒横幅会先投递新代次
   `state:'connected'`（`presence:'online'`）再投递窗口内缓存的数据帧，使 `wake-boot` 落在新 `bootEpoch` 的
   `online`/`migrated` 之后；证据层同时把 `presence:'offline'` 与 `presence:'session-closed'` 窗口的启动/深睡行先暂存
@@ -244,9 +246,10 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件、缺启动证据或深睡证据不完整的周期；未知烧录结果不会被计入成功。
 - `flashes` 保留同一固件 SHA 的多次烧录，也保留不同 SHA 的记录；`firmware` 来自持久
   `FlashRecord.firmware`，同 SHA 多烧各自成项并带 `flashId`/`outcome`/`verified`/`recordedAt`。
-- 证据引用只含 `sessionId`、时间及可选 `lineCursor`/`offsetBytes`/`rawByteOffset`，不含宿主路径；
-  `rawByteOffset` 是该行原始 RX 字节起始偏移，`serial_raw_read(byteOffset: ref.rawByteOffset)` 读回内容
-  以该行文本开头；`serial_read(offsetBytes: ref.offsetBytes)` 可读回归档行核验。
+- 证据引用是统一 `log`/`raw` 单形状（`archiveId`/`channelId`/`sessionId`/`source`/偏移/`length`/`sha256`/`at`），不含宿主路径；
+  `log` 用 `lineCursor`/`offsetBytes`（`serial_read(offsetBytes: logRef.offsetBytes)` 可读回归档行核验），
+  `raw` 用逻辑 RX 流偏移 `byteOffset`（无缺口时与 `serial_raw_read.byteOffset`
+  的文件偏移一致，有缺口时走 `evidenceRef` 解析区间，不给错误坐标）。
 - `truncated:true` 表示请求的 `sinceSeq` 早于或等于已过期边界（`expiredThroughSeq`），历史不完整；
   `expired:true` 表示保留窗口内已有事件过期（`expiredCount > 0`）。两者都如实返回，不伪装完整。
 - `events` 已按 `from`/`to`/`sinceSeq` 过滤；带过滤时 `flashes` 只保留事件仍在结果中的那些 `flashId`，
@@ -422,9 +425,10 @@ serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n"
   `offsetBytes`，`eof:true` 表示到归档末尾。偏移超过可读字节数时 `session/validation-failed`
   （`details.offsetBytes`/`details.sizeBytes`），无归档时 `session/log-not-found`，归档不可用
   `session/log-archive-unavailable`，读取失败 `logs/read-failed`；消息不含宿主路径。
-- 按 `evidenceRefs[].rawByteOffset` 取原始 RX 字节继续用 `serial_raw_read.byteOffset`：该字段是该行
-  首字符的原始 RX 起始字节偏移（`raw.bin` 文件偏移），读回内容以该行文本开头；仅当 raw 可用且无
-  raw 丢块时给出，raw 有缺口时省略以免提供错误坐标。
+- 按 `evidenceRefs[]` 中 `kind:"raw"` 引用的 `byteOffset` 取原始 RX 字节：该字段是该行首字符的逻辑
+  RX 流起始偏移；无缺口时与 `serial_raw_read.byteOffset`
+  的文件偏移一致，读回内容以该行文本开头；仅当 raw 可用且无 raw 丢块时给出，raw 有缺口时省略以免
+  提供错误坐标（回放工具只读解析 `evidenceRef` 区间）。
 
 **错误**：MCP 工具层参数不合法（`maxBytes` 越界/非整数、`maxLines ≤ 0`、`offsetBytes < 0`、`include`
 非法）统一 `tool/invalid-arguments`；动作层另有 `session/not-found`、`session/validation-failed`、
@@ -854,8 +858,9 @@ serial_read({ "project": "demo", "devSessionId": "serial-1", "offsetBytes": 512 
 serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 256 })
 ```
 
-`serial_status` 报告里的 `evidenceRefs[]` 给出 `sessionId` 与 `lineCursor`/`offsetBytes`/`rawByteOffset`；
-行归档用 `serial_read.offsetBytes` 取回，原始 RX 字节用 `serial_raw_read.byteOffset` 取回。时间线
+`serial_status` 报告里的 `evidenceRefs[]` 是统一 `log`/`raw` 单形状：`log` 给 `lineCursor`/`offsetBytes`，
+`raw` 给逻辑流偏移 `byteOffset`；行归档用 `serial_read.offsetBytes` 取回，
+原始 RX 字节按该引用取回（无缺口时与 `serial_raw_read.byteOffset` 文件偏移一致）。时间线
 （`device-timeline.json`）在 Host 重启后仍可读；下一次增量报告把上次 `newestSeq` 作为 `sinceSeq` 传回。
 
 ### SSH open → exec → close

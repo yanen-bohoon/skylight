@@ -510,8 +510,10 @@ export function recentProjectionOf(ctx, view) {
     const sessionId = typeof best.projection.id === 'string' && best.projection.id !== ''
       ? best.projection.id
       : null;
-    if (raw?.available === true && sessionId !== null
-      && Number.isInteger(raw.persistedBytes) && raw.persistedBytes >= 0) {
+    const rawLogicalOffset = Number.isInteger(raw?.streamBytes) && raw.streamBytes >= 0
+      ? raw.streamBytes
+      : (Number.isInteger(raw?.persistedBytes) && raw.persistedBytes >= 0 ? raw.persistedBytes : null);
+    if (raw?.available === true && sessionId !== null && rawLogicalOffset !== null) {
       const source = best.projection.sessionType === 'ssh' ? 'ssh' : 'serial';
       const fallbackChannelId = typeof best.projection.channelId === 'string' && best.projection.channelId !== ''
         ? best.projection.channelId
@@ -540,9 +542,9 @@ export function recentProjectionOf(ctx, view) {
         ...typeof descriptor?.archiveId === 'string' && descriptor.archiveId !== ''
           ? { archiveId: descriptor.archiveId }
           : {},
-        // raw.bin 的**文件偏移**（与 serial.raw.read 的 nextOffset 同一口径）：这里是
-        // 已持久化的末尾游标（零长度锚点，摘要为空字节区间）。
-        byteOffset: raw.persistedBytes,
+        // evidenceRef raw.byteOffset 是**逻辑 RX 流偏移**（与 resolveEvidenceRef 同坐标系）：
+        // 截断/缺口时 streamBytes > persistedBytes，不能用文件偏移冒充；零长度末尾锚点。
+        byteOffset: rawLogicalOffset,
         length: 0,
         sha256: EMPTY_SHA256,
         at: ctx.now(),

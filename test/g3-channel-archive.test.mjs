@@ -219,6 +219,25 @@ test('G3 串口 Channel：统一流按 devSessionId/channelId 关联，帧保留
     assert.equal(service.channelDescriptor({ devSessionId: id, channelId: 'other', scope: GLOBAL_SCOPE }), null);
     assert.equal(descriptor.archiveId, service.channelDescriptor({ devSessionId: id, scope: GLOBAL_SCOPE }).archiveId);
 
+    // 观察①：只带 channelId 订阅时用描述符反查 devSessionId，不得因缺 devSessionId 关闭。
+    const channelOnly = openChannelStream({
+      service,
+      url: `${CHANNEL_STREAM_PATH}?channelId=${encodeURIComponent(`${id}:serial`)}`,
+    });
+    try {
+      await channelOnly.promise;
+      const ws = channelOnly.ws();
+      assert.ok(ws, 'channelId-only 订阅应成功升级');
+      assert.equal(ws.closeCalls.length, 0, 'channelId 可解析时不得 close 1008');
+      const snap = JSON.parse(ws.sent[0]);
+      assert.equal(snap.type, 'snapshot');
+      assert.equal(snap.devSessionId, id);
+      assert.equal(snap.channelId, `${id}:serial`);
+      assert.equal(snap.source, 'serial');
+    } finally {
+      channelOnly.cleanup();
+    }
+
     const bootLine = lineEvents.find((event) => event.line?.text?.includes('boot: RX ready'));
     assert.ok(bootLine, '应捕获 boot 行事件');
     assert.equal(bootLine.sessionId, id);
@@ -397,7 +416,14 @@ test('G3 SSH Channel：统一流身份、有界 raw 归档 lostBytes/gaps、归�
     assert.equal(wrong.ws().closeCalls[0]?.code, 1008);
     wrong.cleanup();
 
+    const endEvents = [];
+    service.onSessionEnd((event) => endEvents.push(event));
     assert.equal(await service.close(id, { scope: GLOBAL_SCOPE }), true);
+    const sshEnd = endEvents.find((event) => event.sessionId === id);
+    assert.ok(sshEnd, 'SSH 关闭应触发 session-end 观测事件');
+    assert.equal(sshEnd.source, 'ssh', 'SSH 事件 source 必须是 ssh，不能固定 serial');
+    assert.equal(sshEnd.channelId, `${id}:ssh`);
+    assert.equal(sshEnd.devSessionId, id);
     const closedView = await service.getSshTerminalArchive(id);
     assert.ok(closedView);
     assert.deepEqual(closedView.lines.slice(0, 2), ['abc', 'def']);
@@ -615,6 +641,87 @@ test('G3 唯一写入者与旧路径删除：归档文件只由 log-archive.js �
   assert.match(streamPaths, /CHANNEL_STREAM_PATH\s*=\s*'\/channel\/stream'/);
   assert.equal(/serialLog\/stream|serialLog\/ssh\/terminal\/stream|SERIAL_LOG_STREAM_PATH|SSH_TERMINAL_STREAM_PATH/.test(streamPaths), false);
   assert.equal(PROTOCOL_STREAM_PATH, CHANNEL_STREAM_PATH);
+
+  // 阻断 1 防再漂：scripts/*.mjs 不得再 import/new 已删除的旧归档类名或旧流符号。
+  const scriptsDir = join(ROOT, 'scripts');
+  const scriptOffenders = [];
+  for (const name of readdirSync(scriptsDir).filter((item) => item.endsWith('.mjs'))) {
+    const source = readFileSync(join(scriptsDir, name), 'utf8');
+    if (/\bSerialLogArchive(?:Error)?\b|\bSERIAL_LOG_STREAM_PATH\b|\bSSH_TERMINAL_STREAM_PATH\b|\bregisterSerialLogStream\b|\bregisterSshTerminalStream\b/.test(source)) {
+      scriptOffenders.push(name);
+    }
+  }
+  assert.deepEqual(scriptOffenders, [], 'scripts 不得引用已删除的 SerialLogArchive/旧流符号');
+  const benchSource = readFileSync(join(scriptsDir, 'bench-serial-read-backpressure.mjs'), 'utf8');
+  assert.match(benchSource, /new ChannelArchiveWriter\(/);
+});
+
+test('G3 /events 阻断 2：真实服务+事件总线关闭会话，仅 channelId 订阅不得收到异 Channel 的 session.closed', async (t) => {
+  const rootToken = Buffer.alloc(32, 7).toString('base64url');
+  const clients = new ClientRegistry({ rootToken });
+  const transports = [new PushTransport(), new PushTransport()];
+  let transportIndex = 0;
+  let service = null;
+  let host = null;
+  let ws = null;
+  try {
+    service = new SerialLogService({
+      createSession: (options) => new SerialSession({ ...options, transport: transports[transportIndex++] }),
+      now: () => 1_800_000_000_000,
+    });
+    const bus = new HostEvents({
+      snapshot: () => ({ sessions: service.listSessions({ scope: GLOBAL_SCOPE }), projectKey: 'proj-a' }),
+      now: () => 1_800_000_000_000,
+    });
+    service.setEvents(bus);
+    const first = await service.open({ projectKey: 'proj-a', path: 'COM7', baudRate: 115200 });
+    const second = await service.open({ projectKey: 'proj-a', path: 'COM8', baudRate: 115200 });
+    const firstId = first.getInfo().id;
+    const secondId = second.getInfo().id;
+    const firstChannel = `${firstId}:serial`;
+    const secondChannel = `${secondId}:serial`;
+
+    host = createHostServer({ clientRegistry: clients, events: bus, service });
+    const port = await host.listen();
+    const frames = [];
+    ws = new WebSocket(`ws://127.0.0.1:${port}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${rootToken}&channelId=${encodeURIComponent(firstChannel)}`);
+    await new Promise((resolve, reject) => {
+      ws.on('message', (raw) => {
+        frames.push(JSON.parse(String(raw)));
+        if (frames.length === 1) resolve();
+      });
+      ws.on('error', reject);
+    });
+    assert.equal(frames[0].type, 'sessions.reset');
+    assert.deepEqual(frames[0].data.sessions.map((item) => item.id), [firstId], '首帧 reset 按 channelId 收窄');
+
+    // 关闭另一个 Channel：发布前已从注册表移除，closed 帧必须自带稳定身份并被过滤掉。
+    assert.equal(await service.close(secondId, { scope: GLOBAL_SCOPE }), true);
+    await waitFor(() => bus.frames.some((frame) => frame.type === 'session.closed' && frame.data.id === secondId), 2000, 'second closed frame');
+    const secondClosedFrame = bus.frames.find((frame) => frame.type === 'session.closed' && frame.data.id === secondId);
+    assert.equal(secondClosedFrame.data.devSessionId, secondId);
+    assert.equal(secondClosedFrame.data.channelId, secondChannel);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(frames.some((frame) => frame.type === 'session.closed'), false, '异 Channel 的 session.closed 不得送达');
+
+    // 无 Channel 身份的 closed 帧不能证明匹配，同样不得放行。
+    bus.publish('session.closed', { id: 'unknown-session', state: 'closed', closedAt: 1_800_000_000_001 });
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(frames.some((frame) => frame.type === 'session.closed'), false, '身份未知的 session.closed 不得放行');
+
+    // 关闭目标 Channel：带同一身份的 closed 帧必须送达。
+    assert.equal(await service.close(firstId, { scope: GLOBAL_SCOPE }), true);
+    await waitFor(() => frames.some((frame) => frame.type === 'session.closed' && frame.data.id === firstId), 2000, 'first closed frame');
+    const firstClosed = frames.find((frame) => frame.type === 'session.closed');
+    assert.equal(firstClosed.data.id, firstId);
+    assert.equal(firstClosed.data.devSessionId, firstId);
+    assert.equal(firstClosed.data.channelId, firstChannel);
+    assert.equal(frames.filter((frame) => frame.type === 'session.closed').length, 1);
+  } finally {
+    ws?.close();
+    await host?.close?.().catch(() => {});
+    await service?.dispose?.().catch(() => {});
+  }
 });
 
 test('G3 /events：保留首帧 sessions.reset/seq/环，按 devSessionId/channelId 过滤且帧形状不变', async (t) => {

@@ -495,6 +495,12 @@ export function registerChannelStream({
           ...typeof projectKey === 'string' && projectKey !== '' ? { projectKey } : {},
         };
       }
+      // 只带 channelId 订阅时由 descriptor 反查出 devSessionId；不能因 query 缺
+      // devSessionId 就把已解析的合法 Channel 关掉。
+      if ((typeof sessionId !== 'string' || sessionId.length === 0)
+        && typeof descriptor?.devSessionId === 'string' && descriptor.devSessionId !== '') {
+        sessionId = descriptor.devSessionId;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
         if (typeof sessionId !== 'string' || sessionId.length === 0 || descriptor === null) {
           closeWithoutSession(ws);

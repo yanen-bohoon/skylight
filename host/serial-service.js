@@ -1386,15 +1386,17 @@ export class SerialLogService {
       const closing = this.#closingFor.has(sessionId);
       if (stillRegistered && !closing && !this.#disposed) {
         // T3：先把失败投影发出去、**再**移除——移除之后事件里就没有这条会话可带了。
+        const failedEntry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
         this.#announceError(sessionId, error);
         this.#endClosing(sessionId);
+        const closedData = this.#closedEventData(sessionId, this.#now(), { entry: failedEntry });
         this.#registry.remove(sessionId);
         this.#detachLineTap(sessionId);
         // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
         await this.#closeLogPersister(sessionId);
         // 失败打开也要给事件面一个终点：树只按 E7 删行，少了这一帧，失败会话的
         // opening/error 投影会在树上留一行红点残影，而注册表已删、sessions.close 也找不到它。
-        this.#publish('session.closed', { id: sessionId, state: 'closed', closedAt: this.#now() });
+        this.#publish('session.closed', closedData);
       } else {
         // 关闭/销毁期间被取消的打开：不再发迟到事件，只收尾已创建的会话与写入器。
         const state = typeof session.getState === 'function' ? session.getState() : null;
@@ -2142,9 +2144,7 @@ export class SerialLogService {
     // 结束事件的代次取注册表/Channel 权威 entry.generation：session.close() 自身会递增
     // generation 取消在飞重连任务，探测/重连尝试也可能让会话内部代次漂移；观测事件必须
     // 落在注册表已建立的权威代次上，否则证据层会把它当 future 协议错误丢弃。
-    const endDetail = role === CHANNEL_ROLE.SERIAL
-      ? this.#endTimelineDetailOf(sessionId, session, entry)
-      : null;
+    const endDetail = this.#endTimelineDetailOf(sessionId, session, entry);
     try {
       await session.close();
       // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
@@ -2172,13 +2172,14 @@ export class SerialLogService {
 
     // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
     const closedAt = this.#now();
+    const closedData = this.#closedEventData(sessionId, closedAt, { entry, detail: endDetail });
     this.#registry.remove(sessionId);
     this.#detachLineTap(sessionId);
     this.#emitSessionEnd(sessionId, endDetail);
     this.#endClosing(sessionId);
     this.#openingFor.delete(sessionId);
     this.#rollbackFor.delete(sessionId);
-    this.#publish('session.closed', { id: sessionId, state: 'closed', closedAt });
+    this.#publish('session.closed', closedData);
     return true;
   }
 
@@ -2760,9 +2761,40 @@ export class SerialLogService {
     return detail;
   }
 
+  /** 通过注册表角色 / 会话信息推导 Channel source（serial/ssh/debug），不把 SSH 标成 serial。 */
+  #channelSourceOf(sessionId, session, entry = null) {
+    const role = entry?.role;
+    if (role === CHANNEL_ROLE.SSH) return 'ssh';
+    if (role === CHANNEL_ROLE.DEBUG) return 'debug';
+    if (role === CHANNEL_ROLE.SERIAL) return 'serial';
+    const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+    const declared = info?.sessionType ?? info?.transport ?? info?.source;
+    if (declared === 'ssh' || info?.terminal === true) return 'ssh';
+    if (declared === 'debug') return 'debug';
+    const channelId = typeof entry?.channelId === 'string' ? entry.channelId : '';
+    if (channelId.endsWith(':ssh')) return 'ssh';
+    if (channelId.endsWith(':debug')) return 'debug';
+    return 'serial';
+  }
+
+  /** session.closed 发布前捕获稳定 Channel 身份；注册表移除后 /events 仍能按 Channel 精确过滤。 */
+  #closedEventData(sessionId, closedAt, { entry = null, detail = null } = {}) {
+    const source = detail?.source ?? this.#channelSourceOf(sessionId, entry?.session ?? null, entry);
+    const devSessionId = typeof detail?.devSessionId === 'string' && detail.devSessionId !== ''
+      ? detail.devSessionId
+      : (typeof entry?.devSessionId === 'string' && entry.devSessionId !== '' ? entry.devSessionId : sessionId);
+    const channelId = typeof detail?.channelId === 'string' && detail.channelId !== ''
+      ? detail.channelId
+      : (typeof entry?.channelId === 'string' && entry.channelId !== ''
+        ? entry.channelId
+        : defaultChannelIdOf(sessionId, source));
+    return { id: sessionId, state: 'closed', closedAt, devSessionId, channelId };
+  }
+
   #timelineDetailOf(sessionId, session, entry = undefined) {
     const resolvedEntry = entry ?? this.#registry.get(sessionId, { scope: GLOBAL_SCOPE }) ?? null;
     const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+    const source = this.#channelSourceOf(sessionId, session, resolvedEntry);
     const stats = typeof session?.getStats === 'function' ? session.getStats() : null;
     const raw = typeof session?.getRawStatus === 'function' ? session.getRawStatus() : null;
     const meta = resolvedEntry?.meta ?? null;
@@ -2771,7 +2803,7 @@ export class SerialLogService {
     let presence = null;
     let axes = null;
     try {
-      axes = internalState === null ? null : channelAxesOf('serial', internalState);
+      axes = internalState === null ? null : channelAxesOf(source, internalState);
       presence = axes === null ? null : axes.interfacePresence;
     } catch {
       presence = null;
@@ -2783,7 +2815,7 @@ export class SerialLogService {
       : (info?.generation ?? (typeof session?.getGeneration === 'function' ? session.getGeneration() : null));
     const channelId = typeof resolvedEntry?.channelId === 'string' && resolvedEntry.channelId !== ''
       ? resolvedEntry.channelId
-      : defaultChannelIdOf(sessionId, 'serial');
+      : defaultChannelIdOf(sessionId, source);
     const writerArchiveId = this.#sessionArchiveIds.get(sessionId);
     const archiveId = typeof writerArchiveId === 'string' && writerArchiveId !== ''
       ? writerArchiveId
@@ -2797,9 +2829,9 @@ export class SerialLogService {
       sessionId,
       devSessionId: sessionId,
       channelId,
-      source: 'serial',
+      source,
       archiveId,
-      endpointId: this.#endpointIdOf('serial', info ?? {}, resolvedEntry),
+      endpointId: this.#endpointIdOf(source, info ?? {}, resolvedEntry),
       targetDeviceId: resolvedEntry?.targetDeviceId ?? null,
       executionHostId: resolvedEntry?.executionHostId ?? null,
       projectKey,
@@ -3177,7 +3209,7 @@ export class SerialLogService {
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {
-      if (typeof entry.id === 'string' && entry.role === CHANNEL_ROLE.SERIAL) {
+      if (typeof entry.id === 'string') {
         endDetails.set(entry.id, this.#endTimelineDetailOf(entry.id, entry.session, entry));
       }
     }
