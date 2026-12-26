@@ -1,5 +1,12 @@
 import { SerialPort as NativeSerialPort } from 'serialport';
-import { DEFAULT_BAUD_RATE, createSerialOpenOptions } from './serial-open-options.js';
+import {
+  DEFAULT_BAUD_RATE,
+  DEFAULT_DATA_BITS,
+  DEFAULT_FLOW,
+  DEFAULT_PARITY,
+  DEFAULT_STOP_BITS,
+  createSerialOpenOptions,
+} from './serial-open-options.js';
 import { purgeNativeSerialInput } from './serial-native-close.js';
 
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
@@ -55,22 +62,12 @@ export class SerialTransport {
     throw new Error('SerialTransport.onClose must be implemented');
   }
 
-  /**
-   * 源头回压：按住接收，让字节停在驱动缓冲里（串口是一个流，支持暂停）。
-   *
-   * 返回 false 表示这次没有停住——端口没开，或这个实现没有可暂停的读。
-   * 默认实现就是「停不住」，这样只实现读/写的假传输层不会被回压流程要求
-   * 额外的能力。
-   */
-  pauseReading() {
-    return false;
-  }
-
-  /** 放开接收；与 pauseReading() 成对，可重复调用。 */
-  resumeReading() {}
-
   async setSignals() {
     throw new Error('SerialTransport.setSignals must be implemented');
+  }
+
+  async update() {
+    throw new Error('SerialTransport.update must be implemented');
   }
 
   async write() {
@@ -153,7 +150,6 @@ export class SerialPortTransport extends SerialTransport {
   #errorListeners = new Set();
   #closeListeners = new Set();
   #portListeners = [];
-  #readingPaused = false;
   closeTimeoutMs;
 
   constructor({
@@ -236,7 +232,6 @@ export class SerialPortTransport extends SerialTransport {
       ? new this.SerialPortClass(options)
       : this.portFactory(options);
     this.#port = port;
-    this.#readingPaused = false;
 
     const onData = (chunk) => {
       for (const listener of this.#dataListeners) listener(chunk);
@@ -279,12 +274,8 @@ export class SerialPortTransport extends SerialTransport {
   }
 
   async close() {
-    // 关闭前先放开接收，否则暂停中的流会让 close 流程卡在等待上。注意：放开之后
-    // 紧跟着的 #discardReceive 会 PurgeComm(PURGE_RXCLEAR) 把驱动里已收到、还没
-    // 交出的字节丢掉——这是本类「断开就是立刻放手」的既有语义，不是「会读出来」。
-    // 暂停中关闭因此会丢尾巴，丢多少由会话侧按码率估算后记进 dropped 账
-    // （host/serial-session.js 的 #accountPausedClose）。
-    this.resumeReading();
+    // 关闭就是立刻放手：紧跟着的 #discardReceive 会 PurgeComm(PURGE_RXCLEAR) 把
+    // 驱动里已收到、还没交出的字节丢掉——这是本类既有的 close 语义。
     const port = this.#port;
     if (port === null) return;
 
@@ -474,32 +465,72 @@ export class SerialPortTransport extends SerialTransport {
     return () => this.#closeListeners.delete(listener);
   }
 
-  /**
-   * 按住接收。SerialPort 本身就是一个 Duplex 流：`pause()` 之后 Node 不再发起
-   * 新的 `_read`，绑定层的 pending read 也就不会再要字节，数据停在驱动 RX
-   * 缓冲里——这是「传输中途不丢帧」的前提。
-   *
-   * 已经在暂停时返回 false：重复调用不该被记成再一次暂停。
-   */
-  pauseReading() {
-    const port = this.#port;
-    if (port === null || typeof port.pause !== 'function' || this.#readingPaused) return false;
-    port.pause();
-    this.#readingPaused = true;
-    return true;
-  }
-
-  resumeReading() {
-    if (!this.#readingPaused) return;
-    this.#readingPaused = false;
-    const port = this.#port;
-    if (port === null || typeof port.resume !== 'function') return;
-    port.resume();
-  }
-
   async setSignals({ dtr, rts } = {}) {
     if (this.#port === null) throw new Error('Serial port is not open');
     await invokeCallbackMethod(this.#port, 'set', [{ dtr, rts }]);
+  }
+
+  /**
+   * Apply new line settings to the open port.
+   *
+   * serialport ^13's `port.update()` delegates to the native binding, and that
+   * binding only applies `baudRate` (GetCommState/SetCommState on Windows,
+   * tcsetattr speed on POSIX). It silently ignores dataBits/parity/stopBits/
+   * rtscts. Claiming success for those would leave the session reporting
+   * settings the hardware never received, so a framing change on an open port
+   * is rejected here with a structured error (`port/update-unsupported`).
+   * `SerialSession.configure` handles that case one level up: it commits the
+   * validated fields and performs a controlled close + reopen through the
+   * reconnect machinery, so the new framing really reaches the next open.
+   * Only `baudRate` is changed in place by this transport method.
+   */
+  async update({ baudRate, dataBits, parity, stopBits, flow } = {}) {
+    const port = this.#port;
+    if (port === null || port.isOpen !== true) {
+      throw Object.assign(new Error('Serial port is not open'), { code: 'port/not-open' });
+    }
+    const nextBaud = Number.isInteger(baudRate) && baudRate > 0 ? baudRate : this.baudRate;
+    const nextDataBits = Number.isInteger(dataBits) ? dataBits : this.dataBits;
+    const nextParity = typeof parity === 'string' ? parity : this.parity;
+    const nextStopBits = Number.isInteger(stopBits) ? stopBits : this.stopBits;
+    const nextFlow = typeof flow === 'string' ? flow : this.flow;
+    // 传输层未显式记录的字段按 serialport 的默认值比较：null 不是“随便改都行”，
+    // 否则会话字段会改成 7 位而端口仍按默认 8 位收发。
+    const currentDataBits = this.dataBits ?? DEFAULT_DATA_BITS;
+    const currentParity = this.parity ?? DEFAULT_PARITY;
+    const currentStopBits = this.stopBits ?? DEFAULT_STOP_BITS;
+    const currentFlow = this.flow ?? DEFAULT_FLOW;
+    const unsupported = [];
+    if (nextDataBits !== currentDataBits) unsupported.push('dataBits');
+    if (nextParity !== currentParity) unsupported.push('parity');
+    if (nextStopBits !== currentStopBits) unsupported.push('stopBits');
+    if (nextFlow !== currentFlow) unsupported.push('flow');
+    if (unsupported.length > 0) {
+      const error = new Error(
+        `当前串口驱动不支持在端口打开时修改 ${unsupported.join('/')}；请通过会话关闭后按新参数重新打开`,
+      );
+      error.name = 'SerialUpdateUnsupportedError';
+      error.code = 'port/update-unsupported';
+      error.details = { cause: 'FramingUpdateUnsupported', fields: unsupported };
+      throw error;
+    }
+    if (nextBaud !== this.baudRate) {
+      try {
+        await invokeCallbackMethod(port, 'update', [{ baudRate: nextBaud }]);
+      } catch (error) {
+        const normalized = toTransportError(error, 'port/update-failed');
+        if (!normalized.code.startsWith('port/')) normalized.code = 'port/update-failed';
+        throw normalized;
+      }
+    }
+    this.baudRate = nextBaud;
+    return {
+      baudRate: this.baudRate,
+      dataBits: this.dataBits,
+      parity: this.parity,
+      stopBits: this.stopBits,
+      flow: this.flow,
+    };
   }
 
   /**
@@ -518,6 +549,10 @@ export class SerialPortTransport extends SerialTransport {
     const buffer = toChunk(data);
     const onWriteError = (error) => {
       const normalized = toTransportError(error, 'session/write-failed');
+      // 写回调的失败一律归到 write 这一族：底层驱动可能给 EPIPE/EIO 之类的杂码，
+      // 会话层只认 `session/write-failed` 才不会把一次 TX 误判成掉线（见
+      // SerialSession.#handleError）。真掉线仍由 close/error 事件单独报。
+      normalized.code = 'session/write-failed';
       for (const listener of this.#errorListeners) listener(normalized);
     };
     try {

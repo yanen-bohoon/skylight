@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
+import { resolveProjectKey } from './project-scope.js';
 import { SshStorageError } from './ssh-storage.js';
 import { SshBootstrapService } from './ssh-bootstrap-service.js';
 
@@ -230,7 +230,11 @@ export class SshProfileService {
     this.#bootstrap = bootstrapService;
     this.#audit = audit;
     this.#now = now;
-    this.#defaultProjectKey = typeof projectKey === 'string' && projectKey.trim() !== '' ? projectKey.trim() : null;
+    // D9：构造期默认项目键只能是显式真实项目键；null 表示每次调用都必须显式给真实项目键，
+    // uncategorized 不再被静默当作默认桶。
+    this.#defaultProjectKey = typeof projectKey === 'string' && projectKey.trim() !== ''
+      ? resolveProjectKey(projectKey.trim())
+      : null;
   }
 
   get defaultProjectKey() {
@@ -252,7 +256,13 @@ export class SshProfileService {
   }
 
   #scope(projectKey) {
-    return normalizeProjectKey(projectKey, this.#defaultProjectKey ?? UNCATEGORIZED_PROJECT_KEY);
+    if (typeof projectKey === 'string' && projectKey.trim() !== '') {
+      return normalizeProjectKey(projectKey);
+    }
+    if (this.#defaultProjectKey !== null) {
+      return normalizeProjectKey(this.#defaultProjectKey);
+    }
+    return normalizeProjectKey(undefined);
   }
 
   async #profileKey(profile) {

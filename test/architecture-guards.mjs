@@ -319,7 +319,7 @@ function variableLatestUses(source, name, from, to) {
 }
 
 /**
- * 返回 `byKind(SESSION_KINDS.SERIAL, ...)` 被用来取"最新一条"的位置说明。
+ * 返回 `byRole(CHANNEL_ROLE.SERIAL, ...)` 被用来取"最新一条"的位置说明。
  * 空数组表示这条源码没有第二个「哪个串口会话」入口。
  *
  * @param {string} source 已去注释的源码
@@ -327,7 +327,7 @@ function variableLatestUses(source, name, from, to) {
  */
 export function latestSerialSessionViolations(source) {
   const offenders = [];
-  const callStartPattern = /byKind\(\s*SESSION_KINDS\.SERIAL/g;
+  const callStartPattern = /byRole\(\s*CHANNEL_ROLE\.SERIAL/g;
   for (const match of source.matchAll(callStartPattern)) {
     const callStart = match.index;
     const open = callStart + match[0].indexOf('(');
@@ -366,8 +366,8 @@ export function latestSerialSessionViolations(source) {
 const ROOT = path.resolve(import.meta.dirname, '..');
 const toPosix = (value) => value.split(path.sep).join('/');
 
-/** 顶层的五个交付目录（§2.1）。`scripts/`、`test/` 与根文件不在这张分层表里。 */
-export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'shell', 'client-src']);
+/** 顶层的三个交付目录（§2.1）。`scripts/`、`test/` 与根文件不在这张分层表里。 */
+export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp']);
 
 /**
  * 分层表（§2.1 §2.2）：目录 → **允许 import 的目录**。
@@ -375,20 +375,18 @@ export const LAYER_DIRS = Object.freeze(['app', 'host', 'mcp', 'shell', 'client-
  * 允许列表，不是禁用列表：新目录不登记就没有调用方可以 import 它，未登记的相对 import
  * 一律算越界；本表之外的例外逐条写进 `LAYER_EDGE_EXEMPTIONS`，加一格就是一次显式声明。
  *
- * `app/` 是 L5 组合根，按定义「什么都可以 import」；其余四层按层序单向依赖。
+ * `app/` 是 L5 组合根，按定义「什么都可以 import」；其余两层按层序单向依赖。
  */
 export const LAYERS = Object.freeze({
-  'app/': Object.freeze(['app/', 'host/', 'mcp/', 'shell/', 'client-src/']),
+  'app/': Object.freeze(['app/', 'host/', 'mcp/']),
   'host/': Object.freeze(['host/']),
   'mcp/': Object.freeze(['mcp/', 'host/', 'app/']),
-  'shell/': Object.freeze(['shell/', 'host/', 'app/']),
-  'client-src/': Object.freeze(['client-src/', 'host/']),
 });
 
 /**
  * 已登记的反向边：每一格都是「为什么这一条可以逆着层序走」的一句话，不是默许。
  *
- * 两条都是**数据单源**（宁可多一条 import 边，也不抄第二份常量），代价是层序出现反向边；
+ * 数据单源（宁可多一条 import 边，也不抄第二份常量），代价是层序出现反向边；
  * 因此记在这里销账：条目必须真实存在（不存在就是忘了销账），且只对写死的那个文件对生效。
  */
 export const LAYER_EDGE_EXEMPTIONS = Object.freeze({
@@ -396,9 +394,6 @@ export const LAYER_EDGE_EXEMPTIONS = Object.freeze({
   // `host/client-registry.js` import 它，而不是抄第二份 43。层序上这是 host(L4) → app(L5) 的回边，
   // 记为债：要么把形状常量下沉到 L0，要么让 announce 反过来从 host/ 取。
   'host/ -> app/': Object.freeze(['host/client-registry.js -> app/announce.mjs']),
-  // 壳令牌表是 `--sh-*` 的唯一取值来源（UI 规格 §7.5），桥必须读它而不是抄一份色值。
-  // 只许这一条边：`client-src` 的其他任何模块都不许碰 `shell/main.mjs`（那是 Electron 主进程）。
-  'client-src/ -> shell/': Object.freeze(['client-src/lib/shell-tokens.js -> shell/tokens.mjs']),
 });
 
 const SIMPLE_ESCAPES = Object.freeze({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\0' });
@@ -487,6 +482,32 @@ export function stringLiterals(source) {
   return literalTokens(stripJsComments(source)).values;
 }
 
+/** 同上，但保留每个字面量之前的原文（用来区分 `.foo` 属性访问与 `'族.成员'` 动作名）。 */
+function stringLiteralsWithContext(source) {
+  const text = stripJsComments(source);
+  const tokens = [];
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    if (char !== "'" && char !== '"' && char !== '`') continue;
+    const literal = readLiteralAt(text, index);
+    if (literal === null) continue;
+    tokens.push({ end: literal.end, start: index, value: literal.value });
+    index = literal.end - 1;
+  }
+  const entries = tokens.map((token) => ({ value: token.value, before: text.slice(0, token.start) }));
+  for (let first = 0; first < tokens.length - 1; first += 1) {
+    let joined = tokens[first].value;
+    let cursor = tokens[first].end;
+    for (let next = first + 1; next < tokens.length; next += 1) {
+      if (!/^\s*\+\s*$/.test(text.slice(cursor, tokens[next].start))) break;
+      joined += tokens[next].value;
+      entries.push({ value: joined, before: text.slice(0, tokens[first].start) });
+      cursor = tokens[next].end;
+    }
+  }
+  return entries;
+}
+
 /** 字面量扫描：位置 + 值；`masked` 里每个字面量被换成等长空白（名字只按真实标识符判）。 */
 function literalTokens(text) {
   const tokens = [];
@@ -545,22 +566,128 @@ function specifierAt(source, from) {
   return value;
 }
 
-// 静态 `… from 'x'`、裸 `import 'x'`，以及四种「拿模块的调用」。
+// 静态 `… from 'x'`、裸 `import 'x'`，以及「拿模块的调用」。
 const STATIC_FROM = /\bfrom\s*([`'"])/g;
 const BARE_IMPORT = /(?:^|[;\s{(])import\s*([`'"])/g;
 const MODULE_CALL = /(?:^|[^.\w$])(?:import|require)\s*\(\s*/g;
-const CREATE_REQUIRE_CALL = /\bcreateRequire\s*\([^)]*\)\s*\(\s*/g;
 // `process.getBuiltinModule('serialport')` 前面有个点，不能按「裸 import」那条判
 const GET_BUILTIN_CALL = /(?:\b(?:process|module)\s*\.\s*)?\bgetBuiltinModule\s*\(\s*/g;
 
 /**
+ * 解码**代码区**里的标识符转义（字符串/模板串里的内容原样保留）。
+ *
+ * `createRequire(...)` 与 `createRequire(...)` 是同一个标识符；`import` 关键字也能这样写。
+ * 只解 `\u{…}` / `\uXXXX` / `\xXX` 三种合法标识符转义；其它反斜杠原样保留。
+ */
+export function decodeCodeEscapes(source) {
+  let decoded = '';
+  let quote = null;
+  for (let index = 0; index < source.length;) {
+    const char = source[index];
+    if (quote !== null) {
+      decoded += char;
+      if (char === '\\') {
+        decoded += source[index + 1] ?? '';
+        index += 2;
+        continue;
+      }
+      if (char === quote) quote = null;
+      index += 1;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      decoded += char;
+      index += 1;
+      continue;
+    }
+    if (char === '\\') {
+      const rest = source.slice(index);
+      const braced = /^\\u\{([0-9a-fA-F]+)\}/.exec(rest);
+      if (braced !== null) {
+        decoded += String.fromCodePoint(Number.parseInt(braced[1], 16));
+        index += braced[0].length;
+        continue;
+      }
+      const unicode = /^\\u([0-9a-fA-F]{4})/.exec(rest);
+      if (unicode !== null) {
+        decoded += String.fromCharCode(Number.parseInt(unicode[1], 16));
+        index += 6;
+        continue;
+      }
+      const hex = /^\\x([0-9a-fA-F]{2})/.exec(rest);
+      if (hex !== null) {
+        decoded += String.fromCharCode(Number.parseInt(hex[1], 16));
+        index += 4;
+        continue;
+      }
+    }
+    decoded += char;
+    index += 1;
+  }
+  return decoded;
+}
+
+/** `(` 配平后的 `)`；字符串/模板串里的括号不计数。 */
+function parenEnd(source, open) {
+  let depth = 0;
+  let quote = null;
+  for (let index = open; index < source.length; index += 1) {
+    const char = source[index];
+    if (quote !== null) {
+      if (char === '\\') index += 1;
+      else if (char === quote) quote = null;
+      continue;
+    }
+    if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      continue;
+    }
+    if (char === '(') depth += 1;
+    else if (char === ')') {
+      depth -= 1;
+      if (depth === 0) return index;
+    }
+  }
+  return -1;
+}
+
+/**
+ * `createRequire(arg)('spec')` 的说明符。
+ *
+ * 第一段实参里可能嵌任意括号（`createRequire(new URL('.', import.meta.url))`），
+ * 所以按配平找第一个调用的收尾，而不是用 `[^)]*` 的正则——那个写法在第一个内层
+ * `)` 就断了，于是整条 import 看不见。
+ */
+function createRequireSpecifiers(text) {
+  const specs = [];
+  for (const match of text.matchAll(/\bcreateRequire\b/g)) {
+    let index = skipTrivia(text, match.index + match[0].length);
+    if (text[index] !== '(') continue;
+    const firstClose = parenEnd(text, index);
+    if (firstClose < 0) continue;
+    index = skipTrivia(text, firstClose + 1);
+    if (text[index] !== '(') continue;
+    const value = specifierAt(text, index + 1);
+    if (value !== null) specs.push(value);
+  }
+  return specs;
+}
+
+/**
  * 一个源码里真正会去加载的模块说明符（已解码；`file:` URL 原样保留，由解析器判断）。
+ *
+ * 先解标识符转义（`createRequire`/`import`），再跑各条判据；字符串字面量
+ * 的内容在解码阶段原样保留，仍由 `readLiteralAt` 统一解码。
+ *
+ * 已知边界（文件头已声明）：说明符来自变量（`const p='../host/x.js'; import(p)`）时这里
+ * 只看得见那个字面量本身；调用方另有一条“字面量里出现已删模块路径”的兜底检查。
  *
  * @param {string} source 源码
  * @returns {string[]}
  */
 export function importSpecifiers(source) {
-  const text = stripJsComments(source);
+  const text = decodeCodeEscapes(stripJsComments(source));
   const specs = [];
   const collect = (pattern, quoteAtEnd) => {
     for (const match of text.matchAll(pattern)) {
@@ -572,9 +699,57 @@ export function importSpecifiers(source) {
   collect(STATIC_FROM, true);
   collect(BARE_IMPORT, true);
   collect(MODULE_CALL, false);
-  collect(CREATE_REQUIRE_CALL, false);
+  specs.push(...createRequireSpecifiers(text));
   collect(GET_BUILTIN_CALL, false);
   return specs;
+}
+
+/** item 86 已删除的两个旧驱动面模块。 */
+export const RETIRED_RPC_MODULES = Object.freeze(['host/rpc.js', 'host/serial-cli-bridge.js']);
+
+/** 旧扁平 RPC 的 26 个端点方法名（`serialLog/<method>`），只认精确整串。 */
+const RETIRED_RPC_METHOD = /^serialLog\/(?:ports\/list|session\/(?:open|close|current|list|write)|ssh\/(?:terminal\/(?:open|input|resize|active|archive|archive-now)|guard\/(?:get|set)|profiles\/(?:list|create|update|delete|repair|rotate|audit)|host-key\/changes)|logs\/(?:prune|read|sessions|settings))$/;
+
+/**
+ * 旧扁平 RPC 表面（item 86）不得回到生产代码。
+ *
+ * 三条判据，全部走解码后的字面量/说明符：
+ * 1. 路由字面量：`stringLiterals()` 解码 `\u`/`\x`/`\u{}`、相邻拼接与常量模板后，
+ *    任一值含 `/api/serialLog`；
+ * 2. 方法方言：`scanMethods` 打开时，整串命中旧端点名（`serialLog/session/list` 等）；
+ * 3. 已删模块：import/require/createRequire 解析到 `host/rpc.js` / `host/serial-cli-bridge.js`，
+ *    或任意字面量本身就是这两个模块的路径（覆盖「先把说明符放进变量」的写法）。
+ *
+ * 已知边界：动态拼出来的方法名（`const m = 'session/' + verb` 且 verb 是变量）静态
+ * 判不了；这类写法在 B2 修完后不应存在，评审看代码仍可发现。`scripts/` 不在扫描集：
+ * 那里的旧方法名只做本地开发/基准 harness 的 mock（`bench-*`），不是进程入口；
+ * 见调用方 `architecture.test.mjs` 的同类注释。
+ *
+ * @param {string} source
+ * @param {string} relativePath 用于报错与解析 import 目标
+ * @param {{ scanMethods?: boolean }} [options]
+ * @returns {string[]}
+ */
+export function retiredRpcSurfaceViolations(source, relativePath, { scanMethods = false } = {}) {
+  const offenders = [];
+  for (const value of stringLiterals(source)) {
+    if (value.includes('/api/serialLog')) {
+      offenders.push(`${relativePath}: 旧扁平 RPC 路由字面量 ${JSON.stringify(value)}`);
+    }
+    if (scanMethods && RETIRED_RPC_METHOD.test(value)) {
+      offenders.push(`${relativePath}: 旧 RPC 方法方言 ${JSON.stringify(value)}`);
+    }
+    if (RETIRED_RPC_MODULES.some((modulePath) => value === modulePath || value.endsWith(`/${modulePath}`))) {
+      offenders.push(`${relativePath}: 引用已删除模块 ${JSON.stringify(value)}`);
+    }
+  }
+  for (const spec of importSpecifiers(source)) {
+    const target = resolveImportTarget(spec, relativePath);
+    if (target !== null && RETIRED_RPC_MODULES.includes(target)) {
+      offenders.push(`${relativePath} -> ${target}`);
+    }
+  }
+  return [...new Set(offenders)];
 }
 
 /** 源码属于哪一层；`null` 表示不在这张分层表里。 */
@@ -609,42 +784,11 @@ export function layerViolations(source, importerFile) {
     if (target === null) continue;
     const to = layerOf(target);
     if (to !== null && allowed.includes(to)) continue;
-    const exempt = LAYER_EDGE_EXEMPTIONS[`${from} -> ${to}`] ?? [];
+    const exempt = LAYER_EDGE_EXEMPTIONS[`${from} -> ${to}`]
+      ?? LAYER_EDGE_EXEMPTIONS[`${from} -> ${target}`]
+      ?? [];
     if (exempt.includes(`${importerFile} -> ${target}`)) continue;
     offenders.push(`${importerFile} -> ${target}`);
-  }
-  return offenders;
-}
-
-/** G1 前半：壳只许读两张纯数据表，其余一律走 `shell/bridge.mjs`。 */
-export const SHELL_HOST_IMPORTS = Object.freeze(['host/protocol.js', 'host/operation-result.js']);
-
-export function shellHostImportViolations(source, importerFile = 'shell/main.mjs') {
-  const offenders = [];
-  for (const specifier of importSpecifiers(source)) {
-    const target = resolveImportTarget(specifier, importerFile);
-    if (target === null || !target.startsWith('host/')) continue;
-    if (!SHELL_HOST_IMPORTS.includes(target)) offenders.push(`${importerFile} -> ${target}`);
-  }
-  return offenders;
-}
-
-/** G1 后半：设备能力不许出现在壳里（原生包 + 任何 `host/*transport*` 模块）。 */
-const NATIVE_DEVICE_PACKAGES = Object.freeze(['serialport', 'ssh2', 'koffi']);
-const DEVICE_MODULE = /(^|\/)[^/]*transport[^/]*\.(js|mjs)$/;
-
-export function shellDeviceImportViolations(source, importerFile = 'shell/main.mjs') {
-  const offenders = [];
-  for (const specifier of importSpecifiers(source)) {
-    const bare = specifier.replace(/^node:/, '');
-    if (NATIVE_DEVICE_PACKAGES.some((name) => bare === name || bare.startsWith(`${name}/`))) {
-      offenders.push(`${importerFile} -> ${specifier}`);
-      continue;
-    }
-    const target = resolveImportTarget(specifier, importerFile);
-    if (target !== null && target.startsWith('host/') && DEVICE_MODULE.test(target)) {
-      offenders.push(`${importerFile} -> ${target}`);
-    }
   }
   return offenders;
 }
@@ -687,12 +831,6 @@ export const COMPOSITION_ROOT_DEBT = Object.freeze({
   // 组合根注入的仍是同一张表。销账条件：U38 删默认值、改为构造注入（或显式 `requireRegistry`），
   // 同时删掉这一格；本守卫按构造次数比对，文件内再多一处（或删掉这一处）都会红。
   'host/serial-service.js': Object.freeze([{ className: 'SessionRegistry', count: 1 }]),
-  // DSH 插件形态的旧组合根（§8.3 退役）。它一天不删，`app/` 就一天不是「唯一」；
-  // U38 删掉它时，这两格债会一起消失（守卫的另一条断言会要求销账）。
-  'index.js': Object.freeze([
-    { className: 'SerialLogService', count: 1 },
-    { className: 'SshConnectService', count: 1 },
-  ]),
 });
 
 export function compositionRootViolations(source, importerFile) {
@@ -721,14 +859,14 @@ export function compositionRootViolations(source, importerFile) {
   return offenders;
 }
 
-/** §4.4/§4.5 的冻结数量：动作 39（A3+B6+C5+D8+E6+F11）、事件 15（E1–E15）。 */
-export const ACTION_COUNT = 39;
+/** §4.4/§4.5 的冻结数量：公开动作 30（A3+B6+C7+D8+E6；11 个 RETIRED 管理动作已迁为壳专用能力）、事件 15（E1–E15）。 */
+export const ACTION_COUNT = 30;
 export const EVENT_COUNT = 15;
 
 /**
  * G4 的表这一半：登记表与协议表一一对应，数量不增不减，名字无重复。
  *
- * 悄悄加第 40 个动作有两条路：改协议表（数量对不上）或只加登记表（`extra` 非空）。
+ * 悄悄加第 42 个动作有两条路：改协议表（数量对不上）或只加登记表（`extra` 非空）。
  */
 export function nameTableViolations({ actionNames, eventNames, registryNames }) {
   const offenders = [];
@@ -744,22 +882,46 @@ export function nameTableViolations({ actionNames, eventNames, registryNames }) 
 }
 
 /**
- * G4 的名字这一半：`<族>.<成员>` 形状的字面量必须来自协议表。
+ * G4 的名字这一半：`<族>.<成员>` 形状的字面量必须来自已登记的协议表。
  *
- * 族从表本身推出来（`host` / `sessions` / `serial` / `ssh` / `logs` / `ports` / `session`），
- * 所以「在现有族内新造第 40 个动作名」写成字面量会红；**全新族**（如 `device.reboot`）
- * 静态守卫看不见——`families` 里没有这个前缀，这是明示的边界，别当成「任何新名字都红」。
- * 文件名（`host.lock.json` 这类以扩展名结尾的）不算名字，否则守卫会被路径常量淹没。
+ * 族表从**所有已登记的名字**（公开 41、事件 15、壳专用、debug 五工具）推出来，
+ * 再叠加「任何新族」的通配分支：`<任意小写族>.<成员>` 都不许凭空写字面量，
+ * 所以 `device.reboot` 这类全新族也会红。
+ *
+ * 只排除两类非动作名：文件扩展名结尾的路径常量（`host.lock.json`），
+ * 以及属性/成员访问链（`ctx.signal`、`body.client.kind`、`import.meta.url`）——
+ * 后者靠检查字面量前一个非空白字符是不是 `.` 或 `?.` 来识别。
  */
 const FILE_EXTENSION = /\.(json|ndjson|gz|js|mjs|css|html|htm|txt|md|svg|png|dll|exe|yml|yaml|lock|node)$/;
+const ACTION_NAME_SHAPE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$/;
 
-export function protocolNameViolations(source, importerFile, { actionNames, eventNames }) {
-  const known = new Set([...actionNames, ...eventNames]);
-  const families = [...new Set([...known].map((name) => name.slice(0, name.indexOf('.'))))];
-  const shape = new RegExp(`^(?:${families.join('|')})\\.[a-z][a-z0-9-]*(?:\\.[a-z][a-z0-9-]*)*$`);
+/** 形状像动作名但不是动作名的既有常量（参数标签、驱动名、调试目标、路径、dev 夹具动作）。
+ *  新增一格必须同时在代码里真实出现，否则下面的守卫会销账报红。 */
+export const NON_ACTION_LITERALS = Object.freeze([
+  'raw.bin',
+  'ctx.signal',
+  'evidence.at',
+  'client.name',
+  'driver-contract.capability',
+  'driver-contract.driver',
+  'sim.probe',
+  'sim.debug',
+  'port-catalog.read',
+  'debug.openocd',
+  'esp32s3.cpu0',
+  'esp32s3.cpu1',
+]);
+
+export function protocolNameViolations(source, importerFile, { actionNames, eventNames, shellActionNames = [] }) {
+  // 壳专用能力（`action: null, entries: ['shell']`）与 debug 五工具不是公开 41 动作，
+  // 但它们的名字同样只能来自各自的表；调用方传入后允许这些名字，
+  // 避免 `serial.configure` 这类同前缀名字被误判为私造公开动作。
+  const known = new Set([...actionNames, ...eventNames, ...shellActionNames]);
   const offenders = [];
-  for (const value of stringLiterals(source)) {
-    if (!shape.test(value) || FILE_EXTENSION.test(value) || known.has(value)) continue;
+  for (const { value, before } of stringLiteralsWithContext(source)) {
+    if (!ACTION_NAME_SHAPE.test(value) || FILE_EXTENSION.test(value) || known.has(value)) continue;
+    // 属性访问链（`foo.bar` 的 `bar`、或 `a.b.c` 的 `c`）不是动作名
+    if (/\?\.$|\.$/.test(before)) continue;
     offenders.push(`${importerFile}: ${value}`);
   }
   return offenders;

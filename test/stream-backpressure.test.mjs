@@ -1,16 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { registerSerialLogStream } from '../host/stream.js';
+import {
+  DISPLAY_SOCKET_HIGH_WATERMARK_BYTES,
+  DISPLAY_PENDING_MAX_LINES,
+  DISPLAY_PENDING_MAX_BYTES,
+  registerChannelStream,
+} from '../host/stream.js';
 
 /**
- * 背压记账：消费者停摆时 Host 丢帧，但丢了多少行必须能被客户端算出来。
- *
- * 这一组用例只驱动 `host/stream.js` 的发送闸门：把 `bufferedAmount` 抬到阈值
- * 以上表示消费者停摆，回落到 0 表示它把积压读完了。
+ * 显示流隔离：慢消费者不再暂停串口读取，只在自己的连接上有界合帧/丢弃。
+ * 缺口沿用既有 streamSeq/streamLines/streamDroppedFrames/streamDroppedLines 口径。
  */
 
-const LIMIT = 8 * 1024 * 1024;
-const STALLED = LIMIT + 1;
+const STALLED = DISPLAY_SOCKET_HIGH_WATERMARK_BYTES + 1;
 
 class FakeSocket {
   constructor() {
@@ -51,6 +53,10 @@ class FakeWebSocket {
   }
 
   close() {}
+
+  emit(event) {
+    for (const handler of this.handlers.get(event) ?? []) handler();
+  }
 }
 
 class FakeWebSocketServer {
@@ -92,7 +98,13 @@ function createHarness() {
       return () => {};
     },
   };
-  registerSerialLogStream({ webServer, connection, service, WebSocketServer: FakeWebSocketServer });
+  registerChannelStream({
+    webServer,
+    connection,
+    service,
+    WebSocketServer: FakeWebSocketServer,
+    flushPollMs: 5,
+  });
   return { routes, subscriptions, wss: FakeWebSocketServer.instances.at(-1) };
 }
 
@@ -100,11 +112,14 @@ async function connect(sessionId = 'session-1') {
   FakeWebSocketServer.instances.length = 0;
   const harness = createHarness();
   const socket = new FakeSocket();
-  await harness.routes[0].handler({ url: `/serialLog/stream?sessionId=${sessionId}` }, socket, Buffer.alloc(0));
+  await harness.routes[0].handler({ url: `/channel/stream?devSessionId=${sessionId}&projectKey=proj-a` }, socket, Buffer.alloc(0));
   return { harness, ws: harness.wss.lastSocket, listener: harness.subscriptions[0].listener };
 }
 
-const linesOf = count => Array.from({ length: count }, (_, index) => ({ text: `line-${index}`, hostTime: index }));
+const linesOf = (count, prefix = 'line', width = 8) => Array.from(
+  { length: count },
+  (_, index) => ({ text: `${prefix}-${index}-${'x'.repeat(width)}`, hostTime: index }),
+);
 const statsFrame = (totalLines = 0) => ({
   type: 'stats',
   bytesPerSecond: 0,
@@ -114,108 +129,197 @@ const statsFrame = (totalLines = 0) => ({
   droppedLines: 0,
 });
 
-/** 客户端侧的缺口算式：两帧之间丢了多少行。 */
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+async function waitFor(predicate, timeoutMs = 1000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return true;
+    await sleep(5);
+  }
+  return false;
+}
+
+function parsed(ws) {
+  return ws.sent.map((payload) => JSON.parse(payload));
+}
+
+function dataFrames(ws) {
+  return parsed(ws).filter((frame) => frame.type === 'data');
+}
+
+/** 客户端口径：两帧之间缺了多少行。 */
 function gapBetween(previous, next) {
   const nextLines = Array.isArray(next.lines) ? next.lines.length : 0;
   return next.streamLines - previous.streamLines - nextLines;
 }
 
-test('stream 背压: 停摆时丢掉的每一行都记进账，行数不是只数帧', async () => {
+test('显示缓冲: 停摆时进入有界待发队列并合帧，恢复后不丢行、计数连续', async () => {
   const { ws, listener } = await connect();
-  assert.equal(ws.sent.length, 1, '订阅时先送出一帧快照');
+  assert.equal(ws.sent.length, 1, '订阅先送快照');
 
   ws.bufferedAmount = STALLED;
-  listener({ type: 'data', lines: linesOf(2000) });
-  listener({ type: 'data', lines: linesOf(10) });
-  listener(statsFrame(2010));
-  listener({ type: 'state', state: 'connected' });
-  assert.equal(ws.sent.length, 1, '停摆期间除快照外的帧全部丢弃');
-
-  ws.bufferedAmount = 0;
-  listener({ type: 'data', lines: linesOf(5) });
-  const recovered = JSON.parse(ws.sent.at(-1));
-  assert.deepEqual(
-    {
-      type: recovered.type,
-      streamSeq: recovered.streamSeq,
-      streamLines: recovered.streamLines,
-      streamDroppedFrames: recovered.streamDroppedFrames,
-      streamDroppedLines: recovered.streamDroppedLines,
-    },
-    // 快照占 seq 1；两帧数据 + 一帧 stats 占 seq 2..4；state 帧不计序号，
-    // 但它确实被丢了，所以 droppedFrames 是 4 而序号缺口只有 3。
-    { type: 'data', streamSeq: 5, streamLines: 2015, streamDroppedFrames: 4, streamDroppedLines: 2010 },
-  );
-  assert.equal(recovered.lines.length, 5, '既有字段 data.lines 原样保留');
-  assert.equal(gapBetween(JSON.parse(ws.sent[0]), recovered), 2010, '客户端用两帧就能算出被丢的 2010 行');
-});
-
-test('stream 背压: 恢复后送达的第一帧一定带最新计数（stats 也带）', async () => {
-  const { ws, listener } = await connect();
-  ws.bufferedAmount = STALLED;
-  listener({ type: 'data', lines: linesOf(2000) });
-  listener({ type: 'data', lines: linesOf(2000) });
-  assert.equal(ws.sent.length, 1, '停摆期间一帧都没出去');
-
-  ws.bufferedAmount = 0;
-  // stats 是每秒一次的心跳：它本身不带行，却是恢复后最可能先到的那一帧。
-  listener(statsFrame(4000));
-  assert.equal(ws.sent.length, 2, '恢复后心跳帧立即送出');
-  const delivered = JSON.parse(ws.sent.at(-1));
-  assert.equal(delivered.type, 'stats');
-  assert.equal(delivered.streamDroppedLines, 4000);
-  assert.equal(delivered.streamDroppedFrames, 2);
-  assert.equal(delivered.streamSeq, 4, '快照 1 → 两帧数据 2、3 → stats 4');
-  assert.equal(gapBetween(JSON.parse(ws.sent[0]), delivered), 4000, '没有行的心跳帧也能把缺口带出来');
-});
-
-test('stream 背压: 快照始终尝试，且计数复位到新连接的基线', async () => {
-  const { ws, listener } = await connect();
-  ws.bufferedAmount = STALLED;
-  listener({ type: 'data', lines: linesOf(2000) });
-  listener({
-    type: 'snapshot',
-    session: { id: 'session-1', path: 'COM3', baudRate: 115200 },
-    lines: linesOf(3),
-    droppedLines: 0,
-  });
-  assert.equal(ws.sent.length, 2, '停摆也照样尝试快照');
-  const snapshot = JSON.parse(ws.sent.at(-1));
-  assert.deepEqual(
-    {
-      streamSeq: snapshot.streamSeq,
-      streamLines: snapshot.streamLines,
-      streamDroppedFrames: snapshot.streamDroppedFrames,
-      streamDroppedLines: snapshot.streamDroppedLines,
-    },
-    // 快照是重新定基：它带的行是重发（不是新增行），所以 streamLines 只有丢掉的那 2000。
-    { streamSeq: 3, streamLines: 2000, streamDroppedFrames: 1, streamDroppedLines: 2000 },
-  );
-
-  // 新连接（重连）从 seq 1 / 0 行重新开始，客户端据此不会把重连报成断流。
-  const second = await connect();
-  const fresh = JSON.parse(second.ws.sent[0]);
-  assert.deepEqual(
-    [fresh.streamSeq, fresh.streamLines, fresh.streamDroppedFrames, fresh.streamDroppedLines],
-    [1, 0, 0, 0],
-  );
-});
-
-test('stream 背压: 正常速率下只多字段，不多发帧', async () => {
-  const { ws, listener } = await connect();
-  const sentBefore = ws.sent.length;
-  for (let index = 0; index < 20; index += 1) {
-    listener({ type: 'data', lines: linesOf(3) });
+  for (let batch = 0; batch < 5; batch += 1) {
+    listener({ type: 'data', lines: linesOf(100, `b${batch}`) });
   }
-  listener(statsFrame(60));
-  assert.equal(ws.sent.length - sentBefore, 21, '21 帧进 = 21 帧出，没有额外补发');
-  const frames = ws.sent.slice(sentBefore).map(payload => JSON.parse(payload));
-  frames.forEach((frame, index) => {
-    assert.equal(frame.streamSeq, index + 2, '序号连续递增');
+  listener(statsFrame(500));
+  assert.equal(ws.sent.length, 1, '停摆期间不发新帧，但进入待发队列而不是阻塞会话');
+  assert.deepEqual(
+    {
+      seq: parsed(ws)[0].streamSeq,
+      lines: parsed(ws)[0].streamLines,
+      droppedFrames: parsed(ws)[0].streamDroppedFrames,
+      droppedLines: parsed(ws)[0].streamDroppedLines,
+    },
+    { seq: 1, lines: 0, droppedFrames: 0, droppedLines: 0 },
+  );
+
+  ws.bufferedAmount = 0;
+  assert.equal(await waitFor(() => ws.sent.length >= 2), true, '消费者排空后待发队列自动冲出');
+  const frames = parsed(ws);
+  const data = frames.filter((frame) => frame.type === 'data');
+  assert.equal(data.length, 1, '5 个 100 行的小帧合并成 1 个 data 帧');
+  assert.equal(data[0].lines.length, 500);
+  assert.equal(data[0].streamSeq, 6, 'snapshot=1, 5 data=2..6 合并为一帧带最后序号 6');
+  assert.equal(data[0].streamLines, 500);
+  assert.equal(data[0].streamDroppedFrames, 0);
+  assert.equal(data[0].streamDroppedLines, 0);
+  assert.equal(frames.some((frame) => frame.type === 'stats'), true, '心跳帧也按序送达');
+  assert.equal(gapBetween(frames[0], data[0]), 0, '恢复后算出的缺口为 0');
+  assert.equal(data[0].lines[0].text.startsWith('b0-'), true, '行顺序与原始顺序一致');
+  assert.equal(data[0].lines.at(-1).text.startsWith('b4-'), true);
+});
+
+test('显示缓冲: 超过行数上限丢弃最旧显示行，streamDroppedLines 与客户端缺口严格相等', async () => {
+  const { ws, listener } = await connect();
+  ws.bufferedAmount = STALLED;
+  const offeredFrames = 12;
+  const perFrame = 1000;
+  for (let frame = 0; frame < offeredFrames; frame += 1) {
+    listener({ type: 'data', lines: linesOf(perFrame, `f${frame}`) });
+  }
+  assert.equal(ws.sent.length, 1, '停摆期间不调用 send');
+
+  ws.bufferedAmount = 0;
+  assert.equal(await waitFor(() => dataFrames(ws).length > 0), true);
+  await sleep(30);
+  const frames = parsed(ws);
+  const data = frames.filter((frame) => frame.type === 'data');
+  const deliveredLines = data.reduce((sum, frame) => sum + frame.lines.length, 0);
+  const expectedDropped = offeredFrames * perFrame - deliveredLines;
+  const expectedKept = Math.min(DISPLAY_PENDING_MAX_LINES, offeredFrames * perFrame);
+
+  assert.equal(deliveredLines, expectedKept, '待发行数封顶在 DISPLAY_PENDING_MAX_LINES');
+  assert.equal(expectedDropped, 4000);
+  assert.equal(data.at(-1).streamLines, offeredFrames * perFrame, 'provides 计数不因丢弃回退');
+  assert.equal(data.at(-1).streamDroppedLines, expectedDropped, '显示丢弃显式记账');
+  assert.ok(data.at(-1).streamDroppedFrames >= 4, '整帧被挤掉也计入 droppedFrames');
+
+  // 第一帧缺口 + 后续帧缺口 = 总缺口 = streamDroppedLines。
+  let previous = frames[0];
+  let totalGap = 0;
+  for (const frame of data) {
+    totalGap += gapBetween(previous, frame);
+    previous = frame;
+  }
+  assert.equal(totalGap, expectedDropped, '客户端用累计计数算出的缺口与 Host 账相等');
+  assert.equal(data.flatMap((frame) => frame.lines).length, expectedKept);
+  assert.equal(data.flatMap((frame) => frame.lines).at(-1).text.startsWith(`f${offeredFrames - 1}-`), true, '保留最新显示行');
+});
+
+test('显示缓冲: 超过字节上限时也按有界量裁剪并显式记账', async () => {
+  const { ws, listener } = await connect();
+  ws.bufferedAmount = STALLED;
+  const perFrame = 100;
+  const framesCount = 30;
+  const width = 2000;
+  for (let frame = 0; frame < framesCount; frame += 1) {
+    listener({ type: 'data', lines: linesOf(perFrame, `big${frame}-`, width) });
+  }
+  ws.bufferedAmount = 0;
+  assert.equal(await waitFor(() => dataFrames(ws).length > 0), true);
+  await sleep(40);
+  const frames = parsed(ws);
+  const data = frames.filter((frame) => frame.type === 'data');
+  const delivered = data.reduce((sum, frame) => sum + frame.lines.length, 0);
+  const offered = perFrame * framesCount;
+  const estimatedDeliveredBytes = data
+    .flatMap((frame) => frame.lines)
+    .reduce((sum, line) => sum + Buffer.byteLength(line.text, 'utf8'), 0);
+  assert.ok(estimatedDeliveredBytes <= DISPLAY_PENDING_MAX_BYTES + 4096, `待发字节应被上限约束（实际 ${estimatedDeliveredBytes}）`);
+  assert.ok(delivered < offered);
+  assert.equal(data.at(-1).streamDroppedLines, offered - delivered);
+  let previous = frames[0];
+  let gap = 0;
+  for (const frame of data) {
+    gap += gapBetween(previous, frame);
+    previous = frame;
+  }
+  assert.equal(gap, offered - delivered);
+});
+
+test('显示缓冲: 控制帧有界，快照只保留最新一份；正常速率字段不变不多发帧', async () => {
+  const { ws, listener } = await connect();
+  ws.bufferedAmount = STALLED;
+  for (let index = 0; index < 200; index += 1) {
+    listener({ type: 'state', state: 'connected' });
+  }
+  listener({ type: 'snapshot', session: { id: 'session-1' }, lines: linesOf(1, 'old') });
+  listener({ type: 'snapshot', session: { id: 'session-1' }, lines: linesOf(2, 'new') });
+  ws.bufferedAmount = 0;
+  assert.equal(await waitFor(() => parsed(ws).some((frame) => frame.type === 'snapshot')), true);
+  await sleep(30);
+  const frames = parsed(ws);
+  assert.equal(frames.filter((frame) => frame.type === 'snapshot').length, 2, '原快照 + 最新快照；旧的排队快照被替换');
+  const latestSnapshot = frames.filter((frame) => frame.type === 'snapshot').at(-1);
+  assert.equal(latestSnapshot.lines.length, 2);
+  const last = frames.at(-1);
+  assert.equal(last.streamDroppedFrames > 0, true, '被挤掉的控制帧有计数');
+  const deliveredStates = frames.filter((frame) => frame.type === 'state').length;
+  assert.ok(deliveredStates <= 128, '控制待发队列有上限');
+
+  // 正常速率（bufferedAmount 未越线）：帧数与旧实现一致，不额外补帧。
+  const normal = await connect('session-2');
+  const before = normal.ws.sent.length;
+  for (let index = 0; index < 20; index += 1) {
+    normal.listener({ type: 'data', lines: linesOf(3) });
+  }
+  normal.listener(statsFrame(60));
+  assert.equal(normal.ws.sent.length - before, 21);
+  const normalFrames = parsed(normal.ws).slice(before);
+  normalFrames.forEach((frame, index) => {
+    assert.equal(frame.streamSeq, index + 2);
     assert.equal(frame.streamDroppedFrames, 0);
     assert.equal(frame.streamDroppedLines, 0);
   });
-  const lastData = frames.at(-2);
-  assert.equal(lastData.streamLines, 60, '累计行数按行计数');
-  assert.equal(gapBetween(JSON.parse(ws.sent[0]), frames[0]), 0, '正常速率下客户端算出的缺口是 0');
+});
+
+test('显示缓冲: 合帧与控制帧裁剪并存时 streamDroppedControlFrames 独立计数', async () => {
+  const { ws, listener } = await connect();
+  ws.bufferedAmount = STALLED;
+  for (let batch = 0; batch < 5; batch += 1) {
+    listener({ type: 'data', lines: linesOf(100, `m${batch}`) });
+  }
+  for (let index = 0; index < 129; index += 1) {
+    listener({ type: 'state', state: 'connected' });
+  }
+  ws.bufferedAmount = 0;
+  assert.equal(await waitFor(() => dataFrames(ws).length > 0), true);
+  await sleep(30);
+  const frames = parsed(ws);
+  const data = dataFrames(ws);
+  assert.equal(data.length, 1, '连续 data 合并成 1 帧');
+  assert.equal(data[0].lines.length, 500);
+  assert.equal(data[0].streamSeq, 6, '合并帧带最后 data 的序号');
+  assert.equal(data[0].streamLines, 500);
+  assert.equal(data[0].streamDroppedLines, 0);
+  assert.equal(data[0].streamDroppedFrames, 1, '裁掉 1 条旧 state 控制帧');
+  assert.equal(data[0].streamDroppedControlFrames, 1, '非计数控制帧丢弃单独计数');
+  assert.equal(frames.filter((frame) => frame.type === 'state').length, 128, '控制队列上限 128');
+  listener(statsFrame(500));
+  await sleep(10);
+  const last = parsed(ws).at(-1);
+  assert.equal(last.type, 'stats');
+  assert.equal(last.streamDroppedControlFrames, 1, '后续 counted 帧继续带控制帧丢弃计数');
+  assert.equal(last.streamSeq, 7);
 });

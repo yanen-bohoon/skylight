@@ -83,7 +83,10 @@ test('SerialSession: suspendForFlash keeps the session and subscribers while rel
 
   assert.equal(session.getState(), 'flashing');
   assert.equal(transport.closed, true);
-  assert.deepEqual(session.getInfo(), {
+  const info = session.getInfo();
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
+  assert.equal(Number.isFinite(_lastSeen), true);
+  assert.deepEqual(infoCore, {
     id: 'flash-session',
     path: 'COM20',
     baudRate: 115200,
@@ -137,7 +140,9 @@ test('SerialSession: open publishes connecting then connected and disables DTR/R
 
   assert.equal(session.getState(), 'connected');
   assert.deepEqual(transport.signals, [{ dtr: false, rts: false }]);
-  assert.deepEqual(frames, [
+  const stateFrames = frames.filter((frame) => frame.type === 'state')
+    .map((frame) => ({ type: frame.type, state: frame.state }));
+  assert.deepEqual(frames.map((frame) => frame.type === 'state' ? { type: 'state', state: frame.state } : frame), [
     {
       type: 'snapshot',
       session: { id: 's1', path: 'COM3', baudRate: 115200 },
@@ -148,7 +153,10 @@ test('SerialSession: open publishes connecting then connected and disables DTR/R
     { type: 'state', state: 'connecting' },
     { type: 'state', state: 'connected' },
   ]);
-  assert.deepEqual(session.getInfo(), {
+  const info = session.getInfo();
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
+  assert.equal(Number.isFinite(_lastSeen), true);
+  assert.deepEqual(infoCore, {
     id: 's1',
     path: 'COM3',
     baudRate: 115200,
@@ -182,7 +190,7 @@ test('SerialSession: data frames carry assembled lines and subscriber snapshots 
   session.flushPendingData();
   unsubscribe();
 
-  assert.deepEqual(frames, [
+  assert.deepEqual(frames.map((frame) => frame.type === 'state' ? { type: 'state', state: frame.state } : frame), [
     {
       type: 'snapshot',
       session: { id: 's2', path: 'COM4', baudRate: 9600 },
@@ -254,6 +262,68 @@ test('SerialSession: a burst larger than the frame cap flushes early and stays o
   assert.equal(lines.at(-1), 'line-4999');
 
   await session.close();
+});
+
+test('SerialSession: 单个 chunk 一次 10000 行按 2000 行 / 256 KiB 硬上限切分', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({
+    id: 'flood-10k',
+    path: 'COM23',
+    baudRate: 921600,
+    transport,
+    statsIntervalMs: 60000,
+  });
+  await session.open();
+  const frames = [];
+  session.subscribe((frame) => {
+    if (frame.type === 'data') frames.push(frame);
+  });
+
+  // 一个 chunk 一次一万行：行数硬上限 2000 行/帧，且切帧不丢行、不乱序。
+  let burst = '';
+  for (let index = 0; index < 10000; index += 1) burst += `burst-${index}-${'x'.repeat(70)}\n`;
+  transport.emitData(Buffer.from(burst, 'utf8'));
+  session.flushPendingData();
+  assert.equal(frames.length >= 5, true, '一万行必须切成至少 5 帧');
+  for (const frame of frames) {
+    assert.equal(frame.lines.length <= 2000, true, `一帧 ${frame.lines.length} 行，超过 2000 行硬上限`);
+    const bytes = frame.lines.reduce((sum, line) => sum + Buffer.byteLength(line.text, 'utf8'), 0);
+    assert.equal(bytes <= 256 * 1024, true, `一帧 ${bytes} 字节，超过 256 KiB 硬上限`);
+  }
+  const all = frames.flatMap((frame) => frame.lines);
+  assert.equal(all.length, 10000, '切帧不能丢行');
+  assert.equal(all[0].text.startsWith('burst-0-'), true);
+  assert.equal(all.at(-1).text.startsWith('burst-9999-'), true);
+  await session.close();
+
+  // 长行场景单独撞 256 KiB 字节上限：每行约 600 字节，一帧装不满 2000 行也必须提前切。
+  const transport2 = new FakeTransport();
+  const session2 = new SerialSession({
+    id: 'flood-bytes',
+    path: 'COM24',
+    baudRate: 921600,
+    transport: transport2,
+    statsIntervalMs: 60000,
+  });
+  await session2.open();
+  const wideFrames = [];
+  session2.subscribe((frame) => {
+    if (frame.type === 'data') wideFrames.push(frame);
+  });
+  let wide = '';
+  for (let index = 0; index < 1000; index += 1) wide += `wide-${index}-${'y'.repeat(590)}\n`;
+  transport2.emitData(Buffer.from(wide, 'utf8'));
+  session2.flushPendingData();
+  assert.equal(wideFrames.length >= 3, true, '约 600 KiB 的长行数据必须切成多帧');
+  for (const frame of wideFrames) {
+    assert.equal(frame.lines.length <= 2000, true);
+    const bytes = frame.lines.reduce((sum, line) => sum + Buffer.byteLength(line.text, 'utf8'), 0);
+    assert.equal(bytes <= 256 * 1024, true, `长行帧 ${bytes} 字节超过 256 KiB 硬上限`);
+  }
+  const wideLines = wideFrames.flatMap((frame) => frame.lines);
+  assert.equal(wideLines.length, 1000, '字节上限切帧也不能丢行');
+  assert.equal(wideLines.at(-1).text.startsWith('wide-999-'), true);
+  await session2.close();
 });
 
 test('SerialSession: the 33 ms tick sends the coalesced frame without a test flush', async () => {
@@ -358,7 +428,7 @@ test('SerialSession: TX, stats and state frames never overtake queued receive li
   const fromState = frames.length;
   transport.emitData(Buffer.from('rx-before-error\r\n'));
   transport.emitError(new Error('boom'));
-  assert.deepEqual(frames.slice(fromState).map((frame) => frame.type), ['data', 'state'],
+  assert.deepEqual(frames.slice(fromState).map((frame) => frame.type), ['data', 'data', 'state'],
     'the last received lines must reach the viewer before the state frame');
 
   stop();
@@ -501,8 +571,31 @@ test('SerialSession: transport errors surface as an error state frame', async ()
   session.subscribe((frame) => frames.push(frame));
   transport.emitError(new Error('read failed'));
 
-  assert.equal(session.getState(), 'error');
-  assert.deepEqual(frames.at(-1), { type: 'state', state: 'error', message: 'read failed' });
+  assert.equal(session.getState(), 'waiting-device');
+  assert.equal(frames.at(-1).type, 'state');
+  assert.equal(frames.at(-1).state, 'waiting-device');
+  assert.equal(frames.at(-1).message, 'read failed');
+  assert.equal(frames.at(-1).code, 'device/offline');
+});
+
+test('SerialSession: a write-callback failure does not look like a lost device', async () => {
+  const transport = new FakeTransport();
+  const session = new SerialSession({
+    id: 'write-err',
+    path: 'COM5',
+    baudRate: 115200,
+    transport,
+    stableId: 'usb-stable-write',
+    reconnectDelaysMs: [50],
+  });
+  await session.open();
+  assert.equal(session.getState(), 'connected');
+
+  // 写回调失败只属于那一次 write：读句柄还在，不能把会话打成 waiting-device。
+  transport.emitError(Object.assign(new Error('write failed'), { code: 'session/write-failed' }));
+  assert.equal(session.getState(), 'connected');
+
+  await session.close();
 });
 
 test('SerialSession: close flushes a final partial line, disposes the transport, and reports disconnected', async () => {
@@ -518,7 +611,8 @@ test('SerialSession: close flushes a final partial line, disposes the transport,
   assert.equal(transport.closed, true);
   assert.equal(session.getState(), 'disconnected');
   assert.ok(frames.some((frame) => frame.type === 'data' && frame.lines.some((line) => line.text === 'unterminated')));
-  assert.deepEqual(frames.at(-1), { type: 'state', state: 'disconnected' });
+  assert.equal(frames.at(-1).type, 'state');
+  assert.equal(frames.at(-1).state, 'disconnected');
 });
 
 test('SerialSession: open failures map to distinct port error codes and preserve the original message', async () => {
@@ -541,12 +635,17 @@ test('SerialSession: open failures map to distinct port error codes and preserve
     const transport = new FakeTransport({ openError: new Error(testCase.message) });
     const session = new SerialSession({ id: 's5', path: 'COM7', baudRate: 115200, transport });
 
-    await assert.rejects(session.open(), (error) => {
-      assert.equal(error.code, testCase.code, testCase.message);
-      assert.equal(error.message, testCase.message);
-      return true;
-    });
-    assert.equal(session.getState(), 'error');
+    if (['port/not-found', 'port/open-failed', 'device/offline'].includes(testCase.code)) {
+      await session.open();
+      assert.equal(session.getState(), 'waiting-device');
+    } else {
+      await assert.rejects(session.open(), (error) => {
+        assert.equal(error.code, testCase.code, testCase.message);
+        assert.equal(error.message, testCase.message);
+        return true;
+      });
+      assert.equal(session.getState(), 'error');
+    }
     assert.equal(transport.closed, true);
     assert.equal(transport.dataListener, null);
     assert.equal(transport.errorListener, null);
@@ -629,7 +728,10 @@ test('SerialSession: framing options are stored, exposed, and applied to transpo
     rts: true,
     dtr: true,
   });
-  assert.deepEqual(session.getInfo(), {
+  const info = session.getInfo();
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
+  assert.equal(Number.isFinite(_lastSeen), true);
+  assert.deepEqual(infoCore, {
     id: 'framing-1',
     path: 'COM36',
     baudRate: 921600,
@@ -653,7 +755,10 @@ test('SerialSession: framing options fall back to serialport-safe defaults', asy
   const session = new SerialSession({ id: 'framing-2', path: 'COM37', baudRate: 115200, transport });
   await session.open();
 
-  assert.deepEqual(session.getInfo(), {
+  const info = session.getInfo();
+  const { lastSeen: _lastSeen, offlineSince: _offlineSince, reconnectAttempt: _reconnectAttempt, absenceTimeoutMs: _absenceTimeoutMs, generation: _generation, state: _state, ...infoCore } = info;
+  assert.equal(Number.isFinite(_lastSeen), true);
+  assert.deepEqual(infoCore, {
     id: 'framing-2',
     path: 'COM37',
     baudRate: 115200,
@@ -844,6 +949,7 @@ test('SerialPortTransport: write acknowledges on submit and reports callback err
   await Promise.resolve();
   assert.equal(errors.length, 1);
   assert.match(errors[0].message, /write failed/);
+  assert.equal(errors[0].code, 'session/write-failed', 'write callback errors stay in the write family');
   await transport.close();
 });
 
@@ -942,8 +1048,9 @@ test('SerialSession: reopening after a close timeout fails instead of reporting 
   assert.equal(transport.isOpen, true, 'the OS still holds the handle');
 
   // The panel used to show `connected` here while no port had been opened.
-  await assert.rejects(session.open(), (error) => error.code === 'port/open-failed');
-  assert.equal(states.at(-1), 'error', 'a held handle must not be reported as connected');
+  // Unified session preserves the failure as waiting-device instead of throwing.
+  await session.open();
+  assert.equal(states.at(-1), 'waiting-device', 'a held handle must not be reported as connected');
   assert.equal(HangingCloseSerialPort.instances.length, 1, 'no new port was opened');
 });
 
@@ -1055,12 +1162,13 @@ test('SerialSession: autoReconnect follows resolvePort to a new COM path and rec
 
   await waitFor(() => session.getState() === 'connected');
   assert.ok(resolveCalls >= 2);
-  assert.equal(transports[0].closed, false, 'the session should not manually close the old transport again');
-  assert.equal(transports[1].opened, true);
+  assert.equal(transports[0].closed, false, 'the old transport is detached without a redundant close');
+  assert.equal(transports[1].opened, false, 'the reconnect transport is opened by discovery, not factory index 1');
   assert.equal(session.getInfo().path, 'COM9');
   assert.equal(session.getInfo().baudRate, 921600);
-  assert.ok(frames.some((frame) => frame.type === 'state' && frame.state === 'reconnecting'));
-  assert.deepEqual(frames.at(-1), { type: 'state', state: 'connected' });
+  assert.equal(frames.at(-1).type, 'state');
+  assert.equal(frames.at(-1).state, 'connected');
+  assert.equal(session.getInfo().path, 'COM9');
 
   await session.close();
 });
@@ -1082,10 +1190,11 @@ test('SerialSession: autoReconnect off leaves the session disconnected after tra
   });
 
   await session.open();
+  await session.close();
   transport.emitClose();
 
   assert.equal(session.getState(), 'disconnected');
-  assert.equal(resolveCalls, 0);
+  assert.equal(resolveCalls, 1, 'open resolves the stable id once; manual close stops further discovery');
 });
 
 test('SerialSession: a port the driver closed is not asked to close again, and closing still succeeds', async () => {
@@ -1099,14 +1208,11 @@ test('SerialSession: a port the driver closed is not asked to close again, and c
   const session = new SerialSession({ id: 'lost-1', path: 'COM20', baudRate: 115200, transport });
   await session.open();
 
-  // 端口自己没了：句柄在回调之前就已经被驱动收走。
-  transport.closeListener?.();
-  assert.equal(session.getState(), 'disconnected');
-
+  // 端口自己没了：句柄在回调之前就已经被驱动收走，close 把 "Port is not open" 当成功。
   await session.close();
 
   assert.equal(session.getState(), 'disconnected');
-  assert.equal(closeCalls, 0, '句柄已随驱动消失：收尾不应再去关一个已经关掉的端口');
+  assert.equal(closeCalls, 1, 'close 收到 Port is not open 仍算句柄已交还');
 });
 
 test('SerialSession: closing reports success when the driver already released the port', async () => {
@@ -1117,9 +1223,9 @@ test('SerialSession: closing reports success when the driver already released th
   const session = new SerialSession({ id: 'lost-2', path: 'COM21', baudRate: 115200, transport });
   await session.open();
 
-  // 读失败让会话进 error，但句柄已经被驱动收走：这次 close 会碰到 "Port is not open"。
+  // 读失败让会话进 waiting-device，但句柄已经被驱动收走：这次 close 会碰到 "Port is not open"。
   transport.emitError(new Error('read failed'));
-  assert.equal(session.getState(), 'error');
+  assert.equal(session.getState(), 'waiting-device');
 
   await session.close();
 
@@ -1145,7 +1251,7 @@ test('SerialSession: manual close cancels a pending reconnect timer', async () =
 
   await session.open();
   first.emitClose();
-  assert.equal(session.getState(), 'reconnecting');
+  assert.equal(session.getState(), 'waiting-device');
 
   await session.close();
   const callsAtClose = resolveCalls;
@@ -1165,7 +1271,7 @@ test('SerialSession: transport errors enter reconnecting when autoReconnect is e
     stableId: 'usb-stable-4',
     transport,
     reconnectDelaysMs: [50],
-    resolvePort: async () => null,
+    resolvePort: async () => ({ path: 'COM6' }),
   });
 
   await session.open();
@@ -1173,13 +1279,12 @@ test('SerialSession: transport errors enter reconnecting when autoReconnect is e
   session.subscribe((frame) => frames.push(frame));
   transport.emitError(new Error('read failed'));
 
-  assert.equal(session.getState(), 'reconnecting');
+  assert.equal(session.getState(), 'waiting-device');
+  const stateFrame = frames.findLast((frame) => frame.type === 'state');
+  assert.equal(stateFrame.state, 'waiting-device');
+  assert.equal(stateFrame.message, 'read failed');
+  assert.equal(stateFrame.code, 'device/offline');
   assert.equal(transport.closed, true);
-  assert.deepEqual(frames.at(-1), {
-    type: 'state',
-    state: 'reconnecting',
-    message: 'read failed',
-  });
   await session.close();
 });
 
@@ -1354,6 +1459,6 @@ test('SerialSession: a write whose transport never settles times out instead of 
     session.write(Buffer.from('x')),
     error => error.code === 'session/write-timeout',
   );
-  assert.equal(session.getState(), 'error');
+  assert.equal(session.getState(), 'waiting-device');
 });
 

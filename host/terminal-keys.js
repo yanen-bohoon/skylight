@@ -8,7 +8,7 @@
  * KeyboardEvents onto the same table so human and agent input cannot drift.
  *
  * This module is browser-safe: it must not import Node built-ins. `keysToBytes`
- * (which needs Buffer) lives in `ssh-tool.js`.
+ * (which needs Buffer) lives in `host/terminal-snapshot.js`.
  */
 export const KEY_DEFINITIONS = Object.freeze([
   ['Tab', '\t'],

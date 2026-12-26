@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative, sep } from 'node:path';
 import {
   ClientRegistry,
   clientTokenOf,
@@ -13,7 +13,7 @@ import {
   scopeOf,
   TOKEN_LENGTH,
 } from '../host/client-registry.js';
-import { PROTOCOL_VERSION, TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
 import { discoveryFileName, resolveHostDirectory } from '../app/announce.mjs';
 import { createMainHost } from '../app/main.mjs';
 
@@ -34,23 +34,48 @@ const token43 = (seed = 1) => Buffer.from(Array.from({ length: 32 }, (_, i) => (
 
 const rejects = (code) => (error) => error?.code === code;
 
-/** 一个干净的临时发现目录（绝不往真实用户目录写）。 */
-async function tempDirectory(t) {
+/** 一个干净的临时夹具根（绝不往真实用户目录写）。 */
+async function tempLayout(t) {
   const root = await mkdtemp(join(tmpdir(), 'u7-registry-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  return join(root, 'io-workbench');
+  return {
+    root,
+    directory: join(root, 'skylight'),
+    dataDir: join(root, 'data'),
+    logsDir: join(root, 'logs'),
+  };
 }
 
-/** 目录里所有文件的 (名字, 内容)，用来断言"which file holds the token"。 */
+/** 递归审计完整夹具根里的所有文件，用来断言"which file holds the token"。 */
 async function filesIn(directory) {
-  const names = await readdir(directory);
   const files = [];
-  for (const name of names) files.push({ name, text: await readFile(join(directory, name), 'utf8') });
-  return files;
+  async function walk(current) {
+    let entries;
+    try {
+      entries = await readdir(current, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const full = join(current, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      files.push({
+        name: relative(directory, full).split(sep).join('/'),
+        text: await readFile(full, 'utf8'),
+      });
+    }
+  }
+  await walk(directory);
+  return files.sort((left, right) => left.name.localeCompare(right.name));
 }
 
 test('token: root token is 43 base64url chars and never persisted outside the discovery file', async (t) => {
-  const directory = await tempDirectory(t);
+  const { root, directory, dataDir, logsDir } = await tempLayout(t);
   const registry = createClientRegistry();
   const rootToken = registry.rootToken;
 
@@ -67,11 +92,12 @@ test('token: root token is 43 base64url chars and never persisted outside the di
   const pid = process.pid;
   const host = await createMainHost({
     directory,
-    dataDir: join(directory, '.absent-data'),
-    logsDir: join(directory, '.absent-logs'),
+    dataDir,
+    logsDir,
     token: rootToken,
     acquire: async () => ({ ok: true, mode: 'spawn' }),
     listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    launcherMigration: null,
     warn: () => {},
   });
   t.after(() => host.dispose());
@@ -81,11 +107,12 @@ test('token: root token is 43 base64url chars and never persisted outside the di
   assert.equal(discovery.token, rootToken);
   assert.equal(discovery.pid, pid);
   assert.equal(discovery.protocol, PROTOCOL_VERSION);
+  assert.equal(discovery.devSessionModelVersion, DEV_SESSION_MODEL_VERSION);
   assert.ok(Object.hasOwn(discovery, 'url'), '契约内容 = url + root token + pid + 协议版本');
   // 发现文件里没有会话内容（只有 url/pid/令牌/协议/时间戳/锁线索）。
   assert.deepEqual(
     Object.keys(discovery).sort(),
-    ['lock', 'pid', 'protocol', 'startedAt', 'token', 'url', 'v'],
+    ['devSessionModelVersion', 'lock', 'pid', 'protocol', 'startedAt', 'token', 'url', 'v'],
   );
   // 0600 / 0700：POSIX 上可测，Windows 上 chmod 是空操作（`writeFileAtomically` 的既有口径）。
   if (process.platform !== 'win32') {
@@ -93,26 +120,43 @@ test('token: root token is 43 base64url chars and never persisted outside the di
     assert.equal(statSync(directory).mode & 0o777, 0o700);
   }
 
-  // ③ 目录里除发现文件外没有第二个文件持有它。
-  const files = await filesIn(directory);
+  // ③ 递归审计完整夹具根（发现/数据/日志）：除发现文件外没有第二个文件持有它。
+  const files = await filesIn(root);
   const holding = files.filter((file) => file.text.includes(rootToken)).map((file) => file.name);
-  assert.deepEqual(holding, [discoveryFileName(pid, rootToken)]);
+  assert.deepEqual(holding, [['skylight', discoveryFileName(pid, rootToken)].join('/')]);
 
   // ④ 换项目注册也不会把 root token 落进任何记录里（注册表只在内存里，不落盘）。
   const { token: projectToken } = registry.register({ kind: 'mcp', projectKey: 'C:/work/a', agent: 'u7', pid: 4242 });
   assert.notEqual(projectToken, rootToken);
   assert.equal(projectToken.length, 43);
-  const after = await filesIn(directory);
-  assert.deepEqual(after.map((file) => file.name).sort(), files.map((file) => file.name).sort());
+  const after = await filesIn(root);
+  assert.deepEqual(after.map((file) => file.name), files.map((file) => file.name));
   assert.deepEqual(after.filter((file) => file.text.includes(rootToken)).map((file) => file.name), holding);
   assert.deepEqual(after.filter((file) => file.text.includes(projectToken)), [], 'a project token is never persisted');
   // hello（管道）里也没有令牌：只有"有个主机、pid 是多少、通告文件在哪"（§6 R2）。
   assert.equal(JSON.stringify(host.hello()).includes(rootToken), false);
 
-  // ⑤ 目录口径：`%LOCALAPPDATA%\io-workbench\`（IO_WORKBENCH_HOME 可覆盖，测试永远给目录）。
+  // ④-b 负例：合成令牌落进数据/日志子目录时必须被同一递归扫描捕获，证明扫描范围未缩小。
+  const syntheticToken = token43(99);
+  assert.notEqual(syntheticToken, rootToken);
+  assert.notEqual(syntheticToken, projectToken);
+  const dataLeak = join(dataDir, 'nested', 'synthetic-token.json');
+  const logsLeak = join(logsDir, 'nested', 'synthetic-token.log');
+  await mkdir(join(dataDir, 'nested'), { recursive: true });
+  await mkdir(join(logsDir, 'nested'), { recursive: true });
+  await writeFile(dataLeak, JSON.stringify({ token: syntheticToken }), 'utf8');
+  await writeFile(logsLeak, `synthetic ${syntheticToken}\n`, 'utf8');
+  const leakScan = await filesIn(root);
+  assert.deepEqual(
+    leakScan.filter((file) => file.text.includes(syntheticToken)).map((file) => file.name).sort(),
+    ['data/nested/synthetic-token.json', 'logs/nested/synthetic-token.log'],
+    '递归扫描必须覆盖数据与日志根并能检出合成令牌落盘',
+  );
+
+  // ⑤ 目录口径：`%LOCALAPPDATA%\skylight\`（SKYLIGHT_HOME 可覆盖，测试永远给目录）。
   assert.equal(
     resolveHostDirectory({ env: { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, platform: 'win32', home: 'C:\\Users\\u' }),
-    join('C:\\Users\\u\\AppData\\Local', 'io-workbench'),
+    join('C:\\Users\\u\\AppData\\Local', 'skylight'),
   );
 });
 

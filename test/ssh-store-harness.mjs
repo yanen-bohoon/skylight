@@ -57,32 +57,6 @@ export function createFakeDocumentStore(initial = undefined) {
   };
 }
 
-export function createFakeDshCredentials() {
-  const records = new Map();
-  const writes = [];
-  return {
-    records,
-    writes,
-    async readRecord(key) {
-      return records.get(String(key));
-    },
-    async modifyRecord(key, mutate) {
-      const next = await mutate(records.get(String(key)));
-      if (next !== undefined) {
-        records.set(String(key), next);
-        writes.push({ key: String(key), record: structuredClone(next) });
-      }
-      return next;
-    },
-    async deleteRecord(key) {
-      records.delete(String(key));
-    },
-    async listRecords() {
-      return [...records].map(([key, record]) => ({ key, kind: record.kind }));
-    },
-  };
-}
-
 export function createFakeFileSystem(initial = {}) {
   const files = new Map(Object.entries(initial));
   const writes = [];

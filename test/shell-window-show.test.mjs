@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TIMEOUTS } from '../host/protocol.js';
-import { createMainHost } from '../app/main.mjs';
+import { createMainHost, spawnShellProcess, PRODUCT_SHELL_EXECUTABLE } from '../app/main.mjs';
 import { buildHostSpawn } from '../app/lock.mjs';
 
 /**
@@ -61,6 +61,7 @@ async function startHost(t, {
     now,
     services: null,
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
     createServer: fakeServer(shellState),
@@ -213,4 +214,63 @@ test('spawn: 壳里拉主机带 ELECTRON_RUN_AS_NODE=1，普通 node 路径与 U
   assert.equal(seen[1].exec, 'C:\\node\\node.exe');
   assert.equal(seen[1].options.env, plainEnv, '普通 node 路径原样使用调用方 env');
   assert.equal(seen[1].options.env.ELECTRON_RUN_AS_NODE, undefined);
+});
+
+
+test('product layout: spawnShellProcess 直接启动安装根 明窗.exe，detached/无控制台/等 spawn', async () => {
+  const seen = [];
+  let spawnEvent = null;
+  let unrefed = false;
+  const fakeSpawn = (command, args, options) => {
+    seen.push({ command, args, options });
+    return {
+      once(event, handler) {
+        if (event === 'spawn') spawnEvent = handler;
+      },
+      unref() { unrefed = true; },
+    };
+  };
+  const env = { PATH: 'C:\\Windows' };
+  const pending = spawnShellProcess({ spawn: fakeSpawn, env, exists: () => true });
+  // spawn 事件到达前不能 resolve：主机必须等系统真的接受了这次启动。
+  let settled = false;
+  pending.then(() => { settled = true; });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false, 'spawn 事件前仍应等待');
+  assert.equal(typeof spawnEvent, 'function');
+  spawnEvent();
+  await pending;
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].command, PRODUCT_SHELL_EXECUTABLE);
+  assert.ok(seen[0].command.endsWith('明窗.exe'), '应指向 app/ 的兄弟目录 明窗.exe');
+  assert.deepEqual(seen[0].args, [], 'Rune 壳不需要入口脚本参数');
+  assert.equal(seen[0].options.detached, true);
+  assert.equal(seen[0].options.stdio, 'ignore');
+  assert.equal(seen[0].options.windowsHide, true, '产品壳无控制台');
+  assert.deepEqual(seen[0].options.env, { PATH: 'C:\\Windows' }, '原样传递 env 副本');
+  assert.equal(env.PATH, 'C:\\Windows', '不改写调用方 env');
+  assert.equal(unrefed, true);
+});
+
+test('product layout: spawn 失败要 reject（ENOENT/EACCES 不被吞成 spawned:true）', async () => {
+  const fakeSpawn = () => ({
+    once(event, handler) {
+      if (event === 'error') setImmediate(() => handler(new Error('ENOENT')));
+    },
+    unref() {},
+  });
+  await assert.rejects(
+    () => spawnShellProcess({ spawn: fakeSpawn, env: {}, exists: () => true }),
+    /ENOENT/,
+  );
+});
+
+test('无 明窗.exe: spawnShellProcess 直接报错，不再回退 Electron 入口脚本', async () => {
+  let spawned = 0;
+  const fakeSpawn = () => { spawned += 1; };
+  await assert.rejects(
+    () => spawnShellProcess({ spawn: fakeSpawn, env: {}, exists: () => false }),
+    /明窗\.exe/,
+  );
+  assert.equal(spawned, 0, '找不到壳时不得尝试 spawn');
 });

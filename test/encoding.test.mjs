@@ -1,12 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, openSync, closeSync, unlinkSync } from 'node:fs';
+import { readFileSync, readdirSync, openSync, closeSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CLIENT_REGIONS } from '../scripts/build-client.mjs';
-import { ESP_LOG_SOURCE } from '../scripts/sync-esp-log.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CRLF = Buffer.from([0x0d, 0x0a]);
@@ -36,12 +34,28 @@ function sourceFiles(dir, out = []) {
 /**
  * 沙箱里子进程接不了管道（spawn EPERM），所以让 git 把 stdout 写进临时文件再读回来。
  * 读的是字节而不是字符串：路径与值里可能有中文。
+ *
+ * `input` 非空时同样走临时文件（而不是管道）：Windows 的命令行长度上限约 32K，
+ * 把全仓 1,800+ 个路径直接放进 argv 会 ENAMETOOLONG（2026-12 第四批收尾实测），
+ * 所以批量查询改用 `git check-attr --stdin`，路径从文件描述符喂进去。
  */
-function gitStdout(args) {
-  const out = path.join(os.tmpdir(), `dsh-git-${process.pid}-${Math.random().toString(16).slice(2)}.bin`);
+function gitStdout(args, input = null) {
+  const stamp = `${process.pid}-${Math.random().toString(16).slice(2)}`;
+  const out = path.join(os.tmpdir(), `dsh-git-${stamp}.bin`);
   const fd = openSync(out, 'w');
-  const spawned = spawnSync('git', args, { cwd: root, stdio: ['ignore', fd, 'ignore'] });
+  let inputPath = null;
+  let inputFd = 'ignore';
+  if (input !== null) {
+    inputPath = path.join(os.tmpdir(), `dsh-git-in-${stamp}.bin`);
+    writeFileSync(inputPath, input);
+    inputFd = openSync(inputPath, 'r');
+  }
+  const spawned = spawnSync('git', args, { cwd: root, stdio: [inputFd, fd, 'ignore'] });
   closeSync(fd);
+  if (inputPath !== null) {
+    closeSync(inputFd);
+    unlinkSync(inputPath);
+  }
   try {
     assert.equal(spawned.error, undefined, `git ${args[0]} 没能启动：${spawned.error?.code ?? ''}`);
     assert.equal(spawned.status, 0, `git ${args[0]} 退出码 ${spawned.status}`);
@@ -60,7 +74,9 @@ function trackedFiles() {
  * 那种锁是空锁。-z 让路径/属性名/值都以 NUL 分隔，路径里有空格也不用转义。
  */
 function effectiveAttributes(patterns, paths) {
-  const fields = gitStdout(['check-attr', '-z', ...patterns, '--', ...paths]).toString('utf8').split('\0');
+  // --stdin 走 fd 而不是 argv：Windows 上全仓路径会超过命令行上限（ENAMETOOLONG）。
+  const input = Buffer.from(`${paths.join('\0')}\0`);
+  const fields = gitStdout(['check-attr', '-z', '--stdin', ...patterns], input).toString('utf8').split('\0');
   const table = new Map();
   for (let i = 0; i + 2 < fields.length; i += 3) {
     const [file, attribute, value] = [fields[i], fields[i + 1], fields[i + 2]];
@@ -78,67 +94,21 @@ function isBinary(relative) {
   return readBytes(relative).subarray(0, 8000).includes(0);
 }
 
-test('client.js 工作区副本无 BOM、无 NUL、不用 CRLF', () => {
-  const bytes = readBytes('client.js');
-
-  assert.equal(
-    bomOf(bytes),
-    null,
-    `client.js 带 ${bomOf(bytes)} BOM：构建修不了编码问题，先 git restore -- client.js 取回快照再重跑构建`,
-  );
-  assert.equal(
-    bytes.includes(0),
-    false,
-    'client.js 含 NUL 字节（多半是 UTF-16）：构建修不了编码问题，先 git restore -- client.js 取回快照再重跑构建',
-  );
-  assert.equal(
-    bytes.includes(CRLF),
-    false,
-    'client.js 含 CRLF：这类行尾问题跑 node scripts/build-client.mjs 会按 LF 重写',
-  );
-  // 成对的 CRLF 挡不住孤立 CR：CR-only 的客户副本 includes(CRLF) 为 false，守卫会绿，
-  // 而构建会因为找不到 region 标记直接抛错，所以「CR 必须紧跟 LF」也单独扫一遍。
-  const loneCr = [];
-  for (let i = 0; i < bytes.length; i += 1) {
-    if (bytes[i] === 0x0d && bytes[i + 1] !== 0x0a) loneCr.push(i);
-  }
-  assert.equal(
-    loneCr.length,
-    0,
-    `client.js 有 ${loneCr.length} 处孤立 CR（首个在偏移 ${loneCr[0]}）：多半是编辑器按 CR 存盘，git restore -- client.js 取回快照再重跑构建`,
-  );
-});
-
-// 会被内联进 client.js 的共享内核都要查：client-src 走生成区、host 里有 @esp-log 的来源和两个生成区来源，
-// shell 里的 shell/tokens.mjs 也是生成区（令牌桥要读它的壳令牌），根目录 index.js 是插件入口。
-// host 漏掉时，host/esp-log.js 的 BOM 会被原样内联到产物中部，首字节断言抓不到。
-test('会被内联进产物的源文件无 BOM（client-src / scripts / host / shell / index.js）', () => {
-  const files = ['client-src', 'scripts', 'host', 'shell'].flatMap(dir => sourceFiles(dir));
-  files.push('index.js');
-  const scanned = new Set(files);
-
-  for (const region of CLIENT_REGIONS) {
-    assert.ok(scanned.has(region.file), `生成区来源 ${region.file} 不在 BOM 扫描范围内，新增 region 时扫描目录要跟着改`);
-  }
-  const espLog = path.relative(root, ESP_LOG_SOURCE).split(path.sep).join('/');
-  assert.ok(scanned.has(espLog), `@esp-log 的来源 ${espLog} 不在 BOM 扫描范围内`);
-
+test('源码无 BOM（scripts / host）', () => {
+  const files = ['scripts', 'host'].flatMap(dir => sourceFiles(dir));
   const offenders = files
     .map(relative => ({ relative, bom: bomOf(readBytes(relative)) }))
     .filter(entry => entry.bom !== null)
     .map(entry => `${entry.relative} (${entry.bom})`);
 
-  assert.deepEqual(offenders, [], `这些源文件带了 BOM，会被原样内联进 client.js：${offenders.join(', ')}`);
+  assert.deepEqual(offenders, [], `这些源文件带了 BOM：${offenders.join(', ')}`);
 });
 
 test('.gitattributes 对产物与源码文本真实生效（text + eol=lf）', () => {
   const samples = [
-    'client.js',
-    'index.js',
-    'scripts/build-client.mjs',
-    'host/rpc.js',
+    'scripts/serial-cli.mjs',
+    'host/actions.js',
     'test/encoding.test.mjs',
-    'README.md',
     'locale/en.json',
     '.gitattributes',
   ];
@@ -204,16 +174,3 @@ test('被跟踪的文本文件在仓库里存的就是 LF（挡住 CRLF 与单 C
 
   assert.deepEqual(offenders, [], `这些文本文件入库的行尾不是纯 LF：\n  ${offenders.join('\n  ')}`);
 });
-
-// Node 的默认写盘编码本来就是 utf8，这个参数在运行时行为上分不出来（评审的 M6 变异全绿就是这个原因），
-// 所以只能锁源码文本：这里锁的是「显式」这个需求本身，不是某一行字的排版。
-test('build-client.mjs 写 client.js 时显式指定 utf8', () => {
-  const source = readFileSync(path.join(root, 'scripts/build-client.mjs'), 'utf8');
-  const writes = source.match(/fs\.writeFileSync\([^)]*clientPath[^)]*\)/g) ?? [];
-
-  assert.equal(writes.length, 1, `应当恰好有 1 处写 client.js，实测 ${writes.length} 处`);
-  assert.match(writes[0], /'utf8'/, `写盘调用没有显式编码：${writes[0] ?? '(未匹配到)'}`);
-});
-
-// 构建产物与 client.js 中生成区、@esp-log 块是否一致，已分别由
-// test/client-src-drift.test.mjs 与 test/esp-log-drift.test.mjs 覆盖，这里不再重写一遍。

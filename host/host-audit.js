@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { ACTION_NAMES } from './protocol.js';
-import { UNCATEGORIZED_PROJECT_KEY, resolveProjectKey } from './project-scope.js';
+import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
+import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+import { resolveProjectKey } from './project-scope.js';
 import { originForChannel } from './session-origin.js';
+import { normalizeEvidenceRef } from './devsession-contract.js';
 
 /**
  * 主机级审计（契约 §3.7 布局 + §6「审计存储（M12）/ 审计字段 / 三者关系 / 守卫」）。
@@ -73,11 +76,36 @@ function auditedActions() {
 
 export const HOST_AUDIT_ACTIONS = auditedActions();
 
+/**
+ * 批次 1A：Host 内部动作（`devices.*` / `runs.*`）的审计词汇。
+ *
+ * 它们不在 `protocol.js` 的 41 个公开动作里，也不对 MCP 公开；单独一张表是为了让
+ * `HOST_AUDIT_ACTIONS`（公开动作词汇，测试按 §4.4 冻结）保持原样。`record()` 接受
+ * 两张表的并集。
+ *
+ * 阶段 4（item 104）：`devices.list` / `devices.state` 是壳只读入口，读也要留审计
+ * （谁 / 项目 / 设备 / 时间）。它们仍不是公开动作，也不经 MCP/CLI。
+ */
+export const INTERNAL_AUDIT_ACTIONS = Object.freeze([
+  'runs.create',
+  DEVICE_READ_ACTION_NAMES.LIST,
+  DEVICE_READ_ACTION_NAMES.STATE,
+  // v2.0 五工具：调试动作也要可追溯（尤其是触碰硬件前被拒绝的 reset/capture）。
+  ...DEBUG_ACTION_LIST,
+  'debug.approval',
+]);
+
+const ALL_AUDIT_ACTIONS = Object.freeze([...HOST_AUDIT_ACTIONS, ...INTERNAL_AUDIT_ACTIONS]);
+
 /** §3.8 的 client.kind → channel；`originForChannel` 是 openedBy 的唯一实现。 */
 const CHANNEL_BY_CLIENT_KIND = Object.freeze({ shell: 'panel', mcp: 'tool', cli: 'cli' });
 
 const CLIENT_KINDS = Object.freeze(Object.keys(CHANNEL_BY_CLIENT_KIND));
-const SESSION_TYPES = Object.freeze(['serial', 'ssh']);
+/**
+ * 审计对象的种类。`device` 是批次 1A 追加的：设备/运行行没有串口或 SSH 会话，
+ * `sessionId` 字段承载 runId（字段名沿用，不新增顶层字段）。
+ */
+const SESSION_TYPES = Object.freeze(['serial', 'ssh', 'device']);
 const OUTCOMES = Object.freeze(['succeeded', 'failed', 'blocked', 'abandoned']);
 const DOCUMENT_VERSION = 1;
 
@@ -99,6 +127,43 @@ const MAX_DETAIL_TEXT = 256;
  * 是"少记了一条"，黑名单的失败方向是"漏了一次机密"——审计这种事后才读的东西只能选前者。
  */
 export const HOST_AUDIT_DETAIL_KEYS = Object.freeze(['rule', 'usage', 'command', 'bytesWritten', 'port', 'reason']);
+
+/**
+ * 批次 1A：内部设备/运行动作追加的 `details` 白名单。
+ *
+ * 只对 `INTERNAL_AUDIT_ACTIONS` 生效：公开动作的 `details` 仍是上面那 6 个键，
+ * 既有格式与脱敏口径不变。`binding` 是绑定状态字符串，设备/运行 id 都是不透明标识，
+ * 不含路径或内容。
+ */
+export const INTERNAL_AUDIT_DETAIL_KEYS = Object.freeze(['deviceId', 'endpointId', 'runId', 'binding']);
+/** v2.0 五工具的审计明细键：只放不透明 id、核号、阶段与原因，不放参数值/数据内容。 */
+export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'core', 'stage', 'requestId', 'grantId', 'grantResult', 'elfRef', 'resetType', 'operationId']);
+
+/**
+ * 第二阶段烧录四轴审计明细键：flashId、固件/源 ELF 摘要与四轴结论（不含宿主路径）。
+ * 只对 `serial.flash` 生效；公开动作的 `HOST_AUDIT_DETAIL_KEYS` 仍是 §6 那 6 个键。
+ */
+export const FLASH_AUDIT_DETAIL_KEYS = Object.freeze([
+  'flashId', 'firmwareSha256', 'sourceElfSha256', 'executed', 'exitCode', 'verification', 'device', 'outcome',
+  'grantId', 'grantResult',
+]);
+
+/** 某个动作能写的 `details` 键：公开动作只有 §6 那 6 个，内部动作再并上批次 1 的 4 个。 */
+function detailKeysFor(action) {
+  if (action === 'debug.approval') {
+    return ['grantId', 'grantResult', 'deviceId', 'actions', 'impact', 'scope', 'expiresAt', 'maxPauseMs'];
+  }
+  if (DEBUG_ACTION_LIST.includes(action)) {
+    return [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS, ...DEBUG_AUDIT_DETAIL_KEYS];
+  }
+  if (action === ACTION_NAMES.SERIAL[4]) {
+    return [...HOST_AUDIT_DETAIL_KEYS, ...FLASH_AUDIT_DETAIL_KEYS, 'evidenceRefs'];
+  }
+  const base = INTERNAL_AUDIT_ACTIONS.includes(action)
+    ? [...HOST_AUDIT_DETAIL_KEYS, ...INTERNAL_AUDIT_DETAIL_KEYS]
+    : HOST_AUDIT_DETAIL_KEYS;
+  return [...base, 'evidenceRefs'];
+}
 
 /**
  * 审计存储错误：**内部错误，没有 `code`**。
@@ -172,14 +237,14 @@ function normalizeEntry(input) {
   if (action.startsWith('ssh/')) {
     throw invalid(`${action} belongs to ssh-audit.json, not host-audit.json`);
   }
-  if (!HOST_AUDIT_ACTIONS.includes(action)) throw invalid(`unknown host audit action ${action}`);
+  if (!ALL_AUDIT_ACTIONS.includes(action)) throw invalid(`unknown host audit action ${action}`);
   if (!SESSION_TYPES.includes(input.sessionType)) {
     throw invalid(`sessionType must be one of ${SESSION_TYPES.join(', ')}`);
   }
   if (!OUTCOMES.includes(input.outcome)) throw invalid(`outcome must be one of ${OUTCOMES.join(', ')}`);
   let project;
   try {
-    project = resolveProjectKey(input.project, UNCATEGORIZED_PROJECT_KEY);
+    project = resolveProjectKey(input.project);
   } catch (error) {
     throw invalid(error instanceof Error ? error.message : 'project is invalid');
   }
@@ -205,14 +270,20 @@ function normalizeEntry(input) {
  *
  * 嵌套对象与数组也不再递归：白名单里全是标量，深处的东西没有一条能让它进文件的路。
  */
-function sanitizeDetails(details) {
+function sanitizeDetails(details, keys = HOST_AUDIT_DETAIL_KEYS) {
   if (details === null || typeof details !== 'object' || Array.isArray(details)) {
     throw invalid('audit details must be an object');
   }
   const out = {};
-  for (const key of HOST_AUDIT_DETAIL_KEYS) {
+  for (const key of keys) {
     const value = details[key];
     if (value === undefined || value === null) continue;
+    if (key === 'evidenceRefs') {
+      if (!Array.isArray(value)) continue;
+      const refs = value.map((ref) => normalizeEvidenceRef(ref)).filter((ref) => ref !== null).slice(0, 4);
+      if (refs.length > 0) out.evidenceRefs = refs;
+      continue;
+    }
     if (key === 'command') {
       const command = typeof value === 'string' ? value : '';
       if (command.length === 0) continue;
@@ -228,6 +299,10 @@ function sanitizeDetails(details) {
     if (typeof value === 'number' && Number.isFinite(value)) {
       out[key] = value;
     }
+    // 四轴里的 executed 等布尔字段只允许出现在烧录白名单键上；其余键仍只收字符串/数字。
+    if (typeof value === 'boolean' && FLASH_AUDIT_DETAIL_KEYS.includes(key)) {
+      out[key] = value;
+    }
   }
   return out;
 }
@@ -235,7 +310,7 @@ function sanitizeDetails(details) {
 /** 组装一行：键集就是 §6 的 12 个（只有 clientName 可能整键缺席）。 */
 function buildEntry(entry, now) {
   const actor = auditActorFor(entry.client.kind);
-  const details = sanitizeDetails(entry.details ?? {});
+  const details = sanitizeDetails(entry.details ?? {}, detailKeysFor(entry.action));
   return {
     at: now,
     actor,
@@ -302,7 +377,7 @@ export class HostAuditLog {
    * 追加一行主机级审计，返回落盘的那一行。
    *
    * @param {{ client: {kind: string, pid: number, name?: string}, sessionId: string,
-   *   sessionType: 'serial' | 'ssh', project?: string, action: string,
+   *   sessionType: 'serial' | 'ssh' | 'device', project?: string, action: string,
    *   outcome: 'succeeded' | 'failed' | 'blocked' | 'abandoned',
    *   code?: string, details?: object }} input
    * @returns {Promise<object>}
@@ -334,6 +409,23 @@ export class HostAuditLog {
    * @param {object} input 同 `record`
    * @returns {Promise<object | null>} 写成功的那一行，否则 `null`
    */
+  /**
+   * G4：高影响操作执行前的可持久化探针（不追加行、不改内容）。
+   * 读取并回写当前文档；任何读写失败都抛 `HostAuditError`，调用方必须拒绝高影响操作。
+   */
+  async ensureWritable() {
+    const operation = async () => {
+      const document = await this.#load();
+      try {
+        await this.#documents.write(document);
+      } catch {
+        throw new HostAuditError('Host audit storage is unavailable');
+      }
+    };
+    this.#queue = this.#queue.then(operation, operation);
+    return this.#queue;
+  }
+
   async recordBestEffort(input) {
     try {
       return await this.record(input);

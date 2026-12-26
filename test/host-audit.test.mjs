@@ -66,6 +66,7 @@ const SPEC_CLIENT_KINDS = Object.freeze(['shell', 'mcp', 'cli']);
 const CLI_CLIENT = Object.freeze({ kind: 'cli', pid: 4242, name: 'serial-cli' });
 const MCP_CLIENT = Object.freeze({ kind: 'mcp', pid: 4343, name: 'dsh-agent' });
 const PANEL_CLIENT = Object.freeze({ kind: 'shell', pid: 4444, name: 'io-workbench-shell' });
+const AUDIT_PROJECT = 'audit-project';
 
 function createClock(start = 1_760_000_000_000) {
   let value = start;
@@ -92,7 +93,7 @@ function serialEntry(client = PANEL_CLIENT, overrides = {}) {
     client,
     sessionId: 'serial-log-7',
     sessionType: 'serial',
-    project: 'uncategorized',
+    project: 'project-a',
     action: 'serial.open',
     outcome: 'succeeded',
     // `code` / `details` 是必写的两个键（可选值）：审计的用处正是"这条为什么失败/
@@ -488,24 +489,39 @@ test('audit: a flash writes one host-audit row', async () => {
     };
     const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 17 + 5) & 0xff)).toString('base64url');
     const clients = new ClientRegistry({ rootToken });
+    const token = clients.register({ kind: 'cli', projectKey: 'proj-audit' }).token;
+    const grants = [{
+      id: 'grant-audit', projectKey: 'proj-audit', deviceId: 'dev-audit', actions: ['flash'],
+      impact: ['write'], scope: 'device', expiresAt: Date.now() + 600_000,
+    }];
     const dispatcher = createActionDispatcher({
       clientRegistry: clients,
-      services: { sessions: { listSessions: () => [] }, flash, audit },
+      services: {
+        sessions: {
+          listSessions: () => [],
+          operationBindingOf: (id) => ({ targetDeviceId: 'dev-audit', channelId: `${id}:serial`, generation: 0 }),
+        },
+        flash,
+        audit,
+        flashGrants: () => grants,
+      },
     });
 
     const dispatch = (params) => dispatcher.dispatch(
       { action: 'serial.flash', params, client: { kind: 'cli', pid: 4242, name: 'serial-cli' } },
-      { token: rootToken },
+      { token },
     );
 
-    const succeeded = await dispatch({ action: 'plan', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    const succeeded = await dispatch({ action: 'plan', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
     assert.equal(succeeded.ok, true, JSON.stringify(succeeded));
 
-    const failed = await dispatch({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' });
+    const failed = await dispatch({
+      action: 'flash', devSessionId: 's1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7',
+      grantRef: 'grant-audit',
+    });
     assert.equal(failed.ok, false);
     assert.equal(failed.error.code, 'flash/chip-mismatch');
 
-    // 结论不能改变返回：审计是"事后才读"的东西，写失败也不许让烧录变成失败。
     assert.equal(flashCalls, 2, '两次动作，两次 execute');
 
     const document = await readDocument(file);
@@ -536,6 +552,56 @@ test('audit: a flash writes one host-audit row', async () => {
     assert.equal(flashCalls, 2, '参数错在动作面就被拦住，绝不落到 flash-tool');
     assert.equal((await readDocument(file)).entries.length, 2, '被拒的调用不写审计');
   });
+});
+
+/**
+ * G4：审计无法持久化时，高影响操作（烧录写入）在执行前被拒绝；未写盘的调用不产生硬件动作。
+ */
+test('audit: unwritable audit storage rejects high-impact flash before execute', async () => {
+  const { createActionDispatcher } = await import('../host/actions.js');
+  const { ClientRegistry } = await import('../host/client-registry.js');
+  const failingStore = {
+    read: async () => ({ version: 1, entries: [] }),
+    write: async () => { throw new Error('disk full'); },
+  };
+  const audit = new HostAuditLog({ documentStore: failingStore });
+  const clients = new ClientRegistry({ rootToken: 'b'.repeat(43) });
+  const token = clients.register({ kind: 'cli', projectKey: 'proj-audit' }).token;
+  let flashCalls = 0;
+  const flash = {
+    async execute() {
+      flashCalls += 1;
+      return { ok: true, action: 'flash' };
+    },
+  };
+  const grants = [{
+    id: 'grant-audit', projectKey: 'proj-audit', deviceId: 'dev-audit', actions: ['flash'],
+    impact: ['write'], scope: 'device', expiresAt: Date.now() + 600_000,
+  }];
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: {
+      sessions: {
+        listSessions: () => [],
+        operationBindingOf: (id) => ({ targetDeviceId: 'dev-audit', channelId: `${id}:serial`, generation: 0 }),
+      },
+      flash,
+      audit,
+      flashGrants: () => grants,
+    },
+  });
+  const result = await dispatcher.dispatch(
+    {
+      action: 'serial.flash',
+      params: { action: 'flash', devSessionId: 's1', grantRef: 'grant-audit' },
+      client: { kind: 'cli', pid: 4242 },
+    },
+    { token },
+  );
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'host/internal');
+  assert.equal(result.error.details?.reason, 'audit-unavailable');
+  assert.equal(flashCalls, 0, '审计不可持久化时不得执行高影响烧录');
 });
 
 /**
@@ -590,12 +656,15 @@ async function createGuardedAuditHarness({ store, client }) {
     }),
   });
   service.setCommandGuard(guard);
-  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev' });
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', projectKey: AUDIT_PROJECT });
   const clock = createClock();
   const audit = new HostAuditLog({ documentStore: store, now: clock.now });
   const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 29 + 11) & 0xff)).toString('base64url');
+  const clients = new ClientRegistry({ rootToken });
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；D9 会话显式落在项目。
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: AUDIT_PROJECT }).token;
   const dispatcher = createActionDispatcher({
-    clientRegistry: new ClientRegistry({ rootToken }),
+    clientRegistry: clients,
     services: { sessions: service, guard, audit },
   });
   return {
@@ -604,8 +673,12 @@ async function createGuardedAuditHarness({ store, client }) {
     clock,
     // 第三个参数只给"同一会话上换一种身份再写一次"的用例（agent 行 vs 人类零行）。
     dispatch: (action, params, clientOverride = client) => dispatcher.dispatch(
-      { action, params, client: clientOverride },
-      { token: rootToken },
+      {
+        action,
+        params: clientOverride.kind === 'mcp' ? { ...params, projectKey: AUDIT_PROJECT } : params,
+        client: clientOverride,
+      },
+      { token: clientOverride.kind === 'mcp' ? mcpToken : rootToken },
     ),
     dispose: () => service.dispose(),
   };
@@ -622,7 +695,7 @@ test('audit: a blocked exec writes rule name and command digest, never the full 
     const harness = await createGuardedAuditHarness({ store, client: MCP_CLIENT });
     try {
       const result = await harness.dispatch('ssh.exec', {
-        sessionId: harness.session.id,
+        devSessionId: harness.session.id,
         command,
         timeoutMs: 1000,
       });
@@ -670,7 +743,7 @@ test('audit: a blocked ssh.write writes rule name and command digest, never the 
     const harness = await createGuardedAuditHarness({ store, client: CLI_CLIENT });
     try {
       const result = await harness.dispatch('ssh.write', {
-        sessionId: harness.session.id,
+        devSessionId: harness.session.id,
         data: `${command}\r`,
       });
 
@@ -717,7 +790,7 @@ test('audit: a blocked exec stays blocked and audited after the notice ring is f
       const rounds = 21;
       for (let round = 1; round <= rounds; round += 1) {
         const result = await harness.dispatch('ssh.exec', {
-          sessionId: harness.session.id,
+          devSessionId: harness.session.id,
           command,
           timeoutMs: 1000,
         });
@@ -828,21 +901,31 @@ test('audit: an agent serial.write writes one succeeded row and no serial payloa
     const clock = createClock();
     const audit = new HostAuditLog({ documentStore: store, now: clock.now });
     const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + 3) & 0xff)).toString('base64url');
+    const clients = new ClientRegistry({ rootToken });
+    // §5.4.3：agent（mcp）走项目级令牌；壳/CLI 仍用 root（非 MCP 兼容）。
+    const mcpToken = clients.register({ kind: 'mcp', projectKey: AUDIT_PROJECT }).token;
     const dispatcher = createActionDispatcher({
-      clientRegistry: new ClientRegistry({ rootToken }),
+      clientRegistry: clients,
       services: { sessions: service, audit },
     });
-    const dispatch = (action, params, client) => dispatcher.dispatch({ action, params, client }, { token: rootToken });
+    const dispatch = (action, params, client) => dispatcher.dispatch(
+      {
+        action,
+        params: client.kind === 'mcp' ? { ...params, projectKey: AUDIT_PROJECT } : params,
+        client,
+      },
+      { token: client.kind === 'mcp' ? mcpToken : rootToken },
+    );
 
     try {
-      const opened = await dispatch('serial.open', { path: 'COM3', baudRate: 115200 }, MCP_CLIENT);
+      const opened = await dispatch('serial.open', { path: 'COM3', baudRate: 115200, projectKey: AUDIT_PROJECT }, MCP_CLIENT);
       assert.equal(opened.ok, true, JSON.stringify(opened));
       const sessionId = opened.value.session.id;
 
-      const agentWrite = await dispatch('serial.write', { sessionId, data: 'AT+RST\r' }, MCP_CLIENT);
+      const agentWrite = await dispatch('serial.write', { devSessionId: sessionId, data: 'AT+RST\r' }, MCP_CLIENT);
       assert.equal(agentWrite.ok, true, JSON.stringify(agentWrite));
       // 人类面板写同一会话：不属于 §6 的「agent 写入」。
-      const humanWrite = await dispatch('serial.write', { sessionId, data: 'AT+GMR\r' }, PANEL_CLIENT);
+      const humanWrite = await dispatch('serial.write', { devSessionId: sessionId, data: 'AT+GMR\r' }, PANEL_CLIENT);
       assert.equal(humanWrite.ok, true, JSON.stringify(humanWrite));
 
       const document = await readDocument(file);
@@ -880,7 +963,7 @@ test('audit: agent ssh.write and ssh.exec each write one succeeded row, the shel
     try {
       const sessionId = harness.session.id;
 
-      const write = await harness.dispatch('ssh.write', { sessionId, data: 'echo hi\r' });
+      const write = await harness.dispatch('ssh.write', { devSessionId: sessionId, data: 'echo hi\r' });
       assert.equal(write.ok, true, JSON.stringify(write));
 
       // 成功 exec 走 shell integration 的 D 标记收尾（与动作面 exec 用例同一套假 PTY 手法）：
@@ -891,11 +974,11 @@ test('audit: agent ssh.write and ssh.exec each write one succeeded row, the shel
         transport.emitData('uname -a\r\nLinux buildbox 6.1.0\r\n');
         transport.emitData('\x1b]133;D;0\x07\x1b]133;A\x07dev@buildbox:~$ ');
       };
-      const exec = await harness.dispatch('ssh.exec', { sessionId, command: 'uname -a', timeoutMs: 1000 });
+      const exec = await harness.dispatch('ssh.exec', { devSessionId: sessionId, command: 'uname -a', timeoutMs: 1000 });
       assert.equal(exec.ok, true, JSON.stringify(exec));
 
       // 人类在同一个会话上写：`client.kind === 'shell'`，不算「agent 写入」。
-      const human = await harness.dispatch('ssh.write', { sessionId, data: 'ls\r' }, PANEL_CLIENT);
+      const human = await harness.dispatch('ssh.write', { devSessionId: sessionId, data: 'ls\r' }, PANEL_CLIENT);
       assert.equal(human.ok, true, JSON.stringify(human));
 
       const document = await readDocument(file);

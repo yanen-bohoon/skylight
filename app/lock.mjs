@@ -4,7 +4,7 @@ import { readFile, rm } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { discoveryFileName, isProcessAlive, probeHostHealth, writeFileAtomically } from './announce.mjs';
 import { waitForHost, readDiscovery } from './launch.mjs';
 
@@ -200,6 +200,7 @@ export function helloPayload({ pid, discoveryFile, state = 'running', startedAt 
     pid,
     state,
     protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     startedAt,
     discoveryFile,
   };
@@ -219,25 +220,40 @@ function defaultNodeExecutable() {
 }
 
 /**
+ * 主机进程的默认 `cwd`。
+ *
+ * 开发时（`npm start` / `node app/main.mjs`）就是本模块所在的 `app/` 目录。打包后模块住在
+ * `resources/app.asar/app`：asar 是**文件**，不是目录，拿它当 `cwd` 会让 spawn 直接 ENOENT。
+ * 打包产物的安装根目录是 exe 所在目录（`win-unpacked` / NSIS 安装目录），
+ * 这与 `app.asar` 旁的 `app.asar.unpacked`、`resources` 的相对位置也一致。
+ */
+export function defaultInstallDirectory({ moduleUrl = import.meta.url, execPath = process.execPath } = {}) {
+  const here = dirname(fileURLToPath(moduleUrl));
+  return /(?:^|[\\/])app\.asar(?:[\\/]|$)/.test(here) ? dirname(execPath) : here;
+}
+
+/**
  * L3 的 spawn：detached、隐藏窗口、`cwd` = 安装目录，壳开关只有 `--shell=never|auto`。
  *
- * `cwd` 必须是安装目录：主机按相对路径找 `runtime/node.exe`、客户端资源与迁移文件，
- * 从启动器自己的工作目录拉起会让它们全部落到别处。安装器不传 `cwd` 时按本模块所在目录算
- * （它属于安装目录），而不是 `dirname(entry)`——`entry` 也可以是一组 argv（测试替身）。
+ * `cwd` 必须是真实存在的安装目录：主机按相对路径找客户端资源与迁移文件，从启动器自己的
+ * 工作目录拉起会让它们全部落到别处；打包后更是不能落在 `app.asar` 里（见上）。
+ * 安装器不传 `cwd` 时按 `defaultInstallDirectory()` 算，而不是 `dirname(entry)`——
+ * `entry` 也可以是一组 argv（测试替身）。
  */
 export function buildHostSpawn({
   entry = fileURLToPath(new URL('./main.mjs', import.meta.url)),
   node = defaultNodeExecutable(),
   spawn = nodeSpawn,
+  installDirectory = defaultInstallDirectory(),
   /**
    * 壳（Electron 主进程）里 `process.execPath` 是 electron.exe：只换可执行文件会让主机变成
    * 第二个 Electron 应用（不再有 Node 的语义，GUI 进程也可能不退出）。带上
    * `ELECTRON_RUN_AS_NODE=1` 才是「同一个可执行文件，按 Node 跑」。代理/CLI 在真 node 下
-   * 跑时这一项为 false，命令行与 U39 逐字一致。
+   * 跑时这一项为 false，命令行与 U39 逐字一致。打包后同理：`process.execPath` 是
+   * `Skylight.exe`，靠这个开关才会以 Node 模式执行 `app/main.mjs`。
    */
   electronRunAsNode = process.versions.electron !== undefined && node === process.execPath,
 } = {}) {
-  const installDirectory = dirname(fileURLToPath(import.meta.url));
   return ({ shellMode, cwd = installDirectory, env = process.env } = {}) => {
     if (shellMode !== 'never' && shellMode !== 'auto') {
       throw new TypeError('host spawn shell switch must be --shell=never|auto');

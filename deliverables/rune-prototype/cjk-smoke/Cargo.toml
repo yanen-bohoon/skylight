@@ -1,0 +1,10 @@
+[package]
+name = "rune-cjk-smoke"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# 这是本单元的验证夹具，不属于产品代码。C 盘空间不足，rune-vendor 已整体移到 D 盘；
+# 重新拉取后按 01 手册里的 SHA 检出并用 CARGO_TARGET_DIR=D:\rune-target 构建。
+[dependencies]
+rune = { path = "D:/rune-vendor/crates/rune" }

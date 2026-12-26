@@ -1,25 +1,155 @@
 # 只钉构建产物与源码文本，不做全仓 * text=auto：Windows 上 core.autocrlf=true 会把工作区写成 CRLF，
-# 与脚本写出的 LF 一比对就是一次几十行的纯行尾噪声 diff。策略见 README「架构」一节。
-# 被跟踪的 179 个文本文件全部在此钉住（没钉的由 test/encoding.test.mjs 变红兜住，所以不需要 * 兜底）。
-client.js text eol=lf
+# 与脚本写出的 LF 一比对就是一次几十行的纯行尾噪声 diff。
+# 被跟踪的文本文件全部在此钉住（没钉的由 test/encoding.test.mjs 变红兜住，所以不需要 * 兜底）。
 *.mjs text eol=lf
 *.js text eol=lf
 *.md text eol=lf
-# U24：壳的窗口骨架（shell/*.html）是手写文本，与源码同一条规则钉住。
 *.html text eol=lf
 locale/*.json text eol=lf
 .gitattributes text eol=lf
 .gitignore text eol=lf
-cordis.patch.yml text eol=lf
 package.json text eol=lf
 package-lock.json text eol=lf
 # icon.svg 是 6 行纯文本 XML（607 字节、无 NUL、严格 UTF-8 可解），按文本钉才能让图标改动出可读 diff；
 # 把真文本标成 binary 等于让评审看不见它怎么改的。
 icon.svg text eol=lf
-# U33 返工：壳内 vendor 的 React 许可证是纯文本（.js 已由 *.js 钉住），按文本钉，编码守卫才不红。
-shell/vendor/LICENSE.* text eol=lf
-# U36：壳内自带的 xterm 资产（.mjs 已由 *.mjs 钉住；CSS 与许可证是新增文本扩展名）。
 *.css text eol=lf
-shell/vendor/xterm/LICENSE* text eol=lf
-# 两张 png 是仓库里唯一的真二进制：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
+# 12-16 归档补丁与证据文本入库（.patch/.txt/.json）：同属文本，按 LF 钉住才能过编码守卫。
+*.patch text eol=lf
+*.txt text eol=lf
+*.json text eol=lf
+*.ps1 text eol=lf
+*.yml text eol=lf
+# 两张 png 是二进制图片：binary = -text -diff -merge，git 不再对它做行尾转换或文本 diff。
 *.png binary
+# U · 设备摘要栏移除证据的校验清单：无扩展名的纯文本，按 LF 钉住。
+deliverables/evidence/device-summary-removal/SHA256SUMS text eol=lf
+# v1.3 存量人工调试路径清理证据的校验清单：无扩展名的纯文本，按 LF 钉住。
+deliverables/evidence/v1.3-legacy-debug-cleanup/SHA256SUMS text eol=lf
+# v1.3 Debug 只读观测证据的校验清单：无扩展名的纯文本，按 LF 钉住。
+deliverables/evidence/v13-readonly/SHA256SUMS text eol=lf
+# 架构原件 PDF（技术设计定稿 v1.0）是二进制文档，按 binary 钉住，避免被当作文本归一化。
+*.pdf binary
+# 证据文件里有控制台原始输出，含 NUL 字节的按二进制钉住（编码守卫按内容判定，逐条列明不误伤真文本）。
+deliverables/evidence/U-close-timeout/mutations-summary.txt binary
+deliverables/evidence/U-close-timeout/review/out-frozen-contracts.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe-e2e.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe2.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe3.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe4-compat.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe5-open.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe6-cli.txt binary
+deliverables/evidence/U-close-timeout/review/out-probe7-worker.txt binary
+deliverables/evidence/U-main-serial-flood/tests-baseline-main-head.txt binary
+deliverables/evidence/U-main-serial-flood/tests-baseline-review-worktree.txt binary
+deliverables/evidence/U-serial-close-drain/exp1-close-segments.out.json binary
+deliverables/evidence/U-serial-close-drain/exp4-flash-vs-close.out.txt binary
+deliverables/evidence/U-serial-close-drain/exp5-client-model.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx1-real-port.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx2-host-flood.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx2b-close-during-flood.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx3-child-transport.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx3b-child-overhead.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx3c-forcekill-trace.out.txt binary
+deliverables/evidence/U-serial-close-drain/rx4-client-bigframe.out.txt binary
+deliverables/evidence/bench-115200-after-r1.json binary
+deliverables/evidence/bench-115200-after-r2.json binary
+deliverables/evidence/bench-115200-after-r3.json binary
+deliverables/evidence/bench-115200-after.json binary
+deliverables/evidence/bench-115200-before.json binary
+deliverables/evidence/bench-8mib-5000000.json binary
+deliverables/evidence/bench-8mib-921600.json binary
+deliverables/evidence/bench-921600-after-r1.json binary
+deliverables/evidence/bench-921600-after-r2.json binary
+deliverables/evidence/bench-921600-after-r3.json binary
+deliverables/evidence/bench-921600-after.json binary
+deliverables/evidence/bench-921600-before.json binary
+deliverables/evidence/build-client-diff.json binary
+deliverables/evidence/build-client-run.txt binary
+deliverables/evidence/item27-review/dev-evidence-rerun.txt binary
+deliverables/evidence/item27-review/npm-test-baseline-70933b5.txt binary
+deliverables/evidence/item27-review/npm-test-worktree.txt binary
+deliverables/evidence/item27-review/probe-b-security-output.txt binary
+deliverables/evidence/item27-review/probe-c-run.txt binary
+deliverables/evidence/item27-review/review-mutations-m5-retry.txt binary
+deliverables/evidence/item27-review/review-mutations-output.txt binary
+deliverables/evidence/item27-review/tests-new-only.txt binary
+deliverables/evidence/item27-review2/build1.txt binary
+deliverables/evidence/item27-review2/build2.txt binary
+deliverables/evidence/item27-review2/mut-output.txt binary
+deliverables/evidence/item27-review2/mut-r5b-output.txt binary
+deliverables/evidence/item27-review2/npm-test-baseline.txt binary
+deliverables/evidence/item27-review2/npm-test-workspace.txt binary
+deliverables/evidence/item27-review2/perf-run1.txt binary
+deliverables/evidence/item27-review2/perf-run2.txt binary
+deliverables/evidence/item27-review2/perf-run3.txt binary
+deliverables/evidence/item27-review2/rev-a4-output.txt binary
+deliverables/evidence/item27-review2/rev-control-output.txt binary
+deliverables/evidence/item27-review2/rev-empty-output.txt binary
+deliverables/evidence/item27-review2/rev-format-output.txt binary
+deliverables/evidence/item27-review2/rev-ledger-output.txt binary
+deliverables/evidence/item27-review2/rev-regress-output.txt binary
+deliverables/evidence/item27-review2/rev-ui-output.txt binary
+deliverables/evidence/item27-review3/npm-test-baseline.txt binary
+deliverables/evidence/item27-review3/npm-test-workspace.txt binary
+deliverables/evidence/item27-review3/npm-test-workspace2.txt binary
+deliverables/evidence/item28-review/out/a1b.txt binary
+deliverables/evidence/item28-review/out/b6.txt binary
+deliverables/evidence/item28-review/out/d28.txt binary
+deliverables/evidence/item28-review/out/e28.txt binary
+deliverables/evidence/item28-review/out/gate28.txt binary
+deliverables/evidence/item28-review/out/mut28.txt binary
+deliverables/evidence/item28-review/out/perf28.txt binary
+deliverables/evidence/item28-review/out/persist-clean.txt binary
+deliverables/evidence/item28-review/out/targeted-clean.txt binary
+deliverables/evidence/item28-review/out/ui28.txt binary
+deliverables/evidence/log-perf-gate/criterion-proof.out.txt binary
+deliverables/evidence/log-perf-gate/mutation-output.txt binary
+deliverables/evidence/log-perf-gate/stability-summary.txt binary
+deliverables/evidence/log-viewer-byte-gate/gate-evidence-output.txt binary
+deliverables/evidence/log-viewer-byte-gate/mutations-output.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-baseline-r2.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-baseline.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-baseline2.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-workspace-r2.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-workspace-r2b.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-workspace.txt binary
+deliverables/evidence/log-viewer-byte-gate/npm-test-workspace2.txt binary
+deliverables/evidence/log-viewer-byte-gate/r2-heap-probe-output.txt binary
+deliverables/evidence/log-viewer-mutations-output.txt binary
+deliverables/evidence/log-viewer-npm-test.txt binary
+deliverables/evidence/npm-test-baseline.txt binary
+deliverables/evidence/npm-test-workspace.txt binary
+build/*.ico binary
+
+# 调试专项 D0 的接收/恢复镜像与匹配 ELF 是二进制证据，按 binary 钉住。
+deliverables/evidence/debug-d0/s3/c-bench-backup/TEVAE_ESP32.bin binary
+deliverables/evidence/debug-d0/s3/c-bench-backup/TEVAE_ESP32.elf binary
+deliverables/evidence/debug-d0/s3/c-bench-backup/partition-table.bin binary
+deliverables/evidence/debug-d0/s3/recovery/TEVAE_ESP32.bin binary
+deliverables/evidence/debug-d0/s3/recovery/TEVAE_PROD_full.bin binary
+deliverables/evidence/debug-d0/s3/rs-receiver/receiver.elf binary
+deliverables/evidence/debug-d0/s3/rs-receiver/receiver-app.bin binary
+deliverables/evidence/debug-d0/s3/rs-receiver/partition-table-rs.bin binary
+deliverables/evidence/debug-d0/s3/c-bench-backup/rx_keepalive_test.c text eol=lf
+deliverables/evidence/debug-d0/s3/rs-receiver/receiver.rs text eol=lf
+deliverables/evidence/debug-d0/s3/rs-receiver/*.toml text eol=lf
+deliverables/evidence/debug-d0/s3/rs-receiver/Cargo.lock text eol=lf
+deliverables/evidence/debug-d0/s3/rs-receiver/partitions.csv text eol=lf
+deliverables/evidence/debug-d0/s3/s2/owner-receiver.elf binary
+
+# 性能复测证据：tar.gz 归档是二进制，按 binary 钉住（编码守卫按内容判定）。
+*.tar.gz binary
+# GPU 内存专项诊断证据（runtime-gpu-diagnose）：NDJSON 采样、CSV 展开与控制器/壳日志是文本，按 LF 钉住。
+*.ndjson text eol=lf
+*.csv text eol=lf
+*.log text eol=lf
+# 第四批补齐：Rune 原型源码/配置、Python 工具与 JSONL 帧轨迹也是文本，编码守卫要求全部钉住。
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf
+*.jsonl text eol=lf
+*.py text eol=lf
+# ui-copy 证据表/校验清单是文本，编码守卫要求按 LF 钉住。
+*.tsv text eol=lf
+*.sha256 text eol=lf

@@ -1,7 +1,7 @@
 /**
  * 独立主机的协议常量表——冻结契约 §2.1 §2.2 §4.1 §4.4 §4.5 §4.9 的唯一一份可 import 纯数据。
  *
- * 三个进程加一个渲染层（主机、stdio 代理、壳主进程、`client-src/lib/transport.js`）
+ * 三个进程（主机、stdio 代理、壳主进程）
  * 同时读这一份：动作名、事件名、信封形状、协议版本、端点与超时。谁再抄一份字符串
  * 常量，一次改名就会在某一半静默失效（连不上、或认不出事件），所以名字只许从这里取。
  *
@@ -9,7 +9,7 @@
  */
 
 // 流路径只存在一份（host/stream-paths.js），这里原样转出——禁止在这里再写字面量。
-export { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from './stream-paths.js';
+export { CHANNEL_STREAM_PATH } from './stream-paths.js';
 
 /**
  * 主机对外协议版本，不是 MCP 协议版本。
@@ -18,7 +18,7 @@ export { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from './stream-paths
  * `ssh_exec` 变成真实结果），按 §9.2 必须升版本。`/health`、管道 hello、
  * `host.status` 三处报的都是这一个数。
  */
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 /**
  * MCP `initialize.protocolVersion` 接受的日期串，原样沿用 v0。
@@ -29,7 +29,10 @@ export const PROTOCOL_VERSION = 2;
 export const MCP_PROTOCOL_VERSIONS = Object.freeze(['2024-11-05', '2025-03-26', '2025-06-18']);
 
 /** MCP 面 `initialize.serverInfo.version`；与主机代码版本无关（§4.7）。 */
-export const MCP_SERVER_VERSION = '0.2.0';
+export const MCP_SERVER_VERSION = '0.3.0';
+
+/** P1/C1 DevSession 统一模型版本；与 PROTOCOL_VERSION 同时握手，跨版本壳/Host 一律拒绝。 */
+export const DEV_SESSION_MODEL_VERSION = 1;
 
 /** 主机 HTTP 端点（§4.1 端点表）。 */
 export const ENDPOINTS = Object.freeze({
@@ -45,8 +48,21 @@ export const HOST_LISTEN_HOST = '127.0.0.1';
 export const HOST_LISTEN_PORT = 0;
 
 /** `/rpc` 的令牌请求头；WS 不能用自定义头，只能 `?token=`（§4.1）。 */
-export const TOKEN_HEADER = 'x-io-workbench-token';
+export const TOKEN_HEADER = 'x-skylight-token';
 export const TOKEN_QUERY = 'token';
+
+/**
+ * `/rpc`（以及 `/mcp`）的操作上下文请求头（阶段 1B F2）。
+ *
+ * 它们**不是**请求体的键：`{action, params, client}` 的信封形状保持冻结（§4.1），操作号与
+ * 期限只走 HTTP 头，缺省时行为与旧客户端逐字节相同。`operationId` 是调用方的请求号：
+ * 主机用它登记进行中操作与已知终态，重试先核对参数摘要再回进行中/已知结果。
+ * `deadlineAt` 是绝对毫秒时刻（同一台机器上的回环连接，时钟域相同）。
+ */
+export const OPERATION_ID_HEADER = 'x-skylight-operation-id';
+export const OPERATION_DEADLINE_HEADER = 'x-skylight-deadline-at';
+/** 请求号上限：超长按"没给"处理，免得一个头把登记表撑大。 */
+export const OPERATION_ID_MAX_CHARS = 128;
 
 /** `client.kind` 的全部取值；它只用于分类，不隐含任何权限（§4.1）。 */
 export const CLIENT_KINDS = Object.freeze(['shell', 'mcp', 'cli']);
@@ -67,7 +83,7 @@ export const EVENT_REPLAY_WINDOW_MS = 15 * 60 * 1000;
 export const EVENT_FRAME_MAX_BYTES = 256 * 1024;
 
 /**
- * 39 个动作名，按 §4.4 的 A3 + B6 + C5 + D8 + E6 + F11 分族逐字抄。
+ * 30 个公开动作名（U7 一次性收口后，旧管理动作已全部迁出到壳专用能力表）。
  *
  * G4：动作名只许从这里取，`host/actions.js` 的登记表必须与这张表一一对应。
  */
@@ -81,7 +97,15 @@ export const ACTION_NAMES = Object.freeze({
     'sessions.close',
     'sessions.retry',
   ]),
-  SERIAL: Object.freeze(['serial.open', 'serial.write', 'serial.read', 'serial.snapshot', 'serial.flash']),
+  SERIAL: Object.freeze([
+    'serial.open',
+    'serial.write',
+    'serial.read',
+    'serial.snapshot',
+    'serial.flash',
+    'serial.wait',
+    'serial.raw.read',
+  ]),
   SSH: Object.freeze([
     'ssh.open',
     'ssh.write',
@@ -93,23 +117,21 @@ export const ACTION_NAMES = Object.freeze({
     'ssh.resize',
   ]),
   LOGS: Object.freeze(['logs.sessions', 'logs.read', 'logs.prune', 'logs.settings', 'ssh.archive.get', 'ssh.archive.now']),
-  RETIRED: Object.freeze([
-    'ports.list',
-    'ssh.profiles.list',
-    'ssh.profiles.create',
-    'ssh.profiles.update',
-    'ssh.profiles.delete',
-    'ssh.profiles.repair',
-    'ssh.profiles.rotate',
-    'ssh.profiles.audit',
-    'ssh.guard.get',
-    'ssh.guard.set',
-    'ssh.hostkey.changes',
-  ]),
 });
 
-/** 39 个动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
+/** 30 个公开动作名的扁平顺序表（§4.4 表的阅读顺序）。 */
 export const ACTION_LIST = Object.freeze(Object.values(ACTION_NAMES).flat());
+
+/**
+ * 壳专用能力名冻结表（action: null、entries: ['shell']）：不是公开动作，不占
+ * ACTION_LIST / MCP 工具面；壳需要的端口/SSH 只读与串口配置能力在这里以明确的壳专用名字存在。
+ */
+export const SHELL_CAPABILITY_NAMES = Object.freeze({
+  SERIAL_CONFIGURE: 'serial.configure',
+  PORTS: 'shell.ports',
+  SSH_PROFILES: 'shell.ssh.profiles',
+  SSH_GUARD: 'shell.ssh.guard',
+});
 
 /**
  * 15 个事件名，E1–E15 顺序即 §4.5 表的顺序。
@@ -162,7 +184,53 @@ export const TIMEOUTS = Object.freeze({
   SSH_WAIT_MAX_MS: 60_000,
   /** `ssh.exec` 的 maxChars 默认值（§4.4 D 的 stdout 语义段）。 */
   SSH_EXEC_MAX_CHARS: 64 * 1024,
+  /**
+   * 一次 `/rpc` 的调用方等待上限（阶段 1B F2）。
+   *
+   * 缺省期限让"调用方停止等待"有明确时刻，而不是靠库/OS 的默认超时；到点后**调用方**不再
+   * 等待，主机侧按操作类别收尾（烧录/关闭这类 `finish` 操作绝不在这里被粗暴中断）。
+   */
+  RPC_DEADLINE_MS: 300_000,
+  /** 主机愿意接受的操作期限上限：调用方写得再大也只等到这里。 */
+  RPC_DEADLINE_MAX_MS: 900_000,
+  /** 默认等待设备上线时长（ms）；与总期限关系见 `operationDeadlineMs`。 */
+  DEFAULT_WAIT_FOR_DEVICE_MS: 300_000,
+  /** 总期限在「等上线 + 各阶段预算」之外保留的冗余（ms）。 */
+  DEADLINE_MARGIN_MS: 10_000,
 });
+
+/**
+ * 按调用参数动态计算代理/Host 统一操作总期限（阻断 2）：
+ * 等上线 `waitForDeviceMs` + 准备/执行 `timeoutMs` + 恢复 `resumeTimeoutMs`
+ * + 复位 `resetTimeoutMs` + 启动日志 `bootLogMs` + 余量；截断到主机上限。
+ *
+ * 工具内默认：waitForDeviceMs=0、timeoutMs=60000、resumeTimeoutMs=15000、
+ * resetTimeoutMs=15000、bootLogMs=0；默认 waitForDeviceMs 取 300000，
+ * 因此默认链路总期限为 410000ms，覆盖 300s 深睡 + 3s 窗口与全部后续阶段。
+ */
+export function operationDeadlineMs(params = {}) {
+  const positive = (value, fallback) => (
+    Number.isInteger(value) && value >= 0 ? value : fallback
+  );
+  const waitForDeviceMs = params.waitForDeviceMs === undefined
+    ? TIMEOUTS.DEFAULT_WAIT_FOR_DEVICE_MS
+    : positive(params.waitForDeviceMs, 0);
+  const timeoutMs = positive(params.timeoutMs, 60_000);
+  const resumeTimeoutMs = positive(params.resumeTimeoutMs, 15_000);
+  const resetTimeoutMs = positive(params.resetTimeoutMs, 15_000);
+  const bootLogMs = positive(params.bootLogMs, 0);
+  const total = waitForDeviceMs + 60_000 + timeoutMs + resumeTimeoutMs + resetTimeoutMs
+    + bootLogMs + TIMEOUTS.DEADLINE_MARGIN_MS;
+  return Math.min(total, TIMEOUTS.RPC_DEADLINE_MAX_MS);
+}
+
+/**
+ * `serial.read` / MCP `serial_read` 的 `include` 取值（§4.4 C）。
+ *
+ * 缺省 `both` 与旧回包逐字节相同；`text` 只是去掉 `events`，`events` 只是去掉
+ * 顶层 `text`，其余字段（游标、行数、raw 摘要）一个不动。
+ */
+export const SERIAL_READ_INCLUDE_VALUES = Object.freeze(['text', 'events', 'both']);
 
 /** 动作层判参数走这唯一一个码，不另写判据（§4.4 通用说明）。 */
 export const VALIDATION_FAILED_CODE = 'session/validation-failed';

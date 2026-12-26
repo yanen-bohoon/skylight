@@ -1,0 +1,1132 @@
+/**
+ * v2.0 五工具：A1/A8 与第一阶段 session → capture → inspect → close 的可复跑测试。
+ *
+ * 真实适配器只用仓库里的假 OpenOCD 进程（真子进程 + 真本机 TCP），不接板、不跑真
+ * OpenOCD。五个工具走真分派器 `dispatchDebug()`、真令牌/作用域/身份、真 DeviceService，
+ * 只把探针换成测试夹具。
+ */
+
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createDeviceService } from '../host/device-service.js';
+import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
+import { DEBUG_ACTION_LIST, DEBUG_TOOL_ACTIONS } from '../host/debug-tools-contract.js';
+import { summarizeExperiment } from '../host/debug-experiment-math.js';
+import { TOOL_NAMES, TOOLS, TOOL_ACTIONS } from '../host/mcp-face.js';
+import { ACTION_LIST } from '../host/protocol.js';
+import { actionHarness } from './action-harness.mjs';
+import { createHostServer } from '../host/host-server.js';
+import { ENDPOINTS } from '../host/protocol.js';
+
+const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
+const PROJECT = 'project-a';
+const withDevSessionId = (params = {}) => {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)
+    || !Object.hasOwn(params, 'sessionId') || Object.hasOwn(params, 'devSessionId')) return params;
+  const { sessionId, ...rest } = params;
+  return { ...rest, devSessionId: sessionId };
+};
+const T0 = 1_760_000_000_000;
+const MAC = 'CC:68:C7:8D:B4:0C';
+const DEVICE = `esp32s3:${MAC}`;
+const PROBE_REF = `usb-jtag:${MAC}`;
+const defaultProbeEnumerator = async () => [{
+  probeRef: PROBE_REF,
+  kind: 'usb-jtag',
+  locator: `usb-jtag://303A:1001/${MAC}`,
+  serial: MAC,
+  serialNumber: MAC,
+  mac: MAC,
+  present: true,
+  recognized: true,
+}];
+const HOME = await mkdtemp(join(tmpdir(), 'skylight-debug-five-tools-'));
+const ENV = Object.freeze({
+  SKYLIGHT_DEBUG_OPENOCD: '1',
+  SKYLIGHT_HOME: HOME,
+  SKYLIGHT_OPENOCD_PATH: process.execPath,
+});
+const OPEN_ARGS = Object.freeze({
+  action: 'open',
+  deviceRef: DEVICE,
+  probeRef: PROBE_REF,
+  profileRef: 'esp32s3',
+  requestId: 'open-1',
+});
+
+const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
+const adapters = new Set();
+after(async () => {
+  for (const adapter of adapters) await adapter.close().catch(() => {});
+  await rm(HOME, { recursive: true, force: true }).catch(() => {});
+});
+
+function fakeAdapter(mode = 'normal', options = {}) {
+  const adapter = createOpenOcdAdapter({
+    command: process.execPath,
+    prefixArgs: [FIXTURE],
+    scriptsDir: process.cwd(),
+    env: { ...process.env, FAKE_OPENOCD_MODE: mode },
+    requestTimeoutMs: options.requestTimeoutMs ?? 1000,
+    expectedSerial: options.expectedSerial ?? null,
+    adapterSerial: options.adapterSerial ?? options.expectedSerial ?? null,
+    startupTimeoutMs: 5000,
+    connectTimeoutMs: 1000,
+    connectionLogSettleMs: 100,
+    closeGraceMs: 300,
+    killWaitMs: 2000,
+  });
+  adapters.add(adapter);
+  let requests = 0;
+  return {
+    adapter: {
+      request(optionsForRequest) { requests += 1; return adapter.request(optionsForRequest); },
+      close: () => adapter.close(),
+      stats: () => adapter.stats(),
+      output: () => adapter.output(),
+      diagnostics: () => adapter.diagnostics(),
+    },
+    count: () => requests,
+  };
+}
+
+function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true } = {}) {
+  const devices = createDeviceService({ now });
+  const created = [];
+  const defaultGrant = {
+    id: 'g-test-all',
+    projectKey: PROJECT,
+    deviceId: DEVICE,
+    actions: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment'],
+    impact: ['all'],
+    scope: 'device',
+    issuedAt: T0,
+    expiresAt: T0 + 60 * 60 * 1000,
+  };
+  const debugTools = createDebugToolService({
+    enabled,
+    devices,
+    serial,
+    audit,
+    env: ENV,
+    now,
+    grants: grants ?? [defaultGrant],
+    elfs,
+    enumerateProbes: enumerator ?? defaultProbeEnumerator,
+    requestTimeoutMs: 300,
+    closeTimeoutMs: 500,
+    adapterFactory: (adapterOptions) => {
+      const fake = fakeAdapter(mode, adapterOptions);
+      created.push(fake);
+      return fake.adapter;
+    },
+  });
+  const harness = actionHarness({ services: { devices, debugTools }, now });
+  const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+  const harnessCall = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
+    {
+      action,
+      params: { projectKey: PROJECT, ...withDevSessionId(params) },
+      client: { kind: 'mcp', pid: 1 },
+    },
+    {
+      token: options.token ?? token,
+      ...options.operationId === undefined ? {} : { operationId: options.operationId },
+      ...options.signal === undefined ? {} : { signal: options.signal },
+    },
+  );
+  const call = (action, params = {}, options = {}) => {
+    const needGrant = params.grantRef === undefined && (
+      (action === 'debug.session' && params.action === 'open')
+      || action === 'debug.control'
+      || action === 'debug.inspect'
+      || (action === 'debug.trace' && params.action === 'start')
+      || (action === 'debug.experiment' && params.action === 'start')
+    );
+    return harnessCall(action, needGrant && autoGrant ? { ...params, grantRef: defaultGrant.id } : params, options);
+  };
+  const rawCall = (action, params = {}, options = {}) => harnessCall(action, params, options);
+  return {
+    devices, debugTools, created, call, rawCall, callShell: harness.callShell,
+    clients: harness.clients, dispatcher: harness.dispatcher, token,
+  };
+}
+
+test('A1: tools/list has five independent debug tools; no sixth universal debug', () => {
+  for (const name of ['debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment']) {
+    assert.ok(TOOL_NAMES.includes(name), `${name} missing`);
+    assert.ok(TOOLS.some((tool) => tool.name === name));
+  }
+  assert.equal(new Set(DEBUG_ACTION_LIST).size, 5);
+  assert.deepEqual(Object.keys(DEBUG_TOOL_ACTIONS).sort(), [
+    'debug_control', 'debug_experiment', 'debug_inspect', 'debug_session', 'debug_trace',
+  ]);
+  assert.equal(TOOL_NAMES.filter((name) => name === 'debug').length, 0, '不允许第六个万能 debug');
+  assert.equal(TOOL_NAMES.length, 17);
+  assert.equal(ACTION_LIST.length, 30, '五个 debug 动作不挤进公开 30 动作');
+  for (const name of TOOL_NAMES.slice(0, 12)) {
+    assert.ok(TOOL_ACTIONS[name] !== undefined, `既有工具 ${name} 仍可用`);
+  }
+  // 每个 debug 工具映射到独立动作，且不是同一个万能命令。
+  const actions = Object.values(DEBUG_TOOL_ACTIONS);
+  assert.equal(new Set(actions).size, 5);
+});
+
+test('A1: disabled real debug does not start a process or secretly enable', async () => {
+  let enumerated = 0;
+  const { debugTools, created, call } = makeHarness({
+    enabled: false,
+    enumerator: async () => { enumerated += 1; return [{ probeRef: 'usb-serial:COM1', kind: 'usb-serial-function' }]; },
+  });
+  const probes = await call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.startedOpenOcd, false);
+  assert.equal(probes.value.openedSerial, false);
+  assert.equal(probes.value.probes.length, 0);
+  assert.equal(probes.value.enumeration.executed, false);
+  assert.equal(probes.value.unenumerated, 'debug-disabled');
+  assert.equal(enumerated, 0, '调试门关闭时不得调用枚举器');
+  assert.equal(created.length, 0, 'probes 不构造适配器/进程');
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, false);
+  assert.equal(open.error.code, 'unsupported');
+  assert.equal(open.error.details.reason, 'debug-disabled');
+  assert.equal(created.length, 0, '默认关闭时 open 不构造适配器');
+  const stats = debugTools.stats();
+  for (const key of ['sessions', 'traces', 'timers']) assert.equal(stats[key], 0, key);
+  await debugTools.dispose();
+});
+
+test('phase 1: open → state → capture → inspect(snapshot) → close, no hardware on history read', async () => {
+  const { debugTools, created, call, callShell } = makeHarness();
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  assert.equal(open.value.session.source, 'real');
+  assert.equal(open.value.session.simulated, false);
+  assert.equal(open.value.session.generation, 1);
+  assert.equal(open.value.target.mac, MAC);
+  assert.equal(open.value.target.dualCoreClaim, false);
+  assert.equal(open.value.capabilities.dimensions.callable.status, 'available');
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const runId = open.value.session.runId;
+  const adapter = created[0];
+
+  const state = await call('debug.session', { action: 'state', sessionId, generation });
+  assert.equal(state.ok, true, JSON.stringify(state));
+  assert.equal(state.value.cores[0].core, 0);
+  assert.equal(state.value.cores[1].state, 'unknown');
+  assert.equal(state.value.target.dualCoreClaim, false);
+
+  const requestsAfterOpen = adapter.count();
+  const capture = await call('debug.control', {
+    action: 'capture',
+    sessionId,
+    generation,
+    runId,
+    requestId: 'cap-1',
+    core: 0,
+    include: [
+      { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+      { kind: 'memory', address: '0x3fc88000', length: 16 },
+      { kind: 'stack', depth: 4 },
+      { kind: 'variable', name: 'rx_count', frame: 0 },
+    ],
+  });
+  assert.equal(capture.ok, true, JSON.stringify(capture));
+  assert.ok(capture.value.snapshotId.startsWith('snap-'));
+  assert.equal(capture.value.before, 'running');
+  assert.equal(capture.value.after, 'running');
+  assert.equal(capture.value.restore.status, 'resumed');
+  assert.equal(capture.value.restore.haltedByUs, true);
+  assert.equal(capture.value.stopId.startsWith('stop-'), true);
+  assert.ok(adapter.count() > requestsAfterOpen, 'capture 真的走了适配器');
+  const commandLog = adapter.adapter.output().stderr;
+  assert.match(commandLog, /cmd targets esp32s3\.cpu0/);
+  assert.match(commandLog, /cmd esp32s3\.cpu0 curstate/);
+  assert.match(commandLog, /cmd read_memory 0x3fc88000 32 4/);
+  assert.doesNotMatch(commandLog, /cmd target-state/);
+  assert.doesNotMatch(commandLog, /cmd read-memory /);
+  const feedback = (await callShell('devices.state', { deviceId: DEVICE })).value.recent.feedback;
+  assert.match(feedback.text, /debug\.control\.capture/);
+  assert.match(feedback.text, /source=real/);
+  assert.equal(feedback.source, 'debug', '窗口与 MCP 读同一份调试摘要');
+
+  const afterCaptureRequests = adapter.count();
+  const inspect = await call('debug.inspect', {
+    action: 'read',
+    snapshotId: capture.value.snapshotId,
+    items: [
+      { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+      { kind: 'memory', address: '0x3fc88000', length: 16 },
+      { kind: 'stack', depth: 4 },
+      { kind: 'variable', name: 'rx_count', frame: 0 },
+    ],
+  });
+  assert.equal(inspect.ok, true, JSON.stringify(inspect));
+  assert.equal(inspect.value.source, 'snapshot');
+  assert.equal(inspect.value.items[0].status, 'ok');
+  assert.equal(inspect.value.items[0].values.pc, '0x42015a2b');
+  assert.equal(inspect.value.items[1].status, 'ok');
+  assert.equal(inspect.value.items[2].status, 'ok');
+  assert.equal(inspect.value.items[3].status, 'not_captured');
+  assert.match(inspect.value.items[3].suggestion, /ELF|symbol|capture/);
+  assert.equal(adapter.count(), afterCaptureRequests, '历史快照读取绝不访问硬件');
+
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.equal(close.value.closed, true);
+  assert.equal(close.value.cleanup.adapterClosed, true);
+  assert.equal(close.value.cleanup.manualPause, 'not_applicable');
+  const repeated = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(repeated.ok, true);
+  assert.equal(repeated.value.alreadyClosed, true);
+  await sleep(250);
+  assert.deepEqual(
+    { sessions: debugTools.stats().sessions, traces: debugTools.stats().traces, timers: debugTools.stats().timers },
+    { sessions: 0, traces: 0, timers: 0 },
+    '关闭后不残留会话/trace/计时器',
+  );
+  assert.equal(adapter.adapter.stats().processes, 0, '关闭后自有进程归零');
+  await debugTools.dispose();
+});
+
+test('capture restore failure: top-level restore_failed with snapshotId; close does not claim idle', async () => {
+  const { debugTools, call } = makeHarness({ mode: 'hang-resume' });
+  const open = await call('debug.session', { ...OPEN_ARGS, requestId: 'open-hang' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const capture = await call('debug.control', {
+    action: 'capture',
+    sessionId,
+    generation,
+    requestId: 'cap-hang',
+    maxPauseMs: 100,
+    include: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }],
+  });
+  assert.equal(capture.ok, false);
+  assert.equal(capture.error.code, 'restore_failed');
+  assert.ok(capture.snapshotId.startsWith('snap-'));
+  assert.equal(capture.capture, 'complete');
+  assert.equal(capture.after, 'unknown');
+  assert.equal(capture.restore, 'unverified');
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.equal(close.value.finalStateUnknown, true);
+  await debugTools.dispose();
+});
+
+test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expired plan fail before hardware', async () => {
+  let clock = T0;
+  const auditRows = [];
+  const audit = { recordBestEffort(row) { auditRows.push(row); return row; } };
+  const { debugTools, created, call } = makeHarness({
+    now: () => clock,
+    audit,
+    autoGrant: false,
+    grants: [
+      { id: 'g-connect', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect'], impact: ['control'], expiresAt: T0 + 20 * 60_000 },
+      { id: 'g-reset', projectKey: PROJECT, deviceId: DEVICE, actions: ['reset'], impact: ['reset'], expiresAt: T0 + 20 * 60_000 },
+    ],
+  });
+  const open = await call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const adapter = created[0];
+  const before = adapter.count();
+
+  const reset = await call('debug.control', {
+    action: 'reset', sessionId, generation, core: 0, requestId: 'reset-denied', resetType: 'halt',
+  });
+  assert.equal(reset.ok, false);
+  assert.equal(reset.error.code, 'permission_denied');
+  assert.equal(reset.error.executed, false);
+  assert.equal(adapter.count(), before, '无权限 reset 不触碰硬件');
+
+  const experiment = await call('debug.experiment', {
+    action: 'plan',
+    sessionId,
+    generation,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX ready' },
+    collect: [{ kind: 'capture' }],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 5,
+    timeoutMs: 30000,
+  });
+  assert.equal(experiment.ok, false);
+  assert.equal(experiment.error.code, 'permission_denied');
+  assert.equal(experiment.error.executed, false);
+  assert.equal(adapter.count(), before, '实验夹带未授权 capture 不触碰硬件');
+
+  const wrongCore = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'cap-core', core: 1,
+    include: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(wrongCore.ok, false);
+  assert.equal(wrongCore.error.code, 'unsupported');
+  const badCore = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'cap-core-9', core: 9,
+    include: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(badCore.ok, false);
+  assert.equal(badCore.error.code, 'invalid_argument');
+  assert.equal(adapter.count(), before, '错误核不触碰硬件');
+
+  const staleStop = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'cap-stop', stopId: 'stop-999',
+    include: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(staleStop.ok, false);
+  assert.equal(staleStop.error.code, 'stale_stop');
+  assert.equal(adapter.count(), before, '陈旧 stopId 不触碰硬件');
+
+  const plan = await call('debug.experiment', {
+    action: 'plan',
+    sessionId,
+    generation,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX ready' },
+    collect: [{ kind: 'event_interval_ms' }],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 5,
+    timeoutMs: 30000,
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  clock = T0 + 10 * 60 * 1000;
+  const expired = await call('debug.experiment', { action: 'start', planId: plan.value.planId, sessionId, generation });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.error.code, 'expired');
+  assert.equal(expired.error.executed, false);
+  assert.equal(adapter.count(), before, '过期计划不触碰硬件');
+
+  // 审计可追溯：拒绝发生在触碰硬件之前，且 details.reason 能说明是哪一条授权没过。
+  const blockedRows = auditRows.filter((row) => row.action === 'debug.control' && row.outcome === 'blocked');
+  assert.ok(blockedRows.length >= 1, 'A8 拒绝必须有审计行');
+  assert.ok(blockedRows.some((row) => row.code === 'permission_denied'));
+  assert.ok(blockedRows.some((row) => row.details?.reason === 'grant-missing'));
+  const experimentRows = auditRows.filter((row) => row.action === 'debug.experiment' && row.outcome === 'blocked');
+  assert.ok(experimentRows.some((row) => row.details?.reason === 'grant-missing'));
+  await debugTools.dispose();
+});
+
+test('A6 math: six events form five intervals; only the third is abnormal; gaps/no samples', () => {
+  const events = [0, 1000, 2000, 4500, 5500, 6500].map((hostTime, index) => ({ hostTime, seq: index + 1 }));
+  const summary = summarizeExperiment({
+    events,
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+  });
+  assert.equal(summary.eventCount, 6);
+  assert.equal(summary.intervalCount, 5);
+  assert.equal(summary.validCount, 5);
+  assert.equal(summary.meanMs, 1300);
+  assert.equal(summary.abnormalCount, 1);
+  assert.equal(summary.abnormal[0].index, 3);
+  assert.equal(summary.abnormal[0].deltaMs, 2500);
+  assert.equal(summary.verdict, 'abnormal');
+  assert.equal(summary.clock, 'host-observed');
+
+  const gapped = summarizeExperiment({
+    events: [
+      { hostTime: 0, seq: 1 },
+      { hostTime: 1000, seq: 2 },
+      { hostTime: 9000, seq: 3 },
+    ],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    gapThresholdMs: 3000,
+  });
+  assert.equal(gapped.validCount, 1);
+  assert.equal(gapped.invalidCount, 1);
+  assert.equal(gapped.invalid[0].invalidReason, 'time-gap');
+
+  const empty = summarizeExperiment({ events: [], compare: { op: 'gt', threshold: 1 } });
+  assert.equal(empty.pass, false);
+  assert.equal(empty.verdict, 'no_samples');
+});
+
+test('trace: real serial_event ring, cursors, overwrite accounting, stop idempotent', async () => {
+  const listeners = new Map();
+  const serial = {
+    listSessions: ({ scope }) => (scope.projectKey === PROJECT ? [{ id: 'serial-1' }] : []),
+    subscribe: (id, listener, { scope }) => {
+      assert.equal(scope.projectKey, PROJECT);
+      listeners.set(id, listener);
+      return () => listeners.delete(id);
+    },
+  };
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', { ...OPEN_ARGS, requestId: 'open-trace' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const started = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'trace-1',
+    source: 'serial_event', streamRef: 'serial-1', maxEvents: 8, durationMs: 60_000,
+    filter: { contains: 'RX' },
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.value.traceId, 'trace-1');
+  const listener = listeners.get('serial-1');
+  assert.equal(typeof listener, 'function');
+  for (let index = 0; index < 10; index += 1) {
+    listener({ type: 'data', lines: [{ text: `RX ${index}`, hostTime: T0 + index }] });
+  }
+  listener({ type: 'data', lines: [{ text: 'other line', hostTime: T0 + 99 }] });
+  const read = await call('debug.trace', { action: 'read', traceId: 'trace-1', after: 0, limit: 128 });
+  assert.equal(read.ok, true, JSON.stringify(read));
+  assert.equal(read.value.events.length, 8);
+  assert.equal(read.value.lost.bufferOverwrite, 2);
+  assert.deepEqual(read.value.gaps, [{ from: 1, to: 2, reason: 'buffer-overwrite' }]);
+  assert.equal(read.value.events[0].seq, 3);
+  assert.equal(read.value.events.at(-1).seq, 10);
+  assert.ok(read.value.events.every((event) => event.text.startsWith('RX')));
+  const stopped = await call('debug.trace', { action: 'stop', traceId: 'trace-1' });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.value.state, 'stopped');
+  const stoppedAgain = await call('debug.trace', { action: 'stop', traceId: 'trace-1' });
+  assert.equal(stoppedAgain.value.alreadyStopped, true);
+  const rejected = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'trace-rtt',
+    source: 'rtt', streamRef: 'serial-1',
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'unsupported');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+test('capture preconditions: idempotent open, live read needs halt, unknown state refuses auto-halt, manual pause survives close', async () => {
+  const { debugTools, created, call } = makeHarness();
+  const first = await call('debug.session', { ...OPEN_ARGS, requestId: 'open-idem' });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const sessionId = first.value.session.sessionId;
+  const generation = first.value.session.generation;
+  const again = await call('debug.session', { ...OPEN_ARGS, requestId: 'open-idem' });
+  assert.equal(again.ok, true, JSON.stringify(again));
+  assert.equal(again.value.session.sessionId, sessionId, '同 requestId 重试返回原会话');
+  assert.equal(created.length, 1, '幂等重试不得开第二个进程');
+  const conflict = await call('debug.session', { ...OPEN_ARGS, requestId: 'open-idem', onClose: 'resume_if_host_paused' });
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error.code, 'request_conflict');
+
+  const adapter = created[0];
+  const beforeLive = adapter.count();
+  const live = await call('debug.inspect', {
+    action: 'read', sessionId, generation,
+    items: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(live.ok, false);
+  assert.equal(live.error.code, 'needs_halt');
+  assert.ok(adapter.count() > beforeLive, '实时读只做了状态查询');
+  assert.doesNotMatch(created[0].adapter.output().stderr, /cmd halt/, '实时读绝不隐式 halt');
+
+  const halt = await call('debug.control', { action: 'halt', sessionId, generation, requestId: 'halt-1', core: 0 });
+  assert.equal(halt.ok, true, JSON.stringify(halt));
+  assert.equal(halt.value.changed, true);
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.equal(close.value.cleanup.manualPause, 'left_halted_manual');
+  assert.equal(close.value.finalCores[0].state, 'halted', '手动暂停不因 close 被无条件恢复');
+  await debugTools.dispose();
+});
+
+test('capture refuses auto-halt when the original state is unknown', async () => {
+  const { debugTools, created, call } = makeHarness({ mode: 'state-unknown' });
+  const open = await call('debug.session', { ...OPEN_ARGS, requestId: 'open-unknown' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const capture = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'cap-unknown',
+    include: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(capture.ok, false);
+  assert.equal(capture.error.code, 'state_unknown');
+  assert.equal(capture.error.executed, false);
+  assert.doesNotMatch(created[0].adapter.output().stderr, /cmd halt/, '原状态未知不得发 halt');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+
+test('A1: real /mcp path lists and calls the five debug tools with an MCP project token', async () => {
+  const { debugTools, dispatcher, clients, token } = makeHarness({
+    enabled: false,
+    enumerator: async () => [],
+  });
+  const host = createHostServer({ dispatcher, clientRegistry: clients });
+  const port = await host.listen();
+  const url = `http://127.0.0.1:${port}${ENDPOINTS.MCP}?token=${encodeURIComponent(token)}`;
+  const call = async (message) => (await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(message),
+  })).json();
+  try {
+    const listed = await call({ jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    const names = listed.result.tools.map((tool) => tool.name);
+    for (const name of ['debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment']) {
+      assert.ok(names.includes(name), `${name} missing from /mcp tools/list`);
+    }
+    const probes = await call({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'debug_session', arguments: { project: PROJECT, action: 'probes' } },
+    });
+    const payload = JSON.parse(probes.result.content[0].text);
+    assert.equal(payload.ok, true, JSON.stringify(payload));
+    assert.equal(payload.startedOpenOcd, false);
+    const universal = await call({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'debug', arguments: { project: PROJECT, action: 'probes' } },
+    });
+    assert.equal(universal.error.code, -32602, '不存在第六个万能 debug 工具');
+    const viaRpc = await fetch(`http://127.0.0.1:${port}${ENDPOINTS.RPC}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-skylight-token': token },
+      body: JSON.stringify({ action: 'debug.session', params: { projectKey: PROJECT, action: 'probes' }, client: { kind: 'mcp' } }),
+    });
+    const rpcBody = await viaRpc.json();
+    assert.equal(rpcBody.ok, false, 'debug.* 不进入公开 /rpc 动作面');
+    assert.equal(rpcBody.error.code, 'host/internal');
+  } finally {
+    await host.close();
+    await debugTools.dispose();
+  }
+});
+
+/** 合成最小 ELF32 Xtensa（仅符号表），用于验证变量/任务符号匹配逻辑；不是真实固件。 */
+function buildElf(symbols) {
+  const shstr = Buffer.from('\0.shstrtab\0.strtab\0.symtab\0', 'utf8');
+  const shstrOff = (name) => shstr.indexOf(Buffer.from(`\0${name}\0`)) + 1;
+  const names = symbols.map((symbol) => symbol.name);
+  const strtab = Buffer.concat([Buffer.from([0]), ...names.map((name) => Buffer.from(`${name}\0`, 'utf8'))]);
+  const nameOffsets = new Map();
+  let cursor = 1;
+  for (const name of names) { nameOffsets.set(name, cursor); cursor += Buffer.byteLength(name) + 1; }
+  const symtab = Buffer.alloc(16 * (symbols.length + 1));
+  symbols.forEach((symbol, index) => {
+    const at = 16 * (index + 1);
+    symtab.writeUInt32LE(nameOffsets.get(symbol.name), at);
+    symtab.writeUInt32LE(symbol.address >>> 0, at + 4);
+    symtab.writeUInt32LE(symbol.size ?? 0, at + 8);
+    symtab[at + 12] = (1 << 4) | (symbol.type ?? 1);
+    symtab[at + 13] = 0;
+    symtab.writeUInt16LE(1, at + 14);
+  });
+  const shstrOffValue = 52;
+  const strtabOffValue = shstrOffValue + shstr.length;
+  const symtabOffValue = strtabOffValue + strtab.length;
+  const shoff = symtabOffValue + symtab.length;
+  const header = Buffer.alloc(52);
+  header[0] = 0x7f; header[1] = 0x45; header[2] = 0x4c; header[3] = 0x46;
+  header[4] = 1; header[5] = 1; header[6] = 1;
+  header.writeUInt16LE(2, 16);
+  header.writeUInt16LE(94, 18);
+  header.writeUInt32LE(1, 20);
+  header.writeUInt32LE(shoff, 32);
+  header.writeUInt16LE(52, 40);
+  header.writeUInt16LE(40, 46);
+  header.writeUInt16LE(4, 48);
+  header.writeUInt16LE(1, 50);
+  const sections = Buffer.alloc(40 * 4);
+  const writeSection = (index, nameOffset, type, offset, size, link = 0, entsize = 0) => {
+    const at = 40 * index;
+    sections.writeUInt32LE(nameOffset, at);
+    sections.writeUInt32LE(type, at + 4);
+    sections.writeUInt32LE(0, at + 8);
+    sections.writeUInt32LE(0, at + 12);
+    sections.writeUInt32LE(offset, at + 16);
+    sections.writeUInt32LE(size, at + 20);
+    sections.writeUInt32LE(link, at + 24);
+    sections.writeUInt32LE(1, at + 32);
+    sections.writeUInt32LE(entsize, at + 36);
+  };
+  writeSection(1, shstrOff('.shstrtab'), 3, shstrOffValue, shstr.length, 0, 0);
+  writeSection(2, shstrOff('.strtab'), 3, strtabOffValue, strtab.length, 0, 0);
+  writeSection(3, shstrOff('.symtab'), 2, symtabOffValue, symtab.length, 2, 16);
+  return Buffer.concat([header, shstr, strtab, symtab, sections]);
+}
+
+test('control: reset/step, owned hardware breakpoint hit with stopId, watchpoint set/remove, close cleanup', async () => {
+  const { debugTools, created, call } = makeHarness({ mode: 'bp-hit' });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+
+  const reset = await call('debug.control', {
+    action: 'reset', sessionId, generation, requestId: 'reset-1', resetType: 'halt',
+  });
+  assert.equal(reset.ok, true, JSON.stringify(reset));
+  assert.equal(reset.value.after, 'halted');
+  assert.match(reset.value.stopId, /^stop-/);
+  assert.equal(reset.value.rebind.deviceId, DEVICE);
+  const resetEvent = reset.value.stopId;
+  const stateAfterReset = await call('debug.session', { action: 'state', sessionId, generation });
+  assert.ok(stateAfterReset.value.stopEvents.some((event) => event.stopId === resetEvent && event.reason === 'reset'));
+
+  const step = await call('debug.control', {
+    action: 'step', sessionId, generation, requestId: 'step-1', level: 'instruction', stopId: reset.value.stopId,
+  });
+  assert.equal(step.ok, true, JSON.stringify(step));
+  assert.notEqual(step.value.beforePc, step.value.afterPc);
+  assert.match(step.value.stopId, /^stop-/);
+
+  const bp = await call('debug.control', {
+    action: 'breakpoint_set', sessionId, generation, requestId: 'bp-1',
+    address: step.value.afterPc, length: 4, type: 'hw',
+  });
+  assert.equal(bp.ok, true, JSON.stringify(bp));
+  assert.match(bp.value.handle, /^bp-/);
+  assert.equal(bp.value.owner.kind, 'mcp');
+  const resume = await call('debug.control', {
+    action: 'resume', sessionId, generation, requestId: 'resume-hit-1', stopId: step.value.stopId,
+  });
+  assert.equal(resume.ok, true, JSON.stringify(resume));
+  assert.equal(resume.value.after, 'halted');
+  assert.equal(resume.value.hit.reason, 'breakpoint_hit');
+  assert.equal(resume.value.hit.handle, bp.value.handle);
+  const stateHit = await call('debug.session', { action: 'state', sessionId, generation });
+  assert.ok(stateHit.value.stopEvents.some((event) => event.stopId === resume.value.stopId && event.reason === 'breakpoint_hit'));
+
+  const removed = await call('debug.control', {
+    action: 'breakpoint_remove', sessionId, generation, requestId: 'bp-remove-1', handle: bp.value.handle,
+  });
+  assert.equal(removed.ok, true, JSON.stringify(removed));
+
+  const wp = await call('debug.control', {
+    action: 'watchpoint_set', sessionId, generation, requestId: 'wp-1',
+    address: '0x3fc88000', length: 4, access: 'w',
+  });
+  assert.equal(wp.ok, true, JSON.stringify(wp));
+  assert.match(wp.value.handle, /^wp-/);
+  const wpRemoved = await call('debug.control', {
+    action: 'watchpoint_remove', sessionId, generation, requestId: 'wp-remove-1', handle: wp.value.handle,
+  });
+  assert.equal(wpRemoved.ok, true, JSON.stringify(wpRemoved));
+
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assert.deepEqual(close.value.cleanup.breakpointsRemoved, []);
+  assert.deepEqual(close.value.cleanup.watchpointsRemoved, []);
+  assert.equal(close.value.cleanup.debugRegisterCleanup.ok, true);
+  const log = created[0].adapter.output().stderr;
+  assert.match(log, /cmd targets esp32s3\.cpu0/);
+  assert.match(log, /cmd reset halt/);
+  assert.match(log, /cmd step/);
+  assert.match(log, /cmd bp 0x[0-9a-f]+ 4 hw/);
+  assert.match(log, /cmd wp 0x3fc88000 4 w/);
+  await debugTools.dispose();
+});
+
+test('grent: action-scoped grants reject expired/wrong-action/missing before hardware', async () => {
+  const auditRows = [];
+  const audit = { recordBestEffort(row) { auditRows.push(row); return row; } };
+  const grants = [
+    { id: 'g-connect', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect'], impact: ['control'], expiresAt: T0 + 60_000 },
+    { id: 'g-expired', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 - 1 },
+    { id: 'g-wrong-action', projectKey: PROJECT, deviceId: DEVICE, actions: ['halt'], impact: ['control'], expiresAt: T0 + 60_000 },
+    { id: 'g-ok', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 + 60_000 },
+  ];
+  const { debugTools, created, call } = makeHarness({ grants, autoGrant: false, audit });
+  const open = await call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const adapter = created[0];
+  const before = adapter.count();
+  const include = [{ kind: 'registers', names: ['pc'] }];
+  for (const [grantRef, reason] of [['g-expired', 'grant-expired'], ['g-wrong-action', 'grant-action-mismatch']]) {
+    const denied = await call('debug.control', { action: 'capture', sessionId, generation, requestId: `deny-${grantRef}`, grantRef, include });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.code, 'permission_denied');
+    assert.equal(denied.error.executed, false);
+    assert.equal(denied.error.details.reason, reason);
+    assert.equal(adapter.count(), before, `${reason} 不得触碰硬件`);
+  }
+  const missing = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'deny-missing', include });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'permission_denied');
+  assert.equal(missing.error.details.reason, 'grant-missing');
+  assert.equal(adapter.count(), before);
+  const allowed = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'allow-ok', grantRef: 'g-ok', include });
+  assert.equal(allowed.ok, true, JSON.stringify(allowed));
+  assert.ok(adapter.count() > before);
+  assert.ok(auditRows.some((row) => row.action === 'debug.control' && row.outcome === 'blocked' && row.details?.reason === 'grant-expired'));
+  assert.ok(auditRows.some((row) => row.details?.grantResult === 'grant-expired'));
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+test('inspect: ELF variables/tasks decode from captured memory, missing variables stay not_captured', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'skylight-debug-elf-'));
+  try {
+    const elfPath = join(dir, 'receiver.elf');
+    await writeFile(elfPath, buildElf([
+      { name: 'ESP_HAL_WAKE_LOCK_COUNT', address: 0x3fc88000, size: 4, type: 1 },
+      { name: 'pxCurrentTCBs', address: 0x3fc88010, size: 8, type: 1 },
+    ]));
+    const { debugTools, call } = makeHarness({ elfs: { receiver: elfPath } });
+    const open = await call('debug.session', { ...OPEN_ARGS, elfRef: 'receiver' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    assert.equal(open.value.elf.ref, 'receiver');
+    assert.equal(open.value.elf.match.verified, false);
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const capture = await call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'elf-capture',
+      include: [
+        { kind: 'registers', names: ['pc', 'ps', 'a1'] },
+        { kind: 'variable', name: 'ESP_HAL_WAKE_LOCK_COUNT', frame: 0 },
+        { kind: 'tasks' },
+      ],
+    });
+    assert.equal(capture.ok, true, JSON.stringify(capture));
+    const inspect = await call('debug.inspect', {
+      action: 'read', snapshotId: capture.value.snapshotId,
+      items: [
+        { kind: 'variable', name: 'ESP_HAL_WAKE_LOCK_COUNT', frame: 0 },
+        { kind: 'tasks' },
+        { kind: 'variable', name: 'missing_variable', frame: 0 },
+      ],
+    });
+    assert.equal(inspect.ok, true, JSON.stringify(inspect));
+    assert.equal(inspect.value.items[0].status, 'ok');
+    assert.equal(inspect.value.items[0].value, '0x3fc88000');
+    assert.equal(inspect.value.items[0].symbolMatch.verified, false);
+    assert.equal(inspect.value.items[1].status, 'ok');
+    assert.equal(inspect.value.items[1].currentTcbPointer, '0x3fc88010');
+    assert.equal(inspect.value.items[2].status, 'not_captured');
+    await call('debug.session', { action: 'close', sessionId, generation });
+    await debugTools.dispose();
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('A2: no target, device mismatch, same-device contention, stale generation never misoperate', async () => {
+  // 无目标/无探针身份：真实适配器启动失败，服务不建会话/设备，进程清理。
+  const noTarget = makeHarness({ mode: 'no-serial' });
+  const probes = await noTarget.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true);
+  const failed = await noTarget.call('debug.session', { ...OPEN_ARGS, requestId: 'no-target-open' });
+  assert.equal(failed.ok, false);
+  assert.ok(['unsupported', 'state_unknown', 'disconnected'].includes(failed.error.code), JSON.stringify(failed.error));
+  assert.equal(noTarget.debugTools.stats().sessions, 0);
+  await noTarget.debugTools.dispose();
+
+  // 并发 open：opening 锁在 adapter 前，两个请求只能有一个启动 OpenOCD。
+  const concurrent = makeHarness();
+  const [firstOpen, secondOpen] = await Promise.all([
+    concurrent.call('debug.session', { ...OPEN_ARGS, requestId: 'concurrent-1' }),
+    concurrent.call('debug.session', { ...OPEN_ARGS, requestId: 'concurrent-2' }),
+  ]);
+  assert.equal([firstOpen, secondOpen].filter((result) => result.ok === true).length, 1, '并发 open 只能成功一个');
+  assert.equal(concurrent.created.length, 1, '并发 open 只允许一个适配器/OpenOCD');
+  const winner = firstOpen.ok === true ? firstOpen : secondOpen;
+  await concurrent.call('debug.session', { action: 'close', sessionId: winner.value.session.sessionId, generation: winner.value.session.generation });
+  await concurrent.debugTools.dispose();
+
+  const { debugTools, created, call } = makeHarness();
+  const wrong = await call('debug.session', {
+    ...OPEN_ARGS, requestId: 'wrong-device', deviceRef: 'esp32s3:00:00:00:00:00:00',
+  });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.error.code, 'permission_denied');
+  assert.equal(wrong.error.details.reason, 'device-mismatch');
+  assert.equal(debugTools.stats().sessions, 0);
+
+  const open = await call('debug.session', { ...OPEN_ARGS, requestId: 'contention-open' });
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const processesBeforeSecondOpen = created.length;
+  const second = await call('debug.session', { ...OPEN_ARGS, requestId: 'contention-open-2' });
+  assert.equal(second.ok, false);
+  assert.equal(second.error.code, 'busy');
+  assert.equal(created.length, processesBeforeSecondOpen, '同设备竞争不得启动第二个进程');
+  const close = await call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true);
+  const stale = await call('debug.session', { action: 'state', sessionId, generation: generation + 1 });
+  assert.equal(stale.ok, false);
+  assert.equal(stale.error.code, 'stale_session');
+  await debugTools.dispose();
+});
+
+test('A3/A4: expired snapshot, unsafe registers/memory, read failure restores, capture idempotency and busy during in-flight', async () => {
+  let clock = T0;
+  const { debugTools, created, call } = makeHarness({ now: () => clock });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const include = [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }];
+  const capture = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'expiry-cap', include });
+  assert.equal(capture.ok, true, JSON.stringify(capture));
+  const requestsAfterCapture = created[0].count();
+  const repeated = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'expiry-cap', include });
+  assert.equal(repeated.ok, true);
+  assert.equal(repeated.value.snapshotId, capture.value.snapshotId, '同 requestId 重试不得二次暂停');
+  assert.equal(created[0].count(), requestsAfterCapture, '幂等重放不发硬件命令');
+  clock += 10 * 60 * 1000 + 1;
+  const expired = await call('debug.inspect', { action: 'read', snapshotId: capture.value.snapshotId, items: [{ kind: 'registers', names: ['pc'] }] });
+  assert.equal(expired.ok, false);
+  assert.equal(expired.error.code, 'expired');
+  const unsafeRegister = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'fifo-reg', include: [{ kind: 'registers', names: ['fifo'] }],
+  });
+  assert.equal(unsafeRegister.ok, false);
+  assert.equal(unsafeRegister.error.code, 'invalid_argument'); // 只有未知可选项，preflight 拒绝为无有效寄存器
+  const unsafeMemory = await call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'unsafe-mem', include: [{ kind: 'memory', address: '0x50000000', length: 4 }],
+  });
+  assert.equal(unsafeMemory.ok, false);
+  assert.equal(unsafeMemory.error.code, 'unsafe_read');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+
+  const readFail = makeHarness({ mode: 'reg-error' });
+  const openFail = await readFail.call('debug.session', OPEN_ARGS);
+  assert.equal(openFail.ok, true, JSON.stringify(openFail));
+  const failSession = openFail.value.session.sessionId;
+  const failGeneration = openFail.value.session.generation;
+  const failedRead = await readFail.call('debug.control', {
+    action: 'capture', sessionId: failSession, generation: failGeneration, requestId: 'read-fail',
+    include: [{ kind: 'registers', names: ['pc', 'ps'] }],
+  });
+  assert.equal(failedRead.ok, false);
+  assert.notEqual(failedRead.ok, true);
+  assert.match(readFail.created[0].adapter.output().stderr, /cmd halt/);
+  assert.match(readFail.created[0].adapter.output().stderr, /cmd resume/, '读取失败仍走恢复清理');
+  assert.equal(failedRead.capture, 'partial');
+  assert.equal(failedRead.restore, 'resumed');
+  await readFail.call('debug.session', { action: 'close', sessionId: failSession, generation: failGeneration });
+  await readFail.debugTools.dispose();
+
+  const busy = makeHarness({ mode: 'hang-read' });
+  const openBusy = await busy.call('debug.session', OPEN_ARGS);
+  assert.equal(openBusy.ok, true, JSON.stringify(openBusy));
+  const busySession = openBusy.value.session.sessionId;
+  const busyGeneration = openBusy.value.session.generation;
+  const controller = new AbortController();
+  const inFlight = busy.call('debug.control', {
+    action: 'capture', sessionId: busySession, generation: busyGeneration, requestId: 'in-flight', include,
+  }, { signal: controller.signal });
+  await until(async () => /cmd reg pc/.test(busy.created[0].adapter.output().stderr), 'in-flight capture read');
+  const busyReply = await busy.call('debug.control', {
+    action: 'breakpoint_set', sessionId: busySession, generation: busyGeneration, requestId: 'concurrent-bp',
+    address: '0x42000000', length: 4, type: 'hw',
+  });
+  assert.equal(busyReply.ok, false);
+  assert.ok(['busy', 'invalid_argument'].includes(busyReply.error.code), JSON.stringify(busyReply.error));
+  controller.abort();
+  await inFlight;
+  await busy.call('debug.session', { action: 'close', sessionId: busySession, generation: busyGeneration });
+  await busy.debugTools.dispose();
+});
+
+async function until(predicate, label, timeoutMs = 3000) {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    if (await predicate()) return true;
+    await new Promise((done) => { setTimeout(done, 10); });
+  }
+  throw new Error(`timeout waiting for ${label}`);
+}
+
+test('A5 trace: capacity 4 with 6 events retains 4 and reports 2 overwritten; two readers; stop/read; source lost', async () => {
+  const listeners = new Map();
+  const serial = {
+    listSessions: ({ scope }) => (scope.projectKey === PROJECT ? [{ id: 'serial-1' }] : []),
+    subscribe: (id, listener, { scope }) => {
+      assert.equal(scope.projectKey, PROJECT);
+      listeners.set(id, listener);
+      return () => listeners.delete(id);
+    },
+  };
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const started = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'a5-trace-1', source: 'serial_event', streamRef: 'serial-1',
+    maxEvents: 4, durationMs: 60_000, filter: { contains: 'RX' },
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  const listener = listeners.get('serial-1');
+  for (let index = 1; index <= 6; index += 1) {
+    listener({ type: 'data', lines: [{ text: `RX ${index}`, hostTime: T0 + index * 1000, seq: index }] });
+  }
+  const readA = await call('debug.trace', { action: 'read', traceId: started.value.traceId, after: 0, limit: 128 });
+  assert.equal(readA.ok, true);
+  assert.equal(readA.value.events.length, 4);
+  assert.equal(readA.value.lost.bufferOverwrite, 2);
+  assert.deepEqual(readA.value.gaps, [{ from: 1, to: 2, reason: 'buffer-overwrite' }]);
+  assert.deepEqual(readA.value.events.map((event) => event.seq), [3, 4, 5, 6]);
+  const readB = await call('debug.trace', { action: 'read', traceId: started.value.traceId, after: 3, limit: 128 });
+  assert.deepEqual(readB.value.events.map((event) => event.seq), [4, 5, 6], '第二个读者从自己的游标读取');
+  const stopped = await call('debug.trace', { action: 'stop', traceId: started.value.traceId });
+  assert.equal(stopped.ok, true);
+  assert.equal(stopped.value.state, 'stopped');
+  const afterStop = await call('debug.trace', { action: 'read', traceId: started.value.traceId, after: 0, limit: 128 });
+  assert.equal(afterStop.value.events.length, 4, '停后回读保留期记录');
+  const stoppedAgain = await call('debug.trace', { action: 'stop', traceId: started.value.traceId });
+  assert.equal(stoppedAgain.value.alreadyStopped, true);
+
+  const lostStart = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'a5-trace-lost', source: 'serial_event', streamRef: 'serial-1',
+    maxEvents: 4, durationMs: 60_000,
+  });
+  assert.equal(lostStart.ok, true, JSON.stringify(lostStart));
+  const lostListener = listeners.get('serial-1');
+  lostListener({ type: 'data', lines: [{ text: 'RX before lost', hostTime: T0 + 100, seq: 1 }] });
+  lostListener({ type: 'state', state: 'error', code: 'device/lost' });
+  const lostStatus = await call('debug.trace', { action: 'status', traceId: lostStart.value.traceId });
+  assert.equal(lostStatus.value.state, 'stopped');
+  assert.equal(lostStatus.value.stopReason, 'source-lost');
+  assert.equal(lostStatus.value.lost.sourceLost, true);
+  const rtt = await call('debug.trace', {
+    action: 'start', sessionId, generation, requestId: 'a5-rtt', source: 'rtt', streamRef: 'serial-1',
+  });
+  assert.equal(rtt.ok, false);
+  assert.equal(rtt.error.code, 'unsupported');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+function experimentHarness() {
+  const listeners = new Map();
+  const serial = {
+    listSessions: ({ scope }) => (scope.projectKey === PROJECT ? [{ id: 'serial-1' }] : []),
+    subscribe: (id, listener, { scope }) => {
+      assert.equal(scope.projectKey, PROJECT);
+      listeners.set(id, listener);
+      return () => listeners.delete(id);
+    },
+  };
+  return { serial, listeners };
+}
+
+test('A6 experiment: 6 events -> 5 intervals mean 1300, only third 2500 abnormal; context and result', async () => {
+  const { serial, listeners } = experimentHarness();
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', OPEN_ARGS);
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const plan = await call('debug.experiment', {
+    action: 'plan', sessionId, generation,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX ready', gapThresholdMs: 3000 },
+    collect: [{ kind: 'event_interval_ms' }],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 5, timeoutMs: 30_000,
+  });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  const started = await call('debug.experiment', {
+    action: 'start', planId: plan.value.planId, sessionId, generation, requestId: 'exp-start-1',
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.equal(started.value.state, 'armed');
+  assert.equal(started.value.requiredEvents, 6);
+  const listener = listeners.get('serial-1');
+  for (const [index, hostTime] of [0, 1000, 2000, 4500, 5500, 6500].entries()) {
+    listener({ type: 'data', lines: [{ text: 'RX ready', hostTime: T0 + hostTime, seq: index + 1 }] });
+  }
+  const status = await call('debug.experiment', { action: 'status', planId: plan.value.planId });
+  assert.equal(status.value.state, 'completed');
+  const result = await call('debug.experiment', { action: 'result', planId: plan.value.planId });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.result.counts.events, 6);
+  assert.equal(result.value.result.counts.valid, 5);
+  assert.equal(result.value.result.stats.meanMs, 1300);
+  assert.equal(result.value.result.counts.abnormal, 1);
+  assert.equal(result.value.result.abnormal[0].index, 3);
+  assert.equal(result.value.result.abnormal[0].deltaMs, 2500);
+  assert.equal(result.value.result.pass, false);
+  assert.equal(result.value.result.clock, 'host-observed');
+  assert.ok(typeof result.value.result.context.runId === 'string');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+});
+
+test('A6 experiment: gap invalid, zero samples timeout retains events, cancel stops next round', async () => {
+  const { serial, listeners } = experimentHarness();
+  const { debugTools, call } = makeHarness({ serial });
+  const open = await call('debug.session', OPEN_ARGS);
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+  const plan = await call('debug.experiment', {
+    action: 'plan', sessionId, generation,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX', gapThresholdMs: 1000 },
+    collect: [{ kind: 'event_interval_ms' }],
+    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 2, timeoutMs: 30_000, onGap: 'invalidate',
+  });
+  const start = await call('debug.experiment', { action: 'start', planId: plan.value.planId, sessionId, generation, requestId: 'exp-start-gap' });
+  assert.equal(start.ok, true, JSON.stringify(start));
+  const listener = listeners.get('serial-1');
+  listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0, seq: 1 }] });
+  listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0 + 1000, seq: 2 }] });
+  listener({ type: 'data', lines: [{ text: 'RX', hostTime: T0 + 5000, seq: 4 }] });
+  const result = await call('debug.experiment', { action: 'result', planId: plan.value.planId });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.value.result.counts.valid, 1);
+  assert.equal(result.value.result.counts.invalid, 1);
+  assert.equal(result.value.result.invalid[0].invalidReason, 'sequence-gap');
+  await call('debug.session', { action: 'close', sessionId, generation });
+  await debugTools.dispose();
+
+  const zero = experimentHarness();
+  const zeroHarness = makeHarness({ serial: zero.serial });
+  const zeroOpen = await zeroHarness.call('debug.session', OPEN_ARGS);
+  const zeroSession = zeroOpen.value.session.sessionId;
+  const zeroGeneration = zeroOpen.value.session.generation;
+  const zeroPlan = await zeroHarness.call('debug.experiment', {
+    action: 'plan', sessionId: zeroSession, generation: zeroGeneration,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'NEVER' },
+    collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 1, timeoutMs: 1000,
+  });
+  const zeroStart = await zeroHarness.call('debug.experiment', { action: 'start', planId: zeroPlan.value.planId, sessionId: zeroSession, generation: zeroGeneration, requestId: 'exp-start-zero' });
+  assert.equal(zeroStart.ok, true, JSON.stringify(zeroStart));
+  await new Promise((done) => { setTimeout(done, 1150); });
+  const timed = await zeroHarness.call('debug.experiment', { action: 'status', planId: zeroPlan.value.planId });
+  assert.equal(timed.value.state, 'timed_out');
+  const zeroResult = await zeroHarness.call('debug.experiment', { action: 'result', planId: zeroPlan.value.planId });
+  assert.equal(zeroResult.value.result.verdict, 'no_samples');
+  assert.equal(zeroResult.value.result.pass, false);
+  await zeroHarness.call('debug.session', { action: 'close', sessionId: zeroSession, generation: zeroGeneration });
+  await zeroHarness.debugTools.dispose();
+
+  const cancel = experimentHarness();
+  const cancelHarness = makeHarness({ serial: cancel.serial });
+  const cancelOpen = await cancelHarness.call('debug.session', OPEN_ARGS);
+  const cancelSession = cancelOpen.value.session.sessionId;
+  const cancelGeneration = cancelOpen.value.session.generation;
+  const cancelPlan = await cancelHarness.call('debug.experiment', {
+    action: 'plan', sessionId: cancelSession, generation: cancelGeneration,
+    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX' },
+    collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
+    repeat: 5, timeoutMs: 30_000,
+  });
+  const cancelStart = await cancelHarness.call('debug.experiment', { action: 'start', planId: cancelPlan.value.planId, sessionId: cancelSession, generation: cancelGeneration, requestId: 'exp-start-cancel' });
+  assert.equal(cancelStart.ok, true, JSON.stringify(cancelStart));
+  const cancelListener = cancel.listeners.get('serial-1');
+  cancelListener({ type: 'data', lines: [{ text: 'RX', hostTime: T0, seq: 1 }] });
+  const cancelled = await cancelHarness.call('debug.experiment', { action: 'cancel', planId: cancelPlan.value.planId });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.value.state, 'cancelled');
+  assert.equal(cancelled.value.noNextRound, true);
+  assert.equal(cancel.listeners.has('serial-1'), false, '取消后释放订阅，不再开下一轮');
+  await cancelHarness.call('debug.session', { action: 'close', sessionId: cancelSession, generation: cancelGeneration });
+  await cancelHarness.debugTools.dispose();
+});

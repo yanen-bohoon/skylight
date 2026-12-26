@@ -104,7 +104,12 @@ const DATA_SHAPE = Object.freeze({
     build(data) {
       // 这几个事件表达的是"移除 / 指针 / 标志"，可以只带 id（§4.5 规则 5）。
       if (typeof data.id !== 'string' || data.id === '') throw new TypeError('host-events: session.closed requires data.id');
-      return { id: data.id, state: 'closed', closedAt: data.closedAt };
+      const closed = { id: data.id, state: 'closed', closedAt: data.closedAt };
+      // G3：移除后注册表已查不到这条会话，发布前捕获的 Channel 身份随帧带给
+      // `/events` 订阅过滤（只带 channelId 的订阅也能拒绝异 Channel 的 closed 帧）。
+      if (typeof data.devSessionId === 'string' && data.devSessionId !== '') closed.devSessionId = data.devSessionId;
+      if (typeof data.channelId === 'string' && data.channelId !== '') closed.channelId = data.channelId;
+      return closed;
     },
   },
   [E8_SESSION_ERROR]: {

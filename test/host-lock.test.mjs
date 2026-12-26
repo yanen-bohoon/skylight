@@ -7,10 +7,11 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { SessionRegistry } from '../host/session-registry.js';
+import { CHANNEL_ROLE, SessionRegistry } from '../host/session-registry.js';
 import { HostEvents } from '../host/host-events.js';
+import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { discoveryFileName, probeHostHealth, resolveLockPaths } from '../app/announce.mjs';
 import { acquireInstance, buildHostSpawn, HELLO_RETRY_COUNT, helloOnPipe, helloPayload as helloResponse, watchChild } from '../app/lock.mjs';
 import { waitForHost, readDiscovery } from '../app/launch.mjs';
@@ -119,7 +120,7 @@ async function fakeHealth(t, { pid = null } = {}) {
   const server = net.createServer((socket) => {
     socket.on('error', () => {});
     socket.on('data', () => {
-      const body = pid === null ? '{"ok":false}' : JSON.stringify({ ok: true, pid, protocol: PROTOCOL_VERSION });
+      const body = pid === null ? '{"ok":false}' : JSON.stringify({ ok: true, pid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION });
       socket.end(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`);
     });
   });
@@ -248,7 +249,7 @@ test('takeover: dead pid is takeable after exactly one hello retry', async (t) =
       await child.health.listening;
       return {
         ready: true,
-        hello: { pid: 4242, state: 'running', protocol: PROTOCOL_VERSION },
+        hello: { pid: 4242, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION },
         url: child.health.url,
         discoveryFile: join(paths.directory, 'host-4242-bbbb2222.json'),
       };
@@ -344,7 +345,7 @@ test('takeover: all three conditions or host/already-running', async (t) => {
       isProcessAlive: () => false,
       probeHealth: health.probe,
       spawn: () => fakeChild({ emitOn: 'never' }),
-      settle: async () => ({ ready: true, hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION }, url: health.url, discoveryFile: join(paths.directory, 'host-4321-dddd4444.json') }),
+      settle: async () => ({ ready: true, hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }, url: health.url, discoveryFile: join(paths.directory, 'host-4321-dddd4444.json') }),
     });
     assert.equal(result.ok, true);
     assert.equal(result.mode, 'spawn');
@@ -399,7 +400,7 @@ test('spawn: exit 2 means another instance won the lock, attach instead', async 
     spawn: () => {
       spawns += 1;
       // 我们的子进程输给了另一个实例：它 exit 2，对方随即把管道监听起来。
-      winner = { v: 1, op: 'hello', ok: true, pid: 6666, state: 'running', protocol: PROTOCOL_VERSION };
+      winner = { v: 1, op: 'hello', ok: true, pid: 6666, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION };
       return fakeChild({ exitCode: 2 });
     },
     shellMode: 'auto',
@@ -677,7 +678,7 @@ function sessionEntry({ id, openedAt, close }) {
     // 会话自己的公开投影（§3.4）：关闭流程只能读它，不许直接改会话字段。
     getInfo() { return { id, state: this.state, openedAt }; },
   };
-  return { id, kind: 'serial', session, meta: { projectKey: 'uncategorized' } };
+  return { devSessionId: id, role: CHANNEL_ROLE.SERIAL, projectKey: 'project-a', session, meta: { projectKey: 'project-a' } };
 }
 
 function shutdownFixture({ entries = [], now = () => 1_000_000, warn = () => {} } = {}) {
@@ -699,7 +700,7 @@ function shutdownFixture({ entries = [], now = () => 1_000_000, warn = () => {} 
 const framesOf = (events) => events.frames.filter((frame) => frame.type === 'host.stopping' || frame.type === 'host.stopped');
 const dataOf = (events, type) => events.frames.filter((frame) => frame.type === type).map((frame) => frame.data);
 
-test('shutdown: S2 requires kind shell, otherwise host/human-only', async () => {
+test('shutdown: S2 requires verified human capability, otherwise host/human-only', async () => {
   const env = fixture();
   const { shutdown, events } = shutdownFixture({ now: env.now });
   for (const kind of ['mcp', 'cli']) {
@@ -707,13 +708,17 @@ test('shutdown: S2 requires kind shell, otherwise host/human-only', async () => 
     assert.equal(result.ok, false, `${kind} 不许关主机`);
     assert.equal(result.error.code, 'host/human-only');
   }
+  // 自报 kind:'shell' 没有验证后的能力，同样不能关主机（F1）。
+  const selfReported = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  assert.equal(selfReported.ok, false, '仅自报 shell 必须被拒');
+  assert.equal(selfReported.error.code, 'host/human-only');
   assert.equal(shutdown.stopping, false, '被拒的请求不许把主机推进 stopping');
   assert.equal(framesOf(events).length, 0);
 
-  const accepted = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  const accepted = await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   assert.deepEqual(accepted, { ok: true, value: { accepted: true, total: 0 } });
   assert.equal(shutdown.stopping, true);
-  const repeat = await shutdown.request({ kind: 'shell', pid: 1 });
+  const repeat = await shutdown.request(ROOT_SHELL_IDENTITY);
   assert.equal(repeat.value.alreadyStopping, true, '重复调用不叠新增关闭（§4.4 A）');
   assert.equal(repeat.value.total, 0);
 });
@@ -728,7 +733,7 @@ test('shutdown: sessions close in reverse openedAt order and E2 totals are monot
     sessionEntry({ id: 'b', openedAt: 20, close: close('b') }),
   ];
   const { shutdown, events, registry } = shutdownFixture({ entries, now: env.now });
-  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   const result = await shutdown.run();
   assert.equal(result.reason, 'shutdown');
   assert.deepEqual(closed, ['c', 'b', 'a'], '按 openedAt 逆序关会话');
@@ -764,7 +769,7 @@ test('shutdown: 60s cap sends reason shutdown-timeout, keeps public states uncha
   // 假钟：关闭卡在 60s 上限上，会话的公开状态不许被改写。
   const before = stuck.session.getInfo();
   const quickBefore = quick.session.getInfo();
-  const accepted = await shutdown.request({ kind: 'shell', pid: 1 }, { reason: '用户关窗口' });
+  const accepted = await shutdown.request(ROOT_SHELL_IDENTITY, { reason: '用户关窗口' });
   assert.deepEqual(accepted.value, { accepted: true, total: 2 }, 'S2：先报 total');
   assert.equal(shutdown.acceptsWrites, false, 'S2 之后拒绝新的 open');
   // 逆序关闭 → quick 先轮到并卡死，60s 到点后 stuck 直接算未关。
@@ -797,7 +802,7 @@ test('shutdown: 60s cap sends reason shutdown-timeout, keeps public states uncha
       at: env.now(),
       sessionId: row.sessionId,
       sessionType: 'serial',
-      project: 'uncategorized',
+      project: 'project-a',
       action: 'host.shutdown',
       outcome: 'abandoned',
       code: null,
@@ -826,7 +831,7 @@ test('shutdown: a stalled session is given the whole S4 window before being aban
     warn: () => {},
     recordAbandoned: (row) => audit.push(row),
   });
-  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   const started = Date.now();
   const result = await shutdown.run({}); // 真实 sleep
   const elapsed = Date.now() - started;
@@ -847,7 +852,7 @@ test('shutdown: a failing session counts as failed and never blocks the rest', a
   ];
   const warnings = [];
   const { shutdown, events } = shutdownFixture({ entries, now: env.now, warn: (m) => warnings.push(m) });
-  await shutdown.request({ kind: 'shell', pid: 1 }, { reason: 'user' });
+  await shutdown.request(ROOT_SHELL_IDENTITY, { reason: 'user' });
   const result = await shutdown.run();
   assert.equal(result.reason, 'shutdown');
   assert.deepEqual(closed, ['c', 'a'], '失败不阻断后续会话');
@@ -902,6 +907,7 @@ test('main: migration runs before the lock and before any route', async (t) => {
     // 这里显式不要服务（`null` 是测试的明确选择，不是生产的默认占位）。
     services: null,
     migrate: async ({ dataDir }) => { order.push('migrate'); return { skipped: true, warnings: [], dataDir }; },
+    launcherMigration: null,
     acquire: async () => { order.push('lock'); return { ok: true, mode: 'spawn', pid: 1 }; },
     spawnShell: () => assert.fail('--shell=never 不许起壳'),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
@@ -926,6 +932,7 @@ test('lock file: deleted on normal exit, kept on crash, always parseable JSON', 
     ...root,
     shellMode: 'auto',
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
     // 本用例只看锁文件；auto 的 ready 后起壳由 U40 的专门用例验证，这里给空实现避免真开窗口。
@@ -940,7 +947,7 @@ test('lock file: deleted on normal exit, kept on crash, always parseable JSON', 
   assert.equal(lock.pid, process.pid);
   assert.equal(lock.pipe, paths.pipe);
   assert.match(lock.discoveryFile, /host-\d+-[0-9a-z]+\.json$/, '线索里指向本进程那份发现文件');
-  const result = await host.runShutdown({ kind: 'shell' }, { reason: 'user', sleep: async () => {} });
+  const result = await host.runShutdown(ROOT_SHELL_IDENTITY, { reason: 'user', sleep: async () => {} });
   assert.equal(result.exitCode, 0);
   assert.equal(existsSync(paths.lockFile), false, '正常退出删 host.lock.json');
   assert.equal(existsSync(lock.discoveryFile), false, '正常退出清发现文件');
@@ -975,6 +982,7 @@ test('shutdown: S4 sends host/stopped before closing sockets and exits 0', async
     ...root,
     shellMode: 'auto',
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     listen: async () => ({ url: (await fakeHealth(t, { pid: process.pid })).url, close: async () => {} }),
     // auto 的 ready 后起壳不由本用例负责（U40 专门用例覆盖），别真开窗口。
@@ -989,7 +997,7 @@ test('shutdown: S4 sends host/stopped before closing sockets and exits 0', async
   const innerClose = host.server.close;
   let closedAt = null;
   host.server.close = async () => { closedAt = emitted.length; await innerClose(); };
-  const result = await host.runShutdown({ kind: 'shell' }, { reason: 'user', sleep: async () => {} });
+  const result = await host.runShutdown(ROOT_SHELL_IDENTITY, { reason: 'user', sleep: async () => {} });
   assert.equal(result.exitCode, 0);
   assert.equal(emitted.at(-1), 'host.stopped', '先发 host.stopped');
   assert.equal(closedAt, emitted.length, '再关 socket');
@@ -1003,8 +1011,8 @@ test('ready: waiting means hello running plus /health same pid and protocol', as
   const token = token43(11);
   const health = await fakeHealth(t, { pid: 2468 });
   const discoveryFile = join(root, 'host-2468-eeee5555.json');
-  await writeFile(discoveryFile, JSON.stringify({ v: 1, pid: 2468, url: health.url, token, protocol: PROTOCOL_VERSION }));
-  const hello = { pid: 2468, state: 'running', protocol: PROTOCOL_VERSION };
+  await writeFile(discoveryFile, JSON.stringify({ v: 1, pid: 2468, url: health.url, token, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }));
+  const hello = { pid: 2468, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION };
   const base = { url: health.url, discoveryFile, mustRegister: true, sleep: async () => {} };
 
   const ready = await waitForHost({ ...base, hello });
@@ -1036,6 +1044,7 @@ test('launch: discovery file carries the root token and a live /health', async (
     ...root,
     shellMode: 'never',
     migrate: async () => ({ skipped: true, warnings: [] }),
+    launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
     token,
     listen: async () => ({ url: 'http://127.0.0.1:45678', close: async () => {} }),
@@ -1093,11 +1102,11 @@ test('launch: /health pid must match hello before the host is ready', async () =
   try {
     const result = await waitForHost({
       url: 'http://127.0.0.1:1',
-      hello: { pid: 101, state: 'running', protocol: PROTOCOL_VERSION },
+      hello: { pid: 101, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION },
       discoveryFile: discovery,
       sleep: async () => {},
       probeHealth: async () => ({ state: 'alive', pid: 202 }),
-      readDiscovery: async () => ({ url: 'http://127.0.0.1:1', token: token43(9), pid: 202, protocol: PROTOCOL_VERSION }),
+      readDiscovery: async () => ({ url: 'http://127.0.0.1:1', token: token43(9), pid: 202, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }),
     });
     assert.equal(result.ok, false, 'pid 与 hello 不一致 → 不是同一个主机');
     assert.equal(result.error.code, 'host/start-failed');

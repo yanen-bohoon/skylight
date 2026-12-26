@@ -9,8 +9,10 @@ import { fileURLToPath } from 'node:url';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
-import { ACTION_LIST, TOKEN_HEADER } from '../host/protocol.js';
+import { ACTION_LIST, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
 import { createHostServices } from '../app/services.mjs';
+import { DevSessionIndex } from '../host/devsession-contract.js';
+import { CHANNEL_ROLE, SessionRegistry } from '../host/session-registry.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -55,17 +57,6 @@ const REQUIRED_KEYS = Object.freeze({
   'logs.settings': ['logs'],
   'ssh.archive.get': ['sessions'],
   'ssh.archive.now': ['sessions'],
-  'ports.list': ['catalog', 'sessions'],
-  'ssh.profiles.list': ['profiles'],
-  'ssh.profiles.create': ['profiles'],
-  'ssh.profiles.update': ['profiles'],
-  'ssh.profiles.delete': ['profiles'],
-  'ssh.profiles.repair': ['profiles'],
-  'ssh.profiles.rotate': ['profiles'],
-  'ssh.profiles.audit': ['profiles'],
-  'ssh.guard.get': ['guard'],
-  'ssh.guard.set': ['guard'],
-  'ssh.hostkey.changes': ['profiles'],
 });
 
 const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 13 + 7) & 0xff)).toString('base64url');
@@ -74,13 +65,14 @@ const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index *
 const MISSING_PROFILE = 'profile-u10-does-not-exist';
 
 /** 真实组合根起一次主机（不依赖设备）：临时目录 + 真服务 + 真 HTTP。 */
-async function startHost(t) {
+async function startHost(t, { registry = undefined } = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'u10-composition-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const services = createHostServices({
     dataDir: path.join(root, 'data'),
     logsDir: path.join(root, 'logs'),
     warn: () => {},
+    ...(registry === undefined ? {} : { registry }),
   });
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const dispatcher = createActionDispatcher({
@@ -142,6 +134,22 @@ test('composition: the production root wires real services, not null placeholder
   assert.equal(typeof services.sessions.activeSessions.select, 'function', 'sessions.activate 的依赖必须真实存在');
 });
 
+test('composition: production passes one SessionRegistry with one DevSessionIndex into the real serial service', async (t) => {
+  const registry = new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
+  registry.add({
+    devSessionId: 'prod-index-probe',
+    channelId: 'prod-index-probe:serial',
+    role: CHANNEL_ROLE.SERIAL,
+    projectKey: 'project-a',
+    session: {},
+    meta: { projectKey: 'project-a' },
+  });
+  const { services } = await startHost(t, { registry });
+  assert.deepEqual(services.sessions.listOpenSessionIds(), ['prod-index-probe'], '服务实际使用的必须是组合根传入的那一份 SessionRegistry');
+  assert.equal(registry.devSessionIndex.devSession('prod-index-probe')?.projectKey, 'project-a', '服务与索引共用唯一 DevSessionIndex');
+  registry.remove('prod-index-probe');
+});
+
 test('composition: host.status and sessions.list answer ok through the real services', async (t) => {
   const { rpc } = await startHost(t);
 
@@ -164,33 +172,27 @@ test('composition: every registered action reaches a real dependency (no *-unava
 
   // 参数一律给"合法但空"的形状：目的不是业务成功，而是**必须走到服务**、拿到契约内的码。
   const params = {
-    'sessions.get': { sessionId: 'serial-log-404' },
-    'sessions.activate': { sessionId: null },
-    'sessions.rename': { sessionId: 'serial-log-404', name: 'x' },
-    'sessions.close': { sessionId: 'serial-log-404' },
-    'sessions.retry': { sessionId: 'serial-log-404' },
-    'serial.open': {},
-    'serial.write': { sessionId: 'serial-log-404', data: 'x' },
-    'serial.read': { sessionId: 'serial-log-404' },
-    'serial.snapshot': { sessionId: 'serial-log-404' },
-    'serial.flash': { action: 'probe' },
-    'ssh.write': { sessionId: 'ssh-404', data: 'x' },
-    'ssh.exec': { sessionId: 'ssh-404', command: 'ls' },
-    'ssh.snapshot': { sessionId: 'ssh-404' },
-    'ssh.read': { sessionId: 'ssh-404', mode: 'screen' },
-    'ssh.wait': { sessionId: 'ssh-404', timeoutMs: 1 },
-    'ssh.interrupt': { sessionId: 'ssh-404' },
-    'ssh.resize': { sessionId: 'ssh-404', cols: 80, rows: 24 },
-    'logs.read': { sessionId: 'serial-log-404' },
-    'logs.prune': { days: 0, dryRun: true },
-    'ssh.archive.get': { sessionId: 'ssh-404' },
-    'ssh.archive.now': { sessionId: 'ssh-404' },
-    'ssh.profiles.update': { profileId: MISSING_PROFILE, patch: {} },
-    'ssh.profiles.delete': { profileId: MISSING_PROFILE },
-    'ssh.profiles.repair': { profileId: MISSING_PROFILE },
-    'ssh.profiles.rotate': { profileId: MISSING_PROFILE },
-    'ssh.profiles.audit': { profileId: MISSING_PROFILE },
-    'ssh.hostkey.changes': { profileId: MISSING_PROFILE },
+    'sessions.get': { devSessionId: 'serial-log-404' },
+    'sessions.activate': { devSessionId: null },
+    'sessions.rename': { devSessionId: 'serial-log-404', name: 'x' },
+    'sessions.close': { devSessionId: 'serial-log-404' },
+    'sessions.retry': { devSessionId: 'serial-log-404' },
+    'serial.open': { projectKey: 'C:/work/a' },
+    'serial.write': { devSessionId: 'serial-log-404', data: 'x' },
+    'serial.read': { devSessionId: 'serial-log-404' },
+    'serial.snapshot': { devSessionId: 'serial-log-404' },
+    'serial.flash': { action: 'probe', projectKey: 'C:/work/a' },
+    'ssh.write': { devSessionId: 'ssh-404', data: 'x' },
+    'ssh.exec': { devSessionId: 'ssh-404', command: 'ls' },
+    'ssh.snapshot': { devSessionId: 'ssh-404' },
+    'ssh.read': { devSessionId: 'ssh-404', mode: 'screen' },
+    'ssh.wait': { devSessionId: 'ssh-404', timeoutMs: 1 },
+    'ssh.interrupt': { devSessionId: 'ssh-404' },
+    'ssh.resize': { devSessionId: 'ssh-404', cols: 80, rows: 24 },
+    'logs.read': { devSessionId: 'serial-log-404', projectKey: 'C:/work/a' },
+    'logs.prune': { days: 0, dryRun: true, projectKey: 'C:/work/a' },
+    'ssh.archive.get': { devSessionId: 'ssh-404', projectKey: 'C:/work/a' },
+    'ssh.archive.now': { devSessionId: 'ssh-404', projectKey: 'C:/work/a' },
     'host.shutdown': { reason: 'composition-test' },
   };
 
@@ -200,7 +202,7 @@ test('composition: every registered action reaches a real dependency (no *-unava
     const result = await dispatcher.dispatch(body, { token: ROOT_TOKEN });
     const code = result.ok === true ? 'ok' : result.error?.code;
     // 这里**不设任何 `*-unavailable` 白名单**：组合根装配好了，这些动作就不该再说"服务不可用"。
-    // 唯一例外是 `ssh.profiles.create` 的空档案——它由下面那条专门的用例逐动作覆盖。
+    // 壳能力不在此循环（ACTION_LIST 只有 30 个公开动作）；由下面专门的用例覆盖。
     if (typeof code === 'string' && code.endsWith('-unavailable')) unavailable.push(`${action} -> ${code}`);
     // 处理器抛出来的异常会被兜成 host/internal（500）：那是"服务方法不存在/签名不对"的信号。
     // `host.window.show` 的依赖是组合根注入的起窗能力（本测试没注入，U24 接），它如实回 internal；
@@ -212,78 +214,51 @@ test('composition: every registered action reaches a real dependency (no *-unava
   assert.deepEqual(unavailable, [], `这些动作在真实组合根下回了 unavailable：${unavailable.join(', ')}`);
 
   // `ssh.open` 单独测：它需要一个档案或 host/user，不存在就是 ssh/* 的领域码，不是 unavailable。
-  const sshOpen = await dispatcher.dispatch({ action: 'ssh.open', params: { profileId: 'nope' }, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
+  const sshOpen = await dispatcher.dispatch({ action: 'ssh.open', params: { profileId: 'nope', projectKey: 'C:/work/a' }, client: { kind: 'shell' } }, { token: ROOT_TOKEN });
   assert.equal(sshOpen.ok, false);
   assert.ok(String(sshOpen.error.code).startsWith('ssh/'), `ssh.open 必须回 ssh/* 领域码，实际 ${sshOpen.error.code}`);
 
   // 项目级令牌同样能走到服务（作用域来自令牌，不是参数）。
-  const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: {}, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
+  const projectList = await dispatcher.dispatch({ action: 'sessions.list', params: { projectKey: 'C:/work/a' }, client: { kind: 'mcp', pid: 1 } }, { token: projectToken });
   assert.equal(projectList.ok, true);
   assert.equal(projectList.value.projectKey, 'C:/work/a');
 });
 
-test('composition: every ssh.profiles.* action reaches the real profile service (not *-unavailable)', async (t) => {
-  const { dispatcher } = await startHost(t);
+test('composition: shell.ssh.profiles / shell.ssh.guard reach the real profile/guard services (not *-unavailable)', async (t) => {
+  const { rpc } = await startHost(t);
   const dispatch = async (action, params) => {
-    const result = await dispatcher.dispatch({ action, params, client: { kind: 'shell', pid: process.pid } }, { token: ROOT_TOKEN });
-    return result.ok === true ? 'ok' : result.error.code;
+    const response = await rpc(action, params);
+    return response.body.ok === true ? 'ok' : response.body.error.code;
   };
 
-  // §4.4 F 表：这 7 个动作**没有** `ssh/profile-service-unavailable` 这个码——服务装配好之后，
-  // 不存在的东西只能报 `ssh/profile-not-found`（或该动作自己那一族）。逐个钉死，一个都不许漏。
-  // 这 6 个都以某个档案为操作对象：档案不存在就是 not-found。
-  for (const action of [
-    'ssh.profiles.update',
-    'ssh.profiles.delete',
-    'ssh.profiles.repair',
-    'ssh.profiles.rotate',
-  ]) {
-    const code = await dispatch(action, { profileId: MISSING_PROFILE, patch: {}, password: 'x' });
-    assert.equal(code, 'ssh/profile-not-found', `${action} 对不存在的档案必须是 ssh/profile-not-found，实际 ${code}`);
+  // 只读档案列表：显式真实项目键 → 真档案服务回答（空机空列表，不是 unavailable）。
+  const ok = await rpc('shell.ssh.profiles', { projectKey: 'C:/work/a' });
+  assert.equal(ok.body.ok, true, JSON.stringify(ok.body.error));
+  assert.deepEqual(ok.body.value.profiles, []);
+  assert.equal(ok.body.value.hostKeyPolicy, 'dev-auto');
+
+  // D9：root/全局壳缺省、空白或 uncategorized 项目键一律拒绝。
+  for (const params of [{}, { projectKey: '' }, { projectKey: '   ' }, { projectKey: 'uncategorized' }]) {
+    const response = await rpc('shell.ssh.profiles', params);
+    assert.equal(response.body.ok, false, `params=${JSON.stringify(params)} 必须被拒`);
+    assert.equal(response.body.error.code, 'session/validation-failed', JSON.stringify(response.body.error));
   }
 
-  // `ssh.profiles.create`：空档案先被档案服务自己的规则拒（`ssh/profile-invalid`），同样是领域码。
-  const created = await dispatch('ssh.profiles.create', { profile: {} });
-  assert.equal(created, 'ssh/profile-invalid', `ssh.profiles.create 必须走到档案服务，实际 ${created}`);
+  // 守卫快照：真正的守卫对象。
+  const guard = await rpc('shell.ssh.guard');
+  assert.equal(guard.body.ok, true, JSON.stringify(guard.body.error));
+  assert.ok(guard.body.value.guard !== null && typeof guard.body.value.guard === 'object');
 
-  // 两个**读**动作：档案不存在时它们是"这个档案没有事件/变更"，返回空集合而不是错误——
-  // 但前提是它们真的走到了服务（`*-unavailable` 与 `host/internal` 都会被抓出来）。
-  for (const action of ['ssh.profiles.audit', 'ssh.hostkey.changes']) {
-    const code = await dispatch(action, { profileId: MISSING_PROFILE });
-    assert.equal(code, 'ok', `${action} 必须走到档案服务并正常返回，实际 ${code}`);
-  }
+  assert.notEqual(await dispatch('shell.ssh.profiles', { projectKey: 'C:/work/a' }), 'ssh/profile-service-unavailable');
+  assert.notEqual(await dispatch('shell.ssh.guard', {}), 'ssh/guard-unavailable');
 
-  // 全族一遍：7 个动作里没有任何一个回 `*-unavailable`。
-  const family = [
-    ['ssh.profiles.create', { profile: {} }],
-    ['ssh.profiles.update', { profileId: MISSING_PROFILE, patch: {} }],
-    ['ssh.profiles.delete', { profileId: MISSING_PROFILE }],
-    ['ssh.profiles.repair', { profileId: MISSING_PROFILE }],
-    ['ssh.profiles.rotate', { profileId: MISSING_PROFILE }],
-    ['ssh.profiles.audit', { profileId: MISSING_PROFILE }],
-    ['ssh.hostkey.changes', { profileId: MISSING_PROFILE }],
-  ];
-  assert.equal(family.length, 7, '§4.4 F 的档案族就是这 7 个动作');
-  for (const [action, params] of family) {
-    const code = await dispatch(action, params);
-    assert.notEqual(code, 'ssh/profile-service-unavailable', `${action} 不许在装配好的主机上回服务不可用`);
-    assert.notEqual(code, 'host/internal', `${action} 不许回主机内部错`);
-  }
-
-  // 变异红证：把 `profileCall` 的实参改回错序（多传一个标签、方法名落到 label 位），
-  // 上面这 7 个断言必须立刻变红——它们不是"看着像在测"的空壳。
-  const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
-  assert.match(
-    source,
-    /async function profileCall\(ctx, method, key\)/u,
-    'profileCall 的形参必须与调用点一致：(ctx, method, key)',
-  );
-  for (const call of source.matchAll(/profileCall\(ctx, ([^)]*)\)/gu)) {
-    assert.equal(
-      call[1].split(',').length,
-      2,
-      `profileCall 调用点只能传两个实参（方法名 + 返回键），实际 ${call[0]}`,
-    );
+  // 旧 11 个 RETIRED 名字已删除：公开动作表、壳分派口都不可达。
+  for (const retired of ['ports.list', 'ssh.profiles.list', 'ssh.profiles.create', 'ssh.profiles.update',
+    'ssh.profiles.delete', 'ssh.profiles.repair', 'ssh.profiles.rotate', 'ssh.profiles.audit',
+    'ssh.guard.get', 'ssh.guard.set', 'ssh.hostkey.changes']) {
+    const response = await rpc(retired, { projectKey: 'C:/work/a' });
+    assert.equal(response.body.ok, false, `${retired} 不许复活`);
+    assert.equal(response.body.error.code, 'host/internal', `${retired} 既不是公开动作也不是壳能力`);
   }
 });
 
@@ -295,22 +270,26 @@ test('composition: a device-dependent action answers a contract code, never *-un
   assert.equal(open.body.ok, false);
   assert.equal(open.body.error.code, 'session/validation-failed', JSON.stringify(open.body.error));
 
-  // 给一个不存在的端口：走到真实服务后由端口层报 `port/*`（契约内已有的族）。
-  const missingPort = await rpc('serial.open', { path: 'COM__u10_does_not_exist__' });
-  assert.equal(missingPort.body.ok, false);
-  assert.match(missingPort.body.error.code, /^(port|session|device)\//u, `必须是契约内的领域码，实际 ${missingPort.body.error.code}`);
-  assert.notEqual(missingPort.body.error.code, 'session/unavailable');
+  // 给一个不存在的端口：统一持久会话必须保留离线 pending 会话（state=open,
+  // presence=offline），不能退化成宽泛域错误——离线会话与日志是自动恢复的前提。
+  const missingPort = await rpc('serial.open', { path: 'COM__u10_does_not_exist__', projectKey: 'C:/work/a' });
+  assert.equal(missingPort.body.ok, true, JSON.stringify(missingPort.body.error));
+  assert.equal(missingPort.body.value.session.state, 'open');
+  assert.equal(missingPort.body.value.session.presence, 'offline');
+  const openedId = missingPort.body.value.session.id;
+  const listed = await rpc('sessions.list');
+  assert.ok(listed.body.value.sessions.some((entry) => entry.id === openedId), '离线会话必须保留在列表中');
 });
 
 test('composition: profiles, guard and log settings are real files, not placeholders', async (t) => {
   const { rpc, root } = await startHost(t);
 
-  const profiles = await rpc('ssh.profiles.list');
+  const profiles = await rpc('shell.ssh.profiles', { projectKey: 'C:/work/a' });
   assert.equal(profiles.body.ok, true, JSON.stringify(profiles.body.error));
   assert.deepEqual(profiles.body.value.profiles, [], '空机：没有档案，但是真档案服务的回答');
   assert.equal(profiles.body.value.hostKeyPolicy, 'dev-auto', '真档案服务给的真实策略键');
 
-  const guard = await rpc('ssh.guard.get');
+  const guard = await rpc('shell.ssh.guard');
   assert.equal(guard.body.ok, true, JSON.stringify(guard.body.error));
   assert.ok(guard.body.value.guard !== null && typeof guard.body.value.guard === 'object', '守卫快照来自真文件');
 
@@ -318,7 +297,7 @@ test('composition: profiles, guard and log settings are real files, not placehol
   assert.equal(settings.body.ok, true, JSON.stringify(settings.body.error));
   assert.ok(Number.isInteger(settings.body.value.settings.retentionDays), '日志设置有真实取值');
 
-  const ports = await rpc('ports.list');
+  const ports = await rpc('shell.ports');
   assert.equal(ports.body.ok, true, JSON.stringify(ports.body.error));
   assert.ok(Array.isArray(ports.body.value.ports), '端口目录可枚举（空机就是空数组）');
 
@@ -345,6 +324,7 @@ test('composition: the flash audit log is real and lives in host-audit.json, not
     client: { kind: 'cli', pid: process.pid },
     sessionId: 'serial.flash',
     sessionType: 'serial',
+    project: 'project-a',
     action: 'serial.flash',
     outcome: 'failed',
     code: 'flash/chip-mismatch',
@@ -359,20 +339,30 @@ test('composition: the flash audit log is real and lives in host-audit.json, not
 test('composition: activity selection and async service results survive the real wiring', async (t) => {
   const { rpc, services } = await startHost(t);
 
-  // `sessions.activate`：空机上把活动会话设为 null 是真服务的答案（不是 unavailable）。
-  const cleared = await rpc('sessions.activate', { sessionId: null });
-  assert.equal(cleared.body.ok, true, JSON.stringify(cleared.body.error));
-  assert.deepEqual(cleared.body.value, { activeSessionId: null, unreadCleared: [] });
+  // `sessions.activate`：禁止 devSessionId:null 清指针/回退；必须显式指向真实会话。
+  const cleared = await rpc('sessions.activate', { devSessionId: null });
+  assert.equal(cleared.body.ok, false, 'devSessionId:null 必须被拒');
+  assert.equal(cleared.body.error.code, 'session/validation-failed');
+  const missing = await rpc('sessions.activate', { devSessionId: 'missing-session' });
+  assert.equal(missing.body.ok, false);
+  assert.equal(missing.body.error.code, 'session/not-found');
 
   // 活动表是**组合根装配出来的**对象：动作层不自己存状态。
   assert.equal(services.sessions.activeSessions.current({ projectKey: 'C:/work/a' }), null);
   services.sessions.activeSessions.select({ projectKey: 'C:/work/a' }, 'serial-log-1');
   assert.equal(services.sessions.activeSessions.current({ projectKey: 'C:/work/a' }), 'serial-log-1');
   services.sessions.activeSessions.select({ projectKey: 'C:/work/a' }, null);
+  // 无作用域键不再借用 uncategorized：全局空作用域与字面项目键互不覆盖。
+  services.sessions.activeSessions.select({ projectKey: 'uncategorized' }, 'legacy-bucket');
+  services.sessions.activeSessions.select({}, 'global-opaque');
+  assert.equal(services.sessions.activeSessions.current({}), 'global-opaque');
+  assert.equal(services.sessions.activeSessions.current({ projectKey: 'uncategorized' }), 'legacy-bucket');
+  services.sessions.activeSessions.select({}, null);
+  services.sessions.activeSessions.select({ projectKey: 'uncategorized' }, null);
 
-  // 真实服务是**异步**的：`ssh.profiles.list` 曾因为漏 await 把 Promise 包成 `{}` 而全绿通过，
+  // 真实服务是**异步**的：`shell.ssh.profiles` 曾因为漏 await 把 Promise 包成 `{}` 而全绿通过，
   // 这条断言盯的就是"真服务返回的对象形状"，替身挡不住它。
-  const profiles = await rpc('ssh.profiles.list');
+  const profiles = await rpc('shell.ssh.profiles', { projectKey: 'C:/work/a' });
   assert.equal(profiles.body.ok, true, JSON.stringify(profiles.body.error));
   assert.deepEqual(Object.keys(profiles.body.value).sort(), ['hostKeyChanges', 'hostKeyPolicy', 'profiles']);
 });
@@ -383,7 +373,8 @@ test('composition: /health answers on the loopback temp port without any device'
   assert.equal(response.status, 200);
   const body = await response.json();
   assert.equal(body.ok, true);
-  assert.equal(body.protocol, 2);
+  assert.equal(body.protocol, PROTOCOL_VERSION);
+  assert.equal(body.devSessionModelVersion, DEV_SESSION_MODEL_VERSION);
   assert.ok(Number.isInteger(body.pid));
 
   // 裸 http 探针也读得到（`app/announce.mjs` 的 `probeHostHealth` 就是这样探活的）。

@@ -1,6 +1,9 @@
 # Dependencies and build output
 node_modules/
 dist/
+# Rust 原型/前端：构建产物默认落 D:\rune-target；若漏传 --target-dir 会生成在 crate 下，
+# 不允许把这些中间产物误提交（合入准备，item 134）。
+target/
 *.tsbuildinfo
 
 # Local logs and recordings
@@ -20,10 +23,11 @@ id_rsa
 id_ed25519
 
 # Local development docs (kept on disk, not published)
-# docs/ 与 CONTEXT.md 已纳入版本库：测试会读它们，不能让文档与代码走两条路
 /AGENTS.md
 /PRD.md
 /issues/
+
+# deliverables/ 当前保留 Rune 源码、脚本与证据并纳入版本库；新增临时过程产物按需归档在仓库外
 
 # OS and editor noise
 .DS_Store
@@ -52,8 +56,4 @@ Thumbs.db
 .u36-err.txt
 .u36-out.txt
 # 驱动页：window.html 的逐字副本 + boot 脚本，每次运行由 main.mjs 重写
-shell/drive-u36-*.html
-shell/drive-boot.js
-shell/drive-boot.mjs
-shell/drive-seed.html
 

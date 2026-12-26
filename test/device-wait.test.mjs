@@ -1,9 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEVICE_WAIT_CODES, DEVICE_WAIT_STATUS, deviceWaitStatus } from '../host/device-wait.js';
-import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
-import { createSerialLogTool } from '../host/agent-tool.js';
 
 /**
  * 「等设备上线」只有一张表：状态 → 结论，结论 → 码。三个入口（serial_session
@@ -50,7 +48,6 @@ function flashTool({ state = 'connected', waitOnline = null } = {}) {
       path: current === 'waiting-device' ? '' : 'COM7',
       baudRate: 115200,
       stableId: 'dw-stable',
-      presencePolicy: 'intermittent',
       state: current,
     }),
     getState: () => current,
@@ -88,7 +85,7 @@ function flashTool({ state = 'connected', waitOnline = null } = {}) {
 
 test('serial_flash: waitForDeviceMs=0 对离线设备立即报 device/offline，不碰串口', async () => {
   const tool = flashTool({ state: 'waiting-device' });
-  const result = await tool.execute({ action: 'probe' }, {});
+  const result = await tool.execute({ action: 'probe', devSessionId: 'flash-session' }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, DEVICE_WAIT_CODES.offline);
@@ -97,7 +94,7 @@ test('serial_flash: waitForDeviceMs=0 对离线设备立即报 device/offline，
 
 test('serial_flash: 等不到设备报 device/timeout，文案带等了多少毫秒', async () => {
   const tool = flashTool({ state: 'reconnecting' });
-  const result = await tool.execute({ action: 'probe', waitForDeviceMs: 50 }, {});
+  const result = await tool.execute({ action: 'probe', devSessionId: 'flash-session', waitForDeviceMs: 50 }, { scope: { level: 'project', projectKey: 'test-project' } });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, DEVICE_WAIT_CODES.timeout);
@@ -107,121 +104,9 @@ test('serial_flash: 等不到设备报 device/timeout，文案带等了多少毫
 test('serial_flash: 多设备歧义报 device/ambiguous，等下去也一样', async () => {
   for (const waitForDeviceMs of [undefined, 5000]) {
     const tool = flashTool({ state: 'ambiguous' });
-    const result = await tool.execute({ action: 'probe', waitForDeviceMs }, {});
+    const result = await tool.execute({ action: 'probe', devSessionId: 'flash-session', waitForDeviceMs }, { scope: { level: 'project', projectKey: 'test-project' } });
     assert.equal(result.ok, false, String(waitForDeviceMs));
     assert.equal(result.error.code, DEVICE_WAIT_CODES.ambiguous);
     assert.equal(result.state, 'ambiguous');
   }
-});
-
-/* ------------------------------------------------------------------ */
-/* serial_session wait-online：等不到 / 等不了 / 歧义                  */
-/* ------------------------------------------------------------------ */
-
-function waitingSession({ state = 'waiting-device', onWait = null } = {}) {
-  return {
-    state,
-    waitCalls: [],
-    getInfo() {
-      return { id: 'session-pending', path: 'COM18', baudRate: 115200, stableId: 'dw-stable', presencePolicy: 'intermittent', state: this.state };
-    },
-    getState() {
-      return this.state;
-    },
-    async waitForOnline(options) {
-      this.waitCalls.push(options);
-      return onWait === null ? { online: false, timeout: true, state: this.state } : onWait(this);
-    },
-  };
-}
-
-function sessionTool(session) {
-  return createSerialSessionTool({ service: { findSerialSession: () => session } });
-}
-
-test('serial_session wait-online: 已经在线时不进等待', async () => {
-  const session = waitingSession({ state: 'connected' });
-  const result = await sessionTool(session).execute({ action: 'wait-online', timeoutMs: 1000 }, {});
-
-  assert.equal(result.ok, true);
-  assert.equal(result.online, true);
-  assert.equal(session.waitCalls.length, 0);
-});
-
-test('serial_session wait-online: 超时照旧是有界结果，不是错误', async () => {
-  const session = waitingSession({ state: 'waiting-device' });
-  const result = await sessionTool(session).execute({ action: 'wait-online', timeoutMs: 1000 }, {});
-
-  assert.equal(result.ok, true);
-  assert.equal(result.online, false);
-  assert.equal(result.timeout, true);
-  assert.equal(result.state, 'waiting-device');
-  assert.equal(session.waitCalls[0].timeoutMs, 1000, 'wait-online 用 timeoutMs，不是 open 的 waitForDeviceMs');
-});
-
-test('serial_session wait-online: 歧义与「等不了」各自报既有的码', async () => {
-  const ambiguous = waitingSession({
-    onWait: async () => {
-      throw Object.assign(new Error('multiple matches'), { code: DEVICE_WAIT_CODES.ambiguous });
-    },
-  });
-  const ambiguousResult = await sessionTool(ambiguous).execute({ action: 'wait-online', timeoutMs: 1000 }, {});
-  assert.equal(ambiguousResult.error.code, DEVICE_WAIT_CODES.ambiguous);
-
-  const unsupported = waitingSession();
-  delete unsupported.waitForOnline;
-  const unsupportedResult = await sessionTool(unsupported).execute({ action: 'wait-online', timeoutMs: 1000 }, {});
-  assert.equal(unsupportedResult.error.code, DEVICE_WAIT_CODES.offline);
-});
-
-/* ------------------------------------------------------------------ */
-/* serial_log wait：离线不吃缓冲行 / 歧义 / 超时帧                      */
-/* ------------------------------------------------------------------ */
-
-function logSession({ state = 'waiting-device' } = {}) {
-  const listeners = new Set();
-  return {
-    state,
-    getState() {
-      return this.state;
-    },
-    getInfo() {
-      return { id: 'log-session', path: 'COM18', baudRate: 115200, stableId: 'dw-stable', presencePolicy: 'intermittent', state: this.state };
-    },
-    getSnapshot() {
-      return { type: 'snapshot', session: this.getInfo(), lines: [], droppedLines: 0 };
-    },
-    getStats() {
-      return { totalBytes: 0, totalLines: 0, currentBufferLines: 0, currentBufferBytes: 0, droppedLines: 0 };
-    },
-    subscribe(listener) {
-      listeners.add(listener);
-      listener(this.getSnapshot());
-      return () => listeners.delete(listener);
-    },
-    emit(frame) {
-      for (const listener of [...listeners]) listener(frame);
-    },
-  };
-}
-
-function logTool(session) {
-  return createSerialLogTool({ service: { findSerialSession: () => session }, catalog: { list: async () => [] } });
-}
-
-test('serial_log wait: 歧义会话立即报 device/ambiguous', async () => {
-  const result = await logTool(logSession({ state: 'ambiguous' })).execute({ action: 'wait', query: 'x', timeoutMs: 1000 }, {});
-  assert.equal(result.error.code, DEVICE_WAIT_CODES.ambiguous);
-});
-
-test('serial_log wait: 设备超时的状态帧报 device/timeout', async () => {
-  const session = logSession({ state: 'waiting-device' });
-  const pending = logTool(session).execute({ action: 'wait', query: 'x', waitForDevice: true, timeoutMs: 1000 }, {});
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  session.emit({ type: 'state', state: 'error', code: DEVICE_WAIT_CODES.timeout, message: '设备离线超时' });
-
-  const result = await pending;
-  assert.equal(result.ok, false);
-  assert.equal(result.error.code, DEVICE_WAIT_CODES.timeout);
-  assert.equal(result.error.message, '设备离线超时');
 });

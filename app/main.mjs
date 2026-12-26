@@ -1,33 +1,39 @@
 import { randomBytes } from 'node:crypto';
 import { spawn as nodeSpawn } from 'node:child_process';
-import { realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { readdir, readFile, rm } from 'node:fs/promises';
 import net from 'node:net';
-import { join, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
+import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
+import { createHostLiveness, defaultIsProcessAlive, IDLE_KEEP_ALIVE_MS, protectedWorkOf } from '../host/host-liveness.js';
 import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { ACTION_NAMES, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
-import { resolveSshDataDirectory } from '../host/ssh-storage.js';
-import { createWindowShow } from '../shell/main.mjs';
+import { DevSessionIndex } from '../host/devsession-contract.js';
+import { acquireP5MaintenanceLock, p5MaintenanceStatus, resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
+import { migrateLauncherPrefs, migrateStorageRoot } from './migrate.mjs';
 
 /**
  * 组合根骨架（U5）：只 `new` 锁 / 服务器占位 / 注册表 / 审计占位，服务先留空。
  *
  * 启动顺序写死：先跑 `app/migrate.mjs`（迁移没跑完就对外服务，读到的会是迁移一半的档案），
  * 再拿锁、写发现文件与 `host.lock.json`、起 HTTP（U10 接），最后置 `running`。
- * 关闭只有人能触发（§4.3 S2）：`client.kind !== 'shell'` 一律 `host/human-only`。
+ * 关闭只有人能触发（§4.3 S2）：只认 dispatcher 验证后的 `capabilities.shutdownHost`
+ * （root + shell），不认请求体自报的 `client.kind`。
  */
 
 /** 到点仍未收尾时的退出原因（§4.3 S4，写死）。 */
@@ -38,7 +44,7 @@ function abandonedRow(entry, at) {
   return {
     at,
     sessionId: entry.id,
-    sessionType: entry.kind,
+    sessionType: entry.role,
     project: entry.meta?.projectKey ?? null,
     action: 'host.shutdown',
     outcome: 'abandoned',
@@ -187,9 +193,9 @@ export function createHostShutdown({
   };
 
   /** §4.4 A `host.shutdown`：`{accepted:true, total:N}`，重复调用 `alreadyStopping`。 */
-  async function request(client = {}, { reason } = {}) {
-    // §4.3 S2 + F9：只有人能关主机。`client.kind` 只用于分类，但这一条恰好靠它分。
-    if (client?.kind !== 'shell') {
+  async function request(caller = {}, { reason } = {}) {
+    // §4.3 S2 + F9 + F1：只有人能关主机。判据是验证后的能力（root shell），不是自报 kind。
+    if (caller?.capabilities?.shutdownHost !== true) {
       if (stopping) return failure('host/shutting-down', '主机正在关闭');
       return failure('host/human-only', '只有人能关闭主机');
     }
@@ -282,6 +288,7 @@ export function createAnnouncement({ directory, token, lock, now = Date.now }) {
         token,
         startedAt: now(),
         protocol: PROTOCOL_VERSION,
+        devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
         lock,
       };
       await writeFileAtomically({
@@ -402,42 +409,43 @@ async function defaultListen({ pipe, url = null, hello }) {
 }
 
 /**
- * 壳的进程入口：`electron shell/main.mjs`（打包后是应用目录的 main）。主机只把 exe 与入口
- * 交给它，不复制壳的启动逻辑。
+ * 产品布局的壳可执行文件：`app/` 的兄弟目录（安装根/payload 根）下的 `明窗.exe`。
+ * 正式包把 app/、host/、mcp/、runtime/ 与 明窗.exe 平铺在 payload 根，主机由
+ * `runtime/node.exe app/main.mjs` 拉起，所以 `import.meta.url` 的上一级就是安装根。
  */
-const SHELL_ENTRY = fileURLToPath(new URL('../shell/main.mjs', import.meta.url));
+export const PRODUCT_SHELL_EXECUTABLE = fileURLToPath(new URL('../明窗.exe', import.meta.url));
+
+/** 存在安装根的 `明窗.exe` 就是产品布局；否则返回空串（没有可拉起的壳）。 */
+export function productShellExecutable({ exists = existsSync, candidate = PRODUCT_SHELL_EXECUTABLE } = {}) {
+  try {
+    return exists(candidate) ? candidate : '';
+  } catch {
+    return '';
+  }
+}
 
 /**
  * 主机侧「拉起一个壳进程」（§4.3 M7、§4.4 A `host.window.show`）。
  *
- * 主机有两种跑法：代理/CLI 下是 node，壳拉起的 `--shell=never` 主机则是 ELECTRON_RUN_AS_NODE
- * 的 electron.exe。前者从 `electron` 包取 exe 路径；后者本身就是 electron.exe，直接复用
- * `process.execPath`。两条路都**不能**让子进程继承 `ELECTRON_RUN_AS_NODE`——那样壳会以 Node
- * 模式启动，窗口永远不会出现。
+ * 只认产品布局：直接 spawn 安装根下的 `明窗.exe`（Rune GUI 子系统，无控制台）。
+ * 找不到 `明窗.exe` 就抛错，由调用方报 `host/shell-failed`。
  */
-async function resolveShellExecutable() {
-  if (process.versions.electron !== undefined) return process.execPath;
-  const electron = await import('electron');
-  const executable = typeof electron?.default === 'string' ? electron.default : '';
-  if (executable === '') {
-    throw new Error('找不到 Electron 可执行文件（`electron` 包不完整，先运行 npm install）');
+export async function spawnShellProcess({
+  spawn = nodeSpawn,
+  env = process.env,
+  exists = existsSync,
+} = {}) {
+  const command = productShellExecutable({ exists });
+  if (command === '') {
+    throw new Error('找不到壳可执行文件：安装根下没有 明窗.exe');
   }
-  return executable;
-}
-
-/**
- * spawn 壳并等到系统**真的接受**了这次启动：`spawn()` 只排队，失败是异步的 `error` 事件
- * （ENOENT/EACCES），不等它就会把「没拉起来」报成 spawned:true。
- */
-export async function spawnShellProcess({ spawn = nodeSpawn, env = process.env, executable } = {}) {
-  const command = executable ?? await resolveShellExecutable();
-  const childEnv = { ...env };
-  delete childEnv.ELECTRON_RUN_AS_NODE;
-  const child = spawn(command, [SHELL_ENTRY, '--shell=auto'], {
-    env: childEnv,
+  const child = spawn(command, [], {
+    env: { ...env },
     detached: true,
     // 壳有自己的窗口与日志：不让它继承主机的 stdio（detached 后主机退出也不拖住壳）。
     stdio: 'ignore',
+    // 明窗.exe 是 GUI 子系统；windowsHide 再兜一层，确保没有控制台闪窗。
+    windowsHide: true,
   });
   await new Promise((resolve, reject) => {
     child.once('spawn', resolve);
@@ -488,14 +496,23 @@ function eventsSnapshotOf(host, scope) {
  * @returns {Promise<object>} 运行期句柄；`acquireError` 有值时 `state === 'error'`。
  */
 export async function createMainHost({
-  directory = resolveHostDirectory(),
+  /** 锁/发现目录；缺省按 `env`/`platform`/`home` 解析（与 `SKYLIGHT_HOME` 一致）。 */
+  directory,
   env = process.env,
-  dataDir = resolveSshDataDirectory({ env }),
-  logsDir = resolveLogArchiveDirectory({ env }),
+  home = homedir(),
+  platform = process.platform,
+  dataDir,
+  logsDir,
   shellMode = 'never',
+  /** 测试/并行隔离用的实例后缀；空 = 契约默认管道名（生产行为不变）。 */
+  instance = '',
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
-  migrate,
+  migrate = null,
+  /** 改名 Skylight：旧 `dsh-serial-log/launcher.json` → `skylight-cli/launcher.json`；测试可传 null 关闭。 */
+  launcherMigration = migrateLauncherPrefs,
+  /** 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根；测试可传 null 关闭。 */
+  storageMigration = migrateStorageRoot,
   acquire,
   spawn,
   spawnShell = spawnShellProcess,
@@ -508,27 +525,68 @@ export async function createMainHost({
   readLock,
   isProcessAlive,
   hello,
+  /** 空闲保活（毫秒）：无客户端且无活跃任务时 Host 等待多久自行退出；默认 45s（30–60s 区间）。 */
+  idleKeepAliveMs = IDLE_KEEP_ALIVE_MS,
   warn = (message) => console.warn(message),
 } = {}) {
   if (shellMode !== 'never' && shellMode !== 'auto') {
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
-  const paths = resolveLockPaths({ directory });
+  const resolvedDirectory = directory ?? resolveHostDirectory({ env, platform, home });
+  // 隔离护栏（第五批，评审问题①）：必须在任何迁移/建目录/拿锁之前拒绝，否则已经写了
+  // 隔离外的东西再退出就晚了。instance 为空时行为与之前完全一致。
+  const isolationRefusal = instanceIsolationRefusal({
+    instance,
+    directory: resolvedDirectory,
+    env,
+    platform,
+    home,
+  });
+  if (isolationRefusal !== null) {
+    const error = new TypeError(isolationRefusal);
+    error.code = 'EINSTANCE_ISOLATION';
+    throw error;
+  }
+  const isolatedInstance = instance !== '';
+  const resolvedDataDir = dataDir ?? resolveSshDataDirectory({ env, platform, home });
+  const resolvedLogsDir = logsDir ?? resolveLogArchiveDirectory({ env, platform, home });
+  // 按目录分别决定是否迁：显式传了 dataDir 就不碰 ssh 旧源，显式传了 logsDir 就不碰 logs 旧源
+  // （测试显式注入临时目录时不能拿真实 ~/.dsh 去迁）。
+  const migrateSsh = dataDir === undefined;
+  const migrateLogs = logsDir === undefined;
+  const paths = resolveLockPaths({ directory: resolvedDirectory, instance });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
+  const aliveProbe = isProcessAlive === undefined ? defaultIsProcessAlive : isProcessAlive;
+  // 受保护任务里的"未收尾的有界操作"来自真实动作分派器的登记表；但读取占用快照
+  // 和发起停止控制本身就是 `/rpc host.status` / `/rpc host.shutdown`，它们不能把
+  // 自己的在飞操作算成受保护任务（否则快照永远不独占、`beginStop` 永远被自己拒绝）。
+  const controlOperations = Object.freeze([ACTION_NAMES.HOST[0], ACTION_NAMES.HOST[1]]);
+  const protectedWork = () => protectedWorkOf({
+    sessions: host.services?.sessions,
+    debug: host.services?.debugTools,
+    operations: {
+      stats: () => host.dispatcher?.operationStats?.({ excludeActions: controlOperations }) ?? { active: 0 },
+    },
+  });
+  const liveness = createHostLiveness({ isProcessAlive: aliveProbe, now, idleKeepAliveMs });
   const host = {
     state: 'starting',
     pid: process.pid,
     startedAt: now(),
     protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     shellMode,
     token,
     paths,
     // 只 new：锁 → 注册表（会话）→ 注册表（令牌）→ 事件 → 动作面 → HTTP 服务器。
     // 服务留空占位（U9/U13 接），动作面先把 39 个名字与信封立起来。
     lock: null,
-    registry: new SessionRegistry(),
+    announcementFile: null,
+    // 唯一会话注册表与唯一 DevSessionIndex：组合根只造这一份，服务与关闭流程共用。
+    registry: new SessionRegistry({ devSessionIndex: new DevSessionIndex() }),
     clients,
+    liveness,
     events: new HostEvents({ now, snapshot: (scope) => eventsSnapshotOf(host, scope) }),
     dispatcher: null,
     serial: null,
@@ -546,7 +604,7 @@ export async function createMainHost({
     events: host.events,
     now,
     warn,
-    recordAbandoned: (row) => recordAudit(dataDir, row, now, warn),
+    recordAbandoned: (row) => recordAudit(resolvedDataDir, row, now, warn),
   });
 
   /**
@@ -569,7 +627,7 @@ export async function createMainHost({
    * 所以 `attached()` 把两个字段一起算上。
    *
    * `IO_WORKBENCH_SHELL_SPAWN=never` 只给自动化用：`npm test` 里的代理会真实拉起
-   * `--shell=auto` 的主机，不关掉就会在跑测试的机器上开一个没人收的 Electron 窗口。
+   * `--shell=auto` 的主机，不关掉就会在跑测试的机器上开一个没人收的窗口。
    */
   const windowShow = shellMode === 'auto' && env.IO_WORKBENCH_SHELL_SPAWN !== 'never'
     ? createWindowShow({
@@ -584,10 +642,88 @@ export async function createMainHost({
     })
     : null;
 
-  // ① 迁移：U6 已落盘的入口，本单元只调用。
+  // P5 切换/回滚与 Host 启动共用同一把跨进程维护锁：先实际取得锁，再检查状态并启动服务，
+  // 持锁直到启动完成/失败返回；避免“只查标志后迁移在服务起来前插入”的竞争窗口。
+  // 目标根已有数据时在存储根迁移之前就持锁（迁移/回滚/启动真正排他）；目标根不存在或为空时
+  // 先让 storageMigration 搬入旧数据，否则提前创建 migration-p5 会被误判成“新根已有数据”。
+  let p5StartupLock = null;
+  let p5StartupLockError = null;
+  const acquireP5StartupLock = async () => {
+    try {
+      p5StartupLock = await acquireP5MaintenanceLock({
+        sshDir: resolvedDataDir,
+        kind: 'host-start',
+        waitMs: 10000,
+        rejectKinds: ['migration', 'rollback'],
+      });
+      return true;
+    } catch (error) {
+      p5StartupLockError = error;
+      return false;
+    }
+  };
+  const refuseForP5Lock = () => {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5StartupLockError?.reason ?? 'lock-busy'}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  };
+  let existingTargetEntries = [];
+  try { existingTargetEntries = await readdir(resolvedDataDir); } catch { existingTargetEntries = []; }
+  if (existingTargetEntries.length > 0 && !(await acquireP5StartupLock())) {
+    return refuseForP5Lock();
+  }
+
+  // ① 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根。
+  //    必须先于 U6 迁移（后者在 dataDir 里写标记/改写档案）：迁移完旧数据再跑它。
+  //    在拿锁与构造存储之前执行一次；只告警，绝不阻断启动。
+  //
+  //    隔离实例（--instance）跳过：迁移源在用户主目录（隔离存储之外），跑一次就会把
+  //    生产旧数据搬进隔离根并从原处删掉。第五批收口，评审问题②。
+  if (isolatedInstance && (typeof storageMigration === 'function' || typeof launcherMigration === 'function')) {
+    warn('[host] 隔离实例（--instance）：跳过存储根与启动器偏好迁移（迁移源在隔离存储之外）');
+  }
+  if (!isolatedInstance && (migrateSsh || migrateLogs) && typeof storageMigration === 'function') {
+    try {
+      await storageMigration({ env, platform, home, warn, migrateSsh, migrateLogs });
+    } catch (error) {
+      warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
+    }
+  }
+  if (p5StartupLock === null && !(await acquireP5StartupLock())) {
+    return refuseForP5Lock();
+  }
+  try {
+  const p5Status = await p5MaintenanceStatus({
+    sshDir: resolvedDataDir,
+    ignoreLockToken: p5StartupLock.token,
+  });
+  if (p5Status.active) {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5Status.reason}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  }
+
+  // ①b 迁移钩子（P5 不再做 U6 默认桶搬运；`uncategorized` 归位只由显式 `app/migrate.mjs --phase P5 --commit` 迁移器处理）。
   if (typeof migrate === 'function') {
-    const report = await migrate({ dataDir, logsDir, sshDir: join(dataDir, 'ssh'), warn });
+    const report = await migrate({ dataDir: resolvedDataDir, logsDir: resolvedLogsDir, sshDir: join(resolvedDataDir, 'ssh'), warn });
     for (const message of report?.warnings ?? []) warn(message);
+  }
+
+  // ①c 改名 Skylight：旧 CLI 启动器偏好迁到新目录（只告警，绝不阻断启动）。
+  //     隔离实例跳过：新旧位置都在 `%LOCALAPPDATA%`/家目录（隔离存储之外），
+  //     否则隔离实例启动就会改写生产目录（评审问题②）。
+  if (!isolatedInstance && typeof launcherMigration === 'function') {
+    try {
+      await launcherMigration({ env, warn });
+    } catch (error) {
+      warn(`[host] launcher 偏好迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
+    }
   }
 
   // ② 锁：L1–L3。抢不到就什么都不写，把错误原样交回启动器。
@@ -610,7 +746,8 @@ export async function createMainHost({
     return host;
   }
 
-  const announcement = createAnnouncement({ directory, token, lock: paths.lockFile, now });
+  const announcement = createAnnouncement({ directory: resolvedDirectory, token, lock: paths.lockFile, now });
+  host.announcementFile = announcement.file;
 
   // ③ 真实服务（§2.1 L5）：缺省装配 `app/services.mjs`（生产就是它），测试可换替身或显式
   //    `services: null`（U5 的启动顺序用例只看迁移/锁与占位）。这里**不造 null 占位**：
@@ -618,7 +755,7 @@ export async function createMainHost({
   // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
-    ? services({ warn, now, env, dataDir, logsDir, events: host.events })
+    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events, registry: host.registry })
     : (services ?? null);
   if (wired !== null) {
     host.services = wired;
@@ -631,13 +768,16 @@ export async function createMainHost({
   }
 
   // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
-  //    `/events` 要读会话投影，`/serialLog/stream` 要订阅会话，所以 `service` 传同一个会话服务。
+  //    `/events` 要读会话投影，`/channel/stream` 要订阅会话，所以 `service` 传同一个会话服务。
   const http = createServer === undefined
     ? createHostServer({
       clientRegistry: clients,
       service: wired?.sessions ?? null,
       events: host.events,
       host: () => ({ state: host.state, pid: process.pid, startedAt: host.startedAt, version: hostVersion() }),
+      liveness,
+      projects: wired?.projects ?? null,
+      occupancyContext: () => ({ protectedWork: protectedWork() }),
       log: warn,
     })
     : createServer({ clientRegistry: clients, events: host.events, now });
@@ -648,9 +788,26 @@ export async function createMainHost({
       // 动作自己没有服务可挂的那几条事件（`session.closing` / `session.active`）走这条总线。
       events: host.events,
       hostStatus: () => ({ ...http.bindings.hostStatus(), version: hostVersion() }),
-      // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 对非 shell
-      // 客户端已经给 `host/human-only`，关闭中再来的给 `host/shutting-down`——都由 U5 判。
-      shutdown: ({ client, reason }) => host.shutdown.request(client, { reason }),
+      // `host.shutdown` 只走 S2 的受理（真正的 S3/S4 由 `runShutdown` 跑）。S2 只认
+      // dispatcher 验证后的 identity/capability：非人类能力给 `host/human-only`，关闭中
+      // 再来的给 `host/shutting-down`——都由 U5 判；不把 body.client 交给它。
+      shutdown: async ({ identity, reason }) => {
+        const accepted = await host.requestShutdown(identity, { reason });
+        // S2 先回 accepted，S3/S4 在写回响应后跑；失败留在原窗口由显式停止状态机说明。
+        if (accepted?.ok === true && accepted.value?.alreadyStopping !== true) {
+          setImmediate(() => {
+            host.runShutdown(identity, { reason }).then(
+              (result) => host.onShutdownDone?.(result),
+              (error) => {
+                liveness.cancelStop();
+                warn(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}`);
+                host.onShutdownFailed?.(error);
+              },
+            );
+          });
+        }
+        return accepted;
+      },
       // §4.4 A：没注入起窗能力（`--shell=never`）时**不加**这个键——动作层如实回 host/internal。
       ...(windowShow === null ? {} : {
         show: async () => {
@@ -700,6 +857,8 @@ export async function createMainHost({
     });
     lockWritten = true;
     host.state = 'running';
+    // 慢启动超过保活时长时也保证从可服务起至少保活一个完整窗口。
+    liveness.markRunning();
     host.events.publish('host.state', { host: { state: 'running', pid: process.pid, startedAt: host.startedAt } });
     // §4.3 M7：`--shell=auto`（代理/CLI 拉起的主机）ready 之后 **spawn 壳一次**；壳已 attached
     // 或窗口已开时跳过。异步起，不挡主机对外的可用性；结果留在 `shellLaunch` 供测试等待。
@@ -717,7 +876,7 @@ export async function createMainHost({
     }
   } catch (error) {
     // bind 就输了的时候 `host.lock.json` 还是别人的线索：只删自己写过的（`removeLock`）。
-    await closeShared(host, announcement, logsDir, paths.lockFile, warn, { removeLock: lockWritten });
+    await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn, { removeLock: lockWritten });
     throw error;
   }
 
@@ -729,21 +888,128 @@ export async function createMainHost({
     startedAt: host.startedAt,
   });
 
-  /** S1 的门：只有 `client.kind === 'shell'` 能进 S2（§4.3 S2 / F9）。 */
-  host.requestShutdown = (client, options) => host.shutdown.request(client, options);
+  /** S1 的门：人类能力 + 原子占用复核 + 新连接闸门。 */
+  host.requestShutdown = async (caller, options) => {
+    if (caller?.capabilities?.shutdownHost !== true) return host.shutdown.request(caller, options);
+    if (host.shutdown.stopping) return host.shutdown.request(caller, options);
+    const gate = liveness.beginStop({ shellAttached: hostShellStatus().attached === true, protectedWork: protectedWork() });
+    if (gate.ok !== true) return { ok: false, error: { code: gate.code, message: gate.message } };
+    const accepted = await host.shutdown.request(caller, options);
+    if (accepted.ok !== true) liveness.cancelStop();
+    return accepted;
+  };
 
   /** S2–S4 → 清发现文件与租约 → 关管道；返回 `{exitCode}`（超时也是 0）。 */
-  host.runShutdown = async (client, options = {}) => {
-    const accepted = await host.shutdown.request(client, options);
+  host.runShutdown = async (caller, options = {}) => {
+    // 内部/自然空闲退出：跳过占用闸门（此时本来就没有占用者）。
+    const accepted = options?.internal === true
+      ? await host.shutdown.request(caller, options)
+      : await host.requestShutdown(caller, options);
     if (accepted.ok === false) return accepted;
     const result = await host.shutdown.run(options);
     // S4：host.stopped 已经在 run() 里发过，这里才关 socket。
-    await closeShared(host, announcement, logsDir, paths.lockFile, warn);
+    await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
     return result;
   };
 
-  host.dispose = () => closeShared(host, announcement, logsDir, paths.lockFile, warn);
+  host.dispose = () => closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
+
+  /**
+   * 自带 Host 空闲保活退出：无客户端（shell /events 或存活 MCP/CLI）且无受保护任务
+   * （烧录/调试/在飞操作）时，由 liveness 按 `idleKeepAliveMs` 计时（默认 45s，30–60s 区间）；
+   * 到期后走原子复核 + 关闸门（`requestShutdown` → `beginStop`），受理后新连接按既有
+   * 409 host/shutting-down 语义。保活期间窗口重开/新客户端连接只会清零计时并复用原 Host，
+   * 不会收到 shutting-down。关窗本身不发任何停机。
+   *
+   * 定时器只保留 `idlePoll`（500ms：刷新占用签名 + 判定空闲），旧的 `idleExitDelayMs`
+   * 二段延时定时器已删除，不留双轨。
+   */
+  let idleExitHook = null;
+  let idleShutdownInFlight = false;
+  const evaluateIdle = () => {
+    if (host.state !== 'running' || host.shutdown.stopping || idleShutdownInFlight) return;
+    const current = liveness.snapshot({
+      shellAttached: hostShellStatus().attached === true,
+      protectedWork: protectedWork(),
+    });
+    if (!current.canIdleExit) return;
+    idleShutdownInFlight = true;
+    const release = () => { idleShutdownInFlight = false; };
+    let accepted;
+    try {
+      // requestShutdown 在第一个 await 之前同步调用 liveness.beginStop：复核与关闸门同一拍。
+      accepted = host.requestShutdown(ROOT_SHELL_IDENTITY, { reason: 'idle' });
+    } catch (error) {
+      liveness.cancelStop();
+      release();
+      warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+      return;
+    }
+    Promise.resolve(accepted).then((result) => {
+      if (result?.ok !== true) {
+        liveness.cancelStop();
+        release();
+        return;
+      }
+      if (result.value?.alreadyStopping === true) {
+        release();
+        return;
+      }
+      host.shutdown.run({ reason: 'idle' }).then(
+        async (outcome) => {
+          clearInterval(idlePoll);
+          await closeShared(host, announcement, resolvedLogsDir, paths.lockFile, warn);
+          if (idleExitHook !== null) idleExitHook(outcome);
+          host.onShutdownDone?.(outcome);
+        },
+        (error) => {
+          liveness.cancelStop();
+          release();
+          warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+        },
+      );
+    }, (error) => {
+      liveness.cancelStop();
+      release();
+      warn(`[host] 空闲退出失败：${error?.code ?? error?.message ?? error}`);
+    });
+  };
+  /** 进程入口注入的退出调度（测试可传 stub，默认 process.exitCode）。 */
+  host.onIdleExit = (callback) => { idleExitHook = callback; };
+  liveness.onOccupancyChange?.(() => {
+    if (host.state !== 'running') return;
+    host.events.publish('host.state', { host: { state: host.state, pid: process.pid, startedAt: host.startedAt } });
+    evaluateIdle();
+  });
+  const originalEventsPublish = host.events.publish?.bind(host.events);
+  if (originalEventsPublish) {
+    host.events.publish = (type, data) => {
+      const result = originalEventsPublish(type, data);
+      evaluateIdle();
+      return result;
+    };
+  }
+  // /events 连接断开不经过事件总线：用短周期巡检兜住最后一条连接的离开；
+  // 同一拍也 refresh 占用签名，让已退出客户端进程的变化及时发布 host.state。
+  const idlePoll = setInterval(() => {
+    if (host.state === 'running' && !host.shutdown.stopping) liveness.refresh();
+    evaluateIdle();
+  }, 500);
+  idlePoll.unref?.();
+  const disposeOriginal = host.dispose;
+  host.dispose = () => {
+    clearInterval(idlePoll);
+    return disposeOriginal();
+  };
+  const runShutdownOriginal = host.runShutdown;
+  host.runShutdown = async (...args) => {
+    clearInterval(idlePoll);
+    return runShutdownOriginal(...args);
+  };
   return host;
+  } finally {
+    await p5StartupLock.release();
+  }
 }
 
 async function closeShared(host, announcement, logsDir, lockFile, warn, { removeLock = true } = {}) {
@@ -771,6 +1037,73 @@ async function closeShared(host, announcement, logsDir, lockFile, warn, { remove
   host.state = 'stopped';
 }
 
+/** 同步清理本进程持有的锁与发现文件（进程退出兜底；只删 pid 属于自己的锁）。 */
+export function cleanupOwnHostFilesSync({ lockFile, announcementFile, pid = process.pid } = {}) {
+  let removedLock = false;
+  let removedAnnouncement = false;
+  if (typeof lockFile === 'string' && lockFile !== '') {
+    try {
+      const parsed = JSON.parse(readFileSync(lockFile, 'utf8'));
+      if (parsed?.pid === pid) {
+        rmSync(lockFile, { force: true });
+        removedLock = true;
+      }
+    } catch {
+      // 锁不存在/损坏/不是自己的：不动别人的线索。
+    }
+  }
+  if (typeof announcementFile === 'string' && announcementFile !== '' && isOwnDiscoveryFile(announcementFile, pid)) {
+    try {
+      rmSync(announcementFile, { force: true });
+      removedAnnouncement = true;
+    } catch {
+      // 发现文件已被清理：忽略。
+    }
+  }
+  return { removedLock, removedAnnouncement };
+}
+
+/** 发现文件归属校验：只看本进程的 `host-<pid>-<token8>.json`（不删其它进程的文件）。 */
+function isOwnDiscoveryFile(file, pid) {
+  const base = String(file).split(/[\\/]/).pop() ?? '';
+  return base.startsWith(`host-${pid}-`) && base.endsWith('.json');
+}
+
+/**
+ * 进程退出/系统关机信号兜底：收到信号先走正常 dispose（关 HTTP/管道、清发现文件与锁、
+ * 收尾服务），再退出。Windows 关机通常直接终止进程（不保证投递 JS 信号），此时由入口注册的
+ * `process.once('exit')` 同步兜底删本进程的锁与发现文件。
+ */
+export function installProcessSignalCleanup(host, { proc = process, exit = (code) => proc.exit?.(code) } = {}) {
+  let handling = false;
+  const handler = () => {
+    if (handling) return;
+    handling = true;
+    Promise.resolve()
+      .then(() => host?.dispose?.())
+      .catch(() => {})
+      .finally(() => {
+        cleanupOwnHostFilesSync({
+          lockFile: host?.paths?.lockFile,
+          announcementFile: host?.announcementFile,
+          pid: process.pid,
+        });
+        try { exit(0); } catch { /* 测试桩 */ }
+      });
+  };
+  const signals = process.platform === 'win32'
+    ? ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGBREAK']
+    : ['SIGINT', 'SIGTERM', 'SIGHUP'];
+  for (const signal of signals) {
+    try { proc.on?.(signal, handler); } catch { /* 平台不支持该信号 */ }
+  }
+  return () => {
+    for (const signal of signals) {
+      try { proc.off?.(signal, handler); } catch { /* 忽略 */ }
+    }
+  };
+}
+
 /* ───────────────────────────── 进程入口（U39） ───────────────────────────── */
 
 /**
@@ -795,6 +1128,86 @@ function invokedDirectly() {
 }
 
 const SHELL_SWITCH = '--shell=';
+const INSTANCE_FLAG = '--instance';
+const INSTANCE_SWITCH = '--instance=';
+
+/**
+ * 可选的实例标识：`--instance=NAME`（也接受空格分隔的完整参数 `--instance NAME`）。
+ * 只认这两种写法：`--instancefoo`/`--instancex=1` 这类近似前缀一律报错，不把后面的参数
+ * 猜成实例名（第五批收紧；此前 `--instancefoo bar` 会把 `bar` 当实例名）。
+ * 空 = 契约默认管道名。NAME 只加在管道后缀 `skylight.<homedir哈希>.<NAME>` 上，
+ * **不**改变锁/发现目录；所以 `instanceIsolationRefusal` 会拒绝「存储根仍是平台默认」的组合。
+ * 名字限制在 1..64 的 `[A-Za-z0-9._-]`，且拒绝单独的 `.`/`..`（避免看起来像路径分量）。
+ *
+ * @param {string[]} argv
+ * @returns {string}
+ */
+export function instanceFrom(argv = []) {
+  let instance = '';
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (typeof arg !== 'string' || !arg.startsWith(INSTANCE_FLAG)) continue;
+    let value;
+    if (arg === INSTANCE_FLAG) {
+      const next = argv[index + 1];
+      // 下一个 token 是开关就不猜：`--instance --shell=never` 是缺值，不是实例名。
+      if (typeof next !== 'string' || next.startsWith('-')) {
+        throw new TypeError(
+          `app/main.mjs ${INSTANCE_FLAG} needs a value (got ${JSON.stringify(typeof next === 'string' ? next : '')})`,
+        );
+      }
+      value = next;
+      index += 1;
+    } else if (arg.startsWith(INSTANCE_SWITCH)) {
+      value = arg.slice(INSTANCE_SWITCH.length);
+    } else {
+      throw new TypeError(
+        `app/main.mjs only knows ${INSTANCE_FLAG}=NAME or ${INSTANCE_FLAG} NAME (got ${arg})`,
+      );
+    }
+    if (!/^[A-Za-z0-9._-]{1,64}$/.test(value) || value === '.' || value === '..') {
+      throw new TypeError(`app/main.mjs --instance needs 1..64 of [A-Za-z0-9._-] (got ${JSON.stringify(value)})`);
+    }
+    instance = value;
+  }
+  return instance;
+}
+
+/** 路径比较口径：win32 用 win32 规则（分隔符归一 + 大小写不敏感）；其它平台用本机规则。 */
+function normalizeFsPath(value, platform) {
+  const absolute = platform === 'win32' ? win32Path.resolve(value) : resolve(value);
+  return platform === 'win32' ? absolute.toLowerCase() : absolute;
+}
+
+/**
+ * `--instance` 的隔离护栏（第五批收口，评审问题①）。
+ *
+ * 实例后缀只改管道名；`host.lock.json` 与发现文件仍在存储根里。只带 `--instance` 而
+ * 存储根还是平台默认（`%LOCALAPPDATA%\skylight` / `~/.local/state/skylight`）时：
+ * 同目录并行会互相覆盖锁，任一实例退出还会无条件删掉共享锁（生产 Host 的锁也在这里）。
+ * 因此这种组合直接拒绝启动；要并行/隔离必须把存储根指到别处（`SKYLIGHT_HOME` 或显式
+ * `directory`），并且每个实例各用一个根。
+ *
+ * @returns {string|null} 拒绝原因；null = 允许启动。
+ */
+export function instanceIsolationRefusal({
+  instance = '',
+  directory,
+  env = process.env,
+  platform = process.platform,
+  home = homedir(),
+} = {}) {
+  if (instance === '') return null;
+  const actual = directory ?? resolveHostDirectory({ env, platform, home });
+  // 平台默认根 = 忽略显式覆盖（SKYLIGHT_HOME / 旧名）后再算一遍；SKYLIGHT_HOME 指回
+  // 默认根时同样算「没有隔离」。
+  const bare = { ...env };
+  delete bare.SKYLIGHT_HOME;
+  delete bare.IO_WORKBENCH_HOME;
+  const defaultRoot = resolveHostDirectory({ env: bare, platform, home });
+  if (normalizeFsPath(actual, platform) !== normalizeFsPath(defaultRoot, platform)) return null;
+  return `app/main.mjs --instance only namespaces the pipe; the lock/discovery directory is still the shared default ${defaultRoot}. Set SKYLIGHT_HOME to a dedicated directory (one per instance) before using --instance.`;
+}
 
 /**
  * 只认 `--shell=never|auto`（缺省 `auto`，§4.3 末句）。别的 `--shell...` 一律报错：猜一个值
@@ -822,28 +1235,24 @@ function shellModeFrom(argv = []) {
  * 关闭放到 `setImmediate`（同一轮里响应已写回 socket）。
  */
 function installShutdownRunner(host) {
-  const request = host.shutdown.request;
-  const run = (client, options) => {
-    host.runShutdown(client, options).then(
-      (result) => { process.exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : 0; },
-      (error) => {
-        // 关闭流程自己失败：如实报错，不假装 0；进程是否还有句柄由 closeShared 的收尾决定。
-        process.stderr.write(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}\n`);
-        process.exitCode = 1;
-      },
-    );
+  // 关闭流程本身由 createMainHost 的显式停止/空闲退出路径排程；这里只接退出码。
+  host.onShutdownDone = (result) => {
+    process.exitCode = Number.isInteger(result?.exitCode) ? result.exitCode : 0;
   };
-  host.shutdown.request = async (client, options) => {
-    const accepted = await request(client, options);
-    // runShutdown 自己会再 request 一次（这次回 alreadyStopping），不要在这里排第二次。
-    if (accepted?.ok === true && accepted.value?.alreadyStopping !== true) {
-      setImmediate(() => run(client, options));
-    }
-    return accepted;
+  host.onShutdownFailed = (error) => {
+    process.stderr.write(`[host] 关闭流程失败：${error?.code ?? error?.message ?? error}\n`);
+    process.exitCode = 1;
   };
   // createMainHost 返回到这里之间有一个极小的窗口：受理若已经发生（stopping 已置位），
-  // 补跑一次，关闭不会因为安装晚了一步而永远不开始。
-  if (host.shutdown.stopping) setImmediate(() => run({ kind: 'shell' }, {}));
+  // 补跑一次，关闭不会因为安装晚了一步而永远不开始。这是主机自己的已知人类身份。
+  if (host.shutdown.stopping) {
+    setImmediate(() => {
+      host.runShutdown(ROOT_SHELL_IDENTITY, {}).then(
+        (result) => host.onShutdownDone?.(result),
+        (error) => host.onShutdownFailed?.(error),
+      );
+    });
+  }
 }
 
 /**
@@ -855,8 +1264,10 @@ function installShutdownRunner(host) {
  */
 async function main() {
   let shellMode;
+  let instance;
   try {
     shellMode = shellModeFrom(process.argv.slice(2));
+    instance = instanceFrom(process.argv.slice(2));
   } catch (error) {
     process.stderr.write(`[host] ${error.message}\n`);
     process.exitCode = 1;
@@ -867,6 +1278,7 @@ async function main() {
   try {
     host = await createMainHost({
       shellMode,
+      instance,
       // 入口进程自己就是"抢到锁"的那一个：只把结果告诉组合根，不再重复 L3 的 spawn。
       acquire: async () => ({ ok: true, mode: 'spawn', pid: process.pid, takeover: false }),
     });
@@ -878,6 +1290,14 @@ async function main() {
   }
 
   installShutdownRunner(host);
+  installProcessSignalCleanup(host);
+  process.once('exit', () => {
+    cleanupOwnHostFilesSync({
+      lockFile: host.paths?.lockFile,
+      announcementFile: host.announcementFile,
+      pid: process.pid,
+    });
+  });
 }
 
 if (invokedDirectly()) {

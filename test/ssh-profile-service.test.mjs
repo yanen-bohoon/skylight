@@ -9,9 +9,9 @@ import { SshAuditLog, SshProfileService } from '../host/ssh-profile-service.js';
 import { SshConnectService } from '../host/ssh-connect.js';
 import { resolveScope } from '../host/project-scope.js';
 import { SerialLogService } from '../host/serial-service.js';
-import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
+import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 import {
   createClock,
   createFakeDocumentStore,
@@ -342,35 +342,9 @@ test('SshConnectService: first-connection open failure rolls back the new profil
   assert.equal(env.target.lines.length, 0);
 });
 
-test('SshProfileService: AI ssh_terminal open by profileId returns no secret and never needs host/user/key params', async () => {
-  const env = createEnvironment();
-  const first = await env.connect.open({
-    managedKey: true,
-    projectKey: 'project-a',
-    host: '10.0.0.26',
-    user: 'root',
-    password: 'secret',
-  });
-  const tool = createSshTerminalTool({ service: null, sshProfileService: env.service, sshConnect: env.connect });
-  const result = await tool.execute({ action: 'open', profileId: first.profile.id }, { projectKey: 'project-a' });
-  assert.equal(result.ok, true);
-  assert.equal(result.action, 'open');
-  assert.equal(result.profileId, first.profile.id);
-  assert.equal(result.session.terminal, true);
-  const serialized = JSON.stringify(result);
-  assert.equal(serialized.includes('PRIVATE KEY'), false);
-  assert.equal(serialized.includes('encryptedPrivateKey'), false);
-  assert.equal(serialized.includes('password'), false);
-  assert.equal(serialized.includes('secret'), false);
-
-  const missing = await tool.execute({ action: 'open', profileId: 'profile-does-not-exist' }, { projectKey: 'project-a' });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.error.code, 'ssh/profile-not-found');
-});
-
 /**
- * 档案七个动作走**动作面**（`host/actions.js` 的 39 个之一）而不是旧的 RPC 路由：
- * 端点随 §8.3 退役，字段名与语义不变，断言逐条保留。
+ * 壳只保留 `shell.ssh.profiles` / `shell.ssh.guard` 两个明确只读能力；旧 RETIRED 档案写动作
+ * 已删除。档案生命周期直接走 SshProfileService 真实现，壳只读入口经动作面壳分派口验证。
  *
  * 项目级令牌绑定在 `project-a`：`projectKey` 只是提示，与绑定值同向才能过授权点。
  */
@@ -381,16 +355,21 @@ function actionSurface(env) {
   const token = clients.register({ kind: 'mcp', projectKey: 'project-a', agent: 'u18', pid: 4242 }).token;
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
-    services: { sessions: { listSessions: () => [] }, profiles: env.service, ssh: env.connect },
+    services: { sessions: { listSessions: () => [] }, profiles: env.service, guard: { snapshot: () => ({ enabled: { A: true }, custom: [] }) }, ssh: env.connect },
   });
-  const call = (action, params) => dispatcher.dispatch(
-    { action, params, client: { kind: 'mcp', pid: 4242 } },
-    { token },
+  const callShell = (action, params = {}) => dispatcher.dispatchShell(
+    { action, params, client: { kind: 'shell', pid: 4242 } },
+    { token: ROOT_TOKEN },
   );
-  return { call, clients, token };
+  const call = (action, params) => (
+    action.startsWith('shell.')
+      ? callShell(action, params)
+      : dispatcher.dispatch({ action, params, client: { kind: 'mcp', pid: 4242 } }, { token })
+  );
+  return { call, callShell, clients, token, dispatcher };
 }
 
-test('Host actions: profile routes list/create/update/delete/repair/rotate/host-key changes and profileId open', async () => {
+test('Host actions: shell.ssh.profiles/guard are the only shell SSH capabilities; profile lifecycle stays project-scoped', async () => {
   const env = createEnvironment();
   const first = await env.connect.open({
     managedKey: true,
@@ -399,56 +378,93 @@ test('Host actions: profile routes list/create/update/delete/repair/rotate/host-
     user: 'root',
     password: 'secret',
   });
-  const { call } = actionSurface(env);
+  const { call, callShell, dispatcher, token } = actionSurface(env);
 
-  const listed = await call('ssh.profiles.list', { projectKey: 'project-a' });
-  assert.equal(listed.ok, true);
+  const listed = await call('shell.ssh.profiles', { projectKey: 'project-a' });
+  assert.equal(listed.ok, true, JSON.stringify(listed.error));
   assert.equal(listed.value.profiles.length, 1);
   assert.equal(listed.value.profiles[0].keyStatus, 'managed');
 
-  const listedWithoutProject = await call('ssh.profiles.list', { projectKey: null });
-  assert.equal(listedWithoutProject.ok, true, 'a client without a project key still lists the default scope');
+  const guard = await callShell('shell.ssh.guard', {});
+  assert.equal(guard.ok, true, JSON.stringify(guard.error));
+  assert.ok(guard.value.guard !== null && typeof guard.value.guard === 'object');
 
-  const created = await call('ssh.profiles.create', {
+  // 壳能力仍要求 root shell 身份：项目级 mcp 令牌不能调用。
+  const rejectedByProjectToken = await dispatcher.dispatchShell(
+    { action: 'shell.ssh.profiles', params: { projectKey: 'project-a' }, client: { kind: 'mcp', pid: 4242 } },
+    { token },
+  );
+  assert.equal(rejectedByProjectToken.ok, false, '非 root shell 令牌不能调用壳专属档案动作');
+  assert.equal(rejectedByProjectToken.error.code, 'host/unauthorized');
+
+  // D9：root 壳缺省/空白/uncategorized 项目键一律拒绝（不再回退 uncategorized 默认桶）。
+  for (const params of [{}, { projectKey: null }, { projectKey: '' }, { projectKey: 'uncategorized' }]) {
+    const rejected = await dispatcher.dispatchShell(
+      { action: 'shell.ssh.profiles', params, client: { kind: 'shell', pid: 4242 } },
+      { token: ROOT_TOKEN },
+    );
+    assert.equal(rejected.ok, false, `params=${JSON.stringify(params)} 必须被拒`);
+    assert.equal(rejected.error.code, 'session/validation-failed', JSON.stringify(rejected.error));
+  }
+
+  // 旧 RETIRED 档案写动作已删除：壳分派口不可达。
+  for (const retired of ['ssh.profiles.list', 'ssh.profiles.create', 'ssh.profiles.update', 'ssh.profiles.delete',
+    'ssh.profiles.repair', 'ssh.profiles.rotate', 'ssh.profiles.audit', 'ssh.hostkey.changes', 'ssh.guard.get', 'ssh.guard.set']) {
+    assert.equal(dispatcher.handlesShell(retired), false, `${retired} 不许复活`);
+    assert.equal(dispatcher.handlesShell(retired), false);
+  }
+
+  // 档案生命周期仍由项目作用域的 SshProfileService 提供（create/update/rotate/delete/repair）。
+  const created = await env.service.create({
     projectKey: 'project-a',
     profile: { alias: 'external board', host: '10.0.0.28', user: 'root', authMode: 'external', identityFile: 'C:\\keys\\id_ed25519' },
   });
-  assert.equal(created.ok, true);
-  assert.equal(created.value.profile.keyStatus, 'external');
+  assert.equal(created.keyStatus, 'external');
 
-  const updated = await call('ssh.profiles.update', {
+  const updated = await env.service.update({
     projectKey: 'project-a',
-    profileId: created.value.profile.id,
+    profileId: created.id,
     patch: { alias: 'renamed board' },
   });
-  assert.equal(updated.value.profile.alias, 'renamed board');
+  assert.equal(updated.alias, 'renamed board');
 
-  const changes = await call('ssh.hostkey.changes', { projectKey: 'project-a' });
-  assert.equal(changes.ok, true);
-  assert.deepEqual(changes.value.changes, []);
+  const changes = await env.service.listHostKeyChanges({ projectKey: 'project-a' });
+  assert.deepEqual(changes, []);
 
-  const rotated = await call('ssh.profiles.rotate', {
+  const rotated = await env.service.rotate({
     projectKey: 'project-a',
     profileId: first.profile.id,
     password: 'secret',
   });
-  assert.equal(rotated.ok, true);
-  assert.notEqual(rotated.value.profile.keyId, first.profile.keyId);
+  assert.notEqual(rotated.keyId, first.profile.keyId);
 
-  const deleted = await call('ssh.profiles.delete', {
-    projectKey: 'project-a',
-    profileId: created.value.profile.id,
-  });
-  assert.equal(deleted.ok, true);
-  assert.equal(deleted.value.deleted, true);
+  const deleted = await env.service.delete({ projectKey: 'project-a', profileId: created.id });
+  assert.equal(deleted.deleted, true);
 
-  const repaired = await call('ssh.profiles.repair', {
-    projectKey: 'project-a',
-    profileId: first.profile.id,
-    password: '',
+  let repaired;
+  try {
+    repaired = await env.service.repair({ projectKey: 'project-a', profileId: first.profile.id, password: '' });
+  } catch (error) {
+    repaired = { failed: error };
+  }
+  assert.equal(repaired.failed?.code, 'ssh/bootstrap-blocked');
+
+  // D9 在服务层同样严格：没有装配默认项目键时缺省/空白/uncategorized 都被拒（生产正是 projectKey:null）。
+  const strict = new SshProfileService({
+    profileStore: env.profileStore,
+    keyStore: env.keyStore,
+    hostKeyVerifier: env.hostKeyVerifier,
+    bootstrapService: env.bootstrapService,
+    projectKey: null,
+    now: env.clock.now,
   });
-  assert.equal(repaired.ok, false);
-  assert.equal(repaired.error.code, 'ssh/bootstrap-blocked');
+  for (const scope of [undefined, '', '   ', 'uncategorized']) {
+    await assert.rejects(
+      () => strict.list({ projectKey: scope }),
+      (error) => error?.code === 'ssh/profile-invalid',
+      `SshProfileService 不再回退 uncategorized 默认桶（${String(scope)}）`,
+    );
+  }
 
   const opened = await call('ssh.open', { profileId: first.profile.id, projectKey: 'project-a' });
   assert.equal(opened.ok, true);
@@ -520,4 +536,66 @@ test('SshConnectService + SerialLogService: first install with the real stores b
   const listed = serialService.listSessions({ scope: resolveScope({ level: 'project', projectKey: 'project-a' }) });
   assert.equal(listed.length, 1);
   assert.equal(listed[0].project, 'project-a', '登记的项目是解析结果，不是调用方 cwd 推出来的那个');
+});
+
+
+test('shell.ssh.profiles capability: project-scoped token wins over params and rejects uncategorized scope', async () => {
+  const env = createEnvironment();
+  await env.service.create({
+    projectKey: 'project-a',
+    profile: { alias: 'alpha', host: '10.0.0.31', user: 'root', authMode: 'external', identityFile: 'C:\\keys\\a' },
+  });
+  await env.service.create({
+    projectKey: 'project-b',
+    profile: { alias: 'beta', host: '10.0.0.32', user: 'root', authMode: 'external', identityFile: 'C:\\keys\\b' },
+  });
+  const context = (scope, params = {}) => ({
+    capabilities: { humanTerminalInput: true },
+    scope,
+    params,
+    services: { profiles: env.service },
+  });
+  // 项目级令牌作用域优先于调用方 params.projectKey 提示。
+  const fromToken = await DRIVER_REGISTRY.invoke(
+    'shell.ssh.profiles',
+    context({ level: 'project', projectKey: 'project-a' }, { projectKey: 'project-b' }),
+  );
+  assert.equal(fromToken.ok, true, JSON.stringify(fromToken.error));
+  assert.deepEqual(fromToken.value.profiles.map((profile) => profile.alias), ['alpha']);
+  // 令牌项目键非真实项目（如 uncategorized）同样被拒，不回退默认桶。
+  const badToken = await DRIVER_REGISTRY.invoke(
+    'shell.ssh.profiles',
+    context({ level: 'project', projectKey: 'uncategorized' }, {}),
+  );
+  assert.equal(badToken.ok, false);
+  assert.equal(badToken.error.code, 'session/validation-failed');
+  // root/global 壳调用必须显式真实 projectKey；缺省/uncategorized 被拒。
+  for (const params of [{}, { projectKey: '   ' }, { projectKey: 'uncategorized' }]) {
+    const denied = await DRIVER_REGISTRY.invoke('shell.ssh.profiles', context({ level: 'global' }, params));
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.code, 'session/validation-failed');
+  }
+});
+
+test('shell.ssh.profiles negative: empty or uncategorized projectKey never reaches the profile service', async () => {
+  let listed = 0;
+  const profiles = {
+    list: async () => {
+      listed += 1;
+      return { profiles: [], hostKeyPolicy: 'dev-auto', hostKeyChanges: [] };
+    },
+  };
+  // B5：Rune 曾以 {"projectKey":""} 调用壳档案列表；空/空白/uncategorized 必须在驱动层拒绝。
+  for (const params of [{}, { projectKey: '' }, { projectKey: '   ' }, { projectKey: 'uncategorized' }, { projectKey: ' uncategorized ' }]) {
+    const result = await DRIVER_REGISTRY.invoke('shell.ssh.profiles', {
+      capabilities: { humanTerminalInput: true },
+      scope: { level: 'global' },
+      params,
+      services: { profiles },
+    });
+    assert.equal(result.ok, false, `params=${JSON.stringify(params)} 必须被拒`);
+    assert.equal(result.error.code, 'session/validation-failed', JSON.stringify(result.error));
+    assert.match(result.error.message, /projectKey/);
+  }
+  assert.equal(listed, 0, '非法项目键不得触达档案服务');
 });

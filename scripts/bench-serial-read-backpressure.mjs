@@ -1,166 +1,87 @@
-// 源头回压实测：消费者停摆 → 串口读取暂停 → 恢复。
+// 慢显示消费者隔离实测：停读的 WebSocket 只影响自己的显示流，串口读取与归档完整。
 //
-// 走的都是真代码：真 `SerialSession`、真 `SerialLogService`、真 `host/stream.js`
-// 的水位闸门与 8 MiB 兜底。只有两件是替身——串口传输层（模拟一个带容量的驱动
-// 缓冲，绝不碰真实设备）与消费者（用 `bufferedAmount` 的涨落表示浏览器读得动
-// 读不动）。
+// 走的都是真代码：真 `SerialSession`、真 `ChannelArchiveWriter`（行日志 + raw）、
+// 真 `host/stream.js` 的每连接有界待发队列与合帧/裁剪记账。替身只有两件——
+// 无流控连续推送的串口传输层（没有暂停读取接口）与用 `bufferedAmount` 表示
+// 停读/恢复的 WebSocket 消费者。
 //
-//   node scripts/bench-serial-read-backpressure.mjs
-import { SerialSession } from '../host/serial-session.js';
-import { SerialLogService } from '../host/serial-service.js';
-import { registerSerialLogStream } from '../host/stream.js';
-import { SERIAL_LOG_STREAM_PATH } from '../host/stream-paths.js';
-import {
-  READ_BACKPRESSURE_HIGH_WATERMARK_BYTES,
-  READ_BACKPRESSURE_LOW_WATERMARK_BYTES,
-  safeReadPauseMs,
-} from '../host/read-backpressure.js';
+//   node scripts/bench-serial-read-backpressure.mjs [lines] [lineChars]
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
-const BAUD_RATE = Number(process.argv[2] ?? 115200);
-const DRIVER_CAPACITY_BYTES = Number(process.argv[3] ?? 4 * 1024 * 1024);
-const LINES_PER_TICK = 500;
-const TICK_MS = 20;
-const LINE_CHARS = 80;
-const STALL_MS = 800;
-const DRAIN_BYTES_PER_TICK = 1024 * 1024;
+import { SerialSession } from '../host/serial-session.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
+import { attachLogPersister } from '../host/log-persister.js';
+import {
+  DISPLAY_PENDING_MAX_BYTES,
+  DISPLAY_PENDING_MAX_LINES,
+  DISPLAY_SOCKET_HIGH_WATERMARK_BYTES,
+  registerChannelStream,
+} from '../host/stream.js';
+import { CHANNEL_STREAM_PATH } from '../host/stream-paths.js';
+
+const TOTAL_LINES = Number(process.argv[2] ?? 30000);
+const LINE_CHARS = Number(process.argv[3] ?? 80);
+const LINES_PER_CHUNK = 500;
+const STALL_BUFFERED_BYTES = 2 * 1024 * 1024;
+const PROJECT = 'proj-perf-iso';
+const SESSION_ID = 'perf-iso';
+const NOW = Date.parse('2026-01-01T00:00:00.000Z');
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
-
-const lineText = (index) => {
-  const prefix = `L${index}`;
-  return `${prefix}${'.'.repeat(Math.max(0, LINE_CHARS - prefix.length))}`;
-};
-const chunkOf = (firstIndex, count) => Buffer.from(
-  `${Array.from({ length: count }, (_, offset) => lineText(firstIndex + offset)).join('\r\n')}\r\n`,
-  'utf8',
-);
-
-/** FNV-1a：整段行序列的校验和。 */
-function sequenceDigest(lines) {
-  let hash = 0x811c9dc5;
-  for (const line of lines) {
-    for (let index = 0; index < line.length; index += 1) {
-      hash ^= line.charCodeAt(index);
-      hash = Math.imul(hash, 0x01000193) >>> 0;
-    }
-    hash ^= 10;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
+async function waitFor(predicate, label, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await sleep(5);
   }
-  return hash.toString(16).padStart(8, '0');
+  throw new Error(`等待超时：${label}`);
 }
 
-/** 第一处不一致的位置；完全一致返回 null。 */
-function firstMismatch(actual, expected) {
-  const shared = Math.min(actual.length, expected.length);
-  for (let index = 0; index < shared; index += 1) {
-    if (actual[index] !== expected[index]) {
-      return { index, actual: actual[index], expected: expected[index] };
-    }
-  }
-  if (actual.length === expected.length) return null;
-  return { index: shared, actual: actual[shared] ?? '<missing>', expected: expected[shared] ?? '<extra>' };
-}
-
-/** 假串口：暂停后读真的停下，字节堆在模拟的驱动 RX 缓冲里，满了就是真的丢。 */
-class DriverBufferedTransport {
-  constructor({ driverCapacityBytes }) {
-    this.driverCapacityBytes = driverCapacityBytes;
+class PushTransport {
+  constructor() {
     this.opened = false;
-    this.paused = false;
-    this.pauseCount = 0;
-    this.resumeCount = 0;
-    this.pausedAt = null;
-    this.resumedAt = null;
-    this.pending = [];
-    this.pendingBytes = 0;
-    this.overflowBytes = 0;
-    // 原始字节层读数：onData 触发几次、交出多少字节（暂停期间必须是 0）。
-    this.deliveredCalls = 0;
+    this.deliveredChunks = 0;
     this.deliveredBytes = 0;
-    this.deliveredWhilePaused = 0;
-    this.deliveredCallsWhilePaused = 0;
     this.dataListener = null;
-    this.errorListener = null;
-    this.closeListener = null;
   }
 
   async open() { this.opened = true; }
-
-  async close() { this.opened = false; this.closeListener?.(); }
-
+  async close() { this.opened = false; }
   onData(listener) { this.dataListener = listener; return () => { this.dataListener = null; }; }
-
-  onError(listener) { this.errorListener = listener; return () => { this.errorListener = null; }; }
-
-  onClose(listener) { this.closeListener = listener; return () => { this.closeListener = null; }; }
-
+  onError() { return () => {}; }
+  onClose() { return () => {}; }
+  async write() { return { bytesWritten: 0 }; }
   async setSignals() {}
 
-  async write(buffer) { return { bytesWritten: buffer.length }; }
-
-  pauseReading() {
-    if (!this.opened || this.paused) return false;
-    this.paused = true;
-    this.pauseCount += 1;
-    this.pausedAt = Date.now();
-    return true;
-  }
-
-  resumeReading() {
-    if (!this.paused) return;
-    this.paused = false;
-    this.resumeCount += 1;
-    this.resumedAt = Date.now();
-    // 恢复读取：驱动缓冲里攒下的字节按原顺序交出来，一个都不丢。
-    if (this.pending.length === 0) {
-      this.pendingBytes = 0;
-      return;
-    }
-    const all = Buffer.concat(this.pending, this.pendingBytes);
-    this.pending = [];
-    this.pendingBytes = 0;
-    this.#deliver(all);
-  }
-
   deviceWrite(chunk) {
-    if (!this.paused) {
-      this.#deliver(chunk);
-      return;
-    }
-    const room = Math.max(0, this.driverCapacityBytes - this.pendingBytes);
-    const accepted = chunk.subarray(0, Math.min(room, chunk.length));
-    if (accepted.length > 0) {
-      this.pending.push(accepted);
-      this.pendingBytes += accepted.length;
-    }
-    const lost = chunk.length - accepted.length;
-    if (lost > 0) this.overflowBytes += lost;
-  }
-
-  #deliver(chunk) {
-    this.deliveredCalls += 1;
+    this.deliveredChunks += 1;
     this.deliveredBytes += chunk.length;
-    if (this.paused) {
-      this.deliveredCallsWhilePaused += 1;
-      this.deliveredWhilePaused += chunk.length;
-    }
     this.dataListener?.(chunk);
   }
 }
 
+class FakeSocket {
+  constructor() { this.writeHandlers = []; this.destroyed = false; }
+  write() {}
+  once(event, handler) { if (event === 'close') this.writeHandlers.push(handler); }
+  destroy() { this.destroyed = true; for (const handler of this.writeHandlers.splice(0)) handler(); }
+}
+
 class FakeWebSocket {
-  constructor() {
+  constructor(bufferedAmount) {
     this.sent = [];
-    this.bytes = 0;
-    this.bufferedAmount = 0;
+    this.bufferedAmount = bufferedAmount;
     this.handlers = new Map();
   }
 
-  on(event, handler) { this.handlers.set(event, [...this.handlers.get(event) ?? [], handler]); }
+  on(event, handler) {
+    this.handlers.set(event, [...(this.handlers.get(event) ?? []), handler]);
+  }
 
   send(payload) {
     this.sent.push(payload);
-    this.bytes += Buffer.byteLength(payload, 'utf8');
     this.bufferedAmount += Buffer.byteLength(payload, 'utf8');
   }
 
@@ -168,200 +89,194 @@ class FakeWebSocket {
 }
 
 const routes = [];
-const sockets = [];
+let createdSocket = null;
 class FakeWebSocketServer {
-  constructor() { sockets.length = 0; }
-
+  constructor() {}
   handleUpgrade(request, socket, head, callback) {
-    const ws = new FakeWebSocket();
-    sockets.push(ws);
-    callback(ws);
+    createdSocket = new FakeWebSocket(STALL_BUFFERED_BYTES);
+    callback(createdSocket);
   }
-
   close() {}
 }
 
-const transport = new DriverBufferedTransport({ driverCapacityBytes: DRIVER_CAPACITY_BYTES });
-const service = new SerialLogService({
-  catalog: { list: async () => [] },
-  createSession: (options) => new SerialSession({ ...options, transport }),
+const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-bench-iso-'));
+const archive = new ChannelArchiveWriter({
+  directory,
+  rawEnabled: true,
+  fsyncIntervalMs: 50,
+  compressOnClose: false,
+  now: () => NOW,
 });
-const session = await service.open({ path: 'COM3', baudRate: BAUD_RATE });
-registerSerialLogStream({
-  webServer: { registerUpgrade: (route) => { routes.push(route); return () => {}; } },
-  connection: { admitConnection: () => ({ peer: { id: 'bench' }, release: () => {} }) },
-  service,
-  WebSocketServer: FakeWebSocketServer,
-  watermarkPollMs: 20,
+const transport = new PushTransport();
+const session = new SerialSession({
+  id: SESSION_ID,
+  path: 'COM18',
+  baudRate: 921600,
+  transport,
+  maxLines: 100000,
+  maxBytes: 64 * 1024 * 1024,
+  statsIntervalMs: 60000,
 });
-await routes[0].handler(
-  { url: `${SERIAL_LOG_STREAM_PATH}?sessionId=${session.id}` },
-  { write() {}, once() {}, destroy() {} },
-  Buffer.alloc(0),
-);
-const ws = sockets[0];
-
-const t0 = Date.now();
-const events = [];
-const at = (label) => events.push({ ms: Date.now() - t0, label });
-const samples = [];
-let written = 0;
-let stallEndsAt = Date.now() + STALL_MS;
-let pausedSince = null;
-let pauseSnapshot = null;
-let resumeSnapshot = null;
-
-at('start: consumer drains, device pours');
-let ticking = true;
-const ticker = (async () => {
-  while (ticking) {
-    // 三个阶段：设备不停灌（消费者停摆）→ 设备继续灌、字节堆在驱动缓冲 →
-    // 消费者恢复把积压读走、驱动缓冲里的字节被读完。
-    if (Date.now() < stallEndsAt) {
-      const chunk = chunkOf(written, LINES_PER_TICK);
-      transport.deviceWrite(chunk);
-      written += LINES_PER_TICK;
-      session.flushPendingData();
-    } else {
-      ws.bufferedAmount = Math.max(0, ws.bufferedAmount - DRAIN_BYTES_PER_TICK);
-    }
-
-    const snapshot = {
-      ms: Date.now() - t0,
-      bufferedKiB: +(ws.bufferedAmount / 1024).toFixed(1),
-      readPaused: transport.paused,
-      driverPendingBytes: transport.pendingBytes,
-      sessionTotalBytes: session.getStats().totalBytes,
-      framesSent: ws.sent.length,
-    };
-    samples.push(snapshot);
-
-    if (transport.paused && pausedSince === null) {
-      pausedSince = Date.now();
-      pauseSnapshot = { ...snapshot, pausedAt: transport.pausedAt };
-      at(`paused at buffered=${snapshot.bufferedKiB} KiB (high watermark ${(READ_BACKPRESSURE_HIGH_WATERMARK_BYTES / 1024).toFixed(0)} KiB)`);
-    }
-    if (transport.resumedAt !== null && resumeSnapshot === null) {
-      resumeSnapshot = { ...snapshot, episode: session.getReadBackpressure().lastEpisode };
-      at(`resumed at buffered=${snapshot.bufferedKiB} KiB (low watermark ${(READ_BACKPRESSURE_LOW_WATERMARK_BYTES / 1024).toFixed(0)} KiB)`);
-    }
-
-    if (resumeSnapshot !== null && !transport.paused && ws.bufferedAmount === 0) break;
-    await sleep(TICK_MS);
-  }
-  ticking = false;
-})();
-await ticker;
-
-// 让恢复后把驱动缓冲里的字节读完再收尾。
-session.flushPendingData();
-
-// 逐行比对序列（不是只比总数）：设备写下的每一行按顺序 vs 客户端 data 帧里
-// 按顺序收到的每一行。快照是重发，单独数，不进这条等式。
-const expectedLines = Array.from({ length: written }, (_, index) => lineText(index));
-const receivedLines = [];
-let snapshotLines = 0;
-let droppedLines = 0;
-let droppedFrames = 0;
-for (const payload of ws.sent) {
-  const frame = JSON.parse(payload);
-  if (frame.type === 'snapshot' && Array.isArray(frame.lines)) {
-    snapshotLines += frame.lines.length;
-  }
-  if (frame.type === 'data' && Array.isArray(frame.lines)) {
-    for (const line of frame.lines) receivedLines.push(line.text);
-  }
-  if (typeof frame.streamDroppedLines === 'number') {
-    droppedLines = frame.streamDroppedLines;
-    droppedFrames = frame.streamDroppedFrames;
-  }
-}
-
-const mismatch = firstMismatch(receivedLines, expectedLines);
-const digestReceived = sequenceDigest(receivedLines);
-const digestExpected = sequenceDigest(expectedLines);
-const continuous = mismatch === null && digestReceived === digestExpected;
-
-const report = {
-  inputs: {
-    baudRate: BAUD_RATE,
-    driverCapacityBytes: DRIVER_CAPACITY_BYTES,
-    highWatermarkBytes: READ_BACKPRESSURE_HIGH_WATERMARK_BYTES,
-    lowWatermarkBytes: READ_BACKPRESSURE_LOW_WATERMARK_BYTES,
-    safePauseMs: safeReadPauseMs(BAUD_RATE),
-  },
-  events,
-  pauseSequence: samples
-    .filter((sample, index) => sample.readPaused || samples[index - 1]?.readPaused === true || index % 10 === 0)
-    .map((sample) => ({
-      ms: sample.ms,
-      bufferedKiB: sample.bufferedKiB,
-      readPaused: sample.readPaused,
-      driverPendingKiB: +(sample.driverPendingBytes / 1024).toFixed(1),
-      sessionTotalKiB: +(sample.sessionTotalBytes / 1024).toFixed(1),
-      framesSent: sample.framesSent,
-    })),
-  paused: pauseSnapshot,
-  resumed: resumeSnapshot,
-  sequence: {
-    written: expectedLines.length,
-    received: receivedLines.length,
-    snapshotLines,
-    digestExpected,
-    digestReceived,
-    firstMismatch: mismatch,
-    identical: continuous,
-  },
-  rawBytes: {
-    deliveredCalls: transport.deliveredCalls,
-    deliveredBytes: transport.deliveredBytes,
-    deliveredWhilePaused: transport.deliveredWhilePaused,
-    deliveredCallsWhilePaused: transport.deliveredCallsWhilePaused,
-  },
-  totals: {
-    linesWritten: written,
-    linesReceived: receivedLines.length,
-    continuous,
-    droppedLines,
-    droppedFrames,
-    driverOverflowBytes: transport.overflowBytes,
-    pauseCount: transport.pauseCount,
-    resumeCount: transport.resumeCount,
-    holdCountAfter: session.getReadBackpressure().holdCount,
-  },
-};
-
-console.log(JSON.stringify(report, null, 2));
-
+let writer = null;
 let failed = false;
-if (transport.pauseCount !== 1 || transport.resumeCount !== 1) {
-  console.error('FAIL: 一次停摆应当只按一次、只放一次');
-  failed = true;
-}
-if (droppedLines !== 0 || droppedFrames !== 0) {
-  console.error('FAIL: 停摆期间出现了帧级丢数据');
-  failed = true;
-}
-if (!continuous) {
-  console.error(`FAIL: 行序列不连续（写 ${expectedLines.length} / 收 ${receivedLines.length}，首个差异 ${JSON.stringify(mismatch)}）`);
-  failed = true;
-}
-if (transport.deliveredCallsWhilePaused !== 0 || transport.deliveredWhilePaused !== 0) {
-  console.error('FAIL: 暂停期间传输层还交了字节（说明没有真的停住）');
-  failed = true;
-}
-if (resumeSnapshot?.episode === null || resumeSnapshot?.episode === undefined) {
-  console.error('FAIL: 没有留下暂停/恢复的实测记录');
-  failed = true;
-}
-if (resumeSnapshot?.episode?.bytesRead !== 0) {
-  console.error('FAIL: 暂停期间读到了字节，说明没有真的停住');
-  failed = true;
-}
-if (transport.overflowBytes !== 0) {
-  console.error('FAIL: 驱动缓冲够大时不该溢出');
-  failed = true;
+try {
+  writer = await attachLogPersister({
+    archive,
+    session,
+    sessionId: SESSION_ID,
+    projectKey: PROJECT,
+    path: 'COM18',
+    baudRate: 921600,
+    createdAt: NOW,
+    now: () => NOW,
+  });
+  await session.open();
+  registerChannelStream({
+    webServer: { registerUpgrade: (route) => { routes.push(route); return () => {}; } },
+    connection: { admitConnection: () => ({ peer: { id: 'bench' }, release: () => {} }) },
+    service: { subscribe: (sessionId, listener) => session.subscribe(listener) },
+    WebSocketServer: FakeWebSocketServer,
+    scopeOfRequest: () => ({ level: 'global', projectKey: null, dshSessionId: null }),
+    flushPollMs: 5,
+  });
+  await routes[0].handler(
+    { url: `${CHANNEL_STREAM_PATH}?devSessionId=${SESSION_ID}` },
+    { write() {}, once() {}, destroy() {} },
+    Buffer.alloc(0),
+  );
+  const ws = createdSocket;
+  const peer = { pauseReading: transport.pauseReading, sessionHoldReading: session.holdReading };
+  const baselineHeap = process.memoryUsage().heapUsed;
+  const baselineBuffered = ws.bufferedAmount;
+
+  const rawChunks = [];
+  const expectedLines = [];
+  let lineIndex = 0;
+  while (lineIndex < TOTAL_LINES) {
+    const count = Math.min(LINES_PER_CHUNK, TOTAL_LINES - lineIndex);
+    const lines = [];
+    for (let offset = 0; offset < count; offset += 1) {
+      const text = `L${lineIndex + offset} ${'x'.repeat(Math.max(0, LINE_CHARS - String(lineIndex + offset).length - 2))}`.slice(0, LINE_CHARS);
+      lines.push(text);
+      expectedLines.push(text);
+    }
+    const raw = Buffer.from(`${lines.join('\r\n')}\r\n`, 'utf8');
+    rawChunks.push(raw);
+    transport.deviceWrite(raw);
+    session.flushPendingData();
+    lineIndex += count;
+  }
+  const rawInput = Buffer.concat(rawChunks);
+  const statsAfterBurst = session.getStats();
+  const heapAfterBurst = process.memoryUsage().heapUsed;
+
+  await writer.flush();
+  await waitFor(() => session.getRawStatus().persistedBytes === rawInput.length, 'raw 落盘');
+  const persistence = session.getPersistenceStats();
+  const rawStatus = session.getRawStatus();
+  const rawFileBytes = fs.readFileSync(
+    path.join(archive.projectDirectory(PROJECT), SESSION_ID, 'raw.bin'),
+  ).equals(rawInput);
+  const archivedLines = fs.readFileSync(writer.filePath, 'utf8').trimEnd().split('\n').map((row) => JSON.parse(row));
+
+  // 消费者恢复：socket 发送缓冲清零，待发队列冲刷完（有界合帧）。
+  ws.bufferedAmount = 0;
+  await waitFor(() => ws.sent.length > 0, '显示队列冲刷', 2000);
+  await sleep(80);
+  const frames = ws.sent.map((payload) => JSON.parse(payload));
+  const dataFrames = frames.filter((frame) => frame.type === 'data');
+  const deliveredDisplayLines = dataFrames.reduce((sum, frame) => sum + frame.lines.length, 0);
+  const maxDataFrameLines = dataFrames.reduce((max, frame) => Math.max(max, frame.lines.length), 0);
+  const countedFrames = frames.filter((frame) => typeof frame.streamSeq === 'number');
+  let clientGap = 0;
+  let previous = null;
+  for (const frame of countedFrames) {
+    if (previous !== null && frame.streamSeq > previous.streamSeq) {
+      clientGap += frame.streamLines - previous.streamLines - (frame.lines?.length ?? 0);
+    }
+    previous = frame;
+  }
+  const reportedDroppedLines = countedFrames.at(-1)?.streamDroppedLines ?? null;
+  const reportedDroppedFrames = countedFrames.at(-1)?.streamDroppedFrames ?? null;
+
+  const report = {
+    inputs: {
+      totalLines: TOTAL_LINES,
+      lineChars: LINE_CHARS,
+      linesPerChunk: LINES_PER_CHUNK,
+      rawInputBytes: rawInput.length,
+      displaySocketHighWatermarkBytes: DISPLAY_SOCKET_HIGH_WATERMARK_BYTES,
+      displayPendingMaxLines: DISPLAY_PENDING_MAX_LINES,
+      displayPendingMaxBytes: DISPLAY_PENDING_MAX_BYTES,
+      stalledBufferedBytes: baselineBuffered,
+    },
+    acquisition: {
+      transportDeliveredChunks: transport.deliveredChunks,
+      transportDeliveredBytes: transport.deliveredBytes,
+      sessionTotalLines: statsAfterBurst.totalLines,
+      sessionTotalBytes: statsAfterBurst.totalBytes,
+      sessionDroppedLines: statsAfterBurst.droppedLines,
+      sessionArchivedLines: statsAfterBurst.archivedLines,
+      noPauseApiOnTransport: peer.pauseReading === undefined,
+      noHoldApiOnSession: peer.sessionHoldReading === undefined,
+    },
+    archive: {
+      acceptedLines: persistence.acceptedLines,
+      persistedLines: persistence.persistedLines,
+      durableLines: persistence.durableLines,
+      rejectedLines: persistence.rejectedLines,
+      archivedFileLines: archivedLines.length,
+      archivedFileMatchesSequence: archivedLines.length === expectedLines.length
+        && archivedLines.every((row, index) => row.x === `${expectedLines[index]}\n`),
+      rawStreamBytes: rawStatus.streamBytes,
+      rawPersistedBytes: rawStatus.persistedBytes,
+      rawLostBytes: rawStatus.lostBytes,
+      rawGaps: rawStatus.gaps.length,
+      rawFileMatchesInput: rawFileBytes,
+    },
+    display: {
+      framesSent: frames.length,
+      dataFrames: dataFrames.length,
+      deliveredLines: deliveredDisplayLines,
+      maxDataFrameLines,
+      reportedDroppedLines,
+      reportedDroppedFrames,
+      clientComputedGap: clientGap,
+      boundedByPendingLineCap: deliveredDisplayLines <= DISPLAY_PENDING_MAX_LINES,
+      droppedExplicitlyAtCap: reportedDroppedLines === TOTAL_LINES - deliveredDisplayLines,
+    },
+    memory: {
+      baselineHeapMB: +(baselineHeap / 1024 / 1024).toFixed(2),
+      afterBurstHeapMB: +(heapAfterBurst / 1024 / 1024).toFixed(2),
+      deltaHeapMB: +((heapAfterBurst - baselineHeap) / 1024 / 1024).toFixed(2),
+      retainedSessionBufferBytes: statsAfterBurst.currentBufferBytes,
+    },
+  };
+  console.log(JSON.stringify(report, null, 2));
+
+  const checks = [
+    ['串口读取从未被暂停（传输/会话无暂停入口）', report.acquisition.noPauseApiOnTransport && report.acquisition.noHoldApiOnSession],
+    ['采集字节与行完整', transport.deliveredBytes === rawInput.length && statsAfterBurst.totalLines === TOTAL_LINES],
+    ['归档行完整有序且 durable', persistence.acceptedLines === TOTAL_LINES && persistence.persistedLines === TOTAL_LINES
+      && persistence.durableLines === TOTAL_LINES && persistence.rejectedLines === 0
+      && report.archive.archivedFileMatchesSequence],
+    ['raw 完整无缺口', rawStatus.persistedBytes === rawInput.length && rawStatus.lostBytes === 0
+      && rawStatus.gaps.length === 0 && rawFileBytes],
+    ['显示待发有界且缺口显式对账', deliveredDisplayLines >= 0 && deliveredDisplayLines <= DISPLAY_PENDING_MAX_LINES
+      && reportedDroppedLines === TOTAL_LINES - deliveredDisplayLines
+      && clientGap === reportedDroppedLines],
+    ['显示丢弃不污染会话归档账本', statsAfterBurst.droppedLines === 0 && statsAfterBurst.archivedLines === 0],
+  ];
+  for (const [label, ok] of checks) {
+    if (!ok) {
+      console.error(`FAIL: ${label}`);
+      failed = true;
+    }
+  }
+  await session.close();
+  await archive.closeSession(SESSION_ID);
+} finally {
+  archive.dispose();
+  try { fs.rmSync(directory, { recursive: true, force: true }); } catch {}
 }
 if (failed) process.exitCode = 1;
-
-await session.close();

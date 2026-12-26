@@ -1,10 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh-terminal-stream.js';
+import { registerChannelStream, CHANNEL_STREAM_PATH } from '../host/stream.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { HUMAN_CAPABILITIES } from '../host/client-identity.js';
 
 class FakeSocket {
   constructor() {
@@ -121,7 +122,7 @@ function createHarness({ connection: connectionOverride, scopeOfRequest } = {}) 
     harness,
     routes,
     subscriptions,
-    cleanup: registerSshTerminalStream({
+    cleanup: registerChannelStream({
       webServer,
       connection,
       service,
@@ -135,11 +136,11 @@ test('ssh terminal stream: registers the exact path and sends raw output as bina
   FakeWebSocketServer.instances.length = 0;
   const h = createHarness();
   assert.equal(h.routes.length, 1);
-  assert.equal(h.routes[0].path, SSH_TERMINAL_STREAM_PATH);
+  assert.equal(h.routes[0].path, CHANNEL_STREAM_PATH);
 
   const socket = new FakeSocket();
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    { url: '/channel/stream?devSessionId=ssh-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
   );
@@ -148,6 +149,11 @@ test('ssh terminal stream: registers the exact path and sends raw output as bina
   assert.equal(h.subscriptions[0].sessionId, 'ssh-1');
   const ws = FakeWebSocketServer.instances[0].lastSocket;
   assert.deepEqual(JSON.parse(ws.sent[0]), {
+    devSessionId: 'ssh-1',
+    channelId: 'ssh-1:ssh',
+    source: 'ssh',
+    targetDeviceId: null,
+    executionHostId: null,
     type: 'ready',
     session: { id: 'ssh-1', transport: 'ssh', terminal: true, host: 'h', user: 'u', port: 22 },
     cols: 120,
@@ -182,7 +188,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
       transportFactory: fake.factory,
     }),
   });
-  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols: 120, rows: 30 });
+  const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols: 120, rows: 30, projectKey: 'proj-a' });
   const routes = [];
   const webServer = {
     registerUpgrade(route) {
@@ -190,7 +196,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
       return () => {};
     },
   };
-  const cleanup = registerSshTerminalStream({
+  const cleanup = registerChannelStream({
     webServer,
     connection: { admitConnection: () => ({ peer: {}, release: () => {} }) },
     service,
@@ -198,7 +204,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
   });
   const socket = new FakeSocket();
   await routes[0].handler(
-    { url: `${SSH_TERMINAL_STREAM_PATH}?sessionId=${session.id}` },
+    { url: `${CHANNEL_STREAM_PATH}?devSessionId=${session.id}&projectKey=proj-a` },
     socket,
     Buffer.alloc(0),
   );
@@ -211,7 +217,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
   fake.transports[0].emitData('dev@buildbox:~$ ');
   assert.equal(binaryText(), 'dev@buildbox:~$ ');
 
-  await service.writeTerminalInput(session.id, 'echo hi\r');
+  await service.writeTerminalInput(session.id, 'echo hi\r', { capabilities: HUMAN_CAPABILITIES });
   assert.equal(fake.transports[0].writtenText(), 'echo hi\r');
   fake.transports[0].emitData('hi\r\n');
   assert.equal(binaryText(), 'dev@buildbox:~$ hi\r\n');
@@ -244,7 +250,7 @@ test('ssh terminal stream: skips raw output when the socket is backpressured', a
   const h = createHarness();
   const socket = new FakeSocket();
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    { url: '/channel/stream?devSessionId=ssh-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
   );
@@ -263,7 +269,7 @@ test('ssh terminal stream: missing session closes with 1008, unauthenticated upg
   const h = createHarness();
   const missingSocket = new FakeSocket();
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream' },
+    { url: '/channel/stream?projectKey=proj-a' },
     missingSocket,
     Buffer.alloc(0),
   );
@@ -281,7 +287,7 @@ test('ssh terminal stream: missing session closes with 1008, unauthenticated upg
     };
     return {
       routes,
-      cleanup: registerSshTerminalStream({
+      cleanup: registerChannelStream({
         webServer,
         connection: {
           admitConnection: () => ({ rejection: 401 }),
@@ -292,7 +298,7 @@ test('ssh terminal stream: missing session closes with 1008, unauthenticated upg
     };
   })();
   const deniedSocket = new FakeSocket();
-  await deniedHarness.routes[0].handler({ url: '/serialLog/ssh/terminal/stream?sessionId=x' }, deniedSocket, Buffer.alloc(0));
+  await deniedHarness.routes[0].handler({ url: '/channel/stream?devSessionId=x' }, deniedSocket, Buffer.alloc(0));
   assert.match(deniedSocket.writes[0], /^HTTP\/1\.1 401 /);
   assert.equal(deniedSocket.destroyed, true);
   deniedHarness.cleanup();
@@ -308,14 +314,14 @@ test('ssh terminal stream: rejects a 403 admission with 403 and never upgrades',
       return () => {};
     },
   };
-  const cleanup = registerSshTerminalStream({
+  const cleanup = registerChannelStream({
     webServer,
     connection: { admitConnection: () => ({ rejection: 403 }) },
     service: { subscribeTerminal: () => () => {} },
     WebSocketServer: FakeWebSocketServer,
   });
   const socket = new FakeSocket();
-  await routes[0].handler({ url: '/serialLog/ssh/terminal/stream?sessionId=x' }, socket, Buffer.alloc(0));
+  await routes[0].handler({ url: '/channel/stream?devSessionId=x' }, socket, Buffer.alloc(0));
 
   assert.match(socket.writes[0], /^HTTP\/1\.1 403 /);
   assert.equal(socket.destroyed, true);
@@ -329,7 +335,7 @@ test('ssh terminal stream: dsh 0.2.x release runs exactly once across raw socket
   const socket = new FakeSocket();
 
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    { url: '/channel/stream?devSessionId=ssh-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
   );
@@ -348,7 +354,7 @@ test('ssh terminal stream: dsh 0.3.x framework admission upgrades with the fourt
   const socket = new FakeSocket();
 
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    { url: '/channel/stream?devSessionId=ssh-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
     { id: 'peer-1' },
@@ -368,7 +374,7 @@ test('ssh terminal stream: dsh 0.3.x framework admission accepts an undefined pe
   const socket = new FakeSocket();
 
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' },
+    { url: '/channel/stream?devSessionId=ssh-1&projectKey=proj-a' },
     socket,
     Buffer.alloc(0),
     undefined,
@@ -385,8 +391,8 @@ test('ssh terminal stream: neither admission capability throws a clear TypeError
   const socket = new FakeSocket();
 
   await assert.rejects(
-    h.routes[0].handler({ url: '/serialLog/ssh/terminal/stream?sessionId=ssh-1' }, socket, Buffer.alloc(0)),
-    /registerSshTerminalStream requires connection\.admitConnection .*fourth peer argument/,
+    h.routes[0].handler({ url: '/channel/stream?devSessionId=ssh-1&projectKey=proj-a' }, socket, Buffer.alloc(0)),
+    /registerChannelStream requires connection\.admitConnection .*fourth peer argument/,
   );
   assert.equal(FakeWebSocketServer.instances[0].upgrade, null);
   h.cleanup();
@@ -398,11 +404,28 @@ test('ssh terminal stream: a token-scoped caller reads with the token scope, not
   const globalScope = Object.freeze({ level: 'global', projectKey: null, dshSessionId: null });
   const h = createHarness({ scopeOfRequest: () => globalScope });
   await h.routes[0].handler(
-    { url: '/serialLog/ssh/terminal/stream?sessionId=ssh-9&projectKey=someone-else' },
+    { url: '/channel/stream?devSessionId=ssh-9&projectKey=someone-else' },
     new FakeSocket(),
     Buffer.alloc(0),
   );
   assert.equal(h.subscriptions.length, 1);
   assert.deepEqual(h.subscriptions[0].scope, globalScope);
   h.cleanup();
+});
+
+test('ssh terminal stream: D9 rejects missing/uncategorized projectKey when no token scope hook is present', async () => {
+  for (const suffix of ['', '&projectKey=uncategorized']) {
+    FakeWebSocketServer.instances.length = 0;
+    const h = createHarness();
+    const socket = new FakeSocket();
+    await h.routes[0].handler(
+      { url: `/channel/stream?devSessionId=ssh-1${suffix}` },
+      socket,
+      Buffer.alloc(0),
+    );
+    assert.match(socket.writes[0], /^HTTP\/1\.1 400 /, `suffix=${suffix}`);
+    assert.equal(h.subscriptions.length, 0, '不得订阅任何会话');
+    assert.equal(h.harness.released, true);
+    h.cleanup();
+  }
 });

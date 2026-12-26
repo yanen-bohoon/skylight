@@ -1,55 +1,36 @@
 {
-  "name": "@local/dsh-serial-log",
-  "version": "0.4.0",
+  "name": "@local/skylight",
+  "version": "0.5.0",
   "private": true,
-  "main": "shell/main.mjs",
-  "productName": "dsh-pane",
-  "description": "dsh-pane (明窗): observable, interruptible, replayable and interceptable serial and SSH operations for DSH.",
+  "main": "app/main.mjs",
+  "productName": "Skylight",
+  "description": "Skylight（明窗）: observable, interruptible, replayable and interceptable serial and SSH device workbench with a built-in MCP server.",
   "repository": {
     "type": "git",
-    "url": "https://github.com/yanen-bohoon/dsh-pane.git"
+    "url": "https://github.com/yanen-bohoon/skylight.git"
   },
   "type": "module",
   "scripts": {
     "test": "node --test --test-isolation=none \"test/*.test.mjs\"",
-    "bench:log-render": "node scripts/bench-log-render.mjs",
-    "ensure-electron": "node scripts/ensure-electron.mjs",
-    "postinstall": "node scripts/ensure-electron.mjs",
-    "prestart": "node scripts/ensure-electron.mjs",
-    "start": "electron shell/main.mjs"
+    "test:debug-five": "node --test --test-isolation=none test/debug-five-tools.test.mjs",
+    "budget:debug": "node scripts/debug-five/budget.mjs",
+    "grant:debug": "node scripts/debug-five/grant.mjs",
+    "demo:agent-loop": "node demo/agent-loop/run.mjs",
+    "start": "cargo run --manifest-path deliverables/rune-prototype/app/Cargo.toml --target-dir D:/rune-target",
+    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1"
   },
   "exports": {
-    ".": "./index.js",
-    "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
   "files": [
-    "index.js",
+    "app",
     "host",
-    "scripts",
-    "client.js",
-    "cordis.patch.yml",
+    "mcp",
+    "scripts/serial-cli.mjs",
     "locale/*.json",
-    "docs",
     "icon.svg"
   ],
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "client": {
-      "platform": "web",
-      "immediately": true,
-      "inject": [
-        "@deepseek-ai/dsh-client-connection",
-        "@deepseek-ai/dsh-client-locale",
-        "@deepseek-ai/dsh-client-ui-layout",
-        "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-sidebar-right"
-      ]
-    }
-  },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
     "@xterm/addon-search": "^0.16.0",
@@ -60,11 +41,5 @@
     "serialport": "^13.0.0",
     "ssh2": "^1.17.0",
     "ws": "^8.23.1"
-  },
-  "devDependencies": {
-    "electron": "44.12.2",
-    "jsdom": "^25.0.1",
-    "react": "^18.3.1",
-    "react-dom": "^18.3.1"
   }
 }
