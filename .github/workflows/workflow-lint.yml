@@ -45,10 +45,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t files < <(git diff --name-only --diff-filter=ACMR \
+          tmp="$RUNNER_TEMP/changed-workflows.$$.z"
+          trap 'rm -f "$tmp"' EXIT
+          if ! git diff --name-only -z --diff-filter=ACMR \
             "${{ github.event.pull_request.base.sha }}" \
             "${{ github.event.pull_request.head.sha }}" \
-            -- '.github/workflows/*.yml' '.github/workflows/*.yaml')
+            -- '.github/workflows/*.yml' '.github/workflows/*.yaml' > "$tmp"; then
+            echo "::error::git diff failed; refusing to skip workflow lint." >&2
+            exit 1
+          fi
+          mapfile -d '' -t files < "$tmp"
+          rm -f "$tmp"
           if [ "${#files[@]}" -eq 0 ]; then
             echo "No workflow files changed."
             exit 0
