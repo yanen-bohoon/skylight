@@ -17,7 +17,16 @@
     "grant:debug": "node scripts/debug-five/grant.mjs",
     "demo:agent-loop": "node demo/agent-loop/run.mjs",
     "start": "cargo run --manifest-path deliverables/rune-prototype/app/Cargo.toml --target-dir D:/rune-target",
-    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1"
+    "package:win": "powershell -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1",
+    "check:requirements": "node scripts/ci/check-requirements.mjs",
+    "check:requirements:run": "node scripts/ci/check-requirements.mjs --run",
+    "check:governance": "node scripts/ci/check-governance.mjs",
+    "check:test-integrity": "node scripts/ci/check-test-integrity.mjs",
+    "classify:failures": "node scripts/ci/classify-failures.mjs",
+    "perf:baseline": "node scripts/perf/resource-baseline.mjs",
+    "scan:secrets": "node scripts/security/scan-secrets.mjs",
+    "hooks:install": "node scripts/security/install-git-hooks.mjs",
+    "validate:release": "node scripts/ci/validate-release-package.mjs"
   },
   "exports": {
     "./locale/*.json": "./locale/*.json",

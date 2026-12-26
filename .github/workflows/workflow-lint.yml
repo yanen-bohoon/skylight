@@ -2,7 +2,7 @@ name: Workflow Lint
 
 on:
   pull_request:
-    branches: [main, split/a-base, split/b-devsession]
+    branches: [main, devsession-stage2, split/a-base, split/b-devsession]
     paths:
       - '.github/workflows/**'
 
