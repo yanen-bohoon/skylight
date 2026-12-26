@@ -71,9 +71,10 @@ function createPackage(root) {
   return pkg;
 }
 
-function installPackage(pkg, target, { force = false, noShortcuts = true, desktop = '', startMenu = '' } = {}) {
+function installPackage(pkg, target, { force = false, noShortcuts = true, desktop = '', startMenu = '', backup = false } = {}) {
   const args = ['-Target', target];
   if (force) args.push('-Force');
+  if (backup) args.push('-Backup');
   if (noShortcuts) args.push('-NoShortcuts');
   if (desktop) args.push('-DesktopShortcutDir', desktop);
   if (startMenu) args.push('-StartMenuShortcutDir', startMenu);
@@ -266,13 +267,13 @@ test('b7 rollback: rejects same, ancestor, descendant, external, renamed, and fo
   const target = path.join(root, 'app');
   mkdirSync(target, { recursive: true });
   writeFileSync(path.join(target, 'old.txt'), 'old-version');
-  let result = installPackage(pkg, target, { force: true });
+  let result = installPackage(pkg, target, { force: true, backup: true });
   assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
   const currentSentinel = path.join(target, 'current.txt');
   writeFileSync(currentSentinel, 'current-version');
   const manifest = readManifest(target);
   const backup = manifest.backup;
-  assert.ok(backup && existsSync(backup), 'install with -Force must create a backup');
+  assert.ok(backup && existsSync(backup), 'install with -Force -Backup must create a backup');
   const backupSentinel = path.join(backupTree(backup), 'old.txt');
   assert.equal(readFileSync(backupSentinel, 'utf8'), 'old-version');
 
@@ -303,7 +304,7 @@ test('b7 rollback: rejects same, ancestor, descendant, external, renamed, and fo
   const otherTarget = path.join(root, 'other');
   mkdirSync(otherTarget, { recursive: true });
   writeFileSync(path.join(otherTarget, 'old.txt'), 'other-old');
-  result = installPackage(pkg, otherTarget, { force: true });
+  result = installPackage(pkg, otherTarget, { force: true, backup: true });
   assert.equal(result.status, 0);
   const otherBackup = readManifest(otherTarget).backup;
   result = runPowerShellFile(path.join(pkg, 'rollback.ps1'), ['-Target', target, '-Backup', otherBackup]);
@@ -334,7 +335,7 @@ test('b7 install -Force: rejects old tree containing a plain reserved backup mar
   writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
   const before = snapshotTree(target);
 
-  const result = installPackage(pkg, target, { force: true });
+  const result = installPackage(pkg, target, { force: true, backup: true });
   assert.notEqual(result.status, 0, 'reserved backup marker name in old tree must be rejected');
   assert.match(`${result.stdout}\n${result.stderr}`, /reserved|backup marker/i);
   assertTreeUnchanged(target, before, 'old tree bytes must not be modified');
@@ -360,7 +361,7 @@ test('b7 install -Force: rejects old tree reserved-name file symlink without wri
   }
   const before = snapshotTree(target);
 
-  const result = installPackage(pkg, target, { force: true });
+  const result = installPackage(pkg, target, { force: true, backup: true });
   assert.notEqual(result.status, 0, 'reserved-name file symlink in old tree must be rejected');
   assertTreeUnchanged(target, before, 'old tree and symlink must not be modified');
   assert.equal(lstatSync(path.join(target, BACKUP_MARKER)).isSymbolicLink(), true);
@@ -387,7 +388,7 @@ test('b7 install -Force: rejects old tree reserved-name dangling symlink without
   const before = snapshotTree(target);
   const externalBefore = readdirSync(externalDir).sort();
 
-  const result = installPackage(pkg, target, { force: true });
+  const result = installPackage(pkg, target, { force: true, backup: true });
   assert.notEqual(result.status, 0, 'reserved-name dangling symlink in old tree must be rejected');
   assertTreeUnchanged(target, before, 'old tree and dangling symlink must not be modified');
   assert.equal(lstatSync(path.join(target, BACKUP_MARKER)).isSymbolicLink(), true);
@@ -437,7 +438,7 @@ test('b7 install -Force: a failure after moving the old tree restores it and cle
 
   const command = [
     'function global:Copy-Item { throw "simulated post-move copy failure" }',
-    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -Backup -NoShortcuts',
   ].join('\n');
   const result = runPowerShellCommand(command, {
     SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
@@ -466,7 +467,7 @@ test('b7 install -Force/rollback: backup uses the fixed container layout and rol
   writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
   const oldSnapshot = snapshotTree(target);
 
-  let result = installPackage(pkg, target, { force: true, desktop, startMenu, noShortcuts: false });
+  let result = installPackage(pkg, target, { force: true, backup: true, desktop, startMenu, noShortcuts: false });
   assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
   const manifest = readManifest(target);
   const backup = manifest.backup;
@@ -502,7 +503,7 @@ test('b7 rollback: a failed backup restore restores current data and preserves t
   const target = path.join(root, 'app');
   mkdirSync(target, { recursive: true });
   writeFileSync(path.join(target, 'old.txt'), 'old-version');
-  let result = installPackage(pkg, target, { force: true });
+  let result = installPackage(pkg, target, { force: true, backup: true });
   assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
   const currentSentinel = path.join(target, 'current.txt');
   writeFileSync(currentSentinel, 'current-version');
@@ -554,7 +555,7 @@ test('b7 install -Force: a copy failure after the new target is replaced preserv
     '  Set-Content -LiteralPath (Join-Path $t "foreign-sentinel.txt") -Value "REPLACEMENT-DATA" -NoNewline',
     '  throw "simulated copy failure after target replacement"',
     '}',
-    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -Backup -NoShortcuts',
   ].join('\n');
   const result = runPowerShellCommand(command, {
     SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
@@ -621,7 +622,7 @@ test('b7 uninstall -PurgeBackup: removes only the validated backup container lay
   const target = path.join(root, 'app');
   mkdirSync(target, { recursive: true });
   writeFileSync(path.join(target, 'old.txt'), 'old-version');
-  let result = installPackage(pkg, target, { force: true });
+  let result = installPackage(pkg, target, { force: true, backup: true });
   assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
   const backup = readManifest(target).backup;
   assert.ok(backup && existsSync(backup));
@@ -699,12 +700,12 @@ test('b7 DOT-009: install/overwrite/rollback under a mapped drive root preserves
   writeFileSync(path.join(target, 'old-sentinel.txt'), 'drive-root-old');
   const oldSnapshot = snapshotTree(target);
 
-  result = runScriptFromDirectory(installScript, ['-Target', target, '-Force', '-NoShortcuts'], elsewhere);
+  result = runScriptFromDirectory(installScript, ['-Target', target, '-Force', '-Backup', '-NoShortcuts'], elsewhere);
   assert.equal(result.status, 0, `forced overwrite under drive root failed:\n${result.stdout}\n${result.stderr}`);
   const manifest = readManifest(target);
   assert.equal(path.win32.dirname(manifest.target).toLowerCase(), driveRoot.toLowerCase());
   const backup = manifest.backup;
-  assert.ok(backup, 'forced install must record backup');
+  assert.ok(backup, 'forced install with -Backup must record backup');
   assert.equal(path.win32.dirname(backup).toLowerCase(), driveRoot.toLowerCase(), 'backup must be a sibling directly under drive root');
   assert.deepEqual(listBackupSiblings(driveRoot, 'Skylight').length, 1);
   assert.deepEqual(listBackupSiblings(elsewhere, 'Skylight'), [], 'backup must not land in drive-relative current directory');
@@ -724,4 +725,115 @@ test('b7 DOT-009: install/overwrite/rollback under a mapped drive root preserves
   assert.notEqual(result.status, 0, 'filesystem root itself must be refused');
   assert.match(`${result.stdout}\n${result.stderr}`, /filesystem root|drive root/i);
   assert.equal(existsSync(elsewhere), true);
+});
+
+test('b7 install -Force default: overwrites in place with zero backup directories and no stale files', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(path.join(target, 'stale-sub'), { recursive: true });
+  writeFileSync(path.join(target, 'old-only.txt'), 'old-only-content');
+  writeFileSync(path.join(target, 'stale-sub', 'nested.txt'), 'nested-old');
+  writeFileSync(path.join(target, 'VERSION'), 'version=0.4.0\n');
+
+  const first = installPackage(pkg, target, { force: true });
+  assert.equal(first.status, 0, `first default -Force install failed:\n${first.stdout}\n${first.stderr}`);
+  const firstResult = parseJson(first.stdout);
+  assert.equal(firstResult.backup, null);
+  assert.deepEqual(listBackupSiblings(root, 'app'), [], 'default -Force must create zero .rune-backup-* siblings');
+
+  writeFileSync(path.join(target, 'leftover-after-first.txt'), 'leftover');
+  const second = installPackage(pkg, target, { force: true });
+  assert.equal(second.status, 0, `second default -Force install failed:\n${second.stdout}\n${second.stderr}`);
+  const secondResult = parseJson(second.stdout);
+  assert.equal(secondResult.backup, null);
+  assert.equal(secondResult.ok, true);
+  const manifest = readManifest(target);
+  assert.equal(manifest.backup, null);
+  assert.deepEqual(listBackupSiblings(root, 'app'), [], 'repeated default -Force must still create zero backups');
+  assert.equal(existsSync(path.join(target, 'old-only.txt')), false, 'old version-only files must be replaced');
+  assert.equal(existsSync(path.join(target, 'stale-sub')), false, 'old version-only directories must be removed');
+  assert.equal(existsSync(path.join(target, 'leftover-after-first.txt')), false, 'stale files must not survive overwrite');
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.match(readFileSync(path.join(target, 'VERSION'), 'utf8'), /version=0\.5\.0/);
+});
+
+test('b7 install -Force default: clears reserved marker name and file symlinks without touching link targets', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-keep');
+  writeFileSync(path.join(target, BACKUP_MARKER), 'OLD-RESERVED-MARKER');
+  const externalDir = path.join(root, 'external');
+  mkdirSync(externalDir, { recursive: true });
+  const externalSentinel = path.join(externalDir, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const linkPath = path.join(target, 'linked.txt');
+  const made = createFileSymlink(linkPath, externalSentinel);
+  if (!made.ok) {
+    t.skip(`file symlink creation unavailable: ${made.output.trim()}`);
+    return;
+  }
+
+  const result = installPackage(pkg, target, { force: true });
+  assert.equal(result.status, 0, `default -Force with symlinks failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES', 'symlink target must never be written or deleted');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+  assert.equal(existsSync(path.join(target, 'keep.txt')), false);
+  assert.equal(existsSync(path.join(target, BACKUP_MARKER)), false, 'old reserved marker must be cleared');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), true);
+});
+
+test('b7 install -Force default: still rejects ancestor and target junctions before mutation', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const realRoot = path.join(root, 'real');
+  const realApp = path.join(realRoot, 'app');
+  mkdirSync(realApp, { recursive: true });
+  writeFileSync(path.join(realApp, 'old.txt'), 'old-bytes');
+  const linkedParent = path.join(root, 'linked-parent');
+  if (!createJunctionOrSkip(t, linkedParent, realRoot, 'default -Force parent junction')) return;
+  const viaParent = path.join(linkedParent, 'app');
+  const resultViaParent = installPackage(pkg, viaParent, { force: true });
+  assert.notEqual(resultViaParent.status, 0, 'ancestor junction must still be rejected without -Backup');
+  assert.match(`${resultViaParent.stdout}\n${resultViaParent.stderr}`, /reparse|junction/i);
+
+  const targetLink = path.join(root, 'app-link');
+  if (!createJunctionOrSkip(t, targetLink, realApp, 'default -Force target junction')) return;
+  const resultTargetLink = installPackage(pkg, targetLink, { force: true });
+  assert.notEqual(resultTargetLink.status, 0, 'target junction must still be rejected without -Backup');
+  assert.match(`${resultTargetLink.stdout}\n${resultTargetLink.stderr}`, /reparse|junction/i);
+  assert.equal(readFileSync(path.join(realApp, 'old.txt'), 'utf8'), 'old-bytes');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+  assert.deepEqual(listBackupSiblings(realRoot, 'app'), []);
+});
+
+test('b7 install -Force default: manifest without backup field works with uninstall and fails rollback cleanly', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const installed = installPackage(pkg, target, { force: true });
+  assert.equal(installed.status, 0);
+  const stripped = readManifest(target);
+  delete stripped.backup;
+  writeManifest(target, stripped);
+
+  const rollback = runPowerShellFile(path.join(pkg, 'rollback.ps1'), ['-Target', target]);
+  assert.notEqual(rollback.status, 0, 'rollback without any backup must not succeed');
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+
+  const uninstalled = runPowerShellFile(path.join(pkg, 'uninstall.ps1'), ['-Target', target]);
+  assert.equal(uninstalled.status, 0, `uninstall without backup field failed:\n${uninstalled.stdout}\n${uninstalled.stderr}`);
+  assert.equal(existsSync(target), false);
 });

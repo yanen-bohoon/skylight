@@ -555,7 +555,6 @@ $manifestTarget = Normalize-Dir ([string]$manifest.target)
 if (-not [string]::Equals($manifestTarget, $targetFull, [StringComparison]::OrdinalIgnoreCase)) {
   throw "install-manifest.json target does not match rollback target: $manifestTarget"
 }
-if (-not (Has-Property $manifest 'backup')) { throw "install-manifest.json missing backup metadata" }
 if ($null -ne $manifest.backup -and -not ($manifest.backup -is [string])) { throw "install-manifest.json backup metadata is invalid" }
 $manifestBackup = $null
 $manifestBackupOwnership = $null

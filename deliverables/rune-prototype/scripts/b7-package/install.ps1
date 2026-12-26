@@ -3,7 +3,8 @@
   [string]$DesktopShortcutDir = '',
   [string]$StartMenuShortcutDir = '',
   [switch]$NoShortcuts,
-  [switch]$Force
+  [switch]$Force,
+  [switch]$Backup
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -503,7 +504,7 @@ if (-not [string]::Equals($installParentGuard.Identity, $parentIdentityBefore, [
 $installId = [guid]::NewGuid().ToString('N')
 $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 
-$backup = $null
+$backupDir = $null
 $backupTreePath = $null
 $backupMarkerPath = $null
 $backupContainerIdentity = $null
@@ -514,33 +515,35 @@ if ($targetExists) {
   $items = @([IO.Directory]::EnumerateFileSystemEntries($targetFull))
   if ($items.Count -gt 0) {
     if (-not $Force) {
-      throw "target is not empty; refusing to overwrite an existing installation: $targetFull (use -Force to back up and replace it)"
+      throw "target is not empty; refusing to overwrite an existing installation: $targetFull (use -Force to overwrite it)"
     }
+  }
+  if ($Backup -and @([IO.Directory]::EnumerateFileSystemEntries($targetFull)).Count -gt 0) {
     # Preflight the reserved marker name and every operation-path ancestor before any mutation.
     Assert-ReservedBackupMarkerAbsent $targetFull
     Assert-NoReparseAncestors $parentFull 'install target parent'
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $targetLeaf = Split-Path -Leaf $targetFull
-    $backup = Join-Path $parentFull ("$targetLeaf.rune-backup-$stamp-$($installId.Substring(0, 8))")
-    if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
-      throw "backup path already exists: $backup"
+    $backupDir = Join-Path $parentFull ("$targetLeaf.rune-backup-$stamp-$($installId.Substring(0, 8))")
+    if ([SkylightFs]::TryGetAttributes($backupDir) -ge 0) {
+      throw "backup path already exists: $backupDir"
     }
-    $backupTreePath = Join-Path $backup $backupTreeName
-    $backupMarkerPath = Join-Path $backup $backupMarkerName
+    $backupTreePath = Join-Path $backupDir $backupTreeName
+    $backupMarkerPath = Join-Path $backupDir $backupMarkerName
 
-    [SkylightFs]::CreateDirectoryExclusive($backup)
+    [SkylightFs]::CreateDirectoryExclusive($backupDir)
     $containerGuard = $null
     $treeMoved = $false
     $markerCreated = $false
     try {
-      $containerGuard = [SkylightFs]::OpenDirectoryGuard($backup)
+      $containerGuard = [SkylightFs]::OpenDirectoryGuard($backupDir)
       $backupContainerIdentity = $containerGuard.Identity
-      $pathIdentity = [SkylightFs]::GetIdentityNoFollow($backup)
+      $pathIdentity = [SkylightFs]::GetIdentityNoFollow($backupDir)
       if (-not [string]::Equals($pathIdentity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "backup container changed immediately after creation: $backup"
+        throw "backup container changed immediately after creation: $backupDir"
       }
-      if (@([IO.Directory]::EnumerateFileSystemEntries($backup)).Count -ne 0) {
-        throw "backup container is not empty: $backup"
+      if (@([IO.Directory]::EnumerateFileSystemEntries($backupDir)).Count -ne 0) {
+        throw "backup container is not empty: $backupDir"
       }
       $movedIdentity = [SkylightFs]::MoveDirectoryVerified($targetFull, $backupTreePath, $targetIdentity)
       $treeMoved = $true
@@ -582,11 +585,11 @@ if ($targetExists) {
       } finally {
         if ($null -ne $markerStream) { $markerStream.Dispose() }
       }
-      Assert-BackupContainerLayout $backup
-      Assert-BackupOwnership $backup $targetFull $installId
-      $afterIdentity = [SkylightFs]::GetIdentityNoFollow($backup)
+      Assert-BackupContainerLayout $backupDir
+      Assert-BackupOwnership $backupDir $targetFull $installId
+      $afterIdentity = [SkylightFs]::GetIdentityNoFollow($backupDir)
       if (-not [string]::Equals($afterIdentity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-        throw "backup container changed while writing its marker: $backup"
+        throw "backup container changed while writing its marker: $backupDir"
       }
     } catch {
       $backupError = $_
@@ -609,17 +612,17 @@ if ($targetExists) {
           }
         }
         if ($null -ne $containerGuard) { $containerGuard.Close(); $containerGuard = $null }
-        if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
-          [SkylightFs]::DeleteEmptyDirectory($backup)
+        if ([SkylightFs]::TryGetAttributes($backupDir) -ge 0) {
+          [SkylightFs]::DeleteEmptyDirectory($backupDir)
         }
       } catch {
         $cleanupError = $_
         if ($null -ne $containerGuard) { $containerGuard.Close(); $containerGuard = $null }
         if ($treeMoved) {
           $skipBackupCleanup = $true
-          throw "backup creation failed: $($backupError.Exception.Message); restoring old tree also failed: $($cleanupError.Exception.Message); complete backup preserved at $backup"
+          throw "backup creation failed: $($backupError.Exception.Message); restoring old tree also failed: $($cleanupError.Exception.Message); complete backup preserved at $backupDir"
         }
-        throw "backup creation failed: $($backupError.Exception.Message); cleanup failed: $($cleanupError.Exception.Message); backup container kept at $backup"
+        throw "backup creation failed: $($backupError.Exception.Message); cleanup failed: $($cleanupError.Exception.Message); backup container kept at $backupDir"
       } finally {
         if ($null -ne $containerGuard) { $containerGuard.Close() }
       }
@@ -636,7 +639,7 @@ $installTargetIdentity = $null
 $targetCreatedByInstall = $false
 try {
   $targetNowAttrs = [SkylightFs]::TryGetAttributes($targetFull)
-  if ($null -ne $backup) {
+  if ($null -ne $backupDir) {
     if ($targetNowAttrs -ge 0) {
       throw "install target path was recreated after the previous version was moved aside: $targetFull"
     }
@@ -645,6 +648,19 @@ try {
     $targetCreatedByInstall = $true
   } elseif ($targetExists) {
     if ($targetNowAttrs -lt 0) { throw "install target disappeared before installation: $targetFull" }
+    if (-not $Backup) {
+      # Overwrite in place without leaving old-version files behind; never follow reparse points.
+      foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($targetFull)) {
+        $entryAttrs = [SkylightFs]::TryGetAttributes($entry)
+        if ($entryAttrs -lt 0) { continue }
+        if (Test-EntryReparse $entryAttrs) {
+          $isDir = (($entryAttrs -band [int][IO.FileAttributes]::Directory) -ne 0)
+          if ($isDir) { [IO.Directory]::Delete($entry, $false) } else { [IO.File]::Delete($entry) }
+        } else {
+          Remove-Item -LiteralPath $entry -Recurse -Force
+        }
+      }
+    }
     $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
     if (-not [string]::Equals($currentTargetIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
       throw "install target changed before installation: $targetFull"
@@ -721,7 +737,7 @@ try {
     installedAt = (Get-Date).ToString('o')
     target = $targetFull
     sourcePackage = $packageFull
-    backup = $backup
+    backup = $backupDir
     shortcuts = @($shortcutRecords)
     files = @(Get-ChildItem -LiteralPath $targetFull -Recurse -File -Force).Count
   }
@@ -759,7 +775,7 @@ try {
     } catch {
     }
   }
-  if ($null -ne $backup -and -not $skipBackupCleanup) {
+  if ($null -ne $backupDir -and -not $skipBackupCleanup) {
     $cleanupFailure = $null
     $targetPreserved = $false
     try {
@@ -787,9 +803,9 @@ try {
         }
         $containerGuard = $null
         try {
-          $containerGuard = [SkylightFs]::OpenDirectoryGuard($backup)
+          $containerGuard = [SkylightFs]::OpenDirectoryGuard($backupDir)
           if (-not [string]::Equals($containerGuard.Identity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-            throw "backup container identity changed before cleanup: $backup"
+            throw "backup container identity changed before cleanup: $backupDir"
           }
           $markerAttrs = [SkylightFs]::TryGetAttributes($backupMarkerPath)
           if ($markerAttrs -ge 0) {
@@ -799,18 +815,18 @@ try {
         } finally {
           if ($null -ne $containerGuard) { $containerGuard.Close() }
         }
-        if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
-          [SkylightFs]::DeleteEmptyDirectory($backup)
+        if ([SkylightFs]::TryGetAttributes($backupDir) -ge 0) {
+          [SkylightFs]::DeleteEmptyDirectory($backupDir)
         }
       }
     } catch {
       $cleanupFailure = $_
     }
     if ($targetPreserved) {
-      throw "install failed: $($installError.Exception.Message); install target was replaced or created by another process; replacement target preserved at $targetFull and complete backup preserved at $backup"
+      throw "install failed: $($installError.Exception.Message); install target was replaced or created by another process; replacement target preserved at $targetFull and complete backup preserved at $backupDir"
     }
     if ($null -ne $cleanupFailure) {
-      throw "install failed: $($installError.Exception.Message); restoring previous install also failed: $($cleanupFailure.Exception.Message); complete backup preserved at $backup"
+      throw "install failed: $($installError.Exception.Message); restoring previous install also failed: $($cleanupFailure.Exception.Message); complete backup preserved at $backupDir"
     }
     throw "install failed: $($installError.Exception.Message); previous install restored to $targetFull"
   }
@@ -841,7 +857,7 @@ $result = [ordered]@{
   target = $targetFull
   version = $version
   installId = $installId
-  backup = $backup
+  backup = $backupDir
   shortcuts = @($shortcutPaths)
   files = $manifest.files
   manifest = $manifestPath
