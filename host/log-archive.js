@@ -1001,6 +1001,14 @@ export class SessionLogWriter {
     }
   }
 
+  /**
+   * 等待已排队的 meta 补写落盘。generation 随重连/烧录恢复异步推进；只读查询与
+   * evidenceRef 校验若抢在补写完成前读盘，会看到旧代次并与权威引用误判不一致。
+   */
+  async flushMeta() {
+    await this.#metaWriteChain;
+  }
+
   /** 补写 meta（例如 intermittent 会话 open 之后才解析出真实端口，或在线改串口参数）。 */
   async updateMeta(patch = {}) {
     if (this.#closed || this.#failed !== null) return;
@@ -2029,6 +2037,8 @@ export class ChannelArchiveWriter {
     if (!isSafeLogSegment(sessionId)) {
       throw new ChannelArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
     }
+    const writer = this.#writers.get(sessionId);
+    if (writer !== undefined && typeof writer.flushMeta === 'function') await writer.flushMeta();
     if (typeof projectKey === 'string' && projectKey !== '') {
       const directory = await this.#findSessionDirectory(projectKey, sessionId, directoryName);
       if (directory === null) return null;

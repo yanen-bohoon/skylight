@@ -679,9 +679,9 @@ ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 
 ```json
 serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
-serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
-serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "grantRef": "grant-demo-1", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "grantRef": "grant-demo-1", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "reset", "grantRef": "grant-demo-1", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
 serial_flash({ "project": "demo", "action": "history" })
 ```
 
@@ -872,7 +872,7 @@ ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 ```json
 serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "probe" })
 serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "grantRef": "grant-demo-1", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
 ```
 
 ### 原始字节分页

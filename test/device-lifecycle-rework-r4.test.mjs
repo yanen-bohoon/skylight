@@ -519,4 +519,13 @@ test('R4 契约与文档：serial_flash 分离 executed/exitCode/sessionRecovery
   assert.match(section, /不得自动重试/);
   assert.doesNotMatch(section, /可直接重试烧录/);
   assert.match(section, /executed:false/);
+
+  // 危险动作示例必须显式携带 grantRef（与动作层必填授权一致，不提供缺授权的口头示例）。
+  const dangerousExamples = [...docs.matchAll(/serial_flash\(\{[^\n]*\}\)/g)]
+    .map((match) => match[0])
+    .filter((line) => /"action":\s*"(?:flash|erase|reset)"/.test(line));
+  assert.ok(dangerousExamples.length >= 4, '文档必须保留 flash/reset 示例');
+  for (const line of dangerousExamples) {
+    assert.match(line, /"grantRef":\s*"[^"]+"/, `危险动作示例缺少必填 grantRef：${line}`);
+  }
 });
