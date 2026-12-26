@@ -16,6 +16,7 @@ import {
 import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION, TOKEN_HEADER, TOKEN_QUERY } from '../host/protocol.js';
 import { discoveryFileName, resolveHostDirectory } from '../app/announce.mjs';
 import { createMainHost } from '../app/main.mjs';
+import { createHostServices as createRealHostServices } from '../app/services.mjs';
 
 /**
  * U7 契约 §4.1（两种令牌 / K3 五条信任边界 / `clientTokenOf`）、§6（令牌与发现文件）、
@@ -337,4 +338,98 @@ test('registry: clientTokenOf is a free helper, not a method on the one authoriz
   assert.throws(() => new ClientRegistry({ rootToken: 'short' }), TypeError);
   assert.throws(() => registry.register({ kind: 'shell', projectKey: '   ' }), TypeError);
   assert.throws(() => registry.register({ kind: 'robot', projectKey: 'C:/a' }), TypeError);
+});
+
+test('DOT-002: production composition root wires one authorizer and revocation cancels pending flash before hardware', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dot002-composition-'));
+  t.after(() => rm(root, { recursive: true, force: true }).catch(() => {}));
+  const directory = join(root, 'host');
+  const dataDir = join(root, 'data');
+  const logsDir = join(root, 'logs');
+  const token = token43(1);
+  const processesStarted = [];
+  let releaseWait;
+  const waitGate = new Promise((resolve) => { releaseWait = resolve; });
+  const host = await createMainHost({
+    directory,
+    dataDir,
+    logsDir,
+    token,
+    acquire: async () => ({ ok: true, mode: 'spawn' }),
+    listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    launcherMigration: null,
+    storageMigration: null,
+    warn: () => {},
+    services: ({ env, dataDir: d, logsDir: l, now, warn }) => {
+      const services = createRealHostServices({
+        env,
+        dataDir: d,
+        logsDir: l,
+        now,
+        warn,
+        catalog: { list: async () => [{ path: 'COM7', stableId: 'A', pnpId: 'A' }], discover: async () => [{ path: 'COM7', stableId: 'A', pnpId: 'A' }], dispose() {} },
+        transportFactory: () => ({
+          async open() {}, async close() {},
+          onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
+          async write() {}, async setSignals() {},
+        }),
+        flashToolOptions: {
+          processRunner: async (command, args) => {
+            processesStarted.push({ command, args, argsList: Array.isArray(args) ? args : args?.args });
+            return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+          },
+          fileSystem: {
+            async readFile() { return Buffer.alloc(16, 1); },
+            async stat() { return { size: 16 }; },
+            async mkdir() {}, async unlink() {},
+          },
+        },
+      });
+      return services;
+    },
+  });
+  t.after(() => host.dispose());
+  const services = host.services;
+  const dispatcher = host.dispatcher;
+  assert.equal(typeof services.controlAuthorizer.authorize, 'function');
+  assert.equal(typeof dispatcher.controlAuthorizer?.authorize, 'function');
+  assert.equal(services.controlAuthorizer, dispatcher.controlAuthorizer, '生产只实例化一个 authorizer');
+
+  const clients = host.clients ?? dispatcher.clientRegistry ?? null;
+  assert.ok(clients, '生产组合根必须暴露可信令牌注册表');
+  const projectToken = clients.register({ kind: 'mcp', projectKey: 'dot002-project', agent: 'codex-full-access' }).token;
+  const opened = await dispatcher.dispatch({
+    action: 'serial.open',
+    params: { projectKey: 'dot002-project', path: 'COM7', stableId: 'A', baudRate: 115200 },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token: projectToken });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const devSessionId = opened.value.session.id;
+  const sha256 = createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex');
+  const session = services.sessions.findSerialSession({ sessionId: devSessionId, scope: { level: 'project', projectKey: 'dot002-project' } });
+  // 模拟设备离线等待：waitForOnline 挂起直到令牌撤销后才放行上线。
+  session.getState = () => 'waiting-device';
+  session.waitForOnline = async () => {
+    await waitGate;
+    return { online: true, state: 'connected', lastSeen: Date.now() };
+  };
+  const flashPromise = dispatcher.dispatch({
+    action: 'serial.flash',
+    params: {
+      projectKey: 'dot002-project', action: 'flash', devSessionId, firmwarePath: 'C:\\fw\\dot002.bin',
+      offset: '0x10000', expectedChip: 'esp32s3', sha256, waitForDeviceMs: 5000, timeoutMs: 8000,
+    },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token: projectToken });
+  await new Promise((done) => setTimeout(done, 50));
+  assert.equal(clients.revoke(projectToken), true, '撤销可信项目令牌');
+  assert.equal(processesStarted.length, 0, '撤销时尚无危险进程');
+  releaseWait();
+  const result = await flashPromise;
+  assert.equal(result.ok, false, '等待期间撤销后必须拒绝烧录');
+  assert.equal(result.error?.code, 'session/scope-required', JSON.stringify(result.error));
+  assert.equal(result.error?.details?.reason, 'authorization-revoked', JSON.stringify(result.error.details));
+  assert.equal(processesStarted.length, 0, `等待期间撤销后零危险进程 ${JSON.stringify(processesStarted.map((p) => p.argsList?.slice(-3)))}`);
+  assert.equal(result.error?.code, 'session/scope-required', JSON.stringify(result.error).slice(0, 600));
+  assert.equal(result.error?.details?.reason, 'authorization-revoked', JSON.stringify(result.error.details));
 });

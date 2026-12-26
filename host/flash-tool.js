@@ -1,3 +1,4 @@
+import { FLASH_LIVE_AUTH } from './actions.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
@@ -775,7 +776,7 @@ function resultIsDeviceLost(result) {
   return isDeviceLostOutput(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
 }
 
-async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe }) {
+async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe, exec = null }) {
   let stdoutStreamed = false;
   let stderrStreamed = false;
   // F3：外围只留与内层同口径的 64 KiB 尾巴；完整块只实时转发，不再无界拼接。
@@ -798,6 +799,16 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
       onStderr?.(text);
     },
   };
+  const liveAuth = exec?.[FLASH_LIVE_AUTH] ?? execRef?.[FLASH_LIVE_AUTH] ?? activeFlashLiveAuth;
+  if (typeof liveAuth === 'function') {
+    const live = await liveAuth();
+    if (live?.ok !== true) {
+      const denied = new Error('authorization-revoked');
+      denied.authorizationDenied = true;
+      denied.details = { reason: live?.reason ?? 'authorization-revoked' };
+      throw denied;
+    }
+  }
   try {
     const raw = processRunner.length >= 2
       ? await processRunner(esptool.command, [...esptool.args, ...extraArgs], options)
@@ -1271,6 +1282,9 @@ function chipsMatch(actual, expected) {
   return normalize(actual) === normalize(expected);
 }
 
+let execRef = null;
+export let activeFlashLiveAuth = null;
+export function setActiveFlashLiveAuth(fn) { activeFlashLiveAuth = fn; }
 async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null }) {
   const port = args.portPath ?? args.activePort;
   if (port === null) return failure('flash/invalid-plan', 'probe requires portPath or an active session');
@@ -1297,6 +1311,7 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
     result = await runEsptool({
       processRunner,
       esptool,
+      exec: execRef,
       extraArgs: ['--port', port, 'chip_id'],
       signal,
       timeoutMs: args.timeoutMs,
@@ -1306,6 +1321,7 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
       observe: (text) => fields.push(text),
     });
   } catch (error) {
+    if (error?.authorizationDenied === true) throw error;
     return failure('flash/esptool-missing', error.message ?? String(error));
   }
 
@@ -1386,7 +1402,7 @@ function workflowEvent(service, text, kind, scope, sessionId = null) {
   }
 }
 
-async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId }) {
+async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, exec = null }) {
   const cancelled = () => typeof cancelRequested === 'function' && cancelRequested() === true;
   if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
   const target = resolveTarget({ args, service, scope });
@@ -1427,6 +1443,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
   });
   if (!probeLock.ok) return probeLock.result;
 
+  execRef = exec;
   try {
     return await service.withFlashSuspended('probe', async (flash) => {
       if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
@@ -1477,6 +1494,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
       currentPlanDigest: probeDigest,
     });
   } catch (error) {
+    if (error?.authorizationDenied === true) throw error;
     const code = error?.code === 'session/not-found'
       ? 'session/not-found'
       : isLockFailureCode(error?.code) || codeInFamily(error?.code, ERROR_CODE_FAMILIES.device)
@@ -1844,6 +1862,7 @@ async function performFlashAction({
           result = await runEsptool({
             processRunner,
             esptool,
+            exec,
             extraArgs: commandArgs.slice(esptool.args.length),
             signal: exec?.signal,
             timeoutMs: args.timeoutMs,
@@ -1857,6 +1876,7 @@ async function performFlashAction({
             },
           });
         } catch (error) {
+          if (error?.authorizationDenied === true) throw error;
           const notFound = error?.code === 'ENOENT';
           commandExecuted = commandStarted && !notFound;
           operationResult = ensureNotExecutedShape(failure(
@@ -2058,6 +2078,11 @@ async function performFlashAction({
     result = { ...result, outcome, retry: { auto: false } };
     return result;
   } catch (error) {
+    if (error?.authorizationDenied === true) {
+      return ensureNotExecutedShape(failure('session/scope-required', error.message, {
+        details: { reason: error.details?.reason ?? 'authorization-revoked', action },
+      }));
+    }
     const code = mapThrownErrorCode(error);
     const executed = commandExecuted === true || code === 'outcome_unknown';
     const details = isLockFailureCode(code) && error?.details !== null && typeof error?.details === 'object'
@@ -2680,6 +2705,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         scope,
         cancelRequested: exec?.cancelRequested,
         operationId: exec?.operationId,
+        exec,
       });
     }
 
@@ -2783,6 +2809,11 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         preAllocatedFlashId: `flash-${randomUUID()}`,
       });
     } catch (error) {
+      if (error?.authorizationDenied === true) {
+        return ensureNotExecutedShape(failure('session/scope-required', error.message, {
+          details: { reason: error.details?.reason ?? 'authorization-revoked', action: values.action },
+        }));
+      }
       const code = mapThrownErrorCode(error);
       const executed = code === 'outcome_unknown' || error?.details?.executed === true;
       const details = isLockFailureCode(code) && error?.details !== null && typeof error?.details === 'object'
@@ -3171,6 +3202,14 @@ async function resetAndCaptureBootLog({
     }
     if (typeof session?.hardReset !== 'function') {
       reset.error = 'hardReset is not supported by this session';
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
+    }
+    const liveResetAuth = execRef?.[FLASH_LIVE_AUTH] ?? null;
+    if (typeof liveResetAuth === 'function' && (await liveResetAuth())?.ok !== true) {
+      reset.aborted = true;
+      reset.skipped = true;
+      boot.aborted = true;
+      captureAborted = true;
       return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
     const localAbort = new AbortController();

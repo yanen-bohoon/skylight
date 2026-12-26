@@ -1440,7 +1440,7 @@ export function createOpenOcdAdapter({
     const opExtra = typeof operationId === 'string' ? { operationId } : {};
 
     // 真实 OpenOCD 默认 target 可能是 cpu1；先选中 cpu0，后续 halt/reg/read_memory 才作用于 cpu0。
-    const { canCapture = () => true, canClean = () => false } = params;
+    const { canCapture = () => true, canClean = () => false, markHaltedByUs = () => {}, enterCleanupPhase = () => {} } = params;
     if (!canCapture()) return revokedCapture();
     const selected = await selectCpu0({ operationId, signal, timeoutMs });
     if (selected !== null) {
@@ -1543,6 +1543,7 @@ export function createOpenOcdAdapter({
         });
       }
       haltedByUs = true;
+      markHaltedByUs();
       ownership = 'owned';
       ownedStop = token.last === null ? { seq: token.seq, reason: 'debug-request', pc: null } : { ...token.last };
       haltAt = now();
@@ -1577,7 +1578,7 @@ export function createOpenOcdAdapter({
     };
 
     for (const name of registerNames) {
-      if (!canCapture()) break;
+      if (!canCapture()) return revokedCapture(before, 'halted', true);
       if (aborted()) { noteCancelled({ kind: 'register', name, reason: 'cancelled' }); continue; }
       if (pauseLeft() <= 0) {
         budgetExhausted = true;
@@ -1684,6 +1685,7 @@ export function createOpenOcdAdapter({
     }
 
     // ④ 清理路径：只恢复本次确实暂停且清理前仍属同一次停止的核；取消/读失败也执行。
+    enterCleanupPhase();
     //    外部断点/故障/复位/未知停止/链路断开一律不 resume，保留现场并在顶层告警。
     let after = before;
     let restore = 'not_needed';

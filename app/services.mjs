@@ -321,11 +321,13 @@ export function createHostServices({
     env,
     now,
     registry: sharedRegistry,
+    controlAuthorizer,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
   });
   return {
+    controlAuthorizer,
     sessions: serial,
     ssh,
     logs: { archive },
@@ -339,7 +341,6 @@ export function createHostServices({
     devices,
     projects,
     debugTools,
-    controlAuthorizer,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

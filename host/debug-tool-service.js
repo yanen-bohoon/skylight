@@ -1731,8 +1731,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return SerialPort.list();
   }
 
-  async function defaultEnumerateProbes({ scope }) {
+  async function defaultEnumerateProbes({ scope, ctx: authCtx }) {
     if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
+    // 默认枚举入口必须拿到已认证请求上下文；绝不静默降级为猜测的 scope。
+    const authorizedCtx = authCtx;
+    if (authorizedCtx === null || typeof authorizedCtx !== 'object') {
+      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
+    }
     try {
       const ports = await listSystemSerialPorts();
       const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === '303A'
@@ -1758,7 +1763,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const unauthorized = [];
       for (const port of matched) {
         const mac = textOf(port.serialNumber).toUpperCase();
-        const allowed = authorizeHostAction(ctx, {
+        const allowed = authorizeHostAction(authorizedCtx, {
           action: 'connect', impacts: ['control'], deviceId: `esp32s3:${mac}`, aliases: ['open'],
         }).ok === true;
         (allowed ? authorized : unauthorized).push(toProbe(port));
@@ -1838,7 +1843,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     let result = null;
     let failure = null;
     try {
-      result = await enumerator({ scope, now });
+      result = await enumerator({ scope, ctx, now });
     } catch (error) {
       failure = error;
     }
@@ -1932,12 +1937,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 没有枚举命中、重复候选、身份无法无损确认、与 deviceRef 不一致或目标不唯一时，
    * 都在 spawn/连接/目标干预前明确拒绝；适配器另行用 adapter serial 选中该探针。
    */
-  async function resolveProbeBinding(params, scope, target) {
+  async function resolveProbeBinding(ctx, params, scope, target) {
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
     let result = null;
     try {
-      result = await enumerator({ scope, now });
+      result = await enumerator({ scope, ctx, now });
     } catch {
       result = null;
     }
@@ -2013,7 +2018,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 由项目令牌作用域 + 真实设备绑定 + 动作影响 + 有效期/撤权记录在干预前复核。
    * 请求体自报 grantRef / cleanupGrantRef / approved / full 不参与判定，仅作审计标签。
    */
-  function requireGrant(ctx, params, scope, {
+  async function requireGrant(ctx, params, scope, {
     auditAction, action, deviceId, impact = null, sessionId = null, runId = null, requestId = null,
     actionAliases = [], impactAliases = [],
   }) {
@@ -2023,6 +2028,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       deviceId,
       aliases: actionAliases,
     });
+    if (auth.ok === true && typeof ctx.beforeHardware === 'function') {
+      const live = await ctx.beforeHardware();
+      if (live?.ok !== true) {
+        return { failure: debugEnvelopeError('permission_denied', `动作 ${action} 的活体审计或令牌核验失败`, {
+          stage: 'authorize',
+          executed: false,
+          details: { reason: live?.reason ?? 'audit-unavailable', grantAction: action },
+          next: 'verify the project token scope, session generation and target device; no human approval is available',
+        }) };
+      }
+    }
     const grant = auth.ok ? auth.grant : null;
     const evaluation = auth.ok ? { ok: true, reason: 'grant-used' } : { ok: false, reason: auth.reason };
     const grantRef = textOf(params?.grantRef);
@@ -2113,7 +2129,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       action: 'connect', deviceId: target.deviceId, impact: 'control',
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
-    const probeBinding = await resolveProbeBinding(params, scope, target);
+    const probeBinding = await resolveProbeBinding(ctx, params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
         reason: probeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
@@ -2124,7 +2140,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const probe = probeBinding.binding;
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
-    const auth = authorizeConnect();
+    const auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
@@ -3396,7 +3412,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
       return debugEnvelopeError('stale_stop', 'stopId 不匹配，停止现场已变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_inspect,
       action: 'inspect',
       deviceId: record.deviceId,
@@ -3628,7 +3644,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return debugEnvelopeError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
     const resume = debugControlValue('capture', params, 'resume');
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control,
       action: 'capture',
       deviceId: record.deviceId,
@@ -3688,14 +3704,38 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const initialStopId = record.stop?.stopId ?? null;
     // 每次暂停/恢复都重新按 Host 项目作用域、真实目标、动作影响与撤销记录复核。
     let revoked = false;
+    let stoppedAuthorizing = false;
+    let cleanupPhase = false;
+    let haltedByUs = false;
+    let ownedHalt = null;
+    const authorizer = ctx?.controlAuthorizer ?? ctx?.controlPolicy?.authorizer ?? null;
+    const subject = { scope, record: ctx.clientRecord, clientId: ctx.clientId, deviceId: record.deviceId };
+    const registerOwnedHalt = () => {
+      if (!haltedByUs || ownedHalt !== null) return;
+      if (typeof authorizer?.registerOwnedHalt !== 'function') return;
+      ownedHalt = authorizer.registerOwnedHalt(subject);
+    };
+    const markHaltedByUs = () => { haltedByUs = true; registerOwnedHalt(); };
+    const enterCleanupPhase = () => { cleanupPhase = true; };
     const canCapture = () => {
       const check = authorizeHostAction(ctx, {
         action: 'capture', impacts: ['capture'], deviceId: record.deviceId,
       });
-      if (check.ok !== true) revoked = true;
+      if (check.ok !== true) { revoked = true; stoppedAuthorizing = true; }
+      else registerOwnedHalt();
       return !revoked;
     };
+    // 清理责任只覆盖本次明确暂停、原本 running 的目标；不因发起者撤权/到期而剥夺恢复能力，
+    // 也不允许读取或恢复原本已 halted 的设备。
     const canClean = (use = false) => {
+      // 只在读取已停止和清理阶段允许 owned-halt 恢复；halt 确认后尚未停读时不可借它继续读取。
+      if (cleanupPhase && typeof authorizer?.hasOwnedHalt === 'function' && authorizer.hasOwnedHalt(subject)) {
+        if (use) recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+          sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+          requestId: params.requestId, stage: 'authorize-owned-halt-cleanup', grantResult: 'used',
+        });
+        return true;
+      }
       const check = authorizeHostAction(ctx, {
         action: 'cleanup', impacts: ['control'], deviceId: record.deviceId,
       });
@@ -3744,7 +3784,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const reply = await executeTracked(record, {
       method: 'capture',
       params: {
-        canCapture, canClean,
+        canCapture, canClean, markHaltedByUs, enterCleanupPhase,
         core: 0,
         registers: plan.registers,
         memory: plan.memory,
@@ -3766,7 +3806,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const before = details.before ?? value.before ?? null;
     const after = details.after ?? value.after ?? null;
     const restore = details.restore ?? value.restore ?? 'unknown';
-    const haltedByUs = details.haltedByUs === true || value.haltedByUs === true;
+    haltedByUs = details.haltedByUs === true || value.haltedByUs === true || haltedByUs;
+    // owned-halt 只覆盖本次确实暂停了原本 running 的目标；原本 halted 的设备不登记、不恢复。
+    if (ownedHalt !== null && !(haltedByUs && beforeCapture === 'running')) {
+      authorizer.releaseOwnedHalt(subject);
+      ownedHalt = null;
+    }
     const ownership = details.ownership ?? value.ownership ?? null;
     const haltDurationMs = details.haltDurationMs ?? value.haltDurationMs ?? 0;
     const warning = typeof details.warning === 'string' ? details.warning : typeof value.warning === 'string' ? value.warning : null;
@@ -3782,6 +3827,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         try { rotateRun(record, 'firmware-change'); } catch { /* 运行切换失败不伪造新身份 */ }
       }
       record.firmwareFingerprint = observedFirmware;
+    }
+
+    if (ownedHalt !== null) {
+      authorizer.releaseOwnedHalt(subject);
+      ownedHalt = null;
     }
 
     if (reply?.ok !== true) {
@@ -3936,7 +3986,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (params.expectedState !== undefined && record.lastCores?.[0]?.state !== params.expectedState) {
       return debugEnvelopeError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
     }
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'halt', deviceId: record.deviceId, impact: 'control',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -3986,7 +4036,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
       return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'resume', deviceId: record.deviceId, impact: 'control',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4070,7 +4120,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const record = pre.record;
     const resetType = textOf(debugControlValue('reset', params, 'resetType'));
     const expectedState = params.expectedState === undefined ? null : textOf(params.expectedState);
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'reset', deviceId: record.deviceId, impact: 'reset',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4144,7 +4194,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
       return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'step', deviceId: record.deviceId, impact: 'step',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4195,7 +4245,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = breakpointAddressProblem(address, length);
     if (problem !== null) return debugEnvelopeError('invalid_argument', `断点地址无效：${problem}`, { stage: 'validate', details: { reason: 'breakpoint-address-invalid', problem } });
     const type = textOf(debugControlValue('breakpoint_set', params, 'type')) ?? 'hw';
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4242,7 +4292,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const handle = textOf(params.handle);
     const owned = record.breakpoints.get(handle) ?? null;
     if (owned === null) return debugEnvelopeError('invalid_argument', `没有自有断点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4285,7 +4335,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const length = debugControlValue('watchpoint_set', params, 'length');
     let access = textOf(debugControlValue('watchpoint_set', params, 'access')) ?? 'w';
     if (access === 'rw') access = 'a';
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'watchpoint', deviceId: record.deviceId, impact: 'watchpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4332,7 +4382,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const handle = textOf(params.handle);
     const owned = record.watchpoints.get(handle) ?? null;
     if (owned === null) return debugEnvelopeError('invalid_argument', `没有自有观察点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
-    const auth = requireGrant(ctx, params, scope, {
+    const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'watchpoint', deviceId: record.deviceId, impact: 'watchpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
     });
@@ -4480,7 +4530,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const traceClosing = closingProblem(record);
       if (traceClosing !== null) return traceClosing;
       if (!active) return disabledFailure();
-      const auth = requireGrant(ctx, params, scope, {
+      const auth = await requireGrant(ctx, params, scope, {
         auditAction: DEBUG_TOOL_ACTIONS.debug_trace, action: 'trace', deviceId: record.deviceId, impact: 'trace',
         sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
       });
@@ -5120,7 +5170,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
       }
       const planDevice = recordDeviceOf(plan);
-      const auth = requireGrant(ctx, params, scope, {
+      const auth = await requireGrant(ctx, params, scope, {
         auditAction: DEBUG_TOOL_ACTIONS.debug_experiment, action: 'experiment', deviceId: planDevice, impact: 'experiment',
         sessionId: plan.sessionId, runId: plan.runId, requestId: startRequestId,
       });

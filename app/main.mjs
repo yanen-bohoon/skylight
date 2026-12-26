@@ -825,6 +825,7 @@ export async function createMainHost({
       }),
     },
     now,
+    ...(wired?.controlAuthorizer === undefined ? {} : { controlAuthorizer: wired.controlAuthorizer }),
   });
   http.attach?.({ dispatcher: host.dispatcher });
   host.http = http;

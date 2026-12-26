@@ -96,7 +96,7 @@ function fakeAdapter(mode = 'normal', options = {}) {
   };
 }
 
-function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null } = {}) {
+function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null, adapterFactory = null } = {}) {
   const devices = createDeviceService({ now });
   const created = [];
   const defaultGrant = {
@@ -120,11 +120,11 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     enumerateProbes: enumerator ?? defaultProbeEnumerator,
     requestTimeoutMs: 300,
     closeTimeoutMs: 500,
-    adapterFactory: (adapterOptions) => {
+    adapterFactory: adapterFactory ?? ((adapterOptions) => {
       const fake = fakeAdapter(mode, adapterOptions);
       created.push(fake);
       return fake.adapter;
-    },
+    }),
   });
   const harness = actionHarness({
     services: { devices, debugTools },
@@ -1092,4 +1092,73 @@ test('zero-approval invariant: schema carries no human grantRef or pending-appro
   assert.equal('grantRef' in TOOLS[12].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
   assert.equal('grantRef' in TOOLS[13].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
   assert.equal('grantRef' in TOOLS[14].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+});
+
+test('DOT-004: owned-halt cleanup restores our own paused target after initiator revocation without expanding authority', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dot004-owned-halt-'));
+  const auditRows = [];
+  const audit = { async recordBestEffort(row) { auditRows.push(row); } };
+  let commandIndex = 0;
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    audit,
+    controlAuthorizer: authorizer,
+    adapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: { ...process.env, FAKE_OPENOCD_MODE: 'normal' },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 2000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      return {
+        request: async (request) => {
+          commandIndex += 1;
+          // halt 确认后、首条读取命令之前撤销发起者授权。
+          if (request?.method === 'capture') {
+            const originalCanCapture = request.params.canCapture;
+            let calls = 0;
+            request.params.canCapture = () => {
+              const ok = originalCanCapture();
+              calls += 1;
+              // captureImpl 确认 owned halt 后、进入读取循环前撤权。
+              if (calls === 6) authorizer.revoke({ level: 'project', projectKey: PROJECT });
+              return ok;
+            };
+          }
+          return raw.request(request);
+        },
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const include = [{ kind: 'registers', names: ['pc'] }];
+    const result = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'dot004-capture', include });
+
+
+    assert.equal(result.ok, false, '撤权后必须停止读取');
+    assert.equal(result.error.code, 'permission_denied', JSON.stringify(result));
+    assert.equal(result.error.details.reason, 'capture-authorization-lost', JSON.stringify(result));
+    assert.equal(result.haltedByUs, true, JSON.stringify(result));
+    assert.equal(result.after, 'running', JSON.stringify(result));
+    assert.equal(result.restore, 'resumed', JSON.stringify(result));
+    assert.equal(authorizer.stats().ownedHalts, 0, '清理责任在本次操作结束后释放');
+
+    const denied = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'dot004-denied', include });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.details.reason, 'authorization-revoked');
+    await call('debug.session', { action: 'close', sessionId, generation, reason: 'dot004-close' });
+  } finally {
+    await debugTools.dispose();
+    await rm(home, { recursive: true, force: true }).catch(() => {});
+  }
 });

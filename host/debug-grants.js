@@ -105,4 +105,3 @@ export function isCleanupGrant(grant) {
     && Array.isArray(grant.actions) && grant.actions.length === 1 && grant.actions[0] === 'cleanup'
     && Array.isArray(grant.impact) && grant.impact.length === 1 && grant.impact[0] === 'control';
 }
-

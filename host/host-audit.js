@@ -411,16 +411,9 @@ export class HostAuditLog {
    */
   async ensureWritable() {
     const operation = async () => {
-      const store = this.#documents;
-      // 非 Windows 宿主若缺少 koffi 原生维护锁，审计磁盘写会失败；不把该环境限制
-      // 误判为 Windows 生产审计故障（fail-closed 注入替身仍可测试拒绝语义）。
-      if (process.platform !== 'win32' && typeof store?.path === 'string') {
-        try { await store.write(await this.#load()); } catch { /* 仅非 Windows 开发/测试环境 */ }
-        return;
-      }
       const document = await this.#load();
       try {
-        await store.write(document);
+        await this.#documents.write(document);
       } catch {
         throw new HostAuditError('Host audit storage is unavailable');
       }

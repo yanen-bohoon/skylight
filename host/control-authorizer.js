@@ -20,6 +20,7 @@ export const DEFAULT_ACTION_TTL_MS = 3_600_000;
 export function createControlAuthorizer({ now = Date.now, ttlMs = DEFAULT_ACTION_TTL_MS } = {}) {
   const entries = new Map();
   const revoked = new Set();
+  const ownedHalts = new Map();
   const clock = () => (typeof now === 'function' ? now() : Date.now());
   const projectOf = (scope) => scope?.level === 'project' && typeof scope.projectKey === 'string'
     ? scope.projectKey
@@ -101,10 +102,61 @@ export function createControlAuthorizer({ now = Date.now, ttlMs = DEFAULT_ACTION
     return { ok: true, grant, impacts: checks };
   }
 
-  /** 只暴露计数供诊断，不暴露授权条目内容。 */
-  function stats() {
-    return { active: entries.size, revokedSubjects: revoked.size };
+  /**
+   * 本次 capture 明确暂停了原本运行的设备时登记的有限清理责任：
+   * 仅允许恢复自己暂停的那一台设备，不授予任何读取/控制/扩权能力；
+   * 发起者撤权或 TTL 到期都不剥夺“把设备恢复原状”的义务。
+   */
+  function registerOwnedHalt({ scope, record = null, clientId = null, deviceId }) {
+    const projectKey = projectOf(scope);
+    if (projectKey === null || typeof deviceId !== 'string' || deviceId === '') return null;
+    const token = Object.freeze({
+      projectKey,
+      subject: subjectOf(record, clientId),
+      deviceId,
+      createdAt: clock(),
+    });
+    ownedHalts.set(`${projectKey}|${token.subject}|${deviceId}`, token);
+    return token;
   }
 
-  return { authorize, revoke, isRevoked, isExpired, stats };
+  function hasOwnedHalt({ scope, record = null, clientId = null, deviceId }) {
+    const projectKey = projectOf(scope);
+    if (projectKey === null || typeof deviceId !== 'string' || deviceId === '') return false;
+    const key = `${projectKey}|${subjectOf(record, clientId)}|${deviceId}`;
+    return ownedHalts.has(key) || ownedHalts.has(`${projectKey}|*|${deviceId}`);
+  }
+
+  /** 明确释放本次暂停责任（恢复完成或确认归属丢失后）。 */
+  function releaseOwnedHalt({ scope, record = null, clientId = null, deviceId } = {}) {
+    const projectKey = projectOf(scope);
+    if (projectKey === null) return false;
+    const prefix = deviceId === undefined
+      ? `${projectKey}|${subjectOf(record, clientId)}|`
+      : `${projectKey}|${subjectOf(record, clientId)}|${deviceId}`;
+    let removed = 0;
+    for (const key of [...ownedHalts.keys()]) {
+      if (key.startsWith(prefix)) { ownedHalts.delete(key); removed += 1; }
+    }
+    return removed > 0;
+  }
+
+  /** 已经显式撤销项目/主体授权时，不允许再新登记 owned-halt（不能靠清理责任绕过撤权）。 */
+  function canRegisterOwnedHalt({ scope, record = null, clientId = null, deviceId }) {
+    if (isRevoked(scope, record, clientId)) return false;
+    const projectKey = projectOf(scope);
+    if (projectKey === null || typeof deviceId !== 'string' || deviceId === '') return false;
+    return true;
+  }
+
+  /** 只暴露计数供诊断，不暴露授权条目内容。 */
+  function stats() {
+    return { active: entries.size, revokedSubjects: revoked.size, ownedHalts: ownedHalts.size };
+  }
+
+
+  return {
+    authorize, revoke, isRevoked, isExpired, stats,
+    canRegisterOwnedHalt, registerOwnedHalt, hasOwnedHalt, releaseOwnedHalt,
+  };
 }

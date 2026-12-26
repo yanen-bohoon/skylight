@@ -91,6 +91,7 @@ import { DRIVER_REGISTRY } from './driver-catalog.js';
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
+import { setActiveFlashLiveAuth } from './flash-tool.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -1441,6 +1442,14 @@ export function authorizeHostAction(ctx, { action, impacts, deviceId, aliases = 
   if (scope?.level !== 'project' || typeof scope.projectKey !== 'string' || scope.projectKey === '') {
     return { ok: false, reason: 'token-scope-required', action, bound: false };
   }
+  // 活体核验：每次实际判定都从可信注册表现取令牌生命周期，撤销立即生效。
+  let live = null;
+  if (typeof ctx.liveAuthorize === 'function') {
+    live = ctx.liveAuthorize();
+    if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
+      return { ok: false, reason: 'authorization-revoked', action, bound: true };
+    }
+  }
   if (typeof deviceId !== 'string' || deviceId === '') {
     return { ok: false, reason: 'binding-unavailable', action, bound: false };
   }
@@ -1450,8 +1459,8 @@ export function authorizeHostAction(ctx, { action, impacts, deviceId, aliases = 
   }
   const result = authorizer.authorize({
     scope,
-    record: ctx.clientRecord,
-    clientId: ctx.clientId,
+    record: live?.record ?? ctx.clientRecord,
+    clientId: live?.clientId ?? ctx.clientId,
     deviceId,
     action,
     impacts,
@@ -1461,6 +1470,9 @@ export function authorizeHostAction(ctx, { action, impacts, deviceId, aliases = 
   if (result.ok !== true) return { ok: false, reason: result.reason, action, impacts, bound: true };
   return { ok: true, grant: result.grant, impacts: result.impacts, bound: true };
 }
+
+/** 活体鉴权回调的内部传递键（不进入任何对外契约/冻结 exec 形状）。 */
+export const FLASH_LIVE_AUTH = Symbol('flash.liveAuth');
 
 /** 烧录自动判定：项目级令牌 + 真实会话目标绑定 + 动作影响 + 有效期/撤权。 */
 function authorizeFlashGrant(ctx) {
@@ -1574,15 +1586,22 @@ async function runSerialFlash(ctx) {
       projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef,
       cleanupGrantRef: _cleanupGrantRef, ...flashParams
     } = ctx.params;
-    result = await tool.execute(flashParams, {
-      // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
-      scope: ctx.scope,
-      signal: ctx.signal,
-      // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
-      // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
-      operationId: ctx.operationId,
-      cancelRequested: ctx.cancelRequested,
-    });
+    const liveAuth = typeof ctx.beforeHardware === 'function' ? ctx.beforeHardware : null;
+    setActiveFlashLiveAuth(liveAuth);
+    try {
+      result = await tool.execute(flashParams, {
+        // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
+        scope: ctx.scope,
+        signal: ctx.signal,
+        // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
+        // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
+        operationId: ctx.operationId,
+        cancelRequested: ctx.cancelRequested,
+        ...(liveAuth === null ? {} : { [FLASH_LIVE_AUTH]: liveAuth }),
+      });
+    } finally {
+      setActiveFlashLiveAuth(null);
+    }
   } catch (error) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
@@ -2429,11 +2448,14 @@ export function createActionDispatcher({
   bindings = {},
   now = Date.now,
   operations = null,
-  controlAuthorizer = createControlAuthorizer(),
+  controlAuthorizer = null,
 } = {}) {
   if (clientRegistry === null || typeof clientRegistry?.authorize !== 'function') {
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
   }
+  const authorizer = controlAuthorizer
+    ?? services.controlAuthorizer
+    ?? createControlAuthorizer({ now });
   const rows = new Map(BOUND.map((row) => [row.action, row]));
   const shellRows = new Map(SHELL_BOUND);
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
@@ -2479,7 +2501,8 @@ export function createActionDispatcher({
     return changed ? { ...body, params: nextParams } : body;
   }
 
-  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null) => ({
+  let ctxRef = null;
+  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null) => (ctxRef = {
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
@@ -2495,15 +2518,29 @@ export function createActionDispatcher({
     services,
     bindings,
     now,
+    // 可信注册表活体查询：待执行/长等待操作在每次实际写或暂停前复核令牌生命周期。
+    liveAuthorize,
+    // 高影响动作在写入/暂停前的活体审计与令牌复核（内部槽，不进入冻结 exec 形状）。
+    beforeHardware: highImpact === null ? null : () => {
+      const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
+      if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
+        return { ok: false, reason: 'authorization-revoked' };
+      }
+      const auditProbe = ensureAuditWritable(services);
+      const auditReady = typeof auditProbe?.then === 'function' ? auditProbe : Promise.resolve(auditProbe);
+      return auditReady.then(() => ({ ok: true }), () => ({ ok: false, reason: 'audit-unavailable' }));
+    },
+    // 活体鉴权通过非枚举内部槽传给 flash-tool，不污染冻结的 exec 参数形状。
+    ...(typeof liveAuthorize === 'function' ? { flashAuth: () => authorizeFlashGrant(ctxRef) } : {}),
     // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
     // 上下文却没这个字段"的占位状态。
     operationId: operation.id,
     // 零人工审批：Host 自动判定的有效期/撤权记录（按主体隔离，仅内存，重启即失效）。
     // 请求体里的 grantRef / approved / full 等自报字段不进入判定。
-    controlAuthorizer,
+    controlAuthorizer: authorizer,
     controlPolicy: {
-      authorizer: controlAuthorizer,
-      revoked: () => controlAuthorizer?.isRevoked?.(scope, clientRecord, clientId) === true,
+      authorizer,
+      revoked: () => authorizer?.isRevoked?.(scope, clientRecord, clientId) === true,
     },
     signal: operation.signal,
     deadlineAt: operation.deadlineAt,
@@ -2532,6 +2569,14 @@ export function createActionDispatcher({
     const source = options !== null && typeof options === 'object' ? options : {};
     const { token } = source;
     const rawRequest = isPlainObject(body) ? body : {};
+    // 任一写/暂停前活体核验都从可信注册表现取令牌生命周期，绝不复用旧 ctx 快照。
+    const liveAuthorize = () => {
+      try {
+        return clientRegistry.authorize(token, hintOf(rawRequest.params));
+      } catch {
+        return null;
+      }
+    };
     const client = isPlainObject(rawRequest.client) ? rawRequest.client : {};
 
     // ① 令牌先于一切（含参数）：没有令牌的调用方不该从错误文案里读出参数规则。
@@ -2595,7 +2640,8 @@ export function createActionDispatcher({
 
     // ⑤c G4：高影响操作（烧录/擦除/复位、调试控制/连接）执行前确认审计可持久化；
     // 写盘失败必须拒绝新操作，不能先动硬件再补审计。
-    if (highImpactActionOf(request.action, request.params) !== null) {
+    const highImpact = highImpactActionOf(request.action, request.params);
+    if (highImpact !== null) {
       const auditProbe = ensureAuditWritable(services);
       const auditReady = typeof auditProbe?.then === 'function' ? await auditProbe : auditProbe;
       if (!auditReady) {
@@ -2669,7 +2715,7 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     try {
-      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId));
+      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }
@@ -2722,6 +2768,8 @@ export function createActionDispatcher({
 
   return {
     dispatch,
+    clientRegistry,
+    controlAuthorizer: authorizer,
     dispatchInternal,
     dispatchShell,
     dispatchDebug,

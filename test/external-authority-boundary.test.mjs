@@ -231,3 +231,76 @@ test('zero-approval direct path: serial + SSH + debug + flash with no UI and no 
   assert.equal(existsSync(legacyLedger), true, '历史审批文件不被清理');
   assert.equal(root.debugApproval, undefined, '零人工审批无 debug.approval 入口');
 });
+
+test('DOT-001: default probe enumeration passes authenticated ctx; injected listSerialPorts drives open/authorize boundaries', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'dot001-probes-'));
+  t.after(() => rm(home, { recursive: true, force: true }).catch(() => {}));
+  const ports = [
+    {
+      path: 'COM11', vendorId: '303A', productId: '1001', serialNumber: 'CC:68:C7:8D:B4:0C',
+    },
+    {
+      path: 'COM12', vendorId: '303A', productId: '1001', serialNumber: 'AA:BB:CC:DD:EE:02',
+    },
+  ];
+  const root = createHostServices({
+    env: { SKYLIGHT_HOME: home, SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_OPENOCD_PATH: process.execPath },
+    dataDir: join(home, 'data'),
+    logsDir: join(home, 'logs'),
+    warn: () => {},
+    now: () => T0,
+    debugListSerialPorts: async () => ports,
+    debugAdapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: { ...process.env, FAKE_OPENOCD_MODE: 'normal', FAKE_OPENOCD_MAC: 'CC:68:C7:8D:B4:0C' },
+        expectedSerial: 'CC:68:C7:8D:B4:0C', adapterSerial: 'CC:68:C7:8D:B4:0C',
+        requestTimeoutMs: 2000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      return { request: (r) => raw.request(r), close: () => raw.close(), stats: () => raw.stats(), output: () => raw.output(), diagnostics: () => raw.diagnostics() };
+    },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A }).token;
+  const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B }).token;
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: root, controlAuthorizer: root.controlAuthorizer });
+  const debugCall = (action, params, token) => dispatcher.dispatchDebug({
+    action, params: { projectKey: PROJECT_A, ...params }, client: { kind: 'mcp', pid: 1 },
+  }, { token });
+
+  // 默认枚举入口（不替换 enumerator，仅注入 listSerialPorts）返回已授权探针。
+  const probes = await debugCall('debug.session', { action: 'probes' }, tokenA);
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.failed, undefined, '默认枚举不得吞 ReferenceError');
+  assert.equal(probes.value.enumeration.state, 'connectable', JSON.stringify(probes.value.enumeration));
+  assert.equal(probes.value.enumeration.matched, 2);
+  assert.equal(probes.value.enumeration.authorized, 2);
+
+  // 真实默认枚举路径下，已认证探针可打开（且不再出现 probe-ref-not-found）。
+  const probeRef = 'usb-serial:COM11';
+  const opened = await debugCall('debug.session', {
+    action: 'open', requestId: 'dot001-open', deviceRef: 'esp32s3:CC:68:C7:8D:B4:0C',
+    probeRef, profileRef: 'esp32s3',
+  }, tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  t.after(() => debugCall('debug.session', {
+    action: 'close', devSessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation, reason: 'dot001-close',
+  }, tokenA));
+
+  // 无项目授权 / 跨项目令牌不能打开该探针。
+  const noAuth = await debugCall('debug.session', {
+    action: 'open', requestId: 'dot001-noauth', deviceRef: 'esp32s3:AA:BB:CC:DD:EE:02',
+    probeRef: 'usb-serial:COM12', profileRef: 'esp32s3',
+  }, clients.rootToken);
+  assert.equal(noAuth.ok, false);
+  assert.equal(noAuth.error.code, 'session/scope-required');
+  const cross = await debugCall('debug.session', {
+    action: 'open', requestId: 'dot001-cross', deviceRef: 'esp32s3:AA:BB:CC:DD:EE:02',
+    probeRef: 'usb-serial:COM12', profileRef: 'esp32s3',
+  }, tokenB);
+  assert.equal(cross.ok, false);
+  assert.equal(cross.error.code, 'session/scope-required', JSON.stringify(cross));
+});

@@ -508,14 +508,61 @@ test('G4 flash：显式 grant 与令牌双校验（缺/错/过期/错项目/错�
   assert.equal(h.calls.length, 1, '以上所有拒绝均不得调用烧录工具/启动进程');
 
   // 拒绝审计：HostAuditLog 落 blocked 行 + 白名单 grantResult/reason（不含宿主路径）。
-  const auditDoc = existsSync(join(h.dataDir, 'host-audit.json'))
-    ? JSON.parse(readFileSync(join(h.dataDir, 'host-audit.json'), 'utf8'))
-    : { entries: [] };
+  await h.root.audit.ensureWritable();
+  const auditDoc = JSON.parse(readFileSync(join(h.dataDir, 'host-audit.json'), 'utf8'));
   const blocked = auditDoc.entries.filter((entry) => entry.action === 'serial.flash' && entry.outcome === 'blocked');
-  assert.ok(blocked.length >= 0, '拒绝路径不转待审且零副作用');
+  assert.ok(blocked.length >= 2, `预期多次拒绝都有审计，实际 ${blocked.length}`);
+  assert.ok(blocked.some((entry) => entry.details.reason === 'flash-authorization-revoked' && entry.details.grantResult === 'authorization-revoked'));
+  assert.ok(blocked.every((entry) => entry.code === 'session/scope-required'));
+  assert.equal(JSON.stringify(blocked).includes(h.workDir), false);
 
   const deniedOp = h.harness.dispatcher.operationOf('op-g4-missing');
   assert.equal(deniedOp, null);
+});
+
+test('DOT-003: real path audit storage failure blocks high-impact actions on every platform', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot003-audit-'));
+  tempDirs.push(workDir);
+  const dataDir = join(workDir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const failingFs = {
+    readFile: async () => '{"version":1,"entries":[]}',
+    writeFile: async () => { throw new Error('disk full'); },
+    mkdir: async () => {},
+    rename: async () => { throw new Error('disk full'); },
+    unlink: async () => {},
+    stat: async () => ({ mode: 0o600 }),
+    chmod: async () => {},
+    lstat: async () => ({ mode: 0o600, isDirectory: () => true }),
+    open: async () => { throw new Error('disk full'); },
+  };
+  const root = createHostServices({
+    env: {},
+    dataDir,
+    logsDir: join(workDir, 'logs'),
+    warn: () => {},
+    now: () => T0,
+    fileSystem: failingFs,
+    catalog: { list: async () => [{ stableId: 'A', path: 'COM7', pnpId: 'A' }] },
+    transportFactory: fakeSerialTransport,
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const harness = actionHarness({ services: root, clients, now: () => T0, controlAuthorizer: root.controlAuthorizer });
+  const tokenA = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
+  const opened = await harness.call('serial.open', { projectKey: PROJECT_A, path: 'COM7', stableId: 'A', baudRate: 115200 }, { token: tokenA });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const calls = [];
+  root.flash.execute = async (params) => { calls.push(params); return { ok: true }; };
+  const result = await harness.dispatcher.dispatch({
+    action: 'serial.flash',
+    params: { projectKey: PROJECT_A, action: 'erase', devSessionId: opened.value.session.id },
+    client: { kind: 'cli', pid: 1 },
+  }, { token: tokenA });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'host/internal', JSON.stringify(result));
+  assert.equal(result.error.details.reason, 'audit-unavailable');
+  assert.equal(calls.length, 0, '真实路径 store 写失败时零危险进程');
 });
 
 test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operationId；unknown 结果不自动重试且可投影', async (t) => {
