@@ -38,6 +38,7 @@ import {
 import { TIMELINE_EVENT_KINDS, TIMELINE_VALIDITY_STATES } from '../host/device-timeline.js';
 import { EVIDENCE_REF_KINDS, normalizeEvidenceRef } from '../host/devsession-contract.js';
 import {
+  P5_MAINTENANCE_DIR,
   P5_MAINTENANCE_LOCK_FILE,
   P5MaintenanceLockError,
   acquireP5MaintenanceLock as acquireSharedP5MaintenanceLock,
@@ -62,7 +63,7 @@ const LEGACY_TERMINAL_ARCHIVE_FILE = 'terminal-archives.json';
 const UNCATEGORIZED_KEY = 'uncategorized';
 const LEGACY_DEFAULT_KEY = 'io-workbench-default';
 const CONFIRMED_IDENTITY_EVIDENCE = new Set(['device-identity', 'board-id']);
-const EXCLUDED_COLD_SUBDIRS = new Set(['cold-backup', P5_MIGRATION_DIR, '.storage-staging']);
+const EXCLUDED_COLD_SUBDIRS = new Set(['cold-backup', P5_MIGRATION_DIR, P5_MAINTENANCE_DIR, '.storage-staging']);
 const SHA256_RE = /^[0-9a-f]{64}$/;
 
 export class P5MigrationError extends Error {

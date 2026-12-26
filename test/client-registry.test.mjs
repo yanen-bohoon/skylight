@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import {
   ClientRegistry,
   clientTokenOf,
@@ -67,8 +67,8 @@ test('token: root token is 43 base64url chars and never persisted outside the di
   const pid = process.pid;
   const host = await createMainHost({
     directory,
-    dataDir: join(directory, '.absent-data'),
-    logsDir: join(directory, '.absent-logs'),
+    dataDir: join(dirname(directory), '.absent-data'),
+    logsDir: join(dirname(directory), '.absent-logs'),
     token: rootToken,
     acquire: async () => ({ ok: true, mode: 'spawn' }),
     listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),

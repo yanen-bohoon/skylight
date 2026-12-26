@@ -14,7 +14,6 @@ import {
   P5_HISTORY_FILENAME,
   P5_MANIFEST_FILE,
   P5_MARKER_FILE,
-  P5_MAINTENANCE_LOCK_FILE,
   P5_MIGRATION_DIR,
   P5_PHASE,
   cleanupExpiredColdBackups,
@@ -33,7 +32,7 @@ import { HostAuditLog } from '../host/host-audit.js';
 import { DeviceTimelineStore } from '../host/device-timeline.js';
 import { FlashRecordStore } from '../host/flash-records.js';
 import { DeviceEvidenceService } from '../host/device-evidence.js';
-import { JsonFileDocumentStore, createSshStorage, p5MaintenanceStatus } from '../host/ssh-storage.js';
+import { JsonFileDocumentStore, acquireP5MaintenanceLock, createSshStorage, isP5MaintenanceLockHeld, p5MaintenanceLockPath, p5MaintenanceStatus } from '../host/ssh-storage.js';
 import { createMainHost } from '../app/main.mjs';
 import { resolveHostDirectory, resolveLockPaths } from '../app/announce.mjs';
 
@@ -839,7 +838,8 @@ test('migration P5 P1-b: interrupted switch blocks production writes; concurrent
   ]);
   assert.deepEqual(results.map((result) => result.status).sort(), ['committed', 'noop']);
   assert.equal(existsSync(join(conc.sshDir, P5_MARKER_FILE)), true);
-  assert.equal(existsSync(join(conc.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false, '完成后维护锁释放');
+  assert.equal(existsSync(p5MaintenanceLockPath(conc.sshDir)), true, '常驻锁文件保留');
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: conc.sshDir }), false, '完成后维护锁释放');
   assert.equal(JSON.parse(await readFile(join(conc.sshDir, 'flash-records.json'), 'utf8')).records.length, 1);
 
   // 3) 快照缺失：读/写/续跑/回滚全部保持阻断，不回落半成品。
@@ -893,7 +893,8 @@ test('migration P5 P1-b: active host lock refuses migration without touching sto
   );
   assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
   assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
-  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false, '被拒迁移不得残留维护锁');
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true, '常驻锁文件保留');
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), false, '被拒迁移不得残留维护锁持有');
 });
 
 test('migration P5 P1-b: host startup refuses while P5 maintenance mode is active', async (t) => {
@@ -953,11 +954,8 @@ test('migration P5 P1-a round2: in-flight production write holds maintenance loc
   };
   const writePromise = storage.hostAudit.write({ version: 1, entries: [...before.entries, extra] });
   await renameEntered;
-  assert.equal(
-    existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)),
-    true,
-    '在途生产写必须持有维护锁直到 rename 完成',
-  );
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true);
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), true, '在途生产写必须持有维护锁直到 rename 完成');
   const migrationPromise = runP5Migration({
     dataDir: paths.dataDir,
     sshDir: paths.sshDir,
@@ -982,7 +980,8 @@ test('migration P5 P1-a round2: in-flight production write holds maintenance loc
   assert.equal(auditDoc.entries.length, 2, '迁移必须基于已完成的在途写快照，不得丢行');
   assert.equal(auditDoc.entries.some((entry) => entry.sessionId === 'prod-inflight'), true);
   assert.equal((await storage.hostAudit.read()).entries.length, 2);
-  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true);
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), false);
 });
 
 test('migration P5 P1-a round2: production write is rejected while migration holds maintenance lock', async (t) => {
@@ -1006,7 +1005,8 @@ test('migration P5 P1-a round2: production write is rejected while migration hol
     },
   });
   await locked;
-  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), true);
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true);
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), true);
   const storage = createSshStorage({ dataDir: paths.sshDir });
   const before = await storage.hostAudit.read();
   const extra = { ...before.entries[0], at: 1_800_000_000_199, sessionId: 'prod-while-locked' };
@@ -1040,7 +1040,8 @@ test('migration P5 P1-b round2: real CLI rejects active Host lock under custom S
   assert.match(result.stderr, /host-active/);
   assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false, '被拒 CLI 不得写出完成标记');
   assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
-  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true);
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), false);
 });
 
 test('migration P5 P1-b round2: real CLI rejects active Host lock under default storage root', async (t) => {
@@ -1063,7 +1064,8 @@ test('migration P5 P1-b round2: real CLI rejects active Host lock under default 
   assert.match(result.stderr, /host-active/);
   assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
   assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
-  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true);
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), false);
 });
 
 test('migration P5 P1-b round2: rollback acquires maintenance lock and refuses active Host; live migration lock stays intact', async (t) => {
@@ -1089,7 +1091,8 @@ test('migration P5 P1-b round2: rollback acquires maintenance lock and refuses a
   assert.equal(blocked.reason, 'host-active');
   assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), true, '活跃 Host 时不得撤销标记');
   assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(committedTimeline), true);
-  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false, '回滚不得残留自己的锁');
+  assert.equal(existsSync(p5MaintenanceLockPath(paths.sshDir)), true, '常驻锁文件保留');
+  assert.equal(await isP5MaintenanceLockHeld({ sshDir: paths.sshDir }), false, '回滚不得残留自己的锁持有');
   await rm(hostLockFile, { force: true });
   const rolled = await rollbackP5Migration({ sshDir: paths.sshDir, postSwitchSmokeOk: false });
   assert.equal(rolled.rolledBack, true);
@@ -1098,18 +1101,22 @@ test('migration P5 P1-b round2: rollback acquires maintenance lock and refuses a
   // 另一个活迁移持锁时：回滚必须拒绝且不得删除/覆盖对方的锁。
   const lockedPaths = await workspace(t);
   await seedLegacyStorage(lockedPaths);
-  const liveLockPath = join(lockedPaths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
-  const liveLockText = JSON.stringify({
-    version: 1, pid: process.pid, token: 'live-migration-token', startedAt: Date.now(), kind: 'migration',
+  const liveLock = await acquireP5MaintenanceLock({
+    sshDir: lockedPaths.sshDir, kind: 'migration', waitMs: 1000, pollMs: 5,
   });
-  await mkdir(dirname(liveLockPath), { recursive: true });
-  await writeFile(liveLockPath, liveLockText, 'utf8');
-  const busy = await rollbackP5Migration({ sshDir: lockedPaths.sshDir, postSwitchSmokeOk: false });
-  assert.equal(busy.allowed, false);
-  assert.equal(busy.rolledBack, false);
-  assert.equal(busy.reason, 'migration-busy');
-  assert.equal(existsSync(liveLockPath), true);
-  assert.equal(await readFile(liveLockPath, 'utf8'), liveLockText, '回滚不得删除或覆盖活迁移锁');
+  const liveLockPath = p5MaintenanceLockPath(lockedPaths.sshDir);
+  const liveLockText = await readFile(liveLockPath, 'utf8');
+  try {
+    const busy = await rollbackP5Migration({ sshDir: lockedPaths.sshDir, postSwitchSmokeOk: false });
+    assert.equal(busy.allowed, false);
+    assert.equal(busy.rolledBack, false);
+    assert.equal(busy.reason, 'migration-busy');
+    assert.equal(existsSync(liveLockPath), true);
+    assert.equal(await readFile(liveLockPath, 'utf8'), liveLockText, '回滚不得删除或覆盖活迁移锁');
+    assert.equal(await isP5MaintenanceLockHeld({ sshDir: lockedPaths.sshDir }), true, '回滚不得释放活迁移锁');
+  } finally {
+    await liveLock.release();
+  }
 });
 
 test('migration P5 P1-b round2: process-level Host startup and migration are mutually exclusive on maintenance lock', async (t) => {
@@ -1203,7 +1210,8 @@ test('migration P5 P1-b round2: process-level Host startup and migration are mut
   let hostA2 = null;
   try {
     await waitFor(() => migA.output().includes('MIGRATION_LOCKED'));
-    assert.equal(existsSync(join(a.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), true);
+    assert.equal(existsSync(p5MaintenanceLockPath(a.sshDir)), true);
+    assert.equal(await isP5MaintenanceLockHeld({ sshDir: a.sshDir }), true);
     assert.equal(existsSync(join(a.sshDir, P5_MARKER_FILE)), false);
     hostA = spawnNodeScript(hostScript, {
       HOST_DIRECTORY: a.dataDir,
@@ -1260,7 +1268,8 @@ test('migration P5 P1-b round2: process-level Host startup and migration are mut
   let migB = null;
   try {
     await waitFor(() => hostB.output().includes('HOST_LISTEN_PAUSED'));
-    assert.equal(existsSync(join(b.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), true, 'Host 启动必须实际持有维护锁');
+    assert.equal(existsSync(p5MaintenanceLockPath(b.sshDir)), true);
+    assert.equal(await isP5MaintenanceLockHeld({ sshDir: b.sshDir }), true, 'Host 启动必须实际持有维护锁');
     assert.equal(existsSync(join(b.dataDir, 'host.lock.json')), false, 'listen 前尚未写 host.lock.json');
     migB = spawnNodeScript(migrationScript, {
       MIGRATION_DATA_DIR: b.dataDir,
@@ -1280,7 +1289,8 @@ test('migration P5 P1-b round2: process-level Host startup and migration are mut
     assert.match(migB.output(), /"reason":"host-active"/);
     assert.equal(existsSync(join(b.sshDir, P5_MARKER_FILE)), false);
     assert.equal((await readFile(join(b.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
-    assert.equal(existsSync(join(b.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false);
+    assert.equal(existsSync(p5MaintenanceLockPath(b.sshDir)), true, '常驻锁文件保留');
+    assert.equal(await isP5MaintenanceLockHeld({ sshDir: b.sshDir }), false, '迁移被拒后不得残留维护锁持有');
     await writeFile(hostExitB, 'exit', 'utf8');
     const hostExit = await hostB.exited;
     assert.equal(hostExit.code, 0, `host failed: ${hostB.errors()} ${hostB.output()}`);
