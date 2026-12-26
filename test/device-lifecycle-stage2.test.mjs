@@ -288,6 +288,7 @@ test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 →
     await rm(dir, { recursive: true, force: true });
   });
   const scope = resolveScope({ level: 'project', projectKey: 'proj-s201' });
+  const realSetTimeout = globalThis.setTimeout;
   // 先用真实时钟打开在线会话，再切虚拟时钟模拟深睡离线与 300s 后重连，避免扫描器在虚拟时钟下打开竞态。
   const session = await service.open({
     path: 'COM7', stableId: 'A', baudRate: 115200, projectKey: 'proj-s201', scope,
@@ -325,14 +326,23 @@ test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 →
 
   const startedAt = Date.now();
   let shown = false;
+  let cleared = false;
   for (let index = 0; index < 4000 && result === null && failure === null; index += 1) {
     const elapsed = Date.now() - startedAt;
     if (!shown && elapsed >= 300000) {
       catalog.ports = [pnp('A', 'COM9')];
       shown = true;
     }
+    if (!cleared && elapsed >= 303000) {
+      catalog.ports = [];
+      cleared = true;
+    }
     mock.timers.tick(100);
     await new Promise((resolve) => setImmediate(resolve));
+    // 在线窗口内让真实事件循环排空异步发现/打开，避免虚拟时钟先越过 3s 窗口。
+    if (elapsed >= 300000 && elapsed < 303000) {
+      await new Promise((resolve) => realSetTimeout(resolve, 2));
+    }
   }
   await pending;
   assert.equal(failure, null, failure?.stack);
@@ -353,7 +363,7 @@ test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 →
   assert.deepEqual(writes[0].args.slice(writeOffset, writeOffset + 3), ['write_flash', '0x10000', firmwarePath]);
   assert.equal(writes[0].args[writes[0].args.indexOf('--port') + 1], 'COM9');
   const writeElapsed = writes[0].at - BASE;
-  assert.ok(writeElapsed >= 300000 && writeElapsed < 330000, `烧录必须在深睡 300s 后、等待窗口内发生，实际虚拟时刻 ${writeElapsed}ms`);
+  assert.ok(writeElapsed >= 300000 && writeElapsed < 303000, `烧录必须发生在深睡 300s 后的 3s 在线窗口内，实际虚拟时刻 ${writeElapsed}ms`);
   assert.equal(result.reset?.applied, true);
   assert.equal(result.bootLog?.armOrder, 'before-reset');
   assert.ok(result.bootLog?.lines?.some((line) => /RX ready/.test(line.text)), '启动日志捕获到启动行');
