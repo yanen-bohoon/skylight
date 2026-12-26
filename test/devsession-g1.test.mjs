@@ -44,7 +44,7 @@ import {
 import { SessionRegistry } from '../host/session-registry.js';
 import { DEV_SESSION_MODEL_VERSION as PROTOCOL_MODEL_VERSION, PROTOCOL_VERSION } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { waitForHost } from '../app/launch.mjs';
@@ -363,9 +363,7 @@ test('G1 handshake: cross-version Host/shell pairing is rejected (both protocol 
   assert.equal(probed, 0, 'mismatch must be rejected before /health');
 });
 
-test('G1 handshake: Rune shell source pins the same protocol/model version and rejects discovery drift', {
-  skip: (!existsSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'deliverables/rune-prototype/app/src/host_lifecycle.rs')) || !existsSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'deliverables/rune-prototype/scripts/b2-fake-host.mjs'))) && 'Rune 源码与假 Host 只在 split/c-rune-ci 层提供',
-}, () => {
+test('G1 handshake: Rune shell source pins the same protocol/model version and rejects discovery drift', () => {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const lifecycle = readFileSync(path.join(root, 'deliverables/rune-prototype/app/src/host_lifecycle.rs'), 'utf8');
   assert.match(lifecycle, /const PROTOCOL_VERSION: u64 = 3;/);

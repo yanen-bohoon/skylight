@@ -158,3 +158,32 @@ jobs:
           out="$RUNNER_TEMP/mcp-budget.json"
           node scripts/debug-five/budget.mjs --json > "$out"
           node -e "const fs=require('fs'); const r=JSON.parse(fs.readFileSync(process.argv[1],'utf8')); if(typeof r.totalBytes!=='number'||typeof r.limitBytes!=='number'){console.error('budget output missing numeric totalBytes/limitBytes'); process.exit(1);} if(r.tools!==17){console.error('unexpected MCP tool count:',r.tools,'!= 17'); process.exit(1);} if(!(r.totalBytes<=r.limitBytes)){console.error('MCP budget exceeded:',r.totalBytes,'>',r.limitBytes); process.exit(1);} console.log('MCP budget ok:',r.totalBytes,'<=',r.limitBytes,'tools=',r.tools);" "$out"
+
+  rune-cargo-test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Verify cargo is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cargo
+          cargo --version
+          rustc --version
+      - name: Prepare pinned Rune dependency snapshot
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f deliverables/rune-prototype/app/Cargo.toml
+          rune_dir="deliverables/rune-prototype/.rune"
+          rm -rf "$rune_dir"
+          git init "$rune_dir"
+          git -C "$rune_dir" fetch --depth 1 https://github.com/anomalyco/rune.git 7fca48d6336c57deee185f34d11bdedbe36d8d48
+          git -C "$rune_dir" checkout --detach FETCH_HEAD
+          test -s "$rune_dir/crates/rune/Cargo.toml"
+      - name: Run Rune cargo tests
+        shell: bash
+        run: cargo test --manifest-path deliverables/rune-prototype/app/Cargo.toml

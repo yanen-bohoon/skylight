@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SerialLogService } from '../host/serial-service.js';
@@ -561,9 +561,7 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId�
   }
 });
 
-test('Rune 契约：创建/详情/请求不再发送 presencePolicy/strict/intermittent/autoReconnect', {
-  skip: !existsSync(path.join(ROOT, 'deliverables/rune-prototype/app/src/main.rs')) && 'Rune 源码只在 split/c-rune-ci 层提供',
-}, () => {
+test('Rune 契约：创建/详情/请求不再发送 presencePolicy/strict/intermittent/autoReconnect', () => {
   const read = (name) => readFileSync(path.join(ROOT, 'deliverables/rune-prototype/app/src', name), 'utf8');
   const files = ['display.rs', 'host_source.rs', 'main.rs', 'observe.rs', 'serial.rs'];
   const codeToken = /(?:presencePolicy|autoReconnect|intermittent|strict)\s*[:=]|"(?:presencePolicy|autoReconnect|intermittent|strict)"/;

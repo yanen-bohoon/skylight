@@ -81,9 +81,7 @@ function toWindowsPath(target) {
   return converted.status === 0 ? converted.stdout.trim() : target;
 }
 
-test('host-isolated.ps1 纯字符串单测：p4 与 p4-other 精确匹配（不启 Host 进程）', {
-  skip: !existsSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'deliverables/rune-prototype/scripts/host-isolated.ps1')) && 'Rune 脚本只在 split/c-rune-ci 层提供',
-}, () => {
+test('host-isolated.ps1 纯字符串单测：p4 与 p4-other 精确匹配（不启 Host 进程）', () => {
   const ps = findPowerShell();
   assert.ok(ps !== null, '找不到 PowerShell，无法运行 host-isolated.ps1 -Action selftest');
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
