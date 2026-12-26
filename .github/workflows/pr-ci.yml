@@ -2,7 +2,7 @@ name: PR CI
 
 on:
   pull_request:
-    branches: [main, split/a-base, split/b-devsession]
+    branches: [main, devsession-stage2, split/a-base, split/b-devsession]
 
 permissions:
   contents: read
@@ -27,8 +27,10 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24.x'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
       - name: Install dependencies
-        run: npm ci --ignore-scripts --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
       - name: Check whitespace diff
         shell: bash
         run: |
@@ -45,7 +47,20 @@ jobs:
           node scripts/ci/check-required-files.mjs
       - name: Run full test suite
         shell: bash
-        run: npm test
+        run: |
+          set -uo pipefail
+          log="$RUNNER_TEMP/npm-test.log"
+          npm test > "$log" 2>&1
+          status=$?
+          cat "$log"
+          if [ "$status" -ne 0 ]; then
+            if [ ! -s scripts/ci/classify-failures.mjs ]; then
+              echo "::error::failure classifier script missing; refusing to skip triage" >&2
+            else
+              node scripts/ci/classify-failures.mjs --log "$log" --rerun || echo "::warning::failure triage reported actionable failures" >&2
+            fi
+            exit "$status"
+          fi
       - name: Run explicit critical domain regressions
         shell: bash
         run: |
@@ -99,6 +114,201 @@ jobs:
         shell: bash
         run: npm run test:debug-five
 
+  repository-governance:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+      - name: Verify governance and guard scripts exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          required=(
+            scripts/ci/repository-governance.mjs
+            scripts/ci/check-governance.mjs
+            scripts/ci/check-test-integrity.mjs
+            scripts/ci/classify-failures.mjs
+            scripts/ci/known-baselines.json
+            scripts/ci/check-requirements.mjs
+            scripts/ci/requirements-map.mjs
+            scripts/ci/requirements-map.json
+            scripts/security/scan-secrets.mjs
+          )
+          for file in "${required[@]}"; do
+            if ! test -s "$file"; then
+              echo "::error::governance/guard script missing or empty: $file" >&2
+              exit 1
+            fi
+          done
+          echo "verified ${#required[@]} governance/guard files"
+      - name: Check repository governance against PR baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/ci/check-governance.mjs
+          node scripts/ci/check-governance.mjs \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+      - name: Check test integrity against PR baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/ci/check-test-integrity.mjs
+          node scripts/ci/check-test-integrity.mjs \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+      - name: Scan PR diff for secrets and device/log leaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/security/scan-secrets.mjs
+          node scripts/security/scan-secrets.mjs \
+            --base "${{ github.event.pull_request.base.sha }}" \
+            --head "${{ github.event.pull_request.head.sha }}"
+      - name: Run governance, integrity, secret-scan and triage tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test --test-isolation=none \
+            test/repository-governance.test.mjs \
+            test/test-integrity.test.mjs \
+            test/secret-scan.test.mjs \
+            test/failure-classification.test.mjs \
+            test/requirements-traceability.test.mjs
+
+  requirements-and-baseline:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Enforce requirement-to-acceptance traceability gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/ci/check-requirements.mjs
+          test -s scripts/ci/requirements-map.json
+          node scripts/ci/check-requirements.mjs --run
+
+  resource-baseline:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.x'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      - name: Enforce reproducible resource performance baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/perf/resource-baseline.mjs
+          test -s scripts/perf/baseline.json
+          node scripts/perf/resource-baseline.mjs
+
+  rune-windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24.15.0'
+          cache: 'npm'
+          cache-dependency-path: package-lock.json
+      - name: Cache Rune cargo dependencies and release target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            D:/rune-target
+          key: ${{ runner.os }}-rune-release-target-${{ hashFiles('deliverables/rune-prototype/app/Cargo.lock', 'deliverables/rune-prototype/app/Cargo.toml', 'deliverables/rune-prototype/scripts/dx12/prepare.ps1') }}
+          restore-keys: |
+            ${{ runner.os }}-rune-release-target-
+      - name: Verify cargo and pinned Node runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo --version
+          rustc --version
+          node --version
+          $nodeDir = Split-Path -Parent (Get-Command node).Source
+          if (-not (Test-Path (Join-Path $nodeDir 'node.exe'))) { throw "node.exe missing in $nodeDir" }
+          if (-not (Test-Path (Join-Path $nodeDir 'LICENSE'))) { throw "Node LICENSE missing in $nodeDir" }
+          node -e "const c=require('crypto'),fs=require('fs'); const h=c.createHash('sha256').update(fs.readFileSync(process.execPath)).digest('hex'); if(h!=='3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5'){console.error('node.exe sha256 mismatch',h); process.exit(1);}"
+      - name: Prepare pinned Rune source checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f deliverables/rune-prototype/app/Cargo.toml
+          rune_src="$RUNNER_TEMP/rune-vendor"
+          rm -rf "$rune_src"
+          git init "$rune_src"
+          git -C "$rune_src" fetch --depth 1 https://github.com/anomalyco/rune.git 7fca48d6336c57deee185f34d11bdedbe36d8d48
+          git -C "$rune_src" checkout --detach FETCH_HEAD
+          test -s "$rune_src/crates/rune/Cargo.toml"
+      - name: Build Rune Windows release package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nodeDir = Split-Path -Parent (Get-Command node).Source
+          $outRoot = Join-Path $env:RUNNER_TEMP 'rune-release'
+          $runeSource = Join-Path $env:RUNNER_TEMP 'rune-vendor'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1 `
+            -OutRoot $outRoot -TargetDir 'D:\rune-target' -NodeRuntime $nodeDir -RuneSource $runeSource
+          if ($LASTEXITCODE -ne 0) { throw "b7-build-release failed with exit code $LASTEXITCODE" }
+          Get-Content (Join-Path $outRoot 'b7-build.json') -Raw
+      - name: Validate release package resources
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s scripts/ci/validate-release-package.mjs
+          build_json="$RUNNER_TEMP/rune-release/b7-build.json"
+          test -s "$build_json"
+          node scripts/ci/validate-release-package.mjs \
+            --from-build-json "$build_json" \
+            --repo . \
+            --expected-head "${{ github.sha }}"
+      - name: Upload restricted release artifact
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882 # v4.4.3
+        with:
+          name: skylight-windows-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rune-release
+          retention-days: 7
+          if-no-files-found: error
+
   mcp-budget:
     runs-on: windows-latest
     timeout-minutes: 10
@@ -125,6 +335,16 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - name: Cache Rune cargo dependencies and test target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            deliverables/rune-prototype/app/target
+          key: ${{ runner.os }}-rune-cargo-test-${{ hashFiles('deliverables/rune-prototype/app/Cargo.lock', 'deliverables/rune-prototype/app/Cargo.toml', 'deliverables/rune-prototype/scripts/dx12/prepare.ps1') }}
+          restore-keys: |
+            ${{ runner.os }}-rune-cargo-test-
       - name: Verify cargo is available
         shell: bash
         run: |

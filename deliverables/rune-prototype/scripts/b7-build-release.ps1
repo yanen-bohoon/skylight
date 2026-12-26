@@ -3,6 +3,7 @@
   [string]$PackageName = '',
   [string]$TargetDir = 'D:\rune-target',
   [string]$NodeRuntime = '',
+  [string]$RuneSource = 'D:\rune-vendor',
   [string]$Cargo = '',
   [string]$Npm = 'npm.cmd',
   [switch]$SkipBuild
@@ -43,7 +44,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $NodeRuntime 'node.exe') -PathType L
 
 $buildStarted = Get-Date
 if (-not $SkipBuild) {
-  & (Join-Path $PSScriptRoot 'dx12/prepare.ps1')
+  & (Join-Path $PSScriptRoot 'dx12/prepare.ps1') -Source $RuneSource
   Push-Location $appDir
   try {
     & $Cargo build --release --target-dir $TargetDir
@@ -64,6 +65,7 @@ $payload = Join-Path $packageRoot 'payload'
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
 
 Copy-Item -LiteralPath $exeSource -Destination (Join-Path $payload $exeName)
+$exeSha = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $payload $exeName)).Hash.ToLower()
 foreach ($dir in @('app', 'host', 'mcp')) {
   Copy-Item -LiteralPath (Join-Path $repo $dir) -Destination (Join-Path $payload $dir) -Recurse -Force
 }
@@ -128,6 +130,7 @@ $payloadPkg = [ordered]@{
   description = $repoPkg.description
   type = 'module'
   main = 'app/main.mjs'
+  dependencies = $repoPkg.dependencies
 }
 $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 [IO.File]::WriteAllText((Join-Path $payload 'package.json'), ($payloadPkg | ConvertTo-Json -Depth 4), $utf8)
@@ -175,6 +178,7 @@ $manifest = [ordered]@{
   nodeExeSha256 = $nodeSha
   nodeLicenseSha256 = $licenseSha
   exeName = $exeName
+  exeSha256 = $exeSha
   files = $entries.ToArray()
   fileCount = $entries.Count
   totalBytes = $totalBytes
@@ -190,7 +194,7 @@ $result = [ordered]@{
   fileCount = $entries.Count
   totalBytes = $totalBytes
   exe = (Join-Path $payload $exeName)
-  exeSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $payload $exeName)).Hash.ToLower()
+  exeSha256 = $exeSha
   nodeVersion = $nodeVersion
   nodeExeSha256 = $nodeSha
   productionModules = $productionModules

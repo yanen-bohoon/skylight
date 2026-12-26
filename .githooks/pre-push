@@ -1,0 +1,9 @@
+#!/bin/sh
+# 推送前敏感信息检查：命中时只输出规则名+文件:行号并阻止推送。
+set -eu
+repo_root=$(git rev-parse --show-toplevel)
+if [ ! -s "$repo_root/scripts/security/scan-secrets.mjs" ]; then
+  echo "secret-scan: scripts/security/scan-secrets.mjs 缺失，拒绝静默跳过推送检查" >&2
+  exit 1
+fi
+exec node "$repo_root/scripts/security/scan-secrets.mjs" --pre-push

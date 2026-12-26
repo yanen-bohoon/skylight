@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "baselines": [
+    {
+      "id": "wsl-p4-sock-path",
+      "patterns": ["host-isolation\\.test\\.mjs|createMainHost: 隔离实例照常拿锁", "\\.p4\\.sock|\\.p4\\$"],
+      "reason": "WSL/Linux 下隔离实例 socket 为 POSIX 路径带 .p4.sock 后缀；Windows 命名管道语义不同（既有基线，非产品回归）"
+    }
+  ]
+}
