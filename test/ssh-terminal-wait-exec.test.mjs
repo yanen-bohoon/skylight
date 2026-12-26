@@ -419,10 +419,16 @@ async function createActionHarness({ cols = 80, rows = 24 } = {}) {
   const session = await service.openSshTerminal({ host: 'buildbox.example', user: 'dev', cols, rows });
   const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 13 + 7) & 0xff)).toString('base64url');
   const clients = new ClientRegistry({ rootToken });
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；会话直接开在默认项目。
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service, guard } });
   const call = (action, params) => dispatcher.dispatch(
-    { action, params, client: { kind: 'mcp', pid: 4242, name: 'u17-agent' } },
-    { token: rootToken },
+    {
+      action,
+      params: { ...params, projectKey: 'uncategorized' },
+      client: { kind: 'mcp', pid: 4242, name: 'u17-agent' },
+    },
+    { token: mcpToken },
   );
   return { fake, service, session, transport: fake.transports[0], call };
 }

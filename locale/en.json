@@ -1,7 +1,6 @@
 {
   "meta": {
-    "title": "dsh-pane",
-    "description": "Every device operation, in plain sight — serial and SSH live inside DSH, with AI and human operating as equals.",
-    "detail": "docs/DETAIL.md"
+    "title": "Skylight",
+    "description": "Skylight: every device operation, in plain sight — serial and SSH in one standalone workbench, with AI and human operating as equals."
   }
 }

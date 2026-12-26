@@ -10,7 +10,8 @@ import { PassThrough } from 'node:stream';
 import { discoveryFileName } from '../app/announce.mjs';
 import { TOOLS, mcpErrorCode } from '../host/mcp-face.js';
 import { PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
-import { createHostLink, createStdioServer, probeLiveHost, resolveAgent, resolveProject } from '../mcp/proxy.mjs';
+import { createHostLink, createStdioServer, probeLiveHost, resolveAgent, projectOf } from '../mcp/proxy.mjs';
+import * as proxyModule from '../mcp/proxy.mjs';
 
 /**
  * U20：stdio 代理；U22：代理身份与项目级令牌。
@@ -36,9 +37,10 @@ const ROOT_TOKEN = token43(9);
  * 只认发出去的那把（拿 root token 直连会被拒——U22 要的正是这条）。`restart()` 是主机重启的
  * 替身：root token 换掉、已发的项目级令牌全部失效（§4.1）。
  */
-async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN } = {}) {
+async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN, registerGate = null } = {}) {
   const health = { pid, state: 'running', protocol: PROTOCOL_VERSION };
   const actions = [];
+  const mcpCalls = [];
   const registers = [];
   const issued = [];
   const expired = new Set();
@@ -74,16 +76,41 @@ async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN } = {})
     }
     if (request.method === 'POST' && url.pathname === '/client/register') {
       onBody(request, (body) => {
+        void (async () => {
+          const token = request.headers[TOKEN_HEADER];
+          registers.push({ token, body });
+          if (body === null || token !== root || expired.has(token)) {
+            unauthorized(response);
+            return;
+          }
+          // §5.4.3：kind:'mcp' 必须显式给合法项目键（缺省不再落 uncategorized）。
+          if (body.kind === 'mcp' && (typeof body.project !== 'string' || body.project.trim() === '')) {
+            send(response, 400, {
+              ok: false,
+              error: { code: 'session/validation-failed', message: 'projectKey must be a non-empty string' },
+            });
+            return;
+          }
+          if (typeof registerGate === 'function') await registerGate(body);
+          const projectToken = token43(20 + issued.length);
+          issued.push(projectToken);
+          send(response, 200, {
+            clientId: issued.length,
+            token: projectToken,
+            scope: { level: 'project', projectKey: typeof body.project === 'string' ? body.project.trim() : body.project },
+          });
+        })();
+      });
+      return;
+    }
+    if (request.method === 'POST' && url.pathname === '/mcp') {
+      onBody(request, (body) => {
         const token = request.headers[TOKEN_HEADER];
-        registers.push({ token, body });
-        if (body === null || token !== root || expired.has(token)) return unauthorized(response);
-        const projectToken = token43(20 + issued.length);
-        issued.push(projectToken);
-        send(response, 200, {
-          clientId: issued.length,
-          token: projectToken,
-          scope: { level: 'project', projectKey: body.project },
-        });
+        mcpCalls.push({ body, token });
+        if (!issued.includes(token) || expired.has(token)) return unauthorized(response);
+        const id = body?.id;
+        const text = JSON.stringify({ ok: true, tool: body?.params?.name, probes: [] });
+        send(response, 200, { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text }] } });
       });
       return;
     }
@@ -112,6 +139,7 @@ async function startFakeHost(t, { pid = HOST_PID, rootToken = ROOT_TOKEN } = {})
     url,
     health,
     actions,
+    mcpCalls,
     registers,
     issued,
     /** 主机重启的替身：换一把 root token，已发的项目级令牌全部失效（§4.1）。 */
@@ -185,6 +213,9 @@ function linkFor({ directory, hello, spawn, probeHealth, settle, now, sleep, war
     ...(settle === undefined ? {} : { settle }),
     ...(now === undefined ? {} : { now }),
     ...(sleep === undefined ? {} : { sleep }),
+    // 不把测试进程的 argv/env 漏进代理解析：只有用例显式传入的才算。
+    argv: [],
+    env: {},
     ...identity,
     warn,
   });
@@ -278,20 +309,28 @@ test('stdio: newline framing, stdout carries protocol messages only, diagnostics
   const init = await client.next();
   assert.equal(init.id, 1);
   assert.equal(init.result.protocolVersion, '2024-11-05');
-  assert.equal(init.result.serverInfo.version, '0.2.0', 'SERVER_INFO 从 mcp-face 来');
+  assert.equal(init.result.serverInfo.version, '0.3.0', 'SERVER_INFO 从 mcp-face 来');
 
-  input.write(`${JSON.stringify(toolCall(2, 'serial_list'))}\n`);
+  input.write(`${JSON.stringify(toolCall(2, 'serial_list', { project: 'C:/work/demo' }))}\n`);
   const listed = await client.next();
   assert.equal(listed.id, 2);
   assert.deepEqual(JSON.parse(listed.result.content[0].text), { ok: true, sessions: [] });
-  assert.deepEqual(seen, [{ name: 'serial_list', args: {} }]);
+  assert.deepEqual(seen, [{ name: 'serial_list', args: { project: 'C:/work/demo' } }]);
 
-  // 参数错由工具层直接拒：不落主机。
+  // 参数错由工具层直接拒：不落主机。缺显式 project 与缺业务字段都算。
   input.write(`${JSON.stringify(toolCall(3, 'serial_write', { sessionId: 'serial-1' }))}\n`);
   const rejected = await client.next();
   assert.equal(rejected.result.isError, true);
-  assert.equal(JSON.parse(rejected.result.content[0].text).error.code, 'tool/invalid-arguments');
+  const rejectedPayload = JSON.parse(rejected.result.content[0].text);
+  assert.equal(rejectedPayload.error.code, 'tool/invalid-arguments');
+  assert.match(rejectedPayload.error.message, /missing required argument project/);
   assert.equal(seen.length, 1, '参数错不落主机');
+
+  input.write(`${JSON.stringify(toolCall(4, 'serial_write', { project: 'C:/work/demo', sessionId: 'serial-1' }))}\n`);
+  const missingText = await client.next();
+  assert.equal(missingText.result.isError, true);
+  assert.match(JSON.parse(missingText.result.content[0].text).error.message, /missing required argument text/);
+  assert.equal(seen.length, 1, '带 project 的参数错同样不落主机');
 
   // 坏 JSON：协议回 -32700，诊断只进 stderr。
   input.write('not json\n');
@@ -321,14 +360,16 @@ test('stdio: tools/list and initialize are the host/mcp-face.js definitions', as
   assert.deepEqual(listed.result.tools, TOOLS);
   assert.deepEqual(listed.result.tools.map((tool) => tool.name), [
     'serial_status', 'serial_list', 'serial_open', 'serial_write', 'serial_read', 'serial_close',
-    'ssh_open', 'ssh_exec', 'ssh_close',
+    'ssh_open', 'ssh_exec', 'ssh_close', 'serial_flash', 'serial_wait', 'serial_raw_read',
+    'debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment',
   ]);
 
   input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '2025-06-18' } })}\n`);
   const initialized = await client.next();
   assert.equal(initialized.result.protocolVersion, '2025-06-18');
-  assert.deepEqual(initialized.result.serverInfo, { name: 'dsh-pane-serial', version: '0.2.0' });
+  assert.deepEqual(initialized.result.serverInfo, { name: 'skylight', version: '0.3.0' });
   assert.match(initialized.result.instructions, /host-launch-failed/);
+  assert.match(initialized.result.instructions, /explicit project/i);
 });
 
 test('stdio: notifications are absorbed and unknown request methods answer -32601', async () => {
@@ -360,9 +401,9 @@ test('launch: connects to a running host and never spawns twice', async (t) => {
     spawn: (options) => { spawns.push(options); return fakeChild(); },
   });
 
-  const first = await link.callTool('serial_list', {});
+  const first = await link.callTool('serial_list', { project: 'C:/work/demo' });
   assert.equal(first.ok, true, JSON.stringify(first.error));
-  const second = await link.callTool('serial_list', {});
+  const second = await link.callTool('serial_list', { project: 'C:/work/demo' });
   assert.equal(second.ok, true, JSON.stringify(second.error));
 
   assert.deepEqual(spawns, [], '主机已经在跑：附着，不启动第二个（L1）');
@@ -371,10 +412,13 @@ test('launch: connects to a running host and never spawns twice', async (t) => {
   assert.equal(host.registers.length, 1, '/client/register 只调一次（不每调用注册）');
   assert.equal(host.registers[0].token, rootToken, '注册本身用的是发现文件里的 root token');
   assert.equal(host.registers[0].body.kind, 'mcp');
+  assert.equal(host.registers[0].body.project, 'C:/work/demo', '显式 project 作为注册项目键');
   assert.equal(host.registers[0].body.pid, process.pid);
   const [projectToken] = host.issued;
   assert.notEqual(projectToken, rootToken, '换出的令牌不是 root token');
   assert.deepEqual(host.actions.map((entry) => entry.token), [projectToken, projectToken], '/rpc 带的是项目级令牌');
+  assert.ok(host.actions.every((entry) => entry.token !== rootToken), 'root token 绝不用在 /rpc');
+  assert.deepEqual(host.actions.map((entry) => entry.params.projectKey), ['C:/work/demo', 'C:/work/demo']);
   assert.equal(link.launched(), false);
 });
 
@@ -388,12 +432,12 @@ test('launch: one spawn attempt on the first failure, then host-not-running, no 
     spawn: (options) => { spawns.push(options.shellMode); return fakeChild({ exitCode: 2 }); },
   });
 
-  const first = await link.callTool('serial_list', {});
+  const first = await link.callTool('serial_list', { project: 'C:/work/demo' });
   assert.equal(first.ok, false);
   assert.equal(first.error.code, 'host-not-running');
   assert.match(first.error.message, /owner/);
 
-  const second = await link.callTool('serial_list', {});
+  const second = await link.callTool('serial_list', { project: 'C:/work/demo' });
   assert.equal(second.ok, false);
   assert.equal(second.error.code, 'host-not-running');
 
@@ -420,7 +464,7 @@ test('launch: proxy never calls host.window.show on the --shell=auto path', asyn
     }),
   });
 
-  const result = await link.callTool('serial_list', {});
+  const result = await link.callTool('serial_list', { project: 'C:/work/demo' });
   assert.equal(result.ok, true, JSON.stringify(result.error));
   assert.deepEqual(spawns, ['auto'], '代理路径固定 --shell=auto（主机 ready 后自己 spawn 壳）');
   assert.deepEqual(host.actions.map((entry) => entry.action), ['sessions.list']);
@@ -442,8 +486,8 @@ test('launch: concurrent first calls share the single spawn attempt', async (t) 
   });
 
   // 两个调用同时发现“没有主机”：只能 spawn 一个。
-  const first = link.callTool('serial_list', {});
-  const second = link.callTool('serial_status', {});
+  const first = link.callTool('serial_list', { project: 'C:/work/demo' });
+  const second = link.callTool('serial_status', { project: 'C:/work/demo' });
   release();
   const [listed, status] = await Promise.all([first, second]);
   assert.equal(listed.ok, false);
@@ -459,7 +503,7 @@ test('launch: host/start-failed becomes host-launch-failed with details and the 
     spawn: () => fakeChild({ exit: 1, stderrText: 'boot: cannot bind COM3\n' }),
   });
 
-  const result = await link.callTool('serial_status', {});
+  const result = await link.callTool('serial_status', { project: 'C:/work/demo' });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, mcpErrorCode('host/start-failed'));
   assert.equal(result.error.code, 'host-launch-failed');
@@ -481,7 +525,7 @@ test('launch: host/start-timeout becomes host-launch-failed with reason timeout'
     now: () => { const at = clock; clock += 60_000; return at; },
   });
 
-  const result = await link.callTool('serial_list', {});
+  const result = await link.callTool('serial_list', { project: 'C:/work/demo' });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'host-launch-failed');
   assert.equal(result.error.details.reason, 'timeout');
@@ -495,23 +539,28 @@ test('serial_status: probes /health for pid and protocol before reporting runnin
   const link = linkFor({ directory, hello: async () => helloFor(discoveryFile), spawn: () => fakeChild() });
 
   // 先建立一次连接（也让 proxy 记住这一台主机）。
-  assert.equal((await link.callTool('serial_list', {})).ok, true);
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/demo' })).ok, true);
   assert.equal(host.actions.filter((entry) => entry.action === 'host.status').length, 0);
 
-  const healthy = await link.callTool('serial_status', {});
+  const healthy = await link.callTool('serial_status', { project: 'C:/work/demo' });
   assert.deepEqual(healthy, { ok: true, value: { host: { running: true }, sessions: [] } });
   assert.equal(host.actions.filter((entry) => entry.action === 'host.status').length, 1);
+  assert.equal(
+    host.actions.find((entry) => entry.action === 'host.status').params.projectKey,
+    'C:/work/demo',
+    'serial_status 也把显式 project 作为 projectKey 提示送进 host.status',
+  );
 
   // 进程还在、端口也通，但 /health 的 protocol 不对：不许报 running。
   host.health.protocol = PROTOCOL_VERSION + 1;
-  const staleProtocol = await link.callTool('serial_status', {});
+  const staleProtocol = await link.callTool('serial_status', { project: 'C:/work/demo' });
   assert.equal(staleProtocol.ok, false);
   assert.equal(staleProtocol.error.code, 'host-not-running');
   host.health.protocol = PROTOCOL_VERSION;
 
   // 端口答的 pid 不是发现文件里那一个：同样不许报 running。
   host.health.pid = HOST_PID + 1;
-  const wrongPid = await link.callTool('serial_status', {});
+  const wrongPid = await link.callTool('serial_status', { project: 'C:/work/demo' });
   assert.equal(wrongPid.ok, false);
   assert.equal(wrongPid.error.code, 'host-not-running');
 
@@ -527,39 +576,78 @@ test('probe: /health protocol and pid are read from the body, not assumed', asyn
 
 /* ─────────────────────────── U22：身份解析与令牌 ─────────────────────────── */
 
-test('identity: project resolution order is flag > env > cwd', async (t) => {
-  // 纯解析：三档依序压过下一档；空白等于没给（空白项目键会把所有会话推进同一个桶）。
-  assert.equal(resolveProject({ flag: 'C:/work/flag', env: { DSH_IO_WORKBENCH_PROJECT: 'C:/work/env' }, cwd: 'C:/work/cwd' }), 'C:/work/flag');
-  assert.equal(resolveProject({ env: { DSH_IO_WORKBENCH_PROJECT: 'C:/work/env' }, cwd: 'C:/work/cwd' }), 'C:/work/env');
-  assert.equal(resolveProject({ cwd: 'C:/work/cwd' }), 'C:/work/cwd');
-  assert.equal(resolveProject({ flag: '   ', env: { DSH_IO_WORKBENCH_PROJECT: 'C:/work/env' }, cwd: 'C:/work/cwd' }), 'C:/work/env');
-  // 只 trim、不改写路径：主机按逐字比较项目键（K3 第 2 条）。
-  assert.equal(resolveProject({ flag: ' C:/work/flag ' }), 'C:/work/flag');
+test('identity: project comes only from the explicit tool argument (no flag/env/cwd fallback)', async (t) => {
+  // projectOf：只读 args.project，trim 后用同一判据校验；旧来源一概不认。
+  assert.equal(projectOf({ project: 'C:/work/a' }), 'C:/work/a');
+  assert.equal(projectOf({ project: ' C:/work/a ' }), 'C:/work/a');
+  assert.equal(projectOf({ project: 'C:\\work\\a' }), 'C:\\work\\a', '只 trim、不改写路径');
+  assert.equal(projectOf({}), null);
+  assert.equal(projectOf({ project: '   ' }), null);
+  assert.equal(projectOf({ project: '__proto__' }), null);
+  assert.equal(projectOf({ project: 'uncategorized' }), null);
+  assert.equal(projectOf({ project: '  uncategorized  ' }), null);
+  assert.equal(projectOf({ project: 'UNCategorized' }), 'UNCategorized', 'uncategorized 只按 trim 后逐字匹配');
+  assert.equal(projectOf({ project: 'x'.repeat(513) }), null);
+  assert.equal(projectOf({ project: 42 }), null);
+  assert.equal(projectOf(null), null);
+  assert.equal(projectOf([]), null);
+  assert.equal(proxyModule.resolveProject, undefined, '旧的隐式 project 解析已移除');
 
-  // 线上：注册请求里的 `project` 就是这一档的值，代理不自己拼第二个键。
   const directory = await tempDir(t, 'u22-project-');
   const host = await startFakeHost(t);
   const discoveryFile = writeDiscovery(directory, { url: host.url });
   const hello = async () => helloFor(discoveryFile);
+  const warnings = [];
 
-  const viaFlag = linkFor({
+  // 旧 --project 只告警并忽略；env/cwd 也不再兜底。
+  const viaLegacyFlag = linkFor({
     directory,
     hello,
     argv: ['--project', 'C:/work/flag'],
     env: { DSH_IO_WORKBENCH_PROJECT: 'C:/work/env' },
     cwd: 'C:/work/cwd',
+    warn: (message) => warnings.push(message),
   });
-  assert.equal((await viaFlag.callTool('serial_list', {})).ok, true);
-  const viaEnv = linkFor({ directory, hello, argv: [], env: { DSH_IO_WORKBENCH_PROJECT: 'C:/work/env' }, cwd: 'C:/work/cwd' });
-  assert.equal((await viaEnv.callTool('serial_list', {})).ok, true);
-  const viaCwd = linkFor({ directory, hello, argv: [], env: {}, cwd: 'C:/work/cwd' });
-  assert.equal((await viaCwd.callTool('serial_list', {})).ok, true);
+  assert.equal((await viaLegacyFlag.callTool('serial_list', { project: 'C:/work/explicit' })).ok, true);
+  assert.equal(warnings.filter((m) => /忽略旧 --project/.test(m)).length, 1, '旧 --project 必须告警一次');
+  assert.equal(host.registers.at(-1).body.project, 'C:/work/explicit', '注册项目键来自显式 project，不是 --project');
 
+  // 只有 env/cwd 时也不构成项目来源：缺 project 直接 tool/invalid-arguments，不注册。
+  const viaEnvCwd = linkFor({
+    directory,
+    hello,
+    argv: [],
+    env: { DSH_IO_WORKBENCH_PROJECT: 'C:/work/env' },
+    cwd: 'C:/work/cwd',
+    warn: (message) => warnings.push(message),
+  });
+  const missing = await viaEnvCwd.callTool('serial_list', {});
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'tool/invalid-arguments');
+  assert.equal(missing.error.message, 'missing required argument project');
+  const blank = await viaEnvCwd.callTool('serial_list', { project: '   ' });
+  assert.equal(blank.ok, false);
+  assert.equal(blank.error.code, 'tool/invalid-arguments');
+  assert.equal(blank.error.message, 'project: projectKey must be a non-empty string');
+  assert.equal((await viaEnvCwd.callTool('serial_list', { project: ' C:/work/b ' })).ok, true);
   assert.deepEqual(
     host.registers.map((entry) => entry.body.project),
-    ['C:/work/flag', 'C:/work/env', 'C:/work/cwd'],
-    '注册时的 project 按 flag > env > cwd',
+    ['C:/work/explicit', 'C:/work/b'],
+    '注册时的 project 只来自显式工具参数（trim 后逐字）',
   );
+  assert.equal(warnings.filter((m) => /忽略旧 --project/.test(m)).length, 1, 'env/cwd 不再产生告警或兜底');
+
+  // 旧调用选项 project（createHostLink 的 project）同样只告警忽略。
+  const legacyWarnings = [];
+  const viaLegacyOption = linkFor({
+    directory,
+    hello,
+    project: 'C:/work/legacy',
+    warn: (message) => legacyWarnings.push(message),
+  });
+  assert.equal((await viaLegacyOption.callTool('serial_list', { project: 'C:/work/c' })).ok, true);
+  assert.equal(legacyWarnings.filter((m) => /忽略旧 --project/.test(m)).length, 1);
+  assert.equal(host.registers.at(-1).body.project, 'C:/work/c');
 });
 
 test('identity: agent resolution order is flag > env > clientInfo.name', async (t) => {
@@ -577,11 +665,11 @@ test('identity: agent resolution order is flag > env > clientInfo.name', async (
 
   // 第三档接的是 initialize 的 clientInfo.name（不是摆设），旗标与 env 各压它一次。
   const viaClientInfo = linkFor({ directory, hello, argv: [], env: {} });
-  await stdioCall(viaClientInfo, 'serial_list', {}, { clientInfo });
+  await stdioCall(viaClientInfo, 'serial_list', { project: 'C:/work/a' }, { clientInfo });
   const viaFlag = linkFor({ directory, hello, argv: ['--agent-name', 'flag-agent'], env: { DSH_AGENT_NAME: 'env-agent' } });
-  await stdioCall(viaFlag, 'serial_list', {}, { clientInfo });
+  await stdioCall(viaFlag, 'serial_list', { project: 'C:/work/a' }, { clientInfo });
   const viaEnv = linkFor({ directory, hello, argv: [], env: { DSH_AGENT_NAME: 'env-agent' } });
-  await stdioCall(viaEnv, 'serial_list', {}, { clientInfo });
+  await stdioCall(viaEnv, 'serial_list', { project: 'C:/work/a' }, { clientInfo });
 
   assert.deepEqual(
     host.registers.map((entry) => entry.body.agent),
@@ -590,28 +678,45 @@ test('identity: agent resolution order is flag > env > clientInfo.name', async (
   );
 });
 
-test('identity: tool args never carry project or agent', async (t) => {
+test('identity: explicit project maps to projectKey; projectKey/agent/scope never reach /rpc', async (t) => {
   const directory = await tempDir(t, 'u22-args-');
   const host = await startFakeHost(t);
   const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const warnings = [];
   const link = linkFor({
     directory,
     hello: async () => helloFor(discoveryFile),
-    project: 'C:/work/a',
-    agent: 'u22',
+    argv: ['--agent-name', 'u22-agent'],
+    env: {},
+    warn: (message) => warnings.push(message),
   });
 
-  // agent 塞什么身份字段都不该到 `/rpc` 的 params 里：身份由令牌注入（§4.7 K3）。
+  // 显式 project 由 rpcRequest 映射为 params.projectKey 提示（trim 后逐字）；
+  // 自报的 projectKey/agent/scope 全部剥掉，身份只能由令牌与代理配置注入（§5.4.2）。
   const result = await link.callTool('serial_list', {
-    project: 'C:/work/b',
-    projectKey: 'C:/work/b',
+    project: ' C:/work/a ',
+    projectKey: 'C:/work/evil',
     agent: 'someone-else',
     scope: { level: 'global' },
   });
   assert.equal(result.ok, true, JSON.stringify(result.error));
-  assert.deepEqual(host.actions[0].params, {}, '身份字段不进 params（放进去只会被主机判成越权）');
-  assert.equal(host.registers[0].body.project, 'C:/work/a', '项目来自身份解析，不来自工具参数');
-  assert.equal(host.registers[0].body.agent, 'u22', 'agent 来自身份解析，不来自工具参数');
+  assert.deepEqual(host.actions[0].params, { projectKey: 'C:/work/a' }, '只有映射后的 projectKey 提示进 params');
+  assert.equal(host.registers[0].body.project, 'C:/work/a', '注册项目键来自显式 project');
+  assert.equal(host.registers[0].body.agent, 'u22-agent', 'agent 来自代理配置（--agent-name），不来自工具参数');
+  assert.deepEqual(warnings, [], '没有旧 --project 时不应有告警');
+
+  // 旧 createHostLink 选项 project 不覆盖工具参数里的显式 project。
+  const legacyWarnings = [];
+  const legacy = linkFor({
+    directory,
+    hello: async () => helloFor(discoveryFile),
+    project: 'C:/work/legacy',
+    warn: (message) => legacyWarnings.push(message),
+  });
+  const second = await legacy.callTool('serial_list', { project: 'C:/work/b' });
+  assert.equal(second.ok, true, JSON.stringify(second.error));
+  assert.equal(host.registers.at(-1).body.project, 'C:/work/b', '工具参数 project 才是注册项目键');
+  assert.equal(legacyWarnings.filter((m) => /忽略旧 --project/.test(m)).length, 1);
 });
 
 test('identity: host/unauthorized re-reads the discovery file, re-registers and retries once', async (t) => {
@@ -623,9 +728,8 @@ test('identity: host/unauthorized re-reads the discovery file, re-registers and 
   const link = linkFor({
     directory,
     hello: async () => { hellos += 1; return helloFor(currentFile); },
-    project: 'C:/work/a',
   });
-  const call = () => stdioCall(link, 'serial_list', {});
+  const call = () => stdioCall(link, 'serial_list', { project: 'C:/work/a' });
 
   assert.equal((await call()).ok, true);
   const [firstToken] = host.issued;
@@ -655,4 +759,216 @@ test('identity: host/unauthorized re-reads the discovery file, re-registers and 
   assert.equal(stuck.ok, false);
   assert.equal(stuck.error.code, 'host-unauthorized', '主机码 host/unauthorized 到 MCP 面换成 host-unauthorized（§4.7）');
   assert.equal(host.actions.length, 4, '只多一次 /rpc：重试上限是 1');
+});
+
+test('tokens: one project-scoped token per project, cached across calls', async (t) => {
+  const directory = await tempDir(t, 'v3-tokens-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+
+  for (const project of ['C:/work/a', 'C:/work/a', 'C:/work/b', 'C:/work/a']) {
+    const result = await link.callTool('serial_list', { project });
+    assert.equal(result.ok, true, `${project}: ${JSON.stringify(result.error)}`);
+  }
+
+  assert.deepEqual(host.registers.map((entry) => entry.body.project), ['C:/work/a', 'C:/work/b'], '每个项目只注册一次');
+  assert.equal(host.issued.length, 2, '两个项目各换一把令牌');
+  const [tokenA, tokenB] = host.issued;
+  assert.notEqual(tokenA, tokenB, '不同项目令牌互不相同');
+  assert.deepEqual(host.actions.map((entry) => entry.token), [tokenA, tokenA, tokenB, tokenA]);
+  assert.deepEqual(host.actions.map((entry) => entry.params.projectKey), ['C:/work/a', 'C:/work/a', 'C:/work/b', 'C:/work/a']);
+  assert.ok(host.actions.every((entry) => entry.token !== ROOT_TOKEN), 'root token 绝不用在 /rpc');
+});
+
+test('tokens: concurrent calls for the same project share one in-flight registration', async (t) => {
+  const directory = await tempDir(t, 'v3-concurrent-');
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const host = await startFakeHost(t, { registerGate: () => gate });
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+
+  const first = link.callTool('serial_list', { project: 'C:/work/same' });
+  const second = link.callTool('serial_list', { project: 'C:/work/same' });
+  await new Promise((resolve) => { setTimeout(resolve, 30); });
+  assert.equal(host.registers.length, 1, '同一项目的并发调用只发一次注册');
+  release();
+  const [left, right] = await Promise.all([first, second]);
+  assert.equal(left.ok, true, JSON.stringify(left.error));
+  assert.equal(right.ok, true, JSON.stringify(right.error));
+  assert.equal(host.registers.length, 1, '挂起的注册完成后不再重复注册');
+  assert.equal(host.actions.length, 2);
+  assert.equal(host.actions[0].token, host.issued[0]);
+  assert.equal(host.actions[1].token, host.issued[0]);
+  assert.ok(host.actions.every((entry) => entry.token !== ROOT_TOKEN));
+});
+
+test('tokens: project token cache is LRU-capped at 32 entries', async (t) => {
+  const directory = await tempDir(t, 'v3-lru-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+
+  for (let index = 0; index < 33; index += 1) {
+    const result = await link.callTool('serial_list', { project: `C:/work/p${index}` });
+    assert.equal(result.ok, true, `p${index}: ${JSON.stringify(result.error)}`);
+  }
+  assert.equal(host.registers.length, 33);
+
+  // p0 已被第 33 个项目挤出缓存：再次调用会重新注册。
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/p0' })).ok, true);
+  assert.equal(host.registers.length, 34, '最旧条目被淘汰后需重新注册');
+  assert.equal(host.registers.at(-1).body.project, 'C:/work/p0');
+  // p32 仍在缓存里：不产生新的注册。
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/p32' })).ok, true);
+  assert.equal(host.registers.length, 34, '仍被缓存的项目不再注册');
+  assert.ok(host.actions.every((entry) => entry.token !== ROOT_TOKEN));
+});
+
+test('tokens: host restart clears the whole per-project cache and re-registers each project once', async (t) => {
+  const directory = await tempDir(t, 'v3-restart-');
+  const host = await startFakeHost(t);
+  const firstFile = writeDiscovery(directory, { url: host.url });
+  let currentFile = firstFile;
+  const link = linkFor({ directory, hello: async () => helloFor(currentFile) });
+
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/a' })).ok, true);
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/b' })).ok, true);
+  assert.equal(host.registers.length, 2);
+  assert.deepEqual(host.actions.map((entry) => entry.token), host.issued.slice(0, 2));
+
+  const newRoot = host.restart();
+  rmSync(firstFile);
+  currentFile = writeDiscovery(directory, { url: host.url, token: newRoot });
+
+  // A 的旧令牌 401 → 清掉所有项目令牌、重读发现文件、重新注册 A 并重试一次成功。
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/a' })).ok, true);
+  assert.equal(host.registers.length, 3, '重启后 A 重注册一次');
+  assert.equal(host.registers.at(-1).token, newRoot);
+  assert.equal(host.registers.at(-1).body.project, 'C:/work/a');
+  // B 的缓存也被清掉：下一次调用必须重新注册 B，而不是拿旧令牌硬撞。
+  assert.equal((await link.callTool('serial_list', { project: 'C:/work/b' })).ok, true);
+  assert.equal(host.registers.length, 4, 'B 同样重新注册一次');
+  assert.equal(host.registers.at(-1).body.project, 'C:/work/b');
+  assert.equal(host.actions.length, 5, 'A 被拒一次 + 成功，B 成功一次，加上重启前两次');
+  assert.ok(host.actions.every((entry) => entry.token !== ROOT_TOKEN && entry.token !== newRoot), 'root token 从不上 /rpc');
+  assert.ok(host.actions.every((entry) => host.issued.includes(entry.token)));
+});
+
+test('allowlist: --allow-project and SKYLIGHT_ALLOWED_PROJECTS gate projects before registration', async (t) => {
+  const directory = await tempDir(t, 'v3-allow-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({
+    directory,
+    hello: async () => helloFor(discoveryFile),
+    argv: ['--allow-project', 'C:/work/a', '--allow-project=C:/work/b'],
+    env: { SKYLIGHT_ALLOWED_PROJECTS: ' C:/work/c , C:/work/d ' },
+  });
+
+  for (const project of [' C:/work/a ', 'C:/work/b', 'C:/work/c', 'C:/work/d']) {
+    const result = await link.callTool('serial_list', { project });
+    assert.equal(result.ok, true, `${project}: ${JSON.stringify(result.error)}`);
+  }
+  assert.deepEqual(host.registers.map((entry) => entry.body.project), ['C:/work/a', 'C:/work/b', 'C:/work/c', 'C:/work/d']);
+  assert.equal(host.actions.length, 4);
+
+  const denied = await link.callTool('serial_list', { project: 'C:/work/e' });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, 'session/scope-required');
+  assert.match(denied.error.message, /allowlist/);
+  assert.equal(host.registers.length, 4, '白名单拒绝发生在注册之前');
+  assert.equal(host.actions.length, 4, '白名单拒绝发生在 /rpc 之前');
+
+  // 缺 project 仍在白名单之前按工具参数校验拒掉。
+  const missing = await link.callTool('serial_list', {});
+  assert.equal(missing.ok, false);
+  assert.equal(missing.error.code, 'tool/invalid-arguments');
+  assert.equal(missing.error.message, 'missing required argument project');
+
+  // 显式选项 allowProjects 同样生效。
+  const optionLink = linkFor({ directory, hello: async () => helloFor(discoveryFile), allowProjects: ['C:/work/opt'] });
+  assert.equal((await optionLink.callTool('serial_list', { project: 'C:/work/opt' })).ok, true);
+  const optionDenied = await optionLink.callTool('serial_list', { project: 'C:/work/x' });
+  assert.equal(optionDenied.ok, false);
+  assert.equal(optionDenied.error.code, 'session/scope-required');
+  assert.equal(host.registers.length, 5);
+});
+
+test('allowlist: legacy DSH_IO_WORKBENCH_ALLOWED_PROJECTS is a fallback, new name wins', async (t) => {
+  const directory = await tempDir(t, 'v3-allow-legacy-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+
+  const legacyLink = linkFor({
+    directory,
+    hello: async () => helloFor(discoveryFile),
+    env: { DSH_IO_WORKBENCH_ALLOWED_PROJECTS: ' C:/work/legacy ' },
+  });
+  assert.equal((await legacyLink.callTool('serial_list', { project: 'C:/work/legacy' })).ok, true);
+  const legacyDenied = await legacyLink.callTool('serial_list', { project: 'C:/work/other' });
+  assert.equal(legacyDenied.ok, false);
+  assert.equal(legacyDenied.error.code, 'session/scope-required');
+
+  // 新名已设置时旧名不再生效：只在旧名里的项目被拒，只在新名里的项目放行。
+  const bothLink = linkFor({
+    directory,
+    hello: async () => helloFor(discoveryFile),
+    env: {
+      SKYLIGHT_ALLOWED_PROJECTS: 'C:/work/primary',
+      DSH_IO_WORKBENCH_ALLOWED_PROJECTS: 'C:/work/legacy',
+    },
+  });
+  assert.equal((await bothLink.callTool('serial_list', { project: 'C:/work/primary' })).ok, true);
+  const oldIgnored = await bothLink.callTool('serial_list', { project: 'C:/work/legacy' });
+  assert.equal(oldIgnored.ok, false);
+  assert.equal(oldIgnored.error.code, 'session/scope-required');
+  assert.deepEqual(host.registers.map((entry) => entry.body.project), ['C:/work/legacy', 'C:/work/primary']);
+});
+
+test('validation: callTool rejects missing/invalid project before touching the host', async (t) => {
+  const directory = await tempDir(t, 'v3-invalid-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+
+  const cases = [
+    [{}, 'missing required argument project'],
+    [{ project: null }, 'missing required argument project'],
+    [{ project: '' }, 'project: projectKey must be a non-empty string'],
+    [{ project: '   ' }, 'project: projectKey must be a non-empty string'],
+    [{ project: 42 }, 'project: projectKey must be a non-empty string'],
+    [{ project: '__proto__' }, 'project: projectKey is not allowed'],
+    [{ project: 'uncategorized' }, 'project: projectKey is not allowed'],
+    [{ project: '  uncategorized  ' }, 'project: projectKey is not allowed'],
+    [{ project: 'x'.repeat(513) }, 'project: projectKey is too long'],
+  ];
+  for (const [args, message] of cases) {
+    const result = await link.callTool('serial_list', args);
+    assert.equal(result.ok, false, JSON.stringify(args));
+    assert.equal(result.error.code, 'tool/invalid-arguments', JSON.stringify(args));
+    assert.equal(result.error.message, message, JSON.stringify(args));
+  }
+  const arrayArgs = await link.callTool('serial_list', []);
+  assert.equal(arrayArgs.ok, false);
+  assert.equal(arrayArgs.error.code, 'tool/invalid-arguments');
+  assert.equal(host.registers.length, 0, '非法 project 不注册');
+  assert.equal(host.actions.length, 0, '非法 project 不落 /rpc');
+});
+
+
+test('debug tools: stdio proxy routes debug.* to /mcp, never public /rpc', async (t) => {
+  const directory = await tempDir(t, 'u22-debug-mcp-');
+  const host = await startFakeHost(t);
+  const discoveryFile = writeDiscovery(directory, { url: host.url });
+  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+  const result = await link.callTool('debug_session', { project: 'C:/work/a', action: 'probes' });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  assert.equal(result.value.tool, 'debug_session');
+  assert.equal(host.mcpCalls.length, 1, 'debug 工具只走 /mcp');
+  assert.equal(host.mcpCalls[0].body?.method, 'tools/call');
+  assert.equal(host.mcpCalls[0].body?.params?.name, 'debug_session');
+  assert.equal(host.mcpCalls[0].body?.params?.arguments?.project, 'C:/work/a');
+  assert.deepEqual(host.actions, [], 'debug 工具不得走公开 /rpc');
 });

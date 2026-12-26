@@ -14,7 +14,7 @@ import { gunzipSync } from 'node:zlib';
 import { SerialSession } from '../host/serial-session.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { attachLogPersister } from '../host/log-persister.js';
-import { createSerialLogRpcHandler, SERIAL_LOG_ROUTES } from '../host/rpc.js';
+import { actionHarness } from './action-harness.mjs';
 import {
   DEFAULT_FSYNC_INTERVAL_MS,
   DEFAULT_LOG_RETENTION_DAYS,
@@ -100,15 +100,11 @@ async function seedClosedSession(archive, {
   return writer.directory;
 }
 
-/**
- * 一条只抬数据的假串口：够 SerialSession 工作，也支持暂停/恢复读取，
- * 好验证回压真的落在串口读取上。
- */
+/** 一条只抬数据的假串口：够 SerialSession 工作。 */
 class FakeTransport {
   constructor() {
     this.opened = false;
     this.closed = false;
-    this.paused = false;
     this.dataListener = null;
     this.errorListener = null;
     this.closeListener = null;
@@ -128,15 +124,6 @@ class FakeTransport {
   }
 
   async setSignals() {}
-
-  pauseReading() {
-    this.paused = true;
-    return true;
-  }
-
-  resumeReading() {
-    this.paused = false;
-  }
 
   onData(listener) {
     this.dataListener = listener;
@@ -284,12 +271,16 @@ test('日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync
   assert.deepEqual(settings.warnings, []);
 
   assert.equal(
-    resolveLogArchiveDirectory({ env: { DSH_HOME: 'C:/dsh-home' }, home: 'C:/Users/x' }),
-    path.join('C:/dsh-home', 'storages', 'io-workbench', 'logs'),
+    resolveLogArchiveDirectory({ env: { SKYLIGHT_HOME: 'C:/sky-home' }, platform: 'win32', home: 'C:/Users/x' }),
+    path.join('C:/sky-home', 'logs'),
   );
   assert.equal(
-    resolveLogArchiveDirectory({ env: {}, home: 'C:/Users/x' }),
-    path.join('C:/Users/x', '.dsh', 'storages', 'io-workbench', 'logs'),
+    resolveLogArchiveDirectory({ env: { DSH_HOME: 'C:/dsh-home' }, platform: 'win32', home: 'C:/Users/x' }),
+    path.join('C:/Users/x', 'AppData', 'Local', 'skylight', 'logs'),
+  );
+  assert.equal(
+    resolveLogArchiveDirectory({ env: {}, platform: 'linux', home: 'C:/Users/x' }),
+    path.join('C:/Users/x', '.local', 'state', 'skylight', 'logs'),
   );
 
   const directory = tempDir('contract');
@@ -443,13 +434,13 @@ test('落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLin
       transport.emitData(chunk);
     }
 
-    // 泵得比磁盘快，队列一定越过高水位：这一刻按住的必须是串口读取，不是丢行。
-    assert.equal(writer.stats().backpressured, true, '队列满时必须按住读取（回压），而不是丢行');
-    assert.deepEqual(session.getReadBackpressure().holds, ['log-persist']);
+    // 泵得比磁盘快，行先进入有界写队列；落盘积压不反向暂停串口读取。
+    assert.equal(writer.stats().queuedBytes > 0, true, '同步泵入 10 万行后应有待写队列');
+    assert.equal(typeof session.holdReading, 'undefined', '会话不再暴露按名暂停读取的入口');
+    assert.equal(typeof transport.pauseReading, 'undefined', '假传输也没有暂停读取口');
 
-    // 排空即放开：暂停期间字节停在驱动里，一行没丢。
     await writer.flush();
-    assert.equal(session.getReadBackpressure().holdCount, 0, '排空后必须放开读取');
+    assert.equal(writer.stats().queuedBytes, 0, '排空后队列清零，一行不少');
     await session.close();
     await writer.close();
 
@@ -1322,7 +1313,7 @@ test('安全防护：链接、非本模块目录、普通文件、越界参数�
   }
 });
 
-test('RPC logs/read：分页拼接与文件逐字节相等，越界参数有明确错误和 details', async () => {
+test('logs.read：分页拼接与文件逐字节相等，越界参数有明确错误和 details', async () => {
   const directory = tempDir('rpc-read');
   try {
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
@@ -1332,20 +1323,17 @@ test('RPC logs/read：分页拼接与文件逐字节相等，越界参数有明�
     writer.appendLines(lines);
     await writer.close();
 
-    // P1-6：日志的 read/prune 只认 Host 从 dshSessionId 推出的项目。
-    const handler = createSerialLogRpcHandler({
-      catalog: { list: async () => [] },
-      logArchive: archive,
-      resolveCallerScope: (id) => (id === 'dsh-read' ? 'proj-read' : null),
-    });
+    // 作用域由令牌给（项目令牌绑定 proj-read），payload 里的 projectKey 只是提示。
+    const { call, tokenForProject } = actionHarness({ services: { logs: { archive } } });
+    const token = tokenForProject('proj-read');
+    const read = (payload) => call('logs.read', payload, { token });
     const file = writer.filePath;
     const expected = fs.readFileSync(file);
 
     const chunks = [];
     let offset = 0;
     for (;;) {
-      const result = await handler('logs/read', {
-        dshSessionId: 'dsh-read',
+      const result = await read({
         sessionId: 'serial-log-7',
         offsetBytes: offset,
         // 1 KiB 一页：页数够多（20+），文件句柄开关不至于把整套测试拖慢。
@@ -1367,13 +1355,12 @@ test('RPC logs/read：分页拼接与文件逐字节相等，越界参数有明�
     const joined = Buffer.concat(chunks);
     assert.equal(joined.equals(expected), true, '分页拼接必须和文件逐字节相等');
 
-    const atEnd = await handler('logs/read', { dshSessionId: 'dsh-read', sessionId: 'serial-log-7', offsetBytes: expected.length });
+    const atEnd = await read({ sessionId: 'serial-log-7', offsetBytes: expected.length });
     assert.equal(atEnd.ok, true);
     assert.equal(atEnd.value.bytes, '');
     assert.equal(atEnd.value.eof, true);
 
-    const pastEnd = await handler('logs/read', {
-      dshSessionId: 'dsh-read',
+    const pastEnd = await read({
       sessionId: 'serial-log-7',
       offsetBytes: expected.length + 1,
     });
@@ -1383,7 +1370,7 @@ test('RPC logs/read：分页拼接与文件逐字节相等，越界参数有明�
     assert.deepEqual(
       pastEnd.error.details,
       { offsetBytes: expected.length + 1, sizeBytes: expected.length },
-      'details 不许在 RPC 层被丢掉（评审 P2-3）',
+      'details 不许在动作面被丢掉（评审 P2-3）',
     );
 
     for (const payload of [
@@ -1394,12 +1381,12 @@ test('RPC logs/read：分页拼接与文件逐字节相等，越界参数有明�
       { sessionId: '../escape' },
       {},
     ]) {
-      const result = await handler('logs/read', { dshSessionId: 'dsh-read', ...payload });
+      const result = await read(payload);
       assert.equal(result.ok, false);
       assert.equal(result.error.code, 'session/validation-failed');
     }
 
-    const missing = await handler('logs/read', { dshSessionId: 'dsh-read', sessionId: 'nope' });
+    const missing = await read({ sessionId: 'nope' });
     assert.equal(missing.ok, false);
     assert.equal(missing.error.code, 'session/log-not-found');
   } finally {
@@ -1407,7 +1394,7 @@ test('RPC logs/read：分页拼接与文件逐字节相等，越界参数有明�
   }
 });
 
-test('RPC logs/prune：汇总字段齐全，只清调用方这个项目', async () => {
+test('logs.prune：汇总字段齐全，只清调用方这个项目', async () => {
   const directory = tempDir('rpc-prune');
   try {
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
@@ -1421,12 +1408,12 @@ test('RPC logs/prune：汇总字段齐全，只清调用方这个项目', async 
       });
     }
 
-    const handler = createSerialLogRpcHandler({
-      catalog: { list: async () => [] },
-      logArchive: archive,
-      resolveCallerScope: (id) => ({ 'dsh-a': 'proj-a', 'dsh-b': 'proj-b' })[id] ?? null,
+    const { call, dispatcher, tokenForProject } = actionHarness({
+      services: { logs: { archive }, sessions: { listOpenSessionIds: () => [] } },
     });
-    const result = await handler('logs/prune', { dshSessionId: 'dsh-a', days: 3 });
+    const tokenA = tokenForProject('proj-a');
+    const tokenB = tokenForProject('proj-b');
+    const result = await call('logs.prune', { days: 3 }, { token: tokenA });
     assert.equal(result.ok, true);
     assert.deepEqual(
       Object.keys(result.value).sort(),
@@ -1441,22 +1428,22 @@ test('RPC logs/prune：汇总字段齐全，只清调用方这个项目', async 
     assert.equal(fs.existsSync(seeded['proj-a']), false);
     assert.equal(fs.existsSync(seeded['proj-b']), true, '别的项目一行都不碰');
 
-    const dry = await handler('logs/prune', { dshSessionId: 'dsh-b', days: 3, dryRun: true });
+    const dry = await call('logs.prune', { days: 3, dryRun: true }, { token: tokenB });
     assert.equal(dry.value.deleted, 1);
     assert.equal(fs.existsSync(seeded['proj-b']), true);
 
-    const invalid = await handler('logs/prune', { dshSessionId: 'dsh-a', days: 1.5 });
+    const invalid = await call('logs.prune', { days: 1.5 }, { token: tokenA });
     assert.equal(invalid.ok, false);
     assert.equal(invalid.error.code, 'session/validation-failed');
 
-    const invalidCapacity = await handler('logs/prune', { dshSessionId: 'dsh-a', maxBytes: -1 });
+    const invalidCapacity = await call('logs.prune', { maxBytes: -1 }, { token: tokenA });
     assert.equal(invalidCapacity.ok, false);
     assert.equal(invalidCapacity.error.code, 'session/validation-failed');
 
-    // 路由表里两条新 RPC 都在，路径/方法成对。
-    const methods = SERIAL_LOG_ROUTES.map((route) => route.method);
-    assert.equal(methods.includes('serialLog/logs/prune'), true);
-    assert.equal(methods.includes('serialLog/logs/read'), true);
+    // 旧路由表删除后，两条日志动作仍在冻结动作面里。
+    const actions = dispatcher.actions();
+    assert.equal(actions.includes('logs.prune'), true);
+    assert.equal(actions.includes('logs.read'), true);
   } finally {
     cleanup(directory);
   }
@@ -1505,7 +1492,7 @@ test('服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾�
   }
 });
 
-test('RPC 作用域（P1-6）：没有 dshSessionId 就拒绝，伪造 projectKey 也拒绝', async () => {
+test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 projectKey 被授权点拒绝', async () => {
   const directory = tempDir('scope');
   try {
     const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
@@ -1515,49 +1502,58 @@ test('RPC 作用域（P1-6）：没有 dshSessionId 就拒绝，伪造 projectKe
       now: FIXED_NOW,
       ageDays: 6,
     });
-    const handler = createSerialLogRpcHandler({
-      catalog: { list: async () => [] },
-      logArchive: archive,
-      resolveCallerScope: (id) => (id === 'dsh-real' ? 'proj-real' : null),
+    const { call, tokenForProject } = actionHarness({
+      services: { logs: { archive }, sessions: { listOpenSessionIds: () => [] } },
     });
+    const tokenReal = tokenForProject('proj-real');
 
-    // 1) 不带 dshSessionId：宁可失败，也不许回落到默认项目（那会清掉别人的历史）。
-    for (const endpoint of ['logs/prune', 'logs/read']) {
-      const result = await handler(endpoint, { sessionId: 'sess-1', projectKey: 'proj-real' });
-      assert.equal(result.ok, false, `${endpoint} 没有会话上下文时必须失败`);
-      assert.equal(result.error.code, 'session/scope-required');
-    }
-    // 2) 带了推不出项目的会话 id：同样拒绝。
-    const unknown = await handler('logs/prune', { dshSessionId: 'dsh-unknown' });
-    assert.equal(unknown.ok, false);
-    assert.equal(unknown.error.code, 'session/scope-required');
-    // 3) 伪造 projectKey：与派生值不一致就拒绝，并且一个都不许删。
-    const forged = await handler('logs/prune', {
-      dshSessionId: 'dsh-real',
-      projectKey: 'someone-elses-project',
-      days: 3,
-    });
-    assert.equal(forged.ok, false);
-    assert.equal(forged.error.code, 'session/validation-failed');
-    assert.equal(forged.error.details.claimedProjectKey, 'someone-elses-project');
-    assert.equal(forged.error.details.derivedProjectKey, 'proj-real');
-    assert.equal(fs.existsSync(seeded), true, '伪造 key 不许产生任何删除');
-
-    const forgedRead = await handler('logs/read', {
-      dshSessionId: 'dsh-real',
-      projectKey: 'someone-elses-project',
-      sessionId: 'sess-1',
-    });
-    assert.equal(forgedRead.ok, false);
-    assert.equal(forgedRead.error.code, 'session/validation-failed');
-
-    // 4) 正确的派生值照常工作（key 一致时 payload 里带上也不影响）。
-    const ok = await handler('logs/prune', { dshSessionId: 'dsh-real', projectKey: 'proj-real', days: 3 });
+    // 1) 令牌绑定 proj-real：合法请求照常工作。
+    const ok = await call('logs.prune', { projectKey: 'proj-real', days: 3 }, { token: tokenReal });
     assert.equal(ok.ok, true);
     assert.equal(ok.value.deleted, 1);
     assert.equal(fs.existsSync(seeded), false);
   } finally {
     cleanup(directory);
+  }
+
+  // 另起一份目录验证「拒绝」路径（上面的目录已被合法清理）。
+  const deniedDir = tempDir('scope-denied');
+  try {
+    const archive = new SerialLogArchive({ directory: deniedDir, now: () => FIXED_NOW, compressOnClose: false });
+    const seeded = await seedClosedSession(archive, {
+      sessionId: 'sess-1',
+      projectKey: 'proj-real',
+      now: FIXED_NOW,
+      ageDays: 6,
+    });
+    const { call, tokenForProject } = actionHarness({
+      services: { logs: { archive }, sessions: { listOpenSessionIds: () => [] } },
+    });
+    const tokenReal = tokenForProject('proj-real');
+
+    // 2) 伪造 projectKey：与令牌绑定值不一致 → 授权点拒（K3），一个都不许删。
+    for (const action of ['logs.prune', 'logs.read']) {
+      const forged = await call(action, {
+        sessionId: 'sess-1',
+        projectKey: 'someone-elses-project',
+        ...(action === 'logs.prune' ? { days: 3 } : {}),
+      }, { token: tokenReal });
+      assert.equal(forged.ok, false, `${action} 伪造项目键必须失败`);
+      assert.equal(forged.error.code, 'session/scope-required');
+    }
+    assert.equal(fs.existsSync(seeded), true, '伪造 key 不许产生任何删除');
+
+    // 3) root 令牌不指定项目：落 uncategorized（动作面契约），绝不回落到 proj-real。
+    const rootPrune = await call('logs.prune', { days: 3 });
+    assert.equal(rootPrune.ok, true);
+    assert.equal(rootPrune.value.deleted, 0, 'root 未指定项目时不许碰 proj-real');
+    assert.equal(fs.existsSync(seeded), true);
+
+    const rootRead = await call('logs.read', { sessionId: 'sess-1' });
+    assert.equal(rootRead.ok, false);
+    assert.equal(rootRead.error.code, 'session/log-not-found', '另一个项目的日志读不到');
+  } finally {
+    cleanup(deniedDir);
   }
 });
 
@@ -1803,7 +1799,10 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
     const stats = writer.stats();
     assert.ok(stats.linesRejected > 0, '必须真的触发队列硬上限');
     const persistence = session.getPersistenceStats();
-    assert.equal(persistence.rejectedLines, stats.linesLost, '溢出场景：会话总账必须等于写入器总账');
+    assert.equal(persistence.rejectedLines, stats.linesRejected, '溢出场景：会话永久丢失只等于已确认拒收');
+    assert.equal(session.getStats().droppedLines, stats.linesRejected);
+    assert.equal(stats.linesLost, stats.pendingLines + stats.linesRejected, 'writer 风险口径把 pending 单列后合计');
+    assert.equal(persistence.rejectedLines < stats.linesLost, true, 'accepted-pending 不得提前算作永久丢失');
     assert.ok(persistence.rejectedLines > 0);
     await session.close();
     writer.dispose();
@@ -1890,7 +1889,7 @@ test('小页（P2-3）：maxBytes 小于一行时只返回一整行，不放大�
   }
 });
 
-test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底时钟可注入', async () => {
+test('共享挂接：不挂读取暂停、失败带丢失行数、兜底时钟可注入', async () => {
   const events = [];
   let opened;
   const writer = {
@@ -1903,8 +1902,6 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
       persister.appendLines(['a', 'b']);
       events.push(['stats', persister.stats().appendedLines]);
     },
-    holdReading: (token) => events.push(['hold', token]),
-    releaseReading: (token) => events.push(['release', token]),
     notePersistFailure: (failure, lostLines) => events.push(['failure', failure.code, lostLines]),
   };
   const archive = {
@@ -1927,9 +1924,9 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
   assert.equal(attached, writer);
   assert.equal(opened.createdAt, FIXED_NOW, '没给 createdAt 时必须用注入的时钟，不许读墙钟');
 
-  // 队列满/排空是同一条回压分支的两侧：token 必须与串口读取那边一致。
-  opened.onBackpressure(true);
-  opened.onBackpressure(false);
+  // 落盘积压不再向会话要读取暂停令牌：openSession 只收失败上报与归档配置。
+  assert.equal(opened.onBackpressure, undefined);
+  assert.equal(opened.onRawBackpressure, undefined);
   opened.onFailure({ code: 'logs/write-failed', message: 'disk full', lostLines: 7 });
   opened.onFailure({ code: 'logs/fsync-failed', message: 'sync' });
 
@@ -1937,9 +1934,43 @@ test('共享挂接：回压按住/放开读取、失败带丢失行数、兜底�
     ['persister', 'function', 'function'],
     ['append', 2],
     ['stats', 3],
-    ['hold', 'log-persist'],
-    ['release', 'log-persist'],
     ['failure', 'logs/write-failed', 7],
     ['failure', 'logs/fsync-failed', 0],
   ]);
+});
+
+test('logs.prune：归档层的领域失败原样带码与 details，不折成 host/internal', async () => {
+  const archive = {
+    async prune() {
+      throw Object.assign(new Error('log directory is not safe'), {
+        code: 'session/prune-refused',
+        details: { reason: 'symlink', directoryName: 'evil' },
+      });
+    },
+  };
+  const { call, tokenForProject } = actionHarness({
+    services: { logs: { archive }, sessions: { listOpenSessionIds: () => [] } },
+  });
+  const result = await call('logs.prune', { days: 3 }, { token: tokenForProject('proj-prune-failure') });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'session/prune-refused');
+  assert.deepEqual(result.error.details, { reason: 'symlink', directoryName: 'evil' });
+  assert.notEqual(result.error.code, 'host/internal');
+});
+
+test('logs.sessions：归档层失败原样带码与 details', async () => {
+  const archive = {
+    async listSessions() {
+      throw Object.assign(new Error('directory listing failed'), {
+        code: 'session/log-read-failed',
+        details: { directoryName: 'broken' },
+      });
+    },
+  };
+  const { call, tokenForProject } = actionHarness({ services: { logs: { archive } } });
+  const result = await call('logs.sessions', {}, { token: tokenForProject('proj-sessions-failure') });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'session/log-read-failed');
+  assert.deepEqual(result.error.details, { directoryName: 'broken' });
+  assert.notEqual(result.error.code, 'host/internal');
 });

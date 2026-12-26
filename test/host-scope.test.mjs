@@ -183,7 +183,11 @@ test('assembly: host.status, sessions.list and serial_status all call listSessio
     const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service, host: {} } });
 
     // ① 项目级令牌：只看到自己那个项目，两个项目各一条、返回 1 条。
-    const projectResult = await dispatcher.dispatch(actionRequest(action, {}, projectToken), { token: projectToken });
+    // F1：登记 kind 是 mcp → 验证后仍按 mcp 收紧，需要匹配的 projectKey 提示。
+    const projectResult = await dispatcher.dispatch(
+      actionRequest(action, { projectKey: 'C:/work/a' }, projectToken),
+      { token: projectToken },
+    );
     assert.equal(projectResult.ok, true, JSON.stringify(projectResult.error));
     assert.equal(seen.length, 1, `${action}：listSessions 只被调用一次`);
     assert.deepEqual({ ...seen[0] }, { level: 'project', projectKey: 'C:/work/a' }, `${action}：传下去的是令牌绑定的作用域`);
@@ -220,9 +224,16 @@ test('scope: assembly: the action layer never filters arrays and never caches a 
   }
   // `GLOBAL_SCOPE` 只许出现在**端口占用判定**那一处：那是主机事实（谁占着 COM 口），
   // 不是"调用方看得见什么"；读会话的动作一律用令牌现取的那个 scope。
+  // F7 后端口列表的处理器搬进了 `host/drivers/serial-port-catalog.js` 的能力声明，
+  // 所以动作面必须一处都没有，唯一那处在驱动文件里。
   const globalUses = source.split('\n').filter((line) => line.includes('GLOBAL_SCOPE') && !line.startsWith('import '));
-  assert.equal(globalUses.length, 1, 'GLOBAL_SCOPE 只许用在 ports.list 的占用判定');
-  assert.ok(globalUses[0].includes('listSessions({ scope: GLOBAL_SCOPE })'), '唯一那处是端口占用判定（读全机的"谁占着口"）');
+  assert.equal(globalUses.length, 0, 'GLOBAL_SCOPE 不许再留在动作面：端口占用判定已迁入驱动声明');
+  const driverSource = readFileSync(path.join(ROOT, 'host/drivers/serial-port-catalog.js'), 'utf8')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  const driverGlobalUses = driverSource.split('\n').filter((line) => line.includes('GLOBAL_SCOPE') && !line.startsWith('import '));
+  assert.equal(driverGlobalUses.length, 1, 'GLOBAL_SCOPE 只许用在端口感驱动的占用判定');
+  assert.ok(driverGlobalUses[0].includes('listSessions({ scope: GLOBAL_SCOPE })'), '唯一那处是端口占用判定（读全机的"谁占着口"）');
   // 唯一允许的 `.filter(` 是 `serial.read` 按行号游标挑行（那是分页，不是项目过滤）。
   for (const line of source.split('\n').filter((text) => text.includes('.filter('))) {
     assert.ok(line.includes('line.seq >= from'), `动作层不许对服务返回的数组做二次过滤：${line.trim()}`);
@@ -271,12 +282,12 @@ async function mcpProjectToken(base, rootTokenValue, project) {
   return payload.token;
 }
 
-/** 带令牌的一次 `/rpc`（`client.kind:'mcp'` 只作分类，权限由令牌定）。 */
-async function postRpc(base, token, action, params = {}) {
+/** 带令牌的一次 `/rpc`；`kind` 默认 `mcp`（权限仍由令牌定，kind 决定是否走 mcp 的令牌/提示校验）。 */
+async function postRpc(base, token, action, params = {}, { kind = 'mcp' } = {}) {
   const response = await fetch(`${base}${ENDPOINTS.RPC}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
-    body: JSON.stringify({ action, params, client: { kind: 'mcp', pid: 4242 } }),
+    body: JSON.stringify({ action, params, client: { kind, pid: 4242 } }),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -291,10 +302,18 @@ test('scope 1: an MCP token asking level global gets session/scope-required', as
   assert.equal(denied.body.error.code, SCOPE_REQUIRED_CODE);
   assert.equal(denied.body.error.code, 'session/scope-required');
 
-  // ② 同一把令牌不提 level：作用域仍是注册时定死的 project，也只看到那个项目。
-  const allowed = await postRpc(base, token, 'host.status', {});
+  // ② 同一把令牌不提 level、带匹配的 projectKey 提示：作用域仍是注册时定死的 project，只看到那个项目。
+  const allowed = await postRpc(base, token, 'host.status', { projectKey: 'C:/work/a' });
   assert.equal(allowed.body.ok, true, JSON.stringify(allowed.body.error));
   assert.deepEqual(allowed.body.value.sessions.map((entry) => entry.id), ['serial-a-1']);
+
+  // ③ v3 §5.4：mcp 请求缺 params.projectKey 提示一律越权；root token 也不能用于 client.kind:'mcp'。
+  const noHint = await postRpc(base, token, 'host.status', {});
+  assert.equal(noHint.status, 400);
+  assert.equal(noHint.body.error.code, SCOPE_REQUIRED_CODE, 'mcp 缺 projectKey 提示是越权');
+  const rootAsMcp = await postRpc(base, clients.rootToken, 'host.status', { projectKey: 'C:/work/a' });
+  assert.equal(rootAsMcp.status, 400);
+  assert.equal(rootAsMcp.body.error.code, SCOPE_REQUIRED_CODE, 'mcp 必须项目级令牌，root token 被拒');
 });
 
 test('scope 2: token bound to A with params.projectKey=B sees only A, B is session/scope-required', async (t) => {
@@ -306,6 +325,7 @@ test('scope 2: token bound to A with params.projectKey=B sees only A, B is sessi
     { projectKey: 'C:/work/b' },
     { scope: { projectKey: 'C:/work/b' } },
     { scope: { level: 'project', projectKey: 'C:/work/b' } },
+    { projectKey: 'C:/work/a', scope: { level: 'project', projectKey: 'C:/work/b' } },
   ]) {
     const denied = await postRpc(base, token, 'sessions.list', hint);
     assert.equal(denied.status, 400, `hint ${JSON.stringify(hint)}`);
@@ -318,12 +338,20 @@ test('scope 2: token bound to A with params.projectKey=B sees only A, B is sessi
   assert.equal(seenA.body.value.projectKey, 'C:/work/a');
   assert.deepEqual(seenA.body.value.sessions.map((entry) => entry.project), ['C:/work/a']);
 
-  // ③ 不提提示也只看到 A：作用域来自令牌，不来自 payload 缺省。
-  const bare = await postRpc(base, token, 'host.status', {});
-  assert.deepEqual(bare.body.value.sessions.map((entry) => entry.id), ['serial-a-1']);
+  // ③ v3 §5.4：mcp 请求必须有 params.projectKey 提示（只有 scope 提示不够），
+  // 缺提示/只有 scope 提示一律越权且不泄露任何会话；带匹配提示只看到 A。
+  for (const hint of [{}, { scope: { level: 'project', projectKey: 'C:/work/a' } }]) {
+    const bare = await postRpc(base, token, 'host.status', hint);
+    assert.equal(bare.status, 400, JSON.stringify(hint));
+    assert.equal(bare.body.error.code, SCOPE_REQUIRED_CODE, JSON.stringify(hint));
+    assert.equal(JSON.stringify(bare.body).includes('serial-a-1'), false, '被拒请求不返回会话');
+  }
+  const hintedA = await postRpc(base, token, 'host.status', { projectKey: 'C:/work/a' });
+  assert.deepEqual(hintedA.body.value.sessions.map((entry) => entry.id), ['serial-a-1']);
 
-  // ④ 对照：root token（壳）看得到两条——上面对 A 的"只看得到一条"不是服务空的假象。
-  const shell = await postRpc(base, clients.rootToken, 'host.status', {});
+  // ④ 对照：root token（壳，client.kind:'shell'）看得到两条——上面对 A 的"只看得到一条"不是服务空的假象。
+  const shell = await postRpc(base, clients.rootToken, 'host.status', {}, { kind: 'shell' });
+  assert.equal(shell.body.ok, true, JSON.stringify(shell.body.error));
   assert.equal(shell.body.value.sessions.length, 2);
 });
 
@@ -366,7 +394,7 @@ test('scope 3: logs.prune cannot cross projects', async () => {
     const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
     const ownDir = await seedPrunableDir(archive, { projectKey: 'C:/work/a', sessionId: 'serial-log-a' });
     const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
-    const { registry, token } = registered('C:/work/a');
+    const { registry, token } = registered('C:/work/a', 'cli');
     const dispatcher = pruneDispatcher(archive, registry);
 
     // ① 提示写别的项目：越权（不是参数错），一个目录都不许动、也不许走到服务层。

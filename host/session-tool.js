@@ -1,5 +1,6 @@
 import {
   errorDetails,
+  executionAgentName,
   executionScope,
   executionSessionMeta,
   failure,
@@ -15,7 +16,6 @@ import {
   DEFAULT_BAUD_RATE,
   FLOW_VALUES,
   PARITY_VALUES,
-  PRESENCE_POLICIES,
   SERIAL_KINDS,
   STOP_BITS_VALUES,
   parseSerialOpenOptions,
@@ -26,7 +26,7 @@ const DEFAULT_WAIT_ONLINE_MS = 60000;
 const MIN_WAIT_ONLINE_MS = 1000;
 const MAX_WAIT_ONLINE_MS = 2 * 60 * 60 * 1000;
 
-const TOOL_DESCRIPTION = 'Connect, disconnect, wait for, inspect, or write to Serial Log sessions. AI has the same serial-session privileges as the human panel: open, close and write use the same single SerialLogService and shared log buffer, with no human-only gate. An intermittent device (a sender that sleeps and disappears from USB) is opened with presencePolicy=intermittent plus a stableId; when it is offline the session is a preserved waiting-device session instead of an error, and wait-online waits for the next wake-up. Opening a port does not require DSH approval.';
+const TOOL_DESCRIPTION = 'Connect, disconnect, wait for, inspect, or write to Serial Log sessions. AI has the same serial-session privileges as the human panel: open, close and write use the same single SerialLogService and shared log buffer, with no human-only gate. There is one persistent serial session kind: offline devices keep their session id and logs in waiting-device and recover automatically; stableId binds discovery to device identity and ambiguous identity is never auto-taken over. Opening a port does not require DSH approval.';
 
 const PARAMETERS = {
   type: 'object',
@@ -36,11 +36,11 @@ const PARAMETERS = {
     action: {
       type: 'string',
       enum: ACTIONS,
-      description: 'open creates a serial session (multiple ports may stay open at once); close disconnects the given sessionId or the most recent session; status returns the active session or null; list returns every session; wait-online waits for an intermittent device to come online; write sends data through an existing session as source=agent.',
+      description: 'open creates or reuses a serial session (multiple ports may stay open at once); close disconnects the given sessionId or the most recent session and stops reconnect; status returns the active session or null; list returns every session; wait-online waits for the device to come online; write sends data through an existing session as source=agent.',
     },
     portPath: {
       type: 'string',
-      description: 'Serial port path, such as COM7. Required for open unless presencePolicy=intermittent with a stableId.',
+      description: 'Serial port path, such as COM7. Required for open unless stableId is given.',
     },
     baudRate: {
       type: 'integer',
@@ -54,31 +54,22 @@ const PARAMETERS = {
     },
     stableId: {
       type: 'string',
-      description: 'Stable port identity (PnP id or serial number) used for discovery and reconnect. Required for presencePolicy=intermittent.',
-    },
-    autoReconnect: {
-      type: 'boolean',
-      description: 'Enable automatic reconnect after a transport loss.',
-    },
-    presencePolicy: {
-      type: 'string',
-      enum: PRESENCE_POLICIES,
-      description: 'strict (device must be online) or intermittent (device may sleep and disappear; the session survives offline). Defaults to strict.',
+      description: 'Stable port identity (PnP id or serial number) used for reuse and reconnect across COM renumbering.',
     },
     absenceTimeoutMs: {
       type: 'integer',
       minimum: 0,
-      description: 'How long an intermittent session may stay offline before it reports device/timeout. 0 waits forever. Defaults to 0.',
+      description: 'How long a session may stay offline before it reports device/timeout. 0 waits forever. Defaults to 0.',
     },
     reconnectDelaysMs: {
       type: 'array',
       items: { type: 'integer', minimum: 0 },
-      description: 'Backoff delays for intermittent device discovery. Defaults to [250,500,1000,2000,5000,10000].',
+      description: 'Backoff delays for device discovery. Defaults to [250,500,1000,2000,5000,10000].',
     },
     waitForDeviceMs: {
       type: 'integer',
       minimum: 0,
-      description: 'How long open waits for the device to appear. 0 returns a pending waiting-device session for intermittent devices.',
+      description: 'How long open waits for the device to appear; 0 returns a preserved waiting-device session.',
     },
     maxLines: {
       type: 'integer',
@@ -165,8 +156,6 @@ function parseArgs(args = {}) {
     baudRate: args.baudRate,
     kind: args.kind,
     stableId: args.stableId,
-    autoReconnect: args.autoReconnect,
-    presencePolicy: args.presencePolicy,
     absenceTimeoutMs: args.absenceTimeoutMs,
     waitForDeviceMs: args.waitForDeviceMs,
     reconnectDelaysMs: args.reconnectDelaysMs,
@@ -180,13 +169,10 @@ function parseArgs(args = {}) {
     dtr: args.dtr,
   };
   const validatesOpen = args.action === 'open'
-    || (args.action === 'wait-online' && (args.presencePolicy !== undefined || args.stableId !== undefined));
+    || (args.action === 'wait-online' && args.stableId !== undefined);
   let open;
   if (validatesOpen) {
-    const request = args.action === 'wait-online' && args.presencePolicy === undefined
-      ? { ...openRequest, presencePolicy: 'intermittent' }
-      : openRequest;
-    const validation = parseSerialOpenOptions(request);
+    const validation = parseSerialOpenOptions(openRequest);
     if (!validation.ok) return { ok: false, result: failure('session/validation-failed', validation.message) };
     open = validation.options;
   }
@@ -223,26 +209,35 @@ function parseArgs(args = {}) {
 }
 
 async function waitOnline({ service, values, exec, scope }) {
-  let session = service.findSerialSession({ sessionId: values.sessionId, ...values.open, scope });
+  let session;
+  try {
+    session = service.findSerialSession({ sessionId: values.sessionId, ...values.open, scope });
+  } catch (error) {
+    return failure(serviceErrorCode(error, DEVICE_WAIT_CODES.ambiguous), operationErrorMessage(error), {
+      details: errorDetails(error),
+    });
+  }
   let created = false;
 
-  if (session === null && values.open?.stableId !== undefined && values.open.presencePolicy !== 'strict' && typeof service.open === 'function') {
+  if (session === null && values.open?.stableId !== undefined && typeof service.open === 'function') {
     const active = typeof service.findSerialSession === 'function' ? service.findSerialSession({ scope }) : null;
     if (active === null || active === undefined) {
-      // 建会话也只有一套规则：wait-online 固定 intermittent、不等待设备。
+      // 建会话也只有一套规则：离线可建、不等待设备。
       const validation = parseSerialOpenOptions({
         ...values.open,
-        presencePolicy: 'intermittent',
         waitForDeviceMs: 0,
       });
       if (!validation.ok) return failure('session/validation-failed', validation.message);
       try {
         session = await service.open({
           ...validation.options,
+          // 工具开的会话同样属于 agent：channel 决定 openedBy，agent 决定徽标来源名。
+          ...executionSessionMeta(exec),
           // 落点要跟着调用方项目走：否则自己开的会话落在默认项目，随后
           // status/write 被隔离挡住，再调一次 wait-online 还会重复开门。
           projectKey: scope.projectKey,
           ...scope.dshSessionId === null ? {} : { dshSessionId: scope.dshSessionId },
+          agent: executionAgentName(exec),
         });
         created = true;
       } catch (error) {
@@ -341,6 +336,11 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
           const session = await service.open({
             ...values.open,
             ...executionSessionMeta(exec),
+            // 工具提交的来源名要落在会话投影上，壳里的徽标才不是清一色 ai。
+            agent: executionAgentName(exec),
+            // 冲突判定与 status/list/close 同一 scope：看不见、也关不掉的旧会话
+            // 不能把新打开挡在 already-active 上。
+            scope,
           });
           return { ok: true, action: 'open', session: sessionInfo(session) };
         } catch (error) {
@@ -399,34 +399,4 @@ export function createSerialSessionTool({ service, resolveCallerScope = null } =
       }
     },
   };
-}
-
-export function registerSerialSessionTool(ctx, deps = {}) {
-  if (ctx === null || typeof ctx !== 'object') return undefined;
-  const tool = createSerialSessionTool(deps);
-
-  if (typeof ctx.inject === 'function') {
-    return ctx.inject(['tools'], (toolsCtx) => {
-      if (toolsCtx === null || typeof toolsCtx !== 'object') return undefined;
-      if (toolsCtx.tools !== null && typeof toolsCtx.tools?.register === 'function') {
-        if (typeof toolsCtx.effect === 'function') {
-          return toolsCtx.effect(
-            () => toolsCtx.tools.register(tool),
-            'serial-log: session tool',
-          );
-        }
-        return toolsCtx.tools.register(tool);
-      }
-      return undefined;
-    });
-  }
-
-  if (ctx.tools !== null && typeof ctx.tools?.register === 'function') {
-    if (typeof ctx.effect === 'function') {
-      return ctx.effect(() => ctx.tools.register(tool), 'serial-log: session tool');
-    }
-    return ctx.tools.register(tool);
-  }
-
-  return undefined;
 }

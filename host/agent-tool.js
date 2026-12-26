@@ -53,7 +53,7 @@ const PARAMETERS = {
     },
     waitForDevice: {
       type: 'boolean',
-      description: 'For wait: first wait for an intermittent device to come online, then match the query in the lines that follow. Defaults to false.',
+      description: 'For wait: first wait for the device to come online (offline sessions are preserved and recover automatically), then match the query in the lines that follow. Defaults to false.',
     },
   },
 };
@@ -485,43 +485,4 @@ function waitForMatch({
  */
 export function createSerialLogTool({ catalog, service, resolveCallerScope = null } = {}) {
   return buildTool({ catalog: catalog ?? null, service: service ?? null, resolveCallerScope });
-}
-
-/**
- * Register the tool through the optional Host tools service. When `tools` is
- * unavailable, Cordis keeps this registration pending and the rest of the
- * plugin continues to work.
- *
- * @param {object} ctx
- * @param {{ catalog?: { list: Function }, service?: object, resolveCallerScope?: Function }} deps
- * @returns {unknown}
- */
-export function registerSerialLogTool(ctx, deps = {}) {
-  if (ctx === null || typeof ctx !== 'object') return undefined;
-  const tool = createSerialLogTool(deps);
-
-  if (typeof ctx.inject === 'function') {
-    return ctx.inject(['tools'], (toolsCtx) => {
-      if (toolsCtx === null || typeof toolsCtx !== 'object') return undefined;
-      if (toolsCtx.tools !== null && typeof toolsCtx.tools?.register === 'function') {
-        if (typeof toolsCtx.effect === 'function') {
-          return toolsCtx.effect(
-            () => toolsCtx.tools.register(tool),
-            'serial-log: agent tool',
-          );
-        }
-        return toolsCtx.tools.register(tool);
-      }
-      return undefined;
-    });
-  }
-
-  if (ctx.tools !== null && typeof ctx.tools?.register === 'function') {
-    if (typeof ctx.effect === 'function') {
-      return ctx.effect(() => ctx.tools.register(tool), 'serial-log: agent tool');
-    }
-    return ctx.tools.register(tool);
-  }
-
-  return undefined;
 }

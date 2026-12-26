@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSerialLogTool, registerSerialLogTool } from '../host/agent-tool.js';
+import { createSerialLogTool } from '../host/agent-tool.js';
 
 const PORTS = [
   {
@@ -252,53 +252,4 @@ test('serial_log: session actions return the connection guidance when no session
     assert.equal(result.error.code, 'session/not-found', action);
     assert.equal(result.error.message, '请先在 Serial Log 面板连接设备', action);
   }
-});
-
-test('serial_log: registration uses the optional tools service and the expected effect label', () => {
-  const session = new FakeSession();
-  const tool = createTool({ session });
-  let registered = null;
-  let services = null;
-  let effectLabel = null;
-  const toolsCtx = {
-    effect(callback, label) {
-      effectLabel = label;
-      const disposer = callback();
-      return disposer;
-    },
-    tools: {
-      register(definition) {
-        registered = definition;
-        return () => {};
-      },
-    },
-  };
-  const ctx = {
-    inject(serviceNames, callback) {
-      services = serviceNames;
-      callback(toolsCtx);
-    },
-  };
-
-  registerSerialLogTool(ctx, {
-    catalog: { list: async () => PORTS },
-    service: createService(session),
-  });
-
-  assert.deepEqual(services, ['tools']);
-  assert.equal(effectLabel, 'serial-log: agent tool');
-  assert.equal(registered.name, tool.name);
-});
-
-test('serial_log: registration is a no-op when the optional tools service is unavailable', () => {
-  const ctx = {
-    inject() {
-      // The optional service never appears; Cordis leaves the plugin active.
-    },
-  };
-
-  assert.doesNotThrow(() => registerSerialLogTool(ctx, {
-    catalog: { list: async () => PORTS },
-    service: createService(new FakeSession()),
-  }));
 });

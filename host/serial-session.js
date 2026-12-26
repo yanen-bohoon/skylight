@@ -1,6 +1,5 @@
 import { LineAssembler } from './line-assembler.js';
 import { LogRingBuffer } from './log-ring-buffer.js';
-import { ReadBackpressureGate, PAUSED_READ_CAPACITY_BYTES, readBytesPerSecond, safeReadPauseMs } from './read-backpressure.js';
 import {
   DroppedLineLedger,
   DROPPED_LEDGER_ARCHIVED,
@@ -16,9 +15,17 @@ import {
   DEFAULT_STOP_BITS,
   FLOW_VALUES,
   PARITY_VALUES,
-  PRESENCE_POLICIES,
   STOP_BITS_VALUES,
+  parseSerialConfigureOptions,
 } from './serial-open-options.js';
+import { presenceOf, publicStateOf } from './session-state.js';
+import {
+  hostIsoTime,
+  isPresenceEventType,
+  lineEventOf,
+  presenceEventOfState,
+  presenceEventPayload,
+} from './serial-event.js';
 
 const OPEN_FAILED = 'port/open-failed';
 const CLOSE_FAILED = 'session/close-failed';
@@ -27,10 +34,11 @@ const WRITE_FAILED = 'session/write-failed';
 const DEVICE_OFFLINE = 'device/offline';
 const DEVICE_TIMEOUT = 'device/timeout';
 const DEVICE_AMBIGUOUS = 'device/ambiguous';
-const OPEN_STATES = ['connecting', 'connected', 'reconnecting', 'flashing', 'resuming', 'waiting-device', 'ambiguous'];
+const ACTIVE_OPEN_STATES = ['connecting', 'connected', 'flashing', 'resuming'];
 const TRANSIENT_OPEN_CODES = ['port/not-found', 'port/open-failed', 'device/offline'];
 const DEVICE_REAPPEAR_EVENT_KIND = 'presence';
 const DEVICE_OFFLINE_EVENT = '设备离线，等待重新出现';
+const PRESENCE_EVENT_LIMIT = 256;
 const DEFAULT_STATS_INTERVAL_MS = 1000;
 // 33 ms keeps typing latency imperceptible while capping a flood at ~30 frames
 // per second instead of one frame per USB packet.
@@ -42,13 +50,6 @@ const MAX_PENDING_DATA_LINES = 2000;
 const MAX_PENDING_DATA_BYTES = 256 * 1024;
 const DEFAULT_PANEL_SNAPSHOT_MAX_LINES = 2000;
 const DEFAULT_PANEL_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
-
-// 暂停中被丢掉驱动尾巴的三条路径。三条都记账，cause 各自可分辨。
-const PAUSED_DISCARD_LABELS = Object.freeze({
-  'close-while-paused': '关闭会话',
-  'suspend-while-paused': '烧录挂起',
-  'lost-while-paused': '端口丢失',
-});
 
 function normalizeDataBits(value) {
   return DATA_BITS_VALUES.includes(value) ? value : DEFAULT_DATA_BITS;
@@ -106,6 +107,30 @@ function normalizeError(error, fallbackCode) {
     ? error.code
     : fallbackCode;
   return new SerialSessionError(code, message, { cause: causeOf(error) });
+}
+
+/**
+ * `configure()` 的失败保留 Host 域的 `port/*` / `session/*` 码（驱动拒绝参数
+ * 与校验失败是两件事），其余底噪折成 `session/configure-failed`，并把驱动给的
+ * `details`（例如 `fields`）原样带出去。
+ */
+function normalizeConfigureError(error) {
+  const message = errorMessage(error);
+  const rawCode = error !== null && typeof error === 'object' && typeof error.code === 'string'
+    ? error.code
+    : '';
+  const code = rawCode.startsWith('port/') || rawCode.startsWith('session/')
+    ? rawCode
+    : 'session/configure-failed';
+  const own = error !== null && typeof error === 'object'
+    && error.details !== null && typeof error.details === 'object'
+    ? { ...error.details }
+    : {};
+  if (own.cause === undefined) {
+    const cause = causeOf(error);
+    if (cause !== undefined) own.cause = cause;
+  }
+  return new SerialSessionError(code, message, own);
 }
 
 /**
@@ -191,7 +216,7 @@ function tailLinesByBudget(lines, maxLines, maxBytes) {
  * One active serial session. The session owns the line assembler, the
  * transport lifecycle, and the frame stream consumed by subscribers.
  *
- * When `autoReconnect` is enabled, a transport close or error starts a
+ * Recovery is always enabled: a transport close or error starts a bounded
  * reconnect loop. Every attempt resolves the stable port identity again, so a
  * native USB device that returns under a different COM port can be reopened.
  */
@@ -220,27 +245,26 @@ export class SerialSession {
   #pendingDataLineBytes = [];
   #pendingDataBytes = 0;
   #pendingDataDropped = 0;
-  // 源头回压：消费者按住读取时，串口的读停在驱动缓冲里。
-  #readBackpressure;
-  // 从传输层读进来的**原始字节**（含还没成行的半行）。`#totalBytes` 只数已装配
-  // 成行的字节，用它判「暂停期间有没有读到东西」会把半行漏掉。
-  #receivedBytes = 0;
   // 丢行账本：两种口径都只在这里累加与查询。顺序是口径的一半——先落盘、
   // 再进环（见 #appendLines），所以归档数只在「挤出且已落盘」时结算。
   #ledger = new DroppedLineLedger();
-  // 最近一段已经记过账的暂停段号（同一段暂停不重复记账）。
-  #accountedEpisodeId = 0;
-  // 估算「暂停期间到达了多少字节」的基准：优先用暂停前的实测吞吐（USB CDC 的
-  // 标称码率往往只是名义值），没有历史就退回标称码率。
-  #statsLastReceivedBytes = 0;
-  #observedBytesPerSecond = 0;
-  #bytesPerSecondAtPause = 0;
+  // 行游标（1 起）→ 该行首字节在原始 RX 逻辑流中的起始字节偏移（不含换行符）。
+  #lineStreamOffsets = new Map();
+  #nextStreamByteOffset = 0;
+  #lastStateFrameAt = 0;
   #dataFlushTimer = null;
   #statsLastAt = 0;
   #statsLastBytes = 0;
   #statsLastLines = 0;
-  #autoReconnect = false;
   #stableId = null;
+  // 单调递增的会话代次：每次释放/重连/挂起/关闭都 +1，供异步恢复步骤与
+  // 外部调用校验「还是不是同一个物理连接」。
+  #generation = 0;
+  // 单调递增的传输打开尝试序号：初开重试、重连重试与恢复每次真实尝试 transport.open() 都 +1，
+  // 供证据层区分同一代次内失败尝试与成功尝试的窗口行（失败尝试不得泄漏进最终会话）。
+  #attempt = 0;
+  // 当前传输实际绑定的设备身份快照，等待/重连/恢复之后都按它重新核对。
+  #attachedIdentity = null;
   #resolvePort = null;
   #reconnectDelaysMs = [...DEFAULT_RECONNECT_DELAYS_MS];
   #writeTimeoutMs = 5000;
@@ -248,9 +272,9 @@ export class SerialSession {
   #reconnectGeneration = 0;
   #manualClose = false;
   #closing = false;
+  // 成功关闭是终态：之后再次 open() 必须拒绝，不能把关闭标志重置回可连接。
+  #closed = false;
   #suspendedForFlash = false;
-  #presencePolicy = 'strict';
-  #presencePolicyExplicit = false;
   #absenceTimeoutMs = 0;
   #absenceTimer = null;
   #waitForDeviceMs = 0;
@@ -260,10 +284,19 @@ export class SerialSession {
   #lossAnnounced = false;
   #onlineAnnounced = false;
   #lastErrorCode = null;
-  #onlineWaiters = new Set();
+  // 泛化后的 presence waiter 集合：waitForOnline（kind:'online'）与 waitForPresence 共用
+  // 同一套 settle/cleanup/定时器/abort；不写第二套轮询。
+  #presenceWaiters = new Set();
+  // 有界 presence 事件日志（最多最近 256 条）；cursor 从 1 起单调递增，与行游标无关。
+  #presenceEvents = [];
+  #presenceCursor = 0;
+  #lastPresenceType = null;
   // 落盘写入器（由 SerialLogService 注入）。收数据从此只依赖磁盘：每装配出一行
   // 就同步入队，界面订不订阅、消费快不快都不影响它。
   #linePersister = null;
+  // 原始字节写入器（与行日志同目录、独立有界队列）。只收 RX 原始 chunk；队列
+  // 装不下或写失败时由它自己把缺口记进 lostBytes/gaps（§4.3）。
+  #rawPersister = null;
   #enqueuedLines = 0;
   #persistFailure = null;
   #persistFailureAnnounced = false;
@@ -284,12 +317,10 @@ export class SerialSession {
     dtr = false,
     transport,
     transportFactory,
-    autoReconnect = false,
     stableId,
     resolvePort,
     reconnectDelaysMs = DEFAULT_RECONNECT_DELAYS_MS,
     writeTimeoutMs = 5000,
-    presencePolicy,
     absenceTimeoutMs = 0,
     waitForDeviceMs = 0,
     maxLines = 100000,
@@ -300,23 +331,12 @@ export class SerialSession {
     if (typeof id !== 'string' || id.length === 0) {
       throw new TypeError('SerialSession requires a non-empty id');
     }
-    if (presencePolicy !== undefined && !PRESENCE_POLICIES.includes(presencePolicy)) {
-      throw new SerialSessionError('session/validation-failed', `presencePolicy must be one of ${PRESENCE_POLICIES.join(', ')}`);
-    }
-
     const hasPath = typeof path === 'string' && path.length > 0;
-    this.#presencePolicy = presencePolicy === 'intermittent' ? 'intermittent' : 'strict';
-    this.#presencePolicyExplicit = presencePolicy !== undefined;
-    if (!hasPath && this.#presencePolicy !== 'intermittent') {
-      throw new TypeError('SerialSession requires a non-empty path');
+    const hasStableId = typeof stableId === 'string' && stableId.length > 0;
+    if (!hasPath && !hasStableId) {
+      throw new TypeError('SerialSession requires a non-empty path or stableId');
     }
-    this.#stableId = typeof stableId === 'string' && stableId.length > 0 ? stableId : null;
-    if (this.#presencePolicy === 'intermittent' && this.#stableId === null) {
-      throw new SerialSessionError(
-        'session/validation-failed',
-        'intermittent presencePolicy requires a stableId',
-      );
-    }
+    this.#stableId = hasStableId ? stableId : null;
 
     this.id = id;
     this.path = hasPath ? path : '';
@@ -332,13 +352,6 @@ export class SerialSession {
     this.rts = rts === true;
     this.dtr = dtr === true;
     this.#buffer = new LogRingBuffer({ maxLines, maxBytes });
-    this.#readBackpressure = new ReadBackpressureGate({
-      pause: () => this.#pauseTransportReading(),
-      resume: () => this.#resumeTransportReading(),
-      safePauseMs: () => safeReadPauseMs(this.baudRate),
-      bytesRead: () => this.#receivedBytes,
-      onOverflow: (info) => this.#reportReadOverflow(info),
-    });
     this.#assembler = new LineAssembler({ maxLineChars });
     this.#flashAssembler = new LineAssembler({ maxLineChars });
     this.#statsIntervalMs = typeof statsIntervalMs === 'number' && Number.isFinite(statsIntervalMs) && statsIntervalMs > 0
@@ -346,7 +359,6 @@ export class SerialSession {
       : DEFAULT_STATS_INTERVAL_MS;
     this.#fixedTransport = transport ?? null;
     this.#transportFactory = transportFactory ?? null;
-    this.#autoReconnect = autoReconnect === true || this.#presencePolicy === 'intermittent';
     this.#resolvePort = typeof resolvePort === 'function' ? resolvePort : null;
     this.#reconnectDelaysMs = normalizeReconnectDelays(reconnectDelaysMs);
     this.#writeTimeoutMs = Number.isFinite(writeTimeoutMs) && writeTimeoutMs > 0 ? Math.floor(writeTimeoutMs) : 5000;
@@ -375,25 +387,48 @@ export class SerialSession {
     if (this.chip !== null) info.chip = this.chip;
     if (this.vendorId !== null) info.vendorId = this.vendorId;
     if (this.productId !== null) info.productId = this.productId;
-    if (this.#presencePolicy === 'intermittent' || this.#presencePolicyExplicit) {
-      info.presencePolicy = this.#presencePolicy;
-    }
-    if (this.#presencePolicy === 'intermittent') {
-      info.state = this.#state;
-      info.lastSeen = this.#lastSeen;
-      info.offlineSince = this.#offlineSince;
-      info.reconnectAttempt = this.#reconnectAttempt;
-      info.absenceTimeoutMs = this.#absenceTimeoutMs;
-    }
+    info.state = this.#state;
+    info.generation = this.#generation;
+    info.lastSeen = this.#lastSeen;
+    info.offlineSince = this.#offlineSince;
+    info.reconnectAttempt = this.#reconnectAttempt;
+    info.absenceTimeoutMs = this.#absenceTimeoutMs;
     return info;
-  }
-
-  getPresencePolicy() {
-    return this.#presencePolicy;
   }
 
   getState() {
     return this.#state;
+  }
+
+  /** 当前会话代次；每次传输断开/挂起/恢复/关闭都会递增。 */
+  getGeneration() {
+    return this.#generation;
+  }
+
+  /** 当前/最近一次传输打开尝试序号（每次 transport.open() 尝试递增，初开重试亦区分）。 */
+  getAttempt() {
+    return this.#attempt;
+  }
+
+  /** 最近一次非烧录挂起的物理掉线/迁移重连原因（供证据层区分烧录恢复与真实离线）。 */
+  getLossCause() {
+    return this.#lastLossCause ?? null;
+  }
+
+  #lastLossCause = null;
+
+  /**
+   * 唯一可信身份快照：会话持有的稳定身份与实际打开的端口路径成对绑定。
+   * 外部动作（probe/erase/flash）每次调用前都用它核对目标，防止「探测后换设备」。
+   */
+  getIdentity() {
+    return {
+      id: this.id,
+      path: this.path.length > 0 ? this.path : null,
+      stableId: this.#stableId,
+      generation: this.#generation,
+      state: this.#state,
+    };
   }
 
   getSnapshot() {
@@ -417,7 +452,8 @@ export class SerialSession {
    * 挂上落盘写入器。
    *
    * 写入器是同步入队的：`#appendLines` 调它不会把串口读取路径变成异步，也不等
-   * 界面消费。队列满时写入器通过 `holdReading` 按住串口读（回压），而不是丢行。
+   * 界面消费。写队列有界；装不下时写入器明确拒收并上报，串口读取继续，不被磁盘
+   * 积压反向暂停。
    *
    * @param {{
    *   appendLines: (lines: Array<object>) => { accepted?: number, rejected?: number },
@@ -436,16 +472,97 @@ export class SerialSession {
   }
 
   /**
-   * 落盘诊断（三个口径 + 崩溃窗口）：
+   * 第三阶段：按会话行游标查归档 lines.ndjson 中该行的起始字节偏移（EvidenceRef）。
+   * 写入器未挂接或该行未落入写入器时返回 null；不抛错、不触发 IO。
+   */
+  getLineOffset(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.offsetOfLine !== 'function') return null;
+    try {
+      const offset = persister.offsetOfLine(lineCursor);
+      return Number.isInteger(offset) && offset >= 0 ? offset : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 第三阶段：按行游标查该行在原始 RX 字节流中的起始字节偏移（EvidenceRef.rawByteOffset）。
+   * 在行组装源头记录，含跨帧断行/多字节 UTF-8 的精确字节位置；找不到返回 null。
+   */
+  getLineRawByteOffset(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    return this.#lineStreamOffsets.get(lineCursor) ?? null;
+  }
+
+  /**
+   * 挂上原始字节写入器（`serial_read.raw` / `serial_raw_read` 的数据源）。
+   *
+   * 与行写入器一样是同步入队，但不共享队列：raw 自己的有界队列装不下时明确
+   * 记入 `lostBytes`/`gaps`，不反向暂停串口读取。挂接失败不在会话侧抛。
+   *
+   * @param {{ append: (chunk: Buffer|Uint8Array) => void, stats: () => object } | null} persister
+   */
+  setRawPersister(persister) {
+    if (persister === null || persister === undefined) {
+      this.#rawPersister = null;
+      return;
+    }
+    if (typeof persister.append !== 'function') {
+      throw new TypeError('raw persister must provide append()');
+    }
+    this.#rawPersister = persister;
+  }
+
+  /**
+   * `serial_read.raw` 摘要。只回冻结字段；不可用时只回 `available/reason`。
+   * raw 的任何异常都降级为 `open-failed`，绝不让读取日志的调用炸掉。
+   */
+  getRawStatus() {
+    const persister = this.#rawPersister;
+    if (persister === null || typeof persister.stats !== 'function') {
+      return { available: false, reason: 'disabled' };
+    }
+    try {
+      const stats = persister.stats();
+      if (stats?.available !== true) {
+        return { available: false, reason: stats?.reason === 'open-failed' ? 'open-failed' : 'disabled' };
+      }
+      return {
+        available: true,
+        fileRef: stats.fileRef,
+        streamBytes: Number.isSafeInteger(stats.streamBytes) ? stats.streamBytes : 0,
+        persistedBytes: Number.isSafeInteger(stats.persistedBytes) ? stats.persistedBytes : 0,
+        lostBytes: Number.isSafeInteger(stats.lostBytes) ? stats.lostBytes : 0,
+        lostChunks: Number.isSafeInteger(stats.lostChunks) ? stats.lostChunks : 0,
+        gaps: Array.isArray(stats.gaps)
+          ? stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes }))
+          : [],
+      };
+    } catch {
+      return { available: false, reason: 'open-failed' };
+    }
+  }
+
+  /**
+   * 落盘诊断（三个口径 + 真实水位）：
    * - `acceptedLines`：已交给写队列（同步入队成功）；
    * - `persistedLines`：已写进文件（还没 fsync，断电可能丢）；
    * - `durableLines`：已 fsync 过（断电后能读回的那部分）；
-   * - `crashWindowMs`：**崩溃最多丢最近这么多毫秒**（= fsync 间隔，默认 1000）。
+   * - `configuredFsyncInterval`：配置的同步周期，**不是**最坏损失上界；
+   * - `lastDurableAt`：最近一次成功 fsync 的时间（毫秒），从未成功为 null；
+   * - `durabilityLag`：最老一条已接纳但未 durable 的行等了多久（实测，非配置推导）；
+   * - `inFlightBytes`：还没确认 durable 的字节（队列 + 已写未 sync）。
+   * - `crashWindowMs`：旧字段，保留兼容；值等于配置周期，语义同上。
    *
    * 只有 `durableLines` 能叫「已经持久化」。
    */
   getPersistenceStats() {
     const writer = typeof this.#linePersister?.stats === 'function' ? this.#linePersister.stats() : null;
+    const configuredFsyncInterval = Number.isInteger(writer?.configuredFsyncInterval)
+      ? writer.configuredFsyncInterval
+      : (Number.isInteger(writer?.fsyncIntervalMs) ? writer.fsyncIntervalMs : 0);
     return {
       attached: this.#linePersister !== null,
       acceptedLines: Number.isInteger(writer?.linesAccepted) ? writer.linesAccepted : this.#enqueuedLines,
@@ -455,6 +572,14 @@ export class SerialSession {
       queuedBytes: Number.isInteger(writer?.queuedBytes) ? writer.queuedBytes : 0,
       maxQueuedBytes: Number.isInteger(writer?.maxQueuedBytes) ? writer.maxQueuedBytes : 0,
       fsyncIntervalMs: Number.isInteger(writer?.fsyncIntervalMs) ? writer.fsyncIntervalMs : 0,
+      configuredFsyncInterval,
+      lastDurableAt: Number.isFinite(writer?.lastDurableAt) ? writer.lastDurableAt : null,
+      durabilityLag: Number.isInteger(writer?.durabilityLag) && writer.durabilityLag >= 0
+        ? writer.durabilityLag
+        : 0,
+      inFlightBytes: Number.isInteger(writer?.inFlightBytes) && writer.inFlightBytes >= 0
+        ? writer.inFlightBytes
+        : 0,
       crashWindowMs: Number.isInteger(writer?.crashWindowMs) ? writer.crashWindowMs : 0,
       drainTimedOut: writer?.drainTimedOut === true,
       failure: this.#persistFailure === null ? null : { ...this.#persistFailure },
@@ -497,35 +622,10 @@ export class SerialSession {
       count,
       total: figure.droppedLines,
       archivedLines: figure.archivedLines,
-      message: `日志落盘失败，已停止写盘：${message}`,
+      message: code === 'logs/queue-overflow'
+        ? `日志写队列已满，新行被明确拒收（已收下的行仍继续排空落盘）：${message}`
+        : `日志落盘失败，已停止写盘：${message}`,
     });
-  }
-
-  /**
-   * 源头回压的入口：某个消费者（一条 WebSocket）收不动时按住这条会话的读取。
-   *
-   * 按 token 记名，所以同一会话的多个消费者互不干扰、不同会话也互不干扰：
-   * 全部放开才恢复读取。返回 true 表示这一下真的停住了串口。
-   *
-   * @param {string} token
-   * @returns {boolean}
-   */
-  holdReading(token) {
-    return this.#readBackpressure.hold(token);
-  }
-
-  /** 某个消费者恢复消费（或断开），放开它按住的读取。 */
-  releaseReading(token) {
-    const released = this.#readBackpressure.release(token);
-    // 最后一个消费者也走了：暂停期间攒下的行必须立刻送给新订阅者/重连的客户端，
-    // 不能等下一次 33ms 心跳。
-    if (released) this.#flushDataFrame();
-    return released;
-  }
-
-  /** 读取回压的当前状态与最近一次暂停/恢复的事实（自测与排障用）。 */
-  getReadBackpressure() {
-    return this.#readBackpressure.snapshot();
   }
 
   /**
@@ -534,6 +634,9 @@ export class SerialSession {
    * WebSocket. The session id and subscriber set stay intact.
    */
   async suspendForFlash() {
+    if (this.#manualClose || this.#closing) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while suspending`);
+    }
     if (this.#state === 'waiting-device') {
       throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} is waiting for the device; flashing is unavailable`);
     }
@@ -543,19 +646,26 @@ export class SerialSession {
     if (this.#suspendedForFlash) return this;
 
     this.#suspendedForFlash = true;
+    this.#generation += 1;
+    const generation = this.#generation;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
-    // 烧录挂起要交出端口：暂停中这样做同样会丢掉驱动里的尾巴，先记账。
-    this.#accountPausedDiscard('suspend-while-paused');
     this.#flush();
 
     try {
       await this.#releaseTransport();
     } catch (error) {
+      if (generation !== this.#generation || this.#manualClose || this.#closing) {
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while suspending`);
+      }
       this.#suspendedForFlash = false;
       const normalized = normalizeError(error, CLOSE_FAILED);
       this.#setState('error', normalized.message);
       throw normalized;
+    }
+    // 关掉传输期间设备可能被拔掉或换掉；恢复时按 session+generation 重新核对。
+    if (generation !== this.#generation || this.#manualClose || this.#closing) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while suspending`);
     }
 
     this.#setState('flashing');
@@ -577,69 +687,219 @@ export class SerialSession {
    * Append an AI workflow timeline event into the same shared log buffer.
    * These lines are visible to the human panel and to `serial_log`.
    */
-  appendWorkflowEvent(text, kind = 'event') {
+  appendWorkflowEvent(text, kind = 'event', { eventKind } = {}) {
     const raw = typeof text === 'string' ? text : String(text ?? '');
     const parts = raw.split(/\r\n|\n|\r/);
     if (parts.length > 0 && parts[parts.length - 1] === '') parts.pop();
+    // 只接受四个可等待 presence 值；UI 继续按 kind 渲染，事件归一化按 eventKind。
+    const extra = isPresenceEventType(eventKind) ? { eventKind } : {};
     const lines = (parts.length > 0 ? parts : ['']).map((part) => ({
       text: part,
       hostTime: Date.now(),
       source: 'agent',
       kind,
+      ...extra,
     }));
     this.#appendLines(lines);
   }
 
   /**
-   * Reopen the original serial path after a flash operation. This always
-   * restores the session to connected on success or error on failure while
-   * preserving the existing listeners and buffered lines.
+   * 退出挂起窗口但不重开传输：烧录期间目标变更/关闭时由服务调用。
+   * 目录为空进入 `waiting-device`（自动恢复），身份冲突/不确定进入 `ambiguous`；
+   * 已关闭的会话只清理挂起标记，不产生迟到状态。
+   */
+  async abortFlashSuspension({ ambiguous = false, message = '烧录期间会话目标已变更或已关闭，已中止恢复', resolved = null } = {}) {
+    if (!this.#suspendedForFlash) return this.#state;
+    this.#suspendedForFlash = false;
+    if (this.#manualClose || this.#closing || this.#closed) return this.#state;
+    this.#flushFlashOutput();
+    this.#flush();
+    if (ambiguous) {
+      this.#enterAmbiguous(resolved ?? { matches: [] });
+      return this.#state;
+    }
+    this.#reconnectAttempt = 0;
+    this.#lossAnnounced = false;
+    this.#onlineAnnounced = false;
+    this.#lastLossCause = 'flash-suspension-abort';
+    this.#enterWaitingDevice(message);
+    return this.#state;
+  }
+
+  /**
+   * Reopen the transport after a flash operation. The session id, log buffer,
+   * subscribers and WebSocket stay intact. On failure the session is preserved
+   * in `waiting-device` with automatic recovery, or `ambiguous` if identity
+   * cannot be resolved uniquely.
    */
   async resumeAfterFlash() {
     this.#flushFlashOutput();
-    this.#suspendedForFlash = false;
+    const generation = ++this.#generation;
+    const closeGuard = () => this.#manualClose || this.#closing || generation !== this.#generation;
+    if (closeGuard()) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while flashing`);
+    }
     this.#setState('resuming');
+
+    const resolved = await this.#resolveTarget(generation);
+    if (closeGuard()) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while flashing`);
+    }
+    if (resolved?.ambiguous === true) {
+      this.#suspendedForFlash = false;
+      this.#enterAmbiguous(resolved);
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(resolved));
+    }
+    if (resolved === null) {
+      this.#suspendedForFlash = false;
+      this.#lastLossCause = 'flash-recovery-unverified';
+      const error = new SerialSessionError(DEVICE_OFFLINE, '设备离线，等待重新出现');
+      this.#enterWaitingDevice(error.message);
+      throw error;
+    }
+    this.path = resolved.path;
+    if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) this.baudRate = resolved.baudRate;
 
     const transport = this.#createTransport();
     if (transport === null || typeof transport.open !== 'function') {
+      this.#suspendedForFlash = false;
       const error = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
-      if (this.#presencePolicy === 'intermittent') {
-        this.#enterWaitingDevice(error.message);
-        throw new SerialSessionError(DEVICE_OFFLINE, error.message);
-      }
-      this.#setState('error', error.message);
-      throw error;
+      this.#enterWaitingDevice(error.message);
+      throw new SerialSessionError(DEVICE_OFFLINE, error.message);
     }
 
+    this.#attempt += 1;
     this.#transport = transport;
     this.#attachTransport(transport);
 
     try {
       await transport.open();
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
+      }
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
+      }
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
+      }
       this.#markSeen();
+      this.#reconnectAttempt = 0;
       this.#offlineSince = null;
+      this.#lossAnnounced = false;
+      this.#lastErrorCode = null;
       this.#cancelAbsenceTimer();
+      this.#suspendedForFlash = false;
       this.#setState('connected');
       this.#startStats();
       return this;
     } catch (error) {
-      this.#detachTransport();
-      this.#transport = null;
-      try {
-        if (typeof transport.close === 'function') await transport.close();
-      } catch {
-        // Preserve the original resume failure.
+      if (closeGuard()) {
+        await this.#discardTransport(transport);
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while resuming`);
       }
+      this.#suspendedForFlash = false;
+      await this.#discardTransport(transport);
       const normalized = normalizeOpenError(error);
-      if (this.#presencePolicy === 'intermittent') {
+      if (TRANSIENT_OPEN_CODES.includes(normalized.code)) {
         this.#enterWaitingDevice(normalized.message);
         throw new SerialSessionError(DEVICE_OFFLINE, normalized.message);
       }
+      this.#lastErrorCode = normalized.code;
       this.#setState('error', normalized.message);
       throw normalized;
+    }
+  }
+
+  /**
+   * 独立硬复位（第二阶段）：通过已打开的串口控制线发送复位脉冲，不依赖 esptool 的
+   * post-operation reset，也不借用调试工具/OpenOCD。保持会话与订阅不变；如果复位导致
+   * 设备掉线/重枚举，既有传输关闭与重连路径负责迁移并保留 session id。
+   *
+   * @param {{ holdMs?: number, signal?: AbortSignal }} [options]
+   * @returns {Promise<{ applied: boolean, transportLost: boolean, error?: string }>}
+   */
+  async hardReset({ holdMs = 100, signal } = {}) {
+    if (this.#manualClose || this.#closing || this.#closed) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed`);
+    }
+    if (this.#state === 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (this.#state !== 'connected') {
+      throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} is not connected; cannot reset`);
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The reset was aborted');
+    }
+    const transport = this.#transport;
+    if (transport === null || typeof transport.setSignals !== 'function') {
+      throw new SerialSessionError('session/not-connected', `Session ${this.id} has no reset-capable transport`);
+    }
+    const generation = this.#generation;
+    const effectiveHold = Number.isFinite(holdMs) && holdMs >= 0 ? Math.floor(holdMs) : 100;
+    let applied = false;
+    try {
+      await transport.setSignals({ dtr: false, rts: true });
+      applied = true;
+      if (effectiveHold > 0) {
+        await new Promise((resolve, reject) => {
+          let settled = false;
+          let timer = null;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            if (timer !== null) clearTimeout(timer);
+            reject(new SerialSessionError('session/aborted', 'The reset was aborted'));
+          };
+          timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve();
+          }, effectiveHold);
+          timer.unref?.();
+          if (signal?.aborted === true) {
+            onAbort();
+            return;
+          }
+          signal?.addEventListener?.('abort', onAbort, { once: true });
+        });
+      }
+      if (this.#manualClose || this.#closing || this.#closed
+        || generation !== this.#generation || this.#transport !== transport) {
+        return { applied: true, transportLost: true };
+      }
+      await transport.setSignals({ dtr: false, rts: false });
+      return { applied: true, transportLost: false };
+    } catch (error) {
+      if (applied && this.#transport === transport && generation === this.#generation
+        && !this.#manualClose && !this.#closing && !this.#closed) {
+        try {
+          await transport.setSignals({ dtr: false, rts: false });
+        } catch {
+          // Restoring the reset line is best effort; the original error is reported.
+        }
+      }
+      if (signal?.aborted === true || error?.code === 'session/aborted') {
+        throw new SerialSessionError('session/aborted', 'The reset was aborted');
+      }
+      if (applied) {
+        return {
+          applied: true,
+          transportLost: true,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+      throw error instanceof SerialSessionError
+        ? error
+        : new SerialSessionError('session/reset-failed', error instanceof Error ? error.message : String(error));
     }
   }
 
@@ -678,7 +938,10 @@ export class SerialSession {
    * @param {{source?: string}} [options]
    * @returns {Promise<{bytesWritten: number}>}
    */
-  async write(data, { source = 'human' } = {}) {
+  async write(data, { source = 'human', generation } = {}) {
+    if (typeof generation === 'number' && generation !== this.#generation) {
+      throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
+    }
     if (this.#state === 'waiting-device') {
       throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} is waiting for the device to come back`);
     }
@@ -689,6 +952,7 @@ export class SerialSession {
       throw new SerialSessionError('session/not-connected', `Session ${this.id} is not connected`);
     }
     const transport = this.#transport;
+    const writeGeneration = this.#generation;
     if (transport === null || typeof transport.write !== 'function') {
       throw new SerialSessionError('session/write-unavailable', `Session ${this.id} has no writable transport`);
     }
@@ -704,6 +968,9 @@ export class SerialSession {
       });
       await Promise.race([transport.write(buffer), timeout]);
     } catch (error) {
+      if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
+        throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
+      }
       const message = errorMessage(error);
       const code = error !== null && typeof error === 'object'
         && typeof error.code === 'string'
@@ -718,8 +985,7 @@ export class SerialSession {
         } catch {
           // The transport is already gone; keep the original write error.
         }
-        if (this.#presencePolicy === 'intermittent') this.#enterWaitingDevice(message);
-        else this.#setState('error', message, code);
+        this.#enterWaitingDevice(message);
       }
       throw new SerialSessionError(code, message, {
         cause: error instanceof Error ? error.name : undefined,
@@ -728,134 +994,113 @@ export class SerialSession {
       if (writeTimer !== null) clearTimeout(writeTimer);
     }
 
+    if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
+      throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
+    }
     const sourceName = typeof source === 'string' && source.length > 0 ? source : 'human';
     this.#appendWriteLines(buffer, sourceName);
     return { bytesWritten: buffer.length };
   }
 
+  /**
+   * Open the one persistent session kind. With `waitForDeviceMs` = 0 an absent
+   * device returns a preserved `waiting-device` session that recovers
+   * automatically; a positive budget waits for the stable identity to appear
+   * and rejects with `device/timeout` if it never does. Multiple matches are
+   * never guessed (the session enters `ambiguous`).
+   */
   async open() {
-    if (OPEN_STATES.includes(this.#state)) {
+    if (this.#closed || this.#closing) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed`);
+    }
+    if (ACTIVE_OPEN_STATES.includes(this.#state)) {
       throw new SerialSessionError('session/already-open', `Session ${this.id} is already open`);
     }
 
     this.#manualClose = false;
-    this.#closing = false;
     this.#suspendedForFlash = false;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#reconnectGeneration += 1;
+    this.#generation += 1;
+    const openingGeneration = this.#generation;
     this.#reconnectAttempt = 0;
     this.#lossAnnounced = false;
     this.#onlineAnnounced = false;
     this.#lastErrorCode = null;
     this.#setState('connecting');
 
-    if (this.#presencePolicy === 'intermittent') {
-      return this.#openIntermittent();
-    }
-    return this.#openStrict();
-  }
-
-  async #openStrict() {
-    const transport = this.#createTransport();
-    if (transport === null || typeof transport.open !== 'function') {
-      const error = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
-      this.#setState('error', error.message);
-      throw error;
-    }
-
-    this.#transport = transport;
-    this.#attachTransport(transport);
-
-    try {
-      await transport.open();
-      if (typeof transport.setSignals === 'function') {
-        await transport.setSignals({ dtr: this.dtr, rts: this.rts });
-      }
-      this.#setState('connected');
-      this.#startStats();
-      return this;
-    } catch (error) {
-      this.#detachTransport();
-      this.#transport = null;
-      try {
-        if (typeof transport.close === 'function') await transport.close();
-      } catch {
-        // Preserve the original open failure.
-      }
-      const normalized = normalizeOpenError(error);
-      this.#setState('error', normalized.message);
-      throw normalized;
-    }
-  }
-
-  /**
-   * Intermittent open. With `waitForDeviceMs` = 0 the request returns a
-   * pending `waiting-device` session even when the device is asleep; with a
-   * positive budget it waits for the stable id to appear or rejects with
-   * `device/timeout`. Multiple matches are never guessed.
-   */
-  async #openIntermittent() {
     const waitMs = this.#waitForDeviceMs;
     const deadline = waitMs > 0 ? Date.now() + waitMs : 0;
     let attempt = 0;
     let lastError = null;
 
     for (;;) {
-      if (this.#manualClose || this.#closing) {
+      if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
       }
 
-      let resolved = null;
-      if (this.#resolvePort !== null) {
-        try {
-          resolved = await this.#resolvePort();
-        } catch {
-          resolved = null;
-        }
-      } else if (this.path.length > 0) {
-        resolved = { path: this.path };
-      }
-
-      if (this.#manualClose || this.#closing) {
+      const resolved = await this.#resolveTarget(openingGeneration);
+      if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
         throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
       }
-      if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
+      if (resolved?.ambiguous === true) {
         this.#enterAmbiguous(resolved);
         throw new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(resolved));
       }
 
-      const targetPath = resolved !== null && resolved !== undefined && typeof resolved.path === 'string' && resolved.path.length > 0
-        ? resolved.path
-        : (this.#resolvePort === null && this.path.length > 0 ? this.path : null);
-
-      if (targetPath !== null) {
-        this.path = targetPath;
+      if (resolved !== null) {
+        this.path = resolved.path;
+        if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
+          this.baudRate = resolved.baudRate;
+        }
         const transport = this.#createTransport();
         if (transport === null || typeof transport.open !== 'function') {
           lastError = new SerialSessionError(OPEN_FAILED, 'No serial transport is available');
         } else {
+          this.#attempt += 1;
           this.#transport = transport;
           this.#attachTransport(transport);
           try {
             await transport.open();
+            if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+              await this.#discardTransport(transport);
+              throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+            }
             if (typeof transport.setSignals === 'function') {
               await transport.setSignals({ dtr: this.dtr, rts: this.rts });
             }
+            if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+              await this.#discardTransport(transport);
+              throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+            }
             this.#markSeen();
-            this.#offlineSince = null;
             this.#reconnectAttempt = 0;
+            this.#offlineSince = null;
+            this.#lossAnnounced = false;
+            this.#lastErrorCode = null;
+            this.#cancelAbsenceTimer();
             this.#setState('connected');
             this.#startStats();
             return this;
           } catch (error) {
+            if (error?.code === 'session/closed') throw error;
+            // 失败尝试窗口内尚未冲刷的数据帧先按本次尝试序号投递（证据层会按 attempt 丢弃），
+            // 避免其延迟到下一次成功尝试时被误标记为该次尝试。
+            this.#flushDataFrame();
             await this.#discardTransport(transport);
+            if (openingGeneration !== this.#generation) {
+              throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+            }
             lastError = normalizeOpenError(error);
           }
         }
       }
 
       if (waitMs === 0) {
+        if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+          throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+        }
         if (lastError !== null && !TRANSIENT_OPEN_CODES.includes(lastError.code)) {
           this.#lastErrorCode = lastError.code;
           this.#setState('error', lastError.message);
@@ -866,6 +1111,9 @@ export class SerialSession {
       }
 
       if (Date.now() >= deadline) break;
+      if (this.#manualClose || this.#closing || openingGeneration !== this.#generation) {
+        throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+      }
       const delay = this.#reconnectDelaysMs[Math.min(attempt, this.#reconnectDelaysMs.length - 1)];
       attempt += 1;
       await delayOf(delay);
@@ -878,6 +1126,28 @@ export class SerialSession {
     this.#lastErrorCode = DEVICE_TIMEOUT;
     this.#setState('error', error.message, DEVICE_TIMEOUT);
     throw error;
+  }
+
+  /**
+   * Resolve the current port for this session. Returns `{path}` on a unique
+   * match, `{ambiguous:true, matches}` on multiple candidates, or `null` when
+   * the device is absent. A path-only session (no stableId, no resolvePort)
+   * always targets its fixed path.
+   */
+  async #resolveTarget(generation = null) {
+    const isCurrent = () => generation === null
+      || (generation === this.#generation && !this.#manualClose && !this.#closing);
+    if (this.#resolvePort !== null) {
+      let resolved;
+      try {
+        resolved = await this.#resolvePort();
+      } catch {
+        return null;
+      }
+      if (!isCurrent()) return null;
+      return resolved;
+    }
+    return this.path.length > 0 ? { path: this.path } : null;
   }
 
   /** Enter the pending `waiting-device` state for an initially absent device. */
@@ -893,80 +1163,243 @@ export class SerialSession {
     this.#schedulePresenceAttempt(generation, 0);
   }
 
+  /**
+   * Change line settings without replacing the session.
+   *
+   * - `connected`, only `baudRate` changed: apply in place through
+   *   `transport.update()` (`serialport` `port.update`) and commit the new
+   *   value only after the driver accepts it. A driver rejection leaves the
+   *   stored baudRate untouched.
+   * - `connected`, any framing field (`dataBits`/`parity`/`stopBits`/`flow`)
+   *   changed: serialport's native `port.update()` cannot apply framing on an
+   *   open handle. Commit the validated fields first, then reuse the reconnect
+   *   machinery (`#beginReconnect` + `#createTransport`) to close the old port
+   *   and reopen the same session with the new parameters. The session id,
+   *   ring buffer and listeners stay intact; state goes
+   *   `reconnecting → connected`. A reopen failure follows the existing
+   *   reconnect/error path (transient opens keep retrying; other errors
+   *   enter `error`) and is thrown to the
+   *   caller instead of being reported as success.
+   * - Offline states (`waiting-device`, `reconnecting`, `ambiguous`, `error`,
+   *   `disconnected`, `flashing`): store the new values; the next transport
+   *   created by reconnect/reopen picks them up.
+   * - `connecting` / `resuming`: the transport is mid-open with the old
+   *   settings; reject instead of silently storing a value that will not apply.
+   *
+   * @param {{ baudRate?: number, dataBits?: number, parity?: string, stopBits?: number, flow?: string }} patch
+   * @returns {Promise<object>} the updated session info
+   */
+  async configure(patch) {
+    const parsed = parseSerialConfigureOptions(patch);
+    if (!parsed.ok) throw new SerialSessionError('session/validation-failed', parsed.message);
+    const options = parsed.options;
+    if (this.#state === 'connecting' || this.#state === 'resuming') {
+      throw new SerialSessionError(
+        'session/already-active',
+        `Session ${this.id} is ${this.#state}; wait until it settles before changing settings`,
+      );
+    }
+    const merged = {
+      baudRate: options.baudRate ?? this.baudRate,
+      dataBits: options.dataBits ?? this.dataBits,
+      parity: options.parity ?? this.parity,
+      stopBits: options.stopBits ?? this.stopBits,
+      flow: options.flow ?? this.flow,
+    };
+    const changed = merged.baudRate !== this.baudRate
+      || merged.dataBits !== this.dataBits
+      || merged.parity !== this.parity
+      || merged.stopBits !== this.stopBits
+      || merged.flow !== this.flow;
+    if (!changed) return this.getInfo();
+
+    const framingChanged = merged.dataBits !== this.dataBits
+      || merged.parity !== this.parity
+      || merged.stopBits !== this.stopBits
+      || merged.flow !== this.flow;
+
+    if (this.#state === 'connected' && framingChanged) {
+      // 先更新会话字段：随后 #createTransport() 必须拿到新参数重开。
+      this.baudRate = merged.baudRate;
+      this.dataBits = merged.dataBits;
+      this.parity = merged.parity;
+      this.stopBits = merged.stopBits;
+      this.flow = merged.flow;
+      return this.#reopenAfterConfigure();
+    }
+
+    if (this.#state === 'connected' && this.#transport !== null) {
+      const transport = this.#transport;
+      if (typeof transport.update !== 'function') {
+        throw new SerialSessionError(
+          'port/update-unsupported',
+          '当前串口传输不支持在线修改参数',
+          { cause: 'TransportUpdateMissing' },
+        );
+      }
+      try {
+        await transport.update({ ...merged });
+      } catch (error) {
+        throw normalizeConfigureError(error);
+      }
+    }
+    this.baudRate = merged.baudRate;
+    this.dataBits = merged.dataBits;
+    this.parity = merged.parity;
+    this.stopBits = merged.stopBits;
+    this.flow = merged.flow;
+    return this.getInfo();
+  }
+
+  /**
+   * 受控重开（`configure` 修改 framing 时调用）：字段已更新。
+   *
+   * 复用 `#beginReconnect` 做代次/取消/状态迁移与 `#reconnectOnce` 的
+   * `#createTransport()` 打开流程，但关闭旧端口要等句柄真正释放后再开新端口；
+   * 第一次重开结果直接返回给调用方，失败时再交给现有重连/错误路径继续。
+   */
+  async #reopenAfterConfigure() {
+    const message = '正在应用串口参数并重新打开端口';
+    const oldTransport = this.#transport;
+    const generation = this.#beginReconnect(message, false, { force: true, defer: true });
+    if (generation === null) {
+      throw new SerialSessionError('session/configure-failed', `Session ${this.id} cannot reopen now`);
+    }
+    if (oldTransport !== null) {
+      try {
+        if (typeof oldTransport.close === 'function') await oldTransport.close();
+      } catch (error) {
+        if (!isPortAlreadyClosed(error)) {
+          const normalized = normalizeConfigureError(error);
+          this.#lastErrorCode = normalized.code;
+          this.#stopStats();
+          this.#setState('error', normalized.message, normalized.code);
+          throw normalized;
+        }
+      }
+    }
+    if (!this.#isReconnectCurrent(generation)) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while reopening`);
+    }
+    const outcome = await this.#reconnectOnce(generation, { keepBaudRate: true });
+    if (outcome.ok) return this.getInfo();
+    if (outcome.stale || !this.#isReconnectCurrent(generation)) {
+      throw new SerialSessionError('session/closed', `Session ${this.id} was closed while reopening`);
+    }
+    if (outcome.ambiguous) {
+      const error = new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(outcome.resolved));
+      this.#enterAmbiguous(outcome.resolved);
+      throw error;
+    }
+    const failure = outcome.error ?? new SerialSessionError(
+      outcome.unresolved ? DEVICE_OFFLINE : OPEN_FAILED,
+      outcome.unresolved ? '重新打开串口时设备不在线' : '重新打开串口失败',
+    );
+    this.#reconnectAttempt = 0;
+    this.#lossAnnounced = false;
+    this.#onlineAnnounced = false;
+    this.#offlineSince = this.#offlineSince ?? Date.now();
+    this.#enterWaitingDevice(failure.message);
+    throw new SerialSessionError(DEVICE_OFFLINE, failure.message);
+  }
+
   async close() {
     this.#manualClose = true;
     this.#closing = true;
     this.#suspendedForFlash = false;
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    // 暂停中关闭会把驱动里的尾巴 purge 掉：先把这笔账记上，再放开读取/释放端口。
-    this.#accountPausedDiscard('close-while-paused');
-    // 关闭必须放开读取：留下「永远暂停」的会话，下次打开就是读不到数据。
-    this.#readBackpressure.reset();
-
     if (this.#state === 'disconnected' && this.#transport === null) {
       this.#closing = false;
+      this.#closed = true;
       this.#setState('disconnected');
       return;
     }
 
     this.#flush();
+    const closingGeneration = this.#generation;
     try {
       await this.#releaseTransport();
     } catch (error) {
       const normalized = normalizeError(error, CLOSE_FAILED);
       this.#closing = false;
-      // 帧里必须带 code：同一条「断开失败」，驱动握句柄和读端进程没退出，处置不是一回事。
-      this.#setState('error', normalized.message, normalized.code);
+      if (closingGeneration === this.#generation) {
+        // 帧里必须带 code：同一条「断开失败」，驱动握句柄和读端进程没退出，处置不是一回事。
+        this.#setState('error', normalized.message, normalized.code);
+      }
       throw normalized;
     }
 
     this.#closing = false;
-    this.#setState('disconnected');
+    this.#closed = true;
+    if (closingGeneration === this.#generation) this.#setState('disconnected');
   }
 
   /**
    * Report that the physical device disappeared during a flash or probe
-   * operation. An intermittent session becomes a preserved `waiting-device`
-   * session; a strict session reports an error.
+   * operation. The session is preserved in `waiting-device` and recovers when
+   * the device returns.
    *
    * @param {string} [reason]
    * @returns {Promise<string>} the resulting session state
    */
   async noteDeviceLost(reason = '烧录期间设备离线') {
     const message = typeof reason === 'string' && reason.length > 0 ? reason : '烧录期间设备离线';
-    if (this.#presencePolicy === 'intermittent') {
-      if (this.#suspendedForFlash) {
-        this.#suspendedForFlash = false;
-        this.#flushFlashOutput();
-        this.#flush();
-        this.#reconnectAttempt = 0;
-        this.#lossAnnounced = false;
-        this.#onlineAnnounced = false;
-        this.#enterWaitingDevice(message);
-        return this.#state;
-      }
-      if (this.#state === 'connected' || this.#state === 'connecting') {
-        this.#handleTransportLoss(message, true);
-        return this.#state;
-      }
-      return this.#state;
-    }
-
+    this.#lastLossCause = 'device-lost';
+    if (this.#manualClose || this.#closing) return this.#state;
     if (this.#suspendedForFlash) {
       this.#suspendedForFlash = false;
       this.#flushFlashOutput();
       this.#flush();
-      this.#lastErrorCode = DEVICE_OFFLINE;
-      this.#setState('error', message, DEVICE_OFFLINE);
+      this.#reconnectAttempt = 0;
+      this.#lossAnnounced = false;
+      this.#onlineAnnounced = false;
+      this.#enterWaitingDevice(message);
       return this.#state;
     }
-    if (this.#state === 'connected') {
-      this.#lastErrorCode = DEVICE_OFFLINE;
-      this.#setState('error', message, DEVICE_OFFLINE);
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      this.#handleTransportLoss(message, true);
     }
+    return this.#state;
+  }
+
+  /**
+   * 后台目录核对发现已连接设备被换机、降级成弱身份或目录报告身份/端口冲突：
+   * 立即撤销旧连接的可写状态（关闭当前传输并进入 `ambiguous`），由人显式排除
+   * 冲突后重开；不把已经无法确认的句柄继续当成可写目标。
+   */
+  async noteIdentityConflict(reason = '设备身份或端口出现冲突，已撤销连接', { matches = [] } = {}) {
+    if (this.#manualClose || this.#closing || this.#closed) return this.#state;
+    if (this.#suspendedForFlash) return this.#state;
+    if (this.#state !== 'connected' && this.#state !== 'connecting') return this.#state;
+    const message = typeof reason === 'string' && reason !== ''
+      ? reason
+      : '设备身份或端口出现冲突，已撤销连接';
+    this.#generation += 1;
+    this.#reconnectGeneration += 1;
+    this.#cancelReconnect();
+    this.#cancelAbsenceTimer();
+    this.#stopStats();
+    this.#flush();
+    const transport = this.#transport;
+    this.#transport = null;
+    this.#detachTransport();
+    if (transport !== null && typeof transport.close === 'function') {
+      try {
+        const closing = transport.close();
+        if (closing !== null && closing !== undefined && typeof closing.then === 'function') {
+          closing.catch(() => {});
+        }
+      } catch {
+        // Releasing the old handle is best effort; the session is already revoked.
+      }
+    }
+    this.#offlineSince = this.#offlineSince ?? Date.now();
+    this.#lastErrorCode = DEVICE_AMBIGUOUS;
+    this.#enterAmbiguous({ matches }, null, message);
     return this.#state;
   }
 
@@ -1000,12 +1433,287 @@ export class SerialSession {
     const duration = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
       ? Math.floor(timeoutMs)
       : 0;
+    return this.#waitWithPresencePrimitive({
+      waiter: { kind: 'online' },
+      timeoutMs: duration,
+      signal,
+      onTimeout: () => ({ online: false, timeout: true, state: this.#state, lastSeen: this.#lastSeen }),
+    });
+  }
 
+  /**
+   * Wait for a presence event (`online`/`offline`/`ambiguous`/`suspended`) on this
+   * session. Uses the same waiter/timer/abort/cleanup primitive as `waitForOnline`.
+   *
+   * Semantics (v3 §3.3/§3.4):
+   *  - `afterCursor` omitted: start from now; a currently matching presence returns
+   *    `status:'current'` + `observedAt` immediately (no fabricated event), otherwise
+   *    wait for the next transition into the target presence.
+   *  - `afterCursor` given: scan retained events with cursor > afterCursor first,
+   *    otherwise wait for a future matching transition.
+   *  - session `disconnected`/closed → `session/closed` with details.status
+   *    'session-closed'; entering `ambiguous` with a non-ambiguous target →
+   *    `device/ambiguous`; timeout resolves `{status:'timeout', timeout:true, ...}`.
+   */
+  async waitForPresence({ event = 'online', afterCursor, timeoutMs = 30000, signal } = {}) {
+    if (!isPresenceEventType(event)) {
+      throw new SerialSessionError('session/validation-failed', 'event must be one of online, offline, ambiguous, suspended');
+    }
+    if (afterCursor !== undefined && (!Number.isInteger(afterCursor) || afterCursor < 0)) {
+      throw new SerialSessionError('session/validation-failed', 'afterCursor must be a non-negative integer');
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) {
+      throw new SerialSessionError('session/validation-failed', 'timeoutMs must be an integer between 1 and 60000');
+    }
+    const startedAt = Date.now();
+    if (this.#state === 'disconnected') {
+      throw new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+        status: 'session-closed',
+        elapsedMs: 0,
+        sessionId: this.id,
+        state: 'disconnected',
+      });
+    }
+    if (afterCursor !== undefined) {
+      if (afterCursor > this.#presenceCursor) {
+        throw new SerialSessionError(
+          'session/validation-failed',
+          `afterCursor ${afterCursor} is ahead of the current presence cursor ${this.#presenceCursor}`,
+          { cursor: this.#presenceCursor },
+        );
+      }
+      const oldestCursor = this.#presenceEvents.length > 0
+        ? this.#presenceEvents[0].cursor
+        : this.#presenceCursor + 1;
+      if (afterCursor < oldestCursor - 1) {
+        throw new SerialSessionError(
+          'session/cursor-expired',
+          `afterCursor ${afterCursor} is older than the retained presence event window`,
+          { oldestCursor },
+        );
+      }
+      for (const record of this.#presenceEvents) {
+        if (record.cursor > afterCursor && record.type === event) {
+          return this.#presenceEventResult(record, startedAt);
+        }
+      }
+    }
+    if (this.#state === 'ambiguous' && event !== 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (afterCursor === undefined) {
+      const currentPresence = presenceEventOfState(this.#state);
+      if (currentPresence === event) {
+        // 立即命中只是「当前已匹配」的观测，不是一次迁移：不伪造 event/游标，
+        // observedAt 是本次调用的 Host 时刻；event 只留给 #presenceEvents 里的真实记录。
+        return {
+          status: 'current',
+          observedAt: hostIsoTime(Date.now()),
+          elapsedMs: 0,
+          state: this.#state,
+          presence: currentPresence,
+          session: this.#presenceSession(),
+        };
+      }
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The device wait was aborted');
+    }
+    const waiter = { kind: 'presence', event, afterCursor, startedAt };
+    return this.#waitWithPresencePrimitive({
+      waiter,
+      timeoutMs,
+      signal,
+      onTimeout: () => ({
+        status: 'timeout',
+        timeout: true,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        state: this.#state,
+        presence: presenceOf('serial', this.#state),
+        session: this.#presenceSession(),
+      }),
+    });
+  }
+
+  /**
+   * 第三阶段：按关键字等待行（event:"line"）。与 presence 等待共用同一套
+   * waiter/timer/abort/close settle 原语，不轮询；断线/重连期间继续等同一个游标。
+   *
+   * - `afterCursor` 给出：先扫描保留窗口里 cursor > afterCursor 的匹配行，
+   *   未命中则等新行；游标超前 → session/validation-failed，窗口已被挤出 →
+   *   session/cursor-expired（带 oldestCursor）。
+   * - `afterCursor` 省略：以当前总行数为基线，只等之后的新行。
+   * - 只匹配设备 RX 行（跳过 host TX / flash / agent 工作流行）；包含关系区分大小写。
+   * - 命中返回 `{status:'line', line:{cursor,text,timestamp,source,truncated,...}, session, gaps}`；
+   *   超时返回 `{status:'timeout', timeout:true, ...}`（不是错误）。
+   */
+  async waitForLine({ contains, afterCursor, timeoutMs = 30000, signal } = {}) {
+    if (typeof contains !== 'string' || contains.length === 0 || contains.length > 128) {
+      throw new SerialSessionError('session/validation-failed', 'match.contains must be a non-empty string of at most 128 chars');
+    }
+    if (afterCursor !== undefined && (!Number.isInteger(afterCursor) || afterCursor < 0)) {
+      throw new SerialSessionError('session/validation-failed', 'afterCursor must be a non-negative integer');
+    }
+    if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) {
+      throw new SerialSessionError('session/validation-failed', 'timeoutMs must be an integer between 1 and 60000');
+    }
+    const startedAt = Date.now();
+    if (this.#state === 'disconnected') {
+      throw new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+        status: 'session-closed',
+        elapsedMs: 0,
+        sessionId: this.id,
+        state: 'disconnected',
+      });
+    }
+    // 边界顺序：歧义目标、已中止信号、持久 error 状态都先于 afterCursor 窗口扫描拒绝。
+    if (this.#state === 'ambiguous') {
+      throw new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices; choose one explicitly`);
+    }
+    if (signal?.aborted === true) {
+      throw new SerialSessionError('session/aborted', 'The line wait was aborted');
+    }
+    if (this.#state === 'error') {
+      const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : (this.#lastErrorCode ?? DEVICE_OFFLINE);
+      throw new SerialSessionError(code, `Session ${this.id} is in error state`, {
+        status: 'session-error',
+        state: 'error',
+        sessionId: this.id,
+      });
+    }
+    let baseline = this.#totalLines;
+    if (afterCursor !== undefined) {
+      baseline = afterCursor;
+      if (afterCursor > this.#totalLines) {
+        throw new SerialSessionError(
+          'session/validation-failed',
+          `afterCursor ${afterCursor} is ahead of the current line cursor ${this.#totalLines}`,
+          { cursor: this.#totalLines },
+        );
+      }
+      const { lines, firstSeq } = this.#lineWindow();
+      const oldestCursor = lines.length > 0 ? firstSeq : this.#totalLines + 1;
+      if (afterCursor < oldestCursor - 1) {
+        throw new SerialSessionError(
+          'session/cursor-expired',
+          `afterCursor ${afterCursor} is older than the retained line window`,
+          { oldestCursor },
+        );
+      }
+      for (let index = 0; index < lines.length; index += 1) {
+        const cursor = firstSeq + index;
+        if (cursor <= afterCursor) continue;
+        if (!this.#lineMatches(lines[index], contains)) continue;
+        return this.#lineWaitHit(lines[index], cursor, startedAt, afterCursor);
+      }
+    }
+    const waiter = { kind: 'line', contains, afterCursor: baseline, startedAt };
+    return this.#waitWithPresencePrimitive({
+      waiter,
+      timeoutMs,
+      signal,
+      onTimeout: () => ({
+        status: 'timeout',
+        timeout: true,
+        elapsedMs: Math.max(0, Date.now() - startedAt),
+        state: this.#state,
+        presence: presenceOf('serial', this.#state),
+        session: this.#presenceSession(),
+        gaps: this.#lineGapsFor(baseline),
+      }),
+    });
+  }
+
+  #lineWindow() {
+    const snapshot = this.#buffer.snapshot();
+    const lines = Array.isArray(snapshot.lines) ? snapshot.lines : [];
+    const firstSeq = this.#totalLines - lines.length + 1;
+    return { lines, firstSeq };
+  }
+
+  #lineIsDeviceLine(line) {
+    if (line === null || typeof line !== 'object') return false;
+    if (line.kind === 'tx' || line.direction === 'tx') return false;
+    if (line.source === 'agent' || line.source === 'flash') return false;
+    return typeof line.text === 'string';
+  }
+
+  #lineMatches(line, contains) {
+    if (!this.#lineIsDeviceLine(line)) return false;
+    return line.text.includes(contains);
+  }
+
+  #lineGapsFor(afterCursor) {
+    const gaps = [];
+    if (Number.isInteger(afterCursor)) {
+      const { firstSeq } = this.#lineWindow();
+      if (afterCursor + 1 < firstSeq) {
+        // 区间账本：只统计 (afterCursor, firstSeq) 缺口区间内的行去向，
+        // 不把会话历史累计 archivedLines/droppedLines 冒充本区间值。
+        // 区间账本：统计 (afterCursor, firstSeq) 缺口区间行数（与 afterCursor 语义一致），
+        // 真丢取该区间对应份额，其余为已归档可补回，二者之和恒等于区间行数。
+        const fromCursor = afterCursor + 1;
+        const toCursor = firstSeq - 1;
+        const count = toCursor - fromCursor + 1;
+        const figure = this.#dropFigure();
+        const retained = this.#buffer.getStats().lines;
+        const evictedTotal = Math.max(0, this.#totalLines - retained);
+        const beforeGapEvicted = Math.max(0, evictedTotal - count);
+        const lostLines = Math.max(0, Math.min(count, figure.droppedLines - beforeGapEvicted));
+        gaps.push({
+          reason: 'dropped-lines',
+          fromCursor,
+          toCursor,
+          count,
+          archivedLines: count - lostLines,
+          lostLines,
+        });
+      }
+    }
+    const raw = this.getRawStatus();
+    if (raw?.available === true && Array.isArray(raw.gaps)) {
+      for (const gap of raw.gaps.slice(-8)) {
+        gaps.push({ reason: 'raw-gap', streamOffset: gap.streamOffset, bytes: gap.bytes });
+      }
+    }
+    return gaps;
+  }
+
+  #lineWaitHit(line, cursor, startedAt, afterCursor) {
+    const info = typeof this.getInfo === 'function' ? this.getInfo() : null;
+    const port = typeof info?.path === 'string' ? info.path : '';
+    const event = lineEventOf({ ...line, seq: cursor }, {
+      port,
+      fallbackHostTime: Date.now(),
+    });
+    return {
+      status: 'line',
+      line: { ...event, truncated: line?.truncated === true },
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      session: this.#presenceSession(),
+      gaps: this.#lineGapsFor(afterCursor),
+    };
+  }
+
+  /** 新行到达时结算 line waiter：按行序找第一条匹配行；断线/重连不取消等待。 */
+  #settleLineWaiters(firstCursor, lines) {
+    for (const waiter of [...this.#presenceWaiters]) {
+      if (waiter.kind !== 'line') continue;
+      for (let index = 0; index < lines.length; index += 1) {
+        const cursor = firstCursor + index;
+        if (cursor <= waiter.afterCursor) continue;
+        if (!this.#lineMatches(lines[index], waiter.contains)) continue;
+        waiter.resolve(this.#lineWaitHit(lines[index], cursor, waiter.startedAt, waiter.afterCursor));
+        break;
+      }
+    }
+  }
+
+  /** 共用 waiter 原语：同一 settle/cleanup/timer/abort 路径，timer 一律 unref。 */
+  #waitWithPresencePrimitive({ waiter, timeoutMs, signal, onTimeout }) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
-      const waiter = {};
-
       const settle = (handler, value) => {
         if (settled) return;
         settled = true;
@@ -1013,7 +1721,7 @@ export class SerialSession {
           clearTimeout(timer);
           timer = null;
         }
-        this.#onlineWaiters.delete(waiter);
+        this.#presenceWaiters.delete(waiter);
         signal?.removeEventListener?.('abort', onAbort);
         handler(value);
       };
@@ -1021,7 +1729,7 @@ export class SerialSession {
       waiter.resolve = (value) => settle(resolve, value);
       waiter.reject = (error) => settle(reject, error);
 
-      this.#onlineWaiters.add(waiter);
+      this.#presenceWaiters.add(waiter);
 
       if (signal?.aborted === true) {
         settle(reject, new SerialSessionError('session/aborted', 'The device wait was aborted'));
@@ -1031,13 +1739,56 @@ export class SerialSession {
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      if (duration > 0) {
+      if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(() => {
-          settle(resolve, { online: false, timeout: true, state: this.#state, lastSeen: this.#lastSeen });
-        }, duration);
+          settle(resolve, onTimeout());
+        }, Math.floor(timeoutMs));
         timer.unref?.();
       }
     });
+  }
+
+  #presenceSession() {
+    const info = typeof this.getInfo === 'function' ? this.getInfo() : null;
+    return {
+      id: info?.id ?? this.id,
+      path: typeof info?.path === 'string' ? info.path : (typeof this.path === 'string' ? this.path : ''),
+      state: publicStateOf('serial', this.#state),
+      presence: presenceOf('serial', this.#state),
+    };
+  }
+
+  #presenceEventResult(record, startedAt) {
+    return {
+      status: 'event',
+      event: presenceEventPayload(record),
+      elapsedMs: Math.max(0, Date.now() - startedAt),
+      session: this.#presenceSession(),
+    };
+  }
+
+  #recordPresenceEvent(state, code) {
+    // closing 过程中不新记录 presence 事件。
+    if (this.#closing) return null;
+    const presence = presenceEventOfState(state);
+    if (presence === null || presence === this.#lastPresenceType) return null;
+    const record = {
+      cursor: this.#presenceCursor + 1,
+      type: presence,
+      hostTime: Date.now(),
+      state,
+      presence,
+      port: typeof this.path === 'string' ? this.path : '',
+      reason: typeof code === 'string' && code !== '' ? code : null,
+      lineCursor: this.#totalLines + 1,
+    };
+    this.#presenceCursor = record.cursor;
+    this.#lastPresenceType = presence;
+    this.#presenceEvents.push(record);
+    if (this.#presenceEvents.length > PRESENCE_EVENT_LIMIT) {
+      this.#presenceEvents.splice(0, this.#presenceEvents.length - PRESENCE_EVENT_LIMIT);
+    }
+    return record;
   }
 
   async #releaseTransport() {
@@ -1095,9 +1846,6 @@ export class SerialSession {
   }
 
   #detachTransport() {
-    // 端口要走了：暂停状态跟着作废（没有端口就没有「暂停」），但消费者按住的
-    // 意向保留——重连后 #setState('connected') 会重新按住。
-    this.#readBackpressure.detach();
     for (const unsubscribe of this.#transportUnsubscribers.splice(0)) {
       try {
         unsubscribe?.();
@@ -1105,183 +1853,6 @@ export class SerialSession {
         // Cleanup must not mask the session error.
       }
     }
-  }
-
-  /** 按住串口读取。返回 false 表示眼下没有可暂停的端口。 */
-  #pauseTransportReading() {
-    const transport = this.#transport;
-    if (transport === null || typeof transport.pauseReading !== 'function') return false;
-    // 先把「暂停前这一刻的吞吐」记下来：暂停期间没有新字节，每秒的 stats 只会
-    // 把实测吞吐刷成 0，之后估算就没基准了。
-    this.#bytesPerSecondAtPause = this.#observedBytesPerSecond > 0
-      ? this.#observedBytesPerSecond
-      : readBytesPerSecond(this.baudRate);
-    try {
-      return transport.pauseReading() !== false;
-    } catch {
-      return false;
-    }
-  }
-
-  #resumeTransportReading() {
-    const transport = this.#transport;
-    if (transport === null || typeof transport.resumeReading !== 'function') return;
-    try {
-      transport.resumeReading();
-    } catch {
-      // 端口可能已经拔了：恢复只是尽力而为，不能让收尾流程报错。
-    }
-  }
-
-  /**
-   * 暂停到达安全窗口上限：读取闸门已经**先放行**，这里负责把这件事说清楚。
-   *
-   * 丢字节怎么算：不是「暂停比安全窗口晚了几毫秒」（那只是迟到量），而是
-   * **这一段的到达量 − 真正读走的字节 − 起点还空着的容量**。闸门给的区间起点有两种：
-   * - 上一段是自动放行：起点就是放行那一刻，那时驱动是满的（余量 0），所以
-   *   `intervalReadBytes` 里包含了放行窗口里真正交货的字节。驱动**排不空**时
-   *   （resume 之后一个字节都没交货）放行窗口里丢的那批也会被算进来。
-   * - 否则：区间就是这段暂停，起点按「驱动已排空」给整个吸收容量。
-   *
-   * 为什么 0 就报 0：正常放行时公式是 `到达 ≈ 容量 + 放行窗口的新字节`、
-   * `读走 = 容量 + 放行窗口的新字节`，差出来只剩迟到那几毫秒，通常算成 0 字节。
-   * 这时如实报 0，不许凑成 1 行——凑出来的数会让「已丢弃 N 行」在放行之后还一直
-   * 涨，把「晚一点到、能补上」冤枉成「丢了、补不回」，这正好是这张卡要消灭的误判。
-   * 反过来，排不空时这个公式算出来的就是真丢，不会重新少报。
-   *
-   * 告警仍然要发：上限确实被按到了（`pausedMs >= safePauseMs`），这一个事实本身
-   * 就该留痕；只是文案必须写明「已先放行、此后分批放行」，不能只说一句「溢出」。
-   */
-  #reportReadOverflow({
-    pausedMs,
-    safePauseMs: safeMs,
-    releasedMs,
-    intervalMs = pausedMs,
-    intervalReadBytes = 0,
-    freeCapacityBytes = PAUSED_READ_CAPACITY_BYTES,
-  }) {
-    const bytesPerSecond = this.#estimateBytesPerSecond();
-    const arrivedBytes = Math.max(0, Math.round((bytesPerSecond * Math.max(0, intervalMs)) / 1000));
-    const readBytes = Math.max(0, Math.round(intervalReadBytes));
-    const freeBytes = Math.max(0, Math.round(freeCapacityBytes));
-    const lostBytes = Math.max(0, arrivedBytes - readBytes - freeBytes);
-    const estimatedLines = lostBytes > 0 ? this.#linesForBytes(lostBytes) : 0;
-    // 暂停溢出丢的是驱动里的字节：没有归档副本，只能算真丢。
-    this.#ledger.lose(estimatedLines);
-    const estimateNote = `（估算基准 ${Math.round(bytesPerSecond)} B/s、实测平均行长 ${this.#averageLineBytes().toFixed(1)} B）`;
-    const figure = this.#dropFigure();
-    this.#emit({
-      type: 'dropped',
-      count: estimatedLines,
-      total: figure.droppedLines,
-      archivedLines: figure.archivedLines,
-      cause: 'read-paused-overflow',
-      estimated: true,
-      // 到点先放行是这个事件的语义本身：看到这条的人要知道「已经救回来了」，
-      // 而不是照着老文案以为口子还按着、字节还在丢。
-      released: true,
-      releasedMs,
-      pausedMs,
-      safePauseMs: safeMs,
-      // 记账的三个原始量都带上，便于复核这条估算是不是站得住。
-      intervalMs: Math.round(intervalMs),
-      arrivedBytes,
-      readBytes,
-      freeCapacityBytes: freeBytes,
-      estimatedBytes: lostBytes,
-      bytesPerSecond,
-      averageLineBytes: this.#averageLineBytes(),
-      message: `读取已暂停 ${Math.round(pausedMs)}ms，达到驱动缓冲能吸收的安全窗口上限 ${Math.round(safeMs)}ms；`
-        + `已先放行读取 ${releasedMs}ms 再发本条告警，此后按「安全窗口 + ${releasedMs}ms 放行」分批放行、不再无限期按住读取；`
-        + `自上次放行起 ${Math.round(intervalMs)}ms 内到达约 ${arrivedBytes} B、读走 ${readBytes} B、起点余量 ${freeBytes} B，`
-        + (estimatedLines > 0
-          ? `约 ${estimatedLines} 行已在设备/驱动侧丢弃${estimateNote}`
-          : `没有可算的驱动侧丢字节${estimateNote}`),
-    });
-  }
-
-  /**
-   * 暂停中丢掉驱动里的尾巴：close / 烧录挂起 / 端口丢失，三条路径都要记账。
-   *
-   * close 会 purge 是既有 `U-serial-close-rx-abort` 卡的明确语义（断开就是立刻放手，
-   * 尾巴故意丢掉），本卡不改它；但**不许静默**——「断开即冻结」那张卡的重拉对账靠
-   * `snapshot.droppedLines` 的增量判「缺了多少」，不记账它就只能落到 `unknown`
-   * （用户看到「断开期间可能有未显示的数据」，而我们其实能给出量级）。
-   *
-   * 估算式：`吞吐 × 暂停时长 − 暂停期间已读原始字节`，再按链路吸收容量封顶
-   * （驱动里最多存得下这么多；超出部分在暂停期间已按溢出告警记过账）。
-   *
-   * 估算为 0 时**照样发帧**，并把 `quantity` 标成 `unknown`：
-   * - 这个算式 ≤ 0 只说明「暂停期间的在途读取已经把估算吃掉了」，**不等于驱动里
-   *   真的没有剩余字节**（操作系统不透出驱动队列长度）；
-   * - 所以既不许静默跳过（以前那条 `return` 就是「真的清了字节却一条帧都不发」），
-   *   也不许报一个精确的 0 或编一个数——如实标「数量未知」，`estimatedBytes` 为
-   *   `null`，行数按至少 1 行（客户端提示与丢行总账需要的最小下限）。
-   *
-   * @param {'close-while-paused' | 'suspend-while-paused' | 'lost-while-paused'} cause
-   */
-  #accountPausedDiscard(cause) {
-    const episode = this.#readBackpressure.currentEpisode();
-    if (episode === null) return;
-    // 同一段暂停只记一次账：close / 烧录挂起 / 端口丢失三条路径可能前后脚都被
-    // 触发（例如端口先自己断了，随后用户又点了断开）。
-    if (episode.id === this.#accountedEpisodeId) return;
-    this.#accountedEpisodeId = episode.id;
-    const bytesPerSecond = this.#estimateBytesPerSecond();
-    const arrivedBytes = Math.round((bytesPerSecond * episode.pausedMs) / 1000);
-    const estimatedBytes = Math.min(
-      PAUSED_READ_CAPACITY_BYTES,
-      Math.max(0, arrivedBytes - episode.bytesRead),
-    );
-    const quantity = estimatedBytes > 0 ? 'estimated' : 'unknown';
-    const lines = quantity === 'estimated' ? this.#linesForBytes(estimatedBytes) : 1;
-    // 暂停期间被清空/丢弃的字节没有归档副本：真丢。
-    this.#ledger.lose(lines);
-    const label = PAUSED_DISCARD_LABELS[cause] ?? '丢弃';
-    const figure = this.#dropFigure();
-    const frame = {
-      type: 'dropped',
-      count: lines,
-      total: figure.droppedLines,
-      archivedLines: figure.archivedLines,
-      cause,
-      estimated: true,
-      // `estimated` 只说「这不是实测值」；能不能给出数看 `quantity`：
-      // estimated → 有正数估算；unknown → 数量未知（estimatedBytes 为 null）。
-      quantity,
-      pausedMs: episode.pausedMs,
-      estimatedBytes: quantity === 'estimated' ? estimatedBytes : null,
-      bytesPerSecond,
-      averageLineBytes: this.#averageLineBytes(),
-    };
-    frame.message = quantity === 'estimated'
-      ? `暂停中${label}：驱动里约 ${estimatedBytes} 字节（约 ${lines} 行）未读出即被丢弃`
-        + `（估算基准 ${Math.round(bytesPerSecond)} B/s、实测平均行长 ${this.#averageLineBytes().toFixed(1)} B）`
-      : `暂停中${label}：驱动/流缓冲里可能还有未读出的字节，但数量未知`
-        + `（估算到达量 ${arrivedBytes} B ≤ 暂停期间已读 ${episode.bytesRead} B，操作系统的驱动队列长度不透出），`
-        + `按至少 ${lines} 行记账`;
-    this.#emit(frame);
-  }
-
-  /**
-   * 估算用的字节率：优先「暂停前实测吞吐」，没有历史才退回标称码率。
-   *
-   * 为什么不能只用码率：USB CDC 设备（ESP32 原生 USB 就是一例）的 baudRate 只是
-   * 名义值，实际吞吐可以差一个量级；用实测值才不会把「丢了 40 KB」说成「丢了 4 KB」。
-   */
-  #estimateBytesPerSecond() {
-    if (this.#bytesPerSecondAtPause > 0) return this.#bytesPerSecondAtPause;
-    return readBytesPerSecond(this.baudRate);
-  }
-
-  /** 本会话实测的平均行长（字节），用于把估算字节折成行数。 */
-  #averageLineBytes() {
-    return this.#totalLines > 0 ? Math.max(1, this.#totalBytes / this.#totalLines) : 80;
-  }
-
-  /** 估算字节对应的行数：至少 1 行，因为「有字节没读出」本身就是事实。 */
-  #linesForBytes(bytes) {
-    return Math.max(1, Math.ceil(Math.max(0, bytes) / this.#averageLineBytes()));
   }
 
   /**
@@ -1319,14 +1890,14 @@ export class SerialSession {
    * 第一批被拒的行在两种来源里都出现，所以必须只算一次——否则会话总账会比
    * 写入器多出正好「首批被拒行数」（评审实测 4001 vs 4000、3 vs 2）。
    */
-  #persistLines(lines) {
+  #persistLines(lines, firstLineCursor = this.#totalLines + 1) {
     const persister = this.#linePersister;
     if (persister === null || lines.length === 0) return;
     let rejected = 0;
     let accepted = 0;
     let reported = false;
     try {
-      const result = persister.appendLines(lines);
+      const result = persister.appendLines(lines, { firstLineCursor });
       rejected = Number.isInteger(result?.rejected) ? result.rejected : 0;
       accepted = Number.isInteger(result?.accepted) ? result.accepted : (rejected > 0 ? 0 : lines.length);
       reported = result?.reported === true;
@@ -1352,84 +1923,74 @@ export class SerialSession {
 
   #handleData(chunk) {
     this.#markSeen();
-    this.#receivedBytes += Buffer.isBuffer(chunk) ? chunk.length : (chunk?.length ?? 0);
-    const lines = this.#assembler.push(chunk, Date.now());
-    if (lines.length > 0) this.#appendLines(lines, { coalesce: true });
+    // 先收原始字节、再装配行：boot log 的第一包不能在分帧前漏出 raw 管线。
+    // 同步入队，raw 的任何异常都不许挡住串口读与行落盘（§4.5 失败隔离）。
+    this.#appendRaw(chunk);
+    const lines = this.#assembler.pushWithOffsets(chunk, Date.now());
+    if (lines.length > 0) this.#appendLines(lines, { coalesce: true, stripByteOffset: true });
+  }
+
+  #appendRaw(chunk) {
+    const persister = this.#rawPersister;
+    if (persister === null) return;
+    try {
+      persister.append(chunk);
+    } catch {
+      // raw 写入器自身承诺不抛；这里再兜一层，坏掉只意味着这一段 raw 不可用。
+    }
   }
 
   #handleError(error) {
     if (this.#suspendedForFlash || this.#state === 'reconnecting' || this.#manualClose || this.#closing) return;
 
     const normalized = normalizeError(error, STREAM_FAILED);
-    if (this.#presencePolicy === 'intermittent') {
-      if (this.#state === 'connected' || this.#state === 'connecting') {
-        this.#handleTransportLoss(normalized.message, true);
-        return;
-      }
-      if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
-      this.#lastErrorCode = normalized.message;
-      this.#setState('error', normalized.message);
+    // 写回调失败不是「传输丢了」：`write()` 自己已经把失败报给调用方，而读句柄
+    // 通常还开着。以前这里一律按掉线处理，发一次 TX 就会走一遍
+    // waiting-device → 重连，日志里凭空多出「设备离线 / 设备重新上线」两条。
+    // 真正拔掉设备时 close/error 会由驱动另行发出，仍走下面的掉线路径。
+    if (normalized.code === 'session/write-failed') return;
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      this.#handleTransportLoss(normalized.message, true);
       return;
     }
-    if (this.#autoReconnect && this.#state === 'connected') {
-      this.#beginReconnect(normalized.message, true);
-      return;
-    }
+    if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
+    this.#lastErrorCode = normalized.message;
     this.#setState('error', normalized.message);
   }
 
   #handleClose() {
     if (this.#suspendedForFlash || this.#state === 'reconnecting' || this.#manualClose || this.#closing) return;
 
-    if (this.#presencePolicy === 'intermittent') {
-      if (this.#state === 'connected' || this.#state === 'connecting') {
-        this.#handleTransportLoss(DEVICE_OFFLINE_EVENT);
-        return;
-      }
-      if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
-      if (this.#state === 'disconnected' || this.#state === 'error') return;
-      this.#flush();
-      this.#stopStats();
-      this.#setState('disconnected');
+    if (this.#state === 'connected' || this.#state === 'connecting') {
+      this.#handleTransportLoss(DEVICE_OFFLINE_EVENT);
       return;
     }
-
-    if (this.#autoReconnect && (this.#state === 'connecting' || this.#state === 'connected')) {
-      this.#beginReconnect();
-      return;
-    }
+    if (this.#state === 'waiting-device' || this.#state === 'ambiguous') return;
     if (this.#state === 'disconnected' || this.#state === 'error') return;
-    // 端口自己没了：暂停中寄存的尾巴跟着句柄一起消失，记账后再收尾。
-    this.#accountPausedDiscard('lost-while-paused');
-    // 句柄已经随驱动消失：监听解绑之外还要把 transport 摘掉。留着它的唯一后果，
-    // 是之后的 close() 去关一个已经关掉的端口（`Port is not open`）→ 会话永远关不掉。
-    this.#detachTransport();
-    this.#transport = null;
     this.#flush();
     this.#stopStats();
     this.#setState('disconnected');
   }
 
   #markSeen() {
-    if (this.#presencePolicy !== 'intermittent') return;
     this.#lastSeen = Date.now();
   }
 
   /**
-   * Handle the loss of an intermittent transport: keep the session, its
-   * subscribers and its buffer; enter `waiting-device`; and start a bounded
-   * backoff discovery loop keyed by the stable id.
+   * Handle the loss of a transport: keep the session, its subscribers and its
+   * buffer; enter `waiting-device`; and start a bounded backoff discovery loop
+   * keyed by the stable id.
    */
   #handleTransportLoss(message, releaseTransport = false) {
-    if (this.#presencePolicy !== 'intermittent' || this.#manualClose || this.#closing || this.#suspendedForFlash) return;
+    if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
+    this.#lastLossCause = 'transport-closed';
 
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    // 设备丢了：暂停中寄存的尾巴也跟着没了，记账后再交还端口。
-    this.#accountPausedDiscard('lost-while-paused');
     this.#flush();
 
     const transport = this.#transport;
@@ -1455,9 +2016,10 @@ export class SerialSession {
   }
 
   #enterWaitingDevice(message, { generation = null, announceLoss = true } = {}) {
-    if (this.#presencePolicy !== 'intermittent') return;
+    if (this.#manualClose || this.#closing) return;
     let current = generation;
     if (current === null) {
+      this.#generation += 1;
       this.#reconnectGeneration += 1;
       this.#cancelReconnect();
       this.#cancelAbsenceTimer();
@@ -1502,8 +2064,7 @@ export class SerialSession {
   }
 
   #isPresenceCurrent(generation) {
-    return this.#presencePolicy === 'intermittent'
-      && generation === this.#reconnectGeneration
+    return generation === this.#reconnectGeneration
       && !this.#manualClose
       && !this.#closing
       && !this.#suspendedForFlash
@@ -1530,7 +2091,7 @@ export class SerialSession {
     let resolved = null;
     try {
       resolved = this.#resolvePort !== null
-        ? await this.#resolvePort()
+        ? await this.#resolvePort(generation)
         : (this.path.length > 0 ? { path: this.path } : null);
     } catch {
       resolved = null;
@@ -1546,7 +2107,10 @@ export class SerialSession {
       return;
     }
 
-    // Count only real connection attempts, not the 250ms discovery scans.
+    // Count only real connection attempts, not the discovery scans.
+    // A new generation starts on every successful transport open.
+    this.#generation += 1;
+    this.#attempt += 1;
     this.#reconnectAttempt += 1;
     const previousPath = this.path;
     this.path = resolved.path;
@@ -1558,6 +2122,7 @@ export class SerialSession {
       this.appendWorkflowEvent(
         `设备重新上线，路径 ${previousPath.length > 0 ? previousPath : '（未知）'} → ${resolved.path}`,
         DEVICE_REAPPEAR_EVENT_KIND,
+        { eventKind: 'online' },
       );
     }
 
@@ -1594,6 +2159,7 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return;
       }
+      this.#flushDataFrame();
       await this.#discardTransport(transport);
       this.#lastErrorCode = normalizeOpenError(error).code;
       this.#schedulePresenceAttempt(generation, attempt + 1);
@@ -1610,54 +2176,98 @@ export class SerialSession {
     return `多个串口匹配稳定标识 ${this.#stableId ?? ''}${suffix}，请人工选择端口`;
   }
 
-  #enterAmbiguous(resolved, generation = null) {
+  #enterAmbiguous(resolved, generation = null, message = null) {
     if (generation !== null && !this.#isPresenceCurrent(generation)) return;
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
     this.#lastErrorCode = DEVICE_AMBIGUOUS;
-    const message = this.#ambiguousMessage(resolved);
-    this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
-    this.appendWorkflowEvent(message, DEVICE_REAPPEAR_EVENT_KIND);
+    const text = typeof message === 'string' && message !== '' ? message : this.#ambiguousMessage(resolved);
+    this.#setState('ambiguous', text, DEVICE_AMBIGUOUS);
+    this.appendWorkflowEvent(text, DEVICE_REAPPEAR_EVENT_KIND, { eventKind: 'ambiguous' });
   }
 
-  #settleOnlineWaiters() {
-    if (this.#onlineWaiters.size === 0) return;
-    if (this.#state === 'connected') {
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.resolve({ online: true, state: 'connected', lastSeen: this.#lastSeen });
+  #settlePresenceWaiters() {
+    if (this.#presenceWaiters.size === 0) return;
+    const waiters = [...this.#presenceWaiters];
+    if (this.#state === 'disconnected') {
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online') {
+          waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is not open`));
+        } else if (waiter.kind === 'line') {
+          waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+            status: 'session-closed',
+            elapsedMs: Math.max(0, Date.now() - waiter.startedAt),
+            sessionId: this.id,
+            state: 'disconnected',
+          }));
+        } else {
+          waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is closed`, {
+            status: 'session-closed',
+            elapsedMs: Math.max(0, Date.now() - waiter.startedAt),
+            sessionId: this.id,
+            state: 'disconnected',
+          }));
+        }
       }
       return;
     }
     if (this.#state === 'ambiguous') {
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.reject(new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices`));
+      for (const waiter of waiters) {
+        if (waiter.kind === 'line' || waiter.kind === 'online' || waiter.event !== 'ambiguous') {
+          waiter.reject(new SerialSessionError(DEVICE_AMBIGUOUS, `Session ${this.id} matches multiple devices`));
+        }
       }
-      return;
-    }
-    if (this.#state === 'disconnected') {
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.reject(new SerialSessionError('session/closed', `Session ${this.id} is not open`));
-      }
-      return;
     }
     if (this.#state === 'error') {
-      const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : DEVICE_OFFLINE;
-      for (const waiter of [...this.#onlineWaiters]) {
-        waiter.reject(new SerialSessionError(code, `Session ${this.id} is offline`));
+      const code = this.#lastErrorCode === DEVICE_TIMEOUT ? DEVICE_TIMEOUT : (this.#lastErrorCode ?? DEVICE_OFFLINE);
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online') {
+          waiter.reject(new SerialSessionError(code, `Session ${this.id} is offline`));
+        } else if (waiter.kind === 'line') {
+          waiter.reject(new SerialSessionError(code, `Session ${this.id} is in error state`, {
+            status: 'session-error',
+            state: 'error',
+            sessionId: this.id,
+          }));
+        }
       }
+    }
+    if (this.#state === 'connected') {
+      for (const waiter of waiters) {
+        if (waiter.kind === 'online') {
+          waiter.resolve({ online: true, state: 'connected', lastSeen: this.#lastSeen });
+        }
+      }
+    }
+    // presence waiter 只被“新记录且满足 cursor/type 条件”的事件 settle。
+    const latest = this.#presenceEvents.length > 0 ? this.#presenceEvents[this.#presenceEvents.length - 1] : null;
+    if (latest === null) return;
+    for (const waiter of [...this.#presenceWaiters]) {
+      if (waiter.kind !== 'presence') continue;
+      if (latest.type !== waiter.event) continue;
+      if (waiter.afterCursor !== undefined && latest.cursor <= waiter.afterCursor) continue;
+      waiter.resolve(this.#presenceEventResult(latest, waiter.startedAt));
     }
   }
 
-  #beginReconnect(message, releaseTransport = false) {
-    if (this.#suspendedForFlash || !this.#autoReconnect || this.#manualClose || this.#closing) return;
+  /**
+   * Controlled reopen for `configure()` framing changes: the generation and
+   * cancellation bookkeeping stay shared with the normal recovery loop, but
+   * `defer` leaves the first attempt to `#reconnectOnce` so its result can be
+   * returned directly to the caller.
+   */
+  #beginReconnect(message, releaseTransport = false, { force = false, defer = false } = {}) {
+    if (this.#suspendedForFlash || !force || this.#manualClose || this.#closing) {
+      return null;
+    }
 
+    this.#generation += 1;
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
-    // 重连同样要先把端口交出去：暂停中寄存的尾巴跟着旧句柄消失，记账后再放。
-    this.#accountPausedDiscard('lost-while-paused');
     this.#flush();
 
     const transport = this.#transport;
@@ -1675,21 +2285,12 @@ export class SerialSession {
     }
 
     this.#setState('reconnecting', message);
-    this.#scheduleReconnect(generation, 0);
+    if (!defer) this.#schedulePresenceAttempt(generation, 0);
+    return generation;
   }
 
   #isReconnectCurrent(generation) {
     return generation === this.#reconnectGeneration && !this.#manualClose && !this.#closing && !this.#suspendedForFlash;
-  }
-
-  #scheduleReconnect(generation, attempt) {
-    if (!this.#isReconnectCurrent(generation)) return;
-    const delays = this.#reconnectDelaysMs;
-    const delay = attempt < delays.length ? delays[attempt] : delays[delays.length - 1];
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      void this.#attemptReconnect(generation, attempt);
-    }, delay);
   }
 
   #cancelReconnect() {
@@ -1699,23 +2300,25 @@ export class SerialSession {
     }
   }
 
-  async #attemptReconnect(generation, attempt) {
-    if (!this.#isReconnectCurrent(generation)) return;
+  /**
+   * 单次重连尝试：解析目标端口（有 resolvePort 走发现；固定路径会话回落
+   * 到当前 path）、用 `#createTransport()` 按当前会话字段建 transport 并打开。
+   * 返回结果而不是自己排下一次重试，供受控重开（configure）与恢复循环共用。
+   */
+  async #reconnectOnce(generation, { keepBaudRate = false } = {}) {
+    if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
 
     let resolved = null;
     try {
-      if (this.#resolvePort !== null) resolved = await this.#resolvePort();
+      if (this.#resolvePort !== null) resolved = await this.#resolvePort(generation);
+      else if (typeof this.path === 'string' && this.path.length > 0) resolved = { path: this.path };
     } catch {
       resolved = null;
     }
-    if (!this.#isReconnectCurrent(generation)) return;
+    if (!this.#isReconnectCurrent(generation)) return { ok: false, stale: true };
 
     if (resolved !== null && resolved !== undefined && resolved.ambiguous === true) {
-      const message = this.#ambiguousMessage(resolved);
-      this.#reconnectGeneration += 1;
-      this.#cancelReconnect();
-      this.#setState('ambiguous', message, DEVICE_AMBIGUOUS);
-      return;
+      return { ok: false, ambiguous: true, resolved };
     }
 
     if (
@@ -1724,19 +2327,19 @@ export class SerialSession {
       || typeof resolved.path !== 'string'
       || resolved.path.length === 0
     ) {
-      this.#scheduleReconnect(generation, attempt + 1);
-      return;
+      return { ok: false, unresolved: true };
     }
 
+    this.#generation += 1;
+    this.#attempt += 1;
     this.path = resolved.path;
-    if (Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
+    if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
       this.baudRate = resolved.baudRate;
     }
 
     const transport = this.#createTransport();
     if (transport === null || typeof transport.open !== 'function') {
-      this.#scheduleReconnect(generation, attempt + 1);
-      return;
+      return { ok: false, noTransport: true };
     }
 
     this.#transport = transport;
@@ -1746,23 +2349,25 @@ export class SerialSession {
       await transport.open();
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
       this.#setState('connected');
-    } catch {
+      return { ok: true };
+    } catch (error) {
       if (!this.#isReconnectCurrent(generation)) {
         await this.#discardTransport(transport);
-        return;
+        return { ok: false, stale: true };
       }
+      this.#flushDataFrame();
       await this.#discardTransport(transport);
-      this.#scheduleReconnect(generation, attempt + 1);
+      return { ok: false, error: normalizeOpenError(error) };
     }
   }
 
@@ -1779,8 +2384,8 @@ export class SerialSession {
   }
 
   #flush() {
-    const lines = this.#assembler.flush(Date.now());
-    if (lines.length > 0) this.#appendLines(lines, { coalesce: true });
+    const lines = this.#assembler.flushWithOffsets(Date.now());
+    if (lines.length > 0) this.#appendLines(lines, { coalesce: true, stripByteOffset: true });
   }
 
   #flushFlashOutput() {
@@ -1802,9 +2407,37 @@ export class SerialSession {
     })));
   }
 
-  #appendLines(lines, { coalesce = false } = {}) {
+  #appendLines(lines, { coalesce = false, stripByteOffset = false } = {}) {
+    const firstCursor = this.#totalLines + 1;
+    // 记录每个设备行游标对应的原始 RX 字节流偏移：优先用装配器源头给出的 byteOffset，
+    // 合成行（tx/flash/agent 无 RX byteOffset）记当前逻辑流游标位置。
+    for (let index = 0; index < lines.length; index += 1) {
+      const byteOffset = lines[index]?.byteOffset;
+      const cursor = firstCursor + index;
+      if (Number.isSafeInteger(byteOffset) && byteOffset >= 0) {
+        this.#lineStreamOffsets.set(cursor, byteOffset);
+        this.#nextStreamByteOffset = Math.max(this.#nextStreamByteOffset, byteOffset + Buffer.byteLength(lines[index].text ?? '', 'utf8'));
+      } else if (lines[index]?.source === 'flash' || lines[index]?.source === 'agent' || lines[index]?.kind === 'tx') {
+        continue; // 非 RX 原始字节行不占 RX 字节流偏移。
+      } else {
+        this.#lineStreamOffsets.set(cursor, this.#nextStreamByteOffset);
+      }
+    }
+    if (stripByteOffset) {
+      // 行对象本身保持既有白名单字段（不外泄内部 byteOffset 到快照/持久化行格式）；
+      // 字节偏移已在上方按游标记入 #lineStreamOffsets。
+      for (let index = 0; index < lines.length; index += 1) {
+        const { byteOffset: _ignored, ...rest } = lines[index];
+        lines[index] = rest;
+      }
+    }
+    while (this.#lineStreamOffsets.size > 100000) {
+      const oldestKey = this.#lineStreamOffsets.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.#lineStreamOffsets.delete(oldestKey);
+    }
     // 落盘先行：这一行能不能留下，只取决于磁盘，不取决于后面有没有人订阅。
-    this.#persistLines(lines);
+    this.#persistLines(lines, firstCursor);
     const bytes = [];
     for (const line of lines) bytes.push(Buffer.byteLength(line.text, 'utf8'));
     let total = 0;
@@ -1813,6 +2446,7 @@ export class SerialSession {
     this.#totalBytes += total;
 
     const dropped = this.#buffer.append(lines);
+    if (this.#presenceWaiters.size > 0) this.#settleLineWaiters(firstCursor, lines);
     if (coalesce) {
       this.#queueDataFrame(lines, bytes, dropped);
       return;
@@ -1920,9 +2554,6 @@ export class SerialSession {
     this.#statsLastAt = Date.now();
     this.#statsLastBytes = this.#totalBytes;
     this.#statsLastLines = this.#totalLines;
-    this.#statsLastReceivedBytes = this.#receivedBytes;
-    this.#observedBytesPerSecond = 0;
-    this.#bytesPerSecondAtPause = 0;
     this.#statsTimer = setInterval(() => this.#emitStats(), this.#statsIntervalMs);
     this.#statsTimer.unref?.();
   }
@@ -1949,10 +2580,6 @@ export class SerialSession {
     this.#statsLastAt = now;
     this.#statsLastBytes = this.#totalBytes;
     this.#statsLastLines = this.#totalLines;
-    // 原始字节口径的实测吞吐：暂停/关闭时按它估算「期间到达了多少字节」。
-    const receivedBytes = this.#receivedBytes - this.#statsLastReceivedBytes;
-    this.#statsLastReceivedBytes = this.#receivedBytes;
-    if (elapsed > 0) this.#observedBytesPerSecond = Math.round(receivedBytes / elapsed);
 
     const figure = this.#dropFigure();
     this.#emit({
@@ -1966,30 +2593,49 @@ export class SerialSession {
     });
   }
 
+  #lossCauseForFrame(state) {
+    if (state === 'waiting-device' || state === 'reconnecting' || state === 'disconnected') {
+      return this.#lastLossCause ?? 'transport-closed';
+    }
+    return null;
+  }
+
   #setState(state, message, code) {
     if (this.#state === state && message === undefined) {
-      this.#settleOnlineWaiters();
+      this.#settlePresenceWaiters();
       return;
     }
-    // A viewer must see the last received lines before the state frame that
-    // ends the session, otherwise the pane looks empty right after a burst.
-    this.#flushDataFrame();
+    // 显式关闭过程中的状态由 close() 自己收尾：异步恢复路径不许把已注销会话
+    // 改回 connected 或补发迟到的状态帧（P1-2）。
+    if (this.#closing) {
+      this.#settlePresenceWaiters();
+      return;
+    }
+    // 首次 open / 重连成功时，打开窗口（open / setSignals）内到达的 ROM 横幅属于新一代次上线后的字节，
+    // 必须先发 state:'connected'（presence:'online'）再 flush 缓存的合并 data 帧，保证证据层在新 epoch 落盘。
+    // 其余状态（尤其是结束会话/进入离线的状态）保持先 flush 旧行再发 state，避免行排到结束状态之后。
+    const connectedTransition = state === 'connected';
+    if (!connectedTransition) this.#flushDataFrame();
     this.#state = state;
-    // 新端口刚连上：还有消费者按着就立刻把读取停住，别先灌一批再停。
-    if (state === 'connected') this.#readBackpressure.reapply();
-    const frame = { type: 'state', state };
+    const nowMs = Date.now();
+    // 同一毫秒内多次状态变化时把帧时间戳单调递增 1ms，保证证据层事件顺序可排序。
+    this.#lastStateFrameAt = nowMs > this.#lastStateFrameAt ? nowMs : this.#lastStateFrameAt + 1;
+    const frame = { type: 'state', state, at: this.#lastStateFrameAt };
+    if (this.#lossCauseForFrame(state) !== null) frame.lossCause = this.#lossCauseForFrame(state);
     if (message !== undefined) frame.message = message;
     if (code !== undefined) frame.code = code;
-    if (this.#presencePolicy === 'intermittent') {
-      // Additive presence metadata so the panel can show the migrated path,
-      // offline duration, and reconnect attempts without another RPC.
-      frame.path = this.path;
-      frame.lastSeen = this.#lastSeen;
-      frame.offlineSince = this.#offlineSince;
-      frame.reconnectAttempt = this.#reconnectAttempt;
-    }
+    // Additive presence metadata so the panel can show the migrated path,
+    // offline duration, and reconnect attempts without another RPC.
+    frame.path = this.path;
+    frame.lastSeen = this.#lastSeen;
+    frame.offlineSince = this.#offlineSince;
+    frame.reconnectAttempt = this.#reconnectAttempt;
     this.#emit(frame);
-    this.#settleOnlineWaiters();
+    // 先记录本次状态迁移对应的 presence 事件，再 settle waiter：同一 tick 的
+    // 迁移若满足等待条件，事件优先于关闭/超时返回。
+    this.#recordPresenceEvent(state, code);
+    if (connectedTransition) this.#flushDataFrame();
+    this.#settlePresenceWaiters();
   }
 
   #emit(frame) {

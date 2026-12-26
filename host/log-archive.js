@@ -7,13 +7,31 @@ import { gzip, gunzipSync } from 'node:zlib';
 import { promisify } from 'node:util';
 import { resolveSshDataDirectory } from './ssh-storage.js';
 import { DroppedLineLedger } from './dropped-ledger.js';
+import { SERIAL_RAW_READ_MODES } from './protocol.js';
+import {
+  DATA_BITS_VALUES,
+  FLOW_VALUES,
+  PARITY_VALUES,
+  STOP_BITS_VALUES,
+} from './serial-open-options.js';
+import {
+  RawLogWriter,
+  RAW_BIN_FILE,
+  RAW_INDEX_FILE,
+  RAW_META_FILE,
+  DEFAULT_RAW_MAX_BYTES_PER_SESSION,
+  DEFAULT_RAW_READ_BYTES,
+  MAX_RAW_READ_BYTES,
+  readRawRange,
+  repairRawFiles,
+} from './raw-log.js';
 
 /**
  * 串口会话日志落盘 + 保留期清理 + 容量治理。
  *
  * 这一层存在的唯一理由：收数据不再依赖界面。行在装配出来的那一刻就进本模块的
- * 写队列，和 WebSocket / 面板渲染完全解耦；队列满时按既有源头回压按住串口读，
- * 而不是丢行。
+ * 有界写队列，和 WebSocket / 面板渲染完全解耦；队列满时整批明确拒收并计入丢失，
+ * 绝不反向暂停串口采集，也不静默丢行。
  *
  * 文件格式是冻结契约（item 27 的前端查看器按它读），改一处就是换一份契约：
  *
@@ -24,6 +42,9 @@ import { DroppedLineLedger } from './dropped-ledger.js';
  *       lines.ndjson       一行一条 {"t":毫秒, "s":"rx|tx|flash|sys", "x":"该行完整文本\n"}
  *       lines.ndjson.gz    收尾压缩后的同一份字节（多段 gzip 成员）
  *       lines.ndjson.gz.index.json  压缩索引：每段的「解压起点 / 压缩起点 / 压缩长度」
+ *       raw.bin            RX 原始字节（可选；不压缩，随机范围读）
+ *       raw.index.ndjson   每个持久化批次一条 {"t","o","f","l"}
+ *       raw.meta.json      raw 计数/缺口/状态（§4.2）
  *       meta.json          {"sessionId","kind","path","baudRate","createdAt","closedAt"}
  *       .writing           写者租约 {"pid","startedAt","heartbeatAt"}，收尾即删
  * ```
@@ -48,7 +69,7 @@ export const DEFAULT_LOG_RETENTION_DAYS = 3;
  * 每行一次 fsync 会让磁盘变成收数据的天花板，而这正是本卡要解耦的东西。
  *
  * 取 1 秒而不是 10 秒：崩溃时最坏丢的是最近 1 秒内的行（115200 约 25 KB、
- * 1 Mbaud 约 216 KB，都小于写队列 256 KiB 高水位），所以「为省 fsync 而攒队列」
+ * 1 Mbaud 约 216 KB，远小于写队列 8 MiB 上限），所以「为省 fsync 而攒队列」
  * 没有意义——崩溃安全的边界就是 1 秒窗口。
  */
 export const DEFAULT_FSYNC_INTERVAL_MS = 1000;
@@ -57,27 +78,10 @@ export const DEFAULT_FSYNC_INTERVAL_MS = 1000;
  * fsync 间隔的合法区间（契约，守门用例断言默认值落在区间内）。
  *
  * 下限 200 ms：再小就是「每几行一次 fsync」，磁盘吞吐会压住收数据。
- * 上限 5000 ms：再大，崩溃窗口就超过写队列高水位能吸收的量（1 Mbaud 5 s ≈ 1 MB）。
+ * 上限 5000 ms：再大，单次 sync 间隔内的未确认量就超过单批写预算（1 Mbaud 5 s ≈ 1 MB）。
  */
 export const MIN_FSYNC_INTERVAL_MS = 200;
 export const MAX_FSYNC_INTERVAL_MS = 5000;
-
-/**
- * 写队列高/低水位。
- *
- * 高水位 256 KiB：比一次 fsync 窗口（1 Mbaud 约 216 KB）略大，正常磁盘根本填不满，
- * 只有磁盘真的卡住才会触发；触发后按住串口读，字节停在驱动缓冲里，一行不丢。
- * 低水位 64 KiB 拉出 4:1 回滞，避免队列在阈值上抖动 pause/resume。
- *
- * 已知边界（写进 README，不藏）：`host/read-backpressure.js` 的
- * `PAUSED_READ_CAPACITY_BYTES` 是 68 KiB，所以按住读取能吸收的时长 = 68 KiB ÷ 码率。
- * 高码率下「一行不丢」只在磁盘卡顿不超过「攒满高水位 + 吸收容量」时成立；
- * 超过之后驱动侧开始丢字节，由既有的 `read-paused-overflow` 告警发出来（不静默）。
- * 注意：`host/read-backpressure.js` 到上限会先放行一个窗口再告警，所以长停摆下
- * 真丢的只是计时器迟到的那几毫秒，不再是「按住多久就丢多久」。
- */
-export const PERSIST_QUEUE_HIGH_WATERMARK_BYTES = 256 * 1024;
-export const PERSIST_QUEUE_LOW_WATERMARK_BYTES = 64 * 1024;
 
 /** 分页读的默认/最大块：一次 256 KiB 够查看器渲染几千行，又不至于卡住 Host。 */
 export const DEFAULT_LOG_READ_MAX_BYTES = 256 * 1024;
@@ -113,17 +117,28 @@ export const DEFAULT_MAX_PROJECT_BYTES = 2 * 1024 * 1024 * 1024;
 /**
  * 写队列的硬内存上限：8 MiB / 会话。
  *
- * 正常情况下 256 KiB 高水位就会按住串口读，队列根本不会涨到这么大。这个上限只在
- * 「回压也救不了」时生效（例如传输层不支持暂停、或消费者是同步假串口）：到顶之后
- * 新行**明确拒绝并计入 `linesLost`**，绝不允许内存无限涨——这是评审 P1-5 要求的那条闸。
- * 8 MiB ≈ 1 Mbaud 下 37 个 fsync 窗口，足够扛住任何一次正常磁盘抖动。
+ * 落盘积压只留在写队列里，不再反向暂停串口采集：采集继续，归档队列有界。正常情况下
+ * 磁盘跟得上，队列很小；磁盘真的卡住时队列最多涨到 8 MiB，再往后的行**明确拒绝并
+ * 计入 `linesRejected`**（writer 风险口径 `linesLost = pendingLines + linesRejected`，
+ * 已收下的 pending 仍继续排空落盘），通过既有 `dropped` / `logs/queue-overflow`
+ * 契约显式报告，绝不无限涨内存，也不静默丢弃。
  */
 export const MAX_PERSIST_QUEUE_BYTES = 8 * 1024 * 1024;
 
 /**
+ * 单次写盘批次的字节预算：256 KiB。
+ *
+ * 排空循环不再把「当前队列里所有行」拼成一个巨大 buffer 一次写掉。F6 要求 fsync
+ * 在**安全的串行点**发生：批次边界就是这样的点（上一批已写完、下一批还没开始）。
+ * 批太大时，一次慢写会把 sync 推到很久以后；按 256 KiB 切批后，积压再深也能在
+ * 「写完当前批」时立刻 sync。256 KiB 是单批预算，正常盘上只是一次小写。
+ */
+export const MAX_PERSIST_BATCH_BYTES = 256 * 1024;
+
+/**
  * `close()` / `flush()` 等写队列排空的上限：默认 5 秒。
  *
- * 依据：1 Mbaud 下满队列（256 KiB 高水位）在正常盘上约 1.2 s 排空，5 s 是 4 倍余量；
+ * 依据：每批最多 256 KiB，正常盘上一批写盘远小于 1 s；即使队列积压也按批推进并逐批 sync，5 s 给足余量；
  * 超过 5 s 基本可以判定盘卡死（网络盘/坏道/杀软），此时**如实报失败**并把没写成的行
  * 计进 `linesLost`，不能假装写完、也不能让「断开」永远转圈。
  */
@@ -185,19 +200,25 @@ const DEFAULT_LOG_FILE_SYSTEM = {
   open: (path, flags, mode) => nodeFs.open(path, flags, mode),
   readFile: (path, options) => nodeFs.readFile(path, options),
   writeFile: (path, data, options) => nodeFs.writeFile(path, data, options),
+  // raw 崩溃修复要截掉坏索引行/未索引尾部；缺了它，一次崩溃会让 raw 永远打不开。
+  truncate: (path, length) => nodeFs.truncate(path, length),
   rename: (from, to) => nodeFs.rename(from, to),
   exists: (path) => nodeFsSync.existsSync(path),
 };
 
 /**
- * 日志根的解析规则与 `resolveSshDataDirectory` 完全同款：`$DSH_HOME` 优先，否则
- * `~/.dsh`；只是最后一级从 `ssh` 换成 `logs`，所以两个目录永远是兄弟。
+ * 日志根与 `resolveSshDataDirectory` 同源：都是 Skylight 存储根的直接子目录
+ * （`ssh` / `logs`），所以两者永远是兄弟；`$DSH_HOME` 不再参与。
  *
- * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   platform?: string,
+ *   home?: string,
+ * }} [options]
  * @returns {string}
  */
-export function resolveLogArchiveDirectory({ env = process.env, home = homedir() } = {}) {
-  return join(dirname(resolveSshDataDirectory({ env, home })), 'logs');
+export function resolveLogArchiveDirectory({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  return join(dirname(resolveSshDataDirectory({ env, platform, home })), 'logs');
 }
 
 /**
@@ -435,6 +456,46 @@ function errorMessageOf(error) {
 }
 
 /**
+ * raw 读失败的对外文案：固定文案 + errno，**绝不带宿主路径**。
+ *
+ * 真实 fs 错误（`EACCES`/`EIO`/`ENOSPC`）的 message 里带绝对路径，而
+ * `logs/read-failed` 会一路透到 `/rpc` 与 MCP 回包（§4.4/§6.3 红线）。
+ * 诊断细节只能留在宿主侧，这里只保留机器可读的 errno。
+ */
+function rawReadFailureMessage(error) {
+  const code = error !== null && typeof error === 'object' && typeof error.code === 'string'
+    ? error.code
+    : '';
+  const errno = /^E[A-Z0-9_]+$/.test(code) ? ` (${code})` : '';
+  return `Raw byte read failed${errno}`;
+}
+
+/**
+ * 显式 `mode:"file"` 的返回：宿主绝对路径 + 与 base64 页同口径的计数。
+ *
+ * 路径只在这里出现，且 `directory` 已经过项目 hash + realpath + verified-child 校验
+ * （活跃会话则来自 writer 自己的会话目录）；缺省 base64 与所有错误消息仍绝不带宿主路径。
+ * 三个文件名取自 `raw-log.js` 的常量，不在这里重抄字面量。
+ */
+function rawFileResult({ sessionId, stats, directory }) {
+  return {
+    sessionId,
+    mode: 'file',
+    fileRef: stats.fileRef,
+    streamBytes: stats.streamBytes,
+    persistedBytes: stats.persistedBytes,
+    lostBytes: stats.lostBytes,
+    lostChunks: stats.lostChunks,
+    gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    paths: {
+      rawBin: join(directory, RAW_BIN_FILE),
+      rawIndex: join(directory, RAW_INDEX_FILE),
+      rawMeta: join(directory, RAW_META_FILE),
+    },
+  };
+}
+
+/**
  * pid 还在不在。`EPERM` 说明进程存在但没权限发信号，同样算活着。
  * 只判 pid 不够（会被复用），所以租约还要心跳新鲜才算活动。
  */
@@ -542,29 +603,48 @@ export class SessionLogWriter {
   #filePath;
   #fsyncIntervalMs;
   #now;
-  #onBackpressure;
   #onFailure;
   #onClosed;
   #handle = null;
   #writePosition = 0;
   #queue = [];
+  // 队列头指针：按 256 KiB 切批时只推进头指针，不逐批 shift/splice。消费完或
+  // 头指针积得太多时再整体压缩，避免长会话里数组无限膨胀。
+  #queueHead = 0;
   #queuedBytes = 0;
+  // 正在写的那一批字节：`#takeBatch()` 已把它从 `#queuedBytes` 扣掉，而
+  // `#bytesWritten` 要等整批 write 返回才加。没有这个数，`inFlightBytes` 会在
+  // 「批次已取走、write 还没返回」的整个窗口里少报整批（评审阻断 1）。
+  #batchInFlightBytes = 0;
   #draining = false;
   #drainPromise = null;
   #fsyncTimer = null;
+  // 定时器到点时排空还没停：记下「该 sync 了」，由写循环在下一个批次边界消费。
+  #fsyncDue = false;
+  // 同一时刻只允许一个 sync 在飞；写循环在每个批次前等它结束（安全串行点）。
+  #syncPromise = null;
   #leaseTimer = null;
   #dirty = false;
   #closed = false;
   #closedNotified = false;
   #failed = null;
-  #backpressured = false;
   #linesAccepted = 0;
   #linesPersisted = 0;
   #linesDurable = 0;
+  // 第三阶段：最近被接纳行的会话游标 → lines.ndjson 起始字节偏移（EvidenceRef 回溯）。
+  // 有界 Map，避免长会话无限增长；溢出/未接纳的行返回 null。
+  #lineOffsets = new Map();
+  #lineOffsetOrder = [];
+  #nextLineOffset = 0;
+  // 水位计时：每条被接纳的行按批记下接纳时刻，sync 后才从队头扣掉。不能只按
+  // 配置周期推导「落后多少」——慢盘上 sync 被在途批次后推时，这个队列就是证据。
+  #undurable = [];
+  #lastDurableAt = null;
   // 被拒的行是真丢：同一本账，写入器自己不再留第二套。
   #ledger = new DroppedLineLedger();
   #bytesQueued = 0;
   #bytesWritten = 0;
+  #bytesDurable = 0;
   #lastVerifyAt = 0;
   #startedAt;
   #drainTimeoutMs;
@@ -578,7 +658,6 @@ export class SessionLogWriter {
     fsyncIntervalMs = DEFAULT_FSYNC_INTERVAL_MS,
     drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
     now = Date.now,
-    onBackpressure = null,
     onFailure = null,
     onClosed = null,
   } = {}) {
@@ -598,7 +677,6 @@ export class SessionLogWriter {
       : DEFAULT_DRAIN_TIMEOUT_MS;
     this.#now = typeof now === 'function' ? now : Date.now;
     this.#startedAt = this.#now();
-    this.#onBackpressure = typeof onBackpressure === 'function' ? onBackpressure : null;
     this.#onFailure = typeof onFailure === 'function' ? onFailure : null;
     this.#onClosed = typeof onClosed === 'function' ? onClosed : null;
   }
@@ -625,9 +703,19 @@ export class SessionLogWriter {
    * 行数（崩溃后能读回的那部分）。两者分开，`linesPersisted` 才不会被误读成
    * 「已经持久化」。
    *
-   * `linesLost` = **这一会话里没能进文件的行数**：已收下但没写成的
-   * （`linesAccepted - linesPersisted`）+ 落盘已失败后被拒的（`linesRejected`）。
-   * 目录被删/磁盘满时这个数必须真的涨，不许是 0。
+   * **真实水位（F6）**：`configuredFsyncInterval` 只是配置周期，**不是**最坏损失
+   * 上界；慢盘/持续积压时 sync 会被在途批次后推。真实情况看：
+   * - `lastDurableAt`：最近一次成功 fsync 的时钟（`now()`，毫秒）；从未成功过为 null；
+   * - `durabilityLag`：**现在**距离「最老一条已接纳但还没 durable 的行」被接纳多少
+   *   毫秒；全部 durable 时为 0。它由实际接纳/sync 时刻算出，不读配置；
+   * - `inFlightBytes`：还没确认 durable 的字节 = 写队列里的字节 + 正在写的一批
+   *   字节 + 已写进文件但还没 fsync 的字节（`bytesWritten - bytesDurable`）。
+   *   失败后排队中的行被拒/丢弃，不再算作在途。
+   *
+   * `linesLost` = **这一会话里还没进文件的行数**：待写/在途的 `pendingLines`
+   * （`linesAccepted - linesPersisted`）+ 确认被拒/确定性失败丢失的 `linesRejected`。
+   * 队列溢出时 `pendingLines` 仍可继续落盘，不计入会话单调 `persistLost`；
+   * 恢复排空后 `linesLost === linesRejected`。目录被删/磁盘满时这个数必须真的涨，不许是 0。
    */
   stats() {
     const pending = Math.max(0, this.#linesAccepted - this.#linesPersisted);
@@ -636,19 +724,37 @@ export class SessionLogWriter {
       linesPersisted: this.#linesPersisted,
       linesDurable: this.#linesDurable,
       linesRejected: this.#ledger.dropped,
+      pendingLines: pending,
       linesLost: pending + this.#ledger.dropped,
       bytesQueued: this.#bytesQueued,
       bytesWritten: this.#bytesWritten,
       queuedBytes: this.#queuedBytes,
       maxQueuedBytes: MAX_PERSIST_QUEUE_BYTES,
       fsyncIntervalMs: this.#fsyncIntervalMs,
-      // 「崩溃最多丢最近 N 毫秒」= fsync 间隔；会话诊断直接用这个字段。
+      // 只表示「配置的同步周期」，不是实际最坏损失窗口；真实落后看 durabilityLag。
       crashWindowMs: this.#fsyncIntervalMs,
+      configuredFsyncInterval: this.#fsyncIntervalMs,
+      lastDurableAt: this.#lastDurableAt,
+      durabilityLag: this.#durabilityLag(),
+      inFlightBytes: this.#inFlightBytes(),
       drainTimeoutMs: this.#drainTimeoutMs,
       drainTimedOut: this.#drainTimedOut,
-      backpressured: this.#backpressured,
       failed: this.failed,
     };
+  }
+
+  /** 最老一条「已接纳、未 durable」的行等了多久；全 durable 时为 0。 */
+  #durabilityLag() {
+    if (this.#linesDurable >= this.#linesAccepted) return 0;
+    const oldest = this.#undurable[0];
+    if (oldest === undefined) return 0;
+    return Math.max(0, Math.floor(this.#now() - oldest.at));
+  }
+
+  /** 未确认 durable 的字节：队列里的 + 正在写的一批 + 已写进文件但没 sync 的。 */
+  #inFlightBytes() {
+    const writtenNotDurable = Math.max(0, this.#bytesWritten - this.#bytesDurable);
+    return this.#queuedBytes + this.#batchInFlightBytes + writtenNotDurable;
   }
 
   /**
@@ -675,6 +781,7 @@ export class SessionLogWriter {
     await this.#repairTail();
     const info = await handle.stat();
     this.#writePosition = Number.isFinite(info?.size) ? info.size : 0;
+    this.#nextLineOffset = this.#writePosition;
     await this.#writeMeta({ closedAt: this.#meta.closedAt ?? null });
     await this.#writeLease();
     this.#startLeaseTimer();
@@ -688,7 +795,7 @@ export class SessionLogWriter {
    * 「静默降级成内存缓冲」，只是把丢数据的时刻往后推。失败由 `onFailure` 上报
    * 一次，之前已收下的行按 `linesLost` 如实计入会话的 dropped 总账。
    */
-  appendLines(lines) {
+  appendLines(lines, meta = undefined) {
     if (!Array.isArray(lines) || lines.length === 0) return { accepted: 0, rejected: 0 };
     if (this.#closed || this.#failed !== null || this.#handle === null) {
       this.#ledger.lose(lines.length);
@@ -698,7 +805,7 @@ export class SessionLogWriter {
     // 队列空 + 没有在途批次：这是一段「新写入」的开始，先确认目标还在。
     // 别的进程把会话目录删掉时，早一秒发现就少丢一行；steady state 下不付这个
     // 系统调用（在途批次由 #drainLoop 每 100ms 核一次）。
-    if (this.#queue.length === 0 && !this.#draining && !this.#targetExistsSync()) {
+    if (this.#queuedCount() === 0 && !this.#draining && !this.#targetExistsSync()) {
       this.#ledger.lose(lines.length);
       this.#reportFailure(
         Object.assign(new Error(`log file ${this.#filePath} is gone`), { code: 'ENOENT' }),
@@ -715,22 +822,26 @@ export class SessionLogWriter {
       buffers.push(buffer);
       bytes += buffer.length;
     }
-    // 硬内存上限：高水位回压按不住的时候（传输层不支持暂停、或生产者是同步假串口），
-    // 队列不许无限涨。到顶就把这一批明确拒掉并记进 linesLost，同时发一次告警——
-    // 这比 OOM 诚实，也比「假装收下」诚实。
+    // 硬内存上限：落盘积压只留在有界写队列里，不反向暂停串口采集。到顶就把
+    // 这一批明确拒掉并记进 linesLost，同时发一次告警——这比 OOM 诚实，也比
+    // 「假装收下」诚实；之后被拒的批次由会话侧按 `reported:false` 补记。
     if (this.#queuedBytes + bytes > MAX_PERSIST_QUEUE_BYTES) {
       this.#ledger.lose(lines.length);
-      // 只有触发这次告警的那一批算进上报的 `lostLines`；之后被拒的批次由会话侧
-      // 按 `reported:false` 自己补记（否则会话总账会比写入器少）。
       let reported = false;
       if (!this.#queueOverflowed) {
         this.#queueOverflowed = true;
         reported = true;
         try {
+          // `lostLines` 只报已确认拒收量：accepted-pending 仍在有界队列里，
+          // 磁盘恢复后还能写成 durable，不能提前写进会话单调 persistLost。
+          // pending 作为独立风险字段交给诊断；只有确定性失败（write-failed/
+          // drain-timeout/close 失败）才把 pending 计入永久丢失。
+          const pendingLines = Math.max(0, this.#linesAccepted - this.#linesPersisted);
           this.#onFailure?.({
             code: 'logs/queue-overflow',
-            message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，回压仍不够，新行将被丢弃`,
-            lostLines: Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped,
+            message: `写队列已达硬上限 ${MAX_PERSIST_QUEUE_BYTES} 字节，新行将被明确拒收并计入丢失；已收下的行继续排空落盘`,
+            lostLines: this.#ledger.dropped,
+            pendingLines,
           });
         } catch {
           // 上报失败不该反过来把写入路径弄坏。
@@ -738,20 +849,43 @@ export class SessionLogWriter {
       }
       return { accepted: 0, rejected: lines.length, reported };
     }
+    const firstCursor = Number.isInteger(meta?.firstLineCursor) ? meta.firstLineCursor : null;
+    if (firstCursor !== null) {
+      let offset = this.#nextLineOffset;
+      for (let index = 0; index < buffers.length; index += 1) {
+        this.#recordLineOffset(firstCursor + index, offset);
+        offset += buffers[index].length;
+      }
+    }
+    this.#nextLineOffset += bytes;
     for (const buffer of buffers) this.#queue.push(buffer);
     this.#queuedBytes += bytes;
     this.#bytesQueued += bytes;
     this.#linesAccepted += lines.length;
-    if (!this.#backpressured && this.#queuedBytes >= PERSIST_QUEUE_HIGH_WATERMARK_BYTES) {
-      this.#backpressured = true;
-      try {
-        this.#onBackpressure?.(true);
-      } catch {
-        // 回压只是「按住读取」，它自己失败不该把落盘弄坏。
-      }
-    }
+    // 接纳时刻是真实落后计时的起点：sync 掉多少行就从队头扣多少行。
+    this.#undurable.push({ lines: lines.length, at: this.#now() });
     void this.#drain();
     return { accepted: lines.length, rejected: 0 };
+  }
+
+  /** 记录一行对应的归档字节偏移；只保留最近 4096 行的映射。 */
+  #recordLineOffset(cursor, offset) {
+    const key = Number(cursor);
+    if (!Number.isInteger(key) || key < 1 || !Number.isInteger(offset) || offset < 0) return;
+    this.#lineOffsets.set(key, offset);
+    this.#lineOffsetOrder.push(key);
+    const cap = 4096;
+    while (this.#lineOffsetOrder.length > cap) {
+      const oldest = this.#lineOffsetOrder.shift();
+      this.#lineOffsets.delete(oldest);
+    }
+  }
+
+  /** 会话行游标 → lines.ndjson 起始字节偏移；未跟踪/已淘汰返回 null。 */
+  offsetOfLine(cursor) {
+    const key = Number(cursor);
+    if (!Number.isInteger(key) || key < 1) return null;
+    return this.#lineOffsets.has(key) ? this.#lineOffsets.get(key) : null;
   }
 
   /**
@@ -797,17 +931,13 @@ export class SessionLogWriter {
       );
     }
     this.#clearFsyncTimer();
+    this.#fsyncDue = false;
     this.#stopLeaseTimer();
+    // 顺序钉死：排空（上面等到队列为空、没有在途批次）→ fsync → 关句柄。
+    // 排空超时说明可能还有 write 在飞，这时绝不并发调 sync（那会破坏「已 fsync」
+    // 的语义）；`#reportFailure` 已把没写成的行记进 linesLost。
     await this.#syncNow();
     this.#closed = true;
-    if (this.#backpressured) {
-      this.#backpressured = false;
-      try {
-        this.#onBackpressure?.(false);
-      } catch {
-        // 关闭时放开读取是尽力而为。
-      }
-    }
     await this.#writeMeta({ closedAt: this.#now() });
     await this.#removeLease();
     const handle = this.#handle;
@@ -826,20 +956,12 @@ export class SessionLogWriter {
   /** 立刻退役（插件卸载）：不等待落盘，删租约、关句柄。 */
   dispose() {
     this.#clearFsyncTimer();
+    this.#fsyncDue = false;
     this.#stopLeaseTimer();
     this.#closed = true;
     const handle = this.#handle;
     this.#handle = null;
-    this.#queue = [];
-    this.#queuedBytes = 0;
-    if (this.#backpressured) {
-      this.#backpressured = false;
-      try {
-        this.#onBackpressure?.(false);
-      } catch {
-        // 同上。
-      }
-    }
+    this.#clearQueue();
     this.#notifyClosed();
     void this.#removeLease();
     if (handle === null) return Promise.resolve();
@@ -858,11 +980,15 @@ export class SessionLogWriter {
     }
   }
 
-  /** 补写 meta（例如 intermittent 会话 open 之后才解析出真实端口）。 */
+  /** 补写 meta（例如 intermittent 会话 open 之后才解析出真实端口，或在线改串口参数）。 */
   async updateMeta(patch = {}) {
     if (this.#closed || this.#failed !== null) return;
     if (typeof patch?.path === 'string' && patch.path !== '') this.#meta.path = patch.path;
     if (Number.isFinite(patch?.baudRate) && patch.baudRate > 0) this.#meta.baudRate = patch.baudRate;
+    if (Number.isInteger(patch?.dataBits) && DATA_BITS_VALUES.includes(patch.dataBits)) this.#meta.dataBits = patch.dataBits;
+    if (typeof patch?.parity === 'string' && PARITY_VALUES.includes(patch.parity)) this.#meta.parity = patch.parity;
+    if (Number.isInteger(patch?.stopBits) && STOP_BITS_VALUES.includes(patch.stopBits)) this.#meta.stopBits = patch.stopBits;
+    if (typeof patch?.flow === 'string' && FLOW_VALUES.includes(patch.flow)) this.#meta.flow = patch.flow;
     await this.#writeMeta({ closedAt: this.#meta.closedAt ?? null });
   }
 
@@ -926,17 +1052,68 @@ export class SessionLogWriter {
     return this.#drainLoop();
   }
 
+  /** 当前写队列里还有几行（不含已取走在途的批次）。 */
+  #queuedCount() {
+    return this.#queue.length - this.#queueHead;
+  }
+
+  /** 清空写队列（失败/退役）：连同字节计数、在途批次与头指针一起归零。 */
+  #clearQueue() {
+    this.#queue = [];
+    this.#queueHead = 0;
+    this.#queuedBytes = 0;
+    this.#batchInFlightBytes = 0;
+  }
+
+  /**
+   * 从队头取一批，最多 `MAX_PERSIST_BATCH_BYTES` 字节。
+   *
+   * 只推进 `#queueHead`，正常路径不搬运数组；取空或头指针积得太多时才压缩。
+   * `#queuedBytes` 跟着减去取走的字节，硬上限看到的始终是**还没被取走**的量。
+   *
+   * @returns {{ batch: Buffer[], bytes: number }}
+   */
+  #takeBatch() {
+    const start = this.#queueHead;
+    let end = start;
+    let bytes = 0;
+    while (end < this.#queue.length) {
+      const buffer = this.#queue[end];
+      // 单行就超预算时也至少取一行：一行必须整行写入，不能被预算切成半行。
+      if (end > start && bytes + buffer.length > MAX_PERSIST_BATCH_BYTES) break;
+      bytes += buffer.length;
+      end += 1;
+      if (bytes >= MAX_PERSIST_BATCH_BYTES) break;
+    }
+    const batch = this.#queue.slice(start, end);
+    this.#queueHead = end;
+    this.#queuedBytes = Math.max(0, this.#queuedBytes - bytes);
+    this.#batchInFlightBytes = bytes;
+    if (this.#queueHead >= this.#queue.length) {
+      this.#queue = [];
+      this.#queueHead = 0;
+    } else if (this.#queueHead > 4096 && this.#queueHead * 2 > this.#queue.length) {
+      // 长会话里别让已消费的前缀一直占着数组。
+      this.#queue = this.#queue.slice(this.#queueHead);
+      this.#queueHead = 0;
+    }
+    return { batch, bytes };
+  }
+
   #drainLoop() {
     if (this.#draining) return this.#drainPromise ?? Promise.resolve();
     this.#draining = true;
     this.#drainPromise = (async () => {
       try {
-        while (this.#queue.length > 0 && this.#handle !== null && this.#failed === null) {
+        while (this.#queuedCount() > 0 && this.#handle !== null && this.#failed === null) {
+          // 定时器可能刚好在上一批写完、新一批开始之前触发 sync；等它结束再写，
+          // 保证 write 与 sync 绝不在同一句柄上并发（F6 的安全串行点）。
+          const pendingSync = this.#syncPromise;
+          if (pendingSync !== null) await pendingSync;
+          if (this.#queuedCount() === 0 || this.#handle === null || this.#failed !== null) break;
           if (!await this.#verifyTarget()) break;
-          const batch = this.#queue;
-          this.#queue = [];
-          this.#queuedBytes = 0;
-          const buffer = batch.length === 1 ? batch[0] : Buffer.concat(batch);
+          const { batch, bytes } = this.#takeBatch();
+          const buffer = batch.length === 1 ? batch[0] : Buffer.concat(batch, bytes);
           // 部分写会留下半行，所以必须写完整个 buffer 才往下走；中途失败的那截
           // 尾巴由下次打开的 #repairTail() 截掉。
           let offset = 0;
@@ -955,15 +1132,31 @@ export class SessionLogWriter {
           this.#writePosition += buffer.length;
           this.#linesPersisted += batch.length;
           this.#bytesWritten += buffer.length;
+          // 整批已进文件：字节从「正在写」转入「已写未 sync」（#bytesWritten）。
+          this.#batchInFlightBytes = 0;
           this.#dirty = true;
-          this.#maybeReleaseBackpressure();
+          // 排队列还没排空时也要先把「到点 sync」的定时器挂上：否则持续积压下
+          // 写循环永远不结束（队列一直非空），定时器根本没机会被安排，sync 会
+          // 被无限后推。定时器到点只置 `#fsyncDue`，由下一个批次边界消费。
+          this.#scheduleFsync();
+          // 批次边界 = 安全串行点：时间预算已到就在这里 sync，而不是等队列排空。
+          // 持续积压（生产者比磁盘快）时队列可能永远非空，旧逻辑会把 sync 无限
+          // 后推；现在每个批次边界都会消费一次到期的 sync。
+          if (this.#fsyncDue) {
+            this.#fsyncDue = false;
+            await this.#syncNow();
+            if (this.#failed !== null) break;
+          }
+        }
+        // 定时器恰好在最后一批写完后到点：这里补消费一次，别白等下一个周期。
+        if (this.#failed === null && this.#fsyncDue && this.#handle !== null) {
+          this.#fsyncDue = false;
+          await this.#syncNow();
         }
         if (this.#failed === null) this.#scheduleFsync();
       } catch (error) {
         this.#reportFailure(error, 'logs/write-failed');
-        this.#queue = [];
-        this.#queuedBytes = 0;
-        this.#maybeReleaseBackpressure();
+        this.#clearQueue();
       } finally {
         this.#draining = false;
         this.#drainPromise = null;
@@ -982,7 +1175,7 @@ export class SessionLogWriter {
     const finite = Number.isFinite(timeoutMs) && timeoutMs > 0;
     const deadline = finite ? Date.now() + timeoutMs : Number.POSITIVE_INFINITY;
     for (;;) {
-      if (!this.#draining && this.#queue.length === 0) return true;
+      if (!this.#draining && this.#queuedCount() === 0) return true;
       const running = this.#drainPromise;
       if (running !== null) {
         if (!finite) {
@@ -1009,27 +1202,34 @@ export class SessionLogWriter {
     }
   }
 
-  #maybeReleaseBackpressure() {
-    if (!this.#backpressured) return;
-    if (this.#queuedBytes > PERSIST_QUEUE_LOW_WATERMARK_BYTES) return;
-    this.#backpressured = false;
-    try {
-      this.#onBackpressure?.(false);
-    } catch {
-      // 放开读取失败只意味着口子还按着；下一次 after-drain 还会再放一次。
-    }
-  }
-
+  /**
+   * 安排一次「到点 sync」。
+   *
+   * 到点时如果还有批次在写，**不再**无限重排定时器（旧逻辑遇 draining/queue 非空
+   * 就再等一个周期，持续积压时 sync 会被永远后推——F6 的根因）。现在只记下
+   * `#fsyncDue`，由写循环在写完当前批后、下一批开始前消费它；这个边界一定是安全
+   * 串行点（没有并发 write）。
+   */
   #scheduleFsync() {
-    if (this.#fsyncTimer !== null || this.#closed || this.#failed !== null) return;
-    if (!this.#dirty) return;
+    if (this.#closed || this.#failed !== null) return;
+    if (!this.#dirty) {
+      this.#fsyncDue = false;
+      return;
+    }
+    if (this.#fsyncTimer !== null) return;
     const timer = setTimeout(() => {
       this.#fsyncTimer = null;
-      // 还有批在途：等它写完再 sync（绝不并发 sync，否则「已 fsync」那句话不成立）。
-      if (this.#draining || this.#queue.length > 0) {
-        this.#scheduleFsync();
+      if (this.#closed || this.#failed !== null || !this.#dirty) {
+        this.#fsyncDue = false;
         return;
       }
+      if (this.#draining || this.#queuedCount() > 0) {
+        this.#fsyncDue = true;
+        // 队列非空但写循环没在跑（极窄窗口）：把它拉起来，保证 due 会被消费。
+        if (!this.#draining) void this.#drain();
+        return;
+      }
+      this.#fsyncDue = false;
       void this.#syncNow();
     }, this.#fsyncIntervalMs);
     timer.unref?.();
@@ -1044,22 +1244,85 @@ export class SessionLogWriter {
   }
 
   /**
-   * fsync 一次，并把「这一下之前写进文件的行数」记成 durable。
+   * fsync 一次，并把「这一下之前写进文件的行数/字节数」记成 durable。
    *
    * 这里**不再**顺手排空队列：排空是 `flush()`/`close()` 的显式责任。以前这里
    * 内部又等一次队列，导致「删掉 close 里的等待」这种缺陷测不出来（变异 M4 全绿）。
+   *
+   * 同一时刻只允许一个 sync 在飞：写循环在批次之间 `await` 同一个 promise，定时器
+   * 也复用它，因此健康路径上 durable 的推进只可能来自一次真正的 `handle.sync()`。
    */
-  async #syncNow() {
-    if (this.#handle === null || this.#failed !== null) return;
-    if (!this.#dirty) return;
-    const snapshot = this.#linesPersisted;
+  #syncNow() {
+    if (this.#syncPromise !== null) return this.#syncPromise;
+    if (this.#handle === null || this.#failed !== null) return Promise.resolve();
+    if (!this.#dirty) return Promise.resolve();
+    const run = this.#performSync();
+    this.#syncPromise = run;
+    run
+      .catch(() => {
+        // #performSync 自己吞掉并上报错误；这里只兜底，避免未处理的 rejection。
+      })
+      .finally(() => {
+        if (this.#syncPromise === run) this.#syncPromise = null;
+      });
+    return run;
+  }
+
+  async #performSync() {
+    const handle = this.#handle;
+    if (handle === null) return;
+    const lineSnapshot = this.#linesPersisted;
+    const byteSnapshot = this.#bytesWritten;
     this.#dirty = false;
     try {
-      await this.#handle.sync();
-      this.#linesDurable = snapshot;
+      await handle.sync();
+      const newlyDurable = Math.max(0, lineSnapshot - this.#linesDurable);
+      this.#linesDurable = lineSnapshot;
+      this.#bytesDurable = byteSnapshot;
+      this.#lastDurableAt = this.#now();
+      this.#consumeUndurable(newlyDurable);
     } catch (error) {
       this.#dirty = true;
+      this.#fsyncDue = false;
       this.#reportFailure(error, 'logs/fsync-failed');
+    }
+  }
+
+  /** sync 成功后，从「未 durable」时间线队头扣掉刚确认的行数。 */
+  #consumeUndurable(count) {
+    let remaining = count;
+    while (remaining > 0 && this.#undurable.length > 0) {
+      const head = this.#undurable[0];
+      if (head.lines <= remaining) {
+        remaining -= head.lines;
+        this.#undurable.shift();
+      } else {
+        head.lines -= remaining;
+        remaining = 0;
+      }
+    }
+  }
+
+  /**
+   * 失败时把时间线裁到「已写进文件但未 durable」这一段。
+   *
+   * 还在队列里/在途批次里没写成的行已经被 `#reportFailure` 判为丢失，不该继续
+   * 冒充「等待 sync」；已写进文件的那部分仍然是真实的未确认区间。
+   */
+  #trimUndurableToPersisted() {
+    const keep = Math.max(0, this.#linesPersisted - this.#linesDurable);
+    let total = 0;
+    for (const entry of this.#undurable) total += entry.lines;
+    let excess = total - keep;
+    while (excess > 0 && this.#undurable.length > 0) {
+      const tail = this.#undurable[this.#undurable.length - 1];
+      if (tail.lines <= excess) {
+        excess -= tail.lines;
+        this.#undurable.pop();
+      } else {
+        tail.lines -= excess;
+        excess = 0;
+      }
     }
   }
 
@@ -1069,6 +1332,10 @@ export class SessionLogWriter {
       kind: this.#meta.kind,
       path: this.#meta.path,
       baudRate: this.#meta.baudRate,
+      ...this.#meta.dataBits === undefined ? {} : { dataBits: this.#meta.dataBits },
+      ...this.#meta.parity === undefined ? {} : { parity: this.#meta.parity },
+      ...this.#meta.stopBits === undefined ? {} : { stopBits: this.#meta.stopBits },
+      ...this.#meta.flow === undefined ? {} : { flow: this.#meta.flow },
       createdAt: this.#meta.createdAt,
       closedAt: closedAt ?? null,
     };
@@ -1129,8 +1396,10 @@ export class SessionLogWriter {
     const lostLines = Math.max(0, this.#linesAccepted - this.#linesPersisted) + this.#ledger.dropped;
     const failure = { code, message: errorMessageOf(error), lostLines };
     this.#failed = failure;
-    this.#queue = [];
-    this.#queuedBytes = 0;
+    this.#clearQueue();
+    // 队列里没写成的行已算进 lostLines，不再算「等待 sync」；已写进文件但没
+    // durable 的那段仍是真实的未确认区间，保留在时间线里供 durabilityLag 使用。
+    this.#trimUndurableToPersisted();
     try {
       this.#onFailure?.(failure);
     } catch {
@@ -1169,6 +1438,11 @@ export class SerialLogArchive {
   #onPrune;
   #now;
   #writers = new Map();
+  // raw writer 与行 writer 共用会话目录，但单独记账：raw 打开失败不能拖垮行日志。
+  #rawWriters = new Map();
+  #rawEnabled;
+  #rawMaxBytesPerSession;
+  #rawFsyncIntervalMs;
   #pruneTimer = null;
   #pruneIntervalMs;
   #lastPruneSummary = null;
@@ -1183,6 +1457,9 @@ export class SerialLogArchive {
    *   maxProjectBytes?: number,
    *   pruneIntervalMs?: number,
    *   drainTimeoutMs?: number,
+   *   rawEnabled?: boolean,
+   *   rawMaxBytesPerSession?: number,
+   *   rawFsyncIntervalMs?: number,
    *   onPrune?: ((summary: object) => void) | null,
    *   now?: () => number,
    * }} options
@@ -1196,6 +1473,9 @@ export class SerialLogArchive {
     maxProjectBytes = DEFAULT_MAX_PROJECT_BYTES,
     pruneIntervalMs = DEFAULT_PRUNE_INTERVAL_MS,
     drainTimeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
+    rawEnabled = false,
+    rawMaxBytesPerSession = DEFAULT_RAW_MAX_BYTES_PER_SESSION,
+    rawFsyncIntervalMs = null,
     onPrune = null,
     now = Date.now,
   } = {}) {
@@ -1220,13 +1500,20 @@ export class SerialLogArchive {
       ? drainTimeoutMs
       : DEFAULT_DRAIN_TIMEOUT_MS;
     this.#onPrune = typeof onPrune === 'function' ? onPrune : null;
+    this.#rawEnabled = rawEnabled === true;
+    this.#rawMaxBytesPerSession = Number.isSafeInteger(rawMaxBytesPerSession) && rawMaxBytesPerSession >= 0
+      ? rawMaxBytesPerSession
+      : DEFAULT_RAW_MAX_BYTES_PER_SESSION;
+    this.#rawFsyncIntervalMs = Number.isInteger(rawFsyncIntervalMs)
+      ? normalizeFsyncInterval(rawFsyncIntervalMs)
+      : this.#fsyncIntervalMs;
     this.#pruneIntervalMs = Number.isInteger(pruneIntervalMs) && pruneIntervalMs >= 60_000
       ? pruneIntervalMs
       : DEFAULT_PRUNE_INTERVAL_MS;
     this.#now = typeof now === 'function' ? now : Date.now;
   }
 
-  /** 日志根目录（`.../io-workbench/logs`）。 */
+  /** 日志根目录（Skylight 存储根下的 `logs/`，默认 `%LOCALAPPDATA%\skylight\logs`）。 */
   get directory() {
     return this.#directory;
   }
@@ -1245,6 +1532,15 @@ export class SerialLogArchive {
 
   get maxProjectBytes() {
     return this.#maxProjectBytes;
+  }
+
+  /** raw 捕获是否打开（生产默认开；测试/库装配默认关，避免凭空多文件）。 */
+  get rawEnabled() {
+    return this.#rawEnabled;
+  }
+
+  get rawMaxBytesPerSession() {
+    return this.#rawMaxBytesPerSession;
   }
 
   get pruneIntervalMs() {
@@ -1309,7 +1605,6 @@ export class SerialLogArchive {
    *   path?: string,
    *   baudRate?: number,
    *   createdAt?: number,
-   *   onBackpressure?: (stalled: boolean) => void,
    *   onFailure?: (failure: { code: string, message: string, lostLines?: number }) => void,
    * }} options
    * @returns {Promise<SessionLogWriter>}
@@ -1321,7 +1616,6 @@ export class SerialLogArchive {
     path = '',
     baudRate = null,
     createdAt = null,
-    onBackpressure = null,
     onFailure = null,
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
@@ -1354,7 +1648,6 @@ export class SerialLogArchive {
       fsyncIntervalMs: this.#fsyncIntervalMs,
       drainTimeoutMs: this.#drainTimeoutMs,
       now: this.#now,
-      onBackpressure,
       onFailure,
       onClosed: () => {
         if (holder.writer !== null && this.#writers.get(sessionId) === holder.writer) {
@@ -1364,6 +1657,29 @@ export class SerialLogArchive {
     });
     holder.writer = writer;
     await writer.open();
+    // raw 与行日志同目录、同生命周期，但独立 writer；raw 打开失败只让 raw 不可用，
+    // 绝不让 openSession 抛错（§4.5 失败隔离）。
+    if (this.#rawEnabled) {
+      try {
+        const raw = new RawLogWriter({
+          directory: writer.directory,
+          sessionId,
+          fileSystem: this.#fs,
+          maxBytes: this.#rawMaxBytesPerSession,
+          fsyncIntervalMs: this.#rawFsyncIntervalMs,
+          now: this.#now,
+        });
+        await raw.open();
+        this.#rawWriters.set(sessionId, { writer: raw, projectKey, directory: writer.directory });
+      } catch (error) {
+        this.#rawWriters.set(sessionId, {
+          writer: null,
+          projectKey,
+          directory: writer.directory,
+          failure: { code: 'logs/raw-open-failed', message: errorMessageOf(error) },
+        });
+      }
+    }
     this.#writers.set(sessionId, writer);
     return writer;
   }
@@ -1375,6 +1691,16 @@ export class SerialLogArchive {
     const writer = this.#writers.get(sessionId);
     if (writer === undefined) return null;
     this.#writers.delete(sessionId);
+    // raw 先收尾：它不压缩，但必须先排空/fsync，避免会话目录被压缩流程挡住后还在写。
+    const rawEntry = this.#rawWriters.get(sessionId);
+    this.#rawWriters.delete(sessionId);
+    if (rawEntry?.writer !== null && rawEntry?.writer !== undefined) {
+      try {
+        await rawEntry.writer.close();
+      } catch {
+        // raw 收尾失败只影响 raw 可用性，行日志照常收尾。
+      }
+    }
     const stats = await writer.close();
     if (this.#compressOnClose) {
       const compressed = await this.#compressSessionDirectory(writer.directory);
@@ -1385,11 +1711,235 @@ export class SerialLogArchive {
     return stats;
   }
 
+  /**
+   * 活跃会话的 raw persister（挂到 `SerialSession.setRawPersister`）。
+   *
+   * 没有 raw（开关关掉/非活跃）时回 null；打开失败时回一个“只计数不可用”的替身，
+   * 让 `serial_read.raw` 能如实报 `open-failed`，而文本路径完全不受影响。
+   */
+  rawPersisterOf(sessionId) {
+    const entry = this.#rawWriters.get(sessionId);
+    if (entry === undefined) return null;
+    if (entry.writer === null) {
+      return {
+        append: () => {},
+        stats: () => ({
+          available: false,
+          reason: 'open-failed',
+          fileRef: `raw://${sessionId}/raw.bin`,
+          streamBytes: 0,
+          persistedBytes: 0,
+          lostBytes: 0,
+          lostChunks: 0,
+          gaps: [],
+          truncated: false,
+          repairedBytes: 0,
+          failed: { ...entry.failure },
+        }),
+      };
+    }
+    return {
+      append: (chunk) => entry.writer.append(chunk),
+      stats: () => entry.writer.stats(),
+    };
+  }
+
+  /**
+   * `serial_read.raw` 的摘要（§4.4）。
+   *
+   * 只读活跃会话的实时计数；已关闭会话走 `readRaw`。不可用时只回
+   * `{available:false, reason}`，其余字段按契约允许省略。
+   */
+  rawSummary(projectKey, sessionId) {
+    if (!this.#rawEnabled) return { available: false, reason: 'disabled' };
+    const entry = this.#rawWriters.get(sessionId);
+    if (entry === undefined || entry.projectKey !== projectKey) {
+      return { available: false, reason: 'disabled' };
+    }
+    if (entry.writer === null) return { available: false, reason: 'open-failed' };
+    const stats = entry.writer.stats();
+    if (stats.available !== true) return { available: false, reason: 'open-failed' };
+    return {
+      available: true,
+      fileRef: stats.fileRef,
+      streamBytes: stats.streamBytes,
+      persistedBytes: stats.persistedBytes,
+      lostBytes: stats.lostBytes,
+      lostChunks: stats.lostChunks,
+      gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    };
+  }
+
+  /**
+   * 读一段 raw 字节（`serial.raw.read`）。`byteOffset` 是 `raw.bin` 文件偏移。
+   *
+   * `mode` 缺省 `base64`（旧回包，逐字段不变）；显式 `file` 时不搬字节，只回
+   * `raw.bin`/`raw.index.ndjson`/`raw.meta.json` 的宿主绝对路径与同一份计数。
+   *
+   * 安全：会话目录仍走 `#findSessionDirectory` 的项目 hash + realpath 校验；
+   * `raw.bin` 必须是会话目录下的普通文件（符号链接/junction 一律按 raw 不存在处理）。
+   * 活跃会话只读已持久化部分，不强制 flush；已关闭会话先做崩溃修复再读。
+   */
+  async readRaw({
+    projectKey,
+    sessionId,
+    byteOffset = 0,
+    maxBytes = DEFAULT_RAW_READ_BYTES,
+    mode = 'base64',
+  } = {}) {
+    if (!isSafeLogSegment(sessionId)) {
+      throw new SerialLogArchiveError('session/validation-failed', 'sessionId is not a safe log directory name');
+    }
+    if (!Number.isInteger(byteOffset) || byteOffset < 0) {
+      throw new SerialLogArchiveError('session/validation-failed', 'byteOffset must be a non-negative integer');
+    }
+    if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_RAW_READ_BYTES) {
+      throw new SerialLogArchiveError(
+        'session/validation-failed',
+        `maxBytes must be an integer between 1 and ${MAX_RAW_READ_BYTES}`,
+      );
+    }
+    if (!SERIAL_RAW_READ_MODES.includes(mode)) {
+      throw new SerialLogArchiveError(
+        'session/validation-failed',
+        `mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`,
+      );
+    }
+    if (!this.#rawEnabled) {
+      throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is disabled');
+    }
+
+    const active = this.#rawWriters.get(sessionId);
+    if (active !== undefined && active.projectKey === projectKey) {
+      if (active.writer === null) {
+        throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
+      }
+      const stats = active.writer.stats();
+      if (stats.available !== true) {
+        throw new SerialLogArchiveError('logs/raw-unavailable', 'Raw byte capture is not available for this session');
+      }
+      if (mode === 'file') return rawFileResult({ sessionId, stats, directory: active.directory });
+      return this.#rawPage({
+        sessionId,
+        byteOffset,
+        maxBytes,
+        persistedBytes: stats.persistedBytes,
+        stats,
+        read: (offset, length) => active.writer.readRange(offset, length),
+      });
+    }
+
+    const directory = await this.#findSessionDirectory(projectKey, sessionId);
+    if (directory === null) {
+      throw new SerialLogArchiveError('session/not-found', `No session ${sessionId} in this project`);
+    }
+    const binPath = join(directory, RAW_BIN_FILE);
+    const realDirectory = await this.#realpathOrNull(directory);
+    if (realDirectory === null) {
+      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    }
+    let entry;
+    try {
+      entry = await this.#fs.lstat(binPath);
+    } catch (error) {
+      if (isMissing(error)) {
+        throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+      }
+      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
+    }
+    if (!isRegularFile(entry) || !await this.#isVerifiedChild(realDirectory, binPath, RAW_BIN_FILE)) {
+      // 链接/错位文件按“没有 raw”处理：绝不顺着链接读到项目外。
+      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    }
+    let repaired;
+    try {
+      repaired = await repairRawFiles({
+        fileSystem: this.#fs,
+        directory,
+        sessionId,
+        now: this.#now,
+      });
+    } catch (error) {
+      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
+    }
+    if (repaired === null) {
+      throw new SerialLogArchiveError('logs/raw-not-found', `Session ${sessionId} has no raw byte file`);
+    }
+    const stats = {
+      available: true,
+      fileRef: `raw://${sessionId}/raw.bin`,
+      streamBytes: repaired.streamBytes,
+      persistedBytes: repaired.persistedBytes,
+      lostBytes: repaired.lostBytes,
+      lostChunks: repaired.lostChunks,
+      gaps: repaired.gaps,
+    };
+    if (mode === 'file') return rawFileResult({ sessionId, stats, directory });
+    return this.#rawPage({
+      sessionId,
+      byteOffset,
+      maxBytes,
+      persistedBytes: repaired.persistedBytes,
+      stats,
+      read: (offset, length) => readRawRange({
+        fileSystem: this.#fs,
+        directory,
+        byteOffset: offset,
+        maxBytes: length,
+      }),
+    });
+  }
+
+  /** 一页 raw：`byteOffset >= persistedBytes` 时按契约回空页（不是错误）。 */
+  async #rawPage({ sessionId, byteOffset, maxBytes, persistedBytes, stats, read }) {
+    const offset = byteOffset;
+    if (offset >= persistedBytes) {
+      return {
+        sessionId,
+        fileRef: `raw://${sessionId}/raw.bin`,
+        byteOffset: offset,
+        bytes: '',
+        byteLength: 0,
+        nextOffset: offset,
+        eof: true,
+        streamBytes: stats.streamBytes,
+        persistedBytes,
+        lostBytes: stats.lostBytes,
+        lostChunks: stats.lostChunks,
+        gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+      };
+    }
+    const length = Math.min(maxBytes, persistedBytes - offset);
+    let buffer;
+    try {
+      buffer = await read(offset, length);
+    } catch (error) {
+      throw new SerialLogArchiveError('logs/read-failed', rawReadFailureMessage(error));
+    }
+    const byteLength = buffer.length;
+    return {
+      sessionId,
+      fileRef: `raw://${sessionId}/raw.bin`,
+      byteOffset: offset,
+      bytes: buffer.toString('base64'),
+      byteLength,
+      nextOffset: offset + byteLength,
+      eof: offset + byteLength >= persistedBytes,
+      streamBytes: stats.streamBytes,
+      persistedBytes,
+      lostBytes: stats.lostBytes,
+      lostChunks: stats.lostChunks,
+      gaps: stats.gaps.map((gap) => ({ streamOffset: gap.streamOffset, bytes: gap.bytes })),
+    };
+  }
+
   /** 插件卸载：所有写入器退役，停掉定时清理。 */
   dispose() {
     this.stopPruneTimer();
     for (const writer of this.#writers.values()) writer.dispose();
     this.#writers.clear();
+    for (const entry of this.#rawWriters.values()) entry.writer?.dispose();
+    this.#rawWriters.clear();
   }
 
   /**

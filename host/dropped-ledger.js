@@ -2,7 +2,7 @@
  * 丢行账本：一个口径，两个数。
  *
  * - `archived`（已归档 / 可补回）：被环形缓冲挤出，但该行**先**写进了归档文件。
- * - `dropped`（真丢 / 不可补回）：暂停期间溢出、暂停中被清空、落盘失败，以及
+ * - `dropped`（真丢 / 不可补回）：写队列溢出被拒、落盘失败、显式清空/丢行，以及
  *   任何「没进归档就被挤出」的行。
  *
  * 顺序就是口径的一半：`SerialSession.#appendLines` 先落盘、再进环，所以一批行
@@ -93,15 +93,16 @@ export class DroppedLineLedger {
     this.#evicted = target;
   }
 
-  /** 直接认定的真丢：暂停溢出、暂停中清空。这些行没有归档副本。 */
+  /** 直接认定的真丢：写队列拒绝、显式清空等。这些行没有归档副本。 */
   lose(lines) {
     this.#dropped += lineCount(lines);
   }
 
   /**
-   * 写入器报来的累计丢失（`linesLost`：已收下没写成 + 明确被拒）。
+   * 写入器报来的累计丢失（只含确认丢失：明确被拒或确定性失败后没写成的行）。
    *
    * 累计值只取地板：同一批发两次、或后一次比前一次小，都不许把真丢改小。
+   * 队列溢出时仍可继续写盘的 accepted-pending 不在这里，恢复后不得被永久算丢。
    */
   notePersistLost(total) {
     const next = lineCount(total);

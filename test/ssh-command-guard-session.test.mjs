@@ -99,14 +99,20 @@ test('guard: an agent ssh.write that matches a rule returns terminal/command-blo
     sessionCreator: service,
   });
   const clients = new ClientRegistry({ rootToken: GUARD_ROOT_TOKEN });
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；会话开在默认项目。
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: { sessions: service, ssh: sshConnect },
   });
-  const request = (action, params, kind = 'mcp') => ({ action, params, client: { kind, pid: 1 } });
+  const request = (action, params, kind = 'mcp') => ({
+    action,
+    params: kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+    client: { kind, pid: 1 },
+  });
   const opened = await dispatcher.dispatch(
     request('ssh.open', { host: 'buildbox.example', user: 'dev' }),
-    { token: GUARD_ROOT_TOKEN },
+    { token: mcpToken },
   );
   assert.equal(opened.ok, true, JSON.stringify(opened));
   const sessionId = opened.value.session.id;
@@ -114,7 +120,7 @@ test('guard: an agent ssh.write that matches a rule returns terminal/command-blo
 
   const blocked = await dispatcher.dispatch(
     request('ssh.write', { sessionId, data: 'rm -rf /\n' }),
-    { token: GUARD_ROOT_TOKEN },
+    { token: mcpToken },
   );
   assert.equal(blocked.ok, false, '命中规则的 agent 写必须失败');
   assert.equal(blocked.error.code, 'terminal/command-blocked', '守卫码原样透传（§4.6 M2），不改写');

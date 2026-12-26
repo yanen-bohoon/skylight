@@ -428,22 +428,40 @@ test('wiring: events come from the service transition points, not from handlers'
     assert.deepEqual(noHandler.frames(), withHandler.frames(), '摘掉 handler 通道后事件流逐条相同');
   }
 
-  // ── ② T3：打开失败。T1 也必须在（opening→error 成对），不是只有 error ──
+  // ── ② T3：打开失败。T1 也必须在（opening→error），且以 E7 收尾 ──
   {
     const failure = Object.assign(new Error('no such port'), { code: 'port/not-found' });
     const withHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9' }), { openError: failure });
     assert.equal(withHandler.result.ok, false, '打开失败要以失败返回');
     assert.equal(withHandler.result.error.code, 'port/not-found', '服务给的码原样透出');
-    assert.deepEqual(withHandler.types, ['session.opening', 'session.error'], 'T1 → T3 成对（失败前也进过 opening）');
+    assert.deepEqual(
+      withHandler.types,
+      ['session.opening', 'session.error', 'session.closed'],
+      'T1 → T3 → E7：失败前也进过 opening，失败后必须在事件面收尾',
+    );
     const errorFrame = withHandler.harness.bus.frames[1];
     assert.equal(errorFrame.data.session.name, 'COM9 #1', 'T3 保留名字');
     assert.deepEqual(errorFrame.data.error, { code: 'port/not-found', message: 'no such port' });
+    // E7 是这条会话在事件面的最后一帧：形状与正常关闭同一份（不加字段）。
+    const closedFrame = withHandler.harness.bus.frames.at(-1);
+    assert.equal(closedFrame.type, 'session.closed', '失败打开后该 id 的最后一帧必须是 E7');
+    assert.deepEqual(
+      closedFrame.data,
+      { id: errorFrame.data.session.id, state: 'closed', closedAt: 1765500000000 },
+      'E7 形状与正常关闭一致：{id, state: closed, closedAt}',
+    );
+    assert.ok(Number.isFinite(closedFrame.data.closedAt), 'closedAt 是合法时间');
+    const sessionId = errorFrame.data.session.id;
+    const framesForId = withHandler.harness.bus.frames.filter(
+      (frame) => frame.data.id === sessionId || frame.data.session?.id === sessionId,
+    );
+    assert.equal(framesForId.at(-1).type, 'session.closed', '该 id 在事件面的最后一帧是 E7');
 
     const noHandler = await run(async ({ call }) => call('serial.open', { path: 'COM9' }), {
       openError: Object.assign(new Error('no such port'), { code: 'port/not-found' }),
       withHandlerEvents: false,
     });
-    assert.deepEqual(noHandler.types, withHandler.types, 'T1/T3 都来自服务：摘掉 handler 通道后逐条相同');
+    assert.deepEqual(noHandler.types, withHandler.types, 'T1/T3/E7 都来自服务：摘掉 handler 通道后逐条相同');
   }
 
   // ── ③ T4：打开期间被 close（opening → closing）──

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSerialSessionTool, registerSerialSessionTool } from '../host/session-tool.js';
+import { createSerialSessionTool } from '../host/session-tool.js';
 
 function createFakeService() {
   const calls = [];
@@ -55,7 +55,6 @@ test('serial_session open/close/status use the shared service without a human ga
     baudRate: 921600,
     kind: 'native',
     stableId: 'stable-7',
-    autoReconnect: true,
   }, {});
 
   assert.equal(opened.ok, true);
@@ -72,8 +71,11 @@ test('serial_session open/close/status use the shared service without a human ga
     baudRate: 921600,
     kind: 'native',
     stableId: 'stable-7',
-    autoReconnect: true,
     channel: 'tool',
+    // 工具提交的来源名落进会话投影（壳里徽标显示 dsh，而不是 ai）。
+    agent: 'dsh',
+    // 冲突判定与 status/list/close 同一 scope（看不见的旧会话不能挡住打开）。
+    scope: { level: 'project', projectKey: 'uncategorized', dshSessionId: null },
   }]);
 
   const status = await tool.execute({ action: 'status' }, {});
@@ -112,6 +114,8 @@ test('serial_session open carries the caller workspace from the Agent Session', 
     channel: 'tool',
     dshSessionId: 'agent-session-1',
     projectKey: 'C:/work/a',
+    agent: 'dsh',
+    scope: { level: 'project', projectKey: 'C:/work/a', dshSessionId: 'agent-session-1' },
   }]);
 });
 
@@ -149,34 +153,6 @@ test('serial_session opens another port without closing the existing session', a
   assert.equal(closed.sessionId, 's-COM19');
   assert.equal(sessions.has('s-COM18'), true);
   assert.equal(sessions.has('s-COM19'), false);
-});
-
-test('serial_session registration is optional and uses the expected effect label', () => {
-  let registered = null;
-  let effectLabel = null;
-  const ctx = {
-    inject(names, callback) {
-      assert.deepEqual(names, ['tools']);
-      callback({
-        effect(callbackFn, label) {
-          effectLabel = label;
-          return callbackFn();
-        },
-        tools: {
-          register(tool) {
-            registered = tool;
-            return () => {};
-          },
-        },
-      });
-    },
-  };
-
-  registerSerialSessionTool(ctx, { service: createFakeService() });
-  assert.equal(registered.name, 'serial_session');
-  assert.equal(effectLabel, 'serial-log: session tool');
-  assert.doesNotThrow(() => registerSerialSessionTool({ inject() {} }, {}));
-  assert.doesNotThrow(() => registerSerialSessionTool({}, {}));
 });
 
 test('serial_session write reuses the active session as source=agent', async () => {

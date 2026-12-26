@@ -5,8 +5,8 @@ import { SerialLogService } from '../host/serial-service.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { registerSshTerminalStream, SSH_TERMINAL_STREAM_PATH } from '../host/ssh-terminal-stream.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
-import { fakeReact, loadEntry } from './client-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { HUMAN_CAPABILITIES } from '../host/client-identity.js';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -383,7 +383,7 @@ test('ssh terminal stream: a slow WebSocket is skipped with visible stats and ne
   assert.equal(sessionStats.droppedLiveBytes, 1024 * 1024);
   assert.equal(sessionStats.droppedLiveFrames, 16);
   // The PTY input path is independent of a stuck output socket.
-  assert.deepEqual(await service.writeTerminalInput(session.id, 'ok'), { bytesWritten: 2 });
+  assert.deepEqual(await service.writeTerminalInput(session.id, 'ok', { capabilities: HUMAN_CAPABILITIES }), { bytesWritten: 2 });
 
   slow.bufferedAmount = 0;
   transport.emitData('TAIL-AFTER-DRAIN');
@@ -514,90 +514,4 @@ test('ssh terminal stream: closing a slow socket unsubscribes and cancels its pe
   await delay(80);
   assert.equal(ws.sent.length, sentBeforeClose, 'a pending stats timer must not fire after the socket closes');
   cleanup();
-});
-
-function loadPlugin() {
-  const loaded = loadEntry();
-  const plugin = loaded.entry.factory((id) => {
-    assert.equal(id, 'react');
-    return fakeReact;
-  });
-  return { ...loaded, plugin };
-}
-
-class FakeTerminalSocket {
-  constructor() {
-    this.closed = false;
-    this.listeners = new Map();
-  }
-
-  addEventListener(type, handler) {
-    const list = this.listeners.get(type) ?? [];
-    list.push(handler);
-    this.listeners.set(type, list);
-  }
-
-  close() {
-    this.closed = true;
-  }
-
-  emit(type, event = {}) {
-    for (const handler of [...(this.listeners.get(type) ?? [])]) handler(event);
-  }
-}
-
-test('SshTerminalModel: stats frames make dropped replay/live counters visible to the client', () => {
-  const { plugin } = loadPlugin();
-  const socket = new FakeTerminalSocket();
-  const model = new plugin.SshTerminalModel({
-    sessionId: 'ssh-stats',
-    openSocket: () => socket,
-    sendInput: () => ({ ok: true }),
-    resize: () => ({ ok: true }),
-  });
-  model.attach({
-    onData: () => () => {},
-  });
-  socket.emit('open');
-  socket.emit('message', {
-    data: JSON.stringify({
-      type: 'ready',
-      session: {
-        id: 'ssh-stats',
-        transport: 'ssh',
-        terminal: true,
-        state: 'connected',
-        stats: { replayMaxBytes: 65536, droppedReplayBytes: 12, droppedLiveBytes: 0 },
-      },
-      cols: 80,
-      rows: 24,
-      stats: { replayMaxBytes: 65536, droppedReplayBytes: 12, droppedLiveBytes: 0 },
-    }),
-  });
-  assert.equal(model.getSnapshot().stats.replayMaxBytes, 65536);
-  assert.equal(model.getSnapshot().stats.droppedReplayBytes, 12);
-
-  socket.emit('message', {
-    data: JSON.stringify({
-      type: 'stats',
-      sessionId: 'ssh-stats',
-      stats: { replayMaxBytes: 65536, droppedReplayBytes: 12, droppedLiveBytes: 4096, droppedLiveFrames: 2 },
-      connection: {
-        bufferedAmount: 9000,
-        droppedOutputFrames: 2,
-        droppedOutputBytes: 4096,
-        sentOutputFrames: 3,
-        sentOutputBytes: 128,
-      },
-      droppedOutputFrames: 2,
-      droppedOutputBytes: 4096,
-    }),
-  });
-  const stats = model.getSnapshot().stats;
-  assert.equal(stats.droppedLiveBytes, 4096);
-  assert.equal(stats.droppedLiveFrames, 2);
-  assert.equal(stats.droppedOutputFrames, 2);
-  assert.equal(stats.droppedOutputBytes, 4096);
-  assert.equal(stats.bufferedAmount, 9000);
-  model.dispose();
 });

@@ -1,13 +1,27 @@
 /**
- * MCP 面：9 个工具的名字、参数 schema、`工具名 → 主机动作` 映射、结果与错误形状。
+ * MCP 面：17 个工具（12 既有 + v2.0 五工具）的名字、参数 schema、`工具名 → 主机动作` 映射、结果与错误形状。
  *
  * 这是工具面唯一的一份定义（契约 §4.7、§9.1 第 8 条）：主机 `POST /mcp` 与 stdio
- * 代理都 import 这里，谁也不再抄第二份。L4，但只依赖 L0 的 `protocol.js` 与
- * `operation-result.js`——工具面不认识任何服务，也不认识会话。
+ * 代理都 import 这里，谁也不再抄第二份。L4，但只依赖 L0 的 `protocol.js`、
+ * `operation-result.js`、`serial-open-options.js`、`flash-parameters.js`、
+ * `project-scope.js`、`serial-event.js`——工具面不认识任何服务，也不认识会话。
  */
-import { MCP_PROTOCOL_VERSIONS, MCP_SERVER_VERSION, ACTION_NAMES } from './protocol.js';
+import {
+  MCP_PROTOCOL_VERSIONS,
+  MCP_SERVER_VERSION,
+  ACTION_NAMES,
+  SERIAL_RAW_READ_MODES,
+  SERIAL_READ_INCLUDE_VALUES,
+} from './protocol.js';
 import { failure } from './operation-result.js';
 import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } from './serial-open-options.js';
+import { FLASH_PARAMETERS } from './flash-parameters.js';
+import { mcpProjectKeyProblem } from './project-scope.js';
+import { SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
+import { DEBUG_ACTIONS, DEBUG_TOOL_ACTIONS, DEBUG_TOOL_NAMES } from './debug-tools-contract.js';
+
+// 代理与工具层共用同一份 MCP 项目键判据（不重抄规则；G2 允许 proxy 只 import mcp-face）。
+export { mcpProjectKeyProblem };
 
 /**
  * 串口 framing 枚举从 `serial-open-options.js` 取，不在这里再写一份数组。
@@ -17,7 +31,25 @@ import { DEFAULT_BAUD_RATE, DATA_BITS_VALUES, PARITY_VALUES, STOP_BITS_VALUES } 
  */
 const PARITY_ENUM = [...PARITY_VALUES, 'mark', 'space'];
 
-/** 工具名，顺序即 §4.7 表 1–9，也是 `tools/list` 交出去的顺序。 */
+/** 所有工具共用的显式 `project` 参数（§5.4.1；Host 按逐字比较，不做路径规范化）。 */
+const projectSchema = Object.freeze({
+  type: 'string',
+  description: 'Required literal project key.',
+});
+
+/**
+ * 给工具 schema 加上必填的 `project`：属性放第一项，required 放第一项，其余原样保留。
+ * 不改动传入的 schema（`FLASH_PARAMETERS` 是冻结共享对象）。
+ */
+export function withProject(schema) {
+  return {
+    ...schema,
+    properties: { project: projectSchema, ...(schema?.properties ?? {}) },
+    required: ['project', ...(schema?.required ?? [])],
+  };
+}
+
+/** 工具名，顺序即 §4.7 表 1–9 后追加 serial_flash / serial_wait / serial_raw_read，也是 `tools/list` 交出去的顺序。 */
 export const TOOL_NAMES = Object.freeze([
   'serial_status',
   'serial_list',
@@ -28,154 +60,457 @@ export const TOOL_NAMES = Object.freeze([
   'ssh_open',
   'ssh_exec',
   'ssh_close',
+  'serial_flash',
+  'serial_wait',
+  'serial_raw_read',
+  ...DEBUG_TOOL_NAMES,
 ]);
 
 const sessionIdSchema = Object.freeze({
   type: 'string',
-  description: 'Session id returned by serial_open or ssh_open.',
+  description: 'Session id.',
 });
 
 /** v2 唯一新增的参数：给会话起一个人看得懂的名字（可选，§4.7 D1）。 */
 const nameSchema = Object.freeze({
   type: 'string',
-  description: 'Optional display name for the session (1–40 characters after trimming); omit to keep the default.',
+  description: 'Optional display name.',
 });
 
+// 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
+// serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
+const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash: probe/plan/flash/erase/reset/history; sessionId or stableId+portPath; '
+  + 'sha256; ELF uses project config+partition table (offset rejected); four-axis '
+  + 'executed/exitCode/verification/outcome, sessionRecovery, no auto-retry. '
+  + 'Example: serial_flash({project:"d",action:"plan"}).';
+
+const SERIAL_WAIT_DESCRIPTION = 'Wait presence on existing session; never creates one; afterCursor is event.cursor, '
+  + 'not serial_read.nextCursor; current: status:"current", observedAt, never the call time; serial_open: '
+  + 'recover automatically; event:"line"+match.contains line wait. Example: serial_wait({project:"d",sessionId:"s1"}).';
+
 /**
- * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致，只删了不再成立的
- * v0 limitation 段，并给两个 open 工具各加一个可选 `name`。
+ * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
+ * 追加 serial_flash、serial_wait 与 v2.0 五工具。
+ *
+ * 参数级 `description` 在导出前统一剥掉：12 KB 预算按 `tools/list` 的全量序列化字节算，
+ * 字段含义、长示例与动态能力放在 `docs/MCP-TOOLS.md` 与 `debug_session.capabilities`，
+ * 参数名/类型/必填/枚举仍逐字保留。`FLASH_PARAMETERS` 是共享冻结对象，这里只读它。
  */
-export const TOOLS = Object.freeze([
+const debugItemProperties = Object.freeze({
+  kind: { type: 'string', enum: ['registers', 'memory', 'stack', 'fault', 'variable', 'tasks'] },
+  core: { type: 'integer', enum: [0, 1] },
+  names: { type: 'array', minItems: 1, maxItems: 16, items: { type: 'string' } },
+  address: { type: 'string' },
+  length: { type: 'integer', minimum: 1, maximum: 256 },
+  depth: { type: 'integer', minimum: 1, maximum: 16 },
+  name: { type: 'string' },
+  frame: { type: 'integer', minimum: 0, maximum: 16 },
+});
+const debugItemsSchema = (maxItems) => ({
+  type: 'array',
+  minItems: 1,
+  maxItems,
+  items: {
+    type: 'object',
+    required: ['kind'],
+    properties: debugItemProperties,
+  },
+});
+const debugTraceFilterSchema = {
+  type: 'object',
+  required: ['contains'],
+  properties: {
+    contains: { type: 'string', minLength: 1, maxLength: 128 },
+  },
+};
+const debugExperimentTriggerSchema = {
+  type: 'object',
+  required: ['source', 'streamRef', 'contains'],
+  properties: {
+    source: { type: 'string', enum: ['serial_event'] },
+    streamRef: { type: 'string', minLength: 1 },
+    contains: { type: 'string', minLength: 1, maxLength: 128 },
+    gapThresholdMs: { type: 'integer', minimum: 1, maximum: 600000 },
+  },
+};
+const debugExperimentCollectSchema = {
+  type: 'array',
+  minItems: 1,
+  maxItems: 24,
+  items: {
+    type: 'object',
+    required: ['kind'],
+    properties: {
+      kind: { type: 'string', enum: ['event_interval_ms', 'capture', 'snapshot'] },
+    },
+  },
+};
+const debugExperimentCompareSchema = {
+  type: 'object',
+  required: ['metric', 'op', 'threshold'],
+  properties: {
+    metric: { type: 'string', enum: ['event_interval_ms'] },
+    op: { type: 'string', enum: ['gt', 'gte', 'lt', 'lte', 'eq'] },
+    threshold: { type: 'number' },
+  },
+};
+
+const TOOL_DEFINITIONS = [
   {
     name: 'serial_status',
-    description: 'Report whether the Host is running and which serial/SSH sessions it holds for this '
-      + 'project (each entry carries the device path, baud rate and state). Read-only. If the Host is not '
-      + 'running this returns isError with code host-not-running; the proxy may try to start the Host once, '
-      + 'and a failure to launch comes back as host-launch-failed. '
-      + 'Example: serial_status({}) → { ok, host:{running}, sessions:[...] }. It is the check before '
-      + `the open → write → read → close flow: serial_open({port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}).',
-    inputSchema: { type: 'object', properties: {}, required: [] },
+    description: 'Host status; read-only. deviceId/stableId/stableIds (+from/to/sinceSeq) returns cross-cycle report: cycles, flashes, firmware, unverified, evidenceRefs; no transport. '
+      + 'Example: serial_status({project:"d"}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        deviceId: { type: 'string' },
+        stableId: { type: 'string' },
+        stableIds: { type: 'array', minItems: 1, maxItems: 8, items: { type: 'string' } },
+        from: { type: ['string', 'integer'] },
+        to: { type: ['string', 'integer'] },
+        sinceSeq: { type: 'integer', minimum: 0 },
+        sinceCursor: { type: 'integer', minimum: 0 },
+      },
+      required: [],
+    }),
   },
   {
     name: 'serial_list',
-    description: 'List the serial and SSH sessions the Host holds for this project, exactly as the human '
-      + 'panel sees them (pick a sessionId here instead of re-opening a port). Example: serial_list({}) → '
-      + `{ ok, sessions:[...] }. Full flow: serial_open({port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}).',
-    inputSchema: { type: 'object', properties: {}, required: [] },
+    description: 'List sessions. Example: serial_list({project:"d"}).',
+    inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
   },
   {
     name: 'serial_open',
-    description: 'Open a serial port as a Host session shared with the human panel (never a second COM '
-      + `handle). Example flow: serial_open({port: "COM3", baudRate: ${DEFAULT_BAUD_RATE}}) → `
-      + 'serial_write({sessionId,text:"help\\r\\n"}) → serial_read({sessionId}) → serial_close({sessionId}). '
-      + 'dataBits/stopBits/parity are applied to the port; omit them to open with the port defaults. '
-      + 'name is an optional display name for the session in the panel. '
-      + 'presencePolicy:"intermittent" plus stableId opens a session that waits for a device that comes '
-      + 'and goes instead of failing when the port is absent. '
-      + 'The result carries warnings, which is always an empty array in this version.',
-    inputSchema: {
+    description: 'Open/reuse persistent session; name optional; warnings []; offline recovers; stableId optional. '
+      + 'Example: serial_open({project:"d",port:"COM3",baudRate:' + DEFAULT_BAUD_RATE + '}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
-        port: { type: 'string', description: 'Port path, e.g. "COM3".' },
-        baudRate: { type: 'integer', description: `Baud rate, e.g. ${DEFAULT_BAUD_RATE}.` },
-        dataBits: { type: 'integer', enum: [...DATA_BITS_VALUES], description: 'Optional, default 8.' },
-        stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES], description: 'Optional, default 1.' },
-        parity: { type: 'string', enum: PARITY_ENUM, description: 'Optional, default "none".' },
+        port: { type: 'string' },
+        baudRate: { type: 'integer' },
+        dataBits: { type: 'integer', enum: [...DATA_BITS_VALUES], description: 'Default 8.' },
+        stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES], description: 'Default 1.' },
+        parity: { type: 'string', enum: PARITY_ENUM, description: 'Default "none".' },
         name: nameSchema,
-        presencePolicy: {
-          type: 'string',
-          description: 'Optional: "strict" (default) or "intermittent". Intermittent keeps the session '
-            + 'open across device absences and requires stableId.',
-        },
         stableId: {
           type: 'string',
-          description: 'Stable device identity (serial number or PnP id). Required when presencePolicy is '
-            + '"intermittent"; the Host matches the device by it across appearances.',
+          description: 'Stable device identity used for reuse and reconnect.',
         },
       },
-      // port 的必填性取决于 presencePolicy（间歇会话可只凭 stableId 等设备），在
-      // toolArgumentProblem 里判；schema 的静态 required 只留 baudRate。
+      // port 与 stableId 至少给一个，在 toolArgumentProblem 里判；
+      // schema 的静态 required 只留 baudRate。
       required: ['baudRate'],
-    },
+    }),
   },
   {
     name: 'serial_write',
-    description: 'Write text to an open serial session; the panel shows it as agent input. CR/LF is the '
-      + "caller's job. Example flow: serial_open → serial_write({sessionId,text:\"help\\r\\n\"}) → "
-      + 'serial_read({sessionId}) → serial_close({sessionId}).',
-    inputSchema: {
+    description: "Write text; CR/LF caller. Example: serial_write({project:\"d\",sessionId:\"s1\",text:\"x\"}).",
+    inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
-        text: { type: 'string', description: 'UTF-8 text to write, e.g. "help\\r\\n".' },
+        text: { type: 'string' },
       },
       required: ['sessionId', 'text'],
-    },
+    }),
   },
   {
     name: 'serial_read',
-    description: 'Read session lines after an opaque cursor and return them as one text block plus the '
-      + 'nextCursor to pass back on the next call. Example flow: serial_open → serial_write → '
-      + 'serial_read({sessionId,cursor:0}) → serial_close({sessionId}); pass nextCursor in as cursor to '
-      + 'get only new lines, or waitMs to block until something arrives.',
-    inputSchema: {
+    description: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef. '
+      + 'Example: serial_read({project:"d",sessionId:"s"}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
-        cursor: { type: 'integer', description: 'Opaque cursor from the previous nextCursor; omit for all retained lines.' },
-        maxBytes: { type: 'integer', description: 'Byte budget for text, default 8192, max 1048576; trimmed to whole lines.' },
-        waitMs: { type: 'integer', description: 'How long to wait for new lines before returning, default 0, max 30000.' },
+        cursor: { type: 'integer', description: 'Opaque nextCursor.' },
+        maxBytes: {
+          type: 'integer',
+          description: 'Whole-line; default 8192, max 1048576.',
+        },
+        offsetBytes: {
+          type: 'integer',
+          minimum: 0,
+          description: 'EvidenceRef archive offset in lines.ndjson.',
+        },
+        maxLines: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Optional, >0.',
+        },
+        waitMs: { type: 'integer', description: 'Default 0, max 30000.' },
+        include: {
+          type: 'string',
+          enum: [...SERIAL_READ_INCLUDE_VALUES],
+          default: 'both',
+          description: '"both" (default) | "text" | "events".',
+        },
       },
       required: ['sessionId'],
-    },
+    }),
   },
   {
     name: 'serial_close',
-    description: 'Close a serial session and hand the port back. Example flow: serial_open → serial_write → '
-      + 'serial_read → serial_close({sessionId}).',
-    inputSchema: { type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] },
+    description: 'Close serial session. Example: serial_close({project:"d",sessionId:"s1"}).',
+    inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
   {
     name: 'ssh_open',
-    description: 'Open an SSH login terminal as a Host session shared with the human panel. '
-      + 'name is an optional display name for the session in the panel. Example flow: '
-      + 'ssh_open({host:"10.0.0.5",username:"root",keyPath:"C:\\\\keys\\\\id_ed25519"}) → '
-      + 'ssh_exec({sessionId,command:"uname -a"}) → ssh_close({sessionId}).',
-    inputSchema: {
+    description: 'Open SSH; name/keyPath optional. Example: ssh_open({project:"d",host:"h",username:"root"}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
-        host: { type: 'string', description: 'Hostname or IP address.' },
-        port: { type: 'integer', description: 'Optional, default 22.' },
-        username: { type: 'string', description: 'Remote user.' },
-        keyPath: { type: 'string', description: 'Optional identity file path; omit to use the Host managed key.' },
+        host: { type: 'string' },
+        port: { type: 'integer', description: 'Default 22.' },
+        username: { type: 'string' },
+        keyPath: { type: 'string', description: 'Optional identity file.' },
         name: nameSchema,
       },
       required: ['host', 'username'],
-    },
+    }),
   },
   {
     name: 'ssh_exec',
-    description: 'Run one command in an open SSH session and return its real stdout, stderr, exitCode and '
-      + 'exitCodeKnown. stderr is always empty: the command runs in the PTY, so stderr is merged into stdout. '
-      + 'Example flow: ssh_open → ssh_exec({sessionId,command:"uname -a"}) → ssh_close({sessionId}).',
-    inputSchema: {
+    description: 'Run command; real stdout/stderr and exitCode. Example: ssh_exec({project:"d",sessionId:"s",command:"uname"}).',
+    inputSchema: withProject({
       type: 'object',
       properties: {
         sessionId: sessionIdSchema,
-        command: { type: 'string', description: 'One command line to run remotely.' },
-        timeoutMs: { type: 'integer', description: 'Optional command timeout in milliseconds.' },
+        command: { type: 'string' },
+        timeoutMs: { type: 'integer', description: 'Optional, ms.' },
       },
       required: ['sessionId', 'command'],
-    },
+    }),
   },
   {
     name: 'ssh_close',
-    description: 'Close an SSH terminal session. Example flow: ssh_open → ssh_exec → ssh_close({sessionId}).',
-    inputSchema: { type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] },
+    description: 'Close SSH. Example: ssh_close({project:"d",sessionId:"s1"}).',
+    inputSchema: withProject({ type: 'object', properties: { sessionId: sessionIdSchema }, required: ['sessionId'] }),
   },
-]);
+  {
+    name: 'serial_flash',
+    description: SERIAL_FLASH_DESCRIPTION,
+    inputSchema: withProject(FLASH_PARAMETERS),
+  },
+  {
+    name: 'serial_wait',
+    description: SERIAL_WAIT_DESCRIPTION,
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        sessionId: {
+          type: 'string',
+          description: 'Exactly one of sessionId/stableId.',
+        },
+        stableId: {
+          type: 'string',
+          description: 'Exactly one of sessionId/stableId.',
+        },
+        event: {
+          type: 'string',
+          enum: [...SERIAL_WAIT_EVENT_TYPES],
+          default: 'online',
+          description: 'Presence event or "line" keyword wait.',
+        },
+        afterCursor: {
+          type: 'integer',
+          minimum: 0,
+          description: 'event.cursor, or line cursor for event "line".',
+        },
+        timeoutMs: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 60000,
+          default: 30000,
+          description: '1..60000; default 30000.',
+        },
+        match: {
+          type: 'object',
+          properties: {
+            contains: { type: 'string', minLength: 1, maxLength: 128 },
+          },
+          required: ['contains'],
+          description: 'Required for event "line": exact substring.',
+        },
+      },
+      required: [],
+    }),
+  },
+  {
+    name: 'serial_raw_read',
+    description: 'Read raw RX bytes (base64, TX excluded) by offset; nextOffset until eof; mode:"file" gives '
+      + 'host paths for local agent. Example: serial_raw_read({project:"d",sessionId:"s",byteOffset:0}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        sessionId: sessionIdSchema,
+        byteOffset: {
+          type: 'integer',
+          minimum: 0,
+          default: 0,
+          description: 'raw.bin file offset; use nextOffset.',
+        },
+        maxBytes: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 1048576,
+          default: 65536,
+          description: '1..1048576; default 65536.',
+        },
+        mode: {
+          type: 'string',
+          enum: [...SERIAL_RAW_READ_MODES],
+          default: 'base64',
+          description: '"base64" (default) | "file" (host paths).',
+        },
+      },
+      required: ['sessionId'],
+    }),
+  },
+  {
+    name: 'debug_session',
+    description: 'Debug probes/open/state/close; close idempotent. Example: debug_session({project:"d",action:"probes"}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_session] },
+        requestId: { type: 'string' },
+        deviceRef: { type: 'string' },
+        probeRef: { type: 'string' },
+        profileRef: { type: 'string' },
+        grantRef: { type: 'string' },
+        elfRef: { type: 'string' },
+        sessionId: sessionIdSchema,
+        generation: { type: 'integer', minimum: 0 },
+        refresh: { type: 'boolean' },
+        onClose: { type: 'string' },
+        reason: { type: 'string' },
+      },
+      required: ['action'],
+    }),
+  },
+  {
+    name: 'debug_inspect',
+    description: 'Read snapshotId or sessionId+generation. '
+      + 'Example: debug_inspect({project:"d",action:"read",snapshotId:"snap-1",items:[{kind:"registers"}]}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_inspect] },
+        snapshotId: { type: 'string' },
+        sessionId: sessionIdSchema,
+        generation: { type: 'integer', minimum: 0 },
+        live: { type: 'boolean' },
+        grantRef: { type: 'string' },
+        items: debugItemsSchema(32),
+      },
+      required: ['action', 'items'],
+    }),
+  },
+  {
+    name: 'debug_control',
+    description: 'Capture halt/read/resume; changes need grantRef; reset/step/bp hw; plan pure. '
+      + 'Example: debug_control({project:"d",action:"plan",sessionId:"s",generation:1}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_control] },
+        requestId: { type: 'string' },
+        sessionId: sessionIdSchema,
+        generation: { type: 'integer', minimum: 0 },
+        runId: { type: 'string' },
+        stopId: { type: 'string' },
+        core: { type: 'integer', minimum: 0, maximum: 1 },
+        include: debugItemsSchema(24),
+        resume: { type: 'string' },
+        grantRef: { type: 'string' },
+        cleanupGrantRef: { type: 'string' },
+        maxPauseMs: { type: 'integer', minimum: 50, maximum: 5000 },
+        maxItems: { type: 'integer', minimum: 1, maximum: 32 },
+        maxBytes: { type: 'integer', minimum: 4, maximum: 4096 },
+        expectedState: { type: 'string' },
+        planId: { type: 'string' },
+        address: { type: 'string' },
+        length: { type: 'integer', minimum: 1, maximum: 256 },
+        width: { type: 'integer', minimum: 1, maximum: 8 },
+        kind: { type: 'string' },
+        type: { type: 'string' },
+        resetType: { type: 'string' },
+        level: { type: 'string' },
+        access: { type: 'string' },
+        handle: { type: 'string' },
+      },
+      required: ['action'],
+    }),
+  },
+  {
+    name: 'debug_trace',
+    description: 'Real trace start needs grantRef, source:"serial_event", streamRef, filter.contains; '
+      + 'read gives nextCursor+gaps; stop idempotent. Example: '
+      + 'debug_trace({project:"d",action:"start",sessionId:"s",generation:1,grantRef:"g1"}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_trace] },
+        requestId: { type: 'string' },
+        grantRef: { type: 'string' },
+        sessionId: sessionIdSchema,
+        generation: { type: 'integer', minimum: 0 },
+        source: { type: 'string' },
+        streamRef: { type: 'string' },
+        filter: debugTraceFilterSchema,
+        durationMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+        maxEvents: { type: 'integer', minimum: 4, maximum: 4096 },
+        intervalMs: { type: 'integer', minimum: 1 },
+        traceId: { type: 'string' },
+        after: { type: 'integer', minimum: 0 },
+        limit: { type: 'integer', minimum: 1, maximum: 512 },
+      },
+      required: ['action'],
+    }),
+  },
+  {
+    name: 'debug_experiment',
+    description: 'Experiment plan/start; gaps invalid. Example: debug_experiment({project:"d",action:"plan",'
+      + 'sessionId:"s",generation:1,trigger:{contains:"RX"}}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_experiment] },
+        requestId: { type: 'string' },
+        sessionId: sessionIdSchema,
+        generation: { type: 'integer', minimum: 0 },
+        planId: { type: 'string' },
+        experimentId: { type: 'string' },
+        trigger: debugExperimentTriggerSchema,
+        collect: debugExperimentCollectSchema,
+        compare: debugExperimentCompareSchema,
+        repeat: { type: 'integer', minimum: 1, maximum: 100 },
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+        onGap: { type: 'string' },
+        grantRef: { type: 'string' },
+      },
+      required: ['action'],
+    }),
+  },
+];
+
+/** 只剥参数级 description，不动工具说明与任何校验字段。 */
+function withoutPropertyDescriptions(schema) {
+  if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) return schema;
+  const result = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (key === 'description') continue;
+    result[key] = Array.isArray(value)
+      ? value.map((item) => withoutPropertyDescriptions(item))
+      : value !== null && typeof value === 'object' ? withoutPropertyDescriptions(value) : value;
+  }
+  return result;
+}
+
+export const TOOLS = Object.freeze(TOOL_DEFINITIONS.map((tool) => Object.freeze({
+  ...tool,
+  inputSchema: Object.freeze(withoutPropertyDescriptions(tool.inputSchema)),
+})));
 
 /**
  * 工具名 → 冻结动作名（§4.7 表）。动作名只从 `protocol.js` 取，不在这里写字面量（G4）。
@@ -190,6 +525,10 @@ export const TOOL_ACTIONS = Object.freeze({
   ssh_open: ACTION_NAMES.SSH[0], // ssh.open
   ssh_exec: ACTION_NAMES.SSH[2], // ssh.exec
   ssh_close: ACTION_NAMES.SESSIONS[4], // sessions.close
+  serial_flash: ACTION_NAMES.SERIAL[4], // serial.flash
+  serial_wait: ACTION_NAMES.SERIAL[5], // serial.wait
+  serial_raw_read: ACTION_NAMES.SERIAL[6], // serial.raw.read
+  ...DEBUG_TOOL_ACTIONS,
 });
 
 /**
@@ -210,6 +549,16 @@ export function mcpErrorCode(code) {
 }
 
 /**
+ * 五工具边界：把动作层/工具层的两个前置码折进 v2.0 的错误集合。
+ * 其余码原样保留；`host/internal` 仍是主机内部缺陷，不伪装成领域错误。
+ */
+function debugErrorCode(code) {
+  if (code === 'session/scope-required' || code === 'host/unauthorized') return 'permission_denied';
+  if (code === 'tool/invalid-arguments') return 'invalid_argument';
+  return code;
+}
+
+/**
  * 主机错误对象 → MCP 面错误对象。码按 `ERROR_CODE_MAP` 换，其余字段（message、details）
  * 原样带过去。
  *
@@ -222,15 +571,34 @@ export function mcpError(error) {
   return mapped;
 }
 
-/** MCP `initialize` 的 serverInfo：名字不变，版本随主机 `protocol=2` 升到 0.2.0。 */
-export const SERVER_INFO = Object.freeze({ name: 'dsh-pane-serial', version: MCP_SERVER_VERSION });
+/** MCP `initialize` 的 serverInfo：改名 Skylight 后名字为 `skylight`，版本随 v3 升到 0.3.0。 */
+export const SERVER_INFO = Object.freeze({ name: 'skylight', version: MCP_SERVER_VERSION });
 
 export const PROTOCOL_VERSIONS = MCP_PROTOCOL_VERSIONS;
 
-export const INSTRUCTIONS = 'Serial and SSH access always goes through the Host sessions the human panel '
-  + 'shares; never open a second COM handle. serial_status only returns the sessions of your own project, '
-  + 'and ssh_exec returns the real stdout and exitCode. If a call returns host-not-running, the proxy may '
-  + 'start the Host once; if that returns host-launch-failed, tell the owner and wait for their decision.';
+export const INSTRUCTIONS = 'Every tool call requires an explicit project argument: the exact project key '
+  + '(literal comparison, no path normalization) for the call; never omit it and never pass projectKey, agent or '
+  + 'scope. Serial and SSH access always goes through the Host sessions the human panel shares; never open a '
+  + 'second COM handle. serial_status only returns the sessions of your own project, and ssh_exec returns the '
+  + 'real stdout and exitCode. serial_read returns normalized events alongside text unless include selects '
+  + 'text-only or events-only; serial_flash validates '
+  + 'firmware and an explicit BIN offset, converts ELF via project flash config and partition table to one complete '
+  + 'app image for the confirmed app partition, suspends the shared session while esptool runs, honors verify:false '
+  + 'by omitting --verify, and reports executed/exitCode/verification/device/outcome with no auto-retry; action reset or '
+  + 'resetAfter:"hard" performs an independent Host reset and bounded boot-log capture. serial_wait waits for presence '
+  + 'events on an existing session and never creates one; its afterCursor uses event.cursor, not '
+  + 'serial_read.nextCursor; serial_wait also supports event:"line" with match.contains and a line afterCursor. '
+  + 'serial_status with deviceId/stableId/stableIds (+from/to/sinceSeq) returns a read-only cross-cycle report '
+  + '(cycles, flashes, firmware, unverified, evidenceRefs) without touching transport; serial_read offsetBytes '
+  + 'fetches archived log lines at an EvidenceRef byte offset. serial_raw_read returns base64 RX bytes by raw.bin file offset by default (raw, '
+  + 'undecoded, TX excluded); follow nextOffset until eof and treat fileRef as opaque. Only an explicit '
+  + 'mode:"file" returns host-local absolute paths of raw.bin, raw.index.ndjson and raw.meta.json for a local '
+  + 'agent to read directly; the default response and every error never contain host paths. Real debugging is '
+  + 'available only through the five independent tools debug_session, debug_inspect, debug_control, debug_trace and '
+  + 'debug_experiment; it is off by default, and open returns unsupported without starting a process until the '
+  + 'isolated debug gate is enabled. State-changing debug actions require an action-scoped grantRef issued in the '
+  + 'isolated home; debug.* is not a public /rpc action. Never use Host logs as hardware trace. If a call returns host-not-running, the proxy may start the Host once; if that '
+  + 'returns host-launch-failed, tell the owner and wait for their decision.';
 
 /**
  * `initialize` 的应答体：`protocolVersion` 仍是日期串（N2），不认识的版本回落到最新一个。
@@ -253,9 +621,65 @@ const TYPES = Object.freeze({
   number: (value) => typeof value === 'number' && Number.isFinite(value),
   boolean: (value) => typeof value === 'boolean',
   object: (value) => value !== null && typeof value === 'object' && !Array.isArray(value),
+  array: (value) => Array.isArray(value),
 });
 
-/** 只校验顶层必填与类型：够挡住 agent 传错的参数，又不为一个工具长一段校验代码。 */
+/** 递归校验嵌套 schema（items/include/filter/trigger/collect/compare 等）：类型、枚举、上下限、必填。 */
+export function nestedSchemaProblem(schema, value, path) {
+  if (schema === null || typeof schema !== 'object') return null;
+  if (schema.type !== undefined) {
+    const check = TYPES[schema.type];
+    if (check !== undefined && !check(value)) return `argument ${path} must be ${schema.type}`;
+  }
+  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+    return `argument ${path} must be one of ${schema.enum.join(', ')}`;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (Number.isFinite(schema.minimum) && value < schema.minimum) {
+      return `argument ${path} must be >= ${schema.minimum}`;
+    }
+    if (Number.isFinite(schema.maximum) && value > schema.maximum) {
+      return `argument ${path} must be <= ${schema.maximum}`;
+    }
+  }
+  if (typeof value === 'string') {
+    if (Number.isInteger(schema.minLength) && value.length < schema.minLength) {
+      return `argument ${path} must be at least ${schema.minLength} chars`;
+    }
+    if (Number.isInteger(schema.maxLength) && value.length > schema.maxLength) {
+      return `argument ${path} must be at most ${schema.maxLength} chars`;
+    }
+  }
+  if (Array.isArray(value)) {
+    if (Number.isInteger(schema.minItems) && value.length < schema.minItems) {
+      return `argument ${path} must have at least ${schema.minItems} items`;
+    }
+    if (Number.isInteger(schema.maxItems) && value.length > schema.maxItems) {
+      return `argument ${path} must have at most ${schema.maxItems} items`;
+    }
+    if (schema.items !== undefined) {
+      for (let index = 0; index < value.length; index += 1) {
+        const problem = nestedSchemaProblem(schema.items, value[index], `${path}[${index}]`);
+        if (problem !== null) return problem;
+      }
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    for (const key of schema.required ?? []) {
+      if (value[key] === undefined || value[key] === null) {
+        return `argument ${path} missing required field ${key}`;
+      }
+    }
+    for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
+      if (value[key] === undefined) continue;
+      const problem = nestedSchemaProblem(propertySchema, value[key], `${path}.${key}`);
+      if (problem !== null) return problem;
+    }
+  }
+  return null;
+}
+
+/** 顶层校验：必填与类型（消息保持既有口径）；对象/数组属性的内部形状递归校验。 */
 export function argumentProblem(schema, args) {
   if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
   for (const key of schema.required ?? []) {
@@ -263,24 +687,140 @@ export function argumentProblem(schema, args) {
   }
   for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
     if (args[key] === undefined) continue;
-    const check = TYPES[propertySchema.type];
+    const typeSpec = propertySchema.type;
+    if (Array.isArray(typeSpec)) {
+      const checks = typeSpec.map((name) => TYPES[name]).filter((check) => check !== undefined);
+      if (checks.length > 0 && !checks.some((check) => check(args[key]))) {
+        return `argument ${key} must be ${typeSpec.join(' or ')}`;
+      }
+      if (Array.isArray(propertySchema.enum) && !propertySchema.enum.includes(args[key])) {
+        return `argument ${key} must be one of ${propertySchema.enum.join(', ')}`;
+      }
+      continue;
+    }
+    const check = TYPES[typeSpec];
     if (check !== undefined && !check(args[key])) return `argument ${key} must be ${propertySchema.type}`;
+    if (propertySchema.type === 'object' || propertySchema.type === 'array') {
+      const nested = nestedSchemaProblem(propertySchema, args[key], key);
+      if (nested !== null) return nested;
+    }
   }
   return null;
 }
 
-/** schema 表达不了的跨字段规则：serial_open 的 port 与间歇设备约束。 */
+/** 五工具顶层枚举/上下限在工具层也拒绝（在触碰任何资源之前）；既有工具保留原有跨字段文案。 */
+function debugScalarProblem(schema, args) {
+  for (const [key, propertySchema] of Object.entries(schema.properties ?? {})) {
+    const value = args[key];
+    if (value === undefined) continue;
+    if (Array.isArray(propertySchema.enum) && !propertySchema.enum.includes(value)) {
+      return `argument ${key} must be one of ${propertySchema.enum.join(', ')}`;
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (Number.isFinite(propertySchema.minimum) && value < propertySchema.minimum) {
+        return `argument ${key} must be >= ${propertySchema.minimum}`;
+      }
+      if (Number.isFinite(propertySchema.maximum) && value > propertySchema.maximum) {
+        return `argument ${key} must be <= ${propertySchema.maximum}`;
+      }
+    }
+    if (typeof value === 'string') {
+      if (Number.isInteger(propertySchema.minLength) && value.length < propertySchema.minLength) {
+        return `argument ${key} must be at least ${propertySchema.minLength} chars`;
+      }
+      if (Number.isInteger(propertySchema.maxLength) && value.length > propertySchema.maxLength) {
+        return `argument ${key} must be at most ${propertySchema.maxLength} chars`;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * schema 表达不了的跨字段规则：显式 `project`、serial_open 的 port/stableId 至少其一、
+ * serial_wait 的 sessionId/stableId 二选一与取值范围。
+ */
 export function toolArgumentProblem(tool, args) {
+  if (args === null || typeof args !== 'object' || Array.isArray(args)) return 'arguments must be an object';
+  // `project` 的类型错也走项目键判据（消息统一为 project: projectKey ...），
+  // 未传时交给 argumentProblem 报 missing required argument project。
+  if (Object.hasOwn(args, 'project') && args.project !== undefined && args.project !== null) {
+    const problem = typeof args.project === 'string'
+      ? mcpProjectKeyProblem(args.project)
+      : 'projectKey must be a non-empty string';
+    if (problem !== null) return `project: ${problem}`;
+  }
   const problem = argumentProblem(tool?.inputSchema, args);
   if (problem !== null) return problem;
-  if (tool?.name !== 'serial_open') return null;
-  const policy = args?.presencePolicy;
-  if (policy !== undefined && policy !== 'strict' && policy !== 'intermittent') {
-    return 'argument presencePolicy must be "strict" or "intermittent"';
+  if (typeof tool?.name === 'string' && tool.name.startsWith('debug_')) {
+    const scalar = debugScalarProblem(tool.inputSchema, args);
+    if (scalar !== null) return scalar;
   }
-  // 间歇会话可以只凭 stableId 等设备；严格会话必须有端口。
-  if (policy !== 'intermittent' && (typeof args?.port !== 'string' || args.port.trim() === '')) {
-    return 'missing required argument port';
+  if (tool?.name === 'serial_open') {
+    for (const legacy of ['presencePolicy', 'autoReconnect']) {
+      if (args[legacy] !== undefined) {
+        return `argument ${legacy} is no longer supported: persistent sessions always recover`;
+      }
+    }
+    const hasPort = typeof args?.port === 'string' && args.port.trim() !== '';
+    const hasStableId = typeof args?.stableId === 'string' && args.stableId.trim() !== '';
+    if (!hasPort && !hasStableId) return 'missing required argument port or stableId';
+    return null;
+  }
+  if (tool?.name === 'serial_status') {
+    const scalar = debugScalarProblem(tool.inputSchema, args);
+    if (scalar !== null) return scalar;
+  }
+  if (tool?.name === 'serial_read') {
+    if (args.maxBytes !== undefined && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
+      return 'argument maxBytes must be an integer between 1 and 1048576';
+    }
+    if (args.maxLines !== undefined && (!Number.isInteger(args.maxLines) || args.maxLines <= 0)) {
+      return 'argument maxLines must be a positive integer';
+    }
+    if (args.offsetBytes !== undefined && (!Number.isInteger(args.offsetBytes) || args.offsetBytes < 0)) {
+      return 'argument offsetBytes must be a non-negative integer';
+    }
+    if (args.include !== undefined && !SERIAL_READ_INCLUDE_VALUES.includes(args.include)) {
+      return `argument include must be one of ${SERIAL_READ_INCLUDE_VALUES.join(', ')}`;
+    }
+  }
+  if (tool?.name === 'serial_raw_read') {
+    if (args.byteOffset !== undefined && (!Number.isInteger(args.byteOffset) || args.byteOffset < 0)) {
+      return 'argument byteOffset must be a non-negative integer';
+    }
+    if (args.maxBytes !== undefined
+      && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
+      return 'argument maxBytes must be an integer between 1 and 1048576';
+    }
+    if (args.mode !== undefined && !SERIAL_RAW_READ_MODES.includes(args.mode)) {
+      return `argument mode must be one of ${SERIAL_RAW_READ_MODES.join(', ')}`;
+    }
+  }
+  if (tool?.name === 'serial_wait') {
+    const hasSessionId = typeof args.sessionId === 'string' && args.sessionId.trim() !== '';
+    const hasStableId = typeof args.stableId === 'string' && args.stableId.trim() !== '';
+    if (hasSessionId === hasStableId) return 'exactly one of sessionId or stableId is required';
+    if (args.event !== undefined && !SERIAL_WAIT_EVENT_TYPES.includes(args.event)) {
+      return `argument event must be one of ${SERIAL_WAIT_EVENT_TYPES.join(', ')}`;
+    }
+    if (args.event === 'line') {
+      if (args.match === undefined) return 'event "line" requires match.contains';
+      if (args.match !== null && typeof args.match === 'object' && !Array.isArray(args.match)
+        && typeof args.match.contains === 'string'
+        && (args.match.contains.length < 1 || args.match.contains.length > 128)) {
+        return 'argument match.contains must be at least 1 chars';
+      }
+    } else if (args.match !== undefined) {
+      return 'argument match is only valid with event "line"';
+    }
+    if (args.afterCursor !== undefined && (!Number.isInteger(args.afterCursor) || args.afterCursor < 0)) {
+      return 'argument afterCursor must be a non-negative integer';
+    }
+    if (args.timeoutMs !== undefined
+      && (!Number.isInteger(args.timeoutMs) || args.timeoutMs < 1 || args.timeoutMs > 60000)) {
+      return 'argument timeoutMs must be an integer between 1 and 60000';
+    }
   }
   return null;
 }
@@ -289,8 +829,9 @@ export function toolArgumentProblem(tool, args) {
  * 工具调用 → `/rpc` 请求体。
  *
  * 参数映射按 §4.7：`port → path`、`text → data`（固定 `encoding:'utf8'`）、
- * `username → user`、`keyPath → identityFile`，`name` 其余同名透传；`project`/`agent`
- * 不进参数（K3：作用域由令牌决定）。
+ * `username → user`、`keyPath → identityFile`，`name` 其余同名透传。
+ * 身份字段（`project`/`projectKey`/`agent`/`scope`）一律不从工具参数透传：
+ * `project` 先映射为 `params.projectKey`（trim 后），其余三个直接剥掉，防 `/mcp` HTTP 直连注入。
  *
  * @param {string} toolName
  * @param {Record<string, unknown>} [args]
@@ -298,8 +839,19 @@ export function toolArgumentProblem(tool, args) {
 export function rpcRequest(toolName, args = {}) {
   const action = TOOL_ACTIONS[toolName];
   if (action === undefined) throw new TypeError(`unknown tool ${String(toolName)}`);
-  const params = { ...args };
+  const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const project = typeof source.project === 'string' ? source.project.trim() : undefined;
+  const params = { ...source };
+  delete params.project;
+  delete params.projectKey;
+  delete params.agent;
+  delete params.scope;
+  if (project !== undefined) params.projectKey = project;
   switch (toolName) {
+    case 'serial_flash':
+      // 烧录会话身份只能来自可信作用域（令牌 + 显式 sessionId），禁止工具参数注入 scope。
+      delete params.scope;
+      break;
     case 'serial_open':
       if (Object.hasOwn(params, 'port')) {
         params.path = params.port;
@@ -343,14 +895,60 @@ export function rpcError(result) {
  * `serial_open` 的结果恒带 `warnings`，且 v2 下恒为 `[]`（D2：字段不消失，
  * `warnings.length === 0` 即"参数已生效"）。
  *
+ * `serial_flash` 的成功结果是工具级对象（`{ok:true, action, ...}`，没有 `value` 包装）：
+ * 这里原样展开为 `{ok:true, ...result}`，不丢字段、不重复 ok、不额外包 value。
+ *
  * @param {{ ok: boolean, value?: object, error?: object }} result 主机 `/rpc` 的回包
- * @param {string} [toolName] 有它才能知道要不要补 `warnings`
+ * @param {string} [toolName] 有它才能知道要不要补 `warnings` / 展开 flash 结果
  */
+/** 仅用于 MCP/Agent 返回面：剥掉固件宿主路径，保留摘要、偏移、命令语义。 */
+function redactMcpFirmwarePaths(value, seen = new WeakSet()) {
+  if (typeof value === 'string') {
+    return value.replace(/[A-Za-z]:[\\/][^\s"'<>|,;]*/g, '<path>')
+      .replace(/(^|[\s"'(=\[{,:])\/(?:[^\s"'<>|,;]*)/g, '$1<path>');
+  }
+  if (value === null || typeof value !== 'object') return value;
+  if (Buffer.isBuffer(value) || value instanceof Date) return value;
+  if (seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((entry) => redactMcpFirmwarePaths(entry, seen));
+  const out = {};
+  for (const [key, entry] of Object.entries(value)) {
+    // 仅有宿主路径形态的值才脱敏；裸文件名（如 "app.bin"，既有单测契约）原样保留。
+    const looksLikeHostPath = typeof entry === 'string'
+      && /(?:[A-Za-z]:[\\/]|\/(?:[A-Za-z0-9_.-]+\/)+)[A-Za-z0-9_.-]+/.test(entry);
+    if (looksLikeHostPath && (key === 'commandPreview' || key === 'path' || key === 'firmwarePath' || key === 'text')) {
+      continue;
+    }
+    out[key] = redactMcpFirmwarePaths(entry, seen);
+  }
+  return out;
+}
+
 export function mcpResult(result, toolName = undefined) {
   const error = result?.error ?? {};
-  const payload = result?.ok === true
-    ? { ok: true, ...result.value }
-    : failure(mcpErrorCode(error.code), error.message, { details: error.details });
+  const isDebugTool = typeof toolName === 'string' && toolName.startsWith('debug_');
+  const isRawFlashSuccess = toolName === 'serial_flash' && result?.ok === true && result.value === undefined;
+  const isFlashFailure = toolName === 'serial_flash' && result?.ok !== true;
+  let payload;
+  if (result?.ok === true) {
+    payload = isRawFlashSuccess ? { ok: true, ...result } : { ok: true, ...result.value };
+  } else if (isDebugTool) {
+    // 五工具的错误除 code/message 外还要保留 stage/executed/reference/next 与
+    // operationId/snapshotId 等顶层证据；既有工具的错误形状不变。
+    payload = { ...result, error: { ...mcpError(error), code: debugErrorCode(mcpErrorCode(error.code)) } };
+  } else {
+    payload = failure(mcpErrorCode(error.code), error.message, { details: error.details });
+    if (isFlashFailure) {
+      // serial_flash 执行后的失败（退出码非 0 / 超时 / 掉线）同样要带「是否已执行 /
+      // 退出码 / 会话恢复情况」；信封保留 ok:false + error，其余证据原样透出。
+      const { ok: _ok, value: _value, error: _error, ...extra } = result;
+      if (Object.keys(extra).length > 0) payload = { ...payload, ...extra };
+    }
+  }
+  if (toolName === 'serial_flash' && JSON.stringify(payload).match(/(?:[A-Za-z]:[\\/]|\/(?:[A-Za-z0-9_.-]+\/)+)[A-Za-z0-9_.-]+/)) {
+    payload = redactMcpFirmwarePaths(payload);
+  }
   if (result?.ok === true && (toolName === 'serial_open' || Object.hasOwn(payload, 'warnings'))) {
     payload.warnings = [];
   }

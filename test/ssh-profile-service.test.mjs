@@ -387,7 +387,7 @@ function actionSurface(env) {
     { action, params, client: { kind: 'mcp', pid: 4242 } },
     { token },
   );
-  return { call, clients, token };
+  return { call, clients, token, dispatcher };
 }
 
 test('Host actions: profile routes list/create/update/delete/repair/rotate/host-key changes and profileId open', async () => {
@@ -399,15 +399,24 @@ test('Host actions: profile routes list/create/update/delete/repair/rotate/host-
     user: 'root',
     password: 'secret',
   });
-  const { call } = actionSurface(env);
+  const { call, dispatcher } = actionSurface(env);
 
   const listed = await call('ssh.profiles.list', { projectKey: 'project-a' });
   assert.equal(listed.ok, true);
   assert.equal(listed.value.profiles.length, 1);
   assert.equal(listed.value.profiles[0].keyStatus, 'managed');
 
-  const listedWithoutProject = await call('ssh.profiles.list', { projectKey: null });
-  assert.equal(listedWithoutProject.ok, true, 'a client without a project key still lists the default scope');
+  // §5.4.3：mcp 调用缺少与令牌一致的 projectKey 提示时一律越权。
+  const rejectedWithoutProject = await call('ssh.profiles.list', { projectKey: null });
+  assert.equal(rejectedWithoutProject.ok, false, 'mcp 缺 projectKey 提示必须被拒');
+  assert.equal(rejectedWithoutProject.error.code, 'session/scope-required');
+
+  // 非 MCP（CLI）仍保留 uncategorized 默认：兼容旧客户端，只收紧 mcp。
+  const listedWithoutProject = await dispatcher.dispatch(
+    { action: 'ssh.profiles.list', params: { projectKey: null }, client: { kind: 'cli', pid: 4242 } },
+    { token: ROOT_TOKEN },
+  );
+  assert.equal(listedWithoutProject.ok, true, 'a non-MCP client without a project key still lists the default scope');
 
   const created = await call('ssh.profiles.create', {
     projectKey: 'project-a',

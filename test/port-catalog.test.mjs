@@ -1,6 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { listPorts } from '../host/port-catalog.js';
+import {
+  isPnpInstanceId,
+  listPorts,
+  normalizeRequestedIdentity,
+  portIdentity,
+  resolveUniquePort,
+} from '../host/port-catalog.js';
 
 function rawPort(overrides = {}) {
   return {
@@ -122,7 +128,7 @@ test('keeps unknown-device metadata available with null fallbacks', async () => 
   assert.equal(port.stableId, 'COM7');
 });
 
-test('deduplicates by path and pnpId and sorts COM ports naturally', async () => {
+test('sorts COM ports naturally and preserves conflicting duplicate path/identity rows', async () => {
   const ports = await listPorts({
     list: async () => [
       rawPort({ path: 'COM10', pnpId: 'USB\\PNP-10' }),
@@ -130,10 +136,16 @@ test('deduplicates by path and pnpId and sorts COM ports naturally', async () =>
       rawPort({ path: 'COM1', pnpId: 'USB\\PNP-1' }),
       rawPort({ path: 'COM2', pnpId: 'USB\\PNP-DUPLICATE-PATH' }),
       rawPort({ path: 'COM3', pnpId: 'USB\\PNP-1' }),
+      // 逐字段完全相同的重复枚举项仍折叠。
+      rawPort({ path: 'COM10', pnpId: 'USB\\PNP-10' }),
     ],
   });
 
-  assert.deepEqual(ports.map((port) => port.path), ['COM1', 'COM2', 'COM10']);
+  assert.deepEqual(
+    ports.map((port) => `${port.path}:${port.stableId}`),
+    ['COM1:USB\\PNP-1', 'COM2:USB\\PNP-2', 'COM2:USB\\PNP-DUPLICATE-PATH', 'COM3:USB\\PNP-1', 'COM10:USB\\PNP-10'],
+    '冲突的重复 path / 重复身份必须保留给上层做安全判定，不能提前丢弃',
+  );
 });
 
 test('keeps only COM entries and collapses duplicate PNP entries from a composite ESP32 fixture', async () => {
@@ -207,4 +219,89 @@ test('rejects with AbortError when the signal is aborted during list', async () 
       return true;
     },
   );
+});
+
+test('identity rules per source: PnP case-insensitive, serial exact; dedupe keeps case variants', async () => {
+  const ports = await listPorts({
+    list: async () => [
+      rawPort({ path: 'COM1', pnpId: 'usb\\pnp-a', serialNumber: 'SER-A' }),
+      rawPort({ path: 'COM2', pnpId: 'USB\\PNP-A', serialNumber: 'SER-A' }),
+      rawPort({ path: 'COM3', pnpId: undefined, serialNumber: 'A' }),
+      rawPort({ path: 'COM4', pnpId: undefined, serialNumber: 'a' }),
+      rawPort({ path: 'COM5', pnpId: undefined, serialNumber: 'A' }),
+      // 逐字段完全相同的重复项仍折叠。
+      rawPort({ path: 'COM5', pnpId: undefined, serialNumber: 'A' }),
+      rawPort({ path: 'COM6', pnpId: 'USB\\PNP-A' }),
+      rawPort({ path: 'COM6', pnpId: 'usb\\pnp-a' }),
+    ],
+  });
+  assert.deepEqual(
+    ports.map((port) => `${port.path}:${port.stableId}`),
+    ['COM1:USB\\PNP-A', 'COM2:USB\\PNP-A', 'COM3:A', 'COM4:a', 'COM5:A', 'COM6:USB\\PNP-A', 'COM6:USB\\PNP-A'],
+    'PnP 身份规范成大写；序列号保留大小写；仅逐字段完全相同的重复项折叠',
+  );
+  assert.equal(portIdentity({ path: 'COM1', pnpId: 'usb\\pnp-a' }), 'USB\\PNP-A');
+  assert.equal(portIdentity({ path: 'COM3', serialNumber: 'A' }), 'A');
+  assert.equal(portIdentity({ path: 'COM4', serialNumber: 'a' }), 'a');
+  assert.equal(portIdentity({ path: 'com7' }), 'COM7');
+});
+
+test('resolveUniquePort requires identity and port to be unique in both directions', () => {
+  const rows = [
+    { path: 'COM7', pnpId: 'A' },
+    { path: 'COM8', pnpId: 'a' },
+    { path: 'COM9', pnpId: 'B' },
+    { path: 'COM9', pnpId: 'C' },
+    { path: 'COM10', serialNumber: 'S' },
+    { path: 'COM10', serialNumber: 's' },
+  ];
+  // PnP A/a 大小写归一后同一身份出现在两个端口：歧义。
+  assert.equal(resolveUniquePort(rows, { stableId: 'A' }).status, 'ambiguous');
+  assert.equal(resolveUniquePort(rows, { stableId: 'a' }).status, 'ambiguous');
+  // B 身份唯一但所在端口 COM9 另有 C：端口不独占，歧义。
+  assert.equal(resolveUniquePort(rows, { stableId: 'B' }).status, 'ambiguous');
+  // 序列号精确：S 唯一且所在 COM10 另有 s，端口不独占。
+  assert.equal(resolveUniquePort(rows, { stableId: 'S' }).status, 'ambiguous');
+  assert.equal(resolveUniquePort(rows, { stableId: 's' }).status, 'ambiguous');
+  // 纯路径上出现强身份不得自动接管。
+  assert.equal(resolveUniquePort(rows, { path: 'COM7' }).status, 'ambiguous');
+  assert.equal(resolveUniquePort(rows, { path: 'COM11' }).status, 'missing');
+  assert.equal(resolveUniquePort([{ path: 'COM11', stableId: 'COM11' }], { path: 'COM11' }).status, 'unique');
+  // 唯一且独占的正例。
+  assert.equal(resolveUniquePort([{ path: 'COM12', pnpId: 'D' }], { stableId: 'D' }).status, 'unique');
+});
+
+test('requested identity canonicalizes PnP instance ids only; serial numbers stay case-sensitive', () => {
+  const pnp = 'USB\\VID_303A&PID_1001\\a1b2c3';
+  assert.equal(isPnpInstanceId(pnp), true);
+  assert.equal(isPnpInstanceId(pnp.toUpperCase()), true);
+  assert.equal(isPnpInstanceId('SN-Abc123'), false);
+  assert.equal(isPnpInstanceId('COM7'), false);
+  assert.equal(normalizeRequestedIdentity(pnp), 'USB\\VID_303A&PID_1001\\A1B2C3');
+  assert.equal(normalizeRequestedIdentity(` ${pnp} `), 'USB\\VID_303A&PID_1001\\A1B2C3');
+  assert.equal(normalizeRequestedIdentity('SN-Abc123'), 'SN-Abc123');
+  assert.equal(normalizeRequestedIdentity('sn-abc123'), 'sn-abc123');
+  assert.equal(normalizeRequestedIdentity('com7'), 'COM7');
+  assert.equal(normalizeRequestedIdentity(''), null);
+
+  // 注入行只有 PnP 形态 stableId、没有 pnpId 字段时，也按 PnP 规则归一。
+  assert.equal(
+    portIdentity({ path: 'COM7', stableId: pnp }),
+    'USB\\VID_303A&PID_1001\\A1B2C3',
+  );
+  assert.equal(portIdentity({ path: 'COM7', serialNumber: 'SN-Abc123' }), 'SN-Abc123');
+  assert.equal(portIdentity({ path: 'COM7', stableId: 'SN-Abc123' }), 'SN-Abc123');
+
+  // 同一 PnP 身份的大小写请求都指向唯一目标；序列号 A/a 仍是两枚不同身份。
+  const pnpRows = [{ path: 'COM7', pnpId: pnp }];
+  assert.equal(resolveUniquePort(pnpRows, { stableId: pnp }).status, 'unique');
+  assert.equal(resolveUniquePort(pnpRows, { stableId: pnp.toUpperCase() }).status, 'unique');
+  const serialRows = [
+    { path: 'COM8', serialNumber: 'SN-Abc123' },
+    { path: 'COM9', serialNumber: 'SN-abc123' },
+  ];
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-Abc123' }).status, 'unique');
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-Abc123' }).port.path, 'COM8');
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-abc123' }).port.path, 'COM9');
+  assert.equal(resolveUniquePort(serialRows, { stableId: 'SN-ABC123' }).status, 'missing');
 });

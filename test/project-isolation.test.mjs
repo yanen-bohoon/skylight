@@ -5,7 +5,7 @@ import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createSerialLogTool } from '../host/agent-tool.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
+import { actionHarness } from './action-harness.mjs';
 import {
   GLOBAL_SCOPE, SCOPE_LEVELS, UNCATEGORIZED_PROJECT_KEY, resolveProjectKey, resolveScope, scopeAllows,
 } from '../host/project-scope.js';
@@ -107,7 +107,12 @@ function createSerialService() {
   const events = [];
   let nextSerial = 0;
   let nextSsh = 0;
+  const ports = [
+    { path: 'COM1', stableId: 'USB\\TEST\\COM1' },
+    { path: 'COM2', stableId: 'USB\\TEST\\COM2' },
+  ];
   const service = new SerialLogService({
+    catalog: { list: async () => ports },
     createSession: (options) => fakeSerialSession(options, events),
     createSshTerminalSession: (options) => fakeTerminalSession(options),
     idFactory: () => `serial-${++nextSerial}`,
@@ -255,45 +260,54 @@ test('project scope: an opened session carries the agent project into its meta',
   await service.dispose();
 });
 
-test('project scope: the RPC terminal surface refuses another project session', async () => {
+test('project scope: the action terminal surface refuses another project session', async () => {
   const service = createService();
   await openIn(service, PROJECT_A, 'a.example');
   const b = await openIn(service, PROJECT_B, 'b.example');
   const idB = b.getInfo().id;
-  const handler = createSerialLogRpcHandler({ service });
+  const { call, tokenForProject } = actionHarness({ services: { sessions: service } });
+  const tokenA = tokenForProject(PROJECT_A);
+  const tokenB = tokenForProject(PROJECT_B);
 
-  const input = await handler('ssh/terminal/input', { sessionId: idB, data: 'x', projectKey: PROJECT_A }, undefined, {});
+  const input = await call('ssh.write', { sessionId: idB, data: 'x' }, { token: tokenA });
   assert.equal(input.ok, false);
   assert.equal(input.error.code, 'session/not-found');
 
-  const resize = await handler('ssh/terminal/resize', { sessionId: idB, cols: 100, rows: 40, projectKey: PROJECT_A }, undefined, {});
+  const resize = await call('ssh.resize', { sessionId: idB, cols: 100, rows: 40 }, { token: tokenA });
   assert.equal(resize.ok, false);
   assert.equal(resize.error.code, 'session/not-found');
 
-  const own = await handler('ssh/terminal/resize', { sessionId: idB, cols: 100, rows: 40, projectKey: PROJECT_B }, undefined, {});
+  const own = await call('ssh.resize', { sessionId: idB, cols: 100, rows: 40 }, { token: tokenB });
   assert.equal(own.ok, true, 'the owning project can still act on it');
 
   await service.dispose();
 });
 
-test('project scope: session/list never widens when the caller names no project', async () => {
+test('project scope: sessions.list never widens when the caller names no project', async () => {
   const service = createService();
   const a = await openIn(service, PROJECT_A, 'a.example');
   await openIn(service, PROJECT_B, 'b.example');
-  const handler = createSerialLogRpcHandler({ service });
+  const { call, tokenForProject } = actionHarness({ services: { sessions: service } });
+  const tokenA = tokenForProject(PROJECT_A);
 
-  const scoped = await handler('session/list', { projectKey: PROJECT_A }, undefined, {});
+  const scoped = await call('sessions.list', {}, { token: tokenA });
   assert.deepEqual(scoped.value.sessions.map((entry) => entry.id), [a.getInfo().id]);
+  assert.equal(scoped.value.projectKey, PROJECT_A);
 
-  // Omitting the key means the default project, not "every project". A caller
-  // that never declares a scope is the one most likely to be an agent, so this
-  // is the case that must not leak.
-  const unscoped = await handler('session/list', {}, undefined, {});
-  assert.deepEqual(unscoped.value.sessions, [], 'neither session belongs to the default project');
+  // 项目令牌永远只能看见绑定项目；没有「未声明就放宽」这条路。
+  const projectC = tokenForProject('project-c');
+  const empty = await call('sessions.list', {}, { token: projectC });
+  assert.deepEqual(empty.value.sessions, []);
 
-  const wrongType = await handler('session/list', { projectKey: 42 }, undefined, {});
+  // 项目令牌自称别的项目：授权点当场拒（K3），连列表都不给。
+  const wrongClaim = await call('sessions.list', { projectKey: PROJECT_B }, { token: tokenA });
+  assert.equal(wrongClaim.ok, false);
+  assert.equal(wrongClaim.error.code, 'session/scope-required');
+
+  // 形状错仍是参数错（Δ1：level 只接受 global/project）。
+  const wrongType = await call('sessions.list', { scope: { level: 'session' } }, { token: tokenA });
   assert.equal(wrongType.ok, false);
-  assert.equal(wrongType.error.code, 'ssh/validation-failed');
+  assert.equal(wrongType.error.code, 'session/validation-failed');
 
   await service.dispose();
 });
@@ -375,7 +389,7 @@ test('project scope: a serial lookup without a scope is a TypeError, not a defau
   assert.throws(() => service.findSerialSession({ sessionId: id }), TypeError);
   assert.throws(() => service.findSerialSession({}), TypeError);
   assert.throws(() => service.subscribe(id, () => {}), TypeError);
-  assert.throws(() => service.setConsumerBackpressure(id, 'c1', true), TypeError);
+  assert.equal(typeof service.setConsumerBackpressure, 'undefined', '迫使串口暂停的入口已删除');
   await assert.rejects(service.close(id), TypeError);
   await assert.rejects(service.write(id, 'x'), TypeError);
   await assert.rejects(service.withFlashSuspended('flash', async () => ({ ok: true })), TypeError);
@@ -413,58 +427,42 @@ test('project scope: serial close and write stay inside the caller project', asy
   await service.dispose();
 });
 
-test('project scope: session/current is filtered and never falls back to another project', async () => {
-  const { service } = createSerialService();
-  const a = await openSerialIn(service, PROJECT_A, 'COM1');
-  await openSerialIn(service, PROJECT_B, 'COM2');
-  await openIn(service, PROJECT_A, 'a.example');
-  const handler = createSerialLogRpcHandler({ service });
-
-  const fromA = await handler('session/current', { projectKey: PROJECT_A }, undefined, {});
-  assert.equal(fromA.value.projectKey, PROJECT_A);
-  assert.equal(fromA.value.session.id, a.getInfo().id, 'the serial session of this project, not the SSH one');
-
-  const empty = await handler('session/current', { projectKey: 'project-c' }, undefined, {});
-  assert.equal(empty.value.session, null, 'an empty project result is null, not another project');
-
-  const unscoped = await handler('session/current', {}, undefined, {});
-  assert.equal(unscoped.value.session, null, 'omitting the key is the default project, never every project');
-
-  await service.dispose();
-});
-
-test('project scope: the RPC serial surface refuses another project session', async () => {
+test('project scope: the action serial surface refuses another project session', async () => {
   const { service } = createSerialService();
   await openSerialIn(service, PROJECT_A, 'COM1');
   const b = await openSerialIn(service, PROJECT_B, 'COM2');
   const idB = b.getInfo().id;
-  const handler = createSerialLogRpcHandler({ service });
+  const { call, tokenForProject } = actionHarness({ services: { sessions: service } });
+  const tokenA = tokenForProject(PROJECT_A);
+  const tokenB = tokenForProject(PROJECT_B);
 
-  const close = await handler('session/close', { sessionId: idB, projectKey: PROJECT_A }, undefined, {});
+  const close = await call('sessions.close', { sessionId: idB }, { token: tokenA });
   assert.equal(close.ok, false);
   assert.equal(close.error.code, 'session/not-found');
 
-  const write = await handler('session/write', { sessionId: idB, data: 'x', projectKey: PROJECT_A }, undefined, {});
+  const write = await call('serial.write', { sessionId: idB, data: 'x' }, { token: tokenA });
   assert.equal(write.ok, false);
   assert.equal(write.error.code, 'session/not-found');
 
-  const own = await handler('session/write', { sessionId: idB, data: 'x', projectKey: PROJECT_B }, undefined, {});
+  const own = await call('serial.write', { sessionId: idB, data: 'x' }, { token: tokenB });
   assert.equal(own.ok, true, 'the owning project can still write');
 
-  const ownClose = await handler('session/close', { sessionId: idB, projectKey: PROJECT_B }, undefined, {});
+  const ownClose = await call('sessions.close', { sessionId: idB }, { token: tokenB });
   assert.equal(ownClose.ok, true);
 
   await service.dispose();
 });
 
-test('project scope: RPC close cannot close an SSH terminal of another project', async () => {
+test('project scope: close cannot close an SSH terminal of another project', async () => {
   const { service } = createSerialService();
   await openIn(service, PROJECT_A, 'a.example');
   const b = await openIn(service, PROJECT_B, 'b.example');
   const idB = b.getInfo().id;
-  const handler = createSerialLogRpcHandler({ service });
+  const { call, tokenForProject } = actionHarness({ services: { sessions: service } });
+  const tokenA = tokenForProject(PROJECT_A);
+  const tokenB = tokenForProject(PROJECT_B);
 
-  const denied = await handler('session/close', { sessionId: idB, projectKey: PROJECT_A }, undefined, {});
+  const denied = await call('sessions.close', { sessionId: idB }, { token: tokenA });
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, 'session/not-found');
   assert.equal(
@@ -473,7 +471,7 @@ test('project scope: RPC close cannot close an SSH terminal of another project',
     'close is a shared entry, so the SSH half must be isolated too',
   );
 
-  const allowed = await handler('session/close', { sessionId: idB, projectKey: PROJECT_B }, undefined, {});
+  const allowed = await call('sessions.close', { sessionId: idB }, { token: tokenB });
   assert.equal(allowed.ok, true);
 
   await service.dispose();
@@ -506,7 +504,7 @@ test('project scope: wait-online lands the new session in the caller project', a
   const exec = { session: { id: 'dsh-a' } };
 
   const first = await tool.execute(
-    { action: 'wait-online', presencePolicy: 'intermittent', stableId: 'stable-a' },
+    { action: 'wait-online', stableId: 'stable-a' },
     exec,
   );
   assert.equal(first.ok, true);
@@ -525,7 +523,7 @@ test('project scope: wait-online lands the new session in the caller project', a
   assert.equal(written.ok, true, 'write can reach the session wait-online just opened');
 
   const second = await tool.execute(
-    { action: 'wait-online', presencePolicy: 'intermittent', stableId: 'stable-a' },
+    { action: 'wait-online', stableId: 'stable-a' },
     exec,
   );
   assert.equal(second.created, false, 'a second wait-online reuses the session instead of opening another');
@@ -537,8 +535,9 @@ test('project scope: wait-online lands the new session in the caller project', a
 
 test('project scope: flashing picks the session of the caller project', async () => {
   const { service, events } = createSerialService();
-  await openSerialIn(service, PROJECT_A, 'COM1');
+  const a = await openSerialIn(service, PROJECT_A, 'COM1');
   await openSerialIn(service, PROJECT_B, 'COM2');
+  const idA = a.getInfo().id;
   const calls = [];
   const tool = createSerialFlashTool({
     service,
@@ -550,16 +549,20 @@ test('project scope: flashing picks the session of the caller project', async ()
     resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
   });
 
-  const result = await tool.execute({ action: 'probe' }, { projectKey: PROJECT_A });
-  assert.equal(result.ok, true);
+  const result = await tool.execute({ action: 'probe', sessionId: idA, portPath: 'COM1' }, { scope: scopeOf(PROJECT_A) });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
   assert.equal(result.port, 'COM1');
   assert.deepEqual(calls.map((call) => call.args[call.args.indexOf('--port') + 1]), ['COM1']);
-  assert.ok(events.includes('suspend:serial-1'), 'the window opened on the caller project session');
+  assert.ok(events.includes(`suspend:${idA}`), 'the window opened on the caller project session');
   assert.ok(!events.includes('suspend:serial-2'), 'the other project session was never touched');
 
-  const blocked = await tool.execute({ action: 'probe' }, { projectKey: 'project-c' });
+  const blocked = await tool.execute({ action: 'probe', sessionId: idA }, { scope: scopeOf('project-c') });
   assert.equal(blocked.ok, false);
   assert.equal(blocked.error.code, 'session/not-found', 'no silent stand-in from another project');
+
+  const noId = await tool.execute({ action: 'probe' }, { scope: scopeOf(PROJECT_A) });
+  assert.equal(noId.ok, false);
+  assert.equal(noId.error.code, 'flash/session-required', 'no implicit latest-session selection');
 
   await service.dispose();
 });

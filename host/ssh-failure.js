@@ -6,9 +6,9 @@
  * failures through this module so the Client sees one vocabulary.
  *
  * The `ssh2` side used to emit `ssh/authentication-failed` and
- * `ssh/connect-failed`. Neither appears in the Client's error table
- * (`client.js`), so a rejected password on the bootstrap or PTY path rendered
- * as the generic "connection failed" banner — exactly what PRD「Error Taxonomy」
+ * `ssh/connect-failed`. Neither was in the old client's error table, so
+ * a rejected password on the bootstrap or PTY path rendered as the generic
+ * "connection failed" banner — exactly what PRD「Error Taxonomy」
  * forbids.
  *
  * This module owns the classifier and returns codes from the one vocabulary

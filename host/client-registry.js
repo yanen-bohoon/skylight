@@ -202,7 +202,14 @@ export class ClientRegistry {
       // 与绑定值必须逐字一致（大小写不同就是另一个项目键）；root 没有绑定项目，无需比。
       if (scope.level === 'project' && asked.trim() !== scope.projectKey) throw refuse('projectKey', asked);
     }
-    return { scope, record: this.#byToken.get(token)?.record ?? null };
+    const entry = this.#byToken.get(token) ?? null;
+    return {
+      scope,
+      record: entry?.record ?? null,
+      // 可信主体标识：同一项目下两把不同令牌必须能区分（幂等缓存按主体隔离）；
+      // root token 没有登记记录，clientId 为 null，由身份种类/actor 区分。
+      clientId: entry?.clientId ?? null,
+    };
   }
 }
 

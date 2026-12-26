@@ -81,11 +81,13 @@ export async function recordGuardBlock(ctx, { action, sessionId, rule, command }
   if (rule === null || typeof rule !== 'object' || typeof rule.id !== 'string' || rule.id === '') return null;
   const audit = ctx?.services?.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return null;
+  const display = ctx.client !== null && typeof ctx.client === 'object' ? ctx.client : {};
   return audit.recordBestEffort({
     client: {
-      kind: ctx.client.kind,
-      pid: Number.isInteger(ctx.client.pid) ? ctx.client.pid : process.pid,
-      ...typeof ctx.client.name === 'string' && ctx.client.name.trim() !== '' ? { name: ctx.client.name } : {},
+      // F1：actor 来自验证后的身份，展示用 name/pid 仍可来自请求体。
+      kind: ctx.identity.kind,
+      pid: Number.isInteger(display.pid) ? display.pid : process.pid,
+      ...typeof display.name === 'string' && display.name.trim() !== '' ? { name: display.name } : {},
     },
     sessionId,
     sessionType: 'ssh',

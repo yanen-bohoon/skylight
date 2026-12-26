@@ -1,14 +1,6 @@
-import fs from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-
-// Never touch the live plugin discovery file when apply() starts the CLI bridge.
-process.env.DSH_SERIAL_CLI_DISCOVERY_FILE = path.join(os.tmpdir(), `dsh-serial-log-cli-test-${process.pid}-ssh-tool.test.json`);
-process.on('exit', () => { try { fs.rmSync(process.env.DSH_SERIAL_CLI_DISCOVERY_FILE, { force: true }); } catch {} });
-
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createSshTerminalTool, registerSshTerminalTool } from '../host/ssh-tool.js';
+import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { resolveScope } from '../host/project-scope.js';
 
 class FakeSshTerminalSession {
@@ -287,6 +279,8 @@ test('ssh_terminal open: forwards only supplied options plus the caller scope an
     host: 'example.com',
     user: 'alice',
     channel: 'tool',
+    // 工具提交的来源名落进会话投影（壳里徽标显示 dsh，而不是 ai）。
+    agent: 'dsh',
     scope,
   }]);
   assert.deepEqual(minimal.session, {
@@ -319,6 +313,7 @@ test('ssh_terminal open: forwards only supplied options plus the caller scope an
     cols: 100,
     rows: 40,
     channel: 'tool',
+    agent: 'dsh',
     scope,
   }]);
 });
@@ -727,83 +722,4 @@ test('ssh_terminal: session actions fail clearly without a service or session', 
   const list = await tool.execute({ action: 'list' }, {});
   assert.deepEqual(list.sessions, []);
   assert.equal(list.total, 0);
-});
-
-test('index.js registers the ssh_terminal tool through the optional tools service', async () => {
-  const mod = await import('../index.js');
-  const registered = [];
-  const labels = [];
-  const effect = (callback, label) => {
-    labels.push(label);
-    const disposer = callback();
-    return typeof disposer === 'function' ? disposer : () => {};
-  };
-  const ctx = {
-    effect,
-    inject(names, callback) {
-      if (!Array.isArray(names) || !names.includes('tools')) return;
-      callback({
-        effect,
-        tools: {
-          register(tool) {
-            registered.push(tool.name);
-            return () => {};
-          },
-        },
-      });
-    },
-    connection: {
-      fetch: {
-        register() {
-          return () => {};
-        },
-      },
-      admitConnection() {
-        return { peer: { id: 'test-peer' }, release: () => {} };
-      },
-    },
-    webServer: {
-      registerUpgrade() {
-        return () => {};
-      },
-    },
-  };
-
-  mod.apply(ctx);
-
-  assert.ok(registered.includes('ssh_terminal'), 'the Host plugin must register ssh_terminal');
-  assert.ok(registered.includes('serial_log'));
-  assert.ok(registered.includes('serial_session'));
-  assert.ok(registered.includes('serial_flash'));
-  assert.ok(labels.includes('serial-log: ssh tool'));
-});
-
-test('ssh_terminal registration uses the optional tools service and the expected effect label', () => {
-  let registered = null;
-  let effectLabel = null;
-  const toolsCtx = {
-    effect(callback, label) {
-      effectLabel = label;
-      return callback();
-    },
-    tools: {
-      register(tool) {
-        registered = tool;
-        return () => {};
-      },
-    },
-  };
-  const ctx = {
-    inject(names, callback) {
-      assert.deepEqual(names, ['tools']);
-      callback(toolsCtx);
-    },
-  };
-
-  registerSshTerminalTool(ctx, { service: createFakeService() });
-
-  assert.equal(registered.name, 'ssh_terminal');
-  assert.equal(effectLabel, 'serial-log: ssh tool');
-  assert.doesNotThrow(() => registerSshTerminalTool({ inject() {} }, {}));
-  assert.doesNotThrow(() => registerSshTerminalTool({}, {}));
 });

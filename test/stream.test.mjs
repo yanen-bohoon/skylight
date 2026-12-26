@@ -155,6 +155,7 @@ test('stream: registers the exact upgrade path and bridges session frames to the
       streamSeq: 2,
       streamLines: 1,
       streamDroppedFrames: 0,
+      streamDroppedControlFrames: 0,
       streamDroppedLines: 0,
     },
   );

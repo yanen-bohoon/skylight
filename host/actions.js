@@ -1,5 +1,5 @@
 /**
- * 动作面（§4.4 的 39 个动作）：`action 名 → 参数表 + 处理器`，一共一张登记表。
+ * 动作面（§4.4 的 41 个动作）：`action 名 → 参数表 + 处理器`，一共一张登记表。
  *
  * **动作名一个都不在本文件里写出来**（G4）：登记表的键是短字母，名字按下标与 `ACTION_LIST`
  * 对齐（`ACTION_NAMES.HOST[0]` …）。这一条是刻意的——`host/actions.js` 里出现任何动作名字面量，
@@ -27,16 +27,22 @@ import {
   CLIENT_KINDS,
   PROTOCOL_VERSION,
   SCOPE_REQUIRED_CODE,
+  SERIAL_RAW_READ_MODES,
+  SERIAL_READ_INCLUDE_VALUES,
   TIMEOUTS,
   VALIDATION_FAILED_CODE,
+  operationDeadlineMs,
 } from './protocol.js';
 import {
   isSafeLogSegment,
   logSessionBaseName,
   MAX_LOG_READ_BYTES,
 } from './log-archive.js';
+import { MAX_RAW_READ_BYTES } from './raw-log.js';
 import {
   ERROR_CODE_FAMILIES,
+  cancelledResult,
+  deadlineExceededResult,
   errorDetails,
   errorMessage,
   failure,
@@ -45,17 +51,30 @@ import {
   sessionInfo,
   sessionStats,
   SSH_TERMINAL_CODE_FAMILIES,
+  OPERATION_IN_PROGRESS_CODE,
+  OPERATION_MISMATCH_CODE,
+  OPERATION_RESULT_UNAVAILABLE_CODE,
 } from './operation-result.js';
+import {
+  OPERATION_BEGIN,
+  OPERATION_CANCEL_REASONS,
+  OPERATION_POLICIES,
+  createOperationRegistry,
+  operationDigest,
+} from './operation-registry.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
-// 字段级契约跟着 flash-tool 走（§4.4 C）：动作层读它的 PARAMETERS，不另写一张表。
-import { PARAMETERS as FLASH_PARAMETERS } from './flash-tool.js';
+// 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
+import { FLASH_PARAMETERS } from './flash-parameters.js';
+import { lineEventOf, PRESENCE_EVENT_TYPES, SERIAL_WAIT_EVENT_TYPES } from './serial-event.js';
 import { checkTransition, closingState } from './session-state.js';
 import { normalizeSshOptions } from './ssh-options.js';
 import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './terminal-wait.js';
-import { entryVisible, GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
+import { entryVisible, resolveProjectKey } from './project-scope.js';
+import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
 import { decodeWriteData } from './write-data.js';
 import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
+import { resolveClientIdentity } from './client-identity.js';
 // 屏幕快照的形状只有一个实现（§4.4 D / M11）：动作面复用工具面的 `screenPayload`。
 import { screenPayload } from './ssh-tool.js';
 import {
@@ -65,11 +84,19 @@ import {
   GUARD_BLOCKED_CODE,
   GUARD_HINT,
 } from './ssh-guard-audit.js';
+// 批次 1A：Host 内部动作（devices.*/runs.*）。它们不在 41 个公开动作里，也不进 MCP；
+// 只经 dispatchInternal 走同一套令牌/参数/信封管线。
+import { INTERNAL_ACTION_PARAMS, INTERNAL_ROWS } from './device-actions.js';
+// F7：能力声明装配表。驱动声明参数表与处理器，本文件只把行挂到 protocol.js 的名字上。
+import { DRIVER_REGISTRY } from './driver-catalog.js';
+// v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 41 个公开动作。
+import { DEBUG_ROWS } from './debug-tool-actions.js';
+import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 
-/** 这 39 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
+/** 这 41 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
 const INTERNAL = 'host/internal';
 
 /** §4.4 F：`main` 的 `profileServiceErrorCode()` 用同一根粗前缀（陷阱一）。 */
@@ -83,6 +110,70 @@ const TOKEN_SHAPE = new RegExp(`^[A-Za-z0-9_-]{${TOKEN_LENGTH}}$`);
 
 /** 授权点只可能给这两种码：令牌不对（`host/unauthorized`）与越权（`session/scope-required`）。 */
 const AUTHORIZE_ERROR_PREFIXES = Object.freeze(['host/unauthorized', SCOPE_REQUIRED_CODE]);
+
+/**
+ * F2：取消策略按操作类别定，而不是"一刀切 abort"。
+ *
+ * - `serial.flash` 第二阶段起按可中止处理：执行中取消必须中止信号，由烧录工具回收 esptool
+ *   进程树并在结果里明确 `executed:true, outcome:"unknown"`（绝不自动重试）；执行前取消
+ *   是 `not-executed`，执行后取消只停等恢复/日志、不改写执行与校验结果。工具结果自带
+ *   `executed` 时 `finalResultOf` 原样保留，不再被统一折成无上下文的取消信封；
+ * - `host.shutdown`：关闭流程有自己的 60s 预算与落盘收尾，调用方断连不改变它。
+ *
+ * 其余动作（等待、读取、端口枚举、SSH exec/wait…）都用同一个可中止信号，取消后由分派器
+ * 统一折成 `session/aborted`。名字按 `ACTION_NAMES` 的下标取，不在本文件重写动作名（G4）。
+ *
+ * v2.0 五工具也列入 FINISH：capture 的清理路径必须在取消/断连时仍完成恢复并如实报
+ * `restore_failed`；若让分派器把它折成 `session/aborted`，恢复失败这一事实就被盖掉了。
+ */
+const FINISH_OPERATION_ACTIONS = Object.freeze([
+  ACTION_NAMES.HOST[1],
+  ...DEBUG_ACTION_LIST,
+]);
+
+const operationPolicyOf = (action) => (FINISH_OPERATION_ACTIONS.includes(action)
+  ? OPERATION_POLICIES.FINISH
+  : OPERATION_POLICIES.ABORTABLE);
+
+/**
+ * 操作的归属键：作用域 + 验证后的身份。
+ *
+ * 请求号是调用方给的，不能让另一个项目/另一种身份拿同一个号查回别人的结果；归属不同
+ * 一律按"参数变化"拒绝（`session/validation-failed`），连"是否存在"都不透露。
+ */
+function operationOwnerOf(scope, identity) {
+  return [
+    scope?.level ?? '',
+    scope?.level === 'project' ? (scope?.projectKey ?? '') : '',
+    identity?.kind ?? '',
+    identity?.actor ?? '',
+  ].join('\u0000');
+}
+
+/** 调用方期限：没给就是按请求参数动态计算的总期限；给得过大按主机上限截断（回环连接，时钟域相同）。 */
+function operationDeadlineOf(value, now, params = {}) {
+  const limit = now() + TIMEOUTS.RPC_DEADLINE_MAX_MS;
+  if (!Number.isFinite(value)) return now() + operationDeadlineMs(params);
+  return Math.min(value, limit);
+}
+
+/**
+ * 取消/期限只在**处理器自己没成功**时覆盖结果：
+ * - 处理器返回成功 = 工作真的做完了，不能因为调用方先走就谎报"已取消"；
+ * - 处理器返回失败 + 取消意图 = 调用方无法区分"被取消"与"真失败"，统一报取消终态。
+ * `finish` 类操作不覆盖：它在安全点自己收尾，结果就是驱动给的那个。
+ */
+function finalResultOf(operation, result) {
+  if (operation.policy === OPERATION_POLICIES.FINISH) return result;
+  // 烧录等四轴结果：工具自己已经把 executed/outcome 写清楚（含执行中取消 -> unknown），
+  // 分派器不能再用通用取消信封覆盖它，否则「已执行」会被改写成「未执行」。
+  if (result !== null && typeof result === 'object' && typeof result.executed === 'boolean') return result;
+  if (operation.cancelRequested !== true || result?.ok === true) return result;
+  if (operation.deadlineExceeded === true) {
+    return deadlineExceededResult({ operationId: operation.id, deadlineAt: operation.deadlineAt });
+  }
+  return cancelledResult({ operationId: operation.id, reason: operation.cancelReason ?? OPERATION_CANCEL_REASONS.CALLER });
+}
 
 /* ─────────────────────────── 参数表的小工具 ─────────────────────────── */
 
@@ -130,7 +221,9 @@ const writeParams = () => ({
   },
   encoding: (p) => {
     if (p.encoding === undefined || p.encoding === null) return null;
-    const decoded = decodeWriteData({ data: 'x', encoding: p.encoding });
+    // 只验编码名：用字节数组（encoding 对数组无意义）调用同一个解码器，避免拿 'x' 当
+    // 样本把合法的 hex/base64 编码误判成数据错。
+    const decoded = decodeWriteData({ data: [0], encoding: p.encoding });
     return decoded.ok ? null : decoded.message;
   },
 });
@@ -290,7 +383,7 @@ function profileValues(ctx) {
   return values;
 }
 
-/* ─────────────────────────── 39 个动作的参数表 ─────────────────────────── */
+/* ─────────────────────────── 41 个动作的参数表 ─────────────────────────── */
 
 /** `serial.open` 的每个字段都过同一套词汇表（`parseSerialOpenOptions`，一个字段都不改）。 */
 const serialOpenProblem = (params) => {
@@ -319,8 +412,34 @@ const openNameProblem = (value) => {
  * 每个动作只写一份：`ACTION_PARAMS[action]` 就是分派器入口用的那一张，不另建副本。
  * 参数名拼写、必填/可选的界线都以这张表为准（C7 的表驱动测试逐行核对 §4.4）。
  */
+const TIMELINE_MAX_REPORT_DEVICES = 8;
+const timelineTimeProblem = (value, label) => {
+  if (value === undefined) return null;
+  if (Number.isInteger(value) && value >= 0) return null;
+  if (typeof value === 'string' && value.trim() !== '' && !Number.isNaN(Date.parse(value))) return null;
+  return `${label} 必须是 ISO 时间或非负毫秒整数`;
+};
 const P_HOST_STATUS = {
   scope: (p) => hintProblem(p?.scope),
+  deviceId: (p) => (p?.deviceId === undefined ? null : nonEmptyString(p.deviceId, 'deviceId')),
+  stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
+  stableIds: (p) => {
+    if (p?.stableIds === undefined) return null;
+    if (!Array.isArray(p.stableIds) || p.stableIds.length < 1 || p.stableIds.length > TIMELINE_MAX_REPORT_DEVICES) {
+      return `stableIds 必须是 1–${TIMELINE_MAX_REPORT_DEVICES} 个非空字符串`;
+    }
+    return p.stableIds.every((item) => typeof item === 'string' && item.trim() !== '')
+      ? null
+      : 'stableIds 必须是 1–8 个非空字符串';
+  },
+  from: (p) => timelineTimeProblem(p?.from, 'from'),
+  to: (p) => timelineTimeProblem(p?.to, 'to'),
+  sinceSeq: (p) => (p?.sinceSeq === undefined || (Number.isInteger(p.sinceSeq) && p.sinceSeq >= 0)
+    ? null
+    : 'sinceSeq 必须是非负整数'),
+  sinceCursor: (p) => (p?.sinceCursor === undefined || (Number.isInteger(p.sinceCursor) && p.sinceCursor >= 0)
+    ? null
+    : 'sinceCursor 必须是非负整数'),
 };
 const P_HOST_SHUTDOWN = {
   reason: (p) => optionalString(p?.reason, 'reason'),
@@ -364,11 +483,9 @@ const P_SERIAL_OPEN = {
   rts: () => serialOpenProblem,
   dtr: () => serialOpenProblem,
   stableId: () => serialOpenProblem,
-  presencePolicy: () => serialOpenProblem,
   absenceTimeoutMs: () => serialOpenProblem,
   waitForDeviceMs: () => serialOpenProblem,
   reconnectDelaysMs: () => serialOpenProblem,
-  autoReconnect: () => serialOpenProblem,
   maxLines: () => serialOpenProblem,
   maxBytes: () => serialOpenProblem,
   // §3.5：打开时的 `name` 可选，空串/纯空白 = 缺省（由主机填兜底名）。
@@ -380,11 +497,19 @@ const P_SERIAL_READ = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
   cursor: (p) => optionalInteger(p?.cursor, 'cursor'),
   maxBytes: (p) => optionalInteger(p?.maxBytes, 'maxBytes'),
-  maxLines: (p) => optionalInteger(p?.maxLines, 'maxLines'),
+  offsetBytes: (p) => (p?.offsetBytes === undefined || (Number.isInteger(p.offsetBytes) && p.offsetBytes >= 0)
+    ? null
+    : 'offsetBytes 必须是非负整数'),
+  maxLines: (p) => (p?.maxLines === undefined || (Number.isInteger(p.maxLines) && p.maxLines > 0)
+    ? null
+    : 'maxLines 必须是正整数'),
   waitMs: (p) => (p?.waitMs === undefined
     || (Number.isInteger(p.waitMs) && p.waitMs >= 0 && p.waitMs <= TIMEOUTS.SERIAL_READ_WAIT_MAX_MS)
     ? null
     : `waitMs 必须是不超过 ${TIMEOUTS.SERIAL_READ_WAIT_MAX_MS} 的非负整数`),
+  include: (p) => (p?.include === undefined || SERIAL_READ_INCLUDE_VALUES.includes(p.include)
+    ? null
+    : `include 必须是 ${SERIAL_READ_INCLUDE_VALUES.join('/')} 之一`),
 };
 const P_SERIAL_SNAPSHOT = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
@@ -402,13 +527,23 @@ const P_SERIAL_SNAPSHOT = {
 const P_SERIAL_FLASH = {
   action: () => null,
   portPath: () => null,
+  sessionId: () => null,
+  stableId: () => null,
   firmwarePath: () => null,
   offset: () => null,
+  format: () => null,
+  dryRun: () => null,
+  sha256: () => null,
+  expectedSha256: () => null,
   expectedChip: () => null,
   baudRate: () => null,
   verify: () => null,
   timeoutMs: () => null,
   waitForDeviceMs: () => null,
+  resetAfter: () => null,
+  bootLogMs: () => null,
+  resetTimeoutMs: () => null,
+  resumeTimeoutMs: () => null,
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -420,6 +555,53 @@ for (const name of Object.keys(FLASH_PARAMETERS.properties)) {
     throw new TypeError(`host/actions.js 的 serial.flash 参数表漏了 PARAMETERS 的字段 ${name}`);
   }
 }
+
+/** `serial.wait`：全部可选；sessionId/stableId 的二选一由处理器与工具层各自校验。 */
+const P_SERIAL_WAIT = {
+  sessionId: (p) => (p?.sessionId === undefined ? null : nonEmptyString(p.sessionId, 'sessionId')),
+  stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
+  event: (p) => (p?.event === undefined || SERIAL_WAIT_EVENT_TYPES.includes(p.event)
+    ? null
+    : `event 必须是 ${SERIAL_WAIT_EVENT_TYPES.join('/')} 之一`),
+  afterCursor: (p) => (p?.afterCursor === undefined || (Number.isInteger(p.afterCursor) && p.afterCursor >= 0)
+    ? null
+    : 'afterCursor 必须是非负整数'),
+  timeoutMs: (p) => (p?.timeoutMs === undefined
+    || (Number.isInteger(p.timeoutMs) && p.timeoutMs >= 1 && p.timeoutMs <= 60000)
+    ? null
+    : 'timeoutMs 必须是 1–60000 的整数'),
+  match: (p) => {
+    if (p?.match === undefined) return null;
+    if (!isPlainObject(p.match)) return 'match 必须是对象';
+    const keys = Object.keys(p.match);
+    if (keys.some((key) => key !== 'contains')) return 'match 只接受 contains';
+    const contains = p.match.contains;
+    if (typeof contains !== 'string' || contains.length < 1 || contains.length > 128) {
+      return 'match.contains 必须是 1–128 字符的字符串';
+    }
+    return null;
+  },
+};
+
+/**
+ * `serial.raw.read`（§4.4 C）：`byteOffset` 是 `raw.bin` 的**文件偏移**（不是逻辑流偏移），
+ * `maxBytes` 上限与 `MAX_RAW_READ_BYTES` 同源；缺省值由归档层给（64 KiB）。
+ * `mode` 缺省 `base64`（旧行为）；显式 `file` 才回宿主路径，见归档层 `readRaw`。
+ */
+const P_SERIAL_RAW_READ = {
+  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  byteOffset: (p) => (p?.byteOffset === undefined
+    || (Number.isInteger(p.byteOffset) && p.byteOffset >= 0)
+    ? null
+    : 'byteOffset 必须是非负整数'),
+  maxBytes: (p) => (p?.maxBytes === undefined
+    || (Number.isInteger(p.maxBytes) && p.maxBytes >= 1 && p.maxBytes <= MAX_RAW_READ_BYTES)
+    ? null
+    : `maxBytes 必须是 1–${MAX_RAW_READ_BYTES} 的整数`),
+  mode: (p) => (p?.mode === undefined || SERIAL_RAW_READ_MODES.includes(p.mode)
+    ? null
+    : `mode 必须是 ${SERIAL_RAW_READ_MODES.join('/')} 之一`),
+};
 
 /**
  * `ssh.open`：直连要 `host` + `user`；给了 `profileId` 时连接字段由档案补。
@@ -529,8 +711,7 @@ const P_SSH_ARCHIVE_NOW = {
   sessionId: (p) => sessionIdProblem(p?.sessionId),
 };
 
-// F 表：字段名照抄 `main:host/rpc.js` 的 validate*Payload。
-const P_PORTS_LIST = {};
+// F 表：字段名照抄已删除的旧扁平 RPC（`host/rpc.js`）的 validate*Payload。
 const P_SSH_PROFILES_LIST = {
   projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
 };
@@ -612,6 +793,8 @@ const ROWS_SERIAL = [
   { P: P_SERIAL_READ, needsObject: true, run: runSerialRead },
   { P: P_SERIAL_SNAPSHOT, needsObject: true, run: runSerialSnapshot },
   { P: P_SERIAL_FLASH, needsObject: true, run: runSerialFlash },
+  { P: P_SERIAL_WAIT, needsObject: true, run: runSerialWait },
+  { P: P_SERIAL_RAW_READ, needsObject: true, run: runSerialRawRead },
 ];
 
 const ROWS_SSH = [
@@ -634,8 +817,21 @@ const ROWS_LOGS = [
   { P: P_SSH_ARCHIVE_NOW, needsObject: true, run: runSshArchiveNow },
 ];
 
+/**
+ * 能力声明提供的动作行（F7）：`P` 与 `run` 都来自 `host/drivers/` 的 `defineCapability`，
+ * 本文件只负责把行挂到 `protocol.js` 的动作名上。声明缺席或名字对不上就在模块加载期
+ * 抛错——不会让一个动作悄悄落到 `host/internal`。
+ */
+const capabilityRow = (action) => {
+  const row = DRIVER_REGISTRY.actionRowFor(action);
+  if (row === null) throw new TypeError(`host/actions.js: 能力声明里没有动作 ${action} 的登记行`);
+  if (row.action !== action) throw new TypeError(`host/actions.js: 能力声明的动作 ${row.action} 与登记名 ${action} 不一致`);
+  return row;
+};
+
 const ROWS_RETIRED = [
-  { P: P_PORTS_LIST, needsObject: true, run: runPortsList },
+  // F7 迁移：端口列表改由 `host/drivers/serial-port-catalog.js` 的能力声明提供。
+  capabilityRow(ACTION_NAMES.RETIRED[0]),
   { P: P_SSH_PROFILES_LIST, needsObject: true, run: runProfilesList },
   { P: P_SSH_PROFILES_CREATE, needsObject: true, run: (ctx) => profileCall(ctx, 'create', 'profile') },
   { P: P_SSH_PROFILES_UPDATE, needsObject: true, run: (ctx) => profileCall(ctx, 'update', 'profile') },
@@ -666,8 +862,68 @@ if (BOUND.length !== ACTION_LIST.length) {
   throw new TypeError(`host/actions.js 的登记表有 ${BOUND.length} 行，protocol.js 有 ${ACTION_LIST.length} 个动作`);
 }
 
-/** 39 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
+/**
+ * Host 内部动作（批次 1A）：名字不在 `ACTION_LIST` 里，也不对 MCP 公开。
+ *
+ * 与公开动作共用分派器（令牌 → 参数 → 作用域 → 处理器 → 信封），但只有显式调用
+ * `dispatchInternal()` 才可达；`dispatch()` 的登记表仍恰好是 41 个公开动作。
+ */
+const INTERNAL_BOUND = new Map(INTERNAL_ROWS.map((row) => [row.action, row]));
+
+for (const action of INTERNAL_BOUND.keys()) {
+  if (ACTION_LIST.includes(action)) {
+    throw new TypeError(`内部动作 ${action} 不能同时出现在公开动作表里`);
+  }
+}
+if (INTERNAL_BOUND.size !== INTERNAL_ROWS.length) {
+  throw new TypeError('host/device-actions.js 的内部动作名重复');
+}
+
+/**
+ * 壳专用能力（阶段 4）：F7 能力声明里 `action: null`、`entries: ['shell']` 的能力。
+ *
+ * 它们不是公开动作（`dispatch()` 的 41 张表不变），也不在 `dispatchInternal()` 里；
+ * `host/host-server.js` 的 `/rpc` 在**解析完请求体后**按名字选择这条分派口，令牌/参数/
+ * 作用域/身份/信封仍走同一个 `runRequest`。运行期授权由能力自带的
+ * `requires: { humanTerminalInput: true }` 判——只有 root token + 已验证的 shell
+ * 身份拿得到这项人类能力；其余身份统一 `host/unauthorized`。
+ */
+const SHELL_BOUND = new Map();
+for (const capability of DRIVER_REGISTRY.capabilities) {
+  if (capability.action !== null) continue;
+  if (!Array.isArray(capability.entries) || capability.entries.length !== 1 || capability.entries[0] !== 'shell') continue;
+  if (ACTION_LIST.includes(capability.name) || INTERNAL_BOUND.has(capability.name) || SHELL_BOUND.has(capability.name)) {
+    throw new TypeError(`壳能力 ${capability.name} 与公开/内部动作重名`);
+  }
+  SHELL_BOUND.set(capability.name, Object.freeze({
+    action: capability.name,
+    P: capability.params.checks,
+    needsObject: true,
+    run: (ctx) => DRIVER_REGISTRY.invoke(capability.name, ctx),
+  }));
+}
+
+/** 41 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
+
+/**
+ * 五工具动作面（v2.0）：五个独立 `debug.*` 动作，不并入 41 个公开动作。
+ *
+ * 它与壳能力一样只多一条**选路**，不是第二套授权：`host-server` 的 `/rpc` 与 `/mcp`
+ * 选到这条路后仍调用同一个 `runRequest`（令牌、参数、作用域、身份、操作登记不变）。
+ */
+const DEBUG_BOUND = new Map(DEBUG_ROWS.map((row) => [row.action, Object.freeze(row)]));
+for (const action of DEBUG_BOUND.keys()) {
+  if (ACTION_LIST.includes(action) || INTERNAL_BOUND.has(action) || SHELL_BOUND.has(action)) {
+    throw new TypeError(`五工具动作 ${action} 与公开/内部/壳动作重名`);
+  }
+}
+if (DEBUG_BOUND.size !== DEBUG_ACTION_LIST.length) {
+  throw new TypeError('五工具动作名重复或缺失');
+}
+
+/** 五工具动作的冻结参数表（仅供阅读/测试；不在 41 个公开动作表里）。 */
+export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
 
 /**
  * 处理器名册：登记表的 `run:` 与实现之间只这一层。
@@ -686,6 +942,8 @@ const HANDLER_NAMES = Object.freeze({
   runSerialRead,
   runSerialSnapshot,
   runSerialFlash,
+  runSerialWait,
+  runSerialRawRead,
   runSshOpen,
   runSshWrite,
   runSshExec,
@@ -698,7 +956,6 @@ const HANDLER_NAMES = Object.freeze({
   runLogsPrune,
   runSshArchiveGet,
   runSshArchiveNow,
-  runPortsList,
   runGuardGet,
   runGuardSet,
 });
@@ -713,10 +970,17 @@ const HANDLER_NAMES = Object.freeze({
 
 /** `host.shutdown`：动作面只是 S2 的入口，关闭流程仍由组合根注入的 `shutdown` 跑（U5）。 */
 function runHostShutdown(ctx) {
+  // F1：人机守卫只认验证后的能力（root + shell），不认 body.client.kind。
+  if (ctx.capabilities?.shutdownHost !== true) return failure('host/human-only', '只有人能关闭主机');
   const shutdown = ctx.bindings.shutdown;
   // 没装配关闭流程 = 主机内部问题（不是"关机中"，也不是参数错）：如实报 host/internal。
   if (typeof shutdown !== 'function') return failure(INTERNAL, '主机的关闭流程尚未装配');
-  return shutdown({ client: ctx.client, reason: ctx.params.reason });
+  return shutdown({
+    identity: ctx.identity,
+    capability: ctx.capabilities,
+    client: ctx.client,
+    reason: ctx.params.reason,
+  });
 }
 
 /** `host.window.show`：只登记"该起一个壳"，真正 spawn 由组合根注入（30s 去抖在那边，§4.4 A）。 */
@@ -868,8 +1132,9 @@ async function runSessionsClose(ctx) {
     if (closed === false) return notFound(sessionId);
     return ok({ sessionId, closed: true });
   } catch (error) {
-    // T11 / T11b 的事件已由服务发过；这里只把码原样交回（`session/close-timeout` 等不变）。
-    return failure(serviceErrorCode(error, 'session/close-failed', ERROR_CODE_FAMILIES.session), errorMessage(error));
+    // T11 / T11b 的事件已由服务发过；码、中文可读文案与 details.cause 都走共享包装（与
+    // serial.write 等动作同一份），CLI 出口才拿得到和其它面一致的那句话。
+    return serviceFailure(error, 'session/close-failed', ERROR_CODE_FAMILIES.session);
   }
 }
 
@@ -924,13 +1189,21 @@ async function runSerialOpen(ctx) {
     return failure('session/open-failed', 'No serial session service is available');
   }
   try {
+    // 项目级令牌永远以自己的项目为准（K3）；全局令牌（壳）允许请求显式选项目，
+    // 这是新建会话卡“项目 / 不分组”的唯一落点，不改动作名与参数契约。
+    const requestedProjectKey = typeof ctx.params.projectKey === 'string' ? ctx.params.projectKey.trim() : '';
     const session = await service.open({
       ...parsed.options,
-      channel: channelOf(ctx.client.kind),
+      channel: channelOf(ctx.identity.kind),
       // K3：project / agent 来自令牌记录，不从 params 取。
-      ...ctx.scope.level === 'project' ? { projectKey: ctx.scope.projectKey } : {},
+      ...ctx.scope.level === 'project'
+        ? { projectKey: ctx.scope.projectKey }
+        : (requestedProjectKey === '' ? {} : { projectKey: requestedProjectKey }),
       ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
+      // 冲突判定必须与调用方可见范围一致：否则“看不见、也关不掉”的旧会话会
+      // 把新打开挡在 already-active 上（串口同一端口本来就是互斥的资源）。
+      scope: ctx.scope,
     });
     // T1/T2 **不在这里发**：`SerialLogService.open` 在 `session.open()` 成功之后、按同一份
     // 投影依次发 `session.opening` / `session.opened`（`#announceOpened`）。handler 补发就是
@@ -967,8 +1240,39 @@ async function runSerialWrite(ctx) {
  * （开流以来累计）与快照窗口的行数。旧实现拿窗口内下标当行号，缓冲一滚动游标就整体倒退，
  * 这里改成只信账本，不在动作层另数一遍行。
  */
-async function runSerialRead(ctx) {
-  const { sessionId, cursor, maxBytes, maxLines, waitMs } = ctx.params;
+/** 按 UTF-8 字符边界把文本截到不超过 `maxBytes` 字节（不会切出半个多字节字符）。 */
+function truncateUtf8ToBytes(text, maxBytes) {
+  const bytes = Buffer.from(text, 'utf8');
+  if (bytes.length <= maxBytes) return text;
+  let end = Math.max(0, Math.floor(maxBytes));
+  // 若切点落在多字节字符的续字节上，回退到该字符的首字节之前。
+  while (end > 0 && end < bytes.length && (bytes[end] & 0xC0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
+}
+
+const SERIAL_READ_DEFAULT_MAX_BYTES = 8192;
+
+export async function runSerialRead(ctx) {
+  const { sessionId, cursor, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  // 默认 maxBytes 与 schema/文档统一为 8192（活跃行模式与 offsetBytes 归档模式同口径）。
+  const maxBytes = ctx.params.maxBytes === undefined ? SERIAL_READ_DEFAULT_MAX_BYTES : ctx.params.maxBytes;
+  // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
+  if (offsetBytes !== undefined) {
+    const archive = ctx.services.logs?.archive;
+    if (archive === null || typeof archive?.read !== 'function') {
+      return failure('session/log-archive-unavailable', '日志归档不可用');
+    }
+    try {
+      return ok(await archive.read({
+        projectKey: projectKeyOf(ctx),
+        sessionId,
+        offsetBytes,
+        ...(maxBytes === undefined ? {} : { maxBytes }),
+      }));
+    } catch (error) {
+      return serviceFailure(error, 'logs/read-failed');
+    }
+  }
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = resolveSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
@@ -982,23 +1286,58 @@ async function runSerialRead(ctx) {
     const totalLines = Number.isInteger(stats?.totalLines) ? stats.totalLines : lines.length;
     const firstSeq = totalLines - lines.length + 1;
     const from = Number.isInteger(cursor) && cursor >= 1 ? cursor : 1;
-    const absolute = lines.map((line, index) => ({
-      text: typeof line?.text === 'string' ? line.text : String(line ?? ''),
-      seq: firstSeq + index,
-    }));
+    const absolute = lines.map((line, index) => {
+      const text = typeof line?.text === 'string' ? line.text : String(line ?? '');
+      return {
+        ...(line !== null && typeof line === 'object' ? line : {}),
+        text,
+        seq: firstSeq + index,
+      };
+    });
     const visible = absolute.filter((line) => line.seq >= from);
     const limited = maxLines === undefined ? visible : visible.slice(0, maxLines);
-    let text = limited.map((line) => line.text).join('\n');
-    if (Number.isInteger(maxBytes) && maxBytes > 0 && Buffer.byteLength(text, 'utf8') > maxBytes) {
-      text = Buffer.from(text, 'utf8').subarray(0, maxBytes).toString('utf8');
+
+    // maxBytes 是整行预算：换行计入字节；首行自身超预算时按 UTF-8 边界截断该行
+    // 并标记 truncated，保证调用方拿到 1 行且游标前进（剩余内容仍在会话缓冲/归档）。
+    let returned = limited;
+    if (Number.isInteger(maxBytes) && maxBytes > 0 && limited.length > 0) {
+      if (Buffer.byteLength(limited[0].text, 'utf8') > maxBytes) {
+        returned = [{
+          ...limited[0],
+          text: truncateUtf8ToBytes(limited[0].text, maxBytes),
+          truncated: true,
+        }];
+      } else {
+        let used = 0;
+        let count = 0;
+        for (const line of limited) {
+          const cost = Buffer.byteLength(line.text, 'utf8') + (count > 0 ? 1 : 0);
+          if (used + cost > maxBytes) break;
+          used += cost;
+          count += 1;
+        }
+        returned = limited.slice(0, count);
+      }
     }
+
+    const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+    const port = typeof info?.path === 'string'
+      ? info.path
+      : (typeof session.path === 'string' ? session.path : '');
+    const fallbackHostTime = ctx.now();
+    const events = returned.map((line) => lineEventOf(line, { port, fallbackHostTime }));
     return {
-      text,
-      nextCursor: limited.length === 0 ? from : limited[limited.length - 1].seq + 1,
-      lineCount: limited.length,
+      text: returned.map((line) => line.text).join('\n'),
+      nextCursor: returned.length === 0 ? from : returned[returned.length - 1].seq + 1,
+      lineCount: returned.length,
       totalLines,
       // 请求起点落在窗口之前的行数：被挤掉的那段如实报数，起点在窗口内就是 0。
       dropped: Math.max(0, firstSeq - from),
+      events,
+      // §4.4：raw 摘要与文本行同一条响应给；不可用时只有 available/reason。
+      raw: typeof session.getRawStatus === 'function'
+        ? session.getRawStatus()
+        : { available: false, reason: 'disabled' },
     };
   };
 
@@ -1007,6 +1346,10 @@ async function runSerialRead(ctx) {
   if (Number.isInteger(waitMs) && waitMs > 0 && value.lineCount === 0) {
     const deadline = startedAt + waitMs;
     while (ctx.now() < deadline) {
+      // F2：`serial.read` 的等待也是可取消的等待；不把"调用方已取消"拖到 waitMs 到点。
+      if (ctx.signal?.aborted === true) {
+        return cancelledResult({ operationId: ctx.operationId, reason: OPERATION_CANCEL_REASONS.CALLER });
+      }
       if (typeof session.getState === 'function' && ['disconnected', 'error'].includes(session.getState())) {
         return failure('session/aborted', `会话 ${sessionId} 在等待期间结束了`);
       }
@@ -1015,6 +1358,10 @@ async function runSerialRead(ctx) {
       if (value.lineCount > 0) break;
     }
   }
+  // `include` 只在出口裁剪：等待循环仍按完整结果推进，缺省 both 与旧回包逐字节相同。
+  // `events` 去掉顶层 text（events[].text 仍有每一行），`text` 去掉 events。
+  if (include === 'text') delete value.events;
+  else if (include === 'events') delete value.text;
   return ok(value);
 }
 
@@ -1044,17 +1391,132 @@ async function runSerialFlash(ctx) {
   }
   let result;
   try {
-    result = await tool.execute(ctx.params, {
+    // 作用域字段（projectKey/scope/agent）只用于授权与提示，绝不作为烧录参数下传；
+    // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
+    const { projectKey: _projectKey, scope: _scope, agent: _agent, ...flashParams } = ctx.params;
+    result = await tool.execute(flashParams, {
+      // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
       signal: ctx.signal,
+      // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
+      // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
+      operationId: ctx.operationId,
+      cancelRequested: ctx.cancelRequested,
     });
   } catch (error) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
     throw error;
   }
-  await recordFlashAudit(ctx, result);
+  await recordFlashAudit(ctx, result, result?.sessionId);
   return result;
+}
+
+/** 等待类失败保留服务层给出的完整 details（session/closed、cursor-expired 都要靠它）。 */
+function waitFailure(error, fallback) {
+  const code = serviceErrorCode(error, fallback);
+  const details = error?.details !== null && typeof error?.details === 'object' && Object.keys(error.details).length > 0
+    ? error.details
+    : errorDetails(error);
+  return failure(code, operationErrorMessage(error), details === undefined ? {} : { details });
+}
+
+/**
+ * `serial.wait`（§3）：等待既有串口会话的 presence 事件（online/offline/ambiguous/suspended）。
+ *
+ * 不创建会话、不轮询快照：等待原语在 `SerialSession.waitForPresence`（与 `waitForOnline` 共用
+ * 同一套 waiter/timer/abort/close settle）。`sessionId`/`stableId` 的查找必须带调用方 scope。
+ */
+async function runSerialWait(ctx) {
+  const { sessionId, stableId, event, afterCursor, timeoutMs, match } = ctx.params;
+  const hasSessionId = typeof sessionId === 'string' && sessionId.trim() !== '';
+  const hasStableId = typeof stableId === 'string' && stableId.trim() !== '';
+  if (hasSessionId === hasStableId) {
+    return validationFailure('exactly one of sessionId or stableId is required');
+  }
+  const waitEvent = event ?? 'online';
+  if (waitEvent === 'line') {
+    if (!isPlainObject(match) || typeof match.contains !== 'string' || match.contains.length < 1 || match.contains.length > 128) {
+      return validationFailure('event "line" requires match.contains (1–128 chars)');
+    }
+  } else if (match !== undefined) {
+    return validationFailure('match is only valid with event "line"');
+  }
+  const service = ctx.services.sessions;
+  let session = null;
+  if (hasSessionId) {
+    if (sessionTypeOf(ctx.services, sessionId, ctx.scope) !== 'serial') return notFound(sessionId);
+    session = resolveSession(ctx, sessionId);
+    if (session === null) return notFound(sessionId);
+  } else {
+    if (service === null || typeof service?.findSerialSession !== 'function') {
+      return failure('session/not-found', `No serial session with stableId ${stableId}`);
+    }
+    try {
+      session = service.findSerialSession({ stableId, scope: ctx.scope });
+    } catch (error) {
+      return waitFailure(error, 'session/not-found');
+    }
+    if (session === null || session === undefined) {
+      return failure('session/not-found', `No serial session with stableId ${stableId}`);
+    }
+  }
+  if (waitEvent === 'line') {
+    if (typeof session.waitForLine !== 'function') {
+      return failure('device/offline', 'Serial session does not support line waiting');
+    }
+    const lineOptions = {
+      contains: match.contains,
+      timeoutMs: timeoutMs ?? 30000,
+      signal: ctx.signal,
+    };
+    if (afterCursor !== undefined) lineOptions.afterCursor = afterCursor;
+    try {
+      return ok(await session.waitForLine(lineOptions));
+    } catch (error) {
+      return waitFailure(error, 'session/validation-failed');
+    }
+  }
+  if (typeof session.waitForPresence !== 'function') {
+    return failure('device/offline', 'Serial session does not support presence waiting');
+  }
+  const options = {
+    event: waitEvent,
+    timeoutMs: timeoutMs ?? 30000,
+    signal: ctx.signal,
+  };
+  if (afterCursor !== undefined) options.afterCursor = afterCursor;
+  try {
+    return ok(await session.waitForPresence(options));
+  } catch (error) {
+    return waitFailure(error, 'session/validation-failed');
+  }
+}
+
+/**
+ * `serial.raw.read`（§4.4 C）：按 `raw.bin` 的**文件偏移**分页读原始 RX 字节。
+ *
+ * 会话解析全部交给归档层（项目 hash + realpath，活跃/已关闭同一条路），动作层只转发；
+ * `session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`
+ * 都是归档层给出的域码，经 `serviceFailure` 原样透出，不在这里重新判一遍。
+ * `mode` 只在缺省 base64 之外原样透传：路径解析属于归档层，动作层不认识任何路径。
+ */
+export async function runSerialRawRead(ctx) {
+  const archive = ctx.services.logs?.archive;
+  if (archive === null || typeof archive?.readRaw !== 'function') {
+    return failure('session/log-archive-unavailable', '日志归档不可用');
+  }
+  try {
+    return ok(await archive.readRaw({
+      projectKey: projectKeyOf(ctx),
+      sessionId: ctx.params.sessionId,
+      ...ctx.params.byteOffset === undefined ? {} : { byteOffset: ctx.params.byteOffset },
+      ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+      ...ctx.params.mode === undefined ? {} : { mode: ctx.params.mode },
+    }));
+  } catch (error) {
+    return serviceFailure(error, 'logs/read-failed');
+  }
 }
 
 /** 烧录失败的码取工具自己给的那一个；成功没有码（`null`）。 */
@@ -1070,37 +1532,63 @@ function flashResultCode(result) {
  * 命中哪台设备的线索留给会话日志。审计失败**不改变返回**——动作已经发生，
  * 写盘坏了也不能把它翻成失败（`recordBestEffort` 的约定），所以这里不 try/catch 抛错以外的分支。
  *
- * `sessionId` 取这次烧录挂载的那个会话（有就填），让"谁在哪个会话上烧的"可追。
+ * `sessionId` 取这次烧录实际解析并锁定的那个会话（有就填），让"谁在哪个会话上烧的"可追；
+ * 没有可用身份时记动作名，不编一个假 id。
  */
-async function recordFlashAudit(ctx, result) {
+async function recordFlashAudit(ctx, result, resolvedSessionId = undefined) {
   const audit = ctx.services.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
   const code = flashResultCode(result);
   const failed = result?.ok === false;
+  // 只绑定实际解析并锁定的目标（成功结果里的 sessionId）；失败且没有目标时记动作名，
+  // 不把调用方请求的 id（可能跨项目/不存在）当成已绑定会话。
+  const sessionId = typeof resolvedSessionId === 'string' && resolvedSessionId !== ''
+    ? resolvedSessionId
+    : (typeof result?.sessionId === 'string' && result.sessionId !== '' ? result.sessionId : ctx.action);
   await audit.recordBestEffort({
     client: auditClient(ctx),
-    // 烧录动作本身没有 sessionId 参数（它是 flash-tool 的字段级契约），只能记本项目的活动会话：
-    // 拿不到就记动作名，不编一个假 id。
-    sessionId: activeSerialSessionId(ctx) ?? ctx.action,
+    sessionId,
     sessionType: 'serial',
     ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
     action: ctx.action,
     outcome: failed ? 'failed' : 'succeeded',
     code,
-    details: {},
+    details: flashAuditDetails(result),
   });
 }
 
+/** 烧录审计明细：只收白名单里的不透明标识/摘要/四轴值，固件路径与端口内容不进审计。 */
+function flashAuditDetails(result) {
+  if (result === null || typeof result !== 'object') return {};
+  const fingerprint = result.fingerprint ?? result.plan?.fingerprint
+    ?? (result.plan?.firmware !== null && typeof result.plan?.firmware === 'object' ? result.plan.firmware : null);
+  const details = {};
+  if (typeof result.flashId === 'string' && result.flashId !== '') details.flashId = result.flashId;
+  if (typeof fingerprint?.imageSha256 === 'string' && fingerprint.imageSha256 !== '') {
+    details.firmwareSha256 = fingerprint.imageSha256;
+  }
+  if (typeof fingerprint?.sourceElfSha256 === 'string' && fingerprint.sourceElfSha256 !== '') {
+    details.sourceElfSha256 = fingerprint.sourceElfSha256;
+  }
+  if (typeof result.executed === 'boolean') details.executed = result.executed;
+  if (Number.isInteger(result.exitCode)) details.exitCode = result.exitCode;
+  if (typeof result.verification === 'string' && result.verification !== '') details.verification = result.verification;
+  if (typeof result.device === 'string' && result.device !== '') details.device = result.device;
+  if (typeof result.outcome === 'string' && result.outcome !== '') details.outcome = result.outcome;
+  return details;
+}
+
 /**
- * §6：agent 写入（`client.kind` 为 `mcp`/`cli`）成功后落一行主机级审计。
+ * §6：agent 写入成功后落一行主机级审计。
  *
  * 三条写路径（`serial.write` / `ssh.write` / `ssh.exec`）共用这一处实现，不许各抄一份。
- * 壳（`client.kind === 'shell'`）是人类操作，不属于 §6 的「agent 写入」这一类，不写。
- * 只记"谁在哪台会话上做了什么"：命令全文、串口数据、密码、令牌都不进 `details`（留空）；
- * 守卫命中已由 `recordGuardBlock` 记过，成功行不叠加。
+ * 是否属于「agent 写入」只认验证后的能力（`capabilities.agentWriteAudit`）——root+shell
+ * 是人类操作，不写；项目令牌伪报 shell 仍是 agent，必须写。只记"谁在哪台会话上做了什么"：
+ * 命令全文、串口数据、密码、令牌都不进 `details`（留空）；守卫命中已由 `recordGuardBlock`
+ * 记过，成功行不叠加。
  */
 async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
-  if (ctx.client.kind === 'shell') return null;
+  if (ctx.capabilities?.agentWriteAudit !== true) return null;
   const audit = ctx.services.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return null;
   return audit.recordBestEffort({
@@ -1115,12 +1603,18 @@ async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
   });
 }
 
-/** 审计行里的 `client`（§6 字段：kind/pid/name，name 空就不写这条键）。 */
+/**
+ * 审计行里的 `client`（§6 字段：kind/pid/name，name 空就不写这条键）。
+ *
+ * `kind` 取验证后的身份（`identity.kind`），`actor` 因此来自 verified actor；
+ * `name`/`pid` 是调用方可选展示标签，不影响权限与人机守卫。
+ */
 function auditClient(ctx) {
+  const display = ctx.client !== null && typeof ctx.client === 'object' ? ctx.client : {};
   return {
-    kind: ctx.client.kind,
-    pid: Number.isInteger(ctx.client.pid) ? ctx.client.pid : process.pid,
-    ...typeof ctx.client.name === 'string' && ctx.client.name.trim() !== '' ? { name: ctx.client.name } : {},
+    kind: ctx.identity.kind,
+    pid: Number.isInteger(display.pid) ? display.pid : process.pid,
+    ...typeof display.name === 'string' && display.name.trim() !== '' ? { name: display.name } : {},
   };
 }
 
@@ -1148,7 +1642,9 @@ async function runSshOpen(ctx) {
   if (connect === null || typeof connect?.open !== 'function') {
     return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
   }
-  const { host, port, user, identityFile, password, profileId, managedKey, name } = ctx.params;
+  const { host, port, user, identityFile, password, profileId, managedKey, name, projectKey } = ctx.params;
+  // 项目级令牌永远以自己的项目为准（K3）；全局令牌（壳）允许请求显式选项目。
+  const requestedProjectKey = typeof projectKey === 'string' ? projectKey.trim() : '';
   const request = {
     ...host === undefined ? {} : { host },
     ...port === undefined ? {} : { port },
@@ -1158,8 +1654,10 @@ async function runSshOpen(ctx) {
     ...profileId === undefined ? {} : { profileId },
     ...managedKey === undefined ? {} : { managedKey },
     ...name === undefined ? {} : { name },
-    channel: channelOf(ctx.client.kind),
-    scope: ctx.scope,
+    channel: channelOf(ctx.identity.kind),
+    scope: ctx.scope.level === 'project' || requestedProjectKey === ''
+      ? ctx.scope
+      : { ...ctx.scope, projectKey: requestedProjectKey },
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
   };
   try {
@@ -1174,10 +1672,10 @@ async function runSshOpen(ctx) {
  * `ssh.write`（§4.4 D）：按调用方身份走两条路，输入仲裁（`TerminalInputArbiter`）与
  * 命令守卫都在会话对象里（M12 无旁路——动作层不许自己判命令，也不许先写再提示）。
  *
- * - 壳（`client.kind === 'shell'`，人工面板）：走 `service.writeTerminalInput`——
- *   服务里写死 `source/actor = human`，仲裁里人类字节恒赢。
- * - 其余（mcp / cli，agent 侧）：直写 `session.write(..., {source:'agent'})`——
- *   走仲裁租约 + 命令守卫；守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。
+ * - 验证后的人类能力（`capabilities.humanTerminalInput`，只有 root shell 有）：走
+ *   `service.writeTerminalInput`，并携带同一份能力供服务复核；仲裁里人类字节恒赢。
+ * - 其余（agent 侧）：直写 `session.write(..., {source:'agent'})`——走仲裁租约 + 命令守卫；
+ *   守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。项目令牌伪报 shell 也走这里。
  */
 async function runSshWrite(ctx) {
   const { sessionId } = ctx.params;
@@ -1190,8 +1688,8 @@ async function runSshWrite(ctx) {
   const bytes = writeBytes(ctx.params);
   try {
     let result;
-    if (ctx.client.kind === 'shell') {
-      result = await service.writeTerminalInput(sessionId, bytes);
+    if (ctx.capabilities?.humanTerminalInput === true) {
+      result = await service.writeTerminalInput(sessionId, bytes, { capabilities: ctx.capabilities });
     } else {
       result = await session.write(bytes, { source: 'agent', actor: 'agent', kind: 'input', operation: 'write' });
     }
@@ -1249,7 +1747,7 @@ async function runSshExec(ctx) {
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
     return ok({
       // PTY 合并流：stdout 就是这份有界屏幕的行，stderr 恒为空字符串（§4.4 D）。
-      // 动作层不许按标记区间重拼 stdout——那套区间逻辑只属于 `serial-cli-bridge.js`。
+      // 动作层不许按标记区间重拼 stdout——那套区间逻辑只属于 `host/text.js`.
       stdout: screen.lines.join('\n'),
       stderr: '',
       exitCode: Number.isInteger(outcome.exitCode) ? outcome.exitCode : null,
@@ -1352,7 +1850,7 @@ async function runSshInterrupt(ctx) {
   const { sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
-  const agentSide = ctx.client.kind !== 'shell';
+  const agentSide = ctx.capabilities?.humanTerminalInput !== true;
   try {
     await session.write(Buffer.from([0x03]), {
       ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
@@ -1404,7 +1902,13 @@ async function runLogsRead(ctx) {
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
     }));
   } catch (error) {
-    return serviceFailure(error, 'logs/read');
+    // 归档层的失败自带域码与 details（如越界读的 offsetBytes/sizeBytes）：原样带出，
+    // 不在动作层折成只有 cause 的那一份。
+    return failure(
+      serviceErrorCode(error, 'logs/read'),
+      operationErrorMessage(error),
+      { details: error?.details },
+    );
   }
 }
 
@@ -1418,16 +1922,25 @@ async function runLogsPrune(ctx) {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
   const projectKey = projectKeyOf(ctx);
-  return ok(await archive.prune({
-    projectKey,
-    ...ctx.params.days === undefined ? {} : { days: ctx.params.days },
-    ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
-    dryRun: ctx.params.dryRun === true,
-    // 活动会话由服务给：动作层不许猜"哪些还开着"。
-    activeSessionIds: typeof ctx.services.sessions?.listOpenSessionIds === 'function'
-      ? ctx.services.sessions.listOpenSessionIds()
-      : [],
-  }));
+  try {
+    return ok(await archive.prune({
+      projectKey,
+      ...ctx.params.days === undefined ? {} : { days: ctx.params.days },
+      ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
+      dryRun: ctx.params.dryRun === true,
+      // 活动会话由服务给：动作层不许猜"哪些还开着"。
+      activeSessionIds: typeof ctx.services.sessions?.listOpenSessionIds === 'function'
+        ? ctx.services.sessions.listOpenSessionIds()
+        : [],
+    }));
+  } catch (error) {
+    // 清理失败是领域失败（归档层的 session/* 码原样），不是 host/internal。
+    return failure(
+      serviceErrorCode(error, 'session/prune-failed'),
+      operationErrorMessage(error),
+      { details: error?.details },
+    );
+  }
 }
 
 /** `ssh.archive.get`（§4.4 E）：可见性按**归档记录自己的 `projectKey`** 判，不看活动会话。 */
@@ -1468,32 +1981,6 @@ async function runSshArchiveNow(ctx) {
     // 存档失败只认 ssh/ 一族：别的码是宿主自己的，报出来会误导成传输问题。
     return failure(serviceErrorCode(error, 'ssh/archive-failed', ERROR_CODE_FAMILIES.ssh), errorMessage(error));
   }
-}
-
-/**
- * `ports.list`（§4.4 F）：`inUse` 判据不变——只有真正占着端口的四种状态才算。
- *
- * **为什么这里读全机**（评审复核项 2，记录在案）：`inUse` 回答的是"这个 COM 口现在被**本机**
- * 的哪个会话占着"，是物理事实；另外 `serial.open` 的 `session/already-active` 判定本来也是
- * 全机的（`host/serial-service.js` 的 `open` 用 `GLOBAL_SCOPE` 查占口）。而端口列表本身是
- * 主机硬件清单、不含任何会话内容——所以这里返回的只有 `{path, inUse}`，不夹带项目、名字或
- * 端点；调用方拿不到别的项目的任何东西，**不构成越权**。会话内容（`sessions.list`、
- * `host.status`、`logs.*`）仍一律用令牌现取的作用域。
- */
-async function runPortsList(ctx) {
-  const catalog = ctx.services.catalog;
-  if (catalog === null || typeof catalog?.list !== 'function') return failure('port/list-failed', 'No port catalog is available');
-  const ports = await catalog.list({ signal: ctx.signal, peer: null });
-  const holdingStates = new Set(['connected', 'connecting', 'flashing', 'resuming']);
-  const sessions = typeof ctx.services.sessions?.listSessions === 'function'
-    ? ctx.services.sessions.listSessions({ scope: GLOBAL_SCOPE })
-    : [];
-  const busy = new Set();
-  for (const info of Array.isArray(sessions) ? sessions : []) {
-    if (info?.transport === 'ssh' || !holdingStates.has(info?.state)) continue;
-    if (typeof info.path === 'string' && info.path !== '') busy.add(info.path);
-  }
-  return ok({ ports: (Array.isArray(ports) ? ports : []).map((port) => ({ ...port, inUse: busy.has(port.path) })) });
 }
 
 /** `ssh.guard.get`（§4.4 F）：守卫快照原样。 */
@@ -1587,7 +2074,69 @@ function parseParams(row, params) {
 }
 
 /** `host.status`（§4.4 A）：宿主字段 + 本次令牌作用域下的会话投影（同一份 `listSessions`）。 */
+function reportTimeMs(value, label) {
+  if (value === undefined) return null;
+  if (Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return Date.parse(value);
+  return Number.NaN;
+}
+
+/**
+ * `host.status` 的第三阶段跨周期报告分支：只有调用方给了报告查询参数才启用；
+ * 缺省仍返回 `{host,sessions}`（既有返回形状不变）。只读时间线+烧录记录，
+ * 不调用 sessions/catalog/transport，零设备请求。
+ */
+async function runHostStatusReport(ctx) {
+  const evidence = ctx.services.evidence ?? ctx.services.deviceEvidence ?? null;
+  if (evidence === null || typeof evidence?.report !== 'function') {
+    return failure(INTERNAL, '设备跨周期证据服务不可用');
+  }
+  const params = ctx.params ?? {};
+  const rawIds = [];
+  for (const name of ['deviceId', 'stableId']) {
+    if (params[name] !== undefined) rawIds.push(params[name]);
+  }
+  if (Array.isArray(params.stableIds)) rawIds.push(...params.stableIds);
+  const deviceIds = [];
+  for (const raw of rawIds) {
+    const normalized = normalizeRequestedIdentity(raw);
+    if (normalized === null || !isStrongPortIdentity(normalized)) {
+      return validationFailure('deviceId/stableId 必须是强稳定身份（不能是 COM 端口）');
+    }
+    if (!deviceIds.includes(normalized)) deviceIds.push(normalized);
+  }
+  if (deviceIds.length > TIMELINE_MAX_REPORT_DEVICES) {
+    return validationFailure(`一次最多查询 ${TIMELINE_MAX_REPORT_DEVICES} 台设备`);
+  }
+  const fromMs = reportTimeMs(params.from, 'from');
+  const toMs = reportTimeMs(params.to, 'to');
+  if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return validationFailure('from/to 必须是 ISO 时间或非负毫秒整数');
+  if (fromMs !== null && toMs !== null && fromMs > toMs) return validationFailure('from 不能晚于 to');
+  if (params.sinceSeq !== undefined && params.sinceCursor !== undefined && params.sinceSeq !== params.sinceCursor) {
+    return validationFailure('sinceSeq 与 sinceCursor 只能给一个');
+  }
+  const sinceSeq = params.sinceSeq ?? params.sinceCursor ?? null;
+  try {
+    const report = await evidence.report({
+      projectKey: projectKeyOf(ctx),
+      deviceIds: deviceIds.length > 0 ? deviceIds : null,
+      from: fromMs,
+      to: toMs,
+      sinceSeq,
+      now: ctx.now(),
+    });
+    return ok(report);
+  } catch (error) {
+    if (error instanceof RangeError) return validationFailure(error.message);
+    return failure(INTERNAL, operationErrorMessage(error));
+  }
+}
+
 function runHostStatus(ctx) {
+  const params = ctx.params ?? {};
+  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor']
+    .some((name) => params[name] !== undefined);
+  if (reportRequested) return runHostStatusReport(ctx);
   const service = ctx.services.sessions;
   const listed = service !== null && typeof service?.listSessions === 'function'
     ? service.listSessions({ scope: ctx.scope })
@@ -1605,6 +2154,20 @@ function runHostStatus(ctx) {
         pid: Number.isInteger(reported?.shell?.pid) ? reported.shell.pid : null,
         windowOpen: reported?.shell?.windowOpen === true,
       },
+      ...(reported?.liveness === null || reported?.liveness === undefined ? {} : {
+        occupancy: {
+          exclusive: reported.liveness.exclusive === true,
+          reasons: Array.isArray(reported.liveness.reasons) ? reported.liveness.reasons : [],
+          tasks: Array.isArray(reported.liveness.tasks) ? reported.liveness.tasks : [],
+          clients: Array.isArray(reported.liveness.clients)
+            ? reported.liveness.clients.map((client) => ({
+              kind: client.kind,
+              known: client.known === true,
+              activeOps: Number.isInteger(client.activeOps) ? client.activeOps : 0,
+            }))
+            : [],
+        },
+      }),
     },
     sessions: Array.isArray(listed) ? withActive(service, ctx.scope, listed) : [],
   });
@@ -1648,16 +2211,21 @@ function runSessionsGet(ctx) {
   return ok(value);
 }
 
-/** `logs.sessions`（§4.4 E）：`archive.listSessions({projectKey})` 原样。 */
-function runLogsSessions(ctx) {
+/** `logs.sessions`（§4.4 E）：`archive.listSessions({projectKey})` 原样（归档层是异步，必须 await）。 */
+async function runLogsSessions(ctx) {
   const archive = ctx.services.logs?.archive;
   if (archive === null || typeof archive?.listSessions !== 'function') {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
   try {
-    return ok({ sessions: archive.listSessions({ projectKey: projectKeyOf(ctx) }) });
+    return ok({ sessions: await archive.listSessions({ projectKey: projectKeyOf(ctx) }) });
   } catch (error) {
-    return serviceFailure(error, 'session/log-read-failed');
+    // 归档层的失败自带域码与 details：与 logs.read 同口径原样带出，不只留 cause。
+    return failure(
+      serviceErrorCode(error, 'session/log-read-failed'),
+      operationErrorMessage(error),
+      { details: error?.details },
+    );
   }
 }
 
@@ -1701,22 +2269,83 @@ export function createActionDispatcher({
   services = {},
   bindings = {},
   now = Date.now,
+  operations = null,
 } = {}) {
   if (clientRegistry === null || typeof clientRegistry?.authorize !== 'function') {
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
   }
   const rows = new Map(BOUND.map((row) => [row.action, row]));
+  const shellRows = new Map(SHELL_BOUND);
+  if (typeof services.debugApproval === 'function') {
+    shellRows.set('debug.approval', {
+      action: 'debug.approval', needsObject: true, P: {}, run: services.debugApproval,
+    });
+  }
+  // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
+  const operationRegistry = operations ?? createOperationRegistry({ now });
 
-  const context = (row, body, scope, client, clientRecord) => ({
+  /**
+   * 把请求参数里的项目提示（`projectKey` 与 `scope.projectKey`）交由注册表解析。
+   * 只读克隆，不改调用方请求对象；非路径/未命中/注册表缺席/读取失败都保持原值。
+   */
+  async function resolveProjectHints(body, registryServices) {
+    const projects = registryServices?.projects;
+    if (projects === null || typeof projects !== 'object'
+      || typeof projects.resolveProjectInput !== 'function') {
+      return body;
+    }
+    const params = isPlainObject(body.params) ? body.params : null;
+    if (params === null) return body;
+    const resolveOne = async (value) => {
+      if (typeof value !== 'string') return value;
+      try {
+        const resolved = await projects.resolveProjectInput(value);
+        return typeof resolved === 'string' ? resolved : value;
+      } catch {
+        return value;
+      }
+    };
+    let nextParams = params;
+    let changed = false;
+    if (Object.hasOwn(params, 'projectKey')) {
+      const resolved = await resolveOne(params.projectKey);
+      if (resolved !== params.projectKey) {
+        nextParams = { ...nextParams, projectKey: resolved };
+        changed = true;
+      }
+    }
+    if (isPlainObject(nextParams.scope) && Object.hasOwn(nextParams.scope, 'projectKey')) {
+      const resolved = await resolveOne(nextParams.scope.projectKey);
+      if (resolved !== nextParams.scope.projectKey) {
+        nextParams = { ...nextParams, scope: { ...nextParams.scope, projectKey: resolved } };
+        changed = true;
+      }
+    }
+    return changed ? { ...body, params: nextParams } : body;
+  }
+
+  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null) => ({
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
+    // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
     client,
+    // F1：验证后的身份（effective kind / actor / capabilities）；权限策略只读这里。
+    identity,
+    capabilities: identity.capabilities,
     // 令牌记录（`/client/register` 时定死）：只用来取 `agent` 身份，不是第二份作用域。
     clientRecord: clientRecord ?? null,
+    // 验证后的登记主体编号（root 为 null）：只用于幂等缓存/审计隔离，不是授权判据。
+    clientId: Number.isInteger(clientId) ? clientId : null,
     scope,
     services,
     bindings,
     now,
+    // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
+    // 上下文却没这个字段"的占位状态。
+    operationId: operation.id,
+    signal: operation.signal,
+    deadlineAt: operation.deadlineAt,
+    cancelRequested: () => operation.cancelRequested === true,
   });
 
   /**
@@ -1727,10 +2356,15 @@ export function createActionDispatcher({
    *
    * `options.token` 来自 `clientTokenOf(req)`（`/rpc` 取请求头、`/events` 取 `?token=`），是
    * **只提取不校验**的原始串；这里不缓存它，也不把解析结果存到任何模块级变量上。
+   *
+   * `registry` 决定这次查哪张登记表：公开的 41 个动作（`dispatch`）或 Host 内部动作
+   * （`dispatchInternal`）。两条路共用同一套令牌/参数/作用域/信封，不各自实现一遍。
    */
-  async function dispatch(body, { token } = {}) {
-    const request = isPlainObject(body) ? body : {};
-    const client = isPlainObject(request.client) ? request.client : {};
+  async function runRequest(body, options = {}, registry, { internal = false } = {}) {
+    const source = options !== null && typeof options === 'object' ? options : {};
+    const { token } = source;
+    const rawRequest = isPlainObject(body) ? body : {};
+    const client = isPlainObject(rawRequest.client) ? rawRequest.client : {};
 
     // ① 令牌先于一切（含参数）：没有令牌的调用方不该从错误文案里读出参数规则。
     //    这里只做**形状**判断（§4.1：43 字符 base64url），真正的解析在第 ⑤ 步、只做一次。
@@ -1743,9 +2377,16 @@ export function createActionDispatcher({
       return failure(VALIDATION_FAILED_CODE, `client.kind 必须是 ${CLIENT_KINDS.join(' / ')} 之一`);
     }
 
-    // ③ 39 个之外的请求是主机侧的问题，不是参数错。
-    const row = typeof request.action === 'string' ? rows.get(request.action) : undefined;
-    if (row === undefined) return failure(INTERNAL, `未知动作 ${String(request.action)}`);
+    // ③ 41 个之外的请求是主机侧的问题，不是参数错。
+    const row = typeof rawRequest.action === 'string' ? registry.get(rawRequest.action) : undefined;
+    if (row === undefined) {
+      return failure(INTERNAL, `${internal === true ? '未知内部动作' : '未知动作'} ${String(rawRequest.action)}`);
+    }
+
+    // ③a owner 2026-12-22：工具/RPC 的 `project`（映射为 projectKey 提示）若是已注册项目的源文件夹
+    //     路径，统一在任何校验/授权/处理器之前解析成项目键；非路径/未命中保持原值。解析失败原样
+    //     继续走既有授权，绝不放宽令牌作用域。
+    const request = await resolveProjectHints(rawRequest, services);
 
     // ④ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
     //    不会被越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。
@@ -1761,9 +2402,27 @@ export function createActionDispatcher({
     } catch (error) {
       return authorizeFailure(error);
     }
-    const { scope, record } = authorized ?? {};
+    const { scope, record, clientId } = authorized ?? {};
     if (scope === null || typeof scope !== 'object') {
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
+    }
+
+    // ⑤a F1：有效身份只由验证后的令牌/登记记录决定；项目令牌伪报 shell 不会变成人类。
+    const identity = resolveClientIdentity({ scope, record, claimedKind: client.kind });
+    if (identity === null) {
+      return failure('host/unauthorized', 'token identity is not valid for the requested client kind');
+    }
+
+    // ⑤b mcp 调用收紧（§5.4.3）：必须项目级令牌，且 params.projectKey 提示存在并与绑定值一致。
+    // 判据用验证后的能力（mcpProjectHint），不用 body.client.kind；root/global 令牌或缺提示一律越权。
+    if (identity.capabilities.mcpProjectHint === true) {
+      const hintedProject = hintOf(request.params).projectKey;
+      if (scope.level !== 'project' || typeof hintedProject !== 'string' || hintedProject.trim() !== scope.projectKey) {
+        return failure(
+          SCOPE_REQUIRED_CODE,
+          'mcp requests require a project-scoped token and a matching params.projectKey hint',
+        );
+      }
     }
 
     // ⑥ 处理器：缺席不假装成功；抛出来的才是主机内部异常。
@@ -1771,25 +2430,122 @@ export function createActionDispatcher({
     // 处理器返回的失败信封已经过 `serviceErrorCode()` 那一层包装（服务码如实透出），原样交回；
     // 一个**抛出去**的异常说明连结果都没拼出来，按 `host/internal` 报（500），不冒充领域失败。
     if (row.run === null) return unwired(row.action);
-    try {
-      const result = await row.run(context(row, request, scope, client, record));
-      if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
-        return failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
-      }
-      return result;
-    } catch (error) {
-      return failure(INTERNAL, operationErrorMessage(error));
+
+    // ⑥a F2：操作登记 + 统一期限/取消信号。
+    //
+    // 登记排在鉴权、参数、作用域之后：同请求号的重试也必须重新过令牌/参数/作用域，
+    // 不能拿一个旧请求号跳过任何一道。同一请求号只登记一次（进行中或已知终态）：
+    // 参数摘要/归属不同 → 拒绝；仍在跑 → 回进行中；已终态 → 原结果重放，绝不重跑。
+    const operationId = typeof source.operationId === 'string' && source.operationId !== ''
+      ? source.operationId
+      : null;
+    const began = operationRegistry.begin({
+      id: operationId,
+      owner: operationOwnerOf(scope, identity),
+      digest: operationId === null ? null : operationDigest(request.action, request.params),
+      action: row.action,
+      deadlineAt: operationDeadlineOf(source.deadlineAt, now, request.params),
+      externalSignal: source.signal ?? null,
+      policy: operationPolicyOf(row.action),
+    });
+    if (began.kind === OPERATION_BEGIN.MISMATCH) {
+      return failure(
+        OPERATION_MISMATCH_CODE,
+        `operation ${operationId ?? ''} was already used with different parameters or by another caller`,
+        { details: { operationId, reason: 'operation-mismatch' } },
+      );
     }
+    if (began.kind === OPERATION_BEGIN.IN_PROGRESS) {
+      return failure(
+        OPERATION_IN_PROGRESS_CODE,
+        `operation ${operationId ?? ''} is still in progress`,
+        { details: { operationId, reason: 'operation-in-progress' } },
+      );
+    }
+    if (began.kind === OPERATION_BEGIN.REPLAY) {
+      if (began.oversize === true) {
+        return failure(
+          OPERATION_RESULT_UNAVAILABLE_CODE,
+          `operation ${operationId ?? ''} finished, but its result is too large to replay`,
+        );
+      }
+      return began.result;
+    }
+    const operation = began.operation;
+
+    // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
+    let result;
+    try {
+      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId));
+      if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
+        result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
+      }
+    } catch (error) {
+      result = failure(INTERNAL, operationErrorMessage(error));
+    }
+    const finalResult = finalResultOf(operation, result);
+    operation.settle(finalResult);
+    return finalResult;
+  }
+
+  /** 公开动作面：登记表恰好是 `protocol.js` 的 41 个名字。 */
+  function dispatch(body, options = {}) {
+    return runRequest(body, options, rows);
+  }
+
+  /**
+   * Host 内部动作面（批次 1A）：`devices.*` / `runs.*`。
+   *
+   * 不在 `/rpc`、不在 MCP、不计入 41；仅供主机内部/脱机夹具经同一分派管线调用。
+   */
+  function dispatchInternal(body, options = {}) {
+    return runRequest(body, options, INTERNAL_BOUND, { internal: true });
+  }
+
+  /**
+   * 壳专用能力面（阶段 4）：`host-server` 的 `/rpc` 只对能力声明里 `entries: ['shell']`
+   * 且 `action: null` 的名字走这条路。公开 41 个动作与 `dispatchInternal()` 都不经过它。
+   */
+  function dispatchShell(body, options = {}) {
+    return runRequest(body, options, shellRows, { internal: true });
+  }
+
+  /**
+   * 五工具动作面（v2.0）：`debug.session` / `debug.inspect` / `debug.control` /
+   * `debug.trace` / `debug.experiment`。
+   *
+   * 与 `dispatchShell` 同形：选择这条路只决定登记表，授权仍由 `runRequest` 统一执行。
+   * 公开 41 动作与 `dispatchInternal()` 都不经过它。
+   */
+  function dispatchDebug(body, options = {}) {
+    return runRequest(body, options, DEBUG_BOUND, { internal: true });
   }
 
   return {
     dispatch,
-    /** 登记表（39 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
+    dispatchInternal,
+    dispatchShell,
+    dispatchDebug,
+    /** 名字是否属于五工具动作面（`/rpc` 与 `/mcp` 用它选路；不是授权判据）。 */
+    handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
+    /** 五工具动作名（阅读顺序 = 工具顺序）。 */
+    debugActions: () => [...DEBUG_BOUND.keys()],
+    /** 名字是否属于壳专用能力面（`/rpc` 用它选择分派口；不是授权判据）。 */
+    handlesShell: (action) => typeof action === 'string' && shellRows.has(action),
+    /** 壳专用能力名（阅读顺序 = 驱动声明顺序）。 */
+    shellActions: () => [...shellRows.keys()],
+    /** 登记表（41 个名字，阅读顺序 = `protocol.js` 的那个顺序）。 */
     actions: () => [...rows.keys()],
     /** 参数表（与 §4.4 一一对应的那张冻结表，同一个引用）。 */
     params: () => ACTION_PARAMS,
     actionFor: (action) => (rows.has(action) ? ACTION_PARAMS[action] : undefined),
     handlerFor: (action) => rows.get(action)?.run ?? undefined,
+    /** 内部动作名（不在公开动作表里；MCP 面看不到）。 */
+    internalActions: () => [...INTERNAL_BOUND.keys()],
+    internalParams: () => INTERNAL_ACTION_PARAMS,
+    internalActionFor: (action) => (INTERNAL_BOUND.has(action) ? INTERNAL_ACTION_PARAMS[action] : undefined),
+    /** F2 诊断：进行中/保留终态/仍然挂着的计时器与外部信号监听（取消后应回零）。 */
+    operationStats: (options) => operationRegistry.stats(options),
   };
 }
 

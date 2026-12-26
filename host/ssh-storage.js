@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { resolveStorageRoot } from './storage-paths.js';
 import {
   chmod as nodeChmod,
   mkdir as nodeMkdir,
@@ -15,14 +16,12 @@ import {
  * The SSH key layer never writes a private key in clear text. Concrete stores
  * only see opaque serialized strings: the key layer encrypts private key
  * material before handing a value to a store, and validates the shape again on
- * read. A host may substitute the DSH credential store, a file-backed store, or
+ * read. A host may inject a custom secret store or
  * a test double without changing the key/profile/host-key modules.
  */
 
 const DEFAULT_FILE_MODE = 0o600;
 const SECRETS_DOCUMENT_VERSION = 1;
-/** 凭据记录在 DSH 凭据服务里的命名空间（`<scope>/<id>`）。 */
-const DEFAULT_SECRET_SCOPE = 'io-workbench';
 
 /** Error with a stable SSH storage error code. */
 export class SshStorageError extends Error {
@@ -236,7 +235,7 @@ function normalizeSecretsDocument(document) {
 }
 
 /**
- * File-backed secret store: the fallback used when the host has no DSH
+ * File-backed secret store: the default used by the standalone host
  * credential store. Values are opaque to this store; the SSH key layer only
  * writes encrypted private key records through it.
  */
@@ -330,133 +329,22 @@ export class JsonFileSecretStore {
 }
 
 /**
- * Adapter from the DSH credential service's record API to the opaque
- * `SshKeyStore` secret interface.
+ * Resolve the SSH data directory under Skylight's own storage root
+ * (`<root>/ssh`); `$DSH_HOME` is deliberately ignored and no longer decides any
+ * live path. Tests pass an explicit directory instead.
  *
- * DSH credential records are durable per-plugin values; the SSH key records are
- * stored as `grant` payloads under `<scope>/<id>`. The payload holds only the
- * opaque serialized value produced by `SshKeyStore` (encrypted for private
- * keys), so the credential file never contains a readable private key.
- *
- * It lives here rather than in `ssh-key-store.js` because choosing between the
- * credential store and the file fallback is what `createSshStorage` does.
- */
-export class DshCredentialSecretStore {
-  #credentials;
-  #scope;
-
-  /**
-   * @param {{ readRecord: Function, modifyRecord: Function, deleteRecord: Function, listRecords: Function }} credentials
-   * @param {{ scope?: string }} [options]
-   */
-  constructor(credentials, { scope = DEFAULT_SECRET_SCOPE } = {}) {
-    if (credentials === null || typeof credentials !== 'object') {
-      throw new TypeError('DshCredentialSecretStore requires a credentials service');
-    }
-    for (const method of ['readRecord', 'modifyRecord', 'deleteRecord', 'listRecords']) {
-      if (typeof credentials[method] !== 'function') {
-        throw new TypeError(`DshCredentialSecretStore requires credentials.${method}()`);
-      }
-    }
-    if (typeof scope !== 'string' || !/^[a-z][a-z0-9-]*$/u.test(scope)) {
-      throw new TypeError('DshCredentialSecretStore scope must be a lowercase identifier');
-    }
-    this.#credentials = credentials;
-    this.#scope = scope;
-  }
-
-  #keyFor(id) {
-    if (typeof id !== 'string' || !/^[a-z][a-z0-9-]*$/u.test(id)) {
-      throw new TypeError('SSH secret id must be a lowercase identifier');
-    }
-    return `${this.#scope}/${id}`;
-  }
-
-  async readSecret(id) {
-    const key = this.#keyFor(id);
-    let record;
-    try {
-      record = await this.#credentials.readRecord(key);
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-    if (record === undefined) return undefined;
-    if (record === null || typeof record !== 'object' || record.kind !== 'grant'
-      || record.payload === null || typeof record.payload !== 'object'
-      || typeof record.payload.value !== 'string') {
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH credential record is corrupt');
-    }
-    return record.payload.value;
-  }
-
-  async writeSecret(id, value) {
-    if (typeof value !== 'string' || value.length === 0) {
-      throw new TypeError('SSH secret value must be a non-empty string');
-    }
-    const key = this.#keyFor(id);
-    try {
-      await this.#credentials.modifyRecord(key, async () => ({
-        kind: 'grant',
-        payload: { format: 'io-workbench-ssh-secret-v1', value },
-      }));
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-  }
-
-  async deleteSecret(id) {
-    const key = this.#keyFor(id);
-    try {
-      await this.#credentials.deleteRecord(key);
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-  }
-
-  async listSecrets() {
-    let records;
-    try {
-      records = await this.#credentials.listRecords();
-    } catch {
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH credential storage is unavailable');
-    }
-    if (!Array.isArray(records)) {
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH credential records are corrupt');
-    }
-    const prefix = `${this.#scope}/`;
-    const ids = [];
-    for (const entry of records) {
-      if (entry === null || typeof entry !== 'object' || typeof entry.key !== 'string') continue;
-      if (entry.key.startsWith(prefix)) ids.push(entry.key.slice(prefix.length));
-    }
-    return ids.sort();
-  }
-}
-
-/**
- * Resolve the plugin-owned data directory used by the file fallback.
- * `$DSH_HOME/storages/io-workbench/ssh` keeps SSH state with the harness home
- * and out of workspace files; tests pass an explicit directory instead.
- *
- * @param {{ env?: Record<string, string | undefined>, home?: string }} [options]
+ * @param {{
+ *   env?: Record<string, string | undefined>,
+ *   platform?: string,
+ *   home?: string,
+ * }} [options]
  * @returns {string}
  */
-export function resolveSshDataDirectory({ env = process.env, home = homedir() } = {}) {
-  const configured = typeof env.DSH_HOME === 'string' && env.DSH_HOME.trim().length > 0
-    ? env.DSH_HOME.trim()
-    : null;
-  return join(configured ?? join(home, '.dsh'), 'storages', 'io-workbench', 'ssh');
+export function resolveSshDataDirectory({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+  return join(resolveStorageRoot({ env, platform, home }), 'ssh');
 }
 
-function createSecretStore({ dir, fileSystem, credentials, scope }) {
-  if (credentials !== null && typeof credentials === 'object') {
-    try {
-      return new DshCredentialSecretStore(credentials, { scope });
-    } catch {
-      // 凭据服务形状不对时退回受限文件：与改动前组合根里的二次选择同义，
-      // 只是把它从调用方搬到了这里，免得每个入口各写一遍。
-    }
-  }
+function createSecretStore({ dir, fileSystem }) {
   return new JsonFileSecretStore({ path: join(dir, 'ssh-key-secrets.json'), fs: fileSystem });
 }
 
@@ -472,8 +360,6 @@ function createSecretStore({ dir, fileSystem, credentials, scope }) {
  *   fileSystem?: object,
  *   documents?: Record<string, object>,
  *   secretStore?: object,
- *   credentials?: object | null,
- *   scope?: string,
  * }} [options]
  * @returns {{
  *   guardFile: string,
@@ -482,6 +368,7 @@ function createSecretStore({ dir, fileSystem, credentials, scope }) {
  *   audit: object,
  *   hostAudit: object,
  *   archives: object,
+ *   projects: object,
  *   secrets: object,
  * }}
  */
@@ -490,8 +377,6 @@ export function createSshStorage({
   fileSystem,
   documents = {},
   secretStore,
-  credentials = null,
-  scope = DEFAULT_SECRET_SCOPE,
 } = {}) {
   const dir = assertPath(dataDir, 'dataDir');
   const documentAt = (slot, fileName) => (
@@ -505,8 +390,13 @@ export function createSshStorage({
     audit: documentAt('audit', 'ssh-audit.json'),
     // 主机级审计（§6 `host-audit.json`）：与 SSH 域审计同目录、不同文件、不同槽位。
     hostAudit: documentAt('hostAudit', 'host-audit.json'),
+    // 第二阶段持久烧录记录（FlashRecord）：同目录、独立文件，Host 重启后可按设备/会话查询。
+    flashRecords: documentAt('flashRecords', 'flash-records.json'),
+    // 第三阶段跨周期证据（DeviceTimeline）：同目录、独立文件，Host 重启后可读。
+    deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json'),
     archives: documentAt('archives', 'terminal-archives.json'),
-    secrets: secretStore ?? createSecretStore({ dir, fileSystem, credentials, scope }),
+    projects: documentAt('projects', 'projects.json'),
+    secrets: secretStore ?? createSecretStore({ dir, fileSystem }),
   };
 }
 

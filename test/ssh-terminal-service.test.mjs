@@ -5,6 +5,7 @@ import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createSshTerminalTool } from '../host/ssh-tool.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { HUMAN_CAPABILITIES } from '../host/client-identity.js';
 
 function createTerminalService(overrides = {}) {
   const fake = createFakeTerminalTransportFactory();
@@ -43,7 +44,7 @@ test('SerialLogService: openSshTerminal lists terminal metadata', async () => {
   fake.transports[0].emitData('prompt$ ');
   assert.ok(frames.some((frame) => frame.type === 'output' && frame.chunk.toString('utf8') === 'prompt$ '));
 
-  assert.deepEqual(await service.writeTerminalInput(session.id, 'in\t'), { bytesWritten: 3 });
+  assert.deepEqual(await service.writeTerminalInput(session.id, 'in\t', { capabilities: HUMAN_CAPABILITIES }), { bytesWritten: 3 });
   assert.equal(fake.transports[0].writtenText(), 'in\t');
   assert.deepEqual(service.resizeTerminal(session.id, 132, 43), { cols: 132, rows: 43, changed: true });
   assert.deepEqual(fake.transports[0].resizes, [[132, 43]]);
@@ -135,6 +136,6 @@ test('SerialLogService: terminal session errors are stable and a failed terminal
   assert.deepEqual(service.listSessions({ scope: GLOBAL }), []);
 
   assert.throws(() => service.subscribeTerminal('missing', () => {}, { scope: GLOBAL }), (error) => error.code === 'session/not-found');
-  await assert.rejects(service.writeTerminalInput('missing', 'x'), (error) => error.code === 'session/not-found');
+  await assert.rejects(service.writeTerminalInput('missing', 'x', { capabilities: HUMAN_CAPABILITIES }), (error) => error.code === 'session/not-found');
   assert.throws(() => service.resizeTerminal('missing', 80, 24), (error) => error.code === 'session/not-found');
 });

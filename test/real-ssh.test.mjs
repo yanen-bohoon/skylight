@@ -86,7 +86,7 @@ function waitFor(predicate, timeoutMs, what) {
  *
  * exec 走动作面 `ssh.exec` 而不是另拼一条连接：`stdout`/`stderr`/`exitCodeKnown` 的语义与
  * 守卫边界都写死在动作面（§4.4 D），测试绕过去就证明不了交付的东西。
- * 审计目录用临时目录而不是 `$DSH_HOME`：验收证据要能原样贴进记录，也不能污染 owner 的档案。
+ * 审计目录用临时目录而不是 `$SKYLIGHT_HOME` 下的存储根：验收证据要能原样贴进记录，也不能污染 owner 的档案。
  */
 async function createHarness(target, { guard = null } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'u35-real-ssh-'));

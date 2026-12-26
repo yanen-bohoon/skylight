@@ -7,7 +7,7 @@ import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 
 /** openedAt 是主机时钟，不稳定；其余字段逐字比。 */
 function strip(entry) {
-  const { openedAt, ...rest } = entry;
+  const { openedAt, lastSeen, offlineSince, reconnectAttempt, ...rest } = entry;
   assert.equal(Number.isInteger(openedAt), true, 'openedAt 是主机时钟，投影里永不为空');
   return rest;
 }
@@ -559,6 +559,7 @@ test('SerialLogService: open rethrows normalized port errors instead of swallowi
 test('SerialLogService: withFlashSuspended owns suspend, output, workflow events and resume', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   await service.open({ path: 'COM1', baudRate: 115200 });
@@ -567,7 +568,7 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
     flash.output('esptool output');
     flash.event('plan ready', 'plan');
     return { ok: true, action: 'flash' };
-  }, { scope: GLOBAL });
+  }, { scope: GLOBAL, sessionId: 'serial-log-1' });
 
   assert.deepEqual(result, { ok: true, action: 'flash' });
   assert.deepEqual(events, [
@@ -584,6 +585,7 @@ test('SerialLogService: withFlashSuspended owns suspend, output, workflow events
 test('SerialLogService: withFlashSuspended resumes when the work throws', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   await service.open({ path: 'COM1', baudRate: 115200 });
@@ -591,7 +593,7 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
   await assert.rejects(
     service.withFlashSuspended('flash', async () => {
       throw new Error('esptool exploded');
-    }, { scope: GLOBAL }),
+    }, { scope: GLOBAL, sessionId: 'serial-log-1' }),
     /esptool exploded/,
   );
   assert.ok(events.includes('suspend:serial-log-1'));
@@ -601,6 +603,7 @@ test('SerialLogService: withFlashSuspended resumes when the work throws', async 
 test('SerialLogService: withFlashSuspended parks a lost device instead of resuming it', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   await service.open({ path: 'COM1', baudRate: 115200 });
@@ -608,7 +611,7 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
   await service.withFlashSuspended('flash', async (flash) => {
     flash.markDeviceLost('烧录期间设备离线');
     return { ok: false, error: { code: 'flash/device-lost', message: 'lost' } };
-  }, { scope: GLOBAL });
+  }, { scope: GLOBAL, sessionId: 'serial-log-1' });
 
   assert.equal(events.includes('resume:serial-log-1'), false, 'a lost device must not be resumed');
   assert.ok(events.includes('device-lost:烧录期间设备离线'));
@@ -618,6 +621,7 @@ test('SerialLogService: withFlashSuspended parks a lost device instead of resumi
 test('SerialLogService: withFlashSuspended rewrites a successful result when resume fails', async () => {
   const events = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM1', stableId: 'USB\\TEST\\COM1' }] },
     createSession: (options) => new FakeSession(options, events),
   });
   const session = await service.open({ path: 'COM1', baudRate: 115200 });
@@ -625,7 +629,7 @@ test('SerialLogService: withFlashSuspended rewrites a successful result when res
     throw new Error('COM7 disappeared');
   };
 
-  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), { scope: GLOBAL });
+  const result = await service.withFlashSuspended('flash', async () => ({ ok: true, action: 'flash' }), { scope: GLOBAL, sessionId: 'serial-log-1' });
 
   assert.deepEqual(result, {
     ok: false,
@@ -666,13 +670,11 @@ test('SerialLogService: stableId resolves the current path through the catalog',
     baudRate: 115200,
     kind: 'native',
     stableId: 'usb-stable',
-    autoReconnect: true,
     maxLines: 500,
     maxBytes: 65536,
   });
 
   assert.equal(session.options.stableId, 'usb-stable');
-  assert.equal(session.options.autoReconnect, true);
   assert.equal(session.options.maxLines, 500);
   assert.equal(session.options.maxBytes, 65536);
   assert.deepEqual(await session.options.resolvePort(), { path: 'COM7' });
@@ -985,7 +987,7 @@ test('SerialLogService detects a disappearing intermittent port through the cata
     },
   });
 
-  await service.open({ path: 'COM19', baudRate: 115200, presencePolicy: 'intermittent', stableId: 'usb-19' });
+  await service.open({ path: 'COM19', baudRate: 115200, stableId: 'usb-19' });
   ports.length = 0;
   await new Promise((resolve) => setTimeout(resolve, 2300));
 
@@ -1008,7 +1010,6 @@ test('SerialLogService does not guess another device with the same VID/PID', asy
   await service.open({
     path: 'COM19',
     baudRate: 115200,
-    presencePolicy: 'intermittent',
     stableId: 'esp32-two',
   });
 

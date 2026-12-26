@@ -4,7 +4,8 @@
  * 只做传输：监听 `127.0.0.1` 的临时端口（内核分配，实际端口只出现在发现文件里）、解析请求、
  * 挑令牌、把动作交给 `host/actions.js` 的分派器，再把结果包成 §4.1 的信封。路由知识只有五条：
  * `/health` 免 token、`/rpc` 要 token、`/mcp` 要 token（`?token=`）、`/client/register` 只认
- * root token、`/events` 是 WS upgrade（`?token=`）。业务判断一律不在这里。
+ * root token、`/events` 是 WS upgrade（`?token=`）。
+ * 占用/停止闸门由组合根注入的 `liveness` 决定，本文件只做传输与调用。
  *
  * `clientTokenOf(req)` 是**本文件内的纯读取辅助函数**（§4.1 v5-3）：只提取、不校验、不查表、
  * 不抛越权错，缺失返回 `undefined`。校验与解析交给 `client-registry.scopeOf()`，那是唯一授权点。
@@ -20,7 +21,11 @@ import {
   ENDPOINTS,
   HOST_LISTEN_HOST,
   HOST_LISTEN_PORT,
+  OPERATION_DEADLINE_HEADER,
+  OPERATION_ID_HEADER,
+  OPERATION_ID_MAX_CHARS,
   PROTOCOL_VERSION,
+  TIMEOUTS,
   TOKEN_HEADER,
   TOKEN_QUERY,
   VALIDATION_FAILED_CODE,
@@ -33,7 +38,7 @@ import {
   TOOLS,
   toolArgumentProblem,
 } from './mcp-face.js';
-import { resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
+import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
 import { registerSerialLogStream } from './stream.js';
 import { registerSshTerminalStream } from './ssh-terminal-stream.js';
 
@@ -41,6 +46,7 @@ import { registerSshTerminalStream } from './ssh-terminal-stream.js';
 export const STATUS_OK = 200;
 export const STATUS_BAD_REQUEST = 400;
 export const STATUS_UNAUTHORIZED = 401;
+export const STATUS_CONFLICT = 409;
 export const STATUS_NOT_FOUND = 404;
 export const STATUS_INTERNAL = 500;
 
@@ -99,6 +105,66 @@ export function clientTokenOf(request) {
   return undefined;
 }
 
+/** 一个请求头，只提取不解释（重复头/非字符串一律当没给）。 */
+function headerValueOf(request, name) {
+  const headers = request?.headers;
+  if (headers === null || typeof headers !== 'object') return undefined;
+  const raw = typeof headers.get === 'function'
+    ? headers.get(name)
+    : Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+  if (typeof raw !== 'string' || raw === '') return undefined;
+  return raw;
+}
+
+/**
+ * F2：`/rpc` 与 `/mcp` 共用的操作上下文。
+ *
+ * 取消通道就是 HTTP 本身：调用方（壳主进程/MCP 代理）在取消时 abort 自己的 fetch，连接
+ * 断开后本函数把 `signal` 中止；分派器按操作类别决定中止还是安全收尾。`operationId` 与
+ * `deadlineAt` 从请求头读（请求体信封保持冻结），登记与期限由分派器负责。
+ *
+ * 监听在请求结束时摘掉：正常回包后 `response` 的 close 会看到 `writableEnded === true`，
+ * 不会误触发取消。
+ */
+function requestOperationOf(request, response) {
+  const rawId = headerValueOf(request, OPERATION_ID_HEADER);
+  const operationId = rawId !== undefined && rawId.length <= OPERATION_ID_MAX_CHARS ? rawId : undefined;
+  const rawDeadline = headerValueOf(request, OPERATION_DEADLINE_HEADER);
+  let deadlineAt;
+  if (rawDeadline !== undefined && /^\d+$/.test(rawDeadline)) {
+    const parsed = Number(rawDeadline);
+    if (Number.isSafeInteger(parsed)) deadlineAt = Math.min(parsed, Date.now() + TIMEOUTS.RPC_DEADLINE_MAX_MS);
+  }
+
+  const controller = new AbortController();
+  let disposed = false;
+  const onAborted = () => {
+    if (disposed) return;
+    controller.abort(Object.assign(new Error('caller disconnected'), { name: 'AbortError', code: 'session/aborted' }));
+  };
+  const onResponseClose = () => {
+    // 只有"响应还没写完就关了"才是调用方走了；正常 end() 之后 close 不算。
+    if (response?.writableEnded !== true) onAborted();
+  };
+  try {
+    request?.on?.('aborted', onAborted);
+    response?.on?.('close', onResponseClose);
+  } catch {
+    // 假请求/假响应（测试夹具）没有事件接口时退化成"不可取消"，不影响请求本身。
+  }
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    try {
+      request?.removeListener?.('aborted', onAborted);
+      response?.removeListener?.('close', onResponseClose);
+    } catch {
+      // 收尾失败不改变"已经摘掉"的事实。
+    }
+  };
+  return { operationId, deadlineAt, signal: controller.signal, dispose };
+}
+
 /**
  * 动作结果 → HTTP 状态（§4.1）。
  *
@@ -142,13 +208,22 @@ function pathnameOf(request) {
 
 /** 以小写 JSON 回一条响应；回环、一问一答，一律关连接。 */
 function sendJson(response, status, body) {
-  const text = JSON.stringify(body);
-  response.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(text),
-    connection: 'close',
-  });
-  response.end(text);
+  // 调用方可能在操作途中断开：那时 response 已销毁，写回包会抛 EPIPE/ERR_STREAM_WRITE_AFTER_END。
+  // 结果已经记进操作登记表（可按请求号重试查询），这里只需安静地不再写。
+  if (response === null || typeof response !== 'object') return false;
+  if (response.writableEnded === true || response.destroyed === true) return false;
+  try {
+    const text = JSON.stringify(body);
+    response.writeHead(status, {
+      'content-type': 'application/json; charset=utf-8',
+      'content-length': Buffer.byteLength(text),
+      connection: 'close',
+    });
+    response.end(text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** 读满一个请求体；超上限按参数问题拒（由路由兜成 400）。 */
@@ -191,7 +266,8 @@ function eventsQueryOf(request) {
 function rejectUpgrade(socket, status) {
   const reason = status === STATUS_UNAUTHORIZED
     ? 'Unauthorized'
-    : status === STATUS_NOT_FOUND ? 'Not Found' : 'Forbidden';
+    : status === STATUS_NOT_FOUND ? 'Not Found'
+      : status === STATUS_CONFLICT ? 'Conflict' : 'Forbidden';
   try {
     socket.write?.(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   } finally {
@@ -229,6 +305,9 @@ export function createHostServer({
   port = HOST_LISTEN_PORT,
   now = Date.now,
   log = (message) => console.warn(message),
+  liveness = null,
+  projects = null,
+  occupancyContext = () => ({}),
 } = {}) {
   const startedAt = now();
   const codeVersion = version ?? hostVersion();
@@ -240,6 +319,7 @@ export function createHostServer({
   const shellConnections = new Set();
   let attachedShell = null;
   let hostState = 'starting';
+  let transientSeq = 0;
   let server = null;
   let listening = null;
   let wsServer = null;
@@ -304,6 +384,55 @@ export function createHostServer({
     }
   }
 
+  /** 新连接闸门：停止受理后所有业务入口一律 409，避免新客户端抢入。 */
+  function gateFailure() {
+    return {
+      status: STATUS_CONFLICT,
+      body: failure('host/shutting-down', '主机正在停止，拒绝新连接'),
+    };
+  }
+
+  function registeredRecord(token) {
+    try {
+      return clientRegistry?.authorize?.(token)?.record ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 记录客户端占用：项目级令牌（登记的 mcp/cli）算持久客户端；root token 的 shell 请求
+   * 是本应用自己的面板，不算"其他客户端"；root token 自报 cli/mcp 是其他客户端，只在其
+   * 请求在飞期间算占用（它没有持久连接）。
+   */
+  function isAppShellRequest(token, claimedKind) {
+    if (scopeOfToken(token)?.level !== 'global') return false;
+    return claimedKind === undefined || claimedKind === 'shell';
+  }
+
+  function touchClient(token, { record = undefined } = {}) {
+    if (liveness === null || typeof token !== 'string' || token === '') return;
+    // 只有通过注册表令牌校验的调用才允许改变占用：未知/非法 token 若先 touch 成
+    // `record:null`，会被 snapshot 当成永久存活的未知客户端（作用域永远不独占）。
+    const scope = scopeOfToken(token);
+    if (scope === null) return;
+    // root token 不产生持久占用：shell 是本应用面板，cli/mcp 是瞬时请求（走 transient 操作）。
+    if (scope.level === 'global') return;
+    const resolved = record === undefined ? registeredRecord(token) : record;
+    if (resolved === null || resolved === undefined) return;
+    liveness.touch(token, { record: resolved });
+  }
+
+  function beginTransientOperation({ token, operationId, claimedKind }) {
+    if (liveness === null || typeof operationId !== 'string' || operationId === '') return;
+    if (isAppShellRequest(token, claimedKind)) return;
+    liveness.operationBegin(operationId, {
+      token: scopeOfToken(token)?.level === 'global' ? null : token,
+      clientId: null,
+      kind: claimedKind ?? 'cli',
+    });
+  }
+
   /* ── 四个路由 ── */
 
   function handleHealth(response) {
@@ -320,20 +449,58 @@ export function createHostServer({
 
   async function handleRpc(request, response) {
     const token = clientTokenOf(request);
-    let body;
+    // F2：调用方断连 = 取消信号；请求号/期限从请求头进分派器（请求体信封不动）。
+    const operation = requestOperationOf(request, response);
     try {
-      const raw = await readBody(request);
-      body = raw === '' ? {} : JSON.parse(raw);
-    } catch {
-      // 非法 JSON 是请求形状问题；先看令牌，免得无令牌的调用方从错误里读出参数规则。
-      if (token === undefined) return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
-      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
+      let body;
+      try {
+        const raw = await readBody(request);
+        body = raw === '' ? {} : JSON.parse(raw);
+      } catch {
+        // 非法 JSON 是请求形状问题；先看令牌，免得无令牌的调用方从错误里读出参数规则。
+        if (token === undefined) return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '请求体不是合法的 JSON'));
+      }
+      if (liveness !== null && !liveness.admitsNewConnection()) {
+        return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新请求'));
+      }
+      if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
+        return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
+      }
+      // 先确认令牌能解析出作用域，再登记占用；非法令牌交给分派器回 401，不留下占用。
+      const callerScope = scopeOfToken(token);
+      if (callerScope !== null) touchClient(token, { claimedKind: body?.client?.kind });
+      const transientId = operation.operationId ?? `req:${++transientSeq}`;
+      const tracksTransient = callerScope?.level === 'global'
+        && !isAppShellRequest(token, body?.client?.kind);
+      if (tracksTransient) {
+        beginTransientOperation({ token, operationId: transientId, claimedKind: body?.client?.kind });
+      }
+      // 阶段 4：壳专用能力（能力声明 entries: ['shell']）走同一条管线，但只有
+      // `dispatchShell` 认得它们；公开 41 动作与 /mcp 仍只走 `dispatch`。名字判断
+      // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
+      // v2.0 五工具不从公开 /rpc 动作面进入（/rpc 仍只认 41 个公开动作与壳能力）；
+      // MCP 工具走 /mcp 的 tools/call，再进 dispatchDebug。见 Phase 2A §8.1。
+      const shellAction = typeof body?.action === 'string'
+        && typeof dispatcher.handlesShell === 'function'
+        && dispatcher.handlesShell(body.action) === true
+        && typeof dispatcher.dispatchShell === 'function';
+      const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
+      let result;
+      try {
+        result = await run.call(dispatcher, body, {
+          token,
+          operationId: operation.operationId,
+          deadlineAt: operation.deadlineAt,
+          signal: operation.signal,
+        });
+      } finally {
+        if (tracksTransient) liveness?.operationEnd?.(transientId);
+      }
+      return sendJson(response, actionHttpStatus(result), result);
+    } finally {
+      operation.dispose();
     }
-    if (dispatcher === null || typeof dispatcher?.dispatch !== 'function') {
-      return sendJson(response, STATUS_INTERNAL, failure(INTERNAL, '动作面尚未装配'));
-    }
-    const result = await dispatcher.dispatch(body, { token });
-    return sendJson(response, actionHttpStatus(result), result);
   }
 
   /* ── `/mcp`：JSON-RPC over HTTP，一问一答（§4.1、§4.7） ── */
@@ -344,7 +511,7 @@ export function createHostServer({
    * 方法与工具面全部取自 `host/mcp-face.js`（与 stdio 代理同一份定义）。工具参数只由那里的
    * `toolArgumentProblem` 判一次；工具调用交给主机分派器（与 `/rpc` 同一条路），这里不另做校验。
    */
-  async function answerMcpMessage(message, token) {
+  async function answerMcpMessage(message, token, operation) {
     if (message === null || typeof message !== 'object' || Array.isArray(message)) {
       return mcpProtocolError(null, JSONRPC_INVALID_REQUEST, 'invalid request');
     }
@@ -361,7 +528,7 @@ export function createHostServer({
       case 'tools/list':
         return mcpReply(id, { tools: TOOLS });
       case 'tools/call':
-        return callMcpTool(id, params, token);
+        return callMcpTool(id, params, token, operation);
       default:
         // 通知类方法（initialized / cancelled / progress）一律静默吸收，未知请求才报 -32601。
         return isRequest && !method.startsWith('notifications/')
@@ -371,7 +538,7 @@ export function createHostServer({
   }
 
   /** 一次工具调用：结果与错误形状由 `mcp-face` 的 `mcpResult` 统一（与 stdio 代理逐字一致）。 */
-  async function callMcpTool(id, params, token) {
+  async function callMcpTool(id, params, token, operation) {
     const args = params?.arguments ?? {};
     const tool = TOOLS.find((entry) => entry.name === params?.name);
     if (tool === undefined) return mcpProtocolError(id, JSONRPC_INVALID_PARAMS, `unknown tool ${String(params?.name)}`);
@@ -385,9 +552,22 @@ export function createHostServer({
       return mcpReply(id, mcpResult(failure(INTERNAL, '动作面尚未装配'), tool.name));
     }
     try {
-      const result = await dispatcher.dispatch(
-        { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } },
-        { token },
+      const request = { ...rpcRequest(tool.name, args), client: { kind: 'mcp' } };
+      // 五个 debug 工具各自映射到独立的 debug.* 动作，走 dispatchDebug 这张登记表；
+      // 仍然是同一个 runRequest（令牌/作用域/身份/操作登记），不是第二套授权。
+      const run = typeof dispatcher.handlesDebug === 'function'
+        && dispatcher.handlesDebug(request.action) === true
+        && typeof dispatcher.dispatchDebug === 'function'
+        ? dispatcher.dispatchDebug
+        : dispatcher.dispatch;
+      const result = await run.call(dispatcher,
+        request,
+        {
+          token,
+          operationId: operation?.operationId,
+          deadlineAt: operation?.deadlineAt,
+          signal: operation?.signal,
+        },
       );
       return mcpReply(id, mcpResult(result, tool.name));
     } catch (error) {
@@ -405,29 +585,40 @@ export function createHostServer({
     if (scopeOfToken(token) === null) {
       return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
     }
-
-    let raw;
+    if (liveness !== null && !liveness.admitsNewConnection()) {
+      return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新请求'));
+    }
+    touchClient(token, { claimedKind: 'mcp' });
+    // F2：MCP 工具调用也走同一条操作上下文（断连=取消；期限/请求号从同一组头读）。
+    const operation = requestOperationOf(request, response);
     try {
-      raw = await readBody(request);
-    } catch (error) {
-      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
-    }
+      let raw;
+      try {
+        raw = await readBody(request);
+      } catch (error) {
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+      }
 
-    let message;
-    try {
-      message = JSON.parse(raw);
-    } catch {
-      // 与 stdio 相同：解析失败是 JSON-RPC 的 -32700，不是 HTTP 的领域失败。
-      return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
-    }
+      let message;
+      try {
+        message = JSON.parse(raw);
+      } catch {
+        // 与 stdio 相同：解析失败是 JSON-RPC 的 -32700，不是 HTTP 的领域失败。
+        return sendJson(response, STATUS_OK, mcpProtocolError(null, JSONRPC_PARSE_ERROR, 'parse error'));
+      }
 
-    const answer = await answerMcpMessage(message, token);
-    if (answer === null) {
-      response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
-      response.end();
-      return null;
+      const answer = await answerMcpMessage(message, token, operation);
+      if (answer === null) {
+        if (response.writableEnded !== true && response.destroyed !== true) {
+          response.writeHead(STATUS_NO_CONTENT, { connection: 'close' });
+          response.end();
+        }
+        return null;
+      }
+      return sendJson(response, STATUS_OK, answer);
+    } finally {
+      operation.dispose();
     }
-    return sendJson(response, STATUS_OK, answer);
   }
 
   async function handleRegister(request, response) {
@@ -457,20 +648,45 @@ export function createHostServer({
       return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, 'pid 必须是整数'));
     }
     // U7 裁定 A：端点层的 `project?` 别名成 `projectKey`（`register()` 入参保持 projectKey）。
-    // 缺省落 `uncategorized`——"没给"不是"全部项目"，也不是错误。
+    // `kind:'mcp'` 必须显式给合法项目键（v3 §5.4.3）：缺省/空白/保留名/`uncategorized` 都不接受。
+    // `kind:'cli'` 保留 `resolveProjectKey` 的 `uncategorized` 兼容默认。
+    let requestedProject = body.projectKey ?? body.project;
+    // owner 2026-12-22：注册时若 project 传入已注册项目的源文件夹路径，先解析为项目键再校验/绑定；
+    // 注册仍只认 root token（上面已验），解析失败/未命中保持原值走原校验，不放宽鉴权。
+    if (typeof requestedProject === 'string' && projects !== null
+      && typeof projects.resolveProjectInput === 'function') {
+      try {
+        const resolved = await projects.resolveProjectInput(requestedProject);
+        if (typeof resolved === 'string') requestedProject = resolved;
+      } catch {
+        // 保持原值：让既有的参数校验/注册流程按原样处理。
+      }
+    }
     let projectKey;
-    try {
-      projectKey = resolveProjectKey(body.projectKey ?? body.project);
-    } catch (error) {
-      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+    if (body.kind === 'mcp') {
+      const problem = mcpProjectKeyProblem(requestedProject);
+      if (problem !== null) {
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, problem));
+      }
+      projectKey = requestedProject.trim();
+    } else {
+      try {
+        projectKey = resolveProjectKey(requestedProject);
+      } catch (error) {
+        return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, operationErrorMessage(error)));
+      }
     }
     try {
+      if (liveness !== null && !liveness.admitsNewConnection()) {
+        return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新注册'));
+      }
       const registered = clientRegistry.register({
         kind: body.kind,
         projectKey,
         agent: body.agent ?? null,
         pid: body.pid ?? null,
       });
+      touchClient(registered.token, { record: registered.record });
       // 响应只有这三件：令牌绝不回显在错误里，也不带进别的字段。
       return sendJson(response, STATUS_OK, {
         clientId: registered.clientId,
@@ -484,11 +700,15 @@ export function createHostServer({
 
   /** `/events`：WS upgrade，`?token=` 鉴权；首帧 reset 与回放由 U8 的 `subscribe()` 保证。 */
   async function handleEventsUpgrade(request, socket, head) {
-    const scope = scopeOfToken(clientTokenOf(request));
+    const token = clientTokenOf(request);
+    const scope = scopeOfToken(token);
     if (scope === null) return rejectUpgrade(socket, STATUS_UNAUTHORIZED);
+    if (liveness !== null && !liveness.admitsNewConnection()) {
+      return rejectUpgrade(socket, STATUS_CONFLICT);
+    }
     if (events === null || typeof events?.subscribe !== 'function') return rejectUpgrade(socket, STATUS_INTERNAL);
-
     const query = eventsQueryOf(request);
+    touchClient(token);
     wsServer ??= new (await loadWebSocketServer(WebSocketServer))({ noServer: true });
     wsServer.handleUpgrade(request, socket, head, (ws) => {
       // 壳自报 `client=shell&shellPid=<pid>&window=open|hidden`：主机只记录、不遥控窗口。
@@ -569,8 +789,10 @@ export function createHostServer({
     if (service === null || typeof service !== 'object') return [];
     const connection = {
       async admitConnection(request) {
-        const scope = scopeOfToken(clientTokenOf(request));
+        const token = clientTokenOf(request);
+        const scope = scopeOfToken(token);
         if (scope === null) return { rejection: STATUS_UNAUTHORIZED };
+        if (liveness !== null && !liveness.admitsNewConnection()) return { rejection: STATUS_CONFLICT };
         return { peer: null, release: () => {} };
       },
     };
@@ -697,13 +919,22 @@ export function createHostServer({
     attach({ dispatcher: wired } = {}) {
       if (wired !== null && wired !== undefined) dispatcher = wired;
     },
+    /** 新连接闸门与占用快照（组合根注入）。 */
+    liveness,
     /** 宿主状态机（U5 写）：`starting` / `running` / `stopping` / `stopped`。 */
     setState(state) { hostState = state; },
     shellStatus,
     /** 给分派器用的宿主绑定（`host.status` 的 `shell` 与宿主三字段）。 */
     bindings: {
       shellStatus,
-      hostStatus: () => ({ ...hostSnapshot(), shell: shellStatus() }),
+      hostStatus: () => ({
+        ...hostSnapshot(),
+        shell: shellStatus(),
+        liveness: liveness?.snapshot({
+          shellAttached: shellConnections.size > 0,
+          ...(occupancyContext() ?? {}),
+        }) ?? null,
+      }),
     },
     /** 供测试与诊断观察：当前挂载的 upgrade 路由。 */
     upgradePaths: () => [...upgradeRoutes.keys()],

@@ -5,6 +5,7 @@ import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
+import { HUMAN_CAPABILITIES } from '../host/client-identity.js';
 
 class FakeSocket {
   constructor() {
@@ -211,7 +212,7 @@ test('ssh terminal stream: real session + service sends PTY bytes over the binar
   fake.transports[0].emitData('dev@buildbox:~$ ');
   assert.equal(binaryText(), 'dev@buildbox:~$ ');
 
-  await service.writeTerminalInput(session.id, 'echo hi\r');
+  await service.writeTerminalInput(session.id, 'echo hi\r', { capabilities: HUMAN_CAPABILITIES });
   assert.equal(fake.transports[0].writtenText(), 'echo hi\r');
   fake.transports[0].emitData('hi\r\n');
   assert.equal(binaryText(), 'dev@buildbox:~$ hi\r\n');

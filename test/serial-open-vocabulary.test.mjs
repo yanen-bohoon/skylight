@@ -1,21 +1,17 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import os from 'node:os';
-import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { createSerialLogRpcHandler } from '../host/rpc.js';
 import { createSerialSessionTool } from '../host/session-tool.js';
-import { createSerialCliBridge } from '../host/serial-cli-bridge.js';
 import { parseSerialOpenOptions } from '../host/serial-open-options.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
+import { actionHarness } from './action-harness.mjs';
 
 /**
- * 打开串口只该有一套词汇：同一份入参在 RPC、Agent 工具、wait-online 建会话和
- * CLI 桥四个入口必须给出同样的接受/拒绝结论，拒绝时文案也必须是同一句。
+ * 打开串口只该有一套词汇：同一份入参在动作面、Agent 工具、wait-online 建会话和
+ * CLI 入口必须给出同样的接受/拒绝结论，拒绝时文案也必须是同一句。
  */
 
 const VALIDATION_CODE = 'session/validation-failed';
@@ -27,8 +23,6 @@ const OPEN_FIELD_NAMES = Object.freeze({
   baudRate: 'baudRate',
   kind: 'kind',
   stableId: 'stableId',
-  autoReconnect: 'autoReconnect',
-  presencePolicy: 'presencePolicy',
   absenceTimeoutMs: 'absenceTimeoutMs',
   waitForDeviceMs: 'waitForDeviceMs',
   reconnectDelaysMs: 'reconnectDelaysMs',
@@ -75,10 +69,11 @@ function outcome(result, options) {
   };
 }
 
-async function driveRpc(input) {
+async function driveHost(input) {
   const service = createFakeService();
-  const handler = createSerialLogRpcHandler({ service });
-  const result = await handler('session/open', input, undefined, {});
+  // 旧扁平 RPC 的 `session/open` 由冻结动作 `serial.open` 承载：同一份词汇表、同一个码。
+  const { call } = actionHarness({ services: { sessions: service } });
+  const result = await call('serial.open', input);
   return outcome(result, service.calls.at(-1));
 }
 
@@ -98,56 +93,43 @@ async function driveTool(action, input) {
   return outcome(result, service.calls.at(-1));
 }
 
-async function withCliBridge(run) {
+/**
+ * CLI 现在走独立主机的动作面（`serial.open`）：用真 dispatcher + 假服务驱动，
+ * 与 RPC/工具入口对照同一份打开词汇表。`--port` 等 CLI 旗标到 `serial.open` 参数的
+ * 映射在 `serial-cli-standalone.test.mjs` 里单独验。
+ */
+async function driveCli(input) {
   const service = createFakeService();
-  const bridge = createSerialCliBridge({
-    service,
-    discoveryFile: path.join(os.tmpdir(), `dsh-serial-open-vocabulary-${randomUUID()}.json`),
-  });
-  const endpoint = await bridge.ready;
-  try {
-    return await run(endpoint, service);
-  } finally {
-    await bridge.dispose();
+  const clients = new ClientRegistry({ rootToken: VOCAB_ROOT_TOKEN });
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
+  const params = {};
+  for (const [field] of Object.entries(OPEN_FIELD_NAMES)) {
+    if (input[field] !== undefined) params[field] = input[field];
   }
-}
-
-async function driveCli(endpoint, service, input) {
-  const before = service.calls.length;
-  const payload = { action: 'open' };
-  for (const [field, name] of Object.entries(OPEN_FIELD_NAMES)) {
-    if (input[field] !== undefined) payload[name] = input[field];
-  }
-  const response = await fetch(`${endpoint.url}/rpc`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-serial-log-token': endpoint.token },
-    body: JSON.stringify(payload),
-  });
-  const body = await response.json();
-  return outcome(body, service.calls.length > before ? service.calls.at(-1) : undefined);
+  const body = await dispatcher.dispatch(
+    { action: 'serial.open', params, client: { kind: 'cli', pid: 1 } },
+    { token: VOCAB_ROOT_TOKEN },
+  );
+  return outcome(body, service.calls.length > 0 ? service.calls.at(-1) : undefined);
 }
 
 /**
  * 每个字段三行：合法值、非法值、缺省。
- * - 基线请求本身必须合法，所以带 path + stableId + intermittent；
- * - path 的非法行把 presencePolicy 收紧成 strict（intermittent 允许无 path）；
- * - stableId 缺省在 intermittent 下应当被拒（这正是各入口原先漂移的地方）；
- * - wait-online 建会话固定 intermittent + waitForDeviceMs=0，这两项落参单独跳过。
+ * - 基线请求本身必须合法，所以带 path + stableId；
+ * - path 与 stableId 至少给一个；
+ * - wait-online 建会话固定 waitForDeviceMs=0，这项落参单独跳过。
  */
 const BASE = Object.freeze({
   path: 'COM3',
   baudRate: 115200,
   stableId: 'usb-1',
-  presencePolicy: 'intermittent',
 });
 
 const FIELD_MATRIX = Object.freeze([
-  { field: 'path', legal: ' COM7 ', normalized: 'COM7', illegal: { path: '   ', presencePolicy: 'strict' } },
+  { field: 'path', legal: ' COM7 ', normalized: 'COM7', illegal: { path: '   ', stableId: '' }, skipWaitOnline: true },
   { field: 'baudRate', legal: 9600, illegal: 0, omittedValue: DEFAULT_BAUD_RATE },
   { field: 'kind', legal: 'native', illegal: 'usb' },
   { field: 'stableId', legal: ' usb-2 ', normalized: 'usb-2', illegal: '' },
-  { field: 'presencePolicy', legal: 'intermittent', illegal: 'mark' },
-  { field: 'autoReconnect', legal: true, illegal: 'yes' },
   { field: 'absenceTimeoutMs', legal: 500, illegal: -1 },
   { field: 'waitForDeviceMs', legal: 500, illegal: 1.5 },
   { field: 'reconnectDelaysMs', legal: [10, 20], illegal: [10, 1.5] },
@@ -181,7 +163,7 @@ function rowsOf(matrix) {
       field: spec.field,
       variant: 'illegal',
       input: illegalInput,
-      expect: { ok: false },
+      expect: { ok: false, waitOnlineOptions: spec.skipWaitOnline === true },
     });
     const omittedInput = { ...BASE };
     delete omittedInput[spec.field];
@@ -189,30 +171,34 @@ function rowsOf(matrix) {
       field: spec.field,
       variant: 'omitted',
       input: omittedInput,
-      expect: spec.field === 'stableId'
-        ? { ok: false }
-        : {
+      expect: {
           ok: true,
           absent: spec.omittedValue === undefined,
           value: spec.omittedValue,
-          // wait-online 建会话会补上 intermittent 与 waitForDeviceMs: 0。
-          waitOnlineOptions: spec.field !== 'presencePolicy' && spec.field !== 'waitForDeviceMs',
+          // wait-online 建会话会补上 waitForDeviceMs: 0。
+          waitOnlineOptions: spec.field !== 'waitForDeviceMs' && spec.field !== 'stableId',
         },
     });
   }
   return rows;
 }
 
+/**
+ * 动作面在词汇表结论前加一个参数名前缀（`path：…`）。四入口比的是词汇表那一句，
+ * 所以只剥掉这一层入口自带的前缀，核心文案必须逐字相同。
+ */
+const vocabularyMessage = message => (typeof message === 'string' ? message.replace(/^[A-Za-z]+：/, '') : message);
+
 test('serial open: the same input gets the same verdict at all four entry points', async () => {
-  await withCliBridge(async (endpoint, cliService) => {
+  {
     for (const row of rowsOf(FIELD_MATRIX)) {
       const label = `${row.field}/${row.variant}`;
       const results = {
-        rpc: await driveRpc(row.input),
+        host: await driveHost(row.input),
         toolOpen: await driveTool('open', row.input),
-        waitOnline: await driveTool('wait-online', row.input),
-        cli: await driveCli(endpoint, cliService, row.input),
+        cli: await driveCli(row.input),
       };
+      if (row.expect.waitOnlineOptions !== false) results.waitOnline = await driveTool('wait-online', row.input);
 
       for (const [name, result] of Object.entries(results)) {
         assert.equal(result.ok, row.expect.ok, `${label} ${name}: ok mismatch (message=${result.message})`);
@@ -234,10 +220,10 @@ test('serial open: the same input gets the same verdict at all four entry points
 
       const codes = new Set(Object.values(results).map((result) => result.code));
       assert.deepEqual([...codes], [VALIDATION_CODE], `${label}: every entry keeps its own code family`);
-      const messages = new Set(Object.values(results).map((result) => result.message));
+      const messages = new Set(Object.values(results).map((result) => vocabularyMessage(result.message)));
       assert.equal(messages.size, 1, `${label}: one rejection sentence, got ${JSON.stringify([...messages])}`);
     }
-  });
+  }
 });
 
 /* ─────────── §3.5 名字：动作面 → 真服务 → 注册表，一路看到的必须是同一个值 ─────────── */
@@ -273,7 +259,7 @@ class NameOnlySession {
 function nameHarness() {
   const clients = new ClientRegistry({ rootToken: VOCAB_ROOT_TOKEN });
   const registry = new SessionRegistry();
-  const service = new SerialLogService({ createSession: (options) => new NameOnlySession(options), registry });
+  const service = new SerialLogService({ createSession: (options) => new NameOnlySession({ baudRate: 115200, ...options }), registry });
   const dispatcher = createActionDispatcher({ clientRegistry: clients, services: { sessions: service } });
   const open = (params) => dispatcher.dispatch(
     { action: 'serial.open', params, client: { kind: 'shell', pid: 1 } },
@@ -330,10 +316,12 @@ test('open: fallback name is COM3 #1 then COM3 #2 with no recycle', async () => 
   const { open, names, dispatcher } = nameHarness();
 
   const first = await open({ path: 'COM3' });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
   assert.equal(first.value.session.name, 'COM3 #1', '首次兜底名从 1 开始');
 
   // 序号按 (sessionType, endpointBase) 各自计数：别的端口从自己的 #1 起。
   const other = await open({ path: 'COM7' });
+  assert.equal(other.ok, true, JSON.stringify(other.error));
   assert.equal(other.value.session.name, 'COM7 #1', '别的端点有自己的计数器');
 
   // 关掉 #1 再开同一端口：序号**不回收**（G4），下一个是 #2，不是 #1。
@@ -345,28 +333,28 @@ test('open: fallback name is COM3 #1 then COM3 #2 with no recycle', async () => 
   assert.deepEqual(names().sort(), ['COM7 #1'], '关掉的那条已不在列表');
 
   const second = await open({ path: 'COM3', name: '   ' });
+  assert.equal(second.ok, true, JSON.stringify(second.error));
   assert.equal(second.value.session.name, 'COM3 #2', '删除不回收：关掉 #1 之后是 #2（纯空白 name 走兜底）');
   assert.deepEqual(names().sort(), ['COM3 #2', 'COM7 #1']);
 
   // 同一端口第二次打开必然是 `session/already-active`：不做去重、也不顶掉在飞的那条（§4.1 通则 3）。
   const duplicate = await open({ path: 'COM3' });
-  assert.equal(duplicate.ok, false, '同端口重复打开不许成功');
+  assert.equal(duplicate.ok, false, `同端口重复打开不许成功: ${JSON.stringify(duplicate.value)}`);
   assert.equal(duplicate.error.code, 'session/already-active');
   assert.deepEqual(names().sort(), ['COM3 #2', 'COM7 #1'], '被拒的那次没有消耗序号、也没多出一条会话');
 });
 
 test('serial open: the agent tool now accepts full 7E1 framing', async () => {
   const input = { path: 'COM7', baudRate: 115200, dataBits: 7, parity: 'even', stopBits: 2 };
-  const rpc = await driveRpc(input);
+  const host = await driveHost(input);
   const toolOpen = await driveTool('open', input);
   const waitOnline = await driveTool('wait-online', {
     ...input,
     stableId: 'usb-1',
-    presencePolicy: 'intermittent',
-  });
-  const cli = await withCliBridge((endpoint, service) => driveCli(endpoint, service, input));
+    });
+  const cli = await driveCli(input);
 
-  for (const [name, result] of Object.entries({ rpc, toolOpen, waitOnline, cli })) {
+  for (const [name, result] of Object.entries({ host, toolOpen, waitOnline, cli })) {
     assert.equal(result.ok, true, `${name}: 7E1 must be accepted`);
     assert.equal(result.options.dataBits, 7, `${name}: dataBits`);
     assert.equal(result.options.parity, 'even', `${name}: parity`);
@@ -383,13 +371,12 @@ test('serial open vocabulary: success shape and rejection copy', () => {
   const rejected = [
     [null, 'session/open payload must be an object'],
     [[], 'session/open payload must be an object'],
-    [{}, 'session/open requires a non-empty path'],
-    [{ path: 'COM3', presencePolicy: 'mark' }, 'session/open presencePolicy must be strict or intermittent'],
+    [{}, 'session/open requires a non-empty path or stableId'],
     [{ path: 'COM3', baudRate: 0 }, 'session/open baudRate must be a positive integer'],
     [{ path: 'COM3', baudRate: 115200, kind: 'usb' }, 'session/open kind must be native, bridge, or unknown'],
     [{ path: 'COM3', stableId: 42 }, 'session/open stableId must be a non-empty string'],
-    [{ path: 'COM3', presencePolicy: 'intermittent' }, 'session/open intermittent presencePolicy requires a stableId'],
-    [{ path: 'COM3', autoReconnect: 'yes' }, 'session/open autoReconnect must be a boolean'],
+    [{ path: 'COM3', autoReconnect: true }, 'session/open autoReconnect is no longer supported: persistent sessions always recover'],
+    [{ path: 'COM3', presencePolicy: 'strict' }, 'session/open presencePolicy is no longer supported: persistent sessions always recover'],
     [{ path: 'COM3', absenceTimeoutMs: -1 }, 'session/open absenceTimeoutMs must be a non-negative integer'],
     [{ path: 'COM3', waitForDeviceMs: 1.5 }, 'session/open waitForDeviceMs must be a non-negative integer'],
     [{ path: 'COM3', reconnectDelaysMs: [] }, 'session/open reconnectDelaysMs must be a non-empty array'],

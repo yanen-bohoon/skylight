@@ -594,8 +594,11 @@ async function createGuardedAuditHarness({ store, client }) {
   const clock = createClock();
   const audit = new HostAuditLog({ documentStore: store, now: clock.now });
   const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 29 + 11) & 0xff)).toString('base64url');
+  const clients = new ClientRegistry({ rootToken });
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；会话直接开在默认项目。
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
   const dispatcher = createActionDispatcher({
-    clientRegistry: new ClientRegistry({ rootToken }),
+    clientRegistry: clients,
     services: { sessions: service, guard, audit },
   });
   return {
@@ -604,8 +607,12 @@ async function createGuardedAuditHarness({ store, client }) {
     clock,
     // 第三个参数只给"同一会话上换一种身份再写一次"的用例（agent 行 vs 人类零行）。
     dispatch: (action, params, clientOverride = client) => dispatcher.dispatch(
-      { action, params, client: clientOverride },
-      { token: rootToken },
+      {
+        action,
+        params: clientOverride.kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+        client: clientOverride,
+      },
+      { token: clientOverride.kind === 'mcp' ? mcpToken : rootToken },
     ),
     dispose: () => service.dispose(),
   };
@@ -828,11 +835,21 @@ test('audit: an agent serial.write writes one succeeded row and no serial payloa
     const clock = createClock();
     const audit = new HostAuditLog({ documentStore: store, now: clock.now });
     const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + 3) & 0xff)).toString('base64url');
+    const clients = new ClientRegistry({ rootToken });
+    // §5.4.3：agent（mcp）走项目级令牌；壳/CLI 仍用 root（非 MCP 兼容）。
+    const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
     const dispatcher = createActionDispatcher({
-      clientRegistry: new ClientRegistry({ rootToken }),
+      clientRegistry: clients,
       services: { sessions: service, audit },
     });
-    const dispatch = (action, params, client) => dispatcher.dispatch({ action, params, client }, { token: rootToken });
+    const dispatch = (action, params, client) => dispatcher.dispatch(
+      {
+        action,
+        params: client.kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+        client,
+      },
+      { token: client.kind === 'mcp' ? mcpToken : rootToken },
+    );
 
     try {
       const opened = await dispatch('serial.open', { path: 'COM3', baudRate: 115200 }, MCP_CLIENT);

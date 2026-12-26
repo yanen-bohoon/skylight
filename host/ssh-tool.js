@@ -3,6 +3,7 @@ import { execCommand, isValidRegexSource, waitForTerminal } from './terminal-wai
 import { KEY_NAMES, normalizeKeyName } from './terminal-keys.js';
 import { resolveScope } from './project-scope.js';
 import {
+  executionAgentName,
   executionSessionMeta,
   failure,
   serviceErrorCode,
@@ -880,6 +881,7 @@ function buildTool({ service, sshProfileService = null, sshConnect = null }) {
             ...openOptions(values),
             ...values.profileId === null ? {} : { profileId: values.profileId },
             channel: 'tool',
+            agent: executionAgentName(exec),
             scope: callerScope,
           });
           return {
@@ -1230,42 +1232,4 @@ function buildTool({ service, sshProfileService = null, sshConnect = null }) {
  */
 export function createSshTerminalTool({ service, sshProfileService = null, sshConnect = null } = {}) {
   return buildTool({ service: service ?? null, sshProfileService, sshConnect });
-}
-
-/**
- * Register the SSH terminal tool through the optional Host tools service.
- * The tool has the same rights as the human panel and needs no DSH approval.
- *
- * @param {object} ctx
- * @param {{ service?: object }} deps
- * @returns {unknown}
- */
-export function registerSshTerminalTool(ctx, deps = {}) {
-  if (ctx === null || typeof ctx !== 'object') return undefined;
-  const tool = createSshTerminalTool(deps);
-
-  if (typeof ctx.inject === 'function') {
-    return ctx.inject(['tools'], (toolsCtx) => {
-      if (toolsCtx === null || typeof toolsCtx !== 'object') return undefined;
-      if (toolsCtx.tools !== null && typeof toolsCtx.tools?.register === 'function') {
-        if (typeof toolsCtx.effect === 'function') {
-          return toolsCtx.effect(
-            () => toolsCtx.tools.register(tool),
-            'serial-log: ssh tool',
-          );
-        }
-        return toolsCtx.tools.register(tool);
-      }
-      return undefined;
-    });
-  }
-
-  if (ctx.tools !== null && typeof ctx.tools?.register === 'function') {
-    if (typeof ctx.effect === 'function') {
-      return ctx.effect(() => ctx.tools.register(tool), 'serial-log: ssh tool');
-    }
-    return ctx.tools.register(tool);
-  }
-
-  return undefined;
 }

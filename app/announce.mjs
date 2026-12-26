@@ -6,9 +6,9 @@ import { join } from 'node:path';
 import { writeFileAtomically } from '../host/ssh-storage.js';
 
 /**
- * 发现、存活与原子写——四个纯函数按契约 §8.1 从 `host/serial-cli-bridge.js` **原样搬来**，
+ * 发现、存活与原子写——四个纯函数按契约 §8.1 从旧的串口 CLI 桥**原样搬来**，
  * 逻辑一个字没改（`isProcessAlive` / `probeHostHealth` 及其私有判据、`resolveStableDiscoveryDirectory`
- * 的路径口径）。原文件本轮不删（U38 退役），新代码一律从这里 import。
+ * 的路径口径）。那座桥已随旧扁平 RPC 一起删除（item 86），新代码一律从这里 import。
  *
  * 另外补上契约 §4.1 / §3.7 的路径与线索文件：管道名、`host.lock.json`、发现文件。
  * 它们只是拼字符串与读写一份 JSON，不含任何"谁活着"的判断——那种判断只有一处。
@@ -24,8 +24,8 @@ export { writeFileAtomically };
  * 工人的 TEMP 被沙箱重定向到会话私有目录，宿主如果按 os.tmpdir() 写，两边看到的
  * 就不是同一份文件——「宿主明明开着，工人报没开」。所以宿主写用户目录、命令行优先
  * 读它。Windows 用 %LOCALAPPDATA%；其它平台是「先找标准目录 $XDG_RUNTIME_DIR、
- * 找不到再退化 ~/.local/state」这一类做法（不是 ssh-storage 那套 DSH_HOME，两个模块
- * 的落点本来就不同，别混）。
+ * 找不到再退化 ~/.local/state」这一类做法（与 `host/storage-paths.js` 的存储根
+ * 是两个落点，别混）。
  */
 export function resolveStableDiscoveryDirectory({
   env = process.env,
@@ -35,11 +35,11 @@ export function resolveStableDiscoveryDirectory({
   if (platform === 'win32') {
     const configured = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim() : '';
     const base = configured !== '' ? configured : path.join(home, 'AppData', 'Local');
-    return path.join(base, 'dsh-serial-log');
+    return path.join(base, 'skylight-cli');
   }
   const runtime = typeof env.XDG_RUNTIME_DIR === 'string' ? env.XDG_RUNTIME_DIR.trim() : '';
   const base = runtime !== '' ? runtime : path.join(home, '.local', 'state');
-  return path.join(base, 'dsh-serial-log');
+  return path.join(base, 'skylight-cli');
 }
 
 /**
@@ -134,37 +134,18 @@ function probeFailure(error) {
 }
 
 /**
- * 安装目录里那份运行时数据（§3.7 `%LOCALAPPDATA%\io-workbench\`）。
+ * 安装目录里那份运行时数据（§3.7 `%LOCALAPPDATA%\skylight\`）。
  *
- * 与老 CLI 的接头目录（`dsh-serial-log`）是两个落点：那份是过渡期的兼容副本，新主机
+ * 与 CLI 接头目录（`skylight-cli`）是两个落点：那份是过渡期的兼容副本，新主机
  * 只认这里。测试一律传 `directory`，绝不往真实用户目录里写。
+ *
+ * 路径口径与 SSH/日志存储根共用 `host/storage-paths.js` 的那一份（不另算一遍
+ * `LOCALAPPDATA` 的兜底）；这里原样转出，既有 import 不需要改。
  */
-export function resolveHostDirectory({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
-  return path.join(hostStorageBase({ env, platform, home }), HOST_DIRECTORY_NAME);
-}
-
-/** 安装目录名（§3.7）。 */
-const HOST_DIRECTORY_NAME = 'io-workbench';
+export { hostStorageBase, resolveHostDirectory } from '../host/storage-paths.js';
 
 /**
- * 目录的上一级（`%LOCALAPPDATA%` / `$XDG_STATE_HOME`）。SSH 数据与日志目录也挂在它下面，
- * 所以口径只有这一份：几处各算一遍 `LOCALAPPDATA` 的兜底，迟早会有一处算错。
- */
-export function hostStorageBase({ env = process.env, platform = process.platform, home = os.homedir() } = {}) {
-  const configured = typeof env.IO_WORKBENCH_HOME === 'string' ? env.IO_WORKBENCH_HOME.trim() : '';
-  if (configured !== '') return configured;
-  if (platform === 'win32') {
-    return typeof env.LOCALAPPDATA === 'string' && env.LOCALAPPDATA.trim() !== ''
-      ? env.LOCALAPPDATA.trim()
-      : path.join(home, 'AppData', 'Local');
-  }
-  return typeof env.XDG_STATE_HOME === 'string' && env.XDG_STATE_HOME.trim() !== ''
-    ? env.XDG_STATE_HOME.trim()
-    : path.join(home, '.local', 'state');
-}
-
-/**
- * 管道名（§4.1）：`\\.\pipe\io-workbench.<sha256(homedir)[:12]>`。
+ * 管道名（§4.1）：`\\.\pipe\skylight.<sha256(homedir)[:12]>`。
  *
  * 管道本身**就是**锁（§4.3 锁定规则），所以它必须按操作系统用户区分——同名管道在两个
  * 用户之间会撞车；用 homedir 的哈希而不是用户名，是因为用户名大小写与域名写法不唯一。
@@ -176,8 +157,8 @@ export function pipePathFor({ platform = process.platform, home = os.homedir(), 
   const id = createHash('sha256').update(home, 'utf8').digest('hex').slice(0, 12);
   const suffix = instance === '' ? '' : `.${instance}`;
   return platform === 'win32'
-    ? `\\\\.\\pipe\\io-workbench.${id}${suffix}`
-    : path.join(os.tmpdir(), `io-workbench.${id}${suffix}.sock`);
+    ? `\\\\.\\pipe\\skylight.${id}${suffix}`
+    : path.join(os.tmpdir(), `skylight.${id}${suffix}.sock`);
 }
 
 /** 发现文件名（§3.7）：`host-<pid>-<token8>.json`。 */

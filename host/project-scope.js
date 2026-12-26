@@ -46,6 +46,23 @@ export function projectKeyProblem(value) {
 }
 
 /**
+ * MCP 入口的 project 判据：在通用项目键规则之上，禁止把 `uncategorized` 当作显式项目。
+ *
+ * `uncategorized` 只是非 MCP（CLI/旧客户端）缺省时的兼容落点，不是可以点名进入的项目；
+ * MCP 调用必须给出真实工作区键，否则会读写默认桶。这里按 trim 后逐字精确匹配，大小写
+ * 变体仍是另一个项目键；`projectKeyProblem` 本身不改，CLI 默认回退继续可用。
+ *
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function mcpProjectKeyProblem(value) {
+  const problem = projectKeyProblem(value);
+  if (problem !== null) return problem;
+  if (value.trim() === UNCATEGORIZED_PROJECT_KEY) return 'projectKey is not allowed';
+  return null;
+}
+
+/**
  * The scope a caller acts in. An absent or empty key is *not* "all projects":
  * it falls back to the default project, so omitting the key can never widen
  * what the caller sees.

@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createSerialFlashTool, registerSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from '../host/flash-tool.js';
 import { createSerialLogTool } from '../host/agent-tool.js';
 import { SerialLogService } from '../host/serial-service.js';
 
 const FIRMWARE = Buffer.from('firmware-image');
+const FLASH_SCOPE = Object.freeze({ level: 'project', projectKey: 'test-project' });
 const FIRMWARE_SHA = createHash('sha256').update(FIRMWARE).digest('hex');
 
 function createFileSystem(files = { 'C:\\firmware.bin': FIRMWARE }) {
@@ -37,7 +38,7 @@ function createProcessRunner() {
   const queue = [];
   const runner = async (command, args, options) => {
     calls.push({ command, args, options });
-    if (queue.length === 0) return { exitCode: 0, stdout: '', stderr: '' };
+    if (queue.length === 0) return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
     const next = queue.shift();
     if (next instanceof Error) throw next;
     return next;
@@ -50,10 +51,15 @@ function createService() {
   let active = true;
   let suspended = false;
   const session = {
-    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200 }),
+    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, state: 'connected', generation: 1 }),
+    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' }),
   };
   const service = {
-    findSerialSession: () => (active ? session : null),
+    findSerialSession: ({ sessionId, scope } = {}) => {
+      if (!active || sessionId !== 'session-1') return null;
+      if (scope && scope.level !== 'project') return null;
+      return session;
+    },
     isSuspended: () => suspended,
     async close(id) {
       events.push(`close:${id}`);
@@ -66,11 +72,13 @@ function createService() {
     },
     // The suspend/resume protocol itself is covered by serial-service.test.mjs.
     // This fake only proves the tool does its work inside the window.
-    async withFlashSuspended(_label, work) {
+    async withFlashSuspended(_label, work, { sessionId, identity } = {}) {
+      if (sessionId !== 'session-1' || identity?.id !== 'session-1') throw Object.assign(new Error('session/not-found'), { code: 'session/not-found' });
       events.push('suspend');
       suspended = true;
       try {
         return await work({
+          identity: async () => ({ ...session.getIdentity() }),
           output: (text) => events.push(`flash-output:${text}`),
           event: (text, kind) => events.push(`workflow:${kind}:${text}`),
           markDeviceLost: (reason) => events.push(`device-lost:${reason}`),
@@ -104,11 +112,12 @@ test('serial_flash plan: hashes firmware, returns preview, and does not run a pr
 
   const result = await tool.execute({
     action: 'plan',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
     expectedChip: 'esp32s3',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.action, 'plan');
@@ -133,35 +142,39 @@ test('serial_flash plan: uses the active session port and rejects missing/empty 
 
   const activePort = await tool.execute({
     action: 'plan',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: FLASH_SCOPE });
   assert.equal(activePort.ok, true);
   assert.equal(activePort.port, 'COM7');
 
   const missingOffset = await tool.execute({
     action: 'plan',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
   assert.equal(missingOffset.ok, false);
   assert.equal(missingOffset.error.code, 'flash/invalid-plan');
 
   const invalidOffset = await tool.execute({
     action: 'plan',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: 'not-an-offset',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
   assert.equal(invalidOffset.ok, false);
   assert.equal(invalidOffset.error.code, 'flash/invalid-plan');
 
   const missingFile = await tool.execute({
     action: 'plan',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\missing.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
   assert.equal(missingFile.ok, false);
   assert.equal(missingFile.error.code, 'flash/firmware-missing');
 });
@@ -174,7 +187,7 @@ test('serial_flash probe: returns parsed chip information and runs only while su
     stderr: '',
   });
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const result = await tool.execute({ action: 'probe', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.action, 'probe');
@@ -189,7 +202,7 @@ test('serial_flash probe: returns parsed chip information and runs only while su
 test('serial_flash probe: refuses to run without an active Host session', async () => {
   const { tool, process } = createTool({ service: { findSerialSession: () => null } });
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const result = await tool.execute({ action: 'probe', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'session/not-found');
@@ -205,14 +218,14 @@ test('serial_flash probe: timeout with parsed chip is a partial success; empty t
     timedOut: true,
   });
 
-  const partial = await tool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const partial = await tool.execute({ action: 'probe', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   assert.equal(partial.ok, true);
   assert.equal(partial.chip, 'ESP32-S3');
   assert.equal(partial.partial, true);
   assert.equal(partial.timedOut, true);
 
   process.queue.push({ exitCode: null, stdout: '', stderr: '', timedOut: true });
-  const timedOut = await tool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const timedOut = await tool.execute({ action: 'probe', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error.code, 'flash/timeout');
 });
@@ -220,7 +233,7 @@ test('serial_flash probe: timeout with parsed chip is a partial success; empty t
 test('serial_flash probe: reports esptool missing when the resolver has no tool', async () => {
   const { tool } = createTool({ resolveEsptool: async () => null });
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const result = await tool.execute({ action: 'probe', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/esptool-missing');
@@ -228,15 +241,16 @@ test('serial_flash probe: reports esptool missing when the resolver has no tool'
 
 test('serial_flash flash: executes directly without approval, closes/suspends the active session, then resumes', async () => {
   const { tool, process, service } = createTool();
-  process.queue.push({ exitCode: 0, stdout: 'wrote 12 bytes', stderr: '' });
+  process.queue.push({ exitCode: 0, stdout: 'wrote 12 bytes\nHash of data verified.\n', stderr: '' });
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
     verify: true,
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.action, 'flash');
@@ -263,10 +277,11 @@ test('serial_flash flash: refuses without an active Host session and never opens
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'session/not-found');
@@ -277,7 +292,7 @@ test('serial_flash erase: executes directly without approval and never invokes w
   const { tool, process, service } = createTool();
   process.queue.push({ exitCode: 0, stdout: 'erased', stderr: '' });
 
-  const result = await tool.execute({ action: 'erase', portPath: 'COM7' }, {});
+  const result = await tool.execute({ action: 'erase', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.action, 'erase');
@@ -315,10 +330,11 @@ test('serial_flash flash with expectedChip: probe and write both run in the susp
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     expectedChip: 'esp32s3',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.deepEqual(callsWhileSuspended, [true, true]);
@@ -335,11 +351,12 @@ test('serial_flash flash: expected chip mismatch aborts the write and resumes', 
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
     expectedChip: 'esp32c3',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/chip-mismatch');
@@ -367,10 +384,11 @@ test('serial_flash flash expectedChip: a partial probe still allows the write', 
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     expectedChip: 'esp32s3',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.action, 'flash');
@@ -386,10 +404,11 @@ test('serial_flash: truncates process output to a bounded tail', async () => {
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.ok(result.stdout.length <= 8 * 1024);
@@ -404,15 +423,16 @@ test('serial_flash: maps timeout and process failures to distinct error codes', 
 
   const timedOut = await tool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
   assert.equal(timedOut.ok, false);
   assert.equal(timedOut.error.code, 'flash/timeout');
 
   const missingTool = createTool({ processRunner: async () => { throw Object.assign(new Error('not found'), { code: 'ENOENT' }); } }).tool;
-  const missing = await missingTool.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const missing = await missingTool.execute({ action: 'probe', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   assert.equal(missing.ok, false);
   assert.equal(missing.error.code, 'flash/esptool-missing');
 
@@ -428,10 +448,11 @@ test('serial_flash: maps timeout and process failures to distinct error codes', 
   });
   const busy = await busyTool.execute({
     action: 'flash',
+    sessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {});
+  }, { scope: FLASH_SCOPE });
   assert.equal(busy.ok, false);
   assert.equal(busy.error.code, 'flash/port-busy');
 });
@@ -465,7 +486,7 @@ test('flash: only one flash in flight per host', async () => {
     now: () => 1000,
   });
 
-  const first = tool.execute({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' }, {});
+  const first = tool.execute({ action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   // 等第一次真的进到 esptool（不是还在参数解析或建计划里）。
   await inEsptool;
   // 第二个必须**立刻**有结论。单飞被去掉时它会和第一个一起挂在这个 runner 上，
@@ -473,7 +494,7 @@ test('flash: only one flash in flight per host', async () => {
   const NOT_BLOCKED = Symbol('second flash was not rejected');
   let timer = null;
   const bounded = Promise.race([
-    tool.execute({ action: 'flash', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' }, {}),
+    tool.execute({ action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' }, {}),
     new Promise((resolve) => { timer = setTimeout(() => resolve(NOT_BLOCKED), 1000); }),
   ]);
   let second;
@@ -497,7 +518,7 @@ test('flash: only one flash in flight per host', async () => {
   assert.equal(maxInFlight, 1, 'esptool 同时只许有一个在跑');
 
   // 前一次结束后，单飞放行：下一次烧录照常进得去（不是"一次之后永远卡住"）。
-  const again = await tool.execute({ action: 'erase', portPath: 'COM7' }, {});
+  const again = await tool.execute({ action: 'erase', sessionId: 'session-1', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   assert.equal(again.ok, true, '在飞的那次结束后，下一烧录必须照常进行');
   assert.equal(events.filter((event) => event === 'suspend').length, 2);
 
@@ -509,9 +530,9 @@ test('flash: only one flash in flight per host', async () => {
     resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
     now: () => 1000,
   });
-  const crashed = await throwing.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const crashed = await throwing.execute({ action: 'probe', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   assert.equal(crashed.ok, false);
-  const recovered = await throwing.execute({ action: 'probe', portPath: 'COM7' }, {});
+  const recovered = await throwing.execute({ action: 'probe', portPath: 'COM7' }, { scope: FLASH_SCOPE });
   assert.equal(recovered.ok, false, '第二次仍然走到 esptool（没被上一次的异常永久锁死）');
   assert.notEqual(recovered.error.code, 'flash/busy');
 });
@@ -556,13 +577,15 @@ test('serial_flash: flash output and AI timeline share the serial buffer visible
 
   const transports = [];
   const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM7', stableId: 'USB\\TEST\\COM7' }] },
     transportFactory: () => {
       const transport = new SessionTransport();
       transports.push(transport);
       return transport;
     },
   });
-  const session = await service.open({ path: 'COM7', baudRate: 115200 });
+  const session = await service.open({ path: 'COM7', baudRate: 115200, projectKey: FLASH_SCOPE.projectKey });
+  const openedId = session.getInfo().id;
   const processRunner = async (_command, _args, options) => {
     options.onStdout('Flashing...\n');
     options.onStderr('warning\n');
@@ -578,11 +601,12 @@ test('serial_flash: flash output and AI timeline share the serial buffer visible
 
   const result = await tool.execute({
     action: 'flash',
+    sessionId: openedId,
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
-  }, {});
+  }, { scope: FLASH_SCOPE });
 
-  assert.equal(result.ok, true);
+  assert.equal(result.ok, true, JSON.stringify(result.error));
   const snapshot = session.getSnapshot();
   assert.ok(snapshot.lines.some((line) => line.source === 'flash' && line.text === 'Flashing...'));
   assert.ok(snapshot.lines.some((line) => line.source === 'flash' && line.text === 'warning'));
@@ -597,7 +621,7 @@ test('serial_flash: flash output and AI timeline share the serial buffer visible
     service,
     catalog: { list: async () => [{ path: 'COM7', name: 'COM7', stableId: null, vendorId: null, productId: null, kind: 'bridge', chip: 'CP210x' }] },
   });
-  const tail = await serialLog.execute({ action: 'tail', limit: 50 }, {});
+  const tail = await serialLog.execute({ action: 'tail', limit: 50 }, { projectKey: FLASH_SCOPE.projectKey });
   assert.equal(tail.ok, true);
   assert.ok(tail.lines.some((line) => line.text === 'Flashing...' && line.source === 'flash'));
   assert.ok(tail.lines.some((line) => line.source === 'agent'));
@@ -631,8 +655,12 @@ test('serial_flash probe: output and workflow events are visible in the shared s
     async setSignals() {}
   }
 
-  const service = new SerialLogService({ transportFactory: () => new ProbeTransport() });
-  const session = await service.open({ path: 'COM7', baudRate: 115200 });
+  const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM7', stableId: 'USB\\TEST\\COM7' }] },
+    transportFactory: () => new ProbeTransport(),
+  });
+  const session = await service.open({ path: 'COM7', baudRate: 115200, projectKey: FLASH_SCOPE.projectKey });
+  const openedId = session.getInfo().id;
   const processRunner = async (_command, _args, options) => {
     options.onStdout('Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\n');
     return { exitCode: 0, stdout: '', stderr: '' };
@@ -645,7 +673,7 @@ test('serial_flash probe: output and workflow events are visible in the shared s
     now: () => 1000,
   });
 
-  const result = await tool.execute({ action: 'probe' }, {});
+  const result = await tool.execute({ action: 'probe', sessionId: openedId }, { scope: FLASH_SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.chip, 'ESP32-S3');
@@ -658,35 +686,86 @@ test('serial_flash probe: output and workflow events are visible in the shared s
   assert.equal(session.getState(), 'connected');
 
   const serialLog = createSerialLogTool({ service, catalog: { list: async () => [] } });
-  const tail = await serialLog.execute({ action: 'tail', limit: 50 }, {});
+  const tail = await serialLog.execute({ action: 'tail', limit: 50 }, { projectKey: FLASH_SCOPE.projectKey });
   assert.ok(tail.lines.some((line) => line.source === 'flash' && line.text.includes('Chip is ESP32-S3')));
   assert.ok(tail.lines.some((line) => line.source === 'agent' && line.kind === 'success'));
 });
 
-test('serial_flash: registration uses the optional tools service without throwing when absent', () => {
-  let registered = null;
-  let effectLabel = null;
-  const ctx = {
-    inject(names, callback) {
-      assert.deepEqual(names, ['tools']);
-      callback({
-        effect(callbackFn, label) {
-          effectLabel = label;
-          return callbackFn();
-        },
-        tools: {
-          register(tool) {
-            registered = tool;
-            return () => {};
-          },
-        },
-      });
-    },
-  };
+test('serial_flash verify:false: omit --verify, never emit invalid --no-verify, report verification skipped', async () => {
+  const { tool, process } = createTool();
 
-  registerSerialFlashTool(ctx, { service: createService().service });
-  assert.equal(registered.name, 'serial_flash');
-  assert.equal(effectLabel, 'serial-log: flash tool');
-  assert.doesNotThrow(() => registerSerialFlashTool({ inject() {} }, {}));
-  assert.doesNotThrow(() => registerSerialFlashTool({}, {}));
+  const planned = await tool.execute({
+    action: 'plan', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(planned.ok, true, JSON.stringify(planned));
+  assert.equal(planned.verify, false);
+  assert.match(
+    planned.commandPreview,
+    /^python -m esptool --chip esp32 --port COM7 --baud 115200 write_flash 0x10000 C:\\firmware\.bin$/,
+    'commandPreview 省略 --verify 且不带无效的 --no-verify',
+  );
+  assert.deepEqual(
+    planned.command.args.slice(planned.command.args.indexOf('write_flash'), planned.command.args.indexOf('write_flash') + 3),
+    ['write_flash', '0x10000', 'C:\\firmware.bin'],
+  );
+
+  const flashed = await tool.execute({
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(flashed.ok, true, JSON.stringify(flashed));
+  assert.equal(flashed.verification, 'skipped', 'verify:false 时 verification 为 skipped');
+  assert.equal(flashed.plan.verify, false);
+  const writeCall = process.calls.at(-1);
+  const writeIndex = writeCall.args.indexOf('write_flash');
+  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 3), ['write_flash', '0x10000', 'C:\\firmware.bin']);
+  assert.equal(writeCall.args.includes('--no-verify'), false);
+  assert.equal(writeCall.args.includes('--verify'), false);
+  assert.equal(process.calls.length, 1);
+
+  const verified = await tool.execute({
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(verified.ok, true, JSON.stringify(verified));
+  assert.equal(verified.verification, 'passed');
+  assert.equal(process.calls.at(-1).args.includes('--no-verify'), false);
+  const defaultPreview = await tool.execute({
+    action: 'plan', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(defaultPreview.commandPreview.includes('--no-verify'), false);
+});
+
+test('serial_flash verify:false: esptool lacking --verify fails flash/invalid-plan before running or suspending', async () => {
+  const unsupported = createTool({
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'], supportsVerify: false }),
+  });
+  const planned = await unsupported.tool.execute({
+    action: 'plan', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(planned.ok, false, '不支持 --verify 的 esptool 下 plan + verify:false 必须失败');
+  assert.equal(planned.error.code, 'flash/invalid-plan');
+  assert.equal(unsupported.process.calls.length, 0, 'plan 不运行进程');
+  assert.equal(unsupported.service.events.some((event) => event.startsWith('suspend')), false);
+
+  const flashed = await unsupported.tool.execute({
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7', verify: false,
+  }, { scope: FLASH_SCOPE });
+  assert.equal(flashed.ok, false);
+  assert.equal(flashed.error.code, 'flash/invalid-plan');
+  assert.match(flashed.error.message, /--verify/);
+  assert.equal(unsupported.process.calls.length, 0, '失败发生在启动 esptool 之前');
+  assert.equal(unsupported.service.events.includes('suspend'), false, '失败发生在挂起会话之前');
+  assert.ok(unsupported.service.events.some((event) => event.includes('does not support --verify')));
+
+  const stillWorks = await unsupported.tool.execute({
+    action: 'flash', sessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(stillWorks.ok, true, JSON.stringify(stillWorks));
+  assert.equal(stillWorks.verification, 'passed');
+  assert.equal(unsupported.process.calls.at(-1).args.includes('--no-verify'), false);
 });

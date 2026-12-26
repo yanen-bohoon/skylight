@@ -19,11 +19,11 @@ import { TOKEN_HEADER } from '../host/protocol.js';
  */
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const HOST_DIRECTORY = 'io-workbench';
+const HOST_DIRECTORY = 'skylight';
 
 const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-/** 独立临时目录：同时当 IO_WORKBENCH_HOME、HOME、TMPDIR，测试之间/与真桌面端之间零共享。 */
+/** 独立临时目录：同时当 SKYLIGHT_HOME、HOME、TMPDIR，测试之间/与真桌面端之间零共享。 */
 async function tempHome(t, label) {
   const home = await mkdtemp(path.join(tmpdir(), `u39-${label}-`));
   t.after(() => rm(home, { recursive: true, force: true }));
@@ -33,8 +33,8 @@ async function tempHome(t, label) {
 function isolatedEnv(home) {
   return {
     ...process.env,
-    // 发现文件与 host.lock.json 落这里（app/announce.mjs 的 IO_WORKBENCH_HOME 覆盖）。
-    IO_WORKBENCH_HOME: home,
+    // 发现文件与 host.lock.json 落这里（app/announce.mjs 的 SKYLIGHT_HOME 覆盖）。
+    SKYLIGHT_HOME: home,
     // 管道名与 SSH/日志目录按 homedir 算（app/announce.mjs、host/ssh-storage.js），
     // 一起指到临时目录：不写用户真实档案，也不和真桌面端抢同一条管道。
     HOME: home,
@@ -228,7 +228,7 @@ test('entry: 非法 --shell 值一行 stderr 说清合法值，退出码 1，不
   assert.equal(await discoveryIn(home), null, '非法开关不许启动主机，也不许发通告');
 });
 
-test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_status 报 host.running:true', { timeout: 40_000 }, async (t) => {
+test('proxy: mcp/proxy.mjs 冷启动拉起真主机，17 个工具、serial_status 报 host.running:true', { timeout: 40_000 }, async (t) => {
   const home = await tempHome(t, 'proxy');
   const { child, tail } = startChild(t, {
     file: 'mcp/proxy.mjs',
@@ -256,7 +256,8 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_statu
   });
   const initialized = await lines.next();
   assert.equal(initialized.id, 1);
-  assert.equal(initialized.result.serverInfo.name, 'dsh-pane-serial');
+  assert.equal(initialized.result.serverInfo.name, 'skylight');
+  assert.equal(initialized.result.serverInfo.version, '0.3.0');
 
   send({ jsonrpc: '2.0', method: 'notifications/initialized', params: {} });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
@@ -264,15 +265,19 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_statu
   assert.equal(listed.id, 2);
   assert.deepEqual(
     listed.result.tools.map((tool) => tool.name).sort(),
-    ['serial_close', 'serial_list', 'serial_open', 'serial_read', 'serial_status', 'serial_write', 'ssh_close', 'ssh_exec', 'ssh_open'],
-    '工具表只有 9 个，且与 host/mcp-face.js 同名',
+    [
+      'debug_control', 'debug_experiment', 'debug_inspect', 'debug_session', 'debug_trace',
+      'serial_close', 'serial_flash', 'serial_list', 'serial_open', 'serial_raw_read', 'serial_read',
+      'serial_status', 'serial_wait', 'serial_write', 'ssh_close', 'ssh_exec', 'ssh_open',
+    ],
+    '工具表只有 17 个（12 既有 + v2.0 五工具），且与 host/mcp-face.js 同名',
   );
 
   send({
     jsonrpc: '2.0',
     id: 3,
     method: 'tools/call',
-    params: { name: 'serial_status', arguments: {} },
+    params: { name: 'serial_status', arguments: { project: 'C:/work/u39-proxy' } },
   });
   const called = await lines.next(20_000);
   assert.equal(called.id, 3);
@@ -288,15 +293,25 @@ test('proxy: mcp/proxy.mjs 冷启动拉起真主机，9 个工具、serial_statu
   const health = await getHealth(discovery.url);
   assert.deepEqual({ ok: health.body.ok, pid: health.body.pid }, { ok: true, pid: discovery.pid });
 
+  // 新语义：MCP 代理仍连着时不是独占，Host 原子复核拒绝显式停止。
+  const rejected = await rpc(discovery.url, discovery.token, {
+    action: 'host.shutdown',
+    params: { reason: 'test' },
+    client: { kind: 'shell' },
+  });
+  assert.equal(rejected.body.ok, false, 'MCP 仍连接时不得停止主机');
+  assert.equal(rejected.body.error.code, 'host/human-only');
+  assert.equal(existsSync(discovery.file), true, '拒绝后主机仍在运行');
+
+  child.stdin.end();
+  const result = await waitExit(child);
+  assert.equal(result.code, 0, `代理在 stdin 结束后应正常退出；stderr：\n${tail()}`);
+
   const shutdown = await rpc(discovery.url, discovery.token, {
     action: 'host.shutdown',
     params: { reason: 'test' },
     client: { kind: 'shell' },
   });
-  assert.equal(shutdown.body.ok, true, `关主机失败：${JSON.stringify(shutdown.body)}`);
+  assert.equal(shutdown.body.ok, true, `独占后关主机失败：${JSON.stringify(shutdown.body)}`);
   await waitFor(() => (existsSync(discovery.file) ? null : true), { label: '主机发现文件清理', tail });
-
-  child.stdin.end();
-  const result = await waitExit(child);
-  assert.equal(result.code, 0, `代理在 stdin 结束后应正常退出；stderr：\n${tail()}`);
 });

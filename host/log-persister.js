@@ -33,7 +33,6 @@ export async function attachLogPersister({
   now = Date.now,
 }) {
   if (archive === null || archive === undefined || typeof session?.setLinePersister !== 'function') return null;
-  const persistToken = 'log-persist';
   let writer;
   try {
     writer = await archive.openSession({
@@ -43,11 +42,7 @@ export async function attachLogPersister({
       path: typeof path === 'string' ? path : '',
       baudRate,
       createdAt: Number.isFinite(createdAt) ? createdAt : now(),
-      // 队列满时按住串口读（复用既有源头回压），一行不丢；排空后放开。
-      onBackpressure: (stalled) => {
-        if (stalled === true) session.holdReading?.(persistToken);
-        else session.releaseReading?.(persistToken);
-      },
+      // 落盘积压只留在有界写队列里：装不下时明确拒收并记账，不再反向暂停串口采集。
       onFailure: (failure) => {
         session.notePersistFailure?.(failure, failure?.lostLines ?? 0);
       },
@@ -60,8 +55,15 @@ export async function attachLogPersister({
     return null;
   }
   session.setLinePersister({
-    appendLines: (lines) => writer.appendLines(lines),
+    appendLines: (lines, meta) => writer.appendLines(lines, meta),
     stats: () => writer.stats(),
+    offsetOfLine: (cursor) => (typeof writer.offsetOfLine === 'function' ? writer.offsetOfLine(cursor) : null),
   });
+  // raw 与行日志同目录不同 writer；打开失败时 archival 会给一个不可用替身，
+  // 挂上它才能让 `serial_read.raw` 如实报 `open-failed`（失败隔离，§4.5）。
+  const rawPersister = archive.rawPersisterOf?.(sessionId) ?? null;
+  if (rawPersister !== null && typeof session.setRawPersister === 'function') {
+    session.setRawPersister(rawPersister);
+  }
   return writer;
 }
