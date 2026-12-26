@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -437,7 +438,12 @@ test('b7 install -Force: a failure after moving the old tree restores it and cle
   const before = snapshotTree(target);
 
   const command = [
-    'function global:Copy-Item { throw "simulated post-move copy failure" }',
+    '$ErrorActionPreference = "Stop"',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") { throw "simulated post-move copy failure" }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
     '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -Backup -NoShortcuts',
   ].join('\n');
   const result = runPowerShellCommand(command, {
@@ -547,13 +553,17 @@ test('b7 install -Force: a copy failure after the new target is replaced preserv
   const oldSnapshot = snapshotTree(target);
 
   const command = [
-    'function global:Copy-Item {',
-    '  param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)',
-    '  $t = $env:SKYLIGHT_TEST_TARGET',
-    '  if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }',
-    '  New-Item -ItemType Directory -Path $t -Force | Out-Null',
-    '  Set-Content -LiteralPath (Join-Path $t "foreign-sentinel.txt") -Value "REPLACEMENT-DATA" -NoNewline',
-    '  throw "simulated copy failure after target replacement"',
+    '$ErrorActionPreference = "Stop"',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
+    '    $t = $env:SKYLIGHT_TEST_TARGET',
+    '    if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }',
+    '    New-Item -ItemType Directory -Path $t -Force | Out-Null',
+    '    Set-Content -LiteralPath (Join-Path $t "foreign-sentinel.txt") -Value "REPLACEMENT-DATA" -NoNewline',
+    '    throw "simulated copy failure after target replacement"',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
     '}',
     '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -Backup -NoShortcuts',
   ].join('\n');
@@ -852,7 +862,12 @@ test('b7 install -Force default: copy failure restores old tree and leaves zero 
   const oldSnapshot = snapshotTree(target);
 
   const command = [
-    'function global:Copy-Item { throw "simulated default copy failure" }',
+    '$ErrorActionPreference = "Stop"',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*rune-staging*") { throw "simulated default copy failure" }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
     '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
   ].join('\n');
   const result = runPowerShellCommand(command, {
@@ -916,15 +931,18 @@ test('b7 install -Force default: target replacement race preserves both foreign 
 
   const command = [
     '$ErrorActionPreference = "Stop"',
-    'function global:Copy-Item {',
-    '  param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)',
-    '  if ($env:SKYLIGHT_TEST_RACED -ne "1") {',
-    '    $env:SKYLIGHT_TEST_RACED = "1"',
-    '    $t = $env:SKYLIGHT_TEST_TARGET',
-    '    if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }',
-    '    Move-Item -LiteralPath $env:SKYLIGHT_TEST_REPLACEMENT -Destination $t',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
+    '    if ($env:SKYLIGHT_TEST_RACED -ne "1") {',
+    '      $env:SKYLIGHT_TEST_RACED = "1"',
+    '      $t = $env:SKYLIGHT_TEST_TARGET',
+    '      if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }',
+    '      Move-Item -LiteralPath $env:SKYLIGHT_TEST_REPLACEMENT -Destination $t',
+    '    }',
+    '    throw "simulated post-replacement failure"',
     '  }',
-    '  throw "simulated post-replacement failure"',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
     '}',
     '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
   ].join('\n');
@@ -935,8 +953,9 @@ test('b7 install -Force default: target replacement race preserves both foreign 
     SKYLIGHT_TEST_RACED: '0',
   });
   assert.notEqual(result.status, 0, 'raced target must fail install');
-  assert.match(`${result.stdout}\n${result.stderr}`, /install target was replaced or created by another process/);
-  assert.match(`${result.stdout}\n${result.stderr}`, /recovery path:/);
+  const racedOutput = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ');
+  assert.match(racedOutput, /install target was replaced or created by another process/);
+  assert.match(racedOutput, /recovery path:/);
   assert.equal(readFileSync(path.join(target, 'keep.txt'), 'utf8'), 'OTHER-PROCESS-DATA', 'foreign replacement directory must not be deleted');
   assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
   assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
@@ -1141,34 +1160,39 @@ test('b7 install -Force default: partial old-tree deletion before cleanup failur
   const root = createWorkspace(t);
   const pkg = createPackage(root);
   const target = path.join(root, 'app');
-  mkdirSync(path.join(target, 'nested'), { recursive: true });
-  writeFileSync(path.join(target, 'old.txt'), 'old-version');
-  writeFileSync(path.join(target, 'nested', 'data.bin'), Buffer.from([0, 1, 2, 255]));
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'a-first.txt'), 'FIRST-DELETABLE');
+  writeFileSync(path.join(target, 'zzz-locked.txt'), 'LOCKED-SECOND-BYTES');
   const externalSentinel = path.join(root, 'sentinel.txt');
   writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const lockSignal = path.join(root, 'lock.signal');
 
-  const fault = [
+  const command = [
+    '$ErrorActionPreference = "Stop"',
     'function global:New-Object {',
     '  param([string]$TypeName, [object[]]$ArgumentList)',
-    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json" -and -not $global:SkylightFaultDone) {',
-    '    $global:SkylightFaultDone = $true',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
     '    $tx = Get-ChildItem -LiteralPath $env:SKYLIGHT_TEST_ROOT -Force | Where-Object { $_.Name -like "app.rune-transaction-*" } | Select-Object -First 1',
     '    if ($tx) {',
-    '      $oldLeaf = Join-Path $tx.FullName "tree\\old.txt"',
-    '      if (Test-Path -LiteralPath $oldLeaf) { Remove-Item -LiteralPath $oldLeaf -Force }',
-    '      $locked = Join-Path $tx.FullName "tree\\nested\\data.bin"',
+    '      $locked = Join-Path $tx.FullName "tree\\zzz-locked.txt"',
     '      if (Test-Path -LiteralPath $locked) {',
-    '        $global:SkylightFaultLock = [System.IO.File]::Open($locked, "Open", "Read", "Read")',
+    '        $global:SkylightHold = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)',
+    '        Set-Content -LiteralPath $env:SKYLIGHT_TEST_LOCK_SIGNAL -Value "locked" -NoNewline',
     '      }',
     '    }',
     '  }',
     '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
     '}',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
   ].join('\n');
-  const result = installWithFault(pkg, target, fault, {
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
     SKYLIGHT_TEST_ROOT: root,
+    SKYLIGHT_TEST_LOCK_SIGNAL: lockSignal,
   });
-  assert.equal(result.status, 0, `commit must remain successful after cleanup failure:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(result.status, 0, `post-commit cleanup failure keeps committed install:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(existsSync(lockSignal), true, 'fault injection must reach the post-commit lock point');
   assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
   assert.equal(parseJson(result.stdout).ok, true);
   assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'new install must remain intact');
@@ -1177,15 +1201,445 @@ test('b7 install -Force default: partial old-tree deletion before cleanup failur
   assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
   const transactions = findTransactionSibling(root, 'app');
   assert.equal(transactions.length, 1, 'partial old tree must be retained, not restored over new install');
-  assert.equal(existsSync(path.join(root, transactions[0], 'tree', 'old.txt')), false, 'proof that old tree was partially deleted');
-  assert.equal(existsSync(path.join(root, transactions[0], 'tree', 'nested', 'data.bin')), true, 'blocked old file must remain preserved');
-  // Simulated restart: retry install with lock still present from the interrupted run.
-  const operationLock = path.join(root, '.skylight-install-operation.json');
-  writeFileSync(operationLock, JSON.stringify({ installId: 'deadbeefdeadbeefdeadbeefdeadbeef', target }));
+  assert.equal(existsSync(path.join(root, transactions[0], 'tree', 'a-first.txt')), false, 'first old leaf must actually have been deleted');
+  assert.equal(readFileSync(path.join(root, transactions[0], 'tree', 'zzz-locked.txt'), 'utf8'), 'LOCKED-SECOND-BYTES', 'locked old leaf must remain preserved');
   const retry = installPackage(pkg, target, { force: true });
-  assert.notEqual(retry.status, 0, 'restart must refuse to proceed while an operation lock exists');
-  assert.match(`${retry.stdout}\n${retry.stderr}`, /another install operation is in progress/);
-  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'new install must remain intact after restart refusal');
+  assert.equal(retry.status, 0, `retry after residual cleanup warning must succeed:\n${retry.stdout}\n${retry.stderr}`);
+  assert.equal(parseJson(retry.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+});
+
+function runPowerShellCommandAsync(command, extraEnv = {}) {
+  const ps = findPowerShell();
+  assert.ok(ps !== null, 'PowerShell is required for B7 package lifecycle tests');
+  const child = spawn(ps, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', command], {
+    encoding: 'utf8',
+    windowsHide: true,
+    env: { ...process.env, ...extraEnv },
+  });
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const done = new Promise((resolve) => {
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+  });
+  return { child, done };
+}
+
+async function waitForPath(filePath, timeoutMs = 15000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) return true;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return false;
+}
+
+function findNamedEntries(root, targetName) {
+  const found = [];
+  const walk = (dir) => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.name === targetName) found.push(full);
+      if (entry.isDirectory() && !entry.isSymbolicLink()) walk(full);
+    }
+  };
+  walk(root);
+  return found;
+}
+
+function installStagingFaultCommand({ faultFile, faultBody, extraArgs = '' }) {
+  return [
+    '$ErrorActionPreference = "Stop"',
+    'function global:Copy-Item {',
+    '  param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)',
+    `  if (-not (Test-Path -LiteralPath $env:SKYLIGHT_TEST_FAULT_DONE)) {`,
+    '    Set-Content -LiteralPath $env:SKYLIGHT_TEST_FAULT_DONE -Value "1" -NoNewline',
+    faultBody.map((line) => `    ${line}`).join('\n'),
+    '  }',
+    '  Microsoft.PowerShell.Management\\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Recurse:$Recurse -Force:$Force',
+    '}',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like $env:SKYLIGHT_TEST_FAULT_PATTERN -and -not (Test-Path -LiteralPath $env:SKYLIGHT_TEST_FAULT_DONE)) {',
+    '    Set-Content -LiteralPath $env:SKYLIGHT_TEST_FAULT_DONE -Value "1" -NoNewline',
+    faultBody.map((line) => `    ${line}`).join('\n'),
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+    `& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET ${extraArgs}`,
+  ].join('\n');
+}
+
+test('b7 DOT-003: two consecutive clean default overwrites leave zero transaction/state residue and no warning', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+
+  const first = installPackage(pkg, target);
+  assert.equal(first.status, 0, `first install failed:\n${first.stdout}\n${first.stderr}`);
+  assert.doesNotMatch(`${first.stderr}`, /cleanup failed|warning/i, 'first install must not warn');
+  const second = installPackage(pkg, target, { force: true });
+  assert.equal(second.status, 0, `second default overwrite failed:\n${second.stdout}\n${second.stderr}`);
+  assert.doesNotMatch(`${second.stderr}`, /cleanup failed|warning/i, 'second default overwrite must not warn');
+  assert.equal(parseJson(second.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
   assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
-  rmSync(operationLock, { force: true });
+  const leftovers = readdirSync(root).filter((name) => name.includes('.rune-transaction-')
+    || name.includes('.rune-staging-')
+    || name.includes('.rune-backup-')
+    || name.startsWith('.skylight-install-state-'));
+  assert.deepEqual(leftovers, [], 'clean repeated overwrite must leave zero transaction, staging, state, or backup residue');
+});
+
+test('b7 DOT-004: non-Force refusal does not leave a blocking lock for a later Force install', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'OLD-KEEP');
+  const refused = installPackage(pkg, target);
+  assert.notEqual(refused.status, 0, 'non-empty target without -Force must be refused');
+  assert.match(`${refused.stdout}\n${refused.stderr}`, /refusing to overwrite/);
+  const forced = installPackage(pkg, target, { force: true });
+  assert.equal(forced.status, 0, `Force after non-Force refusal must succeed:\n${forced.stdout}\n${forced.stderr}`);
+  assert.equal(parseJson(forced.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.deepEqual(readdirSync(root).filter((name) => name.startsWith('.skylight-install-state-')), []);
+});
+
+test('b7 DOT-004: recoverable copy failure releases lock so a retry succeeds', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const oldSnapshot = snapshotTree(target);
+  const faultDone = path.join(root, 'fault.done');
+  const command = installStagingFaultCommand({
+    faultFile: '*rune-staging*',
+    faultBody: ['throw "simulated staging copy failure"'],
+    extraArgs: '-Force -NoShortcuts',
+  });
+  const failed = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_FAULT_DONE: faultDone,
+    SKYLIGHT_TEST_FAULT_PATTERN: '*rune-staging*',
+  });
+  assert.notEqual(failed.status, 0, 'first install with injected failure must fail');
+  assert.match(`${failed.stdout}\n${failed.stderr}`, /simulated staging copy failure/);
+  assertTreeUnchanged(target, oldSnapshot, 'old tree must stay complete after pre-commit failure');
+  const retried = installPackage(pkg, target, { force: true });
+  assert.equal(retried.status, 0, `retry after rollback must succeed:\n${retried.stdout}\n${retried.stderr}`);
+  assert.equal(parseJson(retried.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-staging-') || name.includes('.rune-transaction-') || name.startsWith('.skylight-install-state-')), []);
+});
+
+test('b7 DOT-004: same normalized target is mutually exclusive while same-parent different targets do not block', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, async (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const targetA = path.join(root, 'appA');
+  const targetB = path.join(root, 'appB');
+  mkdirSync(targetA, { recursive: true });
+  writeFileSync(path.join(targetA, 'old.txt'), 'old-a');
+  mkdirSync(targetB, { recursive: true });
+  writeFileSync(path.join(targetB, 'old.txt'), 'old-b');
+  const signal = path.join(root, 'holding.signal');
+  const faultDone = path.join(root, 'hold.done');
+  const holdCommand = installStagingFaultCommand({
+    faultFile: '*rune-staging*',
+    faultBody: [
+      'Set-Content -LiteralPath $env:SKYLIGHT_TEST_SIGNAL -Value "holding" -NoNewline',
+      'Start-Sleep -Milliseconds 2500',
+    ],
+    extraArgs: '-Force -NoShortcuts',
+  });
+  const first = runPowerShellCommandAsync(holdCommand, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: targetA,
+    SKYLIGHT_TEST_FAULT_DONE: faultDone,
+    SKYLIGHT_TEST_FAULT_PATTERN: '*rune-staging*',
+    SKYLIGHT_TEST_SIGNAL: signal,
+  });
+  assert.equal(await waitForPath(signal), true, 'first install must reach held staging point');
+  const busy = installPackage(pkg, targetA, { force: true });
+  assert.notEqual(busy.status, 0, 'same normalized target must be rejected while first install runs');
+  assert.match(`${busy.stdout}\n${busy.stderr}`, /another install operation is in progress/);
+  const other = installPackage(pkg, targetB, { force: true });
+  assert.equal(other.status, 0, `different target under same parent must not be blocked:\n${other.stdout}\n${other.stderr}`);
+  assert.equal(parseJson(other.stdout).ok, true);
+  const firstResult = await first.done;
+  assert.equal(firstResult.status, 0, `first held install must complete:\n${firstResult.stdout}\n${firstResult.stderr}`);
+  const third = installPackage(pkg, targetA, { force: true });
+  assert.equal(third.status, 0, `lock must be released after first completes:\n${third.stdout}\n${third.stderr}`);
+});
+
+test('b7 DOT-004: process exit during staging is recovered under the per-target lock on restart', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const faultDone = path.join(root, 'exit.done');
+  const command = installStagingFaultCommand({
+    faultFile: '*rune-staging*',
+    faultBody: ['[Environment]::Exit(42)'],
+    extraArgs: '-Force -NoShortcuts',
+  });
+  const crashed = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_FAULT_DONE: faultDone,
+    SKYLIGHT_TEST_FAULT_PATTERN: '*rune-staging*',
+  });
+  assert.equal(crashed.status, 42, `injected process exit must terminate installer:\n${crashed.stdout}\n${crashed.stderr}`);
+  assert.equal(readFileSync(path.join(target, 'old.txt'), 'utf8'), 'old-version', 'old tree must remain intact before restart');
+  const recovered = installPackage(pkg, target, { force: true });
+  assert.equal(recovered.status, 0, `restart after process exit must recover and install:\n${recovered.stdout}\n${recovered.stderr}`);
+  assert.equal(parseJson(recovered.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-staging-') || name.includes('.rune-transaction-') || name.startsWith('.skylight-install-state-')), [], 'restart recovery must leave no staging, transaction, or state residue');
+});
+
+test('b7 DOT-001: foreign leaf injected into the new root before manifest failure is preserved byte-for-byte', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const oldSnapshot = snapshotTree(target);
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const faultDone = path.join(root, 'manifest-fault.done');
+  const command = installStagingFaultCommand({
+    faultFile: '*install-manifest.json',
+    faultBody: [
+      'Set-Content -LiteralPath (Join-Path (Split-Path -Parent $ArgumentList[0]) "foreign-leaf.txt") -Value "FOREIGN-LEAF-BYTES" -NoNewline',
+      'throw "simulated manifest write failure with foreign leaf"',
+    ],
+    extraArgs: '-Force -NoShortcuts',
+  });
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_FAULT_DONE: faultDone,
+    SKYLIGHT_TEST_FAULT_PATTERN: '*install-manifest.json',
+  });
+  assert.notEqual(result.status, 0, 'manifest failure with foreign leaf must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /simulated manifest write failure with foreign leaf/);
+  assertTreeUnchanged(target, oldSnapshot, 'old tree must remain complete byte-for-byte');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  const foreignFiles = findNamedEntries(root, 'foreign-leaf.txt');
+  assert.equal(foreignFiles.length, 1, 'foreign leaf must be preserved in the reported residual path, not deleted');
+  assert.equal(readFileSync(foreignFiles[0], 'utf8'), 'FOREIGN-LEAF-BYTES', 'foreign leaf bytes must remain unchanged');
+  assert.match(`${result.stdout}\n${result.stderr}`, /recovery path:/);
+});
+
+test('b7 DOT-001: foreign leaf injected during copy failure is preserved byte-for-byte with old version', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  writeFileSync(path.join(target, 'keep.bin'), Buffer.from([0, 1, 2, 3, 255]));
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const faultDone = path.join(root, 'copy-fault.done');
+  const command = installStagingFaultCommand({
+    faultFile: '*rune-staging*',
+    faultBody: [
+      'Set-Content -LiteralPath (Join-Path $env:SKYLIGHT_TEST_TARGET "foreign-during-copy.txt") -Value "FOREIGN-COPY-BYTES" -NoNewline',
+      'throw "simulated copy failure with foreign leaf"',
+    ],
+    extraArgs: '-Force -NoShortcuts',
+  });
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_FAULT_DONE: faultDone,
+    SKYLIGHT_TEST_FAULT_PATTERN: '*rune-staging*',
+  });
+  assert.notEqual(result.status, 0, 'copy failure must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /simulated copy failure with foreign leaf/);
+  assert.equal(readFileSync(path.join(target, 'old.txt'), 'utf8'), 'old-version', 'old version files must remain intact');
+  assert.deepEqual(readFileSync(path.join(target, 'keep.bin')), Buffer.from([0, 1, 2, 3, 255]));
+  assert.equal(readFileSync(path.join(target, 'foreign-during-copy.txt'), 'utf8'), 'FOREIGN-COPY-BYTES', 'foreign leaf must remain byte-identical');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+});
+
+test('b7 DOT-002: committed cleanup fails on the second old-tree leaf after a real first deletion and never rolls back', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'a-first.txt'), 'FIRST-DELETABLE');
+  writeFileSync(path.join(target, 'zzz-locked.txt'), 'LOCKED-SECOND-BYTES');
+  const lockSignal = path.join(root, 'lock.signal');
+  const command = [
+    '$ErrorActionPreference = "Stop"',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-committed.json") {',
+    '    $tx = Get-ChildItem -LiteralPath $env:SKYLIGHT_TEST_ROOT -Force | Where-Object { $_.Name -like "app.rune-transaction-*" } | Select-Object -First 1',
+    '    if ($tx) {',
+    '      $locked = Join-Path $tx.FullName "tree\\zzz-locked.txt"',
+    '      if (Test-Path -LiteralPath $locked) {',
+    '        $global:SkylightHold = [IO.File]::Open($locked, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)',
+    '        Set-Content -LiteralPath $env:SKYLIGHT_TEST_LOCK_SIGNAL -Value "locked" -NoNewline',
+    '      }',
+    '    }',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_ROOT: root,
+    SKYLIGHT_TEST_LOCK_SIGNAL: lockSignal,
+  });
+  assert.equal(result.status, 0, `post-commit cleanup failure must not fail committed install:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(existsSync(lockSignal), true, 'fault injection must reach the post-commit lock point');
+  assert.match(`${result.stderr}`, /post-commit old-tree cleanup failed/);
+  assert.equal(parseJson(result.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'new install executable must remain complete');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), true, 'new install manifest must remain complete');
+  assert.equal(existsSync(path.join(target, '.skylight-install-committed.json')), true, 'commit marker must remain persisted');
+  const transactions = findTransactionSibling(root, 'app');
+  assert.equal(transactions.length, 1, 'partial old tree must be retained after mid-cleanup failure');
+  const tree = path.join(root, transactions[0], 'tree');
+  assert.equal(existsSync(path.join(tree, 'a-first.txt')), false, 'cleanup must have actually deleted the first leaf before failing');
+  assert.equal(existsSync(path.join(tree, 'zzz-locked.txt')), true, 'locked second leaf must remain preserved');
+  assert.equal(readFileSync(path.join(tree, 'zzz-locked.txt'), 'utf8'), 'LOCKED-SECOND-BYTES');
+});
+
+
+test('b7 DOT-004: a residual lock file name does not mean busy and is cleaned when the handle closes', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  const key = createHash('sha256').update(target.toLowerCase()).digest('hex');
+  const lockDir = path.join(os.tmpdir(), 'skylight-install-locks');
+  mkdirSync(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, `${key}.lock`);
+  writeFileSync(lockPath, 'stale-residual-not-a-lock');
+  const result = installPackage(pkg, target);
+  assert.equal(result.status, 0, `residual lock file must not block install:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(parseJson(result.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(existsSync(lockPath), false, 'exclusive lock handle cleanup must remove the residual lock file');
+});
+
+test('b7 DOT-002/004: process exit after commit marker keeps new install and restart recovery preserves old residual without rollback', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const command = [
+    '$ErrorActionPreference = "Stop"',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*.skylight-install-state-*.json" -and (Test-Path -LiteralPath (Join-Path $env:SKYLIGHT_TEST_TARGET ".skylight-install-committed.json"))) {',
+    '    [Environment]::Exit(43)',
+    '  }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const crashed = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+  });
+  assert.equal(crashed.status, 43, `injected post-commit exit must terminate installer:\n${crashed.stdout}\n${crashed.stderr}`);
+  assert.equal(existsSync(path.join(target, '.skylight-install-committed.json')), true, 'commit marker must be persistent before exit');
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true, 'committed new install must exist before restart');
+  const firstTransactions = findTransactionSibling(root, 'app');
+  assert.equal(firstTransactions.length, 1, 'old tree transaction must remain after post-commit process exit');
+  assert.equal(readFileSync(path.join(root, firstTransactions[0], 'tree', 'old.txt'), 'utf8'), 'old-version');
+  const recovered = installPackage(pkg, target, { force: true });
+  assert.equal(recovered.status, 0, `restart after post-commit exit must recover and overwrite:\n${recovered.stdout}\n${recovered.stderr}`);
+  assert.match(`${recovered.stderr}`, /post-commit old-tree cleanup deferred after restart/);
+  assert.equal(parseJson(recovered.stdout).ok, true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  const residualPath = path.join(root, firstTransactions[0], 'tree', 'old.txt');
+  assert.equal(existsSync(residualPath), true, 'restart recovery must preserve the old residual without disk-snapshot deletion');
+  assert.equal(readFileSync(residualPath, 'utf8'), 'old-version');
+  assert.deepEqual(readdirSync(root).filter((name) => name.startsWith('.skylight-install-state-')), [], 'pending state removed after recovery');
+});
+
+test('b7 DOT-001: foreign file added to the old tree during staging aborts before switch and preserves it', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const faultDone = path.join(root, 'foreign.done');
+  const command = installStagingFaultCommand({
+    faultFile: '*rune-staging*',
+    faultBody: [
+      'Set-Content -LiteralPath (Join-Path $env:SKYLIGHT_TEST_TARGET "foreign-staging-window.txt") -Value "FOREIGN-WINDOW-BYTES" -NoNewline',
+    ],
+    extraArgs: '-Force -NoShortcuts',
+  });
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_FAULT_DONE: faultDone,
+    SKYLIGHT_TEST_FAULT_PATTERN: '*rune-staging*',
+  });
+  assert.notEqual(result.status, 0, 'old tree modification during staging must fail install before switch');
+  const output = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ');
+  assert.match(output, /old install tree changed while staging/);
+  assert.match(output, /recovery path:/);
+  assert.equal(readFileSync(path.join(target, 'old.txt'), 'utf8'), 'old-version', 'old version must remain intact');
+  assert.equal(readFileSync(path.join(target, 'foreign-staging-window.txt'), 'utf8'), 'FOREIGN-WINDOW-BYTES', 'foreign file must remain byte-identical');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-') || name.includes('.rune-staging-') || name.startsWith('.skylight-install-state-')), [], 'failed pre-switch install must clean owned staging/state residue');
 });
