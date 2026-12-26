@@ -277,7 +277,17 @@ public static class SkylightFs {
 }
 
 function Normalize-Dir([string]$path) {
-  return [IO.Path]::GetFullPath($path).TrimEnd([char[]]@('\', '/'))
+  $full = [IO.Path]::GetFullPath($path)
+  $root = [IO.Path]::GetPathRoot($full)
+  if (-not [string]::IsNullOrEmpty($root)) {
+    $trimmedFull = $full.TrimEnd([char[]]@('\', '/'))
+    $trimmedRoot = $root.TrimEnd([char[]]@('\', '/'))
+    if ([string]::Equals($trimmedFull, $trimmedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+      if ($root.EndsWith('\') -or $root.EndsWith('/')) { return $root }
+      return $root + '\'
+    }
+  }
+  return $full.TrimEnd([char[]]@('\', '/'))
 }
 
 function Test-EntryReparse([int]$attrs) {
@@ -357,8 +367,8 @@ function Assert-ExactProperties($obj, [string[]]$expected, [string]$label) {
 }
 
 function Assert-BackupPath([string]$backupFull, [string]$targetFull) {
-  $root = [IO.Path]::GetPathRoot($backupFull).TrimEnd([char[]]@('\', '/'))
-  if ($backupFull -eq $root) { throw "refusing a drive root as backup: $backupFull" }
+  $root = Normalize-Dir ([IO.Path]::GetPathRoot($backupFull))
+  if ([string]::Equals($backupFull, $root, [StringComparison]::OrdinalIgnoreCase)) { throw "refusing a filesystem root as backup: $backupFull" }
   if ([string]::Equals($backupFull, $targetFull, [StringComparison]::OrdinalIgnoreCase)) {
     throw "backup must not be the install directory itself: $backupFull"
   }
@@ -368,8 +378,13 @@ function Assert-BackupPath([string]$backupFull, [string]$targetFull) {
   if ($backupFull.StartsWith($targetFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
     throw "backup must not be inside the install directory: $backupFull"
   }
-  $targetParent = [IO.Path]::GetDirectoryName($targetFull).TrimEnd([char[]]@('\', '/'))
-  $backupParent = [IO.Path]::GetDirectoryName($backupFull).TrimEnd([char[]]@('\', '/'))
+  $targetParentRaw = [IO.Path]::GetDirectoryName($targetFull)
+  $backupParentRaw = [IO.Path]::GetDirectoryName($backupFull)
+  if ([string]::IsNullOrEmpty($targetParentRaw) -or [string]::IsNullOrEmpty($backupParentRaw)) {
+    throw "backup and install target must have parent directories: $backupFull"
+  }
+  $targetParent = Normalize-Dir $targetParentRaw
+  $backupParent = Normalize-Dir $backupParentRaw
   if (-not [string]::Equals($targetParent, $backupParent, [StringComparison]::OrdinalIgnoreCase)) {
     throw "backup must be a sibling of the install directory: $backupFull"
   }
@@ -536,8 +551,8 @@ function Remove-OwnedBackup([string]$backupFull, $ownership, [string]$targetFull
 
 Ensure-FsHelper
 $targetFull = Normalize-Dir $Target
-$root = [IO.Path]::GetPathRoot($targetFull).TrimEnd([char[]]@('\', '/'))
-if ($targetFull -eq $root) { throw "refusing to uninstall a drive root: $targetFull" }
+$root = Normalize-Dir ([IO.Path]::GetPathRoot($targetFull))
+if ([string]::Equals($targetFull, $root, [StringComparison]::OrdinalIgnoreCase)) { throw "refusing to uninstall a filesystem root: $targetFull" }
 $targetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
 if ($targetAttrs -lt 0) {
   [ordered]@{ ok = $true; target = $targetFull; removed = $false; reason = 'target-missing' } | ConvertTo-Json -Depth 4

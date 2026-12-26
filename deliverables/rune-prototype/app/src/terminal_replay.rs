@@ -69,3 +69,34 @@ pub fn display_line(lines: &[String]) -> String {
         .cloned()
         .unwrap_or_default()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_recording_loads_with_fixed_snapshot() {
+        let recording = load_recording();
+        assert!(recording.cols > 0 && recording.rows > 0);
+        assert!(!recording.lines.is_empty());
+        assert!(recording.lines.iter().any(|line| line.contains("skylight-terminal-replay")));
+        let shown = display_line(&recording.lines);
+        assert!(!shown.trim().is_empty());
+    }
+
+    #[test]
+    fn display_line_takes_last_non_empty_and_parse_reports_missing_fields() {
+        let lines = vec![
+            "first".to_string(),
+            "  ".to_string(),
+            "last".to_string(),
+            "".to_string(),
+        ];
+        assert_eq!(display_line(&lines), "last");
+        assert_eq!(display_line(&[]), "");
+        let parsed = parse_recording(r#"{"snapshot":{"cols":80,"rows":2,"altScreen":true,"lines":["a",""]}}"#).unwrap();
+        assert_eq!((parsed.cols, parsed.rows, parsed.alt_screen), (80, 2, true));
+        assert!(parse_recording("{}").is_err());
+        assert!(parse_recording(r#"{"snapshot":{"cols":1}}"#).is_err());
+    }
+}

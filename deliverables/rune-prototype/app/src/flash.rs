@@ -108,3 +108,124 @@ pub(crate) fn banner_state(s: &State) -> Option<(String, BannerTone)> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_source::SessionInfo;
+
+    fn serial_session(id: &str, state: &str, presence: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: "COM7".to_string(),
+            baud: 115200,
+            project: "demo".to_string(),
+            session_type: "serial".to_string(),
+            state: state.to_string(),
+            presence: presence.to_string(),
+            active: false,
+            unread: false,
+            stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
+            opened_by: "human".to_string(),
+            agent: String::new(),
+            opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".to_string(),
+            stop_bits: 1,
+            flow: "none".to_string(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
+        }
+    }
+
+    #[test]
+    fn fixture_flash_banner_is_warn_without_host() {
+        let mut s = State::default();
+        s.host_mode = false;
+        s.fixture_flashing = true;
+        assert!(flashing_now(&s));
+        assert_eq!(banner_state(&s), Some(("烧录中".to_string(), BannerTone::Warn)));
+        s.fixture_flashing = false;
+        assert!(!flashing_now(&s));
+        assert_eq!(banner_state(&s), None);
+    }
+
+    #[test]
+    fn host_presence_drives_flashing_and_device_lost_recovery() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_selected = Some("s1".to_string());
+        s.host_sessions = vec![serial_session("s1", "open", "online")];
+        sync(&mut s);
+        assert!(!flashing_now(&s));
+        assert!(!s.flash.device_lost);
+        assert_eq!(banner_state(&s), None);
+
+        s.host_sessions[0].presence = "suspended".to_string();
+        sync(&mut s);
+        assert!(flashing_now(&s));
+        assert_eq!(
+            banner_state(&s),
+            Some(("烧录中 · 串口已挂起".to_string(), BannerTone::Warn))
+        );
+
+        s.host_sessions[0].presence = "offline".to_string();
+        s.host_sessions[0].state = "waiting-device".to_string();
+        sync(&mut s);
+        assert!(s.flash.device_lost);
+        assert!(!flashing_now(&s));
+        assert_eq!(
+            banner_state(&s),
+            Some((
+                "设备丢失 · 等待设备（waiting-device / offline）".to_string(),
+                BannerTone::Warn
+            ))
+        );
+
+        s.host_sessions[0].state = "error".to_string();
+        assert_eq!(
+            banner_state(&s),
+            Some(("设备丢失 · 严格会话已置错误".to_string(), BannerTone::Danger))
+        );
+
+        s.host_sessions[0].presence = "online".to_string();
+        s.host_sessions[0].state = "open".to_string();
+        sync(&mut s);
+        assert!(!s.flash.device_lost);
+        assert_eq!(banner_state(&s), None);
+
+        // 恢复在线后再次挂起再恢复，仍能进入并清掉设备丢失态。
+        s.host_sessions[0].presence = "suspended".to_string();
+        sync(&mut s);
+        s.host_sessions[0].presence = "online".to_string();
+        sync(&mut s);
+        assert!(!s.flash.device_lost);
+        assert_eq!(banner_state(&s), None);
+    }
+
+    #[test]
+    fn switching_selected_session_clears_previous_device_lost() {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_selected = Some("s1".to_string());
+        s.host_sessions = vec![
+            serial_session("s1", "open", "suspended"),
+            serial_session("s2", "open", "online"),
+        ];
+        sync(&mut s);
+        s.host_sessions[0].presence = "offline".to_string();
+        sync(&mut s);
+        assert!(s.flash.device_lost);
+        s.host_selected = Some("s2".to_string());
+        sync(&mut s);
+        assert!(!s.flash.device_lost);
+        assert_eq!(banner_state(&s), None);
+    }
+}

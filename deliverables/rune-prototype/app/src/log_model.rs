@@ -451,3 +451,77 @@ pub(crate) fn log_row_height(text: &str, cols: usize) -> f32 {
         27.0 + (rows - 1) as f32 * 19.8
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn esp_log_parser_recognizes_levels_time_tag_and_rejects_special_tags() {
+        let parsed = parse_esp_log_line("I (12345) wifi: connected: ok").unwrap();
+        assert_eq!(parsed.level, 'I');
+        assert_eq!(parsed.device_time, 12345);
+        assert_eq!(parsed.tag, "wifi");
+        assert_eq!(parsed.message, "connected: ok");
+        let spaced = parse_esp_log_line("E( 7 ) tag :  msg").unwrap();
+        assert_eq!((spaced.level, spaced.device_time, spaced.tag, spaced.message), ('E', 7, "tag", "msg"));
+        for raw in [
+            "garbage",
+            "I (12) boot: hello",
+            "E (1) panic: boom",
+            "W (abc) tag: x",
+            "D (1) tag no colon",
+            "V (1) : empty-tag",
+        ] {
+            assert!(parse_esp_log_line(raw).is_none(), "应拒绝 {raw}");
+        }
+    }
+
+    #[test]
+    fn host_time_commas_rates_and_tab_truncation() {
+        assert_eq!(format_host_time(Some(0.0)), "00:00:00.000");
+        assert_eq!(format_host_time(Some(3_661_001.9)), "01:01:01.001");
+        assert_eq!(format_host_time(Some(-1.0)), "23:59:59.999");
+        assert_eq!(format_host_time(None), "--:--:--.---");
+        assert_eq!(format_host_time(Some(f64::NAN)), "--:--:--.---");
+        assert_eq!(with_commas(0), "0");
+        assert_eq!(with_commas(1_234_567), "1,234,567");
+        assert_eq!(format_rate(0), "0 B/s");
+        assert_eq!(format_rate(115200), "115200 B/s");
+        assert_eq!(truncate_tab_name("12345678"), "12345678");
+        assert_eq!(truncate_tab_name("一二三四五六七八九"), "一二三四五六七八…");
+    }
+
+    #[test]
+    fn match_ranges_is_case_insensitive_and_skips_non_boundary_matches() {
+        assert!(match_ranges("abc", "   ").is_empty());
+        assert_eq!(match_ranges("Abcabc", "aBc"), vec![0..3, 3..6]);
+        assert!(match_ranges("İx", "x").is_empty());
+    }
+
+    #[test]
+    fn hex_ansi_visual_width_and_wrap_follow_reference_helpers() {
+        assert_eq!(format_hex_bytes("Aé"), "41 c3 a9");
+        assert_eq!(
+            ansi_segments("\x1b[31mred\x1b[0m plain"),
+            vec![("red".to_string(), Some(31)), (" plain".to_string(), None)]
+        );
+        assert_eq!(ansi_segments("ab\x08c"), vec![("ac".to_string(), None)]);
+        assert_eq!(visual_length("a中\t"), 11);
+        assert_eq!(log_wrap_row_count("xxxx", 0), 1);
+        assert_eq!(log_wrap_row_count("中中中", 4), 2);
+        assert!((log_row_height("中中中", 4) - 46.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn flash_line_count_only_counts_flash_source() {
+        let mut s = State::default();
+        s.lines.clear();
+        s.lines.push_back(LogLine::with_source(0, "serial".into(), LogSource::Serial));
+        s.lines.push_back(LogLine::with_source(1, "flash".into(), LogSource::Flash));
+        s.lines.push_back(LogLine::with_source(2, "agent".into(), LogSource::Agent));
+        assert_eq!(s.flash_line_count(), 1);
+        assert_eq!(LogSource::from_host("flash"), LogSource::Flash);
+        assert_eq!(LogSource::from_host("unknown"), LogSource::Serial);
+    }
+}

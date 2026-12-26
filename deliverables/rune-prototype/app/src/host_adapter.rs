@@ -1251,3 +1251,166 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(id: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            path: format!("COM-{id}"),
+            baud: 115200,
+            project: "demo".to_string(),
+            session_type: "serial".to_string(),
+            state: "open".to_string(),
+            presence: "online".to_string(),
+            active: false,
+            unread: false,
+            stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
+            opened_by: "human".to_string(),
+            agent: String::new(),
+            opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".to_string(),
+            stop_bits: 1,
+            flow: "none".to_string(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
+        }
+    }
+
+    fn entry(seq: u64, text: &str) -> LogEntry {
+        LogEntry {
+            seq,
+            text: text.to_string(),
+            source: "serial".to_string(),
+            kind: String::new(),
+            host_time: None,
+        }
+    }
+
+    fn host_state() -> State {
+        let mut s = State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.host_sessions = vec![session("s1"), session("s2")];
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        s.selected = false;
+        s.tab_open = false;
+        s.lines.clear();
+        s.next_seq = 1;
+        s.live = false;
+        s.host_subscriptions.clear();
+        s.host_tabs.clear();
+        s.host_split = None;
+        s.host_buffers.clear();
+        s.host_cmd = None;
+        s.host_connection = 0;
+        s.host_stale_discarded = 0;
+        s
+    }
+
+    #[test]
+    fn stale_generation_connection_and_zero_events_are_discarded() {
+        let mut s = host_state();
+        s.host_selected = Some("s1".to_string());
+        s.host_subscriptions.insert("s1".to_string(), 2);
+        apply_log_reset(&mut s, "s1", 2, 1, vec![entry(1, "one"), entry(2, "two")]);
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.host_connection, 1);
+
+        apply_log_append(&mut s, "s1", 1, 1, vec![entry(3, "stale-generation")]);
+        apply_log_append(&mut s, "s1", 2, 0, vec![entry(3, "zero-connection")]);
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.host_stale_discarded, 2);
+
+        apply_log_append(&mut s, "s1", 2, 1, vec![entry(3, "three")]);
+        assert_eq!(s.lines.len(), 3);
+        assert_eq!(s.lines[2].text.as_ref(), "three");
+
+        apply_log_state(&mut s, "s1", 2, 5, LogStatus::default());
+        assert_eq!(s.host_connection, 5);
+        apply_log_append(&mut s, "s1", 2, 4, vec![entry(4, "older-connection")]);
+        assert_eq!(s.lines.len(), 3);
+        assert_eq!(s.host_stale_discarded, 3);
+    }
+
+    #[test]
+    fn non_selected_session_buffer_is_isolated_and_restored_on_select() {
+        let mut s = host_state();
+        crate::host_adapter::select_host_session(&mut s, "s1");
+        assert_eq!(s.host_selected.as_deref(), Some("s1"));
+        assert!(s.host_tabs.contains(&"s1".to_string()));
+        s.host_subscriptions.insert("s2".to_string(), 1);
+        apply_log_reset(&mut s, "s2", 1, 1, vec![entry(7, "s2-line")]);
+        apply_log_append(&mut s, "s2", 1, 1, vec![entry(8, "s2-line-2")]);
+        assert!(s.lines.is_empty(), "非选中会话日志不得污染当前活动区");
+        assert_eq!(s.host_buffers.get("s2").map(|b| b.lines.len()), Some(2));
+
+        select_host_session(&mut s, "s2");
+        assert_eq!(s.host_selected.as_deref(), Some("s2"));
+        assert_eq!(s.lines.len(), 2);
+        assert_eq!(s.lines[0].text.as_ref(), "s2-line");
+
+        apply_log_append(&mut s, "s2", 1, 1, vec![entry(9, "s2-line-3")]);
+        select_host_session(&mut s, "s1");
+        assert_eq!(s.host_buffers.get("s2").map(|b| b.lines.len()), Some(3));
+        assert!(s.lines.is_empty());
+    }
+
+    #[test]
+    fn split_toggle_cycles_single_horizontal_vertical_and_tracks_tabs() {
+        let mut s = host_state();
+        select_host_session(&mut s, "s1");
+        select_host_session(&mut s, "s2");
+        assert_eq!(s.host_tabs, vec!["s1".to_string(), "s2".to_string()]);
+        host_toggle_split(&mut s);
+        assert_eq!(s.host_split.as_deref(), Some("s1"));
+        assert!(!s.host_split_vertical);
+        host_toggle_split(&mut s);
+        assert_eq!(s.host_split.as_deref(), Some("s1"));
+        assert!(s.host_split_vertical);
+        host_toggle_split(&mut s);
+        assert_eq!(s.host_split, None);
+        assert!(!s.host_split_vertical);
+    }
+
+    #[test]
+    fn rename_validates_length_and_queues_command_when_operational() {
+        let mut s = host_state();
+        select_host_session(&mut s, "s1");
+        let (tx, rx) = sync_channel(4);
+        s.host_cmd = Some(tx);
+
+        host_open_rename(&mut s);
+        assert_eq!(s.host_rename.as_ref().map(|(id, _)| id.as_str()), Some("s1"));
+        s.host_rename.as_mut().unwrap().1 = TextEdit::new("   ");
+        host_submit_rename(&mut s);
+        assert_eq!(s.host_action_error.as_deref(), Some("改名后的名字不能为空"));
+        assert!(rx.try_recv().is_err());
+
+        s.host_rename.as_mut().unwrap().1 = TextEdit::new(&"名".repeat(41));
+        host_submit_rename(&mut s);
+        assert_eq!(s.host_action_error.as_deref(), Some("改名后的名字必须是 1–40 个字符"));
+        assert!(rx.try_recv().is_err());
+
+        s.host_rename.as_mut().unwrap().1 = TextEdit::new(" 新名字 ");
+        host_submit_rename(&mut s);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            HostCommand::Rename { session_id: "s1".to_string(), name: "新名字".to_string() }
+        );
+        assert!(s.host_rename.is_none());
+        assert_eq!(s.rename_pending.as_deref(), Some("s1"));
+    }
+}

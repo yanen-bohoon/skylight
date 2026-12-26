@@ -635,3 +635,93 @@ test('b7 uninstall -PurgeBackup: removes only the validated backup container lay
   assert.equal(existsSync(backup), false);
   assert.deepEqual(listBackupSiblings(root, 'app'), []);
 });
+
+function tryMapSubstDrive(rootDir) {
+  for (const letter of ['Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z']) {
+    const drive = `${letter}:`;
+    const mapped = spawnSync('subst.exe', [drive, rootDir], { encoding: 'utf8', windowsHide: true });
+    if (mapped.status === 0 && existsSync(`${drive}\\`)) return drive;
+  }
+  return null;
+}
+
+function runScriptFromDirectory(scriptPath, args, cwdPath) {
+  const quote = (value) => `'${String(value).replace(/'/g, "''")}'`;
+  const rendered = args.map((arg) => (arg.startsWith('-') ? arg : quote(arg))).join(' ');
+  const command = `Set-Location -LiteralPath ${quote(cwdPath)}; & ${quote(scriptPath)} ${rendered}`;
+  return runPowerShellCommand(command);
+}
+
+function cleanupMappedRoot(drive, rootDir) {
+  if (drive !== null) {
+    const root = `${drive}\\`;
+    try {
+      for (const name of readdirSync(root)) {
+        if (name === 'elsewhere') continue;
+        rmSync(path.join(root, name), { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    } catch {
+      // Best-effort cleanup before unmapping the temporary drive.
+    }
+    spawnSync('subst.exe', [drive, '/D'], { encoding: 'utf8', windowsHide: true });
+  }
+  try {
+    rmSync(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+test('b7 DOT-009: install/overwrite/rollback under a mapped drive root preserves the drive root parent', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'skylight-b7-drive-root-'));
+  const mappedDir = path.join(root, 'drive-root');
+  mkdirSync(mappedDir, { recursive: true });
+  const drive = tryMapSubstDrive(mappedDir);
+  t.after(() => cleanupMappedRoot(drive, root));
+  if (drive === null) {
+    t.skip('no free drive letter available for subst mapping');
+    return;
+  }
+  const driveRoot = `${drive}\\`;
+  const target = `${drive}\\Skylight`;
+  const elsewhere = `${drive}\\elsewhere`;
+  mkdirSync(elsewhere, { recursive: true });
+  const pkg = createPackage(root);
+  const installScript = path.join(pkg, 'install.ps1');
+  const rollbackScript = path.join(pkg, 'rollback.ps1');
+  const uninstallScript = path.join(pkg, 'uninstall.ps1');
+
+  let result = runScriptFromDirectory(installScript, ['-Target', target, '-NoShortcuts'], elsewhere);
+  assert.equal(result.status, 0, `install under drive root failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(parseJson(result.stdout).ok, true);
+  writeFileSync(path.join(target, 'old-sentinel.txt'), 'drive-root-old');
+  const oldSnapshot = snapshotTree(target);
+
+  result = runScriptFromDirectory(installScript, ['-Target', target, '-Force', '-NoShortcuts'], elsewhere);
+  assert.equal(result.status, 0, `forced overwrite under drive root failed:\n${result.stdout}\n${result.stderr}`);
+  const manifest = readManifest(target);
+  assert.equal(path.win32.dirname(manifest.target).toLowerCase(), driveRoot.toLowerCase());
+  const backup = manifest.backup;
+  assert.ok(backup, 'forced install must record backup');
+  assert.equal(path.win32.dirname(backup).toLowerCase(), driveRoot.toLowerCase(), 'backup must be a sibling directly under drive root');
+  assert.deepEqual(listBackupSiblings(driveRoot, 'Skylight').length, 1);
+  assert.deepEqual(listBackupSiblings(elsewhere, 'Skylight'), [], 'backup must not land in drive-relative current directory');
+  assertTreeUnchanged(backupTree(backup), oldSnapshot, 'backup tree must contain the old payload unchanged');
+
+  result = runScriptFromDirectory(rollbackScript, ['-Target', target], elsewhere);
+  assert.equal(result.status, 0, `rollback under drive root failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(parseJson(result.stdout).restored, true);
+  assertTreeUnchanged(target, oldSnapshot, 'rollback under drive root must restore old payload unchanged');
+  assert.deepEqual(listBackupSiblings(driveRoot, 'Skylight'), []);
+
+  result = runScriptFromDirectory(uninstallScript, ['-Target', target], elsewhere);
+  assert.equal(result.status, 0, `uninstall under drive root failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(existsSync(target), false);
+
+  result = runScriptFromDirectory(installScript, ['-Target', driveRoot, '-NoShortcuts'], elsewhere);
+  assert.notEqual(result.status, 0, 'filesystem root itself must be refused');
+  assert.match(`${result.stdout}\n${result.stderr}`, /filesystem root|drive root/i);
+  assert.equal(existsSync(elsewhere), true);
+});

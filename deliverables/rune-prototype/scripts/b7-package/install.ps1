@@ -283,7 +283,17 @@ public static class SkylightFs {
 }
 
 function Normalize-Dir([string]$path) {
-  return [IO.Path]::GetFullPath($path).TrimEnd([char[]]@('\', '/'))
+  $full = [IO.Path]::GetFullPath($path)
+  $root = [IO.Path]::GetPathRoot($full)
+  if (-not [string]::IsNullOrEmpty($root)) {
+    $trimmedFull = $full.TrimEnd([char[]]@('\', '/'))
+    $trimmedRoot = $root.TrimEnd([char[]]@('\', '/'))
+    if ([string]::Equals($trimmedFull, $trimmedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+      if ($root.EndsWith('\') -or $root.EndsWith('/')) { return $root }
+      return $root + '\'
+    }
+  }
+  return $full.TrimEnd([char[]]@('\', '/'))
 }
 
 function Test-EntryReparse([int]$attrs) {
@@ -457,8 +467,8 @@ if (-not (Test-Path -LiteralPath (Join-Path $payload $exeName) -PathType Leaf)) 
 Ensure-FsHelper
 $targetFull = Normalize-Dir $Target
 $packageFull = Normalize-Dir $packageRoot
-$root = [IO.Path]::GetPathRoot($targetFull).TrimEnd([char[]]@('\', '/'))
-if ($targetFull -eq $root) { throw "refusing to install into a drive root: $targetFull" }
+$root = Normalize-Dir ([IO.Path]::GetPathRoot($targetFull))
+if ([string]::Equals($targetFull, $root, [StringComparison]::OrdinalIgnoreCase)) { throw "refusing to install into a filesystem root: $targetFull" }
 if ([string]::Equals($targetFull, $packageFull, [StringComparison]::OrdinalIgnoreCase)) {
   throw "refusing a target that is the package: $targetFull"
 }
@@ -468,7 +478,9 @@ if ($packageFull.StartsWith($targetFull + '\', [StringComparison]::OrdinalIgnore
 if ($targetFull.StartsWith($packageFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
   throw "refusing a target inside the package: $targetFull"
 }
-$parentFull = [IO.Path]::GetDirectoryName($targetFull).TrimEnd([char[]]@('\', '/'))
+$parentRaw = [IO.Path]::GetDirectoryName($targetFull)
+if ([string]::IsNullOrEmpty($parentRaw)) { throw "install target has no parent directory: $targetFull" }
+$parentFull = Normalize-Dir $parentRaw
 $targetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
 $targetExists = ($targetAttrs -ge 0)
 if ($targetExists) {

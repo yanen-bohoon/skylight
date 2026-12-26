@@ -171,3 +171,25 @@ pub const MONO_12_STRONG18: rune::TextStyle = rune::TextStyle::new(12.0, 600.0).
 /// R2 35：SSH 终端 xterm 13px 字号。
 pub const MONO_13: rune::TextStyle = rune::TextStyle::new(13.0, 400.0).lh(18.0).mono();
 pub const MONO_13_MED: rune::TextStyle = rune::TextStyle::new(13.0, 500.0).lh(18.0).mono();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dark_and_light_palettes_keep_distinct_shell_and_panel_ink() {
+        let dark = dark();
+        let light = light();
+        assert!(dark.dark);
+        assert!(!light.dark);
+        assert_eq!(dark.bg0, Color::srgb(0x151517));
+        assert_eq!(light.bg0, Color::srgb(0xFFFFFF));
+        assert_ne!(dark.accent, light.accent);
+        assert_ne!(dark.success_ink, dark.shell_success_ink);
+        assert_ne!(dark.warn, dark.warn_ink);
+        assert_ne!(light.danger, light.danger_ink);
+        assert_eq!(dark.success_ink, Color::srgb(0x67D690));
+        assert_eq!(light.shell_success_ink, Color::srgb(0x166534));
+        assert!(dark.scrim.a < 1.0 && light.scrim.a < 1.0);
+    }
+}

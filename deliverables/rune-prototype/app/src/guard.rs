@@ -72,3 +72,52 @@ pub fn custom_count(s: &State, command: &str) -> u64 {
 pub fn rules_of<'a>(s: &'a State, class: &str) -> Vec<&'a GuardRule> {
     s.guard.rules.iter().filter(|r| r.class == class).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host_source::parse_json;
+
+    #[test]
+    fn snapshot_projects_enabled_custom_counts_and_rules() {
+        let json = parse_json(
+            r#"{
+                "enabled": {"A": true, "B": false, "C": true, "custom": true},
+                "custom": ["ls", "rm -rf"],
+                "counts": {"A": 3, "custom:ls": 2, "negative": -4},
+                "rules": [
+                    {"id": "r1", "class": "A", "title": "只读", "usage": "ls"},
+                    {"id": "r2", "class": "B"},
+                    {"id": "r3", "class": "A"},
+                    {"title": "missing id"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let mut s = State::default();
+        apply_snapshot(&mut s, &json);
+        assert_eq!(s.blacklist, [true, false, true, true]);
+        assert_eq!(s.guard.custom, vec!["ls".to_string(), "rm -rf".to_string()]);
+        assert_eq!(count(&s, "A"), 3);
+        assert_eq!(count(&s, "negative"), 0);
+        assert_eq!(count(&s, "missing"), 0);
+        assert_eq!(custom_count(&s, "ls"), 2);
+        assert_eq!(custom_count(&s, "rm -rf"), 0);
+        assert_eq!(s.guard.rules.len(), 3);
+        assert_eq!(rules_of(&s, "A").len(), 2);
+        assert_eq!(rules_of(&s, "A")[0].title, "只读");
+        assert_eq!(rules_of(&s, "A")[0].usage, "ls");
+        assert_eq!(rules_of(&s, "B")[0].title, "");
+        assert!(rules_of(&s, "missing").is_empty());
+    }
+
+    #[test]
+    fn empty_or_malformed_snapshot_resets_previous_state() {
+        let mut s = State::default();
+        apply_snapshot(&mut s, &parse_json(r#"{"custom":["a"],"counts":{"A":9}}"#).unwrap());
+        apply_snapshot(&mut s, &parse_json("{}").unwrap());
+        assert_eq!(s.guard.custom.len(), 0);
+        assert_eq!(count(&s, "A"), 0);
+        assert!(s.guard.rules.is_empty());
+    }
+}
