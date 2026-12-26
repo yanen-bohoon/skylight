@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +10,8 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SCRIPT_DIR = path.join(ROOT, 'deliverables', 'rune-prototype', 'scripts', 'b7-package');
 const EXE_NAME = '\u660e\u7a97.exe';
 const LNK_NAME = '\u660e\u7a97.lnk';
+const BACKUP_MARKER = '.skylight-backup.json';
+const BACKUP_TREE = 'tree';
 const WINDOWS_ONLY = process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only';
 
 function findPowerShell() {
@@ -84,6 +86,61 @@ function readManifest(target) {
 
 function writeManifest(target, manifest) {
   writeFileSync(path.join(target, 'install-manifest.json'), JSON.stringify(manifest, null, 2));
+}
+
+function backupTree(backup) {
+  return path.join(backup, BACKUP_TREE);
+}
+
+function backupMarker(backup) {
+  return path.join(backup, BACKUP_MARKER);
+}
+
+function listBackupSiblings(dir, leaf) {
+  return readdirSync(dir).filter((name) => name.startsWith(`${leaf}.rune-backup-`));
+}
+
+function snapshotTree(root) {
+  const result = {};
+  if (!existsSync(root)) return result;
+  const walk = (dir, relBase) => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = path.join(dir, name);
+      const rel = relBase ? `${relBase}/${name}` : name;
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        result[rel] = { type: 'symlink', target: readlinkSync(full) };
+      } else if (st.isDirectory()) {
+        result[rel] = { type: 'directory' };
+        walk(full, rel);
+      } else {
+        result[rel] = { type: 'file', data: readFileSync(full).toString('base64') };
+      }
+    }
+  };
+  walk(root, '');
+  return result;
+}
+
+function assertTreeUnchanged(root, snapshot, label) {
+  assert.deepEqual(snapshotTree(root), snapshot, label);
+}
+
+function createFileSymlink(linkPath, targetPath) {
+  const result = spawnSync('cmd.exe', ['/d', '/c', 'mklink', linkPath, targetPath], { encoding: 'utf8', windowsHide: true });
+  return { ok: result.status === 0, output: `${result.stdout}\n${result.stderr}` };
+}
+
+function createJunctionOrSkip(t, linkPath, targetPath, label) {
+  const result = spawnSync('cmd.exe', ['/d', '/c', 'mklink', '/J', linkPath, targetPath], { encoding: 'utf8', windowsHide: true });
+  if (result.status !== 0) {
+    t.skip(`junction creation unavailable (${label}): ${result.stdout}${result.stderr}`);
+    return false;
+  }
+  t.after(() => {
+    spawnSync('cmd.exe', ['/d', '/c', 'rmdir', linkPath], { encoding: 'utf8', windowsHide: true });
+  });
+  return true;
 }
 
 function assertCurrentIntact(target, sentinelName, sentinelContent) {
@@ -216,7 +273,7 @@ test('b7 rollback: rejects same, ancestor, descendant, external, renamed, and fo
   const manifest = readManifest(target);
   const backup = manifest.backup;
   assert.ok(backup && existsSync(backup), 'install with -Force must create a backup');
-  const backupSentinel = path.join(backup, 'old.txt');
+  const backupSentinel = path.join(backupTree(backup), 'old.txt');
   assert.equal(readFileSync(backupSentinel, 'utf8'), 'old-version');
 
   const victim = path.join(root, 'victim');
@@ -252,7 +309,7 @@ test('b7 rollback: rejects same, ancestor, descendant, external, renamed, and fo
   result = runPowerShellFile(path.join(pkg, 'rollback.ps1'), ['-Target', target, '-Backup', otherBackup]);
   assert.notEqual(result.status, 0, 'backup from another installation must be rejected');
   assertCurrentIntact(target, 'current.txt', 'current-version');
-  assert.equal(existsSync(path.join(otherBackup, 'old.txt')), true);
+  assert.equal(existsSync(path.join(backupTree(otherBackup), 'old.txt')), true);
 
   // Tampered manifest backup metadata must fail closed when no explicit backup is given.
   const tampered = structuredClone(manifest);
@@ -264,7 +321,137 @@ test('b7 rollback: rejects same, ancestor, descendant, external, renamed, and fo
   assert.equal(readFileSync(path.join(victim, 'keep.txt'), 'utf8'), 'keep');
 });
 
-test('b7 rollback: restores the previous tree and removes only the replacement afterward', {
+test('b7 install -Force: rejects old tree containing a plain reserved backup marker before mutation', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-keep');
+  writeFileSync(path.join(target, BACKUP_MARKER), 'ORIGINAL-RESERVED-PLAIN-BYTES');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const before = snapshotTree(target);
+
+  const result = installPackage(pkg, target, { force: true });
+  assert.notEqual(result.status, 0, 'reserved backup marker name in old tree must be rejected');
+  assert.match(`${result.stdout}\n${result.stderr}`, /reserved|backup marker/i);
+  assertTreeUnchanged(target, before, 'old tree bytes must not be modified');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(listBackupSiblings(root, 'app'), [], 'no backup container may be left behind');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+});
+
+test('b7 install -Force: rejects old tree reserved-name file symlink without writing through it', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  const externalSentinel = path.join(root, 'external-sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-keep');
+  const made = createFileSymlink(path.join(target, BACKUP_MARKER), externalSentinel);
+  if (!made.ok) {
+    t.skip(`file symlink creation unavailable: ${made.output.trim()}`);
+    return;
+  }
+  const before = snapshotTree(target);
+
+  const result = installPackage(pkg, target, { force: true });
+  assert.notEqual(result.status, 0, 'reserved-name file symlink in old tree must be rejected');
+  assertTreeUnchanged(target, before, 'old tree and symlink must not be modified');
+  assert.equal(lstatSync(path.join(target, BACKUP_MARKER)).isSymbolicLink(), true);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+});
+
+test('b7 install -Force: rejects old tree reserved-name dangling symlink without mutating its target', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  const externalDir = path.join(root, 'external');
+  mkdirSync(externalDir, { recursive: true });
+  const danglingTarget = path.join(externalDir, 'must-not-be-created.txt');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-keep');
+  const made = createFileSymlink(path.join(target, BACKUP_MARKER), danglingTarget);
+  if (!made.ok) {
+    t.skip(`file symlink creation unavailable: ${made.output.trim()}`);
+    return;
+  }
+  const before = snapshotTree(target);
+  const externalBefore = readdirSync(externalDir).sort();
+
+  const result = installPackage(pkg, target, { force: true });
+  assert.notEqual(result.status, 0, 'reserved-name dangling symlink in old tree must be rejected');
+  assertTreeUnchanged(target, before, 'old tree and dangling symlink must not be modified');
+  assert.equal(lstatSync(path.join(target, BACKUP_MARKER)).isSymbolicLink(), true);
+  assert.equal(existsSync(danglingTarget), false, 'dangling symlink target must not be created');
+  assert.deepEqual(readdirSync(externalDir).sort(), externalBefore);
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+});
+
+test('b7 install -Force: rejects target path with an ancestor junction before mutation', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const realRoot = path.join(root, 'real');
+  const realApp = path.join(realRoot, 'nested', 'app');
+  mkdirSync(realApp, { recursive: true });
+  writeFileSync(path.join(realApp, 'keep.txt'), 'old-keep');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const junctionPath = path.join(root, 'linked');
+  if (!createJunctionOrSkip(t, junctionPath, realRoot, 'ancestor junction')) return;
+  const target = path.join(junctionPath, 'nested', 'app');
+  const before = snapshotTree(realApp);
+
+  const result = installPackage(pkg, target, { force: true });
+  assert.notEqual(result.status, 0, 'ancestor junction must be rejected');
+  assert.match(`${result.stdout}\n${result.stderr}`, /reparse|junction/i);
+  assertTreeUnchanged(realApp, before, 'old tree bytes must not be modified');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.equal(existsSync(path.join(realApp, 'install-manifest.json')), false);
+  assert.deepEqual(listBackupSiblings(path.dirname(realApp), 'app'), []);
+});
+
+test('b7 install -Force: a failure after moving the old tree restores it and cleans only its own container', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-keep');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  writeFileSync(path.join(target, 'nested', 'data.bin'), Buffer.from([0, 1, 2, 255]));
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const before = snapshotTree(target);
+
+  const command = [
+    'function global:Copy-Item { throw "simulated post-move copy failure" }',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+  });
+  assert.notEqual(result.status, 0, 'simulated copy failure must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /simulated post-move copy failure/);
+  assertTreeUnchanged(target, before, 'old tree must be restored byte-for-byte');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(listBackupSiblings(root, 'app'), [], 'install-owned container must be cleaned after restore');
+});
+
+test('b7 install -Force/rollback: backup uses the fixed container layout and rollback restores old bytes', {
   skip: WINDOWS_ONLY,
 }, (t) => {
   const root = createWorkspace(t);
@@ -272,13 +459,25 @@ test('b7 rollback: restores the previous tree and removes only the replacement a
   const target = path.join(root, 'app');
   const desktop = path.join(root, 'desktop');
   const startMenu = path.join(root, 'programs');
-  mkdirSync(target, { recursive: true });
-  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  writeFileSync(path.join(target, 'keep.txt'), 'old-version');
+  writeFileSync(path.join(target, 'nested', 'data.bin'), Buffer.from([0, 1, 2, 255]));
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const oldSnapshot = snapshotTree(target);
+
   let result = installPackage(pkg, target, { force: true, desktop, startMenu, noShortcuts: false });
   assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
   const manifest = readManifest(target);
   const backup = manifest.backup;
   const shortcutPaths = manifest.shortcuts.map((entry) => entry.path);
+  assert.ok(backup && existsSync(backup));
+  assert.deepEqual(readdirSync(backup).sort(), [BACKUP_MARKER, BACKUP_TREE]);
+  assert.equal(lstatSync(backupMarker(backup)).isFile(), true);
+  assert.equal(lstatSync(backupMarker(backup)).isSymbolicLink(), false);
+  assertTreeUnchanged(backupTree(backup), oldSnapshot, 'old tree must be moved intact into the fixed child');
+  assert.equal(existsSync(path.join(backupTree(backup), BACKUP_MARKER)), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
 
   result = runPowerShellFile(path.join(pkg, 'rollback.ps1'), ['-Target', target]);
   assert.equal(result.status, 0, `rollback failed:\n${result.stdout}\n${result.stderr}`);
@@ -286,16 +485,16 @@ test('b7 rollback: restores the previous tree and removes only the replacement a
   assert.equal(rollbackResult.ok, true);
   assert.equal(rollbackResult.restored, true);
   assert.equal(rollbackResult.previousInstallRemoved, true);
-  assert.equal(readFileSync(path.join(target, 'old.txt'), 'utf8'), 'old-version');
-  assert.equal(existsSync(path.join(target, EXE_NAME)), false);
-  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  assertTreeUnchanged(target, oldSnapshot, 'rollback must restore old tree bytes unchanged');
   assert.equal(existsSync(backup), false);
+  assert.equal(existsSync(backupMarker(backup)), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
   for (const shortcut of shortcutPaths) assert.equal(existsSync(shortcut), false);
   const leftovers = readdirSync(root).filter((name) => name.includes('.rune-rollback-current-'));
   assert.deepEqual(leftovers, []);
 });
 
-test('b7 rollback: a failed backup move restores the current installation intact', {
+test('b7 rollback: a failed backup restore restores current data and preserves the complete backup', {
   skip: WINDOWS_ONLY,
 }, (t) => {
   const root = createWorkspace(t);
@@ -310,26 +509,51 @@ test('b7 rollback: a failed backup move restores the current installation intact
   const manifest = readManifest(target);
   const backup = manifest.backup;
   assert.ok(backup && existsSync(backup));
+  const backupTreeSnap = snapshotTree(backupTree(backup));
+  const heldFile = path.join(backupTree(backup), 'old.txt');
+  assert.equal(readFileSync(heldFile, 'utf8'), 'old-version');
 
   const command = [
-    'function global:Move-Item {',
-    '  param([string]$LiteralPath, [string]$Destination)',
-    "  if ($LiteralPath -eq $env:SKYLIGHT_TEST_FAIL_MOVE_FROM) { throw 'simulated move failure' }",
-    '  Microsoft.PowerShell.Management\\Move-Item -LiteralPath $LiteralPath -Destination $Destination',
-    '}',
-    '& $env:SKYLIGHT_TEST_ROLLBACK -Target $env:SKYLIGHT_TEST_TARGET -Backup $env:SKYLIGHT_TEST_BACKUP',
+    '$ErrorActionPreference = "Stop"',
+    '$fs = [IO.File]::Open($env:SKYLIGHT_TEST_HELD, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)',
+    '$code = 0',
+    'try { & $env:SKYLIGHT_TEST_ROLLBACK -Target $env:SKYLIGHT_TEST_TARGET -Backup $env:SKYLIGHT_TEST_BACKUP } catch { [Console]::Error.WriteLine($_.Exception.Message); $code = 1 } finally { $fs.Dispose() }',
+    'exit $code',
   ].join('\n');
   result = runPowerShellCommand(command, {
-    SKYLIGHT_TEST_FAIL_MOVE_FROM: backup,
+    SKYLIGHT_TEST_HELD: heldFile,
     SKYLIGHT_TEST_ROLLBACK: path.join(pkg, 'rollback.ps1'),
     SKYLIGHT_TEST_TARGET: target,
     SKYLIGHT_TEST_BACKUP: backup,
   });
-  assert.notEqual(result.status, 0, 'simulated move failure must fail rollback');
-  assert.match(`${result.stdout}\n${result.stderr}`, /simulated move failure/);
+  assert.notEqual(result.status, 0, 'blocked backup restore must fail rollback');
+  assert.match(`${result.stdout}\n${result.stderr}`, /rollback failed/i);
   assertCurrentIntact(target, 'current.txt', 'current-version');
-  assert.equal(readFileSync(path.join(backup, 'old.txt'), 'utf8'), 'old-version');
-  assert.equal(existsSync(path.join(backup, '.skylight-backup.json')), true);
+  assert.equal(existsSync(backupMarker(backup)), true);
+  assert.deepEqual(snapshotTree(backupTree(backup)), backupTreeSnap, 'complete backup tree must remain');
   const leftovers = readdirSync(root).filter((name) => name.includes('.rune-rollback-current-'));
   assert.deepEqual(leftovers, []);
+});
+
+test('b7 uninstall -PurgeBackup: removes only the validated backup container layout', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  let result = installPackage(pkg, target, { force: true });
+  assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
+  const backup = readManifest(target).backup;
+  assert.ok(backup && existsSync(backup));
+  result = runPowerShellFile(path.join(pkg, 'uninstall.ps1'), ['-Target', target, '-PurgeBackup']);
+  assert.equal(result.status, 0, `uninstall failed:\n${result.stdout}\n${result.stderr}`);
+  const parsed = parseJson(result.stdout);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.removed, true);
+  assert.equal(parsed.backupPurged, true);
+  assert.equal(existsSync(target), false);
+  assert.equal(existsSync(backup), false);
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
 });

@@ -17,6 +17,8 @@ $packageRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $payload = Join-Path $packageRoot 'payload'
 $manifestName = 'install-manifest.json'
 $backupMarkerName = '.skylight-backup.json'
+$backupTreeName = 'tree'
+$backupMarkerSchema = 2
 
 function Ensure-ShortcutHelper {
   if ('SkylightShortcut' -as [type]) { return }
@@ -88,38 +90,323 @@ public static class SkylightShortcut {
 '@
 }
 
+function Ensure-FsHelper {
+  if ('SkylightFs' -as [type]) { return }
+  Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+public sealed class SkylightDirGuard : IDisposable {
+  private SafeFileHandle handle;
+  public uint Attributes { get; private set; }
+  public uint ReparseTag { get; private set; }
+  public string Identity { get; private set; }
+  internal SkylightDirGuard(SafeFileHandle h, uint attrs, uint tag, string identity) {
+    handle = h; Attributes = attrs; ReparseTag = tag; Identity = identity;
+  }
+  public bool IsDirectory { get { return (Attributes & 0x10) != 0; } }
+  public bool IsReparsePoint { get { return (Attributes & 0x400) != 0; } }
+  public void Close() { if (handle != null) { handle.Dispose(); handle = null; } }
+  public void Dispose() { Close(); }
+}
+
+public static class SkylightFs {
+  const uint FILE_READ_ATTRIBUTES = 0x80;
+  const uint DELETE = 0x00010000;
+  const uint GENERIC_READ = 0x80000000;
+  const uint FILE_SHARE_READ = 0x1;
+  const uint FILE_SHARE_WRITE = 0x2;
+  const uint FILE_SHARE_DELETE = 0x4;
+  const uint OPEN_EXISTING = 3;
+  const uint FILE_FLAG_BACKUP_SEMANTICS = 0x02000000;
+  const uint FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+  const int FileRenameInfo = 3;
+  const int FileAttributeTagInfo = 9;
+  const uint INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF;
+
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint creation, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool SetFileInformationByHandle(SafeFileHandle h, int infoClass, IntPtr info, uint size);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandleEx(SafeFileHandle h, int infoClass, out FILE_ATTRIBUTE_TAG_INFO info, uint size);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern uint GetFileAttributesW(string name);
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool CreateDirectoryW(string name, IntPtr sa);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool GetFileInformationByHandle(SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
+
+  [StructLayout(LayoutKind.Sequential)]
+  struct FILE_ATTRIBUTE_TAG_INFO { public uint FileAttributes; public uint ReparseTag; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct BY_HANDLE_FILE_INFORMATION {
+    public uint FileAttributes; public uint CreationTimeLow; public uint CreationTimeHigh;
+    public uint LastAccessTimeLow; public uint LastAccessTimeHigh;
+    public uint LastWriteTimeLow; public uint LastWriteTimeHigh;
+    public uint VolumeSerialNumber; public uint FileSizeHigh; public uint FileSizeLow;
+    public uint NumberOfLinks; public uint FileIndexHigh; public uint FileIndexLow;
+  }
+
+  static SafeFileHandle OpenNoFollow(string path, uint access, uint share) {
+    IntPtr handle = CreateFileW(path, access, share, IntPtr.Zero, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, IntPtr.Zero);
+    if (handle == new IntPtr(-1)) {
+      throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot open path without following reparse points: " + path);
+    }
+    return new SafeFileHandle(handle, true);
+  }
+
+  static void ReadInfo(SafeFileHandle handle, out uint attrs, out uint tag, out string identity) {
+    FILE_ATTRIBUTE_TAG_INFO info;
+    if (!GetFileInformationByHandleEx(handle, FileAttributeTagInfo, out info, (uint)Marshal.SizeOf(typeof(FILE_ATTRIBUTE_TAG_INFO)))) {
+      throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read file attributes");
+    }
+    BY_HANDLE_FILE_INFORMATION bi;
+    if (!GetFileInformationByHandle(handle, out bi)) {
+      throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot read file identity");
+    }
+    attrs = info.FileAttributes;
+    tag = info.ReparseTag;
+    identity = String.Format("{0:x8}:{1:x8}:{2:x8}", bi.VolumeSerialNumber, bi.FileIndexHigh, bi.FileIndexLow);
+  }
+
+  public static int TryGetAttributes(string path) {
+    uint attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+      int err = Marshal.GetLastWin32Error();
+      if (err == 2 || err == 3) return -1;
+      throw new Win32Exception(err, "cannot inspect path attributes: " + path);
+    }
+    return unchecked((int)attrs);
+  }
+
+  public static string GetIdentityNoFollow(string path) {
+    using (SafeFileHandle handle = OpenNoFollow(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)) {
+      uint attrs, tag;
+      string identity;
+      ReadInfo(handle, out attrs, out tag, out identity);
+      return identity;
+    }
+  }
+
+  public static SkylightDirGuard OpenDirectoryGuard(string path) {
+    SafeFileHandle handle = OpenNoFollow(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE);
+    try {
+      uint attrs, tag;
+      string identity;
+      ReadInfo(handle, out attrs, out tag, out identity);
+      if ((attrs & 0x400) != 0) throw new IOException("directory is a reparse point: " + path);
+      if ((attrs & 0x10) == 0) throw new IOException("path is not a directory: " + path);
+      return new SkylightDirGuard(handle, attrs, tag, identity);
+    } catch {
+      handle.Dispose();
+      throw;
+    }
+  }
+
+  public static string ReadAllTextNoFollow(string path) {
+    SafeFileHandle handle = OpenNoFollow(path, GENERIC_READ, FILE_SHARE_READ);
+    try {
+      uint attrs, tag;
+      string identity;
+      ReadInfo(handle, out attrs, out tag, out identity);
+      if ((attrs & 0x400) != 0) throw new IOException("file is a reparse point: " + path);
+      if ((attrs & 0x10) != 0) throw new IOException("path is not a file: " + path);
+      using (FileStream stream = new FileStream(handle, FileAccess.Read, 4096, false)) {
+        using (StreamReader reader = new StreamReader(stream, Encoding.UTF8)) {
+          return reader.ReadToEnd();
+        }
+      }
+    } finally {
+      handle.Dispose();
+    }
+  }
+
+  public static void CreateDirectoryExclusive(string path) {
+    if (!CreateDirectoryW(path, IntPtr.Zero)) {
+      throw new Win32Exception(Marshal.GetLastWin32Error(), "cannot exclusively create backup container: " + path);
+    }
+  }
+
+  public static string MoveDirectoryVerified(string source, string destination, string expectedIdentity) {
+    uint dstAttrs = GetFileAttributesW(destination);
+    if (dstAttrs != INVALID_FILE_ATTRIBUTES) {
+      throw new IOException("destination already exists: " + destination);
+    }
+    int dstErr = Marshal.GetLastWin32Error();
+    if (dstErr != 2 && dstErr != 3) {
+      throw new Win32Exception(dstErr, "cannot inspect destination: " + destination);
+    }
+    using (SafeFileHandle handle = OpenNoFollow(source, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE)) {
+      uint attrs, tag;
+      string identity;
+      ReadInfo(handle, out attrs, out tag, out identity);
+      if ((attrs & 0x400) != 0) throw new IOException("source directory is a reparse point: " + source);
+      if ((attrs & 0x10) == 0) throw new IOException("source path is not a directory: " + source);
+      if (!String.IsNullOrEmpty(expectedIdentity) && !String.Equals(identity, expectedIdentity, StringComparison.OrdinalIgnoreCase)) {
+        throw new IOException("source directory identity changed after validation: " + source);
+      }
+      string fullDestination = Path.GetFullPath(destination);
+      byte[] nameBytes = Encoding.Unicode.GetBytes(fullDestination);
+      int nameOffset = (IntPtr.Size == 8) ? 20 : 12;
+      IntPtr buffer = Marshal.AllocHGlobal(nameOffset + nameBytes.Length + 2);
+      try {
+        for (int i = 0; i < nameOffset + nameBytes.Length + 2; i++) Marshal.WriteByte(buffer, i, 0);
+        Marshal.WriteInt32(buffer, 0, 0);
+        Marshal.WriteIntPtr(buffer, (IntPtr.Size == 8) ? 8 : 4, IntPtr.Zero);
+        Marshal.WriteInt32(buffer, ((IntPtr.Size == 8) ? 8 : 4) + IntPtr.Size, unchecked((int)nameBytes.Length));
+        Marshal.Copy(nameBytes, 0, new IntPtr(buffer.ToInt64() + nameOffset), nameBytes.Length);
+        Marshal.WriteInt16(buffer, nameOffset + nameBytes.Length, 0);
+        if (!SetFileInformationByHandle(handle, FileRenameInfo, buffer, (uint)(nameOffset + nameBytes.Length + 2))) {
+          throw new Win32Exception(Marshal.GetLastWin32Error(), "verified directory move failed: " + source + " -> " + destination);
+        }
+      } finally {
+        Marshal.FreeHGlobal(buffer);
+      }
+      return identity;
+    }
+  }
+
+  public static void DeleteEmptyDirectory(string path) {
+    try {
+      Directory.Delete(path, false);
+    } catch (Exception ex) {
+      throw new IOException("cannot remove empty backup container: " + path, ex);
+    }
+  }
+}
+'@
+}
 
 function Normalize-Dir([string]$path) {
   return [IO.Path]::GetFullPath($path).TrimEnd([char[]]@('\', '/'))
 }
 
-function Assert-NotReparse([string]$path, [string]$label) {
-  if ([string]::IsNullOrWhiteSpace($path)) { return }
-  if ($path -match '^[A-Za-z]:$') { return }
-  if (-not (Test-Path -LiteralPath $path)) { return }
-  $attrs = [IO.File]::GetAttributes($path)
-  if (($attrs -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
-    throw "$label must not be a reparse point: $path"
+function Test-EntryReparse([int]$attrs) {
+  return (($attrs -band [int][IO.FileAttributes]::ReparsePoint) -ne 0)
+}
+
+function Assert-NoReparseAncestors([string]$path, [string]$label, [switch]$AllowMissingFinal) {
+  $full = Normalize-Dir $path
+  $root = [IO.Path]::GetPathRoot($full)
+  if ([string]::IsNullOrWhiteSpace($root)) { throw "$label path is not absolute: $path" }
+  $rel = $full.Substring($root.Length)
+  $parts = $rel.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)
+  $current = $root
+  for ($i = 0; $i -lt $parts.Length; $i++) {
+    if ($current.EndsWith('\')) { $current = $current + $parts[$i] }
+    else { $current = $current + '\' + $parts[$i] }
+    $isFinal = ($i -eq ($parts.Length - 1))
+    $attrs = [SkylightFs]::TryGetAttributes($current)
+    if ($attrs -lt 0) {
+      if ($isFinal -and $AllowMissingFinal) { return }
+      throw "$label ancestor is missing or inaccessible: $current"
+    }
+    if (Test-EntryReparse $attrs) {
+      throw "$label path contains a reparse point: $current"
+    }
+    if (-not $isFinal -and (($attrs -band [int][IO.FileAttributes]::Directory) -eq 0)) {
+      throw "$label ancestor is not a directory: $current"
+    }
   }
 }
 
 function Assert-Container([string]$path, [string]$label) {
-  if (-not (Test-Path -LiteralPath $path -PathType Container)) {
-    throw "$label is missing: $path"
-  }
-  Assert-NotReparse $path $label
-  if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::Directory) -eq 0) {
-    throw "$label is not a directory: $path"
-  }
+  $attrs = [SkylightFs]::TryGetAttributes($path)
+  if ($attrs -lt 0) { throw "$label is missing: $path" }
+  if (Test-EntryReparse $attrs) { throw "$label must not be a reparse point: $path" }
+  if (($attrs -band [int][IO.FileAttributes]::Directory) -eq 0) { throw "$label is not a directory: $path" }
 }
 
 function Assert-RegularFile([string]$path, [string]$label) {
-  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
-    throw "$label is missing: $path"
+  $attrs = [SkylightFs]::TryGetAttributes($path)
+  if ($attrs -lt 0) { throw "$label is missing: $path" }
+  if (Test-EntryReparse $attrs) { throw "$label must not be a reparse point: $path" }
+  if (($attrs -band [int][IO.FileAttributes]::Directory) -ne 0) { throw "$label is not a file: $path" }
+}
+
+function Assert-NoReparseTree([string]$root, [string]$label) {
+  Assert-Container $root $label
+  $stack = New-Object System.Collections.Stack
+  $stack.Push($root)
+  while ($stack.Count -gt 0) {
+    $current = [string]$stack.Pop()
+    $attrs = [SkylightFs]::TryGetAttributes($current)
+    if ($attrs -lt 0) { throw "$label entry disappeared while validating: $current" }
+    if (Test-EntryReparse $attrs) { throw "$label contains a reparse point: $current" }
+    if (($attrs -band [int][IO.FileAttributes]::Directory) -ne 0) {
+      foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($current)) {
+        $stack.Push($child)
+      }
+    }
   }
-  Assert-NotReparse $path $label
-  if (([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::Directory) -ne 0) {
-    throw "$label is not a file: $path"
+}
+
+function Assert-ReservedBackupMarkerAbsent([string]$dir) {
+  foreach ($entry in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
+    $leaf = [IO.Path]::GetFileName($entry)
+    if ([string]::Equals($leaf, $backupMarkerName, [StringComparison]::OrdinalIgnoreCase)) {
+      throw "old install contains reserved backup marker name; refusing to modify it: $entry"
+    }
+  }
+}
+
+function Assert-BackupContainerLayout([string]$backupFull) {
+  Assert-Container $backupFull 'backup container'
+  $markerPath = Join-Path $backupFull $backupMarkerName
+  $treePath = Join-Path $backupFull $backupTreeName
+  Assert-RegularFile $markerPath 'backup marker'
+  Assert-Container $treePath 'backup tree'
+  $entries = @([IO.Directory]::EnumerateFileSystemEntries($backupFull))
+  if ($entries.Count -ne 2) { throw "backup container has unexpected entries: $backupFull" }
+  $sawMarker = $false
+  $sawTree = $false
+  foreach ($entry in $entries) {
+    $leaf = [IO.Path]::GetFileName($entry)
+    if ([string]::Equals($leaf, $backupMarkerName, [StringComparison]::OrdinalIgnoreCase)) { $sawMarker = $true }
+    elseif ([string]::Equals($leaf, $backupTreeName, [StringComparison]::OrdinalIgnoreCase)) { $sawTree = $true }
+    else { throw "backup container has unexpected entry: $entry" }
+  }
+  if (-not ($sawMarker -and $sawTree)) { throw "backup container layout is incomplete: $backupFull" }
+}
+
+function Read-BackupMarker([string]$markerPath) {
+  try {
+    $raw = [SkylightFs]::ReadAllTextNoFollow($markerPath)
+    return $raw | ConvertFrom-Json
+  } catch {
+    throw "backup marker is not valid JSON: $markerPath"
+  }
+}
+
+function Assert-BackupOwnership([string]$backupFull, [string]$targetFull, [string]$installId) {
+  Assert-NoReparseAncestors $backupFull 'backup container'
+  Assert-BackupContainerLayout $backupFull
+  $markerPath = Join-Path $backupFull $backupMarkerName
+  $marker = Read-BackupMarker $markerPath
+  if ($null -eq $marker) { throw "backup marker metadata is missing: $markerPath" }
+  $expected = @('schemaVersion', 'product', 'installId', 'target', 'createdAt', 'sourcePackage')
+  foreach ($name in $expected) {
+    if ($null -eq $marker.PSObject.Properties[$name]) { throw "backup marker metadata missing field: $name" }
+  }
+  foreach ($prop in $marker.PSObject.Properties) {
+    if ($expected -notcontains $prop.Name) { throw "backup marker metadata has unknown field: $($prop.Name)" }
+  }
+  if ($marker.schemaVersion -ne $backupMarkerSchema) { throw "unsupported backup marker schema: $($marker.schemaVersion)" }
+  if (-not ($marker.product -is [string]) -or $marker.product -cne 'Skylight') { throw "backup marker product mismatch: $markerPath" }
+  if (-not ($marker.installId -is [string]) -or -not [string]::Equals([string]$marker.installId, $installId, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "backup marker installId mismatch: $markerPath"
+  }
+  if (-not ($marker.target -is [string])) { throw "backup marker target is invalid: $markerPath" }
+  if (-not [string]::Equals((Normalize-Dir ([string]$marker.target)), $targetFull, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "backup marker target mismatch: $markerPath"
+  }
+  if (-not ($marker.createdAt -is [string]) -or -not ($marker.sourcePackage -is [string])) {
+    throw "backup marker metadata is invalid: $markerPath"
   }
 }
 
@@ -129,124 +416,322 @@ if (-not (Test-Path -LiteralPath $payload -PathType Container)) {
 if (-not (Test-Path -LiteralPath (Join-Path $payload $exeName) -PathType Leaf)) {
   throw "payload executable is missing: $(Join-Path $payload $exeName)"
 }
+Ensure-FsHelper
 $targetFull = Normalize-Dir $Target
 $packageFull = Normalize-Dir $packageRoot
 $root = [IO.Path]::GetPathRoot($targetFull).TrimEnd([char[]]@('\', '/'))
 if ($targetFull -eq $root) { throw "refusing to install into a drive root: $targetFull" }
-if ($targetFull -eq $packageFull -or $packageFull.StartsWith($targetFull + '\')) {
-  throw "refusing a target that is or contains the package: $targetFull"
+if ([string]::Equals($targetFull, $packageFull, [StringComparison]::OrdinalIgnoreCase)) {
+  throw "refusing a target that is the package: $targetFull"
+}
+if ($packageFull.StartsWith($targetFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+  throw "refusing a target that contains the package: $targetFull"
+}
+if ($targetFull.StartsWith($packageFull + '\', [StringComparison]::OrdinalIgnoreCase)) {
+  throw "refusing a target inside the package: $targetFull"
+}
+$parentFull = [IO.Path]::GetDirectoryName($targetFull).TrimEnd([char[]]@('\', '/'))
+Assert-NoReparseAncestors $parentFull 'install target parent'
+Assert-Container $parentFull 'install target parent'
+$parentIdentityBefore = [SkylightFs]::GetIdentityNoFollow($parentFull)
+$installParentGuard = [SkylightFs]::OpenDirectoryGuard($parentFull)
+if (-not [string]::Equals($installParentGuard.Identity, $parentIdentityBefore, [StringComparison]::OrdinalIgnoreCase)) {
+  $installParentGuard.Close()
+  throw "install target parent identity changed during validation: $parentFull"
 }
 
 $installId = [guid]::NewGuid().ToString('N')
 $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 
-# Never overwrite silently. A non-empty target is only replaced with -Force, and then the
-# previous tree is moved aside with an ownership marker so rollback.ps1 can restore it.
 $backup = $null
-if (Test-Path -LiteralPath $targetFull) {
+$backupTreePath = $null
+$backupMarkerPath = $null
+$backupContainerIdentity = $null
+$targetIdentity = $null
+$targetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+$targetExists = ($targetAttrs -ge 0)
+$skipBackupCleanup = $false
+if ($targetExists) {
+  Assert-NoReparseAncestors $targetFull 'install target'
   Assert-Container $targetFull 'install target'
-  $items = @(Get-ChildItem -LiteralPath $targetFull -Force)
+  $targetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+  $items = @([IO.Directory]::EnumerateFileSystemEntries($targetFull))
   if ($items.Count -gt 0) {
     if (-not $Force) {
       throw "target is not empty; refusing to overwrite an existing installation: $targetFull (use -Force to back up and replace it)"
     }
-    $parentFull = [IO.Path]::GetDirectoryName($targetFull).TrimEnd([char[]]@('\', '/'))
-    Assert-NotReparse $parentFull 'install target parent'
+    # Preflight the reserved marker name and every operation-path ancestor before any mutation.
+    Assert-ReservedBackupMarkerAbsent $targetFull
+    Assert-NoReparseAncestors $parentFull 'install target parent'
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $backup = "$targetFull.rune-backup-$stamp-$($installId.Substring(0, 8))"
-    if (Test-Path -LiteralPath $backup) {
+    $targetLeaf = Split-Path -Leaf $targetFull
+    $backup = Join-Path $parentFull ("$targetLeaf.rune-backup-$stamp-$($installId.Substring(0, 8))")
+    if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
       throw "backup path already exists: $backup"
     }
-    Move-Item -LiteralPath $targetFull -Destination $backup
+    $backupTreePath = Join-Path $backup $backupTreeName
+    $backupMarkerPath = Join-Path $backup $backupMarkerName
+
+    [SkylightFs]::CreateDirectoryExclusive($backup)
+    $containerGuard = $null
+    $treeMoved = $false
+    $markerCreated = $false
     try {
+      $containerGuard = [SkylightFs]::OpenDirectoryGuard($backup)
+      $backupContainerIdentity = $containerGuard.Identity
+      $pathIdentity = [SkylightFs]::GetIdentityNoFollow($backup)
+      if (-not [string]::Equals($pathIdentity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "backup container changed immediately after creation: $backup"
+      }
+      if (@([IO.Directory]::EnumerateFileSystemEntries($backup)).Count -ne 0) {
+        throw "backup container is not empty: $backup"
+      }
+      $movedIdentity = [SkylightFs]::MoveDirectoryVerified($targetFull, $backupTreePath, $targetIdentity)
+      $treeMoved = $true
+      if (-not [string]::Equals($movedIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "moved old tree identity does not match validated target: $backupTreePath"
+      }
+      if ([SkylightFs]::TryGetAttributes($targetFull) -ge 0) {
+        throw "install target path was recreated after moving the old tree: $targetFull"
+      }
       $backupMarker = [ordered]@{
-        schemaVersion = 1
+        schemaVersion = $backupMarkerSchema
         product = 'Skylight'
         installId = $installId
         target = $targetFull
         createdAt = (Get-Date).ToString('o')
         sourcePackage = $packageFull
       }
-      $markerPath = Join-Path $backup $backupMarkerName
-      [IO.File]::WriteAllText($markerPath, ($backupMarker | ConvertTo-Json -Depth 4), $utf8)
-      Assert-RegularFile $markerPath 'backup ownership marker'
-    } catch {
-      $markerError = $_
+      $markerJson = $backupMarker | ConvertTo-Json -Depth 4
+      $markerBytes = $utf8.GetBytes($markerJson)
+      if ([SkylightFs]::TryGetAttributes($backupMarkerPath) -ge 0) {
+        throw "backup marker path already exists: $backupMarkerPath"
+      }
+      $markerStream = $null
       try {
-        if (-not (Test-Path -LiteralPath $targetFull) -and (Test-Path -LiteralPath $backup)) {
-          Move-Item -LiteralPath $backup -Destination $targetFull
+        $markerStream = New-Object -TypeName System.IO.FileStream -ArgumentList @(
+          $backupMarkerPath,
+          [IO.FileMode]::CreateNew,
+          [IO.FileAccess]::Write,
+          [IO.FileShare]::None
+        )
+        $markerCreated = $true
+        $offset = 0
+        while ($offset -lt $markerBytes.Length) {
+          $chunk = [Math]::Min(4096, $markerBytes.Length - $offset)
+          $markerStream.Write($markerBytes, $offset, $chunk)
+          $offset += $chunk
+        }
+        $markerStream.Flush($true)
+      } finally {
+        if ($null -ne $markerStream) { $markerStream.Dispose() }
+      }
+      Assert-BackupContainerLayout $backup
+      Assert-BackupOwnership $backup $targetFull $installId
+      $afterIdentity = [SkylightFs]::GetIdentityNoFollow($backup)
+      if (-not [string]::Equals($afterIdentity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "backup container changed while writing its marker: $backup"
+      }
+    } catch {
+      $backupError = $_
+      try {
+        if ($treeMoved) {
+          if ([SkylightFs]::TryGetAttributes($targetFull) -ge 0) {
+            throw "cannot restore old tree because target path already exists: $targetFull"
+          }
+          $restoredIdentity = [SkylightFs]::MoveDirectoryVerified($backupTreePath, $targetFull, $targetIdentity)
+          if (-not [string]::Equals($restoredIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "restored old tree identity mismatch: $targetFull"
+          }
+          $treeMoved = $false
+        }
+        if ($markerCreated) {
+          $markerAttrs = [SkylightFs]::TryGetAttributes($backupMarkerPath)
+          if ($markerAttrs -ge 0) {
+            Assert-RegularFile $backupMarkerPath 'backup marker'
+            [IO.File]::Delete($backupMarkerPath)
+          }
+        }
+        if ($null -ne $containerGuard) { $containerGuard.Close(); $containerGuard = $null }
+        if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
+          [SkylightFs]::DeleteEmptyDirectory($backup)
         }
       } catch {
-        throw "backup marker failed: $($markerError.Exception.Message); restoring target also failed: $($_.Exception.Message)"
+        $cleanupError = $_
+        if ($null -ne $containerGuard) { $containerGuard.Close(); $containerGuard = $null }
+        if ($treeMoved) {
+          $skipBackupCleanup = $true
+          throw "backup creation failed: $($backupError.Exception.Message); restoring old tree also failed: $($cleanupError.Exception.Message); complete backup preserved at $backup"
+        }
+        throw "backup creation failed: $($backupError.Exception.Message); cleanup failed: $($cleanupError.Exception.Message); backup container kept at $backup"
+      } finally {
+        if ($null -ne $containerGuard) { $containerGuard.Close() }
       }
-      throw $markerError
-    }
-  }
-}
-if (-not (Test-Path -LiteralPath $targetFull)) {
-  New-Item -ItemType Directory -Path $targetFull -Force | Out-Null
-}
-Assert-Container $targetFull 'install target'
-
-Get-ChildItem -LiteralPath $payload -Force | ForEach-Object {
-  Copy-Item -LiteralPath $_.FullName -Destination $targetFull -Recurse -Force
-}
-
-$shortcutRecords = @()
-$shortcutPaths = @()
-if (-not $NoShortcuts) {
-  $desktop = $DesktopShortcutDir
-  if ([string]::IsNullOrWhiteSpace($desktop)) { $desktop = [Environment]::GetFolderPath('Desktop') }
-  $programs = $StartMenuShortcutDir
-  if ([string]::IsNullOrWhiteSpace($programs)) { $programs = [Environment]::GetFolderPath('Programs') }
-  Ensure-ShortcutHelper
-  $exePath = Join-Path $targetFull $exeName
-  foreach ($dir in @($desktop, $programs)) {
-    if ([string]::IsNullOrWhiteSpace($dir)) { continue }
-    New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    $lnkPath = [IO.Path]::GetFullPath((Join-Path $dir ($appName + '.lnk')))
-    if ($shortcutPaths -contains $lnkPath) { continue }
-    Assert-NotReparse $lnkPath 'shortcut target'
-    $iconPath = Join-Path $targetFull 'icon\icon.ico'
-    if (-not (Test-Path -LiteralPath $iconPath)) { $iconPath = '' }
-    [SkylightShortcut]::Create($lnkPath, $exePath, $targetFull, 'Skylight', $iconPath, 0)
-    Assert-RegularFile $lnkPath 'created shortcut'
-    $lnkHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lnkPath).Hash.ToLower()
-    $shortcutPaths += $lnkPath
-    $shortcutRecords += [pscustomobject][ordered]@{
-      kind = 'skylight-shortcut'
-      installId = $installId
-      path = $lnkPath
-      targetPath = $exePath
-      sha256 = $lnkHash
+      throw "backup creation failed: $($backupError.Exception.Message); old tree restored and backup container cleaned"
+    } finally {
+      if ($null -ne $containerGuard) { $containerGuard.Close() }
     }
   }
 }
 
-$version = '0.5.0'
-$versionFile = Join-Path $targetFull 'VERSION'
-if (Test-Path -LiteralPath $versionFile) {
-  Assert-RegularFile $versionFile 'installed VERSION'
-  $versionLine = Get-Content -LiteralPath $versionFile -Encoding UTF8 | Where-Object { $_ -like 'version=*' } | Select-Object -First 1
-  if (-not [string]::IsNullOrWhiteSpace($versionLine)) { $version = $versionLine.Substring('version='.Length).Trim() }
+$createdShortcuts = @()
+$installCompleted = $false
+try {
+  if ([SkylightFs]::TryGetAttributes($targetFull) -lt 0) {
+    New-Item -ItemType Directory -Path $targetFull -Force | Out-Null
+  }
+  Assert-NoReparseAncestors $targetFull 'install target'
+  Assert-Container $targetFull 'install target'
+
+  Get-ChildItem -LiteralPath $payload -Force | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $targetFull -Recurse -Force
+  }
+
+  $shortcutRecords = @()
+  $shortcutPaths = @()
+  if (-not $NoShortcuts) {
+    $desktop = $DesktopShortcutDir
+    if ([string]::IsNullOrWhiteSpace($desktop)) { $desktop = [Environment]::GetFolderPath('Desktop') }
+    $programs = $StartMenuShortcutDir
+    if ([string]::IsNullOrWhiteSpace($programs)) { $programs = [Environment]::GetFolderPath('Programs') }
+    Ensure-ShortcutHelper
+    $exePath = Join-Path $targetFull $exeName
+    foreach ($dir in @($desktop, $programs)) {
+      if ([string]::IsNullOrWhiteSpace($dir)) { continue }
+      $dirFull = [IO.Path]::GetFullPath($dir).TrimEnd([char[]]@('\', '/'))
+      Assert-NoReparseAncestors $dirFull 'shortcut directory' -AllowMissingFinal
+      if ([SkylightFs]::TryGetAttributes($dirFull) -lt 0) {
+        New-Item -ItemType Directory -Path $dirFull -Force | Out-Null
+      }
+      Assert-Container $dirFull 'shortcut directory'
+      $lnkPath = [IO.Path]::GetFullPath((Join-Path $dirFull ($appName + '.lnk')))
+      if ($shortcutPaths -contains $lnkPath) { continue }
+      $lnkAttrs = [SkylightFs]::TryGetAttributes($lnkPath)
+      if ($lnkAttrs -ge 0 -and (Test-EntryReparse $lnkAttrs)) {
+        throw "shortcut target must not be a reparse point: $lnkPath"
+      }
+      $iconPath = Join-Path $targetFull 'icon\icon.ico'
+      if (-not (Test-Path -LiteralPath $iconPath)) { $iconPath = '' }
+      [SkylightShortcut]::Create($lnkPath, $exePath, $targetFull, 'Skylight', $iconPath, 0)
+      Assert-RegularFile $lnkPath 'created shortcut'
+      $createdShortcuts += $lnkPath
+      $lnkHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $lnkPath).Hash.ToLower()
+      $shortcutPaths += $lnkPath
+      $shortcutRecords += [pscustomobject][ordered]@{
+        kind = 'skylight-shortcut'
+        installId = $installId
+        path = $lnkPath
+        targetPath = $exePath
+        sha256 = $lnkHash
+      }
+    }
+  }
+
+  $version = '0.5.0'
+  $versionFile = Join-Path $targetFull 'VERSION'
+  if ([SkylightFs]::TryGetAttributes($versionFile) -ge 0) {
+    Assert-RegularFile $versionFile 'installed VERSION'
+    $versionLine = Get-Content -LiteralPath $versionFile -Encoding UTF8 | Where-Object { $_ -like 'version=*' } | Select-Object -First 1
+    if (-not [string]::IsNullOrWhiteSpace($versionLine)) { $version = $versionLine.Substring('version='.Length).Trim() }
+  }
+  $manifest = [ordered]@{
+    schemaVersion = 2
+    product = 'Skylight'
+    installId = $installId
+    version = $version
+    installedAt = (Get-Date).ToString('o')
+    target = $targetFull
+    sourcePackage = $packageFull
+    backup = $backup
+    shortcuts = @($shortcutRecords)
+    files = @(Get-ChildItem -LiteralPath $targetFull -Recurse -File -Force).Count
+  }
+  $manifestPath = Join-Path $targetFull $manifestName
+  $manifestAttrs = [SkylightFs]::TryGetAttributes($manifestPath)
+  if ($manifestAttrs -ge 0) {
+    Assert-RegularFile $manifestPath 'install manifest'
+  }
+  $manifestStream = $null
+  try {
+    $manifestBytes = $utf8.GetBytes(($manifest | ConvertTo-Json -Depth 8))
+    $manifestStream = New-Object -TypeName System.IO.FileStream -ArgumentList @(
+      $manifestPath,
+      [IO.FileMode]::Create,
+      [IO.FileAccess]::Write,
+      [IO.FileShare]::None
+    )
+    $manifestStream.Write($manifestBytes, 0, $manifestBytes.Length)
+    $manifestStream.Flush($true)
+  } finally {
+    if ($null -ne $manifestStream) { $manifestStream.Dispose() }
+  }
+  $installCompleted = $true
+} catch {
+  $installError = $_
+  if ($null -ne $backup -and -not $skipBackupCleanup) {
+    $cleanupFailure = $null
+    try {
+      foreach ($lnk in @($createdShortcuts)) {
+        $lnkAttrs = [SkylightFs]::TryGetAttributes($lnk)
+        if ($lnkAttrs -ge 0) {
+          Assert-RegularFile $lnk 'created shortcut'
+          [IO.File]::Delete($lnk)
+        }
+      }
+      $newTargetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+      if ($newTargetAttrs -ge 0) {
+        $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+        if (-not [string]::Equals($currentTargetIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+          Assert-NoReparseAncestors $targetFull 'failed install target'
+          Assert-NoReparseTree $targetFull 'failed install target'
+          Remove-Item -LiteralPath $targetFull -Recurse -Force
+        }
+      }
+      if ([SkylightFs]::TryGetAttributes($backupTreePath) -ge 0) {
+        $restoredIdentity = [SkylightFs]::MoveDirectoryVerified($backupTreePath, $targetFull, $targetIdentity)
+        if (-not [string]::Equals($restoredIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+          throw "restored old tree identity mismatch: $targetFull"
+        }
+      }
+      $containerGuard = $null
+      try {
+        $containerGuard = [SkylightFs]::OpenDirectoryGuard($backup)
+        if (-not [string]::Equals($containerGuard.Identity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+          throw "backup container identity changed before cleanup: $backup"
+        }
+        $markerAttrs = [SkylightFs]::TryGetAttributes($backupMarkerPath)
+        if ($markerAttrs -ge 0) {
+          Assert-RegularFile $backupMarkerPath 'backup marker'
+          [IO.File]::Delete($backupMarkerPath)
+        }
+      } finally {
+        if ($null -ne $containerGuard) { $containerGuard.Close() }
+      }
+      if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
+        [SkylightFs]::DeleteEmptyDirectory($backup)
+      }
+    } catch {
+      $cleanupFailure = $_
+    }
+    if ($null -ne $cleanupFailure) {
+      throw "install failed: $($installError.Exception.Message); restoring previous install also failed: $($cleanupFailure.Exception.Message); complete backup preserved at $backup"
+    }
+    throw "install failed: $($installError.Exception.Message); previous install restored to $targetFull"
+  }
+  foreach ($lnk in @($createdShortcuts)) {
+    try {
+      $lnkAttrs = [SkylightFs]::TryGetAttributes($lnk)
+      if ($lnkAttrs -ge 0) { [IO.File]::Delete($lnk) }
+    } catch {
+    }
+  }
+  throw $installError
 }
-$manifest = [ordered]@{
-  schemaVersion = 2
-  product = 'Skylight'
-  installId = $installId
-  version = $version
-  installedAt = (Get-Date).ToString('o')
-  target = $targetFull
-  sourcePackage = $packageFull
-  backup = $backup
-  shortcuts = @($shortcutRecords)
-  files = @(Get-ChildItem -LiteralPath $targetFull -Recurse -File -Force).Count
+
+if (-not $installCompleted) {
+  throw "install did not complete: $targetFull"
 }
-$manifestPath = Join-Path $targetFull $manifestName
-foreach ($existingManifest in @($manifestPath)) {
-  Assert-NotReparse $existingManifest 'install manifest'
-}
-[IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 8), $utf8)
+if ($null -ne $installParentGuard) { $installParentGuard.Close(); $installParentGuard = $null }
 
 $result = [ordered]@{
   ok = $true
