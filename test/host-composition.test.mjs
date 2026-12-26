@@ -352,6 +352,13 @@ test('composition: activity selection and async service results survive the real
   services.sessions.activeSessions.select({ projectKey: 'C:/work/a' }, 'serial-log-1');
   assert.equal(services.sessions.activeSessions.current({ projectKey: 'C:/work/a' }), 'serial-log-1');
   services.sessions.activeSessions.select({ projectKey: 'C:/work/a' }, null);
+  // 无作用域键不再借用 uncategorized：全局空作用域与字面项目键互不覆盖。
+  services.sessions.activeSessions.select({ projectKey: 'uncategorized' }, 'legacy-bucket');
+  services.sessions.activeSessions.select({}, 'global-opaque');
+  assert.equal(services.sessions.activeSessions.current({}), 'global-opaque');
+  assert.equal(services.sessions.activeSessions.current({ projectKey: 'uncategorized' }), 'legacy-bucket');
+  services.sessions.activeSessions.select({}, null);
+  services.sessions.activeSessions.select({ projectKey: 'uncategorized' }, null);
 
   // 真实服务是**异步**的：`shell.ssh.profiles` 曾因为漏 await 把 Promise 包成 `{}` 而全绿通过，
   // 这条断言盯的就是"真服务返回的对象形状"，替身挡不住它。

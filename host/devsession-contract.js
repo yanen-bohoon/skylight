@@ -663,9 +663,11 @@ export class DevSessionIndex {
       }
       const activeKey = `${projectKey}\u0000${targetDeviceId}`;
       const live = this.#activeByTarget.get(activeKey);
-      if (live !== undefined && (state === 'opening' || state === 'active')) {
+      if (live !== undefined) {
         const existing = this.#devSessions.get(live);
-        if (existing !== undefined && (existing.state === 'opening' || existing.state === 'active')) {
+        const liveOpen = existing !== undefined
+          && (existing.state !== 'closed' || this.channelsOfWorkspace(live).length > 0);
+        if (liveOpen) {
           return { ok: false, code: 'session/conflict', problem: `targetDeviceId ${targetDeviceId} already has an open DevSession ${live}` };
         }
       }
@@ -763,7 +765,8 @@ export class DevSessionIndex {
       const live = this.#activeByTarget.get(activeKey);
       if (live !== undefined && live !== workspaceDevSessionId) {
         const liveState = this.#devSessions.get(live)?.state;
-        if (liveState === 'opening' || liveState === 'active') {
+        const liveOpen = liveState !== 'closed' || this.channelsOfWorkspace(live).length > 0;
+        if (liveOpen) {
           return { ok: false, code: 'session/conflict', problem: `targetDeviceId ${targetDeviceId} already has an open DevSession ${live}` };
         }
       }

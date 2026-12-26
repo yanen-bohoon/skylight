@@ -65,7 +65,13 @@ function createProductionPortCatalog() {
  */
 function createActiveSessionTable() {
   const byProject = new Map();
-  const keyOf = (scope) => (typeof scope?.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : 'uncategorized');
+  // 无项目作用域用独立内部键，绝不借用 `uncategorized`（那是已退役的旧迁移源项目键）。
+  const keyOf = (scope) => {
+    const projectKey = scope?.projectKey;
+    return typeof projectKey === 'string' && projectKey !== ''
+      ? `project\u0000${projectKey}`
+      : 'scope\u0000none';
+  };
   return {
     current(scope) {
       return byProject.get(keyOf(scope)) ?? null;

@@ -6,10 +6,12 @@ import { existsSync } from 'node:fs';
 import { chmod, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   COLD_BACKUP_RETENTION_MS,
   COLD_BACKUP_TOP_FILES,
   P5_FAILURE_REPORT_FILE,
+  P5_HISTORY_FILENAME,
   P5_MANIFEST_FILE,
   P5_MARKER_FILE,
   P5_MIGRATION_DIR,
@@ -27,7 +29,10 @@ import * as migrateModule from '../app/migrate.mjs';
 import { normalizeEvidenceRef, evidenceRefProblem } from '../host/devsession-contract.js';
 import { TIMELINE_EVENT_KINDS } from '../host/device-timeline.js';
 import { HostAuditLog } from '../host/host-audit.js';
-import { JsonFileDocumentStore } from '../host/ssh-storage.js';
+import { DeviceTimelineStore } from '../host/device-timeline.js';
+import { FlashRecordStore } from '../host/flash-records.js';
+import { DeviceEvidenceService } from '../host/device-evidence.js';
+import { JsonFileDocumentStore, createSshStorage } from '../host/ssh-storage.js';
 
 const sha256Hex = (buffer) => createHash('sha256').update(buffer).digest('hex');
 
@@ -178,13 +183,16 @@ test('migration P5: commit produces cold backup verbatim + SHA-256 manifest, cle
     assert.equal(existsSync(join(coldDir, name)), true, `冷备含 ${name}`);
   }
 
-  // 新时间线当前投影无旧未确认代次/派生 kind；FlashRecord 携带单形状 evidenceRef 与身份键。
+  // 已确认代次事件进入生产时间线文档形态；未确认代次事件只进历史归档。
   const timeline = JSON.parse(await readFile(join(paths.sshDir, 'device-timeline.json'), 'utf8'));
-  assert.deepEqual(timeline.devices, []);
-  const history = JSON.parse(await readFile(join(paths.sshDir, 'migrated-p5-history.json'), 'utf8'));
-  assert.ok(history.events.length >= 4);
+  assert.equal(timeline.devices.length, 1);
+  assert.deepEqual(timeline.devices[0].events.map((event) => event.kind), ['boot']);
+  assert.equal(timeline.devices[0].events[0].validity, 'observed');
+  const history = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_HISTORY_FILENAME), 'utf8'));
+  assert.equal(history.events.length, 3, '只有无法确认代次的旧事件进历史归档');
   for (const event of history.events) {
     assert.ok(TIMELINE_EVENT_KINDS.includes(event.kind), '派生 kind 不进迁移事件');
+    assert.equal(event.historyOnly, true);
     assert.equal(event.validity, 'unverified');
     for (const ref of event.evidenceRefs) {
       assert.equal(evidenceRefProblem(ref), null);
@@ -194,11 +202,14 @@ test('migration P5: commit produces cold backup verbatim + SHA-256 manifest, cle
   const flash = JSON.parse(await readFile(join(paths.sshDir, 'flash-records.json'), 'utf8'));
   assert.equal(flash.records[0].targetDeviceId, null, 'stableId 未升格');
   assert.equal(flash.records[0].binding, 'candidate');
+  assert.deepEqual(flash.records[0].deviceKey, { projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001' });
   assert.equal(flash.records[0].evidenceRefs[0].offsetBytes, 30);
   assert.equal('rawByteOffset' in flash.records[0].evidenceRefs[0], false);
+  assert.equal(existsSync(join(paths.sshDir, 'sessions-index.json')), false, '迁移索引不留在生产根目录');
+  assert.equal(existsSync(join(paths.sshDir, P5_HISTORY_FILENAME)), false, '历史归档不留在生产根目录');
 
   // SSH 旧档案按 executionHostId 归位，targetDeviceId 不被污染。
-  const sessionsIndex = JSON.parse(await readFile(join(paths.sshDir, 'sessions-index.json'), 'utf8'));
+  const sessionsIndex = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, 'sessions-index.json'), 'utf8'));
   const sshSession = sessionsIndex.devSessions.find((session) => session.executionHostIds.length > 0);
   assert.ok(sshSession, 'SSH 会话按 executionHostId 建立');
   assert.equal(sshSession.targetDeviceId, null, 'SSH 不按 targetDeviceId 归并');
@@ -209,7 +220,8 @@ test('migration P5: commit produces cold backup verbatim + SHA-256 manifest, cle
   const coldBackups = (await readdir(join(paths.dataDir, 'cold-backup'))).filter((name) => name.startsWith('P5-'));
   assert.deepEqual(coldBackups, ['P5-2027-01-15T08-00-00'], '重跑不重复冷备');
 
-  await writeFile(join(paths.sshDir, 'flash-records.json'), '{"version":1,"records":[]}', 'utf8');
+  // 不可变迁移产物被篡改 → 拒绝并抛 SHA 错；生产可追加文档的 no-op 另见 B2 定向用例。
+  await writeFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_HISTORY_FILENAME), '{"version":1,"events":[]}', 'utf8');
   await assert.rejects(
     runP5Migration({ dataDir: paths.dataDir, sshDir: paths.sshDir, logsDir: paths.logsDir, commit: true }),
     (error) => error.reason === 'checksum-artifact',
@@ -274,7 +286,7 @@ test('migration P5: interrupted commit resumes from manifest without duplicate e
   assert.equal(resumed.coldBackupDir.endsWith('P5-resume-ts'), true, '续跑沿用原冷备');
   const flash = JSON.parse(await readFile(join(paths.sshDir, 'flash-records.json'), 'utf8'));
   assert.equal(flash.records.length, 1, '续跑不产生重复 FlashRecord');
-  const history = JSON.parse(await readFile(join(paths.sshDir, 'migrated-p5-history.json'), 'utf8'));
+  const history = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_HISTORY_FILENAME), 'utf8'));
   const keys = history.events.map((event) => `${event.kind}:${event.sessionId}:${event.at}`);
   assert.equal(new Set(keys).size, keys.length, '历史归档事件不重复');
   // 续跑清单 complete，可直接 no-op 复跑。
@@ -397,4 +409,243 @@ test('migration P5: cold backup read-only property, 30-day retention governance 
     action: 'serial.open', outcome: 'succeeded',
   });
   assert.equal(recorded.project, 'proj-alpha');
+});
+
+test('migration P5 B1: migrated timeline/flash/audit enter production stores; unconfirmed events stay archive-only', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  // 给 host-audit 追加一条命中 SSH 旧档案的条目：其既有 details 必须保留，不能被引用回填清空成 {}。
+  const hostAuditFile = join(paths.sshDir, 'host-audit.json');
+  const seededAudit = JSON.parse(await readFile(hostAuditFile, 'utf8'));
+  seededAudit.entries.push({
+    at: 1_800_000_000_030,
+    actor: 'agent',
+    clientKind: 'mcp',
+    clientPid: 123,
+    sessionId: 'ssh-2',
+    sessionType: 'ssh',
+    project: 'proj-alpha',
+    action: 'ssh.exec',
+    outcome: 'succeeded',
+    code: null,
+    details: { reason: 'ok' },
+  });
+  await writeFile(hostAuditFile, JSON.stringify(seededAudit), 'utf8');
+
+  const committed = await runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'b1',
+    projectAssignments: { uncategorized: 'proj-alpha' },
+  });
+  assert.equal(committed.status, 'committed');
+
+  const storage = createSshStorage({ dataDir: paths.sshDir });
+  // 生产权威读取路径 1：DeviceTimelineStore 读新文档形态，已确认代次事件可见、未确认不进投影。
+  const timeline = new DeviceTimelineStore({ documentStore: storage.deviceTimeline });
+  const query = await timeline.query({
+    projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001', now: 1_800_000_010_000,
+  });
+  assert.deepEqual(query.events.map((event) => event.kind), ['boot']);
+  const boot = query.events.find((event) => event.kind === 'boot');
+  assert.equal(boot.bootEpoch, 2);
+  assert.equal(boot.validity, 'observed', '缺省 validity 不再被当成 unverified 丢出投影');
+  assert.equal(boot.seq, 1);
+  assert.equal(query.events.some((event) => event.kind === 'wake-boot'), false, '未确认代次事件不进当前投影');
+
+  // 历史归档只收未确认代次/未归位事件，且位于 migration-p5/ 而非冒充生产根文档。
+  const history = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_HISTORY_FILENAME), 'utf8'));
+  assert.equal(history.events.length, 3);
+  assert.ok(history.events.every((event) => event.historyOnly === true));
+  assert.ok(history.events.some((event) => event.kind === 'wake-boot'));
+
+  // 生产权威读取路径 2：FlashRecordStore.list({projectKey, stableId}) 命中且 deviceKey/四轴保留。
+  const flashStore = new FlashRecordStore({ documentStore: storage.flashRecords });
+  const listed = await flashStore.list({ projectKey: 'proj-alpha', stableId: 'USB-SERIAL-OLD-001' });
+  assert.equal(listed.total, 1);
+  const record = listed.records[0];
+  assert.deepEqual(record.deviceKey, { projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001' });
+  assert.equal(record.targetDeviceId, null);
+  assert.equal(record.binding, 'candidate');
+  assert.equal(record.executed, true);
+  assert.equal(record.verification, 'passed');
+  assert.equal(record.outcome, 'succeeded');
+  assert.equal(record.deviceAfter, 'unverified');
+  assert.equal(record.evidenceRefs[0].offsetBytes, 30);
+
+  // 生产权威读取路径 3：HostAuditLog 的文档仍保留原 details，且可继续追加新审计行。
+  const auditView = await storage.hostAudit.read();
+  assert.equal(auditView.entries.find((entry) => entry.sessionId === 'ssh-2')?.details?.reason, 'ok');
+  assert.equal(auditView.entries.find((entry) => entry.sessionId === 'serial-log-1')?.details?.reason, 'ok');
+  const audit = new HostAuditLog({ documentStore: storage.hostAudit });
+  await audit.record({
+    client: { kind: 'cli', pid: 1 }, sessionId: 's', sessionType: 'serial', project: 'proj-alpha',
+    action: 'serial.open', outcome: 'succeeded',
+  });
+  const afterAudit = await storage.hostAudit.read();
+  assert.equal(afterAudit.entries.find((entry) => entry.sessionId === 'ssh-2')?.details?.reason, 'ok');
+
+  // 证据服务经生产存储读取同一批迁移事实（boot/offline + flash），不是只写不读。
+  const evidence = new DeviceEvidenceService({ timeline, flashRecords: flashStore, now: () => 1_800_000_010_000 });
+  const report = await evidence.report({
+    projectKey: 'proj-alpha', deviceIds: ['USB-SERIAL-OLD-001'], now: 1_800_000_010_000,
+  });
+  assert.equal(report.events.length, 1);
+  assert.equal(report.flashes.length, 1);
+  assert.equal(report.flashes[0].outcome, 'succeeded');
+
+  // 旧索引/历史文件不留在生产根目录。
+  for (const name of ['sessions-index.json', 'channel-index.json', P5_HISTORY_FILENAME]) {
+    assert.equal(existsSync(join(paths.sshDir, name)), false, `${name} 不应作为生产根文档存在`);
+  }
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, 'sessions-index.json')), true);
+});
+
+test('migration P5 B2: SIGKILL during switch keeps production on pre-switch snapshot; rollback restores overwritten docs', async (t) => {
+  for (const killStep of ['device-timeline', 'history-archive']) {
+    const paths = await workspace(t);
+    await seedLegacyStorage(paths);
+    const before = {
+      timeline: await readFile(join(paths.sshDir, 'device-timeline.json')),
+      flash: await readFile(join(paths.sshDir, 'flash-records.json')),
+      hostAudit: await readFile(join(paths.sshDir, 'host-audit.json')),
+    };
+    const moduleUrl = pathToFileURL(join(process.cwd(), 'app', 'p5-migrator.mjs')).href;
+    const script = `
+      import { runP5Migration } from ${JSON.stringify(moduleUrl)};
+      const result = await runP5Migration({
+        dataDir: process.env.P5_DATA_DIR,
+        sshDir: process.env.P5_SSH_DIR,
+        logsDir: process.env.P5_LOGS_DIR,
+        commit: true,
+        timestamp: 'sigkill-${killStep}',
+        projectAssignments: { uncategorized: 'proj-alpha' },
+        hooks: {
+          afterStepWrite: (id) => {
+            if (id === process.env.P5_KILL_STEP) process.kill(process.pid, 'SIGKILL');
+          },
+        },
+      });
+      process.stdout.write(JSON.stringify({ status: result.status }));
+    `;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        P5_DATA_DIR: paths.dataDir,
+        P5_SSH_DIR: paths.sshDir,
+        P5_LOGS_DIR: paths.logsDir,
+        P5_KILL_STEP: killStep,
+      },
+    });
+    assert.equal(child.signal, 'SIGKILL', `子进程必须在 ${killStep} 写出后被 SIGKILL：${child.stderr}`);
+    assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false, 'SIGKILL 后不得暴露完成标记');
+    const manifestAfterKill = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8'));
+    assert.equal(manifestAfterKill.inProgress, true);
+    // 磁盘上的生产文档确实已经被半成品覆盖（这样才证明读侧门闸/回滚真的在起作用）。
+    const rawTimeline = JSON.parse(await readFile(join(paths.sshDir, 'device-timeline.json'), 'utf8'));
+    assert.equal(rawTimeline.devices.length, 1, '写出后磁盘时间线已是迁移新形态');
+
+    // marker 未落 + inProgress：生产读侧必须读切换前快照，而不是半成品。
+    const halfStorage = createSshStorage({ dataDir: paths.sshDir });
+    const timelineDuring = new DeviceTimelineStore({ documentStore: halfStorage.deviceTimeline });
+    const oldQuery = await timelineDuring.query({
+      projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001', now: 1_800_000_010_000,
+    });
+    assert.deepEqual(oldQuery.events.map((event) => event.kind), ['boot', 'offline', 'wake-boot'],
+      '切换标记未落时生产必须继续读旧时间线而不是半成品');
+    const flashDuring = new FlashRecordStore({ documentStore: halfStorage.flashRecords });
+    const oldFlash = await flashDuring.list({ projectKey: 'proj-alpha', stableId: 'USB-SERIAL-OLD-001' });
+    assert.equal(oldFlash.records[0].devSessionId, undefined, '切换标记未落时生产读旧 FlashRecord');
+    const rawFlash = JSON.parse(await readFile(join(paths.sshDir, 'flash-records.json'), 'utf8'));
+    if (killStep === 'history-archive') {
+      assert.equal(typeof rawFlash.records[0].devSessionId, 'string', '截至最后一步写出时磁盘 FlashRecord 已是新形态');
+    }
+
+    // 判据①回滚：真正恢复被覆盖的生产文档、删除本阶段新建文件、清掉临时产物。
+    const rolled = await rollbackP5Migration({ sshDir: paths.sshDir, postSwitchSmokeOk: false });
+    assert.equal(rolled.allowed, true);
+    assert.equal(rolled.mode, 'discard-temp');
+    assert.equal(rolled.rolledBack, true);
+    assert.equal(rolled.restoredSnapshot, true);
+    assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(before.timeline), true);
+    assert.equal((await readFile(join(paths.sshDir, 'flash-records.json'))).equals(before.flash), true);
+    assert.equal((await readFile(join(paths.sshDir, 'host-audit.json'))).equals(before.hostAudit), true);
+    assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, 'sessions-index.json')), false);
+    assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_HISTORY_FILENAME)), false);
+    const manifestAfterRollback = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8'));
+    assert.equal(manifestAfterRollback.inProgress, false);
+
+    // 回滚后生产读活文档（旧事件），且可以重新完整提交迁移。
+    const afterStorage = createSshStorage({ dataDir: paths.sshDir });
+    const restoredStore = new DeviceTimelineStore({ documentStore: afterStorage.deviceTimeline });
+    const restoredQuery = await restoredStore.query({
+      projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001', now: 1_800_000_010_000,
+    });
+    assert.equal(restoredQuery.events.length, 3, '回滚后生产读回旧文档');
+    const recommitted = await runP5Migration({
+      dataDir: paths.dataDir,
+      sshDir: paths.sshDir,
+      logsDir: paths.logsDir,
+      commit: true,
+      timestamp: `after-rb-${killStep}`,
+      projectAssignments: { uncategorized: 'proj-alpha' },
+    });
+    assert.equal(recommitted.status, 'committed');
+    const newStorage = createSshStorage({ dataDir: paths.sshDir });
+    const newStore = new DeviceTimelineStore({ documentStore: newStorage.deviceTimeline });
+    const newQuery = await newStore.query({
+      projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001', now: 1_800_000_010_000,
+    });
+    assert.deepEqual(newQuery.events.map((event) => event.kind), ['boot']);
+  }
+});
+
+test('migration P5 B2: rerun after commit is noop even after production appends; mutable shape-only verification', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  const committed = await runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'b2-noop',
+    projectAssignments: { uncategorized: 'proj-alpha' },
+  });
+  assert.equal(committed.status, 'committed');
+
+  // 切换后生产继续向时间线追加新事件。
+  const storage = createSshStorage({ dataDir: paths.sshDir });
+  const timeline = new DeviceTimelineStore({ documentStore: storage.deviceTimeline });
+  const appended = await timeline.append('proj-alpha', 'USB-SERIAL-OLD-001', {
+    kind: 'online', at: new Date(1_800_000_002_000).toISOString(), sessionId: 'serial-live-after-p5',
+  });
+  assert.equal(appended.kind, 'online');
+  const rawAfterAppend = JSON.parse(await readFile(join(paths.sshDir, 'device-timeline.json'), 'utf8'));
+  assert.equal(rawAfterAppend.devices[0].events.some((event) => event.kind === 'online'), true);
+
+  const rerun = await runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'must-not-create-backup',
+  });
+  assert.equal(rerun.status, 'noop', '生产追加后重跑仍是 noop，不得因字节 SHA 变化报 checksum-artifact');
+  const coldBackups = (await readdir(join(paths.dataDir, 'cold-backup'))).filter((name) => name.startsWith('P5-'));
+  assert.deepEqual(coldBackups, ['P5-b2-noop'], 'noop 不新建冷备');
+  const freshStore = new DeviceTimelineStore({ documentStore: createSshStorage({ dataDir: paths.sshDir }).deviceTimeline });
+  const freshQuery = await freshStore.query({
+    projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001', now: 1_800_000_010_000,
+  });
+  assert.deepEqual(freshQuery.events.map((event) => event.kind), ['boot', 'online']);
+
+  // 生产文档被写成损坏 JSON（形状不合法）仍必须被重跑拒绝，不能把不可读文档当 noop。
+  await writeFile(join(paths.sshDir, 'device-timeline.json'), '{"version":1,"devices":', 'utf8');
+  await assert.rejects(
+    runP5Migration({ dataDir: paths.dataDir, sshDir: paths.sshDir, logsDir: paths.logsDir, commit: true }),
+    (error) => error.reason === 'checksum-artifact',
+  );
 });

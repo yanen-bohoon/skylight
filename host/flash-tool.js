@@ -1971,6 +1971,7 @@ async function performFlashAction({
     if (records !== null && recordContext.recorded !== true) {
       result = await recordFlashOutcome({
         records,
+        service,
         values: args,
         scope,
         result,
@@ -2168,6 +2169,12 @@ async function flashEvidenceRefOf({ service, scope, sessionId, projectKey, at })
       channelId: descriptor.channelId,
       archiveId: descriptor.archiveId,
       generation: descriptor.generation,
+      ...(typeof descriptor.devSessionId === 'string' && descriptor.devSessionId !== ''
+        ? { devSessionId: descriptor.devSessionId }
+        : {}),
+      ...(typeof descriptor.targetDeviceId === 'string' && descriptor.targetDeviceId !== ''
+        ? { targetDeviceId: descriptor.targetDeviceId }
+        : {}),
     } : {}),
     at,
   };
@@ -2177,7 +2184,13 @@ async function flashEvidenceRefOf({ service, scope, sessionId, projectKey, at })
       const index = await archive.rebuildIndex({ projectKey, sessionId });
       const entries = Array.isArray(index?.lines?.entries) ? index.lines.entries : [];
       const last = entries[entries.length - 1] ?? null;
-      if (last !== null) {
+      // 禁止零长/空摘要占位：没有真实归档行证据时宁可 evidenceRefs 为空，也不伪造合法引用。
+      if (last !== null
+        && Number.isInteger(last.lineCursor) && last.lineCursor >= 0
+        && Number.isInteger(last.offsetBytes) && last.offsetBytes >= 0
+        && Number.isInteger(last.length) && last.length > 0
+        && typeof last.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(last.sha256)
+        && last.sha256.toLowerCase() !== 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855') {
         return [createChannelEvidenceRef({
           ...base,
           lineCursor: last.lineCursor,
@@ -2190,12 +2203,7 @@ async function flashEvidenceRefOf({ service, scope, sessionId, projectKey, at })
       // 归档尚未落盘或不可读时不阻塞 FlashRecord 落盘。
     }
   }
-  return [createChannelEvidenceRef({
-    ...base,
-    lineCursor: 0,
-    offsetBytes: 0,
-    length: 0,
-  })];
+  return [];
 }
 
 async function recordFlashOutcome({

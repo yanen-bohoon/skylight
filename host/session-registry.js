@@ -145,6 +145,11 @@ export class SessionRegistry {
     }
     let registered;
     let channelRegistered;
+    const rejected = (failure) => {
+      const error = new Error(`SessionRegistry.add rejected: ${failure.problem}`);
+      if (typeof failure.code === 'string' && failure.code !== '') error.code = failure.code;
+      return error;
+    };
     if (resolvedWorkspace !== devSessionId) {
       // 多通道同一工作区卡片（RFC §2.1 Channel 多对一）：工作区首次由首个通道建立，
       // 后续通道挂入同一 workspaceDevSessionId，各自独立 Channel generation 与生命周期。
@@ -169,7 +174,7 @@ export class SessionRegistry {
         executionHostIds: executionHostId === null ? [] : [executionHostId],
       });
       if (!registered.ok) {
-        throw new Error(`SessionRegistry.add rejected: ${registered.problem}`);
+        throw rejected(registered);
       }
       channelRegistered = this.#index.registerChannel({
         channelId: resolvedChannelId,
@@ -180,11 +185,11 @@ export class SessionRegistry {
       });
       if (!channelRegistered.ok) {
         this.#index.transitionDevSession(devSessionId, { state: 'closed', generation });
-        throw new Error(`SessionRegistry.add rejected: ${channelRegistered.problem}`);
+        throw rejected(channelRegistered);
       }
     }
     if (!registered.ok) {
-      throw new Error(`SessionRegistry.add rejected: ${registered.problem}`);
+      throw rejected(registered);
     }
     this.#seenDevSessionIds.set(devSessionId, resolvedProjectKey);
     this.#seenChannelIds.set(resolvedChannelId, resolvedProjectKey);
@@ -238,7 +243,11 @@ export class SessionRegistry {
       executionHostId,
       state,
     });
-    if (!attached.ok) throw new Error(`SessionRegistry.addChannel rejected: ${attached.problem}`);
+    if (!attached.ok) {
+      const error = new Error(`SessionRegistry.addChannel rejected: ${attached.problem}`);
+      if (typeof attached.code === 'string' && attached.code !== '') error.code = attached.code;
+      throw error;
+    }
     if (resolvedWorkspace !== channelId && !this.#entries.has(resolvedWorkspace)) {
       // 单卡工作区的外部调用方仍以主会话行 devSessionId 访问：没有主行时补一条索引别名查找映射。
       this.#workspaceIndexKeys.set(resolvedWorkspace, channelId);
@@ -406,8 +415,14 @@ export class SessionRegistry {
       changed = true;
     }
     const nextState = state === undefined ? entry.devSessionState : state;
-    const isSharedWorkspace = entry.workspaceDevSessionId !== devSessionId;
     const workspaceId = entry.workspaceDevSessionId ?? devSessionId;
+    // 单卡多通道：只要工作区里还有别的未关闭通道，本通道进入 closing/closed 就不能把
+    // 整个工作区状态改写成 closing（否则 U8 目标占用被提前释放，同 target 可再开第二个工作区）。
+    const remainingOpenChannels = typeof this.#index.channelsOfWorkspace === 'function'
+      ? this.#index.channelsOfWorkspace(workspaceId).filter((channelId) => channelId !== entry.channelId)
+      : [];
+    const isSharedWorkspace = remainingOpenChannels.length > 0
+      || (entry.workspaceDevSessionId !== undefined && entry.workspaceDevSessionId !== devSessionId);
     const indexed = this.#index.devSession(workspaceId);
     const stateChanged = !isSharedWorkspace && nextState !== entry.devSessionState;
     const generationChanged = !isSharedWorkspace && (indexed === null || indexed.generation !== generation);

@@ -22,6 +22,8 @@
  *   channelId?: string,
  *   generation?: number,
  *   archiveId?: string,
+ *   devSessionId?: string,
+ *   targetDeviceId?: string | null,
  *   now?: () => number,
  * }} options
  * @returns {Promise<object | null>} 写入器；没有归档或挂接失败时为 null
@@ -39,6 +41,8 @@ export async function attachLogPersister({
   channelId = null,
   generation = null,
   archiveId = null,
+  devSessionId = null,
+  targetDeviceId = null,
   // 兜底时钟注入：服务传自己的 `#now`，测试不依赖真实时间。
   now = Date.now,
 }) {
@@ -56,6 +60,8 @@ export async function attachLogPersister({
       generation,
       source,
       archiveId,
+      devSessionId,
+      targetDeviceId,
       // 落盘积压只留在有界写队列里：装不下时明确拒收并记账，不再反向暂停串口采集。
       onFailure: (failure) => {
         session.notePersistFailure?.(failure, failure?.lostLines ?? 0);

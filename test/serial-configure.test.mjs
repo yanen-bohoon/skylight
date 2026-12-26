@@ -588,8 +588,10 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
   assert.equal(factoryOptions[1].stopBits, 2);
   assert.equal(factoryOptions[1].flow, 'rtscts');
   assert.ok(session.getSnapshot().lines.some((line) => line.text === 'before reopen'));
-  assert.equal(metaPatches.length, 1);
-  assert.deepEqual(metaPatches[0], {
+  // 重开会推进通道权威 generation；归档 meta 必须跟随（B6① 证据代次校验），再写新帧参数。
+  assert.equal(metaPatches.length, 2);
+  assert.deepEqual(metaPatches[0], { generation: 3 });
+  assert.deepEqual(metaPatches[1], {
     baudRate: 115200, dataBits: 7, parity: 'even', stopBits: 2, flow: 'rtscts',
   });
   assert.deepEqual(service.listSessions({ scope: GLOBAL })[0].dataBits, 7);
@@ -601,8 +603,8 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
   assert.deepEqual(transports[1].updates, [
     { baudRate: 921600, dataBits: 7, parity: 'even', stopBits: 2, flow: 'rtscts' },
   ]);
-  assert.equal(metaPatches.length, 2);
-  assert.equal(metaPatches[1].baudRate, 921600);
+  assert.equal(metaPatches.length, 3);
+  assert.equal(metaPatches[2].baudRate, 921600);
   assert.equal(service.listSessions({ scope: GLOBAL })[0].baudRate, 921600);
 
   // 波特率在线更新被驱动拒绝：结构化错误，投影不变，不再写 meta。
@@ -614,7 +616,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     (error) => error.code === 'port/update-failed',
   );
   assert.equal(service.listSessions({ scope: GLOBAL })[0].baudRate, 921600);
-  assert.equal(metaPatches.length, 2);
+  assert.equal(metaPatches.length, 3);
 
   // 重开失败：返回结构化错误（不静默成功），字段与 writer meta 仍连续，会话保留等待恢复。
   failNextOpen = true;
@@ -623,8 +625,8 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     (error) => error.code === 'device/offline',
   );
   assert.equal(service.listSessions({ scope: GLOBAL })[0].parity, 'odd');
-  assert.equal(metaPatches.length, 3);
-  assert.equal(metaPatches[2].parity, 'odd');
+  assert.equal(metaPatches.length, 4);
+  assert.equal(metaPatches[3].parity, 'odd');
 
   // 参数校验、未知 id、非串口会话都拒绝。
   await assert.rejects(

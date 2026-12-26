@@ -51,13 +51,13 @@ const TOOL_ACTIONS = {
 
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
 const TOOL_PARAMETERS = {
-  serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor'],
-  serial_list: ['project'],
-  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId'],
+  serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor', 'verifyEvidence', 'expectedFirmwareSha256'],
+  serial_list: ['project', 'groupByWorkspace'],
+  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId', 'workspaceDevSessionId', 'targetDeviceId'],
   serial_write: ['project', 'devSessionId', 'text'],
   serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
   serial_close: ['project', 'devSessionId'],
-  ssh_open: ['project', 'host', 'port', 'username', 'profileId', 'name'],
+  ssh_open: ['project', 'host', 'port', 'username', 'profileId', 'name', 'workspaceDevSessionId', 'targetDeviceId'],
   ssh_exec: ['project', 'devSessionId', 'command', 'timeoutMs'],
   ssh_close: ['project', 'devSessionId'],
   serial_flash: [
@@ -464,6 +464,29 @@ test('tools: ssh_open D7 removes keyPath/identityFile and rejects credential pat
   });
   assert.equal(mapped.action, protocol.ACTION_NAMES.SSH[0]);
   assert.deepEqual(mapped.params, { projectKey: PROJECT, host: 'h', user: 'u', profileId: 'prod' });
+});
+
+test('tools B6③: workspaceDevSessionId/targetDeviceId/groupByWorkspace/verifyEvidence reach RPC params', () => {
+  const serial = face.rpcRequest('serial_open', {
+    project: PROJECT, port: 'COM20', baudRate: 115200,
+    workspaceDevSessionId: 'ws-1', targetDeviceId: 'board-1',
+  });
+  assert.equal(serial.params.path, 'COM20');
+  assert.equal(serial.params.workspaceDevSessionId, 'ws-1');
+  assert.equal(serial.params.targetDeviceId, 'board-1');
+  const ssh = face.rpcRequest('ssh_open', {
+    project: PROJECT, host: 'h', username: 'u',
+    workspaceDevSessionId: 'ws-1', targetDeviceId: 'board-1',
+  });
+  assert.equal(ssh.params.user, 'u');
+  assert.equal(ssh.params.workspaceDevSessionId, 'ws-1');
+  assert.equal(ssh.params.targetDeviceId, 'board-1');
+  assert.equal(face.rpcRequest('serial_list', { project: PROJECT, groupByWorkspace: true }).params.groupByWorkspace, true);
+  const status = face.rpcRequest('serial_status', {
+    project: PROJECT, verifyEvidence: true, expectedFirmwareSha256: 'a'.repeat(64),
+  });
+  assert.equal(status.params.verifyEvidence, true);
+  assert.equal(status.params.expectedFirmwareSha256, 'a'.repeat(64));
 });
 
 test('results: serial_open carries warnings and it is always empty', () => {

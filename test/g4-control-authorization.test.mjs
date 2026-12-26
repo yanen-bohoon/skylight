@@ -68,13 +68,14 @@ const grantFor = (overrides = {}) => ({
   ...overrides,
 });
 
-async function createDebugHost(t) {
+async function createDebugHost(t, { wrapRegistry = null } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'g4-debug-'));
   tempDirs.push(workDir);
   const home = join(workDir, 'home');
   mkdirSync(home, { recursive: true });
   const clock = { value: T0 };
   const registry = new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
+  const exposedRegistry = wrapRegistry === null ? registry : wrapRegistry(registry);
   const adapterState = { created: 0, requests: 0 };
   const rawAdapters = new Set();
   const adapterFactory = (options) => {
@@ -116,7 +117,7 @@ async function createDebugHost(t) {
     logsDir: join(workDir, 'logs'),
     warn: () => {},
     now: () => clock.value,
-    registry,
+    registry: exposedRegistry,
     debugAdapterFactory: adapterFactory,
     debugEnumerateProbes: async () => [debugProbe],
   });
@@ -321,6 +322,42 @@ test('G4 debug 锁内重验：注册表通道代次变化后旧会话命令拒�
 
   await h.root.dispose();
   assert.equal(h.registry.has(session.devSessionId), false, 'dispose 必须摘除仍登记的 debug Channel');
+});
+
+test('G4 debug 锁内重验：注册表通道目标设备失配后旧会话命令拒绝（target mismatch）', async (t) => {
+  let overrideTarget = null;
+  const h = await createDebugHost(t, {
+    wrapRegistry: (real) => new Proxy(real, {
+      get(target, property) {
+        if (property === 'get') {
+          return (id, options) => {
+            const entry = target.get(id, options);
+            if (entry !== null && entry.role === 'debug' && overrideTarget !== null) {
+              return Object.freeze({ ...entry, targetDeviceId: overrideTarget });
+            }
+            return entry;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }),
+  });
+  assert.equal((await h.approve(grantFor({ id: 'g-target' }))).ok, true);
+  const opened = await h.callDebug('debug.session', openParams('g-target', 'g4-target-open'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const requestsBefore = h.adapterState.requests;
+
+  // 锁外通道目标身份被改写：params.generation 仍相等，但锁内重验必须因目标失配拒绝。
+  overrideTarget = 'esp32s3:11:22:33:44:55:66';
+  const rejected = await h.callDebug('debug.session', {
+    action: 'state', devSessionId: session.devSessionId, generation: session.generation,
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'stale_session');
+  assert.equal(rejected.error.details.reason, 'channel-target-mismatch');
+  assert.equal(h.adapterState.requests, requestsBefore, '目标失配不得下发适配器命令');
 });
 
 test('G4 事件源：过期 generation / 错 channelId 的帧与行被隔离，不触发 onEvent/onSourceLost', () => {

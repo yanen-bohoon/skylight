@@ -84,6 +84,7 @@ export async function recordGuardBlock(ctx, { action, sessionId, rule, command }
   const audit = ctx?.services?.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return null;
   const display = ctx.client !== null && typeof ctx.client === 'object' ? ctx.client : {};
+  const project = guardAuditProject(ctx, sessionId);
   return audit.recordBestEffort({
     client: {
       // F1：actor 来自验证后的身份，展示用 name/pid 仍可来自请求体。
@@ -93,7 +94,7 @@ export async function recordGuardBlock(ctx, { action, sessionId, rule, command }
     },
     sessionId,
     sessionType: 'ssh',
-    ...(guardAuditProject(ctx, sessionId) === null ? {} : { project: guardAuditProject(ctx, sessionId) }),
+    ...(project === null ? {} : { project }),
     action,
     outcome: 'blocked',
     code: GUARD_BLOCKED_CODE,
@@ -107,9 +108,9 @@ function guardAuditProject(ctx, sessionId) {
     try { return resolveProjectKey(direct); } catch { /* 试会话归属 */ }
   }
   try {
-    const listed = ctx?.services?.sessions?.listSessions?.({ scope: GLOBAL_SCOPE });
-    const found = Array.isArray(listed) ? listed.find((item) => item?.id === sessionId) : null;
-    const project = found?.project ?? found?.projectKey ?? null;
+    // 只按单会话描述符查归属，不做全机 sessions.list 扫描。
+    const descriptor = ctx?.services?.sessions?.channelDescriptor?.({ devSessionId: sessionId, scope: GLOBAL_SCOPE });
+    const project = descriptor?.projectKey ?? null;
     if (typeof project === 'string' && project !== 'uncategorized') return resolveProjectKey(project);
   } catch { /* 不写无项目审计 */ }
   return null;

@@ -471,6 +471,18 @@ export class SerialLogService {
    * `#announce*`/关闭路径显式发，这里再发一遍就是第二条事件路径。presence 相同即跳过——
    * 重连循环会重复报同一个 presence，壳只该收到一次变化。
    */
+  /** 归档元数据的 generation 必须跟随通道权威代次；否则同一会话重连后的新 ref 会被旧代次误拒。 */
+  #syncArchiveGeneration(sessionId, generation) {
+    const writer = typeof this.#archive?.writerOf === 'function' ? this.#archive.writerOf(sessionId) : null;
+    if (writer === null || writer === undefined || typeof writer.updateMeta !== 'function') return;
+    try {
+      const pending = writer.updateMeta({ generation });
+      if (pending !== null && typeof pending?.catch === 'function') pending.catch(() => {});
+    } catch {
+      // 元数据补写失败不改写会话/generation 主流程。
+    }
+  }
+
   #onSessionState(sessionId, frame) {
     // 丢弃旧代次迟到帧：以注册表/Channel 已建立的代次为准，绝不拿会话对象的 live 代次
     // 自比（同步帧里两者恒等等于没有守卫）。
@@ -483,6 +495,11 @@ export class SerialLogService {
     // 会被误判为未来代次；事件发布仍只从已发布 open/suspended 出发。
     if (Number.isInteger(frame.generation) && entry !== null && frame.generation >= entry.generation) {
       this.#registry.advanceChannelGeneration(sessionId, frame.generation, { scope: GLOBAL_SCOPE });
+      // 只有在线/连接态帧推进的权威代次才写回归档 meta；关闭/离线迁移的代次不应把
+      // 关闭前已落盘证据的 generation 判成过期。
+      if (frame.state === 'connected') {
+        this.#syncArchiveGeneration(sessionId, frame.generation);
+      }
     }
     const published = this.#publishedStates.get(sessionId);
     if (published === undefined || (published.state !== 'open' && published.state !== 'suspended')) return;
@@ -582,6 +599,7 @@ export class SerialLogService {
         ? observedGeneration
         : entry.generation;
       this.#registry.advanceChannelGeneration(sessionId, targetGeneration, { scope: GLOBAL_SCOPE, state: 'active' });
+      if (targetGeneration !== entry.generation) this.#syncArchiveGeneration(sessionId, targetGeneration);
     }
     const projection = this.#projectionOf(sessionId);
     if (projection === null || projection.state !== 'open') return;
@@ -1357,6 +1375,8 @@ export class SerialLogService {
         path: sessionOptions.path,
         baudRate,
         createdAt: sessionMeta.createdAt,
+        devSessionId: sessionId,
+        targetDeviceId: serialTargetDeviceId,
         now: this.#now,
       });
       if (openAborted()) {
@@ -1813,6 +1833,8 @@ export class SerialLogService {
         source: 'ssh',
         channelId: sshChannelId,
         generation: sshInitialGeneration,
+        devSessionId: sessionId,
+        targetDeviceId: sshTargetDeviceId,
         now: this.#now,
       });
       if (sshWriter !== null) {

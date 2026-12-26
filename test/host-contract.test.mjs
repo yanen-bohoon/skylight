@@ -120,7 +120,8 @@ const SHELL_ACTION_NAMES = Object.freeze([
 const SPEC_ACTION_PARAMS = Object.freeze({
   'host.status': [['scope', 'object', false], ['deviceId', 'string', false], ['stableId', 'string', false],
     ['stableIds', 'array', false], ['from', 'string|integer', false], ['to', 'string|integer', false],
-    ['sinceSeq', 'integer', false], ['sinceCursor', 'integer', false]],
+    ['sinceSeq', 'integer', false], ['sinceCursor', 'integer', false],
+    ['verifyEvidence', 'boolean', false], ['expectedFirmwareSha256', 'string', false]],
   'host.shutdown': [['reason', 'string', false]],
   'host.window.show': [],
   'sessions.list': [['scope', 'object', false], ['groupByWorkspace', 'boolean', false]],

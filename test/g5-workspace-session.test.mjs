@@ -268,12 +268,32 @@ test('G5 单卡工作区：SSH 构建机 + 串口目标板 + Debug 旁观 + 烧�
   const flashRefs = flash.evidenceRefs ?? flash.value?.evidenceRefs;
   assert.ok(Array.isArray(flashRefs) && flashRefs.length > 0, `flash 结果带统一 evidenceRef: ${JSON.stringify(flash)}`);
   for (const ref of flashRefs) assert.equal(evidenceRefProblem(ref), null);
+  // B4：FlashRecord 的 evidenceRef 必须是真实非零长归档区间，带 generation/targetDeviceId，不是零长空摘要占位。
+  const flashRef = flashRefs.find((ref) => ref.kind === 'log') ?? flashRefs[0];
+  assert.equal(Number.isInteger(flashRef.length) && flashRef.length > 0, true, `evidenceRef 不得为零长占位: ${JSON.stringify(flashRef)}`);
+  assert.match(flashRef.sha256, /^[0-9a-f]{64}$/);
+  assert.notEqual(flashRef.sha256, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  assert.equal(flashRef.targetDeviceId, BOARD);
+  assert.equal(Number.isInteger(flashRef.generation), true, 'Flash evidenceRef 必须带 generation');
+  const flashMeta = (await s.root.logs.archive.readSessionMeta({ projectKey: PROJECT, sessionId: serialId })).meta;
+  assert.equal(flashRef.archiveId, flashMeta.archiveId);
+  assert.equal(flashRef.generation, flashMeta.generation);
+  const flashIndex = await s.root.logs.archive.rebuildIndex({ projectKey: PROJECT, sessionId: serialId });
+  const flashEntry = flashIndex.lines.entries.find((entry) =>
+    entry.lineCursor === flashRef.lineCursor && entry.offsetBytes === flashRef.offsetBytes
+    && entry.length === flashRef.length && entry.sha256 === flashRef.sha256);
+  assert.ok(flashEntry, 'Flash evidenceRef 的 offset/length/sha256 必须匹配真实归档行');
+  const resolvedFlashRef = await s.root.logs.archive.resolveEvidenceRef({ projectKey: PROJECT, evidenceRef: flashRef });
+  assert.equal(resolvedFlashRef.digestVerified, true);
+  assert.equal(resolvedFlashRef.length, flashRef.length);
+  assert.ok(Buffer.from(resolvedFlashRef.bytes, 'base64').length > 0);
 
   // FlashRecord 与 timeline flash 事件同卡关联，evidenceRef 与 flash 结果一致。
   const flashRecords = JSON.parse(readFileSync(join(s.workDir, 'data', 'flash-records.json'), 'utf8')).records;
   assert.equal(flashRecords.length, 1);
   assert.equal(flashRecords[0].flashId, flash.flashId);
   assert.equal(flashRecords[0].sessionId, serialId);
+  assert.equal(flashRecords[0].deviceKey.deviceId, DEVICE_ID);
   assert.deepEqual(flashRecords[0].evidenceRefs, flashRefs);
   const timelineDoc = JSON.parse(readFileSync(join(s.workDir, 'data', 'device-timeline.json'), 'utf8'));
   const flashEvent = timelineDoc.devices.find((d) => d.deviceId === DEVICE_ID)?.events.find((e) => e.kind === 'flash');
@@ -421,4 +441,96 @@ test('G5 重开后游标/归档 evidenceRef 解析一致；串口会话游标单
   const retry = await s.call('sessions.retry', { devSessionId: id });
   assert.equal(retry.ok, false);
   assert.equal(retry.error.code, 'session/not-found', 'closed 会话不可复活');
+});
+
+test('G5 B3: closing primary serial keeps workspace active while SSH remains; same-target reopen rejected without second workspace', async (t) => {
+  const s = await createCardStack(t);
+  const opened = await s.call('serial.open', { path: 'COM7', stableId: DEVICE_ID, baudRate: 115200, targetDeviceId: BOARD });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const serialId = opened.value.session.id;
+  const workspaceId = opened.value.session.devSessionId;
+  const serialSession = s.root.sessions.getSession(serialId, { scope: SCOPE });
+  await waitUntil(() => serialSession.getState() === 'connected', 3000, 'serial connected');
+
+  const sshOpened = await s.call('ssh.open', {
+    host: 'build.internal', user: 'dev', port: 2222, workspaceDevSessionId: workspaceId,
+  });
+  assert.equal(sshOpened.ok, true, JSON.stringify(sshOpened));
+  const sshId = sshOpened.value.session.id;
+  assert.equal(s.registry.devSessionIndex.devSession(workspaceId).state, 'active');
+
+  // 关闭主串口通道时 SSH 仍开着：工作区不得被写成 closing/closed，目标占用不得提前释放。
+  const closedSerial = await s.call('sessions.close', { devSessionId: serialId });
+  assert.equal(closedSerial.ok, true, JSON.stringify(closedSerial));
+  assert.equal(s.registry.get(serialId, { scope: SCOPE }), null, '串口通道已关闭');
+  assert.notEqual(s.registry.get(sshId, { scope: SCOPE }), null, 'SSH 通道仍存活');
+  assert.equal(s.root.sessions.getSshTerminalSession(sshId, { scope: SCOPE }) !== null, true);
+  assert.equal(s.registry.devSessionIndex.devSession(workspaceId).state, 'active',
+    '关闭一个通道不得在仍有其他 active 通道时把工作区改成 closing/closed');
+
+  const listedBefore = await s.call('sessions.list', { groupByWorkspace: true });
+  assert.equal(listedBefore.ok, true, JSON.stringify(listedBefore));
+  assert.equal(listedBefore.value.workspaces.length, 1, JSON.stringify(listedBefore.value.workspaces));
+  assert.equal(listedBefore.value.workspaces[0].devSessionId, workspaceId);
+  assert.deepEqual(listedBefore.value.workspaces[0].channels.map((channel) => channel.role), ['ssh']);
+
+  // 同 targetDeviceId 已有 active 工作区：新开必须被拒绝，且不得产生第二个工作区。
+  const duplicate = await s.call('serial.open', {
+    path: 'COM8', stableId: 'G5OTHER01', baudRate: 115200, targetDeviceId: BOARD,
+  });
+  assert.equal(duplicate.ok, false, `U8 同目标不得再开第二个工作区: ${JSON.stringify(duplicate)}`);
+  assert.equal(duplicate.error.code, 'session/conflict');
+  const listedAfter = await s.call('sessions.list', { groupByWorkspace: true });
+  assert.equal(listedAfter.ok, true, JSON.stringify(listedAfter));
+  assert.equal(listedAfter.value.workspaces.length, 1, '拒绝后仍只有一张工作区卡片');
+  assert.equal(listedAfter.value.workspaces[0].devSessionId, workspaceId);
+  assert.equal(listedAfter.value.workspaces[0].channels.some((channel) => channel.role === 'serial'), false);
+});
+
+test('G5 B3: cross-project or unknown workspaceDevSessionId is rejected for serial.open/ssh.open and never masked by reuse', async (t) => {
+  const s = await createCardStack(t);
+  const opened = await s.call('serial.open', { path: 'COM7', stableId: DEVICE_ID, baudRate: 115200, targetDeviceId: BOARD });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const serialId = opened.value.session.id;
+  const serialSession = s.root.sessions.getSession(serialId, { scope: SCOPE });
+  await waitUntil(() => serialSession.getState() === 'connected', 3000, 'serial connected');
+
+  // 同项目但 workspaceDevSessionId 不存在：即使同 port/stableId 可复用，也必须先拒绝而不是被复用分支掩盖。
+  const reuseWrong = await s.call('serial.open', {
+    path: 'COM7', stableId: DEVICE_ID, baudRate: 115200, workspaceDevSessionId: 'missing-workspace',
+  });
+  assert.equal(reuseWrong.ok, false);
+  assert.equal(reuseWrong.error.code, 'session/validation-failed');
+
+  // 跨项目 workspaceDevSessionId（PROJECT_B 令牌指向 PROJECT 的串口工作区）。
+  const crossSerial = await s.call('serial.open', {
+    path: 'COM9', stableId: 'G5OTHER02', baudRate: 115200, workspaceDevSessionId: serialId, projectKey: PROJECT_B,
+  }, { token: s.tokenB });
+  assert.equal(crossSerial.ok, false);
+  assert.equal(crossSerial.error.code, 'session/validation-failed');
+
+  const unknownSerial = await s.call('serial.open', {
+    path: 'COM9', stableId: 'G5OTHER02', baudRate: 115200, workspaceDevSessionId: 'missing-workspace',
+  });
+  assert.equal(unknownSerial.ok, false);
+  assert.equal(unknownSerial.error.code, 'session/validation-failed');
+
+  const unknownSsh = await s.call('ssh.open', {
+    host: 'build.internal', user: 'dev', workspaceDevSessionId: 'missing-workspace',
+  });
+  assert.equal(unknownSsh.ok, false);
+  assert.equal(unknownSsh.error.code, 'ssh/validation-failed');
+
+  const crossSsh = await s.call('ssh.open', {
+    host: 'build.internal', user: 'dev', workspaceDevSessionId: serialId, projectKey: PROJECT_B,
+  }, { token: s.tokenB });
+  assert.equal(crossSsh.ok, false);
+  assert.equal(crossSsh.error.code, 'ssh/validation-failed');
+
+  // 负例都不产生新会话：仍只有最初那张串口工作区。
+  const listed = await s.call('sessions.list', { groupByWorkspace: true });
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  assert.equal(listed.value.workspaces.length, 1);
+  assert.equal(listed.value.workspaces[0].devSessionId, serialId);
+  assert.deepEqual(listed.value.workspaces[0].channels.map((channel) => channel.role), ['serial']);
 });

@@ -149,6 +149,8 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 | `from` / `to` | string/integer | 否 | ISO 时间或非负毫秒时间戳（含端点）；`from` 不能晚于 `to` |
 | `sinceSeq` | integer | 否 | 只取 `seq > sinceSeq` 的新增事件（把上次报告的 `newestSeq` 原样传回）；`≥0` |
 | `sinceCursor` | integer | 否 | `sinceSeq` 的别名；两者同给时必须相等 |
+| `verifyEvidence` | boolean | 否 | 只读核验报告中 evidenceRef 的归档摘要/缺口（写入 `evidenceCheck` 与 `anomalies`） |
+| `expectedFirmwareSha256` | string | 否 | 64 位十六进制 SHA-256；与该值不符的 FlashRecord 进 `unverified[].reasons:["wrong-elf"]` |
 
 不给身份过滤时选取本项目时间线中所有已知设备（按 `projectKey` 隔离）。报告只读时间线与持久
 `FlashRecord`，**零传输、零目录枚举、零进程调用**，不创建/打开会话，也不写设备。一次最多 8 台；
@@ -290,6 +292,7 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
+| `groupByWorkspace` | boolean | 否 | 为 `true` 时按单卡工作区聚合通道（`workspaces[]`） |
 
 **返回**
 
@@ -323,6 +326,8 @@ serial_list({ "project": "demo" })
 | `parity` | string | 否 | `"none"` | 枚举 `none/even/odd/mark/space` |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符；省略用默认名 |
 | `stableId` | string | 条件 | — | 稳定设备身份（PnP id / 序列号），用于复用会话与跨 COM 号自动恢复；身份与端口必须双向唯一，身份不明或冲突时禁止自动接管。身份按来源比较：PnP id 不区分大小写（规范为大写），序列号精确区分大小写 |
+| `workspaceDevSessionId` | string | 否 | 挂入同项目已存在的工作区（单卡多通道）；跨项目/不存在一律拒绝 |
+| `targetDeviceId` | string | 否 | 显式目标板卡逻辑身份（确认后的 target；与 stableId 分列） |
 
 **返回**
 
@@ -481,6 +486,8 @@ serial_close({ "project": "demo", "devSessionId": "serial-1" })
 | `username` | string | 是 | — | 远端用户 |
 | `profileId` | string | 否 | — | Host 托管档案 id；只引用受控档案，不传私钥内容/路径/口令（D7） |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符 |
+| `workspaceDevSessionId` | string | 否 | — | 挂入同项目已存在的工作区（单卡多通道）；跨项目/不存在一律拒绝 |
+| `targetDeviceId` | string | 否 | — | 显式目标板卡逻辑身份；与 executionHostId 分列 |
 
 **返回**
 

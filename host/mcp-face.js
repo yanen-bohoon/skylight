@@ -107,13 +107,12 @@ const nameSchema = Object.freeze({
 // 描述预算：每个工具 ≤900 字符（细节在 docs/MCP-TOOLS.md），第三方 agent 会话每次都要付这份上下文。
 // serial_flash 的字段级契约仍在 L0 的 flash-parameters.js；这里只放面向 agent 的短描述，参数原样直传动作层。
 const SERIAL_FLASH_DESCRIPTION = 'BIN/ELF flash: probe/plan/flash/erase/reset/history; explicit devSessionId; '
-  + 'sha256; ELF uses config+partition table (offset rejected); four-axis '
+  + 'sha256; ELF uses config+partition table (no offset); four-axis '
   + 'executed/exitCode/verification/outcome, sessionRecovery, no auto-retry. '
   + 'Example: serial_flash({project:"d",devSessionId:"s",action:"plan"}).';
 
-const SERIAL_WAIT_DESCRIPTION = 'Wait presence on existing session; never creates one; afterCursor is event.cursor, '
-  + 'not serial_read.nextCursor; current: status:"current", observedAt (never the call time); serial_open: '
-  + 'recover automatically; event:"line"+match.contains line wait. Example: serial_wait({project:"d",devSessionId:"s"}).';
+const SERIAL_WAIT_DESCRIPTION = 'Wait existing session presence; never creates one; afterCursor=event.cursor; '
+  + 'event:"line"+match.contains; no serial_read cursor. Example: serial_wait({project:"d"}).';
 
 /**
  * 工具表（契约冻结）：名字、参数名、必填、枚举与 v0 逐字一致；v3 所有工具显式必填 `project`，
@@ -197,14 +196,22 @@ const TOOL_DEFINITIONS = [
         to: { type: ['string', 'integer'] },
         sinceSeq: { type: 'integer', minimum: 0 },
         sinceCursor: { type: 'integer', minimum: 0 },
+        verifyEvidence: { type: 'boolean' },
+        expectedFirmwareSha256: { type: 'string', minLength: 64, maxLength: 64 },
       },
       required: [],
     }),
   },
   {
     name: 'serial_list',
-    description: 'List sessions. Example: serial_list({project:"d"}).',
-    inputSchema: withProject({ type: 'object', properties: {}, required: [] }),
+    description: 'List sessions; groupByWorkspace groups channels. Example: serial_list({project:"d"}).',
+    inputSchema: withProject({
+      type: 'object',
+      properties: {
+        groupByWorkspace: { type: 'boolean' },
+      },
+      required: [],
+    }),
   },
   {
     name: 'serial_open',
@@ -223,6 +230,8 @@ const TOOL_DEFINITIONS = [
           type: 'string',
           description: 'Stable device identity used for reuse and reconnect.',
         },
+        workspaceDevSessionId: { type: 'string' },
+        targetDeviceId: { type: 'string' },
       },
       // port 与 stableId 至少给一个，在 toolArgumentProblem 里判；
       // schema 的静态 required 只留 baudRate。
@@ -244,7 +253,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'serial_read',
     description: 'Read after cursor; nextCursor; include both|text|events; maxLines; offsetBytes archive EvidenceRef. '
-      + 'Example: serial_read({project:"d",devSessionId:"s"}).',
+      + 'Example: serial_read({project:"d"}).',
     inputSchema: withProject({
       type: 'object',
       properties: {
@@ -291,6 +300,8 @@ const TOOL_DEFINITIONS = [
         username: { type: 'string' },
         profileId: { type: 'string', description: 'Managed profile id; no key paths.' },
         name: nameSchema,
+        workspaceDevSessionId: { type: 'string' },
+        targetDeviceId: { type: 'string' },
       },
       required: ['host', 'username'],
     }),
@@ -360,7 +371,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'serial_raw_read',
-    description: 'Read raw RX bytes (base64, TX excluded) by offset; nextOffset until eof; never returns host paths. '
+    description: 'Read raw RX bytes (base64) by offset; nextOffset until eof; no host paths. '
       + 'Example: serial_raw_read({project:"d"}).',
     inputSchema: withProject({
       type: 'object',

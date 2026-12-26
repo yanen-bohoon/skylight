@@ -422,8 +422,8 @@ function snapshotPayload(session, snapshot, options = {}) {
 const sshCode = (error, fallback) => serviceErrorCode(error, fallback, SSH_TERMINAL_CODE_FAMILIES);
 
 /**
- * `logs.*` 的项目键：项目级令牌只能用绑定项目；root（壳）可指定，
- * 缺省（含空串/纯空白）落 `uncategorized`，**永不为 global**（§4.4 E `logs.prune`）。
+ * `logs.*` / 报告动作的项目键：项目级令牌只能用绑定项目；root（壳）必须显式给出真实项目键
+ * （D9：缺省/空白/`uncategorized` 一律参数校验失败，不再落 `uncategorized` 或 global）。
  *
  * 与令牌冲突的提示早在 `authorize()` 就被拒成 `session/scope-required`，这里只取值。
  */
@@ -495,6 +495,11 @@ const P_HOST_STATUS = {
   sinceCursor: (p) => (p?.sinceCursor === undefined || (Number.isInteger(p.sinceCursor) && p.sinceCursor >= 0)
     ? null
     : 'sinceCursor 必须是非负整数'),
+  verifyEvidence: (p) => optionalBoolean(p?.verifyEvidence, 'verifyEvidence'),
+  expectedFirmwareSha256: (p) => (p?.expectedFirmwareSha256 === undefined
+    || (typeof p.expectedFirmwareSha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(p.expectedFirmwareSha256))
+    ? null
+    : 'expectedFirmwareSha256 必须是 64 位十六进制 SHA-256'),
 };
 const P_HOST_SHUTDOWN = {
   reason: (p) => optionalString(p?.reason, 'reason'),
@@ -2246,6 +2251,8 @@ async function runHostStatusReport(ctx) {
       to: toMs,
       sinceSeq,
       now: ctx.now(),
+      verifyEvidence: params.verifyEvidence === true,
+      expectedFirmwareSha256: params.expectedFirmwareSha256 ?? null,
     });
     return ok(report);
   } catch (error) {
@@ -2256,8 +2263,8 @@ async function runHostStatusReport(ctx) {
 
 function runHostStatus(ctx) {
   const params = ctx.params ?? {};
-  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor']
-    .some((name) => params[name] !== undefined);
+  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor',
+    'verifyEvidence', 'expectedFirmwareSha256'].some((name) => params[name] !== undefined);
   if (reportRequested) return runHostStatusReport(ctx);
   const service = ctx.services.sessions;
   const listed = service !== null && typeof service?.listSessions === 'function'

@@ -35,7 +35,7 @@ import {
   stat,
   writeFile,
 } from 'node:fs/promises';
-import { TIMELINE_EVENT_KINDS } from '../host/device-timeline.js';
+import { TIMELINE_EVENT_KINDS, TIMELINE_VALIDITY_STATES } from '../host/device-timeline.js';
 import { EVIDENCE_REF_KINDS, normalizeEvidenceRef } from '../host/devsession-contract.js';
 
 export const P5_PHASE = 'P5';
@@ -476,6 +476,42 @@ function legacyRefsOf(rawRefs, identity, projectKey, generation, source, atFallb
 
 const EMPTY_SHA = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
+const TIMELINE_DETAIL_FORBIDDEN = new Set(['ansi', 'screen', 'raw', 'bytes', 'data', 'chunk', 'path']);
+const TIMELINE_ABSOLUTE_PATH = /(?:[A-Za-z]:[\\/]|\\\\|(?:^|[\s"'=(])\/(?:[^\s/]+\/)*)/;
+const TIMELINE_ANSI = /\u001b\[/;
+
+/** 时间线落盘字段与 host/device-timeline.js 同一口径：拒宿主路径/ANSI，截断短文本。 */
+function timelineText(value, max = 128) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed === '' || TIMELINE_ANSI.test(trimmed) || TIMELINE_ABSOLUTE_PATH.test(trimmed)) return null;
+  return trimmed.slice(0, max);
+}
+
+function timelineUntil(value) {
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed)) return new Date(parsed).toISOString();
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) return new Date(Math.trunc(value)).toISOString();
+  return null;
+}
+
+function timelineDetails(details) {
+  if (details === null || typeof details !== 'object' || Array.isArray(details)) return null;
+  const out = {};
+  for (const [key, value] of Object.entries(details).slice(0, 16)) {
+    if (typeof key !== 'string' || key === '' || key.length > 48) continue;
+    if (TIMELINE_DETAIL_FORBIDDEN.has(key.toLowerCase())) continue;
+    if (typeof value === 'string') {
+      if (TIMELINE_ANSI.test(value) || TIMELINE_ABSOLUTE_PATH.test(value)) continue;
+      out[key] = value.slice(0, 160);
+    } else if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+    else if (typeof value === 'boolean') out[key] = value;
+  }
+  return Object.keys(out).length === 0 ? null : out;
+}
+
 /**
  * 纯函数变换：旧文档 → 新文档集合（不含文件 IO，供断点续跑逐阶段重算比对）。
  * 读取 `ssh-profiles.json` / `projects.json` 的项目注册表键与显式归位映射。
@@ -550,6 +586,10 @@ function buildP5Plan({
   };
 
   // 1) 旧 device-timeline.json：事件白名单过滤 + 代次确认 + 身份升级。
+  //    已确认代次且项目已归位的事件写入生产 DeviceTimelineStore 新文档形态（seq 全局单调）；
+  //    无法确认代次或项目待归属的旧事件只进历史归档，不进当前时间线投影。
+  const timelineEntries = new Map(); // `${projectKey}\0${deviceId}` -> DeviceTimeline 设备条目
+  let timelineNextSeq = 1;
   for (const device of timelineDoc?.devices ?? []) {
     if (device === null || typeof device !== 'object') continue;
     for (const event of device.events ?? []) {
@@ -561,7 +601,7 @@ function buildP5Plan({
         });
       }
       const projectInfo = mapLegacyProjectKey(device.projectKey, projectAssignments, registryKeys);
-      const stableId = device.deviceId ?? null;
+      const stableId = typeof device.deviceId === 'string' && device.deviceId.trim() !== '' ? device.deviceId : null;
       const targetInfo = mapLegacyTargetIdentity({
         stableId,
         projectKey: projectInfo.projectKey,
@@ -581,28 +621,78 @@ function buildP5Plan({
       });
       const confirmedGeneration = event.generation !== undefined || event.bootEpoch !== undefined;
       const atMs = typeof event.at === 'string' ? Date.parse(event.at) : Number(event.at);
-      const validAt = Number.isFinite(atMs) ? atMs : 0;
+      const validAt = Number.isFinite(atMs)
+        ? atMs
+        : (Number.isFinite(device.updatedAt) ? device.updatedAt : 0);
       const evidenceRefs = legacyRefsOf(event.evidenceRefs, { ...identity, sessionId }, projectInfo.projectKey, identity.generation, 'serial', validAt);
-      const migrated = {
-        kind: event.kind,
-        at: event.at ?? new Date(validAt).toISOString(),
-        devSessionId: identity.devSessionId,
-        channelId: identity.channelId,
-        generation: identity.generation,
-        projectKey: projectInfo.projectKey,
-        attribution: projectInfo.attribution,
-        targetDeviceId: targetInfo.targetDeviceId,
-        binding: targetInfo.binding,
-        deviceId: targetInfo.targetDeviceId,
-        deviceKey: device.deviceId,
-        sessionId: identity.sessionId,
-        validity: confirmedGeneration ? (event.validity ?? 'unverified') : 'unverified',
-        historyOnly: !confirmedGeneration || projectInfo.attribution === 'pending',
-        evidenceRefs,
-      };
-      if (migrated.historyOnly || migrated.validity === 'unverified') {
-        historyEvents.push(migrated);
+      const validity = confirmedGeneration
+        ? (TIMELINE_VALIDITY_STATES.includes(event.validity) ? event.validity : 'observed')
+        : (TIMELINE_VALIDITY_STATES.includes(event.validity) ? event.validity : 'unverified');
+      const historyOnly = !confirmedGeneration
+        || projectInfo.attribution === 'pending'
+        || projectInfo.projectKey === null
+        || stableId === null;
+      if (historyOnly) {
+        historyEvents.push({
+          kind: event.kind,
+          at: new Date(validAt).toISOString(),
+          devSessionId: identity.devSessionId,
+          channelId: identity.channelId,
+          generation: identity.generation,
+          projectKey: projectInfo.projectKey,
+          attribution: projectInfo.attribution,
+          targetDeviceId: targetInfo.targetDeviceId,
+          binding: targetInfo.binding,
+          deviceId: targetInfo.targetDeviceId,
+          deviceKey: device.deviceId,
+          sessionId: identity.sessionId,
+          validity,
+          historyOnly: true,
+          evidenceRefs,
+        });
+        continue;
       }
+      const key = `${projectInfo.projectKey}\u0000${stableId}`;
+      let entry = timelineEntries.get(key);
+      if (entry === undefined) {
+        entry = {
+          projectKey: projectInfo.projectKey,
+          deviceId: stableId,
+          bootEpoch: Number.isInteger(device.bootEpoch) && device.bootEpoch >= 0 ? device.bootEpoch : 0,
+          expiredThroughSeq: null,
+          expiredCount: 0,
+          updatedAt: validAt,
+          events: [],
+        };
+        timelineEntries.set(key, entry);
+      }
+      const eventBootEpoch = Number.isInteger(event.bootEpoch) && event.bootEpoch >= 0
+        ? event.bootEpoch
+        : entry.bootEpoch;
+      const timelineEvent = {
+        seq: timelineNextSeq,
+        at: new Date(validAt).toISOString(),
+        kind: event.kind,
+        sessionId: identity.sessionId,
+        bootEpoch: eventBootEpoch,
+        evidenceRefs,
+        validity,
+      };
+      timelineNextSeq += 1;
+      for (const [name, max] of [
+        ['port', 128], ['fromPort', 128], ['toPort', 128], ['flashId', 128],
+        ['firmwareSha256', 128], ['reason', 160], ['outcome', 160],
+      ]) {
+        const text = timelineText(event[name], max);
+        if (text !== null) timelineEvent[name] = text;
+      }
+      const until = timelineUntil(event.until);
+      if (until !== null) timelineEvent.until = until;
+      const details = timelineDetails(event.details);
+      if (details !== null) timelineEvent.details = details;
+      entry.events.push(timelineEvent);
+      entry.updatedAt = Math.max(entry.updatedAt, validAt);
+      entry.bootEpoch = Math.max(entry.bootEpoch, eventBootEpoch);
     }
   }
 
@@ -635,7 +725,11 @@ function buildP5Plan({
       projectKey: projectInfo.projectKey,
       targetDeviceId: targetInfo.targetDeviceId,
       binding: targetInfo.binding,
-      deviceKey: { projectKey: projectInfo.projectKey, deviceId: targetInfo.targetDeviceId },
+      // FlashRecord 的 deviceKey 是设备稳定身份过滤键（FlashRecordStore.list({projectKey, stableId})），
+      // 与确认后的 targetDeviceId 分列，绝不拿 null targetDeviceId 覆盖旧 deviceKey。
+      deviceKey: { projectKey: projectInfo.projectKey, deviceId: stableId ?? targetInfo.targetDeviceId ?? null },
+      portAtStart: record.portAtStart ?? null,
+      offset: record.offset ?? null,
       executed: record.executed === true,
       exitCode: record.exitCode ?? null,
       verification: record.verification ?? 'unknown',
@@ -707,10 +801,12 @@ function buildP5Plan({
     if (matched !== undefined) {
       const refs = legacyRefsOf(copy.details?.evidenceRefs, matched, matched.projectKey, 0, isSshDomain ? 'ssh' : 'serial', copy.at ?? 0);
       if (!isSshDomain) {
-        // host-audit 的 details 只接受白名单内字段；非白名单遗留键在迁入前清洗。
-        copy.details = { ...(refs.length > 0 ? { evidenceRefs: refs } : {}) };
-      }
-      if (!isSshDomain) {
+        // 保留原 details（如 reason/port 等），只补统一 evidenceRefs；不得把既有明细清空成 {}。
+        const originalDetails = copy.details !== null && typeof copy.details === 'object' && !Array.isArray(copy.details)
+          ? { ...copy.details }
+          : null;
+        if (refs.length > 0) copy.details = { ...(originalDetails ?? {}), evidenceRefs: refs };
+        else if (originalDetails !== null) copy.details = originalDetails;
         copy.evidenceRefs = refs;
         copy.devSessionId = matched.devSessionId;
         copy.channelId = matched.channelId;
@@ -728,10 +824,10 @@ function buildP5Plan({
     },
     timeline: {
       version: 1,
-      nextSeq: 1,
-      devices: [],
+      nextSeq: timelineNextSeq,
+      devices: [...timelineEntries.values()].sort((left, right) =>
+        left.projectKey.localeCompare(right.projectKey) || left.deviceId.localeCompare(right.deviceId)),
       evictedDevices: [],
-      migratedThrough: P5_PHASE,
     },
     history: { version: 1, events: historyEvents },
     flash: { version: 1, records: flashRecords.slice(-500) },
@@ -744,10 +840,27 @@ function buildP5Plan({
 /**
  * 读取旧源并构建确定性产物清单（stage 顺序即应用顺序；snapshot 在第一个字节写入前建立）。
  */
-async function readLegacyInputs({ sshDir, logsDir, dataDir }) {
+async function readLegacyInputs({ sshDir, logsDir, dataDir, snapshotDir = null }) {
   const sshFile = (name) => join(sshDir, name);
+  // 断点续跑（写出中被 SIGKILL）：被覆盖的生产文档必须从切换前快照读旧字节，
+  // 不能把半成品当旧源再迁移一遍；快照未列出的文件（如 terminal-archives.json）仍读现盘。
+  let snapshotIndex = null;
+  if (snapshotDir !== null) {
+    const index = await readJsonSafe(join(snapshotDir, 'snapshot-files.json'));
+    if (index.exists) snapshotIndex = Array.isArray(index.value?.files) ? index.value.files : [];
+  }
   // ssh-key-secrets.json 永不打开、不读内容（冷备由文件系统 cp 原样字节复制）。
   const readDoc = async (name, candidates) => {
+    if (snapshotIndex !== null) {
+      const item = snapshotIndex.find((entry) => entry?.file === name || entry?.path === name);
+      if (item !== undefined) {
+        if (item.existed !== true) return { exists: false, value: null, raw: null };
+        const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
+          ? item.snapshotFile
+          : basename(name);
+        return await readJsonSafe(join(snapshotDir, snapshotFile));
+      }
+    }
     for (const candidate of candidates) {
       const result = await readJsonSafe(candidate);
       if (result.exists) return result;
@@ -794,6 +907,7 @@ function outputDocumentsForPlan(plan, inputs) {
     if (mapped === undefined) return entry;
     const out = { ...entry, project: mapped.project };
     if (mapped.details !== undefined) out.details = mapped.details;
+    else if (entry.details !== undefined) out.details = entry.details;
     return out;
   });
   const cleanSshAuditEvents = (inputs.sshAudit.value?.events ?? []).map((entry) => {
@@ -803,19 +917,41 @@ function outputDocumentsForPlan(plan, inputs) {
     return { ...entry, projectKey: mapped.projectKey };
   });
 
+  const migrationOwned = (name) => join(inputs.sshDir, P5_MIGRATION_DIR, name);
   // 输出位置：
-  // - device-timeline.json / flash-records.json / host-audit.json 在 sshDir（生产 createSshStorage dataDir=.../ssh）；
-  // - channel-index.json / sessions-index.json / migrated-p5-history.json 也在 sshDir（生产不写、由证据层只读消费）。
-  // 注意：migrated-p5-history.json 不在生产读取白名单，旧 unverified 事件只进历史归档不进当前时间线。
+  // - device-timeline.json / flash-records.json / host-audit.json / ssh-audit.json 在 sshDir：
+  //   生产 createSshStorage 直接读取这四个槽位，迁移后即进入生产权威读取路径；
+  // - sessions-index.json / channel-index.json / migrated-p5-history.json 放在 migration-p5/：
+  //   它们是迁移审计/历史归档（未确认代次旧事件只进历史归档），不冒充生产文档，也不写生产读不到的根文件。
+  // mutable:true 的四个生产文档在切换后会被生产继续追加，重跑 no-op 时按形状校验而非字节 SHA。
   return [
-    { id: 'device-timeline', file: join(inputs.sshDir, 'device-timeline.json'), value: plan.timeline },
-    { id: 'flash-records', file: join(inputs.sshDir, 'flash-records.json'), value: plan.flash },
-    { id: 'host-audit', file: join(inputs.sshDir, 'host-audit.json'), value: { version: 1, entries: cleanHostAuditEntries } },
-    { id: 'ssh-audit', file: join(inputs.sshDir, 'ssh-audit.json'), value: { version: 1, events: cleanSshAuditEvents } },
-    { id: 'sessions-index', file: join(inputs.sshDir, 'sessions-index.json'), value: plan.sessions },
-    { id: 'channel-index', file: join(inputs.sshDir, 'channel-index.json'), value: plan.channelArchives },
-    { id: 'history-archive', file: join(inputs.sshDir, P5_HISTORY_FILENAME), value: plan.history },
+    { id: 'device-timeline', file: join(inputs.sshDir, 'device-timeline.json'), value: plan.timeline, mutable: true },
+    { id: 'flash-records', file: join(inputs.sshDir, 'flash-records.json'), value: plan.flash, mutable: true },
+    { id: 'host-audit', file: join(inputs.sshDir, 'host-audit.json'), value: { version: 1, entries: cleanHostAuditEntries }, mutable: true },
+    { id: 'ssh-audit', file: join(inputs.sshDir, 'ssh-audit.json'), value: { version: 1, events: cleanSshAuditEvents }, mutable: true },
+    { id: 'sessions-index', file: migrationOwned('sessions-index.json'), value: plan.sessions },
+    { id: 'channel-index', file: migrationOwned('channel-index.json'), value: plan.channelArchives },
+    { id: 'history-archive', file: migrationOwned(P5_HISTORY_FILENAME), value: plan.history },
   ];
+}
+
+const relativeToSsh = (sshDir, file) => relative(sshDir, file).split(sep).join('/');
+
+/** 切换后生产会继续追加的文档：重跑 no-op 只校验文档基本形状，不再要求与迁移时字节相同。 */
+function mutableDocumentShapeProblem(id, value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) || value.version !== 1) return 'shape';
+  switch (id) {
+    case 'device-timeline':
+      return Array.isArray(value.devices) && Array.isArray(value.evictedDevices) ? null : 'shape';
+    case 'flash-records':
+      return Array.isArray(value.records) ? null : 'shape';
+    case 'host-audit':
+      return Array.isArray(value.entries) ? null : 'shape';
+    case 'ssh-audit':
+      return Array.isArray(value.events) ? null : 'shape';
+    default:
+      return null;
+  }
 }
 
 /**
@@ -850,37 +986,85 @@ export async function runP5Migration({
   const manifestPath = join(migrationDir, P5_MANIFEST_FILE);
   const markerPath = join(resolvedSshDir, P5_MARKER_FILE);
   const failureReportPath = join(migrationDir, P5_FAILURE_REPORT_FILE);
+  const snapshotDir = join(migrationDir, 'pre-switch-snapshot');
+  const snapshotIndexPath = join(snapshotDir, 'snapshot-files.json');
 
   const existingMarker = await readJsonSafe(markerPath);
   if (existingMarker.exists) {
-    // 已完成阶段重跑：先校验清单 SHA-256，再校验产物 SHA-256 后 no-op。
-    const manifest = await readJsonSafe(manifestPath);
-    if (!manifest.exists || manifest.value?.markerSha256 !== sha256Hex(existingMarker.raw)) {
+    // 已完成阶段重跑：先校验清单↔标记绑定，再校验产物后 no-op。
+    // 四个生产文档（mutable）在切换后会被生产追加，只校验存在与文档形状；
+    // migration-p5 内的索引/历史归档仍是不可变产物，逐字节校验 SHA-256。
+    const manifestRead = await readJsonSafe(manifestPath);
+    if (!manifestRead.exists || manifestRead.value?.version !== 1 || manifestRead.value?.phase !== P5_PHASE
+      || !Array.isArray(manifestRead.value?.artifacts)) {
       throw new P5MigrationError('manifest-sha256', 'completion marker SHA-256 does not match manifest', {
         file: P5_MARKER_FILE, recordId: P5_PHASE,
       });
     }
+    let manifestValue = manifestRead.value;
+    const markerSha = sha256Hex(existingMarker.raw);
+    if (manifestValue.markerSha256 !== markerSha) {
+      // 极窄崩溃窗口：标记已原子落盘、清单还没回写 markerSha256。仅当清单产物与标记内
+      // artifactsSha256 完全一致且标记前清单已完结时自愈，否则拒绝。
+      const markerArtifacts = Array.isArray(existingMarker.value?.artifactsSha256) ? existingMarker.value.artifactsSha256 : null;
+      const sameArtifacts = markerArtifacts !== null
+        && JSON.stringify(markerArtifacts) === JSON.stringify(manifestValue.artifacts);
+      if (markerArtifacts === null || !sameArtifacts) {
+        throw new P5MigrationError('manifest-sha256', 'completion marker SHA-256 does not match manifest', {
+          file: P5_MARKER_FILE, recordId: P5_PHASE,
+        });
+      }
+      manifestValue = { ...manifestValue, inProgress: false, completed: true, markerSha256: markerSha };
+      await writeJsonAtomic(manifestPath, manifestValue, hooks);
+    }
     const mismatches = [];
-    for (const artifact of manifest.value?.artifacts ?? []) {
+    for (const artifact of manifestValue.artifacts) {
       const target = join(resolvedSshDir, artifact.file);
       if (!(await pathExists(target))) {
         mismatches.push({ file: artifact.file, reason: 'missing' });
+        continue;
+      }
+      if (artifact.mutable === true) {
+        let parsed;
+        try {
+          parsed = JSON.parse(await readFile(target, 'utf8'));
+        } catch {
+          mismatches.push({ file: artifact.file, reason: 'corrupt' });
+          continue;
+        }
+        const shapeProblem = mutableDocumentShapeProblem(artifact.id, parsed);
+        if (shapeProblem !== null) mismatches.push({ file: artifact.file, reason: shapeProblem });
         continue;
       }
       const buf = await readFile(target);
       if (sha256Hex(buf) !== artifact.sha256) mismatches.push({ file: artifact.file, reason: 'sha256' });
     }
     if (mismatches.length > 0) {
-      throw new P5MigrationError('checksum-artifact', 'completed phase artifacts failed SHA-256 verification', {
+      throw new P5MigrationError('checksum-artifact', 'completed phase artifacts failed verification', {
         file: mismatches[0].file, recordId: mismatches[0].reason,
       });
     }
-    return { status: 'noop', phase: P5_PHASE, marker: existingMarker.value, manifest: manifest.value };
+    return { status: 'noop', phase: P5_PHASE, marker: existingMarker.value, manifest: manifestValue };
   }
+
+  const previousManifestRead = await readJsonSafe(manifestPath);
+  const previousManifest = previousManifestRead.exists && previousManifestRead.value !== null
+    && typeof previousManifestRead.value === 'object'
+    ? previousManifestRead.value
+    : null;
+  const resuming = previousManifest !== null
+    && previousManifest.version === 1 && previousManifest.phase === P5_PHASE
+    && previousManifest.inProgress === true && previousManifest.completed !== true;
+  const resumeSnapshot = resuming && (await pathExists(snapshotIndexPath));
 
   let inputs;
   try {
-    inputs = await readLegacyInputs({ sshDir: resolvedSshDir, logsDir: resolvedLogsDir, dataDir: resolvedDataDir });
+    inputs = await readLegacyInputs({
+      sshDir: resolvedSshDir,
+      logsDir: resolvedLogsDir,
+      dataDir: resolvedDataDir,
+      snapshotDir: resumeSnapshot ? snapshotDir : null,
+    });
   } catch (error) {
     const failureReport = {
       phase: P5_PHASE,
@@ -901,15 +1085,15 @@ export async function runP5Migration({
   let plan;
   try {
     plan = buildP5Plan({
-    timelineDoc: inputs.timeline.value,
-    flashDoc: inputs.flash.value,
-    legacyArchivesDoc: inputs.legacyArchives.value,
-    sshAuditDoc: inputs.sshAudit.value,
-    hostAuditDoc: inputs.hostAudit.value,
-    projectsDoc: inputs.projects.value,
-    sshProfilesDoc: inputs.sshProfiles.value,
-    projectAssignments,
-    identityEvidenceByStableId,
+      timelineDoc: inputs.timeline.value,
+      flashDoc: inputs.flash.value,
+      legacyArchivesDoc: inputs.legacyArchives.value,
+      sshAuditDoc: inputs.sshAudit.value,
+      hostAuditDoc: inputs.hostAudit.value,
+      projectsDoc: inputs.projects.value,
+      sshProfilesDoc: inputs.sshProfiles.value,
+      projectAssignments,
+      identityEvidenceByStableId,
       metadataForArchive: inputs.archiveMeta,
     });
     if (typeof hooks.beforeGuard === 'function') {
@@ -962,7 +1146,6 @@ export async function runP5Migration({
 
   // 1) 冷备（在动任何目标文件之前完成并校验 SHA-256；与源字节完全相同）。
   //    断点续跑沿用原清单记录的冷备目录，不重复生成新冷备目录。
-  const previousManifest = (await readJsonSafe(manifestPath)).value;
   const previousColdDir = typeof previousManifest?.coldBackupDir === 'string'
     ? previousManifest.coldBackupDir
     : null;
@@ -993,28 +1176,67 @@ export async function runP5Migration({
   hooks.afterColdBackup?.(coldBackup.dir);
 
   // 2) 切换前快照（仅本迁移会覆盖的新文档与标记，写失败时精确恢复）。
+  //    续跑必须沿用最初快照：半成品文档已覆盖磁盘，但切换前旧字节只在快照里。
   const snapshot = new Map();
-  const snapshotDir = join(migrationDir, 'pre-switch-snapshot');
-  await mkdir(snapshotDir, { recursive: true });
-  for (const output of outputs) {
-    const existed = await pathExists(output.file);
-    const bytes = existed ? await readFile(output.file) : null;
-    snapshot.set(output.file, bytes);
-    if (bytes !== null) {
-      await writeFile(join(snapshotDir, basename(output.file)), bytes, { mode: 0o600 });
+  await mkdir(migrationDir, { recursive: true });
+  if (resumeSnapshot) {
+    const index = (await readJsonSafe(snapshotIndexPath)).value;
+    const listed = Array.isArray(index?.files) ? index.files : [];
+    for (const output of outputs) {
+      const rel = relativeToSsh(resolvedSshDir, output.file);
+      const item = listed.find((entry) => (entry?.path ?? entry?.file) === rel || entry?.file === rel);
+      if (item?.existed !== true) {
+        snapshot.set(output.file, null);
+        continue;
+      }
+      const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
+        ? item.snapshotFile
+        : basename(output.file);
+      snapshot.set(output.file, await readFile(join(snapshotDir, snapshotFile)));
     }
+  } else {
+    await rm(snapshotDir, { recursive: true, force: true });
+    await mkdir(snapshotDir, { recursive: true });
+    const listed = [];
+    for (const output of outputs) {
+      const existed = await pathExists(output.file);
+      const bytes = existed ? await readFile(output.file) : null;
+      snapshot.set(output.file, bytes);
+      const rel = relativeToSsh(resolvedSshDir, output.file);
+      const snapshotFile = basename(output.file);
+      listed.push({ path: rel, file: rel, snapshotFile, existed: bytes !== null });
+      if (bytes !== null) {
+        await writeFile(join(snapshotDir, snapshotFile), bytes, { mode: 0o600 });
+      }
+    }
+    await writeJsonAtomic(snapshotIndexPath, { files: listed });
   }
-  await writeJsonAtomic(join(snapshotDir, 'snapshot-files.json'), {
-    files: outputs.map((output) => ({ file: basename(output.file), existed: snapshot.get(output.file) !== null })),
-  });
-  const snapshotMarker = (await pathExists(markerPath)) ? await readFile(markerPath) : null;
+  const snapshotMarker = null;
 
-  // 3) 写清单（断点续跑依据）：先写初始清单，再按阶段原子写各产物并登记 SHA-256。
-  let manifest = (await readJsonSafe(manifestPath)).value;
-  if (manifest === null || manifest.version !== 1 || manifest.phase !== P5_PHASE || !Array.isArray(manifest.artifacts)) {
-    manifest = { version: 1, phase: P5_PHASE, completed: false, coldBackupDir: coldBackup.dir, completedSteps: [], artifacts: [] };
-    await writeJsonAtomic(manifestPath, manifest, hooks);
+  // 3) 写清单（断点续跑依据）：在第一个产物字节写入前落盘，inProgress:true 让生产读侧
+  //    在完成标记未落时继续读快照旧文档，而不是半成品。
+  let manifest;
+  if (resuming) {
+    manifest = {
+      ...previousManifest,
+      inProgress: true,
+      completed: false,
+      coldBackupDir: coldBackup.dir,
+      completedSteps: Array.isArray(previousManifest.completedSteps) ? previousManifest.completedSteps : [],
+      artifacts: Array.isArray(previousManifest.artifacts) ? previousManifest.artifacts : [],
+    };
+  } else {
+    manifest = {
+      version: 1,
+      phase: P5_PHASE,
+      inProgress: true,
+      completed: false,
+      coldBackupDir: coldBackup.dir,
+      completedSteps: [],
+      artifacts: [],
+    };
   }
+  await writeJsonAtomic(manifestPath, manifest, hooks);
   const doneSteps = new Set(manifest.completedSteps);
 
   try {
@@ -1038,14 +1260,18 @@ export async function runP5Migration({
       const written = await readFile(output.file);
       if (sha256Hex(written) !== sha256) {
         throw new P5MigrationError('checksum-write', `written artifact ${output.id} failed read-back SHA-256`, {
-          file: basename(output.file), recordId: output.id,
+          file: relativeToSsh(resolvedSshDir, output.file), recordId: output.id,
         });
       }
       manifest = {
         ...manifest,
-        completedSteps: [...doneSteps, output.id],
+        completedSteps: [...new Set([...doneSteps, output.id])],
         artifacts: [...manifest.artifacts.filter((artifact) => artifact.id !== output.id), {
-          id: output.id, file: basename(output.file), sha256, bytes: Buffer.byteLength(canonicalJson(output.value)),
+          id: output.id,
+          file: relativeToSsh(resolvedSshDir, output.file),
+          sha256,
+          bytes: Buffer.byteLength(canonicalJson(output.value)),
+          ...(output.mutable === true ? { mutable: true } : {}),
         }].sort((a, b) => a.id.localeCompare(b.id)),
       };
       doneSteps.add(output.id);
@@ -1062,10 +1288,10 @@ export async function runP5Migration({
       }
     }
 
-    // 5) 原子落完成标记：落标记后生产只读新路径；同时写入旧存储退役清单（不删冷备里的原件）。
+    // 5) 原子落完成标记（最后一步）：标记落盘后生产只读新文档；清单回写 markerSha256。
     const markerBody = { version: 1, phase: P5_PHASE, doneAtMs: Math.trunc(now()), coldBackupDir: coldBackup.dir, artifactsSha256: manifest.artifacts };
     const markerWrite = await writeJsonAtomic(markerPath, markerBody, hooks);
-    manifest = { ...manifest, completed: true, completedAtMs: Math.trunc(now()), markerSha256: markerWrite.sha256 };
+    manifest = { ...manifest, inProgress: false, completed: true, completedAtMs: Math.trunc(now()), markerSha256: markerWrite.sha256 };
     await writeJsonAtomic(manifestPath, manifest, hooks);
     return { status: 'committed', phase: P5_PHASE, marker: markerBody, coldBackupDir: coldBackup.dir, manifest };
   } catch (error) {
@@ -1090,6 +1316,7 @@ export async function runP5Migration({
     }
     manifest = {
       ...manifest,
+      inProgress: false,
       completed: false,
       completedSteps: surviving.map((artifact) => artifact.id),
       artifacts: surviving,
@@ -1138,7 +1365,68 @@ export function evaluateP5Rollback({
   return { allowed: false, mode: 'not-required', reason: 'switch-healthy' };
 }
 
-/** 判据 ①② 的可执行原子回滚实现：marker 未落 → 清理临时新文档；marker 已落 + 冒烟失败 → 从快照恢复并撤标记。 */
+/** 从切换前快照恢复被覆盖的生产文档：existed:false 的目标删除，existed:true 的原字节写回。 */
+async function restorePreSwitchSnapshot({ sshDir, snapshotDir }) {
+  if (!(await pathExists(snapshotDir))) return false;
+  const index = await readJsonSafe(join(snapshotDir, 'snapshot-files.json'));
+  const listed = index.exists && Array.isArray(index.value?.files) ? index.value.files : null;
+  if (listed !== null) {
+    for (const item of listed) {
+      const rel = typeof item?.path === 'string' && item.path !== '' ? item.path : item?.file;
+      if (typeof rel !== 'string' || rel === '') continue;
+      const target = join(sshDir, rel);
+      assertInside(sshDir, target, rel);
+      if (item.existed !== true) {
+        await rm(target, { force: true });
+        continue;
+      }
+      const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
+        ? item.snapshotFile
+        : basename(rel);
+      await writeFileAtomic(target, await readFile(join(snapshotDir, snapshotFile)));
+    }
+    return true;
+  }
+  const snapshotFiles = await collectFiles(snapshotDir);
+  for (const item of snapshotFiles) {
+    const target = join(sshDir, item.relative);
+    assertInside(sshDir, target, item.relative);
+    await writeFileAtomic(target, await readFile(item.absolute));
+  }
+  return true;
+}
+
+/** 回滚/失败恢复后把清单标记为非进行中，生产读侧回到活文档（不再命中快照视图）。 */
+async function deactivateMigrationManifest(sshDir) {
+  const manifestPath = join(sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
+  const current = await readJsonSafe(manifestPath);
+  if (!current.exists || current.value === null || typeof current.value !== 'object') return;
+  const { markerSha256: _marker, ...rest } = current.value;
+  await writeJsonAtomic(manifestPath, { ...rest, inProgress: false, completed: false }, {}).catch(() => {});
+}
+
+async function removeTempFiles(root) {
+  let removed = 0;
+  const walk = async (dir) => {
+    const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walk(full);
+        continue;
+      }
+      if (entry.name.includes('.p5tmp') || entry.name.includes('.staging-')) {
+        await rm(full, { force: true });
+        removed += 1;
+      }
+    }
+  };
+  await walk(root);
+  return removed;
+}
+
+/** 判据 ①② 的可执行原子回滚实现：marker 未落 → 恢复快照并清理临时新文档；marker 已落 + 冒烟失败 → 从快照恢复并撤标记。 */
 export async function rollbackP5Migration({
   sshDir,
   snapshotDir = null,
@@ -1158,45 +1446,27 @@ export async function rollbackP5Migration({
   });
   if (!decision.allowed) return { ...decision, rolledBack: false };
 
+  const resolvedSnapshot = snapshotDir ?? join(sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot');
   if (decision.mode === 'discard-temp') {
-    // 判据①：标记未落盘，生产继续读旧路径，清理临时新文档（.p5tmp）即可，不碰旧文档。
-    const entries = await readdir(sshDir).catch(() => []);
+    // 判据①：标记未落盘。若中断发生在写出过程中（SIGKILL/钩子失败），生产读侧已由快照视图
+    // 屏蔽半成品；回滚必须把被覆盖文档恢复成快照原字节、删除本阶段新建文件，再清临时文件。
     let removed = 0;
-    for (const name of entries) {
-      if (name.includes('.p5tmp') || name.includes('.staging-')) {
-        await rm(join(sshDir, name), { force: true });
-        removed += 1;
-      }
+    let restoredSnapshot = false;
+    try {
+      restoredSnapshot = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
+      removed = await removeTempFiles(sshDir);
+    } finally {
+      await rm(markerPath, { force: true });
+      await deactivateMigrationManifest(sshDir);
     }
-    return { ...decision, rolledBack: true, removedTempFiles: removed };
+    return { ...decision, rolledBack: true, removedTempFiles: removed, restoredSnapshot };
   }
 
-  const resolvedSnapshot = snapshotDir ?? join(sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot');
   if (!(await pathExists(resolvedSnapshot))) {
     return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
   }
-  const index = await readJsonSafe(join(resolvedSnapshot, 'snapshot-files.json'));
-  const listed = index.value?.files ?? null;
-  if (listed !== null) {
-    for (const item of listed) {
-      const target = join(sshDir, item.file);
-      assertInside(sshDir, target, item.file);
-      if (item.existed !== true) {
-        await rm(target, { force: true });
-        continue;
-      }
-      const src = join(resolvedSnapshot, item.file);
-      const buf = await readFile(src);
-      await writeFileAtomic(target, buf);
-    }
-  } else {
-    const snapshotFiles = await collectFiles(resolvedSnapshot);
-    for (const item of snapshotFiles) {
-      const target = join(sshDir, item.relative);
-      assertInside(sshDir, target, item.relative);
-      await writeFileAtomic(target, await readFile(item.absolute));
-    }
-  }
+  await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
   await rm(markerPath, { force: true });
-  return { ...decision, rolledBack: true, removedMarker: true };
+  await deactivateMigrationManifest(sshDir);
+  return { ...decision, rolledBack: true, removedMarker: true, restoredSnapshot: true };
 }

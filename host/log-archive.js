@@ -1019,6 +1019,7 @@ export class SessionLogWriter {
     if (Number.isInteger(patch?.cols) && patch.cols > 0) this.#meta.cols = patch.cols;
     if (Number.isInteger(patch?.rows) && patch.rows > 0) this.#meta.rows = patch.rows;
     if (typeof patch?.origin === 'string' && patch.origin !== '') this.#meta.origin = patch.origin;
+    if (Number.isInteger(patch?.generation) && patch.generation >= 0) this.#meta.generation = patch.generation;
     await this.#writeMeta({ closedAt: this.#meta.closedAt ?? null });
   }
 
@@ -1371,6 +1372,8 @@ export class SessionLogWriter {
       ...this.#meta.channelId === undefined ? {} : { channelId: this.#meta.channelId },
       ...this.#meta.generation === undefined ? {} : { generation: this.#meta.generation },
       ...this.#meta.archiveId === undefined ? {} : { archiveId: this.#meta.archiveId },
+      ...this.#meta.devSessionId === undefined ? {} : { devSessionId: this.#meta.devSessionId },
+      ...this.#meta.targetDeviceId === undefined ? {} : { targetDeviceId: this.#meta.targetDeviceId },
       ...this.#meta.host === undefined ? {} : { host: this.#meta.host },
       ...this.#meta.user === undefined ? {} : { user: this.#meta.user },
       ...this.#meta.port === undefined ? {} : { port: this.#meta.port },
@@ -1652,6 +1655,8 @@ export class ChannelArchiveWriter {
    *   generation?: number,
    *   source?: string,
    *   archiveId?: string,
+   *   devSessionId?: string,
+   *   targetDeviceId?: string | null,
    *   onFailure?: (failure: { code: string, message: string, lostLines?: number }) => void,
    * }} options
    * @returns {Promise<SessionLogWriter>}
@@ -1667,6 +1672,8 @@ export class ChannelArchiveWriter {
     generation = null,
     source = null,
     archiveId = null,
+    devSessionId = null,
+    targetDeviceId = null,
     onFailure = null,
   } = {}) {
     if (!isSafeLogSegment(sessionId)) {
@@ -1691,6 +1698,8 @@ export class ChannelArchiveWriter {
       ? channelId
       : defaultChannelIdOf(sessionId, resolvedSource);
     const resolvedGeneration = Number.isInteger(generation) && generation >= 0 ? generation : 0;
+    const resolvedDevSessionId = typeof devSessionId === 'string' && devSessionId !== '' ? devSessionId : null;
+    const resolvedTargetDeviceId = typeof targetDeviceId === 'string' && targetDeviceId !== '' ? targetDeviceId : null;
     const resolvedArchiveId = typeof archiveId === 'string' && archiveId !== ''
       ? archiveId
       : deriveArchiveId({
@@ -1712,6 +1721,8 @@ export class ChannelArchiveWriter {
         channelId: resolvedChannelId,
         generation: resolvedGeneration,
         archiveId: resolvedArchiveId,
+        ...resolvedDevSessionId === null ? {} : { devSessionId: resolvedDevSessionId },
+        ...resolvedTargetDeviceId === null ? {} : { targetDeviceId: resolvedTargetDeviceId },
         createdAt: resolvedCreatedAt,
         closedAt: null,
       },
@@ -2101,6 +2112,33 @@ export class ChannelArchiveWriter {
         'logs/evidence-mismatch',
         `channelId ${ref.channelId} does not match archive channel ${located.meta.channelId}`,
         { sessionId: ref.sessionId, channelId: ref.channelId },
+      );
+    }
+    // 代次与 DevSession 归属核验：过期代次/错工作区的引用即使字节哈希碰巧相同也不得视为已核验。
+    if (Number.isInteger(located.meta?.generation) && Number.isInteger(ref.generation)
+      && located.meta.generation !== ref.generation) {
+      throw new ChannelArchiveError(
+        'logs/evidence-mismatch',
+        `generation ${ref.generation} does not match archive generation ${located.meta.generation}`,
+        { sessionId: ref.sessionId, generation: ref.generation, archiveGeneration: located.meta.generation },
+      );
+    }
+    if (typeof located.meta?.devSessionId === 'string' && located.meta.devSessionId !== ''
+      && typeof ref.devSessionId === 'string' && ref.devSessionId !== ''
+      && located.meta.devSessionId !== ref.devSessionId) {
+      throw new ChannelArchiveError(
+        'logs/evidence-mismatch',
+        `devSessionId ${ref.devSessionId} does not match archive devSession ${located.meta.devSessionId}`,
+        { sessionId: ref.sessionId, devSessionId: ref.devSessionId, archiveDevSessionId: located.meta.devSessionId },
+      );
+    }
+    if (typeof located.meta?.targetDeviceId === 'string' && located.meta.targetDeviceId !== ''
+      && typeof ref.targetDeviceId === 'string' && ref.targetDeviceId !== ''
+      && located.meta.targetDeviceId !== ref.targetDeviceId) {
+      throw new ChannelArchiveError(
+        'logs/evidence-mismatch',
+        `targetDeviceId ${ref.targetDeviceId} does not match archive target ${located.meta.targetDeviceId}`,
+        { sessionId: ref.sessionId, targetDeviceId: ref.targetDeviceId, archiveTargetDeviceId: located.meta.targetDeviceId },
       );
     }
     if (ref.kind === 'log') {

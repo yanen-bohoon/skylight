@@ -15,7 +15,12 @@ import { EVENT_KINDS, createChannelEvidenceRef, evidenceRefProblem } from '../ho
 import { FlashRecordStore } from '../host/flash-records.js';
 import { HostAuditLog, HOST_AUDIT_ACTIONS } from '../host/host-audit.js';
 import { ACTION_NAMES } from '../host/protocol.js';
-import { resolveScope } from '../host/project-scope.js';
+import * as protocol from '../host/protocol.js';
+import { resolveScope, GLOBAL_SCOPE } from '../host/project-scope.js';
+import { recordGuardBlock } from '../host/ssh-guard-audit.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createHostServer } from '../host/host-server.js';
 
 const PROJECT = 'proj-g5-evidence';
 const SCOPE = resolveScope({ level: 'project', projectKey: PROJECT });
@@ -59,7 +64,8 @@ function treeSnapshot(root) {
 
 /** 真实串口归档（含 raw）+ 真实会话 + ChannelArchiveWriter。 */
 async function attachArchivedChannel(archive, {
-  sessionId, channelId, source = 'serial', targetDeviceId = null, executionHostId = null,
+  sessionId, channelId, source = 'serial', targetDeviceId = null, executionHostId = null, devSessionId = null,
+  generation = 1,
 }) {
   const transport = new MemoryTransport();
   const session = new SerialSession({ id: sessionId, path: source === 'ssh' ? 'ssh-host' : 'COM21', baudRate: 115200, transport });
@@ -74,7 +80,9 @@ async function attachArchivedChannel(archive, {
     kind: source === 'ssh' ? 'ssh' : 'serial',
     source,
     channelId,
-    generation: 1,
+    generation,
+    devSessionId,
+    targetDeviceId,
   });
   await session.open();
   return { transport, session, channelId, targetDeviceId, executionHostId, source, sessionId };
@@ -268,9 +276,11 @@ test('G5 §3.5 跨通道仅凭统一 evidenceRef 与身份键定位同一份字�
   try {
     const serial = await attachArchivedChannel(archive, {
       sessionId: 'sess-serial-g5', channelId: 'sess-serial-g5:serial', source: 'serial', targetDeviceId: BOARD_ID,
+      devSessionId: workspaceId,
     });
     const ssh = await attachArchivedChannel(archive, {
       sessionId: 'sess-ssh-g5', channelId: 'sess-ssh-g5:ssh', source: 'ssh', executionHostId: 'ssh-host:build.internal:22',
+      devSessionId: workspaceId,
     });
     serial.transport.emitBytes('I (120) boot: serial target line\r\n');
     ssh.transport.emitBytes('build machine prompt\r\n');
@@ -338,4 +348,206 @@ test('G5 §3.5 跨通道仅凭统一 evidenceRef 与身份键定位同一份字�
     archive.dispose();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('G5 B5: 公开 RPC/MCP 入口 host.status/serial_status 可触发 wrong-elf、clock-drift、data-loss 与 verifyEvidence', async () => {
+  const timeline = new DeviceTimelineStore({ documentStore: new MemDocumentStore() });
+  const flashStore = new FlashRecordStore({ documentStore: new MemDocumentStore() });
+  const clock = 1_800_000_010_000;
+  let verifyCalls = 0;
+  const archiveStub = {
+    async resolveEvidenceRef({ evidenceRef }) {
+      verifyCalls += 1;
+      assert.equal(typeof evidenceRef.sessionId, 'string');
+      return { digestVerified: true, lostBytes: 4, lostLines: 0, gaps: [{ streamOffset: 1, bytes: 2 }] };
+    },
+  };
+  const driftRef = createChannelEvidenceRef({
+    kind: 'log',
+    archiveId: 'arc_g5_b5',
+    channelId: 'sess-b5:serial',
+    sessionId: 'sess-b5',
+    source: 'serial',
+    projectKey: PROJECT,
+    devSessionId: 'sess-b5',
+    generation: 1,
+    lineCursor: 1,
+    offsetBytes: 0,
+    length: 5,
+    sha256: 'a'.repeat(64),
+    at: clock,
+  });
+  await timeline.append(PROJECT, BOARD_ID, {
+    kind: 'online', at: new Date(clock - 10_000).toISOString(), sessionId: 'sess-b5', evidenceRefs: [driftRef],
+  });
+  await flashStore.append({
+    flashId: 'flash-b5-wrong-elf',
+    sessionId: 'sess-b5',
+    projectKey: PROJECT,
+    deviceKey: { projectKey: PROJECT, deviceId: BOARD_ID },
+    startedAt: new Date(clock - 2_000).toISOString(),
+    finishedAt: new Date(clock - 1_000).toISOString(),
+    firmware: { format: 'bin', imageSha256: 'c'.repeat(64) },
+    executed: true,
+    exitCode: 0,
+    verification: 'passed',
+    outcome: 'succeeded',
+  });
+  const evidence = new DeviceEvidenceService({
+    timeline, flashRecords: flashStore, archive: archiveStub, clockDriftThresholdMs: 1000, now: () => clock,
+  });
+  const clients = new ClientRegistry({ rootToken: Buffer.alloc(32, 7).toString('base64url') });
+  const token = clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+  const services = { timeline, flashRecords: flashStore, evidence, sessions: null };
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services, now: () => clock });
+  const host = createHostServer({ dispatcher, clientRegistry: clients });
+  const port = await host.listen();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const expectedSha = 'd'.repeat(64);
+    const mcpCall = async (args) => {
+      const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.MCP}?${protocol.TOKEN_QUERY}=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0', id: 1, method: 'tools/call',
+          params: { name: 'serial_status', arguments: { project: PROJECT, ...args } },
+        }),
+      });
+      const body = await response.json();
+      return { isError: body.result?.isError === true, payload: JSON.parse(body.result.content[0].text) };
+    };
+
+    const mcp = await mcpCall({
+      deviceId: BOARD_ID, verifyEvidence: true, expectedFirmwareSha256: expectedSha,
+    });
+    assert.equal(mcp.isError, false);
+    assert.equal(mcp.payload.ok, true, JSON.stringify(mcp.payload));
+    const report = mcp.payload;
+    assert.ok(report.unverified.some((item) =>
+      item.kind === 'flash' && item.wrongElf === true && item.reasons?.includes('wrong-elf')
+      && item.expectedSha256 === expectedSha && item.actualSha256 === 'c'.repeat(64)),
+    `MCP wrong-elf 未识别: ${JSON.stringify(report.unverified)}`);
+    assert.ok(report.anomalies.some((item) => item.kind === 'clock-drift' && item.driftMs === 10_000),
+      `MCP clock-drift 未识别: ${JSON.stringify(report.anomalies)}`);
+    assert.ok(report.anomalies.some((item) => item.kind === 'data-loss' && item.lostBytes === 4 && item.gaps?.length === 1),
+      `MCP data-loss/lostBytes/gaps 未透出: ${JSON.stringify(report.anomalies)}`);
+    assert.equal(report.evidenceCheck, 'verified-read-only');
+    assert.ok(verifyCalls > 0, 'verifyEvidence 必须真正调用归档只读核验');
+
+    const rpcResponse = await fetch(`${baseUrl}${protocol.ENDPOINTS.RPC}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
+      body: JSON.stringify({
+        action: 'host.status',
+        params: {
+          projectKey: PROJECT, deviceId: BOARD_ID, verifyEvidence: true, expectedFirmwareSha256: expectedSha,
+        },
+        client: { kind: 'mcp', pid: 1 },
+      }),
+    });
+    const rpcBody = await rpcResponse.json();
+    assert.equal(rpcBody.ok, true, JSON.stringify(rpcBody));
+    assert.ok(rpcBody.value.unverified.some((item) => item.reasons?.includes('wrong-elf')));
+    assert.equal(rpcBody.value.evidenceCheck, 'verified-read-only');
+
+    // schema/P_HOST_STATUS 一致：非法 expectedFirmwareSha256 在工具层与动作层都拒绝。
+    const badLength = await mcpCall({ deviceId: BOARD_ID, expectedFirmwareSha256: 'd'.repeat(63) });
+    assert.equal(badLength.isError, true);
+    assert.equal(badLength.payload.error.code, 'tool/invalid-arguments');
+    const badRpc = await fetch(`${baseUrl}${protocol.ENDPOINTS.RPC}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
+      body: JSON.stringify({
+        action: 'host.status',
+        params: { projectKey: PROJECT, deviceId: BOARD_ID, expectedFirmwareSha256: 'not-a-sha' },
+        client: { kind: 'mcp', pid: 1 },
+      }),
+    });
+    const badRpcBody = await badRpc.json();
+    assert.equal(badRpcBody.ok, false);
+    assert.equal(badRpcBody.error.code, 'session/validation-failed');
+  } finally {
+    await host.close();
+  }
+});
+
+test('G5 B6①: resolveEvidenceRef 校验 generation/devSessionId/targetDeviceId；projectKey 路径键按项目身份保留', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'g5-gen-'));
+  const archive = new ChannelArchiveWriter({
+    directory: join(root, 'logs'), rawEnabled: false, fsyncIntervalMs: 60000, compressOnClose: false,
+  });
+  try {
+    const ch = await attachArchivedChannel(archive, {
+      sessionId: 'sess-gen-5', channelId: 'sess-gen-5:serial', source: 'serial', targetDeviceId: BOARD_ID,
+      devSessionId: 'ds-ws-5', generation: 5,
+    });
+    ch.transport.emitBytes('I (1) boot: generation check line\r\n');
+    await ch.session.close();
+    const meta = (await archive.readSessionMeta({ projectKey: PROJECT, sessionId: 'sess-gen-5' })).meta;
+    assert.equal(meta.generation, 5);
+    assert.equal(meta.devSessionId, 'ds-ws-5');
+    assert.equal(meta.targetDeviceId, BOARD_ID);
+    const index = await archive.rebuildIndex({ projectKey: PROJECT, sessionId: 'sess-gen-5' });
+    const row = index.lines.entries[0];
+    assert.ok(row);
+    const good = createChannelEvidenceRef({
+      kind: 'log', archiveId: meta.archiveId, channelId: meta.channelId, sessionId: meta.sessionId, source: 'serial',
+      projectKey: PROJECT, devSessionId: 'ds-ws-5', targetDeviceId: BOARD_ID,
+      generation: 5, lineCursor: row.lineCursor, offsetBytes: row.offsetBytes, length: row.length, sha256: row.sha256, at: Date.now(),
+    });
+    const resolved = await archive.resolveEvidenceRef({ projectKey: PROJECT, evidenceRef: good });
+    assert.equal(resolved.digestVerified, true);
+
+    for (const bad of [
+      { ...good, generation: 1 },
+      { ...good, devSessionId: 'ds-ws-other' },
+      { ...good, targetDeviceId: 'board-other' },
+    ]) {
+      await assert.rejects(
+        archive.resolveEvidenceRef({ projectKey: PROJECT, evidenceRef: bad }),
+        (error) => error.code === 'logs/evidence-mismatch',
+        `错配的身份/代次必须拒绝: ${JSON.stringify(bad)}`,
+      );
+    }
+
+    // projectKey 是 DSH 项目键（可为工作区绝对路径），按项目身份保留；其它路径形态字段仍拒绝。
+    assert.equal(evidenceRefProblem({ ...good, projectKey: 'C:/work/demo' }), null);
+    assert.notEqual(evidenceRefProblem({ ...good, archiveId: 'C:/work/demo/archive' }), null);
+    assert.notEqual(evidenceRefProblem({ ...good, devSessionId: 'C:/work/demo' }), null);
+  } finally {
+    archive.dispose();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('G5 B6④: 守卫审计项目归属只按单会话 channelDescriptor 查询，不触发全机 listSessions 扫描', async () => {
+  const rows = [];
+  let listCalls = 0;
+  const ctx = {
+    identity: { kind: 'mcp' },
+    client: { pid: 9 },
+    scope: GLOBAL_SCOPE,
+    params: {},
+    services: {
+      audit: { async recordBestEffort(row) { rows.push(row); return row; } },
+      sessions: {
+        channelDescriptor(args) {
+          assert.equal(args.devSessionId, 'ssh-guard-1');
+          assert.equal(args.scope, GLOBAL_SCOPE);
+          return { projectKey: PROJECT };
+        },
+        listSessions() {
+          listCalls += 1;
+          throw new Error('guard audit must not scan every session');
+        },
+      },
+    },
+  };
+  const row = await recordGuardBlock(ctx, {
+    action: 'ssh.exec', sessionId: 'ssh-guard-1', rule: { id: 'A1', usage: 'destructive rm' }, command: 'rm -rf /',
+  });
+  assert.equal(rows.length, 1);
+  assert.equal(row.project, PROJECT);
+  assert.equal(listCalls, 0);
 });

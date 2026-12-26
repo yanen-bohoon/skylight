@@ -437,6 +437,8 @@ export function createDebugToolService({
     if (entry === null) return 'channel-not-registered';
     if (entry.role !== CHANNEL_ROLE.DEBUG) return 'channel-role-mismatch';
     if (entry.projectKey !== record.projectKey) return 'channel-project-mismatch';
+    if (entry.targetDeviceId !== undefined && entry.targetDeviceId !== null
+      && entry.targetDeviceId !== record.deviceId) return 'channel-target-mismatch';
     if (entry.generation !== record.generation) return 'channel-generation-mismatch';
     return null;
   }
