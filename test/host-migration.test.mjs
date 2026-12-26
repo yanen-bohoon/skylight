@@ -14,6 +14,7 @@ import {
   P5_HISTORY_FILENAME,
   P5_MANIFEST_FILE,
   P5_MARKER_FILE,
+  P5_MAINTENANCE_LOCK_FILE,
   P5_MIGRATION_DIR,
   P5_PHASE,
   cleanupExpiredColdBackups,
@@ -32,7 +33,8 @@ import { HostAuditLog } from '../host/host-audit.js';
 import { DeviceTimelineStore } from '../host/device-timeline.js';
 import { FlashRecordStore } from '../host/flash-records.js';
 import { DeviceEvidenceService } from '../host/device-evidence.js';
-import { JsonFileDocumentStore, createSshStorage } from '../host/ssh-storage.js';
+import { JsonFileDocumentStore, createSshStorage, p5MaintenanceStatus } from '../host/ssh-storage.js';
+import { createMainHost } from '../app/main.mjs';
 
 const sha256Hex = (buffer) => createHash('sha256').update(buffer).digest('hex');
 
@@ -125,6 +127,42 @@ async function seedLegacyStorage(paths) {
   await mkdir(join(paths.logsDir, 'hash-a', 'serial-log-1'), { recursive: true });
   await writeFile(join(paths.logsDir, 'hash-a', 'serial-log-1', 'lines.ndjson'), '{"t":1,"s":"in","x":"boot ok\\n"}\n');
   await writeFile(join(paths.logsDir, 'hash-a', 'serial-log-1', 'raw.bin'), Buffer.from([1, 2, 3, 4, 5]));
+}
+
+function runP5ChildUntilKill(paths, killStep, timestamp) {
+  const moduleUrl = pathToFileURL(join(process.cwd(), 'app', 'p5-migrator.mjs')).href;
+  const script = `
+    import { runP5Migration } from ${JSON.stringify(moduleUrl)};
+    const result = await runP5Migration({
+      dataDir: process.env.P5_DATA_DIR,
+      sshDir: process.env.P5_SSH_DIR,
+      logsDir: process.env.P5_LOGS_DIR,
+      commit: true,
+      timestamp: ${JSON.stringify(timestamp)},
+      projectAssignments: { uncategorized: 'proj-alpha' },
+      hooks: {
+        afterStepWrite: (id) => {
+          if (id === process.env.P5_KILL_STEP) process.kill(process.pid, 'SIGKILL');
+        },
+      },
+    });
+    process.stdout.write(JSON.stringify({ status: result.status }));
+  `;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    encoding: 'utf8',
+    env: {
+      ...process.env,
+      P5_DATA_DIR: paths.dataDir,
+      P5_SSH_DIR: paths.sshDir,
+      P5_LOGS_DIR: paths.logsDir,
+      P5_KILL_STEP: killStep,
+    },
+  });
+  const killed = process.platform === 'win32'
+    ? (child.signal === 'SIGKILL' || (child.status !== null && child.status !== 0))
+    : child.signal === 'SIGKILL';
+  assert.equal(killed, true, `child must be SIGKILLed after ${killStep}: ${child.stderr}`);
+  return child;
 }
 
 test('migration P5: U6 uncategorized rewrite entry points are removed from app/migrate.mjs', () => {
@@ -652,4 +690,164 @@ test('migration P5 B2: rerun after commit is noop even after production appends;
     runP5Migration({ dataDir: paths.dataDir, sshDir: paths.sshDir, logsDir: paths.logsDir, commit: true }),
     (error) => error.reason === 'checksum-artifact',
   );
+});
+
+
+test('migration P5 P1-a: fallback legacy source snapshot survives SIGKILL resume without losing flash records', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  // 复现：只有备用路径 dataDir/flash-records.json 有旧记录，目标 ssh/flash-records.json 原先不存在。
+  const fallbackFlash = await readFile(join(paths.sshDir, 'flash-records.json'));
+  await mkdir(paths.dataDir, { recursive: true });
+  await writeFile(join(paths.dataDir, 'flash-records.json'), fallbackFlash);
+  await rm(join(paths.sshDir, 'flash-records.json'));
+
+  runP5ChildUntilKill(paths, 'device-timeline', 'p1a-kill');
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
+  assert.equal(JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8')).inProgress, true);
+  const targetIndex = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot', 'snapshot-files.json'), 'utf8'));
+  assert.equal(targetIndex.files.find((item) => item.file === 'flash-records.json')?.existed, false, '原目标快照记 existed:false');
+  const sourceIndex = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot', 'legacy-sources.json'), 'utf8'));
+  const flashSource = sourceIndex.files.find((item) => item.name === 'flash-records.json');
+  assert.equal(flashSource?.existed, true, '旧源快照记录备用路径实际选中的字节');
+  assert.equal(flashSource.sha256, sha256Hex(fallbackFlash));
+
+  const resumed = await runP5Migration({
+    dataDir: paths.dataDir,
+    sshDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    commit: true,
+    timestamp: 'p1a-kill',
+    projectAssignments: { uncategorized: 'proj-alpha' },
+  });
+  assert.equal(resumed.status, 'committed');
+  const flashDoc = JSON.parse(await readFile(join(paths.sshDir, 'flash-records.json'), 'utf8'));
+  assert.equal(flashDoc.records.length, 1, '备用路径旧记录不得因 target existed:false 丢失');
+  assert.equal(flashDoc.records[0].flashId, 'flash-1');
+  assert.deepEqual(flashDoc.records[0].deviceKey, { projectKey: 'proj-alpha', deviceId: 'USB-SERIAL-OLD-001' });
+  assert.equal(flashDoc.records[0].evidenceRefs[0].offsetBytes, 30);
+  const store = new FlashRecordStore({ documentStore: createSshStorage({ dataDir: paths.sshDir }).flashRecords });
+  const listed = await store.list({ projectKey: 'proj-alpha', stableId: 'USB-SERIAL-OLD-001' });
+  assert.equal(listed.total, 1);
+  assert.equal(JSON.parse(await readFile(join(paths.dataDir, 'flash-records.json'), 'utf8')).records.length, 1, '备用路径旧源文件未被破坏');
+});
+
+test('migration P5 P1-b: interrupted switch blocks production writes; concurrent migration serializes; missing snapshot stays blocked', async (t) => {
+  // 1) 中断后：读侧命中旧快照，写侧被维护锁/清单阻断，磁盘不新增；续跑提交后不丢已拒绝写入。
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  runP5ChildUntilKill(paths, 'device-timeline', 'p1b-write');
+  const storage = createSshStorage({ dataDir: paths.sshDir });
+  const before = await storage.hostAudit.read();
+  assert.equal(before.entries.length, 1, '中断后生产读旧快照 1 条');
+  const extra = { ...before.entries[0], at: 1_800_000_000_099, sessionId: 'prod-write-after-kill', action: 'serial.open' };
+  await assert.rejects(
+    () => storage.hostAudit.write({ version: 1, entries: [...before.entries, extra] }),
+    (error) => error?.code === 'ssh/storage-unavailable',
+  );
+  const audit = new HostAuditLog({ documentStore: storage.hostAudit });
+  await assert.rejects(
+    () => audit.record({
+      client: { kind: 'cli', pid: 1 }, sessionId: 'prod-write-after-kill', sessionType: 'serial',
+      project: 'proj-alpha', action: 'serial.open', outcome: 'succeeded',
+    }),
+    (error) => error?.name === 'HostAuditError',
+  );
+  assert.equal(JSON.parse(await readFile(join(paths.sshDir, 'host-audit.json'), 'utf8')).entries.length, 1, '被拒绝写入不得落盘');
+  assert.equal((await p5MaintenanceStatus({ sshDir: paths.sshDir })).active, true);
+  const resumed = await runP5Migration({
+    dataDir: paths.dataDir, sshDir: paths.sshDir, logsDir: paths.logsDir,
+    commit: true, timestamp: 'p1b-write', projectAssignments: { uncategorized: 'proj-alpha' },
+  });
+  assert.equal(resumed.status, 'committed');
+  assert.equal((await storage.hostAudit.read()).entries.length, 1, '续跑后不得出现写侧绕过造成的覆盖/丢行');
+  assert.equal((await p5MaintenanceStatus({ sshDir: paths.sshDir })).active, false);
+
+  // 2) 并发迁移：维护锁串行化，一个 committed，另一个在锁后重查 marker 返回 noop。
+  const conc = await workspace(t);
+  await seedLegacyStorage(conc);
+  const results = await Promise.all([
+    runP5Migration({ dataDir: conc.dataDir, sshDir: conc.sshDir, logsDir: conc.logsDir, commit: true, timestamp: 'conc-a', projectAssignments: { uncategorized: 'proj-alpha' } }),
+    runP5Migration({ dataDir: conc.dataDir, sshDir: conc.sshDir, logsDir: conc.logsDir, commit: true, timestamp: 'conc-b', projectAssignments: { uncategorized: 'proj-alpha' } }),
+  ]);
+  assert.deepEqual(results.map((result) => result.status).sort(), ['committed', 'noop']);
+  assert.equal(existsSync(join(conc.sshDir, P5_MARKER_FILE)), true);
+  assert.equal(existsSync(join(conc.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false, '完成后维护锁释放');
+  assert.equal(JSON.parse(await readFile(join(conc.sshDir, 'flash-records.json'), 'utf8')).records.length, 1);
+
+  // 3) 快照缺失：读/写/续跑/回滚全部保持阻断，不回落半成品。
+  const missing = await workspace(t);
+  await seedLegacyStorage(missing);
+  runP5ChildUntilKill(missing, 'device-timeline', 'p1b-missing');
+  await rm(join(missing.sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot'), { recursive: true, force: true });
+  const missingStorage = createSshStorage({ dataDir: missing.sshDir });
+  await assert.rejects(() => missingStorage.hostAudit.read(), (error) => error?.code === 'ssh/storage-unavailable');
+  await assert.rejects(
+    () => missingStorage.hostAudit.write({ version: 1, entries: [] }),
+    (error) => error?.code === 'ssh/storage-unavailable',
+  );
+  await assert.rejects(
+    runP5Migration({ dataDir: missing.dataDir, sshDir: missing.sshDir, logsDir: missing.logsDir, commit: true }),
+    (error) => error?.reason === 'snapshot-missing',
+  );
+  assert.equal(JSON.parse(await readFile(join(missing.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8')).inProgress, true);
+  const rolled = await rollbackP5Migration({ sshDir: missing.sshDir, postSwitchSmokeOk: false });
+  assert.equal(rolled.rolledBack, false);
+  assert.equal(JSON.parse(await readFile(join(missing.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8')).inProgress, true, '快照缺失不得 deactivate 清单');
+  await assert.rejects(() => missingStorage.hostAudit.read(), (error) => error?.code === 'ssh/storage-unavailable');
+
+  // 4) 恢复失败（目标快照文件缺失）：同样保持阻断。
+  const broken = await workspace(t);
+  await seedLegacyStorage(broken);
+  runP5ChildUntilKill(broken, 'device-timeline', 'p1b-restore-fail');
+  await rm(join(broken.sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot', 'host-audit.json'), { force: true });
+  const brokenStorage = createSshStorage({ dataDir: broken.sshDir });
+  await assert.rejects(() => brokenStorage.hostAudit.read(), (error) => error?.code === 'ssh/storage-unavailable');
+  await assert.rejects(
+    runP5Migration({ dataDir: broken.dataDir, sshDir: broken.sshDir, logsDir: broken.logsDir, commit: true }),
+    (error) => error?.reason === 'snapshot-missing',
+  );
+  const brokenRolled = await rollbackP5Migration({ sshDir: broken.sshDir, postSwitchSmokeOk: false });
+  assert.equal(brokenRolled.rolledBack, false);
+  assert.equal(JSON.parse(await readFile(join(broken.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8')).inProgress, true);
+  await assert.rejects(() => brokenStorage.hostAudit.read(), (error) => error?.code === 'ssh/storage-unavailable');
+});
+
+test('migration P5 P1-b: active host lock refuses migration without touching storage', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  await writeJson(join(paths.dataDir, 'host.lock.json'), {
+    v: 1, pid: process.pid, pipe: 'pipe-test', discoveryFile: 'discovery-test', startedAt: Date.now(),
+  });
+  const beforeTimeline = await readFile(join(paths.sshDir, 'device-timeline.json'));
+  await assert.rejects(
+    runP5Migration({ dataDir: paths.dataDir, sshDir: paths.sshDir, logsDir: paths.logsDir, commit: true }),
+    (error) => error?.reason === 'host-active',
+  );
+  assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false);
+  assert.equal((await readFile(join(paths.sshDir, 'device-timeline.json'))).equals(beforeTimeline), true);
+  assert.equal(existsSync(join(paths.sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE)), false, '被拒迁移不得残留维护锁');
+});
+
+test('migration P5 P1-b: host startup refuses while P5 maintenance mode is active', async (t) => {
+  const paths = await workspace(t);
+  await seedLegacyStorage(paths);
+  runP5ChildUntilKill(paths, 'device-timeline', 'p1b-host');
+  assert.equal((await p5MaintenanceStatus({ sshDir: paths.sshDir })).active, true);
+  const host = await createMainHost({
+    directory: join(paths.root, 'host-dir'),
+    dataDir: paths.sshDir,
+    logsDir: paths.logsDir,
+    migrate: null,
+    launcherMigration: null,
+    storageMigration: null,
+    services: null,
+    token: Buffer.alloc(32, 1).toString('base64url'),
+  });
+  assert.equal(host.state, 'error');
+  assert.equal(host.acquireError?.code, 'host/start-failed');
+  assert.match(host.acquireError?.message ?? '', /P5 migration maintenance/);
+  const rolled = await rollbackP5Migration({ sshDir: paths.sshDir, postSwitchSmokeOk: false });
+  assert.equal(rolled.rolledBack, true);
+  assert.equal((await p5MaintenanceStatus({ sshDir: paths.sshDir })).active, false);
 });

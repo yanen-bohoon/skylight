@@ -21,7 +21,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
-import { resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { p5MaintenanceStatus, resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
@@ -606,6 +606,17 @@ export async function createMainHost({
     warn,
     recordAbandoned: (row) => recordAudit(resolvedDataDir, row, now, warn),
   });
+
+  // P5 切换未完成/维护锁仍在时不得启动 Host（与迁移 CLI 的维护锁同一排他边界）。
+  const p5Status = await p5MaintenanceStatus({ sshDir: resolvedDataDir });
+  if (p5Status.active) {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5Status.reason}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  }
 
   /**
    * 主机报的壳三字段（`host.status.host.shell`）：`attached` 由 `/events` 的 `client=shell`

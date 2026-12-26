@@ -227,6 +227,9 @@ export class JsonFileDocumentStore {
  * - 完成标记 `migration-p5.json` 在切换最后原子落盘；标记存在时生产只读新文档；
  * - 标记未落且清单仍是 `inProgress:true`（写出中被 SIGKILL / 中断）时，生产只读
  *   切换前快照 `migration-p5/pre-switch-snapshot/`，绝不把半成品当权威文档；
+ *   快照缺失/损坏时保持阻断（抛错），不得回落读取半成品；
+ * - 迁移期间（维护锁存在或清单 inProgress）mutable store 写入一律拒绝，避免续跑
+ *   从旧源重算时覆盖迁移期间生产新增的记录；
  * - 清单已结束（失败恢复/回滚/完成）或从未迁移时，直接读原文档。
  * 标记/清单位置写在本模块是因为这里才是唯一知道 dataDir 目录结构的存储装配点。
  */
@@ -235,6 +238,11 @@ const P5_MIGRATION_DIR = 'migration-p5';
 const P5_MANIFEST_FILE = 'manifest.json';
 const P5_SNAPSHOT_DIR = 'pre-switch-snapshot';
 const P5_SNAPSHOT_INDEX = 'snapshot-files.json';
+export const P5_MAINTENANCE_LOCK_FILE = 'maintenance.lock';
+
+function p5StorageError(message = 'SSH storage is unavailable') {
+  return new SshStorageError('ssh/storage-unavailable', message);
+}
 
 function createP5SwitchAwareDocumentStore({ path, fs, fileName }) {
   const base = new JsonFileDocumentStore({ path, fs });
@@ -242,66 +250,114 @@ function createP5SwitchAwareDocumentStore({ path, fs, fileName }) {
   const markerPath = join(directory, P5_MARKER_FILE);
   const manifestPath = join(directory, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
   const snapshotDir = join(directory, P5_MIGRATION_DIR, P5_SNAPSHOT_DIR);
+  const maintenanceLockPath = join(directory, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
+
+  async function readOptionalText(file) {
+    try {
+      return await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (isENOENT(error)) return null;
+      throw p5StorageError();
+    }
+  }
 
   async function readSnapshotView() {
-    let manifestText;
-    try {
-      manifestText = await fs.readFile(manifestPath, 'utf8');
-    } catch (error) {
-      if (isENOENT(error)) return { active: false };
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH storage is unavailable');
-    }
+    const manifestText = await readOptionalText(manifestPath);
+    if (manifestText === null) return { active: false };
     const manifest = decodeJsonDocument(manifestText);
     if (manifest === null || manifest === undefined || manifest.inProgress !== true) return { active: false };
-    let indexText;
-    try {
-      indexText = await fs.readFile(join(snapshotDir, P5_SNAPSHOT_INDEX), 'utf8');
-    } catch (error) {
-      if (isENOENT(error)) return { active: false };
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH storage is unavailable');
-    }
+    // inProgress 时快照是唯一权威旧视图；索引/文件缺失必须阻断，绝不回落半成品。
+    const indexText = await readOptionalText(join(snapshotDir, P5_SNAPSHOT_INDEX));
+    if (indexText === null) throw p5StorageError('P5 migration snapshot is unavailable');
     const index = decodeJsonDocument(indexText);
-    const listed = Array.isArray(index?.files) ? index.files : [];
+    const listed = Array.isArray(index?.files) ? index.files : null;
+    if (listed === null) throw p5StorageError('P5 migration snapshot is unavailable');
     const entry = listed.find((item) => {
       const rel = typeof item?.path === 'string' && item.path !== '' ? item.path : null;
       const name = typeof item?.file === 'string' && item.file !== '' ? item.file : rel;
       return name === fileName || (rel !== null && basename(rel) === fileName);
     });
-    if (entry === undefined) return { active: false };
+    if (entry === undefined) throw p5StorageError('P5 migration snapshot is unavailable');
     if (entry.existed !== true) return { active: true, value: undefined };
     const snapshotFile = typeof entry.snapshotFile === 'string' && entry.snapshotFile !== ''
       ? entry.snapshotFile
       : basename(typeof entry.path === 'string' && entry.path !== '' ? entry.path : fileName);
-    let snapshotText;
-    try {
-      snapshotText = await fs.readFile(join(snapshotDir, snapshotFile), 'utf8');
-    } catch (error) {
-      if (isENOENT(error)) return { active: false };
-      throw new SshStorageError('ssh/storage-unavailable', 'SSH storage is unavailable');
-    }
+    const snapshotText = await readOptionalText(join(snapshotDir, snapshotFile));
+    if (snapshotText === null) throw p5StorageError('P5 migration snapshot is unavailable');
     return { active: true, value: decodeJsonDocument(snapshotText) };
   }
 
   return {
     path,
     async read() {
-      let markerText;
-      try {
-        markerText = await fs.readFile(markerPath, 'utf8');
-      } catch (error) {
-        if (isENOENT(error)) markerText = null;
-        else return base.read();
-      }
+      const markerText = await readOptionalText(markerPath);
       if (markerText === null) {
         const snapshot = await readSnapshotView();
         if (snapshot.active) return snapshot.value;
       }
       return base.read();
     },
-    write(value) {
+    async write(value) {
+      const markerText = await readOptionalText(markerPath);
+      if (markerText === null) {
+        const manifestText = await readOptionalText(manifestPath);
+        if (manifestText !== null) {
+          const manifest = decodeJsonDocument(manifestText);
+          if (manifest?.inProgress === true) {
+            throw p5StorageError('SSH storage is read-only during P5 migration');
+          }
+        }
+        const lockText = await readOptionalText(maintenanceLockPath);
+        if (lockText !== null) {
+          throw p5StorageError('SSH storage is read-only during P5 migration');
+        }
+      }
       return base.write(value);
     },
   };
+}
+
+/**
+ * Host 启动/运维只读查询：P5 切换未完成（清单 inProgress 或维护锁仍在）时为 active；
+ * 完成标记已落盘表示切换已提交，残留锁不再阻塞启动。
+ */
+export async function p5MaintenanceStatus({ sshDir, fs = DEFAULT_FILE_SYSTEM } = {}) {
+  const directory = assertPath(sshDir, 'sshDir');
+  const markerPath = join(directory, P5_MARKER_FILE);
+  const manifestPath = join(directory, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
+  const lockPath = join(directory, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
+  const readOptional = async (file) => {
+    try {
+      return await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (isENOENT(error)) return null;
+      return { unavailable: true };
+    }
+  };
+  const marker = await readOptional(markerPath);
+  if (marker !== null && typeof marker === 'object' && marker.unavailable === true) {
+    return { active: true, reason: 'marker-unavailable' };
+  }
+  if (marker !== null) return { active: false, reason: 'completed' };
+  const manifestText = await readOptional(manifestPath);
+  if (manifestText !== null && typeof manifestText === 'object' && manifestText.unavailable === true) {
+    return { active: true, reason: 'manifest-unavailable' };
+  }
+  if (manifestText !== null) {
+    let manifest;
+    try {
+      manifest = decodeJsonDocument(manifestText);
+    } catch {
+      return { active: true, reason: 'manifest-corrupt' };
+    }
+    if (manifest?.inProgress === true) return { active: true, reason: 'in-progress' };
+  }
+  const lockText = await readOptional(lockPath);
+  if (lockText !== null && typeof lockText === 'object' && lockText.unavailable === true) {
+    return { active: true, reason: 'lock-unavailable' };
+  }
+  if (lockText !== null) return { active: true, reason: 'locked' };
+  return { active: false, reason: null };
 }
 
 function normalizeSecretsDocument(document) {

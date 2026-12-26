@@ -26,6 +26,7 @@ import { lstatSync } from 'node:fs';
 import {
   copyFile,
   cp,
+  link,
   lstat,
   mkdir,
   readFile,
@@ -37,12 +38,16 @@ import {
 } from 'node:fs/promises';
 import { TIMELINE_EVENT_KINDS, TIMELINE_VALIDITY_STATES } from '../host/device-timeline.js';
 import { EVIDENCE_REF_KINDS, normalizeEvidenceRef } from '../host/devsession-contract.js';
+import { P5_MAINTENANCE_LOCK_FILE } from '../host/ssh-storage.js';
 
 export const P5_PHASE = 'P5';
 export const P5_MIGRATION_DIR = 'migration-p5';
 export const P5_MANIFEST_FILE = 'manifest.json';
 export const P5_MARKER_FILE = 'migration-p5.json';
 export const P5_FAILURE_REPORT_FILE = 'failure-report.json';
+export { P5_MAINTENANCE_LOCK_FILE };
+const P5_LEGACY_SOURCE_INDEX = 'legacy-sources.json';
+const P5_LEGACY_SOURCE_DIR = 'legacy-sources';
 export const P5_HISTORY_FILENAME = 'migrated-p5-history.json';
 export const COLD_BACKUP_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const COLD_BACKUP_TOP_FILES = Object.freeze([
@@ -78,6 +83,120 @@ function assertInside(root, target, label) {
   return target;
 }
 
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** P5 迁移维护锁：与 host 启停/生产写入共用的跨进程排他边界（`migration-p5/maintenance.lock`）。 */
+function p5MaintenanceLockPath(sshDir) {
+  return join(sshDir, P5_MIGRATION_DIR, P5_MAINTENANCE_LOCK_FILE);
+}
+
+async function acquireP5MaintenanceLock({ sshDir, waitMs = 10000, pollMs = 25 }) {
+  const lockPath = p5MaintenanceLockPath(sshDir);
+  const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
+  const deadline = Date.now() + Math.max(0, Number.isFinite(waitMs) ? waitMs : 10000);
+  for (;;) {
+    await mkdir(dirname(lockPath), { recursive: true });
+    try {
+      await writeFile(lockPath, JSON.stringify({
+        version: 1, pid: process.pid, token, startedAt: Date.now(),
+      }), { encoding: 'utf8', flag: 'wx', mode: 0o600 });
+      return {
+        path: lockPath,
+        token,
+        async release() {
+          try {
+            const text = await readFile(lockPath, 'utf8');
+            const record = JSON.parse(text);
+            if (record?.token === token) await rm(lockPath, { force: true });
+          } catch {
+            // 锁已被清理/接管：绝不误删他人的锁。
+          }
+        },
+      };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        throw new P5MigrationError('lock-failed', `unable to acquire P5 maintenance lock: ${error?.message ?? String(error)}`, {
+          file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
+        });
+      }
+    }
+    let raw = null;
+    try {
+      raw = await readFile(lockPath, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw new P5MigrationError('lock-failed', `unable to read P5 maintenance lock: ${error?.message ?? String(error)}`, {
+        file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
+      });
+    }
+    let record = null;
+    try { record = JSON.parse(raw); } catch { record = null; }
+    const alive = record !== null && Number.isInteger(record.pid) && isProcessAlive(record.pid);
+    if (!alive) {
+      // 死进程留下的维护锁：与迁移器存储锁同一套安全退役（核对移走的是同一份文件）。
+      const retired = `${lockPath}.stale-${process.pid}-${Date.now().toString(36)}-${Math.random().toString(16).slice(2)}`;
+      try {
+        await rename(lockPath, retired);
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue;
+        throw new P5MigrationError('lock-failed', `unable to retire stale P5 maintenance lock: ${error?.message ?? String(error)}`, {
+          file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
+        });
+      }
+      let movedRaw = null;
+      try { movedRaw = await readFile(retired, 'utf8'); } catch { movedRaw = null; }
+      if (movedRaw === raw) {
+        await rm(retired, { force: true }).catch(() => {});
+        continue;
+      }
+      try { await link(retired, lockPath); } catch { /* 原位已被占用则保留新锁 */ }
+      await rm(retired, { force: true }).catch(() => {});
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      throw new P5MigrationError('migration-busy', `another P5 migration is running (pid ${record.pid})`, {
+        file: P5_MAINTENANCE_LOCK_FILE, recordId: P5_PHASE,
+      });
+    }
+    await sleep(pollMs);
+  }
+}
+
+/** 迁移前确认 Host 未在运行（活 host.lock.json 视为占用；死 pid 的陈旧线索不阻塞）。 */
+async function assertNoActiveHost({ dataDir, sshDir, hostLockFile = null }) {
+  const candidates = new Set([join(dataDir, 'host.lock.json'), join(dirname(sshDir), 'host.lock.json')]);
+  if (typeof hostLockFile === 'string' && hostLockFile !== '') candidates.add(hostLockFile);
+  for (const file of candidates) {
+    let text;
+    try {
+      text = await readFile(file, 'utf8');
+    } catch (error) {
+      if (error?.code === 'ENOENT') continue;
+      throw new P5MigrationError('host-active', 'unable to inspect host lock before P5 migration', {
+        file: basename(file), recordId: P5_PHASE,
+      });
+    }
+    let record = null;
+    try { record = JSON.parse(text); } catch { record = null; }
+    if (record !== null && Number.isInteger(record.pid) && !isProcessAlive(record.pid)) continue;
+    throw new P5MigrationError('host-active', `Host is running (${basename(file)}); stop Host before P5 migration`, {
+      file: basename(file), recordId: P5_PHASE,
+    });
+  }
+}
+
 async function pathExists(target) {
   try {
     await lstat(target);
@@ -90,8 +209,8 @@ async function pathExists(target) {
 
 async function readJsonSafe(file) {
   try {
-    const text = await readFile(file, 'utf8');
-    return { exists: true, value: JSON.parse(text), raw: Buffer.from(text, 'utf8') };
+    const raw = await readFile(file);
+    return { exists: true, value: JSON.parse(raw.toString('utf8')), raw };
   } catch (error) {
     if (error?.code === 'ENOENT') return { exists: false, value: null, raw: null };
     throw new P5MigrationError('checksum-parse', `corrupt JSON document: ${basename(file)}`, { file: basename(file) });
@@ -833,29 +952,70 @@ function buildP5Plan({
  */
 async function readLegacyInputs({ sshDir, logsDir, dataDir, snapshotDir = null }) {
   const sshFile = (name) => join(sshDir, name);
-  // 断点续跑（写出中被 SIGKILL）：被覆盖的生产文档必须从切换前快照读旧字节，
-  // 不能把半成品当旧源再迁移一遍；快照未列出的文件（如 terminal-archives.json）仍读现盘。
-  let snapshotIndex = null;
+  // 断点续跑（写出中被 SIGKILL）：旧源字节只认最初建立的 legacy-sources 快照，
+  // 绝不再按候选路径从已被覆盖的磁盘文档重读；原目标字节快照（snapshot-files.json）
+  // 只负责回滚恢复，二者用途分离。
+  let sourceSnapshotListed = null;
   if (snapshotDir !== null) {
-    const index = await readJsonSafe(join(snapshotDir, 'snapshot-files.json'));
-    if (index.exists) snapshotIndex = Array.isArray(index.value?.files) ? index.value.files : [];
+    const targetIndex = await readJsonSafe(join(snapshotDir, 'snapshot-files.json'));
+    if (!targetIndex.exists || !Array.isArray(targetIndex.value?.files)) {
+      throw new P5MigrationError('snapshot-missing', 'pre-switch snapshot index is missing', {
+        file: 'snapshot-files.json', recordId: P5_PHASE,
+      });
+    }
+    const sourceIndex = await readJsonSafe(join(snapshotDir, P5_LEGACY_SOURCE_INDEX));
+    if (!sourceIndex.exists || !Array.isArray(sourceIndex.value?.files)) {
+      throw new P5MigrationError('snapshot-missing', 'legacy source snapshot index is missing', {
+        file: P5_LEGACY_SOURCE_INDEX, recordId: P5_PHASE,
+      });
+    }
+    sourceSnapshotListed = sourceIndex.value.files;
   }
-  // ssh-key-secrets.json 永不打开、不读内容（冷备由文件系统 cp 原样字节复制）。
+  const sourceDocs = {};
   const readDoc = async (name, candidates) => {
-    if (snapshotIndex !== null) {
-      const item = snapshotIndex.find((entry) => entry?.file === name || entry?.path === name);
-      if (item !== undefined) {
-        if (item.existed !== true) return { exists: false, value: null, raw: null };
-        const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
-          ? item.snapshotFile
-          : basename(name);
-        return await readJsonSafe(join(snapshotDir, snapshotFile));
+    if (sourceSnapshotListed !== null) {
+      const item = sourceSnapshotListed.find((entry) => entry?.name === name || entry?.file === name);
+      if (item === undefined) {
+        throw new P5MigrationError('snapshot-missing', `legacy source snapshot has no entry for ${name}`, {
+          file: name, recordId: P5_PHASE,
+        });
       }
+      if (item.existed !== true) return { exists: false, value: null, raw: null };
+      const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
+        ? item.snapshotFile
+        : join(P5_LEGACY_SOURCE_DIR, name);
+      let raw;
+      try {
+        raw = await readFile(join(snapshotDir, snapshotFile));
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          throw new P5MigrationError('snapshot-missing', `legacy source snapshot file is missing: ${name}`, {
+            file: name, recordId: P5_PHASE,
+          });
+        }
+        throw error;
+      }
+      if (typeof item.sha256 === 'string' && sha256Hex(raw) !== item.sha256) {
+        throw new P5MigrationError('snapshot-corrupt', `legacy source snapshot checksum mismatch: ${name}`, {
+          file: name, recordId: P5_PHASE,
+        });
+      }
+      let value;
+      try {
+        value = JSON.parse(raw.toString('utf8'));
+      } catch {
+        throw new P5MigrationError('checksum-parse', `corrupt JSON document: ${name}`, { file: name });
+      }
+      return { exists: true, value, raw };
     }
     for (const candidate of candidates) {
       const result = await readJsonSafe(candidate);
-      if (result.exists) return result;
+      if (result.exists) {
+        sourceDocs[name] = { existed: true, raw: result.raw };
+        return result;
+      }
     }
+    sourceDocs[name] = { existed: false, raw: null };
     return { exists: false, value: null, raw: null };
   };
   const candidatesFor = (name) => [
@@ -887,7 +1047,7 @@ async function readLegacyInputs({ sshDir, logsDir, dataDir, snapshotDir = null }
       }
     }
   }
-  return { timeline, flash, legacyArchives, hostAudit, sshAudit, projects, sshProfiles, archiveMeta };
+  return { timeline, flash, legacyArchives, hostAudit, sshAudit, projects, sshProfiles, archiveMeta, sources: sourceDocs };
 }
 
 function outputDocumentsForPlan(plan, inputs) {
@@ -951,37 +1111,7 @@ function mutableDocumentShapeProblem(id, value) {
  * `commit` 必须为 true（对应 `app/migrate.mjs --phase P5 --commit`）；否则只做 dry-run 预检并返回计划摘要，
  * 不落完成标记也不改动源文件。
  */
-export async function runP5Migration({
-  dataDir = null,
-  sshDir = null,
-  logsDir = null,
-  coldBackupRoot = null,
-  commit = false,
-  timestamp = null,
-  projectAssignments = {},
-  identityEvidenceByStableId = {},
-  now = Date.now,
-  hooks = {},
-  smokeTest = null,
-} = {}) {
-  const resolvedSshDir = sshDir ?? (dataDir !== null ? (basename(dataDir) === 'ssh' ? dataDir : join(dataDir, 'ssh')) : null);
-  if (resolvedSshDir === null) throw new P5MigrationError('guard-source', 'sshDir or dataDir is required');
-  const resolvedDataDir = dataDir ?? dirname(resolvedSshDir);
-  const resolvedLogsDir = logsDir ?? join(dirname(resolvedSshDir), 'logs');
-  const coldRoot = coldBackupRoot ?? resolvedDataDir;
-  // 冷备目标不能落在源目录内造成自复制（若 coldRoot === resolvedDataDir，放在 dataDir/cold-backup/ 下，
-  // 而源是 dataDir/ssh 与 dataDir/logs，二者互不包含，合法）。
-  assertInside(resolvedDataDir, resolvedSshDir, 'sshDir');
-
-  const migrationDir = join(resolvedSshDir, P5_MIGRATION_DIR);
-  const manifestPath = join(migrationDir, P5_MANIFEST_FILE);
-  const markerPath = join(resolvedSshDir, P5_MARKER_FILE);
-  const failureReportPath = join(migrationDir, P5_FAILURE_REPORT_FILE);
-  const snapshotDir = join(migrationDir, 'pre-switch-snapshot');
-  const snapshotIndexPath = join(snapshotDir, 'snapshot-files.json');
-
-  const existingMarker = await readJsonSafe(markerPath);
-  if (existingMarker.exists) {
+async function verifyCompletedP5Migration({ sshDir: resolvedSshDir, markerPath, manifestPath, existingMarker, hooks }) {
     // 已完成阶段重跑：先校验清单↔标记绑定，再校验产物后 no-op。
     // 四个生产文档（mutable）在切换后会被生产追加，只校验存在与文档形状；
     // migration-p5 内的索引/历史归档仍是不可变产物，逐字节校验 SHA-256。
@@ -1036,7 +1166,64 @@ export async function runP5Migration({
       });
     }
     return { status: 'noop', phase: P5_PHASE, marker: existingMarker.value, manifest: manifestValue };
+}
+
+export async function runP5Migration({
+  dataDir = null,
+  sshDir = null,
+  logsDir = null,
+  coldBackupRoot = null,
+  commit = false,
+  timestamp = null,
+  projectAssignments = {},
+  identityEvidenceByStableId = {},
+  now = Date.now,
+  hooks = {},
+  smokeTest = null,
+  lockWaitMs = 10000,
+  hostLockFile = null,
+} = {}) {
+  const resolvedSshDir = sshDir ?? (dataDir !== null ? (basename(dataDir) === 'ssh' ? dataDir : join(dataDir, 'ssh')) : null);
+  if (resolvedSshDir === null) throw new P5MigrationError('guard-source', 'sshDir or dataDir is required');
+  const resolvedDataDir = dataDir ?? dirname(resolvedSshDir);
+  const resolvedLogsDir = logsDir ?? join(dirname(resolvedSshDir), 'logs');
+  const coldRoot = coldBackupRoot ?? resolvedDataDir;
+  // 冷备目标不能落在源目录内造成自复制（若 coldRoot === resolvedDataDir，放在 dataDir/cold-backup/ 下，
+  // 而源是 dataDir/ssh 与 dataDir/logs，二者互不包含，合法）。
+  assertInside(resolvedDataDir, resolvedSshDir, 'sshDir');
+
+  const migrationDir = join(resolvedSshDir, P5_MIGRATION_DIR);
+  const manifestPath = join(migrationDir, P5_MANIFEST_FILE);
+  const markerPath = join(resolvedSshDir, P5_MARKER_FILE);
+  const failureReportPath = join(migrationDir, P5_FAILURE_REPORT_FILE);
+  const snapshotDir = join(migrationDir, 'pre-switch-snapshot');
+  const snapshotIndexPath = join(snapshotDir, 'snapshot-files.json');
+
+  const existingMarker = await readJsonSafe(markerPath);
+  if (existingMarker.exists) {
+    return verifyCompletedP5Migration({ sshDir: resolvedSshDir, markerPath, manifestPath, existingMarker, hooks });
   }
+
+  let maintenanceLock = null;
+  try {
+    if (commit) {
+      maintenanceLock = await acquireP5MaintenanceLock({ sshDir: resolvedSshDir, waitMs: lockWaitMs });
+      try {
+        await assertNoActiveHost({ dataDir: resolvedDataDir, sshDir: resolvedSshDir, hostLockFile });
+      } catch (error) {
+        await maintenanceLock.release();
+        maintenanceLock = null;
+        throw error;
+      }
+      const markerAfterLock = await readJsonSafe(markerPath);
+      if (markerAfterLock.exists) {
+        await maintenanceLock.release();
+        maintenanceLock = null;
+        return await verifyCompletedP5Migration({
+          sshDir: resolvedSshDir, markerPath, manifestPath, existingMarker: markerAfterLock, hooks,
+        });
+      }
+    }
 
   const previousManifestRead = await readJsonSafe(manifestPath);
   const previousManifest = previousManifestRead.exists && previousManifestRead.value !== null
@@ -1046,7 +1233,7 @@ export async function runP5Migration({
   const resuming = previousManifest !== null
     && previousManifest.version === 1 && previousManifest.phase === P5_PHASE
     && previousManifest.inProgress === true && previousManifest.completed !== true;
-  const resumeSnapshot = resuming && (await pathExists(snapshotIndexPath));
+  const resumeSnapshot = resuming;
 
   let inputs;
   try {
@@ -1171,19 +1358,46 @@ export async function runP5Migration({
   const snapshot = new Map();
   await mkdir(migrationDir, { recursive: true });
   if (resumeSnapshot) {
-    const index = (await readJsonSafe(snapshotIndexPath)).value;
-    const listed = Array.isArray(index?.files) ? index.files : [];
+    const indexRead = await readJsonSafe(snapshotIndexPath);
+    const listed = indexRead.exists && Array.isArray(indexRead.value?.files) ? indexRead.value.files : null;
+    if (listed === null) {
+      throw new P5MigrationError('snapshot-missing', 'pre-switch target snapshot index is missing', {
+        file: 'snapshot-files.json', recordId: P5_PHASE,
+      });
+    }
     for (const output of outputs) {
       const rel = relativeToSsh(resolvedSshDir, output.file);
       const item = listed.find((entry) => (entry?.path ?? entry?.file) === rel || entry?.file === rel);
-      if (item?.existed !== true) {
+      if (item === undefined) {
+        throw new P5MigrationError('snapshot-missing', `pre-switch snapshot has no entry for ${rel}`, {
+          file: rel, recordId: P5_PHASE,
+        });
+      }
+      if (item.existed !== true) {
         snapshot.set(output.file, null);
         continue;
       }
       const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
         ? item.snapshotFile
         : basename(output.file);
-      snapshot.set(output.file, await readFile(join(snapshotDir, snapshotFile)));
+      let snapshotBytes;
+      try {
+        snapshotBytes = await readFile(join(snapshotDir, snapshotFile));
+      } catch (error) {
+        if (error?.code === 'ENOENT') {
+          throw new P5MigrationError('snapshot-missing', `pre-switch snapshot file is missing: ${rel}`, {
+            file: rel, recordId: P5_PHASE,
+          });
+        }
+        throw error;
+      }
+      if ((Number.isInteger(item.bytes) && snapshotBytes.length !== item.bytes)
+        || (typeof item.sha256 === 'string' && sha256Hex(snapshotBytes) !== item.sha256)) {
+        throw new P5MigrationError('snapshot-corrupt', `pre-switch snapshot checksum mismatch: ${rel}`, {
+          file: rel, recordId: P5_PHASE,
+        });
+      }
+      snapshot.set(output.file, snapshotBytes);
     }
   } else {
     await rm(snapshotDir, { recursive: true, force: true });
@@ -1195,12 +1409,37 @@ export async function runP5Migration({
       snapshot.set(output.file, bytes);
       const rel = relativeToSsh(resolvedSshDir, output.file);
       const snapshotFile = basename(output.file);
-      listed.push({ path: rel, file: rel, snapshotFile, existed: bytes !== null });
+      listed.push({
+        path: rel, file: rel, snapshotFile, existed: bytes !== null,
+        ...(bytes !== null ? { bytes: bytes.length, sha256: sha256Hex(bytes) } : {}),
+      });
       if (bytes !== null) {
         await writeFile(join(snapshotDir, snapshotFile), bytes, { mode: 0o600 });
       }
     }
     await writeJsonAtomic(snapshotIndexPath, { files: listed });
+    // 与「原目标字节快照」分开保存实际解析到的旧源字节：备用路径（如 dataDir/flash-records.json）
+    // 即使目标 ssh/ 原不存在，续跑也由这份源快照重算，绝不因 target existed:false 丢记录。
+    const sourceDir = join(snapshotDir, P5_LEGACY_SOURCE_DIR);
+    await rm(sourceDir, { recursive: true, force: true });
+    await mkdir(sourceDir, { recursive: true });
+    const sourceFiles = [];
+    for (const [name, source] of Object.entries(inputs.sources ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+      if (source?.existed === true && Buffer.isBuffer(source.raw)) {
+        const snapshotFile = `${P5_LEGACY_SOURCE_DIR}/${name}`;
+        await writeFile(join(snapshotDir, snapshotFile), source.raw, { mode: 0o600 });
+        sourceFiles.push({
+          name,
+          existed: true,
+          snapshotFile,
+          bytes: source.raw.length,
+          sha256: sha256Hex(source.raw),
+        });
+      } else {
+        sourceFiles.push({ name, existed: false });
+      }
+    }
+    await writeJsonAtomic(join(snapshotDir, P5_LEGACY_SOURCE_INDEX), { version: 1, files: sourceFiles });
   }
   const snapshotMarker = null;
 
@@ -1287,11 +1526,34 @@ export async function runP5Migration({
     return { status: 'committed', phase: P5_PHASE, marker: markerBody, coldBackupDir: coldBackup.dir, manifest };
   } catch (error) {
     // 失败中止：恢复切换前快照、删除本阶段新建的临时产物、不写完成标记、保留失败报告。
+    let restoreError = null;
     for (const [file, previous] of snapshot) {
       try {
         if (previous === null) await rm(file, { force: true });
         else await writeFileAtomic(file, previous, {});
-      } catch { /* 尽力恢复，失败报告仍必须落盘 */ }
+      } catch (failure) {
+        restoreError = restoreError ?? failure;
+      }
+    }
+    if (restoreError !== null) {
+      // 恢复失败/快照缺失：保持阻断（inProgress 不清、完成标记不保留），
+      // 让生产读侧继续停在快照/阻断视图，绝不回落读取半成品；维护锁随函数退出释放，
+      // 但 manifest.inProgress 仍会阻止生产写入与 Host 启动。
+      await rm(markerPath, { force: true }).catch(() => {});
+      const failureReport = {
+        phase: P5_PHASE,
+        reason: 'snapshot-restore-failed',
+        message: `${error?.message ?? String(error)}; snapshot restore failed: ${restoreError?.message ?? String(restoreError)}`,
+        file: error?.details?.file ?? (error?.details?.id ? `${error.details.id}.json` : P5_MANIFEST_FILE),
+        recordId: error?.details?.recordId ?? P5_PHASE,
+        failedAtMs: Math.trunc(now()),
+        restoredSnapshot: false,
+      };
+      await mkdir(migrationDir, { recursive: true });
+      await writeFile(failureReportPath, canonicalJson(failureReport), { mode: 0o600 }).catch(() => {});
+      throw new P5MigrationError(failureReport.reason, failureReport.message, {
+        file: failureReport.file, recordId: failureReport.recordId, failureReportPath,
+      });
     }
     if (snapshotMarker === null) await rm(markerPath, { force: true });
     else await writeFileAtomic(markerPath, snapshotMarker);
@@ -1327,6 +1589,9 @@ export async function runP5Migration({
     throw new P5MigrationError(failureReport.reason, failureReport.message, {
       file: failureReport.file, recordId: failureReport.recordId, failureReportPath,
     });
+  }
+  } finally {
+    if (maintenanceLock !== null) await maintenanceLock.release();
   }
 }
 
@@ -1374,7 +1639,14 @@ async function restorePreSwitchSnapshot({ sshDir, snapshotDir }) {
       const snapshotFile = typeof item.snapshotFile === 'string' && item.snapshotFile !== ''
         ? item.snapshotFile
         : basename(rel);
-      await writeFileAtomic(target, await readFile(join(snapshotDir, snapshotFile)));
+      const bytes = await readFile(join(snapshotDir, snapshotFile));
+      if ((Number.isInteger(item.bytes) && bytes.length !== item.bytes)
+        || (typeof item.sha256 === 'string' && sha256Hex(bytes) !== item.sha256)) {
+        throw new P5MigrationError('snapshot-corrupt', `pre-switch snapshot checksum mismatch: ${rel}`, {
+          file: rel, recordId: P5_PHASE,
+        });
+      }
+      await writeFileAtomic(target, bytes);
     }
     return true;
   }
@@ -1438,26 +1710,71 @@ export async function rollbackP5Migration({
   if (!decision.allowed) return { ...decision, rolledBack: false };
 
   const resolvedSnapshot = snapshotDir ?? join(sshDir, P5_MIGRATION_DIR, 'pre-switch-snapshot');
+  const manifestRead = await readJsonSafe(join(sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE));
+  const migrationInProgress = manifestRead.exists && manifestRead.value?.inProgress === true;
+  // 另一个活着的迁移进程持锁时，回滚不得抢锁/破坏进行中的切换。
+  const lockPath = p5MaintenanceLockPath(sshDir);
+  try {
+    const lockText = await readFile(lockPath, 'utf8');
+    const lockRecord = JSON.parse(lockText);
+    if (Number.isInteger(lockRecord?.pid) && lockRecord.pid !== process.pid && isProcessAlive(lockRecord.pid)) {
+      return { ...decision, allowed: false, rolledBack: false, reason: 'migration-busy' };
+    }
+  } catch { /* 无锁或陈旧锁：按恢复流程处理 */ }
+  const releaseLock = async () => {
+    await rm(lockPath, { force: true }).catch(() => {});
+  };
   if (decision.mode === 'discard-temp') {
     // 判据①：标记未落盘。若中断发生在写出过程中（SIGKILL/钩子失败），生产读侧已由快照视图
     // 屏蔽半成品；回滚必须把被覆盖文档恢复成快照原字节、删除本阶段新建文件，再清临时文件。
+    // 迁移未完成（manifest inProgress）但快照缺失/恢复失败时保持阻断，绝不 deactivate 回落半成品。
+    if (migrationInProgress && !(await pathExists(join(resolvedSnapshot, 'snapshot-files.json')))) {
+      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing', restoredSnapshot: false };
+    }
     let removed = 0;
     let restoredSnapshot = false;
     try {
       restoredSnapshot = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
+    } catch {
+      if (migrationInProgress) {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+      }
+      throw new P5MigrationError('snapshot-restore-failed', 'failed to restore pre-switch snapshot', {
+        file: 'snapshot-files.json', recordId: P5_PHASE,
+      });
+    }
+    if (migrationInProgress && !restoredSnapshot) {
+      return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing', restoredSnapshot: false };
+    }
+    try {
       removed = await removeTempFiles(sshDir);
-    } finally {
       await rm(markerPath, { force: true });
       await deactivateMigrationManifest(sshDir);
+      await releaseLock();
+    } catch (error) {
+      if (migrationInProgress) {
+        return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+      }
+      throw error;
     }
     return { ...decision, rolledBack: true, removedTempFiles: removed, restoredSnapshot };
   }
 
-  if (!(await pathExists(resolvedSnapshot))) {
+  if (!(await pathExists(resolvedSnapshot))
+    || !(await pathExists(join(resolvedSnapshot, 'snapshot-files.json')))) {
     return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
   }
-  await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
+  let restored = false;
+  try {
+    restored = await restorePreSwitchSnapshot({ sshDir, snapshotDir: resolvedSnapshot });
+  } catch {
+    return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-restore-failed', restoredSnapshot: false };
+  }
+  if (!restored) {
+    return { ...decision, allowed: false, rolledBack: false, reason: 'snapshot-missing' };
+  }
   await rm(markerPath, { force: true });
   await deactivateMigrationManifest(sshDir);
+  await releaseLock();
   return { ...decision, rolledBack: true, removedMarker: true, restoredSnapshot: true };
 }
