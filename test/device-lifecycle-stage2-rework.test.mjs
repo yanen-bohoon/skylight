@@ -242,18 +242,29 @@ test('阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默�
   const fixture = await createFixture(t);
   const start = 2_000_000_000;
   globalThis.__reworkStart = start;
+  // 先在真实时钟下建立会话，再切到 mock 时钟等待设备重连，避免离线打开与假定时器竞态。
+  fixture.setPorts([row('A', 'COM7')]);
+  const opened = await fixture.call('serial_open', { stableId: 'A', portPath: 'COM7', baudRate: 115200 });
+  const sessionId = opened.value?.session?.id ?? opened.value?.session?.sessionId ?? opened.value?.sessionId ?? rootSessions(fixture)[0]?.id;
+  assert.ok(sessionId, JSON.stringify(opened));
+  const session = fixture.root.sessions.getSession(sessionId, { scope: SCOPE });
+  fixture.setPorts([]);
+  const realSetTimeout = globalThis.setTimeout;
   mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: start });
   try {
     const file = fixture.writeBin();
-    const args = { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: file, offset: '0x10000', waitForDeviceMs: 330000 };
-    fixture.setPorts([]);
+    await session.noteDeviceLost('deep-sleep');
+    const args = { action: 'flash', sessionId, firmwarePath: file, offset: '0x10000', waitForDeviceMs: 330000 };
     let result = null;
     const pending = fixture.root.flash.execute(args, { scope: SCOPE }).then((value) => { result = value; }, (error) => { result = { error }; });
     for (let index = 0; index < 3450 && result === null; index += 1) {
       const elapsed = Date.now() - start;
       fixture.setPorts(elapsed >= 300000 && elapsed < 303000 ? [row('A', 'COM9')] : []);
       mock.timers.tick(100);
-      for (let k = 0; k < 5; k += 1) await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      if (elapsed >= 300000 && elapsed < 303000) {
+        await new Promise((resolve) => realSetTimeout(resolve, 2));
+      }
     }
     await pending;
     assert.equal(result?.ok, true, JSON.stringify(result));

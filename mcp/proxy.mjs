@@ -264,6 +264,7 @@ export function createHostLink({
   let launched = false;
   let launchInFlight = null;
   let connectedOnce = false;
+  let spawnedChild = null;
 
   const optionsFor = (extra) => ({ ...extra, ...(sleep === undefined ? {} : { sleep }) });
 
@@ -417,6 +418,7 @@ export function createHostLink({
     if (checked.ok === false) return launchFailure(checked.error);
     link = linkOf({ url: discovery.url, token: discovery.token, pid: checked.hello.pid, protocol: checked.hello.protocol });
     connectedOnce = true;
+    spawnedChild = acquired.child ?? null;
     warn(`[mcp] 主机已就绪（pid ${link.pid}）`);
     return { ok: true, ...link };
   }
@@ -602,6 +604,18 @@ export function createHostLink({
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
+    /** 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。 */
+    async dispose() {
+      if (spawnedChild !== null) {
+        try { spawnedChild.unref(); } catch {}
+        for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
+          try { stream?.destroy?.(); } catch {}
+        }
+        spawnedChild = null;
+      }
+      const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.1')];
+      try { await dispatcher?.close?.(); } catch {}
+    },
   });
 }
 
@@ -756,11 +770,13 @@ const invokedDirectly = process.argv[1] !== undefined
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (invokedDirectly) {
-  const server = createStdioServer({ host: createHostLink() });
-  // stdin 结束且响应写完后退出：池化的 HTTP keep-alive socket 不得把代理拖住。
-  const finish = (code) => {
+  const host = createHostLink();
+  const server = createStdioServer({ host });
+  // stdin 结束且响应写完后退出：先释放连接池与本进程持有的主机管道，再让事件循环自然清空。
+  const finish = async (code) => {
     process.exitCode = code;
-    process.stdout.write('', () => process.exit(code));
+    try { await host.dispose?.(); } catch {}
+    await new Promise((resolve) => { process.stdout.write('', resolve); });
   };
   server.done.then(() => finish(0), (error) => {
     console.error(errorMessage(error));

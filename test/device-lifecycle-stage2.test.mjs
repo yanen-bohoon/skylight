@@ -253,6 +253,7 @@ function spyService(counter) {
 
 test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 → 烧录/校验/恢复监听/启动日志', async (t) => {
   const BASE = 2_000_000;
+  const realSetTimeout = globalThis.setTimeout;
   mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: BASE });
   const dir = await mkdtemp(path.join(tmpdir(), 's2-01-'));
   const firmwarePath = path.join(dir, 'app.bin');
@@ -320,6 +321,11 @@ test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 →
     }
     mock.timers.tick(100);
     await new Promise((resolve) => setImmediate(resolve));
+    // 在线窗口内让真实事件循环把已完成的异步 I/O 与微任务排空，
+    // 避免烧录尚未进入独占窗口就被下一段虚拟时间推进推过 3s 在线窗口。
+    if (elapsed >= 300000 && elapsed < 303000) {
+      await new Promise((resolve) => realSetTimeout(resolve, 2));
+    }
   }
   await pending;
   assert.equal(failure, null, failure?.stack);

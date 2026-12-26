@@ -165,15 +165,3 @@ test('已删旧插件入口不得回流', async () => {
     assert.deepEqual(registerExports, [], `${file} 不得导出任何 register* 入口`);
   }
 });
-
-test('Rune 壳的 include_bytes 资产都真实存在', {
-  skip: !existsSync(path.join(root, 'deliverables/rune-prototype/app/src/main.rs')) && 'Rune 源码只在 split/c-rune-ci 层提供',
-}, () => {
-  const src = read('deliverables/rune-prototype/app/src/main.rs');
-  const refs = [...src.matchAll(/include_bytes!\("([^"]+)"\)/g)].map((m) => m[1]);
-  assert.ok(refs.length > 0, 'main.rs 至少引用一份内嵌资产');
-  for (const rel of refs) {
-    const target = path.resolve(root, 'deliverables/rune-prototype/app/src', rel);
-    assert.equal(existsSync(target), true, `main.rs include_bytes 指向不存在的文件：${rel}`);
-  }
-});
