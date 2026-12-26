@@ -255,6 +255,8 @@ test('阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默�
   const sessionId = await openSession(fixture);
   const session = fixture.root.sessions.getSession(sessionId, { scope: SCOPE });
   fixture.setPorts([]);
+  // 真实 setTimeout 留作让出 libuv 线程池 I/O 的把手（mock.timers 只接管后续全局调用）。
+  const realSetTimeout = globalThis.setTimeout;
   mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: start });
   try {
     const file = fixture.writeBin();
@@ -266,7 +268,10 @@ test('阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默�
       const elapsed = Date.now() - start;
       fixture.setPorts(elapsed >= 300000 && elapsed < 303000 ? [row('A', 'COM9')] : []);
       mock.timers.tick(100);
-      for (let k = 0; k < 5; k += 1) await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      if (elapsed >= 300000 && elapsed < 303000) {
+        await new Promise((resolve) => realSetTimeout(resolve, 2));
+      }
     }
     await pending;
     assert.equal(result?.ok, true, JSON.stringify(result));

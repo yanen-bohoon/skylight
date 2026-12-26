@@ -22,7 +22,7 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import {
   copyFile,
   cp,
@@ -76,17 +76,6 @@ function assertInside(root, target, label) {
     throw new P5MigrationError('guard-path', `${label} escapes its allowed root`, { file: label });
   }
   return target;
-}
-
-function realpathSyncSafe(target) {
-  try { return realpathSync(target); } catch { return null; }
-}
-
-async function realpathSafe(target) {
-  try {
-    const { realpath } = await import('node:fs/promises');
-    return await realpath(target);
-  } catch { return null; }
 }
 
 async function pathExists(target) {
@@ -218,16 +207,18 @@ export async function createP5ColdBackup({
   const roots = [];
   const sshTarget = join(stagingDir, 'ssh');
   // 冷备只取切换前的旧源：过滤迁移工作目录、符号链接与冷备目录本身；ssh-key-secrets.json 原样字节复制但永不打开解析。
-  const sshReal = sshDir ? await realpathSafe(sshDir) : null;
   if (sshDir && await pathExists(sshDir)) {
     await cp(sshDir, sshTarget, {
       recursive: true,
       filter: (src) => {
         const base = basename(src);
         if (EXCLUDED_COLD_SUBDIRS.has(base) || base === 'cold-backup') return false;
-        if (sshReal !== null) {
-          const fullReal = realpathSyncSafe(src);
-          if (fullReal === null || (fullReal !== sshReal && !fullReal.startsWith(sshReal + sep))) return false;
+        // 只按 lstat 拒绝符号链接；cp 从 sshDir 向下遍历，无需 realpath 前缀比较（Windows
+        // 短路径/大小写/重解析点会让 realpath 前缀比较误过滤源文件）。
+        try {
+          if (lstatSync(src).isSymbolicLink()) return false;
+        } catch {
+          return false;
         }
         return true;
       },

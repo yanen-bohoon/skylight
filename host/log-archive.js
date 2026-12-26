@@ -584,6 +584,7 @@ export class SessionLogWriter {
   #fs;
   #sessionDir;
   #meta;
+  #metaWriteChain = Promise.resolve();
   #filePath;
   #fsyncIntervalMs;
   #now;
@@ -1358,6 +1359,8 @@ export class SessionLogWriter {
   }
 
   async #writeMeta({ closedAt }) {
+    // meta 读写串行化：并发 rename 覆盖同一 meta.json 在 Windows 上会 EPERM/ENOENT。
+    const run = async () => {
     const meta = {
       sessionId: this.#meta.sessionId,
       kind: this.#meta.kind,
@@ -1395,6 +1398,10 @@ export class SessionLogWriter {
     } catch (error) {
       this.#reportFailure(error, 'logs/meta-failed');
     }
+    };
+    const pending = this.#metaWriteChain.then(run, run);
+    this.#metaWriteChain = pending.catch(() => {});
+    return pending;
   }
 
   async #writeLease() {

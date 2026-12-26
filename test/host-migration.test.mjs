@@ -540,7 +540,11 @@ test('migration P5 B2: SIGKILL during switch keeps production on pre-switch snap
         P5_KILL_STEP: killStep,
       },
     });
-    assert.equal(child.signal, 'SIGKILL', `子进程必须在 ${killStep} 写出后被 SIGKILL：${child.stderr}`);
+    // Windows 不暴露 POSIX signal，process.kill(pid,'SIGKILL') 以非零退出码直接终止进程。
+    const killed = process.platform === 'win32'
+      ? (child.signal === 'SIGKILL' || (child.status !== null && child.status !== 0))
+      : child.signal === 'SIGKILL';
+    assert.equal(killed, true, `子进程必须在 ${killStep} 写出后被 SIGKILL：${child.stderr}`);
     assert.equal(existsSync(join(paths.sshDir, P5_MARKER_FILE)), false, 'SIGKILL 后不得暴露完成标记');
     const manifestAfterKill = JSON.parse(await readFile(join(paths.sshDir, P5_MIGRATION_DIR, P5_MANIFEST_FILE), 'utf8'));
     assert.equal(manifestAfterKill.inProgress, true);
