@@ -837,3 +837,157 @@ test('b7 install -Force default: manifest without backup field works with uninst
   assert.equal(uninstalled.status, 0, `uninstall without backup field failed:\n${uninstalled.stdout}\n${uninstalled.stderr}`);
   assert.equal(existsSync(target), false);
 });
+
+test('b7 install -Force default: copy failure restores old tree and leaves zero transaction/backup siblings', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  writeFileSync(path.join(target, 'nested', 'data.bin'), Buffer.from([0, 1, 2, 255]));
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const oldSnapshot = snapshotTree(target);
+
+  const command = [
+    'function global:Copy-Item { throw "simulated default copy failure" }',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+  });
+  assert.notEqual(result.status, 0, 'simulated default copy failure must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /simulated default copy failure/);
+  assertTreeUnchanged(target, oldSnapshot, 'old tree must be restored byte-for-byte after default failure');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(listBackupSiblings(root, 'app'), [], 'no backup container left after default failure');
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), [], 'no transaction container left after default failure');
+});
+
+test('b7 install -Force default: manifest write failure restores old tree with zero leftover transaction', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  writeFileSync(path.join(target, 'install-manifest.json'), '{"old":true}');
+  const oldSnapshot = snapshotTree(target);
+
+  const command = [
+    '$ErrorActionPreference = "Stop"',
+    'function global:New-Object {',
+    '  param([string]$TypeName, [object[]]$ArgumentList)',
+    '  if ($TypeName -eq "System.IO.FileStream" -and $ArgumentList[0] -like "*install-manifest.json") { throw "simulated manifest write failure" }',
+    '  Microsoft.PowerShell.Utility\\New-Object -TypeName $TypeName -ArgumentList $ArgumentList',
+    '}',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+  });
+  assert.notEqual(result.status, 0, 'simulated manifest failure must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /simulated manifest write failure/);
+  assertTreeUnchanged(target, oldSnapshot, 'old tree must be restored byte-for-byte after manifest failure');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), [], 'transaction container cleaned after manifest failure');
+});
+
+test('b7 install -Force default: target replacement race preserves external directory and external sentinel', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const replacement = path.join(root, 'replacement');
+  mkdirSync(replacement, { recursive: true });
+  writeFileSync(path.join(replacement, 'keep.txt'), 'OTHER-PROCESS-DATA');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const replacementSnapshot = snapshotTree(replacement);
+  const oldSnapshot = snapshotTree(target);
+
+  const command = [
+    '$ErrorActionPreference = "Stop"',
+    'function global:Copy-Item {',
+    '  param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)',
+    '  if ($env:SKYLIGHT_TEST_RACED -ne "1") {',
+    '    $env:SKYLIGHT_TEST_RACED = "1"',
+    '    $t = $env:SKYLIGHT_TEST_TARGET',
+    '    if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }',
+    '    Move-Item -LiteralPath $env:SKYLIGHT_TEST_REPLACEMENT -Destination $t',
+    '  }',
+    '  throw "simulated post-replacement failure"',
+    '}',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+    SKYLIGHT_TEST_REPLACEMENT: replacement,
+    SKYLIGHT_TEST_RACED: '0',
+  });
+  assert.notEqual(result.status, 0, 'raced target must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /install target was replaced or created by another process/);
+  assert.equal(readFileSync(path.join(target, 'keep.txt'), 'utf8'), 'OTHER-PROCESS-DATA', 'foreign replacement directory must not be deleted');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), [], 'short-lived transaction must be cleaned on race');
+  assert.deepEqual(snapshotTree(replacement), {}, 'replacement directory must have been moved into target');
+  assert.notDeepEqual(snapshotTree(target), oldSnapshot, 'original old tree must not be silently restored over foreign data');
+});
+
+test('b7 install without -Force: non-empty target is refused without deleting any content', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'late.txt'), 'LATE-DATA');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+  const before = snapshotTree(target);
+
+  const result = installPackage(pkg, target);
+  assert.notEqual(result.status, 0, 'non-empty target without -Force must be refused');
+  assert.match(`${result.stdout}\n${result.stderr}`, /refusing to overwrite/);
+  assertTreeUnchanged(target, before, 'target content must never be deleted without -Force');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), []);
+});
+
+test('b7 install -Force default: nested junction inside old tree is not traversed on transaction cleanup', {
+  skip: process.platform === 'win32' ? false : 'B7 package lifecycle scripts are Windows-only',
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  const victim = path.join(root, 'victim');
+  mkdirSync(victim, { recursive: true });
+  const victimSentinel = path.join(victim, 'keep.txt');
+  writeFileSync(victimSentinel, 'VICTIM-KEEP');
+  mkdirSync(path.join(target, 'nested'), { recursive: true });
+  writeFileSync(path.join(target, 'nested', 'old.txt'), 'old-version');
+  const junctionPath = path.join(target, 'nested', 'linked');
+  if (!createJunctionOrSkip(t, junctionPath, victim, 'nested old-tree junction')) return;
+
+  const result = installPackage(pkg, target, { force: true });
+  assert.equal(result.status, 0, `default -Force with nested junction failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(readFileSync(victimSentinel, 'utf8'), 'VICTIM-KEEP', 'junction target must never be written or deleted');
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(existsSync(path.join(target, 'nested', 'linked')), false);
+  assert.deepEqual(listBackupSiblings(root, 'app'), []);
+  assert.deepEqual(readdirSync(root).filter((name) => name.includes('.rune-transaction-')), []);
+});
