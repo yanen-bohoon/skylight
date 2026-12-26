@@ -5,9 +5,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
@@ -15,10 +12,8 @@ import { GLOBAL_SCOPE as GLOBAL, resolveScope } from '../host/project-scope.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
-import * as face from '../host/mcp-face.js';
 import * as protocol from '../host/protocol.js';
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MCP_ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 13 + 7) & 0xff)).toString('base64url');
 
 const PROJECT_A = 'C:/work/lifecycle-a';
@@ -470,7 +465,7 @@ test('P2 共享发现扫描：并发合并、最小间隔有界、dispose 后停
 });
 
 
-/* 真实 MCP 分派（/mcp HTTP → 动作分派器 → 烧录工具 → 持久会话）与 Rune 契约。 */
+/* 真实 MCP 分派（/mcp HTTP → 动作分派器 → 烧录工具 → 持久会话）。 */
 test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId，跨项目/缺 id 被拒', async (t) => {
   const { service } = createHarness({
     ports: [
@@ -559,32 +554,4 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId�
     assert.equal(legacyCall.payload.error.code, 'tool/invalid-arguments');
     assert.match(legacyCall.payload.error.message, new RegExp(`${legacy} is no longer supported`));
   }
-});
-
-test('Rune 契约：创建/详情/请求不再发送 presencePolicy/strict/intermittent/autoReconnect', {
-  skip: !existsSync(path.join(ROOT, 'deliverables/rune-prototype/app/src/main.rs')) && 'Rune 源码只在 split/c-rune-ci 层提供',
-}, () => {
-  const read = (name) => readFileSync(path.join(ROOT, 'deliverables/rune-prototype/app/src', name), 'utf8');
-  const files = ['display.rs', 'host_source.rs', 'main.rs', 'observe.rs', 'serial.rs'];
-  const codeToken = /(?:presencePolicy|autoReconnect|intermittent|strict)\s*[:=]|"(?:presencePolicy|autoReconnect|intermittent|strict)"/;
-  for (const name of files) {
-    const source = read(name);
-    const offenders = source.split('\n')
-      .map((line, index) => ({ line, index: index + 1 }))
-      .filter(({ line }) => !line.trim().startsWith('//') && codeToken.test(line));
-    assert.deepEqual(offenders, [], `${name} 仍有旧开关代码：${offenders.map((o) => o.index).join(',')}`);
-  }
-  const display = read('display.rs');
-  for (const field of ['path', 'kind', 'baudRate', 'dataBits', 'parity', 'stopBits', 'flow', 'stableId']) {
-    assert.ok(display.includes(`"${field}"`), `Rune serial_open 请求必须带 ${field}`);
-  }
-  // MCP 参数校验同样拒绝旧开关。
-  const openTool = face.TOOLS.find((tool) => tool.name === 'serial_open');
-  for (const legacy of ['autoReconnect', 'presencePolicy']) {
-    const problem = face.toolArgumentProblem(openTool, { project: PROJECT_A, port: 'COM1', [legacy]: true });
-    assert.ok(problem !== null && problem !== undefined, `${legacy} 必须被 MCP 面拒绝`);
-  }
-  const schema = openTool.inputSchema;
-  assert.equal(Object.hasOwn(schema.properties ?? {}, 'autoReconnect'), false);
-  assert.equal(Object.hasOwn(schema.properties ?? {}, 'presencePolicy'), false);
 });

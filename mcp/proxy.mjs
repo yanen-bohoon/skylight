@@ -282,6 +282,7 @@ export function createHostLink({
   let launched = false;
   let launchInFlight = null;
   let connectedOnce = false;
+  let spawnedChild = null;
 
   const optionsFor = (extra) => ({ ...extra, ...(sleep === undefined ? {} : { sleep }) });
 
@@ -459,6 +460,7 @@ export function createHostLink({
       });
     }
     connectedOnce = true;
+    spawnedChild = acquired.child ?? null;
     warn(`[mcp] 主机已就绪（pid ${link.pid}）`);
     return { ok: true, ...link };
   }
@@ -659,6 +661,18 @@ export function createHostLink({
       if (link !== null) connectedOnce = true;
       return link !== null;
     },
+    /** 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。 */
+    async dispose() {
+      if (spawnedChild !== null) {
+        try { spawnedChild.unref(); } catch {}
+        for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
+          try { stream?.destroy?.(); } catch {}
+        }
+        spawnedChild = null;
+      }
+      const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.1')];
+      try { await dispatcher?.close?.(); } catch {}
+    },
   });
 }
 
@@ -833,9 +847,15 @@ export async function runStdioProxyProcess({
     host.primeLink({ url, token: rootToken, pid });
   }
   const server = createStdioServer({ host, input, output, stderr });
-  server.done.then(() => { process.exitCode = 0; }, (error) => {
+  // stdin 结束且响应写完后退出：先释放连接池与本进程持有的主机管道，再让事件循环自然清空。
+  const finish = async (code) => {
+    process.exitCode = code;
+    try { await host.dispose?.(); } catch {}
+    await new Promise((resolve) => { output.write('', resolve); });
+  };
+  server.done.then(() => finish(0), (error) => {
     stderr.write(`${errorMessage(error)}\n`);
-    process.exitCode = 1;
+    finish(1);
   });
   return server;
 }
@@ -844,10 +864,8 @@ const invokedDirectly = process.argv[1] !== undefined
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (invokedDirectly) {
-  runStdioProxyProcess().then((server) => {
-    server.done.then(() => process.exit(0), () => process.exit(1));
-  }).catch((error) => {
+  runStdioProxyProcess().catch((error) => {
     process.stderr.write(`${errorMessage(error)}\n`);
-    process.exit(1);
+    process.exitCode = 1;
   });
 }

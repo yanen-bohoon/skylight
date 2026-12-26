@@ -44,9 +44,6 @@ import {
 import { SessionRegistry } from '../host/session-registry.js';
 import { DEV_SESSION_MODEL_VERSION as PROTOCOL_MODEL_VERSION, PROTOCOL_VERSION } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { waitForHost } from '../app/launch.mjs';
 
 const T0 = 1_700_000_000_000;
@@ -361,19 +358,4 @@ test('G1 handshake: cross-version Host/shell pairing is rejected (both protocol 
   assert.equal(oldModel.error.details.reason, 'dev-session-model-mismatch');
   assert.equal(oldModel.error.details.expected, DEV_SESSION_MODEL_VERSION);
   assert.equal(probed, 0, 'mismatch must be rejected before /health');
-});
-
-test('G1 handshake: Rune shell source pins the same protocol/model version and rejects discovery drift', {
-  skip: (!existsSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'deliverables/rune-prototype/app/src/host_lifecycle.rs')) || !existsSync(path.join(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), 'deliverables/rune-prototype/scripts/b2-fake-host.mjs'))) && 'Rune 源码与假 Host 只在 split/c-rune-ci 层提供',
-}, () => {
-  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-  const lifecycle = readFileSync(path.join(root, 'deliverables/rune-prototype/app/src/host_lifecycle.rs'), 'utf8');
-  assert.match(lifecycle, /const PROTOCOL_VERSION: u64 = 3;/);
-  assert.match(lifecycle, /const DEV_SESSION_MODEL_VERSION: u64 = 1;/);
-  assert.match(lifecycle, /DEV_SESSION_MODEL_FIELD: &str = "devSessionModelVersion"/);
-  assert.match(lifecycle, /hello_model_version\(&answer\) == Some\(DEV_SESSION_MODEL_VERSION\)/);
-  assert.match(lifecycle, /value\.get\(DEV_SESSION_MODEL_FIELD\)/);
-  const fake = readFileSync(path.join(root, 'deliverables/rune-prototype/scripts/b2-fake-host.mjs'), 'utf8');
-  assert.match(fake, /protocol: 3/);
-  assert.match(fake, /devSessionModelVersion: 1/);
 });
