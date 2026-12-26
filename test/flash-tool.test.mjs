@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
+import { createSerialFlashTool as createRawSerialFlashTool } from '../host/flash-tool.js';
 import { SerialLogService } from '../host/serial-service.js';
 
 const FIRMWARE = Buffer.from('firmware-image');
@@ -50,8 +51,8 @@ function createService() {
   let active = true;
   let suspended = false;
   const session = {
-    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, state: 'connected', generation: 1 }),
-    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' }),
+    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, stableId: 'USB\\TEST\\STABLE1', state: 'connected', generation: 1 }),
+    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: 'USB\\TEST\\STABLE1', generation: 1, state: 'connected' }),
   };
   const service = {
     findSerialSession: ({ sessionId, scope } = {}) => {
@@ -760,4 +761,24 @@ test('serial_flash verify:false: esptool lacking --verify fails flash/invalid-pl
   assert.equal(stillWorks.ok, true, JSON.stringify(stillWorks));
   assert.equal(stillWorks.verification, 'passed');
   assert.equal(unsupported.process.calls.at(-1).args.includes('--no-verify'), false);
+});
+
+
+test('DOT-002: missing live authorization callback refuses before any hardware driver call', async () => {
+  const process = createProcessRunner();
+  const service = createService();
+  const tool = createRawSerialFlashTool({
+    service: service.service,
+    processRunner: process.runner,
+    fileSystem: createFileSystem(),
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+    now: () => 1000,
+  });
+  const result = await tool.execute({
+    action: 'flash', devSessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'session/scope-required', JSON.stringify(result));
+  assert.equal(result.error.details?.reason, 'grant-source-unavailable', JSON.stringify(result.error));
+  assert.equal(process.calls.length, 0, '缺活体授权回调不得启动 esptool');
 });

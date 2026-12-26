@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 
 class FakeTransport {

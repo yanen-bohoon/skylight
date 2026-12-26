@@ -1333,7 +1333,7 @@ export function createOpenOcdAdapter({
   }
 
   function revokedCapture(before = 'unknown', after = before, owned = false) {
-    const manual = owned || after === 'unknown' || after === 'halted';
+    const manual = after === 'unknown' || after === 'halted';
     return failure('host/unauthorized', manual
       ? 'Capture authorization lost. Inspect target manually before resuming.'
       : 'Capture authorization lost.', {
@@ -1420,7 +1420,58 @@ export function createOpenOcdAdapter({
    * 按预算采集 → 只恢复本次暂停的核 → 读回核实。整个序列在适配器内部队列里一次跑完，
    * 中间不给第二条控制命令插队。
    */
-  async function captureImpl({ operationId, signal, timeoutMs, params = {} }) {
+  async function safetyCleanupHalt(guard, args) {
+    if (guard === null || typeof guard !== 'object') return;
+    if (guard.issued !== true || guard.cleanupDone === true) return;
+    if (guard.haltedByUs !== true || guard.ownedToken === null || guard.restoreAttempted === true) return;
+    guard.restoreAttempted = true;
+    const operationId = args?.operationId;
+    const timeoutMs = args?.timeoutMs;
+    try {
+      if (typeof guard.enterCleanupPhase === 'function') guard.enterCleanupPhase();
+      const verifyState = await targetStateOf({ operationId, signal: null, timeoutMs });
+      const token = stopTokenSnapshot();
+      const sameReason = (token.last?.reason ?? null) === (guard.ownedToken.last?.reason ?? null);
+      const sameStop = verifyState.ok === true && verifyState.state === 'halted'
+        && token.seq === guard.ownedToken.seq && token.resets === guard.ownedToken.resets && sameReason;
+      if (!sameStop) { targetStateUnknown = true; return; }
+      if (typeof guard.canClean !== 'function' || guard.canClean(true) !== true) { targetStateUnknown = true; return; }
+      const resume = await sendCommand('resume', {
+        operationId,
+        signal: null,
+        timeoutMs: Math.max(500, Math.min(timeoutMs ?? requestTimeoutMs, requestTimeoutMs)),
+      });
+      if (resume.ok !== true) { targetStateUnknown = true; return; }
+      const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
+      if (verify.ok !== true || verify.state !== 'running') targetStateUnknown = true;
+    } catch {
+      targetStateUnknown = true;
+    } finally {
+      guard.cleanupDone = true;
+    }
+  }
+
+  async function captureImpl(args) {
+    const guard = {
+      issued: false,
+      cleanupDone: false,
+      restoreAttempted: false,
+      haltedByUs: false,
+      ownedToken: null,
+      canClean: null,
+      enterCleanupPhase: null,
+    };
+    try {
+      return await captureImplInner(args, guard);
+    } finally {
+      if (guard.issued === true && guard.cleanupDone !== true) {
+        await safetyCleanupHalt(guard, args);
+        guard.cleanupDone = true;
+      }
+    }
+  }
+
+  async function captureImplInner({ operationId, signal, timeoutMs, params = {} }, haltGuard) {
     const core = Number.isInteger(params.core) ? params.core : 0;
     if (core !== 0) {
       return failure('device/unsupported', `只支持 CPU0 采集，收到 core=${core}`, {
@@ -1440,7 +1491,7 @@ export function createOpenOcdAdapter({
     const opExtra = typeof operationId === 'string' ? { operationId } : {};
 
     // 真实 OpenOCD 默认 target 可能是 cpu1；先选中 cpu0，后续 halt/reg/read_memory 才作用于 cpu0。
-    const { canCapture = () => true, canClean = () => false, markHaltedByUs = () => {}, enterCleanupPhase = () => {} } = params;
+    const { canCapture = () => true, canClean = () => false, markHaltedByUs = () => {}, enterCleanupPhase = () => {}, beginHalt = null } = params;
     if (!canCapture()) return revokedCapture();
     const selected = await selectCpu0({ operationId, signal, timeoutMs });
     if (selected !== null) {
@@ -1488,8 +1539,24 @@ export function createOpenOcdAdapter({
     let ownership = before === 'halted' ? 'pre-existing' : 'unconfirmed';
     let ownedStop = null;
     let haltAt = null;
+    let revokedDuringHalt = false;
     if (before === 'running') {
+      if (!canCapture()) return revokedCapture(before);
       const preHalt = stopTokenSnapshot();
+      // DOT-004：halt 发出前先在 finally 可访问的在途结构中记录原运行态与本次指令识别信息。
+      if (haltGuard !== null && typeof haltGuard === 'object') {
+        haltGuard.before = before;
+        haltGuard.core = core;
+        haltGuard.preHalt = preHalt;
+        haltGuard.canClean = canClean;
+        haltGuard.enterCleanupPhase = enterCleanupPhase;
+        haltGuard.issued = true;
+      }
+      try {
+        if (typeof beginHalt === 'function') beginHalt({ before, core, preHalt });
+      } catch {
+        // 记录失败不跳过后续 fail-closed 归属核验与有限清理。
+      }
       const halt = await sendCommand('halt', { operationId, signal, timeoutMs });
       if (halt.ok !== true) {
         targetStateUnknown = true;
@@ -1507,12 +1574,14 @@ export function createOpenOcdAdapter({
               restore: 'unknown',
               haltedByUs: false,
               ownership: 'unconfirmed',
+              warning: 'target-state-unknown',
+              targetStateUnknown: true,
               reason: halt.error?.details?.reason ?? 'halt-failed',
             },
           },
         };
       }
-      if (!canCapture() && !canClean()) return revokedCapture(before, 'unknown');
+      // ACK 成功本身不足以证明归属；撤权/到期后仍只做只读状态与停止台账的归属核对，不采集数据。
       const afterHalt = await targetStateOf({ operationId, signal: signal?.aborted === true ? null : signal, timeoutMs });
       const token = stopTokenSnapshot();
       const newStops = token.seq - preHalt.seq;
@@ -1546,7 +1615,12 @@ export function createOpenOcdAdapter({
       markHaltedByUs();
       ownership = 'owned';
       ownedStop = token.last === null ? { seq: token.seq, reason: 'debug-request', pc: null } : { ...token.last };
+      if (haltGuard !== null && typeof haltGuard === 'object') {
+        haltGuard.haltedByUs = true;
+        haltGuard.ownedToken = token;
+      }
       haltAt = now();
+      if (!canCapture()) revokedDuringHalt = true;
     }
     const ownedToken = stopTokenSnapshot();
 
@@ -1578,6 +1652,10 @@ export function createOpenOcdAdapter({
     };
 
     let captureRevoked = false;
+    if (revokedDuringHalt) {
+      captureRevoked = true;
+      if (firstError === null) firstError = revokedCapture(before, before, haltedByUs);
+    }
     for (const name of registerNames) {
       if (captureRevoked || !canCapture()) {
         captureRevoked = true;
@@ -1699,10 +1777,7 @@ export function createOpenOcdAdapter({
     const linkUsable = () => failed === null && linkFailed === null && socket !== null;
     if (haltedByUs) {
       let sameStop = false;
-      if (!canCapture() && !canClean()) {
-        // owned-halt 清理责任仍允许核验并恢复本次暂停的目标；只为读取停止授权。
-        captureRevoked = true;
-      }
+      if (!canCapture()) captureRevoked = true;
       if (linkUsable()) {
         const verifyState = await targetStateOf({ operationId, signal: null, timeoutMs });
         const token = stopTokenSnapshot();
@@ -1736,7 +1811,33 @@ export function createOpenOcdAdapter({
         }
       }
       if (!ownershipLost) {
-        if (!canCapture() && !canClean(true)) captureRevoked = true;
+        const duplicate = haltGuard !== null && typeof haltGuard === 'object' && haltGuard.restoreAttempted === true;
+        // 授权仍有效时按原路径恢复；撤权/到期后只允许 owned-halt 清理授权（canClean）核验归属。
+        // 直接驱动适配器的测试/嵌入方未注入 canClean 时，仍须满足授权有效与同一次 stop 核验。
+        const cleanAllowed = !duplicate && (canCapture() === true || canClean(true) === true);
+        if (duplicate || !cleanAllowed) {
+          ownershipLost = true;
+          if (duplicate) {
+            restore = 'unverified';
+            restoreWarning = 'duplicate-cleanup-guard';
+          } else {
+            ownership = 'lost';
+            after = 'unknown';
+            restore = 'unverified';
+            restoreWarning = 'cleanup-ownership-unverified';
+          }
+          if (firstError === null) {
+            firstError = failure('device/outcome-unknown', duplicate
+              ? '重复清理被阻止，未再次恢复'
+              : '清理归属无法确认，保留现场且不恢复', {
+              details: { reason: restoreWarning, stage: duplicate ? 'verify_resume' : 'verify_restore', before, after },
+            });
+          }
+        } else if (haltGuard !== null && typeof haltGuard === 'object') {
+          haltGuard.restoreAttempted = true;
+        }
+      }
+      if (!ownershipLost) {
         const resume = await sendCommand('resume', {
           operationId,
           signal: signal?.aborted === true ? null : signal,
@@ -1751,7 +1852,7 @@ export function createOpenOcdAdapter({
           restoreWarning = 'resume-failed';
           if (firstError === null) firstError = resume;
         } else {
-          if (!canCapture() && !canClean()) captureRevoked = true;
+          if (!canCapture()) captureRevoked = true;
           const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
           if (verify.ok === true && verify.state === 'running') {
             after = 'running';
@@ -1773,6 +1874,7 @@ export function createOpenOcdAdapter({
       after = before;
       restore = 'not_needed';
     }
+    if (haltGuard !== null && typeof haltGuard === 'object') haltGuard.cleanupDone = true;
     if (captureRevoked || !canCapture()) {
       if (firstError === null || firstError.error?.details?.reason === 'capture-authorization-lost') {
         firstError = revokedCapture(before, after, haltedByUs);

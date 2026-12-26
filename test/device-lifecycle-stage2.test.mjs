@@ -19,7 +19,7 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as wait } from 'node:timers/promises';
 
 import { SerialLogService } from '../host/serial-service.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { createFlashRecordStore } from '../host/flash-records.js';
 import { parseElf } from '../host/firmware-image.js';
 import { resolveScope } from '../host/project-scope.js';

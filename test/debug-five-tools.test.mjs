@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
@@ -1229,5 +1230,317 @@ test('DOT-004: pre-existing halted target is never resumed; revocation during re
   } finally {
     await debugTools.dispose();
     await rm(home, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+
+async function waitForPath(path, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(path)) return true;
+    await sleep(5);
+  }
+  return false;
+}
+
+test('DOT-004: revocation after halt sent but before ACK still confirms ownership, restores once and delivers no data', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-ack-revoke-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const ready = join(workDir, 'halt-ready');
+  const release = join(workDir, 'halt-release');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  let adapterRef = null;
+  const auditRows = [];
+  const audit = { async recordBestEffort(row) { auditRows.push(row); } };
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    audit,
+    controlAuthorizer: authorizer,
+    adapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'halt-barrier',
+          FAKE_HALT_READY_FILE: ready,
+          FAKE_HALT_RELEASE_FILE: release,
+        },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-ack-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const include = [{ kind: 'registers', names: ['pc'] }];
+    const capturePromise = call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'dot004-ack-capture', include, maxPauseMs: 1500,
+    });
+    assert.equal(await waitForPath(ready, 5000), true, '必须命中 halt 已收但 ACK 未返回的确定性屏障');
+    authorizer.revoke({ level: 'project', projectKey: PROJECT });
+    await writeFile(release, '1');
+    const result = await capturePromise;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'permission_denied', JSON.stringify(result));
+    assert.equal(result.error.details.reason, 'capture-authorization-lost', JSON.stringify(result));
+    assert.equal(result.before, 'running', JSON.stringify(result));
+    assert.equal(result.after, 'running', JSON.stringify(result));
+    assert.equal(result.haltedByUs, true, JSON.stringify(result));
+    assert.equal(result.restore, 'resumed', JSON.stringify(result));
+    assert.equal(result.ownership, 'owned', JSON.stringify(result));
+    assert.equal(result.snapshotId, null, '撤权后不得交付采集数据');
+    const log = adapterRef.output().stderr;
+    assert.equal((log.match(/cmd resume/g) ?? []).length, 1, '仅恢复本次 owned halt 一次');
+    assert.doesNotMatch(log, /cmd reg /, '撤权后禁止采集寄存器数据');
+    assert.doesNotMatch(log, /cmd read_memory/, '撤权后禁止采集内存数据');
+    assert.equal(authorizer.stats().ownedHalts, 0, '清理责任结束后释放');
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
+test('DOT-004: TTL expiry before halt ACK follows the same owned-halt cleanup path without data delivery', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-ack-ttl-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const ready = join(workDir, 'halt-ready');
+  const release = join(workDir, 'halt-release');
+  const clock = { value: T0 };
+  const authorizer = createControlAuthorizer({ now: () => clock.value, ttlMs: 1000 });
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    now: () => clock.value,
+    controlAuthorizer: authorizer,
+    adapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'halt-barrier',
+          FAKE_HALT_READY_FILE: ready,
+          FAKE_HALT_RELEASE_FILE: release,
+        },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-ttl-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const capturePromise = call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'dot004-ttl-capture',
+      include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 1500,
+    });
+    assert.equal(await waitForPath(ready, 5000), true, '必须命中 halt 已收但 ACK 未返回的确定性屏障');
+    clock.value = T0 + 5000;
+    await writeFile(release, '1');
+    const result = await capturePromise;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.details.reason, 'capture-authorization-lost', JSON.stringify(result));
+    assert.equal(result.after, 'running', JSON.stringify(result));
+    assert.equal(result.haltedByUs, true, JSON.stringify(result));
+    assert.equal(result.restore, 'resumed', JSON.stringify(result));
+    const log = adapterRef.output().stderr;
+    assert.equal((log.match(/cmd resume/g) ?? []).length, 1, 'TTL 到期后仍只恢复 owned halt 一次');
+    assert.doesNotMatch(log, /cmd reg /);
+    assert.doesNotMatch(log, /cmd read_memory/);
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
+test('DOT-004: late halt ACK after timeout keeps state unknown with warning and never resumes', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-late-ack-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    controlAuthorizer: authorizer,
+    requestTimeoutMs: 100,
+    adapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: { ...process.env, FAKE_OPENOCD_MODE: 'late-halt', FAKE_LATE_MS: '800' },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 100, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-late-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const result = await call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'dot004-late-capture',
+      include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 80,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.after, 'unknown', JSON.stringify(result));
+    assert.equal(result.restore, 'unknown', JSON.stringify(result));
+    assert.equal(result.haltedByUs, false, JSON.stringify(result));
+    assert.equal(result.warning, 'target-state-unknown', JSON.stringify(result));
+    assert.equal(adapterRef.stats().targetStateUnknown, true);
+    const log = adapterRef.output().stderr;
+    assert.doesNotMatch(log, /cmd reg /, '迟到/超时回执不得继续读取');
+    assert.doesNotMatch(log, /cmd resume/, '归属不明不得 resume');
+    assert.equal(authorizer.stats().ownedHalts, 0);
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
+test('DOT-004: duplicate cleanup after revoked capture does not resume or read again', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-dup-cleanup-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const ready = join(workDir, 'halt-ready');
+  const release = join(workDir, 'halt-release');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    controlAuthorizer: authorizer,
+    adapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'halt-barrier',
+          FAKE_HALT_READY_FILE: ready,
+          FAKE_HALT_RELEASE_FILE: release,
+        },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-dup-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const capturePromise = call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'dot004-dup-capture',
+      include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 1500,
+    });
+    assert.equal(await waitForPath(ready, 5000), true, '必须命中 halt 在途屏障');
+    authorizer.revoke({ level: 'project', projectKey: PROJECT });
+    await writeFile(release, '1');
+    const result = await capturePromise;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.restore, 'resumed', JSON.stringify(result));
+    const logAfterCapture = adapterRef.output().stderr;
+    assert.equal((logAfterCapture.match(/cmd resume/g) ?? []).length, 1, '首次清理仅 resume 一次');
+    const closed = await call('debug.session', { action: 'close', sessionId, generation });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    await debugTools.dispose();
+    const log = adapterRef.output().stderr;
+    assert.equal((log.match(/cmd resume/g) ?? []).length, 1, '关闭/释放后的重复清理不得再次 resume');
+    assert.doesNotMatch(log, /cmd reg /, '撤权后仍不得读取寄存器');
+    assert.doesNotMatch(log, /cmd read_memory/, '撤权后仍不得读取内存');
+    assert.equal(authorizer.stats().ownedHalts, 0);
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
+test('DOT-004: external breakpoint during halt-in-flight is never resumed even after revocation', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-ack-ext-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const ready = join(workDir, 'halt-ready');
+  const release = join(workDir, 'halt-release');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    controlAuthorizer: authorizer,
+    adapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'halt-barrier',
+          FAKE_HALT_READY_FILE: ready,
+          FAKE_HALT_RELEASE_FILE: release,
+          FAKE_HALT_BARRIER_EXTERNAL: '1',
+        },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-ext-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const capturePromise = call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'dot004-ext-capture',
+      include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 1500,
+    });
+    assert.equal(await waitForPath(ready, 5000), true, '必须命中 halt 在途屏障');
+    authorizer.revoke({ level: 'project', projectKey: PROJECT });
+    await writeFile(release, '1');
+    const result = await capturePromise;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.haltedByUs, false, JSON.stringify(result));
+    assert.equal(result.ownership, 'external', JSON.stringify(result));
+    assert.equal(result.restore, 'preserved', JSON.stringify(result));
+    assert.equal(result.warning, 'stop-ownership-unconfirmed', JSON.stringify(result));
+    const log = adapterRef.output().stderr;
+    assert.doesNotMatch(log, /cmd resume/, '外部停止不得被恢复');
+  } finally {
+    await debugTools.dispose();
   }
 });

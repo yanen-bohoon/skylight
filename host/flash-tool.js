@@ -398,6 +398,85 @@ function operationBindingOf(service, sessionId, scope) {
   }
 }
 
+/**
+ * DOT-002：从可信会话登记捕获本次操作的固定目标基线（项目、会话、通道/设备绑定、代次、
+ * 稳定身份与端点），后续每次驱动前都据此与实时绑定做完整比对，绝不沿用旧绑定。
+ */
+function resolveHardwareTarget({ service, scope, session, identity, port, baseline = null, expectedGeneration = null, expectedState = null }) {
+  const sessionId = typeof baseline?.sessionId === 'string'
+    ? baseline.sessionId
+    : (typeof identity?.id === 'string' ? identity.id : null);
+  if (sessionId === null || sessionId === '') return { ok: false, reason: 'target-unknown' };
+  const binding = operationBindingOf(service, sessionId, scope);
+  if (binding === null) return { ok: false, reason: 'binding-mismatch' };
+  const live = session !== null && typeof session?.getIdentity === 'function' ? session.getIdentity() : identity;
+  if (live === null || typeof live !== 'object') return { ok: false, reason: 'identity-unknown' };
+  const stableId = typeof live.stableId === 'string' && live.stableId !== '' ? live.stableId : null;
+  const endpoint = normalizePortPath(live.path ?? port);
+  // 优先使用 getIdentity() 的同一份实时状态，避免调用方覆盖 getState 造成状态视图不一致；
+  // 两者在生产 SerialSession 上来自同一 #state。
+  const state = typeof live.state === 'string' ? live.state : (typeof session?.getState === 'function' ? session.getState() : null);
+  if (stableId === null || endpoint === null) return { ok: false, reason: 'identity-unknown' };
+  if (state === 'closed' || state === 'disconnected' || state === 'waiting-device' || state === 'ambiguous' || state === 'error') {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (expectedState !== null && state !== expectedState) return { ok: false, reason: 'binding-mismatch' };
+  if (expectedGeneration !== null && (binding.generation !== expectedGeneration
+    || (Number.isInteger(live.generation) && live.generation !== expectedGeneration))) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (Number.isInteger(live.generation) && live.generation !== binding.generation) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (baseline !== null) {
+    if (sessionId !== baseline.sessionId
+      || binding.targetDeviceId !== baseline.targetDeviceId
+      || binding.channelId !== baseline.channelId
+      || stableId !== baseline.stableId
+      || endpoint.toUpperCase() !== String(baseline.endpoint ?? '').toUpperCase()
+      || (baseline.session !== undefined && session !== baseline.session)) {
+      return { ok: false, reason: 'binding-mismatch' };
+    }
+  }
+  return {
+    ok: true,
+    expected: {
+      projectKey: scope.projectKey,
+      sessionId,
+      targetDeviceId: binding.targetDeviceId,
+      channelId: binding.channelId,
+      generation: binding.generation,
+      stableId,
+      endpoint,
+      state,
+      session,
+    },
+  };
+}
+
+/** 构造每次驱动前传给 Host beforeHardware 的请求级核验载荷；目标不明/缺回调时 fail-closed。 */
+function hardwareCheckOf({ action, impacts, contextAction = null, resolve }) {
+  return () => {
+    const resolved = typeof resolve === 'function' ? resolve() : resolve;
+    if (resolved?.ok !== true) return { deniedReason: resolved?.reason ?? 'target-unknown' };
+    return {
+      action,
+      impacts,
+      contextAction,
+      deviceId: resolved.expected.targetDeviceId,
+      sessionId: resolved.expected.sessionId,
+      expected: resolved.expected,
+    };
+  };
+}
+
+function targetUnavailableFailure(reason = 'identity-unknown', message = '设备身份不确定，禁止烧录/擦除') {
+  if (reason === 'binding-mismatch' || reason === 'identity-mismatch' || reason === 'endpoint-mismatch') {
+    return lockVerdictFailure({ code: 'stale_session', reason });
+  }
+  return notExecutedFailure(DEVICE_WAIT_CODES.ambiguous, message, { reason });
+}
+
 /** 计划摘要：把动作、目标、固件与执行参数规范化后取 SHA-256；缺任一计划字段不可放行。 */
 function planDigestOf({ action, plan = null, execPlan = null, args = null, port = null } = {}) {
   const source = plan !== null && typeof plan === 'object' ? plan : {};
@@ -805,7 +884,16 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
     denied.details = { reason: 'grant-source-unavailable' };
     throw denied;
   }
-  const live = await beforeHardware(hardwareCheck ?? {});
+  const check = typeof hardwareCheck === 'function' ? hardwareCheck() : hardwareCheck;
+  if (check === null || check === undefined || typeof check !== 'object'
+    || check.deniedReason !== undefined
+    || check.expected === undefined || check.expected === null) {
+    const denied = new Error('authorization-revoked');
+    denied.authorizationDenied = true;
+    denied.details = { reason: check?.deniedReason ?? 'target-unknown' };
+    throw denied;
+  }
+  const live = await beforeHardware(check);
   if (live?.ok !== true) {
     const denied = new Error('authorization-revoked');
     denied.authorizationDenied = true;
@@ -1104,6 +1192,7 @@ async function convertPreparedElf({
     signal: toolSignal,
     timeoutMs: toolTimeoutMs,
     beforeHardware: async () => ({ ok: true }),
+    hardwareCheck: { expected: { offline: true } },
   });
   const converted = await convertElfImage({
     target: firmware.elfTarget,
@@ -1431,6 +1520,9 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
     || (port !== null && live.port !== null && live.port.toUpperCase() !== port.toUpperCase())) {
     return failure(DEVICE_WAIT_CODES.ambiguous, '等待期间设备身份或端口发生变化，已中止探测');
   }
+  const resolvedBaseline = resolveHardwareTarget({ service, scope, session, identity, port });
+  if (!resolvedBaseline.ok) return targetUnavailableFailure(resolvedBaseline.reason);
+  const targetBaseline = resolvedBaseline.expected;
   const probeBinding = operationBindingOf(service, identity.id, scope);
   if (probeBinding === null) {
     if (typeof identity.stableId !== 'string' || identity.stableId === '') {
@@ -1462,7 +1554,15 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         resolveEsptool,
         signal,
         beforeHardware,
-        hardwareCheck: { action: 'probe', impacts: ['read'], deviceId: probeBinding.targetDeviceId, sessionId: identity.id },
+        hardwareCheck: hardwareCheckOf({
+          action: 'probe',
+          impacts: ['read'],
+          resolve: () => resolveHardwareTarget({
+            service, scope, session, identity, port,
+            baseline: targetBaseline,
+            expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
+          }),
+        }),
         output: flash.output,
         beforeRun: async () => {
           const lock = lockCheckAgainst(service, {
@@ -1657,6 +1757,9 @@ async function performFlashAction({
     }
     return lockVerdictFailure({ code: 'stale_session', reason: 'missing-binding' });
   }
+  const resolvedTargetBaseline = resolveHardwareTarget({ service, scope, session, identity, port: confirmedPort });
+  if (!resolvedTargetBaseline.ok) return ensureNotExecutedShape(targetUnavailableFailure(resolvedTargetBaseline.reason));
+  const targetBaseline = resolvedTargetBaseline.expected;
   const preliminaryPlanDigest = () => planDigestOf({
     action, args: operationArgs, prepared, converted, port: confirmedPort,
   });
@@ -1777,7 +1880,15 @@ async function performFlashAction({
           resolveEsptool,
           signal: exec?.signal,
           beforeHardware,
-          hardwareCheck: { action: 'probe', impacts: ['read'], deviceId: lockedBinding.targetDeviceId, sessionId: identity.id },
+          hardwareCheck: hardwareCheckOf({
+            action: 'probe',
+            impacts: ['read'],
+            resolve: () => resolveHardwareTarget({
+              service, scope, session, identity, port: confirmedPort,
+              baseline: targetBaseline,
+              expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
+            }),
+          }),
           output: flash.output,
           beforeRun: async () => {
             const lock = lockCheckAgainst(service, {
@@ -1869,7 +1980,16 @@ async function performFlashAction({
             processRunner,
             esptool,
             beforeHardware,
-            hardwareCheck: { action, impacts: action === 'flash' && args.resetAfter === 'hard' ? ['write', 'reset'] : ['write'], deviceId: lockedBinding.targetDeviceId, sessionId: identity.id, ...(action === 'flash' && args.resetAfter === 'hard' ? { contextAction: 'flash:hard-reset' } : {}) },
+            hardwareCheck: hardwareCheckOf({
+              action,
+              impacts: action === 'flash' && args.resetAfter === 'hard' ? ['write', 'reset'] : ['write'],
+              contextAction: action === 'flash' && args.resetAfter === 'hard' ? 'flash:hard-reset' : null,
+              resolve: () => resolveHardwareTarget({
+                service, scope, session, identity, port: confirmedPort,
+                baseline: targetBaseline,
+                expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
+              }),
+            }),
             extraArgs: commandArgs.slice(esptool.args.length),
             signal: exec?.signal,
             timeoutMs: args.timeoutMs,
@@ -2017,6 +2137,30 @@ async function performFlashAction({
 
     // ⑦ 独立复位（可选）+ 先挂监听再复位再收启动日志。
     if (args.resetAfter === 'hard' && result.executed === true) {
+      // DOT-002：写成功后烧录窗口锁已释放；禁止沿用旧 lockedBinding/session，必须重新从
+      // 可信会话登记解析同一稳定目标并完整比对，再由 Host 活体回调在审计等待后复核。
+      const resetTarget = resolveTarget({ args: { sessionId: identity.id, portPath: portAtStart }, service, scope });
+      let resetTargetResolved;
+      if (!resetTarget.ok) {
+        resetTargetResolved = { ok: false, reason: 'binding-mismatch' };
+      } else {
+        const freshIdentity = resetTarget.identity;
+        const freshPort = normalizePortPath(freshIdentity?.path ?? resetTarget.port);
+        if (freshIdentity?.id !== identity.id
+          || freshIdentity?.stableId !== identity.stableId
+          || freshPort === null
+          || portAtStart === null
+          || freshPort.toUpperCase() !== portAtStart.toUpperCase()) {
+          resetTargetResolved = { ok: false, reason: 'binding-mismatch' };
+        } else {
+          resetTargetResolved = resolveHardwareTarget({
+            service, scope, session: resetTarget.session, identity: freshIdentity, port: freshPort,
+            baseline: targetBaseline, expectedState: 'connected',
+          });
+        }
+      }
+      const resetSession = resetTarget.ok ? resetTarget.session : session;
+      const resetIdentity = resetTarget.ok ? resetTarget.identity : identity;
       const onResetApplied = (partialReset) => {
         if (timeline === null || typeof timeline.recordResetResult !== 'function') return;
         try {
@@ -2034,7 +2178,7 @@ async function performFlashAction({
         }
       };
       const { reset, bootLog } = await resetAndCaptureBootLog({
-        session,
+        session: resetSession,
         service,
         scope,
         sessionId: identity.id,
@@ -2047,7 +2191,16 @@ async function performFlashAction({
         flashId: flashLinkId,
         timeline,
         beforeHardware,
-        hardwareCheck: { action: 'reset', impacts: ['reset'], deviceId: lockedBinding.targetDeviceId, sessionId: identity.id },
+        hardwareCheck: resetTargetResolved.ok
+          ? hardwareCheckOf({
+            action: 'reset',
+            impacts: ['reset'],
+            resolve: () => resolveHardwareTarget({
+              service, scope, session: resetSession, identity: resetIdentity, port: portAtStart,
+              baseline: targetBaseline, expectedState: 'connected',
+            }),
+          })
+          : () => ({ deniedReason: resetTargetResolved.reason }),
       });
       if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
         try {
@@ -2396,6 +2549,9 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
   const check = await strictTargetCheck({ service, sessionId: identity.id, scope });
   if (!check.ok) return ensureNotExecutedShape(targetCheckFailure(check.reason));
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
+  const resetBaselineResolved = resolveHardwareTarget({ service, scope, session, identity, port });
+  if (!resetBaselineResolved.ok) return ensureNotExecutedShape(targetUnavailableFailure(resetBaselineResolved.reason));
+  const resetBaseline = resetBaselineResolved.expected;
 
   const resetCorrelationId = `reset-${randomUUID()}`;
   const onResetApplied = (partialReset) => {
@@ -2428,7 +2584,14 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
     flashId: resetCorrelationId,
     timeline,
     beforeHardware,
-    hardwareCheck: { action: 'reset', impacts: ['reset'], deviceId: operationBindingOf(service, identity.id, scope)?.targetDeviceId ?? null, sessionId: identity.id },
+    hardwareCheck: hardwareCheckOf({
+      action: 'reset',
+      impacts: ['reset'],
+      resolve: () => resolveHardwareTarget({
+        service, scope, session, identity, port,
+        baseline: resetBaseline,
+      }),
+    }),
   });
   if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
     try {
@@ -2446,7 +2609,16 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
     }
   }
   let base;
-  if (reset.applied === true) {
+  if (reset.denied === true) {
+    base = ensureNotExecutedShape(failure('session/scope-required', `复位未通过活体授权/目标核验（${reset.denialReason ?? 'authorization-revoked'}）`, {
+      details: { reason: reset.denialReason ?? 'authorization-revoked', action: 'reset' },
+      executed: false,
+      exitCode: null,
+      verification: 'skipped',
+      reset,
+      bootLog,
+    }));
+  } else if (reset.applied === true) {
     base = {
       ok: true,
       action: 'reset',
@@ -2698,10 +2870,16 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       return notExecutedFailure('session/scope-required', '烧录需要项目级可信作用域，禁止 global/session/缺失作用域直接烧录');
     }
     const startTime = now();
-    const beforeHardware = exec?.[FLASH_LIVE_AUTH] ?? (async () => ({ ok: true }));
+    const beforeHardware = exec?.[FLASH_LIVE_AUTH] ?? null;
 
     if (values.action === 'history') {
       return runHistoryAction({ values, scope, records });
+    }
+    // 缺 Host 活体授权回调一律 fail-closed，绝不回落到默认放行或旧全局引用。
+    if (typeof beforeHardware !== 'function') {
+      return ensureNotExecutedShape(notExecutedFailure('session/scope-required', '烧录/复位/探测缺少 Host 活体授权回调，已拒绝', {
+        reason: 'grant-source-unavailable', action: values.action,
+      }));
     }
     if (values.action === 'reset') {
       return runResetAction({ values, service, exec, scope, startTime, now, timeline, beforeHardware });
@@ -3218,15 +3396,41 @@ async function resetAndCaptureBootLog({
       reset.error = 'hardReset is not supported by this session';
       return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
-    if (typeof beforeHardware === 'function') {
-      const live = await beforeHardware(hardwareCheck ?? {});
-      if (live?.ok !== true) {
-        reset.aborted = true;
-        reset.skipped = true;
-        boot.aborted = true;
-        captureAborted = true;
-        return { reset, bootLog: settleCapture(boot, resetSentAt) };
-      }
+    if (typeof beforeHardware !== 'function') {
+      reset.aborted = true;
+      reset.skipped = true;
+      reset.denied = true;
+      reset.denialReason = 'grant-source-unavailable';
+      reset.error = 'hard reset denied: grant-source-unavailable';
+      boot.aborted = true;
+      captureAborted = true;
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
+    }
+    const check = typeof hardwareCheck === 'function' ? hardwareCheck() : hardwareCheck;
+    if (check === null || check === undefined || typeof check !== 'object'
+      || check.deniedReason !== undefined
+      || check.expected === undefined || check.expected === null) {
+      const reason = check?.deniedReason ?? 'target-unknown';
+      reset.aborted = true;
+      reset.skipped = true;
+      reset.denied = true;
+      reset.denialReason = reason;
+      reset.error = `hard reset denied: ${reason}`;
+      boot.aborted = true;
+      captureAborted = true;
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
+    }
+    const live = await beforeHardware(check);
+    if (live?.ok !== true) {
+      const reason = live?.reason ?? 'authorization-revoked';
+      reset.aborted = true;
+      reset.skipped = true;
+      reset.denied = true;
+      reset.denialReason = reason;
+      reset.error = `hard reset denied: ${reason}`;
+      boot.aborted = true;
+      captureAborted = true;
+      return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
     const localAbort = new AbortController();
     const onOuterAbort = () => localAbort.abort();

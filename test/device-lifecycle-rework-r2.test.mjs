@@ -16,7 +16,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { SerialPort } from 'serialport';
 
 import { SerialLogService } from '../host/serial-service.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { GLOBAL_SCOPE as GLOBAL, resolveScope } from '../host/project-scope.js';
 import { createHostServices } from '../app/services.mjs';
 import { FLASH_PARAMETERS } from '../host/flash-parameters.js';

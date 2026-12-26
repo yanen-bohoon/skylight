@@ -20,6 +20,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 import { createHostServices } from '../app/services.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
@@ -679,70 +680,181 @@ test('zero-approval invariant: schema carries no human grantRef or pending-appro
   assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });
 
-test('DOT-003: audit writable at entry but failing after probe/reset blocks all writes and resets', async (t) => {
-  const workDir = await mkdtemp(join(tmpdir(), 'dot003-late-audit-'));
+async function createRealAuditFlashHost(t, { auditHook = null } = {}) {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot003-real-audit-'));
   tempDirs.push(workDir);
-  const dataDir = join(workDir, 'data');
-  mkdirSync(dataDir, { recursive: true });
-  let writable = true;
-  let auditWrites = 0;
-  const failingFs = {
-    readFile: async () => '{"version":1,"entries":[]}',
-    writeFile: async () => { auditWrites += 1; if (!writable) throw new Error('disk full'); },
-    mkdir: async () => {},
-    rename: async () => { auditWrites += 1; if (!writable) throw new Error('disk full'); },
-    unlink: async () => {},
-    stat: async () => ({ mode: 0o600 }),
-    chmod: async () => {},
-    lstat: async () => ({ mode: 0o600, isDirectory: () => true }),
-    open: async () => { if (!writable) throw new Error('disk full'); return { fd: 1, close: async () => {} }; },
-  };
+  const home = join(workDir, 'home');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(workDir, 'data'), { recursive: true });
+  const processCalls = [];
+  const hardResetCalls = [];
+  const rows = [{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\AUDIT1', serialNumber: 'AUDIT1', stableId: 'USB\\VID_303A&PID_1001\\AUDIT1' }];
   const root = createHostServices({
-    env: {},
-    dataDir,
-    logsDir: join(workDir, 'logs'),
-    warn: () => {},
-    now: () => T0,
-    fileSystem: failingFs,
-    catalog: { list: async () => [{ stableId: 'A', path: 'COM7', pnpId: 'A' }] },
-    transportFactory: fakeSerialTransport,
-    flashToolOptions: { processRunner: async () => { throw new Error('unexpected esptool'); } },
+    env: { SKYLIGHT_HOME: home },
+    dataDir: join(workDir, 'data'), logsDir: join(workDir, 'logs'), warn: () => {}, now: () => T0,
+    catalog: { rows, async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {} },
+    transportFactory: () => ({
+      async open() {}, async close() {},
+      onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
+      async write() {},
+      async setSignals(signals) {
+        if (signals?.dtr === false && signals?.rts === true) hardResetCalls.push(T0);
+      },
+    }),
+    flashToolOptions: {
+      processRunner: async (_cmd, args) => {
+        const argv = Array.isArray(args) ? args : (args?.args ?? []);
+        processCalls.push(argv);
+        const probe = argv.includes('chip_id');
+        return {
+          exitCode: 0,
+          stdout: probe ? 'Chip is ESP32-S3 (QFN56)\n' : 'Wrote 16 bytes\nHash of data verified.\n',
+          stderr: '',
+        };
+      },
+      fileSystem: {
+        async readFile() { return Buffer.alloc(16, 1); },
+        async stat() { return { size: 16, isFile: () => true }; },
+        async mkdir() {}, async unlink() {},
+      },
+    },
   });
   t.after(() => root.dispose().catch(() => {}));
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const token = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
   const harness = actionHarness({ services: root, clients, now: () => T0, controlAuthorizer: root.controlAuthorizer });
-  const tokenA = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
-  const opened = await harness.call('serial.open', { projectKey: PROJECT_A, path: 'COM7', stableId: 'A', baudRate: 115200 }, { token: tokenA });
+  const call = (action, params = {}) => harness.call(action, { projectKey: PROJECT_A, ...params }, { token });
+  const opened = await call('serial.open', { path: 'COM7', stableId: 'USB\\VID_303A&PID_1001\\AUDIT1', baudRate: 115200 });
   assert.equal(opened.ok, true, JSON.stringify(opened));
   const devSessionId = opened.value.session.id;
-  const calls = [];
-  const probeCalls = [];
-  root.flash.execute = async () => { calls.push('flash'); return { ok: true }; };
+  const originalEnsure = root.audit.ensureWritable.bind(root.audit);
+  const ensureCalls = [];
+  root.audit.ensureWritable = async () => {
+    const index = ensureCalls.length + 1;
+    ensureCalls.push(index);
+    if (typeof auditHook === 'function') {
+      const verdict = await auditHook({ index });
+      if (verdict === false || verdict === 'false') return false;
+      if (verdict === 'throw') throw new Error('audit storage failure injected');
+    }
+    return originalEnsure();
+  };
+  const sha256 = createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex');
+  const flash = (params) => call('serial.flash', {
+    action: 'flash', devSessionId, firmwarePath: 'C:\\fw\\dot003.bin', offset: '0x10000', sha256, ...params,
+  });
+  return { root, devSessionId, processCalls, hardResetCalls, ensureCalls, flash, sha256 };
+}
 
-  // 入口成功 → 审计写失败发生在等待/探针之后 → 拒绝且零业务操作。
-  const probeResult = await harness.dispatcher.dispatch({
-    action: 'serial.flash',
-    params: { projectKey: PROJECT_A, action: 'flash', devSessionId, firmwarePath: 'C:\\fw.bin', offset: '0x10000', expectedChip: 'esp32s3', sha256: 'a'.repeat(64), waitForDeviceMs: 1 },
-    client: { kind: 'cli', pid: 1 },
-  }, { token: tokenA });
-  assert.equal(probeResult.ok, true, `probeResult ${JSON.stringify(probeResult).slice(0, 200)}`);
-  const callsBeforeFailure = calls.length + probeCalls.length;
-  writable = false;
-  const afterProbe = await harness.dispatcher.dispatch({
-    action: 'serial.flash',
-    params: { projectKey: PROJECT_A, action: 'flash', devSessionId, firmwarePath: 'C:\\fw.bin', offset: '0x10000', expectedChip: 'esp32s3', sha256: 'a'.repeat(64) },
-    client: { kind: 'cli', pid: 1 },
-  }, { token: tokenA });
-  assert.equal(afterProbe.ok, false, JSON.stringify(afterProbe));
-  assert.equal(afterProbe.error.details?.reason, 'audit-unavailable', JSON.stringify(afterProbe.error));
-  assert.equal(calls.length + probeCalls.length, callsBeforeFailure, '审计失效后零新增业务操作');
+test('DOT-003: audit writable at entry then false/throw during the same request blocks write; success control writes', async (t) => {
+  let release;
+  let reached;
+  const barrier = new Promise((resolve) => { release = resolve; });
+  const hit = new Promise((resolve) => { reached = resolve; });
+  let mode = 'false';
+  const h = await createRealAuditFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // 入口审计 #1 通过后，同一请求第一次驱动前的 #2 被屏障卡住再失败。
+      if (index === 2) { reached(); await barrier; return mode; }
+    },
+  });
+  const pending = h.flash({});
+  await hit;
+  assert.equal(h.processCalls.length, 0, '入口通过后、驱动前必须已停在晚阶段审计屏障');
+  mode = 'false';
+  release();
+  const denied = await pending;
+  assert.equal(denied.ok, false, JSON.stringify(denied));
+  assert.equal(denied.error.code, 'session/scope-required', JSON.stringify(denied));
+  assert.equal(denied.error.details?.reason, 'audit-unavailable', JSON.stringify(denied.error));
+  assert.equal(h.processCalls.length, 0, '晚阶段审计 false 后零驱动写入');
+  assert.equal(h.hardResetCalls.length, 0, '晚阶段审计 false 后零复位');
 
-  // 单独 reset 同样拒绝且不执行复位。
-  const reset = await harness.dispatcher.dispatch({
-    action: 'serial.flash',
-    params: { projectKey: PROJECT_A, action: 'reset', devSessionId },
-    client: { kind: 'cli', pid: 1 },
-  }, { token: tokenA });
-  assert.equal(reset.ok, false, JSON.stringify(reset));
-  assert.equal(reset.error.details?.reason, 'audit-unavailable', JSON.stringify(reset.error));
+  // 同一夹具、同一请求形状：审计恢复为 true 时真实写入成功（成功对照）。
+  const h2 = await createRealAuditFlashHost(t, {});
+  const ok = await h2.flash({});
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.executed, true, JSON.stringify(ok));
+  assert.equal(h2.processCalls.filter((args) => args.includes('write_flash')).length, 1);
+  assert.equal(h2.hardResetCalls.length, 0, '未请求 resetAfter 不复位');
+
+  // throw 变体：同样在入口通过后的晚阶段拒绝，零驱动。
+  let release2;
+  let reached2;
+  const barrier2 = new Promise((resolve) => { release2 = resolve; });
+  const hit2 = new Promise((resolve) => { reached2 = resolve; });
+  const h3 = await createRealAuditFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 2) { reached2(); await barrier2; return 'throw'; }
+    },
+  });
+  const pending3 = h3.flash({});
+  await hit2;
+  assert.equal(h3.processCalls.length, 0, 'throw 变体同样命中晚阶段屏障');
+  release2();
+  const thrown = await pending3;
+  assert.equal(thrown.ok, false, JSON.stringify(thrown));
+  assert.equal(thrown.error.code, 'session/scope-required', JSON.stringify(thrown));
+  assert.equal(thrown.error.details?.reason, 'audit-unavailable', JSON.stringify(thrown.error));
+  assert.equal(h3.processCalls.length, 0, '晚阶段审计抛错后零驱动写入');
+});
+
+test('DOT-003: audit writable at entry but failing after probe/reset blocks all writes and resets', async (t) => {
+  for (const mode of ['false', 'throw']) {
+    let release;
+    let reached;
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const hit = new Promise((resolve) => { reached = resolve; });
+    const h = await createRealAuditFlashHost(t, {
+      auditHook: async ({ index }) => {
+        // #1 入口；#2 probe 前；#3 probe 后 write 前（真实 flash.execute 内）。
+        if (index === 3) { reached(); await barrier; return mode; }
+      },
+    });
+    const pending = h.flash({ expectedChip: 'esp32s3' });
+    await hit;
+    assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 1, `${mode}: 真实 probe 已执行`);
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, `${mode}: 写前屏障不得提前写入`);
+    release();
+    const denied = await pending;
+    assert.equal(denied.ok, false, `${mode}: ${JSON.stringify(denied)}`);
+    assert.equal(denied.error.code, 'session/scope-required', `${mode}: ${JSON.stringify(denied.error)}`);
+    assert.equal(denied.error.details?.reason, 'audit-unavailable', `${mode}: ${JSON.stringify(denied.error)}`);
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, `${mode}: probe 后审计失效零写入`);
+    assert.equal(h.hardResetCalls.length, 0, `${mode}: probe 后审计失效零复位`);
+  }
+  const control = await createRealAuditFlashHost(t, {});
+  assert.equal(control.processCalls.length, 0);
+  const ok = await control.flash({ expectedChip: 'esp32s3', resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0 });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(control.processCalls.filter((args) => args.includes('chip_id')).length, 1, '成功对照真实 probe');
+  assert.equal(control.processCalls.filter((args) => args.includes('write_flash')).length, 1, '成功对照真实写入');
+  assert.equal(control.hardResetCalls.length, 1, '成功对照真实复位');
+});
+
+test('DOT-003: same-request audit failure before resetAfter after successful write reports reset separately, no reflash', async (t) => {
+  for (const mode of ['false', 'throw']) {
+    let release;
+    let reached;
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const hit = new Promise((resolve) => { reached = resolve; });
+    const h = await createRealAuditFlashHost(t, {
+      auditHook: async ({ index }) => {
+        // #1 入口；#2 write 前；#3 写成功后的 resetAfter 前。
+        if (index === 3) { reached(); await barrier; return mode; }
+      },
+    });
+    const pending = h.flash({ resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0 });
+    await hit;
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 1, `${mode}: 写入已真实成功`);
+    release();
+    const result = await pending;
+    assert.equal(result.ok, true, `${mode}: 烧录结果单独保持成功 ${JSON.stringify(result)}`);
+    assert.equal(result.executed, true, `${mode}: ${JSON.stringify(result)}`);
+    assert.equal(result.reset?.applied, false, `${mode}: ${JSON.stringify(result.reset)}`);
+    assert.equal(result.reset?.denied, true, `${mode}: ${JSON.stringify(result.reset)}`);
+    assert.equal(result.reset?.denialReason, 'audit-unavailable', `${mode}: ${JSON.stringify(result.reset)}`);
+    assert.equal(h.hardResetCalls.length, 0, `${mode}: 写后审计失效零复位`);
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 1, `${mode}: 禁止重烧/重试写`);
+  }
 });

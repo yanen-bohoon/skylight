@@ -2516,13 +2516,71 @@ export function createActionDispatcher({
     now,
     // 可信注册表活体查询：待执行/长等待操作在每次实际写或暂停前复核令牌生命周期。
     liveAuthorize,
-    // 请求级活体核验：绑定本次令牌/主体/项目/动作，重验可信 registry、authorizer（含撤权/TTL）、
-    // 目标绑定和审计可写；仅在 await 审计严格为 true 后再次重验授权与目标。
-    beforeHardware: highImpact === null ? null : async ({ action, impacts, deviceId, contextAction = null, sessionId = null } = {}) => {
+    // 请求级活体核验：绑定本次令牌/主体/项目/动作、实时会话目标绑定（项目/会话/通道/代次/
+    // 稳定身份/端点）与锁归属，重验可信 registry、authorizer（含撤权/TTL）与审计严格 true；
+    // 异步审计后再做同一套完整复核，任何变化都 fail-closed。
+    beforeHardware: async ({ action, impacts, deviceId, contextAction = null, sessionId = null, expected = null } = {}) => {
       const checkLive = () => {
         const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
         if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
           return { ok: false, reason: 'authorization-revoked' };
+        }
+        let effectiveDeviceId = deviceId;
+        if (sessionId !== null || expected !== null) {
+          if (expected === null || typeof expected !== 'object') return { ok: false, reason: 'target-unknown' };
+          if (expected.projectKey !== scope.projectKey || expected.projectKey !== live.scope.projectKey
+            || typeof expected.sessionId !== 'string' || expected.sessionId !== sessionId) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          const sessions = services?.sessions;
+          if (sessions === null || sessions === undefined
+            || typeof sessions.operationBindingOf !== 'function'
+            || typeof sessions.findSerialSession !== 'function') {
+            return { ok: false, reason: 'binding-unavailable' };
+          }
+          // 与换绑互斥：同步重读可信会话登记中的实时绑定与当前会话实例。
+          const binding = sessions.operationBindingOf(expected.sessionId, { scope: live.scope });
+          if (binding === null || typeof binding !== 'object'
+            || binding.targetDeviceId !== expected.targetDeviceId
+            || binding.channelId !== expected.channelId
+            || binding.generation !== expected.generation) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          if (typeof deviceId === 'string' && deviceId !== binding.targetDeviceId) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          const liveSession = sessions.findSerialSession({ sessionId: expected.sessionId, scope: live.scope });
+          if (liveSession === null || liveSession === undefined) return { ok: false, reason: 'binding-mismatch' };
+          if (expected.session !== undefined && liveSession !== expected.session) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          const identity = typeof liveSession.getIdentity === 'function' ? liveSession.getIdentity() : null;
+          if (identity === null || typeof identity !== 'object') return { ok: false, reason: 'identity-unknown' };
+          if (identity.id !== expected.sessionId
+            || typeof expected.stableId !== 'string' || expected.stableId === ''
+            || identity.stableId !== expected.stableId) {
+            return { ok: false, reason: 'identity-mismatch' };
+          }
+          const endpoint = typeof identity.path === 'string' ? identity.path.toUpperCase() : null;
+          if (endpoint === null || typeof expected.endpoint !== 'string'
+            || endpoint !== expected.endpoint.toUpperCase()) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          if (Number.isInteger(expected.generation) && Number.isInteger(identity.generation)
+            && identity.generation !== expected.generation) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          if (identity.state === 'closed' || identity.state === 'disconnected'
+            || identity.state === 'waiting-device' || identity.state === 'ambiguous' || identity.state === 'error') {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          if (expected.state !== undefined && expected.state !== null && identity.state !== expected.state) {
+            return { ok: false, reason: 'binding-mismatch' };
+          }
+          effectiveDeviceId = binding.targetDeviceId;
+        }
+        if (typeof effectiveDeviceId !== 'string' || effectiveDeviceId === '') {
+          return { ok: false, reason: 'binding-unavailable' };
         }
         const authSource = authorizer ?? services?.controlAuthorizer ?? null;
         if (typeof authSource?.authorize !== 'function') return { ok: false, reason: 'grant-source-unavailable' };
@@ -2531,26 +2589,21 @@ export function createActionDispatcher({
           scope: live.scope,
           record: live.record ?? clientRecord,
           clientId: live.clientId ?? clientId,
-          deviceId,
+          deviceId: effectiveDeviceId,
           action,
           impacts: impacts ?? [],
           aliases: contextAction !== null && !ACTION_IMPACTS[contextAction] ? [contextAction] : [],
           contextAction: ACTION_IMPACTS[contextAction] ? contextAction : null,
         });
         if (auth.ok !== true) return { ok: false, reason: auth.reason };
-        return { ok: true, grant: auth.grant };
+        return { ok: true, grant: auth.grant, targetDeviceId: effectiveDeviceId };
       };
       const before = checkLive();
-      if (!before.ok) {
-        if (before.reason === 'grant-source-unavailable' && typeof liveAuthorize !== 'function') return { ok: true };
-        return before;
-      }
+      if (!before.ok) return before;
       const auditProbe = await ensureAuditWritable(services);
       if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable' };
-      const checkAfterAudit = checkLive();
-      if (checkAfterAudit.ok !== true) return checkAfterAudit;
-      // 异步审计后再次重验令牌与授权，防止等待期间撤权/TTL 到期。
-      return checkAfterAudit;
+      // 异步审计后再次完整复核令牌、绑定/锁归属与授权，防止等待期间换绑/撤权/TTL 到期。
+      return checkLive();
     },
     // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
     // 上下文却没这个字段"的占位状态。

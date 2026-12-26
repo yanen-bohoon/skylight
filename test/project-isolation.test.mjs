@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SerialLogService } from '../host/serial-service.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { actionHarness } from './action-harness.mjs';
 import {
   GLOBAL_SCOPE, SCOPE_LEVELS, UNCATEGORIZED_PROJECT_KEY, resolveProjectKey, resolveScope, scopeAllows,

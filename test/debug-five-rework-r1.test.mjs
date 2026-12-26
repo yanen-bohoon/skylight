@@ -754,12 +754,13 @@ test('S7 cleanup grant: persisted wide impact [all]/[capture,control] rejected a
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.error.code, 'permission_denied');
   assert.equal(result.error.details.reason, 'capture-authorization-lost');
-  assert.equal(result.error.details.warning, 'manual-intervention-required');
-  assert.equal(result.after, 'unknown');
-  assert.equal(result.restore, 'preserved');
+  assert.equal(result.error.details.warning, undefined, '已确认归属并恢复 running，不应再告警需人工恢复');
+  assert.equal(result.after, 'running');
+  assert.equal(result.restore, 'resumed');
+  assert.equal(result.haltedByUs, true);
   const log = h.created[0].log();
   assert.doesNotMatch(log, /\[fake\] cmd reg /, '撤权后不得读寄存器');
-  assert.doesNotMatch(log, /\[fake\] cmd resume/, '撤权后不得恢复现场');
+  assert.equal((log.match(/\[fake\] cmd resume/g) ?? []).length, 1, '仅对本次 owned halt 恢复一次');
   await h.call('debug.session', { action: 'close', sessionId, generation });
   await h.debugTools.dispose();
 });

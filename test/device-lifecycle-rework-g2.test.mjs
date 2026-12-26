@@ -6,7 +6,7 @@ import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { DeviceEvidenceService, deriveTimelineCycles } from '../host/device-evidence.js';
 import { createDeviceService } from '../host/device-service.js';
 import { SerialSession } from '../host/serial-session.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 
 const PROJECT = 'project-g2';
 const SCOPE = Object.freeze({ level: 'project', projectKey: PROJECT });

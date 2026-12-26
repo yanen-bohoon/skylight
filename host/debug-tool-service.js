@@ -3714,6 +3714,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     let cleanupPhase = false;
     let haltedByUs = false;
     let ownedHalt = null;
+    // DOT-004：发 halt 前即记录原运行态与本次在途指令；撤权/到期后仍可仅据此核对归属。
+    let haltAttempt = null;
     const authorizer = ctx?.controlAuthorizer ?? ctx?.controlPolicy?.authorizer ?? null;
     const subject = { scope, record: ctx.clientRecord, clientId: ctx.clientId, deviceId: record.deviceId };
     const registerOwnedHalt = () => {
@@ -3723,19 +3725,50 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
     const markHaltedByUs = () => { haltedByUs = true; registerOwnedHalt(); };
     const enterCleanupPhase = () => { cleanupPhase = true; };
+    const beginHalt = (info = {}) => {
+      if (haltAttempt !== null) return false;
+      haltAttempt = Object.freeze({
+        operationId,
+        sessionId: record.session.sessionId,
+        deviceId: record.deviceId,
+        generation: record.generation,
+        runId: record.runId,
+        core: Number.isInteger(info?.core) ? info.core : 0,
+        before: typeof info?.before === 'string' ? info.before : 'running',
+        at: now(),
+      });
+      return true;
+    };
+    const ownedHaltStillOwned = () => {
+      if (haltAttempt === null || ownedHalt === null || haltedByUs !== true) return false;
+      if (record.session.sessionId !== haltAttempt.sessionId || record.deviceId !== haltAttempt.deviceId) return false;
+      if (record.generation !== haltAttempt.generation || record.runId !== haltAttempt.runId) return false;
+      if (haltAttempt.core !== 0) return false;
+      if (record.closing === true || record.session.state !== 'open') return false;
+      // 独占权：仍是本次 capture 唯一在途命令，没有关闭/接管命令插入。
+      if (activeSessionCommands !== 1 || record.inFlight === null) return false;
+      return typeof authorizer?.hasOwnedHalt === 'function' && authorizer.hasOwnedHalt(subject);
+    };
     const canCapture = () => {
       const check = authorizeHostAction(ctx, {
         action: 'capture', impacts: ['capture'], deviceId: record.deviceId,
       });
-      if (check.ok !== true) { revoked = true; stoppedAuthorizing = true; }
-      else registerOwnedHalt();
+      if (check.ok !== true) {
+        revoked = true;
+        stoppedAuthorizing = true;
+      } else if (haltedByUs && ownedHalt !== null && !ownedHaltStillOwned()) {
+        // 归属/代次/独占权已变化：停止读取，也绝不允许后续清理据此恢复。
+        revoked = true;
+        stoppedAuthorizing = true;
+      } else registerOwnedHalt();
       return !revoked;
     };
     // 清理责任只覆盖本次明确暂停、原本 running 的目标；不因发起者撤权/到期而剥夺恢复能力，
-    // 也不允许读取或恢复原本已 halted 的设备。
+    // 也不允许读取或恢复原本已 halted 的设备，不得借清理授予通用恢复。
     const canClean = (use = false) => {
       // 只在读取已停止和清理阶段允许 owned-halt 恢复；halt 确认后尚未停读时不可借它继续读取。
-      if (cleanupPhase && typeof authorizer?.hasOwnedHalt === 'function' && authorizer.hasOwnedHalt(subject)) {
+      if (cleanupPhase) {
+        if (!ownedHaltStillOwned()) return false;
         if (use) recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
           sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
           requestId: params.requestId, stage: 'authorize-owned-halt-cleanup', grantResult: 'used',
@@ -3790,7 +3823,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const reply = await executeTracked(record, {
       method: 'capture',
       params: {
-        canCapture, canClean, markHaltedByUs, enterCleanupPhase,
+        canCapture, canClean, markHaltedByUs, enterCleanupPhase, beginHalt,
         core: 0,
         registers: plan.registers,
         memory: plan.memory,

@@ -376,3 +376,221 @@ test('DOT-002: standalone reset and resetAfter hard honor operation-scoped revoc
   assert.equal(flash.ok, false, JSON.stringify(flash));
   assert.equal(dangerousCalls.length, 0, `撤权后零复位/零烧录 ${JSON.stringify(dangerousCalls)}`);
 });
+
+
+/**
+ * DOT-002 生产入口夹具：真实 createHostServices + 真实 flash.execute + 真实分派器，
+ * 只模拟硬件边界（fake transport / processRunner / catalog）。auditHook 在每次
+ * ensureWritable 调用上注入确定性屏障或 false/throw。
+ */
+async function createRealFlashHost(t, { auditHook = null, secondProject = false, afterProcess = null } = {}) {
+  const workDir = mkdtempSync(join(tmpdir(), 'dot002-real-flash-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const home = join(workDir, 'home');
+  mkdirSync(home, { recursive: true });
+  const clock = { value: T0 };
+  const processCalls = [];
+  const hardResetCalls = [];
+  const rows = [
+    { path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\REAL1', serialNumber: 'REAL1', stableId: 'USB\\VID_303A&PID_1001\\REAL1' },
+    ...(secondProject ? [{ path: 'COM8', pnpId: 'USB\\VID_303A&PID_1001\\REAL2', serialNumber: 'REAL2', stableId: 'USB\\VID_303A&PID_1001\\REAL2' }] : []),
+  ];
+  const root = createHostServices({
+    env: { SKYLIGHT_HOME: home },
+    dataDir: join(workDir, 'data'), logsDir: join(workDir, 'logs'), warn: () => {},
+    now: () => clock.value,
+    catalog: { rows, async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {} },
+    transportFactory: () => ({
+      async open() {}, async close() {},
+      onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
+      async write() {},
+      async setSignals(signals) {
+        if (signals?.dtr === false && signals?.rts === true) hardResetCalls.push(clock.value);
+      },
+    }),
+    flashToolOptions: {
+      processRunner: async (_cmd, args) => {
+        const argv = Array.isArray(args) ? args : (args?.args ?? []);
+        processCalls.push(argv);
+        if (typeof afterProcess === 'function') await afterProcess({ argv });
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+      },
+      fileSystem: {
+        async readFile() { return Buffer.alloc(16, 1); },
+        async stat() { return { size: 16, isFile: () => true }; },
+        async mkdir() {}, async unlink() {},
+      },
+    },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const token = clients.register({ kind: 'mcp', projectKey: PROJECT_A }).token;
+  const tokenB = secondProject ? clients.register({ kind: 'mcp', projectKey: PROJECT_B }).token : null;
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: root, controlAuthorizer: root.controlAuthorizer });
+  const call = (action, params, options = {}) => dispatcher.dispatch({
+    action,
+    params: { projectKey: options.projectKey ?? PROJECT_A, ...params },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token: options.token ?? token });
+  const opened = await call('serial.open', { path: 'COM7', stableId: 'USB\\VID_303A&PID_1001\\REAL1', baudRate: 115200 });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const devSessionId = opened.value.session.id;
+  const scope = { level: 'project', projectKey: PROJECT_A };
+  const session = root.sessions.findSerialSession({ sessionId: devSessionId, scope });
+  let devSessionB = null;
+  if (secondProject) {
+    const openedB = await call('serial.open', { path: 'COM8', stableId: 'USB\\VID_303A&PID_1001\\REAL2', baudRate: 115200 }, { token: tokenB, projectKey: PROJECT_B });
+    assert.equal(openedB.ok, true, JSON.stringify(openedB));
+    devSessionB = openedB.value.session.id;
+  }
+  const originalEnsure = root.audit.ensureWritable.bind(root.audit);
+  let ensureCalls = 0;
+  root.audit.ensureWritable = async () => {
+    ensureCalls += 1;
+    if (typeof auditHook === 'function') {
+      const verdict = await auditHook({ index: ensureCalls });
+      if (verdict === false || verdict === 'false') return false;
+      if (verdict === 'throw') throw new Error('audit storage failure injected');
+    }
+    return originalEnsure();
+  };
+  const originalOpBinding = root.sessions.operationBindingOf.bind(root.sessions);
+  let overrideBinding = null;
+  root.sessions.operationBindingOf = (id, options) => (overrideBinding !== null ? overrideBinding : originalOpBinding(id, options));
+  const baselineBinding = originalOpBinding(devSessionId, { scope });
+  const originalIdentity = typeof session?.getIdentity === 'function' ? session.getIdentity.bind(session) : null;
+  const baselineIdentity = originalIdentity === null ? session?.getInfo?.() ?? null : originalIdentity();
+  let overrideIdentity = null;
+  if (originalIdentity !== null) {
+    session.getIdentity = () => (overrideIdentity !== null ? overrideIdentity : originalIdentity());
+  }
+  const sha256 = createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex');
+  const flash = (params, options = {}) => call('serial.flash', params, options);
+  return {
+    root, clients, token, tokenB, dispatcher, call, flash, devSessionId, devSessionB, session,
+    baselineBinding, baselineIdentity, processCalls, hardResetCalls, sha256, clock,
+    setOverrideBinding(value) { overrideBinding = value; },
+    setOverrideIdentity(value) { overrideIdentity = value; },
+    originalIdentity,
+  };
+}
+
+test('DOT-002: binding change during audit wait is rejected before any driver submission', async (t) => {
+  let releaseBarrier;
+  const barrier = new Promise((resolve) => { releaseBarrier = resolve; });
+  let reachedBarrier;
+  const reached = new Promise((resolve) => { reachedBarrier = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 2) { reachedBarrier(); await barrier; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\dot002-audit.bin', offset: '0x10000', sha256: h.sha256,
+  });
+  await reached;
+  h.setOverrideBinding({ ...h.baselineBinding, targetDeviceId: 'esp32s3:other-target', generation: h.baselineBinding.generation + 1 });
+  releaseBarrier();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'session/scope-required', JSON.stringify(result));
+  assert.equal(result.error.details.reason, 'binding-mismatch', JSON.stringify(result.error.details));
+  assert.equal(h.processCalls.length, 0, '审计等待期间换绑后不得提交驱动');
+});
+
+test('DOT-002: TTL expiry during audit wait is rejected before any driver submission', async (t) => {
+  let releaseBarrier;
+  const barrier = new Promise((resolve) => { releaseBarrier = resolve; });
+  let reachedBarrier;
+  const reached = new Promise((resolve) => { reachedBarrier = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 2) { reachedBarrier(); await barrier; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\dot002-ttl.bin', offset: '0x10000', sha256: h.sha256,
+  });
+  await reached;
+  h.clock.value = T0 + 4_000_000;
+  releaseBarrier();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'session/scope-required', JSON.stringify(result));
+  assert.equal(result.error.details.reason, 'grant-expired', JSON.stringify(result.error.details));
+  assert.equal(h.processCalls.length, 0, 'TTL 到期后不得提交驱动');
+});
+
+test('DOT-002: binding/identity change after write before resetAfter is rejected separately without reflash', async (t) => {
+  let mutated = false;
+  const h = await createRealFlashHost(t, {
+    afterProcess: async ({ argv }) => {
+      if (!mutated && argv.includes('write_flash')) {
+        mutated = true;
+        h.setOverrideBinding({ ...h.baselineBinding, targetDeviceId: 'esp32s3:other-target', channelId: 'other-channel', generation: h.baselineBinding.generation + 5 });
+        if (h.baselineIdentity !== null) {
+          h.setOverrideIdentity({ ...h.baselineIdentity, stableId: 'USB\\VID_303A&PID_1001\\OTHER', path: 'COM8' });
+        }
+      }
+    },
+  });
+  const result = await h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\dot002-reset.bin', offset: '0x10000',
+    sha256: h.sha256, resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.executed, true, JSON.stringify(result));
+  assert.equal(result.reset?.applied, false, JSON.stringify(result.reset));
+  assert.equal(result.reset?.denied, true, JSON.stringify(result.reset));
+  assert.equal(result.reset?.denialReason, 'binding-mismatch', JSON.stringify(result.reset));
+  assert.equal(h.hardResetCalls.length, 0, '换绑后不得复位新目标');
+  const writes = h.processCalls.filter((args) => args.includes('write_flash'));
+  assert.equal(writes.length, 1, `已写成功不得重烧 ${JSON.stringify(h.processCalls)}`);
+  assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 0, '无额外 probe');
+});
+
+test('DOT-002: audit-wait rebind of identity/endpoint also rejects resetAfter without reflash', async (t) => {
+  let releaseBarrier;
+  const barrier = new Promise((resolve) => { releaseBarrier = resolve; });
+  let reachedBarrier;
+  const reached = new Promise((resolve) => { reachedBarrier = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 3) { reachedBarrier(); await barrier; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\dot002-late-reset.bin', offset: '0x10000',
+    sha256: h.sha256, resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0,
+  });
+  await reached;
+  h.setOverrideBinding({ ...h.baselineBinding, targetDeviceId: 'esp32s3:other-target', generation: h.baselineBinding.generation + 7 });
+  if (h.baselineIdentity !== null) h.setOverrideIdentity({ ...h.baselineIdentity, stableId: 'USB\\VID_303A&PID_1001\\OTHER', path: 'COM8' });
+  releaseBarrier();
+  const result = await pending;
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.executed, true, JSON.stringify(result));
+  assert.equal(result.reset?.applied, false, JSON.stringify(result.reset));
+  assert.equal(result.reset?.denied, true, JSON.stringify(result.reset));
+  assert.equal(result.reset?.denialReason, 'binding-mismatch', JSON.stringify(result.reset));
+  assert.equal(h.hardResetCalls.length, 0, '审计等待期间换绑后不得复位');
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 1, '已写成功不得重烧');
+});
+
+test('DOT-002: A/B operations isolate revocation; revoked project A stops before driver while B succeeds', async (t) => {
+  const h = await createRealFlashHost(t, { secondProject: true });
+  h.root.controlAuthorizer.revoke({ level: 'project', projectKey: PROJECT_A });
+  const resultA = await h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\a.bin', offset: '0x10000', sha256: h.sha256,
+  }, { token: h.token, projectKey: PROJECT_A });
+  assert.equal(resultA.ok, false, JSON.stringify(resultA));
+  assert.equal(resultA.error.details?.reason, 'authorization-revoked', JSON.stringify(resultA.error));
+  assert.equal(h.processCalls.length, 0, '被撤销的 A 不得启动驱动');
+  const resultB = await h.flash({
+    action: 'flash', devSessionId: h.devSessionB, firmwarePath: 'C:\\fw\\b.bin', offset: '0x10000', sha256: h.sha256,
+  }, { token: h.tokenB, projectKey: PROJECT_B });
+  assert.equal(resultB.ok, true, JSON.stringify(resultB));
+  const writes = h.processCalls.filter((args) => args.includes('write_flash'));
+  assert.equal(writes.length, 1, `仅 B 写入 ${JSON.stringify(h.processCalls)}`);
+  assert.ok(writes[0].includes('COM8'), '实际驱动只发给 B 的端点 COM8');
+});
