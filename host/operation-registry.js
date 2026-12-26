@@ -114,36 +114,87 @@ export function createOperationRegistry({
     }
   }
 
-  /** G4 四轴结果归一化：unknown 不得被改写成 succeeded/cancelled，永不自动重试。 */
+  const UNCERTAIN_DEBUG_CODES = new Set([
+    'state_unknown', 'outcome_unknown', 'timeout', 'restore_failed',
+    'device/outcome-unknown', 'outcome/unknown',
+  ]);
+  const CANCELLED_DEBUG_CODES = new Set(['cancelled', 'session/aborted']);
+  const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+  /** G4 四轴结果归一化：兼容顶层四轴与 debug 信封（executed 在 error 内、无顶层 outcome）。
+   *  结果不确定（state_unknown / timeout / device:outcome-unknown / executed 未知）一律落
+   *  outcome:'unknown'（绝不记 failed，也不改写顶层显式 unknown）；retryable 永不自动重试。 */
   function normalizeOperationResult(result) {
-    const source = result !== null && typeof result === 'object' ? result : {};
+    const source = isPlainObject(result) ? result : {};
     const ok = source.ok === true;
-    const errorCode = typeof source.error?.code === 'string' && source.error.code !== ''
-      ? source.error.code
-      : null;
-    const executed = typeof source.executed === 'boolean' ? source.executed : null;
-    const exitCode = Number.isInteger(source.exitCode)
-      ? source.exitCode
-      : (source.exitCode === null ? null : null);
-    const outcome = typeof source.outcome === 'string' && source.outcome !== ''
+    const error = isPlainObject(source.error) ? source.error : {};
+    const details = isPlainObject(error.details) ? error.details : {};
+    const errorCode = typeof error.code === 'string' && error.code !== '' ? error.code : null;
+
+    // executed：顶层显式值优先；debug 失败信封的 error.executed / error.details.executed；
+    // debug 成功（value 已返回）视为已执行；其余无证据时不猜 true。
+    const explicitExecuted = typeof source.executed === 'boolean'
+      ? source.executed
+      : (typeof error.executed === 'boolean'
+        ? error.executed
+        : (typeof details.executed === 'boolean' ? details.executed : null));
+
+    const explicitOutcome = typeof source.outcome === 'string' && source.outcome !== ''
       ? source.outcome
-      : (source.cancelled === true || errorCode === 'session/aborted' ? 'not-executed' : (ok ? 'succeeded' : 'failed'));
+      : (typeof details.outcome === 'string' && details.outcome !== '' ? details.outcome : null);
+    const uncertainCode = UNCERTAIN_DEBUG_CODES.has(errorCode)
+      || source.error?.details?.reason === 'outcome_unknown'
+      || details.reason === 'outcome_unknown'
+      || details.outcomeUnknown === true
+      || details.outcome === 'unknown';
+    const explicitUnknown = explicitOutcome === 'unknown' || explicitOutcome === 'state_unknown';
+    const DETERMINISTIC_DENIAL_CODES = new Set([
+      'session/scope-required', 'session/validation-failed', 'session/not-found',
+      'host/unauthorized', 'tool/invalid-arguments', 'session/already-active', 'session/conflict',
+    ]);
+    // debug v2 失败信封形状：error.executed 为布尔（或由 debug 边界产生的错误码，如 permission_denied/invalid_argument）。
+    const isDebugShaped = typeof error.executed === 'boolean'
+      || isPlainObject(source.value)
+      || typeof details.reason === 'string';
+    let outcome;
+    if (explicitOutcome !== null) {
+      outcome = explicitOutcome;
+    } else if (DETERMINISTIC_DENIAL_CODES.has(errorCode)) {
+      // 明确执行前拒绝（授权/参数/作用域）：outcome 确定未执行。
+      outcome = 'not-executed';
+    } else if (explicitUnknown || uncertainCode
+      || (isDebugShaped && !ok && explicitExecuted === null && errorCode !== null && source.cancelled !== true)) {
+      outcome = 'unknown';
+    } else if (source.cancelled === true || source.timeout === true || CANCELLED_DEBUG_CODES.has(errorCode)
+      || errorCode === 'flash/aborted') {
+      outcome = 'not-executed';
+    } else {
+      outcome = ok ? 'succeeded' : 'failed';
+    }
+
+    const executedForVerification = explicitExecuted ?? (ok ? true : null);
     const verification = typeof source.verification === 'string' && source.verification !== ''
       ? source.verification
-      : (executed === null ? null : (executed ? 'unknown' : 'skipped'));
-    const retryable = source.retryable === true || source.retry?.auto === true;
+      : (typeof details.verification === 'string' && details.verification !== ''
+        ? details.verification
+        : (outcome === 'unknown' ? 'unknown' : (executedForVerification === null ? null : (executedForVerification ? 'unknown' : 'skipped'))));
+    const executed = explicitExecuted ?? (ok || outcome === 'unknown' ? true : null);
+    // 不确定结果禁止自动重试：即使工具误写 retry.auto=true，operationOf 也不给它续命。
+    const retryable = outcome === 'unknown'
+      ? false
+      : (source.retryable === true || source.retry?.auto === true);
     const next = typeof source.next === 'string' && source.next !== ''
       ? source.next
-      : (typeof source.error?.next === 'string' && source.error.next !== ''
-        ? source.error.next
-        : (typeof source.error?.details?.next === 'string' ? source.error.details.next : null));
-    const deviceRecovery = source.sessionRecovery ?? source.deviceRecovery ?? null;
+      : (typeof error.next === 'string' && error.next !== ''
+        ? error.next
+        : (typeof details.next === 'string' ? details.next : null));
+    const deviceRecovery = source.sessionRecovery ?? source.deviceRecovery ?? details.deviceRecovery ?? null;
     const evidenceRefs = Array.isArray(source.evidenceRefs) ? source.evidenceRefs : [];
     return Object.freeze({
       ok,
       code: ok ? null : errorCode,
       executed,
-      exitCode,
+      exitCode: Number.isInteger(source.exitCode) ? source.exitCode : null,
       verification,
       outcome,
       deviceRecovery,
@@ -154,10 +205,10 @@ export function createOperationRegistry({
   }
 
   function phaseOfResult(normalized, result) {
-    const source = result !== null && typeof result === 'object' ? result : {};
-    if (normalized.outcome === 'unknown' || normalized.code === 'outcome_unknown'
-      || source.error?.details?.reason === 'outcome_unknown') return 'unknown';
-    if (source.cancelled === true || source.timeout === true || normalized.code === 'session/aborted') return 'cancelled';
+    const source = isPlainObject(result) ? result : {};
+    if (normalized.outcome === 'unknown') return 'unknown';
+    if (source.cancelled === true || source.timeout === true || normalized.outcome === 'cancelled'
+      || normalized.code === 'session/aborted' || normalized.code === 'cancelled') return 'cancelled';
     return normalized.ok ? 'succeeded' : 'failed';
   }
 

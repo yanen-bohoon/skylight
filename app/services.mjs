@@ -305,13 +305,11 @@ export function createHostServices({
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
   });
-  // G4：高影响烧录操作（flash/erase/reset）的显式 grant 来源。调试门开启时用人类审批台账；
-  // 否则退回受控隔离根/环境里的 grant 文件（loadGrants：debug-approvals 存在时优先）。
-  const flashGrants = () => {
-    const approved = approvals?.grants?.() ?? [];
-    if (approved.length > 0) return approved;
-    return loadGrants({ env });
-  };
+  // G4：高影响烧录操作（flash/erase/reset）的显式 grant 来源（单一来源，不混源回落）：
+  // - 调试门开启：只认人类审批台账 debug-approvals.json（含 flash/erase/reset 动作的 grant），
+  //   撤销立即失效，不回落环境变量/开发 grant 文件；
+  // - 调试门关闭：不装 debug.approval（不开调试门），烧录授权只读隔离根 grant 文件 / SKYLIGHT_DEBUG_GRANTS。
+  const flashGrants = () => (approvals !== null ? approvals.grants() : loadGrants({ env }));
   serial.flashGrantProvider = flashGrants;
 
   return {

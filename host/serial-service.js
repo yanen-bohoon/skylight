@@ -1866,9 +1866,6 @@ export class SerialLogService {
     const source = entry.role === CHANNEL_ROLE.SSH
       ? 'ssh'
       : (entry.role === CHANNEL_ROLE.DEBUG ? 'debug' : 'serial');
-    const entrySource = entry.role === CHANNEL_ROLE.SSH
-      ? 'ssh'
-      : (entry.role === CHANNEL_ROLE.DEBUG ? 'debug' : 'serial');
     const archiveId = this.#archive.archiveIdOf(entry.devSessionId, () => deriveArchiveId({
       projectKey: resolveProjectKey(entry.projectKey, UNCATEGORIZED_PROJECT_KEY),
       devSessionId: entry.devSessionId,
@@ -1891,29 +1888,70 @@ export class SerialLogService {
   }
 
   /**
-   * 统一 Channel 订阅接缝：串口走行帧（JSON），SSH 走二进制/控制帧；每帧带同一份
-   * Channel 身份（devSessionId/channelId/source/project/target/endpoint/generation）。
+   * 解析串口 Channel 的流绑定摘要（供 trace/experiment 等跨通道消费者绑定串口权威
+   * generation/channelId，而非调用方自身 debug Channel 的代次）。
+   * 只接受 role:'serial'；未知/非串口返回 null。
    */
-  subscribeChannel(devSessionId, listener, { scope, channelId = null, screen = false } = {}) {
+  serialStreamDescriptor({ streamRef, scope } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof streamRef !== 'string' || streamRef.trim() === '') return null;
+    const id = streamRef.trim();
+    let entry = this.#registry.get(id, { scope: resolved });
+    if (entry === null) {
+      const match = this.#registry.byRole(CHANNEL_ROLE.SERIAL, { scope: resolved })
+        .find((candidate) => candidate.channelId === id);
+      entry = match ?? null;
+    }
+    if (entry === null || entry.role !== CHANNEL_ROLE.SERIAL) return null;
+    return Object.freeze({
+      devSessionId: entry.devSessionId,
+      channelId: entry.channelId,
+      generation: entry.generation,
+      source: 'serial',
+    });
+  }
+
+  /**
+   * 统一 Channel 订阅接缝：
+   * - 串口（structured:true）：返回结构化行/状态帧，每帧带注册表当前权威 generation、
+   *   devSessionId/channelId/source，data 行附带帧级权威代次；不丢 waiting-device 等状态帧。
+   * - SSH：走 subscribeTerminal 二进制/控制帧。
+   * - debug 等无字节行订阅面的 Channel：明确抛 SerialSessionError（不裸抛 TypeError）。
+   */
+  subscribeChannel(devSessionId, listener, { scope, channelId = null, screen = false, structured = false } = {}) {
     if (typeof listener !== 'function') throw new TypeError('subscribeChannel requires a listener function');
     const descriptor = this.channelDescriptor({ devSessionId, channelId, scope });
     if (descriptor === null) {
       throw new SerialSessionError('session/not-found', `No active channel ${String(devSessionId)}`);
     }
-    const identity = {
-      devSessionId: descriptor.devSessionId,
-      channelId: descriptor.channelId,
-      source: descriptor.source,
-      projectKey: descriptor.projectKey,
-      targetDeviceId: descriptor.targetDeviceId,
-      executionHostId: descriptor.executionHostId,
-      endpointId: descriptor.endpointId,
-      generation: descriptor.generation,
-    };
+    if (descriptor.source === 'debug' || (descriptor.role !== CHANNEL_ROLE.SERIAL && descriptor.role !== CHANNEL_ROLE.SSH)) {
+      throw new SerialSessionError('session/validation-failed', `Channel role ${descriptor.role} does not expose a byte/line stream`, { reason: 'channel-has-no-stream' });
+    }
     const annotated = (frame) => {
       if (frame === null || typeof frame !== 'object') return;
+      const authority = this.#registry.get(descriptor.devSessionId, { scope: requireScope(scope) });
+      const currentGeneration = Number.isInteger(authority?.generation) ? authority.generation : frame.generation;
       try {
-        listener({ ...identity, ...frame });
+        if (structured && descriptor.role === CHANNEL_ROLE.SERIAL) {
+          const lines = frame.type === 'data' && Array.isArray(frame.lines)
+            ? frame.lines.map((line) => ({
+              ...(line !== null && typeof line === 'object' ? line : {}),
+              generation: currentGeneration,
+              channelId: descriptor.channelId,
+              devSessionId: descriptor.devSessionId,
+            }))
+            : undefined;
+          listener({
+            ...frame,
+            ...(lines !== undefined ? { lines } : {}),
+            devSessionId: descriptor.devSessionId,
+            channelId: descriptor.channelId,
+            source: 'serial',
+            generation: Number.isInteger(currentGeneration) ? currentGeneration : descriptor.generation,
+          });
+          return;
+        }
+        listener({ ...descriptor, ...frame });
       } catch {
         // 订阅者异常不得打断采集路径。
       }
@@ -2102,6 +2140,13 @@ export class SerialLogService {
    */
   async close(sessionId, { scope } = {}) {
     const resolved = requireScope(scope);
+    if (this.#registry.get(sessionId, { scope: resolved })?.role === CHANNEL_ROLE.DEBUG) {
+      throw new SerialSessionError(
+        'session/validation-failed',
+        'Debug channel cannot be closed by sessions.close; close it with debug_session action=close',
+        { reason: 'debug-close-use-debug-session' },
+      );
+    }
     // 单飞（§4.1 通则 2）：并发的第二次加入在飞的那次，共用结果——不叠新增关闭。
     return this.#once(sessionId, () => this.#closeOnce(sessionId, resolved));
   }
@@ -2119,6 +2164,15 @@ export class SerialLogService {
   async #closeOnce(sessionId, scope) {
     const entry = this.#registry.get(sessionId, { scope });
     if (entry === null) return false;
+    // G4：debug Channel 的业务清理（断点/trace 台账/session.close）在 debug-tool-service；
+    // 公开 sessions.close / SerialLogService.close 不得直接关掉 DebugSession 绕过清理并留 busy 脏状态。
+    if (entry.role === CHANNEL_ROLE.DEBUG) {
+      throw new SerialSessionError(
+        'session/validation-failed',
+        'Debug channel cannot be closed by sessions.close; close it with debug_session action=close',
+        { reason: 'debug-close-use-debug-session' },
+      );
+    }
     const { role, session } = entry;
 
     const from = this.#beginClosing(sessionId);
@@ -2216,9 +2270,13 @@ export class SerialLogService {
    */
   subscribe(sessionId, listener, { scope } = {}) {
     // A stream is a session's data, so it is scoped like every other read.
-    const session = this.#registry.session(sessionId, { scope: requireScope(scope) });
+    const entry = this.#registry.get(sessionId, { scope: requireScope(scope) });
+    const session = entry?.session ?? null;
     if (session === null) {
       throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
+    }
+    if (typeof session.subscribe !== 'function') {
+      throw new SerialSessionError('session/validation-failed', `Channel role ${entry.role} does not expose a line stream`, { reason: 'channel-has-no-stream' });
     }
     return session.subscribe(listener);
   }
@@ -2234,9 +2292,13 @@ export class SerialLogService {
    */
   async write(sessionId, data, { scope, source = 'human' } = {}) {
     const resolved = requireScope(scope);
-    const session = this.#registry.session(sessionId, { scope: resolved });
+    const entry = this.#registry.get(sessionId, { scope: resolved });
+    const session = entry?.session ?? null;
     if (session === null) {
       throw new SerialSessionError('session/not-found', `No active session ${sessionId}`);
+    }
+    if (entry.role !== CHANNEL_ROLE.SERIAL && entry.role !== CHANNEL_ROLE.SSH) {
+      throw new SerialSessionError('session/validation-failed', `Channel role ${entry.role} does not accept byte write`, { reason: 'channel-has-no-stream' });
     }
     // P1-3：入队前先判离线，再锁定这一代连接；出队时 Session 再核一次 generation，
     // 旧连接上的积压写入绝不会跨连接重放到新 transport。

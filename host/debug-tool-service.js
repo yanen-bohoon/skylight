@@ -48,11 +48,21 @@ import {
   debugControlActionProblem,
   debugControlValue,
   debugFiveToolActionProblem,
-  debugError,
-  debugOk,
+  debugError as rawDebugError,
+  debugOk as rawDebugOk,
   memoryRangeProblem,
   registerNameHasSideEffect,
 } from './debug-tools-contract.js';
+
+function debugEnvelopeError(code, message, options) {
+  return debugEnvelopeAxes(rawDebugError(code, message, options));
+}
+function debugEnvelopeOk(value, extra) {
+  const body = rawDebugOk(value, extra);
+  // 顶层显式 outcome 由业务点给定（若业务已算）则保留；否则按 debugOk 推 succeeded。
+  return { ...body, executed: true, outcome: 'succeeded', verification: body.verification ?? 'skipped' };
+}
+
 import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-math.js';
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
 import { evaluateGrant, findGrant, isCleanupGrant, loadGrants } from './debug-grants.js';
@@ -66,6 +76,37 @@ const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? va
 const jsonBytesOf = (value) => {
   try { return Buffer.byteLength(JSON.stringify(value), 'utf8'); } catch { return 256; }
 };
+
+const DEBUG_UNCERTAIN_CODES = new Set(['state_unknown', 'restore_failed', 'timeout', 'outcome_unknown', 'device/outcome-unknown']);
+
+/**
+ * G4：debug 五工具信封在保留 error.executed / value 结构的同时，补齐顶层四轴字段
+ * （executed / outcome / verification），供 Operation 结果与外部消费者直接读取。
+ * - state_unknown / timeout / outcome_unknown / device:outcome-unknown / 执行后 executed 未知 → outcome:'unknown'；
+ * - 预检/校验/授权阶段 executed:false 的明确拒绝 → outcome:'not-executed'；
+ * - 其余失败 → outcome:'failed'；成功 → outcome:'succeeded'。
+ */
+function debugEnvelopeAxes(result) {
+  if (result === null || typeof result !== 'object') return result;
+  const code = typeof result.error?.code === 'string' ? result.error.code : '';
+  const explicitExecuted = typeof result.executed === 'boolean'
+    ? result.executed
+    : (typeof result.error?.executed === 'boolean' ? result.error.executed : null);
+  const explicitOutcome = typeof result.outcome === 'string' ? result.outcome : null;
+  const uncertain = explicitOutcome === 'unknown' || DEBUG_UNCERTAIN_CODES.has(code);
+  let outcome;
+  if (explicitOutcome !== null) outcome = explicitOutcome;
+  else if (uncertain) outcome = 'unknown';
+  else if (result.cancelled === true || code === 'cancelled') outcome = 'not-executed';
+  else if (explicitExecuted === false && !uncertain) outcome = 'not-executed';
+  else outcome = 'failed';
+  return {
+    ...result,
+    executed: explicitExecuted,
+    outcome,
+    verification: result.verification ?? (outcome === 'unknown' ? 'unknown' : (explicitExecuted ? 'unknown' : 'skipped')),
+  };
+}
 
 /** 可信客户端主体键：验证后的 token clientId（项目令牌）或 root 身份；不读请求体自报身份。 */
 function principalKeyOf(ctx) {
@@ -129,7 +170,7 @@ function mapFailure(result, {
   if (result?.timeout === true || result?.error?.code === 'session/aborted') {
     code = details.restore === 'unverified' ? 'restore_failed' : (result?.timeout === true ? 'timeout' : 'cancelled');
   }
-  return debugError(code, result?.error?.message ?? 'debug operation failed', {
+  return debugEnvelopeError(code, result?.error?.message ?? 'debug operation failed', {
     stage: stageOf(details, stage ?? 'operation'),
     executed: executed === true || details.executed === true,
     retryable: code === 'busy' || code === 'timeout' || code === 'cancelled',
@@ -152,7 +193,7 @@ function unknownKeyProblem(params, allowed) {
 /** 逐 action 校验失败 → 统一 debugError（与 mcp-face 工具层同一张表、同一 reason）。 */
 function controlProblemFailure(problem, toolName = 'debug_control') {
   const unsupported = problem.code === 'unsupported';
-  return debugError(problem.code, problem.message, {
+  return debugEnvelopeError(problem.code, problem.message, {
     stage: unsupported ? 'preflight' : 'validate',
     ...(unsupported ? { executed: false } : {}),
     details: {
@@ -440,7 +481,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 }
 
 
-  const disabledFailure = () => debugError('unsupported', '真实调试默认关闭', {
+  const disabledFailure = () => debugEnvelopeError('unsupported', '真实调试默认关闭', {
     stage: 'preflight',
     executed: false,
     retryable: false,
@@ -458,7 +499,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (scope === null || scope.level !== 'project' || requested === null || scope.projectKey !== requested) {
       return {
-        failure: debugError('permission_denied', '需要与令牌一致的项目作用域与 project 参数', {
+        failure: debugEnvelopeError('permission_denied', '需要与令牌一致的项目作用域与 project 参数', {
           stage: 'authorize',
           executed: false,
           details: { reason: 'scope-mismatch' },
@@ -658,7 +699,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function reconcileLedgerEntry(entry, id) {
-    return debugError('state_unknown', `请求 ${id} 在进程重启/上一实例中未确认，需先对账，不自动重放`, {
+    return debugEnvelopeError('state_unknown', `请求 ${id} 在进程重启/上一实例中未确认，需先对账，不自动重放`, {
       stage: 'operation',
       executed: true,
       retryable: false,
@@ -782,15 +823,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function idempotent({ ctx, projectKey, targetKey = 'default', requestId, action, params, run }) {
     const id = textOf(requestId);
     if (id === null) {
-      return debugError('invalid_argument', '有副作用的动作必须提供 requestId', {
+      return debugEnvelopeError('invalid_argument', '有副作用的动作必须提供 requestId', {
         stage: 'validate',
         details: { reason: 'request-id-required', action },
       });
     }
-    if (disposing) return debugError('busy', 'Host closing', { executed: false });
+    if (disposing) return debugEnvelopeError('busy', 'Host closing', { executed: false });
     acquireLedger();
     if (ledgerLoadError !== null) {
-      return debugError('state_unknown', '幂等台账不可读，拒绝在未对账情况下执行有副作用操作', {
+      return debugEnvelopeError('state_unknown', '幂等台账不可读，拒绝在未对账情况下执行有副作用操作', {
         stage: 'operation',
         executed: false,
         retryable: false,
@@ -810,7 +851,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const existing = requestCache.get(key);
     if (existing !== undefined) {
       if (existing.digest !== digest) {
-        return debugError('request_conflict', '同一 requestId 已被不同参数使用', {
+        return debugEnvelopeError('request_conflict', '同一 requestId 已被不同参数使用', {
           stage: 'validate',
           executed: existing.state === 'done',
           reference: existing.operationId ?? null,
@@ -818,7 +859,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
       }
       if (existing.state === 'running') {
-        return debugError('busy', '同一 requestId 的操作仍在进行中', {
+        return debugEnvelopeError('busy', '同一 requestId 的操作仍在进行中', {
           stage: 'operation',
           executed: true,
           retryable: true,
@@ -831,7 +872,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const ledgerEntry = ledgerEntries.get(key) ?? null;
     if (ledgerEntry !== null) {
       if (ledgerEntry.digest !== digest) {
-        return debugError('request_conflict', '同一 requestId 已被不同参数使用', {
+        return debugEnvelopeError('request_conflict', '同一 requestId 已被不同参数使用', {
           stage: 'validate',
           executed: true,
           reference: ledgerEntry.operationId ?? null,
@@ -841,7 +882,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return reconcileLedgerEntry(ledgerEntry, id);
     }
     if (unresolvedAfterRestart.has(restartKey(projectKey, String(targetKey), id))) {
-      return debugError('state_unknown', '上次 Host 有同项目、设备和请求号的未决操作，请先对账', {
+      return debugEnvelopeError('state_unknown', '上次 Host 有同项目、设备和请求号的未决操作，请先对账', {
         stage: 'operation', executed: false, retryable: false,
         details: { reason: 'operation-reconciliation-required', requestId: id },
       });
@@ -861,7 +902,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (registered.ok !== true) {
       requestCache.delete(key);
       ledgerEntries.delete(key);
-      return debugError('state_unknown', '幂等台账无法持久化，拒绝在未登记情况下执行有副作用操作', {
+      return debugEnvelopeError('state_unknown', '幂等台账无法持久化，拒绝在未登记情况下执行有副作用操作', {
         stage: 'operation',
         executed: false,
         retryable: false,
@@ -886,7 +927,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     try {
       result = await run();
     } catch (error) {
-      result = debugError('state_unknown', `调试操作异常：${error?.message ?? error}`, {
+      result = debugEnvelopeError('state_unknown', `调试操作异常：${error?.message ?? error}`, {
         stage: 'operation', executed: true, reference: operationId ?? null,
         details: { reason: 'operation-threw', error: error?.message ?? String(error) },
       });
@@ -958,7 +999,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function closingProblem(record) {
     if (record?.closing !== true && record?.session?.state !== 'closing') return null;
-    return debugError('stale_session', '会话正在关闭，不接受新命令', {
+    return debugEnvelopeError('stale_session', '会话正在关闭，不接受新命令', {
       stage: 'validate', executed: false,
       details: { reason: 'session-closing', sessionId: record?.session?.sessionId ?? null },
     });
@@ -1015,20 +1056,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (closing !== null && !allowDuringClosing) return closing;
     if (record.session.state !== 'open') {
       if (!allowDuringClosing) {
-        return debugError('stale_session', '会话不在 open 状态，不接受新命令', {
+        return debugEnvelopeError('stale_session', '会话不在 open 状态，不接受新命令', {
           stage: 'validate', executed: false,
           details: { reason: record.session.state === 'isolated' ? 'session-isolated' : 'session-closed', sessionId: record.session.sessionId },
         });
       }
       // close 收尾阶段若会话已进入 isolated，不要再向已关闭/隔离会话派发清理命令。
-      return debugError('stale_session', '会话已非 open 状态，跳过关闭清理命令', {
+      return debugEnvelopeError('stale_session', '会话已非 open 状态，跳过关闭清理命令', {
         stage: 'close', executed: false,
         details: { reason: 'session-closing', sessionId: record.session.sessionId },
       });
     }
     const lockProblem = registryIdentityProblem(record);
     if (lockProblem !== null) {
-      return debugError('stale_session', '调试通道身份/代次已变化，命令已拒绝', {
+      return debugEnvelopeError('stale_session', '调试通道身份/代次已变化，命令已拒绝', {
         stage: 'validate', executed: false,
         details: { reason: lockProblem, sessionId: record.session.sessionId, expectedGeneration: record.generation },
       });
@@ -1173,31 +1214,31 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function recordOf(params, scope) {
     const id = textOf(params?.devSessionId);
     if (id === null) {
-      return { failure: debugError('invalid_argument', 'devSessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'devSessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
     }
     const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
     if (record === null) {
-      return { failure: debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found', sessionId: id } }) };
+      return { failure: debugEnvelopeError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found', sessionId: id } }) };
     }
     if (record.projectKey !== scope.projectKey) {
-      return { failure: debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } }) };
+      return { failure: debugEnvelopeError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } }) };
     }
     if (params.generation !== undefined && params.generation !== record.generation) {
       return {
-        failure: debugError('stale_session', '代次不匹配，旧现场已失效', {
+        failure: debugEnvelopeError('stale_session', '代次不匹配，旧现场已失效', {
           stage: 'validate',
           details: { reason: 'generation-mismatch', expected: record.generation, received: params.generation },
         }),
       };
     }
     if (record.session.state === 'closed' && sessions.has(id)) {
-      return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed', sessionId: id } }) };
+      return { failure: debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed', sessionId: id } }) };
     }
     if (sessions.has(id)) {
       const registryProblem = registryIdentityProblem(record);
       if (registryProblem !== null) {
         return {
-          failure: debugError('stale_session', '调试通道身份/代次已变化，旧现场已失效', {
+          failure: debugEnvelopeError('stale_session', '调试通道身份/代次已变化，旧现场已失效', {
             stage: 'validate',
             details: { reason: registryProblem, sessionId: id, expectedGeneration: record.generation },
           }),
@@ -1717,7 +1758,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   async function actionProbes(ctx, params, scope) {
     const unknown = unknownKeyProblem(params, []);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    if (unknown !== null) return debugEnvelopeError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
     const base = {
       source: 'system-enumeration',
       touchedHardware: false,
@@ -1730,7 +1771,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
     if (!active) {
       // ① 调试门未启用：不调用枚举器（含注入/默认枚举），明确“未枚举”，不能读成无探针。
-      return debugOk({
+      return debugEnvelopeOk({
         ...base,
         probes: [],
         unenumerated: 'debug-disabled',
@@ -1778,7 +1819,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       reason = failed ? 'enumeration-failed' : 'no-debug-probe-enumerated';
     }
     const stateMeaning = DEBUG_PROBE_ENUMERATION_STATES[state].meaning;
-    return debugOk({
+    return debugEnvelopeOk({
       ...base,
       probes: authorized,
       unenumerated: state === 'connectable' ? null : reason,
@@ -1810,10 +1851,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = fiveToolProblemOf('debug_session', { action: 'open', ...params });
     if (problem !== null) return problem;
     if (textOf(params.profileRef) !== 'esp32s3') {
-      return debugError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
+      return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
     }
     if (params.grantRef !== undefined && textOf(params.grantRef) === null) {
-      return debugError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
+      return debugEnvelopeError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
     }
     return null;
   }
@@ -1862,7 +1903,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const matches = list.filter((entry) => textOf(entry?.probeRef) === probeRef);
     if (matches.length === 0) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-ref-not-found', probeRef, enumerated: list.length },
         }),
@@ -1870,7 +1911,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (matches.length > 1) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 匹配到多个候选探针，目标不唯一`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 匹配到多个候选探针，目标不唯一`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-ref-ambiguous', probeRef, candidates: matches.length },
         }),
@@ -1879,7 +1920,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const probe = matches[0];
     if (probe.present === false) {
       return {
-        failure: debugError('disconnected', `probeRef ${probeRef} 当前不在线`, {
+        failure: debugEnvelopeError('disconnected', `probeRef ${probeRef} 当前不在线`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-absent', probeRef },
         }),
@@ -1888,7 +1929,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const mac = probeMacOf(probe);
     if (mac === null) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-identity-unverified', probeRef },
         }),
@@ -1896,7 +1937,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (mac !== target.mac) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 指向探针 ${mac} 与 deviceRef ${target.mac} 不一致`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 指向探针 ${mac} 与 deviceRef ${target.mac} 不一致`, {
           stage: 'authorize', executed: false,
           details: { reason: 'device-mismatch', expected: target.deviceId, actual: `esp32s3:${mac}`, probeRef, probeMac: mac },
         }),
@@ -1905,7 +1946,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const sameTarget = list.filter((entry) => probeMacOf(entry) === target.mac);
     if (sameTarget.length > 1) {
       return {
-        failure: debugError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
+        failure: debugEnvelopeError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
           stage: 'preflight', executed: false,
           details: { reason: 'target-ambiguous', deviceId: target.deviceId, candidates: sameTarget.map((entry) => textOf(entry?.probeRef)) },
         }),
@@ -1985,7 +2026,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (evaluation.ok !== true) {
       recordAudit(ctx, auditAction, 'blocked', 'permission_denied', auditDetails);
       return {
-        failure: debugError('permission_denied', `动作 ${action} 需要有效 grantRef`, {
+        failure: debugEnvelopeError('permission_denied', `动作 ${action} 需要有效 grantRef`, {
           stage: 'authorize',
           executed: false,
           details: {
@@ -2016,7 +2057,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // 同设备/同探针锁必须在 adapter/spawn 之前：并发两个 open 都看到 sessions.size=0
     // 时会各自建适配器，第二个 OpenOCD 就开了。opening 只保护 open 的构造阶段。
     if (opening !== null) {
-      return debugError('busy', '已有 open 在途；同设备/同探针不能并发启动第二个 OpenOCD', {
+      return debugEnvelopeError('busy', '已有 open 在途；同设备/同探针不能并发启动第二个 OpenOCD', {
         stage: 'preflight',
         retryable: true,
         details: { reason: 'open-in-flight', requestId: opening.requestId },
@@ -2042,14 +2083,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   async function openSession(ctx, params, scope) {
     if (sessions.size > 0) {
-      return debugError('busy', '已有活跃调试会话；一个 Host 同时只开一个探针会话', {
+      return debugEnvelopeError('busy', '已有活跃调试会话；一个 Host 同时只开一个探针会话', {
         stage: 'preflight',
         details: { reason: 'session-limit', maxSessions: DEBUG_LIMITS.maxSessions },
       });
     }
     const target = parseDeviceRefOf(params.deviceRef);
     if (target === null) {
-      return debugError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
+      return debugEnvelopeError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
         stage: 'validate', executed: false,
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
@@ -2086,7 +2127,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           reason: 'elf-ref-not-found', stage: 'preflight', requestId: params.requestId,
           ...elfRef === null ? {} : { elfRef },
         });
-        return debugError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
+        return debugEnvelopeError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
           stage: 'preflight', executed: false, details: { reason: 'elf-ref-not-found' },
         });
       }
@@ -2110,7 +2151,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           },
         };
       } catch (error) {
-        return debugError('unsupported', `ELF 无法解析：${error?.message ?? error}`, {
+        return debugEnvelopeError('unsupported', `ELF 无法解析：${error?.message ?? error}`, {
           stage: 'preflight',
           executed: false,
           details: { reason: 'elf-invalid', elfRef },
@@ -2148,13 +2189,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         stage: 'preflight',
         requestId: params.requestId,
       });
-      return debugError('unsupported', `调试适配器创建失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('unsupported', `调试适配器创建失败：${error?.message ?? error}`, {
         stage: 'preflight',
         details: { reason: 'adapter-create-failed' },
       });
     }
     if (adapter === null || typeof adapter.request !== 'function' || typeof adapter.close !== 'function') {
-      return debugError('unsupported', '调试适配器接口不完整', { stage: 'preflight', details: { reason: 'adapter-invalid' } });
+      return debugEnvelopeError('unsupported', '调试适配器接口不完整', { stage: 'preflight', details: { reason: 'adapter-invalid' } });
     }
     let session;
     try {
@@ -2169,7 +2210,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     } catch (error) {
       await adapter.close().catch(() => {});
-      return debugError('unsupported', `调试会话创建失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('unsupported', `调试会话创建失败：${error?.message ?? error}`, {
         stage: 'preflight',
         details: { reason: 'session-create-failed' },
       });
@@ -2195,7 +2236,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const deviceId = mac === null ? null : `esp32s3:${mac.toUpperCase()}`;
     if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
       await session.close({ reason: 'evidence-invalid' }).catch(() => {});
-      return debugError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
+      return debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
         stage: 'connect',
         executed: true,
         details: { reason: 'open-evidence-invalid' },
@@ -2204,7 +2245,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const expectedDevice = target.deviceId;
     if (expectedDevice !== deviceId || mac.toUpperCase() !== probe.mac) {
       await session.close({ reason: 'device-mismatch' }).catch(() => {});
-      return debugError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
+      return debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
         details: {
@@ -2218,7 +2259,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       registered = registerDevice(scope, evidence, deviceId);
     } catch (error) {
       await session.close({ reason: 'register-failed' }).catch(() => {});
-      return debugError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'device-register-failed' },
@@ -2233,7 +2274,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       run = devices.createRun({ scope, deviceId, bootEpoch: 0, startedAt: now(), now: now() });
     } catch (error) {
       await session.close({ reason: 'run-create-failed' }).catch(() => {});
-      return debugError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'run-create-failed' },
@@ -2307,7 +2348,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (!channelRegistration.ok) {
       await session.close({ reason: 'registry-rejected' }).catch(() => {});
       completeRunSafe(record, 'failed');
-      return debugError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
+      return debugEnvelopeError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'channel-registration-rejected', sessionId, generation },
@@ -2343,7 +2384,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       reason: 'open',
       ...grantUsed(auth.grant, params.grantRef),
     });
-    return debugOk({
+    return debugEnvelopeOk({
       operationId,
       status: 'succeeded',
       session: sessionValue(record),
@@ -2426,7 +2467,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
     if (endpoint.binding !== 'confirmed') {
       return {
-        failure: debugError('permission_denied', 'USB-JTAG 端点没有与设备身份形成确定绑定', {
+        failure: debugEnvelopeError('permission_denied', 'USB-JTAG 端点没有与设备身份形成确定绑定', {
           stage: 'connect',
           executed: true,
           details: { reason: 'binding-not-confirmed', deviceId, endpointId: endpoint.endpointId, binding: endpoint.binding },
@@ -2447,7 +2488,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     } catch (error) {
       return {
-        failure: debugError('stale_session', `控制权复核失败：${error?.message ?? error}`, {
+        failure: debugEnvelopeError('stale_session', `控制权复核失败：${error?.message ?? error}`, {
           stage: 'connect',
           executed: true,
           details: { reason: 'control-failed' },
@@ -2464,7 +2505,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) {
-      return debugError('stale_session', '会话已关闭', {
+      return debugEnvelopeError('stale_session', '会话已关闭', {
         stage: 'validate',
         details: { reason: 'session-closed', sessionId: record.session.sessionId, closedAt: record.closedAt ?? null },
       });
@@ -2475,7 +2516,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (params.refresh === true) {
       if (!active) return disabledFailure();
       if (record.session.state !== 'open') {
-        return debugError('stale_session', '会话不在 open 状态，不能刷新', { stage: 'validate', details: { reason: 'session-not-open' } });
+        return debugEnvelopeError('stale_session', '会话不在 open 状态，不能刷新', { stage: 'validate', details: { reason: 'session-not-open' } });
       }
       // N5：state(refresh:true) 与 run 前的 state/targets 复核一样纳入 DebugSession 单在途、
       // 取消与计数统计；关闭并发时由 executeSessionCommand 的同步守卫拒绝，不产生孤儿请求。
@@ -2505,7 +2546,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       deviceId: record.deviceId,
       reason: refreshed ? 'state-refresh' : 'state-cached',
     });
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'state',
       session: sessionValue(record),
       observedAt,
@@ -2544,7 +2585,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (found.failure !== undefined) return found.failure;
       record = found.record;
     }
-    return debugOk(capabilityTable({ measured: record !== null, record }));
+    return debugEnvelopeOk(capabilityTable({ measured: record !== null, record }));
   }
 
   function stopTrace(trace, reason) {
@@ -2579,10 +2620,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (problem !== null) return problem;
     const id = textOf(params.devSessionId);
     const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
-    if (record === null) return debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
-    if (record.projectKey !== scope.projectKey) return debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
+    if (record === null) return debugEnvelopeError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
+    if (record.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
     if (params.generation !== undefined && params.generation !== record.generation) {
-      return debugError('stale_session', '代次不匹配', { stage: 'validate', details: { reason: 'generation-mismatch' } });
+      return debugEnvelopeError('stale_session', '代次不匹配', { stage: 'validate', details: { reason: 'generation-mismatch' } });
     }
     // 并发 close：入口同步标 closing 并共享同一清理 Promise；所有调用得到同一份已核验结论。
     if (record.closePromise !== null && sessions.has(id)) return record.closePromise;
@@ -2590,7 +2631,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (record.closeOutcome !== null && record.closeOutcome !== undefined) {
         const prior = record.closeOutcome;
         if (prior.ok === true) {
-          return debugOk({ ...prior.value, closed: true, alreadyClosed: true });
+          return debugEnvelopeOk({ ...prior.value, closed: true, alreadyClosed: true });
         }
         return {
           ...prior,
@@ -2600,7 +2641,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       if (record.session.state === 'isolated') {
         const summary = record.session.summary();
-        return debugError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
+        return debugEnvelopeError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
           stage: 'close',
           executed: true,
           reference: id,
@@ -2614,7 +2655,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           finalCores: coresOf(record),
         });
       }
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'close',
         closed: true,
         alreadyClosed: true,
@@ -2812,7 +2853,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         sessionId: id, runId: record.runId, deviceId: record.deviceId, reason: 'debug-register-cleanup-failed',
       });
       mark(record, 'debug.session.close', 'failed', operationId);
-      const failureResult = debugError('state_unknown', `会话关闭但清理未完成核验（${cleanupErrors.length} 项）`, {
+      const failureResult = debugEnvelopeError('state_unknown', `会话关闭但清理未完成核验（${cleanupErrors.length} 项）`, {
         stage: 'close', executed: true, reference: id,
         details: {
           reason: 'debug-register-cleanup-failed',
@@ -2844,7 +2885,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         sessionId: id, runId: record.runId, deviceId: record.deviceId, reason: closed?.reason ?? 'close-failed',
       });
       mark(record, 'debug.session.close', 'failed', operationId);
-      const failureResult = debugError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
+      const failureResult = debugEnvelopeError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
         stage: 'close',
         executed: true,
         reference: id,
@@ -2881,7 +2922,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       reason: 'close',
     });
     mark(record, 'debug.session.close', 'succeeded', operationId);
-    const okResult = debugOk({
+    const okResult = debugEnvelopeOk({
       action: 'close',
       closed: true,
       alreadyClosed: false,
@@ -2956,13 +2997,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function snapshotProblem(snapshot, projectKey) {
     if (snapshot === null || snapshot === undefined) {
-      return debugError('expired', '快照不存在或已被淘汰', { stage: 'validate', details: { reason: 'snapshot-not-found' } });
+      return debugEnvelopeError('expired', '快照不存在或已被淘汰', { stage: 'validate', details: { reason: 'snapshot-not-found' } });
     }
     if (snapshot.projectKey !== projectKey) {
-      return debugError('permission_denied', '快照不属于当前项目', { stage: 'authorize', details: { reason: 'snapshot-project-mismatch' } });
+      return debugEnvelopeError('permission_denied', '快照不属于当前项目', { stage: 'authorize', details: { reason: 'snapshot-project-mismatch' } });
     }
     if (now() > snapshot.expiresAt) {
-      return debugError('expired', '快照已过期', { stage: 'validate', details: { reason: 'snapshot-expired', snapshotId: snapshot.snapshotId } });
+      return debugEnvelopeError('expired', '快照已过期', { stage: 'validate', details: { reason: 'snapshot-expired', snapshotId: snapshot.snapshotId } });
     }
     return null;
   }
@@ -3143,26 +3184,26 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function normalizeItems(items) {
-    if (!Array.isArray(items) || items.length === 0) return { failure: debugError('invalid_argument', 'items 必须是非空数组', { stage: 'validate', details: { reason: 'items-required' } }) };
-    if (items.length > DEBUG_LIMITS.maxItems) return { failure: debugError('invalid_argument', `items 最多 ${DEBUG_LIMITS.maxItems} 项`, { stage: 'validate', details: { reason: 'items-limit' } }) };
+    if (!Array.isArray(items) || items.length === 0) return { failure: debugEnvelopeError('invalid_argument', 'items 必须是非空数组', { stage: 'validate', details: { reason: 'items-required' } }) };
+    if (items.length > DEBUG_LIMITS.maxItems) return { failure: debugEnvelopeError('invalid_argument', `items 最多 ${DEBUG_LIMITS.maxItems} 项`, { stage: 'validate', details: { reason: 'items-limit' } }) };
     const normalized = [];
     for (const item of items) {
       if (!isPlainObject(item) || typeof item.kind !== 'string') {
-        return { failure: debugError('invalid_argument', '每个 item 必须是带 kind 的对象', { stage: 'validate', details: { reason: 'item-shape' } }) };
+        return { failure: debugEnvelopeError('invalid_argument', '每个 item 必须是带 kind 的对象', { stage: 'validate', details: { reason: 'item-shape' } }) };
       }
       if (item.kind === 'registers' || item.kind === 'fault') {
         const names = item.kind === 'fault'
           ? ['epc1', 'exccause', 'excvaddr']
           : (Array.isArray(item.names) ? item.names : []);
         if (names.length === 0 || names.length > DEBUG_LIMITS.maxRegistersPerItem) {
-          return { failure: debugError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
         }
         for (const name of names) {
           if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
-            return { failure: debugError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
+            return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
           }
           if (registerNameHasSideEffect(name)) {
-            return { failure: debugError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
+            return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
         }
         normalized.push({ kind: item.kind, core: Number.isInteger(item.core) ? item.core : 0, names });
@@ -3171,7 +3212,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (item.kind === 'memory') {
         const problem = memoryRangeProblem(item.address, item.length);
         if (problem !== null) {
-          return { failure: debugError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: item.address, length: item.length, problem } }) };
+          return { failure: debugEnvelopeError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: item.address, length: item.length, problem } }) };
         }
         normalized.push({ kind: 'memory', core: Number.isInteger(item.core) ? item.core : 0, address: item.address, length: item.length });
         continue;
@@ -3179,21 +3220,21 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (item.kind === 'stack') {
         const depth = Number.isInteger(item.depth) ? item.depth : 8;
         if (depth < 1 || depth > 16) {
-          return { failure: debugError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
         }
         normalized.push({ kind: 'stack', core: Number.isInteger(item.core) ? item.core : 0, depth });
         continue;
       }
       if (item.kind === 'variable' || item.kind === 'tasks') {
         const frame = Number.isInteger(item.frame) ? item.frame : 0;
-        if (frame < 0 || frame > 16) return { failure: debugError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
+        if (frame < 0 || frame > 16) return { failure: debugEnvelopeError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
         if (item.kind === 'variable' && textOf(item.name) === null) {
-          return { failure: debugError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
         }
         normalized.push({ kind: item.kind, core: Number.isInteger(item.core) ? item.core : 0, name: textOf(item.name), frame });
         continue;
       }
-      return { failure: debugError('unsupported', `不支持的读取类型 ${item.kind}`, { stage: 'preflight', details: { reason: 'item-kind-unsupported', kind: item.kind } }) };
+      return { failure: debugEnvelopeError('unsupported', `不支持的读取类型 ${item.kind}`, { stage: 'preflight', details: { reason: 'item-kind-unsupported', kind: item.kind } }) };
     }
     return { items: normalized };
   }
@@ -3293,7 +3334,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const snapshotId = textOf(params.snapshotId);
     if (snapshotId !== null) {
       if (params.devSessionId !== undefined || params.live === true) {
-        return debugError('invalid_argument', 'snapshotId 与 sessionId/live 只能二选一', { stage: 'validate', details: { reason: 'read-source-ambiguous' } });
+        return debugEnvelopeError('invalid_argument', 'snapshotId 与 sessionId/live 只能二选一', { stage: 'validate', details: { reason: 'read-source-ambiguous' } });
       }
       const snapshot = snapshots.get(snapshotId) ?? null;
       const problem = snapshotProblem(snapshot, scope.projectKey);
@@ -3310,7 +3351,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const ownerRecord = sessions.get(snapshot.sessionId) ?? closedSessions.get(snapshot.sessionId) ?? null;
       const currentRunId = ownerRecord?.runId ?? null;
       const staleRun = currentRunId !== null && currentRunId !== snapshot.runId;
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'read',
         source: 'snapshot',
         snapshotId,
@@ -3332,14 +3373,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
     const inspectClosing = closingProblem(record);
     if (inspectClosing !== null) return inspectClosing;
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配，停止现场已变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配，停止现场已变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_inspect,
@@ -3423,7 +3464,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       reason: 'live-read',
       ...grantUsed(auth.grant, params.grantRef),
     });
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'read',
       source: 'live',
       sessionId: record.session.sessionId,
@@ -3441,10 +3482,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function normalizeInclude(params, record) {
     if (!Array.isArray(params.include) || params.include.length === 0) {
-      return { failure: debugError('invalid_argument', 'capture 需要非空 include', { stage: 'validate', details: { reason: 'include-required' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'capture 需要非空 include', { stage: 'validate', details: { reason: 'include-required' } }) };
     }
     if (params.include.length > DEBUG_LIMITS.maxCaptureItems) {
-      return { failure: debugError('invalid_argument', 'include 项过多', { stage: 'validate', details: { reason: 'include-limit' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'include 项过多', { stage: 'validate', details: { reason: 'include-limit' } }) };
     }
     const registers = new Set();
     const memory = [];
@@ -3458,19 +3499,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
     for (const entry of params.include) {
       if (!isPlainObject(entry) || typeof entry.kind !== 'string') {
-        return { failure: debugError('invalid_argument', 'include 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'include-shape' } }) };
+        return { failure: debugEnvelopeError('invalid_argument', 'include 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'include-shape' } }) };
       }
       const required = entry.required === true;
       if (entry.kind === 'registers' || entry.kind === 'fault') {
         const names = entry.kind === 'fault' ? ['epc1', 'exccause', 'excvaddr'] : (Array.isArray(entry.names) ? entry.names : ['pc', 'ps', 'a1']);
         for (const name of names) {
           if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
-            if (required) return { failure: debugError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
+            if (required) return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
             optional.push({ kind: 'register', name, reason: 'register-unsupported' });
             continue;
           }
           if (registerNameHasSideEffect(name)) {
-            return { failure: debugError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
+            return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
           registers.add(name);
         }
@@ -3479,7 +3520,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (entry.kind === 'memory') {
         const problem = memoryRangeProblem(entry.address, entry.length);
         if (problem !== null) {
-          return { failure: debugError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: entry.address, length: entry.length, problem } }) };
+          return { failure: debugEnvelopeError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: entry.address, length: entry.length, problem } }) };
         }
         totalBytes += entry.length;
         addMemory({ address: entry.address, length: entry.length });
@@ -3487,7 +3528,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       if (entry.kind === 'stack') {
         const depth = Number.isInteger(entry.depth) ? entry.depth : 8;
-        if (depth < 1 || depth > 16) return { failure: debugError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
+        if (depth < 1 || depth > 16) return { failure: debugEnvelopeError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
         stackDepth = depth;
         totalBytes += depth * 4;
         continue;
@@ -3495,17 +3536,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (entry.kind === 'variable' || entry.kind === 'tasks') {
         const frame = Number.isInteger(entry.frame) ? entry.frame : 0;
         if (frame < 0 || frame > 16) {
-          return { failure: debugError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
         }
         if (entry.kind === 'variable' && textOf(entry.name) === null) {
-          return { failure: debugError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
         }
         const resolved = resolveSymbolRead(record, entry.kind, { name: entry.name, frame });
         if (resolved.ok !== true) {
           if (required) {
             const code = resolved.reason === 'unsafe-memory' ? 'unsafe_read' : 'unsupported';
             return {
-              failure: debugError(code, `${entry.kind} 无法在暂停前解析：${resolved.reason}`, {
+              failure: debugEnvelopeError(code, `${entry.kind} 无法在暂停前解析：${resolved.reason}`, {
                 stage: 'preflight',
                 details: { reason: resolved.reason, kind: entry.kind, ...textOf(entry.name) === null ? {} : { name: entry.name }, ...resolved.detail ? { detail: resolved.detail } : {} },
                 next: resolved.suggestion ?? null,
@@ -3527,13 +3568,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         else tasks.push(resolved.metadata);
         continue;
       }
-      return { failure: debugError('unsupported', `不支持的采集类型 ${entry.kind}`, { stage: 'preflight', details: { reason: 'include-kind-unsupported', kind: entry.kind } }) };
+      return { failure: debugEnvelopeError('unsupported', `不支持的采集类型 ${entry.kind}`, { stage: 'preflight', details: { reason: 'include-kind-unsupported', kind: entry.kind } }) };
     }
     if (totalBytes > DEBUG_LIMITS.maxCaptureBytes) {
-      return { failure: debugError('invalid_argument', `采集预算超限（${totalBytes} > ${DEBUG_LIMITS.maxCaptureBytes} 字节）`, { stage: 'validate', details: { reason: 'capture-budget' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', `采集预算超限（${totalBytes} > ${DEBUG_LIMITS.maxCaptureBytes} 字节）`, { stage: 'validate', details: { reason: 'capture-budget' } }) };
     }
     if (registers.size === 0) {
-      return { failure: debugError('invalid_argument', 'capture 至少需要一组寄存器', { stage: 'validate', details: { reason: 'registers-required' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'capture 至少需要一组寄存器', { stage: 'validate', details: { reason: 'registers-required' } }) };
     }
     const memoryBytes = memory.reduce((sum, block) => sum + block.length, 0);
     const requiredItems = registers.size + memory.length + (stackDepth === null ? 0 : 1);
@@ -3561,16 +3602,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   async function captureValidated(ctx, params, scope, record) {
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const captureClosing = closingProblem(record);
     if (captureClosing !== null) return captureClosing;
     if (!active) return disabledFailure();
     const core = debugControlValue('capture', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
     const resume = debugControlValue('capture', params, 'resume');
     const auth = requireGrant(ctx, params, scope, {
@@ -3591,7 +3632,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const maxBytes = debugControlValue('capture', params, 'maxBytes');
     // S4：实际传入的 maxItems/maxBytes 在暂停前核对；必需项本身就超限时直接拒绝，不 halt。
     if (plan.requiredItems > maxItems || plan.requiredBytes > maxBytes) {
-      return debugError('invalid_argument', `capture 预算不足：必需 ${plan.requiredItems} 项/${plan.requiredBytes} 字节，超过 maxItems=${maxItems}/maxBytes=${maxBytes}`, {
+      return debugEnvelopeError('invalid_argument', `capture 预算不足：必需 ${plan.requiredItems} 项/${plan.requiredBytes} 字节，超过 maxItems=${maxItems}/maxBytes=${maxBytes}`, {
         stage: 'preflight', executed: false,
         details: {
           reason: 'capture-budget-exceeded',
@@ -3618,10 +3659,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   async function captureNow(ctx, params, scope, record, plan, maxPauseMs, grant, budget = {}) {
     const operationId = textOf(ctx?.operationId);
-    if (record.session.state !== 'open') return debugError('stale_session', '会话不在 open 状态', { stage: 'validate', executed: false, details: { reason: 'session-not-open' } });
+    if (record.session.state !== 'open') return debugEnvelopeError('stale_session', '会话不在 open 状态', { stage: 'validate', executed: false, details: { reason: 'session-not-open' } });
     const summary = record.session.summary();
     if (summary.command?.state === 'running') {
-      return debugError('busy', '会话已有在途控制命令', {
+      return debugEnvelopeError('busy', '会话已有在途控制命令', {
         stage: 'preflight',
         executed: false,
         retryable: true,
@@ -3669,14 +3710,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }, ctx);
     if (preflight?.ok !== true) return mapFailure(preflight, { stage: 'precheck', executed: true, reference: operationId });
     if (record.runId !== initialRunId) {
-      return debugError('stale_session', '预检期间运行已切换，旧 capture 请求失效', { stage: 'precheck', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
+      return debugEnvelopeError('stale_session', '预检期间运行已切换，旧 capture 请求失效', { stage: 'precheck', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
     }
     if ((record.stop?.stopId ?? null) !== initialStopId) {
-      return debugError('stale_stop', '预检期间停止现场已变化', { stage: 'precheck', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
+      return debugEnvelopeError('stale_stop', '预检期间停止现场已变化', { stage: 'precheck', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
     }
     const core0 = (preflight.value?.cores ?? []).find((core) => core.core === 0);
     if (core0 === undefined || core0.state === 'unknown') {
-      return debugError('state_unknown', 'CPU0 原状态未知，拒绝自动暂停', {
+      return debugEnvelopeError('state_unknown', 'CPU0 原状态未知，拒绝自动暂停', {
         stage: 'precheck',
         executed: false,
         details: { reason: 'state-unknown' },
@@ -3690,10 +3731,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const captureClosing = closingProblem(record);
     if (captureClosing !== null) return captureClosing;
     if (record.runId !== initialRunId) {
-      return debugError('stale_session', '执行前复核发现运行已切换，旧 capture 请求失效', { stage: 'preflight', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
+      return debugEnvelopeError('stale_session', '执行前复核发现运行已切换，旧 capture 请求失效', { stage: 'preflight', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
     }
     if ((record.stop?.stopId ?? null) !== initialStopId) {
-      return debugError('stale_stop', '执行前复核发现停止现场已变化', { stage: 'preflight', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
+      return debugEnvelopeError('stale_stop', '执行前复核发现停止现场已变化', { stage: 'preflight', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
     }
     const reply = await executeTracked(record, {
       method: 'capture',
@@ -3838,7 +3879,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       warning: null,
       error: null,
     });
-    return debugOk({
+    return debugEnvelopeOk({
       operationId,
       status: 'succeeded',
       runId: record.runId,
@@ -3876,19 +3917,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const haltClosing = closingProblem(record);
     if (haltClosing !== null) return haltClosing;
     if (!active) return disabledFailure();
     const core = debugControlValue('halt', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
     if (params.expectedState !== undefined && record.lastCores?.[0]?.state !== params.expectedState) {
-      return debugError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
+      return debugEnvelopeError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'halt', deviceId: record.deviceId, impact: 'control',
@@ -3912,7 +3953,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'halt', operationId: textOf(ctx?.operationId), core: 0,
           changed: reply.value?.changed === true,
           alreadyHalted: reply.value?.alreadyHalted === true,
@@ -3929,16 +3970,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const resumeClosing = closingProblem(record);
     if (resumeClosing !== null) return resumeClosing;
     if (!active) return disabledFailure();
     const core = debugControlValue('resume', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'resume', deviceId: record.deviceId, impact: 'control',
@@ -3967,13 +4008,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             });
           mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId));
           if (hit.reason === 'halted') {
-            return debugError('state_unknown', 'resume 后目标 halted，原因未知', {
+            return debugEnvelopeError('state_unknown', 'resume 后目标 halted，原因未知', {
               stage: 'verify_resume', executed: true, reference: stop.stopId,
               details: { reason: 'halted-unknown', before, pc },
               action: 'resume', changed: true, after: 'halted', stopId: stop.stopId, source: 'real', simulated: false,
             });
           }
-          return debugOk({
+          return debugEnvelopeOk({
             action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
             changed: reply.value?.changed === true,
             alreadyRunning: false,
@@ -3990,7 +4031,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           stopId: record.stop?.stopId ?? null, core: 0, reason: 'resume', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
           changed: reply.value?.changed === true,
           alreadyRunning: reply.value?.alreadyRunning === true,
@@ -4007,12 +4048,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return { failure: found.failure };
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } }) };
+    if (sessions.has(record.session.sessionId) === false) return { failure: debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } }) };
     const closing = closingProblem(record);
     if (closing !== null) return { failure: closing };
     if (!active) return { failure: disabledFailure() };
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return { failure: debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } }) };
+      return { failure: debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } }) };
     }
     const core = debugControlValue(action, params, 'core');
     return { record, core };
@@ -4046,7 +4087,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         try {
           rotation = rotateRun(record, 'reset');
         } catch (error) {
-          return debugError('state_unknown', `reset 后新运行身份创建失败：${error?.message ?? error}`, {
+          return debugEnvelopeError('state_unknown', `reset 后新运行身份创建失败：${error?.message ?? error}`, {
             stage: 'reset', executed: true, reference: textOf(ctx?.operationId),
             details: { reason: 'run-rotate-failed', resetType, before, after },
           });
@@ -4062,7 +4103,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
         mark(record, 'debug.control.reset', 'succeeded', textOf(ctx?.operationId));
         if (expectedState !== null && after !== expectedState) {
-          return debugError('state_unknown', `reset 后状态 ${after} 与 expectedState ${expectedState} 不一致`, {
+          return debugEnvelopeError('state_unknown', `reset 后状态 ${after} 与 expectedState ${expectedState} 不一致`, {
             stage: 'verify_reset', executed: true, reference: stop.stopId,
             details: { reason: 'expected-state-mismatch', resetType, before, after, expectedState },
             action: 'reset', resetType, before, after, expectedState, stopId: stop.stopId,
@@ -4072,7 +4113,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             source: 'real', simulated: false,
           });
         }
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'reset', operationId: textOf(ctx?.operationId), resetType, before, after, expectedState,
           pc: value.pc ?? null, stopId: stop.stopId,
           runId: record.runId,
@@ -4096,7 +4137,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const record = pre.record;
     const level = textOf(debugControlValue('step', params, 'level')) ?? 'instruction';
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'step', deviceId: record.deviceId, impact: 'step',
@@ -4122,7 +4163,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.step', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'step', operationId: textOf(ctx?.operationId), level: 'instruction',
           beforePc: value.beforePc ?? null, afterPc: value.afterPc ?? null, changed: value.changed === true,
           after: 'halted', stopId: stop.stopId, source: 'real', simulated: false,
@@ -4147,7 +4188,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const address = textOf(params.address);
     const length = debugControlValue('breakpoint_set', params, 'length');
     const problem = breakpointAddressProblem(address, length);
-    if (problem !== null) return debugError('invalid_argument', `断点地址无效：${problem}`, { stage: 'validate', details: { reason: 'breakpoint-address-invalid', problem } });
+    if (problem !== null) return debugEnvelopeError('invalid_argument', `断点地址无效：${problem}`, { stage: 'validate', details: { reason: 'breakpoint-address-invalid', problem } });
     const type = textOf(debugControlValue('breakpoint_set', params, 'type')) ?? 'hw';
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
@@ -4159,10 +4200,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'breakpoint_set', ...params },
       run: async () => {
         if (record.breakpoints.size >= DEBUG_LIMITS.maxBreakpointsOwned) {
-          return debugError('busy', '自有断点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxBreakpointsOwned } });
+          return debugEnvelopeError('busy', '自有断点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxBreakpointsOwned } });
         }
         if ([...record.breakpoints.values()].some((item) => item.address === address.toLowerCase())) {
-          return debugError('busy', `断点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'breakpoint-exists', address } });
+          return debugEnvelopeError('busy', `断点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'breakpoint-exists', address } });
         }
         const reply = await executeSessionCommand(record, {
           method: 'breakpoint-set', params: { address: address.toLowerCase(), length, type: 'hw' },
@@ -4180,7 +4221,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.breakpoint_set', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'breakpoint_set', handle, address: address.toLowerCase(), length, type: 'hw', owner,
           slots: { used: record.breakpoints.size, total: 'unknown', observedAccepted: 6 },
           listed: reply.value?.listed ?? null, source: 'real', simulated: false,
@@ -4195,7 +4236,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const record = pre.record;
     const handle = textOf(params.handle);
     const owned = record.breakpoints.get(handle) ?? null;
-    if (owned === null) return debugError('invalid_argument', `没有自有断点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
+    if (owned === null) return debugEnvelopeError('invalid_argument', `没有自有断点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -4211,7 +4252,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'breakpoint', executed: true });
         if (reply.value?.stillListed === true) {
-          return debugError('state_unknown', `断点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
+          return debugEnvelopeError('state_unknown', `断点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
             stage: 'verify_remove', executed: true, details: { reason: 'breakpoint-still-listed', handle, address: owned.address },
           });
         }
@@ -4222,7 +4263,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.breakpoint_remove', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'breakpoint_remove', handle, address: owned.address, removed: true,
           slots: { used: record.breakpoints.size, total: 'unknown', observedAccepted: 6 },
           source: 'real', simulated: false,
@@ -4249,10 +4290,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'watchpoint_set', ...params },
       run: async () => {
         if (record.watchpoints.size >= DEBUG_LIMITS.maxWatchpointsOwned) {
-          return debugError('busy', '自有观察点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxWatchpointsOwned } });
+          return debugEnvelopeError('busy', '自有观察点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxWatchpointsOwned } });
         }
         if ([...record.watchpoints.values()].some((item) => item.address === address.toLowerCase())) {
-          return debugError('busy', `观察点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'watchpoint-exists', address } });
+          return debugEnvelopeError('busy', `观察点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'watchpoint-exists', address } });
         }
         const reply = await executeSessionCommand(record, {
           method: 'watchpoint-set', params: { address: address.toLowerCase(), length, access },
@@ -4270,7 +4311,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.watchpoint_set', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'watchpoint_set', handle, address: address.toLowerCase(), length, access, owner,
           slots: { used: record.watchpoints.size, total: 'unknown', observedAccepted: 2 },
           listed: reply.value?.listed ?? null, source: 'real', simulated: false,
@@ -4285,7 +4326,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const record = pre.record;
     const handle = textOf(params.handle);
     const owned = record.watchpoints.get(handle) ?? null;
-    if (owned === null) return debugError('invalid_argument', `没有自有观察点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
+    if (owned === null) return debugEnvelopeError('invalid_argument', `没有自有观察点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'watchpoint', deviceId: record.deviceId, impact: 'watchpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -4301,7 +4342,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'watchpoint', executed: true });
         if (reply.value?.stillListed === true) {
-          return debugError('state_unknown', `观察点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
+          return debugEnvelopeError('state_unknown', `观察点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
             stage: 'verify_remove', executed: true, details: { reason: 'watchpoint-still-listed', handle, address: owned.address },
           });
         }
@@ -4312,7 +4353,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.watchpoint_remove', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'watchpoint_remove', handle, address: owned.address, removed: true,
           slots: { used: record.watchpoints.size, total: 'unknown', observedAccepted: 2 },
           source: 'real', simulated: false,
@@ -4334,7 +4375,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     let includePlan = null;
     if (params.include !== undefined) {
       if (actionName !== 'capture') {
-        return debugError('invalid_argument', 'include 只适用于 capture 计划', {
+        return debugEnvelopeError('invalid_argument', 'include 只适用于 capture 计划', {
           stage: 'validate', details: { reason: 'include-not-applicable', actionName },
         });
       }
@@ -4343,7 +4384,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       includePlan = normalized.plan;
     }
     const warning = await preflightOnlineWindow(ctx, scope, actionName, DEBUG_CONTROL_ESTIMATED_DURATION_MS[actionName] ?? 0);
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'plan',
       planId: `ctrl-plan-${now()}`,
       executable: false,
@@ -4432,7 +4473,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       const record = found.record;
-      if (!sessions.has(record.session.sessionId)) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+      if (!sessions.has(record.session.sessionId)) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
       const traceClosing = closingProblem(record);
       if (traceClosing !== null) return traceClosing;
       if (!active) return disabledFailure();
@@ -4452,31 +4493,31 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     const traceId = textOf(params.traceId);
-    if (traceId === null) return debugError('invalid_argument', `${action} 需要 traceId`, { stage: 'validate', details: { reason: 'trace-id-required' } });
+    if (traceId === null) return debugEnvelopeError('invalid_argument', `${action} 需要 traceId`, { stage: 'validate', details: { reason: 'trace-id-required' } });
     const trace = traces.get(traceId) ?? null;
-    if (trace === null) return debugError('expired', `没有 trace ${traceId}`, { stage: 'validate', details: { reason: 'trace-not-found' } });
-    if (trace.projectKey !== scope.projectKey) return debugError('permission_denied', 'trace 不属于当前项目', { stage: 'authorize', details: { reason: 'trace-project-mismatch' } });
-    if (action === 'status') return debugOk({ action: 'status', ...traceStatusValue(trace) });
+    if (trace === null) return debugEnvelopeError('expired', `没有 trace ${traceId}`, { stage: 'validate', details: { reason: 'trace-not-found' } });
+    if (trace.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', 'trace 不属于当前项目', { stage: 'authorize', details: { reason: 'trace-project-mismatch' } });
+    if (action === 'status') return debugEnvelopeOk({ action: 'status', ...traceStatusValue(trace) });
     if (action === 'stop') {
       const alreadyStopped = trace.state !== 'running';
       stopTrace(trace, 'caller');
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_trace, 'succeeded', null, {
         sessionId: trace.sessionId, runId: trace.runId, reason: 'trace-stop', stage: 'stop',
       });
-      return debugOk({ action: 'stop', alreadyStopped, ...traceStatusValue(trace) });
+      return debugEnvelopeOk({ action: 'stop', alreadyStopped, ...traceStatusValue(trace) });
     }
     if (action === 'read') {
       const after = Number.isInteger(params.after) ? params.after : 0;
-      if (after < 0) return debugError('invalid_argument', 'after 必须是非负整数', { stage: 'validate', details: { reason: 'cursor-invalid' } });
+      if (after < 0) return debugEnvelopeError('invalid_argument', 'after 必须是非负整数', { stage: 'validate', details: { reason: 'cursor-invalid' } });
       const limit = Number.isInteger(params.limit) ? params.limit : 128;
-      if (limit < 1 || limit > DEBUG_LIMITS.maxTraceRead) return debugError('invalid_argument', `limit 必须是 1–${DEBUG_LIMITS.maxTraceRead}`, { stage: 'validate', details: { reason: 'limit-invalid' } });
+      if (limit < 1 || limit > DEBUG_LIMITS.maxTraceRead) return debugEnvelopeError('invalid_argument', `limit 必须是 1–${DEBUG_LIMITS.maxTraceRead}`, { stage: 'validate', details: { reason: 'limit-invalid' } });
       const from = trace.events.length > 0 ? trace.events[0].seq : trace.nextSeq + 1;
       const to = trace.events.length > 0 ? trace.events[trace.events.length - 1].seq : trace.nextSeq;
       const events = trace.events.filter((event) => event.seq > after).slice(0, limit);
       const gaps = after < from - 1
         ? [{ from: after + 1, to: from - 1, reason: 'buffer-overwrite' }]
         : [];
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'read',
         traceId,
         state: trace.state,
@@ -4493,36 +4534,36 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         lost: { bufferOverwrite: trace.overwritten, sourceLost: trace.sourceLost === true ? true : 'unknown', filtered: trace.filtered },
       });
     }
-    return debugError('invalid_argument', `未知 trace 动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
+    return debugEnvelopeError('invalid_argument', `未知 trace 动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
   }
 
   async function startTraceNow(ctx, params, scope, record, auth) {
     const source = textOf(params.source) ?? 'serial_event';
     if (source !== 'serial_event') {
-      return debugError('unsupported', `trace 来源 ${source} 不可用`, {
+      return debugEnvelopeError('unsupported', `trace 来源 ${source} 不可用`, {
         stage: 'preflight',
         executed: false,
         details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable() },
       });
     }
     if (params.intervalMs !== undefined) {
-      return debugError('unsupported', 'serial_event 是推事件源，不支持采样间隔', {
+      return debugEnvelopeError('unsupported', 'serial_event 是推事件源，不支持采样间隔', {
         stage: 'preflight', executed: false, details: { reason: 'sampling-not-supported', source },
       });
     }
     if (serial === null || typeof serial.listSessions !== 'function' || typeof serial.subscribe !== 'function') {
-      return debugError('unsupported', '串口事件源未装配', { stage: 'preflight', executed: false, details: { reason: 'serial-source-unavailable' } });
+      return debugEnvelopeError('unsupported', '串口事件源未装配', { stage: 'preflight', executed: false, details: { reason: 'serial-source-unavailable' } });
     }
     const streamRef = textOf(params.streamRef);
-    if (streamRef === null) return debugError('invalid_argument', 'trace.start 需要 streamRef', { stage: 'validate', details: { reason: 'stream-ref-required' } });
+    if (streamRef === null) return debugEnvelopeError('invalid_argument', 'trace.start 需要 streamRef', { stage: 'validate', details: { reason: 'stream-ref-required' } });
     const sessionsList = serial.listSessions({ scope }) ?? [];
     const serialSession = sessionsList.find((entry) => entry.id === streamRef) ?? null;
     if (serialSession === null) {
-      return debugError('disconnected', `串口流 ${streamRef} 不在当前项目`, { stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef } });
+      return debugEnvelopeError('disconnected', `串口流 ${streamRef} 不在当前项目`, { stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef } });
     }
     const sourceKey = `${scope.projectKey}\u0000${streamRef}`;
     if (sourceTraces.has(sourceKey)) {
-      return debugError('busy', '该串口流已有活动 trace；一个来源只允许一个生产者', {
+      return debugEnvelopeError('busy', '该串口流已有活动 trace；一个来源只允许一个生产者', {
         stage: 'preflight', executed: false, retryable: true,
         details: { reason: 'source-busy', traceId: sourceTraces.get(sourceKey) },
       });
@@ -4531,7 +4572,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const activeForSession = [...traces.values()]
       .filter((entry) => entry.sessionId === record.session.sessionId && entry.state === 'running').length;
     if (activeForSession >= DEBUG_LIMITS.maxTracesPerSession) {
-      return debugError('busy', `单会话最多允许 ${DEBUG_LIMITS.maxTracesPerSession} 个活动 trace`, {
+      return debugEnvelopeError('busy', `单会话最多允许 ${DEBUG_LIMITS.maxTracesPerSession} 个活动 trace`, {
         stage: 'preflight', executed: false, retryable: true,
         details: {
           reason: 'trace-limit',
@@ -4543,11 +4584,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const maxEvents = Number.isInteger(params.maxEvents) ? params.maxEvents : 256;
     if (maxEvents < 4 || maxEvents > DEBUG_LIMITS.maxTraceEvents) {
-      return debugError('invalid_argument', `maxEvents 必须是 4–${DEBUG_LIMITS.maxTraceEvents}`, { stage: 'validate', details: { reason: 'trace-capacity' } });
+      return debugEnvelopeError('invalid_argument', `maxEvents 必须是 4–${DEBUG_LIMITS.maxTraceEvents}`, { stage: 'validate', details: { reason: 'trace-capacity' } });
     }
     const durationMs = Number.isInteger(params.durationMs) ? params.durationMs : DEBUG_LIMITS.traceDurationDefaultMs;
     if (durationMs < 1_000 || durationMs > DEBUG_LIMITS.traceDurationMaxMs) {
-      return debugError('invalid_argument', `durationMs 必须是 1000–${DEBUG_LIMITS.traceDurationMaxMs}`, { stage: 'validate', details: { reason: 'trace-duration' } });
+      return debugEnvelopeError('invalid_argument', `durationMs 必须是 1000–${DEBUG_LIMITS.traceDurationMaxMs}`, { stage: 'validate', details: { reason: 'trace-duration' } });
     }
     const filter = isPlainObject(params.filter) && typeof params.filter.contains === 'string'
       ? { contains: params.filter.contains.slice(0, 128) }
@@ -4584,12 +4625,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     traces.set(trace.traceId, trace);
     sourceTraces.set(sourceKey, trace.traceId);
     try {
+      const serialStream = typeof serial.serialStreamDescriptor === 'function'
+        ? serial.serialStreamDescriptor({ streamRef, scope })
+        : null;
       const source = createSerialEventSource({
         serial,
         scope,
         streamRef,
-        generation: record.generation,
-        channelId: record.channelId ?? null,
+        generation: serialStream?.generation ?? null,
+        channelId: serialStream?.channelId ?? null,
         onEvent: (line) => {
           if (trace.state !== 'running') return;
           const text = typeof line?.text === 'string' ? line.text : String(line?.text ?? '');
@@ -4620,7 +4664,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     } catch (error) {
       sourceTraces.delete(sourceKey);
       traces.delete(trace.traceId);
-      return debugError('disconnected', `订阅串口流失败：${error?.message ?? error}`, { stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef } });
+      return debugEnvelopeError('disconnected', `订阅串口流失败：${error?.message ?? error}`, { stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef } });
     }
     trace.timer = setTimeout(() => stopTrace(trace, 'duration'), durationMs);
     if (typeof trace.timer?.unref === 'function') trace.timer.unref();
@@ -4632,7 +4676,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     mark(record, 'debug.trace.start', 'running', textOf(ctx?.operationId), {
       traceId: trace.traceId, streamRef, source: 'serial_event',
     });
-    return debugOk({ action: 'start', ...traceStatusValue(trace) });
+    return debugEnvelopeOk({ action: 'start', ...traceStatusValue(trace) });
   }
 
   /* ───────────────────────── debug_experiment ───────────────────────── */
@@ -4937,27 +4981,27 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const planClosing = closingProblem(record);
     if (planClosing !== null) return planClosing;
     if (!active) return disabledFailure();
     const trigger = isPlainObject(params.trigger) ? params.trigger : null;
     if (trigger === null || typeof trigger.source !== 'string' || typeof trigger.streamRef !== 'string') {
-      return debugError('invalid_argument', 'trigger 需要 source/streamRef', { stage: 'validate', details: { reason: 'trigger-shape' } });
+      return debugEnvelopeError('invalid_argument', 'trigger 需要 source/streamRef', { stage: 'validate', details: { reason: 'trigger-shape' } });
     }
     if (trigger.source !== 'serial_event') {
-      return debugError('unsupported', `实验触发源 ${trigger.source} 不可用`, { stage: 'preflight', details: { reason: 'trigger-source-unavailable', supported: ['serial_event'] } });
+      return debugEnvelopeError('unsupported', `实验触发源 ${trigger.source} 不可用`, { stage: 'preflight', details: { reason: 'trigger-source-unavailable', supported: ['serial_event'] } });
     }
     if (typeof trigger.contains !== 'string' || trigger.contains === '' || trigger.contains.length > 128) {
-      return debugError('invalid_argument', 'trigger.contains 必须是 1–128 字符', { stage: 'validate', details: { reason: 'trigger-contains' } });
+      return debugEnvelopeError('invalid_argument', 'trigger.contains 必须是 1–128 字符', { stage: 'validate', details: { reason: 'trigger-contains' } });
     }
     const collect = Array.isArray(params.collect) ? params.collect : null;
     if (collect === null || collect.length === 0) {
-      return debugError('invalid_argument', 'collect 必须是非空数组', { stage: 'validate', details: { reason: 'collect-required' } });
+      return debugEnvelopeError('invalid_argument', 'collect 必须是非空数组', { stage: 'validate', details: { reason: 'collect-required' } });
     }
     for (const item of collect) {
       if (!isPlainObject(item) || typeof item.kind !== 'string') {
-        return debugError('invalid_argument', 'collect 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'collect-shape' } });
+        return debugEnvelopeError('invalid_argument', 'collect 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'collect-shape' } });
       }
       if (item.kind === 'event_interval_ms') continue;
       if (item.kind === 'capture' || item.kind === 'snapshot') {
@@ -4974,7 +5018,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             ...textOf(params.grantRef) === null ? {} : { grantId: textOf(params.grantRef) },
             grantResult: evaluation.reason,
           });
-          return debugError('permission_denied', '实验夹带 capture/snapshot 需要覆盖 capture 的 grantRef', {
+          return debugEnvelopeError('permission_denied', '实验夹带 capture/snapshot 需要覆盖 capture 的 grantRef', {
             stage: 'authorize',
             executed: false,
             details: { reason: evaluation.reason, kind: item.kind },
@@ -4982,7 +5026,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }
         continue;
       }
-      return debugError('unsupported', `不支持的采集项 ${item.kind}；不允许任意脚本或递归实验`, {
+      return debugEnvelopeError('unsupported', `不支持的采集项 ${item.kind}；不允许任意脚本或递归实验`, {
         stage: 'preflight', executed: false, details: { reason: 'collect-kind-unsupported', kind: item.kind },
       });
     }
@@ -4990,14 +5034,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (compare === null || compare.metric !== 'event_interval_ms'
       || !['gt', 'gte', 'lt', 'lte', 'eq'].includes(compare.op)
       || !Number.isFinite(compare.threshold)) {
-      return debugError('invalid_argument', 'compare 需要 metric:event_interval_ms、op 与数值 threshold', { stage: 'validate', details: { reason: 'compare-shape' } });
+      return debugEnvelopeError('invalid_argument', 'compare 需要 metric:event_interval_ms、op 与数值 threshold', { stage: 'validate', details: { reason: 'compare-shape' } });
     }
     const repeat = Number.isInteger(params.repeat) ? params.repeat : 5;
-    if (repeat < 1 || repeat > 100) return debugError('invalid_argument', 'repeat 必须是 1–100', { stage: 'validate', details: { reason: 'repeat-range' } });
+    if (repeat < 1 || repeat > 100) return debugEnvelopeError('invalid_argument', 'repeat 必须是 1–100', { stage: 'validate', details: { reason: 'repeat-range' } });
     const timeoutMs = Number.isInteger(params.timeoutMs) ? params.timeoutMs : 30_000;
-    if (timeoutMs < 1_000 || timeoutMs > 600_000) return debugError('invalid_argument', 'timeoutMs 必须是 1000–600000', { stage: 'validate', details: { reason: 'timeout-range' } });
+    if (timeoutMs < 1_000 || timeoutMs > 600_000) return debugEnvelopeError('invalid_argument', 'timeoutMs 必须是 1000–600000', { stage: 'validate', details: { reason: 'timeout-range' } });
     const onGap = params.onGap ?? 'invalidate';
-    if (!['invalidate', 'fail'].includes(onGap)) return debugError('invalid_argument', 'onGap 必须是 invalidate / fail', { stage: 'validate', details: { reason: 'on-gap-invalid' } });
+    if (!['invalidate', 'fail'].includes(onGap)) return debugEnvelopeError('invalid_argument', 'onGap 必须是 invalidate / fail', { stage: 'validate', details: { reason: 'on-gap-invalid' } });
     const missingConditions = [];
     if (serial === null || typeof serial.listSessions !== 'function') {
       missingConditions.push('serial-event-source-unavailable');
@@ -5007,7 +5051,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const gapThresholdMs = Number.isFinite(trigger.gapThresholdMs) ? trigger.gapThresholdMs : null;
     if (gapThresholdMs !== null && (gapThresholdMs < 1 || gapThresholdMs > 600_000)) {
-      return debugError('invalid_argument', 'trigger.gapThresholdMs 必须是 1–600000', { stage: 'validate', details: { reason: 'gap-threshold-range' } });
+      return debugEnvelopeError('invalid_argument', 'trigger.gapThresholdMs 必须是 1–600000', { stage: 'validate', details: { reason: 'gap-threshold-range' } });
     }
     const normalized = {
       sessionId: record.session.sessionId,
@@ -5045,7 +5089,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
       reason: 'experiment-plan', stage: 'plan',
     });
-    return debugOk({ action: 'plan', ...planValue(plan) });
+    return debugEnvelopeOk({ action: 'plan', ...planValue(plan) });
   }
 
   async function actionExperiment(ctx, params, scope) {
@@ -5054,24 +5098,24 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const problem = fiveToolProblemOf('debug_experiment', params);
     if (problem !== null) return problem;
     if (action === 'start' && textOf(params.planId) === null) {
-      return debugError('invalid_argument', 'start 需要 planId/experimentId', { stage: 'validate', details: { reason: 'plan-id-required' } });
+      return debugEnvelopeError('invalid_argument', 'start 需要 planId/experimentId', { stage: 'validate', details: { reason: 'plan-id-required' } });
     }
     const idParam = textOf(params.experimentId ?? params.planId);
     const existingExperiment = experiments.get(idParam)
       ?? [...experiments.values()].find((entry) => entry.planId === idParam) ?? null;
     const planId = existingExperiment?.planId ?? idParam;
     const plan = plans.get(planId) ?? null;
-    if (plan === null) return debugError('expired', `没有计划 ${planId}`, { stage: 'validate', details: { reason: 'plan-not-found' } });
-    if (plan.projectKey !== scope.projectKey) return debugError('permission_denied', '计划不属于当前项目', { stage: 'authorize', details: { reason: 'plan-project-mismatch' } });
+    if (plan === null) return debugEnvelopeError('expired', `没有计划 ${planId}`, { stage: 'validate', details: { reason: 'plan-not-found' } });
+    if (plan.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', '计划不属于当前项目', { stage: 'authorize', details: { reason: 'plan-project-mismatch' } });
 
     if (action === 'start') {
       if (planExpired(plan)) {
         plan.state = 'expired';
-        return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
+        return debugEnvelopeError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
       }
       const startRequestId = textOf(params.requestId);
       if (startRequestId === null) {
-        return debugError('invalid_argument', 'experiment.start 需要 requestId', {
+        return debugEnvelopeError('invalid_argument', 'experiment.start 需要 requestId', {
           stage: 'validate', details: { reason: 'request-id-required', action: 'experiment.start' },
         });
       }
@@ -5096,7 +5140,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (existingExperiment !== null) {
         const alreadyTerminal = ['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state);
         const result = alreadyTerminal ? existingExperiment.result : cancelExperiment(existingExperiment, 'caller');
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'cancel', planId, experimentId: existingExperiment.experimentId,
           state: result?.state ?? existingExperiment.state,
           terminal: existingExperiment.cleaning !== true,
@@ -5112,11 +5156,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const already = plan.state === 'cancelled';
       plan.state = 'cancelled';
       plan.cancelledAt = now();
-      return debugOk({ action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false, alreadyCancelled: already, noNextRound: true });
+      return debugEnvelopeOk({ action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false, alreadyCancelled: already, noNextRound: true });
     }
     if (action === 'status') {
       if (existingExperiment !== null) {
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'status', planId, experimentId: existingExperiment.experimentId,
           state: existingExperiment.state, cleaning: existingExperiment.cleaning === true,
           cleanup: existingExperiment.cleanup ?? { ok: true, unsubscribeError: null, retained: false },
@@ -5130,7 +5174,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           result: isTerminalExperiment(existingExperiment) ? existingExperiment.result : null,
         });
       }
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'status', ...planValue(plan),
         progress: { triggered: 0, events: 0, validSamples: 0, invalidSamples: 0, remainingBudgetMs: plan.normalized.timeoutMs },
         cleaning: false,
@@ -5138,18 +5182,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (action === 'result') {
       if (existingExperiment === null) {
-        return debugError('unsupported', '实验尚未运行，不能给出结果', {
+        return debugEnvelopeError('unsupported', '实验尚未运行，不能给出结果', {
           stage: 'preflight', executed: false, reference: planId,
           details: { reason: 'experiment-not-run', noSamples: true },
         });
       }
       if (!['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state)) {
-        return debugError('busy', '实验仍在运行，结果尚未确定', {
+        return debugEnvelopeError('busy', '实验仍在运行，结果尚未确定', {
           stage: 'operation', executed: false, retryable: true, reference: existingExperiment.experimentId,
           details: { reason: 'experiment-running', state: existingExperiment.state },
         });
       }
-      return debugOk({ action: 'result', planId, result: existingExperiment.result });
+      return debugEnvelopeOk({ action: 'result', planId, result: existingExperiment.result });
     }
 
   }
@@ -5157,24 +5201,24 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function experimentStartNow(ctx, params, scope, plan, planId, auth) {
     if (planExpired(plan)) {
       plan.state = 'expired';
-      return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
+      return debugEnvelopeError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
     }
     if (!active) return disabledFailure();
     if (!sessions.has(plan.normalized.sessionId)) {
-      return debugError('stale_session', '计划绑定的会话已关闭', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
+      return debugEnvelopeError('stale_session', '计划绑定的会话已关闭', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
     }
     if (plan.normalized.sessionId !== textOf(params.devSessionId) || plan.normalized.generation !== params.generation) {
-      return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
+      return debugEnvelopeError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
     }
     const planRecord = sessions.get(plan.normalized.sessionId) ?? null;
     if (planRecord === null) {
-      return debugError('stale_session', '计划绑定的会话不可用', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
+      return debugEnvelopeError('stale_session', '计划绑定的会话不可用', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
     }
     const experimentClosing = closingProblem(planRecord);
     if (experimentClosing !== null) return experimentClosing;
     // S3：执行前复核 plan.runId 与当前运行；reset/固件变化后的旧计划直接 stale。
     if (plan.normalized.runId !== planRecord.runId || plan.state === 'stale') {
-      return debugError('stale_session', '计划绑定的运行已失效（reset/新运行），请重新 plan', {
+      return debugEnvelopeError('stale_session', '计划绑定的运行已失效（reset/新运行），请重新 plan', {
         stage: 'validate', executed: false, reference: planId,
         details: {
           reason: 'run-mismatch', expected: planRecord.runId, planRunId: plan.normalized.runId,
@@ -5183,21 +5227,21 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     if (plan.state !== 'planned' || plan.experimentId !== undefined) {
-      return debugError('busy', '计划已经启动或终止；每次运行使用新计划', { stage: 'preflight', executed: false, details: { reason: 'plan-consumed', state: plan.state } });
+      return debugEnvelopeError('busy', '计划已经启动或终止；每次运行使用新计划', { stage: 'preflight', executed: false, details: { reason: 'plan-consumed', state: plan.state } });
     }
     if (plan.expectedInterventions.includes('capture')) {
-      return debugError('unsupported', '实验的 capture 采集尚未实现；事件间隔采集可用', {
+      return debugEnvelopeError('unsupported', '实验的 capture 采集尚未实现；事件间隔采集可用', {
         stage: 'preflight', executed: false, reference: planId,
         details: { reason: 'capture-collect-not-implemented', collect: plan.normalized.collect },
       });
     }
     const planDevice = recordDeviceOf(plan);
     if (serial === null || typeof serial.listSessions !== 'function' || typeof serial.subscribe !== 'function') {
-      return debugError('unsupported', 'serial_event 来源未装配', { stage: 'preflight', executed: false, details: { reason: 'experiment-source-unavailable' } });
+      return debugEnvelopeError('unsupported', 'serial_event 来源未装配', { stage: 'preflight', executed: false, details: { reason: 'experiment-source-unavailable' } });
     }
     const streams = serial.listSessions({ scope }) ?? [];
     if (!streams.some((entry) => entry.id === plan.normalized.trigger.streamRef)) {
-      return debugError('disconnected', `串口流 ${plan.normalized.trigger.streamRef} 不在当前项目`, {
+      return debugEnvelopeError('disconnected', `串口流 ${plan.normalized.trigger.streamRef} 不在当前项目`, {
         stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef: plan.normalized.trigger.streamRef },
       });
     }
@@ -5243,12 +5287,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       operationId: textOf(ctx?.operationId),
     };
     try {
+      const serialStream = typeof serial.serialStreamDescriptor === 'function'
+        ? serial.serialStreamDescriptor({ streamRef: plan.normalized.trigger.streamRef, scope })
+        : null;
       const source = createSerialEventSource({
         serial,
         scope,
         streamRef: plan.normalized.trigger.streamRef,
-        generation: experiment.generation,
-        channelId: record?.channelId ?? null,
+        generation: serialStream?.generation ?? null,
+        channelId: serialStream?.channelId ?? null,
         onSnapshot: (frame) => {
           let cursor = 0;
           for (const line of Array.isArray(frame?.lines) ? frame.lines : []) {
@@ -5264,7 +5311,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       experiment.unsubscribe = () => source.close();
     } catch (error) {
-      return debugError('disconnected', `实验订阅串口流失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('disconnected', `实验订阅串口流失败：${error?.message ?? error}`, {
         stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef: plan.normalized.trigger.streamRef },
       });
     }
@@ -5280,7 +5327,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       ...grantUsed(auth.grant, params.grantRef),
     });
     if (record !== null) mark(record, 'debug.experiment', 'armed', textOf(ctx?.operationId));
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'start', experimentId: experiment.experimentId, planId: plan.planId,
       state: experiment.state, fingerprint: plan.fingerprint, planFingerprint: plan.fingerprint,
       startCursor: experiment.startCursor,
@@ -5304,12 +5351,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const source = isPlainObject(params) ? params : {};
     const toolEntry = Object.entries(DEBUG_TOOL_ACTIONS).find(([, value]) => value === action) ?? null;
     if (toolEntry === null) {
-      return debugError('invalid_argument', `未知调试动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unknown' } });
+      return debugEnvelopeError('invalid_argument', `未知调试动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unknown' } });
     }
     const [toolName] = toolEntry;
     const verb = textOf(source.action);
     if (verb === null || !DEBUG_ACTIONS[toolName].includes(verb)) {
-      return debugError('invalid_argument', `${toolName} 的动作必须是 ${DEBUG_ACTIONS[toolName].join(' / ')} 之一`, {
+      return debugEnvelopeError('invalid_argument', `${toolName} 的动作必须是 ${DEBUG_ACTIONS[toolName].join(' / ')} 之一`, {
         stage: 'validate',
         details: { reason: 'tool-action-invalid', action: source.action ?? null },
       });
@@ -5341,7 +5388,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           if (verb === 'breakpoint_remove') return await actionBreakpointRemove(ctx, source, scoped.scope);
           if (verb === 'watchpoint_set') return await actionWatchpointSet(ctx, source, scoped.scope);
           if (verb === 'watchpoint_remove') return await actionWatchpointRemove(ctx, source, scoped.scope);
-          return debugError('unsupported', `未知控制动作 ${verb}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
+          return debugEnvelopeError('unsupported', `未知控制动作 ${verb}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
         case 'debug_trace':
           return await actionTrace(ctx, source, scoped.scope);
         default:
@@ -5349,7 +5396,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     } catch (error) {
       recordAudit(ctx, action, 'failed', 'state_unknown', { reason: 'unhandled', stage: 'operation' });
-      return debugError('state_unknown', `调试服务内部异常：${error?.message ?? error}`, {
+      return debugEnvelopeError('state_unknown', `调试服务内部异常：${error?.message ?? error}`, {
         stage: 'operation',
         executed: true,
         details: { reason: 'unhandled', cause: error instanceof Error ? error.name : 'unknown' },

@@ -1100,6 +1100,13 @@ async function runSessionsClose(ctx) {
   }
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
+  // G4：debug Channel 的生命周期由 debug 业务服务统一收尾（断点/trace 清理 + 台账摘除）；
+  // 公开 sessions.close 明确拒绝并引导专用 close，绝不直接关 DebugSession 留 busy 脏状态。
+  if (projection.sessionType === 'debug') {
+    return failure('session/validation-failed', '调试会话请使用 debug_session action=close 关闭', {
+      details: { reason: 'debug-close-use-debug-session', sessionType: 'debug' },
+    });
+  }
   // I7–I10：`closed` 是终态，对它发起关闭的契约答案是 `session/not-found`。
   // 但注册表里确实可能留着一条投影为 `closed` 的会话（端口被驱动关掉后要等用户关一次
   // 才走 T10）。只回 not-found 不删条目，下一帧 `sessions.list` 又会把它画回来，所以先让
@@ -1215,7 +1222,11 @@ async function runSerialWrite(ctx) {
   const { devSessionId: sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.write !== 'function') return failure('session/write-failed', '会话服务不可用');
-  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  const writeSessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
+  if (writeSessionType === null) return notFound(sessionId);
+  if (writeSessionType !== 'serial') {
+    return validationFailure('serial.write 只接受串行会话');
+  }
   try {
     const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope });
     if (result === false) return notFound(sessionId);

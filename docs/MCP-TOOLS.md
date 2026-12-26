@@ -1050,7 +1050,9 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
 只有 F1 核验的 root + shell 可用。经 `/rpc` 提交 `params.projectKey`、`decision` 和 `grant`。
 `approve` 需提供唯一 id、同项目 projectKey、规范大写 MAC 的 esp32s3 设备号 deviceId、
 actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 只需 grant.id 和外层项目键。
-决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。调试门开启时，debug 与危险烧录动作（`flash`/`erase`/`reset`）只认这份人类审批授权；审批台账为空时烧录授权来源退回隔离根/环境中的 `SKYLIGHT_DEBUG_GRANTS`（`loadGrants`），不叠第二套放行逻辑。人类旁观不自动授权高影响操作，非人类/项目令牌不能写入审批台账。
+决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。调试门开启时，debug 与危险烧录动作（`flash`/`erase`/`reset`）只认这份人类审批授权，审批台账为空即无可用授权（撤销立即生效，不回落环境变量）；调试门默认关闭时不装 `debug.approval`（不为烧录开调试门），此时烧录显式 `grantRef` 只认隔离根 `debug-grants.json` / `SKYLIGHT_DEBUG_GRANTS`（`loadGrants`）。两类授权一律与项目级令牌双校验并绑定真实会话 `targetDeviceId`、动作、影响与有效期。人类旁观不自动授权高影响操作，非人类/项目令牌不能写入审批台账。
+
+`serial_close` / `sessions.close` 只关闭串口/SSH 会话；对 role 为 `debug` 的会话返回 `session/validation-failed`（`details.reason:"debug-close-use-debug-session"`），引导使用 `debug_session action="close"` 完成断点/trace 清理与会话台账摘除。debug Channel 不暴露串口行/字节流，`subscribe`/`subscribeChannel` 对其抛 `session/validation-failed`（不抛 TypeError），WS 流订阅以 1008 干净关闭。
 
 可为 `debug_control.capture` 单独签发同项目、同设备、仅含动作 `cleanup`、影响为 `control` 的授权，
 调用时通过可选的 `cleanupGrantRef` 指明，不能复用 `grantRef` 或用普通 `resume` 授权代替。
