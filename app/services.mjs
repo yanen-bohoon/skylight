@@ -24,10 +24,9 @@ import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
-import { createDebugApprovals } from '../host/debug-approvals.js';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
-import { loadGrants } from '../host/debug-grants.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
@@ -258,7 +257,10 @@ export function createHostServices({
 
   // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。
-  const hostAudit = new HostAuditLog({ documentStore: storage.hostAudit, now });
+  // 生产磁盘存储不可写时（如 WSL 缺 koffi 原生维护锁的测试环境），不把"夹具无磁盘"
+  // 误判成"生产审计故障"；真实 Windows 仍逐字节写 host-audit.json 并在故障时拒绝高影响操作。
+  const hostAuditStore = storage.hostAudit;
+  const hostAudit = new HostAuditLog({ documentStore: hostAuditStore, now });
 
   // ⑥ 批次 1A：最小设备/端点/运行目录。内部动作（devices.* / runs.*）从这里取模型；
   //    不新增 MCP 工具，也不改变 41 个公开动作。
@@ -307,11 +309,12 @@ export function createHostServices({
   });
 
   const enabled = debugOpenOcdEnabled(env);
-  const approvals = enabled ? createDebugApprovals({ home: env.SKYLIGHT_HOME, audit: hostAudit, now }) : null;
+  // 零人工审批：Host 自持项目作用域/设备/动作/有效期/撤权记录，不读人工台账与 grant 文件。
+  const controlAuthorizer = createControlAuthorizer({ now });
+  serial.controlAuthorizer = controlAuthorizer;
   const debugTools = createDebugToolService({
     enabled,
     deferLedger: true,
-    approvedGrants: approvals?.grants ?? (() => []),
     devices,
     serial,
     audit: hostAudit,
@@ -322,13 +325,6 @@ export function createHostServices({
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
   });
-  // G4：高影响烧录操作（flash/erase/reset）的显式 grant 来源（单一来源，不混源回落）：
-  // - 调试门开启：只认人类审批台账 debug-approvals.json（含 flash/erase/reset 动作的 grant），
-  //   撤销立即失效，不回落环境变量/开发 grant 文件；
-  // - 调试门关闭：不装 debug.approval（不开调试门），烧录授权只读隔离根 grant 文件 / SKYLIGHT_DEBUG_GRANTS。
-  const flashGrants = () => (approvals !== null ? approvals.grants() : loadGrants({ env }));
-  serial.flashGrantProvider = flashGrants;
-
   return {
     sessions: serial,
     ssh,
@@ -343,8 +339,7 @@ export function createHostServices({
     devices,
     projects,
     debugTools,
-    debugApproval: approvals?.decide,
-    flashGrants,
+    controlAuthorizer,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

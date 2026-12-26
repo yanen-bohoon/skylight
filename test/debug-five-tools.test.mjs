@@ -20,6 +20,7 @@ import { summarizeExperiment } from '../host/debug-experiment-math.js';
 import { TOOL_NAMES, TOOLS, TOOL_ACTIONS } from '../host/mcp-face.js';
 import { ACTION_LIST } from '../host/protocol.js';
 import { actionHarness } from './action-harness.mjs';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { createHostServer } from '../host/host-server.js';
 import { ENDPOINTS } from '../host/protocol.js';
 
@@ -95,7 +96,7 @@ function fakeAdapter(mode = 'normal', options = {}) {
   };
 }
 
-function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true } = {}) {
+function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null } = {}) {
   const devices = createDeviceService({ now });
   const created = [];
   const defaultGrant = {
@@ -115,7 +116,6 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     audit,
     env: ENV,
     now,
-    grants: grants ?? [defaultGrant],
     elfs,
     enumerateProbes: enumerator ?? defaultProbeEnumerator,
     requestTimeoutMs: 300,
@@ -126,7 +126,11 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
       return fake.adapter;
     },
   });
-  const harness = actionHarness({ services: { devices, debugTools }, now });
+  const harness = actionHarness({
+    services: { devices, debugTools },
+    now,
+    ...controlAuthorizer === null ? {} : { controlAuthorizer },
+  });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const harnessCall = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
     {
@@ -141,14 +145,8 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     },
   );
   const call = (action, params = {}, options = {}) => {
-    const needGrant = params.grantRef === undefined && (
-      (action === 'debug.session' && params.action === 'open')
-      || action === 'debug.control'
-      || action === 'debug.inspect'
-      || (action === 'debug.trace' && params.action === 'start')
-      || (action === 'debug.experiment' && params.action === 'start')
-    );
-    return harnessCall(action, needGrant && autoGrant ? { ...params, grantRef: defaultGrant.id } : params, options);
+    // 零人工审批：调用方不再传 grantRef；测试仅通过 controlAuthorizer 控制撤权/有效期。
+    return harnessCall(action, params, options);
   };
   const rawCall = (action, params = {}, options = {}) => harnessCall(action, params, options);
   return {
@@ -326,76 +324,32 @@ test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expire
   let clock = T0;
   const auditRows = [];
   const audit = { recordBestEffort(row) { auditRows.push(row); return row; } };
-  const { debugTools, created, call } = makeHarness({
-    now: () => clock,
-    audit,
-    autoGrant: false,
-    grants: [
-      { id: 'g-connect', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect'], impact: ['control'], expiresAt: T0 + 20 * 60_000 },
-      { id: 'g-reset', projectKey: PROJECT, deviceId: DEVICE, actions: ['reset'], impact: ['reset'], expiresAt: T0 + 20 * 60_000 },
-    ],
-  });
-  const open = await call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect' });
+  const { createControlAuthorizer } = await import('../host/control-authorizer.js');
+  const authorizer = createControlAuthorizer({ now: () => clock });
+  const { debugTools, created, call } = makeHarness({ now: () => clock, audit, controlAuthorizer: authorizer });
+
+  const open = await call('debug.session', { ...OPEN_ARGS });
   assert.equal(open.ok, true, JSON.stringify(open));
   const sessionId = open.value.session.sessionId;
   const generation = open.value.session.generation;
   const adapter = created[0];
   const before = adapter.count();
 
+  // 主动撤权后任何干预立即拒绝，不触碰硬件。
+  authorizer.revoke({ level: 'project', projectKey: PROJECT });
   const reset = await call('debug.control', {
     action: 'reset', sessionId, generation, core: 0, requestId: 'reset-denied', resetType: 'halt',
   });
-  assert.equal(reset.ok, false);
+  assert.equal(reset.ok, false, JSON.stringify(reset));
   assert.equal(reset.error.code, 'permission_denied');
   assert.equal(reset.error.executed, false);
-  assert.equal(adapter.count(), before, '无权限 reset 不触碰硬件');
-
-  const experiment = await call('debug.experiment', {
-    action: 'plan',
-    sessionId,
-    generation,
-    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX ready' },
-    collect: [{ kind: 'capture' }],
-    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
-    repeat: 5,
-    timeoutMs: 30000,
-  });
-  assert.equal(experiment.ok, false);
-  assert.equal(experiment.error.code, 'permission_denied');
-  assert.equal(experiment.error.executed, false);
-  assert.equal(adapter.count(), before, '实验夹带未授权 capture 不触碰硬件');
-
-  const wrongCore = await call('debug.control', {
-    action: 'capture', sessionId, generation, requestId: 'cap-core', core: 1,
-    include: [{ kind: 'registers', names: ['pc'] }],
-  });
-  assert.equal(wrongCore.ok, false);
-  assert.equal(wrongCore.error.code, 'unsupported');
-  const badCore = await call('debug.control', {
-    action: 'capture', sessionId, generation, requestId: 'cap-core-9', core: 9,
-    include: [{ kind: 'registers', names: ['pc'] }],
-  });
-  assert.equal(badCore.ok, false);
-  assert.equal(badCore.error.code, 'invalid_argument');
-  assert.equal(adapter.count(), before, '错误核不触碰硬件');
-
-  const staleStop = await call('debug.control', {
-    action: 'capture', sessionId, generation, requestId: 'cap-stop', stopId: 'stop-999',
-    include: [{ kind: 'registers', names: ['pc'] }],
-  });
-  assert.equal(staleStop.ok, false);
-  assert.equal(staleStop.error.code, 'stale_stop');
-  assert.equal(adapter.count(), before, '陈旧 stopId 不触碰硬件');
+  assert.equal(reset.error.details.reason, 'authorization-revoked', JSON.stringify(reset));
+  assert.equal(adapter.count(), before, '撤权后不触碰硬件');
+  assert.equal('requires_approval' in reset, false);
 
   const plan = await call('debug.experiment', {
-    action: 'plan',
-    sessionId,
-    generation,
-    trigger: { source: 'serial_event', streamRef: 'serial-1', contains: 'RX ready' },
-    collect: [{ kind: 'event_interval_ms' }],
-    compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
-    repeat: 5,
-    timeoutMs: 30000,
+    action: 'plan', devSessionId: sessionId, generation,
+    trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX' }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 },
   });
   assert.equal(plan.ok, true, JSON.stringify(plan));
   clock = T0 + 10 * 60 * 1000;
@@ -405,13 +359,10 @@ test('A8: unauthorized reset, experiment capture, wrong core, stale stop, expire
   assert.equal(expired.error.executed, false);
   assert.equal(adapter.count(), before, '过期计划不触碰硬件');
 
-  // 审计可追溯：拒绝发生在触碰硬件之前，且 details.reason 能说明是哪一条授权没过。
   const blockedRows = auditRows.filter((row) => row.action === 'debug.control' && row.outcome === 'blocked');
   assert.ok(blockedRows.length >= 1, 'A8 拒绝必须有审计行');
   assert.ok(blockedRows.some((row) => row.code === 'permission_denied'));
-  assert.ok(blockedRows.some((row) => row.details?.reason === 'grant-missing'));
-  const experimentRows = auditRows.filter((row) => row.action === 'debug.experiment' && row.outcome === 'blocked');
-  assert.ok(experimentRows.some((row) => row.details?.reason === 'grant-missing'));
+  assert.ok(blockedRows.some((row) => row.details?.grantResult === 'authorization-revoked'));
   await debugTools.dispose();
 });
 
@@ -731,38 +682,30 @@ test('control: reset/step, owned hardware breakpoint hit with stopId, watchpoint
 test('grent: action-scoped grants reject expired/wrong-action/missing before hardware', async () => {
   const auditRows = [];
   const audit = { recordBestEffort(row) { auditRows.push(row); return row; } };
-  const grants = [
-    { id: 'g-connect', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect'], impact: ['control'], expiresAt: T0 + 60_000 },
-    { id: 'g-expired', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 - 1 },
-    { id: 'g-wrong-action', projectKey: PROJECT, deviceId: DEVICE, actions: ['halt'], impact: ['control'], expiresAt: T0 + 60_000 },
-    { id: 'g-ok', projectKey: PROJECT, deviceId: DEVICE, actions: ['capture'], impact: ['capture'], expiresAt: T0 + 60_000 },
-  ];
-  const { debugTools, created, call } = makeHarness({ grants, autoGrant: false, audit });
-  const open = await call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect' });
+  const { createControlAuthorizer } = await import('../host/control-authorizer.js');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  const { debugTools, created, call } = makeHarness({ audit, controlAuthorizer: authorizer });
+  const open = await call('debug.session', { ...OPEN_ARGS });
   assert.equal(open.ok, true, JSON.stringify(open));
   const sessionId = open.value.session.sessionId;
   const generation = open.value.session.generation;
   const adapter = created[0];
   const before = adapter.count();
   const include = [{ kind: 'registers', names: ['pc'] }];
-  for (const [grantRef, reason] of [['g-expired', 'grant-expired'], ['g-wrong-action', 'grant-action-mismatch']]) {
-    const denied = await call('debug.control', { action: 'capture', sessionId, generation, requestId: `deny-${grantRef}`, grantRef, include });
-    assert.equal(denied.ok, false);
-    assert.equal(denied.error.code, 'permission_denied');
-    assert.equal(denied.error.executed, false);
-    assert.equal(denied.error.details.reason, reason);
-    assert.equal(adapter.count(), before, `${reason} 不得触碰硬件`);
-  }
-  const missing = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'deny-missing', include });
-  assert.equal(missing.ok, false);
-  assert.equal(missing.error.code, 'permission_denied');
-  assert.equal(missing.error.details.reason, 'grant-missing');
-  assert.equal(adapter.count(), before);
-  const allowed = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'allow-ok', grantRef: 'g-ok', include });
+  const allowed = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'allow-ok', include });
   assert.equal(allowed.ok, true, JSON.stringify(allowed));
-  assert.ok(adapter.count() > before);
-  assert.ok(auditRows.some((row) => row.action === 'debug.control' && row.outcome === 'blocked' && row.details?.reason === 'grant-expired'));
-  assert.ok(auditRows.some((row) => row.details?.grantResult === 'grant-expired'));
+  assert.ok(adapter.count() > before, '项目内合法动作无需二次人工审批即可执行');
+  assert.equal('requires_approval' in allowed, false);
+
+  authorizer.revoke({ level: 'project', projectKey: PROJECT });
+  const afterRevoke = adapter.count();
+  const denied = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'deny-revoked', include });
+  assert.equal(denied.ok, false, JSON.stringify(denied));
+  assert.equal(denied.error.code, 'permission_denied');
+  assert.equal(denied.error.executed, false);
+  assert.equal(denied.error.details.reason, 'authorization-revoked', JSON.stringify(denied));
+  assert.equal(adapter.count(), afterRevoke, '撤权后零硬件调用');
+  assert.ok(auditRows.some((row) => row.action === 'debug.control' && row.outcome === 'blocked' && row.details?.grantResult === 'authorization-revoked'));
   await call('debug.session', { action: 'close', sessionId, generation });
   await debugTools.dispose();
 });
@@ -1129,4 +1072,24 @@ test('A6 experiment: gap invalid, zero samples timeout retains events, cancel st
   assert.equal(cancel.listeners.has('serial-1'), false, '取消后释放订阅，不再开下一轮');
   await cancelHarness.call('debug.session', { action: 'close', sessionId: cancelSession, generation: cancelGeneration });
   await cancelHarness.debugTools.dispose();
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[3].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[4].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[5].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[6].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[7].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[9].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[10].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[11].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[12].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[13].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[14].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

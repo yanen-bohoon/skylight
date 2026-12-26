@@ -1,0 +1,233 @@
+/**
+ * 外部授权可验证边界（阶段 A 只读核查的可执行契约）+ 零人工审批/Codex Full Access 直连验收。
+ *
+ * 事实基线（0d151b73）：
+ * 1) ClientRegistry.register 只记 {kind, projectKey, agent, pid, createdAt}；
+ *    scopeOf 只解出 {level,projectKey}，agent 名由 mcp/proxy.mjs 自报。
+ * 2) 外部软件点选「允许」没有签名/凭据/回调票据到达 Host；debug-approvals.json 是本地明文无签名。
+ * 3) 因此在当前协议下，Host 不能证明「外部软件已授权」；请求体自称 full/approved 一律不采信。
+ *
+ * 本测试同时锁定：明窗零人工审批下，已有可信项目令牌在「无 UI、无 grantRef」时
+ * 串口/SSH/Debug/烧录连续直达，且无权/目标错误/设备冲突直接结构化拒绝，不转待审、不盲重试。
+ */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
+import { resolveClientIdentity } from '../host/client-identity.js';
+import { createHostServices } from '../app/services.mjs';
+import { createActionDispatcher } from '../host/actions.js';
+import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
+import { createHostServer } from '../host/host-server.js';
+import { actionHarness } from './action-harness.mjs';
+import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
+import { TOOLS } from '../host/mcp-face.js';
+import { createHash } from 'node:crypto';
+
+const ROOT_TOKEN = Buffer.alloc(32, 7).toString('base64url');
+const T0 = 1_760_000_000_000;
+const MAC = 'CC:68:C7:8D:B4:0C';
+const DEVICE = `esp32s3:${MAC}`;
+const PROBE_REF = `usb-jtag:${MAC}`;
+const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
+const PROJECT_A = 'boundary-project-a';
+const PROJECT_B = 'boundary-project-b';
+const capture = (response) => response.json().then((body) => ({
+  body,
+  payload: body.result === undefined ? null : JSON.parse(body.result.content[0].text),
+}));
+
+test('external authority boundary: token only proves token→{level,projectKey}; self-reported agent/project/full never authorizes', () => {
+  const registry = new ClientRegistry({ rootToken: ROOT_TOKEN, now: () => T0 });
+  const registered = registry.register({
+    kind: 'mcp', projectKey: PROJECT_A, agent: 'codex-full-access', pid: 4242,
+    // 自报字段不得进入记录或扩大作用域
+    level: 'global', scope: { level: 'global' }, approved: true, fullAccess: true,
+  });
+  assert.deepEqual(Object.keys(registered.record).sort(), ['agent', 'createdAt', 'kind', 'pid', 'projectKey']);
+  assert.equal(registered.record.agent, 'codex-full-access');
+  assert.deepEqual(registry.scopeOf(registered.token), { level: 'project', projectKey: PROJECT_A });
+  assert.deepEqual(registry.scopeOf(ROOT_TOKEN), { level: 'global' });
+  assert.equal(clientTokenOf({ headers: { 'x-skylight-token': registered.token } }), registered.token);
+  assert.equal(clientTokenOf({ url: `/mcp?token=${registered.token}` }), registered.token);
+
+  // 请求体自报作用域/agent/full 与绑定冲突 → session/scope-required。
+  assert.throws(() => registry.authorize(registered.token, { scope: { level: 'global' } }), (error) => error.code === 'session/scope-required');
+  assert.throws(() => registry.authorize(registered.token, { projectKey: PROJECT_B }), (error) => error.code === 'session/scope-required');
+  const authorized = registry.authorize(registered.token, { projectKey: PROJECT_A, agent: 'someone-else', full: true });
+  assert.equal(authorized.scope.projectKey, PROJECT_A);
+  assert.equal(authorized.record.agent, 'codex-full-access', 'agent 只是登记展示字段，不是授权判据');
+
+  // 身份不可伪造：项目级令牌不能变 shell / human。
+  const identity = resolveClientIdentity({ scope: authorized.scope, record: registered.record, claimedKind: 'shell' });
+  assert.equal(identity.kind, 'mcp');
+  assert.equal(identity.actor, 'agent');
+  assert.equal(identity.capabilities.humanTerminalInput, false);
+  assert.equal(resolveClientIdentity({ scope: { level: 'project', projectKey: PROJECT_A }, record: { kind: 'shell' } }), null);
+
+  // 令牌撤销立即失效。
+  assert.equal(registry.revoke(registered.token), true);
+  assert.throws(() => registry.scopeOf(registered.token), (error) => error.code === 'host/unauthorized');
+
+  // 外部「允许」点击没有签名票据：协议里不存在 ticket/signature/nonce/callback 字段或校验器。
+  assert.equal('externalTicket' in registered, false);
+  assert.equal('signature' in registered, false);
+  assert.equal(typeof registry.verifyExternalApproval, 'undefined');
+  assert.equal(typeof createActionDispatcher({ clientRegistry: registry }).verifyExternalApproval, 'undefined');
+});
+
+test('external authority boundary: no signed ticket exists in the proxy, approval ledger or MCP tool schema', () => {
+  const proxy = readFileSync(fileURLToPath(new URL('../mcp/proxy.mjs', import.meta.url)), 'utf8');
+  assert.equal(/external[-_]?ticket|approval[-_]?signature|callback[-_]?ticket/i.test(proxy), false, 'proxy 无外部票据通道');
+  const ledger = readFileSync(fileURLToPath(new URL('../host/debug-approvals.js', import.meta.url)), 'utf8');
+  assert.equal(/verify|signature|hmac/i.test(ledger), false, '历史台账无签名校验');
+  assert.equal(TOOLS.some((tool) => /grantRef|approvalTicket|requires_approval/i.test(JSON.stringify(tool))), false,
+    'MCP schema 无人工 grantRef/审批票据依赖');
+  assert.ok(Buffer.byteLength(JSON.stringify(TOOLS)) <= 18 * 1024, 'tools/list 仍守住 18KB 预算');
+});
+
+test('zero-approval direct path: serial + SSH + debug + flash with no UI and no grantRef, plus structured refusals', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'item188-boundary-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const home = join(workDir, 'home');
+  mkdirSync(home, { recursive: true });
+  const clock = { value: T0 };
+  // 历史审批文件存在也必须既不参与判定、也不被清理。
+  const legacyLedger = join(home, 'debug-approvals.json');
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(legacyLedger, JSON.stringify([{ id: 'legacy', projectKey: PROJECT_A, deviceId: DEVICE, actions: ['flash'], impact: ['all'], expiresAt: T0 + 60_000 }]), 'utf8');
+
+  const fakeSerialTransport = () => ({
+    async open() {}, async close() {}, async write() { return { bytesWritten: 1 }; },
+    async setSignals() {}, onData() { return () => {}; }, onError() { return () => {}; }, onClose() { return () => {}; },
+  });
+  const sshFake = createFakeTerminalTransportFactory();
+  const root = createHostServices({
+    env: { SKYLIGHT_HOME: home, SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_OPENOCD_PATH: process.execPath },
+    dataDir: join(workDir, 'data'), logsDir: join(workDir, 'logs'), warn: () => {},
+    now: () => clock.value,
+    catalog: {
+      rows: [{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\BOUNDARY1', serialNumber: 'BOUNDARY1', stableId: 'USB\\VID_303A&PID_1001\\BOUNDARY1' }],
+      async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {},
+    },
+    transportFactory: fakeSerialTransport,
+    sshTransportFactory: sshFake.factory,
+    debugAdapterFactory: () => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: { ...process.env, FAKE_OPENOCD_MODE: 'normal' },
+        expectedSerial: MAC, adapterSerial: MAC, requestTimeoutMs: 2000, startupTimeoutMs: 5000,
+        connectTimeoutMs: 1500, connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      return { request: (r) => raw.request(r), close: () => raw.close(), stats: () => raw.stats(), output: () => raw.output(), diagnostics: () => raw.diagnostics() };
+    },
+    debugEnumerateProbes: async () => [{ probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`, serial: MAC, serialNumber: MAC, mac: MAC, present: true, recognized: true }],
+    flashToolOptions: {
+      processRunner: async () => ({ exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' }),
+      fileSystem: {
+        async readFile() { return Buffer.alloc(16, 1); },
+        async stat() { return { size: 16 }; },
+        async mkdir() {}, async unlink() {},
+      },
+    },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A, agent: 'codex-full-access', pid: 71 }).token;
+  const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B, agent: 'codex-full-access', pid: 72 }).token;
+  const harness = actionHarness({ services: root, clients, now: () => clock.value, controlAuthorizer: root.controlAuthorizer });
+  const host = createHostServer({ dispatcher: harness.dispatcher, clientRegistry: clients });
+  const port = await host.listen();
+  host.setState?.('running');
+  t.after(() => host.close().catch(() => {}));
+  const url = `http://127.0.0.1:${port}/mcp?token=${encodeURIComponent(tokenA)}`;
+  const callTool = async (name, args, token = tokenA) => capture(await fetch(`http://127.0.0.1:${port}/mcp?token=${encodeURIComponent(token)}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  }));
+
+  // ① 串口：无 UI/无 grantRef 直接打开并写入。
+  const serialOpen = await callTool('serial_open', { project: PROJECT_A, port: 'COM7', baudRate: 115200 });
+  assert.equal(serialOpen.payload.ok, true, JSON.stringify(serialOpen));
+  const serialId = serialOpen.payload.session.id;
+  assert.equal(serialOpen.payload.ok && 'requires_approval' in serialOpen.payload, false);
+  const serialWrite = await callTool('serial_write', { project: PROJECT_A, devSessionId: serialId, text: 'hello' });
+  assert.equal(serialWrite.payload.ok, true, JSON.stringify(serialWrite));
+
+  // ② SSH：无 UI/无 grantRef 直接打开并执行命令（命令守卫仍生效）。
+  const sshOpen = await callTool('ssh_open', { project: PROJECT_A, host: 'build', username: 'dev' });
+  assert.equal(sshOpen.payload.ok, true, JSON.stringify(sshOpen));
+  const sshId = sshOpen.payload.session.id;
+  const sshTransport = sshFake.transports.at(-1);
+  sshTransport.afterWrite = (buffer, current) => {
+    const match = buffer.toString('utf8').match(/_EXEC_([A-Za-z0-9]+)_/);
+    if (match !== null) current.emitData(Buffer.from(`hi\r\n__DSH_EXEC_${match[1]}_0__\r\n`, 'utf8'));
+  };
+  const sshExec = await callTool('ssh_exec', { project: PROJECT_A, devSessionId: sshId, command: 'echo hi', timeoutMs: 3000 });
+  assert.equal(sshExec.payload.ok, true, JSON.stringify(sshExec));
+
+  // ③ Debug：无 UI/无 grantRef 直接 open → control → trace → close。
+  const debugOpen = await callTool('debug_session', {
+    project: PROJECT_A, action: 'open', requestId: 'b-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3',
+  });
+  assert.equal(debugOpen.payload.ok, true, JSON.stringify(debugOpen));
+  const debugId = debugOpen.payload.session.sessionId;
+  const debugGeneration = debugOpen.payload.session.generation;
+  const debugHalt = await callTool('debug_control', {
+    project: PROJECT_A, action: 'halt', devSessionId: debugId, generation: debugGeneration, core: 0, requestId: 'b-halt',
+  });
+  assert.equal(debugHalt.payload.ok, true, JSON.stringify(debugHalt));
+  assert.equal('requires_approval' in debugHalt.payload, false);
+
+  // ④ 烧录：无 UI/无 grantRef 直接执行，同时覆盖 resetAfter:hard 的双影响。
+  const flash = await callTool('serial_flash', {
+    project: PROJECT_A, action: 'flash', devSessionId: serialId, firmwarePath: 'C:\\fw\\boundary.bin', offset: '0x10000',
+    expectedChip: 'esp32s3', sha256: createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex'), resetAfter: 'hard', timeoutMs: 8000,
+  });
+  assert.equal(flash.payload.ok, true, JSON.stringify(flash));
+  assert.equal('requires_approval' in flash.payload, false);
+
+  // ⑤ 无权/跨项目/越界目标/自报 full 全部结构化拒绝，零副作用、不转待审、不盲重试。
+  const crossProject = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: serialId }, tokenB);
+  assert.equal(crossProject.payload.ok, false);
+  assert.equal(crossProject.payload.error.code, 'session/scope-required');
+  assert.equal('requires_approval' in crossProject.payload, false);
+
+  const forged = await harness.dispatcher.dispatchDebug({
+    action: 'debug.control',
+    params: {
+      projectKey: PROJECT_A, action: 'halt', devSessionId: debugId, generation: debugGeneration, core: 0,
+      requestId: 'b-forged', full: true, approved: true, grantRef: 'legacy', agent: 'human',
+    },
+    client: { kind: 'mcp', pid: 71 },
+  }, { token: tokenA });
+  assert.equal(forged.ok, false, '自报 full/approved/grantRef/agent 字段不得被当作放行依据');
+  assert.equal(forged.error.code, 'invalid_argument');
+
+  const wrongTarget = await harness.dispatcher.dispatchDebug({
+    action: 'debug.control',
+    params: { projectKey: PROJECT_A, action: 'halt', devSessionId: debugId, generation: debugGeneration - 1, core: 0, requestId: 'b-stale' },
+    client: { kind: 'mcp', pid: 71 },
+  }, { token: tokenA });
+  assert.equal(wrongTarget.ok, false);
+  assert.equal(wrongTarget.error.code, 'stale_session');
+  assert.equal('requires_approval' in wrongTarget, false);
+
+  // 主动急停：撤权后下一次干预即时拒绝，不自动重跑、不转人工。
+  root.controlAuthorizer.revoke({ level: 'project', projectKey: PROJECT_A });
+  const afterRevoke = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: serialId });
+  assert.equal(afterRevoke.payload.ok, false);
+  assert.equal(afterRevoke.payload.error.details.reason, 'authorization-revoked');
+  assert.equal('requires_approval' in afterRevoke.payload, false);
+
+  // shell 专用项目管理/配置/凭据入口仍仅 shell 人类；历史审批台账未被清理。
+  const shellOnly = await harness.callShell('projects.list', {}, { token: tokenA });
+  assert.equal(shellOnly.ok, false);
+  assert.equal(existsSync(legacyLedger), true, '历史审批文件不被清理');
+  assert.equal(root.debugApproval, undefined, '零人工审批无 debug.approval 入口');
+});

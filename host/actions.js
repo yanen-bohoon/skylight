@@ -62,7 +62,6 @@ import {
   createOperationRegistry,
   operationDigest,
 } from './operation-registry.js';
-import { evaluateGrant, findGrant } from './debug-grants.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
@@ -91,6 +90,7 @@ import { DRIVER_REGISTRY } from './driver-catalog.js';
 // v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 30 个公开动作。
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+import { createControlAuthorizer } from './control-authorizer.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -194,7 +194,6 @@ function operationMetaOf({ action, params, scope, identity, services, requestId 
           projectKey: typeof scope?.projectKey === 'string' ? scope.projectKey : null,
         },
         impact: [...impacts],
-        grantId: typeof params?.grantRef === 'string' && params.grantRef.trim() !== '' ? params.grantRef.trim() : null,
         expiresAt: null,
       },
       impact: impacts,
@@ -613,8 +612,6 @@ const P_SERIAL_FLASH = {
   bootLogMs: () => null,
   resetTimeoutMs: () => null,
   resumeTimeoutMs: () => null,
-  grantRef: (p) => (p?.grantRef === undefined
-    || (typeof p.grantRef === 'string' && p.grantRef.trim() !== '') ? null : 'grantRef 必须是非空字符串'),
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -1430,14 +1427,46 @@ function ensureAuditWritable(services) {
   }
 }
 
-/** 烧录显式授权：token scope + 真实会话绑定 + grant 项目/设备/动作/影响/有效期双重校验。 */
+/**
+ * 零人工审批的 Host 自动判定（flash/erase/reset 与五工具动作共用同一判据）：
+ *
+ * 可信输入只有：令牌绑定的项目作用域、已验证主体（clientRecord/clientId）、
+ * 真实会话目标绑定（targetDeviceId）、动作影响、有效期与内存撤销记录。
+ * 不读环境变量 / grant 文件 / 人工审批台账，不读请求体自报 grantRef 或批准字段。
+ *
+ * @returns {{ ok: true, grant: object, impacts: string[] } | { ok: false, reason: string, action: any, impacts?: string[], bound?: boolean }}
+ */
+export function authorizeHostAction(ctx, { action, impacts, deviceId, aliases = [], contextAction = null }) {
+  const scope = ctx?.scope;
+  if (scope?.level !== 'project' || typeof scope.projectKey !== 'string' || scope.projectKey === '') {
+    return { ok: false, reason: 'token-scope-required', action, bound: false };
+  }
+  if (typeof deviceId !== 'string' || deviceId === '') {
+    return { ok: false, reason: 'binding-unavailable', action, bound: false };
+  }
+  const authorizer = ctx.controlAuthorizer ?? ctx.controlPolicy?.authorizer;
+  if (authorizer === null || authorizer === undefined || typeof authorizer.authorize !== 'function') {
+    return { ok: false, reason: 'grant-source-unavailable', action, bound: true };
+  }
+  const result = authorizer.authorize({
+    scope,
+    record: ctx.clientRecord,
+    clientId: ctx.clientId,
+    deviceId,
+    action,
+    impacts,
+    aliases,
+    contextAction,
+  });
+  if (result.ok !== true) return { ok: false, reason: result.reason, action, impacts, bound: true };
+  return { ok: true, grant: result.grant, impacts: result.impacts, bound: true };
+}
+
+/** 烧录自动判定：项目级令牌 + 真实会话目标绑定 + 动作影响 + 有效期/撤权。 */
 function authorizeFlashGrant(ctx) {
   const action = ctx.params?.action;
   const impacts = FLASH_GRANT_IMPACTS[action];
   if (impacts === undefined) return { ok: true };
-  if (ctx.scope?.level !== 'project' || typeof ctx.scope?.projectKey !== 'string' || ctx.scope.projectKey === '') {
-    return { ok: false, reason: 'token-scope-required', action, impacts, bound: false };
-  }
   const devSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
   const sessions = ctx.services?.sessions;
   const binding = devSessionId !== '' && typeof sessions?.operationBindingOf === 'function'
@@ -1446,45 +1475,15 @@ function authorizeFlashGrant(ctx) {
   if (binding === null || typeof binding?.targetDeviceId !== 'string' || binding.targetDeviceId === '') {
     return { ok: false, reason: 'binding-unavailable', action, impacts, bound: false };
   }
-  const provider = typeof ctx.services?.flashGrants === 'function'
-    ? ctx.services.flashGrants
-    : (typeof sessions?.flashGrantProvider === 'function' ? sessions.flashGrantProvider : null);
-  if (provider === null) return { ok: false, reason: 'grant-source-unavailable', action, impacts, bound: true };
-  let grants = [];
-  try {
-    grants = provider() ?? [];
-  } catch {
-    grants = [];
-  }
-  const grantRef = typeof ctx.params?.grantRef === 'string' && ctx.params.grantRef.trim() !== ''
-    ? ctx.params.grantRef.trim()
-    : null;
-  if (grantRef === null) return { ok: false, reason: 'grant-missing', action, impacts, bound: true };
-  const grant = findGrant(Array.isArray(grants) ? grants : [], grantRef);
-  if (grant === null) return { ok: false, reason: 'grant-not-found', action, impacts, grantId: grantRef, bound: true };
-  const nowMs = typeof ctx.now === 'function' ? ctx.now() : Date.now();
   const requiredImpacts = action === 'flash' && ctx.params?.resetAfter === 'hard'
     ? ['write', 'reset']
     : impacts;
-  let last = { ok: true, reason: null };
-  for (const impact of requiredImpacts) {
-    last = evaluateGrant(grant, {
-      projectKey: ctx.scope.projectKey,
-      deviceId: binding.targetDeviceId,
-      action,
-      impact,
-      now: nowMs,
-    });
-    if (last.ok !== true) break;
-  }
-  if (last.ok !== true) {
-    return { ok: false, reason: last.reason ?? 'grant-rejected', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
-  }
-  // 额外防扩权：grant 的项目必须逐字等于已验证令牌绑定项目（evaluateGrant 已判，这里再显式收口）。
-  if (grant.projectKey !== ctx.scope.projectKey) {
-    return { ok: false, reason: 'grant-project-mismatch', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
-  }
-  return { ok: true, grant, impacts: requiredImpacts, bound: true };
+  return authorizeHostAction(ctx, {
+    action,
+    impacts: requiredImpacts,
+    deviceId: binding.targetDeviceId,
+    contextAction: requiredImpacts.length > 1 ? 'flash:hard-reset' : null,
+  });
 }
 
 /** 审计归属项目：令牌绑定项目优先；global 调用方用显式 params.projectKey 或会话自身 project。 */
@@ -1555,7 +1554,7 @@ async function runSerialFlash(ctx) {
   if (!authorization.ok) {
     const denied = failure(
       'session/scope-required',
-      `烧录动作 ${String(ctx.params?.action)} 需要与项目、设备、动作、影响与有效期匹配的显式 grantRef`,
+      `烧录动作 ${String(ctx.params?.action)} 未通过 Host 项目作用域/目标/影响/有效期自动判定`,
       {
         details: {
           reason: authorization.reason,
@@ -1572,7 +1571,8 @@ async function runSerialFlash(ctx) {
     // 作用域字段（projectKey/scope/agent）与授权引用只用于授权与提示，绝不作为烧录参数下传；
     // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
     const {
-      projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef, ...flashParams
+      projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef,
+      cleanupGrantRef: _cleanupGrantRef, ...flashParams
     } = ctx.params;
     result = await tool.execute(flashParams, {
       // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
@@ -2429,17 +2429,13 @@ export function createActionDispatcher({
   bindings = {},
   now = Date.now,
   operations = null,
+  controlAuthorizer = createControlAuthorizer(),
 } = {}) {
   if (clientRegistry === null || typeof clientRegistry?.authorize !== 'function') {
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
   }
   const rows = new Map(BOUND.map((row) => [row.action, row]));
   const shellRows = new Map(SHELL_BOUND);
-  if (typeof services.debugApproval === 'function') {
-    shellRows.set('debug.approval', {
-      action: 'debug.approval', needsObject: true, P: {}, run: services.debugApproval,
-    });
-  }
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
   const operationRegistry = operations ?? createOperationRegistry({ now });
 
@@ -2502,6 +2498,13 @@ export function createActionDispatcher({
     // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
     // 上下文却没这个字段"的占位状态。
     operationId: operation.id,
+    // 零人工审批：Host 自动判定的有效期/撤权记录（按主体隔离，仅内存，重启即失效）。
+    // 请求体里的 grantRef / approved / full 等自报字段不进入判定。
+    controlAuthorizer,
+    controlPolicy: {
+      authorizer: controlAuthorizer,
+      revoked: () => controlAuthorizer?.isRevoked?.(scope, clientRecord, clientId) === true,
+    },
     signal: operation.signal,
     deadlineAt: operation.deadlineAt,
     cancelRequested: () => operation.cancelRequested === true,

@@ -163,8 +163,7 @@ async function createCardStack(t) {
     { action, params: { projectKey: PROJECT, ...params }, client: { kind: 'mcp', pid: 71 } },
     { token: useToken, ...(operationId === undefined ? {} : { operationId }) },
   );
-  const approveDebug = (grant) => harness.callShell('debug.approval', { projectKey: PROJECT, decision: 'approve', grant });
-  return { workDir, home, clock, registry, root, clients, token, tokenB, harness, call, callDebug, approveDebug, serialTransports, sshFake, adapterState, grantFixture };
+  return { workDir, home, clock, registry, root, clients, token, tokenB, harness, call, callDebug, serialTransports, sshFake, adapterState, grantFixture };
 }
 
 const debugGrant = (overrides = {}) => ({
@@ -220,10 +219,9 @@ test('G5 单卡工作区：SSH 构建机 + 串口目标板 + Debug 旁观 + 烧�
   await waitUntil(() => s.root.sessions.getSshTerminalSession(sshId, { scope: SCOPE }) !== null, 3000, 'ssh visible');
 
   // ③ Debug 旁观：同卡挂到串口工作区（显式 workspaceDevSessionId），设备身份与目标板一致。
-  assert.equal((await s.approveDebug(debugGrant())).ok, true);
   const openedDebug = await s.callDebug('debug.session', {
     action: 'open', deviceRef: BOARD, probeRef: PROBE_REF, profileRef: 'esp32s3',
-    requestId: 'g5-card-open-1', grantRef: 'g5-card-grant', workspaceDevSessionId: workspaceId,
+    requestId: 'g5-card-open-1', workspaceDevSessionId: workspaceId,
   }, { operationId: 'op-g5-debug-open' });
   assert.equal(openedDebug.ok, true, JSON.stringify(openedDebug));
   const debugSession = openedDebug.value.session;
@@ -259,7 +257,7 @@ test('G5 单卡工作区：SSH 构建机 + 串口目标板 + Debug 旁观 + 烧�
   }, 3000, 'boot event');
   const flash = await s.call('serial.flash', {
     action: 'flash', devSessionId: serialId, firmwarePath: 'C:\\fw\\g5.bin', offset: '0x10000',
-    expectedChip: 'esp32s3', sha256: FIRMWARE_SHA, grantRef: s.grantFixture.ensureGrantFor(serialId, PROJECT),
+    expectedChip: 'esp32s3', sha256: FIRMWARE_SHA,
     timeoutMs: 8000,
   });
   assert.equal(flash.ok, true, JSON.stringify(flash));
@@ -533,4 +531,10 @@ test('G5 B3: cross-project or unknown workspaceDevSessionId is rejected for seri
   assert.equal(listed.value.workspaces.length, 1);
   assert.equal(listed.value.workspaces[0].devSessionId, serialId);
   assert.deepEqual(listed.value.workspaces[0].channels.map((channel) => channel.role), ['serial']);
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

@@ -405,7 +405,6 @@ const TOOL_DEFINITIONS = [
         deviceRef: { type: 'string' },
         probeRef: { type: 'string' },
         profileRef: { type: 'string' },
-        grantRef: { type: 'string' },
         elfRef: { type: 'string' },
         devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
@@ -430,7 +429,6 @@ const TOOL_DEFINITIONS = [
         devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         live: { type: 'boolean' },
-        grantRef: { type: 'string' },
         runId: { type: 'string' },
         stopId: { type: 'string' },
         items: debugItemsSchema(32),
@@ -441,7 +439,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_control',
-    description: 'Debug control; plan pure; changes need grantRef; reset/step/bp hw. '
+    description: 'Debug control; plan pure; Host auto-authorizes changes; reset/step/bp hw. '
       + 'Example: debug_control({project:"d",action:"plan"}).',
     inputSchema: withProject({
       type: 'object',
@@ -455,8 +453,6 @@ const TOOL_DEFINITIONS = [
         core: { type: 'integer', minimum: 0, maximum: 1 },
         include: debugItemsSchema(24),
         resume: { type: 'string' },
-        grantRef: { type: 'string' },
-        cleanupGrantRef: { type: 'string' },
         maxPauseMs: { type: 'integer', minimum: 50, maximum: 5000 },
         maxItems: { type: 'integer', minimum: 1, maximum: 32 },
         maxBytes: { type: 'integer', minimum: 4, maximum: 4096 },
@@ -479,7 +475,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'debug_trace',
-    description: 'Real trace start needs grantRef, source:"serial_event", streamRef, filter.contains; '
+    description: 'Real trace start needs source:"serial_event", streamRef, filter.contains; '
       + 'read gives nextCursor+gaps; stop idempotent. Example: '
       + 'debug_trace({project:"d",action:"start"}).',
     inputSchema: withProject({
@@ -487,7 +483,6 @@ const TOOL_DEFINITIONS = [
       properties: {
         action: { type: 'string', enum: [...DEBUG_ACTIONS.debug_trace] },
         requestId: { type: 'string' },
-        grantRef: { type: 'string' },
         devSessionId: devSessionIdSchema,
         generation: { type: 'integer', minimum: 0 },
         source: { type: 'string' },
@@ -523,7 +518,6 @@ const TOOL_DEFINITIONS = [
         repeat: { type: 'integer', minimum: 1, maximum: 100 },
         timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
         onGap: { type: 'string' },
-        grantRef: { type: 'string' },
       },
       oneOf: debugToolOneOf('debug_experiment'),
       required: ['action'],
@@ -632,8 +626,7 @@ export const INSTRUCTIONS = 'Every tool call requires an explicit project argume
   + 'error never contain host paths. Real debugging is '
   + 'available only through the five independent tools debug_session, debug_inspect, debug_control, debug_trace and '
   + 'debug_experiment; it is off by default, and open returns unsupported without starting a process until the '
-  + 'isolated debug gate is enabled. State-changing debug actions require an action-scoped grantRef issued in the '
-  + 'isolated home; debug.* is not a public /rpc action. Never use Host logs as hardware trace. If a call returns host-not-running, the proxy may start the Host once; if that '
+  + 'isolated debug gate is enabled; Host authorizes from the project token. No human approval; debug.* is not a public /rpc action. Never use Host logs as hardware trace. If a call returns host-not-running, the proxy may start the Host once; if that '
   + 'returns host-launch-failed, tell the owner and wait for their decision.';
 
 /**
@@ -823,10 +816,6 @@ export function toolArgumentProblem(tool, args) {
     if (args.devSessionId !== undefined
       && (typeof args.devSessionId !== 'string' || args.devSessionId.trim() === '')) {
       return 'argument devSessionId must be a non-empty string';
-    }
-    if (args.grantRef !== undefined
-      && (typeof args.grantRef !== 'string' || args.grantRef.trim() === '')) {
-      return 'argument grantRef must be a non-empty string';
     }
   }
   if (tool?.name === 'serial_open') {

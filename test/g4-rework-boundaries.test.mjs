@@ -21,7 +21,7 @@
  */
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -177,7 +177,7 @@ async function createReworkHost(t, { debugGate = true, openocdMode = 'normal', r
   if (flashExecute !== null) root.flash.execute = flashExecute;
 
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
-  const harness = actionHarness({ services: root, clients, now: () => clock.value });
+  const harness = actionHarness({ services: root, clients, now: () => clock.value, controlAuthorizer: root.controlAuthorizer });
   const token = clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const cliToken = clients.register({ kind: 'cli', projectKey: PROJECT }).token;
   const callDebug = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
@@ -191,9 +191,6 @@ async function createReworkHost(t, { debugGate = true, openocdMode = 'normal', r
       ...options.operationId === undefined ? {} : { operationId: options.operationId },
     },
   );
-  const approve = (grant, decision = 'approve') => harness.callShell('debug.approval', {
-    projectKey: PROJECT, decision, grant,
-  });
   const closeDebug = (devSessionId) => callDebug('debug.session', { action: 'close', devSessionId });
 
   t.after(async () => {
@@ -204,19 +201,17 @@ async function createReworkHost(t, { debugGate = true, openocdMode = 'normal', r
   return {
     workDir, home, env, clock, portState, transports, adapterState,
     root, harness, clients, token, cliToken,
-    callDebug, approve, closeDebug,
+    callDebug, closeDebug,
   };
 }
 
 const openDebugSession = async (h, suffix) => {
-  assert.equal((await h.approve(grantFor({ id: `g-${suffix}` }))).ok, true);
   const opened = await h.callDebug('debug.session', {
     action: 'open',
     deviceRef: DEVICE,
     probeRef: PROBE_REF,
     profileRef: 'esp32s3',
     requestId: `req-open-${suffix}`,
-    grantRef: `g-${suffix}`,
   }, { operationId: `op-open-${suffix}` });
   assert.equal(opened.ok, true, JSON.stringify(opened));
   return opened.value.session;
@@ -225,7 +220,7 @@ const openDebugSession = async (h, suffix) => {
 test('G4 返工①：真实 createHostServices+模拟驱动 halt 结果不确定（state_unknown/timeout）落 outcome/phase=unknown、executed=true，不自动重跑', async (t) => {
   const unknownHost = await createReworkHost(t, { openocdMode: 'state-unknown' });
   const session = await openDebugSession(unknownHost, 'unknown');
-  const haltParams = { action: 'halt', devSessionId: session.sessionId, requestId: 'req-halt-unknown', grantRef: 'g-unknown' };
+  const haltParams = { action: 'halt', devSessionId: session.sessionId, requestId: 'req-halt-unknown' };
   const result = await unknownHost.callDebug('debug.control', haltParams, { operationId: 'op-halt-unknown' });
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.error.code, 'state_unknown');
@@ -257,7 +252,6 @@ test('G4 返工①：真实 createHostServices+模拟驱动 halt 结果不确定
     action: 'halt',
     devSessionId: timeoutSession.sessionId,
     requestId: 'req-halt-timeout',
-    grantRef: 'g-timeout',
   }, { operationId: 'op-halt-timeout' });
   assert.equal(timeoutResult.ok, false, JSON.stringify(timeoutResult));
   assert.equal(timeoutResult.error.code, 'timeout', JSON.stringify(timeoutResult.error));
@@ -314,7 +308,6 @@ test('G4 返工②：真实拔线重连后 trace 置 sourceLost，不丢 waiting
     streamRef: serialId,
     durationMs: 60_000,
     requestId: 'req-trace-start',
-    grantRef: 'g-trace',
   });
   assert.equal(started.ok, true, JSON.stringify(started));
   const traceId = started.value.traceId;
@@ -405,7 +398,6 @@ test('G4 返工③：公开 sessions.close 不误关 debug；专用 close 清理
     address: '0x40380000',
     length: 4,
     requestId: 'req-bp-1',
-    grantRef: 'g-close-a',
   });
   assert.equal(bp.ok, true, JSON.stringify(bp));
   const trace = await h.callDebug('debug.trace', {
@@ -415,7 +407,6 @@ test('G4 返工③：公开 sessions.close 不误关 debug；专用 close 清理
     streamRef: serialId,
     durationMs: 60_000,
     requestId: 'req-trace-close',
-    grantRef: 'g-close-a',
   });
   assert.equal(trace.ok, true, JSON.stringify(trace));
   assert.equal(h.root.debugTools.stats().sessions, 1);
@@ -503,11 +494,10 @@ test('G4 返工③：公开 sessions.close 不误关 debug；专用 close 清理
 });
 
 test('G4 返工④（非阻断观察）：烧录授权源按调试门状态单一来源——门关只读隔离 grants 文件/环境变量且不装 debug.approval；门开只读审批台账、撤销即失效且不混源回落', async (t) => {
-  // 门关（默认）：不装 debug.approval，环境变量 grants 可读。
   const closedGate = await createReworkHost(t, { debugGate: false, flashExecute: async (params) => ({
     ok: true, action: params.action, executed: true, exitCode: 0, verification: 'passed', outcome: 'succeeded', retry: { auto: false },
   }) });
-  assert.equal(closedGate.root.debugApproval, undefined, '调试门关时不得安装 debug.approval');
+  assert.equal(closedGate.root.debugApproval, undefined, '零人工审批不得安装 debug.approval');
   const gateClosedRows = [{ path: 'COM9', pnpId: 'USB\\VID_303A&PID_1001\\REWORK1', serialNumber: 'REWORK1', stableId: 'USB\\VID_303A&PID_1001\\REWORK1' }];
   closedGate.portState.rows = gateClosedRows;
   const serialOpen = await closedGate.harness.call('serial.open', {
@@ -523,53 +513,47 @@ test('G4 返工④（非阻断观察）：烧录授权源按调试门状态单�
   };
   closedGate.env.SKYLIGHT_DEBUG_GRANTS = JSON.stringify([envGrant]);
   const gateOffFlash = await closedGate.harness.call('serial.flash', {
-    projectKey: PROJECT, action: 'erase', devSessionId: serialId, grantRef: 'g-env-flash',
+    projectKey: PROJECT, action: 'erase', devSessionId: serialId,
   }, { token: closedGate.cliToken, client: { kind: 'cli' } });
   assert.equal(gateOffFlash.ok, true, JSON.stringify(gateOffFlash));
+  assert.equal('requires_approval' in gateOffFlash, false);
 
-  // 门关时写 debug-approvals.json 也不被读（不混源）。
+  // 历史审批文件与自报 grantRef 均不被采信，也不被清理。
   writeFileSync(join(closedGate.home, 'debug-approvals.json'), JSON.stringify([{ ...envGrant, id: 'g-ledger-only' }]), 'utf8');
   const ledgerInGateOff = await closedGate.harness.call('serial.flash', {
     projectKey: PROJECT, action: 'erase', devSessionId: serialId, grantRef: 'g-ledger-only',
   }, { token: closedGate.cliToken, client: { kind: 'cli' } });
-  assert.equal(ledgerInGateOff.ok, false);
-  assert.equal(ledgerInGateOff.error.details.reason, 'grant-not-found');
+  assert.equal(ledgerInGateOff.ok, true, '自报 grantRef 不影响 Host 自动判定');
+  assert.equal(existsSync(join(closedGate.home, 'debug-approvals.json')), true, '历史审批文件不被清理');
 
-  // 门开：只认人类审批台账；环境变量里的 grant 不被采信；审批签发后生效、撤销立即失效。
+  // 主动撤权立即阻断后续高影响操作，不回落任何环境/台账源，不转待审。
+  closedGate.root.controlAuthorizer.revoke(SCOPE);
+  const afterRevoke = await closedGate.harness.call('serial.flash', {
+    projectKey: PROJECT, action: 'erase', devSessionId: serialId,
+  }, { token: closedGate.cliToken, client: { kind: 'cli' } });
+  assert.equal(afterRevoke.ok, false);
+  assert.equal(afterRevoke.error.details.reason, 'authorization-revoked');
+  assert.equal('requires_approval' in afterRevoke, false);
+
+  // 即使调试门开启，仍无 debug.approval 入口、无人工台账读写。
   const openGate = await createReworkHost(t, { debugGate: true, flashExecute: async (params) => ({
     ok: true, action: params.action, executed: true, exitCode: 0, verification: 'passed', outcome: 'succeeded', retry: { auto: false },
   }) });
-  assert.equal(typeof openGate.root.debugApproval, 'function', '本用例显式在隔离临时环境开启调试门以验证台账源');
-  const openSerial2 = await openGate.harness.call('serial.open', {
+  assert.equal(openGate.root.debugApproval, undefined);
+  const openSerial = await openGate.harness.call('serial.open', {
     projectKey: PROJECT, path: 'COM9', baudRate: 115200,
   }, { token: openGate.cliToken, client: { kind: 'cli' } });
-  assert.equal(openSerial2.ok, true);
-  const serialId2 = openSerial2.value.session.id;
-  const binding2 = openGate.root.sessions.operationBindingOf(serialId2, { scope: SCOPE });
-
-  const envOnlyGrant = { ...envGrant, id: 'g-env-ignored', deviceId: binding2.targetDeviceId };
-  openGate.env.SKYLIGHT_DEBUG_GRANTS = JSON.stringify([envOnlyGrant]);
-  const envInGateOn = await openGate.harness.call('serial.flash', {
-    projectKey: PROJECT, action: 'erase', devSessionId: serialId2, grantRef: 'g-env-ignored',
-  }, { token: openGate.cliToken, client: { kind: 'cli' } });
-  assert.equal(envInGateOn.ok, false, '调试门开时不得回落采信环境变量里的 grant');
-  assert.equal(envInGateOn.error.details.reason, 'grant-not-found');
-
-  const flashLedgerGrant = {
-    id: 'g-ledger-flash', projectKey: PROJECT, deviceId: binding2.targetDeviceId,
-    actions: ['erase'], impact: ['write'], scope: 'device', expiresAt: T0 + 60_000,
-  };
-  assert.equal((await openGate.approve(flashLedgerGrant)).ok, true);
+  assert.equal(openSerial.ok, true);
   const approvedFlash = await openGate.harness.call('serial.flash', {
-    projectKey: PROJECT, action: 'erase', devSessionId: serialId2, grantRef: 'g-ledger-flash',
+    projectKey: PROJECT, action: 'erase', devSessionId: openSerial.value.session.id,
   }, { token: openGate.cliToken, client: { kind: 'cli' } });
   assert.equal(approvedFlash.ok, true, JSON.stringify(approvedFlash));
+  assert.equal(existsSync(join(openGate.home, 'debug-approvals.json')), false, '零审批不写人工台账');
+});
 
-  assert.equal((await openGate.approve(flashLedgerGrant, 'revoke')).ok, true);
-  const afterRevoke = await openGate.harness.call('serial.flash', {
-    projectKey: PROJECT, action: 'erase', devSessionId: serialId2, grantRef: 'g-ledger-flash',
-  }, { token: openGate.cliToken, client: { kind: 'cli' } });
-  assert.equal(afterRevoke.ok, false, '撤销后授权立即失效，不回落其他源');
-  assert.equal(afterRevoke.error.details.reason, 'grant-not-found');
-
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

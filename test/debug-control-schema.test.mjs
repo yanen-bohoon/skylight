@@ -45,8 +45,6 @@ const SAMPLE_VALUES = Object.freeze({
   core: 0,
   include: [{ kind: 'registers', names: ['pc'] }],
   resume: 'if_running',
-  grantRef: 'grant-1',
-  cleanupGrantRef: 'grant-cleanup-1',
   maxPauseMs: 1500,
   maxItems: 32,
   maxBytes: 4096,
@@ -156,7 +154,6 @@ function makeService() {
     devices,
     env: {},
     now: () => T0,
-    grants: [],
     enumerateProbes: async () => [],
   });
   const ctx = {
@@ -373,7 +370,7 @@ test('P1 schema: backend command uses the same table (invalid/unsupported/plan/i
     const auth = DEBUG_CONTROL_ACTIONS[action].authorization;
     if (action === 'plan') assert.equal(auth, null);
     else {
-      assert.equal(auth.grantRef, true);
+      assert.equal('grantRef' in auth, false, 'no human grantRef dependency');
       assert.equal(typeof auth.grantAction, 'string');
       assert.equal(typeof auth.impact, 'string');
     }
@@ -416,7 +413,7 @@ test('P1 schema: five-tool per-action consistency — tools/list ↔ tool valida
   const fiveSamples = {
     debug_session: {
       probes: { action: 'probes' },
-      open: { action: 'open', requestId: 'r1', deviceRef: `esp32s3:${'AA'.repeat(6)}`, probeRef: `usb-jtag:${'AA'.repeat(6)}`, profileRef: 'esp32s3', grantRef: 'g1', elfRef: 'elf-1', onClose: 'leave' },
+      open: { action: 'open', requestId: 'r1', deviceRef: `esp32s3:${'AA'.repeat(6)}`, probeRef: `usb-jtag:${'AA'.repeat(6)}`, profileRef: 'esp32s3', elfRef: 'elf-1', onClose: 'leave' },
       state: { action: 'state', devSessionId: 'sess-1', generation: 1, refresh: true },
       capabilities: { action: 'capabilities', devSessionId: 'sess-1', generation: 1 },
       close: { action: 'close', devSessionId: 'sess-1', generation: 1, reason: 'done' },
@@ -425,14 +422,14 @@ test('P1 schema: five-tool per-action consistency — tools/list ↔ tool valida
       read: { action: 'read', snapshotId: 'snap-1', items: [{ kind: 'registers', names: ['pc'] }] },
     },
     debug_trace: {
-      start: { action: 'start', requestId: 'r1', devSessionId: 'sess-1', generation: 1, source: 'serial_event', streamRef: 's1', grantRef: 'g1', durationMs: 30000, maxEvents: 64, filter: { contains: 'RX' } },
+      start: { action: 'start', requestId: 'r1', devSessionId: 'sess-1', generation: 1, source: 'serial_event', streamRef: 's1', durationMs: 30000, maxEvents: 64, filter: { contains: 'RX' } },
       status: { action: 'status', traceId: 't1' },
       read: { action: 'read', traceId: 't1', after: 0, limit: 16 },
       stop: { action: 'stop', traceId: 't1' },
     },
     debug_experiment: {
       plan: { action: 'plan', devSessionId: 'sess-1', generation: 1, trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX' }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 }, repeat: 2, timeoutMs: 30000 },
-      start: { action: 'start', planId: 'p1', devSessionId: 'sess-1', generation: 1, requestId: 'r1', grantRef: 'g1' },
+      start: { action: 'start', planId: 'p1', devSessionId: 'sess-1', generation: 1, requestId: 'r1' },
       status: { action: 'status', planId: 'p1', experimentId: 'e1' },
       result: { action: 'result', experimentId: 'e1', planId: 'p1' },
       cancel: { action: 'cancel', planId: 'p1', experimentId: 'e1' },

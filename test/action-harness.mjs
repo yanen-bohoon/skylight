@@ -21,13 +21,14 @@ export const ROOT_TOKEN = Buffer.from(Array.from({ length: 32 }, (_, index) => (
  *   clients?: ClientRegistry,
  * }} [options]
  */
-export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_TOKEN, clients, now } = {}) {
+export function actionHarness({ services = {}, bindings = {}, rootToken = ROOT_TOKEN, clients, now, controlAuthorizer } = {}) {
   const clientRegistry = clients ?? new ClientRegistry({ rootToken });
   const dispatcher = createActionDispatcher({
     clientRegistry,
     services,
     bindings,
     ...(typeof now === 'function' ? { now } : {}),
+    ...(controlAuthorizer === undefined ? {} : { controlAuthorizer }),
   });
 
   /** 项目级令牌：`cli` 只作分类，读 `logs.*` / 串口动作与 mcp 同权。 */

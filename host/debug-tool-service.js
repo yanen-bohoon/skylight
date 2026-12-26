@@ -65,7 +65,8 @@ function debugEnvelopeOk(value, extra) {
 
 import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-math.js';
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
-import { evaluateGrant, findGrant, isCleanupGrant, loadGrants } from './debug-grants.js';
+import { evaluateGrant, isCleanupGrant } from './debug-grants.js';
+import { authorizeHostAction } from './actions.js';
 import { loadElfFile } from './debug-elf.js';
 import { CHANNEL_ROLE } from './session-registry.js';
 
@@ -293,7 +294,6 @@ function loadElfRegistry(env, elfs) {
  *   enumerateProbes?: Function | null,
  *   listSerialPorts?: Function | null,
  *   grants?: Array<object>,
- *   approvedGrants?: Function | null,
  *   elfs?: object | null,
  *   closeTimeoutMs?: number,
  *   openTimeoutMs?: number,
@@ -312,7 +312,6 @@ export function createDebugToolService({
   enumerateProbes = null,
   listSerialPorts = null,
   grants = null,
-  approvedGrants = null,
   deferLedger = false,
   elfs = null,
   closeTimeoutMs = undefined,
@@ -326,8 +325,8 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
-  // 生产组合只读 F1 审批状态。每次授权前重新加载，撤销在下一次干预前生效。
-  const grantsNow = approvedGrants ?? (() => loadGrants({ env, grants }));
+  // 零人工审批：动作判定只由 Host 的项目令牌作用域、真实目标绑定、动作影响与撤销记录决定。
+  // grants / approvedGrants / env / debug-grants.json / debug-approvals.json 不再是授权来源。
   const elfRegistry = loadElfRegistry(env, elfs);
   const sessions = new Map();
   const closedSessions = new Map();
@@ -1560,16 +1559,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const callable = active ? 'available' : 'unsupported';
     const gateReason = gateProblem ?? (enabled ? 'enabled=false' : 'debug-disabled');
     const core0Actions = {
-      capture: active ? 'requires_approval' : 'unsupported',
-      read: active ? (record?.lastCores?.[0]?.state === 'halted' ? 'requires_approval' : 'requires_halt') : 'unsupported',
+      capture: active ? 'host_authorized' : 'unsupported',
+      read: active ? (record?.lastCores?.[0]?.state === 'halted' ? 'host_authorized' : 'requires_halt') : 'unsupported',
       registers: active ? 'requires_halt' : 'unsupported',
       memory: active ? 'requires_halt' : 'unsupported',
-      halt: active ? 'requires_approval' : 'unsupported',
-      resume: active ? 'requires_approval' : 'unsupported',
-      reset: active ? 'requires_approval' : 'unsupported',
-      step: active ? 'requires_approval' : 'unsupported',
-      breakpoint: active ? 'requires_approval' : 'unsupported',
-      watchpoint: active ? 'requires_approval' : 'unsupported',
+      halt: active ? 'host_authorized' : 'unsupported',
+      resume: active ? 'host_authorized' : 'unsupported',
+      reset: active ? 'host_authorized' : 'unsupported',
+      step: active ? 'host_authorized' : 'unsupported',
+      breakpoint: active ? 'host_authorized' : 'unsupported',
+      watchpoint: active ? 'host_authorized' : 'unsupported',
     };
     return {
       source: measured ? 'measured' : 'declared',
@@ -1690,8 +1689,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         reason: 'serial_event event-interval runtime available; capture collect unsupported',
       },
       authorization: {
-        scheme: 'project token + action-scoped grantRef',
-        grants: grantsNow().length,
+        scheme: 'project token + host action authorization',
         requiredFor: ['connect', 'capture', 'halt', 'resume', 'reset', 'step', 'breakpoint', 'watchpoint', 'inspect-live', 'trace', 'experiment'],
       },
     };
@@ -1737,7 +1735,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
     try {
       const ports = await listSystemSerialPorts();
-      const grants = grantsNow();
       const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === '303A'
         && String(port.productId) === '1001' && textOf(port.path) !== null);
       const matched = candidates.filter(port => {
@@ -1761,8 +1758,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const unauthorized = [];
       for (const port of matched) {
         const mac = textOf(port.serialNumber).toUpperCase();
-        const allowed = grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
-          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
+        const allowed = authorizeHostAction(ctx, {
+          action: 'connect', impacts: ['control'], deviceId: `esp32s3:${mac}`, aliases: ['open'],
+        }).ok === true;
         (allowed ? authorized : unauthorized).push(toProbe(port));
       }
       return {
@@ -1900,9 +1898,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (textOf(params.profileRef) !== 'esp32s3') {
       return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
     }
-    if (params.grantRef !== undefined && textOf(params.grantRef) === null) {
-      return debugEnvelopeError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
-    }
     return null;
   }
 
@@ -2013,53 +2008,24 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
-  /** 旧辅助（保留给兼容路径）：按当前加载的 grant 表判断项目/设备/范围/有效期。 */
-  function grantCoversDevice(grantRef, { projectKey, deviceId }) {
-    const grant = findGrant(grantsNow(), grantRef);
-    if (grant === null) return false;
-    const evaluation = evaluateGrant(grant, {
-      projectKey, deviceId, action: 'connect', impact: 'control', now: now(),
-    });
-    return evaluation.ok === true || evaluation.reason === 'grant-action-mismatch';
-  }
-
   /**
-   * 五工具的动作级授权：capture/control/experiment/trace 都必须有覆盖
-   * 项目+设备+动作+影响+有效期的 grant；不再允许“会话发起者”隐式放行。
+   * 五工具动作级自动判定：capture/control/experiment/trace 均不经人工审批，
+   * 由项目令牌作用域 + 真实设备绑定 + 动作影响 + 有效期/撤权记录在干预前复核。
+   * 请求体自报 grantRef / cleanupGrantRef / approved / full 不参与判定，仅作审计标签。
    */
   function requireGrant(ctx, params, scope, {
     auditAction, action, deviceId, impact = null, sessionId = null, runId = null, requestId = null,
     actionAliases = [], impactAliases = [],
   }) {
+    const auth = authorizeHostAction(ctx, {
+      action,
+      impacts: impact === null ? [] : [impact],
+      deviceId,
+      aliases: actionAliases,
+    });
+    const grant = auth.ok ? auth.grant : null;
+    const evaluation = auth.ok ? { ok: true, reason: 'grant-used' } : { ok: false, reason: auth.reason };
     const grantRef = textOf(params?.grantRef);
-    const grant = findGrant(grantsNow(), grantRef);
-    let evaluation = grant === null
-      ? { ok: false, reason: grantRef === null ? 'grant-missing' : 'grant-not-found' }
-      : evaluateGrant(grant, {
-        projectKey: scope.projectKey,
-        deviceId,
-        action,
-        impact,
-        now: now(),
-      });
-    if (evaluation.ok !== true && grant !== null) {
-      // 兼容“open/connect”动作与“connect/control”影响的等价命名；只做同一授权绑定上的
-      // 动作/影响别名匹配，不降低项目/设备/有效期/只读拒绝等检查。
-      for (const actionCandidate of [action, ...actionAliases]) {
-        for (const impactCandidate of [impact, ...impactAliases]) {
-          if (actionCandidate === action && impactCandidate === impact) continue;
-          const retry = evaluateGrant(grant, {
-            projectKey: scope.projectKey,
-            deviceId,
-            action: actionCandidate,
-            impact: impactCandidate,
-            now: now(),
-          });
-          if (retry.ok === true) { evaluation = retry; break; }
-        }
-        if (evaluation.ok === true) break;
-      }
-    }
     const auditDetails = {
       ...sessionId === null ? {} : { sessionId },
       ...runId === null ? {} : { runId },
@@ -2073,7 +2039,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (evaluation.ok !== true) {
       recordAudit(ctx, auditAction, 'blocked', 'permission_denied', auditDetails);
       return {
-        failure: debugEnvelopeError('permission_denied', `动作 ${action} 需要有效 grantRef`, {
+        failure: debugEnvelopeError('permission_denied', `动作 ${action} 未通过 Host 自动授权判定`, {
           stage: 'authorize',
           executed: false,
           details: {
@@ -2082,14 +2048,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             ...impact === null ? {} : { impact },
             ...grantRef === null ? {} : { grantId: grantRef },
           },
-          next: approvedGrants ? 'request human approval via debug.approval' : 'issue a matching grant via scripts/debug-five/grant.mjs and retry',
+          next: 'verify the project token scope, session generation and target device; no human approval is available',
         }),
       };
     }
     return { grant, auditDetails };
   }
 
-  /** grant 成功使用后的审计明细（挂在动作最终审计行上）。 */
+  /** 成功动作的审计明细（grantRef 仅可选审计标签）。 */
   function grantUsed(grant, grantRef) {
     return {
       ...textOf(grantRef) === null ? {} : { grantId: textOf(grantRef) },
@@ -2147,10 +2113,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       action: 'connect', deviceId: target.deviceId, impact: 'control',
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
-    if (approvedGrants) {
-      const initial = authorizeConnect();
-      if (initial.failure !== undefined) return initial.failure;
-    }
     const probeBinding = await resolveProbeBinding(params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
@@ -2474,7 +2436,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         symbolCount: loadedElf.symbolCount,
         match: loadedElf.match,
       },
-      authorization: { scheme: 'project token + action grantRef', grants: grantsNow().length },
+      authorization: { scheme: 'project token + host action authorization' },
       capabilities: capabilityTable({ measured: true, record }),
       device: projectionOf(scope, deviceId),
       runtime: {
@@ -3724,32 +3686,23 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const initialRunId = record.runId;
     const initialStopId = record.stop?.stopId ?? null;
-    const cleanup = findGrant(grantsNow(), params.cleanupGrantRef);
-    const valid = (original, action, impact) => {
-      if (!original) return false;
-      const live = findGrant(grantsNow(), original.id);
-      return live?.issuedAt === original.issuedAt && evaluateGrant(live, {
-        projectKey: scope.projectKey, deviceId: record.deviceId, action, impact, now: now(),
-      }).ok;
-    };
-    // 清理授权每次使用都按专用范围复核；预置落盘的宽影响/多动作清理授权同样拒绝。
-    const validCleanup = (original) => {
-      if (!original) return false;
-      const live = findGrant(grantsNow(), original.id);
-      return live?.issuedAt === original.issuedAt && isCleanupGrant(live) && evaluateGrant(live, {
-        projectKey: scope.projectKey, deviceId: record.deviceId, action: 'cleanup', impact: 'control', now: now(),
-      }).ok;
-    };
+    // 每次暂停/恢复都重新按 Host 项目作用域、真实目标、动作影响与撤销记录复核。
     let revoked = false;
     const canCapture = () => {
-      if (!valid(grant, 'capture', 'capture')) revoked = true;
+      const check = authorizeHostAction(ctx, {
+        action: 'capture', impacts: ['capture'], deviceId: record.deviceId,
+      });
+      if (check.ok !== true) revoked = true;
       return !revoked;
     };
     const canClean = (use = false) => {
-      if (!cleanup || cleanup.id === grant.id || !validCleanup(cleanup)) return false;
+      const check = authorizeHostAction(ctx, {
+        action: 'cleanup', impacts: ['control'], deviceId: record.deviceId,
+      });
+      if (check.ok !== true) return false;
       if (use) recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
         sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
-        requestId: params.requestId, stage: 'authorize-cleanup', ...grantUsed(cleanup, cleanup.id),
+        requestId: params.requestId, stage: 'authorize-cleanup', grantResult: 'used',
       });
       return true;
     };
@@ -4453,9 +4406,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         pauseBudgetMs: DEBUG_LIMITS.pauseBudgetDefaultMs,
       },
       required: {
-        authorization: actionName === 'capture'
-          ? 'grantRef action=capture'
-          : 'grantRef action=<control verb> for state-changing actions',
+        authorization: 'host project-scoped automatic authorization',
         capabilities: ['cpu0 examined', 'target state readable'],
       },
       capabilities: capabilityTable({ measured: record !== null, record }),
@@ -5057,12 +5008,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       if (item.kind === 'event_interval_ms') continue;
       if (item.kind === 'capture' || item.kind === 'snapshot') {
-        const grant = findGrant(grantsNow(), params.grantRef);
-        const evaluation = grant === null
-          ? { ok: false, reason: textOf(params.grantRef) === null ? 'grant-missing' : 'grant-not-found' }
-          : evaluateGrant(grant, {
-            projectKey: scope.projectKey, deviceId: record.deviceId, action: 'capture', impact: 'capture', now: now(),
-          });
+        const check = authorizeHostAction(ctx, {
+          action: 'capture', impacts: ['capture'], deviceId: record.deviceId,
+        });
+        const evaluation = check.ok ? { ok: true } : { ok: false, reason: check.reason };
         if (evaluation.ok !== true) {
           recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_experiment, 'blocked', 'permission_denied', {
             sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
@@ -5070,7 +5019,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             ...textOf(params.grantRef) === null ? {} : { grantId: textOf(params.grantRef) },
             grantResult: evaluation.reason,
           });
-          return debugEnvelopeError('permission_denied', '实验夹带 capture/snapshot 需要覆盖 capture 的 grantRef', {
+          return debugEnvelopeError('permission_denied', '实验夹带 capture/snapshot 未通过 Host 自动授权判定', {
             stage: 'authorize',
             executed: false,
             details: { reason: evaluation.reason, kind: item.kind },
@@ -5133,7 +5082,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       expiresAt: now() + DEBUG_LIMITS.planTtlMs,
       expectedInterventions: collect.some((item) => item.kind === 'capture') ? ['capture'] : [],
       missingConditions,
-      grant: params.grantRef === undefined ? null : { checked: true },
       ctx: { kind: identityOf(ctx).kind, actor: identityOf(ctx).actor },
     };
     plans.set(plan.planId, plan);
@@ -6065,7 +6013,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       ledgerEntries: ledgerEntries.size,
       ledgerPersistError: ledgerPersistError === null ? null : { ...ledgerPersistError },
       ledgerLoadError: ledgerLoadError === null ? null : { ...ledgerLoadError },
-      grants: grantsNow().length,
       limits: {
         maxTracesPerSession: DEBUG_LIMITS.maxTracesPerSession,
         maxRetainedTraces: DEBUG_LIMITS.maxRetainedTraces,

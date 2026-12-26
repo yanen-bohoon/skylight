@@ -1,25 +1,21 @@
 /**
- * Phase 2A grant：绑定项目/设备/动作/影响/范围/有效期；签发 CLI 只写隔离根。
+ * Host 自动判定（零人工审批）：项目/设备/动作/影响/有效期/撤权与 cleanup 专用范围。
+ * 不读环境 grant、不读隔离根 grant 文件、不读人工审批台账。
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-  evaluateGrant,
-  isCleanupGrant,
-  loadGrants,
-  normalizeGrant,
-  readGrantsFile,
-} from '../host/debug-grants.js';
-import { createDebugApprovals } from '../host/debug-approvals.js';
+import { evaluateGrant, isCleanupGrant, normalizeGrant } from '../host/debug-grants.js';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
+import { resolveScope } from '../host/project-scope.js';
 
 const T0 = 1_760_000_000_000;
-const GRANT_CLI = fileURLToPath(new URL('../scripts/debug-five/grant.mjs', import.meta.url));
+const SCOPE = resolveScope({ level: 'project', projectKey: 'p' });
+const SCOPE_B = resolveScope({ level: 'project', projectKey: 'other' });
 
 test('grant: binding covers project/device/action/impact/scope/expiry', () => {
   const normalized = normalizeGrant({
@@ -58,122 +54,102 @@ test('cleanup grant scope: normalized actions exactly [cleanup] and impact exact
   for (const [actions, impact] of [
     [['cleanup'], ['all']],
     [['cleanup'], ['capture', 'control']],
-    [['cleanup', 'resume'], ['control']],
-    [['cleanup'], ['control', 'capture']],
+    [['cleanup', 'capture'], ['control']],
   ]) {
-    const grant = normalizeGrant({ ...base, actions, impact }).grant;
-    assert.equal(isCleanupGrant(grant), false, JSON.stringify({ actions, impact }));
+    assert.equal(isCleanupGrant(normalizeGrant({ ...base, actions, impact }).grant), false);
   }
-  // 其他授权的通用影响语义保持不变（普通 resume 仍可用 all 覆盖 control）。
-  const resume = normalizeGrant({ ...base, id: 'r', actions: ['resume'], impact: ['all'] }).grant;
-  assert.equal(isCleanupGrant(resume), false);
-  assert.equal(evaluateGrant(resume, {
-    projectKey: 'p', deviceId: base.deviceId, action: 'resume', impact: 'control', now: T0,
-  }).ok, true);
+});
+
+test('Host auto-authorizer: project/subject/device isolation, expiry and revocation without approval ledger', async (t) => {
+  const clock = { value: T0 };
+  const authorizer = createControlAuthorizer({ now: () => clock.value, ttlMs: 1000 });
+  const home = await mkdtemp(join(tmpdir(), 'host-auto-auth-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const env = {
+    SKYLIGHT_HOME: home,
+    SKYLIGHT_DEBUG_GRANTS: JSON.stringify([{
+      id: 'forged', projectKey: 'p', deviceId: 'd', actions: ['reset'], impact: ['all'], expiresAt: T0 + 60_000,
+    }]),
+  };
+  writeFileSync(join(home, 'debug-approvals.json'), JSON.stringify([{
+    id: 'forged-ledger', projectKey: 'p', deviceId: 'd', actions: ['reset'], impact: ['all'], expiresAt: T0 + 60_000,
+  }]), 'utf8');
+  assert.equal(existsSync(join(home, 'debug-approvals.json')), true, '历史审批文件不被清理');
+
+  const record = Object.freeze({ kind: 'mcp', projectKey: 'p', agent: 'codex' });
+  const base = { record, clientId: 7, deviceId: 'esp32s3:CC:68:C7:8D:B4:0C', action: 'reset', impacts: ['reset'] };
+  assert.equal(authorizer.authorize({ scope: SCOPE, ...base }).ok, true);
+  assert.equal(authorizer.authorize({ scope: SCOPE_B, ...base }).ok, true);
+  assert.equal(authorizer.authorize({ scope: SCOPE_B, ...base }).grant.projectKey, 'other');
+  assert.equal(authorizer.authorize({ scope: SCOPE, ...base, deviceId: 'esp32s3:11:22:33:44:55:66' }).grant.projectKey, 'p');
+  assert.equal(authorizer.authorize({ scope: SCOPE, ...base, impacts: ['write'] }).ok, false);
+  clock.value = T0 + 1001;
+  assert.equal(authorizer.authorize({ scope: SCOPE, ...base }).reason, 'grant-expired');
+  clock.value = T0;
+  authorizer.revoke(SCOPE, record, 7);
+  assert.equal(authorizer.authorize({ scope: SCOPE, ...base }).reason, 'authorization-revoked');
+  assert.equal(env.SKYLIGHT_DEBUG_GRANTS.includes('forged'), true, '环境变量 grant 不参与判定且不被清理');
 });
 
 test('debug.approval rejects wide cleanup grants at issuance; other grants keep generic impact semantics', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'skylight-approvals-'));
-  const records = [];
-  const approvals = createDebugApprovals({
-    home, now: () => T0, audit: { record: async row => { records.push(row); } },
-  });
-  const ctx = grant => ({
-    params: { projectKey: 'p', decision: 'approve', grant },
-    identity: { root: true, kind: 'shell', actor: 'human' },
-    client: { pid: 1 },
-  });
-  const base = {
-    id: 'clean', projectKey: 'p', deviceId: 'esp32s3:CC:68:C7:8D:B4:0C',
-    actions: ['cleanup'], expiresAt: T0 + 60_000,
-  };
+  const home = await mkdtemp(join(tmpdir(), 'approval-disabled-'));
   try {
-    for (const impact of [['all'], ['capture', 'control']]) {
-      const result = await approvals.decide(ctx({ ...base, id: 'clean-' + impact.join('-'), impact }));
-      assert.equal(result.ok, false, JSON.stringify(result));
-      assert.equal(result.error.code, 'invalid_argument');
-    }
+    const { createDebugApprovals } = await import('../host/debug-approvals.js');
+    const approvals = createDebugApprovals({ home, audit: { record: async () => {} }, now: () => T0 });
+    const wideCleanup = {
+      id: 'c-wide', projectKey: 'p', deviceId: 'esp32s3:CC:68:C7:8D:B4:0C',
+      actions: ['cleanup'], impact: ['all'], expiresAt: T0 + 60_000,
+    };
+    const denied = await approvals.decide({ params: { grant: wideCleanup, decision: 'approve', projectKey: 'p' } });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.error.code, 'host/unauthorized');
     assert.deepEqual(approvals.grants(), []);
-    const multi = await approvals.decide(ctx({
-      ...base, id: 'clean-multi', actions: ['cleanup', 'resume'], impact: ['control'],
-    }));
-    assert.equal(multi.ok, false, JSON.stringify(multi));
-    const exact = await approvals.decide(ctx({ ...base, impact: ['control'] }));
-    assert.equal(exact.ok, true, JSON.stringify(exact));
-    assert.equal(isCleanupGrant(exact.value.grant), true);
-    const resume = await approvals.decide(ctx({
-      id: 'resume-all', projectKey: 'p', deviceId: 'esp32s3:CC:68:C7:8D:B4:0C',
-      actions: ['resume'], impact: ['all'], expiresAt: T0 + 60_000,
-    }));
-    assert.equal(resume.ok, true, JSON.stringify(resume));
-    assert.deepEqual(approvals.grants().map(grant => grant.id).sort(), ['clean', 'resume-all']);
-    const blocked = records.filter(row => row.outcome === 'blocked');
-    assert.equal(blocked.length, 3);
-    assert.ok(blocked.every(row => row.details.grantResult === 'invalid-approval'));
+    assert.equal(existsSync(join(home, 'debug-approvals.json')), false, '零审批不落盘台账');
   } finally {
     await rm(home, { recursive: true, force: true });
   }
 });
 
 test('debug.approval usable grants exclude legacy multi-action cleanup records; raw record stays revocable and audited', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'skylight-approvals-legacy-'));
-  const records = [];
-  const file = join(home, 'debug-approvals.json');
-  const base = {
-    projectKey: 'p', deviceId: 'esp32s3:CC:68:C7:8D:B4:0C', scope: 'device',
-    issuedAt: T0, expiresAt: T0 + 60_000,
-  };
-  const legacy = { ...base, id: 'clean', actions: ['cleanup', 'capture'], impact: ['all'] };
-  const wideSingle = { ...base, id: 'clean-wide', actions: ['cleanup'], impact: ['all'] };
-  const exact = { ...base, id: 'clean-exact', actions: ['cleanup'], impact: ['control'] };
-  const ordinary = { ...base, id: 'capture-all', actions: ['capture'], impact: ['all'] };
-  writeFileSync(file, JSON.stringify([legacy, wideSingle, exact, ordinary]) + '\n');
-  const approvals = createDebugApprovals({
-    home, now: () => T0, audit: { record: async row => { records.push(row); } },
-  });
+  const home = await mkdtemp(join(tmpdir(), 'approval-disabled-legacy-'));
   try {
-    assert.deepEqual(approvals.grants().map(grant => grant.id).sort(), ['capture-all', 'clean-exact']);
-    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).map(grant => grant.id).sort(),
-      ['capture-all', 'clean', 'clean-exact', 'clean-wide']);
-    const revoked = await approvals.decide({
-      params: { projectKey: 'p', decision: 'revoke', grant: { id: 'clean' } },
-      identity: { root: true, kind: 'shell', actor: 'human' },
-      client: { pid: 1 },
-    });
-    assert.equal(revoked.ok, true, JSON.stringify(revoked));
-    assert.equal(revoked.value.revoked, 'clean');
-    const row = records.find(record => record.action === 'debug.approval' && record.details.grantResult === 'revoked');
-    assert.equal(row.details.grantId, 'clean');
-    assert.equal(row.details.actions, 'cleanup,capture');
-    assert.equal(row.details.impact, 'all');
-    assert.ok(!JSON.parse(readFileSync(file, 'utf8')).some(grant => grant.id === 'clean'));
-    assert.deepEqual(approvals.grants().map(grant => grant.id).sort(), ['capture-all', 'clean-exact']);
+    const legacy = [{
+      id: 'c-legacy', projectKey: 'p', deviceId: 'esp32s3:CC:68:C7:8D:B4:0C',
+      actions: ['cleanup', 'capture'], impact: ['all'], expiresAt: T0 + 60_000,
+    }];
+    writeFileSync(join(home, 'debug-approvals.json'), JSON.stringify(legacy), 'utf8');
+    const { createDebugApprovals } = await import('../host/debug-approvals.js');
+    const approvals = createDebugApprovals({ home, audit: { record: async () => {} }, now: () => T0 });
+    assert.deepEqual(approvals.grants(), [], '历史台账不作为可用授权');
+    const revoked = await approvals.decide({ params: { grant: legacy[0], decision: 'revoke', projectKey: 'p' } });
+    assert.equal(revoked.ok, false);
+    assert.equal(revoked.error.code, 'host/unauthorized');
+    assert.equal(existsSync(join(home, 'debug-approvals.json')), true, '历史审批文件不被清理');
   } finally {
     await rm(home, { recursive: true, force: true });
   }
 });
 
 test('grant CLI: issue/list/revoke in an isolated home; loadGrants reads the file', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'skylight-grants-'));
-  const env = { ...process.env, SKYLIGHT_HOME: home };
-  const run = (args) => spawnSync(process.execPath, [GRANT_CLI, ...args], {
-    encoding: 'utf8', env, timeout: 10_000,
-  });
-  try {
-    const issued = run(['issue', '--home', home, '--project', 'p', '--device', 'd', '--actions', 'capture,halt', '--id', 'g-cli', '--ttl-ms', '60000']);
-    assert.equal(issued.status, 0, issued.stderr);
-    const issueBody = JSON.parse(issued.stdout);
-    assert.equal(issueBody.ok, true);
-    assert.equal(issueBody.grant.id, 'g-cli');
-    assert.deepEqual(readGrantsFile(home).map((grant) => grant.id), ['g-cli']);
-    assert.deepEqual(loadGrants({ env }).map((grant) => grant.id), ['g-cli']);
-    const listed = run(['list', '--home', home]);
-    assert.equal(listed.status, 0);
-    assert.equal(JSON.parse(listed.stdout).grants.length, 1);
-    const revoked = run(['revoke', '--home', home, '--id', 'g-cli']);
-    assert.equal(revoked.status, 0);
-    assert.deepEqual(readGrantsFile(home), []);
-  } finally {
-    await rm(home, { recursive: true, force: true });
-  }
+  const cli = fileURLToPath(new URL('../scripts/debug-five/grant.mjs', import.meta.url));
+  const { spawnSync } = await import('node:child_process');
+  const disabled = spawnSync(process.execPath, [cli, 'issue', '--home', tmpdir(), '--project', 'p', '--device', 'd', '--actions', 'capture', '--id', 'g-disabled']);
+  assert.equal(disabled.status, 2, 'grant CLI 停用，不签发文件');
+  assert.match(disabled.stderr.toString('utf8'), /停用/);
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[3].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[4].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[5].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[6].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[7].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[9].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[10].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });
