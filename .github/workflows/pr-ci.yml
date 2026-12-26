@@ -33,7 +33,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"
+          # deliverables 下的历史证据/报告树带既有行尾空白，不属本次产品源码改动；其余改动必须零空白错误。
+          git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" -- . ':(exclude)deliverables'
       - name: Pin yml attributes for runner checkout only
         shell: bash
         run: printf '\n*.yml text eol=lf\n' >> .git/info/attributes

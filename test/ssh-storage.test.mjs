@@ -33,4 +33,3 @@ test('createSshStorage: already-injected stores win over the dataDir', async () 
   await storage.profiles.write({ version: 1, projects: {} });
   assert.deepEqual(documents.current, { version: 1, projects: {} });
 });
-

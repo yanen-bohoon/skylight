@@ -356,4 +356,3 @@ test('projects RPC: root shell serial.open with folder path persists resolved pr
   assert.equal(raw.ok, true);
   assert.equal(opened[1].projectKey, 'C:\\Manual\\Key');
 });
-
