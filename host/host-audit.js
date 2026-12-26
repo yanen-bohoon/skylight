@@ -417,6 +417,7 @@ export class HostAuditLog {
       } catch {
         throw new HostAuditError('Host audit storage is unavailable');
       }
+      return true;
     };
     this.#queue = this.#queue.then(operation, operation);
     return this.#queue;

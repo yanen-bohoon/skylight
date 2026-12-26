@@ -1577,8 +1577,13 @@ export function createOpenOcdAdapter({
       if (firstError === null) firstError = cancelledResult({ operationId, reason: 'caller' });
     };
 
+    let captureRevoked = false;
     for (const name of registerNames) {
-      if (!canCapture()) return revokedCapture(before, 'halted', true);
+      if (captureRevoked || !canCapture()) {
+        captureRevoked = true;
+        if (firstError === null) firstError = revokedCapture(before, before, haltedByUs);
+        break;
+      }
       if (aborted()) { noteCancelled({ kind: 'register', name, reason: 'cancelled' }); continue; }
       if (pauseLeft() <= 0) {
         budgetExhausted = true;
@@ -1611,7 +1616,7 @@ export function createOpenOcdAdapter({
       bytesDone += 4;
     }
     for (const block of memoryBlocks) {
-      if (!canCapture()) break;
+      if (captureRevoked || !canCapture()) { captureRevoked = true; if (firstError === null) firstError = revokedCapture(before, before, haltedByUs); break; }
       if (aborted()) { noteCancelled({ kind: 'memory', address: block.address, length: block.length, reason: 'cancelled' }); continue; }
       if (pauseLeft() <= 0) {
         budgetExhausted = true;
@@ -1639,7 +1644,7 @@ export function createOpenOcdAdapter({
       itemsDone += 1;
       bytesDone += block.length;
     }
-    if (stackDepth > 0 && canCapture()) {
+    if (stackDepth > 0 && !captureRevoked && canCapture()) {
       const sp = data.registers.sp ?? data.registers.a1 ?? null;
       if (aborted()) {
         noteCancelled({ kind: 'stack', reason: 'cancelled' });
@@ -1694,7 +1699,10 @@ export function createOpenOcdAdapter({
     const linkUsable = () => failed === null && linkFailed === null && socket !== null;
     if (haltedByUs) {
       let sameStop = false;
-      if (!canCapture() && !canClean()) return revokedCapture(before, 'halted', true);
+      if (!canCapture() && !canClean()) {
+        // owned-halt 清理责任仍允许核验并恢复本次暂停的目标；只为读取停止授权。
+        captureRevoked = true;
+      }
       if (linkUsable()) {
         const verifyState = await targetStateOf({ operationId, signal: null, timeoutMs });
         const token = stopTokenSnapshot();
@@ -1728,7 +1736,7 @@ export function createOpenOcdAdapter({
         }
       }
       if (!ownershipLost) {
-        if (!canCapture() && !canClean(true)) return revokedCapture(before, 'halted', true);
+        if (!canCapture() && !canClean(true)) captureRevoked = true;
         const resume = await sendCommand('resume', {
           operationId,
           signal: signal?.aborted === true ? null : signal,
@@ -1743,7 +1751,7 @@ export function createOpenOcdAdapter({
           restoreWarning = 'resume-failed';
           if (firstError === null) firstError = resume;
         } else {
-          if (!canCapture() && !canClean()) return revokedCapture(before, 'unknown', true);
+          if (!canCapture() && !canClean()) captureRevoked = true;
           const verify = await targetStateOf({ operationId, signal: null, timeoutMs });
           if (verify.ok === true && verify.state === 'running') {
             after = 'running';
@@ -1765,8 +1773,10 @@ export function createOpenOcdAdapter({
       after = before;
       restore = 'not_needed';
     }
-    if (!canCapture()) {
-      firstError = revokedCapture(before, after, haltedByUs);
+    if (captureRevoked || !canCapture()) {
+      if (firstError === null || firstError.error?.details?.reason === 'capture-authorization-lost') {
+        firstError = revokedCapture(before, after, haltedByUs);
+      }
       captureStatus = 'failed';
       data.registers = {};
       data.memory = [];

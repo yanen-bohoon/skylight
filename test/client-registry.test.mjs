@@ -433,3 +433,110 @@ test('DOT-002: production composition root wires one authorizer and revocation c
   assert.equal(result.error?.code, 'session/scope-required', JSON.stringify(result.error).slice(0, 600));
   assert.equal(result.error?.details?.reason, 'authorization-revoked', JSON.stringify(result.error.details));
 });
+
+test('DOT-002: operation-scoped live auth rejects authorizer revoke, TTL expiry, audit false and audit throw across A/B operations', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dot002-opscope-'));
+  t.after(() => rm(root, { recursive: true, force: true }).catch(() => {}));
+  let clock = 1_760_000_000_000;
+  const token = token43(2);
+  const host = await createMainHost({
+    directory: join(root, 'host'),
+    dataDir: join(root, 'data'),
+    logsDir: join(root, 'logs'),
+    token,
+    now: () => clock,
+    acquire: async () => ({ ok: true, mode: 'spawn' }),
+    listen: async () => ({ url: 'http://127.0.0.1:1', close: async () => {} }),
+    launcherMigration: null,
+    storageMigration: null,
+    warn: () => {},
+    services: ({ env, dataDir, logsDir, now, warn }) => createRealHostServices({
+      env,
+      dataDir,
+      logsDir,
+      now,
+      warn,
+      catalog: {
+        list: async () => [{ path: 'COM7', stableId: 'A', pnpId: 'A' }, { path: 'COM8', stableId: 'B', pnpId: 'B' }],
+        discover() { return this.list(); },
+        dispose() {},
+      },
+      transportFactory: () => ({
+        async open() {}, async close() {},
+        onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
+        async write() {}, async setSignals() {},
+      }),
+      flashToolOptions: {
+        processRunner: async (_cmd, args) => {
+          dangerousCalls.push(Array.isArray(args) ? args : args?.args);
+          return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+        },
+        fileSystem: {
+          async readFile() { return Buffer.alloc(16, 1); },
+          async stat() { return { size: 16 }; },
+          async mkdir() {}, async unlink() {},
+        },
+      },
+    }),
+  });
+  t.after(() => host.dispose());
+  const dangerousCalls = [];
+  const dispatcher = host.dispatcher;
+  const services = host.services;
+  const clients = host.clients;
+  const sha256 = createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex');
+  const tokenA = clients.register({ kind: 'mcp', projectKey: 'dot002-a', agent: 'agent-a' }).token;
+  const tokenB = clients.register({ kind: 'mcp', projectKey: 'dot002-b', agent: 'agent-b' }).token;
+  assert.equal(services.controlAuthorizer, dispatcher.controlAuthorizer, '单一 authorizer');
+
+  const open = async (token, projectKey, path, stableId) => {
+    const r = await dispatcher.dispatch({
+      action: 'serial.open',
+      params: { projectKey, path, stableId, baudRate: 115200 },
+      client: { kind: 'mcp', pid: 1 },
+    }, { token });
+    assert.equal(r.ok, true, JSON.stringify(r));
+    return r.value.session.id;
+  };
+  const sessionA = await open(tokenA, 'dot002-a', 'COM7', 'A');
+  const sessionB = await open(tokenB, 'dot002-b', 'COM8', 'B');
+  const flash = (token, projectKey, devSessionId, action = 'flash') => dispatcher.dispatch({
+    action: 'serial.flash',
+    params: {
+      projectKey, action, devSessionId, firmwarePath: 'C:\\fw\\test.bin', offset: '0x10000',
+      expectedChip: 'esp32s3', sha256, waitForDeviceMs: 1,
+    },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token });
+
+  // ① 主动撤销 authorizer 项目授权：下一次危险操作立即拒绝，且不影响 B 项目。
+  services.controlAuthorizer.revoke({ level: 'project', projectKey: 'dot002-a' });
+  const deniedA = await flash(tokenA, 'dot002-a', sessionA);
+  assert.equal(deniedA.ok, false, JSON.stringify(deniedA));
+  assert.equal(deniedA.error.details?.reason, 'authorization-revoked', JSON.stringify(deniedA.error));
+  const okB = await flash(tokenB, 'dot002-b', sessionB);
+  assert.equal(okB.ok, true, JSON.stringify(okB));
+  const callsAfterA = dangerousCalls.length;
+
+  // ② TTL 过期：推进时钟后拒绝，零新增危险进程。
+  clock += 4_000_000;
+  const expired = await flash(tokenA, 'dot002-a', sessionA);
+  assert.equal(expired.ok, false, JSON.stringify(expired));
+  assert.equal(expired.error.details?.reason, 'authorization-revoked', JSON.stringify(expired.error));
+  assert.equal(dangerousCalls.length, callsAfterA, '撤权/过期后零新增危险进程');
+
+  // ③ 审计探针返回 false 或抛错：严格拒绝，零新增危险进程。
+  clock = 1_760_000_000_000;
+  services.controlAuthorizer.revoke({ level: 'project', projectKey: 'dot002-b' });
+  const originalAudit = services.audit;
+  services.audit = { async ensureWritable() { return false; } };
+  const falseAudit = await flash(tokenB, 'dot002-b', sessionB);
+  assert.equal(falseAudit.ok, false, JSON.stringify(falseAudit));
+  assert.equal(falseAudit.error.details?.reason, 'audit-unavailable', JSON.stringify(falseAudit.error));
+  services.audit = { async ensureWritable() { throw new Error('audit lock lost'); } };
+  const thrownAudit = await flash(tokenB, 'dot002-b', sessionB);
+  assert.equal(thrownAudit.ok, false, JSON.stringify(thrownAudit));
+  assert.equal(thrownAudit.error.details?.reason, 'audit-unavailable', JSON.stringify(thrownAudit.error));
+  assert.equal(dangerousCalls.length, callsAfterA, '审计 false/抛错后零新增危险进程');
+  services.audit = originalAudit;
+});

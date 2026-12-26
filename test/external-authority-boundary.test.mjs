@@ -304,3 +304,75 @@ test('DOT-001: default probe enumeration passes authenticated ctx; injected list
   assert.equal(cross.ok, false);
   assert.equal(cross.error.code, 'session/scope-required', JSON.stringify(cross));
 });
+
+test('DOT-002: standalone reset and resetAfter hard honor operation-scoped revocation after offline wait', async (t) => {
+  const workDir = mkdtempSync(join(tmpdir(), 'dot002-reset-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const home = join(workDir, 'home');
+  mkdirSync(home, { recursive: true });
+  const dangerousCalls = [];
+  let releaseWait;
+  const gate = new Promise((resolve) => { releaseWait = resolve; });
+  const root = createHostServices({
+    env: { SKYLIGHT_HOME: home },
+    dataDir: join(workDir, 'data'),
+    logsDir: join(workDir, 'logs'),
+    warn: () => {},
+    catalog: {
+      rows: [{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\RESET1', serialNumber: 'RESET1', stableId: 'USB\\VID_303A&PID_1001\\RESET1' }],
+      async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {},
+    },
+    transportFactory: () => ({
+      async open() {}, async close() {},
+      onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
+      async write() {}, async setSignals() {},
+      async hardReset() { dangerousCalls.push('hardReset'); return { applied: true }; },
+    }),
+    flashToolOptions: {
+      processRunner: async (_cmd, args) => {
+        dangerousCalls.push(Array.isArray(args) ? args : args?.args);
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+      },
+      fileSystem: {
+        async readFile() { return Buffer.alloc(16, 1); },
+        async stat() { return { size: 16 }; },
+        async mkdir() {}, async unlink() {},
+      },
+    },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const token = clients.register({ kind: 'mcp', projectKey: PROJECT_A }).token;
+  const dispatcher = createActionDispatcher({ clientRegistry: clients, services: root, controlAuthorizer: root.controlAuthorizer });
+  const call = (params) => dispatcher.dispatch({
+    action: 'serial.flash', params: { projectKey: PROJECT_A, ...params }, client: { kind: 'mcp', pid: 1 },
+  }, { token });
+  const opened = await dispatcher.dispatch({
+    action: 'serial.open',
+    params: { projectKey: PROJECT_A, path: 'COM7', stableId: 'USB\\VID_303A&PID_1001\\RESET1', baudRate: 115200 },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const devSessionId = opened.value.session.id;
+  const session = root.sessions.findSerialSession({ sessionId: devSessionId, scope: { level: 'project', projectKey: PROJECT_A } });
+  session.getState = () => 'waiting-device';
+  session.waitForOnline = async () => {
+    await gate;
+    return { online: true, state: 'connected', lastSeen: Date.now() };
+  };
+
+  // 等待期间撤销项目授权 → 独立 reset 与 resetAfter hard 均零危险进程。
+  const sha256 = createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex');
+  const resetPromise = call({ action: 'reset', devSessionId, waitForDeviceMs: 5000 });
+  const flashPromise = call({
+    action: 'flash', devSessionId, firmwarePath: 'C:\\fw\\reset.bin', offset: '0x10000',
+    expectedChip: 'esp32s3', sha256, resetAfter: 'hard', waitForDeviceMs: 5000,
+  });
+  await new Promise((done) => setTimeout(done, 50));
+  root.controlAuthorizer.revoke({ level: 'project', projectKey: PROJECT_A });
+  releaseWait();
+  const [reset, flash] = await Promise.all([resetPromise, flashPromise]);
+  assert.equal(reset.ok, false, JSON.stringify(reset));
+  assert.equal(flash.ok, false, JSON.stringify(flash));
+  assert.equal(dangerousCalls.length, 0, `撤权后零复位/零烧录 ${JSON.stringify(dangerousCalls)}`);
+});

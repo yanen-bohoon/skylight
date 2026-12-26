@@ -2029,7 +2029,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       aliases: actionAliases,
     });
     if (auth.ok === true && typeof ctx.beforeHardware === 'function') {
-      const live = await ctx.beforeHardware();
+      const live = await ctx.beforeHardware({
+        action,
+        impacts: impact === null ? [] : [impact],
+        deviceId,
+        contextAction: actionAliases.length > 0 ? actionAliases[0] : null,
+        sessionId: null,
+      });
       if (live?.ok !== true) {
         return { failure: debugEnvelopeError('permission_denied', `动作 ${action} 的活体审计或令牌核验失败`, {
           stage: 'authorize',

@@ -1162,3 +1162,72 @@ test('DOT-004: owned-halt cleanup restores our own paused target after initiator
     await rm(home, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test('DOT-004: pre-existing halted target is never resumed; revocation during read restores nothing', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dot004-prehalted-'));
+  const auditRows = [];
+  const audit = { async recordBestEffort(row) { auditRows.push(row); } };
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    mode: 'initially-halted',
+    now: () => T0,
+    audit,
+    controlAuthorizer: authorizer,
+    adapterFactory: (adapterOptions) => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: { ...process.env, FAKE_OPENOCD_MODE: 'initially-halted' },
+        expectedSerial: MAC, adapterSerial: MAC,
+        requestTimeoutMs: 2000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: async (request) => {
+          if (request?.method === 'capture') {
+            const originalCanCapture = request.params.canCapture;
+            let calls = 0;
+            request.params.canCapture = () => {
+              const ok = originalCanCapture();
+              calls += 1;
+              // 原本 halted：capture 内预检确认 halted 后、读取循环前撤权（第 3 次放行后撤权，第 4 次起拒绝）。
+              if (calls === 3) authorizer.revoke({ level: 'project', projectKey: PROJECT });
+              return ok;
+            };
+          }
+          return raw.request(request);
+        },
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'dot004-pre-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const include = [{ kind: 'registers', names: ['pc'] }];
+    const result = await call('debug.control', { action: 'capture', sessionId, generation, requestId: 'dot004-pre-capture', include });
+    assert.equal(result.ok, false, '读取开始后撤权必须拒绝交付数据');
+    assert.equal(result.error.code, 'permission_denied', JSON.stringify(result));
+    assert.equal(result.error.details.reason, 'capture-authorization-lost', JSON.stringify(result));
+    assert.equal(result.before, 'halted', JSON.stringify(result));
+    assert.equal(result.after, 'halted', JSON.stringify(result));
+    assert.equal(result.haltedByUs, false, JSON.stringify(result));
+    assert.equal(result.restore, 'not_needed', JSON.stringify(result));
+    assert.equal(result.ownership, 'pre-existing', JSON.stringify(result));
+    assert.equal(authorizer.stats().ownedHalts, 0, '原本 halted 不登记 owned halt');
+    const log = adapterRef.output().stderr;
+    assert.match(log, /cmd esp32s3\.cpu0 curstate/, '实际回读过 CPU0 状态');
+    assert.doesNotMatch(log, /cmd halt/, '原本 halted 不发送 halt');
+    assert.doesNotMatch(log, /cmd resume/, '原本 halted 绝不发送 resume');
+    assert.doesNotMatch(log, /UNEXPECTED_RESUME_IN_INITIALLY_HALTED/, '假适配器未收到 resume');
+  } finally {
+    await debugTools.dispose();
+    await rm(home, { recursive: true, force: true }).catch(() => {});
+  }
+});

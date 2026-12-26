@@ -776,7 +776,7 @@ function resultIsDeviceLost(result) {
   return isDeviceLostOutput(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
 }
 
-async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe, exec = null }) {
+async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe, beforeHardware = null, hardwareCheck = null }) {
   let stdoutStreamed = false;
   let stderrStreamed = false;
   // F3：外围只留与内层同口径的 64 KiB 尾巴；完整块只实时转发，不再无界拼接。
@@ -799,15 +799,18 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
       onStderr?.(text);
     },
   };
-  const liveAuth = exec?.[FLASH_LIVE_AUTH] ?? execRef?.[FLASH_LIVE_AUTH] ?? activeFlashLiveAuth;
-  if (typeof liveAuth === 'function') {
-    const live = await liveAuth();
-    if (live?.ok !== true) {
-      const denied = new Error('authorization-revoked');
-      denied.authorizationDenied = true;
-      denied.details = { reason: live?.reason ?? 'authorization-revoked' };
-      throw denied;
-    }
+  if (typeof beforeHardware !== 'function') {
+    const denied = new Error('authorization-revoked');
+    denied.authorizationDenied = true;
+    denied.details = { reason: 'grant-source-unavailable' };
+    throw denied;
+  }
+  const live = await beforeHardware(hardwareCheck ?? {});
+  if (live?.ok !== true) {
+    const denied = new Error('authorization-revoked');
+    denied.authorizationDenied = true;
+    denied.details = { reason: live?.reason ?? 'authorization-revoked' };
+    throw denied;
   }
   try {
     const raw = processRunner.length >= 2
@@ -1100,6 +1103,7 @@ async function convertPreparedElf({
     extraArgs,
     signal: toolSignal,
     timeoutMs: toolTimeoutMs,
+    beforeHardware: async () => ({ ok: true }),
   });
   const converted = await convertElfImage({
     target: firmware.elfTarget,
@@ -1282,10 +1286,7 @@ function chipsMatch(actual, expected) {
   return normalize(actual) === normalize(expected);
 }
 
-let execRef = null;
-export let activeFlashLiveAuth = null;
-export function setActiveFlashLiveAuth(fn) { activeFlashLiveAuth = fn; }
-async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null }) {
+async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null, beforeHardware = null, hardwareCheck = null }) {
   const port = args.portPath ?? args.activePort;
   if (port === null) return failure('flash/invalid-plan', 'probe requires portPath or an active session');
   const esptool = await resolveEsptoolSafe(resolveEsptool);
@@ -1311,7 +1312,8 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
     result = await runEsptool({
       processRunner,
       esptool,
-      exec: execRef,
+      beforeHardware,
+      hardwareCheck,
       extraArgs: ['--port', port, 'chip_id'],
       signal,
       timeoutMs: args.timeoutMs,
@@ -1402,7 +1404,7 @@ function workflowEvent(service, text, kind, scope, sessionId = null) {
   }
 }
 
-async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, exec = null }) {
+async function runStandaloneProbe({ args, service, processRunner, resolveEsptool, signal, scope, cancelRequested, operationId, beforeHardware = null }) {
   const cancelled = () => typeof cancelRequested === 'function' && cancelRequested() === true;
   if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
   const target = resolveTarget({ args, service, scope });
@@ -1443,7 +1445,6 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
   });
   if (!probeLock.ok) return probeLock.result;
 
-  execRef = exec;
   try {
     return await service.withFlashSuspended('probe', async (flash) => {
       if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
@@ -1460,6 +1461,8 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         processRunner,
         resolveEsptool,
         signal,
+        beforeHardware,
+        hardwareCheck: { action: 'probe', impacts: ['read'], deviceId: probeBinding.targetDeviceId, sessionId: identity.id },
         output: flash.output,
         beforeRun: async () => {
           const lock = lockCheckAgainst(service, {
@@ -1577,6 +1580,7 @@ async function performFlashAction({
   timeline = null,
   records = null,
   preAllocatedFlashId = null,
+  beforeHardware = null,
 }) {
   // ② 解析目标：只接受显式 devSessionId。
   let target = baseline;
@@ -1772,6 +1776,8 @@ async function performFlashAction({
           processRunner,
           resolveEsptool,
           signal: exec?.signal,
+          beforeHardware,
+          hardwareCheck: { action: 'probe', impacts: ['read'], deviceId: lockedBinding.targetDeviceId, sessionId: identity.id },
           output: flash.output,
           beforeRun: async () => {
             const lock = lockCheckAgainst(service, {
@@ -1862,7 +1868,8 @@ async function performFlashAction({
           result = await runEsptool({
             processRunner,
             esptool,
-            exec,
+            beforeHardware,
+            hardwareCheck: { action, impacts: action === 'flash' && args.resetAfter === 'hard' ? ['write', 'reset'] : ['write'], deviceId: lockedBinding.targetDeviceId, sessionId: identity.id, ...(action === 'flash' && args.resetAfter === 'hard' ? { contextAction: 'flash:hard-reset' } : {}) },
             extraArgs: commandArgs.slice(esptool.args.length),
             signal: exec?.signal,
             timeoutMs: args.timeoutMs,
@@ -2039,6 +2046,8 @@ async function performFlashAction({
         onResetApplied,
         flashId: flashLinkId,
         timeline,
+        beforeHardware,
+        hardwareCheck: { action: 'reset', impacts: ['reset'], deviceId: lockedBinding.targetDeviceId, sessionId: identity.id },
       });
       if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
         try {
@@ -2341,7 +2350,7 @@ async function runHistoryAction({ values, scope, records }) {
   };
 }
 
-async function runResetAction({ values, service, exec, scope, startTime, now, timeline = null }) {
+async function runResetAction({ values, service, exec, scope, startTime, now, timeline = null, beforeHardware = null }) {
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
   const resolved = await resolveOrPrepareTarget({ args: values, service, scope });
   if (!resolved.ok) return ensureNotExecutedShape(resolved.result);
@@ -2418,6 +2427,8 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
     onResetApplied,
     flashId: resetCorrelationId,
     timeline,
+    beforeHardware,
+    hardwareCheck: { action: 'reset', impacts: ['reset'], deviceId: operationBindingOf(service, identity.id, scope)?.targetDeviceId ?? null, sessionId: identity.id },
   });
   if (reset.applied === true && timeline !== null && typeof timeline.recordBootLogGap === 'function') {
     try {
@@ -2687,12 +2698,13 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       return notExecutedFailure('session/scope-required', '烧录需要项目级可信作用域，禁止 global/session/缺失作用域直接烧录');
     }
     const startTime = now();
+    const beforeHardware = exec?.[FLASH_LIVE_AUTH] ?? (async () => ({ ok: true }));
 
     if (values.action === 'history') {
       return runHistoryAction({ values, scope, records });
     }
     if (values.action === 'reset') {
-      return runResetAction({ values, service, exec, scope, startTime, now, timeline });
+      return runResetAction({ values, service, exec, scope, startTime, now, timeline, beforeHardware });
     }
     if (values.action === 'probe') {
       if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
@@ -2705,7 +2717,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         scope,
         cancelRequested: exec?.cancelRequested,
         operationId: exec?.operationId,
-        exec,
+        beforeHardware,
       });
     }
 
@@ -2743,6 +2755,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         timeline,
         records,
         preAllocatedFlashId: `flash-${randomUUID()}`,
+        beforeHardware,
       });
     }
 
@@ -2807,6 +2820,7 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
         timeline,
         records,
         preAllocatedFlashId: `flash-${randomUUID()}`,
+        beforeHardware,
       });
     } catch (error) {
       if (error?.authorizationDenied === true) {
@@ -3097,7 +3111,7 @@ function tryParseBootLine(line) {
  * 避免漏掉最早的启动行；收集有界（行数/字符上限），丢行/截断/缺口如实记录。
  */
 async function resetAndCaptureBootLog({
-  session, service, scope, sessionId, portAtStart, resetTimeoutMs, bootLogMs, signal, reason = 'reset', onResetApplied = null, flashId = null, timeline = null,
+  session, service, scope, sessionId, portAtStart, resetTimeoutMs, bootLogMs, signal, reason = 'reset', onResetApplied = null, flashId = null, timeline = null, beforeHardware = null, hardwareCheck = null,
 }) {
   const boot = {
     requestedMs: Number.isInteger(bootLogMs) && bootLogMs >= 0 ? bootLogMs : 0,
@@ -3204,13 +3218,15 @@ async function resetAndCaptureBootLog({
       reset.error = 'hardReset is not supported by this session';
       return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
-    const liveResetAuth = execRef?.[FLASH_LIVE_AUTH] ?? null;
-    if (typeof liveResetAuth === 'function' && (await liveResetAuth())?.ok !== true) {
-      reset.aborted = true;
-      reset.skipped = true;
-      boot.aborted = true;
-      captureAborted = true;
-      return { reset, bootLog: settleCapture(boot, resetSentAt) };
+    if (typeof beforeHardware === 'function') {
+      const live = await beforeHardware(hardwareCheck ?? {});
+      if (live?.ok !== true) {
+        reset.aborted = true;
+        reset.skipped = true;
+        boot.aborted = true;
+        captureAborted = true;
+        return { reset, bootLog: settleCapture(boot, resetSentAt) };
+      }
     }
     const localAbort = new AbortController();
     const onOuterAbort = () => localAbort.abort();

@@ -115,7 +115,7 @@ function scheduleExamination() {
   }, examDelayMs);
 }
 
-let halted = false;
+let halted = mode === 'initially-halted';
 let targetsCalls = 0;
 const targetsDelayFrom = Math.max(1, Number(process.env.FAKE_TARGETS_DELAY_FROM ?? 1) || 1);
 const targetsDelayMs = Number(process.env.FAKE_TARGETS_DELAY_MS ?? 0) || 0;
@@ -394,6 +394,10 @@ async function executeCommand(inner) {
   }
   if (inner === 'resume') {
     if (!cpu0) return { ok: false, error: '' };
+    if (mode === 'initially-halted') {
+      say('Info : UNEXPECTED_RESUME_IN_INITIALLY_HALTED');
+      return { ok: false, error: 'unexpected resume in initially-halted mode' };
+    }
     if (mode === 'hang-resume') return new Promise(() => {});
     if (mode === 'bp-hit' && breakpoints.size > 0) {
       halted = true;

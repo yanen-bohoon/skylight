@@ -678,3 +678,71 @@ test('zero-approval invariant: schema carries no human grantRef or pending-appro
   assert.equal('grantRef' in TOOLS[7].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
   assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });
+
+test('DOT-003: audit writable at entry but failing after probe/reset blocks all writes and resets', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot003-late-audit-'));
+  tempDirs.push(workDir);
+  const dataDir = join(workDir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  let writable = true;
+  let auditWrites = 0;
+  const failingFs = {
+    readFile: async () => '{"version":1,"entries":[]}',
+    writeFile: async () => { auditWrites += 1; if (!writable) throw new Error('disk full'); },
+    mkdir: async () => {},
+    rename: async () => { auditWrites += 1; if (!writable) throw new Error('disk full'); },
+    unlink: async () => {},
+    stat: async () => ({ mode: 0o600 }),
+    chmod: async () => {},
+    lstat: async () => ({ mode: 0o600, isDirectory: () => true }),
+    open: async () => { if (!writable) throw new Error('disk full'); return { fd: 1, close: async () => {} }; },
+  };
+  const root = createHostServices({
+    env: {},
+    dataDir,
+    logsDir: join(workDir, 'logs'),
+    warn: () => {},
+    now: () => T0,
+    fileSystem: failingFs,
+    catalog: { list: async () => [{ stableId: 'A', path: 'COM7', pnpId: 'A' }] },
+    transportFactory: fakeSerialTransport,
+    flashToolOptions: { processRunner: async () => { throw new Error('unexpected esptool'); } },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const harness = actionHarness({ services: root, clients, now: () => T0, controlAuthorizer: root.controlAuthorizer });
+  const tokenA = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
+  const opened = await harness.call('serial.open', { projectKey: PROJECT_A, path: 'COM7', stableId: 'A', baudRate: 115200 }, { token: tokenA });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const devSessionId = opened.value.session.id;
+  const calls = [];
+  const probeCalls = [];
+  root.flash.execute = async () => { calls.push('flash'); return { ok: true }; };
+
+  // 入口成功 → 审计写失败发生在等待/探针之后 → 拒绝且零业务操作。
+  const probeResult = await harness.dispatcher.dispatch({
+    action: 'serial.flash',
+    params: { projectKey: PROJECT_A, action: 'flash', devSessionId, firmwarePath: 'C:\\fw.bin', offset: '0x10000', expectedChip: 'esp32s3', sha256: 'a'.repeat(64), waitForDeviceMs: 1 },
+    client: { kind: 'cli', pid: 1 },
+  }, { token: tokenA });
+  assert.equal(probeResult.ok, true, `probeResult ${JSON.stringify(probeResult).slice(0, 200)}`);
+  const callsBeforeFailure = calls.length + probeCalls.length;
+  writable = false;
+  const afterProbe = await harness.dispatcher.dispatch({
+    action: 'serial.flash',
+    params: { projectKey: PROJECT_A, action: 'flash', devSessionId, firmwarePath: 'C:\\fw.bin', offset: '0x10000', expectedChip: 'esp32s3', sha256: 'a'.repeat(64) },
+    client: { kind: 'cli', pid: 1 },
+  }, { token: tokenA });
+  assert.equal(afterProbe.ok, false, JSON.stringify(afterProbe));
+  assert.equal(afterProbe.error.details?.reason, 'audit-unavailable', JSON.stringify(afterProbe.error));
+  assert.equal(calls.length + probeCalls.length, callsBeforeFailure, '审计失效后零新增业务操作');
+
+  // 单独 reset 同样拒绝且不执行复位。
+  const reset = await harness.dispatcher.dispatch({
+    action: 'serial.flash',
+    params: { projectKey: PROJECT_A, action: 'reset', devSessionId },
+    client: { kind: 'cli', pid: 1 },
+  }, { token: tokenA });
+  assert.equal(reset.ok, false, JSON.stringify(reset));
+  assert.equal(reset.error.details?.reason, 'audit-unavailable', JSON.stringify(reset.error));
+});

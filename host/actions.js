@@ -91,7 +91,7 @@ import { DRIVER_REGISTRY } from './driver-catalog.js';
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
-import { setActiveFlashLiveAuth } from './flash-tool.js';
+import { ACTION_IMPACTS } from './host-policy.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -1422,7 +1422,8 @@ function ensureAuditWritable(services) {
   if (audit === null || audit === undefined) return true;
   if (typeof audit.ensureWritable !== 'function') return true;
   try {
-    return Promise.resolve(audit.ensureWritable()).then(() => true, () => false);
+    // 只接受严格为 true 的 await 结果；false / undefined / 异常一律视为不可写。
+    return Promise.resolve(audit.ensureWritable()).then((value) => value === true, () => false);
   } catch {
     return false;
   }
@@ -1587,21 +1588,16 @@ async function runSerialFlash(ctx) {
       cleanupGrantRef: _cleanupGrantRef, ...flashParams
     } = ctx.params;
     const liveAuth = typeof ctx.beforeHardware === 'function' ? ctx.beforeHardware : null;
-    setActiveFlashLiveAuth(liveAuth);
-    try {
-      result = await tool.execute(flashParams, {
-        // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
-        scope: ctx.scope,
-        signal: ctx.signal,
-        // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
-        // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
-        operationId: ctx.operationId,
-        cancelRequested: ctx.cancelRequested,
-        ...(liveAuth === null ? {} : { [FLASH_LIVE_AUTH]: liveAuth }),
-      });
-    } finally {
-      setActiveFlashLiveAuth(null);
-    }
+    result = await tool.execute(flashParams, {
+      // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
+      scope: ctx.scope,
+      signal: ctx.signal,
+      // 第二阶段：取消信号会中止正在执行的 esptool（回收进程树）；工具在结果里区分
+      // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
+      operationId: ctx.operationId,
+      cancelRequested: ctx.cancelRequested,
+      ...(liveAuth === null ? {} : { [FLASH_LIVE_AUTH]: liveAuth }),
+    });
   } catch (error) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
@@ -2520,18 +2516,42 @@ export function createActionDispatcher({
     now,
     // 可信注册表活体查询：待执行/长等待操作在每次实际写或暂停前复核令牌生命周期。
     liveAuthorize,
-    // 高影响动作在写入/暂停前的活体审计与令牌复核（内部槽，不进入冻结 exec 形状）。
-    beforeHardware: highImpact === null ? null : () => {
-      const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
-      if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
-        return { ok: false, reason: 'authorization-revoked' };
+    // 请求级活体核验：绑定本次令牌/主体/项目/动作，重验可信 registry、authorizer（含撤权/TTL）、
+    // 目标绑定和审计可写；仅在 await 审计严格为 true 后再次重验授权与目标。
+    beforeHardware: highImpact === null ? null : async ({ action, impacts, deviceId, contextAction = null, sessionId = null } = {}) => {
+      const checkLive = () => {
+        const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
+        if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
+          return { ok: false, reason: 'authorization-revoked' };
+        }
+        const authSource = authorizer ?? services?.controlAuthorizer ?? null;
+        if (typeof authSource?.authorize !== 'function') return { ok: false, reason: 'grant-source-unavailable' };
+
+        const auth = authSource.authorize({
+          scope: live.scope,
+          record: live.record ?? clientRecord,
+          clientId: live.clientId ?? clientId,
+          deviceId,
+          action,
+          impacts: impacts ?? [],
+          aliases: contextAction !== null && !ACTION_IMPACTS[contextAction] ? [contextAction] : [],
+          contextAction: ACTION_IMPACTS[contextAction] ? contextAction : null,
+        });
+        if (auth.ok !== true) return { ok: false, reason: auth.reason };
+        return { ok: true, grant: auth.grant };
+      };
+      const before = checkLive();
+      if (!before.ok) {
+        if (before.reason === 'grant-source-unavailable' && typeof liveAuthorize !== 'function') return { ok: true };
+        return before;
       }
-      const auditProbe = ensureAuditWritable(services);
-      const auditReady = typeof auditProbe?.then === 'function' ? auditProbe : Promise.resolve(auditProbe);
-      return auditReady.then(() => ({ ok: true }), () => ({ ok: false, reason: 'audit-unavailable' }));
+      const auditProbe = await ensureAuditWritable(services);
+      if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable' };
+      const checkAfterAudit = checkLive();
+      if (checkAfterAudit.ok !== true) return checkAfterAudit;
+      // 异步审计后再次重验令牌与授权，防止等待期间撤权/TTL 到期。
+      return checkAfterAudit;
     },
-    // 活体鉴权通过非枚举内部槽传给 flash-tool，不污染冻结的 exec 参数形状。
-    ...(typeof liveAuthorize === 'function' ? { flashAuth: () => authorizeFlashGrant(ctxRef) } : {}),
     // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
     // 上下文却没这个字段"的占位状态。
     operationId: operation.id,

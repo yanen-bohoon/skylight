@@ -22,6 +22,7 @@ export const ACTION_IMPACTS = Object.freeze({
   experiment: ['experiment'],
   cleanup: ['control'],
   flash: ['write'],
+  probe: ['read'],
   'flash:hard-reset': ['write', 'reset'],
   erase: ['write'],
 });
