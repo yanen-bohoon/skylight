@@ -405,3 +405,41 @@ test('P5 maintenance lock: unclear directory/file permissions or non-file paths 
   assert.equal(dirStats.mode & 0o077, 0, 'stable lock directory must stay private');
   assert.equal(P5_MAINTENANCE_LOCK_FILE, 'maintenance.lock');
 });
+
+
+test('P5 maintenance lock: zero-wait contender rejects immediately while first caller is still acquiring', { timeout: 60000 }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'p5-lock-zero-wait-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const sshDir = join(root, 'ssh');
+  let firstSettled = false;
+  const firstPromise = acquireP5MaintenanceLock({ sshDir, kind: 'migration', waitMs: 5000, pollMs: 5 })
+    .finally(() => { firstSettled = true; });
+  // The first caller has synchronously enqueued its pending turn, but its
+  // holder assignment has not completed yet (loadKernelApi/open awaits).
+  assert.equal(firstSettled, false, 'first acquisition should still be pending');
+  const started = Date.now();
+  const second = await Promise.race([
+    acquireP5MaintenanceLock({ sshDir, kind: 'storage-write', waitMs: 0, pollMs: 5 })
+      .then((lock) => ({ acquired: true, lock }), (error) => ({ acquired: false, error })),
+    new Promise((resolve) => setTimeout(() => resolve({ timedOut: true }), 500)),
+  ]);
+  const elapsed = Date.now() - started;
+  assert.equal(second.timedOut, undefined, 'zero-wait contender must not wait behind a pending acquisition');
+  assert.equal(second.acquired, false, 'zero-wait contender must be rejected');
+  assert.equal(second.error instanceof P5MaintenanceLockError, true);
+  assert.equal(second.error.reason, 'migration-busy');
+  assert.equal(firstSettled, false, 'first acquisition must still be pending when second is rejected');
+  assert.equal(elapsed < 500, true, `zero-wait rejection should be immediate (${elapsed}ms)`);
+  const firstLock = await firstPromise;
+  try {
+    const whileHeld = await acquireP5MaintenanceLock({ sshDir, kind: 'storage-write', waitMs: 0, pollMs: 5 })
+      .then((lock) => ({ acquired: true, lock }), (error) => ({ acquired: false, error }));
+    assert.equal(whileHeld.acquired, false, 'zero-wait contender must reject while holder is established');
+    assert.equal(whileHeld.error instanceof P5MaintenanceLockError, true);
+    assert.equal(whileHeld.error.reason, 'migration-busy');
+  } finally {
+    await firstLock.release();
+  }
+  const next = await acquireP5MaintenanceLock({ sshDir, kind: 'migration', waitMs: 1000, pollMs: 5 });
+  await next.release();
+});

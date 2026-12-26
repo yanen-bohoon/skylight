@@ -106,7 +106,7 @@ const lockStates = new Map();
 function stateFor(lockPath) {
   let state = lockStates.get(lockPath);
   if (state === undefined) {
-    state = { holder: null, tail: Promise.resolve() };
+    state = { holder: null, tail: Promise.resolve(), pending: [] };
     lockStates.set(lockPath, state);
   }
   return state;
@@ -387,10 +387,19 @@ export async function acquireP5MaintenanceLock({
   const rejected = new Set(Array.isArray(rejectKinds) ? rejectKinds : []);
   const deadline = Date.now() + Math.max(0, Number.isFinite(waitMs) ? waitMs : 10000);
 
+  const pendingHead = state.pending[0] ?? null;
+  const blocker = state.holder ?? pendingHead;
   if (state.holder !== null && rejected.has(state.holder.kind)) {
     throw busyError(state.holder.kind, state.holder.pid);
   }
+  // A queued turn is already a holder-to-be: zero-wait/expired callers must
+  // reject immediately instead of waiting for the first caller to finish.
+  if (blocker !== null && Date.now() >= deadline) {
+    throw busyError(blocker.kind, blocker.pid, true);
+  }
 
+  const pendingEntry = { kind, pid: process.pid };
+  state.pending.push(pendingEntry);
   let releaseTurn;
   const turn = new Promise((resolve) => { releaseTurn = resolve; });
   const previous = state.tail;
@@ -399,13 +408,11 @@ export async function acquireP5MaintenanceLock({
   const finishTurn = () => {
     if (turnReleased) return;
     turnReleased = true;
+    const index = state.pending.indexOf(pendingEntry);
+    if (index >= 0) state.pending.splice(index, 1);
     releaseTurn();
   };
 
-  if (state.holder !== null && Date.now() >= deadline) {
-    finishTurn();
-    throw busyError(state.holder.kind, state.holder.pid, true);
-  }
   const remaining = deadline - Date.now();
   if (remaining > 0) {
     let timer = null;
@@ -415,9 +422,9 @@ export async function acquireP5MaintenanceLock({
     ]);
     if (timer !== null) clearTimeout(timer);
     if (outcome === 'timeout') {
+      const blockerNow = state.holder ?? state.pending.find((entry) => entry !== pendingEntry) ?? null;
       finishTurn();
-      const holder = state.holder;
-      throw busyError(holder?.kind ?? 'unknown', holder?.pid ?? null, true);
+      throw busyError(blockerNow?.kind ?? 'unknown', blockerNow?.pid ?? null, true);
     }
   } else {
     await previous;
