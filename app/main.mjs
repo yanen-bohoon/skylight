@@ -642,6 +642,40 @@ export async function createMainHost({
     })
     : null;
 
+  // P5 切换/回滚与 Host 启动共用同一把跨进程维护锁：先实际取得锁，再检查状态并启动服务，
+  // 持锁直到启动完成/失败返回；避免“只查标志后迁移在服务起来前插入”的竞争窗口。
+  // 目标根已有数据时在存储根迁移之前就持锁（迁移/回滚/启动真正排他）；目标根不存在或为空时
+  // 先让 storageMigration 搬入旧数据，否则提前创建 migration-p5 会被误判成“新根已有数据”。
+  let p5StartupLock = null;
+  let p5StartupLockError = null;
+  const acquireP5StartupLock = async () => {
+    try {
+      p5StartupLock = await acquireP5MaintenanceLock({
+        sshDir: resolvedDataDir,
+        kind: 'host-start',
+        waitMs: 10000,
+        rejectKinds: ['migration', 'rollback'],
+      });
+      return true;
+    } catch (error) {
+      p5StartupLockError = error;
+      return false;
+    }
+  };
+  const refuseForP5Lock = () => {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5StartupLockError?.reason ?? 'lock-busy'}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  };
+  let existingTargetEntries = [];
+  try { existingTargetEntries = await readdir(resolvedDataDir); } catch { existingTargetEntries = []; }
+  if (existingTargetEntries.length > 0 && !(await acquireP5StartupLock())) {
+    return refuseForP5Lock();
+  }
+
   // ① 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根。
   //    必须先于 U6 迁移（后者在 dataDir 里写标记/改写档案）：迁移完旧数据再跑它。
   //    在拿锁与构造存储之前执行一次；只告警，绝不阻断启动。
@@ -658,24 +692,8 @@ export async function createMainHost({
       warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
     }
   }
-
-  // P5 切换/回滚与 Host 启动共用同一把跨进程维护锁：先实际取得锁，再检查状态并启动服务，
-  // 持锁直到启动完成/失败返回；避免“只查标志后迁移在服务起来前插入”的竞争窗口。
-  let p5StartupLock;
-  try {
-    p5StartupLock = await acquireP5MaintenanceLock({
-      sshDir: resolvedDataDir,
-      kind: 'host-start',
-      waitMs: 10000,
-      rejectKinds: ['migration', 'rollback'],
-    });
-  } catch (error) {
-    host.state = 'error';
-    host.acquireError = {
-      code: 'host/start-failed',
-      message: `P5 migration maintenance mode is active (${error?.reason ?? 'lock-busy'}); finish or roll back migration before starting Host`,
-    };
-    return host;
+  if (p5StartupLock === null && !(await acquireP5StartupLock())) {
+    return refuseForP5Lock();
   }
   try {
   const p5Status = await p5MaintenanceStatus({
