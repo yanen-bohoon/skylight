@@ -535,6 +535,84 @@ test('b7 rollback: a failed backup restore restores current data and preserves t
   assert.deepEqual(leftovers, []);
 });
 
+test('b7 install -Force: a copy failure after the new target is replaced preserves replacement data and the complete backup', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'app');
+  mkdirSync(target, { recursive: true });
+  writeFileSync(path.join(target, 'old.txt'), 'old-version');
+  const oldSnapshot = snapshotTree(target);
+
+  const command = [
+    'function global:Copy-Item {',
+    '  param([string]$LiteralPath, [string]$Destination, [switch]$Recurse, [switch]$Force)',
+    '  $t = $env:SKYLIGHT_TEST_TARGET',
+    '  if (Test-Path -LiteralPath $t) { Remove-Item -LiteralPath $t -Recurse -Force }',
+    '  New-Item -ItemType Directory -Path $t -Force | Out-Null',
+    '  Set-Content -LiteralPath (Join-Path $t "foreign-sentinel.txt") -Value "REPLACEMENT-DATA" -NoNewline',
+    '  throw "simulated copy failure after target replacement"',
+    '}',
+    '& $env:SKYLIGHT_TEST_INSTALL -Target $env:SKYLIGHT_TEST_TARGET -Force -NoShortcuts',
+  ].join('\n');
+  const result = runPowerShellCommand(command, {
+    SKYLIGHT_TEST_INSTALL: path.join(pkg, 'install.ps1'),
+    SKYLIGHT_TEST_TARGET: target,
+  });
+  assert.notEqual(result.status, 0, 'simulated copy failure after replacement must fail install');
+  assert.match(`${result.stdout}\n${result.stderr}`, /simulated copy failure after target replacement/);
+  assert.equal(readFileSync(path.join(target, 'foreign-sentinel.txt'), 'utf8'), 'REPLACEMENT-DATA', 'replacement target data must be preserved');
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), false);
+  const backups = listBackupSiblings(root, 'app');
+  assert.equal(backups.length, 1, 'complete backup container must be preserved when the target was replaced');
+  const backup = path.join(root, backups[0]);
+  assert.deepEqual(readdirSync(backup).sort(), [BACKUP_MARKER, BACKUP_TREE]);
+  assertTreeUnchanged(backupTree(backup), oldSnapshot, 'complete old tree backup must remain byte-for-byte');
+});
+
+test('b7 install: first install creates missing multi-level parent directories exclusively', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const target = path.join(root, 'apps', 'skylight', 'current');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+
+  let result = installPackage(pkg, target);
+  assert.equal(result.status, 0, `install failed:\n${result.stdout}\n${result.stderr}`);
+  const installResult = parseJson(result.stdout);
+  assert.equal(installResult.ok, true);
+  assert.equal(existsSync(path.join(target, 'install-manifest.json')), true);
+  assert.equal(existsSync(path.join(target, EXE_NAME)), true);
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+
+  result = runPowerShellFile(path.join(pkg, 'uninstall.ps1'), ['-Target', target]);
+  assert.equal(result.status, 0, `uninstall failed:\n${result.stdout}\n${result.stderr}`);
+  assert.equal(existsSync(target), false);
+});
+
+test('b7 install: a missing-parent install still rejects an ancestor junction before creating directories', {
+  skip: WINDOWS_ONLY,
+}, (t) => {
+  const root = createWorkspace(t);
+  const pkg = createPackage(root);
+  const realRoot = path.join(root, 'real');
+  mkdirSync(realRoot, { recursive: true });
+  const junctionPath = path.join(root, 'linked');
+  if (!createJunctionOrSkip(t, junctionPath, realRoot, 'missing-parent ancestor junction')) return;
+  const target = path.join(junctionPath, 'new', 'nested', 'app');
+  const externalSentinel = path.join(root, 'sentinel.txt');
+  writeFileSync(externalSentinel, 'EXTERNAL-SENTINEL-BYTES');
+
+  const result = installPackage(pkg, target);
+  assert.notEqual(result.status, 0, 'ancestor junction must be rejected');
+  assert.match(`${result.stdout}\n${result.stderr}`, /reparse|junction/i);
+  assert.equal(existsSync(path.join(realRoot, 'new')), false, 'no directory may be created through the junction');
+  assert.equal(readFileSync(externalSentinel, 'utf8'), 'EXTERNAL-SENTINEL-BYTES');
+});
+
 test('b7 uninstall -PurgeBackup: removes only the validated backup container layout', {
   skip: WINDOWS_ONLY,
 }, (t) => {

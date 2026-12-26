@@ -322,6 +322,44 @@ function Assert-Container([string]$path, [string]$label) {
   if (($attrs -band [int][IO.FileAttributes]::Directory) -eq 0) { throw "$label is not a directory: $path" }
 }
 
+function Ensure-DirectoryChainExclusive([string]$path, [string]$label) {
+  $full = Normalize-Dir $path
+  $root = [IO.Path]::GetPathRoot($full)
+  if ([string]::IsNullOrWhiteSpace($root)) { throw "$label path is not absolute: $path" }
+  $rel = $full.Substring($root.Length)
+  $parts = $rel.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)
+  $current = $root
+  for ($i = 0; $i -lt $parts.Length; $i++) {
+    if ($current.EndsWith('\')) { $next = $current + $parts[$i] }
+    else { $next = $current + '\' + $parts[$i] }
+    $attrs = [SkylightFs]::TryGetAttributes($next)
+    if ($attrs -lt 0) {
+      [SkylightFs]::CreateDirectoryExclusive($next)
+      $attrs = [SkylightFs]::TryGetAttributes($next)
+    }
+    if ($attrs -lt 0) { throw "$label directory is missing after creation: $next" }
+    if (Test-EntryReparse $attrs) { throw "$label path contains a reparse point: $next" }
+    if (($attrs -band [int][IO.FileAttributes]::Directory) -eq 0) {
+      throw "$label ancestor is not a directory: $next"
+    }
+    $current = $next
+  }
+  return $current
+}
+
+function Assert-InstallTargetIdentity([string]$targetFull, [string]$expectedIdentity) {
+  $attrs = [SkylightFs]::TryGetAttributes($targetFull)
+  if ($attrs -lt 0) { throw "install target disappeared during installation: $targetFull" }
+  if (Test-EntryReparse $attrs) { throw "install target became a reparse point during installation: $targetFull" }
+  if (($attrs -band [int][IO.FileAttributes]::Directory) -eq 0) {
+    throw "install target is no longer a directory: $targetFull"
+  }
+  $actual = [SkylightFs]::GetIdentityNoFollow($targetFull)
+  if (-not [string]::Equals($actual, $expectedIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "install target was replaced during installation: $targetFull"
+  }
+}
+
 function Assert-RegularFile([string]$path, [string]$label) {
   $attrs = [SkylightFs]::TryGetAttributes($path)
   if ($attrs -lt 0) { throw "$label is missing: $path" }
@@ -431,8 +469,18 @@ if ($targetFull.StartsWith($packageFull + '\', [StringComparison]::OrdinalIgnore
   throw "refusing a target inside the package: $targetFull"
 }
 $parentFull = [IO.Path]::GetDirectoryName($targetFull).TrimEnd([char[]]@('\', '/'))
-Assert-NoReparseAncestors $parentFull 'install target parent'
-Assert-Container $parentFull 'install target parent'
+$targetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+$targetExists = ($targetAttrs -ge 0)
+if ($targetExists) {
+  Assert-NoReparseAncestors $targetFull 'install target'
+  Assert-Container $targetFull 'install target'
+  Assert-NoReparseAncestors $parentFull 'install target parent'
+  Assert-Container $parentFull 'install target parent'
+} else {
+  [void](Ensure-DirectoryChainExclusive $parentFull 'install target parent')
+  Assert-NoReparseAncestors $parentFull 'install target parent'
+  Assert-Container $parentFull 'install target parent'
+}
 $parentIdentityBefore = [SkylightFs]::GetIdentityNoFollow($parentFull)
 $installParentGuard = [SkylightFs]::OpenDirectoryGuard($parentFull)
 if (-not [string]::Equals($installParentGuard.Identity, $parentIdentityBefore, [StringComparison]::OrdinalIgnoreCase)) {
@@ -448,12 +496,8 @@ $backupTreePath = $null
 $backupMarkerPath = $null
 $backupContainerIdentity = $null
 $targetIdentity = $null
-$targetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
-$targetExists = ($targetAttrs -ge 0)
 $skipBackupCleanup = $false
 if ($targetExists) {
-  Assert-NoReparseAncestors $targetFull 'install target'
-  Assert-Container $targetFull 'install target'
   $targetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
   $items = @([IO.Directory]::EnumerateFileSystemEntries($targetFull))
   if ($items.Count -gt 0) {
@@ -576,16 +620,39 @@ if ($targetExists) {
 
 $createdShortcuts = @()
 $installCompleted = $false
+$installTargetIdentity = $null
+$targetCreatedByInstall = $false
 try {
-  if ([SkylightFs]::TryGetAttributes($targetFull) -lt 0) {
-    New-Item -ItemType Directory -Path $targetFull -Force | Out-Null
+  $targetNowAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+  if ($null -ne $backup) {
+    if ($targetNowAttrs -ge 0) {
+      throw "install target path was recreated after the previous version was moved aside: $targetFull"
+    }
+    [SkylightFs]::CreateDirectoryExclusive($targetFull)
+    $installTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+    $targetCreatedByInstall = $true
+  } elseif ($targetExists) {
+    if ($targetNowAttrs -lt 0) { throw "install target disappeared before installation: $targetFull" }
+    $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+    if (-not [string]::Equals($currentTargetIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+      throw "install target changed before installation: $targetFull"
+    }
+    $installTargetIdentity = $targetIdentity
+    $targetCreatedByInstall = $false
+  } else {
+    if ($targetNowAttrs -ge 0) { throw "install target path appeared before installation: $targetFull" }
+    [SkylightFs]::CreateDirectoryExclusive($targetFull)
+    $installTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+    $targetCreatedByInstall = $true
   }
   Assert-NoReparseAncestors $targetFull 'install target'
   Assert-Container $targetFull 'install target'
+  Assert-InstallTargetIdentity $targetFull $installTargetIdentity
 
   Get-ChildItem -LiteralPath $payload -Force | ForEach-Object {
     Copy-Item -LiteralPath $_.FullName -Destination $targetFull -Recurse -Force
   }
+  Assert-InstallTargetIdentity $targetFull $installTargetIdentity
 
   $shortcutRecords = @()
   $shortcutPaths = @()
@@ -646,6 +713,7 @@ try {
     shortcuts = @($shortcutRecords)
     files = @(Get-ChildItem -LiteralPath $targetFull -Recurse -File -Force).Count
   }
+  Assert-InstallTargetIdentity $targetFull $installTargetIdentity
   $manifestPath = Join-Path $targetFull $manifestName
   $manifestAttrs = [SkylightFs]::TryGetAttributes($manifestPath)
   if ($manifestAttrs -ge 0) {
@@ -665,63 +733,86 @@ try {
   } finally {
     if ($null -ne $manifestStream) { $manifestStream.Dispose() }
   }
+  Assert-InstallTargetIdentity $targetFull $installTargetIdentity
   $installCompleted = $true
 } catch {
   $installError = $_
+  foreach ($lnk in @($createdShortcuts)) {
+    try {
+      $lnkAttrs = [SkylightFs]::TryGetAttributes($lnk)
+      if ($lnkAttrs -ge 0) {
+        Assert-RegularFile $lnk 'created shortcut'
+        [IO.File]::Delete($lnk)
+      }
+    } catch {
+    }
+  }
   if ($null -ne $backup -and -not $skipBackupCleanup) {
     $cleanupFailure = $null
+    $targetPreserved = $false
     try {
-      foreach ($lnk in @($createdShortcuts)) {
-        $lnkAttrs = [SkylightFs]::TryGetAttributes($lnk)
-        if ($lnkAttrs -ge 0) {
-          Assert-RegularFile $lnk 'created shortcut'
-          [IO.File]::Delete($lnk)
-        }
-      }
       $newTargetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
       if ($newTargetAttrs -ge 0) {
-        $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
-        if (-not [string]::Equals($currentTargetIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-          Assert-NoReparseAncestors $targetFull 'failed install target'
-          Assert-NoReparseTree $targetFull 'failed install target'
-          Remove-Item -LiteralPath $targetFull -Recurse -Force
+        if ($targetCreatedByInstall -and $null -ne $installTargetIdentity) {
+          $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+          if ([string]::Equals($currentTargetIdentity, $installTargetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+            Assert-NoReparseAncestors $targetFull 'failed install target'
+            Assert-NoReparseTree $targetFull 'failed install target'
+            Remove-Item -LiteralPath $targetFull -Recurse -Force
+          } else {
+            $targetPreserved = $true
+          }
+        } else {
+          $targetPreserved = $true
         }
       }
-      if ([SkylightFs]::TryGetAttributes($backupTreePath) -ge 0) {
-        $restoredIdentity = [SkylightFs]::MoveDirectoryVerified($backupTreePath, $targetFull, $targetIdentity)
-        if (-not [string]::Equals($restoredIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-          throw "restored old tree identity mismatch: $targetFull"
+      if (-not $targetPreserved) {
+        if ([SkylightFs]::TryGetAttributes($backupTreePath) -ge 0) {
+          $restoredIdentity = [SkylightFs]::MoveDirectoryVerified($backupTreePath, $targetFull, $targetIdentity)
+          if (-not [string]::Equals($restoredIdentity, $targetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "restored old tree identity mismatch: $targetFull"
+          }
         }
-      }
-      $containerGuard = $null
-      try {
-        $containerGuard = [SkylightFs]::OpenDirectoryGuard($backup)
-        if (-not [string]::Equals($containerGuard.Identity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
-          throw "backup container identity changed before cleanup: $backup"
+        $containerGuard = $null
+        try {
+          $containerGuard = [SkylightFs]::OpenDirectoryGuard($backup)
+          if (-not [string]::Equals($containerGuard.Identity, $backupContainerIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "backup container identity changed before cleanup: $backup"
+          }
+          $markerAttrs = [SkylightFs]::TryGetAttributes($backupMarkerPath)
+          if ($markerAttrs -ge 0) {
+            Assert-RegularFile $backupMarkerPath 'backup marker'
+            [IO.File]::Delete($backupMarkerPath)
+          }
+        } finally {
+          if ($null -ne $containerGuard) { $containerGuard.Close() }
         }
-        $markerAttrs = [SkylightFs]::TryGetAttributes($backupMarkerPath)
-        if ($markerAttrs -ge 0) {
-          Assert-RegularFile $backupMarkerPath 'backup marker'
-          [IO.File]::Delete($backupMarkerPath)
+        if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
+          [SkylightFs]::DeleteEmptyDirectory($backup)
         }
-      } finally {
-        if ($null -ne $containerGuard) { $containerGuard.Close() }
-      }
-      if ([SkylightFs]::TryGetAttributes($backup) -ge 0) {
-        [SkylightFs]::DeleteEmptyDirectory($backup)
       }
     } catch {
       $cleanupFailure = $_
+    }
+    if ($targetPreserved) {
+      throw "install failed: $($installError.Exception.Message); install target was replaced or created by another process; replacement target preserved at $targetFull and complete backup preserved at $backup"
     }
     if ($null -ne $cleanupFailure) {
       throw "install failed: $($installError.Exception.Message); restoring previous install also failed: $($cleanupFailure.Exception.Message); complete backup preserved at $backup"
     }
     throw "install failed: $($installError.Exception.Message); previous install restored to $targetFull"
   }
-  foreach ($lnk in @($createdShortcuts)) {
+  if ($targetCreatedByInstall -and $null -ne $installTargetIdentity) {
     try {
-      $lnkAttrs = [SkylightFs]::TryGetAttributes($lnk)
-      if ($lnkAttrs -ge 0) { [IO.File]::Delete($lnk) }
+      $newTargetAttrs = [SkylightFs]::TryGetAttributes($targetFull)
+      if ($newTargetAttrs -ge 0) {
+        $currentTargetIdentity = [SkylightFs]::GetIdentityNoFollow($targetFull)
+        if ([string]::Equals($currentTargetIdentity, $installTargetIdentity, [StringComparison]::OrdinalIgnoreCase)) {
+          Assert-NoReparseAncestors $targetFull 'failed install target'
+          Assert-NoReparseTree $targetFull 'failed install target'
+          Remove-Item -LiteralPath $targetFull -Recurse -Force
+        }
+      }
     } catch {
     }
   }
