@@ -20,6 +20,7 @@ import { SerialPort } from 'serialport';
 import { createPortCatalog } from '../host/port-catalog.js';
 import { GLOBAL_SCOPE as GLOBAL, resolveScope } from '../host/project-scope.js';
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -140,7 +141,9 @@ async function createMcpHarness(t, { initialPorts = [] } = {}) {
     await root.dispose();
     await rm(dir, { recursive: true, force: true });
   });
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
   const call = async (name, params = {}) => {
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, PROJECT) : params;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -148,11 +151,11 @@ async function createMcpHarness(t, { initialPorts = [] } = {}) {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name, arguments: { project: PROJECT, ...params } },
+        params: { name, arguments: { project: PROJECT, ...prepared } },
       }),
     });
     const body = await response.json();
-    return JSON.parse(body.result.content[0].text);
+    return grantFixture.recordSession(JSON.parse(body.result.content[0].text), PROJECT);
   };
   return { root, ports, spawn, transports, call, firmwarePath, dir };
 }
@@ -197,7 +200,7 @@ test('R3 P0 生产目录+MCP：序列号 A/a 同端口两种顺序都拒绝擦�
       if (action === 'chip_id') h.ports.ports = order.map((value) => serialRow(value, 'COM9'));
     };
     const erased = await h.call('serial_flash', {
-      sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+      devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
     });
     assert.equal(erased.ok, false, JSON.stringify(order));
     assert.equal(erased.error.code, 'device/ambiguous', JSON.stringify(order));
@@ -206,12 +209,12 @@ test('R3 P0 生产目录+MCP：序列号 A/a 同端口两种顺序都拒绝擦�
     assert.equal(h.transports.length, transportCount, '冲突不得创建新传输');
     assert.equal(h.transports.at(-1).sent.length, 0, '冲突期间不得写入');
 
-    const write = await h.call('serial_write', { sessionId: id, text: 'abc' });
+    const write = await h.call('serial_write', { devSessionId: id, text: 'abc' });
     assert.equal(write.ok, false, JSON.stringify(order));
     assert.equal(write.error.code, 'device/ambiguous');
     assert.equal(h.transports.at(-1).sent.length, 0);
 
-    const closed = await h.call('serial_close', { sessionId: id });
+    const closed = await h.call('serial_close', { devSessionId: id });
     assert.equal(closed.ok, true, JSON.stringify(closed));
   }
 });
@@ -240,7 +243,7 @@ test('R3 P0 生产目录+MCP：PnP 大小写冲突两种顺序与跨端口均不
       if (action === 'chip_id') h.ports.ports = item.after;
     };
     const erased = await h.call('serial_flash', {
-      sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+      devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
     });
     assert.equal(erased.ok, false, item.name);
     assert.equal(erased.error.code, 'device/ambiguous', item.name);
@@ -249,7 +252,7 @@ test('R3 P0 生产目录+MCP：PnP 大小写冲突两种顺序与跨端口均不
     assert.equal(h.transports.length, transportCount, `${item.name}: 冲突不得创建新传输`);
     assert.equal(transport.sent.length, 0, `${item.name}: 不得写入`);
 
-    const closed = await h.call('serial_close', { sessionId: id });
+    const closed = await h.call('serial_close', { devSessionId: id });
     assert.equal(closed.ok, true, item.name);
   }
 });
@@ -277,7 +280,7 @@ test('R3 P0 生产目录+MCP：完全相同重复项折叠，迁移后写入、�
     await waitFor(() => session.getInfo().path === 'COM9');
     assert.equal(session.getInfo().id, id, `${source}: 迁移保留 id`);
 
-    const written = await h.call('serial_write', { sessionId: id, text: 'abc' });
+    const written = await h.call('serial_write', { devSessionId: id, text: 'abc' });
     assert.equal(written.ok, true, `${source}: ${JSON.stringify(written)}`);
     assert.equal(written.bytesWritten, 3);
     assert.equal(h.transports.at(-1).sent.at(-1), 'abc');
@@ -287,7 +290,7 @@ test('R3 P0 生产目录+MCP：完全相同重复项折叠，迁移后写入、�
       if (action === 'chip_id') h.ports.ports = duplicateRows('A', 'COM9');
     };
     const erased = await h.call('serial_flash', {
-      sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+      devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
     });
     assert.equal(erased.ok, true, `${source}: ${JSON.stringify(erased)}`);
     assert.deepEqual(h.spawn.calls.map((entry) => entry.action), ['chip_id', 'erase_flash']);
@@ -300,7 +303,7 @@ test('R3 P0 生产目录+MCP：完全相同重复项折叠，迁移后写入、�
         if (action === 'chip_id') h.ports.ports = duplicateRows('A', 'COM9');
       };
       const flashed = await h.call('serial_flash', {
-        sessionId: id, action: 'flash', firmwarePath: h.firmwarePath, offset: '0x10000', expectedChip: 'esp32-s3',
+        devSessionId: id, action: 'flash', firmwarePath: h.firmwarePath, offset: '0x10000', expectedChip: 'esp32-s3',
       });
       assert.equal(flashed.ok, true, JSON.stringify(flashed));
       assert.deepEqual(h.spawn.calls.map((entry) => entry.action), ['chip_id', 'write_flash']);
@@ -308,7 +311,7 @@ test('R3 P0 生产目录+MCP：完全相同重复项折叠，迁移后写入、�
       await waitState(session, 'connected');
     }
     assert.equal(session.getInfo().id, id);
-    const closed = await h.call('serial_close', { sessionId: id });
+    const closed = await h.call('serial_close', { devSessionId: id });
     assert.equal(closed.ok, true, JSON.stringify(closed));
     h.ports.ports = [];
   }
@@ -332,15 +335,15 @@ test('R3 P1 生产目录+MCP：强身份恢复/离线/重连遇同端口另一�
     h.ports.ports = [pnpRow('A', 'COM9'), pnpRow('B', 'COM9')];
     await waitState(session, 'ambiguous');
     assert.equal(h.transports.length, 0, '冲突不得创建传输');
-    const write = await h.call('serial_write', { sessionId: id, text: 'abc' });
+    const write = await h.call('serial_write', { devSessionId: id, text: 'abc' });
     assert.equal(write.ok, false);
     assert.equal(write.error.code, 'device/ambiguous');
     assert.equal(h.transports.some((transport) => transport.sent.length > 0), false);
-    const flash = await h.call('serial_flash', { sessionId: id, action: 'erase', expectedChip: 'esp32-s3' });
+    const flash = await h.call('serial_flash', { devSessionId: id, action: 'erase', expectedChip: 'esp32-s3' });
     assert.equal(flash.ok, false);
     assert.equal(flash.error.code, 'device/ambiguous');
     assert.equal(h.spawn.calls.length, 0, '歧义会话不得启动任何 esptool 进程');
-    await h.call('serial_close', { sessionId: id });
+    await h.call('serial_close', { devSessionId: id });
   }
 
   // ② 无线索纯路径打开同一 COM 端口存在 A+B：打开即拒绝。
@@ -366,10 +369,10 @@ test('R3 P1 生产目录+MCP：强身份恢复/离线/重连遇同端口另一�
     h.ports.ports = [pnpRow('A', 'COM7'), pnpRow('B', 'COM7')];
     await waitState(session, 'ambiguous');
     assert.equal(h.transports.length, 0);
-    const write = await h.call('serial_write', { sessionId: id, text: 'abc' });
+    const write = await h.call('serial_write', { devSessionId: id, text: 'abc' });
     assert.equal(write.ok, false);
     assert.equal(write.error.code, 'device/ambiguous');
-    await h.call('serial_close', { sessionId: id });
+    await h.call('serial_close', { devSessionId: id });
   }
 
   // ④ 已连接会话断线重连时同端口出现 A+B：不得新建传输，写被拒。
@@ -387,10 +390,10 @@ test('R3 P1 生产目录+MCP：强身份恢复/离线/重连遇同端口另一�
     await waitState(session, 'ambiguous');
     assert.equal(h.transports.length, 1, '冲突重连不得打开新传输');
     assert.equal(h.transports[0].sent.length, 0);
-    const write = await h.call('serial_write', { sessionId: id, text: 'abc' });
+    const write = await h.call('serial_write', { devSessionId: id, text: 'abc' });
     assert.equal(write.ok, false);
     assert.equal(write.error.code, 'device/ambiguous');
-    const closed = await h.call('serial_close', { sessionId: id });
+    const closed = await h.call('serial_close', { devSessionId: id });
     assert.equal(closed.ok, true, JSON.stringify(closed));
   }
 });
@@ -457,7 +460,7 @@ test('R3 P2 生产目录：连续枚举失败时带 reconnectDelaysMs=[0] 的重
   h.ports.error = null;
   h.ports.ports = [pnpRow('A', 'COM7')];
   await waitState(session, 'connected', 3000);
-  await h.call('serial_close', { sessionId: session.getInfo().id });
+  await h.call('serial_close', { devSessionId: session.getInfo().id });
 });
 
 /* P2：暂时枚举失败（device/unverified）与真实歧义（ambiguous）区分及恢复入口。 */
@@ -477,7 +480,7 @@ test('R3 P2 生产目录+MCP：暂时枚举失败进入等待并自动恢复；�
     if (action === 'chip_id') h.ports.error = new Error('scan failed');
   };
   const failed = await h.call('serial_flash', {
-    sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+    devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
   });
   assert.equal(failed.ok, false, JSON.stringify(failed));
   assert.equal(failed.error.code, 'device/unverified');
@@ -498,7 +501,7 @@ test('R3 P2 生产目录+MCP：暂时枚举失败进入等待并自动恢复；�
     if (action === 'chip_id') h.ports.ports = [pnpRow('A', 'COM9'), pnpRow('B', 'COM9')];
   };
   const conflicted = await h.call('serial_flash', {
-    sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+    devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
   });
   assert.equal(conflicted.ok, false, JSON.stringify(conflicted));
   assert.equal(conflicted.error.code, 'device/ambiguous');
@@ -512,7 +515,7 @@ test('R3 P2 生产目录+MCP：暂时枚举失败进入等待并自动恢复；�
   assert.equal(await h.root.sessions.retry(id, { scope: SCOPE }), null, 'retry 只对 error 态有效');
 
   // ③ 人工恢复入口：排除冲突后 serial_close 再 serial_open 显式端口/身份。
-  const closed = await h.call('serial_close', { sessionId: id });
+  const closed = await h.call('serial_close', { devSessionId: id });
   assert.equal(closed.ok, true, JSON.stringify(closed));
   const reopened = await h.call('serial_open', { port: 'COM9', stableId: 'A', baudRate: 115200 });
   assert.equal(reopened.ok, true, JSON.stringify(reopened));

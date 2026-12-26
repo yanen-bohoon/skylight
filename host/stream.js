@@ -1,8 +1,65 @@
 import { DroppedLineLedger } from './dropped-ledger.js';
 import { resolveScope } from './project-scope.js';
-import { SERIAL_LOG_STREAM_PATH } from './stream-paths.js';
+import { CHANNEL_STREAM_PATH } from './stream-paths.js';
 
-export { SERIAL_LOG_STREAM_PATH };
+export { CHANNEL_STREAM_PATH };
+
+// SSH 终端流的有界发送参数（原 ssh-terminal-stream.js 合并到这里，单一路由）。
+const DEFAULT_TERMINAL_MAX_WS_BUFFERED_BYTES = 8 * 1024 * 1024;
+const DEFAULT_TERMINAL_STATS_INTERVAL_MS = 500;
+const DEFAULT_TERMINAL_MAX_FRAME_BYTES = 256 * 1024;
+
+function positiveTerminalInteger(value, fallback, name) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value <= 0) throw new TypeError(`${name} must be a positive integer`);
+  return value;
+}
+
+function nonNegativeTerminalInteger(value, fallback, name) {
+  if (value === undefined) return fallback;
+  if (!Number.isInteger(value) || value < 0) throw new TypeError(`${name} must be a non-negative integer`);
+  return value;
+}
+
+function sendTerminalJson(ws, frame) {
+  try {
+    ws.send(JSON.stringify(frame));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sendTerminalBinary(ws, chunk) {
+  try {
+    if (typeof ws.send !== 'function') return false;
+    ws.send(chunk, { binary: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Channel 身份字段：随每一帧 JSON 下发（串口/SSH/debug 各自 source 不混流）。 */
+function channelIdentityOf(descriptor, sessionId) {
+  const source = typeof descriptor?.source === 'string' && descriptor.source !== ''
+    ? descriptor.source
+    : (descriptor?.terminal === true ? 'ssh' : 'serial');
+  return {
+    devSessionId: typeof descriptor?.devSessionId === 'string' && descriptor.devSessionId !== ''
+      ? descriptor.devSessionId
+      : sessionId,
+    channelId: typeof descriptor?.channelId === 'string' && descriptor.channelId !== ''
+      ? descriptor.channelId
+      : `${sessionId}:${source}`,
+    source,
+    ...typeof descriptor?.projectKey === 'string' ? { projectKey: descriptor.projectKey } : {},
+    targetDeviceId: descriptor?.targetDeviceId ?? null,
+    executionHostId: descriptor?.executionHostId ?? null,
+    ...typeof descriptor?.endpointId === 'string' ? { endpointId: descriptor.endpointId } : {},
+    ...Number.isInteger(descriptor?.generation) ? { generation: descriptor.generation } : {},
+  };
+}
 
 // 慢消费者只影响它自己的显示流：串口读取永不因为某个 WebSocket 收得慢而暂停。
 // 本连接有界待发缓冲 + WebSocket 自身发送缓冲共同封顶内存；超过待发上限时丢弃
@@ -176,7 +233,155 @@ function closeWithoutSession(ws) {
  * }} options
  * @returns {() => void}
  */
-export function registerSerialLogStream({
+/**
+ * SSH 终端二进制/控制帧中继（原 ssh-terminal-stream.js 合并进统一 Channel 流）。
+ * 慢消费者只跳过它自己的二进制输出并计数，绝不暂停 PTY 读取；JSON 帧带 Channel 身份。
+ */
+function attachTerminalRelay({
+  ws,
+  sessionId,
+  descriptor,
+  screen,
+  scope,
+  service,
+  bufferedLimit,
+  statsInterval,
+  frameLimit,
+  clock,
+  release,
+}) {
+  const channelIdentity = channelIdentityOf(descriptor, sessionId);
+  let unsubscribe = null;
+  let cleanedUp = false;
+  let statsTimer = null;
+  let lastStatsAt = Number.NEGATIVE_INFINITY;
+  let droppedOutputFrames = 0;
+  let droppedOutputBytes = 0;
+  let sentOutputFrames = 0;
+  let sentOutputBytes = 0;
+
+  const bufferedAmount = () => {
+    const value = typeof ws.bufferedAmount === 'number' ? ws.bufferedAmount : 0;
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  };
+  const clearStatsTimer = () => {
+    if (statsTimer === null) return;
+    clearTimeout(statsTimer);
+    statsTimer = null;
+  };
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    clearStatsTimer();
+    try {
+      unsubscribe?.();
+    } catch {
+      // 订阅清理不得打断关闭路径。
+    }
+    release?.();
+  };
+  if (typeof ws.on === 'function') {
+    ws.on('close', cleanup);
+    ws.on('error', cleanup);
+  }
+
+  const sessionStats = () => {
+    try {
+      return typeof service.getTerminalStats === 'function' ? service.getTerminalStats(sessionId) : null;
+    } catch {
+      return null;
+    }
+  };
+  const reportStats = () => {
+    statsTimer = null;
+    if (cleanedUp) return;
+    lastStatsAt = clock();
+    sendTerminalJson(ws, {
+      ...channelIdentity,
+      type: 'stats',
+      sessionId,
+      stats: sessionStats(),
+      connection: {
+        bufferedAmount: bufferedAmount(),
+        droppedOutputFrames,
+        droppedOutputBytes,
+        sentOutputFrames,
+        sentOutputBytes,
+      },
+      droppedOutputFrames,
+      droppedOutputBytes,
+    });
+  };
+  const scheduleStats = () => {
+    if (cleanedUp || statsTimer !== null) return;
+    if (statsInterval === 0) {
+      reportStats();
+      return;
+    }
+    const elapsed = clock() - lastStatsAt;
+    const delay = Number.isFinite(elapsed) ? Math.max(0, statsInterval - elapsed) : 0;
+    statsTimer = setTimeout(reportStats, delay);
+    statsTimer.unref?.();
+  };
+  const recordDropped = (bytes) => {
+    const value = Number.isFinite(bytes) && bytes > 0 ? Math.trunc(bytes) : 0;
+    droppedOutputFrames += 1;
+    droppedOutputBytes += value;
+    try {
+      service.noteTerminalOutputDropped?.(sessionId, value);
+    } catch {
+      // 记账不得打断 PTY 输出路径。
+    }
+    scheduleStats();
+  };
+  const sendOutput = (chunk) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (bufferedAmount() > bufferedLimit) {
+        recordDropped(chunk.length - offset);
+        return;
+      }
+      const length = Math.min(frameLimit, chunk.length - offset);
+      const slice = chunk.subarray(offset, offset + length);
+      if (!sendTerminalBinary(ws, slice)) {
+        recordDropped(chunk.length - offset);
+        return;
+      }
+      sentOutputFrames += 1;
+      sentOutputBytes += length;
+      offset += length;
+    }
+  };
+  const onFrame = (frame) => {
+    if (frame === null || typeof frame !== 'object') return;
+    if (frame.type === 'output') {
+      let chunk = frame.chunk;
+      if (!Buffer.isBuffer(chunk) && chunk instanceof Uint8Array) chunk = Buffer.from(chunk);
+      if (!Buffer.isBuffer(chunk)) return;
+      if (chunk.length > 0) sendOutput(chunk);
+      return;
+    }
+    sendTerminalJson(ws, { ...channelIdentity, ...frame });
+  };
+  try {
+    if (typeof service.subscribeChannel === 'function') {
+      unsubscribe = service.subscribeChannel(sessionId, onFrame, {
+        scope,
+        channelId: descriptor.channelId,
+        screen,
+      });
+    } else if (typeof service.subscribeTerminal === 'function') {
+      unsubscribe = service.subscribeTerminal(sessionId, onFrame, { screen, scope });
+    } else {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+  return { cleanup };
+}
+
+export function registerChannelStream({
   webServer,
   connection,
   service,
@@ -184,16 +389,40 @@ export function registerSerialLogStream({
   resolveCallerScope = null,
   scopeOfRequest = null,
   flushPollMs = DISPLAY_FLUSH_POLL_MS,
+  maxBufferedBytes = undefined,
+  statsIntervalMs = undefined,
+  maxFrameBytes = undefined,
+  now = undefined,
+  terminalLimits = undefined,
 } = {}) {
   if (webServer === null || typeof webServer !== 'object' || typeof webServer.registerUpgrade !== 'function') {
-    throw new TypeError('registerSerialLogStream requires webServer.registerUpgrade');
+    throw new TypeError('registerChannelStream requires webServer.registerUpgrade');
   }
-  if (service === null || typeof service !== 'object' || typeof service.subscribe !== 'function') {
-    throw new TypeError('registerSerialLogStream requires service.subscribe');
+  if (service === null || typeof service !== 'object'
+    || (typeof service.subscribe !== 'function'
+      && typeof service.subscribeTerminal !== 'function'
+      && typeof service.subscribeChannel !== 'function')) {
+    throw new TypeError('registerChannelStream requires service.subscribe or service.subscribeChannel');
   }
   if (typeof WebSocketServer !== 'function') {
-    throw new TypeError('registerSerialLogStream requires a WebSocketServer constructor');
+    throw new TypeError('registerChannelStream requires a WebSocketServer constructor');
   }
+  const terminalBufferedLimit = positiveTerminalInteger(
+    maxBufferedBytes ?? terminalLimits?.maxBufferedBytes,
+    DEFAULT_TERMINAL_MAX_WS_BUFFERED_BYTES,
+    'maxBufferedBytes',
+  );
+  const terminalStatsInterval = nonNegativeTerminalInteger(
+    statsIntervalMs ?? terminalLimits?.statsIntervalMs,
+    DEFAULT_TERMINAL_STATS_INTERVAL_MS,
+    'statsIntervalMs',
+  );
+  const terminalFrameLimit = positiveTerminalInteger(
+    maxFrameBytes ?? terminalLimits?.maxFrameBytes,
+    DEFAULT_TERMINAL_MAX_FRAME_BYTES,
+    'maxFrameBytes',
+  );
+  const terminalClock = typeof now === 'function' ? now : Date.now;
 
   const wss = new WebSocketServer({ noServer: true });
   const pollIntervalMs = Number.isFinite(flushPollMs) && flushPollMs > 0
@@ -208,16 +437,20 @@ export function registerSerialLogStream({
       request,
       socket,
       hasPeerArgument: peerArguments.length > 0,
-      name: 'registerSerialLogStream',
+      name: 'registerChannelStream',
     });
     if (admitted === null) return;
     const { release } = admitted;
 
     let sessionId = null;
+    let channelId = null;
     let projectKey = null;
+    let screen = false;
     try {
       const url = new URL(request.url ?? '/', 'http://localhost');
-      sessionId = url.searchParams.get('sessionId');
+      sessionId = url.searchParams.get('devSessionId');
+      channelId = url.searchParams.get('channelId');
+      screen = url.searchParams.get('screen') === '1' || url.searchParams.get('snapshot') === '1';
       // The caller names a DSH Session; the Host derives the project from it so
       // a client that sends no key, or a stale one, cannot stream across projects.
       const derived = typeof resolveCallerScope === 'function'
@@ -226,18 +459,75 @@ export function registerSerialLogStream({
       projectKey = typeof derived === 'string' && derived !== '' ? derived : url.searchParams.get('projectKey');
     } catch {
       sessionId = null;
+      channelId = null;
+      screen = false;
       projectKey = null;
     }
 
     try {
-      // 流也是读：作用域与列表/详情同一套；调用方没给项目就是默认项目。
-      // 独立主机按**令牌**定作用域（root=global），查询串里的 projectKey 不生效；
-      // 没有注入口（DSH 路径）时仍按 dshSessionId / 查询串派生，行为不变。
+      // 流也是读：作用域与列表/详情同一套；独立主机按**令牌**定作用域（root=global），
+      // 查询串里的 projectKey 不生效；没有注入口（DSH 路径）时必须显式真实项目键，
+      // 不再回退 uncategorized 默认桶（D9）。
       const providedScope = typeof scopeOfRequest === 'function' ? scopeOfRequest(request) : null;
       const scope = providedScope !== null && providedScope !== undefined
         ? providedScope
         : resolveScope({ projectKey });
+      let descriptor = null;
+      if (typeof service.channelDescriptor === 'function') {
+        try {
+          descriptor = service.channelDescriptor({ devSessionId: sessionId, channelId, scope });
+        } catch {
+          descriptor = null;
+        }
+      } else if (typeof service.subscribeTerminal === 'function' && typeof service.subscribe !== 'function') {
+        descriptor = {
+          devSessionId: sessionId,
+          channelId: channelId ?? (typeof sessionId === 'string' ? `${sessionId}:ssh` : null),
+          source: 'ssh',
+          terminal: true,
+        };
+      } else {
+        descriptor = {
+          devSessionId: sessionId,
+          channelId: channelId ?? (typeof sessionId === 'string' ? `${sessionId}:serial` : null),
+          source: 'serial',
+          terminal: false,
+          ...typeof projectKey === 'string' && projectKey !== '' ? { projectKey } : {},
+        };
+      }
+      // 只带 channelId 订阅时由 descriptor 反查出 devSessionId；不能因 query 缺
+      // devSessionId 就把已解析的合法 Channel 关掉。
+      if ((typeof sessionId !== 'string' || sessionId.length === 0)
+        && typeof descriptor?.devSessionId === 'string' && descriptor.devSessionId !== '') {
+        sessionId = descriptor.devSessionId;
+      }
       wss.handleUpgrade(request, socket, head, (ws) => {
+        if (typeof sessionId !== 'string' || sessionId.length === 0 || descriptor === null) {
+          closeWithoutSession(ws);
+          release?.();
+          return;
+        }
+        const channelIdentity = channelIdentityOf(descriptor, sessionId);
+        if (descriptor.terminal === true) {
+          const relay = attachTerminalRelay({
+            ws,
+            sessionId,
+            descriptor,
+            screen,
+            scope,
+            service,
+            bufferedLimit: terminalBufferedLimit,
+            statsInterval: terminalStatsInterval,
+            frameLimit: terminalFrameLimit,
+            clock: terminalClock,
+            release,
+          });
+          if (relay === null) {
+            closeWithoutSession(ws);
+            release?.();
+          }
+          return;
+        }
         let unsubscribe = null;
         let cleanedUp = false;
         let flushTimer = null;
@@ -469,6 +759,7 @@ export function registerSerialLogStream({
               pendingDataLines -= frameLines;
               pendingDataBytes -= frameBytes;
               const frame = {
+                ...channelIdentity,
                 type: 'data',
                 lines,
                 ...accountingOf(),
@@ -487,6 +778,7 @@ export function registerSerialLogStream({
             }
             const frame = first.counted
               ? {
+                ...channelIdentity,
                 ...first.frame,
                 streamSeq: first.seq,
                 streamLines: first.linesTotal,
@@ -494,7 +786,7 @@ export function registerSerialLogStream({
                 streamDroppedControlFrames,
                 streamDroppedLines: streamLedger.dropped,
               }
-              : first.frame;
+              : { ...channelIdentity, ...first.frame };
             if (!sendFrame(frame)) return;
           }
           if (pending.length > 0) scheduleFlush();
@@ -542,13 +834,16 @@ export function registerSerialLogStream({
         };
 
         try {
-          unsubscribe = service.subscribe(sessionId, (frame) => {
+          const onFrame = (frame) => {
             try {
               accept(frame);
             } catch {
               // A malformed frame must never break the serial pipeline.
             }
-          }, { scope });
+          };
+          unsubscribe = typeof service.subscribeChannel === 'function'
+            ? service.subscribeChannel(sessionId, onFrame, { scope, channelId: descriptor.channelId })
+            : service.subscribe(sessionId, onFrame, { scope });
         } catch {
           closeWithoutSession(ws);
           cleanup();
@@ -561,7 +856,7 @@ export function registerSerialLogStream({
   };
 
   const disposeRoute = webServer.registerUpgrade({
-    path: SERIAL_LOG_STREAM_PATH,
+    path: CHANNEL_STREAM_PATH,
     handler,
   });
 

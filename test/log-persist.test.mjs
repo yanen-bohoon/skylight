@@ -22,8 +22,8 @@ import {
   LOG_FILE_MODE,
   MAX_FSYNC_INTERVAL_MS,
   MIN_FSYNC_INTERVAL_MS,
-  SerialLogArchive,
-  SerialLogArchiveError,
+  ChannelArchiveWriter,
+  ChannelArchiveError,
   logRecordFor,
   logSessionBaseName,
   projectScopeHash,
@@ -285,7 +285,7 @@ test('日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync
 
   const directory = tempDir('contract');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW });
     const writer = await archive.openSession({
       sessionId: 'serial-log-1',
       projectKey: 'proj-a',
@@ -320,7 +320,7 @@ test('日志契约：目录 hash、ndjson 字段、行源映射、meta 与 fsync
     assert.equal(records[3].x, 'flash started\n');
 
     const meta = JSON.parse(fs.readFileSync(path.join(sessionDir, 'meta.json'), 'utf8'));
-    assert.deepEqual(Object.keys(meta).sort(), ['baudRate', 'closedAt', 'createdAt', 'kind', 'path', 'sessionId']);
+    assert.deepEqual(Object.keys(meta).sort(), ['archiveId', 'baudRate', 'channelId', 'closedAt', 'createdAt', 'generation', 'kind', 'path', 'projectKey', 'sessionId', 'source']);
     assert.equal(meta.sessionId, 'serial-log-1');
     assert.equal(meta.kind, 'serial');
     assert.equal(meta.path, 'COM18');
@@ -352,7 +352,7 @@ test('~n 目录名：11 次同名重启产生的 ~2..~11 都能被解析、清�
 
   const directory = tempDir('escape-suffix');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const created = [];
     // 11 次「重启」：同一个 sessionId，每次都必须拿到一个新目录。
     for (let run = 0; run < 11; run += 1) {
@@ -403,7 +403,7 @@ test('落盘不依赖界面：一行不订阅也把 10 万行写全，droppedLin
   });
   try {
     await session.open();
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 50 });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 50 });
     const writer = await attachLogPersister({
       archive,
       session,
@@ -477,7 +477,7 @@ test('持久化口径：persistedLines 是「写进文件」，durableLines 才�
   const directory = tempDir('durable');
   try {
     // fsync 间隔拉长到 60s：定时 fsync 不会在用例窗口内发生，两个口径必须分得开。
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 60000 });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 60000 });
     const writer = await archive.openSession({
       sessionId: 'serial-log-1',
       projectKey: 'proj-durable',
@@ -508,7 +508,7 @@ test('持久化口径：persistedLines 是「写进文件」，durableLines 才�
 test('fsync 定时器真的按间隔发生：间隔 300ms 会让 durable 自己追上来', async () => {
   const directory = tempDir('fsync-timer');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 300 });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 300 });
     const writer = await archive.openSession({
       sessionId: 'serial-log-1',
       projectKey: 'proj-fsync',
@@ -536,7 +536,7 @@ test('fsync 定时器真的按间隔发生：间隔 300ms 会让 durable 自己�
 test('崩溃安全：重启后读不到半行，已 fsync 的行全部可读，并接着同一个目录写', async () => {
   const directory = tempDir('crash');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 20 });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 20 });
     const first = await archive.openSession({
       sessionId: 'crash-1',
       projectKey: 'proj-crash',
@@ -559,7 +559,7 @@ test('崩溃安全：重启后读不到半行，已 fsync 的行全部可读，�
     fs.writeFileSync(metaPath, `${JSON.stringify({ ...meta, closedAt: null })}\n`);
     await first.dispose();
 
-    const restarted = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 20 });
+    const restarted = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 20 });
     const second = await restarted.openSession({
       sessionId: 'crash-1',
       projectKey: 'proj-crash',
@@ -590,7 +590,7 @@ test('崩溃安全：重启后读不到半行，已 fsync 的行全部可读，�
 test('崩溃发生在 ~n 目录时也能被接着用（不留下永久半行垃圾）', async () => {
   const directory = tempDir('crash-suffix');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     // run1 正常收尾 → 占住精确目录；run2 分配到 ~2 并在中途「崩掉」。
     await seedClosedSession(archive, { sessionId: 'serial-log-1', projectKey: 'proj-cs', now: FIXED_NOW });
     const second = await archive.openSession({
@@ -629,7 +629,7 @@ test('会话关闭：先把队列写完，再 fsync，最后才关文件、记 c
   const directory = tempDir('close-order');
   try {
     const events = [];
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => FIXED_NOW,
       fileSystem: orderedSlowFs(5, events),
@@ -675,7 +675,7 @@ test('落盘失败不静默：cause=persist-failed 如实上报，会话继续�
     await session.open();
     const frames = [];
     session.subscribe((frame) => frames.push(frame));
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => FIXED_NOW,
       fileSystem: fsWithWriteFailure('ENOSPC'),
@@ -726,7 +726,7 @@ test('目录被外部删掉：写入不许再报 accepted，必须失败并把�
     await session.open();
     const frames = [];
     session.subscribe((frame) => frames.push(frame));
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const writer = await attachLogPersister({
       archive,
       session,
@@ -774,7 +774,7 @@ test('日志目录不可写：打开失败也按 persist-failed 上报，会话�
       error.code = 'EACCES';
       throw error;
     };
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fileSystem: deniedFs });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fileSystem: deniedFs });
 
     // 走服务与测试共用的挂接入口：打开失败必须由它自己吞下并上报
     // （`logs/open-failed` 分支曾因为测试手抄挂接过程而完全没被执行到）。
@@ -804,7 +804,7 @@ test('日志目录不可写：打开失败也按 persist-failed 上报，会话�
 test('保留期四场景：days=3 只删 4 天前那个，活动会话即使很旧也保留', async () => {
   const directory = tempDir('retention');
   try {
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => FIXED_NOW,
       retentionDays: DEFAULT_LOG_RETENTION_DAYS,
@@ -851,7 +851,7 @@ test('保留期四场景：days=3 只删 4 天前那个，活动会话即使很�
 test('崩溃会话的陈旧规则：closedAt=null 只在超过 max(days,1天) 后才清理', async () => {
   const directory = tempDir('crashed-rule');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const fresh = await seedClosedSession(archive, { sessionId: 'crashed-fresh', projectKey: 'proj-c', now: FIXED_NOW });
     const stale = await seedClosedSession(archive, {
       sessionId: 'crashed-stale',
@@ -882,7 +882,7 @@ test('崩溃会话的陈旧规则：closedAt=null 只在超过 max(days,1天) �
 test('跨进程：另一个进程的 prune 不许删正在写的会话', async () => {
   const directory = tempDir('cross-process');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const writer = await archive.openSession({
       sessionId: 'live-session',
       projectKey: 'proj-x',
@@ -899,9 +899,9 @@ test('跨进程：另一个进程的 prune 不许删正在写的会话', async (
     const scriptPath = path.join(directory, 'child-prune.mjs');
     const moduleUrl = pathToFileURL(path.resolve('host/log-archive.js')).href;
     fs.writeFileSync(scriptPath, `import fs from 'node:fs';
-import { SerialLogArchive } from ${JSON.stringify(moduleUrl)};
+import { ChannelArchiveWriter } from ${JSON.stringify(moduleUrl)};
 const [logsDir, projectKey, days, resultPath, fixedNow] = process.argv.slice(2);
-const archive = new SerialLogArchive({ directory: logsDir, now: () => Number(fixedNow) });
+const archive = new ChannelArchiveWriter({ directory: logsDir, now: () => Number(fixedNow) });
 const summary = await archive.prune({ projectKey, days: Number(days), activeSessionIds: [] });
 fs.writeFileSync(resultPath, JSON.stringify(summary));
 `);
@@ -938,7 +938,7 @@ fs.writeFileSync(resultPath, JSON.stringify(summary));
 test('保留期：dryRun 只报不删、重复扫描幂等、days=0 不删', async () => {
   const directory = tempDir('retention-more');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const old = await seedClosedSession(archive, {
       sessionId: 'sess-old',
       projectKey: 'proj-r2',
@@ -992,7 +992,7 @@ test('保留期：dryRun 只报不删、重复扫描幂等、days=0 不删', asy
 test('容量上限：按最旧的已收尾会话淘汰，活动会话不动，仍超限要如实告警', async () => {
   const directory = tempDir('capacity');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const seeded = {};
     for (const [sessionId, ageDays] of [['cap-3d', 3], ['cap-2d', 2], ['cap-1d', 1]]) {
       seeded[sessionId] = await seedClosedSession(archive, {
@@ -1047,7 +1047,7 @@ test('容量上限：按最旧的已收尾会话淘汰，活动会话不动，�
 test('prune 逐目录原因（removed）：4 目录混合原因由 Host 判定，deleted 与 removed.length 自洽', async () => {
   const directory = tempDir('removed-mixed');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const projectKey = 'proj-removed';
     // 1) 崩溃残留：closedAt=null，目录 mtime 4 天前（> max(days,1天)）。
     const crash = await seedClosedSession(archive, { sessionId: 'crash-old', projectKey, now: FIXED_NOW, ageDays: 4, lines: 2 });
@@ -1096,7 +1096,7 @@ test('prune 优先序：同时命中保留期与容量顺序时记 retention，�
   const directory = tempDir('priority-retention');
   try {
     const projectKey = 'proj-priority';
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const both = await seedClosedSession(archive, {
       sessionId: 'both-oldest', projectKey, now: FIXED_NOW, ageDays: 5, lines: 2,
     });
@@ -1140,7 +1140,7 @@ test('prune 优先序：容量只在存活（未超保留期）的已收尾会�
   const directory = tempDir('priority-capacity');
   try {
     const projectKey = 'proj-priority2';
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     // 崩溃残留（4 天前、closedAt=null）+ 保留期到期（5 天前）+ 存活 2 天 + 存活 1 天。
     const crash = await seedClosedSession(archive, { sessionId: 'crash-old', projectKey, now: FIXED_NOW, ageDays: 4, lines: 2 });
     backdateClosedAt(crash, null);
@@ -1173,7 +1173,7 @@ test('prune 优先序：容量只在存活（未超保留期）的已收尾会�
 test('收尾压缩：关闭后压成 .ndjson.gz，分页读（含索引缺失回退）逐字节相等', async () => {
   const directory = tempDir('compress');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: true });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: true });
     const writer = await archive.openSession({
       sessionId: 'zip-1',
       projectKey: 'proj-zip',
@@ -1232,7 +1232,7 @@ test('收尾压缩：关闭后压成 .ndjson.gz，分页读（含索引缺失回
 test('定时清理：pruneAllProjects 扫所有项目目录，定时器可启停且 dispose 会停', async () => {
   const directory = tempDir('timer');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const a = await seedClosedSession(archive, { sessionId: 's1', projectKey: 'proj-t1', now: FIXED_NOW, ageDays: 9 });
     const b = await seedClosedSession(archive, { sessionId: 's2', projectKey: 'proj-t2', now: FIXED_NOW, ageDays: 9 });
     const keep = await seedClosedSession(archive, { sessionId: 's3', projectKey: 'proj-t2', now: FIXED_NOW, ageDays: 1 });
@@ -1260,7 +1260,7 @@ test('安全防护：链接、非本模块目录、普通文件、越界参数�
   const directory = tempDir('safety');
   const outside = tempDir('safety-outside');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const projectDir = archive.projectDirectory('proj-safe');
     fs.mkdirSync(projectDir, { recursive: true });
 
@@ -1296,7 +1296,7 @@ test('安全防护：链接、非本模块目录、普通文件、越界参数�
     for (const sessionId of ['..', '../outside', 'a/b', 'a\\b', '']) {
       await assert.rejects(
         () => archive.read({ projectKey: 'proj-safe', sessionId }),
-        (error) => error instanceof SerialLogArchiveError && error.code === 'session/validation-failed',
+        (error) => error instanceof ChannelArchiveError && error.code === 'session/validation-failed',
       );
     }
     // 5) 项目目录本身是个 junction：清理直接拒绝，外面毫发无损。
@@ -1316,7 +1316,7 @@ test('安全防护：链接、非本模块目录、普通文件、越界参数�
 test('logs.read：分页拼接与文件逐字节相等，越界参数有明确错误和 details', async () => {
   const directory = tempDir('rpc-read');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const writer = await archive.openSession({ sessionId: 'serial-log-7', projectKey: 'proj-read', kind: 'serial', createdAt: FIXED_NOW });
     const lines = [];
     for (let index = 0; index < 400; index += 1) lines.push({ text: `田${index}·line`, hostTime: FIXED_NOW });
@@ -1334,7 +1334,7 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
     let offset = 0;
     for (;;) {
       const result = await read({
-        sessionId: 'serial-log-7',
+        devSessionId: 'serial-log-7',
         offsetBytes: offset,
         // 1 KiB 一页：页数够多（20+），文件句柄开关不至于把整套测试拖慢。
         maxBytes: 1024,
@@ -1355,13 +1355,13 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
     const joined = Buffer.concat(chunks);
     assert.equal(joined.equals(expected), true, '分页拼接必须和文件逐字节相等');
 
-    const atEnd = await read({ sessionId: 'serial-log-7', offsetBytes: expected.length });
+    const atEnd = await read({ devSessionId: 'serial-log-7', offsetBytes: expected.length });
     assert.equal(atEnd.ok, true);
     assert.equal(atEnd.value.bytes, '');
     assert.equal(atEnd.value.eof, true);
 
     const pastEnd = await read({
-      sessionId: 'serial-log-7',
+      devSessionId: 'serial-log-7',
       offsetBytes: expected.length + 1,
     });
     assert.equal(pastEnd.ok, false);
@@ -1374,11 +1374,11 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
     );
 
     for (const payload of [
-      { sessionId: 'serial-log-7', offsetBytes: -1 },
-      { sessionId: 'serial-log-7', offsetBytes: 1.5 },
-      { sessionId: 'serial-log-7', maxBytes: 0 },
-      { sessionId: 'serial-log-7', maxBytes: 8 * 1024 * 1024 },
-      { sessionId: '../escape' },
+      { devSessionId: 'serial-log-7', offsetBytes: -1 },
+      { devSessionId: 'serial-log-7', offsetBytes: 1.5 },
+      { devSessionId: 'serial-log-7', maxBytes: 0 },
+      { devSessionId: 'serial-log-7', maxBytes: 8 * 1024 * 1024 },
+      { devSessionId: '../escape' },
       {},
     ]) {
       const result = await read(payload);
@@ -1386,7 +1386,7 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
       assert.equal(result.error.code, 'session/validation-failed');
     }
 
-    const missing = await read({ sessionId: 'nope' });
+    const missing = await read({ devSessionId: 'nope' });
     assert.equal(missing.ok, false);
     assert.equal(missing.error.code, 'session/log-not-found');
   } finally {
@@ -1397,7 +1397,7 @@ test('logs.read：分页拼接与文件逐字节相等，越界参数有明确�
 test('logs.prune：汇总字段齐全，只清调用方这个项目', async () => {
   const directory = tempDir('rpc-prune');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const seeded = {};
     for (const projectKey of ['proj-a', 'proj-b']) {
       seeded[projectKey] = await seedClosedSession(archive, {
@@ -1456,7 +1456,7 @@ test('服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾�
     const service = new SerialLogService({
       sessionFactory: (options) => new SerialSession({ ...options, transport }),
     });
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 25 });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 25 });
     service.setLogArchive(archive);
 
     const session = await service.open({ path: 'COM18', baudRate: 115200, projectKey: 'proj-svc', channel: 'panel' });
@@ -1495,7 +1495,7 @@ test('服务端到端：打开瞬间的 boot log 也落盘，close 时先收尾�
 test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 projectKey 被授权点拒绝', async () => {
   const directory = tempDir('scope');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const seeded = await seedClosedSession(archive, {
       sessionId: 'sess-1',
       projectKey: 'proj-real',
@@ -1519,7 +1519,7 @@ test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 
   // 另起一份目录验证「拒绝」路径（上面的目录已被合法清理）。
   const deniedDir = tempDir('scope-denied');
   try {
-    const archive = new SerialLogArchive({ directory: deniedDir, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory: deniedDir, now: () => FIXED_NOW, compressOnClose: false });
     const seeded = await seedClosedSession(archive, {
       sessionId: 'sess-1',
       projectKey: 'proj-real',
@@ -1534,7 +1534,7 @@ test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 
     // 2) 伪造 projectKey：与令牌绑定值不一致 → 授权点拒（K3），一个都不许删。
     for (const action of ['logs.prune', 'logs.read']) {
       const forged = await call(action, {
-        sessionId: 'sess-1',
+        devSessionId: 'sess-1',
         projectKey: 'someone-elses-project',
         ...(action === 'logs.prune' ? { days: 3 } : {}),
       }, { token: tokenReal });
@@ -1543,15 +1543,15 @@ test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 
     }
     assert.equal(fs.existsSync(seeded), true, '伪造 key 不许产生任何删除');
 
-    // 3) root 令牌不指定项目：落 uncategorized（动作面契约），绝不回落到 proj-real。
+    // 3) root 令牌不指定项目：D9 下是参数错，绝不落兼容桶、也绝不回落到 proj-real。
     const rootPrune = await call('logs.prune', { days: 3 });
-    assert.equal(rootPrune.ok, true);
-    assert.equal(rootPrune.value.deleted, 0, 'root 未指定项目时不许碰 proj-real');
+    assert.equal(rootPrune.ok, false, 'root 未指定项目必须被拒');
+    assert.equal(rootPrune.error.code, 'session/validation-failed');
     assert.equal(fs.existsSync(seeded), true);
 
-    const rootRead = await call('logs.read', { sessionId: 'sess-1' });
+    const rootRead = await call('logs.read', { devSessionId: 'sess-1' });
     assert.equal(rootRead.ok, false);
-    assert.equal(rootRead.error.code, 'session/log-not-found', '另一个项目的日志读不到');
+    assert.equal(rootRead.error.code, 'session/validation-failed', 'D9：root 读日志也必须显式给项目键');
   } finally {
     cleanup(deniedDir);
   }
@@ -1560,7 +1560,7 @@ test('日志作用域（P1-6）：项目令牌只能清自己的项目，伪造 
 test('撕裂写的坏行（P1-7）：跳过并计数，前后行照常分页', async () => {
   const directory = tempDir('bad-line');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const writer = await archive.openSession({
       sessionId: 'torn-1',
       projectKey: 'proj-torn',
@@ -1615,7 +1615,7 @@ test('排空超时（P1-5）：flush 明确失败，close 如实记失败并把�
   try {
     // 写永远不返回的盘：模拟网络盘/坏道卡死。
     const stuckFs = wrapWrites(baseLogFs(), () => () => new Promise(() => {}));
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => FIXED_NOW,
       fileSystem: stuckFs,
@@ -1653,7 +1653,7 @@ test('写队列硬上限（P1-5）：到顶后明确拒绝、计入 linesLost、
   try {
     const stuckFs = wrapWrites(baseLogFs(), () => () => new Promise(() => {}));
     const failures = [];
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => FIXED_NOW,
       fileSystem: stuckFs,
@@ -1697,7 +1697,7 @@ test('两层淘汰（3 天 + 2 GiB）：取先触发者；days=0 只关按天、
 
   const directory = tempDir('two-layer');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     // 场景 A：都没超容量，但有一个超过 3 天 → 按天删。
     const old = await seedClosedSession(archive, { sessionId: 'old', projectKey: 'proj-two', now: FIXED_NOW, ageDays: 5 });
     const fresh = await seedClosedSession(archive, { sessionId: 'fresh', projectKey: 'proj-two', now: FIXED_NOW, ageDays: 1 });
@@ -1739,7 +1739,7 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
   // 场景 1：目标消失（2 行已落盘 → 目录被删 → 再写 1 行）
   const directory = tempDir('ledger-target');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const transport = new FakeTransport();
     const session = new SerialSession({ id: 'serial-log-1', path: 'COM18', baudRate: 115200, transport });
     await session.open();
@@ -1771,7 +1771,7 @@ test('总账一致（P2-1）：首批被拒的行只算一次，会话与写入�
   const directory2 = tempDir('ledger-overflow');
   try {
     const stuckFs = wrapWrites(baseLogFs(), () => () => new Promise(() => {}));
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory: directory2,
       now: () => FIXED_NOW,
       fileSystem: stuckFs,
@@ -1815,7 +1815,7 @@ test('flush 超时的 details（P2-2）：pendingLines 与真正记进 linesLost
   const directory = tempDir('drain-details');
   try {
     const stuckFs = wrapWrites(baseLogFs(), () => () => new Promise(() => {}));
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => FIXED_NOW,
       fileSystem: stuckFs,
@@ -1849,7 +1849,7 @@ test('flush 超时的 details（P2-2）：pendingLines 与真正记进 linesLost
 test('小页（P2-3）：maxBytes 小于一行时只返回一整行，不放大到 64 KiB', async () => {
   const directory = tempDir('small-page');
   try {
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, compressOnClose: false });
     const writer = await archive.openSession({
       sessionId: 'short-page',
       projectKey: 'proj-short',

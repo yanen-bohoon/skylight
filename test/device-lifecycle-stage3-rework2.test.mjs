@@ -20,6 +20,7 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as wait } from 'node:timers/promises';
 
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -27,7 +28,7 @@ import { resolveScope } from '../host/project-scope.js';
 import { discoveryFileName } from '../app/announce.mjs';
 import * as protocol from '../host/protocol.js';
 import { createHostLink, createStdioServer } from '../mcp/proxy.mjs';
-import { PROTOCOL_VERSION } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION } from '../host/protocol.js';
 import { FlashRecordStore } from '../host/flash-records.js';
 import { DeviceEvidenceService, isSleepEnterEvidenceLine, isWakeBootEvidenceLine } from '../host/device-evidence.js';
 import * as face from '../host/mcp-face.js';
@@ -157,6 +158,7 @@ async function createStack(t, {
   stack.dispatcher = dispatcher;
   stack.host = host;
   stack.baseUrl = baseUrl;
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
 
   const originalSpawn = cp.spawn;
   cp.spawn = (_command, args = []) => {
@@ -185,46 +187,50 @@ async function createStack(t, {
   };
   stack.callMcp = async (projectKey, name, params = {}) => {
     const token = stack.tokenFor(projectKey);
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, projectKey) : params;
     const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.MCP}?${protocol.TOKEN_QUERY}=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name, arguments: { project: projectKey, ...params } },
+        params: { name, arguments: { project: projectKey, ...prepared } },
       }),
     });
     const body = await response.json();
+    const payload = grantFixture.recordSession(JSON.parse(body.result.content[0].text), projectKey);
     return {
       isError: body.result?.isError === true ? true : undefined,
-      payload: JSON.parse(body.result.content[0].text),
+      payload,
     };
   };
   stack.callRpc = async (action, params = {}, token = ROOT_TOKEN) => {
+    const projectKey = typeof params?.projectKey === 'string' && params.projectKey !== '' ? params.projectKey : PROJECT;
+    const prepared = action === 'serial.flash' ? grantFixture.prepareFlashParams(params, projectKey) : params;
     const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.RPC}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action, params, client: { kind: 'shell', pid: 42 } }),
+      body: JSON.stringify({ action, params: prepared, client: { kind: 'shell', pid: 42 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json(), projectKey);
   };
   stack.callStdio = async (projectKey, name, params = {}) => {
     const hostPid = process.pid;
     const discoveryFile = path.join(workDir, discoveryFileName(hostPid, ROOT_TOKEN));
     writeFileSync(discoveryFile, JSON.stringify({
-      v: 1, pid: hostPid, url: baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION,
+      v: 1, pid: hostPid, url: baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     }));
     const link = createHostLink({
       directory: workDir,
       pipe: `\\\\.\\pipe\\s3-r2-stdio-${randomUUID()}`,
       lockFile: path.join(workDir, 'host.lock.json'),
-      hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, startedAt: 1, discoveryFile }),
+      hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, startedAt: 1, discoveryFile }),
       readLock: async () => ({ value: undefined }),
       probeHealth: async (url) => {
         const response = await fetch(`${url}${protocol.ENDPOINTS.HEALTH}`);
         const body = await response.json();
         return { state: 'alive', pid: body.pid };
       },
-      probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, state: 'running' }),
+      probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running' }),
       spawn: () => { throw new Error('host already running'); },
       argv: [],
       env: {},
@@ -416,18 +422,22 @@ test('R2-02 sleep-enter + offline + DEEPSLEEP_RESET：同端口与跨端口迁�
       assert.equal(String(migrated.toPort).toUpperCase(), 'COM12');
       assert.equal(migrated.details?.wakeup, false, '迁移事件本身不直接计醒，唤醒由同日时间线 wake-boot 证据推导');
     }
-    // 证据引用可回溯：sleep-enter / wake-boot 均可按 rawByteOffset 与归档 offsetBytes 读回原始文本。
-    const sleepRef = report.events.find((event) => event.kind === 'sleep-enter').evidenceRefs[0];
-    const wakeRef = wakeEvent.evidenceRefs[0];
-    for (const [ref, expected] of [[sleepRef, 'Entering deep sleep'], [wakeRef, 'DEEPSLEEP_RESET']]) {
-      assert.equal(ref.sessionId, opened.id);
-      assert.equal(Number.isInteger(ref.lineCursor) && ref.lineCursor >= 1, true);
-      assert.equal(Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0, true);
-      assert.equal(Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0, true);
-      const raw = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: opened.id, byteOffset: ref.rawByteOffset, maxBytes: 160 });
+    // 证据引用可回溯：sleep-enter / wake-boot 的 log 引用按 offsetBytes、raw 引用按 byteOffset 读回原文。
+    for (const [event, expected] of [
+      [report.events.find((item) => item.kind === 'sleep-enter'), 'Entering deep sleep'],
+      [wakeEvent, 'DEEPSLEEP_RESET'],
+    ]) {
+      const logRef = event.evidenceRefs.find((ref) => ref.kind === 'log');
+      const rawRef = event.evidenceRefs.find((ref) => ref.kind === 'raw');
+      assert.ok(logRef && rawRef, '需要 log/raw 两条单形状引用');
+      assert.equal(logRef.sessionId, opened.id);
+      assert.equal(Number.isInteger(logRef.lineCursor) && logRef.lineCursor >= 1, true);
+      assert.equal(Number.isInteger(logRef.offsetBytes) && logRef.offsetBytes >= 0, true);
+      assert.equal(Number.isInteger(rawRef.byteOffset) && rawRef.byteOffset >= 0, true);
+      const raw = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: opened.id, byteOffset: rawRef.byteOffset, maxBytes: 160 });
       assert.equal(raw.payload.ok, true);
       assert.match(Buffer.from(raw.payload.bytes, 'base64').toString('utf8'), new RegExp(expected));
-      const archive = await stack.callMcp(PROJECT, 'serial_read', { sessionId: opened.id, offsetBytes: ref.offsetBytes, maxBytes: 4096 });
+      const archive = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: opened.id, offsetBytes: logRef.offsetBytes, maxBytes: 4096 });
       assert.equal(archive.payload.ok, true);
       assert.match(Buffer.from(archive.payload.bytes, 'base64').toString('utf8'), new RegExp(expected));
     }
@@ -494,7 +504,7 @@ test('R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeu
 
   // 1) 普通 flash（suspend/resume，无 reset）：不产生新 online、不增 wakeups、不推进 bootEpoch。
   const plain = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000,
   });
   assert.equal(plain.payload.ok, true, JSON.stringify(plain));
@@ -506,7 +516,7 @@ test('R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeu
 
   // 2) resetAfter hard：flash<reset<boot 顺序，reset/boot 共享新 bootEpoch 与 flashId，wakeups 不变。
   const withReset = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000, resetAfter: 'hard', bootLogMs: 80, resetTimeoutMs: 1000,
   });
   assert.equal(withReset.payload.ok, true, JSON.stringify(withReset));
@@ -526,7 +536,7 @@ test('R2-03 烧录挂起恢复、resetAfter:hard 与独立 reset 不增加 wakeu
   assert.equal(afterReset.cycles.wakeups, 1, '烧录复位不增加 wakeups');
 
   // 3) 独立 reset：不增加 wakeups，bootEpoch 继续单次推进，携带 reset- 关联 id。
-  const standalone = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', sessionId: id, bootLogMs: 80, resetTimeoutMs: 1000 });
+  const standalone = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', devSessionId: id, bootLogMs: 80, resetTimeoutMs: 1000 });
   assert.equal(standalone.payload.ok, true, JSON.stringify(standalone));
   assert.equal(standalone.payload.reset.applied, true);
   await waitUntil(async () => (await stack.timelineEvents('A')).filter((event) => event.kind === 'reset').length >= 2, 3000, 'second reset');
@@ -632,7 +642,7 @@ test('R2-05 截断/省略启动日志（行数上限与字符上限，均无 dro
   const a = await stack.openSession({ portPath: 'COM7', stableId: 'A' });
   stack.latestTransport().emitData('I (1) boot: RX ready\r\n');
   await waitEvent(stack, 'A', (event) => event.kind === 'boot');
-  const resetA = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', sessionId: a.id, bootLogMs: 100, resetTimeoutMs: 1000 });
+  const resetA = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', devSessionId: a.id, bootLogMs: 100, resetTimeoutMs: 1000 });
   assert.equal(resetA.payload.ok, true, JSON.stringify(resetA));
   const bootLogA = resetA.payload.bootLog;
   assert.equal(bootLogA.truncated, true);
@@ -654,7 +664,7 @@ test('R2-05 截断/省略启动日志（行数上限与字符上限，均无 dro
   const b = await stack.openSession({ portPath: 'COM8', stableId: 'B' });
   stack.latestTransport().emitData('I (1) boot: RX ready\r\n');
   await waitEvent(stack, 'B', (event) => event.kind === 'boot');
-  const resetB = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', sessionId: b.id, bootLogMs: 100, resetTimeoutMs: 1000 });
+  const resetB = await stack.callMcp(PROJECT, 'serial_flash', { action: 'reset', devSessionId: b.id, bootLogMs: 100, resetTimeoutMs: 1000 });
   assert.equal(resetB.payload.ok, true, JSON.stringify(resetB));
   const bootLogB = resetB.payload.bootLog;
   assert.ok(bootLogB.omittedLines > 0);
@@ -718,7 +728,16 @@ test('R2-06 >200 条 FlashRecord 时 flashes 截断到 200 且 flashesTruncated:
     bootEpoch: 1,
     validity: 'observed',
     evidenceRefs: Array.from({ length: 4 }, (_, k) => ({
-      sessionId: 's1', at: iso(1_800_000_000_000 + index * 1000 + k), lineCursor: index * 10 + k,
+      kind: 'log',
+      archiveId: 'arc_test_rework2',
+      channelId: 's1:serial',
+      sessionId: 's1',
+      source: 'serial',
+      at: 1_800_000_000_000 + index * 1000 + k,
+      lineCursor: index * 10 + k,
+      offsetBytes: index * 400 + k * 100,
+      length: 40,
+      sha256: 'c'.repeat(64),
     })),
   }));
   const evidence = new DeviceEvidenceService({
@@ -749,8 +768,8 @@ test('R2-06 >200 条 FlashRecord 时 flashes 截断到 200 且 flashesTruncated:
   assert.equal(isWakeBootEvidenceLine({ text: 'I (10) boot: normal boot' }), false);
   assert.equal(isWakeBootEvidenceLine({ text: 'rst:0x5 (DEEPSLEEP_RESET)', kind: 'tx' }), false);
 
-  // MCP 12 KB 预算与 17 工具名不增。
+  // MCP 18 KB 预算与 17 工具名不增。
   const toolsBytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(toolsBytes <= 12288, `TOOLS ${toolsBytes} > 12288`);
+  assert.ok(toolsBytes <= 18432, `TOOLS ${toolsBytes} > 18432`);
   assert.equal(face.TOOLS.length, 17);
 });

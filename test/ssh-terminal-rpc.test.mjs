@@ -27,12 +27,12 @@ test('ssh.write: decodes utf8, base64 and hex exactly and rejects malformed payl
     },
   });
 
-  const utf8 = await call('ssh.write', { sessionId: 'ssh-1', data: 'in\t', encoding: 'utf8' });
+  const utf8 = await call('ssh.write', { devSessionId: 'ssh-1', data: 'in\t', encoding: 'utf8' });
   assert.deepEqual(utf8, { ok: true, value: { bytesWritten: 3 } });
   assert.equal(writes[0].data.toString('utf8'), 'in\t');
 
   const base64 = await call('ssh.write', {
-    sessionId: 'ssh-1',
+    devSessionId: 'ssh-1',
     data: Buffer.from([0x03, 0x04]).toString('base64'),
     encoding: 'base64',
   });
@@ -40,20 +40,20 @@ test('ssh.write: decodes utf8, base64 and hex exactly and rejects malformed payl
   assert.deepEqual([...writes[1].data], [0x03, 0x04]);
 
   // 解码统一后 hex 也走同一个解码器（以前这个入口只有 utf8/base64）。
-  const hex = await call('ssh.write', { sessionId: 'ssh-1', data: '03 04', encoding: 'hex' });
+  const hex = await call('ssh.write', { devSessionId: 'ssh-1', data: '03 04', encoding: 'hex' });
   assert.deepEqual(hex, { ok: true, value: { bytesWritten: 2 } });
   assert.deepEqual([...writes[2].data], [0x03, 0x04]);
 
   const invalid = [
     null,
     {},
-    { sessionId: '', data: 'x' },
-    { sessionId: 's', data: '' },
-    { sessionId: 's', data: '0g', encoding: 'hex' },
-    { sessionId: 's', data: '@@@@', encoding: 'base64' },
-    { sessionId: 's', data: [256] },
-    { sessionId: 's', data: 42 },
-    { sessionId: 's', data: 'x'.repeat(1024 * 1024 + 1) },
+    { devSessionId: '', data: 'x' },
+    { devSessionId: 's', data: '' },
+    { devSessionId: 's', data: '0g', encoding: 'hex' },
+    { devSessionId: 's', data: '@@@@', encoding: 'base64' },
+    { devSessionId: 's', data: [256] },
+    { devSessionId: 's', data: 42 },
+    { devSessionId: 's', data: 'x'.repeat(1024 * 1024 + 1) },
   ];
   for (const payload of invalid) {
     const result = await call('ssh.write', payload);
@@ -76,17 +76,17 @@ test('ssh.resize: validates cols/rows and returns the applied size', async () =>
       },
     },
   });
-  const result = await call('ssh.resize', { sessionId: 'ssh-1', cols: 132, rows: 43 });
+  const result = await call('ssh.resize', { devSessionId: 'ssh-1', cols: 132, rows: 43 });
   assert.deepEqual(result, { ok: true, value: { cols: 132, rows: 43 } });
   assert.deepEqual(calls, [{ sessionId: 'ssh-1', cols: 132, rows: 43 }]);
 
   for (const payload of [
     null,
     {},
-    { sessionId: 's', cols: 0, rows: 30 },
-    { sessionId: 's', cols: 120, rows: 0 },
-    { sessionId: 's', cols: 120.5, rows: 30 },
-    { sessionId: 's', cols: '120', rows: 30 },
+    { devSessionId: 's', cols: 0, rows: 30 },
+    { devSessionId: 's', cols: 120, rows: 0 },
+    { devSessionId: 's', cols: 120.5, rows: 30 },
+    { devSessionId: 's', cols: '120', rows: 30 },
   ]) {
     const invalid = await call('ssh.resize', payload);
     assert.equal(invalid.ok, false, JSON.stringify(payload));
@@ -108,9 +108,9 @@ test('ssh.write / ssh.resize: unknown sessions are session/not-found', async () 
       },
     },
   });
-  const input = await call('ssh.write', { sessionId: 'missing', data: 'x' });
+  const input = await call('ssh.write', { devSessionId: 'missing', data: 'x' });
   assert.equal(input.error.code, 'session/not-found');
-  const resize = await call('ssh.resize', { sessionId: 'missing', cols: 80, rows: 24 });
+  const resize = await call('ssh.resize', { devSessionId: 'missing', cols: 80, rows: 24 });
   assert.equal(resize.error.code, 'session/not-found');
 });
 
@@ -131,6 +131,7 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
   });
   const { call } = actionHarness({ services: { sessions: service, ssh: sshConnect } });
   const opened = await call('ssh.open', {
+    projectKey: 'test-project',
     host: 'buildbox.example',
     user: 'dev',
     port: 2222,
@@ -162,7 +163,7 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
   };
 
   const input = await call('ssh.write', {
-    sessionId,
+    devSessionId: sessionId,
     data: 'in\t',
     encoding: 'utf8',
   });
@@ -179,11 +180,11 @@ test('ssh terminal: fake PTY end to end — open, raw in<Tab>, output, snapshot,
   assert.match(raw, /dev@buildbox:~\$ in\tinit/);
   assert.equal(raw.includes('[input]'), false);
 
-  const resize = await call('ssh.resize', { sessionId, cols: 100, rows: 40 });
+  const resize = await call('ssh.resize', { devSessionId: sessionId, cols: 100, rows: 40 });
   assert.equal(resize.ok, true);
   assert.deepEqual(transport.resizes, [[100, 40]]);
 
-  const closed = await call('sessions.close', { sessionId });
+  const closed = await call('sessions.close', { devSessionId: sessionId });
   assert.deepEqual(closed, { ok: true, value: { sessionId, closed: true } });
   assert.equal(transport.closed, true);
   unsubscribe();
@@ -213,15 +214,16 @@ async function sshActionFixture({ humanIdleMs } = {}) {
     sessionCreator: service,
   });
   const clients = new ClientRegistry({ rootToken: SSH_ACTION_ROOT_TOKEN });
-  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；会话开在默认项目。
-  const mcpToken = clients.register({ kind: 'mcp', projectKey: 'uncategorized' }).token;
+  // §5.4.3：mcp 调用必须项目级令牌 + 同名 projectKey 提示；D9 会话显式落在真实项目。
+  const SSH_ACTION_PROJECT = 'ssh-action-project';
+  const mcpToken = clients.register({ kind: 'mcp', projectKey: SSH_ACTION_PROJECT }).token;
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: { sessions: service, ssh: sshConnect },
   });
   const request = (action, params, kind = 'mcp') => ({
     action,
-    params: kind === 'mcp' ? { ...params, projectKey: 'uncategorized' } : params,
+    params: kind === 'mcp' ? { ...params, projectKey: SSH_ACTION_PROJECT } : params,
     client: { kind, pid: 1 },
   });
   // 壳（人工）仍用 root；agent 侧用项目级令牌。
@@ -250,7 +252,7 @@ test('ssh.write: input arbitration between human and agent is unchanged', async 
 
   // ① agent 先写：没人挡它，字节进 PTY。
   const agentFirst = await dispatcher.dispatch(
-    request('ssh.write', { sessionId, data: 'agent one\n' }),
+    request('ssh.write', { devSessionId: sessionId, data: 'agent one\n' }),
     { token: tokenFor() },
   );
   assert.equal(agentFirst.ok, true, JSON.stringify(agentFirst.error));
@@ -259,7 +261,7 @@ test('ssh.write: input arbitration between human and agent is unchanged', async 
 
   // ② 人类（壳）在 agent 租约期内写：恒赢，字节立刻进 PTY。
   const human = await dispatcher.dispatch(
-    request('ssh.write', { sessionId, data: 'human\n' }, 'shell'),
+    request('ssh.write', { devSessionId: sessionId, data: 'human\n' }, 'shell'),
     { token: tokenFor('shell') },
   );
   assert.equal(human.ok, true, JSON.stringify(human.error));
@@ -268,7 +270,7 @@ test('ssh.write: input arbitration between human and agent is unchanged', async 
 
   // ③ 人类刚写过，agent 再写：`terminal/busy` 整族透传，一个字节都不进 PTY。
   const agentBusy = await dispatcher.dispatch(
-    request('ssh.write', { sessionId, data: 'agent two\n' }),
+    request('ssh.write', { devSessionId: sessionId, data: 'agent two\n' }),
     { token: tokenFor() },
   );
   assert.equal(agentBusy.ok, false, '人类活跃期内 agent 写必须失败');
@@ -281,7 +283,7 @@ test('ssh.resize: same size is a no-op', async () => {
   assert.deepEqual(transport.resizes, [], 'open 给的 120x30 是初始尺寸，不产生 resize 调用');
 
   const same = await dispatcher.dispatch(
-    request('ssh.resize', { sessionId, cols: 120, rows: 30 }),
+    request('ssh.resize', { devSessionId: sessionId, cols: 120, rows: 30 }),
     { token: tokenFor() },
   );
   assert.equal(same.ok, true, JSON.stringify(same.error));
@@ -289,7 +291,7 @@ test('ssh.resize: same size is a no-op', async () => {
   assert.deepEqual(transport.resizes, [], '同尺寸不碰 transport（无副作用）');
 
   const changed = await dispatcher.dispatch(
-    request('ssh.resize', { sessionId, cols: 100, rows: 40 }),
+    request('ssh.resize', { devSessionId: sessionId, cols: 100, rows: 40 }),
     { token: tokenFor() },
   );
   assert.equal(changed.ok, true, JSON.stringify(changed.error));
@@ -300,7 +302,7 @@ test('ssh.resize: same size is a no-op', async () => {
 test('ssh.interrupt: sends one 0x03', async () => {
   const { dispatcher, request, tokenFor, transport, sessionId } = await sshActionFixture();
   const interrupted = await dispatcher.dispatch(
-    request('ssh.interrupt', { sessionId }),
+    request('ssh.interrupt', { devSessionId: sessionId }),
     { token: tokenFor() },
   );
   assert.equal(interrupted.ok, true, JSON.stringify(interrupted.error));

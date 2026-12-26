@@ -16,11 +16,12 @@ import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
-import { ACTION_NAMES, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { ACTION_NAMES, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
 import { SessionRegistry } from '../host/session-registry.js';
-import { resolveSshDataDirectory } from '../host/ssh-storage.js';
+import { DevSessionIndex } from '../host/devsession-contract.js';
+import { acquireP5MaintenanceLock, p5MaintenanceStatus, resolveSshDataDirectory } from '../host/ssh-storage.js';
 import { createWindowShow } from './window-show.mjs';
 import { discoveryFileName, resolveHostDirectory, resolveLockPaths, writeFileAtomically } from './announce.mjs';
 import { acquireInstance, buildHostSpawn, helloPayload, writeLockFile } from './lock.mjs';
@@ -43,7 +44,7 @@ function abandonedRow(entry, at) {
   return {
     at,
     sessionId: entry.id,
-    sessionType: entry.kind,
+    sessionType: entry.role,
     project: entry.meta?.projectKey ?? null,
     action: 'host.shutdown',
     outcome: 'abandoned',
@@ -287,6 +288,7 @@ export function createAnnouncement({ directory, token, lock, now = Date.now }) {
         token,
         startedAt: now(),
         protocol: PROTOCOL_VERSION,
+        devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
         lock,
       };
       await writeFileAtomically({
@@ -506,7 +508,7 @@ export async function createMainHost({
   instance = '',
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
-  migrate,
+  migrate = null,
   /** 改名 Skylight：旧 `dsh-serial-log/launcher.json` → `skylight-cli/launcher.json`；测试可传 null 关闭。 */
   launcherMigration = migrateLauncherPrefs,
   /** 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根；测试可传 null 关闭。 */
@@ -573,6 +575,7 @@ export async function createMainHost({
     pid: process.pid,
     startedAt: now(),
     protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     shellMode,
     token,
     paths,
@@ -580,7 +583,8 @@ export async function createMainHost({
     // 服务留空占位（U9/U13 接），动作面先把 39 个名字与信封立起来。
     lock: null,
     announcementFile: null,
-    registry: new SessionRegistry(),
+    // 唯一会话注册表与唯一 DevSessionIndex：组合根只造这一份，服务与关闭流程共用。
+    registry: new SessionRegistry({ devSessionIndex: new DevSessionIndex() }),
     clients,
     liveness,
     events: new HostEvents({ now, snapshot: (scope) => eventsSnapshotOf(host, scope) }),
@@ -638,6 +642,40 @@ export async function createMainHost({
     })
     : null;
 
+  // P5 切换/回滚与 Host 启动共用同一把跨进程维护锁：先实际取得锁，再检查状态并启动服务，
+  // 持锁直到启动完成/失败返回；避免“只查标志后迁移在服务起来前插入”的竞争窗口。
+  // 目标根已有数据时在存储根迁移之前就持锁（迁移/回滚/启动真正排他）；目标根不存在或为空时
+  // 先让 storageMigration 搬入旧数据，否则提前创建 migration-p5 会被误判成“新根已有数据”。
+  let p5StartupLock = null;
+  let p5StartupLockError = null;
+  const acquireP5StartupLock = async () => {
+    try {
+      p5StartupLock = await acquireP5MaintenanceLock({
+        sshDir: resolvedDataDir,
+        kind: 'host-start',
+        waitMs: 10000,
+        rejectKinds: ['migration', 'rollback'],
+      });
+      return true;
+    } catch (error) {
+      p5StartupLockError = error;
+      return false;
+    }
+  };
+  const refuseForP5Lock = () => {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5StartupLockError?.reason ?? 'lock-busy'}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  };
+  let existingTargetEntries = [];
+  try { existingTargetEntries = await readdir(resolvedDataDir); } catch { existingTargetEntries = []; }
+  if (existingTargetEntries.length > 0 && !(await acquireP5StartupLock())) {
+    return refuseForP5Lock();
+  }
+
   // ① 存储根迁出 .dsh：旧 `~/.dsh/storages/io-workbench/{ssh,logs}` → Skylight 存储根。
   //    必须先于 U6 迁移（后者在 dataDir 里写标记/改写档案）：迁移完旧数据再跑它。
   //    在拿锁与构造存储之前执行一次；只告警，绝不阻断启动。
@@ -654,8 +692,24 @@ export async function createMainHost({
       warn(`[host] 存储根迁移失败（${error?.code ?? error?.message ?? error}），继续启动`);
     }
   }
+  if (p5StartupLock === null && !(await acquireP5StartupLock())) {
+    return refuseForP5Lock();
+  }
+  try {
+  const p5Status = await p5MaintenanceStatus({
+    sshDir: resolvedDataDir,
+    ignoreLockToken: p5StartupLock.token,
+  });
+  if (p5Status.active) {
+    host.state = 'error';
+    host.acquireError = {
+      code: 'host/start-failed',
+      message: `P5 migration maintenance mode is active (${p5Status.reason}); finish or roll back migration before starting Host`,
+    };
+    return host;
+  }
 
-  // ①b 迁移：U6 已落盘的入口，本单元只调用。
+  // ①b 迁移钩子（P5 不再做 U6 默认桶搬运；`uncategorized` 归位只由显式 `app/migrate.mjs --phase P5 --commit` 迁移器处理）。
   if (typeof migrate === 'function') {
     const report = await migrate({ dataDir: resolvedDataDir, logsDir: resolvedLogsDir, sshDir: join(resolvedDataDir, 'ssh'), warn });
     for (const message of report?.warnings ?? []) warn(message);
@@ -701,7 +755,7 @@ export async function createMainHost({
   // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
-    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events })
+    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events, registry: host.registry })
     : (services ?? null);
   if (wired !== null) {
     host.services = wired;
@@ -714,7 +768,7 @@ export async function createMainHost({
   }
 
   // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
-  //    `/events` 要读会话投影，`/serialLog/stream` 要订阅会话，所以 `service` 传同一个会话服务。
+  //    `/events` 要读会话投影，`/channel/stream` 要订阅会话，所以 `service` 传同一个会话服务。
   const http = createServer === undefined
     ? createHostServer({
       clientRegistry: clients,
@@ -953,6 +1007,9 @@ export async function createMainHost({
     return runShutdownOriginal(...args);
   };
   return host;
+  } finally {
+    await p5StartupLock.release();
+  }
 }
 
 async function closeShared(host, announcement, logsDir, lockFile, warn, { removeLock = true } = {}) {

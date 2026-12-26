@@ -21,6 +21,7 @@ import { SerialPort } from 'serialport';
 
 import { resolveScope } from '../host/project-scope.js';
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -142,7 +143,9 @@ async function createHarness(t, { initialPorts = [] } = {}) {
     await root.dispose();
     await rm(dir, { recursive: true, force: true });
   });
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
   const call = async (name, params = {}) => {
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, PROJECT) : params;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -150,19 +153,20 @@ async function createHarness(t, { initialPorts = [] } = {}) {
         jsonrpc: '2.0',
         id: 1,
         method: 'tools/call',
-        params: { name, arguments: { project: PROJECT, ...params } },
+        params: { name, arguments: { project: PROJECT, ...prepared } },
       }),
     });
     const body = await response.json();
-    return JSON.parse(body.result.content[0].text);
+    return grantFixture.recordSession(JSON.parse(body.result.content[0].text), PROJECT);
   };
   const callRpc = async (action, params = {}, token = ROOT_TOKEN) => {
+    const prepared = action === 'serial.flash' ? grantFixture.prepareFlashParams(params, PROJECT) : params;
     const response = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action, params, client: { kind: 'shell', pid: 42 } }),
+      body: JSON.stringify({ action, params: prepared, client: { kind: 'shell', pid: 42 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json(), PROJECT);
   };
   return { root, ports, spawn, transports, call, callRpc, firmwarePath };
 }
@@ -208,7 +212,7 @@ test('R4 读写与烧录：命令结束设备复位（erase/write 退出码 0）
       return { stdout: run.stdout };
     };
     const result = await h.call('serial_flash', {
-      sessionId: id,
+      devSessionId: id,
       action: run.action,
       expectedChip: 'esp32-s3',
       waitForDeviceMs: 3000,
@@ -250,7 +254,7 @@ test('R4 读写与烧录：执行后枚举失败保留已执行结果，执行�
     return {};
   };
   const erased = await h.call('serial_flash', {
-    sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+    devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
   });
   assert.equal(erased.ok, true, JSON.stringify(erased));
   assert.equal(erased.error, undefined, '不得把已执行说成中止/未执行');
@@ -278,7 +282,7 @@ test('R4 读写与烧录：执行后枚举失败保留已执行结果，执行�
     return {};
   };
   const blocked = await h.call('serial_flash', {
-    sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+    devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
   });
   assert.equal(blocked.ok, false, JSON.stringify(blocked));
   assert.equal(blocked.error.code, 'device/unverified');
@@ -304,7 +308,7 @@ test('R4 读写与烧录：工具非零退出保留 executed/exitCode 与恢复�
     };
   };
   const result = await h.call('serial_flash', {
-    sessionId: id, action: 'erase', expectedChip: 'esp32-s3',
+    devSessionId: id, action: 'erase', expectedChip: 'esp32-s3',
   });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/device-lost');
@@ -333,7 +337,7 @@ test('R4 复用/读写与烧录：真实 PnP 仅按 stableId 打开/离线迁移
   const h = await createHarness(t, { initialPorts: [board('COM7')] });
 
   // ① Rune 路径经 /rpc 打开（大写 PnP），Agent 在同项目用等价小写 PnP 再开必须复用同一会话；
-  //    serial_wait 按小写 PnP 等待同一身份，烧录也不再误报 ambiguous。
+  //    serial_wait 以显式 devSessionId 等待同一身份，烧录也不再误报 ambiguous。
   const rpcOpen = await h.callRpc('serial.open', {
     path: 'COM7', kind: 'native', baudRate: 115200, dataBits: 8, parity: 'none', stopBits: 1, flow: 'none',
     stableId: canonical, projectKey: PROJECT, name: 'test',
@@ -346,19 +350,19 @@ test('R4 复用/读写与烧录：真实 PnP 仅按 stableId 打开/离线迁移
   const same = await h.call('serial_open', { stableId: rawPnp.toLowerCase(), baudRate: 115200 });
   assert.equal(same.ok, true, JSON.stringify(same));
   assert.equal(same.session.id, firstId, '等价小写 PnP 必须复用同一会话');
-  const waited = await h.call('serial_wait', { stableId: rawPnp.toLowerCase(), event: 'online', timeoutMs: 1000 });
+  const waited = await h.call('serial_wait', { devSessionId: firstId, event: 'online', timeoutMs: 1000 });
   assert.equal(waited.ok, true, JSON.stringify(waited));
-  const writeRpc = await h.callRpc('serial.write', { sessionId: firstId, encoding: 'utf8', data: 'abc' });
+  const writeRpc = await h.callRpc('serial.write', { devSessionId: firstId, encoding: 'utf8', data: 'abc' });
   assert.equal(writeRpc.ok, true, JSON.stringify(writeRpc));
   assert.equal(h.transports.at(-1).sent.at(-1), 'abc');
   h.spawn.reset();
-  const erased = await h.call('serial_flash', { sessionId: firstId, action: 'erase', expectedChip: 'esp32-s3' });
+  const erased = await h.call('serial_flash', { devSessionId: firstId, action: 'erase', expectedChip: 'esp32-s3' });
   assert.equal(erased.ok, true, JSON.stringify(erased));
   assert.equal(erased.executed, true);
   assert.deepEqual(h.spawn.calls.map((entry) => entry.action), ['chip_id', 'erase_flash']);
   assert.equal(h.spawn.calls[0].port, 'COM7');
   assert.equal(first.getState(), 'connected');
-  assert.equal((await h.call('serial_close', { sessionId: firstId })).ok, true);
+  assert.equal((await h.call('serial_close', { devSessionId: firstId })).ok, true);
 
   // ② 仅给小写 PnP stableId（不给端口）在线打开：统一绑成目录规范大写身份。
   h.ports.ports = [board('COM7')];
@@ -372,10 +376,10 @@ test('R4 复用/读写与烧录：真实 PnP 仅按 stableId 打开/离线迁移
   assert.equal(byIdSame.ok, true, JSON.stringify(byIdSame));
   assert.equal(byIdSame.session.id, byId.session.id, '大写 PnP+端口必须复用同一会话');
   h.spawn.reset();
-  const erasedById = await h.call('serial_flash', { sessionId: byId.session.id, action: 'erase', expectedChip: 'esp32-s3' });
+  const erasedById = await h.call('serial_flash', { devSessionId: byId.session.id, action: 'erase', expectedChip: 'esp32-s3' });
   assert.equal(erasedById.ok, true, JSON.stringify(erasedById));
   assert.deepEqual(h.spawn.calls.map((entry) => entry.action), ['chip_id', 'erase_flash']);
-  assert.equal((await h.call('serial_close', { sessionId: byId.session.id })).ok, true);
+  assert.equal((await h.call('serial_close', { devSessionId: byId.session.id })).ok, true);
 
   // ③ 离线创建（端口 COM7 暂不在目录）后设备在 COM9 上线：等待成功并按同一大写身份烧录。
   h.ports.ports = [];
@@ -386,17 +390,17 @@ test('R4 复用/读写与烧录：真实 PnP 仅按 stableId 打开/离线迁移
   const offlineSession = h.root.sessions.getSession(offlineId, { scope: SCOPE });
   assert.equal(offlineSession.getState(), 'waiting-device');
   h.ports.ports = [board('COM9')];
-  const onlineWait = await h.call('serial_wait', { sessionId: offlineId, event: 'online', timeoutMs: 3000 });
+  const onlineWait = await h.call('serial_wait', { devSessionId: offlineId, event: 'online', timeoutMs: 3000 });
   assert.equal(onlineWait.ok, true, JSON.stringify(onlineWait));
   assert.equal(offlineSession.getState(), 'connected');
   assert.equal(offlineSession.getInfo().path, 'COM9');
   assert.equal(offlineSession.getInfo().stableId, canonical);
   h.spawn.reset();
-  const erasedOffline = await h.call('serial_flash', { sessionId: offlineId, action: 'erase', expectedChip: 'esp32-s3' });
+  const erasedOffline = await h.call('serial_flash', { devSessionId: offlineId, action: 'erase', expectedChip: 'esp32-s3' });
   assert.equal(erasedOffline.ok, true, JSON.stringify(erasedOffline));
   assert.deepEqual(h.spawn.calls.map((entry) => entry.action), ['chip_id', 'erase_flash']);
   for (const entry of h.spawn.calls) assert.equal(entry.port, 'COM9');
-  assert.equal((await h.call('serial_close', { sessionId: offlineId })).ok, true);
+  assert.equal((await h.call('serial_close', { devSessionId: offlineId })).ok, true);
 
   // ④ 序列号来源保持大小写敏感：AbC 与 abc 不是同一身份，不匹配等待也不复用。
   h.ports.ports = [serialRow('AbC', 'COM7')];
@@ -408,12 +412,12 @@ test('R4 复用/读写与烧录：真实 PnP 仅按 stableId 打开/离线迁移
   assert.equal(serialSession.getInfo().stableId, 'AbC');
   const wrongWait = await h.call('serial_wait', { stableId: 'abc', event: 'online', timeoutMs: 100 });
   assert.equal(wrongWait.ok, false, JSON.stringify(wrongWait));
-  assert.equal(wrongWait.error.code, 'session/not-found');
+  assert.equal(wrongWait.error.code, 'tool/invalid-arguments', 'stableId 不能选会话，等待必须显式 devSessionId');
   const wrongOpen = await h.call('serial_open', { port: 'COM7', stableId: 'abc', baudRate: 115200 });
   assert.equal(wrongOpen.ok, false, JSON.stringify(wrongOpen));
   assert.equal(wrongOpen.error.code, 'device/ambiguous');
   assert.notEqual(wrongOpen.session?.id, serialId);
-  assert.equal((await h.call('serial_close', { sessionId: serialId })).ok, true);
+  assert.equal((await h.call('serial_close', { devSessionId: serialId })).ok, true);
 });
 
 /* 复用/读写与烧录：已连接后目录冲突/换机。 */
@@ -441,7 +445,7 @@ test('R4 复用/读写与烧录：已连接后目录冲突/换机撤销旧连接
     await waitState(session, 'ambiguous');
     assert.ok(h.ports.scans.length > scansBefore, `${item.name}: 应复用后台扫描`);
     assert.equal(session.getInfo().id, id);
-    const write = await h.call('serial_write', { sessionId: id, text: 'abc' });
+    const write = await h.call('serial_write', { devSessionId: id, text: 'abc' });
     assert.equal(write.ok, false, `${item.name}: 冲突后普通写入必须拒绝`);
     assert.equal(write.error.code, 'device/ambiguous', item.name);
     assert.equal(transport.sent.length, 0, `${item.name}: 旧传输不得收到写入`);
@@ -453,7 +457,7 @@ test('R4 复用/读写与烧录：已连接后目录冲突/换机撤销旧连接
     } else {
       assert.equal(reopened.error.code, 'session/already-active', item.name);
     }
-    const closed = await h.call('serial_close', { sessionId: id });
+    const closed = await h.call('serial_close', { devSessionId: id });
     assert.equal(closed.ok, true, `${item.name}: ${JSON.stringify(closed)}`);
   }
 
@@ -472,13 +476,13 @@ test('R4 复用/读写与烧录：已连接后目录冲突/换机撤销旧连接
   assert.ok(h.transports.length > transportsBefore, '迁移必须打开新端口传输');
   assert.equal(oldTransport.sent.length, 0, '旧端口传输不得收到写入');
   assert.equal(oldTransport.closed, true, '旧端口传输已释放');
-  const write = await h.call('serial_write', { sessionId: id, text: 'abc' });
+  const write = await h.call('serial_write', { devSessionId: id, text: 'abc' });
   assert.equal(write.ok, true, JSON.stringify(write));
   assert.equal(write.bytesWritten, 3);
   const newTransport = h.transports.at(-1);
   assert.notEqual(newTransport, oldTransport);
   assert.equal(newTransport.sent.at(-1), 'abc', '写入进入确认后的新端口传输');
-  assert.equal((await h.call('serial_close', { sessionId: id })).ok, true);
+  assert.equal((await h.call('serial_close', { devSessionId: id })).ok, true);
 });
 
 /* 契约与文档。 */

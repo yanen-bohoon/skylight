@@ -317,3 +317,36 @@ test('N3 DebugSession: 适配器 close 失败同样进入隔离态，不写 clos
   assert.equal(session.state, 'isolated');
   assert.equal(session.stats().timers, 0);
 });
+
+test('G2 debug isolation: debug isolated stays on the debug channel and never propagates DevSession.state', async () => {
+  const hungAdapter = {
+    request() { return new Promise(() => {}); },
+    close() { return new Promise(() => {}); },
+    stats() { return { timers: 0, listeners: 0, processes: 0, pending: 1 }; },
+  };
+  const session = createDebugSession({
+    sessionId: 'sim-debug-g2-isolated',
+    projectKey: 'project-a',
+    deviceId: 'board-sim',
+    generation: 2,
+    adapter: hungAdapter,
+    closeTimeoutMs: 40,
+  });
+  const closed = await session.close({ reason: 'g2' });
+  assert.equal(closed.isolated, true);
+  assert.equal(session.state, 'isolated');
+  assert.deepEqual(session.getChannelAxes(), {
+    state: 'isolated', reachability: 'unknown', interfacePresence: 'unknown', generation: 2,
+  });
+  // 无论 DevSession 当前生命周期是什么，debug isolated 都不改变它。
+  for (const current of ['opening', 'active', 'closing']) {
+    const effect = session.devSessionStateAfter(current);
+    assert.equal(effect.state, current);
+    assert.equal(effect.changed, false);
+    assert.equal(effect.propagate, false);
+    assert.equal(effect.reason, 'debug-isolated-stays-on-channel');
+  }
+  assert.equal(session.summary().state, 'isolated');
+  assert.equal(session.summary().generation, 2);
+  assert.equal('devSessionState' in session.summary(), false);
+});

@@ -550,3 +550,93 @@ test('persistent session: a session needs a path or stableId', () => {
     TypeError,
   );
 });
+
+test('G2 generation: serial state frames carry generation, flash suspended axes stay independent, stale transport bytes drop', async () => {
+  class LateUnsubscribeTransport extends FakeTransport {
+    onData(listener) {
+      this.dataListener = listener;
+      // Deliberately keep the listener: simulate a driver firing after detach.
+      return () => {};
+    }
+  }
+  const transports = [];
+  const session = new SerialSession({
+    id: 'g2-gen',
+    path: 'COM7',
+    baudRate: 115200,
+    kind: 'native',
+    stableId: 'g2-stable',
+    reconnectDelaysMs: [100],
+    resolvePort: async () => ({ path: 'COM7' }),
+    transportFactory: () => {
+      const transport = new LateUnsubscribeTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  const frames = [];
+  session.subscribe((frame) => frames.push(frame));
+
+  await session.open();
+  const initialGeneration = session.getGeneration();
+  assert.equal(initialGeneration, 1);
+  assert.equal(frames.find((frame) => frame.type === 'state' && frame.state === 'connected').generation, 1);
+
+  await session.suspendForFlash();
+  assert.equal(session.getState(), 'flashing');
+  const suspendedGeneration = session.getGeneration();
+  assert.equal(suspendedGeneration, 2);
+  assert.deepEqual(session.getChannelAxes(), {
+    state: 'suspended', reachability: 'unknown', interfacePresence: 'suspended', generation: 2,
+  });
+  const flashingFrame = frames.find((frame) => frame.type === 'state' && frame.state === 'flashing');
+  assert.equal(flashingFrame.generation, 2);
+
+  await session.resumeAfterFlash();
+  assert.equal(session.getState(), 'connected');
+  assert.equal(session.getGeneration(), 3);
+  assert.equal(transports.length, 2);
+  assert.deepEqual(session.getChannelAxes(), {
+    state: 'open', reachability: 'online', interfacePresence: 'online', generation: 3,
+  });
+
+  // 旧传输（generation 1）在 detach 后仍触发回调：generation 门丢弃，不写入新代次缓冲。
+  transports[0].dataListener?.(Buffer.from('stale-gen-1-line\n'));
+  transports[1].emitData(Buffer.from('fresh-gen-3-line\n'));
+  const lines = session.getSnapshot().lines.map((line) => line.text);
+  assert.equal(lines.includes('stale-gen-1-line'), false, 'stale-generation transport bytes must be dropped');
+  assert.equal(lines.includes('fresh-gen-3-line'), true);
+  // write 带旧 generation 被拒，不作用到新传输。
+  await assert.rejects(
+    () => session.write('stale-write', { generation: 1 }),
+    (error) => error.code === 'device/offline' && /changed connection while writing/.test(error.message),
+  );
+  assert.equal(transports[0].writes.length, 0);
+
+  await session.close();
+  assert.equal(session.getGeneration(), 4);
+});
+
+test('G2 terminal: a closed serial session cannot be revived by open() or late transport events', async () => {
+  const transports = [];
+  const session = new SerialSession({
+    id: 'g2-closed',
+    path: 'COM7',
+    baudRate: 115200,
+    transportFactory: () => {
+      const transport = new FakeTransport();
+      transports.push(transport);
+      return transport;
+    },
+  });
+  await session.open();
+  const beforeClose = session.getGeneration();
+  transports[0].emitData(Buffer.from('before-close\n'));
+  await session.close();
+  assert.equal(session.getState(), 'disconnected');
+  assert.equal(session.getGeneration(), beforeClose + 1);
+  await assert.rejects(() => session.open(), (error) => error.code === 'session/closed');
+  assert.equal(transports.length, 1, 'closed session never creates a new transport');
+  const lines = session.getSnapshot().lines.map((line) => line.text);
+  assert.equal(lines.includes('before-close'), true);
+});

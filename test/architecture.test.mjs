@@ -29,6 +29,8 @@ import { DEBUG_ROWS } from '../host/debug-tool-actions.js';
 import { INTERNAL_ACTION_NAMES } from '../host/device-actions.js';
 import { RAW_BIN_FILE } from '../host/raw-log.js';
 import { ACTION_PARAMS } from '../host/actions.js';
+import { TIMELINE_EVENT_KINDS, DeviceTimelineStore } from '../host/device-timeline.js';
+import { EVENT_KINDS } from '../host/devsession-contract.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 
 /**
@@ -70,6 +72,8 @@ const L0_MODULES = Object.freeze([
   // 阶段 4：壳只读设备动作名（devices.list / devices.state）。Host 的 F7 能力声明与
   // 渲染层设备状态模型共读同一份名字；它不是公开 41 动作表。
   'host/device-read-actions.js',
+  // item 178 P1/G1：统一 DevSession 七对象冻结契约（纯数据/校验，只 import protocol.js）。
+  'host/devsession-contract.js',
 ]);
 
 const toPosix = (value) => value.split(path.sep).join('/');
@@ -200,7 +204,7 @@ test('architecture: session kind is asked of the registry, never sniffed off a s
  */
 const REGISTRY = '#registry';
 /** 查找方法：必须带 scope。 */
-const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKind', 'entries', 'byKind', 'active']);
+const REGISTRY_LOOKUPS = Object.freeze(['get', 'resolve', 'ofRole', 'session', 'sessionOfRole', 'entries', 'byRole', 'advanceChannelGeneration', 'resolveByWorkspace', 'resolveByTarget', 'channelsOfWorkspace']);
 /**
  * 免 scope 检查的方法：**已授权**的方法与没有 scope 可带的改写法。
  *
@@ -210,7 +214,7 @@ const REGISTRY_LOOKUPS = Object.freeze(['get', 'ofKind', 'session', 'sessionOfKi
  */
 const REGISTRY_SCOPE_EXEMPT = Object.freeze([
   // 改写法：没有 scope 可带（写的是「加一个」还是「删这个 id」）。
-  'add', 'remove', 'clear', 'uniqueId',
+  'add', 'addChannel', 'remove', 'clear', 'uniqueId',
   // 名字与兜底序号是运行期内存、按 id 存取，与 entry/meta 一样不参与作用域过滤
   // （§3.1 归属说明 B6）。`nameOf(id)` 为什么必须在这里而不是 LOOKUPS：它的签名
   // 里没有 scope 位，硬塞一个也没人会读，塞了反而让守卫看起来「查过了」。
@@ -263,7 +267,7 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     // any identifier mixing "Active" and "Serial" is a second entry point.
     for (const match of source.matchAll(bannedName)) offenders.push(`${relOf(file)}: ${match[0]}`);
     // "The latest serial session" may only be asked for in findSerialSession,
-    // i.e. never by sorting/plucking `byKind(SESSION_KINDS.SERIAL)` yourself.
+    // i.e. never by sorting/plucking `byRole(CHANNEL_ROLES.SERIAL)` yourself.
     // 判定按语法结构走（test/architecture-guards.mjs）：括号包一层、拆成两条
     // 语句、`.at (-1)` 带空格都算；`length - 1` 只在**用作下标**时才算，不再把
     // `slice(0, n - 1)` 这类合法用法一起误伤。
@@ -277,11 +281,11 @@ test('architecture: nothing else may answer "which serial session?"', () => {
     !serialService.includes('getActiveSession'),
     'a second "which serial session?" entry point is how a lookup forgets its scope; use findSerialSession({ scope })',
   );
-  const latestSerialLookups = [...serialService.matchAll(/#registry\.active\(SESSION_KINDS\.SERIAL/g)];
+  // P1/G1：`active(role)` 默认最新会话查找已删除（RFC §1.3 禁止默认最新会话）。
   assert.equal(
-    latestSerialLookups.length,
-    1,
-    'only findSerialSession may ask the registry for "the latest serial session"',
+    /#registry\.active\(/.test(serialService),
+    false,
+    '默认最新会话查找已删除：所有调用必须显式 devSessionId',
   );
   assert.deepEqual(
     [...new Set(offenders)],
@@ -323,7 +327,7 @@ test('architecture: serial open request rules live only in serial-open-options.j
   const VOCABULARY = 'host/serial-open-options.js';
   // 旧扁平 RPC（host/rpc.js）与旧 CLI 桥（host/serial-cli-bridge.js）已删除；
   // 活着且能打开串口的入口只剩动作面与 Agent 工具，两个都必须走同一份词汇表。
-  const ENTRY_FILES = ['host/actions.js', 'host/session-tool.js'];
+  const ENTRY_FILES = ['host/actions.js'];
   for (const file of ENTRY_FILES) {
     const source = readFileSync(path.join(ROOT, file), 'utf8');
     assert.ok(
@@ -401,7 +405,7 @@ test('architecture: the error-code family boundary lives only in operation-resul
  * 字面量（帧状态、`state: 'connected'` 这类响应字段）不在这里拦。
  */
 test('architecture: waiting for a device is decided only in device-wait.js', () => {
-  const ENTRIES = ['host/session-tool.js', 'host/flash-tool.js', 'host/agent-tool.js'];
+  const ENTRIES = ['host/flash-tool.js'];
   const offenders = [];
   for (const file of ENTRIES) {
     const source = stripJsComments(readFileSync(path.join(ROOT, file), 'utf8'));
@@ -567,13 +571,13 @@ test('G4 action names from protocol: registry equals protocol, no name retyped e
       registryNames: Object.keys(ACTION_PARAMS),
     }),
     [],
-    '41 个动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
+    '30 个公开动作 / 15 个事件：登记表与协议表一一对应，不增不减、不重名',
   );
-  // §4.4 的族分布 A3 + B6 + C7 + D8 + E6 + F11，与协议表里的声明顺序一致
+  // §4.4 的公开族分布 A3 + B6 + C7 + D8 + E6（RETIRED 11 已迁出为壳专用能力），与协议表里的声明顺序一致
   assert.deepEqual(
     Object.keys(ACTION_NAMES).map((family) => ACTION_NAMES[family].length),
-    [3, 6, 7, 8, 6, 11],
-    '动作族分布偏了：§4.4 的 A–F 六段',
+    [3, 6, 7, 8, 6],
+    '动作族分布偏了：§4.4 的 A–E 五段',
   );
   // 登记表按协议表的顺序落，动作名一个字都不在 actions.js 里重写
   assert.deepEqual(Object.keys(ACTION_PARAMS), [...ACTION_LIST], 'host/actions.js 的登记顺序必须与 protocol.js 一致');
@@ -691,11 +695,74 @@ test('architecture: the session-service loopback flag is gone from the whole rep
   assert.deepEqual(offenders, [], 'the resolver must not callback the session service; there is nothing left to mark as already resolved');
 });
 
-test('architecture: ssh-tool opens sessions only through the assembly module', () => {
-  const source = readFileSync(path.join(ROOT, 'host/ssh-tool.js'), 'utf8');
+test('architecture: ssh.open opens sessions only through the assembly service', () => {
+  const source = readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8');
   const secondDoors = ['openTerminal(', 'openSshTerminal(', 'sshProfileService.open'];
   const found = secondDoors.filter((needle) => source.includes(needle));
-  assert.deepEqual(found, [], 'the tool must not pick between the profile service and the session service');
-  assert.ok(source.includes('sshConnect.open('), 'every open goes through the one assembly entry');
-  assert.ok(!source.includes('service?.sshProfileService'), 'the session service no longer carries a profile service to reach through');
+  assert.deepEqual(found, [], 'the action layer must not pick between the profile service and the session service');
+  assert.ok(source.includes('connect.open(request)'), 'every open goes through the one assembly entry');
+});
+
+test('G5 single writer sources: timeline, flash records, audit, and archive bytes have one authority', () => {
+  // ① 生产代码只有 device-evidence.js 调用 DeviceTimelineStore.append/appendBestEffort 写事实；
+  //    唯一构造 DeviceTimelineStore 的地方是 host/device-timeline.js 的工厂。
+  const timelineWriters = [];
+  const archiveWriters = [];
+  const flashStoreWriters = [];
+  const hostAuditFileWriters = [];
+  for (const file of hostFiles()) {
+    const relative = relOf(file);
+    const source = stripJsComments(readFileSync(file, 'utf8'));
+    if (relative !== 'host/device-evidence.js' && /\.(?:timeline|deviceTimeline)\s*\??\.\s*(?:append|appendBestEffort)\s*\(/.test(source)) {
+      // 服务私有 #timeline 字段名不是 .timeline，只命中外部对象属性访问。
+      timelineWriters.push(relative);
+    }
+    if (/new\s+ChannelArchiveWriter\s*\(/.test(source) && relative !== 'host/log-archive.js') {
+      archiveWriters.push(relative);
+    }
+    if (/new\s+FlashRecordStore\s*\(/.test(source) && relative !== 'host/flash-records.js') {
+      flashStoreWriters.push(relative);
+    }
+    if (relative !== 'host/host-audit.js' && relative !== 'host/ssh-storage.js' && source.includes('host-audit.json')) {
+      hostAuditFileWriters.push(relative);
+    }
+  }
+  assert.deepEqual(timelineWriters, [], '除 DeviceEvidenceService 外没有模块调用时间线 append');
+  assert.deepEqual(archiveWriters, [], 'ChannelArchiveWriter 只在 log-archive.js 工厂里构造（组合根在 app/）');
+  assert.deepEqual(flashStoreWriters, [], 'FlashRecordStore 只在 flash-records.js 工厂里构造');
+  assert.deepEqual(hostAuditFileWriters, [], 'host-audit.json 文件名只由 host-audit.js 声明，生产其它模块不直写');
+
+  // ② FlashTool 只经 DeviceEvidenceService 的授权入口提交 flash/reset/bootLog 事实，不拿 DeviceTimelineStore。
+  const flashToolSource = stripJsComments(readFileSync(path.join(ROOT, 'host/flash-tool.js'), 'utf8'));
+  assert.equal(/\.append(?:BestEffort)?\s*\(/.test(flashToolSource.replace(/records\.appendBestEffort/g, '')), false,
+    'FlashTool 除 records.appendBestEffort 外不调用任何 append/appendBestEffort');
+  assert.equal(flashToolSource.includes('DeviceTimelineStore'), false);
+  assert.ok(flashToolSource.includes('timeline.recordFlashResult') && flashToolSource.includes('timeline.recordResetResult'));
+
+  // ③ 派生报告 kind（boot-cycle / deep-sleep）绝不进入事实白名单或 Event.kind。
+  assert.equal(TIMELINE_EVENT_KINDS.includes('boot-cycle'), false);
+  assert.equal(TIMELINE_EVENT_KINDS.includes('deep-sleep'), false);
+  assert.equal(EVENT_KINDS.includes('boot-cycle'), false);
+  assert.equal(EVENT_KINDS.includes('deep-sleep'), false);
+
+  // ④ 时间线写入口与 HostEvents / 动作面隔离：host-events.js / actions.js / device-actions.js 不写时间线存储。
+  for (const rel of ['host/host-events.js', 'host/actions.js', 'host/device-actions.js', 'host/device-service.js']) {
+    const source = stripJsComments(readFileSync(path.join(ROOT, rel), 'utf8'));
+    assert.equal(source.includes('appendBestEffort') && source.includes('timeline'), false, `${rel} 不直写时间线`);
+  }
+});
+
+test('G5 derived report kinds never enter timeline store even via direct write or replay', async () => {
+  const writes = [];
+  const store = new DeviceTimelineStore({
+    documentStore: {
+      read: async () => ({ version: 1, nextSeq: 1, devices: [], evictedDevices: [] }),
+      write: async (doc) => { writes.push(JSON.parse(JSON.stringify(doc))); },
+    },
+    now: () => 1_800_000_000_000,
+  });
+  await assert.rejects(store.append('proj-g5', 'board-1', { kind: 'boot-cycle', at: 1_800_000_000_000 }), /kind/);
+  await assert.rejects(store.append('proj-g5', 'board-1', { kind: 'deep-sleep', at: 1_800_000_000_000 }), /kind/);
+  assert.equal(writes.length, 0, '派生 kind 一次写盘都不发生');
+  assert.equal(EVENT_KINDS.length > 0, true);
 });

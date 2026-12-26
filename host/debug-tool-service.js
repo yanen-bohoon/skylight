@@ -39,17 +39,35 @@ import {
   DEBUG_READ_RANGES,
   DEBUG_REGISTER_NAMES,
   DEBUG_ACTIONS,
+  DEBUG_CONTROL_ACTIONS,
+  DEBUG_CONTROL_ESTIMATED_DURATION_MS,
+  DEBUG_FIVE_TOOL_ACTIONS,
+  DEBUG_PROBE_ENUMERATION_STATES,
   DEBUG_TOOL_ACTIONS,
   canonicalJson,
-  debugError,
-  debugOk,
+  debugControlActionProblem,
+  debugControlValue,
+  debugFiveToolActionProblem,
+  debugError as rawDebugError,
+  debugOk as rawDebugOk,
   memoryRangeProblem,
   registerNameHasSideEffect,
 } from './debug-tools-contract.js';
+
+function debugEnvelopeError(code, message, options) {
+  return debugEnvelopeAxes(rawDebugError(code, message, options));
+}
+function debugEnvelopeOk(value, extra) {
+  const body = rawDebugOk(value, extra);
+  // 顶层显式 outcome 由业务点给定（若业务已算）则保留；否则按 debugOk 推 succeeded。
+  return { ...body, executed: true, outcome: 'succeeded', verification: body.verification ?? 'skipped' };
+}
+
 import { intervalsFromEvents, summarizeExperiment } from './debug-experiment-math.js';
 import { createSerialEventSource, serialTraceEventOf } from './debug-event-source.js';
 import { evaluateGrant, findGrant, isCleanupGrant, loadGrants } from './debug-grants.js';
 import { loadElfFile } from './debug-elf.js';
+import { CHANNEL_ROLE } from './session-registry.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -58,6 +76,37 @@ const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? va
 const jsonBytesOf = (value) => {
   try { return Buffer.byteLength(JSON.stringify(value), 'utf8'); } catch { return 256; }
 };
+
+const DEBUG_UNCERTAIN_CODES = new Set(['state_unknown', 'restore_failed', 'timeout', 'outcome_unknown', 'device/outcome-unknown']);
+
+/**
+ * G4：debug 五工具信封在保留 error.executed / value 结构的同时，补齐顶层四轴字段
+ * （executed / outcome / verification），供 Operation 结果与外部消费者直接读取。
+ * - state_unknown / timeout / outcome_unknown / device:outcome-unknown / 执行后 executed 未知 → outcome:'unknown'；
+ * - 预检/校验/授权阶段 executed:false 的明确拒绝 → outcome:'not-executed'；
+ * - 其余失败 → outcome:'failed'；成功 → outcome:'succeeded'。
+ */
+function debugEnvelopeAxes(result) {
+  if (result === null || typeof result !== 'object') return result;
+  const code = typeof result.error?.code === 'string' ? result.error.code : '';
+  const explicitExecuted = typeof result.executed === 'boolean'
+    ? result.executed
+    : (typeof result.error?.executed === 'boolean' ? result.error.executed : null);
+  const explicitOutcome = typeof result.outcome === 'string' ? result.outcome : null;
+  const uncertain = explicitOutcome === 'unknown' || DEBUG_UNCERTAIN_CODES.has(code);
+  let outcome;
+  if (explicitOutcome !== null) outcome = explicitOutcome;
+  else if (uncertain) outcome = 'unknown';
+  else if (result.cancelled === true || code === 'cancelled') outcome = 'not-executed';
+  else if (explicitExecuted === false && !uncertain) outcome = 'not-executed';
+  else outcome = 'failed';
+  return {
+    ...result,
+    executed: explicitExecuted,
+    outcome,
+    verification: result.verification ?? (outcome === 'unknown' ? 'unknown' : (explicitExecuted ? 'unknown' : 'skipped')),
+  };
+}
 
 /** 可信客户端主体键：验证后的 token clientId（项目令牌）或 root 身份；不读请求体自报身份。 */
 function principalKeyOf(ctx) {
@@ -121,7 +170,7 @@ function mapFailure(result, {
   if (result?.timeout === true || result?.error?.code === 'session/aborted') {
     code = details.restore === 'unverified' ? 'restore_failed' : (result?.timeout === true ? 'timeout' : 'cancelled');
   }
-  return debugError(code, result?.error?.message ?? 'debug operation failed', {
+  return debugEnvelopeError(code, result?.error?.message ?? 'debug operation failed', {
     stage: stageOf(details, stage ?? 'operation'),
     executed: executed === true || details.executed === true,
     retryable: code === 'busy' || code === 'timeout' || code === 'cancelled',
@@ -141,6 +190,30 @@ function unknownKeyProblem(params, allowed) {
   return null;
 }
 
+/** 逐 action 校验失败 → 统一 debugError（与 mcp-face 工具层同一张表、同一 reason）。 */
+function controlProblemFailure(problem, toolName = 'debug_control') {
+  const unsupported = problem.code === 'unsupported';
+  return debugEnvelopeError(problem.code, problem.message, {
+    stage: unsupported ? 'preflight' : 'validate',
+    ...(unsupported ? { executed: false } : {}),
+    details: {
+      reason: problem.reason,
+      action: toolName,
+      ...(problem.argument === undefined ? {} : { argument: problem.argument }),
+    },
+  });
+}
+
+function controlProblemOf(params) {
+  const problem = debugControlActionProblem(params);
+  return problem === null ? null : controlProblemFailure(problem);
+}
+
+/** 五工具逐 action 未知参数/必填/取值约束与 tools/list oneOf 同源；unsupported 留给后端领域分支。 */
+function fiveToolProblemOf(toolName, params) {
+  const problem = debugFiveToolActionProblem(toolName, params);
+  return problem === null ? null : controlProblemFailure(problem, toolName);
+}
 
 function freezeDeep(value) {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
@@ -212,11 +285,13 @@ function loadElfRegistry(env, elfs) {
  *   enabled?: boolean,
  *   devices?: object | null,
  *   serial?: object | null,
+ *   evidence?: object | null,
  *   audit?: object | null,
  *   env?: object,
  *   now?: () => number,
  *   adapterFactory?: Function | null,
  *   enumerateProbes?: Function | null,
+ *   listSerialPorts?: Function | null,
  *   grants?: Array<object>,
  *   approvedGrants?: Function | null,
  *   elfs?: object | null,
@@ -229,11 +304,13 @@ export function createDebugToolService({
   enabled = false,
   devices = null,
   serial = null,
+  evidence = null,
   audit = null,
   env = process.env,
   now = Date.now,
   adapterFactory = null,
   enumerateProbes = null,
+  listSerialPorts = null,
   grants = null,
   approvedGrants = null,
   deferLedger = false,
@@ -241,6 +318,7 @@ export function createDebugToolService({
   closeTimeoutMs = undefined,
   openTimeoutMs = 20_000,
   requestTimeoutMs = 5_000,
+  registry = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
@@ -268,8 +346,188 @@ export function createDebugToolService({
   let traceSequence = 0;
   let planSequence = 0;
   let experimentSequence = 0;
+  const sessionRegistry = registry !== null && typeof registry?.add === 'function' ? registry : null;
+  const registeredDebugChannels = new Set();
 
-  const disabledFailure = () => debugError('unsupported', '真实调试默认关闭', {
+  /**
+   * G4 / G5 单卡多通道：debug 会话优先以显式 `workspaceDevSessionId`（或同目标已打开的串口会话 id）
+   * 作为同一 DevSession 工作区下的 `role:'debug'` Channel 登记；没有可挂接工作区时沿用自身 sessionId。
+   * 注册表条目键为该通道的全局唯一 `channelId`，避免与宿主串口会话 id 撞键。
+   */
+  function channelEntryOf(record) {
+    if (sessionRegistry === null) return null;
+    const key = record.registryEntryId ?? record.session.sessionId;
+    try { return sessionRegistry.get(key, { scope: record.scope }); } catch { return null; }
+  }
+
+  function resolveDebugWorkspace(record) {
+    if (sessionRegistry === null) return record.session.sessionId;
+    try {
+      if (record.targetWorkspaceId !== null && record.targetWorkspaceId !== undefined) {
+        const direct = sessionRegistry.resolveByWorkspace(record.targetWorkspaceId, { scope: record.scope });
+        if (direct !== null) return direct.devSessionId;
+      }
+      if (typeof sessionRegistry.resolveByTarget === 'function') {
+        return sessionRegistry.resolveByTarget(record.deviceId, { scope: record.scope })?.devSessionId
+          ?? record.session.sessionId;
+      }
+      return record.session.sessionId;
+    } catch {
+      return record.session.sessionId;
+    }
+  }
+
+  function registerDebugChannel(record) {
+    if (sessionRegistry === null) return { ok: true };
+    const workspaceId = resolveDebugWorkspace(record);
+    const channelId = `${record.session.sessionId}:${CHANNEL_ROLE.DEBUG}`;
+    try {
+      if (workspaceId === record.session.sessionId) {
+        const solo = sessionRegistry.add({
+          devSessionId: workspaceId,
+          channelId,
+          role: CHANNEL_ROLE.DEBUG,
+          projectKey: record.projectKey,
+          targetDeviceId: record.deviceId,
+          executionHostId: null,
+          generation: record.generation,
+          state: 'active',
+          session: record.session,
+          meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
+        });
+        record.registryEntryId = solo.id;
+        record.workspaceDevSessionId = workspaceId;
+        record.channelId = solo.channelId;
+        record.devSessionId = workspaceId;
+        registeredDebugChannels.add(solo.id);
+        return { ok: true, channelId: solo.channelId, devSessionId: workspaceId, registryEntryId: solo.id };
+      }
+      const entry = sessionRegistry.addChannel({
+        channelId,
+        workspaceDevSessionId: workspaceId,
+        role: CHANNEL_ROLE.DEBUG,
+        projectKey: record.projectKey,
+        targetDeviceId: record.deviceId,
+        executionHostId: null,
+        generation: record.generation,
+        state: 'active',
+        session: record.session,
+        meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
+      });
+      record.registryEntryId = entry.id;
+      record.workspaceDevSessionId = workspaceId;
+      record.channelId = entry.channelId;
+      record.devSessionId = workspaceId;
+      registeredDebugChannels.add(entry.id);
+      return { ok: true, channelId: entry.channelId, devSessionId: workspaceId, registryEntryId: entry.id };
+    } catch (error) {
+      return { ok: false, problem: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  function unregisterDebugChannel(key) {
+    if (sessionRegistry === null || typeof key !== 'string' || key === '') return;
+    try { sessionRegistry.remove(key); } catch { /* host teardown best effort */ }
+    registeredDebugChannels.delete(key);
+  }
+
+  function registryIdentityProblem(record) {
+    if (sessionRegistry === null) return null;
+    const entry = channelEntryOf(record);
+    if (entry === null) return 'channel-not-registered';
+    if (entry.role !== CHANNEL_ROLE.DEBUG) return 'channel-role-mismatch';
+    if (entry.projectKey !== record.projectKey) return 'channel-project-mismatch';
+    if (entry.targetDeviceId !== undefined && entry.targetDeviceId !== null
+      && entry.targetDeviceId !== record.deviceId) return 'channel-target-mismatch';
+    if (entry.generation !== record.generation) return 'channel-generation-mismatch';
+    return null;
+  }
+
+
+/**
+ * P2 预检：短时在线窗口（ESP32-S3 深睡 ~300s、COM 口仅在线数秒）是否足够完成计划动作。
+ *
+ * 只读既有串口投影与设备证据报告，不触碰串口/适配器/进程，也不自动 reset/halt/改固件；
+ * 仅在 `onlineWindowInsufficient` 给出执行前警告，真实 JTAG 仍须显式开门与授权。
+ */
+const SHORT_ONLINE_WINDOW_MS = 10_000;
+
+function onlineWindowWarning({ projectKey, actionName, estimatedDurationMs, serialList, evidenceReport }) {
+  const entries = (Array.isArray(serialList) ? serialList : []).filter((entry) => {
+    if (entry === null || typeof entry !== 'object') return false;
+    if (entry.sessionType !== undefined && entry.sessionType !== 'serial') return false;
+    return entry.presence === 'online' || entry.state === 'open';
+  });
+  if (entries.length === 0) return null;
+  const current = entries[0];
+  const stateReason = typeof current.stateReason === 'string' ? current.stateReason : null;
+  const sleepSuspected = stateReason === 'target-sleeping';
+  const cycles = evidenceReport?.cycles;
+  const items = Array.isArray(cycles?.items) ? cycles.items : [];
+  const lastCycle = items.length > 0 ? items[items.length - 1] : null;
+  const onlineAt = Number.isFinite(lastCycle?.onlineAt) ? lastCycle.onlineAt : null;
+  const offlineAt = Number.isFinite(lastCycle?.offlineAt) ? lastCycle.offlineAt : null;
+  let observedWindowMs = null;
+  let windowSource = 'unknown';
+  if (onlineAt !== null && offlineAt !== null && offlineAt > onlineAt) {
+    observedWindowMs = offlineAt - onlineAt;
+    windowSource = 'last-complete-cycle';
+  } else if (Number.isFinite(current.lastOnlineDurationMs) && current.lastOnlineDurationMs > 0) {
+    observedWindowMs = current.lastOnlineDurationMs;
+    windowSource = 'last-online-duration';
+  }
+  const insufficient = sleepSuspected
+    || (observedWindowMs !== null && observedWindowMs < Math.max(SHORT_ONLINE_WINDOW_MS, estimatedDurationMs));
+  if (!insufficient) return null;
+  return {
+    code: 'online-window-insufficient',
+    message: `目标在线窗口可能不足以完成 ${actionName}（预计 ${estimatedDurationMs}ms）`
+      + (observedWindowMs !== null ? `；上次观测在线 ${observedWindowMs}ms（${windowSource}）` : '')
+      + '；建议在深睡唤醒后的在线窗口内显式重试，或延长设备唤醒时间。不会自动 reset/halt/改固件。',
+    actionName,
+    estimatedDurationMs,
+    observedWindowMs,
+    windowSource,
+    sleepSuspected,
+    stateReason,
+    requiresExplicitAuthorization: true,
+    autoResetOrHalt: false,
+  };
+}
+
+async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs) {
+  if (estimatedDurationMs <= 0) return null;
+  const current = actionName === 'plan'
+    ? { estimatedDurationMs: DEBUG_CONTROL_ESTIMATED_DURATION_MS[actionName] ?? 0 }
+    : null;
+  const duration = current?.estimatedDurationMs ?? estimatedDurationMs;
+  let serialList = null;
+  let evidenceReport = null;
+  try {
+    if (serial !== null && typeof serial.listSessions === 'function') {
+      serialList = serial.listSessions({ scope });
+    }
+  } catch {
+    serialList = null;
+  }
+  try {
+    if (evidence !== null && typeof evidence.report === 'function') {
+      evidenceReport = await evidence.report({ projectKey: scope.projectKey, now: now() });
+    }
+  } catch {
+    evidenceReport = null;
+  }
+  return onlineWindowWarning({
+    projectKey: scope.projectKey,
+    actionName,
+    estimatedDurationMs: duration,
+    serialList,
+    evidenceReport,
+  });
+}
+
+
+  const disabledFailure = () => debugEnvelopeError('unsupported', '真实调试默认关闭', {
     stage: 'preflight',
     executed: false,
     retryable: false,
@@ -287,7 +545,7 @@ export function createDebugToolService({
     }
     if (scope === null || scope.level !== 'project' || requested === null || scope.projectKey !== requested) {
       return {
-        failure: debugError('permission_denied', '需要与令牌一致的项目作用域与 project 参数', {
+        failure: debugEnvelopeError('permission_denied', '需要与令牌一致的项目作用域与 project 参数', {
           stage: 'authorize',
           executed: false,
           details: { reason: 'scope-mismatch' },
@@ -384,8 +642,20 @@ export function createDebugToolService({
     if (ledgerFile === null || ownsLedger || ledgerLoadError || disposing) return;
     try {
       mkdirSync(dirname(ledgerFile), { recursive: true });
-      writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
-      ownsLedger = true;
+      try {
+        writeFileSync(lockFile, String(process.pid), { flag: 'wx', mode: 0o600 });
+        ownsLedger = true;
+      } catch (error) {
+        // 同进程遗留的锁文件（上一轮测试异常中断）不是另一进程持有：核对 pid，
+        // 若就是当前进程且台账可读，则接管，避免整个单进程测试套件级联失败。
+        if (error?.code !== 'EEXIST' || deferLedger) throw error;
+        let owner = null;
+        try { owner = Number(readFileSync(lockFile, 'utf8').trim()); } catch { throw error; }
+        if (owner !== process.pid) throw error;
+        loadRequestLedger();
+        ownsLedger = true;
+        return;
+      }
     } catch (error) {
       ledgerLoadError = { ...ledgerErrorValue(error), ledger: ledgerFile };
       return;
@@ -475,7 +745,7 @@ export function createDebugToolService({
   }
 
   function reconcileLedgerEntry(entry, id) {
-    return debugError('state_unknown', `请求 ${id} 在进程重启/上一实例中未确认，需先对账，不自动重放`, {
+    return debugEnvelopeError('state_unknown', `请求 ${id} 在进程重启/上一实例中未确认，需先对账，不自动重放`, {
       stage: 'operation',
       executed: true,
       retryable: false,
@@ -599,15 +869,15 @@ export function createDebugToolService({
   async function idempotent({ ctx, projectKey, targetKey = 'default', requestId, action, params, run }) {
     const id = textOf(requestId);
     if (id === null) {
-      return debugError('invalid_argument', '有副作用的动作必须提供 requestId', {
+      return debugEnvelopeError('invalid_argument', '有副作用的动作必须提供 requestId', {
         stage: 'validate',
         details: { reason: 'request-id-required', action },
       });
     }
-    if (disposing) return debugError('busy', 'Host closing', { executed: false });
+    if (disposing) return debugEnvelopeError('busy', 'Host closing', { executed: false });
     acquireLedger();
     if (ledgerLoadError !== null) {
-      return debugError('state_unknown', '幂等台账不可读，拒绝在未对账情况下执行有副作用操作', {
+      return debugEnvelopeError('state_unknown', '幂等台账不可读，拒绝在未对账情况下执行有副作用操作', {
         stage: 'operation',
         executed: false,
         retryable: false,
@@ -627,7 +897,7 @@ export function createDebugToolService({
     const existing = requestCache.get(key);
     if (existing !== undefined) {
       if (existing.digest !== digest) {
-        return debugError('request_conflict', '同一 requestId 已被不同参数使用', {
+        return debugEnvelopeError('request_conflict', '同一 requestId 已被不同参数使用', {
           stage: 'validate',
           executed: existing.state === 'done',
           reference: existing.operationId ?? null,
@@ -635,7 +905,7 @@ export function createDebugToolService({
         });
       }
       if (existing.state === 'running') {
-        return debugError('busy', '同一 requestId 的操作仍在进行中', {
+        return debugEnvelopeError('busy', '同一 requestId 的操作仍在进行中', {
           stage: 'operation',
           executed: true,
           retryable: true,
@@ -648,7 +918,7 @@ export function createDebugToolService({
     const ledgerEntry = ledgerEntries.get(key) ?? null;
     if (ledgerEntry !== null) {
       if (ledgerEntry.digest !== digest) {
-        return debugError('request_conflict', '同一 requestId 已被不同参数使用', {
+        return debugEnvelopeError('request_conflict', '同一 requestId 已被不同参数使用', {
           stage: 'validate',
           executed: true,
           reference: ledgerEntry.operationId ?? null,
@@ -658,7 +928,7 @@ export function createDebugToolService({
       return reconcileLedgerEntry(ledgerEntry, id);
     }
     if (unresolvedAfterRestart.has(restartKey(projectKey, String(targetKey), id))) {
-      return debugError('state_unknown', '上次 Host 有同项目、设备和请求号的未决操作，请先对账', {
+      return debugEnvelopeError('state_unknown', '上次 Host 有同项目、设备和请求号的未决操作，请先对账', {
         stage: 'operation', executed: false, retryable: false,
         details: { reason: 'operation-reconciliation-required', requestId: id },
       });
@@ -678,7 +948,7 @@ export function createDebugToolService({
     if (registered.ok !== true) {
       requestCache.delete(key);
       ledgerEntries.delete(key);
-      return debugError('state_unknown', '幂等台账无法持久化，拒绝在未登记情况下执行有副作用操作', {
+      return debugEnvelopeError('state_unknown', '幂等台账无法持久化，拒绝在未登记情况下执行有副作用操作', {
         stage: 'operation',
         executed: false,
         retryable: false,
@@ -703,7 +973,7 @@ export function createDebugToolService({
     try {
       result = await run();
     } catch (error) {
-      result = debugError('state_unknown', `调试操作异常：${error?.message ?? error}`, {
+      result = debugEnvelopeError('state_unknown', `调试操作异常：${error?.message ?? error}`, {
         stage: 'operation', executed: true, reference: operationId ?? null,
         details: { reason: 'operation-threw', error: error?.message ?? String(error) },
       });
@@ -775,7 +1045,7 @@ export function createDebugToolService({
 
   function closingProblem(record) {
     if (record?.closing !== true && record?.session?.state !== 'closing') return null;
-    return debugError('stale_session', '会话正在关闭，不接受新命令', {
+    return debugEnvelopeError('stale_session', '会话正在关闭，不接受新命令', {
       stage: 'validate', executed: false,
       details: { reason: 'session-closing', sessionId: record?.session?.sessionId ?? null },
     });
@@ -832,15 +1102,22 @@ export function createDebugToolService({
     if (closing !== null && !allowDuringClosing) return closing;
     if (record.session.state !== 'open') {
       if (!allowDuringClosing) {
-        return debugError('stale_session', '会话不在 open 状态，不接受新命令', {
+        return debugEnvelopeError('stale_session', '会话不在 open 状态，不接受新命令', {
           stage: 'validate', executed: false,
           details: { reason: record.session.state === 'isolated' ? 'session-isolated' : 'session-closed', sessionId: record.session.sessionId },
         });
       }
       // close 收尾阶段若会话已进入 isolated，不要再向已关闭/隔离会话派发清理命令。
-      return debugError('stale_session', '会话已非 open 状态，跳过关闭清理命令', {
+      return debugEnvelopeError('stale_session', '会话已非 open 状态，跳过关闭清理命令', {
         stage: 'close', executed: false,
         details: { reason: 'session-closing', sessionId: record.session.sessionId },
+      });
+    }
+    const lockProblem = registryIdentityProblem(record);
+    if (lockProblem !== null) {
+      return debugEnvelopeError('stale_session', '调试通道身份/代次已变化，命令已拒绝', {
+        stage: 'validate', executed: false,
+        details: { reason: lockProblem, sessionId: record.session.sessionId, expectedGeneration: record.generation },
       });
     }
     activeSessionCommands += 1;
@@ -981,27 +1258,39 @@ export function createDebugToolService({
   }
 
   function recordOf(params, scope) {
-    const id = textOf(params?.sessionId);
+    const id = textOf(params?.devSessionId);
     if (id === null) {
-      return { failure: debugError('invalid_argument', 'sessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'devSessionId 必须是非空字符串', { stage: 'validate', details: { reason: 'session-id-required' } }) };
     }
-    const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
+    const record = sessions.get(id) ?? closedSessions.get(id) ?? null
+      ?? [...sessions.values()].find((candidate) => candidate.workspaceDevSessionId === id) ?? null;
     if (record === null) {
-      return { failure: debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found', sessionId: id } }) };
+      return { failure: debugEnvelopeError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found', sessionId: id } }) };
     }
     if (record.projectKey !== scope.projectKey) {
-      return { failure: debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } }) };
+      return { failure: debugEnvelopeError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } }) };
     }
     if (params.generation !== undefined && params.generation !== record.generation) {
       return {
-        failure: debugError('stale_session', '代次不匹配，旧现场已失效', {
+        failure: debugEnvelopeError('stale_session', '代次不匹配，旧现场已失效', {
           stage: 'validate',
           details: { reason: 'generation-mismatch', expected: record.generation, received: params.generation },
         }),
       };
     }
     if (record.session.state === 'closed' && sessions.has(id)) {
-      return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed', sessionId: id } }) };
+      return { failure: debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed', sessionId: id } }) };
+    }
+    if (sessions.has(id)) {
+      const registryProblem = registryIdentityProblem(record);
+      if (registryProblem !== null) {
+        return {
+          failure: debugEnvelopeError('stale_session', '调试通道身份/代次已变化，旧现场已失效', {
+            stage: 'validate',
+            details: { reason: registryProblem, sessionId: id, expectedGeneration: record.generation },
+          }),
+        };
+      }
     }
     return { record };
   }
@@ -1227,6 +1516,8 @@ export function createDebugToolService({
   function sessionValue(record) {
     return {
       sessionId: record.session.sessionId,
+      devSessionId: record.devSessionId ?? record.session.sessionId,
+      channelId: record.channelId ?? null,
       generation: record.generation,
       runId: record.runId,
       source: 'real',
@@ -1370,6 +1661,8 @@ export function createDebugToolService({
             threshold: { type: 'number' },
           },
         },
+        // 逐 action 的完整定义与五工具 tools/list oneOf、后端校验同源（单一事实来源）。
+        ...DEBUG_FIVE_TOOL_ACTIONS,
         bounds: {
           maxEvents: { minimum: 4, maximum: 4096 },
           durationMs: { minimum: 1000, maximum: 600000 },
@@ -1381,6 +1674,7 @@ export function createDebugToolService({
           maxItems: { minimum: 1, maximum: 32 },
           maxBytes: { minimum: 4, maximum: 4096 },
         },
+        probeEnumerationStates: DEBUG_PROBE_ENUMERATION_STATES,
       },
       symbols: {
         elf: record?.elf === null || record?.elf === undefined
@@ -1405,25 +1699,55 @@ export function createDebugToolService({
 
   /* ───────────────────────── debug_session ───────────────────────── */
 
+  /**
+   * 探针枚举结果归一：默认枚举器返回 `{matched, authorized, unauthorized, unrecognized}`；
+   * 测试/旧注入枚举器返回数组时视为已授权探针（matched=authorized）。
+   */
+  function enumerationParts(result) {
+    if (Array.isArray(result)) {
+      return { matched: result, authorized: result, unauthorized: [], unrecognized: 0 };
+    }
+    if (isPlainObject(result)) {
+      const authorized = Array.isArray(result.authorized)
+        ? result.authorized
+        : (Array.isArray(result.probes) ? result.probes : []);
+      const matched = Array.isArray(result.matched) ? result.matched : authorized;
+      const authorizedRefs = new Set(authorized.map((entry) => textOf(entry?.probeRef)).filter((value) => value !== null));
+      const unauthorized = Array.isArray(result.unauthorized)
+        ? result.unauthorized
+        : matched.filter((entry) => !authorizedRefs.has(textOf(entry?.probeRef)));
+      return {
+        matched,
+        authorized,
+        unauthorized,
+        unrecognized: Number.isInteger(result.unrecognized) ? result.unrecognized : 0,
+      };
+    }
+    return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
+  }
+
+  /** 系统只读枚举：serialport.list() 不打开端口、不启动 OpenOCD；默认关闭时不 import 原生模块。 */
+  async function listSystemSerialPorts() {
+    if (typeof listSerialPorts === 'function') return listSerialPorts();
+    const { SerialPort } = await import('serialport');
+    return SerialPort.list();
+  }
+
   async function defaultEnumerateProbes({ scope }) {
-    if (!active) return [];
-    // 只读系统枚举：serialport.list() 不打开端口、不启动 OpenOCD；动态 import 避免
-    // 默认关闭时把原生串口模块带进启动路径。
+    if (!active) return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
     try {
-      const { SerialPort } = await import('serialport');
-      const ports = await SerialPort.list();
+      const ports = await listSystemSerialPorts();
       const grants = grantsNow();
-      const candidates = ports.filter(port => String(port.vendorId).toUpperCase() === '303A'
+      const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === '303A'
         && String(port.productId) === '1001' && textOf(port.path) !== null);
-      return candidates.filter(port => {
+      const matched = candidates.filter(port => {
         const mac = textOf(port.serialNumber)?.toUpperCase();
         if (!mac || !MAC_PATTERN.test(mac)) return false;
         // 在授权过滤和展示截断之前判重，不能隐藏歧义后再认领目标。
-        if (candidates.filter(other => other.path === port.path
-          || textOf(other.serialNumber)?.toUpperCase() === mac).length !== 1) return false;
-        return grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
-          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
-      }).map((port) => ({
+        return candidates.filter(other => other.path === port.path
+          || textOf(other.serialNumber)?.toUpperCase() === mac).length === 1;
+      });
+      const toProbe = (port) => ({
         probeRef: `usb-serial:${port.path}`,
         kind: 'usb-serial-function',
         locator: port.path,
@@ -1432,23 +1756,57 @@ export function createDebugToolService({
         serialNumber: port.serialNumber ?? null,
         recognized: true,
         identitySource: 'usb-serial-number',
-      }));
+      });
+      const authorized = [];
+      const unauthorized = [];
+      for (const port of matched) {
+        const mac = textOf(port.serialNumber).toUpperCase();
+        const allowed = grants.some(grant => ['connect', 'open'].some(action => ['connect', 'control'].some(impact =>
+          evaluateGrant(grant, { projectKey: scope.projectKey, deviceId: `esp32s3:${mac}`, action, impact, now: now() }).ok)));
+        (allowed ? authorized : unauthorized).push(toProbe(port));
+      }
+      return {
+        matched: matched.map(toProbe),
+        authorized,
+        unauthorized,
+        unrecognized: candidates.length - matched.length,
+      };
     } catch {
-      return [];
+      return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
     }
+  }
+
+  /** 已知 ESP32-S3 目标会话当前离线/深睡：用串口会话状态把「目标离线」与「无探针」分开。 */
+  function offlineTargetOf(scope) {
+    if (serial === null || typeof serial.listSessions !== 'function') return null;
+    let list = [];
+    try { list = serial.listSessions({ scope }) ?? []; } catch { return null; }
+    const matches = (Array.isArray(list) ? list : []).filter((entry) => {
+      if (entry === null || typeof entry !== 'object') return false;
+      if (entry.sessionType !== undefined && entry.sessionType !== 'serial') return false;
+      const identity = `${entry.stableId ?? ''} ${entry.path ?? ''}`;
+      if (!/303A/i.test(identity) || !/1001/i.test(identity)) return false;
+      return entry.presence === 'offline' || entry.state === 'error';
+    });
+    if (matches.length === 0) return null;
+    const target = matches[0];
+    return {
+      sessionId: typeof target.id === 'string' ? target.id : null,
+      stableId: typeof target.stableId === 'string' ? target.stableId : null,
+      path: typeof target.path === 'string' ? target.path : null,
+      state: typeof target.state === 'string' ? target.state : null,
+      presence: typeof target.presence === 'string' ? target.presence : null,
+      lastSeen: Number.isFinite(target.lastSeen) ? target.lastSeen : null,
+      offlineSince: Number.isFinite(target.offlineSince) ? target.offlineSince : null,
+      reconnectAttempt: Number.isInteger(target.reconnectAttempt) ? target.reconnectAttempt : null,
+      sleepSuspected: target.state === 'open' && target.presence === 'offline',
+    };
   }
 
   async function actionProbes(ctx, params, scope) {
     const unknown = unknownKeyProblem(params, []);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
-    let probes = [];
-    try {
-      probes = await enumerator({ scope, now });
-    } catch {
-      probes = [];
-    }
-    return debugOk({
+    if (unknown !== null) return debugEnvelopeError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const base = {
       source: 'system-enumeration',
       touchedHardware: false,
       startedOpenOcd: false,
@@ -1456,29 +1814,94 @@ export function createDebugToolService({
       capturedAt: now(),
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
-      probes: (Array.isArray(probes) ? probes : []).slice(0, 32),
-      unenumerated: (Array.isArray(probes) ? probes : []).length === 0 ? 'no-debug-probe-enumerated' : null,
       limitations: 'system enumeration only; HID/CMSIS-DAP debug interfaces may not appear here',
+    };
+    if (!active) {
+      // ① 调试门未启用：不调用枚举器（含注入/默认枚举），明确“未枚举”，不能读成无探针。
+      return debugEnvelopeOk({
+        ...base,
+        probes: [],
+        unenumerated: 'debug-disabled',
+        enumeration: {
+          executed: false,
+          state: 'debug-disabled',
+          reason: 'debug-disabled',
+          message: DEBUG_PROBE_ENUMERATION_STATES['debug-disabled'].meaning,
+          matched: 0,
+          authorized: 0,
+          unauthorized: 0,
+          unrecognized: 0,
+          target: null,
+          unauthorizedProbes: [],
+        },
+      });
+    }
+    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
+    let result = null;
+    let failure = null;
+    try {
+      result = await enumerator({ scope, now });
+    } catch (error) {
+      failure = error;
+    }
+    const parts = enumerationParts(result);
+    const failed = failure !== null || (isPlainObject(result) && result.failed === true);
+    const authorized = parts.authorized.slice(0, 32);
+    const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed
+      ? offlineTargetOf(scope)
+      : null;
+    let state;
+    let reason;
+    if (authorized.length > 0) {
+      state = 'connectable';
+      reason = null;
+    } else if (parts.matched.length > 0) {
+      state = 'unauthorized';
+      reason = 'probe-not-authorized';
+    } else if (offlineTarget !== null) {
+      state = 'target-offline';
+      reason = 'target-temporarily-offline';
+    } else {
+      state = 'no-probe';
+      reason = failed ? 'enumeration-failed' : 'no-debug-probe-enumerated';
+    }
+    const stateMeaning = DEBUG_PROBE_ENUMERATION_STATES[state].meaning;
+    return debugEnvelopeOk({
+      ...base,
+      probes: authorized,
+      unenumerated: state === 'connectable' ? null : reason,
+      enumeration: {
+        executed: true,
+        state,
+        reason,
+        message: failed && state === 'no-probe'
+          ? '只读枚举失败，无法确认探针是否存在（不是已确认无探针）'
+          : stateMeaning,
+        matched: parts.matched.length,
+        authorized: parts.authorized.length,
+        unauthorized: parts.unauthorized.length,
+        unrecognized: parts.unrecognized,
+        target: offlineTarget,
+        unauthorizedProbes: state === 'unauthorized'
+          ? parts.unauthorized.slice(0, 8).map((probe) => ({
+            probeRef: typeof probe?.probeRef === 'string' ? probe.probeRef : null,
+            kind: typeof probe?.kind === 'string' ? probe.kind : null,
+            locator: typeof probe?.locator === 'string' ? probe.locator : null,
+          }))
+          : [],
+        ...(failure === null ? {} : { error: failure?.message ?? String(failure) }),
+      },
     });
   }
 
   function validateOpenParams(params) {
-    const allowed = ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'open 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
-    if (textOf(params.deviceRef) === null) return debugError('invalid_argument', 'open 需要 deviceRef', { stage: 'validate', details: { reason: 'device-ref-required' } });
-    if (textOf(params.probeRef) === null) return debugError('invalid_argument', 'open 需要 probeRef', { stage: 'validate', details: { reason: 'probe-ref-required' } });
-    if (textOf(params.profileRef) === null) return debugError('invalid_argument', 'open 需要 profileRef', { stage: 'validate', details: { reason: 'profile-ref-required' } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'open', ...params });
+    if (problem !== null) return problem;
     if (textOf(params.profileRef) !== 'esp32s3') {
-      return debugError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
-    }
-    const onClose = params.onClose ?? 'leave';
-    if (!['leave', 'resume_if_host_paused'].includes(onClose)) {
-      return debugError('invalid_argument', 'onClose 必须是 leave / resume_if_host_paused', { stage: 'validate', details: { reason: 'on-close-invalid' } });
+      return debugEnvelopeError('unsupported', `不支持的调试配置 ${params.profileRef}`, { stage: 'preflight', details: { reason: 'profile-unsupported' } });
     }
     if (params.grantRef !== undefined && textOf(params.grantRef) === null) {
-      return debugError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
+      return debugEnvelopeError('invalid_argument', 'grantRef 必须是非空字符串', { stage: 'validate', details: { reason: 'grant-ref-invalid' } });
     }
     return null;
   }
@@ -1517,17 +1940,17 @@ export function createDebugToolService({
   async function resolveProbeBinding(params, scope, target) {
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
-    let probes = [];
+    let result = null;
     try {
-      probes = await enumerator({ scope, now });
+      result = await enumerator({ scope, now });
     } catch {
-      probes = [];
+      result = null;
     }
-    const list = Array.isArray(probes) ? probes : [];
+    const list = enumerationParts(result).authorized;
     const matches = list.filter((entry) => textOf(entry?.probeRef) === probeRef);
     if (matches.length === 0) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-ref-not-found', probeRef, enumerated: list.length },
         }),
@@ -1535,7 +1958,7 @@ export function createDebugToolService({
     }
     if (matches.length > 1) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 匹配到多个候选探针，目标不唯一`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 匹配到多个候选探针，目标不唯一`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-ref-ambiguous', probeRef, candidates: matches.length },
         }),
@@ -1544,7 +1967,7 @@ export function createDebugToolService({
     const probe = matches[0];
     if (probe.present === false) {
       return {
-        failure: debugError('disconnected', `probeRef ${probeRef} 当前不在线`, {
+        failure: debugEnvelopeError('disconnected', `probeRef ${probeRef} 当前不在线`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-absent', probeRef },
         }),
@@ -1553,7 +1976,7 @@ export function createDebugToolService({
     const mac = probeMacOf(probe);
     if (mac === null) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 无法无损确认物理身份，拒绝连接`, {
           stage: 'preflight', executed: false,
           details: { reason: 'probe-identity-unverified', probeRef },
         }),
@@ -1561,7 +1984,7 @@ export function createDebugToolService({
     }
     if (mac !== target.mac) {
       return {
-        failure: debugError('permission_denied', `probeRef ${probeRef} 指向探针 ${mac} 与 deviceRef ${target.mac} 不一致`, {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 指向探针 ${mac} 与 deviceRef ${target.mac} 不一致`, {
           stage: 'authorize', executed: false,
           details: { reason: 'device-mismatch', expected: target.deviceId, actual: `esp32s3:${mac}`, probeRef, probeMac: mac },
         }),
@@ -1570,7 +1993,7 @@ export function createDebugToolService({
     const sameTarget = list.filter((entry) => probeMacOf(entry) === target.mac);
     if (sameTarget.length > 1) {
       return {
-        failure: debugError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
+        failure: debugEnvelopeError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
           stage: 'preflight', executed: false,
           details: { reason: 'target-ambiguous', deviceId: target.deviceId, candidates: sameTarget.map((entry) => textOf(entry?.probeRef)) },
         }),
@@ -1650,7 +2073,7 @@ export function createDebugToolService({
     if (evaluation.ok !== true) {
       recordAudit(ctx, auditAction, 'blocked', 'permission_denied', auditDetails);
       return {
-        failure: debugError('permission_denied', `动作 ${action} 需要有效 grantRef`, {
+        failure: debugEnvelopeError('permission_denied', `动作 ${action} 需要有效 grantRef`, {
           stage: 'authorize',
           executed: false,
           details: {
@@ -1681,7 +2104,7 @@ export function createDebugToolService({
     // 同设备/同探针锁必须在 adapter/spawn 之前：并发两个 open 都看到 sessions.size=0
     // 时会各自建适配器，第二个 OpenOCD 就开了。opening 只保护 open 的构造阶段。
     if (opening !== null) {
-      return debugError('busy', '已有 open 在途；同设备/同探针不能并发启动第二个 OpenOCD', {
+      return debugEnvelopeError('busy', '已有 open 在途；同设备/同探针不能并发启动第二个 OpenOCD', {
         stage: 'preflight',
         retryable: true,
         details: { reason: 'open-in-flight', requestId: opening.requestId },
@@ -1707,14 +2130,14 @@ export function createDebugToolService({
 
   async function openSession(ctx, params, scope) {
     if (sessions.size > 0) {
-      return debugError('busy', '已有活跃调试会话；一个 Host 同时只开一个探针会话', {
+      return debugEnvelopeError('busy', '已有活跃调试会话；一个 Host 同时只开一个探针会话', {
         stage: 'preflight',
         details: { reason: 'session-limit', maxSessions: DEBUG_LIMITS.maxSessions },
       });
     }
     const target = parseDeviceRefOf(params.deviceRef);
     if (target === null) {
-      return debugError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
+      return debugEnvelopeError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
         stage: 'validate', executed: false,
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
@@ -1751,7 +2174,7 @@ export function createDebugToolService({
           reason: 'elf-ref-not-found', stage: 'preflight', requestId: params.requestId,
           ...elfRef === null ? {} : { elfRef },
         });
-        return debugError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
+        return debugEnvelopeError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
           stage: 'preflight', executed: false, details: { reason: 'elf-ref-not-found' },
         });
       }
@@ -1775,7 +2198,7 @@ export function createDebugToolService({
           },
         };
       } catch (error) {
-        return debugError('unsupported', `ELF 无法解析：${error?.message ?? error}`, {
+        return debugEnvelopeError('unsupported', `ELF 无法解析：${error?.message ?? error}`, {
           stage: 'preflight',
           executed: false,
           details: { reason: 'elf-invalid', elfRef },
@@ -1813,13 +2236,13 @@ export function createDebugToolService({
         stage: 'preflight',
         requestId: params.requestId,
       });
-      return debugError('unsupported', `调试适配器创建失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('unsupported', `调试适配器创建失败：${error?.message ?? error}`, {
         stage: 'preflight',
         details: { reason: 'adapter-create-failed' },
       });
     }
     if (adapter === null || typeof adapter.request !== 'function' || typeof adapter.close !== 'function') {
-      return debugError('unsupported', '调试适配器接口不完整', { stage: 'preflight', details: { reason: 'adapter-invalid' } });
+      return debugEnvelopeError('unsupported', '调试适配器接口不完整', { stage: 'preflight', details: { reason: 'adapter-invalid' } });
     }
     let session;
     try {
@@ -1834,7 +2257,7 @@ export function createDebugToolService({
       });
     } catch (error) {
       await adapter.close().catch(() => {});
-      return debugError('unsupported', `调试会话创建失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('unsupported', `调试会话创建失败：${error?.message ?? error}`, {
         stage: 'preflight',
         details: { reason: 'session-create-failed' },
       });
@@ -1860,7 +2283,7 @@ export function createDebugToolService({
     const deviceId = mac === null ? null : `esp32s3:${mac.toUpperCase()}`;
     if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
       await session.close({ reason: 'evidence-invalid' }).catch(() => {});
-      return debugError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
+      return debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
         stage: 'connect',
         executed: true,
         details: { reason: 'open-evidence-invalid' },
@@ -1869,7 +2292,7 @@ export function createDebugToolService({
     const expectedDevice = target.deviceId;
     if (expectedDevice !== deviceId || mac.toUpperCase() !== probe.mac) {
       await session.close({ reason: 'device-mismatch' }).catch(() => {});
-      return debugError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
+      return debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
         details: {
@@ -1883,7 +2306,7 @@ export function createDebugToolService({
       registered = registerDevice(scope, evidence, deviceId);
     } catch (error) {
       await session.close({ reason: 'register-failed' }).catch(() => {});
-      return debugError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'device-register-failed' },
@@ -1898,7 +2321,7 @@ export function createDebugToolService({
       run = devices.createRun({ scope, deviceId, bootEpoch: 0, startedAt: now(), now: now() });
     } catch (error) {
       await session.close({ reason: 'run-create-failed' }).catch(() => {});
-      return debugError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'run-create-failed' },
@@ -1961,10 +2384,39 @@ export function createDebugToolService({
       lastPhase: 'succeeded',
       lastOperationId: operationId,
       lastAt: now(),
+      // G4：debug Channel 与共享 SessionRegistry/DevSession 的关联身份。
+      devSessionId: sessionId,
+      workspaceDevSessionId: sessionId,
+      targetWorkspaceId: typeof params.workspaceDevSessionId === 'string' && params.workspaceDevSessionId.trim() !== ''
+        ? params.workspaceDevSessionId.trim()
+        : null,
+      channelId: `${sessionId}:${CHANNEL_ROLE.DEBUG}`,
       // N1：窗口只读投影的有界操作列表（内存副本，不新增日志/文件/轮询）。
       operationLog: [],
       operationSeq: 0,
     };
+    const channelRegistration = registerDebugChannel(record);
+    if (!channelRegistration.ok) {
+      await session.close({ reason: 'registry-rejected' }).catch(() => {});
+      completeRunSafe(record, 'failed');
+      return debugEnvelopeError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
+        stage: 'connect',
+        executed: true,
+        details: { reason: 'channel-registration-rejected', sessionId, generation },
+        next: 'check the shared DevSession/Channel registry for an identity conflict',
+      });
+    }
+    // G4：open 操作在登记成功后才拿到 devSessionId/channelId/generation/runId，回填 Operation 投影。
+    if (typeof ctx?.recordBinding === 'function') {
+      const channelId = channelRegistration.channelId ?? `${sessionId}:${CHANNEL_ROLE.DEBUG}`;
+      ctx.recordBinding({
+        devSessionId: sessionId,
+        channelId,
+        runId: record.runId,
+        generation,
+        resources: [`dev-session:${sessionId}`, `channel:${channelId}`, `action:${ctx.action ?? 'debug.session'}`],
+      });
+    }
     // `DebugSession` 在构造时绑定了占位 deviceId；会话摘要用会话自己的字段，记录用真实值。
     sessions.set(sessionId, record);
     observe(scope, deviceId, 'interface', 'online');
@@ -1983,7 +2435,7 @@ export function createDebugToolService({
       reason: 'open',
       ...grantUsed(auth.grant, params.grantRef),
     });
-    return debugOk({
+    return debugEnvelopeOk({
       operationId,
       status: 'succeeded',
       session: sessionValue(record),
@@ -2066,7 +2518,7 @@ export function createDebugToolService({
     });
     if (endpoint.binding !== 'confirmed') {
       return {
-        failure: debugError('permission_denied', 'USB-JTAG 端点没有与设备身份形成确定绑定', {
+        failure: debugEnvelopeError('permission_denied', 'USB-JTAG 端点没有与设备身份形成确定绑定', {
           stage: 'connect',
           executed: true,
           details: { reason: 'binding-not-confirmed', deviceId, endpointId: endpoint.endpointId, binding: endpoint.binding },
@@ -2087,7 +2539,7 @@ export function createDebugToolService({
       });
     } catch (error) {
       return {
-        failure: debugError('stale_session', `控制权复核失败：${error?.message ?? error}`, {
+        failure: debugEnvelopeError('stale_session', `控制权复核失败：${error?.message ?? error}`, {
           stage: 'connect',
           executed: true,
           details: { reason: 'control-failed' },
@@ -2098,14 +2550,13 @@ export function createDebugToolService({
   }
 
   async function actionState(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'refresh'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'state', ...params });
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
     if (sessions.has(record.session.sessionId) === false) {
-      return debugError('stale_session', '会话已关闭', {
+      return debugEnvelopeError('stale_session', '会话已关闭', {
         stage: 'validate',
         details: { reason: 'session-closed', sessionId: record.session.sessionId, closedAt: record.closedAt ?? null },
       });
@@ -2116,7 +2567,7 @@ export function createDebugToolService({
     if (params.refresh === true) {
       if (!active) return disabledFailure();
       if (record.session.state !== 'open') {
-        return debugError('stale_session', '会话不在 open 状态，不能刷新', { stage: 'validate', details: { reason: 'session-not-open' } });
+        return debugEnvelopeError('stale_session', '会话不在 open 状态，不能刷新', { stage: 'validate', details: { reason: 'session-not-open' } });
       }
       // N5：state(refresh:true) 与 run 前的 state/targets 复核一样纳入 DebugSession 单在途、
       // 取消与计数统计；关闭并发时由 executeSessionCommand 的同步守卫拒绝，不产生孤儿请求。
@@ -2146,7 +2597,7 @@ export function createDebugToolService({
       deviceId: record.deviceId,
       reason: refreshed ? 'state-refresh' : 'state-cached',
     });
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'state',
       session: sessionValue(record),
       observedAt,
@@ -2177,16 +2628,15 @@ export function createDebugToolService({
   }
 
   async function actionCapabilities(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'capabilities', ...params });
+    if (problem !== null) return problem;
     let record = null;
-    if (params.sessionId !== undefined) {
+    if (params.devSessionId !== undefined) {
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
     }
-    return debugOk(capabilityTable({ measured: record !== null, record }));
+    return debugEnvelopeOk(capabilityTable({ measured: record !== null, record }));
   }
 
   function stopTrace(trace, reason) {
@@ -2217,16 +2667,15 @@ export function createDebugToolService({
   }
 
   async function actionClose(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'reason'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    const id = textOf(params.sessionId);
-    if (id === null) return debugError('invalid_argument', 'close 需要 sessionId', { stage: 'validate', details: { reason: 'session-id-required' } });
-    const record = sessions.get(id) ?? closedSessions.get(id) ?? null;
-    if (record === null) return debugError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
-    if (record.projectKey !== scope.projectKey) return debugError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
+    const problem = fiveToolProblemOf('debug_session', { action: 'close', ...params });
+    if (problem !== null) return problem;
+    const id = textOf(params.devSessionId);
+    const record = sessions.get(id) ?? closedSessions.get(id) ?? null
+      ?? [...sessions.values()].find((candidate) => candidate.workspaceDevSessionId === id) ?? null;
+    if (record === null) return debugEnvelopeError('stale_session', `没有会话 ${id}`, { stage: 'validate', details: { reason: 'session-not-found' } });
+    if (record.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', '会话不属于当前项目', { stage: 'authorize', details: { reason: 'session-project-mismatch' } });
     if (params.generation !== undefined && params.generation !== record.generation) {
-      return debugError('stale_session', '代次不匹配', { stage: 'validate', details: { reason: 'generation-mismatch' } });
+      return debugEnvelopeError('stale_session', '代次不匹配', { stage: 'validate', details: { reason: 'generation-mismatch' } });
     }
     // 并发 close：入口同步标 closing 并共享同一清理 Promise；所有调用得到同一份已核验结论。
     if (record.closePromise !== null && sessions.has(id)) return record.closePromise;
@@ -2234,7 +2683,7 @@ export function createDebugToolService({
       if (record.closeOutcome !== null && record.closeOutcome !== undefined) {
         const prior = record.closeOutcome;
         if (prior.ok === true) {
-          return debugOk({ ...prior.value, closed: true, alreadyClosed: true });
+          return debugEnvelopeOk({ ...prior.value, closed: true, alreadyClosed: true });
         }
         return {
           ...prior,
@@ -2244,7 +2693,7 @@ export function createDebugToolService({
       }
       if (record.session.state === 'isolated') {
         const summary = record.session.summary();
-        return debugError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
+        return debugEnvelopeError('state_unknown', '会话处于隔离态，需要重启 Host 后才能继续', {
           stage: 'close',
           executed: true,
           reference: id,
@@ -2258,7 +2707,7 @@ export function createDebugToolService({
           finalCores: coresOf(record),
         });
       }
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'close',
         closed: true,
         alreadyClosed: true,
@@ -2449,13 +2898,14 @@ export function createDebugToolService({
       adapterClosed: closed?.ok === true,
       runClosed: true,
     };
+    if (closed?.ok === true) unregisterDebugChannel(record.registryEntryId ?? id);
     if (!debugRegisterCleanupOk) {
       // 进程即使已关，自有断点/观察点/订阅未核验清除也不能报成功；顶层明确并保留修复引用。
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'state_unknown', {
         sessionId: id, runId: record.runId, deviceId: record.deviceId, reason: 'debug-register-cleanup-failed',
       });
       mark(record, 'debug.session.close', 'failed', operationId);
-      const failureResult = debugError('state_unknown', `会话关闭但清理未完成核验（${cleanupErrors.length} 项）`, {
+      const failureResult = debugEnvelopeError('state_unknown', `会话关闭但清理未完成核验（${cleanupErrors.length} 项）`, {
         stage: 'close', executed: true, reference: id,
         details: {
           reason: 'debug-register-cleanup-failed',
@@ -2487,7 +2937,7 @@ export function createDebugToolService({
         sessionId: id, runId: record.runId, deviceId: record.deviceId, reason: closed?.reason ?? 'close-failed',
       });
       mark(record, 'debug.session.close', 'failed', operationId);
-      const failureResult = debugError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
+      const failureResult = debugEnvelopeError('state_unknown', `会话关闭失败：${closed?.reason ?? 'close-failed'}`, {
         stage: 'close',
         executed: true,
         reference: id,
@@ -2516,6 +2966,7 @@ export function createDebugToolService({
       record.closeOutcome = failureResult;
       return failureResult;
     }
+    unregisterDebugChannel(record.registryEntryId ?? id);
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId: id,
       runId: record.runId,
@@ -2523,7 +2974,7 @@ export function createDebugToolService({
       reason: 'close',
     });
     mark(record, 'debug.session.close', 'succeeded', operationId);
-    const okResult = debugOk({
+    const okResult = debugEnvelopeOk({
       action: 'close',
       closed: true,
       alreadyClosed: false,
@@ -2598,13 +3049,13 @@ export function createDebugToolService({
 
   function snapshotProblem(snapshot, projectKey) {
     if (snapshot === null || snapshot === undefined) {
-      return debugError('expired', '快照不存在或已被淘汰', { stage: 'validate', details: { reason: 'snapshot-not-found' } });
+      return debugEnvelopeError('expired', '快照不存在或已被淘汰', { stage: 'validate', details: { reason: 'snapshot-not-found' } });
     }
     if (snapshot.projectKey !== projectKey) {
-      return debugError('permission_denied', '快照不属于当前项目', { stage: 'authorize', details: { reason: 'snapshot-project-mismatch' } });
+      return debugEnvelopeError('permission_denied', '快照不属于当前项目', { stage: 'authorize', details: { reason: 'snapshot-project-mismatch' } });
     }
     if (now() > snapshot.expiresAt) {
-      return debugError('expired', '快照已过期', { stage: 'validate', details: { reason: 'snapshot-expired', snapshotId: snapshot.snapshotId } });
+      return debugEnvelopeError('expired', '快照已过期', { stage: 'validate', details: { reason: 'snapshot-expired', snapshotId: snapshot.snapshotId } });
     }
     return null;
   }
@@ -2785,26 +3236,26 @@ export function createDebugToolService({
   }
 
   function normalizeItems(items) {
-    if (!Array.isArray(items) || items.length === 0) return { failure: debugError('invalid_argument', 'items 必须是非空数组', { stage: 'validate', details: { reason: 'items-required' } }) };
-    if (items.length > DEBUG_LIMITS.maxItems) return { failure: debugError('invalid_argument', `items 最多 ${DEBUG_LIMITS.maxItems} 项`, { stage: 'validate', details: { reason: 'items-limit' } }) };
+    if (!Array.isArray(items) || items.length === 0) return { failure: debugEnvelopeError('invalid_argument', 'items 必须是非空数组', { stage: 'validate', details: { reason: 'items-required' } }) };
+    if (items.length > DEBUG_LIMITS.maxItems) return { failure: debugEnvelopeError('invalid_argument', `items 最多 ${DEBUG_LIMITS.maxItems} 项`, { stage: 'validate', details: { reason: 'items-limit' } }) };
     const normalized = [];
     for (const item of items) {
       if (!isPlainObject(item) || typeof item.kind !== 'string') {
-        return { failure: debugError('invalid_argument', '每个 item 必须是带 kind 的对象', { stage: 'validate', details: { reason: 'item-shape' } }) };
+        return { failure: debugEnvelopeError('invalid_argument', '每个 item 必须是带 kind 的对象', { stage: 'validate', details: { reason: 'item-shape' } }) };
       }
       if (item.kind === 'registers' || item.kind === 'fault') {
         const names = item.kind === 'fault'
           ? ['epc1', 'exccause', 'excvaddr']
           : (Array.isArray(item.names) ? item.names : []);
         if (names.length === 0 || names.length > DEBUG_LIMITS.maxRegistersPerItem) {
-          return { failure: debugError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', '寄存器项需要 1–16 个 names', { stage: 'validate', details: { reason: 'register-names' } }) };
         }
         for (const name of names) {
           if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
-            return { failure: debugError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
+            return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
           }
           if (registerNameHasSideEffect(name)) {
-            return { failure: debugError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
+            return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
         }
         normalized.push({ kind: item.kind, core: Number.isInteger(item.core) ? item.core : 0, names });
@@ -2813,7 +3264,7 @@ export function createDebugToolService({
       if (item.kind === 'memory') {
         const problem = memoryRangeProblem(item.address, item.length);
         if (problem !== null) {
-          return { failure: debugError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: item.address, length: item.length, problem } }) };
+          return { failure: debugEnvelopeError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: item.address, length: item.length, problem } }) };
         }
         normalized.push({ kind: 'memory', core: Number.isInteger(item.core) ? item.core : 0, address: item.address, length: item.length });
         continue;
@@ -2821,21 +3272,21 @@ export function createDebugToolService({
       if (item.kind === 'stack') {
         const depth = Number.isInteger(item.depth) ? item.depth : 8;
         if (depth < 1 || depth > 16) {
-          return { failure: debugError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
         }
         normalized.push({ kind: 'stack', core: Number.isInteger(item.core) ? item.core : 0, depth });
         continue;
       }
       if (item.kind === 'variable' || item.kind === 'tasks') {
         const frame = Number.isInteger(item.frame) ? item.frame : 0;
-        if (frame < 0 || frame > 16) return { failure: debugError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
+        if (frame < 0 || frame > 16) return { failure: debugEnvelopeError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
         if (item.kind === 'variable' && textOf(item.name) === null) {
-          return { failure: debugError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
         }
         normalized.push({ kind: item.kind, core: Number.isInteger(item.core) ? item.core : 0, name: textOf(item.name), frame });
         continue;
       }
-      return { failure: debugError('unsupported', `不支持的读取类型 ${item.kind}`, { stage: 'preflight', details: { reason: 'item-kind-unsupported', kind: item.kind } }) };
+      return { failure: debugEnvelopeError('unsupported', `不支持的读取类型 ${item.kind}`, { stage: 'preflight', details: { reason: 'item-kind-unsupported', kind: item.kind } }) };
     }
     return { items: normalized };
   }
@@ -2928,15 +3379,14 @@ export function createDebugToolService({
   }
 
   async function actionInspectRead(ctx, params, scope) {
-    const allowed = ['snapshotId', 'sessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_inspect', { action: 'read', ...params });
+    if (problem !== null) return problem;
     const normalized = normalizeItems(params.items);
     if (normalized.failure !== undefined) return normalized.failure;
     const snapshotId = textOf(params.snapshotId);
     if (snapshotId !== null) {
-      if (params.sessionId !== undefined || params.live === true) {
-        return debugError('invalid_argument', 'snapshotId 与 sessionId/live 只能二选一', { stage: 'validate', details: { reason: 'read-source-ambiguous' } });
+      if (params.devSessionId !== undefined || params.live === true) {
+        return debugEnvelopeError('invalid_argument', 'snapshotId 与 sessionId/live 只能二选一', { stage: 'validate', details: { reason: 'read-source-ambiguous' } });
       }
       const snapshot = snapshots.get(snapshotId) ?? null;
       const problem = snapshotProblem(snapshot, scope.projectKey);
@@ -2953,7 +3403,7 @@ export function createDebugToolService({
       const ownerRecord = sessions.get(snapshot.sessionId) ?? closedSessions.get(snapshot.sessionId) ?? null;
       const currentRunId = ownerRecord?.runId ?? null;
       const staleRun = currentRunId !== null && currentRunId !== snapshot.runId;
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'read',
         source: 'snapshot',
         snapshotId,
@@ -2975,14 +3425,14 @@ export function createDebugToolService({
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭，实时读不可用', { stage: 'validate', details: { reason: 'session-closed' } });
     const inspectClosing = closingProblem(record);
     if (inspectClosing !== null) return inspectClosing;
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配，停止现场已变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配，停止现场已变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_inspect,
@@ -3066,7 +3516,7 @@ export function createDebugToolService({
       reason: 'live-read',
       ...grantUsed(auth.grant, params.grantRef),
     });
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'read',
       source: 'live',
       sessionId: record.session.sessionId,
@@ -3084,10 +3534,10 @@ export function createDebugToolService({
 
   function normalizeInclude(params, record) {
     if (!Array.isArray(params.include) || params.include.length === 0) {
-      return { failure: debugError('invalid_argument', 'capture 需要非空 include', { stage: 'validate', details: { reason: 'include-required' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'capture 需要非空 include', { stage: 'validate', details: { reason: 'include-required' } }) };
     }
     if (params.include.length > DEBUG_LIMITS.maxCaptureItems) {
-      return { failure: debugError('invalid_argument', 'include 项过多', { stage: 'validate', details: { reason: 'include-limit' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'include 项过多', { stage: 'validate', details: { reason: 'include-limit' } }) };
     }
     const registers = new Set();
     const memory = [];
@@ -3101,19 +3551,19 @@ export function createDebugToolService({
     };
     for (const entry of params.include) {
       if (!isPlainObject(entry) || typeof entry.kind !== 'string') {
-        return { failure: debugError('invalid_argument', 'include 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'include-shape' } }) };
+        return { failure: debugEnvelopeError('invalid_argument', 'include 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'include-shape' } }) };
       }
       const required = entry.required === true;
       if (entry.kind === 'registers' || entry.kind === 'fault') {
         const names = entry.kind === 'fault' ? ['epc1', 'exccause', 'excvaddr'] : (Array.isArray(entry.names) ? entry.names : ['pc', 'ps', 'a1']);
         for (const name of names) {
           if (typeof name !== 'string' || !DEBUG_REGISTER_NAMES.includes(name)) {
-            if (required) return { failure: debugError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
+            if (required) return { failure: debugEnvelopeError('unsupported', `不支持的寄存器 ${String(name)}`, { stage: 'preflight', details: { reason: 'register-unsupported', name } }) };
             optional.push({ kind: 'register', name, reason: 'register-unsupported' });
             continue;
           }
           if (registerNameHasSideEffect(name)) {
-            return { failure: debugError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
+            return { failure: debugEnvelopeError('unsafe_read', `寄存器 ${name} 可能有读副作用`, { stage: 'preflight', details: { reason: 'side-effect-register', name } }) };
           }
           registers.add(name);
         }
@@ -3122,7 +3572,7 @@ export function createDebugToolService({
       if (entry.kind === 'memory') {
         const problem = memoryRangeProblem(entry.address, entry.length);
         if (problem !== null) {
-          return { failure: debugError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: entry.address, length: entry.length, problem } }) };
+          return { failure: debugEnvelopeError('unsafe_read', `内存读取被拒绝：${problem}`, { stage: 'preflight', details: { reason: 'unsafe-memory', address: entry.address, length: entry.length, problem } }) };
         }
         totalBytes += entry.length;
         addMemory({ address: entry.address, length: entry.length });
@@ -3130,7 +3580,7 @@ export function createDebugToolService({
       }
       if (entry.kind === 'stack') {
         const depth = Number.isInteger(entry.depth) ? entry.depth : 8;
-        if (depth < 1 || depth > 16) return { failure: debugError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
+        if (depth < 1 || depth > 16) return { failure: debugEnvelopeError('invalid_argument', 'stack.depth 必须是 1–16', { stage: 'validate', details: { reason: 'stack-depth' } }) };
         stackDepth = depth;
         totalBytes += depth * 4;
         continue;
@@ -3138,17 +3588,17 @@ export function createDebugToolService({
       if (entry.kind === 'variable' || entry.kind === 'tasks') {
         const frame = Number.isInteger(entry.frame) ? entry.frame : 0;
         if (frame < 0 || frame > 16) {
-          return { failure: debugError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'frame 必须是 0–16 的整数', { stage: 'validate', details: { reason: 'frame-range' } }) };
         }
         if (entry.kind === 'variable' && textOf(entry.name) === null) {
-          return { failure: debugError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
+          return { failure: debugEnvelopeError('invalid_argument', 'variable 项需要 name', { stage: 'validate', details: { reason: 'variable-name-required' } }) };
         }
         const resolved = resolveSymbolRead(record, entry.kind, { name: entry.name, frame });
         if (resolved.ok !== true) {
           if (required) {
             const code = resolved.reason === 'unsafe-memory' ? 'unsafe_read' : 'unsupported';
             return {
-              failure: debugError(code, `${entry.kind} 无法在暂停前解析：${resolved.reason}`, {
+              failure: debugEnvelopeError(code, `${entry.kind} 无法在暂停前解析：${resolved.reason}`, {
                 stage: 'preflight',
                 details: { reason: resolved.reason, kind: entry.kind, ...textOf(entry.name) === null ? {} : { name: entry.name }, ...resolved.detail ? { detail: resolved.detail } : {} },
                 next: resolved.suggestion ?? null,
@@ -3170,13 +3620,13 @@ export function createDebugToolService({
         else tasks.push(resolved.metadata);
         continue;
       }
-      return { failure: debugError('unsupported', `不支持的采集类型 ${entry.kind}`, { stage: 'preflight', details: { reason: 'include-kind-unsupported', kind: entry.kind } }) };
+      return { failure: debugEnvelopeError('unsupported', `不支持的采集类型 ${entry.kind}`, { stage: 'preflight', details: { reason: 'include-kind-unsupported', kind: entry.kind } }) };
     }
     if (totalBytes > DEBUG_LIMITS.maxCaptureBytes) {
-      return { failure: debugError('invalid_argument', `采集预算超限（${totalBytes} > ${DEBUG_LIMITS.maxCaptureBytes} 字节）`, { stage: 'validate', details: { reason: 'capture-budget' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', `采集预算超限（${totalBytes} > ${DEBUG_LIMITS.maxCaptureBytes} 字节）`, { stage: 'validate', details: { reason: 'capture-budget' } }) };
     }
     if (registers.size === 0) {
-      return { failure: debugError('invalid_argument', 'capture 至少需要一组寄存器', { stage: 'validate', details: { reason: 'registers-required' } }) };
+      return { failure: debugEnvelopeError('invalid_argument', 'capture 至少需要一组寄存器', { stage: 'validate', details: { reason: 'registers-required' } }) };
     }
     const memoryBytes = memory.reduce((sum, block) => sum + block.length, 0);
     const requiredItems = registers.size + memory.length + (stackDepth === null ? 0 : 1);
@@ -3185,10 +3635,8 @@ export function createDebugToolService({
   }
 
   async function actionCapture(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'capture 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
@@ -3206,23 +3654,18 @@ export function createDebugToolService({
   }
 
   async function captureValidated(ctx, params, scope, record) {
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const captureClosing = closingProblem(record);
     if (captureClosing !== null) return captureClosing;
     if (!active) return disabledFailure();
-    const core = params.core === undefined ? 0 : params.core;
-    if (!Number.isInteger(core) || core < 0 || core > 1) {
-      return debugError('invalid_argument', 'core 必须是 0 或 1', { stage: 'validate', details: { reason: 'core-invalid', core } });
-    }
-    if (core !== 0) return debugError('unsupported', 'CPU1 未确认可达，不能采集', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    const core = debugControlValue('capture', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配，停止现场已经变化', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: params.stopId } });
     }
-    const resume = params.resume ?? 'if_running';
-    if (resume !== 'if_running') return debugError('invalid_argument', 'resume 必须是 if_running', { stage: 'validate', details: { reason: 'resume-policy-unsupported' } });
+    const resume = debugControlValue('capture', params, 'resume');
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control,
       action: 'capture',
@@ -3236,17 +3679,12 @@ export function createDebugToolService({
     const normalized = normalizeInclude(params, record);
     if (normalized.failure !== undefined) return normalized.failure;
     const plan = normalized.plan;
-    const maxPauseMs = Number.isInteger(params.maxPauseMs) ? params.maxPauseMs : DEBUG_LIMITS.pauseBudgetDefaultMs;
-    if (maxPauseMs < 50 || maxPauseMs > DEBUG_LIMITS.pauseBudgetMaxMs) {
-      return debugError('invalid_argument', `maxPauseMs 必须是 50–${DEBUG_LIMITS.pauseBudgetMaxMs}`, { stage: 'validate', details: { reason: 'pause-budget' } });
-    }
-    const maxItems = Number.isInteger(params.maxItems) ? params.maxItems : DEBUG_LIMITS.maxItems;
-    if (maxItems < 1 || maxItems > DEBUG_LIMITS.maxItems) return debugError('invalid_argument', 'maxItems 超限', { stage: 'validate', details: { reason: 'items-limit' } });
-    const maxBytes = Number.isInteger(params.maxBytes) ? params.maxBytes : DEBUG_LIMITS.maxCaptureBytes;
-    if (maxBytes < 4 || maxBytes > DEBUG_LIMITS.maxCaptureBytes) return debugError('invalid_argument', 'maxBytes 超限', { stage: 'validate', details: { reason: 'bytes-limit' } });
+    const maxPauseMs = debugControlValue('capture', params, 'maxPauseMs');
+    const maxItems = debugControlValue('capture', params, 'maxItems');
+    const maxBytes = debugControlValue('capture', params, 'maxBytes');
     // S4：实际传入的 maxItems/maxBytes 在暂停前核对；必需项本身就超限时直接拒绝，不 halt。
     if (plan.requiredItems > maxItems || plan.requiredBytes > maxBytes) {
-      return debugError('invalid_argument', `capture 预算不足：必需 ${plan.requiredItems} 项/${plan.requiredBytes} 字节，超过 maxItems=${maxItems}/maxBytes=${maxBytes}`, {
+      return debugEnvelopeError('invalid_argument', `capture 预算不足：必需 ${plan.requiredItems} 项/${plan.requiredBytes} 字节，超过 maxItems=${maxItems}/maxBytes=${maxBytes}`, {
         stage: 'preflight', executed: false,
         details: {
           reason: 'capture-budget-exceeded',
@@ -3273,10 +3711,10 @@ export function createDebugToolService({
 
   async function captureNow(ctx, params, scope, record, plan, maxPauseMs, grant, budget = {}) {
     const operationId = textOf(ctx?.operationId);
-    if (record.session.state !== 'open') return debugError('stale_session', '会话不在 open 状态', { stage: 'validate', executed: false, details: { reason: 'session-not-open' } });
+    if (record.session.state !== 'open') return debugEnvelopeError('stale_session', '会话不在 open 状态', { stage: 'validate', executed: false, details: { reason: 'session-not-open' } });
     const summary = record.session.summary();
     if (summary.command?.state === 'running') {
-      return debugError('busy', '会话已有在途控制命令', {
+      return debugEnvelopeError('busy', '会话已有在途控制命令', {
         stage: 'preflight',
         executed: false,
         retryable: true,
@@ -3324,14 +3762,14 @@ export function createDebugToolService({
     }, ctx);
     if (preflight?.ok !== true) return mapFailure(preflight, { stage: 'precheck', executed: true, reference: operationId });
     if (record.runId !== initialRunId) {
-      return debugError('stale_session', '预检期间运行已切换，旧 capture 请求失效', { stage: 'precheck', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
+      return debugEnvelopeError('stale_session', '预检期间运行已切换，旧 capture 请求失效', { stage: 'precheck', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
     }
     if ((record.stop?.stopId ?? null) !== initialStopId) {
-      return debugError('stale_stop', '预检期间停止现场已变化', { stage: 'precheck', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
+      return debugEnvelopeError('stale_stop', '预检期间停止现场已变化', { stage: 'precheck', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
     }
     const core0 = (preflight.value?.cores ?? []).find((core) => core.core === 0);
     if (core0 === undefined || core0.state === 'unknown') {
-      return debugError('state_unknown', 'CPU0 原状态未知，拒绝自动暂停', {
+      return debugEnvelopeError('state_unknown', 'CPU0 原状态未知，拒绝自动暂停', {
         stage: 'precheck',
         executed: false,
         details: { reason: 'state-unknown' },
@@ -3345,10 +3783,10 @@ export function createDebugToolService({
     const captureClosing = closingProblem(record);
     if (captureClosing !== null) return captureClosing;
     if (record.runId !== initialRunId) {
-      return debugError('stale_session', '执行前复核发现运行已切换，旧 capture 请求失效', { stage: 'preflight', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
+      return debugEnvelopeError('stale_session', '执行前复核发现运行已切换，旧 capture 请求失效', { stage: 'preflight', executed: false, details: { reason: 'run-mismatch', expected: record.runId, received: initialRunId } });
     }
     if ((record.stop?.stopId ?? null) !== initialStopId) {
-      return debugError('stale_stop', '执行前复核发现停止现场已变化', { stage: 'preflight', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
+      return debugEnvelopeError('stale_stop', '执行前复核发现停止现场已变化', { stage: 'preflight', executed: false, details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null, received: initialStopId } });
     }
     const reply = await executeTracked(record, {
       method: 'capture',
@@ -3493,7 +3931,7 @@ export function createDebugToolService({
       warning: null,
       error: null,
     });
-    return debugOk({
+    return debugEnvelopeOk({
       operationId,
       status: 'succeeded',
       runId: record.runId,
@@ -3526,27 +3964,24 @@ export function createDebugToolService({
   }
 
   async function actionHalt(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'halt 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const haltClosing = closingProblem(record);
     if (haltClosing !== null) return haltClosing;
     if (!active) return disabledFailure();
-    const core = params.core === undefined ? 0 : params.core;
-    if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'halt 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    const core = debugControlValue('halt', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
     if (params.expectedState !== undefined && record.lastCores?.[0]?.state !== params.expectedState) {
-      return debugError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
+      return debugEnvelopeError('invalid_argument', 'expectedState 与当前核状态不一致', { stage: 'preflight', details: { reason: 'expected-state-mismatch', expected: params.expectedState, actual: record.lastCores?.[0]?.state ?? 'unknown' } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'halt', deviceId: record.deviceId, impact: 'control',
@@ -3570,7 +4005,7 @@ export function createDebugToolService({
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'halt', operationId: textOf(ctx?.operationId), core: 0,
           changed: reply.value?.changed === true,
           alreadyHalted: reply.value?.alreadyHalted === true,
@@ -3582,24 +4017,21 @@ export function createDebugToolService({
   }
 
   async function actionResume(ctx, params, scope) {
-    const allowed = ['requestId', 'sessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
-    if (textOf(params.requestId) === null) return debugError('invalid_argument', 'resume 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const resumeClosing = closingProblem(record);
     if (resumeClosing !== null) return resumeClosing;
     if (!active) return disabledFailure();
-    const core = params.core === undefined ? 0 : params.core;
-    if (core !== 0) return debugError(core === 1 ? 'unsupported' : 'invalid_argument', 'resume 只支持 CPU0', { stage: 'preflight', details: { reason: 'core-not-examined', core } });
+    const core = debugControlValue('resume', params, 'core');
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
+      return debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } });
     }
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'resume', deviceId: record.deviceId, impact: 'control',
@@ -3628,13 +4060,13 @@ export function createDebugToolService({
             });
           mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId));
           if (hit.reason === 'halted') {
-            return debugError('state_unknown', 'resume 后目标 halted，原因未知', {
+            return debugEnvelopeError('state_unknown', 'resume 后目标 halted，原因未知', {
               stage: 'verify_resume', executed: true, reference: stop.stopId,
               details: { reason: 'halted-unknown', before, pc },
               action: 'resume', changed: true, after: 'halted', stopId: stop.stopId, source: 'real', simulated: false,
             });
           }
-          return debugOk({
+          return debugEnvelopeOk({
             action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
             changed: reply.value?.changed === true,
             alreadyRunning: false,
@@ -3651,7 +4083,7 @@ export function createDebugToolService({
           stopId: record.stop?.stopId ?? null, core: 0, reason: 'resume', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
           changed: reply.value?.changed === true,
           alreadyRunning: reply.value?.alreadyRunning === true,
@@ -3662,41 +4094,29 @@ export function createDebugToolService({
     });
   }
 
-  function parseControlTarget(params, scope, allowed, { verb, requestIdRequired = true } = {}) {
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return { failure: debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } }) };
-    if (requestIdRequired && textOf(params.requestId) === null) {
-      return { failure: debugError('invalid_argument', `${verb} 需要 requestId`, { stage: 'validate', details: { reason: 'request-id-required' } }) };
-    }
+  function parseControlTarget(params, scope, { action, verb } = {}) {
+    const problem = controlProblemOf(params);
+    if (problem !== null) return { failure: problem };
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return { failure: found.failure };
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return { failure: debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } }) };
+    if (sessions.has(record.session.sessionId) === false) return { failure: debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } }) };
     const closing = closingProblem(record);
     if (closing !== null) return { failure: closing };
     if (!active) return { failure: disabledFailure() };
     if (params.runId !== undefined && params.runId !== record.runId) {
-      return { failure: debugError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } }) };
+      return { failure: debugEnvelopeError('stale_session', 'runId 不匹配，旧运行现场已失效', { stage: 'validate', details: { reason: 'run-mismatch', expected: record.runId, received: params.runId } }) };
     }
-    const core = params.core === undefined ? 0 : params.core;
-    if (core !== 0) {
-      return { failure: debugError(core === 1 ? 'unsupported' : 'invalid_argument', `${verb} 只支持 CPU0`, { stage: 'preflight', details: { reason: 'core-not-examined', core } }) };
-    }
+    const core = debugControlValue(action, params, 'core');
     return { record, core };
   }
 
   async function actionReset(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'], { verb: 'reset' });
+    const pre = parseControlTarget(params, scope, { action: 'reset', verb: 'reset' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
-    const resetType = textOf(params.resetType ?? params.type);
-    if (resetType === null || !['halt', 'run', 'init'].includes(resetType)) {
-      return debugError('invalid_argument', 'reset 需要 resetType: halt | run | init', { stage: 'validate', details: { reason: 'reset-type-invalid', resetType } });
-    }
+    const resetType = textOf(debugControlValue('reset', params, 'resetType'));
     const expectedState = params.expectedState === undefined ? null : textOf(params.expectedState);
-    if (expectedState !== null && !['halted', 'running', 'unknown'].includes(expectedState)) {
-      return debugError('invalid_argument', 'expectedState 必须是 halted / running / unknown', { stage: 'validate', details: { reason: 'expected-state-invalid' } });
-    }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'reset', deviceId: record.deviceId, impact: 'reset',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3719,7 +4139,7 @@ export function createDebugToolService({
         try {
           rotation = rotateRun(record, 'reset');
         } catch (error) {
-          return debugError('state_unknown', `reset 后新运行身份创建失败：${error?.message ?? error}`, {
+          return debugEnvelopeError('state_unknown', `reset 后新运行身份创建失败：${error?.message ?? error}`, {
             stage: 'reset', executed: true, reference: textOf(ctx?.operationId),
             details: { reason: 'run-rotate-failed', resetType, before, after },
           });
@@ -3735,7 +4155,7 @@ export function createDebugToolService({
         });
         mark(record, 'debug.control.reset', 'succeeded', textOf(ctx?.operationId));
         if (expectedState !== null && after !== expectedState) {
-          return debugError('state_unknown', `reset 后状态 ${after} 与 expectedState ${expectedState} 不一致`, {
+          return debugEnvelopeError('state_unknown', `reset 后状态 ${after} 与 expectedState ${expectedState} 不一致`, {
             stage: 'verify_reset', executed: true, reference: stop.stopId,
             details: { reason: 'expected-state-mismatch', resetType, before, after, expectedState },
             action: 'reset', resetType, before, after, expectedState, stopId: stop.stopId,
@@ -3745,7 +4165,7 @@ export function createDebugToolService({
             source: 'real', simulated: false,
           });
         }
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'reset', operationId: textOf(ctx?.operationId), resetType, before, after, expectedState,
           pc: value.pc ?? null, stopId: stop.stopId,
           runId: record.runId,
@@ -3764,20 +4184,12 @@ export function createDebugToolService({
   }
 
   async function actionStep(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'], { verb: 'step' });
+    const pre = parseControlTarget(params, scope, { action: 'step', verb: 'step' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
-    const level = textOf(params.level ?? params.stepLevel) ?? 'instruction';
-    if (level === 'source') {
-      return debugError('unsupported', '源码级 step 需要 DWARF 行表，当前未解析；拒绝静默降级为指令级', {
-        stage: 'preflight', executed: false, details: { reason: 'source-level-step-requires-dwarf', level },
-      });
-    }
-    if (level !== 'instruction') {
-      return debugError('invalid_argument', 'level 必须是 instruction 或 source', { stage: 'validate', details: { reason: 'step-level-invalid', level } });
-    }
+    const level = textOf(debugControlValue('step', params, 'level')) ?? 'instruction';
     if (params.stopId !== undefined && params.stopId !== record.stop?.stopId) {
-      return debugError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
+      return debugEnvelopeError('stale_stop', 'stopId 不匹配', { stage: 'validate', details: { reason: 'stop-mismatch', expected: record.stop?.stopId ?? null } });
     }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'step', deviceId: record.deviceId, impact: 'step',
@@ -3803,7 +4215,7 @@ export function createDebugToolService({
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.step', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'step', operationId: textOf(ctx?.operationId), level: 'instruction',
           beforePc: value.beforePc ?? null, afterPc: value.afterPc ?? null, changed: value.changed === true,
           after: 'halted', stopId: stop.stopId, source: 'real', simulated: false,
@@ -3822,19 +4234,14 @@ export function createDebugToolService({
   }
 
   async function actionBreakpointSet(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'], { verb: 'breakpoint_set' });
+    const pre = parseControlTarget(params, scope, { action: 'breakpoint_set', verb: 'breakpoint_set' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const address = textOf(params.address);
-    const length = Number.isInteger(params.length) ? params.length : 4;
+    const length = debugControlValue('breakpoint_set', params, 'length');
     const problem = breakpointAddressProblem(address, length);
-    if (problem !== null) return debugError('invalid_argument', `断点地址无效：${problem}`, { stage: 'validate', details: { reason: 'breakpoint-address-invalid', problem } });
-    const type = textOf(params.type ?? params.kind) ?? 'hw';
-    if (type !== 'hw') {
-      return debugError('unsupported', '只允许硬件断点；软件断点会改写内存数据', {
-        stage: 'preflight', executed: false, details: { reason: 'software-breakpoint-not-allowed', type },
-      });
-    }
+    if (problem !== null) return debugEnvelopeError('invalid_argument', `断点地址无效：${problem}`, { stage: 'validate', details: { reason: 'breakpoint-address-invalid', problem } });
+    const type = textOf(debugControlValue('breakpoint_set', params, 'type')) ?? 'hw';
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3845,10 +4252,10 @@ export function createDebugToolService({
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'breakpoint_set', ...params },
       run: async () => {
         if (record.breakpoints.size >= DEBUG_LIMITS.maxBreakpointsOwned) {
-          return debugError('busy', '自有断点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxBreakpointsOwned } });
+          return debugEnvelopeError('busy', '自有断点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxBreakpointsOwned } });
         }
         if ([...record.breakpoints.values()].some((item) => item.address === address.toLowerCase())) {
-          return debugError('busy', `断点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'breakpoint-exists', address } });
+          return debugEnvelopeError('busy', `断点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'breakpoint-exists', address } });
         }
         const reply = await executeSessionCommand(record, {
           method: 'breakpoint-set', params: { address: address.toLowerCase(), length, type: 'hw' },
@@ -3866,7 +4273,7 @@ export function createDebugToolService({
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.breakpoint_set', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'breakpoint_set', handle, address: address.toLowerCase(), length, type: 'hw', owner,
           slots: { used: record.breakpoints.size, total: 'unknown', observedAccepted: 6 },
           listed: reply.value?.listed ?? null, source: 'real', simulated: false,
@@ -3876,13 +4283,12 @@ export function createDebugToolService({
   }
 
   async function actionBreakpointRemove(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'], { verb: 'breakpoint_remove' });
+    const pre = parseControlTarget(params, scope, { action: 'breakpoint_remove', verb: 'breakpoint_remove' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const handle = textOf(params.handle);
-    if (handle === null) return debugError('invalid_argument', 'breakpoint_remove 需要 handle', { stage: 'validate', details: { reason: 'handle-required' } });
     const owned = record.breakpoints.get(handle) ?? null;
-    if (owned === null) return debugError('invalid_argument', `没有自有断点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
+    if (owned === null) return debugEnvelopeError('invalid_argument', `没有自有断点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'breakpoint', deviceId: record.deviceId, impact: 'breakpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3898,7 +4304,7 @@ export function createDebugToolService({
         });
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'breakpoint', executed: true });
         if (reply.value?.stillListed === true) {
-          return debugError('state_unknown', `断点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
+          return debugEnvelopeError('state_unknown', `断点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
             stage: 'verify_remove', executed: true, details: { reason: 'breakpoint-still-listed', handle, address: owned.address },
           });
         }
@@ -3909,7 +4315,7 @@ export function createDebugToolService({
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.breakpoint_remove', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'breakpoint_remove', handle, address: owned.address, removed: true,
           slots: { used: record.breakpoints.size, total: 'unknown', observedAccepted: 6 },
           source: 'real', simulated: false,
@@ -3919,24 +4325,13 @@ export function createDebugToolService({
   }
 
   async function actionWatchpointSet(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'], { verb: 'watchpoint_set' });
+    const pre = parseControlTarget(params, scope, { action: 'watchpoint_set', verb: 'watchpoint_set' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const address = textOf(params.address);
-    const length = Number.isInteger(params.length) ? params.length : Number.isInteger(params.width) ? params.width : 4;
-    if (typeof address !== 'string' || !/^0x[0-9a-fA-F]+$/.test(address)) {
-      return debugError('invalid_argument', 'watchpoint address 必须是 hex (0x...)', { stage: 'validate', details: { reason: 'watchpoint-address-invalid' } });
-    }
-    if (![1, 2, 4].includes(length)) return debugError('invalid_argument', 'watchpoint length 必须是 1/2/4', { stage: 'validate', details: { reason: 'watchpoint-length-invalid' } });
-    const value = Number.parseInt(address.slice(2), 16);
-    if (!Number.isSafeInteger(value) || value % length !== 0) {
-      return debugError('invalid_argument', `watchpoint address 必须对齐到 ${length}`, { stage: 'validate', details: { reason: 'watchpoint-alignment' } });
-    }
-    let access = textOf(params.access ?? params.type) ?? 'w';
+    const length = debugControlValue('watchpoint_set', params, 'length');
+    let access = textOf(debugControlValue('watchpoint_set', params, 'access')) ?? 'w';
     if (access === 'rw') access = 'a';
-    if (!['r', 'w', 'a'].includes(access)) {
-      return debugError('invalid_argument', 'watchpoint access 必须是 r / w / a', { stage: 'validate', details: { reason: 'watchpoint-access-invalid' } });
-    }
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'watchpoint', deviceId: record.deviceId, impact: 'watchpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -3947,10 +4342,10 @@ export function createDebugToolService({
       action: DEBUG_TOOL_ACTIONS.debug_control, params: { action: 'watchpoint_set', ...params },
       run: async () => {
         if (record.watchpoints.size >= DEBUG_LIMITS.maxWatchpointsOwned) {
-          return debugError('busy', '自有观察点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxWatchpointsOwned } });
+          return debugEnvelopeError('busy', '自有观察点数量达到上限', { stage: 'preflight', details: { reason: 'owned-limit', limit: DEBUG_LIMITS.maxWatchpointsOwned } });
         }
         if ([...record.watchpoints.values()].some((item) => item.address === address.toLowerCase())) {
-          return debugError('busy', `观察点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'watchpoint-exists', address } });
+          return debugEnvelopeError('busy', `观察点 ${address} 已存在`, { stage: 'preflight', details: { reason: 'watchpoint-exists', address } });
         }
         const reply = await executeSessionCommand(record, {
           method: 'watchpoint-set', params: { address: address.toLowerCase(), length, access },
@@ -3968,7 +4363,7 @@ export function createDebugToolService({
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.watchpoint_set', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'watchpoint_set', handle, address: address.toLowerCase(), length, access, owner,
           slots: { used: record.watchpoints.size, total: 'unknown', observedAccepted: 2 },
           listed: reply.value?.listed ?? null, source: 'real', simulated: false,
@@ -3978,13 +4373,12 @@ export function createDebugToolService({
   }
 
   async function actionWatchpointRemove(ctx, params, scope) {
-    const pre = parseControlTarget(params, scope, ['requestId', 'sessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'], { verb: 'watchpoint_remove' });
+    const pre = parseControlTarget(params, scope, { action: 'watchpoint_remove', verb: 'watchpoint_remove' });
     if (pre.failure !== undefined) return pre.failure;
     const record = pre.record;
     const handle = textOf(params.handle);
-    if (handle === null) return debugError('invalid_argument', 'watchpoint_remove 需要 handle', { stage: 'validate', details: { reason: 'handle-required' } });
     const owned = record.watchpoints.get(handle) ?? null;
-    if (owned === null) return debugError('invalid_argument', `没有自有观察点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
+    if (owned === null) return debugEnvelopeError('invalid_argument', `没有自有观察点句柄 ${handle}`, { stage: 'validate', details: { reason: 'handle-not-found', handle } });
     const auth = requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'watchpoint', deviceId: record.deviceId, impact: 'watchpoint',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,
@@ -4000,7 +4394,7 @@ export function createDebugToolService({
         });
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'watchpoint', executed: true });
         if (reply.value?.stillListed === true) {
-          return debugError('state_unknown', `观察点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
+          return debugEnvelopeError('state_unknown', `观察点 ${owned.address} 移除后仍在 OpenOCD 列表中`, {
             stage: 'verify_remove', executed: true, details: { reason: 'watchpoint-still-listed', handle, address: owned.address },
           });
         }
@@ -4011,7 +4405,7 @@ export function createDebugToolService({
           ...grantUsed(auth.grant, params.grantRef),
         });
         mark(record, 'debug.control.watchpoint_remove', 'succeeded', textOf(ctx?.operationId));
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'watchpoint_remove', handle, address: owned.address, removed: true,
           slots: { used: record.watchpoints.size, total: 'unknown', observedAccepted: 2 },
           source: 'real', simulated: false,
@@ -4020,31 +4414,46 @@ export function createDebugToolService({
     });
   }
 
-  function actionControlPlan(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'core', 'include', 'actionName'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+  async function actionControlPlan(ctx, params, scope) {
+    const problem = controlProblemOf(params);
+    if (problem !== null) return problem;
     let record = null;
-    if (params.sessionId !== undefined) {
+    if (params.devSessionId !== undefined) {
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       record = found.record;
     }
-    return debugOk({
+    const actionName = debugControlValue('plan', params, 'actionName');
+    let includePlan = null;
+    if (params.include !== undefined) {
+      if (actionName !== 'capture') {
+        return debugEnvelopeError('invalid_argument', 'include 只适用于 capture 计划', {
+          stage: 'validate', details: { reason: 'include-not-applicable', actionName },
+        });
+      }
+      const normalized = normalizeInclude(params, record);
+      if (normalized.failure !== undefined) return normalized.failure;
+      includePlan = normalized.plan;
+    }
+    const warning = await preflightOnlineWindow(ctx, scope, actionName, DEBUG_CONTROL_ESTIMATED_DURATION_MS[actionName] ?? 0);
+    return debugEnvelopeOk({
       action: 'plan',
       planId: `ctrl-plan-${now()}`,
       executable: false,
       note: 'plan 只计算影响/能力/权限，不触碰硬件；计划号不能替代授权',
+      ...(warning === null ? {} : { warning, warnings: [warning] }),
+      actionName,
       session: record === null ? null : { sessionId: record.session.sessionId, generation: record.generation, runId: record.runId },
+      include: includePlan,
       impact: {
-        changesExecution: params.actionName === 'capture' || params.actionName === undefined ? 'halt-then-resume-if-running' : String(params.actionName),
+        changesExecution: actionName === 'capture' ? 'halt-then-resume-if-running' : actionName,
         writesMemory: false,
         writesFlash: false,
         affectsOtherCore: false,
         pauseBudgetMs: DEBUG_LIMITS.pauseBudgetDefaultMs,
       },
       required: {
-        authorization: params.actionName === 'capture'
+        authorization: actionName === 'capture'
           ? 'grantRef action=capture'
           : 'grantRef action=<control verb> for state-changing actions',
         capabilities: ['cpu0 examined', 'target state readable'],
@@ -4110,18 +4519,13 @@ export function createDebugToolService({
 
   async function actionTrace(ctx, params, scope) {
     const action = params.action;
-    const startKeys = ['action', 'requestId', 'sessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs', 'grantRef'];
-    const readKeys = ['action', 'traceId', 'after', 'limit'];
-    const statusKeys = ['action', 'traceId'];
-    const allowed = action === 'start' ? startKeys : action === 'read' ? readKeys : statusKeys;
-    const unknown = unknownKeyProblem(params, allowed.slice(1));
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_trace', params);
+    if (problem !== null) return problem;
     if (action === 'start') {
-      if (textOf(params.requestId) === null) return debugError('invalid_argument', 'trace.start 需要 requestId', { stage: 'validate', details: { reason: 'request-id-required' } });
       const found = recordOf(params, scope);
       if (found.failure !== undefined) return found.failure;
       const record = found.record;
-      if (!sessions.has(record.session.sessionId)) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+      if (!sessions.has(record.session.sessionId)) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
       const traceClosing = closingProblem(record);
       if (traceClosing !== null) return traceClosing;
       if (!active) return disabledFailure();
@@ -4141,31 +4545,31 @@ export function createDebugToolService({
       });
     }
     const traceId = textOf(params.traceId);
-    if (traceId === null) return debugError('invalid_argument', `${action} 需要 traceId`, { stage: 'validate', details: { reason: 'trace-id-required' } });
+    if (traceId === null) return debugEnvelopeError('invalid_argument', `${action} 需要 traceId`, { stage: 'validate', details: { reason: 'trace-id-required' } });
     const trace = traces.get(traceId) ?? null;
-    if (trace === null) return debugError('expired', `没有 trace ${traceId}`, { stage: 'validate', details: { reason: 'trace-not-found' } });
-    if (trace.projectKey !== scope.projectKey) return debugError('permission_denied', 'trace 不属于当前项目', { stage: 'authorize', details: { reason: 'trace-project-mismatch' } });
-    if (action === 'status') return debugOk({ action: 'status', ...traceStatusValue(trace) });
+    if (trace === null) return debugEnvelopeError('expired', `没有 trace ${traceId}`, { stage: 'validate', details: { reason: 'trace-not-found' } });
+    if (trace.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', 'trace 不属于当前项目', { stage: 'authorize', details: { reason: 'trace-project-mismatch' } });
+    if (action === 'status') return debugEnvelopeOk({ action: 'status', ...traceStatusValue(trace) });
     if (action === 'stop') {
       const alreadyStopped = trace.state !== 'running';
       stopTrace(trace, 'caller');
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_trace, 'succeeded', null, {
         sessionId: trace.sessionId, runId: trace.runId, reason: 'trace-stop', stage: 'stop',
       });
-      return debugOk({ action: 'stop', alreadyStopped, ...traceStatusValue(trace) });
+      return debugEnvelopeOk({ action: 'stop', alreadyStopped, ...traceStatusValue(trace) });
     }
     if (action === 'read') {
       const after = Number.isInteger(params.after) ? params.after : 0;
-      if (after < 0) return debugError('invalid_argument', 'after 必须是非负整数', { stage: 'validate', details: { reason: 'cursor-invalid' } });
+      if (after < 0) return debugEnvelopeError('invalid_argument', 'after 必须是非负整数', { stage: 'validate', details: { reason: 'cursor-invalid' } });
       const limit = Number.isInteger(params.limit) ? params.limit : 128;
-      if (limit < 1 || limit > DEBUG_LIMITS.maxTraceRead) return debugError('invalid_argument', `limit 必须是 1–${DEBUG_LIMITS.maxTraceRead}`, { stage: 'validate', details: { reason: 'limit-invalid' } });
+      if (limit < 1 || limit > DEBUG_LIMITS.maxTraceRead) return debugEnvelopeError('invalid_argument', `limit 必须是 1–${DEBUG_LIMITS.maxTraceRead}`, { stage: 'validate', details: { reason: 'limit-invalid' } });
       const from = trace.events.length > 0 ? trace.events[0].seq : trace.nextSeq + 1;
       const to = trace.events.length > 0 ? trace.events[trace.events.length - 1].seq : trace.nextSeq;
       const events = trace.events.filter((event) => event.seq > after).slice(0, limit);
       const gaps = after < from - 1
         ? [{ from: after + 1, to: from - 1, reason: 'buffer-overwrite' }]
         : [];
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'read',
         traceId,
         state: trace.state,
@@ -4182,36 +4586,36 @@ export function createDebugToolService({
         lost: { bufferOverwrite: trace.overwritten, sourceLost: trace.sourceLost === true ? true : 'unknown', filtered: trace.filtered },
       });
     }
-    return debugError('invalid_argument', `未知 trace 动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
+    return debugEnvelopeError('invalid_argument', `未知 trace 动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
   }
 
   async function startTraceNow(ctx, params, scope, record, auth) {
     const source = textOf(params.source) ?? 'serial_event';
     if (source !== 'serial_event') {
-      return debugError('unsupported', `trace 来源 ${source} 不可用`, {
+      return debugEnvelopeError('unsupported', `trace 来源 ${source} 不可用`, {
         stage: 'preflight',
         executed: false,
         details: { reason: 'trace-source-unavailable', source, supported: ['serial_event'], capabilities: traceSourceTable() },
       });
     }
     if (params.intervalMs !== undefined) {
-      return debugError('unsupported', 'serial_event 是推事件源，不支持采样间隔', {
+      return debugEnvelopeError('unsupported', 'serial_event 是推事件源，不支持采样间隔', {
         stage: 'preflight', executed: false, details: { reason: 'sampling-not-supported', source },
       });
     }
     if (serial === null || typeof serial.listSessions !== 'function' || typeof serial.subscribe !== 'function') {
-      return debugError('unsupported', '串口事件源未装配', { stage: 'preflight', executed: false, details: { reason: 'serial-source-unavailable' } });
+      return debugEnvelopeError('unsupported', '串口事件源未装配', { stage: 'preflight', executed: false, details: { reason: 'serial-source-unavailable' } });
     }
     const streamRef = textOf(params.streamRef);
-    if (streamRef === null) return debugError('invalid_argument', 'trace.start 需要 streamRef', { stage: 'validate', details: { reason: 'stream-ref-required' } });
+    if (streamRef === null) return debugEnvelopeError('invalid_argument', 'trace.start 需要 streamRef', { stage: 'validate', details: { reason: 'stream-ref-required' } });
     const sessionsList = serial.listSessions({ scope }) ?? [];
     const serialSession = sessionsList.find((entry) => entry.id === streamRef) ?? null;
     if (serialSession === null) {
-      return debugError('disconnected', `串口流 ${streamRef} 不在当前项目`, { stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef } });
+      return debugEnvelopeError('disconnected', `串口流 ${streamRef} 不在当前项目`, { stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef } });
     }
     const sourceKey = `${scope.projectKey}\u0000${streamRef}`;
     if (sourceTraces.has(sourceKey)) {
-      return debugError('busy', '该串口流已有活动 trace；一个来源只允许一个生产者', {
+      return debugEnvelopeError('busy', '该串口流已有活动 trace；一个来源只允许一个生产者', {
         stage: 'preflight', executed: false, retryable: true,
         details: { reason: 'source-busy', traceId: sourceTraces.get(sourceKey) },
       });
@@ -4220,7 +4624,7 @@ export function createDebugToolService({
     const activeForSession = [...traces.values()]
       .filter((entry) => entry.sessionId === record.session.sessionId && entry.state === 'running').length;
     if (activeForSession >= DEBUG_LIMITS.maxTracesPerSession) {
-      return debugError('busy', `单会话最多允许 ${DEBUG_LIMITS.maxTracesPerSession} 个活动 trace`, {
+      return debugEnvelopeError('busy', `单会话最多允许 ${DEBUG_LIMITS.maxTracesPerSession} 个活动 trace`, {
         stage: 'preflight', executed: false, retryable: true,
         details: {
           reason: 'trace-limit',
@@ -4232,11 +4636,11 @@ export function createDebugToolService({
     }
     const maxEvents = Number.isInteger(params.maxEvents) ? params.maxEvents : 256;
     if (maxEvents < 4 || maxEvents > DEBUG_LIMITS.maxTraceEvents) {
-      return debugError('invalid_argument', `maxEvents 必须是 4–${DEBUG_LIMITS.maxTraceEvents}`, { stage: 'validate', details: { reason: 'trace-capacity' } });
+      return debugEnvelopeError('invalid_argument', `maxEvents 必须是 4–${DEBUG_LIMITS.maxTraceEvents}`, { stage: 'validate', details: { reason: 'trace-capacity' } });
     }
     const durationMs = Number.isInteger(params.durationMs) ? params.durationMs : DEBUG_LIMITS.traceDurationDefaultMs;
     if (durationMs < 1_000 || durationMs > DEBUG_LIMITS.traceDurationMaxMs) {
-      return debugError('invalid_argument', `durationMs 必须是 1000–${DEBUG_LIMITS.traceDurationMaxMs}`, { stage: 'validate', details: { reason: 'trace-duration' } });
+      return debugEnvelopeError('invalid_argument', `durationMs 必须是 1000–${DEBUG_LIMITS.traceDurationMaxMs}`, { stage: 'validate', details: { reason: 'trace-duration' } });
     }
     const filter = isPlainObject(params.filter) && typeof params.filter.contains === 'string'
       ? { contains: params.filter.contains.slice(0, 128) }
@@ -4273,10 +4677,15 @@ export function createDebugToolService({
     traces.set(trace.traceId, trace);
     sourceTraces.set(sourceKey, trace.traceId);
     try {
+      const serialStream = typeof serial.serialStreamDescriptor === 'function'
+        ? serial.serialStreamDescriptor({ streamRef, scope })
+        : null;
       const source = createSerialEventSource({
         serial,
         scope,
         streamRef,
+        generation: serialStream?.generation ?? null,
+        channelId: serialStream?.channelId ?? null,
         onEvent: (line) => {
           if (trace.state !== 'running') return;
           const text = typeof line?.text === 'string' ? line.text : String(line?.text ?? '');
@@ -4307,7 +4716,7 @@ export function createDebugToolService({
     } catch (error) {
       sourceTraces.delete(sourceKey);
       traces.delete(trace.traceId);
-      return debugError('disconnected', `订阅串口流失败：${error?.message ?? error}`, { stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef } });
+      return debugEnvelopeError('disconnected', `订阅串口流失败：${error?.message ?? error}`, { stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef } });
     }
     trace.timer = setTimeout(() => stopTrace(trace, 'duration'), durationMs);
     if (typeof trace.timer?.unref === 'function') trace.timer.unref();
@@ -4319,7 +4728,7 @@ export function createDebugToolService({
     mark(record, 'debug.trace.start', 'running', textOf(ctx?.operationId), {
       traceId: trace.traceId, streamRef, source: 'serial_event',
     });
-    return debugOk({ action: 'start', ...traceStatusValue(trace) });
+    return debugEnvelopeOk({ action: 'start', ...traceStatusValue(trace) });
   }
 
   /* ───────────────────────── debug_experiment ───────────────────────── */
@@ -4619,33 +5028,32 @@ export function createDebugToolService({
   }
 
   async function actionExperimentPlan(ctx, params, scope) {
-    const allowed = ['sessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_experiment', { action: 'plan', ...params });
+    if (problem !== null) return problem;
     const found = recordOf(params, scope);
     if (found.failure !== undefined) return found.failure;
     const record = found.record;
-    if (sessions.has(record.session.sessionId) === false) return debugError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
+    if (sessions.has(record.session.sessionId) === false) return debugEnvelopeError('stale_session', '会话已关闭', { stage: 'validate', details: { reason: 'session-closed' } });
     const planClosing = closingProblem(record);
     if (planClosing !== null) return planClosing;
     if (!active) return disabledFailure();
     const trigger = isPlainObject(params.trigger) ? params.trigger : null;
     if (trigger === null || typeof trigger.source !== 'string' || typeof trigger.streamRef !== 'string') {
-      return debugError('invalid_argument', 'trigger 需要 source/streamRef', { stage: 'validate', details: { reason: 'trigger-shape' } });
+      return debugEnvelopeError('invalid_argument', 'trigger 需要 source/streamRef', { stage: 'validate', details: { reason: 'trigger-shape' } });
     }
     if (trigger.source !== 'serial_event') {
-      return debugError('unsupported', `实验触发源 ${trigger.source} 不可用`, { stage: 'preflight', details: { reason: 'trigger-source-unavailable', supported: ['serial_event'] } });
+      return debugEnvelopeError('unsupported', `实验触发源 ${trigger.source} 不可用`, { stage: 'preflight', details: { reason: 'trigger-source-unavailable', supported: ['serial_event'] } });
     }
     if (typeof trigger.contains !== 'string' || trigger.contains === '' || trigger.contains.length > 128) {
-      return debugError('invalid_argument', 'trigger.contains 必须是 1–128 字符', { stage: 'validate', details: { reason: 'trigger-contains' } });
+      return debugEnvelopeError('invalid_argument', 'trigger.contains 必须是 1–128 字符', { stage: 'validate', details: { reason: 'trigger-contains' } });
     }
     const collect = Array.isArray(params.collect) ? params.collect : null;
     if (collect === null || collect.length === 0) {
-      return debugError('invalid_argument', 'collect 必须是非空数组', { stage: 'validate', details: { reason: 'collect-required' } });
+      return debugEnvelopeError('invalid_argument', 'collect 必须是非空数组', { stage: 'validate', details: { reason: 'collect-required' } });
     }
     for (const item of collect) {
       if (!isPlainObject(item) || typeof item.kind !== 'string') {
-        return debugError('invalid_argument', 'collect 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'collect-shape' } });
+        return debugEnvelopeError('invalid_argument', 'collect 项必须是带 kind 的对象', { stage: 'validate', details: { reason: 'collect-shape' } });
       }
       if (item.kind === 'event_interval_ms') continue;
       if (item.kind === 'capture' || item.kind === 'snapshot') {
@@ -4662,7 +5070,7 @@ export function createDebugToolService({
             ...textOf(params.grantRef) === null ? {} : { grantId: textOf(params.grantRef) },
             grantResult: evaluation.reason,
           });
-          return debugError('permission_denied', '实验夹带 capture/snapshot 需要覆盖 capture 的 grantRef', {
+          return debugEnvelopeError('permission_denied', '实验夹带 capture/snapshot 需要覆盖 capture 的 grantRef', {
             stage: 'authorize',
             executed: false,
             details: { reason: evaluation.reason, kind: item.kind },
@@ -4670,7 +5078,7 @@ export function createDebugToolService({
         }
         continue;
       }
-      return debugError('unsupported', `不支持的采集项 ${item.kind}；不允许任意脚本或递归实验`, {
+      return debugEnvelopeError('unsupported', `不支持的采集项 ${item.kind}；不允许任意脚本或递归实验`, {
         stage: 'preflight', executed: false, details: { reason: 'collect-kind-unsupported', kind: item.kind },
       });
     }
@@ -4678,14 +5086,14 @@ export function createDebugToolService({
     if (compare === null || compare.metric !== 'event_interval_ms'
       || !['gt', 'gte', 'lt', 'lte', 'eq'].includes(compare.op)
       || !Number.isFinite(compare.threshold)) {
-      return debugError('invalid_argument', 'compare 需要 metric:event_interval_ms、op 与数值 threshold', { stage: 'validate', details: { reason: 'compare-shape' } });
+      return debugEnvelopeError('invalid_argument', 'compare 需要 metric:event_interval_ms、op 与数值 threshold', { stage: 'validate', details: { reason: 'compare-shape' } });
     }
     const repeat = Number.isInteger(params.repeat) ? params.repeat : 5;
-    if (repeat < 1 || repeat > 100) return debugError('invalid_argument', 'repeat 必须是 1–100', { stage: 'validate', details: { reason: 'repeat-range' } });
+    if (repeat < 1 || repeat > 100) return debugEnvelopeError('invalid_argument', 'repeat 必须是 1–100', { stage: 'validate', details: { reason: 'repeat-range' } });
     const timeoutMs = Number.isInteger(params.timeoutMs) ? params.timeoutMs : 30_000;
-    if (timeoutMs < 1_000 || timeoutMs > 600_000) return debugError('invalid_argument', 'timeoutMs 必须是 1000–600000', { stage: 'validate', details: { reason: 'timeout-range' } });
+    if (timeoutMs < 1_000 || timeoutMs > 600_000) return debugEnvelopeError('invalid_argument', 'timeoutMs 必须是 1000–600000', { stage: 'validate', details: { reason: 'timeout-range' } });
     const onGap = params.onGap ?? 'invalidate';
-    if (!['invalidate', 'fail'].includes(onGap)) return debugError('invalid_argument', 'onGap 必须是 invalidate / fail', { stage: 'validate', details: { reason: 'on-gap-invalid' } });
+    if (!['invalidate', 'fail'].includes(onGap)) return debugEnvelopeError('invalid_argument', 'onGap 必须是 invalidate / fail', { stage: 'validate', details: { reason: 'on-gap-invalid' } });
     const missingConditions = [];
     if (serial === null || typeof serial.listSessions !== 'function') {
       missingConditions.push('serial-event-source-unavailable');
@@ -4695,7 +5103,7 @@ export function createDebugToolService({
     }
     const gapThresholdMs = Number.isFinite(trigger.gapThresholdMs) ? trigger.gapThresholdMs : null;
     if (gapThresholdMs !== null && (gapThresholdMs < 1 || gapThresholdMs > 600_000)) {
-      return debugError('invalid_argument', 'trigger.gapThresholdMs 必须是 1–600000', { stage: 'validate', details: { reason: 'gap-threshold-range' } });
+      return debugEnvelopeError('invalid_argument', 'trigger.gapThresholdMs 必须是 1–600000', { stage: 'validate', details: { reason: 'gap-threshold-range' } });
     }
     const normalized = {
       sessionId: record.session.sessionId,
@@ -4733,36 +5141,33 @@ export function createDebugToolService({
       sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
       reason: 'experiment-plan', stage: 'plan',
     });
-    return debugOk({ action: 'plan', ...planValue(plan) });
+    return debugEnvelopeOk({ action: 'plan', ...planValue(plan) });
   }
 
   async function actionExperiment(ctx, params, scope) {
     const action = params.action;
     if (action === 'plan') return actionExperimentPlan(ctx, params, scope);
-    const allowed = action === 'start'
-      ? ['planId', 'sessionId', 'generation', 'grantRef', 'requestId']
-      : action === 'result'
-        ? ['experimentId', 'planId']
-        : ['planId', 'experimentId'];
-    const unknown = unknownKeyProblem(params, allowed);
-    if (unknown !== null) return debugError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    const problem = fiveToolProblemOf('debug_experiment', params);
+    if (problem !== null) return problem;
+    if (action === 'start' && textOf(params.planId) === null) {
+      return debugEnvelopeError('invalid_argument', 'start 需要 planId/experimentId', { stage: 'validate', details: { reason: 'plan-id-required' } });
+    }
     const idParam = textOf(params.experimentId ?? params.planId);
-    if (idParam === null) return debugError('invalid_argument', `${action} 需要 planId/experimentId`, { stage: 'validate', details: { reason: 'plan-id-required' } });
     const existingExperiment = experiments.get(idParam)
       ?? [...experiments.values()].find((entry) => entry.planId === idParam) ?? null;
     const planId = existingExperiment?.planId ?? idParam;
     const plan = plans.get(planId) ?? null;
-    if (plan === null) return debugError('expired', `没有计划 ${planId}`, { stage: 'validate', details: { reason: 'plan-not-found' } });
-    if (plan.projectKey !== scope.projectKey) return debugError('permission_denied', '计划不属于当前项目', { stage: 'authorize', details: { reason: 'plan-project-mismatch' } });
+    if (plan === null) return debugEnvelopeError('expired', `没有计划 ${planId}`, { stage: 'validate', details: { reason: 'plan-not-found' } });
+    if (plan.projectKey !== scope.projectKey) return debugEnvelopeError('permission_denied', '计划不属于当前项目', { stage: 'authorize', details: { reason: 'plan-project-mismatch' } });
 
     if (action === 'start') {
       if (planExpired(plan)) {
         plan.state = 'expired';
-        return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
+        return debugEnvelopeError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
       }
       const startRequestId = textOf(params.requestId);
       if (startRequestId === null) {
-        return debugError('invalid_argument', 'experiment.start 需要 requestId', {
+        return debugEnvelopeError('invalid_argument', 'experiment.start 需要 requestId', {
           stage: 'validate', details: { reason: 'request-id-required', action: 'experiment.start' },
         });
       }
@@ -4787,7 +5192,7 @@ export function createDebugToolService({
       if (existingExperiment !== null) {
         const alreadyTerminal = ['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state);
         const result = alreadyTerminal ? existingExperiment.result : cancelExperiment(existingExperiment, 'caller');
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'cancel', planId, experimentId: existingExperiment.experimentId,
           state: result?.state ?? existingExperiment.state,
           terminal: existingExperiment.cleaning !== true,
@@ -4803,11 +5208,11 @@ export function createDebugToolService({
       const already = plan.state === 'cancelled';
       plan.state = 'cancelled';
       plan.cancelledAt = now();
-      return debugOk({ action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false, alreadyCancelled: already, noNextRound: true });
+      return debugEnvelopeOk({ action: 'cancel', planId, state: 'cancelled', terminal: true, cleaning: false, alreadyCancelled: already, noNextRound: true });
     }
     if (action === 'status') {
       if (existingExperiment !== null) {
-        return debugOk({
+        return debugEnvelopeOk({
           action: 'status', planId, experimentId: existingExperiment.experimentId,
           state: existingExperiment.state, cleaning: existingExperiment.cleaning === true,
           cleanup: existingExperiment.cleanup ?? { ok: true, unsubscribeError: null, retained: false },
@@ -4821,7 +5226,7 @@ export function createDebugToolService({
           result: isTerminalExperiment(existingExperiment) ? existingExperiment.result : null,
         });
       }
-      return debugOk({
+      return debugEnvelopeOk({
         action: 'status', ...planValue(plan),
         progress: { triggered: 0, events: 0, validSamples: 0, invalidSamples: 0, remainingBudgetMs: plan.normalized.timeoutMs },
         cleaning: false,
@@ -4829,18 +5234,18 @@ export function createDebugToolService({
     }
     if (action === 'result') {
       if (existingExperiment === null) {
-        return debugError('unsupported', '实验尚未运行，不能给出结果', {
+        return debugEnvelopeError('unsupported', '实验尚未运行，不能给出结果', {
           stage: 'preflight', executed: false, reference: planId,
           details: { reason: 'experiment-not-run', noSamples: true },
         });
       }
       if (!['completed', 'timed_out', 'cancelled', 'failed'].includes(existingExperiment.state)) {
-        return debugError('busy', '实验仍在运行，结果尚未确定', {
+        return debugEnvelopeError('busy', '实验仍在运行，结果尚未确定', {
           stage: 'operation', executed: false, retryable: true, reference: existingExperiment.experimentId,
           details: { reason: 'experiment-running', state: existingExperiment.state },
         });
       }
-      return debugOk({ action: 'result', planId, result: existingExperiment.result });
+      return debugEnvelopeOk({ action: 'result', planId, result: existingExperiment.result });
     }
 
   }
@@ -4848,24 +5253,24 @@ export function createDebugToolService({
   async function experimentStartNow(ctx, params, scope, plan, planId, auth) {
     if (planExpired(plan)) {
       plan.state = 'expired';
-      return debugError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
+      return debugEnvelopeError('expired', '计划已过期，请重新 plan', { stage: 'validate', executed: false, reference: planId, details: { reason: 'plan-expired', expiresAt: plan.expiresAt } });
     }
     if (!active) return disabledFailure();
     if (!sessions.has(plan.normalized.sessionId)) {
-      return debugError('stale_session', '计划绑定的会话已关闭', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
+      return debugEnvelopeError('stale_session', '计划绑定的会话已关闭', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
     }
-    if (plan.normalized.sessionId !== textOf(params.sessionId) || plan.normalized.generation !== params.generation) {
-      return debugError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
+    if (plan.normalized.sessionId !== textOf(params.devSessionId) || plan.normalized.generation !== params.generation) {
+      return debugEnvelopeError('stale_session', '计划绑定的会话/代次与本次 start 不一致', { stage: 'validate', executed: false, details: { reason: 'plan-binding-mismatch' } });
     }
     const planRecord = sessions.get(plan.normalized.sessionId) ?? null;
     if (planRecord === null) {
-      return debugError('stale_session', '计划绑定的会话不可用', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
+      return debugEnvelopeError('stale_session', '计划绑定的会话不可用', { stage: 'validate', executed: false, details: { reason: 'session-closed' } });
     }
     const experimentClosing = closingProblem(planRecord);
     if (experimentClosing !== null) return experimentClosing;
     // S3：执行前复核 plan.runId 与当前运行；reset/固件变化后的旧计划直接 stale。
     if (plan.normalized.runId !== planRecord.runId || plan.state === 'stale') {
-      return debugError('stale_session', '计划绑定的运行已失效（reset/新运行），请重新 plan', {
+      return debugEnvelopeError('stale_session', '计划绑定的运行已失效（reset/新运行），请重新 plan', {
         stage: 'validate', executed: false, reference: planId,
         details: {
           reason: 'run-mismatch', expected: planRecord.runId, planRunId: plan.normalized.runId,
@@ -4874,21 +5279,21 @@ export function createDebugToolService({
       });
     }
     if (plan.state !== 'planned' || plan.experimentId !== undefined) {
-      return debugError('busy', '计划已经启动或终止；每次运行使用新计划', { stage: 'preflight', executed: false, details: { reason: 'plan-consumed', state: plan.state } });
+      return debugEnvelopeError('busy', '计划已经启动或终止；每次运行使用新计划', { stage: 'preflight', executed: false, details: { reason: 'plan-consumed', state: plan.state } });
     }
     if (plan.expectedInterventions.includes('capture')) {
-      return debugError('unsupported', '实验的 capture 采集尚未实现；事件间隔采集可用', {
+      return debugEnvelopeError('unsupported', '实验的 capture 采集尚未实现；事件间隔采集可用', {
         stage: 'preflight', executed: false, reference: planId,
         details: { reason: 'capture-collect-not-implemented', collect: plan.normalized.collect },
       });
     }
     const planDevice = recordDeviceOf(plan);
     if (serial === null || typeof serial.listSessions !== 'function' || typeof serial.subscribe !== 'function') {
-      return debugError('unsupported', 'serial_event 来源未装配', { stage: 'preflight', executed: false, details: { reason: 'experiment-source-unavailable' } });
+      return debugEnvelopeError('unsupported', 'serial_event 来源未装配', { stage: 'preflight', executed: false, details: { reason: 'experiment-source-unavailable' } });
     }
     const streams = serial.listSessions({ scope }) ?? [];
     if (!streams.some((entry) => entry.id === plan.normalized.trigger.streamRef)) {
-      return debugError('disconnected', `串口流 ${plan.normalized.trigger.streamRef} 不在当前项目`, {
+      return debugEnvelopeError('disconnected', `串口流 ${plan.normalized.trigger.streamRef} 不在当前项目`, {
         stage: 'preflight', executed: false, details: { reason: 'stream-not-found', streamRef: plan.normalized.trigger.streamRef },
       });
     }
@@ -4934,10 +5339,15 @@ export function createDebugToolService({
       operationId: textOf(ctx?.operationId),
     };
     try {
+      const serialStream = typeof serial.serialStreamDescriptor === 'function'
+        ? serial.serialStreamDescriptor({ streamRef: plan.normalized.trigger.streamRef, scope })
+        : null;
       const source = createSerialEventSource({
         serial,
         scope,
         streamRef: plan.normalized.trigger.streamRef,
+        generation: serialStream?.generation ?? null,
+        channelId: serialStream?.channelId ?? null,
         onSnapshot: (frame) => {
           let cursor = 0;
           for (const line of Array.isArray(frame?.lines) ? frame.lines : []) {
@@ -4953,7 +5363,7 @@ export function createDebugToolService({
       });
       experiment.unsubscribe = () => source.close();
     } catch (error) {
-      return debugError('disconnected', `实验订阅串口流失败：${error?.message ?? error}`, {
+      return debugEnvelopeError('disconnected', `实验订阅串口流失败：${error?.message ?? error}`, {
         stage: 'subscribe', executed: false, details: { reason: 'subscribe-failed', streamRef: plan.normalized.trigger.streamRef },
       });
     }
@@ -4969,7 +5379,7 @@ export function createDebugToolService({
       ...grantUsed(auth.grant, params.grantRef),
     });
     if (record !== null) mark(record, 'debug.experiment', 'armed', textOf(ctx?.operationId));
-    return debugOk({
+    return debugEnvelopeOk({
       action: 'start', experimentId: experiment.experimentId, planId: plan.planId,
       state: experiment.state, fingerprint: plan.fingerprint, planFingerprint: plan.fingerprint,
       startCursor: experiment.startCursor,
@@ -4993,12 +5403,12 @@ export function createDebugToolService({
     const source = isPlainObject(params) ? params : {};
     const toolEntry = Object.entries(DEBUG_TOOL_ACTIONS).find(([, value]) => value === action) ?? null;
     if (toolEntry === null) {
-      return debugError('invalid_argument', `未知调试动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unknown' } });
+      return debugEnvelopeError('invalid_argument', `未知调试动作 ${String(action)}`, { stage: 'validate', details: { reason: 'action-unknown' } });
     }
     const [toolName] = toolEntry;
     const verb = textOf(source.action);
     if (verb === null || !DEBUG_ACTIONS[toolName].includes(verb)) {
-      return debugError('invalid_argument', `${toolName} 的动作必须是 ${DEBUG_ACTIONS[toolName].join(' / ')} 之一`, {
+      return debugEnvelopeError('invalid_argument', `${toolName} 的动作必须是 ${DEBUG_ACTIONS[toolName].join(' / ')} 之一`, {
         stage: 'validate',
         details: { reason: 'tool-action-invalid', action: source.action ?? null },
       });
@@ -5020,7 +5430,7 @@ export function createDebugToolService({
         case 'debug_inspect':
           return await actionInspectRead(ctx, source, scoped.scope);
         case 'debug_control':
-          if (verb === 'plan') return actionControlPlan(ctx, source, scoped.scope);
+          if (verb === 'plan') return await actionControlPlan(ctx, source, scoped.scope);
           if (verb === 'capture') return await actionCapture(ctx, source, scoped.scope);
           if (verb === 'halt') return await actionHalt(ctx, source, scoped.scope);
           if (verb === 'resume') return await actionResume(ctx, source, scoped.scope);
@@ -5030,7 +5440,7 @@ export function createDebugToolService({
           if (verb === 'breakpoint_remove') return await actionBreakpointRemove(ctx, source, scoped.scope);
           if (verb === 'watchpoint_set') return await actionWatchpointSet(ctx, source, scoped.scope);
           if (verb === 'watchpoint_remove') return await actionWatchpointRemove(ctx, source, scoped.scope);
-          return debugError('unsupported', `未知控制动作 ${verb}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
+          return debugEnvelopeError('unsupported', `未知控制动作 ${verb}`, { stage: 'validate', details: { reason: 'action-unsupported' } });
         case 'debug_trace':
           return await actionTrace(ctx, source, scoped.scope);
         default:
@@ -5038,7 +5448,7 @@ export function createDebugToolService({
       }
     } catch (error) {
       recordAudit(ctx, action, 'failed', 'state_unknown', { reason: 'unhandled', stage: 'operation' });
-      return debugError('state_unknown', `调试服务内部异常：${error?.message ?? error}`, {
+      return debugEnvelopeError('state_unknown', `调试服务内部异常：${error?.message ?? error}`, {
         stage: 'operation',
         executed: true,
         details: { reason: 'unhandled', cause: error instanceof Error ? error.name : 'unknown' },
@@ -5701,6 +6111,7 @@ export function createDebugToolService({
     experiments.clear();
     snapshots.clear();
     closedSessions.clear();
+    for (const devSessionId of [...registeredDebugChannels]) unregisterDebugChannel(devSessionId);
     // 未确认/部分/恢复失败台账跨重启保留：只把本实例仍在途项降级为 unknown，不删除未决项。
     for (const [key, entry] of [...ledgerEntries.entries()]) {
       if (entry.state === 'running') {

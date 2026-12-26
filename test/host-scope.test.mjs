@@ -8,7 +8,7 @@ import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
 import { createHostServer } from '../host/host-server.js';
 import { ENDPOINTS, SCOPE_REQUIRED_CODE, TOKEN_HEADER } from '../host/protocol.js';
 import { createActionDispatcher } from '../host/actions.js';
-import { SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter } from '../host/log-archive.js';
 
 /**
  * U7 契约 §4.1 K3 + §9.1 第 12 条：payload 里的 `scope`/`projectKey` **只是提示**。
@@ -391,7 +391,7 @@ const callPrune = (dispatcher, token, params) => dispatcher.dispatch(
 test('scope 3: logs.prune cannot cross projects', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-prune-'));
   try {
-    const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => PRUNE_NOW, compressOnClose: false });
     const ownDir = await seedPrunableDir(archive, { projectKey: 'C:/work/a', sessionId: 'serial-log-a' });
     const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
     const { registry, token } = registered('C:/work/a', 'cli');
@@ -425,28 +425,29 @@ test('scope 3: logs.prune cannot cross projects', async () => {
   }
 });
 
-test('scope 4: root token without projectKey prunes uncategorized only, other project dirs untouched', async () => {
+test('scope 4: root token must pass an explicit projectKey; missing/blank/uncategorized are rejected', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'dsh-u18-scope-root-'));
   try {
-    const archive = new SerialLogArchive({ directory, now: () => PRUNE_NOW, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => PRUNE_NOW, compressOnClose: false });
     const uncategorizedDir = await seedPrunableDir(archive, { projectKey: 'uncategorized', sessionId: 'serial-log-u' });
     const otherDir = await seedPrunableDir(archive, { projectKey: 'C:/work/b', sessionId: 'serial-log-b' });
     const { registry } = registered('C:/work/a');
     const rootTokenValue = registry.rootToken;
     const dispatcher = pruneDispatcher(archive, registry);
 
-    // 缺省 / null / 空串 / 纯空白都是「没给」（§4.4 E v4-D 写死）：都落 uncategorized，都不是参数错。
+    // D9：root（非 MCP）也须显式给真实项目键；缺省/null/空串/纯空白/uncategorized 全是参数错，且一个目录都不动。
     for (const params of [
       { days: 3 },
       { days: 3, projectKey: null },
       { days: 3, projectKey: '' },
       { days: 3, projectKey: '   ' },
+      { days: 3, projectKey: 'uncategorized' },
     ]) {
       const result = await callPrune(dispatcher, rootTokenValue, params);
-      assert.equal(result.ok, true, `${JSON.stringify(params)} 必须成功，实际 ${JSON.stringify(result.error)}`);
-      assert.equal(result.value.dryRun, false);
+      assert.equal(result.ok, false, `${JSON.stringify(params)} 必须被拒`);
+      assert.equal(result.error.code, 'session/validation-failed', JSON.stringify(result.error));
     }
-    assert.equal(existsSync(uncategorizedDir), false, 'uncategorized 的超期目录要删');
+    assert.equal(existsSync(uncategorizedDir), true, 'uncategorized 不再作为桶被清理');
     assert.equal(existsSync(otherDir), true, '缺省 projectKey 绝不升成 global：别的项目一个目录都不动');
 
     // 壳要清别的项目必须**显式**传 projectKey，一次只清一个项目——没有"清全部"的路径。
@@ -454,6 +455,7 @@ test('scope 4: root token without projectKey prunes uncategorized only, other pr
     assert.equal(explicit.ok, true, JSON.stringify(explicit.error));
     assert.equal(explicit.value.deleted, 1);
     assert.equal(existsSync(otherDir), false, '显式指定才清那一个项目');
+    assert.equal(existsSync(uncategorizedDir), true, '未指定的 uncategorized 目录仍不动');
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }

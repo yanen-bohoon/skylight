@@ -119,7 +119,7 @@ Host 在一条本地操作内按下列次序执行。
 
 ### 预算与实施顺序
 
-按既有 12,288 B 守卫统计全量序列化 UTF-8 字节，保存基线、五工具逐项字节、最终总量和测试脚本。先去重复说明，将长示例和动态能力放到文档及 capabilities，保持参数可发现、可校验。若仍超限，交实际差额和选项，不私改预算、不砍工具、不弱化校验。按既有资源模板对照未启用、空闲会话、持续 trace、实验中、关闭后 60 秒，分别记录 Host、工具树、缓冲上限、CPU、丢失与清理情况。沿用未使用时无后台扫描和单会话预算，新增持续负载单独给出实测。
+按 18,432 B（owner item 176 方案 A 放宽）守卫统计全量序列化 UTF-8 字节，保存基线、五工具逐项字节、最终总量和测试脚本。先去重复说明，将长示例和动态能力放到文档及 capabilities，保持参数可发现、可校验。若仍超限，交实际差额和选项，不私改预算、不砍工具、不弱化校验。按既有资源模板对照未启用、空闲会话、持续 trace、实验中、关闭后 60 秒，分别记录 Host、工具树、缓冲上限、CPU、丢失与清理情况。沿用未使用时无后台扫描和单会话预算，新增持续负载单独给出实测。
 
 1. 先提交契约、动作与权限矩阵、错误结构、能力表、示例和 A1/A8 测试。对照已有实现列出差异。
 2. 在现有 Host 上完成 session，再打通 capture → inspect → close，验证状态恢复。随后 trace → experiment 共用同一事件记录与采集逻辑。
@@ -191,7 +191,8 @@ Host 在一条本地操作内按下列次序执行。
 
 `debug_session`
 
-- `probes`：`action`；返回 `source, touchedHardware:false, startedOpenOcd:false, openedSerial:false, capturedAt, enabled, gate, probes[], unenumerated, limitations`。
+- `probes`：`action`；返回 `source, touchedHardware:false, startedOpenOcd:false, openedSerial:false, capturedAt, enabled, gate, probes[], unenumerated, limitations, enumeration{executed,state,reason,message,matched,authorized,unauthorized,unrecognized,target,unauthorizedProbes}`。
+  `enumeration.state` 五态同源见 `DEBUG_PROBE_ENUMERATION_STATES`：`debug-disabled`（门未启用、未执行枚举，`unenumerated:"debug-disabled"`）、`no-probe`（已枚举无可用探针）、`unauthorized`（发现设备但无连接授权）、`connectable`（可用探针）、`target-offline`（已知 ESP32-S3 目标串口会话离线/深睡，等待自动重连）。
 - `open`：`deviceRef, probeRef, profileRef, requestId, grantRef?, elfRef?, onClose?`；返回 `session{sessionId,generation,runId,source,state,...}, target{mac,deviceId,endpointLocator,cpu0Examined,cpu1Examination,dualCoreClaim:false}, pauseImpact, capabilities, device, runtime`。
 - `state`：`sessionId, generation, refresh?`；返回 `observedAt, stale, reason, probe, link, target, cores[], resources, session`。
 - `capabilities`：`sessionId?, generation?`；返回 `dimensions{hardware,driver,device,callable}, cores[], traceSources[], experiment, authorization`。
@@ -235,7 +236,7 @@ Host 在一条本地操作内按下列次序执行。
 | 6 | 授权 | root+shell 人类能力。 | 既有项目令牌/作用域 + `grantRef`（绑定项目/设备/动作/有效期，`SKYLIGHT_DEBUG_GRANTS` 配置）；capture 未带 grant 时只允许会话发起者（`actor`）；reset/step/断点/观察点必须独立 grant。 | 没有第二套令牌或第二个人机门；grant 只做 v2.0 要求的动作级/有效期绑定。 |
 | 7 | 错误码 | `device/*`/`session/*`。 | v2.0 建议集合；新增 `request_conflict`（v2.0 §2.4 点名）与 `cancelled`；错误含 `stage/executed/retryable/reference/next`。 | 五工具边界做显式映射；D4 旧入口不改名。 |
 | 8 | 默认关闭 | 三条门（flag+隔离 HOME+工具路径）。 | 完全复用同一门；关闭时 `probes` 只读枚举、`open` 回 `unsupported`、不构造适配器/进程/计时器。 | 已实现并测试。 |
-| 9 | 预算 | 12 个工具、11,791 B。 | 17 个工具、12,287 B（≤12,288 B）；参数级 description 统一剥掉，长示例/动态能力放文档与 `capabilities`。 | 见 §A.6；后续再加字段必须先压缩或评审预算。 |
+| 9 | 预算 | 12 个工具、11,791 B。 | 17 个工具、17,636 B（≤18,432 B，owner item 176 方案 A）；五工具逐 action oneOf 同源生成。 | 见 §A.6；后续再加字段必须先压缩或评审预算。 |
 | 10 | 关闭语义 | `close` 只关适配器；手动暂停不恢复（D4 未建模）。 | `close` 幂等；逐项清理；`onClose:"leave"` 默认 / `"resume_if_host_paused"` 仅在 Host capture 造成且原本 running、同一 stop 时恢复；手动暂停不被无条件 resume；恢复失败/未知显示 unknown。 | 已实现。 |
 
 ## A.5 明确未实现 / 未验边界
@@ -265,19 +266,22 @@ Host 在一条本地操作内按下列次序执行。
 - CPU1：S3 首验只证明 CPU0 可达；所有响应保持 `dualCoreClaim:false`，CPU1 状态 `unknown`。
 - `probes` 的 USB 复合设备父/功能端点关联未实现：当前只做只读 serialport 枚举并标注 limitations；A2 实机单元补齐。
 
-## A.6 12 KB 预算测量
+## A.6 18 KB 预算测量（owner item 176 方案 A 拍板）
 
-按 `JSON.stringify(TOOLS)` 的 UTF-8 字节统计，守卫阈值 12,288 B：
+按 `JSON.stringify(TOOLS)` 的 UTF-8 字节统计，守卫阈值 18,432 B（18KB，owner item 176 方案 A 批准放宽）：
 
 | 项 | 值 |
 |---|---|
 | 本期前 12 工具基线 | 11,791 B（单条最长 887，既有记录） |
-| 本期 17 工具、压缩后（Phase 2A/2B 后） | **12,214 B**（余量 74 B） |
-| 单条最长 | `debug_experiment` 684 字符；既有最长 `serial_flash` 453 |
+| 12 KB 守卫时代压缩后（Phase 2A/2B / 扩展后） | 12,214 B / 12,241 B |
+| 本期 17 工具、18KB + 五工具完整逐 action oneOf | **17,636 B**（余量 796 B） |
 | 测量脚本 | `scripts/debug-five/budget.mjs` |
-| 压缩手段 | 参数级 `description` 导出前统一剥掉；工具描述压缩；长示例/字段说明放 `docs/MCP-TOOLS.md` 与 `debug_session.capabilities` |
+| 单一同源 | `DEBUG_CONTROL_ACTIONS` 同时驱动 `tools/list` oneOf、工具层校验、后端校验、`capabilities.parameters.controlActions` 与 `docs/MCP-TOOLS.md` |
 
-余量只有 74 B，后续任何工具描述/参数新增都必须先压缩或单独评审预算；本期不私改 12,288。
+五个工具的全部 25 个 action 各有 `const action` + 允许参数 + `required`/`anyOf` +
+`additionalProperties:false`，统一从 `DEBUG_FIVE_TOOL_ACTIONS`（`debug_control` 复用
+`DEBUG_CONTROL_ACTIONS`）生成；`maxPauseMs` 仅适用于 `capture` 分支。tools/list、工具层校验、
+后端校验、`capabilities.parameters` 与 docs 四处同源。后续扩容须先评审 18KB 预算。
 
 ## A.7 外部语义差异/决策（评审前先报）
 
@@ -294,7 +298,7 @@ Host 在一条本地操作内按下列次序执行。
 2. **trace 单元**：真实 serial_event 事件记录、源丢失核算、RTT/SWO 能力探测；A5 覆盖/双读者/停后回读。
 3. **experiment 单元**：真实事件触发、样本窗口、超时/取消清理、跨运行比较；A6 实机原始序号与异常引用。
 4. **授权/审计单元**：grant 签发/配置文件/过期清理；A8 扩展到断点/观察点；审核日志字段复核。
-5. **A7 资源/UI 单元**：窗口/MCP/归档同源摘要；关闭后 60 秒资源与句柄复查；12 KB 余量重新测量。
+5. **A7 资源/UI 单元**：窗口/MCP/归档同源摘要；关闭后 60 秒资源与句柄复查；18 KB 余量重新测量。
 
 ---
 
@@ -432,4 +436,4 @@ examination 本次实测为 `succeeded`，但本单元不读/不 halt CPU1，状
 - 未验/边界：RTT 真实通道（当前 unknown）、SWO（S3 unsupported）、experiment capture 采集、
   源码级/DWARF、跨运行自动比较（只提供 context 注记）、真实源丢失（当前只能写 unknown）。
 - 全量 `npm test`：1952 总 / 1935 过 / 7 红 / 10 跳过；7 红与既有基线同名（ensure-electron 4、host-composition 2、intermittent-tools 1）。
-- 12 KB：Phase 2A/2B 后 `JSON.stringify(TOOLS)` = 12,214 / 12,288 B（余 74 B）。
+- 18 KB（owner item 176 方案 A）：`JSON.stringify(TOOLS)` = 17,636 / 18,432 B（余 796 B，五工具完整逐 action oneOf）。

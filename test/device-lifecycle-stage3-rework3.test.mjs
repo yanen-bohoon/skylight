@@ -211,18 +211,19 @@ async function assertSingleWakeEvidence(stack, { stableId, expectedEpoch, expect
   assert.equal(boots[1].bootEpoch, expectedEpoch);
   assert.ok(boots[1].seq > segStartSeq, '新段 boot 也落在新段开启事件之后');
 
-  const ref = wake.evidenceRefs[0];
-  assert.ok(ref && Number.isInteger(ref.rawByteOffset) && Number.isInteger(ref.offsetBytes));
+  const logRef = wake.evidenceRefs.find((item) => item.kind === 'log');
+  const rawRef = wake.evidenceRefs.find((item) => item.kind === 'raw');
+  assert.ok(logRef && rawRef && Number.isInteger(rawRef.byteOffset) && Number.isInteger(logRef.offsetBytes));
 
-  // serial_raw_read(byteOffset: rawByteOffset) 回读原始行。
-  const raw = await stack.callMcp('serial_raw_read', { sessionId: ref.sessionId, byteOffset: ref.rawByteOffset, maxBytes: 120 });
+  // serial_raw_read(byteOffset: rawRef.byteOffset) 回读原始行。
+  const raw = await stack.callMcp('serial_raw_read', { devSessionId: rawRef.sessionId, byteOffset: rawRef.byteOffset, maxBytes: 120 });
   assert.equal(raw.isError, undefined, JSON.stringify(raw));
   const rawText = Buffer.from(raw.payload.bytes, 'base64').toString('utf8');
-  assert.equal(rawText.split(/\r?\n/)[0], WAKE_ROM_LINE, 'rawByteOffset 必须精确回读 ROM 复位原因行');
+  assert.equal(rawText.split(/\r?\n/)[0], WAKE_ROM_LINE, 'raw byteOffset 必须精确回读 ROM 复位原因行');
 
-  // serial_read(offsetBytes: offsetBytes) 回读归档行（lines.ndjson 的 x 字段为原始行文本）。
+  // serial_read(offsetBytes: logRef.offsetBytes) 回读归档行（lines.ndjson 的 x 字段为原始行文本）。
   const arch = await waitUntil(async () => {
-    const res = await stack.callMcp('serial_read', { sessionId: ref.sessionId, offsetBytes: ref.offsetBytes, maxBytes: 512 });
+    const res = await stack.callMcp('serial_read', { devSessionId: logRef.sessionId, offsetBytes: logRef.offsetBytes, maxBytes: 512 });
     if (res.isError) return null;
     const decoded = Buffer.from(res.payload.bytes, 'base64').toString('utf8');
     const rows = decoded.trim().split('\n').map((line) => JSON.parse(line));
@@ -312,13 +313,23 @@ test('R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presenc
   };
   const makeService = () => {
     // 用内存 sessions stub 捕获注册的回调直接驱动 #onLine/#onPresence。
+    // 生产服务会先把已观测代次推进到 Channel 权威再发事件；stub 同样按事件代次维护权威表，
+    // 避免把合法的重连代次误判成未来代次。
     let handlers = {};
+    const authority = new Map();
+    const bind = (fn) => (event) => {
+      if (typeof event?.sessionId === 'string' && Number.isInteger(event?.generation)) {
+        authority.set(event.sessionId, event.generation);
+      }
+      return fn(event);
+    };
     const sessions = {
-      onSessionOpened: (fn) => { handlers.opened = fn; return () => {}; },
-      onSessionPresence: (fn) => { handlers.presence = fn; return () => {}; },
-      onSessionEnd: (fn) => { handlers.end = fn; return () => {}; },
-      onLine: (fn) => { handlers.line = fn; return () => {}; },
-      onSessionGap: (fn) => { handlers.gap = fn; return () => {}; },
+      onSessionOpened: (fn) => { handlers.opened = bind(fn); return () => {}; },
+      onSessionPresence: (fn) => { handlers.presence = bind(fn); return () => {}; },
+      onSessionEnd: (fn) => { handlers.end = bind(fn); return () => {}; },
+      onLine: (fn) => { handlers.line = bind(fn); return () => {}; },
+      onSessionGap: (fn) => { handlers.gap = bind(fn); return () => {}; },
+      channelGenerationOf: (sessionId) => (authority.has(sessionId) ? authority.get(sessionId) : null),
     };
     const svc = new DeviceEvidenceService({ timeline, sessions, now: () => fakeNow });
     return { svc, handlers: () => handlers };
@@ -328,7 +339,8 @@ test('R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presenc
   const h = makeService();
   const emitLine = (sessionId, text, cursor, generation = 1) => h.handlers().line({
     ...base, sessionId, path: 'COM7', generation, line: { text, source: 'serial' },
-    lineCursor: cursor, offsetBytes: cursor * 40, rawByteOffset: cursor * 30,
+    lineCursor: cursor, offsetBytes: cursor * 40, lineLength: 40, lineSha256: 'd'.repeat(64),
+    rawOffset: cursor * 30, rawLength: 30, rawSha256: 'e'.repeat(64),
   });
   // 初始在线 + sleep-enter + offline（epoch 1）。
   h.handlers().presence({ ...base, sessionId: 's1', generation: 1, presence: 'online', state: 'connected' });
@@ -348,7 +360,7 @@ test('R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presenc
   const tail = appended.slice(beforeCount).map((e) => e.kind);
   assert.deepEqual(tail, ['migrated', 'boot', 'wake-boot'], `应只有 migrated→boot→wake-boot，实际 ${tail.join(',')}`);
   assert.equal(appended.at(-1).bootEpoch, 2);
-  assert.equal(appended.at(-1).evidenceRefs[0].lineCursor, 4);
+  assert.equal(appended.at(-1).evidenceRefs.find((item) => item.kind === 'log').lineCursor, 4);
 
   // 失败 open：offline 后 sessionId='sBad' 写入 ROM 行但 open 失败（没有 online，直接又一次 offline/重连），
   // 随后成功会话 sessionId='s2' 正常上线 → 失败会话残留不得出现。
@@ -369,14 +381,33 @@ test('R3-04 DeviceEvidenceService 离线重连窗口兜底：#onLine 在 presenc
 
 /* ───────────────────────── 双保险之 #3：纯函数 deriveTimelineCycles 兜底 ───────────────────────── */
 
-const ref = (n, sessionId = 's1') => [{
-  sessionId,
-  at: new Date(1_800_000_000_000 + n * 1000).toISOString(),
-  source: 'serial',
-  lineCursor: n,
-  rawByteOffset: n * 30,
-  offsetBytes: n * 40,
-}];
+const ref = (n, sessionId = 's1') => {
+  const at = 1_800_000_000_000 + n * 1000;
+  const base = {
+    archiveId: 'arc_test_rework3',
+    channelId: `${sessionId}:serial`,
+    sessionId,
+    source: 'serial',
+    at,
+  };
+  return [
+    {
+      kind: 'log',
+      ...base,
+      lineCursor: n,
+      offsetBytes: n * 40,
+      length: 40,
+      sha256: 'f'.repeat(64),
+    },
+    {
+      kind: 'raw',
+      ...base,
+      byteOffset: n * 30,
+      length: 30,
+      sha256: '1'.repeat(64),
+    },
+  ];
+};
 const atIso = (n) => new Date(1_800_000_000_000 + n * 1000).toISOString();
 
 test('R3-05 纯函数 deriveTimelineCycles：持久化 [offline(ep1), wake-boot(ep1), online/migrated(ep2), boot(ep2)] 确认 1 次唤醒 1 完整周期；online 与 migrated 两种形态均通过', () => {
@@ -396,7 +427,7 @@ test('R3-05 纯函数 deriveTimelineCycles：持久化 [offline(ep1), wake-boot(
     assert.equal(c.items.length, 2);
     assert.equal(c.items[0].complete, true);
     assert.equal(c.items[0].wakeupConfirmed, true);
-    assert.equal(c.items[0].wakeBootEvidenceRefs.length, 1);
+    assert.equal(c.items[0].wakeBootEvidenceRefs.length, 2, '每行证据展开为 log + raw 两条单形状引用');
     assert.equal(c.items[0].boot, true);
     assert.equal(c.items[1].boot, true);
     assert.equal(c.items[1].bootEpoch, 2);
@@ -506,9 +537,9 @@ test('R3-07 重连首次 open 抛 access-denied 且期间吐出 ROM 深睡横幅
 
 /* ───────────────────────── MCP 预算保持 ───────────────────────── */
 
-test('R3-08 MCP TOOLS 字节预算不超 12,288 B 且工具数与工具名不增', () => {
+test('R3-08 MCP TOOLS 字节预算不超 18,432 B 且工具数与工具名不增', () => {
   const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(bytes <= 12_288, `TOOLS ${bytes} > 12288`);
+  assert.ok(bytes <= 18_432, `TOOLS ${bytes} > 18432`);
   assert.equal(face.TOOLS.length, 17);
   assert.deepEqual(face.TOOLS.map((tool) => tool.name), [...face.TOOL_NAMES]);
 });

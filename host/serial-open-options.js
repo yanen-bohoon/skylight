@@ -68,6 +68,8 @@ export function parseSerialOpenOptions(request) {
     flow,
     rts,
     dtr,
+    workspaceDevSessionId,
+    targetDeviceId,
   } = request;
 
   const normalizedPath = typeof path === 'string' ? path.trim() : '';
@@ -135,6 +137,11 @@ export function parseSerialOpenOptions(request) {
     return invalid('session/open dtr must be a boolean');
   }
 
+  for (const [label, value] of [['workspaceDevSessionId', workspaceDevSessionId], ['targetDeviceId', targetDeviceId]]) {
+    if (value !== undefined && (typeof value !== 'string' || value.trim() === '' || value.trim().length > 200)) {
+      return invalid(`session/open ${label} must be a non-empty identifier`);
+    }
+  }
   return {
     ok: true,
     options: {

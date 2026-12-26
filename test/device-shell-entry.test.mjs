@@ -20,7 +20,7 @@ import { JsonFileDocumentStore } from '../host/ssh-storage.js';
  *
  * 覆盖：能力声明的入口/授权词汇；`/rpc` 的壳专用分派口（root+shell 可读，项目 token /
  * root+cli / mcp 一律拒绝）；MCP 面没有新工具；读审计落盘（谁/项目/设备/时间）；
- * 公开 41 动作与内部 runs.* 入口不受影响。
+ * 公开 30 动作与内部 runs.* 入口不受影响。
  */
 
 const PROJECT = 'project-a';
@@ -62,8 +62,8 @@ function rpcOf(base, token) {
 
 /* ─────────────────────────── 能力声明 ─────────────────────────── */
 
-test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开 41 动作', () => {
-  assert.equal(ACTION_LIST.length, 41, '公开动作仍是 41 个');
+test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开 30 动作', () => {
+  assert.equal(ACTION_LIST.length, 30, '公开动作仍是 30 个');
   assert.deepEqual(INTERNAL_ACTION_LIST, [
     'devices.list',
     'devices.state',
@@ -76,7 +76,7 @@ test('4A: devices.list/state 以 shell-only 能力声明注册，不属于公开
   ));
   assert.equal(writable.length, 2, '两个能力都由驱动清单声明');
   for (const capability of writable) {
-    assert.equal(capability.action, null, '没有公开动作（不占 §4.4 的 41 个）');
+    assert.equal(capability.action, null, '没有公开动作（不占 §4.4 的 30 个）');
     assert.deepEqual([...capability.entries], ['shell'], '只有壳入口');
     assert.deepEqual({ ...capability.requires }, { humanTerminalInput: true }, '用已验证的壳身份能力授权');
     assert.equal(capability.mcp, null, '不新增 MCP 工具');
@@ -147,7 +147,7 @@ test('4A: /rpc 壳入口可读；MCP/CLI/项目令牌与未知动作都被拒', 
     assert.equal(rootMcp.status, 400);
     assert.equal((await rootMcp.json()).error.code, 'session/scope-required');
 
-    // 公开动作面不变：sessions.list 仍按 41 动作分派。
+    // 公开动作面不变：sessions.list 仍按 30 动作分派。
     const sessions = await rpcOf(base, ROOT_TOKEN)({
       action: 'sessions.list', params: {}, client: { kind: 'shell' },
     });
@@ -243,8 +243,8 @@ test('4A: 设备读落 host-audit（谁/项目/设备/时间），同一轮询�
       document = JSON.parse(await readFile(file, 'utf8'));
       assert.equal(document.entries.length, 3);
       assert.equal(document.entries.at(-1).at, T0 + 30_001);
-      // 公开 41 动作的审计词汇没有被设备读污染。
-      assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
+      // 公开 30 动作的审计词汇没有被设备读污染。
+      assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard'], '壳能力名单精确到名字（设备投影 + 项目注册表）');
       assert.deepEqual(INTERNAL_ACTION_NAMES.DEVICES, ['devices.list', 'devices.state']);
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -264,11 +264,11 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
         { text: 'sensor ok, seq=18342', hostTime: T0 + 2 },
       ],
     }),
-    getRawStatus: () => ({ available: true, persistedBytes: 64 }),
+    getRawStatus: () => ({ available: true, streamBytes: 80, persistedBytes: 64 }),
   };
   const otherSession = {
     getSnapshot: () => ({ lines: [{ text: 'other project output', hostTime: T0 + 3 }] }),
-    getRawStatus: () => ({ available: true, persistedBytes: 999 }),
+    getRawStatus: () => ({ available: true, streamBytes: 999, persistedBytes: 999 }),
   };
   const sessions = {
     listSessions: () => [{
@@ -278,6 +278,10 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
       path: 'COM3',
       stableId: 'PNP-A',
       state: 'connected',
+      channelState: 'open',
+      reachability: 'online',
+      interfacePresence: 'online',
+      generation: 1,
     }, {
       // 同名端点线索的另一个项目会话：壳是 global 令牌看得到，但关联必须逐项目。
       id: 'serial-other',
@@ -286,6 +290,10 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
       path: 'COM3',
       stableId: 'PNP-A',
       state: 'connected',
+      channelState: 'open',
+      reachability: 'online',
+      interfacePresence: 'online',
+      generation: 1,
     }],
     getSession: (id, { scope } = {}) => {
       assert.equal(scope.level, 'global', '壳读用同一份令牌作用域');
@@ -301,12 +309,20 @@ test('4A: 壳 devices.state 追加 recent（Host 缓冲最近设备输出 + raw 
   assert.equal(shellState.value.recent.feedback.text, 'sensor ok, seq=18342');
   assert.equal(shellState.value.recent.feedback.source, 'unknown', 'RX 行没有来源标记，如实标未知');
   assert.equal(shellState.value.recent.feedback.hostTime, T0 + 2);
-  assert.deepEqual(shellState.value.recent.evidenceRef, {
-    kind: 'raw',
-    sessionId: 'serial-7',
-    byteOffset: 64,
-    at: T0,
-  });
+  // G3：统一 raw evidenceRef（单形状，无 log 字段），archiveId 由 projectKey+session+channel 派生。
+  const recentRef = shellState.value.recent.evidenceRef;
+  assert.equal(recentRef.kind, 'raw');
+  assert.equal(recentRef.sessionId, 'serial-7');
+  assert.equal(recentRef.channelId, 'serial-7:serial');
+  assert.equal(recentRef.source, 'serial');
+  assert.match(recentRef.archiveId, /^arc_[0-9a-f]{32}$/);
+  assert.equal(recentRef.byteOffset, 80, 'evidenceRef raw.byteOffset 用逻辑流偏移 streamBytes，不用文件偏移 persistedBytes');
+  assert.equal(recentRef.length, 0);
+  assert.equal(typeof recentRef.sha256, 'string');
+  assert.equal(recentRef.at, T0);
+  assert.equal('offsetBytes' in recentRef, false);
+  assert.equal('lineCursor' in recentRef, false);
+  assert.equal('path' in recentRef, false);
 
   const internalState = await callInternal('runs.evidence', { runId: 'run-1' });
   assert.equal(internalState.ok, false, 'runs.evidence 没有运行记录时如实失败');

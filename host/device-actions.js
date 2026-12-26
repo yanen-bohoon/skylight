@@ -32,7 +32,12 @@ import {
   operationErrorMessage,
   serviceErrorCode,
 } from './operation-result.js';
-import { EVIDENCE_REF_KINDS } from './device-model.js';
+import {
+  EVIDENCE_REF_KINDS,
+  EMPTY_SHA256,
+  createChannelEvidenceRef,
+  defaultChannelIdOf,
+} from './devsession-contract.js';
 import { DEVICE_READ_ACTION_NAMES } from './device-read-actions.js';
 
 /** 内部动作名。公开动作名仍只来自 `host/protocol.js`（G4）。 */
@@ -77,6 +82,7 @@ function deviceRefsProblem(value) {
   return null;
 }
 
+/** evidenceRefs 参数与时间线/模型共用 RFC §3.5 唯一校验（log/raw 单形状）。 */
 function evidenceRefProblem(value) {
   if (value === undefined || value === null) return null;
   if (!Array.isArray(value)) return 'evidenceRefs 必须是数组';
@@ -101,7 +107,7 @@ const P_DEVICES_STATE = Object.freeze({
 const P_RUNS_CREATE = Object.freeze({
   deviceId: (p) => optionalString(p?.deviceId, 'deviceId'),
   deviceRefs: (p) => deviceRefsProblem(p?.deviceRefs),
-  sessionId: (p) => optionalString(p?.sessionId, 'sessionId'),
+  devSessionId: (p) => optionalString(p?.devSessionId, 'devSessionId'),
   bootEpoch: (p) => optionalNonNegativeInteger(p?.bootEpoch, 'bootEpoch'),
   startedAt: (p) => optionalNonNegativeInteger(p?.startedAt, 'startedAt'),
   evidenceRefs: (p) => evidenceRefProblem(p?.evidenceRefs),
@@ -504,14 +510,43 @@ export function recentProjectionOf(ctx, view) {
     const sessionId = typeof best.projection.id === 'string' && best.projection.id !== ''
       ? best.projection.id
       : null;
-    if (raw?.available === true && sessionId !== null
-      && Number.isInteger(raw.persistedBytes) && raw.persistedBytes >= 0) {
-      evidenceRef = Object.freeze({
+    const rawLogicalOffset = Number.isInteger(raw?.streamBytes) && raw.streamBytes >= 0
+      ? raw.streamBytes
+      : (Number.isInteger(raw?.persistedBytes) && raw.persistedBytes >= 0 ? raw.persistedBytes : null);
+    if (raw?.available === true && sessionId !== null && rawLogicalOffset !== null) {
+      const source = best.projection.sessionType === 'ssh' ? 'ssh' : 'serial';
+      const fallbackChannelId = typeof best.projection.channelId === 'string' && best.projection.channelId !== ''
+        ? best.projection.channelId
+        : defaultChannelIdOf(sessionId, source);
+      let descriptor = null;
+      if (typeof ctx.services?.sessions?.channelDescriptor === 'function') {
+        try {
+          descriptor = ctx.services.sessions.channelDescriptor({
+            devSessionId: sessionId,
+            channelId: fallbackChannelId,
+            scope: ctx.scope,
+          });
+        } catch {
+          descriptor = null;
+        }
+      }
+      evidenceRef = createChannelEvidenceRef({
         kind: 'raw',
         sessionId,
-        // raw.bin 的**文件偏移**（与 serial.raw.read 的 nextOffset 同一口径）：这里是
-        // 已持久化的末尾游标，不冒充某一行的精确位置。
-        byteOffset: raw.persistedBytes,
+        source,
+        projectKey: typeof best.projection.project === 'string' ? best.projection.project : '',
+        channelId: fallbackChannelId,
+        generation: Number.isInteger(descriptor?.generation)
+          ? descriptor.generation
+          : (Number.isInteger(best.projection.generation) ? best.projection.generation : 0),
+        ...typeof descriptor?.archiveId === 'string' && descriptor.archiveId !== ''
+          ? { archiveId: descriptor.archiveId }
+          : {},
+        // evidenceRef raw.byteOffset 是**逻辑 RX 流偏移**（与 resolveEvidenceRef 同坐标系）：
+        // 截断/缺口时 streamBytes > persistedBytes，不能用文件偏移冒充；零长度末尾锚点。
+        byteOffset: rawLogicalOffset,
+        length: 0,
+        sha256: EMPTY_SHA256,
         at: ctx.now(),
       });
     }
@@ -566,7 +601,7 @@ async function runRunsCreate(ctx) {
       scope: ctx.scope,
       deviceRefs: ctx.params.deviceRefs,
       deviceId: ctx.params.deviceId,
-      sessionId: ctx.params.sessionId,
+      sessionId: ctx.params.devSessionId,
       bootEpoch: ctx.params.bootEpoch,
       evidenceRefs: ctx.params.evidenceRefs,
       startedAt: ctx.params.startedAt,
@@ -591,14 +626,47 @@ async function runRunsCreate(ctx) {
   return { ok: true, value: { run } };
 }
 
-/** `runs.evidence`：运行记录 + 证据引用。 */
-function runRunsEvidence(ctx) {
+/**
+ * `runs.evidence`：运行记录 + 证据引用；归档可用时只读解析每条 `evidenceRef` 指向的区间
+ *（RFC §3.2：回放/读取接口不得补写索引或时间线）。
+ */
+async function runRunsEvidence(ctx) {
   const service = deviceServiceOf(ctx);
   if (service === null || typeof service.runsEvidence !== 'function') {
     return failure('device/service-unavailable', '设备模型服务不可用');
   }
   try {
-    return { ok: true, value: service.runsEvidence({ scope: ctx.scope, runId: ctx.params.runId }) };
+    const value = service.runsEvidence({ scope: ctx.scope, runId: ctx.params.runId });
+    const archive = ctx.services.logs?.archive;
+    const projectKey = value?.run?.projectKey ?? null;
+    if (archive !== null && typeof archive?.resolveEvidenceRef === 'function'
+      && typeof projectKey === 'string' && projectKey !== '') {
+      const resolved = [];
+      for (const evidenceRef of value.evidenceRefs ?? []) {
+        try {
+          const result = await archive.resolveEvidenceRef({ projectKey, evidenceRef });
+          resolved.push({
+            evidenceRef,
+            resolved: result != null,
+            ...result == null ? {} : {
+              kind: result.kind,
+              offset: result.kind === 'log' ? result.evidenceRef.offsetBytes : result.evidenceRef.byteOffset,
+              length: evidenceRef.length,
+              digestVerified: result.digestVerified === true,
+              eof: result.eof === true,
+            },
+          });
+        } catch (error) {
+          resolved.push({
+            evidenceRef,
+            resolved: false,
+            error: serviceErrorCode(error, 'logs/evidence-not-found'),
+          });
+        }
+      }
+      return { ok: true, value: { ...value, resolved } };
+    }
+    return { ok: true, value: value };
   } catch (error) {
     return internalFailure(error, 'device/run-read-failed');
   }

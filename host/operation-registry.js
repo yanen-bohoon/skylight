@@ -75,8 +75,15 @@ export function createOperationRegistry({
   const running = new Map();
   /** id → `{owner, digest, result, oversize, at}`（插入序当 LRU；只在调用方给了请求号时登记）。 */
   const retained = new Map();
+  /** 无调用方请求号的瞬时操作也保留最近投影（只读 operationOf，不计入 retained 统计/重放）。 */
+  const recent = new Map();
   const counters = { timers: 0, listeners: 0 };
   let generated = 0;
+
+  const OPERATION_PHASES = Object.freeze([
+    'planned', 'preflight', 'acquiring', 'executing', 'observing', 'releasing',
+    'succeeded', 'failed', 'unknown', 'cancelled',
+  ]);
 
   function retainResult(record, result) {
     let oversize = false;
@@ -98,6 +105,7 @@ export function createOperationRegistry({
       result: stored,
       oversize,
       at: now(),
+      record: snapshotRecord(record),
     });
     while (retained.size > maxRetained) {
       const oldest = retained.keys().next().value;
@@ -106,8 +114,138 @@ export function createOperationRegistry({
     }
   }
 
-  function start({ id, owner, digest, action, deadlineAt, externalSignal, policy, retain }) {
+  const UNCERTAIN_DEBUG_CODES = new Set([
+    'state_unknown', 'outcome_unknown', 'timeout', 'restore_failed',
+    'device/outcome-unknown', 'outcome/unknown',
+  ]);
+  const CANCELLED_DEBUG_CODES = new Set(['cancelled', 'session/aborted']);
+  const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+  /** G4 四轴结果归一化：兼容顶层四轴与 debug 信封（executed 在 error 内、无顶层 outcome）。
+   *  结果不确定（state_unknown / timeout / device:outcome-unknown / executed 未知）一律落
+   *  outcome:'unknown'（绝不记 failed，也不改写顶层显式 unknown）；retryable 永不自动重试。 */
+  function normalizeOperationResult(result) {
+    const source = isPlainObject(result) ? result : {};
+    const ok = source.ok === true;
+    const error = isPlainObject(source.error) ? source.error : {};
+    const details = isPlainObject(error.details) ? error.details : {};
+    const errorCode = typeof error.code === 'string' && error.code !== '' ? error.code : null;
+
+    // executed：顶层显式值优先；debug 失败信封的 error.executed / error.details.executed；
+    // debug 成功（value 已返回）视为已执行；其余无证据时不猜 true。
+    const explicitExecuted = typeof source.executed === 'boolean'
+      ? source.executed
+      : (typeof error.executed === 'boolean'
+        ? error.executed
+        : (typeof details.executed === 'boolean' ? details.executed : null));
+
+    const explicitOutcome = typeof source.outcome === 'string' && source.outcome !== ''
+      ? source.outcome
+      : (typeof details.outcome === 'string' && details.outcome !== '' ? details.outcome : null);
+    const uncertainCode = UNCERTAIN_DEBUG_CODES.has(errorCode)
+      || source.error?.details?.reason === 'outcome_unknown'
+      || details.reason === 'outcome_unknown'
+      || details.outcomeUnknown === true
+      || details.outcome === 'unknown';
+    const explicitUnknown = explicitOutcome === 'unknown' || explicitOutcome === 'state_unknown';
+    const DETERMINISTIC_DENIAL_CODES = new Set([
+      'session/scope-required', 'session/validation-failed', 'session/not-found',
+      'host/unauthorized', 'tool/invalid-arguments', 'session/already-active', 'session/conflict',
+    ]);
+    // debug v2 失败信封形状：error.executed 为布尔（或由 debug 边界产生的错误码，如 permission_denied/invalid_argument）。
+    const isDebugShaped = typeof error.executed === 'boolean'
+      || isPlainObject(source.value)
+      || typeof details.reason === 'string';
+    let outcome;
+    if (explicitOutcome !== null) {
+      outcome = explicitOutcome;
+    } else if (DETERMINISTIC_DENIAL_CODES.has(errorCode)) {
+      // 明确执行前拒绝（授权/参数/作用域）：outcome 确定未执行。
+      outcome = 'not-executed';
+    } else if (explicitUnknown || uncertainCode
+      || (isDebugShaped && !ok && explicitExecuted === null && errorCode !== null && source.cancelled !== true)) {
+      outcome = 'unknown';
+    } else if (source.cancelled === true || source.timeout === true || CANCELLED_DEBUG_CODES.has(errorCode)
+      || errorCode === 'flash/aborted') {
+      outcome = 'not-executed';
+    } else {
+      outcome = ok ? 'succeeded' : 'failed';
+    }
+
+    const executedForVerification = explicitExecuted ?? (ok ? true : null);
+    const verification = typeof source.verification === 'string' && source.verification !== ''
+      ? source.verification
+      : (typeof details.verification === 'string' && details.verification !== ''
+        ? details.verification
+        : (outcome === 'unknown' ? 'unknown' : (executedForVerification === null ? null : (executedForVerification ? 'unknown' : 'skipped'))));
+    const executed = explicitExecuted ?? (ok || outcome === 'unknown' ? true : null);
+    // 不确定结果禁止自动重试：即使工具误写 retry.auto=true，operationOf 也不给它续命。
+    const retryable = outcome === 'unknown'
+      ? false
+      : (source.retryable === true || source.retry?.auto === true);
+    const next = typeof source.next === 'string' && source.next !== ''
+      ? source.next
+      : (typeof error.next === 'string' && error.next !== ''
+        ? error.next
+        : (typeof details.next === 'string' ? details.next : null));
+    const deviceRecovery = source.sessionRecovery ?? source.deviceRecovery ?? details.deviceRecovery ?? null;
+    const evidenceRefs = Array.isArray(source.evidenceRefs) ? source.evidenceRefs : [];
+    return Object.freeze({
+      ok,
+      code: ok ? null : errorCode,
+      executed,
+      exitCode: Number.isInteger(source.exitCode) ? source.exitCode : null,
+      verification,
+      outcome,
+      deviceRecovery,
+      evidenceRefs,
+      retryable,
+      next,
+    });
+  }
+
+  function phaseOfResult(normalized, result) {
+    const source = isPlainObject(result) ? result : {};
+    if (normalized.outcome === 'unknown') return 'unknown';
+    if (source.cancelled === true || source.timeout === true || normalized.outcome === 'cancelled'
+      || normalized.code === 'session/aborted' || normalized.code === 'cancelled') return 'cancelled';
+    return normalized.ok ? 'succeeded' : 'failed';
+  }
+
+  function snapshotRecord(record) {
+    return Object.freeze({
+      operationId: record.id,
+      requestId: record.requestId ?? null,
+      projectKey: record.projectKey ?? null,
+      devSessionId: record.devSessionId ?? null,
+      channelId: record.channelId ?? null,
+      runId: record.runId ?? null,
+      generation: record.generation ?? null,
+      actor: record.actor ?? null,
+      authorization: record.authorization === null || record.authorization === undefined
+        ? null
+        : Object.freeze({ ...record.authorization }),
+      impact: Object.freeze([...(record.impact ?? [])]),
+      resources: Object.freeze([...(record.resources ?? [])]),
+      timeoutMs: record.timeoutMs ?? null,
+      deadlineAt: record.deadlineAt ?? null,
+      startedAt: record.startedAt,
+      finishedAt: record.finishedAt ?? null,
+      cancelPolicy: Object.freeze({ ...(record.cancelPolicy ?? {}) }),
+      phase: record.phase,
+      progress: Object.freeze({ ...(record.progress ?? {}) }),
+      waitingReason: record.waitingReason ?? null,
+      result: record.result ?? null,
+    });
+  }
+
+  function start({ id, owner, digest, action, deadlineAt, externalSignal, policy, retain, meta = {} }) {
     const controller = new AbortController();
+    const startedAt = now();
+    const resolvedDeadline = Number.isFinite(deadlineAt) ? deadlineAt : null;
+    const timeoutMs = Number.isInteger(meta.timeoutMs) && meta.timeoutMs >= 0
+      ? meta.timeoutMs
+      : (resolvedDeadline === null ? null : Math.max(0, resolvedDeadline - startedAt));
     const record = {
       id,
       owner,
@@ -116,8 +254,29 @@ export function createOperationRegistry({
       policy,
       retain,
       signal: controller.signal,
-      startedAt: now(),
-      deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : null,
+      requestId: typeof meta.requestId === 'string' && meta.requestId !== '' ? meta.requestId : null,
+      projectKey: typeof meta.projectKey === 'string' && meta.projectKey !== '' ? meta.projectKey : null,
+      devSessionId: typeof meta.devSessionId === 'string' && meta.devSessionId !== '' ? meta.devSessionId : null,
+      channelId: typeof meta.channelId === 'string' && meta.channelId !== '' ? meta.channelId : null,
+      runId: typeof meta.runId === 'string' && meta.runId !== '' ? meta.runId : null,
+      generation: Number.isInteger(meta.generation) ? meta.generation : null,
+      actor: meta.actor === 'human' || meta.actor === 'agent' ? meta.actor : null,
+      authorization: meta.authorization !== null && typeof meta.authorization === 'object'
+        ? { ...meta.authorization }
+        : null,
+      impact: Array.isArray(meta.impact) ? [...meta.impact] : [],
+      resources: Array.isArray(meta.resources) ? [...meta.resources] : [],
+      timeoutMs,
+      startedAt,
+      deadlineAt: resolvedDeadline,
+      finishedAt: null,
+      cancelPolicy: meta.cancelPolicy !== null && typeof meta.cancelPolicy === 'object'
+        ? { ...meta.cancelPolicy }
+        : { mode: policy === OPERATION_POLICIES.FINISH ? 'finish-at-safepoint' : 'abort-wait', releaseLeaseOnCancel: false },
+      phase: OPERATION_PHASES.includes(meta.phase) ? meta.phase : 'preflight',
+      progress: meta.progress !== null && typeof meta.progress === 'object' ? { ...meta.progress } : {},
+      waitingReason: typeof meta.waitingReason === 'string' && meta.waitingReason !== '' ? meta.waitingReason : null,
+      result: null,
       cancelRequested: false,
       cancelReason: null,
       deadlineExceeded: false,
@@ -158,13 +317,62 @@ export function createOperationRegistry({
       }
     };
 
+    record.setPhase = (phase, patch = {}) => {
+      if (record.settled) return false;
+      if (!OPERATION_PHASES.includes(phase)) return false;
+      record.phase = phase;
+      if (patch !== null && typeof patch === 'object') {
+        if (patch.progress !== undefined && patch.progress !== null && typeof patch.progress === 'object') {
+          record.progress = { ...patch.progress };
+        }
+        if (patch.waitingReason !== undefined) {
+          record.waitingReason = typeof patch.waitingReason === 'string' && patch.waitingReason !== ''
+            ? patch.waitingReason
+            : null;
+        }
+      }
+      return true;
+    };
+
+    record.setAuthorization = (patch) => {
+      if (record.settled) return false;
+      if (patch === null || typeof patch !== 'object') return false;
+      record.authorization = { ...(record.authorization ?? {}), ...patch };
+      return true;
+    };
+
+    /** 运行期绑定结果（如 debug open 创建会话后才知道 devSessionId/channelId/generation）。 */
+    record.setBinding = (patch) => {
+      if (record.settled) return false;
+      if (patch === null || typeof patch !== 'object') return false;
+      if (typeof patch.devSessionId === 'string' && patch.devSessionId !== '') record.devSessionId = patch.devSessionId;
+      if (typeof patch.channelId === 'string' && patch.channelId !== '') record.channelId = patch.channelId;
+      if (typeof patch.runId === 'string' && patch.runId !== '') record.runId = patch.runId;
+      if (Number.isInteger(patch.generation)) record.generation = patch.generation;
+      if (Array.isArray(patch.resources)) record.resources = [...patch.resources];
+      return true;
+    };
+
     record.settle = (result) => {
       if (record.settled) return;
       record.settled = true;
+      record.finishedAt = now();
+      record.result = normalizeOperationResult(result);
+      record.phase = phaseOfResult(record.result, result);
       cleanupDeadline();
       cleanupExternal();
       running.delete(record.id);
-      if (record.retain) retainResult(record, result);
+      if (record.retain) {
+        retainResult(record, result);
+      } else {
+        recent.delete(record.id);
+        recent.set(record.id, snapshotRecord(record));
+        while (recent.size > maxRetained) {
+          const oldest = recent.keys().next().value;
+          if (oldest === undefined) break;
+          recent.delete(oldest);
+        }
+      }
     };
 
     if (record.deadlineAt !== null) {
@@ -211,9 +419,13 @@ export function createOperationRegistry({
       deadlineAt = null,
       externalSignal = null,
       policy = OPERATION_POLICIES.ABORTABLE,
+      meta = null,
     } = {}) {
       const explicit = typeof id === 'string' && id !== '';
-      const key = explicit ? id : `op-${process.pid}-${++generated}`;
+      let key = explicit ? id : '';
+      if (!explicit) {
+        do { key = `op-${process.pid}-${++generated}`; } while (running.has(key) || retained.has(key));
+      }
       if (explicit) {
         const live = running.get(key);
         if (live !== undefined) {
@@ -238,8 +450,28 @@ export function createOperationRegistry({
         externalSignal,
         policy,
         retain: explicit,
+        meta: meta !== null && typeof meta === 'object' ? meta : {},
       });
       return { kind: OPERATION_BEGIN.STARTED, operation };
+    },
+
+    /** G4：按 operationId 读取当前/已终态操作快照（当前投影的唯一读取口）。 */
+    operationOf(operationId) {
+      const key = typeof operationId === 'string' && operationId !== '' ? operationId : null;
+      if (key === null) return null;
+      const live = running.get(key);
+      if (live !== undefined) return snapshotRecord(live);
+      const known = retained.get(key);
+      if (known !== undefined) {
+        return known.record ?? snapshotRecord({
+          id: key, requestId: null, projectKey: null, devSessionId: null, channelId: null, runId: null,
+          generation: null, actor: null, authorization: null, impact: [], resources: [],
+          timeoutMs: null, startedAt: known.at, deadlineAt: null, finishedAt: known.at,
+          cancelPolicy: {}, phase: known.result?.ok === true ? 'succeeded' : 'failed',
+          progress: {}, waitingReason: null, result: null,
+        });
+      }
+      return recent.get(key) ?? null;
     },
 
     /**

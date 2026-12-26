@@ -114,7 +114,7 @@ test('serial-cli unit: 发现文件解析校验形状，坏文件一律不认', 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'serial-cli-discovery-'));
   try {
     const good = path.join(dir, 'host-1-abcdefgh.json');
-    fs.writeFileSync(good, JSON.stringify({ v: 1, pid: 1, url: 'http://127.0.0.1:1', token: 'tok', protocol: 2 }));
+    fs.writeFileSync(good, JSON.stringify({ v: 1, pid: 1, url: 'http://127.0.0.1:1', token: 'tok', protocol: 3, devSessionModelVersion: 1 }));
     const parsed = readDiscoveryFile(good);
     assert.equal(parsed.url, 'http://127.0.0.1:1');
     assert.equal(parsed.token, 'tok');
@@ -349,15 +349,15 @@ test('serial-cli unit: RPC 信封与鉴权头（action/params/client + x-skyligh
   });
   assert.deepEqual(buildActionRequest('close', { session: 's1' }), {
     action: 'sessions.close',
-    params: { sessionId: 's1' },
+    params: { devSessionId: 's1' },
   });
   assert.deepEqual(buildActionRequest('write', { session: 's1', data: 'AT' }), {
     action: 'serial.write',
-    params: { sessionId: 's1', data: 'AT' },
+    params: { devSessionId: 's1', data: 'AT' },
   });
   assert.deepEqual(buildActionRequest('read', { session: 's1', limit: '2' }), {
     action: 'serial.snapshot',
-    params: { sessionId: 's1', maxLines: 2 },
+    params: { devSessionId: 's1', maxLines: 2 },
   });
 });
 
@@ -576,7 +576,7 @@ async function bootHost(space) {
 function writeLiveDiscovery(space, endpoint, file = space.discovery) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify({
-    v: 1, pid: endpoint.pid ?? process.pid, url: endpoint.url, token: endpoint.token, protocol: 2,
+    v: 1, pid: endpoint.pid ?? process.pid, url: endpoint.url, token: endpoint.token, protocol: 3, devSessionModelVersion: 1,
   }));
 }
 

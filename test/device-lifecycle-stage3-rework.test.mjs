@@ -19,6 +19,7 @@ import { PassThrough } from 'node:stream';
 import { setTimeout as wait } from 'node:timers/promises';
 
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -26,7 +27,7 @@ import { resolveScope } from '../host/project-scope.js';
 import { discoveryFileName } from '../app/announce.mjs';
 import * as protocol from '../host/protocol.js';
 import { createHostLink, createStdioServer } from '../mcp/proxy.mjs';
-import { PROTOCOL_VERSION } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION } from '../host/protocol.js';
 import { SerialSession } from '../host/serial-session.js';
 import { DeviceTimelineStore, TIMELINE_DOCUMENT_VERSION } from '../host/device-timeline.js';
 import { DeviceEvidenceService, isBootEvidenceLine } from '../host/device-evidence.js';
@@ -169,6 +170,7 @@ async function createStack(t, {
   stack.dispatcher = dispatcher;
   stack.host = host;
   stack.baseUrl = baseUrl;
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
 
   const originalSpawn = cp.spawn;
   cp.spawn = (_command, args = []) => {
@@ -201,46 +203,50 @@ async function createStack(t, {
   };
   stack.callMcp = async (projectKey, name, params = {}) => {
     const token = stack.tokenFor(projectKey);
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params, projectKey) : params;
     const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.MCP}?${protocol.TOKEN_QUERY}=${encodeURIComponent(token)}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         jsonrpc: '2.0', id: 1, method: 'tools/call',
-        params: { name, arguments: { project: projectKey, ...params } },
+        params: { name, arguments: { project: projectKey, ...prepared } },
       }),
     });
     const body = await response.json();
+    const payload = grantFixture.recordSession(JSON.parse(body.result.content[0].text), projectKey);
     return {
       isError: body.result?.isError === true ? true : undefined,
-      payload: JSON.parse(body.result.content[0].text),
+      payload,
     };
   };
   stack.callRpc = async (action, params = {}, token = ROOT_TOKEN) => {
+    const projectKey = typeof params?.projectKey === 'string' && params.projectKey !== '' ? params.projectKey : PROJECT;
+    const prepared = action === 'serial.flash' ? grantFixture.prepareFlashParams(params, projectKey) : params;
     const response = await fetch(`${baseUrl}${protocol.ENDPOINTS.RPC}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action, params, client: { kind: 'shell', pid: 42 } }),
+      body: JSON.stringify({ action, params: prepared, client: { kind: 'shell', pid: 42 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json(), projectKey);
   };
   stack.callStdio = async (projectKey, name, params = {}) => {
     const hostPid = process.pid;
     const discoveryFile = path.join(workDir, discoveryFileName(hostPid, ROOT_TOKEN));
     writeFileSync(discoveryFile, JSON.stringify({
-      v: 1, pid: hostPid, url: baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION,
+      v: 1, pid: hostPid, url: baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
     }));
     const link = createHostLink({
       directory: workDir,
       pipe: `\\\\.\\pipe\\s3-rework-stdio-${randomUUID()}`,
       lockFile: path.join(workDir, 'host.lock.json'),
-      hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, startedAt: 1, discoveryFile }),
+      hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, startedAt: 1, discoveryFile }),
       readLock: async () => ({ value: undefined }),
       probeHealth: async (url) => {
         const response = await fetch(`${url}${protocol.ENDPOINTS.HEALTH}`);
         const body = await response.json();
         return { state: 'alive', pid: body.pid };
       },
-      probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, state: 'running' }),
+      probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running' }),
       spawn: () => { throw new Error('host already running'); },
       argv: [],
       env: {},
@@ -356,7 +362,7 @@ test('R1-01 B1 普通烧录挂起恢复、resetAfter hard、独立 reset、COM7�
 
   // 1) 普通 flash（无 reset）：suspend/resume 不得产生新 online / wakeup / bootEpoch 或伪周期。
   const plain = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000,
   });
   assert.equal(plain.payload.ok, true, JSON.stringify(plain));
@@ -370,7 +376,7 @@ test('R1-01 B1 普通烧录挂起恢复、resetAfter hard、独立 reset、COM7�
 
   // 2) flash + resetAfter:hard：顺序 flash → reset → boot；reset 是 bootEpoch 边界但不算深睡唤醒。
   const withReset = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000, resetAfter: 'hard', bootLogMs: 80, resetTimeoutMs: 1000,
   });
   assert.equal(withReset.payload.ok, true, JSON.stringify(withReset));
@@ -398,7 +404,7 @@ test('R1-01 B1 普通烧录挂起恢复、resetAfter hard、独立 reset、COM7�
 
   // 3) 独立 reset：同样不增加 wakeups，bootEpoch 继续单次推进，boot 与 reset 共享 epoch。
   const standalone = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'reset', sessionId: id, bootLogMs: 80, resetTimeoutMs: 1000,
+    action: 'reset', devSessionId: id, bootLogMs: 80, resetTimeoutMs: 1000,
   });
   assert.equal(standalone.isError, undefined, JSON.stringify(standalone));
   assert.equal(standalone.payload.ok, true, JSON.stringify(standalone));
@@ -474,7 +480,7 @@ test('R1-02 B1 正向对照：设备侧深睡日志 + 离线 + DEEPSLEEP_RESET �
   // B：仅人为 serial_close（无设备侧深睡证据）→ 观测边界，不算完整周期、不计唤醒。
   const b = await stack.openSession({ portPath: 'COM8', stableId: 'B' });
   await emitBootAndWait(stack, 'B', 'I (1) boot: RX ready\r\n');
-  const closed = await stack.callMcp(PROJECT, 'serial_close', { sessionId: b.id });
+  const closed = await stack.callMcp(PROJECT, 'serial_close', { devSessionId: b.id });
   assert.equal(closed.payload.ok, true, JSON.stringify(closed));
   await waitUntil(async () => (await stack.timelineEvents('B')).some((event) => event.kind === 'session-closed'), 3000, 'session-closed');
   const reportB = await stack.report(PROJECT, { stableId: 'B' });
@@ -502,15 +508,19 @@ test('R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨�
   const transportA = stack.latestTransport();
   transportA.emitData(frameA);
   const bootA = await waitUntil(async () => (await stack.timelineEvents('A')).find((event) => event.kind === 'boot') ?? null, 3000, 'A boot');
-  const refA = bootA.evidenceRefs[0];
+  const logRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'log');
+  const rawRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.ok(logRefA && rawRefA, 'boot 需要 log/raw 两条单形状引用');
   const expectedA = Buffer.byteLength(prefixA, 'utf8');
   const totalA = Buffer.byteLength(frameA, 'utf8');
-  assert.equal(refA.rawByteOffset, expectedA, `A rawByteOffset 应为行首字节偏移 ${expectedA}（帧总长 ${totalA}）`);
-  assert.notEqual(refA.rawByteOffset, totalA, 'rawByteOffset 不得是帧尾/文件总长');
-  const rawA = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: a.id, byteOffset: refA.rawByteOffset, maxBytes: 128 });
+  assert.equal(rawRefA.byteOffset, expectedA, `A raw byteOffset 应为行首字节偏移 ${expectedA}（帧总长 ${totalA}）`);
+  assert.notEqual(rawRefA.byteOffset, totalA, 'raw byteOffset 不得是帧尾/文件总长');
+  assert.equal(Number.isInteger(logRefA.offsetBytes) && logRefA.offsetBytes >= 0, true);
+  assert.equal(Number.isInteger(logRefA.lineCursor) && logRefA.lineCursor >= 1, true);
+  const rawA = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: a.id, byteOffset: rawRefA.byteOffset, maxBytes: 128 });
   assert.equal(rawA.isError, undefined, JSON.stringify(rawA));
   const rawAText = Buffer.from(rawA.payload.bytes, 'base64').toString('utf8');
-  assert.ok(rawAText.startsWith('I (1) boot: RX ready'), `A 按 rawByteOffset 读回应以该行开头: ${JSON.stringify(rawAText)}`);
+  assert.ok(rawAText.startsWith('I (1) boot: RX ready'), `A 按 raw byteOffset 读回应以该行开头: ${JSON.stringify(rawAText)}`);
   assert.match(rawAText, /tail/, '从行首偏移读到该行及其后续字节');
 
   // B：跨帧断行 + UTF-8 码点跨帧切分（Buffer 级切块）→ rawByteOffset 仍精确到行首源字节。
@@ -526,14 +536,14 @@ test('R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨�
     await wait(8);
   }
   const bootB = await waitUntil(async () => (await stack.timelineEvents('B')).find((event) => event.kind === 'boot') ?? null, 3000, 'B boot');
-  const refB = bootB.evidenceRefs[0];
+  const rawRefB = bootB.evidenceRefs.find((ref) => ref.kind === 'raw');
   const expectedB = Buffer.byteLength(prefixB, 'utf8');
-  assert.equal(refB.rawByteOffset, expectedB, `B rawByteOffset 应为 ${expectedB}（跨帧/多字节均按源字节计）`);
-  const rawB = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: b.id, byteOffset: refB.rawByteOffset, maxBytes: 128 });
+  assert.equal(rawRefB.byteOffset, expectedB, `B raw byteOffset 应为 ${expectedB}（跨帧/多字节均按源字节计）`);
+  const rawB = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: b.id, byteOffset: rawRefB.byteOffset, maxBytes: 128 });
   assert.equal(rawB.isError, undefined, JSON.stringify(rawB));
   const rawBText = Buffer.from(rawB.payload.bytes, 'base64').toString('utf8');
   assert.ok(rawBText.startsWith('I (1) boot: RX ready after split'), `B 读回内容应以该行开头: ${JSON.stringify(rawBText)}`);
-  const rawBAll = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: b.id, byteOffset: 0, maxBytes: 1024 });
+  const rawBAll = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: b.id, byteOffset: 0, maxBytes: 1024 });
   const rawBAllBuffer = Buffer.from(rawBAll.payload.bytes, 'base64');
   assert.equal(rawBAllBuffer.equals(fullB), true, 'B raw.bin 完整保留全部跨帧字节（含多字节字符）');
 
@@ -542,15 +552,15 @@ test('R2-01 B2 rawByteOffset 为行首原始 RX 字节偏移：同帧多行/跨�
   const transportC = stack.latestTransport();
   transportC.emitData('I (1) boot: RX ready\r\n中文尾行\r\n');
   const bootC = await waitUntil(async () => (await stack.timelineEvents('C')).find((event) => event.kind === 'boot') ?? null, 3000, 'C boot');
-  const refC = bootC.evidenceRefs[0];
-  assert.equal(refC.rawByteOffset, 0);
-  const rawC = await stack.callMcp(PROJECT, 'serial_raw_read', { sessionId: c.id, byteOffset: refC.rawByteOffset, maxBytes: 128 });
+  const rawRefC = bootC.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.equal(rawRefC.byteOffset, 0);
+  const rawC = await stack.callMcp(PROJECT, 'serial_raw_read', { devSessionId: c.id, byteOffset: rawRefC.byteOffset, maxBytes: 128 });
   const rawCText = Buffer.from(rawC.payload.bytes, 'base64').toString('utf8');
   assert.ok(rawCText.startsWith('I (1) boot: RX ready'), 'C 按 rawByteOffset=0 读回以 boot 行开头');
   assert.ok(rawCText.includes('中文尾行'), 'C 读回包含同一帧后续行');
 
-  // 归档路径：EvidenceRef.offsetBytes 读回的归档内容仍需包含该 boot 行。
-  const archiveA = await stack.callMcp(PROJECT, 'serial_read', { sessionId: a.id, offsetBytes: refA.offsetBytes, maxBytes: 4096 });
+  // 归档路径：log evidenceRef.offsetBytes 读回的归档内容仍需包含该 boot 行。
+  const archiveA = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: a.id, offsetBytes: logRefA.offsetBytes, maxBytes: 4096 });
   assert.equal(archiveA.isError, undefined, JSON.stringify(archiveA));
   const archiveTextA = Buffer.from(archiveA.payload.bytes, 'base64').toString('utf8');
   assert.match(archiveTextA, /RX ready/);
@@ -573,7 +583,7 @@ test('R3-01 B3 截断/省略启动日志（无 dropped 帧）必须落 gap/unver
   await emitBootAndWait(stack, 'A', 'I (1) boot: RX ready\r\n');
 
   const reset = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'reset', sessionId: id, bootLogMs: 80, resetTimeoutMs: 1000,
+    action: 'reset', devSessionId: id, bootLogMs: 80, resetTimeoutMs: 1000,
   });
   assert.equal(reset.isError, undefined, JSON.stringify(reset));
   assert.equal(reset.payload.ok, true, JSON.stringify(reset));
@@ -603,7 +613,7 @@ test('R3-01 B3 截断/省略启动日志（无 dropped 帧）必须落 gap/unver
   assert.equal(report.unverified.some((entry) => entry.kind === 'boot' && entry.seq === unverifiedBoot.seq), true);
   assert.equal(report.events.find((event) => event.kind === 'gap' && event.reason === 'boot-log-gap')?.details?.truncated, true);
 
-  const closed = await stack.callMcp(PROJECT, 'serial_close', { sessionId: id });
+  const closed = await stack.callMcp(PROJECT, 'serial_close', { devSessionId: id });
   assert.equal(closed.payload.ok, true, JSON.stringify(closed));
   await waitUntil(async () => (await stack.timelineEvents('A')).some((event) => event.kind === 'session-closed'), 3000, 'session-closed');
   const afterClose = await stack.report(PROJECT, { stableId: 'A' });
@@ -643,7 +653,7 @@ test('R3-02 B3 正向对照：完整启动日志 + 设备侧深睡证据（sleep
   assert.equal(beforeClose.cycles.items[0].boot, true);
   assert.equal(beforeClose.cycles.items[0].wakeupConfirmed, true);
   assert.notEqual(beforeClose.cycles.items[0].offlineAt, null);
-  const closed = await stack.callMcp(PROJECT, 'serial_close', { sessionId: id });
+  const closed = await stack.callMcp(PROJECT, 'serial_close', { devSessionId: id });
   assert.equal(closed.payload.ok, true, JSON.stringify(closed));
   const afterClose = await stack.report(PROJECT, { stableId: 'A' });
   assert.equal(afterClose.cycles.complete, 1, '已由物理 offline 闭合的完整周期不因 session-closed 被抹去');
@@ -660,7 +670,7 @@ test('R4-01 B4 会话 open 期间到达的启动日志进入时间线：online�
   stack.onOpenEmit = 'I (1) boot: RX ready\r\n';
   const a = await stack.openSession({ portPath: 'COM7', stableId: 'A' });
   const bootA = await waitUntil(async () => (await stack.timelineEvents('A')).find((event) => event.kind === 'boot') ?? null, 3000, 'A boot');
-  const readA = await stack.callMcp(PROJECT, 'serial_read', { sessionId: a.id, include: 'both' });
+  const readA = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: a.id, include: 'both' });
   assert.equal(readA.isError, undefined, JSON.stringify(readA));
   assert.equal(readA.payload.totalLines >= 1, true);
   assert.match(readA.payload.text, /RX ready/, '行确实进入会话缓冲/归档');
@@ -670,9 +680,11 @@ test('R4-01 B4 会话 open 期间到达的启动日志进入时间线：online�
   assert.equal(cycleA.boot, true);
   assert.equal(cycleA.bootEpoch, 1);
   assert.equal(reportA.unverified.some((entry) => entry.kind === 'boot-cycle' && entry.reason === 'boot-log-missing'), false);
-  assert.equal(bootA.evidenceRefs[0].lineCursor, 1);
-  assert.equal(bootA.evidenceRefs[0].rawByteOffset, 0);
-  assert.equal(bootA.evidenceRefs[0].sessionId, a.id);
+  const bootLogRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'log');
+  const bootRawRefA = bootA.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.equal(bootLogRefA.lineCursor, 1);
+  assert.equal(bootRawRefA.byteOffset, 0);
+  assert.equal(bootLogRefA.sessionId, a.id);
 
   // B：open 期间同一帧多行（boot 为第 2 行），open 后再来一行 boot → 同一 bootEpoch 只记一条，且按行首字节偏移引用。
   stack.onOpenEmit = 'noise-line\r\nI (2) boot: RX ready\r\nmore-after\r\n';
@@ -683,9 +695,11 @@ test('R4-01 B4 会话 open 期间到达的启动日志进入时间线：online�
   const reportB = await stack.report(PROJECT, { stableId: 'B' });
   assert.deepEqual(reportB.events.map((event) => event.kind), ['online', 'boot'], '同一 bootEpoch 不重复记 boot');
   const bootB = reportB.events.find((event) => event.kind === 'boot');
-  assert.equal(bootB.evidenceRefs[0].lineCursor, 2);
-  assert.equal(bootB.evidenceRefs[0].rawByteOffset, Buffer.byteLength('noise-line\r\n', 'utf8'));
-  assert.equal(bootB.evidenceRefs[0].sessionId, b.id);
+  const bootLogRefB = bootB.evidenceRefs.find((ref) => ref.kind === 'log');
+  const bootRawRefB = bootB.evidenceRefs.find((ref) => ref.kind === 'raw');
+  assert.equal(bootLogRefB.lineCursor, 2);
+  assert.equal(bootRawRefB.byteOffset, Buffer.byteLength('noise-line\r\n', 'utf8'));
+  assert.equal(bootLogRefB.sessionId, b.id);
   assert.equal(reportB.cycles.items[0].boot, true);
   assert.equal(reportB.unverified.some((entry) => entry.kind === 'boot-cycle'), false);
 
@@ -825,10 +839,10 @@ test('R6-01 非阻断#4 serial_read 默认 maxBytes=8192（活跃与归档同口
   const longLine = 'A'.repeat(10000);
   stack.latestTransport().emitData(`${longLine}\r\n`);
   await waitUntil(async () => {
-    const read = await stack.callMcp(PROJECT, 'serial_read', { sessionId: a.id, maxBytes: 1048576 });
+    const read = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: a.id, maxBytes: 1048576 });
     return read.payload.totalLines >= 1 ? read : null;
   }, 3000, 'A long line buffered');
-  const activeDefault = await stack.callMcp(PROJECT, 'serial_read', { sessionId: a.id });
+  const activeDefault = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: a.id });
   assert.equal(activeDefault.isError, undefined, JSON.stringify(activeDefault));
   assert.equal(activeDefault.payload.lineCount, 1);
   assert.equal(Buffer.byteLength(activeDefault.payload.events[0].text, 'utf8'), 8192, '活跃模式默认 maxBytes=8192');
@@ -840,29 +854,29 @@ test('R6-01 非阻断#4 serial_read 默认 maxBytes=8192（活跃与归档同口
   const lines = Array.from({ length: 20 }, (_, index) => `${String(index).padStart(3, '0')}-${'B'.repeat(1000)}`).join('\r\n') + '\r\n';
   stack.latestTransport().emitData(lines);
   await waitUntil(async () => {
-    const read = await stack.callMcp(PROJECT, 'serial_read', { sessionId: b.id, maxBytes: 1048576 });
+    const read = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: b.id, maxBytes: 1048576 });
     return read.payload.totalLines >= 20 ? read : null;
   }, 3000, 'B lines buffered');
-  const closedB = await stack.callMcp(PROJECT, 'serial_close', { sessionId: b.id });
+  const closedB = await stack.callMcp(PROJECT, 'serial_close', { devSessionId: b.id });
   assert.equal(closedB.payload.ok, true, JSON.stringify(closedB));
   await waitUntil(async () => {
-    const page = await stack.callMcp(PROJECT, 'serial_read', { sessionId: b.id, offsetBytes: 0 });
+    const page = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: b.id, offsetBytes: 0 });
     return page.isError === undefined && page.payload.ok === true ? page : null;
   }, 4000, 'archive readable');
-  const archiveDefault = await stack.callMcp(PROJECT, 'serial_read', { sessionId: b.id, offsetBytes: 0 });
+  const archiveDefault = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: b.id, offsetBytes: 0 });
   assert.equal(archiveDefault.isError, undefined, JSON.stringify(archiveDefault));
   const archiveBytes = Buffer.from(archiveDefault.payload.bytes, 'base64');
   assert.ok(archiveBytes.length > 0 && archiveBytes.length <= 8192, `归档默认页应 ≤8192 字节，实际 ${archiveBytes.length}`);
   assert.ok(archiveBytes.length >= 1000, '至少返回一整行');
   assert.equal(archiveDefault.payload.eof, false, '还有后续页');
-  const archiveAll = await stack.callMcp(PROJECT, 'serial_read', { sessionId: b.id, offsetBytes: 0, maxBytes: 1048576 });
+  const archiveAll = await stack.callMcp(PROJECT, 'serial_read', { devSessionId: b.id, offsetBytes: 0, maxBytes: 1048576 });
   assert.ok(Buffer.from(archiveAll.payload.bytes, 'base64').length > 8192, '显式大 maxBytes 可读更多');
 
   // MCP 工具层边界校验 → tool/invalid-arguments（不落到动作层 session/validation-failed）。
   const badCases = [
-    ['serial_read', { sessionId: a.id, maxBytes: 0 }, /maxBytes must be an integer between 1 and 1048576/],
-    ['serial_read', { sessionId: a.id, maxBytes: 1048577 }, /maxBytes must be an integer between 1 and 1048576/],
-    ['serial_read', { sessionId: a.id, maxBytes: 1.5 }, /maxBytes must be (?:integer|an integer between 1 and 1048576)/],
+    ['serial_read', { devSessionId: a.id, maxBytes: 0 }, /maxBytes must be an integer between 1 and 1048576/],
+    ['serial_read', { devSessionId: a.id, maxBytes: 1048577 }, /maxBytes must be an integer between 1 and 1048576/],
+    ['serial_read', { devSessionId: a.id, maxBytes: 1.5 }, /maxBytes must be (?:integer|an integer between 1 and 1048576)/],
     ['serial_status', { stableId: 'A', sinceSeq: -1 }, /sinceSeq must be >= 0/],
     ['serial_status', { stableId: 'A', sinceCursor: -1 }, /sinceCursor must be >= 0/],
   ];
@@ -876,7 +890,7 @@ test('R6-01 非阻断#4 serial_read 默认 maxBytes=8192（活跃与归档同口
 
 /* ───────────────────────── 非阻断：history 身份归一 + stdio/RPC ───────────────────────── */
 
-test('R7-01 非阻断#5 serial_flash history 使用身份归一口径：小写 PnP 查询在 MCP/stdio/RPC 均命中同一记录', async (t) => {
+test('R7-01 非阻断#5 serial_flash history 按显式 devSessionId 在 MCP/stdio/RPC 均命中同一记录，stableId 不再选会话', async (t) => {
   const dir = await mkdtemp(path.join(tmpdir(), 's3-r7-01-'));
   const firmwarePath = path.join(dir, 'fw.bin');
   await writeFile(firmwarePath, BIN);
@@ -886,34 +900,38 @@ test('R7-01 非阻断#5 serial_flash history 使用身份归一口径：小写 P
   await cleanupDir(t, dir);
   const { id, session } = await stack.openSession({ portPath: 'COM7', stableId: UPPER_PNP });
   const flashed = await stack.callMcp(PROJECT, 'serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: id, firmwarePath, offset: '0x10000', expectedChip: 'esp32s3',
     sha256: sha256(BIN), timeoutMs: 5000,
   });
   assert.equal(flashed.payload.ok, true, JSON.stringify(flashed));
   await waitUntil(() => session.getState() === 'connected', 5000, 'session recovered');
 
-  const viaMcp = await stack.callMcp(PROJECT, 'serial_flash', { action: 'history', stableId: LOWER_PNP });
+  const viaMcp = await stack.callMcp(PROJECT, 'serial_flash', { action: 'history', devSessionId: id });
   assert.equal(viaMcp.isError, undefined, JSON.stringify(viaMcp));
   assert.equal(viaMcp.payload.ok, true, JSON.stringify(viaMcp));
-  assert.equal(viaMcp.payload.records.length, 1, 'MCP 小写 PnP 应命中规范大写记录');
+  assert.equal(viaMcp.payload.records.length, 1, 'MCP 显式 devSessionId 应命中该记录的烧录历史');
   assert.equal(viaMcp.payload.records[0].flashId, flashed.payload.flashId);
-  assert.equal(viaMcp.payload.stableId, UPPER_PNP, '返回归一后的 stableId');
+  assert.equal(viaMcp.payload.sessionId, id);
 
-  const viaStdio = await stack.callStdio(PROJECT, 'serial_flash', { action: 'history', stableId: LOWER_PNP });
+  const viaStdio = await stack.callStdio(PROJECT, 'serial_flash', { action: 'history', devSessionId: id });
   assert.equal(viaStdio.isError, undefined, JSON.stringify(viaStdio));
   assert.equal(viaStdio.payload.ok, true, JSON.stringify(viaStdio));
   assert.equal(viaStdio.payload.records.length, 1, 'stdio 代理同样命中');
   assert.equal(viaStdio.payload.records[0].flashId, flashed.payload.flashId);
-  assert.equal(viaStdio.payload.stableId, UPPER_PNP);
+  assert.equal(viaStdio.payload.sessionId, id);
 
   const projectToken = stack.tokenFor(PROJECT);
   const viaRpc = await stack.callRpc('serial.flash', {
-    action: 'history', stableId: LOWER_PNP, projectKey: PROJECT,
+    action: 'history', devSessionId: id, projectKey: PROJECT,
   }, projectToken);
   assert.equal(viaRpc.ok, true, JSON.stringify(viaRpc));
   assert.equal(viaRpc.records.length, 1, 'RPC 同样命中');
   assert.equal(viaRpc.records[0].flashId, flashed.payload.flashId);
-  assert.equal(viaRpc.stableId, UPPER_PNP);
+  assert.equal(viaRpc.sessionId, id);
+
+  const legacySelector = await stack.callMcp(PROJECT, 'serial_flash', { action: 'history', stableId: LOWER_PNP });
+  assert.equal(legacySelector.isError, true, 'serial_flash 入口不再接受 stableId 选会话');
+  assert.equal(legacySelector.payload.error.code, 'flash/invalid-plan');
 });
 
 /* ───────────────────────── 非阻断：serial_wait 边界与区间账本 ───────────────────────── */
@@ -1117,8 +1135,30 @@ test('R10-01 非阻断#7 启动证据判据收紧：普通应用日志提及 boo
     port: 'COM7',
     bootEpoch: 1,
     evidenceRefs: [
-      { sessionId: 'sess-1', at: iso(baseAt + index * 1000), source: 'serial', lineCursor: index * 2 + 1 },
-      { sessionId: 'sess-1', at: iso(baseAt + index * 1000), source: 'serial', lineCursor: index * 2 + 2 },
+      {
+        kind: 'log',
+        archiveId: 'arc_test_rework',
+        channelId: 'sess-1:serial',
+        sessionId: 'sess-1',
+        source: 'serial',
+        lineCursor: index * 2 + 1,
+        offsetBytes: index * 40,
+        length: 20,
+        sha256: 'a'.repeat(64),
+        at: baseAt + index * 1000,
+      },
+      {
+        kind: 'log',
+        archiveId: 'arc_test_rework',
+        channelId: 'sess-1:serial',
+        sessionId: 'sess-1',
+        source: 'serial',
+        lineCursor: index * 2 + 2,
+        offsetBytes: index * 40 + 20,
+        length: 20,
+        sha256: 'b'.repeat(64),
+        at: baseAt + index * 1000,
+      },
     ],
     validity: 'observed',
   }));

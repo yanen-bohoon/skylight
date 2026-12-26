@@ -258,7 +258,7 @@ test('serial.read: events mirror returned lines with normalized kinds and absolu
   session.appendFlashOutput('flash out\n');
 
   const { call } = makeDispatcher(session);
-  const result = await call('serial.read', { sessionId: session.id });
+  const result = await call('serial.read', { devSessionId: session.id });
   assert.equal(result.ok, true, JSON.stringify(result));
   const value = result.value;
   assert.deepEqual(Object.keys(value).sort(), ['dropped', 'events', 'lineCount', 'nextCursor', 'raw', 'text', 'totalLines']);
@@ -285,7 +285,7 @@ test('serial.read: events mirror returned lines with normalized kinds and absolu
   }
 
   // 传回 nextCursor：没有新行时 lineCount=0、events=[]、nextCursor 原地不动。
-  const empty = await call('serial.read', { sessionId: session.id, cursor: value.nextCursor });
+  const empty = await call('serial.read', { devSessionId: session.id, cursor: value.nextCursor });
   assert.equal(empty.ok, true);
   assert.equal(empty.value.lineCount, 0);
   assert.deepEqual(empty.value.events, []);
@@ -293,7 +293,7 @@ test('serial.read: events mirror returned lines with normalized kinds and absolu
 
   // 新行到达后从游标续读，只返回新行且事件游标接续绝对行号。
   transport.emitData(Buffer.from('after\n'));
-  const next = await call('serial.read', { sessionId: session.id, cursor: 6 });
+  const next = await call('serial.read', { devSessionId: session.id, cursor: 6 });
   assert.equal(next.ok, true);
   assert.equal(next.value.lineCount, 1);
   assert.equal(next.value.text, 'after');
@@ -309,7 +309,7 @@ test('serial.read: maxLines limits lines before the whole-line maxBytes budget',
   transport.emitData(Buffer.from('abcd\nef\nghij\n'));
   const { call } = makeDispatcher(session);
 
-  const byLines = await call('serial.read', { sessionId: session.id, maxLines: 2 });
+  const byLines = await call('serial.read', { devSessionId: session.id, maxLines: 2 });
   assert.equal(byLines.ok, true);
   assert.equal(byLines.value.lineCount, 2);
   assert.equal(byLines.value.text, 'abcd\nef');
@@ -319,7 +319,7 @@ test('serial.read: maxLines limits lines before the whole-line maxBytes budget',
   assert.equal(byLines.value.totalLines, 3);
 
   // maxBytes=7：4 + 换行 1 + 2 = 7 正好装下两行；第三行 4+1 超预算 → 停在两行。
-  const byBytes = await call('serial.read', { sessionId: session.id, maxBytes: 7 });
+  const byBytes = await call('serial.read', { devSessionId: session.id, maxBytes: 7 });
   assert.equal(byBytes.ok, true);
   assert.equal(byBytes.value.lineCount, 2);
   assert.equal(byBytes.value.text, 'abcd\nef');
@@ -327,14 +327,14 @@ test('serial.read: maxLines limits lines before the whole-line maxBytes budget',
   assert.equal(byBytes.value.nextCursor, 3);
 
   // maxBytes=6：换行也占整行预算；4 + 1 + 2 = 7 超预算 → 只回第一行。
-  const newlineBudget = await call('serial.read', { sessionId: session.id, maxBytes: 6 });
+  const newlineBudget = await call('serial.read', { devSessionId: session.id, maxBytes: 6 });
   assert.equal(newlineBudget.ok, true);
   assert.equal(newlineBudget.value.lineCount, 1);
   assert.equal(newlineBudget.value.text, 'abcd');
   assert.equal(newlineBudget.value.nextCursor, 2);
 
   // maxBytes=4：第一行自身正好 4 字节不算超；换行+第二行放不下 → 只回一行。
-  const exact = await call('serial.read', { sessionId: session.id, maxBytes: 4 });
+  const exact = await call('serial.read', { devSessionId: session.id, maxBytes: 4 });
   assert.equal(exact.ok, true);
   assert.equal(exact.value.lineCount, 1);
   assert.equal(exact.value.text, 'abcd');
@@ -342,7 +342,7 @@ test('serial.read: maxLines limits lines before the whole-line maxBytes budget',
   assert.equal(Object.hasOwn(exact.value.events[0], 'truncated'), false);
 
   // maxBytes<=0 不切字节：返回全部完整行。
-  const zero = await call('serial.read', { sessionId: session.id, maxBytes: 0 });
+  const zero = await call('serial.read', { devSessionId: session.id, maxBytes: 0 });
   assert.equal(zero.ok, true);
   assert.equal(zero.value.lineCount, 3);
   assert.equal(zero.value.text, 'abcd\nef\nghij');
@@ -364,7 +364,7 @@ test('serial.read: a first line over maxBytes is truncated on a UTF-8 boundary a
     { maxBytes: 1, text: '' },
   ];
   for (const { maxBytes, text } of cases) {
-    const result = await call('serial.read', { sessionId: session.id, maxBytes });
+    const result = await call('serial.read', { devSessionId: session.id, maxBytes });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.value.lineCount, 1, `maxBytes=${maxBytes} 只回首行`);
     assert.equal(result.value.text, text, `maxBytes=${maxBytes} 按 UTF-8 边界截断`);
@@ -377,7 +377,7 @@ test('serial.read: a first line over maxBytes is truncated on a UTF-8 boundary a
   }
 
   // 截断只作用于返回视图；会话缓冲里的原行仍完整。
-  const full = await call('serial.read', { sessionId: session.id, cursor: 2 });
+  const full = await call('serial.read', { devSessionId: session.id, cursor: 2 });
   assert.equal(full.value.text, 'next');
   assert.equal(full.value.events[0].truncated, undefined);
   await session.close();
@@ -387,7 +387,7 @@ test('serial.read: dropped counts lines before the retained window and events ca
   const { session, transport } = await openSession({ maxLines: 2, maxBytes: 1024 });
   transport.emitData(Buffer.from('one\ntwo\nthree\nfour\n'));
   const { call } = makeDispatcher(session);
-  const result = await call('serial.read', { sessionId: session.id, cursor: 1 });
+  const result = await call('serial.read', { devSessionId: session.id, cursor: 1 });
   assert.equal(result.ok, true);
   assert.equal(result.value.totalLines, 4);
   assert.equal(result.value.lineCount, 2);
@@ -405,7 +405,7 @@ test('serial.snapshot keeps raw line objects and adds no events; serial.read rej
   await session.write('tx\n');
   const { call } = makeDispatcher(session);
 
-  const snapshot = await call('serial.snapshot', { sessionId: session.id });
+  const snapshot = await call('serial.snapshot', { devSessionId: session.id });
   assert.equal(snapshot.ok, true);
   assert.deepEqual(Object.keys(snapshot.value).sort(), ['lines', 'stats']);
   assert.equal(Object.hasOwn(snapshot.value, 'events'), false, 'serial.snapshot 不新增 events');
@@ -413,10 +413,10 @@ test('serial.snapshot keeps raw line objects and adds no events; serial.read rej
   assert.equal(snapshot.value.lines[1].kind, 'tx');
   assert.equal(snapshot.value.lines[1].direction, 'tx');
 
-  const badLines = await call('serial.read', { sessionId: session.id, maxLines: 0 });
+  const badLines = await call('serial.read', { devSessionId: session.id, maxLines: 0 });
   assert.equal(badLines.ok, false);
   assert.equal(badLines.error.code, 'session/validation-failed');
-  const fractional = await call('serial.read', { sessionId: session.id, maxLines: 1.5 });
+  const fractional = await call('serial.read', { devSessionId: session.id, maxLines: 1.5 });
   assert.equal(fractional.ok, false);
   assert.equal(fractional.error.code, 'session/validation-failed');
   await session.close();

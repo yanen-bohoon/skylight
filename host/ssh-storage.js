@@ -1,11 +1,20 @@
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { resolveStorageRoot } from './storage-paths.js';
+import {
+  P5_MAINTENANCE_DIR,
+  P5_MAINTENANCE_LOCK_FILE,
+  P5MaintenanceLockError,
+  acquireP5MaintenanceLock,
+  isP5MaintenanceLockHeld,
+  p5MaintenanceLockPath,
+} from './p5-maintenance-lock.js';
 import {
   chmod as nodeChmod,
   mkdir as nodeMkdir,
   readFile as nodeReadFile,
   rename as nodeRename,
+  rm as nodeRm,
   writeFile as nodeWriteFile,
 } from 'node:fs/promises';
 
@@ -117,6 +126,27 @@ export async function writeFileAtomically({
   }
 }
 
+/** Decode one stored JSON document; shared by the base store and the P5 switch view. */
+function decodeJsonDocument(text) {
+  if (Buffer.isBuffer(text)) text = text.toString('utf8');
+  if (typeof text !== 'string') {
+    throw new SshStorageError('ssh/storage-corrupt', 'SSH storage is corrupt');
+  }
+  if (text.trim().length === 0) return undefined;
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    // Never quote the offending text: a corrupted document may contain
+    // ciphertext or other sensitive material.
+    throw new SshStorageError('ssh/storage-corrupt', 'SSH storage is corrupt');
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new SshStorageError('ssh/storage-corrupt', 'SSH storage is corrupt');
+  }
+  return value;
+}
+
 /**
  * JSON document store used by the profile and host-key records. Writes are
  * serialized in one process and replaced atomically (temp file + rename), with
@@ -165,23 +195,7 @@ export class JsonFileDocumentStore {
       if (isENOENT(error)) return undefined;
       throw new SshStorageError('ssh/storage-unavailable', 'SSH storage is unavailable');
     }
-    if (Buffer.isBuffer(text)) text = text.toString('utf8');
-    if (typeof text !== 'string') {
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH storage is corrupt');
-    }
-    if (text.trim().length === 0) return undefined;
-    let value;
-    try {
-      value = JSON.parse(text);
-    } catch {
-      // Never quote the offending text: a corrupted document may contain
-      // ciphertext or other sensitive material.
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH storage is corrupt');
-    }
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-      throw new SshStorageError('ssh/storage-corrupt', 'SSH storage is corrupt');
-    }
-    return value;
+    return decodeJsonDocument(text);
   }
 
   /**
@@ -215,6 +229,163 @@ export class JsonFileDocumentStore {
     this.#queue = this.#queue.then(operation, operation);
     return this.#queue;
   }
+}
+
+/**
+ * P5 一次性切换的读侧门闸（与 app/p5-migrator.mjs 的落盘顺序同一份契约）：
+ * - 完成标记 `migration-p5.json` 在切换最后原子落盘；标记存在时生产只读新文档；
+ * - 标记未落且清单仍是 `inProgress:true`（写出中被 SIGKILL / 中断）时，生产只读
+ *   切换前快照 `migration-p5/pre-switch-snapshot/`，绝不把半成品当权威文档；
+ *   快照缺失/损坏时保持阻断（抛错），不得回落读取半成品；
+ * - 迁移期间（内核维护锁被持有或清单 inProgress）mutable store 写入一律拒绝，避免续跑
+ *   从旧源重算时覆盖迁移期间生产新增的记录；
+ * - 清单已结束（失败恢复/回滚/完成）或从未迁移时，直接读原文档。
+ * 标记/清单位置写在本模块是因为这里才是唯一知道 dataDir 目录结构的存储装配点。
+ */
+const P5_MARKER_FILE = 'migration-p5.json';
+const P5_MIGRATION_DIR = 'migration-p5';
+const P5_MANIFEST_FILE = 'manifest.json';
+const P5_SNAPSHOT_DIR = 'pre-switch-snapshot';
+const P5_SNAPSHOT_INDEX = 'snapshot-files.json';
+export {
+  P5_MAINTENANCE_DIR,
+  P5_MAINTENANCE_LOCK_FILE,
+  P5MaintenanceLockError,
+  acquireP5MaintenanceLock,
+  isP5MaintenanceLockHeld,
+  p5MaintenanceLockPath,
+};
+
+function p5StorageError(message = 'SSH storage is unavailable') {
+  return new SshStorageError('ssh/storage-unavailable', message);
+}
+
+function createP5SwitchAwareDocumentStore({ path, fs, fileName }) {
+  const base = new JsonFileDocumentStore({ path, fs });
+  const directory = dirname(path);
+  const markerPath = join(directory, P5_MARKER_FILE);
+  const manifestPath = join(directory, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
+  const snapshotDir = join(directory, P5_MIGRATION_DIR, P5_SNAPSHOT_DIR);
+
+  async function readOptionalText(file) {
+    try {
+      return await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (isENOENT(error)) return null;
+      throw p5StorageError();
+    }
+  }
+
+  async function readSnapshotView() {
+    const manifestText = await readOptionalText(manifestPath);
+    if (manifestText === null) return { active: false };
+    const manifest = decodeJsonDocument(manifestText);
+    if (manifest === null || manifest === undefined || manifest.inProgress !== true) return { active: false };
+    // inProgress 时快照是唯一权威旧视图；索引/文件缺失必须阻断，绝不回落半成品。
+    const indexText = await readOptionalText(join(snapshotDir, P5_SNAPSHOT_INDEX));
+    if (indexText === null) throw p5StorageError('P5 migration snapshot is unavailable');
+    const index = decodeJsonDocument(indexText);
+    const listed = Array.isArray(index?.files) ? index.files : null;
+    if (listed === null) throw p5StorageError('P5 migration snapshot is unavailable');
+    const entry = listed.find((item) => {
+      const rel = typeof item?.path === 'string' && item.path !== '' ? item.path : null;
+      const name = typeof item?.file === 'string' && item.file !== '' ? item.file : rel;
+      return name === fileName || (rel !== null && basename(rel) === fileName);
+    });
+    if (entry === undefined) throw p5StorageError('P5 migration snapshot is unavailable');
+    if (entry.existed !== true) return { active: true, value: undefined };
+    const snapshotFile = typeof entry.snapshotFile === 'string' && entry.snapshotFile !== ''
+      ? entry.snapshotFile
+      : basename(typeof entry.path === 'string' && entry.path !== '' ? entry.path : fileName);
+    const snapshotText = await readOptionalText(join(snapshotDir, snapshotFile));
+    if (snapshotText === null) throw p5StorageError('P5 migration snapshot is unavailable');
+    return { active: true, value: decodeJsonDocument(snapshotText) };
+  }
+
+  return {
+    path,
+    async read() {
+      const markerText = await readOptionalText(markerPath);
+      if (markerText === null) {
+        const snapshot = await readSnapshotView();
+        if (snapshot.active) return snapshot.value;
+      }
+      return base.read();
+    },
+    async write(value) {
+      // 与迁移共用同一把跨进程维护锁：锁覆盖 marker/manifest 检查、队列排空与完整原子写
+      // （含 temp 写入和 rename）。迁移持锁时立即拒绝；其它生产写持锁时等待串行化。
+      let lock;
+      try {
+        lock = await acquireP5MaintenanceLock({
+          sshDir: directory,
+          kind: 'storage-write',
+          waitMs: 10000,
+          rejectKinds: ['migration', 'host-start', 'rollback'],
+        });
+      } catch {
+        throw p5StorageError('SSH storage is read-only during P5 migration');
+      }
+      try {
+        const markerText = await readOptionalText(markerPath);
+        if (markerText === null) {
+          const manifestText = await readOptionalText(manifestPath);
+          if (manifestText !== null) {
+            const manifest = decodeJsonDocument(manifestText);
+            if (manifest?.inProgress === true) {
+              throw p5StorageError('SSH storage is read-only during P5 migration');
+            }
+          }
+        }
+        return await base.write(value);
+      } finally {
+        await lock.release();
+      }
+    },
+  };
+}
+
+/**
+ * Host 启动/运维只读查询：P5 切换未完成（清单 inProgress 或内核维护锁仍被持有）时为 active；
+ * 完成标记已落盘表示切换已提交，残留锁文件不再阻塞启动。
+ */
+export async function p5MaintenanceStatus({ sshDir, fs = DEFAULT_FILE_SYSTEM, ignoreLockToken = null } = {}) {
+  const directory = assertPath(sshDir, 'sshDir');
+  const markerPath = join(directory, P5_MARKER_FILE);
+  const manifestPath = join(directory, P5_MIGRATION_DIR, P5_MANIFEST_FILE);
+  const readOptional = async (file) => {
+    try {
+      return await fs.readFile(file, 'utf8');
+    } catch (error) {
+      if (isENOENT(error)) return null;
+      return { unavailable: true };
+    }
+  };
+  const marker = await readOptional(markerPath);
+  if (marker !== null && typeof marker === 'object' && marker.unavailable === true) {
+    return { active: true, reason: 'marker-unavailable' };
+  }
+  if (marker !== null) return { active: false, reason: 'completed' };
+  const manifestText = await readOptional(manifestPath);
+  if (manifestText !== null && typeof manifestText === 'object' && manifestText.unavailable === true) {
+    return { active: true, reason: 'manifest-unavailable' };
+  }
+  if (manifestText !== null) {
+    let manifest;
+    try {
+      manifest = decodeJsonDocument(manifestText);
+    } catch {
+      return { active: true, reason: 'manifest-corrupt' };
+    }
+    if (manifest?.inProgress === true) return { active: true, reason: 'in-progress' };
+  }
+  try {
+    const held = await isP5MaintenanceLockHeld({ sshDir: directory, ignoreLockToken });
+    if (held) return { active: true, reason: 'locked' };
+  } catch {
+    return { active: true, reason: 'lock-unavailable' };
+  }
+  return { active: false, reason: null };
 }
 
 function normalizeSecretsDocument(document) {
@@ -367,7 +538,6 @@ function createSecretStore({ dir, fileSystem }) {
  *   hostKeys: object,
  *   audit: object,
  *   hostAudit: object,
- *   archives: object,
  *   projects: object,
  *   secrets: object,
  * }}
@@ -379,22 +549,24 @@ export function createSshStorage({
   secretStore,
 } = {}) {
   const dir = assertPath(dataDir, 'dataDir');
-  const documentAt = (slot, fileName) => (
-    documents[slot] ?? new JsonFileDocumentStore({ path: join(dir, fileName), fs: fileSystem })
-  );
+  const runtimeFs = fileSystem ?? DEFAULT_FILE_SYSTEM;
+  const documentAt = (slot, fileName, { p5SwitchAware = false } = {}) => {
+    if (documents[slot] !== undefined) return documents[slot];
+    if (p5SwitchAware) return createP5SwitchAwareDocumentStore({ path: join(dir, fileName), fs: runtimeFs, fileName });
+    return new JsonFileDocumentStore({ path: join(dir, fileName), fs: fileSystem });
+  };
   return {
     // command-guard 用同步整文件读写，只需要这里解析出的那个路径。
     guardFile: join(dir, 'command-guard.json'),
     profiles: documentAt('profiles', 'ssh-profiles.json'),
     hostKeys: documentAt('hostKeys', 'ssh-host-keys.json'),
-    audit: documentAt('audit', 'ssh-audit.json'),
+    audit: documentAt('audit', 'ssh-audit.json', { p5SwitchAware: true }),
     // 主机级审计（§6 `host-audit.json`）：与 SSH 域审计同目录、不同文件、不同槽位。
-    hostAudit: documentAt('hostAudit', 'host-audit.json'),
+    hostAudit: documentAt('hostAudit', 'host-audit.json', { p5SwitchAware: true }),
     // 第二阶段持久烧录记录（FlashRecord）：同目录、独立文件，Host 重启后可按设备/会话查询。
-    flashRecords: documentAt('flashRecords', 'flash-records.json'),
+    flashRecords: documentAt('flashRecords', 'flash-records.json', { p5SwitchAware: true }),
     // 第三阶段跨周期证据（DeviceTimeline）：同目录、独立文件，Host 重启后可读。
-    deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json'),
-    archives: documentAt('archives', 'terminal-archives.json'),
+    deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json', { p5SwitchAware: true }),
     projects: documentAt('projects', 'projects.json'),
     secrets: secretStore ?? createSecretStore({ dir, fileSystem }),
   };

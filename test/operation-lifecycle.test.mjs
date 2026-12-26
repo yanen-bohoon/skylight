@@ -96,17 +96,30 @@ function blockingFlash() {
   };
 }
 
-const dispatch = (harness, action, params, options = {}) => harness.dispatcher.dispatch(
-  { action, params, client: { kind: 'shell', pid: 1 } },
-  { token: harness.clients.rootToken, ...options },
-);
+const FLASH_PROJECT = 'project-a';
+const flashGrant = () => [{
+  id: 'grant-op', projectKey: FLASH_PROJECT, deviceId: 'sess-dev',
+  actions: ['flash', 'erase', 'reset'], impact: ['all'], scope: 'device',
+  expiresAt: Date.now() + 600_000,
+}];
+const flashBinding = () => ({
+  operationBindingOf: (id) => ({ targetDeviceId: 'sess-dev', channelId: `${id}:serial`, generation: 0 }),
+});
+
+const dispatch = (harness, action, params, options = {}) => {
+  const run = harness.dispatcher.handlesShell(action) ? harness.dispatcher.dispatchShell : harness.dispatcher.dispatch;
+  return run(
+    { action, params, client: { kind: 'shell', pid: 1 } },
+    { token: harness.clients.rootToken, ...options },
+  );
+};
 
 test('F2 dispatcher: abort reaches the service, returns one unified cancelled envelope, and timers/listeners drop to zero', async () => {
   const catalog = blockingCatalog();
   const harness = actionHarness({ services: { catalog: catalog.service } });
   const controller = new AbortController();
 
-  const pending = dispatch(harness, 'ports.list', {}, {
+  const pending = dispatch(harness, 'shell.ports', {}, {
     operationId: 'op-cancel-1',
     deadlineAt: Date.now() + 5000,
     signal: controller.signal,
@@ -132,12 +145,12 @@ test('F2 dispatcher: abort reaches the service, returns one unified cancelled en
   }, '取消后 observer/listener/timer 归零，只留一条已知终态');
 
   // 同请求号 + 同参数摘要：返回同一条已知结果，处理器不再跑第二次。
-  const replay = await dispatch(harness, 'ports.list', {}, { operationId: 'op-cancel-1' });
+  const replay = await dispatch(harness, 'shell.ports', {}, { operationId: 'op-cancel-1' });
   assert.deepEqual(replay, result);
   assert.equal(catalog.state.calls, 1, '重试绝不能重跑已终态的操作');
 
   // 参数变化：直接拒绝（不能把"查一下上一次"变成"用新参数再跑一次"）。
-  const mismatch = await dispatch(harness, 'ports.list', { unexpected: 1 }, { operationId: 'op-cancel-1' });
+  const mismatch = await dispatch(harness, 'shell.ports', { unexpected: 1 }, { operationId: 'op-cancel-1' });
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.error.code, 'session/validation-failed');
   assert.equal(mismatch.error.details.reason, 'operation-mismatch');
@@ -145,37 +158,47 @@ test('F2 dispatcher: abort reaches the service, returns one unified cancelled en
 });
 
 test('F2 dispatcher: a same-id retry while running answers in-progress; another project cannot claim the id', async () => {
-  const catalog = blockingCatalog();
-  const harness = actionHarness({ services: { catalog: catalog.service } });
+  const flash = blockingFlash();
+  const harness = actionHarness({ services: { flash: flash.service, sessions: flashBinding(), flashGrants: flashGrant } });
+  const params = {
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:\\firmware.bin',
+    offset: '0x10000',
+    portPath: 'COM7',
+    grantRef: 'grant-op',
+  };
+  const projectToken = harness.tokenForProject(FLASH_PROJECT);
   const controller = new AbortController();
-  const pending = dispatch(harness, 'ports.list', {}, {
+  const pending = dispatch(harness, 'serial.flash', params, {
+    token: projectToken,
     operationId: 'op-running-1',
     deadlineAt: Date.now() + 5000,
     signal: controller.signal,
   });
-  await until(() => catalog.state.listeners === 1, 'service abort listener');
+  await flash.inWrite;
 
-  const duplicate = await dispatch(harness, 'ports.list', {}, { operationId: 'op-running-1' });
+  const duplicate = await dispatch(harness, 'serial.flash', params, { token: projectToken, operationId: 'op-running-1' });
   assert.equal(duplicate.ok, false);
   assert.equal(duplicate.error.code, 'session/already-active');
   assert.equal(duplicate.error.details.reason, 'operation-in-progress');
   assert.equal(duplicate.error.details.operationId, 'op-running-1');
-  assert.equal(catalog.state.calls, 1, '进行中的请求号不会并发发第二次');
+  assert.equal(flash.state.calls, 1, '进行中的请求号不会并发发第二次');
 
   // 另一个项目拿同一个请求号：归属不同，按参数变化拒绝，连"是否存在"都不透露。
   const otherToken = harness.tokenForProject('project-b');
   const foreign = await harness.dispatcher.dispatch(
-    { action: 'ports.list', params: {}, client: { kind: 'cli', pid: 2 } },
+    { action: 'serial.flash', params, client: { kind: 'cli', pid: 2 } },
     { token: otherToken, operationId: 'op-running-1' },
   );
   assert.equal(foreign.ok, false);
   assert.equal(foreign.error.code, 'session/validation-failed');
   assert.equal(foreign.error.details.reason, 'operation-mismatch');
-  assert.equal(catalog.state.calls, 1);
+  assert.equal(flash.state.calls, 1);
 
   controller.abort();
   const result = await pending;
-  assert.equal(result.error.code, 'session/aborted');
+  assert.equal(result.error.code, 'flash/aborted');
   assert.deepEqual(harness.dispatcher.operationStats(), {
     active: 0, retained: 1, timers: 0, listeners: 0,
   });
@@ -185,7 +208,7 @@ test('F2 dispatcher: an explicit deadline ends the wait with a timeout-marked ab
   const catalog = blockingCatalog();
   const harness = actionHarness({ services: { catalog: catalog.service } });
 
-  const result = await dispatch(harness, 'ports.list', {}, {
+  const result = await dispatch(harness, 'shell.ports', {}, {
     operationId: 'op-deadline-1',
     deadlineAt: Date.now() + 30,
   });
@@ -201,22 +224,27 @@ test('F2 dispatcher: an explicit deadline ends the wait with a timeout-marked ab
   });
 
   // 已知终态同样可重放：期限到点后重试不会又开一个等待。
-  const replay = await dispatch(harness, 'ports.list', {}, { operationId: 'op-deadline-1' });
+  const replay = await dispatch(harness, 'shell.ports', {}, { operationId: 'op-deadline-1' });
   assert.deepEqual(replay, result);
   assert.equal(catalog.state.calls, 1);
 });
 
 test('F2 dispatcher: serial.flash cancellation aborts the signal and preserves the four-axis unknown result', async () => {
   const flash = blockingFlash();
-  const harness = actionHarness({ services: { flash: flash.service } });
+  const harness = actionHarness({ services: { flash: flash.service, sessions: flashBinding(), flashGrants: flashGrant } });
+  const projectToken = harness.tokenForProject(FLASH_PROJECT);
   const controller = new AbortController();
-
-  const pending = dispatch(harness, 'serial.flash', {
+  const flashParams = {
     action: 'flash',
+    devSessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',
-  }, {
+    grantRef: 'grant-op',
+  };
+
+  const pending = dispatch(harness, 'serial.flash', flashParams, {
+    token: projectToken,
     operationId: 'op-flash-1',
     deadlineAt: Date.now() + 5000,
     signal: controller.signal,
@@ -237,19 +265,16 @@ test('F2 dispatcher: serial.flash cancellation aborts the signal and preserves t
     active: 0, retained: 1, timers: 0, listeners: 0,
   });
 
-  const replay = await dispatch(harness, 'serial.flash', {
-    action: 'flash',
-    firmwarePath: 'C:\\firmware.bin',
-    offset: '0x10000',
-    portPath: 'COM7',
-  }, { operationId: 'op-flash-1' });
+  const replay = await dispatch(harness, 'serial.flash', flashParams, {
+    token: projectToken, operationId: 'op-flash-1',
+  });
   assert.deepEqual(replay, result, '重放拿到同一个完成结果');
   assert.equal(flash.state.calls, 1, 'unknown 结果绝不自动重发');
 });
 
 test('F2 dispatcher: a dispatch without a caller operation id is transient (no retained result)', async () => {
   const harness = actionHarness({ services: { catalog: { list: async () => [] } } });
-  const result = await dispatch(harness, 'ports.list', {});
+  const result = await dispatch(harness, 'shell.ports', {});
   assert.equal(result.ok, true);
   assert.deepEqual(harness.dispatcher.operationStats(), {
     active: 0, retained: 0, timers: 0, listeners: 0,
@@ -282,7 +307,7 @@ test('F2 host-server: operation id/deadline headers reach dispatch, and closing 
   });
   request.on('error', () => {});
   try {
-    request.end(JSON.stringify({ action: 'ports.list', params: {}, client: { kind: 'shell' } }));
+    request.end(JSON.stringify({ action: 'shell.ports', params: {}, client: { kind: 'shell' } }));
     await until(() => captures.length === 1, 'dispatcher captured');
 
     assert.equal(captures[0].options.token, 'test-token');
@@ -325,7 +350,7 @@ test('F2 host-server: a normal response does not abort the operation signal', as
         response.on('end', () => resolve({ status: response.statusCode, body: JSON.parse(text) }));
       });
       request.on('error', reject);
-      request.end(JSON.stringify({ action: 'ports.list', params: {}, client: { kind: 'shell' } }));
+      request.end(JSON.stringify({ action: 'shell.ports', params: {}, client: { kind: 'shell' } }));
     });
     assert.equal(answer.status, 200);
     assert.deepEqual(answer.body, { ok: true, value: { ports: [] } });

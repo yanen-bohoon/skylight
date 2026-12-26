@@ -31,6 +31,12 @@ import { actionHarness } from './action-harness.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
+const withDevSessionId = (params = {}) => {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)
+    || !Object.hasOwn(params, 'sessionId') || Object.hasOwn(params, 'devSessionId')) return params;
+  const { sessionId, ...rest } = params;
+  return { ...rest, devSessionId: sessionId };
+};
 const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
@@ -145,7 +151,7 @@ function makeFiveHarness({
   const dispatch = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
     {
       action,
-      params: { projectKey: PROJECT, ...params },
+      params: { projectKey: PROJECT, ...withDevSessionId(params) },
       client: { kind: 'mcp', pid: 1 },
     },
     {
@@ -187,14 +193,14 @@ async function withHost(env, run) {
   }
 }
 
-test('v1.3 清理：旧 D4 debug.openocd 壳能力与 debug-openocd 驱动已删除；公开 41/17 不变', () => {
+test('v1.3 清理：旧 D4 debug.openocd 壳能力与 debug-openocd 驱动已删除；公开 30/17 不变', () => {
   assert.equal(DRIVER_REGISTRY.getCapability('debug.openocd'), null, '旧 D4 壳能力已删除');
   assert.equal(DRIVERS.some((driver) => driver.id === 'debug-openocd'), false, '驱动清单不再含 debug-openocd');
   const { dispatcher } = actionHarness();
-  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure'], '壳能力为只读设备投影与项目注册表');
+  assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard'], '壳能力为只读设备投影与项目注册表');
   assert.equal(DRIVER_REGISTRY.actionRowFor('debug.openocd'), null);
   assert.equal(DRIVER_REGISTRY.mcpMapping().some((entry) => entry.capability === 'debug.openocd'), false);
-  assert.equal(ACTION_LIST.length, 41);
+  assert.equal(ACTION_LIST.length, 30);
   assert.equal(TOOL_NAMES.length, 17);
   assert.deepEqual(TOOL_NAMES.filter((name) => name.startsWith('debug_')), [
     'debug_session', 'debug_inspect', 'debug_control', 'debug_trace', 'debug_experiment',
@@ -262,11 +268,11 @@ test('v1.3 清理：五工具动作不能经壳 /rpc 或公开动作进入，只
     assert.equal(shell.error.code, 'host/internal', `${action} 不能经壳分派口调用`);
     const pub = await call(action, { projectKey: PROJECT, action: 'probes' });
     assert.equal(pub.ok, false, action);
-    assert.equal(pub.error.code, 'host/internal', `${action} 不在公开 41 动作里`);
+    assert.equal(pub.error.code, 'host/internal', `${action} 不在公开 30 动作里`);
   }
   assert.equal(toolCalls, 0);
   assert.equal(dispatcher.debugActions().length, 5, '五工具动作面仍只供 /mcp dispatchDebug');
-  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure']);
+  assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard']);
 });
 
 test('v1.3 清理：组合根开启真实调试时只装配五工具，不创建旧 D4 服务', async () => {

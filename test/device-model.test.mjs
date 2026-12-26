@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   BINDING_STATES,
+  ENDPOINT_KINDS,
   OBSERVATION_AXES,
   RUN_OUTCOMES,
   SEMANTIC_CODES,
@@ -77,7 +78,7 @@ test('device: identity evidence cannot be a COM port (COM 号不是板卡身份)
   assert.equal(Object.isFrozen(device.identityEvidence), true);
 });
 
-test('endpoint: generation / binding 四态与 present 的一致性', () => {
+test('endpoint: generation / binding 四态与 binding/reachability/present 三轴分离', () => {
   const base = {
     projectKey: PROJECT,
     endpointId: 'serial:PNP-1',
@@ -90,6 +91,8 @@ test('endpoint: generation / binding 四态与 present 的一致性', () => {
   };
   const endpoint = createEndpoint(base);
   assert.equal(endpoint.binding, 'candidate');
+  assert.equal(endpoint.reachability, 'online');
+  assert.equal(endpoint.present, true);
   assert.equal(Object.isFrozen(endpoint), true);
 
   for (const binding of BINDING_STATES) {
@@ -97,22 +100,54 @@ test('endpoint: generation / binding 四态与 present 的一致性', () => {
       assert.throws(() => createEndpoint({ ...base, binding, deviceId: null }), /confirmed 绑定必须给出 deviceId/);
       assert.equal(createEndpoint({ ...base, binding }).binding, 'confirmed');
     } else if (binding === 'offline') {
-      assert.throws(() => createEndpoint({ ...base, binding }), /offline 的端点不能同时是 present/);
+      // G2：binding offline 不再强行把接口 presence 一起置 false；三轴可各自独立。
+      const offlineBound = createEndpoint({ ...base, binding, reachability: 'online', present: true });
+      assert.equal(offlineBound.binding, 'offline');
+      assert.equal(offlineBound.reachability, 'online');
+      assert.equal(offlineBound.present, true);
       assert.equal(createEndpoint({ ...base, binding, present: false }).binding, 'offline');
+      assert.equal(createEndpoint({ ...base, binding, present: false }).reachability, 'offline');
     } else {
       assert.equal(createEndpoint({ ...base, binding }).binding, binding);
     }
   }
   assert.throws(() => createEndpoint({ ...base, kind: 'usb' }), (error) => error.code === 'device/invalid');
   assert.throws(() => createEndpoint({ ...base, binding: 'trusted' }), (error) => error.code === 'device/invalid');
+  assert.throws(() => createEndpoint({ ...base, reachability: 'half' }), (error) => error.code === 'device/invalid');
+  // G2：端点种类与冻结契约同一份，包含 ssh / probe / flash。
+  assert.deepEqual([...ENDPOINT_KINDS].sort(), ['flash', 'probe', 'serial', 'ssh']);
+  for (const kind of ['ssh', 'probe', 'flash']) {
+    const created = createEndpoint({ ...base, endpointId: `ep:${kind}`, kind, locator: `${kind}-locator` });
+    assert.equal(created.kind, kind);
+  }
+  // 显式 reachability 可与 present 独立取值（烧录挂起/SSH 不可达不会混写）。
+  const suspended = createEndpoint({ ...base, present: true, reachability: 'unknown' });
+  assert.equal(suspended.present, true);
+  assert.equal(suspended.reachability, 'unknown');
 });
 
 test('evidence: 只接受既有日志/raw 游标，不携带宿主路径', () => {
   const log = createEvidenceRef({ kind: 'log', sessionId: 'serial-log-1', offsetBytes: 42, at: T0 });
-  assert.deepEqual({ ...log }, { kind: 'log', sessionId: 'serial-log-1', offsetBytes: 42, at: T0 });
+  assert.equal(log.kind, 'log');
+  assert.equal(log.sessionId, 'serial-log-1');
+  assert.equal(log.offsetBytes, 42);
+  assert.equal(log.at, T0);
+  assert.equal(typeof log.archiveId, 'string');
+  assert.equal(log.channelId, 'serial-log-1:serial');
+  assert.equal(log.source, 'serial');
+  assert.equal(Number.isInteger(log.lineCursor), true);
+  assert.equal(Number.isInteger(log.length), true);
+  assert.equal(typeof log.sha256, 'string');
+  assert.equal('byteOffset' in log, false, 'log 引用不得携带 raw 字段');
+  assert.equal('rawByteOffset' in log, false, '旧双形状已删除');
 
   const raw = createEvidenceRef({ kind: 'raw', sessionId: 'serial-log-1', byteOffset: 1024 });
-  assert.deepEqual({ ...raw }, { kind: 'raw', sessionId: 'serial-log-1', byteOffset: 1024 });
+  assert.equal(raw.kind, 'raw');
+  assert.equal(raw.byteOffset, 1024);
+  assert.equal(raw.channelId, 'serial-log-1:serial');
+  assert.equal('offsetBytes' in raw, false, 'raw 引用不得携带 log 字段');
+  assert.equal('lineCursor' in raw, false, 'raw 引用不得携带 lineCursor');
+  assert.equal(raw.archiveId, log.archiveId, '同一 project/session/channel/generation 派生同一 archiveId');
 
   assert.throws(
     () => createEvidenceRef({ kind: 'log', sessionId: 'C:/logs/serial-log-1' }),
@@ -396,7 +431,7 @@ test('binding: 重新枚举 generation+1，旧确认失效，控制被拒', () =
   const service = serviceWithDevice();
   const first = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A' },
+    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 1 },
     at: T0,
   });
   assert.equal(first.endpointId, 'serial:PNP-A');
@@ -414,7 +449,7 @@ test('binding: 重新枚举 generation+1，旧确认失效，控制被拒', () =
 
   const moved = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-2', path: 'COM4', stableId: 'PNP-A' },
+    session: { id: 'serial-log-2', path: 'COM4', stableId: 'PNP-A', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 2 },
     at: T0 + 1000,
   });
   assert.equal(moved.generation, 2, '同一接口重新枚举必须递增 generation');
@@ -447,12 +482,12 @@ test('binding: 同一个 COM 号不代表同一块板（换 stableId 就是另�
 
   const endpointA = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A' },
+    session: { id: 'serial-log-1', path: 'COM3', stableId: 'PNP-A', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 1 },
     at: T0,
   });
   const endpointB = service.observeSession({
     projectKey: PROJECT,
-    session: { id: 'serial-log-2', path: 'COM3', stableId: 'PNP-B' },
+    session: { id: 'serial-log-2', path: 'COM3', stableId: 'PNP-B', state: 'open', presence: 'online', channelState: 'open', reachability: 'online', interfacePresence: 'online', generation: 1 },
     at: T0,
   });
   assert.notEqual(endpointA.endpointId, endpointB.endpointId);
@@ -591,4 +626,122 @@ test('runs: 证据 sessionId 复用归档层安全字符集；跨项目设备拒
     () => service.createRun({ scope: GLOBAL_SCOPE, deviceRefs: ['board-1', 'board-b'] }),
     (error) => error.code === 'device/ambiguous',
   );
+});
+
+
+/* ─────────────────── G2：独立轴与 generation 过滤（状态域分离） ─────────────────── */
+
+test('G2 observation: StateProjection drops stale-generation observations, rejects future generation', () => {
+  let now = T0;
+  const projection = new StateProjection({ now: () => now });
+  const live = projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 3,
+  });
+  assert.equal(live.value, 'reachable');
+  assert.equal(projection.currentGeneration(), 3);
+
+  // 旧代次事件：不得覆盖当前投影（也不得重置 TTL/lastObservation）。
+  now += 1000;
+  const stale = projection.observe('target', {
+    value: 'absent', source: 'probe:stale', observedAt: now, ttlMs: 10_000, generation: 2,
+  });
+  assert.equal(stale.value, 'reachable', 'stale generation must not write current projection');
+  assert.equal(projection.currentGeneration(), 3);
+
+  // 新代次必须先显式推进（否则大于当前代次是协议错误）；推进后旧代次再次被拒。
+  assert.deepEqual(projection.advanceGeneration(4), { ok: true, stale: false, reason: null, generation: 4 });
+  assert.equal(projection.advanceGeneration(3).stale, true);
+  const newer = projection.observe('firmware', {
+    value: 'verified', source: 'probe:new', observedAt: now, ttlMs: 60_000, generation: 4,
+  });
+  assert.equal(newer.value, 'verified');
+  assert.equal(projection.currentGeneration(), 4);
+  const oldAfterNew = projection.observe('target', {
+    value: 'absent', source: 'probe:old', observedAt: now, ttlMs: 10_000, generation: 3,
+  });
+  assert.equal(oldAfterNew.value, 'reachable');
+
+  // 未来代次是协议错误，不写当前投影。
+  assert.throws(
+    () => projection.observe('target', {
+      value: 'absent', source: 'probe:future', observedAt: now, ttlMs: 10_000, generation: 5,
+    }),
+    (error) => error.code === 'device/invalid' && /future generation/.test(error.message),
+  );
+  assert.equal(projection.axis('target', { now }).value, 'reachable');
+});
+
+test('G2 observation: per-Channel projection advances on higher authoritative generation and only rejects stale', () => {
+  let now = T0;
+  const projection = new StateProjection({ now: () => now });
+  projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 2, channelKey: 'ch1',
+  });
+  // 同一 Channel 重连/二次离线：权威代次 2→4 必须推进投影而不是抛 future。
+  const advanced = projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 4, channelKey: 'ch1',
+  });
+  assert.equal(advanced.value, 'reachable');
+  assert.equal(projection.currentGeneration('ch1'), 4);
+  // 只拒低于当前代次的迟到事件。
+  now += 1000;
+  const stale = projection.disconnect({ at: now, reason: 'stale-close', generation: 3, channelKey: 'ch1' });
+  assert.equal(stale.axes.target.value, 'reachable', '低于当前 Channel 代次的断连必须丢弃');
+  const current = projection.disconnect({ at: now, reason: 'offline', generation: 4, channelKey: 'ch1' });
+  assert.equal(current.axes.target.value, 'unknown');
+  // 另一 Channel 独立比较：不会把 ch1 的代次当成 ch2 的当前代次。
+  projection.observe('target', {
+    value: 'reachable', source: 'probe:serial', observedAt: now, ttlMs: 10_000, generation: 1, channelKey: 'ch2',
+  });
+  assert.equal(projection.currentGeneration('ch2'), 1);
+});
+
+test('G2 observation: stale-generation invalidate/disconnect cannot clear the current axes', () => {
+  let now = T0;
+  const projection = new StateProjection({ now: () => now });
+  projection.observe('interface', { value: 'online', source: 'session', observedAt: now, ttlMs: 30_000, generation: 7 });
+  const staleDisconnect = projection.disconnect({ at: now, reason: 'stale-close', generation: 6 });
+  assert.equal(staleDisconnect.axes.interface.value, 'online', 'stale close cannot disconnect current axes');
+  const staleInvalidate = projection.invalidate('interface', { at: now, reason: 'stale', generation: 6 });
+  assert.equal(staleInvalidate.value, 'online');
+  assert.equal(projection.currentGeneration(), 7);
+  // 当前代次断连仍然立即让六轴失效。
+  const currentDisconnect = projection.disconnect({ at: now, reason: 'transport-closed', generation: 7 });
+  assert.equal(currentDisconnect.axes.interface.value, 'unknown');
+  assert.equal(currentDisconnect.axes.interface.unavailableReason, 'transport-closed');
+});
+
+test('G2 axes: device-service keeps binding, reachability and interface presence separate on session observe', () => {
+  const service = serviceWithDevice();
+  const online = {
+    id: 'serial-g2', path: 'COM3', stableId: 'PNP-G2', sessionType: 'serial',
+    state: 'open', presence: 'online', reachability: 'online', interfacePresence: 'online',
+  };
+  const first = service.observeSession({ projectKey: PROJECT, session: online, at: T0 });
+  assert.equal(first.binding, 'ambiguous');
+  assert.equal(first.present, true);
+  assert.equal(first.reachability, 'online');
+  assert.equal(first.generation, 1);
+  service.bindDevice({ scope: SCOPE, deviceId: 'board-1', endpointIds: ['serial:PNP-G2'], userConfirmed: true, at: T0 });
+
+  // 烧录挂起：interface presence=suspended、reachable 未知，但端点仍 present；不是断连，也不改绑定。
+  const suspended = service.observeSession({
+    projectKey: PROJECT,
+    session: { ...online, presence: 'suspended', reachability: 'unknown', interfacePresence: 'suspended' },
+    at: T0 + 10,
+  });
+  assert.equal(suspended.present, true);
+  assert.equal(suspended.reachability, 'unknown');
+  assert.equal(suspended.binding, 'confirmed');
+  assert.equal(suspended.generation, 1);
+
+  // 明确离线：reachability/interface/binding 各自落 offline；generation 递增等待复核。
+  const offline = service.observeSession({
+    projectKey: PROJECT,
+    session: { ...online, presence: 'offline', reachability: 'offline', interfacePresence: 'offline' },
+    at: T0 + 20,
+  });
+  assert.equal(offline.present, false);
+  assert.equal(offline.reachability, 'offline');
+  assert.equal(offline.binding, 'offline');
 });

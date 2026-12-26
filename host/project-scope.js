@@ -17,8 +17,8 @@
 /**
  * Everything that did not declare a project lands here, never in "all".
  *
- * 名字与值按契约 §3.6 写死：旧值 `io-workbench-default` 的落盘痕迹（日志目录名
- * `a9ddcf91ce0131e2`、SSH 四份档案里的 projectKey）由 `app/migrate.mjs` 一次性搬过来。
+ * 旧数据迁移源：仅 `app/migrate.mjs` P5 迁移器把旧 `uncategorized` 记录显式归位或标待归属，
+ * 运行期任何写入/新会话都不得落到这个键。
  */
 export const UNCATEGORIZED_PROJECT_KEY = 'uncategorized';
 
@@ -48,9 +48,8 @@ export function projectKeyProblem(value) {
 /**
  * MCP 入口的 project 判据：在通用项目键规则之上，禁止把 `uncategorized` 当作显式项目。
  *
- * `uncategorized` 只是非 MCP（CLI/旧客户端）缺省时的兼容落点，不是可以点名进入的项目；
- * MCP 调用必须给出真实工作区键，否则会读写默认桶。这里按 trim 后逐字精确匹配，大小写
- * 变体仍是另一个项目键；`projectKeyProblem` 本身不改，CLI 默认回退继续可用。
+ * `uncategorized` 不是可进入或新建会话的项目桶；所有入口（含 CLI）都必须给出真实项目键。
+ * 这里按 trim 后逐字精确匹配，大小写变体仍是另一个项目键。
  *
  * @param {unknown} value
  * @returns {string | null}
@@ -63,39 +62,42 @@ export function mcpProjectKeyProblem(value) {
 }
 
 /**
- * The scope a caller acts in. An absent or empty key is *not* "all projects":
- * it falls back to the default project, so omitting the key can never widen
- * what the caller sees.
+ * The scope a caller acts in.
+ *
+ * D9：缺省/空白/`uncategorized` 不再被静默归一成「默认项目」。新会话/新设备等
+ * 入口必须显式给出真实项目键（非 MCP 与 MCP 同一口径）；`uncategorized` 与 `fallback`
+ * 兼容参数已按 D9 一次性移除。
  *
  * @param {unknown} value
- * @param {string} [fallback]
  * @returns {string}
  */
-export function resolveProjectKey(value, fallback = UNCATEGORIZED_PROJECT_KEY) {
-  // Absent means "this caller did not say", which is the default project.
-  // A wrong *type* is a bug, not an absence: silently defaulting it would
-  // change the caller's scope without telling anyone.
+export function resolveProjectKey(value) {
   if (value !== undefined && value !== null && typeof value !== 'string') {
     throw new TypeError('projectKey must be a non-empty string');
   }
-  const source = typeof value === 'string' && value.trim().length > 0 ? value : fallback;
-  const problem = projectKeyProblem(source);
+  const trimmed = typeof value === 'string' ? value.trim() : '';
+  if (trimmed === UNCATEGORIZED_PROJECT_KEY) {
+    throw new TypeError('projectKey uncategorized is not an active project');
+  }
+  if (trimmed.length === 0) {
+    throw new TypeError('projectKey must be explicitly provided');
+  }
+  const problem = projectKeyProblem(trimmed);
   if (problem !== null) throw new TypeError(problem);
-  return source.trim();
+  return trimmed;
 }
 
 /**
  * Does a record scoped to `entryScope` belong to a caller in `callerScope`?
  *
- * Both sides resolve first, so a record stored without a key and a caller
- * without a key meet in the default project instead of matching everything.
- *
- * @param {unknown} entryScope
- * @param {unknown} callerScope
- * @returns {boolean}
+ * 记录与调用方都必须带显式真实项目键；缺省不再落兼容桶，而是不匹配。
  */
 export function scopeAllows(entryScope, callerScope) {
-  return resolveProjectKey(entryScope) === resolveProjectKey(callerScope);
+  try {
+    return resolveProjectKey(entryScope) === resolveProjectKey(callerScope);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -119,15 +121,22 @@ export function normalizeScopeLevel(value) {
  * A caller's visibility, resolved so no field can widen it by accident.
  *
  * @param {{ level?: unknown, projectKey?: unknown, dshSessionId?: unknown }} [options]
- * @returns {Readonly<{ level: string, projectKey: string, dshSessionId: string | null }>}
+ * @returns {Readonly<{ level: string, projectKey: string | null, dshSessionId: string | null }>}
  */
 export function resolveScope({ level, projectKey, dshSessionId } = {}) {
   const session = typeof dshSessionId === 'string' && dshSessionId.trim() !== ''
     ? dshSessionId.trim()
     : null;
+  const normalizedLevel = normalizeScopeLevel(level);
+  // D9：project 作用域必须显式真实项目键；global 只用内部占位（不可作为会话落点或记录归属），
+  // session 级只按 dshSessionId 过滤，projectKey 为 null，不落 uncategorized。
+  const explicitKey = typeof projectKey === 'string' ? projectKey.trim() : '';
+  const resolvedKey = normalizedLevel === 'project'
+    ? resolveProjectKey(projectKey)
+    : (explicitKey !== '' && explicitKey !== UNCATEGORIZED_PROJECT_KEY ? resolveProjectKey(explicitKey) : null);
   return Object.freeze({
-    level: normalizeScopeLevel(level),
-    projectKey: resolveProjectKey(projectKey),
+    level: normalizedLevel,
+    projectKey: resolvedKey,
     dshSessionId: session,
   });
 }

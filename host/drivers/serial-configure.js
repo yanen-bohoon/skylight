@@ -9,6 +9,7 @@
  */
 
 import { defineCapability, defineDriver } from '../driver-contract.js';
+import { SHELL_CAPABILITY_NAMES } from '../protocol.js';
 import {
   DATA_BITS_VALUES,
   FLOW_VALUES,
@@ -24,9 +25,9 @@ const configureProblem = (params) => {
 };
 
 const P_SERIAL_CONFIGURE = Object.freeze({
-  sessionId: (p) => (typeof p?.sessionId === 'string' && p.sessionId.trim() !== ''
+  devSessionId: (p) => (typeof p?.devSessionId === 'string' && p.devSessionId.trim() !== ''
     ? null
-    : 'sessionId 必须是非空字符串'),
+    : 'devSessionId 必须是非空字符串'),
   baudRate: configureProblem,
   dataBits: configureProblem,
   parity: configureProblem,
@@ -50,7 +51,7 @@ async function runSerialConfigure(ctx) {
     || typeof service.configureSerialSession !== 'function') {
     return failure('session/configure-failed', '会话服务不可用');
   }
-  const { sessionId, baudRate, dataBits, parity, stopBits, flow } = ctx.params;
+  const { devSessionId: sessionId, baudRate, dataBits, parity, stopBits, flow } = ctx.params;
   const patch = {
     ...baudRate === undefined ? {} : { baudRate },
     ...dataBits === undefined ? {} : { dataBits },
@@ -71,21 +72,21 @@ async function runSerialConfigure(ctx) {
 }
 
 const serialConfigure = defineCapability({
-  name: 'serial.configure',
+  name: SHELL_CAPABILITY_NAMES.SERIAL_CONFIGURE,
   title: '修改串口参数（壳）',
   action: null,
   params: {
     schema: {
       type: 'object',
       properties: {
-        sessionId: { type: 'string' },
+        devSessionId: { type: 'string' },
         baudRate: { type: 'integer' },
         dataBits: { type: 'integer', enum: [...DATA_BITS_VALUES] },
         parity: { type: 'string', enum: [...PARITY_VALUES] },
         stopBits: { type: 'integer', enum: [...STOP_BITS_VALUES] },
         flow: { type: 'string', enum: [...FLOW_VALUES] },
       },
-      required: ['sessionId'],
+      required: ['devSessionId'],
       additionalProperties: false,
     },
     checks: P_SERIAL_CONFIGURE,

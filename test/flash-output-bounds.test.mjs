@@ -19,13 +19,14 @@ const SCOPE = { level: 'project', projectKey: 'test-project' };
 function harness(runner) {
   const output = [];
   const session = {
-    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, state: 'connected' }),
-    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' }),
+    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, stableId: 'PNP-F3', state: 'connected' }),
+    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: 'PNP-F3', generation: 1, state: 'connected' }),
     getGeneration: () => 1,
   };
   const service = {
     findSerialSession: ({ sessionId } = {}) => (sessionId === 'session-1' ? session : null),
     appendWorkflowEvent() {},
+    operationBindingOf: () => ({ targetDeviceId: 'board-f3', channelId: 'session-1:serial', generation: 1 }),
     async withFlashSuspended(_label, work, { sessionId } = {}) {
       if (sessionId !== 'session-1') throw Object.assign(new Error('session/not-found'), { code: 'session/not-found' });
       return work({
@@ -95,7 +96,7 @@ test('F3 probe: huge streamed output keeps chip fields (incremental) and returns
   };
   const { tool, output } = harness(runner);
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7', sessionId: 'session-1' }, { scope: SCOPE });
+  const result = await tool.execute({ action: 'probe', portPath: 'COM7', devSessionId: 'session-1' }, { scope: SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.chip, 'ESP32-S3', '芯片字段在输出开头，不能因为尾巴里没有就丢');
@@ -127,7 +128,7 @@ test('F3 probe: small streamed output is not marked truncated and fields split a
   };
   const { tool, output } = harness(runner);
 
-  const result = await tool.execute({ action: 'probe', portPath: 'COM7', sessionId: 'session-1' }, { scope: SCOPE });
+  const result = await tool.execute({ action: 'probe', portPath: 'COM7', devSessionId: 'session-1' }, { scope: SCOPE });
 
   assert.equal(result.ok, true);
   assert.equal(result.chip, 'ESP32-S3', '跨 chunk 的行拼接后才能匹配');
@@ -146,7 +147,7 @@ test('F3 flash: a runner returning static output still gets the bounded tail and
 
   const result = await tool.execute({
     action: 'flash',
-    sessionId: 'session-1',
+    devSessionId: 'session-1',
     firmwarePath: 'C:\\firmware.bin',
     offset: '0x10000',
     portPath: 'COM7',

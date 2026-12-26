@@ -27,30 +27,93 @@ const LOST_STATES = Object.freeze(['error', 'disconnected', 'waiting-device']);
  *   onSnapshot?: (frame: object) => void,
  * }} options
  */
-export function createSerialEventSource({ serial, scope, streamRef, onEvent, onSourceLost = null, onSnapshot = null } = {}) {
+export function createSerialEventSource({
+  serial, scope, streamRef, onEvent, onSourceLost = null, onSnapshot = null,
+  generation = null, channelId = null,
+} = {}) {
   if (serial === null || typeof serial?.subscribe !== 'function') {
     throw new TypeError('串口事件源需要 serial.subscribe');
   }
   if (typeof streamRef !== 'string' || streamRef.trim() === '') throw new TypeError('串口事件源需要 streamRef');
   if (typeof onEvent !== 'function') throw new TypeError('串口事件源需要 onEvent');
   let closed = false;
+  let sourceLostNotified = false;
   let cleanupError = null;
-  const unsubscribe = serial.subscribe(streamRef, (frame) => {
-    if (closed) return;
-    if (frame?.type === 'snapshot') {
+
+  // G4：串口流必须按**串口自己的 Channel 身份与串口权威 generation**绑定，绝不拿调用方
+  // debug Channel 的 generation/channelId 过滤串口帧。串口掉线时 serial-session 先推进
+  // generation 再发 waiting-device，因此状态丢失帧（waiting-device/error/disconnected）
+  // 必须先触发 onSourceLost（不受代次比较拦截），随后立即停止接收该 trace 的事件。
+  const hasStructuredChannelStream = typeof serial.subscribeChannel === 'function'
+    && (typeof serial.serialStreamDescriptor === 'function' || typeof serial.channelDescriptor === 'function');
+  let serialBinding = null;
+  if (hasStructuredChannelStream) {
+    try {
+      serialBinding = typeof serial.serialStreamDescriptor === 'function'
+        ? serial.serialStreamDescriptor({ streamRef, scope })
+        : (serial.channelDescriptor({ devSessionId: streamRef, channelId, scope }) ?? null);
+    } catch {
+      serialBinding = null;
+    }
+  }
+  const boundChannelId = typeof serialBinding?.channelId === 'string' && serialBinding.channelId !== ''
+    ? serialBinding.channelId
+    : (hasStructuredChannelStream ? null : channelId);
+  const boundGeneration = Number.isInteger(serialBinding?.generation)
+    ? serialBinding.generation
+    : generation;
+
+  const deliverLine = (line) => {
+    // 同帧内的事件一次性交付（终态后同帧后续行由实验层做迟到审计计数，trace 层忽略）。
+    if (Number.isInteger(boundGeneration) && Number.isInteger(line?.generation)
+      && line.generation !== boundGeneration) return;
+    if (line?.kind === 'tx' || line?.source === 'agent' || line?.source === 'flash') return;
+    onEvent(line);
+  };
+  const handleLoss = (state) => {
+    if (sourceLostNotified) return;
+    sourceLostNotified = true;
+    if (typeof onSourceLost === 'function') onSourceLost(state);
+  };
+  const frameIsCurrent = (frame, { allowAdvancedGeneration = false } = {}) => {
+    if (typeof boundChannelId === 'string' && boundChannelId !== ''
+      && typeof frame?.channelId === 'string' && frame.channelId !== '' && frame.channelId !== boundChannelId) return false;
+    // 串口掉线先推进串口 generation 再发 waiting-device/error：allowAdvancedGeneration 时
+    // 状态帧不因代次推进被丢（只拦低于绑定代次的历史旧帧）；普通路径严格比对代次。
+    if (Number.isInteger(boundGeneration) && Number.isInteger(frame?.generation)) {
+      // 串口路径：非丢失帧严格等于绑定的串口代次（掉线后新代次数据帧绝不进入旧 trace）；
+      // 丢失状态帧（allowAdvancedGeneration）允许串口推进后的新代次（waiting-device 在递增后发出），
+      // 但拦截低于绑定代次的历史状态帧。legacy 直订阅路径状态帧严格相等。
+      if (allowAdvancedGeneration) {
+        if (frame.generation < boundGeneration) return false;
+      } else if (frame.generation !== boundGeneration) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const receive = (frame) => {
+    if (closed || frame === null || typeof frame !== 'object') return;
+    if (frame.type === 'state' && LOST_STATES.includes(frame.state)) {
+      if (!frameIsCurrent(frame, { allowAdvancedGeneration: hasStructuredChannelStream })) return;
+      handleLoss(frame.state);
+      return;
+    }
+    if (sourceLostNotified || !frameIsCurrent(frame)) return;
+    if (frame.type === 'snapshot') {
       if (typeof onSnapshot === 'function') onSnapshot(frame);
       return;
     }
-    if (frame?.type === 'data' && Array.isArray(frame.lines)) {
-      for (const line of frame.lines) {
-        if (line?.kind === 'tx' || line?.source === 'agent' || line?.source === 'flash') continue;
-        onEvent(line);
-      }
+    if (frame.type === 'data' && Array.isArray(frame.lines)) {
+      for (const line of frame.lines) deliverLine(line);
     }
-    if (frame?.type === 'state' && LOST_STATES.includes(frame.state) && typeof onSourceLost === 'function') {
-      onSourceLost(frame.state);
-    }
-  }, { scope });
+  };
+
+  const unsubscribe = hasStructuredChannelStream
+    ? serial.subscribeChannel(streamRef, receive, {
+      scope, channelId: boundChannelId ?? null, structured: true,
+    })
+    : serial.subscribe(streamRef, receive, { scope });
   return Object.freeze({
     streamRef,
     close() {

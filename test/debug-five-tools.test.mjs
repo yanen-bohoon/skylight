@@ -25,6 +25,12 @@ import { ENDPOINTS } from '../host/protocol.js';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
+const withDevSessionId = (params = {}) => {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)
+    || !Object.hasOwn(params, 'sessionId') || Object.hasOwn(params, 'devSessionId')) return params;
+  const { sessionId, ...rest } = params;
+  return { ...rest, devSessionId: sessionId };
+};
 const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
@@ -125,7 +131,7 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
   const harnessCall = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
     {
       action,
-      params: { projectKey: PROJECT, ...params },
+      params: { projectKey: PROJECT, ...withDevSessionId(params) },
       client: { kind: 'mcp', pid: 1 },
     },
     {
@@ -162,7 +168,7 @@ test('A1: tools/list has five independent debug tools; no sixth universal debug'
   ]);
   assert.equal(TOOL_NAMES.filter((name) => name === 'debug').length, 0, '不允许第六个万能 debug');
   assert.equal(TOOL_NAMES.length, 17);
-  assert.equal(ACTION_LIST.length, 41, '五个 debug 动作不挤进公开 41 动作');
+  assert.equal(ACTION_LIST.length, 30, '五个 debug 动作不挤进公开 30 动作');
   for (const name of TOOL_NAMES.slice(0, 12)) {
     assert.ok(TOOL_ACTIONS[name] !== undefined, `既有工具 ${name} 仍可用`);
   }
@@ -181,7 +187,10 @@ test('A1: disabled real debug does not start a process or secretly enable', asyn
   assert.equal(probes.ok, true, JSON.stringify(probes));
   assert.equal(probes.value.startedOpenOcd, false);
   assert.equal(probes.value.openedSerial, false);
-  assert.equal(probes.value.probes.length, 1);
+  assert.equal(probes.value.probes.length, 0);
+  assert.equal(probes.value.enumeration.executed, false);
+  assert.equal(probes.value.unenumerated, 'debug-disabled');
+  assert.equal(enumerated, 0, '调试门关闭时不得调用枚举器');
   assert.equal(created.length, 0, 'probes 不构造适配器/进程');
   const open = await call('debug.session', OPEN_ARGS);
   assert.equal(open.ok, false);

@@ -77,6 +77,7 @@ test('场景 1 无上下文：无历史身份可按路径建会话；身份冲�
   const session = await service.open({
     path: 'COM18',
     baudRate: 115200,
+    projectKey: 'test-project',
     waitForDeviceMs: 0,
     reconnectDelaysMs: [10],
   });
@@ -86,7 +87,7 @@ test('场景 1 无上下文：无历史身份可按路径建会话；身份冲�
   // 同一端口换成另一台设备（身份冲突）：禁止静默顶替原会话。
   state.ports = [{ path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\B' }];
   await assert.rejects(
-    service.open({ path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\B', waitForDeviceMs: 0 }),
+    service.open({ path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\B', waitForDeviceMs: 0, projectKey: 'test-project' }),
     (error) => error.code === 'device/ambiguous',
   );
   assert.equal(service.listSessions({ scope: GLOBAL }).length, 1, '冲突时没有创建第二个会话');
@@ -99,7 +100,7 @@ test('场景 2 常在线拔插：掉线保留会话 ID 与日志并自动恢复'
   });
   const session = await service.open({
     path: 'COM7', stableId: 'USB\\VID_303A&PID_1001\\ONLINE',
-    baudRate: 115200, reconnectDelaysMs: [10],
+    baudRate: 115200, reconnectDelaysMs: [10], projectKey: 'test-project',
   });
   const id = session.getInfo().id;
   transports[0].emitData(Buffer.from('boot line\n'));
@@ -125,7 +126,7 @@ test('场景 3 间歇重连：离线读历史、立即写错、wait 与 flash �
   const { service, transports } = createHarness({ ports: [] });
   const session = await service.open({
     path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\INTERMITTENT',
-    baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [1000],
+    baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [1000], projectKey: 'test-project',
   });
   const id = session.getInfo().id;
   session.appendWorkflowEvent('retained while offline', 'event');
@@ -168,7 +169,7 @@ test('场景 3 间歇重连：离线读历史、立即写错、wait 与 flash �
     resolveEsptool: () => 'esptool.py',
   });
   const flashResult = await flashTool.execute({
-    action: 'flash', sessionId: id, firmwarePath: 'C:\\firmware.bin', offset: '0x10000', waitForDeviceMs: 20,
+    action: 'flash', devSessionId: id, firmwarePath: 'C:\\firmware.bin', offset: '0x10000', waitForDeviceMs: 20,
   }, { scope: { level: 'project', projectKey: 'test-project' } });
   assert.equal(flashResult.ok, false);
   assert.equal(flashResult.error.code, 'device/timeout');
@@ -182,7 +183,7 @@ test('场景 4 端口换设备：同一稳定身份迁移到新 COM 复用同一
   });
   const session = await service.open({
     path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\MIGRATE',
-    baudRate: 115200, reconnectDelaysMs: [10],
+    baudRate: 115200, reconnectDelaysMs: [10], projectKey: 'test-project',
   });
   const id = session.getInfo().id;
   session.appendWorkflowEvent('before migration', 'event');
@@ -201,7 +202,7 @@ test('场景 5 关闭后不重连：主动 close 停止所有恢复尝试', asyn
   const { service, transports, state } = createHarness({ ports: [] });
   const session = await service.open({
     path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\CLOSED',
-    baudRate: 115200, reconnectDelaysMs: [10],
+    baudRate: 115200, reconnectDelaysMs: [10], projectKey: 'test-project',
   });
   const id = session.getInfo().id;
   await service.close(id, { scope: GLOBAL });
@@ -214,7 +215,7 @@ test('场景 5 关闭后不重连：主动 close 停止所有恢复尝试', asyn
 
   // 显式重新 open 才会建立新会话。
   const reopened = await service.open({
-    path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\CLOSED', baudRate: 115200,
+    path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\CLOSED', baudRate: 115200, projectKey: 'test-project',
   });
   assert.notEqual(reopened.getInfo().id, id);
   assert.equal(reopened.getState(), 'connected');
@@ -234,7 +235,7 @@ test('共享轻量设备发现：有限有界记录上下线规律，按需查�
   // 按需触发一次目录查询：记录一次上线。
   clock += 100;
   await service.open({
-    path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\LEDGER', baudRate: 115200,
+    path: 'COM18', stableId: 'USB\\VID_303A&PID_1001\\LEDGER', baudRate: 115200, projectKey: 'test-project',
   });
   const first = service.getDiscoveryHistory('USB\\VID_303A&PID_1001\\LEDGER');
   assert.equal(first.appearances, 1);

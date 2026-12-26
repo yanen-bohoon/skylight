@@ -17,6 +17,13 @@
  *   path?: string,
  *   baudRate?: number,
  *   createdAt?: number,
+ *   kind?: 'serial' | 'ssh' | 'debug',
+ *   source?: string,
+ *   channelId?: string,
+ *   generation?: number,
+ *   archiveId?: string,
+ *   devSessionId?: string,
+ *   targetDeviceId?: string | null,
  *   now?: () => number,
  * }} options
  * @returns {Promise<object | null>} 写入器；没有归档或挂接失败时为 null
@@ -29,6 +36,13 @@ export async function attachLogPersister({
   path,
   baudRate,
   createdAt,
+  kind = 'serial',
+  source = null,
+  channelId = null,
+  generation = null,
+  archiveId = null,
+  devSessionId = null,
+  targetDeviceId = null,
   // 兜底时钟注入：服务传自己的 `#now`，测试不依赖真实时间。
   now = Date.now,
 }) {
@@ -38,10 +52,16 @@ export async function attachLogPersister({
     writer = await archive.openSession({
       sessionId,
       projectKey,
-      kind: 'serial',
+      kind,
       path: typeof path === 'string' ? path : '',
       baudRate,
       createdAt: Number.isFinite(createdAt) ? createdAt : now(),
+      channelId,
+      generation,
+      source,
+      archiveId,
+      devSessionId,
+      targetDeviceId,
       // 落盘积压只留在有界写队列里：装不下时明确拒收并记账，不再反向暂停串口采集。
       onFailure: (failure) => {
         session.notePersistFailure?.(failure, failure?.lostLines ?? 0);
@@ -58,6 +78,8 @@ export async function attachLogPersister({
     appendLines: (lines, meta) => writer.appendLines(lines, meta),
     stats: () => writer.stats(),
     offsetOfLine: (cursor) => (typeof writer.offsetOfLine === 'function' ? writer.offsetOfLine(cursor) : null),
+    recordOfLine: (cursor) => (typeof writer.recordOfLine === 'function' ? writer.recordOfLine(cursor) : null),
+    endOffset: () => (typeof writer.endOffset === 'function' ? writer.endOffset() : null),
   });
   // raw 与行日志同目录不同 writer；打开失败时 archival 会给一个不可用替身，
   // 挂上它才能让 `serial_read.raw` 如实报 `open-failed`（失败隔离，§4.5）。

@@ -23,6 +23,12 @@ import { entryVisible, requireScope, resolveProjectKey } from './project-scope.j
 import { isSafeLogSegment } from './log-archive.js';
 import { StateProjection } from './device-observation.js';
 import {
+  CHANNEL_REACHABILITY,
+  INTERFACE_PRESENCES,
+  eventGenerationGate,
+  migrationVerdict,
+} from './session-state.js';
+import {
   DeviceModelError,
   aggregateBinding,
   controlVerdict,
@@ -53,8 +59,14 @@ const hasUserBindingEvidence = (clues, deviceId) => Array.isArray(clues)
  */
 const DISCONNECTING_PRESENCES = Object.freeze(['offline', 'ambiguous']);
 const presenceDisconnects = (presence) => DISCONNECTING_PRESENCES.includes(presence);
-const sessionIsPresent = (session) => !presenceDisconnects(session?.presence)
-  && session?.state !== 'closed' && session?.state !== 'error';
+const sessionChannelStateOf = (session) => session?.channelState ?? session?.state;
+const sessionInterfacePresenceOf = (session) => session?.interfacePresence;
+const sessionReachabilityOf = (session) => session?.reachability;
+const sessionIsPresent = (session) => {
+  const channelState = sessionChannelStateOf(session);
+  return !presenceDisconnects(sessionInterfacePresenceOf(session))
+    && channelState !== 'closed' && channelState !== 'error';
+};
 
 function freezeList(list) {
   return Object.freeze(list.slice());
@@ -71,6 +83,7 @@ function endpointView(endpoint) {
     binding: endpoint.binding,
     deviceId: endpoint.deviceId,
     present: endpoint.present,
+    reachability: endpoint.reachability,
     bindingEvidence: freezeList(endpoint.bindingEvidence.map((clue) => ({ ...clue }))),
     observedAt: endpoint.observedAt,
     source: endpoint.source,
@@ -114,6 +127,7 @@ export class DeviceService {
   #now;
   /** sessionId → 该会话观察到的端点 key 集合（N3：隐式断连时沿它把端点置离线）。 */
   #sessionEndpoints = new Map();
+  #sessionGenerations = new Map();
   #sessionDisposers = [];
 
   constructor({ now = Date.now } = {}) {
@@ -225,6 +239,7 @@ export class DeviceService {
     deviceId = null,
     bindingEvidence = [],
     present = true,
+    reachability = undefined,
     observedAt,
     source = 'host:observe',
   } = {}) {
@@ -240,17 +255,33 @@ export class DeviceService {
     const generation = existing === undefined
       ? 1
       : recheckRequired ? existing.generation + 1 : existing.generation;
-    const effectiveDeviceId = deviceId ?? existing?.deviceId ?? null;
+    let effectiveDeviceId = deviceId ?? existing?.deviceId ?? null;
     const mergedClues = mergeClues(existing?.bindingEvidence ?? [], clues);
-    const resolved = this.#resolveEndpointBinding({
-      projectKey: project,
-      endpointId,
-      generation,
-      present,
-      deviceId: effectiveDeviceId,
-      clues: mergedClues,
-      reenumerated: recheckRequired,
-    });
+    let crossTargetAmbiguous = false;
+    if (existing !== undefined && existing.deviceId !== null && deviceId !== null
+      && existing.deviceId !== deviceId) {
+      // 同一 endpoint 上出现不同目标身份：不得自动合并（RFC §2.1 身份合并禁令）。
+      const migration = migrationVerdict({
+        current: { targetDeviceId: existing.deviceId, generation: existing.generation },
+        incomingTargetDeviceId: deviceId,
+        incomingGeneration: generation,
+      });
+      if (migration.action === 'ambiguous') {
+        crossTargetAmbiguous = true;
+        effectiveDeviceId = null;
+      }
+    }
+    const resolved = crossTargetAmbiguous
+      ? { binding: 'ambiguous', deviceId: null, evidence: mergedClues }
+      : this.#resolveEndpointBinding({
+        projectKey: project,
+        endpointId,
+        generation,
+        present,
+        deviceId: effectiveDeviceId,
+        clues: mergedClues,
+        reenumerated: recheckRequired,
+      });
     const endpoint = createEndpoint({
       projectKey: project,
       endpointId,
@@ -261,6 +292,7 @@ export class DeviceService {
       deviceId: resolved.deviceId,
       bindingEvidence: resolved.evidence,
       present,
+      reachability,
       observedAt: at,
       source,
     });
@@ -399,8 +431,29 @@ export class DeviceService {
     const endpointId = stableId === null ? `serial:${sessionId}` : `serial:${stableId}`;
     const evidence = [{ kind: 'session-port', value: locator, source: 'session' }];
     if (stableId !== null) evidence.push({ kind: 'pnp', value: stableId, source: 'session' });
-    const present = sessionIsPresent(session);
+    // 三轴分离：直接消费会话新轴（channelState / reachability / interfacePresence），
+    // 不再从旧 state+presence 反推；烧录挂起/SSH/深睡互不覆盖。
+    const channelState = sessionChannelStateOf(session);
+    const reachability = sessionReachabilityOf(session);
+    const interfacePresence = sessionInterfacePresenceOf(session);
+    if (!CHANNEL_REACHABILITY.includes(reachability)) {
+      throw new DeviceModelError('device/invalid', '会话投影缺少合法的 Channel.reachability 轴');
+    }
+    if (!INTERFACE_PRESENCES.includes(interfacePresence)) {
+      throw new DeviceModelError('device/invalid', '会话投影缺少合法的 interfacePresence 轴');
+    }
+    if (typeof channelState !== 'string' || channelState === '') {
+      throw new DeviceModelError('device/invalid', '会话投影缺少 Channel.state 轴');
+    }
+    const generation = Number.isInteger(session.generation) ? session.generation : undefined;
     const key = keyOf(project, endpointId);
+    const trackedGeneration = this.#sessionGenerations.get(sessionId);
+    if (Number.isInteger(generation) && Number.isInteger(trackedGeneration) && generation < trackedGeneration) {
+      const existing = this.#endpoints.get(key);
+      return existing === undefined ? null : endpointView(existing);
+    }
+    if (Number.isInteger(generation)) this.#sessionGenerations.set(sessionId, generation);
+    const present = sessionIsPresent(session);
     // 同一端点可能被新会话重新观察到（换会话 id 重连）：把归属从旧会话移给当前会话，
     // 避免旧会话 id 之后被当成"消失"而立即把刚重连的端点再次隐式断连。
     for (const [otherSessionId, otherKeys] of [...this.#sessionEndpoints.entries()]) {
@@ -421,21 +474,30 @@ export class DeviceService {
       locator,
       bindingEvidence: evidence,
       present,
+      reachability,
       observedAt: moment,
       source: `session:${sessionId}`,
     });
-    if (present) return observed;
-    // N3：会话已离线/关闭/出错 → 端点保持离线并让设备投影立即失效（保留最后观测）。
-    const reason = session.state === 'error'
+    if (present) {
+      // 同一 Channel 重连后权威代次前进（gen2→gen3）：在真实会话观察路径推进该
+      // Channel 的投影代次，后续同 Channel 离线/观测按新代次接受而不是判 future。
+      if (Number.isInteger(generation) && observed.deviceId !== null && observed.deviceId !== undefined) {
+        const device = this.#devices.get(keyOf(project, observed.deviceId));
+        if (device !== undefined) this.#projectionFor(device).advanceGeneration(generation, sessionId);
+      }
+      return observed;
+    }
+    // 会话明确处于 offline/ambiguous/error 等不可用轴时，端点保持离线并让设备投影失效。
+    const reason = channelState === 'error'
       ? 'session-error'
-      : session.presence === 'offline' ? 'session-offline'
-        : session.presence === 'ambiguous' ? 'session-ambiguous' : 'session-closed';
-    this.#disconnectEndpointByKey(key, { at: moment, reason });
+      : interfacePresence === 'offline' ? 'session-offline'
+        : interfacePresence === 'ambiguous' ? 'session-ambiguous' : 'session-closed';
+    this.#disconnectEndpointByKey(key, { at: moment, reason, generation, channelKey: sessionId });
     return endpointView(this.#endpoints.get(key));
   }
 
   /** 沿 key 把一个端点置离线；若它连着设备，走 disconnectDevice 让全部端点与六轴一起失效。 */
-  #disconnectEndpointByKey(key, { at, reason = 'disconnected' } = {}) {
+  #disconnectEndpointByKey(key, { at, reason = 'disconnected', generation = undefined, channelKey = undefined } = {}) {
     const endpoint = this.#endpoints.get(key);
     if (endpoint === undefined) return null;
     const moment = at === undefined ? this.#now() : at;
@@ -447,6 +509,8 @@ export class DeviceService {
           deviceId: device.deviceId,
           at: moment,
           reason,
+          generation,
+          channelKey,
         });
       }
     }
@@ -455,6 +519,7 @@ export class DeviceService {
       ...endpoint,
       binding: 'offline',
       present: false,
+      reachability: 'offline',
       observedAt: moment,
       source: 'host:disconnect',
     });
@@ -469,18 +534,43 @@ export class DeviceService {
    * @param {string} sessionId
    * @param {{ at?: number, reason?: string }} [options]
    */
-  handleSessionDisconnected(sessionId, { at, reason = 'session-closed' } = {}) {
+  handleSessionDisconnected(sessionId, { at, reason = 'session-closed', generation = undefined } = {}) {
     if (typeof sessionId !== 'string' || sessionId === '') return [];
     const tracked = this.#sessionEndpoints.get(sessionId);
     if (tracked === undefined) return [];
     const moment = at === undefined ? this.#now() : at;
     const results = [];
     for (const key of [...tracked]) {
-      const view = this.#disconnectEndpointByKey(key, { at: moment, reason });
+      const view = this.#disconnectEndpointByKey(key, { at: moment, reason, generation, channelKey: sessionId });
       if (view !== null) results.push(view);
     }
     this.#sessionEndpoints.delete(sessionId);
     return results;
+  }
+
+  /** generation 门：过期事件丢弃；未来代次（相对权威 Channel 代次）也拒绝写当前投影。 */
+  #eventGenerationAccepted(sessions, event) {
+    const sessionId = typeof event?.sessionId === 'string' && event.sessionId !== '' ? event.sessionId : null;
+    if (sessionId === null) return false;
+    const generation = event?.generation;
+    if (!Number.isInteger(generation)) return true;
+    let authority = null;
+    if (typeof sessions?.channelGenerationOf === 'function') {
+      try {
+        const value = sessions.channelGenerationOf(sessionId);
+        if (Number.isInteger(value) && value >= 0) authority = value;
+      } catch {
+        authority = null;
+      }
+    }
+    const tracked = this.#sessionGenerations.get(sessionId);
+    const current = authority !== null ? authority : (Number.isInteger(tracked) ? tracked : null);
+    if (current !== null) {
+      const verdict = eventGenerationGate(current, generation);
+      if (!verdict.accept) return false;
+    }
+    this.#sessionGenerations.set(sessionId, generation);
+    return true;
   }
 
   /**
@@ -492,20 +582,27 @@ export class DeviceService {
     const disposers = [];
     if (typeof sessions.onSessionEnd === 'function') {
       disposers.push(sessions.onSessionEnd((event) => {
-        const sessionId = event?.sessionId;
-        if (typeof sessionId === 'string' && sessionId !== '') {
-          this.handleSessionDisconnected(sessionId, { at: this.#now(), reason: 'session-closed' });
-        }
+        // session-closed 只是观测边界：不置 offline、不清六轴；只做过期/未来代次过滤。
+        if (!this.#eventGenerationAccepted(sessions, event)) return;
       }));
     }
     if (typeof sessions.onSessionPresence === 'function') {
       disposers.push(sessions.onSessionPresence((event) => {
-        const sessionId = event?.sessionId;
-        if (typeof sessionId !== 'string' || sessionId === '') return;
-        if (presenceDisconnects(event?.presence)) {
+        if (!this.#eventGenerationAccepted(sessions, event)) return;
+        const sessionId = event.sessionId;
+        if (Number.isInteger(event.generation)) {
+          this.#advanceSessionChannelGeneration(sessionId, event.generation);
+        }
+        const interfacePresence = typeof event.interfacePresence === 'string'
+          ? event.interfacePresence
+          : event.presence;
+        if (presenceDisconnects(interfacePresence)) {
           this.handleSessionDisconnected(sessionId, {
             at: this.#now(),
-            reason: typeof event.reason === 'string' && event.reason !== '' ? event.reason : `session-${event.presence}`,
+            reason: typeof event.reason === 'string' && event.reason !== ''
+              ? event.reason
+              : `session-${interfacePresence}`,
+            generation: Number.isInteger(event.generation) ? event.generation : undefined,
           });
         }
       }));
@@ -521,6 +618,19 @@ export class DeviceService {
     };
     this.#sessionDisposers.push(dispose);
     return dispose;
+  }
+
+  /** 按该会话已跟踪端点的设备推进对应 Channel 的投影代次。 */
+  #advanceSessionChannelGeneration(sessionId, generation) {
+    const tracked = this.#sessionEndpoints.get(sessionId);
+    if (tracked === undefined) return;
+    for (const key of tracked) {
+      const endpoint = this.#endpoints.get(key);
+      if (endpoint === undefined || endpoint.deviceId === null || endpoint.deviceId === undefined) continue;
+      const device = this.#devices.get(keyOf(endpoint.projectKey, endpoint.deviceId));
+      if (device === undefined) continue;
+      this.#projectionFor(device).advanceGeneration(generation, sessionId);
+    }
   }
 
   /** 释放 attachSessionService 注册的监听（组合根收尾用）。 */
@@ -569,7 +679,7 @@ export class DeviceService {
   }
 
   /** 断连：端点全部离线、绑定降级 offline、六条状态轴立即失效并保留最后观测。 */
-  disconnectDevice({ scope, deviceId, at, reason = 'disconnected' } = {}) {
+  disconnectDevice({ scope, deviceId, at, reason = 'disconnected', generation = undefined, channelKey = undefined } = {}) {
     const resolvedScope = requireScope(scope);
     const device = this.#resolveDevice(deviceId, resolvedScope);
     const moment = at === undefined ? this.#now() : at;
@@ -578,12 +688,25 @@ export class DeviceService {
         ...endpoint,
         binding: 'offline',
         present: false,
+        reachability: 'offline',
         observedAt: moment,
         source: 'host:disconnect',
       });
       this.#endpoints.set(keyOf(endpoint.projectKey, endpoint.endpointId), next);
     }
-    this.#projectionFor(device).disconnect({ at: moment, reason });
+    const projection = this.#projectionFor(device);
+    const hasChannel = typeof channelKey === 'string' && channelKey !== '';
+    if (Number.isInteger(generation) && hasChannel) {
+      // 真实断连路径显式推进该 Channel 的投影代次（同 Channel gen2→gen4）；旧代次
+      // 仍由 disconnect 的 generation 门按 stale 丢弃。
+      projection.advanceGeneration(generation, channelKey);
+    }
+    projection.disconnect({
+      at: moment,
+      reason,
+      ...Number.isInteger(generation) ? { generation } : {},
+      ...hasChannel ? { channelKey } : {},
+    });
     return this.deviceState({ scope: resolvedScope, deviceId, now: moment });
   }
 
@@ -600,7 +723,18 @@ export class DeviceService {
   }
 
   /** 记一条状态轴观测（夹具/未来的被动观察器用）。 */
-  observeAxis({ scope, deviceId, axis, value, source, observedAt, ttlMs, unavailableReason } = {}) {
+  observeAxis({
+    scope,
+    deviceId,
+    axis,
+    value,
+    source,
+    observedAt,
+    ttlMs,
+    unavailableReason,
+    generation = undefined,
+    channelKey = undefined,
+  } = {}) {
     const resolvedScope = requireScope(scope);
     const device = this.#resolveDevice(deviceId, resolvedScope);
     return this.#projectionFor(device).observe(axis, {
@@ -609,6 +743,8 @@ export class DeviceService {
       ...observedAt === undefined ? {} : { observedAt },
       ...ttlMs === undefined ? {} : { ttlMs },
       ...unavailableReason === undefined ? {} : { unavailableReason },
+      ...Number.isInteger(generation) ? { generation } : {},
+      ...typeof channelKey === 'string' && channelKey !== '' ? { channelKey } : {},
     });
   }
 
@@ -654,15 +790,11 @@ export class DeviceService {
       if (session.sessionType !== undefined && session.sessionType !== 'serial') continue;
       this.observeSession({ projectKey, session, at });
     }
-    // N3：之前观察到的会话从名单里消失 = 会话关闭/串口断开 → 端点离线、绑定降级、六轴失效。
+    // 会话从名单里消失只是观测边界（session-closed），不等于设备物理离线：
+    // 不置 offline、不清六轴；真正的 offline/ambiguous 由 presence 事件或显式 disconnect 驱动。
     for (const sessionId of [...this.#sessionEndpoints.keys()]) {
       if (seenSessionIds.has(sessionId)) continue;
-      const tracked = this.#sessionEndpoints.get(sessionId);
-      const visible = [...tracked].some((key) => {
-        const endpoint = this.#endpoints.get(key);
-        return endpoint !== undefined && entryVisible(endpoint, scope);
-      });
-      if (visible) this.handleSessionDisconnected(sessionId, { at, reason: 'session-closed' });
+      this.#sessionEndpoints.delete(sessionId);
     }
   }
 
@@ -826,12 +958,12 @@ export class DeviceService {
 
   /* ─────────────────────────── 运行与证据 ─────────────────────────── */
 
-  #evidenceRefsOf(evidenceRefs) {
+  #evidenceRefsOf(evidenceRefs, projectKey = null) {
     if (!Array.isArray(evidenceRefs)) {
       throw new DeviceModelError('device/evidence-invalid', 'evidenceRefs 必须是数组');
     }
     return evidenceRefs.map((ref) => {
-      const normalized = createEvidenceRef(ref);
+      const normalized = createEvidenceRef({ projectKey, ...ref });
       if (!isSafeLogSegment(normalized.sessionId)) {
         throw new DeviceModelError('device/evidence-invalid', 'evidence.sessionId 不是合法的日志会话 id');
       }
@@ -867,7 +999,7 @@ export class DeviceService {
       startedAt: startedAt === undefined ? at : startedAt,
       bootEpoch,
       outcome: 'running',
-      evidenceRefs: this.#evidenceRefsOf(evidenceRefs),
+      evidenceRefs: this.#evidenceRefsOf(evidenceRefs, resolved[0].projectKey),
       sessionId,
     });
     if (this.#runs.has(run.runId)) throw new DeviceModelError('device/invalid', `运行 ${run.runId} 已存在`);
@@ -913,7 +1045,7 @@ export class DeviceService {
   attachEvidence({ scope, runId, evidenceRefs } = {}) {
     const resolvedScope = requireScope(scope);
     const run = this.#resolveRun(runId, resolvedScope);
-    const merged = [...run.evidenceRefs, ...this.#evidenceRefsOf(evidenceRefs)];
+    const merged = [...run.evidenceRefs, ...this.#evidenceRefsOf(evidenceRefs, run.projectKey)];
     const next = createRun({ ...run, evidenceRefs: merged });
     this.#runs.set(next.runId, next);
     return runView(next);

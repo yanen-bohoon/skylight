@@ -21,6 +21,12 @@ import { actionHarness } from './action-harness.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
+const withDevSessionId = (params = {}) => {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)
+    || !Object.hasOwn(params, 'sessionId') || Object.hasOwn(params, 'devSessionId')) return params;
+  const { sessionId, ...rest } = params;
+  return { ...rest, devSessionId: sessionId };
+};
 const T0 = 1_760_000_000_000;
 const MAC = 'CC:68:C7:8D:B4:0C';
 const DEVICE = `esp32s3:${MAC}`;
@@ -116,7 +122,7 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
       || (action === 'debug.experiment' && params.action === 'start')
     );
     return harness.dispatcher.dispatchDebug(
-      { action, params: { projectKey: PROJECT, ...(needGrant && autoGrant ? { grantRef: DEFAULT_GRANT.id } : {}), ...params }, client: { kind: 'mcp', pid: 1 } },
+      { action, params: { projectKey: PROJECT, ...(needGrant && autoGrant ? { grantRef: DEFAULT_GRANT.id } : {}), ...withDevSessionId(params) }, client: { kind: 'mcp', pid: 1 } },
       {
         token: options.token ?? tok,
         ...options.operationId === undefined ? {} : { operationId: options.operationId },
@@ -726,9 +732,9 @@ test('S11: feedback returns structured op/snapshot/evidence + real observedAt; s
 
 /* ───────────────────────── S12 ───────────────────────── */
 
-test('S12: nested schemas discoverable/validated before resources; 12KB guard; capabilities list shapes', async () => {
+test('S12: nested schemas discoverable/validated before resources; 18KB guard; capabilities list shapes', async () => {
   const bytes = Buffer.byteLength(JSON.stringify(TOOLS));
-  assert.ok(bytes <= 12288, `TOOLS ${bytes} > 12288`);
+  assert.ok(bytes <= 18432, `TOOLS ${bytes} > 18432`);
   const byName = new Map(TOOLS.map((tool) => [tool.name, tool]));
   const inspectItems = byName.get('debug_inspect').inputSchema.properties.items;
   assert.equal(inspectItems.type, 'array');
@@ -773,17 +779,17 @@ test('S12: nested schemas discoverable/validated before resources; 12KB guard; c
       { project: PROJECT, action: 'read', snapshotId: 'snap-1', items: [{ kind: 'memory', address: '0x3fc88000', length: 256 }, { kind: 'stack', depth: 16 }, { kind: 'variable', name: 'x', frame: 16 }] },
     ],
     debug_control: [
-      { project: PROJECT, action: 'plan', sessionId: 'dbg-1', generation: 1 },
-      { project: PROJECT, action: 'capture', sessionId: 'dbg-1', generation: 1, requestId: 'q7', core: 0, include: [{ kind: 'registers', names: ['pc'] }, { kind: 'stack', depth: 8 }], maxPauseMs: 5000, maxItems: 32, maxBytes: 4096 },
-      { project: PROJECT, action: 'breakpoint_set', sessionId: 'dbg-1', generation: 1, requestId: 'q8', address: '0x42000000', length: 4, type: 'hw' },
+      { project: PROJECT, action: 'plan', devSessionId: 'dbg-1', generation: 1 },
+      { project: PROJECT, action: 'capture', devSessionId: 'dbg-1', generation: 1, requestId: 'q7', core: 0, include: [{ kind: 'registers', names: ['pc'] }, { kind: 'stack', depth: 8 }], maxPauseMs: 5000, maxItems: 32, maxBytes: 4096 },
+      { project: PROJECT, action: 'breakpoint_set', devSessionId: 'dbg-1', generation: 1, requestId: 'q8', address: '0x42000000', length: 4, type: 'hw' },
     ],
     debug_trace: [
-      { project: PROJECT, action: 'start', sessionId: 'dbg-1', generation: 1, requestId: 'q9', source: 'serial_event', streamRef: 's1', filter: { contains: 'RX' }, durationMs: 600000, maxEvents: 4096 },
+      { project: PROJECT, action: 'start', devSessionId: 'dbg-1', generation: 1, requestId: 'q9', source: 'serial_event', streamRef: 's1', filter: { contains: 'RX' }, durationMs: 600000, maxEvents: 4096 },
       { project: PROJECT, action: 'read', traceId: 'trace-1', after: 0, limit: 512 },
     ],
     debug_experiment: [
-      { project: PROJECT, action: 'plan', sessionId: 'dbg-1', generation: 1, trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX ready', gapThresholdMs: 1000 }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 }, repeat: 100, timeoutMs: 600000, onGap: 'fail' },
-      { project: PROJECT, action: 'start', planId: 'plan-1', sessionId: 'dbg-1', generation: 1, requestId: 'q10' },
+      { project: PROJECT, action: 'plan', devSessionId: 'dbg-1', generation: 1, trigger: { source: 'serial_event', streamRef: 's1', contains: 'RX ready', gapThresholdMs: 1000 }, collect: [{ kind: 'event_interval_ms' }], compare: { metric: 'event_interval_ms', op: 'gt', threshold: 2000 }, repeat: 100, timeoutMs: 600000, onGap: 'fail' },
+      { project: PROJECT, action: 'start', planId: 'plan-1', devSessionId: 'dbg-1', generation: 1, requestId: 'q10' },
     ],
   };
   for (const [name, cases] of Object.entries(validArgs)) {

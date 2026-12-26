@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events';
 import { SerialSession } from '../host/serial-session.js';
 import { SerialPortTransport } from '../host/serial-transport.js';
 import { SerialLogService } from '../host/serial-service.js';
-import { SessionRegistry, SESSION_KINDS } from '../host/session-registry.js';
+import { SessionRegistry, CHANNEL_ROLE } from '../host/session-registry.js';
 import { GLOBAL_SCOPE as GLOBAL } from '../host/project-scope.js';
 import { parseSerialConfigureOptions } from '../host/serial-open-options.js';
 import { ACTION_LIST } from '../host/protocol.js';
@@ -562,7 +562,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     },
   });
   service.setLogArchive(archive);
-  const session = await service.open({ path: 'COM9', baudRate: 115200, name: 'Board' });
+  const session = await service.open({ path: 'COM9', baudRate: 115200, name: 'Board', projectKey: 'test-project' });
   const id = session.getInfo().id;
   transports[0].emitData(Buffer.from('before reopen\r\n'));
   session.flushPendingData();
@@ -588,8 +588,10 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
   assert.equal(factoryOptions[1].stopBits, 2);
   assert.equal(factoryOptions[1].flow, 'rtscts');
   assert.ok(session.getSnapshot().lines.some((line) => line.text === 'before reopen'));
-  assert.equal(metaPatches.length, 1);
-  assert.deepEqual(metaPatches[0], {
+  // 重开会推进通道权威 generation；归档 meta 必须跟随（B6① 证据代次校验），再写新帧参数。
+  assert.equal(metaPatches.length, 2);
+  assert.deepEqual(metaPatches[0], { generation: 3 });
+  assert.deepEqual(metaPatches[1], {
     baudRate: 115200, dataBits: 7, parity: 'even', stopBits: 2, flow: 'rtscts',
   });
   assert.deepEqual(service.listSessions({ scope: GLOBAL })[0].dataBits, 7);
@@ -601,8 +603,8 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
   assert.deepEqual(transports[1].updates, [
     { baudRate: 921600, dataBits: 7, parity: 'even', stopBits: 2, flow: 'rtscts' },
   ]);
-  assert.equal(metaPatches.length, 2);
-  assert.equal(metaPatches[1].baudRate, 921600);
+  assert.equal(metaPatches.length, 3);
+  assert.equal(metaPatches[2].baudRate, 921600);
   assert.equal(service.listSessions({ scope: GLOBAL })[0].baudRate, 921600);
 
   // 波特率在线更新被驱动拒绝：结构化错误，投影不变，不再写 meta。
@@ -614,7 +616,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     (error) => error.code === 'port/update-failed',
   );
   assert.equal(service.listSessions({ scope: GLOBAL })[0].baudRate, 921600);
-  assert.equal(metaPatches.length, 2);
+  assert.equal(metaPatches.length, 3);
 
   // 重开失败：返回结构化错误（不静默成功），字段与 writer meta 仍连续，会话保留等待恢复。
   failNextOpen = true;
@@ -623,8 +625,8 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     (error) => error.code === 'device/offline',
   );
   assert.equal(service.listSessions({ scope: GLOBAL })[0].parity, 'odd');
-  assert.equal(metaPatches.length, 3);
-  assert.equal(metaPatches[2].parity, 'odd');
+  assert.equal(metaPatches.length, 4);
+  assert.equal(metaPatches[3].parity, 'odd');
 
   // 参数校验、未知 id、非串口会话都拒绝。
   await assert.rejects(
@@ -636,7 +638,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
     { code: 'session/not-found' },
   );
   const registry = new SessionRegistry();
-  registry.add({ id: 'ssh-1', kind: SESSION_KINDS.SSH_TERMINAL, session: { getInfo: () => ({ id: 'ssh-1' }) }, meta: {} });
+  registry.add({ devSessionId: 'ssh-1', channelId: 'ssh-1:ssh', role: CHANNEL_ROLE.SSH, projectKey: 'project-a', session: { getInfo: () => ({ id: 'ssh-1' }) }, meta: {} });
   const serviceWithSsh = new SerialLogService({ registry });
   await assert.rejects(
     () => serviceWithSsh.configureSerialSession('ssh-1', { baudRate: 9600 }, { scope: GLOBAL }),
@@ -646,7 +648,7 @@ test('SerialLogService.configureSerialSession: framing change reopens, keeps id/
 });
 
 test('serial.configure: shell-only capability, no public 41/MCP tool change, root+shell only', async () => {
-  assert.equal(ACTION_LIST.length, 41);
+  assert.equal(ACTION_LIST.length, 30);
   assert.equal(TOOLS.some((tool) => /configure/i.test(tool.name)), false);
   const capability = DRIVER_REGISTRY.getCapability('serial.configure');
   assert.ok(capability);
@@ -670,22 +672,22 @@ test('serial.configure: shell-only capability, no public 41/MCP tool change, roo
     },
   };
   const { dispatcher, callShell, clients, tokenForProject } = actionHarness({ services: { sessions } });
-  const ok = await callShell('serial.configure', { sessionId: 's1', baudRate: 921600 });
+  const ok = await callShell('serial.configure', { devSessionId: 's1', baudRate: 921600 });
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.equal(ok.value.session.baudRate, 921600);
   assert.equal(calls[0].scope.level, 'global');
   assert.deepEqual(calls[0].patch, { baudRate: 921600 });
 
-  const rejected = await callShell('serial.configure', { sessionId: 'bad', dataBits: 7 });
+  const rejected = await callShell('serial.configure', { devSessionId: 'bad', dataBits: 7 });
   assert.equal(rejected.ok, false);
   assert.equal(rejected.error.code, 'port/update-unsupported');
   assert.deepEqual(rejected.error.details, { cause: 'FramingUpdateUnsupported', fields: ['dataBits'] });
 
   for (const [params, pattern] of [
-    [{}, /sessionId/],
-    [{ sessionId: 's1' }, /at least one/],
-    [{ sessionId: 's1', baudRate: 0 }, /baudRate/],
-    [{ sessionId: 's1', dataBits: 4 }, /dataBits/],
+    [{}, /devSessionId/],
+    [{ devSessionId: 's1' }, /at least one/],
+    [{ devSessionId: 's1', baudRate: 0 }, /baudRate/],
+    [{ devSessionId: 's1', dataBits: 4 }, /dataBits/],
   ]) {
     const result = await callShell('serial.configure', params);
     assert.equal(result.ok, false, JSON.stringify(params));
@@ -694,13 +696,13 @@ test('serial.configure: shell-only capability, no public 41/MCP tool change, roo
   }
   // 公开动作面看不到它；项目令牌经壳分派口被拒。
   const viaPublic = await dispatcher.dispatch(
-    { action: 'serial.configure', params: { sessionId: 's1', baudRate: 9600 }, client: { kind: 'shell' } },
+    { action: 'serial.configure', params: { devSessionId: 's1', baudRate: 9600 }, client: { kind: 'shell' } },
     { token: clients.rootToken },
   );
   assert.equal(viaPublic.ok, false);
   assert.equal(viaPublic.error.code, 'host/internal');
   const projectToken = tokenForProject('embedded-a', 'cli');
-  const denied = await callShell('serial.configure', { sessionId: 's1', baudRate: 9600 }, { token: projectToken });
+  const denied = await callShell('serial.configure', { devSessionId: 's1', baudRate: 9600 }, { token: projectToken });
   assert.equal(denied.ok, false);
   assert.equal(denied.error.code, 'host/unauthorized');
 });

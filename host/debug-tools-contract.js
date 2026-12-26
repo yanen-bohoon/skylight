@@ -100,6 +100,541 @@ export const DEBUG_LIMITS = Object.freeze({
   maxWatchpointsOwned: 8,
 });
 
+/**
+ * `debug_session.probes` 的五种枚举状态（响应 `enumeration.state`、capabilities 与 docs 同源）：
+ *  1. `debug-disabled`：调试门未启用，**未执行**枚举（不是没有探针）；
+ *  2. `no-probe`：已执行只读系统枚举，没有发现可用探针；
+ *  3. `unauthorized`：发现设备但当前项目/设备没有连接授权；
+ *  4. `connectable`：发现可用探针，可显式发起 open（仍需显式授权）；
+ *  5. `target-offline`：已有目标串口会话但当前离线/深睡，枚举不到探针（等待自动重连）。
+ */
+export const DEBUG_PROBE_ENUMERATION_STATES = Object.freeze({
+  'debug-disabled': Object.freeze({
+    executed: false,
+    meaning: '调试门未启用，未执行探针枚举；不代表没有探针或驱动异常',
+  }),
+  'no-probe': Object.freeze({
+    executed: true,
+    meaning: '已执行只读系统枚举，未发现可用探针',
+  }),
+  unauthorized: Object.freeze({
+    executed: true,
+    meaning: '已发现设备，但当前项目/设备没有连接授权；不是没有探针',
+  }),
+  connectable: Object.freeze({
+    executed: true,
+    meaning: '已发现可用探针，可显式发起 debug_session.open（仍需显式授权）',
+  }),
+  'target-offline': Object.freeze({
+    executed: true,
+    meaning: '已有目标串口会话但当前离线/深睡，系统枚举不到探针；等待自动重连，不要判定为无探针或驱动异常',
+  }),
+});
+
+/** `debug_control` 的动作名（阅读顺序 = tools/list enum 顺序）。 */
+export const DEBUG_CONTROL_ACTION_NAMES = DEBUG_ACTIONS.debug_control;
+
+/**
+ * 各控制动作在短时在线窗口内的保守时间预算（毫秒）。
+ *
+ * 只用于执行前的在线窗口预检警告，不是硬质执行门禁；真实连接/授权仍由显式门与
+ * grant 决定，预检绝不自动 reset/halt/改固件，也不放宽授权。
+ */
+export const DEBUG_CONTROL_ESTIMATED_DURATION_MS = Object.freeze({
+  plan: 0,
+  capture: 1500,
+  halt: 500,
+  resume: 500,
+  reset: 1000,
+  step: 500,
+  breakpoint_set: 500,
+  breakpoint_remove: 500,
+  watchpoint_set: 500,
+  watchpoint_remove: 500,
+});
+
+/** `plan.actionName` 可规划的控制动作（不含 plan 自身）；也是 tools/list actionName 的枚举。 */
+export const DEBUG_CONTROL_PLAN_ACTION_NAMES = Object.freeze(
+  DEBUG_CONTROL_ACTION_NAMES.filter((name) => name !== 'plan'),
+);
+
+/**
+ * `debug_control` 逐 action 的单一同源定义（L0）：允许参数、必填参数、别名、默认值、
+ * 取值约束与授权要求都在这里写一次。
+ *
+ * 使用方：
+ *  - `host/mcp-face.js`：`tools/list` 的 per-action `oneOf` 分支与工具层参数校验；
+ *  - `host/debug-tool-service.js`：后端动作的 unknown/required/别名/默认值/约束校验；
+ *  - `debug_session.capabilities.parameters.controlActions`：能力查询直接透出这张表；
+ *  - `docs/MCP-TOOLS.md`：逐 action 参数表与文档说明。
+ *
+ * 约束字段：`enum`（非法 → invalid_argument；`unsupported`/`unsupportedOthers` 命中 →
+ * unsupported）、`pattern`、`minimum`/`maximum`、`normalize`（别名值归一）、`reason`/`message`。
+ * `authorization` 声明 grantRef 必需性与绑定动作/影响；缺 grantRef 由后端授权层报
+ * `permission_denied`（reason `grant-missing`），不混同参数缺失。
+ */
+function freezeDeep(value) {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
+  for (const child of Object.values(value)) freezeDeep(child);
+  return Object.freeze(value);
+}
+
+const CORE0_CONSTRAINT = {
+  enum: [0, 1],
+  unsupported: [1],
+  unsupportedReason: 'core-not-examined',
+  unsupportedMessage: 'CPU1 未确认可达，只支持 CPU0',
+  reason: 'core-invalid',
+  message: 'core 必须是 0 或 1',
+};
+
+export const DEBUG_CONTROL_ACTIONS = freezeDeep({
+  plan: {
+    allowed: ['devSessionId', 'generation', 'core', 'include', 'actionName'],
+    required: [],
+    oneOfRequired: [],
+    aliases: {},
+    defaults: { actionName: 'capture' },
+    constraints: {
+      core: CORE0_CONSTRAINT,
+      actionName: {
+        enum: DEBUG_CONTROL_PLAN_ACTION_NAMES,
+        reason: 'action-name-invalid',
+        message: `actionName 必须是 ${DEBUG_CONTROL_PLAN_ACTION_NAMES.join(' / ')} 之一`,
+      },
+    },
+    authorization: null,
+  },
+  capture: {
+    allowed: [
+      'requestId', 'devSessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume',
+      'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes',
+    ],
+    required: ['requestId', 'devSessionId', 'include'],
+    oneOfRequired: [],
+    aliases: {},
+    defaults: {
+      core: 0,
+      resume: 'if_running',
+      maxPauseMs: DEBUG_LIMITS.pauseBudgetDefaultMs,
+      maxItems: DEBUG_LIMITS.maxItems,
+      maxBytes: DEBUG_LIMITS.maxCaptureBytes,
+    },
+    constraints: {
+      core: CORE0_CONSTRAINT,
+      resume: {
+        enum: ['if_running'],
+        reason: 'resume-policy-unsupported',
+        message: 'resume 必须是 if_running',
+      },
+      maxPauseMs: {
+        minimum: 50,
+        maximum: DEBUG_LIMITS.pauseBudgetMaxMs,
+        reason: 'pause-budget',
+        message: `maxPauseMs 必须是 50–${DEBUG_LIMITS.pauseBudgetMaxMs}`,
+      },
+      maxItems: {
+        minimum: 1,
+        maximum: DEBUG_LIMITS.maxItems,
+        reason: 'items-limit',
+        message: `maxItems 必须是 1–${DEBUG_LIMITS.maxItems}`,
+      },
+      maxBytes: {
+        minimum: 4,
+        maximum: DEBUG_LIMITS.maxCaptureBytes,
+        reason: 'bytes-limit',
+        message: `maxBytes 必须是 4–${DEBUG_LIMITS.maxCaptureBytes}`,
+      },
+    },
+    authorization: { grantRef: true, grantAction: 'capture', impact: 'capture', cleanupGrantRef: true },
+  },
+  halt: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'],
+    required: ['requestId', 'devSessionId'],
+    oneOfRequired: [],
+    aliases: {},
+    defaults: { core: 0 },
+    constraints: { core: CORE0_CONSTRAINT },
+    authorization: { grantRef: true, grantAction: 'halt', impact: 'control' },
+  },
+  resume: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId'],
+    oneOfRequired: [],
+    aliases: {},
+    defaults: { core: 0 },
+    constraints: { core: CORE0_CONSTRAINT },
+    authorization: { grantRef: true, grantAction: 'resume', impact: 'control' },
+  },
+  reset: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId'],
+    oneOfRequired: [['resetType', 'type']],
+    aliases: { resetType: ['type'] },
+    defaults: { core: 0 },
+    constraints: {
+      core: CORE0_CONSTRAINT,
+      resetType: {
+        enum: ['halt', 'run', 'init'],
+        reason: 'reset-type-invalid',
+        message: 'reset 需要 resetType: halt | run | init',
+      },
+      expectedState: {
+        enum: ['halted', 'running', 'unknown'],
+        reason: 'expected-state-invalid',
+        message: 'expectedState 必须是 halted / running / unknown',
+      },
+    },
+    authorization: { grantRef: true, grantAction: 'reset', impact: 'reset' },
+  },
+  step: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId'],
+    oneOfRequired: [],
+    aliases: { level: ['stepLevel'] },
+    defaults: { core: 0, level: 'instruction' },
+    constraints: {
+      core: CORE0_CONSTRAINT,
+      level: {
+        enum: ['instruction', 'source'],
+        unsupported: ['source'],
+        unsupportedReason: 'source-level-step-requires-dwarf',
+        unsupportedMessage: '源码级 step 需要 DWARF 行表，当前未解析；拒绝静默降级为指令级',
+        reason: 'step-level-invalid',
+        message: 'level 必须是 instruction 或 source',
+      },
+    },
+    authorization: { grantRef: true, grantAction: 'step', impact: 'step' },
+  },
+  breakpoint_set: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'address'],
+    oneOfRequired: [],
+    aliases: { type: ['kind'] },
+    defaults: { core: 0, length: 4, type: 'hw' },
+    constraints: {
+      core: CORE0_CONSTRAINT,
+      address: {
+        pattern: '^0x[0-9a-fA-F]+$',
+        reason: 'breakpoint-address-invalid',
+        message: '断点地址无效：address must be hex (0x...)',
+      },
+      length: {
+        enum: [2, 4],
+        reason: 'breakpoint-length-invalid',
+        message: 'breakpoint length must be 2 or 4',
+      },
+      type: {
+        enum: ['hw'],
+        unsupportedOthers: {
+          reason: 'software-breakpoint-not-allowed',
+          message: '只允许硬件断点；软件断点会改写内存数据',
+        },
+        reason: 'breakpoint-type-invalid',
+        message: 'breakpoint type 只支持 hw',
+      },
+    },
+    authorization: { grantRef: true, grantAction: 'breakpoint', impact: 'breakpoint' },
+  },
+  breakpoint_remove: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'handle'],
+    oneOfRequired: [],
+    aliases: {},
+    defaults: { core: 0 },
+    constraints: { core: CORE0_CONSTRAINT },
+    authorization: { grantRef: true, grantAction: 'breakpoint', impact: 'breakpoint' },
+  },
+  watchpoint_set: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'address'],
+    oneOfRequired: [],
+    aliases: { length: ['width'], access: ['type'] },
+    defaults: { core: 0, length: 4, access: 'w' },
+    constraints: {
+      core: CORE0_CONSTRAINT,
+      address: {
+        pattern: '^0x[0-9a-fA-F]+$',
+        reason: 'watchpoint-address-invalid',
+        message: 'watchpoint address 必须是 hex (0x...)',
+      },
+      length: {
+        enum: [1, 2, 4],
+        reason: 'watchpoint-length-invalid',
+        message: 'watchpoint length 必须是 1/2/4',
+      },
+      access: {
+        enum: ['r', 'w', 'a'],
+        normalize: { rw: 'a' },
+        reason: 'watchpoint-access-invalid',
+        message: 'watchpoint access 必须是 r / w / a',
+      },
+    },
+    authorization: { grantRef: true, grantAction: 'watchpoint', impact: 'watchpoint' },
+  },
+  watchpoint_remove: {
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
+    required: ['requestId', 'devSessionId', 'handle'],
+    oneOfRequired: [],
+    aliases: {},
+    defaults: { core: 0 },
+    constraints: { core: CORE0_CONSTRAINT },
+    authorization: { grantRef: true, grantAction: 'watchpoint', impact: 'watchpoint' },
+  },
+});
+
+/**
+ * 五工具逐 action 的单一同源定义（L0）：允许参数、必填参数、别名、默认值与约束只写一次。
+ *
+ * 与 `DEBUG_CONTROL_ACTIONS` 同构，供 `host/mcp-face.js` 生成所有五工具的 `tools/list`
+ * per-action `oneOf` 分支（const + required + 允许属性 + additionalProperties:false），
+ * 并由 `host/debug-tool-service.js`、`capabilities.parameters` 与 `docs/MCP-TOOLS.md` 共用。
+ * 每条目字段：`allowed` / `required` / `oneOfRequired` / `aliases` / `defaults` / `constraints` /
+ * `authorization`。`required` 不含 grantRef（授权缺失统一由后端报 permission_denied）。
+ */
+export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
+  debug_session: {
+    probes: { allowed: [], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    open: {
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
+      required: ['requestId', 'deviceRef', 'probeRef', 'profileRef'],
+      oneOfRequired: [], aliases: {},
+      defaults: { onClose: 'leave' },
+      constraints: {
+        profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
+        onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
+      },
+      authorization: { grantRef: true, grantAction: 'connect', impact: 'control' },
+    },
+    state: { allowed: ['devSessionId', 'generation', 'refresh'], required: ['devSessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    capabilities: { allowed: ['devSessionId', 'generation'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    close: { allowed: ['devSessionId', 'generation', 'reason'], required: ['devSessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+  },
+  debug_inspect: {
+    read: {
+      allowed: ['snapshotId', 'devSessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'],
+      required: ['items'],
+      oneOfRequired: [], aliases: {}, defaults: {}, constraints: {},
+      authorization: { grantRefWhen: 'live', grantAction: 'inspect', impact: 'read' },
+    },
+  },
+  debug_control: DEBUG_CONTROL_ACTIONS,
+  debug_trace: {
+    start: {
+      allowed: ['requestId', 'devSessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs', 'grantRef'],
+      required: ['requestId', 'devSessionId', 'source', 'streamRef'],
+      oneOfRequired: [], aliases: {}, defaults: {},
+      constraints: {
+        source: {
+          enum: ['serial_event', 'rtt', 'swo'],
+          unsupported: ['rtt', 'swo'],
+          unsupportedReason: 'trace-source-unavailable',
+          unsupportedMessage: 'trace 来源不可用',
+          reason: 'trace-source-invalid',
+          message: 'source 必须是 serial_event',
+        },
+      },
+      authorization: { grantRef: true, grantAction: 'trace', impact: 'trace' },
+    },
+    status: { allowed: ['traceId'], required: ['traceId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    read: { allowed: ['traceId', 'after', 'limit'], required: ['traceId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    stop: { allowed: ['traceId'], required: ['traceId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+  },
+  debug_experiment: {
+    plan: {
+      allowed: ['devSessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'],
+      required: ['devSessionId', 'trigger', 'collect', 'compare'],
+      oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null,
+    },
+    start: {
+      allowed: ['planId', 'devSessionId', 'generation', 'grantRef', 'requestId'],
+      required: [],
+      oneOfRequired: [], aliases: {}, defaults: {}, constraints: {},
+      authorization: { grantRef: true, grantAction: 'experiment', impact: 'experiment' },
+    },
+    status: { allowed: ['planId', 'experimentId'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    result: { allowed: ['experimentId', 'planId'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+    cancel: { allowed: ['planId', 'experimentId'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
+  },
+});
+
+const CONTROL_TEXT = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+
+/** 取 action 的有效参数值：主名 → 别名（按表顺序）→ 默认值。 */
+export function debugFiveToolValue(toolName, action, params, key) {
+  const entry = DEBUG_FIVE_TOOL_ACTIONS[toolName]?.[action];
+  if (entry === undefined) return undefined;
+  const source = params !== null && typeof params === 'object' ? params : {};
+  if (source[key] !== undefined && source[key] !== null) return source[key];
+  for (const alias of entry.aliases[key] ?? []) {
+    if (source[alias] !== undefined && source[alias] !== null) return source[alias];
+  }
+  return entry.defaults[key];
+}
+
+export function debugControlValue(action, params, key) {
+  return debugFiveToolValue('debug_control', action, params, key);
+}
+
+export function debugControlActionProblem(params) {
+  return debugFiveToolActionProblem('debug_control', params);
+}
+
+function controlRequiredProblem(toolName, action, key) {
+  if (key === 'requestId') return { reason: 'request-id-required', message: `${action} 需要 requestId` };
+  if (key === 'devSessionId') return { reason: 'session-id-required', message: 'devSessionId 必须是非空字符串' };
+  if (key === 'include') return { reason: 'include-required', message: 'capture 需要非空 include' };
+  if (key === 'handle') return { reason: 'handle-required', message: `${action} 需要 handle` };
+  if (key === 'address') {
+    return {
+      reason: action === 'watchpoint_set' ? 'watchpoint-address-invalid' : 'breakpoint-address-invalid',
+      message: `${action} 需要 address（hex 0x...）`,
+    };
+  }
+  if (key === 'items') return { reason: 'items-required', message: 'read 需要非空 items' };
+  if (key === 'profileRef') return { reason: 'profile-ref-required', message: 'open 需要 profileRef' };
+  if (key === 'probeRef') return { reason: 'probe-ref-required', message: 'open 需要 probeRef' };
+  if (key === 'deviceRef') return { reason: 'device-ref-required', message: 'open 需要 deviceRef' };
+  if (key === 'planId') return { reason: 'plan-id-required', message: `${action} 需要 planId/experimentId` };
+  if (key === 'traceId') return { reason: 'trace-id-required', message: `${action} 需要 traceId` };
+  if (key === 'streamRef') return { reason: 'stream-ref-required', message: `${action} 需要 streamRef` };
+  if (key === 'trigger') return { reason: 'trigger-required', message: 'plan 需要 trigger' };
+  if (key === 'collect') return { reason: 'collect-required', message: 'plan 需要 collect' };
+  if (key === 'compare') return { reason: 'compare-required', message: 'plan 需要 compare' };
+  return { reason: `${key}-required`, message: `${toolName}.${action} 需要 ${key}` };
+}
+
+/**
+ * `debug_control` 逐 action 参数校验（纯函数，L0）：unknown/required/oneOfRequired/别名冲突/
+ * 取值约束。返回 `null`（通过）或 `{ code, reason, message, argument? }`；`code` 为
+ * `invalid_argument` 或 `unsupported`（后端领域限制，工具层放行给后端返回 unsupported）。
+ */
+export function debugFiveToolActionProblem(toolName, params) {
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) return null;
+  const action = typeof params.action === 'string' ? params.action : null;
+  const table = DEBUG_FIVE_TOOL_ACTIONS[toolName];
+  const entry = action === null ? undefined : table?.[action];
+  if (entry === undefined) return null;
+  const allowed = ['project', 'projectKey', 'action', ...entry.allowed];
+  for (const key of Object.keys(params)) {
+    if (!allowed.includes(key)) {
+      return {
+        code: 'invalid_argument',
+        reason: 'unknown-argument',
+        argument: key,
+        message: `argument ${key} is not supported by ${toolName} action ${action}`,
+      };
+    }
+  }
+  for (const key of entry.required) {
+    const present = key === 'include' || key === 'items'
+      ? Array.isArray(params[key]) && params[key].length > 0
+      : key === 'trigger' || key === 'collect' || key === 'compare' || key === 'filter'
+        ? params[key] !== null && typeof params[key] === 'object'
+        : CONTROL_TEXT(params[key]) !== null;
+    if (!present) {
+      const detail = controlRequiredProblem(toolName, action, key);
+      return { code: 'invalid_argument', reason: detail.reason, argument: key, message: detail.message };
+    }
+  }
+  for (const group of entry.oneOfRequired) {
+    if (!group.some((key) => CONTROL_TEXT(params[key]) !== null)) {
+      return {
+        code: 'invalid_argument',
+        reason: 'reset-type-invalid',
+        argument: group[0],
+        message: 'reset 需要 resetType: halt | run | init',
+      };
+    }
+  }
+  for (const [primary, aliases] of Object.entries(entry.aliases)) {
+    const values = [params[primary], ...aliases.map((alias) => params[alias])]
+      .map((value) => (typeof value === 'string' ? value.trim() : value))
+      .filter((value) => value !== undefined && value !== null && value !== '');
+    if (values.length > 1 && new Set(values.map((value) => String(value))).size > 1) {
+      return {
+        code: 'invalid_argument',
+        reason: 'alias-conflict',
+        argument: aliases[0],
+        message: `arguments ${primary} and ${aliases[0]} conflict`,
+      };
+    }
+  }
+  for (const [key, constraint] of Object.entries(entry.constraints)) {
+    let value = debugControlValue(action, params, key);
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && constraint.normalize !== undefined && Object.hasOwn(constraint.normalize, value)) {
+      value = constraint.normalize[value];
+    }
+    if (Array.isArray(constraint.unsupported) && constraint.unsupported.includes(value)) {
+      return {
+        code: 'unsupported',
+        reason: constraint.unsupportedReason ?? `${action}-${key}-unsupported`,
+        argument: key,
+        message: constraint.unsupportedMessage ?? `${key} ${String(value)} is not supported`,
+      };
+    }
+    if (Array.isArray(constraint.enum) && !constraint.enum.includes(value)) {
+      if (constraint.unsupportedOthers !== undefined) {
+        return {
+          code: 'unsupported',
+          reason: constraint.unsupportedOthers.reason,
+          argument: key,
+          message: constraint.unsupportedOthers.message,
+        };
+      }
+      return {
+        code: 'invalid_argument',
+        reason: constraint.reason ?? `${action}-${key}-invalid`,
+        argument: key,
+        message: constraint.message ?? `${key} must be one of ${constraint.enum.join(', ')}`,
+      };
+    }
+    if (typeof constraint.pattern === 'string' && (typeof value !== 'string' || !new RegExp(constraint.pattern).test(value))) {
+      return {
+        code: 'invalid_argument',
+        reason: constraint.reason ?? `${action}-${key}-invalid`,
+        argument: key,
+        message: constraint.message ?? `${key} must match ${constraint.pattern}`,
+      };
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (Number.isFinite(constraint.minimum) && value < constraint.minimum) {
+        return {
+          code: 'invalid_argument',
+          reason: constraint.reason ?? `${action}-${key}-range`,
+          argument: key,
+          message: constraint.message ?? `${key} must be >= ${constraint.minimum}`,
+        };
+      }
+      if (Number.isFinite(constraint.maximum) && value > constraint.maximum) {
+        return {
+          code: 'invalid_argument',
+          reason: constraint.reason ?? `${action}-${key}-range`,
+          argument: key,
+          message: constraint.message ?? `${key} must be <= ${constraint.maximum}`,
+        };
+      }
+    }
+  }
+  if (action === 'watchpoint_set') {
+    const address = params.address;
+    const length = debugControlValue(action, params, 'length');
+    if (typeof address === 'string' && /^0x[0-9a-fA-F]+$/.test(address) && Number.isInteger(length)) {
+      const parsed = Number.parseInt(address.slice(2), 16);
+      if (!Number.isSafeInteger(parsed) || parsed % length !== 0) {
+        return {
+          code: 'invalid_argument',
+          reason: 'watchpoint-alignment',
+          argument: 'address',
+          message: `watchpoint address 必须对齐到 ${length}`,
+        };
+      }
+    }
+  }
+  return null;
+}
+
 /** 可读内存区：只声明 S3 内部 SRAM；未知 MMIO 一律 `unsafe_read`。 */
 export const DEBUG_READ_RANGES = Object.freeze([
   Object.freeze({ start: 0x3fc88000, end: 0x3fcf0000, label: 'dram' }),

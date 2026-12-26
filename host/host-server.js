@@ -18,6 +18,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEV_SESSION_MODEL_VERSION,
   ENDPOINTS,
   HOST_LISTEN_HOST,
   HOST_LISTEN_PORT,
@@ -39,8 +40,7 @@ import {
   toolArgumentProblem,
 } from './mcp-face.js';
 import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
-import { registerSerialLogStream } from './stream.js';
-import { registerSshTerminalStream } from './ssh-terminal-stream.js';
+import { registerChannelStream } from './stream.js';
 
 /** HTTP 状态（§4.1）：成功 200 / 领域失败 400 / 令牌不对 401 / 主机内部异常 500。 */
 export const STATUS_OK = 200;
@@ -256,6 +256,8 @@ function eventsQueryOf(request) {
       client: text(params.get('client')),
       shellPid: integer(params.get('shellPid')),
       window: params.get('window') === 'open' ? 'open' : params.get('window') === 'hidden' ? 'hidden' : undefined,
+      devSessionId: text(params.get('devSessionId')),
+      channelId: text(params.get('channelId')),
     };
   } catch {
     return {};
@@ -443,6 +445,7 @@ export function createHostServer({
       state: snapshot.state,
       startedAt: snapshot.startedAt,
       protocol: PROTOCOL_VERSION,
+      devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
       version: codeVersion,
     });
   }
@@ -732,9 +735,75 @@ export function createHostServer({
       const pendingFrames = [];
       let streaming = false;
       let stopFrames = null;
+      const channelFilter = (query.devSessionId !== undefined || query.channelId !== undefined)
+        ? {
+          devSessionId: query.devSessionId ?? null,
+          channelId: query.channelId ?? null,
+        }
+        : null;
+      const channelOfFrame = (frame) => {
+        const data = frame !== null && typeof frame === 'object' && frame.data !== null && typeof frame.data === 'object'
+          ? frame.data
+          : {};
+        const projection = data.session !== null && typeof data.session === 'object' ? data.session : null;
+        if (projection !== null) {
+          return {
+            devSessionId: typeof projection.devSessionId === 'string' ? projection.devSessionId : projection.id,
+            channelId: typeof projection.channelId === 'string' ? projection.channelId : null,
+          };
+        }
+        const id = typeof data.id === 'string' && data.id !== '' ? data.id : null;
+        const explicitDevSessionId = typeof data.devSessionId === 'string' && data.devSessionId !== ''
+          ? data.devSessionId
+          : (typeof frame.devSessionId === 'string' && frame.devSessionId !== '' ? frame.devSessionId : null);
+        const explicitChannelId = typeof data.channelId === 'string' && data.channelId !== ''
+          ? data.channelId
+          : (typeof frame.channelId === 'string' && frame.channelId !== '' ? frame.channelId : null);
+        if (id === null && explicitDevSessionId === null && explicitChannelId === null) {
+          return { devSessionId: null, channelId: null };
+        }
+        if (explicitChannelId !== null) {
+          return { devSessionId: explicitDevSessionId ?? id, channelId: explicitChannelId };
+        }
+        if (id === null) return { devSessionId: explicitDevSessionId, channelId: null };
+        let channelId = null;
+        if (typeof service?.channelDescriptor === 'function') {
+          try {
+            channelId = service.channelDescriptor({ devSessionId: id, scope: GLOBAL_SCOPE })?.channelId ?? null;
+          } catch {
+            channelId = null;
+          }
+        }
+        return { devSessionId: id, channelId };
+      };
+      const filterFrame = (frame) => {
+        if (channelFilter === null || frame === null || typeof frame !== 'object') return frame;
+        if (frame.type === 'sessions.reset') {
+          const data = frame.data !== null && typeof frame.data === 'object' ? frame.data : {};
+          const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+          const filtered = sessions.filter((item) => {
+            if (item === null || typeof item !== 'object') return false;
+            const devSessionId = typeof item.devSessionId === 'string' ? item.devSessionId : item.id;
+            if (channelFilter.devSessionId !== null && devSessionId !== channelFilter.devSessionId) return false;
+            if (channelFilter.channelId !== null && item.channelId !== channelFilter.channelId) return false;
+            return true;
+          });
+          return { ...frame, data: { ...data, sessions: filtered } };
+        }
+        const identity = channelOfFrame(frame);
+        if (channelFilter.devSessionId !== null && identity.devSessionId !== channelFilter.devSessionId) return null;
+        if (channelFilter.channelId !== null) {
+          // 无法证明 Channel 身份匹配就拒绝（尤其 session.closed 发布前已从注册表移除，
+          // 旧逻辑对未知 channelId 放行会让只带 channelId 的订阅收到异 Channel 的关闭帧）。
+          if (identity.channelId === null || identity.channelId !== channelFilter.channelId) return null;
+        }
+        return frame;
+      };
       const sendFrame = (frame) => {
+        const filtered = filterFrame(frame);
+        if (filtered === null) return true;
         try {
-          ws.send(JSON.stringify(frame));
+          ws.send(JSON.stringify(filtered));
           return true;
         } catch {
           // 对端已经走了：close/error 会收尾。
@@ -771,7 +840,7 @@ export function createHostServer({
 
   /* ── upgrade 分发 ── */
 
-  /** 传输层要的 `webServer.registerUpgrade` 形状（`host/stream.js` / `ssh-terminal-stream.js` 的契约）。 */
+  /** 传输层要的 `webServer.registerUpgrade` 形状（`host/stream.js` 的契约）。 */
   const webServerAdapter = {
     registerUpgrade: ({ path: routePath, handler }) => {
       upgradeRoutes.set(routePath, handler);
@@ -782,11 +851,14 @@ export function createHostServer({
   };
 
   /**
-   * 把两条既有流挂到本服务器上：它们**原样工作**，只把"鉴权"接到同一把令牌上
+   * 把统一的 Channel 流（串口 + SSH 终端）挂到本服务器上：只把"鉴权"接到同一把令牌上
    * （`clientTokenOf` → `scopeOf`）。流也是读，作用域由令牌给，查询串里的 key 不生效。
    */
   function mountStreams(WebSocketServerClass) {
     if (service === null || typeof service !== 'object') return [];
+    if (typeof service.subscribe !== 'function'
+      && typeof service.subscribeTerminal !== 'function'
+      && typeof service.subscribeChannel !== 'function') return [];
     const connection = {
       async admitConnection(request) {
         const token = clientTokenOf(request);
@@ -796,29 +868,15 @@ export function createHostServer({
         return { peer: null, release: () => {} };
       },
     };
-    const disposers = [];
-    if (typeof service.subscribe === 'function') {
-      disposers.push(registerSerialLogStream({
-        webServer: webServerAdapter,
-        connection,
-        service,
-        WebSocketServer: WebSocketServerClass,
-        resolveCallerScope: () => undefined,
-        // 作用域只由令牌给：root 令牌 = global，项目令牌 = 绑定项目；查询串的 key 不生效。
-        scopeOfRequest: (request) => scopeOfToken(clientTokenOf(request)),
-      }));
-    }
-    if (typeof service.subscribeTerminal === 'function') {
-      disposers.push(registerSshTerminalStream({
-        webServer: webServerAdapter,
-        connection,
-        service,
-        WebSocketServer: WebSocketServerClass,
-        resolveCallerScope: () => undefined,
-        scopeOfRequest: (request) => scopeOfToken(clientTokenOf(request)),
-      }));
-    }
-    return disposers;
+    return [registerChannelStream({
+      webServer: webServerAdapter,
+      connection,
+      service,
+      WebSocketServer: WebSocketServerClass,
+      resolveCallerScope: () => undefined,
+      // 作用域只由令牌给：root 令牌 = global，项目令牌 = 绑定项目；查询串的 key 不生效。
+      scopeOfRequest: (request) => scopeOfToken(clientTokenOf(request)),
+    })];
   }
 
   async function onUpgrade(request, socket, head) {

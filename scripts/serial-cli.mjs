@@ -29,7 +29,7 @@ import { stripAnsi } from '../host/text.js';
 import {
   ACTION_NAMES,
   ENDPOINTS,
-  SERIAL_LOG_STREAM_PATH,
+  CHANNEL_STREAM_PATH,
   TOKEN_HEADER,
   TOKEN_QUERY,
 } from '../host/protocol.js';
@@ -580,6 +580,9 @@ function buildActionRequest(command, flags = {}) {
           stopBits: numberFlag(flags['stop-bits']),
           parity: flags.parity,
           stableId: flags['stable-id'],
+          ...(typeof flags['project-key'] === 'string' && flags['project-key'] !== ''
+            ? { projectKey: flags['project-key'] }
+            : {}),
         },
       };
     case 'ssh-open':
@@ -598,27 +601,27 @@ function buildActionRequest(command, flags = {}) {
         },
       };
     case 'close':
-      return { action: ACTION_NAMES.SESSIONS[4], params: { sessionId: flags.session } };
+      return { action: ACTION_NAMES.SESSIONS[4], params: { devSessionId: flags.session } };
     case 'read':
       return {
         action: ACTION_NAMES.SERIAL[3],
-        params: { sessionId: flags.session, maxLines: readLimit(flags.limit) },
+        params: { devSessionId: flags.session, maxLines: readLimit(flags.limit) },
       };
     case 'write':
       return {
         action: ACTION_NAMES.SERIAL[1],
-        params: { sessionId: flags.session, data: flags.data },
+        params: { devSessionId: flags.session, data: flags.data },
       };
     case 'ssh-write':
       return {
         action: ACTION_NAMES.SSH[1],
-        params: { sessionId: flags.session, data: flags.data },
+        params: { devSessionId: flags.session, data: flags.data },
       };
     case 'ssh-exec':
       return {
         action: ACTION_NAMES.SSH[2],
         params: {
-          sessionId: flags.session,
+          devSessionId: flags.session,
           command: typeof flags.command === 'string' ? flags.command.trim() : flags.command,
           timeoutMs: numberFlag(flags.timeout),
         },
@@ -724,9 +727,9 @@ async function tail(endpoint, flags, { WebSocketImpl = WebSocket, print = (line)
   const timeoutMs = tailTimeout(flags.timeout);
   const rawMax = flags.max === undefined ? 1 : Number(flags.max);
   const maxMatches = Number.isInteger(rawMax) && rawMax > 0 ? rawMax : 1;
-  const url = new URL(`${endpoint.url.replace(/\/$/, '')}${SERIAL_LOG_STREAM_PATH}`);
+  const url = new URL(`${endpoint.url.replace(/\/$/, '')}${CHANNEL_STREAM_PATH}`);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.searchParams.set('sessionId', sessionId);
+  url.searchParams.set('devSessionId', sessionId);
   url.searchParams.set(TOKEN_QUERY, endpoint.token);
 
   return await new Promise((resolve) => {

@@ -29,6 +29,7 @@ import {
   DeviceModelError,
   OBSERVATION_AXES,
 } from './device-model.js';
+import { generationVerdict } from './session-state.js';
 
 const DEFAULT_SOURCE = 'host:unknown';
 
@@ -107,10 +108,79 @@ function lastObservationOf(entry) {
 export class StateProjection {
   #entries = new Map();
   #now;
+  #generation = null;
+  // 每个 Channel（会话）各自的代次：不同会话的 generation 相互独立，不能拿旧会话
+  // 的高代次把新会话的低代次断连/观测当 stale 丢弃（RFC §2.1/§2.3.2）。
+  #channelGenerations = new Map();
 
   constructor({ now = Date.now } = {}) {
     if (typeof now !== 'function') throw new TypeError('StateProjection now 必须是函数');
     this.#now = now;
+  }
+
+  /** 当前投影代次（未观测前为 null）；传 channelKey 时返回该 Channel 自己的代次。 */
+  currentGeneration(channelKey = undefined) {
+    if (typeof channelKey === 'string' && channelKey !== '') {
+      return this.#channelGenerations.has(channelKey) ? this.#channelGenerations.get(channelKey) : null;
+    }
+    return this.#generation;
+  }
+
+  /**
+   * 显式推进投影代次（重连/重枚举/新 bootEpoch 后由调用方先推进，再把新代次观测写入）。
+   * 回退返回 stale，不改变当前代次；相等是幂等。带 channelKey 时只推进该 Channel。
+   */
+  advanceGeneration(generation, channelKey = undefined) {
+    if (!Number.isInteger(generation) || generation < 0) {
+      throw new DeviceModelError('device/invalid', 'generation 必须是非负整数');
+    }
+    const hasChannel = typeof channelKey === 'string' && channelKey !== '';
+    const current = hasChannel
+      ? (this.#channelGenerations.has(channelKey) ? this.#channelGenerations.get(channelKey) : null)
+      : this.#generation;
+    if (current !== null && generation < current) {
+      return { ok: false, stale: true, reason: 'stale-generation', generation: current };
+    }
+    if (hasChannel) this.#channelGenerations.set(channelKey, generation);
+    else this.#generation = generation;
+    return { ok: true, stale: false, reason: null, generation };
+  }
+
+  /**
+   * generation 门（RFC §2.3.2）：旧代次观测/失效/断连一律丢弃，不得更新当前六轴；
+   * 新代次推进当前值；未来代次是协议错误。
+   *
+   * 传入 channelKey 时按该 Channel 自己的代次比较（旧会话 gen5 不影响新会话 gen1
+   * 的离线断连）：同 Channel 的权威代次单调前进（重连/再次离线 gen2→3→4）时投影
+   * 推进到新代次并接受写入，只拒绝低于当前代次的迟到/过期事件。不传 channelKey
+   * 时保留设备全局代次比较（直接投影 API/旧调用方），未来代次仍是协议错误。
+   */
+  #gate(generation, channelKey = undefined) {
+    if (generation === undefined || generation === null) return { ok: true };
+    if (!Number.isInteger(generation) || generation < 0) {
+      throw new DeviceModelError('device/invalid', 'generation 必须是非负整数');
+    }
+    const hasChannel = typeof channelKey === 'string' && channelKey !== '';
+    if (hasChannel) {
+      const current = this.#channelGenerations.has(channelKey) ? this.#channelGenerations.get(channelKey) : null;
+      if (current !== null && generation < current) return { ok: false, stale: true };
+      this.#channelGenerations.set(channelKey, generation);
+      return { ok: true };
+    }
+    if (this.#generation === null) {
+      this.#generation = generation;
+      return { ok: true };
+    }
+    const verdict = generationVerdict(this.#generation, generation);
+    if (verdict.ok) {
+      this.#generation = generation;
+      return { ok: true };
+    }
+    if (verdict.stale) return { ok: false, stale: true };
+    throw new DeviceModelError(
+      'device/invalid',
+      `future generation ${generation} cannot write current projection (current ${this.#generation})`,
+    );
   }
 
   /**
@@ -123,6 +193,7 @@ export class StateProjection {
    *   observedAt?: number,
    *   ttlMs?: number,
    *   unavailableReason?: string | null,
+   *   generation?: number,
    * }} observation
    * @returns {object} 这条轴的当前视图
    */
@@ -132,8 +203,12 @@ export class StateProjection {
     observedAt,
     ttlMs = AXIS_TTL_MS[axis],
     unavailableReason = null,
+    generation = undefined,
+    channelKey = undefined,
   } = {}) {
     assertAxis(axis);
+    const gate = this.#gate(generation, channelKey);
+    if (!gate.ok) return this.axis(axis);
     const at = observedAt === undefined ? this.#now() : assertNow(observedAt, 'observedAt');
     const ttl = assertNow(ttlMs, 'ttlMs');
     const prior = this.#entries.get(axis);
@@ -216,8 +291,10 @@ export class StateProjection {
    * @param {string} axis
    * @param {{ at?: number, reason?: string }} [options]
    */
-  invalidate(axis, { at, reason = 'invalidated' } = {}) {
+  invalidate(axis, { at, reason = 'invalidated', generation = undefined, channelKey = undefined } = {}) {
     assertAxis(axis);
+    const gate = this.#gate(generation, channelKey);
+    if (!gate.ok) return this.axis(axis, at === undefined ? {} : { now: at });
     const moment = at === undefined ? this.#now() : assertNow(at, 'at');
     const prior = this.#entries.get(axis);
     const entry = Object.freeze({
@@ -240,8 +317,10 @@ export class StateProjection {
    * @param {{ at?: number, reason?: string }} [options]
    * @returns {{ axes: object, capturedAt: number }}
    */
-  disconnect({ at, reason = 'disconnected' } = {}) {
+  disconnect({ at, reason = 'disconnected', generation = undefined, channelKey = undefined } = {}) {
+    const gate = this.#gate(generation, channelKey);
     const moment = at === undefined ? this.#now() : assertNow(at, 'at');
+    if (!gate.ok) return this.snapshot({ now: moment });
     for (const axis of OBSERVATION_AXES) {
       const prior = this.#entries.get(axis);
       this.#entries.set(axis, Object.freeze({

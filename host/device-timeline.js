@@ -8,6 +8,8 @@
  * 时间线只收白名单字段：宿主路径、原始固件路径一律不进事件或持久化文档。
  */
 
+import { normalizeEvidenceRef as normalizeContractEvidenceRef } from './devsession-contract.js';
+
 export const TIMELINE_EVENT_KINDS = Object.freeze([
   'online', 'offline', 'migrated', 'boot', 'sleep-enter', 'wake-boot', 'flash', 'reset', 'ambiguous', 'gap', 'session-closed',
 ]);
@@ -21,6 +23,21 @@ function emptyDocument() {
   return { version: TIMELINE_DOCUMENT_VERSION, nextSeq: 1, devices: [], evictedDevices: [] };
 }
 
+/** 旧文档载入即清洗：旧双形状 evidenceRef、整屏 ANSI、原始字节字段与宿主绝对路径一律不进入内存/回放视图。 */
+function normalizeStoredEvent(event, fallbackMs) {
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) return null;
+  if (!TIMELINE_EVENT_KINDS.includes(event.kind)) return null;
+  let normalized;
+  try {
+    normalized = normalizeInputEvent(event, fallbackMs);
+  } catch {
+    return null;
+  }
+  if (Number.isInteger(event.seq)) normalized.seq = event.seq;
+  if (Number.isInteger(event.bootEpoch)) normalized.bootEpoch = event.bootEpoch;
+  return normalized;
+}
+
 function normalizeDocument(raw, maxDevices = TIMELINE_MAX_DEVICES) {
   if (raw === null || typeof raw !== 'object' || raw.version !== TIMELINE_DOCUMENT_VERSION) return emptyDocument();
   const nextSeq = Number.isInteger(raw.nextSeq) && raw.nextSeq >= 1 ? raw.nextSeq : 1;
@@ -31,7 +48,9 @@ function normalizeDocument(raw, maxDevices = TIMELINE_MAX_DEVICES) {
       if (typeof entry.projectKey !== 'string' || entry.projectKey === '') continue;
       if (typeof entry.deviceId !== 'string' || entry.deviceId === '') continue;
       const events = Array.isArray(entry.events)
-        ? entry.events.filter((event) => event !== null && typeof event === 'object' && TIMELINE_EVENT_KINDS.includes(event.kind))
+        ? entry.events
+          .map((event) => normalizeStoredEvent(event, Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0))
+          .filter((event) => event !== null)
         : [];
       devices.push({
         projectKey: entry.projectKey,
@@ -56,6 +75,7 @@ function boundedString(value, max = 128) {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim();
   if (trimmed === '') return null;
+  if (ANSI_ESCAPE.test(trimmed) || ABSOLUTE_PATH_ANYWHERE.test(trimmed)) return null;
   return trimmed.slice(0, max);
 }
 
@@ -63,33 +83,26 @@ function boundedNumber(value) {
   return Number.isInteger(value) && value >= 0 ? value : null;
 }
 
+const ABSOLUTE_PATH_ANYWHERE = /(?:[A-Za-z]:[\\/]|\\\\|(?:^|[\s"'=(])\/(?:[^\s/]+\/)*)/;
+const ANSI_ESCAPE = /\u001b\[/;
+
+/** 时间线只存索引/引用/gap：统一 log/raw 形状由冻结契约归一化，旧双形状直接丢弃。 */
 function normalizeEvidenceRef(ref) {
-  if (ref === null || typeof ref !== 'object') return null;
-  const sessionId = boundedString(ref.sessionId, 128);
-  if (sessionId === null) return null;
-  const at = typeof ref.at === 'string' && !Number.isNaN(Date.parse(ref.at))
-    ? new Date(Date.parse(ref.at)).toISOString()
-    : (Number.isFinite(ref.atMs) ? new Date(Math.trunc(ref.atMs)).toISOString() : null);
-  if (at === null) return null;
-  const out = { sessionId, at };
-  const source = boundedString(ref.source, 32);
-  if (source !== null) out.source = source;
-  const lineCursor = boundedNumber(ref.lineCursor);
-  if (lineCursor !== null) out.lineCursor = lineCursor;
-  const offsetBytes = boundedNumber(ref.offsetBytes);
-  if (offsetBytes !== null) out.offsetBytes = offsetBytes;
-  const rawByteOffset = boundedNumber(ref.rawByteOffset);
-  if (rawByteOffset !== null) out.rawByteOffset = rawByteOffset;
-  return out;
+  return normalizeContractEvidenceRef(ref);
 }
 
+/** 时间线 details 只留短标量：整屏 ANSI、原始字节字段与宿主绝对路径一律不进持久化 */
+const FORBIDDEN_DETAIL_KEYS = new Set(['ansi', 'screen', 'raw', 'bytes', 'data', 'chunk', 'path']);
 function normalizeDetails(details) {
   if (details === null || typeof details !== 'object' || Array.isArray(details)) return null;
   const out = {};
   for (const [key, value] of Object.entries(details).slice(0, 16)) {
     if (typeof key !== 'string' || key === '' || key.length > 48) continue;
-    if (typeof value === 'string') out[key] = value.slice(0, 160);
-    else if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
+    if (FORBIDDEN_DETAIL_KEYS.has(key.toLowerCase())) continue;
+    if (typeof value === 'string') {
+      if (ANSI_ESCAPE.test(value) || ABSOLUTE_PATH_ANYWHERE.test(value)) continue;
+      out[key] = value.slice(0, 160);
+    } else if (typeof value === 'number' && Number.isFinite(value)) out[key] = value;
     else if (typeof value === 'boolean') out[key] = value;
   }
   return Object.keys(out).length === 0 ? null : out;

@@ -529,7 +529,7 @@ test('open: --data-bits/--stop-bits/--parity 逐字段到达主机动作面与 s
   const service = createFakeService();
   await withHost(service, async ({ space }) => {
     const result = await runCli(space, [
-      'open', '--port', 'COM7', '--baud', '9600',
+      'open', '--port', 'COM7', '--baud', '9600', '--project-key', 'project-a',
       '--data-bits', '7', '--stop-bits', '2', '--parity', 'even',
     ]);
 
@@ -546,13 +546,14 @@ test('open: --data-bits/--stop-bits/--parity 逐字段到达主机动作面与 s
     assert.equal(call.stopBits, 2);
     assert.equal(call.parity, 'even');
     assert.equal(call.channel, 'cli');
+    assert.equal(call.projectKey, 'project-a');
   });
 });
 
 test('open: 不给三个参数时仍是「没指定」，8-N-1 的既有默认行为不变', async () => {
   const service = createFakeService();
   await withHost(service, async ({ space }) => {
-    const result = await runCli(space, ['open', '--port', 'COM7', '--baud', '115200']);
+    const result = await runCli(space, ['open', '--port', 'COM7', '--baud', '115200', '--project-key', 'project-a']);
 
     assert.equal(result.code, 0);
     const call = service.openCalls[0];

@@ -2,9 +2,14 @@
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { isCleanupGrant, normalizeGrant } from './debug-grants.js';
+import { targetDeviceIdProblem } from './devsession-contract.js';
 
-const actions = new Set(['connect', 'cleanup', 'open', 'capture', 'halt', 'resume', 'reset', 'step',
+const DEBUG_ACTIONS = new Set(['connect', 'cleanup', 'open', 'capture', 'halt', 'resume', 'reset', 'step',
   'breakpoint', 'watchpoint', 'inspect', 'trace', 'experiment']);
+/** G4：烧录危险动作也可经同一人类审批台账签发 grant（绑定项目+目标设备+动作+影响+有效期）。 */
+const FLASH_ACTIONS = new Set(['flash', 'erase', 'reset']);
+const actions = new Set([...DEBUG_ACTIONS, ...FLASH_ACTIONS]);
+const DEBUG_DEVICE_PATTERN = /^esp32s3:[0-9A-F]{2}(:[0-9A-F]{2}){5}$/;
 
 export function createDebugApprovals({ home, audit, now }) {
   const file = join(home, 'debug-approvals.json');
@@ -55,10 +60,15 @@ export function createDebugApprovals({ home, audit, now }) {
         return { ok: true, value: { revoked: existing.id } };
       }
       const { grant } = normalizeGrant({ ...raw, issuedAt: now() });
+      const deviceValid = grant
+        ? (grant.actions.every(action => FLASH_ACTIONS.has(action))
+          ? targetDeviceIdProblem(grant.deviceId) === null
+          : DEBUG_DEVICE_PATTERN.test(grant.deviceId))
+        : false;
       if (decision !== 'approve' || !grant || grant.projectKey !== projectKey
           || grant.id.length > 256 || grant.actions.some(action => !actions.has(action))
           || grant.expiresAt <= now() || rows.some(row => row.id === grant.id)
-          || !/^esp32s3:[0-9A-F]{2}(:[0-9A-F]{2}){5}$/.test(grant.deviceId)
+          || !deviceValid
           || (grant.actions.includes('cleanup') && !isCleanupGrant(grant))) {
         await record('blocked', 'invalid-approval', { id: raw?.id });
         return failure('invalid_argument');

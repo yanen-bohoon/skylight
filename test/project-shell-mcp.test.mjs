@@ -84,8 +84,8 @@ async function startHost(t, { projects, sessions }) {
   return { clients, dispatcher, base, rpc, register, mcp, toolCall };
 }
 
-test('projects: shell-only capability declarations, no public 41 or MCP tool changes', () => {
-  assert.equal(ACTION_LIST.length, 41);
+test('projects: shell-only capability declarations, no public 30 or MCP tool changes', () => {
+  assert.equal(ACTION_LIST.length, 30);
   assert.equal(TOOLS.length, 17);
   assert.equal(TOOLS.some((tool) => /project/i.test(tool.name)), false);
   assert.deepEqual([...PROJECT_ACTION_LIST], ['projects.list', 'projects.create', 'projects.delete', 'projects.rename']);

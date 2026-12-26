@@ -319,7 +319,7 @@ function variableLatestUses(source, name, from, to) {
 }
 
 /**
- * 返回 `byKind(SESSION_KINDS.SERIAL, ...)` 被用来取"最新一条"的位置说明。
+ * 返回 `byRole(CHANNEL_ROLE.SERIAL, ...)` 被用来取"最新一条"的位置说明。
  * 空数组表示这条源码没有第二个「哪个串口会话」入口。
  *
  * @param {string} source 已去注释的源码
@@ -327,7 +327,7 @@ function variableLatestUses(source, name, from, to) {
  */
 export function latestSerialSessionViolations(source) {
   const offenders = [];
-  const callStartPattern = /byKind\(\s*SESSION_KINDS\.SERIAL/g;
+  const callStartPattern = /byRole\(\s*CHANNEL_ROLE\.SERIAL/g;
   for (const match of source.matchAll(callStartPattern)) {
     const callStart = match.index;
     const open = callStart + match[0].indexOf('(');
@@ -859,8 +859,8 @@ export function compositionRootViolations(source, importerFile) {
   return offenders;
 }
 
-/** §4.4/§4.5 的冻结数量：动作 41（A3+B6+C7+D8+E6+F11）、事件 15（E1–E15）。 */
-export const ACTION_COUNT = 41;
+/** §4.4/§4.5 的冻结数量：公开动作 30（A3+B6+C7+D8+E6；11 个 RETIRED 管理动作已迁为壳专用能力）、事件 15（E1–E15）。 */
+export const ACTION_COUNT = 30;
 export const EVENT_COUNT = 15;
 
 /**

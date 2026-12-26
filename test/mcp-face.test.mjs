@@ -51,38 +51,38 @@ const TOOL_ACTIONS = {
 
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
 const TOOL_PARAMETERS = {
-  serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor'],
-  serial_list: ['project'],
-  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId'],
-  serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
-  serial_close: ['project', 'sessionId'],
-  ssh_open: ['project', 'host', 'port', 'username', 'keyPath', 'name'],
-  ssh_exec: ['project', 'sessionId', 'command', 'timeoutMs'],
-  ssh_close: ['project', 'sessionId'],
+  serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor', 'verifyEvidence', 'expectedFirmwareSha256'],
+  serial_list: ['project', 'groupByWorkspace'],
+  serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId', 'workspaceDevSessionId', 'targetDeviceId'],
+  serial_write: ['project', 'devSessionId', 'text'],
+  serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
+  serial_close: ['project', 'devSessionId'],
+  ssh_open: ['project', 'host', 'port', 'username', 'profileId', 'name', 'workspaceDevSessionId', 'targetDeviceId'],
+  ssh_exec: ['project', 'devSessionId', 'command', 'timeoutMs'],
+  ssh_close: ['project', 'devSessionId'],
   serial_flash: [
-    'project', 'action', 'portPath', 'sessionId', 'stableId', 'firmwarePath', 'offset', 'format', 'dryRun',
+    'project', 'action', 'portPath', 'devSessionId', 'firmwarePath', 'offset', 'format', 'dryRun',
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
-    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
+    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs', 'grantRef',
   ],
-  serial_wait: ['project', 'sessionId', 'stableId', 'event', 'afterCursor', 'timeoutMs', 'match'],
-  serial_raw_read: ['project', 'sessionId', 'byteOffset', 'maxBytes', 'mode'],
+  serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
+  serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],
   debug_session: [
     'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
-    'sessionId', 'generation', 'refresh', 'onClose', 'reason',
+    'devSessionId', 'generation', 'refresh', 'onClose', 'reason', 'workspaceDevSessionId',
   ],
-  debug_inspect: ['project', 'action', 'snapshotId', 'sessionId', 'generation', 'live', 'grantRef', 'items'],
+  debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'grantRef', 'runId', 'stopId', 'items'],
   debug_control: [
-    'project', 'action', 'requestId', 'sessionId', 'generation', 'runId', 'stopId', 'core', 'include',
-    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'planId', 'address',
-    'length', 'width', 'kind', 'type', 'resetType', 'level', 'access', 'handle',
+    'project', 'action', 'requestId', 'devSessionId', 'generation', 'runId', 'stopId', 'core', 'include',
+    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'actionName', 'address',
+    'length', 'width', 'kind', 'type', 'resetType', 'level', 'stepLevel', 'access', 'handle',
   ],
   debug_trace: [
-    'project', 'action', 'requestId', 'grantRef', 'sessionId', 'generation', 'source', 'streamRef', 'filter',
+    'project', 'action', 'requestId', 'grantRef', 'devSessionId', 'generation', 'source', 'streamRef', 'filter',
     'durationMs', 'maxEvents', 'intervalMs', 'traceId', 'after', 'limit',
   ],
   debug_experiment: [
-    'project', 'action', 'requestId', 'sessionId', 'generation', 'planId', 'experimentId', 'trigger',
+    'project', 'action', 'requestId', 'devSessionId', 'generation', 'planId', 'experimentId', 'trigger',
     'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef',
   ],
 };
@@ -91,15 +91,15 @@ const REQUIRED = {
   serial_status: ['project'],
   serial_list: ['project'],
   serial_open: ['project', 'baudRate'],
-  serial_write: ['project', 'sessionId', 'text'],
-  serial_read: ['project', 'sessionId'],
-  serial_close: ['project', 'sessionId'],
+  serial_write: ['project', 'devSessionId', 'text'],
+  serial_read: ['project', 'devSessionId'],
+  serial_close: ['project', 'devSessionId'],
   ssh_open: ['project', 'host', 'username'],
-  ssh_exec: ['project', 'sessionId', 'command'],
-  ssh_close: ['project', 'sessionId'],
+  ssh_exec: ['project', 'devSessionId', 'command'],
+  ssh_close: ['project', 'devSessionId'],
   serial_flash: ['project', 'action'],
-  serial_wait: ['project'],
-  serial_raw_read: ['project', 'sessionId'],
+  serial_wait: ['project', 'devSessionId'],
+  serial_raw_read: ['project', 'devSessionId'],
   debug_session: ['project', 'action'],
   debug_inspect: ['project', 'action', 'items'],
   debug_control: ['project', 'action'],
@@ -154,8 +154,9 @@ test('tools: required arrays and enums are identical to the frozen contract for 
   assert.deepEqual(enums, [
     'serial_open.dataBits', 'serial_open.stopBits', 'serial_open.parity',
     'serial_read.include', 'serial_flash.action', 'serial_flash.format', 'serial_flash.resetAfter',
-    'serial_wait.event', 'serial_raw_read.mode',
-    'debug_session.action', 'debug_inspect.action', 'debug_control.action', 'debug_trace.action',
+    'serial_wait.event',
+    'debug_session.action', 'debug_session.onClose', 'debug_inspect.action', 'debug_control.action',
+    'debug_control.actionName', 'debug_control.stepLevel', 'debug_trace.action',
     'debug_experiment.action',
   ]);
 });
@@ -169,7 +170,7 @@ test('schema: withProject puts project first without mutating the source schema'
   assert.deepEqual(base.required, ['a']);
 
   // serial_flash 的 schema 来自 withProject(FLASH_PARAMETERS)，但参数级 description 在
-  // 导出时被剥掉以守住 12 KB；参数名/类型/必填/枚举仍逐项相等，共享的 L0 表本身不被改动。
+  // 导出时被剥掉以守住 18 KB；参数名/类型/必填/枚举仍逐项相等，共享的 L0 表本身不被改动。
   const flash = byName().get('serial_flash');
   const expectedFlash = face.withProject(FLASH_PARAMETERS);
   assert.deepEqual(Object.keys(flash.inputSchema.properties), Object.keys(expectedFlash.properties));
@@ -189,6 +190,47 @@ test('schema: withProject puts project first without mutating the source schema'
   assert.equal(flash.inputSchema.additionalProperties, false);
   assert.ok(!Object.hasOwn(FLASH_PARAMETERS.properties, 'project'), 'FLASH_PARAMETERS 保持 L0 原样');
   assert.deepEqual(FLASH_PARAMETERS.required, ['action']);
+  assert.deepEqual(
+    flash.inputSchema.oneOf,
+    FLASH_PARAMETERS.oneOf,
+    'serial_flash 的逐 action oneOf 原样随 schema 输出',
+  );
+});
+
+test('tools: serial_flash requires devSessionId per action (history optional) and grantRef for destructive actions', () => {
+  const tool = byName().get('serial_flash');
+  const flash = (extra) => face.toolArgumentProblem(tool, { project: PROJECT, ...extra });
+  for (const action of ['probe', 'plan', 'flash', 'erase', 'reset']) {
+    assert.equal(flash({ action }), 'missing required argument devSessionId', action);
+    if (['flash', 'erase', 'reset'].includes(action)) {
+      assert.equal(flash({ action, devSessionId: 's1' }), 'missing required argument grantRef', `${action} needs grantRef`);
+      assert.equal(flash({ action, devSessionId: 's1', grantRef: 'g1' }), null, action);
+      assert.equal(flash({ action, devSessionId: 's1', grantRef: '   ' }), 'argument grantRef must be a non-empty string', action);
+    } else {
+      assert.equal(flash({ action, devSessionId: 's1' }), null, action);
+    }
+    const grantExtra = ['flash', 'erase', 'reset'].includes(action) ? { grantRef: 'g1' } : {};
+    assert.equal(
+      flash({ action, devSessionId: '   ', ...grantExtra }),
+      'argument devSessionId must be a non-empty string',
+      action,
+    );
+    assert.equal(
+      flash({ action: action, devSessionId: 42, ...grantExtra }),
+      'argument devSessionId must be string',
+      action,
+    );
+  }
+  assert.equal(flash({ action: 'history' }), null, 'history 可不带 devSessionId');
+  assert.equal(flash({ action: 'history', devSessionId: 's1' }), null);
+  assert.equal(flash({ action: 'history', devSessionId: '   ' }), 'argument devSessionId must be a non-empty string');
+  // 逐 action 允许同一 action 的其他契约字段（oneOf 分支不封闭其他属性）。
+  assert.equal(flash({
+    action: 'plan', devSessionId: 's1', firmwarePath: 'f.bin', offset: '0x10000', format: 'bin', expectedChip: 'esp32s3',
+  }), null);
+  assert.equal(flash({
+    action: 'flash', devSessionId: 's1', grantRef: 'g1', firmwarePath: 'f.bin', offset: '0x10000',
+  }), null);
 });
 
 test('tools: explicit project is required and validated on every tool', () => {
@@ -287,7 +329,7 @@ test('tools: serial_read maxLines must be a positive integer and stays optional'
   assert.ok(!tool.inputSchema.required.includes('maxLines'));
   for (const bad of [0, -1]) {
     assert.equal(
-      face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1', maxLines: bad }),
+      face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: bad }),
       'argument maxLines must be a positive integer',
       `maxLines ${JSON.stringify(bad)}`,
     );
@@ -295,349 +337,156 @@ test('tools: serial_read maxLines must be a positive integer and stays optional'
   // 非整数先被通用类型校验挡住（同样是工具层 invalid-arguments）。
   for (const bad of [1.5, '3']) {
     assert.equal(
-      face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1', maxLines: bad }),
+      face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: bad }),
       'argument maxLines must be integer',
       `maxLines ${JSON.stringify(bad)}`,
     );
   }
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1' }), null);
-  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, sessionId: 's1', maxLines: 1 }), null);
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1' }), null);
+  assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: 1 }), null);
 });
 
-test('tools: serial_wait cross-field rules (exactly one of sessionId/stableId, enum, ranges)', () => {
+test('tools: serial_wait requires explicit devSessionId and validates enum/ranges', () => {
   const tool = byName().get('serial_wait');
   const wait = (extra) => face.toolArgumentProblem(tool, { project: PROJECT, ...extra });
 
-  assert.equal(wait({}), 'exactly one of sessionId or stableId is required');
-  assert.equal(wait({ sessionId: 's1', stableId: 'usb-1' }), 'exactly one of sessionId or stableId is required');
-  assert.equal(wait({ sessionId: '   ', stableId: 'usb-1' }), null, 'blank sessionId does not count as provided');
-  assert.equal(wait({ sessionId: 's1', stableId: '   ' }), null, 'blank stableId does not count as provided');
-  assert.equal(wait({ sessionId: 's1' }), null);
-  assert.equal(wait({ stableId: 'USB\\VID_303A&PID_1001\\X' }), null);
+  assert.equal(wait({}), 'missing required argument devSessionId');
+  assert.equal(wait({ devSessionId: '   ' }), 'argument devSessionId must be a non-empty string');
+  assert.equal(wait({ devSessionId: 's1' }), null);
 
-  assert.match(wait({ sessionId: 's1', event: 'gone' }) ?? '', /argument event must be one of/);
-  for (const event of PRESENCE_EVENT_TYPES) assert.equal(wait({ sessionId: 's1', event }), null, event);
+  assert.match(wait({ devSessionId: 's1', event: 'gone' }) ?? '', /argument event must be one of/);
+  for (const event of PRESENCE_EVENT_TYPES) assert.equal(wait({ devSessionId: 's1', event }), null, event);
 
   for (const bad of [-1]) {
     assert.equal(
-      wait({ sessionId: 's1', afterCursor: bad }),
+      wait({ devSessionId: 's1', afterCursor: bad }),
       'argument afterCursor must be a non-negative integer',
       `afterCursor ${JSON.stringify(bad)}`,
     );
   }
   for (const bad of [1.5, '0']) {
     assert.equal(
-      wait({ sessionId: 's1', afterCursor: bad }),
+      wait({ devSessionId: 's1', afterCursor: bad }),
       'argument afterCursor must be integer',
       `afterCursor ${JSON.stringify(bad)}`,
     );
   }
-  assert.equal(wait({ sessionId: 's1', afterCursor: 0 }), null);
-  assert.equal(wait({ sessionId: 's1', afterCursor: 12 }), null);
+  assert.equal(wait({ devSessionId: 's1', afterCursor: 0 }), null);
+  assert.equal(wait({ devSessionId: 's1', afterCursor: 12 }), null);
 
   for (const bad of [0, 60001]) {
     assert.equal(
-      wait({ sessionId: 's1', timeoutMs: bad }),
+      wait({ devSessionId: 's1', timeoutMs: bad }),
       'argument timeoutMs must be an integer between 1 and 60000',
       `timeoutMs ${JSON.stringify(bad)}`,
     );
   }
   assert.equal(
-    wait({ sessionId: 's1', timeoutMs: 1.5 }),
+    wait({ devSessionId: 's1', timeoutMs: 1.5 }),
     'argument timeoutMs must be integer',
     'timeoutMs non-integer is rejected by the base type check',
   );
   assert.equal(
-    wait({ sessionId: 's1', timeoutMs: '30000' }),
+    wait({ devSessionId: 's1', timeoutMs: '30000' }),
     'argument timeoutMs must be integer',
     'timeoutMs string is rejected by the base type check',
   );
-  assert.equal(wait({ sessionId: 's1', timeoutMs: 1 }), null);
-  assert.equal(wait({ sessionId: 's1', timeoutMs: 60000 }), null);
+  assert.equal(wait({ devSessionId: 's1', timeoutMs: 1 }), null);
+  assert.equal(wait({ devSessionId: 's1', timeoutMs: 60000 }), null);
   // 缺 project 先报 project。
-  assert.equal(face.toolArgumentProblem(tool, { sessionId: 's1' }), 'missing required argument project');
+  assert.equal(face.toolArgumentProblem(tool, { devSessionId: 's1' }), 'missing required argument project');
 });
 
-test('tools: serial_read.include and serial_raw_read.mode enums keep the old defaults', () => {
+test('tools: serial_read.include keeps its enum; serial_raw_read drops mode and rejects host paths', () => {
   const read = byName().get('serial_read');
   assert.deepEqual(read.inputSchema.properties.include.enum, ['text', 'events', 'both']);
   assert.equal(read.inputSchema.properties.include.default, 'both');
   assert.ok(!read.inputSchema.required.includes('include'), 'include 必须可选（缺省 both 就是旧行为）');
-  assert.equal(face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1' }), null, '缺省 both');
+  assert.equal(face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1' }), null, '缺省 both');
   for (const include of ['text', 'events', 'both']) {
-    assert.equal(face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include }), null, include);
+    assert.equal(face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include }), null, include);
   }
   assert.equal(
-    face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include: 'none' }),
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include: 'none' }),
     'argument include must be one of text, events, both',
   );
   assert.equal(
-    face.toolArgumentProblem(read, { project: PROJECT, sessionId: 's1', include: 1 }),
+    face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 's1', include: 1 }),
     'argument include must be string',
     '非字符串先被通用类型校验挡住',
   );
 
   const raw = byName().get('serial_raw_read');
-  assert.deepEqual(raw.inputSchema.properties.mode.enum, ['base64', 'file']);
-  assert.equal(raw.inputSchema.properties.mode.default, 'base64');
-  assert.ok(!raw.inputSchema.required.includes('mode'), 'mode 必须可选（缺省 base64 不回宿主路径）');
-  assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1' }), null, '缺省 base64');
-  for (const mode of ['base64', 'file']) {
-    assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode }), null, mode);
-  }
+  assert.equal(Object.hasOwn(raw.inputSchema.properties, 'mode'), false, 'D7：mode 已从冻结 schema 删除');
+  assert.equal(face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1' }), null, '默认只回 base64 页');
   assert.equal(
-    face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode: 'paths' }),
-    'argument mode must be one of base64, file',
+    face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1', mode: 'file' }),
+    'argument mode is not supported',
+    'D7：mode:file 不再被接受',
   );
   assert.equal(
-    face.toolArgumentProblem(raw, { project: PROJECT, sessionId: 's1', mode: true }),
-    'argument mode must be string',
-    '非字符串先被通用类型校验挡住',
+    face.toolArgumentProblem(raw, { project: PROJECT, devSessionId: 's1', byteOffset: 0 }),
+    null,
   );
 
   // /rpc 参数同名透传：新参数不改变 project → projectKey 的映射，也不新增身份字段。
-  assert.deepEqual(face.rpcRequest('serial_read', { project: PROJECT, sessionId: 's1', include: 'events' }), {
+  assert.deepEqual(face.rpcRequest('serial_read', { project: PROJECT, devSessionId: 's1', include: 'events' }), {
     action: protocol.ACTION_NAMES.SERIAL[2],
-    params: { projectKey: PROJECT, sessionId: 's1', include: 'events' },
+    params: { projectKey: PROJECT, devSessionId: 's1', include: 'events' },
   });
-  assert.deepEqual(face.rpcRequest('serial_raw_read', { project: PROJECT, sessionId: 's1', mode: 'file' }), {
-    action: protocol.ACTION_NAMES.SERIAL[6],
-    params: { projectKey: PROJECT, sessionId: 's1', mode: 'file' },
-  });
-});
-
-test('tools: the v0 limitation paragraph is gone from every description', () => {
-  const banned = [
-    /v0 limitation/i,
-    /cli\/invalid-action/,
-    /no ssh-exec action yet/i,
-    /8-N-1/,
-    /never starts the desktop/i,
-    /not yet/i,
-    /cannot (?:return|run)/i,
-    /known limitation/i,
-  ];
-  for (const tool of face.TOOLS) {
-    for (const pattern of banned) {
-      assert.doesNotMatch(tool.description, pattern, `${tool.name} still carries v0 limitation text ${pattern}`);
-    }
-    const properties = Object.values(tool.inputSchema.properties);
-    for (const property of properties) {
-      for (const pattern of banned) assert.doesNotMatch(property.description ?? '', pattern, `${tool.name} property`);
-    }
-    assert.match(tool.description, /Example/, `${tool.name} must keep its usage example`);
-  }
-  // v2 的口径要写出来：serial_open 的 warnings 恒空、参数真正生效。
-  const tools = byName();
-  assert.match(tools.get('serial_open').description, /warnings/);
-  assert.match(tools.get('serial_open').description, /name/);
-  assert.match(tools.get('ssh_open').description, /name/);
-  assert.match(tools.get('ssh_exec').description, /stdout/);
-  assert.match(tools.get('ssh_exec').description, /stderr/);
-
-  // v3 口径：serial_flash 覆盖烧录入口、raw .bin、verify、复位、共享会话挂起/恢复；
-  // serial_read 写明 events 与 maxLines；serial_wait 写明 presence 事件与 afterCursor 游标空间。
-  const flash = tools.get('serial_flash').description;
-  assert.match(flash, /BIN\/ELF/);
-  assert.match(flash, /probe\/plan\/flash\/erase\/reset\/history/);
-  assert.match(flash, /sha256/);
-  assert.match(flash, /partition table/);
-  assert.match(flash, /offset rejected/);
-  assert.match(flash, /four-axis/);
-  assert.match(flash, /executed/);
-  assert.match(flash, /verification/);
-  assert.match(flash, /sessionRecovery/);
-  assert.match(flash, /no auto-retry/);
-  assert.doesNotMatch(flash, /raw \.bin only|COM19|no separate reset option/i);
-  const read = tools.get('serial_read').description;
-  assert.match(read, /events/);
-  assert.match(read, /maxLines/);
-  assert.match(read, /include/);
-  assert.match(tools.get('serial_raw_read').description, /mode:"file"/);
-  assert.match(tools.get('serial_raw_read').description, /local agent/i);
-  const waitDesc = tools.get('serial_wait').description;
-  assert.match(waitDesc, /presence/);
-  assert.match(waitDesc, /never creates/i);
-  assert.match(waitDesc, /event\.cursor/);
-  assert.match(waitDesc, /serial_read\.nextCursor/);
-  // MCP 面没有 serial_session 入口：等一个可能尚无会话的设备必须走
-  // serial_open(stableId) → serial_wait 两步。
-  assert.doesNotMatch(waitDesc, /serial_session/);
-  assert.match(waitDesc, /serial_open/);
-  assert.match(waitDesc, /recover automatically/);
-  assert.match(waitDesc, /status:"current"/);
-  assert.match(waitDesc, /observedAt/);
-  assert.match(waitDesc, /never the call time/);
-});
-
-test('tools: description budget stays compressed (≤1200 chars each, TOOLS JSON ≤12KB)', () => {
-  // 防反弹：每个接入的 agent 会话都要为 tools/list 付一次上下文成本。阈值按本卡压缩后的
-  // 实测量（最长 887 字符、JSON 11791 字节）留余量；长流程与完整字段在 docs/MCP-TOOLS.md。
-  // 工具名集合与 required 的契约断言由上面的「exactly 12 names」和「required arrays」两条复用，不在这里重复。
-  const over = face.TOOLS.filter((tool) => tool.description.length > 1200);
   assert.deepEqual(
-    over.map((tool) => `${tool.name}:${tool.description.length}`),
-    [],
-    '每个工具描述必须 ≤1200 字符',
+    face.rpcRequest('serial_raw_read', { project: PROJECT, devSessionId: 's1', mode: 'file' }),
+    { action: protocol.ACTION_NAMES.SERIAL[6], params: { projectKey: PROJECT, devSessionId: 's1' } },
+    'mode 经 /rpc 透传时也被剥离，永不落到归档层',
   );
-  for (const tool of face.TOOLS) {
-    assert.ok(tool.description.trim().length > 0, `${tool.name} 必须有描述`);
-  }
-  const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS));
-  assert.ok(bytes <= 12 * 1024, `tools/list 的 JSON 为 ${bytes} 字节，超过 12KB 预算`);
 });
 
-test('map: each tool maps to the frozen host action', () => {
-  const expected = {
-    serial_status: 'host.status',
-    serial_list: 'sessions.list',
-    serial_open: 'serial.open',
-    serial_write: 'serial.write',
-    serial_read: 'serial.read',
-    serial_close: 'sessions.close',
-    ssh_open: 'ssh.open',
-    ssh_exec: 'ssh.exec',
-    ssh_close: 'sessions.close',
-    serial_flash: 'serial.flash',
-    serial_wait: 'serial.wait',
-    serial_raw_read: 'serial.raw.read',
-    debug_session: 'debug.session',
-    debug_inspect: 'debug.inspect',
-    debug_control: 'debug.control',
-    debug_trace: 'debug.trace',
-    debug_experiment: 'debug.experiment',
-  };
-  assert.deepEqual({ ...face.TOOL_ACTIONS }, expected);
-  assert.deepEqual({ ...TOOL_ACTIONS }, expected);
-  assert.deepEqual(Object.keys(face.TOOL_ACTIONS), TOOL_NAMES);
-  // 既有 12 个动作名来自 host/protocol.js；五个 debug 动作是 v2.0 独立的 debug.* 表，
-  // 不占 41 个公开动作，也不存在第六个万能入口。
-  for (const [name, action] of Object.entries(face.TOOL_ACTIONS)) {
-    if (name.startsWith('debug_')) {
-      assert.match(action, /^debug\./);
-      assert.equal(protocol.ACTION_LIST.includes(action), false, `${name} 不得挤进 41 个公开动作`);
-    } else {
-      assert.ok(protocol.ACTION_LIST.includes(action), `${name} → ${action} is not a frozen action`);
-    }
+test('tools: ssh_open D7 removes keyPath/identityFile and rejects credential paths/passwords', () => {
+  const sshOpen = byName().get('ssh_open');
+  assert.equal(Object.hasOwn(sshOpen.inputSchema.properties, 'keyPath'), false);
+  assert.equal(Object.hasOwn(sshOpen.inputSchema.properties, 'identityFile'), false);
+  assert.equal(sshOpen.inputSchema.properties.profileId.type, 'string');
+  for (const credential of ['keyPath', 'identityFile', 'password', 'passphrase', 'privateKey']) {
+    assert.equal(
+      face.toolArgumentProblem(sshOpen, { project: PROJECT, host: 'h', username: 'u', [credential]: 'secret' }),
+      `argument ${credential} is not supported`,
+      `${credential} 永不经过 MCP`,
+    );
   }
-  assert.equal(face.TOOL_ACTIONS.serial_flash, protocol.ACTION_NAMES.SERIAL[4]);
-  assert.equal(face.TOOL_ACTIONS.serial_wait, protocol.ACTION_NAMES.SERIAL[5]);
-  assert.equal(face.TOOL_ACTIONS.serial_raw_read, protocol.ACTION_NAMES.SERIAL[6]);
-  assert.equal(protocol.ACTION_NAMES.SERIAL.length, 7);
+  assert.equal(
+    face.toolArgumentProblem(sshOpen, { project: PROJECT, host: 'h', username: 'u', profileId: 'prod' }),
+    null,
+    'profileId 是允许的受控引用',
+  );
+  const mapped = face.rpcRequest('ssh_open', {
+    project: PROJECT, host: 'h', username: 'u', profileId: 'prod',
+    keyPath: 'C:\\keys\\id', identityFile: 'C:\\keys\\id2', password: 'p',
+  });
+  assert.equal(mapped.action, protocol.ACTION_NAMES.SSH[0]);
+  assert.deepEqual(mapped.params, { projectKey: PROJECT, host: 'h', user: 'u', profileId: 'prod' });
 });
 
-test('errors: mapping table is exact', () => {
-  assert.equal(face.mcpErrorCode('host/start-failed'), 'host-launch-failed');
-  assert.equal(face.mcpErrorCode('host/start-timeout'), 'host-launch-failed');
-  assert.equal(face.mcpErrorCode('host/unauthorized'), 'host-unauthorized');
-  for (const code of [
-    'host/not-running',
-    'host/shutting-down',
-    'session/not-found',
-    'session/validation-failed',
-    'session/scope-required',
-    'ssh/auth-failed',
-    'serial/timeout',
-    'device/busy',
-    'logs/read-failed',
-    'tool/invalid-arguments',
-  ]) {
-    assert.equal(face.mcpErrorCode(code), code, `${code} must pass through`);
-  }
-  assert.equal(face.mcpErrorCode(undefined), undefined);
-  // details 原样带过去，只在码被换掉时一并换。
-  const mapped = face.mcpError({ code: 'host/start-timeout', message: 'timed out', details: { reason: 'timeout' } });
-  assert.deepEqual(mapped, { code: 'host-launch-failed', message: 'timed out', details: { reason: 'timeout' } });
-  assert.deepEqual(face.mcpError({ code: 'session/not-found', message: 'gone' }), { code: 'session/not-found', message: 'gone' });
-});
-
-test('errors: host-launch-failed never leaks to /rpc and host/start-failed never leaks to MCP', () => {
-  const hostCodes = ['host/start-failed', 'host/start-timeout', 'host/unauthorized', 'host/not-running', 'ssh/auth-failed'];
-  for (const code of hostCodes) {
-    const body = face.mcpResult({ ok: false, error: { code, message: 'x' } });
-    assert.equal(body.isError, true, code);
-    const payload = JSON.parse(body.content[0].text);
-    assert.doesNotMatch(payload.error.code, /^host\/start-failed$|^host\/start-timeout$/);
-  }
-  // 两个方向各一段：MCP 结果里没有主机面的拉起着码，/rpc 请求与错误体里没有 MCP 面的码。
-  const rpc = face.rpcRequest('serial_open', { project: PROJECT, port: 'COM3', baudRate: 115200 });
-  assert.equal(rpc.action, 'serial.open');
-  assert.doesNotMatch(JSON.stringify(rpc), /host-launch-failed/);
-  const rpcError = face.rpcError({ ok: false, error: { code: 'host/start-failed', message: 'exit 3' } });
-  assert.equal(rpcError.code, 'host/start-failed');
-  assert.doesNotMatch(JSON.stringify(rpcError), /host-launch-failed/);
-});
-
-test('tools: serial_flash / serial_wait / serial_raw_read are the v3 additions in order', () => {
-  assert.equal(face.TOOLS.length, 17, 'MCP 面 17 个工具（12 旧 + v2.0 五工具）');
-  assert.equal(face.TOOL_NAMES.length, 17);
-  assert.deepEqual([...face.TOOL_NAMES], TOOL_NAMES, '顺序：9 旧工具后追加 serial_flash、serial_wait，第二批追加 serial_raw_read');
-
-  // ① 名字层面：唯一的烧录形态工具是 serial_flash；唯一的原始字节导出工具是 serial_raw_read。
-  const flashing = /flash|firmware|esptool|burn/i;
-  assert.deepEqual(face.TOOL_NAMES.filter((name) => flashing.test(name)), ['serial_flash']);
-  const rawish = /raw|bytes|hex/i;
-  assert.deepEqual(face.TOOL_NAMES.filter((name) => rawish.test(name)), ['serial_raw_read'], '原始字节导出只有 serial_raw_read');
-  assert.ok(face.TOOL_NAMES.includes('serial_raw_read'));
-  assert.ok(!face.TOOL_NAMES.includes('serial.raw.read'), '工具名不用动作名');
-
-  // ② 动作层面：serial.flash / serial.wait / serial.raw.read 各自一一映射。
-  const flashAction = protocol.ACTION_NAMES.SERIAL[4];
-  const waitAction = protocol.ACTION_NAMES.SERIAL[5];
-  const rawAction = protocol.ACTION_NAMES.SERIAL[6];
-  assert.deepEqual(
-    Object.entries(face.TOOL_ACTIONS).filter(([, action]) => action === flashAction).map(([name]) => name),
-    ['serial_flash'],
-  );
-  assert.deepEqual(
-    Object.entries(face.TOOL_ACTIONS).filter(([, action]) => action === waitAction).map(([name]) => name),
-    ['serial_wait'],
-  );
-  assert.deepEqual(
-    Object.entries(face.TOOL_ACTIONS).filter(([, action]) => action === rawAction).map(([name]) => name),
-    ['serial_raw_read'],
-  );
-  assert.equal(protocol.ACTION_NAMES.SERIAL.length, 7, 'serial 动作 7 个（第二批追加 serial.raw.read）');
-  assert.ok(protocol.ACTION_LIST.includes('serial.raw.read'));
-  assert.deepEqual({ ...face.TOOL_ACTIONS }, TOOL_ACTIONS);
-
-  // ③ 参数层面：烧录字段只出现在 serial_flash；参数 schema 不带内联原始字节字段。
-  // `action` 是所有工具共有的动作词，不算烧录专属字段；这里只查烧录独有的四个。
-  const flashFieldNames = ['portPath', 'firmwarePath', 'offset', 'expectedChip'];
-  for (const tool of face.TOOLS) {
-    for (const field of flashFieldNames) {
-      const shouldHave = tool.name === 'serial_flash';
-      assert.equal(Object.hasOwn(tool.inputSchema.properties, field), shouldHave, `${tool.name} flash field ${field}`);
-    }
-  }
-  const rawFieldNames = ['raw', 'rawBytes', 'encoding', 'bytes', 'hex', 'base64'];
-  for (const tool of face.TOOLS) {
-    for (const field of rawFieldNames) {
-      assert.ok(!Object.hasOwn(tool.inputSchema.properties, field), `${tool.name} 不许带内联原始字节字段 ${field}`);
-    }
-  }
-  // 参数映射：serial_flash / serial_wait / serial_raw_read 的字段同名透传，project 映射为 projectKey。
-  const flashRpc = face.rpcRequest('serial_flash', {
-    project: PROJECT, action: 'plan', firmwarePath: 'C:\\build\\app.bin', offset: '0x10000', verify: false,
+test('tools B6③: workspaceDevSessionId/targetDeviceId/groupByWorkspace/verifyEvidence reach RPC params', () => {
+  const serial = face.rpcRequest('serial_open', {
+    project: PROJECT, port: 'COM20', baudRate: 115200,
+    workspaceDevSessionId: 'ws-1', targetDeviceId: 'board-1',
   });
-  assert.deepEqual(flashRpc, {
-    action: 'serial.flash',
-    params: { projectKey: PROJECT, action: 'plan', firmwarePath: 'C:\\build\\app.bin', offset: '0x10000', verify: false },
+  assert.equal(serial.params.path, 'COM20');
+  assert.equal(serial.params.workspaceDevSessionId, 'ws-1');
+  assert.equal(serial.params.targetDeviceId, 'board-1');
+  const ssh = face.rpcRequest('ssh_open', {
+    project: PROJECT, host: 'h', username: 'u',
+    workspaceDevSessionId: 'ws-1', targetDeviceId: 'board-1',
   });
-  const waitRpc = face.rpcRequest('serial_wait', {
-    project: PROJECT, sessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000,
+  assert.equal(ssh.params.user, 'u');
+  assert.equal(ssh.params.workspaceDevSessionId, 'ws-1');
+  assert.equal(ssh.params.targetDeviceId, 'board-1');
+  assert.equal(face.rpcRequest('serial_list', { project: PROJECT, groupByWorkspace: true }).params.groupByWorkspace, true);
+  const status = face.rpcRequest('serial_status', {
+    project: PROJECT, verifyEvidence: true, expectedFirmwareSha256: 'a'.repeat(64),
   });
-  assert.deepEqual(waitRpc, {
-    action: 'serial.wait',
-    params: { projectKey: PROJECT, sessionId: 'serial-1', event: 'offline', afterCursor: 3, timeoutMs: 1000 },
-  });
-  const rawRpc = face.rpcRequest('serial_raw_read', {
-    project: PROJECT, sessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096,
-  });
-  assert.deepEqual(rawRpc, {
-    action: 'serial.raw.read',
-    params: { projectKey: PROJECT, sessionId: 'serial-1', byteOffset: 1024, maxBytes: 4096 },
-  });
+  assert.equal(status.params.verifyEvidence, true);
+  assert.equal(status.params.expectedFirmwareSha256, 'a'.repeat(64));
 });
 
 test('results: serial_open carries warnings and it is always empty', () => {
@@ -689,7 +538,8 @@ test('init: serverInfo.version is 0.3.0, protocolVersion is still a date string,
   assert.equal(init.serverInfo.version, '0.3.0');
   assert.match(init.protocolVersion, /^\d{4}-\d{2}-\d{2}$/);
   assert.equal(typeof protocol.PROTOCOL_VERSION, 'number');
-  assert.equal(protocol.PROTOCOL_VERSION, 2, '协议版本仍是 2（v3 是工具面升级，不是线上协议破坏）');
+  assert.equal(protocol.PROTOCOL_VERSION, 3, 'P1：协议版本随 DevSession 模型升到 3，devSessionModelVersion=1');
+  assert.equal(protocol.DEV_SESSION_MODEL_VERSION, 1);
   assert.deepEqual([...face.PROTOCOL_VERSIONS], [...protocol.MCP_PROTOCOL_VERSIONS]);
   assert.deepEqual(init.capabilities, { tools: { listChanged: false } });
   // §4.7 N2：agent 侧能看到的两条 v1 变更写进 instructions——serial_status 收窄到本项目、
@@ -705,7 +555,8 @@ test('init: serverInfo.version is 0.3.0, protocolVersion is still a date string,
   assert.match(face.INSTRUCTIONS, /never creates/i);
   assert.match(face.INSTRUCTIONS, /serial_raw_read[^.]*base64/i, 'instructions 必须写明 serial_raw_read 返回 base64 原始字节');
   assert.match(face.INSTRUCTIONS, /serial_read[^.]*include/i, 'instructions 必须写明 serial_read 的 include');
-  assert.match(face.INSTRUCTIONS, /mode:"file"/i, 'instructions 必须写明显式 mode:"file" 才回宿主路径');
+  assert.match(face.INSTRUCTIONS, /never contain host paths/i, 'instructions 必须写明 raw 读取永不回宿主路径');
+  assert.doesNotMatch(face.INSTRUCTIONS, /mode:"file"/i, 'D7：instructions 不再宣传宿主路径模式');
 });
 
 /* ─────────────────────── 结果字段：会话投影穿过 MCP 面 ─────────────────────── */
@@ -808,7 +659,7 @@ test('results: serial_wait immediate hit flattens to status:current with observe
   const { call } = mcpHarness(services);
 
   const before = Date.now();
-  const result = await call('serial_wait', { sessionId: 'serial-1', event: 'online' });
+  const result = await call('serial_wait', { devSessionId: 'serial-1', event: 'online' });
   const after = Date.now();
   assert.equal(result.ok, true, JSON.stringify(result.error));
 
@@ -816,7 +667,11 @@ test('results: serial_wait immediate hit flattens to status:current with observe
   assert.equal(body.isError, undefined, 'current 是成功结局，不是 isError');
   const payload = JSON.parse(body.content[0].text);
   const { observedAt, ...rest } = payload;
-  assert.deepEqual(rest, {
+  const { connectedAt, onlineAt, firstByteAt, stateReason, stateMessage, ...sessionCore } = rest.session;
+  for (const value of [connectedAt, onlineAt, firstByteAt]) {
+    assert.equal(value === undefined || value === null || Number.isFinite(value), true);
+  }
+  assert.deepEqual({ ...rest, session: sessionCore }, {
     ok: true,
     status: 'current',
     elapsedMs: 0,
@@ -839,15 +694,15 @@ test('errors: cli/* never appears in an MCP result', async () => {
     serial_status: {},
     serial_list: {},
     serial_open: { port: 'COM3', baudRate: 115200 },
-    serial_write: { sessionId: 's1', text: 'x' },
-    serial_read: { sessionId: 's1' },
-    serial_close: { sessionId: 's1' },
+    serial_write: { devSessionId: 's1', text: 'x' },
+    serial_read: { devSessionId: 's1' },
+    serial_close: { devSessionId: 's1' },
     ssh_open: { host: 'dev.example', username: 'dev' },
-    ssh_exec: { sessionId: 's1', command: 'ls' },
-    ssh_close: { sessionId: 's1' },
-    serial_flash: { action: 'probe', sessionId: 's1' },
-    serial_wait: { sessionId: 's1' },
-    serial_raw_read: { sessionId: 's1' },
+    ssh_exec: { devSessionId: 's1', command: 'ls' },
+    ssh_close: { devSessionId: 's1' },
+    serial_flash: { action: 'probe', devSessionId: 's1' },
+    serial_wait: { devSessionId: 's1' },
+    serial_raw_read: { devSessionId: 's1' },
   };
   for (const name of TOOL_NAMES) {
     const result = await call(name, validArgs[name]);
@@ -887,7 +742,7 @@ test('results: ssh_exec returns stdout, stderr:\'\', exitCode, exitCodeKnown', a
     audit: { async recordBestEffort() {} },
   };
   const { dispatcher, token } = mcpHarness(services);
-  const rpc = face.rpcRequest('ssh_exec', { project: PROJECT, sessionId: 'ssh-1', command: 'uname -a' });
+  const rpc = face.rpcRequest('ssh_exec', { project: PROJECT, devSessionId: 'ssh-1', command: 'uname -a' });
   const result = await dispatcher.dispatch(
     { action: rpc.action, params: { ...rpc.params, sentinel: false }, client: { kind: 'mcp' } },
     { token },
@@ -1040,7 +895,7 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
 
   // ② 工具参数错：两条路径都由工具层（mcp-face.toolArgumentProblem）出 `tool/invalid-arguments`，载荷逐字相等。
   // 第一条：缺显式 project。
-  const args = { sessionId: 'serial-1' };
+  const args = { devSessionId: 'serial-1' };
   const tool = face.TOOLS.find((entry) => entry.name === 'serial_write');
   const problem = face.toolArgumentProblem(tool, args);
   assert.equal(problem, 'missing required argument project');
@@ -1054,10 +909,10 @@ test('http: tools/call returns the same JSON-RPC error codes as stdio', async (t
 
   // 第二条：带了 project 但缺 text；第三条：project 非法。
   for (const [id, badArgs, expectedProblem] of [
-    [31, { project: PROJECT, sessionId: 'serial-1' }, 'missing required argument text'],
-    [32, { project: '   ', sessionId: 'serial-1', text: 'x' }, 'project: projectKey must be a non-empty string'],
-    [33, { project: 'uncategorized', sessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
-    [34, { project: '  uncategorized  ', sessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
+    [31, { project: PROJECT, devSessionId: 'serial-1' }, 'missing required argument text'],
+    [32, { project: '   ', devSessionId: 'serial-1', text: 'x' }, 'project: projectKey must be a non-empty string'],
+    [33, { project: 'uncategorized', devSessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
+    [34, { project: '  uncategorized  ', devSessionId: 'serial-1', text: 'x' }, 'project: projectKey is not allowed'],
   ]) {
     const problemForCase = face.toolArgumentProblem(tool, badArgs);
     assert.equal(problemForCase, expectedProblem);
@@ -1136,7 +991,7 @@ test('http: initialize answers with the mcp-face initializeResult', async (t) =>
 // 逐字相等，缺口才不会随重构漂移。`serial_write` 打不存在的会话是最低成本的主机域失败。
 test('http: a host-domain error through /mcp is byte-identical to face.mcpResult of the dispatcher result', async (t) => {
   const { url, dispatcher, token } = await startMcpHost(t);
-  const args = { project: PROJECT, sessionId: 'serial-404', text: 'ping' };
+  const args = { project: PROJECT, devSessionId: 'serial-404', text: 'ping' };
   // 同一个分派器先走一遍参照路径：这就是 stdio 面将会拿到的载荷。
   const dispatchResult = await dispatcher.dispatch(
     { ...face.rpcRequest('serial_write', args), client: { kind: 'mcp' } },

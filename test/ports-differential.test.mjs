@@ -5,7 +5,7 @@ import { HOST_AUDIT_ACTIONS } from '../host/host-audit.js';
 import { actionHarness } from './action-harness.mjs';
 
 /**
- * `ports.list` 迁移差分（F7，item 103）。
+ * `shell.ports` 迁移差分（F7，item 103）。
  *
  * 迁移前实现是 main `174b45f` 的 `host/actions.js` 里的 `runPortsList`，下面逐字复制
  * （只把 `ok()` 换成测试内的一行同名函数）。每个场景同时跑"迁移前处理器"与"迁移后
@@ -58,7 +58,7 @@ const PORTS = [
 /** 同一场景：迁移后的真分派器 vs 迁移前的冻结处理器。 */
 async function runBoth(services, params = {}) {
   const harness = actionHarness({ services });
-  const current = await harness.call('ports.list', params);
+  const current = await harness.callShell('shell.ports', params);
   const legacy = await legacyPortsList({
     services,
     params,
@@ -161,12 +161,12 @@ test('differential: unknown params are ignored exactly as before; params must be
   // needsObject 行（契约默认），错误码与文案保持冻结动作面的那一份。
   const harness = actionHarness({ services });
   for (const params of ['ports', 42, [], null]) {
-    const result = await harness.call('ports.list', params);
+    const result = await harness.callShell('shell.ports', params);
     assert.equal(result.ok, false);
     assert.equal(result.error.code, 'session/validation-failed');
-    assert.equal(result.error.message, 'ports.list 的参数必须是一个对象');
+    assert.equal(result.error.message, 'shell.ports 的参数必须是一个对象');
   }
-  assert.deepEqual(Object.keys(ACTION_PARAMS['ports.list']), [], '冻结参数表仍为空');
+  assert.equal('shell.ports' in ACTION_PARAMS, false, 'ports.list 已不在 30 个公开动作参数表里');
 });
 
 test('differential: token, scope and identity checks stay in the original dispatcher', async () => {
@@ -185,8 +185,8 @@ test('differential: token, scope and identity checks stay in the original dispat
     },
   };
   const harness = actionHarness({ services });
-  const dispatch = (params, token, kind = 'shell') => harness.dispatcher.dispatch(
-    { action: 'ports.list', params, client: { kind } },
+  const dispatch = (params, token, kind = 'shell') => harness.dispatcher.dispatchShell(
+    { action: 'shell.ports', params, client: { kind } },
     { token },
   );
 
@@ -200,36 +200,38 @@ test('differential: token, scope and identity checks stay in the original dispat
   assert.equal(malformed.error.code, 'host/unauthorized');
   assert.equal(listCalls, 0);
 
+  // U7：ports.list 已迁到仅壳可达的能力；项目级 cli/mcp 令牌不再具备人类能力。
   const projectCli = harness.tokenForProject('C:/work/a', 'cli');
   const cli = await dispatch({}, projectCli, 'cli');
-  assert.equal(cli.ok, true);
-  assert.equal(listCalls, 1, '项目级 cli 令牌与迁移前一样可达');
+  assert.equal(cli.ok, false);
+  assert.equal(cli.error.code, 'host/unauthorized');
+  assert.equal(listCalls, 0, '非 root 令牌不许走到处理器');
 
   const projectMcp = harness.tokenForProject('C:/work/a', 'mcp');
   const mcpNoHint = await dispatch({}, projectMcp, 'mcp');
   assert.equal(mcpNoHint.ok, false);
   assert.equal(mcpNoHint.error.code, 'session/scope-required');
-  assert.equal(listCalls, 1, 'mcp 令牌缺 projectKey 提示时先被作用域判据拒绝');
+  assert.equal(listCalls, 0, 'mcp 令牌缺 projectKey 提示时先被作用域判据拒绝');
 
   const mcpHint = await dispatch({ projectKey: 'C:/work/a' }, projectMcp, 'mcp');
-  assert.equal(mcpHint.ok, true, JSON.stringify(mcpHint.error));
-  assert.equal(listCalls, 2);
+  assert.equal(mcpHint.ok, false);
+  assert.equal(mcpHint.error.code, 'host/unauthorized');
+  assert.equal(listCalls, 0);
 
   const mcpWrongHint = await dispatch({ projectKey: 'C:/work/b' }, projectMcp, 'mcp');
   assert.equal(mcpWrongHint.ok, false);
   assert.equal(mcpWrongHint.error.code, 'session/scope-required');
-  assert.equal(listCalls, 2);
+  assert.equal(listCalls, 0);
 
-  // 占用判定读全机，与调用方作用域无关：项目令牌也看得到别的项目的会话占着 COM3。
-  const busyForProject = await harness.dispatcher.dispatch(
-    { action: 'ports.list', params: {}, client: { kind: 'cli' } },
-    { token: projectCli },
-  );
-  assert.deepEqual(busyForProject.value.ports.map((port) => port.inUse), [true, false]);
+  // 根壳令牌仍可读全机占用：别的项目的会话占着 COM3 照样标 inUse。
+  const busyForShell = await dispatch({}, harness.clients.rootToken, 'shell');
+  assert.equal(busyForShell.ok, true, JSON.stringify(busyForShell.error));
+  assert.deepEqual(busyForShell.value.ports.map((port) => port.inUse), [true, false]);
+  assert.equal(listCalls, 1);
 });
 
 test('differential: ports.list never writes host audit, before and after', async () => {
-  assert.equal(HOST_AUDIT_ACTIONS.includes('ports.list'), false, '审计动作词汇在迁移前就不含 ports.list');
+  assert.equal(HOST_AUDIT_ACTIONS.includes('shell.ports'), false, '审计动作词汇在迁移前就不含 ports.list');
   let auditTouches = 0;
   const services = {
     catalog: { list: async () => PORTS },
@@ -244,7 +246,7 @@ test('differential: ports.list never writes host audit, before and after', async
     },
   };
   const harness = actionHarness({ services });
-  const result = await harness.call('ports.list', {});
+  const result = await harness.callShell('shell.ports', {});
   assert.equal(result.ok, true);
   assert.equal(auditTouches, 0, '端口列表不写主机审计，迁移前后一致');
 });

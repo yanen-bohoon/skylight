@@ -595,6 +595,7 @@ test('source: an internal reconnect (connected→reconnecting→connected) emits
     path: 'COM3',
     baudRate: 115200,
     stableId: 'usb-stable-h1',
+    projectKey: 'test-project',
     absenceTimeoutMs: 0,
     waitForDeviceMs: 0,
     reconnectDelaysMs: [10, 10, 10],
@@ -626,7 +627,7 @@ test('source: an internal reconnect (connected→reconnecting→connected) emits
 
 test('T5: a device loss is published as a presence change while the session is preserved', async () => {
   const { bus, service } = realSerialHarness({ resolvePort: null, transport: new FakeTransport() });
-  const session = await service.open({ path: 'COM8', baudRate: 115200 });
+  const session = await service.open({ path: 'COM8', baudRate: 115200, projectKey: 'test-project' });
   const openedSeq = bus.frames.find((frame) => frame.type === 'session.opened').seq;
 
   const state = await session.noteDeviceLost('设备已断开');
@@ -651,6 +652,7 @@ test('presence: repeated frames with the same presence publish one session.prese
     path: 'COM3',
     baudRate: 115200,
     stableId: 'usb-stable-dedupe',
+    projectKey: 'test-project',
     absenceTimeoutMs: 0,
     waitForDeviceMs: 0,
     reconnectDelaysMs: [10],
@@ -701,7 +703,7 @@ test('source: no event is emitted from inside an action handler that the service
       now,
     });
     const result = await dispatcher.dispatch(
-      { action: 'serial.open', params: { path: 'COM3' }, client: { kind: 'shell', pid: 1 } },
+      { action: 'serial.open', params: { path: 'COM3', projectKey: 'test-project' }, client: { kind: 'shell', pid: 1 } },
       { token },
     );
     assert.equal(result.ok, true, JSON.stringify(result.error));

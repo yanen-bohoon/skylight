@@ -116,3 +116,52 @@ export function boundTerminalLines(lines, { maxRows, maxChars } = {}) {
 }
 
 export { DEFAULT_MAX_ROWS, DEFAULT_MAX_CHARS, MAX_TITLE_CHARS };
+
+function normalizeCursor(snapshot) {
+  const cursor = snapshot?.cursor;
+  if (cursor !== null && cursor !== undefined
+    && Number.isInteger(cursor.x) && Number.isInteger(cursor.y)) {
+    return { x: cursor.x, y: cursor.y };
+  }
+  if (Number.isInteger(snapshot?.cursorX) && Number.isInteger(snapshot?.cursorY)) {
+    return { x: snapshot.cursorX, y: snapshot.cursorY };
+  }
+  return { x: 0, y: 0 };
+}
+
+/**
+ * Bound and sanitize one headless screen snapshot for a model.
+ *
+ * Moved from the deleted legacy ssh-tool face so `ssh.snapshot` keeps one shape
+ * implementation in L0 without an implicit return path into the old tool face.
+ */
+export function screenPayload(session, snapshot, values = {}) {
+  const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+  const maxRows = values.maxRows ?? values.limit;
+  const screenLines = Array.isArray(snapshot?.lines)
+    ? snapshot.lines.map((line) => sanitizeTerminalText(typeof line === 'string' ? line : String(line ?? '')))
+    : [];
+  const bounded = boundTerminalLines(screenLines, {
+    maxRows,
+    maxChars: values.maxChars,
+  });
+  const rawTotalLines = Number.isInteger(snapshot?.totalLines) ? snapshot.totalLines : bounded.totalLines;
+  return {
+    cols: Number.isInteger(snapshot?.cols) ? snapshot.cols : info?.cols ?? null,
+    rows: Number.isInteger(snapshot?.rows) ? snapshot.rows : info?.rows ?? null,
+    cursor: normalizeCursor(snapshot),
+    altScreen: snapshot?.altScreen === true,
+    title: sanitizeTerminalTitle(typeof snapshot?.title === 'string' ? snapshot.title : ''),
+    lines: bounded.lines,
+    lineCount: bounded.lines.length,
+    totalLines: rawTotalLines,
+    truncated: snapshot?.truncated === true || bounded.truncated,
+    truncatedRows: Math.max(
+      Number.isInteger(snapshot?.truncatedRows) ? snapshot.truncatedRows : 0,
+      bounded.truncatedRows,
+    ),
+    truncatedChars: snapshot?.truncatedChars === true || bounded.truncatedChars,
+    maxRows,
+    maxChars: values.maxChars,
+  };
+}

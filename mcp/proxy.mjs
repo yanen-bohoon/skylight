@@ -23,7 +23,7 @@
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { cancelledResult, deadlineExceededResult, errorMessage, failure } from '../host/operation-result.js';
-import { ENDPOINTS, PROTOCOL_VERSION, operationDeadlineMs } from '../host/protocol.js';
+import { DEV_SESSION_MODEL_VERSION, ENDPOINTS, PROTOCOL_VERSION, operationDeadlineMs } from '../host/protocol.js';
 import { createHostClient } from './host-client.mjs';
 import {
   TOOLS,
@@ -182,11 +182,28 @@ export async function probeLiveHost(url, { fetchImpl = fetch, timeoutMs = HEALTH
     return { alive: false };
   }
   if (body?.ok !== true || !Number.isInteger(body.pid)) return { alive: false };
-  return { alive: true, pid: body.pid, protocol: body.protocol, state: body.state };
+  // B3：/health 必须同时证明 protocol 与 devSessionModelVersion 都与本代理一致。
+  if (body.protocol !== PROTOCOL_VERSION || body.devSessionModelVersion !== DEV_SESSION_MODEL_VERSION) {
+    return { alive: false };
+  }
+  return {
+    alive: true,
+    pid: body.pid,
+    protocol: body.protocol,
+    devSessionModelVersion: body.devSessionModelVersion,
+    state: body.state,
+  };
 }
 
-/** 一次工具调用要用的连接信息。 */
-const linkOf = ({ url, token, pid, protocol }) => ({ url, token, pid, protocol });
+/**
+ * 一次工具调用要用的连接信息：两个版本必须同时匹配（与 app/launch.mjs 的 hello 校验同口径），
+ * 任一不匹配返回 null，调用方按“连不上/协议不匹配”处理。
+ */
+const linkOf = ({ url, token, pid, protocol, devSessionModelVersion }) => (
+  protocol === PROTOCOL_VERSION && devSessionModelVersion === DEV_SESSION_MODEL_VERSION
+    ? { url, token, pid, protocol, devSessionModelVersion }
+    : null
+);
 
 /**
  * 主机连接（代理专属的“连不上就拉一次”）。
@@ -240,6 +257,7 @@ export function createHostLink({
   argv = process.argv.slice(2),
   env = process.env,
   pid = process.pid,
+  initialLink = null,
 } = {}) {
   const paths = resolveLockPaths({ directory });
   const pipePath = pipe ?? paths.pipe;
@@ -361,7 +379,18 @@ export function createHostLink({
       warn(`[mcp] 主机未通过就绪三证：${checked.error.code} ${checked.error.message}`);
       return null;
     }
-    return linkOf({ url: discovery.url, token: discovery.token, pid: checked.hello.pid, protocol: checked.hello.protocol });
+    const found = linkOf({
+      url: discovery.url,
+      token: discovery.token,
+      pid: checked.hello.pid,
+      protocol: checked.hello.protocol,
+      devSessionModelVersion: checked.hello.devSessionModelVersion,
+    });
+    if (found === null) {
+      warn('[mcp] 主机 protocol/devSessionModelVersion 与代理不一致');
+      return null;
+    }
+    return found;
   }
 
   /** 一次启动尝试：`--shell=auto`；失败码按 §4.7 的错误映射表换面。 */
@@ -415,7 +444,20 @@ export function createHostLink({
       probeHealth,
     }));
     if (checked.ok === false) return launchFailure(checked.error);
-    link = linkOf({ url: discovery.url, token: discovery.token, pid: checked.hello.pid, protocol: checked.hello.protocol });
+    link = linkOf({
+      url: discovery.url,
+      token: discovery.token,
+      pid: checked.hello.pid,
+      protocol: checked.hello.protocol,
+      devSessionModelVersion: checked.hello.devSessionModelVersion,
+    });
+    if (link === null) {
+      return launchFailure({
+        code: 'host/protocol-mismatch',
+        message: '主机 protocol/devSessionModelVersion 与代理不一致',
+        details: { reason: 'protocol-mismatch' },
+      });
+    }
     connectedOnce = true;
     warn(`[mcp] 主机已就绪（pid ${link.pid}）`);
     return { ok: true, ...link };
@@ -463,11 +505,14 @@ export function createHostLink({
     return launchOnce();
   }
 
-  /** pid + protocol 都符合才叫 live；state 若给了也必须是 running。 */
+  /** pid + protocol + devSessionModelVersion 都符合才叫 live；state 若给了也必须是 running。 */
   const liveOk = (probe, target) => probe.alive === true
     && Number.isInteger(target.pid)
     && probe.pid === target.pid
     && probe.protocol === PROTOCOL_VERSION
+    && probe.devSessionModelVersion === DEV_SESSION_MODEL_VERSION
+    && (target.protocol === undefined || target.protocol === PROTOCOL_VERSION)
+    && (target.devSessionModelVersion === undefined || target.devSessionModelVersion === DEV_SESSION_MODEL_VERSION)
     && (probe.state === undefined || probe.state === 'running');
 
   /**
@@ -602,6 +647,18 @@ export function createHostLink({
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
+    /** 直连已运行 Host 的入口（子进程测试/诊断用）：跳过发现与拉起，仍走项目令牌注册。 */
+    primeLink(target) {
+      link = linkOf({
+        url: target.url,
+        token: target.token,
+        pid: target.pid ?? pid,
+        protocol: target.protocol ?? PROTOCOL_VERSION,
+        devSessionModelVersion: target.devSessionModelVersion ?? DEV_SESSION_MODEL_VERSION,
+      });
+      if (link !== null) connectedOnce = true;
+      return link !== null;
+    },
   });
 }
 
@@ -752,18 +809,45 @@ export function createStdioServer({
   return { handle, done: new Promise((resolve) => { waiting.push(resolve); settleIfIdle(); }) };
 }
 
+/**
+ * 子进程 stdio 代理入口（供 G5 契约测试与子进程模式共用）：
+ * 支持 `--url=http://127.0.0.1:<port> --root-token=<token>` 直连已运行的 Host（跳过管道发现/拉起），
+ * 同样走 `createStdioServer` + `createHostLink` + `client.rpc` / `client.mcp`。
+ */
+export async function runStdioProxyProcess({
+  input = process.stdin,
+  output = process.stdout,
+  stderr = process.stderr,
+  env = process.env,
+  argv = process.argv.slice(2),
+} = {}) {
+  const argValue = (name) => {
+    const index = argv.indexOf(name);
+    return index !== -1 ? argv[index + 1] : undefined;
+  };
+  const url = argValue('--url') ?? env.SKYLIGHT_MCP_HOST_URL ?? null;
+  const rootToken = argValue('--root-token') ?? env.SKYLIGHT_MCP_ROOT_TOKEN ?? null;
+  const pid = Number(argValue('--pid') ?? env.SKYLIGHT_MCP_HOST_PID ?? process.pid);
+  const host = createHostLink({ env });
+  if (url && rootToken && typeof host.primeLink === 'function') {
+    host.primeLink({ url, token: rootToken, pid });
+  }
+  const server = createStdioServer({ host, input, output, stderr });
+  server.done.then(() => { process.exitCode = 0; }, (error) => {
+    stderr.write(`${errorMessage(error)}\n`);
+    process.exitCode = 1;
+  });
+  return server;
+}
+
 const invokedDirectly = process.argv[1] !== undefined
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
 if (invokedDirectly) {
-  const server = createStdioServer({ host: createHostLink() });
-  // stdin 结束且响应写完后退出：池化的 HTTP keep-alive socket 不得把代理拖住。
-  const finish = (code) => {
-    process.exitCode = code;
-    process.stdout.write('', () => process.exit(code));
-  };
-  server.done.then(() => finish(0), (error) => {
-    console.error(errorMessage(error));
-    finish(1);
+  runStdioProxyProcess().then((server) => {
+    server.done.then(() => process.exit(0), () => process.exit(1));
+  }).catch((error) => {
+    process.stderr.write(`${errorMessage(error)}\n`);
+    process.exit(1);
   });
 }

@@ -25,9 +25,9 @@ import {
   ACTION_LIST,
   ACTION_NAMES,
   CLIENT_KINDS,
+  DEV_SESSION_MODEL_VERSION,
   PROTOCOL_VERSION,
   SCOPE_REQUIRED_CODE,
-  SERIAL_RAW_READ_MODES,
   SERIAL_READ_INCLUDE_VALUES,
   TIMEOUTS,
   VALIDATION_FAILED_CODE,
@@ -62,6 +62,7 @@ import {
   createOperationRegistry,
   operationDigest,
 } from './operation-registry.js';
+import { evaluateGrant, findGrant } from './debug-grants.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
@@ -72,11 +73,9 @@ import { DEFAULT_EXEC_TIMEOUT_MS, execCommand, waitForTerminal } from './termina
 import { entryVisible, resolveProjectKey } from './project-scope.js';
 import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
 import { decodeWriteData } from './write-data.js';
-import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS } from './terminal-text.js';
+import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS, screenPayload } from './terminal-text.js';
 import { TOKEN_LENGTH } from './client-registry.js';
 import { resolveClientIdentity } from './client-identity.js';
-// 屏幕快照的形状只有一个实现（§4.4 D / M11）：动作面复用工具面的 `screenPayload`。
-import { screenPayload } from './ssh-tool.js';
 import {
   guardBlockAfter,
   guardNoticeMark,
@@ -84,12 +83,12 @@ import {
   GUARD_BLOCKED_CODE,
   GUARD_HINT,
 } from './ssh-guard-audit.js';
-// 批次 1A：Host 内部动作（devices.*/runs.*）。它们不在 41 个公开动作里，也不进 MCP；
+// 批次 1A：Host 内部动作（devices.*/runs.*）。它们不在 30 个公开动作里，也不进 MCP；
 // 只经 dispatchInternal 走同一套令牌/参数/信封管线。
 import { INTERNAL_ACTION_PARAMS, INTERNAL_ROWS } from './device-actions.js';
 // F7：能力声明装配表。驱动声明参数表与处理器，本文件只把行挂到 protocol.js 的名字上。
 import { DRIVER_REGISTRY } from './driver-catalog.js';
-// v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 41 个公开动作。
+// v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 30 个公开动作。
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 
@@ -98,9 +97,6 @@ export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 
 /** 这 41 个之外、或处理器缺席时的主机侧失败（不是参数错，不是越权）。 */
 const INTERNAL = 'host/internal';
-
-/** §4.4 F：`main` 的 `profileServiceErrorCode()` 用同一根粗前缀（陷阱一）。 */
-const SSH_PROFILE_ERROR_PREFIXES = Object.freeze(['ssh/']);
 
 /**
  * 令牌形状（§4.1：43 字符 base64url）。长度来自 `host/client-registry.js` 的 `TOKEN_LENGTH`，
@@ -134,6 +130,83 @@ const FINISH_OPERATION_ACTIONS = Object.freeze([
 const operationPolicyOf = (action) => (FINISH_OPERATION_ACTIONS.includes(action)
   ? OPERATION_POLICIES.FINISH
   : OPERATION_POLICIES.ABORTABLE);
+
+/** G4：动作 → RFC impact 白名单（read/write/control/pause/reset/power）。 */
+function operationImpactsOf(action, params) {
+  const safe = params !== null && typeof params === 'object' ? params : {};
+  if (action === ACTION_NAMES.SERIAL[4]) {
+    if (safe.action === 'flash' || safe.action === 'erase') {
+      return safe.action === 'flash' && safe.resetAfter === 'hard' ? ['write', 'reset'] : ['write'];
+    }
+    if (safe.action === 'reset') return ['reset'];
+    return ['read'];
+  }
+  if (action === 'debug.control') return ['control'];
+  if (action === 'debug.inspect' || action === 'debug.trace') return ['read'];
+  if (action === 'debug.session') {
+    return safe.action === 'open' || safe.action === 'close' ? ['control'] : ['read'];
+  }
+  if (action === 'debug.experiment') return safe.action === 'plan' ? ['read'] : ['control'];
+  if (action === ACTION_NAMES.SERIAL[1] || action === ACTION_NAMES.SSH[2]) return ['write'];
+  if (action === ACTION_NAMES.SERIAL[0] || action === ACTION_NAMES.SSH[0]
+    || action === ACTION_NAMES.SESSIONS[4] || action === ACTION_NAMES.HOST[1]) return ['control'];
+  if (action === 'serial.configure') return ['control'];
+  if (typeof action === 'string' && action.startsWith('logs.')) return ['write'];
+  if (typeof action === 'string' && action.startsWith('devices.')) return safe.action === 'status' ? ['read'] : ['read'];
+  return ['read'];
+}
+
+function operationDevSessionIdOf(params) {
+  const safe = params !== null && typeof params === 'object' ? params : {};
+  for (const key of ['devSessionId', 'sessionId']) {
+    if (typeof safe[key] === 'string' && safe[key].trim() !== '') return safe[key].trim();
+  }
+  return null;
+}
+
+function operationMetaOf({ action, params, scope, identity, services, requestId }) {
+  const devSessionId = operationDevSessionIdOf(params);
+  let binding = null;
+  if (devSessionId !== null && typeof services?.sessions?.operationBindingOf === 'function') {
+    try {
+      binding = services.sessions.operationBindingOf(devSessionId, { scope });
+    } catch {
+      binding = null;
+    }
+  }
+  const impacts = operationImpactsOf(action, params);
+  const resources = [];
+  if (devSessionId !== null) resources.push(`dev-session:${devSessionId}`);
+  if (typeof binding?.channelId === 'string' && binding.channelId !== '') resources.push(`channel:${binding.channelId}`);
+  resources.push(`action:${action}`);
+  return {
+    meta: {
+      requestId: typeof requestId === 'string' && requestId !== '' ? requestId : null,
+      projectKey: typeof scope?.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : null,
+      devSessionId: devSessionId ?? null,
+      channelId: typeof binding?.channelId === 'string' ? binding.channelId : null,
+      runId: null,
+      generation: Number.isInteger(binding?.generation) ? binding.generation : null,
+      actor: identity?.actor === 'human' || identity?.actor === 'agent' ? identity.actor : 'agent',
+      authorization: {
+        scope: {
+          level: scope?.level ?? null,
+          projectKey: typeof scope?.projectKey === 'string' ? scope.projectKey : null,
+        },
+        impact: [...impacts],
+        grantId: typeof params?.grantRef === 'string' && params.grantRef.trim() !== '' ? params.grantRef.trim() : null,
+        expiresAt: null,
+      },
+      impact: impacts,
+      resources,
+      cancelPolicy: {
+        mode: operationPolicyOf(action) === OPERATION_POLICIES.FINISH ? 'finish-at-safepoint' : 'abort-wait',
+        releaseLeaseOnCancel: false,
+      },
+    },
+    binding,
+  };
+}
 
 /**
  * 操作的归属键：作用域 + 验证后的身份。
@@ -204,7 +277,7 @@ const optionalBoolean = (value, label) => (value === undefined || typeof value =
 
 const requiredString = (value, label) => (typeof value === 'string' ? null : `${label} 必须是字符串`);
 
-const sessionIdProblem = (value) => nonEmptyString(value, 'sessionId');
+const sessionIdProblem = (value) => nonEmptyString(value, 'devSessionId');
 
 const profileIdProblem = (value) => nonEmptyString(value, 'profileId');
 
@@ -214,7 +287,7 @@ const profileIdProblem = (value) => nonEmptyString(value, 'profileId');
  * 表里的 `data` 检查就是解码器的结论——编码名、字节数上限、空写入都由它裁。
  */
 const writeParams = () => ({
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   data: (p) => {
     const decoded = decodeWriteData({ data: p?.data, encoding: p?.encoding });
     return decoded.ok ? null : decoded.message;
@@ -230,13 +303,6 @@ const writeParams = () => ({
 
 /** 写入时交给服务的字节（解码器已经验过，这里只取结果）。 */
 const writeBytes = (params) => decodeWriteData({ data: params.data, encoding: params.encoding }).bytes;
-
-/** 1–500 的整数（`ssh.profiles.audit` / `ssh.hostkey.changes` 的 `limit`，`main` 的原边界）。 */
-const optionalLimitProblem = (value) => (
-  value === undefined || (Number.isInteger(value) && value >= 1 && value <= 500)
-    ? null
-    : 'limit 必须是 1–500 的整数'
-);
 
 /**
  * 提示对象（`params.scope`）：只接受 `level` / `projectKey`，**只作比对提示**（K3 第 1 条）。
@@ -275,12 +341,6 @@ function serviceFailure(error, fallback, prefixes = undefined) {
 /** 授权点的失败：令牌不对是 `host/unauthorized`，与绑定值冲突是 `session/scope-required`。 */
 const authorizeFailure = (error) => failure(
   serviceErrorCode(error, 'host/unauthorized', AUTHORIZE_ERROR_PREFIXES),
-  errorMessage(error),
-);
-
-/** §4.4 F：`main` 的 `profileServiceErrorCode()` —— 一处 fallback，粗前缀放行所有 `ssh/*`。 */
-const profileFailure = (error) => failure(
-  serviceErrorCode(error, 'ssh/profile-operation-failed', SSH_PROFILE_ERROR_PREFIXES),
   errorMessage(error),
 );
 
@@ -362,25 +422,20 @@ function snapshotPayload(session, snapshot, options = {}) {
 const sshCode = (error, fallback) => serviceErrorCode(error, fallback, SSH_TERMINAL_CODE_FAMILIES);
 
 /**
- * `logs.*` / `ssh.profiles.*` 的项目键：项目级令牌只能用绑定项目；root（壳）可指定，
- * 缺省（含空串/纯空白）落 `uncategorized`，**永不为 global**（§4.4 E `logs.prune`）。
+ * `logs.*` / 报告动作的项目键：项目级令牌只能用绑定项目；root（壳）必须显式给出真实项目键
+ * （D9：缺省/空白/`uncategorized` 一律参数校验失败，不再落 `uncategorized` 或 global）。
  *
  * 与令牌冲突的提示早在 `authorize()` 就被拒成 `session/scope-required`，这里只取值。
  */
 const projectKeyOf = (ctx) => (ctx.scope.level === 'project' ? ctx.scope.projectKey : resolveProjectKey(ctx.params?.projectKey));
 
-/** 档案类动作交给服务的参数（与 `main` 的 `profileProjectKey(payload)` 同口径）。 */
-function profileValues(ctx) {
-  const values = { projectKey: projectKeyOf(ctx) };
-  for (const name of ['profileId', 'password', 'limit']) {
-    if (ctx.params?.[name] === undefined) continue;
-    values[name] = typeof ctx.params[name] === 'string' ? ctx.params[name].trim() : ctx.params[name];
+/** D9：root/CLI 的日志与报告动作也必须显式给出真实项目键；错误折成参数校验失败，不漏成 host/internal。 */
+function explicitProjectKeyOf(ctx) {
+  try {
+    return { projectKey: projectKeyOf(ctx) };
+  } catch (error) {
+    return { failure: validationFailure(operationErrorMessage(error)) };
   }
-  if (ctx.params?.patch !== undefined) values.patch = ctx.params.patch;
-  if (ctx.params?.profile !== undefined || ctx.params?.fields !== undefined) {
-    values.profile = ctx.params.profile !== undefined ? ctx.params.profile : ctx.params.fields;
-  }
-  return values;
 }
 
 /* ─────────────────────────── 41 个动作的参数表 ─────────────────────────── */
@@ -440,6 +495,11 @@ const P_HOST_STATUS = {
   sinceCursor: (p) => (p?.sinceCursor === undefined || (Number.isInteger(p.sinceCursor) && p.sinceCursor >= 0)
     ? null
     : 'sinceCursor 必须是非负整数'),
+  verifyEvidence: (p) => optionalBoolean(p?.verifyEvidence, 'verifyEvidence'),
+  expectedFirmwareSha256: (p) => (p?.expectedFirmwareSha256 === undefined
+    || (typeof p.expectedFirmwareSha256 === 'string' && /^[0-9a-fA-F]{64}$/.test(p.expectedFirmwareSha256))
+    ? null
+    : 'expectedFirmwareSha256 必须是 64 位十六进制 SHA-256'),
 };
 const P_HOST_SHUTDOWN = {
   reason: (p) => optionalString(p?.reason, 'reason'),
@@ -448,28 +508,27 @@ const P_HOST_WINDOW_SHOW = {};
 
 const P_SESSIONS_LIST = {
   scope: (p) => hintProblem(p?.scope),
+  groupByWorkspace: (p) => optionalBoolean(p?.groupByWorkspace, 'groupByWorkspace'),
 };
 const P_SESSIONS_GET = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   include: (p) => (p?.include === undefined
     || (Array.isArray(p.include) && p.include.every((item) => item === 'stats'))
     ? null
     : "include 只能是 ['stats']"),
 };
 const P_SESSIONS_ACTIVATE = {
-  sessionId: (p) => (p?.sessionId === null || typeof p?.sessionId === 'string'
-    ? null
-    : 'sessionId 必须是字符串或 null'),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 const P_SESSIONS_RENAME = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   name: (p) => requiredString(p?.name, 'name'),
 };
 const P_SESSIONS_CLOSE = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 const P_SESSIONS_RETRY = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 
 // 打开词汇表全部交给 `parseSerialOpenOptions`（§4.4 C：一个字段都不改）。
@@ -491,10 +550,12 @@ const P_SERIAL_OPEN = {
   // §3.5：打开时的 `name` 可选，空串/纯空白 = 缺省（由主机填兜底名）。
   // 它**不进** `parseSerialOpenOptions`（§4.4 C 明令），校验只在 `openNameProblem` 一处。
   name: (p) => openNameProblem(p?.name),
+  workspaceDevSessionId: (p) => optionalString(p?.workspaceDevSessionId, 'workspaceDevSessionId'),
+  targetDeviceId: (p) => optionalString(p?.targetDeviceId, 'targetDeviceId'),
 };
 const P_SERIAL_WRITE = writeParams();
 const P_SERIAL_READ = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   cursor: (p) => optionalInteger(p?.cursor, 'cursor'),
   maxBytes: (p) => optionalInteger(p?.maxBytes, 'maxBytes'),
   offsetBytes: (p) => (p?.offsetBytes === undefined || (Number.isInteger(p.offsetBytes) && p.offsetBytes >= 0)
@@ -512,7 +573,7 @@ const P_SERIAL_READ = {
     : `include 必须是 ${SERIAL_READ_INCLUDE_VALUES.join('/')} 之一`),
 };
 const P_SERIAL_SNAPSHOT = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   maxLines: (p) => (p?.maxLines === undefined || (Number.isInteger(p.maxLines) && p.maxLines > 0)
     ? null
     : 'maxLines 必须是正整数'),
@@ -522,13 +583,21 @@ const P_SERIAL_SNAPSHOT = {
  *
  * 每个键刻意写成一行（而不是 `Object.fromEntries` 循环）：C7 的表驱动守则按"源码里
  * 每个参数一行"逐行核对 §4.4，循环生成的表它看不见，等于给动作面开了一条绕过守则的路。
- * 值一律 `() => null`：校验由 flash-tool 自己做，动作面只登记"这些字段我收"。
+ * 除 `devSessionId` 的逐 action 必填外，值一律 `() => null`：字段校验由 flash-tool 自己做，
+ * 动作面只登记"这些字段我收"并拦住缺少显式目标的 probe/plan/flash/erase/reset。
  */
+const FLASH_TARGET_ACTIONS = new Set(['probe', 'plan', 'flash', 'erase', 'reset']);
+const flashDevSessionIdProblem = (p) => {
+  const required = FLASH_TARGET_ACTIONS.has(p?.action);
+  if (!required && p?.devSessionId === undefined) return null;
+  return typeof p?.devSessionId === 'string' && p.devSessionId.trim() !== ''
+    ? null
+    : 'devSessionId 必须是非空字符串';
+};
 const P_SERIAL_FLASH = {
   action: () => null,
   portPath: () => null,
-  sessionId: () => null,
-  stableId: () => null,
+  devSessionId: (p) => flashDevSessionIdProblem(p),
   firmwarePath: () => null,
   offset: () => null,
   format: () => null,
@@ -544,6 +613,8 @@ const P_SERIAL_FLASH = {
   bootLogMs: () => null,
   resetTimeoutMs: () => null,
   resumeTimeoutMs: () => null,
+  grantRef: (p) => (p?.grantRef === undefined
+    || (typeof p.grantRef === 'string' && p.grantRef.trim() !== '') ? null : 'grantRef 必须是非空字符串'),
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -556,10 +627,9 @@ for (const name of Object.keys(FLASH_PARAMETERS.properties)) {
   }
 }
 
-/** `serial.wait`：全部可选；sessionId/stableId 的二选一由处理器与工具层各自校验。 */
+/** `serial.wait`：必须显式给出 devSessionId；绝不按 stableId 或默认最新会话选会话。 */
 const P_SERIAL_WAIT = {
-  sessionId: (p) => (p?.sessionId === undefined ? null : nonEmptyString(p.sessionId, 'sessionId')),
-  stableId: (p) => (p?.stableId === undefined ? null : nonEmptyString(p.stableId, 'stableId')),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   event: (p) => (p?.event === undefined || SERIAL_WAIT_EVENT_TYPES.includes(p.event)
     ? null
     : `event 必须是 ${SERIAL_WAIT_EVENT_TYPES.join('/')} 之一`),
@@ -586,10 +656,10 @@ const P_SERIAL_WAIT = {
 /**
  * `serial.raw.read`（§4.4 C）：`byteOffset` 是 `raw.bin` 的**文件偏移**（不是逻辑流偏移），
  * `maxBytes` 上限与 `MAX_RAW_READ_BYTES` 同源；缺省值由归档层给（64 KiB）。
- * `mode` 缺省 `base64`（旧行为）；显式 `file` 才回宿主路径，见归档层 `readRaw`。
+ * D7：已删除 `mode` 参数与 `mode:"file"` 宿主路径返回；只回 base64 页与不透明引用。
  */
 const P_SERIAL_RAW_READ = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   byteOffset: (p) => (p?.byteOffset === undefined
     || (Number.isInteger(p.byteOffset) && p.byteOffset >= 0)
     ? null
@@ -598,9 +668,8 @@ const P_SERIAL_RAW_READ = {
     || (Number.isInteger(p.maxBytes) && p.maxBytes >= 1 && p.maxBytes <= MAX_RAW_READ_BYTES)
     ? null
     : `maxBytes 必须是 1–${MAX_RAW_READ_BYTES} 的整数`),
-  mode: (p) => (p?.mode === undefined || SERIAL_RAW_READ_MODES.includes(p.mode)
-    ? null
-    : `mode 必须是 ${SERIAL_RAW_READ_MODES.join('/')} 之一`),
+  // D7：不再接受 mode（尤其 mode:"file"）；显式传了就是参数错，不回宿主路径。
+  mode: (p) => (p?.mode === undefined ? null : 'mode 已移除：serial.raw.read 不再返回宿主路径'),
 };
 
 /**
@@ -620,6 +689,8 @@ const P_SSH_OPEN = {
   // §3.5：打开时的 `name` 与 `serial.open` 同一判据（openNameProblem）——trim 后 0–40、
   // 去控制字符，空串/纯空白 = 缺省（服务侧落兜底名），不是只查"必须是字符串"。
   name: (p) => openNameProblem(p?.name),
+  workspaceDevSessionId: (p) => optionalString(p?.workspaceDevSessionId, 'workspaceDevSessionId'),
+  targetDeviceId: (p) => optionalString(p?.targetDeviceId, 'targetDeviceId'),
 };
 
 /**
@@ -631,7 +702,7 @@ const SSH_OPEN_DIRECT_REQUIREMENTS = Object.freeze(['host', 'user']);
 const SSH_OPEN_ACTION = ACTION_NAMES.SSH[0];
 const P_SSH_WRITE = writeParams();
 const P_SSH_EXEC = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   command: (p) => requiredString(p?.command, 'command'),
   timeoutMs: (p) => optionalInteger(p?.timeoutMs, 'timeoutMs'),
   maxChars: (p) => optionalInteger(p?.maxChars, 'maxChars'),
@@ -640,12 +711,12 @@ const P_SSH_EXEC = {
     : 'sentinel 必须是布尔值或哨兵串'),
 };
 const P_SSH_SNAPSHOT = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   maxRows: (p) => optionalInteger(p?.maxRows, 'maxRows'),
   maxChars: (p) => optionalInteger(p?.maxChars, 'maxChars'),
 };
 const P_SSH_READ = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   // 按"键存在"判：缺省（含 undefined）就是没给，给了才看取值。
   mode: (p) => (p.mode === undefined || ['screen', 'transcript'].includes(p.mode)
     ? null
@@ -653,7 +724,7 @@ const P_SSH_READ = {
   limit: (p) => optionalInteger(p?.limit, 'limit'),
 };
 const P_SSH_WAIT = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   pattern: (p) => optionalString(p?.pattern, 'pattern'),
   timeoutMs: (p) => (p?.timeoutMs === undefined
     || (Number.isInteger(p.timeoutMs) && p.timeoutMs >= 0 && p.timeoutMs <= TIMEOUTS.SSH_WAIT_MAX_MS)
@@ -661,10 +732,10 @@ const P_SSH_WAIT = {
     : `timeoutMs 必须是不超过 ${TIMEOUTS.SSH_WAIT_MAX_MS} 的非负整数`),
 };
 const P_SSH_INTERRUPT = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 const P_SSH_RESIZE = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
   cols: (p) => (Number.isInteger(p?.cols) && p.cols >= 1 && p.cols <= 1000 ? null : 'cols 必须是 1–1000 的整数'),
   rows: (p) => (Number.isInteger(p?.rows) && p.rows >= 1 && p.rows <= 1000 ? null : 'rows 必须是 1–1000 的整数'),
 };
@@ -673,7 +744,7 @@ const P_LOGS_SESSIONS = {
   projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
 };
 const P_LOGS_READ = {
-  sessionId: (p) => (isSafeLogSegment(p?.sessionId) ? null : 'sessionId 必须是不含路径分隔符的日志会话段'),
+  devSessionId: (p) => (isSafeLogSegment(p?.devSessionId) ? null : 'devSessionId 必须是不含路径分隔符的日志会话段'),
   directoryName: (p) => {
     if (p?.directoryName === undefined) return null;
     if (typeof p.directoryName !== 'string') return 'directoryName 必须是字符串';
@@ -705,64 +776,10 @@ const P_LOGS_PRUNE = {
 };
 const P_LOGS_SETTINGS = {};
 const P_SSH_ARCHIVE_GET = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 const P_SSH_ARCHIVE_NOW = {
-  sessionId: (p) => sessionIdProblem(p?.sessionId),
-};
-
-// F 表：字段名照抄已删除的旧扁平 RPC（`host/rpc.js`）的 validate*Payload。
-const P_SSH_PROFILES_LIST = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-};
-const P_SSH_PROFILES_CREATE = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profile: (p) => (p?.profile === undefined || isPlainObject(p.profile) ? null : 'profile 必须是一个对象'),
-  fields: (p) => (p?.fields === undefined || isPlainObject(p.fields) ? null : 'fields 必须是一个对象'),
-};
-const P_SSH_PROFILES_UPDATE = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profileId: (p) => profileIdProblem(p?.profileId),
-  patch: (p) => (isPlainObject(p?.patch) ? null : 'patch 必须是一个对象'),
-};
-const P_SSH_PROFILES_DELETE = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profileId: (p) => profileIdProblem(p?.profileId),
-};
-const P_SSH_PROFILES_REPAIR = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profileId: (p) => profileIdProblem(p?.profileId),
-  password: (p) => optionalString(p?.password, 'password'),
-};
-const P_SSH_PROFILES_ROTATE = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profileId: (p) => profileIdProblem(p?.profileId),
-  password: (p) => optionalString(p?.password, 'password'),
-};
-const P_SSH_PROFILES_AUDIT = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profileId: (p) => (p?.profileId === undefined ? null : profileIdProblem(p.profileId)),
-  limit: (p) => optionalLimitProblem(p?.limit),
-};
-const P_SSH_GUARD_GET = {};
-const P_SSH_GUARD_SET = {
-  enabled: (p) => {
-    if (p?.enabled === undefined) return null;
-    if (!isPlainObject(p.enabled)) return 'enabled 必须是一个对象';
-    for (const cls of ['A', 'B', 'C', 'custom']) {
-      if (p.enabled[cls] !== undefined && typeof p.enabled[cls] !== 'boolean') return `enabled.${cls} 必须是布尔值`;
-    }
-    return null;
-  },
-  custom: (p) => (p?.custom === undefined
-    || (Array.isArray(p.custom) && p.custom.every((item) => typeof item === 'string' && item.trim() !== '' && item.length <= 200))
-    ? null
-    : 'custom 必须是不超过 200 字的非空字符串数组'),
-};
-const P_SSH_HOSTKEY_CHANGES = {
-  projectKey: (p) => optionalProjectKey(p?.projectKey, 'projectKey'),
-  profileId: (p) => (p?.profileId === undefined ? null : profileIdProblem(p.profileId)),
-  limit: (p) => optionalLimitProblem(p?.limit),
+  devSessionId: (p) => sessionIdProblem(p?.devSessionId),
 };
 
 /**
@@ -829,27 +846,12 @@ const capabilityRow = (action) => {
   return row;
 };
 
-const ROWS_RETIRED = [
-  // F7 迁移：端口列表改由 `host/drivers/serial-port-catalog.js` 的能力声明提供。
-  capabilityRow(ACTION_NAMES.RETIRED[0]),
-  { P: P_SSH_PROFILES_LIST, needsObject: true, run: runProfilesList },
-  { P: P_SSH_PROFILES_CREATE, needsObject: true, run: (ctx) => profileCall(ctx, 'create', 'profile') },
-  { P: P_SSH_PROFILES_UPDATE, needsObject: true, run: (ctx) => profileCall(ctx, 'update', 'profile') },
-  { P: P_SSH_PROFILES_DELETE, needsObject: true, run: (ctx) => profileCall(ctx, 'delete', null) },
-  { P: P_SSH_PROFILES_REPAIR, needsObject: true, run: (ctx) => profileCall(ctx, 'repair', 'profile') },
-  { P: P_SSH_PROFILES_ROTATE, needsObject: true, run: (ctx) => profileCall(ctx, 'rotate', 'profile') },
-  { P: P_SSH_PROFILES_AUDIT, needsObject: true, run: (ctx) => profileCall(ctx, 'listAudit', 'events') },
-  { P: P_SSH_GUARD_GET, needsObject: true, run: runGuardGet },
-  { P: P_SSH_GUARD_SET, needsObject: true, run: runGuardSet },
-  { P: P_SSH_HOSTKEY_CHANGES, needsObject: true, run: (ctx) => profileCall(ctx, 'listHostKeyChanges', 'changes') },
-];
-
 /**
  * 名字与行按族对齐：族名与 `ACTION_NAMES` 的键同名，族内按下标取。
  *
  * 一族里行数对不上就当场炸（模块加载期），不会等到线上某个动作悄悄落到隔壁的动作上。
  */
-const BOUND = Object.entries({ HOST: ROWS_HOST, SESSIONS: ROWS_SESSIONS, SERIAL: ROWS_SERIAL, SSH: ROWS_SSH, LOGS: ROWS_LOGS, RETIRED: ROWS_RETIRED })
+const BOUND = Object.entries({ HOST: ROWS_HOST, SESSIONS: ROWS_SESSIONS, SERIAL: ROWS_SERIAL, SSH: ROWS_SSH, LOGS: ROWS_LOGS })
   .flatMap(([family, rowsOfFamily]) => {
     const names = ACTION_NAMES[family];
     if (!Array.isArray(names) || names.length !== rowsOfFamily.length) {
@@ -866,7 +868,7 @@ if (BOUND.length !== ACTION_LIST.length) {
  * Host 内部动作（批次 1A）：名字不在 `ACTION_LIST` 里，也不对 MCP 公开。
  *
  * 与公开动作共用分派器（令牌 → 参数 → 作用域 → 处理器 → 信封），但只有显式调用
- * `dispatchInternal()` 才可达；`dispatch()` 的登记表仍恰好是 41 个公开动作。
+ * `dispatchInternal()` 才可达；`dispatch()` 的登记表仍恰好是 30 个公开动作。
  */
 const INTERNAL_BOUND = new Map(INTERNAL_ROWS.map((row) => [row.action, row]));
 
@@ -882,7 +884,7 @@ if (INTERNAL_BOUND.size !== INTERNAL_ROWS.length) {
 /**
  * 壳专用能力（阶段 4）：F7 能力声明里 `action: null`、`entries: ['shell']` 的能力。
  *
- * 它们不是公开动作（`dispatch()` 的 41 张表不变），也不在 `dispatchInternal()` 里；
+ * 它们不是公开动作（`dispatch()` 的 30 张表不变），也不在 `dispatchInternal()` 里；
  * `host/host-server.js` 的 `/rpc` 在**解析完请求体后**按名字选择这条分派口，令牌/参数/
  * 作用域/身份/信封仍走同一个 `runRequest`。运行期授权由能力自带的
  * `requires: { humanTerminalInput: true }` 判——只有 root token + 已验证的 shell
@@ -903,11 +905,11 @@ for (const capability of DRIVER_REGISTRY.capabilities) {
   }));
 }
 
-/** 41 个动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
+/** 30 个公开动作的冻结参数表（`{ 动作名: 参数表 }`）。 */
 export const ACTION_PARAMS = Object.freeze(Object.fromEntries(BOUND.map(({ action, P }) => [action, Object.freeze(P)])));
 
 /**
- * 五工具动作面（v2.0）：五个独立 `debug.*` 动作，不并入 41 个公开动作。
+ * 五工具动作面（v2.0）：五个独立 `debug.*` 动作，不并入 30 个公开动作。
  *
  * 它与壳能力一样只多一条**选路**，不是第二套授权：`host-server` 的 `/rpc` 与 `/mcp`
  * 选到这条路后仍调用同一个 `runRequest`（令牌、参数、作用域、身份、操作登记不变）。
@@ -922,7 +924,7 @@ if (DEBUG_BOUND.size !== DEBUG_ACTION_LIST.length) {
   throw new TypeError('五工具动作名重复或缺失');
 }
 
-/** 五工具动作的冻结参数表（仅供阅读/测试；不在 41 个公开动作表里）。 */
+/** 五工具动作的冻结参数表（仅供阅读/测试；不在 30 个公开动作表里）。 */
 export const DEBUG_ACTION_PARAMS = Object.freeze(Object.fromEntries(DEBUG_ROWS.map(({ action, P }) => [action, P])));
 
 /**
@@ -956,8 +958,6 @@ const HANDLER_NAMES = Object.freeze({
   runLogsPrune,
   runSshArchiveGet,
   runSshArchiveNow,
-  runGuardGet,
-  runGuardSet,
 });
 
 
@@ -998,7 +998,8 @@ async function runHostWindowShow(ctx) {
 }
 
 /**
- * `sessions.activate`（§4.4 B）：单机唯一 active，后到者覆盖；`sessionId: null` 表示没有活动会话。
+ * `sessions.activate`（§4.4 B）：单机唯一 active，后到者覆盖；必须显式给出真实 `devSessionId`，
+ * 禁止 `null` 清指针或按活动指针回退选目标（D9 / P1）。
  *
  * **依赖（评审与 U10 补查）**：`SerialLogService` / 两个会话对象上都没有 `activate`/`deactivate`，
  * 投影里的 `active` 恒为 `false`。活动会话是"主机的选择"，不是会话的固有属性，所以由组合根在
@@ -1009,8 +1010,8 @@ function runSessionsActivate(ctx) {
   const service = ctx.services.sessions;
   const active = service?.activeSessions;
   if (typeof active?.select !== 'function') return failure('session/list-failed', '会话服务不可用');
-  const target = ctx.params.sessionId ?? null;
-  if (target !== null && sessionTypeOf(ctx.services, target, ctx.scope) === null) return notFound(target);
+  const target = ctx.params.devSessionId;
+  if (sessionTypeOf(ctx.services, target, ctx.scope) === null) return notFound(target);
   const previous = active.current(ctx.scope) ?? null;
   // 幂等（§4.4 B）：同值重复调用无副作用——不清未读、不发事件、不动表。
   if (previous === target) return ok({ activeSessionId: target, unreadCleared: [] });
@@ -1066,7 +1067,7 @@ function clearUnreadOf(session) {
  * 动作层之前比较投影状态的写法在服务没有 `closingFor` 时是死判据。
  */
 function runSessionsRename(ctx) {
-  const { sessionId, name } = ctx.params;
+  const { devSessionId: sessionId, name } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.renameSession !== 'function') {
     return failure('session/list-failed', '会话服务不可用');
@@ -1102,13 +1103,20 @@ function sessionStateOf(services, sessionId, scope) {
  * 并发的第二次由服务的 `#once` 加入在飞那次，共用结果。
  */
 async function runSessionsClose(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.close !== 'function') {
     return failure('session/close-failed', '会话服务不可用');
   }
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
+  // G4：debug Channel 的生命周期由 debug 业务服务统一收尾（断点/trace 清理 + 台账摘除）；
+  // 公开 sessions.close 明确拒绝并引导专用 close，绝不直接关 DebugSession 留 busy 脏状态。
+  if (projection.sessionType === 'debug') {
+    return failure('session/validation-failed', '调试会话请使用 debug_session action=close 关闭', {
+      details: { reason: 'debug-close-use-debug-session', sessionType: 'debug' },
+    });
+  }
   // I7–I10：`closed` 是终态，对它发起关闭的契约答案是 `session/not-found`。
   // 但注册表里确实可能留着一条投影为 `closed` 的会话（端口被驱动关掉后要等用户关一次
   // 才走 T10）。只回 not-found 不删条目，下一帧 `sessions.list` 又会把它画回来，所以先让
@@ -1146,7 +1154,7 @@ async function runSessionsClose(ctx) {
  * 出现 `opening→closed` 这条非法边（I1）。契约的 T9 不是这个意思，已改。
  */
 async function runSessionsRetry(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const service = ctx.services.sessions;
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return notFound(sessionId);
@@ -1188,19 +1196,26 @@ async function runSerialOpen(ctx) {
   if (service === null || typeof service?.open !== 'function') {
     return failure('session/open-failed', 'No serial session service is available');
   }
+  // D9：项目级令牌永远以自己的项目为准（K3）；全局/非 MCP 入口也必须显式给出真实项目键，
+  // 缺省/空白/uncategorized 在进入服务前就报参数校验失败，绝不落兼容桶。
+  let effectiveProjectKey;
   try {
-    // 项目级令牌永远以自己的项目为准（K3）；全局令牌（壳）允许请求显式选项目，
-    // 这是新建会话卡“项目 / 不分组”的唯一落点，不改动作名与参数契约。
-    const requestedProjectKey = typeof ctx.params.projectKey === 'string' ? ctx.params.projectKey.trim() : '';
+    effectiveProjectKey = ctx.scope.level === 'project'
+      ? ctx.scope.projectKey
+      : resolveProjectKey(ctx.params.projectKey);
+  } catch (error) {
+    return validationFailure(operationErrorMessage(error));
+  }
+  try {
     const session = await service.open({
       ...parsed.options,
       channel: channelOf(ctx.identity.kind),
       // K3：project / agent 来自令牌记录，不从 params 取。
-      ...ctx.scope.level === 'project'
-        ? { projectKey: ctx.scope.projectKey }
-        : (requestedProjectKey === '' ? {} : { projectKey: requestedProjectKey }),
+      projectKey: effectiveProjectKey,
       ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
+      ...ctx.params.workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId: ctx.params.workspaceDevSessionId },
+      ...ctx.params.targetDeviceId === undefined ? {} : { targetDeviceId: ctx.params.targetDeviceId },
       // 冲突判定必须与调用方可见范围一致：否则“看不见、也关不掉”的旧会话会
       // 把新打开挡在 already-active 上（串口同一端口本来就是互斥的资源）。
       scope: ctx.scope,
@@ -1216,10 +1231,14 @@ async function runSerialOpen(ctx) {
 
 /** `serial.write`（§4.4 C）：数据解码只有 `decodeWriteData` 一份；同一会话写串行由服务保证。 */
 async function runSerialWrite(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.write !== 'function') return failure('session/write-failed', '会话服务不可用');
-  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
+  const writeSessionType = sessionTypeOf(ctx.services, sessionId, ctx.scope);
+  if (writeSessionType === null) return notFound(sessionId);
+  if (writeSessionType !== 'serial') {
+    return validationFailure('serial.write 只接受串行会话');
+  }
   try {
     const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope });
     if (result === false) return notFound(sessionId);
@@ -1253,7 +1272,7 @@ function truncateUtf8ToBytes(text, maxBytes) {
 const SERIAL_READ_DEFAULT_MAX_BYTES = 8192;
 
 export async function runSerialRead(ctx) {
-  const { sessionId, cursor, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  const { devSessionId: sessionId, cursor, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
   // 默认 maxBytes 与 schema/文档统一为 8192（活跃行模式与 offsetBytes 归档模式同口径）。
   const maxBytes = ctx.params.maxBytes === undefined ? SERIAL_READ_DEFAULT_MAX_BYTES : ctx.params.maxBytes;
   // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
@@ -1262,9 +1281,11 @@ export async function runSerialRead(ctx) {
     if (archive === null || typeof archive?.read !== 'function') {
       return failure('session/log-archive-unavailable', '日志归档不可用');
     }
+    const project = explicitProjectKeyOf(ctx);
+    if (project.failure !== undefined) return project.failure;
     try {
       return ok(await archive.read({
-        projectKey: projectKeyOf(ctx),
+        projectKey: project.projectKey,
         sessionId,
         offsetBytes,
         ...(maxBytes === undefined ? {} : { maxBytes }),
@@ -1367,13 +1388,147 @@ export async function runSerialRead(ctx) {
 
 /** `serial.snapshot`（§4.4 C）：行对象原样透传，只按 `maxLines` 截尾；不另立 `source`/`kind` 口径。 */
 function runSerialSnapshot(ctx) {
-  const { sessionId, maxLines } = ctx.params;
+  const { devSessionId: sessionId, maxLines } = ctx.params;
   if (sessionTypeOf(ctx.services, sessionId, ctx.scope) === null) return notFound(sessionId);
   const session = resolveSession(ctx, sessionId);
   const snapshot = session?.getSnapshot?.() ?? null;
   const lines = Array.isArray(snapshot?.lines) ? snapshot.lines : [];
   const selected = Number.isInteger(maxLines) && maxLines > 0 ? lines.slice(-maxLines) : lines;
   return ok({ lines: selected, stats: sessionStats(session) ?? {} });
+}
+
+/** G4：危险烧录动作的显式授权影响要求（RFC §3.4：flash/erase/reset 必须显式授权）。 */
+const FLASH_DESTRUCTIVE_ACTIONS = Object.freeze(new Set(['flash', 'erase', 'reset']));
+const FLASH_GRANT_IMPACTS = Object.freeze({ flash: ['write'], erase: ['write'], reset: ['reset'] });
+
+/** 哪些请求属于高影响操作（审计不可持久化时必须在执行前拒绝）。 */
+function highImpactActionOf(action, params) {
+  if (action === ACTION_NAMES.SERIAL[4]) {
+    if (params !== null && typeof params === 'object') {
+      if (FLASH_DESTRUCTIVE_ACTIONS.has(params.action) || params.resetAfter === 'hard') return action;
+    }
+    return null;
+  }
+  if (action === 'debug.control') return action;
+  if (action === 'debug.session') {
+    return params?.action === 'open' || params?.action === 'close' ? action : null;
+  }
+  if (action === 'debug.experiment') return params?.action === 'plan' ? null : action;
+  return null;
+}
+
+/** 审计可持久化探针：高影响操作前确认 HostAuditLog 能读能写；真实存储缺席在单测替身里不拦。
+ * 无审计替身时同步返回 true，避免无谓的微任务让并发请求越过同步入口守卫。 */
+function ensureAuditWritable(services) {
+  const audit = services?.audit;
+  if (audit === null || audit === undefined) return true;
+  if (typeof audit.ensureWritable !== 'function') return true;
+  try {
+    return Promise.resolve(audit.ensureWritable()).then(() => true, () => false);
+  } catch {
+    return false;
+  }
+}
+
+/** 烧录显式授权：token scope + 真实会话绑定 + grant 项目/设备/动作/影响/有效期双重校验。 */
+function authorizeFlashGrant(ctx) {
+  const action = ctx.params?.action;
+  const impacts = FLASH_GRANT_IMPACTS[action];
+  if (impacts === undefined) return { ok: true };
+  if (ctx.scope?.level !== 'project' || typeof ctx.scope?.projectKey !== 'string' || ctx.scope.projectKey === '') {
+    return { ok: false, reason: 'token-scope-required', action, impacts, bound: false };
+  }
+  const devSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
+  const sessions = ctx.services?.sessions;
+  const binding = devSessionId !== '' && typeof sessions?.operationBindingOf === 'function'
+    ? sessions.operationBindingOf(devSessionId, { scope: ctx.scope })
+    : null;
+  if (binding === null || typeof binding?.targetDeviceId !== 'string' || binding.targetDeviceId === '') {
+    return { ok: false, reason: 'binding-unavailable', action, impacts, bound: false };
+  }
+  const provider = typeof ctx.services?.flashGrants === 'function'
+    ? ctx.services.flashGrants
+    : (typeof sessions?.flashGrantProvider === 'function' ? sessions.flashGrantProvider : null);
+  if (provider === null) return { ok: false, reason: 'grant-source-unavailable', action, impacts, bound: true };
+  let grants = [];
+  try {
+    grants = provider() ?? [];
+  } catch {
+    grants = [];
+  }
+  const grantRef = typeof ctx.params?.grantRef === 'string' && ctx.params.grantRef.trim() !== ''
+    ? ctx.params.grantRef.trim()
+    : null;
+  if (grantRef === null) return { ok: false, reason: 'grant-missing', action, impacts, bound: true };
+  const grant = findGrant(Array.isArray(grants) ? grants : [], grantRef);
+  if (grant === null) return { ok: false, reason: 'grant-not-found', action, impacts, grantId: grantRef, bound: true };
+  const nowMs = typeof ctx.now === 'function' ? ctx.now() : Date.now();
+  const requiredImpacts = action === 'flash' && ctx.params?.resetAfter === 'hard'
+    ? ['write', 'reset']
+    : impacts;
+  let last = { ok: true, reason: null };
+  for (const impact of requiredImpacts) {
+    last = evaluateGrant(grant, {
+      projectKey: ctx.scope.projectKey,
+      deviceId: binding.targetDeviceId,
+      action,
+      impact,
+      now: nowMs,
+    });
+    if (last.ok !== true) break;
+  }
+  if (last.ok !== true) {
+    return { ok: false, reason: last.reason ?? 'grant-rejected', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
+  }
+  // 额外防扩权：grant 的项目必须逐字等于已验证令牌绑定项目（evaluateGrant 已判，这里再显式收口）。
+  if (grant.projectKey !== ctx.scope.projectKey) {
+    return { ok: false, reason: 'grant-project-mismatch', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
+  }
+  return { ok: true, grant, impacts: requiredImpacts, bound: true };
+}
+
+/** 审计归属项目：令牌绑定项目优先；global 调用方用显式 params.projectKey 或会话自身 project。 */
+function auditProjectOf(ctx, sessionId = null) {
+  const candidates = [ctx.scope?.projectKey, ctx.params?.projectKey];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim() !== '' && candidate.trim() !== 'uncategorized') {
+      try { return resolveProjectKey(candidate); } catch { /* 试下一来源 */ }
+    }
+  }
+  if (typeof sessionId === 'string' && sessionId !== '') {
+    const found = sessionProjection(ctx.services, sessionId, ctx.scope);
+    const project = found?.project ?? found?.projectKey ?? null;
+    if (typeof project === 'string' && project !== 'uncategorized') {
+      try { return resolveProjectKey(project); } catch { /* 无项目不写审计 */ }
+    }
+  }
+  return null;
+}
+
+function hasSessionIdForAudit(ctx, explicitId = undefined) {
+  return explicitId ?? ctx.params?.devSessionId ?? null;
+}
+
+async function recordFlashBlocked(ctx, auth) {
+  const audit = ctx.services.audit;
+  if (audit === null || typeof audit?.recordBestEffort !== 'function') return;
+  const hasSession = auth.bound === true
+    && typeof ctx.params?.devSessionId === 'string' && ctx.params.devSessionId.trim() !== '';
+  const blockedProject = auditProjectOf(ctx, ctx.params?.devSessionId ?? null);
+  await audit.recordBestEffort({
+    client: auditClient(ctx),
+    sessionId: hasSession ? ctx.params.devSessionId.trim() : ctx.action,
+    sessionType: 'serial',
+    ...(blockedProject === null ? {} : { project: blockedProject }),
+    action: ctx.action,
+    outcome: 'blocked',
+    code: 'session/scope-required',
+    details: {
+      reason: `flash-${auth.reason}`,
+      grantResult: auth.reason,
+      ...auth.grantId === undefined ? {} : { grantId: auth.grantId },
+    },
+  });
 }
 
 /**
@@ -1389,11 +1544,36 @@ async function runSerialFlash(ctx) {
   if (tool === null || typeof tool?.execute !== 'function') {
     return failure('flash/unavailable', '烧录面不可用');
   }
+  const authorization = authorizeFlashGrant(ctx);
+  if (authorization.ok && authorization.grant !== undefined && typeof ctx.recordAuthorization === 'function') {
+    ctx.recordAuthorization({
+      grantId: authorization.grant.id,
+      expiresAt: authorization.grant.expiresAt,
+      impact: [...authorization.impacts],
+    });
+  }
+  if (!authorization.ok) {
+    const denied = failure(
+      'session/scope-required',
+      `烧录动作 ${String(ctx.params?.action)} 需要与项目、设备、动作、影响与有效期匹配的显式 grantRef`,
+      {
+        details: {
+          reason: authorization.reason,
+          action: authorization.action,
+          ...authorization.grantId === undefined ? {} : { grantId: authorization.grantId },
+        },
+      },
+    );
+    await recordFlashBlocked(ctx, authorization);
+    return denied;
+  }
   let result;
   try {
-    // 作用域字段（projectKey/scope/agent）只用于授权与提示，绝不作为烧录参数下传；
+    // 作用域字段（projectKey/scope/agent）与授权引用只用于授权与提示，绝不作为烧录参数下传；
     // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
-    const { projectKey: _projectKey, scope: _scope, agent: _agent, ...flashParams } = ctx.params;
+    const {
+      projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef, ...flashParams
+    } = ctx.params;
     result = await tool.execute(flashParams, {
       // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
@@ -1425,15 +1605,10 @@ function waitFailure(error, fallback) {
  * `serial.wait`（§3）：等待既有串口会话的 presence 事件（online/offline/ambiguous/suspended）。
  *
  * 不创建会话、不轮询快照：等待原语在 `SerialSession.waitForPresence`（与 `waitForOnline` 共用
- * 同一套 waiter/timer/abort/close settle）。`sessionId`/`stableId` 的查找必须带调用方 scope。
+ * 同一套 waiter/timer/abort/close settle）。`devSessionId` 的查找必须带调用方 scope。
  */
 async function runSerialWait(ctx) {
-  const { sessionId, stableId, event, afterCursor, timeoutMs, match } = ctx.params;
-  const hasSessionId = typeof sessionId === 'string' && sessionId.trim() !== '';
-  const hasStableId = typeof stableId === 'string' && stableId.trim() !== '';
-  if (hasSessionId === hasStableId) {
-    return validationFailure('exactly one of sessionId or stableId is required');
-  }
+  const { devSessionId: sessionId, event, afterCursor, timeoutMs, match } = ctx.params;
   const waitEvent = event ?? 'online';
   if (waitEvent === 'line') {
     if (!isPlainObject(match) || typeof match.contains !== 'string' || match.contains.length < 1 || match.contains.length > 128) {
@@ -1442,25 +1617,9 @@ async function runSerialWait(ctx) {
   } else if (match !== undefined) {
     return validationFailure('match is only valid with event "line"');
   }
-  const service = ctx.services.sessions;
-  let session = null;
-  if (hasSessionId) {
-    if (sessionTypeOf(ctx.services, sessionId, ctx.scope) !== 'serial') return notFound(sessionId);
-    session = resolveSession(ctx, sessionId);
-    if (session === null) return notFound(sessionId);
-  } else {
-    if (service === null || typeof service?.findSerialSession !== 'function') {
-      return failure('session/not-found', `No serial session with stableId ${stableId}`);
-    }
-    try {
-      session = service.findSerialSession({ stableId, scope: ctx.scope });
-    } catch (error) {
-      return waitFailure(error, 'session/not-found');
-    }
-    if (session === null || session === undefined) {
-      return failure('session/not-found', `No serial session with stableId ${stableId}`);
-    }
-  }
+  if (sessionTypeOf(ctx.services, sessionId, ctx.scope) !== 'serial') return notFound(sessionId);
+  const session = resolveSession(ctx, sessionId);
+  if (session === null) return notFound(sessionId);
   if (waitEvent === 'line') {
     if (typeof session.waitForLine !== 'function') {
       return failure('device/offline', 'Serial session does not support line waiting');
@@ -1506,13 +1665,16 @@ export async function runSerialRawRead(ctx) {
   if (archive === null || typeof archive?.readRaw !== 'function') {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
+  const project = explicitProjectKeyOf(ctx);
+  if (project.failure !== undefined) return project.failure;
+  // D7 纵深防线：直接调用处理器（测试/内部）同样拒绝 mode，不依赖外层参数校验。
+  if (ctx.params?.mode !== undefined) return validationFailure('mode 已移除：serial.raw.read 不再返回宿主路径');
   try {
     return ok(await archive.readRaw({
-      projectKey: projectKeyOf(ctx),
-      sessionId: ctx.params.sessionId,
+      projectKey: project.projectKey,
+      sessionId: ctx.params.devSessionId,
       ...ctx.params.byteOffset === undefined ? {} : { byteOffset: ctx.params.byteOffset },
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
-      ...ctx.params.mode === undefined ? {} : { mode: ctx.params.mode },
     }));
   } catch (error) {
     return serviceFailure(error, 'logs/read-failed');
@@ -1549,7 +1711,7 @@ async function recordFlashAudit(ctx, result, resolvedSessionId = undefined) {
     client: auditClient(ctx),
     sessionId,
     sessionType: 'serial',
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    ...(auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) === null ? {} : { project: auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) }),
     action: ctx.action,
     outcome: failed ? 'failed' : 'succeeded',
     code,
@@ -1563,6 +1725,7 @@ function flashAuditDetails(result) {
   const fingerprint = result.fingerprint ?? result.plan?.fingerprint
     ?? (result.plan?.firmware !== null && typeof result.plan?.firmware === 'object' ? result.plan.firmware : null);
   const details = {};
+  if (Array.isArray(result.evidenceRefs)) details.evidenceRefs = result.evidenceRefs;
   if (typeof result.flashId === 'string' && result.flashId !== '') details.flashId = result.flashId;
   if (typeof fingerprint?.imageSha256 === 'string' && fingerprint.imageSha256 !== '') {
     details.firmwareSha256 = fingerprint.imageSha256;
@@ -1595,7 +1758,7 @@ async function recordAgentWriteAudit(ctx, { sessionId, sessionType }) {
     client: auditClient(ctx),
     sessionId,
     sessionType,
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== '' ? { project: ctx.scope.projectKey } : {},
+    ...(auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) === null ? {} : { project: auditProjectOf(ctx, hasSessionIdForAudit(ctx, sessionId)) }),
     action: ctx.action,
     outcome: 'succeeded',
     code: null,
@@ -1618,19 +1781,6 @@ function auditClient(ctx) {
   };
 }
 
-/** 本项目当前的活动串口会话 id（只读、只给审计用；没有就返回 `null`）。 */
-function activeSerialSessionId(ctx) {
-  const service = ctx.services.sessions;
-  if (service === null || typeof service?.findSerialSession !== 'function') return null;
-  try {
-    const session = service.findSerialSession({ scope: ctx.scope });
-    const id = session?.getInfo?.()?.id ?? session?.id;
-    return typeof id === 'string' && id.trim() !== '' ? id : null;
-  } catch {
-    return null;
-  }
-}
-
 /**
  * `ssh.open`（§4.4 D）：档案 / 托管密钥 / 直连四种请求走 `sshConnect.open` 这一条装配入口。
  *
@@ -1643,8 +1793,16 @@ async function runSshOpen(ctx) {
     return failure('ssh/terminal-open-failed', 'No SSH terminal service is available');
   }
   const { host, port, user, identityFile, password, profileId, managedKey, name, projectKey } = ctx.params;
-  // 项目级令牌永远以自己的项目为准（K3）；全局令牌（壳）允许请求显式选项目。
+  // 项目级令牌永远以自己的项目为准（K3）；全局/非 MCP 入口必须显式给出真实项目键（D9）。
   const requestedProjectKey = typeof projectKey === 'string' ? projectKey.trim() : '';
+  let effectiveProjectKey;
+  try {
+    effectiveProjectKey = ctx.scope.level === 'project'
+      ? ctx.scope.projectKey
+      : resolveProjectKey(requestedProjectKey);
+  } catch (error) {
+    return validationFailure(operationErrorMessage(error));
+  }
   const request = {
     ...host === undefined ? {} : { host },
     ...port === undefined ? {} : { port },
@@ -1655,10 +1813,12 @@ async function runSshOpen(ctx) {
     ...managedKey === undefined ? {} : { managedKey },
     ...name === undefined ? {} : { name },
     channel: channelOf(ctx.identity.kind),
-    scope: ctx.scope.level === 'project' || requestedProjectKey === ''
+    scope: ctx.scope.level === 'project'
       ? ctx.scope
-      : { ...ctx.scope, projectKey: requestedProjectKey },
+      : { ...ctx.scope, projectKey: effectiveProjectKey },
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
+    ...ctx.params.workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId: ctx.params.workspaceDevSessionId },
+    ...ctx.params.targetDeviceId === undefined ? {} : { targetDeviceId: ctx.params.targetDeviceId },
   };
   try {
     const session = await connect.open(request);
@@ -1678,7 +1838,7 @@ async function runSshOpen(ctx) {
  *   守卫命中即 `terminal/command-blocked`，一个字节都不进 PTY。项目令牌伪报 shell 也走这里。
  */
 async function runSshWrite(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.writeTerminalInput !== 'function') {
     return failure('ssh/terminal-write-failed', 'No SSH terminal service is available');
@@ -1710,7 +1870,7 @@ async function runSshWrite(ctx) {
     }
     // terminal/*（仲裁的 busy、守卫的 command-blocked）整族透传（§4.6 M2），
     // ssh/session 两族本来就在默认前缀清单里；守卫的 details（规则、提示）原样带出，
-    // 与 `host/ssh-tool.js` 的 `operationFailure` 同一口径。
+    // 与既有 `operationFailure` 同一口径。
     return failure(
       serviceErrorCode(error, 'ssh/terminal-write-failed'),
       operationErrorMessage(error),
@@ -1724,7 +1884,7 @@ async function runSshWrite(ctx) {
  * 退出码未知时 `exitCodeKnown:false` / `exitCode:null`。单飞由会话的 agent 租约保证。
  */
 async function runSshExec(ctx) {
-  const { sessionId, command } = ctx.params;
+  const { devSessionId: sessionId, command } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   const maxChars = ctx.params.maxChars ?? TIMEOUTS.SSH_EXEC_MAX_CHARS;
@@ -1774,7 +1934,7 @@ async function runSshExec(ctx) {
 
 /** `ssh.snapshot`（§4.4 D，M11/N14）：形状就是工具面的 `screenPayload`，`maxRows`/`maxChars` 透传。 */
 async function runSshSnapshot(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   if (typeof session.getScreenSnapshot !== 'function') {
@@ -1792,7 +1952,7 @@ async function runSshSnapshot(ctx) {
 
 /** `ssh.read`（§4.4 D）：`screen` 读可见屏幕，`transcript` 读行日志。 */
 async function runSshRead(ctx) {
-  const { sessionId, limit } = ctx.params;
+  const { devSessionId: sessionId, limit } = ctx.params;
   const mode = ctx.params.mode ?? 'screen';
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
@@ -1819,7 +1979,7 @@ async function runSshRead(ctx) {
 
 /** `ssh.wait`（§4.4 D）：等屏幕出现 `pattern`（正则）；到点是 `ssh/wait-timeout`，不是成功。 */
 async function runSshWait(ctx) {
-  const { sessionId, pattern } = ctx.params;
+  const { devSessionId: sessionId, pattern } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   const startedAt = ctx.now();
@@ -1847,7 +2007,7 @@ async function runSshWait(ctx) {
  * 人工侧走 `writeHuman`（人类恒赢）。键名走 `terminal-keys` 的既有词汇，不另造。
  */
 async function runSshInterrupt(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
   const agentSide = ctx.capabilities?.humanTerminalInput !== true;
@@ -1870,7 +2030,7 @@ async function runSshInterrupt(ctx) {
 
 /** `ssh.resize`（§4.4 D）：同尺寸无副作用（会话对象自己判）。 */
 function runSshResize(ctx) {
-  const { sessionId, cols, rows } = ctx.params;
+  const { devSessionId: sessionId, cols, rows } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.resizeTerminal !== 'function') {
     return failure('ssh/resize-failed', 'No SSH terminal service is available');
@@ -1893,10 +2053,12 @@ async function runLogsRead(ctx) {
   if (archive === null || typeof archive?.read !== 'function') {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
+  const project = explicitProjectKeyOf(ctx);
+  if (project.failure !== undefined) return project.failure;
   try {
     return ok(await archive.read({
-      projectKey: projectKeyOf(ctx),
-      sessionId: ctx.params.sessionId,
+      projectKey: project.projectKey,
+      sessionId: ctx.params.devSessionId,
       ...ctx.params.directoryName === undefined ? {} : { directoryName: ctx.params.directoryName },
       ...ctx.params.offsetBytes === undefined ? {} : { offsetBytes: ctx.params.offsetBytes },
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
@@ -1913,15 +2075,18 @@ async function runLogsRead(ctx) {
 }
 
 /**
- * `logs.prune`（§4.4 E，v4-D 写死）：作用域**永不为 global**——项目级令牌只能是绑定项目；
- * root 未给 `projectKey` 落 `uncategorized`。`pruneAllProjects()` 只由定时清理调用，不是本动作。
+ * `logs.prune`（§4.4 E）：作用域**永不为 global**——项目级令牌只能是绑定项目；
+ * root 未给 `projectKey` 也必须显式给出真实项目键（D9），不再落 `uncategorized`。
+ * `pruneAllProjects()` 只由定时清理调用，不是本动作。
  */
 async function runLogsPrune(ctx) {
   const archive = ctx.services.logs?.archive;
   if (archive === null || typeof archive?.prune !== 'function') {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
-  const projectKey = projectKeyOf(ctx);
+  const project = explicitProjectKeyOf(ctx);
+  if (project.failure !== undefined) return project.failure;
+  const { projectKey } = project;
   try {
     return ok(await archive.prune({
       projectKey,
@@ -1949,7 +2114,7 @@ async function runSshArchiveGet(ctx) {
   if (service === null || typeof service?.getSshTerminalArchive !== 'function') {
     return failure('ssh/archive-unavailable', 'No SSH terminal archive service is available');
   }
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   let archive;
   try {
     archive = await service.getSshTerminalArchive(sessionId);
@@ -1963,7 +2128,7 @@ async function runSshArchiveGet(ctx) {
 
 /** `ssh.archive.now`（§4.4 E，N16）：只写归档记录、**不关闭会话**；内容按当次屏幕重建。 */
 async function runSshArchiveNow(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const service = ctx.services.sessions;
   if (service === null || typeof service?.archiveSshTerminal !== 'function') {
     return failure('ssh/archive-unavailable', 'No SSH terminal archive service is available');
@@ -1980,46 +2145,6 @@ async function runSshArchiveNow(ctx) {
   } catch (error) {
     // 存档失败只认 ssh/ 一族：别的码是宿主自己的，报出来会误导成传输问题。
     return failure(serviceErrorCode(error, 'ssh/archive-failed', ERROR_CODE_FAMILIES.ssh), errorMessage(error));
-  }
-}
-
-/** `ssh.guard.get`（§4.4 F）：守卫快照原样。 */
-function runGuardGet(ctx) {
-  const guard = ctx.services.guard;
-  if (guard === null || typeof guard?.snapshot !== 'function') return failure('ssh/guard-unavailable', 'SSH 命令守卫不可用');
-  return ok({ guard: guard.snapshot() });
-}
-
-/** `ssh.guard.set`（§4.4 F）：整份覆盖，未给的类保持原值（`host/ssh-command-guard.js` 的 `update`）。 */
-function runGuardSet(ctx) {
-  const guard = ctx.services.guard;
-  if (guard === null || typeof guard?.update !== 'function') return failure('ssh/guard-unavailable', 'SSH 命令守卫不可用');
-  const patch = {};
-  if (ctx.params.enabled !== undefined) patch.enabled = ctx.params.enabled;
-  if (ctx.params.custom !== undefined) patch.custom = ctx.params.custom;
-  try {
-    return ok({ guard: guard.update(patch) });
-  } catch (error) {
-    return failure('ssh/guard-save-failed', errorMessage(error));
-  }
-}
-
-/**
- * 档案类动作的公共壳（§4.4 F）：服务缺席一个码、抛错一个包装、返回键一个形状。
- *
- * 形参就是"实参该传什么"：`ctx`、服务上的方法名、返回值包在哪个键下（`null` = 原样返回）。
- * 错误判据只有一个：`profileServiceErrorCode()` 的 `ssh/` 粗前缀 + 一处 fallback（陷阱一）。
- */
-async function profileCall(ctx, method, key) {
-  const service = ctx.services.profiles;
-  if (service === null || typeof service?.[method] !== 'function') {
-    return failure('ssh/profile-service-unavailable', 'SSH 档案服务不可用');
-  }
-  try {
-    const values = await service[method](profileValues(ctx));
-    return key === null ? ok(values) : ok({ [key]: values });
-  } catch (error) {
-    return profileFailure(error);
   }
 }
 
@@ -2116,14 +2241,18 @@ async function runHostStatusReport(ctx) {
     return validationFailure('sinceSeq 与 sinceCursor 只能给一个');
   }
   const sinceSeq = params.sinceSeq ?? params.sinceCursor ?? null;
+  const project = explicitProjectKeyOf(ctx);
+  if (project.failure !== undefined) return project.failure;
   try {
     const report = await evidence.report({
-      projectKey: projectKeyOf(ctx),
+      projectKey: project.projectKey,
       deviceIds: deviceIds.length > 0 ? deviceIds : null,
       from: fromMs,
       to: toMs,
       sinceSeq,
       now: ctx.now(),
+      verifyEvidence: params.verifyEvidence === true,
+      expectedFirmwareSha256: params.expectedFirmwareSha256 ?? null,
     });
     return ok(report);
   } catch (error) {
@@ -2134,8 +2263,8 @@ async function runHostStatusReport(ctx) {
 
 function runHostStatus(ctx) {
   const params = ctx.params ?? {};
-  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor']
-    .some((name) => params[name] !== undefined);
+  const reportRequested = ['deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor',
+    'verifyEvidence', 'expectedFirmwareSha256'].some((name) => params[name] !== undefined);
   if (reportRequested) return runHostStatusReport(ctx);
   const service = ctx.services.sessions;
   const listed = service !== null && typeof service?.listSessions === 'function'
@@ -2148,6 +2277,7 @@ function runHostStatus(ctx) {
       pid: Number.isInteger(reported?.pid) ? reported.pid : process.pid,
       startedAt: reported?.startedAt ?? null,
       protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
       version: typeof reported?.version === 'string' ? reported.version : null,
       shell: {
         attached: reported?.shell?.attached === true,
@@ -2180,6 +2310,47 @@ function runSessionsList(ctx) {
     return failure('session/list-failed', '会话服务不可用');
   }
   const sessions = service.listSessions({ scope: ctx.scope });
+  const active = withActive(service, ctx.scope, sessions);
+  if (ctx.params.groupByWorkspace === true) {
+    const groups = new Map();
+    for (const row of active) {
+      const workspaceId = row.workspaceDevSessionId ?? row.devSessionId ?? row.id;
+      if (!groups.has(workspaceId)) {
+        groups.set(workspaceId, {
+          devSessionId: workspaceId,
+          projectKey: row.projectKey ?? row.project ?? null,
+          targetDeviceId: row.targetDeviceId ?? null,
+          executionHostIds: [],
+          channels: [],
+          cards: [],
+        });
+      }
+      const group = groups.get(workspaceId);
+      if (row.targetDeviceId != null && group.targetDeviceId === null) group.targetDeviceId = row.targetDeviceId;
+      if (typeof row.executionHostId === 'string' && row.executionHostId !== ''
+        && !group.executionHostIds.includes(row.executionHostId)) {
+        group.executionHostIds.push(row.executionHostId);
+      }
+      group.channels.push({
+        channelId: row.channelId,
+        devSessionId: workspaceId,
+        source: row.source ?? row.sessionType,
+        role: row.sessionType,
+        endpointId: row.endpointId ?? null,
+        targetDeviceId: row.targetDeviceId ?? null,
+        executionHostId: row.executionHostId ?? null,
+        generation: row.generation ?? null,
+        state: row.state,
+        sessionId: row.id,
+      });
+      group.cards.push(row);
+    }
+    return ok({
+      projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
+      sessions: active,
+      workspaces: [...groups.values()],
+    });
+  }
   return ok({
     // 解析后真正用的键：项目级 = 绑定键，壳 global = null（不是"全机列表"的借口）。
     projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
@@ -2201,7 +2372,7 @@ function withActive(service, scope, sessions) {
 
 /** `sessions.get`（§4.4 B）：投影取自 `listSessions({scope})`，`stats` 按需附上。 */
 function runSessionsGet(ctx) {
-  const { sessionId } = ctx.params;
+  const { devSessionId: sessionId } = ctx.params;
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
   if (projection === null) return failure('session/not-found', `没有会话 ${sessionId}`);
   const value = { session: projection };
@@ -2217,8 +2388,10 @@ async function runLogsSessions(ctx) {
   if (archive === null || typeof archive?.listSessions !== 'function') {
     return failure('session/log-archive-unavailable', '日志归档不可用');
   }
+  const project = explicitProjectKeyOf(ctx);
+  if (project.failure !== undefined) return project.failure;
   try {
-    return ok({ sessions: await archive.listSessions({ projectKey: projectKeyOf(ctx) }) });
+    return ok({ sessions: await archive.listSessions({ projectKey: project.projectKey }) });
   } catch (error) {
     // 归档层的失败自带域码与 details：与 logs.read 同口径原样带出，不只留 cause。
     return failure(
@@ -2236,20 +2409,6 @@ function runLogsSettings(ctx) {
     return failure('session/log-archive-unavailable', '日志归档设置不可用');
   }
   return ok({ settings: { ...settings } });
-}
-
-/** `ssh.profiles.list`（§4.4 F，K2）：`{profiles, hostKeyChanges, hostKeyPolicy}` 原样。 */
-/** `ssh.profiles.list`（§4.4 F，K2）：`{profiles, hostKeyChanges, hostKeyPolicy}` 原样（异步服务，必须 await）。 */
-async function runProfilesList(ctx) {
-  const service = ctx.services.profiles;
-  if (service === null || typeof service?.list !== 'function') {
-    return failure('ssh/profile-service-unavailable', 'SSH 档案服务不可用');
-  }
-  try {
-    return ok(await service.list(profileValues(ctx)));
-  } catch (error) {
-    return profileFailure(error);
-  }
 }
 
 /* ─────────────────────────── 入口 ─────────────────────────── */
@@ -2346,6 +2505,12 @@ export function createActionDispatcher({
     signal: operation.signal,
     deadlineAt: operation.deadlineAt,
     cancelRequested: () => operation.cancelRequested === true,
+    recordAuthorization: (patch) => {
+      if (typeof operation.setAuthorization === 'function') operation.setAuthorization(patch);
+    },
+    recordBinding: (patch) => {
+      if (typeof operation.setBinding === 'function') operation.setBinding(patch);
+    },
   });
 
   /**
@@ -2425,6 +2590,18 @@ export function createActionDispatcher({
       }
     }
 
+    // ⑤c G4：高影响操作（烧录/擦除/复位、调试控制/连接）执行前确认审计可持久化；
+    // 写盘失败必须拒绝新操作，不能先动硬件再补审计。
+    if (highImpactActionOf(request.action, request.params) !== null) {
+      const auditProbe = ensureAuditWritable(services);
+      const auditReady = typeof auditProbe?.then === 'function' ? await auditProbe : auditProbe;
+      if (!auditReady) {
+        return failure(INTERNAL, '审计存储不可用，已拒绝高影响操作', {
+          details: { reason: 'audit-unavailable', action: request.action },
+        });
+      }
+    }
+
     // ⑥ 处理器：缺席不假装成功；抛出来的才是主机内部异常。
     //
     // 处理器返回的失败信封已经过 `serviceErrorCode()` 那一层包装（服务码如实透出），原样交回；
@@ -2439,6 +2616,17 @@ export function createActionDispatcher({
     const operationId = typeof source.operationId === 'string' && source.operationId !== ''
       ? source.operationId
       : null;
+    if (operationId !== null && !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(operationId)) {
+      return validationFailure('operationId 必须是不透明标识符（不含路径与空白）');
+    }
+    const operationMeta = operationMetaOf({
+      action: row.action,
+      params: request.params,
+      scope,
+      identity,
+      services,
+      requestId: operationId,
+    });
     const began = operationRegistry.begin({
       id: operationId,
       owner: operationOwnerOf(scope, identity),
@@ -2447,6 +2635,7 @@ export function createActionDispatcher({
       deadlineAt: operationDeadlineOf(source.deadlineAt, now, request.params),
       externalSignal: source.signal ?? null,
       policy: operationPolicyOf(row.action),
+      meta: operationMeta.meta,
     });
     if (began.kind === OPERATION_BEGIN.MISMATCH) {
       return failure(
@@ -2472,6 +2661,7 @@ export function createActionDispatcher({
       return began.result;
     }
     const operation = began.operation;
+    if (typeof operation.setPhase === 'function') operation.setPhase('executing');
 
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
@@ -2484,8 +2674,14 @@ export function createActionDispatcher({
       result = failure(INTERNAL, operationErrorMessage(error));
     }
     const finalResult = finalResultOf(operation, result);
-    operation.settle(finalResult);
-    return finalResult;
+    // G4：烧录/调试 Operation 的对外结果带唯一 Host operationId（已自带则不覆盖）。
+    const withOperationIdentity = (row.action === ACTION_NAMES.SERIAL[4] || DEBUG_BOUND.has(row.action))
+      && finalResult !== null && typeof finalResult === 'object'
+      && typeof finalResult.operationId !== 'string'
+      ? { ...finalResult, operationId: operation.id }
+      : finalResult;
+    operation.settle(withOperationIdentity);
+    return withOperationIdentity;
   }
 
   /** 公开动作面：登记表恰好是 `protocol.js` 的 41 个名字。 */
@@ -2546,6 +2742,10 @@ export function createActionDispatcher({
     internalActionFor: (action) => (INTERNAL_BOUND.has(action) ? INTERNAL_ACTION_PARAMS[action] : undefined),
     /** F2 诊断：进行中/保留终态/仍然挂着的计时器与外部信号监听（取消后应回零）。 */
     operationStats: (options) => operationRegistry.stats(options),
+    /** G4：按 operationId 读取 Operation 投影（字段/阶段/四轴结果）。 */
+    operationOf: (operationId) => (typeof operationRegistry.operationOf === 'function'
+      ? operationRegistry.operationOf(operationId)
+      : null),
   };
 }
 

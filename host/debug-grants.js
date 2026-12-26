@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path';
 
 export const DEBUG_GRANTS_FILENAME = 'debug-grants.json';
 export const GRANT_SCOPES = Object.freeze(['device']);
-export const GRANT_IMPACTS = Object.freeze(['read', 'control', 'connect', 'capture', 'reset', 'step', 'breakpoint', 'watchpoint', 'trace', 'experiment']);
+export const GRANT_IMPACTS = Object.freeze(['read', 'write', 'control', 'pause', 'reset', 'power', 'connect', 'capture', 'step', 'breakpoint', 'watchpoint', 'trace', 'experiment']);
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);

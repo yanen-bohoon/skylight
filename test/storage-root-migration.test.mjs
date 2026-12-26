@@ -1778,7 +1778,7 @@ test('integration: real createMainHost startup migrates legacy data before build
   assert.equal(existsSync(join(legacyRoot, 'logs')), false);
   assert.equal(host.logArchive.directory, join(newRoot, 'logs'), '真实 services 用的是迁移后的新日志根');
   assert.deepEqual(
-    await host.profiles.list({ projectKey: 'uncategorized' }),
+    await host.profiles.list({ projectKey: 'project-a' }),
     { profiles: [], hostKeyChanges: [], hostKeyPolicy: 'dev-auto' },
     '真实档案服务读的是迁移后的新 SSH 目录',
   );

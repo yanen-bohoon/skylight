@@ -64,18 +64,18 @@ async function withAuditDirectory(name, run) {
 
 /* ─────────────────────────── 公开/内部/壳动作面 ─────────────────────────── */
 
-test('device reads: 不进公开 41、不走 dispatchInternal，只经壳专用分派口可达', async () => {
+test('device reads: 不进公开 30、不走 dispatchInternal，只经壳专用分派口可达', async () => {
   const devices = makeDevices();
   const { dispatcher, call, callInternal, callShell } = actionHarness({ services: { devices } });
 
-  assert.equal(ACTION_LIST.length, 41, '公开动作仍是 41 个');
-  assert.equal(dispatcher.actions().length, 41);
+  assert.equal(ACTION_LIST.length, 30, '公开动作仍是 30 个');
+  assert.equal(dispatcher.actions().length, 30);
   assert.deepEqual(dispatcher.internalActions(), ['runs.create', 'runs.evidence']);
-  assert.deepEqual(dispatcher.shellActions(), ['devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure'], 'v1.3 起壳能力为只读设备投影与项目注册表；旧 D1/D4 调试入口已删除');
+  assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard'], '壳能力包含设备投影、项目注册表、端口目录、串口配置与明确的 SSH 只读能力；旧 11 个 RETIRED 入口已删除');
 
   const viaPublic = await call('devices.list', {});
   assert.equal(viaPublic.ok, false);
-  assert.equal(viaPublic.error.code, 'host/internal', '内部动作不在 /rpc 的 41 个动作里');
+  assert.equal(viaPublic.error.code, 'host/internal', '内部动作不在 /rpc 的 30 个动作里');
 
   // 阶段 4：devices.* 也从 dispatchInternal 撤出——唯一入口是壳专用分派口。
   const viaInternal = await callInternal('devices.list', {});
@@ -171,7 +171,7 @@ test('runs.create：落 runId/证据引用，并写一条 host-audit.json', asyn
 
     const created = await callInternal('runs.create', {
       deviceRefs: ['board-1'],
-      sessionId: 'serial-log-1',
+      devSessionId: 'serial-log-1',
       bootEpoch: 2,
       evidenceRefs: [
         { kind: 'log', sessionId: 'serial-log-1', offsetBytes: 128 },

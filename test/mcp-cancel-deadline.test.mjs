@@ -36,7 +36,7 @@ test('F2 mcp host-client: rpc carries an explicit deadline and maps expiry to th
 
   const result = await client.rpc(
     { url: 'http://127.0.0.1:1', token: 'project-token' },
-    'ports.list',
+    'shell.ports',
     {},
     { operationId: 'mcp-op-1', deadlineAt: Date.now() + 20 },
   );
@@ -56,7 +56,7 @@ test('F2 mcp host-client: a cancelled stdio call aborts fetch and reports the ca
 
   const pending = client.rpc(
     { url: 'http://127.0.0.1:1', token: 'project-token' },
-    'ports.list',
+    'shell.ports',
     {},
     { signal: controller.signal },
   );

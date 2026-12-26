@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { createHostServices } from '../app/services.mjs';
+import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostServer } from '../host/host-server.js';
@@ -28,6 +29,7 @@ import {
   parseBinaryPartitionTable,
 } from '../host/firmware-image.js';
 
+const ORIGINAL_SPAWN = cp.spawn;
 const PROJECT = 'C:/fake/project';
 const SCOPE = resolveScope({ level: 'project', projectKey: PROJECT });
 const ROOT_TOKEN = Buffer.alloc(32, 7).toString('base64url');
@@ -67,7 +69,6 @@ async function createFixture(t, { now = () => Date.now() } = {}) {
   let actualSha = null;
   let exitCode = 0;
 
-  const spawn = cp.spawn;
   cp.spawn = (command, args) => {
     calls.push(args.slice(2));
     const child = Object.assign(new EventEmitter(), {
@@ -124,22 +125,25 @@ async function createFixture(t, { now = () => Date.now() } = {}) {
   const url = `http://127.0.0.1:${serverPort}${protocol.ENDPOINTS.MCP}?${protocol.TOKEN_QUERY}=${encodeURIComponent(granted.token)}`;
   const rpcUrl = `http://127.0.0.1:${serverPort}${protocol.ENDPOINTS.RPC}`;
 
-  const call = async (name, params) => {
+  const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });
+  const call = async (name, params = {}) => {
+    const prepared = name === 'serial_flash' ? grantFixture.prepareFlashParams(params) : params;
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { project: PROJECT, ...params } } }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { project: PROJECT, ...prepared } } }),
     });
     const body = await response.json();
-    return body.result ? JSON.parse(body.result.content[0].text) : body;
+    return grantFixture.recordSession(body.result ? JSON.parse(body.result.content[0].text) : body);
   };
   const dispatch = async (params, token = ROOT_TOKEN) => {
+    const prepared = grantFixture.prepareFlashParams(params);
     const response = await fetch(rpcUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', [protocol.TOKEN_HEADER]: token },
-      body: JSON.stringify({ action: 'serial.flash', params: { ...params, projectKey: PROJECT }, client: { kind: 'mcp', pid: 4 } }),
+      body: JSON.stringify({ action: 'serial.flash', params: { ...prepared, projectKey: PROJECT }, client: { kind: 'mcp', pid: 4 } }),
     });
-    return response.json();
+    return grantFixture.recordSession(await response.json());
   };
   const save = (name, data) => {
     const full = path.join(dir, name);
@@ -171,11 +175,11 @@ async function createFixture(t, { now = () => Date.now() } = {}) {
   const writeBin = (buffer = IMAGE) => save('fw.bin', buffer);
   const closeAll = async () => {
     for (const session of root.sessions.listSessions({ scope: SCOPE })) {
-      await call('serial_close', { sessionId: session.id });
+      await call('serial_close', { devSessionId: session.id });
     }
   };
   t.after(async () => {
-    cp.spawn = spawn;
+    cp.spawn = ORIGINAL_SPAWN;
     syncBuiltinESMExports();
     await host.close();
     await root.dispose();
@@ -198,11 +202,16 @@ const CONFIG = { flash_mode: 'dio', flash_size: '4MB', flash_freq: '80m' };
 const rootSessions = (fixture) => fixture.root.sessions.listSessions({ scope: SCOPE });
 const row = (stableId = 'A', portPath = 'COM7') => ({ stableId, path: portPath, pnpId: stableId });
 
+async function openSession(fixture, { port = 'COM7', stableId = 'A' } = {}) {
+  const opened = await fixture.call('serial_open', { port, stableId, baudRate: 115200 });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.ok(opened.session?.id, JSON.stringify(opened));
+  return opened.session.id;
+}
+
 test('阻断 1：dryRun 所有入口统一转 plan，零传输/擦写/RTS/设备，executed:false', async (t) => {
   const fixture = await createFixture(t);
-  const opened = await fixture.call('serial_open', { stableId: 'A', portPath: 'COM7', baudRate: 115200 });
-  const sessionId = opened.value?.session?.id ?? opened.value?.session?.sessionId ?? opened.value?.sessionId ?? rootSessions(fixture)[0]?.id;
-  assert.ok(sessionId, JSON.stringify(opened));
+  const sessionId = await openSession(fixture);
   for (const args of [
     { action: 'flash', firmwarePath: fixture.writeBin(), offset: '0x10000' },
     { action: 'erase', firmwarePath: fixture.writeBin(), offset: '0x10000' },
@@ -211,7 +220,7 @@ test('阻断 1：dryRun 所有入口统一转 plan，零传输/擦写/RTS/设备
   ]) {
     const before = fixture.ts.length;
     fixture.resetCalls();
-    const result = await fixture.call('serial_flash', { sessionId, dryRun: true, ...args });
+    const result = await fixture.call('serial_flash', { devSessionId: sessionId, dryRun: true, ...args });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.executed, false);
     assert.equal(result.outcome, 'not-executed');
@@ -225,7 +234,7 @@ test('阻断 1：dryRun 所有入口统一转 plan，零传输/擦写/RTS/设备
   const elf = fixture.writeElf();
   const before = fixture.ts.length;
   fixture.resetCalls();
-  const elfDry = await fixture.call('serial_flash', { action: 'flash', sessionId, dryRun: true, firmwarePath: elf });
+  const elfDry = await fixture.call('serial_flash', { action: 'flash', devSessionId: sessionId, dryRun: true, firmwarePath: elf });
   assert.equal(elfDry.ok, true, JSON.stringify(elfDry));
   assert.equal(elfDry.executed, false);
   assert.equal(elfDry.outcome, 'not-executed');
@@ -242,18 +251,27 @@ test('阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默�
   const fixture = await createFixture(t);
   const start = 2_000_000_000;
   globalThis.__reworkStart = start;
+  fixture.setPorts([row('A', 'COM7')]);
+  const sessionId = await openSession(fixture);
+  const session = fixture.root.sessions.getSession(sessionId, { scope: SCOPE });
+  fixture.setPorts([]);
+  // 真实 setTimeout 留作让出 libuv 线程池 I/O 的把手（mock.timers 只接管后续全局调用）。
+  const realSetTimeout = globalThis.setTimeout;
   mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: start });
   try {
     const file = fixture.writeBin();
-    const args = { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: file, offset: '0x10000', waitForDeviceMs: 330000 };
-    fixture.setPorts([]);
+    await session.noteDeviceLost('deep-sleep');
+    const args = { action: 'flash', devSessionId: sessionId, firmwarePath: file, offset: '0x10000', waitForDeviceMs: 330000 };
     let result = null;
     const pending = fixture.root.flash.execute(args, { scope: SCOPE }).then((value) => { result = value; }, (error) => { result = { error }; });
     for (let index = 0; index < 3450 && result === null; index += 1) {
       const elapsed = Date.now() - start;
       fixture.setPorts(elapsed >= 300000 && elapsed < 303000 ? [row('A', 'COM9')] : []);
       mock.timers.tick(100);
-      for (let k = 0; k < 5; k += 1) await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      if (elapsed >= 300000 && elapsed < 303000) {
+        await new Promise((resolve) => realSetTimeout(resolve, 2));
+      }
     }
     await pending;
     assert.equal(result?.ok, true, JSON.stringify(result));
@@ -274,6 +292,7 @@ test('阻断 3：elf2image 主/子参数位置严格且保留构建参数，错�
   assert.equal(checkEsptoolArgvOrder(['--unknown-global', 'elf2image']).ok, false);
 
   const fixture = await createFixture(t);
+  const devSessionId = await openSession(fixture);
   fixture.writeCsv();
   fixture.writeBaseConfig();
   const elf = fixture.writeElf();
@@ -281,9 +300,8 @@ test('阻断 3：elf2image 主/子参数位置严格且保留构建参数，错�
   fixture.save('flash_project_args', '--flash_mode dio --flash_freq 80m --flash_size 4MB --elf-sha256-offset 0xb0\n0x8000 partition-table.bin\n0x10000 fw.bin\n');
   const cfg = JSON.parse(readFileSync(path.join(fixture.dir, 'flasher_args.json'), 'utf8'));
   fixture.save('flasher_args.json', JSON.stringify(cfg));
-  const result = await fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
+  const result = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf });
   assert.equal(result.ok, true, JSON.stringify(result));
-  await fixture.closeAll();
   const elfCall = fixture.calls.find((args) => args.includes('elf2image'));
   assert.ok(elfCall);
   assert.equal(elfCall.indexOf('--chip') < elfCall.indexOf('elf2image'), true);
@@ -298,7 +316,7 @@ test('阻断 3：elf2image 主/子参数位置严格且保留构建参数，错�
   fixture.save('flash_project_args', '--flash_mode dio --flash_size 4MB --flash_freq 80m --chip esp32s3\n0x8000 partition-table.bin\n0x10000 fw.bin\n');
   fixture.writeBaseConfig();
   fixture.resetCalls();
-  const bad = await fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
+  const bad = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf });
   assert.equal(bad.error?.code, 'flash/config-invalid');
   assert.equal(bad.executed, false);
   assert.equal(fixture.calls.length, 0);
@@ -314,7 +332,8 @@ test('阻断 4：可信清单绑定当前源 ELF 与构建参数；等待期间�
     sourceElfSha256: '1'.repeat(64),
   }));
   const before = fixture.calls.length;
-  const result = await fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
+  const devSessionId = await openSession(fixture);
+  const result = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'flash/firmware-mismatch');
   assert.equal(result.executed, false);
@@ -327,10 +346,18 @@ test('阻断 4：可信清单绑定当前源 ELF 与构建参数；等待期间�
   fixture.resetCalls();
   const bin = fixture.writeBin();
   fixture.setPorts([]);
-  const pending = fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: bin, offset: '0x10000', waitForDeviceMs: 4000 });
-  for (let i = 0; i < 100 && fixture.root.sessions.listSessions({ scope: SCOPE }).length === 0; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 12));
-  }
+  const binId = await openSession(fixture);
+  const binSession = fixture.root.sessions.getSession(binId, { scope: SCOPE });
+  const binWaiting = Promise.withResolvers();
+  const originalBinWait = binSession.waitForOnline.bind(binSession);
+  binSession.waitForOnline = async (...args) => {
+    binWaiting.resolve();
+    return originalBinWait(...args);
+  };
+  const pending = fixture.call('serial_flash', {
+    action: 'flash', devSessionId: binId, firmwarePath: bin, offset: '0x10000', waitForDeviceMs: 4000,
+  });
+  await binWaiting.promise;
   fixture.writeBin(Buffer.alloc(256, 88));
   fixture.setPorts([row('A', 'COM7')]);
   const binwait = await pending;
@@ -339,56 +366,78 @@ test('阻断 4：可信清单绑定当前源 ELF 与构建参数；等待期间�
   assert.equal(binwait.executed, false);
   assert.equal(fixture.writes.length, 0);
   assert.equal(fixture.getActualSha(), null);
+  await fixture.closeAll();
 
   // ELF 等待期间转换产物被替换：拒绝且零写
-  fixture.resetCalls();
-  fixture.setPorts([]);
-  const elfPending = fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
-  for (let i = 0; i < 100 && fixture.getArtifact() === null; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 12));
-  }
+  const elfFixture = await createFixture(t);
+  elfFixture.writeCsv();
+  elfFixture.writeBaseConfig();
+  const elfPath = elfFixture.writeElf();
+  elfFixture.setPorts([]);
+  const elfId = await openSession(elfFixture);
+  const elfSession = elfFixture.root.sessions.getSession(elfId, { scope: SCOPE });
+  const elfWaiting = Promise.withResolvers();
+  const originalElfWait = elfSession.waitForOnline.bind(elfSession);
+  elfSession.waitForOnline = async (...args) => {
+    elfWaiting.resolve();
+    return originalElfWait(...args);
+  };
+  const elfPending = elfFixture.call('serial_flash', {
+    action: 'flash', devSessionId: elfId, firmwarePath: elfPath, waitForDeviceMs: 4000,
+  });
+  await elfWaiting.promise;
+  const artifact = elfFixture.getArtifact();
+  assert.notEqual(artifact, null);
   const replaced = Buffer.alloc(256, 88);
   replaced[0] = APP_IMAGE_MAGIC;
-  writeFileSync(fixture.getArtifact(), replaced);
-  fixture.setPorts([row('A', 'COM7')]);
+  writeFileSync(artifact, replaced);
+  elfFixture.setPorts([row('A', 'COM7')]);
   const elfwait = await elfPending;
   assert.equal(elfwait.ok, false);
   assert.equal(elfwait.error.code, 'flash/firmware-mismatch');
   assert.equal(elfwait.executed, false);
-  assert.equal(fixture.writes.length, 0);
-  await fixture.closeAll();
+  assert.equal(elfFixture.writes.length, 0);
+  await elfFixture.closeAll();
 });
 
-test('阻断 5：sessionId 与调用方目标标识冲突执行前拒绝，零探测/进程/设备', async (t) => {
+test('阻断 5：显式 devSessionId 与 portPath/legacy stableId 冲突执行前拒绝，零探测/进程/设备', async (t) => {
   const fixture = await createFixture(t);
   fixture.setPorts([row('A', 'COM7')]);
-  const opened = await fixture.call('serial_open', { stableId: 'A', portPath: 'COM7', baudRate: 115200 });
-  const sessionId = opened.value?.session?.id ?? opened.value?.session?.sessionId ?? opened.value?.sessionId ?? rootSessions(fixture)[0]?.id;
-  assert.ok(sessionId, JSON.stringify(opened));
+  const devSessionId = await openSession(fixture);
+  fixture.setPorts([row('A', 'COM9')]);
   fixture.resetCalls();
-  const result = await fixture.call('serial_flash', {
-    action: 'flash', sessionId, stableId: 'B', portPath: 'COM7',
+  const conflict = await fixture.call('serial_flash', {
+    action: 'flash', devSessionId, portPath: 'COM9',
     firmwarePath: fixture.writeBin(), offset: '0x10000',
   });
-  assert.equal(result.ok, false);
-  assert.ok(['device/ambiguous', 'flash/invalid-plan'].includes(result.error.code), JSON.stringify(result));
-  assert.equal(result.executed, false);
+  assert.equal(conflict.ok, false);
+  assert.equal(conflict.error.code, 'flash/port-mismatch');
+  assert.equal(conflict.executed, false);
+
+  const legacy = await fixture.call('serial_flash', {
+    action: 'flash', devSessionId, stableId: 'B', portPath: 'COM7',
+    firmwarePath: fixture.writeBin(), offset: '0x10000',
+  });
+  assert.equal(legacy.ok, false);
+  assert.equal(legacy.error.code, 'flash/invalid-plan');
+  assert.match(legacy.error.message, /devSessionId/);
+  assert.equal(legacy.executed, false);
   assert.equal(fixture.calls.length, 0);
   assert.equal(fixture.writes.length, 0);
 });
 
 test('阻断 6：芯片冲突早于转换进程；二进制分区表 MD5/字段、应用分区 64KiB 对齐与隐式偏移、BIN 范围校验', async (t) => {
   const fixture = await createFixture(t);
+  const devSessionId = await openSession(fixture);
   const elf = fixture.writeElf();
   fixture.writeCsv();
   fixture.writeBaseConfig();
 
   // 芯片冲突 → 零 elf2image 进程
-  const chip = await fixture.call('serial_flash', { action: 'flash', firmwarePath: elf, expectedChip: 'esp32c3' });
+  const chip = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf, expectedChip: 'esp32c3' });
   assert.equal(chip.error?.code, 'flash/chip-mismatch');
   assert.equal(chip.executed, false);
   assert.equal(fixture.calls.length, 0);
-  await fixture.closeAll();
 
   // 二进制分区表解析：合法 MD5 通过，损坏 MD5 拒绝
   const validTable = fixture.writeBinaryTable();
@@ -396,30 +445,28 @@ test('阻断 6：芯片冲突早于转换进程；二进制分区表 MD5/字段�
   const badTable = fixture.writeBinaryTable({ md5Corrupt: true });
   assert.equal(parseBinaryPartitionTable(readFileSync(badTable)).ok, false);
   fixture.writeBaseConfig('partition-table.bin');
-  const md5Result = await fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
+  const md5Result = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf });
   assert.equal(md5Result.error?.code, 'flash/partition-invalid');
   assert.equal(fixture.calls.length, 0);
-  await fixture.closeAll();
 
   // 显式 app 偏移未按 64 KiB 对齐 → 第一级拒绝
   fixture.writeCsv('# Name,Type,SubType,Offset,Size,Flags\nnvs,data,nvs,0x9000,0x6000,\nfactory,app,factory,0x11000,1M,\n');
   fixture.writeBaseConfig();
-  const unaligned = await fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
+  const unaligned = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf });
   assert.equal(unaligned.error?.code, 'flash/partition-invalid');
   assert.equal(fixture.calls.length, 0);
 
   // 隐式 app 偏移：按 64 KiB 对齐到 0x10000 并成功写入
   fixture.writeCsv('# Name,Type,SubType,Offset,Size,Flags\nnvs,data,nvs,0x9000,0x6000,\nfactory,app,factory,,1M,\n');
-  const implicit = await fixture.call('serial_flash', { action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elf });
+  const implicit = await fixture.call('serial_flash', { action: 'flash', devSessionId, firmwarePath: elf });
   assert.equal(implicit.ok, true, JSON.stringify(implicit));
   assert.equal(implicit.plan.offset, '0x10000');
   assert.equal(fixture.getActualSha(), hash(IMAGE));
-  await fixture.closeAll();
 
   // 独立 BIN 32 位/芯片 Flash 范围校验先于写命令
   fixture.resetCalls();
   const range = await fixture.call('serial_flash', {
-    action: 'flash', firmwarePath: fixture.writeBin(), offset: '0xfffffff0',
+    action: 'flash', devSessionId, firmwarePath: fixture.writeBin(), offset: '0xfffffff0',
   });
   assert.equal(range.error?.code, 'flash/invalid-plan');
   assert.equal(range.executed, false);
@@ -429,8 +476,9 @@ test('阻断 6：芯片冲突早于转换进程；二进制分区表 MD5/字段�
 
 test('非阻断项：verify:false 省略 --verify，不再传无效 --no-verify', async (t) => {
   const fixture = await createFixture(t);
+  const devSessionId = await openSession(fixture);
   const result = await fixture.call('serial_flash', {
-    action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: fixture.writeBin(), offset: '0x10000', verify: false,
+    action: 'flash', devSessionId, firmwarePath: fixture.writeBin(), offset: '0x10000', verify: false,
   });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.verification, 'skipped');

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from '../host/stream-paths.js';
+import { CHANNEL_STREAM_PATH } from '../host/stream-paths.js';
 
 /**
  * 共享的流路径只许有一个来源（`host/stream-paths.js`）。Host 源码或开发脚本任何
@@ -11,7 +11,7 @@ import { SERIAL_LOG_STREAM_PATH, SSH_TERMINAL_STREAM_PATH } from '../host/stream
  */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SOURCE = 'host/stream-paths.js';
-const STREAM_PATH_LITERAL = /\/serialLog\/(?:ssh\/terminal\/)?stream/g;
+const STREAM_PATH_LITERAL = /\/serialLog\/(?:ssh\/terminal\/)?stream|\/channel\/stream/g;
 
 function listSource(dir) {
   const found = [];
@@ -36,9 +36,10 @@ test('流路径字面量只出现在 host/stream-paths.js', () => {
   assert.deepEqual(offenders, [], `流路径只能从 ${SOURCE} import；再写一份就是第二条地址`);
 });
 
-test('Host 两个流模块导出的路径就是共享常量', async () => {
-  const serial = await import('../host/stream.js');
-  const ssh = await import('../host/ssh-terminal-stream.js');
-  assert.equal(serial.SERIAL_LOG_STREAM_PATH, SERIAL_LOG_STREAM_PATH);
-  assert.equal(ssh.SSH_TERMINAL_STREAM_PATH, SSH_TERMINAL_STREAM_PATH);
+test('Host 统一流模块导出的路径就是共享常量（旧第二条流模块已删除）', async () => {
+  const stream = await import('../host/stream.js');
+  assert.equal(stream.CHANNEL_STREAM_PATH, CHANNEL_STREAM_PATH);
+  assert.equal(typeof stream.registerChannelStream, 'function');
+  assert.equal(typeof stream.registerSerialLogStream, 'undefined');
+  await assert.rejects(() => import('../host/ssh-terminal-stream.js'), /Cannot find module|ERR_MODULE_NOT_FOUND/);
 });

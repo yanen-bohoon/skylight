@@ -18,7 +18,7 @@ import {
   STOP_BITS_VALUES,
   parseSerialConfigureOptions,
 } from './serial-open-options.js';
-import { presenceOf, publicStateOf } from './session-state.js';
+import { channelAxesOf, channelStateOf, interfacePresenceOf } from './session-state.js';
 import {
   hostIsoTime,
   isPresenceEventType,
@@ -257,9 +257,11 @@ export class SerialSession {
   #statsLastBytes = 0;
   #statsLastLines = 0;
   #stableId = null;
-  // 单调递增的会话代次：每次释放/重连/挂起/关闭都 +1，供异步恢复步骤与
-  // 外部调用校验「还是不是同一个物理连接」。
+  // 单调递增的会话代次：每次释放/成功重连/挂起/关闭都 +1，供异步恢复步骤与
+  // 外部调用校验「还是不是同一个物理连接」；失败的探测/重连尝试不推进代次。
   #generation = 0;
+  // 当前 transport 回调钉住的代次 pin；transport.open() 成功推进代次时同步更新。
+  #transportPin = null;
   // 单调递增的传输打开尝试序号：初开重试、重连重试与恢复每次真实尝试 transport.open() 都 +1，
   // 供证据层区分同一代次内失败尝试与成功尝试的窗口行（失败尝试不得泄漏进最终会话）。
   #attempt = 0;
@@ -405,6 +407,11 @@ export class SerialSession {
     return this.#generation;
   }
 
+  /** 独立状态轴（Channel.state / reachability / interfacePresence），不合成 connected 布尔。 */
+  getChannelAxes() {
+    return { ...channelAxesOf('serial', this.#state), generation: this.#generation };
+  }
+
   /** 当前/最近一次传输打开尝试序号（每次 transport.open() 尝试递增，初开重试亦区分）。 */
   getAttempt() {
     return this.#attempt;
@@ -488,10 +495,47 @@ export class SerialSession {
   }
 
   /**
-   * 第三阶段：按行游标查该行在原始 RX 字节流中的起始字节偏移（EvidenceRef.rawByteOffset）。
+   * 归档行记录：`{offsetBytes, length, sha256}`（evidenceRef log 形状）。
+   * 写入器未挂接或该行未落入写入器时返回 null；不抛错、不触发 IO。
+   */
+  getLineArchiveRecord(lineCursor) {
+    if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.recordOfLine !== 'function') {
+      return null;
+    }
+    try {
+      const record = persister.recordOfLine(lineCursor);
+      if (record === null || typeof record !== 'object') return null;
+      if (!Number.isInteger(record.offsetBytes) || record.offsetBytes < 0) return null;
+      if (!Number.isInteger(record.length) || record.length < 0) return null;
+      return {
+        offsetBytes: record.offsetBytes,
+        length: record.length,
+        sha256: typeof record.sha256 === 'string' ? record.sha256 : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 当前行归档的末尾字节偏移（gap/结束 evidenceRef 用）；无写入器返回 null。 */
+  getLineEndOffset() {
+    const persister = this.#linePersister;
+    if (persister === null || typeof persister.endOffset !== 'function') return null;
+    try {
+      const value = persister.endOffset();
+      return Number.isInteger(value) && value >= 0 ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 第三阶段：按行游标查该行在原始 RX 字节流中的起始字节偏移（raw evidenceRef.byteOffset）。
    * 在行组装源头记录，含跨帧断行/多字节 UTF-8 的精确字节位置；找不到返回 null。
    */
-  getLineRawByteOffset(lineCursor) {
+  getLineRawOffset(lineCursor) {
     if (!Number.isInteger(lineCursor) || lineCursor < 1) return null;
     return this.#lineStreamOffsets.get(lineCursor) ?? null;
   }
@@ -513,6 +557,27 @@ export class SerialSession {
       throw new TypeError('raw persister must provide append()');
     }
     this.#rawPersister = persister;
+  }
+
+  /**
+   * raw evidence 查询：按逻辑 RX 流偏移与长度取 `{byteOffset, length, sha256}`。
+   * 未挂接、不可用或区间不在有界证据环内时返回 null（宁可无证据也不给错摘要）。
+   */
+  getRawEvidence(streamOffset, length) {
+    if (!Number.isInteger(streamOffset) || streamOffset < 0) return null;
+    if (!Number.isInteger(length) || length < 0) return null;
+    const persister = this.#rawPersister;
+    if (persister === null || typeof persister.evidenceAt !== 'function') return null;
+    try {
+      const value = persister.evidenceAt(streamOffset, length);
+      if (value === null || typeof value !== 'object') return null;
+      if (!Number.isInteger(value.byteOffset) || value.byteOffset < 0) return null;
+      if (!Number.isInteger(value.length) || value.length < 0) return null;
+      if (typeof value.sha256 !== 'string' || value.sha256 === '') return null;
+      return { byteOffset: value.byteOffset, length: value.length, sha256: value.sha256 };
+    } catch {
+      return null;
+    }
   }
 
   /**
@@ -1307,6 +1372,10 @@ export class SerialSession {
     this.#manualClose = true;
     this.#closing = true;
     this.#suspendedForFlash = false;
+    // 先把未换行的尾巴行与已缓冲的增量 data 帧按旧代次冲刷，再推进 generation：
+    // close 前到达的 boot 行等不能以 authority+1 落盘并被证据层 future 门丢弃。
+    this.#flush();
+    this.#flushDataFrame();
     this.#generation += 1;
     this.#reconnectGeneration += 1;
     this.#cancelReconnect();
@@ -1319,7 +1388,6 @@ export class SerialSession {
       return;
     }
 
-    this.#flush();
     const closingGeneration = this.#generation;
     try {
       await this.#releaseTransport();
@@ -1529,7 +1597,7 @@ export class SerialSession {
         timeout: true,
         elapsedMs: Math.max(0, Date.now() - startedAt),
         state: this.#state,
-        presence: presenceOf('serial', this.#state),
+        presence: interfacePresenceOf('serial', this.#state),
         session: this.#presenceSession(),
       }),
     });
@@ -1617,7 +1685,7 @@ export class SerialSession {
         timeout: true,
         elapsedMs: Math.max(0, Date.now() - startedAt),
         state: this.#state,
-        presence: presenceOf('serial', this.#state),
+        presence: interfacePresenceOf('serial', this.#state),
         session: this.#presenceSession(),
         gaps: this.#lineGapsFor(baseline),
       }),
@@ -1753,8 +1821,8 @@ export class SerialSession {
     return {
       id: info?.id ?? this.id,
       path: typeof info?.path === 'string' ? info.path : (typeof this.path === 'string' ? this.path : ''),
-      state: publicStateOf('serial', this.#state),
-      presence: presenceOf('serial', this.#state),
+      state: channelStateOf('serial', this.#state),
+      presence: interfacePresenceOf('serial', this.#state),
     };
   }
 
@@ -1834,18 +1902,32 @@ export class SerialSession {
   }
 
   #attachTransport(transport) {
+    // 异步传输回调必须钉在 attach 当时的 generation：旧连接/旧代次迟到的 data/error/close
+    // 一律丢弃，不能更新新代次的缓冲、presence 或状态迁移（RFC §2.3.2）。
+    // 连接成功建立时同一 transport 会推进代次（#adoptConnectionGeneration），因此钉住的
+    // 代次放在可变 pin 上，随当前 transport 同步；旧 transport 的 pin 永不更新。
+    const pin = { generation: this.#generation };
+    this.#transportPin = pin;
+    const current = () => this.#transport === transport && pin.generation === this.#generation;
     if (typeof transport.onData === 'function') {
-      this.#transportUnsubscribers.push(transport.onData((chunk) => this.#handleData(chunk)));
+      this.#transportUnsubscribers.push(transport.onData((chunk) => {
+        if (current()) this.#handleData(chunk);
+      }));
     }
     if (typeof transport.onError === 'function') {
-      this.#transportUnsubscribers.push(transport.onError((error) => this.#handleError(error)));
+      this.#transportUnsubscribers.push(transport.onError((error) => {
+        if (current()) this.#handleError(error);
+      }));
     }
     if (typeof transport.onClose === 'function') {
-      this.#transportUnsubscribers.push(transport.onClose(() => this.#handleClose()));
+      this.#transportUnsubscribers.push(transport.onClose(() => {
+        if (current()) this.#handleClose();
+      }));
     }
   }
 
   #detachTransport() {
+    this.#transportPin = null;
     for (const unsubscribe of this.#transportUnsubscribers.splice(0)) {
       try {
         unsubscribe?.();
@@ -1985,13 +2067,16 @@ export class SerialSession {
     if (this.#manualClose || this.#closing || this.#suspendedForFlash) return;
     this.#lastLossCause = 'transport-closed';
 
+    // 掉线前已到达的行/未换行尾巴先按旧代次落盘并冲刷，再推进 generation 与发离线帧；
+    // 否则这些行会带 authority+1 被证据层 future 门丢弃。
+    this.#flush();
+    this.#flushDataFrame();
     this.#generation += 1;
     this.#reconnectGeneration += 1;
     const generation = this.#reconnectGeneration;
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    this.#flush();
 
     const transport = this.#transport;
     this.#transport = null;
@@ -2063,6 +2148,12 @@ export class SerialSession {
     }
   }
 
+  #adoptConnectionGeneration() {
+    this.#generation += 1;
+    if (this.#transportPin !== null) this.#transportPin.generation = this.#generation;
+    return this.#generation;
+  }
+
   #isPresenceCurrent(generation) {
     return generation === this.#reconnectGeneration
       && !this.#manualClose
@@ -2107,9 +2198,9 @@ export class SerialSession {
       return;
     }
 
-    // Count only real connection attempts, not the discovery scans.
-    // A new generation starts on every successful transport open.
-    this.#generation += 1;
+    // 探测尝试不是连接代次推进：失败探测不改变 session/Channel generation，
+    // 避免会话内部代次与注册表权威代次各涨各的（close 代次因此失配）。
+    // 只有 open+setSignals 均成功（#setState('connected') 前的真实新连接）才推进 #generation。
     this.#attempt += 1;
     this.#reconnectAttempt += 1;
     const previousPath = this.path;
@@ -2140,13 +2231,17 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return;
       }
+      const openedGeneration = this.#generation;
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
-      if (!this.#isPresenceCurrent(generation)) {
+      if (!this.#isPresenceCurrent(generation) || openedGeneration !== this.#generation) {
         await this.#discardTransport(transport);
         return;
       }
+      // 新连接真正建立（open+setSignals 均成功）才推进代次，并同步传输回调钉住的代次，
+      // 紧接的 connected 状态帧把同一代次同步到注册表；失败尝试不改变 generation。
+      this.#adoptConnectionGeneration();
       this.#markSeen();
       this.#offlineSince = null;
       this.#lossAnnounced = false;
@@ -2330,7 +2425,6 @@ export class SerialSession {
       return { ok: false, unresolved: true };
     }
 
-    this.#generation += 1;
     this.#attempt += 1;
     this.path = resolved.path;
     if (!keepBaudRate && Number.isInteger(resolved.baudRate) && resolved.baudRate > 0) {
@@ -2351,13 +2445,15 @@ export class SerialSession {
         await this.#discardTransport(transport);
         return { ok: false, stale: true };
       }
+      const openedGeneration = this.#generation;
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
-      if (!this.#isReconnectCurrent(generation)) {
+      if (!this.#isReconnectCurrent(generation) || openedGeneration !== this.#generation) {
         await this.#discardTransport(transport);
         return { ok: false, stale: true };
       }
+      this.#adoptConnectionGeneration();
       this.#setState('connected');
       return { ok: true };
     } catch (error) {
@@ -2627,6 +2723,7 @@ export class SerialSession {
     // Additive presence metadata so the panel can show the migrated path,
     // offline duration, and reconnect attempts without another RPC.
     frame.path = this.path;
+    frame.generation = this.#generation;
     frame.lastSeen = this.#lastSeen;
     frame.offlineSince = this.#offlineSince;
     frame.reconnectAttempt = this.#reconnectAttempt;

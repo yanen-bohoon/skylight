@@ -43,15 +43,14 @@ jobs:
         run: |
           set -euo pipefail
           required=(
-            test/encoding.test.mjs
-            test/manifest.test.mjs
-            test/client-registry.test.mjs
-            test/host-lock.test.mjs
-            test/device-lifecycle-rework.test.mjs
+            test/g5-mcp-dispatch-contract.test.mjs
             test/mcp-proxy.test.mjs
             test/mcp-face.test.mjs
-            test/debug-five-tools.test.mjs
+            test/debug-control-schema.test.mjs
+            test/g5-workspace-session.test.mjs
+            test/devsession-g1.test.mjs
             test/project-isolation.test.mjs
+            test/g3-channel-archive.test.mjs
             test/device-lifecycle-stage2.test.mjs
             test/device-lifecycle-stage3.test.mjs
             test/flash-tool.test.mjs
@@ -76,6 +75,9 @@ jobs:
             test/ssh-terminal-service.test.mjs
             test/ssh-terminal-session.test.mjs
             test/ssh-terminal-stream.test.mjs
+            test/g4-control-authorization.test.mjs
+            test/g4-rework-boundaries.test.mjs
+            test/g5-evidence-and-writers.test.mjs
             test/host-audit.test.mjs
             test/host-migration.test.mjs
             test/storage-root-migration.test.mjs
@@ -96,13 +98,14 @@ jobs:
         run: |
           set -euo pipefail
           node --test --test-isolation=none \
-            test/client-registry.test.mjs \
-            test/host-lock.test.mjs \
-            test/device-lifecycle-rework.test.mjs \
+            test/g5-mcp-dispatch-contract.test.mjs \
             test/mcp-proxy.test.mjs \
             test/mcp-face.test.mjs \
-            test/debug-five-tools.test.mjs \
+            test/debug-control-schema.test.mjs \
+            test/g5-workspace-session.test.mjs \
+            test/devsession-g1.test.mjs \
             test/project-isolation.test.mjs \
+            test/g3-channel-archive.test.mjs \
             test/device-lifecycle-stage2.test.mjs \
             test/device-lifecycle-stage3.test.mjs \
             test/flash-tool.test.mjs \
@@ -127,6 +130,9 @@ jobs:
             test/ssh-terminal-service.test.mjs \
             test/ssh-terminal-session.test.mjs \
             test/ssh-terminal-stream.test.mjs \
+            test/g4-control-authorization.test.mjs \
+            test/g4-rework-boundaries.test.mjs \
+            test/g5-evidence-and-writers.test.mjs \
             test/host-audit.test.mjs \
             test/host-migration.test.mjs \
             test/storage-root-migration.test.mjs

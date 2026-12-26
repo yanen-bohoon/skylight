@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { failure } from '../host/operation-result.js';
-import { PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
+import { DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { probeHostHealth } from './announce.mjs';
 
 /**
@@ -25,7 +25,9 @@ export async function readDiscovery(discoveryFile, { attempts = 2, sleep = sleep
       const parsed = JSON.parse(await readFile(discoveryFile, 'utf8'));
       if (parsed !== null && typeof parsed === 'object' && parsed.v === 1
         && typeof parsed.url === 'string' && parsed.url !== ''
-        && typeof parsed.token === 'string' && parsed.token !== '') {
+        && typeof parsed.token === 'string' && parsed.token !== ''
+        && parsed.protocol === PROTOCOL_VERSION
+        && parsed.devSessionModelVersion === DEV_SESSION_MODEL_VERSION) {
         return parsed;
       }
     } catch {
@@ -73,6 +75,7 @@ export async function waitForHost({
   readDiscoveryFile = readDiscovery,
   sleep = sleepOf,
   protocol = PROTOCOL_VERSION,
+  devSessionModelVersion = DEV_SESSION_MODEL_VERSION,
 } = {}) {
   const running = hello?.state === 'running' && Number.isInteger(hello?.pid);
   if (!running) {
@@ -82,6 +85,16 @@ export async function waitForHost({
     return failure('host/protocol-mismatch', `主机 protocol 是 ${hello.protocol}，启动器要 ${protocol}`, {
       details: { reason: 'protocol-mismatch', protocol: hello.protocol, expected: protocol },
     });
+  }
+  if (hello.devSessionModelVersion !== devSessionModelVersion) {
+    return failure('host/protocol-mismatch',
+      `主机 devSessionModelVersion 是 ${hello.devSessionModelVersion}，启动器要 ${devSessionModelVersion}`, {
+        details: {
+          reason: 'dev-session-model-mismatch',
+          devSessionModelVersion: hello.devSessionModelVersion,
+          expected: devSessionModelVersion,
+        },
+      });
   }
   const probe = url === undefined || url === '' ? { state: 'unknown' } : await probeHealth(url);
   if (probe.state !== 'alive' || probe.pid !== hello.pid) {

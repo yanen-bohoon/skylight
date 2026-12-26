@@ -229,7 +229,7 @@ test('composition: createHostServices merges session/SSH legacy keys and persist
   const services = createHostServices({ dataDir, logsDir, now: () => 42, warn: () => {} });
   try {
     const legacy = await services.projects.list();
-    assert.deepEqual(legacy.map((entry) => entry.key).sort(), ['legacy-archive', 'legacy-ssh']);
+    assert.deepEqual(legacy.map((entry) => entry.key).sort(), ['legacy-ssh'], '旧 terminal-archives.json 已不再读取（D4 删除）');
     const created = await services.projects.create({ name: 'Embedded A', folders: ['C:\\Work\\EmbA'] });
     assert.equal(created.key, 'embedded-a');
     assert.equal(JSON.parse(await readFile(path.join(dataDir, 'projects.json'), 'utf8')).projects['embedded-a'].name, 'Embedded A');

@@ -127,7 +127,7 @@ test('P0-1 烧录只认可信项目作用域与显式 sessionId，exec 顶层 pr
   const scopeB = scopeOf(PROJECT_B);
 
   // 顶层 projectKey 伪造为 B：仍按令牌作用域 A 解析，烧到 A 的 COM1。
-  const ok = await tool.execute({ action: 'erase', sessionId: idA }, { scope: scopeA, projectKey: PROJECT_B });
+  const ok = await tool.execute({ action: 'erase', devSessionId: idA }, { scope: scopeA, projectKey: PROJECT_B });
   assert.equal(ok.ok, true, JSON.stringify(ok.error));
   assert.equal(ok.port, 'COM1');
   assert.equal(ok.sessionId, idA);
@@ -136,7 +136,7 @@ test('P0-1 烧录只认可信项目作用域与显式 sessionId，exec 顶层 pr
 
   // 跨项目 id：在启动任何进程前拒绝。
   calls.length = 0;
-  const cross = await tool.execute({ action: 'erase', sessionId: idB }, { scope: scopeA });
+  const cross = await tool.execute({ action: 'erase', devSessionId: idB }, { scope: scopeA });
   assert.equal(cross.ok, false);
   assert.equal(cross.error.code, 'session/not-found');
   assert.equal(calls.length, 0, '跨项目目标不得启动 esptool');
@@ -148,13 +148,13 @@ test('P0-1 烧录只认可信项目作用域与显式 sessionId，exec 顶层 pr
   assert.equal(calls.length, 0);
 
   // 端口与显式会话不一致：启动前拒绝。
-  const mismatch = await tool.execute({ action: 'erase', sessionId: idA, portPath: 'COM2' }, { scope: scopeA });
+  const mismatch = await tool.execute({ action: 'erase', devSessionId: idA, portPath: 'COM2' }, { scope: scopeA });
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.error.code, 'flash/port-mismatch');
   assert.equal(calls.length, 0);
 
   // 参数携带作用域字段：拒绝。
-  const spoof = await tool.execute({ action: 'erase', sessionId: idA, projectKey: PROJECT_B }, { scope: scopeA });
+  const spoof = await tool.execute({ action: 'erase', devSessionId: idA, projectKey: PROJECT_B }, { scope: scopeA });
   assert.equal(spoof.ok, false);
   assert.equal(spoof.error.code, 'flash/invalid-plan');
   assert.equal(calls.length, 0);
@@ -167,7 +167,7 @@ test('P0-1 全局/会话级作用域不能直接烧录', async () => {
   const a = await service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A });
   const calls = [];
   const tool = flashToolFor(service, calls);
-  const result = await tool.execute({ action: 'erase', sessionId: a.getInfo().id }, { scope: GLOBAL });
+  const result = await tool.execute({ action: 'erase', devSessionId: a.getInfo().id }, { scope: GLOBAL });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'session/scope-required');
   assert.equal(calls.length, 0);
@@ -185,11 +185,11 @@ test('P0-2 等待期间设备迁移到 COM9：erase 跟随同一强身份，不�
   });
   const idA = a.getInfo().id;
   assert.equal(a.getState(), 'waiting-device');
-  await service.open({ path: 'COM2', stableId: 'USB\\VID_303A&PID_1001\\B', baudRate: 115200 });
+  await service.open({ path: 'COM2', stableId: 'USB\\VID_303A&PID_1001\\B', baudRate: 115200, projectKey: PROJECT_B });
   const calls = [];
   const tool = flashToolFor(service, calls);
 
-  const pending = tool.execute({ action: 'erase', sessionId: idA, waitForDeviceMs: 1000 }, { scope: scopeOf(PROJECT_A) });
+  const pending = tool.execute({ action: 'erase', devSessionId: idA, waitForDeviceMs: 1000 }, { scope: scopeOf(PROJECT_A) });
   await settle(25);
   state.ports = [
     { path: 'COM2', stableId: 'USB\\VID_303A&PID_1001\\B' },
@@ -228,7 +228,7 @@ test('P0-2 芯片探测后同一端口换成另一台设备：中止擦除，不
   });
 
   const result = await tool.execute({
-    action: 'erase', sessionId: id, expectedChip: 'esp32-s3',
+    action: 'erase', devSessionId: id, expectedChip: 'esp32-s3',
   }, { scope: scopeOf(PROJECT_A) });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -244,12 +244,13 @@ test('P0-2 烧录窗口内同一路径出现新身份：identity() 立刻作废�
   });
   const a = await service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A });
   const id = a.getInfo().id;
+  const planned = { ...service.operationBindingOf(id, { scope: scopeOf(PROJECT_A) }), planDigest: 'plan-p0-2-identity' };
   let observed = 'not-called';
   const result = await service.withFlashSuspended('erase', async (flash) => {
     state.ports = [{ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\NEW' }];
     observed = await flash.identity();
     return { ok: true };
-  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: a.getIdentity() });
+  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: a.getIdentity(), planned, currentPlanDigest: planned.planDigest });
   assert.equal(observed, null, '目录确认同路径换设备后窗口身份不再可信');
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
@@ -261,18 +262,18 @@ test('P0-2 烧录窗口内同一路径出现新身份：identity() 立刻作废�
 /* P1-1：历史复用、弱身份与并发创建。 */
 test('P1-1 纯路径身份不自动接管其他端口；同端口换设备不复用旧会话', async () => {
   const { service, state, catalogCalls } = createHarness({ ports: [{ path: 'COM1' }] });
-  const first = await service.open({ path: 'COM1', baudRate: 115200 });
+  const first = await service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A });
   const firstId = first.getInfo().id;
 
   state.ports = [{ path: 'COM2' }];
-  const second = await service.open({ path: 'COM2', baudRate: 115200 });
+  const second = await service.open({ path: 'COM2', baudRate: 115200, projectKey: PROJECT_A });
   assert.notEqual(second.getInfo().id, firstId, '纯路径会话不按 lastPath 迁移接管 COM2');
 
   // COM1 换成带强身份的另一台设备：请求 COM1 必须重查目录且不复用旧会话。
   state.ports = [{ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\NEW' }];
   const before = catalogCalls();
   await assert.rejects(
-    service.open({ path: 'COM1', baudRate: 115200 }),
+    service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A }),
     (error) => error.code === 'session/already-active' || error.code === 'device/ambiguous',
   );
   assert.ok(catalogCalls() > before, '复用判断必须基于新的一轮目录扫描');
@@ -282,7 +283,7 @@ test('P1-1 纯路径身份不自动接管其他端口；同端口换设备不复
 
 test('P1-1 无身份路径会话遇到新设备：不自动接管，进入 ambiguous', async () => {
   const { service, transports, state, catalogCalls } = createHarness({ ports: [{ path: 'COM99' }] });
-  const session = await service.open({ path: 'COM99', baudRate: 115200, reconnectDelaysMs: [10] });
+  const session = await service.open({ path: 'COM99', baudRate: 115200, reconnectDelaysMs: [10], projectKey: PROJECT_A });
   assert.equal(session.getState(), 'connected');
   const before = catalogCalls();
   state.ports = [{ path: 'COM99', stableId: 'USB\\VID_303A&PID_1001\\NEW' }];
@@ -298,9 +299,9 @@ test('P1-1 并发创建同一端口只产出一个会话', async () => {
     ports: [{ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT' }],
   });
   const [a, b, c] = await Promise.all([
-    service.open({ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT', baudRate: 115200 }),
-    service.open({ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT', baudRate: 115200 }),
-    service.open({ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT', baudRate: 115200 }),
+    service.open({ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT', baudRate: 115200, projectKey: PROJECT_A }),
+    service.open({ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT', baudRate: 115200, projectKey: PROJECT_A }),
+    service.open({ path: 'COM9', stableId: 'USB\\VID_303A&PID_1001\\CONCURRENT', baudRate: 115200, projectKey: PROJECT_A }),
   ]);
   assert.equal(a.getInfo().id, b.getInfo().id);
   assert.equal(b.getInfo().id, c.getInfo().id);
@@ -314,7 +315,7 @@ test('P1-1 正在关闭的会话不会被新 open 复用', async () => {
     ports: [{ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\CLOSING' }],
   });
   const session = await service.open({
-    path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\CLOSING', baudRate: 115200,
+    path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\CLOSING', baudRate: 115200, projectKey: PROJECT_A,
   });
   const id = session.getInfo().id;
   let releaseClose;
@@ -322,7 +323,7 @@ test('P1-1 正在关闭的会话不会被新 open 复用', async () => {
   const closing = service.close(id, { scope: GLOBAL });
   await settle(5);
   const outcome = await service.open({
-    path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\CLOSING', baudRate: 115200,
+    path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\CLOSING', baudRate: 115200, projectKey: PROJECT_A,
   }).then((opened) => ({ opened }), (error) => ({ error }));
   if (outcome.opened !== undefined) {
     assert.notEqual(outcome.opened.getInfo().id, id, 'closing 会话不得被复用');
@@ -341,10 +342,11 @@ test('P1-2 烧录窗口内关闭会话：不 resume、不泄漏传输', async ()
   });
   const session = await service.open({ path: 'COM1', baudRate: 115200, projectKey: PROJECT_A });
   const id = session.getInfo().id;
+  const planned = { ...service.operationBindingOf(id, { scope: scopeOf(PROJECT_A) }), planDigest: 'plan-p1-2-close' };
   const result = await service.withFlashSuspended('erase', async () => {
     await service.close(id, { scope: GLOBAL });
     return { ok: true };
-  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: session.getIdentity() });
+  }, { scope: scopeOf(PROJECT_A), sessionId: id, identity: session.getIdentity(), planned, currentPlanDigest: planned.planDigest });
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/ambiguous');
   assert.equal(session.getState(), 'disconnected');
@@ -394,7 +396,7 @@ test('P1-3 离线写入立即拒绝；旧连接挂起写入不重放到新连接
     ports: [{ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\WRITE' }],
   });
   const session = await service.open({
-    path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\WRITE', baudRate: 115200, reconnectDelaysMs: [10],
+    path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\WRITE', baudRate: 115200, reconnectDelaysMs: [10], projectKey: PROJECT_A,
   });
   const id = session.getInfo().id;
   assert.equal(session.getState(), 'connected');
@@ -441,9 +443,9 @@ test('P2 共享发现扫描：并发合并、最小间隔有界、dispose 后停
     discoveryScanIntervalMs: interval,
   });
   const openings = [
-    service.open({ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\D1', baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [10] }),
-    service.open({ path: 'COM2', stableId: 'USB\\VID_303A&PID_1001\\D2', baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [10] }),
-    service.open({ path: 'COM3', stableId: 'USB\\VID_303A&PID_1001\\D3', baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [10] }),
+    service.open({ path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\D1', baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [10], projectKey: PROJECT_A }),
+    service.open({ path: 'COM2', stableId: 'USB\\VID_303A&PID_1001\\D2', baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [10], projectKey: PROJECT_A }),
+    service.open({ path: 'COM3', stableId: 'USB\\VID_303A&PID_1001\\D3', baudRate: 115200, waitForDeviceMs: 0, reconnectDelaysMs: [10], projectKey: PROJECT_A }),
   ];
   const openedAt = Date.now();
   await Promise.all(openings);
@@ -469,7 +471,7 @@ test('P2 共享发现扫描：并发合并、最小间隔有界、dispose 后停
 
 
 /* 真实 MCP 分派（/mcp HTTP → 动作分派器 → 烧录工具 → 持久会话）与 Rune 契约。 */
-test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，跨项目/缺 id 被拒', async (t) => {
+test('MCP 真分派：serial_flash 只按令牌项目解析显式 devSessionId，跨项目/缺 id 被拒', async (t) => {
   const { service } = createHarness({
     ports: [
       { path: 'COM1', stableId: 'USB\\VID_303A&PID_1001\\MCP-A' },
@@ -485,11 +487,18 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，�
   const audits = [];
   const clients = new ClientRegistry({ rootToken: MCP_ROOT_TOKEN });
   const granted = clients.register({ kind: 'mcp', projectKey: PROJECT_A });
+  const bindingA = service.operationBindingOf(idA, { scope: scopeOf(PROJECT_A) });
+  const grants = [{
+    id: 'g-rework-a', projectKey: PROJECT_A, deviceId: bindingA.targetDeviceId,
+    actions: ['flash', 'erase', 'reset'], impact: ['all'], scope: 'device',
+    expiresAt: Date.now() + 600_000,
+  }];
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: {
       sessions: service,
       flash: tool,
+      flashGrants: () => grants,
       audit: { recordBestEffort: async (row) => { audits.push(row); } },
     },
   });
@@ -510,7 +519,7 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，�
     return { body, payload: body.result === undefined ? null : JSON.parse(body.result.content[0].text) };
   };
 
-  const ok = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', sessionId: idA });
+  const ok = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: idA, grantRef: 'g-rework-a' });
   assert.equal(ok.payload.ok, true, JSON.stringify(ok.payload));
   assert.equal(ok.payload.port, 'COM1');
   assert.equal(calls.length, 1);
@@ -520,24 +529,27 @@ test('MCP 真分派：serial_flash 只按令牌项目解析显式 sessionId，�
   assert.equal(audits[0].project, PROJECT_A);
 
   // 项目令牌 A 请求项目 B：授权点拒绝，不触碰会话/工具。
-  const crossProject = await callTool('serial_flash', { project: PROJECT_B, action: 'erase', sessionId: idA });
+  const crossProject = await callTool('serial_flash', { project: PROJECT_B, action: 'erase', devSessionId: idA, grantRef: 'g-rework-a' });
   assert.equal(crossProject.body.result.isError, true);
   assert.equal(crossProject.payload.error.code, 'session/scope-required');
   assert.equal(calls.length, 1);
 
   // 显式 sessionId 指向另一个项目的会话：动作/工具层拒绝，不启动 esptool。
-  const crossSession = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', sessionId: idB });
+  // G4：授权前先按令牌作用域解析真实绑定；跨项目绑定不可见，按显式授权拒绝，零执行。
+  const crossSession = await callTool('serial_flash', { project: PROJECT_A, action: 'erase', devSessionId: idB, grantRef: 'g-rework-a' });
   assert.equal(crossSession.body.result.isError, true);
-  assert.equal(crossSession.payload.error.code, 'session/not-found');
+  assert.equal(crossSession.payload.error.code, 'session/scope-required');
+  assert.equal(crossSession.payload.error.details.reason, 'binding-unavailable');
   assert.equal(calls.length, 1);
   assert.equal(audits.length, 2, '失败且未绑定目标时审计记动作名，不冒充已绑定会话');
   assert.equal(audits[1].sessionId, 'serial.flash');
 
-  // 缺显式目标：第二阶段允许无会话时用 stableId+portPath 离线预备，但绝不允许隐式默认/最新会话。
+  // 缺显式目标：erase 的逐 action 参数契约要求 devSessionId，工具层直接拒绝，
+  // 不接受 stableId+portPath 离线预备，也绝不隐式选择默认/最新会话。
   const missingId = await callTool('serial_flash', { project: PROJECT_A, action: 'erase' });
   assert.equal(missingId.body.result.isError, true);
-  assert.equal(missingId.payload.error.code, 'flash/session-required');
-  assert.match(missingId.payload.error.message, /sessionId|stableId/);
+  assert.equal(missingId.payload.error.code, 'tool/invalid-arguments');
+  assert.match(missingId.payload.error.message, /devSessionId/);
   assert.equal(calls.length, 1);
 
   // 旧开关通过 MCP 输入：工具参数层明确拒绝。

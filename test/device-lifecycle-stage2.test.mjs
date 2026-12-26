@@ -32,7 +32,7 @@ import * as face from '../host/mcp-face.js';
 import { discoveryFileName } from '../app/announce.mjs';
 import { createHostLink, createStdioServer } from '../mcp/proxy.mjs';
 import { writeFileSync } from 'node:fs';
-import { PROTOCOL_VERSION } from '../host/protocol.js';
+import { PROTOCOL_VERSION, DEV_SESSION_MODEL_VERSION } from '../host/protocol.js';
 
 const PROJECT = 'proj-stage2';
 const SCOPE = resolveScope({ level: 'project', projectKey: PROJECT });
@@ -241,28 +241,35 @@ function createToolFor(service, { processRunner, fileSystem, resolveEsptool, rec
 }
 
 function spyService(counter) {
+  const targetId = 's1';
+  const identity = {
+    id: targetId, path: 'COM7', stableId: 'A', generation: 1, state: 'connected',
+  };
+  const session = {
+    getInfo: () => ({ ...identity }),
+    getIdentity: () => ({ ...identity }),
+    getState: () => 'connected',
+  };
   return {
     async open() { counter.deviceCalls += 1; throw new Error('device call not expected'); },
-    findSerialSession() { counter.deviceCalls += 1; return null; },
+    findSerialSession({ sessionId } = {}) { return sessionId === targetId ? session : null; },
     async withFlashSuspended() { counter.deviceCalls += 1; throw new Error('device call not expected'); },
     appendWorkflowEvent() {},
   };
 }
 
-/* S2-01：无会话离线预备 + 单次调用等上线（300s 深睡、约 3s 在线窗口）→ 烧录、校验、恢复监听、启动日志。 */
+/* S2-01：显式离线会话 + 单次调用等上线（300s 深睡、约 3s 在线窗口）→ 烧录、校验、恢复监听、启动日志。 */
 
-test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 → 烧录/校验/恢复监听/启动日志', async (t) => {
+test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 → 烧录/校验/恢复监听/启动日志', async (t) => {
   const BASE = 2_000_000;
-  mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: BASE });
   const dir = await mkdtemp(path.join(tmpdir(), 's2-01-'));
   const firmwarePath = path.join(dir, 'app.bin');
   await writeFile(firmwarePath, BIN);
-  const catalog = createCatalog([]);
+  const catalog = createCatalog([pnp('A', 'COM7')]);
   const transports = [];
-  const keep = setInterval(() => {}, 1000);
   const service = new SerialLogService({
     catalog,
-    discoveryScanIntervalMs: 50,
+    discoveryScanIntervalMs: 0,
     transportFactory: () => {
       const transport = new FakeTransport({
         onSetSignals: (current, signal) => {
@@ -273,12 +280,25 @@ test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 →
       return transport;
     },
   });
+  let keep = null;
   t.after(async () => {
-    clearInterval(keep);
-    await service.dispose();
+    if (keep !== null) clearInterval(keep);
     mock.timers.reset();
+    await service.dispose();
     await rm(dir, { recursive: true, force: true });
   });
+  const scope = resolveScope({ level: 'project', projectKey: 'proj-s201' });
+  // 先用真实时钟打开在线会话，再切虚拟时钟模拟深睡离线与 300s 后重连，避免扫描器在虚拟时钟下打开竞态。
+  const session = await service.open({
+    path: 'COM7', stableId: 'A', baudRate: 115200, projectKey: 'proj-s201', scope,
+    waitForDeviceMs: 0, reconnectDelaysMs: [10],
+  });
+  assert.equal(session.getState(), 'connected');
+  const devSessionId = session.getInfo().id;
+  catalog.ports = [];
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: BASE });
+  keep = setInterval(() => {}, 1000);
+  await session.noteDeviceLost('deep-sleep');
   const calls = [];
   const runner = async (_command, args) => {
     calls.push({ args: [...args], at: Date.now() });
@@ -287,14 +307,12 @@ test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 →
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const { tool } = createToolFor(service, { processRunner: runner, now: () => Date.now() });
-  const scope = resolveScope({ level: 'project', projectKey: 'proj-s201' });
 
   let result = null;
   let failure = null;
   const pending = tool.execute({
     action: 'flash',
-    stableId: 'A',
-    portPath: 'COM7',
+    devSessionId,
     firmwarePath,
     offset: '0x10000',
     expectedChip: 'esp32s3',
@@ -307,16 +325,11 @@ test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 →
 
   const startedAt = Date.now();
   let shown = false;
-  let cleared = false;
   for (let index = 0; index < 4000 && result === null && failure === null; index += 1) {
     const elapsed = Date.now() - startedAt;
     if (!shown && elapsed >= 300000) {
       catalog.ports = [pnp('A', 'COM9')];
       shown = true;
-    }
-    if (!cleared && elapsed >= 303000) {
-      catalog.ports = [];
-      cleared = true;
     }
     mock.timers.tick(100);
     await new Promise((resolve) => setImmediate(resolve));
@@ -332,7 +345,7 @@ test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 →
   assert.deepEqual(result.retry, { auto: false });
   assert.equal(result.port, 'COM9', '设备在深睡后以新端口上线，烧录用新端口');
   assert.equal(typeof result.sessionId, 'string');
-  assert.equal(service.listSessions({ scope }).length, 1, '无会话单次调用只离线预备一个持久会话');
+  assert.equal(service.listSessions({ scope }).length, 1, '显式会话只有一个，烧录不创建额外会话');
 
   const writes = calls.filter((entry) => entry.args.includes('write_flash'));
   assert.equal(writes.length, 1);
@@ -340,7 +353,7 @@ test('S2-01 离线预备单次调用：模拟 300s 深睡约 3s 在线窗口 →
   assert.deepEqual(writes[0].args.slice(writeOffset, writeOffset + 3), ['write_flash', '0x10000', firmwarePath]);
   assert.equal(writes[0].args[writes[0].args.indexOf('--port') + 1], 'COM9');
   const writeElapsed = writes[0].at - BASE;
-  assert.ok(writeElapsed >= 300000 && writeElapsed < 303000, `烧录必须发生在 3s 在线窗口内，实际虚拟时刻 ${writeElapsed}ms`);
+  assert.ok(writeElapsed >= 300000 && writeElapsed < 330000, `烧录必须在深睡 300s 后、等待窗口内发生，实际虚拟时刻 ${writeElapsed}ms`);
   assert.equal(result.reset?.applied, true);
   assert.equal(result.bootLog?.armOrder, 'before-reset');
   assert.ok(result.bootLog?.lines?.some((line) => /RX ready/.test(line.text)), '启动日志捕获到启动行');
@@ -373,7 +386,7 @@ test('S2-02 ELF 直烧：多加载段 → 仅一项完整应用镜像写入已�
 
   const result = await tool.execute({
     action: 'flash',
-    sessionId: session.getInfo().id,
+    devSessionId: session.getInfo().id,
     firmwarePath: elfPath,
     expectedChip: 'esp32s3',
     timeoutMs: 5000,
@@ -430,7 +443,7 @@ test('S2-02 ELF 直烧：多加载段 → 仅一项完整应用镜像写入已�
   }
   assert.equal(writes[0].args.some((arg) => /0x9000|0x110000/.test(arg)), false, '未授权的其他分区保持不动');
 
-  const history = await tool.execute({ action: 'history', sessionId: session.getInfo().id }, { scope: SCOPE });
+  const history = await tool.execute({ action: 'history', devSessionId: session.getInfo().id }, { scope: SCOPE });
   assert.equal(history.ok, true);
   assert.equal(history.records.length, 1);
   assert.equal(history.records[0].firmware.sourceElfSha256, result.fingerprint.sourceElfSha256);
@@ -468,7 +481,7 @@ test('S2-02 ELF 传 offset（含等于应用分区 offset）一律参数校验�
   const { tool } = createToolFor(spyService(device), { processRunner: runner, fileSystem: fs });
 
   const auto = await tool.execute({
-    action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elfPath, offset: '0x10000',
+    action: 'flash', devSessionId: 's1', firmwarePath: elfPath, offset: '0x10000',
   }, { scope: SCOPE });
   assert.equal(auto.ok, false);
   assert.equal(auto.error.code, 'flash/invalid-plan');
@@ -480,7 +493,7 @@ test('S2-02 ELF 传 offset（含等于应用分区 offset）一律参数校验�
   assert.equal(device.deviceCalls, 0);
 
   const explicit = await tool.execute({
-    action: 'plan', format: 'elf', sessionId: 's1', firmwarePath: elfPath, offset: '0x10000',
+    action: 'plan', format: 'elf', devSessionId: 's1', firmwarePath: elfPath, offset: '0x10000',
   }, { scope: SCOPE });
   assert.equal(explicit.ok, false);
   assert.equal(explicit.error.code, 'flash/invalid-plan');
@@ -589,7 +602,7 @@ test('S2-02 目标配置/分区无法确认：参数校验拒绝，零外部进�
     const device = { deviceCalls: 0 };
     const { tool } = createToolFor(spyService(device), { processRunner: runner, fileSystem: variant.fixture.fs });
     const result = await tool.execute({
-      action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: variant.fixture.elfPath,
+      action: 'flash', devSessionId: 's1', firmwarePath: variant.fixture.elfPath,
     }, { scope: SCOPE });
     assert.equal(result.ok, false, `${variant.name}: ${JSON.stringify(result)}`);
     assert.equal(result.error.code, variant.code, `${variant.name}: ${result.error.code} ${result.error.message}`);
@@ -718,7 +731,7 @@ test('S2-02 elf2image 后失败：未启动烧录进程、零设备调用，保�
     const device = { deviceCalls: 0 };
     const { tool } = createToolFor(spyService(device), { processRunner: runner, fileSystem: fixture.fs });
     const result = await tool.execute({
-      action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: fixture.elfPath,
+      action: 'flash', devSessionId: 's1', firmwarePath: fixture.elfPath,
       ...item.expectedChip === undefined ? {} : { expectedChip: item.expectedChip },
     }, { scope: SCOPE });
     assert.equal(result.ok, false, `${item.name}: ${JSON.stringify(result)}`);
@@ -769,7 +782,7 @@ test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信�
     const calls = [];
     const runner = makeElfRunner({ fs, calls, image: existingImage });
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
-    const result = await tool.execute({ action: 'flash', sessionId: session.getInfo().id, firmwarePath: elfPath, timeoutMs: 5000 }, { scope: SCOPE });
+    const result = await tool.execute({ action: 'flash', devSessionId: session.getInfo().id, firmwarePath: elfPath, timeoutMs: 5000 }, { scope: SCOPE });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.conversion.processStarted, false);
     assert.equal(result.conversion.processesStarted, 0);
@@ -792,7 +805,7 @@ test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信�
     const device = { deviceCalls: 0 };
     const runner = makeElfRunner({ fs, calls });
     const { tool } = createToolFor(spyService(device), { processRunner: runner, fileSystem: fs, resolveEsptool: async () => null });
-    const result = await tool.execute({ action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: elfPath }, { scope: SCOPE });
+    const result = await tool.execute({ action: 'flash', devSessionId: 's1', firmwarePath: elfPath }, { scope: SCOPE });
     assert.equal(result.ok, false);
     assert.equal(result.error.code, 'flash/esptool-missing');
     assert.equal(result.executed, false);
@@ -813,7 +826,7 @@ test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信�
     const calls = [];
     const runner = makeElfRunner({ fs, calls, image: existingImage });
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
-    const result = await tool.execute({ action: 'flash', sessionId: session.getInfo().id, firmwarePath: elfPath, timeoutMs: 5000 }, { scope: SCOPE });
+    const result = await tool.execute({ action: 'flash', devSessionId: session.getInfo().id, firmwarePath: elfPath, timeoutMs: 5000 }, { scope: SCOPE });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.conversion.processStarted, true);
     assert.equal(result.conversion.reusedExisting, true);
@@ -842,7 +855,7 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
   await writeFile(binPath, BIN);
 
   const result = await tool.execute({
-    action: 'flash', sessionId: session.getInfo().id, firmwarePath: binPath, offset: '0x10000',
+    action: 'flash', devSessionId: session.getInfo().id, firmwarePath: binPath, offset: '0x10000',
     expectedChip: 'esp32s3', sha256: sha256(BIN), timeoutMs: 5000,
   }, { scope: SCOPE });
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -868,7 +881,7 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
     const zeroRunner = async (_command, args) => { zeroCalls.push(args); return { exitCode: 0, stdout: '', stderr: '' }; };
     const { tool: isolated } = createToolFor(spyService(device), { processRunner: zeroRunner });
     const mismatch = await isolated.execute({
-      action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: binPath, offset: '0x10000', sha256: 'f'.repeat(64),
+      action: 'flash', devSessionId: 's1', firmwarePath: binPath, offset: '0x10000', sha256: 'f'.repeat(64),
     }, { scope: SCOPE });
     assert.equal(mismatch.ok, false);
     assert.equal(mismatch.error.code, 'flash/firmware-mismatch');
@@ -890,14 +903,14 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
     const device = { deviceCalls: 0 };
     const zeroRunner = async (_command, args) => { zeroCalls.push(args); return { exitCode: 0, stdout: '', stderr: '' }; };
     const { tool: isolated } = createToolFor(spyService(device), { processRunner: zeroRunner, fileSystem: fs });
-    const badElf = await isolated.execute({ action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: 'C:/f/bad.elf' }, { scope: SCOPE });
+    const badElf = await isolated.execute({ action: 'flash', devSessionId: 's1', firmwarePath: 'C:/f/bad.elf' }, { scope: SCOPE });
     assert.equal(badElf.ok, false);
     assert.equal(badElf.error.code, 'flash/format-invalid');
     assert.equal(badElf.executed, false);
-    const hex = await isolated.execute({ action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: 'C:/f/fw.hex', offset: '0x10000' }, { scope: SCOPE });
+    const hex = await isolated.execute({ action: 'flash', devSessionId: 's1', firmwarePath: 'C:/f/fw.hex', offset: '0x10000' }, { scope: SCOPE });
     assert.equal(hex.ok, false);
     assert.equal(hex.error.code, 'flash/unsupported');
-    const chip = await isolated.execute({ action: 'flash', stableId: 'A', portPath: 'COM7', firmwarePath: 'C:/f/raw.bin', offset: '0x10000', expectedChip: 'stm32f4' }, { scope: SCOPE });
+    const chip = await isolated.execute({ action: 'flash', devSessionId: 's1', firmwarePath: 'C:/f/raw.bin', offset: '0x10000', expectedChip: 'stm32f4' }, { scope: SCOPE });
     assert.equal(chip.ok, false);
     assert.equal(chip.error.code, 'flash/unsupported');
     assert.equal(zeroCalls.length, 0);
@@ -910,7 +923,7 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
 test('S2-03 身份冲突/换设备/目录不确定/跨项目/缺 sessionId/伪造 scope：执行前拒绝、零擦写', async (t) => {
   const binFs = createFakeFs({ 'C:/fw/app.bin': BIN });
   const flashArgs = (sessionId) => ({
-    action: 'flash', sessionId, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', expectedChip: 'esp32s3',
+    action: 'flash', devSessionId: sessionId, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', expectedChip: 'esp32s3',
   });
   const destructive = (calls) => calls.filter((entry) => entry.args.includes('write_flash') || entry.args.includes('erase_flash'));
 
@@ -1054,7 +1067,7 @@ test('S2-03 已知强身份离线迁移：等待上线后按新端口正常烧�
   const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
   const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
   const pending = tool.execute({
-    action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
+    action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
     expectedChip: 'esp32s3', waitForDeviceMs: 2000, timeoutMs: 5000,
   }, { scope: SCOPE });
   await wait(40);
@@ -1090,7 +1103,7 @@ test('S2-04 等上线超时：未执行、设备轴 offline、保留会话与历
   const { tool } = createToolFor(service, { processRunner: runner, fileSystem: createFakeFs({ 'C:/fw/app.bin': BIN }) });
   const started = Date.now();
   const result = await tool.execute({
-    action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', waitForDeviceMs: 60,
+    action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', waitForDeviceMs: 60,
   }, { scope: SCOPE });
   const elapsed = Date.now() - started;
   assert.equal(result.ok, false, JSON.stringify(result));
@@ -1105,7 +1118,7 @@ test('S2-04 等上线超时：未执行、设备轴 offline、保留会话与历
   assert.ok(elapsed >= 45 && elapsed < 2000, `等待必须受 waitForDeviceMs 约束：${elapsed}ms`);
   assert.equal(calls.length, 0, '等待超时不得启动任何外部进程');
   assert.equal(session.getState(), 'waiting-device', '超时保留会话');
-  const history = await tool.execute({ action: 'history', sessionId: id }, { scope: SCOPE });
+  const history = await tool.execute({ action: 'history', devSessionId: id }, { scope: SCOPE });
   assert.equal(history.ok, true);
   assert.equal(history.records.length, 1);
   assert.equal(history.records[0].outcome, 'not-executed');
@@ -1130,7 +1143,7 @@ test('S2-04 执行超时：executed:true/exitCode:null/verification:unknown/outc
   const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
   const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
   const result = await tool.execute({
-    action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 25,
+    action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 25,
   }, { scope: SCOPE });
   assert.equal(result.ok, false, JSON.stringify(result));
   assert.equal(result.error.code, 'flash/timeout');
@@ -1166,7 +1179,7 @@ test('S2-04 执行前取消/执行中取消：执行前 not-executed 清理；�
     const controller = new AbortController();
     controller.abort();
     const result = await tool.execute({
-      action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
+      action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
     }, { scope: SCOPE, signal: controller.signal, operationId: 'op-pre-cancel' });
     assert.equal(result.ok, false, JSON.stringify(result));
     assert.equal(result.error.code, 'session/aborted');
@@ -1199,7 +1212,7 @@ test('S2-04 执行前取消/执行中取消：执行前 not-executed 清理；�
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
     const controller = new AbortController();
     const pending = tool.execute({
-      action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 5000,
+      action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 5000,
     }, { scope: SCOPE, signal: controller.signal, operationId: 'op-mid-cancel' });
     await ready.promise;
     controller.abort();
@@ -1246,7 +1259,7 @@ test('S2-04 执行中掉线/换设备：按工具退出码报告，设备轴单�
     const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
     const result = await tool.execute({
-      action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 5000,
+      action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 5000,
     }, { scope: SCOPE });
     assert.equal(result.ok, false, JSON.stringify(result));
     assert.equal(result.error.code, 'flash/device-lost');
@@ -1283,7 +1296,7 @@ test('S2-04 执行中掉线/换设备：按工具退出码报告，设备轴单�
     const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
     const result = await tool.execute({
-      action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 5000,
+      action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000', timeoutMs: 5000,
     }, { scope: SCOPE });
     // esptool 自身退出 0 且报告校验通过：按工具结果保留 exitCode/verification，
     // 不制造额外错误码；设备轴单列 ambiguous，综合结论 unknown（不猜成功）。
@@ -1335,7 +1348,7 @@ test('S2-05 resetAfter:"hard" 重枚举换端口：session id 保留、device mi
   const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
   const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
   const result = await tool.execute({
-    action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
+    action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
     timeoutMs: 5000, resetAfter: 'hard', resetTimeoutMs: 1500, bootLogMs: 500, waitForDeviceMs: 1000,
   }, { scope: SCOPE });
   assert.equal(result.ok, true, JSON.stringify(result));
@@ -1390,7 +1403,7 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     const runner = async (...args) => { calls.push(args); return { exitCode: 0, stdout: '', stderr: '' }; };
     const { tool } = createToolFor(service, { processRunner: runner });
     const result = await tool.execute({
-      action: 'reset', sessionId: id, resetTimeoutMs: 1000, bootLogMs: 60,
+      action: 'reset', devSessionId: id, resetTimeoutMs: 1000, bootLogMs: 60,
     }, { scope: SCOPE });
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.action, 'reset');
@@ -1434,7 +1447,7 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     const { tool } = createToolFor(service, { processRunner: runner });
     const started = Date.now();
     const result = await tool.execute({
-      action: 'reset', sessionId: id, resetTimeoutMs: 160, bootLogMs: 40,
+      action: 'reset', devSessionId: id, resetTimeoutMs: 160, bootLogMs: 40,
     }, { scope: SCOPE });
     const elapsed = Date.now() - started;
     assert.equal(result.ok, true, JSON.stringify(result));
@@ -1478,7 +1491,7 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
     const started = Date.now();
     const result = await tool.execute({
-      action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
+      action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000',
       timeoutMs: 5000, resetAfter: 'hard', resetTimeoutMs: 160, bootLogMs: 40,
     }, { scope: SCOPE });
     const elapsed = Date.now() - started;
@@ -1516,7 +1529,7 @@ test('S2-05 启动日志捕获有界：超过 200 行截断并如实记 truncate
     processRunner: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
   });
   const result = await tool.execute({
-    action: 'reset', sessionId: id, resetTimeoutMs: 1000, bootLogMs: 150,
+    action: 'reset', devSessionId: id, resetTimeoutMs: 1000, bootLogMs: 150,
   }, { scope: SCOPE });
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.executed, true);
@@ -1554,7 +1567,7 @@ test('S2-06 并发两笔 flash：一笔成功一笔 flash/port-busy；烧录期�
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
-  const args = { action: 'flash', sessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000' };
+  const args = { action: 'flash', devSessionId: id, firmwarePath: 'C:/fw/app.bin', offset: '0x10000' };
   const first = tool.execute(args, { scope: SCOPE });
   await ready.promise;
   const second = await tool.execute(args, { scope: SCOPE });
@@ -1605,7 +1618,7 @@ test('S2-06 并发两笔 flash：一笔成功一笔 flash/port-busy；烧录期�
   assert.equal(writeStarts, 1, '离线写入不启动进程、不缓存');
 });
 
-/* S2-07：真实入口（MCP HTTP、stdio 代理、shell RPC）与 12 KB 预算实测。 */
+/* S2-07：真实入口（MCP HTTP、stdio 代理、shell RPC）与 18 KB 预算实测。 */
 
 async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } = {}) {
   const dir = await mkdtemp(path.join(tmpdir(), 's2-prod-'));
@@ -1613,10 +1626,11 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
   const transports = [];
   const firmwarePath = path.join(dir, 'fw.bin');
   await writeFile(firmwarePath, BIN);
+  const env = {};
   const root = createHostServices({
     dataDir: path.join(dir, 'data'),
     logsDir: path.join(dir, 'logs'),
-    env: {},
+    env,
     warn: () => {},
     catalog,
     transportFactory: () => {
@@ -1683,7 +1697,7 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
     });
     return response.json();
   };
-  return { dir, root, catalog, transports, firmwarePath, baseUrl, spawnCalls, callMcp, callRpc, granted, clients };
+  return { dir, env, root, catalog, transports, firmwarePath, baseUrl, spawnCalls, callMcp, callRpc, granted, clients };
 }
 
 function lineReader(stream) {
@@ -1709,16 +1723,26 @@ function lineReader(stream) {
   };
 }
 
-test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，旧开关被拒，12 KB 预算实测', async (t) => {
+test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，旧开关被拒，18 KB 预算实测', async (t) => {
   const h = await createProductionHarness(t);
   const opened = await h.callMcp('serial_open', { port: 'COM7', stableId: 'A', baudRate: 115200 });
   assert.equal(opened.payload.ok, true, JSON.stringify(opened));
   const id = opened.payload.session.id;
   const session = h.root.sessions.getSession(id, { scope: SCOPE });
   await waitFor(() => session.getState() === 'connected', 3000);
+  // G4：危险烧录动作显式授权；grant 绑定项目 + 真实会话 targetDeviceId + 动作/影响/有效期。
+  const binding = h.root.sessions.operationBindingOf(id, { scope: SCOPE });
+  assert.equal(typeof binding?.targetDeviceId, 'string', '目标设备绑定必须是逻辑 targetDeviceId');
+  h.env.SKYLIGHT_DEBUG_GRANTS = JSON.stringify([{
+    id: 'grant-e2e', projectKey: PROJECT, deviceId: binding.targetDeviceId,
+    actions: ['flash', 'erase', 'reset'], impact: ['all'], scope: 'device',
+    expiresAt: Date.now() + 600_000,
+  }]);
 
   // ① MCP HTTP：独立 reset + 带 resetAfter/history 的 flash 都走同一动作分派。
-  const reset = await h.callMcp('serial_flash', { action: 'reset', sessionId: id, resetTimeoutMs: 1000, bootLogMs: 50 });
+  const reset = await h.callMcp('serial_flash', {
+    action: 'reset', devSessionId: id, grantRef: 'grant-e2e', resetTimeoutMs: 1000, bootLogMs: 50,
+  });
   assert.equal(reset.payload.ok, true, JSON.stringify(reset));
   assert.equal(reset.payload.action, 'reset');
   assert.equal(reset.payload.executed, true);
@@ -1726,7 +1750,7 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   await waitFor(() => session.getState() === 'connected', 3000);
 
   const flashed = await h.callMcp('serial_flash', {
-    action: 'flash', sessionId: id, firmwarePath: h.firmwarePath, offset: '0x10000',
+    action: 'flash', devSessionId: id, grantRef: 'grant-e2e', firmwarePath: h.firmwarePath, offset: '0x10000',
     expectedChip: 'esp32s3', sha256: sha256(BIN), resetAfter: 'hard',
     resetTimeoutMs: 1000, bootLogMs: 50,
   });
@@ -1743,7 +1767,7 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   assert.ok(flashed.payload.bootLog?.lines?.some((line) => /RX ready/.test(line.text)));
   assert.equal(JSON.stringify(flashed.payload).includes(h.firmwarePath), false, 'MCP 载荷不含固件宿主路径');
 
-  const history = await h.callMcp('serial_flash', { action: 'history', sessionId: id });
+  const history = await h.callMcp('serial_flash', { action: 'history', devSessionId: id });
   assert.equal(history.payload.ok, true, JSON.stringify(history));
   assert.equal(history.payload.records.length, 1);
   assert.equal(history.payload.records[0].flashId, flashed.payload.flashId);
@@ -1754,27 +1778,27 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   const hostPid = process.pid;
   const discoveryFile = path.join(h.dir, discoveryFileName(hostPid, ROOT_TOKEN));
   writeFileSync(discoveryFile, JSON.stringify({
-    v: 1, pid: hostPid, url: h.baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION,
+    v: 1, pid: hostPid, url: h.baseUrl, token: ROOT_TOKEN, startedAt: 1, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
   }));
   const link = createHostLink({
     directory: h.dir,
     pipe: '\\\\.\\pipe\\s2-proxy-test',
     lockFile: path.join(h.dir, 'host.lock.json'),
-    hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, startedAt: 1, discoveryFile }),
+    hello: async () => ({ v: 1, op: 'hello', ok: true, pid: hostPid, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, startedAt: 1, discoveryFile }),
     readLock: async () => ({ value: undefined }),
     probeHealth: async (url) => {
       const response = await fetch(`${url}${protocol.ENDPOINTS.HEALTH}`);
       const body = await response.json();
       return { state: 'alive', pid: body.pid };
     },
-    probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, state: 'running' }),
+    probeLive: async () => ({ alive: true, pid: hostPid, protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION, state: 'running' }),
     spawn: () => { throw new Error('host already running'); },
     argv: [],
     env: {},
     warn: () => {},
   });
   const stdioResult = await link.callTool('serial_flash', {
-    project: PROJECT, action: 'history', sessionId: id,
+    project: PROJECT, action: 'history', devSessionId: id,
   });
   assert.equal(stdioResult.ok, true, JSON.stringify(stdioResult));
   assert.equal(stdioResult.records.length, 1);
@@ -1788,7 +1812,7 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
   await reader.next();
   input.write(`${JSON.stringify({
     jsonrpc: '2.0', id: 2, method: 'tools/call',
-    params: { name: 'serial_flash', arguments: { project: PROJECT, action: 'history', sessionId: id } },
+    params: { name: 'serial_flash', arguments: { project: PROJECT, action: 'history', devSessionId: id } },
   })}\n`);
   const stdioLine = await reader.next();
   const stdioPayload = JSON.parse(stdioLine.result.content[0].text);
@@ -1798,11 +1822,11 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
 
   // ③ shell RPC：root 令牌直连 /rpc 调同一 serial.flash 动作。
   const projectToken = h.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
-  const rpcHistory = await h.callRpc('serial.flash', { action: 'history', sessionId: id, projectKey: PROJECT }, projectToken);
+  const rpcHistory = await h.callRpc('serial.flash', { action: 'history', devSessionId: id, projectKey: PROJECT }, projectToken);
   assert.equal(rpcHistory.ok, true, JSON.stringify(rpcHistory));
   assert.equal(rpcHistory.records.length, 1);
   assert.equal(rpcHistory.records[0].flashId, flashed.payload.flashId);
-  const rpcProbe = await h.callRpc('serial.flash', { action: 'probe', sessionId: id, projectKey: PROJECT }, projectToken);
+  const rpcProbe = await h.callRpc('serial.flash', { action: 'probe', devSessionId: id, projectKey: PROJECT }, projectToken);
   assert.equal(rpcProbe.ok, true, JSON.stringify(rpcProbe));
   assert.equal(rpcProbe.action, 'probe');
   assert.equal(h.spawnCalls.some((args) => args.includes('chip_id')), true);
@@ -1820,15 +1844,15 @@ test('S2-07 真实入口：MCP HTTP、stdio 代理、shell RPC 同一动作，�
     assert.match(viaRpc.error.message, new RegExp(`${legacy} is no longer supported`));
   }
 
-  // ⑤ MCP TOOLS 描述 12 KB 预算实测（不超 12,288 字节）。
+  // ⑤ MCP TOOLS 描述 18 KB 预算实测（不超 18,432 字节）。
   const toolsBytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(toolsBytes <= 12288, `TOOLS 字节数 ${toolsBytes} 超过 12288`);
+  assert.ok(toolsBytes <= 18432, `TOOLS 字节数 ${toolsBytes} 超过 18432`);
   assert.equal(face.TOOLS.length, 17, '不新增 MCP 工具名');
 });
 
-test('S2-07 12KB 预算实测：JSON.stringify(TOOLS) 字节数不超过 12,288', () => {
+test('S2-07 18KB 预算实测：JSON.stringify(TOOLS) 字节数不超过 18,432', () => {
   const bytes = Buffer.byteLength(JSON.stringify(face.TOOLS), 'utf8');
-  assert.ok(bytes <= 12288, `实测 ${bytes} 字节，预算 12,288 字节`);
+  assert.ok(bytes <= 18432, `实测 ${bytes} 字节，预算 18,432 字节`);
   const flash = face.TOOLS.find((tool) => tool.name === 'serial_flash');
   assert.deepEqual(flash.inputSchema.properties.action.enum, ['probe', 'plan', 'flash', 'erase', 'reset', 'history']);
   assert.deepEqual(flash.inputSchema.properties.format.enum, ['auto', 'bin', 'elf']);

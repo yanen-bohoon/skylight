@@ -5,6 +5,7 @@
 不改变任何 schema。每条工具描述只保留「一句话职责 + 关键限制 + 一个最小示例」，完整细节在这里。
 
 - MCP 协议版本：`2024-11-05` / `2025-03-26` / `2025-06-18`（初始化时回落到最新）
+- 主机协议：`PROTOCOL_VERSION` 3 + `DEV_SESSION_MODEL_VERSION` 1（发现/代理握手同时校验两者）
 - `SERVER_INFO`：`{ name: "skylight", version: MCP_SERVER_VERSION }`（当前 0.3.0）
 - 工具面共 17 个工具（12 既有 + v2.0 五工具），顺序即 `tools/list` 顺序
 - stdio 代理（`mcp/proxy.mjs`）与主机 `POST /mcp` 交出同一份 `TOOLS`
@@ -61,10 +62,11 @@ Host 为每个 `{projectKey, 强稳定身份}` 维护一条只追加、有界、
 `validity` 为 `observed`/`unverified`/`ambiguous`/`expired`。保留窗口默认 30 天、每设备最多 500 条、
 最多 64 台设备；过期/截断/淘汰会显式反映为 `expired`、`truncated`、`earliestSeq`、`expiredThroughSeq`，
 不会被伪装成完整历史。缺启动日志、丢行、目录枚举缺口、身份歧义、未确认烧录结果都作为显式缺口或
-`unverified` 项保留（`verified:false`），不计作成功。证据引用只含 `sessionId`、时间、`lineCursor`、
-`offsetBytes`、`rawByteOffset`，**不含宿主路径**；`rawByteOffset` 是该行首字符在原始 RX 字节流中的
-起始偏移（`raw.bin` 文件偏移，与 `serial_raw_read.byteOffset` 同一坐标系），只在 raw 可用且无 raw
-丢块时给出。启动证据判据只认 ROM/引导器行首标记（`ESP-ROM:`、`rst:0x`、`configsip:`、`ESP-IDF v…`）、
+`unverified` 项保留（`verified:false`），不计作成功。证据引用统一为 `log`/`raw` 单形状（`evidenceRefs[]`）：`log` 含
+`archiveId`/`channelId`/`sessionId`/`source`/`lineCursor`/`offsetBytes`/`length`/`sha256`/`at`，
+`raw` 含 `archiveId`/`channelId`/`sessionId`/`source`/`byteOffset`/`length`/`sha256`/`at`，**不含宿主路径**；
+`raw.byteOffset` 是该行首字符在逻辑 RX 字节流中的起始偏移（旧双形状字段已删除），
+只在 raw 可用且无 raw 丢块时给出。启动证据判据只认 ROM/引导器行首标记（`ESP-ROM:`、`rst:0x`、`configsip:`、`ESP-IDF v…`）、
 `RX ready`、`boot`/`bootloader` 标签行或行首 `boot: <启动阶段>`，普通应用日志正文提到 `boot:`/`ESP-IDF`
 不算启动证据。时间线文档损坏或版本不符时读取/写入报错（`timeline/corrupt`/`timeline/version-mismatch`），
 绝不静默当空文档覆盖。时间线随 Host 注入时钟记录并落盘，Host 重启后仍可读。
@@ -147,6 +149,8 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
 | `from` / `to` | string/integer | 否 | ISO 时间或非负毫秒时间戳（含端点）；`from` 不能晚于 `to` |
 | `sinceSeq` | integer | 否 | 只取 `seq > sinceSeq` 的新增事件（把上次报告的 `newestSeq` 原样传回）；`≥0` |
 | `sinceCursor` | integer | 否 | `sinceSeq` 的别名；两者同给时必须相等 |
+| `verifyEvidence` | boolean | 否 | 只读核验报告中 evidenceRef 的归档摘要/缺口（写入 `evidenceCheck` 与 `anomalies`） |
+| `expectedFirmwareSha256` | string | 否 | 64 位十六进制 SHA-256；与该值不符的 FlashRecord 进 `unverified[].reasons:["wrong-elf"]` |
 
 不给身份过滤时选取本项目时间线中所有已知设备（按 `projectKey` 隔离）。报告只读时间线与持久
 `FlashRecord`，**零传输、零目录枚举、零进程调用**，不创建/打开会话，也不写设备。一次最多 8 台；
@@ -161,7 +165,8 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
     "state": "running",
     "pid": 12345,
     "startedAt": 1730000000000,
-    "protocol": 2,
+    "protocol": 3,
+    "devSessionModelVersion": 1,
     "version": "0.4.0",
     "shell": { "attached": true, "pid": 23456, "windowOpen": true }
   },
@@ -192,7 +197,8 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   "expired": false,
   "earliestSeq": 1,
   "expiredThroughSeq": null,
-  "evidenceRefs": [ { "sessionId": "serial-1", "at": "...", "lineCursor": 12, "offsetBytes": 512, "rawByteOffset": 0 } ],
+  "evidenceRefs": [ { "kind": "log", "archiveId": "arc_...", "channelId": "serial-1:serial", "sessionId": "serial-1", "source": "serial", "lineCursor": 12, "offsetBytes": 512, "length": 96, "sha256": "...", "at": "..." },
+                    { "kind": "raw", "archiveId": "arc_...", "channelId": "serial-1:serial", "sessionId": "serial-1", "source": "serial", "byteOffset": 0, "length": 12, "sha256": "...", "at": "..." } ],
   "evidenceRefsTruncated": false,
   "flashesTruncated": false,
   "events": [ { "seq": 1, "at": "...", "kind": "online", "validity": "observed", "...": "..." } ],
@@ -207,7 +213,7 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   （`rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的 `wakeup from deep sleep`）时，才计 1 次 wakeup 并确认该周期。
   首次连接、普通拔插、物理断线、USB 重枚举/换 COM 迁移、烧录挂起恢复、烧录复位/独立 reset 仅凭离线或时长
   不得计 `wakeups`；`online`/`migrated` 事件自身的 `details.wakeup` 恒为 `false`，只是连接段标记。
-  `sleep-enter`/`wake-boot` 事件各带 `evidenceRefs`（`sessionId`/`lineCursor`/`offsetBytes`/`rawByteOffset`/`at`）。
+  `sleep-enter`/`wake-boot` 事件各带统一 `log`/`raw` `evidenceRefs`（`archiveId`/`channelId`/`sessionId`/`source`/偏移/`length`/`sha256`/`at`，旧双形状字段已删除）。
   重连 `open()`/`setSignals()` 窗口（早于会话 `connected` 状态）到达的 ROM 唤醒横幅会先投递新代次
   `state:'connected'`（`presence:'online'`）再投递窗口内缓存的数据帧，使 `wake-boot` 落在新 `bootEpoch` 的
   `online`/`migrated` 之后；证据层同时把 `presence:'offline'` 与 `presence:'session-closed'` 窗口的启动/深睡行先暂存
@@ -242,9 +248,10 @@ MCP 面只改三个主机码（见 `host/mcp-face.js` 的 `ERROR_CODE_MAP`）：
   unknown/未通过校验/指纹不明的烧录、缺口、歧义、未观察事件、缺启动证据或深睡证据不完整的周期；未知烧录结果不会被计入成功。
 - `flashes` 保留同一固件 SHA 的多次烧录，也保留不同 SHA 的记录；`firmware` 来自持久
   `FlashRecord.firmware`，同 SHA 多烧各自成项并带 `flashId`/`outcome`/`verified`/`recordedAt`。
-- 证据引用只含 `sessionId`、时间及可选 `lineCursor`/`offsetBytes`/`rawByteOffset`，不含宿主路径；
-  `rawByteOffset` 是该行原始 RX 字节起始偏移，`serial_raw_read(byteOffset: ref.rawByteOffset)` 读回内容
-  以该行文本开头；`serial_read(offsetBytes: ref.offsetBytes)` 可读回归档行核验。
+- 证据引用是统一 `log`/`raw` 单形状（`archiveId`/`channelId`/`sessionId`/`source`/偏移/`length`/`sha256`/`at`），不含宿主路径；
+  `log` 用 `lineCursor`/`offsetBytes`（`serial_read(offsetBytes: logRef.offsetBytes)` 可读回归档行核验），
+  `raw` 用逻辑 RX 流偏移 `byteOffset`（无缺口时与 `serial_raw_read.byteOffset`
+  的文件偏移一致，有缺口时走 `evidenceRef` 解析区间，不给错误坐标）。
 - `truncated:true` 表示请求的 `sinceSeq` 早于或等于已过期边界（`expiredThroughSeq`），历史不完整；
   `expired:true` 表示保留窗口内已有事件过期（`expiredCount > 0`）。两者都如实返回，不伪装完整。
 - `events` 已按 `from`/`to`/`sinceSeq` 过滤；带过滤时 `flashes` 只保留事件仍在结果中的那些 `flashId`，
@@ -277,7 +284,7 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 
 ### serial_list
 
-列出本项目的串口与 SSH 会话（与人类面板看到的一致）。想复用已有会话时，从这里取 `sessionId`，
+列出本项目的串口与 SSH 会话（与人类面板看到的一致）。想复用已有会话时，从这里取会话 `id` 作为 `devSessionId`，
 不要重新打开端口。
 
 **参数**
@@ -285,6 +292,7 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
+| `groupByWorkspace` | boolean | 否 | 为 `true` 时按单卡工作区聚合通道（`workspaces[]`） |
 
 **返回**
 
@@ -318,6 +326,8 @@ serial_list({ "project": "demo" })
 | `parity` | string | 否 | `"none"` | 枚举 `none/even/odd/mark/space` |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符；省略用默认名 |
 | `stableId` | string | 条件 | — | 稳定设备身份（PnP id / 序列号），用于复用会话与跨 COM 号自动恢复；身份与端口必须双向唯一，身份不明或冲突时禁止自动接管。身份按来源比较：PnP id 不区分大小写（规范为大写），序列号精确区分大小写 |
+| `workspaceDevSessionId` | string | 否 | 挂入同项目已存在的工作区（单卡多通道）；跨项目/不存在一律拒绝 |
+| `targetDeviceId` | string | 否 | 显式目标板卡逻辑身份（确认后的 target；与 stableId 分列） |
 
 **返回**
 
@@ -346,7 +356,7 @@ serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | `serial_open` 返回的会话 id |
+| `devSessionId` | string | 是 | `serial_open` 返回的会话 id |
 | `text` | string | 是 | 要写的 UTF-8 文本，如 `"help\r\n"` |
 
 **返回**
@@ -360,7 +370,7 @@ serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&
 **示例**
 
 ```json
-serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
+serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n" })
 ```
 
 ### serial_read
@@ -373,7 +383,7 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | — | 会话 id |
+| `devSessionId` | string | 是 | — | 会话 id |
 | `cursor` | integer | 否 | — | 上一次的 `nextCursor`；省略表示读取全部保留行 |
 | `maxBytes` | integer | 否 | 8192 | 整行字节预算，1..1048576；归档模式同样作为页大小 |
 | `maxLines` | integer | 否 | — | 最多返回行数（>0），先于 `maxBytes` 生效；仅活跃会话行模式 |
@@ -420,9 +430,10 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
   `offsetBytes`，`eof:true` 表示到归档末尾。偏移超过可读字节数时 `session/validation-failed`
   （`details.offsetBytes`/`details.sizeBytes`），无归档时 `session/log-not-found`，归档不可用
   `session/log-archive-unavailable`，读取失败 `logs/read-failed`；消息不含宿主路径。
-- 按 `evidenceRefs[].rawByteOffset` 取原始 RX 字节继续用 `serial_raw_read.byteOffset`：该字段是该行
-  首字符的原始 RX 起始字节偏移（`raw.bin` 文件偏移），读回内容以该行文本开头；仅当 raw 可用且无
-  raw 丢块时给出，raw 有缺口时省略以免提供错误坐标。
+- 按 `evidenceRefs[]` 中 `kind:"raw"` 引用的 `byteOffset` 取原始 RX 字节：该字段是该行首字符的逻辑
+  RX 流起始偏移；无缺口时与 `serial_raw_read.byteOffset`
+  的文件偏移一致，读回内容以该行文本开头；仅当 raw 可用且无 raw 丢块时给出，raw 有缺口时省略以免
+  提供错误坐标（回放工具只读解析 `evidenceRef` 区间）。
 
 **错误**：MCP 工具层参数不合法（`maxBytes` 越界/非整数、`maxLines ≤ 0`、`offsetBytes < 0`、`include`
 非法）统一 `tool/invalid-arguments`；动作层另有 `session/not-found`、`session/validation-failed`、
@@ -432,8 +443,8 @@ serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
 **示例**
 
 ```json
-serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0, "maxLines": 100 })
-serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "cursor": 0, "maxLines": 100 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "offsetBytes": 512 })
 ```
 
 ### serial_close
@@ -445,7 +456,7 @@ serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | 会话 id |
+| `devSessionId` | string | 是 | 会话 id |
 
 **返回**
 
@@ -458,7 +469,7 @@ serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
 **示例**
 
 ```json
-serial_close({ "project": "demo", "sessionId": "serial-1" })
+serial_close({ "project": "demo", "devSessionId": "serial-1" })
 ```
 
 ### ssh_open
@@ -473,8 +484,10 @@ serial_close({ "project": "demo", "sessionId": "serial-1" })
 | `host` | string | 是 | — | 主机名或 IP |
 | `port` | integer | 否 | 22 | SSH 端口 |
 | `username` | string | 是 | — | 远端用户 |
-| `keyPath` | string | 否 | — | 身份文件；省略时用 Host 托管密钥 |
+| `profileId` | string | 否 | — | Host 托管档案 id；只引用受控档案，不传私钥内容/路径/口令（D7） |
 | `name` | string | 否 | — | 面板显示名，trim 后 1–40 字符 |
+| `workspaceDevSessionId` | string | 否 | — | 挂入同项目已存在的工作区（单卡多通道）；跨项目/不存在一律拒绝 |
+| `targetDeviceId` | string | 否 | — | 显式目标板卡逻辑身份；与 executionHostId 分列 |
 
 **返回**
 
@@ -488,7 +501,7 @@ serial_close({ "project": "demo", "sessionId": "serial-1" })
 **示例**
 
 ```json
-ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
+ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "profileId": "prod" })
 ```
 
 ### ssh_exec
@@ -500,7 +513,7 @@ ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath":
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | SSH 会话 id |
+| `devSessionId` | string | 是 | SSH 会话 id |
 | `command` | string | 是 | 一行远端命令 |
 | `timeoutMs` | integer | 否 | 命令超时毫秒数 |
 
@@ -527,7 +540,7 @@ ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath":
 **示例**
 
 ```json
-ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
+ssh_exec({ "project": "demo", "devSessionId": "ssh-1", "command": "uname -a" })
 ```
 
 ### ssh_close
@@ -539,7 +552,7 @@ ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
 | 名字 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | SSH 会话 id |
+| `devSessionId` | string | 是 | SSH 会话 id |
 
 **返回**
 
@@ -552,7 +565,7 @@ ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
 **示例**
 
 ```json
-ssh_close({ "project": "demo", "sessionId": "ssh-1" })
+ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 ```
 
 ### serial_flash
@@ -566,9 +579,8 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
 | `action` | string | 是 | — | `"probe"` / `"plan"` / `"flash"` / `"erase"` / `"reset"` / `"history"` |
-| `sessionId` | string | 否 | — | 本项目内显式会话 id；锁定唯一目标。省略时必须给 `stableId` + `portPath` 离线预备/复用同身份会话，绝不隐式挑选默认或“最新”会话 |
-| `stableId` | string | 否 | — | 稳定设备身份（PnP 规范大小写不敏感、序列号精确）；无会话时与 `portPath` 成对提供 |
-| `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `sessionId` 同给时必须与会话路径一致；无会话离线预备时必填 |
+| `devSessionId` | string | 逐 action 必填 | — | 本项目内显式会话 id；锁定唯一目标。`probe` / `plan` / `flash` / `erase` / `reset` 必填（缺省在工具层以 `tool/invalid-arguments` 拒绝）；`history` 可省（按项目查询，传入时按该会话过滤）；绝不隐式挑选默认或“最新”会话 |
+| `portPath` | string | 否 | — | 显式串口路径，如 `"COM7"`；与 `devSessionId` 指向的会话路径不一致时拒绝；不用于离线预备会话 |
 | `firmwarePath` | string | 条件 | — | 显式固件路径（裸 `.bin` 或 `.elf`）；`plan` / `dryRun` / `flash` 必填 |
 | `offset` | string | 条件 | — | 只允许 BIN 的显式偏移（如 `"0x10000"`）；BIN 必填、从不推断。**ELF 凡传 `offset`（含等于应用分区 offset）一律在参数校验阶段拒绝** |
 | `format` | string | 否 | `"auto"` | `"auto"` 按 ELF magic/文件头识别；`"bin"` / `"elf"` 显式指定；`"elf"` 额外传 `offset` 直接拒绝 |
@@ -584,6 +596,7 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 | `bootLogMs` | integer | 否 | 0 | 复位后捕获启动日志时长（ms）；有界保存，丢失/截断/缺口如实记录，0 关闭 |
 | `resetTimeoutMs` | integer | 否 | 15000 | 独立复位与重枚举等待的超时（ms），只影响复位阶段 |
 | `resumeTimeoutMs` | integer | 否 | 15000 | 挂起窗口结束后等待会话恢复的超时（ms），只影响恢复阶段 |
+| `grantRef` | string | 逐 action 必填 | — | 人类审批/受控授权源签发的显式 grant id；`flash` / `erase` / `reset` 必填（缺省在 MCP 工具层与动作层均拒绝）。grant 必须与令牌绑定项目一致，并绑定真实会话的 `targetDeviceId`、动作、影响与有效期；`resetAfter:"hard"` 的 `flash` 需要同时具备 `write` 与 `reset` 影响。grant 只用于授权校验，绝不下传烧录工具 |
 
 **动作**
 
@@ -592,9 +605,9 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 - `flash`：写入实机。BIN 按显式 `offset` 原行为写入；ELF 先由项目烧录配置+分区表确认应用分区，再离线 `esptool elf2image` 生成/核实一个完整应用镜像写入该分区。
 - `erase`：擦除 flash。
 - `reset`：独立复位（硬复位，独立 `resetTimeoutMs`，可配合 `bootLogMs`），不调用 esptool，也不依赖 debug/OpenOCD 五工具。
-- `history`：按项目作用域查询持久 `FlashRecord`（可按 `sessionId` / `stableId` 过滤；不触碰设备，载荷不含宿主路径）。`stableId` 先按与 `serial_status` 相同的身份规则归一（PnP 实例 id 规范为大写、序列号精确），小写 PnP 查询也能命中规范身份记录，返回 `stableId` 为归一后的值；MCP、stdio 代理与 `/rpc` 同一语义。
+- `history`：按项目作用域查询持久 `FlashRecord`（可选显式 `devSessionId` 过滤；不触碰设备，载荷不含宿主路径）；不指定会话时返回项目内记录；MCP、stdio 代理与 `/rpc` 同一语义。
 
-**无会话单次调用**：`serial_flash` 以 `action:"flash"`、`stableId`、`portPath` 与固件参数发起时，会在一次调用内完成离线预备/复用会话、等上线、独占端口、烧录、校验、恢复监听、可选复位与启动日志；不需要 PowerShell 或手工准备会话。
+**显式会话与显式授权**：`serial_flash` 只接受显式 `devSessionId` 指向的本项目既有串口会话；不接受 `stableId`/`portPath` 离线预备会话，也不会隐式选择默认/最新会话。危险动作 `flash` / `erase` / `reset` 必须携带 `grantRef`：动作层同时校验项目级令牌作用域 + 会话真实绑定（`targetDeviceId`）+ grant 的项目/设备/动作/影响/有效期（双校验）；缺失、未找到、过期、错项目、错设备、错动作、错影响一律以 `session/scope-required` 拒绝，`executed:false`、不调用工具/进程，并写 blocked 审计。审计存储不可持久化时，高影响操作在处理器执行前以 `host/internal`（`details.reason:"audit-unavailable"`）拒绝。
 
 **ELF 直烧（兼容 BIN，关键约束）**
 
@@ -607,8 +620,8 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 
 **流程与独占**
 
-1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查；显式 `sessionId` 与调用方任何目标标识（`stableId`/`portPath`/归一身份）冲突时执行前拒绝，代码 `device/ambiguous` 或 `flash/invalid-plan`，零探测、零进程、零设备调用。
-2. 解析或离线预备目标会话（项目作用域内显式 `sessionId`，或 `stableId`+`portPath`）。
+1. 参数/固件校验（不碰端口）：读文件、文件 SHA-256 比对、格式识别/校验、ELF 目标确认/转换与范围检查；旧 `sessionId`/`stableId` 与 scope 字段在参数层拒绝；显式 `devSessionId` 与 `portPath` 不一致时执行前以 `flash/port-mismatch` 拒绝，零探测、零进程、零设备调用。
+2. 解析目标会话（项目作用域内显式 `devSessionId`；不接受 `stableId`+`portPath` 离线预备）。
 3. 等目标上线（`waitForDeviceMs`，事件驱动+节流扫描）；每次上线/目录变化复核身份与端口双向唯一，冲突/不确定立即中止（未执行）。
 4. 通过现有 `withFlashSuspended` 独占端口：presence=`suspended`、关闭共享传输；另一笔并发烧录立即 `flash/port-busy`，期间普通写入被拒。
 5. 以 argv 数组执行 esptool，有界输出写回同一会话日志（`source:"flash"`），独立 `timeoutMs`。
@@ -665,11 +678,11 @@ ssh_close({ "project": "demo", "sessionId": "ssh-1" })
 **示例**
 
 ```json
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000", "sha256": "<64-hex>", "waitForDeviceMs": 330000, "resetAfter": "hard", "bootLogMs": 2000 })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.elf", "format": "auto" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "reset", "bootLogMs": 1000, "resetTimeoutMs": 15000 })
+serial_flash({ "project": "demo", "action": "history" })
 ```
 
 ### serial_wait
@@ -683,15 +696,14 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `sessionId` | string | 二选一 | — | 目标会话 id |
-| `stableId` | string | 二选一 | — | 目标设备的稳定 id（只找既有会话） |
+| `devSessionId` | string | 是 | — | 目标既有串口会话 id |
 | `event` | string | 否 | `"online"` | `online` / `offline` / `ambiguous` / `suspended` / `line` |
 | `match` | object | `line` 必填 | — | 仅 `event:"line"` 可用：`{ contains: string }`，1..128 字符；非 line 事件传会拒绝 |
 | `afterCursor` | integer | 否 | — | presence 事件游标（`event.cursor`）或 line 行游标（`nextCursor`/`line.cursor`），≥0 |
 | `timeoutMs` | integer | 否 | 30000 | 1..60000 |
 
-`sessionId` 与 `stableId` **必须正好提供一个**。设备可能还没有会话时，先调用
-`serial_open({ stableId, baudRate })` 建立持久会话（设备可离线），再 `serial_wait`。
+`devSessionId` **必须显式提供**（不接受 `stableId` 代替，也不查找默认/最新会话）。设备可能还没有会话时，先调用
+`serial_open({ stableId, baudRate })` 建立持久会话并取得会话 id，再把该 id 作为 `devSessionId` 调 `serial_wait`。
 
 **presence 等待返回**（`event` 为 `online`/`offline`/`ambiguous`/`suspended`）
 
@@ -765,27 +777,26 @@ serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "history" }
 **示例**
 
 ```json
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "online", "afterCursor": 6, "timeoutMs": 30000 })
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
-serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "line", "match": { "contains": "GAMMA-42" } })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "online", "afterCursor": 6, "timeoutMs": 30000 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "match": { "contains": "GAMMA-42" } })
 ```
 
 ### serial_raw_read
 
 按页读取串口会话捕获的原始 RX 字节（`transport.onData` 原样块，不解码、不拆行，**不含 TX**），
-默认以 base64 返回。
+只以 base64 返回；响应与所有错误都不包含宿主绝对路径（D7）。
 
 **参数**
 
 | 名字 | 类型 | 必填 | 默认 | 说明 |
 |---|---|---|---|---|
 | `project` | string | 是 | — | 项目键，逐字匹配 |
-| `sessionId` | string | 是 | — | 会话 id（活跃或已关闭都可） |
+| `devSessionId` | string | 是 | — | 会话 id（活跃或已关闭都可） |
 | `byteOffset` | integer | 否 | 0 | `raw.bin` 的**文件偏移**（不是逻辑流偏移） |
 | `maxBytes` | integer | 否 | 65536 | 1..1048576 |
-| `mode` | string | 否 | `"base64"` | `"base64"` 或 `"file"` |
 
-**返回（默认 `mode:"base64"`）**
+**返回**
 
 ```json
 { "ok": true, "sessionId": "serial-1", "fileRef": "raw://serial-1/raw.bin",
@@ -796,18 +807,7 @@ serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event
 - `byteOffset` 是 `raw.bin` 的文件偏移；从 0 开始，用 `nextOffset` 翻页直到 `eof: true`。
 - `gaps` 是逻辑流里从未落盘的区间（`{streamOffset, bytes}`），因此返回字节可能短于覆盖的流范围。
 - `fileRef` 不透明，不要把它变成宿主路径。
-
-**返回（显式 `mode:"file"`）**
-
-```json
-{ "ok": true, "sessionId": "serial-1", "mode": "file", "fileRef": "raw://serial-1/raw.bin",
-  "streamBytes": 4096, "persistedBytes": 2048, "lostBytes": 0, "lostChunks": 0, "gaps": [],
-  "paths": { "rawBin": "<宿主绝对路径>", "rawIndex": "<宿主绝对路径>", "rawMeta": "<宿主绝对路径>" } }
-```
-
-`mode:"file"` 不返回 base64 字节，只返回 `raw.bin`、`raw.index.ndjson`、`raw.meta.json` 的宿主本地
-绝对路径，供**本地 agent**直接读文件。宿主路径只在这种显式模式下出现；缺省响应和所有错误都绝不包含
-宿主路径。客户端不能传路径：会话只按项目作用域解析。
+- `mode` 参数已按 D7 移除：工具层与动作层拒绝该参数；原始字节只能按 `byteOffset` 分页取回，宿主路径不出现在响应或错误中。客户端不能传路径：会话只按项目作用域解析。
 
 **错误**：`session/not-found`、`logs/raw-not-found`、`logs/raw-unavailable`、`logs/read-failed`、
 `session/log-archive-unavailable`、`session/validation-failed`。
@@ -815,7 +815,7 @@ serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event
 **示例**
 
 ```json
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
 ```
 
 ## 典型流程
@@ -825,10 +825,10 @@ serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "
 ```json
 serial_status({ "project": "demo" })
 serial_open({ "project": "demo", "port": "COM3", "baudRate": 115200 })
-serial_write({ "project": "demo", "sessionId": "serial-1", "text": "help\r\n" })
-serial_read({ "project": "demo", "sessionId": "serial-1", "waitMs": 1000 })
-serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 43 })
-serial_close({ "project": "demo", "sessionId": "serial-1" })
+serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n" })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "waitMs": 1000 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "cursor": 43 })
+serial_close({ "project": "demo", "devSessionId": "serial-1" })
 ```
 
 每一步的失败都以 `{ok:false, error:{code,...}}` + `isError:true` 返回；`session/not-found` 通常表示
@@ -838,8 +838,8 @@ serial_close({ "project": "demo", "sessionId": "serial-1" })
 
 ```json
 serial_open({ "project": "demo", "baudRate": 115200, "stableId": "USB\\VID_303A&PID_1001\\X" })
-serial_wait({ "project": "demo", "stableId": "USB\\VID_303A&PID_1001\\X", "event": "online" })
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "afterCursor": 6 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "online" })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "offline", "afterCursor": 6 })
 ```
 
 `serial_wait` 本身不会打开端口；设备掉线/回来时串口会话保持原 id、日志与游标，离线时 `serial_read`/`serial_snapshot` 可读历史，`serial_write` 立即报错且不缓存，`serial_wait` 与 `serial_flash` 各自独立超时。
@@ -847,42 +847,43 @@ serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "offline", "a
 ### 关键字等待 → 跨周期报告 → 按证据引用取回
 
 ```json
-serial_wait({ "project": "demo", "sessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
+serial_wait({ "project": "demo", "devSessionId": "serial-1", "event": "line", "match": { "contains": "RX ready" }, "afterCursor": 0, "timeoutMs": 5000 })
 serial_status({ "project": "demo", "deviceId": "USB\\VID_303A&PID_1001\\X", "sinceSeq": 0 })
 serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "USB\\VID_303A&PID_1002\\Y"] })
-serial_read({ "project": "demo", "sessionId": "serial-1", "offsetBytes": 512 })
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 256 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "offsetBytes": 512 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 256 })
 ```
 
-`serial_status` 报告里的 `evidenceRefs[]` 给出 `sessionId` 与 `lineCursor`/`offsetBytes`/`rawByteOffset`；
-行归档用 `serial_read.offsetBytes` 取回，原始 RX 字节用 `serial_raw_read.byteOffset` 取回。时间线
+`serial_status` 报告里的 `evidenceRefs[]` 是统一 `log`/`raw` 单形状：`log` 给 `lineCursor`/`offsetBytes`，
+`raw` 给逻辑流偏移 `byteOffset`；行归档用 `serial_read.offsetBytes` 取回，
+原始 RX 字节按该引用取回（无缺口时与 `serial_raw_read.byteOffset` 文件偏移一致）。时间线
 （`device-timeline.json`）在 Host 重启后仍可读；下一次增量报告把上次 `newestSeq` 作为 `sinceSeq` 传回。
 
 ### SSH open → exec → close
 
 ```json
-ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "keyPath": "C:\\keys\\id_ed25519" })
-ssh_exec({ "project": "demo", "sessionId": "ssh-1", "command": "uname -a" })
-ssh_close({ "project": "demo", "sessionId": "ssh-1" })
+ssh_open({ "project": "demo", "host": "10.0.0.5", "username": "root", "profileId": "prod" })
+ssh_exec({ "project": "demo", "devSessionId": "ssh-1", "command": "uname -a" })
+ssh_close({ "project": "demo", "devSessionId": "ssh-1" })
 ```
 
 ### 烧录 probe → plan → flash
 
 ```json
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "probe" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
-serial_flash({ "project": "demo", "sessionId": "serial-1", "action": "flash", "portPath": "COM19", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "probe" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "plan", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
+serial_flash({ "project": "demo", "devSessionId": "serial-1", "action": "flash", "firmwarePath": "C:\\build\\app.bin", "offset": "0x10000" })
 ```
 
 ### 原始字节分页
 
 ```json
-serial_read({ "project": "demo", "sessionId": "serial-1", "cursor": 0 })
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
-serial_raw_read({ "project": "demo", "sessionId": "serial-1", "byteOffset": 65536, "maxBytes": 65536 })
+serial_read({ "project": "demo", "devSessionId": "serial-1", "cursor": 0 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 0, "maxBytes": 65536 })
+serial_raw_read({ "project": "demo", "devSessionId": "serial-1", "byteOffset": 65536, "maxBytes": 65536 })
 ```
 
-循环到 `eof: true` 为止；需要直接读文件的本地 agent 用 `mode:"file"` 取 `paths`。
+循环到 `eof: true` 为止；宿主路径不经 MCP 返回，按 `fileRef` + `byteOffset` 取回字节。
 
 ## 错误码总表
 
@@ -968,10 +969,79 @@ disconnected / state_unknown / restore_failed / cancelled`；错误对象带 `st
 `retryable`、`reference`、`next`。五工具的返回摘要还带 `source: "real"`、`simulated:false`、
 `operationId`、适用的 `sessionId/generation/runId/stopId/snapshotId/traceId/planId`。
 
-12 KB 预算：工具描述与参数级 description 已压缩；经 R2 嵌套 schema 补全后曾为 12,286 B，
-第三阶段扩展 `serial_status`/`serial_wait`/`serial_read` 参数与描述并同步压缩既有描述后，
-当前 `JSON.stringify(TOOLS)` 实测为 **12,241 B / 12,288 B（余 47 B，17 个工具）**；测量脚本：
-`scripts/debug-five/budget.mjs`。未修改 12,288 守卫、未删工具、未新增工具名、未弱化校验。
+18 KB 预算（owner item 176 后续拍板方案 A：守卫 18,432 B，五工具全部完整 per-action oneOf）：
+`tools/list` 的五个 debug 工具全部暴露完整逐 action `oneOf`（每个分支 `const action` + 该 action 允许参数 + `required`/`anyOf` +
+`additionalProperties:false`），由 `DEBUG_FIVE_TOOL_ACTIONS`（`debug_control` 复用
+`DEBUG_CONTROL_ACTIONS`）单一同源生成；`maxPauseMs` 等
+参数只出现在适用分支（如 `capture`），不再在顶层误导其他 action。经描述压缩与 18KB 守卫
+落地后，`JSON.stringify(TOOLS)` 实测为 **18,276 B / 18,432 B（余 156 B，17 个工具）**；
+测量脚本：`scripts/debug-five/budget.mjs`。未删工具、未新增工具名、未弱化校验。
+
+**`debug_session.probes` 五种枚举状态**（`enumeration.state` / `capabilities` / docs 同源）：
+
+| `enumeration.state` | `executed` | 含义与返回字段 |
+|---|---|---|
+| `debug-disabled` | `false` | 调试门未启用，**未执行**系统枚举（`unenumerated:"debug-disabled"`）；不代表无探针或驱动异常，`touchedHardware:false` |
+| `no-probe` | `true` | 已执行只读枚举但未发现可用探针；带 `matched/authorized/unauthorized/unrecognized` 过滤明细 |
+| `unauthorized` | `true` | 发现设备但当前项目/设备无连接授权；`probes:[]` + `unauthorizedProbes`（仅 `{probeRef,kind,locator}`） |
+| `connectable` | `true` | 发现可用探针，可显式 `debug_session.open`（仍需显式授权） |
+| `target-offline` | `true` | 已知 ESP32-S3 目标串口会话离线/深睡，等待自动重连；`target` 带 `sessionId/stableId/path/state/presence/lastSeen/offlineSince/reconnectAttempt/sleepSuspected` |
+
+`probes` 的 `enumeration` 含 `executed/state/reason/message/matched/authorized/unauthorized/
+unrecognized/target/unauthorizedProbes`；`touchedHardware:false`、
+`startedOpenOcd:false`、`openedSerial:false`、`source:"system-enumeration"` 恒成立。
+
+**五工具逐 action 单一同源表**（`DEBUG_FIVE_TOOL_ACTIONS`，其中 `debug_control` 复用
+`DEBUG_CONTROL_ACTIONS`）：`tools/list` 的五个工具 oneOf、工具层校验、后端校验、
+`capabilities.parameters` 与本表逐字一致。
+
+**`debug_control` 逐 action 参数表**：
+
+| action | 必填（含 oneOf） | 专属/常用可选参数与范围 | 授权 |
+|---|---|---|---|
+| `plan` | 无 | `sessionId,generation,core(0),actionName(9 个非 plan 控制动作，默认 capture),include(仅 actionName=capture)` | 无（纯计算，不触碰硬件） |
+| `capture` | `requestId,sessionId,include` | `generation,runId,stopId,core(0),resume:"if_running",maxPauseMs(50–5000),maxItems(1–32),maxBytes(4–4096)` | `grantRef action=capture` + 可选 `cleanupGrantRef` |
+| `halt` | `requestId,sessionId` | `generation,core(0),expectedState` | `grantRef action=halt` |
+| `resume` | `requestId,sessionId` | `generation,core(0),stopId` | `grantRef action=resume` |
+| `reset` | `requestId,sessionId`, `resetType∣type` | `generation,core(0),expectedState`；`resetType∈halt/run/init` | `grantRef action=reset` |
+| `step` | `requestId,sessionId` | `generation,core(0),level∣stepLevel(instruction；source 明确 unsupported),stopId` | `grantRef action=step` |
+| `breakpoint_set` | `requestId,sessionId,address` | `generation,core(0),length(2/4),type∣kind(仅 hw；软件断点 unsupported)` | `grantRef action=breakpoint` |
+| `breakpoint_remove` | `requestId,sessionId,handle` | `generation,core(0)` | `grantRef action=breakpoint` |
+| `watchpoint_set` | `requestId,sessionId,address` | `generation,core(0),length∣width(1/2/4),access∣type(r/w/a，rw→a)` | `grantRef action=watchpoint` |
+| `watchpoint_remove` | `requestId,sessionId,handle` | `generation,core(0)` | `grantRef action=watchpoint` |
+
+其余四工具逐 action 必填/允许参数摘要：
+
+| 工具 | action | 必填 | 其他允许参数 |
+|---|---|---|---|
+| `debug_session` | `probes` | 无 | 无 |
+| `debug_session` | `open` | `requestId,deviceRef,probeRef,profileRef` | `grantRef,elfRef,onClose(leave\|resume_if_host_paused),workspaceDevSessionId` |
+| `debug_session` | `state` | `devSessionId` | `generation,refresh` |
+| `debug_session` | `capabilities` | 无 | `sessionId,generation` |
+| `debug_session` | `close` | `devSessionId` | `generation,reason` |
+| `debug_inspect` | `read` | `items` | `snapshotId,sessionId,generation,live,grantRef,runId,stopId` |
+| `debug_trace` | `start` | `requestId,sessionId,source,streamRef` | `generation,filter,durationMs,maxEvents,intervalMs,grantRef` |
+| `debug_trace` | `status` / `stop` | `traceId` | 无 |
+| `debug_trace` | `read` | `traceId` | `after,limit` |
+| `debug_experiment` | `plan` | `sessionId,trigger,collect,compare` | `generation,repeat,timeoutMs,onGap,grantRef` |
+| `debug_experiment` | `start` | 无 | `planId,sessionId,generation,grantRef,requestId` |
+| `debug_experiment` | `status` / `result` / `cancel` | 无 | `planId,experimentId` |
+
+非法参数返回 `invalid_argument`（带 `details.reason`），不支持的操作/取值返回 `unsupported`
+（如 `core:1`、`step level:"source"`、软件断点、`trace.start source:rtt/swo`），绝不静默忽略。
+
+**P2 短时在线深睡可观测字段与预检警告**：会话投影（`serial_status`/`serial_list`/
+`sessions.get`）、`serial_wait` 与 presence 事件附加 `connectedAt`（连接建立）、
+`onlineAt`（设备上线）、`firstByteAt`（首字节，未收到为 `null`）、
+`lastOnlineDurationMs`/`lastOfflineDurationMs`、`stateReason` 与 `stateMessage`
+（`target-sleeping` / `waiting-reconnect` / `connection-timeout` / `connected` 等）。
+`serial_read.raw`、`serial_raw_read`、`rawSummary` 附加 `firstByteAt`/`lastByteAt` 与
+`gapStats:{lostBytes,lostChunks,gapCount,capturedDataZeroLoss,completeBootLogNoLoss:false,
+possibleEarlyBootLogGap:true,coverageNote}`：**已捕获数据零丢失 ≠ 完整启动日志无丢失**，
+USB 枚举前早期启动日志可能缺失，缺口显式暴露。`debug_control.plan` 的预检在目标在线窗口
+不足时给出 `warning/warnings`（`code:"online-window-insufficient"`、`estimatedDurationMs`、
+`observedWindowMs`、`autoResetOrHalt:false`、`requiresExplicitAuthorization:true`），
+只读既有投影与证据报告，绝不自动 reset/halt/改固件，真实 JTAG 仍需显式开门与授权。
 
 Phase 2A 入口决策：`/rpc` **不接受五工具执行动作**，五工具只经
 `/mcp` 的 tools/call 与壳/测试内部 `dispatchDebug()`；stdio MCP 代理把 debug 工具切到 `/mcp`。
@@ -983,11 +1053,13 @@ SSH 键盘输入、输入权仲裁、复制粘贴与独立烧录保留。人机�
 
 ### A 隔离 Host 审批与预绑定（离线验证）
 
-调试门开启时，生产组合额外装配壳管理动作 `debug.approval`，不属于 MCP 或 41 个公开动作。
+调试门开启时，生产组合额外装配壳管理动作 `debug.approval`，不属于 MCP 或 30 个公开动作。
 只有 F1 核验的 root + shell 可用。经 `/rpc` 提交 `params.projectKey`、`decision` 和 `grant`。
 `approve` 需提供唯一 id、同项目 projectKey、规范大写 MAC 的 esp32s3 设备号 deviceId、
 actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 只需 grant.id 和外层项目键。
-决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。生产组合忽略开发 grant 文件和环境授权。
+决定记入原 host-audit.json，生效配置在隔离根 debug-approvals.json。调试门开启时，debug 与危险烧录动作（`flash`/`erase`/`reset`）只认这份人类审批授权，审批台账为空即无可用授权（撤销立即生效，不回落环境变量）；调试门默认关闭时不装 `debug.approval`（不为烧录开调试门），此时烧录显式 `grantRef` 只认隔离根 `debug-grants.json` / `SKYLIGHT_DEBUG_GRANTS`（`loadGrants`）。两类授权一律与项目级令牌双校验并绑定真实会话 `targetDeviceId`、动作、影响与有效期。人类旁观不自动授权高影响操作，非人类/项目令牌不能写入审批台账。
+
+`serial_close` / `sessions.close` 只关闭串口/SSH 会话；对 role 为 `debug` 的会话返回 `session/validation-failed`（`details.reason:"debug-close-use-debug-session"`），引导使用 `debug_session action="close"` 完成断点/trace 清理与会话台账摘除。debug Channel 不暴露串口行/字节流，`subscribe`/`subscribeChannel` 对其抛 `session/validation-failed`（不抛 TypeError），WS 流订阅以 1008 干净关闭。
 
 可为 `debug_control.capture` 单独签发同项目、同设备、仅含动作 `cleanup`、影响为 `control` 的授权，
 调用时通过可选的 `cleanupGrantRef` 指明，不能复用 `grantRef` 或用普通 `resume` 授权代替。
@@ -1074,7 +1146,7 @@ actions、impact、expiresAt（毫秒时间戳），scope 为 device。`revoke` 
   提示，不把有界摘要当全集。持久归档（`host-audit.json`）按契约只存 `operationId`/`snapshotId` 等
   白名单引用，正文仍在 Host 快照存储；证据以「重新打开归档 → 按 snapshotId 经 MCP 读回同一正文」
   核对，不把内存审计替身当持久归档。
-- **S12 嵌套 schema**：`host/mcp-face.js` 在 12,288 B 内补 `items`/`include`（kind/core/names/address/
+- **S12 嵌套 schema**：`host/mcp-face.js` 在预算守卫内补 `items`/`include`（kind/core/names/address/
   length/depth/name/frame）、`filter.contains`、`trigger`、`collect`、`compare` 的 properties/required/
   enum/min/max，并修正 experiment 示例的 `generation` 与 `trigger.contains`；`toolArgumentProblem` 递归
   校验嵌套形状，在主机动作/资源之前拒绝；`debug_session.capabilities.parameters` 列出同一形状。

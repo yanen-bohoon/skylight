@@ -10,7 +10,7 @@ import { attachLogPersister } from '../host/log-persister.js';
 import {
   DEFAULT_FSYNC_INTERVAL_MS,
   MAX_PERSIST_BATCH_BYTES,
-  SerialLogArchive,
+  ChannelArchiveWriter,
 } from '../host/log-archive.js';
 
 /**
@@ -182,7 +182,7 @@ test('F6 水位字段：configuredFsyncInterval / lastDurableAt / durabilityLag 
   const directory = tempDir('fields');
   try {
     let clock = 1_000_000;
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => clock,
       fsyncIntervalMs: DEFAULT_FSYNC_INTERVAL_MS,
@@ -234,7 +234,7 @@ test('durabilityLag 是实测落后，不是配置推导：配置 5000ms 时仍�
   const directory = tempDir('lag-not-config');
   try {
     let clock = 2_000_000;
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => clock,
       fsyncIntervalMs: 5000,
@@ -265,7 +265,7 @@ test('在途批次字节：write 在途且尚未 persisted 时，inFlightBytes �
     const state = {};
     let releaseWrite;
     const writeGate = new Promise((resolve) => { releaseWrite = resolve; });
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: faultInjectingFs({ state, writeGate: () => writeGate }),
       fsyncIntervalMs: 5000,
@@ -307,7 +307,7 @@ test('慢盘持续积压：write 延迟超过 fsync 周期，多次 tick 后 dur
   try {
     const state = {};
     // 200ms 是 fsync 间隔的下限；write 每次 300ms，故意让盘比周期慢。
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: faultInjectingFs({ writeDelayMs: 300, state }),
       fsyncIntervalMs: 200,
@@ -358,7 +358,7 @@ test('持续积压也在安全串行点 sync：不与 write 并发，且不等�
   try {
     const state = { syncsWithBacklog: 0 };
     let writer = null;
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: faultInjectingFs({
         writeDelayMs: 250,
@@ -405,7 +405,7 @@ test('关闭排空与 sync 顺序：慢盘下也是先写完队列、再 fsync�
   const directory = tempDir('close-order');
   try {
     const events = [];
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: orderedSlowFs(40, events),
       fsyncIntervalMs: 5000,
@@ -444,7 +444,7 @@ test('磁盘满：write 失败标记 logs/write-failed，未落盘的行算丢�
   const directory = tempDir('write-fail');
   try {
     const failure = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: faultInjectingFs({ failWrite: () => failure }),
       fsyncIntervalMs: 200,
@@ -476,7 +476,7 @@ test('fsync 失败：标记 logs/fsync-failed，durable 停住，lag 与 inFligh
   const directory = tempDir('sync-fail');
   try {
     const failure = Object.assign(new Error('fsync failed'), { code: 'EIO' });
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: faultInjectingFs({ failSync: () => failure }),
       fsyncIntervalMs: 5000,
@@ -521,7 +521,7 @@ test('内部状态接口：SerialSession.getPersistenceStats 原样带出新水�
     };
     const session = new SerialSession({ id: 'serial-log-1', path: 'COM18', baudRate: 115200, transport });
     await session.open();
-    const archive = new SerialLogArchive({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 5000, compressOnClose: false });
+    const archive = new ChannelArchiveWriter({ directory, now: () => FIXED_NOW, fsyncIntervalMs: 5000, compressOnClose: false });
     const writer = await attachLogPersister({
       archive,
       session,
@@ -556,7 +556,7 @@ test('内部状态接口：SerialSession.getPersistenceStats 原样带出新水�
 test('空闲周期 fsync：不 flush 也会在一个周期后自动 durable 并记下 lastDurableAt', async () => {
   const directory = tempDir('idle-fsync');
   try {
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fsyncIntervalMs: 200,
       compressOnClose: false,
@@ -593,7 +593,7 @@ test('时间线从队头扣：两批接纳只 sync 第一批时，lag 按第二�
     let releaseSync;
     const syncGate = new Promise((resolve) => { releaseSync = resolve; });
     let syncGateArmed = true;
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       now: () => clock,
       fileSystem: faultInjectingFs({
@@ -643,7 +643,7 @@ test('批次预算：单批不超过 MAX_PERSIST_BATCH_BYTES，积压再深也�
   const directory = tempDir('batch-budget');
   try {
     const state = {};
-    const archive = new SerialLogArchive({
+    const archive = new ChannelArchiveWriter({
       directory,
       fileSystem: faultInjectingFs({ writeDelayMs: 5, state }),
       fsyncIntervalMs: 200,

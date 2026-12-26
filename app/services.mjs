@@ -12,7 +12,7 @@
  */
 
 import { join } from 'node:path';
-import { resolveLogArchiveDirectory, resolveLogArchiveSettings, SerialLogArchive } from '../host/log-archive.js';
+import { ChannelArchiveWriter, resolveLogArchiveDirectory, resolveLogArchiveSettings } from '../host/log-archive.js';
 import { resolveRawLogSettings } from '../host/raw-log.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { createPortCatalog, listPorts } from '../host/port-catalog.js';
@@ -25,7 +25,11 @@ import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createDebugApprovals } from '../host/debug-approvals.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { DevSessionIndex } from '../host/devsession-contract.js';
+import { loadGrants } from '../host/debug-grants.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
 import { SshConnectService } from '../host/ssh-connect.js';
@@ -35,10 +39,9 @@ import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ProjectRegistry } from '../host/project-registry.js';
-import { SshTerminalArchiveStore } from '../host/ssh-terminal-archive.js';
 
 /**
- * 端口目录：`ports.list` 与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
+ * 端口目录：壳端口目录与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
  *
  * 扫描缓存/节流/严格新鲜度统一由 `host/port-catalog.js` 的 `createPortCatalog` 维护：
  * `list` 供读口、`discover` 供打开/重连、`verify` 供烧录执行前检查（必须看到调用之后
@@ -62,7 +65,13 @@ function createProductionPortCatalog() {
  */
 function createActiveSessionTable() {
   const byProject = new Map();
-  const keyOf = (scope) => (typeof scope?.projectKey === 'string' && scope.projectKey !== '' ? scope.projectKey : 'uncategorized');
+  // 无项目作用域用独立内部键，绝不借用 `uncategorized`（那是已退役的旧迁移源项目键）。
+  const keyOf = (scope) => {
+    const projectKey = scope?.projectKey;
+    return typeof projectKey === 'string' && projectKey !== ''
+      ? `project\u0000${projectKey}`
+      : 'scope\u0000none';
+  };
   return {
     current(scope) {
       return byProject.get(keyOf(scope)) ?? null;
@@ -121,16 +130,38 @@ export function createHostServices({
   transportFactory,
   events = null,
   timelineOptions = undefined,
+  registry = null,
+  debugAdapterFactory = null,
+  debugEnumerateProbes = null,
+  debugListSerialPorts = null,
+  serialSessionFactory = null,
+  sshSessionFactory = null,
+  flashToolOptions = null,
+  sshTransportFactory = undefined,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
   }
 
   const portCatalog = catalog ?? createProductionPortCatalog();
+  // G4：唯一共享注册表（含唯一 DevSessionIndex），串口/SSH/debug Channel 同一份登记。
+  const sharedRegistry = registry ?? new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
 
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
   //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。
-  const serial = new SerialLogService({ catalog: portCatalog, now, transportFactory });
+  //    组合根传入唯一的 SessionRegistry（其内嵌唯一 DevSessionIndex），会话 open/close 同步登记。
+  const serial = new SerialLogService({
+    catalog: portCatalog,
+    now,
+    transportFactory,
+    registry: sharedRegistry,
+    ...(typeof serialSessionFactory === 'function' ? { createSession: serialSessionFactory } : {}),
+    ...(typeof sshSessionFactory === 'function' ? { createSshTerminalSession: sshSessionFactory } : {}),
+    ...(typeof transportFactory === 'function' ? { transportFactory } : {}),
+    ...(typeof sshTransportFactory === 'function' && sshSessionFactory === null ? {
+      createSshTerminalSession: (options) => new SshTerminalSession({ ...options, transportFactory: sshTransportFactory }),
+    } : {}),
+  });
   // 活动会话表（§4.4 B `sessions.activate`）：服务本体与两个会话对象都没有"谁被选中"这个概念，
   // 而它是**主机的选择**，不是会话的固有属性——挂在组合根装配出来的服务对象上，动作层只读它。
   // 按项目键各记一个：后到者覆盖；`null` 表示这个项目没有活动会话。
@@ -147,7 +178,7 @@ export function createHostServices({
   // 原始字节采集：owner 裁定默认开启；raw 与文本日志共用项目容量与会话目录。
   const rawSettings = resolveRawLogSettings(env);
   for (const warning of rawSettings.warnings ?? []) warn(`[serial-raw] ${warning}`);
-  const archive = new SerialLogArchive({
+  const archive = new ChannelArchiveWriter({
     directory: logsDir,
     retentionDays: logSettings.retentionDays,
     fsyncIntervalMs: logSettings.fsyncIntervalMs,
@@ -175,7 +206,6 @@ export function createHostServices({
   const storage = createSshStorage({ dataDir, fileSystem });
   const guard = new SshCommandGuard({ file: storage.guardFile });
   serial.setCommandGuard(guard);
-  serial.setSshArchiveStore(new SshTerminalArchiveStore({ documentStore: storage.archives }));
 
   const keyStore = new SshKeyStore({ secretStore: storage.secrets });
   const profileStore = new SshProfileStore({ documentStore: storage.profiles, keyStore });
@@ -224,7 +254,7 @@ export function createHostServices({
     flashRecords,
     now,
   });
-  const flash = createSerialFlashTool({ service: serial, now, records: flashRecords, timeline: evidence });
+  const flash = createSerialFlashTool({ service: serial, now, records: flashRecords, timeline: evidence, ...(flashToolOptions ?? {}) });
 
   // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。
@@ -264,7 +294,6 @@ export function createHostServices({
       }
     };
     await addFromDocument(storage.profiles, (doc) => Object.keys(doc?.projects ?? {}));
-    await addFromDocument(storage.archives, (doc) => Object.values(doc?.archives ?? {}).map((entry) => entry?.projectKey));
     await addFromDocument(storage.audit, (doc) => (Array.isArray(doc?.events) ? doc.events.map((entry) => entry?.projectKey) : []));
     await addFromDocument(storage.hostAudit, (doc) => (Array.isArray(doc?.entries) ? doc.entries.map((entry) => entry?.project) : []));
     return keys;
@@ -288,7 +317,17 @@ export function createHostServices({
     audit: hostAudit,
     env,
     now,
+    registry: sharedRegistry,
+    ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
+    ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
+    ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
   });
+  // G4：高影响烧录操作（flash/erase/reset）的显式 grant 来源（单一来源，不混源回落）：
+  // - 调试门开启：只认人类审批台账 debug-approvals.json（含 flash/erase/reset 动作的 grant），
+  //   撤销立即失效，不回落环境变量/开发 grant 文件；
+  // - 调试门关闭：不装 debug.approval（不开调试门），烧录授权只读隔离根 grant 文件 / SKYLIGHT_DEBUG_GRANTS。
+  const flashGrants = () => (approvals !== null ? approvals.grants() : loadGrants({ env }));
+  serial.flashGrantProvider = flashGrants;
 
   return {
     sessions: serial,
@@ -305,6 +344,7 @@ export function createHostServices({
     projects,
     debugTools,
     debugApproval: approvals?.decide,
+    flashGrants,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

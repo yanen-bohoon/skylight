@@ -9,6 +9,8 @@
  * 换成「长度 + sha256 前 12 位」，所以这里整条交过去也写不进文件。
  */
 
+import { GLOBAL_SCOPE, resolveProjectKey } from './project-scope.js';
+
 export const GUARD_BLOCKED_CODE = 'terminal/command-blocked';
 
 /** 与 `ssh-terminal-session.js` 的 blocked 错误同一句提示（给能跑这条命令的人类）。 */
@@ -82,6 +84,7 @@ export async function recordGuardBlock(ctx, { action, sessionId, rule, command }
   const audit = ctx?.services?.audit;
   if (audit === null || typeof audit?.recordBestEffort !== 'function') return null;
   const display = ctx.client !== null && typeof ctx.client === 'object' ? ctx.client : {};
+  const project = guardAuditProject(ctx, sessionId);
   return audit.recordBestEffort({
     client: {
       // F1：actor 来自验证后的身份，展示用 name/pid 仍可来自请求体。
@@ -91,12 +94,24 @@ export async function recordGuardBlock(ctx, { action, sessionId, rule, command }
     },
     sessionId,
     sessionType: 'ssh',
-    ...typeof ctx.scope?.projectKey === 'string' && ctx.scope.projectKey !== ''
-      ? { project: ctx.scope.projectKey }
-      : {},
+    ...(project === null ? {} : { project }),
     action,
     outcome: 'blocked',
     code: GUARD_BLOCKED_CODE,
     details: { rule: rule.id, usage: rule.usage, command },
   });
+}
+
+function guardAuditProject(ctx, sessionId) {
+  const direct = ctx?.scope?.projectKey ?? ctx?.params?.projectKey ?? null;
+  if (typeof direct === 'string' && direct.trim() !== '' && direct.trim() !== 'uncategorized') {
+    try { return resolveProjectKey(direct); } catch { /* 试会话归属 */ }
+  }
+  try {
+    // 只按单会话描述符查归属，不做全机 sessions.list 扫描。
+    const descriptor = ctx?.services?.sessions?.channelDescriptor?.({ devSessionId: sessionId, scope: GLOBAL_SCOPE });
+    const project = descriptor?.projectKey ?? null;
+    if (typeof project === 'string' && project !== 'uncategorized') return resolveProjectKey(project);
+  } catch { /* 不写无项目审计 */ }
+  return null;
 }

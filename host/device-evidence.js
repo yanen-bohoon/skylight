@@ -9,6 +9,14 @@
 import { parseEspLogLine } from './esp-log.js';
 import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
 import { TIMELINE_MAX_EVENTS_PER_DEVICE } from './device-timeline.js';
+import {
+  EMPTY_SHA256,
+  createChannelEvidenceRef,
+  defaultChannelIdOf,
+  deriveArchiveId,
+  normalizeEvidenceRef,
+  normalizeEvidenceAt,
+} from './devsession-contract.js';
 
 const MAX_REPORT_DEVICES = 8;
 const MAX_REPORT_REFS = 512;
@@ -46,41 +54,122 @@ function deviceKeyOf(projectKey, deviceId) {
   return `${projectKey}\u0000${deviceId}`;
 }
 
-function evidenceRefOf(detail, { at, source, lineCursor = undefined, offsetBytes = undefined, rawByteOffset = undefined } = {}) {
-  const sessionId = typeof detail?.sessionId === 'string' && detail.sessionId !== '' ? detail.sessionId : null;
-  if (sessionId === null) return null;
-  const ref = {
-    sessionId,
-    at: isoOf(at, Date.now()),
-    ...(typeof source === 'string' && source !== '' ? { source } : {}),
-  };
-  if (Number.isInteger(lineCursor) && lineCursor >= 0) ref.lineCursor = lineCursor;
-  if (Number.isInteger(offsetBytes) && offsetBytes >= 0) ref.offsetBytes = offsetBytes;
-  if (Number.isInteger(rawByteOffset) && rawByteOffset >= 0) ref.rawByteOffset = rawByteOffset;
-  return ref;
+function atMsOf(value, fallback = Date.now()) {
+  if (Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.trunc(value);
+  if (typeof value === 'string') {
+    const parsed = Date.parse(value);
+    if (!Number.isNaN(parsed) && parsed >= 0) return parsed;
+  }
+  const fallbackMs = Number.isFinite(fallback) ? fallback : 0;
+  return Math.trunc(Math.max(0, fallbackMs));
 }
 
+/** Channel 身份五元组：串口/SSH/debug 各自 source 与身份不被混成一条流。 */
+function refIdentityOf(detail, source) {
+  const sessionId = typeof detail?.sessionId === 'string' && detail.sessionId !== '' ? detail.sessionId : null;
+  if (sessionId === null) return null;
+  const resolvedSource = typeof source === 'string' && source !== ''
+    ? source
+    : (typeof detail?.source === 'string' && detail.source !== '' ? detail.source : 'serial');
+  const projectKey = typeof detail?.projectKey === 'string' ? detail.projectKey : '';
+  const channelId = typeof detail?.channelId === 'string' && detail.channelId !== ''
+    ? detail.channelId
+    : defaultChannelIdOf(sessionId, resolvedSource === 'ssh' ? 'ssh' : 'serial');
+  const generation = Number.isInteger(detail?.generation) && detail.generation >= 0 ? detail.generation : 0;
+  const archiveId = typeof detail?.archiveId === 'string' && detail.archiveId !== ''
+    ? detail.archiveId
+    : deriveArchiveId({ projectKey, devSessionId: sessionId, channelId, generation });
+  const devSessionId = typeof detail?.devSessionId === 'string' && detail.devSessionId !== ''
+    ? detail.devSessionId
+    : sessionId;
+  return {
+    sessionId,
+    devSessionId,
+    source: resolvedSource,
+    projectKey,
+    channelId,
+    generation,
+    archiveId,
+    ...typeof detail?.targetDeviceId === 'string' && detail.targetDeviceId !== '' ? { targetDeviceId: detail.targetDeviceId } : {},
+    ...typeof detail?.executionHostId === 'string' && detail.executionHostId !== '' ? { executionHostId: detail.executionHostId } : {},
+  };
+}
+
+/**
+ * 统一 evidenceRef 集合（RFC §3.5）：一行证据行可同时给出 `log`（lines.ndjson 游标）
+ * 与 `raw`（raw.bin 字节偏移）两条单形状引用，不再把两者拼在同一个对象上（旧双形状已删除）。
+ */
+function evidenceRefsOf(detail, {
+  at,
+  source = 'serial',
+  lineCursor = undefined,
+  offsetBytes = undefined,
+  length = undefined,
+  sha256 = undefined,
+  rawOffset = undefined,
+  rawLength = undefined,
+  rawSha256 = undefined,
+} = {}) {
+  const identity = refIdentityOf(detail, source);
+  if (identity === null) return [];
+  const atMs = atMsOf(at, Date.now());
+  const refs = [];
+  const cursor = Number.isInteger(lineCursor)
+    ? lineCursor
+    : (Number.isInteger(detail?.lineCursor) ? detail.lineCursor : null);
+  if (cursor !== null || Number.isInteger(offsetBytes)) {
+    const offset = Number.isInteger(offsetBytes)
+      ? offsetBytes
+      : (Number.isInteger(detail?.endOffsetBytes) && detail.endOffsetBytes >= 0 ? detail.endOffsetBytes : 0);
+    refs.push(createChannelEvidenceRef({
+      kind: 'log',
+      ...identity,
+      lineCursor: cursor ?? 0,
+      offsetBytes: offset,
+      length: Number.isInteger(length) && length >= 0 ? length : 0,
+      sha256: typeof sha256 === 'string' && sha256 !== '' ? sha256 : EMPTY_SHA256,
+      at: atMs,
+    }));
+  }
+  if (Number.isInteger(rawOffset) && rawOffset >= 0) {
+    refs.push(createChannelEvidenceRef({
+      kind: 'raw',
+      ...identity,
+      byteOffset: rawOffset,
+      length: Number.isInteger(rawLength) && rawLength >= 0 ? rawLength : 0,
+      sha256: typeof rawSha256 === 'string' && rawSha256 !== '' ? rawSha256 : EMPTY_SHA256,
+      at: atMs,
+    }));
+  }
+  return refs;
+}
+
+/** 持久化/输入 ref -> 统一 log/raw 形状；旧双形状或非法字段一律丢弃（null，不静默改写）。 */
 function normalizeRefs(refs) {
   if (!Array.isArray(refs)) return [];
   const out = [];
   for (const ref of refs) {
-    if (ref === null || typeof ref !== 'object') continue;
-    if (typeof ref.sessionId !== 'string' || ref.sessionId === '') continue;
-    const normalized = {
-      sessionId: ref.sessionId,
-      at: isoOf(ref.at, Date.now()),
-      ...(typeof ref.source === 'string' && ref.source !== '' ? { source: ref.source } : {}),
-    };
-    if (Number.isInteger(ref.lineCursor) && ref.lineCursor >= 0) normalized.lineCursor = ref.lineCursor;
-    if (Number.isInteger(ref.offsetBytes) && ref.offsetBytes >= 0) normalized.offsetBytes = ref.offsetBytes;
-    if (Number.isInteger(ref.rawByteOffset) && ref.rawByteOffset >= 0) normalized.rawByteOffset = ref.rawByteOffset;
-    out.push(normalized);
+    const normalized = normalizeEvidenceRef(ref);
+    if (normalized !== null) out.push(normalized);
   }
   return out;
 }
 
 function refKey(ref) {
-  return JSON.stringify([ref.sessionId, ref.at, ref.source ?? '', ref.lineCursor ?? null, ref.offsetBytes ?? null, ref.rawByteOffset ?? null]);
+  return JSON.stringify([
+    ref.kind,
+    ref.archiveId,
+    ref.channelId,
+    ref.sessionId,
+    ref.source ?? '',
+    ref.lineCursor ?? null,
+    ref.offsetBytes ?? null,
+    ref.byteOffset ?? null,
+    ref.length ?? null,
+    ref.sha256 ?? null,
+    ref.at ?? null,
+  ]);
 }
 
 function dedupeRefs(refs, cap = MAX_REPORT_REFS) {
@@ -145,9 +234,20 @@ function detailOf(event) {
     presence: typeof event.presence === 'string' ? event.presence : null,
     lossCause: typeof event.lossCause === 'string' ? event.lossCause : null,
     reason: typeof event.reason === 'string' ? event.reason : null,
+    channelId: typeof event.channelId === 'string' && event.channelId !== '' ? event.channelId : null,
+    source: typeof event.source === 'string' && event.source !== '' ? event.source : null,
+    archiveId: typeof event.archiveId === 'string' && event.archiveId !== '' ? event.archiveId : null,
+    endpointId: typeof event.endpointId === 'string' && event.endpointId !== '' ? event.endpointId : null,
+    targetDeviceId: typeof event.targetDeviceId === 'string' && event.targetDeviceId !== '' ? event.targetDeviceId : null,
+    executionHostId: typeof event.executionHostId === 'string' && event.executionHostId !== '' ? event.executionHostId : null,
     lineCursor: Number.isInteger(event.lineCursor) ? event.lineCursor : null,
     offsetBytes: Number.isInteger(event.offsetBytes) ? event.offsetBytes : null,
-    rawByteOffset: Number.isInteger(event.rawByteOffset) ? event.rawByteOffset : null,
+    endOffsetBytes: Number.isInteger(event.endOffsetBytes) ? event.endOffsetBytes : null,
+    lineLength: Number.isInteger(event.lineLength) ? event.lineLength : null,
+    lineSha256: typeof event.lineSha256 === 'string' && event.lineSha256 !== '' ? event.lineSha256 : null,
+    rawOffset: Number.isInteger(event.rawOffset) ? event.rawOffset : null,
+    rawLength: Number.isInteger(event.rawLength) ? event.rawLength : null,
+    rawSha256: typeof event.rawSha256 === 'string' && event.rawSha256 !== '' ? event.rawSha256 : null,
     at: Number.isFinite(event.at) ? event.at : (Number.isFinite(event.raw?.at) ? event.raw.at : null),
   };
 }
@@ -598,7 +698,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   };
 }
 
-function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
+function buildUnverified({ flashes, cycleItems, events, extraGaps, expectedFirmwareSha256 = null }) {
   const out = [];
   for (const record of flashes) {
     const reasons = [];
@@ -610,6 +710,10 @@ function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
       ? (typeof firmware?.sourceElfSha256 === 'string' && /^[0-9a-f]{64}$/i.test(firmware.sourceElfSha256))
       : imageSha;
     if (firmware === null || typeof firmware !== 'object' || !hasSource) reasons.push('firmware-fingerprint-unproven');
+    const wrongElf = expectedFirmwareSha256 !== null
+      && typeof firmware?.imageSha256 === 'string'
+      && firmware.imageSha256.toLowerCase() !== expectedFirmwareSha256.toLowerCase();
+    if (wrongElf) reasons.push('wrong-elf');
     if (reasons.length === 0) continue;
     out.push({
       kind: 'flash',
@@ -617,6 +721,7 @@ function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
       sessionId: record?.sessionId ?? null,
       outcome: record?.outcome ?? 'unknown',
       reasons,
+      ...wrongElf ? { wrongElf: true, expectedSha256: expectedFirmwareSha256, actualSha256: firmware.imageSha256 } : {},
       verified: false,
       at: record?.finishedAt ?? record?.startedAt ?? null,
       evidenceRefs: normalizeRefs(record?.evidenceRefs),
@@ -696,6 +801,86 @@ function buildUnverified({ flashes, cycleItems, events, extraGaps }) {
   return out;
 }
 
+function refsOfReport({ events = [], flashes = [], projectKey }) {
+  const out = [];
+  const seen = new Set();
+  for (const ref of [
+    ...events.flatMap((event) => event.evidenceRefs ?? []),
+    ...flashes.flatMap((record) => normalizeRefs(record.evidenceRefs)),
+  ]) {
+    const normalized = normalizeEvidenceRef(ref);
+    if (normalized === null) continue;
+    const key = JSON.stringify([normalized.kind, normalized.archiveId, normalized.channelId,
+      normalized.kind === 'log' ? normalized.offsetBytes : normalized.byteOffset, normalized.length]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(normalized);
+  }
+  return { refs: out, projectKey };
+}
+
+function buildEvidenceAnomalies({ flashes, events, nowMs, clockDriftThresholdMs }) {
+  const anomalies = [];
+  const anomaliesSeen = new Set();
+  const push = (entry) => {
+    const key = JSON.stringify([entry.kind, entry.at ?? null, entry.evidenceRefs ?? []]);
+    if (anomaliesSeen.has(key)) return;
+    anomaliesSeen.add(key);
+    anomalies.push(entry);
+  };
+  // 时钟漂移：同一条证据链里后发生的事实事件 `at` 早于其引用的归档证据 `at`（超阈值）。
+  for (const event of events) {
+    const eventMs = atMsOf(event.at, null);
+    if (eventMs === null) continue;
+    for (const ref of event.evidenceRefs ?? []) {
+      const refMs = normalizeEvidenceAt(ref.at);
+      if (refMs === null) continue;
+      const driftMs = refMs - eventMs;
+      if (driftMs > clockDriftThresholdMs) {
+        push({
+          kind: 'clock-drift',
+          reason: 'evidence-after-event',
+          at: event.at,
+          evidenceAt: ref.at,
+          driftMs,
+          seq: event.seq ?? null,
+          verified: false,
+          evidenceRefs: [ref],
+        });
+      }
+    }
+  }
+  // 数据丢失：时间线 gap 事件、未闭合缺口或 raw lostBytes/lostChunks 非零。
+  for (const event of events) {
+    if (event.kind !== 'gap') continue;
+    const lost = Number.isFinite(event.details?.lostLines)
+      ? event.details.lostLines
+      : (Number.isFinite(event.details?.count) ? event.details.count : null);
+    push({
+      kind: 'data-loss',
+      reason: event.reason ?? 'gap',
+      at: event.at,
+      lostBytes: null,
+      lostLines: lost,
+      verified: false,
+      evidenceRefs: event.evidenceRefs ?? [],
+    });
+  }
+  for (const record of flashes) {
+    if (record?.verification === 'failed' || (record?.executed === true && record?.outcome === 'failed')) {
+      push({
+        kind: 'flash-failure',
+        reason: record?.outcome ?? 'flash-failed',
+        flashId: record.flashId ?? null,
+        at: record.finishedAt ?? record.startedAt ?? null,
+        verified: false,
+        evidenceRefs: normalizeRefs(record.evidenceRefs),
+      });
+    }
+  }
+  return anomalies;
+}
+
 function buildFirmware(flashes) {
   const out = [];
   for (const record of flashes) {
@@ -718,18 +903,24 @@ export class DeviceEvidenceService {
   #timeline;
   #sessions;
   #flashRecords;
+  #archive;
+  #clockDriftThresholdMs;
   #now;
   #deviceStates = new Map();
   #openGaps = new Map();
   #unsubscribe = [];
 
-  constructor({ timeline, sessions = null, flashRecords = null, now = Date.now } = {}) {
+  constructor({ timeline, sessions = null, flashRecords = null, archive = null, clockDriftThresholdMs = 60_000, now = Date.now } = {}) {
     if (timeline === null || typeof timeline !== 'object' || typeof timeline.appendBestEffort !== 'function') {
       throw new TypeError('DeviceEvidenceService requires a timeline store');
     }
     this.#timeline = timeline;
     this.#sessions = sessions;
     this.#flashRecords = flashRecords;
+    this.#archive = archive ?? (sessions !== null && typeof sessions === 'object' ? (sessions.logArchive ?? null) : null);
+    this.#clockDriftThresholdMs = Number.isFinite(clockDriftThresholdMs) && clockDriftThresholdMs >= 0
+      ? Math.trunc(clockDriftThresholdMs)
+      : 60_000;
     this.#now = typeof now === 'function' ? now : Date.now;
     if (sessions !== null && typeof sessions === 'object') {
       const bind = (name, handler) => {
@@ -755,6 +946,7 @@ export class DeviceEvidenceService {
         path: path ?? null,
         presence: null,
         sessionId: null,
+        generation: null,
         bootEpoch: 0,
         bootRecordedForEpoch: null,
         nonPhysicalOffline: false,
@@ -769,13 +961,80 @@ export class DeviceEvidenceService {
     return state;
   }
 
+  /**
+   * 入站事件的 generation 门（RFC §2.3.2）：以 Channel/会话的权威代次为准（可由
+   * `sessions.channelGenerationOf` 查询；关闭事件在注册表移除后回退到已记录代次）。
+   * - incoming < 当前：旧代次迟到事件，一律丢弃（不写投影/时间线/状态）；
+   * - incoming > 当前：未来代次是协议错误，同样拒绝且不得推进当前代次；
+   * - incoming == 当前：接受；`advance` 表示相对上次已记录代次前进（新窗口）。
+   * - 新会话（sessionId 变化）只在 `resetSession` 允许重新建立代次基线。
+   *
+   * 返回 `{ accept, stale, future, protocolError, advance, resetSession? }`；
+   * 缺 generation 的旧事件按当前代次放行。
+   */
+  #generationGate(detail, state, { resetSession = false } = {}) {
+    if (!Number.isInteger(detail?.generation)) {
+      return { accept: true, stale: false, future: false, protocolError: false, advance: false };
+    }
+    const authority = this.#authorityGenerationOf(detail.sessionId);
+    const sessionChanged = state.sessionId !== null && detail.sessionId !== null
+      && detail.sessionId !== state.sessionId;
+    if (sessionChanged) {
+      if (authority !== null && detail.generation !== authority) {
+        return detail.generation < authority
+          ? { accept: false, stale: true, future: false, protocolError: false, advance: false }
+          : { accept: false, stale: false, future: true, protocolError: true, advance: false };
+      }
+      if (!resetSession) {
+        // 新会话事件先于 opened 到达（open 窗口日志行）：由其自身 Channel 权威代次判定是否
+        // 过期/未来；代次匹配时仅允许调用方按 preOnline 暂存，不得改写当前会话状态。
+        return {
+          accept: false, stale: false, future: false, protocolError: false, advance: false,
+          sessionMismatch: true, authorityMatched: authority !== null,
+        };
+      }
+      return { accept: true, stale: false, future: false, protocolError: false, advance: true, resetSession: true };
+    }
+    const current = authority !== null ? authority : state.generation;
+    if (current === null) {
+      return { accept: true, stale: false, future: false, protocolError: false, advance: true };
+    }
+    if (detail.generation < current) {
+      return { accept: false, stale: true, future: false, protocolError: false, advance: false };
+    }
+    if (detail.generation > current) {
+      return { accept: false, stale: false, future: true, protocolError: true, advance: false };
+    }
+    const advances = state.generation === null || detail.generation > state.generation;
+    return { accept: true, stale: false, future: false, protocolError: false, advance: advances };
+  }
+
+  #authorityGenerationOf(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    if (typeof this.#sessions?.channelGenerationOf !== 'function') return null;
+    try {
+      const generation = this.#sessions.channelGenerationOf(sessionId);
+      return Number.isInteger(generation) && generation >= 0 ? generation : null;
+    } catch {
+      return null;
+    }
+  }
+
+  #applyGenerationGate(state, detail, gate) {
+    if (gate.advance && Number.isInteger(detail?.generation)) state.generation = detail.generation;
+    if (gate.resetSession) {
+      state.sessionId = detail.sessionId ?? state.sessionId;
+      state.generation = Number.isInteger(detail?.generation) ? detail.generation : null;
+    }
+  }
+
   #append(projectKey, deviceId, event) {
     return this.#timeline.appendBestEffort(projectKey, deviceId, event);
   }
 
   #appendGapForOpen(open, untilIso, detail = null) {
     if (open === undefined || open === null) return;
-    const ref = detail === null ? open.evidenceRefs : [evidenceRefOf(detail, { at: untilIso, source: 'serial' })].filter(Boolean);
+    const refs = detail === null ? open.evidenceRefs : evidenceRefsOf(detail, { at: untilIso, source: 'serial' });
     const details = {
       ...(open.details !== null && typeof open.details === 'object' ? open.details : {}),
       ...(Number.isInteger(open.startSeq) ? { startSeq: open.startSeq } : {}),
@@ -788,7 +1047,7 @@ export class DeviceEvidenceService {
       sessionId: open.sessionId ?? detail?.sessionId ?? null,
       port: open.port ?? detail?.path ?? null,
       validity: 'unverified',
-      evidenceRefs: [...(open.evidenceRefs ?? []), ...ref],
+      evidenceRefs: [...(open.evidenceRefs ?? []), ...refs],
       details: Object.keys(details).length > 0 ? details : undefined,
     });
   }
@@ -802,13 +1061,22 @@ export class DeviceEvidenceService {
 
   #handleOnline(detail, atIso) {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+    const gate = this.#generationGate(detail, state, { resetSession: true });
+    if (!gate.accept) return; // 旧代次迟到 online 不得改写当前投影
     const priorPath = normalizedPathOf(state.path);
     const nextPath = normalizedPathOf(detail.path);
     const priorPresence = state.presence;
-    // 新会话（sessionId 变化）是新的观测会话：旧会话的 boot 去重/复位窗口等运行时状态不得延续到新会话，
-    // 新会话 open() 窗口暂存的证据按新 bootEpoch 落盘（不写旧 epoch、不因旧 bootRecordedForEpoch 吞掉新 boot）。
-    const sessionChanged = state.sessionId !== null && detail.sessionId !== null
-      && detail.sessionId !== state.sessionId;
+    const previousGeneration = Number.isInteger(state.generation) ? state.generation : null;
+    const generationAdvanced = Number.isInteger(previousGeneration)
+      && Number.isInteger(detail.generation) && detail.generation > previousGeneration;
+    // 烧录挂起后恢复会推进 generation，但仍是同一在线窗口（suspended → online），
+    // 不得当成新会话/新 bootEpoch/新 online。只有真实重连或换会话才是新观测窗口。
+    const generationIsReconnect = generationAdvanced && priorPresence !== 'suspended';
+    // 新会话（sessionId 变化）或真实重连的新 generation 都是新的观测窗口：
+    // 旧窗口的 boot 去重/复位状态不得延续。
+    const sessionChanged = (state.sessionId !== null && detail.sessionId !== null
+      && detail.sessionId !== state.sessionId) || generationIsReconnect;
+    this.#applyGenerationGate(state, detail, gate);
     if (sessionChanged) {
       state.pendingReset = null;
       state.bootRecordedForEpoch = null;
@@ -820,7 +1088,7 @@ export class DeviceEvidenceService {
       state.presence = 'online';
       return;
     }
-    const ref = evidenceRefOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
+    const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
     const inResetWindow = state.pendingReset !== null;
     if (priorPath !== null && nextPath !== null && priorPath !== nextPath) {
       // 端口迁移：作为同一设备时间线内的迁移/延续段；真实离线后的迁移开启新段（允许随后的 wake-boot
@@ -838,7 +1106,7 @@ export class DeviceEvidenceService {
         bootEpoch: state.bootEpoch,
         validity: 'observed',
         details: { wakeup: false, connection: reconnectAfterOffline ? 'reconnect' : 'continuation' },
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
       });
       state.path = detail.path ?? state.path;
       state.sessionId = detail.sessionId ?? state.sessionId;
@@ -868,7 +1136,7 @@ export class DeviceEvidenceService {
       validity: 'observed',
       // 在线事件只标记连接段；真实唤醒必须由设备侧 sleep-enter + offline + wake-boot 证据推导（derive）。
       details: { wakeup: false, connection: firstOnline ? 'initial' : 'reconnect' },
-      evidenceRefs: ref === null ? [] : [ref],
+      evidenceRefs: refs,
     });
     this.#flushPreOnline(detail, state);
   }
@@ -889,30 +1157,30 @@ export class DeviceEvidenceService {
       bootEpoch: epoch,
       validity: 'observed',
     };
-    if (pre.boot === true && pre.ref !== null && state.bootRecordedForEpoch !== epoch) {
+    if (pre.boot === true && Array.isArray(pre.refs) && pre.refs.length > 0 && state.bootRecordedForEpoch !== epoch) {
       state.bootRecordedForEpoch = epoch;
       this.#append(detail.projectKey, detail.stableId, {
         ...base,
         kind: 'boot',
         at: pre.at,
-        evidenceRefs: [pre.ref],
+        evidenceRefs: pre.refs,
       });
     }
-    if (pre.sleepEnter === true && pre.sleepRef !== null) {
+    if (pre.sleepEnter === true && Array.isArray(pre.sleepRefs) && pre.sleepRefs.length > 0) {
       state.sleepEnterInSegment = true;
       this.#append(detail.projectKey, detail.stableId, {
         ...base,
         kind: 'sleep-enter',
         at: pre.sleepAt ?? pre.at,
-        evidenceRefs: [pre.sleepRef],
+        evidenceRefs: pre.sleepRefs,
       });
     }
-    if (pre.wakeBoot === true && pre.wakeRef !== null) {
+    if (pre.wakeBoot === true && Array.isArray(pre.wakeRefs) && pre.wakeRefs.length > 0) {
       this.#append(detail.projectKey, detail.stableId, {
         ...base,
         kind: 'wake-boot',
         at: pre.wakeAt ?? pre.at,
-        evidenceRefs: [pre.wakeRef],
+        evidenceRefs: pre.wakeRefs,
       });
     }
   }
@@ -921,6 +1189,9 @@ export class DeviceEvidenceService {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     // 新会话已上线后，旧会话迟到的 offline 不得把新会话的证据状态压回离线。
     if (state.sessionId !== null && detail.sessionId !== null && detail.sessionId !== state.sessionId) return;
+    const gate = this.#generationGate(detail, state);
+    if (!gate.accept) return; // 旧 generation 迟到的 offline 丢弃
+    this.#applyGenerationGate(state, detail, gate);
     // 离开 offline 前的暂存只属于当前这一段；失败 open 或切到别的会话残留不得带入后续段。
     if (state.preOnlineBoot !== null && state.preOnlineBoot !== undefined
       && state.preOnlineBoot.sessionId !== detail.sessionId) {
@@ -936,7 +1207,7 @@ export class DeviceEvidenceService {
     state.presence = 'offline';
     state.nonPhysicalOffline = nonPhysical;
     state.sleepEnterInSegment = false;
-    const ref = evidenceRefOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
+    const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
     this.#append(detail.projectKey, detail.stableId, {
       kind: 'offline',
       at: atIso,
@@ -950,7 +1221,7 @@ export class DeviceEvidenceService {
         ...(sleepEvidence ? { sleepEvidence: 'enter-deep-sleep-log' } : {}),
       },
       validity: 'observed',
-      evidenceRefs: ref === null ? [] : [ref],
+      evidenceRefs: refs,
     });
   }
 
@@ -968,10 +1239,13 @@ export class DeviceEvidenceService {
     }
     if (detail.presence === 'ambiguous') {
       const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+      const gate = this.#generationGate(detail, state);
+      if (!gate.accept) return;
+      this.#applyGenerationGate(state, detail, gate);
       state.presence = 'ambiguous';
       state.sleepEnterInSegment = false;
       state.preOnlineBoot = null;
-      const ref = evidenceRefOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
+      const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
       this.#append(detail.projectKey, detail.stableId, {
         kind: 'ambiguous',
         at: atIso,
@@ -980,26 +1254,33 @@ export class DeviceEvidenceService {
         reason: detail.reason ?? 'identity-ambiguous',
         bootEpoch: state.bootEpoch,
         validity: 'ambiguous',
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
       });
       return;
     }
     if (detail.presence === 'suspended') {
       // 烧录挂起只改变内部状态，不记 offline 事件、不闭合周期（同一次在线会话延续）。
       const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
+      const gate = this.#generationGate(detail, state);
+      if (!gate.accept) return;
+      this.#applyGenerationGate(state, detail, gate);
       state.presence = 'suspended';
     }
   }
 
   #lineRef(detail, event, atIso) {
-    return evidenceRefOf(
+    return evidenceRefsOf(
       { ...detail, lineCursor: detail.lineCursor ?? event?.lineCursor ?? null },
       {
         at: atIso,
-        source: 'serial',
+        source: typeof event?.source === 'string' && event.source !== '' ? event.source : 'serial',
         lineCursor: event?.lineCursor ?? undefined,
         offsetBytes: event?.offsetBytes ?? undefined,
-        rawByteOffset: event?.rawByteOffset ?? undefined,
+        length: event?.lineLength ?? undefined,
+        sha256: event?.lineSha256 ?? undefined,
+        rawOffset: event?.rawOffset ?? undefined,
+        rawLength: event?.rawLength ?? undefined,
+        rawSha256: event?.rawSha256 ?? undefined,
       },
     );
   }
@@ -1015,15 +1296,23 @@ export class DeviceEvidenceService {
     if (!bootLine && !sleepEnter && !wakeBoot) return;
     const atIso = isoOf(this.#now());
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
-    const ref = this.#lineRef(detail, event, atIso);
+    const gate = this.#generationGate(detail, state);
+    // 旧代次迟到日志行与未来代次协议错误都一律丢弃；不得进入当前 epoch 或暂存区。
+    // 新会话 opened 之前的 open 窗口行可由其权威代次匹配后进入 preOnline 暂存。
+    const stageNewSession = gate.sessionMismatch === true && gate.authorityMatched === true;
+    if (!gate.accept && !stageNewSession) return;
+    if (gate.accept) this.#applyGenerationGate(state, detail, gate);
+    const refs = this.#lineRef(detail, event, atIso);
     // 复位窗口（hardReset 开始至 bootLog 结论返回）内的启动行先缓存首条启动证据行，
     // 由 recordBootLogGap/recordBootCaptureResult 按 bootLog 完整性一次性落 boot（validity 准确），
     // 同时保证顺序 reset → boot 且两者共享同一 bootEpoch。复位是主机发起的重启，不是深睡唤醒：
     // 窗口内的 sleep-enter/wake-boot 语句不单独记作深睡证据。
     if (state.pendingReset !== null) {
-      if (bootLine && state.pendingReset.lineInfo === null && ref !== null) {
+      if (bootLine && state.pendingReset.lineInfo === null && refs.length > 0) {
+        const atMs = refs[0].at;
         state.pendingReset.lineInfo = {
-          ref,
+          refs,
+          at: atMs,
           sessionId: detail.sessionId ?? state.pendingReset.sessionId ?? null,
           port: detail.path ?? state.path,
         };
@@ -1055,7 +1344,7 @@ export class DeviceEvidenceService {
       const attemptDiffers = attemptBoth && detail.attempt !== pre.attempt;
       if (pre === undefined || pre === null || !sameSession || generationDiffers || attemptDiffers) {
         state.preOnlineBoot = {
-          ref: bootLine ? ref : null,
+          refs: bootLine ? refs : null,
           at: atIso,
           sessionId: detail.sessionId,
           generation: detail.generation,
@@ -1063,25 +1352,25 @@ export class DeviceEvidenceService {
           port: detail.path ?? state.path,
           boot: bootLine,
           sleepEnter,
-          sleepRef: sleepEnter ? ref : null,
+          sleepRefs: sleepEnter ? refs : null,
           sleepAt: sleepEnter ? atIso : null,
           wakeBoot,
-          wakeRef: wakeBoot ? ref : null,
+          wakeRefs: wakeBoot ? refs : null,
           wakeAt: wakeBoot ? atIso : null,
         };
       } else {
         if (bootLine && pre.boot !== true) {
           pre.boot = true;
-          if (pre.ref === null) { pre.ref = ref; pre.at = atIso; }
+          if (pre.refs === null) { pre.refs = refs; pre.at = atIso; }
         }
-        if (sleepEnter && pre.sleepRef === null) {
+        if (sleepEnter && pre.sleepRefs === null) {
           pre.sleepEnter = true;
-          pre.sleepRef = ref;
+          pre.sleepRefs = refs;
           pre.sleepAt = atIso;
         }
-        if (wakeBoot && pre.wakeRef === null) {
+        if (wakeBoot && pre.wakeRefs === null) {
           pre.wakeBoot = true;
-          pre.wakeRef = ref;
+          pre.wakeRefs = refs;
           pre.wakeAt = atIso;
         }
       }
@@ -1099,7 +1388,7 @@ export class DeviceEvidenceService {
         ...base,
         kind: 'sleep-enter',
         at: atIso,
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
       });
     }
     if (bootLine && state.bootRecordedForEpoch !== state.bootEpoch) { // 同一 bootEpoch 只记一条完整 boot。
@@ -1108,7 +1397,7 @@ export class DeviceEvidenceService {
         ...base,
         kind: 'boot',
         at: atIso,
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
       });
     }
     if (wakeBoot) {
@@ -1116,7 +1405,7 @@ export class DeviceEvidenceService {
         ...base,
         kind: 'wake-boot',
         at: atIso,
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
       });
     }
   }
@@ -1128,19 +1417,24 @@ export class DeviceEvidenceService {
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     // 新会话已上线后，旧会话迟到的关闭不得把新会话标记为 session-closed。
     if (state.sessionId !== null && detail.sessionId !== null && detail.sessionId !== state.sessionId) return;
+    // 同一会话（尤其 retry/重连）旧 generation 迟到的 close 不得标新代次为 session-closed。
+    const gate = this.#generationGate(detail, state);
+    if (!gate.accept) return;
+    this.#applyGenerationGate(state, detail, gate);
     state.presence = 'session-closed';
     state.pendingReset = null;
     state.sleepEnterInSegment = false;
     state.preOnlineBoot = null;
-    const ref = evidenceRefOf(detail, { at: atIso, source: 'serial' });
+    const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial' });
     this.#append(detail.projectKey, detail.stableId, {
       kind: 'session-closed',
       at: atIso,
       sessionId: detail.sessionId,
       port: detail.path ?? state.path,
       bootEpoch: state.bootEpoch,
+      reason: 'session-closed',
       validity: 'observed',
-      evidenceRefs: ref === null ? [] : [ref],
+      evidenceRefs: refs,
     });
   }
 
@@ -1150,9 +1444,15 @@ export class DeviceEvidenceService {
     const kind = typeof event?.kind === 'string' ? event.kind : '';
     const atIso = isoOf(event?.at ?? this.#now());
     const key = deviceKeyOf(detail.projectKey, detail.stableId);
+    const state = this.#deviceStates.get(key);
+    if (state !== undefined) {
+      const gate = this.#generationGate(detail, state);
+      if (!gate.accept) return; // 旧代次/未来代次 gap 不写当前历史
+      this.#applyGenerationGate(state, detail, gate);
+    }
     if (kind === 'catalog-gap-start') {
       if (this.#openGaps.has(key)) return;
-      const ref = evidenceRefOf(detail, { at: atIso, source: 'serial' });
+      const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial' });
       const open = {
         projectKey: detail.projectKey,
         deviceId: detail.stableId,
@@ -1160,7 +1460,7 @@ export class DeviceEvidenceService {
         reason: event?.reason ?? 'catalog-scan-failed',
         sessionId: detail.sessionId,
         port: detail.path,
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
         startSeq: null,
       };
       this.#openGaps.set(key, open);
@@ -1186,7 +1486,7 @@ export class DeviceEvidenceService {
       return;
     }
     if (kind === 'dropped-lines') {
-      const ref = evidenceRefOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
+      const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
       const details = {
         count: Number.isInteger(event?.count) ? event.count : 0,
         total: Number.isInteger(event?.total) ? event.total : 0,
@@ -1204,7 +1504,7 @@ export class DeviceEvidenceService {
         sessionId: detail.sessionId,
         port: detail.path,
         validity: 'unverified',
-        evidenceRefs: ref === null ? [] : [ref],
+        evidenceRefs: refs,
         details,
       });
     }
@@ -1218,7 +1518,16 @@ export class DeviceEvidenceService {
     if (typeof projectKey !== 'string' || projectKey === '' || deviceId === null) return null;
     const at = record.finishedAt ?? record.startedAt ?? isoOf(this.#now());
     const refs = normalizeRefs(record.evidenceRefs);
-    const fallbackRef = evidenceRefOf({ sessionId: record.sessionId }, { at, source: 'flash' });
+    const fallbackRefs = evidenceRefsOf(
+      {
+        sessionId: record.sessionId,
+        projectKey,
+        channelId: typeof record.sessionId === 'string' && record.sessionId !== ''
+          ? defaultChannelIdOf(record.sessionId, 'serial')
+          : null,
+      },
+      { at, source: 'flash' },
+    );
     const outcome = record.outcome ?? 'unknown';
     return this.#append(projectKey, deviceId, {
       kind: 'flash',
@@ -1229,7 +1538,7 @@ export class DeviceEvidenceService {
       firmwareSha256: record.firmware?.imageSha256 ?? null,
       outcome,
       validity: outcome === 'unknown' ? 'unverified' : 'observed',
-      evidenceRefs: refs.length > 0 ? refs : (fallbackRef === null ? [] : [fallbackRef]),
+      evidenceRefs: refs.length > 0 ? refs : fallbackRefs,
       details: {
         format: record.firmware?.format ?? null,
         verification: record.verification ?? 'unknown',
@@ -1271,12 +1580,12 @@ export class DeviceEvidenceService {
       state.bootRecordedForEpoch = state.bootEpoch;
       this.#append(projectKey, deviceId, {
         kind: 'boot',
-        at: pending.lineInfo.ref.at,
+        at: pending.lineInfo.at,
         sessionId: pending.lineInfo.sessionId,
         port: pending.lineInfo.port ?? port ?? state.path,
         bootEpoch: state.bootEpoch,
         validity: 'observed',
-        evidenceRefs: [pending.lineInfo.ref],
+        evidenceRefs: pending.lineInfo.refs,
       });
     }
   }
@@ -1300,7 +1609,7 @@ export class DeviceEvidenceService {
       state.pendingReset.flashId = flashId ?? state.pendingReset.flashId;
       state.pendingReset.sessionId = sessionId ?? state.pendingReset.sessionId;
     }
-    const ref = evidenceRefOf({ sessionId }, { at: atIso, source: 'reset' });
+    const refs = evidenceRefsOf({ sessionId, projectKey }, { at: atIso, source: 'reset' });
     const appended = await this.#append(projectKey, deviceId, {
       kind: 'reset',
       at: atIso,
@@ -1308,7 +1617,7 @@ export class DeviceEvidenceService {
       port: state.path,
       flashId,
       validity: 'observed',
-      evidenceRefs: ref === null ? [] : [ref],
+      evidenceRefs: refs,
       details: { type: reset.type ?? 'hard' },
     });
     if (appended !== null && Number.isInteger(appended.bootEpoch)) {
@@ -1345,8 +1654,9 @@ export class DeviceEvidenceService {
       || bootLog.complete === false;
 
     let bootEvent = null;
-    const ref = pending?.lineInfo?.ref ?? evidenceRefOf({ sessionId: sessionIdValue }, { at: atIso, source: 'reset' });
-    const refs = ref === null ? [] : [ref];
+    const refs = Array.isArray(pending?.lineInfo?.refs) && pending.lineInfo.refs.length > 0
+      ? pending.lineInfo.refs
+      : evidenceRefsOf({ sessionId: sessionIdValue, projectKey }, { at: atIso, source: 'reset' });
     const lineSessionId = pending?.lineInfo?.sessionId ?? sessionIdValue;
     const linePort = pending?.lineInfo?.port ?? portValue;
 
@@ -1357,7 +1667,7 @@ export class DeviceEvidenceService {
         state.bootRecordedForEpoch = state.bootEpoch;
         bootEvent = await this.#append(projectKey, deviceId, {
           kind: 'boot',
-          at: pending.lineInfo.ref.at,
+          at: pending.lineInfo.at,
           sessionId: lineSessionId,
           port: linePort,
           bootEpoch: state.bootEpoch,
@@ -1380,7 +1690,7 @@ export class DeviceEvidenceService {
     if (state.bootRecordedForEpoch !== state.bootEpoch) {
       bootEvent = await this.#append(projectKey, deviceId, {
         kind: 'boot',
-        at: pending?.lineInfo?.ref?.at ?? atIso,
+        at: pending?.lineInfo?.at ?? atIso,
         sessionId: lineSessionId,
         port: linePort,
         bootEpoch: state.bootEpoch,
@@ -1393,7 +1703,7 @@ export class DeviceEvidenceService {
       if (bootEvent !== null) state.bootRecordedForEpoch = state.bootEpoch;
     }
 
-    const gapRef = evidenceRefOf({ sessionId: sessionIdValue }, { at: atIso, source: 'reset' });
+    const gapRefs = evidenceRefsOf({ sessionId: sessionIdValue, projectKey }, { at: atIso, source: 'reset' });
     const gapEvent = await this.#append(projectKey, deviceId, {
       kind: 'gap',
       at: atIso,
@@ -1404,7 +1714,7 @@ export class DeviceEvidenceService {
       flashId: effectiveFlashId,
       bootEpoch: state.bootEpoch,
       validity: 'unverified',
-      evidenceRefs: gapRef === null ? [] : [gapRef],
+      evidenceRefs: gapRefs,
       details: {
         gapReasons: uniqueReasons.join(','),
         lostLines: Number.isInteger(bootLog?.lostLines) ? bootLog.lostLines : 0,
@@ -1432,7 +1742,10 @@ export class DeviceEvidenceService {
     }];
   }
 
-  #buildDeviceReport({ projectKey, deviceId, query, flashRecords, openGaps, nowMs, hasFilter, flashStoreTruncated = false }) {
+  #buildDeviceReport({
+    projectKey, deviceId, query, flashRecords, openGaps, nowMs, hasFilter,
+    flashStoreTruncated = false, expectedFirmwareSha256 = null, evidenceCheck = null,
+  }) {
     const events = query.events.slice(0, MAX_REPORT_EVENTS);
     const timelineFlashIds = new Set(events.filter((event) => event.kind === 'flash' && typeof event.flashId === 'string').map((event) => event.flashId));
     let flashes = flashRecords;
@@ -1451,6 +1764,7 @@ export class DeviceEvidenceService {
       cycleItems: cycles.items,
       events,
       extraGaps: openGaps,
+      expectedFirmwareSha256,
     });
     const firmware = buildFirmware(flashes);
     const allRefs = [
@@ -1482,6 +1796,16 @@ export class DeviceEvidenceService {
       evidenceRefs: refs,
       events,
       gaps: cycles.gapSummaries,
+      anomalies: [
+        ...buildEvidenceAnomalies({
+          flashes,
+          events,
+          nowMs,
+          clockDriftThresholdMs: this.#clockDriftThresholdMs,
+        }),
+        ...(Array.isArray(evidenceCheck?.losses) ? evidenceCheck.losses : []),
+      ],
+      evidenceCheck: evidenceCheck?.status ?? 'not-requested',
       evidenceRefsTruncated: refsTruncated,
       flashesTruncated,
     };
@@ -1491,7 +1815,10 @@ export class DeviceEvidenceService {
    * 只读跨周期报告。不调用 sessions/catalog/transport；只读时间线存储与 FlashRecordStore。
    * `deviceIds` 为空时取该项目所有已知设备；超过 8 台由动作层拒绝。
    */
-  async report({ projectKey, deviceIds = null, from = null, to = null, sinceSeq = null, now = null } = {}) {
+  async report({
+    projectKey, deviceIds = null, from = null, to = null, sinceSeq = null, now = null,
+    verifyEvidence = false, expectedFirmwareSha256 = null,
+  } = {}) {
     if (typeof projectKey !== 'string' || projectKey === '') {
       throw new TypeError('report requires projectKey');
     }
@@ -1537,7 +1864,16 @@ export class DeviceEvidenceService {
       const flashTotal = Number.isInteger(listed?.total) && listed.total >= 0 ? listed.total : flashRecords.length;
       const flashStoreTruncated = listed?.truncated === true || flashTotal > flashRecords.length;
       const openGaps = this.#openGapsFor(projectKey, deviceId);
+      const evidenceCheck = verifyEvidence === true
+        ? await this.#verifyEvidenceReadOnly(refsOfReport({
+          events: query.events,
+          flashes: flashRecords,
+          projectKey,
+        }), projectKey)
+        : null;
       reports.push(this.#buildDeviceReport({
+        expectedFirmwareSha256,
+        evidenceCheck,
         projectKey,
         deviceId,
         query,
@@ -1557,6 +1893,51 @@ export class DeviceEvidenceService {
       truncated: reports.some((entry) => entry.truncated),
       expired: reports.some((entry) => entry.expired),
     };
+  }
+
+  /**
+   * 只读核验 evidenceRef：逐条调用归档 resolveEvidenceRef 核对 sha256/缺口，
+   * 绝不写索引、不写时间线、不补游标。返回数据丢失与校验失败清单。
+   */
+  async #verifyEvidenceReadOnly({ refs, projectKey }, _projectKey) {
+    if (this.#archive === null || typeof this.#archive.resolveEvidenceRef !== 'function') {
+      return { status: 'unavailable', losses: [] };
+    }
+    const losses = [];
+    for (const ref of refs.slice(0, 200)) {
+      try {
+        const resolved = await this.#archive.resolveEvidenceRef({ projectKey: ref.projectKey ?? projectKey, evidenceRef: ref });
+        if (resolved?.digestVerified === false) {
+          losses.push({ kind: 'checksum-mismatch', at: ref.at, verified: false, evidenceRefs: [ref] });
+        }
+        const lostBytes = Number.isFinite(resolved?.lostBytes) ? resolved.lostBytes : 0;
+        const gaps = Array.isArray(resolved?.gaps) ? resolved.gaps : [];
+        const lostLines = Number.isFinite(resolved?.lostLines) ? resolved.lostLines : 0;
+        if (lostBytes > 0 || gaps.length > 0 || lostLines > 0) {
+          losses.push({
+            kind: 'data-loss',
+            reason: 'archive-loss',
+            lostBytes,
+            lostLines,
+            gaps,
+            at: ref.at,
+            verified: false,
+            evidenceRefs: [ref],
+          });
+        }
+      } catch (error) {
+        const code = typeof error?.code === 'string' ? error.code : 'unknown';
+        losses.push({
+          kind: code === 'logs/evidence-gap' ? 'data-loss' : 'evidence-unresolvable',
+          reason: code,
+          ...error?.details?.gaps !== undefined ? { gaps: error.details.gaps } : {},
+          at: ref.at,
+          verified: false,
+          evidenceRefs: [ref],
+        });
+      }
+    }
+    return { status: 'verified-read-only', losses };
   }
 
   async flush() {
