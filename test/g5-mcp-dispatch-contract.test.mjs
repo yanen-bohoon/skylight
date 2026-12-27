@@ -31,7 +31,6 @@ import { TOOL_NAMES, TOOL_ACTIONS, toolArgumentProblem } from '../host/mcp-face.
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { actionHarness } from './action-harness.mjs';
-import { seedHostDeviceAccess } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROXY = fileURLToPath(new URL('../mcp/proxy.mjs', import.meta.url));
@@ -139,10 +138,6 @@ async function createMcpStack(t) {
     }],
     flashToolOptions: { processRunner: flashProcessRunner, fileSystem: flashFileSystem },
   });
-  await seedHostDeviceAccess(root, PROJECT, [{
-    probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`,
-    serial: MAC, serialNumber: MAC, mac: MAC,
-  }]);
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const harness = actionHarness({ services: root, clients, now: () => clock.value });
   const grantFixture = installFlashGrantFixture(root, { projectKey: PROJECT });

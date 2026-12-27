@@ -17,7 +17,6 @@ import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { actionHarness } from './action-harness.mjs';
-import { createTestDeviceAccess, jtagAccessRef } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
@@ -99,12 +98,10 @@ function makeHarness({
     SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: isolated, SKYLIGHT_OPENOCD_PATH: process.execPath,
   };
   const devices = createDeviceService({ now });
-  const deviceAccess = createTestDeviceAccess({ devices, now, grants: [{ projectKey: PROJECT, refs: [jtagAccessRef(MAC)] }] });
   const created = [];
   const debugTools = createDebugToolService({
     enabled: true,
     devices,
-    deviceAccess,
     env,
     now,
     grants: [DEFAULT_GRANT],

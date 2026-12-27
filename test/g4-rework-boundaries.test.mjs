@@ -35,7 +35,6 @@ import { resolveScope } from '../host/project-scope.js';
 import { CHANNEL_STREAM_PATH, registerChannelStream } from '../host/stream.js';
 import { ACTION_NAMES } from '../host/protocol.js';
 import { actionHarness } from './action-harness.mjs';
-import { seedHostDeviceAccess } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const ROOT_TOKEN = Buffer.alloc(32, 11).toString('base64url');
@@ -175,7 +174,6 @@ async function createReworkHost(t, { debugGate = true, openocdMode = 'normal', r
     debugAdapterFactory: adapterFactory,
     debugEnumerateProbes: async () => [debugProbe],
   });
-  await seedHostDeviceAccess(root, PROJECT, [debugProbe]);
   if (flashExecute !== null) root.flash.execute = flashExecute;
 
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });

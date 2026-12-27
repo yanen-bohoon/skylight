@@ -21,7 +21,6 @@ import { summarizeExperiment } from '../host/debug-experiment-math.js';
 import { TOOL_NAMES, TOOLS, TOOL_ACTIONS } from '../host/mcp-face.js';
 import { ACTION_LIST } from '../host/protocol.js';
 import { actionHarness } from './action-harness.mjs';
-import { createTestDeviceAccess, jtagAccessRef } from './device-access-fixture.mjs';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { createHostServer } from '../host/host-server.js';
 import { ENDPOINTS } from '../host/protocol.js';
@@ -100,14 +99,6 @@ function fakeAdapter(mode = 'normal', options = {}) {
 
 function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null, adapterFactory = null, sessionBudget = null, portGroupBudget = null, home = null, closeTimeoutMs = 500, openTimeoutMs = 20_000 } = {}) {
   const devices = createDeviceService({ now });
-  const deviceAccess = createTestDeviceAccess({
-    devices,
-    now,
-    grants: [{
-      projectKey: PROJECT,
-      refs: ['CC:68:C7:8D:B4:0C', 'CC:68:C7:8D:B4:0D', 'CC:68:C7:8D:B4:0E', 'CC:68:C7:8D:B4:0F'].map(jtagAccessRef),
-    }],
-  });
   const created = [];
   const defaultGrant = {
     id: 'g-test-all',
@@ -122,7 +113,6 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
   const debugTools = createDebugToolService({
     enabled,
     devices,
-    deviceAccess,
     serial,
     audit,
     env: home === null ? ENV : { ...ENV, SKYLIGHT_HOME: home },
@@ -799,8 +789,8 @@ test('A2: no target, device mismatch, same-device contention, stale generation n
   });
   assert.equal(wrong.ok, false);
   assert.equal(wrong.error.code, 'permission_denied');
-  // DOT-007：未在 Host 受信允许集合内的目标统一按 device-not-authorized 拒绝。
-  assert.equal(wrong.error.details.reason, 'device-not-authorized');
+  // PR #9：授权来自宿主连接+项目令牌；错误目标在探针/身份绑定阶段结构化拒绝。
+  assert.equal(wrong.error.details.reason, 'device-mismatch');
   assert.equal(debugTools.stats().sessions, 0);
 
   const open = await call('debug.session', { ...OPEN_ARGS, requestId: 'contention-open' });

@@ -76,11 +76,6 @@ import { DEFAULT_MAX_CHARS, DEFAULT_MAX_ROWS, screenPayload } from './terminal-t
 import { TOKEN_LENGTH } from './client-registry.js';
 import { resolveClientIdentity } from './client-identity.js';
 import {
-  LAUNCHER_DEVICE_ACCESS_GET,
-  LAUNCHER_DEVICE_ACCESS_SET,
-  launcherCallerFromRecord,
-} from './launcher-capability.js';
-import {
   guardBlockAfter,
   guardNoticeMark,
   recordGuardBlock,
@@ -348,21 +343,6 @@ const authorizeFailure = (error) => failure(
   serviceErrorCode(error, 'host/unauthorized', AUTHORIZE_ERROR_PREFIXES),
   errorMessage(error),
 );
-
-/** 启动器专用面失败：保留结构化 details（reason/expectedRevision/revision 等），不吞原因。 */
-function launcherFailure(error) {
-  const code = serviceErrorCode(error, 'host/internal', ['host/', 'session/', 'device/']);
-  const ownDetails = error !== null && typeof error === 'object'
-    && error.details !== null && typeof error.details === 'object'
-    ? { ...error.details }
-    : null;
-  return failure(code, operationErrorMessage(error), ownDetails === null ? {} : { details: ownDetails });
-}
-
-const LAUNCHER_ALLOWED_KEYS = Object.freeze({
-  [LAUNCHER_DEVICE_ACCESS_GET]: Object.freeze(['projectKey', 'scope']),
-  [LAUNCHER_DEVICE_ACCESS_SET]: Object.freeze(['projectKey', 'scope', 'expectedRevision', 'devices']),
-});
 
 /** 处理器缺席：`host/internal`，绝不假装成功。 */
 const unwired = (action) => failure(INTERNAL, `动作 ${action} 的处理器尚未接线`);
@@ -2574,7 +2554,6 @@ export function createActionDispatcher({
     ?? createControlAuthorizer({ now });
   const rows = new Map(BOUND.map((row) => [row.action, row]));
   const shellRows = new Map(SHELL_BOUND);
-  const launcherRows = new Set([LAUNCHER_DEVICE_ACCESS_GET, LAUNCHER_DEVICE_ACCESS_SET]);
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
   const operationRegistry = operations ?? createOperationRegistry({ now });
 
@@ -3006,95 +2985,6 @@ export function createActionDispatcher({
     return runRequest(body, options, DEBUG_BOUND, { internal: true });
   }
 
-  /**
-   * DOT-008：仅启动器持有的受限设备访问能力面。
-   *
-   * 不是公开动作/壳能力/MCP 工具：只用 ClientRegistry 的独立启动器令牌授权点，
-   * 身份固定为受限启动器（非 human/root、无 shutdownHost），不能由项目令牌或
-   * root shell 调用；令牌绑定项目/设备范围/版本/过期时刻。
-   */
-  async function dispatchLauncher(body, options = {}) {
-    const source = options !== null && typeof options === 'object' ? options : {};
-    const token = source.token;
-    if (typeof token !== 'string' || !TOKEN_SHAPE.test(token)) {
-      return failure('host/unauthorized', 'token is missing, unknown, or revoked', {
-        details: { reason: 'launcher-capability-invalid' },
-      });
-    }
-    const raw = isPlainObject(body) ? body : {};
-    if (typeof raw.action !== 'string' || !launcherRows.has(raw.action)) {
-      return failure(INTERNAL, `未知启动器动作 ${String(raw.action)}`);
-    }
-    let authorized;
-    try {
-      authorized = clientRegistry.authorizeLauncher(token, hintOf(raw.params));
-    } catch (error) {
-      return launcherFailure(error);
-    }
-    if (raw.params !== undefined && raw.params !== null && !isPlainObject(raw.params)) {
-      return failure(VALIDATION_FAILED_CODE, 'params 必须是对象', {
-        details: { reason: 'launcher-params-invalid' },
-      });
-    }
-    const params = isPlainObject(raw.params) ? raw.params : {};
-    const allowed = LAUNCHER_ALLOWED_KEYS[raw.action] ?? [];
-    for (const key of Object.keys(params)) {
-      if (!allowed.includes(key)) {
-        return failure(VALIDATION_FAILED_CODE, `启动器动作 ${raw.action} 不接受参数 ${key}`, {
-          details: { reason: 'launcher-params-invalid', field: key },
-        });
-      }
-    }
-    const access = services?.deviceAccess;
-    const record = authorized.launcher;
-    const caller = launcherCallerFromRecord(record);
-    if (raw.action === LAUNCHER_DEVICE_ACCESS_GET) {
-      if (access === null || access === undefined || typeof access.getProjectDeviceAccess !== 'function') {
-        return failure(INTERNAL, '设备访问表未装配');
-      }
-      try {
-        const entry = await access.getProjectDeviceAccess(record.projectKey, caller);
-        return ok({
-          projectKey: entry.projectKey,
-          revision: entry.revision,
-          updatedAt: entry.updatedAt,
-          devices: entry.devices,
-        });
-      } catch (error) {
-        return launcherFailure(error);
-      }
-    }
-    if (!Number.isInteger(params.expectedRevision) || params.expectedRevision < 0) {
-      return failure(VALIDATION_FAILED_CODE, 'expectedRevision 必须是非负整数', {
-        details: { reason: 'launcher-revision-invalid' },
-      });
-    }
-    if (!Array.isArray(params.devices)) {
-      return failure(VALIDATION_FAILED_CODE, 'devices 必须是数组', {
-        details: { reason: 'launcher-devices-invalid' },
-      });
-    }
-    if (access === null || access === undefined || typeof access.setProjectDeviceAccess !== 'function') {
-      return failure(INTERNAL, '设备访问表未装配');
-    }
-    try {
-      const entry = await access.setProjectDeviceAccess(
-        record.projectKey,
-        params.devices,
-        params.expectedRevision,
-        caller,
-      );
-      return ok({
-        projectKey: entry.projectKey,
-        revision: entry.revision,
-        updatedAt: entry.updatedAt,
-        devices: entry.devices,
-      });
-    } catch (error) {
-      return launcherFailure(error);
-    }
-  }
-
   return {
     dispatch,
     clientRegistry,
@@ -3102,11 +2992,6 @@ export function createActionDispatcher({
     dispatchInternal,
     dispatchShell,
     dispatchDebug,
-    dispatchLauncher,
-    /** 名字是否属于仅启动器专用面（`/rpc` 用它选路；不是授权判据）。 */
-    handlesLauncher: (action) => typeof action === 'string' && launcherRows.has(action),
-    /** 启动器专用动作名。 */
-    launcherActions: () => [...launcherRows],
     /** 名字是否属于五工具动作面（`/rpc` 与 `/mcp` 用它选路；不是授权判据）。 */
     handlesDebug: (action) => typeof action === 'string' && DEBUG_BOUND.has(action),
     /** 五工具动作名（阅读顺序 = 工具顺序）。 */

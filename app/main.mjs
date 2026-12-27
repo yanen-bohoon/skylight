@@ -10,13 +10,6 @@ import { HOST_AUDIT_FILENAME, HostAuditLog } from '../host/host-audit.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { ClientRegistry as DefaultClientRegistry } from '../host/client-registry.js';
 import { ROOT_SHELL_IDENTITY } from '../host/client-identity.js';
-import {
-  envWithoutLauncherCapability,
-  launcherCallerFromRecord,
-  launcherCapabilityInputOf,
-  launcherRecordOf,
-  validateLauncherCapability,
-} from '../host/launcher-capability.js';
 import { createHostServer, hostVersion } from '../host/host-server.js';
 import { createHostLiveness, defaultIsProcessAlive, IDLE_KEEP_ALIVE_MS, protectedWorkOf } from '../host/host-liveness.js';
 import { createHostServices } from './services.mjs';
@@ -513,8 +506,6 @@ export async function createMainHost({
   shellMode = 'never',
   /** 测试/并行隔离用的实例后缀；空 = 契约默认管道名（生产行为不变）。 */
   instance = '',
-  /** DOT-008：启动器注入的受限设备访问能力信封（对象或 JSON 字符串）；缺省读 env 同名变量。 */
-  launcherCapability = undefined,
   token = randomBytes(32).toString('base64url'),
   now = Date.now,
   migrate = null,
@@ -541,11 +532,6 @@ export async function createMainHost({
   if (shellMode !== 'never' && shellMode !== 'auto') {
     throw new TypeError('app/main.mjs only knows --shell=never|auto');
   }
-  // DOT-008：启动器受限能力只在这里解析一次；无输入保持既有访问表不动，过期/不可验证
-  // 在任何迁移/锁/服务启动之前以结构化原因拒绝。
-  const launcherInput = launcherCapabilityInputOf({ launcherCapability, env });
-  const launcher = launcherInput === null ? null : validateLauncherCapability(launcherInput, { now });
-  const serviceEnv = launcher === null ? env : envWithoutLauncherCapability(env);
   const resolvedDirectory = directory ?? resolveHostDirectory({ env, platform, home });
   // 隔离护栏（第五批，评审问题①）：必须在任何迁移/建目录/拿锁之前拒绝，否则已经写了
   // 隔离外的东西再退出就晚了。instance 为空时行为与之前完全一致。
@@ -571,16 +557,6 @@ export async function createMainHost({
   const paths = resolveLockPaths({ directory: resolvedDirectory, instance });
   // 令牌 → 作用域的唯一绑定表（§4.1 K3）：发现文件里那把是 root token，`/client/register` 换项目级令牌。
   const clients = new DefaultClientRegistry({ rootToken: token, now });
-  if (launcher !== null) {
-    clients.registerLauncherCapability({
-      token: launcher.token,
-      projectKey: launcher.projectKey,
-      allowedRefs: launcher.devices,
-      expiresAt: launcher.expiresAt,
-      issuedAt: launcher.issuedAt,
-      capabilityVersion: launcher.version,
-    });
-  }
   const aliveProbe = isProcessAlive === undefined ? defaultIsProcessAlive : isProcessAlive;
   // 受保护任务里的"未收尾的有界操作"来自真实动作分派器的登记表；但读取占用快照
   // 和发起停止控制本身就是 `/rpc host.status` / `/rpc host.shutdown`，它们不能把
@@ -664,8 +640,6 @@ export async function createMainHost({
       },
       spawnShell: (options) => spawnShell({
         reason: options?.reason ?? 'host-ready',
-        // 启动器能力原始秘密只留在 Host 启动边界，不得随壳子进程环境继承外泄。
-        ...(launcher === null ? {} : { env: serviceEnv }),
       }),
     })
     : null;
@@ -783,7 +757,7 @@ export async function createMainHost({
   // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
-    ? services({ warn, now, env: serviceEnv, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events, registry: host.registry })
+    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events, registry: host.registry })
     : (services ?? null);
   if (wired !== null) {
     host.services = wired;
@@ -794,30 +768,6 @@ export async function createMainHost({
     host.ssh = wired.ssh ?? null;
     for (const missing of wired.unavailable ?? []) warn(`[host] 服务未装配：${missing}`);
   }
-  // DOT-008：启动器能力只经真实装配后的 Host 私有设备访问表生效（空库不预写；
-  // 无输入不触碰已有绑定；expectedRevision 不匹配/过期/越过绑定设备都在这里结构化拒绝）。
-  if (launcher !== null) {
-    if (wired === null || wired.deviceAccess === null || wired.deviceAccess === undefined
-      || typeof wired.deviceAccess.setProjectDeviceAccess !== 'function') {
-      const error = new Error('launcher device access table is not assembled');
-      error.code = 'host/internal';
-      error.details = { reason: 'launcher-device-access-unavailable' };
-      throw error;
-    }
-    const caller = launcherCallerFromRecord(launcherRecordOf(launcher));
-    await wired.deviceAccess.setProjectDeviceAccess(
-      launcher.projectKey,
-      launcher.devices,
-      launcher.expectedRevision,
-      caller,
-    );
-    host.launcher = Object.freeze({
-      projectKey: launcher.projectKey,
-      version: launcher.version,
-      expiresAt: launcher.expiresAt,
-    });
-  }
-
   // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
   //    `/events` 要读会话投影，`/channel/stream` 要订阅会话，所以 `service` 传同一个会话服务。
   const http = createServer === undefined

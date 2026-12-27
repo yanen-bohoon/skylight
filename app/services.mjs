@@ -38,7 +38,7 @@ import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ProjectRegistry } from '../host/project-registry.js';
-import { createDeviceAccessRegistry } from '../host/device-access-registry.js';
+import { createDeviceClaimStore } from '../host/device-claim-store.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
 
 /**
@@ -270,10 +270,9 @@ export function createHostServices({
   // ⑥ 批次 1A：最小设备/端点/运行目录。内部动作（devices.* / runs.*）从这里取模型；
   //    不新增 MCP 工具，也不改变 41 个公开动作。
   const devices = createDeviceService({ now });
-  // DOT-007：Host 私有项目设备访问表（允许集合）；受信入口仅 root+shell，DeviceService 做运行时投影。
-  const deviceAccess = createDeviceAccessRegistry({
-    documentStore: storage.deviceAccess,
-    devices,
+  // PR #9：首次连接认领只记录项目/稳定设备身份的持久归属（不作授权门）。
+  const deviceClaims = createDeviceClaimStore({
+    documentStore: storage.deviceClaims,
     now,
   });
   // N3：会话关闭 / 串口断开（presence offline）直接驱动设备模型失效；只读动作的名单同步
@@ -333,7 +332,7 @@ export function createHostServices({
     now,
     registry: sharedRegistry,
     controlAuthorizer,
-    deviceAccess,
+    deviceClaims,
     physicalPortLock,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
@@ -353,7 +352,7 @@ export function createHostServices({
     audit: hostAudit,
     devices,
     projects,
-    deviceAccess,
+    deviceClaims,
     debugTools,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],

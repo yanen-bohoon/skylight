@@ -26,7 +26,6 @@ import { resolveScope } from '../host/project-scope.js';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { installFlashGrantFixture } from './flash-grant-fixture.mjs';
 import { actionHarness } from './action-harness.mjs';
-import { seedHostDeviceAccess } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const ROOT_TOKEN = Buffer.alloc(32, 9).toString('base64url');
@@ -146,10 +145,6 @@ async function createCardStack(t) {
     }],
     flashToolOptions: { processRunner: flashProcessRunner(), fileSystem: flashFileSystem },
   });
-  await seedHostDeviceAccess(root, PROJECT, [{
-    probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`,
-    serial: MAC, serialNumber: MAC, mac: MAC,
-  }]);
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const harness = actionHarness({ services: root, clients, now: () => clock.value });
   const token = clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
