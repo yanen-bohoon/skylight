@@ -23,6 +23,10 @@ export const WINDOWS_ESP32S3_PRODUCT_ID = '1001';
 export const WINDOWS_PNP_IDENTITY_SOURCE = 'windows-pnp-composite-parent-mac';
 export const WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS = 20_000;
 export const WINDOWS_PNP_QUERY_TIMEOUT_ENV = 'SKYLIGHT_PNP_QUERY_TIMEOUT_MS';
+// Node setTimeout 最大 delay 为 2^31-1 ms（溢出会回退为 1ms），预算不得超过该上限；
+// 结构化配置错误码与执行期超时错误码区分，避免把配置错误误判为可重试查询超时。
+export const WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS = 2_147_483_647;
+export const WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE = 'pnp-timeout-config-invalid';
 export const WINDOWS_PNP_QUERY_STAGE = 'windows-pnp-query';
 export const WINDOWS_PNP_QUERY_STAGE_DESCRIPTION = 'Windows PowerShell Get-PnpDeviceProperty 只读属性查询（串口接口及复合父节点）';
 export const MAC_PATTERN = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
@@ -60,31 +64,47 @@ function pnpQueryError(code, message, details = null) {
     if (typeof details.stage === 'string') error.stage = details.stage;
     if (typeof details.stageDescription === 'string') error.stageDescription = details.stageDescription;
     if (Number.isInteger(details.timeoutMs)) error.timeoutMs = details.timeoutMs;
+    if (Number.isInteger(details.maxTimeoutMs)) error.maxTimeoutMs = details.maxTimeoutMs;
     if (typeof details.retryable === 'boolean') error.retryable = details.retryable;
   }
   return error;
 }
 
 function parsePositiveTimeoutMs(value) {
-  if (Number.isInteger(value) && value > 0) return value;
-  if (typeof value === 'string' && /^[1-9][0-9]*$/.test(value.trim())) {
-    const parsed = Number(value.trim());
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value > 0 && value <= WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS ? value : null;
+  }
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!/^[1-9][0-9]*$/.test(text)) return null;
+    const parsed = Number(text);
+    return Number.isInteger(parsed) && parsed > 0 && parsed <= WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS ? parsed : null;
   }
   return null;
 }
 
-/** 解析 Windows PnP 查询预算：显式 timeoutMs 优先，其次环境变量，最后 20000ms 默认值。 */
+function pnpTimeoutConfigError(source) {
+  const message = `Windows PnP 查询预算 ${source} 必须是 1..${WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS} 的正整数毫秒`;
+  return pnpQueryError(WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE, message, {
+    reason: WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
+    source,
+    maxTimeoutMs: WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS,
+    retryable: false,
+  });
+}
+
+/** 解析 Windows PnP 查询预算：显式 timeoutMs 优先，其次环境变量，最后 20000ms 默认值。越界/非正整数直接报配置错误，不静默截断。 */
 export function resolveWindowsPnpQueryTimeoutMs({ timeoutMs = undefined, env = process.env } = {}) {
   if (timeoutMs !== undefined && timeoutMs !== null) {
     const explicit = parsePositiveTimeoutMs(timeoutMs);
-    if (explicit === null) {
-      throw pnpQueryError('pnp-input-invalid', 'Windows PnP 查询 timeoutMs 必须是正整数毫秒');
-    }
+    if (explicit === null) throw pnpTimeoutConfigError('timeoutMs');
     return explicit;
   }
-  return parsePositiveTimeoutMs(env?.[WINDOWS_PNP_QUERY_TIMEOUT_ENV])
-    ?? WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS;
+  const envValue = env?.[WINDOWS_PNP_QUERY_TIMEOUT_ENV];
+  if (envValue === undefined || envValue === null) return WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS;
+  const parsedEnv = parsePositiveTimeoutMs(envValue);
+  if (parsedEnv === null) throw pnpTimeoutConfigError(WINDOWS_PNP_QUERY_TIMEOUT_ENV);
+  return parsedEnv;
 }
 
 function windowsPnpTimeoutError(timeoutMs, { interfaceCount = 0, cause = null } = {}) {
@@ -311,7 +331,7 @@ export async function queryWindowsPnp(interfaceIds, {
       { interfaceCount: ids.length },
     );
   } catch (error) {
-    if (error?.code === 'pnp-query-timeout') throw error;
+    if (error?.code === WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE || error?.code === 'pnp-query-timeout') throw error;
     if (isTimeoutFailure(error)) {
       throw windowsPnpTimeoutError(budgetMs, { interfaceCount: ids.length, cause: error });
     }
@@ -525,7 +545,22 @@ export async function resolveWindowsProbePlan({
   let queryFailed = false;
   if (compositeCandidates.length > 0) {
     const ids = [...new Set(compositeCandidates.map((candidate) => candidate.pnpId))];
-    const queryBudgetMs = resolveWindowsPnpQueryTimeoutMs({ timeoutMs: queryTimeoutMs, env });
+    let queryBudgetMs;
+    try {
+      queryBudgetMs = resolveWindowsPnpQueryTimeoutMs({ timeoutMs: queryTimeoutMs, env });
+    } catch (error) {
+      if (error?.code !== WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE) throw error;
+      const reason = WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE;
+      const message = textOf(error?.message) ?? 'Windows PnP 查询预算配置无效';
+      for (const candidate of compositeCandidates) {
+        errors.push(structuredError('probe-pnp-query-failed', reason, message, {
+          path: candidate.path,
+          interfaceInstanceId: candidate.pnpId,
+          retryable: false,
+        }));
+      }
+      return { resolved: [], errors, unrecognized: candidates.length - compositeCandidates.length, failed: true };
+    }
     let rawRecords = null;
     try {
       const query = typeof queryPnp === 'function' ? queryPnp : queryWindowsPnp;

@@ -72,6 +72,7 @@ import { authorizeHostAction } from './actions.js';
 import { loadElfFile } from './debug-elf.js';
 import {
   MAC_PATTERN,
+  WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
   queryWindowsPnp,
   resolveWindowsPnpQueryTimeoutMs,
   resolveWindowsProbePlan,
@@ -360,10 +361,17 @@ export function createDebugToolService({
     }
     return null;
   };
-  const resolvedPnpQueryTimeoutMs = resolveWindowsPnpQueryTimeoutMs({
-    timeoutMs: pnpQueryTimeoutMs ?? undefined,
-    env,
-  });
+  const resolvedPnpQueryTimeoutMs = (() => {
+    try {
+      return resolveWindowsPnpQueryTimeoutMs({
+        timeoutMs: pnpQueryTimeoutMs ?? undefined,
+        env,
+      });
+    } catch (error) {
+      if (error?.code !== WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE) throw error;
+      return { configProblem: error };
+    }
+  })();
   const resolveSessionBudget = () => {
     const configured = positiveBudget(sessionBudget)
       ?? positiveBudget(env?.[DEBUG_RESOURCE_ADMISSION.sessionBudgetEnv]);
@@ -1949,7 +1957,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const timeoutMs = Number.isInteger(entry?.timeoutMs)
       ? entry.timeoutMs
       : (Number.isInteger(details?.timeoutMs) ? details.timeoutMs : null);
+    const maxTimeoutMs = Number.isInteger(entry?.maxTimeoutMs)
+      ? entry.maxTimeoutMs
+      : (Number.isInteger(details?.maxTimeoutMs) ? details.maxTimeoutMs : null);
+    const source = typeof entry?.source === 'string'
+      ? entry.source
+      : (typeof details?.source === 'string' ? details.source : null);
     if (timeoutMs !== null) summary.timeoutMs = timeoutMs;
+    if (maxTimeoutMs !== null) summary.maxTimeoutMs = maxTimeoutMs;
+    if (source !== null) summary.source = source;
     const stage = textOf(entry?.stage) ?? textOf(details?.stage);
     if (stage !== null) summary.stage = stage;
     const stageDescription = textOf(entry?.stageDescription) ?? textOf(details?.stageDescription);
@@ -2006,6 +2022,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (authorizedCtx === null || typeof authorizedCtx !== 'object') {
       return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
     }
+    if (resolvedPnpQueryTimeoutMs?.configProblem !== undefined) {
+      return {
+        matched: [],
+        authorized: [],
+        unauthorized: [],
+        unrecognized: 0,
+        failed: true,
+        errors: [resolvedPnpQueryTimeoutMs.configProblem],
+      };
+    }
     try {
       const ports = await listSystemSerialPorts();
       const authorize = (mac) => authorizeHostAction(authorizedCtx, {
@@ -2016,6 +2042,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ports,
           queryPnp: typeof pnpQuery === 'function' ? pnpQuery : queryWindowsPnp,
           queryTimeoutMs: resolvedPnpQueryTimeoutMs,
+          env,
         });
         const matched = [];
         const authorized = [];

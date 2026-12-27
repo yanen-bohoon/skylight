@@ -21,10 +21,13 @@ import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import {
+  WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
   WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS,
+  WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS,
   WINDOWS_PNP_QUERY_TIMEOUT_ENV,
   parseWindowsPnpJson,
   queryWindowsPnp,
+  resolveWindowsPnpQueryTimeoutMs,
   resolveWindowsProbePlan,
 } from '../host/debug-probe-pnp.js';
 import { PhysicalPortLock, physicalPortResourceKeys } from '../host/physical-port-lock.js';
@@ -589,8 +592,139 @@ test('Windows PnP query: timeout override, env config, structured timeout error 
       env: {},
       run: async () => ({ stdout: fixture.pnpQueryStdout, stderr: '' }),
     }),
-    (error) => error.code === 'pnp-input-invalid',
+    (error) => error.code === WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
   );
+});
+
+test('Windows PnP timeout config: numeric and env strings share strict positive-integer bounds up to Node setTimeout limit', () => {
+  assert.equal(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS, 2_147_483_647);
+  assert.equal(resolveWindowsPnpQueryTimeoutMs({ env: {} }), WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+  assert.equal(resolveWindowsPnpQueryTimeoutMs({ env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: undefined } }), WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+
+  const valid = [
+    [1, 1], ['1', 1],
+    [WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS],
+    [String(WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS), WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS],
+    [WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS, WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS],
+    [String(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS), WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS],
+    ['  4321  ', 4321],
+  ];
+  for (const [value, expected] of valid) {
+    assert.equal(resolveWindowsPnpQueryTimeoutMs({ timeoutMs: value, env: {} }), expected, `explicit=${String(value)}`);
+    assert.equal(
+      resolveWindowsPnpQueryTimeoutMs({ env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: value } }),
+      expected,
+      `env=${String(value)}`,
+    );
+  }
+  assert.equal(
+    resolveWindowsPnpQueryTimeoutMs({ timeoutMs: 1234, env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: '2147483648' } }),
+    1234,
+    '显式 timeoutMs 优先于越界环境变量',
+  );
+
+  const invalid = [
+    0, '0', '00', -1, '-1', 1.5, '1.5', NaN, Infinity, -Infinity,
+    '', '   ', ' 0 ', '1e3', '0x10', '123ms', '12a', false, true, {}, [],
+    WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1, String(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1),
+    9_007_199_254_740_991, '999999999999999999999999999999',
+  ];
+  for (const value of invalid) {
+    for (const source of ['explicit', 'env']) {
+      const options = source === 'explicit'
+        ? { timeoutMs: value, env: {} }
+        : { env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: value } };
+      assert.throws(
+        () => resolveWindowsPnpQueryTimeoutMs(options),
+        (error) => {
+          assert.equal(error.code, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE, `${source}=${String(value)}`);
+          assert.equal(error.reason, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE);
+          assert.equal(error.retryable, false);
+          assert.equal(error.details?.maxTimeoutMs, WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS);
+          assert.equal(error.details?.source, source === 'explicit' ? 'timeoutMs' : WINDOWS_PNP_QUERY_TIMEOUT_ENV);
+          assert.match(error.message, /2147483647/);
+          return true;
+        },
+        `${source}=${String(value)} 应报配置错误`,
+      );
+    }
+  }
+});
+
+test('Windows PnP query layer: out-of-range timeout config fails before execFile without truncation', async () => {
+  const invalidCases = [
+    [WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1, undefined],
+    [String(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1), undefined],
+    [undefined, String(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1)],
+    [undefined, '999999999999999999999999999999'],
+    [undefined, 'bad'],
+    [undefined, ''],
+    [undefined, '1.5'],
+    [undefined, '-5'],
+    [NaN, undefined],
+  ];
+  for (const [timeoutMs, envValue] of invalidCases) {
+    let runCalls = 0;
+    await assert.rejects(
+      () => queryWindowsPnp([SERIAL_INTERFACE_ID], {
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+        env: envValue === undefined ? {} : { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: envValue },
+        run: async () => { runCalls += 1; return { stdout: fixture.pnpQueryStdout, stderr: '' }; },
+      }),
+      (error) => {
+        assert.equal(error.code, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE);
+        assert.equal(error.reason, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE);
+        assert.equal(error.retryable, false);
+        assert.equal(error.details?.maxTimeoutMs, WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS);
+        assert.equal(error.stage, undefined);
+        assert.notEqual(error.code, 'pnp-query-timeout');
+        assert.notEqual(error.code, 'pnp-output-invalid');
+        return true;
+      },
+    );
+    assert.equal(runCalls, 0, `越界配置 ${String(timeoutMs ?? envValue)} 不得启动 execFile`);
+  }
+
+  let seenOptions = null;
+  await queryWindowsPnp([SERIAL_INTERFACE_ID], {
+    timeoutMs: WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS,
+    env: {},
+    run: async (command, args, options) => {
+      seenOptions = options;
+      return { stdout: fixture.pnpQueryStdout, stderr: '' };
+    },
+  });
+  assert.equal(seenOptions.timeout, WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS, '上限值不得被截断');
+});
+
+test('Windows PnP plan: out-of-range timeout config rejects before query with structured error and zero driver work', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const [queryTimeoutMs, envValue] of [
+    [WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1, undefined],
+    [undefined, String(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1)],
+    [undefined, 'not-a-number'],
+  ]) {
+    let queryCalls = 0;
+    const plan = await resolveWindowsProbePlan({
+      ports: FIXTURE_PORTS,
+      env: envValue === undefined ? {} : { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: envValue },
+      ...(queryTimeoutMs === undefined ? {} : { queryTimeoutMs }),
+      queryPnp: (interfaceIds, options) => {
+        queryCalls += 1;
+        return clone(FIXTURE_RECORDS);
+      },
+    });
+    assert.equal(plan.resolved.length, 0);
+    assert.equal(plan.failed, true);
+    assert.equal(queryCalls, 0, '启动查询前拒绝越界预算');
+    assert.equal(plan.errors.length, 1);
+    const error = plan.errors[0];
+    assert.equal(error.code, 'probe-pnp-query-failed');
+    assert.equal(error.reason, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE);
+    assert.equal(error.retryable, false);
+    assert.equal(error.maxTimeoutMs, undefined);
+    assert.equal(error.timeoutMs, undefined);
+  }
 });
 
 test('Windows PnP query: default 20s budget accepts 6s/19s slow runs and rejects over budget with structured timeout', async (t) => {
@@ -1887,4 +2021,61 @@ test('ADV-001: board-swap parent mismatch redacts stale interface locators on pr
   }
   assert.equal(harness.created.length, 0, '换板未命中 open 不得构造适配器');
   assertCleanReservation(harness.debugTools, 'ADV-001 board swap');
+});
+
+test('ADV-001 + timeout budget: invalid config is redacted like other error candidates while timeout diagnostics stay intact', async (t) => {
+  const invalidHarness = makeHarness(t, {
+    env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: String(WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1) },
+    pnpQuery: async () => { throw new Error('query must not start'); },
+  });
+  const expectedKeys = ['code', 'maxTimeoutMs', 'reason', 'retryable', 'source'].sort();
+  const assertConfigDiagnostic = (entry, label) => {
+    assert.deepEqual(Object.keys(entry ?? {}).sort(), expectedKeys, `${label}: ${JSON.stringify(entry)}`);
+    assert.equal(entry.code, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE, label);
+    assert.equal(entry.reason, WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE, label);
+    assert.equal(entry.retryable, false, label);
+    assert.equal(entry.source, WINDOWS_PNP_QUERY_TIMEOUT_ENV, label);
+    assert.equal(entry.maxTimeoutMs, WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS, label);
+    for (const locator of ['path', 'interfaceInstanceId', 'message']) {
+      assert.equal(Object.hasOwn(entry, locator), false, `${label}: 配置错误脱敏不得保留 ${locator}`);
+    }
+  };
+  const probes = await invalidHarness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.state, 'no-probe');
+  assert.equal(probes.value.enumeration.reason, 'enumeration-failed');
+  assert.equal(probes.value.enumeration.errors.length, 1);
+  assertConfigDiagnostic(probes.value.enumeration.errors[0], 'probes');
+  const probesBody = JSON.stringify(probes);
+  for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+    assert.equal(probesBody.includes(secret), false, `配置错误脱敏不得泄露 ${secret}`);
+  }
+
+  const miss = await invalidHarness.call('debug.session', openParams('adv-001-config-open-miss'));
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'permission_denied');
+  assert.equal(miss.error.details?.reason, 'probe-ref-not-found');
+  assert.equal(miss.error.details?.enumerated, 0);
+  const missErrors = miss.error.details?.enumerationErrors ?? [];
+  assert.equal(missErrors.length, 1);
+  assertConfigDiagnostic(missErrors[0], 'open-miss');
+  assert.equal(JSON.stringify(miss).includes('COM20'), false, '配置错误 open 未命中不得泄露候选定位器');
+  assert.equal(invalidHarness.pnpCalls.length, 0, '配置错误不得启动查询');
+  assert.equal(invalidHarness.created.length, 0, '配置错误零适配器');
+  assertCleanReservation(invalidHarness.debugTools, 'ADV-001 config error');
+
+  const timeoutHarness = makeHarness(t, {
+    pnpQueryTimeoutMs: 25,
+    pnpQuery: async () => new Promise(() => {}),
+  });
+  const timeoutProbes = await timeoutHarness.call('debug.session', { action: 'probes' });
+  assert.equal(timeoutProbes.value.enumeration.errors.length, 1);
+  assert.deepEqual(
+    Object.keys(timeoutProbes.value.enumeration.errors[0]).sort(),
+    ['code', 'reason', 'retryable', 'stage', 'stageDescription', 'timeoutMs'],
+    '超时诊断字段仍完整保留，不混入配置诊断字段',
+  );
+  assert.equal(timeoutProbes.value.enumeration.errors[0].reason, 'pnp-query-timeout');
+  assert.equal(timeoutProbes.value.enumeration.errors[0].timeoutMs, 25);
+  assert.equal(timeoutProbes.value.enumeration.errors[0].retryable, true);
 });
