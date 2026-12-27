@@ -276,7 +276,9 @@ function resolveCompositeRecord(candidate, record, errors) {
       parentInstanceId: parentInstanceId.toUpperCase(),
       serialInterfaceId: pnpId.toUpperCase(),
       jtagInterfaceId: jtagInterfaces[0].raw.toUpperCase(),
-      containerId: textOf(parentInfo.containerId),
+      // 分别保留 MI_00 接口与复合父节点各自的容器证据，不得用父值掩盖接口值缺失。
+      containerId: textOf(record.containerId),
+      parentContainerId: textOf(parentInfo.containerId),
       parentHubPnpId: textOf(parentInfo.parent),
     },
   };

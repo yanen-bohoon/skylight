@@ -127,7 +127,7 @@ function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = 
     },
     now: () => T0,
     platform,
-    listSerialPorts: async () => ports,
+    listSerialPorts: async () => (typeof ports === 'function' ? ports() : ports),
     pnpQuery: async (interfaceIds) => {
       pnpCalls.push([...interfaceIds]);
       return typeof pnpQuery === 'function' ? pnpQuery(interfaceIds) : clone(FIXTURE_RECORDS);
@@ -175,7 +175,7 @@ function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = 
     },
     { token },
   );
-  return { debugTools, pnpCalls, created, call };
+  return { debugTools, pnpCalls, created, call, harness };
 }
 
 test('Windows PnP: sanitized COM20 fixture resolves unique composite parent MAC and opens with adapter serial', async (t) => {
@@ -200,6 +200,7 @@ test('Windows PnP: sanitized COM20 fixture resolves unique composite parent MAC 
   assert.equal(probe.serialInterfaceId, SERIAL_INTERFACE_ID);
   assert.equal(probe.jtagInterfaceId.toUpperCase(), JTAG_INTERFACE_ID.toUpperCase());
   assert.equal(probe.containerId, CONTAINER_ID);
+  assert.equal(probe.parentContainerId, CONTAINER_ID);
   assert.deepEqual(pnpCalls, [[SERIAL_INTERFACE_ID]]);
 
   const open = await call('debug.session', {
@@ -759,4 +760,213 @@ test('Windows PnP: shared physical port lock blocks composite open with zero ada
   assert.equal(harness.created.length, 0, '共享锁占用时零适配器');
   assertCleanReservation(harness.debugTools, 'locked open');
   assert.equal(lock.release('serial-owner', token), true);
+});
+
+test('Windows PnP: missing-JTAG discovery preserves caller selection until original caller rediscovers stable target', async (t) => {
+  let current = makeRecord();
+  const harness = makeHarness(t, { pnpQuery: async () => [current] });
+  const discover = () => harness.call('debug.session', { action: 'probes' });
+  const open = (requestId) => harness.call('debug.session', openParams(requestId));
+  assert.equal((await discover()).value.enumeration.matched, 1);
+
+  const changed = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  current = changed;
+  const before = await open('win-pnp-blocked-before');
+  assert.equal(before.ok, false, JSON.stringify(before));
+  assert.equal(before.error.details?.reason, 'probe-identity-changed');
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'blocked before');
+
+  current = makeRecord({ busRelations: [SERIAL_INTERFACE_ID] });
+  const missing = await discover();
+  assert.equal(missing.ok, true, JSON.stringify(missing));
+  assert.equal(missing.value.enumeration.matched, 0);
+  assert.equal(missing.value.enumeration.errors[0].reason, 'jtag-interface-missing');
+
+  current = changed;
+  const afterMissing = await open('win-pnp-blocked-after-missing');
+  assert.equal(afterMissing.ok, false, JSON.stringify(afterMissing));
+  assert.equal(afterMissing.error.code, 'permission_denied');
+  assert.equal(afterMissing.error.details?.reason, 'probe-identity-changed', JSON.stringify(afterMissing.error));
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'blocked after missing scan');
+
+  const rediscovered = await discover();
+  assert.equal(rediscovered.value.enumeration.matched, 1);
+  const opened = await open('win-pnp-blocked-recovered');
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(harness.created.length, 1);
+  assert.equal(harness.created[0].adapterSerial, MAC);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+    reason: 'win-pnp-blocked-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'after blocked recovery close');
+});
+
+test('Windows PnP: empty scan and unrelated target discovery do not overwrite existing selection', async (t) => {
+  const otherMac = 'AA:BB:CC:DD:EE:02';
+  const otherInterface = 'USB\\VID_303A&PID_1001&MI_00\\7&2B84EADD&0&0000';
+  const otherJtag = 'USB\\VID_303A&PID_1001&MI_02\\7&2B84EADD&0&0002';
+  const otherPort = makePort({ path: 'COM21', serialNumber: '7&2B84EADD&0&0000', pnpId: otherInterface });
+  const otherRecord = makeRecord({
+    interfaceId: otherInterface,
+    serialInterfaceId: otherInterface,
+    jtagInterfaceId: otherJtag,
+    parentMac: otherMac,
+  });
+  let currentPorts = FIXTURE_PORTS;
+  let currentRecord = makeRecord();
+  const harness = makeHarness(t, {
+    ports: () => currentPorts,
+    pnpQuery: async (interfaceIds) => (interfaceIds.includes(otherInterface)
+      ? [clone(otherRecord)]
+      : [clone(currentRecord)]),
+  });
+  assert.equal((await harness.call('debug.session', { action: 'probes' })).value.enumeration.matched, 1);
+
+  const changed = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  currentRecord = makeRecord({ exists: false });
+  const empty = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(empty.value.enumeration.matched, 0);
+  assert.equal(empty.value.enumeration.errors[0].reason, 'interface-not-present');
+  currentRecord = changed;
+  const afterEmpty = await harness.call('debug.session', openParams('win-pnp-after-empty-scan'));
+  assert.equal(afterEmpty.ok, false, JSON.stringify(afterEmpty));
+  assert.equal(afterEmpty.error.details?.reason, 'probe-identity-changed');
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'after empty scan');
+
+  currentPorts = [otherPort];
+  const unrelated = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(unrelated.value.enumeration.matched, 1);
+  assert.equal(unrelated.value.probes[0].probeRef, 'usb-serial:COM21');
+
+  currentPorts = FIXTURE_PORTS;
+  currentRecord = changed;
+  const afterUnrelated = await harness.call('debug.session', openParams('win-pnp-after-unrelated-scan'));
+  assert.equal(afterUnrelated.ok, false, JSON.stringify(afterUnrelated));
+  assert.equal(afterUnrelated.error.details?.reason, 'probe-identity-changed');
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'after unrelated target scan');
+
+  const rediscovered = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(rediscovered.value.enumeration.matched, 1);
+  const opened = await harness.call('debug.session', openParams('win-pnp-after-unrelated-recovered'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(harness.created.length, 1);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+    reason: 'win-pnp-unrelated-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'after unrelated recovery close');
+});
+
+test('Windows PnP: another client in the same project cannot replace caller discovery selection', async (t) => {
+  let current = makeRecord();
+  const harness = makeHarness(t, { pnpQuery: async () => [current] });
+  const discover = () => harness.call('debug.session', { action: 'probes' });
+  assert.equal((await discover()).value.enumeration.matched, 1);
+
+  current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  const tokenB = harness.harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+  const clientBProbes = await harness.harness.dispatcher.dispatchDebug({
+    action: 'debug.session',
+    params: { projectKey: PROJECT, action: 'probes' },
+    client: { kind: 'mcp', pid: 2 },
+  }, { token: tokenB });
+  assert.equal(clientBProbes.ok, true, JSON.stringify(clientBProbes));
+  assert.equal(clientBProbes.value.enumeration.matched, 1);
+
+  const clientAOpen = await harness.call('debug.session', openParams('win-pnp-other-client-selection'));
+  assert.equal(clientAOpen.ok, false, JSON.stringify(clientAOpen));
+  assert.equal(clientAOpen.error.code, 'permission_denied');
+  assert.equal(clientAOpen.error.details?.reason, 'probe-identity-changed');
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'other client selection');
+
+  const rediscovered = await discover();
+  assert.equal(rediscovered.value.enumeration.matched, 1);
+  const opened = await harness.call('debug.session', openParams('win-pnp-other-client-recovered'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(harness.created.length, 1);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+    reason: 'win-pnp-other-client-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'after other client recovery close');
+});
+
+test('Windows PnP: MI_00 interface container evidence is tracked separately and loss/change is rejected', async (t) => {
+  const newGuid = '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}';
+  for (const { label, start, mutate } of [
+    { label: 'interface-container-lost-at-open-initial', start: 2, mutate: 'delete' },
+    { label: 'interface-container-lost-at-final', start: 3, mutate: 'delete' },
+    { label: 'interface-container-changed-at-open-initial', start: 2, mutate: 'change' },
+    { label: 'interface-container-changed-at-final', start: 3, mutate: 'change' },
+  ]) {
+    let calls = 0;
+    const harness = makeHarness(t, {
+      pnpQuery: async () => {
+        const index = ++calls;
+        const record = makeRecord();
+        if (index >= start && mutate === 'delete') delete record.containerId;
+        if (index >= start && mutate === 'change') record.containerId = newGuid;
+        return [record];
+      },
+    });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.value.enumeration.matched, 1, label);
+    const open = await harness.call('debug.session', openParams(`win-pnp-${label}`));
+    assert.equal(open.ok, false, `${label}: ${JSON.stringify(open)}`);
+    assert.equal(open.error.code, 'permission_denied', label);
+    if (mutate === 'delete') {
+      assert.equal(open.error.details?.reason, 'probe-identity-changed', `${label}: ${JSON.stringify(open.error)}`);
+    } else {
+      assert.equal(open.error.details?.reason, 'probe-ref-not-found', `${label}: ${JSON.stringify(open.error)}`);
+      assert.ok(
+        open.error.details?.enumerationErrors?.some((entry) => entry.reason === 'container-id-mismatch'),
+        `${label}: ${JSON.stringify(open.error.details)}`,
+      );
+    }
+    assert.equal(harness.created.length, 0, `${label}: 接口容器证据消失/变化不得被父值掩盖`);
+    assertCleanReservation(harness.debugTools, label);
+  }
+
+  let calls = 0;
+  const recovery = makeHarness(t, {
+    pnpQuery: async () => [makeRecord(++calls >= 2 ? { containerId: newGuid, parentContainerId: newGuid } : {})],
+  });
+  assert.equal((await recovery.call('debug.session', { action: 'probes' })).value.enumeration.matched, 1);
+  const rejected = await recovery.call('debug.session', openParams('win-pnp-container-recovery-before'));
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.error.details?.reason, 'probe-identity-changed');
+  assert.equal(recovery.created.length, 0);
+  assertCleanReservation(recovery.debugTools, 'container recovery rejected');
+  const rediscovered = await recovery.call('debug.session', { action: 'probes' });
+  assert.equal(rediscovered.value.enumeration.matched, 1);
+  assert.equal(rediscovered.value.probes[0].containerId, newGuid);
+  assert.equal(rediscovered.value.probes[0].parentContainerId, newGuid);
+  const opened = await recovery.call('debug.session', openParams('win-pnp-container-recovered'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(recovery.created.length, 1);
+  assert.equal(recovery.created[0].probe.rawProbe.containerId, newGuid);
+  assert.equal(recovery.created[0].probe.rawProbe.parentContainerId, newGuid);
+  const close = await recovery.call('debug.session', {
+    action: 'close',
+    sessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+    reason: 'win-pnp-container-recovery-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(recovery.debugTools, 'container recovery closed');
 });

@@ -1973,6 +1973,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               serialInterfaceId: composite.serialInterfaceId,
               jtagInterfaceId: composite.jtagInterfaceId,
               containerId: composite.containerId,
+              parentContainerId: composite.parentContainerId ?? null,
               parentHubPnpId: composite.parentHubPnpId ?? null,
               interfaceSerialNumber: port.serialNumber ?? null,
             }),
@@ -2098,14 +2099,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
     if (!failed) {
-      // 绑定本次发现的每个已授权探针身份；后续 open 初查与最终提交都必须与此快照一致，
-      // 变化后必须先重新 probes 发现稳定目标才能连接。
-      const discovered = new Map();
+      // 选择绑定到可信调用方与目标：只更新本次成功发现且已授权的目标条目；空扫描、
+      // 错误、无关目标或另一调用方的发现都不覆盖原选择。失效选择只能由原调用方
+      // 成功重新发现同一目标后刷新。
       for (const probe of authorized) {
         const probeRef = textOf(probe?.probeRef);
-        if (probeRef !== null) discovered.set(probeRef, probeIdentityFieldsOf(probe));
+        if (probeRef === null) continue;
+        discoveredProbeIdentities.set(probeSelectionKeyOf(ctx, scope, probeRef), probeIdentityFieldsOf(probe));
       }
-      discoveredProbeIdentities.set(scope.projectKey, discovered);
     }
     const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed && parts.errors.length === 0
       ? offlineTargetOf(scope)
@@ -2257,7 +2258,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }),
       };
     }
-    const discoveredIdentity = discoveredProbeIdentities.get(scope.projectKey)?.get(probeRef) ?? null;
+    const discoveredIdentity = discoveredProbeIdentities.get(probeSelectionKeyOf(ctx, scope, probeRef)) ?? null;
     if (discoveredIdentity !== null && probeIdentityChanged(discoveredIdentity, probe)) {
       return {
         failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 的物理身份自发现后已变化，拒绝连接；请重新发现稳定目标`, {
@@ -2456,6 +2457,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       serialInterfaceId: textOf(raw.serialInterfaceId)?.toUpperCase() ?? null,
       jtagInterfaceId: textOf(raw.jtagInterfaceId)?.toUpperCase() ?? null,
       containerId: textOf(raw.containerId)?.toUpperCase() ?? null,
+      parentContainerId: textOf(raw.parentContainerId)?.toUpperCase() ?? null,
       parentHubPnpId: textOf(raw.parentHubPnpId)?.toUpperCase() ?? null,
       stableId: textOf(raw.stableId)?.toUpperCase() ?? null,
     };
@@ -2463,6 +2465,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function probeIdentityChanged(before, after) {
     return JSON.stringify(probeIdentityFieldsOf(before)) !== JSON.stringify(probeIdentityFieldsOf(after));
+  }
+
+  /** 可信调用方键：verified clientId 优先；root/global 令牌退回已验证 identity。 */
+  function discoveryCallerKeyOf(ctx) {
+    if (Number.isInteger(ctx?.clientId)) return `client:${ctx.clientId}`;
+    const identity = identityOf(ctx);
+    return `identity:${identity.kind}:${identity.actor}`;
+  }
+
+  /** 发现选择按 项目 + 可信调用方 + 目标 probeRef 隔离。 */
+  function probeSelectionKeyOf(ctx, scope, probeRef) {
+    return `${scope.projectKey}\u0000${discoveryCallerKeyOf(ctx)}\u0000${probeRef}`;
   }
 
   async function checkClaimIdentity(scope, target, probe) {
