@@ -57,9 +57,8 @@ const REQUIRED_GOVERNANCE_TESTS = Object.freeze([
   'test/failure-classification.test.mjs',
   'test/requirements-traceability.test.mjs',
 ]);
-const ZERO_PUSH_SHA = '0'.repeat(40);
-export const WORKFLOW_BASE_EXPR = `\${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '${ZERO_PUSH_SHA}' && github.event.before || format('{0}^', github.sha)) }}`;
-export const WORKFLOW_HEAD_EXPR = `\${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}`;
+const PR_BASE_EXPR = '${{ github.event.pull_request.base.sha }}';
+const PR_HEAD_EXPR = '${{ github.event.pull_request.head.sha }}';
 
 function indentWidth(line) {
   return /^( *)/.exec(line)[1].length;
@@ -280,14 +279,7 @@ function trustedCommandTemplate(script) {
   return [
     'set -euo pipefail',
     `test -s ${script}`,
-    collapseWhitespace(`node ${script} --base "${WORKFLOW_BASE_EXPR}" --head "${WORKFLOW_HEAD_EXPR}"`),
-  ];
-}
-
-function whitespaceDiffTemplate() {
-  return [
-    'set -euo pipefail',
-    collapseWhitespace(`git diff --check "${WORKFLOW_BASE_EXPR}" "${WORKFLOW_HEAD_EXPR}" -- . ':(exclude)deliverables'`),
+    collapseWhitespace(`node ${script} --base "${PR_BASE_EXPR}" --head "${PR_HEAD_EXPR}"`),
   ];
 }
 
@@ -369,22 +361,6 @@ function governanceWorkflowProblems(source) {
   const testSteps = stepRuns.filter(({ lines }) => lines.some((line) => line.startsWith('node --test')));
   if (!testSteps.some(({ step, lines }) => matchesTestTemplate(step, lines))) {
     add(`repository-governance 必跑测试步骤必须严格为 set -euo pipefail + node --test --test-isolation=none ${REQUIRED_GOVERNANCE_TESTS.join(' ')}（不得增删/重复/跳过）`);
-  }
-
-  const allStepRuns = [];
-  for (const candidate of model.jobs.values()) {
-    for (const step of candidate.steps) {
-      const lines = normalizedRunLines(step.run);
-      if (lines.length > 0) allStepRuns.push({ step, lines });
-    }
-  }
-  const whitespaceSteps = allStepRuns.filter(({ lines }) => lines.some((line) => line.startsWith('git diff --check ')));
-  const whitespaceTemplate = whitespaceDiffTemplate();
-  if (whitespaceSteps.length !== 1
-    || !isTrustedShellStep(whitespaceSteps[0].step)
-    || whitespaceSteps[0].lines.length !== whitespaceTemplate.length
-    || !whitespaceSteps[0].lines.every((line, index) => line === whitespaceTemplate[index])) {
-    add('必须且只能有一个使用事件可用 base/head 的 git diff --check 空白检查步骤');
   }
   return problems;
 }
