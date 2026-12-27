@@ -131,6 +131,9 @@ export const SHELL_CAPABILITY_NAMES = Object.freeze({
   PORTS: 'shell.ports',
   SSH_PROFILES: 'shell.ssh.profiles',
   SSH_GUARD: 'shell.ssh.guard',
+  PERSISTENT_ROUNDS: 'sessions.persistent.rounds',
+  PERSISTENT_TIMELINE: 'sessions.persistent.timeline',
+  PERSISTENT_TOPIC_CREATE: 'sessions.persistent.topic.create',
 });
 
 /**

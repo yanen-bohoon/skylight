@@ -1541,6 +1541,7 @@ export class ChannelArchiveWriter {
   #maxProjectBytes;
   #drainTimeoutMs;
   #onPrune;
+  #onPruneEntry;
   #now;
   #writers = new Map();
   // raw writer 与行 writer 共用会话目录，但单独记账：raw 打开失败不能拖垮行日志。
@@ -1566,6 +1567,7 @@ export class ChannelArchiveWriter {
    *   rawMaxBytesPerSession?: number,
    *   rawFsyncIntervalMs?: number,
    *   onPrune?: ((summary: object) => void) | null,
+   *   onPruneEntry?: ((entry: { projectKey: string, directoryName: string, reason: string }) => void) | null,
    *   now?: () => number,
    * }} options
    */
@@ -1582,6 +1584,7 @@ export class ChannelArchiveWriter {
     rawMaxBytesPerSession = DEFAULT_RAW_MAX_BYTES_PER_SESSION,
     rawFsyncIntervalMs = null,
     onPrune = null,
+    onPruneEntry = null,
     now = Date.now,
   } = {}) {
     if (typeof directory !== 'string' || directory.trim() === '') {
@@ -1605,6 +1608,7 @@ export class ChannelArchiveWriter {
       ? drainTimeoutMs
       : DEFAULT_DRAIN_TIMEOUT_MS;
     this.#onPrune = typeof onPrune === 'function' ? onPrune : null;
+    this.#onPruneEntry = typeof onPruneEntry === 'function' ? onPruneEntry : null;
     this.#rawEnabled = rawEnabled === true;
     this.#rawMaxBytesPerSession = Number.isSafeInteger(rawMaxBytesPerSession) && rawMaxBytesPerSession >= 0
       ? rawMaxBytesPerSession
@@ -2578,6 +2582,7 @@ export class ChannelArchiveWriter {
       days,
       dryRun,
       activeSessionIds: [...activeSessionIds],
+      projectKey,
       maxBytes,
       summary,
     });
@@ -2615,6 +2620,7 @@ export class ChannelArchiveWriter {
           realProjectDir,
           days,
           dryRun: false,
+          projectKey: name,
           activeSessionIds: [],
           maxBytes,
           summary,
@@ -2628,7 +2634,16 @@ export class ChannelArchiveWriter {
     return summaries;
   }
 
-  async #pruneDirectory({ projectDir, realProjectDir, days, dryRun, activeSessionIds, maxBytes, summary }) {
+  #notifyPruneEntry(projectKey, directoryName, reason) {
+    if (this.#onPruneEntry === null) return;
+    try {
+      this.#onPruneEntry({ projectKey, directoryName, reason });
+    } catch {
+      // 通知失败不回滚已完成的裁剪；持久会话侧缺 gap 下次时间线读取会补记。
+    }
+  }
+
+  async #pruneDirectory({ projectDir, realProjectDir, projectKey, days, dryRun, activeSessionIds, maxBytes, summary }) {
     let names;
     try {
       names = await this.#fs.readdir(projectDir);
@@ -2675,7 +2690,7 @@ export class ChannelArchiveWriter {
         // 本进程写入器表 ∪ 活着的写者租约（pid 活着 + 心跳新鲜）。
         if (active.has(base) || await this.#hasLiveLease(target, now)) {
           summary.keptActive += 1;
-          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs: 0, active: true });
+          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs: 0, active: true, projectKey: null });
           continue;
         }
         const meta = await this.#readMeta(target);
@@ -2691,7 +2706,7 @@ export class ChannelArchiveWriter {
           // 未收尾：只在陈旧期之后按崩溃会话处理；否则留着（可能还能接着用）。
           if (ageMs <= staleCutoffMs) {
             summary.keptUnfinished += 1;
-            survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs });
+            survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs, projectKey: typeof meta.projectKey === 'string' ? meta.projectKey : projectKey });
             continue;
           }
           if (dryRun) {
@@ -2706,11 +2721,12 @@ export class ChannelArchiveWriter {
           summary.crashed += 1;
           summary.removed.push({ directoryName: name, reason: 'crash-residue' });
           summary.freedBytes += bytes;
+          this.#notifyPruneEntry(typeof meta.projectKey === 'string' ? meta.projectKey : projectKey, name, 'crash-residue');
           continue;
         }
         if (ageMs <= closedCutoffMs) {
           summary.keptRetained += 1;
-          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: true, ageMs });
+          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: true, ageMs, projectKey: typeof meta.projectKey === 'string' ? meta.projectKey : projectKey });
           continue;
         }
         if (dryRun) {
@@ -2723,6 +2739,7 @@ export class ChannelArchiveWriter {
         summary.deleted += 1;
         summary.removed.push({ directoryName: name, reason: 'retention' });
         summary.freedBytes += bytes;
+        this.#notifyPruneEntry(typeof meta.projectKey === 'string' ? meta.projectKey : projectKey, name, 'retention');
       } catch (error) {
         // 占用、权限、竞态：记下来继续下一个，绝不中断整体。
         summary.errors.push({
@@ -2759,6 +2776,7 @@ export class ChannelArchiveWriter {
           summary.deleted += 1;
           summary.removed.push({ directoryName: candidate.directoryName, reason: 'capacity' });
           summary.freedBytes += candidate.bytes;
+          this.#notifyPruneEntry(candidate.projectKey ?? projectKey, candidate.directoryName, 'capacity');
         } catch (error) {
           summary.errors.push({
             sessionId: candidate.sessionId,

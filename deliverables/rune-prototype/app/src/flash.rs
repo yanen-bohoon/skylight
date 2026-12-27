@@ -142,6 +142,18 @@ mod tests {
             error_message: String::new(),
             host_key_notice: false,
             key_status: String::new(),
+            dev_session_id: String::new(),
+            topic_id: String::new(),
+            topic_name: String::new(),
+            is_default: false,
+            round_count: 0,
+            active_round_id: String::new(),
+            interrupted: false,
+            gap_count: 0,
+            live_session_id: String::new(),
+            object_name: String::new(),
+            topic_count: 0,
+            latest_round_number: 0,
         }
     }
 
