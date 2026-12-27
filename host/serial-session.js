@@ -182,6 +182,12 @@ function splitWriteLines(buffer) {
   return parts;
 }
 
+function normalizeEchoText(text) {
+  return typeof text === 'string'
+    ? text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').trim()
+    : '';
+}
+
 function normalizeReconnectDelays(value) {
   if (!Array.isArray(value)) return [...DEFAULT_RECONNECT_DELAYS_MS];
   const delays = value.filter((delay) => typeof delay === 'number' && Number.isFinite(delay) && delay >= 0);
@@ -226,6 +232,10 @@ export class SerialSession {
   #transportFactory = null;
   #transportRelease = null;
   #transportUnsubscribers = [];
+  #retiredTransports = [];
+  #pendingTxWrites = [];
+  #pendingTxSeq = 0;
+  #closePromise = null;
   #listeners = new Set();
   #state = 'disconnected';
   #assembler;
@@ -405,6 +415,48 @@ export class SerialSession {
   /** 当前会话代次；每次传输断开/挂起/恢复/关闭都会递增。 */
   getGeneration() {
     return this.#generation;
+  }
+
+  /**
+   * 旧传输/失败句柄的释放状态。只有最近一次关闭/迁移/配置换下的句柄全部确认交还
+   * （或当前会话处于失败态且其句柄已确认释放）时 released 才为 true；服务据此决定
+   * 是否允许退掉旧物理键。活动中的当前连接不算「旧句柄」。
+   */
+  getTransportReleaseState() {
+    let released = true;
+    let pending = false;
+    let failed = false;
+    for (const entry of this.#retiredTransports) {
+      if (entry.released) continue;
+      const transport = entry.transport;
+      const openState = transport?.isOpen;
+      if (openState === false) {
+        entry.released = true;
+        entry.error = null;
+        continue;
+      }
+      if (entry.settled && entry.error === null && openState !== true) {
+        entry.released = true;
+        continue;
+      }
+      released = false;
+      if (!entry.settled) pending = true;
+      if (entry.error !== null) failed = true;
+    }
+    const activeStates = ['connected', 'connecting', 'flashing', 'resuming', 'reconnecting'];
+    if (this.#transport !== null && !activeStates.includes(this.#state)) {
+      const openState = this.#transport.isOpen;
+      if (openState === false) {
+        // The failed handle was confirmed released even though close() rejected earlier.
+      } else if (openState === true) {
+        released = false;
+        failed = true;
+      } else if (this.#state === 'error' || this.#state === 'disconnected') {
+        released = false;
+        failed = true;
+      }
+    }
+    return { released, pending, failed };
   }
 
   /** 独立状态轴（Channel.state / reachability / interfacePresence），不合成 connected 布尔。 */
@@ -1023,6 +1075,7 @@ export class SerialSession {
     }
 
     const buffer = normalizeWriteData(data);
+    const pendingWrite = this.#beginPendingWrite(splitWriteLines(buffer));
     let writeTimer = null;
     try {
       const timeout = new Promise((resolve, reject) => {
@@ -1033,9 +1086,11 @@ export class SerialSession {
       });
       await Promise.race([transport.write(buffer), timeout]);
     } catch (error) {
+      const echoes = this.#finishPendingWrite(pendingWrite);
       if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
         throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
       }
+      this.#appendHeldEchoLines(echoes);
       const message = errorMessage(error);
       const code = error !== null && typeof error === 'object'
         && typeof error.code === 'string'
@@ -1059,11 +1114,14 @@ export class SerialSession {
       if (writeTimer !== null) clearTimeout(writeTimer);
     }
 
+    const echoes = this.#finishPendingWrite(pendingWrite);
     if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
       throw new SerialSessionError(DEVICE_OFFLINE, `Session ${this.id} changed connection while writing`);
     }
     const sourceName = typeof source === 'string' && source.length > 0 ? source : 'human';
+    // TX line precedes its pre-callback echo so evidence can consume the echo once.
     this.#appendWriteLines(buffer, sourceName);
+    this.#appendHeldEchoLines(echoes);
     return { bytesWritten: buffer.length };
   }
 
@@ -1153,9 +1211,34 @@ export class SerialSession {
             // 失败尝试窗口内尚未冲刷的数据帧先按本次尝试序号投递（证据层会按 attempt 丢弃），
             // 避免其延迟到下一次成功尝试时被误标记为该次尝试。
             this.#flushDataFrame();
-            await this.#discardTransport(transport);
+            let discardError = null;
+            try {
+              await this.#discardTransport(transport);
+            } catch (closeError) {
+              discardError = closeError;
+            }
             if (openingGeneration !== this.#generation) {
+              if (discardError !== null) throw normalizeError(discardError, CLOSE_FAILED);
               throw new SerialSessionError('session/closed', `Session ${this.id} was closed while opening`);
+            }
+            if (discardError !== null) {
+              // A transport that refuses open because a previous close is still
+              // pending is the reopened-session case: keep reporting it as a
+              // transient open failure (waiting-device) while the retained
+              // handle continues to block real release. Real configure/set
+              // failures propagate close's true result below.
+              if (error?.name !== 'SerialPortClosePendingError') {
+                const normalizedClose = normalizeError(discardError, CLOSE_FAILED);
+                const normalizedOpen = normalizeOpenError(error);
+                normalizedClose.details = {
+                  ...normalizedClose.details,
+                  ...(normalizedOpen.code ? { openErrorCode: normalizedOpen.code } : {}),
+                  ...(normalizedOpen.message ? { openErrorMessage: normalizedOpen.message } : {}),
+                };
+                this.#lastErrorCode = normalizedClose.code;
+                this.#setState('error', normalizedClose.message, normalizedClose.code);
+                throw normalizedClose;
+              }
             }
             lastError = normalizeOpenError(error);
           }
@@ -1205,7 +1288,7 @@ export class SerialSession {
     if (this.#resolvePort !== null) {
       let resolved;
       try {
-        resolved = await this.#resolvePort();
+        resolved = await this.#resolvePort(generation, { isCurrent });
       } catch {
         return null;
       }
@@ -1331,8 +1414,12 @@ export class SerialSession {
       throw new SerialSessionError('session/configure-failed', `Session ${this.id} cannot reopen now`);
     }
     if (oldTransport !== null) {
+      // #beginReconnect detached the old transport; keep the reference on the
+      // session until close() really hands the handle back so a failed close
+      // stays retryable and the service cannot release its physical lock early.
+      if (this.#transport === null) this.#transport = oldTransport;
       try {
-        if (typeof oldTransport.close === 'function') await oldTransport.close();
+        await this.#discardTransport(oldTransport);
       } catch (error) {
         if (!isPortAlreadyClosed(error)) {
           const normalized = normalizeConfigureError(error);
@@ -1369,6 +1456,19 @@ export class SerialSession {
   }
 
   async close() {
+    // A concurrent close (for example an open cancellation racing a user close)
+    // shares the same in-flight result instead of reporting an empty success.
+    if (this.#closePromise !== null) return this.#closePromise;
+    const run = this.#performClose();
+    this.#closePromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this.#closePromise === run) this.#closePromise = null;
+    }
+  }
+
+  async #performClose() {
     this.#manualClose = true;
     this.#closing = true;
     this.#suspendedForFlash = false;
@@ -1381,7 +1481,7 @@ export class SerialSession {
     this.#cancelReconnect();
     this.#cancelAbsenceTimer();
     this.#stopStats();
-    if (this.#state === 'disconnected' && this.#transport === null) {
+    if (this.#state === 'disconnected' && this.#transport === null && !this.#hasPendingRetiredTransports()) {
       this.#closing = false;
       this.#closed = true;
       this.#setState('disconnected');
@@ -1391,6 +1491,7 @@ export class SerialSession {
     const closingGeneration = this.#generation;
     try {
       await this.#releaseTransport();
+      await this.#releaseRetiredTransports();
     } catch (error) {
       const normalized = normalizeError(error, CLOSE_FAILED);
       this.#closing = false;
@@ -1455,16 +1556,7 @@ export class SerialSession {
     const transport = this.#transport;
     this.#transport = null;
     this.#detachTransport();
-    if (transport !== null && typeof transport.close === 'function') {
-      try {
-        const closing = transport.close();
-        if (closing !== null && closing !== undefined && typeof closing.then === 'function') {
-          closing.catch(() => {});
-        }
-      } catch {
-        // Releasing the old handle is best effort; the session is already revoked.
-      }
-    }
+    if (transport !== null) this.#retireTransport(transport);
     this.#offlineSince = this.#offlineSince ?? Date.now();
     this.#lastErrorCode = DEVICE_AMBIGUOUS;
     this.#enterAmbiguous({ matches }, null, message);
@@ -1864,22 +1956,135 @@ export class SerialSession {
     const transport = this.#transport;
     if (transport === null) return;
     this.#detachTransport();
+    return this.#ensureTransportRelease(transport);
+  }
 
-    this.#transportRelease = Promise.resolve().then(async () => {
+  #ensureTransportRelease(transport) {
+    if (this.#transportRelease !== null) return this.#transportRelease;
+    let closing = null;
+    let closeThrew = null;
+    if (typeof transport.close === 'function') {
       try {
-        await transport.close?.();
+        closing = transport.close();
       } catch (error) {
-        // 驱动已经把端口关掉时，close 只剩两句话可说：「Port is not open」/`port/not-open`。
-        // 那正是「句柄已经交还」，收尾必须算成功——否则一条掉线会话永远关不掉
-        // （诊断报告 §2 R1：会话卡在列表里、writer 永不收尾）。
-        if (!isPortAlreadyClosed(error)) throw error;
+        closeThrew = error;
+      }
+    }
+    const release = Promise.resolve().then(async () => {
+      if (closeThrew !== null) {
+        if (!isPortAlreadyClosed(closeThrew)) throw closeThrew;
+      }
+      if (closing !== null && closing !== undefined && typeof closing.then === 'function') {
+        try {
+          await closing;
+        } catch (error) {
+          // 驱动已经把端口关掉时，close 只剩两句话可说：「Port is not open」/`port/not-open`。
+          // 那正是「句柄已经交还」，收尾必须算成功——否则一条掉线会话永远关不掉
+          // （诊断报告 §2 R1：会话卡在列表里、writer 永不收尾）。
+          if (!isPortAlreadyClosed(error)) throw error;
+        }
       }
       if (this.#transport === transport) this.#transport = null;
     });
+    this.#transportRelease = release;
+    release.then(
+      () => { if (this.#transportRelease === release) this.#transportRelease = null; },
+      () => { if (this.#transportRelease === release) this.#transportRelease = null; },
+    );
+    return release;
+  }
+
+  #retireTransport(transport) {
+    if (transport === null || transport === undefined) return null;
+    const existing = this.#retiredTransports.find((entry) => entry.transport === transport);
+    if (existing !== undefined) return existing;
+    const entry = { transport, released: false, settled: false, error: null, promise: null };
+    this.#retiredTransports.push(entry);
+    if (typeof transport.close !== 'function') {
+      entry.released = true;
+      entry.settled = true;
+      return entry;
+    }
+    let closing;
     try {
-      await this.#transportRelease;
-    } finally {
-      this.#transportRelease = null;
+      // Invoke close synchronously so handlers reacting to the loss observe the
+      // transport as already closing; only the result is tracked asynchronously.
+      closing = transport.close();
+    } catch (error) {
+      entry.settled = true;
+      if (isPortAlreadyClosed(error)) {
+        entry.released = true;
+        entry.error = null;
+      } else {
+        entry.error = normalizeError(error, CLOSE_FAILED);
+        entry.released = transport.isOpen === false;
+      }
+      return entry;
+    }
+    const run = Promise.resolve(closing);
+    entry.promise = run;
+    run.then(
+      () => {
+        entry.released = true;
+        entry.settled = true;
+        entry.error = null;
+      },
+      (error) => {
+        entry.settled = true;
+        if (isPortAlreadyClosed(error)) {
+          entry.released = true;
+          entry.error = null;
+        } else {
+          entry.error = normalizeError(error, CLOSE_FAILED);
+          entry.released = transport.isOpen === false;
+        }
+      },
+    );
+    return entry;
+  }
+
+  #hasPendingRetiredTransports() {
+    return this.#retiredTransports.some((entry) => {
+      if (entry.released) return false;
+      if (entry.transport?.isOpen === false) {
+        entry.released = true;
+        return false;
+      }
+      return true;
+    });
+  }
+
+  async #releaseRetiredTransports() {
+    for (const entry of this.#retiredTransports) {
+      if (entry.released) continue;
+      const transport = entry.transport;
+      if (transport === null || transport === undefined || transport.isOpen === false) {
+        entry.released = true;
+        entry.error = null;
+        entry.settled = true;
+        continue;
+      }
+      if (typeof transport.close !== 'function') {
+        entry.released = true;
+        entry.settled = true;
+        continue;
+      }
+      try {
+        await transport.close();
+        entry.released = true;
+        entry.settled = true;
+        entry.error = null;
+      } catch (error) {
+        entry.settled = true;
+        if (isPortAlreadyClosed(error)) {
+          entry.released = true;
+          entry.error = null;
+        } else {
+          entry.error = normalizeError(error, CLOSE_FAILED);
+          entry.released = transport.isOpen === false;
+          throw entry.error;
+        }
+      }
     }
   }
 
@@ -2009,7 +2214,52 @@ export class SerialSession {
     // 同步入队，raw 的任何异常都不许挡住串口读与行落盘（§4.5 失败隔离）。
     this.#appendRaw(chunk);
     const lines = this.#assembler.pushWithOffsets(chunk, Date.now());
-    if (lines.length > 0) this.#appendLines(lines, { coalesce: true, stripByteOffset: true });
+    if (lines.length === 0) return;
+    const immediate = [];
+    for (const line of lines) {
+      // A full-line echo can arrive before the write callback settles. Hold it
+      // until TX is recorded, then replay it marked as echo so evidence never
+      // mistakes it for a genuine RX line.
+      if (!this.#stageEchoLine(line)) immediate.push(line);
+    }
+    if (immediate.length > 0) this.#appendLines(immediate, { coalesce: true, stripByteOffset: true });
+  }
+
+  #beginPendingWrite(parts) {
+    if (!Array.isArray(parts) || parts.length === 0) return null;
+    const remaining = parts.map(normalizeEchoText);
+    if (remaining.length === 0) return null;
+    const pending = { id: ++this.#pendingTxSeq, remaining, echoes: [] };
+    this.#pendingTxWrites.push(pending);
+    return pending;
+  }
+
+  #finishPendingWrite(pending) {
+    if (pending === null || pending === undefined) return [];
+    const index = this.#pendingTxWrites.indexOf(pending);
+    if (index >= 0) this.#pendingTxWrites.splice(index, 1);
+    return pending.echoes;
+  }
+
+  #stageEchoLine(line) {
+    const text = normalizeEchoText(line?.text);
+    if (text === '') return false;
+    for (const pending of this.#pendingTxWrites) {
+      if (pending.remaining.length > 0 && pending.remaining[0] === text) {
+        pending.remaining.shift();
+        pending.echoes.push(line);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #appendHeldEchoLines(lines) {
+    if (!Array.isArray(lines) || lines.length === 0) return;
+    this.#appendLines(
+      lines.map((line) => ({ ...line, echo: true })),
+      { coalesce: true, stripByteOffset: true },
+    );
   }
 
   #appendRaw(chunk) {
@@ -2081,15 +2331,8 @@ export class SerialSession {
     const transport = this.#transport;
     this.#transport = null;
     this.#detachTransport();
-    if (releaseTransport && transport !== null && typeof transport.close === 'function') {
-      try {
-        const closing = transport.close();
-        if (closing !== null && closing !== undefined && typeof closing.then === 'function') {
-          closing.catch(() => {});
-        }
-      } catch {
-        // Releasing the failed transport is best effort.
-      }
+    if (releaseTransport && transport !== null) {
+      this.#retireTransport(transport);
     }
 
     this.#reconnectAttempt = 0;
@@ -2182,7 +2425,7 @@ export class SerialSession {
     let resolved = null;
     try {
       resolved = this.#resolvePort !== null
-        ? await this.#resolvePort(generation)
+        ? await this.#resolvePort(generation, { isCurrent: () => this.#isPresenceCurrent(generation) })
         : (this.path.length > 0 ? { path: this.path } : null);
     } catch {
       resolved = null;
@@ -2228,7 +2471,7 @@ export class SerialSession {
     try {
       await transport.open();
       if (!this.#isPresenceCurrent(generation)) {
-        await this.#discardTransport(transport);
+        await this.#discardAttemptTransport(transport);
         return;
       }
       const openedGeneration = this.#generation;
@@ -2236,7 +2479,8 @@ export class SerialSession {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isPresenceCurrent(generation) || openedGeneration !== this.#generation) {
-        await this.#discardTransport(transport);
+        const closeError = await this.#discardAttemptTransport(transport);
+        if (closeError !== null) this.#failAttemptClose(closeError);
         return;
       }
       // 新连接真正建立（open+setSignals 均成功）才推进代次，并同步传输回调钉住的代次，
@@ -2250,15 +2494,33 @@ export class SerialSession {
       this.#setState('connected');
       this.#startStats();
     } catch (error) {
+      this.#flushDataFrame();
+      const closeError = await this.#discardAttemptTransport(transport);
       if (!this.#isPresenceCurrent(generation)) {
-        await this.#discardTransport(transport);
+        if (closeError !== null) this.#failAttemptClose(closeError);
         return;
       }
-      this.#flushDataFrame();
-      await this.#discardTransport(transport);
+      if (closeError !== null) {
+        this.#failAttemptClose(closeError);
+        return;
+      }
       this.#lastErrorCode = normalizeOpenError(error).code;
       this.#schedulePresenceAttempt(generation, attempt + 1);
     }
+  }
+
+  async #discardAttemptTransport(transport) {
+    try {
+      await this.#discardTransport(transport);
+      return null;
+    } catch (error) {
+      return normalizeError(error, CLOSE_FAILED);
+    }
+  }
+
+  #failAttemptClose(error) {
+    this.#lastErrorCode = error.code;
+    this.#setState('error', error.message, error.code);
   }
 
   #ambiguousMessage(resolved) {
@@ -2368,15 +2630,8 @@ export class SerialSession {
     const transport = this.#transport;
     this.#transport = null;
     this.#detachTransport();
-    if (releaseTransport && transport !== null && typeof transport.close === 'function') {
-      try {
-        const closing = transport.close();
-        if (closing !== null && closing !== undefined && typeof closing.then === 'function') {
-          closing.catch(() => {});
-        }
-      } catch {
-        // Releasing the failed transport is best effort.
-      }
+    if (releaseTransport && transport !== null) {
+      this.#retireTransport(transport);
     }
 
     this.#setState('reconnecting', message);
@@ -2405,7 +2660,9 @@ export class SerialSession {
 
     let resolved = null;
     try {
-      if (this.#resolvePort !== null) resolved = await this.#resolvePort(generation);
+      if (this.#resolvePort !== null) {
+        resolved = await this.#resolvePort(generation, { isCurrent: () => this.#isReconnectCurrent(generation) });
+      }
       else if (typeof this.path === 'string' && this.path.length > 0) resolved = { path: this.path };
     } catch {
       resolved = null;
@@ -2442,41 +2699,48 @@ export class SerialSession {
     try {
       await transport.open();
       if (!this.#isReconnectCurrent(generation)) {
-        await this.#discardTransport(transport);
-        return { ok: false, stale: true };
+        const closeError = await this.#discardAttemptTransport(transport);
+        return closeError === null
+          ? { ok: false, stale: true }
+          : { ok: false, stale: true, error: closeError };
       }
       const openedGeneration = this.#generation;
       if (typeof transport.setSignals === 'function') {
         await transport.setSignals({ dtr: this.dtr, rts: this.rts });
       }
       if (!this.#isReconnectCurrent(generation) || openedGeneration !== this.#generation) {
-        await this.#discardTransport(transport);
-        return { ok: false, stale: true };
+        const closeError = await this.#discardAttemptTransport(transport);
+        if (closeError !== null) this.#failAttemptClose(closeError);
+        return closeError === null
+          ? { ok: false, stale: true }
+          : { ok: false, stale: true, error: closeError };
       }
       this.#adoptConnectionGeneration();
       this.#setState('connected');
       return { ok: true };
     } catch (error) {
-      if (!this.#isReconnectCurrent(generation)) {
-        await this.#discardTransport(transport);
-        return { ok: false, stale: true };
-      }
       this.#flushDataFrame();
-      await this.#discardTransport(transport);
+      const closeError = await this.#discardAttemptTransport(transport);
+      if (!this.#isReconnectCurrent(generation)) {
+        if (closeError !== null) this.#failAttemptClose(closeError);
+        return closeError === null
+          ? { ok: false, stale: true }
+          : { ok: false, stale: true, error: closeError };
+      }
+      if (closeError !== null) {
+        this.#failAttemptClose(closeError);
+        return { ok: false, error: closeError };
+      }
       return { ok: false, error: normalizeOpenError(error) };
     }
   }
 
   async #discardTransport(transport) {
-    if (this.#transport === transport) {
-      this.#transport = null;
-      this.#detachTransport();
-    }
-    try {
-      if (typeof transport.close === 'function') await transport.close();
-    } catch {
-      // A failed reconnect attempt has no useful close error.
-    }
+    if (transport === null || transport === undefined) return;
+    if (this.#transport === transport) this.#detachTransport();
+    // Keep the reference until close() really succeeds; a failed close leaves
+    // the handle on the session so later close() calls share/retry it.
+    await this.#ensureTransportRelease(transport);
   }
 
   #flush() {

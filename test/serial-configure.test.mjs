@@ -441,7 +441,10 @@ test('SerialSession.configure: old port close failure rejects and does not open 
   assert.equal(transports.length, 1, 'must not open a second port while the old handle is still held');
   assert.equal(session.getState(), 'error');
   assert.equal(session.getInfo().flow, 'rtscts');
-  await session.close();
+  // The unresolved close stays shared/retryable; close must not pretend the
+  // handle was released while the old transport is still held.
+  await assert.rejects(() => session.close(), { code: 'session/close-timeout' });
+  assert.equal(transports.length, 1);
 });
 
 test('SerialSession.configure: connecting and resuming reject with session/already-active', async () => {

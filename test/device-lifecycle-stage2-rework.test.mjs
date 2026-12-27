@@ -87,7 +87,9 @@ async function createFixture(t, { now = () => Date.now() } = {}) {
         actualSha = hash(readFileSync(args.at(-1)));
       }
       if (args.includes('chip_id') && mode === 'swap') ports = [row('B')];
-      child.stdout.emit('data', args.includes('chip_id') ? 'Chip is ESP32-S3\n' : 'Hash of data verified.\n');
+      child.stdout.emit('data', args.includes('chip_id') || args.includes('flash_id')
+        ? 'Chip is ESP32-S3\nFlash size: 4MB\n'
+        : 'Hash of data verified.\n');
       child.emit('close', ret);
     });
     return child;

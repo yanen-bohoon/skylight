@@ -24,6 +24,7 @@ import {
   convertElfImage,
   isSupportedEsp32Chip,
   normalizeChipName,
+  parseFlashCapacityBytes,
   parseOffsetValue,
   resolveElfTarget,
 } from './firmware-image.js';
@@ -786,17 +787,35 @@ export { createBoundedText };
  * 里已经没有它了。扫描器按行推进（跨 chunk 的半行留在有界缓冲里），字段只记第一次命中，
  * 所以"保存上限"与"解析字段不丢"两件事互不牵制。
  */
+function extractProbeFlashSize(line) {
+  const match = /(?:Detected flash size|Flash memory size|Flash size):\s*([0-9]+(?:\.[0-9]+)?\s*(?:KiB|KB|MiB|MB|GiB|GB|K|M|G)?)(?![A-Za-z])/i.exec(line);
+  if (match === null) return null;
+  return match[1].replace(/\s+/g, '').trim() || null;
+}
+
 function createProbeFieldScanner() {
-  const fields = { chip: null, mac: null, flashSize: null };
+  const fields = { chip: null, mac: null, baseMac: null, flashSize: null };
   let partial = '';
   const scanLine = (line) => {
     if (fields.chip === null) {
       fields.chip = /Chip is\s+([^\s(]+)/i.exec(line)?.[1]
         ?? /Chip type:\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? /Detected chip:\s+([^\s(]+)/i.exec(line)?.[1]
+        ?? /Detecting chip type\.\.\.\s+([^\s(]+)/i.exec(line)?.[1]
         ?? null;
     }
-    if (fields.mac === null) fields.mac = /MAC:\s*([0-9a-f:]{17})/i.exec(line)?.[1] ?? null;
-    if (fields.flashSize === null) fields.flashSize = /Flash size:\s*([^\r\n]+)/i.exec(line)?.[1]?.trim() ?? null;
+    // 复审1：MAC 与 BASE MAC 是按字段独立的身份标识，必须完整解析（6 或 8 字节 / EUI64），
+    // 绝不能截取前六字节；BASE MAC 行不能被当成普通 MAC 行吞掉。
+    if (fields.baseMac === null) {
+      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5,7})(?![0-9a-f:])/i.exec(line);
+      if (baseMatch !== null) fields.baseMac = baseMatch[1].toLowerCase();
+    }
+    if (fields.mac === null) {
+      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[0-9a-f:]+/gi, ' ');
+      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5,7})(?![0-9a-f:])/i.exec(withoutBase);
+      if (macMatch !== null) fields.mac = macMatch[1].toLowerCase();
+    }
+    if (fields.flashSize === null) fields.flashSize = extractProbeFlashSize(line);
   };
   return {
     push(chunk) {
@@ -820,7 +839,7 @@ function createProbeFieldScanner() {
         scanLine(partial);
         partial = '';
       }
-      return { chip: fields.chip, mac: fields.mac, flashSize: fields.flashSize };
+      return { chip: fields.chip, mac: fields.mac, baseMac: fields.baseMac, flashSize: fields.flashSize };
     },
   };
 }
@@ -882,6 +901,7 @@ function processResult(result) {
     stderr: typeof result?.stderr === 'string' ? result.stderr : String(result?.stderr ?? ''),
     timedOut: result?.timedOut === true,
     aborted: result?.aborted === true,
+    notStarted: result?.notStarted === true,
   };
 }
 
@@ -915,6 +935,21 @@ function resultIsDeviceLost(result) {
 async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe, beforeHardware = null, hardwareCheck = null, submitOptions = undefined, offline = false }) {
   let stdoutStreamed = false;
   let stderrStreamed = false;
+  // 复审2：已取消请求在进入驱动前就拒绝，绝不创建子进程；这是提交守卫之外的最后防线。
+  if (signal?.aborted === true) {
+    return {
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      aborted: true,
+      notStarted: true,
+      stdoutStreamed: false,
+      stderrStreamed: false,
+      streamedOmittedChars: 0,
+      streamedRetainedChars: 0,
+    };
+  }
   // F3：外围只留与内层同口径的 64 KiB 尾巴；完整块只实时转发，不再无界拼接。
   const streamedStdout = createBoundedText(STREAM_TAIL_CHARS);
   const streamedStderr = createBoundedText(STREAM_TAIL_CHARS);
@@ -1476,56 +1511,471 @@ function chipsMatch(actual, expected) {
   return normalize(actual) === normalize(expected);
 }
 
-async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null, beforeHardware = null, hardwareCheck = null, submitOptions = undefined }) {
+function mergeProbeResults(first, second) {
+  const mergeText = (left, right) => {
+    const a = typeof left === 'string' ? left : '';
+    const b = typeof right === 'string' ? right : '';
+    if (a === '') return b;
+    if (b === '') return a;
+    const separator = a.endsWith('\n') || b.startsWith('\n') ? '' : '\n';
+    const combined = `${a}${separator}${b}`;
+    return combined.length > 64 * 1024 ? combined.slice(-64 * 1024) : combined;
+  };
+  return {
+    ...first,
+    exitCode: second.exitCode ?? first.exitCode,
+    timedOut: first.timedOut === true || second.timedOut === true,
+    aborted: first.aborted === true || second.aborted === true,
+    stdout: mergeText(first.stdout, second.stdout),
+    stderr: mergeText(first.stderr, second.stderr),
+    outputTruncated: first.outputTruncated === true || second.outputTruncated === true,
+  };
+}
+
+function normalizeProbeMac(value) {
+  if (typeof value !== 'string') return null;
+  const normalized = value.trim().toLowerCase();
+  // 6 字节 MAC 或 8 字节 EUI64 都要完整保留并原样比较；截短前六字节会掩盖换板差异。
+  return /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}(?::[0-9a-f]{2}){0,2}$/.test(normalized) ? normalized : null;
+}
+
+/**
+ * DOT-001：两次独立 esptool 进程（chip_id / flash_id）必须给出同一物理设备的
+ * 芯片与 MAC 证据；任何矛盾、缺失或部分结果都不能作为可写容量。
+ */
+function crossCheckProbeIdentity(first, second) {
+  const conflicts = [];
+  const missing = [];
+  if (first.chip === null) missing.push('first-chip');
+  if (second.chip === null) missing.push('second-chip');
+  if (first.chip !== null && second.chip !== null && !chipsMatch(first.chip, second.chip)) {
+    conflicts.push('chip');
+  }
+  // 分别按同类字段核对：MAC 对 MAC、BASE MAC 对 BASE MAC；不得把 EUI64 截成
+  // 前六字节，也不得拿 MAC 与 BASE MAC 混比。任一侧出现过的标识类型都必须两边
+  // 同时存在且完整一致，否则身份不足或冲突，容量不得授权写入。
+  const identityKinds = [
+    { key: 'mac', label: 'mac' },
+    { key: 'baseMac', label: 'base-mac' },
+  ];
+  let matchedKinds = 0;
+  for (const { key, label } of identityKinds) {
+    const firstRaw = first[key] ?? null;
+    const secondRaw = second[key] ?? null;
+    if (firstRaw === null && secondRaw === null) continue;
+    if (firstRaw === null) { missing.push(`first-${label}`); continue; }
+    if (secondRaw === null) { missing.push(`second-${label}`); continue; }
+    const firstValue = normalizeProbeMac(firstRaw);
+    const secondValue = normalizeProbeMac(secondRaw);
+    if (firstValue === null) { missing.push(`first-${label}`); continue; }
+    if (secondValue === null) { missing.push(`second-${label}`); continue; }
+    if (firstValue !== secondValue) conflicts.push(label);
+    else matchedKinds += 1;
+  }
+  if (conflicts.length > 0) {
+    return { verified: false, conflicts, reason: 'flash-capacity-identity-unverified', identityConflict: true };
+  }
+  if (matchedKinds === 0) missing.push('mac');
+  if (missing.length > 0) {
+    return { verified: false, conflicts: [], reason: 'flash-capacity-identity-unverified', identityConflict: false, missing };
+  }
+  return { verified: true, conflicts: [], reason: null, identityConflict: false };
+}
+
+function liveIdentitySnapshotMatches({ session, identity, generation = null }) {
+  let live = null;
+  try {
+    live = typeof session?.getIdentity === 'function' ? session.getIdentity() : null;
+  } catch {
+    return false;
+  }
+  if (live === null) return true; // 测试替身未提供身份实现时沿用窗口绑定结果。
+  const expectedGeneration = Number.isInteger(generation) ? generation : identity.generation;
+  return live.id === identity.id
+    && String(live.path ?? '').toUpperCase() === String(identity.path ?? '').toUpperCase()
+    && live.stableId === identity.stableId
+    && live.state !== 'closed'
+    && live.state !== 'disconnected'
+    && live.generation === expectedGeneration;
+}
+
+/**
+ * 所有物理子命令的统一提交口：先执行异步前置核验（含每个命令各自的目标绑定/身份复核），
+ * 再同步调用 finalSubmit 复核并立即启动子进程，中间无 await。与 PR #9 的最终硬件入口
+ * 保持同一语义；合并时把 beforeHardware/finalSubmit 包在同一 per-command 提交点。
+ */
+async function submitPhysicalCommand({ beforeSubmit = null, launch }) {
+  let prepared = true;
+  if (typeof beforeSubmit === 'function') prepared = await beforeSubmit();
+  const allowed = prepared === true
+    || (prepared !== null && typeof prepared === 'object' && prepared.ok === true);
+  if (!allowed) {
+    if (prepared !== null && typeof prepared === 'object' && prepared.result !== undefined) {
+      return { blocked: prepared.result };
+    }
+    return { blocked: failure(DEVICE_WAIT_CODES.ambiguous, '物理命令提交前设备身份或端口发生变化，已中止') };
+  }
+  let final = { ok: true };
+  if (prepared !== null && typeof prepared === 'object' && typeof prepared.finalSubmit === 'function') {
+    final = prepared.finalSubmit();
+    if (final?.ok !== true) {
+      return {
+        blocked: final?.result ?? failure(DEVICE_WAIT_CODES.ambiguous, '最终提交前设备身份或端口发生变化，已中止'),
+      };
+    }
+  }
+  // 同步调用 launch，确保从最终复核到 processRunner 启动之间没有异步间隙。
+  try {
+    return { result: await launch() };
+  } catch (error) {
+    return { thrown: error };
+  }
+}
+
+/**
+ * 同一烧录窗口内的物理命令提交守卫：异步部分复核锁摘要与身份；返回的 finalSubmit
+ * 再同步复核一次，供 submitPhysicalCommand 在启动子进程前无 await 调用。
+ */
+function createWindowSubmitGuard({
+  service,
+  scope,
+  session,
+  identity,
+  flash,
+  planned,
+  currentPlanDigest,
+  isCancelled = null,
+  cancelResult = null,
+}) {
+  const cancelledResultForGuard = () => (typeof cancelResult === 'function' ? cancelResult() : notExecutedCancelled());
+  return (phase = 'preflight', executed = false) => async () => {
+    const lock = lockCheckAgainst(service, {
+      sessionId: identity.id, scope, planned, currentPlanDigest, phase, executed,
+    });
+    if (!lock.ok) return { ok: false, result: lock.result };
+    if (typeof isCancelled === 'function' && isCancelled() === true) {
+      return { ok: false, result: cancelledResultForGuard() };
+    }
+    if (!await identityStillMatches(session, identity, flash)) {
+      return {
+        ok: false,
+        result: failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止'),
+      };
+    }
+    return {
+      ok: true,
+      finalSubmit: () => {
+        // 最后一个 await 之后、驱动启动之前同步复核：锁归属、实时身份快照、取消意图。
+        const finalLock = lockCheckAgainst(service, {
+          sessionId: identity.id, scope, planned, currentPlanDigest, phase, executed,
+        });
+        if (!finalLock.ok) return { ok: false, result: finalLock.result };
+        const generation = typeof flash?.generation === 'number' ? flash.generation : identity.generation;
+        if (!liveIdentitySnapshotMatches({ session, identity, generation })) {
+          return {
+            ok: false,
+            result: failure(DEVICE_WAIT_CODES.ambiguous, '最终提交前设备身份或端口发生变化，已中止'),
+          };
+        }
+        if (typeof isCancelled === 'function' && isCancelled() === true) {
+          return { ok: false, result: cancelledResultForGuard() };
+        }
+        return { ok: true };
+      },
+    };
+  };
+}
+
+function probeSummary(probe) {
+  return {
+    chip: probe.chip ?? null,
+    mac: probe.mac ?? null,
+    baseMac: probe.baseMac ?? null,
+    flashSize: probe.flashSize ?? null,
+    ...(probe.flashSizeBytes === undefined ? {} : { flashSizeBytes: probe.flashSizeBytes ?? null }),
+    ...(probe.capacitySource === undefined ? {} : { capacitySource: probe.capacitySource }),
+    ...(typeof probe.capacityVerified === 'boolean' ? { capacityVerified: probe.capacityVerified } : {}),
+    ...(typeof probe.identityVerified === 'boolean' ? { identityVerified: probe.identityVerified } : {}),
+    ...(probe.partial === true ? { partial: true } : {}),
+    ...(probe.timedOut === true ? { timedOut: true } : {}),
+    ...(typeof probe.capacityUnverifiedReason === 'string' ? { capacityUnverifiedReason: probe.capacityUnverifiedReason } : {}),
+  };
+}
+
+/**
+ * 物理容量与写入范围保护：区分「映像布局（ELF/分区/声明配置）」与「芯片实际容量」。
+ * 容量未知、未完整核验（timeout/部分结果/身份不可核验）或与声明冲突时拒绝写入，
+ * 绝不按芯片最大容量猜测继续；BIN 的实际写入范围必须落在探测到的物理容量内。
+ */
+function physicalCapacityFailure({ prepared, converted, probe }) {
+  const isElf = prepared?.format === 'elf' || converted !== null;
+  const detectedBytes = Number.isSafeInteger(probe.flashSizeBytes) && probe.flashSizeBytes > 0
+    ? probe.flashSizeBytes
+    : parseFlashCapacityBytes(probe.flashSize);
+  const detectedFlashSize = probe.flashSize ?? null;
+  const probeFields = probeSummary({ ...probe, flashSizeBytes: detectedBytes ?? null });
+  const writeOffsetText = isElf
+    ? (converted?.offsetHex ?? converted?.planFields?.offset ?? converted?.fingerprint?.offset ?? null)
+    : (prepared?.offset ?? null);
+  const writeOffset = parseOffsetValue(writeOffsetText);
+  const writeSize = isElf ? converted?.imageSize : prepared?.size;
+  const declaredFlashSize = isElf
+    ? (converted?.fingerprint?.flashParams?.flashSize ?? prepared?.elfTarget?.config?.flashSize ?? null)
+    : null;
+  const declaredFlashSizeBytes = isElf
+    ? (prepared?.elfTarget?.config?.flashSizeBytes ?? parseFlashCapacityBytes(declaredFlashSize))
+    : null;
+  const write = {
+    offset: writeOffsetText,
+    offsetBytes: writeOffset,
+    size: Number.isSafeInteger(writeSize) ? writeSize : null,
+  };
+  if (!Number.isSafeInteger(detectedBytes) || detectedBytes <= 0) {
+    const details = {
+      reason: 'flash-capacity-not-reported',
+      firmwareFormat: isElf ? 'elf' : 'bin',
+      declaredFlashSize,
+      declaredFlashSizeBytes,
+      detectedFlashSize: null,
+      detectedFlashSizeBytes: null,
+      probe: probeFields,
+      write,
+    };
+    return {
+      ...notExecutedFailure(
+        'flash/capacity-unknown',
+        'Device did not report a physical flash capacity; refusing to write firmware',
+        details,
+        { probe: probeFields },
+      ),
+    };
+  }
+  if (probe.timedOut === true || probe.partial === true || probe.capacityVerified !== true
+    || probe.identityVerified !== true) {
+    const reason = probe.timedOut === true || probe.partial === true
+      ? 'flash-capacity-probe-incomplete'
+      : (probe.capacityUnverifiedReason ?? 'flash-capacity-identity-unverified');
+    const details = {
+      reason,
+      firmwareFormat: isElf ? 'elf' : 'bin',
+      declaredFlashSize,
+      declaredFlashSizeBytes,
+      detectedFlashSize,
+      detectedFlashSizeBytes: detectedBytes,
+      probe: probeFields,
+      write,
+    };
+    return {
+      ...notExecutedFailure(
+        'flash/capacity-unverified',
+        'Physical flash capacity was not completely verified; refusing to write firmware',
+        details,
+        { probe: probeFields },
+      ),
+    };
+  }
+  if (isElf && declaredFlashSizeBytes !== null && declaredFlashSizeBytes !== detectedBytes) {
+    const details = {
+      reason: 'declared-flash-size-conflicts-with-detected',
+      firmwareFormat: 'elf',
+      declaredFlashSize,
+      declaredFlashSizeBytes,
+      detectedFlashSize,
+      detectedFlashSizeBytes: detectedBytes,
+      probe: probeFields,
+      write,
+    };
+    return {
+      ...notExecutedFailure(
+        'flash/capacity-conflict',
+        `Declared flash size ${declaredFlashSize ?? `${declaredFlashSizeBytes} bytes`} conflicts with detected physical flash size ${detectedFlashSize ?? `${detectedBytes} bytes`}`,
+        details,
+        { probe: probeFields },
+      ),
+    };
+  }
+  if (writeOffset !== null && Number.isSafeInteger(writeSize) && writeOffset + writeSize > detectedBytes) {
+    const details = {
+      reason: 'write-range-exceeds-detected-capacity',
+      firmwareFormat: isElf ? 'elf' : 'bin',
+      offset: writeOffsetText,
+      offsetBytes: writeOffset,
+      size: writeSize,
+      flashSizeBytes: detectedBytes,
+      detectedFlashSize,
+      probe: probeFields,
+      write,
+    };
+    return {
+      ...notExecutedFailure(
+        'flash/image-too-large',
+        `${isElf ? 'ELF application image' : 'BIN'} write range ${writeOffsetText} + ${writeSize} bytes exceeds detected flash capacity ${detectedBytes} bytes (${detectedFlashSize ?? 'unknown'})`,
+        details,
+        { probe: probeFields },
+      ),
+    };
+  }
+  return null;
+}
+
+async function runProbe({
+  args,
+  processRunner,
+  resolveEsptool,
+  signal,
+  output = null,
+  beforeRun = null,
+  beforeHardware = null,
+  hardwareCheck = null,
+  submitOptions = undefined,
+  probeCapacity = false,
+  expectedChip = null,
+}) {
   const port = args.portPath ?? args.activePort;
   if (port === null) return failure('flash/invalid-plan', 'probe requires portPath or an active session');
   const esptool = await resolveEsptoolSafe(resolveEsptool);
   if (esptool === null) return failure('flash/esptool-missing', 'esptool is not available');
-  // 异步解析工具完成后再核一次身份：解析器可能是异步的（默认也是 async 函数），
-  // 期间换设备/关闭/代次变化都不能把 chip_id 发给新目标。
-  if (typeof beforeRun === 'function') {
-    const prepared = await beforeRun();
-    const allowed = prepared === true
-      || (prepared !== null && typeof prepared === 'object' && prepared.ok === true);
-    if (!allowed) {
-      // 锁内失配必须原样返回锁结果（stale_session / outcome_unknown），不能被改写成泛化歧义错误。
-      if (prepared !== null && typeof prepared === 'object' && prepared.result !== undefined) {
-        return prepared.result;
+
+  const runOne = async (subcommand) => {
+    const fields = createProbeFieldScanner();
+    // DOT-001：每个物理子命令都必须重新通过当前绑定/身份核验，再同步 finalSubmit 后启动。
+    const submitted = await submitPhysicalCommand({
+      beforeSubmit: typeof beforeRun === 'function' ? () => beforeRun(subcommand) : null,
+      launch: () => runEsptool({
+        processRunner,
+        esptool,
+        beforeHardware,
+        hardwareCheck,
+        submitOptions,
+        extraArgs: ['--port', port, subcommand],
+        signal,
+        timeoutMs: args.timeoutMs,
+        onStdout: output === null ? undefined : (text) => output(text),
+        onStderr: output === null ? undefined : (text) => output(text),
+        // F3：字段边流边提取，不依赖运行结束后还留着完整输出。
+        observe: (text) => fields.push(text),
+      }),
+    });
+    if (submitted.blocked !== undefined) return { blocked: submitted.blocked };
+    if (submitted.thrown !== undefined) return { thrown: submitted.thrown };
+    const result = submitted.result;
+    if (output !== null && result.stdoutStreamed === false && result.stdout !== '') output(result.stdout);
+    if (output !== null && result.stderrStreamed === false && result.stderr !== '') output(result.stderr);
+    // runner 没走回调、只回静态 stdout/stderr 时，把（有界的）返回串补进扫描器；与回填同口径。
+    if (result.stdoutStreamed === false && result.stdout !== '') fields.push(result.stdout);
+    if (result.stderrStreamed === false && result.stderr !== '') fields.push(result.stderr);
+    return { result, parsed: fields.finish() };
+  };
+
+  const first = await runOne('chip_id');
+  if (first.blocked !== undefined) return first.blocked;
+  if (first.thrown !== undefined) {
+    if (first.thrown?.authorizationDenied === true) throw first.thrown;
+    return failure('flash/esptool-missing', first.thrown.message ?? String(first.thrown));
+  }
+  let result = first.result;
+  let parsed = { ...first.parsed };
+  let capacitySource = parsed.flashSize === null ? null : 'chip_id';
+  const firstIdentity = { chip: first.parsed.chip ?? null, mac: first.parsed.mac ?? null, baseMac: first.parsed.baseMac ?? null };
+  let secondIdentity = null;
+  let usedFlashId = false;
+  let identityVerified = false;
+  let capacityUnverifiedReason = null;
+  let identityEvidenceMissing = [];
+
+  // 真实 esptool v4.14 的 chip_id 只报告芯片/MAC，不含 Flash size；需要容量时
+  // 在同一设备身份/烧录窗口内追加 flash_id，并解析 Detected flash size。第二个物理
+  // 子命令重新过 finalSubmit，且跨进程核验 chip/MAC；任何部分/冲突/超时都不能
+  // 作为可写容量证据，仍无容量时按 capacity-unknown 拒绝写入，绝不猜最大值。
+  const chipAlreadyMismatched = typeof expectedChip === 'string' && expectedChip.trim() !== ''
+    && parsed.chip !== null && !chipsMatch(parsed.chip, expectedChip);
+  if (probeCapacity && parsed.flashSize === null && result.exitCode === 0
+    && !result.timedOut && !result.aborted && !chipAlreadyMismatched) {
+    const second = await runOne('flash_id');
+    if (second.blocked !== undefined) return second.blocked;
+    if (second.thrown?.authorizationDenied === true) throw second.thrown;
+    if (second.thrown === undefined) {
+      if (second.result.aborted) {
+        return { ...failure('flash/aborted', 'esptool probe was aborted'), ...boundedProcess(second.result) };
       }
-      return failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止');
+      usedFlashId = true;
+      secondIdentity = { chip: second.parsed.chip ?? null, mac: second.parsed.mac ?? null, baseMac: second.parsed.baseMac ?? null };
+      const identityCheck = crossCheckProbeIdentity(first.parsed, second.parsed);
+      if (identityCheck.identityConflict) {
+        const probeFields = {
+          chip: firstIdentity.chip,
+          mac: firstIdentity.mac,
+          baseMac: firstIdentity.baseMac,
+          flashSize: null,
+          flashSizeBytes: null,
+          capacitySource: null,
+          capacityVerified: false,
+          identityVerified: false,
+          probeEvidence: { first: firstIdentity, second: secondIdentity },
+        };
+        return {
+          ...failure(
+            'flash/probe-identity-conflict',
+            `Probe subcommands observed conflicting device identity (${identityCheck.conflicts.join(', ')})`,
+            {
+              details: {
+                reason: 'probe-target-identity-conflict',
+                first: firstIdentity,
+                second: secondIdentity,
+                conflicts: identityCheck.conflicts,
+                probe: probeFields,
+              },
+              probe: probeFields,
+            },
+          ),
+          ...boundedProcess(mergeProbeResults(result, second.result)),
+        };
+      }
+      if (second.result.timedOut) {
+        result = mergeProbeResults(result, second.result);
+        if (second.parsed.flashSize !== null) {
+          parsed = { ...parsed, flashSize: second.parsed.flashSize };
+          capacitySource = 'flash_id';
+        }
+        capacityUnverifiedReason = 'flash-capacity-probe-incomplete';
+      } else if (second.result.exitCode === 0) {
+        parsed = {
+          chip: parsed.chip ?? second.parsed.chip,
+          mac: parsed.mac ?? second.parsed.mac,
+          baseMac: parsed.baseMac ?? second.parsed.baseMac,
+          flashSize: parsed.flashSize ?? second.parsed.flashSize,
+        };
+        if (second.parsed.flashSize !== null) capacitySource = 'flash_id';
+        result = mergeProbeResults(result, second.result);
+        identityVerified = identityCheck.verified;
+        identityEvidenceMissing = identityCheck.missing ?? [];
+        if (!identityVerified) {
+          capacityUnverifiedReason = identityCheck.reason ?? 'flash-capacity-identity-unverified';
+        }
+      }
     }
   }
 
-  const fields = createProbeFieldScanner();
-  let result;
-  try {
-    result = await runEsptool({
-      processRunner,
-      esptool,
-      beforeHardware,
-      hardwareCheck,
-      submitOptions,
-      extraArgs: ['--port', port, 'chip_id'],
-      signal,
-      timeoutMs: args.timeoutMs,
-      onStdout: output === null ? undefined : (text) => output(text),
-      onStderr: output === null ? undefined : (text) => output(text),
-      // F3：字段边流边提取，不依赖运行结束后还留着完整输出。
-      observe: (text) => fields.push(text),
-    });
-  } catch (error) {
-    if (error?.authorizationDenied === true) throw error;
-    return failure('flash/esptool-missing', error.message ?? String(error));
+  const flashSizeBytes = parseFlashCapacityBytes(parsed.flashSize);
+  const timedOut = result.timedOut === true;
+  if (!timedOut && result.exitCode === 0) {
+    if (!usedFlashId) {
+      // 单条 chip_id 同时报告 chip 与容量：同一进程内证据，仍要求芯片字段可解析。
+      identityVerified = parsed.chip !== null;
+      if (flashSizeBytes !== null && !identityVerified) {
+        capacityUnverifiedReason = 'flash-capacity-identity-unverified';
+      }
+    } else if (!identityVerified && capacityUnverifiedReason === null) {
+      capacityUnverifiedReason = 'flash-capacity-identity-unverified';
+    }
   }
-
-  if (output !== null && result.stdoutStreamed === false && result.stdout !== '') output(result.stdout);
-  if (output !== null && result.stderrStreamed === false && result.stderr !== '') output(result.stderr);
-  // runner 没走回调、只回静态 stdout/stderr 时，把（有界的）返回串补进扫描器；与回填同口径。
-  if (result.stdoutStreamed === false && result.stdout !== '') fields.push(result.stdout);
-  if (result.stderrStreamed === false && result.stderr !== '') fields.push(result.stderr);
-
-  const parsed = fields.finish();
-  if (result.timedOut) {
+  const capacityVerified = !timedOut && result.exitCode === 0 && result.aborted !== true
+    && flashSizeBytes !== null && identityVerified;
+  const usableForWrite = capacityVerified;
+  const probeEvidence = usedFlashId
+    ? { first: firstIdentity, second: secondIdentity, missing: identityEvidenceMissing }
+    : null;
+  if (timedOut) {
     if (parsed.chip !== null) {
       return {
         ok: true,
@@ -1533,7 +1983,15 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
         port,
         chip: parsed.chip,
         mac: parsed.mac,
+        baseMac: parsed.baseMac,
         flashSize: parsed.flashSize,
+        flashSizeBytes,
+        capacitySource,
+        capacityVerified: false,
+        identityVerified: false,
+        usableForWrite: false,
+        capacityUnverifiedReason: 'flash-capacity-probe-incomplete',
+        ...(probeEvidence === null ? {} : { probeEvidence }),
         exitCode: result.exitCode,
         partial: true,
         timedOut: true,
@@ -1554,7 +2012,15 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
     port,
     chip: parsed.chip,
     mac: parsed.mac,
+    baseMac: parsed.baseMac,
     flashSize: parsed.flashSize,
+    flashSizeBytes,
+    capacitySource,
+    capacityVerified,
+    identityVerified,
+    usableForWrite,
+    ...(capacityUnverifiedReason === null ? {} : { capacityUnverifiedReason }),
+    ...(probeEvidence === null ? {} : { probeEvidence }),
     exitCode: result.exitCode,
     ...boundedProcess(result),
   };
@@ -1650,6 +2116,11 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
         return failure(DEVICE_WAIT_CODES.ambiguous, '烧录窗口内设备身份或端口发生变化，已中止探测');
       }
       flash.event(`Probe plan ready: ${port}.`, 'plan');
+      const probeSubmitGuard = createWindowSubmitGuard({
+        service, scope, session, identity, flash, planned: windowPlanned, currentPlanDigest: probeDigest,
+        isCancelled: () => cancelled() || signal?.aborted === true,
+        cancelResult: () => cancelledResult({ operationId, reason: 'caller' }),
+      });
       const result = await runProbe({
         args: { ...args, portPath: port, activePort: port },
         processRunner,
@@ -1667,19 +2138,9 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
           }),
         }),
         output: flash.output,
-        beforeRun: async () => {
-          const lock = lockCheckAgainst(service, {
-            sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest: probeDigest, phase: 'preflight',
-          });
-          if (!lock.ok) return { ok: false, result: lock.result };
-          if (!await identityStillMatches(session, identity, flash)) {
-            return {
-              ok: false,
-              result: failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止'),
-            };
-          }
-          return { ok: true };
-        },
+        probeCapacity: true,
+        expectedChip: args.expectedChip,
+        beforeRun: probeSubmitGuard('preflight', false),
       });
       if (!await identityStillMatches(session, identity, flash)) {
         const denied = failure(DEVICE_WAIT_CODES.ambiguous, '探测期间设备身份或端口发生变化，已中止', {
@@ -1997,6 +2458,8 @@ async function performFlashAction({
 
       if (args.expectedChip !== null) {
         flash.event(`${action} will verify expected chip ${args.expectedChip} while suspended.`, 'start');
+      } else if (action === 'flash') {
+        flash.event(`${action} will probe chip and physical flash capacity while suspended.`, 'start');
       }
 
       let canWrite = true;
@@ -2006,8 +2469,18 @@ async function performFlashAction({
         canWrite = false;
       }
 
+      const windowSubmitGuard = createWindowSubmitGuard({
+        service, scope, session, identity, flash, planned: windowPlanned, currentPlanDigest,
+        isCancelled: () => isCancelled(exec),
+        cancelResult: () => notExecutedCancelled(exec?.operationId),
+      });
       let probeExecuted = false;
-      if (canWrite && args.expectedChip !== null) {
+      // 写入（flash）必须探测芯片与实际物理容量；擦除保持原有 expectedChip 条件探测。
+      const shouldProbe = action === 'flash' || args.expectedChip !== null;
+      if (canWrite && shouldProbe) {
+        const expectedChipForCheck = args.expectedChip !== null
+          ? args.expectedChip
+          : (action === 'flash' && converted?.fingerprint?.chip ? converted.fingerprint.chip : null);
         const probe = await withTargetPhysicalLock(service, identity.id, () => runProbe({
           args: { ...operationArgs, activePort: confirmedPort },
           processRunner,
@@ -2034,36 +2507,46 @@ async function performFlashAction({
           }),
 
           output: flash.output,
-          beforeRun: async () => {
-            const lock = lockCheckAgainst(service, {
-              sessionId: identity.id, scope, planned: windowPlanned, currentPlanDigest, phase: 'preflight',
-            });
-            if (!lock.ok) return { ok: false, result: lock.result };
-            if (!await identityStillMatches(session, identity, flash)) {
-              return {
-                ok: false,
-                result: failure(DEVICE_WAIT_CODES.ambiguous, '异步准备完成后设备身份或端口发生变化，已中止'),
-              };
-            }
-            return { ok: true };
-          },
+          probeCapacity: action === 'flash',
+          expectedChip: expectedChipForCheck,
+          // 每个物理子命令（chip_id 与后续 flash_id）都会各自调用一次并经过同步 finalSubmit。
+          beforeRun: windowSubmitGuard('preflight', false),
         }));
         if (!probe.ok) {
           operationResult = probe;
           if (resultIsDeviceLost(probe)) flash.markDeviceLost('烧录期间设备离线，等待重新出现');
           flash.event(`${action} failed: ${probe.error.message}`, 'failure');
           canWrite = false;
-        } else if (!chipsMatch(probe.chip, args.expectedChip)) {
-          operationResult = failure(
+        } else if (expectedChipForCheck !== null && !chipsMatch(probe.chip, expectedChipForCheck)) {
+          const probeFields = probeSummary(probe);
+          const details = {
+            reason: 'detected-chip-mismatch',
+            expectedChip: normalizeChipName(expectedChipForCheck),
+            detectedChip: probe.chip ?? null,
+            probe: probeFields,
+          };
+          operationResult = notExecutedFailure(
             'flash/chip-mismatch',
-            `Expected chip ${args.expectedChip}, detected ${probe.chip ?? 'unknown'}`,
-            { probe },
+            `Expected chip ${expectedChipForCheck}, detected ${probe.chip ?? 'unknown'}`,
+            details,
+            { probe: probeFields },
           );
           flash.event(
-            `${action} blocked: expected chip ${args.expectedChip}, detected ${probe.chip ?? 'unknown'}.`,
+            `${action} blocked: expected chip ${expectedChipForCheck}, detected ${probe.chip ?? 'unknown'}.`,
             'failure',
           );
           canWrite = false;
+        } else if (action === 'flash') {
+          const capacityFailure = physicalCapacityFailure({ prepared, converted, probe });
+          if (capacityFailure !== null) {
+            operationResult = capacityFailure;
+            flash.event(`${action} blocked: ${capacityFailure.error.message}`, 'failure');
+            canWrite = false;
+          } else {
+            // esptool 已实际执行过 chip_id / flash_id 探测：此后锁内失配属于执行后失配。
+            probeExecuted = true;
+            flash.event(`Chip probe matched ${probe.chip ?? 'unknown'}, flash capacity ${probe.flashSize ?? 'unknown'}.`, 'probe');
+          }
         } else {
           // esptool 已实际执行过 chip_id 探测：此后锁内失配属于执行后失配。
           probeExecuted = true;
@@ -2124,37 +2607,49 @@ async function performFlashAction({
         });
         try {
           commandStarted = true;
-          result = await withTargetPhysicalLock(service, identity.id, () => runEsptool({
-            processRunner,
-            esptool,
-            beforeHardware,
-            submitOptions: { finalSubmit: true, ...(checkImageSource !== null ? { checkImage: checkImageSource } : {}) },
-            hardwareCheck: hardwareCheckOf({
-              action,
-              impacts: action === 'flash' && args.resetAfter === 'hard' ? ['write', 'reset'] : ['write'],
-              contextAction: action === 'flash' && args.resetAfter === 'hard' ? 'flash:hard-reset' : null,
-              resolve: () => {
-                const targetResolved = resolveHardwareTarget({
-                  service, scope, session, identity, port: confirmedPort,
-                  baseline: targetBaseline,
-                  expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
-                });
-                if (!targetResolved.ok) return { deniedReason: targetResolved.reason };
-                return { ...targetResolved, ...(checkImageSource !== null ? { checkImage: checkImageSource } : {}) };
+          const submitted = await withTargetPhysicalLock(service, identity.id, () => submitPhysicalCommand({
+            beforeSubmit: windowSubmitGuard(probeExecuted ? 'observing' : 'preflight', probeExecuted),
+            launch: () => runEsptool({
+              processRunner,
+              esptool,
+              beforeHardware,
+              submitOptions: { finalSubmit: true, ...(checkImageSource !== null ? { checkImage: checkImageSource } : {}) },
+              hardwareCheck: hardwareCheckOf({
+                action,
+                impacts: action === 'flash' && args.resetAfter === 'hard' ? ['write', 'reset'] : ['write'],
+                contextAction: action === 'flash' && args.resetAfter === 'hard' ? 'flash:hard-reset' : null,
+                resolve: () => {
+                  const targetResolved = resolveHardwareTarget({
+                    service, scope, session, identity, port: confirmedPort,
+                    baseline: targetBaseline,
+                    expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
+                  });
+                  if (!targetResolved.ok) return { deniedReason: targetResolved.reason };
+                  return { ...targetResolved, ...(checkImageSource !== null ? { checkImage: checkImageSource } : {}) };
+                },
+              }),
+              extraArgs: commandArgs.slice(esptool.args.length),
+              signal: exec?.signal,
+              timeoutMs: args.timeoutMs,
+              onStdout: (text) => {
+                scanner.push(text);
+                flash.output(text);
+              },
+              onStderr: (text) => {
+                scanner.push(text);
+                flash.output(text);
               },
             }),
-            extraArgs: commandArgs.slice(esptool.args.length),
-            signal: exec?.signal,
-            timeoutMs: args.timeoutMs,
-            onStdout: (text) => {
-              scanner.push(text);
-              flash.output(text);
-            },
-            onStderr: (text) => {
-              scanner.push(text);
-              flash.output(text);
-            },
           }));
+          if (submitted.blocked !== undefined) {
+            commandStarted = false;
+            operationResult = ensureNotExecutedShape(submitted.blocked);
+            flash.event(`${action} blocked: ${operationResult.error.message}`, 'failure');
+          } else if (submitted.thrown !== undefined) {
+            throw submitted.thrown;
+          } else {
+            result = submitted.result;
+          }
         } catch (error) {
           if (error?.authorizationDenied === true) throw error;
           const notFound = error?.code === 'ENOENT';
@@ -2171,6 +2666,7 @@ async function performFlashAction({
 
         if (result !== undefined) {
           const notSpawned = result.errorCode === 'ENOENT'
+            || result.notStarted === true
             || (result.exitCode === null && !result.timedOut && !result.aborted && isEsptoolMissing(result));
           const executed = commandStarted && !notSpawned;
           commandExecuted = executed;
@@ -3216,7 +3712,11 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
   }
 }
 
-async function defaultProcessRunner(command, args, { signal, timeoutMs, onStdout, onStderr } = {}) {
+export async function defaultProcessRunner(command, args, { signal, timeoutMs, onStdout, onStderr } = {}) {
+  // 复审2：驱动入口同样拒绝已取消请求；必须在 spawn 之前检查，不能先创建进程再 abort。
+  if (signal?.aborted === true) {
+    return { exitCode: null, stdout: '', stderr: '', timedOut: false, aborted: true, notStarted: true };
+  }
   return new Promise((resolve, reject) => {
     let child;
     try {

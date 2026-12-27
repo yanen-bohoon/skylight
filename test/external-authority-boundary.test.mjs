@@ -128,7 +128,7 @@ test('zero-approval direct path: serial + SSH + debug + flash with no UI and no 
     },
     debugEnumerateProbes: async () => [{ probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`, serial: MAC, serialNumber: MAC, mac: MAC, present: true, recognized: true }],
     flashToolOptions: {
-      processRunner: async () => ({ exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' }),
+      processRunner: async () => ({ exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\nWrote 16 bytes\nHash of data verified.\n', stderr: '' }),
       fileSystem: {
         async readFile() { return Buffer.alloc(16, 1); },
         async stat() { return { size: 16 }; },
@@ -331,7 +331,7 @@ test('DOT-002: standalone reset and resetAfter hard honor operation-scoped revoc
     flashToolOptions: {
       processRunner: async (_cmd, args) => {
         dangerousCalls.push(Array.isArray(args) ? args : args?.args);
-        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
       },
       fileSystem: {
         async readFile() { return Buffer.alloc(16, 1); },
@@ -416,7 +416,7 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
         const argv = Array.isArray(args) ? args : (args?.args ?? []);
         processCalls.push(argv);
         if (typeof afterProcess === 'function') await afterProcess({ argv });
-        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
       },
       fileSystem: {
         async readFile(filePath) {
@@ -805,7 +805,7 @@ test('DOT-002: binding/identity change after write before resetAfter is rejected
   assert.equal(h.hardResetCalls.length, 0, '换绑后不得复位新目标');
   const writes = h.processCalls.filter((args) => args.includes('write_flash'));
   assert.equal(writes.length, 1, `已写成功不得重烧 ${JSON.stringify(h.processCalls)}`);
-  assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 0, '无额外 probe');
+  assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 1, '容量探测仅一次，写后不得重探或重烧');
 });
 
 test('DOT-002: audit-wait rebind of identity/endpoint also rejects resetAfter without reflash', async (t) => {
@@ -815,7 +815,8 @@ test('DOT-002: audit-wait rebind of identity/endpoint also rejects resetAfter wi
   const reached = new Promise((resolve) => { reachedBarrier = resolve; });
   const h = await createRealFlashHost(t, {
     auditHook: async ({ index }) => {
-      if (index === 3) { reachedBarrier(); await barrier; }
+      // 1 = entry audit; 2 = probe beforeHardware; 3 = write beforeHardware; 4 = reset beforeHardware.
+      if (index === 4) { reachedBarrier(); await barrier; }
     },
   });
   const pending = h.flash({

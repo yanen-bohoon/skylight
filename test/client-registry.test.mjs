@@ -376,7 +376,7 @@ test('DOT-002: production composition root wires one authorizer and revocation c
         flashToolOptions: {
           processRunner: async (command, args) => {
             processesStarted.push({ command, args, argsList: Array.isArray(args) ? args : args?.args });
-            return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+            return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
           },
           fileSystem: {
             async readFile() { return Buffer.alloc(16, 1); },
@@ -469,7 +469,7 @@ test('DOT-002: operation-scoped live auth rejects authorizer revoke, TTL expiry,
       flashToolOptions: {
         processRunner: async (_cmd, args) => {
           dangerousCalls.push(Array.isArray(args) ? args : args?.args);
-          return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
+          return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
         },
         fileSystem: {
           async readFile() { return Buffer.alloc(16, 1); },

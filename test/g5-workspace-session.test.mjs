@@ -83,7 +83,7 @@ const flashFileSystem = {
 
 function flashProcessRunner() {
   return async (_command, args) => {
-    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56) (revision v0.2)\n', stderr: '' };
+    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56) (revision v0.2)\nFlash size: 4MB\n', stderr: '' };
     if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Wrote 16 bytes\nHash of data verified.\n', stderr: '' };
     return { exitCode: 0, stdout: '', stderr: '' };
   };

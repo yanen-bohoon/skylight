@@ -122,7 +122,7 @@ function flashToolFor(service, calls, { onRun = null, onResolve = null, readFile
     processRunner: async (command, args) => {
       calls.push({ command, args: [...args] });
       if (onRun !== null) await onRun(command, args);
-      return { exitCode: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' };
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
     },
     fileSystem: {
       async stat() { return { isFile: () => true, size: 8 }; },

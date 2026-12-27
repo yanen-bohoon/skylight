@@ -705,10 +705,12 @@ async function createRealAuditFlashHost(t, { auditHook = null } = {}) {
       processRunner: async (_cmd, args) => {
         const argv = Array.isArray(args) ? args : (args?.args ?? []);
         processCalls.push(argv);
-        const probe = argv.includes('chip_id');
+        const probe = argv.includes('chip_id') || argv.includes('flash_id');
         return {
           exitCode: 0,
-          stdout: probe ? 'Chip is ESP32-S3 (QFN56)\n' : 'Wrote 16 bytes\nHash of data verified.\n',
+          stdout: probe
+            ? 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n'
+            : 'Wrote 16 bytes\nHash of data verified.\n',
           stderr: '',
         };
       },
@@ -840,8 +842,8 @@ test('DOT-003: same-request audit failure before resetAfter after successful wri
     const hit = new Promise((resolve) => { reached = resolve; });
     const h = await createRealAuditFlashHost(t, {
       auditHook: async ({ index }) => {
-        // #1 入口；#2 write 前；#3 写成功后的 resetAfter 前。
-        if (index === 3) { reached(); await barrier; return mode; }
+        // #1 入口；#2 probe 前；#3 write 前；#4 写成功后的 resetAfter 前。
+        if (index === 4) { reached(); await barrier; return mode; }
       },
     });
     const pending = h.flash({ resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0 });

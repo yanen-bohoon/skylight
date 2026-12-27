@@ -18,7 +18,7 @@ import {
   targetDeviceIdProblem,
 } from './devsession-contract.js';
 import { readSshArchiveView } from './ssh-terminal-archive.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
@@ -43,6 +43,15 @@ import {
  * `channelDescriptor({ devSessionId, channelId, scope })` (D5 active pointer removed).
  */
 import { originForChannel } from './session-origin.js';
+import { basename } from 'node:path';
+import {
+  CARD_OPERATOR_LIMIT,
+  PersistentSessionError,
+  PersistentSessionStore,
+  persistentRoundSummary,
+  persistentSerialIdentity,
+  persistentSshIdentity,
+} from './persistent-session-store.js';
 
 // 已冻结的会话投影（§3.1）。`sessionType` 说的是会话种类，`kind` 说的是芯片形态：
 // 同一个扁平对象里两个键并存、互不顶替，所以这张表只按 sessionType 分支。
@@ -209,6 +218,7 @@ export class SerialLogService {
   #lineTaps = new Map();
   #presenceTimer = null;
   #presenceChecking = false;
+  #presenceScheduler = null;
   // 落盘归档编排（唯一写入源；D2 拆出到 channel-archive-coordinator）。
   #archive = new ChannelArchiveCoordinator();
   // 事件总线（可选）：状态迁移只在真实迁移点发，动作层不补发（§4.5「事件与动作同源」）。
@@ -244,8 +254,15 @@ export class SerialLogService {
   #disposed = false;
   #openReservations = new Map();
   #openTargets = new Map();
-  /** 物理端口互斥（item195 唯一实现；组合根可注入同一实例供调试跨角色共享）。 */
-  #portLock;
+  /** 持久会话存储（Host 唯一维护「项目 + 可信对象」默认会话与主题会话、轮次摘要）。 */
+  #persistent;
+  /** 运行期 sessionId → 当前连接所属持久会话与轮次（连接建立时固定归属）。 */
+  #persistentRoundByRuntime = new Map();
+  /** 硬件已关闭但持久封轮落盘失败的待恢复记录：保留映射，close 重试时只补封轮。 */
+  #pendingPersistentSeals = new Map();
+  /** 物理端口互斥（item195 单一实现见 host/physical-port-lock.js，跨项目/角色共享；组合根可注入同一实例）。 */
+  #portLock = new PhysicalPortLock();
+  /** 每个物理锁持有者当前的 token/键集合，用于重连迁移换键与确认关闭后精确释放。 */
   #portLockTokens = new Map();
   #ownsPortLock = true;
 
@@ -262,6 +279,8 @@ export class SerialLogService {
     now,
     registry,
     discoveryScanIntervalMs,
+    persistentSessions,
+    presenceScheduler,
   } = {}) {
     if (createSession !== undefined && typeof createSession !== 'function') {
       throw new TypeError('createSession must be a function');
@@ -310,11 +329,29 @@ export class SerialLogService {
     this.idFactory = idFactory ?? (() => `serial-log-${++this.#nextId}`);
     this.sshIdFactory = sshIdFactory ?? (() => `ssh-${++this.#nextSshId}`);
     this.#now = typeof now === 'function' ? now : Date.now;
+    if (persistentSessions !== undefined && persistentSessions !== null) {
+      if (typeof persistentSessions.openRound !== 'function'
+        || typeof persistentSessions.resolveOpenSession !== 'function'
+        || typeof persistentSessions.list !== 'function') {
+        throw new TypeError('persistentSessions must provide persistent session store methods');
+      }
+      this.#persistent = persistentSessions;
+    } else {
+      this.#persistent = new PersistentSessionStore({ filePath: null, now: this.#now });
+    }
     if (discoveryScanIntervalMs !== undefined) {
       if (!Number.isInteger(discoveryScanIntervalMs) || discoveryScanIntervalMs < 0) {
         throw new TypeError('discoveryScanIntervalMs must be a non-negative integer');
       }
       this.#scanIntervalMs = discoveryScanIntervalMs;
+    }
+    if (presenceScheduler !== undefined && presenceScheduler !== null) {
+      if (typeof presenceScheduler !== 'object'
+        || typeof presenceScheduler.setInterval !== 'function'
+        || typeof presenceScheduler.clearInterval !== 'function') {
+        throw new TypeError('presenceScheduler must provide setInterval and clearInterval');
+      }
+      this.#presenceScheduler = presenceScheduler;
     }
     // 装配时注入同一个注册表：名字与兜底序号都要与 ID 分配看见同一份登记（§8.1 v4-B）。
     if (registry !== undefined && registry !== null) this.#registry = registry;
@@ -500,6 +537,294 @@ export class SerialLogService {
     }
   }
 
+  /** 操作者标注：来自已验证的 channel/origin/agent（人类窗口、Agent 工具都各留一笔）。 */
+  #persistentOperator({ origin, channel, agent, clientId = null } = {}) {
+    const actor = origin === 'ai' || origin === 'agent'
+      ? 'agent'
+      : (origin === 'human' ? 'human' : (originForChannel(channel) === 'ai' ? 'agent' : 'human'));
+    return {
+      actor,
+      kind: typeof channel === 'string' && channel !== '' ? channel : (actor === 'agent' ? 'tool' : 'panel'),
+      agent: cleanName(agent) ?? null,
+      clientId,
+    };
+  }
+
+  #persistentArchiveOf(writer, { sessionId, channelId }) {
+    if (writer === null || writer === undefined) return null;
+    const directoryName = typeof writer.directory === 'string' && writer.directory !== ''
+      ? basename(writer.directory)
+      : null;
+    return {
+      sessionId,
+      channelId,
+      archiveId: typeof writer.archiveId === 'string' && writer.archiveId !== '' ? writer.archiveId : null,
+      directoryName,
+    };
+  }
+
+  /** 新连接建立后固定归属：记录一轮新的活跃连接轮次并记住 runtime → 归属映射。 */
+  #recordPersistentOpen({
+    runtimeSessionId, projectKey, identity, topicSessionId = null, role,
+    targetDeviceId = null, executionHostId = null, channelId = null, archive = null,
+    display = {}, operator = null, dshSessionId = null, generation = 0,
+  }) {
+    let result;
+    try {
+      result = this.#persistent.openRound({
+        projectKey,
+        objectKey: identity?.objectKey ?? null,
+        topicSessionId,
+        identityKind: identity?.identityKind ?? 'serial-stable',
+        identityTrusted: identity?.identityTrusted !== false,
+        role,
+        targetDeviceId,
+        executionHostId,
+        runtimeSessionId,
+        channelId,
+        archive,
+        display,
+        operator,
+        dshSessionId,
+        generation,
+        // 每次真实连接建立都是一次独立调用；显式随机操作标识避免 Host 重启复用 runtime id 时误去重。
+        operationKey: `serial-open-${randomBytes(16).toString('hex')}`,
+        at: this.#now(),
+      });
+    } catch (error) {
+      if (error instanceof PersistentSessionError) {
+        const degraded = error.details?.degraded === true;
+        throw new SerialSessionError('session/validation-failed', error.message, {
+          reason: error.code,
+          ...degraded ? { degraded: true, storageReason: error.details.reason ?? null } : {},
+          details: error.details,
+        });
+      }
+      throw error;
+    }
+    this.#persistentRoundByRuntime.set(runtimeSessionId, {
+      roundId: result.roundId,
+      devSessionId: result.devSessionId,
+      projectKey: result.session?.projectKey ?? projectKey ?? null,
+      generation: Number.isInteger(result.round?.generation)
+        ? result.round.generation
+        : (Number.isInteger(generation) ? generation : 0),
+    });
+    return result;
+  }
+
+  /** 公开 sessions.close / 上层诊断用：按可信作用域返回待补封轮描述（跨项目与不存在同形）。 */
+  pendingPersistentCloseOf(devSessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof devSessionId !== 'string' || devSessionId === '') return null;
+    const pending = this.#pendingPersistentSeals.get(devSessionId);
+    if (pending === undefined || !this.#scopeAllowsPendingProject(resolved, pending)) return null;
+    return Object.freeze({
+      runtimeSessionId: pending.runtimeSessionId,
+      projectKey: pending.projectKey,
+      devSessionId: pending.devSessionId,
+      roundId: pending.roundId,
+      generation: pending.generation,
+      requestedAt: pending.at,
+    });
+  }
+
+  /** 持久存储降级状态（供上层感知）；不可用时返回明确的 unavailable 状态。 */
+  persistentStorageStatus() {
+    if (this.#persistent !== null && typeof this.#persistent?.getStatus === 'function') {
+      return this.#persistent.getStatus();
+    }
+    return Object.freeze({
+      status: 'unavailable',
+      degraded: false,
+      writable: false,
+      reason: 'persistent-status-unavailable',
+      message: null,
+      sequence: null,
+      journalTailUncommitted: false,
+    });
+  }
+
+  #scopeAllowsPendingProject(scope, pending) {
+    if (pending === null || typeof pending !== 'object') return false;
+    if (typeof pending.projectKey !== 'string' || pending.projectKey.trim() === '') return false;
+    if (scope !== null && typeof scope === 'object' && scope.level === 'global') return true;
+    return scope !== null && typeof scope === 'object'
+      && scope.level === 'project' && scope.projectKey === pending.projectKey;
+  }
+
+  /**
+   * 复用已有运行期会话时校验跨主题物理资源互斥并标注操作者：
+   *  - 已有连接归属固定，显式指定别的主题 → already-active；
+   *  - 无主题新连接只能续默认会话，不能并到命名主题的连接上 → already-active；
+   *  - 归属一致才 attach（复用事件，不新增轮次）。
+   */
+  #settleSerialPersistentReuse({ session, topicSessionId = null, operator = null, projectKey = null }) {
+    const runtimeId = identityOf(session).id;
+    const mapping = this.#persistentRoundByRuntime.get(runtimeId);
+    if (mapping === undefined) return;
+    const owner = this.#persistent.getSummary(mapping.devSessionId, { scope: GLOBAL_SCOPE });
+    if (owner === null) return;
+    if (projectKey !== null && owner.projectKey !== projectKey) return;
+    if (topicSessionId !== null) {
+      if (mapping.devSessionId !== topicSessionId) {
+        throw new SerialSessionError(
+          'session/already-active',
+          `串口设备正被持久主题会话 ${mapping.devSessionId} 占用，不能跨主题并行打开`,
+          { reason: 'persistent-topic-conflict', sessionId: runtimeId, topicSessionId, ownerDevSessionId: mapping.devSessionId },
+        );
+      }
+    } else if (owner.isDefault !== true) {
+      throw new SerialSessionError(
+        'session/already-active',
+        `串口设备正被命名主题会话 ${mapping.devSessionId} 占用；无主题新连接只续默认会话，不能跨主题并行打开`,
+        { reason: 'persistent-topic-conflict', sessionId: runtimeId, ownerDevSessionId: mapping.devSessionId },
+      );
+    }
+    this.#persistent.attachRound({
+      devSessionId: mapping.devSessionId,
+      runtimeSessionId: runtimeId,
+      actor: operator?.actor,
+      agent: operator?.agent,
+      kind: operator?.kind,
+      clientId: operator?.clientId,
+      eventKind: 'reused',
+      actionName: 'open-reused',
+      at: this.#now(),
+    });
+  }
+
+  #sealPersistentRound(runtimeSessionId, {
+    actor,
+    agent,
+    kind,
+    clientId,
+    at,
+    reason = 'closed',
+    fallbackMeta = null,
+    target = null,
+    expectedGeneration = undefined,
+  } = {}) {
+    const mapping = this.#persistentRoundByRuntime.get(runtimeSessionId);
+    const identity = target ?? (mapping === undefined
+      ? null
+      : {
+        runtimeSessionId,
+        projectKey: mapping.projectKey ?? fallbackMeta?.projectKey ?? null,
+        devSessionId: mapping.devSessionId,
+        roundId: mapping.roundId,
+        generation: mapping.generation,
+      });
+    if (identity === null) return null;
+    const fallbackActor = fallbackMeta?.origin === 'ai' ? 'agent' : 'human';
+    const resolvedActor = actor === 'agent' || actor === 'human' ? actor : fallbackActor;
+    let result;
+    try {
+      result = this.#persistent.endRound({
+        devSessionId: identity.devSessionId,
+        roundId: identity.roundId,
+        runtimeSessionId,
+        // 补封轮必须钉住原连接代次；迟到/重开后的新轮代次若已推进会被 store 拒绝。
+        ...Number.isInteger(expectedGeneration)
+          ? { expectedGeneration }
+          : {},
+        actor: resolvedActor,
+        agent: agent ?? fallbackMeta?.agent ?? null,
+        kind: kind ?? (resolvedActor === 'agent' ? 'tool' : 'panel'),
+        clientId: clientId ?? null,
+        reason,
+        at,
+      });
+    } catch (error) {
+      // 落盘失败：保留 runtime → 轮次映射与待办，等公开 close 重试补封轮，绝不丢归属。
+      throw error;
+    }
+    const pending = this.#pendingPersistentSeals.get(runtimeSessionId);
+    const mappingMatches = mapping !== undefined
+      && mapping.roundId === identity.roundId
+      && mapping.devSessionId === identity.devSessionId;
+    if (result?.ok === true) {
+      if (mappingMatches) this.#persistentRoundByRuntime.delete(runtimeSessionId);
+      if (pending !== undefined
+        && pending.roundId === identity.roundId
+        && pending.devSessionId === identity.devSessionId) {
+        this.#pendingPersistentSeals.delete(runtimeSessionId);
+      }
+    } else if (pending === undefined && (result?.reason === 'not-active' || result?.reason === 'not-found')) {
+      if (mappingMatches) this.#persistentRoundByRuntime.delete(runtimeSessionId);
+    }
+    return result;
+  }
+
+  #wrapPersistentCloseError(error) {
+    if (error instanceof SerialSessionError) return error;
+    const reason = error instanceof PersistentSessionError ? error.code : 'session/persistent-save-failed';
+    const degraded = error instanceof PersistentSessionError && error.details?.degraded === true;
+    return new SerialSessionError(
+      'session/close-failed',
+      degraded
+        ? '硬件已关闭并完成收尾，但持久会话存储已降级；原件已保留，修复存储后重启并重试 close'
+        : '硬件已关闭并完成收尾，但持久轮次摘要写入失败；可调用 close 重试封轮',
+      {
+        reason,
+        cause: error instanceof Error ? error.message : String(error),
+        ...degraded ? { degraded: true, storageReason: error.details?.reason ?? null } : {},
+      },
+    );
+  }
+
+  #retryPendingPersistentSeal(sessionId, pending) {
+    if (pending === undefined) return false;
+    try {
+      const result = this.#sealPersistentRound(sessionId, {
+        ...pending.closeMeta,
+        at: pending.at,
+        reason: 'closed',
+        fallbackMeta: pending.fallbackMeta ?? null,
+        target: {
+          runtimeSessionId: sessionId,
+          projectKey: pending.projectKey,
+          devSessionId: pending.devSessionId,
+          roundId: pending.roundId,
+          generation: pending.generation,
+        },
+        expectedGeneration: pending.generation,
+      });
+      if (result?.ok === true) {
+        // 只有持久封轮成功才清待办；失败/not-active 均保留待办，绝不伪造完成。
+        this.#pendingPersistentSeals.delete(sessionId);
+        return true;
+      }
+      return false;
+    } catch (error) {
+      throw this.#wrapPersistentCloseError(error);
+    }
+  }
+
+  #onPersistentRuntimeState(runtimeSessionId, frame) {
+    const mapping = this.#persistentRoundByRuntime.get(runtimeSessionId);
+    if (mapping === undefined) return;
+    if (typeof frame?.state !== 'string' || frame.state === '') return;
+    try {
+      const result = this.#persistent.onRuntimeState({
+        runtimeSessionId,
+        roundId: mapping.roundId,
+        state: frame.state,
+        generation: frame.generation,
+        at: this.#now(),
+        detail: frame.code ?? null,
+      });
+      if (result?.accepted === true && Number.isInteger(result.generation)) {
+        const current = this.#persistentRoundByRuntime.get(runtimeSessionId);
+        if (current !== undefined && current.roundId === mapping.roundId) {
+          current.generation = result.generation;
+        }
+      }
+    } catch {
+      // 持久摘要记账失败不阻断会话状态主流程。
+    }
+  }
+
   #onSessionState(sessionId, frame) {
     // 丢弃旧代次迟到帧：以注册表/Channel 已建立的代次为准，绝不拿会话对象的 live 代次
     // 自比（同步帧里两者恒等等于没有守卫）。
@@ -517,9 +842,20 @@ export class SerialLogService {
       if (frame.state === 'connected') {
         this.#syncArchiveGeneration(sessionId, frame.generation);
       }
+      // 持久轮次：掉线/重连留在同一轮并推进 generation；关闭路径中的帧不记（由 endRound 封轮）。
+      if (!this.#closingFor.has(sessionId)) {
+        this.#onPersistentRuntimeState(sessionId, frame);
+      }
     }
     const published = this.#publishedStates.get(sessionId);
     if (published === undefined || (published.state !== 'open' && published.state !== 'suspended')) return;
+    // 实际重连/迁移到新路径后按已连接帧的 path 再次核对锁键（作为未经过
+    // resolvePort 换键路径的兜底）。换键冲突意味着物理占用状态无法确认，隔离保留。
+    if (frame.state === 'connected' && typeof frame.path === 'string') {
+      if (!this.#handleConnectedPortPath(sessionId, frame.path, entry?.session ?? null, frame.generation)) {
+        this.#quarantinePortLock(sessionId);
+      }
+    }
     // 公开投影走与读口同一张表：`openingFor/closingFor/rollbackFor` 的覆盖自然生效。
     const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[CHANNEL_ROLE.SERIAL], frame.state);
     if (next.state === 'open' || next.state === 'suspended') {
@@ -746,6 +1082,435 @@ export class SerialLogService {
       });
     }
     return sessions;
+  }
+
+  /* ─────────────────────────── 持久会话卡与轮次（明窗） ─────────────────────────── */
+
+  /** 持久卡投影：摘要来自持久存储，实时状态从运行期会话表叠加；离线/关闭卡不删除。 */
+  #buildPersistentCard(session, liveById, objectTopicCount = undefined) {
+    const latest = session.latest ?? null;
+    const activeRounds = Array.isArray(session.activeRounds) ? session.activeRounds : [];
+    const runIds = Array.isArray(session.runIds) ? session.runIds : [];
+    const gaps = Array.isArray(session.gaps) ? session.gaps : [];
+    const roundCount = Number.isInteger(session.roundCount) ? session.roundCount : runIds.length;
+    const liveRounds = activeRounds
+      .map((round) => ({ round, row: liveById.get(round.runtimeSessionId) ?? null }))
+      .filter((entry) => entry.row !== null);
+    const latestLive = liveRounds.length > 0 ? liveRounds[liveRounds.length - 1] : null;
+    const latestActive = activeRounds.length > 0 ? activeRounds[activeRounds.length - 1] : null;
+    const primaryRound = latestLive?.round ?? latestActive ?? latest;
+    const live = latestLive !== null;
+    const liveRow = latestLive?.row ?? null;
+    const state = live ? liveRow.state : (latest?.state === 'interrupted' ? 'interrupted' : 'closed');
+    const presence = live ? liveRow.presence : 'offline';
+    const display = { ...(session.display ?? {}), ...(primaryRound?.display ?? {}) };
+    if (liveRow !== null) {
+      if (session.role === CHANNEL_ROLE.SSH) {
+        for (const key of ['host', 'user', 'port', 'label']) {
+          if (liveRow[key] !== undefined) display[key] = liveRow[key];
+        }
+      } else {
+        for (const key of ['path', 'baudRate', 'stableId', 'kind', 'dataBits', 'parity', 'stopBits', 'flow', 'rts', 'dtr']) {
+          if (liveRow[key] !== undefined) display[key] = liveRow[key];
+        }
+      }
+    }
+    const isSsh = session.role === CHANNEL_ROLE.SSH;
+    const name = session.isDefault === true
+      ? (liveRow?.name ?? display.name ?? session.name ?? '默认会话')
+      : (session.topicName ?? session.name ?? '未命名主题');
+    const resolvedObjectTopicCount = Number.isInteger(objectTopicCount)
+      ? objectTopicCount
+      : session.objectTopicCount;
+    const objectName = isSsh
+      ? (display.label ?? (display.user && display.host ? `${display.user}@${display.host}` : (display.host ?? session.name ?? 'SSH 对象')))
+      : (display.name ?? display.path ?? session.name ?? '串口对象');
+    return {
+      devSessionId: session.devSessionId,
+      projectKey: session.projectKey,
+      project: session.projectKey,
+      objectKey: session.objectKey,
+      objectName,
+      objectTopicCount: Number.isInteger(resolvedObjectTopicCount) && resolvedObjectTopicCount > 0
+        ? resolvedObjectTopicCount
+        : 1,
+      topicId: session.topicId,
+      topicName: session.isDefault === true ? null : session.topicName,
+      isDefault: session.isDefault === true,
+      sessionType: session.role,
+      role: session.role,
+      identityKind: session.identityKind,
+      identityTrusted: session.identityTrusted === true,
+      targetDeviceId: liveRow?.targetDeviceId ?? session.targetDeviceId ?? null,
+      executionHostId: liveRow?.executionHostId ?? session.executionHostId ?? null,
+      name,
+      state,
+      presence,
+      reachability: live ? (liveRow.reachability ?? 'unknown') : 'offline',
+      interfacePresence: live ? (liveRow.interfacePresence ?? presence) : 'offline',
+      live,
+      connected: live ? liveRow.state === 'open' && liveRow.presence === 'online' : false,
+      liveSessionId: latestLive?.round.runtimeSessionId ?? null,
+      liveSessionIds: liveRounds.map(({ round }) => round.runtimeSessionId),
+      liveRoundId: latestLive?.round.roundId ?? null,
+      activeRoundId: latestActive?.roundId ?? null,
+      activeRoundIds: activeRounds.map((round) => round.roundId),
+      latestRoundId: latest?.roundId ?? null,
+      latestRoundNumber: Number.isInteger(latest?.roundNumber) ? latest.roundNumber : roundCount,
+      roundCount,
+      runIds,
+      runIdsTruncated: session.runIdsTruncated === true,
+      generation: liveRow?.generation ?? latestActive?.generation ?? latest?.generation ?? 0,
+      interrupted: latest?.state === 'interrupted',
+      closeReason: latest?.closeReason ?? null,
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      lastOpenedAt: latest?.openedAt ?? null,
+      lastClosedAt: latest?.closedAt ?? null,
+      operators: primaryRound === null ? [] : primaryRound.operators.slice(-CARD_OPERATOR_LIMIT).map((operator) => ({
+        actor: operator.actor,
+        kind: operator.kind ?? null,
+        agent: operator.agent ?? null,
+        clientId: operator.clientId ?? null,
+        actions: Array.isArray(operator.actions) ? [...operator.actions] : [],
+      })),
+      operatorsTruncated: primaryRound === null
+        ? false
+        : (primaryRound.operatorsTruncated === true || primaryRound.operatorCount > CARD_OPERATOR_LIMIT),
+      gapCount: Number.isInteger(session.gapCount) ? session.gapCount : gaps.length,
+      gaps,
+      gapsTruncated: session.gapsTruncated === true,
+      path: isSsh ? null : (display.path ?? null),
+      baudRate: isSsh ? null : (display.baudRate ?? null),
+      stableId: isSsh ? null : (display.stableId ?? null),
+      host: isSsh ? (display.host ?? null) : null,
+      user: isSsh ? (display.user ?? null) : null,
+      port: isSsh ? (display.port ?? null) : null,
+      label: isSsh ? (display.label ?? null) : null,
+    };
+  }
+
+  #liveRowsById(scope) {
+    const rows = new Map();
+    for (const row of this.listSessions({ scope })) {
+      if (typeof row?.id === 'string') rows.set(row.id, row);
+    }
+    return rows;
+  }
+
+  /** 持久会话卡列表（含离线/关闭/中断卡）；实时状态叠加自运行期会话表。 */
+  listPersistentSessions({ scope } = {}) {
+    const resolved = requireScope(scope);
+    const liveById = this.#liveRowsById(resolved);
+    const sessions = this.#persistent.listSummaries({ scope: resolved });
+    return sessions.map((session) => this.#buildPersistentCard(session, liveById));
+  }
+
+  persistentSession(devSessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
+    if (session === null) return null;
+    return this.#buildPersistentCard(session, this.#liveRowsById(resolved));
+  }
+
+  #objectTopicCounts(sessions) {
+    const counts = new Map();
+    for (const session of sessions) {
+      const key = `${session.projectKey}\u0000${session.objectKey}`;
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  /** 轮次摘要分页（最新在前；懒加载，不内联完整事件流）。 */
+  listPersistentSessionRounds(devSessionId, { scope, offset = 0, limit = 20 } = {}) {
+    const resolved = requireScope(scope);
+    if (!Number.isInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative integer');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit must be an integer between 1 and 200');
+    return this.#persistent.getRoundsPage(devSessionId, { scope: resolved, offset, limit });
+  }
+
+  /** 单轮时间线懒加载：事件分页 + 原始归档分页；归档被裁剪时只返回 gap，不删摘要。 */
+  async readPersistentRoundTimeline(devSessionId, roundId, {
+    scope,
+    eventOffset = 0,
+    eventLimit = 50,
+    offsetBytes = 0,
+    maxBytes = undefined,
+  } = {}) {
+    const resolved = requireScope(scope);
+    if (!Number.isInteger(eventOffset) || eventOffset < 0) throw new TypeError('eventOffset must be a non-negative integer');
+    if (!Number.isInteger(eventLimit) || eventLimit < 1 || eventLimit > 200) {
+      throw new TypeError('eventLimit must be an integer between 1 and 200');
+    }
+    if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
+    const context = this.#persistent.getRoundContext(devSessionId, roundId, { scope: resolved });
+    if (context === null) return null;
+    const { session } = context;
+    let round = context.round;
+
+    let archive;
+    if (round.archive === null) {
+      archive = {
+        available: false,
+        sessionId: null,
+        channelId: null,
+        archiveId: null,
+        bytes: '',
+        eof: true,
+        badLines: 0,
+        nextOffsetBytes: 0,
+        reason: 'no-archive',
+        gaps: round.gaps.map((gap) => ({ ...gap })),
+      };
+    } else {
+      const archiveInfo = round.archive;
+      const prunedGap = round.gaps.find((gap) => gap.reason === 'archive-pruned'
+        && (gap.directoryName === null || gap.directoryName === undefined
+          || archiveInfo.directoryName === null || gap.directoryName === archiveInfo.directoryName));
+      const liveArchive = this.#archive?.archive ?? null;
+      if (liveArchive === null || typeof liveArchive.read !== 'function') {
+        archive = {
+          available: false,
+          sessionId: archiveInfo.sessionId,
+          channelId: archiveInfo.channelId,
+          archiveId: archiveInfo.archiveId,
+          bytes: '',
+          eof: true,
+          badLines: 0,
+          nextOffsetBytes: 0,
+          reason: prunedGap ? 'archive-pruned' : 'log-archive-unavailable',
+          gaps: round.gaps.map((gap) => ({ ...gap })),
+        };
+      } else {
+        try {
+          const page = await liveArchive.read({
+            projectKey: session.projectKey,
+            sessionId: archiveInfo.sessionId,
+            directoryName: archiveInfo.directoryName,
+            offsetBytes,
+            ...maxBytes === undefined ? {} : { maxBytes },
+          });
+          archive = {
+            available: true,
+            sessionId: archiveInfo.sessionId,
+            channelId: archiveInfo.channelId,
+            archiveId: archiveInfo.archiveId,
+            bytes: page.bytes,
+            eof: page.eof,
+            badLines: page.badLines,
+            nextOffsetBytes: page.nextOffsetBytes,
+            gaps: round.gaps.map((gap) => ({ ...gap })),
+          };
+        } catch (error) {
+          if (!prunedGap) {
+            try {
+              this.#persistent.markArchiveMissing({
+                devSessionId: session.devSessionId,
+                roundId: round.roundId,
+                reason: typeof error?.code === 'string' ? error.code : 'log-missing',
+                at: this.#now(),
+              });
+            } catch {
+              // 缺口记账失败不阻断时间线读取。
+            }
+            const refreshed = this.#persistent.getRound(session.devSessionId, round.roundId, { scope: resolved });
+            if (refreshed !== null) round = refreshed;
+          }
+          archive = {
+            available: false,
+            sessionId: archiveInfo.sessionId,
+            channelId: archiveInfo.channelId,
+            archiveId: archiveInfo.archiveId,
+            bytes: '',
+            eof: true,
+            badLines: 0,
+            nextOffsetBytes: 0,
+            reason: prunedGap ? 'archive-pruned' : 'log-missing',
+            errorCode: typeof error?.code === 'string' ? error.code : null,
+            gaps: round.gaps.map((gap) => ({ ...gap })),
+          };
+        }
+      }
+    }
+    const items = round.events
+      .slice(eventOffset, eventOffset + eventLimit)
+      .map((event) => ({ ...event }));
+    return {
+      devSessionId: session.devSessionId,
+      projectKey: session.projectKey,
+      topicId: session.topicId,
+      round: persistentRoundSummary(round),
+      events: {
+        total: round.events.length,
+        offset: eventOffset,
+        limit: eventLimit,
+        items,
+      },
+      archive,
+    };
+  }
+
+  /** 人类窗口只挂接（零审批）：不新建轮次，只标注操作者与 attach 事件。 */
+  attachPersistentSession(devSessionId, {
+    scope,
+    actor = 'human',
+    agent = null,
+    kind = 'shell',
+    clientId = null,
+    at = undefined,
+    operationKey = null,
+    operationId = null,
+  } = {}) {
+    const resolved = requireScope(scope);
+    const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
+    if (session === null) return null;
+    const result = this.#persistent.attachRound({
+      devSessionId: session.devSessionId,
+      actor,
+      agent,
+      kind,
+      clientId,
+      eventKind: 'attached',
+      actionName: 'attach',
+      at: Number.isFinite(at) ? at : this.#now(),
+      operationKey,
+      operationId,
+    });
+    if (result === null) return null;
+    return { devSessionId: result.devSessionId, roundId: result.roundId, created: false };
+  }
+
+  /** 手动新建并命名独立主题会话（同一对象下，默认会话保持独立）。 */
+  createPersistentTopicSession({
+    scope,
+    projectKey = undefined,
+    baseDevSessionId = undefined,
+    stableId = undefined,
+    targetDeviceId = undefined,
+    host = undefined,
+    port = undefined,
+    user = undefined,
+    hostKeyFingerprint = undefined,
+    name,
+    topicId = undefined,
+    at = undefined,
+  } = {}) {
+    const resolved = requireScope(scope);
+    const cleanTopicName = cleanName(name);
+    if (cleanTopicName === null) {
+      throw new PersistentSessionError('session/validation-failed', '主题会话需要 1–40 字符的非空名称');
+    }
+    let base = null;
+    let resolvedProjectKey;
+    if (typeof baseDevSessionId === 'string' && baseDevSessionId !== '') {
+      const lookupScope = resolved.level === 'project' ? resolved : GLOBAL_SCOPE;
+      base = this.#persistent.getSummary(baseDevSessionId, { scope: lookupScope });
+      if (base === null) {
+        throw new PersistentSessionError('session/not-found', `没有持久会话 ${baseDevSessionId}`);
+      }
+      if (resolved.level === 'project' && base.projectKey !== resolved.projectKey) {
+        throw new PersistentSessionError('session/not-found', `持久会话 ${baseDevSessionId} 不属于当前项目`);
+      }
+      resolvedProjectKey = base.projectKey;
+    } else {
+      try {
+        const candidate = resolved.level === 'project' ? resolved.projectKey : (projectKey ?? this.#projectKeyOf(projectKey, undefined));
+        resolvedProjectKey = resolveProjectKey(candidate);
+      } catch (error) {
+        throw new PersistentSessionError('session/validation-failed', error instanceof Error ? error.message : String(error));
+      }
+    }
+    let role;
+    let identity;
+    let target = null;
+    let executionHostId = null;
+    let display = {};
+    if (base !== null) {
+      role = base.role;
+      identity = { identityKind: base.identityKind, identityTrusted: base.identityTrusted, objectKey: base.objectKey };
+      target = base.targetDeviceId ?? null;
+      executionHostId = base.executionHostId ?? null;
+      display = { ...(base.display ?? {}) };
+    } else if (typeof host === 'string' || typeof user === 'string') {
+      role = CHANNEL_ROLE.SSH;
+      identity = persistentSshIdentity({
+        host: host ?? '',
+        port: port ?? 22,
+        user: user ?? '',
+        hostKeyFingerprint: hostKeyFingerprint ?? null,
+      });
+      const hostDetail = `${String(host ?? '')}\u0000${port ?? 22}`;
+      executionHostId = executionHostDigest('ssh-host', resolvedProjectKey, hostDetail);
+      display = {
+        host: host ?? null,
+        user: user ?? null,
+        port: port ?? 22,
+        label: `${user ?? ''}@${host ?? ''}`,
+        name: cleanTopicName,
+      };
+      if (targetDeviceId !== undefined) {
+        const problem = targetDeviceIdProblem(targetDeviceId);
+        if (problem !== null) {
+          throw new PersistentSessionError('session/validation-failed', `targetDeviceId: ${problem}`);
+        }
+        target = targetDeviceId;
+      }
+    } else {
+      role = CHANNEL_ROLE.SERIAL;
+      identity = persistentSerialIdentity({ stableId: stableId ?? null, targetDeviceId: targetDeviceId ?? null });
+      executionHostId = executionHostDigest('local-host', resolvedProjectKey);
+      if (targetDeviceId !== undefined) {
+        const problem = targetDeviceIdProblem(targetDeviceId);
+        if (problem !== null) {
+          throw new PersistentSessionError('session/validation-failed', `targetDeviceId: ${problem}`);
+        }
+        target = targetDeviceId;
+      }
+      display = {
+        name: cleanTopicName,
+        stableId: identity.identityKind === 'serial-stable' && typeof stableId === 'string' ? stableId.trim() : null,
+      };
+    }
+    const result = this.#persistent.createTopicSession({
+      projectKey: resolvedProjectKey,
+      objectKey: identity.objectKey,
+      identityKind: identity.identityKind,
+      identityTrusted: identity.identityTrusted,
+      role,
+      targetDeviceId: target,
+      executionHostId,
+      display,
+      name: cleanTopicName,
+      topicId: typeof topicId === 'string' && topicId.trim() !== '' ? topicId.trim() : null,
+      at: Number.isFinite(at) ? at : this.#now(),
+    });
+    const summary = this.#persistent.getSummary(result.session.devSessionId, { scope: GLOBAL_SCOPE })
+      ?? {
+        ...result.session,
+        objectTopicCount: 1,
+        roundCount: 0,
+        latest: null,
+        activeRounds: [],
+        runIds: [],
+        gaps: [],
+        gapCount: 0,
+      };
+    return this.#buildPersistentCard(summary, this.#liveRowsById(GLOBAL_SCOPE));
+  }
+
+  /** 归档裁剪只往对应轮次追加 gap，不删任何会话/轮次摘要。 */
+  noteArchivePruned({ projectKey = null, removed = [], dryRun = false, at = undefined } = {}) {
+    try {
+      return this.#persistent.markArchivePruned({
+        projectKey,
+        removed,
+        dryRun,
+        at: Number.isFinite(at) ? at : this.#now(),
+      });
+    } catch {
+      return 0;
+    }
   }
 
   /**
@@ -1054,7 +1819,15 @@ export class SerialLogService {
     scope,
     targetDeviceId,
     workspaceDevSessionId = undefined,
+    topicSessionId = undefined,
   } = {}) {
+    let requestedTopicSessionId = null;
+    if (topicSessionId !== undefined && topicSessionId !== null) {
+      if (typeof topicSessionId !== 'string' || topicSessionId.trim() === '') {
+        throw new SerialSessionError('session/validation-failed', 'session/open topicSessionId 必须是非空字符串');
+      }
+      requestedTopicSessionId = topicSessionId.trim();
+    }
     const stableIdValue = typeof stableId === 'string' && stableId.trim().length > 0 ? stableId.trim() : null;
     const hasPath = typeof path === 'string' && path.length > 0;
     if (!hasPath && stableIdValue === null) {
@@ -1092,16 +1865,26 @@ export class SerialLogService {
     }
 
     // P1-1：同项目并发创建只产出一个会话；在第一个 await 之前同步占位。
-    const reservationKey = `${guardScope.level}\u0000${requestedProjectKey}\u0000${requestedStableIdOf(stableIdValue) ?? ''}\u0000${hasPath ? path.trim().toUpperCase() : ''}`;
+    // 主题归属进占位键：不同主题的并发请求必须走同一物理资源互斥判据，不能直接共享结果。
+    const reservationKey = `${guardScope.level}\u0000${requestedProjectKey}\u0000${requestedStableIdOf(stableIdValue) ?? ''}\u0000${hasPath ? path.trim().toUpperCase() : ''}\u0000topic:${requestedTopicSessionId ?? ''}`;
     const pending = this.#openReservations.get(reservationKey);
-    if (pending !== undefined) return pending;
+    if (pending !== undefined) {
+      const session = await pending;
+      this.#settleSerialPersistentReuse({
+        session,
+        topicSessionId: requestedTopicSessionId,
+        projectKey: requestedProjectKey,
+        operator: this.#persistentOperator({ origin, channel, agent }),
+      });
+      return session;
+    }
     const reservation = (async () => await this.#openOnce({
       path, baudRate, kind, stableIdValue, maxLines, maxBytes,
       dataBits, parity, stopBits, flow, rts, dtr,
       absenceTimeoutMs, reconnectDelaysMs, waitForDeviceMs,
       channel, origin, dshSessionId, projectKey, createdAt, name, agent,
       scope: guardScope, projectKeyResolved: requestedProjectKey, hasPath,
-      targetDeviceId, workspaceDevSessionId,
+      targetDeviceId, workspaceDevSessionId, topicSessionId: requestedTopicSessionId,
     }))();
     this.#openReservations.set(reservationKey, reservation);
     try {
@@ -1119,6 +1902,7 @@ export class SerialLogService {
     absenceTimeoutMs, reconnectDelaysMs, waitForDeviceMs,
     channel, origin, dshSessionId, projectKey, createdAt, name, agent,
     scope: guardScope, projectKeyResolved, hasPath, targetDeviceId, workspaceDevSessionId,
+    topicSessionId,
   }) {
     // 没有目录时不制造异步边界：T1（session.opening）必须在受理时同步发出（§4.2）。
     let catalogPorts;
@@ -1192,7 +1976,16 @@ export class SerialLogService {
       ? `id:${effectiveStableId}${requestedPath !== null && catalogIdentity === null ? `\u0000path:${requestedPath}` : ''}`
       : `path:${requestedPath ?? ''}`}`;
     const existingTarget = this.#openTargets.get(targetKey);
-    if (existingTarget !== undefined) return existingTarget;
+    if (existingTarget !== undefined) {
+      const session = await existingTarget;
+      this.#settleSerialPersistentReuse({
+        session,
+        topicSessionId: topicSessionId ?? null,
+        projectKey: projectKeyResolved,
+        operator: this.#persistentOperator({ origin, channel, agent }),
+      });
+      return session;
+    }
     const targetPromise = this.#openTarget({
       path, baudRate, kind, stableIdValue, maxLines, maxBytes,
       dataBits, parity, stopBits, flow, rts, dtr,
@@ -1201,6 +1994,7 @@ export class SerialLogService {
       guardScope, projectKeyResolved, hasPath, requestedPath,
       catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
       targetDeviceId, workspaceDevSessionId,
+      topicSessionId: topicSessionId ?? null,
     });
     this.#openTargets.set(targetKey, targetPromise);
     try {
@@ -1219,9 +2013,31 @@ export class SerialLogService {
     catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
     targetDeviceId: requestedTargetDeviceId,
     workspaceDevSessionId,
+    topicSessionId = null,
   }) {
     if (this.#disposed) {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
+    }
+    // 持久对象身份与显式主题归属在打开任何端口之前校验（无效主题不占设备、不建轮次）。
+    const persistentIdentity = persistentSerialIdentity({
+      stableId: effectiveStableId,
+      targetDeviceId: requestedTargetDeviceId,
+    });
+    if (topicSessionId !== null) {
+      try {
+        this.#persistent.resolveOpenSession({
+          projectKey: projectKeyResolved,
+          objectKey: persistentIdentity.objectKey,
+          topicSessionId,
+          role: CHANNEL_ROLE.SERIAL,
+        });
+      } catch (error) {
+        throw new SerialSessionError(
+          'session/validation-failed',
+          error instanceof Error ? error.message : String(error),
+          { reason: 'persistent-topic-invalid' },
+        );
+      }
     }
     // 目录 await 之后重新读注册表：同一轮扫描里先完成的打开已经登记，不能拿旧快照
     // 再建第二条会话。
@@ -1249,6 +2065,12 @@ export class SerialLogService {
           );
         }
       }
+      this.#settleSerialPersistentReuse({
+        session: reuse.session,
+        topicSessionId,
+        projectKey: projectKeyResolved,
+        operator: this.#persistentOperator({ origin, channel, agent }),
+      });
       return reuse.session;
     }
 
@@ -1310,8 +2132,10 @@ export class SerialLogService {
       // 共享一次扫描；显式注入的 resolvePort（测试桩）原样保留。强身份与纯路径
       // 走同一份双向唯一判据（resolveUniquePort）：身份全目录唯一且所在端口唯一，
       // 打开、离线恢复、断线重连与烧录恢复期间一个答案。
-      sessionOptions.resolvePort = async (generation) => {
+      sessionOptions.resolvePort = async (generation, context = {}) => {
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         const ports = await this.#discover({ fresh: true });
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         const resolution = resolveUniquePort(
           ports,
           effectiveStableId !== null ? { stableId: effectiveStableId } : { path: requestedPath },
@@ -1321,7 +2145,34 @@ export class SerialLogService {
           return { ambiguous: true, matches: resolution.matches };
         }
         const port = resolution.port;
+        // 目录解析出的目标可能因重连/迁移改到另一个物理端口：在驱动 open 之前把
+        // 本会话持有的整组物理键扩展/占住新目标，但不删除旧键——旧句柄可能在驱动
+        // 里仍未释放，要等 release 被确认且 connected 帧代次有效后再退旧键。
+        // 目标已被其他持有者占用时返回 null，让会话继续等待而不是在锁外触碰驱动。
+        const resolvedKeys = physicalPortResourceKeys({
+          path: port.path,
+          stableId: effectiveStableId,
+          strongStableId,
+          effectiveStableId,
+          catalogIdentity: port,
+        });
+        if (!this.#extendPortLock(sessionId, resolvedKeys, { targetKeys: true })) return null;
         return { path: port.path, ...typeof port.baudRate === 'number' ? { baudRate: port.baudRate } : {} };
+      };
+    } else if (typeof sessionOptions.resolvePort === 'function') {
+      // 调用方注入的 resolvePort 也必须经过同一物理锁：重连/迁移返回新目标时先扩展占位，
+      // 目标被占用就返回 null 阻止驱动 open；旧键保留到 release 确认后再退。
+      const injectedResolvePort = sessionOptions.resolvePort;
+      sessionOptions.resolvePort = async (generation, context = {}) => {
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
+        const resolved = await injectedResolvePort(generation, context);
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
+        if (resolved !== null && typeof resolved === 'object' && resolved.ambiguous !== true
+          && typeof resolved.path === 'string' && resolved.path.trim() !== '') {
+          const keys = this.#keysForResolvedPath(sessionId, resolved.path, effectiveStableId);
+          if (keys === null || !this.#extendPortLock(sessionId, keys, { targetKeys: true })) return null;
+        }
+        return resolved;
       };
     }
     if (maxLines !== undefined) sessionOptions.maxLines = maxLines;
@@ -1353,8 +2204,12 @@ export class SerialLogService {
     let session;
     let sessionMeta;
     let serialTargetDeviceId;
+    let localHostId = '';
+    let initialGeneration = 0;
     try {
       session = this.createSession(sessionOptions);
+      const heldLock = this.#portLockTokens.get(sessionId);
+      if (heldLock !== undefined && heldLock.token === portLockToken) heldLock.session = session;
       sessionMeta = normalizeSessionMeta({
         channel,
         origin,
@@ -1363,7 +2218,7 @@ export class SerialLogService {
         createdAt,
         agent,
       }, this.#now);
-      const localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
+      localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
       serialTargetDeviceId = serialTargetDeviceIdOf({
         explicit: requestedTargetDeviceId,
         projectKey: sessionMeta.projectKey,
@@ -1376,7 +2231,7 @@ export class SerialLogService {
       if (separationProblem !== null) {
         throw new SerialSessionError('session/validation-failed', separationProblem);
       }
-      const initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
+      initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
         ? session.getGeneration()
         : 0;
       this.#registry.add({
@@ -1410,6 +2265,7 @@ export class SerialLogService {
     // 放在 `session.open()` 之前，慢开期间壳就有"打开中"那一行；失败时 T1 → T3 → E7 收尾。
     this.#announceOpening(sessionId);
 
+    let transportOpenAttempted = false;
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
       const writer = await this.#archive.attach({
@@ -1431,6 +2287,7 @@ export class SerialLogService {
       this.#attachLineTap(sessionId, session);
       // 离线可建会话：open() 返回 preserved waiting-device 时仍算打开成功，
       // 保留 id、日志与订阅，由 Host 自动恢复。
+      transportOpenAttempted = true;
       await session.open();
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
@@ -1444,14 +2301,73 @@ export class SerialLogService {
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
       }
+      const observedSessionGeneration = typeof session.getGeneration === 'function'
+        && Number.isInteger(session.getGeneration())
+        ? session.getGeneration()
+        : initialGeneration;
+      const roundGeneration = Math.max(
+        initialGeneration,
+        Number.isInteger(info.generation) ? info.generation : 0,
+        observedSessionGeneration,
+      );
+      const roundName = this.#nameOf(sessionId, 'serial', (info.path ?? sessionOptions.path) || 'serial');
+      this.#recordPersistentOpen({
+        runtimeSessionId: sessionId,
+        projectKey: sessionMeta.projectKey,
+        identity: persistentIdentity,
+        topicSessionId,
+        role: CHANNEL_ROLE.SERIAL,
+        targetDeviceId: serialTargetDeviceId,
+        executionHostId: localHostId,
+        channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
+        archive: this.#persistentArchiveOf(writer, {
+          sessionId,
+          channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
+        }),
+        display: {
+          name: roundName,
+          path: info.path ?? sessionOptions.path ?? '',
+          baudRate: info.baudRate ?? baudRate,
+          stableId: effectiveStableId ?? (typeof info.stableId === 'string' ? info.stableId : null),
+          kind: resolvedKind ?? null,
+        },
+        operator: this.#persistentOperator({ origin: sessionMeta.origin ?? origin, channel, agent: sessionMeta.agent ?? agent }),
+        dshSessionId: sessionMeta.dshSessionId ?? null,
+        generation: roundGeneration,
+      });
       // T2（opening → open）：会话已建立（在线或离线保留）。
       this.#announceOpened(sessionId);
       return session;
     } catch (error) {
-      // 打开失败必须立刻释放占位，让其他项目/重试可以重新尝试同一个物理口。
-      this.#releasePortLock(sessionId, portLockToken);
       const stillRegistered = this.#registry.session(sessionId, { scope: GLOBAL_SCOPE }) === session;
       const closing = this.#closingFor.has(sessionId);
+      // 统一失败收尾：只有确认 transport 从未打开或已关闭，才释放全部物理键。
+      // 打开已尝试（session.open 被调用）时先等 session.close() 证实关闭；close 抛错
+      // 或卡住期间锁必须继续持有，失败后隔离占用，绝不让其他项目在此期间触碰驱动。
+      // 若是取消路径上已经有一个关闭在飞，直接共享它的结果，避免双重 close 误判状态。
+      if (!transportOpenAttempted) {
+        this.#releasePortLock(sessionId, portLockToken);
+      } else {
+        const inflightClose = closing ? this.#inflight.get(sessionId) : undefined;
+        let closed = false;
+        if (inflightClose !== undefined) {
+          try {
+            await inflightClose;
+            closed = true;
+          } catch {
+            closed = false;
+          }
+        } else {
+          closed = await this.#confirmTransportClosed(session);
+        }
+        if (closed) {
+          this.#releasePortLock(sessionId, portLockToken);
+        } else {
+          this.#quarantinePortLock(sessionId, portLockToken);
+          const quarantined = this.#portLockTokens.get(sessionId);
+          if (quarantined !== undefined && quarantined.token === portLockToken) quarantined.abandoned = true;
+        }
+      }
       if (stillRegistered && !closing && !this.#disposed) {
         // T3：先把失败投影发出去、**再**移除——移除之后事件里就没有这条会话可带了。
         const failedEntry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
@@ -1461,20 +2377,15 @@ export class SerialLogService {
         this.#registry.remove(sessionId);
         this.#detachLineTap(sessionId);
         // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
+        // 硬件释放已在上方 transportOpenAttempted 分支经 #confirmTransportClosed 统一确认
+        // （成功释放物理锁 / 失败隔离占用），持久降级也不能绕过物理锁状态重复 close。
         await this.#archive.close(sessionId);
         // 失败打开也要给事件面一个终点：树只按 E7 删行，少了这一帧，失败会话的
         // opening/error 投影会在树上留一行红点残影，而注册表已删、sessions.close 也找不到它。
         this.#publish('session.closed', closedData);
       } else {
         // 关闭/销毁期间被取消的打开：不再发迟到事件，只收尾已创建的会话与写入器。
-        const state = typeof session.getState === 'function' ? session.getState() : null;
-        if (state !== null && state !== 'disconnected' && typeof session.close === 'function') {
-          try {
-            await session.close();
-          } catch {
-            // 关闭/销毁路径尽力释放，不覆盖原始取消原因。
-          }
-        }
+        // transport 的关闭确认已在上方统一处理；失败时锁保持隔离占用。
         this.#detachLineTap(sessionId);
         await this.#archive.close(sessionId);
         if (stillRegistered) {
@@ -1578,25 +2489,157 @@ export class SerialLogService {
    * 优先按项目作用域 + 历史身份复用已有会话。身份不明或冲突时禁止自动接管，
    * 返回结构化错误让调用方显式选择，绝不静默挑一条。
    */
+  #transportReleaseStateOf(session) {
+    if (typeof session?.getTransportReleaseState !== 'function') return null;
+    try {
+      const state = session.getTransportReleaseState();
+      if (state !== null && typeof state === 'object' && typeof state.released === 'boolean') return state;
+    } catch {
+      // Unknown release state must never be treated as released.
+    }
+    return null;
+  }
+
+  /**
+   * Only handles whose close is confirmed can free or shrink a physical lock:
+   * abandoned open-failure quarantines are removed once their session reports
+   * the failed transport released; live sessions retire stale path keys once
+   * their retired transports are confirmed released.
+   */
+  #reapReleasedPortLocks() {
+    for (const [sessionId, held] of [...this.#portLockTokens]) {
+      const session = held?.session ?? null;
+      if (session === null || session === undefined) continue;
+      const release = this.#transportReleaseStateOf(session);
+      if (release === null || release.released !== true) continue;
+      if (this.#portLock.isQuarantined(sessionId)) {
+        if (held.abandoned === true) {
+          const released = this.#portLock.releaseQuarantined(sessionId, held.token);
+          if (released) this.#portLockTokens.delete(sessionId);
+        }
+        continue;
+      }
+      if (Array.isArray(held.targetKeys)) this.#retireStalePortLockKeys(sessionId, held);
+    }
+  }
+
+  #retireStalePortLockKeys(sessionId, held = this.#portLockTokens.get(sessionId)) {
+    if (held === undefined || !Array.isArray(held.targetKeys)) return true;
+    const stale = held.keys.filter((key) => !held.targetKeys.includes(key));
+    if (stale.length === 0) return true;
+    const session = held.session ?? null;
+    const release = this.#transportReleaseStateOf(session);
+    if (release === null || release.released !== true) return false;
+    const ok = this.#portLock.retire(sessionId, held.token, stale);
+    if (!ok) return false;
+    const staleSet = new Set(stale);
+    held.keys = held.keys.filter((key) => !staleSet.has(key));
+    return true;
+  }
+
   #acquirePortLock(keys, { sessionId, projectKey }) {
+    this.#reapReleasedPortLocks();
     const token = this.#portLock.acquire(keys, { ownerId: sessionId, projectKey });
     if (token === null) {
       if (!Array.isArray(keys) || keys.length === 0) return null;
       // 冲突只返回结构化 busy，不带任何持有者（项目/会话/路径）信息。
       throw new SerialSessionError('port/busy', 'Serial port is busy', { reason: 'port-busy' });
     }
-    this.#portLockTokens.set(sessionId, token);
+    const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
+    this.#portLockTokens.set(sessionId, {
+      token,
+      projectKey,
+      keys: uniqueKeys,
+      targetKeys: uniqueKeys,
+      session: null,
+      abandoned: false,
+    });
     return token;
   }
 
   #releasePortLock(sessionId, token = undefined) {
-    const stored = this.#portLockTokens.get(sessionId);
-    const effective = token ?? stored;
-    if (effective === undefined) return false;
-    if (stored !== undefined && token !== undefined && stored !== token) return false;
-    const released = this.#portLock.release(sessionId, effective);
-    if (released) this.#portLockTokens.delete(sessionId);
+    const held = this.#portLockTokens.get(sessionId);
+    const actual = token ?? held?.token;
+    const released = this.#portLock.release(sessionId, actual);
+    if (released && held !== undefined && (token === undefined || held.token === token)) {
+      this.#portLockTokens.delete(sessionId);
+    }
     return released;
+  }
+
+  #quarantinePortLock(sessionId, token = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    const actual = token ?? held?.token;
+    if (actual === undefined) return false;
+    return this.#portLock.quarantine(sessionId, actual);
+  }
+
+  #extendPortLock(sessionId, keys, { targetKeys = false } = {}) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return true;
+    const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
+    if (uniqueKeys.length === 0) return false;
+    const ok = this.#portLock.extend(sessionId, held.token, uniqueKeys);
+    if (ok) {
+      held.keys = [...new Set([...held.keys, ...uniqueKeys])];
+      if (targetKeys) held.targetKeys = uniqueKeys;
+    }
+    return ok;
+  }
+
+  #keysForResolvedPath(sessionId, path, stableId = null) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return null;
+    const canonical = canonicalPortPath(path);
+    if (canonical === null) return null;
+    const effectiveStableId = typeof stableId === 'string' && stableId !== '' ? stableId : null;
+    const preservedIdentity = held.keys.filter((key) => key.startsWith('id:'));
+    return [...new Set([
+      ...preservedIdentity,
+      ...physicalPortResourceKeys({
+        path,
+        stableId: effectiveStableId,
+        strongStableId: effectiveStableId,
+        effectiveStableId,
+      }),
+    ])];
+  }
+
+  #handleConnectedPortPath(sessionId, path, session, generation = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return true;
+    if (Number.isInteger(generation)) {
+      const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+      if (entry === null || entry.generation !== generation) return false;
+    }
+    const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
+    const stableId = typeof info?.stableId === 'string' && info.stableId !== '' ? info.stableId : null;
+    const keys = this.#keysForResolvedPath(sessionId, path, stableId);
+    if (keys === null || !this.#extendPortLock(sessionId, keys, { targetKeys: true })) return false;
+    // Retire is attempted now when release is already confirmed; if the old
+    // handle is still held the old keys stay locked and a later reap retires
+    // them only after the session reports the real release.
+    this.#retireStalePortLockKeys(sessionId, held);
+    return true;
+  }
+
+  /** 等待 session.close() 证实 transport 已释放；任何异常/缺失都视为未知状态。 */
+  async #confirmTransportClosed(session) {
+    if (session === null || session === undefined) return false;
+    if (typeof session.close === 'function') {
+      try {
+        await session.close();
+      } catch {
+        return false;
+      }
+      const release = this.#transportReleaseStateOf(session);
+      return release === null || release.released === true;
+    }
+    try {
+      return typeof session.getState === 'function' && session.getState() === 'disconnected';
+    } catch {
+      return false;
+    }
   }
 
   #findReusableSession({ entries, stableId, path, catalogIdentity, scope, projectKey }) {
@@ -1606,14 +2649,14 @@ export class SerialLogService {
       && resolveProjectKey(meta?.projectKey) === projectKey
       && session !== null && session !== undefined);
     if (candidates.length === 0) return { session: null, conflict: null };
-    const normalizedPath = typeof path === 'string' && path.trim().length > 0 ? path.trim().toUpperCase() : null;
+    const normalizedPath = canonicalPortPath(path);
     const catalogStableId = catalogIdentity !== null ? portIdentity(catalogIdentity) : null;
     const strongCatalogStableId = catalogStableId !== null && isStrongIdentity(catalogStableId)
       ? catalogStableId
       : null;
     const resolvedPortMatchesCatalog = catalogIdentity !== null
       && typeof catalogIdentity.path === 'string'
-      && catalogIdentity.path.trim().toUpperCase() === normalizedPath;
+      && canonicalPortPath(catalogIdentity.path) === normalizedPath;
 
     if (stableId !== null) {
       const exact = candidates.filter(({ session }) => sameIdentityValue(identityOf(session).stableId, stableId));
@@ -1800,6 +2843,31 @@ export class SerialLogService {
       throw new SshTerminalError('ssh/validation-failed', error instanceof Error ? error.message : String(error));
     }
     const normalized = normalizeSshOptions(options);
+    let requestedSshTopicSessionId = null;
+    if (options.topicSessionId !== undefined && options.topicSessionId !== null) {
+      if (typeof options.topicSessionId !== 'string' || options.topicSessionId.trim() === '') {
+        throw new SshTerminalError('ssh/validation-failed', 'topicSessionId 必须是非空字符串');
+      }
+      requestedSshTopicSessionId = options.topicSessionId.trim();
+    }
+    const sshIdentity = persistentSshIdentity({
+      host: normalized.host,
+      port: normalized.port ?? 22,
+      user: normalized.user,
+      hostKeyFingerprint: options.hostKeyFingerprint ?? null,
+    });
+    if (requestedSshTopicSessionId !== null) {
+      try {
+        this.#persistent.resolveOpenSession({
+          projectKey: resolvedProjectKey,
+          objectKey: sshIdentity.objectKey,
+          topicSessionId: requestedSshTopicSessionId,
+          role: CHANNEL_ROLE.SSH,
+        });
+      } catch (error) {
+        throw new SshTerminalError('ssh/validation-failed', error instanceof Error ? error.message : String(error));
+      }
+    }
     if (options.workspaceDevSessionId !== undefined
       && (typeof options.workspaceDevSessionId !== 'string' || options.workspaceDevSessionId.trim() === ''
         || this.#registry.resolveByWorkspace(options.workspaceDevSessionId.trim(), { scope: { level: 'project', projectKey: resolvedProjectKey } }) === null)) {
@@ -1919,6 +2987,35 @@ export class SerialLogService {
         }
       }
       await session.open();
+      const resolvedSshHost = sshInfo.host ?? normalized.host;
+      const resolvedSshUser = sshInfo.user ?? normalized.user;
+      const resolvedSshPort = sshInfo.port ?? normalized.port ?? 22;
+      const sshRoundName = this.#nameOf(sessionId, 'ssh', `${resolvedSshUser}@${resolvedSshHost}:${resolvedSshPort}`);
+      this.#recordPersistentOpen({
+        runtimeSessionId: sessionId,
+        projectKey: sshMeta.projectKey,
+        identity: sshIdentity,
+        topicSessionId: requestedSshTopicSessionId,
+        role: CHANNEL_ROLE.SSH,
+        targetDeviceId: sshTargetDeviceId,
+        executionHostId: sshExecutionHostId,
+        channelId: sshChannelId,
+        archive: this.#persistentArchiveOf(sshWriter, { sessionId, channelId: sshChannelId }),
+        display: {
+          name: sshRoundName,
+          host: resolvedSshHost,
+          user: resolvedSshUser,
+          port: resolvedSshPort,
+          label: sshInfo.label ?? `${resolvedSshUser}@${resolvedSshHost}`,
+        },
+        operator: this.#persistentOperator({
+          origin: sshMeta.origin ?? options.origin,
+          channel: options.channel,
+          agent: sshMeta.agent ?? options.agent,
+        }),
+        dshSessionId: sshMeta.dshSessionId ?? null,
+        generation: sshInitialGeneration,
+      });
       // T2（opening → open）：PTY 真的连上了。
       this.#announceOpened(sessionId);
       return session;
@@ -1927,6 +3024,14 @@ export class SerialLogService {
       this.#announceError(sessionId, error);
       this.#endClosing(sessionId);
       this.#registry.remove(sessionId);
+      const sshFailedState = typeof session.getState === 'function' ? session.getState() : null;
+      if (sshFailedState !== null && sshFailedState !== 'disconnected' && typeof session.close === 'function') {
+        try {
+          await session.close();
+        } catch {
+          // 持久降级等打开失败时仍须释放 SSH 硬件，不覆盖原始错误。
+        }
+      }
       await this.#archive.close(sessionId);
       throw error;
     }
@@ -2254,7 +3359,7 @@ export class SerialLogService {
    * @param {{ scope: object }} options
    * @returns {Promise<boolean>}
    */
-  async close(sessionId, { scope } = {}) {
+  async close(sessionId, { scope, actor, agent, kind, clientId } = {}) {
     const resolved = requireScope(scope);
     if (this.#registry.get(sessionId, { scope: resolved })?.role === CHANNEL_ROLE.DEBUG) {
       throw new SerialSessionError(
@@ -2264,7 +3369,7 @@ export class SerialLogService {
       );
     }
     // 单飞（§4.1 通则 2）：并发的第二次加入在飞的那次，共用结果——不叠新增关闭。
-    return this.#once(sessionId, () => this.#closeOnce(sessionId, resolved));
+    return this.#once(sessionId, () => this.#closeOnce(sessionId, resolved, { actor, agent, kind, clientId }));
   }
 
   /**
@@ -2277,9 +3382,15 @@ export class SerialLogService {
    *           T11b（关前是 opening）没有可回的状态，固定落到 `error` 且码为
    *           `session/close-failed`，发 `session.error`（§4.2 表两行）。
    */
-  async #closeOnce(sessionId, scope) {
+  async #closeOnce(sessionId, scope, closeMeta = {}) {
     const entry = this.#registry.get(sessionId, { scope });
-    if (entry === null) return false;
+    if (entry === null) {
+      const pending = this.#pendingPersistentSeals.get(sessionId);
+      if (pending === undefined) return false;
+      // 按原可信项目复核调用作用域：跨项目与不存在同形，拒绝且零改动。
+      if (!this.#scopeAllowsPendingProject(scope, pending)) return false;
+      return this.#retryPendingPersistentSeal(sessionId, pending);
+    }
     // G4：debug Channel 的业务清理（断点/trace 台账/session.close）在 debug-tool-service；
     // 公开 sessions.close / SerialLogService.close 不得直接关掉 DebugSession 绕过清理并留 busy 脏状态。
     if (entry.role === CHANNEL_ROLE.DEBUG) {
@@ -2304,6 +3415,10 @@ export class SerialLogService {
     const endDetail = this.#endTimelineDetailOf(sessionId, session, entry);
     try {
       await session.close();
+      const release = this.#transportReleaseStateOf(session);
+      if (release !== null && release.released !== true) {
+        throw new SerialSessionError('session/close-failed', '串口句柄尚未确认释放，物理锁保持占用');
+      }
       // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
       // 再排空队列 + fsync + 关文件，最后才记 closedAt。
       await this.#archive.close(sessionId);
@@ -2330,15 +3445,77 @@ export class SerialLogService {
     // T10（closing → closed）：移除之后投影就拼不出来了，所以发完这条再清 `closingFor`。
     const closedAt = this.#now();
     const closedData = this.#closedEventData(sessionId, closedAt, { entry, detail: endDetail });
-    this.#registry.remove(sessionId);
-    // 只有真正成功关闭当前会话才释放它自己的 token 占位；迟到的旧 id close 不会走到这里。
-    this.#releasePortLock(sessionId);
-    this.#detachLineTap(sessionId);
-    this.#emitSessionEnd(sessionId, endDetail);
-    this.#endClosing(sessionId);
-    this.#openingFor.delete(sessionId);
-    this.#rollbackFor.delete(sessionId);
-    this.#publish('session.closed', closedData);
+    // 关闭只释放对应连接并封对应轮次：摘要卡保留；迟到旧 close 由映射/runtime/roundId 拒绝。
+    // 硬件生命周期收尾（注销、释放物理锁、解绑、事件、closing）无条件执行：持久摘要落盘失败
+    // 绝不跳过清理，映射保留并记入待恢复表，再次 close 只补封轮，不重复关硬件，也不重复发
+    // closed 事件；只有真正成功关闭当前会话才释放它自己的 token 占位。
+    const mappingForClose = this.#persistentRoundByRuntime.get(sessionId);
+    let closeGeneration = Number.isInteger(mappingForClose?.generation)
+      ? mappingForClose.generation
+      : (Number.isInteger(entry.generation) ? entry.generation : 0);
+    if (mappingForClose !== undefined
+      && typeof this.#persistent?.getRoundContext === 'function') {
+      try {
+        const roundContext = this.#persistent.getRoundContext(
+          mappingForClose.devSessionId,
+          mappingForClose.roundId,
+          { scope: GLOBAL_SCOPE },
+        );
+        if (roundContext?.round !== null && Number.isInteger(roundContext?.round?.generation)) {
+          closeGeneration = roundContext.round.generation;
+        }
+      } catch {
+        // 读取当前轮代次失败时沿用映射/注册表权威代次，不阻断硬件关闭。
+      }
+    }
+    const trustedProjectKey = typeof mappingForClose?.projectKey === 'string' && mappingForClose.projectKey !== ''
+      ? mappingForClose.projectKey
+      : (typeof entry.meta?.projectKey === 'string' && entry.meta.projectKey !== '' ? entry.meta.projectKey : null);
+    const closeTarget = mappingForClose === undefined
+      ? null
+      : {
+        runtimeSessionId: sessionId,
+        projectKey: trustedProjectKey,
+        devSessionId: mappingForClose.devSessionId,
+        roundId: mappingForClose.roundId,
+        generation: closeGeneration,
+      };
+    let persistentError = null;
+    try {
+      this.#sealPersistentRound(sessionId, {
+        ...closeMeta,
+        at: closedAt,
+        reason: 'closed',
+        fallbackMeta: entry.meta ?? null,
+        target: closeTarget,
+      });
+      const existingPending = this.#pendingPersistentSeals.get(sessionId);
+      if (existingPending !== undefined && closeTarget !== null
+        && existingPending.roundId === closeTarget.roundId
+        && existingPending.devSessionId === closeTarget.devSessionId) {
+        this.#pendingPersistentSeals.delete(sessionId);
+      }
+    } catch (error) {
+      persistentError = error;
+      if (closeTarget !== null) {
+        this.#pendingPersistentSeals.set(sessionId, {
+          ...closeTarget,
+          closeMeta: { ...closeMeta },
+          at: closedAt,
+          fallbackMeta: entry.meta ?? null,
+        });
+      }
+    } finally {
+      this.#registry.remove(sessionId);
+      this.#releasePortLock(sessionId);
+      this.#detachLineTap(sessionId);
+      this.#emitSessionEnd(sessionId, endDetail);
+      this.#endClosing(sessionId);
+      this.#openingFor.delete(sessionId);
+      this.#rollbackFor.delete(sessionId);
+      this.#publish('session.closed', closedData);
+    }
+    if (persistentError !== null) throw this.#wrapPersistentCloseError(persistentError);
     return true;
   }
 
@@ -3071,8 +4248,16 @@ export class SerialLogService {
    * still enters waiting-device and can reconnect when the device returns.
    */
   #startPresenceWatch() {
-    if (this.#presenceTimer !== null || this.catalog === null || typeof setInterval !== 'function') return;
-    const timer = setInterval(() => { void this.#checkPresence(); }, 500);
+    if (this.#presenceTimer !== null || this.catalog === null) return;
+    const scheduler = this.#presenceScheduler ?? {
+      setInterval: typeof setInterval === 'function'
+        ? (callback, intervalMs) => setInterval(callback, intervalMs)
+        : null,
+      clearInterval: typeof clearInterval === 'function' ? (timer) => clearInterval(timer) : null,
+    };
+    if (typeof scheduler.setInterval !== 'function') return;
+    const timer = scheduler.setInterval(() => this.#checkPresence(), 500);
+    if (timer === null || timer === undefined) return;
     timer.unref?.();
     this.#presenceTimer = timer;
   }
@@ -3163,16 +4348,21 @@ export class SerialLogService {
   async dispose() {
     // 最终关闭后停止发现扫描：先停定时器、再清会话，杜绝关闭后的目录查询。
     if (this.#presenceTimer !== null) {
-      clearInterval(this.#presenceTimer);
+      const clear = this.#presenceScheduler?.clearInterval
+        ?? (typeof clearInterval === 'function' ? (timer) => clearInterval(timer) : null);
+      clear?.(this.#presenceTimer);
       this.#presenceTimer = null;
     }
     this.#disposed = true;
     this.#scanner?.dispose();
     this.#openReservations.clear();
     this.#openTargets.clear();
+    // 不在 dispose 里封轮：未完成轮次保持 active 落盘，下次 Host 启动按重启标 interrupted。
+    this.#persistentRoundByRuntime.clear();
+    this.#pendingPersistentSeals.clear();
     // 自己持有的物理端口占位只释放自己的 owner/token；若共享锁由组合根注入，
     // 不能 clear() 掉其它角色（debug）仍持有的锁。
-    for (const [ownerId, token] of [...this.#portLockTokens]) this.#releasePortLock(ownerId, token);
+    for (const [ownerId, held] of [...this.#portLockTokens]) this.#releasePortLock(ownerId, held?.token);
     this.#portLockTokens.clear();
     if (this.#ownsPortLock) this.#portLock.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });

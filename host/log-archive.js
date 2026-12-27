@@ -49,6 +49,7 @@ import {
  *   <sha256(projectKey) 前 16 位 hex>/
  *     <sessionId>/
  *       lines.ndjson       一行一条 {"t":毫秒, "s":"rx|tx|flash|sys", "x":"该行完整文本\n"}
+ *                          带可信来源的 TX 额外带 {"direction":"tx","actor":"human|agent"}；旧记录缺失 actor 视为 unknown
  *       lines.ndjson.gz    收尾压缩后的同一份字节（多段 gzip 成员）
  *       lines.ndjson.gz.index.json  压缩索引：每段的「解压起点 / 压缩起点 / 压缩长度」
  *       raw.bin            RX 原始字节（可选；不压缩，随机范围读）
@@ -263,17 +264,60 @@ function readEnvInteger(env, name, fallback, { min = Number.NEGATIVE_INFINITY, m
  * 事件带 `source: 'agent'`，其余都是串口收到的 RX。
  */
 export function recordKindOf(line) {
+  // TX 是线上的方向事实：Agent 发出的 TX 也是 TX，不能因为 source==='agent' 就被归档成
+  // 工作流 sys；只有无 TX 方向的 agent 工作流事件才归 sys。
+  if (line?.kind === 'tx' || line?.direction === 'tx' || line?.source === 'human') return 'tx';
   if (line?.source === 'agent') return 'sys';
   if (line?.source === 'flash') return 'flash';
-  if (line?.kind === 'tx' || line?.direction === 'tx' || line?.source === 'human') return 'tx';
   return 'rx';
 }
 
-/** 一条会话行落成 ndjson 记录。`x` 一律补一个换行符，不做长度截断。 */
+/**
+ * 一条会话行落成 ndjson 记录。`x` 一律补一个换行符，不做长度截断。
+ *
+ * 兼容契约：RX/sys/flash 与不带可信来源的 TX 仍只写冻结的 t/s/x 三字段；
+ * 只有可信来源（`source: human|agent`）的 TX 额外写 direction/actor，实际归档读取
+ * 时才能区分同文本的人机交错 TX。旧记录没有 actor，读取回放一律归为 unknown，
+ * 绝不默认成 human。
+ */
 export function logRecordFor(line, now = Date.now) {
   const text = typeof line?.text === 'string' ? line.text : String(line?.text ?? '');
   const at = Number.isFinite(line?.hostTime) ? line.hostTime : now();
-  return { t: at, s: recordKindOf(line), x: `${text}\n` };
+  const s = recordKindOf(line);
+  const record = { t: at, s, x: `${text}\n` };
+  if (s === 'tx' && (line?.source === 'human' || line?.source === 'agent')) {
+    record.direction = 'tx';
+    record.actor = line.source;
+  }
+  return record;
+}
+
+/** 兼容读取：方向优先取结构化字段，旧 t/s/x 记录由 s=tx/rx 推导，其余 unknown。 */
+export function logRecordDirection(record) {
+  if (record === null || typeof record !== 'object') return 'unknown';
+  if (record.s === 'tx') return 'tx';
+  if (record.s === 'rx') return 'rx';
+  if (record.direction === 'tx' || record.direction === 'rx') return record.direction;
+  return 'unknown';
+}
+
+/** 兼容读取：只接受明确可信的 actor 字段；旧记录/缺失/未知值一律 unknown（不默认 human）。 */
+export function logRecordActor(record) {
+  if (record === null || typeof record !== 'object') return 'unknown';
+  return record.actor === 'human' || record.actor === 'agent' ? record.actor : 'unknown';
+}
+
+/**
+ * 把归档读回的任意版本记录投影成回放形状：保留原 t/s/x 与已写字段，
+ * 补齐规范化后的 direction/actor。旧记录缺 actor 时严格为 unknown。
+ */
+export function replayLogRecord(record) {
+  if (record === null || typeof record !== 'object') return null;
+  return {
+    ...record,
+    direction: logRecordDirection(record),
+    actor: logRecordActor(record),
+  };
 }
 
 /**
@@ -1497,6 +1541,7 @@ export class ChannelArchiveWriter {
   #maxProjectBytes;
   #drainTimeoutMs;
   #onPrune;
+  #onPruneEntry;
   #now;
   #writers = new Map();
   // raw writer 与行 writer 共用会话目录，但单独记账：raw 打开失败不能拖垮行日志。
@@ -1522,6 +1567,7 @@ export class ChannelArchiveWriter {
    *   rawMaxBytesPerSession?: number,
    *   rawFsyncIntervalMs?: number,
    *   onPrune?: ((summary: object) => void) | null,
+   *   onPruneEntry?: ((entry: { projectKey: string, directoryName: string, reason: string }) => void) | null,
    *   now?: () => number,
    * }} options
    */
@@ -1538,6 +1584,7 @@ export class ChannelArchiveWriter {
     rawMaxBytesPerSession = DEFAULT_RAW_MAX_BYTES_PER_SESSION,
     rawFsyncIntervalMs = null,
     onPrune = null,
+    onPruneEntry = null,
     now = Date.now,
   } = {}) {
     if (typeof directory !== 'string' || directory.trim() === '') {
@@ -1561,6 +1608,7 @@ export class ChannelArchiveWriter {
       ? drainTimeoutMs
       : DEFAULT_DRAIN_TIMEOUT_MS;
     this.#onPrune = typeof onPrune === 'function' ? onPrune : null;
+    this.#onPruneEntry = typeof onPruneEntry === 'function' ? onPruneEntry : null;
     this.#rawEnabled = rawEnabled === true;
     this.#rawMaxBytesPerSession = Number.isSafeInteger(rawMaxBytesPerSession) && rawMaxBytesPerSession >= 0
       ? rawMaxBytesPerSession
@@ -2534,6 +2582,7 @@ export class ChannelArchiveWriter {
       days,
       dryRun,
       activeSessionIds: [...activeSessionIds],
+      projectKey,
       maxBytes,
       summary,
     });
@@ -2571,6 +2620,7 @@ export class ChannelArchiveWriter {
           realProjectDir,
           days,
           dryRun: false,
+          projectKey: name,
           activeSessionIds: [],
           maxBytes,
           summary,
@@ -2584,7 +2634,16 @@ export class ChannelArchiveWriter {
     return summaries;
   }
 
-  async #pruneDirectory({ projectDir, realProjectDir, days, dryRun, activeSessionIds, maxBytes, summary }) {
+  #notifyPruneEntry(projectKey, directoryName, reason) {
+    if (this.#onPruneEntry === null) return;
+    try {
+      this.#onPruneEntry({ projectKey, directoryName, reason });
+    } catch {
+      // 通知失败不回滚已完成的裁剪；持久会话侧缺 gap 下次时间线读取会补记。
+    }
+  }
+
+  async #pruneDirectory({ projectDir, realProjectDir, projectKey, days, dryRun, activeSessionIds, maxBytes, summary }) {
     let names;
     try {
       names = await this.#fs.readdir(projectDir);
@@ -2631,7 +2690,7 @@ export class ChannelArchiveWriter {
         // 本进程写入器表 ∪ 活着的写者租约（pid 活着 + 心跳新鲜）。
         if (active.has(base) || await this.#hasLiveLease(target, now)) {
           summary.keptActive += 1;
-          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs: 0, active: true });
+          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs: 0, active: true, projectKey: null });
           continue;
         }
         const meta = await this.#readMeta(target);
@@ -2647,7 +2706,7 @@ export class ChannelArchiveWriter {
           // 未收尾：只在陈旧期之后按崩溃会话处理；否则留着（可能还能接着用）。
           if (ageMs <= staleCutoffMs) {
             summary.keptUnfinished += 1;
-            survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs });
+            survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: false, ageMs, projectKey: typeof meta.projectKey === 'string' ? meta.projectKey : projectKey });
             continue;
           }
           if (dryRun) {
@@ -2662,11 +2721,12 @@ export class ChannelArchiveWriter {
           summary.crashed += 1;
           summary.removed.push({ directoryName: name, reason: 'crash-residue' });
           summary.freedBytes += bytes;
+          this.#notifyPruneEntry(typeof meta.projectKey === 'string' ? meta.projectKey : projectKey, name, 'crash-residue');
           continue;
         }
         if (ageMs <= closedCutoffMs) {
           summary.keptRetained += 1;
-          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: true, ageMs });
+          survivors.push({ sessionId: base, directoryName: name, directory: target, bytes, closed: true, ageMs, projectKey: typeof meta.projectKey === 'string' ? meta.projectKey : projectKey });
           continue;
         }
         if (dryRun) {
@@ -2679,6 +2739,7 @@ export class ChannelArchiveWriter {
         summary.deleted += 1;
         summary.removed.push({ directoryName: name, reason: 'retention' });
         summary.freedBytes += bytes;
+        this.#notifyPruneEntry(typeof meta.projectKey === 'string' ? meta.projectKey : projectKey, name, 'retention');
       } catch (error) {
         // 占用、权限、竞态：记下来继续下一个，绝不中断整体。
         summary.errors.push({
@@ -2715,6 +2776,7 @@ export class ChannelArchiveWriter {
           summary.deleted += 1;
           summary.removed.push({ directoryName: candidate.directoryName, reason: 'capacity' });
           summary.freedBytes += candidate.bytes;
+          this.#notifyPruneEntry(candidate.projectKey ?? projectKey, candidate.directoryName, 'capacity');
         } catch (error) {
           summary.errors.push({
             sessionId: candidate.sessionId,

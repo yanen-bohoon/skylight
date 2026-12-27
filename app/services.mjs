@@ -28,6 +28,7 @@ import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { PersistentSessionStore, persistentSessionFilePath } from '../host/persistent-session-store.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { Ssh2CommandRunner, SshBootstrapService } from '../host/ssh-bootstrap-service.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -102,6 +103,8 @@ function createActiveSessionTable() {
  *   // 串口传输层的既有注入点（`SerialLogService` 构造参数）原样透传；
  *   // 不传时行为与以前逐字相同（真 `SerialPortTransport`）。演示/测试用它注入假串口。
  *   transportFactory?: Function,
+ *   // 测试可注入的 presence 轮询调度器（默认使用真实 setInterval）。
+ *   presenceScheduler?: { setInterval: Function, clearInterval: Function },
  *   timelineOptions?: object,
  * }} options `dataDir` 是 SSH 五份档案所在的目录（§3.7）。
  * @returns {{
@@ -139,6 +142,7 @@ export function createHostServices({
   sshSessionFactory = null,
   flashToolOptions = null,
   sshTransportFactory = undefined,
+  presenceScheduler = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -153,12 +157,18 @@ export function createHostServices({
   // ① 串口服务：会话与传输由它自己造（`SerialPortTransport` 在打开端口时才加载原生模块）。
   //    `transportFactory` 不传时 `SerialLogService` 用真 `SerialPortTransport`，与以前一致。
   //    组合根传入唯一的 SessionRegistry（其内嵌唯一 DevSessionIndex），会话 open/close 同步登记。
+  const persistentSessions = new PersistentSessionStore({
+    filePath: persistentSessionFilePath({ logsDir }),
+    now,
+  });
   const serial = new SerialLogService({
     catalog: portCatalog,
     now,
+    persistentSessions,
     transportFactory,
     registry: sharedRegistry,
     physicalPortLock,
+    ...(presenceScheduler !== null && presenceScheduler !== undefined ? { presenceScheduler } : {}),
     ...(typeof serialSessionFactory === 'function' ? { createSession: serialSessionFactory } : {}),
     ...(typeof sshSessionFactory === 'function' ? { createSshTerminalSession: sshSessionFactory } : {}),
     ...(typeof transportFactory === 'function' ? { transportFactory } : {}),
@@ -192,6 +202,12 @@ export function createHostServices({
     drainTimeoutMs: logSettings.drainTimeoutMs,
     rawEnabled: rawSettings.enabled,
     rawMaxBytesPerSession: rawSettings.maxBytesPerSession,
+    onPruneEntry: ({ projectKey, directoryName, reason }) => {
+      serial.noteArchivePruned({
+        projectKey,
+        removed: [{ directoryName, reason }],
+      });
+    },
     onPrune: ({ projects, deleted, evicted, freedBytes, errors, failed }) => {
       warn(
         `[serial-log] 日志清理：项目 ${projects} 个，按天删 ${deleted} 个，按容量淘汰 ${evicted} 个，`
