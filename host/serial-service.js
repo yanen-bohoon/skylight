@@ -40,6 +40,7 @@ import { DEVICE_WAIT_CODES } from './device-wait.js';
 import { originForChannel } from './session-origin.js';
 import { basename } from 'node:path';
 import {
+  CARD_OPERATOR_LIMIT,
   PersistentSessionError,
   PersistentSessionStore,
   persistentRoundSummary,
@@ -251,6 +252,8 @@ export class SerialLogService {
   #persistent;
   /** 运行期 sessionId → 当前连接所属持久会话与轮次（连接建立时固定归属）。 */
   #persistentRoundByRuntime = new Map();
+  /** 硬件已关闭但持久封轮落盘失败的待恢复记录：保留映射，close 重试时只补封轮。 */
+  #pendingPersistentSeals = new Map();
 
   constructor({
     createSession,
@@ -584,7 +587,7 @@ export class SerialLogService {
     const runtimeId = identityOf(session).id;
     const mapping = this.#persistentRoundByRuntime.get(runtimeId);
     if (mapping === undefined) return;
-    const owner = this.#persistent.get(mapping.devSessionId, { scope: GLOBAL_SCOPE });
+    const owner = this.#persistent.getSummary(mapping.devSessionId, { scope: GLOBAL_SCOPE });
     if (owner === null) return;
     if (projectKey !== null && owner.projectKey !== projectKey) return;
     if (topicSessionId !== null) {
@@ -618,20 +621,62 @@ export class SerialLogService {
   #sealPersistentRound(runtimeSessionId, { actor, agent, kind, clientId, at, reason = 'closed', fallbackMeta = null } = {}) {
     const mapping = this.#persistentRoundByRuntime.get(runtimeSessionId);
     if (mapping === undefined) return null;
-    this.#persistentRoundByRuntime.delete(runtimeSessionId);
     const fallbackActor = fallbackMeta?.origin === 'ai' ? 'agent' : 'human';
     const resolvedActor = actor === 'agent' || actor === 'human' ? actor : fallbackActor;
-    return this.#persistent.endRound({
-      devSessionId: mapping.devSessionId,
-      roundId: mapping.roundId,
-      runtimeSessionId,
-      actor: resolvedActor,
-      agent: agent ?? fallbackMeta?.agent ?? null,
-      kind: kind ?? (resolvedActor === 'agent' ? 'tool' : 'panel'),
-      clientId: clientId ?? null,
-      reason,
-      at,
-    });
+    let result;
+    try {
+      result = this.#persistent.endRound({
+        devSessionId: mapping.devSessionId,
+        roundId: mapping.roundId,
+        runtimeSessionId,
+        actor: resolvedActor,
+        agent: agent ?? fallbackMeta?.agent ?? null,
+        kind: kind ?? (resolvedActor === 'agent' ? 'tool' : 'panel'),
+        clientId: clientId ?? null,
+        reason,
+        at,
+      });
+    } catch (error) {
+      // 落盘失败：保留 runtime → 轮次映射，等 close 重试补封轮，绝不丢归属。
+      throw error;
+    }
+    if (result?.ok === true || result?.reason === 'not-active' || result?.reason === 'not-found') {
+      this.#persistentRoundByRuntime.delete(runtimeSessionId);
+      this.#pendingPersistentSeals.delete(runtimeSessionId);
+    }
+    return result;
+  }
+
+  #wrapPersistentCloseError(error) {
+    if (error instanceof SerialSessionError) return error;
+    const reason = error instanceof PersistentSessionError ? error.code : 'session/persistent-save-failed';
+    return new SerialSessionError(
+      'session/close-failed',
+      '硬件已关闭并完成收尾，但持久轮次摘要写入失败；可调用 close 重试封轮',
+      { reason, cause: error instanceof Error ? error.message : String(error) },
+    );
+  }
+
+  #retryPendingPersistentSeal(sessionId) {
+    const pending = this.#pendingPersistentSeals.get(sessionId);
+    if (pending === undefined) return false;
+    try {
+      const result = this.#sealPersistentRound(sessionId, {
+        ...pending.closeMeta,
+        at: pending.at,
+        reason: 'closed',
+        fallbackMeta: pending.fallbackMeta,
+      });
+      if (result === null) {
+        // 映射已在别处清理：没有可补的轮次，但待恢复记录必须清掉以免卡死后续 close。
+        this.#pendingPersistentSeals.delete(sessionId);
+        return false;
+      }
+      this.#pendingPersistentSeals.delete(sessionId);
+      return true;
+    } catch (error) {
+      throw this.#wrapPersistentCloseError(error);
+    }
   }
 
   #onPersistentRuntimeState(runtimeSessionId, frame) {
@@ -907,10 +952,12 @@ export class SerialLogService {
   /* ─────────────────────────── 持久会话卡与轮次（明窗） ─────────────────────────── */
 
   /** 持久卡投影：摘要来自持久存储，实时状态从运行期会话表叠加；离线/关闭卡不删除。 */
-  #buildPersistentCard(session, liveById, objectTopicCount = 1) {
-    const rounds = session.rounds;
-    const latest = rounds.length > 0 ? rounds[rounds.length - 1] : null;
-    const activeRounds = rounds.filter((round) => round.state === 'active');
+  #buildPersistentCard(session, liveById, objectTopicCount = undefined) {
+    const latest = session.latest ?? null;
+    const activeRounds = Array.isArray(session.activeRounds) ? session.activeRounds : [];
+    const runIds = Array.isArray(session.runIds) ? session.runIds : [];
+    const gaps = Array.isArray(session.gaps) ? session.gaps : [];
+    const roundCount = Number.isInteger(session.roundCount) ? session.roundCount : runIds.length;
     const liveRounds = activeRounds
       .map((round) => ({ round, row: liveById.get(round.runtimeSessionId) ?? null }))
       .filter((entry) => entry.row !== null);
@@ -937,10 +984,9 @@ export class SerialLogService {
     const name = session.isDefault === true
       ? (liveRow?.name ?? display.name ?? session.name ?? '默认会话')
       : (session.topicName ?? session.name ?? '未命名主题');
-    const gaps = [];
-    for (const round of rounds) {
-      for (const gap of round.gaps) gaps.push({ roundId: round.roundId, ...gap });
-    }
+    const resolvedObjectTopicCount = Number.isInteger(objectTopicCount)
+      ? objectTopicCount
+      : session.objectTopicCount;
     const objectName = isSsh
       ? (display.label ?? (display.user && display.host ? `${display.user}@${display.host}` : (display.host ?? session.name ?? 'SSH 对象')))
       : (display.name ?? display.path ?? session.name ?? '串口对象');
@@ -950,7 +996,9 @@ export class SerialLogService {
       project: session.projectKey,
       objectKey: session.objectKey,
       objectName,
-      objectTopicCount: Number.isInteger(objectTopicCount) && objectTopicCount > 0 ? objectTopicCount : 1,
+      objectTopicCount: Number.isInteger(resolvedObjectTopicCount) && resolvedObjectTopicCount > 0
+        ? resolvedObjectTopicCount
+        : 1,
       topicId: session.topicId,
       topicName: session.isDefault === true ? null : session.topicName,
       isDefault: session.isDefault === true,
@@ -973,9 +1021,10 @@ export class SerialLogService {
       activeRoundId: latestActive?.roundId ?? null,
       activeRoundIds: activeRounds.map((round) => round.roundId),
       latestRoundId: latest?.roundId ?? null,
-      latestRoundNumber: Number.isInteger(latest?.roundNumber) ? latest.roundNumber : (rounds.length > 0 ? rounds.length : 0),
-      roundCount: rounds.length,
-      runIds: rounds.map((round) => round.roundId),
+      latestRoundNumber: Number.isInteger(latest?.roundNumber) ? latest.roundNumber : roundCount,
+      roundCount,
+      runIds,
+      runIdsTruncated: session.runIdsTruncated === true,
       generation: liveRow?.generation ?? latestActive?.generation ?? latest?.generation ?? 0,
       interrupted: latest?.state === 'interrupted',
       closeReason: latest?.closeReason ?? null,
@@ -983,15 +1032,19 @@ export class SerialLogService {
       updatedAt: session.updatedAt,
       lastOpenedAt: latest?.openedAt ?? null,
       lastClosedAt: latest?.closedAt ?? null,
-      operators: primaryRound === null ? [] : primaryRound.operators.map((operator) => ({
+      operators: primaryRound === null ? [] : primaryRound.operators.slice(-CARD_OPERATOR_LIMIT).map((operator) => ({
         actor: operator.actor,
         kind: operator.kind ?? null,
         agent: operator.agent ?? null,
         clientId: operator.clientId ?? null,
         actions: Array.isArray(operator.actions) ? [...operator.actions] : [],
       })),
-      gapCount: gaps.length,
+      operatorsTruncated: primaryRound === null
+        ? false
+        : (primaryRound.operatorsTruncated === true || primaryRound.operatorCount > CARD_OPERATOR_LIMIT),
+      gapCount: Number.isInteger(session.gapCount) ? session.gapCount : gaps.length,
       gaps,
+      gapsTruncated: session.gapsTruncated === true,
       path: isSsh ? null : (display.path ?? null),
       baudRate: isSsh ? null : (display.baudRate ?? null),
       stableId: isSsh ? null : (display.stableId ?? null),
@@ -1014,25 +1067,15 @@ export class SerialLogService {
   listPersistentSessions({ scope } = {}) {
     const resolved = requireScope(scope);
     const liveById = this.#liveRowsById(resolved);
-    const sessions = this.#persistent.list({ scope: resolved });
-    const topicCounts = this.#objectTopicCounts(sessions);
-    return sessions.map((session) => this.#buildPersistentCard(
-      session,
-      liveById,
-      topicCounts.get(`${session.projectKey}\u0000${session.objectKey}`) ?? 1,
-    ));
+    const sessions = this.#persistent.listSummaries({ scope: resolved });
+    return sessions.map((session) => this.#buildPersistentCard(session, liveById));
   }
 
   persistentSession(devSessionId, { scope } = {}) {
     const resolved = requireScope(scope);
-    const session = this.#persistent.get(devSessionId, { scope: resolved });
+    const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
     if (session === null) return null;
-    const topicCounts = this.#objectTopicCounts(this.#persistent.list({ scope: resolved }));
-    return this.#buildPersistentCard(
-      session,
-      this.#liveRowsById(resolved),
-      topicCounts.get(`${session.projectKey}\u0000${session.objectKey}`) ?? 1,
-    );
+    return this.#buildPersistentCard(session, this.#liveRowsById(resolved));
   }
 
   #objectTopicCounts(sessions) {
@@ -1049,20 +1092,7 @@ export class SerialLogService {
     const resolved = requireScope(scope);
     if (!Number.isInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit must be an integer between 1 and 200');
-    const session = this.#persistent.get(devSessionId, { scope: resolved });
-    if (session === null) return null;
-    const newestFirst = [...session.rounds].reverse();
-    return {
-      devSessionId: session.devSessionId,
-      projectKey: session.projectKey,
-      topicId: session.topicId,
-      topicName: session.isDefault === true ? null : session.topicName,
-      isDefault: session.isDefault === true,
-      total: session.rounds.length,
-      offset,
-      limit,
-      rounds: newestFirst.slice(offset, offset + limit).map((round) => persistentRoundSummary(round)),
-    };
+    return this.#persistent.getRoundsPage(devSessionId, { scope: resolved, offset, limit });
   }
 
   /** 单轮时间线懒加载：事件分页 + 原始归档分页；归档被裁剪时只返回 gap，不删摘要。 */
@@ -1079,10 +1109,10 @@ export class SerialLogService {
       throw new TypeError('eventLimit must be an integer between 1 and 200');
     }
     if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
-    const session = this.#persistent.get(devSessionId, { scope: resolved });
-    if (session === null) return null;
-    let round = session.rounds.find((item) => item.roundId === roundId) ?? null;
-    if (round === null) return null;
+    const context = this.#persistent.getRoundContext(devSessionId, roundId, { scope: resolved });
+    if (context === null) return null;
+    const { session } = context;
+    let round = context.round;
 
     let archive;
     if (round.archive === null) {
@@ -1196,7 +1226,7 @@ export class SerialLogService {
     at = undefined,
   } = {}) {
     const resolved = requireScope(scope);
-    const session = this.#persistent.get(devSessionId, { scope: resolved });
+    const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
     if (session === null) return null;
     const result = this.#persistent.attachRound({
       devSessionId: session.devSessionId,
@@ -1236,7 +1266,7 @@ export class SerialLogService {
     let resolvedProjectKey;
     if (typeof baseDevSessionId === 'string' && baseDevSessionId !== '') {
       const lookupScope = resolved.level === 'project' ? resolved : GLOBAL_SCOPE;
-      base = this.#persistent.get(baseDevSessionId, { scope: lookupScope });
+      base = this.#persistent.getSummary(baseDevSessionId, { scope: lookupScope });
       if (base === null) {
         throw new PersistentSessionError('session/not-found', `没有持久会话 ${baseDevSessionId}`);
       }
@@ -1316,12 +1346,18 @@ export class SerialLogService {
       topicId: typeof topicId === 'string' && topicId.trim() !== '' ? topicId.trim() : null,
       at: Number.isFinite(at) ? at : this.#now(),
     });
-    const topicCounts = this.#objectTopicCounts(this.#persistent.list({ scope: GLOBAL_SCOPE }));
-    return this.#buildPersistentCard(
-      result.session,
-      this.#liveRowsById(GLOBAL_SCOPE),
-      topicCounts.get(`${result.session.projectKey}\u0000${result.session.objectKey}`) ?? 1,
-    );
+    const summary = this.#persistent.getSummary(result.session.devSessionId, { scope: GLOBAL_SCOPE })
+      ?? {
+        ...result.session,
+        objectTopicCount: 1,
+        roundCount: 0,
+        latest: null,
+        activeRounds: [],
+        runIds: [],
+        gaps: [],
+        gapCount: 0,
+      };
+    return this.#buildPersistentCard(summary, this.#liveRowsById(GLOBAL_SCOPE));
   }
 
   /** 归档裁剪只往对应轮次追加 gap，不删任何会话/轮次摘要。 */
@@ -2959,7 +2995,9 @@ export class SerialLogService {
    */
   async #closeOnce(sessionId, scope, closeMeta = {}) {
     const entry = this.#registry.get(sessionId, { scope });
-    if (entry === null) return false;
+    if (entry === null) {
+      return this.#retryPendingPersistentSeal(sessionId) ? true : false;
+    }
     // G4：debug Channel 的业务清理（断点/trace 台账/session.close）在 debug-tool-service；
     // 公开 sessions.close / SerialLogService.close 不得直接关掉 DebugSession 绕过清理并留 busy 脏状态。
     if (entry.role === CHANNEL_ROLE.DEBUG) {
@@ -3011,19 +3049,34 @@ export class SerialLogService {
     const closedAt = this.#now();
     const closedData = this.#closedEventData(sessionId, closedAt, { entry, detail: endDetail });
     // 关闭只释放对应连接并封对应轮次：摘要卡保留；迟到旧 close 由映射/runtime/roundId 拒绝。
-    this.#sealPersistentRound(sessionId, {
-      ...closeMeta,
-      at: closedAt,
-      reason: 'closed',
-      fallbackMeta: entry.meta ?? null,
-    });
-    this.#registry.remove(sessionId);
-    this.#detachLineTap(sessionId);
-    this.#emitSessionEnd(sessionId, endDetail);
-    this.#endClosing(sessionId);
-    this.#openingFor.delete(sessionId);
-    this.#rollbackFor.delete(sessionId);
-    this.#publish('session.closed', closedData);
+    // 硬件生命周期收尾（注销、解绑、事件、closing）无条件执行：持久摘要落盘失败绝不跳过清理，
+    // 映射保留并记入待恢复表，再次 close 只补封轮，不重复关硬件，也不重复发 closed 事件。
+    let persistentError = null;
+    try {
+      this.#sealPersistentRound(sessionId, {
+        ...closeMeta,
+        at: closedAt,
+        reason: 'closed',
+        fallbackMeta: entry.meta ?? null,
+      });
+      this.#pendingPersistentSeals.delete(sessionId);
+    } catch (error) {
+      persistentError = error;
+      this.#pendingPersistentSeals.set(sessionId, {
+        closeMeta: { ...closeMeta },
+        at: closedAt,
+        fallbackMeta: entry.meta ?? null,
+      });
+    } finally {
+      this.#registry.remove(sessionId);
+      this.#detachLineTap(sessionId);
+      this.#emitSessionEnd(sessionId, endDetail);
+      this.#endClosing(sessionId);
+      this.#openingFor.delete(sessionId);
+      this.#rollbackFor.delete(sessionId);
+      this.#publish('session.closed', closedData);
+    }
+    if (persistentError !== null) throw this.#wrapPersistentCloseError(persistentError);
     return true;
   }
 
@@ -3748,6 +3801,7 @@ export class SerialLogService {
     this.#openTargets.clear();
     // 不在 dispose 里封轮：未完成轮次保持 active 落盘，下次 Host 启动按重启标 interrupted。
     this.#persistentRoundByRuntime.clear();
+    this.#pendingPersistentSeals.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {

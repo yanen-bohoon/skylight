@@ -8,7 +8,9 @@
  *  - 摘要（会话/轮次/事件/缺口）默认永久保留；原始日志裁剪只往轮次追加 gap 标记，绝不删除摘要；
  *  - Host 重启把未结束（active）轮次标成 `interrupted`，历史与归档仍可读，不恢复控制权。
  *
- * 落盘格式：`<storageRoot>/persistent-sessions.json`（版本 2，同步原子替换写入）。
+ * 落盘格式：`<storageRoot>/persistent-sessions.json`（版本 2 快照，临时文件 + fsync + 原子 rename，
+ * 失败绝不 unlink 唯一有效旧快照）+ 同目录 `.journal` 增量日志（逐轮/逐事件追加，重启按 seq 重放，
+ * 坏尾半行忽略；达到阈值/compact 时原子压缩为新快照）。
  * 旧版（v1，无主题字段）加载时幂等迁移：保留原 devSessionId 与全部轮次/事件，不自动合并到同一对象，
  * 同对象第一条成为默认会话，其余保留为独立旧主题会话。
  *
@@ -16,7 +18,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { entryVisible } from './project-scope.js';
@@ -25,6 +27,70 @@ import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog
 export const PERSISTENT_SESSIONS_VERSION = 2;
 
 const ROLES = Object.freeze(['serial', 'ssh']);
+
+/** 热路径 / IPC 有界列表：卡片只回最近 N 条轮次 id 与最近 M 条缺口，完整历史走分页查询。 */
+export const CARD_RUN_ID_LIMIT = 100;
+export const CARD_GAP_LIMIT = 50;
+export const CARD_OPERATOR_LIMIT = 20;
+const CARD_ROUND_LIMIT = 100;
+
+/** 增量日志：每次变更只追加一条单轮/单事件 delta，不再同步重写全库。 */
+const JOURNAL_VERSION = 1;
+const SNAPSHOT_RENAME_ATTEMPTS = 3;
+const SNAPSHOT_RENAME_RETRY_MS = 10;
+const DEFAULT_COMPACT_THRESHOLD_BYTES = 64 * 1024 * 1024;
+
+const DEFAULT_FILE_SYSTEM = Object.freeze({
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  openSync,
+  writeSync,
+  fsyncSync,
+  closeSync,
+  renameSync,
+  unlinkSync,
+});
+
+function normalizeFileSystem(custom) {
+  if (custom === null || custom === undefined) return DEFAULT_FILE_SYSTEM;
+  if (typeof custom !== 'object') throw new TypeError('fileSystem must be an object');
+  const merged = {};
+  for (const [name, fallback] of Object.entries(DEFAULT_FILE_SYSTEM)) {
+    const candidate = custom[name] === undefined ? fallback : custom[name];
+    if (typeof candidate !== 'function') throw new TypeError(`fileSystem.${name} must be a function`);
+    merged[name] = candidate;
+  }
+  return Object.freeze(merged);
+}
+
+function sleepSync(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    // 非共享内存环境退化为立即重试。
+  }
+}
+
+const SESSION_META_KEYS = Object.freeze([
+  'devSessionId',
+  'projectKey',
+  'objectKey',
+  'topicId',
+  'topicName',
+  'isDefault',
+  'identityKind',
+  'identityTrusted',
+  'role',
+  'targetDeviceId',
+  'executionHostId',
+  'name',
+  'display',
+  'createdAt',
+  'updatedAt',
+  'lastDshSessionId',
+  'gapCount',
+]);
 
 /** 持久会话领域错误（code 走既有 session/* 族）。 */
 export class PersistentSessionError extends Error {
@@ -323,7 +389,9 @@ export function persistentRoundSummary(round) {
     reconnects: round.reconnects,
     disconnectedAt: round.disconnectedAt,
     eventCount: round.events.length,
-    operators: round.operators.map((operator) => ({
+    operatorCount: round.operators.length,
+    operatorsTruncated: round.operators.length > CARD_OPERATOR_LIMIT,
+    operators: round.operators.slice(-CARD_OPERATOR_LIMIT).map((operator) => ({
       actor: operator.actor,
       kind: operator.kind ?? null,
       agent: operator.agent ?? null,
@@ -335,6 +403,7 @@ export function persistentRoundSummary(round) {
       channelId: round.archive.channelId ?? null,
       archiveId: round.archive.archiveId ?? null,
     },
+    display: round.display !== null && typeof round.display === 'object' ? { ...round.display } : {},
     gaps: round.gaps.map((gap) => ({ ...gap })),
     gapCount: round.gaps.length,
   };
@@ -342,14 +411,36 @@ export function persistentRoundSummary(round) {
 
 export class PersistentSessionStore {
   #filePath;
+  #journalPath;
+  #fs;
   #now;
+  #compactThresholdBytes;
   #sessions = new Map();
   /** objectMapKey → Set<devSessionId> */
   #objects = new Map();
+  #roundById = new Map();
+  #activeBySession = new Map();
+  #activeByRuntime = new Map();
+  #roundsByArchiveDirectory = new Map();
+  /** devSessionId → Array<{roundId, gap}>：缺口索引，摘要取最近 CARD_GAP_LIMIT 条 */
+  #gapsBySession = new Map();
+  #seq = 0;
+  #journalBytes = 0;
+  #journalNeedsSeparator = false;
 
-  constructor({ filePath = null, now = Date.now } = {}) {
+  constructor({
+    filePath = null,
+    now = Date.now,
+    fileSystem = null,
+    compactThresholdBytes = DEFAULT_COMPACT_THRESHOLD_BYTES,
+  } = {}) {
     this.#filePath = typeof filePath === 'string' && filePath.trim() !== '' ? filePath : null;
+    this.#journalPath = this.#filePath === null ? null : `${this.#filePath}.journal`;
     this.#now = typeof now === 'function' ? now : Date.now;
+    this.#fs = normalizeFileSystem(fileSystem);
+    this.#compactThresholdBytes = Number.isInteger(compactThresholdBytes) && compactThresholdBytes >= 0
+      ? compactThresholdBytes
+      : DEFAULT_COMPACT_THRESHOLD_BYTES;
     if (this.#filePath !== null) this.#load();
   }
 
@@ -359,32 +450,88 @@ export class PersistentSessionStore {
 
   /* ─────────────────────────── 读口 ─────────────────────────── */
 
-  get(devSessionId, { scope = null } = {}) {
+  /**
+   * 单会话读取。默认只回最近 CARD_ROUND_LIMIT 轮（有界），完整历史走
+   * `getRoundsPage` / `getRoundContext`；不随全部历史 clone。
+   */
+  get(devSessionId, { scope = null, roundLimit = CARD_ROUND_LIMIT } = {}) {
     if (typeof devSessionId !== 'string' || devSessionId === '') return null;
     const session = this.#sessions.get(devSessionId);
     if (session === undefined || !this.#visible(session, scope)) return null;
-    return clone(session);
+    return this.#cloneSessionBounded(session, roundLimit);
   }
 
-  list({ scope = null } = {}) {
+  list({ scope = null, roundLimit = CARD_ROUND_LIMIT } = {}) {
     return [...this.#sessions.values()]
       .filter((session) => this.#visible(session, scope))
       .sort((left, right) => (left.createdAt - right.createdAt)
         || left.devSessionId.localeCompare(right.devSessionId))
-      .map((session) => clone(session));
+      .map((session) => this.#cloneSessionBounded(session, roundLimit));
+  }
+
+  /** 卡片/列表专用轻量摘要：无全历史 clone，runIds/gaps/active 有界。 */
+  getSummary(devSessionId, { scope = null } = {}) {
+    if (typeof devSessionId !== 'string' || devSessionId === '') return null;
+    const session = this.#sessions.get(devSessionId);
+    if (session === undefined || !this.#visible(session, scope)) return null;
+    return this.#summary(session);
+  }
+
+  listSummaries({ scope = null } = {}) {
+    return [...this.#sessions.values()]
+      .filter((session) => this.#visible(session, scope))
+      .sort((left, right) => (left.createdAt - right.createdAt)
+        || left.devSessionId.localeCompare(right.devSessionId))
+      .map((session) => this.#summary(session));
   }
 
   getRound(devSessionId, roundId, { scope = null } = {}) {
     if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
     const session = this.#sessions.get(devSessionId);
     if (session === undefined || !this.#visible(session, scope)) return null;
-    const round = session.rounds.find((item) => item.roundId === roundId);
-    return round === undefined ? null : clone(round);
+    const location = this.#roundById.get(roundId);
+    if (location === undefined || location.devSessionId !== session.devSessionId) return null;
+    return clone(location.round);
+  }
+
+  getRoundContext(devSessionId, roundId, { scope = null } = {}) {
+    if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
+    const session = this.#sessions.get(devSessionId);
+    if (session === undefined || !this.#visible(session, scope)) return null;
+    const location = this.#roundById.get(roundId);
+    if (location === undefined || location.devSessionId !== session.devSessionId) return null;
+    return { session: this.#metaOf(session), round: clone(location.round) };
+  }
+
+  /** 按轮次号索引倒序分页（最新在前）——不 clone 全历史，也不线性扫完整 rounds。 */
+  getRoundsPage(devSessionId, { scope = null, offset = 0, limit = 20 } = {}) {
+    if (typeof devSessionId !== 'string' || devSessionId === '') return null;
+    if (!Number.isInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative integer');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit must be an integer between 1 and 200');
+    const session = this.#sessions.get(devSessionId);
+    if (session === undefined || !this.#visible(session, scope)) return null;
+    const total = session.rounds.length;
+    const start = Math.max(0, total - 1 - offset);
+    const rounds = [];
+    for (let index = start; index >= 0 && rounds.length < limit; index -= 1) {
+      rounds.push(persistentRoundSummary(session.rounds[index]));
+    }
+    return {
+      devSessionId: session.devSessionId,
+      projectKey: session.projectKey,
+      topicId: session.topicId,
+      topicName: session.isDefault === true ? null : session.topicName,
+      isDefault: session.isDefault === true,
+      total,
+      offset,
+      limit,
+      rounds,
+    };
   }
 
   /**
    * 解析一次新连接要归属的持久会话：
-   *  - 显式 topicSessionId：必须存在、同项目、同角色（归属固定，不按对象键猜）；
+   *  - 显式 topicSessionId：必须存在、同项目、同角色且同一可信对象（objectKey）；
    *  - 否则续该对象的默认会话；尚无默认会话时返回 willCreateDefault（由 openRound 原子创建）。
    */
   resolveOpenSession({ projectKey, objectKey = null, topicSessionId = null, role = null } = {}) {
@@ -399,8 +546,15 @@ export class PersistentSessionStore {
       if (role !== null && session.role !== role) {
         throw new PersistentSessionError('session/topic-not-found', `持久主题会话 ${topicSessionId} 不是 ${role} 会话`);
       }
+      if (typeof objectKey === 'string' && objectKey !== '' && session.objectKey !== objectKey) {
+        throw new PersistentSessionError(
+          'session/topic-not-found',
+          `持久主题会话 ${topicSessionId} 不属于可信对象 ${objectKey}`,
+          { reason: 'topic-object-mismatch' },
+        );
+      }
       return {
-        session: clone(session),
+        session: this.#metaOf(session),
         devSessionId: session.devSessionId,
         isDefault: session.isDefault,
         willCreateDefault: false,
@@ -411,7 +565,7 @@ export class PersistentSessionStore {
       const existing = this.#findDefault(projectKey, objectKey);
       if (existing !== undefined) {
         return {
-          session: clone(existing),
+          session: this.#metaOf(existing),
           devSessionId: existing.devSessionId,
           isDefault: true,
           willCreateDefault: false,
@@ -455,9 +609,15 @@ export class PersistentSessionStore {
       throw new PersistentSessionError('session/validation-failed', 'persistent round requires runtimeSessionId');
     }
     const openedAt = Number.isFinite(at) ? at : this.#now();
-    let session;
+    const cleanDisplay = display !== null && typeof display === 'object' ? { ...display } : {};
+    const cleanDsh = typeof dshSessionId === 'string' && dshSessionId.trim() !== '' ? dshSessionId.trim() : null;
+    let session = null;
+    let createdSession = false;
     if (typeof topicSessionId === 'string' && topicSessionId !== '') {
-      const resolved = this.resolveOpenSession({ projectKey, topicSessionId, role });
+      if (typeof objectKey !== 'string' || objectKey === '') {
+        throw new PersistentSessionError('session/validation-failed', 'persistent topic open requires objectKey');
+      }
+      const resolved = this.resolveOpenSession({ projectKey, objectKey, topicSessionId, role });
       session = this.#sessions.get(resolved.devSessionId);
     } else {
       if (typeof objectKey !== 'string' || objectKey === '') {
@@ -467,32 +627,21 @@ export class PersistentSessionStore {
       if (existingDefault !== undefined) {
         session = existingDefault;
       } else {
-        session = this.#createSessionRecord({
-          projectKey,
-          objectKey,
-          topicId: 'default',
-          topicName: null,
-          isDefault: true,
-          identityKind,
-          identityTrusted,
-          role,
-          targetDeviceId,
-          executionHostId,
-          display,
-          name: display?.name ?? null,
-          at: openedAt,
-        });
+        createdSession = true;
       }
     }
+    const roundNumber = session === null ? 1 : session.rounds.length + 1;
+    const devSessionId = session === null
+      ? derivePersistentSessionId(projectKey, objectKey, 'default')
+      : session.devSessionId;
     const roundId = newRoundId();
-    const cleanDisplay = display !== null && typeof display === 'object' ? { ...display } : {};
     const round = {
       roundId,
       runId: roundId,
-      roundNumber: session.rounds.length + 1,
-      devSessionId: session.devSessionId,
+      roundNumber,
+      devSessionId,
       projectKey,
-      topicId: session.topicId,
+      topicId: session === null ? 'default' : session.topicId,
       channelId: typeof channelId === 'string' && channelId !== ''
         ? channelId
         : `${runtimeSessionId}:${role}`,
@@ -513,7 +662,6 @@ export class PersistentSessionStore {
       archive: normalizeArchive(archive),
       display: cleanDisplay,
     };
-    session.rounds.push(round);
     addOperator(round, operator, 'open', openedAt);
     appendEvent(round, {
       kind: 'opened',
@@ -522,21 +670,49 @@ export class PersistentSessionStore {
       operator: cleanOperatorInput(operator),
       detail: null,
     });
-    session.display = { ...session.display, ...cleanDisplay };
-    if (session.isDefault && typeof cleanDisplay.name === 'string' && cleanDisplay.name.trim() !== '') {
-      session.name = cleanDisplay.name.trim();
+    let entry;
+    if (createdSession) {
+      const meta = {
+        devSessionId,
+        projectKey,
+        objectKey,
+        topicId: 'default',
+        topicName: null,
+        isDefault: true,
+        identityKind,
+        identityTrusted: identityTrusted !== false,
+        role: ROLES.includes(role) ? role : 'serial',
+        targetDeviceId: targetDeviceId ?? null,
+        executionHostId: executionHostId ?? null,
+        name: typeof cleanDisplay.name === 'string' && cleanDisplay.name.trim() !== ''
+          ? cleanDisplay.name.trim()
+          : '默认会话',
+        display: cleanDisplay,
+        createdAt: openedAt,
+        updatedAt: openedAt,
+        lastDshSessionId: cleanDsh,
+        gapCount: 0,
+      };
+      entry = this.#commitJournal({ t: 'open', devSessionId, session: meta, metaPatch: null, round });
+    } else {
+      const metaPatch = {
+        display: { ...(session.display ?? {}), ...cleanDisplay },
+        name: session.isDefault && typeof cleanDisplay.name === 'string' && cleanDisplay.name.trim() !== ''
+          ? cleanDisplay.name.trim()
+          : session.name,
+        updatedAt: openedAt,
+        ...cleanDsh === null ? {} : { lastDshSessionId: cleanDsh },
+      };
+      entry = this.#commitJournal({ t: 'open', devSessionId, session: null, metaPatch, round });
     }
-    if (typeof dshSessionId === 'string' && dshSessionId.trim() !== '') {
-      session.lastDshSessionId = dshSessionId.trim();
-    }
-    session.updatedAt = openedAt;
-    this.#save();
+    const applied = this.#sessions.get(entry.devSessionId);
+    const appliedRound = this.#roundById.get(roundId)?.round ?? round;
     return {
       created: true,
-      devSessionId: session.devSessionId,
+      devSessionId: applied.devSessionId,
       roundId,
-      session: clone(session),
-      round: clone(round),
+      session: this.#metaOf(applied),
+      round: clone(appliedRound),
     };
   }
 
@@ -570,30 +746,35 @@ export class PersistentSessionStore {
       for (const id of ids) {
         const candidate = this.#sessions.get(id);
         if (candidate !== undefined && candidate.topicId === topicId.trim()) {
-          return { created: false, session: clone(candidate) };
+          return { created: false, session: this.#metaOf(candidate) };
         }
       }
     }
     const resolvedTopicId = typeof topicId === 'string' && topicId.trim() !== ''
       ? topicId.trim()
       : `topic_${randomBytes(6).toString('hex')}`;
-    const session = this.#createSessionRecord({
+    const devSessionId = derivePersistentSessionId(projectKey, resolvedObjectKey, resolvedTopicId);
+    const meta = {
+      devSessionId,
       projectKey,
       objectKey: resolvedObjectKey,
       topicId: resolvedTopicId,
       topicName,
       isDefault: false,
       identityKind,
-      identityTrusted,
-      role,
-      targetDeviceId,
-      executionHostId,
-      display: display !== null && typeof display === 'object' ? display : {},
+      identityTrusted: identityTrusted !== false,
+      role: ROLES.includes(role) ? role : 'serial',
+      targetDeviceId: targetDeviceId ?? null,
+      executionHostId: executionHostId ?? null,
       name: topicName,
-      at: created,
-    });
-    this.#save();
-    return { created: true, session: clone(session) };
+      display: display !== null && typeof display === 'object' ? { ...display } : {},
+      createdAt: created,
+      updatedAt: created,
+      lastDshSessionId: null,
+      gapCount: 0,
+    };
+    this.#commitJournal({ t: 'topic', devSessionId, session: meta });
+    return { created: true, session: this.#metaOf(this.#sessions.get(devSessionId)) };
   }
 
   attachRound({
@@ -613,22 +794,23 @@ export class PersistentSessionStore {
     if (found === null) return null;
     const { session, round } = found;
     const operator = { actor, agent, kind, clientId };
-    addOperator(round, operator, actionName ?? eventKind, attachedAt);
-    appendEvent(round, {
-      kind: eventKind,
+    const action = actionName ?? eventKind;
+    this.#commitJournal({
+      t: 'attach',
+      devSessionId: session.devSessionId,
+      roundId: round.roundId,
       at: attachedAt,
-      generation: round.generation,
-      operator: cleanOperatorInput(operator),
-      detail: null,
+      updatedAt: attachedAt,
+      operator,
+      actionName: action,
+      event: { kind: eventKind, at: attachedAt, generation: round.generation, detail: null },
     });
-    session.updatedAt = attachedAt;
-    this.#save();
     return {
       created: false,
       devSessionId: session.devSessionId,
       roundId: round.roundId,
-      session: clone(session),
-      round: clone(round),
+      session: this.#metaOf(session),
+      round: clone(this.#roundById.get(round.roundId)?.round ?? round),
     };
   }
 
@@ -652,8 +834,7 @@ export class PersistentSessionStore {
     }
     const { session, round } = found;
     if (typeof roundId === 'string' && roundId !== '' && round.roundId !== roundId) {
-      const exists = [...this.#sessions.values()].some((entry) =>
-        entry.rounds.some((item) => item.roundId === roundId));
+      const exists = this.#roundById.has(roundId);
       return {
         accepted: false,
         reason: exists ? 'round-mismatch' : 'not-active',
@@ -675,28 +856,37 @@ export class PersistentSessionStore {
     const eventGeneration = generation;
     if (state === 'connected') {
       if (generation > round.generation) {
-        round.generation = generation;
-        round.disconnectedAt = null;
-        round.connected = true;
-        round.reconnects += 1;
-        appendEvent(round, { kind: 'reconnected', at: atValue, generation: eventGeneration, detail });
-        session.updatedAt = atValue;
-        this.#save();
+        this.#commitJournal({
+          t: 'state',
+          devSessionId: session.devSessionId,
+          roundId: round.roundId,
+          generation,
+          reconnects: round.reconnects + 1,
+          disconnectedAt: null,
+          connected: true,
+          updatedAt: atValue,
+          event: { kind: 'reconnected', at: atValue, generation: eventGeneration, detail },
+        });
         return {
           accepted: true,
           reconnected: true,
           devSessionId: session.devSessionId,
           roundId: round.roundId,
-          generation: round.generation,
+          generation,
         };
       }
       if (round.disconnectedAt !== null) {
-        round.disconnectedAt = null;
-        round.connected = true;
-        round.reconnects += 1;
-        appendEvent(round, { kind: 'reconnected', at: atValue, generation: eventGeneration, detail });
-        session.updatedAt = atValue;
-        this.#save();
+        this.#commitJournal({
+          t: 'state',
+          devSessionId: session.devSessionId,
+          roundId: round.roundId,
+          generation: round.generation,
+          reconnects: round.reconnects + 1,
+          disconnectedAt: null,
+          connected: true,
+          updatedAt: atValue,
+          event: { kind: 'reconnected', at: atValue, generation: eventGeneration, detail },
+        });
         return {
           accepted: true,
           reconnected: true,
@@ -713,23 +903,31 @@ export class PersistentSessionStore {
       };
     }
     if (state === 'reconnecting' || state === 'waiting-device' || state === 'error') {
-      if (generation > round.generation) round.generation = generation;
+      const nextGeneration = generation > round.generation ? generation : round.generation;
       let disconnected = false;
+      let event = null;
       if (round.disconnectedAt === null) {
-        round.disconnectedAt = atValue;
-        round.connected = false;
-        appendEvent(round, { kind: 'disconnected', at: atValue, generation: round.generation, detail });
         disconnected = true;
+        event = { kind: 'disconnected', at: atValue, generation: nextGeneration, detail };
       }
-      session.updatedAt = atValue;
-      this.#save();
+      this.#commitJournal({
+        t: 'state',
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        generation: nextGeneration,
+        reconnects: round.reconnects,
+        disconnectedAt: round.disconnectedAt === null ? atValue : round.disconnectedAt,
+        connected: false,
+        updatedAt: atValue,
+        event,
+      });
       return {
         accepted: true,
         disconnected,
         duplicate: !disconnected,
         devSessionId: session.devSessionId,
         roundId: round.roundId,
-        generation: round.generation,
+        generation: nextGeneration,
       };
     }
     return {
@@ -763,19 +961,17 @@ export class PersistentSessionStore {
       session = this.#sessions.get(devSessionId) ?? null;
       if (session === null) return { ok: false, reason: 'not-found', stale: true };
       if (typeof roundId === 'string' && roundId !== '') {
-        round = session.rounds.find((item) => item.roundId === roundId) ?? null;
+        const location = this.#roundById.get(roundId);
+        round = location !== undefined && location.devSessionId === session.devSessionId ? location.round : null;
       } else if (typeof runtimeSessionId === 'string' && runtimeSessionId !== '') {
-        round = [...session.rounds].reverse()
-          .find((item) => item.runtimeSessionId === runtimeSessionId && item.state === 'active') ?? null;
+        const location = this.#findActiveRound({ devSessionId: session.devSessionId, runtimeSessionId });
+        round = location === null ? null : location.round;
       }
     } else if (typeof roundId === 'string' && roundId !== '') {
-      for (const candidate of this.#sessions.values()) {
-        const match = candidate.rounds.find((item) => item.roundId === roundId);
-        if (match !== undefined) {
-          session = candidate;
-          round = match;
-          break;
-        }
+      const location = this.#roundById.get(roundId);
+      if (location !== undefined) {
+        session = this.#sessions.get(location.devSessionId) ?? null;
+        round = location.round;
       }
     } else if (typeof runtimeSessionId === 'string' && runtimeSessionId !== '') {
       const found = this.#findActiveRound({ runtimeSessionId });
@@ -813,28 +1009,31 @@ export class PersistentSessionStore {
         roundId: round.roundId,
       };
     }
-    round.state = 'closed';
-    round.closedAt = closedAt;
-    round.closeReason = reason;
-    round.disconnectedAt = null;
     const operatorInput = (actor === undefined && agent === undefined && kind === undefined && clientId === undefined)
       ? null
       : { actor, agent, kind, clientId };
-    if (operatorInput !== null) addOperator(round, operatorInput, 'close', closedAt);
-    appendEvent(round, {
-      kind: 'closed',
-      at: closedAt,
+    this.#commitJournal({
+      t: 'end',
+      devSessionId: session.devSessionId,
+      roundId: round.roundId,
+      closedAt,
+      closeReason: reason,
       generation: round.generation,
-      operator: cleanOperatorInput(operatorInput),
-      detail: reason === 'closed' ? null : reason,
+      operatorInput,
+      updatedAt: closedAt,
+      event: {
+        kind: 'closed',
+        at: closedAt,
+        generation: round.generation,
+        detail: reason === 'closed' ? null : reason,
+      },
     });
-    session.updatedAt = closedAt;
-    this.#save();
+    const finalRound = this.#roundById.get(round.roundId)?.round ?? round;
     return {
       ok: true,
       devSessionId: session.devSessionId,
       roundId: round.roundId,
-      round: clone(round),
+      round: clone(finalRound),
     };
   }
 
@@ -847,33 +1046,43 @@ export class PersistentSessionStore {
     let marked = 0;
     for (const entry of removed) {
       if (entry === null || typeof entry !== 'object' || typeof entry.directoryName !== 'string') continue;
-      for (const session of this.#sessions.values()) {
+      const roundIds = this.#roundsByArchiveDirectory.get(entry.directoryName);
+      if (roundIds === undefined) continue;
+      for (const roundId of [...roundIds]) {
+        const location = this.#roundById.get(roundId);
+        if (location === undefined) continue;
+        const session = this.#sessions.get(location.devSessionId);
+        if (session === undefined) continue;
         if (projectKey !== null && session.projectKey !== projectKey) continue;
-        for (const round of session.rounds) {
-          if (round.archive === null || round.archive.directoryName !== entry.directoryName) continue;
-          if (round.gaps.some((gap) => gap.reason === 'archive-pruned'
-            && gap.directoryName === entry.directoryName)) continue;
-          const pruneReason = typeof entry.reason === 'string' ? entry.reason : null;
-          round.gaps.push({
-            at: markedAt,
-            reason: 'archive-pruned',
-            detail: pruneReason,
-            pruneReason,
-            directoryName: entry.directoryName,
-          });
-          appendEvent(round, {
+        const round = location.round;
+        if (round.gaps.some((gap) => gap.reason === 'archive-pruned'
+          && gap.directoryName === entry.directoryName)) continue;
+        const pruneReason = typeof entry.reason === 'string' ? entry.reason : null;
+        const gap = {
+          at: markedAt,
+          reason: 'archive-pruned',
+          detail: pruneReason,
+          pruneReason,
+          directoryName: entry.directoryName,
+        };
+        this.#commitJournal({
+          t: 'gap',
+          devSessionId: session.devSessionId,
+          roundId: round.roundId,
+          updatedAt: markedAt,
+          gap,
+          event: {
             kind: 'gap',
             at: markedAt,
             generation: round.generation,
             detail: 'archive-pruned',
-            extra: { pruneReason, directoryName: entry.directoryName },
-          });
-          session.updatedAt = markedAt;
-          marked += 1;
-        }
+            pruneReason,
+            directoryName: entry.directoryName,
+          },
+        });
+        marked += 1;
       }
     }
-    if (marked > 0) this.#save();
     return marked;
   }
 
@@ -881,34 +1090,47 @@ export class PersistentSessionStore {
   markArchiveMissing({ devSessionId, roundId, reason = 'log-missing', at = undefined } = {}) {
     const session = this.#sessions.get(devSessionId);
     if (session === undefined) return false;
-    const round = session.rounds.find((item) => item.roundId === roundId);
-    if (round === undefined || round.archive === null) return false;
+    const location = this.#roundById.get(roundId);
+    if (location === undefined || location.devSessionId !== session.devSessionId) return false;
+    const round = location.round;
+    if (round.archive === null) return false;
     if (round.gaps.some((gap) => gap.reason === 'archive-pruned' || gap.reason === 'archive-missing')) return false;
     const markedAt = Number.isFinite(at) ? at : this.#now();
-    round.gaps.push({
+    const gap = {
       at: markedAt,
       reason: 'archive-missing',
       detail: reason,
       pruneReason: null,
       directoryName: round.archive.directoryName ?? null,
-    });
-    appendEvent(round, {
-      kind: 'gap',
-      at: markedAt,
-      generation: round.generation,
-      detail: 'archive-missing',
-      extra: {
+    };
+    this.#commitJournal({
+      t: 'gap',
+      devSessionId: session.devSessionId,
+      roundId: round.roundId,
+      updatedAt: markedAt,
+      gap,
+      event: {
+        kind: 'gap',
+        at: markedAt,
+        generation: round.generation,
+        detail: 'archive-missing',
         pruneReason: null,
         directoryName: round.archive.directoryName ?? null,
         errorCode: reason,
       },
     });
-    session.updatedAt = markedAt;
-    this.#save();
     return true;
   }
 
-  /* ─────────────────────────── 内部 ─────────────────────────── */
+  /** 维护入口：把当前内存快照原子写入主文件并清空增量日志（压缩）。 */
+  compact() {
+    if (this.#filePath === null) return false;
+    this.#writeSnapshot();
+    this.#truncateJournal();
+    return true;
+  }
+
+  /* ─────────────────────────── 内部：读/摘要/索引 ─────────────────────────── */
 
   #visible(session, scope) {
     if (scope === null || scope === undefined) return true;
@@ -935,167 +1157,646 @@ export class PersistentSessionStore {
     return [...ids].map((id) => this.#sessions.get(id)).filter((session) => session !== undefined);
   }
 
+  #objectTopicCount(projectKey, objectKey) {
+    return this.#objects.get(this.#objectMapKey(projectKey, objectKey))?.size ?? 1;
+  }
+
   #findDefault(projectKey, objectKey) {
     return this.#objectSessions(projectKey, objectKey).find((session) => session.isDefault === true);
   }
 
+  #activateRound(session, round) {
+    let ids = this.#activeBySession.get(session.devSessionId);
+    if (ids === undefined) {
+      ids = new Set();
+      this.#activeBySession.set(session.devSessionId, ids);
+    }
+    ids.add(round.roundId);
+    let runtimeIds = this.#activeByRuntime.get(round.runtimeSessionId);
+    if (runtimeIds === undefined) {
+      runtimeIds = new Set();
+      this.#activeByRuntime.set(round.runtimeSessionId, runtimeIds);
+    }
+    runtimeIds.add(round.roundId);
+  }
+
+  #deactivateRound(session, round) {
+    const ids = this.#activeBySession.get(session.devSessionId);
+    if (ids !== undefined) {
+      ids.delete(round.roundId);
+      if (ids.size === 0) this.#activeBySession.delete(session.devSessionId);
+    }
+    const runtimeIds = this.#activeByRuntime.get(round.runtimeSessionId);
+    if (runtimeIds !== undefined) {
+      runtimeIds.delete(round.roundId);
+      if (runtimeIds.size === 0) this.#activeByRuntime.delete(round.runtimeSessionId);
+    }
+  }
+
+  #indexRound(session, round) {
+    this.#roundById.set(round.roundId, { devSessionId: session.devSessionId, round });
+    const directoryName = round.archive?.directoryName;
+    if (typeof directoryName === 'string' && directoryName !== '') {
+      let ids = this.#roundsByArchiveDirectory.get(directoryName);
+      if (ids === undefined) {
+        ids = new Set();
+        this.#roundsByArchiveDirectory.set(directoryName, ids);
+      }
+      ids.add(round.roundId);
+    }
+    if (round.gaps.length > 0) {
+      let gapEntries = this.#gapsBySession.get(session.devSessionId);
+      if (gapEntries === undefined) {
+        gapEntries = [];
+        this.#gapsBySession.set(session.devSessionId, gapEntries);
+      }
+      for (const gap of round.gaps) gapEntries.push({ roundId: round.roundId, gap });
+    }
+    if (round.state === 'active') this.#activateRound(session, round);
+  }
+
   #findActiveRound({ devSessionId = null, runtimeSessionId = null, projectKey = null } = {}) {
+    if (typeof runtimeSessionId === 'string' && runtimeSessionId !== '') {
+      const ids = this.#activeByRuntime.get(runtimeSessionId);
+      if (ids === undefined) return null;
+      let found = null;
+      for (const roundId of ids) {
+        const location = this.#roundById.get(roundId);
+        if (location === undefined) continue;
+        if (typeof devSessionId === 'string' && devSessionId !== '' && location.devSessionId !== devSessionId) continue;
+        const session = this.#sessions.get(location.devSessionId);
+        if (session === undefined) continue;
+        if (projectKey !== null && session.projectKey !== projectKey) continue;
+        if (location.round.state !== 'active') continue;
+        found = { session, round: location.round };
+      }
+      return found;
+    }
     const candidates = typeof devSessionId === 'string' && devSessionId !== ''
       ? [this.#sessions.get(devSessionId)].filter((session) => session !== undefined)
       : [...this.#sessions.values()];
     for (const session of candidates) {
       if (projectKey !== null && session.projectKey !== projectKey) continue;
-      for (let index = session.rounds.length - 1; index >= 0; index -= 1) {
-        const round = session.rounds[index];
-        if (round.state !== 'active') continue;
-        if (typeof runtimeSessionId === 'string' && runtimeSessionId !== ''
-          && round.runtimeSessionId !== runtimeSessionId) continue;
-        return { session, round };
+      const ids = this.#activeBySession.get(session.devSessionId);
+      if (ids === undefined) continue;
+      let found = null;
+      for (const roundId of ids) {
+        const location = this.#roundById.get(roundId);
+        if (location === undefined || location.round.state !== 'active') continue;
+        found = { session, round: location.round };
       }
+      if (found !== null) return found;
     }
     return null;
   }
 
-  #createSessionRecord({
-    projectKey,
-    objectKey,
-    topicId,
-    topicName,
-    isDefault,
-    identityKind,
-    identityTrusted,
-    role,
-    targetDeviceId,
-    executionHostId,
-    display,
-    name,
-    at,
-  }) {
-    const devSessionId = derivePersistentSessionId(projectKey, objectKey, topicId);
-    const normalizedName = typeof name === 'string' && name.trim() !== ''
-      ? name.trim()
-      : (isDefault ? '默认会话' : (topicName ?? '未命名主题'));
-    const session = {
-      devSessionId,
-      projectKey,
-      objectKey,
-      topicId,
-      topicName: isDefault ? null : topicName,
-      isDefault: isDefault === true,
-      identityKind,
-      identityTrusted: identityTrusted !== false,
-      role: ROLES.includes(role) ? role : 'serial',
-      targetDeviceId: targetDeviceId ?? null,
-      executionHostId: executionHostId ?? null,
-      name: normalizedName,
-      display: display !== null && typeof display === 'object' ? { ...display } : {},
-      createdAt: at,
-      updatedAt: at,
-      lastDshSessionId: null,
-      rounds: [],
+  #metaOf(session) {
+    return {
+      devSessionId: session.devSessionId,
+      projectKey: session.projectKey,
+      objectKey: session.objectKey,
+      topicId: session.topicId,
+      topicName: session.isDefault === true ? null : (session.topicName ?? null),
+      isDefault: session.isDefault === true,
+      identityKind: session.identityKind,
+      identityTrusted: session.identityTrusted !== false,
+      role: session.role,
+      targetDeviceId: session.targetDeviceId ?? null,
+      executionHostId: session.executionHostId ?? null,
+      name: session.name,
+      display: session.display !== null && typeof session.display === 'object' ? { ...session.display } : {},
+      createdAt: session.createdAt,
+      updatedAt: session.updatedAt,
+      lastDshSessionId: session.lastDshSessionId ?? null,
+      gapCount: Number.isInteger(session.gapCount) ? session.gapCount : 0,
     };
-    this.#sessions.set(devSessionId, session);
-    this.#indexObject(session);
-    return session;
   }
 
-  #load() {
-    if (!existsSync(this.#filePath)) return;
-    let document;
-    try {
-      document = JSON.parse(readFileSync(this.#filePath, 'utf8'));
-    } catch {
-      // 损坏文件不覆盖读取流程：按空库启动；文件本身留待下次成功写入时原子替换。
-      return;
-    }
-    if (document === null || typeof document !== 'object') return;
-    const rawSessions = Array.isArray(document.sessions) ? document.sessions : [];
-    const version = Number.isInteger(document.version) ? document.version : 1;
-    let changed = version !== PERSISTENT_SESSIONS_VERSION;
-    const now = this.#now();
-    for (const raw of rawSessions) {
-      if (raw === null || typeof raw !== 'object'
-        || typeof raw.devSessionId !== 'string' || raw.devSessionId === '') {
-        changed = true;
-        continue;
-      }
-      if (this.#sessions.has(raw.devSessionId)) {
-        changed = true;
-        continue;
-      }
-      const projectKey = typeof raw.projectKey === 'string' && raw.projectKey.trim() !== ''
-        ? raw.projectKey.trim()
-        : null;
-      if (projectKey === null) {
-        changed = true;
-        continue;
-      }
-      const objectKey = typeof raw.objectKey === 'string' && raw.objectKey !== ''
-        ? raw.objectKey
-        : `legacy:${raw.devSessionId}`;
-      const role = ROLES.includes(raw.role) ? raw.role : 'serial';
-      const hasTopicFields = typeof raw.topicId === 'string';
-      let isDefault;
-      let topicId;
-      let topicName;
-      if (typeof raw.isDefault === 'boolean') {
-        isDefault = raw.isDefault;
-        topicId = typeof raw.topicId === 'string' && raw.topicId !== ''
-          ? raw.topicId
-          : (isDefault ? 'default' : `legacy:${raw.devSessionId}`);
-        topicName = isDefault ? null : (typeof raw.topicName === 'string' ? raw.topicName : (raw.name ?? null));
+  #sessionFromMeta(meta) {
+    const role = ROLES.includes(meta?.role) ? meta.role : 'serial';
+    const isDefault = meta?.isDefault === true;
+    return {
+      devSessionId: meta.devSessionId,
+      projectKey: meta.projectKey,
+      objectKey: meta.objectKey,
+      topicId: meta.topicId,
+      topicName: isDefault ? null : (meta.topicName ?? null),
+      isDefault,
+      identityKind: meta.identityKind,
+      identityTrusted: meta.identityTrusted !== false,
+      role,
+      targetDeviceId: meta.targetDeviceId ?? null,
+      executionHostId: meta.executionHostId ?? null,
+      name: typeof meta.name === 'string' && meta.name.trim() !== ''
+        ? meta.name.trim()
+        : (isDefault ? '默认会话' : (meta.topicName ?? '未命名主题')),
+      display: meta.display !== null && typeof meta.display === 'object' ? { ...meta.display } : {},
+      createdAt: Number.isFinite(meta.createdAt) ? meta.createdAt : 0,
+      updatedAt: Number.isFinite(meta.updatedAt) ? meta.updatedAt : (Number.isFinite(meta.createdAt) ? meta.createdAt : 0),
+      lastDshSessionId: typeof meta.lastDshSessionId === 'string' ? meta.lastDshSessionId : null,
+      gapCount: Number.isInteger(meta.gapCount) && meta.gapCount >= 0 ? meta.gapCount : 0,
+      rounds: [],
+    };
+  }
+
+  #applySessionMetaPatch(session, patch) {
+    if (patch === null || patch === undefined || typeof patch !== 'object') return;
+    for (const key of SESSION_META_KEYS) {
+      if (!Object.hasOwn(patch, key)) continue;
+      if (key === 'display') {
+        session.display = patch.display !== null && typeof patch.display === 'object' ? { ...patch.display } : {};
+      } else if (key === 'gapCount') {
+        session.gapCount = Number.isInteger(patch.gapCount) && patch.gapCount >= 0 ? patch.gapCount : session.gapCount;
+      } else if (key === 'isDefault') {
+        session.isDefault = patch.isDefault === true;
+      } else if (key === 'identityTrusted') {
+        session.identityTrusted = patch.identityTrusted !== false;
       } else {
-        const hasDefault = this.#findDefault(projectKey, objectKey) !== undefined;
-        isDefault = !hasDefault;
-        topicId = isDefault ? 'default' : `legacy:${raw.devSessionId}`;
-        topicName = isDefault
-          ? null
-          : (typeof raw.topicName === 'string' && raw.topicName !== '' ? raw.topicName : (typeof raw.name === 'string' ? raw.name : null));
+        session[key] = patch[key];
       }
-      if (!hasTopicFields) changed = true;
-      const sessionStub = {
-        devSessionId: raw.devSessionId,
-        role,
-        createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
-      };
-      const rounds = Array.isArray(raw.rounds)
-        ? raw.rounds.map((round) => normalizeRound(round, { session: sessionStub, projectKey, topicId }))
-        : [];
-      for (let index = 0; index < rounds.length; index += 1) {
-        if (!Number.isInteger(rounds[index].roundNumber) || rounds[index].roundNumber < 1) {
-          rounds[index].roundNumber = index + 1;
-          changed = true;
+    }
+  }
+
+  #cloneSessionBounded(session, roundLimit = CARD_ROUND_LIMIT) {
+    const limit = Number.isInteger(roundLimit) && roundLimit >= 0 ? roundLimit : CARD_ROUND_LIMIT;
+    const total = session.rounds.length;
+    const rounds = (limit === 0 ? [] : session.rounds.slice(-limit)).map((round) => clone(round));
+    return {
+      ...this.#metaOf(session),
+      roundCount: total,
+      roundsTruncated: total > rounds.length,
+      rounds,
+    };
+  }
+
+  #summary(session) {
+    const rounds = session.rounds;
+    const total = rounds.length;
+    const latestRound = total > 0 ? rounds[total - 1] : null;
+    const activeIds = this.#activeBySession.get(session.devSessionId);
+    const activeRounds = [];
+    if (activeIds !== undefined) {
+      for (const roundId of activeIds) {
+        const location = this.#roundById.get(roundId);
+        if (location !== undefined && location.round.state === 'active') activeRounds.push(location.round);
+      }
+    }
+    const boundedActive = activeRounds.slice(-CARD_RUN_ID_LIMIT);
+    const runIds = rounds.slice(-CARD_RUN_ID_LIMIT).map((round) => round.roundId);
+    const gapEntries = this.#gapsBySession.get(session.devSessionId) ?? [];
+    const gapCount = gapEntries.length;
+    const gaps = gapEntries.slice(-CARD_GAP_LIMIT).map(({ roundId, gap }) => ({ roundId, ...gap }));
+    const latestSummary = latestRound === null ? null : persistentRoundSummary(latestRound);
+    return {
+      ...this.#metaOf(session),
+      objectTopicCount: this.#objectTopicCount(session.projectKey, session.objectKey),
+      roundCount: total,
+      latestRoundId: latestSummary?.roundId ?? null,
+      latestRoundNumber: latestSummary?.roundNumber ?? total,
+      latest: latestSummary,
+      activeRoundId: boundedActive.length > 0 ? boundedActive[boundedActive.length - 1].roundId : null,
+      activeRoundIds: boundedActive.map((round) => round.roundId),
+      activeRounds: boundedActive.map((round) => persistentRoundSummary(round)),
+      runIds,
+      runIdsTruncated: total > runIds.length,
+      gaps,
+      gapsTruncated: gapCount > gaps.length,
+      gapCount,
+    };
+  }
+
+  /* ─────────────────────────── 内部：持久化（增量日志 + 原子快照） ─────────────────────────── */
+
+  #commitJournal(fields) {
+    const seq = this.#seq + 1;
+    const entry = { v: JOURNAL_VERSION, seq, ...fields };
+    if (this.#filePath !== null) this.#appendJournal(entry);
+    this.#seq = seq;
+    const applied = this.#applyJournalEntry(entry);
+    if (!applied) {
+      throw new PersistentSessionError('session/persistent-save-failed', '持久会话增量记录无法应用', {
+        cause: 'journal-apply-failed',
+        operation: fields.t,
+      });
+    }
+    if (this.#filePath !== null) {
+      if (!this.#fs.existsSync(this.#filePath)) {
+        try {
+          this.#writeSnapshot();
+          this.#truncateJournal();
+        } catch {
+          // 主快照尚未建立时仍以增量日志为准；下次启动会从日志恢复。
+        }
+      } else if (this.#journalBytes >= this.#compactThresholdBytes) {
+        try {
+          this.compact();
+        } catch {
+          // 压缩失败不丢增量日志；旧快照与日志仍可恢复，后续变更继续追加。
         }
       }
-      const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : now;
-      const session = {
-        devSessionId: raw.devSessionId,
-        projectKey,
-        objectKey,
-        topicId,
-        topicName: isDefault ? null : topicName,
-        isDefault,
-        identityKind: typeof raw.identityKind === 'string' && raw.identityKind !== ''
-          ? raw.identityKind
-          : (role === 'ssh' ? 'ssh-account' : 'serial-stable'),
-        identityTrusted: raw.identityTrusted !== false,
-        role,
-        targetDeviceId: raw.targetDeviceId ?? null,
-        executionHostId: raw.executionHostId ?? null,
-        name: typeof raw.name === 'string' && raw.name.trim() !== ''
-          ? raw.name.trim()
-          : (isDefault ? '默认会话' : (topicName ?? '未命名主题')),
-        display: raw.display !== null && typeof raw.display === 'object' ? { ...raw.display } : {},
-        createdAt,
-        updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt,
-        lastDshSessionId: typeof raw.lastDshSessionId === 'string' ? raw.lastDshSessionId : null,
-        rounds,
-      };
+    }
+    return entry;
+  }
+
+  #appendJournal(entry) {
+    const line = `${this.#journalNeedsSeparator ? '\n' : ''}${JSON.stringify(entry)}\n`;
+    const buffer = Buffer.from(line, 'utf8');
+    let fd = null;
+    try {
+      this.#fs.mkdirSync(dirname(this.#filePath), { recursive: true });
+      fd = this.#fs.openSync(this.#journalPath, 'a', 0o600);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const written = this.#fs.writeSync(fd, buffer, offset, buffer.length - offset, null);
+        if (!Number.isInteger(written) || written <= 0) throw new Error('short journal write');
+        offset += written;
+      }
+    } catch {
+      this.#journalNeedsSeparator = true;
+      throw new PersistentSessionError('session/persistent-save-failed', '持久会话增量日志写入失败', {
+        cause: 'journal-write-failed',
+        operation: entry.t,
+      });
+    } finally {
+      if (fd !== null) {
+        try {
+          this.#fs.closeSync(fd);
+        } catch {
+          // 关闭失败不影响已写入字节；下次启动按行校验恢复。
+        }
+      }
+    }
+    this.#journalBytes += buffer.length;
+    this.#journalNeedsSeparator = false;
+  }
+
+  #truncateJournal() {
+    if (this.#journalPath === null) return;
+    try {
+      if (this.#fs.existsSync(this.#journalPath)) this.#fs.unlinkSync(this.#journalPath);
+    } catch {
+      // 删不掉旧日志也安全：快照 seq 会跳过旧条目。
+    }
+    this.#journalBytes = 0;
+    this.#journalNeedsSeparator = false;
+  }
+
+  #renameSnapshotWithRetry(temporary, target) {
+    let lastError = null;
+    for (let attempt = 0; attempt < SNAPSHOT_RENAME_ATTEMPTS; attempt += 1) {
+      try {
+        this.#fs.renameSync(temporary, target);
+        return;
+      } catch (error) {
+        lastError = error;
+        if (attempt + 1 < SNAPSHOT_RENAME_ATTEMPTS) sleepSync(SNAPSHOT_RENAME_RETRY_MS);
+      }
+    }
+    throw lastError ?? new Error('rename failed');
+  }
+
+  /**
+   * 原子快照替换：临时文件 + 写盘 + fsync + 原子 rename。
+   * 失败只清理临时文件，绝不 unlink 唯一有效的旧主文件；旧版本继续可读。
+   */
+  #writeSnapshot() {
+    if (this.#filePath === null) return;
+    this.#fs.mkdirSync(dirname(this.#filePath), { recursive: true });
+    const document = {
+      version: PERSISTENT_SESSIONS_VERSION,
+      seq: this.#seq,
+      sessions: [...this.#sessions.values()],
+    };
+    const text = JSON.stringify(document, null, 2);
+    const buffer = Buffer.from(text, 'utf8');
+    const temporary = `${this.#filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
+    let fd = null;
+    try {
+      fd = this.#fs.openSync(temporary, 'wx', 0o600);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const written = this.#fs.writeSync(fd, buffer, offset, buffer.length - offset, null);
+        if (!Number.isInteger(written) || written <= 0) throw new Error('short snapshot write');
+        offset += written;
+      }
+      this.#fs.fsyncSync(fd);
+      this.#fs.closeSync(fd);
+      fd = null;
+      this.#renameSnapshotWithRetry(temporary, this.#filePath);
+    } catch (error) {
+      if (fd !== null) {
+        try {
+          this.#fs.closeSync(fd);
+        } catch {
+          // 临时句柄收尾失败不覆盖主错误。
+        }
+      }
+      try {
+        this.#fs.unlinkSync(temporary);
+      } catch {
+        // 临时文件可能未创建或已被清理；绝不触碰主文件。
+      }
+      throw error instanceof PersistentSessionError
+        ? error
+        : new PersistentSessionError('session/persistent-save-failed', '持久会话原子快照写入失败', {
+          cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
+        });
+    }
+  }
+
+  /* ─────────────────────────── 内部：日志应用（写入与重放同一路径） ─────────────────────────── */
+
+  #applyJournalEntry(entry) {
+    if (entry === null || typeof entry !== 'object' || typeof entry.t !== 'string') return false;
+    if (entry.t === 'topic') return this.#applyTopicEntry(entry);
+    if (entry.t === 'open') return this.#applyOpenEntry(entry);
+    if (entry.t === 'attach') return this.#applyAttachEntry(entry);
+    if (entry.t === 'state') return this.#applyStateEntry(entry);
+    if (entry.t === 'end') return this.#applyEndEntry(entry);
+    if (entry.t === 'gap') return this.#applyGapEntry(entry);
+    return false;
+  }
+
+  #applyTopicEntry(entry) {
+    if (typeof entry.devSessionId !== 'string' || entry.session === null || typeof entry.session !== 'object') return false;
+    if (this.#sessions.has(entry.devSessionId)) return false;
+    const session = this.#sessionFromMeta(entry.session);
+    if (session.devSessionId !== entry.devSessionId) return false;
+    this.#sessions.set(session.devSessionId, session);
+    this.#indexObject(session);
+    return true;
+  }
+
+  #applyOpenEntry(entry) {
+    const devSessionId = entry.devSessionId;
+    if (typeof devSessionId !== 'string' || devSessionId === '') return false;
+    let session = this.#sessions.get(devSessionId);
+    if (session === undefined) {
+      if (entry.session === null || typeof entry.session !== 'object') return false;
+      session = this.#sessionFromMeta(entry.session);
+      if (session.devSessionId !== devSessionId) return false;
       this.#sessions.set(session.devSessionId, session);
       this.#indexObject(session);
+    } else {
+      this.#applySessionMetaPatch(session, entry.session ?? entry.metaPatch);
+    }
+    if (entry.round === null || typeof entry.round !== 'object') return false;
+    if (typeof entry.round.roundId !== 'string' || this.#roundById.has(entry.round.roundId)) return false;
+    const round = normalizeRound(entry.round, {
+      session: { devSessionId: session.devSessionId, role: session.role, createdAt: session.createdAt },
+      projectKey: session.projectKey,
+      topicId: session.topicId,
+    });
+    round.devSessionId = session.devSessionId;
+    round.projectKey = session.projectKey;
+    round.topicId = session.topicId;
+    if (!Number.isInteger(round.roundNumber) || round.roundNumber < 1) {
+      round.roundNumber = session.rounds.length + 1;
+    }
+    session.rounds.push(round);
+    this.#indexRound(session, round);
+    return true;
+  }
+
+  #findRoundForEntry(entry) {
+    const location = this.#roundById.get(entry.roundId);
+    if (location === undefined || location.devSessionId !== entry.devSessionId) return null;
+    const session = this.#sessions.get(location.devSessionId);
+    if (session === undefined) return null;
+    return { session, round: location.round };
+  }
+
+  #applyAttachEntry(entry) {
+    const found = this.#findRoundForEntry(entry);
+    if (found === null) return false;
+    const { session, round } = found;
+    addOperator(round, entry.operator, entry.actionName ?? 'attached', entry.at);
+    const event = entry.event ?? {};
+    appendEvent(round, {
+      kind: typeof event.kind === 'string' ? event.kind : 'attached',
+      at: Number.isFinite(event.at) ? event.at : entry.at,
+      generation: Number.isInteger(event.generation) ? event.generation : round.generation,
+      operator: cleanOperatorInput(entry.operator),
+      detail: event.detail ?? null,
+    });
+    session.updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : entry.at;
+    return true;
+  }
+
+  #applyStateEntry(entry) {
+    const found = this.#findRoundForEntry(entry);
+    if (found === null) return false;
+    const { session, round } = found;
+    if (Number.isInteger(entry.generation)) round.generation = entry.generation;
+    if (Number.isInteger(entry.reconnects)) round.reconnects = entry.reconnects;
+    round.disconnectedAt = Number.isFinite(entry.disconnectedAt) ? entry.disconnectedAt : null;
+    round.connected = entry.connected === true;
+    if (entry.event !== null && entry.event !== undefined) {
+      appendEvent(round, {
+        kind: entry.event.kind,
+        at: entry.event.at,
+        generation: Number.isInteger(entry.event.generation) ? entry.event.generation : round.generation,
+        detail: entry.event.detail ?? null,
+      });
+    }
+    session.updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : round.generation;
+    return true;
+  }
+
+  #applyEndEntry(entry) {
+    const found = this.#findRoundForEntry(entry);
+    if (found === null) return false;
+    const { session, round } = found;
+    round.state = 'closed';
+    round.closedAt = entry.closedAt;
+    round.closeReason = entry.closeReason;
+    round.disconnectedAt = null;
+    if (Number.isInteger(entry.generation)) round.generation = entry.generation;
+    if (entry.operatorInput !== null && entry.operatorInput !== undefined) {
+      addOperator(round, entry.operatorInput, 'close', entry.closedAt);
+    }
+    const event = entry.event ?? {};
+    appendEvent(round, {
+      kind: typeof event.kind === 'string' ? event.kind : 'closed',
+      at: Number.isFinite(event.at) ? event.at : entry.closedAt,
+      generation: Number.isInteger(event.generation) ? event.generation : round.generation,
+      operator: cleanOperatorInput(entry.operatorInput),
+      detail: event.detail ?? null,
+    });
+    session.updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : entry.closedAt;
+    this.#deactivateRound(session, round);
+    return true;
+  }
+
+  #applyGapEntry(entry) {
+    const found = this.#findRoundForEntry(entry);
+    if (found === null) return false;
+    const { session, round } = found;
+    if (entry.gap !== null && typeof entry.gap === 'object') {
+      round.gaps.push({ ...entry.gap });
+      let gapEntries = this.#gapsBySession.get(session.devSessionId);
+      if (gapEntries === undefined) {
+        gapEntries = [];
+        this.#gapsBySession.set(session.devSessionId, gapEntries);
+      }
+      gapEntries.push({ roundId: round.roundId, gap: { ...entry.gap } });
+    }
+    const event = entry.event ?? {};
+    const { kind, at, generation, detail, ...extra } = event;
+    appendEvent(round, {
+      kind: typeof kind === 'string' ? kind : 'gap',
+      at: Number.isFinite(at) ? at : entry.updatedAt,
+      generation: Number.isInteger(generation) ? generation : round.generation,
+      detail: detail ?? null,
+      extra,
+    });
+    session.updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : (Number.isFinite(at) ? at : this.#now());
+    session.gapCount = (Number.isInteger(session.gapCount) ? session.gapCount : 0) + 1;
+    return true;
+  }
+
+  /* ─────────────────────────── 内部：加载/迁移 ─────────────────────────── */
+
+  #load() {
+    let changed = false;
+    let baseSeq = 0;
+    let snapshotLoaded = false;
+    if (this.#fs.existsSync(this.#filePath)) {
+      let document = null;
+      try {
+        document = JSON.parse(this.#fs.readFileSync(this.#filePath, 'utf8'));
+      } catch {
+        // 损坏文件不覆盖读取流程：按空库启动；文件本身留待下次成功写入时原子替换。
+        document = null;
+      }
+      if (document !== null && typeof document === 'object') {
+        snapshotLoaded = true;
+        baseSeq = Number.isInteger(document.seq) && document.seq >= 0 ? document.seq : 0;
+        const rawSessions = Array.isArray(document.sessions) ? document.sessions : [];
+        const version = Number.isInteger(document.version) ? document.version : 1;
+        changed = version !== PERSISTENT_SESSIONS_VERSION;
+        const now = this.#now();
+        for (const raw of rawSessions) {
+          if (raw === null || typeof raw !== 'object'
+            || typeof raw.devSessionId !== 'string' || raw.devSessionId === '') {
+            changed = true;
+            continue;
+          }
+          if (this.#sessions.has(raw.devSessionId)) {
+            changed = true;
+            continue;
+          }
+          const projectKey = typeof raw.projectKey === 'string' && raw.projectKey.trim() !== ''
+            ? raw.projectKey.trim()
+            : null;
+          if (projectKey === null) {
+            changed = true;
+            continue;
+          }
+          const objectKey = typeof raw.objectKey === 'string' && raw.objectKey !== ''
+            ? raw.objectKey
+            : `legacy:${raw.devSessionId}`;
+          const role = ROLES.includes(raw.role) ? raw.role : 'serial';
+          const hasTopicFields = typeof raw.topicId === 'string';
+          let isDefault;
+          let topicId;
+          let topicName;
+          if (typeof raw.isDefault === 'boolean') {
+            isDefault = raw.isDefault;
+            topicId = typeof raw.topicId === 'string' && raw.topicId !== ''
+              ? raw.topicId
+              : (isDefault ? 'default' : `legacy:${raw.devSessionId}`);
+            topicName = isDefault ? null : (typeof raw.topicName === 'string' ? raw.topicName : (raw.name ?? null));
+          } else {
+            const hasDefault = this.#findDefault(projectKey, objectKey) !== undefined;
+            isDefault = !hasDefault;
+            topicId = isDefault ? 'default' : `legacy:${raw.devSessionId}`;
+            topicName = isDefault
+              ? null
+              : (typeof raw.topicName === 'string' && raw.topicName !== '' ? raw.topicName : (typeof raw.name === 'string' ? raw.name : null));
+          }
+          if (!hasTopicFields) changed = true;
+          const sessionStub = {
+            devSessionId: raw.devSessionId,
+            role,
+            createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
+          };
+          const rounds = Array.isArray(raw.rounds)
+            ? raw.rounds.map((round) => normalizeRound(round, { session: sessionStub, projectKey, topicId }))
+            : [];
+          for (let index = 0; index < rounds.length; index += 1) {
+            if (!Number.isInteger(rounds[index].roundNumber) || rounds[index].roundNumber < 1) {
+              rounds[index].roundNumber = index + 1;
+              changed = true;
+            }
+          }
+          const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : now;
+          const computedGapCount = rounds.reduce((sum, round) => sum + round.gaps.length, 0);
+          const gapCount = Number.isInteger(raw.gapCount) && raw.gapCount >= 0 ? raw.gapCount : computedGapCount;
+          if (!Number.isInteger(raw.gapCount)) changed = true;
+          const session = {
+            devSessionId: raw.devSessionId,
+            projectKey,
+            objectKey,
+            topicId,
+            topicName: isDefault ? null : topicName,
+            isDefault,
+            identityKind: typeof raw.identityKind === 'string' && raw.identityKind !== ''
+              ? raw.identityKind
+              : (role === 'ssh' ? 'ssh-account' : 'serial-stable'),
+            identityTrusted: raw.identityTrusted !== false,
+            role,
+            targetDeviceId: raw.targetDeviceId ?? null,
+            executionHostId: raw.executionHostId ?? null,
+            name: typeof raw.name === 'string' && raw.name.trim() !== ''
+              ? raw.name.trim()
+              : (isDefault ? '默认会话' : (topicName ?? '未命名主题')),
+            display: raw.display !== null && typeof raw.display === 'object' ? { ...raw.display } : {},
+            createdAt,
+            updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt,
+            lastDshSessionId: typeof raw.lastDshSessionId === 'string' ? raw.lastDshSessionId : null,
+            gapCount,
+            rounds,
+          };
+          this.#sessions.set(session.devSessionId, session);
+          this.#indexObject(session);
+          for (const round of session.rounds) this.#indexRound(session, round);
+        }
+      }
     }
 
+    // 增量日志重放：seq <= 快照 seq 的旧条目一律跳过（快照已包含），坏行/半行忽略。
+    let maxSeq = baseSeq;
+    if (this.#journalPath !== null && this.#fs.existsSync(this.#journalPath)) {
+      let text = null;
+      try {
+        text = this.#fs.readFileSync(this.#journalPath, 'utf8');
+      } catch {
+        text = null;
+      }
+      if (typeof text === 'string') {
+        this.#journalBytes = Buffer.byteLength(text, 'utf8');
+        this.#journalNeedsSeparator = text.length > 0 && !text.endsWith('\n');
+        for (const rawLine of text.split('\n')) {
+          const line = rawLine.trim();
+          if (line === '') continue;
+          let entry;
+          try {
+            entry = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (entry === null || typeof entry !== 'object') continue;
+          if (entry.v !== JOURNAL_VERSION || !Number.isInteger(entry.seq) || entry.seq <= maxSeq) continue;
+          this.#applyJournalEntry(entry);
+          maxSeq = entry.seq;
+        }
+      }
+    }
+    this.#seq = maxSeq;
+
     // Host 重启：所有未完成轮次标 interrupted（只补一次事件），历史摘要保留。
+    const now = this.#now();
     for (const session of this.#sessions.values()) {
       for (const round of session.rounds) {
         if (round.state !== 'active') continue;
@@ -1110,31 +1811,18 @@ export class PersistentSessionStore {
           detail: 'host-restart',
         });
         session.updatedAt = Math.max(session.updatedAt, now);
+        this.#deactivateRound(session, round);
         changed = true;
       }
     }
-    if (changed) this.#save();
-  }
-
-  #save() {
-    if (this.#filePath === null) return;
-    mkdirSync(dirname(this.#filePath), { recursive: true });
-    const document = {
-      version: PERSISTENT_SESSIONS_VERSION,
-      sessions: [...this.#sessions.values()],
-    };
-    const text = JSON.stringify(document, null, 2);
-    const temporary = `${this.#filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
-    writeFileSync(temporary, text, 'utf8');
-    try {
-      renameSync(temporary, this.#filePath);
-    } catch {
+    if (changed && snapshotLoaded !== false) {
       try {
-        unlinkSync(this.#filePath);
+        this.#writeSnapshot();
+        this.#truncateJournal();
       } catch {
-        // 目标本来就不存在或已被移走。
+        // 迁移快照写入失败：保留主文件与增量日志（旧版本仍可读），下次启动重试迁移；
+        // 内存里保留已迁移状态继续服务，不因迁移落盘失败崩溃。
       }
-      renameSync(temporary, this.#filePath);
     }
   }
 }
