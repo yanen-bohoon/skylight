@@ -1,0 +1,735 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { ClientRegistry } from '../host/client-registry.js';
+import { createActionDispatcher } from '../host/actions.js';
+import { createHostLiveness } from '../host/host-liveness.js';
+import { createHostServer } from '../host/host-server.js';
+import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createDeviceService } from '../host/device-service.js';
+import { TOKEN_HEADER } from '../host/protocol.js';
+
+/**
+ * ADV-003 P2（独立于 item 204）：MCP 正常退出 / 本地令牌 LRU 淘汰后的 Host 回收。
+ *
+ * 修复前：MCP proxy 正常退出或本地 LRU 淘汰令牌时从不通知 Host，`/client/register` 留下的
+ * 注册记录（项目级令牌）和发现选择会随起停次数 / 项目数持续累积，只有显式 revoke 才回收；
+ * 本地 LRU 上限 32 只约束进程内缓存，管不住 Host 侧注册数。
+ *
+ * 修复后：proxy 在 dispose 与 LRU 淘汰时用自己持有的项目级令牌调用 `POST /client/revoke`
+ *（可信注册生命周期），Host 经唯一授权点注销并通知两个既有观察者：debug 服务回收该
+ * clientId 的发现选择（保留 discoveryEpoch 与换板身份复核），liveness 只清该 clientId 的
+ * 占用条目；其他活跃客户端（含同 pid 的其他项目令牌）与在途操作不受影响。
+ *
+ * 全程离线：临时 homedir / 临时 Host / 假探针，不接真机、不触碰已安装 Host。
+ * 旧代码基线（无 `/client/revoke`）下两个用例均红：
+ *   - 用例 1：`POST /client/revoke` 404，注册记录/发现选择不回收；
+ *   - 用例 2：正常退出后令牌仍被 Host 接受（200），LRU 淘汰 4 把后占用仍是 38（36+1+1 残留）。
+ */
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HOST_DIRECTORY = 'skylight';
+const TOKEN_LENGTH = 43;
+
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** 独立临时目录：同时当 SKYLIGHT_HOME、HOME、TMPDIR，和真实桌面端零共享。 */
+async function tempHome(t, label) {
+  const home = await mkdtemp(path.join(tmpdir(), `adv003-${label}-`));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  return home;
+}
+
+function isolatedEnv(home) {
+  return {
+    ...process.env,
+    SKYLIGHT_HOME: home,
+    HOME: home,
+    USERPROFILE: home,
+    TMPDIR: home,
+    TEMP: home,
+    TMP: home,
+    IO_WORKBENCH_SHELL_SPAWN: 'never',
+  };
+}
+
+function waitExit(child, timeoutMs = 15_000) {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve({ code: child.exitCode, signal: child.signalCode });
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`子进程 ${timeoutMs}ms 内没有退出`)), timeoutMs);
+    child.once('exit', (code, signal) => {
+      clearTimeout(timer);
+      resolve({ code, signal });
+    });
+  });
+}
+
+async function waitFor(check, { label, timeoutMs = 10_000, intervalMs = 30, tail = () => '' }) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let value = null;
+    try {
+      value = await check();
+    } catch {
+      value = null;
+    }
+    if (value !== null && value !== undefined) return value;
+    if (Date.now() >= deadline) {
+      const stderr = tail();
+      throw new Error(`${label} 超时（${timeoutMs}ms）${stderr === '' ? '' : `\n子进程 stderr 尾部：\n${stderr}`}`);
+    }
+    await sleep(intervalMs);
+  }
+}
+
+/** 发现目录里那份 `host-<pid>-<token8>.json`；半截文件/目录还没建都算"还没有"。 */
+async function discoveryIn(home) {
+  const directory = path.join(home, HOST_DIRECTORY);
+  let names;
+  try {
+    names = await readdir(directory);
+  } catch {
+    return null;
+  }
+  const name = names.find((entry) => /^host-\d+-[0-9a-z]+\.json$/.test(entry));
+  if (name === undefined) return null;
+  try {
+    const parsed = JSON.parse(await readFile(path.join(directory, name), 'utf8'));
+    return parsed !== null && typeof parsed === 'object' && typeof parsed.url === 'string'
+      ? { file: path.join(directory, name), ...parsed }
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function jsonLines(stream) {
+  const queue = [];
+  const waiters = [];
+  const rl = createInterface({ input: stream, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    if (line.trim() === '') return;
+    let value;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const waiter = waiters.shift();
+    if (waiter === undefined) queue.push(value);
+    else waiter(value);
+  });
+  return {
+    next(timeoutMs = 20_000) {
+      if (queue.length > 0) return Promise.resolve(queue.shift());
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`等待代理应答超时（${timeoutMs}ms）`)), timeoutMs);
+        waiters.push((value) => {
+          clearTimeout(timer);
+          resolve(value);
+        });
+      });
+    },
+  };
+}
+
+function startHost(t, home) {
+  const child = spawn(process.execPath, [path.join(ROOT, 'app/main.mjs'), '--shell=never'], {
+    cwd: ROOT,
+    env: isolatedEnv(home),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-8000); });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  return { child, tail: () => stderr };
+}
+
+function startProxy(t, { url, rootToken, hostPid, env }) {
+  const child = spawn(
+    process.execPath,
+    ['mcp/proxy.mjs', '--url', url, '--root-token', rootToken, '--pid', String(hostPid)],
+    { cwd: ROOT, env, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true },
+  );
+  let stderr = '';
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-8000); });
+  t.after(() => {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  });
+  const lines = jsonLines(child.stdout);
+  let nextId = 0;
+  async function call(name, args) {
+    nextId += 1;
+    const id = nextId;
+    child.stdin.write(`${JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    })}\n`);
+    const answer = await lines.next(20_000);
+    assert.equal(answer.id, id, `代理应答号不匹配：${JSON.stringify(answer)}`);
+    assert.equal(answer.error, undefined, `代理回了 JSON-RPC 错误：${JSON.stringify(answer.error)}`);
+    return {
+      result: answer.result,
+      payload: JSON.parse(answer.result.content[0].text),
+    };
+  }
+  return { child, call, tail: () => stderr };
+}
+
+/** 主机侧真实 HTTP：root 调 /rpc，或用项目级令牌直接调 /mcp（验证令牌是否仍被接受）。 */
+async function hostRpc(url, token, body) {
+  const response = await fetch(`${url}/rpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(5000),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
+async function hostMcp(url, token, name, args, id = 1) {
+  const response = await fetch(`${url}/mcp`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: { name, arguments: args },
+    }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const text = await response.text();
+  let body = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = null;
+  }
+  const content = body?.result?.content;
+  let payload = null;
+  if (Array.isArray(content) && typeof content[0]?.text === 'string') {
+    try {
+      payload = JSON.parse(content[0].text);
+    } catch {
+      payload = null;
+    }
+  }
+  return { status: response.status, body, payload };
+}
+
+async function hostOccupancy(url, rootToken) {
+  const status = await hostRpc(url, rootToken, {
+    action: 'host.status',
+    params: {},
+    client: { kind: 'shell' },
+  });
+  assert.equal(status.status, 200, `host.status 应回 200：${JSON.stringify(status.body)}`);
+  assert.equal(status.body.ok, true, `host.status 应 ok：${JSON.stringify(status.body)}`);
+  const occupancy = status.body.value?.host?.occupancy;
+  assert.ok(occupancy !== null && typeof occupancy === 'object', `host.status 缺少 occupancy：${JSON.stringify(status.body)}`);
+  return occupancy;
+}
+
+/** 记录型转发器：放在真 proxy 与真 Host 之间，捕获注册令牌 / 注销请求，不改变协议行为。 */
+function createRecordingForwarder(upstreamUrl) {
+  const records = {
+    registrations: [],
+    revocations: [],
+    revocationsByToken: new Map(),
+  };
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const raw = Buffer.concat(chunks);
+    const headers = {};
+    for (const [name, value] of Object.entries(request.headers)) {
+      if (name === 'host' || name === 'connection' || name === 'content-length') continue;
+      if (typeof value === 'string') headers[name] = value;
+    }
+    let upstream;
+    try {
+      upstream = await fetch(`${upstreamUrl}${request.url}`, {
+        method: request.method,
+        headers,
+        body: raw.length > 0 ? raw : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      response.writeHead(502, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ok: false, error: { code: 'test/forwarder', message: String(error) } }));
+      return;
+    }
+    const answer = Buffer.from(await upstream.arrayBuffer());
+    let parsed = null;
+    try {
+      parsed = JSON.parse(answer.toString('utf8'));
+    } catch {
+      parsed = null;
+    }
+    if (request.url === '/client/register' && upstream.status === 200 && typeof parsed?.token === 'string') {
+      let project = null;
+      try {
+        const requestBody = JSON.parse(raw.toString('utf8'));
+        project = requestBody?.project ?? requestBody?.projectKey ?? null;
+      } catch {
+        project = null;
+      }
+      records.registrations.push({ token: parsed.token, clientId: parsed.clientId, project });
+    }
+    if (request.url === '/client/revoke') {
+      const token = request.headers[TOKEN_HEADER];
+      const entry = { token, status: upstream.status, body: parsed };
+      records.revocations.push(entry);
+      if (typeof token === 'string') records.revocationsByToken.set(token, entry);
+    }
+    response.writeHead(upstream.status, {
+      'content-type': upstream.headers.get('content-type') ?? 'application/json',
+    });
+    response.end(answer);
+  });
+  return {
+    records,
+    async listen() {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      return `http://127.0.0.1:${server.address().port}`;
+    },
+    async close() {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    },
+  };
+}
+
+/* ───────────────── 用例 1：进程内真 HTTP Host（可信注销生命周期 / 发现选择 / 身份复核） ───────────────── */
+
+const FIXED_T0 = 1_760_000_000_000;
+const MAC_OLD = 'CC:68:C7:8D:B4:0C';
+const MAC_NEW = 'DD:68:C7:8D:B4:1D';
+
+test('ADV-003: 项目令牌自注销回收发现选择与占用，存活选择/在途操作/换板身份复核不受影响', async (t) => {
+  // 不先注册 rm：debugTools.dispose() 会回写台账，必须 close/dispose 完再删临时目录。
+  const home = await mkdtemp(path.join(tmpdir(), 'adv003-lifecycle-'));
+  const rootToken = Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 17 + 11) & 0xff)).toString('base64url');
+  assert.equal(rootToken.length, TOKEN_LENGTH);
+
+  const clients = new ClientRegistry({ rootToken, now: () => FIXED_T0 });
+  // 进程永远"活着"：占用只能靠可信 clientId 注销回收，不能靠 pid 探活误判绿灯。
+  const liveness = createHostLiveness({ isProcessAlive: () => true, now: () => FIXED_T0 });
+  const devices = createDeviceService({ now: () => FIXED_T0 });
+  let currentProbe = {
+    probeRef: 'usb-serial:COM20',
+    kind: 'usb-serial-function',
+    locator: 'COM20',
+    mac: MAC_OLD,
+    serialNumber: MAC_OLD,
+    present: true,
+    recognized: true,
+  };
+  let enumerateGate = null;
+  let enumerateEntered = null;
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    clientRegistry: clients,
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    now: () => FIXED_T0,
+    enumerateProbes: async () => {
+      if (typeof enumerateEntered === 'function') enumerateEntered();
+      if (enumerateGate !== null) await enumerateGate;
+      return [{ ...currentProbe }];
+    },
+    adapterFactory: () => {
+      throw new Error('adapter factory must not be reached for identity-changed probes');
+    },
+  });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { devices, debugTools },
+    now: () => FIXED_T0,
+  });
+  const server = createHostServer({
+    dispatcher,
+    clientRegistry: clients,
+    liveness,
+    now: () => FIXED_T0,
+    version: '0.0.0-adv003',
+    log: () => {},
+  });
+  const port = await server.listen();
+  t.after(async () => {
+    await server.close();
+    await debugTools.dispose().catch(() => {});
+    await rm(home, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${port}`;
+  const project = 'adv003-project';
+
+  const register = async (agent) => {
+    const response = await fetch(`${base}/client/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [TOKEN_HEADER]: rootToken },
+      body: JSON.stringify({ kind: 'mcp', projectKey: project, agent, pid: 4242 }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const body = await response.json();
+    assert.equal(response.status, 200, `注册失败：${JSON.stringify(body)}`);
+    assert.equal(typeof body.token, 'string');
+    assert.equal(body.token.length, TOKEN_LENGTH);
+    assert.ok(Number.isInteger(body.clientId));
+    return body;
+  };
+  const revoke = async (token) => {
+    const response = await fetch(`${base}/client/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', [TOKEN_HEADER]: token },
+      body: '{}',
+      signal: AbortSignal.timeout(5000),
+    });
+    return { status: response.status, body: await response.json() };
+  };
+  const probes = async (token) => {
+    const called = await hostMcp(base, token, 'debug_session', { project, action: 'probes' });
+    assert.equal(called.status, 200, `probes 应回 200：${JSON.stringify(called.body)}`);
+    assert.ok(called.payload !== null, `probes 回包不是 JSON：${JSON.stringify(called.body)}`);
+    return called.payload;
+  };
+  const open = async (token, requestId, deviceRef) => {
+    const called = await hostMcp(base, token, 'debug_session', {
+      project,
+      action: 'open',
+      requestId,
+      deviceRef,
+      probeRef: 'usb-serial:COM20',
+      profileRef: 'esp32s3',
+    });
+    assert.equal(called.status, 200, `open 应回 200：${JSON.stringify(called.body)}`);
+    assert.ok(called.payload !== null, `open 回包不是 JSON：${JSON.stringify(called.body)}`);
+    return called.payload;
+  };
+  const selections = () => debugTools.stats().discoveredSelections;
+  const occupancyClients = () => liveness.snapshot().clients;
+
+  // ① 端点鉴权边界：未知令牌 401；root token 不是项目级令牌，不得经此端点注销（400）。
+  const unknown = await revoke('not-a-real-token');
+  assert.equal(unknown.status, 401);
+  assert.equal(unknown.body.ok, false);
+  assert.equal(unknown.body.error.code, 'host/unauthorized');
+  const viaRoot = await revoke(rootToken);
+  assert.equal(viaRoot.status, 400);
+  assert.equal(viaRoot.body.ok, false);
+  assert.equal(viaRoot.body.error.code, 'session/validation-failed');
+  assert.equal(clients.scopeOf(rootToken).level, 'global', 'root token 不能被 /client/revoke 注销');
+
+  // ② 反复注册 → 发现（建立发现选择）→ 正常自注销：每次都必须回收干净，不随轮次累积。
+  const cycles = 8;
+  for (let cycle = 0; cycle < cycles; cycle += 1) {
+    const registered = await register(`agent-cycle-${cycle}`);
+    const probed = await probes(registered.token);
+    assert.equal(probed.ok, true, `cycle ${cycle} probes 失败：${JSON.stringify(probed)}`);
+    assert.equal(probed.enumeration.matched, 1);
+    assert.equal(probed.enumeration.authorized, 1);
+    assert.equal(selections(), 1, `cycle ${cycle}: 发现后应有 1 条选择`);
+    assert.equal(occupancyClients().length, 1, `cycle ${cycle}: 注册后应有 1 个占用客户端`);
+
+    const revoked = await revoke(registered.token);
+    assert.equal(revoked.status, 200, `cycle ${cycle} 注销失败：${JSON.stringify(revoked.body)}`);
+    assert.deepEqual(revoked.body, { ok: true, value: { revoked: true } });
+    assert.throws(() => clients.scopeOf(registered.token), (error) => error?.code === 'host/unauthorized');
+    assert.equal(selections(), 0, `cycle ${cycle}: 注销后不得滞留发现选择，实际 ${selections()}`);
+    assert.equal(occupancyClients().length, 0,
+      `cycle ${cycle}: 注销后不得滞留占用（进程探活恒真，只能来自可信 clientId 回收），实际 ${occupancyClients().length}`);
+
+    const afterRevoke = await hostMcp(base, registered.token, 'debug_session', { project, action: 'probes' });
+    assert.equal(afterRevoke.status, 401, '注销后的令牌必须被 /mcp 拒绝');
+    assert.equal(afterRevoke.body.error?.code, 'host/unauthorized');
+  }
+  const repeatedRevoke = await revoke(rootToken);
+  assert.equal(repeatedRevoke.status, 400);
+
+  // ③ 存活客户端 + 其他客户端在途操作：注销 C 只清 C 的选择与占用，不误伤 A（存活选择）与 B（在途枚举）。
+  const liveA = await register('agent-live-a');
+  const liveAProbed = await probes(liveA.token);
+  assert.equal(liveAProbed.ok, true, JSON.stringify(liveAProbed));
+  assert.equal(selections(), 1);
+
+  const otherC = await register('agent-other-c');
+  const otherCProbed = await probes(otherC.token);
+  assert.equal(otherCProbed.ok, true, JSON.stringify(otherCProbed));
+  assert.equal(selections(), 2);
+
+  let releaseGate;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  let enteredResolve;
+  const entered = new Promise((resolve) => { enteredResolve = resolve; });
+  enumerateEntered = enteredResolve;
+  enumerateGate = gate;
+  const liveB = await register('agent-live-b');
+  const inflightB = probes(liveB.token);
+  await entered;
+  liveness.operationBegin('adv003-op-b', { token: liveB.token, kind: 'mcp' });
+
+  const revokedC = await revoke(otherC.token);
+  assert.equal(revokedC.status, 200, JSON.stringify(revokedC.body));
+  assert.equal(revokedC.body.value.revoked, true);
+  assert.equal(selections(), 1, '注销 C 后只应保留 A 的选择，B 仍在飞尚未写入');
+  const duringClients = occupancyClients();
+  assert.equal(duringClients.length, 2, `应只剩 A、B 两个占用：${JSON.stringify(duringClients)}`);
+  assert.ok(duringClients.some((client) => client.activeOps === 1), 'B 的在途操作不得被注销 C 清掉');
+  assert.equal(duringClients.some((client) => client.clientId === otherC.clientId), false);
+
+  releaseGate();
+  enumerateEntered = null;
+  enumerateGate = null;
+  const liveBProbed = await inflightB;
+  assert.equal(liveBProbed.ok, true, `B 的在途枚举必须正常完成：${JSON.stringify(liveBProbed)}`);
+  assert.equal(liveBProbed.enumeration.matched, 1);
+  assert.equal(selections(), 2, 'A 与 B 的发现选择都必须保留');
+  liveness.operationEnd('adv003-op-b');
+  assert.equal(occupancyClients().length, 2, 'A、B 仍活跃');
+  assert.ok(clients.scopeOf(liveB.token).level === 'project');
+  assert.equal(await hostMcp(base, liveB.token, 'debug_session', { project, action: 'probes' }).then((r) => r.status), 200);
+
+  // ④ 换板身份复核仍生效：A 发现后探针物理身份变化，open 必须拒绝且不得回退。
+  currentProbe = { ...currentProbe, mac: MAC_NEW, serialNumber: MAC_NEW };
+  const rejected = await open(liveA.token, 'adv003-identity', `esp32s3:${MAC_NEW}`);
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.error?.details?.reason, 'probe-identity-changed');
+  assert.equal(selections(), 2, '身份复核拒绝后存活选择仍保留，不得被误清');
+
+  // ⑤ 回查成本量化：连续 miss 回扫只扫存活条目（A、B 共 2 条），不随历史注销轮次线性增长。
+  const before = debugTools.stats().discoveryLookup;
+  const lookups = 5;
+  for (let index = 0; index < lookups; index += 1) {
+    const miss = await open(liveA.token, `adv003-lookup-${index}`, `esp32s3:${MAC_NEW}`);
+    assert.equal(miss.error?.details?.reason, 'probe-identity-changed');
+  }
+  const after = debugTools.stats().discoveryLookup;
+  const deltaLookups = after.lookups - before.lookups;
+  const deltaScanned = after.scannedEntries - before.scannedEntries;
+  assert.ok(deltaLookups >= lookups, `应发生容量回查：${deltaLookups}`);
+  const scansPerLookup = deltaScanned / deltaLookups;
+  t.diagnostic(`ADV-003 in-process cycles=${cycles} discoveredSelections=${selections()}`
+    + ` lookups=${deltaLookups} scannedEntries=${deltaScanned} scansPerLookup=${scansPerLookup.toFixed(2)}`);
+  assert.ok(scansPerLookup <= 4, `回查扫描成本 ${scansPerLookup.toFixed(2)} 超过预算 4 条目/次`);
+
+  // ⑥ 收尾：存活客户端正常自注销后选择与占用都归零。
+  assert.equal((await revoke(liveA.token)).body.value.revoked, true);
+  assert.equal(selections(), 1);
+  assert.equal(occupancyClients().length, 1);
+  assert.equal((await revoke(liveB.token)).body.value.revoked, true);
+  assert.equal(selections(), 0);
+  assert.equal(occupancyClients().length, 0);
+});
+
+/* ───────────────── 用例 2：真隔离 Host + 真 MCP proxy 进程（正常退出 / LRU 淘汰） ───────────────── */
+
+test('ADV-003: 真隔离 Host 与真 MCP proxy——正常退出与令牌 LRU 淘汰按可信注销回收，其他代理不受影响', { timeout: 90_000 }, async (t) => {
+  const home = await tempHome(t, 'e2e');
+  const host = startHost(t, home);
+  const discovery = await waitFor(() => discoveryIn(home), { label: '隔离 Host 发现文件', tail: host.tail });
+  assert.equal(discovery.pid, host.child.pid);
+  const health = await fetch(`${discovery.url}/health`, { signal: AbortSignal.timeout(2000) });
+  assert.equal(health.status, 200);
+  const forwarder = createRecordingForwarder(discovery.url);
+  const forwarderUrl = await forwarder.listen();
+  t.after(async () => {
+    await forwarder.close();
+    try {
+      host.child.kill('SIGKILL');
+    } catch {
+      // 已经退了。
+    }
+  });
+  const env = isolatedEnv(home);
+  const direct = (token, project) => hostMcp(discovery.url, token, 'serial_list', { project });
+
+  // ① 反复起停（正常 stdin EOF → dispose）：每轮注册的令牌必须被 Host 注销，占用回到 0。
+  const exitCycles = 3;
+  for (let cycle = 0; cycle < exitCycles; cycle += 1) {
+    const project = `adv003-exit-${cycle}`;
+    const before = forwarder.records.registrations.length;
+    const proxy = startProxy(t, {
+      url: forwarderUrl,
+      rootToken: discovery.token,
+      hostPid: host.child.pid,
+      env,
+    });
+    const called = await proxy.call('serial_list', { project });
+    assert.equal(called.payload.ok, true, `cycle ${cycle} 代理调用失败：${JSON.stringify(called.payload)}`);
+    assert.equal(forwarder.records.registrations.length, before + 1);
+    const registered = forwarder.records.registrations[before];
+    assert.equal(registered.project, project);
+    assert.equal(registered.token.length, TOKEN_LENGTH);
+    const beforeExit = await direct(registered.token, project);
+    assert.equal(beforeExit.status, 200, '退出前令牌应仍有效');
+
+    proxy.child.stdin.end();
+    const exited = await waitExit(proxy.child);
+    assert.equal(exited.signal, null, `代理应自然退出；stderr：\n${proxy.tail()}`);
+    assert.equal(exited.code, 0, `代理正常退出码应为 0；stderr：\n${proxy.tail()}`);
+
+    const revocation = forwarder.records.revocationsByToken.get(registered.token);
+    assert.ok(revocation !== undefined, `cycle ${cycle}: 正常退出必须调用 /client/revoke`);
+    assert.equal(revocation.status, 200);
+    assert.deepEqual(revocation.body, { ok: true, value: { revoked: true } });
+    const afterExit = await direct(registered.token, project);
+    assert.equal(afterExit.status, 401, `cycle ${cycle}: 正常退出后令牌必须失效，实际 ${afterExit.status}`);
+    assert.equal(afterExit.body.error?.code, 'host/unauthorized');
+    await waitFor(async () => ((await hostOccupancy(discovery.url, discovery.token)).clients.length === 0 ? true : null), {
+      label: `cycle ${cycle} 退出后占用归零`,
+      tail: host.tail,
+    });
+  }
+
+  // ② 存活代理 B：A 连续 36 个项目触发本地 LRU（上限 32）淘汰 4 把旧令牌，B 全程不受影响。
+  const liveProjectB = 'adv003-live-b';
+  const beforeB = forwarder.records.registrations.length;
+  const proxyB = startProxy(t, {
+    url: forwarderUrl,
+    rootToken: discovery.token,
+    hostPid: host.child.pid,
+    env,
+  });
+  const calledB = await proxyB.call('serial_list', { project: liveProjectB });
+  assert.equal(calledB.payload.ok, true, JSON.stringify(calledB.payload));
+  assert.equal(forwarder.records.registrations.length, beforeB + 1);
+  const regB = forwarder.records.registrations[beforeB];
+
+  const beforeA = forwarder.records.registrations.length;
+  const proxyA = startProxy(t, {
+    url: forwarderUrl,
+    rootToken: discovery.token,
+    hostPid: host.child.pid,
+    env,
+  });
+  const projects = 36;
+  const lruLimit = 32;
+  for (let index = 0; index < projects; index += 1) {
+    const project = `adv003-lru-${index}`;
+    const called = await proxyA.call('serial_list', { project });
+    assert.equal(called.payload.ok, true, `project ${index} 调用失败：${JSON.stringify(called.payload)}`);
+    assert.equal(forwarder.records.registrations.length, beforeA + index + 1);
+    assert.equal(forwarder.records.registrations[beforeA + index].project, project);
+  }
+  const registeredA = forwarder.records.registrations.slice(beforeA, beforeA + projects);
+  assert.equal(new Set(registeredA.map((entry) => entry.token)).size, projects, '每个项目应各自注册一把令牌');
+  assert.equal(new Set(registeredA.map((entry) => entry.clientId)).size, projects);
+  assert.equal(registeredA.every((entry) => entry.token.length === TOKEN_LENGTH), true);
+  const evicted = registeredA.slice(0, projects - lruLimit);
+  const kept = registeredA.slice(projects - lruLimit);
+
+  await waitFor(() => (evicted.every((entry) => forwarder.records.revocationsByToken.get(entry.token)?.body?.ok === true)
+    ? true
+    : null), { label: 'LRU 淘汰令牌注销', tail: proxyA.tail });
+  for (const entry of evicted) {
+    const revocation = forwarder.records.revocationsByToken.get(entry.token);
+    assert.equal(revocation.status, 200);
+    assert.equal(revocation.body.value.revoked, true);
+    const rejected = await direct(entry.token, entry.project);
+    assert.equal(rejected.status, 401, `LRU 淘汰的令牌必须失效（${entry.project}）`);
+  }
+  for (const entry of kept) {
+    const accepted = await direct(entry.token, entry.project);
+    assert.equal(accepted.status, 200, `仍在 LRU 缓存内的令牌必须有效（${entry.project}）`);
+    assert.equal(accepted.payload?.ok, true);
+  }
+
+  // B 的令牌、调用与占用条目不因 A 的淘汰被误清，且 B 在 A 淘汰后仍可继续调用。
+  assert.equal(forwarder.records.revocationsByToken.has(regB.token), false, '不得注销其他活跃代理的令牌');
+  const acceptedB = await direct(regB.token, liveProjectB);
+  assert.equal(acceptedB.status, 200);
+  assert.equal(acceptedB.payload?.ok, true);
+  const calledBAgain = await proxyB.call('serial_list', { project: liveProjectB });
+  assert.equal(calledBAgain.payload.ok, true, JSON.stringify(calledBAgain.payload));
+  assert.equal(forwarder.records.registrations.length, beforeA + projects, 'B 应复用已缓存令牌，不重复注册');
+
+  // 占用量化：修复后只有 32（A 的 LRU 缓存）+ 1（B）= 33；修复前是 38（36+1 全滞留 + 死 pid 尚未巡检的 1）。
+  const occupancy = await hostOccupancy(discovery.url, discovery.token);
+  assert.equal(occupancy.clients.length, lruLimit + 1,
+    `占用应被 LRU 淘汰约束为 ${lruLimit + 1}，实际 ${occupancy.clients.length}：${JSON.stringify(occupancy.clients)}`);
+  assert.ok(occupancy.clients.every((client) => client.kind === 'mcp'));
+
+  // ③ A 正常退出：剩余 32 把令牌一并注销，B 仍有效；随后 B 退出，全部归零。
+  proxyA.child.stdin.end();
+  const exitedA = await waitExit(proxyA.child);
+  assert.equal(exitedA.signal, null, `代理 A 应自然退出；stderr：\n${proxyA.tail()}`);
+  assert.equal(exitedA.code, 0, `代理 A 退出码应为 0；stderr：\n${proxyA.tail()}`);
+  await waitFor(() => (kept.every((entry) => forwarder.records.revocationsByToken.get(entry.token)?.body?.ok === true)
+    ? true
+    : null), { label: 'A 退出后剩余令牌注销', tail: proxyA.tail });
+  for (const entry of [...evicted, ...kept]) {
+    const rejected = await direct(entry.token, entry.project);
+    assert.equal(rejected.status, 401, `A 退出后其全部令牌必须失效（${entry.project}）`);
+  }
+  assert.equal((await direct(regB.token, liveProjectB)).status, 200, 'A 退出不得注销 B 的令牌');
+  assert.equal((await proxyB.call('serial_list', { project: liveProjectB })).payload.ok, true);
+  await waitFor(async () => ((await hostOccupancy(discovery.url, discovery.token)).clients.length === 1 ? true : null), {
+    label: 'A 退出后只剩 B 占用',
+    tail: host.tail,
+  });
+
+  proxyB.child.stdin.end();
+  const exitedB = await waitExit(proxyB.child);
+  assert.equal(exitedB.signal, null, `代理 B 应自然退出；stderr：\n${proxyB.tail()}`);
+  assert.equal(exitedB.code, 0, `代理 B 退出码应为 0；stderr：\n${proxyB.tail()}`);
+  const revocationB = forwarder.records.revocationsByToken.get(regB.token);
+  assert.ok(revocationB !== undefined, 'B 正常退出必须注销自己的令牌');
+  assert.equal(revocationB.body.value.revoked, true);
+  assert.equal((await direct(regB.token, liveProjectB)).status, 401, 'B 退出后令牌必须失效');
+  await waitFor(async () => ((await hostOccupancy(discovery.url, discovery.token)).clients.length === 0 ? true : null), {
+    label: '全部退出后占用归零',
+    tail: host.tail,
+  });
+
+  // 全量核对：本次测试经代理注册的每一把令牌都有且仅有一次成功注销记录。
+  const allTokens = [
+    ...forwarder.records.registrations.map((entry) => entry.token),
+  ];
+  assert.equal(new Set(allTokens).size, allTokens.length, '每把令牌唯一');
+  assert.equal(allTokens.length, exitCycles + 1 + projects);
+  for (const token of allTokens) {
+    const revocation = forwarder.records.revocationsByToken.get(token);
+    assert.ok(revocation !== undefined, `令牌 ${token.slice(0, 8)}… 缺少注销记录`);
+    assert.equal(revocation.body?.value?.revoked, true);
+  }
+  t.diagnostic(`ADV-003 e2e exitCycles=${exitCycles} projects=${projects} lruLimit=${lruLimit}`
+    + ` registrations=${allTokens.length} revocations=${forwarder.records.revocations.length}`
+    + ` occupancyAfterLru=${lruLimit + 1}`);
+
+  // 关闭隔离 Host：全部客户端已注销，独占停止必须成功并自然退出 0。
+  const shutdown = await hostRpc(discovery.url, discovery.token, {
+    action: 'host.shutdown',
+    params: { reason: 'adv003-test' },
+    client: { kind: 'shell' },
+  });
+  assert.equal(shutdown.status, 200);
+  assert.equal(shutdown.body.ok, true, `隔离 Host 关闭失败：${JSON.stringify(shutdown.body)}`);
+  const hostExit = await waitExit(host.child);
+  assert.equal(hostExit.signal, null, `Host 应自然退出；stderr：\n${host.tail()}`);
+  assert.equal(hostExit.code, 0, `Host 退出码应为 0；stderr：\n${host.tail()}`);
+});

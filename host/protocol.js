@@ -39,6 +39,7 @@ export const ENDPOINTS = Object.freeze({
   HEALTH: '/health',
   RPC: '/rpc',
   CLIENT_REGISTER: '/client/register',
+  CLIENT_REVOKE: '/client/revoke',
   EVENTS: '/events',
   MCP: '/mcp',
 });

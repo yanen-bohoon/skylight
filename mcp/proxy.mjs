@@ -279,6 +279,48 @@ export function createHostLink({
   const tokenInFlight = new Map();
   /** 缓存代数：forget() 递增，旧代在飞注册完成后不得回填新缓存。 */
   let cacheEpoch = 0;
+  /**
+   * 释放一把不再使用的项目级令牌（本地 LRU 淘汰 / 正常退出）：best-effort 通知主机走
+   * 同一条可信注销路径回收注册、占用与发现选择；只注销这一把令牌，失败不抛不阻塞。
+   */
+  function releaseToken(url, token) {
+    if (typeof token !== 'string' || token === '' || typeof client?.revoke !== 'function') return Promise.resolve();
+    try {
+      return Promise.resolve(client.revoke({ url, token })).then(() => {}, () => {});
+    } catch {
+      return Promise.resolve();
+    }
+  }
+  /** 每把令牌的在飞请求数：被 LRU 淘汰但仍有请求在飞的令牌延后注销，不打断自己的在途操作。 */
+  const tokenUses = new Map();
+  /** 已淘汰、等在飞请求收尾后再注销的令牌 → 所属主机 URL。 */
+  const deferredRelease = new Map();
+  function beginTokenUse(token) {
+    if (typeof token !== 'string' || token === '') return;
+    tokenUses.set(token, (tokenUses.get(token) ?? 0) + 1);
+  }
+  function endTokenUse(token) {
+    if (typeof token !== 'string' || token === '') return;
+    const remaining = (tokenUses.get(token) ?? 0) - 1;
+    if (remaining > 0) {
+      tokenUses.set(token, remaining);
+      return;
+    }
+    tokenUses.delete(token);
+    if (deferredRelease.has(token)) {
+      const url = deferredRelease.get(token);
+      deferredRelease.delete(token);
+      void releaseToken(url, token);
+    }
+  }
+  function retireToken(url, token) {
+    if (typeof token !== 'string' || token === '') return;
+    if ((tokenUses.get(token) ?? 0) > 0) {
+      deferredRelease.set(token, url);
+      return;
+    }
+    void releaseToken(url, token);
+  }
   let launched = false;
   let launchInFlight = null;
   let connectedOnce = false;
@@ -316,11 +358,18 @@ export function createHostLink({
       }
       if (epoch === cacheEpoch && typeof registered.token === 'string' && registered.token !== '') {
         tokenCache.set(key, registered.token);
+        const evicted = [];
         while (tokenCache.size > TOKEN_CACHE_LIMIT) {
           const oldest = tokenCache.keys().next().value;
           if (oldest === undefined) break;
+          const token = tokenCache.get(oldest);
           tokenCache.delete(oldest);
+          if (typeof token === 'string' && token !== '') {
+            const cut = oldest.indexOf('\0');
+            evicted.push({ url: cut >= 0 ? oldest.slice(0, cut) : target.url, token });
+          }
         }
+        for (const item of evicted) retireToken(item.url, item.token);
       }
       return registered;
     }).finally(() => {
@@ -336,6 +385,7 @@ export function createHostLink({
     cacheEpoch += 1;
     tokenCache.clear();
     tokenInFlight.clear();
+    deferredRelease.clear();
   }
 
   /** 主机回的 `host/unauthorized`：信封里的码，或 401 无信封被客户端归一成的同一个码。 */
@@ -555,10 +605,15 @@ export function createHostLink({
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
     // §8.1：debug.* 不进入公开 /rpc 动作面；MCP 工具经 /mcp 的 tools/call 进入同一个 Host 服务。
     const options = deadlineMs === undefined ? { signal } : { signal, deadlineMs };
-    if (toolName.startsWith('debug_')) {
-      return client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
+    beginTokenUse(pass.token);
+    try {
+      if (toolName.startsWith('debug_')) {
+        return await client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
+      }
+      return await client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
+    } finally {
+      endTokenUse(pass.token);
     }
-    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
   }
 
   /**
@@ -663,6 +718,16 @@ export function createHostLink({
     },
     /** 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。 */
     async dispose() {
+      // 正常退出：先注销本进程缓存的项目级令牌，让主机回收注册/占用/发现选择；
+      // 每把令牌的等待都有上限，主机不在时连接失败会立即返回。
+      const targets = [...tokenCache.entries()].map(([key, token]) => {
+        const cut = key.indexOf('\0');
+        return { url: cut >= 0 ? key.slice(0, cut) : '', token };
+      });
+      for (const [token, url] of deferredRelease) targets.push({ url, token });
+      tokenCache.clear();
+      deferredRelease.clear();
+      await Promise.all(targets.map(({ url, token }) => releaseToken(url, token)));
       if (spawnedChild !== null) {
         try { spawnedChild.unref(); } catch {}
         for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
