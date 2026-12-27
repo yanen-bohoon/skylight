@@ -215,3 +215,80 @@ test('item 194: declaration + physical disconnect without wake evidence still re
   assert.equal(derived.items[0].complete, false);
   assert.equal(derived.items[0].reason, 'no-deep-sleep-evidence');
 });
+
+test('DOT-002: three consecutive same-segment deep-sleep cycles each with two wake texts produce three distinct wakeup cycles', async () => {
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('I (1) boot: RX ready');
+  const declaration = (index) => `I (${2900 + index}) deep_sleep: Entering deep sleep for 300 seconds`;
+
+  for (let cycle = 1; cycle <= 3; cycle += 1) {
+    h.line(declaration(cycle));
+    // Two real wake evidence texts per deep sleep on the same UART connection.
+    h.line('rst:0x5 (DEEPSLEEP_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)');
+    h.line(`I (${15 + cycle}) boot: wake up from deep sleep`);
+  }
+
+  const report = await h.report();
+  assert.equal(report.cycles.wakeups, 3, 'three real sleep→wake cycles must not merge or double-count duplicate wake texts');
+  assert.equal(report.cycles.complete, 3);
+  assert.equal(report.cycles.items.length, 3, 'each sleep→wake pair becomes its own cycle');
+  for (const item of report.cycles.items) {
+    assert.equal(item.wakeupConfirmed, true);
+    assert.equal(item.complete, true);
+    assert.equal(item.reason, null);
+    assert.equal(item.closedBy, 'wake-boot');
+    assert.ok(Array.isArray(item.wakeBootEvidenceRefs));
+    assert.equal(item.wakeBootEvidenceRefs.length, 2, 'both wake texts of the same wake are deduplicated into the cycle');
+  }
+  assert.equal(
+    report.unverified.some((entry) => entry.kind === 'deep-sleep' && entry.reason === 'missing-wake-boot-evidence'),
+    false,
+  );
+});
+
+test('DOT-003: TX echo match is consumed once within a short window, so later independent real RX on the same session is recorded', async () => {
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('I (1) boot: RX ready');
+  const declaration = 'I (2900) deep_sleep: Entering deep sleep for 300 seconds';
+  h.line(declaration, {
+    source: 'serial',
+    lineFields: { source: 'human', kind: 'tx', direction: 'tx' },
+  });
+  h.line(declaration); // immediate loopback echo: filtered and consumed
+  assert.equal(h.timelineEvents().some((event) => event.kind === 'sleep-enter'), false);
+
+  h.line(declaration); // later genuine RX, identical text, same session/generation: must be recorded
+  const sleepEvents = h.timelineEvents().filter((event) => event.kind === 'sleep-enter');
+  assert.equal(sleepEvents.length, 1);
+});
+
+test('DOT-003: TX echo matching expires after a short time window and is cleared across offline/reconnect generations', async () => {
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('I (1) boot: RX ready');
+  const declaration = 'I (2900) deep_sleep: Entering deep sleep for 300 seconds';
+  h.line(declaration, {
+    source: 'serial',
+    lineFields: { source: 'human', kind: 'tx', direction: 'tx' },
+  });
+  h.clock.value += 5000; // well past the short echo window
+  h.line(declaration);
+  assert.equal(h.timelineEvents().filter((event) => event.kind === 'sleep-enter').length, 1,
+    'an old TX must not permanently filter a later real RX');
+
+  const h2 = createEvidenceHarness();
+  h2.online();
+  h2.line('I (1) boot: RX ready');
+  h2.line(declaration, {
+    source: 'serial',
+    lineFields: { source: 'human', kind: 'tx', direction: 'tx' },
+  });
+  h2.offline();
+  h2.nextGeneration();
+  h2.online();
+  h2.line(declaration);
+  assert.equal(h2.timelineEvents().filter((event) => event.kind === 'sleep-enter').length, 1,
+    'offline/reconnect generation cleanup must discard unconsumed TX echo entries');
+});

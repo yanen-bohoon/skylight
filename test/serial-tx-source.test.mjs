@@ -1,9 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
 import { lineEventOf } from '../host/serial-event.js';
-import { logRecordFor } from '../host/log-archive.js';
+import { ChannelArchiveWriter, logRecordFor, replayLogRecord } from '../host/log-archive.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { actionHarness } from './action-harness.mjs';
 
@@ -127,9 +130,101 @@ test('item 193: agent TX flows through live event, archive record kind, and repl
 
   const archived = logRecordFor(line, () => 1000);
   assert.equal(archived.s, 'tx', 'agent TX must archive as TX, not as an agent workflow sys line');
-  assert.deepEqual(Object.keys(archived).sort(), ['s', 't', 'x']);
+  assert.deepEqual(Object.keys(archived).sort(), ['actor', 'direction', 's', 't', 'x']);
+  assert.equal(archived.direction, 'tx');
+  assert.equal(archived.actor, 'agent');
   // Workflow lines without a TX kind remain sys.
   assert.equal(logRecordFor({ text: 'plan ready', source: 'agent', kind: 'plan' }, () => 1000).s, 'sys');
 
   await service.dispose();
+});
+
+
+function tempDir(label) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `dsh-tx-${label}-`));
+}
+
+test('DOT-004: actual archived and read-back log preserves human/agent TX actor and direction for identical text', async () => {
+  const directory = tempDir('actors');
+  try {
+    const transport = new FakeTransport();
+    const service = new SerialLogService({
+      createSession: (options) => new SerialSession({ ...options, transport }),
+      idFactory: () => 'serial-tx-archive-1',
+      discoveryScanIntervalMs: 0,
+    });
+    const archive = new ChannelArchiveWriter({
+      directory,
+      now: () => 1000,
+      fsyncIntervalMs: 0,
+      compressOnClose: false,
+    });
+    service.setLogArchive(archive);
+    const scope = { level: 'project', projectKey: PROJECT };
+    const opened = await service.open({ projectKey: PROJECT, path: 'COM7', baudRate: 115200, scope });
+    const sessionId = opened.getInfo().id;
+    for (const source of ['human', 'agent', 'human', 'agent']) {
+      await service.write(sessionId, 'SAME\r', { scope, source });
+    }
+    transport.listeners.get('data')?.(Buffer.from('SAME\r\n'));
+    assert.equal(await service.close(sessionId, { scope }), true);
+
+    const read = await archive.read({ projectKey: PROJECT, sessionId });
+    const rawText = Buffer.from(read.bytes, 'base64').toString('utf8');
+    const records = rawText.split('\n').filter((row) => row !== '').map((row) => JSON.parse(row));
+    const replayed = records.map((record) => replayLogRecord(record));
+    const textRecords = replayed.filter((record) => record.s === 'tx' && record.x === 'SAME\n');
+    assert.equal(textRecords.length, 4, 'all four same-text TX records must be read back');
+    assert.deepEqual(textRecords.map((record) => record.actor), ['human', 'agent', 'human', 'agent']);
+    assert.deepEqual(textRecords.map((record) => record.direction), ['tx', 'tx', 'tx', 'tx']);
+    const rawTextRecords = records.filter((record) => record.s === 'tx' && record.x === 'SAME\n');
+    for (const record of rawTextRecords) {
+      assert.deepEqual(Object.keys(record).sort(), ['actor', 'direction', 's', 't', 'x']);
+      assert.equal(Number.isFinite(record.t), true);
+    }
+    const received = replayed.find((record) => record.s === 'rx' && record.x === 'SAME\n');
+    assert.ok(received, 'device RX line remains archived as RX');
+    assert.equal(received.direction, 'rx');
+    assert.equal(received.actor, 'unknown');
+    await service.dispose();
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('DOT-004: legacy t/s/x archive records replay with unknown actor and existing rx/sys/flash semantics intact', async () => {
+  const directory = tempDir('legacy');
+  try {
+    const archive = new ChannelArchiveWriter({ directory, now: () => 1000, compressOnClose: false });
+    const writer = await archive.openSession({
+      sessionId: 'serial-legacy-1', projectKey: PROJECT, kind: 'serial', createdAt: 1000,
+    });
+    await writer.close();
+    // Simulate an archive written before direction/actor fields existed.
+    fs.writeFileSync(writer.filePath, [
+      JSON.stringify({ t: 1001, s: 'tx', x: 'SAME\n' }),
+      JSON.stringify({ t: 1002, s: 'rx', x: 'SAME\n' }),
+      JSON.stringify({ t: 1003, s: 'sys', x: 'plan ready\n' }),
+      JSON.stringify({ t: 1004, s: 'flash', x: 'esptool\n' }),
+      '',
+    ].join('\n'));
+    const read = await archive.read({ projectKey: PROJECT, sessionId: 'serial-legacy-1' });
+    const records = Buffer.from(read.bytes, 'base64').toString('utf8')
+      .split('\n').filter((row) => row !== '').map((row) => JSON.parse(row));
+    assert.deepEqual(records.map((record) => record.s), ['tx', 'rx', 'sys', 'flash']);
+    const replayed = records.map((record) => replayLogRecord(record));
+    assert.equal(replayed[0].direction, 'tx');
+    assert.equal(replayed[0].actor, 'unknown', 'old TX records must not default to human');
+    assert.equal(replayed[1].direction, 'rx');
+    assert.equal(replayed[1].actor, 'unknown');
+    assert.equal(replayed[2].s, 'sys');
+    assert.equal(replayed[2].actor, 'unknown');
+    assert.equal(replayed[3].s, 'flash');
+    assert.equal(replayed[3].actor, 'unknown');
+    assert.equal(logRecordFor({ text: 'rx', hostTime: 1 }).s, 'rx');
+    assert.equal(logRecordFor({ text: 'plan', hostTime: 1, source: 'agent', kind: 'plan' }).s, 'sys');
+    assert.equal(logRecordFor({ text: 'flash', hostTime: 1, source: 'flash' }).s, 'flash');
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
