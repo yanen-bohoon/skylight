@@ -31,9 +31,32 @@ const NON_WAKE_LOSS_CAUSES = new Set(['flash-suspension-abort', 'flash-recovery-
 // - 进入睡眠：只认明确的“进入深睡”语句（如 ESP-IDF `I (2900) deep_sleep: Entering deep sleep for 300 seconds`），
 //   不把普通 boot:/应用日志或“wakeup from deep sleep”误当进入睡眠。
 const SLEEP_ENTER_LINE_PATTERN = /\b(?:entering|enter|enters|entered|going\s+to|go(?:es)?\s+to)\s+(?:into\s+)?deep[\s_-]*sleep\b/i;
-// - 唤醒启动原因：只认 ROM 深睡复位原因 `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的 `wakeup from deep sleep`；
-//   `rst:0x1 (POWERON_RESET)`、普通上电/烧录复位/独立 reset 不是深睡唤醒。
-const WAKE_BOOT_LINE_PATTERN = /\brst\s*:\s*0x5\b[^\r\n]*\bDEEPSLEEP_RESET\b|\bwakeup\s+from\s+deep[\s_-]*sleep\b|\bdeep[\s_-]*sleep\s+wakeup\b/i;
+// 否定/失败语境（`not entering deep sleep`、`entering deep sleep failed`）只是普通文本，
+// 不是设备实际进入深睡的声明。
+const SLEEP_ENTER_NEGATION_PATTERN = /\b(?:not|never|no|without|avoid|prevent|skip|cancel(?:l?ed)?|abort(?:ed)?|fail(?:ed|ing)?|cannot|can't|won't|disabled?)\b/i;
+// - 唤醒启动原因：只认 ROM 深睡复位原因 `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的
+//   `wakeup from deep sleep` / `wake up from deep sleep` / `woke up from deep sleep`；
+//   `rst:0x1 (POWERON_RESET)`、普通上电/烧录复位/独立 reset、light sleep 唤醒不是深睡唤醒。
+const WAKE_BOOT_LINE_PATTERN = /\brst\s*:\s*0x5\b[^\r\n]*\bDEEPSLEEP_RESET\b|\bwake\s*up\s+from\s+deep[\s_-]*sleep\b|\bwoke\s+up\s+from\s+deep[\s_-]*sleep\b|\bdeep[\s_-]*sleep\s+wake\s*up\b|\bdeep[\s_-]*sleep\s+wakeup\b/i;
+
+function matchesSleepDeclaration(text) {
+  const match = SLEEP_ENTER_LINE_PATTERN.exec(text);
+  if (match === null) return false;
+  const before = text.slice(Math.max(0, match.index - 32), match.index);
+  const afterRaw = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
+  const after = afterRaw.split(/[,;.]/, 1)[0];
+  return !SLEEP_ENTER_NEGATION_PATTERN.test(`${before}${after}`);
+}
+
+function isTxLine(line) {
+  return line?.kind === 'tx' || line?.direction === 'tx' || line?.source === 'human';
+}
+
+function normalizedLineText(text) {
+  return typeof text === 'string'
+    ? text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').trim()
+    : '';
+}
 
 function isoOf(value, fallback = Date.now()) {
   if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return new Date(Date.parse(value)).toISOString();
@@ -188,7 +211,8 @@ function dedupeRefs(refs, cap = MAX_REPORT_REFS) {
 
 function isDeviceRxLine(line) {
   if (line === null || typeof line !== 'object' || typeof line.text !== 'string') return false;
-  if (line.kind === 'tx' || line.direction === 'tx' || line.source === 'agent' || line.source === 'flash') return false;
+  if (line.kind === 'tx' || line.direction === 'tx' || line.kind === 'echo' || line.echo === true) return false;
+  if (line.source === 'human' || line.source === 'agent' || line.source === 'flash') return false;
   return line.text.trim() !== '';
 }
 
@@ -209,7 +233,7 @@ export function isBootEvidenceLine(line) {
 /** 设备侧深睡进入证据：仅明确的进入深睡语句（RX 行，非 TX/agent/flash）。 */
 export function isSleepEnterEvidenceLine(line) {
   if (!isDeviceRxLine(line)) return false;
-  return SLEEP_ENTER_LINE_PATTERN.test(line.text.trim());
+  return matchesSleepDeclaration(line.text.trim());
 }
 
 /** 设备侧深睡唤醒启动证据：ROM `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确 `wakeup from deep sleep`。 */
@@ -467,6 +491,13 @@ export function deriveTimelineCycles(events, extraGaps = []) {
         current.wakeConfirmedPrevious = true;
         current.awaitingCycle = null;
         awaitingWake = null;
+      } else if (current.sleepEnterObserved === true && current.wakeupConfirmed !== true) {
+        // 真实设备（如经 UART 桥接）进入深睡后不一定产生 Host 可观测的 offline：
+        // 同一在线段里睡眠声明之后的 DEEPSLEEP_RESET/wake 日志本身就是实际深睡 + 唤醒证据。
+        // 仍要求声明在前、唤醒在后；单纯掉线或单纯声明不会走到这里。
+        confirmWakeup(current, event);
+        current.wakeConfirmedPrevious = true;
+        current.closedBy = 'wake-boot';
       } else if (current.wakeConfirmedPrevious !== true) {
         current.wakeBootUnpaired = true;
         current.wakeBootEvidenceRefs.push(...refs);
@@ -530,11 +561,11 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       current.closedBy = 'offline';
       current.offlineAt = event.at;
       current.offlineSeq = event.seq ?? null;
-      if (current.sleepEnterObserved) {
+      if (current.sleepEnterObserved && current.wakeupConfirmed !== true) {
         current.pendingWake = true;
         awaitingWake = { cycle: current };
         offlineWakeWindow = true;
-      } else {
+      } else if (current.wakeupConfirmed !== true) {
         current.deepSleepReason = current.wakeBootUnpaired ? 'missing-sleep-enter-evidence' : 'no-deep-sleep-evidence';
       }
       pushCycle(current);
@@ -563,7 +594,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       markAwaitingMissing(current.awaitingCycle);
       current.awaitingCycle = null;
     }
-    current.closedBy = 'open';
+    if (current.closedBy === null) current.closedBy = 'open';
     pushCycle(current);
     current = null;
   }
@@ -610,7 +641,8 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   for (const item of items) {
     if (item.wakeupConfirmed === true) {
       if (item.deepSleepReason === 'missing-wake-boot-evidence') item.deepSleepReason = null;
-    } else if (item.sleepEnterObserved) {
+    } else if (item.sleepEnterObserved && item.closedBy !== 'open') {
+      // 只有声明 + 实际闭合/离线/边界才算缺唤醒证据；仍在线的单纯声明还没有实际深睡可判缺证。
       item.deepSleepReason = 'missing-wake-boot-evidence';
     } else if (item.wakeBootUnpaired) {
       item.deepSleepReason = 'missing-sleep-enter-evidence';
@@ -621,10 +653,11 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       item.deepSleepReason = null;
     }
 
+    const offlineClosed = item.closedBy === 'offline' && item.offlineAt !== null;
+    const sameSegmentWakeClosed = item.closedBy === 'wake-boot' && item.wakeupConfirmed === true;
     const deepSleepComplete = item.wakeupConfirmed === true
       && item.sleepEnterObserved === true
-      && item.closedBy === 'offline'
-      && item.offlineAt !== null;
+      && (offlineClosed || sameSegmentWakeClosed);
     item.complete = deepSleepComplete
       && item.boot === true
       && item.gap === false
@@ -908,6 +941,7 @@ export class DeviceEvidenceService {
   #now;
   #deviceStates = new Map();
   #openGaps = new Map();
+  #recentTx = new Map();
   #unsubscribe = [];
 
   constructor({ timeline, sessions = null, flashRecords = null, archive = null, clockDriftThresholdMs = 60_000, now = Date.now } = {}) {
@@ -1285,15 +1319,40 @@ export class DeviceEvidenceService {
     );
   }
 
+  #noteTxLine(detail, line) {
+    const text = normalizedLineText(line?.text);
+    if (text === '') return;
+    const key = deviceKeyOf(detail.projectKey, detail.stableId);
+    const list = this.#recentTx.get(key) ?? [];
+    list.push({ text, sessionId: detail.sessionId ?? null });
+    if (list.length > 16) list.splice(0, list.length - 16);
+    this.#recentTx.set(key, list);
+  }
+
+  #isTxEcho(detail, line) {
+    const text = normalizedLineText(line?.text);
+    if (text === '') return false;
+    const list = this.#recentTx.get(deviceKeyOf(detail.projectKey, detail.stableId));
+    if (!list) return false;
+    return list.some((entry) => entry.text === text
+      && (entry.sessionId === null || detail.sessionId === null || entry.sessionId === detail.sessionId));
+  }
+
   #onLine(event) {
     const detail = detailOf(event);
     if (detail === null) return;
     const line = event?.line;
+    // TX 行只用于识别随后设备回显的同一文本，绝不自身作为 RX 证据。
+    if (isTxLine(line)) {
+      this.#noteTxLine(detail, line);
+      return;
+    }
     // 注意：普通日志行绝不闭合 catalog 枚举缺口（目录 gap 只由下一次成功扫描闭合）。
     const bootLine = isBootEvidenceLine(line);
     const sleepEnter = isSleepEnterEvidenceLine(line);
     const wakeBoot = isWakeBootEvidenceLine(line);
     if (!bootLine && !sleepEnter && !wakeBoot) return;
+    if (this.#isTxEcho(detail, line)) return;
     const atIso = isoOf(this.#now());
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     const gate = this.#generationGate(detail, state);
@@ -1375,6 +1434,13 @@ export class DeviceEvidenceService {
         }
       }
       return;
+    }
+    // 同在线段真实深睡唤醒（声明与 DEEPSLEEP_RESET 在同一连接里到达）：唤醒日志是新的
+    // 启动证据，开新 bootEpoch 并允许随后的启动行记录；不再把真实深睡结束后的离线当 physicalSleep。
+    if (wakeBoot && state.presence === 'online' && state.sleepEnterInSegment === true) {
+      state.sleepEnterInSegment = false;
+      state.bootEpoch += 1;
+      state.bootRecordedForEpoch = null;
     }
     const base = {
       sessionId: detail.sessionId,
