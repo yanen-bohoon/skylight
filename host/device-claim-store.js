@@ -272,6 +272,8 @@ export class DeviceClaimStore {
     try {
       await this.#documents.write(document);
     } catch {
+      // 写失败时丢弃已被修改的缓存；同实例后续读取重新以持久化为准，不暴露未落盘认领。
+      this.#cache = null;
       throw new DeviceClaimError('host/internal', '设备认领写入失败', { reason: 'device-claim-write-failed' });
     }
   }
