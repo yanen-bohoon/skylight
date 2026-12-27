@@ -101,6 +101,8 @@ function createActiveSessionTable() {
  *   // 串口传输层的既有注入点（`SerialLogService` 构造参数）原样透传；
  *   // 不传时行为与以前逐字相同（真 `SerialPortTransport`）。演示/测试用它注入假串口。
  *   transportFactory?: Function,
+ *   // 测试可注入的 presence 轮询调度器（默认使用真实 setInterval）。
+ *   presenceScheduler?: { setInterval: Function, clearInterval: Function },
  *   timelineOptions?: object,
  * }} options `dataDir` 是 SSH 五份档案所在的目录（§3.7）。
  * @returns {{
@@ -138,6 +140,7 @@ export function createHostServices({
   sshSessionFactory = null,
   flashToolOptions = null,
   sshTransportFactory = undefined,
+  presenceScheduler = null,
 } = {}) {
   if (typeof dataDir !== 'string' || dataDir === '') {
     throw new TypeError('createHostServices 需要 SSH 数据目录（dataDir）');
@@ -155,6 +158,7 @@ export function createHostServices({
     now,
     transportFactory,
     registry: sharedRegistry,
+    ...(presenceScheduler !== null && presenceScheduler !== undefined ? { presenceScheduler } : {}),
     ...(typeof serialSessionFactory === 'function' ? { createSession: serialSessionFactory } : {}),
     ...(typeof sshSessionFactory === 'function' ? { createSshTerminalSession: sshSessionFactory } : {}),
     ...(typeof transportFactory === 'function' ? { transportFactory } : {}),

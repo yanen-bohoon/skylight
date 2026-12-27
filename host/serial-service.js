@@ -204,6 +204,7 @@ export class SerialLogService {
   #lineTaps = new Map();
   #presenceTimer = null;
   #presenceChecking = false;
+  #presenceScheduler = null;
   // 落盘归档编排（唯一写入源；D2 拆出到 channel-archive-coordinator）。
   #archive = new ChannelArchiveCoordinator();
   // 事件总线（可选）：状态迁移只在真实迁移点发，动作层不补发（§4.5「事件与动作同源」）。
@@ -252,6 +253,7 @@ export class SerialLogService {
     now,
     registry,
     discoveryScanIntervalMs,
+    presenceScheduler,
   } = {}) {
     if (createSession !== undefined && typeof createSession !== 'function') {
       throw new TypeError('createSession must be a function');
@@ -298,6 +300,14 @@ export class SerialLogService {
         throw new TypeError('discoveryScanIntervalMs must be a non-negative integer');
       }
       this.#scanIntervalMs = discoveryScanIntervalMs;
+    }
+    if (presenceScheduler !== undefined && presenceScheduler !== null) {
+      if (typeof presenceScheduler !== 'object'
+        || typeof presenceScheduler.setInterval !== 'function'
+        || typeof presenceScheduler.clearInterval !== 'function') {
+        throw new TypeError('presenceScheduler must provide setInterval and clearInterval');
+      }
+      this.#presenceScheduler = presenceScheduler;
     }
     // 装配时注入同一个注册表：名字与兜底序号都要与 ID 分配看见同一份登记（§8.1 v4-B）。
     if (registry !== undefined && registry !== null) this.#registry = registry;
@@ -2888,8 +2898,16 @@ export class SerialLogService {
    * still enters waiting-device and can reconnect when the device returns.
    */
   #startPresenceWatch() {
-    if (this.#presenceTimer !== null || this.catalog === null || typeof setInterval !== 'function') return;
-    const timer = setInterval(() => { void this.#checkPresence(); }, 500);
+    if (this.#presenceTimer !== null || this.catalog === null) return;
+    const scheduler = this.#presenceScheduler ?? {
+      setInterval: typeof setInterval === 'function'
+        ? (callback, intervalMs) => setInterval(callback, intervalMs)
+        : null,
+      clearInterval: typeof clearInterval === 'function' ? (timer) => clearInterval(timer) : null,
+    };
+    if (typeof scheduler.setInterval !== 'function') return;
+    const timer = scheduler.setInterval(() => this.#checkPresence(), 500);
+    if (timer === null || timer === undefined) return;
     timer.unref?.();
     this.#presenceTimer = timer;
   }
@@ -2980,7 +2998,9 @@ export class SerialLogService {
   async dispose() {
     // 最终关闭后停止发现扫描：先停定时器、再清会话，杜绝关闭后的目录查询。
     if (this.#presenceTimer !== null) {
-      clearInterval(this.#presenceTimer);
+      const clear = this.#presenceScheduler?.clearInterval
+        ?? (typeof clearInterval === 'function' ? (timer) => clearInterval(timer) : null);
+      clear?.(this.#presenceTimer);
       this.#presenceTimer = null;
     }
     this.#disposed = true;
