@@ -58,14 +58,14 @@ function shortError(error) {
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
-function structuredError(code, reason, message, { path = null, interfaceInstanceId = null } = {}) {
-  return {
-    code,
-    reason,
-    message,
-    path,
-    interfaceInstanceId,
-  };
+function structuredError(code, reason, message, { path = null, interfaceInstanceId = null, identityMacs = [] } = {}) {
+  const error = { code, reason, message, path, interfaceInstanceId };
+  // 内部归属线索（不可枚举）：仅当错误候选能从可信 PnP 父节点证据得到 MAC 且由调用方确认已授权时，
+  // 服务层才保留定位明细；对外响应由服务层按项目作用域脱敏，直接序列化也不会带出该字段。
+  if (Array.isArray(identityMacs) && identityMacs.length > 0) {
+    Object.defineProperty(error, 'identityMacs', { value: [...identityMacs], enumerable: false });
+  }
+  return error;
 }
 
 /** Windows PnP 查询脚本。接口实例 ID 走环境变量 JSON，不拼进命令行；只读属性查询。 */
@@ -197,8 +197,10 @@ export async function queryWindowsPnp(interfaceIds, {
 
 function resolveCompositeRecord(candidate, record, errors) {
   const { port, path, pnpId, parsed } = candidate;
+  // 多个互相冲突的父 MAC 视为归属未确认，仅单一定位身份才交给服务层做项目授权判断。
+  const identityMacs = candidate.trustedMacs?.size === 1 ? [...candidate.trustedMacs] : [];
   const fail = (code, reason, message) => {
-    errors.push(structuredError(code, reason, message, { path, interfaceInstanceId: pnpId }));
+    errors.push(structuredError(code, reason, message, { path, interfaceInstanceId: pnpId, identityMacs }));
     return null;
   };
   if (!isPlainObject(record)) return fail('probe-interface-missing', 'interface-not-present', 'Windows PnP 中找不到该串口接口实例');
@@ -297,7 +299,11 @@ function addRecordIdentityEvidence(item, record) {
   if (!isPlainObject(record)) return;
   for (const value of [record.parent, record.parentInfo?.instanceId, record.instanceId]) {
     const mac = parentMacOfInstance(value);
-    if (mac !== null) item.macs.add(mac);
+    if (mac !== null) {
+      item.macs.add(mac);
+      // 只有当前存在的 PnP 记录才可作为本项目授权归属依据；未在线记录的残留属性不授信。
+      if (record.exists === true) item.trustedMacs.add(mac);
+    }
   }
 }
 
@@ -328,7 +334,7 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
     const path = textOf(port.path);
     const serialNumber = textOf(port.serialNumber);
     const pnpId = textOf(port.pnpId);
-    const item = { port, path, pnpId, parsed: null, macs: new Set() };
+    const item = { port, path, pnpId, parsed: null, macs: new Set(), trustedMacs: new Set() };
     if (serialNumber !== null && MAC_PATTERN.test(serialNumber)) {
       item.macs.add(serialNumber.toUpperCase());
     }

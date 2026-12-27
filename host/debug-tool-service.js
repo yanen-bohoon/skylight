@@ -1928,6 +1928,49 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, errors: [] };
   }
 
+  /**
+   * ADV-001：未确认归属候选的错误只暴露 code/reason/计数；仅当错误候选能经可信 PnP
+   * 父节点 MAC 关联到当前项目已授权目标时才保留 path/interfaceInstanceId 等定位明细。
+   * 歧义候选（probe-ambiguous）归属未确认，一律脱敏。
+   */
+  function probeErrorSummaryOf(entry) {
+    return {
+      code: textOf(entry?.code) ?? 'probe-error',
+      reason: textOf(entry?.reason) ?? 'unknown',
+    };
+  }
+
+  function probeErrorLocatorAllowed(ctx, entry) {
+    if (textOf(entry?.code) === 'probe-ambiguous') return false;
+    if (ctx === null || typeof ctx !== 'object') return false;
+    const macs = Array.isArray(entry?.identityMacs) ? entry.identityMacs : [];
+    for (const value of macs) {
+      const mac = textOf(value)?.toUpperCase() ?? null;
+      if (mac === null || !MAC_PATTERN.test(mac)) continue;
+      const authorized = authorizeHostAction(ctx, {
+        action: 'connect', impacts: ['control'], deviceId: `esp32s3:${mac}`, aliases: ['open'],
+      }).ok === true;
+      if (authorized) return true;
+    }
+    return false;
+  }
+
+  function visibleProbeErrorsOf(ctx, errors) {
+    return errors.map((entry) => {
+      const summary = probeErrorSummaryOf(entry);
+      if (!probeErrorLocatorAllowed(ctx, entry)) return summary;
+      const message = textOf(entry?.message);
+      const path = textOf(entry?.path);
+      const interfaceInstanceId = typeof entry?.interfaceInstanceId === 'string' ? entry.interfaceInstanceId : null;
+      return {
+        ...summary,
+        ...(message === null ? {} : { message }),
+        ...(path === null ? {} : { path }),
+        ...(interfaceInstanceId === null ? {} : { interfaceInstanceId }),
+      };
+    });
+  }
+
   /** 系统只读枚举：serialport.list() 不打开端口、不启动 OpenOCD；默认关闭时不 import 原生模块。 */
   async function listSystemSerialPorts() {
     if (typeof listSerialPorts === 'function') return listSerialPorts();
@@ -2097,6 +2140,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       failure = error;
     }
     const parts = enumerationParts(result);
+    const errors = visibleProbeErrorsOf(ctx, parts.errors);
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
     if (!failed) {
@@ -2143,7 +2187,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         authorized: parts.authorized.length,
         unauthorized: parts.unauthorized.length,
         unrecognized: parts.unrecognized,
-        errors: parts.errors,
+        errors,
         target: offlineTarget,
         // 越权拒绝不泄露其他项目/设备绑定细节：未授权探针只计数，不回显定位器。
         unauthorizedProbes: [],
@@ -2201,6 +2245,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       result = null;
     }
     const parts = enumerationParts(result);
+    const errors = visibleProbeErrorsOf(ctx, parts.errors);
     const list = parts.authorized;
     const canonicalRequestedProbeRef = canonicalProbeRefOf(probeRef);
     const matches = canonicalRequestedProbeRef === null
@@ -2208,13 +2253,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       : list.filter((entry) => canonicalProbeRefOf(entry?.probeRef) === canonicalRequestedProbeRef);
     if (matches.length === 0) {
       return {
-        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
+        failure: debugEnvelopeError('permission_denied', '请求的探针不在受控探针枚举里，拒绝连接', {
           stage: 'preflight', executed: false,
           details: {
             reason: 'probe-ref-not-found',
-            probeRef,
             enumerated: list.length,
-            ...(parts.errors.length === 0 ? {} : { enumerationErrors: parts.errors }),
+            ...(errors.length === 0 ? {} : { enumerationErrors: errors }),
           },
         }),
       };
