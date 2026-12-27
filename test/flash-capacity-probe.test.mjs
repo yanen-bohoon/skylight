@@ -208,9 +208,11 @@ function createService() {
   const events = [];
   let active = true;
   let suspended = false;
+  const state = { id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' };
+  const binding = { targetDeviceId: 'board-test', channelId: 'session-1:serial', generation: 1 };
   const session = {
-    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, state: 'connected', generation: 1 }),
-    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' }),
+    getInfo: () => ({ id: state.id, path: state.path, baudRate: 115200, state: state.state, generation: state.generation }),
+    getIdentity: () => ({ ...state }),
   };
   const service = {
     findSerialSession: ({ sessionId, scope } = {}) => {
@@ -221,7 +223,7 @@ function createService() {
     operationBindingOf: (id, { scope } = {}) => {
       if (!active || id !== 'session-1') return null;
       if (scope && scope.level !== 'project') return null;
-      return { targetDeviceId: 'board-test', channelId: 'session-1:serial', generation: 1 };
+      return { ...binding };
     },
     isSuspended: () => suspended,
     async close(id) {
@@ -236,10 +238,11 @@ function createService() {
       }
       events.push('suspend');
       suspended = true;
+      const windowGeneration = state.generation;
       try {
         return await work({
           identity: async () => ({ ...session.getIdentity() }),
-          generation: 1,
+          generation: windowGeneration,
           output: (text) => events.push(`flash-output:${text}`),
           event: (text, kind) => events.push(`workflow:${kind}:${text}`),
           markDeviceLost: (reason) => events.push(`device-lost:${reason}`),
@@ -251,7 +254,15 @@ function createService() {
       }
     },
   };
-  return { events, service };
+  // DOT-001 换板夹具：同 COM 口但稳定身份、代次与操作绑定都已换成另一块板。
+  const swapDevice = ({ path = state.path, stableId = 'device-board-B', targetDeviceId = 'board-B', generation = state.generation + 1 } = {}) => {
+    state.path = path;
+    state.stableId = stableId;
+    state.generation = generation;
+    binding.targetDeviceId = targetDeviceId;
+    binding.generation = generation;
+  };
+  return { events, service, swapDevice };
 }
 
 function createToolFor({ fs, runner, service = createService() }) {
@@ -622,7 +633,11 @@ test('项5 flash：容量已知且范围匹配时允许写入；chip_id 无容�
       calls,
       handlers: {
         chip_id: { exitCode: 0, stdout: REAL_CHIP_ID_OUTPUT, stderr: '' },
-        flash_id: { exitCode: 0, stdout: 'Detected flash size: 4MB\n', stderr: '' },
+        flash_id: {
+          exitCode: 0,
+          stdout: 'Chip is ESP32-S3 (QFN56) (revision v0.2)\nMAC: cc:68:c7:8d:b4:0c\nDetected flash size: 4MB\n',
+          stderr: '',
+        },
       },
     });
     const { tool } = createToolFor({ fs, runner });
@@ -660,6 +675,485 @@ test('项5 flash：容量已知且范围匹配时允许写入；chip_id 无容�
     assert.ok(write);
     assert.equal(write.args[write.args.indexOf('write_flash') + 1], '0x10000');
     assert.deepEqual(calls.filter((entry) => entry.sub === 'chip_id').length, 1);
+  }
+});
+
+test('DOT-001 flash：chip_id 与 flash_id 报告不同 MAC 或芯片时拒绝写入（零 write_flash）', async () => {
+  const cases = [
+    {
+      name: 'mac-mismatch',
+      first: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:01\n',
+      second: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:02\nDetected flash size: 8MB\n',
+      conflicts: ['mac'],
+    },
+    {
+      name: 'chip-mismatch',
+      first: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:01\n',
+      second: 'Chip is ESP32-C3\nMAC: aa:bb:cc:dd:ee:01\nDetected flash size: 8MB\n',
+      conflicts: ['chip'],
+    },
+  ];
+  for (const item of cases) {
+    const { fs } = binFixture();
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: {
+        chip_id: { exitCode: 0, stdout: item.first, stderr: '' },
+        flash_id: { exitCode: 0, stdout: item.second, stderr: '' },
+        write_flash: { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' },
+      },
+    });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:/fw/app.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+
+    assert.equal(result.ok, false, `${item.name}: ${JSON.stringify(result)}`);
+    assert.equal(result.error.code, 'flash/probe-identity-conflict', item.name);
+    assert.equal(result.error.details.reason, 'probe-target-identity-conflict', item.name);
+    assert.deepEqual(result.error.details.conflicts, item.conflicts, item.name);
+    assert.equal(result.executed, false, item.name);
+    assert.equal(result.outcome, 'not-executed', item.name);
+    assert.equal(calls.some((entry) => entry.sub === 'write_flash'), false, `${item.name}: 异设备身份绝不允许写入`);
+    assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id', 'flash_id'], item.name);
+  }
+});
+
+test('DOT-001 flash：chip_id 后、flash_id 前换板时第二次物理命令前重新核验绑定并零写入', async () => {
+  const { fs } = binFixture();
+  const serviceBundle = createService();
+  const calls = [];
+  const runner = createRunner({
+    calls,
+    handlers: {
+      chip_id: () => {
+        // 端口与 chip_id 期间换成另一块板（同 COM 口，稳定身份/代次/绑定变化）。
+        serviceBundle.swapDevice();
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:01\n', stderr: '' };
+      },
+      flash_id: {
+        exitCode: 0,
+        stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:01\nDetected flash size: 8MB\n',
+        stderr: '',
+      },
+      write_flash: { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' },
+    },
+  });
+  const { tool } = createToolFor({ fs, runner, service: serviceBundle });
+  const result = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:/fw/app.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'device/stale', JSON.stringify(result));
+  assert.equal(result.error.details.reason, 'target-mismatch');
+  assert.equal(result.executed, false);
+  assert.equal(calls.some((entry) => entry.sub === 'write_flash'), false);
+  assert.equal(calls.some((entry) => entry.sub === 'flash_id'), false, '换板后第二次物理探测不得继续发出');
+  assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id']);
+});
+
+test('DOT-001 flash：flash_id 超时但输出容量时零写入；单独 probe 仅展示 partial 且标明不可写入', async () => {
+  const timeoutFlash = {
+    exitCode: null,
+    stdout: 'Chip is ESP32-S3\nMAC: cc:68:c7:8d:b4:0c\nDetected flash size: 8MB\n',
+    stderr: '',
+    timedOut: true,
+  };
+  {
+    const { fs } = binFixture();
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: { chip_id: { exitCode: 0, stdout: REAL_CHIP_ID_OUTPUT, stderr: '' }, flash_id: timeoutFlash },
+    });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:/fw/app.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/capacity-unverified');
+    assert.equal(result.error.details.reason, 'flash-capacity-probe-incomplete');
+    assert.equal(result.error.details.probe.timedOut, true);
+    assert.equal(result.error.details.probe.capacityVerified, false);
+    assert.equal(result.executed, false);
+    assert.equal(calls.some((entry) => entry.sub === 'write_flash'), false);
+    assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id', 'flash_id']);
+  }
+  {
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: { chip_id: { exitCode: 0, stdout: REAL_CHIP_ID_OUTPUT, stderr: '' }, flash_id: timeoutFlash },
+    });
+    const { tool } = createToolFor({ fs: createFakeFs(), runner });
+    const result = await tool.execute({ action: 'probe', devSessionId: 'session-1', portPath: 'COM7' }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.chip, 'ESP32-S3');
+    assert.equal(result.flashSize, '8MB');
+    assert.equal(result.partial, true);
+    assert.equal(result.timedOut, true);
+    assert.equal(result.capacityVerified, false);
+    assert.equal(result.usableForWrite, false);
+    assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id', 'flash_id']);
+  }
+});
+
+test('DOT-001 flash：flash_id 缺少可核验身份时容量不得授权写入；单独 probe 可展示但标明未验证', async () => {
+  const flashIdNoIdentity = { exitCode: 0, stdout: 'Detected flash size: 8MB\n', stderr: '' };
+  {
+    const { fs } = binFixture();
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: { chip_id: { exitCode: 0, stdout: REAL_CHIP_ID_OUTPUT, stderr: '' }, flash_id: flashIdNoIdentity },
+    });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:/fw/app.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/capacity-unverified');
+    assert.equal(result.error.details.reason, 'flash-capacity-identity-unverified');
+    assert.equal(result.error.details.probe.identityVerified, false);
+    assert.equal(result.error.details.probe.capacityVerified, false);
+    assert.equal(result.executed, false);
+    assert.equal(calls.some((entry) => entry.sub === 'write_flash'), false);
+  }
+  {
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: { chip_id: { exitCode: 0, stdout: REAL_CHIP_ID_OUTPUT, stderr: '' }, flash_id: flashIdNoIdentity },
+    });
+    const { tool } = createToolFor({ fs: createFakeFs(), runner });
+    const result = await tool.execute({ action: 'probe', devSessionId: 'session-1', portPath: 'COM7' }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.flashSize, '8MB');
+    assert.equal(result.flashSizeBytes, 8 * 1024 * 1024);
+    assert.equal(result.identityVerified, false);
+    assert.equal(result.capacityVerified, false);
+    assert.equal(result.usableForWrite, false);
+  }
+});
+
+function createCargoTomlFixture({
+  prefix = 'C:/proj/cargo-layout',
+  elfSub = 'receiver.elf',
+  toml,
+  extraFiles = {},
+}) {
+  const elfPath = `${prefix}/${elfSub}`;
+  const files = {
+    [elfPath]: buildElf(),
+    [`${prefix}/.cargo/config.toml`]: Buffer.from(toml),
+  };
+  for (const [relative, content] of Object.entries(extraFiles)) {
+    files[`${prefix}/${relative}`] = Buffer.from(content);
+  }
+  return { fs: createFakeFs(files, {}), prefix, elfPath };
+}
+
+const CUSTOM_TABLE_OFFSET_TOML = `[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3 --flash-size 8mb --partition-table partitions.csv --partition-table-offset 0x30000"
+
+[build]
+target = "xtensa-esp32s3-none-elf"
+`;
+
+test('DOT-002 非默认 table offset：CSV 空偏移按表后扇区推导到 0x40000，写入不落 0x10000', async () => {
+  const fixture = createCargoTomlFixture({
+    prefix: 'C:/proj/custom-offset',
+    elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+    toml: CUSTOM_TABLE_OFFSET_TOML,
+    extraFiles: {
+      'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,,0x100000,\n',
+    },
+  });
+  const planCalls = [];
+  const planRunner = createRunner({ calls: planCalls, fs: fixture.fs });
+  const { tool: planTool } = createToolFor({ fs: fixture.fs, runner: planRunner });
+  const plan = await planTool.execute({
+    action: 'plan',
+    dryRun: true,
+    firmwarePath: fixture.elfPath,
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+  assert.equal(plan.ok, true, JSON.stringify(plan));
+  assert.equal(plan.offset, '0x40000');
+  assert.equal(plan.partition.label, 'factory');
+  assert.equal(plan.partition.offset, '0x40000');
+
+  const calls = [];
+  const runner = createRunner({
+    calls,
+    fs: fixture.fs,
+    handlers: {
+      chip_id: { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 8MB\n', stderr: '' },
+    },
+  });
+  const { tool } = createToolFor({ fs: fixture.fs, runner });
+  const result = await tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: fixture.elfPath,
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.offset, '0x40000');
+  const write = calls.find((entry) => entry.sub === 'write_flash');
+  assert.ok(write);
+  assert.equal(write.args[write.args.indexOf('write_flash') + 1], '0x40000');
+  assert.equal(calls.some((entry) => entry.sub === 'write_flash' && entry.args.includes('0x10000')), false);
+});
+
+test('DOT-002 自定义 table offset：显式分区落入表保留扇区时拒绝，非对齐偏移同样拒绝', async () => {
+  {
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/custom-reserved',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml: CUSTOM_TABLE_OFFSET_TOML,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\n'
+          + 'early,data,nvs,0x30800,0x800,\n'
+          + 'factory,app,factory,0x40000,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/partition-invalid');
+    assert.match(result.error.message, /reserved|overlaps the partition table/i);
+    assert.equal(calls.length, 0);
+  }
+  {
+    const misalignedToml = CUSTOM_TABLE_OFFSET_TOML.replace('0x30000', '0x30001');
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/custom-misaligned',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml: misalignedToml,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/partition-invalid');
+    assert.match(result.error.message, /aligned|offset/i);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test('DOT-002 默认 table offset 0x8000：CSV 空偏移仍按 0x9000 起算推断到 0x10000', async () => {
+  const defaultToml = `[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions.csv"
+
+[build]
+target = "xtensa-esp32s3-none-elf"
+`;
+  const fixture = createCargoTomlFixture({
+    prefix: 'C:/proj/default-offset',
+    elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+    toml: defaultToml,
+    extraFiles: {
+      'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,,0x100000,\n',
+    },
+  });
+  const calls = [];
+  const runner = createRunner({ calls, fs: fixture.fs });
+  const { tool } = createToolFor({ fs: fixture.fs, runner });
+  const result = await tool.execute({
+    action: 'plan',
+    dryRun: true,
+    firmwarePath: fixture.elfPath,
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.offset, '0x10000');
+});
+
+test('DOT-003 多 target Cargo 配置：按 ELF 所在 target 选择 runner、分区与 table offset', async () => {
+  const twoTargetToml = `[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions-a.csv --partition-table-offset 0x8000"
+
+[target.xtensa-esp32s3-other-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions-b.csv --partition-table-offset 0x30000"
+`;
+  const tableA = 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,,0x100000,\n';
+  const tableB = 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,,0x100000,\n';
+  const fixture = createCargoTomlFixture({
+    prefix: 'C:/proj/multi-target',
+    elfSub: 'target/xtensa-esp32s3-other-elf/release/receiver.elf',
+    toml: twoTargetToml,
+    extraFiles: { 'partitions-a.csv': tableA, 'partitions-b.csv': tableB },
+  });
+  const calls = [];
+  const runner = createRunner({ calls, fs: fixture.fs });
+  const { tool } = createToolFor({ fs: fixture.fs, runner });
+  const result = await tool.execute({
+    action: 'plan',
+    dryRun: true,
+    firmwarePath: fixture.elfPath,
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.chip, 'esp32s3');
+  assert.equal(result.offset, '0x40000');
+  assert.equal(result.partition.offset, '0x40000');
+  assert.equal(result.mapping.partitionTableName, 'partitions-b.csv');
+  assert.equal(result.mapping.cargoTarget, 'xtensa-esp32s3-other-elf');
+});
+
+test('DOT-003 多 target：首个 target runner 非 espflash 不占位，选实际 target 的合法 runner', async () => {
+  const toml = `[target.xtensa-esp32c3-none-elf]
+runner = "probe-rs run"
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions.csv"
+`;
+  const fixture = createCargoTomlFixture({
+    prefix: 'C:/proj/multi-target-first-other',
+    elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+    toml,
+    extraFiles: {
+      'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x10000,0x100000,\n',
+    },
+  });
+  const calls = [];
+  const runner = createRunner({ calls, fs: fixture.fs });
+  const { tool } = createToolFor({ fs: fixture.fs, runner });
+  const result = await tool.execute({
+    action: 'plan',
+    dryRun: true,
+    firmwarePath: fixture.elfPath,
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.offset, '0x10000');
+  assert.equal(result.mapping.configName, '.cargo/config.toml');
+  assert.equal(result.mapping.cargoTarget, 'xtensa-esp32s3-none-elf');
+});
+
+test('DOT-003 非 target 节 runner 不占位，按 build.target 选择合法 target runner', async () => {
+  const toml = `[build]
+target = "xtensa-esp32s3-none-elf"
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions-wrong.csv"
+
+[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions-right.csv"
+`;
+  const fixture = createCargoTomlFixture({
+    prefix: 'C:/proj/non-target-runner',
+    elfSub: 'release/receiver.elf',
+    toml,
+    extraFiles: {
+      'partitions-wrong.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x10000,0x100000,\n',
+      'partitions-right.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x20000,0x100000,\n',
+    },
+  });
+  const calls = [];
+  const runner = createRunner({ calls, fs: fixture.fs });
+  const { tool } = createToolFor({ fs: fixture.fs, runner });
+  const result = await tool.execute({
+    action: 'plan',
+    dryRun: true,
+    firmwarePath: fixture.elfPath,
+    timeoutMs: 5000,
+  }, { scope: SCOPE });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.offset, '0x20000');
+  assert.equal(result.mapping.partitionTableName, 'partitions-right.csv');
+  assert.equal(result.mapping.cargoTarget, 'xtensa-esp32s3-none-elf');
+});
+
+test('DOT-003 多 target 缺少实际 target 线索时不猜选，cfg 条件 runner 明确拒绝', async () => {
+  {
+    const toml = `[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions-a.csv"
+
+[target.xtensa-esp32s3-other-elf]
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions-b.csv"
+`;
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/multi-target-ambiguous',
+      elfSub: 'receiver.elf',
+      toml,
+      extraFiles: {
+        'partitions-a.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x10000,0x100000,\n',
+        'partitions-b.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x20000,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/config-ambiguous');
+    assert.match(result.error.message, /target|runner/i);
+    assert.equal(calls.length, 0);
+  }
+  {
+    const toml = `[target.'cfg(unix)']
+runner = "espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions.csv"
+`;
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/cfg-runner',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x10000,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/config-invalid');
+    assert.match(result.error.message, /unsupported|cfg/i);
+    assert.equal(calls.length, 0);
   }
 });
 

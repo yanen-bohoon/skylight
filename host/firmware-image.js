@@ -774,46 +774,213 @@ function splitRunnerCommandLine(text) {
   return tokens;
 }
 
+function stripTomlComment(line) {
+  let quote = null;
+  for (let index = 0; index < line.length; index += 1) {
+    const ch = line[index];
+    if (quote !== null) {
+      if (ch === quote && line[index - 1] !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') return line.slice(0, index);
+  }
+  return line;
+}
+
+function parseTomlStringValue(raw) {
+  const text = String(raw ?? '').trim();
+  if (/^"(?:[^"\\]|\\.)*"$/.test(text)) {
+    try {
+      const parsed = JSON.parse(text);
+      return typeof parsed === 'string' ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  if (/^'[^']*'$/.test(text)) return text.slice(1, -1);
+  return null;
+}
+
+function parseCargoTargetSection(sectionName) {
+  if (!sectionName.startsWith('target.')) return { kind: 'other' };
+  const rawKey = sectionName.slice('target.'.length).trim();
+  if (rawKey === '') return { kind: 'unsupported', raw: rawKey };
+  let key = rawKey;
+  if ((rawKey.startsWith('"') && rawKey.endsWith('"')) || (rawKey.startsWith("'") && rawKey.endsWith("'"))) {
+    key = rawKey.slice(1, -1);
+  }
+  if (key === '' || /^cfg\s*\(/i.test(key) || !/^[A-Za-z0-9_.-]+$/.test(key)) {
+    return { kind: 'unsupported', raw: rawKey };
+  }
+  return { kind: 'target', key };
+}
+
+function normalizeCargoTargetKey(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+/** 从 Cargo 交叉目标输出路径 target/<triple>/<profile>/... 推断 ELF 所属 target。 */
+function cargoTargetFromFirmwarePath(firmwarePath) {
+  if (typeof firmwarePath !== 'string' || firmwarePath.trim() === '') return null;
+  const parts = firmwarePath.replace(/\\/g, '/').split('/').filter(Boolean);
+  let targetIndex = -1;
+  for (let index = 0; index < parts.length; index += 1) {
+    if (parts[index].toLowerCase() === 'target') targetIndex = index;
+  }
+  if (targetIndex < 0 || targetIndex + 1 >= parts.length) return null;
+  const candidate = parts[targetIndex + 1];
+  if (candidate === '' || /^(?:debug|release|doc|package)$/i.test(candidate)) return null;
+  if (!/^[A-Za-z0-9_.-]+$/.test(candidate)) return null;
+  return candidate;
+}
+
 /**
  * Rust / espflash（cargo-esp-config / .cargo/config.toml）runner 配置解析：
- * - 只从 espflash runner 读取 --chip / --flash-size / --flash-mode / --flash-freq /
+ * - 只从 `[target.<triple>]` 节读取 runner；非 target 节（如 `[build]`）的 runner 不占位；
+ * - 按 ELF 所属 target（`target/<triple>/...`）或 `[build].target` 选择唯一 runner；
+ *   两者冲突、多个 target 且无线索、cfg/数组等不支持语法都明确拒绝，禁止猜选；
+ * - 只从所选 espflash runner 读取 --chip / --flash-size / --flash-mode / --flash-freq /
  *   --partition-table / --partition-table-offset；
- * - 缺 --chip 时才从 Cargo target triple（如 xtensa-esp32s3-none-elf）推断；
- * - 缺 --flash-size 拒绝（不猜容量）；flash_mode/flash_freq 采用 espflash 默认
- *   dio/80m（构建清单样本亦为该默认值）。
+ * - 缺 --chip 时才从所选 Cargo target triple（如 xtensa-esp32s3-none-elf）推断；
+ * - 缺 --flash-size 拒绝（不猜容量）；flash_mode/flash_freq 采用 espflash 默认 dio/80m；
  * - 没有 espflash runner 的 TOML（例如只放 [env] 的 cargo-esp-config.toml）返回
  *   value:null，由发现阶段跳过，不算损坏配置。
  */
-function parseEspflashTomlConfig(text) {
-  let activeSection = '';
-  let runner = null;
-  let runnerTargetSection = null;
+function parseEspflashTomlConfig(text, { firmwarePath = null } = {}) {
+  const targetRunners = new Map();
+  const conditionalRunners = [];
+  const nonTargetEspflashRunners = [];
   let buildTarget = null;
+  let buildTargetUnsupported = null;
+  let buildTargetSeen = false;
+  const targetSectionsSeen = new Set();
+  let active = { kind: 'other', section: '', target: null, rawTarget: null, runnerSeen: false };
+
   for (const rawLine of String(text ?? '').split(/\r?\n/)) {
-    const line = rawLine.replace(/\s+#.*$/, '').trim();
-    if (line === '' || line.startsWith('#')) continue;
-    const section = /^\[([^\]]+)\]$/.exec(line);
+    const line = stripTomlComment(rawLine).trim();
+    if (line === '') continue;
+    const section = /^\[([^\[\]]+)\]$/.exec(line);
     if (section !== null) {
-      activeSection = section[1].trim();
+      const name = section[1].trim();
+      const parsedTarget = parseCargoTargetSection(name);
+      active = {
+        kind: parsedTarget.kind,
+        section: name,
+        target: parsedTarget.key ?? null,
+        rawTarget: parsedTarget.raw ?? null,
+        runnerSeen: false,
+      };
+      if (parsedTarget.kind === 'target') {
+        const key = normalizeCargoTargetKey(parsedTarget.key);
+        if (targetSectionsSeen.has(key)) {
+          return { ok: false, message: `duplicate Cargo target section [${name}]` };
+        }
+        targetSectionsSeen.add(key);
+      }
       continue;
     }
-    if (runner === null) {
-      const match = /^runner\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$/.exec(line);
-      if (match !== null) {
-        runner = match[1] ?? match[2] ?? '';
-        runnerTargetSection = activeSection.startsWith('target.') ? activeSection.slice('target.'.length).trim() : null;
+    if (/^runner\s*=/.test(line)) {
+      const runnerValue = parseTomlStringValue(line.replace(/^runner\s*=\s*/, ''));
+      if (active.kind === 'other') {
+        if (runnerValue !== null && /espflash/i.test(runnerValue)) {
+          nonTargetEspflashRunners.push({ section: active.section === '' ? '(root)' : active.section, runner: runnerValue });
+        }
         continue;
       }
+      const value = runnerValue;
+      if (value === null) {
+        return { ok: false, message: `unsupported TOML runner assignment in [${active.section}] (single-line string required)` };
+      }
+      if (active.runnerSeen) {
+        return { ok: false, message: `duplicate runner assignment in [${active.section}]` };
+      }
+      active.runnerSeen = true;
+      if (active.kind === 'target') {
+        targetRunners.set(normalizeCargoTargetKey(active.target), { target: active.target, runner: value });
+      } else {
+        conditionalRunners.push({ target: active.rawTarget ?? active.section, runner: value });
+      }
+      continue;
     }
-    const targetMatch = /^target\s*=\s*(?:"([^"]*)"|'([^']*)')\s*$/.exec(line);
-    if (targetMatch !== null && buildTarget === null) {
-      buildTarget = targetMatch[1] ?? targetMatch[2] ?? '';
+    if (active.kind === 'other' && active.section === 'build' && /^target\s*=/.test(line)) {
+      if (buildTargetSeen) return { ok: false, message: 'duplicate Cargo [build].target assignment' };
+      buildTargetSeen = true;
+      const rhs = line.replace(/^target\s*=\s*/, '').trim();
+      if (rhs.startsWith('[')) {
+        buildTargetUnsupported = 'Cargo [build].target arrays are not supported; cannot choose a single ELF target';
+        continue;
+      }
+      const value = parseTomlStringValue(rhs);
+      if (value === null || value.trim() === '') {
+        buildTargetUnsupported = 'Cargo [build].target must be a single string';
+        continue;
+      }
+      buildTarget = value.trim();
     }
   }
-  if (runner === null || !/espflash/i.test(runner)) return { ok: true, value: null };
+
+  if (buildTargetUnsupported !== null) return { ok: false, message: buildTargetUnsupported };
+  if (conditionalRunners.some((entry) => /espflash/i.test(entry.runner))) {
+    return {
+      ok: false,
+      message: `unsupported Cargo runner target selector (${conditionalRunners.map((entry) => entry.target).join(', ')}); cannot bind espflash layout to the ELF target`,
+    };
+  }
+  const pathTarget = cargoTargetFromFirmwarePath(firmwarePath);
+  if (pathTarget !== null && buildTarget !== null
+    && normalizeCargoTargetKey(pathTarget) !== normalizeCargoTargetKey(buildTarget)) {
+    return {
+      ok: false,
+      message: `ELF target ${pathTarget} does not match Cargo [build].target ${buildTarget}; refusing to guess flash layout`,
+    };
+  }
+  const actualTarget = pathTarget ?? buildTarget ?? null;
+  let selected = null;
+  if (actualTarget !== null) {
+    selected = targetRunners.get(normalizeCargoTargetKey(actualTarget)) ?? null;
+    if (selected === null) {
+      if (targetRunners.size === 0) {
+        if (nonTargetEspflashRunners.length > 0) {
+          return {
+            ok: false,
+            message: `espflash runner outside [target.<triple>] is not supported (${nonTargetEspflashRunners.map((entry) => entry.section).join(', ')})`,
+          };
+        }
+        return { ok: true, value: null };
+      }
+      return {
+        ok: false,
+        message: `no Cargo runner for ELF target ${actualTarget}; configured targets: ${[...targetRunners.values()].map((entry) => entry.target).join(', ')}`,
+      };
+    }
+  } else if (targetRunners.size === 0) {
+    if (nonTargetEspflashRunners.length > 0) {
+      return {
+        ok: false,
+        message: `espflash runner outside [target.<triple>] is not supported (${nonTargetEspflashRunners.map((entry) => entry.section).join(', ')})`,
+      };
+    }
+    return { ok: true, value: null };
+  } else if (targetRunners.size > 1) {
+    return {
+      ok: false,
+      ambiguous: true,
+      message: `multiple Cargo target runners (${[...targetRunners.values()].map((entry) => entry.target).join(', ')}) and no ELF target or build.target to choose one`,
+    };
+  } else {
+    selected = [...targetRunners.values()][0];
+  }
+  const runner = selected.runner;
+  if (!/espflash/i.test(runner)) return { ok: true, value: null };
   const tokens = splitRunnerCommandLine(runner);
   const espflashIndex = tokens.findIndex((token) => /(?:^|[\\/])(?:cargo-)?espflash(?:\.exe)?$/i.test(token));
-  if (espflashIndex < 0) return { ok: true, value: null };
+  if (espflashIndex < 0) {
+    return { ok: false, message: `unsupported espflash runner command for [target.${selected.target}]` };
+  }
   const options = {};
   for (let index = espflashIndex + 1; index < tokens.length; index += 1) {
     const token = tokens[index];
@@ -839,12 +1006,20 @@ function parseEspflashTomlConfig(text) {
     else if (key === '--partition-table') options.partitionTable = value;
     else if (key === '--partition-table-offset') options.partitionTableOffset = value;
   }
-  const targetTriple = runnerTargetSection ?? buildTarget ?? '';
-  let chip = options.chip ?? null;
-  if (chip === null && targetTriple !== '') {
+  const targetTriple = selected.target ?? actualTarget ?? '';
+  let inferredChip = null;
+  if (targetTriple !== '') {
     const inferred = /^(?:xtensa|riscv32[a-z0-9]*)-(esp32[a-z0-9]*)-/i.exec(targetTriple);
-    if (inferred !== null) chip = inferred[1];
+    if (inferred !== null) inferredChip = inferred[1];
   }
+  if (options.chip !== undefined && inferredChip !== null
+    && normalizeChipName(options.chip) !== normalizeChipName(inferredChip)) {
+    return {
+      ok: false,
+      message: `espflash runner --chip ${options.chip} conflicts with Cargo target ${targetTriple} (${inferredChip})`,
+    };
+  }
+  const chip = options.chip ?? inferredChip;
   if (chip === null || chip.trim() === '') {
     return { ok: false, message: 'espflash runner is missing --chip (and no ESP32 Cargo target triple was found)' };
   }
@@ -880,6 +1055,7 @@ function parseEspflashTomlConfig(text) {
       app: null,
       unsupportedFlags: [],
       espflash: true,
+      cargoTarget: selected.target,
     },
   };
 }
@@ -888,7 +1064,7 @@ function parseConfigDocument(fileName, text, options = {}) {
   if (fileName === 'flasher_args.json') return parseFlasherArgsJson(text);
   if (fileName === 'flash_project_args') return parseFlashProjectArgs(text, options);
   if (fileName === 'skylight-flash-config.json') return parseExplicitFlashConfig(text);
-  if (isEspflashConfigName(fileName)) return parseEspflashTomlConfig(text);
+  if (isEspflashConfigName(fileName)) return parseEspflashTomlConfig(text, options);
   return { ok: false, message: `unsupported config file ${fileName}` };
 }
 
@@ -948,6 +1124,7 @@ function normalizeConfigParsed(parsed, { configName, configPath, configDir, conf
       partitionTable: parsed.partitionTable,
       app: parsed.app,
       espflash: parsed.espflash === true,
+      cargoTarget: parsed.cargoTarget ?? null,
       globalOptions: allowSubArgs ? null : parsed.globalOptions ?? null,
       elf2imageOptions: parsed.elf2imageOptions ?? null,
     },
@@ -961,6 +1138,7 @@ function configSignature(config) {
     flashSizeBytes: config.flashSizeBytes,
     flashFreq: config.flashFreq.toLowerCase(),
     flashFiles: config.flashFiles.map((entry) => [entry.offset, normalizedComparablePath(entry.file)]),
+    cargoTarget: config.cargoTarget ?? null,
     partitionTable: config.partitionTable === null ? null : {
       file: config.partitionTable.file === undefined ? null : normalizedComparablePath(config.partitionTable.file),
       offset: config.partitionTable.offset ?? null,
@@ -1079,9 +1257,12 @@ async function discoverConfigs({ fileSystem, firmwarePath, scope }) {
         return levelOneFailure('flash/config-invalid', `${candidate.configName}: invalid leading token ${tokens[0]}`);
       }
     }
-    const parsed = parseConfigDocument(candidate.configName, read.text, { requireChip: !isSubArgs });
+    const parsed = parseConfigDocument(candidate.configName, read.text, { requireChip: !isSubArgs, firmwarePath });
     if (!parsed.ok) {
-      return levelOneFailure('flash/config-invalid', `${candidate.configName}: ${parsed.message}`);
+      return levelOneFailure(
+        parsed.ambiguous ? 'flash/config-ambiguous' : 'flash/config-invalid',
+        `${candidate.configName}: ${parsed.message}`,
+      );
     }
     if (parsed.value === null) continue;
     const normalized = normalizeConfigParsed(parsed.value, {
@@ -1257,6 +1438,7 @@ const PARTITION_MD5_OFFSET = 0xb0;
 const PARTITION_ENTRY_BYTES = 32;
 const PARTITION_MAX_ENTRIES = 95;
 const APP_PARTITION_ALIGNMENT = 0x10000;
+const PARTITION_TABLE_SECTOR_BYTES = 0x1000;
 
 export function parseBinaryPartitionTable(buffer) {
   if (!Buffer.isBuffer(buffer) || buffer.length < 2 * PARTITION_ENTRY_BYTES) {
@@ -1340,7 +1522,8 @@ export function parseBinaryPartitionTable(buffer) {
   return { ok: true, partitions, tableSize: matched.end };
 }
 
-function parseCsvPartitionTable(text) {
+function parseCsvPartitionTable(text, options = {}) {
+  const { startOffset = null, tableOffset = null, tableReservedBytes = null } = options ?? {};
   const partitions = [];
   const lines = [];
   for (const rawLine of text.split(/\r?\n/)) {
@@ -1351,7 +1534,16 @@ function parseCsvPartitionTable(text) {
     if (fields[0].toLowerCase() === 'name' && fields[1].toLowerCase() === 'type') continue;
     lines.push(fields);
   }
-  let nextOffset = 0x9000;
+  // DOT-002：CSV 自动偏移从已确认的分区表偏移 + 保留扇区起算（默认 0x8000 + 0x1000 = 0x9000）。
+  const reserved = Number.isSafeInteger(tableReservedBytes) && tableReservedBytes >= PARTITION_TABLE_SECTOR_BYTES
+    ? tableReservedBytes
+    : PARTITION_TABLE_SECTOR_BYTES;
+  const resolvedStart = Number.isSafeInteger(startOffset) && startOffset >= 0
+    ? startOffset
+    : Number.isSafeInteger(tableOffset) && tableOffset >= 0
+      ? tableOffset + reserved
+      : 0x9000;
+  let nextOffset = resolvedStart;
   for (const fields of lines) {
     const [name, typeRaw, subtypeRaw, offsetRaw, sizeRaw, flagsRaw] = fields;
     if (!name) return { ok: false, message: 'partition CSV entry has an empty name' };
@@ -1435,6 +1627,14 @@ async function resolvePartitionTable({ fileSystem, config, configSources, direct
   }
   const tableFileRef = explicit?.file ?? tableEntry?.file ?? null;
   const tableOffset = explicit?.offset ?? tableEntry?.offset ?? null;
+  if (tableOffset !== null && (!Number.isSafeInteger(tableOffset) || tableOffset < 0
+    || tableOffset % PARTITION_TABLE_SECTOR_BYTES !== 0)) {
+    return levelOneFailure(
+      'flash/partition-invalid',
+      `partition table offset ${typeof tableOffset === 'number' ? formatOffsetHex(tableOffset) : String(tableOffset)} must be ${formatOffsetHex(PARTITION_TABLE_SECTOR_BYTES)}-aligned`,
+    );
+  }
+  const csvStartOffset = tableOffset === null ? undefined : tableOffset + PARTITION_TABLE_SECTOR_BYTES;
   const candidates = [];
   if (tableFileRef !== null) {
     const baseDirs = [config.configDir, ...directories];
@@ -1484,11 +1684,11 @@ async function resolvePartitionTable({ fileSystem, config, configSources, direct
     }
     let parsed;
     if (/\.csv$/i.test(candidate.tableName)) {
-      parsed = parseCsvPartitionTable(read.text);
+      parsed = parseCsvPartitionTable(read.text, csvStartOffset === undefined ? undefined : { startOffset: csvStartOffset });
     } else {
       parsed = parseBinaryPartitionTable(read.buffer);
       if (!parsed.ok && read.text.includes(',') && !read.text.includes('\0')) {
-        parsed = parseCsvPartitionTable(read.text);
+        parsed = parseCsvPartitionTable(read.text, csvStartOffset === undefined ? undefined : { startOffset: csvStartOffset });
       }
     }
     if (!parsed.ok) {
@@ -1524,16 +1724,23 @@ async function resolvePartitionTable({ fileSystem, config, configSources, direct
       'partition table flash offset is not confirmed by project flash config',
     );
   }
-  if (tableOffset < 0 || tableOffset + table.tableSize > config.flashSizeBytes) {
+  // 分区表占用至少一个完整 flash 扇区（默认表偏移 0x8000 → 首分区默认 0x9000），
+  // 不能只按逻辑 MD5 表长判断保留区。
+  const tableReservedBytes = Math.max(
+    PARTITION_TABLE_SECTOR_BYTES,
+    Math.ceil(table.tableSize / PARTITION_TABLE_SECTOR_BYTES) * PARTITION_TABLE_SECTOR_BYTES,
+  );
+  const tableReservedEnd = tableOffset + tableReservedBytes;
+  if (tableOffset < 0 || tableReservedEnd > config.flashSizeBytes) {
     return levelOneFailure('flash/partition-invalid', 'partition table lies outside the configured flash size');
   }
   for (const partition of table.partitions) {
-    const overlapsTable = partition.offset < tableOffset + table.tableSize
+    const overlapsTable = partition.offset < tableReservedEnd
       && partition.offset + partition.size > tableOffset;
     if (overlapsTable) {
       return levelOneFailure(
         'flash/partition-invalid',
-        `partition ${partition.name} overlaps the partition table at ${formatOffsetHex(tableOffset)}`,
+        `partition ${partition.name} overlaps the reserved partition table region at ${formatOffsetHex(tableOffset)}..${formatOffsetHex(tableReservedEnd)}`,
       );
     }
   }
@@ -1542,6 +1749,8 @@ async function resolvePartitionTable({ fileSystem, config, configSources, direct
     value: {
       table,
       tableOffset,
+      tableReservedBytes,
+      tableReservedEnd,
       tableEntryFile: tableFileRef,
       tableOffsetHex: formatOffsetHex(tableOffset),
     },
@@ -1783,6 +1992,7 @@ export async function resolveElfTarget({
     configSha256: config.configSha256,
     partitionTableName: tableResult.value.table.tableName,
     partitionTableSha256: tableResult.value.table.tableSha256,
+    ...(typeof config.cargoTarget === 'string' && config.cargoTarget !== '' ? { cargoTarget: config.cargoTarget } : {}),
   };
   config.partitionTableSha256 = tableResult.value.table.tableSha256;
   // 阻断 4：清单绑定必须基于当前源 ELF 与当前构建参数，先算绑定再读清单。

@@ -378,7 +378,9 @@ test('serial_flash flash: expected chip mismatch aborts the write and resumes', 
 
 test('serial_flash flash expectedChip: a partial probe still allows the write', async () => {
   const { service: serviceBundle } = createService();
+  const calls = [];
   const processRunner = async (_command, args) => {
+    calls.push([...args]);
     if (args.includes('chip_id')) {
       return { exitCode: null, stdout: 'Chip is ESP32-S3\nFlash size: 4MB', stderr: '', timedOut: true };
     }
@@ -400,8 +402,12 @@ test('serial_flash flash expectedChip: a partial probe still allows the write', 
     expectedChip: 'esp32s3',
   }, { scope: FLASH_SCOPE });
 
-  assert.equal(result.ok, true);
-  assert.equal(result.action, 'flash');
+  // DOT-001：标题为 test-integrity 保持不变；超时/部分探测不再能作为可写容量证据。
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'flash/capacity-unverified');
+  assert.equal(result.error.details.reason, 'flash-capacity-probe-incomplete');
+  assert.equal(result.executed, false);
+  assert.equal(calls.some((args) => args.includes('write_flash')), false);
 });
 
 test('serial_flash: truncates process output to a bounded tail', async () => {
