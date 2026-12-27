@@ -70,10 +70,16 @@ import { createSerialEventSource, serialTraceEventOf } from './debug-event-sourc
 import { evaluateGrant, isCleanupGrant } from './debug-grants.js';
 import { authorizeHostAction } from './actions.js';
 import { loadElfFile } from './debug-elf.js';
+import {
+  MAC_PATTERN,
+  queryWindowsPnp,
+  resolveWindowsProbePlan,
+} from './debug-probe-pnp.js';
 import { CHANNEL_ROLE } from './session-registry.js';
 import {
   PhysicalPortLock,
   PHYSICAL_PORT_BUSY_REASON,
+  canonicalPortPath,
   physicalPortResourceKeys,
 } from './physical-port-lock.js';
 import { createDeviceClaimStore } from './device-claim-store.js';
@@ -301,6 +307,8 @@ function loadElfRegistry(env, elfs) {
  *   adapterFactory?: Function | null,
  *   enumerateProbes?: Function | null,
  *   listSerialPorts?: Function | null,
+ *   platform?: string,
+ *   pnpQuery?: Function | null,
  *   grants?: Array<object>,
  *   elfs?: object | null,
  *   closeTimeoutMs?: number,
@@ -321,6 +329,8 @@ export function createDebugToolService({
   adapterFactory = null,
   enumerateProbes = null,
   listSerialPorts = null,
+  platform = process.platform,
+  pnpQuery = null,
   grants = null,
   deferLedger = false,
   elfs = null,
@@ -398,6 +408,7 @@ export function createDebugToolService({
   const plans = new Map();
   const experiments = new Map();
   const requestCache = new Map();
+  const discoveredProbeIdentities = new Map();
   const generationByTarget = new Map();
   const sourceTraces = new Map();
   let adapterSequence = 0;
@@ -1889,12 +1900,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   /* ───────────────────────── debug_session ───────────────────────── */
 
   /**
-   * 探针枚举结果归一：默认枚举器返回 `{matched, authorized, unauthorized, unrecognized}`；
+   * 探针枚举结果归一：默认枚举器返回 `{matched, authorized, unauthorized, unrecognized, errors}`；
    * 测试/旧注入枚举器返回数组时视为已授权探针（matched=authorized）。
    */
   function enumerationParts(result) {
     if (Array.isArray(result)) {
-      return { matched: result, authorized: result, unauthorized: [], unrecognized: 0 };
+      return { matched: result, authorized: result, unauthorized: [], unrecognized: 0, errors: [] };
     }
     if (isPlainObject(result)) {
       const authorized = Array.isArray(result.authorized)
@@ -1905,14 +1916,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const unauthorized = Array.isArray(result.unauthorized)
         ? result.unauthorized
         : matched.filter((entry) => !authorizedRefs.has(textOf(entry?.probeRef)));
+      const errors = Array.isArray(result.errors) ? result.errors.filter((entry) => isPlainObject(entry)) : [];
       return {
         matched,
         authorized,
         unauthorized,
         unrecognized: Number.isInteger(result.unrecognized) ? result.unrecognized : 0,
+        errors,
       };
     }
-    return { matched: [], authorized: [], unauthorized: [], unrecognized: 0 };
+    return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, errors: [] };
   }
 
   /** 系统只读枚举：serialport.list() 不打开端口、不启动 OpenOCD；默认关闭时不 import 原生模块。 */
@@ -1931,6 +1944,53 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     try {
       const ports = await listSystemSerialPorts();
+      const authorize = (mac) => authorizeHostAction(authorizedCtx, {
+        action: 'connect', impacts: ['control'], deviceId: `esp32s3:${mac}`, aliases: ['open'],
+      }).ok === true;
+      if (platform === 'win32') {
+        const plan = await resolveWindowsProbePlan({
+          ports,
+          queryPnp: typeof pnpQuery === 'function' ? pnpQuery : queryWindowsPnp,
+        });
+        const matched = [];
+        const authorized = [];
+        const unauthorized = [];
+        for (const entry of plan.resolved) {
+          const port = entry.port;
+          const composite = entry.composite;
+          const probe = {
+            probeRef: `usb-serial:${port.path}`,
+            kind: 'usb-serial-function',
+            locator: port.path,
+            vendorId: port.vendorId ?? null,
+            productId: port.productId ?? null,
+            serialNumber: composite === null ? (port.serialNumber ?? null) : entry.mac,
+            recognized: true,
+            identitySource: entry.identitySource,
+            ...(composite === null ? {} : {
+              mac: entry.mac,
+              pnpId: textOf(port.pnpId),
+              parentPnpId: composite.parentInstanceId,
+              serialInterfaceId: composite.serialInterfaceId,
+              jtagInterfaceId: composite.jtagInterfaceId,
+              containerId: composite.containerId,
+              parentContainerId: composite.parentContainerId ?? null,
+              parentHubPnpId: composite.parentHubPnpId ?? null,
+              interfaceSerialNumber: port.serialNumber ?? null,
+            }),
+          };
+          matched.push(probe);
+          (authorize(entry.mac) ? authorized : unauthorized).push(probe);
+        }
+        return {
+          matched,
+          authorized,
+          unauthorized,
+          unrecognized: plan.unrecognized,
+          errors: plan.errors,
+          ...(plan.failed ? { failed: true } : {}),
+        };
+      }
       const candidates = (Array.isArray(ports) ? ports : []).filter(port => String(port.vendorId).toUpperCase() === '303A'
         && String(port.productId) === '1001' && textOf(port.path) !== null);
       const matched = candidates.filter(port => {
@@ -1954,10 +2014,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       const unauthorized = [];
       for (const port of matched) {
         const mac = textOf(port.serialNumber).toUpperCase();
-        const allowed = authorizeHostAction(authorizedCtx, {
-          action: 'connect', impacts: ['control'], deviceId: `esp32s3:${mac}`, aliases: ['open'],
-        }).ok === true;
-        (allowed ? authorized : unauthorized).push(toProbe(port));
+        (authorize(mac) ? authorized : unauthorized).push(toProbe(port));
       }
       return {
         matched: matched.map(toProbe),
@@ -2025,6 +2082,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           authorized: 0,
           unauthorized: 0,
           unrecognized: 0,
+          errors: [],
           target: null,
           unauthorizedProbes: [],
         },
@@ -2041,7 +2099,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const parts = enumerationParts(result);
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
-    const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed
+    if (!failed) {
+      // 选择绑定到可信调用方与已确认的稳定目标：只更新本次成功发现且已授权的目标条目；
+      // 空扫描、错误、无关目标或另一调用方的发现都不覆盖原选择。失效选择只能由原调用方
+      // 成功重新发现同一稳定目标后刷新。
+      for (const probe of authorized) {
+        const targetKey = probeStableTargetKeyOf(probe);
+        if (targetKey === null) continue;
+        discoveredProbeIdentities.set(probeSelectionKeyOf(ctx, scope, targetKey), probeIdentityFieldsOf(probe));
+      }
+    }
+    const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed && parts.errors.length === 0
       ? offlineTargetOf(scope)
       : null;
     let state;
@@ -2075,6 +2143,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         authorized: parts.authorized.length,
         unauthorized: parts.unauthorized.length,
         unrecognized: parts.unrecognized,
+        errors: parts.errors,
         target: offlineTarget,
         // 越权拒绝不泄露其他项目/设备绑定细节：未授权探针只计数，不回显定位器。
         unauthorizedProbes: [],
@@ -2092,7 +2161,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return null;
   }
 
-  const MAC_PATTERN = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
   const MAC_IN_TEXT = /([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/;
 
   function parseDeviceRefOf(deviceRef) {
@@ -2123,7 +2191,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 没有枚举命中、重复候选、身份无法无损确认、与 deviceRef 不一致或目标不唯一时，
    * 都在 spawn/连接/目标干预前明确拒绝；适配器另行用 adapter serial 选中该探针。
    */
-  async function resolveProbeBinding(ctx, params, scope, target) {
+  async function resolveProbeBinding(ctx, params, scope, target, phase = 'probe-check') {
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
     let result = null;
@@ -2132,13 +2200,22 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     } catch {
       result = null;
     }
-    const list = enumerationParts(result).authorized;
-    const matches = list.filter((entry) => textOf(entry?.probeRef) === probeRef);
+    const parts = enumerationParts(result);
+    const list = parts.authorized;
+    const canonicalRequestedProbeRef = canonicalProbeRefOf(probeRef);
+    const matches = canonicalRequestedProbeRef === null
+      ? []
+      : list.filter((entry) => canonicalProbeRefOf(entry?.probeRef) === canonicalRequestedProbeRef);
     if (matches.length === 0) {
       return {
         failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 不在受控探针枚举里，拒绝连接`, {
           stage: 'preflight', executed: false,
-          details: { reason: 'probe-ref-not-found', probeRef, enumerated: list.length },
+          details: {
+            reason: 'probe-ref-not-found',
+            probeRef,
+            enumerated: list.length,
+            ...(parts.errors.length === 0 ? {} : { enumerationErrors: parts.errors }),
+          },
         }),
       };
     }
@@ -2182,6 +2259,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         failure: debugEnvelopeError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
           stage: 'preflight', executed: false,
           details: { reason: 'target-ambiguous', deviceId: target.deviceId, candidates: sameTarget.map((entry) => textOf(entry?.probeRef)) },
+        }),
+      };
+    }
+    const discoveredIdentity = findDiscoveredProbeSelection(ctx, scope, probe);
+    if (discoveredIdentity !== null && probeIdentityChanged(discoveredIdentity, probe)) {
+      return {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 的物理身份自发现后已变化，拒绝连接；请重新发现稳定目标`, {
+          stage: 'authorize', executed: false,
+          details: { reason: 'probe-identity-changed', phase, probeRef },
         }),
       };
     }
@@ -2338,7 +2424,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const raw = isPlainObject(probe) ? probe : {};
     const locator = textOf(raw.locator) ?? textOf(raw.path) ?? null;
     const path = textOf(raw.path) ?? locator;
-    return physicalPortResourceKeys({
+    const keys = physicalPortResourceKeys({
       path,
       stableId: textOf(raw.stableId) ?? textOf(raw.pnpId),
       strongStableId: textOf(raw.pnpId) ?? textOf(raw.stableId),
@@ -2350,26 +2436,91 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         serialNumber: textOf(raw.serialNumber) ?? textOf(raw.serial) ?? textOf(raw.mac) ?? null,
       },
     });
+    // Windows 复合设备：同父 MI_00/MI_02 与父节点实例也纳入同一物理资源键集合，
+    // 串口会话与调试会话对同一物理设备互斥。
+    for (const value of [raw.parentPnpId, raw.jtagInterfaceId, raw.serialInterfaceId]) {
+      const text = textOf(value);
+      if (text !== null) keys.push(`id:${text.toUpperCase()}`);
+    }
+    return [...new Set(keys)];
   }
 
   function probeIdentityFieldsOf(probe) {
     const raw = isPlainObject(probe) ? probe : {};
     return {
-      probeRef: textOf(raw.probeRef),
+      probeRef: canonicalProbeRefOf(raw.probeRef),
       kind: textOf(raw.kind),
       mac: probeMacOf(raw),
-      locator: textOf(raw.locator)?.toUpperCase() ?? null,
+      locator: canonicalPortPath(textOf(raw.locator)) ?? null,
       portGroup: probePortGroupOf(raw),
       serialNumber: (textOf(raw.serialNumber) ?? textOf(raw.serial))?.toUpperCase() ?? null,
       vendorId: textOf(raw.vendorId)?.toUpperCase() ?? null,
       productId: textOf(raw.productId)?.toUpperCase() ?? null,
       pnpId: textOf(raw.pnpId)?.toUpperCase() ?? null,
+      parentPnpId: textOf(raw.parentPnpId)?.toUpperCase() ?? null,
+      serialInterfaceId: textOf(raw.serialInterfaceId)?.toUpperCase() ?? null,
+      jtagInterfaceId: textOf(raw.jtagInterfaceId)?.toUpperCase() ?? null,
+      containerId: textOf(raw.containerId)?.toUpperCase() ?? null,
+      parentContainerId: textOf(raw.parentContainerId)?.toUpperCase() ?? null,
+      parentHubPnpId: textOf(raw.parentHubPnpId)?.toUpperCase() ?? null,
       stableId: textOf(raw.stableId)?.toUpperCase() ?? null,
     };
   }
 
   function probeIdentityChanged(before, after) {
     return JSON.stringify(probeIdentityFieldsOf(before)) !== JSON.stringify(probeIdentityFieldsOf(after));
+  }
+
+  /** 可信调用方键：verified clientId 优先；root/global 令牌退回已验证 identity。 */
+  function discoveryCallerKeyOf(ctx) {
+    if (Number.isInteger(ctx?.clientId)) return `client:${ctx.clientId}`;
+    const identity = identityOf(ctx);
+    return `identity:${identity.kind}:${identity.actor}`;
+  }
+
+  /** Windows `usb-serial:` 端口引用按统一端口别名规则规范化；其他引用保持原语义。 */
+  function canonicalProbeRefOf(value) {
+    const text = textOf(value);
+    if (text === null) return null;
+    if (platform === 'win32' && /^usb-serial:/i.test(text)) {
+      const portPath = canonicalPortPath(text.slice('usb-serial:'.length));
+      return portPath === null ? null : `usb-serial:${portPath}`;
+    }
+    return text;
+  }
+
+  /** 已确认的稳定目标键：同一物理目标的路径重编号/别名或容器漂移仍关联原选择。 */
+  function probeStableTargetKeyOf(probe) {
+    const mac = probeMacOf(probe);
+    return mac === null ? null : `mac:${mac}`;
+  }
+
+  /** 发现选择按 项目 + 可信调用方 + 稳定目标 隔离。 */
+  function probeSelectionKeyOf(ctx, scope, targetKey) {
+    return `${scope.projectKey}\u0000${discoveryCallerKeyOf(ctx)}\u0000${targetKey}`;
+  }
+
+  /**
+   * 查找同一项目、同一可信调用方的既有发现选择：优先按稳定目标（MAC）关联，
+   * 使 Windows 端口别名/路径变化和容器漂移不能丢失原身份约束；稳定目标无记录时
+   * 再按规范化路径匹配同路径旧选择，防止相同路径换板后绕过复核。无匹配则保留首连行为。
+   */
+  function findDiscoveredProbeSelection(ctx, scope, probe) {
+    const targetKey = probeStableTargetKeyOf(probe);
+    if (targetKey !== null) {
+      const direct = discoveredProbeIdentities.get(probeSelectionKeyOf(ctx, scope, targetKey));
+      if (direct !== undefined) return direct;
+    }
+    const current = probeIdentityFieldsOf(probe);
+    const prefix = `${scope.projectKey}\u0000${discoveryCallerKeyOf(ctx)}\u0000`;
+    for (const [key, fields] of discoveredProbeIdentities) {
+      if (!key.startsWith(prefix)) continue;
+      const storedRef = canonicalProbeRefOf(fields?.probeRef);
+      const storedLocator = canonicalPortPath(textOf(fields?.locator));
+      if (current.probeRef !== null && storedRef === current.probeRef) return fields;
+      if (current.locator !== null && storedLocator === current.locator) return fields;
+    }
+    return null;
   }
 
   async function checkClaimIdentity(scope, target, probe) {
@@ -2441,9 +2592,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function resourceKeysOf({ deviceId = null, probeRef = null, probeSerial = null, probeLocator = null, portGroup = null }) {
     const keys = [];
     if (typeof deviceId === 'string' && deviceId !== '') keys.push(`device:${deviceId.toUpperCase()}`);
-    if (typeof probeRef === 'string' && probeRef !== '') keys.push(`probeRef:${probeRef}`);
+    const canonicalRef = canonicalProbeRefOf(probeRef) ?? probeRef;
+    if (typeof canonicalRef === 'string' && canonicalRef !== '') keys.push(`probeRef:${canonicalRef}`);
     if (typeof probeSerial === 'string' && probeSerial !== '') keys.push(`probeSerial:${probeSerial.toUpperCase()}`);
-    if (typeof probeLocator === 'string' && probeLocator !== '') keys.push(`probeLocator:${probeLocator}`);
+    const canonicalLocator = canonicalPortPath(probeLocator) ?? probeLocator;
+    if (typeof canonicalLocator === 'string' && canonicalLocator !== '') keys.push(`probeLocator:${canonicalLocator}`);
     if (typeof portGroup === 'string' && portGroup !== '') keys.push(`portGroup:${portGroup.toUpperCase()}`);
     return keys;
   }
@@ -2454,11 +2607,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (!isPlainObject(probe)) return null;
     for (const key of ['portGroup', 'portGroupRef', 'portGroupId', 'portGroupKey']) {
       const value = textOf(probe[key]);
-      if (value !== null) return value.toUpperCase();
+      if (value !== null) return canonicalPortPath(value) ?? value.toUpperCase();
     }
     for (const key of ['locator', 'serialNumber', 'mac']) {
       const value = textOf(probe[key]);
-      if (value !== null) return value.toUpperCase();
+      if (value !== null) return canonicalPortPath(value) ?? value.toUpperCase();
     }
     return null;
   }
@@ -2916,7 +3069,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
-    const probeBinding = await resolveProbeBinding(ctx, params, scope, target);
+    const probeBinding = await resolveProbeBinding(ctx, params, scope, target, 'open-initial');
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
         reason: probeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
@@ -3012,7 +3165,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // 核对设备认领身份与项目令牌活体，再做一次不再有 await 的统一同步校验，然后才提交驱动。
     auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
-    const freshProbeBinding = await resolveProbeBinding(ctx, params, scope, target);
+    const freshProbeBinding = await resolveProbeBinding(ctx, params, scope, target, 'open-final');
     if (freshProbeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', freshProbeBinding.failure.error.code, {
         reason: freshProbeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
@@ -3099,7 +3252,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return debugEnvelopeError('permission_denied', '最终提交前新鲜枚举的探针物理身份已变化，拒绝构造驱动', {
         stage: 'authorize',
         executed: false,
-        details: { reason },
+        details: { reason, phase: 'open-final' },
       });
     }
     probe = finalProbe;
@@ -7295,6 +7448,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     }
     requestCache.clear();
+    discoveredProbeIdentities.clear();
     if (ownsLedger) {
       persistRequestLedger();
       ownsLedger = false;

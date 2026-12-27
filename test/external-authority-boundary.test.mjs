@@ -235,14 +235,42 @@ test('zero-approval direct path: serial + SSH + debug + flash with no UI and no 
 test('DOT-001: default probe enumeration passes authenticated ctx; injected listSerialPorts drives open/authorize boundaries', async (t) => {
   const home = mkdtempSync(join(tmpdir(), 'dot001-probes-'));
   t.after(() => rm(home, { recursive: true, force: true }).catch(() => {}));
-  const ports = [
-    {
-      path: 'COM11', vendorId: '303A', productId: '1001', serialNumber: 'CC:68:C7:8D:B4:0C',
-    },
-    {
-      path: 'COM12', vendorId: '303A', productId: '1001', serialNumber: 'AA:BB:CC:DD:EE:02',
-    },
-  ];
+  const interfaceA = 'USB\\VID_303A&PID_1001&MI_00\\7&1B84EADD&0&0000';
+  const interfaceB = 'USB\\VID_303A&PID_1001&MI_00\\7&2B84EADD&0&0000';
+  const ports = process.platform === 'win32'
+    ? [
+      { path: 'COM11', vendorId: '303A', productId: '1001', serialNumber: '7&1B84EADD&0&0000', pnpId: interfaceA },
+      { path: 'COM12', vendorId: '303A', productId: '1001', serialNumber: '7&2B84EADD&0&0000', pnpId: interfaceB },
+    ]
+    : [
+      {
+        path: 'COM11', vendorId: '303A', productId: '1001', serialNumber: 'CC:68:C7:8D:B4:0C',
+      },
+      {
+        path: 'COM12', vendorId: '303A', productId: '1001', serialNumber: 'AA:BB:CC:DD:EE:02',
+      },
+    ];
+  const windowsRecord = (interfaceId, mac, jtagInterfaceId) => {
+    const parentId = `USB\\VID_303A&PID_1001\\${mac}`;
+    const containerId = '{11111111-2222-4333-8444-555555555555}';
+    return {
+      instanceId: interfaceId,
+      exists: true,
+      reportedInstanceId: interfaceId,
+      parent: parentId,
+      containerId,
+      busReportedDeviceDesc: 'USB JTAG/serial debug unit',
+      hardwareIds: ['USB\\VID_303A&PID_1001&REV_0101&MI_00', 'USB\\VID_303A&PID_1001&MI_00'],
+      parentInfo: {
+        instanceId: parentId,
+        parent: 'USB\\ROOT_HUB30\\5&00000001&0&0',
+        containerId,
+        busRelations: [interfaceId, jtagInterfaceId],
+        hardwareIds: ['USB\\VID_303A&PID_1001&REV_0101', 'USB\\VID_303A&PID_1001'],
+        busReportedDeviceDesc: 'USB JTAG/serial debug unit',
+      },
+    };
+  };
   const root = createHostServices({
     env: { SKYLIGHT_HOME: home, SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_OPENOCD_PATH: process.execPath },
     dataDir: join(home, 'data'),
@@ -250,6 +278,10 @@ test('DOT-001: default probe enumeration passes authenticated ctx; injected list
     warn: () => {},
     now: () => T0,
     debugListSerialPorts: async () => ports,
+    debugPnpQuery: async () => [
+      windowsRecord(interfaceA, 'CC:68:C7:8D:B4:0C', 'USB\\VID_303A&PID_1001&MI_02\\7&1B84EADD&0&0002'),
+      windowsRecord(interfaceB, 'AA:BB:CC:DD:EE:02', 'USB\\VID_303A&PID_1001&MI_02\\7&2B84EADD&0&0002'),
+    ],
     debugAdapterFactory: () => {
       const raw = createOpenOcdAdapter({
         command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
