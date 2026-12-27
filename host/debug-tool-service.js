@@ -73,6 +73,7 @@ import { loadElfFile } from './debug-elf.js';
 import {
   MAC_PATTERN,
   WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
+  WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS,
   queryWindowsPnp,
   resolveWindowsPnpQueryTimeoutMs,
   resolveWindowsProbePlan,
@@ -361,7 +362,8 @@ export function createDebugToolService({
     }
     return null;
   };
-  const resolvedPnpQueryTimeoutMs = (() => {
+  // Windows PnP 查询预算仅用于 win32 复合设备解析；非 Windows 不解析/不拦截 Windows 专属配置。
+  const resolvedPnpQueryTimeoutMs = platform === 'win32' ? (() => {
     try {
       return resolveWindowsPnpQueryTimeoutMs({
         timeoutMs: pnpQueryTimeoutMs ?? undefined,
@@ -371,7 +373,7 @@ export function createDebugToolService({
       if (error?.code !== WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE) throw error;
       return { configProblem: error };
     }
-  })();
+  })() : WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS;
   const resolveSessionBudget = () => {
     const configured = positiveBudget(sessionBudget)
       ?? positiveBudget(env?.[DEBUG_RESOURCE_ADMISSION.sessionBudgetEnv]);
@@ -2022,7 +2024,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (authorizedCtx === null || typeof authorizedCtx !== 'object') {
       return { matched: [], authorized: [], unauthorized: [], unrecognized: 0, failed: true };
     }
-    if (resolvedPnpQueryTimeoutMs?.configProblem !== undefined) {
+    // Windows 专属配置错误仅在 win32 分支中拦截，避免影响非 Windows 正常枚举/连接。
+    if (platform === 'win32' && resolvedPnpQueryTimeoutMs?.configProblem !== undefined) {
       return {
         matched: [],
         authorized: [],

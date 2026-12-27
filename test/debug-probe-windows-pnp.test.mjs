@@ -477,6 +477,44 @@ test('non-Windows enumeration is unchanged and never calls Windows PnP query', a
   assert.equal(fragmentOnLinux.pnpCalls.length, 0, '非 Windows 不走 PnP 解析');
 });
 
+test('non-Windows enumeration and open ignore invalid Windows-only PnP timeout config on linux/darwin', async (t) => {
+  const mac = 'CC:68:C7:8D:B4:0C';
+  const ports = [{ path: 'COM11', vendorId: '303A', productId: '1001', serialNumber: mac }];
+  const invalidConfigs = [
+    { label: 'env=bad', env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: 'bad' } },
+    { label: 'pnpQueryTimeoutMs=2147483648', pnpQueryTimeoutMs: WINDOWS_PNP_QUERY_MAX_TIMEOUT_MS + 1 },
+  ];
+  for (const platform of ['linux', 'darwin']) {
+    for (const config of invalidConfigs) {
+      const harness = makeHarness(t, { platform, ports, ...config });
+      const probes = await harness.call('debug.session', { action: 'probes' });
+      assert.equal(probes.ok, true, `${platform} ${config.label}: ${JSON.stringify(probes)}`);
+      assert.equal(probes.value.enumeration.state, 'connectable', `${platform} ${config.label}`);
+      assert.equal(probes.value.enumeration.matched, 1, `${platform} ${config.label}`);
+      assert.equal(probes.value.enumeration.authorized, 1, `${platform} ${config.label}`);
+      assert.deepEqual(probes.value.enumeration.errors, [], `${platform} ${config.label}`);
+      assert.equal(probes.value.probes[0].probeRef, 'usb-serial:COM11');
+
+      const open = await harness.call('debug.session', openParams(`non-win-${platform}-${config.label}`, {
+        deviceRef: `esp32s3:${mac}`,
+        probeRef: 'usb-serial:COM11',
+      }));
+      assert.equal(open.ok, true, `${platform} ${config.label} open: ${JSON.stringify(open)}`);
+      assert.equal(harness.created.length, 1, `${platform} ${config.label} 应正常建立适配器`);
+      assert.equal(harness.created[0].adapterSerial, mac);
+      assert.equal(harness.pnpCalls.length, 0, `${platform} ${config.label} 不得调用 Windows PnP`);
+      const close = await harness.call('debug.session', {
+        action: 'close',
+        sessionId: open.value.session.sessionId,
+        generation: open.value.session.generation,
+        reason: `non-win-${platform}-close`,
+      });
+      assert.equal(close.ok, true, JSON.stringify(close));
+      assertCleanReservation(harness.debugTools, `${platform} ${config.label}`);
+    }
+  }
+});
+
 test('Windows PnP query layer: parses sanitized real stdout and runs PowerShell hidden with env-only IDs', async () => {
   const parsed = parseWindowsPnpJson(`\uFEFF${fixture.pnpQueryStdout}`);
   assert.equal(parsed.length, 1);
