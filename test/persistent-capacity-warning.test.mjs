@@ -452,3 +452,165 @@ test('ADV-006 快照 rename 后目标验读失败：按主文件实占预警而�
   assert.equal(restarted.getStatus().capacity.level, 'critical');
   assert.ok(restarted.getStatus().capacity.warnings.some((item) => item.code === 'persistent-snapshot-capacity-critical'));
 });
+
+test('ADV-006 重启读文件与 stat 均失败：按可核实大小或不确定标示，恢复重启后与实占一致', (t) => {
+  const root = tempRoot(t);
+  const budget = {
+    snapshotWarnBytes: 100,
+    snapshotCriticalBytes: 200,
+    operationIndexWarnBytes: 10_000_000,
+    operationIndexCriticalBytes: 20_000_000,
+  };
+
+  // 故障 A：日志整行写入后 fsync 失败，随后保持 journal 读失败 + stat 不可用重启。
+  const journalPath = join(root, 'restart-journal', 'persistent-sessions.json');
+  const journalFile = `${journalPath}.journal`;
+  let failFsync = false;
+  let failJournalRead = false;
+  let failStat = false;
+  const journalFaultFs = {
+    fsyncSync() {
+      if (failFsync) {
+        const error = new Error('injected journal fsync failure');
+        error.code = 'EIO';
+        throw error;
+      }
+    },
+    statSync(path) {
+      if (failStat) {
+        const error = new Error('injected stat failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.statSync(path);
+    },
+    readFileSync(path, ...args) {
+      if (failJournalRead && path === journalFile) {
+        const error = new Error('injected journal read failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.readFileSync(path, ...args);
+    },
+  };
+  const writer = new PersistentSessionStore({
+    filePath: journalPath, now: tickNow(), fileSystem: journalFaultFs,
+    compactThresholdBytes: 1, capacityBudget: budget,
+  });
+  failFsync = true;
+  assert.throws(() => writer.openRound({
+    projectKey: PROJECT, objectKey: OBJECT, role: 'serial',
+    runtimeSessionId: 'rt-restart-journal',
+    operator: { actor: 'agent', kind: 'tool', agent: 'codex' },
+    operationId: 'cap-restart-journal-open', at: 1,
+  }));
+  const actualJournalBytes = statSync(journalFile).size;
+  assert.ok(actualJournalBytes > 200, `日志实占应越过临界阈值：${actualJournalBytes}`);
+  failJournalRead = true;
+  failStat = true;
+  const unreadable = new PersistentSessionStore({
+    filePath: journalPath, now: tickNow(), fileSystem: journalFaultFs,
+    compactThresholdBytes: 1, capacityBudget: budget,
+  });
+  const unreadableStatus = unreadable.getStatus();
+  assert.equal(unreadableStatus.status, 'degraded');
+  assert.equal(unreadableStatus.reason, 'journal-read-failed');
+  assert.equal(unreadableStatus.capacity.uncertain, true, '读与 stat 均失败时必须标示不确定，不得报 ok');
+  assert.deepEqual([...unreadableStatus.capacity.uncertainMetrics], ['journalBytes']);
+  assert.equal(unreadableStatus.capacity.level, 'warning');
+  assert.ok(unreadableStatus.capacity.warnings.some((item) => item.code === 'persistent-capacity-unverified'));
+  failJournalRead = false;
+  failStat = false;
+  const recovered = new PersistentSessionStore({
+    filePath: journalPath, now: tickNow(), fileSystem: noopFsync,
+    compactThresholdBytes: 1, capacityBudget: budget,
+  });
+  assert.equal(recovered.isDegraded, false);
+  assert.equal(recovered.getStatus().sequence, 1);
+  assert.equal(recovered.getStatus().capacity.level, 'critical');
+  assert.ok(recovered.getStatus().capacity.snapshotBytes > 200 || recovered.getStatus().capacity.journalBytes > 200,
+    `恢复重启后按实际主快照/日志通报容量：${JSON.stringify(recovered.getStatus().capacity)}`);
+  assert.ok(recovered.getStatus().capacity.warnings.some((item) =>
+    item.code === 'persistent-journal-capacity-critical' || item.code === 'persistent-snapshot-capacity-critical'));
+
+  // 故障 B：快照 rename 后目标验读失败，随后保持 snapshot 读失败 + stat 不可用重启。
+  const snapshotPath = join(root, 'restart-snapshot', 'persistent-sessions.json');
+  let failTargetVerify = false;
+  let failSnapshotRead = false;
+  const snapshotFaultFs = {
+    fsyncSync() {},
+    statSync(path) {
+      if (failStat) {
+        const error = new Error('injected stat failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.statSync(path);
+    },
+    readFileSync(path, ...args) {
+      if ((failTargetVerify || failSnapshotRead) && path === snapshotPath) {
+        const error = new Error('injected snapshot read failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.readFileSync(path, ...args);
+    },
+  };
+  const snapshotWriter = new PersistentSessionStore({
+    filePath: snapshotPath, now: tickNow(), fileSystem: snapshotFaultFs,
+    compactThresholdBytes: 1_000_000, capacityBudget: budget,
+  });
+  openEndRound(snapshotWriter, 0);
+  openEndRound(snapshotWriter, 1);
+  failTargetVerify = true;
+  assert.throws(() => snapshotWriter.compact());
+  const actualSnapshotBytes = statSync(snapshotPath).size;
+  assert.ok(actualSnapshotBytes > 200, `主快照实占应越过临界阈值：${actualSnapshotBytes}`);
+  failSnapshotRead = true;
+  failStat = true;
+  const unreadableSnapshot = new PersistentSessionStore({
+    filePath: snapshotPath, now: tickNow(), fileSystem: snapshotFaultFs,
+    compactThresholdBytes: 1_000_000, capacityBudget: budget,
+  });
+  const snapshotStatus = unreadableSnapshot.getStatus();
+  assert.equal(snapshotStatus.status, 'degraded');
+  assert.equal(snapshotStatus.reason, 'snapshot-read-failed');
+  assert.equal(snapshotStatus.capacity.uncertain, true, '主快照读与 stat 均失败时必须标示不确定');
+  assert.deepEqual([...snapshotStatus.capacity.uncertainMetrics], ['snapshotBytes']);
+  assert.equal(snapshotStatus.capacity.level, 'warning');
+  assert.ok(snapshotStatus.capacity.warnings.some((item) => item.code === 'persistent-capacity-unverified'));
+  failSnapshotRead = false;
+  failStat = false;
+  const snapshotRecovered = new PersistentSessionStore({
+    filePath: snapshotPath, now: tickNow(), fileSystem: noopFsync,
+    compactThresholdBytes: 1_000_000, capacityBudget: budget,
+  });
+  assert.equal(snapshotRecovered.isDegraded, false);
+  assert.equal(snapshotRecovered.getStatus().sequence, 4, '压缩由 open/end 与 journal 共同推进序号');
+  assert.equal(snapshotRecovered.getStatus().capacity.snapshotBytes, actualSnapshotBytes);
+  assert.equal(snapshotRecovered.getStatus().capacity.level, 'critical');
+
+  // 正常首次启动（文件不存在）不得把 0 B 误报为不确定或告警。
+  const freshPath = join(root, 'fresh', 'persistent-sessions.json');
+  let failFreshStat = true;
+  const freshFs = {
+    fsyncSync() {},
+    statSync(path) {
+      if (failFreshStat) {
+        const error = new Error('injected stat failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.statSync(path);
+    },
+  };
+  const fresh = new PersistentSessionStore({
+    filePath: freshPath, now: tickNow(), fileSystem: freshFs,
+    compactThresholdBytes: 1, capacityBudget: budget,
+  });
+  failFreshStat = false;
+  assert.equal(fresh.isDegraded, false);
+  assert.equal(fresh.getStatus().capacity.level, 'ok');
+  assert.equal(fresh.getStatus().capacity.uncertain, false);
+  assert.equal(fresh.getStatus().capacity.warnings.length, 0);
+});

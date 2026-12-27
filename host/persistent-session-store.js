@@ -974,6 +974,30 @@ export class PersistentSessionStore {
     }
   }
 
+  /** 启动读/检查失败时按可核实实占预警，无法核实时明确标示不确定；正常新库（文件不存在）不误报。 */
+  #capLoadFailureBytes(path, metric) {
+    const exists = typeof this.#fs.existsSync === 'function' ? this.#fs.existsSync(path) : false;
+    if (exists === false) {
+      if (metric === 'snapshotBytes') this.#snapshotBytes = 0;
+      else this.#journalBytes = 0;
+      return;
+    }
+    const actual = this.#actualFileBytes(path);
+    if (actual !== null) {
+      if (metric === 'snapshotBytes') {
+        this.#snapshotBytes = actual;
+        this.#snapshotUncertain = false;
+      } else {
+        this.#journalBytes = actual;
+        this.#journalUncertain = false;
+      }
+    } else if (metric === 'snapshotBytes') {
+      this.#snapshotUncertain = true;
+    } else {
+      this.#journalUncertain = true;
+    }
+  }
+
   #assertWritable(operation) {
     if (this.#degraded === null) return;
     throw new PersistentSessionError(
@@ -2659,6 +2683,7 @@ export class PersistentSessionStore {
     try {
       snapshotExists = this.#fs.existsSync(this.#filePath);
     } catch (error) {
+      this.#capLoadFailureBytes(this.#filePath, 'snapshotBytes');
       this.#setDegraded('snapshot-read-failed', '检查持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2667,6 +2692,7 @@ export class PersistentSessionStore {
     try {
       journalExists = this.#fs.existsSync(this.#journalPath);
     } catch (error) {
+      this.#capLoadFailureBytes(this.#journalPath, 'journalBytes');
       this.#setDegraded('journal-read-failed', '检查持久日志失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2698,6 +2724,7 @@ export class PersistentSessionStore {
       this.#snapshotBytes = Buffer.byteLength(snapshotText, 'utf8');
       this.#snapshotUncertain = false;
     } catch (error) {
+      this.#capLoadFailureBytes(this.#filePath, 'snapshotBytes');
       this.#setDegraded('snapshot-read-failed', '读取持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2742,6 +2769,7 @@ export class PersistentSessionStore {
       try {
         journalText = this.#fs.readFileSync(this.#journalPath, 'utf8');
       } catch (error) {
+        this.#capLoadFailureBytes(this.#journalPath, 'journalBytes');
         this.#setDegraded('journal-read-failed', '读取持久增量日志失败，已保留原件并禁止写入', {
           errorCode: typeof error?.code === 'string' ? error.code : null,
         });

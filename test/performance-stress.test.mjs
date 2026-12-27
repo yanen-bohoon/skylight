@@ -41,6 +41,8 @@ import { ClientRegistry } from '../host/client-registry.js';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createActionDispatcher } from '../host/actions.js';
+import { ProjectRegistry } from '../host/project-registry.js';
+import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 
 const TEST_FILE = 'test/performance-stress.test.mjs';
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
@@ -942,6 +944,146 @@ registerReplayMetaTest('P4-race: root 轮换复用 clientId 1 后旧请求不得
     assert.equal(rejected.ok, false, JSON.stringify(rejected));
     assert.equal(rejected.error.details?.reason, 'probe-identity-changed');
     assert.equal(h.debugTools.stats().discoveredSelections, 1);
+  } finally {
+    await h.dispose();
+  }
+});
+
+/* ───────────────── P4 生产分发入口：源码目录发现 → 项目键连接 ───────────────── */
+
+async function createProjectDirDiscoveryHarness(t) {
+  const home = mkdtempSync(join(tmpdir(), 'skylight-perf-projectdir-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const projects = new ProjectRegistry({
+    documentStore: new JsonFileDocumentStore({ path: join(home, 'projects.json') }),
+    now: () => DEBUG_FIXTURE_T0,
+    legacyKeys: async () => [],
+  });
+  const created = await projects.create({ name: 'Sample', folders: ['C:/src/sample'] });
+  const clients = new ClientRegistry({
+    rootToken: Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 17 + 5) & 0xff)).toString('base64url'),
+    now: () => DEBUG_FIXTURE_T0,
+  });
+  const projectKey = created.key;
+  assert.equal(projectKey, 'Sample', '真实 ProjectRegistry 应注册 Sample 项目键');
+  assert.equal(await projects.resolveProjectInput('C:/src/sample'), projectKey);
+  let currentProbe = {
+    probeRef: 'usb-serial:COM22',
+    kind: 'usb-serial-function',
+    locator: 'COM22',
+    mac: FIXED_MAC_OLD,
+    serialNumber: FIXED_MAC_OLD,
+    present: true,
+    recognized: true,
+  };
+  const adapterCalls = [];
+  const devices = createDeviceService({ now: () => DEBUG_FIXTURE_T0 });
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    clientRegistry: clients,
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    now: () => DEBUG_FIXTURE_T0,
+    enumerateProbes: async () => [{ ...currentProbe }],
+    adapterFactory: ({ target, probe }) => {
+      adapterCalls.push({ target, probe });
+      return {
+        async request(command) {
+          return {
+            ok: true,
+            value: command?.method === 'open'
+              ? { mac: probe.mac, cpu0Examined: true, cpu0Reachable: true }
+              : { output: 'ok' },
+          };
+        },
+        async close() {},
+        stats: () => ({}),
+        output: () => '',
+        diagnostics: () => ({}),
+      };
+    },
+  });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { devices, debugTools, projects },
+    now: () => DEBUG_FIXTURE_T0,
+  });
+  const callDebug = (token, params) => dispatcher.dispatchDebug({
+    action: 'debug.session',
+    params: { ...params },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token });
+  const dispose = async () => {
+    await debugTools.dispose().catch(() => {});
+  };
+  return {
+    clients, projectKey, debugTools, dispatcher, adapterCalls, callDebug, dispose,
+    setProbeMac: (mac) => { currentProbe = { ...currentProbe, mac, serialNumber: mac }; },
+    reservations: () => debugTools.stats().physicalPortReservations ?? debugTools.stats().reservations,
+  };
+}
+
+registerReplayMetaTest('P4-projdir: 源码目录发现选择保留且同板以项目键连接成功', async (t) => {
+  const h = await createProjectDirDiscoveryHarness(t);
+  try {
+    const registered = h.clients.register({ kind: 'mcp', projectKey: h.projectKey, agent: 'projdir-agent' });
+    // 生产分发入口：用源码目录做项目提示，必须解析为 Sample 并保住发现选择。
+    const probed = await h.callDebug(registered.token, { projectKey: 'C:/src/sample', action: 'probes' });
+    assert.equal(probed.ok, true, JSON.stringify(probed));
+    assert.equal(probed.value.enumeration.authorized, 1, JSON.stringify(probed.value.enumeration));
+    assert.equal(h.debugTools.stats().discoveredSelections, 1, '源码目录发现后必须保留选择');
+    assert.equal(h.debugTools.stats().discoveryLookup.staleWritebacksRejected, 0, '不得误判为过期注册回填');
+
+    // 同板改用项目键连接：应成功进入假适配器工厂并建立会话。
+    const opened = await h.callDebug(registered.token, {
+      projectKey: h.projectKey,
+      action: 'open',
+      requestId: 'projdir-open-same',
+      deviceRef: `esp32s3:${FIXED_MAC_OLD}`,
+      probeRef: 'usb-serial:COM22',
+      profileRef: 'esp32s3',
+    });
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    assert.equal(h.adapterCalls.length, 1, '同板必须进入适配器工厂连接');
+    assert.equal(h.debugTools.stats().discoveredSelections, 1);
+  } finally {
+    await h.dispose();
+  }
+});
+
+registerReplayMetaTest('P4-projdir: 源码目录发现后换板以项目键连接，工厂调用前拒绝且无残留预占', async (t) => {
+  const h = await createProjectDirDiscoveryHarness(t);
+  try {
+    const registered = h.clients.register({ kind: 'mcp', projectKey: h.projectKey, agent: 'projdir-swap' });
+    const probed = await h.callDebug(registered.token, { projectKey: 'C:/src/sample', action: 'probes' });
+    assert.equal(probed.ok, true, JSON.stringify(probed));
+    assert.equal(probed.value.enumeration.authorized, 1);
+    assert.equal(h.debugTools.stats().discoveredSelections, 1, '源码目录发现后必须保留选择');
+    assert.equal(h.debugTools.stats().discoveryLookup.staleWritebacksRejected, 0);
+
+    h.setProbeMac(FIXED_MAC_NEW);
+    const rejected = await h.callDebug(registered.token, {
+      projectKey: h.projectKey,
+      action: 'open',
+      requestId: 'projdir-open-swap',
+      deviceRef: `esp32s3:${FIXED_MAC_NEW}`,
+      probeRef: 'usb-serial:COM22',
+      profileRef: 'esp32s3',
+    });
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.error.code, 'permission_denied', JSON.stringify(rejected));
+    assert.equal(rejected.error.details?.reason, 'probe-identity-changed', JSON.stringify(rejected));
+    assert.equal(h.adapterCalls.length, 0, '换板必须在适配器工厂调用前拒绝');
+    assert.equal(h.debugTools.stats().discoveredSelections, 1, '存活选择必须保留用于身份复核');
+    const reservations = h.debugTools.stats().reservationStates;
+    assert.equal(reservations.total, 0, `换板拒绝后不得残留预占：${JSON.stringify(reservations)}`);
+    assert.equal(reservations.active, 0);
+    assert.equal(reservations.opening, 0);
+    assert.equal(reservations.unknown, 0);
   } finally {
     await h.dispose();
   }

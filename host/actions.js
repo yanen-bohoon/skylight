@@ -2846,10 +2846,16 @@ export function createActionDispatcher({
     const source = options !== null && typeof options === 'object' ? options : {};
     const { token } = source;
     const rawRequest = isPlainObject(body) ? body : {};
+    // ③a owner 2026-12-22：工具/RPC 的 `project`（映射为 projectKey 提示）若是已注册项目的源文件夹
+    //     路径，统一在任何校验/授权/处理器之前解析成项目键；非路径/未命中保持原值。解析失败原样
+    //     继续走既有授权，绝不放宽令牌作用域。
+    // 活体复核必须复用同一份解析后的提示；若沿用 rawRequest 的源码目录提示，
+    // 第 ⑤ 步解析后授过的请求会被活体复核误判为授权失效（选择缓存丢弃/换板漏检）。
+    const request = await resolveProjectHints(rawRequest, services);
     // 任一写/暂停前活体核验都从可信注册表现取令牌生命周期，绝不复用旧 ctx 快照。
     const liveAuthorize = () => {
       try {
-        return clientRegistry.authorize(token, hintOf(rawRequest.params));
+        return clientRegistry.authorize(token, hintOf(request.params));
       } catch {
         return null;
       }
@@ -2872,11 +2878,6 @@ export function createActionDispatcher({
     if (row === undefined) {
       return failure(INTERNAL, `${internal === true ? '未知内部动作' : '未知动作'} ${String(rawRequest.action)}`);
     }
-
-    // ③a owner 2026-12-22：工具/RPC 的 `project`（映射为 projectKey 提示）若是已注册项目的源文件夹
-    //     路径，统一在任何校验/授权/处理器之前解析成项目键；非路径/未命中保持原值。解析失败原样
-    //     继续走既有授权，绝不放宽令牌作用域。
-    const request = await resolveProjectHints(rawRequest, services);
 
     // ④ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
     //    不会被越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。
