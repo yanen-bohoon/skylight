@@ -1170,10 +1170,16 @@ test('item 201 P4: transport 关闭失败/quarantine 与 pending seals 重试只
       if (variant === 0) {
         const store = new PersistentSessionStore({ filePath, now: clock });
         const h = createSerialHarness({ store, now: clock });
+        let transport = null;
+        let gate = null;
+        let closePromise = null;
+        let releaseCloseGate = () => {};
+        let bodyFailed = false;
+        let cleanupError = null;
         try {
           const session = await openSerial(h.service);
           const id = session.getInfo().id;
-          const transport = h.transports[0];
+          transport = h.transports[0];
           const card = h.service.listPersistentSessions({ scope: GLOBAL })[0];
           transport.closeMode = 'fail';
           await assert.rejects(
@@ -1207,11 +1213,15 @@ test('item 201 P4: transport 关闭失败/quarantine 与 pending seals 重试只
 
           // 重试关闭在飞期间新的打开仍被隔离阻塞；确认释放后才解除。
           transport.closeMode = 'ok';
-          const gate = Promise.withResolvers();
+          gate = Promise.withResolvers();
           const started = Promise.withResolvers();
           transport.closeGate = gate;
           transport.closeStarted = started;
-          const closePromise = h.service.close(id, { scope: scopeOf(PROJECT_A) });
+          releaseCloseGate = () => {
+            if (transport !== null) transport.closeGate = null;
+            gate.resolve();
+          };
+          closePromise = h.service.close(id, { scope: scopeOf(PROJECT_A) });
           await waitForSignal(started.promise);
           const during = await h.service.open({
             path: 'COM18',
@@ -1223,8 +1233,7 @@ test('item 201 P4: transport 关闭失败/quarantine 与 pending seals 重试只
           assert.equal(during.ok, false, '关闭未确认前其他项目仍被阻塞');
           assert.equal(during.error?.code, 'port/busy');
           assert.equal(h.transports.length, 1);
-          gate.resolve();
-          transport.closeGate = null;
+          releaseCloseGate();
           assert.equal(await closePromise, true);
           assert.equal(transport.closeCalls, 2);
           assert.equal(transport.isOpen, false);
@@ -1237,8 +1246,25 @@ test('item 201 P4: transport 关闭失败/quarantine 与 pending seals 重试只
           assert.equal(other.getState(), 'connected');
           assert.equal(h.transports.length, 2);
           assert.equal(await h.service.close(other.getInfo().id, { scope: scopeOf(PROJECT_B) }), true);
+        } catch (error) {
+          bodyFailed = true;
+          throw error;
         } finally {
-          await h.service.dispose();
+          // 无论断言是否失败都先放行在途 close，再等在途任务收尾，最后销毁；清理异常不得覆盖首错。
+          releaseCloseGate();
+          if (closePromise !== null) {
+            try {
+              await closePromise;
+            } catch (error) {
+              if (cleanupError === null) cleanupError = error;
+            }
+          }
+          try {
+            await h.service.dispose();
+          } catch (error) {
+            if (cleanupError === null) cleanupError = error;
+          }
+          if (!bodyFailed && cleanupError !== null) throw cleanupError;
         }
       } else {
         const base = new PersistentSessionStore({ filePath, now: clock });
@@ -1320,6 +1346,15 @@ test('item 201 P5: 断线换代与重连保持同一轮、旧代次/迟到事件
           const beforeCount = h.transports.length;
           const newPath = `COM${19 + cycle}`;
           const migrateBeforeLoss = rng.chance(0.5);
+          // 在旧传输换代前捕获真实回调：换代后直接调用，模拟已入队/迟到的旧传输事件。
+          const oldLateCallbacks = {
+            data: oldTransport.dataListener,
+            error: oldTransport.errorListener,
+            close: oldTransport.closeListener,
+          };
+          assert.equal(typeof oldLateCallbacks.data, 'function', '旧传输 data 回调已绑定');
+          assert.equal(typeof oldLateCallbacks.error, 'function', '旧传输 error 回调已绑定');
+          assert.equal(typeof oldLateCallbacks.close, 'function', '旧传输 close 回调已绑定');
           oldTransport.isOpen = false;
           if (migrateBeforeLoss) h.state.ports = [{ path: newPath, stableId: BOARD_A }];
           oldTransport.emitClose();
@@ -1343,18 +1378,27 @@ test('item 201 P5: 断线换代与重连保持同一轮、旧代次/迟到事件
           assert.equal(round.generation, session.getGeneration());
           assert.equal(h.service.listPersistentSessions({ scope: GLOBAL })[0].activeRoundId, roundId);
 
-          // 旧传输/旧代次迟到事件不得污染新连接。
+          // 旧传输/旧代次迟到事件不得污染新连接：先验证解绑后的 emit 为空操作，再调用已捕获旧回调。
           oldTransport.emitData(Buffer.from(`stale-${cycle}\n`));
           oldTransport.emitError(Object.assign(new Error('stale error'), { code: 'device/offline' }));
           oldTransport.emitClose();
           await new Promise((resolve) => setTimeout(resolve, 15));
+          const generationAfterReconnect = session.getGeneration();
+          const roundGenerationAfterReconnect = round.generation;
+          oldLateCallbacks.data(Buffer.from(`stale-queued-${cycle}\n`));
+          oldLateCallbacks.error(Object.assign(new Error('stale queued error'), { code: 'device/offline' }));
+          oldLateCallbacks.close();
+          await new Promise((resolve) => setTimeout(resolve, 15));
           assert.equal(
-            session.getSnapshot().lines.some((line) => line.text === `stale-${cycle}`),
+            session.getSnapshot().lines.some((line) => line.text === `stale-${cycle}` || line.text === `stale-queued-${cycle}`),
             false,
-            '旧代次数据帧必须丢弃',
+            '旧代次数据帧（含已入队迟到回调）必须丢弃',
           );
           assert.equal(session.getState(), 'connected');
-          assert.equal(store.getRoundContext(devSessionId, roundId, { scope: GLOBAL }).round.reconnects, cycle + 1);
+          assert.equal(session.getGeneration(), generationAfterReconnect, '旧回调不得改写当前代次');
+          const roundAfterLateCallbacks = store.getRoundContext(devSessionId, roundId, { scope: GLOBAL }).round;
+          assert.equal(roundAfterLateCallbacks.reconnects, cycle + 1);
+          assert.equal(roundAfterLateCallbacks.generation, roundGenerationAfterReconnect, '旧回调不得污染存储层代次');
         }
 
         // 直接向存储投递旧代次帧：必须拒绝为 stale，不新增事件或改代次。
