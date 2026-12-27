@@ -30,6 +30,11 @@ import {
   interfacePresenceOf,
 } from './session-state.js';
 import { DEVICE_WAIT_CODES } from './device-wait.js';
+import {
+  PhysicalPortLock,
+  canonicalPortPath,
+  physicalPortResourceKeys,
+} from './physical-port-lock.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
@@ -175,7 +180,7 @@ function sameIdentityValue(left, right) {
 }
 
 function normalizedPathOf(value) {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim().toUpperCase() : null;
+  return canonicalPortPath(value);
 }
 
 function identityOf(session) {
@@ -213,6 +218,7 @@ export class SerialLogService {
   #lineTaps = new Map();
   #presenceTimer = null;
   #presenceChecking = false;
+  #presenceScheduler = null;
   // 落盘归档编排（唯一写入源；D2 拆出到 channel-archive-coordinator）。
   #archive = new ChannelArchiveCoordinator();
   // 事件总线（可选）：状态迁移只在真实迁移点发，动作层不补发（§4.5「事件与动作同源」）。
@@ -254,6 +260,10 @@ export class SerialLogService {
   #persistentRoundByRuntime = new Map();
   /** 硬件已关闭但持久封轮落盘失败的待恢复记录：保留映射，close 重试时只补封轮。 */
   #pendingPersistentSeals = new Map();
+  /** 物理端口互斥（单一实现见 host/physical-port-lock.js，跨项目共享）。 */
+  #portLock = new PhysicalPortLock();
+  /** 每个物理锁持有者当前的 token/键集合，用于重连迁移换键与确认关闭后精确释放。 */
+  #portLockTokens = new Map();
 
   constructor({
     createSession,
@@ -268,6 +278,7 @@ export class SerialLogService {
     registry,
     discoveryScanIntervalMs,
     persistentSessions,
+    presenceScheduler,
   } = {}) {
     if (createSession !== undefined && typeof createSession !== 'function') {
       throw new TypeError('createSession must be a function');
@@ -324,6 +335,14 @@ export class SerialLogService {
         throw new TypeError('discoveryScanIntervalMs must be a non-negative integer');
       }
       this.#scanIntervalMs = discoveryScanIntervalMs;
+    }
+    if (presenceScheduler !== undefined && presenceScheduler !== null) {
+      if (typeof presenceScheduler !== 'object'
+        || typeof presenceScheduler.setInterval !== 'function'
+        || typeof presenceScheduler.clearInterval !== 'function') {
+        throw new TypeError('presenceScheduler must provide setInterval and clearInterval');
+      }
+      this.#presenceScheduler = presenceScheduler;
     }
     // 装配时注入同一个注册表：名字与兜底序号都要与 ID 分配看见同一份登记（§8.1 v4-B）。
     if (registry !== undefined && registry !== null) this.#registry = registry;
@@ -821,6 +840,13 @@ export class SerialLogService {
     }
     const published = this.#publishedStates.get(sessionId);
     if (published === undefined || (published.state !== 'open' && published.state !== 'suspended')) return;
+    // 实际重连/迁移到新路径后按已连接帧的 path 再次核对锁键（作为未经过
+    // resolvePort 换键路径的兜底）。换键冲突意味着物理占用状态无法确认，隔离保留。
+    if (frame.state === 'connected' && typeof frame.path === 'string') {
+      if (!this.#handleConnectedPortPath(sessionId, frame.path, entry?.session ?? null, frame.generation)) {
+        this.#quarantinePortLock(sessionId);
+      }
+    }
     // 公开投影走与读口同一张表：`openingFor/closingFor/rollbackFor` 的覆盖自然生效。
     const next = this.#stateFieldsOf(sessionId, SESSION_TYPE_OF_KIND[CHANNEL_ROLE.SERIAL], frame.state);
     if (next.state === 'open' || next.state === 'suspended') {
@@ -1884,12 +1910,12 @@ export class SerialLogService {
     if (this.#disposed) {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
     }
-    const requestedPath = hasPath ? path.trim().toUpperCase() : null;
+    const requestedPath = hasPath ? canonicalPortPath(path) : null;
     const requestedStableId = requestedStableIdOf(stableIdValue);
     const catalogMatches = requestedPath === null
       ? []
       : catalogPorts.filter((port) => port !== null && typeof port === 'object'
-        && typeof port.path === 'string' && port.path.trim().toUpperCase() === requestedPath);
+        && typeof port.path === 'string' && canonicalPortPath(port.path) === requestedPath);
     if (requestedPath !== null && catalogMatches.length > 1) {
       throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, `端口 ${path} 匹配到多个设备，无法自动选择`);
     }
@@ -2041,12 +2067,17 @@ export class SerialLogService {
 
     if (hasPath) {
       const stale = [];
-      for (const { id: existingId, session: existing } of candidateEntries) {
+      for (const entry of candidateEntries) {
+        const { id: existingId, session: existing } = entry;
         const info = identityOf(existing);
         if (info.path === null || info.path !== requestedPath) continue;
         if (this.#projectedStateOf(existingId) === 'closed') {
           stale.push(existingId);
           continue;
+        }
+        if (resolveProjectKey(entry.projectKey) !== projectKeyResolved) {
+          // 跨项目冲突只报结构化 busy，不泄露持有者项目/会话/名字等任何细节。
+          throw new SerialSessionError('port/busy', 'Serial port is busy', { reason: 'port-busy' });
         }
         throw new SerialSessionError(
           'session/already-active',
@@ -2092,8 +2123,10 @@ export class SerialLogService {
       // 共享一次扫描；显式注入的 resolvePort（测试桩）原样保留。强身份与纯路径
       // 走同一份双向唯一判据（resolveUniquePort）：身份全目录唯一且所在端口唯一，
       // 打开、离线恢复、断线重连与烧录恢复期间一个答案。
-      sessionOptions.resolvePort = async (generation) => {
+      sessionOptions.resolvePort = async (generation, context = {}) => {
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         const ports = await this.#discover({ fresh: true });
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         const resolution = resolveUniquePort(
           ports,
           effectiveStableId !== null ? { stableId: effectiveStableId } : { path: requestedPath },
@@ -2103,7 +2136,34 @@ export class SerialLogService {
           return { ambiguous: true, matches: resolution.matches };
         }
         const port = resolution.port;
+        // 目录解析出的目标可能因重连/迁移改到另一个物理端口：在驱动 open 之前把
+        // 本会话持有的整组物理键扩展/占住新目标，但不删除旧键——旧句柄可能在驱动
+        // 里仍未释放，要等 release 被确认且 connected 帧代次有效后再退旧键。
+        // 目标已被其他持有者占用时返回 null，让会话继续等待而不是在锁外触碰驱动。
+        const resolvedKeys = physicalPortResourceKeys({
+          path: port.path,
+          stableId: effectiveStableId,
+          strongStableId,
+          effectiveStableId,
+          catalogIdentity: port,
+        });
+        if (!this.#extendPortLock(sessionId, resolvedKeys, { targetKeys: true })) return null;
         return { path: port.path, ...typeof port.baudRate === 'number' ? { baudRate: port.baudRate } : {} };
+      };
+    } else if (typeof sessionOptions.resolvePort === 'function') {
+      // 调用方注入的 resolvePort 也必须经过同一物理锁：重连/迁移返回新目标时先扩展占位，
+      // 目标被占用就返回 null 阻止驱动 open；旧键保留到 release 确认后再退。
+      const injectedResolvePort = sessionOptions.resolvePort;
+      sessionOptions.resolvePort = async (generation, context = {}) => {
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
+        const resolved = await injectedResolvePort(generation, context);
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
+        if (resolved !== null && typeof resolved === 'object' && resolved.ambiguous !== true
+          && typeof resolved.path === 'string' && resolved.path.trim() !== '') {
+          const keys = this.#keysForResolvedPath(sessionId, resolved.path, effectiveStableId);
+          if (keys === null || !this.#extendPortLock(sessionId, keys, { targetKeys: true })) return null;
+        }
+        return resolved;
       };
     }
     if (maxLines !== undefined) sessionOptions.maxLines = maxLines;
@@ -2118,48 +2178,74 @@ export class SerialLogService {
     if (reconnectDelaysMs !== undefined) sessionOptions.reconnectDelaysMs = [...reconnectDelaysMs];
     if (waitForDeviceMs !== undefined) sessionOptions.waitForDeviceMs = waitForDeviceMs;
 
-    const session = this.createSession(sessionOptions);
-    const sessionMeta = normalizeSessionMeta({
-      channel,
-      origin,
-      dshSessionId,
+    // 在创建会话/调用驱动 open 之前，按物理端口（含别名与目录强身份）原子占位：
+    // 跨项目并发或顺序打开同一物理口只有一个能通过；失败方不建会话、不碰驱动。
+    const portLockKeys = physicalPortResourceKeys({
+      path: requestedPath,
+      stableId: requestedStableIdOf(stableIdValue),
+      strongStableId,
+      catalogIdentity,
+      effectiveStableId,
+    });
+    const portLockToken = this.#acquirePortLock(portLockKeys, {
+      sessionId,
       projectKey: projectKeyResolved,
-      createdAt,
-      agent,
-    }, this.#now);
-    const localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
-    const serialTargetDeviceId = serialTargetDeviceIdOf({
-      explicit: requestedTargetDeviceId,
-      projectKey: sessionMeta.projectKey,
-      stableId: effectiveStableId,
     });
-    const separationProblem = identitySeparationProblem({
-      targetDeviceId: serialTargetDeviceId,
-      executionHostId: localHostId,
-    });
-    if (separationProblem !== null) {
-      throw new SerialSessionError('session/validation-failed', separationProblem);
+
+    let session;
+    let sessionMeta;
+    let serialTargetDeviceId;
+    let localHostId = '';
+    let initialGeneration = 0;
+    try {
+      session = this.createSession(sessionOptions);
+      const heldLock = this.#portLockTokens.get(sessionId);
+      if (heldLock !== undefined && heldLock.token === portLockToken) heldLock.session = session;
+      sessionMeta = normalizeSessionMeta({
+        channel,
+        origin,
+        dshSessionId,
+        projectKey: projectKeyResolved,
+        createdAt,
+        agent,
+      }, this.#now);
+      localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
+      serialTargetDeviceId = serialTargetDeviceIdOf({
+        explicit: requestedTargetDeviceId,
+        projectKey: sessionMeta.projectKey,
+        stableId: effectiveStableId,
+      });
+      const separationProblem = identitySeparationProblem({
+        targetDeviceId: serialTargetDeviceId,
+        executionHostId: localHostId,
+      });
+      if (separationProblem !== null) {
+        throw new SerialSessionError('session/validation-failed', separationProblem);
+      }
+      initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
+        ? session.getGeneration()
+        : 0;
+      this.#registry.add({
+        devSessionId: sessionId,
+        channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
+        role: CHANNEL_ROLE.SERIAL,
+        projectKey: sessionMeta.projectKey,
+        targetDeviceId: serialTargetDeviceId,
+        executionHostId: localHostId,
+        generation: initialGeneration,
+        state: 'opening',
+        session,
+        meta: sessionMeta,
+        ...workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId },
+      });
+      // 串口也一样：给了名字就存进注册表，没给就按 §3.5 在打开时补 `${path} #${n}`。
+      const requestedName = cleanName(name);
+      if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
+      else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
+    } catch (error) {
+      this.#releasePortLock(sessionId, portLockToken);
+      throw error;
     }
-    const initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
-      ? session.getGeneration()
-      : 0;
-    this.#registry.add({
-      devSessionId: sessionId,
-      channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
-      role: CHANNEL_ROLE.SERIAL,
-      projectKey: sessionMeta.projectKey,
-      targetDeviceId: serialTargetDeviceId,
-      executionHostId: localHostId,
-      generation: initialGeneration,
-      state: 'opening',
-      session,
-      meta: sessionMeta,
-      ...workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId },
-    });
-    // 串口也一样：给了名字就存进注册表，没给就按 §3.5 在打开时补 `${path} #${n}`。
-    const requestedName = cleanName(name);
-    if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
-    else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
 
     // 每个等待点后都复核：占位仍在、注册仍是这条、没有被关闭/销毁。
     const openAborted = () => this.#disposed
@@ -2170,6 +2256,7 @@ export class SerialLogService {
     // 放在 `session.open()` 之前，慢开期间壳就有"打开中"那一行；失败时 T1 → T3 → E7 收尾。
     this.#announceOpening(sessionId);
 
+    let transportOpenAttempted = false;
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
       const writer = await this.#archive.attach({
@@ -2191,6 +2278,7 @@ export class SerialLogService {
       this.#attachLineTap(sessionId, session);
       // 离线可建会话：open() 返回 preserved waiting-device 时仍算打开成功，
       // 保留 id、日志与订阅，由 Host 自动恢复。
+      transportOpenAttempted = true;
       await session.open();
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
@@ -2244,6 +2332,33 @@ export class SerialLogService {
     } catch (error) {
       const stillRegistered = this.#registry.session(sessionId, { scope: GLOBAL_SCOPE }) === session;
       const closing = this.#closingFor.has(sessionId);
+      // 统一失败收尾：只有确认 transport 从未打开或已关闭，才释放全部物理键。
+      // 打开已尝试（session.open 被调用）时先等 session.close() 证实关闭；close 抛错
+      // 或卡住期间锁必须继续持有，失败后隔离占用，绝不让其他项目在此期间触碰驱动。
+      // 若是取消路径上已经有一个关闭在飞，直接共享它的结果，避免双重 close 误判状态。
+      if (!transportOpenAttempted) {
+        this.#releasePortLock(sessionId, portLockToken);
+      } else {
+        const inflightClose = closing ? this.#inflight.get(sessionId) : undefined;
+        let closed = false;
+        if (inflightClose !== undefined) {
+          try {
+            await inflightClose;
+            closed = true;
+          } catch {
+            closed = false;
+          }
+        } else {
+          closed = await this.#confirmTransportClosed(session);
+        }
+        if (closed) {
+          this.#releasePortLock(sessionId, portLockToken);
+        } else {
+          this.#quarantinePortLock(sessionId, portLockToken);
+          const quarantined = this.#portLockTokens.get(sessionId);
+          if (quarantined !== undefined && quarantined.token === portLockToken) quarantined.abandoned = true;
+        }
+      }
       if (stillRegistered && !closing && !this.#disposed) {
         // T3：先把失败投影发出去、**再**移除——移除之后事件里就没有这条会话可带了。
         const failedEntry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
@@ -2253,29 +2368,15 @@ export class SerialLogService {
         this.#registry.remove(sessionId);
         this.#detachLineTap(sessionId);
         // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
+        // 硬件释放已在上方 transportOpenAttempted 分支经 #confirmTransportClosed 统一确认
+        // （成功释放物理锁 / 失败隔离占用），持久降级也不能绕过物理锁状态重复 close。
         await this.#archive.close(sessionId);
-        // 持久降级等打开后失败也必须释放已经打开的硬件（硬件生命周期不依赖持久成功）。
-        const failedState = typeof session.getState === 'function' ? session.getState() : null;
-        if (failedState !== null && failedState !== 'disconnected' && typeof session.close === 'function') {
-          try {
-            await session.close();
-          } catch {
-            // 失败打开收尾尽力释放硬件，不覆盖原始错误。
-          }
-        }
         // 失败打开也要给事件面一个终点：树只按 E7 删行，少了这一帧，失败会话的
         // opening/error 投影会在树上留一行红点残影，而注册表已删、sessions.close 也找不到它。
         this.#publish('session.closed', closedData);
       } else {
         // 关闭/销毁期间被取消的打开：不再发迟到事件，只收尾已创建的会话与写入器。
-        const state = typeof session.getState === 'function' ? session.getState() : null;
-        if (state !== null && state !== 'disconnected' && typeof session.close === 'function') {
-          try {
-            await session.close();
-          } catch {
-            // 关闭/销毁路径尽力释放，不覆盖原始取消原因。
-          }
-        }
+        // transport 的关闭确认已在上方统一处理；失败时锁保持隔离占用。
         this.#detachLineTap(sessionId);
         await this.#archive.close(sessionId);
         if (stillRegistered) {
@@ -2379,6 +2480,159 @@ export class SerialLogService {
    * 优先按项目作用域 + 历史身份复用已有会话。身份不明或冲突时禁止自动接管，
    * 返回结构化错误让调用方显式选择，绝不静默挑一条。
    */
+  #transportReleaseStateOf(session) {
+    if (typeof session?.getTransportReleaseState !== 'function') return null;
+    try {
+      const state = session.getTransportReleaseState();
+      if (state !== null && typeof state === 'object' && typeof state.released === 'boolean') return state;
+    } catch {
+      // Unknown release state must never be treated as released.
+    }
+    return null;
+  }
+
+  /**
+   * Only handles whose close is confirmed can free or shrink a physical lock:
+   * abandoned open-failure quarantines are removed once their session reports
+   * the failed transport released; live sessions retire stale path keys once
+   * their retired transports are confirmed released.
+   */
+  #reapReleasedPortLocks() {
+    for (const [sessionId, held] of [...this.#portLockTokens]) {
+      const session = held?.session ?? null;
+      if (session === null || session === undefined) continue;
+      const release = this.#transportReleaseStateOf(session);
+      if (release === null || release.released !== true) continue;
+      if (this.#portLock.isQuarantined(sessionId)) {
+        if (held.abandoned === true) {
+          const released = this.#portLock.releaseQuarantined(sessionId, held.token);
+          if (released) this.#portLockTokens.delete(sessionId);
+        }
+        continue;
+      }
+      if (Array.isArray(held.targetKeys)) this.#retireStalePortLockKeys(sessionId, held);
+    }
+  }
+
+  #retireStalePortLockKeys(sessionId, held = this.#portLockTokens.get(sessionId)) {
+    if (held === undefined || !Array.isArray(held.targetKeys)) return true;
+    const stale = held.keys.filter((key) => !held.targetKeys.includes(key));
+    if (stale.length === 0) return true;
+    const session = held.session ?? null;
+    const release = this.#transportReleaseStateOf(session);
+    if (release === null || release.released !== true) return false;
+    const ok = this.#portLock.retire(sessionId, held.token, stale);
+    if (!ok) return false;
+    const staleSet = new Set(stale);
+    held.keys = held.keys.filter((key) => !staleSet.has(key));
+    return true;
+  }
+
+  #acquirePortLock(keys, { sessionId, projectKey }) {
+    this.#reapReleasedPortLocks();
+    const token = this.#portLock.acquire(keys, { ownerId: sessionId, projectKey });
+    if (token === null) {
+      if (!Array.isArray(keys) || keys.length === 0) return null;
+      // 冲突只返回结构化 busy，不带任何持有者（项目/会话/路径）信息。
+      throw new SerialSessionError('port/busy', 'Serial port is busy', { reason: 'port-busy' });
+    }
+    const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
+    this.#portLockTokens.set(sessionId, {
+      token,
+      projectKey,
+      keys: uniqueKeys,
+      targetKeys: uniqueKeys,
+      session: null,
+      abandoned: false,
+    });
+    return token;
+  }
+
+  #releasePortLock(sessionId, token = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    const actual = token ?? held?.token;
+    const released = this.#portLock.release(sessionId, actual);
+    if (released && held !== undefined && (token === undefined || held.token === token)) {
+      this.#portLockTokens.delete(sessionId);
+    }
+    return released;
+  }
+
+  #quarantinePortLock(sessionId, token = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    const actual = token ?? held?.token;
+    if (actual === undefined) return false;
+    return this.#portLock.quarantine(sessionId, actual);
+  }
+
+  #extendPortLock(sessionId, keys, { targetKeys = false } = {}) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return true;
+    const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
+    if (uniqueKeys.length === 0) return false;
+    const ok = this.#portLock.extend(sessionId, held.token, uniqueKeys);
+    if (ok) {
+      held.keys = [...new Set([...held.keys, ...uniqueKeys])];
+      if (targetKeys) held.targetKeys = uniqueKeys;
+    }
+    return ok;
+  }
+
+  #keysForResolvedPath(sessionId, path, stableId = null) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return null;
+    const canonical = canonicalPortPath(path);
+    if (canonical === null) return null;
+    const effectiveStableId = typeof stableId === 'string' && stableId !== '' ? stableId : null;
+    const preservedIdentity = held.keys.filter((key) => key.startsWith('id:'));
+    return [...new Set([
+      ...preservedIdentity,
+      ...physicalPortResourceKeys({
+        path,
+        stableId: effectiveStableId,
+        strongStableId: effectiveStableId,
+        effectiveStableId,
+      }),
+    ])];
+  }
+
+  #handleConnectedPortPath(sessionId, path, session, generation = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return true;
+    if (Number.isInteger(generation)) {
+      const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+      if (entry === null || entry.generation !== generation) return false;
+    }
+    const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
+    const stableId = typeof info?.stableId === 'string' && info.stableId !== '' ? info.stableId : null;
+    const keys = this.#keysForResolvedPath(sessionId, path, stableId);
+    if (keys === null || !this.#extendPortLock(sessionId, keys, { targetKeys: true })) return false;
+    // Retire is attempted now when release is already confirmed; if the old
+    // handle is still held the old keys stay locked and a later reap retires
+    // them only after the session reports the real release.
+    this.#retireStalePortLockKeys(sessionId, held);
+    return true;
+  }
+
+  /** 等待 session.close() 证实 transport 已释放；任何异常/缺失都视为未知状态。 */
+  async #confirmTransportClosed(session) {
+    if (session === null || session === undefined) return false;
+    if (typeof session.close === 'function') {
+      try {
+        await session.close();
+      } catch {
+        return false;
+      }
+      const release = this.#transportReleaseStateOf(session);
+      return release === null || release.released === true;
+    }
+    try {
+      return typeof session.getState === 'function' && session.getState() === 'disconnected';
+    } catch {
+      return false;
+    }
+  }
+
   #findReusableSession({ entries, stableId, path, catalogIdentity, scope, projectKey }) {
     const candidates = entries.filter(({ id, session, meta }) =>
       this.#projectedStateOf(id) !== 'closed'
@@ -2386,14 +2640,14 @@ export class SerialLogService {
       && resolveProjectKey(meta?.projectKey) === projectKey
       && session !== null && session !== undefined);
     if (candidates.length === 0) return { session: null, conflict: null };
-    const normalizedPath = typeof path === 'string' && path.trim().length > 0 ? path.trim().toUpperCase() : null;
+    const normalizedPath = canonicalPortPath(path);
     const catalogStableId = catalogIdentity !== null ? portIdentity(catalogIdentity) : null;
     const strongCatalogStableId = catalogStableId !== null && isStrongIdentity(catalogStableId)
       ? catalogStableId
       : null;
     const resolvedPortMatchesCatalog = catalogIdentity !== null
       && typeof catalogIdentity.path === 'string'
-      && catalogIdentity.path.trim().toUpperCase() === normalizedPath;
+      && canonicalPortPath(catalogIdentity.path) === normalizedPath;
 
     if (stableId !== null) {
       const exact = candidates.filter(({ session }) => sameIdentityValue(identityOf(session).stableId, stableId));
@@ -3147,6 +3401,10 @@ export class SerialLogService {
     const endDetail = this.#endTimelineDetailOf(sessionId, session, entry);
     try {
       await session.close();
+      const release = this.#transportReleaseStateOf(session);
+      if (release !== null && release.released !== true) {
+        throw new SerialSessionError('session/close-failed', '串口句柄尚未确认释放，物理锁保持占用');
+      }
       // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
       // 再排空队列 + fsync + 关文件，最后才记 closedAt。
       await this.#archive.close(sessionId);
@@ -3174,8 +3432,9 @@ export class SerialLogService {
     const closedAt = this.#now();
     const closedData = this.#closedEventData(sessionId, closedAt, { entry, detail: endDetail });
     // 关闭只释放对应连接并封对应轮次：摘要卡保留；迟到旧 close 由映射/runtime/roundId 拒绝。
-    // 硬件生命周期收尾（注销、解绑、事件、closing）无条件执行：持久摘要落盘失败绝不跳过清理，
-    // 映射保留并记入待恢复表，再次 close 只补封轮，不重复关硬件，也不重复发 closed 事件。
+    // 硬件生命周期收尾（注销、释放物理锁、解绑、事件、closing）无条件执行：持久摘要落盘失败
+    // 绝不跳过清理，映射保留并记入待恢复表，再次 close 只补封轮，不重复关硬件，也不重复发
+    // closed 事件；只有真正成功关闭当前会话才释放它自己的 token 占位。
     const mappingForClose = this.#persistentRoundByRuntime.get(sessionId);
     let closeGeneration = Number.isInteger(mappingForClose?.generation)
       ? mappingForClose.generation
@@ -3234,6 +3493,7 @@ export class SerialLogService {
       }
     } finally {
       this.#registry.remove(sessionId);
+      this.#releasePortLock(sessionId);
       this.#detachLineTap(sessionId);
       this.#emitSessionEnd(sessionId, endDetail);
       this.#endClosing(sessionId);
@@ -3865,8 +4125,16 @@ export class SerialLogService {
    * still enters waiting-device and can reconnect when the device returns.
    */
   #startPresenceWatch() {
-    if (this.#presenceTimer !== null || this.catalog === null || typeof setInterval !== 'function') return;
-    const timer = setInterval(() => { void this.#checkPresence(); }, 500);
+    if (this.#presenceTimer !== null || this.catalog === null) return;
+    const scheduler = this.#presenceScheduler ?? {
+      setInterval: typeof setInterval === 'function'
+        ? (callback, intervalMs) => setInterval(callback, intervalMs)
+        : null,
+      clearInterval: typeof clearInterval === 'function' ? (timer) => clearInterval(timer) : null,
+    };
+    if (typeof scheduler.setInterval !== 'function') return;
+    const timer = scheduler.setInterval(() => this.#checkPresence(), 500);
+    if (timer === null || timer === undefined) return;
     timer.unref?.();
     this.#presenceTimer = timer;
   }
@@ -3957,7 +4225,9 @@ export class SerialLogService {
   async dispose() {
     // 最终关闭后停止发现扫描：先停定时器、再清会话，杜绝关闭后的目录查询。
     if (this.#presenceTimer !== null) {
-      clearInterval(this.#presenceTimer);
+      const clear = this.#presenceScheduler?.clearInterval
+        ?? (typeof clearInterval === 'function' ? (timer) => clearInterval(timer) : null);
+      clear?.(this.#presenceTimer);
       this.#presenceTimer = null;
     }
     this.#disposed = true;
@@ -3967,6 +4237,8 @@ export class SerialLogService {
     // 不在 dispose 里封轮：未完成轮次保持 active 落盘，下次 Host 启动按重启标 interrupted。
     this.#persistentRoundByRuntime.clear();
     this.#pendingPersistentSeals.clear();
+    this.#portLock.clear();
+    this.#portLockTokens.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {

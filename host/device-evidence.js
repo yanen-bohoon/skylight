@@ -31,9 +31,47 @@ const NON_WAKE_LOSS_CAUSES = new Set(['flash-suspension-abort', 'flash-recovery-
 // - 进入睡眠：只认明确的“进入深睡”语句（如 ESP-IDF `I (2900) deep_sleep: Entering deep sleep for 300 seconds`），
 //   不把普通 boot:/应用日志或“wakeup from deep sleep”误当进入睡眠。
 const SLEEP_ENTER_LINE_PATTERN = /\b(?:entering|enter|enters|entered|going\s+to|go(?:es)?\s+to)\s+(?:into\s+)?deep[\s_-]*sleep\b/i;
-// - 唤醒启动原因：只认 ROM 深睡复位原因 `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的 `wakeup from deep sleep`；
-//   `rst:0x1 (POWERON_RESET)`、普通上电/烧录复位/独立 reset 不是深睡唤醒。
-const WAKE_BOOT_LINE_PATTERN = /\brst\s*:\s*0x5\b[^\r\n]*\bDEEPSLEEP_RESET\b|\bwakeup\s+from\s+deep[\s_-]*sleep\b|\bdeep[\s_-]*sleep\s+wakeup\b/i;
+// 否定/失败语境（`not entering deep sleep`、`entering deep sleep failed`）只是普通文本，
+// 不是设备实际进入深睡的声明。
+const SLEEP_ENTER_NEGATION_PATTERN = /\b(?:not|never|no|without|avoid|prevent|skip|cancel(?:l?ed)?|abort(?:ed)?|fail(?:ed|ing)?|cannot|can't|won't|disabled?)\b/i;
+// - 唤醒启动原因：只认 ROM 深睡复位原因 `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确的
+//   `wakeup from deep sleep` / `wake up from deep sleep` / `woke up from deep sleep`；
+//   `rst:0x1 (POWERON_RESET)`、普通上电/烧录复位/独立 reset、light sleep 唤醒不是深睡唤醒。
+const WAKE_BOOT_LINE_PATTERN = /\brst\s*:\s*0x5\b[^\r\n]*\bDEEPSLEEP_RESET\b|\bwake\s*up\s+from\s+deep[\s_-]*sleep\b|\bwoke\s+up\s+from\s+deep[\s_-]*sleep\b|\bdeep[\s_-]*sleep\s+wake\s*up\b|\bdeep[\s_-]*sleep\s+wakeup\b/i;
+// Host TX 到设备回显的短匹配窗口：只用于排除刚发出文本的立即回显，过期后不得再过滤真实 RX。
+const TX_ECHO_WINDOW_MS = 1000;
+const MAX_RECENT_TX = 16;
+
+function hasNegationContext(text, match) {
+  const before = text.slice(Math.max(0, match.index - 32), match.index);
+  const afterRaw = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
+  const after = afterRaw.split(/[,;.]/, 1)[0];
+  return SLEEP_ENTER_NEGATION_PATTERN.test(`${before}${after}`);
+}
+
+function matchesSleepDeclaration(text) {
+  const match = SLEEP_ENTER_LINE_PATTERN.exec(text);
+  if (match === null) return false;
+  return !hasNegationContext(text, match);
+}
+
+function matchesWakeDeclaration(text) {
+  const match = WAKE_BOOT_LINE_PATTERN.exec(text);
+  if (match === null) return false;
+  // A negated/failed wake sentence ("not a wake up from deep sleep",
+  // "wakeup from deep sleep disabled") is never positive wake evidence.
+  return !hasNegationContext(text, match);
+}
+
+function isTxLine(line) {
+  return line?.kind === 'tx' || line?.direction === 'tx' || line?.source === 'human';
+}
+
+function normalizedLineText(text) {
+  return typeof text === 'string'
+    ? text.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').trim()
+    : '';
+}
 
 function isoOf(value, fallback = Date.now()) {
   if (typeof value === 'string' && !Number.isNaN(Date.parse(value))) return new Date(Date.parse(value)).toISOString();
@@ -188,7 +226,8 @@ function dedupeRefs(refs, cap = MAX_REPORT_REFS) {
 
 function isDeviceRxLine(line) {
   if (line === null || typeof line !== 'object' || typeof line.text !== 'string') return false;
-  if (line.kind === 'tx' || line.direction === 'tx' || line.source === 'agent' || line.source === 'flash') return false;
+  if (line.kind === 'tx' || line.direction === 'tx' || line.kind === 'echo' || line.echo === true) return false;
+  if (line.source === 'human' || line.source === 'agent' || line.source === 'flash') return false;
   return line.text.trim() !== '';
 }
 
@@ -209,13 +248,13 @@ export function isBootEvidenceLine(line) {
 /** 设备侧深睡进入证据：仅明确的进入深睡语句（RX 行，非 TX/agent/flash）。 */
 export function isSleepEnterEvidenceLine(line) {
   if (!isDeviceRxLine(line)) return false;
-  return SLEEP_ENTER_LINE_PATTERN.test(line.text.trim());
+  return matchesSleepDeclaration(line.text.trim());
 }
 
 /** 设备侧深睡唤醒启动证据：ROM `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确 `wakeup from deep sleep`。 */
 export function isWakeBootEvidenceLine(line) {
   if (!isDeviceRxLine(line)) return false;
-  return WAKE_BOOT_LINE_PATTERN.test(line.text.trim());
+  return matchesWakeDeclaration(line.text.trim());
 }
 
 function detailOf(event) {
@@ -285,6 +324,11 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   // sleep-enter/gap/ambiguous 等边界）时补确认一次。offlineWakeWindow 记录「wake-boot 与前置 offline 之间尚无边界」。
   let pendingOfflineWake = null;
   let offlineWakeWindow = false;
+  // 同在线段真实深睡唤醒：首次有效 wake 结束上一轮并立即开启新轮；同一次唤醒的
+  // 后续 ROM/应用文本通过 WeakMap 归入上一轮作去重佐证，不重复计次。若新轮在时间线
+  // 结束前没有任何新证据（仍是空壳），不作为额外周期输出。
+  const wakeDuplicateTarget = new WeakMap();
+  const wakeOpenedEmpty = new WeakSet();
   let wakeups = 0;
 
   const confirmWakeup = (target, event) => {
@@ -301,6 +345,10 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   const touch = (cycle, seq) => {
     if (cycle === null || !Number.isInteger(seq)) return;
     cycle.seqEnd = cycle.seqEnd === null ? seq : Math.max(cycle.seqEnd, seq);
+  };
+
+  const markCycleEvidence = (cycle) => {
+    if (cycle !== null && cycle !== undefined) wakeOpenedEmpty.delete(cycle);
   };
 
   const newCycle = (event, startKind) => ({
@@ -361,8 +409,10 @@ export function deriveTimelineCycles(events, extraGaps = []) {
         pendingOfflineWake = null;
         offlineWakeWindow = false;
         if (awaitingWake !== null) markAwaitingMissing(awaitingWake.cycle);
-        current.closedBy = 'still-online';
-        pushCycle(current);
+        if (!wakeOpenedEmpty.has(current)) {
+          current.closedBy = 'still-online';
+          pushCycle(current);
+        }
         current = null;
       }
       const cycle = newCycle(event, 'online');
@@ -386,6 +436,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
         // 同段迁移延续（无真实离线）：只补证据，不切段不计唤醒；早到的 wake-boot 若发生在此刻也已归入本段。
         pendingOfflineWake = null;
         offlineWakeWindow = false;
+        markCycleEvidence(current);
         current.evidenceRefs.push(...(event.evidenceRefs ?? []));
         touch(current, event.seq);
         continue;
@@ -412,11 +463,13 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       if (current !== null) {
         if (awaitingWake !== null) markAwaitingMissing(awaitingWake.cycle);
         awaitingWake = null;
-        current.closedBy = 'reset-boundary';
-        current.resetBoundary = true;
-        current.evidenceRefs.push(...(event.evidenceRefs ?? []));
-        touch(current, event.seq);
-        pushCycle(current);
+        if (!wakeOpenedEmpty.has(current)) {
+          current.closedBy = 'reset-boundary';
+          current.resetBoundary = true;
+          current.evidenceRefs.push(...(event.evidenceRefs ?? []));
+          touch(current, event.seq);
+          pushCycle(current);
+        }
         current = null;
       } else if (awaitingWake !== null) {
         markAwaitingMissing(awaitingWake.cycle);
@@ -438,6 +491,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
         if (current !== null) current.awaitingCycle = null;
       }
       if (current !== null) {
+        markCycleEvidence(current);
         current.sleepEnterObserved = true;
         const refs = event.evidenceRefs ?? [];
         current.sleepEnterEvidenceRefs.push(...refs);
@@ -460,19 +514,53 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       }
       pendingOfflineWake = null;
       offlineWakeWindow = false;
-      current.evidenceRefs.push(...refs);
-      touch(current, event.seq);
       if (current.awaitingCycle !== null) {
+        markCycleEvidence(current);
+        current.evidenceRefs.push(...refs);
+        touch(current, event.seq);
         confirmWakeup(current.awaitingCycle, event);
         current.wakeConfirmedPrevious = true;
         current.awaitingCycle = null;
         awaitingWake = null;
+      } else if (current.sleepEnterObserved === true && current.wakeupConfirmed !== true) {
+        // 真实设备（如经 UART 桥接）进入深睡后不一定产生 Host 可观测的 offline：
+        // 同一在线段里睡眠声明之后的 DEEPSLEEP_RESET/wake 日志本身就是实际深睡 + 唤醒证据。
+        // 仍要求声明在前、唤醒在后；单纯掉线或单纯声明不会走到这里。
+        markCycleEvidence(current);
+        current.evidenceRefs.push(...refs);
+        touch(current, event.seq);
+        confirmWakeup(current, event);
+        current.wakeConfirmedPrevious = true;
+        current.closedBy = 'wake-boot';
+        current.pendingWake = false;
+        const closed = current;
+        pushCycle(closed);
+        // 首次有效 wake 结束上一轮并立即开启新轮；同一次唤醒的后续文本由 WeakMap
+        // 归入 closed 作为去重佐证，不会重复计次或污染新轮。
+        const next = newCycle(event, 'wake-boot');
+        next.wakeConfirmedPrevious = true;
+        wakeDuplicateTarget.set(next, closed);
+        wakeOpenedEmpty.add(next);
+        current = next;
       } else if (current.wakeConfirmedPrevious !== true) {
+        markCycleEvidence(current);
+        current.evidenceRefs.push(...refs);
+        touch(current, event.seq);
         current.wakeBootUnpaired = true;
         current.wakeBootEvidenceRefs.push(...refs);
       } else {
         // 同一唤醒段内的后续同因日志（如 rst:0x5 + boot: wakeup from deep sleep）是佐证，不重复计次。
-        current.wakeBootEvidenceRefs.push(...refs);
+        const target = wakeDuplicateTarget.get(current) ?? null;
+        if (target !== null) {
+          target.wakeBootEvidenceRefs = dedupeRefs([...target.wakeBootEvidenceRefs, ...refs]);
+          target.evidenceRefs = dedupeRefs([...target.evidenceRefs, ...refs]);
+          touch(target, event.seq);
+        } else {
+          markCycleEvidence(current);
+          current.evidenceRefs.push(...refs);
+          touch(current, event.seq);
+          current.wakeBootEvidenceRefs.push(...refs);
+        }
       }
       continue;
     }
@@ -488,6 +576,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       continue;
     }
     if (event.kind === 'boot') {
+      markCycleEvidence(current);
       touch(current, event.seq);
       if (event.validity === 'unverified') {
         current.gap = true;
@@ -498,11 +587,13 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       current.bootEvidenceRefs.push(...(event.evidenceRefs ?? []));
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
     } else if (event.kind === 'gap') {
+      markCycleEvidence(current);
       current.gap = true;
       if (typeof event.reason === 'string') current.gapReasons.push(event.reason);
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
       touch(current, event.seq);
     } else if (event.kind === 'ambiguous') {
+      markCycleEvidence(current);
       current.ambiguous = true;
       if (typeof event.reason === 'string') current.gapReasons.push(event.reason);
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
@@ -510,6 +601,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
     } else if (event.kind === 'offline') {
       pendingOfflineWake = null;
       offlineWakeWindow = false;
+      markCycleEvidence(current);
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
       touch(current, event.seq);
       const nonPhysical = event.details?.nonPhysicalOffline === true
@@ -530,11 +622,11 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       current.closedBy = 'offline';
       current.offlineAt = event.at;
       current.offlineSeq = event.seq ?? null;
-      if (current.sleepEnterObserved) {
+      if (current.sleepEnterObserved && current.wakeupConfirmed !== true) {
         current.pendingWake = true;
         awaitingWake = { cycle: current };
         offlineWakeWindow = true;
-      } else {
+      } else if (current.wakeupConfirmed !== true) {
         current.deepSleepReason = current.wakeBootUnpaired ? 'missing-sleep-enter-evidence' : 'no-deep-sleep-evidence';
       }
       pushCycle(current);
@@ -542,6 +634,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
     } else if (event.kind === 'session-closed') {
       pendingOfflineWake = null;
       offlineWakeWindow = false;
+      markCycleEvidence(current);
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
       touch(current, event.seq);
       if (awaitingWake !== null) {
@@ -554,6 +647,7 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       pushCycle(current);
       current = null;
     } else {
+      markCycleEvidence(current);
       current.evidenceRefs.push(...(event.evidenceRefs ?? []));
       touch(current, event.seq);
     }
@@ -563,8 +657,10 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       markAwaitingMissing(current.awaitingCycle);
       current.awaitingCycle = null;
     }
-    current.closedBy = 'open';
-    pushCycle(current);
+    if (!wakeOpenedEmpty.has(current)) {
+      if (current.closedBy === null) current.closedBy = 'open';
+      pushCycle(current);
+    }
     current = null;
   }
   if (awaitingWake !== null) {
@@ -610,7 +706,8 @@ export function deriveTimelineCycles(events, extraGaps = []) {
   for (const item of items) {
     if (item.wakeupConfirmed === true) {
       if (item.deepSleepReason === 'missing-wake-boot-evidence') item.deepSleepReason = null;
-    } else if (item.sleepEnterObserved) {
+    } else if (item.sleepEnterObserved && item.closedBy !== 'open') {
+      // 只有声明 + 实际闭合/离线/边界才算缺唤醒证据；仍在线的单纯声明还没有实际深睡可判缺证。
       item.deepSleepReason = 'missing-wake-boot-evidence';
     } else if (item.wakeBootUnpaired) {
       item.deepSleepReason = 'missing-sleep-enter-evidence';
@@ -621,10 +718,11 @@ export function deriveTimelineCycles(events, extraGaps = []) {
       item.deepSleepReason = null;
     }
 
+    const offlineClosed = item.closedBy === 'offline' && item.offlineAt !== null;
+    const sameSegmentWakeClosed = item.closedBy === 'wake-boot' && item.wakeupConfirmed === true;
     const deepSleepComplete = item.wakeupConfirmed === true
       && item.sleepEnterObserved === true
-      && item.closedBy === 'offline'
-      && item.offlineAt !== null;
+      && (offlineClosed || sameSegmentWakeClosed);
     item.complete = deepSleepComplete
       && item.boot === true
       && item.gap === false
@@ -908,6 +1006,7 @@ export class DeviceEvidenceService {
   #now;
   #deviceStates = new Map();
   #openGaps = new Map();
+  #recentTx = new Map();
   #unsubscribe = [];
 
   constructor({ timeline, sessions = null, flashRecords = null, archive = null, clockDriftThresholdMs = 60_000, now = Date.now } = {}) {
@@ -1088,6 +1187,10 @@ export class DeviceEvidenceService {
       state.presence = 'online';
       return;
     }
+    if (sessionChanged || (priorPresence !== 'online' && priorPresence !== 'suspended')
+      || (priorPath !== null && nextPath !== null && priorPath !== nextPath)) {
+      this.#clearRecentTx(detail.projectKey, detail.stableId);
+    }
     const refs = evidenceRefsOf(detail, { at: atIso, source: 'serial', lineCursor: detail.lineCursor ?? undefined });
     const inResetWindow = state.pendingReset !== null;
     if (priorPath !== null && nextPath !== null && priorPath !== nextPath) {
@@ -1144,44 +1247,53 @@ export class DeviceEvidenceService {
   #flushPreOnline(detail, state) {
     const pre = state.preOnlineBoot;
     state.preOnlineBoot = null;
-    // 只认同一会话、同一代次且同一打开尝试在 open 期间捕获的证据行；上个失败打开/上一次重连或初开重试尝试
-    // 遗留的缓存不得冒充本次 boot/证据。
+    // 只认同一会话、同一打开尝试在 open 期间捕获的证据行；上个失败打开/上一次重连或初开重试尝试
+    // 遗留的缓存不得冒充本次 boot/证据。open 窗口行按 open 时的代次落盘，而会话在真正 connected
+    // 时才推进到新代次，所以只需拒绝「比 online 更新」的未来缓存，允许 pre.generation <= online。
     if (pre === null || pre === undefined || pre.sessionId !== detail.sessionId) return;
-    if (pre.generation !== null && detail.generation !== null && pre.generation !== detail.generation) return;
+    if (pre.generation !== null && detail.generation !== null && pre.generation > detail.generation) return;
     if (pre.attempt !== null && pre.attempt !== undefined
       && detail.attempt !== null && detail.attempt !== undefined && pre.attempt !== detail.attempt) return;
-    const epoch = state.bootEpoch;
-    const base = {
-      sessionId: pre.sessionId,
-      port: pre.port ?? state.path,
-      bootEpoch: epoch,
-      validity: 'observed',
-    };
-    if (pre.boot === true && Array.isArray(pre.refs) && pre.refs.length > 0 && state.bootRecordedForEpoch !== epoch) {
-      state.bootRecordedForEpoch = epoch;
-      this.#append(detail.projectKey, detail.stableId, {
-        ...base,
-        kind: 'boot',
-        at: pre.at,
-        evidenceRefs: pre.refs,
-      });
-    }
-    if (pre.sleepEnter === true && Array.isArray(pre.sleepRefs) && pre.sleepRefs.length > 0) {
-      state.sleepEnterInSegment = true;
-      this.#append(detail.projectKey, detail.stableId, {
-        ...base,
-        kind: 'sleep-enter',
-        at: pre.sleepAt ?? pre.at,
-        evidenceRefs: pre.sleepRefs,
-      });
-    }
-    if (pre.wakeBoot === true && Array.isArray(pre.wakeRefs) && pre.wakeRefs.length > 0) {
-      this.#append(detail.projectKey, detail.stableId, {
-        ...base,
-        kind: 'wake-boot',
-        at: pre.wakeAt ?? pre.at,
-        evidenceRefs: pre.wakeRefs,
-      });
+    const entries = Array.isArray(pre.entries) ? pre.entries : [];
+    for (const entry of entries) {
+      if (entry === null || entry === undefined || !Array.isArray(entry.refs) || entry.refs.length === 0) continue;
+      if (entry.kind === 'wake-boot' && state.sleepEnterInSegment === true) {
+        state.sleepEnterInSegment = false;
+        state.bootEpoch += 1;
+        state.bootRecordedForEpoch = null;
+      }
+      const epoch = state.bootEpoch;
+      const base = {
+        sessionId: pre.sessionId,
+        port: entry.port ?? pre.port ?? state.path,
+        bootEpoch: epoch,
+        validity: 'observed',
+      };
+      if (entry.kind === 'boot') {
+        if (state.bootRecordedForEpoch === epoch) continue;
+        state.bootRecordedForEpoch = epoch;
+        this.#append(detail.projectKey, detail.stableId, {
+          ...base,
+          kind: 'boot',
+          at: entry.at,
+          evidenceRefs: entry.refs,
+        });
+      } else if (entry.kind === 'sleep-enter') {
+        state.sleepEnterInSegment = true;
+        this.#append(detail.projectKey, detail.stableId, {
+          ...base,
+          kind: 'sleep-enter',
+          at: entry.at,
+          evidenceRefs: entry.refs,
+        });
+      } else if (entry.kind === 'wake-boot') {
+        this.#append(detail.projectKey, detail.stableId, {
+          ...base,
+          kind: 'wake-boot',
+          at: entry.at,
+          evidenceRefs: entry.refs,
+        });
+      }
     }
   }
 
@@ -1192,6 +1304,7 @@ export class DeviceEvidenceService {
     const gate = this.#generationGate(detail, state);
     if (!gate.accept) return; // 旧 generation 迟到的 offline 丢弃
     this.#applyGenerationGate(state, detail, gate);
+    this.#clearRecentTx(detail.projectKey, detail.stableId);
     // 离开 offline 前的暂存只属于当前这一段；失败 open 或切到别的会话残留不得带入后续段。
     if (state.preOnlineBoot !== null && state.preOnlineBoot !== undefined
       && state.preOnlineBoot.sessionId !== detail.sessionId) {
@@ -1242,6 +1355,7 @@ export class DeviceEvidenceService {
       const gate = this.#generationGate(detail, state);
       if (!gate.accept) return;
       this.#applyGenerationGate(state, detail, gate);
+      this.#clearRecentTx(detail.projectKey, detail.stableId);
       state.presence = 'ambiguous';
       state.sleepEnterInSegment = false;
       state.preOnlineBoot = null;
@@ -1285,15 +1399,83 @@ export class DeviceEvidenceService {
     );
   }
 
+  #pruneRecentTx(list, now) {
+    return list.filter((entry) => Number.isFinite(entry.at) && now - entry.at <= TX_ECHO_WINDOW_MS);
+  }
+
+  #noteTxLine(detail, line) {
+    const text = normalizedLineText(line?.text);
+    if (text === '') return;
+    const key = deviceKeyOf(detail.projectKey, detail.stableId);
+    const now = this.#now();
+    const list = this.#pruneRecentTx(this.#recentTx.get(key) ?? [], now);
+    list.push({
+      text,
+      sessionId: detail.sessionId ?? null,
+      generation: Number.isInteger(detail.generation) ? detail.generation : null,
+      at: now,
+    });
+    if (list.length > MAX_RECENT_TX) list.splice(0, list.length - MAX_RECENT_TX);
+    this.#recentTx.set(key, list);
+  }
+
+  #clearRecentTx(projectKey, stableId) {
+    this.#recentTx.delete(deviceKeyOf(projectKey, stableId));
+  }
+
+  /**
+   * 匹配并**一次性消费**刚发出的 Host TX 回显：必须同一设备、同一会话、同一连接代次、
+   * 短时间窗口内，并按队列顺序只消费最旧的一条匹配。会话/代次缺失或已过期都视为
+   * 不可判定边界——保守地不消费也不过滤，避免误吞之后真正的设备 RX。
+   */
+  #consumeTxEcho(detail, line) {
+    const text = normalizedLineText(line?.text);
+    if (text === '') return false;
+    const key = deviceKeyOf(detail.projectKey, detail.stableId);
+    const list = this.#recentTx.get(key);
+    if (!list || list.length === 0) return false;
+    if (typeof detail.sessionId !== 'string' || detail.sessionId === '') return false;
+    if (!Number.isInteger(detail.generation)) return false;
+    const now = this.#now();
+    const remaining = [];
+    let consumed = false;
+    for (const entry of list) {
+      if (!Number.isFinite(entry.at) || now - entry.at > TX_ECHO_WINDOW_MS) continue;
+      if (!consumed
+        && entry.text === text
+        && entry.sessionId === detail.sessionId
+        && entry.generation === detail.generation) {
+        consumed = true;
+        continue;
+      }
+      remaining.push(entry);
+    }
+    if (remaining.length === 0) this.#recentTx.delete(key);
+    else this.#recentTx.set(key, remaining);
+    return consumed;
+  }
+
   #onLine(event) {
     const detail = detailOf(event);
     if (detail === null) return;
     const line = event?.line;
+    // TX 行只用于识别随后设备回显的同一文本，绝不自身作为 RX 证据。
+    if (isTxLine(line)) {
+      this.#noteTxLine(detail, line);
+      return;
+    }
+    // Echo tagged by the session before the write callback settled is TX loopback,
+    // never genuine device RX evidence; consume the matching TX entry once.
+    if (line?.echo === true) {
+      this.#consumeTxEcho(detail, line);
+      return;
+    }
     // 注意：普通日志行绝不闭合 catalog 枚举缺口（目录 gap 只由下一次成功扫描闭合）。
     const bootLine = isBootEvidenceLine(line);
     const sleepEnter = isSleepEnterEvidenceLine(line);
     const wakeBoot = isWakeBootEvidenceLine(line);
     if (!bootLine && !sleepEnter && !wakeBoot) return;
+    if (this.#consumeTxEcho(detail, line)) return;
     const atIso = isoOf(this.#now());
     const state = this.#stateFor(detail.projectKey, detail.stableId, detail.path);
     const gate = this.#generationGate(detail, state);
@@ -1336,45 +1518,48 @@ export class DeviceEvidenceService {
       // 失败打开的陈旧缓存会被新会话/新尝试的首条证据行替换，绝不冒充后来会话的 boot。
       const pre = state.preOnlineBoot;
       const sameSession = pre !== null && pre !== undefined && pre.sessionId === detail.sessionId;
-      const generationDiffers = sameSession
-        && pre.generation !== null && detail.generation !== null && pre.generation !== detail.generation;
+      const preGeneration = sameSession ? pre.generation : null;
+      const generationRegressed = sameSession
+        && preGeneration !== null && detail.generation !== null && preGeneration > detail.generation;
       const attemptBoth = sameSession && pre.attempt !== null && pre.attempt !== undefined
         && detail.attempt !== null && detail.attempt !== undefined;
-      if (attemptBoth && !generationDiffers && detail.attempt < pre.attempt) return; // 迟到的更早失败尝试行
+      if (attemptBoth && !generationRegressed && detail.attempt < pre.attempt) return; // 迟到的更早失败尝试行
+      if (sameSession && generationRegressed) return; // 迟到旧代次行不得覆盖当前暂存
       const attemptDiffers = attemptBoth && detail.attempt !== pre.attempt;
-      if (pre === undefined || pre === null || !sameSession || generationDiffers || attemptDiffers) {
+      const makeEntry = (kind) => ({
+        kind,
+        refs,
+        at: atIso,
+        port: detail.path ?? state.path,
+      });
+      if (pre === undefined || pre === null || !sameSession || attemptDiffers) {
+        const entries = [];
+        if (bootLine) entries.push(makeEntry('boot'));
+        if (sleepEnter) entries.push(makeEntry('sleep-enter'));
+        if (wakeBoot) entries.push(makeEntry('wake-boot'));
         state.preOnlineBoot = {
-          refs: bootLine ? refs : null,
-          at: atIso,
+          entries,
           sessionId: detail.sessionId,
           generation: detail.generation,
           attempt: detail.attempt,
           port: detail.path ?? state.path,
-          boot: bootLine,
-          sleepEnter,
-          sleepRefs: sleepEnter ? refs : null,
-          sleepAt: sleepEnter ? atIso : null,
-          wakeBoot,
-          wakeRefs: wakeBoot ? refs : null,
-          wakeAt: wakeBoot ? atIso : null,
         };
       } else {
-        if (bootLine && pre.boot !== true) {
-          pre.boot = true;
-          if (pre.refs === null) { pre.refs = refs; pre.at = atIso; }
+        if (pre.generation !== null && detail.generation !== null && detail.generation > pre.generation) {
+          pre.generation = detail.generation;
         }
-        if (sleepEnter && pre.sleepRefs === null) {
-          pre.sleepEnter = true;
-          pre.sleepRefs = refs;
-          pre.sleepAt = atIso;
-        }
-        if (wakeBoot && pre.wakeRefs === null) {
-          pre.wakeBoot = true;
-          pre.wakeRefs = refs;
-          pre.wakeAt = atIso;
-        }
+        if (bootLine) pre.entries.push(makeEntry('boot'));
+        if (sleepEnter) pre.entries.push(makeEntry('sleep-enter'));
+        if (wakeBoot) pre.entries.push(makeEntry('wake-boot'));
       }
       return;
+    }
+    // 同在线段真实深睡唤醒（声明与 DEEPSLEEP_RESET 在同一连接里到达）：唤醒日志是新的
+    // 启动证据，开新 bootEpoch 并允许随后的启动行记录；不再把真实深睡结束后的离线当 physicalSleep。
+    if (wakeBoot && state.presence === 'online' && state.sleepEnterInSegment === true) {
+      state.sleepEnterInSegment = false;
+      state.bootEpoch += 1;
+      state.bootRecordedForEpoch = null;
     }
     const base = {
       sessionId: detail.sessionId,
@@ -1421,6 +1606,7 @@ export class DeviceEvidenceService {
     const gate = this.#generationGate(detail, state);
     if (!gate.accept) return;
     this.#applyGenerationGate(state, detail, gate);
+    this.#clearRecentTx(detail.projectKey, detail.stableId);
     state.presence = 'session-closed';
     state.pendingReset = null;
     state.sleepEnterInSegment = false;
@@ -1952,6 +2138,7 @@ export class DeviceEvidenceService {
         // Unsubscribing is best effort.
       }
     }
+    this.#recentTx.clear();
     const nowIso = isoOf(this.#now());
     for (const [key, open] of this.#openGaps) {
       this.#openGaps.delete(key);

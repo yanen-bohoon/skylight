@@ -99,6 +99,28 @@ function invokeCallbackMethod(target, method, args) {
   });
 }
 
+function isPortAlreadyClosedError(error) {
+  if (error === null || typeof error !== 'object') return false;
+  if (error.code === 'port/not-open') return true;
+  return error.message === 'Port is not open' || error.message === 'Serial port is not open';
+}
+
+function annotateOpenFailure(closeError, openError) {
+  if (closeError !== null && typeof closeError === 'object') {
+    const details = closeError.details !== null && typeof closeError.details === 'object'
+      ? { ...closeError.details }
+      : {};
+    if (details.cause === undefined) {
+      const openCause = openError?.details?.cause;
+      if (typeof openCause === 'string' && openCause !== '') details.cause = openCause;
+    }
+    if (typeof openError?.code === 'string') details.openErrorCode = openError.code;
+    if (typeof openError?.message === 'string') details.openErrorMessage = openError.message;
+    closeError.details = details;
+  }
+  return closeError;
+}
+
 function closeTimeoutError(cause) {
   // The message is what the user sees when the OS never gave the handle back;
   // it must not read like a successful disconnect.
@@ -146,6 +168,7 @@ export class SerialPortTransport extends SerialTransport {
   #closeRun = null;
   #closeError = null;
   #handleHeld = false;
+  #openAttempt = null;
   #dataListeners = new Set();
   #errorListeners = new Set();
   #closeListeners = new Set();
@@ -254,39 +277,78 @@ export class SerialPortTransport extends SerialTransport {
       ];
     }
 
+    const openAttempt = Promise.withResolvers();
+    this.#openAttempt = openAttempt.promise;
+    let openFailure = null;
     try {
       await invokeCallbackMethod(port, 'open', []);
+      // The driver accepted the open and handed us the handle before configure.
+      this.#handleHeld = true;
       await invokeCallbackMethod(port, 'set', [{ dtr: this.dtr, rts: this.rts }]);
     } catch (error) {
+      openFailure = error;
+    } finally {
+      if (this.#openAttempt === openAttempt.promise) this.#openAttempt = null;
+      openAttempt.resolve();
+    }
+    if (openFailure !== null) {
       // 打不开是端口/驱动的事，与「句柄没交还」是两件事。
-      if (error !== null && typeof error === 'object' && error.details === undefined) {
-        error.details = { cause: 'PortOpenFailed' };
+      if (openFailure !== null && typeof openFailure === 'object' && openFailure.details === undefined) {
+        openFailure.details = { cause: 'PortOpenFailed' };
       }
       this.#detachPortListeners(port);
-      this.#port = null;
+      // Keep the real close result: a failed close leaves the handle held and
+      // must be shared by every later close() rather than swallowed here.
+      let closeError = null;
       try {
-        if (typeof port.close === 'function') await this.#closePort(port, this.#nativeFdOf(port));
-      } catch {
-        // The original open error is the useful one.
+        await this.close();
+      } catch (error) {
+        closeError = error;
       }
-      throw error;
+      if (closeError !== null) {
+        if (isPortAlreadyClosedError(closeError)) {
+          if (this.#port === port) {
+            this.#port = null;
+            this.#handleHeld = false;
+            this.#closeRun = null;
+            this.#closeError = null;
+          }
+        } else {
+          throw annotateOpenFailure(closeError, openFailure);
+        }
+      }
+      throw openFailure;
     }
   }
 
   async close() {
-    // 关闭就是立刻放手：紧跟着的 #discardReceive 会 PurgeComm(PURGE_RXCLEAR) 把
-    // 驱动里已收到、还没交出的字节丢掉——这是本类既有的 close 语义。
+    // A close requested while open() is still negotiating must wait for that
+    // attempt to settle; otherwise a late open completion could leave a new OS
+    // handle behind a close that already reported success.
+    if (this.#openAttempt !== null) {
+      try {
+        await this.#openAttempt;
+      } catch {
+        // open() failures are reported by open(); close handles the real handle state.
+      }
+    }
     const port = this.#port;
     if (port === null) return;
 
     if (this.#closeRun !== null) {
       // A close that timed out left the handle with the OS. Re-sending close is
       // pointless (serialport already cleared its fd) and reporting success
-      // would be false, so the retry gets the same honest timeout. Once the
+      // would be false, so the retry gets the same honest rejection. Once the
       // driver lets go, the port reference is dropped and this call succeeds.
       if (this.#closeError !== null) throw this.#closeError;
-      await this.#closeRun;
-      return;
+      try {
+        await this.#closeRun;
+        return;
+      } catch (error) {
+        this.#closeError = error;
+        this.#handleHeld = true;
+        throw error;
+      }
     }
 
     // The binding clears its own fd the moment close starts, so the native
@@ -302,10 +364,12 @@ export class SerialPortTransport extends SerialTransport {
     } finally {
       this.#detachPortListeners(port);
     }
-    this.#port = null;
-    this.#handleHeld = false;
-    this.#closeRun = null;
-    this.#closeError = null;
+    if (this.#port === port) {
+      this.#port = null;
+      this.#handleHeld = false;
+      this.#closeRun = null;
+      this.#closeError = null;
+    }
   }
 
   /**
@@ -335,11 +399,14 @@ export class SerialPortTransport extends SerialTransport {
       };
 
       const finish = (error) => {
-        if (!error) onHandleReleased();
+        if (!error) {
+          onHandleReleased();
+          removeCloseListener();
+        }
         if (settled) return;
         settled = true;
         if (timer !== null) clearTimeout(timer);
-        removeCloseListener();
+        if (!error) removeCloseListener();
         if (error) reject(error);
         else resolve();
       };

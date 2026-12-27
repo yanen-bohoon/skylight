@@ -98,7 +98,7 @@ function installSpawnStub(t) {
       try {
         holder.onCommand?.(action, list);
       } finally {
-        child.stdout.emit('data', 'Chip is ESP32-S3\n');
+        child.stdout.emit('data', 'Chip is ESP32-S3\nFlash size: 4MB\n');
         child.emit('close', 0);
       }
     });
