@@ -1113,3 +1113,122 @@ test('Windows PnP: restored original identity auto-recovers without extra discov
   assert.equal(closeAfterMissing.ok, true, JSON.stringify(closeAfterMissing));
   assertCleanReservation(harness.debugTools, 'auto recover after missing closed');
 });
+
+test('Windows PnP: mixed port alias spellings share one conflict equivalence class before incomplete filtering', async (t) => {
+  const altFragment = '7&ABCDEF01&0&0000';
+  const altInterface = SERIAL_INTERFACE_ID.replace('7&1B84EADD&0&0000', altFragment);
+  const altJtag = JTAG_INTERFACE_ID.replace('1B84EADD', 'ABCDEF01');
+  const otherMac = 'AA:BB:CC:DD:EE:FF';
+  const aliasPaths = ['COM20', 'com20', String.raw`\\.\COM20`, String.raw`\\?\COM20`];
+  const conflictRecord = makeRecord({
+    interfaceId: altInterface,
+    serialInterfaceId: altInterface,
+    jtagInterfaceId: altJtag,
+    parentMac: otherMac,
+  });
+  const cleanRecord = makeRecord({
+    interfaceId: altInterface,
+    serialInterfaceId: altInterface,
+    jtagInterfaceId: altJtag,
+    parentMac: otherMac,
+    busRelations: [altInterface],
+  });
+
+  for (let i = 0; i < aliasPaths.length; i += 1) {
+    for (let j = 0; j < aliasPaths.length; j += 1) {
+      if (i === j) continue;
+      const firstPath = aliasPaths[i];
+      const secondPath = aliasPaths[j];
+      for (const mode of ['partial', 'full']) {
+        const label = `${mode}:${firstPath}+${secondPath}`;
+        const ports = [
+          makePort({ path: firstPath }),
+          makePort({ path: secondPath, serialNumber: altFragment, pnpId: altInterface }),
+        ];
+        const harness = makeHarness(t, {
+          ports: () => ports.map((port) => clone(port)),
+          pnpQuery: async () => [makeRecord(), mode === 'partial' ? cleanRecord : conflictRecord],
+        });
+        const probes = await harness.call('debug.session', { action: 'probes' });
+        assert.equal(probes.ok, true, `${label}: ${JSON.stringify(probes)}`);
+        assert.equal(probes.value.enumeration.matched, 0, `${label}: 同冲突等价类不得产生可连接探针`);
+        const errors = probes.value.enumeration.errors.map((entry) => entry.reason);
+        assert.ok(errors.includes('duplicate-port-path'), `${label}: ${JSON.stringify(errors)}`);
+        if (mode === 'partial') {
+          assert.ok(errors.includes('jtag-interface-missing'), `${label}: 过滤前仍保留缺接口证据`);
+        }
+        const rejected = await harness.call('debug.session', openParams(`win-pnp-alias-${i}-${j}-${mode}`));
+        assert.equal(rejected.ok, false, `${label}: ${JSON.stringify(rejected)}`);
+        assert.equal(rejected.error.details?.reason, 'probe-ref-not-found', `${label}: ${JSON.stringify(rejected.error)}`);
+        assert.equal(harness.created.length, 0, `${label}: 零适配器`);
+        assertCleanReservation(harness.debugTools, label);
+      }
+    }
+  }
+
+  const independentMac = '11:22:33:44:55:77';
+  const independentInterface = 'USB\\VID_303A&PID_1001&MI_00\\7&4B84EADD&0&0000';
+  const independentJtag = 'USB\\VID_303A&PID_1001&MI_02\\7&4B84EADD&0&0002';
+  for (let i = 0; i < aliasPaths.length; i += 1) {
+    const firstPath = aliasPaths[i];
+    for (const requestAlias of aliasPaths) {
+      const label = `single-alias:${firstPath}->${requestAlias}`;
+      const harness = makeHarness(t, {
+        ports: [makePort({ path: firstPath })],
+      });
+      const probes = await harness.call('debug.session', { action: 'probes' });
+      assert.equal(probes.ok, true, `${label}: ${JSON.stringify(probes)}`);
+      assert.equal(probes.value.enumeration.matched, 1, label);
+      assert.equal(probes.value.probes[0].probeRef, `usb-serial:${firstPath}`, label);
+      const opened = await harness.call('debug.session', openParams(`win-pnp-single-${i}-${requestAlias}`, {
+        probeRef: `usb-serial:${requestAlias}`,
+      }));
+      assert.equal(opened.ok, true, `${label}: ${JSON.stringify(opened)}`);
+      assert.equal(harness.created.length, 1, label);
+      assert.equal(harness.created[0].adapterSerial, MAC, label);
+      const close = await harness.call('debug.session', {
+        action: 'close',
+        sessionId: opened.value.session.sessionId,
+        generation: opened.value.session.generation,
+        reason: `win-pnp-single-${i}-close`,
+      });
+      assert.equal(close.ok, true, `${label}: ${JSON.stringify(close)}`);
+      assertCleanReservation(harness.debugTools, `${label}-closed`);
+    }
+  }
+
+  const independentHarness = makeHarness(t, {
+    ports: [
+      makePort({ path: String.raw`\\.\COM20` }),
+      makePort({ path: 'COM21', serialNumber: '7&4B84EADD&0&0000', pnpId: independentInterface }),
+    ],
+    pnpQuery: async () => [
+      makeRecord(),
+      makeRecord({
+        interfaceId: independentInterface,
+        serialInterfaceId: independentInterface,
+        jtagInterfaceId: independentJtag,
+        parentMac: independentMac,
+      }),
+    ],
+  });
+  const independentProbes = await independentHarness.call('debug.session', { action: 'probes' });
+  assert.equal(independentProbes.ok, true, JSON.stringify(independentProbes));
+  assert.equal(independentProbes.value.enumeration.matched, 2, '同别名等价类内两条独立设备均可用');
+  const independentOpen = await independentHarness.call('debug.session', openParams('win-pnp-alias-independent', {
+    deviceRef: `esp32s3:${independentMac}`,
+    probeRef: 'usb-serial:COM21',
+  }));
+  assert.equal(independentOpen.ok, true, JSON.stringify(independentOpen));
+  assert.equal(independentHarness.created.length, 1);
+  assert.equal(independentHarness.created[0].expectedSerial, independentMac);
+  assert.equal(independentHarness.created[0].adapterSerial, independentMac);
+  const independentClose = await independentHarness.call('debug.session', {
+    action: 'close',
+    sessionId: independentOpen.value.session.sessionId,
+    generation: independentOpen.value.session.generation,
+    reason: 'win-pnp-alias-independent-close',
+  });
+  assert.equal(independentClose.ok, true, JSON.stringify(independentClose));
+  assertCleanReservation(independentHarness.debugTools, 'independent alias closed');
+});

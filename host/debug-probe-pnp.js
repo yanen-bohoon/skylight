@@ -16,6 +16,7 @@
 
 import { execFile } from 'node:child_process';
 import { join } from 'node:path';
+import { canonicalPortPath } from './physical-port-lock.js';
 
 export const WINDOWS_ESP32S3_VENDOR_ID = '303A';
 export const WINDOWS_ESP32S3_PRODUCT_ID = '1001';
@@ -470,7 +471,8 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
 
   const pathCounts = new Map();
   for (const item of prepared) {
-    const pathKey = item.path.toUpperCase();
+    const pathKey = canonicalPortPath(item.path);
+    if (pathKey === null) continue;
     pathCounts.set(pathKey, (pathCounts.get(pathKey) ?? 0) + 1);
   }
   const macCounts = new Map();
@@ -481,8 +483,8 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
   }
   const resolved = [];
   for (const { item, entry } of compositeResolved) {
-    const pathKey = entry.path.toUpperCase();
-    const duplicatePath = (pathCounts.get(pathKey) ?? 0) > 1;
+    const pathKey = canonicalPortPath(entry.path);
+    const duplicatePath = pathKey !== null && (pathCounts.get(pathKey) ?? 0) > 1;
     const duplicateMac = item.macs.has(entry.mac)
       ? (macCounts.get(entry.mac) ?? 0) > 1
       : [...item.macs].some((mac) => (macCounts.get(mac) ?? 0) > 1);
