@@ -19,7 +19,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { entryVisible } from './project-scope.js';
@@ -118,6 +118,8 @@ function capacityStatusOf({
   operationIndexEntries,
   operationIndexRecordBytes,
   degraded,
+  snapshotUncertain = false,
+  journalUncertain = false,
 }) {
   // 幂等索引字节按快照 operations 紧凑数组口径（记录字节 + 逗号/括号），空索引为 0。
   const operationIndexBytes = operationIndexEntries === 0
@@ -169,6 +171,23 @@ function capacityStatusOf({
     addWarning('journalBytes', 'warning', journalBytes, thresholds.journalWarnBytes,
       'persistent-journal-capacity-warning');
   }
+  // 故障后若未能核实文件实际占用，容量结论不得当作健康值：明确标示不确定并给出 warning。
+  const uncertainMetrics = [
+    ...snapshotUncertain ? ['snapshotBytes'] : [],
+    ...journalUncertain ? ['journalBytes'] : [],
+  ];
+  if (uncertainMetrics.length > 0) {
+    warnings.push(Object.freeze({
+      code: 'persistent-capacity-unverified',
+      metric: uncertainMetrics.join(','),
+      level: 'warning',
+      actualBytes: null,
+      thresholdBytes: null,
+      expectedRuntimeCycleOperations: budget.expectedRuntimeCycleOperations,
+      uncertain: true,
+      message: `${uncertainMetrics.join(',')} 在写入/压缩故障后无法核实实际文件占用，容量结果不确定`,
+    }));
+  }
   const level = warnings.some((warning) => warning.level === 'critical')
     ? 'critical'
     : (warnings.length > 0 ? 'warning' : 'ok');
@@ -176,6 +195,8 @@ function capacityStatusOf({
     level,
     status: level,
     degraded,
+    uncertain: uncertainMetrics.length > 0,
+    uncertainMetrics: Object.freeze(uncertainMetrics),
     snapshotBytes,
     journalBytes,
     operationIndexEntries,
@@ -199,6 +220,7 @@ const DEFAULT_FILE_SYSTEM = Object.freeze({
   closeSync,
   renameSync,
   unlinkSync,
+  statSync,
 });
 
 function normalizeFileSystem(custom) {
@@ -855,6 +877,8 @@ export class PersistentSessionStore {
   #snapshotBytes = 0;
   #operationIndexBytes = 0;
   #capacityBudget;
+  #snapshotUncertain = false;
+  #journalUncertain = false;
   /** 读/校验/历史缺件/写失败等不可确认时的降级状态；非 null 时禁止任何写入/压缩/清理。 */
   #degraded = null;
   /** 日志末尾存在可证未提交的坏尾；下次写入前必须先落盘验真新快照再退役旧日志。 */
@@ -916,6 +940,8 @@ export class PersistentSessionStore {
         operationIndexEntries: this.#operationIndex.size,
         operationIndexRecordBytes: this.#operationIndexBytes,
         degraded: this.#degraded !== null,
+        snapshotUncertain: this.#snapshotUncertain,
+        journalUncertain: this.#journalUncertain,
       }),
     });
   }
@@ -935,6 +961,17 @@ export class PersistentSessionStore {
       message,
       ...details,
     });
+  }
+
+  /** 故障后核实文件实际占用；无法核实返回 null，供容量状态区分“实占”与“不确定”。 */
+  #actualFileBytes(path) {
+    if (path === null || typeof this.#fs.statSync !== 'function') return null;
+    try {
+      const size = this.#fs.statSync(path)?.size;
+      return Number.isInteger(size) && size >= 0 ? size : null;
+    } catch {
+      return null;
+    }
   }
 
   #assertWritable(operation) {
@@ -2183,6 +2220,15 @@ export class PersistentSessionStore {
           // 失败收尾关闭错误不覆盖原始故障；原件保持故障时字节。
         }
       }
+      // 整行写盘后 fsync/close 失败时，日志实际占用已增长但尚未确认提交：
+      // 能 stat 到实占就按实占预警（而非守住旧值 0），不能则明确标示不确定。
+      const actualJournalBytes = this.#actualFileBytes(this.#journalPath);
+      if (actualJournalBytes !== null) {
+        this.#journalBytes = actualJournalBytes;
+        this.#journalUncertain = false;
+      } else {
+        this.#journalUncertain = true;
+      }
       const reason = stage === 'fsync'
         ? 'journal-sync-failed'
         : (stage === 'close' ? 'journal-close-failed' : 'journal-write-failed');
@@ -2205,7 +2251,8 @@ export class PersistentSessionStore {
       this.#setDegraded(reason, message, details);
       throw new PersistentSessionError('session/persistent-save-failed', message, details);
     }
-    this.#journalBytes += buffer.length;
+    this.#journalBytes = this.#actualFileBytes(this.#journalPath) ?? (this.#journalBytes + buffer.length);
+    this.#journalUncertain = false;
     this.#journalNeedsSeparator = false;
   }
 
@@ -2225,6 +2272,7 @@ export class PersistentSessionStore {
       });
     }
     this.#journalBytes = 0;
+    this.#journalUncertain = false;
     this.#journalNeedsSeparator = false;
     this.#journalTailUncommitted = false;
   }
@@ -2332,7 +2380,16 @@ export class PersistentSessionStore {
       this.#renameSnapshotWithRetry(temporary, this.#filePath);
       verifyText(this.#filePath, 'target');
       this.#snapshotBytes = buffer.length;
+      this.#snapshotUncertain = false;
     } catch (error) {
+      // rename 成功但目标验读失败时，主文件已被新快照替换：按实际占用预警，绝不继续报旧字节。
+      const actualSnapshotBytes = this.#actualFileBytes(this.#filePath);
+      if (actualSnapshotBytes !== null) {
+        this.#snapshotBytes = actualSnapshotBytes;
+        this.#snapshotUncertain = false;
+      } else {
+        this.#snapshotUncertain = true;
+      }
       if (fd !== null) {
         try {
           this.#fs.closeSync(fd);
@@ -2639,6 +2696,7 @@ export class PersistentSessionStore {
     try {
       snapshotText = this.#fs.readFileSync(this.#filePath, 'utf8');
       this.#snapshotBytes = Buffer.byteLength(snapshotText, 'utf8');
+      this.#snapshotUncertain = false;
     } catch (error) {
       this.#setDegraded('snapshot-read-failed', '读取持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
@@ -2690,6 +2748,7 @@ export class PersistentSessionStore {
       }
       if (this.#degraded === null && typeof journalText === 'string' && journalText !== '') {
         this.#journalBytes = Buffer.byteLength(journalText, 'utf8');
+        this.#journalUncertain = false;
         const endsWithNewline = journalText.endsWith('\n');
         this.#journalNeedsSeparator = !endsWithNewline;
         const rawLines = journalText.split('\n');

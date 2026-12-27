@@ -2741,7 +2741,7 @@ export function createActionDispatcher({
   }
 
   let ctxRef = null;
-  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null) => (ctxRef = {
+  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null, discoveryEpoch = null) => (ctxRef = {
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
@@ -2753,6 +2753,8 @@ export function createActionDispatcher({
     clientRecord: clientRecord ?? null,
     // 验证后的登记主体编号（root 为 null）：只用于幂等缓存/审计隔离，不是授权判据。
     clientId: Number.isInteger(clientId) ? clientId : null,
+    // 活体复核在途发现回填用的是"发起请求的那次注册"纪元，不是可复用的 clientId。
+    discoveryEpoch: typeof discoveryEpoch === 'string' ? discoveryEpoch : null,
     scope,
     services,
     bindings,
@@ -2990,7 +2992,9 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     try {
-      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact));
+      const liveForContext = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
+      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
+        liveForContext?.discoveryEpoch ?? null));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }

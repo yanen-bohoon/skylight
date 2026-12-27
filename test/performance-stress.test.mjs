@@ -394,8 +394,54 @@ function measureSnapshotWorkload({ root, label, mode, operations, seed }) {
   assert.equal(capacity.operationIndexEntries, operationsIndex.length);
   assert.equal(capacity.operationIndexBytes, indexBytes, '容量索引字节应与快照索引记录一致');
   assert.ok(devSessionId !== null && roundId !== null, '应至少存在一轮持久会话');
+
+  // 按场景与种子独立推导预期工作量，不依赖被测实现自行汇报的计数：
+  // - state 显式/隐式：1 轮 open + operations 次 state + 1 次 end；
+  //   显式索引 = open + operations + end 条，隐式索引仅 open/end 两条；
+  // - open/end 显式：operations/2 轮 × (open + end)，索引同为 operations 条。
+  const rounds = mode === 'openend-explicit' ? operations / 2 : 1;
+  const expectedSequence = mode === 'openend-explicit' ? operations : operations + 2;
+  const expectedIndexEntries = mode === 'state-implicit' ? 2
+    : (mode === 'openend-explicit' ? operations : operations + 2);
+  // 每个 state 变更产生一条有效事件，与是否登记显式幂等键无关。
+  const expectedEvents = mode === 'openend-explicit' ? operations : operations + 2;
+  assert.equal(document.seq, expectedSequence,
+    `${label}: 快照序号应等于独立推导的提交次数 ${expectedSequence}，实测 ${document.seq}`);
+  assert.equal(store.getStatus().sequence, expectedSequence,
+    `${label}: 压缩前序号应等于 ${expectedSequence}`);
+  assert.equal(restarted.getStatus().sequence, expectedSequence,
+    `${label}: 重启后序号应等于 ${expectedSequence}`);
+  assert.equal(operationsIndex.length, expectedIndexEntries,
+    `${label}: 幂等索引条目应等于 ${expectedIndexEntries}，实测 ${operationsIndex.length}`);
+  const snapshotSessions = Array.isArray(document.sessions) ? document.sessions : [];
+  assert.equal(snapshotSessions.length, 1, `${label}: 同对象单会话承载全部轮次`);
+  const snapshotRounds = snapshotSessions.reduce(
+    (total, session) => total + (Array.isArray(session.rounds) ? session.rounds.length : 0), 0,
+  );
+  assert.equal(snapshotRounds, rounds, `${label}: 快照轮次数应为 ${rounds}`);
+  const snapshotEvents = snapshotSessions.reduce(
+    (total, session) => total + (Array.isArray(session.rounds)
+      ? session.rounds.reduce((acc, round) => acc + (Array.isArray(round.events) ? round.events.length : 0), 0)
+      : 0),
+    0,
+  );
+  assert.equal(snapshotEvents, expectedEvents,
+    `${label}: 快照有效事件数应等于 ${expectedEvents}，实测 ${snapshotEvents}`);
+  const restartedSessions = restarted.list({ scope: null, roundLimit: rounds });
+  assert.equal(restartedSessions.length, 1, `${label}: 重启后会话数应为 1`);
+  const restartedRounds = restartedSessions.reduce((total, session) => total + session.rounds.length, 0);
+  assert.equal(restartedRounds, rounds, `${label}: 重启后轮次数应为 ${rounds}`);
+  const restartedEvents = restartedSessions.reduce(
+    (total, session) => total + session.rounds.reduce((acc, round) => acc + round.events.length, 0),
+    0,
+  );
+  assert.equal(restartedEvents, expectedEvents,
+    `${label}: 重启后有效事件数应等于 ${expectedEvents}，实测 ${restartedEvents}`);
   const restoredRound = restarted.getRoundContext(devSessionId, roundId, { scope: null });
   assert.ok(restoredRound !== null, '重启后轮次仍可读');
+  assert.equal(restoredRound.round.events.length,
+    mode === 'openend-explicit' ? 2 : operations + 2,
+    `${label}: 目标轮次事件数必须与实际写入操作数一致`);
 
   return {
     writtenMs,
@@ -404,6 +450,8 @@ function measureSnapshotWorkload({ root, label, mode, operations, seed }) {
     snapshotBytes,
     indexBytes,
     indexEntries: operationsIndex.length,
+    sequence: expectedSequence,
+    events: expectedEvents,
     capacity,
   };
 }
@@ -425,7 +473,8 @@ function assertSnapshotBudgets(metrics, label, { expectIndexUnderBudget = true }
 
 function snapshotDiagnostic(label, metrics, tier) {
   return `${label} tier=${tier} snapshotBytes=${metrics.snapshotBytes} indexBytes=${metrics.indexBytes}`
-    + ` indexEntries=${metrics.indexEntries} compactMs=${metrics.compactMs.toFixed(1)}`
+    + ` indexEntries=${metrics.indexEntries} seq=${metrics.sequence} events=${metrics.events}`
+    + ` compactMs=${metrics.compactMs.toFixed(1)}`
     + ` restartMs=${metrics.restartMs.toFixed(1)} capacity=${metrics.capacity.level}`;
 }
 
@@ -727,4 +776,154 @@ registerReplayMetaTest('M2 replay 元测试：单种子子进程重放同一性�
   }, '^P4:');
   assert.notEqual(mismatch.result.status, 0, '种子与固定种子表不一致必须拒绝而不是换场景');
   assert.match(mismatch.output, /拒绝静默换场景/);
+});
+
+/* ───────────────── P4 在途发现回填竞态（确定性时序） ───────────────── */
+
+function createSuspendedDiscoveryHarness(seed) {
+  const home = mkdtempSync(join(tmpdir(), 'skylight-perf-discovery-race-'));
+  const clients = new ClientRegistry({
+    rootToken: Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 13 + seed) & 0xff)).toString('base64url'),
+    now: () => DEBUG_FIXTURE_T0,
+  });
+  const projectKey = `${PROJECT}-race-${seed}`;
+  let releaseEnumeration;
+  const enumerationGate = new Promise((resolve) => { releaseEnumeration = resolve; });
+  let startedEnumeration;
+  const enumerationStarted = new Promise((resolve) => { startedEnumeration = resolve; });
+  let currentProbe = {
+    probeRef: 'usb-serial:COM21',
+    kind: 'usb-serial-function',
+    locator: 'COM21',
+    mac: FIXED_MAC_OLD,
+    serialNumber: FIXED_MAC_OLD,
+    present: true,
+    recognized: true,
+  };
+  let holdNextEnumeration = true;
+  const devices = createDeviceService({ now: () => DEBUG_FIXTURE_T0 });
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    clientRegistry: clients,
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    now: () => DEBUG_FIXTURE_T0,
+    enumerateProbes: async () => {
+      // 捕获调用时刻的探针快照；只有首个（挂起的旧）请求等待放行，新请求立即完成。
+      const snapshot = { ...currentProbe };
+      if (holdNextEnumeration) {
+        holdNextEnumeration = false;
+        startedEnumeration();
+        await enumerationGate;
+      }
+      return [snapshot];
+    },
+    adapterFactory: () => {
+      throw new Error('adapter factory must not be reached for identity-changed probes');
+    },
+  });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { devices, debugTools },
+    now: () => DEBUG_FIXTURE_T0,
+  });
+  const callDebug = (token, params) => dispatcher.dispatchDebug({
+    action: 'debug.session',
+    params: { projectKey, ...params },
+    client: { kind: 'mcp', pid: 1 },
+  }, { token });
+  const dispose = async () => {
+    releaseEnumeration();
+    await debugTools.dispose().catch(() => {});
+    rmSync(home, { recursive: true, force: true });
+  };
+  return {
+    home, clients, projectKey, debugTools, callDebug, dispose,
+    enumerationStarted,
+    releaseEnumeration: () => releaseEnumeration(),
+    setProbeMac: (mac) => { currentProbe = { ...currentProbe, mac, serialNumber: mac }; },
+  };
+}
+
+registerReplayMetaTest('P4-race: 挂起枚举先 revoke 再放行，旧请求不得回填选择缓存', async (t) => {
+  const h = createSuspendedDiscoveryHarness(91001);
+  try {
+    const stale = h.clients.register({ kind: 'mcp', projectKey: h.projectKey, agent: 'race-stale' });
+    const pending = h.callDebug(stale.token, { action: 'probes' });
+    await h.enumerationStarted;
+    assert.equal(h.clients.revoke(stale.token), true);
+    assert.equal(h.debugTools.stats().discoveredSelections, 0);
+    h.releaseEnumeration();
+    const result = await pending;
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(h.debugTools.stats().discoveredSelections, 0, '注销后放行的旧枚举不得从 0 回填到 1');
+    assert.equal(h.debugTools.stats().discoveryLookup.staleWritebacksRejected, 1, '旧注册回填必须被拒绝并计数');
+  } finally {
+    await h.dispose();
+  }
+});
+
+registerReplayMetaTest('P4-race: 挂起枚举先 dispose 再放行，旧请求不得回填选择缓存', async (t) => {
+  const h = createSuspendedDiscoveryHarness(91002);
+  try {
+    const stale = h.clients.register({ kind: 'mcp', projectKey: h.projectKey, agent: 'race-dispose' });
+    const pending = h.callDebug(stale.token, { action: 'probes' });
+    await h.enumerationStarted;
+    // 不撤销令牌：即使调用方注册仍然有效，服务已 dispose 也不得回填。
+    await h.debugTools.dispose();
+    assert.equal(h.debugTools.stats().discoveredSelections, 0);
+    h.releaseEnumeration();
+    const result = await pending;
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(h.debugTools.stats().discoveredSelections, 0, '服务关闭后放行的旧枚举不得回填选择缓存');
+    assert.equal(h.debugTools.stats().discoveryLookup.staleWritebacksRejected, 1);
+  } finally {
+    await h.dispose();
+  }
+});
+
+registerReplayMetaTest('P4-race: root 轮换复用 clientId 1 后旧请求不得覆盖新选择且身份复核仍有效', async (t) => {
+  const h = createSuspendedDiscoveryHarness(91003);
+  try {
+    const stale = h.clients.register({ kind: 'mcp', projectKey: h.projectKey, agent: 'race-old' });
+    assert.equal(stale.clientId, 1);
+    const pending = h.callDebug(stale.token, { action: 'probes' });
+    await h.enumerationStarted;
+    h.clients.rotateRootToken();
+    assert.equal(h.debugTools.stats().discoveredSelections, 0);
+
+    const fresh = h.clients.register({ kind: 'mcp', projectKey: h.projectKey, agent: 'race-new' });
+    assert.equal(fresh.clientId, stale.clientId, '轮换后 clientId 会复用，不能仅凭 ID 判定同一注册');
+    h.setProbeMac(FIXED_MAC_NEW);
+    const freshProbed = await h.callDebug(fresh.token, { action: 'probes' });
+    assert.equal(freshProbed.ok, true, JSON.stringify(freshProbed));
+    assert.equal(freshProbed.value.probes[0].mac, FIXED_MAC_NEW);
+    assert.equal(h.debugTools.stats().discoveredSelections, 1);
+
+    // 放行旧请求（携带旧 MAC），不得回填或覆盖新调用方的新 MAC 选择。
+    h.releaseEnumeration();
+    const staleResult = await pending;
+    assert.equal(staleResult.ok, true, JSON.stringify(staleResult));
+    assert.equal(h.debugTools.stats().discoveredSelections, 1, '旧枚举不得把缓存从 1 变成 2');
+    assert.equal(h.debugTools.stats().discoveryLookup.staleWritebacksRejected, 1);
+
+    // 存活调用方的身份复核仍有效：已确认的新 MAC 再换板必须拒绝。
+    h.setProbeMac('EE:68:C7:8D:B4:3E');
+    const rejected = await h.callDebug(fresh.token, {
+      action: 'open',
+      requestId: 'p4-race-identity',
+      deviceRef: 'esp32s3:EE:68:C7:8D:B4:3E',
+      probeRef: 'usb-serial:COM21',
+      profileRef: 'esp32s3',
+    });
+    assert.equal(rejected.ok, false, JSON.stringify(rejected));
+    assert.equal(rejected.error.details?.reason, 'probe-identity-changed');
+    assert.equal(h.debugTools.stats().discoveredSelections, 1);
+  } finally {
+    await h.dispose();
+  }
 });

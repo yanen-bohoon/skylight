@@ -122,6 +122,7 @@ export class ClientRegistry {
   #rootToken;
   #byToken = new Map();
   #nextClientId = 1;
+  #nextDiscoveryEpoch = 1;
   #timingSafeEqual;
   #now;
 
@@ -162,7 +163,9 @@ export class ClientRegistry {
     });
     const token = generateToken();
     const clientId = this.#nextClientId++;
-    this.#byToken.set(token, Object.freeze({ clientId, record }));
+    // 每次注册唯一的活体纪元：root 轮换后 clientId 会复用，不能只凭 clientId 认定旧请求仍属同一调用方。
+    const discoveryEpoch = `reg-${this.#nextDiscoveryEpoch++}`;
+    this.#byToken.set(token, Object.freeze({ clientId, discoveryEpoch, record }));
     return { clientId, token, scope: Object.freeze(projectScopeOf(record)), record };
   }
 
@@ -259,6 +262,8 @@ export class ClientRegistry {
       // 可信主体标识：同一项目下两把不同令牌必须能区分（幂等缓存按主体隔离）；
       // root token 没有登记记录，clientId 为 null，由身份种类/actor 区分。
       clientId: entry?.clientId ?? null,
+      // 仅用于活体复核本次注册的身份（不进入对外契约、不参与授权判定）。
+      discoveryEpoch: entry?.discoveryEpoch ?? null,
     };
   }
 }

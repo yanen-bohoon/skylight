@@ -419,7 +419,7 @@ export function createDebugToolService({
   const experiments = new Map();
   const requestCache = new Map();
   const discoveredProbeIdentities = new Map();
-  const discoveryLookupStats = { lookups: 0, fallbackScans: 0, scannedEntries: 0 };
+  const discoveryLookupStats = { lookups: 0, fallbackScans: 0, scannedEntries: 0, staleWritebacksRejected: 0 };
   let stopClientRevocationObserver = null;
   const generationByTarget = new Map();
   const sourceTraces = new Map();
@@ -2157,6 +2157,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function actionProbes(ctx, params, scope) {
     const unknown = unknownKeyProblem(params, []);
     if (unknown !== null) return debugEnvelopeError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    // 在挂起枚举之前记录发起请求的那次客户端注册：只比对可复用的 clientId 会把轮换后
+    // 重新注册复用的 ID 误认作同一调用方，导致旧请求回填或覆盖新选择。
+    const discoveryEpoch = typeof ctx?.discoveryEpoch === 'string' ? ctx.discoveryEpoch : null;
     const base = {
       source: 'system-enumeration',
       touchedHardware: false,
@@ -2200,7 +2203,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const errors = visibleProbeErrorsOf(ctx, parts.errors);
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
-    if (!failed) {
+    // 回填前重新确认：服务仍存活、调用方仍是发起请求的那次注册（不是仅 clientId 相同的复用号）。
+    // 注销、root 轮换或 dispose 后放行的旧枚举绝不重新写入选择缓存，也不覆盖新调用方的选择。
+    const liveDiscoveryCtx = active && discoveryEpoch !== null
+      && typeof ctx?.liveAuthorize === 'function'
+      ? ctx.liveAuthorize()
+      : null;
+    const discoveryStillValid = active && !disposing
+      && discoveryEpoch !== null
+      && liveDiscoveryCtx !== null
+      && liveDiscoveryCtx.discoveryEpoch === discoveryEpoch;
+    if (!discoveryStillValid && !failed && authorized.length > 0) {
+      discoveryLookupStats.staleWritebacksRejected += 1;
+    }
+    if (!failed && discoveryStillValid) {
       // 选择绑定到可信调用方与已确认的稳定目标：只更新本次成功发现且已授权的目标条目；
       // 空扫描、错误、无关目标或另一调用方的发现都不覆盖原选择。失效选择只能由原调用方
       // 成功重新发现同一稳定目标后刷新。
@@ -7485,6 +7501,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         lookups: discoveryLookupStats.lookups,
         fallbackScans: discoveryLookupStats.fallbackScans,
         scannedEntries: discoveryLookupStats.scannedEntries,
+        staleWritebacksRejected: discoveryLookupStats.staleWritebacksRejected,
       },
       // N5：所有经 DebugSession 的在途请求（含 state 刷新与 run 前 state/targets 复核）统一可观测；
       // close 清理自身的断点/观察点移除也算在内，close 完成后应回到 0。
