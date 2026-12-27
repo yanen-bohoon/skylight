@@ -657,7 +657,7 @@ function extractProbeFlashSize(line) {
 }
 
 function createProbeFieldScanner() {
-  const fields = { chip: null, mac: null, flashSize: null };
+  const fields = { chip: null, mac: null, baseMac: null, flashSize: null };
   let partial = '';
   const scanLine = (line) => {
     if (fields.chip === null) {
@@ -667,7 +667,17 @@ function createProbeFieldScanner() {
         ?? /Detecting chip type\.\.\.\s+([^\s(]+)/i.exec(line)?.[1]
         ?? null;
     }
-    if (fields.mac === null) fields.mac = /MAC:\s*([0-9a-f:]{17})/i.exec(line)?.[1] ?? null;
+    // 复审1：MAC 与 BASE MAC 是按字段独立的身份标识，必须完整解析（6 或 8 字节 / EUI64），
+    // 绝不能截取前六字节；BASE MAC 行不能被当成普通 MAC 行吞掉。
+    if (fields.baseMac === null) {
+      const baseMatch = /(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5,7})(?![0-9a-f:])/i.exec(line);
+      if (baseMatch !== null) fields.baseMac = baseMatch[1].toLowerCase();
+    }
+    if (fields.mac === null) {
+      const withoutBase = line.replace(/(?:^|[^A-Za-z0-9_])BASE\s+MAC\s*:\s*[0-9a-f:]+/gi, ' ');
+      const macMatch = /(?:^|[^A-Za-z0-9_])MAC\s*:\s*([0-9a-f]{2}(?::[0-9a-f]{2}){5,7})(?![0-9a-f:])/i.exec(withoutBase);
+      if (macMatch !== null) fields.mac = macMatch[1].toLowerCase();
+    }
     if (fields.flashSize === null) fields.flashSize = extractProbeFlashSize(line);
   };
   return {
@@ -692,7 +702,7 @@ function createProbeFieldScanner() {
         scanLine(partial);
         partial = '';
       }
-      return { chip: fields.chip, mac: fields.mac, flashSize: fields.flashSize };
+      return { chip: fields.chip, mac: fields.mac, baseMac: fields.baseMac, flashSize: fields.flashSize };
     },
   };
 }
@@ -754,6 +764,7 @@ function processResult(result) {
     stderr: typeof result?.stderr === 'string' ? result.stderr : String(result?.stderr ?? ''),
     timedOut: result?.timedOut === true,
     aborted: result?.aborted === true,
+    notStarted: result?.notStarted === true,
   };
 }
 
@@ -787,6 +798,21 @@ function resultIsDeviceLost(result) {
 async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe }) {
   let stdoutStreamed = false;
   let stderrStreamed = false;
+  // 复审2：已取消请求在进入驱动前就拒绝，绝不创建子进程；这是提交守卫之外的最后防线。
+  if (signal?.aborted === true) {
+    return {
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      timedOut: false,
+      aborted: true,
+      notStarted: true,
+      stdoutStreamed: false,
+      stderrStreamed: false,
+      streamedOmittedChars: 0,
+      streamedRetainedChars: 0,
+    };
+  }
   // F3：外围只留与内层同口径的 64 KiB 尾巴；完整块只实时转发，不再无界拼接。
   const streamedStdout = createBoundedText(STREAM_TAIL_CHARS);
   const streamedStderr = createBoundedText(STREAM_TAIL_CHARS);
@@ -1304,7 +1330,8 @@ function mergeProbeResults(first, second) {
 function normalizeProbeMac(value) {
   if (typeof value !== 'string') return null;
   const normalized = value.trim().toLowerCase();
-  return /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}$/.test(normalized) ? normalized : null;
+  // 6 字节 MAC 或 8 字节 EUI64 都要完整保留并原样比较；截短前六字节会掩盖换板差异。
+  return /^[0-9a-f]{2}(?::[0-9a-f]{2}){5}(?::[0-9a-f]{2}){0,2}$/.test(normalized) ? normalized : null;
 }
 
 /**
@@ -1313,21 +1340,38 @@ function normalizeProbeMac(value) {
  */
 function crossCheckProbeIdentity(first, second) {
   const conflicts = [];
+  const missing = [];
+  if (first.chip === null) missing.push('first-chip');
+  if (second.chip === null) missing.push('second-chip');
   if (first.chip !== null && second.chip !== null && !chipsMatch(first.chip, second.chip)) {
     conflicts.push('chip');
   }
-  const firstMac = normalizeProbeMac(first.mac);
-  const secondMac = normalizeProbeMac(second.mac);
-  if (firstMac !== null && secondMac !== null && firstMac !== secondMac) conflicts.push('mac');
+  // 分别按同类字段核对：MAC 对 MAC、BASE MAC 对 BASE MAC；不得把 EUI64 截成
+  // 前六字节，也不得拿 MAC 与 BASE MAC 混比。任一侧出现过的标识类型都必须两边
+  // 同时存在且完整一致，否则身份不足或冲突，容量不得授权写入。
+  const identityKinds = [
+    { key: 'mac', label: 'mac' },
+    { key: 'baseMac', label: 'base-mac' },
+  ];
+  let matchedKinds = 0;
+  for (const { key, label } of identityKinds) {
+    const firstRaw = first[key] ?? null;
+    const secondRaw = second[key] ?? null;
+    if (firstRaw === null && secondRaw === null) continue;
+    if (firstRaw === null) { missing.push(`first-${label}`); continue; }
+    if (secondRaw === null) { missing.push(`second-${label}`); continue; }
+    const firstValue = normalizeProbeMac(firstRaw);
+    const secondValue = normalizeProbeMac(secondRaw);
+    if (firstValue === null) { missing.push(`first-${label}`); continue; }
+    if (secondValue === null) { missing.push(`second-${label}`); continue; }
+    if (firstValue !== secondValue) conflicts.push(label);
+    else matchedKinds += 1;
+  }
   if (conflicts.length > 0) {
     return { verified: false, conflicts, reason: 'flash-capacity-identity-unverified', identityConflict: true };
   }
-  if (first.chip === null || firstMac === null || second.chip === null || secondMac === null) {
-    const missing = [];
-    if (first.chip === null) missing.push('first-chip');
-    if (firstMac === null) missing.push('first-mac');
-    if (second.chip === null) missing.push('second-chip');
-    if (secondMac === null) missing.push('second-mac');
+  if (matchedKinds === 0) missing.push('mac');
+  if (missing.length > 0) {
     return { verified: false, conflicts: [], reason: 'flash-capacity-identity-unverified', identityConflict: false, missing };
   }
   return { verified: true, conflicts: [], reason: null, identityConflict: false };
@@ -1395,12 +1439,18 @@ function createWindowSubmitGuard({
   flash,
   planned,
   currentPlanDigest,
+  isCancelled = null,
+  cancelResult = null,
 }) {
+  const cancelledResultForGuard = () => (typeof cancelResult === 'function' ? cancelResult() : notExecutedCancelled());
   return (phase = 'preflight', executed = false) => async () => {
     const lock = lockCheckAgainst(service, {
       sessionId: identity.id, scope, planned, currentPlanDigest, phase, executed,
     });
     if (!lock.ok) return { ok: false, result: lock.result };
+    if (typeof isCancelled === 'function' && isCancelled() === true) {
+      return { ok: false, result: cancelledResultForGuard() };
+    }
     if (!await identityStillMatches(session, identity, flash)) {
       return {
         ok: false,
@@ -1410,6 +1460,7 @@ function createWindowSubmitGuard({
     return {
       ok: true,
       finalSubmit: () => {
+        // 最后一个 await 之后、驱动启动之前同步复核：锁归属、实时身份快照、取消意图。
         const finalLock = lockCheckAgainst(service, {
           sessionId: identity.id, scope, planned, currentPlanDigest, phase, executed,
         });
@@ -1421,6 +1472,9 @@ function createWindowSubmitGuard({
             result: failure(DEVICE_WAIT_CODES.ambiguous, '最终提交前设备身份或端口发生变化，已中止'),
           };
         }
+        if (typeof isCancelled === 'function' && isCancelled() === true) {
+          return { ok: false, result: cancelledResultForGuard() };
+        }
         return { ok: true };
       },
     };
@@ -1431,6 +1485,7 @@ function probeSummary(probe) {
   return {
     chip: probe.chip ?? null,
     mac: probe.mac ?? null,
+    baseMac: probe.baseMac ?? null,
     flashSize: probe.flashSize ?? null,
     ...(probe.flashSizeBytes === undefined ? {} : { flashSizeBytes: probe.flashSizeBytes ?? null }),
     ...(probe.capacitySource === undefined ? {} : { capacitySource: probe.capacitySource }),
@@ -1609,7 +1664,7 @@ async function runProbe({
   let result = first.result;
   let parsed = { ...first.parsed };
   let capacitySource = parsed.flashSize === null ? null : 'chip_id';
-  const firstIdentity = { chip: first.parsed.chip ?? null, mac: first.parsed.mac ?? null };
+  const firstIdentity = { chip: first.parsed.chip ?? null, mac: first.parsed.mac ?? null, baseMac: first.parsed.baseMac ?? null };
   let secondIdentity = null;
   let usedFlashId = false;
   let identityVerified = false;
@@ -1631,12 +1686,13 @@ async function runProbe({
         return { ...failure('flash/aborted', 'esptool probe was aborted'), ...boundedProcess(second.result) };
       }
       usedFlashId = true;
-      secondIdentity = { chip: second.parsed.chip ?? null, mac: second.parsed.mac ?? null };
+      secondIdentity = { chip: second.parsed.chip ?? null, mac: second.parsed.mac ?? null, baseMac: second.parsed.baseMac ?? null };
       const identityCheck = crossCheckProbeIdentity(first.parsed, second.parsed);
       if (identityCheck.identityConflict) {
         const probeFields = {
           chip: firstIdentity.chip,
           mac: firstIdentity.mac,
+          baseMac: firstIdentity.baseMac,
           flashSize: null,
           flashSizeBytes: null,
           capacitySource: null,
@@ -1673,6 +1729,7 @@ async function runProbe({
         parsed = {
           chip: parsed.chip ?? second.parsed.chip,
           mac: parsed.mac ?? second.parsed.mac,
+          baseMac: parsed.baseMac ?? second.parsed.baseMac,
           flashSize: parsed.flashSize ?? second.parsed.flashSize,
         };
         if (second.parsed.flashSize !== null) capacitySource = 'flash_id';
@@ -1713,6 +1770,7 @@ async function runProbe({
         port,
         chip: parsed.chip,
         mac: parsed.mac,
+        baseMac: parsed.baseMac,
         flashSize: parsed.flashSize,
         flashSizeBytes,
         capacitySource,
@@ -1741,6 +1799,7 @@ async function runProbe({
     port,
     chip: parsed.chip,
     mac: parsed.mac,
+    baseMac: parsed.baseMac,
     flashSize: parsed.flashSize,
     flashSizeBytes,
     capacitySource,
@@ -1843,6 +1902,8 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
       flash.event(`Probe plan ready: ${port}.`, 'plan');
       const probeSubmitGuard = createWindowSubmitGuard({
         service, scope, session, identity, flash, planned: windowPlanned, currentPlanDigest: probeDigest,
+        isCancelled: () => cancelled() || signal?.aborted === true,
+        cancelResult: () => cancelledResult({ operationId, reason: 'caller' }),
       });
       const result = await runProbe({
         args: { ...args, portPath: port, activePort: port },
@@ -2147,6 +2208,8 @@ async function performFlashAction({
 
       const windowSubmitGuard = createWindowSubmitGuard({
         service, scope, session, identity, flash, planned: windowPlanned, currentPlanDigest,
+        isCancelled: () => isCancelled(exec),
+        cancelResult: () => notExecutedCancelled(exec?.operationId),
       });
       let probeExecuted = false;
       // 写入（flash）必须探测芯片与实际物理容量；擦除保持原有 expectedChip 条件探测。
@@ -2297,6 +2360,7 @@ async function performFlashAction({
 
         if (result !== undefined) {
           const notSpawned = result.errorCode === 'ENOENT'
+            || result.notStarted === true
             || (result.exitCode === null && !result.timedOut && !result.aborted && isEsptoolMissing(result));
           const executed = commandStarted && !notSpawned;
           commandExecuted = executed;
@@ -3252,7 +3316,11 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
   }
 }
 
-async function defaultProcessRunner(command, args, { signal, timeoutMs, onStdout, onStderr } = {}) {
+export async function defaultProcessRunner(command, args, { signal, timeoutMs, onStdout, onStderr } = {}) {
+  // 复审2：驱动入口同样拒绝已取消请求；必须在 spawn 之前检查，不能先创建进程再 abort。
+  if (signal?.aborted === true) {
+    return { exitCode: null, stdout: '', stderr: '', timedOut: false, aborted: true, notStarted: true };
+  }
   return new Promise((resolve, reject) => {
     let child;
     try {

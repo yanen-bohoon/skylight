@@ -8,6 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import * as flashToolModule from '../host/flash-tool.js';
 import { createSerialFlashTool } from '../host/flash-tool.js';
 import { parseBinaryPartitionTable } from '../host/firmware-image.js';
 
@@ -204,7 +205,7 @@ function createRunner({ calls = [], fs = null, image = IMAGE, handlers = {} } = 
   };
 }
 
-function createService() {
+function createService({ onIdentity = null } = {}) {
   const events = [];
   let active = true;
   let suspended = false;
@@ -241,7 +242,11 @@ function createService() {
       const windowGeneration = state.generation;
       try {
         return await work({
-          identity: async () => ({ ...session.getIdentity() }),
+          identity: async () => {
+            const snapshot = { ...session.getIdentity() };
+            if (typeof onIdentity === 'function') await onIdentity(snapshot);
+            return snapshot;
+          },
           generation: windowGeneration,
           output: (text) => events.push(`flash-output:${text}`),
           event: (text, kind) => events.push(`workflow:${kind}:${text}`),
@@ -265,12 +270,17 @@ function createService() {
   return { events, service, swapDevice };
 }
 
-function createToolFor({ fs, runner, service = createService() }) {
+function createToolFor({
+  fs,
+  runner,
+  service = createService(),
+  resolveEsptool = async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+}) {
   const tool = createSerialFlashTool({
     service: service.service,
     processRunner: runner,
     fileSystem: fs,
-    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+    resolveEsptool,
     now: () => 1000,
   });
   return { tool, events: service.events };
@@ -1189,5 +1199,463 @@ test('项5 分区表越界/重叠：参数校验阶段拒绝，零外部进程�
     assert.equal(result.outcome, 'not-executed', item.name);
     assert.equal(calls.length, 0, `${item.name} 必须零外部进程`);
     assert.equal(events.includes('suspend'), false, `${item.name} 不得进入烧录窗口`);
+  }
+});
+
+/* ---- 马天宇复审（2026-12-27）：完整身份、取消提交、显式分区保留区、配置来源与 runner、旧清单兼容 ---- */
+
+test('复审1 完整 EUI64/BASE MAC：按字段解析不截短；同板双探测正例允许写入', async () => {
+  const chipId = 'esptool.py v4.14.0\nConnecting...\nChip is ESP32-C6 (QFN40) (revision v0.0)\n'
+    + 'MAC: 60:55:f9:ff:fe:f7:2c:a2\nBASE MAC: 60:55:f9:ff:fe:f7:2c:a2\n';
+  const flashId = 'Chip is ESP32-C6 (QFN40) (revision v0.0)\n'
+    + 'MAC: 60:55:f9:ff:fe:f7:2c:a2\nBASE MAC: 60:55:f9:ff:fe:f7:2c:a2\nDetected flash size: 4MB\n';
+
+  // 单独 probe：完整字段必须原样返回，而不是只保留前六字节。
+  {
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: {
+        chip_id: { exitCode: 0, stdout: chipId, stderr: '' },
+        flash_id: { exitCode: 0, stdout: flashId, stderr: '' },
+      },
+    });
+    const { tool } = createToolFor({ fs: createFakeFs(), runner });
+    const probe = await tool.execute({ action: 'probe', devSessionId: 'session-1', portPath: 'COM7' }, { scope: SCOPE });
+    assert.equal(probe.ok, true, JSON.stringify(probe));
+    assert.equal(probe.mac, '60:55:f9:ff:fe:f7:2c:a2');
+    assert.equal(probe.baseMac, '60:55:f9:ff:fe:f7:2c:a2');
+    assert.equal(probe.identityVerified, true);
+    assert.equal(probe.capacityVerified, true);
+    assert.equal(probe.usableForWrite, true);
+  }
+
+  // 同板正例：两次进程的报告完全一致，容量可授权写入。
+  {
+    const { fs } = binFixture();
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: {
+        chip_id: { exitCode: 0, stdout: chipId, stderr: '' },
+        flash_id: { exitCode: 0, stdout: flashId, stderr: '' },
+        write_flash: { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' },
+      },
+    });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:/fw/app.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.executed, true);
+    assert.equal(result.verification, 'passed');
+    assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id', 'flash_id', 'write_flash']);
+    const write = calls.find((entry) => entry.sub === 'write_flash');
+    assert.equal(write.args[write.args.indexOf('write_flash') + 1], '0x10000');
+  }
+});
+
+test('复审1 完整 EUI64/BASE MAC：末字节换板、BASE MAC 冲突或身份缺失都拒绝写入（零 write_flash）', async () => {
+  const base = '60:55:f9:ff:fe:f7:2c:a2';
+  const swappedEui64 = '60:55:f9:ff:fe:f7:2c:a3';
+  const swappedBase = '60:55:f9:ff:fe:f7:2c:a3';
+  const cases = [
+    {
+      name: 'eui64-and-base-last-byte-swapped',
+      first: { stdout: `Chip is ESP32-C6\nMAC: ${base}\nBASE MAC: ${base}\n` },
+      second: { stdout: `Chip is ESP32-C6\nMAC: ${swappedEui64}\nBASE MAC: ${swappedBase}\nDetected flash size: 4MB\n` },
+      code: 'flash/probe-identity-conflict',
+      conflicts: ['mac', 'base-mac'],
+    },
+    {
+      name: 'base-mac-only-conflict',
+      first: { stdout: `Chip is ESP32-C6\nMAC: ${base}\nBASE MAC: ${base}\n` },
+      second: { stdout: `Chip is ESP32-C6\nMAC: ${base}\nBASE MAC: ${swappedBase}\nDetected flash size: 4MB\n` },
+      code: 'flash/probe-identity-conflict',
+      conflicts: ['base-mac'],
+    },
+    {
+      name: 'base-mac-missing-on-second-probe',
+      first: { stdout: `Chip is ESP32-C6\nMAC: ${base}\nBASE MAC: ${base}\n` },
+      second: { stdout: `Chip is ESP32-C6\nMAC: ${base}\nDetected flash size: 4MB\n` },
+      code: 'flash/capacity-unverified',
+      reason: 'flash-capacity-identity-unverified',
+    },
+  ];
+  for (const item of cases) {
+    const { fs } = binFixture();
+    const calls = [];
+    const runner = createRunner({
+      calls,
+      handlers: {
+        chip_id: { exitCode: 0, ...item.first, stderr: '' },
+        flash_id: { exitCode: 0, ...item.second, stderr: '' },
+        write_flash: { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' },
+      },
+    });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: 'C:/fw/app.bin',
+      offset: '0x10000',
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, `${item.name}: ${JSON.stringify(result)}`);
+    assert.equal(result.error.code, item.code, item.name);
+    if (item.conflicts !== undefined) {
+      assert.deepEqual(result.error.details.conflicts, item.conflicts, item.name);
+      assert.equal(result.error.details.reason, 'probe-target-identity-conflict', item.name);
+    } else {
+      assert.equal(result.error.details.reason, item.reason, item.name);
+      assert.equal(result.error.details.probe.identityVerified, false, item.name);
+      assert.equal(result.error.details.probe.capacityVerified, false, item.name);
+    }
+    assert.equal(result.executed, false, item.name);
+    assert.equal(result.outcome, 'not-executed', item.name);
+    assert.equal(calls.some((entry) => entry.sub === 'write_flash'), false, `${item.name}: 身份不足/冲突不得写入`);
+    assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id', 'flash_id'], item.name);
+  }
+});
+
+test('复审2 同步屏障：最后一次 identity 等待期间取消，提交前零写进程且 executed:false', async () => {
+  const { fs } = binFixture();
+  const calls = [];
+  let probeReturned = false;
+  let postProbeIdentityCalls = 0;
+  const barrier = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const serviceBundle = createService({
+    onIdentity: async () => {
+      if (!probeReturned) return;
+      postProbeIdentityCalls += 1;
+      if (postProbeIdentityCalls === 2) {
+        barrier.resolve();
+        await release.promise;
+      }
+    },
+  });
+  const runner = createRunner({
+    calls,
+    handlers: {
+      chip_id: () => {
+        probeReturned = true;
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n', stderr: '' };
+      },
+      write_flash: { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' },
+    },
+  });
+  const controller = new AbortController();
+  const { tool } = createToolFor({ fs, runner, service: serviceBundle });
+  const pending = tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:/fw/app.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: SCOPE, signal: controller.signal, operationId: 'op-cancel-before-submit' });
+
+  await barrier.promise;
+  assert.equal(probeReturned, true);
+  assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id'], '同步屏障：取消发生在最终提交 identity 等待期间，尚未启动 write_flash');
+  controller.abort();
+  release.resolve();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'session/aborted');
+  assert.equal(result.executed, false);
+  assert.equal(result.processesStarted, 0);
+  assert.equal(result.outcome, 'not-executed');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.deepEqual(calls.map((entry) => entry.sub), ['chip_id'], '取消在提交前发生必须零写进程');
+});
+
+test('复审2 提交后取消：写入已启动不得误报未执行，保留 executed:true/outcome unknown', async () => {
+  const { fs } = binFixture();
+  const calls = [];
+  const started = Promise.withResolvers();
+  const runner = createRunner({
+    calls,
+    handlers: {
+      chip_id: { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n', stderr: '' },
+      write_flash: ({ options }) => {
+        started.resolve();
+        return new Promise((resolve) => {
+          const onAbort = () => resolve({ exitCode: null, aborted: true, stdout: 'wrote partial\n', stderr: '', timedOut: false });
+          if (options?.signal?.aborted === true) onAbort();
+          else options?.signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    },
+  });
+  const controller = new AbortController();
+  const { tool } = createToolFor({ fs, runner });
+  const pending = tool.execute({
+    action: 'flash',
+    devSessionId: 'session-1',
+    firmwarePath: 'C:/fw/app.bin',
+    offset: '0x10000',
+    timeoutMs: 5000,
+  }, { scope: SCOPE, signal: controller.signal, operationId: 'op-cancel-after-submit' });
+
+  await started.promise;
+  assert.equal(calls.filter((entry) => entry.sub === 'write_flash').length, 1);
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'flash/aborted');
+  assert.equal(result.executed, true, '提交后取消不得改写为未执行');
+  assert.equal(result.exitCode, null);
+  assert.equal(result.verification, 'unknown');
+  assert.equal(result.outcome, 'unknown');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.equal(calls.filter((entry) => entry.sub === 'write_flash').length, 1);
+});
+
+test('复审2 默认驱动入口：已取消的请求在 spawn 前被拒绝', async () => {
+  assert.equal(typeof flashToolModule.defaultProcessRunner, 'function');
+  const controller = new AbortController();
+  controller.abort();
+  const result = await flashToolModule.defaultProcessRunner('definitely-missing-item196-driver', ['write_flash'], {
+    signal: controller.signal,
+    timeoutMs: 1000,
+  });
+  assert.equal(result.aborted, true);
+  assert.equal(result.notStarted, true, '取消在 spawn 前处理，没有启动进程');
+  assert.equal(result.exitCode, null);
+});
+
+test('复审3 显式分区 0x0 占用表及前方保留区：拒绝写入；合法显式 0x40000 保留', async () => {
+  {
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/review-explicit-zero',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml: CUSTOM_TABLE_OFFSET_TOML,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x0,0x10000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/partition-invalid');
+    assert.match(result.error.message, /reserved|partition table/i);
+    assert.equal(calls.length, 0);
+  }
+  {
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/review-explicit-legal',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml: CUSTOM_TABLE_OFFSET_TOML,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x40000,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.offset, '0x40000');
+    assert.equal(result.partition.offset, '0x40000');
+    assert.equal(calls.filter((entry) => entry.sub === 'elf2image').length, 1);
+  }
+});
+
+test('复审4 父目录 cargo-config 与工程 .cargo/config.toml 同文本各自引用 partitions.csv：拒绝自动选父表，单源绑定工程表', async () => {
+  const parent = 'C:/proj';
+  const project = 'C:/proj/workspace';
+  const elfPath = `${project}/target/xtensa-esp32s3-none-elf/release/receiver.elf`;
+  const toml = `[target.xtensa-esp32s3-none-elf]
+runner = "espflash flash --monitor --chip esp32s3 --flash-size 8mb --partition-table partitions.csv"
+`;
+  const tableAt = (offset) => `Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,${offset},0x100000,\n`;
+  const filesWithBoth = {
+    [elfPath]: buildElf(),
+    [`${parent}/cargo-config.toml`]: Buffer.from(toml),
+    [`${parent}/partitions.csv`]: Buffer.from(tableAt('0x60000')),
+    [`${project}/.cargo/config.toml`]: Buffer.from(toml),
+    [`${project}/partitions.csv`]: Buffer.from(tableAt('0x40000')),
+  };
+
+  // 两个来源同时存在且各自相对路径落到不同布局：无法证明唯一来源，拒绝自动选父表。
+  {
+    const fs = createFakeFs(filesWithBoth);
+    const calls = [];
+    const runner = createRunner({ calls, fs });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/config-ambiguous');
+    assert.match(result.error.message, /multiple|source|config/i);
+    assert.equal(calls.length, 0);
+  }
+
+  // 只有工程 .cargo/config.toml 时，相对 partitions.csv 必须绑定到工程目录（0x40000），不能取父目录 0x60000。
+  {
+    const filesProjectOnly = { ...filesWithBoth };
+    delete filesProjectOnly[`${parent}/cargo-config.toml`];
+    const fs = createFakeFs(filesProjectOnly);
+    const calls = [];
+    const runner = createRunner({ calls, fs });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.offset, '0x40000');
+    assert.equal(result.mapping.configName, '.cargo/config.toml');
+    assert.equal(calls.filter((entry) => entry.sub === 'elf2image').length, 1);
+  }
+});
+
+test('复审4 runner 真实可执行项：echo espflash flash 参数不采信；真实 espflash 可执行路径保留', async () => {
+  {
+    const toml = `[target.xtensa-esp32s3-none-elf]
+runner = "echo espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions.csv --partition-table-offset 0x8000"
+`;
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/review-echo-runner',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x10000,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'flash/config-invalid');
+    assert.match(result.error.message, /runner|executable|espflash/i);
+    assert.equal(calls.length, 0);
+  }
+  {
+    const toml = `[target.xtensa-esp32s3-none-elf]
+runner = "/opt/tools/espflash flash --chip esp32s3 --flash-size 8mb --partition-table partitions.csv --partition-table-offset 0x8000"
+`;
+    const fixture = createCargoTomlFixture({
+      prefix: 'C:/proj/review-real-runner',
+      elfSub: 'target/xtensa-esp32s3-none-elf/release/receiver.elf',
+      toml,
+      extraFiles: {
+        'partitions.csv': 'Name,Type,SubType,Offset,Size,Flags\nfactory,app,factory,0x10000,0x100000,\n',
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs: fixture.fs });
+    const { tool } = createToolFor({ fs: fixture.fs, runner });
+    const result = await tool.execute({
+      action: 'plan',
+      dryRun: true,
+      firmwarePath: fixture.elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.offset, '0x10000');
+    assert.equal(calls.filter((entry) => entry.sub === 'elf2image').length, 1);
+  }
+});
+
+test('复审5 旧清单兼容：非 Cargo 配置不含 cargoTarget 的旧 configSha256 仍可信；篡改签名仍拒绝', async () => {
+  const elfBuffer = buildElf();
+  const oldConfigSha256 = createHash('sha256').update(JSON.stringify({
+    chip: 'esp32s3',
+    flashMode: 'dio',
+    flashSizeBytes: 4 * 1024 * 1024,
+    flashFreq: '80m',
+    flashFiles: [
+      [0x8000, 'partition-table.csv'],
+      [0x9000, 'nvs.bin'],
+      [0x10000, 'app.bin'],
+    ],
+    partitionTable: { file: 'partition-table.csv', offset: null },
+    app: null,
+    elf2imageOptions: ['--flash_mode', 'dio', '--flash_size', '4MB', '--flash_freq', '80m'],
+  })).digest('hex');
+  const manifest = {
+    chip: 'esp32s3',
+    flashMode: 'dio',
+    flashSize: '4MB',
+    flashFreq: '80m',
+    sourceElfSha256: createHash('sha256').update(elfBuffer).digest('hex'),
+    imageSha256: createHash('sha256').update(IMAGE).digest('hex'),
+    imageSize: IMAGE.length,
+    configSha256: oldConfigSha256,
+  };
+  const prefix = 'C:/proj/build';
+  {
+    const { fs, elfPath } = createFlasherElfFixture({
+      extraFiles: {
+        [`${prefix}/app.bin`]: IMAGE,
+        [`${prefix}/flash-manifest.json`]: JSON.stringify(manifest),
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs });
+    const { tool } = createToolFor({ fs, runner });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.conversion.reusedExisting, true, '旧清单签名匹配时复用已有镜像');
+    assert.equal(result.conversion.processStarted, false);
+    assert.equal(result.conversion.verifiedByManifests.includes('flash-manifest.json'), true);
+    assert.equal(result.fingerprint.imageSha256, createHash('sha256').update(IMAGE).digest('hex'));
+    assert.equal(calls.some((entry) => entry.sub === 'elf2image'), false);
+    assert.equal(calls.filter((entry) => entry.sub === 'write_flash').length, 1);
+  }
+  {
+    const { fs, elfPath } = createFlasherElfFixture({
+      extraFiles: {
+        [`${prefix}/app.bin`]: IMAGE,
+        [`${prefix}/flash-manifest.json`]: JSON.stringify({ ...manifest, configSha256: '0'.repeat(64) }),
+      },
+    });
+    const calls = [];
+    const runner = createRunner({ calls, fs });
+    const { tool } = createToolFor({ fs, runner, resolveEsptool: async () => null });
+    const result = await tool.execute({
+      action: 'flash',
+      devSessionId: 'session-1',
+      firmwarePath: elfPath,
+      timeoutMs: 5000,
+    }, { scope: SCOPE });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, false);
+    assert.equal(calls.length, 0, '篡改配置签名的清单不得被采信，也不得回退启动进程');
   }
 });

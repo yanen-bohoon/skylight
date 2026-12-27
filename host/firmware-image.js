@@ -111,10 +111,11 @@ function boundedOutput(value) {
 function serializeConversion({ result, outputName, image, extra = {} }) {
   const stdout = boundedOutput(result?.stdout ?? '');
   const stderr = boundedOutput(result?.stderr ?? '');
+  const notStarted = result?.notStarted === true;
   return {
     tool: 'elf2image',
-    processStarted: true,
-    processesStarted: 1,
+    processStarted: !notStarted,
+    processesStarted: notStarted ? 0 : 1,
     exitCode: typeof result?.exitCode === 'number' ? result.exitCode : null,
     timedOut: result?.timedOut === true,
     aborted: result?.aborted === true,
@@ -977,9 +978,21 @@ function parseEspflashTomlConfig(text, { firmwarePath = null } = {}) {
   const runner = selected.runner;
   if (!/espflash/i.test(runner)) return { ok: true, value: null };
   const tokens = splitRunnerCommandLine(runner);
-  const espflashIndex = tokens.findIndex((token) => /(?:^|[\\/])(?:cargo-)?espflash(?:\.exe)?$/i.test(token));
+  // 复审4：必须校验真实 runner 可执行项（首个 argv），不能只在参数串里搜 espflash 子串；
+  // 允许 espflash/cargo-espflash，或 `cargo espflash`；echo/sh/wrapper 等一律拒绝。
+  const executableName = (token) => String(token ?? '').replace(/\\/g, '/').split('/').pop().toLowerCase();
+  let espflashIndex = -1;
+  if (tokens.length > 0 && /^(?:cargo-)?espflash(?:\.exe)?$/.test(executableName(tokens[0]))) {
+    espflashIndex = 0;
+  } else if (tokens.length > 1 && /^cargo(?:\.exe)?$/.test(executableName(tokens[0]))
+    && /^espflash(?:\.exe)?$/.test(executableName(tokens[1]))) {
+    espflashIndex = 1;
+  }
   if (espflashIndex < 0) {
-    return { ok: false, message: `unsupported espflash runner command for [target.${selected.target}]` };
+    return {
+      ok: false,
+      message: `unsupported espflash runner executable for [target.${selected.target}]: runner must invoke espflash or cargo espflash`,
+    };
   }
   const options = {};
   for (let index = espflashIndex + 1; index < tokens.length; index += 1) {
@@ -1138,7 +1151,9 @@ function configSignature(config) {
     flashSizeBytes: config.flashSizeBytes,
     flashFreq: config.flashFreq.toLowerCase(),
     flashFiles: config.flashFiles.map((entry) => [entry.offset, normalizedComparablePath(entry.file)]),
-    cargoTarget: config.cargoTarget ?? null,
+    // 复审5：非 Cargo 配置不写入 cargoTarget 键，保持旧 configSha256 字节级兼容；
+    // 只有真正的 Cargo 目标配置才把 cargoTarget 绑定进签名。
+    ...(typeof config.cargoTarget === 'string' && config.cargoTarget !== '' ? { cargoTarget: config.cargoTarget } : {}),
     partitionTable: config.partitionTable === null ? null : {
       file: config.partitionTable.file === undefined ? null : normalizedComparablePath(config.partitionTable.file),
       offset: config.partitionTable.offset ?? null,
@@ -1297,6 +1312,14 @@ async function discoverConfigs({ fileSystem, firmwarePath, scope }) {
     return levelOneFailure(
       'flash/config-ambiguous',
       `multiple project flash configs disagree: ${primaryCandidates.map((config) => config.configName).join(', ')}`,
+    );
+  }
+  // 复审4：相对路径（如 partitions.csv）必须绑定到实际有效配置来源目录；多个独立
+  // 配置来源即使文本/摘要相同也无法证明唯一来源，禁止按文件名优先级替用户选布局。
+  if (primaryCandidates.length > 1) {
+    return levelOneFailure(
+      'flash/config-ambiguous',
+      `multiple project flash config sources found (${primaryCandidates.map((config) => config.configName).join(', ')}); refusing to choose a flash layout automatically`,
     );
   }
   const priority = [...CONFIG_FILE_NAMES, ...ESPFLASH_CONFIG_FILE_NAMES, ESPFLASH_DOT_CARGO_CONFIG];
@@ -1637,7 +1660,8 @@ async function resolvePartitionTable({ fileSystem, config, configSources, direct
   const csvStartOffset = tableOffset === null ? undefined : tableOffset + PARTITION_TABLE_SECTOR_BYTES;
   const candidates = [];
   if (tableFileRef !== null) {
-    const baseDirs = [config.configDir, ...directories];
+    // 复审4：相对分区表路径只从该有效配置来源所在目录解析，不跨到其它目录猜表。
+    const baseDirs = [config.configDir];
     const tried = new Set();
     for (const base of baseDirs) {
       const candidatePath = joinPath(base, tableFileRef);
@@ -1735,12 +1759,12 @@ async function resolvePartitionTable({ fileSystem, config, configSources, direct
     return levelOneFailure('flash/partition-invalid', 'partition table lies outside the configured flash size');
   }
   for (const partition of table.partitions) {
-    const overlapsTable = partition.offset < tableReservedEnd
-      && partition.offset + partition.size > tableOffset;
-    if (overlapsTable) {
+    // 复审3：显式与自动偏移共用同一布局校验；分区必须整体位于表保留区之后，
+    // 任何占用 [0, tableReservedEnd)（表本体及其前方保留区）的分区都拒绝。
+    if (partition.offset < tableReservedEnd) {
       return levelOneFailure(
         'flash/partition-invalid',
-        `partition ${partition.name} overlaps the reserved partition table region at ${formatOffsetHex(tableOffset)}..${formatOffsetHex(tableReservedEnd)}`,
+        `partition ${partition.name} occupies the reserved partition table region before ${formatOffsetHex(tableReservedEnd)}`,
       );
     }
   }
