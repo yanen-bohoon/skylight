@@ -108,6 +108,19 @@ async function createStack(t, {
   const spawnCalls = [];
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const tokens = new Map();
+  // presence 轮询由测试显式 tick：真实 500ms 定时器会在只读/等待窗口内插入
+  // 与待测动作无关的目录扫描，让扫描计数断言变成时序竞态。
+  const presenceTimers = [];
+  const presenceScheduler = {
+    setInterval: (callback, intervalMs) => {
+      const timer = { callback, intervalMs, active: true, unref() { return timer; } };
+      presenceTimers.push(timer);
+      return timer;
+    },
+    clearInterval: (timer) => {
+      if (timer !== null && typeof timer === 'object') timer.active = false;
+    },
+  };
   const stack = {
     dir: workDir,
     catalog: portCatalog,
@@ -136,6 +149,7 @@ async function createStack(t, {
     transportFactory,
     now: () => sharedClock.value,
     timelineOptions,
+    presenceScheduler,
   });
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
@@ -285,6 +299,11 @@ async function createStack(t, {
     const session = stack.session(id, projectKey);
     await waitUntil(() => session.getState() === 'connected', 5000, `session ${stableId} connected`);
     return { id, session };
+  };
+  stack.tickPresence = async () => {
+    for (const timer of presenceTimers.filter((entry) => entry.active)) {
+      await timer.callback();
+    }
   };
   stack.report = async (projectKey, params = {}) => {
     const res = await stack.callMcp(projectKey, 'serial_status', params);
@@ -596,6 +615,7 @@ test('S3-03 掉电 + COM7→COM9 迁移 + 烧录 + 启动日志串入同一时�
 
   // 同身份多路径冲突：不接管、不合并，记 ambiguous，周期不完整，列入 unverified。
   stack.catalog.ports = [pnp('A', 'COM9'), pnp('A', 'COM10'), pnp('B', 'COM8')];
+  await stack.tickPresence();
   await waitUntil(() => a.session.getState() === 'ambiguous', 5000, 'A ambiguous');
   await waitUntil(async () => (await stack.timelineEvents('A')).some((event) => event.kind === 'ambiguous'), 3000, 'A ambiguous event');
   const conflicted = await stack.report(PROJECT, { stableId: 'A' });
