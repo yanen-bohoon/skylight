@@ -974,28 +974,48 @@ export class PersistentSessionStore {
     }
   }
 
-  /** 启动读/检查失败时按可核实实占预警，无法核实时明确标示不确定；正常新库（文件不存在）不误报。 */
-  #capLoadFailureBytes(path, metric) {
-    const exists = typeof this.#fs.existsSync === 'function' ? this.#fs.existsSync(path) : false;
-    if (exists === false) {
-      if (metric === 'snapshotBytes') this.#snapshotBytes = 0;
-      else this.#journalBytes = 0;
-      return;
-    }
-    const actual = this.#actualFileBytes(path);
-    if (actual !== null) {
-      if (metric === 'snapshotBytes') {
-        this.#snapshotBytes = actual;
-        this.#snapshotUncertain = false;
-      } else {
-        this.#journalBytes = actual;
-        this.#journalUncertain = false;
+  /**
+   * 启动诊断路径：按可核实实占预警，无法核实时明确标示不确定；正常新库（文件不存在）不误报。
+   * existsSync 本身也可能持续抛错，因此存在性检查容错为 null（未知），再尝试 stat 核实大小；
+   * 诊断路径自身绝不抛错打断原有只读降级。
+   */
+  #capLoadBytes(path, metric) {
+    try {
+      let exists = null;
+      if (typeof this.#fs.existsSync === 'function') {
+        try { exists = Boolean(this.#fs.existsSync(path)); } catch { exists = null; }
       }
-    } else if (metric === 'snapshotBytes') {
-      this.#snapshotUncertain = true;
-    } else {
-      this.#journalUncertain = true;
+      const actual = this.#actualFileBytes(path);
+      let bytes = null;
+      let uncertain = false;
+      if (exists === false) {
+        bytes = 0;
+        uncertain = false;
+      } else if (actual !== null) {
+        bytes = actual;
+        uncertain = false;
+      } else {
+        bytes = null;
+        uncertain = true;
+      }
+      if (metric === 'snapshotBytes') {
+        if (bytes !== null) this.#snapshotBytes = bytes;
+        this.#snapshotUncertain = uncertain;
+      } else {
+        if (bytes !== null) this.#journalBytes = bytes;
+        this.#journalUncertain = uncertain;
+      }
+    } catch {
+      // 诊断路径自身容错：不打断原有只读降级与原始降级原因。
+      if (metric === 'snapshotBytes') this.#snapshotUncertain = true;
+      else this.#journalUncertain = true;
     }
+  }
+
+  /** 对未验证的一侧分别独立核实快照与日志，任一文件出错都不掩盖另一侧已知超限。 */
+  #capLoadAccounting(snapshotVerified, journalVerified) {
+    if (!snapshotVerified) this.#capLoadBytes(this.#filePath, 'snapshotBytes');
+    if (!journalVerified) this.#capLoadBytes(this.#journalPath, 'journalBytes');
   }
 
   #assertWritable(operation) {
@@ -2683,7 +2703,7 @@ export class PersistentSessionStore {
     try {
       snapshotExists = this.#fs.existsSync(this.#filePath);
     } catch (error) {
-      this.#capLoadFailureBytes(this.#filePath, 'snapshotBytes');
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('snapshot-read-failed', '检查持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2692,7 +2712,7 @@ export class PersistentSessionStore {
     try {
       journalExists = this.#fs.existsSync(this.#journalPath);
     } catch (error) {
-      this.#capLoadFailureBytes(this.#journalPath, 'journalBytes');
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('journal-read-failed', '检查持久日志失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2701,6 +2721,7 @@ export class PersistentSessionStore {
 
     // 仅当快照与日志都不存在（确认是新库）才允许初始化。
     if (!snapshotExists && !journalExists) {
+      this.#capLoadAccounting(false, false);
       this.#seq = 0;
       try {
         this.#writeSnapshotVerified();
@@ -2714,6 +2735,7 @@ export class PersistentSessionStore {
       return;
     }
     if (!snapshotExists && journalExists) {
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('journal-history-missing', '只有增量日志而缺少主快照（历史缺件），已保留原件并禁止写入');
       return;
     }
@@ -2724,7 +2746,7 @@ export class PersistentSessionStore {
       this.#snapshotBytes = Buffer.byteLength(snapshotText, 'utf8');
       this.#snapshotUncertain = false;
     } catch (error) {
-      this.#capLoadFailureBytes(this.#filePath, 'snapshotBytes');
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('snapshot-read-failed', '读取持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2734,16 +2756,19 @@ export class PersistentSessionStore {
     try {
       snapshotDocument = JSON.parse(snapshotText);
     } catch {
+      this.#capLoadAccounting(true, false);
       this.#setDegraded('snapshot-corrupt', '持久快照 JSON 解析失败，已保留原件并禁止写入');
       return;
     }
     const snapshotProblem = snapshotDocumentProblem(snapshotDocument);
     if (snapshotProblem !== null) {
+      this.#capLoadAccounting(true, false);
       this.#setDegraded(snapshotProblem.reason, snapshotProblem.message);
       return;
     }
     const built = this.#buildSessionsFromSnapshot(snapshotDocument, now);
     if (!built.ok) {
+      this.#capLoadAccounting(true, false);
       this.#setDegraded(built.reason, built.message);
       return;
     }
@@ -2769,7 +2794,7 @@ export class PersistentSessionStore {
       try {
         journalText = this.#fs.readFileSync(this.#journalPath, 'utf8');
       } catch (error) {
-        this.#capLoadFailureBytes(this.#journalPath, 'journalBytes');
+        this.#capLoadAccounting(true, false);
         this.#setDegraded('journal-read-failed', '读取持久增量日志失败，已保留原件并禁止写入', {
           errorCode: typeof error?.code === 'string' ? error.code : null,
         });

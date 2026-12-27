@@ -516,7 +516,7 @@ test('ADV-006 重启读文件与 stat 均失败：按可核实大小或不确定
   assert.equal(unreadableStatus.status, 'degraded');
   assert.equal(unreadableStatus.reason, 'journal-read-failed');
   assert.equal(unreadableStatus.capacity.uncertain, true, '读与 stat 均失败时必须标示不确定，不得报 ok');
-  assert.deepEqual([...unreadableStatus.capacity.uncertainMetrics], ['journalBytes']);
+  assert.ok(unreadableStatus.capacity.uncertainMetrics.includes('journalBytes'), '日志必须标示不确定');
   assert.equal(unreadableStatus.capacity.level, 'warning');
   assert.ok(unreadableStatus.capacity.warnings.some((item) => item.code === 'persistent-capacity-unverified'));
   failJournalRead = false;
@@ -576,7 +576,7 @@ test('ADV-006 重启读文件与 stat 均失败：按可核实大小或不确定
   assert.equal(snapshotStatus.status, 'degraded');
   assert.equal(snapshotStatus.reason, 'snapshot-read-failed');
   assert.equal(snapshotStatus.capacity.uncertain, true, '主快照读与 stat 均失败时必须标示不确定');
-  assert.deepEqual([...snapshotStatus.capacity.uncertainMetrics], ['snapshotBytes']);
+  assert.ok(snapshotStatus.capacity.uncertainMetrics.includes('snapshotBytes'), '主快照必须标示不确定');
   assert.equal(snapshotStatus.capacity.level, 'warning');
   assert.ok(snapshotStatus.capacity.warnings.some((item) => item.code === 'persistent-capacity-unverified'));
   failSnapshotRead = false;
@@ -609,6 +609,170 @@ test('ADV-006 重启读文件与 stat 均失败：按可核实大小或不确定
     compactThresholdBytes: 1, capacityBudget: budget,
   });
   failFreshStat = false;
+  assert.equal(fresh.isDegraded, false);
+  assert.equal(fresh.getStatus().capacity.level, 'ok');
+  assert.equal(fresh.getStatus().capacity.uncertain, false);
+  assert.equal(fresh.getStatus().capacity.warnings.length, 0);
+});
+
+test('ADV-006 existsSync 持续抛错：构造器不中断只读降级，双文件分别核实容量或标示不确定', (t) => {
+  const root = tempRoot(t);
+  const budget = {
+    snapshotWarnBytes: 100,
+    snapshotCriticalBytes: 200,
+    operationIndexWarnBytes: 10_000_000,
+    operationIndexCriticalBytes: 20_000_000,
+  };
+  const filePath = join(root, 'exists-fault', 'persistent-sessions.json');
+  const journalPath = `${filePath}.journal`;
+  // 先构建一份同时存在主快照与日志的库（快照 48 B、日志 1980 B）。
+  const base = new PersistentSessionStore({
+    filePath, now: tickNow(), fileSystem: noopFsync,
+    compactThresholdBytes: 1_000_000, capacityBudget: budget,
+  });
+  openEndRound(base, 0);
+  openEndRound(base, 1);
+  const snapshotBytes = statSync(filePath).size;
+  const journalBytes = statSync(journalPath).size;
+  assert.ok(snapshotBytes < 100, `主快照应低于预警阈值：${snapshotBytes}`);
+  assert.ok(journalBytes > 200, `日志应越过临界阈值：${journalBytes}`);
+
+  for (const target of ['snapshot', 'journal']) {
+    for (const statAvailable of [true, false]) {
+      let failStat = !statAvailable;
+      const faultFs = {
+        fsyncSync() {},
+        statSync(path) {
+          if (failStat) {
+            const error = new Error('injected stat failure');
+            error.code = 'EIO';
+            throw error;
+          }
+          return nodeFs.statSync(path);
+        },
+        existsSync(path) {
+          if ((target === 'snapshot' && path === filePath) || (target === 'journal' && path === journalPath)) {
+            const error = new Error(`injected existsSync failure for ${target}`);
+            error.code = 'EIO';
+            throw error;
+          }
+          return nodeFs.existsSync(path);
+        },
+      };
+      const store = new PersistentSessionStore({
+        filePath, now: tickNow(), fileSystem: faultFs,
+        compactThresholdBytes: 100, capacityBudget: budget,
+      });
+      // 构造器必须保持只读降级，不因诊断路径二次调用 existsSync 而抛出。
+      assert.equal(store.isDegraded, true);
+      assert.equal(store.getStatus().reason,
+        target === 'snapshot' ? 'snapshot-read-failed' : 'journal-read-failed',
+        '必须保留原始降级原因');
+      const capacity = store.getStatus().capacity;
+      assert.equal(capacity.degraded, true);
+      if (statAvailable) {
+        assert.equal(capacity.uncertain, false, `${target} existsSync 抛错但 stat 可用时不应标示不确定`);
+        assert.equal(capacity.snapshotBytes, snapshotBytes);
+        assert.equal(capacity.journalBytes, journalBytes);
+        assert.equal(capacity.level, 'critical', '日志实占越过阈值必须 critical');
+        assert.ok(capacity.warnings.some((item) => item.code === 'persistent-journal-capacity-critical'));
+      } else {
+        assert.equal(capacity.uncertain, true, `${target} existsSync 与 stat 均失败时必须标示不确定`);
+        assert.equal(capacity.level, 'warning');
+        assert.ok(capacity.warnings.some((item) => item.code === 'persistent-capacity-unverified'));
+      }
+    }
+  }
+});
+
+test('ADV-006 启动快照读取失败提前返回时仍独立核实日志实占，正常新库不误报', (t) => {
+  const root = tempRoot(t);
+  const budget = {
+    snapshotWarnBytes: 100,
+    snapshotCriticalBytes: 200,
+    operationIndexWarnBytes: 10_000_000,
+    operationIndexCriticalBytes: 20_000_000,
+  };
+  const filePath = join(root, 'cross-fault', 'persistent-sessions.json');
+  const journalPath = `${filePath}.journal`;
+  const base = new PersistentSessionStore({
+    filePath, now: tickNow(), fileSystem: noopFsync,
+    compactThresholdBytes: 1_000_000, capacityBudget: budget,
+  });
+  openEndRound(base, 0);
+  openEndRound(base, 1);
+  const snapshotBytes = statSync(filePath).size;
+  const journalBytes = statSync(journalPath).size;
+  assert.ok(snapshotBytes < 100, `主快照应低于预警阈值：${snapshotBytes}`);
+  assert.ok(journalBytes > 200, `日志应越过临界阈值：${journalBytes}`);
+
+  let failSnapshotRead = false;
+  let failJournalRead = false;
+  const faultFs = {
+    fsyncSync() {},
+    statSync: nodeFs.statSync,
+    readFileSync(path, ...args) {
+      if (failSnapshotRead && path === filePath) {
+        const error = new Error('injected snapshot read failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      if (failJournalRead && path === journalPath) {
+        const error = new Error('injected journal read failure');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.readFileSync(path, ...args);
+    },
+  };
+
+  // 仅快照读失败：不得掩盖仍可核实的日志 1980 B 超限。
+  failSnapshotRead = true;
+  const snapshotFailed = new PersistentSessionStore({
+    filePath, now: tickNow(), fileSystem: faultFs,
+    compactThresholdBytes: 1, capacityBudget: budget,
+  });
+  assert.equal(snapshotFailed.getStatus().reason, 'snapshot-read-failed');
+  assert.equal(snapshotFailed.getStatus().capacity.snapshotBytes, snapshotBytes);
+  assert.equal(snapshotFailed.getStatus().capacity.journalBytes, journalBytes);
+  assert.equal(snapshotFailed.getStatus().capacity.level, 'critical');
+  assert.equal(snapshotFailed.getStatus().capacity.uncertain, false);
+  assert.ok(snapshotFailed.getStatus().capacity.warnings.some((item) => item.code === 'persistent-journal-capacity-critical'));
+  failSnapshotRead = false;
+
+  // 仅日志读失败：不得掩盖已验证主快照字节。
+  failJournalRead = true;
+  const journalFailed = new PersistentSessionStore({
+    filePath, now: tickNow(), fileSystem: faultFs,
+    compactThresholdBytes: 100, capacityBudget: budget,
+  });
+  assert.equal(journalFailed.getStatus().reason, 'journal-read-failed');
+  assert.equal(journalFailed.getStatus().capacity.snapshotBytes, snapshotBytes);
+  assert.equal(journalFailed.getStatus().capacity.journalBytes, journalBytes);
+  assert.equal(journalFailed.getStatus().capacity.level, 'critical');
+  assert.equal(journalFailed.getStatus().capacity.uncertain, false);
+  assert.ok(journalFailed.getStatus().capacity.warnings.some((item) => item.code === 'persistent-journal-capacity-critical'));
+
+  // 两文件同时读失败：两侧都按 stat 实占预警。
+  failSnapshotRead = true;
+  const bothFailed = new PersistentSessionStore({
+    filePath, now: tickNow(), fileSystem: faultFs,
+    compactThresholdBytes: 100, capacityBudget: budget,
+  });
+  assert.equal(bothFailed.getStatus().reason, 'snapshot-read-failed');
+  assert.equal(bothFailed.getStatus().capacity.snapshotBytes, snapshotBytes);
+  assert.equal(bothFailed.getStatus().capacity.journalBytes, journalBytes);
+  assert.equal(bothFailed.getStatus().capacity.level, 'critical');
+  assert.equal(bothFailed.getStatus().capacity.uncertain, false);
+  failSnapshotRead = false;
+  failJournalRead = false;
+
+  // 正常新库（文件不存在）仍为 ok、不误报。
+  const freshPath = join(root, 'cross-fresh', 'persistent-sessions.json');
+  const fresh = new PersistentSessionStore({
+    filePath: freshPath, now: tickNow(), fileSystem: noopFsync,
+    compactThresholdBytes: 1, capacityBudget: budget,
+  });
   assert.equal(fresh.isDegraded, false);
   assert.equal(fresh.getStatus().capacity.level, 'ok');
   assert.equal(fresh.getStatus().capacity.uncertain, false);
