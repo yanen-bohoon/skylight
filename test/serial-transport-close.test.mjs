@@ -415,3 +415,126 @@ test('SerialPortTransport: 丢弃能力都不可用时降级为如实报告超�
   scenario.lastPort.releaseWhenDriverLetsGo();
   await delay(10);
 });
+
+
+class SetFailurePort extends EventEmitter {
+  constructor(options, scenario) {
+    super();
+    this.options = options;
+    this.path = options.path;
+    this.scenario = scenario;
+    this.isOpen = false;
+    this.closeCalls = 0;
+    this.flushCalls = 0;
+    this.destroyCalls = 0;
+    this.pendingCloseCallback = null;
+    this.handleHeld = false;
+  }
+  open(callback) {
+    this.isOpen = true;
+    this.handleHeld = true;
+    callback(null);
+  }
+  set(_options, callback) {
+    const error = Object.assign(new Error('SetCommState failed'), { code: 'port/configure-failed' });
+    callback(error);
+  }
+  flush(callback) {
+    this.flushCalls += 1;
+    callback(null);
+  }
+  close(callback) {
+    this.closeCalls += 1;
+    if (this.scenario.closeMode === 'hang') {
+      this.pendingCloseCallback = callback;
+      return;
+    }
+    if (this.scenario.closeMode === 'reject') {
+      callback(Object.assign(new Error('CloseHandle failed'), { code: 'session/close-failed' }));
+      return;
+    }
+    this.releaseHandle();
+  }
+  releaseHandle() {
+    if (!this.handleHeld) return;
+    this.handleHeld = false;
+    this.isOpen = false;
+    const callback = this.pendingCloseCallback;
+    this.pendingCloseCallback = null;
+    if (typeof callback === 'function') callback(null);
+    this.emit('close');
+  }
+  destroy() { this.destroyCalls += 1; }
+}
+
+function setFailureTransport(scenario, { closeTimeoutMs = 40 } = {}) {
+  const scenarioState = {
+    closeMode: scenario.closeMode,
+    ports: [],
+  };
+  const transport = new SerialPortTransport({
+    path: 'COM7',
+    baudRate: 115200,
+    closeTimeoutMs,
+    nativePurge: () => false,
+    portFactory: (options) => {
+      const port = new SetFailurePort(options, scenarioState);
+      scenarioState.ports.push(port);
+      return port;
+    },
+  });
+  return { transport, scenarioState };
+}
+
+test('DOT-005 transport: set failure keeps the port reference and shares a rejected close result', async () => {
+  const { transport, scenarioState } = setFailureTransport({ closeMode: 'reject' });
+  let firstError = null;
+  await assert.rejects(transport.open(), (error) => {
+    firstError = error;
+    assert.equal(error.message, 'CloseHandle failed');
+    return true;
+  });
+  const port = scenarioState.ports[0];
+  assert.equal(port.closeCalls, 1);
+  assert.equal(transport.isOpen, true, 'rejected close must not clear the held handle');
+  assert.equal(port.destroyCalls, 0);
+
+  let secondError = null;
+  await assert.rejects(transport.close(), (error) => {
+    secondError = error;
+    return true;
+  });
+  assert.equal(secondError, firstError, 'pending/failed close must share the same result object');
+  assert.equal(port.closeCalls, 1, 'retry must not issue a second driver close while unresolved');
+  assert.equal(transport.isOpen, true);
+
+  port.releaseHandle();
+  await transport.close();
+  assert.equal(transport.isOpen, false);
+  assert.equal(port.closeCalls, 1);
+});
+
+test('DOT-005 transport: set failure with a hanging close reports timeout and shares it until the handle is released', async () => {
+  const { transport, scenarioState } = setFailureTransport({ closeMode: 'hang' }, { closeTimeoutMs: 35 });
+  let firstError = null;
+  await assert.rejects(transport.open(), (error) => {
+    firstError = error;
+    assert.equal(error.code, 'session/close-timeout');
+    return true;
+  });
+  const port = scenarioState.ports[0];
+  assert.equal(transport.isOpen, true);
+  assert.equal(port.closeCalls, 1);
+
+  let secondError = null;
+  await assert.rejects(transport.close(), (error) => {
+    secondError = error;
+    return true;
+  });
+  assert.equal(secondError, firstError, 'unresolved close timeout must be shared');
+  assert.equal(port.closeCalls, 1);
+
+  port.releaseHandle();
+  await transport.close();
+  assert.equal(transport.isOpen, false);
+});

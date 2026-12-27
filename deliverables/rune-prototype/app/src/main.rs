@@ -1583,8 +1583,8 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.history.selected_directory = Some("serial-log-1".to_string());
         s.history.selected_name = Some("COM7".to_string());
         s.history.lines = vec![
-            crate::history::HistoryLine { t: Some(1730000001000.0), s: "rx".to_string(), x: "boot ok\n".to_string() },
-            crate::history::HistoryLine { t: Some(1730000002000.0), s: "tx".to_string(), x: "help\n".to_string() },
+            crate::history::HistoryLine::legacy(Some(1730000001000.0), "rx", "boot ok\n"),
+            crate::history::HistoryLine::legacy(Some(1730000002000.0), "tx", "help\n"),
         ];
     }),
     ("r2-log-viewer", |s| {
@@ -1597,10 +1597,13 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.history.selected_name = Some("serial-log-1".to_string());
         s.history.viewer_source = 0;
         s.history.lines = (0..60)
-            .map(|i| crate::history::HistoryLine {
-                t: Some(1730000000000.0 + i as f64 * 1000.0),
-                s: if i % 3 == 0 { "rx".to_string() } else { "tx".to_string() },
-                x: format!("log line {i} payload\n"),
+            .map(|i| {
+                let source = if i % 3 == 0 { "rx" } else { "tx" };
+                crate::history::HistoryLine::legacy(
+                    Some(1730000000000.0 + i as f64 * 1000.0),
+                    source,
+                    format!("log line {i} payload\n"),
+                )
             })
             .collect();
     }),
@@ -1711,8 +1714,8 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.history.selected_directory = Some("serial-log-1".to_string());
         s.history.selected_name = Some("COM7".to_string());
         s.history.lines = vec![
-            crate::history::HistoryLine { t: Some(1730000001000.0), s: "rx".to_string(), x: "boot ok\n".to_string() },
-            crate::history::HistoryLine { t: Some(1730000002000.0), s: "tx".to_string(), x: "help\n".to_string() },
+            crate::history::HistoryLine::legacy(Some(1730000001000.0), "rx", "boot ok\n"),
+            crate::history::HistoryLine::legacy(Some(1730000002000.0), "tx", "help\n"),
         ];
     }),
     ("r2-log-viewer-light", |s| {
@@ -1725,10 +1728,13 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.history.selected_name = Some("serial-log-1".to_string());
         s.history.viewer_source = 0;
         s.history.lines = (0..60)
-            .map(|i| crate::history::HistoryLine {
-                t: Some(1730000000000.0 + i as f64 * 1000.0),
-                s: if i % 3 == 0 { "rx".to_string() } else { "tx".to_string() },
-                x: format!("log line {i} payload\n"),
+            .map(|i| {
+                let source = if i % 3 == 0 { "rx" } else { "tx" };
+                crate::history::HistoryLine::legacy(
+                    Some(1730000000000.0 + i as f64 * 1000.0),
+                    source,
+                    format!("log line {i} payload\n"),
+                )
             })
             .collect();
     }),
@@ -1899,10 +1905,13 @@ const SCENES: &[(&str, fn(&mut State))] = &[
         s.history.selected_name = Some("serial-log-1".to_string());
         s.history.viewer_source = 1;
         s.history.lines = (0..60)
-            .map(|i| crate::history::HistoryLine {
-                t: Some(1730000000000.0 + i as f64 * 1000.0),
-                s: if i % 3 == 0 { "rx".to_string() } else { "tx".to_string() },
-                x: format!("log line {i} payload\n"),
+            .map(|i| {
+                let source = if i % 3 == 0 { "rx" } else { "tx" };
+                crate::history::HistoryLine::legacy(
+                    Some(1730000000000.0 + i as f64 * 1000.0),
+                    source,
+                    format!("log line {i} payload\n"),
+                )
             })
             .collect();
     }),

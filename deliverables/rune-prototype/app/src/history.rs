@@ -28,6 +28,43 @@ pub struct HistoryLine {
     pub t: Option<f64>,
     pub s: String,
     pub x: String,
+    pub direction: String,
+    pub actor: String,
+}
+
+impl HistoryLine {
+    /// 旧归档记录（只有 t/s/x）在读取层的兼容构造：TX 来源一律 unknown。
+    pub fn legacy(t: Option<f64>, s: impl Into<String>, x: impl Into<String>) -> Self {
+        let s = s.into();
+        // 与 Host logRecordDirection 一致：旧 t/s/x 只有 tx/rx 可推导方向，其余 unknown。
+        let direction = match s.as_str() {
+            "tx" => "tx",
+            "rx" => "rx",
+            _ => "unknown",
+        };
+        Self { t, s, x: x.into(), direction: direction.to_string(), actor: "unknown".to_string() }
+    }
+
+    pub fn display_source(&self) -> String {
+        match self.s.as_str() {
+            "tx" => match self.actor.as_str() {
+                "human" => "TX · human".to_string(),
+                "agent" => "TX · agent".to_string(),
+                _ => "TX · unknown".to_string(),
+            },
+            "rx" => "RX".to_string(),
+            "sys" => "SYS".to_string(),
+            "flash" => "FLASH".to_string(),
+            other => {
+                let trimmed = other.trim();
+                if trimmed.is_empty() {
+                    "UNKNOWN".to_string()
+                } else {
+                    trimmed.to_uppercase()
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -244,10 +281,30 @@ pub fn decode_log_chunk(bytes: &[u8]) -> (Vec<HistoryLine>, u64) {
                     bad += 1;
                     continue;
                 };
+                let s = value.get("s").and_then(Json::as_str).unwrap_or("sys").to_string();
+                // 与 Host 回放投影同口径：s=tx/rx 直接决定方向；其余才看可信
+                // direction 字段。actor 只接受明确可信的 human/agent，缺失或旧
+                // 记录一律 unknown，绝不默认成 human。
+                let direction = match s.as_str() {
+                    "tx" => "tx".to_string(),
+                    "rx" => "rx".to_string(),
+                    _ => match value.get("direction").and_then(Json::as_str) {
+                        Some("tx") => "tx".to_string(),
+                        Some("rx") => "rx".to_string(),
+                        _ => "unknown".to_string(),
+                    },
+                };
+                let actor = match value.get("actor").and_then(Json::as_str) {
+                    Some("human") => "human".to_string(),
+                    Some("agent") => "agent".to_string(),
+                    _ => "unknown".to_string(),
+                };
                 lines.push(HistoryLine {
                     t: value.get("t").and_then(Json::as_f64),
-                    s: value.get("s").and_then(Json::as_str).unwrap_or("sys").to_string(),
+                    s,
                     x: host_source::strip_ansi(x),
+                    direction,
+                    actor,
                 });
             }
             Err(_) => bad += 1,
@@ -660,6 +717,38 @@ mod tests {
         assert_eq!(format_time(Some(0.0)), "1970-01-01 00:00:00");
         assert_eq!(format_time(Some(1_700_000_000_000.0)), "2023-11-14 22:13:20");
         assert_eq!(format_bytes(2048), "2.0 KiB");
+    }
+
+    #[test]
+    fn logs_read_preserves_tx_actor_and_marks_legacy_unknown() {
+        let human = format!(r#"{{"t":1000,"s":"tx","x":"same\n","direction":"tx","actor":"human"}}"#);
+        let agent = format!(r#"{{"t":1001,"s":"tx","x":"same\n","direction":"tx","actor":"agent"}}"#);
+        let legacy = format!(r#"{{"t":1002,"s":"tx","x":"same\n"}}"#);
+        let rx = format!(r#"{{"t":1003,"s":"rx","x":"same\n"}}"#);
+        let raw = format!("{human}\n{agent}\n{legacy}\n{rx}\n");
+        let encoded = STANDARD.encode(raw.as_bytes());
+        let payload = format!(
+            r#"{{"bytes":"{encoded}","eof":true,"nextOffsetBytes":{},"badLines":0}}"#,
+            raw.len()
+        );
+        let mut s = State::default();
+        s.history.read_req = Some(7);
+        apply_result(
+            &mut s,
+            7,
+            B6Outcome::Value(host_source::parse_json(&payload).expect("logs.read payload")),
+        );
+        assert_eq!(s.history.lines.len(), 4);
+        assert_eq!(s.history.lines[0].x, "same\n");
+        assert_eq!(s.history.lines[0].direction, "tx");
+        assert_eq!(s.history.lines[0].actor, "human");
+        assert_eq!(s.history.lines[1].actor, "agent");
+        assert_eq!(s.history.lines[2].direction, "tx");
+        assert_eq!(s.history.lines[2].actor, "unknown", "legacy TX must stay unknown");
+        assert_eq!(s.history.lines[3].direction, "rx");
+        assert_eq!(s.history.lines[3].actor, "unknown");
+        let labels: Vec<String> = s.history.lines.iter().map(HistoryLine::display_source).collect();
+        assert_eq!(labels, vec!["TX · human", "TX · agent", "TX · unknown", "RX"]);
     }
 
     #[test]
