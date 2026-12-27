@@ -2567,6 +2567,26 @@ export class SerialLogService {
     return released;
   }
 
+  #releaseConfirmedPortLock(sessionId, token = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    const actual = token ?? held?.token;
+    if (actual === undefined) return false;
+    const released = this.#portLock.isQuarantined(sessionId)
+      ? this.#portLock.releaseQuarantined(sessionId, actual)
+      : this.#portLock.release(sessionId, actual);
+    if (released && held !== undefined && (token === undefined || held.token === token)) {
+      this.#portLockTokens.delete(sessionId);
+    }
+    return released;
+  }
+
+  #transportCloseConfirmed(session) {
+    if (session === null || session === undefined) return true;
+    if (typeof session.getTransportReleaseState !== 'function') return true;
+    const release = this.#transportReleaseStateOf(session);
+    return release !== null && release.released === true;
+  }
+
   #quarantinePortLock(sessionId, token = undefined) {
     const held = this.#portLockTokens.get(sessionId);
     const actual = token ?? held?.token;
@@ -3413,16 +3433,24 @@ export class SerialLogService {
     // generation 取消在飞重连任务，探测/重连尝试也可能让会话内部代次漂移；观测事件必须
     // 落在注册表已建立的权威代次上，否则证据层会把它当 future 协议错误丢弃。
     const endDetail = this.#endTimelineDetailOf(sessionId, session, entry);
+    let releaseUnconfirmed = false;
     try {
-      await session.close();
+      try {
+        await session.close();
+      } catch (error) {
+        releaseUnconfirmed = true;
+        throw error;
+      }
       const release = this.#transportReleaseStateOf(session);
       if (release !== null && release.released !== true) {
+        releaseUnconfirmed = true;
         throw new SerialSessionError('session/close-failed', '串口句柄尚未确认释放，物理锁保持占用');
       }
       // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
       // 再排空队列 + fsync + 关文件，最后才记 closedAt。
       await this.#archive.close(sessionId);
     } catch (error) {
+      if (releaseUnconfirmed) this.#quarantinePortLock(sessionId);
       this.#endClosing(sessionId);
       if (from === 'opening') {
         // T11b：打开被取消且关闭失败——没有"关闭前状态"可回，固定落 error。
@@ -3507,7 +3535,7 @@ export class SerialLogService {
       }
     } finally {
       this.#registry.remove(sessionId);
-      this.#releasePortLock(sessionId);
+      this.#releaseConfirmedPortLock(sessionId);
       this.#detachLineTap(sessionId);
       this.#emitSessionEnd(sessionId, endDetail);
       this.#endClosing(sessionId);
@@ -4360,11 +4388,6 @@ export class SerialLogService {
     // 不在 dispose 里封轮：未完成轮次保持 active 落盘，下次 Host 启动按重启标 interrupted。
     this.#persistentRoundByRuntime.clear();
     this.#pendingPersistentSeals.clear();
-    // 自己持有的物理端口占位只释放自己的 owner/token；若共享锁由组合根注入，
-    // 不能 clear() 掉其它角色（debug）仍持有的锁。
-    for (const [ownerId, held] of [...this.#portLockTokens]) this.#releasePortLock(ownerId, held?.token);
-    this.#portLockTokens.clear();
-    if (this.#ownsPortLock) this.#portLock.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {
@@ -4373,6 +4396,8 @@ export class SerialLogService {
       }
     }
     this.#registry.clear();
+    // 物理锁必须晚于会话关闭：会话关闭被门控或失败时仍要占住端口；
+    // 只有确认 transport 已释放才释放/解除隔离，否则继续隔离防止其它角色越界。
     for (const { id: sessionId, session } of entries) {
       if (typeof sessionId === 'string') {
         this.#detachLineTap(sessionId);
@@ -4384,8 +4409,29 @@ export class SerialLogService {
       } catch {
         // Disposal should not reject plugin teardown.
       }
-      if (typeof sessionId === 'string') await this.#archive.close(sessionId);
+      if (typeof sessionId === 'string') {
+        const held = this.#portLockTokens.get(sessionId);
+        if (held !== undefined) {
+          if (this.#transportCloseConfirmed(session)) {
+            this.#releaseConfirmedPortLock(sessionId, held.token);
+          } else {
+            this.#quarantinePortLock(sessionId, held.token);
+          }
+        }
+        await this.#archive.close(sessionId);
+      }
     }
+    // 自己持有的物理端口占位只释放自己的 owner/token；未确认释放的继续隔离。
+    // 若共享锁由组合根注入，不能 clear() 掉其它角色（debug）仍持有的锁。
+    for (const [ownerId, held] of [...this.#portLockTokens]) {
+      if (this.#transportCloseConfirmed(held?.session)) {
+        this.#releaseConfirmedPortLock(ownerId, held?.token);
+      } else {
+        this.#quarantinePortLock(ownerId, held?.token);
+      }
+    }
+    this.#portLockTokens.clear();
+    if (this.#ownsPortLock) this.#portLock.clear();
     // 兜底：还有没被会话关掉的写入器（例如打开失败中途）一起退役。
     this.#archive.dispose();
   }
