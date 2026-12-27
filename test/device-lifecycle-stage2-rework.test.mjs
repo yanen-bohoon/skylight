@@ -263,7 +263,10 @@ test('阻断 2：总期限动态覆盖 waitForDeviceMs + 各阶段预算，默�
     await session.noteDeviceLost('deep-sleep');
     const args = { action: 'flash', devSessionId: sessionId, firmwarePath: file, offset: '0x10000', waitForDeviceMs: 330000 };
     let result = null;
-    const pending = fixture.root.flash.execute(args, { scope: SCOPE, [FLASH_LIVE_AUTH]: async () => ({ ok: true }) }).then((value) => { result = value; }, (error) => { result = { error }; });
+    const pending = fixture.root.flash.execute(args, { scope: SCOPE, [FLASH_LIVE_AUTH]: async (_request, options = null) => {
+      if (typeof options?.finalSubmit === 'function') return { ok: true, finalResult: options.finalSubmit({ ok: true }) };
+      return { ok: true };
+    } }).then((value) => { result = value; }, (error) => { result = { error }; });
     for (let index = 0; index < 3450 && result === null; index += 1) {
       const elapsed = Date.now() - start;
       fixture.setPorts(elapsed >= 300000 && elapsed < 303000 ? [row('A', 'COM9')] : []);

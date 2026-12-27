@@ -2043,8 +2043,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       deviceId,
       aliases: actionAliases,
     });
-    if (auth.ok === true && typeof ctx.beforeHardware === 'function') {
-      const live = await ctx.beforeHardware({
+    if (auth.ok === true && typeof ctx.verifyLiveAuthorization === 'function') {
+      const live = await ctx.verifyLiveAuthorization({
         action,
         impacts: impact === null ? [] : [impact],
         deviceId,

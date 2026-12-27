@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { ClientRegistry, clientTokenOf } from '../host/client-registry.js';
 import { resolveClientIdentity } from '../host/client-identity.js';
 import { createHostServices } from '../app/services.mjs';
-import { createActionDispatcher } from '../host/actions.js';
+import { createActionDispatcher, FLASH_LIVE_AUTH } from '../host/actions.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { createHostServer } from '../host/host-server.js';
 import { actionHarness } from './action-harness.mjs';
@@ -383,7 +383,7 @@ test('DOT-002: standalone reset and resetAfter hard honor operation-scoped revoc
  * 只模拟硬件边界（fake transport / processRunner / catalog）。auditHook 在每次
  * ensureWritable 调用上注入确定性屏障或 false/throw。
  */
-async function createRealFlashHost(t, { auditHook = null, secondProject = false, afterProcess = null } = {}) {
+async function createRealFlashHost(t, { auditHook = null, secondProject = false, afterProcess = null, onFileRead = null, setSignalsHook = null } = {}) {
   const workDir = mkdtempSync(join(tmpdir(), 'dot002-real-flash-'));
   t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
   const home = join(workDir, 'home');
@@ -407,6 +407,7 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
       onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
       async write() {},
       async setSignals(signals) {
+        if (typeof setSignalsHook === 'function') await setSignalsHook(signals);
         if (signals?.dtr === false && signals?.rts === true) hardResetCalls.push(clock.value);
       },
     }),
@@ -418,7 +419,10 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
         return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
       },
       fileSystem: {
-        async readFile() { return Buffer.from(fileBytes); },
+        async readFile(filePath) {
+          if (typeof onFileRead === 'function') await onFileRead({ path: filePath });
+          return Buffer.from(fileBytes);
+        },
         async stat() { return { size: fileBytes.byteLength, isFile: () => true }; },
         async mkdir() {}, async unlink() {},
       },
@@ -474,6 +478,7 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
     setOverrideBinding(value) { overrideBinding = value; },
     setOverrideIdentity(value) { overrideIdentity = value; },
     setCatalogRows(next) { catalog.rows = next; },
+    getCatalogRows() { return catalog.rows; },
     setFileBytes(next) { fileBytes = Buffer.from(next); },
     originalIdentity,
   };
@@ -597,6 +602,138 @@ test('DOT-002-A: standalone reset rejects physical board swap during audit befor
   assert.equal(h.hardResetCalls.length, 0, '物理目标变化后 standalone reset 必须零复位');
 });
 
+test('DOT-002-B: standalone probe board swap during final audit rejects with structured reason and zero driver calls', async (t) => {
+  let released;
+  const gate = new Promise((resolve) => { released = resolve; });
+  let reached;
+  const seen = new Promise((resolve) => { reached = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // probe 不是高影响写动作，无分派入口审计；index 1 = probe beforeHardware audit。
+      if (index === 1) { reached(); await gate; }
+    },
+  });
+  const pending = h.flash({ action: 'probe', devSessionId: h.devSessionId, requestId: 'dot002-b-probe-audit' });
+  await seen;
+  h.setCatalogRows([{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\SWAP9', serialNumber: 'SWAP9', stableId: 'USB\\VID_303A&PID_1001\\SWAP9' }]);
+  released();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string', JSON.stringify(result));
+  assert.equal(result.retry?.auto, false, JSON.stringify(result));
+  assert.equal(result.error?.details?.reason, 'identity-changed', JSON.stringify(result.error));
+  assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 0, '换板后零 probe 驱动调用');
+});
+
+test('DOT-002-B: in-flash chip probe board swap during probe audit rejects with zero chip_id and zero write_flash', async (t) => {
+  let released;
+  const gate = new Promise((resolve) => { released = resolve; });
+  let reached;
+  const seen = new Promise((resolve) => { reached = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // index 1 = dispatcher entry audit; index 2 = probe beforeHardware audit.
+      if (index === 2) { reached(); await gate; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\probe-audit.bin', offset: '0x10000',
+    sha256: h.sha256, expectedChip: 'esp32s3', requestId: 'dot002-b-flash-probe-audit',
+  });
+  await seen;
+  h.setCatalogRows([{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\SWAP9', serialNumber: 'SWAP9', stableId: 'USB\\VID_303A&PID_1001\\SWAP9' }]);
+  released();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string', JSON.stringify(result));
+  assert.equal(result.retry?.auto, false, JSON.stringify(result));
+  assert.equal(result.error?.details?.reason, 'identity-changed', JSON.stringify(result.error));
+  assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 0, '换板后零 chip_id');
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, '换板后零 write_flash');
+});
+
+test('DOT-002-B: board swap during image content recheck rejects before write_flash with zero driver calls', async (t) => {
+  let armSwap = false;
+  let swapped = false;
+  let h = null;
+  h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // index 1 = dispatcher entry audit; index 2 = write beforeHardware audit (no expectedChip probe).
+      if (index === 2) armSwap = true;
+    },
+    onFileRead: async ({ path }) => {
+      if (armSwap && !swapped && path === 'C:\\fw\\image-recheck.bin') {
+        swapped = true;
+        h.setCatalogRows([{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\SWAP9', serialNumber: 'SWAP9', stableId: 'USB\\VID_303A&PID_1001\\SWAP9' }]);
+      }
+    },
+  });
+  const result = await h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\image-recheck.bin', offset: '0x10000',
+    sha256: h.sha256, requestId: 'dot002-b-image-recheck',
+  });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string', JSON.stringify(result));
+  assert.equal(result.retry?.auto, false, JSON.stringify(result));
+  assert.equal(result.error?.details?.reason, 'identity-changed', JSON.stringify(result.error));
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, '镜像复核期间换板后零写入');
+});
+
+test('DOT-002-B: reset driver pulse starts synchronously inside final check without a queued microtask gap', async (t) => {
+  let armed = false;
+  const pulseCatalogStableIds = [];
+  let h = null;
+  h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // index 1 = dispatcher entry audit; index 2 = reset beforeHardware audit.
+      if (index === 2) armed = true;
+    },
+    setSignalsHook: (signals) => {
+      if (signals?.dtr === false && signals?.rts === true) {
+        pulseCatalogStableIds.push(h.getCatalogRows()[0]?.stableId ?? null);
+      }
+    },
+  });
+  const authorizer = h.root.controlAuthorizer;
+  const originalAuthorize = authorizer.authorize.bind(authorizer);
+  let swapMicrotaskRan = false;
+  authorizer.authorize = (input) => {
+    const result = originalAuthorize(input);
+    if (armed && input?.action === 'reset' && result?.ok === true) {
+      armed = false;
+      queueMicrotask(() => {
+        swapMicrotaskRan = true;
+        h.setCatalogRows([{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\SWAP9', serialNumber: 'SWAP9', stableId: 'USB\\VID_303A&PID_1001\\SWAP9' }]);
+      });
+    }
+    return result;
+  };
+  const result = await h.flash({ action: 'reset', devSessionId: h.devSessionId, resetTimeoutMs: 500, bootLogMs: 0, requestId: 'dot002-b-delayed-reset' });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.reset?.applied, true, JSON.stringify(result.reset));
+  assert.equal(swapMicrotaskRan, true, '换板微任务必须有机会运行');
+  assert.equal(pulseCatalogStableIds.length >= 1, true, '必须发出复位脉冲');
+  assert.equal(pulseCatalogStableIds[0], 'USB\\VID_303A&PID_1001\\REAL1', '复位脉冲必须始于已核验目标，不得在检查后排队等微任务换板');
+});
+
+test('DOT-002-B: normal flash with chip probe and resetAfter runs each verified driver path once', async (t) => {
+  const h = await createRealFlashHost(t, {});
+  const result = await h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\normal.bin', offset: '0x10000',
+    sha256: h.sha256, expectedChip: 'esp32s3', resetAfter: 'hard', resetTimeoutMs: 300, bootLogMs: 0,
+    requestId: 'dot002-b-normal-control',
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.executed, true, JSON.stringify(result));
+  assert.equal(result.reset?.applied, true, JSON.stringify(result.reset));
+  assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 1, 'probe 驱动恰一次');
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 1, '写入驱动恰一次');
+  assert.equal(h.hardResetCalls.length, 1, 'resetAfter 硬复位恰一次');
+});
+
 test('DOT-002: binding change during audit wait is rejected before any driver submission', async (t) => {
   let releaseBarrier;
   const barrier = new Promise((resolve) => { releaseBarrier = resolve; });
@@ -715,4 +852,44 @@ test('DOT-002: A/B operations isolate revocation; revoked project A stops before
   const writes = h.processCalls.filter((args) => args.includes('write_flash'));
   assert.equal(writes.length, 1, `仅 B 写入 ${JSON.stringify(h.processCalls)}`);
   assert.ok(writes[0].includes('COM8'), '实际驱动只发给 B 的端点 COM8');
+});
+
+test('DOT-002: Host beforeHardware and reset driver fail closed when finalSubmit is absent', async (t) => {
+  const h = await createRealFlashHost(t);
+  const originalExecute = h.root.flash.execute;
+  let hostResult = null;
+  h.root.flash.execute = async (_args, exec) => {
+    const expected = {
+      projectKey: PROJECT_A,
+      sessionId: h.devSessionId,
+      targetDeviceId: h.baselineBinding.targetDeviceId,
+      channelId: h.baselineBinding.channelId,
+      generation: h.baselineBinding.generation,
+      stableId: h.baselineIdentity.stableId,
+      endpoint: h.baselineIdentity.path,
+      state: h.baselineIdentity.state,
+      session: h.session,
+    };
+    hostResult = await exec[FLASH_LIVE_AUTH]({
+      action: 'probe', impacts: ['read'], deviceId: h.baselineBinding.targetDeviceId,
+      sessionId: h.devSessionId, expected,
+    }, null);
+    return hostResult;
+  };
+  const hostDenied = await h.flash({ action: 'probe', devSessionId: h.devSessionId });
+  h.root.flash.execute = originalExecute;
+  assert.equal(hostResult?.ok, false, JSON.stringify(hostResult));
+  assert.equal(hostResult?.reason, 'final-submit-required', JSON.stringify(hostResult));
+  assert.equal(typeof hostResult?.stage, 'string', JSON.stringify(hostResult));
+  assert.equal(hostDenied.ok, false, JSON.stringify(hostDenied));
+  assert.equal(h.processCalls.length, 0, '生产 beforeHardware 缺 finalSubmit 时零驱动');
+
+  const resetResult = await h.root.flash.execute({
+    action: 'reset', devSessionId: h.devSessionId, resetTimeoutMs: 200, bootLogMs: 0,
+  }, { scope: { level: 'project', projectKey: PROJECT_A }, [FLASH_LIVE_AUTH]: async () => ({ ok: true }) });
+  assert.equal(resetResult.ok, false, JSON.stringify(resetResult));
+  assert.equal(resetResult.executed, false, JSON.stringify(resetResult));
+  assert.equal(resetResult.reset?.denied, true, JSON.stringify(resetResult.reset));
+  assert.equal(resetResult.reset?.denialReason, 'final-submit-not-invoked', JSON.stringify(resetResult.reset));
+  assert.equal(h.hardResetCalls.length, 0, '复位调用方未调用 finalSubmit 时零脉冲');
 });

@@ -14,7 +14,15 @@ export function createSerialFlashTool(options = {}) {
     execute(args, exec = {}) {
       const context = exec !== null && typeof exec === 'object' ? exec : {};
       if (typeof context[FLASH_LIVE_AUTH] === 'function') return execute(args, context);
-      return execute(args, { ...context, [FLASH_LIVE_AUTH]: async () => ({ ok: true }) });
+      return execute(args, {
+        ...context,
+        [FLASH_LIVE_AUTH]: async (_request, options = null) => {
+          if (typeof options?.finalSubmit === 'function') {
+            return { ok: true, finalResult: options.finalSubmit({ ok: true }) };
+          }
+          return { ok: true };
+        },
+      });
     },
   };
 }

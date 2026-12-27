@@ -1521,6 +1521,15 @@ async function checkPhysicalSerialBinding(services, scope, sessionId, expected, 
     && liveBinding.generation !== expected.generation) {
     return { ok: false, reason: 'binding-mismatch' };
   }
+  if (expected?.channelId !== undefined && expected.channelId !== null
+    && (liveBinding?.channelId ?? physical.channelId) !== expected.channelId) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (expected?.targetDeviceId !== undefined && expected.targetDeviceId !== null
+    && (liveBinding?.targetDeviceId ?? physical.targetDeviceId) !== null
+    && (liveBinding?.targetDeviceId ?? physical.targetDeviceId) !== expected.targetDeviceId) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
   if (physical.path === null || typeof expected?.endpoint !== 'string'
     || physical.path.toUpperCase() !== expected.endpoint.toUpperCase()) {
     return { ok: false, reason: 'identity-changed' };
@@ -2584,6 +2593,93 @@ export function createActionDispatcher({
     return changed ? { ...body, params: nextParams } : body;
   }
 
+  /**
+   * 目标/令牌/授权实时核验闭包：绑定项目、会话/通道/代次/稳定身份/端点与实时授权。
+   * 不读取会话缓存之外的硬件事实；驱动提交前的新鲜物理目录枚举由 beforeHardware 临界区完成。
+   */
+  function makeLiveCheck(scope, clientRecord, clientId, liveAuthorize, request = {}) {
+    const { action, impacts, deviceId, contextAction = null, sessionId = null, expected = null } = request ?? {};
+    const checkLive = () => {
+    const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
+    if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
+      return { ok: false, reason: 'authorization-revoked' };
+    }
+    let effectiveDeviceId = deviceId;
+    if (sessionId !== null || expected !== null) {
+      if (expected === null || typeof expected !== 'object') return { ok: false, reason: 'target-unknown' };
+      if (expected.projectKey !== scope.projectKey || expected.projectKey !== live.scope.projectKey
+        || typeof expected.sessionId !== 'string' || expected.sessionId !== sessionId) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      const sessions = services?.sessions;
+      if (sessions === null || sessions === undefined
+        || typeof sessions.operationBindingOf !== 'function'
+        || typeof sessions.findSerialSession !== 'function') {
+        return { ok: false, reason: 'binding-unavailable' };
+      }
+      // 与换绑互斥：同步重读可信会话登记中的实时绑定与当前会话实例。
+      const binding = sessions.operationBindingOf(expected.sessionId, { scope: live.scope });
+      if (binding === null || typeof binding !== 'object'
+        || binding.targetDeviceId !== expected.targetDeviceId
+        || binding.channelId !== expected.channelId
+        || binding.generation !== expected.generation) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (typeof deviceId === 'string' && deviceId !== binding.targetDeviceId) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      const liveSession = sessions.findSerialSession({ sessionId: expected.sessionId, scope: live.scope });
+      if (liveSession === null || liveSession === undefined) return { ok: false, reason: 'binding-mismatch' };
+      if (expected.session !== undefined && liveSession !== expected.session) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      const identity = typeof liveSession.getIdentity === 'function' ? liveSession.getIdentity() : null;
+      if (identity === null || typeof identity !== 'object') return { ok: false, reason: 'identity-unknown' };
+      if (identity.id !== expected.sessionId
+        || typeof expected.stableId !== 'string' || expected.stableId === ''
+        || identity.stableId !== expected.stableId) {
+        return { ok: false, reason: 'identity-mismatch' };
+      }
+      const endpoint = typeof identity.path === 'string' ? identity.path.toUpperCase() : null;
+      if (endpoint === null || typeof expected.endpoint !== 'string'
+        || endpoint !== expected.endpoint.toUpperCase()) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (Number.isInteger(expected.generation) && Number.isInteger(identity.generation)
+        && identity.generation !== expected.generation) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (identity.state === 'closed' || identity.state === 'disconnected'
+        || identity.state === 'waiting-device' || identity.state === 'ambiguous' || identity.state === 'error') {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (expected.state !== undefined && expected.state !== null && identity.state !== expected.state) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      effectiveDeviceId = binding.targetDeviceId;
+    }
+    if (typeof effectiveDeviceId !== 'string' || effectiveDeviceId === '') {
+      return { ok: false, reason: 'binding-unavailable' };
+    }
+    const authSource = authorizer ?? services?.controlAuthorizer ?? null;
+    if (typeof authSource?.authorize !== 'function') return { ok: false, reason: 'grant-source-unavailable' };
+
+    const auth = authSource.authorize({
+      scope: live.scope,
+      record: live.record ?? clientRecord,
+      clientId: live.clientId ?? clientId,
+      deviceId: effectiveDeviceId,
+      action,
+      impacts: impacts ?? [],
+      aliases: contextAction !== null && !ACTION_IMPACTS[contextAction] ? [contextAction] : [],
+      contextAction: ACTION_IMPACTS[contextAction] ? contextAction : null,
+    });
+    if (auth.ok !== true) return { ok: false, reason: auth.reason };
+    return { ok: true, grant: auth.grant, targetDeviceId: effectiveDeviceId };
+    };
+    return checkLive;
+  }
+
   let ctxRef = null;
   const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null) => (ctxRef = {
     action: row.action,
@@ -2603,112 +2699,49 @@ export function createActionDispatcher({
     now,
     // 可信注册表活体查询：待执行/长等待操作在每次实际写或暂停前复核令牌生命周期。
     liveAuthorize,
-    // 请求级活体核验：绑定本次令牌/主体/项目/动作、实时会话目标绑定（项目/会话/通道/代次/
-    // 稳定身份/端点）与锁归属，重验可信 registry、authorizer（含撤权/TTL）与审计严格 true；
-    // 异步审计后再做同一套完整复核，任何变化都 fail-closed。
-    beforeHardware: async (request = {}, options = null) => {
-      const { action, impacts, deviceId, contextAction = null, sessionId = null, expected = null, checkImage = null } = request ?? {};
-      const checkLive = () => {
-        const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
-        if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
-          return { ok: false, reason: 'authorization-revoked' };
-        }
-        let effectiveDeviceId = deviceId;
-        if (sessionId !== null || expected !== null) {
-          if (expected === null || typeof expected !== 'object') return { ok: false, reason: 'target-unknown' };
-          if (expected.projectKey !== scope.projectKey || expected.projectKey !== live.scope.projectKey
-            || typeof expected.sessionId !== 'string' || expected.sessionId !== sessionId) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          const sessions = services?.sessions;
-          if (sessions === null || sessions === undefined
-            || typeof sessions.operationBindingOf !== 'function'
-            || typeof sessions.findSerialSession !== 'function') {
-            return { ok: false, reason: 'binding-unavailable' };
-          }
-          // 与换绑互斥：同步重读可信会话登记中的实时绑定与当前会话实例。
-          const binding = sessions.operationBindingOf(expected.sessionId, { scope: live.scope });
-          if (binding === null || typeof binding !== 'object'
-            || binding.targetDeviceId !== expected.targetDeviceId
-            || binding.channelId !== expected.channelId
-            || binding.generation !== expected.generation) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          if (typeof deviceId === 'string' && deviceId !== binding.targetDeviceId) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          const liveSession = sessions.findSerialSession({ sessionId: expected.sessionId, scope: live.scope });
-          if (liveSession === null || liveSession === undefined) return { ok: false, reason: 'binding-mismatch' };
-          if (expected.session !== undefined && liveSession !== expected.session) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          const identity = typeof liveSession.getIdentity === 'function' ? liveSession.getIdentity() : null;
-          if (identity === null || typeof identity !== 'object') return { ok: false, reason: 'identity-unknown' };
-          if (identity.id !== expected.sessionId
-            || typeof expected.stableId !== 'string' || expected.stableId === ''
-            || identity.stableId !== expected.stableId) {
-            return { ok: false, reason: 'identity-mismatch' };
-          }
-          const endpoint = typeof identity.path === 'string' ? identity.path.toUpperCase() : null;
-          if (endpoint === null || typeof expected.endpoint !== 'string'
-            || endpoint !== expected.endpoint.toUpperCase()) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          if (Number.isInteger(expected.generation) && Number.isInteger(identity.generation)
-            && identity.generation !== expected.generation) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          if (identity.state === 'closed' || identity.state === 'disconnected'
-            || identity.state === 'waiting-device' || identity.state === 'ambiguous' || identity.state === 'error') {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          if (expected.state !== undefined && expected.state !== null && identity.state !== expected.state) {
-            return { ok: false, reason: 'binding-mismatch' };
-          }
-          effectiveDeviceId = binding.targetDeviceId;
-        }
-        if (typeof effectiveDeviceId !== 'string' || effectiveDeviceId === '') {
-          return { ok: false, reason: 'binding-unavailable' };
-        }
-        const authSource = authorizer ?? services?.controlAuthorizer ?? null;
-        if (typeof authSource?.authorize !== 'function') return { ok: false, reason: 'grant-source-unavailable' };
-
-        const auth = authSource.authorize({
-          scope: live.scope,
-          record: live.record ?? clientRecord,
-          clientId: live.clientId ?? clientId,
-          deviceId: effectiveDeviceId,
-          action,
-          impacts: impacts ?? [],
-          aliases: contextAction !== null && !ACTION_IMPACTS[contextAction] ? [contextAction] : [],
-          contextAction: ACTION_IMPACTS[contextAction] ? contextAction : null,
-        });
-        if (auth.ok !== true) return { ok: false, reason: auth.reason };
-        return { ok: true, grant: auth.grant, targetDeviceId: effectiveDeviceId };
-      };
+    /**
+     * 控制类动作的活体授权/审计可用性预检（不直接提交硬件驱动）：
+     * 供调试服务在连接/控制/复位前确认令牌与审计；每次实际硬件提交仍由各自适配器边界负责。
+     */
+    verifyLiveAuthorization: async (request = {}) => {
+      const checkLive = makeLiveCheck(scope, clientRecord, clientId, liveAuthorize, request);
       const before = checkLive();
       if (!before.ok) return before;
       const auditProbe = await ensureAuditWritable(services);
       if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable' };
-      // 异步审计后再次完整复核令牌、绑定/锁归属与授权，防止等待期间换绑/撤权/TTL 到期。
-      // 若调用方要执行驱动提交（finalSubmit），必须在同一物理目标互斥临界区内完成
-      // 新鲜物理目录核验 + 固件源镜像核验 + checkLive + 驱动提交，临界区内禁止任何 await。
+      return checkLive();
+    },
+    /**
+     * 硬件驱动提交的唯一必经入口：审计 → 镜像 I/O（固定已验证字节）→ 资源锁内新鲜物理枚举
+     * （实际端点/稳定设备/代次/绑定归属）→ 实时令牌/授权复核 → 同步调用驱动提交。
+     * 不接受无 finalSubmit 的普通回退：生产路径缺少 finalSubmit 一律 fail-closed。
+     */
+    beforeHardware: async (request = {}, options = null) => {
+      const hwStage = stageForHardwareAction(request?.action);
       const finalSubmit = typeof options?.finalSubmit === 'function' ? options.finalSubmit : null;
-      if (finalSubmit === null) return checkLive();
-      const hwStage = stageForHardwareAction(action);
+      if (finalSubmit === null) return { ok: false, reason: 'final-submit-required', stage: hwStage };
+      const checkLive = makeLiveCheck(scope, clientRecord, clientId, liveAuthorize, request);
+      const before = checkLive();
+      if (!before.ok) return { ...before, stage: before.stage ?? hwStage };
+      const auditProbe = await ensureAuditWritable(services);
+      if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable', stage: hwStage };
+      // 先完成镜像 I/O 并固定已核验字节，再进入资源锁做新鲜物理枚举与授权复核；
+      // 临界区内禁止任何文件/审计 await，避免换板发生在物理枚举之后。
+      const { sessionId = null, expected = null, checkImage = null } = request ?? {};
+      if (typeof checkImage === 'function') {
+        const img = await checkImage();
+        if (img?.ok !== true) return { ok: false, reason: img?.reason ?? 'firmware-mismatch', stage: hwStage };
+      }
       const runCritical = async () => {
         if (sessionId !== null) {
           const phys = await checkPhysicalSerialBinding(services, scope, sessionId, expected, { strict: true });
           if (!phys.ok) return { ok: false, reason: phys.reason, stage: hwStage };
         }
-        if (typeof checkImage === 'function') {
-          const img = await checkImage();
-          if (img?.ok !== true) return { ok: false, reason: img?.reason ?? 'firmware-mismatch', stage: hwStage };
-        }
         const after = checkLive();
-        if (!after.ok) return after;
-        // 从 after-checkLive 到 finalSubmit() 返回之间没有任何 await；processRunner 在本同步段内同步 spawn 子进程。
-        return { ...after, finalResult: finalSubmit(after) };
+        if (!after.ok) return { ...after, stage: after.stage ?? hwStage };
+        // 从 after 核验到 finalSubmit() 调用之间没有任何 await；驱动必须在同一同步段内直接启动/调用。
+        const submitted = finalSubmit(after);
+        return { ...after, finalResult: submitted };
       };
       return options?.skipLock === true
         ? runCritical()

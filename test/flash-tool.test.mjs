@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { createSerialFlashTool as createRawSerialFlashTool } from '../host/flash-tool.js';
+import { FLASH_LIVE_AUTH } from '../host/actions.js';
 import { SerialLogService } from '../host/serial-service.js';
 
 const FIRMWARE = Buffer.from('firmware-image');
@@ -770,6 +771,21 @@ test('serial_flash verify:false: esptool lacking --verify fails flash/invalid-pl
   assert.equal(unsupported.process.calls.at(-1).args.includes('--no-verify'), false);
 });
 
+
+test('DOT-002: live auth returning ok without invoking finalSubmit never reaches the driver', async () => {
+  const { tool, process } = createTool();
+  const noFinalSubmit = async () => ({ ok: true });
+  for (const args of [
+    { action: 'probe', devSessionId: 'session-1', portPath: 'COM7' },
+    { action: 'flash', devSessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' },
+  ]) {
+    const result = await tool.execute(args, { scope: FLASH_SCOPE, [FLASH_LIVE_AUTH]: noFinalSubmit });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, false, JSON.stringify(result));
+    assert.equal(result.error?.details?.reason, 'final-submit-not-invoked', JSON.stringify(result));
+  }
+  assert.equal(process.calls.length, 0, '未调用 finalSubmit 时不得启动任何驱动');
+});
 
 test('DOT-002: missing live authorization callback refuses before any hardware driver call', async () => {
   const process = createProcessRunner();
