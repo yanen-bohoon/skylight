@@ -61,12 +61,13 @@ const TOKEN_CACHE_LIMIT = 32;
 
 /**
  * 注销收尾统一上限：每条注册累计最多尝试 3 次（普通退役首试一次，关闭阶段在剩余预算内补试），
- * 同时在飞最多 4 笔，待处理（已退役未确认释放）记录最多 64 条；关闭阶段总预算 3s。单次尝试
- * 另受 1.5s 期限约束（host-client 的 /client/revoke 默认期限同口径）。
+ * 同时在飞最多 4 笔；待处理上限 64 只约束“已尝试且失败、尚未释放”的积压记录，不淘汰尚未
+ * 首次尝试的注册（健康 Host 下排队首试必须全部发出）。关闭阶段总预算 3s，在在途调用全部
+ * 收尾之后才开始计时。单次尝试另受 1.5s 期限约束（host-client 的 /client/revoke 默认期限同口径）。
  */
 const REVOKE_MAX_ATTEMPTS = 3;
 const REVOKE_MAX_CONCURRENT = 4;
-const REVOKE_MAX_PENDING = 64;
+const REVOKE_MAX_FAILED_PENDING = 64;
 const REVOKE_ATTEMPT_TIMEOUT_MS = 1500;
 const CLOSE_REVOKE_BUDGET_MS = 3000;
 
@@ -288,7 +289,7 @@ export function createHostLink({
   let link = null;
   /**
    * 本进程发出的每一笔注册各自一条记录（按对象入 Set，不按 token 去重覆盖）：
-   * `{ token, url, project, uses, attempts, retired, revoked, dropped, queued, revokePromise, cancelAttempt }`。
+   * `{ token, url, project, uses, attempts, retired, revoked, dropped, queued, rawPending, revokePromise, cancelAttempt }`。
    * 连接失效（forget）/ LRU 淘汰只改变生命周期状态，不丢原 Host URL；确认注销成功后移出。
    */
   const registrations = new Set();
@@ -308,6 +309,13 @@ export function createHostLink({
   let revokeCloseDeadlineAt = null;
   const revokeChangeWaiters = [];
   let overflowWarned = false;
+
+  /** 注销是否确认释放：必须 ok:true；带 value 的回包还必须显式 revoked:true（或 host-client 的 alreadyGone）。 */
+  const revokeConfirmed = (result) => (
+    result !== null && typeof result === 'object'
+    && result.ok === true
+    && (result.value === undefined || result.value?.revoked === true)
+  );
 
   function notifyRevokeChange() {
     for (const resolve of revokeChangeWaiters.splice(0)) resolve();
@@ -334,7 +342,7 @@ export function createHostLink({
       const item = revokeQueue.shift();
       const record = item?.record;
       if (record === undefined) continue;
-      if (record.revokePromise !== null || record.dropped || record.revoked) {
+      if (record.revokePromise !== null || record.rawPending > 0 || record.dropped || record.revoked) {
         record.queued = false;
         continue;
       }
@@ -351,65 +359,109 @@ export function createHostLink({
     }
   }
 
+  /** 同步移除队列里已丢弃/已注销记录的引用，避免仍排队的首次请求被悄悄释放。 */
+  function removeQueuedRecord(record) {
+    if (record === null || record === undefined) return;
+    for (let index = revokeQueue.length - 1; index >= 0; index -= 1) {
+      if (revokeQueue[index]?.record === record) revokeQueue.splice(index, 1);
+    }
+    record.queued = false;
+  }
+
   /**
    * 一次有界注销尝试：只有 `{ok:true}`（含 host-client 的 `alreadyGone`）才算确认释放；
-   * 其它返回/异常/超时都保留记录、累计 attempts，不伪装成功。关闭阶段每次尝试同时受剩余预算约束。
+   * 其它返回/异常/超时都保留记录、累计 attempts，不伪装成功。
+   *
+   * 并发槽位按“底层 client.revoke 真正兑现”计数（rawPending/revokeActive）：即使注入替身
+   * 忽略 deadline、不理会取消，也不能在旧请求仍挂起时再放 4 笔导致实际并发翻倍；同一条记录
+   * 同样在旧请求收益前不重叠重试。关闭截止时由 cancelAttempt 结束本轮等待并保留未确认状态。
    */
   function startRevokeAttempt(record, deadlineAt) {
     record.queued = false;
+    if (record.rawPending > 0) return null;
     record.attempts += 1;
+    record.rawPending += 1;
     revokeActive += 1;
     let timeoutMs = REVOKE_ATTEMPT_TIMEOUT_MS;
     if (deadlineAt !== null && deadlineAt !== undefined) {
       timeoutMs = Math.min(timeoutMs, Math.max(1, deadlineAt - Date.now()));
     }
-    const attempt = new Promise((resolve) => {
-      let settled = false;
-      let timer = null;
-      const finish = (result) => {
-        if (settled) return;
-        settled = true;
-        if (timer !== null) clearTimeout(timer);
-        if (record.cancelAttempt === cancel) record.cancelAttempt = null;
-        resolve(result);
-      };
-      const cancel = () => finish({ ok: false, timedOut: true });
-      record.cancelAttempt = cancel;
-      timer = setTimeout(cancel, timeoutMs);
-      let raw;
-      try {
-        raw = client.revoke({ url: record.url, token: record.token, deadlineMs: timeoutMs });
-      } catch {
-        finish({ ok: false });
-        return;
-      }
-      Promise.resolve(raw).then(
-        (result) => finish(result !== null && typeof result === 'object' ? result : { ok: false }),
-        () => finish({ ok: false }),
-      );
-    });
-    const promise = attempt.then((result) => {
-      if (record.revokePromise === promise) record.revokePromise = null;
-      if (result?.ok === true) {
+    let settled = false;
+    let resolveAttempt;
+    const attempt = new Promise((resolve) => { resolveAttempt = resolve; });
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      if (record.cancelAttempt === cancel) record.cancelAttempt = null;
+      resolveAttempt({ ok: false, timedOut: true });
+    };
+    record.cancelAttempt = cancel;
+    const releaseRaw = (normalized, late) => {
+      if (record.rawPending > 0) record.rawPending -= 1;
+      if (revokeActive > 0) revokeActive -= 1;
+      if (!late) return;
+      // 关闭截止后原请求才兑现：成功也要如实回收，失败则重新计入失败积压并唤醒收尾。
+      if (revokeConfirmed(normalized) && !record.revoked && !record.dropped) {
         record.revoked = true;
         registrations.delete(record);
+        removeQueuedRecord(record);
+      } else if (!revokeConfirmed(normalized)) {
+        trimFailedPendingRevocations();
       }
-      revokeActive -= 1;
+      pumpRevokeQueue();
+      notifyRevokeChange();
+    };
+    const finish = (normalized) => {
+      if (settled) return false;
+      settled = true;
+      if (record.cancelAttempt === cancel) record.cancelAttempt = null;
+      resolveAttempt(normalized);
+      return true;
+    };
+    const promise = attempt.then((result) => {
+      if (record.revokePromise === promise) record.revokePromise = null;
+      if (revokeConfirmed(result)) {
+        record.revoked = true;
+        registrations.delete(record);
+        removeQueuedRecord(record);
+      } else {
+        trimFailedPendingRevocations();
+      }
       pumpRevokeQueue();
       notifyRevokeChange();
       return result;
     });
     record.revokePromise = promise;
+    let raw;
+    try {
+      raw = client.revoke({ url: record.url, token: record.token, deadlineMs: timeoutMs });
+    } catch {
+      releaseRaw({ ok: false }, false);
+      finish({ ok: false });
+      return promise;
+    }
+    Promise.resolve(raw).then(
+      (result) => {
+        const normalized = result !== null && typeof result === 'object' ? result : { ok: false };
+        const wasPending = finish(normalized);
+        releaseRaw(normalized, !wasPending);
+      },
+      () => {
+        const wasPending = finish({ ok: false });
+        releaseRaw({ ok: false }, !wasPending);
+      },
+    );
     return promise;
   }
 
   function enqueueRevoke(record, deadlineAt = null) {
     if (record === null || record === undefined || record.dropped || record.revoked) return false;
-    if (record.queued || record.revokePromise !== null) return false;
+    if (record.queued || record.revokePromise !== null || record.rawPending > 0) return false;
     if (record.attempts >= REVOKE_MAX_ATTEMPTS) return false;
     if (typeof client?.revoke !== 'function') {
       record.dropped = true;
       registrations.delete(record);
+      removeQueuedRecord(record);
       return false;
     }
     record.queued = true;
@@ -418,21 +470,27 @@ export function createHostLink({
     return true;
   }
 
-  /** 待处理（已退役未确认释放）记录超过上限时停止追踪最旧的可回收记录，绝不当作成功。 */
-  function trimPendingRevocations() {
-    const retired = [...registrations].filter((record) => record.retired && !record.revoked && !record.dropped);
-    let excess = retired.length - REVOKE_MAX_PENDING;
+  /**
+   * 仅对“已尝试且失败、尚未确认释放”的退役记录执行上限 64：超出时停止追踪最旧空闲记录并
+   * 同步清掉队列引用。尚未首次尝试（attempts === 0）的注册不在此列——健康 Host 的首次注销
+   * 必须全部发出，不能被失败积压上限淘汰。
+   */
+  function trimFailedPendingRevocations() {
+    const failed = [...registrations].filter((record) => (
+      record.retired && !record.revoked && !record.dropped && record.attempts > 0
+    ));
+    let excess = failed.length - REVOKE_MAX_FAILED_PENDING;
     if (excess <= 0) return;
-    for (const record of retired) {
+    for (const record of failed) {
       if (excess <= 0) break;
-      if (record.uses > 0 || record.revokePromise !== null) continue;
+      if (record.uses > 0 || record.revokePromise !== null || record.rawPending > 0) continue;
       record.dropped = true;
-      record.queued = false;
       registrations.delete(record);
+      removeQueuedRecord(record);
       excess -= 1;
       if (!overflowWarned) {
         overflowWarned = true;
-        warn(`[mcp] 待注销注册超过 ${REVOKE_MAX_PENDING} 条上限，已停止追踪最旧记录`);
+        warn(`[mcp] 失败待注销注册超过 ${REVOKE_MAX_FAILED_PENDING} 条上限，已停止追踪最旧记录`);
       }
     }
   }
@@ -451,7 +509,7 @@ export function createHostLink({
     if (record === null || record === undefined) return;
     if (record.retired) return;
     record.retired = true;
-    trimPendingRevocations();
+    trimFailedPendingRevocations();
     maybeRevoke(record);
   }
 
@@ -480,7 +538,7 @@ export function createHostLink({
   async function drainRevocations() {
     const deadlineAt = revokeCloseDeadlineAt;
     for (const record of [...registrations]) record.retired = true;
-    trimPendingRevocations();
+    trimFailedPendingRevocations();
     for (;;) {
       if (deadlineAt !== null && Date.now() >= deadlineAt) {
         const cancels = [];
@@ -492,18 +550,21 @@ export function createHostLink({
           }
         }
         if (cancels.length > 0) await Promise.allSettled(cancels);
+        for (const item of revokeQueue.splice(0)) {
+          if (item?.record !== undefined) item.record.queued = false;
+        }
         break;
       }
       for (const record of [...registrations]) {
         if (record.revoked || record.dropped) continue;
-        if (record.revokePromise !== null || record.queued) continue;
+        if (record.revokePromise !== null || record.rawPending > 0 || record.queued) continue;
         if (record.attempts >= REVOKE_MAX_ATTEMPTS) continue;
         if (deadlineAt !== null && Date.now() >= deadlineAt) break;
         enqueueRevoke(record, deadlineAt);
       }
       let active = 0;
       for (const record of [...registrations]) {
-        if (record.revokePromise !== null || record.queued) active += 1;
+        if (record.revokePromise !== null || record.rawPending > 0 || record.queued) active += 1;
       }
       if (active === 0) break;
       const remaining = deadlineAt === null ? REVOKE_ATTEMPT_TIMEOUT_MS : deadlineAt - Date.now();
@@ -562,6 +623,7 @@ export function createHostLink({
           revoked: false,
           dropped: false,
           queued: false,
+          rawPending: 0,
           revokePromise: null,
           cancelAttempt: null,
         };
@@ -955,9 +1017,10 @@ export function createHostLink({
     dispose() {
       if (disposePromise !== null) return disposePromise;
       closing = true;
-      revokeCloseDeadlineAt = Date.now() + CLOSE_REVOKE_BUDGET_MS;
       disposePromise = (async () => {
         while (activeCalls > 0) await new Promise((resolve) => idleWaiters.push(resolve));
+        // 注销预算从在途调用全部收尾之后才开始计时：晚完成的调用仍享有完整首次注销预算。
+        revokeCloseDeadlineAt = Date.now() + CLOSE_REVOKE_BUDGET_MS;
         await drainRevocations();
         if (spawnedChild !== null) {
           try { spawnedChild.unref(); } catch {}

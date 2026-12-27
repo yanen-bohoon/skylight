@@ -193,7 +193,14 @@ export function createHostClient({
       if (answer.status === STATUS_UNAUTHORIZED || answer.payload?.error?.code === 'host/unauthorized') {
         return { ok: true, alreadyGone: true };
       }
-      if (answer.payload?.ok === true) return { ok: true };
+      if (answer.payload?.ok === true) {
+        // 200 + ok:true 但明确 value.revoked=false 表示主机没有确认释放这把令牌，不能算成功；
+        // 无 value 的旧式替身回包保持兼容，契约实现必须显式给出 value.revoked。
+        if (answer.payload.value !== undefined && answer.payload.value?.revoked !== true) {
+          return { ok: false };
+        }
+        return { ok: true };
+      }
       return { ok: false };
     },
 
