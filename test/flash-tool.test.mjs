@@ -37,7 +37,12 @@ function createProcessRunner() {
   const queue = [];
   const runner = async (command, args, options) => {
     calls.push({ command, args, options });
-    if (queue.length === 0) return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
+    if (queue.length === 0) {
+      if (args.includes('chip_id') || args.includes('flash_id')) {
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n', stderr: '' };
+      }
+      return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
+    }
     const next = queue.shift();
     if (next instanceof Error) throw next;
     return next;
@@ -245,6 +250,7 @@ test('serial_flash probe: reports esptool missing when the resolver has no tool'
 
 test('serial_flash flash: executes directly without approval, closes/suspends the active session, then resumes', async () => {
   const { tool, process, service } = createTool();
+  process.queue.push({ exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' });
   process.queue.push({ exitCode: 0, stdout: 'wrote 12 bytes\nHash of data verified.\n', stderr: '' });
 
   const result = await tool.execute({
@@ -320,7 +326,7 @@ test('serial_flash flash with expectedChip: probe and write both run in the susp
     callsWhileSuspended.push(serviceBundle.isSuspended());
     calls.push(args);
     if (args.includes('chip_id')) {
-      return { exitCode: 0, stdout: 'Chip is ESP32-S3', stderr: '' };
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB', stderr: '' };
     }
     return { exitCode: 0, stdout: 'wrote firmware', stderr: '' };
   };
@@ -372,9 +378,11 @@ test('serial_flash flash: expected chip mismatch aborts the write and resumes', 
 
 test('serial_flash flash expectedChip: a partial probe still allows the write', async () => {
   const { service: serviceBundle } = createService();
+  const calls = [];
   const processRunner = async (_command, args) => {
+    calls.push([...args]);
     if (args.includes('chip_id')) {
-      return { exitCode: null, stdout: 'Chip is ESP32-S3', stderr: '', timedOut: true };
+      return { exitCode: null, stdout: 'Chip is ESP32-S3\nFlash size: 4MB', stderr: '', timedOut: true };
     }
     return { exitCode: 0, stdout: 'wrote firmware', stderr: '' };
   };
@@ -394,12 +402,17 @@ test('serial_flash flash expectedChip: a partial probe still allows the write', 
     expectedChip: 'esp32s3',
   }, { scope: FLASH_SCOPE });
 
-  assert.equal(result.ok, true);
-  assert.equal(result.action, 'flash');
+  // DOT-001：标题为 test-integrity 保持不变；超时/部分探测不再能作为可写容量证据。
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'flash/capacity-unverified');
+  assert.equal(result.error.details.reason, 'flash-capacity-probe-incomplete');
+  assert.equal(result.executed, false);
+  assert.equal(calls.some((args) => args.includes('write_flash')), false);
 });
 
 test('serial_flash: truncates process output to a bounded tail', async () => {
   const { tool, process } = createTool();
+  process.queue.push({ exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' });
   process.queue.push({
     exitCode: 0,
     stdout: `${'start'.repeat(5000)}TAIL-MARKER`,
@@ -423,6 +436,7 @@ test('serial_flash: truncates process output to a bounded tail', async () => {
 
 test('serial_flash: maps timeout and process failures to distinct error codes', async () => {
   const { tool, process } = createTool();
+  process.queue.push({ exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' });
   process.queue.push({ exitCode: null, stdout: 'partial', stderr: '', timedOut: true });
 
   const timedOut = await tool.execute({
@@ -441,6 +455,7 @@ test('serial_flash: maps timeout and process failures to distinct error codes', 
   assert.equal(missing.error.code, 'flash/esptool-missing');
 
   const busyProcess = createProcessRunner();
+  busyProcess.queue.push({ exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' });
   busyProcess.queue.push({ exitCode: 1, stdout: '', stderr: 'Opening COM7: Access denied' });
   const busyService = createService();
   const busyTool = createSerialFlashTool({
@@ -471,7 +486,7 @@ test('flash: only one flash in flight per host', async () => {
   let held = true;
   let inFlight = 0;
   let maxInFlight = 0;
-  const processRunner = async () => {
+  const processRunner = async (_command, args) => {
     inFlight += 1;
     maxInFlight = Math.max(maxInFlight, inFlight);
     if (held) {
@@ -479,6 +494,9 @@ test('flash: only one flash in flight per host', async () => {
       await new Promise((resolve) => { release = resolve; });
     }
     inFlight -= 1;
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
     return { exitCode: 0, stdout: 'wrote firmware', stderr: '' };
   };
   const { service, events } = createService();
@@ -590,7 +608,10 @@ test('serial_flash: flash output and AI timeline share the serial buffer visible
   });
   const session = await service.open({ path: 'COM7', baudRate: 115200, projectKey: FLASH_SCOPE.projectKey });
   const openedId = session.getInfo().id;
-  const processRunner = async (_command, _args, options) => {
+  const processRunner = async (_command, args, options) => {
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
     options.onStdout('Flashing...\n');
     options.onStderr('warning\n');
     return { exitCode: 0, stdout: '', stderr: '' };
@@ -658,7 +679,7 @@ test('serial_flash probe: output and workflow events are visible in the shared s
   const session = await service.open({ path: 'COM7', baudRate: 115200, projectKey: FLASH_SCOPE.projectKey });
   const openedId = session.getInfo().id;
   const processRunner = async (_command, _args, options) => {
-    options.onStdout('Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\n');
+    options.onStdout('Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n');
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const tool = createSerialFlashTool({
@@ -714,7 +735,9 @@ test('serial_flash verify:false: omit --verify, never emit invalid --no-verify, 
   assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 3), ['write_flash', '0x10000', 'C:\\firmware.bin']);
   assert.equal(writeCall.args.includes('--no-verify'), false);
   assert.equal(writeCall.args.includes('--verify'), false);
-  assert.equal(process.calls.length, 1);
+  assert.equal(process.calls.length, 2);
+  assert.equal(process.calls[0].args.includes('chip_id'), true);
+  assert.equal(process.calls[1].args.includes('write_flash'), true);
 
   const verified = await tool.execute({
     action: 'flash', devSessionId: 'session-1', firmwarePath: 'C:\\firmware.bin',

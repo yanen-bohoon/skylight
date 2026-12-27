@@ -170,7 +170,7 @@ async function createStack(t, {
       kill() { queueMicrotask(() => child.emit('close', null)); },
     });
     queueMicrotask(() => {
-      if (list.includes('chip_id')) child.stdout.emit('data', 'Chip is ESP32-S3\n');
+      if (list.includes('chip_id')) child.stdout.emit('data', 'Chip is ESP32-S3\nFlash size: 4MB\n');
       if (list.includes('write_flash')) child.stdout.emit('data', 'Wrote\nHash of data verified.\n');
       child.emit('close', 0);
     });
