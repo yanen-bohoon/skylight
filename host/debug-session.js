@@ -627,6 +627,7 @@ export class DebugSession {
   summary() {
     const command = this.#current !== null
       ? {
+        sequence: this.#current.sequence,
         operationId: this.#current.operationId,
         state: 'running',
         step: this.#current.step,

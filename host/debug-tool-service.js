@@ -338,7 +338,8 @@ export function createDebugToolService({
   const generationByTarget = new Map();
   const sourceTraces = new Map();
   let adapterSequence = 0;
-  let opening = null;
+  const openingByResource = new Map();
+  let haltLeaseSequence = 0;
   let sessionSequence = 0;
   let snapshotSequence = 0;
   let stopSequence = 0;
@@ -1095,7 +1096,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    *    `ctx.signal`（调用方取消）或 `session.cancel`/`close`（会话取消）到达适配器安全点。
    * 3. 保持只读性：本函数只传 method/params 给适配器，不引入隐式 halt/复位。
    */
-  let activeSessionCommands = 0;
+  // 只作为会话/在途租约的身份，不再作为服务级计数来判断单次暂停归属。
   async function executeSessionCommand(record, args, { allowDuringClosing = false } = {}) {
     const closing = closingProblem(record);
     if (closing !== null && !allowDuringClosing) return closing;
@@ -1119,14 +1120,28 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         details: { reason: lockProblem, sessionId: record.session.sessionId, expectedGeneration: record.generation },
       });
     }
-    activeSessionCommands += 1;
     const pending = record.session.execute(args);
+    // execute() 同步登记 #current 后才返回 Promise；这里读取同一命令序列号作为本会话租约身份。
+    const running = record.session.summary?.().command ?? null;
+    const lease = Object.freeze({
+      sessionId: record.session.sessionId,
+      deviceId: record.deviceId,
+      channelId: record.channelId ?? null,
+      generation: record.generation,
+      runId: record.runId,
+      operationId: running?.operationId ?? (typeof args?.operationId === 'string' ? args.operationId : null),
+      sequence: Number.isInteger(running?.sequence) ? running.sequence : null,
+      closing: allowDuringClosing === true,
+    });
     record.inFlight = pending;
+    record.inFlightLease = lease;
     try {
       return await pending;
     } finally {
-      activeSessionCommands -= 1;
-      if (record.inFlight === pending) record.inFlight = null;
+      if (record.inFlight === pending) {
+        record.inFlight = null;
+        record.inFlightLease = null;
+      }
     }
   }
 
@@ -2085,44 +2100,61 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
+  // 跨会话互斥只按物理资源（目标 deviceId / 探针 probeRef / probeSerial）：
+  // 同一物理目标不允许两个 OpenOCD；不同物理目标允许并发，互不阻塞。
+  function resourceKeysOf({ deviceId = null, probeRef = null, probeSerial = null, probeLocator = null }) {
+    const keys = [];
+    if (typeof deviceId === 'string' && deviceId !== '') keys.push(`device:${deviceId.toUpperCase()}`);
+    if (typeof probeRef === 'string' && probeRef !== '') keys.push(`probeRef:${probeRef}`);
+    if (typeof probeSerial === 'string' && probeSerial !== '') keys.push(`probeSerial:${probeSerial.toUpperCase()}`);
+    if (typeof probeLocator === 'string' && probeLocator !== '') keys.push(`probeLocator:${probeLocator}`);
+    return keys;
+  }
+
+  function activeResourceConflict(keys, ignoreToken = null) {
+    for (const record of sessions.values()) {
+      const recordKeys = new Set(resourceKeysOf(record));
+      if (keys.some((key) => recordKeys.has(key))) {
+        return { scope: 'session', sessionId: record.session.sessionId, closing: record.closing === true };
+      }
+    }
+    for (const pending of openingByResource.values()) {
+      if (pending === ignoreToken) continue;
+      if (keys.some((key) => pending.keys.has(key))) {
+        return { scope: 'open-in-flight', requestId: pending.requestId };
+      }
+    }
+    return null;
+  }
+
+  function busyPhysicalResource(conflict, keys) {
+    return debugEnvelopeError('busy', '同一物理目标/探针已有调试会话或在途 open；不同物理资源可并发', {
+      stage: 'preflight',
+      executed: false,
+      retryable: conflict?.scope === 'open-in-flight' || conflict?.closing === true,
+      reference: conflict?.sessionId ?? null,
+      details: { reason: conflict?.scope === 'open-in-flight' ? 'open-in-flight' : 'resource-in-use', resource: keys[0] ?? null },
+    });
+  }
+
   async function actionOpen(ctx, params, scope) {
     const problem = validateOpenParams(params);
     if (problem !== null) return problem;
     if (!active) return disabledFailure();
-    // 同设备/同探针锁必须在 adapter/spawn 之前：并发两个 open 都看到 sessions.size=0
-    // 时会各自建适配器，第二个 OpenOCD 就开了。opening 只保护 open 的构造阶段。
-    if (opening !== null) {
-      return debugEnvelopeError('busy', '已有 open 在途；同设备/同探针不能并发启动第二个 OpenOCD', {
-        stage: 'preflight',
-        retryable: true,
-        details: { reason: 'open-in-flight', requestId: opening.requestId },
-      });
-    }
-    opening = { requestId: params.requestId, at: now() };
-    try {
-      // 同一 requestId 的重试要拿到原结果（包括原 sessionId）；真正的新请求在
-      // openSession 里再判会话上限。
-      return await idempotent({
-        ctx,
-        projectKey: scope.projectKey,
-        targetKey: `device:${textOf(params.deviceRef) ?? 'unknown'}:probe:${textOf(params.probeRef) ?? 'unknown'}`,
-        requestId: params.requestId,
-        action: DEBUG_TOOL_ACTIONS.debug_session,
-        params: { action: 'open', ...params },
-        run: () => openSession(ctx, params, scope),
-      });
-    } finally {
-      opening = null;
-    }
+    // 幂等缓存必须在物理资源互斥之前命中：同一 requestId 重试拿回原会话，不同 requestId
+    // 的并发 open 在 openSession 入口同步按物理资源（目标/探针）互斥。
+    return await idempotent({
+      ctx,
+      projectKey: scope.projectKey,
+      targetKey: `device:${textOf(params.deviceRef) ?? 'unknown'}:probe:${textOf(params.probeRef) ?? 'unknown'}`,
+      requestId: params.requestId,
+      action: DEBUG_TOOL_ACTIONS.debug_session,
+      params: { action: 'open', ...params },
+      run: () => openSession(ctx, params, scope),
+    });
   }
 
   async function openSession(ctx, params, scope) {
-    if (sessions.size > 0) {
-      return debugEnvelopeError('busy', '已有活跃调试会话；一个 Host 同时只开一个探针会话', {
-        stage: 'preflight',
-        details: { reason: 'session-limit', maxSessions: DEBUG_LIMITS.maxSessions },
-      });
-    }
     const target = parseDeviceRefOf(params.deviceRef);
     if (target === null) {
       return debugEnvelopeError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
@@ -2130,6 +2162,23 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
     }
+    // 同步占位物理资源（目标 deviceId / 探针 probeRef）：同一资源第二个 open（含并发）在
+    // spawn 前被拒绝；不同物理资源可同时持有，互不阻塞。锁在 openSession 结束（成功登记或失败）释放。
+    const initialKeys = resourceKeysOf({ deviceId: target.deviceId, probeRef: textOf(params.probeRef) });
+    const initialConflict = activeResourceConflict(initialKeys);
+    if (initialConflict !== null) return busyPhysicalResource(initialConflict, initialKeys);
+    const openToken = { requestId: params.requestId, keys: new Set(initialKeys), at: now() };
+    for (const key of initialKeys) openingByResource.set(key, openToken);
+    try {
+      return await openSessionReserved(ctx, params, scope, target, openToken);
+    } finally {
+      for (const key of openToken.keys) {
+        if (openingByResource.get(key) === openToken) openingByResource.delete(key);
+      }
+    }
+  }
+
+  async function openSessionReserved(ctx, params, scope, target, openToken) {
     const authorizeConnect = () => requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_session,
       action: 'connect', deviceId: target.deviceId, impact: 'control',
@@ -2145,6 +2194,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return probeBinding.failure;
     }
     const probe = probeBinding.binding;
+    // 枚举解析后拿到真实探针 serial/locator，再按完整物理资源键二次核验互斥，并把这些键并入本 open 锁。
+    const fullKeys = resourceKeysOf({
+      deviceId: target.deviceId, probeRef: probe.probeRef, probeSerial: probe.mac, probeLocator: probe.locator,
+    });
+    const conflict = activeResourceConflict(fullKeys, openToken);
+    if (conflict !== null) return busyPhysicalResource(conflict, fullKeys);
+    if (openToken !== null) {
+      for (const key of fullKeys) {
+        openToken.keys.add(key);
+        if (!openingByResource.has(key)) openingByResource.set(key, openToken);
+      }
+    }
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
     const auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
@@ -2332,6 +2393,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       closePromise: null,
       closeOutcome: null,
       inFlight: null,
+      inFlightLease: null,
+      haltLease: null,
       openedAt: now(),
       observedAt: now(),
       evidence,
@@ -3716,6 +3779,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     let ownedHalt = null;
     // DOT-004：发 halt 前即记录原运行态与本次在途指令；撤权/到期后仍可仅据此核对归属。
     let haltAttempt = null;
+    const leaseToken = Object.freeze({ id: ++haltLeaseSequence, sessionId: record.session.sessionId });
     const authorizer = ctx?.controlAuthorizer ?? ctx?.controlPolicy?.authorizer ?? null;
     const subject = { scope, record: ctx.clientRecord, clientId: ctx.clientId, deviceId: record.deviceId };
     const registerOwnedHalt = () => {
@@ -3728,25 +3792,48 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const beginHalt = (info = {}) => {
       if (haltAttempt !== null) return false;
       haltAttempt = Object.freeze({
+        leaseToken,
         operationId,
         sessionId: record.session.sessionId,
         deviceId: record.deviceId,
+        channelId: record.channelId ?? null,
         generation: record.generation,
         runId: record.runId,
+        initialStopId,
         core: Number.isInteger(info?.core) ? info.core : 0,
         before: typeof info?.before === 'string' ? info.before : 'running',
+        lease: record.inFlightLease ?? null,
         at: now(),
       });
+      if (record.haltLease === null || record.haltLease === undefined) record.haltLease = leaseToken;
       return true;
     };
+    // 归属判定完全基于本会话/本次操作/通道代次/目标核/租约/run/stop，
+    // 绝不依赖跨会话全局在途命令计数：其他独立会话并发执行不影响本会话的恢复义务。
     const ownedHaltStillOwned = () => {
       if (haltAttempt === null || ownedHalt === null || haltedByUs !== true) return false;
       if (record.session.sessionId !== haltAttempt.sessionId || record.deviceId !== haltAttempt.deviceId) return false;
+      if ((record.channelId ?? null) !== haltAttempt.channelId) return false;
       if (record.generation !== haltAttempt.generation || record.runId !== haltAttempt.runId) return false;
       if (haltAttempt.core !== 0) return false;
       if (record.closing === true || record.session.state !== 'open') return false;
-      // 独占权：仍是本次 capture 唯一在途命令，没有关闭/接管命令插入。
-      if (activeSessionCommands !== 1 || record.inFlight === null) return false;
+      if ((record.stop?.stopId ?? null) !== haltAttempt.initialStopId) return false;
+      if (registryIdentityProblem(record) !== null) return false;
+      if (sessions.get(record.session.sessionId) !== record) return false;
+      // 本会话内仍必须是本次 capture 在独占执行，没有插入关闭/接管/其他命令。
+      const lease = record.inFlightLease;
+      if (record.inFlight === null || lease === null || lease === undefined) return false;
+      if (lease.sessionId !== haltAttempt.sessionId || lease.deviceId !== haltAttempt.deviceId
+        || lease.channelId !== haltAttempt.channelId || lease.generation !== haltAttempt.generation
+        || lease.runId !== haltAttempt.runId || lease.operationId !== haltAttempt.operationId
+        || lease.closing === true) return false;
+      if (haltAttempt.lease !== null && lease !== haltAttempt.lease) return false;
+      if (haltAttempt.lease !== null && (lease.sequence === null || haltAttempt.lease.sequence === null)) return false;
+      const currentCommand = record.session.summary?.().command ?? null;
+      if (currentCommand === null || currentCommand.state !== 'running') return false;
+      if (currentCommand.operationId !== haltAttempt.operationId) return false;
+      if (haltAttempt.lease?.sequence !== undefined && currentCommand.sequence !== haltAttempt.lease.sequence) return false;
+      if (record.haltLease !== null && record.haltLease !== leaseToken) return false;
       return typeof authorizer?.hasOwnedHalt === 'function' && authorizer.hasOwnedHalt(subject);
     };
     const canCapture = () => {
@@ -3839,6 +3926,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       signal: ctx?.signal ?? null,
       timeoutMs: maxPauseMs + requestTimeoutMs,
     });
+    if (record.haltLease === leaseToken) record.haltLease = null;
     const details = isPlainObject(reply?.error?.details) ? reply.error.details : {};
     const value = isPlainObject(reply?.value) ? reply.value : {};
     const captured = isPlainObject(details.capture) ? details.capture : (isPlainObject(value.capture) ? value.capture : null);
@@ -6079,7 +6167,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return {
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
-      opening: opening !== null,
+      opening: openingByResource.size > 0,
       sessions: sessions.size,
       closedSessions: closedSessions.size,
       snapshots: snapshots.size,
@@ -6107,7 +6195,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       requests: requestCache.size,
       // N5：所有经 DebugSession 的在途请求（含 state 刷新与 run 前 state/targets 复核）统一可观测；
       // close 清理自身的断点/观察点移除也算在内，close 完成后应回到 0。
-      inFlightSessionCommands: activeSessionCommands,
+      inFlightSessionCommands: [...sessions.values()].filter((record) => record.inFlight !== null).length,
       ledgerEntries: ledgerEntries.size,
       ledgerPersistError: ledgerPersistError === null ? null : { ...ledgerPersistError },
       ledgerLoadError: ledgerLoadError === null ? null : { ...ledgerLoadError },

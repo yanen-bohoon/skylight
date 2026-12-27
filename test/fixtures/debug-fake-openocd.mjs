@@ -494,6 +494,21 @@ async function executeCommand(inner) {
   }
   if (inner.startsWith('reg ')) {
     if (!cpu0 || !halted) return { ok: false, error: 'Target not examined yet' };
+    // 在指定文件门闩等待（用于两个真实调试会话交错测试中的确定性并发窗口）。
+    const regReady = process.env.FAKE_REG_READY_FILE;
+    const regRelease = process.env.FAKE_REG_RELEASE_FILE;
+    if (typeof process.env.FAKE_REG_ENABLE_FILE === 'string' && existsSync(process.env.FAKE_REG_ENABLE_FILE) && typeof regReady === 'string' && regReady !== '' && typeof regRelease === 'string' && regRelease !== '' && !existsSync(regReady)) {
+      writeFileSync(regReady, String(Date.now()));
+      const until = Date.now() + 8000;
+      while (!existsSync(regRelease) && Date.now() < until) await sleep(5);
+    }
+    const extStopFile = process.env.FAKE_EXT_STOP_FILE;
+    if (!injected && typeof extStopFile === 'string' && extStopFile !== '' && existsSync(extStopFile)) {
+      injected = true;
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+    }
     if (!injected && mode === 'reset-during-capture' && inner === 'reg ps') {
       injected = true;
       halted = true;

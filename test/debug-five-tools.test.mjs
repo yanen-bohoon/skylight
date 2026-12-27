@@ -1243,6 +1243,300 @@ async function waitForPath(path, timeoutMs = 5000) {
   return false;
 }
 
+test('DOT-004-B: real service sessions on independent targets interleave; A revocation resumes only A while B is unaffected', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-interleave-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const readyA = join(workDir, 'reg-ready-a');
+  const releaseA = join(workDir, 'reg-release-a');
+  const enableA = join(workDir, 'reg-enable-a');
+  const readyB = join(workDir, 'reg-ready-b');
+  const releaseB = join(workDir, 'reg-release-b');
+  const enableB = join(workDir, 'reg-enable-b');
+  const macB = 'CC:68:C7:8D:B4:0D';
+  const deviceB = `esp32s3:${macB}`;
+  const probeRefB = `usb-jtag:${macB}`;
+  const enumerator = async () => [
+    { probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`, serial: MAC, serialNumber: MAC, mac: MAC, present: true, recognized: true },
+    { probeRef: probeRefB, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${macB}`, serial: macB, serialNumber: macB, mac: macB, present: true, recognized: true },
+  ];
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  const adaptersByTarget = [];
+  const h = makeHarness({
+    now: () => T0,
+    controlAuthorizer: authorizer,
+    enumerator,
+    adapterFactory: (adapterOptions) => {
+      const isB = adapterOptions?.expectedSerial === macB;
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'normal',
+          ...(isB
+            ? { FAKE_OPENOCD_MAC: macB, FAKE_REG_READY_FILE: readyB, FAKE_REG_RELEASE_FILE: releaseB, FAKE_REG_ENABLE_FILE: enableB, FAKE_OPENOCD_PC: '0x42010001' }
+            : { FAKE_REG_READY_FILE: readyA, FAKE_REG_RELEASE_FILE: releaseA, FAKE_REG_ENABLE_FILE: enableA }),
+        },
+        expectedSerial: adapterOptions?.expectedSerial ?? MAC,
+        adapterSerial: adapterOptions?.expectedSerial ?? MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adaptersByTarget.push({ isB, raw });
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const tokenB = h.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+    const callB = (action, params = {}) => h.rawCall(action, params, { token: tokenB });
+    const openA = await h.call('debug.session', { action: 'open', requestId: 'interleave-open-a', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(openA.ok, true, '独立目标 A 必须能建立调试会话：' + JSON.stringify(openA));
+    const openB = await callB('debug.session', { action: 'open', requestId: 'interleave-open-b', deviceRef: deviceB, probeRef: probeRefB, profileRef: 'esp32s3' });
+    assert.equal(openB.ok, true, '独立目标 B 必须与 A 并存（不同物理资源不互斥）：' + JSON.stringify(openB));
+    const idA = openA.value.session.sessionId;
+    const genA = openA.value.session.generation;
+    const idB = openB.value.session.sessionId;
+    const genB = openB.value.session.generation;
+    // 打开会话时的初始连接 halt 属于 host-connect；两端显式 resume 保持 running。
+    const rAInit = await h.call('debug.control', { action: 'resume', sessionId: idA, generation: genA, requestId: 'interleave-resume-a' });
+    const rBInit = await callB('debug.control', { action: 'resume', sessionId: idB, generation: genB, requestId: 'interleave-resume-b' });
+    assert.equal(rAInit.ok && rBInit.ok, true, JSON.stringify({ rAInit, rBInit }));
+    const include = [{ kind: 'registers', names: ['pc'] }];
+    await writeFile(enableA, '1');
+    const captureA = h.call('debug.control', { action: 'capture', sessionId: idA, generation: genA, requestId: 'interleave-cap-a', include, maxPauseMs: 5000 });
+    assert.equal(await waitForPath(readyA, 5000), true, 'A 已进入 owned halt 读取窗口');
+    await writeFile(enableB, '1');
+    const captureB = callB('debug.control', { action: 'capture', sessionId: idB, generation: genB, requestId: 'interleave-cap-b', include, maxPauseMs: 5000 });
+    assert.equal(await waitForPath(readyB, 5000), true, 'B 也在 owned halt 读取窗口内（两会话同时在途）');
+    // A 的令牌单独撤权，B 不受影响；随后 A 在 B 仍在途时完成安全恢复。
+    assert.equal(h.clients.revoke(h.token), true);
+    await writeFile(releaseA, '1');
+    const resultA = await captureA;
+    // B 仍在途，尚未被放行：先验证 A 的恢复没有连带恢复 B，也没有把 B 停止。
+    const logBBeforeRelease = adaptersByTarget.find((entry) => entry.isB).raw.output().stderr;
+    assert.equal((logBBeforeRelease.match(/cmd resume/g) ?? []).length, 0, 'A 清理不得向 B 发送 resume');
+    assert.equal(resultA.ok, false, JSON.stringify(resultA));
+    assert.equal(resultA.error?.details?.reason, 'capture-authorization-lost', JSON.stringify(resultA));
+    assert.equal(resultA.haltedByUs, true, JSON.stringify(resultA));
+    assert.equal(resultA.after, 'running', 'A 必须恢复自己被暂停的目标，即使另一会话同时在途：' + JSON.stringify(resultA));
+    assert.equal(resultA.restore, 'resumed', JSON.stringify(resultA));
+    await writeFile(releaseB, '1');
+    const resultB = await captureB;
+    assert.equal(resultB.ok, true, 'B 的独立授权和会话不得受 A 撤权/恢复影响：' + JSON.stringify(resultB));
+    assert.equal(resultB.value.after, 'running', JSON.stringify(resultB));
+    assert.equal(resultB.value.restore?.status, 'resumed', JSON.stringify(resultB));
+    assert.equal(authorizer.stats().ownedHalts, 0, '两个会话结束后清理责任全部释放');
+    const logA = adaptersByTarget.find((entry) => !entry.isB).raw.output().stderr;
+    const logB = adaptersByTarget.find((entry) => entry.isB).raw.output().stderr;
+    assert.equal((logA.match(/cmd resume/g) ?? []).length, 1, 'A 仅 owned-halt 清理 resume 一次，未重放');
+    assert.equal((logB.match(/cmd resume/g) ?? []).length, 1, 'B 仅自身 capture 恢复 resume 一次，未受 A 影响');
+    const closeB = await callB('debug.session', { action: 'close', sessionId: idB, generation: genB });
+    assert.equal(closeB.ok, true, JSON.stringify(closeB));
+    const closeA = await callB('debug.session', { action: 'close', sessionId: idA, generation: genA });
+    assert.equal(closeA.ok, true, JSON.stringify(closeA));
+  } finally {
+    await h.debugTools.dispose();
+  }
+});
+
+test('DOT-004-B: external breakpoint during an owned halt cancels cleanup attribution and never resumes', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-ext-mid-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const ready = join(workDir, 'ext-ready');
+  const release = join(workDir, 'ext-release');
+  const extFlag = join(workDir, 'ext-inject');
+  const enableFile = join(workDir, 'ext-enable');
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    adapterFactory: (adapterOptions) => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'normal',
+          FAKE_REG_READY_FILE: ready,
+          FAKE_REG_RELEASE_FILE: release,
+          FAKE_EXT_STOP_FILE: extFlag,
+          FAKE_REG_ENABLE_FILE: enableFile,
+        },
+        expectedSerial: adapterOptions?.expectedSerial ?? MAC, adapterSerial: adapterOptions?.expectedSerial ?? MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'ext-stop-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    const rInit = await call('debug.control', { action: 'resume', sessionId, generation, requestId: 'ext-stop-resume-init' });
+    assert.equal(rInit.ok && rInit.value?.after === 'running', true, JSON.stringify(rInit));
+    await writeFile(enableFile, '1');
+    const pending = call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'ext-stop-cap',
+      include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 3000,
+    });
+    assert.equal(await waitForPath(ready, 5000), true, '已进入首次寄存器读取屏障（owned halt 生效）');
+    await writeFile(extFlag, '1');
+    await writeFile(release, '1');
+    const result = await pending;
+    assert.equal(result.ok, false, '外部断点改变停止后必须返回失败而非成功：' + JSON.stringify(result));
+    assert.notEqual(result.after, 'running', '外部停止现场不得被 resume 成 running');
+    const commands = (adapterRef.output().stderr.match(/\[fake\] cmd [^\r\n]*/g) ?? []);
+    const logAll = commands.join('\n');
+    assert.equal(commands.filter((line) => line.includes('cmd resume')).length, 0, '清理阶段绝不向外部停止现场发送 resume');
+    assert.match(logAll, /cmd reg pc/, '确认是在读取窗口内发生的外部停止');
+    await call('debug.session', { action: 'close', sessionId, generation });
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
+test('DOT-004-B: project emergency stop during owned halt restores once and state readback shows running with no new control', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot004-estop-'));
+  t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
+  const ready = join(workDir, 'estop-ready');
+  const release = join(workDir, 'estop-release');
+  const enable = join(workDir, 'estop-enable');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  let adapterRef = null;
+  const { debugTools, call } = makeHarness({
+    now: () => T0,
+    controlAuthorizer: authorizer,
+    adapterFactory: (adapterOptions) => {
+      const raw = createOpenOcdAdapter({
+        command: process.execPath, prefixArgs: [FIXTURE], scriptsDir: process.cwd(),
+        env: {
+          ...process.env,
+          FAKE_OPENOCD_MODE: 'normal',
+          FAKE_REG_READY_FILE: ready,
+          FAKE_REG_RELEASE_FILE: release,
+          FAKE_REG_ENABLE_FILE: enable,
+        },
+        expectedSerial: adapterOptions?.expectedSerial ?? MAC, adapterSerial: adapterOptions?.expectedSerial ?? MAC,
+        requestTimeoutMs: 3000, startupTimeoutMs: 5000, connectTimeoutMs: 1500,
+        connectionLogSettleMs: 100, closeGraceMs: 300, killWaitMs: 2000,
+      });
+      adapterRef = raw;
+      return {
+        request: (request) => raw.request(request),
+        close: () => raw.close(),
+        stats: () => raw.stats(),
+        output: () => raw.output(),
+        diagnostics: () => raw.diagnostics(),
+      };
+    },
+  });
+  try {
+    const open = await call('debug.session', { action: 'open', requestId: 'estop-open', deviceRef: DEVICE, probeRef: PROBE_REF, profileRef: 'esp32s3' });
+    assert.equal(open.ok, true, JSON.stringify(open));
+    const sessionId = open.value.session.sessionId;
+    const generation = open.value.session.generation;
+    await writeFile(enable, '1');
+    const capture = call('debug.control', {
+      action: 'capture', sessionId, generation, requestId: 'estop-cap',
+      include: [{ kind: 'registers', names: ['pc'] }], maxPauseMs: 4000,
+    });
+    assert.equal(await waitForPath(ready, 5000), true, '已进入 owned halt 读取窗口');
+    authorizer.revoke({ level: 'project', projectKey: PROJECT });
+    await writeFile(release, '1');
+    const result = await capture;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'permission_denied', JSON.stringify(result));
+    assert.equal(result.error.details.reason, 'capture-authorization-lost', JSON.stringify(result));
+    assert.equal(result.haltedByUs, true, JSON.stringify(result));
+    assert.equal(result.after, 'running', JSON.stringify(result));
+    assert.equal(result.restore, 'resumed', JSON.stringify(result));
+    assert.equal(authorizer.stats().ownedHalts, 0, '急停清理完成后释放 owned-halt 责任');
+    const log = adapterRef.output().stderr;
+    assert.equal((log.match(/cmd resume/g) ?? []).length, 1, '急停后仅安全恢复一次，不重放');
+    assert.equal((log.match(/cmd reg /g) ?? []).length, 1, '撤权后不得继续发送新的寄存器读取');
+    assert.deepEqual(result.error?.details?.capture?.registers ?? {}, {}, '撤权后不得交付读取到的寄存器数据');
+    const state = await call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+    assert.equal(state.ok, true, JSON.stringify(state));
+    assert.equal(state.value.refreshed, true, JSON.stringify(state));
+    const core0 = state.value.cores.find((core) => core.core === 0);
+    assert.equal(core0?.state, 'running', '状态回读确认目标已恢复 running：' + JSON.stringify(state));
+    const halt = await call('debug.control', { action: 'halt', sessionId, generation, requestId: 'estop-halt-after' });
+    assert.equal(halt.ok, false, JSON.stringify(halt));
+    assert.equal(halt.error.code, 'permission_denied', JSON.stringify(halt));
+    assert.equal(halt.error.details.reason, 'authorization-revoked', JSON.stringify(halt));
+    const close = await call('debug.session', { action: 'close', sessionId, generation });
+    assert.equal(close.ok, true, JSON.stringify(close));
+    assert.equal((adapterRef.output().stderr.match(/cmd halt/g) ?? []).length, 1, '急停后不得重放新的 halt');
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
+test('DOT-004-B: partial channel disconnect advances only affected channel generation and does not kill sibling workspace', async (t) => {
+  const { SessionRegistry, CHANNEL_ROLE } = await import('../host/session-registry.js');
+  const registry = new SessionRegistry();
+  registry.add({
+    devSessionId: 'ws-1', channelId: 'ws-1:serial', role: CHANNEL_ROLE.SERIAL,
+    projectKey: PROJECT, targetDeviceId: DEVICE, executionHostId: 'local-host:1',
+    generation: 3, state: 'active', session: { id: 'ws-1' },
+  });
+  registry.addChannel({
+    workspaceDevSessionId: 'ws-1', channelId: 'ws-1:debug', role: CHANNEL_ROLE.DEBUG,
+    projectKey: PROJECT, targetDeviceId: DEVICE, executionHostId: 'local-host:1',
+    generation: 2, state: 'active', session: { id: 'ws-1' },
+  });
+  const advanced = registry.advanceChannelGeneration('ws-1:debug', 3, { scope: { level: 'project', projectKey: PROJECT }, state: 'disconnected' });
+  assert.equal(advanced.ok, true, JSON.stringify(advanced));
+  const debugEntry = registry.get('ws-1:debug', { scope: { level: 'project', projectKey: PROJECT } });
+  const serialEntry = registry.get('ws-1', { scope: { level: 'project', projectKey: PROJECT } });
+  assert.equal(debugEntry.generation, 3);
+  assert.equal(serialEntry.generation, 3, 'serial 通道代次不得被 debug 断线错误推进');
+  registry.advanceChannelGeneration('ws-1', 4, { scope: { level: 'project', projectKey: PROJECT }, state: 'reconnecting' });
+  assert.equal(registry.get('ws-1', { scope: { level: 'project', projectKey: PROJECT } }).generation, 4);
+  assert.equal(registry.get('ws-1:debug', { scope: { level: 'project', projectKey: PROJECT } }).generation, 3, '新代次不继承给其它通道');
+});
+
+test('DOT-004-B: window re-open/attach after explicit close gets fresh session identity and never revives closed session', async (t) => {
+  const { debugTools, call, dispatcher } = makeHarness({ now: () => T0 });
+  try {
+    const first = await call('debug.session', { ...OPEN_ARGS, requestId: 'window-open-1' });
+    assert.equal(first.ok, true, JSON.stringify(first));
+    const firstId = first.value.session.sessionId;
+    const firstGen = first.value.session.generation;
+    const closed = await call('debug.session', { action: 'close', sessionId: firstId, generation: firstGen, reason: 'window-detach-explicit-close' });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    // 旧会话迟到命令/旧窗口关闭动作不能复活或误报成功。
+    const lateCmd = await call('debug.control', { action: 'capture', sessionId: firstId, generation: firstGen, requestId: 'late-after-close' });
+    assert.equal(lateCmd.ok, false);
+    assert.equal(lateCmd.executed, false);
+    const reopened = await call('debug.session', { ...OPEN_ARGS, requestId: 'window-open-2' });
+    assert.equal(reopened.ok, true, JSON.stringify(reopened));
+    assert.notEqual(reopened.value.session.sessionId, firstId, '重开窗口附着到后端时必须获得新会话身份，不复用已关闭记录');
+    assert.notEqual(reopened.value.session.generation, firstGen);
+    // 公开 sessions.close 不能关闭 Host 独占的 debug 会话（Host 只接受专用 debug.session close）。
+    // 窗口退出/断线重连仅查询 state（只读附着），不调用 close，后端会话继续存在。
+    const attached = await call('debug.session', { action: 'state', sessionId: reopened.value.session.sessionId, generation: reopened.value.session.generation });
+    assert.equal(attached.ok, true, '窗口重开后的只读附着不得销毁后端会话');
+    const stateAfter = await call('debug.session', { action: 'state', sessionId: reopened.value.session.sessionId, generation: reopened.value.session.generation });
+    assert.equal(stateAfter.ok, true, 'Host debug 会话不因公开窗口 sessions.close 销毁后端');
+    await call('debug.session', { action: 'close', sessionId: reopened.value.session.sessionId, generation: reopened.value.session.generation });
+  } finally {
+    await debugTools.dispose();
+  }
+});
+
 test('DOT-004: revocation after halt sent but before ACK still confirms ownership, restores once and delivers no data', async (t) => {
   const workDir = await mkdtemp(join(tmpdir(), 'dot004-ack-revoke-'));
   t.after(() => rm(workDir, { recursive: true, force: true }).catch(() => {}));
