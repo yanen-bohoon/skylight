@@ -409,6 +409,41 @@ test('D4 适配器：关闭不配合 shutdown 的工具仍有界回收；进程�
   await until(() => !pidAlive(otherOpen.value.pid), 'other pid gone');
 });
 
+test('D4 适配器：优雅退出后 Job 活跃计数瞬时滞留不得误走强杀/误报关闭超时', async () => {
+  // 回归：Windows Job Object 在根进程刚退出时 ActiveProcesses 可能短暂仍返回 1。
+  // 旧实现据此直接进入 forceKill（Windows 还会对已退出 pid spawn taskkill /T /F），
+  // 高负载下 taskkill 启动耗时会拖过上层 500ms close 预算，日志表现为
+  // inFlightDrained/runClosed=true 但 adapterClosed=false（close-timeout）。
+  let activeChecks = 0;
+  let terminated = 0;
+  const tree = {
+    async createForPid() { return { ok: true, active: true }; },
+    async activeProcesses() {
+      activeChecks += 1;
+      return activeChecks === 1 ? 1 : 0;
+    },
+    async terminate() { terminated += 1; return true; },
+    async disposeHandle() {},
+    async isPidAlive() { return false; },
+    stats() {
+      return { jobActive: false, jobAssignedRootPid: null, jobHandleOpen: false, jobLastError: null };
+    },
+  };
+  // 放大退出宽限/启动期限，避免高负载机器把夹具自身拖到超时而干扰“瞬时滞留”回归。
+  const adapter = adapterFor('normal', {
+    closeGraceMs: 5_000,
+    startupTimeoutMs: 20_000,
+    processTreeFactory: () => tree,
+  });
+  const opened = await adapter.request({ id: 'open-job-lag', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.ok(activeChecks >= 2, '必须先复核 Job 活跃计数再决定是否强杀');
+  assert.equal(adapter.stats().kills, 0, '根进程已优雅退出时瞬时滞留不得计入强杀');
+  assert.equal(terminated, 0, '瞬时滞留不是真实残留进程，不得 terminate Job');
+});
+
 test('五工具共享 DebugSession.execute：capture 在途 close 取消、cancel 两次幂等、关闭后归零', async () => {
   const adapter = adapterFor('hang-resume');
   const session = createDebugSession({
