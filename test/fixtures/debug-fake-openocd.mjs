@@ -10,7 +10,7 @@
  * 模式由 `FAKE_OPENOCD_MODE` 选择（默认 normal）：
  *   normal / port-before-examine / late-connection-logs / slow / bind-fail /
  *   exit-before-port / no-port / no-examine / no-serial / no-connect-halt /
- *   version-mismatch / crash-on-open / hang-halt / late-halt / halt-error /
+ *   version-mismatch / crash-on-open / hang-halt / late-halt / halt-barrier / halt-error /
  *   reg-error / malformed-reg / oversize / no-shutdown / child /
  *   race-probe / race-probe-default / split-race-probe / split-race-out-of-order /
  *   split-race-conflict / split-race-missing / split-race-watchpoint / split-race-fault /
@@ -21,10 +21,12 @@
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1、
- *          FAKE_SETTLE_FAIL_MS（crash-during-settle/link-drop-settle 在 targets 后多少 ms 触发，默认 100）。
+ *          FAKE_SETTLE_FAIL_MS（crash-during-settle/link-drop-settle 在 targets 后多少 ms 触发，默认 100）、
+ *          FAKE_HALT_READY_FILE / FAKE_HALT_RELEASE_FILE / FAKE_HALT_BARRIER_EXTERNAL（halt-barrier 确定性屏障）。
  */
 
 import { spawn } from 'node:child_process';
+import { existsSync, writeFileSync } from 'node:fs';
 import net from 'node:net';
 
 const mode = process.env.FAKE_OPENOCD_MODE ?? 'normal';
@@ -115,7 +117,7 @@ function scheduleExamination() {
   }, examDelayMs);
 }
 
-let halted = false;
+let halted = mode === 'initially-halted';
 let targetsCalls = 0;
 const targetsDelayFrom = Math.max(1, Number(process.env.FAKE_TARGETS_DELAY_FROM ?? 1) || 1);
 const targetsDelayMs = Number(process.env.FAKE_TARGETS_DELAY_MS ?? 0) || 0;
@@ -279,6 +281,24 @@ async function executeCommand(inner) {
     if (mode === 'hang-halt') return new Promise(() => {});
     if (mode === 'halt-error') return { ok: false, error: 'Target not examined yet' };
     if (mode === 'late-halt') await sleep(lateMs);
+    if (mode === 'halt-barrier') {
+      // 确定性屏障：halt 已被假 OpenOCD 收到但 ACK 尚未返回，测试可在此期间撤权/推进 TTL。
+      const readyFile = process.env.FAKE_HALT_READY_FILE;
+      const releaseFile = process.env.FAKE_HALT_RELEASE_FILE;
+      if (typeof readyFile === 'string' && readyFile !== '') writeFileSync(readyFile, String(Date.now()));
+      if (typeof releaseFile === 'string' && releaseFile !== '') {
+        const waitDeadline = Date.now() + 15000;
+        while (!existsSync(releaseFile) && Date.now() < waitDeadline) await sleep(5);
+      }
+      if (process.env.FAKE_HALT_BARRIER_EXTERNAL === '1') {
+        // 外部断点在 halt 在途期间接管停止：不得认领为本次 owned halt。
+        halted = true;
+        pcValue = externalPc;
+        say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+        await sleep(15);
+        return { ok: true, value: '' };
+      }
+    }
     if (mode === 'race-probe') {
       // 外部断点在本次 halt 处理前抢先停止：只记录外部停止原因，不记录本次 debug-request。
       halted = true;
@@ -394,6 +414,10 @@ async function executeCommand(inner) {
   }
   if (inner === 'resume') {
     if (!cpu0) return { ok: false, error: '' };
+    if (mode === 'initially-halted') {
+      say('Info : UNEXPECTED_RESUME_IN_INITIALLY_HALTED');
+      return { ok: false, error: 'unexpected resume in initially-halted mode' };
+    }
     if (mode === 'hang-resume') return new Promise(() => {});
     if (mode === 'bp-hit' && breakpoints.size > 0) {
       halted = true;
@@ -470,6 +494,21 @@ async function executeCommand(inner) {
   }
   if (inner.startsWith('reg ')) {
     if (!cpu0 || !halted) return { ok: false, error: 'Target not examined yet' };
+    // 在指定文件门闩等待（用于两个真实调试会话交错测试中的确定性并发窗口）。
+    const regReady = process.env.FAKE_REG_READY_FILE;
+    const regRelease = process.env.FAKE_REG_RELEASE_FILE;
+    if (typeof process.env.FAKE_REG_ENABLE_FILE === 'string' && existsSync(process.env.FAKE_REG_ENABLE_FILE) && typeof regReady === 'string' && regReady !== '' && typeof regRelease === 'string' && regRelease !== '' && !existsSync(regReady)) {
+      writeFileSync(regReady, String(Date.now()));
+      const until = Date.now() + 8000;
+      while (!existsSync(regRelease) && Date.now() < until) await sleep(5);
+    }
+    const extStopFile = process.env.FAKE_EXT_STOP_FILE;
+    if (!injected && typeof extStopFile === 'string' && extStopFile !== '' && existsSync(extStopFile)) {
+      injected = true;
+      halted = true;
+      pcValue = externalPc;
+      say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+    }
     if (!injected && mode === 'reset-during-capture' && inner === 'reg ps') {
       injected = true;
       halted = true;

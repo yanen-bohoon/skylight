@@ -539,6 +539,7 @@ function createSecretStore({ dir, fileSystem }) {
  *   audit: object,
  *   hostAudit: object,
  *   projects: object,
+ *   deviceClaims: object,
  *   secrets: object,
  * }}
  */
@@ -568,6 +569,8 @@ export function createSshStorage({
     // 第三阶段跨周期证据（DeviceTimeline）：同目录、独立文件，Host 重启后可读。
     deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json', { p5SwitchAware: true }),
     projects: documentAt('projects', 'projects.json'),
+    // PR #9：首次连接认领的持久归属（不参与授权判定）。
+    deviceClaims: documentAt('deviceClaims', 'device-claims.json'),
     secrets: secretStore ?? createSecretStore({ dir, fileSystem }),
   };
 }

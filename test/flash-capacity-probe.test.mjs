@@ -9,7 +9,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import * as flashToolModule from '../host/flash-tool.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { parseBinaryPartitionTable } from '../host/firmware-image.js';
 
 const SCOPE = Object.freeze({ level: 'project', projectKey: 'proj-item196' });
@@ -209,7 +209,7 @@ function createService({ onIdentity = null } = {}) {
   const events = [];
   let active = true;
   let suspended = false;
-  const state = { id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' };
+  const state = { id: 'session-1', path: 'COM7', stableId: 'USB\\VID_303A&PID_1001\\CAP1', generation: 1, state: 'connected' };
   const binding = { targetDeviceId: 'board-test', channelId: 'session-1:serial', generation: 1 };
   const session = {
     getInfo: () => ({ id: state.id, path: state.path, baudRate: 115200, state: state.state, generation: state.generation }),

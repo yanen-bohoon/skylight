@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import {
   STREAM_TAIL_CHARS,
   createBoundedText,
-  createSerialFlashTool,
 } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 
 /**
  * 阶段 1B F3：烧录输出在外围的有界化。

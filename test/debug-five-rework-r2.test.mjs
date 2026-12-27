@@ -114,15 +114,8 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
   const harness = actionHarness({ services: { devices, debugTools }, now });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const makeCall = (tok) => async (action, params = {}, options = {}) => {
-    const needGrant = params.grantRef === undefined && (
-      (action === 'debug.session' && params.action === 'open')
-      || action === 'debug.control'
-      || action === 'debug.inspect'
-      || (action === 'debug.trace' && params.action === 'start')
-      || (action === 'debug.experiment' && params.action === 'start')
-    );
     return harness.dispatcher.dispatchDebug(
-      { action, params: { projectKey: PROJECT, ...(needGrant && autoGrant ? { grantRef: DEFAULT_GRANT.id } : {}), ...withDevSessionId(params) }, client: { kind: 'mcp', pid: 1 } },
+      { action, params: { projectKey: PROJECT, ...withDevSessionId(params) }, client: { kind: 'mcp', pid: 1 } },
       {
         token: options.token ?? tok,
         ...options.operationId === undefined ? {} : { operationId: options.operationId },

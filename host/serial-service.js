@@ -260,12 +260,14 @@ export class SerialLogService {
   #persistentRoundByRuntime = new Map();
   /** 硬件已关闭但持久封轮落盘失败的待恢复记录：保留映射，close 重试时只补封轮。 */
   #pendingPersistentSeals = new Map();
-  /** 物理端口互斥（单一实现见 host/physical-port-lock.js，跨项目共享）。 */
+  /** 物理端口互斥（item195 单一实现见 host/physical-port-lock.js，跨项目/角色共享；组合根可注入同一实例）。 */
   #portLock = new PhysicalPortLock();
   /** 每个物理锁持有者当前的 token/键集合，用于重连迁移换键与确认关闭后精确释放。 */
   #portLockTokens = new Map();
+  #ownsPortLock = true;
 
   constructor({
+    physicalPortLock,
     createSession,
     sessionFactory,
     createSshTerminalSession,
@@ -304,6 +306,13 @@ export class SerialLogService {
     if (registry !== undefined && registry !== null && typeof registry.nameOf !== 'function') {
       throw new TypeError('registry must provide nameOf()');
     }
+    if (physicalPortLock !== undefined && (physicalPortLock === null
+      || typeof physicalPortLock.acquire !== 'function'
+      || typeof physicalPortLock.release !== 'function')) {
+      throw new TypeError('physicalPortLock must provide acquire()/release()');
+    }
+    this.#ownsPortLock = physicalPortLock === undefined;
+    this.#portLock = physicalPortLock ?? new PhysicalPortLock();
 
     this.catalog = catalog ?? null;
     this.createSession = createSession ?? sessionFactory ?? ((options) => new SerialSession({
@@ -2179,7 +2188,7 @@ export class SerialLogService {
     if (waitForDeviceMs !== undefined) sessionOptions.waitForDeviceMs = waitForDeviceMs;
 
     // 在创建会话/调用驱动 open 之前，按物理端口（含别名与目录强身份）原子占位：
-    // 跨项目并发或顺序打开同一物理口只有一个能通过；失败方不建会话、不碰驱动。
+    // 跨项目/跨角色并发或顺序打开同一物理口只有一个能通过；失败方不建会话、不碰驱动。
     const portLockKeys = physicalPortResourceKeys({
       path: requestedPath,
       stableId: requestedStableIdOf(stableIdValue),
@@ -3323,6 +3332,11 @@ export class SerialLogService {
     return view;
   }
 
+  /** item195 共享物理端口锁实例（组合根注入同一实例供调试跨角色共享）。 */
+  get physicalPortLock() {
+    return this.#portLock;
+  }
+
   /** 读取一个 SSH 终端归档视图（活跃或已关闭），无归档返回 null。只读，不写索引/时间线。 */
   async getSshTerminalArchive(sessionId) {
     if (!this.#archive.available) return null;
@@ -3684,6 +3698,115 @@ export class SerialLogService {
   }
 
   /** 在调用方作用域内按显式 sessionId 报告设备丢失（复位迁移等场景复用同一路径）。 */
+  /**
+   * DOT-002：在一次新鲜物理目录扫描中把实时会话与物理端口绑定核对。
+   * COM 只用于定位，绝不充当设备身份；稳定身份（pnpId/serialNumber/强 stableId）双向唯一
+   * 且所在路径等于当前会话实际路径才算同一目标。
+   */
+  async resolvePhysicalSerialTarget({ sessionId, scope, strict = true, portHint = null } = {}) {
+    const resolvedScope = requireScope(scope);
+    const fail = (reason, extra = {}) => ({
+      ok: false, reason, path: null, stableId: null, targetDeviceId: null, channelId: null, generation: null, ...extra,
+    });
+    if (typeof sessionId !== 'string' || sessionId === '') return fail('session-changed');
+    const session = this.findSerialSession({ sessionId, scope: resolvedScope });
+    if (session === null || session === undefined) return fail('session-changed');
+    const binding = this.operationBindingOf(sessionId, { scope: resolvedScope });
+    const identity = identityOf(session);
+    const liveState = typeof session.getState === 'function' ? session.getState() : identity.state;
+    const livePath = normalizedPathOf(identity.path);
+    const stableId = typeof identity.stableId === 'string' && identity.stableId !== '' ? identity.stableId : null;
+    // 本服务主动挂起的烧录窗口会把会话状态切到 flashing 并关闭串口句柄（esptool 此时直接占用 COM），
+    // 这属于预期执行态；只有非挂起导致的离线/关闭/歧义才拒绝。
+    const suspendedByUs = liveState === 'flashing';
+    if (liveState === 'closed' || liveState === 'disconnected' || liveState === 'waiting-device'
+      || liveState === 'ambiguous' || liveState === 'error'
+      || (liveState === 'flashing' && !suspendedByUs)) {
+      return fail('offline', { path: livePath, stableId, binding, generation: binding?.generation ?? identity.generation });
+    }
+    if (stableId === null || !isStrongIdentity(stableId)) {
+      return fail('weak', { path: livePath, stableId, binding, generation: binding?.generation ?? identity.generation });
+    }
+    let ports;
+    try {
+      ports = await this.#discover({ fresh: true, strict });
+    } catch {
+      return fail('scan-failed', { path: livePath, stableId, binding, generation: binding?.generation ?? identity.generation });
+    }
+    if (!Array.isArray(ports)) {
+      return fail('scan-failed', { path: livePath, stableId, binding, generation: binding?.generation ?? identity.generation });
+    }
+    // 物理扫描期间会话本身代次/端口可能已推进：以扫描后的会话实时值为准，避免扫描中途变化漏检。
+    const afterIdentity = identityOf(session);
+    const afterState = typeof session.getState === 'function' ? session.getState() : afterIdentity.state;
+    const afterPath = normalizedPathOf(afterIdentity.path);
+    const bindingAfter = this.operationBindingOf(sessionId, { scope: resolvedScope });
+    const afterSuspendedOk = afterState === 'flashing';
+    if ((afterState !== 'connected' && !afterSuspendedOk) || afterIdentity.stableId !== stableId
+      || afterPath !== livePath
+      || bindingAfter?.generation !== binding?.generation) {
+      return fail('session-changed', { path: afterPath, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    if (livePath === null) {
+      return fail('offline', { path: null, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    if (portHint !== null && normalizedPathOf(portHint) !== null && normalizedPathOf(portHint) !== livePath) {
+      return fail('identity-changed', { path: livePath, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    const resolution = resolveUniquePort(ports, { stableId });
+    if (resolution.status === 'missing') {
+      // 若原路径已被其它稳定身份占用，属于换板而非单纯离线。
+      const occupied = livePath !== null && ports.some((port) => normalizedPathOf(port?.path) === livePath);
+      return fail(occupied ? 'identity-changed' : 'offline', { path: livePath, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    if (resolution.status === 'ambiguous') {
+      return fail('ambiguous', { path: livePath, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    const physicalPath = normalizedPathOf(resolution.port.path);
+    if (physicalPath !== livePath) {
+      return fail('identity-changed', { path: physicalPath, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    // 双向唯一：该物理路径上也必须恰好是这一块稳定身份（端口被其他板占用即换板）。
+    const atPath = ports.filter((port) => normalizedPathOf(port?.path) === livePath);
+    if (atPath.length !== 1 || !portMatchesIdentity(atPath[0], stableId)) {
+      return fail('identity-changed', { path: livePath, stableId, binding: bindingAfter, generation: bindingAfter?.generation ?? null });
+    }
+    return {
+      ok: true,
+      reason: null,
+      path: physicalPath,
+      port: physicalPath,
+      stableId,
+      generation: bindingAfter?.generation ?? identity.generation,
+      targetDeviceId: bindingAfter?.targetDeviceId ?? null,
+      channelId: bindingAfter?.channelId ?? null,
+      session,
+      binding: bindingAfter,
+    };
+  }
+
+  /**
+   * 物理目标互斥：同一物理端点（COM 路径）或同一稳定身份同时只允许一个持有者在临界区内执行；
+   * 不同物理目标互不阻塞，可并发执行。纯 JS 内存锁队列，无跨进程锁文件。
+   */
+  #physicalTargetLocks = new Map();
+
+  async withPhysicalTargetLock(key, fn) {
+    const lockKey = typeof key === 'string' && key.trim() !== '' ? key.trim() : 'unknown-target';
+    while (this.#physicalTargetLocks.has(lockKey)) {
+      await this.#physicalTargetLocks.get(lockKey);
+    }
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    this.#physicalTargetLocks.set(lockKey, gate);
+    try {
+      return await fn();
+    } finally {
+      this.#physicalTargetLocks.delete(lockKey);
+      release();
+    }
+  }
+
   async markSessionDeviceLost(sessionId, reason, { scope } = {}) {
     const resolved = requireScope(scope);
     if (typeof sessionId !== 'string' || sessionId === '') return null;
@@ -4237,8 +4360,11 @@ export class SerialLogService {
     // 不在 dispose 里封轮：未完成轮次保持 active 落盘，下次 Host 启动按重启标 interrupted。
     this.#persistentRoundByRuntime.clear();
     this.#pendingPersistentSeals.clear();
-    this.#portLock.clear();
+    // 自己持有的物理端口占位只释放自己的 owner/token；若共享锁由组合根注入，
+    // 不能 clear() 掉其它角色（debug）仍持有的锁。
+    for (const [ownerId, held] of [...this.#portLockTokens]) this.#releasePortLock(ownerId, held?.token);
     this.#portLockTokens.clear();
+    if (this.#ownsPortLock) this.#portLock.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {

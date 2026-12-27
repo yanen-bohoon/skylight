@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { GLOBAL_SCOPE as GLOBAL, resolveScope } from '../host/project-scope.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';

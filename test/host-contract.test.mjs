@@ -149,7 +149,7 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['expectedSha256', 'string', false], ['expectedChip', 'string', false], ['baudRate', 'integer', false],
     ['verify', 'boolean', false], ['timeoutMs', 'integer', false], ['waitForDeviceMs', 'integer', false],
     ['resetAfter', 'boolean|string', false], ['bootLogMs', 'integer', false], ['resetTimeoutMs', 'integer', false],
-    ['resumeTimeoutMs', 'integer', false], ['grantRef', 'string', false]],
+    ['resumeTimeoutMs', 'integer', false]],
   // v3 §3：presence 事件等待（与 serial.flash 一样由动作层校验，字段名与 §4.4 表逐字一致）。
   'serial.wait': [['devSessionId', 'string', true], ['event', 'string', false],
     ['afterCursor', 'integer', false], ['timeoutMs', 'integer', false], ['match', 'object', false]],
@@ -1690,7 +1690,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   assert.deepEqual(
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     ['action', 'baudRate', 'bootLogMs', 'devSessionId', 'dryRun', 'expectedChip', 'expectedSha256', 'firmwarePath', 'format',
-      'grantRef', 'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
+      'offset', 'portPath', 'resetAfter', 'resetTimeoutMs', 'resumeTimeoutMs',
       'sha256', 'timeoutMs', 'verify', 'waitForDeviceMs'],
     '`PARAMETERS` 是唯一契约：字段集以它为准',
   );
@@ -1699,7 +1699,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
     Object.keys(FLASH_PARAMETERS.properties).sort(),
     'serial.flash 的参数表必须与 PARAMETERS.properties 逐字一致',
   );
-  // 动作层只拦住缺少显式目标的 probe/plan/flash/erase/reset（危险动作另需 grantRef）；其余字段校验都交给 flash-tool。
+  // 动作层只拦住缺少显式目标的 probe/plan/flash/erase/reset；其余字段校验都交给 flash-tool。
   for (const [name, check] of Object.entries(paramsBlock)) {
     if (name === 'devSessionId') {
       assert.match(check({ action: 'probe', devSessionId: { definitely: 'not the contract type' } }) ?? '', /devSessionId/);
@@ -1708,25 +1708,18 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
       assert.equal(check({ action: 'history' }), null, 'history 可省 devSessionId');
       continue;
     }
-    if (name === 'grantRef') {
-      assert.match(check({ grantRef: { definitely: 'not the contract type' } }) ?? '', /grantRef/);
-      assert.match(check({ grantRef: '   ' }) ?? '', /grantRef/);
-      assert.equal(check({ grantRef: 'g1' }), null);
-      assert.equal(check({}), null);
-      continue;
-    }
     assert.equal(check({ [name]: { definitely: 'not the contract type' } }), null, `${name} 的校验必须交给 flash-tool，动作层不解释`);
   }
-  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 顶层必填仍是 action；devSessionId/grantRef 由逐 action oneOf 约束');
+  assert.deepEqual(FLASH_PARAMETERS.required, ['action'], 'PARAMETERS 顶层必填仍是 action；devSessionId 由逐 action oneOf 约束');
   assert.equal(FLASH_PARAMETERS.additionalProperties, false, '契约字段之外的键由 PARAMETERS 自己拒');
   assert.deepEqual(
     FLASH_PARAMETERS.oneOf.map((branch) => [branch.properties.action.const, branch.required ?? []]),
     [
       ['probe', ['devSessionId']], ['plan', ['devSessionId']],
-      ['flash', ['devSessionId', 'grantRef']], ['erase', ['devSessionId', 'grantRef']],
-      ['reset', ['devSessionId', 'grantRef']], ['history', []],
+      ['flash', ['devSessionId']], ['erase', ['devSessionId']],
+      ['reset', ['devSessionId']], ['history', []],
     ],
-    '逐 action oneOf：五个目标动作必填 devSessionId，flash/erase/reset 另需显式 grantRef',
+    '逐 action oneOf：五个目标动作必填 devSessionId，无需人工 grantRef',
   );
 
   // ② 分派器不能"顺手"过滤掉契约里的字段：给全字段，一个都不能丢。
@@ -1774,13 +1767,12 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
     bootLogMs: 1_000,
     resetTimeoutMs: 15_000,
     resumeTimeoutMs: 15_000,
-    grantRef: 'grant-forward',
   };
   const result = await dispatcher.dispatch({ action: 'serial.flash', params, client: { kind: 'cli', pid: process.pid } }, { token: flashToken });
 
   assert.equal(tool.calls.length, 1, '一次 serial.flash = 恰好一次 execute');
-  const { grantRef: _grantRef, ...toolParams } = params;
-  assert.deepEqual(tool.calls[0].args, toolParams, 'params 必须逐字交给 execute（grantRef 仅用于授权，不下传）');
+  const toolParams = params;
+  assert.deepEqual(tool.calls[0].args, toolParams, 'params 必须逐字交给 execute');
   // 分派器加的只有作用域与取消上下文：契约字段之外的东西走第二个参数，不混进 params。
   // F2 之后第二个参数 = `{scope, signal, operationId, cancelRequested}`；取消意图是函数，
   // 由 flash-tool 在安全点查询，而不是把请求体字段塞进 params。
@@ -1798,7 +1790,7 @@ test('serial.flash: params are forwarded verbatim from flash-tool PARAMETERS', a
   const failed = await dispatcher.dispatch(
     {
       action: 'serial.flash',
-      params: { action: 'flash', devSessionId: 's1', grantRef: 'grant-forward' },
+      params: { action: 'flash', devSessionId: 's1' },
       client: { kind: 'cli', pid: process.pid },
     },
     { token: flashToken },
@@ -2545,4 +2537,13 @@ test('shell.ssh.profiles: ssh/* errors pass through, bare errors fall back', asy
   // 动作面不许凭空多造 `ssh/profile-list-failed` 的来源。
   const actionSource = stripComments(readFileSync(path.join(ROOT, 'host/actions.js'), 'utf8'));
   assert.equal(actionSource.includes('profile-list-failed'), false, '动作面不产出 ssh/profile-list-failed');
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[3].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

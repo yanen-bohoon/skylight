@@ -62,7 +62,6 @@ import {
   createOperationRegistry,
   operationDigest,
 } from './operation-registry.js';
-import { evaluateGrant, findGrant } from './debug-grants.js';
 import { parseSerialOpenOptions } from './serial-open-options.js';
 // 字段级契约在 L0 `flash-parameters.js`（§4.4 C）：动作层读它的 FLASH_PARAMETERS，不另写一张表。
 import { FLASH_PARAMETERS } from './flash-parameters.js';
@@ -91,6 +90,8 @@ import { DRIVER_REGISTRY } from './driver-catalog.js';
 // v2.0 五工具：五个 debug.* 动作走同一分派管线，但不占既有 30 个公开动作。
 import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
+import { createControlAuthorizer } from './control-authorizer.js';
+import { ACTION_IMPACTS } from './host-policy.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -194,7 +195,6 @@ function operationMetaOf({ action, params, scope, identity, services, requestId 
           projectKey: typeof scope?.projectKey === 'string' ? scope.projectKey : null,
         },
         impact: [...impacts],
-        grantId: typeof params?.grantRef === 'string' && params.grantRef.trim() !== '' ? params.grantRef.trim() : null,
         expiresAt: null,
       },
       impact: impacts,
@@ -613,8 +613,6 @@ const P_SERIAL_FLASH = {
   bootLogMs: () => null,
   resetTimeoutMs: () => null,
   resumeTimeoutMs: () => null,
-  grantRef: (p) => (p?.grantRef === undefined
-    || (typeof p.grantRef === 'string' && p.grantRef.trim() !== '') ? null : 'grantRef 必须是非空字符串'),
 };
 
 // 守则：这张表不能悄悄少收一个契约字段。`PARAMETERS` 加字段而这里没跟，启动期就炸。
@@ -1461,20 +1459,138 @@ function ensureAuditWritable(services) {
   if (audit === null || audit === undefined) return true;
   if (typeof audit.ensureWritable !== 'function') return true;
   try {
-    return Promise.resolve(audit.ensureWritable()).then(() => true, () => false);
+    // 只接受严格为 true 的 await 结果；false / undefined / 异常一律视为不可写。
+    return Promise.resolve(audit.ensureWritable()).then((value) => value === true, () => false);
   } catch {
     return false;
   }
 }
 
-/** 烧录显式授权：token scope + 真实会话绑定 + grant 项目/设备/动作/影响/有效期双重校验。 */
+/**
+ * 零人工审批的 Host 自动判定（flash/erase/reset 与五工具动作共用同一判据）：
+ *
+ * 可信输入只有：令牌绑定的项目作用域、已验证主体（clientRecord/clientId）、
+ * 真实会话目标绑定（targetDeviceId）、动作影响、有效期与内存撤销记录。
+ * 不读环境变量 / grant 文件 / 人工审批台账，不读请求体自报 grantRef 或批准字段。
+ *
+ * @returns {{ ok: true, grant: object, impacts: string[] } | { ok: false, reason: string, action: any, impacts?: string[], bound?: boolean }}
+ */
+export function authorizeHostAction(ctx, { action, impacts, deviceId, aliases = [], contextAction = null }) {
+  const scope = ctx?.scope;
+  if (scope?.level !== 'project' || typeof scope.projectKey !== 'string' || scope.projectKey === '') {
+    return { ok: false, reason: 'token-scope-required', action, bound: false };
+  }
+  // 活体核验：每次实际判定都从可信注册表现取令牌生命周期，撤销立即生效。
+  let live = null;
+  if (typeof ctx.liveAuthorize === 'function') {
+    live = ctx.liveAuthorize();
+    if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
+      return { ok: false, reason: 'authorization-revoked', action, bound: true };
+    }
+  }
+  if (typeof deviceId !== 'string' || deviceId === '') {
+    return { ok: false, reason: 'binding-unavailable', action, bound: false };
+  }
+  const authorizer = ctx.controlAuthorizer ?? ctx.controlPolicy?.authorizer;
+  if (authorizer === null || authorizer === undefined || typeof authorizer.authorize !== 'function') {
+    return { ok: false, reason: 'grant-source-unavailable', action, bound: true };
+  }
+  const result = authorizer.authorize({
+    scope,
+    record: live?.record ?? ctx.clientRecord,
+    clientId: live?.clientId ?? ctx.clientId,
+    deviceId,
+    action,
+    impacts,
+    aliases,
+    contextAction,
+  });
+  if (result.ok !== true) return { ok: false, reason: result.reason, action, impacts, bound: true };
+  return { ok: true, grant: result.grant, impacts: result.impacts, bound: true };
+}
+
+/** 活体鉴权回调的内部传递键（不进入任何对外契约/冻结 exec 形状）。 */
+export const FLASH_LIVE_AUTH = Symbol('flash.liveAuth');
+export const FLASH_FINAL_SUBMIT = Symbol('flash.finalSubmit');
+
+function physicalReasonMap(reason) {
+  switch (reason) {
+    case 'identity-changed':
+      return 'identity-changed';
+    case 'ambiguous':
+      return 'identity-ambiguous';
+    case 'offline':
+      return 'identity-offline';
+    case 'session-changed':
+      return 'session-generation-changed';
+    case 'scan-failed':
+      return 'catalog-scan-failed';
+    case 'weak':
+    case 'unverified':
+      return 'identity-unknown';
+    default:
+      return typeof reason === 'string' && reason !== '' ? reason : 'identity-unknown';
+  }
+}
+
+function stageForHardwareAction(action) {
+  if (action === 'reset') return 'reset';
+  if (action === 'probe') return 'probe';
+  if (action === 'erase') return 'erase';
+  return 'write';
+}
+
+async function checkPhysicalSerialBinding(services, scope, sessionId, expected, { strict = true } = {}) {
+  const sessions = services?.sessions;
+  if (sessions === null || sessions === undefined || typeof sessions.resolvePhysicalSerialTarget !== 'function') {
+    return { ok: false, reason: 'identity-unverifiable' };
+  }
+  const physical = await sessions.resolvePhysicalSerialTarget({
+    sessionId, scope, strict, portHint: expected?.endpoint ?? null,
+  });
+  if (physical?.ok !== true) {
+    return { ok: false, reason: physicalReasonMap(physical?.reason) };
+  }
+  const liveBinding = typeof sessions.operationBindingOf === 'function'
+    ? sessions.operationBindingOf(sessionId, { scope }) : physical.binding ?? null;
+
+  if (expected !== null && Number.isInteger(expected.generation) && Number.isInteger(liveBinding?.generation)
+    && liveBinding.generation !== expected.generation) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (expected?.channelId !== undefined && expected.channelId !== null
+    && (liveBinding?.channelId ?? physical.channelId) !== expected.channelId) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (expected?.targetDeviceId !== undefined && expected.targetDeviceId !== null
+    && (liveBinding?.targetDeviceId ?? physical.targetDeviceId) !== null
+    && (liveBinding?.targetDeviceId ?? physical.targetDeviceId) !== expected.targetDeviceId) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (physical.path === null || typeof expected?.endpoint !== 'string'
+    || physical.path.toUpperCase() !== expected.endpoint.toUpperCase()) {
+    return { ok: false, reason: 'identity-changed' };
+  }
+  return {
+    ok: true,
+    targetDeviceId: physical.targetDeviceId ?? liveBinding?.targetDeviceId ?? null,
+    physicalStableId: physical.stableId,
+  };
+}
+
+async function withSerialPhysicalLock(services, scope, sessionId, fn) {
+  const sessions = services?.sessions;
+  if (sessions !== null && sessions !== undefined && typeof sessions.withPhysicalTargetLock === 'function') {
+    return sessions.withPhysicalTargetLock(`session:${sessionId}`, fn);
+  }
+  return fn();
+}
+
+/** 烧录自动判定：项目级令牌 + 真实会话目标绑定 + 动作影响 + 有效期/撤权。 */
 function authorizeFlashGrant(ctx) {
   const action = ctx.params?.action;
   const impacts = FLASH_GRANT_IMPACTS[action];
   if (impacts === undefined) return { ok: true };
-  if (ctx.scope?.level !== 'project' || typeof ctx.scope?.projectKey !== 'string' || ctx.scope.projectKey === '') {
-    return { ok: false, reason: 'token-scope-required', action, impacts, bound: false };
-  }
   const devSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
   const sessions = ctx.services?.sessions;
   const binding = devSessionId !== '' && typeof sessions?.operationBindingOf === 'function'
@@ -1483,45 +1599,15 @@ function authorizeFlashGrant(ctx) {
   if (binding === null || typeof binding?.targetDeviceId !== 'string' || binding.targetDeviceId === '') {
     return { ok: false, reason: 'binding-unavailable', action, impacts, bound: false };
   }
-  const provider = typeof ctx.services?.flashGrants === 'function'
-    ? ctx.services.flashGrants
-    : (typeof sessions?.flashGrantProvider === 'function' ? sessions.flashGrantProvider : null);
-  if (provider === null) return { ok: false, reason: 'grant-source-unavailable', action, impacts, bound: true };
-  let grants = [];
-  try {
-    grants = provider() ?? [];
-  } catch {
-    grants = [];
-  }
-  const grantRef = typeof ctx.params?.grantRef === 'string' && ctx.params.grantRef.trim() !== ''
-    ? ctx.params.grantRef.trim()
-    : null;
-  if (grantRef === null) return { ok: false, reason: 'grant-missing', action, impacts, bound: true };
-  const grant = findGrant(Array.isArray(grants) ? grants : [], grantRef);
-  if (grant === null) return { ok: false, reason: 'grant-not-found', action, impacts, grantId: grantRef, bound: true };
-  const nowMs = typeof ctx.now === 'function' ? ctx.now() : Date.now();
   const requiredImpacts = action === 'flash' && ctx.params?.resetAfter === 'hard'
     ? ['write', 'reset']
     : impacts;
-  let last = { ok: true, reason: null };
-  for (const impact of requiredImpacts) {
-    last = evaluateGrant(grant, {
-      projectKey: ctx.scope.projectKey,
-      deviceId: binding.targetDeviceId,
-      action,
-      impact,
-      now: nowMs,
-    });
-    if (last.ok !== true) break;
-  }
-  if (last.ok !== true) {
-    return { ok: false, reason: last.reason ?? 'grant-rejected', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
-  }
-  // 额外防扩权：grant 的项目必须逐字等于已验证令牌绑定项目（evaluateGrant 已判，这里再显式收口）。
-  if (grant.projectKey !== ctx.scope.projectKey) {
-    return { ok: false, reason: 'grant-project-mismatch', action, impacts: requiredImpacts, grantId: grantRef, bound: true };
-  }
-  return { ok: true, grant, impacts: requiredImpacts, bound: true };
+  return authorizeHostAction(ctx, {
+    action,
+    impacts: requiredImpacts,
+    deviceId: binding.targetDeviceId,
+    contextAction: requiredImpacts.length > 1 ? 'flash:hard-reset' : null,
+  });
 }
 
 /** 审计归属项目：令牌绑定项目优先；global 调用方用显式 params.projectKey 或会话自身 project。 */
@@ -1576,6 +1662,28 @@ async function recordFlashBlocked(ctx, auth) {
  * （`{ok, ...}` / `{ok:false,error}`），所以这里既不包 `{value}`、也不重造失败信封——
  * 再包一层就是动作面自造的第二套烧录结果。只有"根本没接上烧录面"才补 `flash/unavailable`。
  */
+
+function withFlashStage(result, action) {
+  if (result === null || typeof result !== 'object') return result;
+  const fallback = action === 'reset' ? 'reset' : action === 'erase' ? 'erase' : action === 'probe' ? 'probe' : 'write';
+  const detailStage = result.error?.details?.stage;
+  const stage = typeof result.stage === 'string' && result.stage !== ''
+    ? result.stage
+    : typeof detailStage === 'string' && detailStage !== ''
+      ? detailStage
+      : fallback;
+  const reason = result.error?.details?.reason ?? result.reset?.denialReason ?? null;
+  const executed = result.executed === true;
+  return {
+    ...result,
+    stage,
+    executed,
+    outcome: typeof result.outcome === 'string' ? result.outcome : executed ? 'unknown' : 'not-executed',
+    retry: result.retry ?? { auto: false },
+    ...(reason !== null && result.error?.details?.reason === undefined ? {} : {}),
+  };
+}
+
 async function runSerialFlash(ctx) {
   const tool = ctx.services.flash;
   if (tool === null || typeof tool?.execute !== 'function') {
@@ -1592,7 +1700,7 @@ async function runSerialFlash(ctx) {
   if (!authorization.ok) {
     const denied = failure(
       'session/scope-required',
-      `烧录动作 ${String(ctx.params?.action)} 需要与项目、设备、动作、影响与有效期匹配的显式 grantRef`,
+      `烧录动作 ${String(ctx.params?.action)} 未通过 Host 项目作用域/目标/影响/有效期自动判定`,
       {
         details: {
           reason: authorization.reason,
@@ -1609,8 +1717,10 @@ async function runSerialFlash(ctx) {
     // 作用域字段（projectKey/scope/agent）与授权引用只用于授权与提示，绝不作为烧录参数下传；
     // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
     const {
-      projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef, ...flashParams
+      projectKey: _projectKey, scope: _scope, agent: _agent, grantRef: _grantRef,
+      cleanupGrantRef: _cleanupGrantRef, ...flashParams
     } = ctx.params;
+    const liveAuth = typeof ctx.beforeHardware === 'function' ? ctx.beforeHardware : null;
     result = await tool.execute(flashParams, {
       // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
@@ -1619,6 +1729,7 @@ async function runSerialFlash(ctx) {
       // 执行前取消（not-executed）与执行中取消（executed:true, outcome:"unknown"）。
       operationId: ctx.operationId,
       cancelRequested: ctx.cancelRequested,
+      ...(liveAuth === null ? {} : { [FLASH_LIVE_AUTH]: liveAuth }),
     });
   } catch (error) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
@@ -1626,7 +1737,7 @@ async function runSerialFlash(ctx) {
     throw error;
   }
   await recordFlashAudit(ctx, result, result?.sessionId);
-  return result;
+  return withFlashStage(result, ctx.params?.action);
 }
 
 /** 等待类失败保留服务层给出的完整 details（session/closed、cursor-expired 都要靠它）。 */
@@ -2489,17 +2600,16 @@ export function createActionDispatcher({
   bindings = {},
   now = Date.now,
   operations = null,
+  controlAuthorizer = null,
 } = {}) {
   if (clientRegistry === null || typeof clientRegistry?.authorize !== 'function') {
     throw new TypeError('createActionDispatcher 需要 clientRegistry.authorize（唯一授权点）');
   }
+  const authorizer = controlAuthorizer
+    ?? services.controlAuthorizer
+    ?? createControlAuthorizer({ now });
   const rows = new Map(BOUND.map((row) => [row.action, row]));
   const shellRows = new Map(SHELL_BOUND);
-  if (typeof services.debugApproval === 'function') {
-    shellRows.set('debug.approval', {
-      action: 'debug.approval', needsObject: true, P: {}, run: services.debugApproval,
-    });
-  }
   // F2：登记表可注入（测试要数 timers/listeners），生产由分派器自己建一份。
   const operationRegistry = operations ?? createOperationRegistry({ now });
 
@@ -2543,7 +2653,95 @@ export function createActionDispatcher({
     return changed ? { ...body, params: nextParams } : body;
   }
 
-  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null) => ({
+  /**
+   * 目标/令牌/授权实时核验闭包：绑定项目、会话/通道/代次/稳定身份/端点与实时授权。
+   * 不读取会话缓存之外的硬件事实；驱动提交前的新鲜物理目录枚举由 beforeHardware 临界区完成。
+   */
+  function makeLiveCheck(scope, clientRecord, clientId, liveAuthorize, request = {}) {
+    const { action, impacts, deviceId, contextAction = null, sessionId = null, expected = null } = request ?? {};
+    const checkLive = () => {
+    const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
+    if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
+      return { ok: false, reason: 'authorization-revoked' };
+    }
+    let effectiveDeviceId = deviceId;
+    if (sessionId !== null || expected !== null) {
+      if (expected === null || typeof expected !== 'object') return { ok: false, reason: 'target-unknown' };
+      if (expected.projectKey !== scope.projectKey || expected.projectKey !== live.scope.projectKey
+        || typeof expected.sessionId !== 'string' || expected.sessionId !== sessionId) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      const sessions = services?.sessions;
+      if (sessions === null || sessions === undefined
+        || typeof sessions.operationBindingOf !== 'function'
+        || typeof sessions.findSerialSession !== 'function') {
+        return { ok: false, reason: 'binding-unavailable' };
+      }
+      // 与换绑互斥：同步重读可信会话登记中的实时绑定与当前会话实例。
+      const binding = sessions.operationBindingOf(expected.sessionId, { scope: live.scope });
+      if (binding === null || typeof binding !== 'object'
+        || binding.targetDeviceId !== expected.targetDeviceId
+        || binding.channelId !== expected.channelId
+        || binding.generation !== expected.generation) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (typeof deviceId === 'string' && deviceId !== binding.targetDeviceId) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      const liveSession = sessions.findSerialSession({ sessionId: expected.sessionId, scope: live.scope });
+      if (liveSession === null || liveSession === undefined) return { ok: false, reason: 'binding-mismatch' };
+      if (expected.session !== undefined && liveSession !== expected.session) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      const identity = typeof liveSession.getIdentity === 'function' ? liveSession.getIdentity() : null;
+      if (identity === null || typeof identity !== 'object') return { ok: false, reason: 'identity-unknown' };
+      if (identity.id !== expected.sessionId
+        || typeof expected.stableId !== 'string' || expected.stableId === ''
+        || identity.stableId !== expected.stableId) {
+        return { ok: false, reason: 'identity-mismatch' };
+      }
+      const endpoint = typeof identity.path === 'string' ? identity.path.toUpperCase() : null;
+      if (endpoint === null || typeof expected.endpoint !== 'string'
+        || endpoint !== expected.endpoint.toUpperCase()) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (Number.isInteger(expected.generation) && Number.isInteger(identity.generation)
+        && identity.generation !== expected.generation) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (identity.state === 'closed' || identity.state === 'disconnected'
+        || identity.state === 'waiting-device' || identity.state === 'ambiguous' || identity.state === 'error') {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      if (expected.state !== undefined && expected.state !== null && identity.state !== expected.state) {
+        return { ok: false, reason: 'binding-mismatch' };
+      }
+      effectiveDeviceId = binding.targetDeviceId;
+    }
+    if (typeof effectiveDeviceId !== 'string' || effectiveDeviceId === '') {
+      return { ok: false, reason: 'binding-unavailable' };
+    }
+    const authSource = authorizer ?? services?.controlAuthorizer ?? null;
+    if (typeof authSource?.authorize !== 'function') return { ok: false, reason: 'grant-source-unavailable' };
+
+    const auth = authSource.authorize({
+      scope: live.scope,
+      record: live.record ?? clientRecord,
+      clientId: live.clientId ?? clientId,
+      deviceId: effectiveDeviceId,
+      action,
+      impacts: impacts ?? [],
+      aliases: contextAction !== null && !ACTION_IMPACTS[contextAction] ? [contextAction] : [],
+      contextAction: ACTION_IMPACTS[contextAction] ? contextAction : null,
+    });
+    if (auth.ok !== true) return { ok: false, reason: auth.reason };
+    return { ok: true, grant: auth.grant, targetDeviceId: effectiveDeviceId };
+    };
+    return checkLive;
+  }
+
+  let ctxRef = null;
+  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null) => (ctxRef = {
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
@@ -2559,9 +2757,66 @@ export function createActionDispatcher({
     services,
     bindings,
     now,
+    // 可信注册表活体查询：待执行/长等待操作在每次实际写或暂停前复核令牌生命周期。
+    liveAuthorize,
+    /**
+     * 控制类动作的活体授权/审计可用性预检（不直接提交硬件驱动）：
+     * 供调试服务在连接/控制/复位前确认令牌与审计；每次实际硬件提交仍由各自适配器边界负责。
+     */
+    verifyLiveAuthorization: async (request = {}) => {
+      const checkLive = makeLiveCheck(scope, clientRecord, clientId, liveAuthorize, request);
+      const before = checkLive();
+      if (!before.ok) return before;
+      const auditProbe = await ensureAuditWritable(services);
+      if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable' };
+      return checkLive();
+    },
+    /**
+     * 硬件驱动提交的唯一必经入口：审计 → 镜像 I/O（固定已验证字节）→ 资源锁内新鲜物理枚举
+     * （实际端点/稳定设备/代次/绑定归属）→ 实时令牌/授权复核 → 同步调用驱动提交。
+     * 不接受无 finalSubmit 的普通回退：生产路径缺少 finalSubmit 一律 fail-closed。
+     */
+    beforeHardware: async (request = {}, options = null) => {
+      const hwStage = stageForHardwareAction(request?.action);
+      const finalSubmit = typeof options?.finalSubmit === 'function' ? options.finalSubmit : null;
+      if (finalSubmit === null) return { ok: false, reason: 'final-submit-required', stage: hwStage };
+      const checkLive = makeLiveCheck(scope, clientRecord, clientId, liveAuthorize, request);
+      const before = checkLive();
+      if (!before.ok) return { ...before, stage: before.stage ?? hwStage };
+      const auditProbe = await ensureAuditWritable(services);
+      if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable', stage: hwStage };
+      // 先完成镜像 I/O 并固定已核验字节，再进入资源锁做新鲜物理枚举与授权复核；
+      // 临界区内禁止任何文件/审计 await，避免换板发生在物理枚举之后。
+      const { sessionId = null, expected = null, checkImage = null } = request ?? {};
+      if (typeof checkImage === 'function') {
+        const img = await checkImage();
+        if (img?.ok !== true) return { ok: false, reason: img?.reason ?? 'firmware-mismatch', stage: hwStage };
+      }
+      const runCritical = async () => {
+        if (sessionId !== null) {
+          const phys = await checkPhysicalSerialBinding(services, scope, sessionId, expected, { strict: true });
+          if (!phys.ok) return { ok: false, reason: phys.reason, stage: hwStage };
+        }
+        const after = checkLive();
+        if (!after.ok) return { ...after, stage: after.stage ?? hwStage };
+        // 从 after 核验到 finalSubmit() 调用之间没有任何 await；驱动必须在同一同步段内直接启动/调用。
+        const submitted = finalSubmit(after);
+        return { ...after, finalResult: submitted };
+      };
+      return options?.skipLock === true
+        ? runCritical()
+        : withSerialPhysicalLock(services, scope, expected?.sessionId ?? sessionId, runCritical);
+    },
     // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
     // 上下文却没这个字段"的占位状态。
     operationId: operation.id,
+    // 零人工审批：Host 自动判定的有效期/撤权记录（按主体隔离，仅内存，重启即失效）。
+    // 请求体里的 grantRef / approved / full 等自报字段不进入判定。
+    controlAuthorizer: authorizer,
+    controlPolicy: {
+      authorizer,
+      revoked: () => authorizer?.isRevoked?.(scope, clientRecord, clientId) === true,
+    },
     signal: operation.signal,
     deadlineAt: operation.deadlineAt,
     cancelRequested: () => operation.cancelRequested === true,
@@ -2589,6 +2844,14 @@ export function createActionDispatcher({
     const source = options !== null && typeof options === 'object' ? options : {};
     const { token } = source;
     const rawRequest = isPlainObject(body) ? body : {};
+    // 任一写/暂停前活体核验都从可信注册表现取令牌生命周期，绝不复用旧 ctx 快照。
+    const liveAuthorize = () => {
+      try {
+        return clientRegistry.authorize(token, hintOf(rawRequest.params));
+      } catch {
+        return null;
+      }
+    };
     const client = isPlainObject(rawRequest.client) ? rawRequest.client : {};
 
     // ① 令牌先于一切（含参数）：没有令牌的调用方不该从错误文案里读出参数规则。
@@ -2652,7 +2915,8 @@ export function createActionDispatcher({
 
     // ⑤c G4：高影响操作（烧录/擦除/复位、调试控制/连接）执行前确认审计可持久化；
     // 写盘失败必须拒绝新操作，不能先动硬件再补审计。
-    if (highImpactActionOf(request.action, request.params) !== null) {
+    const highImpact = highImpactActionOf(request.action, request.params);
+    if (highImpact !== null) {
       const auditProbe = ensureAuditWritable(services);
       const auditReady = typeof auditProbe?.then === 'function' ? await auditProbe : auditProbe;
       if (!auditReady) {
@@ -2726,7 +2990,7 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     try {
-      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId));
+      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }
@@ -2779,6 +3043,8 @@ export function createActionDispatcher({
 
   return {
     dispatch,
+    clientRegistry,
+    controlAuthorizer: authorizer,
     dispatchInternal,
     dispatchShell,
     dispatchDebug,

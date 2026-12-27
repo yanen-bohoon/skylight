@@ -65,9 +65,22 @@ export const DEBUG_ACTIONS = Object.freeze({
   debug_experiment: Object.freeze(['plan', 'start', 'status', 'result', 'cancel']),
 });
 
-/** 五个工具共用的上限；超过时在触碰硬件前拒绝。 */
+/**
+ * 调试并发不设固定会话台数上限：有界准入由实际可用探针、独立控制端口组与 Host
+ * 资源预算共同决定（见 debug-tool-service 的预占/准入实现）。这里只保留显式配置入口
+ * 与预算依据常量；构造参数 `sessionBudget` / `portGroupBudget` 可覆盖，未配置时按
+ * Host 实际资源推导，不拍脑袋写死台数。
+ */
+export const DEBUG_RESOURCE_ADMISSION = Object.freeze({
+  sessionBudgetEnv: 'SKYLIGHT_DEBUG_SESSION_BUDGET',
+  portGroupBudgetEnv: 'SKYLIGHT_DEBUG_PORT_GROUP_BUDGET',
+  // 每个调试会话对应一个 OpenOCD 子进程与独立的本机控制端口组；预算推导时按每会话
+  // 保守预留 256 MiB 内存与 1 个并行单元（CPU 并行度）计量。
+  memoryBytesPerSession: 256 * 1024 * 1024,
+});
+
+/** 五个工具共用的上限；超过时在触碰硬件前拒绝（不含固定调试会话台数上限）。 */
 export const DEBUG_LIMITS = Object.freeze({
-  maxSessions: 1,
   maxSnapshots: 16,
   snapshotTtlMs: 10 * 60 * 1000,
   maxItems: 32,
@@ -170,8 +183,8 @@ export const DEBUG_CONTROL_PLAN_ACTION_NAMES = Object.freeze(
  *
  * 约束字段：`enum`（非法 → invalid_argument；`unsupported`/`unsupportedOthers` 命中 →
  * unsupported）、`pattern`、`minimum`/`maximum`、`normalize`（别名值归一）、`reason`/`message`。
- * `authorization` 声明 grantRef 必需性与绑定动作/影响；缺 grantRef 由后端授权层报
- * `permission_denied`（reason `grant-missing`），不混同参数缺失。
+ * `authorization` 声明 Host 自动判定的绑定动作/影响；判定由项目令牌作用域、
+ * 真实发展目标、动作影响与有效期/撤权记录在后端执行，不自报批准、不索要人工 grantRef。
  */
 function freezeDeep(value) {
   if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return value;
@@ -208,7 +221,7 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
   capture: {
     allowed: [
       'requestId', 'devSessionId', 'generation', 'runId', 'stopId', 'core', 'include', 'resume',
-      'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes',
+      'maxPauseMs', 'maxItems', 'maxBytes',
     ],
     required: ['requestId', 'devSessionId', 'include'],
     oneOfRequired: [],
@@ -246,28 +259,28 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
         message: `maxBytes 必须是 4–${DEBUG_LIMITS.maxCaptureBytes}`,
       },
     },
-    authorization: { grantRef: true, grantAction: 'capture', impact: 'capture', cleanupGrantRef: true },
+    authorization: { grantAction: 'capture', impact: 'capture', cleanupAction: 'cleanup' },
   },
   halt: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'expectedState', 'grantRef', 'runId', 'stopId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'expectedState', 'runId', 'stopId'],
     required: ['requestId', 'devSessionId'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
     constraints: { core: CORE0_CONSTRAINT },
-    authorization: { grantRef: true, grantAction: 'halt', impact: 'control' },
+    authorization: { grantAction: 'halt', impact: 'control' },
   },
   resume: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'stopId', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'stopId', 'runId'],
     required: ['requestId', 'devSessionId'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
     constraints: { core: CORE0_CONSTRAINT },
-    authorization: { grantRef: true, grantAction: 'resume', impact: 'control' },
+    authorization: { grantAction: 'resume', impact: 'control' },
   },
   reset: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'resetType', 'type', 'expectedState', 'runId'],
     required: ['requestId', 'devSessionId'],
     oneOfRequired: [['resetType', 'type']],
     aliases: { resetType: ['type'] },
@@ -285,10 +298,10 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
         message: 'expectedState 必须是 halted / running / unknown',
       },
     },
-    authorization: { grantRef: true, grantAction: 'reset', impact: 'reset' },
+    authorization: { grantAction: 'reset', impact: 'reset' },
   },
   step: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'level', 'stepLevel', 'stopId', 'runId'],
     required: ['requestId', 'devSessionId'],
     oneOfRequired: [],
     aliases: { level: ['stepLevel'] },
@@ -304,10 +317,10 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
         message: 'level 必须是 instruction 或 source',
       },
     },
-    authorization: { grantRef: true, grantAction: 'step', impact: 'step' },
+    authorization: { grantAction: 'step', impact: 'step' },
   },
   breakpoint_set: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'type', 'kind', 'runId'],
     required: ['requestId', 'devSessionId', 'address'],
     oneOfRequired: [],
     aliases: { type: ['kind'] },
@@ -334,19 +347,19 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
         message: 'breakpoint type 只支持 hw',
       },
     },
-    authorization: { grantRef: true, grantAction: 'breakpoint', impact: 'breakpoint' },
+    authorization: { grantAction: 'breakpoint', impact: 'breakpoint' },
   },
   breakpoint_remove: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'runId'],
     required: ['requestId', 'devSessionId', 'handle'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
     constraints: { core: CORE0_CONSTRAINT },
-    authorization: { grantRef: true, grantAction: 'breakpoint', impact: 'breakpoint' },
+    authorization: { grantAction: 'breakpoint', impact: 'breakpoint' },
   },
   watchpoint_set: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'address', 'length', 'width', 'access', 'type', 'runId'],
     required: ['requestId', 'devSessionId', 'address'],
     oneOfRequired: [],
     aliases: { length: ['width'], access: ['type'] },
@@ -370,16 +383,16 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
         message: 'watchpoint access 必须是 r / w / a',
       },
     },
-    authorization: { grantRef: true, grantAction: 'watchpoint', impact: 'watchpoint' },
+    authorization: { grantAction: 'watchpoint', impact: 'watchpoint' },
   },
   watchpoint_remove: {
-    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'grantRef', 'runId'],
+    allowed: ['requestId', 'devSessionId', 'generation', 'core', 'handle', 'runId'],
     required: ['requestId', 'devSessionId', 'handle'],
     oneOfRequired: [],
     aliases: {},
     defaults: { core: 0 },
     constraints: { core: CORE0_CONSTRAINT },
-    authorization: { grantRef: true, grantAction: 'watchpoint', impact: 'watchpoint' },
+    authorization: { grantAction: 'watchpoint', impact: 'watchpoint' },
   },
 });
 
@@ -390,13 +403,13 @@ export const DEBUG_CONTROL_ACTIONS = freezeDeep({
  * per-action `oneOf` 分支（const + required + 允许属性 + additionalProperties:false），
  * 并由 `host/debug-tool-service.js`、`capabilities.parameters` 与 `docs/MCP-TOOLS.md` 共用。
  * 每条目字段：`allowed` / `required` / `oneOfRequired` / `aliases` / `defaults` / `constraints` /
- * `authorization`。`required` 不含 grantRef（授权缺失统一由后端报 permission_denied）。
+ * `authorization`。`required` 不含人工 grantRef（授权由后端自动判定）。
  */
 export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   debug_session: {
     probes: { allowed: [], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
     open: {
-      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
+      allowed: ['requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef', 'onClose', 'workspaceDevSessionId'],
       required: ['requestId', 'deviceRef', 'probeRef', 'profileRef'],
       oneOfRequired: [], aliases: {},
       defaults: { onClose: 'leave' },
@@ -404,7 +417,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
         profileRef: { enum: ['esp32s3'], reason: 'profile-unsupported', message: '不支持的调试配置' },
         onClose: { enum: ['leave', 'resume_if_host_paused'], unsupported: [], reason: 'on-close-invalid', message: 'onClose 必须是 leave / resume_if_host_paused' },
       },
-      authorization: { grantRef: true, grantAction: 'connect', impact: 'control' },
+      authorization: { grantAction: 'connect', impact: 'control' },
     },
     state: { allowed: ['devSessionId', 'generation', 'refresh'], required: ['devSessionId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
     capabilities: { allowed: ['devSessionId', 'generation'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
@@ -412,16 +425,16 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   },
   debug_inspect: {
     read: {
-      allowed: ['snapshotId', 'devSessionId', 'generation', 'items', 'live', 'grantRef', 'runId', 'stopId'],
+      allowed: ['snapshotId', 'devSessionId', 'generation', 'items', 'live', 'runId', 'stopId'],
       required: ['items'],
       oneOfRequired: [], aliases: {}, defaults: {}, constraints: {},
-      authorization: { grantRefWhen: 'live', grantAction: 'inspect', impact: 'read' },
+      authorization: { grantAction: 'inspect', impact: 'read' },
     },
   },
   debug_control: DEBUG_CONTROL_ACTIONS,
   debug_trace: {
     start: {
-      allowed: ['requestId', 'devSessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs', 'grantRef'],
+      allowed: ['requestId', 'devSessionId', 'generation', 'source', 'streamRef', 'filter', 'durationMs', 'maxEvents', 'intervalMs'],
       required: ['requestId', 'devSessionId', 'source', 'streamRef'],
       oneOfRequired: [], aliases: {}, defaults: {},
       constraints: {
@@ -434,7 +447,7 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
           message: 'source 必须是 serial_event',
         },
       },
-      authorization: { grantRef: true, grantAction: 'trace', impact: 'trace' },
+      authorization: { grantAction: 'trace', impact: 'trace' },
     },
     status: { allowed: ['traceId'], required: ['traceId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
     read: { allowed: ['traceId', 'after', 'limit'], required: ['traceId'], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
@@ -442,15 +455,15 @@ export const DEBUG_FIVE_TOOL_ACTIONS = freezeDeep({
   },
   debug_experiment: {
     plan: {
-      allowed: ['devSessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef'],
+      allowed: ['devSessionId', 'generation', 'trigger', 'collect', 'compare', 'repeat', 'timeoutMs', 'onGap'],
       required: ['devSessionId', 'trigger', 'collect', 'compare'],
       oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null,
     },
     start: {
-      allowed: ['planId', 'devSessionId', 'generation', 'grantRef', 'requestId'],
+      allowed: ['planId', 'devSessionId', 'generation', 'requestId'],
       required: [],
       oneOfRequired: [], aliases: {}, defaults: {}, constraints: {},
-      authorization: { grantRef: true, grantAction: 'experiment', impact: 'experiment' },
+      authorization: { grantAction: 'experiment', impact: 'experiment' },
     },
     status: { allowed: ['planId', 'experimentId'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },
     result: { allowed: ['experimentId', 'planId'], required: [], oneOfRequired: [], aliases: {}, defaults: {}, constraints: {}, authorization: null },

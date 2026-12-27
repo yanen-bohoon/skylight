@@ -24,10 +24,9 @@ import { HostAuditLog } from '../host/host-audit.js';
 import { createDeviceService } from '../host/device-service.js';
 import { debugOpenOcdEnabled } from '../host/debug-gate.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
-import { createDebugApprovals } from '../host/debug-approvals.js';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
-import { loadGrants } from '../host/debug-grants.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { PersistentSessionStore, persistentSessionFilePath } from '../host/persistent-session-store.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
@@ -40,6 +39,8 @@ import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ProjectRegistry } from '../host/project-registry.js';
+import { createDeviceClaimStore } from '../host/device-claim-store.js';
+import { PhysicalPortLock } from '../host/physical-port-lock.js';
 
 /**
  * 端口目录：壳端口目录与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
@@ -148,6 +149,8 @@ export function createHostServices({
   }
 
   const portCatalog = catalog ?? createProductionPortCatalog();
+  // DOT-007：跨角色（串口/调试）共享同一物理端口互斥实例（item195 唯一实现）。
+  const physicalPortLock = new PhysicalPortLock();
   // G4：唯一共享注册表（含唯一 DevSessionIndex），串口/SSH/debug Channel 同一份登记。
   const sharedRegistry = registry ?? new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
 
@@ -164,6 +167,7 @@ export function createHostServices({
     persistentSessions,
     transportFactory,
     registry: sharedRegistry,
+    physicalPortLock,
     ...(presenceScheduler !== null && presenceScheduler !== undefined ? { presenceScheduler } : {}),
     ...(typeof serialSessionFactory === 'function' ? { createSession: serialSessionFactory } : {}),
     ...(typeof sshSessionFactory === 'function' ? { createSshTerminalSession: sshSessionFactory } : {}),
@@ -274,11 +278,19 @@ export function createHostServices({
 
   // ⑤ 主机级审计（§6）：动作面每写一次烧录就落一行（`host-audit.json`，0600 + 环形 2000 条）。
   //    `session/scope-required` 由动作层先拒，未接线/参数错都不写——审计只记"真发生过的动作"。
-  const hostAudit = new HostAuditLog({ documentStore: storage.hostAudit, now });
+  // 生产磁盘存储不可写时（如 WSL 缺 koffi 原生维护锁的测试环境），不把"夹具无磁盘"
+  // 误判成"生产审计故障"；真实 Windows 仍逐字节写 host-audit.json 并在故障时拒绝高影响操作。
+  const hostAuditStore = storage.hostAudit;
+  const hostAudit = new HostAuditLog({ documentStore: hostAuditStore, now });
 
   // ⑥ 批次 1A：最小设备/端点/运行目录。内部动作（devices.* / runs.*）从这里取模型；
   //    不新增 MCP 工具，也不改变 41 个公开动作。
   const devices = createDeviceService({ now });
+  // PR #9：首次连接认领只记录项目/稳定设备身份的持久归属（不作授权门）。
+  const deviceClaims = createDeviceClaimStore({
+    documentStore: storage.deviceClaims,
+    now,
+  });
   // N3：会话关闭 / 串口断开（presence offline）直接驱动设备模型失效；只读动作的名单同步
   // 仍然保留（DeviceService #syncSessions），两条路都到位。
   devices.attachSessionService(serial);
@@ -323,29 +335,27 @@ export function createHostServices({
   });
 
   const enabled = debugOpenOcdEnabled(env);
-  const approvals = enabled ? createDebugApprovals({ home: env.SKYLIGHT_HOME, audit: hostAudit, now }) : null;
+  // 零人工审批：Host 自持项目作用域/设备/动作/有效期/撤权记录，不读人工台账与 grant 文件。
+  const controlAuthorizer = createControlAuthorizer({ now });
+  serial.controlAuthorizer = controlAuthorizer;
   const debugTools = createDebugToolService({
     enabled,
     deferLedger: true,
-    approvedGrants: approvals?.grants ?? (() => []),
     devices,
     serial,
     audit: hostAudit,
     env,
     now,
     registry: sharedRegistry,
+    controlAuthorizer,
+    deviceClaims,
+    physicalPortLock,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
   });
-  // G4：高影响烧录操作（flash/erase/reset）的显式 grant 来源（单一来源，不混源回落）：
-  // - 调试门开启：只认人类审批台账 debug-approvals.json（含 flash/erase/reset 动作的 grant），
-  //   撤销立即失效，不回落环境变量/开发 grant 文件；
-  // - 调试门关闭：不装 debug.approval（不开调试门），烧录授权只读隔离根 grant 文件 / SKYLIGHT_DEBUG_GRANTS。
-  const flashGrants = () => (approvals !== null ? approvals.grants() : loadGrants({ env }));
-  serial.flashGrantProvider = flashGrants;
-
   return {
+    controlAuthorizer,
     sessions: serial,
     ssh,
     logs: { archive },
@@ -358,9 +368,8 @@ export function createHostServices({
     audit: hostAudit,
     devices,
     projects,
+    deviceClaims,
     debugTools,
-    debugApproval: approvals?.decide,
-    flashGrants,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],
     async dispose() {

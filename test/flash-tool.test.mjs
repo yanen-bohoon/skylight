@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createSerialFlashTool } from '../host/flash-tool.js';
+import { readFileSync } from 'node:fs';
+import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
+import { createSerialFlashTool as createRawSerialFlashTool } from '../host/flash-tool.js';
+import { FLASH_LIVE_AUTH } from '../host/actions.js';
 import { SerialLogService } from '../host/serial-service.js';
 
 const FIRMWARE = Buffer.from('firmware-image');
@@ -34,9 +37,12 @@ function createFileSystem(files = { 'C:\\firmware.bin': FIRMWARE }) {
 
 function createProcessRunner() {
   const calls = [];
+  const writePayloads = [];
   const queue = [];
   const runner = async (command, args, options) => {
     calls.push({ command, args, options });
+    const wIdx = args.indexOf('write_flash');
+    if (wIdx !== -1) writePayloads.push(readFileSync(args[wIdx + 2]));
     if (queue.length === 0) {
       if (args.includes('chip_id') || args.includes('flash_id')) {
         return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n', stderr: '' };
@@ -47,7 +53,7 @@ function createProcessRunner() {
     if (next instanceof Error) throw next;
     return next;
   };
-  return { runner, calls, queue };
+  return { runner, calls, queue, writePayloads };
 }
 
 function createService() {
@@ -55,8 +61,8 @@ function createService() {
   let active = true;
   let suspended = false;
   const session = {
-    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, state: 'connected', generation: 1 }),
-    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: null, generation: 1, state: 'connected' }),
+    getInfo: () => ({ id: 'session-1', path: 'COM7', baudRate: 115200, stableId: 'USB\\TEST\\STABLE1', state: 'connected', generation: 1 }),
+    getIdentity: () => ({ id: 'session-1', path: 'COM7', stableId: 'USB\\TEST\\STABLE1', generation: 1, state: 'connected' }),
   };
   const service = {
     findSerialSession: ({ sessionId, scope } = {}) => {
@@ -271,15 +277,17 @@ test('serial_flash flash: executes directly without approval, closes/suspends th
   assert.ok(service.events.some((event) => event.startsWith('workflow:plan:')));
   assert.ok(service.events.some((event) => event.startsWith('workflow:success:')));
   const writeCall = process.calls.at(-1);
-  assert.deepEqual(writeCall.args, [
+  assert.deepEqual(writeCall.args.slice(0, -1), [
     '-m', 'esptool',
     '--chip', 'esp32',
     '--port', 'COM7',
     '--baud', '115200',
     'write_flash',
     '0x10000',
-    'C:\\firmware.bin',
   ]);
+  // 驱动消费已核验的不可变快照文件，内容与发起固件逐字节一致。
+  assert.equal(process.writePayloads.length, 1);
+  assert.deepEqual(process.writePayloads[0], FIRMWARE);
 });
 
 test('serial_flash flash: refuses without an active Host session and never opens a port', async () => {
@@ -732,7 +740,8 @@ test('serial_flash verify:false: omit --verify, never emit invalid --no-verify, 
   assert.equal(flashed.plan.verify, false);
   const writeCall = process.calls.at(-1);
   const writeIndex = writeCall.args.indexOf('write_flash');
-  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 3), ['write_flash', '0x10000', 'C:\\firmware.bin']);
+  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 2), ['write_flash', '0x10000']);
+  assert.deepEqual(process.writePayloads.at(-1), FIRMWARE);
   assert.equal(writeCall.args.includes('--no-verify'), false);
   assert.equal(writeCall.args.includes('--verify'), false);
   assert.equal(process.calls.length, 2);
@@ -783,4 +792,39 @@ test('serial_flash verify:false: esptool lacking --verify fails flash/invalid-pl
   assert.equal(stillWorks.ok, true, JSON.stringify(stillWorks));
   assert.equal(stillWorks.verification, 'passed');
   assert.equal(unsupported.process.calls.at(-1).args.includes('--no-verify'), false);
+});
+
+
+test('DOT-002: live auth returning ok without invoking finalSubmit never reaches the driver', async () => {
+  const { tool, process } = createTool();
+  const noFinalSubmit = async () => ({ ok: true });
+  for (const args of [
+    { action: 'probe', devSessionId: 'session-1', portPath: 'COM7' },
+    { action: 'flash', devSessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7' },
+  ]) {
+    const result = await tool.execute(args, { scope: FLASH_SCOPE, [FLASH_LIVE_AUTH]: noFinalSubmit });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, false, JSON.stringify(result));
+    assert.equal(result.error?.details?.reason, 'final-submit-not-invoked', JSON.stringify(result));
+  }
+  assert.equal(process.calls.length, 0, '未调用 finalSubmit 时不得启动任何驱动');
+});
+
+test('DOT-002: missing live authorization callback refuses before any hardware driver call', async () => {
+  const process = createProcessRunner();
+  const service = createService();
+  const tool = createRawSerialFlashTool({
+    service: service.service,
+    processRunner: process.runner,
+    fileSystem: createFileSystem(),
+    resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
+    now: () => 1000,
+  });
+  const result = await tool.execute({
+    action: 'flash', devSessionId: 'session-1', firmwarePath: 'C:\\firmware.bin', offset: '0x10000', portPath: 'COM7',
+  }, { scope: FLASH_SCOPE });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'session/scope-required', JSON.stringify(result));
+  assert.equal(result.error.details?.reason, 'grant-source-unavailable', JSON.stringify(result.error));
+  assert.equal(process.calls.length, 0, '缺活体授权回调不得启动 esptool');
 });

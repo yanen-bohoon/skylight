@@ -1,25 +1,19 @@
 /**
- * Debug 五工具的 grant 绑定与配置（L1）。
+ * Host 侧动作自动判定的规范化与有效期/撤权记录（L1）。
  *
- * v2.0 §2 要求授权绑定项目、设备、动作、影响、范围及有效期；本模块只做数据
- * 规范化/校验与隔离根里的受控配置文件读写，不是第二套身份或令牌系统：
- * 令牌仍由 client-registry 决定主体与项目，grant 只决定“这次动作能不能对该设备做”。
+ * 零人工审批：不读环境 grant、不读隔离根 grant 文件、不读人工审批台账，也不接受
+ * 请求体里自称已批准或自报 agent/项目字段。可信判据只有 Host 自己登记的令牌作用域、
+ * 真实目标设备绑定、动作影响、有效期与撤权记录；外部软件点选「允许」没有签名票据
+ * 到达 Host 时，不能由此证明外部授权（见 test/external-authority-boundary.test.mjs）。
  *
- * 配置来源（优先级从高到低）：
- * 1. 显式传入的 `grants` 数组（测试/管理入口）；
- * 2. 环境变量 `SKYLIGHT_DEBUG_GRANTS`（JSON 数组）；
- * 3. 隔离 `SKYLIGHT_HOME` 下的 `debug-grants.json`（由 `scripts/debug-five/grant.mjs` 签发）。
+ * `normalizeGrant` / `evaluateGrant` 保留为 Host 自动判定的数据形态与核对原语，
+ * 供动作层与五工具层复用；`findGrant`、`loadGrants`、`readGrantsFile`、
+ * `writeGrantsFile` 与 grant CLI 不再是授权来源。
  *
- * 不把“自称已批准”的请求字段当授权：只有这里的 grant 记录能通过。
+ * 历史上签发的 debug-grants.json / debug-approvals.json 与审计文件不被清理或改写。
  */
 
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
-
-export const DEBUG_GRANTS_FILENAME = 'debug-grants.json';
-export const GRANT_SCOPES = Object.freeze(['device']);
-export const GRANT_IMPACTS = Object.freeze(['read', 'write', 'control', 'pause', 'reset', 'power', 'connect', 'capture', 'step', 'breakpoint', 'watchpoint', 'trace', 'experiment']);
-
+import { GRANT_IMPACTS, GRANT_SCOPES } from './host-policy.js';
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
@@ -77,45 +71,6 @@ export function normalizeGrants(list) {
   return out;
 }
 
-/** 读取隔离根里的 grant 文件；文件不存在/损坏按空表处理（不抛）。 */
-export function readGrantsFile(home) {
-  const dir = textOf(home);
-  if (dir === null) return [];
-  const file = join(resolve(dir), DEBUG_GRANTS_FILENAME);
-  if (!existsSync(file)) return [];
-  try {
-    return normalizeGrants(JSON.parse(readFileSync(file, 'utf8')));
-  } catch {
-    return [];
-  }
-}
-
-/** 写入隔离根里的 grant 文件（0600）；调用方必须已经确认 home 是隔离目录。 */
-export function writeGrantsFile(home, grants) {
-  const dir = textOf(home);
-  if (dir === null) throw new TypeError('grant 文件需要隔离 home');
-  const normalized = normalizeGrants(grants);
-  const file = join(resolve(dir), DEBUG_GRANTS_FILENAME);
-  writeFileSync(file, `${JSON.stringify(normalized, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  return { file, count: normalized.length };
-}
-
-/** 从环境/隔离根加载 grant；显式 grants 数组优先。 */
-export function loadGrants({ env = process.env, grants = null } = {}) {
-  if (Array.isArray(grants)) return normalizeGrants(grants);
-  const raw = textOf(env?.SKYLIGHT_DEBUG_GRANTS);
-  if (raw !== null) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return normalizeGrants(parsed);
-    } catch {
-      // 非法 JSON 不静默变成放行：返回空表，后续授权会以 grant-missing 拒绝。
-      return [];
-    }
-  }
-  return readGrantsFile(env?.SKYLIGHT_HOME);
-}
-
 /**
  * 判断一条 grant 是否覆盖本次动作。
  *
@@ -149,11 +104,4 @@ export function isCleanupGrant(grant) {
   return isPlainObject(grant)
     && Array.isArray(grant.actions) && grant.actions.length === 1 && grant.actions[0] === 'cleanup'
     && Array.isArray(grant.impact) && grant.impact.length === 1 && grant.impact[0] === 'control';
-}
-
-/** 按 id 找 grant；返回原始 grant 或 null。 */
-export function findGrant(grants, grantRef) {
-  const id = textOf(grantRef);
-  if (id === null) return null;
-  return grants.find((grant) => grant.id === id) ?? null;
 }

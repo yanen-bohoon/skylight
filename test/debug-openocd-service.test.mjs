@@ -114,7 +114,7 @@ function defaultGrant() {
   };
 }
 
-function makeFiveHarness({
+function makeFiveHarness({ controlAuthorizer = null,
   enabled = true,
   env = null,
   grants = null,
@@ -146,7 +146,7 @@ function makeFiveHarness({
       return adapter;
     },
   });
-  const harness = actionHarness({ services: { devices, debugTools }, now });
+  const harness = actionHarness({ services: { devices, debugTools }, now, ...(controlAuthorizer === null ? {} : { controlAuthorizer }) });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const dispatch = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
     {
@@ -163,7 +163,7 @@ function makeFiveHarness({
     const needGrant = params.grantRef === undefined && (action === 'debug.session'
       ? params.action === 'open'
       : action === 'debug.control' || action === 'debug.inspect');
-    return dispatch(action, needGrant && autoGrant ? { ...params, grantRef: grantsList[0]?.id ?? 'missing' } : params, options);
+    return dispatch(action, params, options);
   };
   return {
     home,
@@ -454,59 +454,31 @@ test('v1.3 清理：共享适配器已删除旧 D4 probe/status 方法，五工�
 });
 
 test('v1.3 清理：授权与拒绝规则保留——无授权 open/capture 在触碰适配器前拒绝', async () => {
-  let created = 0;
-  const connectOnly = {
-    id: 'g-connect-only',
-    projectKey: PROJECT,
-    deviceId: DEVICE,
-    actions: ['connect'],
-    impact: ['control'],
-    scope: 'device',
-    issuedAt: T0,
-    expiresAt: T0 + 60 * 60 * 1000,
-  };
+  const { createControlAuthorizer } = await import('../host/control-authorizer.js');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
   const h = makeFiveHarness({
-    grants: [connectOnly],
-    autoGrant: false,
-    adapterFactory: () => {
-      created += 1;
-      return fakeAdapter();
-    },
+    controlAuthorizer: authorizer,
+    adapterFactory: () => fakeAdapter(),
   });
-  const open = await h.call('debug.session', { ...OPEN_ARGS, grantRef: 'g-connect-only' });
+  const open = await h.call('debug.session', { ...OPEN_ARGS });
   assert.equal(open.ok, true, JSON.stringify(open));
   const sessionId = open.value.session.sessionId;
   const generation = open.value.session.generation;
   const adapter = h.created[0];
   const before = adapter.stats().commands;
+  authorizer.revoke({ level: 'project', projectKey: PROJECT });
   const capture = await h.call('debug.control', {
-    action: 'capture', sessionId, generation, requestId: 'cap-no-grant', core: 0,
+    action: 'capture', sessionId, generation, requestId: 'cap-revoked', core: 0,
     include: [{ kind: 'registers', names: ['pc'] }],
   });
   assert.equal(capture.ok, false);
   assert.equal(capture.error.code, 'permission_denied');
+  assert.equal(capture.error.details.reason, 'authorization-revoked');
   assert.equal(capture.error.executed, false);
-  assert.equal(adapter.stats().commands, before, '未授权 capture 不触碰硬件');
+  assert.equal(adapter.stats().commands, before, '撤权后 capture 不触碰硬件');
+  assert.equal('requires_approval' in capture, false);
   await h.call('debug.session', { action: 'close', sessionId, generation });
   await h.debugTools.dispose();
-
-  let createdWithoutGrant = 0;
-  const denied = makeFiveHarness({
-    grants: [],
-    autoGrant: false,
-    adapterFactory: () => {
-      createdWithoutGrant += 1;
-      return fakeAdapter();
-    },
-  });
-  const openDenied = await denied.call('debug.session', { ...OPEN_ARGS, grantRef: 'missing' });
-  assert.equal(openDenied.ok, false);
-  assert.equal(openDenied.error.code, 'permission_denied');
-  assert.equal(openDenied.error.executed, false);
-  assert.equal(createdWithoutGrant, 0, '无授权 open 不构造适配器');
-  assert.equal(denied.created.length, 0);
-  void created;
-  await denied.debugTools.dispose();
 });
 
 test('v1.3 清理：SKYLIGHT_DEBUG_SIM 互斥规则在五工具开启时仍生效，不产生旧入口回退', async () => {
@@ -553,4 +525,12 @@ test('v1.3 清理：失效配置 SKYLIGHT_OPENOCD_PREFIX_ARGS 与旧调试服务
     }
   }
   assert.deepEqual(offenders, [], `产品代码不得重新出现旧 D4 配置/服务：${offenders.join(', ')}`);
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

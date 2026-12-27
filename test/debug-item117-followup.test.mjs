@@ -124,15 +124,10 @@ function makeHarness({ mode = 'normal', fakeEnv = {}, connectionLogSettleMs = 10
   const harness = actionHarness({ services: { devices, debugTools }, now: () => T0 });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const call = (action, params = {}, options = {}) => {
-    const needGrant = params.grantRef === undefined && (
-      (action === 'debug.session' && params.action === 'open')
-      || action === 'debug.control'
-      || action === 'debug.inspect'
-    );
     return harness.dispatcher.dispatchDebug(
       {
         action,
-        params: { projectKey: PROJECT, ...(needGrant ? { grantRef: defaultGrant.id } : {}), ...withDevSessionId(params) },
+        params: { projectKey: PROJECT, ...withDevSessionId(params) },
         client: { kind: 'mcp', pid: 1 },
       },
       {

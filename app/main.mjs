@@ -638,7 +638,9 @@ export async function createMainHost({
         const state = readHostShellStatus();
         return state.attached === true || state.windowOpen === true;
       },
-      spawnShell: (options) => spawnShell({ reason: options?.reason ?? 'host-ready' }),
+      spawnShell: (options) => spawnShell({
+        reason: options?.reason ?? 'host-ready',
+      }),
     })
     : null;
 
@@ -766,7 +768,6 @@ export async function createMainHost({
     host.ssh = wired.ssh ?? null;
     for (const missing of wired.unavailable ?? []) warn(`[host] 服务未装配：${missing}`);
   }
-
   // ④ 动作面 + HTTP 服务器：先接好服务、再监听，最后才宣告 URL。
   //    `/events` 要读会话投影，`/channel/stream` 要订阅会话，所以 `service` 传同一个会话服务。
   const http = createServer === undefined
@@ -825,6 +826,7 @@ export async function createMainHost({
       }),
     },
     now,
+    ...(wired?.controlAuthorizer === undefined ? {} : { controlAuthorizer: wired.controlAuthorizer }),
   });
   http.attach?.({ dispatcher: host.dispatcher });
   host.http = http;
@@ -1284,7 +1286,10 @@ async function main() {
     });
   } catch (error) {
     // 管道已被另一个实例绑住 = 输掉锁竞争（L4 exit 2）；其它启动失败是 exit 1。
-    process.stderr.write(`[host] 启动失败：${error?.message ?? error}\n`);
+    const code = typeof error?.code === 'string' ? error.code : null;
+    const reason = typeof error?.details?.reason === 'string' ? error.details.reason : null;
+    const suffix = code === null ? '' : ` [${code}${reason === null ? '' : `:${reason}`}]`;
+    process.stderr.write(`[host] 启动失败：${error?.message ?? error}${suffix}\n`);
     process.exitCode = error?.code === 'EADDRINUSE' ? 2 : 1;
     return;
   }

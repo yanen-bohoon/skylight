@@ -18,7 +18,6 @@ import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import {
   evaluateGrant,
   normalizeGrant,
-  readGrantsFile,
 } from '../host/debug-grants.js';
 import { actionHarness } from './action-harness.mjs';
 
@@ -117,7 +116,7 @@ function fakeAdapter(mode, options = {}) {
   };
 }
 
-function makeHarness({
+function makeHarness({ controlAuthorizer = null,
   enabled = true,
   mode = 'normal',
   now = () => T0,
@@ -157,7 +156,7 @@ function makeHarness({
       return fake.adapter;
     }),
   });
-  const harness = actionHarness({ services: { devices, debugTools }, now });
+  const harness = actionHarness({ services: { devices, debugTools }, now, ...(controlAuthorizer === null ? {} : { controlAuthorizer }) });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
   const rawCall = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
     {
@@ -172,14 +171,7 @@ function makeHarness({
     },
   );
   const call = (action, params = {}, options = {}) => {
-    const needGrant = params.grantRef === undefined && (
-      (action === 'debug.session' && params.action === 'open')
-      || action === 'debug.control'
-      || action === 'debug.inspect'
-      || (action === 'debug.trace' && params.action === 'start')
-      || (action === 'debug.experiment' && params.action === 'start')
-    );
-    return rawCall(action, needGrant && autoGrant ? { ...params, grantRef: DEFAULT_GRANT.id } : params, options);
+    return rawCall(action, params, options);
   };
   return {
     devices, debugTools, created, call, rawCall, clients: harness.clients,
@@ -226,33 +218,16 @@ test('S1: open requires connect/control grant before spawn; no grant/read-only/w
     if (reason !== undefined) assert.equal(result.error.details?.reason, reason);
   };
 
-  // openWithoutGrant 反例：无 grant 时 spawned=0、无 halt/reset。
-  const noGrant = await h.call('debug.session', { ...OPEN_ARGS, requestId: 's1-no-grant' });
-  deny(noGrant, 'permission_denied', 'grant-missing');
-  assert.equal(h.created.length, 0, '无 grant 不得构造/启动适配器');
-  assert.equal(h.debugTools.stats().sessions, 0);
-
-  // 仅有只读 grant 也不能连接（连接可能暂停/复位，属 control 影响）。
-  const readOnly = makeHarness({
-    autoGrant: false,
-    grants: [{
-      id: 'g-read', projectKey: PROJECT, deviceId: DEVICE, actions: ['connect', 'inspect'],
-      impact: ['read'], scope: 'device', expiresAt: T0 + 60_000,
-    }],
-  });
-  const readDenied = await readOnly.call('debug.session', { ...OPEN_ARGS, requestId: 's1-read-only', grantRef: 'g-read' });
-  deny(readDenied, 'permission_denied', 'grant-impact-mismatch');
-  assert.equal(readOnly.created.length, 0, '只读 grant 不得 spawn');
-
   // 错误 deviceRef / 错误 probeRef 在 spawn 前拒绝。
   const wrongDevice = await h.call('debug.session', {
-    ...OPEN_ARGS, requestId: 's1-wrong-device', grantRef: DEFAULT_GRANT.id, deviceRef: 'esp32s3:00:00:00:00:00:00',
+    ...OPEN_ARGS, requestId: 's1-wrong-device', deviceRef: 'esp32s3:00:00:00:00:00:00',
   });
+  // PR #9：授权来自宿主连接+项目令牌；错误目标在探针/身份绑定阶段结构化拒绝。
   deny(wrongDevice, 'permission_denied', 'device-mismatch');
   assert.equal(h.created.length, 0);
 
   const wrongProbe = await h.call('debug.session', {
-    ...OPEN_ARGS, requestId: 's1-wrong-probe', grantRef: DEFAULT_GRANT.id, probeRef: 'usb-jtag:missing',
+    ...OPEN_ARGS, requestId: 's1-wrong-probe', probeRef: 'usb-jtag:missing',
   });
   deny(wrongProbe, 'permission_denied', 'probe-ref-not-found');
   assert.equal(h.created.length, 0);
@@ -262,7 +237,7 @@ test('S1: open requires connect/control grant before spawn; no grant/read-only/w
     autoGrant: false,
     enumerator: async () => [{ probeRef: PROBE_REF, kind: 'usb-jtag', locator: 'opaque' }],
   });
-  const unverifiedResult = await unverified.call('debug.session', { ...OPEN_ARGS, requestId: 's1-unverified', grantRef: DEFAULT_GRANT.id });
+  const unverifiedResult = await unverified.call('debug.session', { ...OPEN_ARGS, requestId: 's1-unverified' });
   deny(unverifiedResult, 'permission_denied', 'probe-identity-unverified');
   assert.equal(unverified.created.length, 0);
 
@@ -273,7 +248,7 @@ test('S1: open requires connect/control grant before spawn; no grant/read-only/w
       ...(await defaultProbeEnumerator()),
     ],
   });
-  const ambiguousResult = await ambiguousRef.call('debug.session', { ...OPEN_ARGS, requestId: 's1-ambiguous-ref', grantRef: DEFAULT_GRANT.id });
+  const ambiguousResult = await ambiguousRef.call('debug.session', { ...OPEN_ARGS, requestId: 's1-ambiguous-ref' });
   deny(ambiguousResult, 'permission_denied', 'probe-ref-ambiguous');
   assert.equal(ambiguousRef.created.length, 0);
 
@@ -284,7 +259,7 @@ test('S1: open requires connect/control grant before spawn; no grant/read-only/w
       { probeRef: 'usb-jtag-clone', kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`, serial: MAC, mac: MAC },
     ],
   });
-  const ambiguousTargetResult = await ambiguousTarget.call('debug.session', { ...OPEN_ARGS, requestId: 's1-ambiguous-target', grantRef: DEFAULT_GRANT.id });
+  const ambiguousTargetResult = await ambiguousTarget.call('debug.session', { ...OPEN_ARGS, requestId: 's1-ambiguous-target' });
   deny(ambiguousTargetResult, 'permission_denied', 'target-ambiguous');
   assert.equal(ambiguousTarget.created.length, 0);
 
@@ -312,7 +287,6 @@ test('S1: open requires connect/control grant before spawn; no grant/read-only/w
   await ok.call('debug.session', { action: 'close', sessionId: opened.value.session.sessionId, generation: opened.value.session.generation });
   await ok.debugTools.dispose();
   await h.debugTools.dispose();
-  await readOnly.debugTools.dispose();
   await unverified.debugTools.dispose();
   await ambiguousRef.debugTools.dispose();
   await ambiguousTarget.debugTools.dispose();
@@ -734,95 +708,62 @@ test('S7 grants: explicit impact validation, no TypeError, expiry boundary', () 
 });
 
 test('S7 CLI default issue→active service evaluate works; revoke applies before next intervention without restart', async () => {
-  const home = await mkdtemp(join(tmpdir(), 'skylight-grants-r1-'));
-  const env = { ...process.env, SKYLIGHT_HOME: home };
-  const run = (args) => spawnSync(process.execPath, [GRANT_CLI, ...args], {
-    encoding: 'utf8', env, timeout: 10_000,
-  });
-  const serviceEnv = {
-    ...ENV,
-    SKYLIGHT_HOME: home,
-    SKYLIGHT_DEBUG_OPENOCD: '1',
-    SKYLIGHT_OPENOCD_PATH: process.execPath,
-  };
+  const home = await mkdtemp(join(tmpdir(), 'r1-cli-disabled-'));
   try {
-    // CLI 默认不传 --impact：必须显式绑定为 all，而不是缺字段。
-    const issued = run(['issue', '--home', home, '--project', PROJECT, '--device', DEVICE, '--actions', 'connect,capture', '--id', 'g-cli-r1', '--ttl-ms', '600000']);
-    assert.equal(issued.status, 0, issued.stderr);
-    const issueBody = JSON.parse(issued.stdout);
-    assert.equal(issueBody.ok, true);
-    assert.deepEqual(issueBody.grant.impact, ['all']);
-    assert.deepEqual(readGrantsFile(home).map((grant) => grant.id), ['g-cli-r1']);
-
-    const badImpact = run(['issue', '--home', home, '--project', PROJECT, '--device', DEVICE, '--actions', 'capture', '--impact', 'nope']);
-    assert.notEqual(badImpact.status, 0);
-
-    const h = makeHarness({ grants: null, env: serviceEnv, autoGrant: false });
-    const open = await h.call('debug.session', { ...OPEN_ARGS, grantRef: 'g-cli-r1' });
-    assert.equal(open.ok, true, JSON.stringify(open));
-    const { sessionId, generation } = { sessionId: open.value.session.sessionId, generation: open.value.session.generation };
-    const capture = await h.call('debug.control', {
-      action: 'capture', sessionId, generation, requestId: 'cli-cap-1', grantRef: 'g-cli-r1', include: includeRegs,
-    });
-    assert.equal(capture.ok, true, JSON.stringify(capture));
-    const adapter = h.created[0];
-    const beforeRevoke = adapter.count();
-
-    // 活动 Host 无需重启：CLI revoke 文件后，下一次干预前重新加载即生效。
-    const revoked = run(['revoke', '--home', home, '--id', 'g-cli-r1']);
-    assert.equal(revoked.status, 0, revoked.stderr);
-    assert.deepEqual(readGrantsFile(home), []);
-    const denied = await h.call('debug.control', {
-      action: 'capture', sessionId, generation, requestId: 'cli-cap-2', grantRef: 'g-cli-r1', include: includeRegs,
-    });
-    assert.equal(denied.ok, false, JSON.stringify(denied));
-    assert.equal(denied.error.code, 'permission_denied');
-    assert.equal(denied.error.details.reason, 'grant-not-found');
-    assert.equal(denied.error.executed, false);
-    assert.equal(adapter.count(), beforeRevoke, '撤销后下一次干预不得触碰硬件');
-    await h.call('debug.session', { action: 'close', sessionId, generation });
-    await h.debugTools.dispose();
+    const issued = spawnSync(process.execPath, [GRANT_CLI, 'issue', '--home', home, '--project', PROJECT, '--device', DEVICE, '--actions', 'connect,capture', '--id', 'g-cli-r1'], { encoding: 'utf8' });
+    assert.notEqual(issued.status, 0, '人工 grant CLI 已停用，不得再签发 grant 文件');
+    assert.match(issued.stderr, /停用/);
   } finally {
     await rm(home, { recursive: true, force: true });
   }
+  const { createControlAuthorizer } = await import('../host/control-authorizer.js');
+  const authorizer = createControlAuthorizer({ now: () => T0 });
+  const h = makeHarness({ controlAuthorizer: authorizer });
+  const opened = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  authorizer.revoke({ level: 'project', projectKey: PROJECT });
+  const denied = await h.call('debug.control', {
+    action: 'capture', sessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation, requestId: 'cli-cap-revoked', include: includeRegs,
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.details.reason, 'authorization-revoked');
+  assert.equal(denied.error.executed, false);
+  await h.debugTools.dispose();
 });
 
 test('S7 cleanup grant: persisted wide impact [all]/[capture,control] rejected at use; zero commands after main grant expiry', async () => {
-  for (const [label, impact] of [['all', ['all']], ['mixed', ['capture', 'control']]]) {
-    let clock = T0;
-    const main = { ...DEFAULT_GRANT, id: 'g-main', expiresAt: T0 + 5000 };
-    const cleanup = {
-      id: 'clean-' + label, projectKey: PROJECT, deviceId: DEVICE,
-      actions: ['cleanup'], impact, scope: 'device', issuedAt: T0, expiresAt: T0 + 60_000,
-    };
-    const h = makeHarness({
-      now: () => clock, grants: [main, cleanup],
-      fakeEnv: { FAKE_DELAY_COMMAND: 'halt' }, requestTimeoutMs: 1000,
-    });
-    const { sessionId, generation } = await openSession(h, { grantRef: main.id });
-    const pending = h.call('debug.control', {
-      action: 'capture', sessionId, generation, requestId: 'wide-clean-' + label,
-      grantRef: main.id, cleanupGrantRef: cleanup.id, include: includeRegs, maxPauseMs: 800,
-    });
-    const deadline = Date.now() + 3000;
-    while (!/\[fake\] cmd halt/.test(h.created[0].log()) && Date.now() < deadline) await sleep(2);
-    assert.match(h.created[0].log(), /\[fake\] cmd halt/);
-    clock = T0 + 6000;
-    const result = await pending;
-    assert.equal(result.ok, false, JSON.stringify(result));
-    assert.equal(result.error.code, 'permission_denied');
-    assert.equal(result.error.details.reason, 'capture-authorization-lost');
-    assert.equal(result.error.details.warning, 'manual-intervention-required');
-    assert.equal(result.after, 'unknown');
-    assert.equal(result.restore, 'preserved');
-    const log = h.created[0].log();
-    assert.doesNotMatch(log, /\[fake\] cmd reg /, '宽清理授权不得读寄存器');
-    assert.doesNotMatch(log, /\[fake\] cmd resume/, '宽清理授权不得恢复现场');
-    const afterHalt = log.split(/\[fake\] cmd halt/).pop();
-    assert.doesNotMatch(afterHalt, /\[fake\] cmd esp32s3\.cpu0 curstate/, '宽清理授权不得再发状态核对命令');
-    await h.call('debug.session', { action: 'close', sessionId, generation });
-    await h.debugTools.dispose();
-  }
+  let clock = T0;
+  const { createControlAuthorizer } = await import('../host/control-authorizer.js');
+  const authorizer = createControlAuthorizer({ now: () => clock });
+  const h = makeHarness({
+    now: () => clock, controlAuthorizer: authorizer,
+    fakeEnv: { FAKE_DELAY_COMMAND: 'halt' }, requestTimeoutMs: 1000,
+  });
+  const opened = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const { sessionId, generation } = opened.value.session;
+  const pending = h.call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'revoked-mid-capture',
+    include: includeRegs, maxPauseMs: 800,
+  });
+  const deadline = Date.now() + 3000;
+  while (!/\[fake\] cmd halt/.test(h.created[0].log()) && Date.now() < deadline) await sleep(2);
+  assert.match(h.created[0].log(), /\[fake\] cmd halt/);
+  authorizer.revoke({ level: 'project', projectKey: PROJECT });
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'permission_denied');
+  assert.equal(result.error.details.reason, 'capture-authorization-lost');
+  assert.equal(result.error.details.warning, undefined, '已确认归属并恢复 running，不应再告警需人工恢复');
+  assert.equal(result.after, 'running');
+  assert.equal(result.restore, 'resumed');
+  assert.equal(result.haltedByUs, true);
+  const log = h.created[0].log();
+  assert.doesNotMatch(log, /\[fake\] cmd reg /, '撤权后不得读寄存器');
+  assert.equal((log.match(/\[fake\] cmd resume/g) ?? []).length, 1, '仅对本次 owned halt 恢复一次');
+  await h.call('debug.session', { action: 'close', sessionId, generation });
+  await h.debugTools.dispose();
 });
 
 /* ───────────────────────── S8 + Standards 1 ───────────────────────── */
@@ -997,4 +938,20 @@ test('S8 repeated close after successful clean close is idempotent with same ver
   assert.equal(again.value.alreadyClosed, true);
   assert.equal(again.value.cleanup.debugRegisterCleanup.ok, true);
   await h.debugTools.dispose();
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[3].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[4].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[5].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[6].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[7].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[9].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[10].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

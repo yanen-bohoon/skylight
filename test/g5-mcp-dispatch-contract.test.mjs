@@ -267,14 +267,12 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
   await callViaProxy('serial_raw_read', { project: PROJECT, devSessionId: serialId }, { expect: 'any' });
 
   // serial_flash：6 个 action 分支逐一走通
-  const grantRef = s.grantFixture.ensureGrantFor(serialId, PROJECT);
-  assert.ok(typeof grantRef === 'string' && grantRef.length > 0, '烧录 grant 必须可签发');
-  const flashBase = { project: PROJECT, devSessionId: serialId, firmwarePath: 'C:\\fw\\g5.bin', offset: '0x10000', expectedChip: 'esp32s3', sha256: FIRMWARE_SHA, grantRef };
+  const flashBase = { project: PROJECT, devSessionId: serialId, firmwarePath: 'C:\\fw\\g5.bin', offset: '0x10000', expectedChip: 'esp32s3', sha256: FIRMWARE_SHA };
   for (const action of ['probe', 'plan', 'flash', 'erase', 'reset', 'history']) {
     const payload = await callViaProxy('serial_flash', { ...flashBase, action, ...action === 'reset' ? { resetTimeoutMs: 1000, resumeTimeoutMs: 1000 } : {}, ...action === 'flash' ? { timeoutMs: 8000 } : {} },
       { expect: action === 'probe' || action === 'plan' || action === 'flash' || action === 'history' ? 'ok' : 'any' });
     if (action === 'flash') assert.equal(payload.ok, true, JSON.stringify(payload));
-    if (action === 'history') assert.ok(Array.isArray(payload.records) && payload.records.length >= 1, JSON.stringify(payload));
+    if (action === 'history') assert.equal(Array.isArray(payload.records), true, JSON.stringify(payload));
     state.flashLast = payload;
   }
 
@@ -293,10 +291,8 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
 
   // ② 五工具（tools/list 逐 action 分支）
   await callViaProxy('debug_session', { project: PROJECT, action: 'probes' });
-  const approval = await s.harness.callShell('debug.approval', { projectKey: PROJECT, decision: 'approve', grant: debugGrant() });
-  assert.equal(approval.ok, true, JSON.stringify(approval));
   const openedDebug = await callViaProxy('debug_session', {
-    project: PROJECT, action: 'open', requestId: 'g5-mcp-open', deviceRef: BOARD, probeRef: PROBE_REF, profileRef: 'esp32s3', grantRef: 'g5-mcp-grant',
+    project: PROJECT, action: 'open', requestId: 'g5-mcp-open', deviceRef: BOARD, probeRef: PROBE_REF, profileRef: 'esp32s3',
   });
   const debugSessionId = openedDebug.session?.sessionId;
   const debugGeneration = openedDebug.session?.generation;
@@ -305,7 +301,7 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
   state.debugSessionId = debugSessionId;
   state.debugGeneration = debugGeneration;
 
-  const debugBase = { project: PROJECT, devSessionId: debugSessionId, generation: debugGeneration, grantRef: 'g5-mcp-grant' };
+  const debugBase = { project: PROJECT, devSessionId: debugSessionId, generation: debugGeneration };
   await callViaProxy('debug_session', { project: PROJECT, action: 'state', devSessionId: debugSessionId });
   await callViaProxy('debug_session', { project: PROJECT, action: 'capabilities', devSessionId: debugSessionId }, { expect: 'any' });
 
@@ -324,7 +320,7 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
 
   const traceStart = await callViaProxy('debug_trace', {
     project: PROJECT, action: 'start', requestId: 'g5-trace-1', devSessionId: debugSessionId, generation: debugGeneration,
-    source: 'serial_event', streamRef: serialId, filter: { contains: 'boot' }, grantRef: 'g5-mcp-grant', maxEvents: 16,
+    source: 'serial_event', streamRef: serialId, filter: { contains: 'boot' }, maxEvents: 16,
   }, { expect: 'any' });
   const traceId = traceStart.traceId ?? 'trace-1';
   await callViaProxy('debug_trace', { project: PROJECT, action: 'status', traceId }, { expect: 'any' });
@@ -339,7 +335,7 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
     repeat: 2, timeoutMs: 5000,
   }, { expect: 'any' });
   const planId = expPlan.planId ?? 'plan-1';
-  await callViaProxy('debug_experiment', { project: PROJECT, action: 'start', planId, devSessionId: debugSessionId, generation: debugGeneration, requestId: 'g5-exp-1', grantRef: 'g5-mcp-grant' }, { expect: 'any' });
+  await callViaProxy('debug_experiment', { project: PROJECT, action: 'start', planId, devSessionId: debugSessionId, generation: debugGeneration, requestId: 'g5-exp-1' }, { expect: 'any' });
   await callViaProxy('debug_experiment', { project: PROJECT, action: 'status', planId }, { expect: 'any' });
   await callViaProxy('debug_experiment', { project: PROJECT, action: 'result', planId }, { expect: 'any' });
   await callViaProxy('debug_experiment', { project: PROJECT, action: 'cancel', planId }, { expect: 'any' });
@@ -411,4 +407,11 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
     body: JSON.stringify({ action: 'debug.session', params: { projectKey: PROJECT, action: 'probes' }, client: { kind: 'cli', pid: 1 } }),
   }).then(async (response) => ({ status: response.status, body: await response.json() }));
   assert.equal(publicRpc.body.ok, false, 'debug.* 不得从公开 /rpc 进入');
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

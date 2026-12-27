@@ -27,7 +27,10 @@ export const TOKEN_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/;
 
 /** 带 `code` 的错误，与 `host/operation-result.js` 的 `failure()` 信封同形（动作层 catch 后原样包）。 */
-const codedError = (code, message) => Object.assign(new Error(message), { code });
+const codedError = (code, message, details = null) => Object.assign(
+  new Error(message),
+  { code, ...(details !== null && typeof details === 'object' && Object.keys(details).length > 0 ? { details } : {}) },
+);
 
 /**
  * 等长比较：长度不同直接判否——`timingSafeEqual` 对不等长缓冲会抛，而令牌格式固定 43 字符，

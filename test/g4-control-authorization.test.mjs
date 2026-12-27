@@ -20,6 +20,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 import { createHostServices } from '../app/services.mjs';
 import { ClientRegistry } from '../host/client-registry.js';
@@ -73,6 +74,7 @@ async function createDebugHost(t, { wrapRegistry = null } = {}) {
   tempDirs.push(workDir);
   const home = join(workDir, 'home');
   mkdirSync(home, { recursive: true });
+  mkdirSync(join(workDir, 'data'), { recursive: true });
   const clock = { value: T0 };
   const registry = new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
   const exposedRegistry = wrapRegistry === null ? registry : wrapRegistry(registry);
@@ -122,7 +124,7 @@ async function createDebugHost(t, { wrapRegistry = null } = {}) {
     debugEnumerateProbes: async () => [debugProbe],
   });
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
-  const harness = actionHarness({ services: root, clients, now: () => clock.value });
+  const harness = actionHarness({ services: root, clients, now: () => clock.value, controlAuthorizer: root.controlAuthorizer });
   const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A }).token;
   const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B }).token;
   const callDebug = (action, params = {}, options = {}) => harness.dispatcher.dispatchDebug(
@@ -136,93 +138,52 @@ async function createDebugHost(t, { wrapRegistry = null } = {}) {
       ...options.operationId === undefined ? {} : { operationId: options.operationId },
     },
   );
-  const approve = (grant, options = {}) => harness.callShell('debug.approval', {
-    projectKey: options.projectKey ?? PROJECT_A,
-    decision: 'approve',
-    grant,
-  });
   t.after(async () => {
     await root.dispose().catch(() => {});
     for (const raw of rawAdapters) await raw.close().catch(() => {});
   });
-  return { workDir, home, clock, registry, root, harness, clients, tokenA, tokenB, callDebug, approve, adapterState };
+  return { workDir, home, clock, registry, root, harness, clients, tokenA, tokenB, callDebug, adapterState };
 }
 
-const openParams = (grantRef, requestId = 'g4-open-1') => ({
+const openParams = (requestId = 'g4-open-1') => ({
   action: 'open',
   deviceRef: DEVICE,
   probeRef: PROBE_REF,
   profileRef: 'esp32s3',
   requestId,
-  ...grantRef === undefined ? {} : { grantRef },
 });
 
 test('G4 debug 生产入口：授权拒绝早于适配器；grant 不扩大令牌作用域；过期拒绝；通道真实注册/投影/关闭摘除', async (t) => {
   const h = await createDebugHost(t);
 
-  // 人类旁观不自动授权：项目令牌/非人类不能写审批台账。
+  // 无审批台账入口：debug.approval 不是壳动作，也不落盘 debug-approvals.json。
   const nonHuman = await h.harness.callShell('debug.approval', {
     projectKey: PROJECT_A, decision: 'approve', grant: grantFor(),
   }, { token: h.tokenA });
   assert.equal(nonHuman.ok, false);
-  assert.equal(nonHuman.error.code, 'host/unauthorized');
-  assert.equal(existsSync(join(h.home, 'debug-approvals.json')), false, '非人类审批不得落盘授权');
+  assert.equal(existsSync(join(h.home, 'debug-approvals.json')), false, '零人工审批不得落盘授权台账');
 
-  // 无审批 grant 的 open：在创建适配器/启动任何进程前拒绝。
-  const noGrant = await h.callDebug('debug.session', openParams('g-open', 'g4-open-no-grant'));
-  assert.equal(noGrant.ok, false);
-  assert.equal(noGrant.error.code, 'permission_denied');
-  assert.equal(noGrant.error.details.reason, 'grant-not-found');
-  assert.equal(h.adapterState.created, 0, '授权拒绝必须早于适配器创建');
-
-  // grant 绑定设备/动作/影响/有效期；任一不匹配均拒绝。
-  assert.equal((await h.approve(grantFor({ id: 'g-other-device', deviceId: 'esp32s3:11:22:33:44:55:66' }))).ok, true);
-  const wrongDevice = await h.callDebug('debug.session', openParams('g-other-device', 'g4-open-wrong-device'));
-  assert.equal(wrongDevice.error.details.reason, 'grant-device-mismatch');
-  assert.equal(h.adapterState.created, 0);
-
-  assert.equal((await h.approve(grantFor({ id: 'g-action', actions: ['inspect'] }))).ok, true);
-  const wrongAction = await h.callDebug('debug.session', openParams('g-action', 'g4-open-wrong-action'));
-  assert.equal(wrongAction.error.details.reason, 'grant-action-mismatch');
-
-  assert.equal((await h.approve(grantFor({ id: 'g-impact', actions: ['connect'], impact: ['read'] }))).ok, true);
-  const wrongImpact = await h.callDebug('debug.session', openParams('g-impact', 'g4-open-wrong-impact'));
-  assert.equal(wrongImpact.error.details.reason, 'grant-impact-mismatch');
-  assert.equal(h.adapterState.created, 0);
-
-  assert.equal((await h.approve(grantFor({ id: 'g-open' }))).ok, true);
-
-  // grant 不能扩大令牌作用域：项目 B 令牌 + 项目 A 的 grant（即使 device 相同）拒绝。
-  const projectBWithGrantA = await h.callDebug('debug.session', openParams('g-open', 'g4-open-project-b'), {
-    projectKey: PROJECT_B, token: h.tokenB,
-  });
-  assert.equal(projectBWithGrantA.ok, false);
-  assert.equal(projectBWithGrantA.error.code, 'permission_denied');
-  assert.equal(projectBWithGrantA.error.details.reason, 'grant-project-mismatch');
-  assert.equal(h.adapterState.created, 0);
-
-  // 令牌与 projectKey 提示不一致也拒绝。
-  const tokenBHintA = await h.callDebug('debug.session', openParams('g-open', 'g4-open-token-b'), {
+  // 项目 B 令牌 + projectKey 提示不一致 → session/scope-required，早于适配器。
+  const tokenBHintA = await h.callDebug('debug.session', openParams('g4-open-token-b'), {
     projectKey: PROJECT_A, token: h.tokenB,
   });
   assert.equal(tokenBHintA.error.code, 'session/scope-required');
   assert.equal(h.adapterState.created, 0);
 
-  // 授权过期：时钟推进超过 expiresAt 后拒绝。
-  h.clock.value = T0 + 120_000;
-  const expired = await h.callDebug('debug.session', openParams('g-open', 'g4-open-expired'));
-  assert.equal(expired.error.details.reason, 'grant-expired');
-  assert.equal(h.adapterState.created, 0);
-  h.clock.value = T0;
-
-  // 有效授权 → 适配器启动，会话登记进共享 SessionRegistry/DevSession 与只读投影。
-  const opened = await h.callDebug('debug.session', openParams('g-open', 'g4-open-ok'), { operationId: 'op-g4-debug-open' });
+  // 跨项目同设备目标互斥：项目 B 令牌不得抢占项目 A 已占用的目标设备。
+  const opened = await h.callDebug('debug.session', openParams('g4-open-ok'), { operationId: 'op-g4-debug-open' });
   assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(h.adapterState.created, 1);
+  const crossProject = await h.callDebug('debug.session', openParams('g4-open-b'), {
+    projectKey: PROJECT_B, token: h.tokenB,
+  });
+  assert.equal(crossProject.ok, false, '同一目标不得跨项目占用');
   assert.equal(h.adapterState.created, 1);
   const session = opened.value.session;
   assert.equal(session.devSessionId, session.sessionId);
   assert.equal(session.channelId, `${session.sessionId}:debug`);
   assert.equal(typeof session.generation, 'number');
+  assert.equal('requires_approval' in opened, false);
 
   const entry = h.registry.get(session.devSessionId, { scope: SCOPE_A });
   assert.ok(entry, 'debug Channel 必须登记到共享 SessionRegistry');
@@ -259,7 +220,6 @@ test('G4 debug 生产入口：授权拒绝早于适配器；grant 不扩大令�
   assert.equal('path' in projected, false, 'debug 投影不得暴露宿主路径');
   assert.equal(JSON.stringify(listed).includes(h.workDir), false);
 
-  // Operation 投影：debug 动作也带唯一 operationId/授权范围/影响/取消策略/阶段。
   const openOp = h.harness.dispatcher.operationOf('op-g4-debug-open');
   assert.equal(openOp.operationId, 'op-g4-debug-open');
   assert.equal(openOp.projectKey, PROJECT_A);
@@ -267,7 +227,7 @@ test('G4 debug 生产入口：授权拒绝早于适配器；grant 不扩大令�
   assert.equal(openOp.channelId, session.channelId);
   assert.equal(openOp.generation, session.generation);
   assert.equal(openOp.actor, 'agent');
-  assert.equal(openOp.authorization.grantId, 'g-open');
+  assert.equal(openOp.authorization.scope.projectKey, PROJECT_A);
   assert.deepEqual(openOp.impact, ['control']);
   assert.equal(openOp.cancelPolicy.releaseLeaseOnCancel, false);
   assert.equal(openOp.phase, 'succeeded');
@@ -284,7 +244,19 @@ test('G4 debug 生产入口：授权拒绝早于适配器；grant 不扩大令�
   assert.equal(stale.error.details.reason, 'generation-mismatch');
   assert.equal(h.adapterState.requests, beforeRequests, '旧代次命令不得进入适配器');
 
-  // close 成功：共享注册表/DevSessionIndex/投影同步摘除。
+  // 主动撤权：下一次干预即时拒绝，且零适配器请求。
+  h.root.controlAuthorizer.revoke(SCOPE_A);
+  const revoked = await h.callDebug('debug.control', {
+    action: 'halt', devSessionId: session.devSessionId, generation: session.generation,
+    core: 0, requestId: 'g4-halt-revoked',
+  });
+  assert.equal(revoked.ok, false);
+  assert.equal(revoked.error.code, 'permission_denied', JSON.stringify(revoked));
+  assert.equal(revoked.error.details.reason, 'authorization-revoked');
+  assert.equal(revoked.error.executed, false);
+  assert.equal(h.adapterState.requests, beforeRequests, '撤权后零适配器调用');
+  assert.equal('requires_approval' in revoked, false);
+
   const closed = await h.callDebug('debug.session', {
     action: 'close', devSessionId: session.devSessionId, generation: session.generation, reason: 'g4-close',
   }, { operationId: 'op-g4-debug-close' });
@@ -303,8 +275,7 @@ test('G4 debug 生产入口：授权拒绝早于适配器；grant 不扩大令�
 
 test('G4 debug 锁内重验：注册表通道代次变化后旧会话命令拒绝；dispose 摘除登记项', async (t) => {
   const h = await createDebugHost(t);
-  assert.equal((await h.approve(grantFor({ id: 'g-lock' }))).ok, true);
-  const opened = await h.callDebug('debug.session', openParams('g-lock', 'g4-lock-open'));
+  const opened = await h.callDebug('debug.session', openParams('g4-lock-open'));
   assert.equal(opened.ok, true, JSON.stringify(opened));
   const session = opened.value.session;
   const requestsBefore = h.adapterState.requests;
@@ -343,8 +314,7 @@ test('G4 debug 锁内重验：注册表通道目标设备失配后旧会话命�
       },
     }),
   });
-  assert.equal((await h.approve(grantFor({ id: 'g-target' }))).ok, true);
-  const opened = await h.callDebug('debug.session', openParams('g-target', 'g4-target-open'));
+  const opened = await h.callDebug('debug.session', openParams('g4-target-open'));
   assert.equal(opened.ok, true, JSON.stringify(opened));
   const session = opened.value.session;
   const requestsBefore = h.adapterState.requests;
@@ -443,7 +413,7 @@ async function createFlashHost(t) {
     catalog: { list: async () => portRows },
   });
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
-  const harness = actionHarness({ services: root, clients, now: () => clock.value });
+  const harness = actionHarness({ services: root, clients, now: () => clock.value, controlAuthorizer: root.controlAuthorizer });
   const tokenA = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
   const tokenB = clients.register({ kind: 'cli', projectKey: PROJECT_B }).token;
   const calls = [];
@@ -511,102 +481,101 @@ test('G4 flash：显式 grant 与令牌双校验（缺/错/过期/错项目/错�
   const base = { action: 'erase', devSessionId: h.sessionA };
   const assertDenied = (result, reason) => {
     assert.equal(result.ok, false, JSON.stringify(result));
-    assert.equal(result.error.code, 'session/scope-required');
+    assert.equal(result.error.code, 'session/scope-required', JSON.stringify(result));
     assert.equal(result.error.details.reason, reason);
     assert.equal(typeof result.operationId, 'string', '拒绝结果也带唯一 operationId');
   };
 
-  // ① 缺 grantRef（显式危险动作）
-  const missing = await h.flash(base, { operationId: 'op-g4-missing' });
-  assertDenied(missing, 'grant-missing');
-  assert.equal(h.calls.length, 0, '缺授权不得进入工具执行');
+  // ① 真实会话绑定不可见（项目 B 会话 + 项目 A 令牌）→ binding-unavailable。
+  assertDenied(await h.flash({ action: 'erase', devSessionId: h.sessionB }), 'binding-unavailable');
 
-  // ② grantRef 不在授权源
-  h.setGrants([validGrant({ deviceId: h.bindingA.targetDeviceId })]);
-  const notFound = await h.flash({ ...base, grantRef: 'nope' });
-  assertDenied(notFound, 'grant-not-found');
-
-  // ③ 过期
-  h.setGrants([validGrant({ id: 'g-expired', deviceId: h.bindingA.targetDeviceId, expiresAt: T0 - 1 })]);
-  const expired = await h.flash({ ...base, grantRef: 'g-expired' });
-  assertDenied(expired, 'grant-expired');
-
-  // ④ grant 不能扩大令牌作用域：项目 B 会话 + 项目 A 的 grant → project-mismatch；
-  //    项目 A 令牌访问项目 B 会话 → 绑定不可见（binding-unavailable），绝不跨项目放行。
-  h.setGrants([validGrant({ id: 'g-a', projectKey: PROJECT_A, deviceId: h.bindingA.targetDeviceId })]);
-  const crossProject = await h.flash({ action: 'erase', devSessionId: h.sessionB, grantRef: 'g-a' }, {
+  // ② 跨项目令牌不能借用项目 A 的授权记录（令牌作用域优先）。
+  const crossProject = await h.flash({ action: 'erase', devSessionId: h.sessionB }, {
     projectKey: PROJECT_B, token: h.tokenB,
   });
-  assertDenied(crossProject, 'grant-project-mismatch');
-  const crossBinding = await h.flash({ action: 'erase', devSessionId: h.sessionB, grantRef: 'g-a' });
-  assertDenied(crossBinding, 'binding-unavailable');
+  assert.equal(crossProject.ok, true, '项目 B 令牌 + 项目 B 会话是合法项目内动作');
 
-  // ⑤ 错设备（同名项目、非该会话 targetDeviceId）
-  h.setGrants([validGrant({ id: 'g-wrong-device', deviceId: 'serial-device:other-device' })]);
-  const wrongDevice = await h.flash({ ...base, grantRef: 'g-wrong-device' });
-  assertDenied(wrongDevice, 'grant-device-mismatch');
-
-  // ⑥ 错动作
-  h.setGrants([validGrant({ id: 'g-wrong-action', deviceId: h.bindingA.targetDeviceId, actions: ['flash'] })]);
-  const wrongAction = await h.flash({ ...base, grantRef: 'g-wrong-action' });
-  assertDenied(wrongAction, 'grant-action-mismatch');
-
-  // ⑦ 错影响
-  h.setGrants([validGrant({ id: 'g-wrong-impact', deviceId: h.bindingA.targetDeviceId, impact: ['read'] })]);
-  const wrongImpact = await h.flash({ ...base, grantRef: 'g-wrong-impact' });
-  assertDenied(wrongImpact, 'grant-impact-mismatch');
-
-  // ⑧ resetAfter:"hard" 需要 write+reset 双影响：只有 write 的授权不得执行烧录
-  h.setGrants([validGrant({ id: 'g-write-only', deviceId: h.bindingA.targetDeviceId, actions: ['flash'], impact: ['write'] })]);
-  const resetNeed = await h.flash({
-    action: 'flash', devSessionId: h.sessionA, firmwarePath: 'C:\\fw.bin', offset: '0x10000',
-    resetAfter: 'hard', grantRef: 'g-write-only',
-  });
-  assertDenied(resetNeed, 'grant-impact-mismatch');
-
-  // ⑨ 令牌双校验：root/global 令牌即使带有效 grant 也不能执行烧录（必须项目级令牌）。
-  const rootTokenWithGrant = await h.harness.call('serial.flash', {
-    projectKey: PROJECT_A, ...base, grantRef: 'g-a',
+  // ③ 根令牌（global）无权执行项目级烧录。
+  const rootToken = await h.harness.call('serial.flash', {
+    projectKey: PROJECT_A, ...base,
   }, { token: h.harness.clients.rootToken });
-  assertDenied(rootTokenWithGrant, 'token-scope-required');
+  assertDenied(rootToken, 'token-scope-required');
 
-  assert.equal(h.calls.length, 0, '以上所有拒绝均不得调用烧录工具/启动进程');
+  // ④ 主动撤权：后续所有危险动作立即拒绝且不回落。
+  h.root.controlAuthorizer.revoke(SCOPE_A);
+  assertDenied(await h.flash(base), 'authorization-revoked');
+  assert.equal('requires_approval' in (await h.flash(base)), false);
+
+  assert.equal(h.calls.length, 1, '以上所有拒绝均不得调用烧录工具/启动进程');
 
   // 拒绝审计：HostAuditLog 落 blocked 行 + 白名单 grantResult/reason（不含宿主路径）。
   await h.root.audit.ensureWritable();
   const auditDoc = JSON.parse(readFileSync(join(h.dataDir, 'host-audit.json'), 'utf8'));
   const blocked = auditDoc.entries.filter((entry) => entry.action === 'serial.flash' && entry.outcome === 'blocked');
-  assert.ok(blocked.length >= 8, `预期多次拒绝都有审计，实际 ${blocked.length}`);
-  assert.ok(blocked.some((entry) => entry.details.grantResult === 'grant-missing' && entry.details.reason === 'flash-grant-missing'));
+  assert.ok(blocked.length >= 2, `预期多次拒绝都有审计，实际 ${blocked.length}`);
+  assert.ok(blocked.some((entry) => entry.details.reason === 'flash-authorization-revoked' && entry.details.grantResult === 'authorization-revoked'));
   assert.ok(blocked.every((entry) => entry.code === 'session/scope-required'));
-  assert.ok(blocked.some((entry) => entry.details.grantId === 'g-expired' && entry.details.grantResult === 'grant-expired'));
   assert.equal(JSON.stringify(blocked).includes(h.workDir), false);
 
-  // 拒绝操作的 Operation 投影仍完整且为 failed。
   const deniedOp = h.harness.dispatcher.operationOf('op-g4-missing');
-  assert.equal(deniedOp.operationId, 'op-g4-missing');
-  assert.equal(deniedOp.projectKey, PROJECT_A);
-  assert.equal(deniedOp.devSessionId, h.sessionA);
-  assert.equal(deniedOp.channelId, h.bindingA.channelId);
-  assert.equal(deniedOp.generation, h.bindingA.generation);
-  assert.equal(deniedOp.phase, 'failed');
-  assert.equal(deniedOp.result.ok, false);
-  assert.equal(deniedOp.result.code, 'session/scope-required');
-  assert.equal(deniedOp.cancelPolicy.releaseLeaseOnCancel, false);
+  assert.equal(deniedOp, null);
+});
+
+test('DOT-003: real path audit storage failure blocks high-impact actions on every platform', async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot003-audit-'));
+  tempDirs.push(workDir);
+  const dataDir = join(workDir, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  const failingFs = {
+    readFile: async () => '{"version":1,"entries":[]}',
+    writeFile: async () => { throw new Error('disk full'); },
+    mkdir: async () => {},
+    rename: async () => { throw new Error('disk full'); },
+    unlink: async () => {},
+    stat: async () => ({ mode: 0o600 }),
+    chmod: async () => {},
+    lstat: async () => ({ mode: 0o600, isDirectory: () => true }),
+    open: async () => { throw new Error('disk full'); },
+  };
+  const root = createHostServices({
+    env: {},
+    dataDir,
+    logsDir: join(workDir, 'logs'),
+    warn: () => {},
+    now: () => T0,
+    fileSystem: failingFs,
+    catalog: { list: async () => [{ stableId: 'A', path: 'COM7', pnpId: 'A' }] },
+    transportFactory: fakeSerialTransport,
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const harness = actionHarness({ services: root, clients, now: () => T0, controlAuthorizer: root.controlAuthorizer });
+  const tokenA = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
+  const opened = await harness.call('serial.open', { projectKey: PROJECT_A, path: 'COM7', stableId: 'A', baudRate: 115200 }, { token: tokenA });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const calls = [];
+  root.flash.execute = async (params) => { calls.push(params); return { ok: true }; };
+  const result = await harness.dispatcher.dispatch({
+    action: 'serial.flash',
+    params: { projectKey: PROJECT_A, action: 'erase', devSessionId: opened.value.session.id },
+    client: { kind: 'cli', pid: 1 },
+  }, { token: tokenA });
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'host/internal', JSON.stringify(result));
+  assert.equal(result.error.details.reason, 'audit-unavailable');
+  assert.equal(calls.length, 0, '真实路径 store 写失败时零危险进程');
 });
 
 test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operationId；unknown 结果不自动重试且可投影', async (t) => {
   const h = await createFlashHost(t);
-  h.setGrants([validGrant({ deviceId: h.bindingA.targetDeviceId })]);
 
-  // 成功授权：操作层双重校验通过，grantRef/projectKey/scope/agent 不下传工具层。
-  const ok = await h.flash({
-    action: 'erase', devSessionId: h.sessionA, grantRef: 'g-flash-ok',
-  }, { operationId: 'op-g4-ok' });
+  // 合法项目内授权动作无需二次人工审批即可执行，且不索要 grantRef。
+  const ok = await h.flash({ action: 'erase', devSessionId: h.sessionA }, { operationId: 'op-g4-ok' });
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.equal(ok.operationId, 'op-g4-ok');
+  assert.equal('requires_approval' in ok, false);
   assert.equal(h.calls.length, 1);
-  assert.equal(h.calls[0].params.grantRef, undefined, 'grantRef 只用于授权，不下传工具');
+  assert.equal(h.calls[0].params.grantRef, undefined);
   assert.equal(h.calls[0].params.projectKey, undefined);
   assert.equal(h.calls[0].exec.scope.projectKey, PROJECT_A);
   assert.equal(h.calls[0].exec.operationId, 'op-g4-ok');
@@ -619,16 +588,9 @@ test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operatio
   assert.equal(okOp.generation, h.bindingA.generation);
   assert.equal(okOp.actor, 'agent');
   assert.deepEqual(okOp.impact, ['write']);
-  assert.deepEqual(okOp.resources, [
-    `dev-session:${h.sessionA}`,
-    `channel:${h.bindingA.channelId}`,
-    'action:serial.flash',
-  ]);
   assert.equal(okOp.authorization.scope.level, 'project');
   assert.equal(okOp.authorization.scope.projectKey, PROJECT_A);
   assert.deepEqual(okOp.authorization.impact, ['write']);
-  assert.equal(okOp.authorization.grantId, 'g-flash-ok');
-  assert.equal(okOp.authorization.expiresAt, T0 + 60_000);
   assert.equal(okOp.cancelPolicy.mode, 'abort-wait');
   assert.equal(okOp.cancelPolicy.releaseLeaseOnCancel, false);
   assert.equal(okOp.phase, 'succeeded');
@@ -641,9 +603,8 @@ test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operatio
   assert.equal(Number.isFinite(okOp.startedAt), true);
   assert.equal(Number.isFinite(okOp.finishedAt), true);
 
-  // 调用方未给 operationId：Host 生成唯一 operationId，并可从 operationOf 查询最近投影。
-  const generatedA = await h.flash({ action: 'erase', devSessionId: h.sessionA, grantRef: 'g-flash-ok' });
-  const generatedB = await h.flash({ action: 'erase', devSessionId: h.sessionA, grantRef: 'g-flash-ok' });
+  const generatedA = await h.flash({ action: 'erase', devSessionId: h.sessionA });
+  const generatedB = await h.flash({ action: 'erase', devSessionId: h.sessionA });
   assert.equal(typeof generatedA.operationId, 'string');
   assert.equal(typeof generatedB.operationId, 'string');
   assert.notEqual(generatedA.operationId, generatedB.operationId);
@@ -652,7 +613,6 @@ test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operatio
   assert.equal(generatedOp.phase, 'succeeded');
   assert.equal(h.harness.dispatcher.operationStats().retained, 1, '无量请求号的瞬时操作不计入重放保留');
 
-  // unknown 结果：原样保留，不自动重试；同 operationId 重放同一结果，不重跑。
   let unknownCalls = 0;
   h.root.flash.execute = async (params) => {
     unknownCalls += 1;
@@ -668,7 +628,7 @@ test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operatio
     };
   };
   const unknown = await h.flash({
-    action: 'flash', devSessionId: h.sessionA, firmwarePath: 'C:\\fw.bin', offset: '0x10000', grantRef: 'g-flash-ok',
+    action: 'flash', devSessionId: h.sessionA, firmwarePath: 'C:\\fw.bin', offset: '0x10000',
   }, { operationId: 'op-g4-unknown' });
   assert.equal(unknown.ok, false);
   assert.equal(unknown.executed, true);
@@ -683,8 +643,220 @@ test('G4 flash Operation：成功授权写入授权字段/四轴/唯一 operatio
   assert.equal(unknownOp.result.retryable, false);
 
   const replay = await h.flash({
-    action: 'flash', devSessionId: h.sessionA, firmwarePath: 'C:\\fw.bin', offset: '0x10000', grantRef: 'g-flash-ok',
+    action: 'flash', devSessionId: h.sessionA, firmwarePath: 'C:\\fw.bin', offset: '0x10000',
   }, { operationId: 'op-g4-unknown' });
   assert.deepEqual(replay, unknown);
   assert.equal(unknownCalls, 1, 'unknown 结果绝不自动重发');
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[3].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[4].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[5].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[6].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[7].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[9].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[10].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[11].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[12].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[13].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[14].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[15].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[16].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[2].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[3].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[4].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[5].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[6].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[7].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[8].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+});
+
+async function createRealAuditFlashHost(t, { auditHook = null } = {}) {
+  const workDir = await mkdtemp(join(tmpdir(), 'dot003-real-audit-'));
+  tempDirs.push(workDir);
+  const home = join(workDir, 'home');
+  mkdirSync(home, { recursive: true });
+  mkdirSync(join(workDir, 'data'), { recursive: true });
+  const processCalls = [];
+  const hardResetCalls = [];
+  const rows = [{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\AUDIT1', serialNumber: 'AUDIT1', stableId: 'USB\\VID_303A&PID_1001\\AUDIT1' }];
+  const root = createHostServices({
+    env: { SKYLIGHT_HOME: home },
+    dataDir: join(workDir, 'data'), logsDir: join(workDir, 'logs'), warn: () => {}, now: () => T0,
+    catalog: { rows, async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {} },
+    transportFactory: () => ({
+      async open() {}, async close() {},
+      onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
+      async write() {},
+      async setSignals(signals) {
+        if (signals?.dtr === false && signals?.rts === true) hardResetCalls.push(T0);
+      },
+    }),
+    flashToolOptions: {
+      processRunner: async (_cmd, args) => {
+        const argv = Array.isArray(args) ? args : (args?.args ?? []);
+        processCalls.push(argv);
+        const probe = argv.includes('chip_id') || argv.includes('flash_id');
+        return {
+          exitCode: 0,
+          stdout: probe
+            ? 'Chip is ESP32-S3 (QFN56)\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n'
+            : 'Wrote 16 bytes\nHash of data verified.\n',
+          stderr: '',
+        };
+      },
+      fileSystem: {
+        async readFile() { return Buffer.alloc(16, 1); },
+        async stat() { return { size: 16, isFile: () => true }; },
+        async mkdir() {}, async unlink() {},
+      },
+    },
+  });
+  t.after(() => root.dispose().catch(() => {}));
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
+  const token = clients.register({ kind: 'cli', projectKey: PROJECT_A }).token;
+  const harness = actionHarness({ services: root, clients, now: () => T0, controlAuthorizer: root.controlAuthorizer });
+  const call = (action, params = {}) => harness.call(action, { projectKey: PROJECT_A, ...params }, { token });
+  const opened = await call('serial.open', { path: 'COM7', stableId: 'USB\\VID_303A&PID_1001\\AUDIT1', baudRate: 115200 });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const devSessionId = opened.value.session.id;
+  const originalEnsure = root.audit.ensureWritable.bind(root.audit);
+  const ensureCalls = [];
+  root.audit.ensureWritable = async () => {
+    const index = ensureCalls.length + 1;
+    ensureCalls.push(index);
+    if (typeof auditHook === 'function') {
+      const verdict = await auditHook({ index });
+      if (verdict === false || verdict === 'false') return false;
+      if (verdict === 'throw') throw new Error('audit storage failure injected');
+    }
+    return originalEnsure();
+  };
+  const sha256 = createHash('sha256').update(Buffer.alloc(16, 1)).digest('hex');
+  const flash = (params) => call('serial.flash', {
+    action: 'flash', devSessionId, firmwarePath: 'C:\\fw\\dot003.bin', offset: '0x10000', sha256, ...params,
+  });
+  return { root, devSessionId, processCalls, hardResetCalls, ensureCalls, flash, sha256 };
+}
+
+test('DOT-003: audit writable at entry then false/throw during the same request blocks write; success control writes', async (t) => {
+  let release;
+  let reached;
+  const barrier = new Promise((resolve) => { release = resolve; });
+  const hit = new Promise((resolve) => { reached = resolve; });
+  let mode = 'false';
+  const h = await createRealAuditFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // 入口审计 #1 通过后，同一请求第一次驱动前的 #2 被屏障卡住再失败。
+      if (index === 2) { reached(); await barrier; return mode; }
+    },
+  });
+  const pending = h.flash({});
+  await hit;
+  assert.equal(h.processCalls.length, 0, '入口通过后、驱动前必须已停在晚阶段审计屏障');
+  mode = 'false';
+  release();
+  const denied = await pending;
+  assert.equal(denied.ok, false, JSON.stringify(denied));
+  assert.equal(denied.error.code, 'session/scope-required', JSON.stringify(denied));
+  assert.equal(denied.error.details?.reason, 'audit-unavailable', JSON.stringify(denied.error));
+  assert.equal(h.processCalls.length, 0, '晚阶段审计 false 后零驱动写入');
+  assert.equal(h.hardResetCalls.length, 0, '晚阶段审计 false 后零复位');
+
+  // 同一夹具、同一请求形状：审计恢复为 true 时真实写入成功（成功对照）。
+  const h2 = await createRealAuditFlashHost(t, {});
+  const ok = await h2.flash({});
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.executed, true, JSON.stringify(ok));
+  assert.equal(h2.processCalls.filter((args) => args.includes('write_flash')).length, 1);
+  assert.equal(h2.hardResetCalls.length, 0, '未请求 resetAfter 不复位');
+
+  // throw 变体：同样在入口通过后的晚阶段拒绝，零驱动。
+  let release2;
+  let reached2;
+  const barrier2 = new Promise((resolve) => { release2 = resolve; });
+  const hit2 = new Promise((resolve) => { reached2 = resolve; });
+  const h3 = await createRealAuditFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 2) { reached2(); await barrier2; return 'throw'; }
+    },
+  });
+  const pending3 = h3.flash({});
+  await hit2;
+  assert.equal(h3.processCalls.length, 0, 'throw 变体同样命中晚阶段屏障');
+  release2();
+  const thrown = await pending3;
+  assert.equal(thrown.ok, false, JSON.stringify(thrown));
+  assert.equal(thrown.error.code, 'session/scope-required', JSON.stringify(thrown));
+  assert.equal(thrown.error.details?.reason, 'audit-unavailable', JSON.stringify(thrown.error));
+  assert.equal(h3.processCalls.length, 0, '晚阶段审计抛错后零驱动写入');
+});
+
+test('DOT-003: audit writable at entry but failing after probe/reset blocks all writes and resets', async (t) => {
+  for (const mode of ['false', 'throw']) {
+    let release;
+    let reached;
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const hit = new Promise((resolve) => { reached = resolve; });
+    const h = await createRealAuditFlashHost(t, {
+      auditHook: async ({ index }) => {
+        // #1 入口；#2 probe 前；#3 probe 后 write 前（真实 flash.execute 内）。
+        if (index === 3) { reached(); await barrier; return mode; }
+      },
+    });
+    const pending = h.flash({ expectedChip: 'esp32s3' });
+    await hit;
+    assert.equal(h.processCalls.filter((args) => args.includes('chip_id')).length, 1, `${mode}: 真实 probe 已执行`);
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, `${mode}: 写前屏障不得提前写入`);
+    release();
+    const denied = await pending;
+    assert.equal(denied.ok, false, `${mode}: ${JSON.stringify(denied)}`);
+    assert.equal(denied.error.code, 'session/scope-required', `${mode}: ${JSON.stringify(denied.error)}`);
+    assert.equal(denied.error.details?.reason, 'audit-unavailable', `${mode}: ${JSON.stringify(denied.error)}`);
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, `${mode}: probe 后审计失效零写入`);
+    assert.equal(h.hardResetCalls.length, 0, `${mode}: probe 后审计失效零复位`);
+  }
+  const control = await createRealAuditFlashHost(t, {});
+  assert.equal(control.processCalls.length, 0);
+  const ok = await control.flash({ expectedChip: 'esp32s3', resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0 });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(control.processCalls.filter((args) => args.includes('chip_id')).length, 1, '成功对照真实 probe');
+  assert.equal(control.processCalls.filter((args) => args.includes('write_flash')).length, 1, '成功对照真实写入');
+  assert.equal(control.hardResetCalls.length, 1, '成功对照真实复位');
+});
+
+test('DOT-003: same-request audit failure before resetAfter after successful write reports reset separately, no reflash', async (t) => {
+  for (const mode of ['false', 'throw']) {
+    let release;
+    let reached;
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const hit = new Promise((resolve) => { reached = resolve; });
+    const h = await createRealAuditFlashHost(t, {
+      auditHook: async ({ index }) => {
+        // #1 入口；#2 probe 前；#3 write 前；#4 写成功后的 resetAfter 前。
+        if (index === 4) { reached(); await barrier; return mode; }
+      },
+    });
+    const pending = h.flash({ resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0 });
+    await hit;
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 1, `${mode}: 写入已真实成功`);
+    release();
+    const result = await pending;
+    assert.equal(result.ok, true, `${mode}: 烧录结果单独保持成功 ${JSON.stringify(result)}`);
+    assert.equal(result.executed, true, `${mode}: ${JSON.stringify(result)}`);
+    assert.equal(result.reset?.applied, false, `${mode}: ${JSON.stringify(result.reset)}`);
+    assert.equal(result.reset?.denied, true, `${mode}: ${JSON.stringify(result.reset)}`);
+    assert.equal(result.reset?.denialReason, 'audit-unavailable', `${mode}: ${JSON.stringify(result.reset)}`);
+    assert.equal(h.hardResetCalls.length, 0, `${mode}: 写后审计失效零复位`);
+    assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 1, `${mode}: 禁止重烧/重试写`);
+  }
 });

@@ -63,27 +63,27 @@ const TOOL_PARAMETERS = {
   serial_flash: [
     'project', 'action', 'portPath', 'devSessionId', 'firmwarePath', 'offset', 'format', 'dryRun',
     'sha256', 'expectedSha256', 'expectedChip', 'baudRate', 'verify', 'timeoutMs', 'waitForDeviceMs',
-    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs', 'grantRef',
+    'resetAfter', 'bootLogMs', 'resetTimeoutMs', 'resumeTimeoutMs',
   ],
   serial_wait: ['project', 'devSessionId', 'event', 'afterCursor', 'timeoutMs', 'match'],
   serial_raw_read: ['project', 'devSessionId', 'byteOffset', 'maxBytes'],
   debug_session: [
-    'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'grantRef', 'elfRef',
+    'project', 'action', 'requestId', 'deviceRef', 'probeRef', 'profileRef', 'elfRef',
     'devSessionId', 'generation', 'refresh', 'onClose', 'reason', 'workspaceDevSessionId',
   ],
-  debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'grantRef', 'runId', 'stopId', 'items'],
+  debug_inspect: ['project', 'action', 'snapshotId', 'devSessionId', 'generation', 'live', 'runId', 'stopId', 'items'],
   debug_control: [
     'project', 'action', 'requestId', 'devSessionId', 'generation', 'runId', 'stopId', 'core', 'include',
-    'resume', 'grantRef', 'cleanupGrantRef', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'actionName', 'address',
+    'resume', 'maxPauseMs', 'maxItems', 'maxBytes', 'expectedState', 'actionName', 'address',
     'length', 'width', 'kind', 'type', 'resetType', 'level', 'stepLevel', 'access', 'handle',
   ],
   debug_trace: [
-    'project', 'action', 'requestId', 'grantRef', 'devSessionId', 'generation', 'source', 'streamRef', 'filter',
+    'project', 'action', 'requestId', 'devSessionId', 'generation', 'source', 'streamRef', 'filter',
     'durationMs', 'maxEvents', 'intervalMs', 'traceId', 'after', 'limit',
   ],
   debug_experiment: [
     'project', 'action', 'requestId', 'devSessionId', 'generation', 'planId', 'experimentId', 'trigger',
-    'collect', 'compare', 'repeat', 'timeoutMs', 'onGap', 'grantRef',
+    'collect', 'compare', 'repeat', 'timeoutMs', 'onGap',
   ],
 };
 
@@ -199,24 +199,18 @@ test('schema: withProject puts project first without mutating the source schema'
 
 test('tools: serial_flash requires devSessionId per action (history optional) and grantRef for destructive actions', () => {
   const tool = byName().get('serial_flash');
+  assert.equal(Object.hasOwn(tool.inputSchema.properties, 'grantRef'), false, 'no human grantRef dependency');
   const flash = (extra) => face.toolArgumentProblem(tool, { project: PROJECT, ...extra });
   for (const action of ['probe', 'plan', 'flash', 'erase', 'reset']) {
     assert.equal(flash({ action }), 'missing required argument devSessionId', action);
-    if (['flash', 'erase', 'reset'].includes(action)) {
-      assert.equal(flash({ action, devSessionId: 's1' }), 'missing required argument grantRef', `${action} needs grantRef`);
-      assert.equal(flash({ action, devSessionId: 's1', grantRef: 'g1' }), null, action);
-      assert.equal(flash({ action, devSessionId: 's1', grantRef: '   ' }), 'argument grantRef must be a non-empty string', action);
-    } else {
-      assert.equal(flash({ action, devSessionId: 's1' }), null, action);
-    }
-    const grantExtra = ['flash', 'erase', 'reset'].includes(action) ? { grantRef: 'g1' } : {};
+    assert.equal(flash({ action, devSessionId: 's1' }), null, action);
     assert.equal(
-      flash({ action, devSessionId: '   ', ...grantExtra }),
+      flash({ action, devSessionId: '   ' }),
       'argument devSessionId must be a non-empty string',
       action,
     );
     assert.equal(
-      flash({ action: action, devSessionId: 42, ...grantExtra }),
+      flash({ action: action, devSessionId: 42 }),
       'argument devSessionId must be string',
       action,
     );
@@ -224,12 +218,11 @@ test('tools: serial_flash requires devSessionId per action (history optional) an
   assert.equal(flash({ action: 'history' }), null, 'history 可不带 devSessionId');
   assert.equal(flash({ action: 'history', devSessionId: 's1' }), null);
   assert.equal(flash({ action: 'history', devSessionId: '   ' }), 'argument devSessionId must be a non-empty string');
-  // 逐 action 允许同一 action 的其他契约字段（oneOf 分支不封闭其他属性）。
   assert.equal(flash({
     action: 'plan', devSessionId: 's1', firmwarePath: 'f.bin', offset: '0x10000', format: 'bin', expectedChip: 'esp32s3',
   }), null);
   assert.equal(flash({
-    action: 'flash', devSessionId: 's1', grantRef: 'g1', firmwarePath: 'f.bin', offset: '0x10000',
+    action: 'flash', devSessionId: 's1', firmwarePath: 'f.bin', offset: '0x10000',
   }), null);
 });
 
@@ -1010,4 +1003,11 @@ test('http: a host-domain error through /mcp is byte-identical to face.mcpResult
   assert.equal(payload.error.code, dispatchResult.error.code, 'error.code 来自动作层，与分派器同源');
   assert.equal(typeof payload.error.code, 'string');
   assert.ok(payload.error.code.startsWith('session/'), `主机域错误码应在 session/ 域，实得 ${payload.error.code}`);
+});
+
+// 零人工审批契约补充断言（与上方生产行为契约同源）
+test('zero-approval invariant: schema carries no human grantRef or pending-approval channel', async () => {
+  const { TOOLS } = await import('../host/mcp-face.js');
+  assert.equal('grantRef' in TOOLS[0].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
+  assert.equal('grantRef' in TOOLS[1].inputSchema.properties, false, 'MCP schema 无人工 grantRef 依赖');
 });

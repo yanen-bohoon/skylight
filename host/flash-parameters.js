@@ -102,10 +102,6 @@ export const FLASH_PARAMETERS = Object.freeze({
       type: 'integer',
       description: `Max ms to wait for the serial session to resume after esptool. Default ${DEFAULT_RESUME_TIMEOUT_MS}.`,
     },
-    grantRef: {
-      type: 'string',
-      description: 'Explicit human-issued grant id bound to project, target device, action, impact and expiry; required for flash/erase/reset.',
-    },
   },
   // 逐 action 目标要求：probe/plan/flash/erase/reset 必须显式 devSessionId；history 可省。
   // 分支不封闭 additionalProperties，其余字段仍只由顶层 properties 约束。
@@ -113,7 +109,7 @@ export const FLASH_PARAMETERS = Object.freeze({
     ...FLASH_ACTION_VALUES.filter((action) => action !== 'history')
       .map((action) => ({
         properties: { action: { const: action } },
-        required: ['flash', 'erase', 'reset'].includes(action) ? ['devSessionId', 'grantRef'] : ['devSessionId'],
+        required: ['devSessionId'],
       })),
     { properties: { action: { const: 'history' } } },
   ],
