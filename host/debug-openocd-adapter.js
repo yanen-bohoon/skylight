@@ -630,17 +630,20 @@ export function createOpenOcdAdapter({
     });
   }
 
-  async function forceKill() {
+  async function forceKill({ rootAlreadyExited = false } = {}) {
     const pid = child?.pid;
     if (!Number.isInteger(pid)) {
       await processTree.disposeHandle();
       return exitInfo !== null;
     }
     counters.kills += 1;
+    const knownExited = rootAlreadyExited || exitInfo !== null || (typeof child?.exitCode === 'number');
     if (process.platform === 'win32') {
       // 先终止 Job 内成员：即使根进程已退出，脱离的孙进程仍在 Job 内会被一并终止。
       await processTree.terminate(1);
-      await runTaskkill(pid);
+      // 根进程已退出时 taskkill /PID 找不到任何子进程，只会白等一次进程启动；
+      // 负载高时这会拖过上层关闭预算，因此仅在根进程仍可能存活时才兜底。
+      if (!knownExited) await runTaskkill(pid);
     } else {
       try {
         process.kill(-pid, 'SIGKILL');
@@ -652,7 +655,7 @@ export function createOpenOcdAdapter({
         }
       }
     }
-    const rootExited = exitInfo !== null || (typeof child?.exitCode === 'number') ? true : await waitForExit(killWaitMs);
+    const rootExited = knownExited ? true : await waitForExit(killWaitMs);
     // 树回收判定：Job 里没有残留活跃进程，且根进程已退出。这样“父先退、孙残留”会被如实报未收干净。
     const deadline = Date.now() + killWaitMs;
     let jobClean = (await processTree.activeProcesses()) === 0;
@@ -2313,8 +2316,17 @@ export function createOpenOcdAdapter({
     let exited = exitInfo !== null || child === null;
     if (!exited) exited = await waitForExit(graceful ? closeGraceMs : 0);
     // N4：即使根进程已优雅退出，只要 Job 内还有残留孙进程也要走 forceKill 清理它们。
-    const remainingInJob = await processTree.activeProcesses();
-    if (!exited || remainingInJob > 0) exited = await forceKill();
+    let remainingInJob = await processTree.activeProcesses();
+    if (exited && remainingInJob > 0) {
+      // Windows Job 在根进程刚退出时 ActiveProcesses 可能短暂仍计 1；先给一个很短的对账窗口，
+      // 避免把“正在退出的根进程”误判成残留孙进程而进入 forceKill（负载高时会误报关闭超时）。
+      const settleDeadline = Date.now() + 100;
+      while (remainingInJob > 0 && Date.now() < settleDeadline) {
+        await new Promise((done) => { setTimeout(done, 10); });
+        remainingInJob = await processTree.activeProcesses();
+      }
+    }
+    if (!exited || remainingInJob > 0) exited = await forceKill({ rootAlreadyExited: exited });
     else await processTree.disposeHandle();
     destroySocket();
     startupTimer = dropTimer(startupTimer);
