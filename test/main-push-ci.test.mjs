@@ -58,6 +58,33 @@ function normalizePushJobs(pushJobs) {
   return normalized;
 }
 
+function extractRunStep(source, stepName) {
+  const lines = source.split('\n');
+  const start = lines.findIndex((line) => line.trim() === `- name: ${stepName}`);
+  assert.notEqual(start, -1, `缺少步骤 ${stepName}`);
+  const stepIndent = /^(\s*)/.exec(lines[start])[1].length;
+  let end = start + 1;
+  while (end < lines.length) {
+    const line = lines[end];
+    if (line.trim() !== '' && /^(\s*)/.exec(line)[1].length <= stepIndent) break;
+    end += 1;
+  }
+  const stepLines = lines.slice(start + 1, end);
+  const runIndex = stepLines.findIndex((line) => /^\s*run:\s*\|\s*$/.test(line));
+  assert.notEqual(runIndex, -1, `步骤 ${stepName} 缺少 run: | 块`);
+  const runIndent = /^(\s*)/.exec(stepLines[runIndex])[1].length;
+  const body = [];
+  for (let index = runIndex + 1; index < stepLines.length; index += 1) {
+    const line = stepLines[index];
+    if (line.trim() !== '' && /^(\s*)/.exec(line)[1].length <= runIndent) break;
+    body.push(line);
+  }
+  const nonEmpty = body.filter((line) => line.trim() !== '');
+  assert.ok(nonEmpty.length > 0, `步骤 ${stepName} 的 run 脚本为空`);
+  const minIndent = Math.min(...nonEmpty.map((line) => /^(\s*)/.exec(line)[1].length));
+  return body.map((line) => (line.trim() === '' ? '' : line.slice(minIndent))).join('\n');
+}
+
 function assertMirroredWorkflows(prSource, pushSource) {
   assert.equal(topLevelSection(pushSource, 'permissions'), topLevelSection(prSource, 'permissions'));
   assert.equal(topLevelSection(pushSource, 'env'), topLevelSection(prSource, 'env'));
@@ -107,6 +134,38 @@ test('main-push-ci 与 pr-ci 逐 job/步骤一致：cache key、timeout、env、
   assert.equal(push.split('github.event.pull_request').length - 1, 0, 'main-push-ci 不得残留 pull_request 表达式');
   assert.equal(push.split(PUSH_BASE_EXPR).length - 1, 4, 'push base 表达式应覆盖 1 处 whitespace + 3 处治理命令');
   assert.equal(pr.split('github.event.before').length - 1, 0, 'pr-ci 不得混入 push 事件表达式');
+});
+
+test('Run full test suite 形态：if 条件捕获 npm test 失败码，保留日志、缺失报错、分类器调用与原码退出', () => {
+  const pr = readWorkflow(PR_WORKFLOW);
+  const push = readWorkflow(PUSH_WORKFLOW);
+  for (const [label, source] of [['pr-ci', pr], ['main-push-ci', push]]) {
+    const script = extractRunStep(source, 'Run full test suite');
+    assert.ok(script.includes('set -uo pipefail'), `${label}: 必须保留 set -uo pipefail`);
+    assert.ok(
+      script.includes('if npm test > "$log" 2>&1; then status=0; else status=$?; fi'),
+      `${label}: npm test 必须在 if 条件内执行，避免 bash -e 提前退出`,
+    );
+    assert.equal(
+      /(^|\n)\s*npm test > "\$log" 2>&1\s*\n\s*status=\$\?/.test(script),
+      false,
+      `${label}: 不得保留裸 npm test 后接 status=$? 的旧形态`,
+    );
+    assert.ok(script.includes('cat "$log"'), `${label}: 必须打印 npm test 日志`);
+    assert.ok(
+      script.includes('if [ ! -s scripts/ci/classify-failures.mjs ]; then'),
+      `${label}: 必须保留 classifier 缺失检查`,
+    );
+    assert.ok(
+      script.includes('echo "::error::failure classifier script missing; refusing to skip triage" >&2'),
+      `${label}: 必须保留 classifier 缺失报错`,
+    );
+    assert.ok(
+      script.includes('node scripts/ci/classify-failures.mjs --log "$log" --rerun || echo "::warning::failure triage reported actionable failures" >&2'),
+      `${label}: 必须保留 classify-failures 调用与告警形态`,
+    );
+    assert.ok(script.includes('exit "$status"'), `${label}: 必须按 npm test 原失败码退出`);
+  }
 });
 
 test('push 事件表达式求值：正常取 before/sha，全零 before 回退 github.sha^ 且 base/head 非空', () => {
