@@ -123,6 +123,8 @@ export class ClientRegistry {
   #byToken = new Map();
   #nextClientId = 1;
   #nextDiscoveryEpoch = 1;
+  #rootDiscoveryEpoch = 'root-1';
+  #rootRotation = 1;
   #timingSafeEqual;
   #now;
 
@@ -221,6 +223,8 @@ export class ClientRegistry {
     this.#rootToken = generateToken();
     this.#byToken.clear();
     this.#nextClientId = 1;
+    this.#rootRotation += 1;
+    this.#rootDiscoveryEpoch = `root-${this.#rootRotation}`;
     if (removedClientIds.length > 0) notifyClientRevoked(this, removedClientIds);
     return this.#rootToken;
   }
@@ -262,8 +266,8 @@ export class ClientRegistry {
       // 可信主体标识：同一项目下两把不同令牌必须能区分（幂等缓存按主体隔离）；
       // root token 没有登记记录，clientId 为 null，由身份种类/actor 区分。
       clientId: entry?.clientId ?? null,
-      // 仅用于活体复核本次注册的身份（不进入对外契约、不参与授权判定）。
-      discoveryEpoch: entry?.discoveryEpoch ?? null,
+      // 仅用于活体复核本次注册/root 代次的身份（不进入对外契约、不参与授权判定）。
+      discoveryEpoch: entry?.discoveryEpoch ?? this.#rootDiscoveryEpoch,
     };
   }
 }

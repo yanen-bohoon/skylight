@@ -2892,7 +2892,7 @@ export function createActionDispatcher({
     } catch (error) {
       return authorizeFailure(error);
     }
-    const { scope, record, clientId } = authorized ?? {};
+    const { scope, record, clientId, discoveryEpoch } = authorized ?? {};
     if (scope === null || typeof scope !== 'object') {
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
@@ -2992,9 +2992,8 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     try {
-      const liveForContext = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
       result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
-        liveForContext?.discoveryEpoch ?? null));
+        discoveryEpoch ?? null));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }

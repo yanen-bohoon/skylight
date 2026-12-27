@@ -427,19 +427,25 @@ function measureSnapshotWorkload({ root, label, mode, operations, seed }) {
   );
   assert.equal(snapshotEvents, expectedEvents,
     `${label}: 快照有效事件数应等于 ${expectedEvents}，实测 ${snapshotEvents}`);
-  const restartedSessions = restarted.list({ scope: null, roundLimit: rounds });
-  assert.equal(restartedSessions.length, 1, `${label}: 重启后会话数应为 1`);
-  const restartedRounds = restartedSessions.reduce((total, session) => total + session.rounds.length, 0);
-  assert.equal(restartedRounds, rounds, `${label}: 重启后轮次数应为 ${rounds}`);
-  const restartedEvents = restartedSessions.reduce(
-    (total, session) => total + session.rounds.reduce((acc, round) => acc + round.events.length, 0),
-    0,
-  );
+  // 重启后核对走摘要/分页读口，避免百万级长测全量 clone 事件放大内存。
+  const restartedSummaries = restarted.listSummaries({ scope: null });
+  assert.equal(restartedSummaries.length, 1, `${label}: 重启后会话数应为 1`);
+  assert.equal(restartedSummaries[0].roundCount, rounds, `${label}: 重启后轮次数应为 ${rounds}`);
+  let restartedRounds = 0;
+  let restartedEvents = 0;
+  for (let offset = 0; ; offset += 200) {
+    const page = restarted.getRoundsPage(devSessionId, { scope: null, offset, limit: 200 });
+    assert.ok(page !== null, `${label}: 重启后轮次分页应可读`);
+    restartedRounds += page.rounds.length;
+    restartedEvents += page.rounds.reduce((total, round) => total + round.eventCount, 0);
+    if (offset + page.rounds.length >= page.total) break;
+  }
+  assert.equal(restartedRounds, rounds, `${label}: 重启后分页轮次数应为 ${rounds}`);
   assert.equal(restartedEvents, expectedEvents,
     `${label}: 重启后有效事件数应等于 ${expectedEvents}，实测 ${restartedEvents}`);
-  const restoredRound = restarted.getRoundContext(devSessionId, roundId, { scope: null });
-  assert.ok(restoredRound !== null, '重启后轮次仍可读');
-  assert.equal(restoredRound.round.events.length,
+  const latestPage = restarted.getRoundsPage(devSessionId, { scope: null, offset: 0, limit: 1 });
+  assert.equal(latestPage.rounds[0]?.roundId, roundId, `${label}: 重启后最新轮次（目标轮次）应可读`);
+  assert.equal(latestPage.rounds[0]?.eventCount,
     mode === 'openend-explicit' ? 2 : operations + 2,
     `${label}: 目标轮次事件数必须与实际写入操作数一致`);
 
@@ -910,6 +916,19 @@ registerReplayMetaTest('P4-race: root 轮换复用 clientId 1 后旧请求不得
     assert.equal(staleResult.ok, true, JSON.stringify(staleResult));
     assert.equal(h.debugTools.stats().discoveredSelections, 1, '旧枚举不得把缓存从 1 变成 2');
     assert.equal(h.debugTools.stats().discoveryLookup.staleWritebacksRejected, 1);
+
+    // 新调用方的选择值必须仍是新 MAC：当前探针若回到旧 MAC 必须拒绝，而不是匹配到旧请求回填的旧值。
+    h.setProbeMac(FIXED_MAC_OLD);
+    const oldValueRejected = await h.callDebug(fresh.token, {
+      action: 'open',
+      requestId: 'p4-race-old-overwrite',
+      deviceRef: `esp32s3:${FIXED_MAC_OLD}`,
+      probeRef: 'usb-serial:COM21',
+      profileRef: 'esp32s3',
+    });
+    assert.equal(oldValueRejected.ok, false, JSON.stringify(oldValueRejected));
+    assert.equal(oldValueRejected.error.details?.reason, 'probe-identity-changed',
+      '旧请求不得把新选择覆盖回旧 MAC');
 
     // 存活调用方的身份复核仍有效：已确认的新 MAC 再换板必须拒绝。
     h.setProbeMac('EE:68:C7:8D:B4:3E');

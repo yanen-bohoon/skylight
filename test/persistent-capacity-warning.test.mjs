@@ -346,9 +346,9 @@ test('ADV-006 日志整行写入后 fsync 失败：按实占容量预警而非�
   const degraded = store.getStatus();
   assert.equal(degraded.status, 'degraded');
   assert.equal(degraded.capacity.degraded, true);
-  assert.equal(degraded.capacity.uncertain, false);
   assert.equal(degraded.capacity.level, 'critical', '故障后日志实占越过阈值必须为 critical，不得误报 ok');
   assert.equal(degraded.capacity.journalBytes, actualJournalBytes);
+  assert.equal(degraded.capacity.uncertain, false);
   const critical = degraded.capacity.warnings.find((item) => item.code === 'persistent-journal-capacity-critical');
   assert.equal(critical?.level, 'critical');
   assert.equal(critical?.actualBytes, actualJournalBytes);
@@ -395,8 +395,8 @@ test('ADV-006 快照 rename 后目标验读失败：按主文件实占预警而�
   const root = tempRoot(t);
   const filePath = join(root, 'snapshot-verify', 'persistent-sessions.json');
   const budget = {
-    snapshotWarnBytes: 4000,
-    snapshotCriticalBytes: 5000,
+    snapshotWarnBytes: 100,
+    snapshotCriticalBytes: 200,
     operationIndexWarnBytes: 10_000_000,
     operationIndexCriticalBytes: 20_000_000,
   };
@@ -416,31 +416,32 @@ test('ADV-006 快照 rename 后目标验读失败：按主文件实占预警而�
   const store = new PersistentSessionStore({
     filePath, now: tickNow(), fileSystem: faultFs, compactThresholdBytes: 1_000_000, capacityBudget: budget,
   });
-  openEndRound(store, 0);
-  assert.equal(store.compact(), true);
+  // 初始空快照约 48 B，低于阈值 100/200 B：故障前是健康 ok。
   const oldSnapshotBytes = statSync(filePath).size;
-  assert.ok(oldSnapshotBytes < 4000, `旧快照应低于临界阈值：${oldSnapshotBytes}`);
+  assert.ok(oldSnapshotBytes < 100, `旧快照应低于预警阈值：${oldSnapshotBytes}`);
   assert.equal(store.getStatus().capacity.snapshotBytes, oldSnapshotBytes);
   assert.equal(store.getStatus().capacity.level, 'ok');
 
+  openEndRound(store, 0);
   openEndRound(store, 1);
+  assert.equal(store.getStatus().capacity.snapshotBytes, oldSnapshotBytes, '压缩前仍报告已验证旧快照字节');
   failTargetVerify = true;
   assert.throws(
     () => store.compact(),
     (error) => error?.code === 'session/persistent-save-failed' && error?.details?.cause === 'snapshot-verify-failed',
   );
   const actualSnapshotBytes = statSync(filePath).size;
-  assert.ok(actualSnapshotBytes > 5000, `rename 已替换主文件：${actualSnapshotBytes}`);
+  assert.ok(actualSnapshotBytes > 200, `rename 已替换主文件：${actualSnapshotBytes}`);
   const degraded = store.getStatus();
   assert.equal(degraded.status, 'degraded');
   assert.equal(degraded.capacity.degraded, true);
-  assert.equal(degraded.capacity.uncertain, false);
   assert.equal(degraded.capacity.snapshotBytes, actualSnapshotBytes, '不得继续报旧快照字节');
   assert.equal(degraded.capacity.level, 'critical');
+  assert.equal(degraded.capacity.uncertain, false);
   const critical = degraded.capacity.warnings.find((item) => item.code === 'persistent-snapshot-capacity-critical');
   assert.equal(critical?.level, 'critical');
   assert.equal(critical?.actualBytes, actualSnapshotBytes);
-  assert.equal(critical?.thresholdBytes, 5000);
+  assert.equal(critical?.thresholdBytes, 200);
 
   // 重启读回同一主文件：容量与降级恢复语义保持一致。
   const restarted = new PersistentSessionStore({
