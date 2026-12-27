@@ -58,14 +58,35 @@ const macOf = (value) => {
   return text.toUpperCase();
 };
 
-/** 受信调用方只认 Host 已验证的 root + shell 身份（或等价的 Host 启动器身份对象）。 */
-export function isTrustedHostDeviceAccessCaller(identity) {
+/**
+ * 仅启动器持有的受限设备访问身份：由 Host 在启动时从启动器注入的受限能力派生，
+ * 不是 human/root，不具备关闭主机或终端输入能力，也不能在请求体中伪造。
+ */
+export function isTrustedLauncherCaller(identity) {
   return isPlainObject(identity)
+    && identity.kind === 'launcher'
+    && identity.actor === 'launcher'
+    && identity.root === false
+    && identity.capabilityVersion === 1
+    && identity.capabilities?.launcherDeviceAccess === true
+    && identity.capabilities?.humanTerminalInput === false
+    && identity.capabilities?.shutdownHost === false
+    && typeof identity.projectKey === 'string' && identity.projectKey.trim() !== ''
+    && Array.isArray(identity.allowedRefs)
+    && Number.isFinite(identity.expiresAt);
+}
+
+/** 受信调用方只认 Host 已验证的 root + shell 身份，或 Host 启动器受限能力身份。 */
+export function isTrustedHostDeviceAccessCaller(identity) {
+  if (isPlainObject(identity)
     && identity.root === true
     && identity.kind === 'shell'
     && identity.actor === 'human'
     && identity.capabilities?.humanTerminalInput === true
-    && identity.capabilities?.shutdownHost === true;
+    && identity.capabilities?.shutdownHost === true) {
+    return true;
+  }
+  return isTrustedLauncherCaller(identity);
 }
 
 function trustedCallerProblem(identity) {
@@ -191,6 +212,10 @@ export function accessRefMatchesTarget(ref, targetDeviceId, targetMac = null) {
   return refMac !== null && wanted !== null && refMac === wanted;
 }
 
+export function accessRefFingerprint(ref) {
+  return fingerprintOf(normalizeDeviceAccessRef(ref));
+}
+
 function fingerprintOf(ref) {
   return [
     ref.deviceId,
@@ -270,6 +295,8 @@ export class DeviceAccessRegistry {
   #devices;
   #now;
   #queue = Promise.resolve();
+  // 最近一次经队列加载/写入的规范文档；只供同步活体绑定复核（capture 回调等无 await 场景）。
+  #cache = null;
 
   constructor({ documentStore, devices = null, now = Date.now } = {}) {
     if (documentStore === null || typeof documentStore !== 'object'
@@ -290,7 +317,9 @@ export class DeviceAccessRegistry {
 
   async #load() {
     try {
-      return assertDocument(await this.#documents.read());
+      const document = assertDocument(await this.#documents.read());
+      this.#cache = document;
+      return document;
     } catch (error) {
       if (error instanceof DeviceAccessError) throw error;
       throw new DeviceAccessError('host/internal', '设备访问表存储不可用');
@@ -300,18 +329,109 @@ export class DeviceAccessRegistry {
   async #write(document) {
     try {
       await this.#documents.write(document);
+      this.#cache = document;
     } catch {
       throw new DeviceAccessError('host/internal', '设备访问表写入失败');
     }
   }
 
   #assertTrusted(caller) {
+    if (isPlainObject(caller) && caller.kind === 'launcher') {
+      if (!isTrustedLauncherCaller(caller)) {
+        throw new DeviceAccessError('host/unauthorized', '启动器设备访问身份不可验证', {
+          reason: 'launcher-caller-invalid',
+        });
+      }
+      if (this.#now() >= caller.expiresAt) {
+        throw new DeviceAccessError('host/unauthorized', '启动器设备访问能力已过期', {
+          reason: 'launcher-capability-expired',
+          expiresAt: caller.expiresAt,
+        });
+      }
+      return;
+    }
     const problem = trustedCallerProblem(caller);
     if (problem !== null) {
-      throw new DeviceAccessError('host/unauthorized', '设备访问表只接受 Host 已验证的 root+shell 受信管理面', {
+      throw new DeviceAccessError('host/unauthorized', '设备访问表只接受 Host 已验证的受信管理面', {
         reason: problem,
       });
     }
+  }
+
+  #assertCallerProject(caller, key) {
+    if (!isTrustedLauncherCaller(caller)) return;
+    if (caller.projectKey !== key) {
+      throw new DeviceAccessError('host/unauthorized', '启动器能力绑定到其他项目，拒绝访问本项目的设备访问表', {
+        reason: 'launcher-project-mismatch',
+      });
+    }
+  }
+
+  #assertCallerRefs(caller, refs) {
+    if (!isTrustedLauncherCaller(caller)) return;
+    let allowed;
+    try {
+      allowed = new Set(caller.allowedRefs.map((ref) => fingerprintOf(normalizeDeviceAccessRef(ref))));
+    } catch {
+      throw new DeviceAccessError('host/unauthorized', '启动器允许的设备集合不可验证', {
+        reason: 'launcher-caller-invalid',
+      });
+    }
+    for (const ref of refs) {
+      if (!allowed.has(fingerprintOf(ref))) {
+        throw new DeviceAccessError('host/unauthorized', '启动器不能授予其受限能力范围之外的设备', {
+          reason: 'launcher-device-out-of-scope',
+          deviceId: ref.deviceId,
+        });
+      }
+    }
+  }
+
+  #bindingStatus(key, entry, binding) {
+    if (!isPlainObject(binding) || !isPlainObject(binding.ref)
+      || !Number.isInteger(binding.revision)
+      || typeof binding.bindingVersion !== 'string'
+      || typeof binding.endpointId !== 'string') {
+      return { ok: false, reason: 'binding-unverified' };
+    }
+    if (binding.projectKey !== undefined && binding.projectKey !== key) {
+      return { ok: false, reason: 'binding-unverified' };
+    }
+    if (entry === null || entry === undefined) {
+      return { ok: false, reason: 'device-not-authorized', revision: 0 };
+    }
+    if (entry.revision !== binding.revision) {
+      return {
+        ok: false,
+        reason: 'binding-version-changed',
+        expectedRevision: binding.revision,
+        revision: entry.revision,
+      };
+    }
+    let fingerprint;
+    let normalized;
+    try {
+      normalized = normalizeDeviceAccessRef(binding.ref);
+      fingerprint = fingerprintOf(normalized);
+    } catch {
+      return { ok: false, reason: 'binding-unverified', revision: entry.revision };
+    }
+    const match = entry.devices.find((ref) => fingerprintOf(ref) === fingerprint);
+    if (match === undefined) {
+      return { ok: false, reason: 'device-not-authorized', revision: entry.revision };
+    }
+    const bindingVersion = `${key}:${entry.revision}:${fingerprint}`;
+    const endpointId = accessEndpointIdOf(match);
+    if (binding.bindingVersion !== bindingVersion || binding.endpointId !== endpointId) {
+      return { ok: false, reason: 'binding-unverified', revision: entry.revision };
+    }
+    return {
+      ok: true,
+      revision: entry.revision,
+      bindingVersion,
+      endpointId,
+      ref: cloneRef(match),
+    };
   }
 
   /** 把一条受信引用投影到 DeviceService（设备 + confirmed 探针端点）。 */
@@ -380,6 +500,7 @@ export class DeviceAccessRegistry {
     return this.#enqueue(async () => {
       this.#assertTrusted(caller);
       const key = projectKeyOf(projectKey);
+      this.#assertCallerProject(caller, key);
       if (!Number.isInteger(expectedRevision) || expectedRevision < 0) {
         throw validationError('expectedRevision 必须是非负整数');
       }
@@ -394,6 +515,7 @@ export class DeviceAccessRegistry {
         seen.add(fingerprint);
         normalized.push(ref);
       }
+      this.#assertCallerRefs(caller, normalized);
       const document = await this.#load();
       const previous = document.projects[key] ?? { projectKey: key, revision: 0, updatedAt: null, devices: [] };
       if (previous.revision !== expectedRevision) {
@@ -428,6 +550,7 @@ export class DeviceAccessRegistry {
     return this.#enqueue(async () => {
       this.#assertTrusted(caller);
       const key = projectKeyOf(projectKey);
+      this.#assertCallerProject(caller, key);
       const document = await this.#load();
       const entry = document.projects[key] ?? { projectKey: key, revision: 0, updatedAt: null, devices: [] };
       return publicEntry(entry);
@@ -462,6 +585,52 @@ export class DeviceAccessRegistry {
   /** 现有会话的后续控制复核：只要当前表仍有该目标引用即可（完整探针核对在 open 前）。 */
   async isDeviceAllowed(projectKey, deviceId) {
     return (await this.allowedRefsForTarget(projectKey, deviceId)).length > 0;
+  }
+
+  /** 异步精确复核：登记通道访问绑定（项目 + revision + 完整探针/目标引用指纹）仍有效。 */
+  async verifyBinding({ projectKey, binding } = {}) {
+    return this.#enqueue(async () => {
+      let key;
+      try {
+        key = projectKeyOf(projectKey);
+      } catch {
+        return { ok: false, reason: 'device-not-authorized' };
+      }
+      const document = await this.#load();
+      return this.#bindingStatus(key, document.projects[key] ?? null, binding);
+    });
+  }
+
+  /**
+   * 同步活体绑定复核（capture 的 canCapture 等同步回调使用）：读取最近一次队列加载/写入的
+   * 访问表缓存，核对登记绑定的 revision 与完整指纹；任何撤销/换绑/revision 推进立即失效。
+   */
+  checkLiveBinding(projectKey, binding) {
+    let key;
+    try {
+      key = projectKeyOf(projectKey);
+    } catch {
+      return { ok: false, reason: 'device-not-authorized' };
+    }
+    if (this.#cache === null) return { ok: false, reason: 'binding-unverified' };
+    return this.#bindingStatus(key, this.#cache.projects[key] ?? null, binding);
+  }
+
+  /** 同步目标级复核（open 的最终统一校验在拿到完整绑定前使用）。 */
+  checkLiveTarget(projectKey, deviceId, targetMac = null) {
+    let key;
+    try {
+      key = projectKeyOf(projectKey);
+    } catch {
+      return { ok: false, reason: 'device-not-authorized' };
+    }
+    if (this.#cache === null) return { ok: false, reason: 'binding-unverified' };
+    const entry = this.#cache.projects[key] ?? null;
+    if (entry === null) return { ok: false, reason: 'device-not-authorized' };
+    const allowed = entry.devices.some((ref) => accessRefMatchesTarget(ref, deviceId, targetMac));
+    return allowed
+      ? { ok: true, revision: entry.revision }
+      : { ok: false, reason: 'device-not-authorized', revision: entry.revision };
   }
 
   /**

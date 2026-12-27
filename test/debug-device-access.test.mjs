@@ -8,7 +8,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -104,7 +104,12 @@ function createAdapterFactory(state) {
       command: process.execPath,
       prefixArgs: [FIXTURE],
       scriptsDir: process.cwd(),
-      env: { ...process.env, FAKE_OPENOCD_MODE: 'normal', FAKE_OPENOCD_MAC: mac },
+      env: {
+        ...process.env,
+        FAKE_OPENOCD_MODE: state.mode ?? 'normal',
+        FAKE_OPENOCD_MAC: mac,
+        ...(state.extraEnv ?? {}),
+      },
       expectedSerial: options.expectedSerial ?? mac,
       adapterSerial: options.adapterSerial ?? mac,
       requestTimeoutMs: 2000,
@@ -115,6 +120,7 @@ function createAdapterFactory(state) {
       killWaitMs: 2000,
     });
     rawAdapters.add(raw);
+    state.adapters?.push(raw);
     return {
       request: (request) => raw.request(request),
       close: () => raw.close(),
@@ -123,6 +129,19 @@ function createAdapterFactory(state) {
       diagnostics: () => raw.diagnostics(),
     };
   };
+}
+
+async function waitForFile(pathToWait, timeoutMs = 6000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!existsSync(pathToWait)) {
+    if (Date.now() >= deadline) throw new Error(`timed out waiting for ${pathToWait}`);
+    await new Promise((resolve) => { setTimeout(resolve, 10); });
+  }
+}
+
+function commandCount(stderr, name) {
+  const pattern = new RegExp(`\\[fake\\] cmd ${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} `, 'g');
+  return (stderr.match(pattern) ?? []).length;
 }
 
 async function createDot7Host(t, {
@@ -136,6 +155,8 @@ async function createDot7Host(t, {
   }],
   enumerator = null,
   registry = null,
+  adapterMode = 'normal',
+  adapterEnv = {},
 } = {}) {
   const dir = workDir ?? await mkdtemp(join(tmpdir(), 'dot7-'));
   if (workDir === null) tempDirs.push(dir);
@@ -146,7 +167,8 @@ async function createDot7Host(t, {
   mkdirSync(dataDir, { recursive: true });
   mkdirSync(logsDir, { recursive: true });
   const clock = { value: T0 };
-  const adapterState = { created: 0 };
+  const resolvedAdapterEnv = typeof adapterEnv === 'function' ? adapterEnv(dir) : adapterEnv;
+  const adapterState = { created: 0, adapters: [], mode: adapterMode, extraEnv: resolvedAdapterEnv };
   const probeList = [...probes];
   const root = createHostServices({
     env: {
@@ -522,4 +544,196 @@ test('DOT-007: 合法独立目标可并行；关闭后释放物理资源', async
   await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', {
     action: 'close', devSessionId: reopen.value.session.sessionId, generation: reopen.value.session.generation,
   });
+});
+
+/* ───────────────────────── DOT-007 P0 活体撤权/换绑与最终统一校验 ───────────────────────── */
+
+const captureParams = (sessionId, generation, requestId) => ({
+  action: 'capture',
+  devSessionId: sessionId,
+  generation,
+  requestId,
+  include: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }],
+});
+
+test('DOT-007 P0: 已受理会话在 capture 前撤权/换绑立即拒绝，零新驱动命令', async (t) => {
+  const h = await createDot7Host(t);
+  await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 0);
+  const opened = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'dot7-p0-open-1'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sid = opened.value.session.sessionId;
+  const gen = opened.value.session.generation;
+  const raw = h.adapterState.adapters[0];
+
+  // 撤权：capture 在 requireGrant 最终同步复核处拒绝，不触碰驱动。
+  const commandsBeforeRevoke = raw.stats().commands;
+  const revoked = await setAccess(h, PROJECT_A, [], 1);
+  assert.equal(revoked.revision, 2);
+  const deniedCapture = await h.callDebug(h.tokenA, PROJECT_A, 'debug.control', captureParams(sid, gen, 'dot7-p0-capture-revoked'));
+  assert.equal(deniedCapture.ok, false, JSON.stringify(deniedCapture));
+  assert.equal(deniedCapture.error.code, 'permission_denied');
+  assert.equal(deniedCapture.error.executed, false);
+  assert.ok(['device-not-authorized', 'binding-version-changed'].includes(deniedCapture.error.details?.reason), JSON.stringify(deniedCapture.error));
+  assert.equal(raw.stats().commands, commandsBeforeRevoke, '撤权后不得向驱动发送 state/capture 等任何命令');
+  const deniedHalt = await h.callDebug(h.tokenA, PROJECT_A, 'debug.control', {
+    action: 'halt', devSessionId: sid, generation: gen, requestId: 'dot7-p0-halt-revoked',
+  });
+  assert.equal(deniedHalt.ok, false, JSON.stringify(deniedHalt));
+  assert.equal(deniedHalt.error.code, 'permission_denied');
+  assert.equal(raw.stats().commands, commandsBeforeRevoke, '撤权后不得向驱动发送 halt 命令');
+  const deniedRefresh = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', {
+    action: 'state', devSessionId: sid, generation: gen, refresh: true,
+  });
+  assert.equal(deniedRefresh.ok, false, JSON.stringify(deniedRefresh));
+  assert.equal(deniedRefresh.error.code, 'permission_denied');
+  assert.equal(raw.stats().commands, commandsBeforeRevoke, '撤权后不得向驱动发送 state refresh 命令');
+  await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', { action: 'close', devSessionId: sid, generation: gen });
+
+  // 换绑（即使设备引用相同，revision 推进也使已登记通道绑定失效）。
+  await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 2);
+  const opened2 = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'dot7-p0-open-2'));
+  assert.equal(opened2.ok, true, JSON.stringify(opened2));
+  const sid2 = opened2.value.session.sessionId;
+  const gen2 = opened2.value.session.generation;
+  const raw2 = h.adapterState.adapters[1];
+  const commandsBeforeRebind = raw2.stats().commands;
+  const rebound = await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 3);
+  assert.equal(rebound.revision, 4);
+  const deniedAfterRebind = await h.callDebug(h.tokenA, PROJECT_A, 'debug.control', captureParams(sid2, gen2, 'dot7-p0-capture-rebind-pre'));
+  assert.equal(deniedAfterRebind.ok, false, JSON.stringify(deniedAfterRebind));
+  assert.equal(deniedAfterRebind.error.code, 'permission_denied');
+  assert.equal(deniedAfterRebind.error.details?.reason, 'binding-version-changed');
+  assert.equal(raw2.stats().commands, commandsBeforeRebind, '换绑后旧通道不得继续触达目标');
+  await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', { action: 'close', devSessionId: sid2, generation: gen2 });
+});
+
+test('DOT-007 P0: capture 中止中（halt 屏障）换绑 -> 停止读取、仅执行 owned-halt 清理恢复', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dot7-p0-mid-'));
+  tempDirs.push(dir);
+  const readyFile = join(dir, 'halt-ready');
+  const releaseFile = join(dir, 'halt-release');
+  const h = await createDot7Host(t, {
+    workDir: dir,
+    adapterMode: 'halt-barrier',
+    adapterEnv: { FAKE_HALT_READY_FILE: readyFile, FAKE_HALT_RELEASE_FILE: releaseFile },
+  });
+  await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 0);
+  const opened = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'dot7-p0-mid-open'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sid = opened.value.session.sessionId;
+  const gen = opened.value.session.generation;
+  const raw = h.adapterState.adapters[0];
+  const beforeLog = raw.output().stderr;
+  const regsBefore = commandCount(beforeLog, 'reg pc') + commandCount(beforeLog, 'reg ps') + commandCount(beforeLog, 'reg a1');
+  const resumeBefore = commandCount(beforeLog, 'resume');
+
+  const pending = h.callDebug(h.tokenA, PROJECT_A, 'debug.control', captureParams(sid, gen, 'dot7-p0-mid-capture'));
+  await waitForFile(readyFile);
+  // halt 已被驱动收到但 ACK 尚未返回：此刻换绑访问表，旧通道立即失去读取权。
+  const rebound = await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 1);
+  assert.equal(rebound.revision, 2);
+  writeFileSync(releaseFile, String(Date.now()));
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'permission_denied');
+  assert.equal(result.error.details?.reason, 'capture-authorization-lost', JSON.stringify(result.error));
+  assert.equal(result.captureStatus, 'failed');
+  const afterLog = raw.output().stderr;
+  const regsAfter = commandCount(afterLog, 'reg pc') + commandCount(afterLog, 'reg ps') + commandCount(afterLog, 'reg a1');
+  assert.equal(regsAfter, regsBefore, 'capture 中换绑后不得再发送任何寄存器读取');
+  assert.ok(commandCount(afterLog, 'resume') > resumeBefore, '仅允许执行本次 owned-halt 清理恢复');
+  // 旧通道后续控制也被实时访问表版本复核拒绝。
+  const deniedHalt = await h.callDebug(h.tokenA, PROJECT_A, 'debug.control', {
+    action: 'halt', devSessionId: sid, generation: gen, requestId: 'dot7-p0-mid-halt',
+  });
+  assert.equal(deniedHalt.ok, false, JSON.stringify(deniedHalt));
+  assert.equal(deniedHalt.error.code, 'permission_denied');
+  assert.equal(deniedHalt.error.details?.reason, 'binding-version-changed');
+  await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', { action: 'close', devSessionId: sid, generation: gen });
+});
+
+test('DOT-007 P0: capture 中止中（halt 屏障）撤销访问 -> 零读取且保留 owned-halt 恢复', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dot7-p0-mid-revoke-'));
+  tempDirs.push(dir);
+  const readyFile = join(dir, 'halt-ready');
+  const releaseFile = join(dir, 'halt-release');
+  const h = await createDot7Host(t, {
+    workDir: dir,
+    adapterMode: 'halt-barrier',
+    adapterEnv: { FAKE_HALT_READY_FILE: readyFile, FAKE_HALT_RELEASE_FILE: releaseFile },
+  });
+  await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 0);
+  const opened = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'dot7-p0-mid-revoke-open'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const sid = opened.value.session.sessionId;
+  const gen = opened.value.session.generation;
+  const raw = h.adapterState.adapters[0];
+  const beforeLog = raw.output().stderr;
+  const regsBefore = commandCount(beforeLog, 'reg pc') + commandCount(beforeLog, 'reg ps') + commandCount(beforeLog, 'reg a1');
+  const resumeBefore = commandCount(beforeLog, 'resume');
+
+  const pending = h.callDebug(h.tokenA, PROJECT_A, 'debug.control', captureParams(sid, gen, 'dot7-p0-mid-revoke-capture'));
+  await waitForFile(readyFile);
+  const revoked = await setAccess(h, PROJECT_A, [], 1);
+  assert.equal(revoked.revision, 2);
+  writeFileSync(releaseFile, String(Date.now()));
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.error.code, 'permission_denied');
+  assert.equal(result.error.details?.reason, 'capture-authorization-lost', JSON.stringify(result.error));
+  const afterLog = raw.output().stderr;
+  const regsAfter = commandCount(afterLog, 'reg pc') + commandCount(afterLog, 'reg ps') + commandCount(afterLog, 'reg a1');
+  assert.equal(regsAfter, regsBefore, 'capture 中撤权后不得再读取寄存器');
+  assert.ok(commandCount(afterLog, 'resume') > resumeBefore, '撤权后仍须完成本次 owned-halt 恢复');
+  await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', { action: 'close', devSessionId: sid, generation: gen });
+});
+
+test('DOT-007 P0: 最终读取访问表期间令牌撤销 -> 零驱动拒绝（open）', async (t) => {
+  const h = await createDot7Host(t);
+  await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 0);
+  const originalVerify = h.root.deviceAccess.verifyForOpen.bind(h.root.deviceAccess);
+  let verifyCalls = 0;
+  let revokedDuringRead = false;
+  h.root.deviceAccess.verifyForOpen = async (args) => {
+    verifyCalls += 1;
+    if (verifyCalls === 2) {
+      const pending = originalVerify(args);
+      // 模拟异步访问表读取尚未回包时令牌被撤销（finalAccess 等待窗口）。
+      h.clients.revoke(h.tokenA);
+      revokedDuringRead = true;
+      return pending;
+    }
+    return originalVerify(args);
+  };
+  const opened = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'dot7-p0-final-token-revoke'));
+  assert.equal(revokedDuringRead, true, '测试必须实际在最终访问表读取期间撤销令牌');
+  assert.equal(opened.ok, false, JSON.stringify(opened));
+  assert.equal(opened.error.code, 'permission_denied');
+  assert.equal(opened.error.executed, false);
+  assert.equal(opened.error.details?.reason, 'authorization-revoked', JSON.stringify(opened.error));
+  assert.equal(h.adapterState.created, 0, '最终统一复核失败不得构造驱动');
+  assert.deepEqual(h.root.devices.listDevices({ scope: { level: 'project', projectKey: PROJECT_A } }).devices, []);
+  assert.equal((await readAccess(h, PROJECT_A)).revision, 1, '令牌撤销不改写访问表');
+});
+
+test('DOT-007 P0: 最终提交前重新枚举实际探针，探针变化在驱动前拒绝', async (t) => {
+  let enumerations = 0;
+  const h = await createDot7Host(t, {
+    enumerator: async () => {
+      enumerations += 1;
+      const probe = jtagProbe(MAC_A);
+      if (enumerations >= 2) {
+        return [{ ...probe, locator: 'usb-jtag://303A:1001/CHANGED' }];
+      }
+      return [probe];
+    },
+  });
+  await setAccess(h, PROJECT_A, [accessRef(MAC_A)], 0);
+  const opened = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'dot7-p0-fresh-probe-changed'));
+  assert.ok(enumerations >= 2, '必须发生最终提交前的新鲜枚举');
+  assert.equal(opened.ok, false, JSON.stringify(opened));
+  assert.equal(opened.error.code, 'permission_denied');
+  assert.equal(opened.error.executed, false);
+  assert.equal(opened.error.details?.reason, 'device-not-authorized');
+  assert.equal(h.adapterState.created, 0, '探针身份变化必须在构造驱动前拒绝');
 });

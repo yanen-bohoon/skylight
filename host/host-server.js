@@ -484,11 +484,17 @@ export function createHostServer({
       // 只是选路，不是授权：令牌/身份/能力检查仍由 dispatchShell 里的分派器执行。
       // v2.0 五工具不从公开 /rpc 动作面进入（/rpc 仍只认 41 个公开动作与壳能力）；
       // MCP 工具走 /mcp 的 tools/call，再进 dispatchDebug。见 Phase 2A §8.1。
+      const launcherAction = typeof body?.action === 'string'
+        && typeof dispatcher.handlesLauncher === 'function'
+        && dispatcher.handlesLauncher(body.action) === true
+        && typeof dispatcher.dispatchLauncher === 'function';
       const shellAction = typeof body?.action === 'string'
         && typeof dispatcher.handlesShell === 'function'
         && dispatcher.handlesShell(body.action) === true
         && typeof dispatcher.dispatchShell === 'function';
-      const run = shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
+      const run = launcherAction
+        ? dispatcher.dispatchLauncher
+        : shellAction ? dispatcher.dispatchShell : dispatcher.dispatch;
       let result;
       try {
         result = await run.call(dispatcher, body, {

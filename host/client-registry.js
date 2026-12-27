@@ -27,7 +27,10 @@ export const TOKEN_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/;
 
 /** 带 `code` 的错误，与 `host/operation-result.js` 的 `failure()` 信封同形（动作层 catch 后原样包）。 */
-const codedError = (code, message) => Object.assign(new Error(message), { code });
+const codedError = (code, message, details = null) => Object.assign(
+  new Error(message),
+  { code, ...(details !== null && typeof details === 'object' && Object.keys(details).length > 0 ? { details } : {}) },
+);
 
 /**
  * 等长比较：长度不同直接判否——`timingSafeEqual` 对不等长缓冲会抛，而令牌格式固定 43 字符，
@@ -76,6 +79,8 @@ export function clientTokenOf(request) {
 export class ClientRegistry {
   #rootToken;
   #byToken = new Map();
+  // DOT-008：仅启动器持有的受限能力令牌（单把，内存态；不进入项目级令牌表，也不落盘）。
+  #launcher = null;
   #nextClientId = 1;
   #timingSafeEqual;
   #now;
@@ -146,6 +151,76 @@ export class ClientRegistry {
     return Object.freeze(projectScopeOf(match.record));
   }
 
+  /**
+   * DOT-008：把启动器受限能力登记为内存令牌。记录只绑定项目/设备范围/版本/过期时刻，
+   * 不能用于公开 41 动作或 MCP；仅专用启动器分派口可消费。
+   */
+  registerLauncherCapability({ token, projectKey, allowedRefs, expiresAt, issuedAt = null, capabilityVersion = 1 } = {}) {
+    if (typeof token !== 'string' || !BASE64URL_43.test(token)) {
+      throw new TypeError('launcher capability token must be 43 base64url characters');
+    }
+    if (typeof projectKey !== 'string' || projectKey.trim() === '') {
+      throw new TypeError('launcher capability projectKey must be a non-empty string');
+    }
+    if (!Array.isArray(allowedRefs)) throw new TypeError('launcher capability allowedRefs must be an array');
+    if (!Number.isFinite(expiresAt)) throw new TypeError('launcher capability expiresAt must be finite');
+    if (capabilityVersion !== 1) throw new TypeError('launcher capability version must be 1');
+    const record = Object.freeze({
+      kind: 'launcher',
+      actor: 'launcher',
+      projectKey: projectKey.trim(),
+      allowedRefs: Object.freeze([...allowedRefs]),
+      expiresAt,
+      issuedAt: Number.isFinite(issuedAt) ? issuedAt : null,
+      capabilityVersion,
+      createdAt: this.#now(),
+    });
+    this.#launcher = Object.freeze({ token, record });
+    return record;
+  }
+
+  /**
+   * 启动器专用授权点：只接受启动器能力令牌，返回绑定项目作用域与受限记录。
+   * 过期/形状不对/已撤销都以结构化原因拒绝；伪造项目提示判为越权。
+   */
+  authorizeLauncher(token, hint = {}) {
+    const candidate = typeof token === 'string' && BASE64URL_43.test(token) ? token : null;
+    if (this.#launcher === null || candidate === null
+      || !equalToken(candidate, this.#launcher.token, this.#timingSafeEqual)) {
+      throw codedError('host/unauthorized', 'launcher capability is missing, unknown, or revoked', {
+        reason: 'launcher-capability-invalid',
+      });
+    }
+    const record = this.#launcher.record;
+    if (this.#now() >= record.expiresAt) {
+      throw codedError('host/unauthorized', 'launcher capability expired', {
+        reason: 'launcher-capability-expired',
+        expiresAt: record.expiresAt,
+      });
+    }
+    const source = hint !== null && typeof hint === 'object' ? hint : {};
+    const declared = source.scope !== null && typeof source.scope === 'object' ? source.scope : {};
+    const refuse = (field, asked) => codedError(
+      SCOPE_REQUIRED_CODE,
+      `launcher capability is bound to project ${JSON.stringify(record.projectKey)}, the request asked for ${JSON.stringify(asked)}`,
+      { reason: field === 'level' ? 'launcher-scope-mismatch' : 'launcher-project-mismatch', field },
+    );
+    const { level } = declared;
+    if (level !== undefined && level !== null && level !== 'project') throw refuse('level', level);
+    const asked = declared.projectKey ?? source.projectKey;
+    if (asked !== undefined && asked !== null) {
+      if (typeof asked !== 'string' || asked.trim() === '' || asked.trim() !== record.projectKey) {
+        throw refuse('projectKey', asked);
+      }
+    }
+    return {
+      scope: Object.freeze({ level: 'project', projectKey: record.projectKey }),
+      record,
+      launcher: record,
+      clientId: null,
+    };
+  }
+
   /** 撤销一把令牌。幂等：已撤销/未知/非字符串都返回 false，不抛。 */
   revoke(token) {
     if (typeof token !== 'string' || token === '') return false;
@@ -154,6 +229,10 @@ export class ClientRegistry {
     for (const known of [...this.#byToken.keys()]) {
       if (!equalToken(token, known, this.#timingSafeEqual)) continue;
       this.#byToken.delete(known);
+      dropped++;
+    }
+    if (this.#launcher !== null && equalToken(token, this.#launcher.token, this.#timingSafeEqual)) {
+      this.#launcher = null;
       dropped++;
     }
     return dropped > 0;
@@ -168,6 +247,7 @@ export class ClientRegistry {
   rotateRootToken() {
     this.#rootToken = generateToken();
     this.#byToken.clear();
+    this.#launcher = null;
     this.#nextClientId = 1;
     return this.#rootToken;
   }
