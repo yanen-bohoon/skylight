@@ -970,3 +970,146 @@ test('Windows PnP: MI_00 interface container evidence is tracked separately and 
   assert.equal(close.ok, true, JSON.stringify(close));
   assertCleanReservation(recovery.debugTools, 'container recovery closed');
 });
+
+test('Windows PnP: port alias and moved path keep stable-target selection and reject sustained drift', async (t) => {
+  for (const variant of ['case-path', 'other-path']) {
+    let current = makeRecord();
+    const ports = [makePort()];
+    const harness = makeHarness(t, {
+      ports: () => ports.map((port) => clone(port)),
+      pnpQuery: async () => [current],
+    });
+    const discover = () => harness.call('debug.session', { action: 'probes' });
+    const open = (requestId) => harness.call('debug.session', openParams(requestId, {
+      probeRef: `usb-serial:${ports[0].path}`,
+    }));
+    const initial = await discover();
+    assert.equal(initial.ok, true, `${variant}: ${JSON.stringify(initial)}`);
+    assert.equal(initial.value.enumeration.matched, 1, variant);
+
+    current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+    const first = await open(`win-pnp-${variant}-first`);
+    assert.equal(first.ok, false, `${variant}: ${JSON.stringify(first)}`);
+    assert.equal(first.error.code, 'permission_denied', `${variant}: ${JSON.stringify(first.error)}`);
+    assert.equal(first.error.executed, false, variant);
+    assert.equal(first.error.details?.reason, 'probe-identity-changed', `${variant}: ${JSON.stringify(first.error)}`);
+    assert.equal(harness.created.length, 0, `${variant}: 持续漂移不得构造适配器`);
+    assertCleanReservation(harness.debugTools, `${variant}-first`);
+
+    if (variant === 'case-path') ports[0].path = 'com20';
+    if (variant === 'other-path') ports[0].path = 'COM21';
+    const sustained = await open(`win-pnp-${variant}-sustained`);
+    assert.equal(sustained.ok, false, `${variant}: ${JSON.stringify(sustained)}`);
+    assert.equal(sustained.error.code, 'permission_denied', `${variant}: ${JSON.stringify(sustained.error)}`);
+    assert.equal(sustained.error.executed, false, variant);
+    assert.equal(sustained.error.details?.reason, 'probe-identity-changed', `${variant}: ${JSON.stringify(sustained.error)}`);
+    assert.equal(harness.created.length, 0, `${variant}: 仅改变定位路径/别名不得绕过原身份约束`);
+    assertCleanReservation(harness.debugTools, `${variant}-sustained`);
+
+    const rediscovered = await discover();
+    assert.equal(rediscovered.ok, true, `${variant}: ${JSON.stringify(rediscovered)}`);
+    assert.equal(rediscovered.value.enumeration.matched, 1, variant);
+    const opened = await open(`win-pnp-${variant}-rediscovered`);
+    assert.equal(opened.ok, true, `${variant}: ${JSON.stringify(opened)}`);
+    assert.equal(harness.created.length, 1, variant);
+    assert.equal(harness.created[0].expectedSerial, MAC, variant);
+    assert.equal(harness.created[0].adapterSerial, MAC, variant);
+    if (variant === 'case-path') {
+      assert.equal(harness.created[0].probe.rawProbe.probeRef, 'usb-serial:com20');
+    }
+    const close = await harness.call('debug.session', {
+      action: 'close',
+      sessionId: opened.value.session.sessionId,
+      generation: opened.value.session.generation,
+      reason: `win-pnp-${variant}-close`,
+    });
+    assert.equal(close.ok, true, `${variant}: ${JSON.stringify(close)}`);
+    assertCleanReservation(harness.debugTools, `${variant}-closed`);
+  }
+
+  let current = makeRecord();
+  const harness = makeHarness(t, { pnpQuery: async () => [current] });
+  assert.equal((await harness.call('debug.session', { action: 'probes' })).value.enumeration.matched, 1);
+  current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  const requestAlias = await harness.call('debug.session', openParams('win-pnp-request-alias-drift', {
+    probeRef: 'usb-serial:com20',
+  }));
+  assert.equal(requestAlias.ok, false, JSON.stringify(requestAlias));
+  assert.equal(requestAlias.error.code, 'permission_denied');
+  assert.equal(requestAlias.error.details?.reason, 'probe-identity-changed', JSON.stringify(requestAlias.error));
+  assert.equal(harness.created.length, 0, '仅请求侧 Windows 端口别名不得绕过身份复核');
+  assertCleanReservation(harness.debugTools, 'request alias drift');
+});
+
+test('Windows PnP: restored original identity auto-recovers without extra discovery and first connect stays allowed', async (t) => {
+  const firstConnect = makeHarness(t, { pnpQuery: async () => [makeRecord()] });
+  const openedFirst = await firstConnect.call('debug.session', openParams('win-pnp-first-connect'));
+  assert.equal(openedFirst.ok, true, JSON.stringify(openedFirst));
+  assert.equal(firstConnect.created.length, 1);
+  assert.equal(firstConnect.created[0].expectedSerial, MAC);
+  const firstClose = await firstConnect.call('debug.session', {
+    action: 'close',
+    sessionId: openedFirst.value.session.sessionId,
+    generation: openedFirst.value.session.generation,
+    reason: 'win-pnp-first-connect-close',
+  });
+  assert.equal(firstClose.ok, true, JSON.stringify(firstClose));
+  assertCleanReservation(firstConnect.debugTools, 'first connect closed');
+
+  let current = makeRecord();
+  const ports = [makePort()];
+  const harness = makeHarness(t, {
+    ports: () => ports.map((port) => clone(port)),
+    pnpQuery: async () => [current],
+  });
+  const discover = () => harness.call('debug.session', { action: 'probes' });
+  const open = (requestId) => harness.call('debug.session', openParams(requestId, {
+    probeRef: `usb-serial:${ports[0].path}`,
+  }));
+  assert.equal((await discover()).value.enumeration.matched, 1);
+
+  current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  const rejected = await open('win-pnp-auto-recover-rejected');
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.error.details?.reason, 'probe-identity-changed', JSON.stringify(rejected.error));
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'auto recover rejected');
+
+  current = makeRecord();
+  ports[0].path = 'com20';
+  const recovered = await open('win-pnp-auto-recover-alias');
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(harness.created.length, 1, '恢复原身份并仅改端口别名时无需额外 probes 即可自动恢复');
+  assert.equal(harness.created[0].expectedSerial, MAC);
+  assert.equal(harness.created[0].adapterSerial, MAC);
+  const closeRecovered = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: recovered.value.session.sessionId,
+    generation: recovered.value.session.generation,
+    reason: 'win-pnp-auto-recover-alias-close',
+  });
+  assert.equal(closeRecovered.ok, true, JSON.stringify(closeRecovered));
+  assertCleanReservation(harness.debugTools, 'auto recover alias closed');
+
+  current = makeRecord();
+  ports[0].path = 'COM20';
+  assert.equal((await discover()).value.enumeration.matched, 1);
+  current = makeRecord({ busRelations: [SERIAL_INTERFACE_ID] });
+  const missing = await discover();
+  assert.equal(missing.ok, true, JSON.stringify(missing));
+  assert.equal(missing.value.enumeration.matched, 0);
+  assert.equal(missing.value.enumeration.errors[0].reason, 'jtag-interface-missing');
+  current = makeRecord();
+  const recoveredAfterMissing = await open('win-pnp-auto-recover-after-missing');
+  assert.equal(recoveredAfterMissing.ok, true, JSON.stringify(recoveredAfterMissing));
+  assert.equal(harness.created.length, 2, '失败扫描后恢复原身份仍可自动恢复，无需额外 probes');
+  assert.equal(harness.created[1].expectedSerial, MAC);
+  const closeAfterMissing = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: recoveredAfterMissing.value.session.sessionId,
+    generation: recoveredAfterMissing.value.session.generation,
+    reason: 'win-pnp-auto-recover-after-missing-close',
+  });
+  assert.equal(closeAfterMissing.ok, true, JSON.stringify(closeAfterMissing));
+  assertCleanReservation(harness.debugTools, 'auto recover after missing closed');
+});
