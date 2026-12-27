@@ -113,7 +113,7 @@ function createHarness({ root = null, store = undefined, now, ports = [], withAr
   const service = new SerialLogService({
     now: clock,
     persistentSessions: persistent,
-    catalog: { list: async () => state.ports },
+    catalog: { list: async () => state.ports, discover: async () => state.ports, verify: async () => state.ports },
     transportFactory: () => {
       const transport = new FakeTransport();
       transports.push(transport);
@@ -158,6 +158,8 @@ function waitFor(predicate, timeoutMs = 1500) {
   });
 }
 
+const archiveText = (page) => Buffer.from(page?.bytes ?? '', 'base64').toString('utf8');
+
 async function pollArchiveText(service, { projectKey, sessionId, needle }) {
   let last = '';
   const started = Date.now();
@@ -169,8 +171,8 @@ async function pollArchiveText(service, { projectKey, sessionId, needle }) {
         offsetBytes: 0,
         maxBytes: 64 * 1024,
       });
-      last = page.bytes;
-      if (page.bytes.includes(needle)) return page;
+      last = archiveText(page);
+      if (last.includes(needle)) return page;
     } catch {
       // 归档目录/文件还没建出来，再等一拍。
     }
@@ -242,6 +244,9 @@ test('100 次开合同一强身份：1 张默认持久卡、100 个连接轮次�
     assert.equal(card.presence, 'online');
     assert.equal(card.liveSessionId, runtimeId);
     assert.equal(card.roundCount, index + 1);
+    assert.equal(card.latestRoundNumber, index + 1, '卡片暴露最近轮次号（第 N 轮视图分组）');
+    assert.equal(card.objectTopicCount, 1, '仅一条默认会话的对象可据此直接打开对象行');
+    assert.equal(card.objectName.includes('COM18'), true, '对象层展示名来自快照');
     assert.equal(card.runIds.length, index + 1);
     roundIds.push(card.activeRoundId);
 
@@ -266,15 +271,17 @@ test('100 次开合同一强身份：1 张默认持久卡、100 个连接轮次�
   assert.equal(card.latestRoundId, roundIds.at(-1));
 
   const roundsPage = service.listPersistentSessionRounds(card.devSessionId, { scope: GLOBAL, offset: 0, limit: 5 });
+  const secondPage = service.listPersistentSessionRounds(card.devSessionId, { scope: GLOBAL, offset: 5, limit: 5 });
   assert.equal(roundsPage.total, 100);
   assert.equal(roundsPage.rounds.length, 5);
   assert.equal(roundsPage.rounds[0].roundId, roundIds.at(-1), '最近轮次排在最前');
+  assert.equal(roundsPage.rounds[0].roundNumber, 100, '轮次号随轮次永久保留（最新第 100 轮）');
+  assert.equal(secondPage.rounds[0].roundNumber, 95);
   assert.equal(roundsPage.rounds[0].state, 'closed');
   assert.equal(roundsPage.rounds[0].reconnects, 0);
   assert.ok(roundsPage.rounds[0].closedAt >= roundsPage.rounds[0].openedAt);
   assert.equal(Array.isArray(roundsPage.rounds[0].gaps), true);
   assert.ok(roundsPage.rounds[0].archive === null || typeof roundsPage.rounds[0].archive.sessionId === 'string');
-  const secondPage = service.listPersistentSessionRounds(card.devSessionId, { scope: GLOBAL, offset: 5, limit: 5 });
   assert.equal(new Set([...roundsPage.rounds, ...secondPage.rounds].map((round) => round.roundId)).size, 10);
   const lastPage = service.listPersistentSessionRounds(card.devSessionId, { scope: GLOBAL, offset: 95, limit: 10 });
   assert.equal(lastPage.rounds.length, 5);
@@ -586,6 +593,8 @@ test('多主题会话：默认会话与命名主题会话互不串轮次；显�
   assert.equal(named.topicName, '调试主题');
   assert.equal(named.name, '调试主题');
   assert.equal(named.objectKey, defaultCard.objectKey, '同一对象下挂多个主题会话');
+  assert.equal(named.objectName, defaultCard.objectName, '同对象主题共享对象展示名');
+  assert.equal(named.objectTopicCount, 2, '第二条主题出现后对象层可展开');
   assert.equal(named.roundCount, 0);
   assert.equal(service.listPersistentSessions({ scope: GLOBAL }).length, 2);
 
@@ -599,10 +608,13 @@ test('多主题会话：默认会话与命名主题会话互不串轮次；显�
   const namedLive = service.persistentSession(named.devSessionId, { scope: GLOBAL });
   const defaultAfter = service.persistentSession(defaultId, { scope: GLOBAL });
   assert.equal(namedLive.roundCount, 1);
+  assert.equal(namedLive.latestRoundNumber, 1);
+  assert.equal(namedLive.objectTopicCount, 2);
   assert.equal(namedLive.live, true);
   assert.equal(namedLive.liveSessionId, namedRuntime);
   assert.equal(namedLive.state, 'open');
   assert.equal(defaultAfter.roundCount, 1, '默认会话轮次不被命名主题连接污染');
+  assert.equal(defaultAfter.objectTopicCount, 2);
   assert.equal(defaultAfter.live, false);
   assert.equal(defaultAfter.state, 'closed');
 
@@ -611,6 +623,11 @@ test('多主题会话：默认会话与命名主题会话互不串轮次；显�
   assert.equal(namedTimeline.round.topicId, named.topicId);
   assert.equal(namedTimeline.round.operators.some((operator) => operator.agent === 'claude'), true);
   assert.equal(namedTimeline.round.operators.some((operator) => operator.agent === 'codex'), false, '串读不跨主题');
+  assert.equal(namedTimeline.round.roundNumber, 1);
+  assert.equal(namedTimeline.events.items[0].kind, 'opened');
+  assert.equal(namedTimeline.events.items[0].actor, 'agent');
+  assert.equal(namedTimeline.events.items[0].agent, 'claude');
+  assert.equal(namedTimeline.events.items[0].source, 'agent', '事件来源供 Agent/设备/系统徽标渲染');
   assert.equal(
     await service.readPersistentRoundTimeline(defaultId, namedLive.activeRoundId, { scope: GLOBAL }),
     null,
@@ -744,13 +761,16 @@ test('Host 重启：未完成轮次标 interrupted，历史归档可读，控制
   const rounds = second.service.listPersistentSessionRounds(devSessionId, { scope: GLOBAL });
   assert.equal(rounds.rounds[0].roundId, round1);
   assert.equal(rounds.rounds[0].state, 'interrupted');
+  assert.equal(rounds.rounds[0].roundNumber, 1);
   assert.ok(Number.isInteger(rounds.rounds[0].closedAt));
   const timeline1 = await second.service.readPersistentRoundTimeline(devSessionId, round1, { scope: GLOBAL });
   assert.equal(timeline1.round.state, 'interrupted');
   assert.deepEqual(timeline1.events.items.map((event) => event.kind), ['opened', 'interrupted']);
+  assert.equal(timeline1.events.items[0].source, 'agent');
+  assert.equal(timeline1.events.items[1].source, 'system');
   assert.equal(timeline1.events.items[1].detail, 'host-restart');
   assert.equal(timeline1.archive.available, true);
-  assert.equal(timeline1.archive.bytes.includes('boot evidence line'), true, '重启后归档历史可读');
+  assert.equal(archiveText(timeline1.archive).includes('boot evidence line'), true, '重启后归档历史可读');
   assert.equal(timeline1.archive.eof, true);
 
   // 重启后显式重开：追加新轮（同 runtime id 在重启后重用，归档落新目录），旧轮历史仍是旧内容。
@@ -767,7 +787,7 @@ test('Host 重启：未完成轮次标 interrupted，历史归档可读，控制
   });
   let secondRoundArchive = timeline2.archive;
   const started = Date.now();
-  while (!secondRoundArchive.bytes.includes('second round line') && Date.now() - started < 2000) {
+  while (!archiveText(secondRoundArchive).includes('second round line') && Date.now() - started < 2000) {
     await new Promise((resolve) => setTimeout(resolve, 10));
     secondRoundArchive = (await second.service.readPersistentRoundTimeline(devSessionId, round2, {
       scope: GLOBAL,
@@ -776,13 +796,13 @@ test('Host 重启：未完成轮次标 interrupted，历史归档可读，控制
     })).archive;
   }
   assert.equal(secondRoundArchive.available, true);
-  assert.equal(secondRoundArchive.bytes.includes('second round line'), true, '新轮归档可读');
+  assert.equal(archiveText(secondRoundArchive).includes('second round line'), true, '新轮归档可读');
   const oldAgain = await second.service.readPersistentRoundTimeline(devSessionId, round1, {
     scope: GLOBAL,
     maxBytes: 64 * 1024,
   });
-  assert.equal(oldAgain.archive.bytes.includes('boot evidence line'), true, '旧轮仍指向旧归档目录');
-  assert.equal(oldAgain.archive.bytes.includes('second round line'), false, '旧轮不误读重启后同名会话的新归档');
+  assert.equal(archiveText(oldAgain.archive).includes('boot evidence line'), true, '旧轮仍指向旧归档目录');
+  assert.equal(archiveText(oldAgain.archive).includes('second round line'), false, '旧轮不误读重启后同名会话的新归档');
 
   await second.service.close(reopened.getInfo().id, { scope: GLOBAL });
   assert.equal(second.service.persistentSession(devSessionId, { scope: GLOBAL }).roundCount, 2);
@@ -912,8 +932,8 @@ test('时间线懒加载：事件分页 + 归档分页按轮读取；旧轮无�
   assert.equal(Array.isArray(page2.events.items), true);
   assert.equal(page2.archive.available, true);
   const whole = await service.readPersistentRoundTimeline(card.devSessionId, roundId, { scope: GLOBAL, maxBytes: 64 * 1024 });
-  assert.equal(whole.archive.bytes.includes('line one'), true);
-  assert.equal(whole.archive.bytes.includes('line two'), true);
+  assert.equal(archiveText(whole.archive).includes('line one'), true);
+  assert.equal(archiveText(whole.archive).includes('line two'), true);
   assert.equal(whole.archive.eof, true);
   assert.equal(whole.archive.sessionId, runtimeId);
   assert.equal(whole.round.roundId, roundId);
@@ -989,7 +1009,9 @@ test('原始日志超容量滚动裁剪只标 gap 不删摘要；裁剪后摘要
   assert.equal(timeline.round.state, 'closed', '轮次摘要仍在');
   assert.equal(timeline.events.items.some((event) => event.kind === 'opened'), true);
   assert.equal(timeline.events.items.some((event) => event.kind === 'closed'), true);
-  assert.equal(timeline.events.items.some((event) => event.kind === 'gap'), true, '时间线记录裁剪缺口');
+  const gapEvent = timeline.events.items.find((event) => event.kind === 'gap');
+  assert.equal(gapEvent !== undefined, true, '时间线记录裁剪缺口');
+  assert.equal(gapEvent.source, 'system');
   assert.equal(timeline.round.gaps.length >= 1, true);
   assert.equal(timeline.archive.available, false);
   assert.equal(timeline.archive.bytes, '');
@@ -1093,7 +1115,7 @@ test('重启后多主题摘要与 interrupted 轮可读，缺口保留；重开�
   assert.equal(namedTimeline.round.state, 'interrupted');
   assert.deepEqual(namedTimeline.events.items.map((event) => event.kind), ['opened', 'interrupted']);
   assert.equal(namedTimeline.archive.available, true, '活动轮归档未被裁剪，重启后仍可读');
-  assert.equal(namedTimeline.archive.bytes.includes('named active evidence'), true);
+  assert.equal(archiveText(namedTimeline.archive).includes('named active evidence'), true);
   assert.equal(second.service.listSessions({ scope: GLOBAL }).length, 0, '重启不恢复控制权');
 
   // 重启后只在指定主题上追加新轮次，默认会话保持 1 轮与缺口。
@@ -1177,6 +1199,8 @@ test('旧数据幂等迁移：不误合并、不清历史、不重复补事件',
   assert.equal(extraLegacy.rounds.length, 1);
   assert.equal(extraLegacy.rounds[0].roundId, 'run_legacy_2');
   assert.equal(extraLegacy.rounds[0].events.length, 2, '旧轮事件历史完整保留');
+  assert.equal(defaultLegacy.rounds[0].roundNumber, 1, '旧数据轮次号按时间顺序补齐');
+  assert.equal(extraLegacy.rounds[0].roundNumber, 1);
 
   // 再次加载（幂等）：不新增会话/轮次/事件，不重复补 interrupted 或 gap。
   const beforeReload = JSON.stringify(store1.list({ scope: GLOBAL }));
@@ -1195,6 +1219,8 @@ test('旧数据幂等迁移：不误合并、不清历史、不重复补事件',
   assert.equal(legacyCard.state, 'closed');
   const timeline = await harness.service.readPersistentRoundTimeline('ps_legacy_default', 'run_legacy_1', { scope: GLOBAL });
   assert.deepEqual(timeline.events.items.map((event) => event.kind), ['opened', 'closed']);
+  assert.equal(timeline.events.items[0].source, 'human');
+  assert.equal(timeline.round.roundNumber, 1);
   assert.equal(timeline.archive.available, false);
   assert.equal(timeline.archive.reason, 'no-archive');
 });
@@ -1216,6 +1242,9 @@ test('sessions.list 叠加 persistentSessions（MCP 同源）与壳能力懒加�
   assert.equal(rootListed.value.persistentSessions.length, 1);
   assert.equal(rootListed.value.persistentSessions[0].devSessionId, card.devSessionId);
   assert.equal(rootListed.value.persistentSessions[0].liveSessionId, session.getInfo().id);
+  assert.equal(rootListed.value.persistentSessions[0].objectName.includes('COM18'), true);
+  assert.equal(rootListed.value.persistentSessions[0].objectTopicCount, 1);
+  assert.equal(rootListed.value.persistentSessions[0].latestRoundNumber, 1);
 
   // 项目令牌只看到本项目持久卡（MCP serial_list 复用同一 value）。
   const projectToken = harness.tokenForProject(PROJECT_A, 'cli');
@@ -1246,7 +1275,9 @@ test('sessions.list 叠加 persistentSessions（MCP 同源）与壳能力懒加�
   });
   assert.equal(timelineCall.ok, true);
   assert.equal(timelineCall.value.round.roundId, card.activeRoundId);
+  assert.equal(timelineCall.value.round.roundNumber, 1);
   assert.equal(timelineCall.value.events.items[0].kind, 'opened');
+  assert.equal(timelineCall.value.events.items[0].source, 'agent');
 
   // 壳能力手动新建命名主题会话（同一对象，不改变已有连接归属）。
   const topicCreated = await harness.callShell('sessions.persistent.topic.create', {

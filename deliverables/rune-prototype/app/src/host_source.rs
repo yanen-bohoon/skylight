@@ -38,6 +38,7 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
         "ssh.archive.get", "ssh.archive.now",
         "shell.ports",
         "projects.list", "projects.create", "projects.rename",
+        "sessions.persistent.rounds", "sessions.persistent.timeline",
 ];
 
 /// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
@@ -88,6 +89,21 @@ pub struct SessionInfo {
     pub host_key_notice: bool,
     /// 旧 SSH 卡片 `.dsl-key-status`：Host `sessions.list` 的 `keyStatus`。
     pub key_status: String,
+    /// 明窗 PR-1：持久会话卡叠加字段（`sessions.list.persistentSessions`）。空串表示旧运行期行。
+    pub dev_session_id: String,
+    pub topic_id: String,
+    pub topic_name: String,
+    pub is_default: bool,
+    pub round_count: u64,
+    pub active_round_id: String,
+    pub interrupted: bool,
+    pub gap_count: u64,
+    /// 当前实际在线的运行期会话 id（离线/已关闭卡为空，不参与日志订阅）。
+    pub live_session_id: String,
+    /// 视图树需要的对象层字段：对象展示名、同对象主题数（仅 1 条默认会话时可直接打开对象行）。
+    pub object_name: String,
+    pub topic_count: u64,
+    pub latest_round_number: u64,
 }
 
 impl SessionInfo {
@@ -1361,7 +1377,17 @@ fn plan_subscriptions(subscribed: &[String], sessions: &[SessionInfo]) -> (Vec<S
     let desired: Vec<String> = sessions
         .iter()
         .filter(|session| session.session_type == "serial")
-        .map(|session| session.id.clone())
+        .filter_map(|session| {
+            if !session.live_session_id.is_empty() {
+                Some(session.live_session_id.clone())
+            } else if session.dev_session_id.is_empty() {
+                // 旧运行期行（或测试夹具）没有持久卡元数据：仍按运行期 id 订阅。
+                Some(session.id.clone())
+            } else {
+                // 持久卡离线/已关闭/已中断：卡片保留，但不再订阅日志流。
+                None
+            }
+        })
         .collect();
     let subscribe = desired
         .iter()
@@ -1831,51 +1857,426 @@ fn project_host_occupancy(value: &Json) -> (bool, Vec<String>) {
     (exclusive, reasons)
 }
 
+/// 解析 `sessions.list` 的 `value`：有 `persistentSessions` 时以持久卡叠加层为准
+/// （离线/已关闭/已中断卡保留，实时状态/在线运行期 id 来自 Host 叠加字段）；
+/// 没有该字段（旧 Host / 桩）时退回旧 `sessions` 运行期行解析。
+fn parse_sessions_value(value: &Json) -> Result<Vec<SessionInfo>, String> {
+    if let Some(rows) = value.get("persistentSessions").and_then(Json::as_array) {
+        return Ok(rows.iter().filter_map(parse_persistent_session).collect());
+    }
+    let rows = value.get("sessions").and_then(Json::as_array).ok_or("sessions.list missing sessions")?;
+    Ok(rows.iter().filter_map(parse_runtime_session).collect())
+}
+
+fn parse_runtime_session(row: &Json) -> Option<SessionInfo> {
+    let id = row.get("id").and_then(Json::as_str).unwrap_or("").to_string();
+    if id.is_empty() {
+        return None;
+    }
+    Some(SessionInfo {
+        id: id.clone(),
+        name: row.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
+        path: row.get("path").and_then(Json::as_str).unwrap_or("").to_string(),
+        baud: row.get("baudRate").and_then(Json::as_f64).unwrap_or(0.0) as u64,
+        project: row.get("project").and_then(Json::as_str).unwrap_or("").to_string(),
+        session_type: row.get("sessionType").and_then(Json::as_str).unwrap_or("").to_string(),
+        state: row.get("state").and_then(Json::as_str).unwrap_or("").to_string(),
+        presence: row.get("presence").and_then(Json::as_str).unwrap_or("").to_string(),
+        active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
+        unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
+        stable_id: row.get("stableId").and_then(Json::as_str).unwrap_or("").to_string(),
+        user: row.get("user").and_then(Json::as_str).unwrap_or("").to_string(),
+        host: row.get("host").and_then(Json::as_str).unwrap_or("").to_string(),
+        opened_by: row.get("openedBy").and_then(Json::as_str).unwrap_or("human").to_string(),
+        agent: row.get("agent").and_then(Json::as_str).unwrap_or("").to_string(),
+        opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
+        data_bits: row.get("dataBits").and_then(Json::as_f64).unwrap_or(8.0) as u8,
+        parity: row.get("parity").and_then(Json::as_str).unwrap_or("none").to_string(),
+        stop_bits: row.get("stopBits").and_then(Json::as_f64).unwrap_or(1.0) as u8,
+        flow: row.get("flow").and_then(Json::as_str).unwrap_or("none").to_string(),
+        port: row.get("port").and_then(Json::as_f64).unwrap_or(0.0) as u64,
+        external: row.get("external").and_then(Json::as_bool).unwrap_or(false),
+        error_code: row
+            .get("error")
+            .and_then(|error| error.get("code"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        error_message: row
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        host_key_notice: row.get("hostKeyNotice").is_some_and(|value| !matches!(value, Json::Null)),
+        key_status: row.get("keyStatus").and_then(Json::as_str).unwrap_or("").to_string(),
+        dev_session_id: String::new(),
+        topic_id: String::new(),
+        topic_name: String::new(),
+        is_default: false,
+        round_count: 0,
+        active_round_id: String::new(),
+        interrupted: false,
+        gap_count: 0,
+        live_session_id: id,
+        object_name: String::new(),
+        topic_count: 0,
+        latest_round_number: 0,
+    })
+}
+
+fn parse_persistent_session(row: &Json) -> Option<SessionInfo> {
+    let text = |key: &str| row.get(key).and_then(Json::as_str).unwrap_or("").to_string();
+    let dev_session_id = text("devSessionId");
+    if dev_session_id.is_empty() {
+        return None;
+    }
+    let live_session_id = text("liveSessionId");
+    let id = if live_session_id.is_empty() {
+        dev_session_id.clone()
+    } else {
+        live_session_id.clone()
+    };
+    let path = text("path");
+    let label = text("label");
+    let name = {
+        let declared = text("name");
+        if !declared.trim().is_empty() {
+            declared
+        } else if !label.is_empty() {
+            label
+        } else {
+            path.clone()
+        }
+    };
+    let session_type = {
+        let declared = text("sessionType");
+        if declared.is_empty() { text("role") } else { declared }
+    };
+    let state = {
+        let declared = text("state");
+        if declared.is_empty() { "closed".to_string() } else { declared }
+    };
+    let presence = {
+        let declared = text("presence");
+        if declared.is_empty() {
+            if state == "open" { "online".to_string() } else { "offline".to_string() }
+        } else {
+            declared
+        }
+    };
+    let first_operator = row
+        .get("operators")
+        .and_then(Json::as_array)
+        .and_then(|operators| operators.first());
+    let operator_text = |key: &str| {
+        first_operator
+            .and_then(|operator| operator.get(key))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let name_placeholder = name.clone();
+    Some(SessionInfo {
+        id,
+        name,
+        path,
+        baud: row.get("baudRate").and_then(Json::as_f64).unwrap_or(0.0) as u64,
+        project: text("project"),
+        session_type,
+        state,
+        presence,
+        active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
+        unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
+        stable_id: text("stableId"),
+        user: text("user"),
+        host: text("host"),
+        opened_by: {
+            let declared = text("openedBy");
+            if !declared.is_empty() {
+                declared
+            } else {
+                let actor = operator_text("actor");
+                if actor.is_empty() { "human".to_string() } else { actor }
+            }
+        },
+        agent: {
+            let declared = text("agent");
+            if !declared.is_empty() { declared } else { operator_text("agent") }
+        },
+        opened_at: row
+            .get("lastOpenedAt")
+            .and_then(Json::as_f64)
+            .or_else(|| row.get("createdAt").and_then(Json::as_f64))
+            .unwrap_or(0.0),
+        data_bits: row.get("dataBits").and_then(Json::as_f64).unwrap_or(8.0) as u8,
+        parity: row.get("parity").and_then(Json::as_str).unwrap_or("none").to_string(),
+        stop_bits: row.get("stopBits").and_then(Json::as_f64).unwrap_or(1.0) as u8,
+        flow: row.get("flow").and_then(Json::as_str).unwrap_or("none").to_string(),
+        port: row.get("port").and_then(Json::as_f64).unwrap_or(0.0) as u64,
+        external: false,
+        error_code: String::new(),
+        error_message: String::new(),
+        host_key_notice: false,
+        key_status: row.get("keyStatus").and_then(Json::as_str).unwrap_or("").to_string(),
+        dev_session_id,
+        topic_id: text("topicId"),
+        topic_name: text("topicName"),
+        is_default: row.get("isDefault").and_then(Json::as_bool).unwrap_or(false),
+        round_count: row.get("roundCount").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        active_round_id: row
+            .get("activeRoundId")
+            .and_then(Json::as_str)
+            .or_else(|| row.get("latestRoundId").and_then(Json::as_str))
+            .unwrap_or("")
+            .to_string(),
+        interrupted: row.get("interrupted").and_then(Json::as_bool).unwrap_or(false),
+        gap_count: row.get("gapCount").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        live_session_id,
+        object_name: {
+            let declared = text("objectName");
+            if declared.is_empty() { name_placeholder } else { declared }
+        },
+        topic_count: row.get("objectTopicCount").and_then(Json::as_f64).unwrap_or(1.0).max(1.0) as u64,
+        latest_round_number: row.get("latestRoundNumber").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+    })
+}
+
 fn fetch_sessions(host: &str, port: u16, token: &str) -> Result<Vec<SessionInfo>, String> {
     let value = rpc(host, port, token, "sessions.list", "{}")?;
-    let rows = value.get("sessions").and_then(Json::as_array).ok_or("sessions.list missing sessions")?;
-    Ok(rows
-        .iter()
-        .map(|row| SessionInfo {
-            id: row.get("id").and_then(Json::as_str).unwrap_or("").to_string(),
-            name: row.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
-            path: row.get("path").and_then(Json::as_str).unwrap_or("").to_string(),
-            baud: row.get("baudRate").and_then(Json::as_f64).unwrap_or(0.0) as u64,
-            project: row.get("project").and_then(Json::as_str).unwrap_or("").to_string(),
-            session_type: row.get("sessionType").and_then(Json::as_str).unwrap_or("").to_string(),
-            state: row.get("state").and_then(Json::as_str).unwrap_or("").to_string(),
-            presence: row.get("presence").and_then(Json::as_str).unwrap_or("").to_string(),
-            active: row.get("active").and_then(Json::as_bool).unwrap_or(false),
-            unread: row.get("unread").and_then(Json::as_bool).unwrap_or(false),
-            stable_id: row.get("stableId").and_then(Json::as_str).unwrap_or("").to_string(),
-            user: row.get("user").and_then(Json::as_str).unwrap_or("").to_string(),
-            host: row.get("host").and_then(Json::as_str).unwrap_or("").to_string(),
-            opened_by: row.get("openedBy").and_then(Json::as_str).unwrap_or("human").to_string(),
-            agent: row.get("agent").and_then(Json::as_str).unwrap_or("").to_string(),
-            opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
-            data_bits: row.get("dataBits").and_then(Json::as_f64).unwrap_or(8.0) as u8,
-            parity: row.get("parity").and_then(Json::as_str).unwrap_or("none").to_string(),
-            stop_bits: row.get("stopBits").and_then(Json::as_f64).unwrap_or(1.0) as u8,
-            flow: row.get("flow").and_then(Json::as_str).unwrap_or("none").to_string(),
-            port: row.get("port").and_then(Json::as_f64).unwrap_or(0.0) as u64,
-            external: row.get("external").and_then(Json::as_bool).unwrap_or(false),
-            error_code: row
-                .get("error")
-                .and_then(|error| error.get("code"))
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string(),
-            error_message: row
-                .get("error")
-                .and_then(|error| error.get("message"))
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string(),
-            host_key_notice: row.get("hostKeyNotice").is_some_and(|value| !matches!(value, Json::Null)),
-            key_status: row.get("keyStatus").and_then(Json::as_str).unwrap_or("").to_string(),
+    parse_sessions_value(&value)
+}
+
+/// 明窗 PR-1：单轮摘要（懒加载，不内联完整事件流）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistentGap {
+    pub at: f64,
+    pub reason: String,
+    pub detail: String,
+    pub directory_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistentRoundSummary {
+    pub round_id: String,
+    pub run_id: String,
+    pub round_number: u64,
+    pub dev_session_id: String,
+    pub state: String,
+    pub opened_at: f64,
+    pub closed_at: Option<f64>,
+    pub close_reason: String,
+    pub generation: u64,
+    pub reconnects: u64,
+    pub event_count: u64,
+    pub gap_count: u64,
+    pub archive_available: bool,
+    pub archive_directory_name: String,
+    pub gaps: Vec<PersistentGap>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistentTimelineEvent {
+    pub seq: u64,
+    pub at: f64,
+    pub kind: String,
+    /// 事件来源：agent / device / system / human。
+    pub source: String,
+    pub generation: u64,
+    pub actor: String,
+    pub actor_kind: String,
+    pub agent: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistentTimeline {
+    pub dev_session_id: String,
+    pub round: PersistentRoundSummary,
+    pub events_total: u64,
+    pub events: Vec<PersistentTimelineEvent>,
+    /// 原始归档仍按 base64 透出（与 `logs.read` 同一字节契约）；裁剪只标 gap，不删摘要。
+    pub archive_available: bool,
+    pub archive_bytes_base64: String,
+    pub archive_eof: bool,
+    pub archive_reason: String,
+    pub archive_bad_lines: u64,
+    pub next_offset_bytes: u64,
+    pub gaps: Vec<PersistentGap>,
+}
+
+fn parse_gaps(row: &Json) -> Vec<PersistentGap> {
+    row.get("gaps")
+        .and_then(Json::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|gap| PersistentGap {
+                    at: gap.get("at").and_then(Json::as_f64).unwrap_or(0.0),
+                    reason: gap.get("reason").and_then(Json::as_str).unwrap_or("").to_string(),
+                    detail: gap.get("detail").and_then(Json::as_str).unwrap_or("").to_string(),
+                    directory_name: gap.get("directoryName").and_then(Json::as_str).unwrap_or("").to_string(),
+                })
+                .collect()
         })
-        .filter(|session| !session.id.is_empty())
-        .collect())
+        .unwrap_or_default()
+}
+
+fn parse_round_summary(row: &Json) -> PersistentRoundSummary {
+    let text = |key: &str| row.get(key).and_then(Json::as_str).unwrap_or("").to_string();
+    PersistentRoundSummary {
+        round_id: text("roundId"),
+        run_id: text("runId"),
+        round_number: row.get("roundNumber").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        dev_session_id: text("devSessionId"),
+        state: text("state"),
+        opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
+        closed_at: row.get("closedAt").and_then(Json::as_f64),
+        close_reason: text("closeReason"),
+        generation: row.get("generation").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        reconnects: row.get("reconnects").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        event_count: row.get("eventCount").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        gap_count: row.get("gapCount").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        archive_available: row.get("archive").is_some_and(|archive| !matches!(archive, Json::Null)),
+        archive_directory_name: row
+            .get("archive")
+            .and_then(|archive| archive.get("directoryName"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        gaps: parse_gaps(row),
+    }
+}
+
+/// 解析 `sessions.persistent.rounds` 的 `value`。
+pub fn parse_persistent_rounds(value: &Json) -> Vec<PersistentRoundSummary> {
+    value
+        .get("rounds")
+        .and_then(Json::as_array)
+        .map(|rows| rows.iter().map(parse_round_summary).collect())
+        .unwrap_or_default()
+}
+
+/// 解析 `sessions.persistent.timeline` 的 `value`。
+pub fn parse_persistent_timeline(value: &Json) -> Option<PersistentTimeline> {
+    let round = value.get("round")?;
+    let events_node = value.get("events");
+    let events: Vec<PersistentTimelineEvent> = events_node
+        .and_then(|node| node.get("items"))
+        .and_then(Json::as_array)
+        .map(|rows| {
+            rows.iter()
+                .map(|event| PersistentTimelineEvent {
+                    seq: event.get("seq").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+                    at: event.get("at").and_then(Json::as_f64).unwrap_or(0.0),
+                    kind: event.get("kind").and_then(Json::as_str).unwrap_or("").to_string(),
+                    source: {
+                        let declared = event.get("source").and_then(Json::as_str).unwrap_or("");
+                        if !declared.is_empty() {
+                            declared.to_string()
+                        } else {
+                            let actor = event.get("actor").and_then(Json::as_str).unwrap_or("");
+                            let agent = event.get("agent").and_then(Json::as_str).unwrap_or("");
+                            if actor == "human" { "human".to_string() } else if actor == "agent" || !agent.is_empty() { "agent".to_string() } else { "system".to_string() }
+                        }
+                    },
+                    generation: event.get("generation").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+                    actor: event.get("actor").and_then(Json::as_str).unwrap_or("").to_string(),
+                    actor_kind: event.get("actorKind").and_then(Json::as_str).unwrap_or("").to_string(),
+                    agent: event.get("agent").and_then(Json::as_str).unwrap_or("").to_string(),
+                    detail: event.get("detail").and_then(Json::as_str).unwrap_or("").to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let archive = value.get("archive");
+    let archive_node = archive.filter(|node| !matches!(node, Json::Null));
+    let gaps = archive_node
+        .map(parse_gaps)
+        .filter(|gaps| !gaps.is_empty())
+        .unwrap_or_else(|| parse_gaps(round));
+    Some(PersistentTimeline {
+        dev_session_id: value
+            .get("devSessionId")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        round: parse_round_summary(round),
+        events_total: events_node
+            .and_then(|node| node.get("total"))
+            .and_then(Json::as_f64)
+            .unwrap_or(events.len() as f64)
+            .max(0.0) as u64,
+        events,
+        archive_available: archive_node
+            .and_then(|node| node.get("available"))
+            .and_then(Json::as_bool)
+            .unwrap_or(false),
+        archive_bytes_base64: archive_node
+            .and_then(|node| node.get("bytes"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        archive_eof: archive_node
+            .and_then(|node| node.get("eof"))
+            .and_then(Json::as_bool)
+            .unwrap_or(true),
+        archive_reason: archive_node
+            .and_then(|node| node.get("reason"))
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        archive_bad_lines: archive_node
+            .and_then(|node| node.get("badLines"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as u64,
+        next_offset_bytes: archive_node
+            .and_then(|node| node.get("nextOffsetBytes"))
+            .and_then(Json::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as u64,
+        gaps,
+    })
+}
+
+/// 明窗 PR-1 懒加载：按持久会话读取轮次摘要（最新在前）。
+fn fetch_persistent_rounds(
+    host: &str,
+    port: u16,
+    token: &str,
+    dev_session_id: &str,
+    offset: u64,
+    limit: u64,
+) -> Result<Vec<PersistentRoundSummary>, String> {
+    let params = format!(
+        "{{\"devSessionId\":\"{}\",\"offset\":{},\"limit\":{}}}",
+        json_escape(dev_session_id),
+        offset,
+        limit
+    );
+    let value = rpc(host, port, token, "sessions.persistent.rounds", &params)?;
+    Ok(parse_persistent_rounds(&value))
+}
+
+/// 明窗 PR-1 懒加载：按持久会话 + 轮次读取事件时间线（含原始归档分页/gap）。
+fn fetch_persistent_timeline(
+    host: &str,
+    port: u16,
+    token: &str,
+    dev_session_id: &str,
+    round_id: &str,
+    event_offset: u64,
+    event_limit: u64,
+) -> Result<PersistentTimeline, String> {
+    let params = format!(
+        "{{\"devSessionId\":\"{}\",\"roundId\":\"{}\",\"eventOffset\":{},\"eventLimit\":{}}}",
+        json_escape(dev_session_id),
+        json_escape(round_id),
+        event_offset,
+        event_limit
+    );
+    let value = rpc(host, port, token, "sessions.persistent.timeline", &params)?;
+    parse_persistent_timeline(&value).ok_or_else(|| "sessions.persistent.timeline missing round".to_string())
 }
 
 // ────────────────────────────── discovery 与隔离校验（R1） ──────────────────────────────
@@ -2923,6 +3324,7 @@ mod readonly_guard {
         "ssh.archive.get", "ssh.archive.now",
         "shell.ports",
         "projects.list", "projects.create", "projects.rename",
+        "sessions.persistent.rounds", "sessions.persistent.timeline",
     ];
     /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -2940,6 +3342,7 @@ mod readonly_guard {
         "ssh.archive.get", "ssh.archive.now",
         "shell.ports",
         "projects.list", "projects.create", "projects.rename",
+        "sessions.persistent.rounds", "sessions.persistent.timeline",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
@@ -3676,6 +4079,18 @@ mod r1_review_fixes {
             error_message: String::new(),
             host_key_notice: false,
             key_status: String::new(),
+            dev_session_id: String::new(),
+            topic_id: String::new(),
+            topic_name: String::new(),
+            is_default: false,
+            round_count: 0,
+            active_round_id: String::new(),
+            interrupted: false,
+            gap_count: 0,
+            live_session_id: String::new(),
+            object_name: String::new(),
+            topic_count: 0,
+            latest_round_number: 0,
         }
     }
 
@@ -3993,6 +4408,113 @@ mod r1_review_fixes {
             "abort 立即唤醒阻塞读（不等 15s 超时）：{outcome:?}"
         );
         drop(server);
+    }
+
+    #[test]
+    fn persistent_overlay_keeps_offline_cards_and_subscribes_only_live_serial() {
+        let value = parse_json(r#"{
+            "sessions":[{"id":"serial-log-1","name":"COM18","path":"COM18","baudRate":115200,"sessionType":"serial","state":"open","presence":"online"}],
+            "persistentSessions":[
+                {"devSessionId":"ps_live","projectKey":"p","project":"demo","topicId":"default","topicName":null,"isDefault":true,"sessionType":"serial","role":"serial","name":"COM18","objectName":"ESP32-S3","state":"open","presence":"online","live":true,"liveSessionId":"serial-log-1","objectTopicCount":2,"latestRoundNumber":5,"liveRoundId":"run_1","activeRoundId":"run_1","latestRoundId":"run_1","roundCount":5,"generation":2,"interrupted":false,"gapCount":0,"path":"COM18","baudRate":115200,"stableId":"USB\\VID_303A&PID_1001\\A","createdAt":1000,"updatedAt":2000,"lastOpenedAt":1500},
+                {"devSessionId":"ps_closed","projectKey":"p","project":"demo","topicId":"default","topicName":null,"isDefault":true,"sessionType":"serial","role":"serial","name":"COM18","objectName":"ESP32-S3","state":"closed","presence":"offline","live":false,"liveSessionId":null,"objectTopicCount":2,"latestRoundNumber":3,"liveRoundId":"run_9","activeRoundId":null,"latestRoundId":"run_9","roundCount":3,"generation":1,"interrupted":false,"gapCount":1,"closeReason":"closed","path":"COM18","baudRate":115200,"stableId":"USB\\VID_303A&PID_1001\\A","createdAt":1000,"updatedAt":1500,"lastOpenedAt":1200},
+                {"devSessionId":"ps_ssh","projectKey":"p","project":"demo","topicId":"default","topicName":null,"isDefault":true,"sessionType":"ssh","role":"ssh","name":"dev@build.local","objectName":"Ubuntu 构建机","state":"interrupted","presence":"offline","live":false,"liveSessionId":null,"objectTopicCount":1,"latestRoundNumber":1,"activeRoundId":null,"latestRoundId":"run_ssh","roundCount":1,"generation":1,"interrupted":true,"gapCount":0,"closeReason":"host-restart","host":"build.local","user":"dev","port":22,"createdAt":1000,"updatedAt":1500,"lastOpenedAt":1200}
+            ]
+        }"#).expect("json");
+        let list = super::parse_sessions_value(&value).expect("parse");
+        assert_eq!(list.len(), 3, "持久卡离线/中断也保留，不因无实时连接删除");
+        let live = &list[0];
+        assert_eq!(live.id, "serial-log-1");
+        assert_eq!(live.dev_session_id, "ps_live");
+        assert_eq!(live.topic_id, "default");
+        assert!(live.is_default);
+        assert_eq!(live.round_count, 5);
+        assert_eq!(live.object_name, "ESP32-S3");
+        assert_eq!(live.topic_count, 2);
+        assert_eq!(live.latest_round_number, 5);
+        assert_eq!(live.active_round_id, "run_1");
+        assert!(live.online());
+        let closed = &list[1];
+        assert_eq!(closed.id, "ps_closed", "离线卡用稳定持久 id，不冒充运行期 id");
+        assert_eq!(closed.dev_session_id, "ps_closed");
+        assert!(!closed.online());
+        assert_eq!(closed.gap_count, 1);
+        assert_eq!(closed.state, "closed");
+        let interrupted = &list[2];
+        assert_eq!(interrupted.state, "interrupted");
+        assert!(interrupted.interrupted);
+        assert_eq!(interrupted.host, "build.local");
+        assert_eq!(interrupted.user, "dev");
+        assert_eq!(interrupted.port, 22);
+        assert_eq!(interrupted.object_name, "Ubuntu 构建机");
+        assert_eq!(interrupted.topic_count, 1, "仅一条默认会话的对象可据此直接打开对象行");
+
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&[], &list);
+        assert_eq!(subscribe, vec!["serial-log-1".to_string()], "只订阅在线串口运行期 id");
+        assert!(unsubscribe.is_empty());
+        // 实时连接消失后：离线卡仍在列表里，但取消日志订阅。
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&["serial-log-1".to_string()], &list[1..]);
+        assert!(subscribe.is_empty());
+        assert_eq!(unsubscribe, vec!["serial-log-1".to_string()]);
+
+        // 旧 Host 无 persistentSessions 时保持旧运行期行解析与订阅不变。
+        let legacy = parse_json(r#"{"sessions":[{"id":"serial-log-2","name":"COM18","path":"COM18","sessionType":"serial","state":"open","presence":"online"}]}"#).unwrap();
+        let legacy_list = super::parse_sessions_value(&legacy).unwrap();
+        assert_eq!(legacy_list.len(), 1);
+        assert_eq!(legacy_list[0].live_session_id, "serial-log-2");
+        assert_eq!(super::plan_subscriptions(&[], &legacy_list).0, vec!["serial-log-2".to_string()]);
+    }
+
+    #[test]
+    fn persistent_rounds_and_timeline_are_lazy_and_preserve_gaps() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            let replies = [
+                r#"{"ok":true,"value":{"devSessionId":"ps_1","projectKey":"p","topicId":"default","topicName":null,"isDefault":true,"total":2,"offset":0,"limit":10,"rounds":[{"roundId":"run_2","runId":"run_2","roundNumber":2,"devSessionId":"ps_1","projectKey":"p","topicId":"default","state":"open","openedAt":2000,"closedAt":null,"closeReason":null,"generation":2,"reconnects":1,"eventCount":4,"gapCount":0,"archive":{"sessionId":"s2"},"gaps":[]},{"roundId":"run_1","runId":"run_1","roundNumber":1,"devSessionId":"ps_1","projectKey":"p","topicId":"default","state":"interrupted","openedAt":1000,"closedAt":1500,"closeReason":"host-restart","generation":1,"reconnects":0,"eventCount":2,"gapCount":1,"archive":{"sessionId":"s1"},"gaps":[{"at":1400,"reason":"archive-pruned","detail":"capacity","directoryName":"serial-log-1"}]}]}}"#,
+                r#"{"ok":true,"value":{"devSessionId":"ps_1","projectKey":"p","topicId":"default","round":{"roundId":"run_1","runId":"run_1","roundNumber":1,"devSessionId":"ps_1","projectKey":"p","topicId":"default","state":"interrupted","openedAt":1000,"closedAt":1500,"closeReason":"host-restart","generation":1,"reconnects":0,"eventCount":2,"gapCount":1,"archive":{"sessionId":"s1"},"gaps":[{"at":1400,"reason":"archive-pruned","detail":"capacity","directoryName":"serial-log-1"}]},"events":{"total":2,"offset":0,"limit":10,"items":[{"seq":1,"at":1000,"kind":"opened","source":"human","generation":1,"actor":"human","actorKind":"shell","agent":null,"detail":null},{"seq":2,"at":1500,"kind":"interrupted","source":"system","generation":1,"actor":"system","actorKind":"host","agent":null,"detail":"host-restart"}]},"archive":{"available":false,"bytes":"","eof":true,"badLines":0,"nextOffsetBytes":0,"reason":"archive-pruned","gaps":[{"at":1400,"reason":"archive-pruned","detail":"capacity","directoryName":"serial-log-1"}]}}}"#,
+            ];
+            for reply in replies {
+                let (mut stream, _) = listener.accept().expect("accept");
+                seen.push(read_request(&mut stream));
+                write_reply(&mut stream, reply);
+            }
+            seen
+        });
+        let rounds = super::fetch_persistent_rounds("127.0.0.1", port, "t", "ps_1", 0, 10).expect("rounds");
+        assert_eq!(rounds.len(), 2);
+        assert_eq!(rounds[0].round_id, "run_2");
+        assert_eq!(rounds[0].round_number, 2, "视图按轮次号分组（第 N 轮）");
+        assert_eq!(rounds[0].state, "open");
+        assert_eq!(rounds[0].generation, 2);
+        assert_eq!(rounds[0].reconnects, 1);
+        assert_eq!(rounds[1].state, "interrupted");
+        assert_eq!(rounds[1].close_reason, "host-restart");
+        assert_eq!(rounds[1].gap_count, 1);
+        assert_eq!(rounds[1].gaps[0].reason, "archive-pruned");
+
+        let timeline = super::fetch_persistent_timeline("127.0.0.1", port, "t", "ps_1", "run_1", 0, 10).expect("timeline");
+        assert_eq!(timeline.dev_session_id, "ps_1");
+        assert_eq!(timeline.round.round_id, "run_1");
+        assert_eq!(timeline.events_total, 2);
+        assert_eq!(timeline.events.iter().map(|event| event.kind.as_str()).collect::<Vec<_>>(), vec!["opened", "interrupted"]);
+        assert_eq!(timeline.events[0].source, "human");
+        assert_eq!(timeline.events[1].source, "system");
+        assert_eq!(timeline.events[1].detail, "host-restart");
+        assert!(!timeline.archive_available);
+        assert_eq!(timeline.archive_reason, "archive-pruned");
+        assert_eq!(timeline.gaps.len(), 1, "裁剪只记缺口，摘要与事件仍可读");
+        assert_eq!(timeline.gaps[0].directory_name, "serial-log-1");
+
+        let seen = handle.join().expect("server");
+        let rounds_req = parse_json(&seen[0]).expect("rounds request");
+        assert_eq!(rounds_req.get("action").and_then(Json::as_str), Some("sessions.persistent.rounds"));
+        assert_eq!(rounds_req.get("params").and_then(|p| p.get("devSessionId")).and_then(Json::as_str), Some("ps_1"));
+        assert_eq!(rounds_req.get("params").and_then(|p| p.get("limit")).and_then(Json::as_f64), Some(10.0));
+        let timeline_req = parse_json(&seen[1]).expect("timeline request");
+        assert_eq!(timeline_req.get("action").and_then(Json::as_str), Some("sessions.persistent.timeline"));
+        assert_eq!(timeline_req.get("params").and_then(|p| p.get("roundId")).and_then(Json::as_str), Some("run_1"));
+        assert_eq!(timeline_req.get("params").and_then(|p| p.get("eventLimit")).and_then(Json::as_f64), Some(10.0));
     }
 
 }

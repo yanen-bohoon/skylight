@@ -1123,7 +1123,12 @@ async function runSessionsClose(ctx) {
   // 服务真的收尾（移除条目 + 关日志 writer），再按 not-found 作答——不是把行藏起来。
   if (projection.state === 'closed') {
     try {
-      await service.close(sessionId, { scope: ctx.scope });
+      await service.close(sessionId, {
+        scope: ctx.scope,
+        actor: ctx.identity?.actor,
+        agent: clientAgent(ctx),
+        kind: ctx.identity?.kind,
+      });
     } catch {
       // 收尾失败仍按契约答 not-found；失败原因由服务自己记账，条目留给下一次关闭再收。
     }
@@ -1135,7 +1140,12 @@ async function runSessionsClose(ctx) {
     return validationFailure(`sessions.close 不能从 ${projection.state} 状态受理`);
   }
   try {
-    const closed = await service.close(sessionId, { scope: ctx.scope });
+    const closed = await service.close(sessionId, {
+      scope: ctx.scope,
+      actor: ctx.identity?.actor,
+      agent: clientAgent(ctx),
+      kind: ctx.identity?.kind,
+    });
     // 服务里的 `closingFor` 可能在排队期间被另一条写动作拿走了：那时它回 false。
     if (closed === false) return notFound(sessionId);
     return ok({ sessionId, closed: true });
@@ -1216,6 +1226,10 @@ async function runSerialOpen(ctx) {
       ...ctx.params.name === undefined ? {} : { name: ctx.params.name },
       ...ctx.params.workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId: ctx.params.workspaceDevSessionId },
       ...ctx.params.targetDeviceId === undefined ? {} : { targetDeviceId: ctx.params.targetDeviceId },
+      // 明窗主题归属：可显式指定已有主题会话（service 侧校验同项目/角色）；缺省续默认会话。
+      ...typeof ctx.params.topicSessionId === 'string' && ctx.params.topicSessionId.trim() !== ''
+        ? { topicSessionId: ctx.params.topicSessionId.trim() }
+        : {},
       // 冲突判定必须与调用方可见范围一致：否则“看不见、也关不掉”的旧会话会
       // 把新打开挡在 already-active 上（串口同一端口本来就是互斥的资源）。
       scope: ctx.scope,
@@ -1819,6 +1833,9 @@ async function runSshOpen(ctx) {
     ...clientAgent(ctx) === null ? {} : { agent: clientAgent(ctx) },
     ...ctx.params.workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId: ctx.params.workspaceDevSessionId },
     ...ctx.params.targetDeviceId === undefined ? {} : { targetDeviceId: ctx.params.targetDeviceId },
+    ...typeof ctx.params.topicSessionId === 'string' && ctx.params.topicSessionId.trim() !== ''
+      ? { topicSessionId: ctx.params.topicSessionId.trim() }
+      : {},
   };
   try {
     const session = await connect.open(request);
@@ -2088,7 +2105,7 @@ async function runLogsPrune(ctx) {
   if (project.failure !== undefined) return project.failure;
   const { projectKey } = project;
   try {
-    return ok(await archive.prune({
+    const result = await archive.prune({
       projectKey,
       ...ctx.params.days === undefined ? {} : { days: ctx.params.days },
       ...ctx.params.maxBytes === undefined ? {} : { maxBytes: ctx.params.maxBytes },
@@ -2097,7 +2114,16 @@ async function runLogsPrune(ctx) {
       activeSessionIds: typeof ctx.services.sessions?.listOpenSessionIds === 'function'
         ? ctx.services.sessions.listOpenSessionIds()
         : [],
-    }));
+    });
+    // 原始日志裁剪不删除持久会话/轮次摘要：只在对应轮次记 gap 缺口。
+    if (result?.dryRun !== true && typeof ctx.services.sessions?.noteArchivePruned === 'function') {
+      ctx.services.sessions.noteArchivePruned({
+        projectKey,
+        removed: Array.isArray(result?.removed) ? result.removed : [],
+        dryRun: false,
+      });
+    }
+    return ok(result);
   } catch (error) {
     // 清理失败是领域失败（归档层的 session/* 码原样），不是 host/internal。
     return failure(
@@ -2311,6 +2337,10 @@ function runSessionsList(ctx) {
   }
   const sessions = service.listSessions({ scope: ctx.scope });
   const active = withActive(service, ctx.scope, sessions);
+  // 明窗持久卡叠加层：真实服务提供 listPersistentSessions 时附加；桩服务保持旧严格形状。
+  const persistentSessions = typeof service?.listPersistentSessions === 'function'
+    ? service.listPersistentSessions({ scope: ctx.scope })
+    : null;
   if (ctx.params.groupByWorkspace === true) {
     const groups = new Map();
     for (const row of active) {
@@ -2348,6 +2378,7 @@ function runSessionsList(ctx) {
     return ok({
       projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
       sessions: active,
+      ...persistentSessions === null ? {} : { persistentSessions },
       workspaces: [...groups.values()],
     });
   }
@@ -2355,6 +2386,7 @@ function runSessionsList(ctx) {
     // 解析后真正用的键：项目级 = 绑定键，壳 global = null（不是"全机列表"的借口）。
     projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
     sessions: withActive(service, ctx.scope, sessions),
+    ...persistentSessions === null ? {} : { persistentSessions },
   });
 }
 
