@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           # deliverables 下的历史证据/报告树带既有行尾空白，不属本次产品源码改动；其余改动必须零空白错误。
-          git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}" -- . ':(exclude)deliverables'
+          git diff --check "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha)) }}" "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}" -- . ':(exclude)deliverables'
       - name: Pin yml attributes for runner checkout only
         shell: bash
         run: printf '\n*.yml text eol=lf\n' >> .git/info/attributes
@@ -157,24 +157,24 @@ jobs:
           set -euo pipefail
           test -s scripts/ci/check-governance.mjs
           node scripts/ci/check-governance.mjs \
-            --base "${{ github.event.pull_request.base.sha }}" \
-            --head "${{ github.event.pull_request.head.sha }}"
+            --base "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha)) }}" \
+            --head "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
       - name: Check test integrity against PR baseline
         shell: bash
         run: |
           set -euo pipefail
           test -s scripts/ci/check-test-integrity.mjs
           node scripts/ci/check-test-integrity.mjs \
-            --base "${{ github.event.pull_request.base.sha }}" \
-            --head "${{ github.event.pull_request.head.sha }}"
+            --base "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha)) }}" \
+            --head "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
       - name: Scan PR diff for secrets and device/log leaks
         shell: bash
         run: |
           set -euo pipefail
           test -s scripts/security/scan-secrets.mjs
           node scripts/security/scan-secrets.mjs \
-            --base "${{ github.event.pull_request.base.sha }}" \
-            --head "${{ github.event.pull_request.head.sha }}"
+            --base "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha)) }}" \
+            --head "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}"
       - name: Run governance, integrity, secret-scan and triage tests
         shell: bash
         run: |

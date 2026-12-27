@@ -2,15 +2,18 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   GOVERNANCE_RULES,
   MAX_EXCEPTION_BYTES,
+  WORKFLOW_BASE_EXPR,
+  WORKFLOW_HEAD_EXPR,
   classifyChange,
   checkGovernance,
+  workflowWiringViolations,
 } from '../scripts/ci/repository-governance.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -61,9 +64,22 @@ const productDoc = [
 ].join('\n') + '\n';
 const workflow = [
   'name: PR CI',
+  'on:',
+  '  push:',
+  '    branches: [main]',
+  '  pull_request:',
+  '    branches: [main]',
   'permissions:',
   '  contents: read',
   'jobs:',
+  '  node-product-regression:',
+  '    runs-on: windows-latest',
+  '    steps:',
+  '      - name: Check whitespace diff',
+  '        shell: bash',
+  '        run: |',
+  '          set -euo pipefail',
+  `          git diff --check "${WORKFLOW_BASE_EXPR}" "${WORKFLOW_HEAD_EXPR}" -- . ':(exclude)deliverables'`,
   '  repository-governance:',
   '    runs-on: windows-latest',
   '    permissions:',
@@ -75,24 +91,24 @@ const workflow = [
   '          set -euo pipefail',
   '          test -s scripts/ci/check-governance.mjs',
   '          node scripts/ci/check-governance.mjs \\',
-  '            --base "${{ github.event.pull_request.base.sha }}" \\',
-  '            --head "${{ github.event.pull_request.head.sha }}"',
+  `            --base "${WORKFLOW_BASE_EXPR}" \\`,
+  `            --head "${WORKFLOW_HEAD_EXPR}"`,
   '      - name: Check test integrity',
   '        shell: bash',
   '        run: |',
   '          set -euo pipefail',
   '          test -s scripts/ci/check-test-integrity.mjs',
   '          node scripts/ci/check-test-integrity.mjs \\',
-  '            --base "${{ github.event.pull_request.base.sha }}" \\',
-  '            --head "${{ github.event.pull_request.head.sha }}"',
+  `            --base "${WORKFLOW_BASE_EXPR}" \\`,
+  `            --head "${WORKFLOW_HEAD_EXPR}"`,
   '      - name: Scan secrets',
   '        shell: bash',
   '        run: |',
   '          set -euo pipefail',
   '          test -s scripts/security/scan-secrets.mjs',
   '          node scripts/security/scan-secrets.mjs \\',
-  '            --base "${{ github.event.pull_request.base.sha }}" \\',
-  '            --head "${{ github.event.pull_request.head.sha }}"',
+  `            --base "${WORKFLOW_BASE_EXPR}" \\`,
+  `            --head "${WORKFLOW_HEAD_EXPR}"`,
   '      - name: Run governance tests',
   '        shell: bash',
   '        run: |',
@@ -450,7 +466,14 @@ test('CI 接线按执行图校验：禁用 job、if/continue-on-error、echo/注
     ['step if:false', workflow.replace('      - name: Check repository governance\n', '      - name: Check repository governance\n        if: false\n')],
     ['early exit 0', workflow.replace('          node scripts/ci/check-governance.mjs \\', '          exit 0\n          node scripts/ci/check-governance.mjs \\')],
     ['set +e', workflow.replace('          set -euo pipefail\n          test -s scripts/ci/check-governance.mjs', '          set +e\n          test -s scripts/ci/check-governance.mjs')],
-    ['invalid base expression', workflow.replace('--base "${{ github.event.pull_request.base.sha }}"', '--base main')],
+    ['invalid base expression', workflow.replace(`--base "${WORKFLOW_BASE_EXPR}"`, '--base main')],
+    ['push trigger with PR-only base expression', workflow.replaceAll(WORKFLOW_BASE_EXPR, () => '${{ github.event.pull_request.base.sha }}')],
+    ['push base ignores github.event.before', workflow.replaceAll(WORKFLOW_BASE_EXPR, () => "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.sha }}")],
+    ['push base misses zero-before fallback', workflow.replaceAll(WORKFLOW_BASE_EXPR, () => "${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}")],
+    ['push base drops PR expression', workflow.replaceAll(WORKFLOW_BASE_EXPR, () => "${{ github.event.before != '0000000000000000000000000000000000000000' && github.event.before || format('{0}^', github.sha) }}")],
+    ['push head misses github.sha', workflow.replaceAll(WORKFLOW_HEAD_EXPR, () => "${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.event.before }}")],
+    ['whitespace diff binds PR-only refs', workflow.replace(`git diff --check "${WORKFLOW_BASE_EXPR}" "${WORKFLOW_HEAD_EXPR}"`, () => 'git diff --check "${{ github.event.pull_request.base.sha }}" "${{ github.event.pull_request.head.sha }}"')],
+    ['missing whitespace diff step', workflow.replace(`      - name: Check whitespace diff\n        shell: bash\n        run: |\n          set -euo pipefail\n          git diff --check "${WORKFLOW_BASE_EXPR}" "${WORKFLOW_HEAD_EXPR}" -- . ':(exclude)deliverables'\n`, '')],
     ['echo masquerade', workflow.replace('node scripts/ci/check-governance.mjs', 'echo node scripts/ci/check-governance.mjs')],
     ['comment masquerade', workflow.replace('node scripts/ci/check-governance.mjs', '# node scripts/ci/check-governance.mjs')],
     ['masked exit', workflow.replace('node scripts/ci/check-governance.mjs', 'node scripts/ci/check-governance.mjs || true')],
@@ -470,6 +493,47 @@ test('CI 接线按执行图校验：禁用 job、if/continue-on-error、echo/注
       `${label} 必须触发 governance-ci-wiring`,
     );
   }
+});
+
+function evaluateWorkflowExpression(expression, github) {
+  const match = /^\$\{\{ (.*) \}\}$/.exec(expression);
+  assert.ok(match, `工作流表达式格式非法: ${expression}`);
+  const format = (template, ...args) => template.replace(/\{(\d+)\}/g, (_, index) => String(args[Number(index)]));
+  return new Function('github', 'format', `return (${match[1]});`)(github, format);
+}
+
+test('CI 接线支持 main push 基线：PR 行为不变，push 使用 before/sha 且全零回退非空', (t) => {
+  const prContext = {
+    event_name: 'pull_request',
+    sha: 'merge-sha',
+    event: { pull_request: { base: { sha: 'pr-base' }, head: { sha: 'pr-head' } } },
+  };
+  assert.equal(evaluateWorkflowExpression(WORKFLOW_BASE_EXPR, prContext), 'pr-base');
+  assert.equal(evaluateWorkflowExpression(WORKFLOW_HEAD_EXPR, prContext), 'pr-head');
+
+  const pushContext = { event_name: 'push', sha: 'push-head', event: { before: 'push-before' } };
+  assert.equal(evaluateWorkflowExpression(WORKFLOW_BASE_EXPR, pushContext), 'push-before');
+  assert.equal(evaluateWorkflowExpression(WORKFLOW_HEAD_EXPR, pushContext), 'push-head');
+
+  const firstPushContext = { event_name: 'push', sha: 'push-head', event: { before: '0'.repeat(40) } };
+  const firstBase = evaluateWorkflowExpression(WORKFLOW_BASE_EXPR, firstPushContext);
+  assert.equal(firstBase, 'push-head^');
+  assert.ok(firstBase.length > 0);
+  assert.equal(evaluateWorkflowExpression(WORKFLOW_HEAD_EXPR, firstPushContext), 'push-head');
+
+  const actualWorkflow = readFileSync(path.join(ROOT, '.github', 'workflows', 'pr-ci.yml'), 'utf8');
+  assert.equal(actualWorkflow.split(`git diff --check "${WORKFLOW_BASE_EXPR}" "${WORKFLOW_HEAD_EXPR}"`).length - 1, 1);
+  assert.equal(actualWorkflow.split(`--base "${WORKFLOW_BASE_EXPR}"`).length - 1, 3);
+  assert.equal(actualWorkflow.split(`--head "${WORKFLOW_HEAD_EXPR}"`).length - 1, 3);
+  assert.deepEqual(workflowWiringViolations(actualWorkflow), []);
+
+  const repo = makeRepo(t);
+  const legacy = workflow
+    .replaceAll(WORKFLOW_BASE_EXPR, () => '${{ github.event.pull_request.base.sha }}')
+    .replaceAll(WORKFLOW_HEAD_EXPR, () => '${{ github.event.pull_request.head.sha }}');
+  const base = commit(repo, { '.github/workflows/pr-ci.yml': legacy }, 'PR-only baseline workflow');
+  const head = commit(repo, { '.github/workflows/pr-ci.yml': workflow }, 'push-aware workflow');
+  assert.deepEqual(check(repo, base, head).violations, []);
 });
 
 test('分支并发前进：治理只比较 merge-base→head，不把目标分支新增文本误判为 PR 变更', (t) => {
