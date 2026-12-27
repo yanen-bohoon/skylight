@@ -31,8 +31,10 @@ import { TOKEN_HEADER } from '../host/protocol.js';
  * 全程离线：临时 homedir / 临时 Host / 假探针，不接真机、不触碰已安装 Host。
  * 旧代码基线（无 `/client/revoke`）下用例 1–2 均红；旧版本 PR HEAD `a5711699` 下用例 3–6 均红
  * （断流后 forget 丢注册导致 EOF 0 次注销；位移后先 revoke 后 RPC；重复 dispose 提前注销在途
- * 33 条；暂扣注册响应时 dispose 提前返回导致 0 次注销）。用例 3–6 逐条注册按事件序列断言
- * 注销次数与顺序，避免用 Map 以 token 为键覆盖重复记录。
+ * 33 条；暂扣注册响应时 dispose 提前返回导致 0 次注销）；旧 HEAD `6b9d7269` 下用例 7–11 均红
+ * （EOF 与首次注销重叠只试 2 次成功 0；重复断流按 2+3+…+7 重扫历史失败注册；持续失败并发 8
+ * 且无每条尝试上限；70 条失败记录被重扫 2485 次；挂起注销使 dispose 超过 15s 不返回）。
+ * 用例 3–11 逐条注册按事件序列断言尝试/成功次数与顺序，避免用 Map 以 token 为键覆盖重复记录。
  */
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -330,9 +332,17 @@ const tokenForSeed = (seed) => Buffer.from(Array.from({ length: 32 }, (_, index)
  * 可定向断流的转发器：放在真实 stdio proxy 与真实 HTTP Host 之间；`armMcpDrop()` 后下一条
  * `/mcp` 请求在转发给 Host 之前直接断开连接（Host 保持在线），并记录注册/注销请求。
  */
-function createDropGateway(upstreamUrl) {
-  const records = { registers: [], revocations: [], mcpDrops: 0 };
+function createDropGateway(upstreamUrl, { failFirstRevokes = 0, revokeFailDelayMs = 0 } = {}) {
+  const records = { registers: [], revocations: [], revokeAttempts: [], mcpDrops: 0 };
+  const revokeWaiters = [];
   let dropNextMcp = false;
+  const notifyRevokeWaiters = () => {
+    for (let index = revokeWaiters.length - 1; index >= 0; index -= 1) {
+      if (records.revokeAttempts.length < revokeWaiters[index].count) continue;
+      const waiter = revokeWaiters.splice(index, 1)[0];
+      waiter.resolve();
+    }
+  };
   const server = http.createServer(async (request, response) => {
     if (request.method === 'POST' && request.url === '/mcp' && dropNextMcp) {
       dropNextMcp = false;
@@ -348,6 +358,20 @@ function createDropGateway(upstreamUrl) {
     for (const [name, value] of Object.entries(request.headers)) {
       if (name === 'host' || name === 'connection' || name === 'content-length') continue;
       if (typeof value === 'string') headers[name] = value;
+    }
+    let revokeAttempt = null;
+    if (request.method === 'POST' && request.url === '/client/revoke') {
+      revokeAttempt = { token: request.headers[TOKEN_HEADER], outcome: 'pending' };
+      records.revokeAttempts.push(revokeAttempt);
+      notifyRevokeWaiters();
+      if (records.revokeAttempts.length <= failFirstRevokes) {
+        await new Promise((resolve) => { setTimeout(resolve, revokeFailDelayMs); });
+        // 转发前断开：本次注销失败（模拟瞬时故障），后续请求正常放行。
+        revokeAttempt.outcome = 'failed-before-forward';
+        response.destroy();
+        request.socket.destroy();
+        return;
+      }
     }
     let upstream;
     try {
@@ -380,6 +404,7 @@ function createDropGateway(upstreamUrl) {
       records.registers.push({ token: parsed.token, clientId: parsed.clientId, project });
     }
     if (request.url === '/client/revoke') {
+      if (revokeAttempt !== null) revokeAttempt.outcome = 'forwarded';
       records.revocations.push({
         token: request.headers[TOKEN_HEADER],
         status: upstream.status,
@@ -394,6 +419,10 @@ function createDropGateway(upstreamUrl) {
   return {
     records,
     armMcpDrop() { dropNextMcp = true; },
+    waitForRevokeAttempts(count) {
+      if (records.revokeAttempts.length >= count) return Promise.resolve();
+      return new Promise((resolve) => { revokeWaiters.push({ count, resolve }); });
+    },
     async listen() {
       await new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -408,6 +437,54 @@ function createDropGateway(upstreamUrl) {
       });
     },
   };
+}
+
+/** 可计量注销调度的替身：记录每次 revoke 尝试、成功标记、并发峰值，可切换失败/延迟/挂起。 */
+function schedulingMock({
+  failRevokes = () => false,
+  revokeDelayMs = 0,
+  hangRevoke = false,
+  dropProject = () => false,
+  tokenBase = 500,
+} = {}) {
+  const events = [];
+  let issued = 0;
+  let active = 0;
+  let maxActive = 0;
+  const client = {
+    async register({ url, project }) {
+      issued += 1;
+      const token = tokenForSeed(tokenBase + issued);
+      events.push({ type: 'register', token, project, url, seq: events.length });
+      return { ok: true, token, scope: { level: 'project', projectKey: project } };
+    },
+    async mcp({ url, token }, toolName, params) {
+      const project = params.project ?? params.projectKey;
+      const dropped = dropProject(project);
+      events.push({ type: 'mcp', token, project, url, ok: !dropped, seq: events.length });
+      return dropped
+        ? { kind: 'unreachable' }
+        : { kind: 'response', result: { ok: true, value: {} } };
+    },
+    async rpc({ url, token }, action, params) {
+      events.push({ type: 'rpc', token, project: params.projectKey, action, url, seq: events.length });
+      return { kind: 'response', result: { ok: true, value: { sessions: [] } } };
+    },
+    async revoke({ url, token }) {
+      active += 1;
+      if (active > maxActive) maxActive = active;
+      const ok = hangRevoke ? false : !failRevokes(token);
+      events.push({ type: 'revoke', token, url, ok, seq: events.length });
+      try {
+        if (hangRevoke) return await new Promise(() => {});
+        if (revokeDelayMs > 0) await new Promise((resolve) => { setTimeout(resolve, revokeDelayMs); });
+        return { ok };
+      } finally {
+        active -= 1;
+      }
+    },
+  };
+  return { client, events, maxActive: () => maxActive };
 }
 
 /** 进程内直连替身 link：跳过发现/拉起，注入 client 或 fetchImpl 精确控制注册/调用/注销时序。 */
@@ -1253,5 +1330,299 @@ test('ADV-003: 注册响应被暂扣时重复 dispose 共享收尾，放行后�
   } finally {
     release();
     await Promise.allSettled([first, second]);
+  }
+});
+
+/* ───────────────── 用例 7：EOF 与首次注销重叠（同步信号触发，无固定延时） ───────────────── */
+
+test('ADV-003: EOF 与首次注销重叠时关闭等待在途结果并在剩余预算补试成功', { timeout: 30_000 }, async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'adv003-overlap-'));
+  const rootToken = tokenForSeed(61);
+  const clients = new ClientRegistry({ rootToken, now: () => FIXED_T0 });
+  const liveness = createHostLiveness({ isProcessAlive: () => true, now: () => FIXED_T0 });
+  const devices = createDeviceService({ now: () => FIXED_T0 });
+  const currentProbe = {
+    probeRef: 'usb-serial:COM20',
+    kind: 'usb-serial-function',
+    locator: 'COM20',
+    mac: MAC_OLD,
+    serialNumber: MAC_OLD,
+    present: true,
+    recognized: true,
+  };
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    clientRegistry: clients,
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    now: () => FIXED_T0,
+    enumerateProbes: async () => [{ ...currentProbe }],
+    adapterFactory: () => {
+      throw new Error('adapter factory must not be reached for probes-only overlap test');
+    },
+  });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { devices, debugTools },
+    now: () => FIXED_T0,
+  });
+  const server = createHostServer({
+    dispatcher,
+    clientRegistry: clients,
+    liveness,
+    now: () => FIXED_T0,
+    version: '0.0.0-adv003',
+    log: () => {},
+  });
+  const port = await server.listen();
+  const base = `http://127.0.0.1:${port}`;
+  // 前两笔 /client/revoke 延迟 400ms 后断开（瞬时故障），后续请求正常放行。
+  const gateway = createDropGateway(base, { failFirstRevokes: 2, revokeFailDelayMs: 400 });
+  const gatewayUrl = await gateway.listen();
+  const proxy = startProxy(t, {
+    url: gatewayUrl,
+    rootToken,
+    hostPid: process.pid,
+    env: isolatedEnv(home),
+  });
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await server.close().catch(() => {});
+    await debugTools.dispose().catch(() => {});
+    await rm(home, { recursive: true, force: true });
+  });
+  const projectA = 'adv003-overlap-a';
+  const projectB = 'adv003-overlap-b';
+  const projectC = 'adv003-overlap-c';
+  const probes = (token, project) => hostMcp(base, token, 'debug_session', { project, action: 'probes' });
+
+  const calledA = await proxy.call('debug_session', { project: projectA, action: 'probes' });
+  assert.equal(calledA.payload.ok, true, JSON.stringify(calledA.payload));
+  const registerC = await fetch(`${base}/client/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: rootToken },
+    body: JSON.stringify({ kind: 'mcp', projectKey: projectC, agent: 'agent-live-c', pid: 4244 }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const bodyC = await registerC.json();
+  assert.equal(registerC.status, 200, JSON.stringify(bodyC));
+  const tokenC = bodyC.token;
+  assert.equal((await probes(tokenC, projectC)).status, 200);
+
+  // 同步信号：收到前两笔 /client/revoke 即发 EOF，不做固定延时。
+  const bothInitialRevokesInFlight = gateway.waitForRevokeAttempts(2);
+  gateway.armMcpDrop();
+  const calledB = await proxy.call('debug_session', { project: projectB, action: 'probes' });
+  assert.equal(calledB.payload.ok, false, `B 断流后应回失败信封：${JSON.stringify(calledB.payload)}`);
+  await bothInitialRevokesInFlight;
+  assert.equal(gateway.records.revokeAttempts.length, 2);
+  assert.equal(gateway.records.revocations.length, 0, '前两笔注销在转发前被延迟/断开，尚未产生成功');
+  proxy.child.stdin.end();
+  const exited = await waitExit(proxy.child, 15_000);
+  assert.equal(exited.signal, null, `proxy 应自然退出；stderr：\n${proxy.tail()}`);
+  assert.equal(exited.code, 0, `proxy 正常退出码应为 0；stderr：\n${proxy.tail()}`);
+
+  // 首次两笔失败后，关闭过程等待在途结果并在剩余预算内补试两笔：共 4 次尝试、2 次成功。
+  assert.equal(gateway.records.revokeAttempts.length, 4, '应为首次 2 笔失败 + 关闭补试 2 笔');
+  assert.equal(gateway.records.revokeAttempts.filter((attempt) => attempt.outcome === 'failed-before-forward').length, 2);
+  assert.equal(gateway.records.revocations.length, 2, '补试两笔均应成功');
+  const regs = gateway.records.registers;
+  assert.equal(regs.length, 2);
+  for (const reg of regs) {
+    const mineAttempts = gateway.records.revokeAttempts.filter((attempt) => attempt.token === reg.token);
+    const mineSuccesses = gateway.records.revocations.filter((entry) => entry.token === reg.token);
+    assert.equal(mineAttempts.length, 2, `${reg.project}: 尝试次数`);
+    assert.equal(mineSuccesses.length, 1, `${reg.project}: 成功次数`);
+    assert.equal(mineSuccesses[0].status, 200);
+    assert.deepEqual(mineSuccesses[0].body, { ok: true, value: { revoked: true } });
+  }
+  assert.equal(liveness.snapshot().clients.length, 1, '只剩活跃客户端 C');
+  assert.equal(debugTools.stats().discoveredSelections, 1, '只剩 C 的发现选择');
+  assert.equal(clients.scopeOf(tokenC).level, 'project', '其他活跃客户端 C 不受影响');
+  assert.equal((await probes(tokenC, projectC)).status, 200);
+  assert.equal((await probes(regs[0].token, projectA)).status, 401);
+  assert.equal((await probes(regs[1].token, projectB)).status, 401);
+
+  const revokeC = await fetch(`${base}/client/revoke`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: tokenC },
+    body: '{}',
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(revokeC.status, 200);
+  await revokeC.json();
+  assert.equal(liveness.snapshot().clients.length, 0);
+  assert.equal(debugTools.stats().discoveredSelections, 0);
+});
+
+/* ───────────────── 用例 8：重复断流不重扫历史失败记录，恢复后关闭补试成功一次 ───────────────── */
+
+test('ADV-003: 重复断流不重扫历史失败注册——每条累计尝试有界，恢复后关闭补试成功一次', async (t) => {
+  const events = [];
+  let issued = 0;
+  let failRevokes = true;
+  const hostUrl = 'http://127.0.0.1:9';
+  const rootToken = tokenForSeed(92);
+  const client = {
+    async register({ url, project }) {
+      issued += 1;
+      const token = tokenForSeed(400 + issued);
+      events.push({ type: 'register', token, project, url, seq: events.length });
+      return { ok: true, token, scope: { level: 'project', projectKey: project } };
+    },
+    async mcp({ url, token }, toolName, params) {
+      const project = params.project ?? params.projectKey;
+      const dropped = project.startsWith('drop-');
+      events.push({ type: 'mcp', token, project, url, ok: !dropped, seq: events.length });
+      return dropped ? { kind: 'unreachable' } : { kind: 'response', result: { ok: true, value: {} } };
+    },
+    async rpc({ url, token }, action, params) {
+      events.push({ type: 'rpc', token, project: params.projectKey, action, url, seq: events.length });
+      return { kind: 'response', result: { ok: true, value: { sessions: [] } } };
+    },
+    async revoke({ url, token }) {
+      const ok = !failRevokes;
+      events.push({ type: 'revoke', token, url, ok, seq: events.length });
+      return { ok };
+    },
+  };
+  const link = injectedLink({ client });
+  const prime = () => {
+    assert.equal(link.primeLink({ url: hostUrl, token: rootToken, pid: 4242 }), true);
+  };
+  prime();
+  const okCall = await link.callTool('debug_session', { project: 'ok-0', action: 'probes' });
+  assert.equal(okCall.ok, true, JSON.stringify(okCall.error));
+  // 6 轮断流：首轮退役 2 条（ok-0 + drop-0），后续每轮新增 1 条，共 7 条注册。
+  for (let round = 0; round < 6; round += 1) {
+    if (round > 0) prime();
+    const result = await link.callTool('debug_session', { project: `drop-${round}`, action: 'probes' });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'host-not-running');
+    const revokeEvents = events.filter((event) => event.type === 'revoke');
+    assert.equal(revokeEvents.length, 2 + round, `round ${round}: 只有新退役记录尝试一次，不重扫历史`);
+  }
+  const regs = events.filter((event) => event.type === 'register');
+  assert.equal(regs.length, 7);
+  assert.equal(new Set(regs.map((event) => event.token)).size, 7);
+  for (const reg of regs) {
+    const mine = events.filter((event) => event.type === 'revoke' && event.token === reg.token);
+    assert.equal(mine.length, 1, `${reg.project}: 断流阶段只首试一次`);
+    assert.equal(mine[0].ok, false);
+    assert.equal(mine[0].url, hostUrl, '保留原 Host 归属');
+  }
+  assert.equal(events.filter((event) => event.type === 'revoke').length, 7, '历史失败记录不随轮次反复全量重试');
+
+  failRevokes = false;
+  const recoverAt = events.length;
+  events.push({ type: 'recover', seq: events.length });
+  const d1 = link.dispose();
+  const d2 = link.dispose();
+  await Promise.all([d1, d2]);
+  assert.equal(d1, d2);
+  const revokes = events.filter((event) => event.type === 'revoke');
+  assert.equal(revokes.length, 14, '恢复后关闭补试 7 条，每条总尝试 2 次');
+  assert.equal(revokes.filter((event) => event.ok === true).length, 7, '每条注册确认成功一次');
+  for (const reg of regs) {
+    const mine = revokes.filter((event) => event.token === reg.token);
+    assert.equal(mine.length, 2, `${reg.project}: 累计尝试次数有界`);
+    assert.equal(mine[0].ok, false);
+    assert.ok(mine[0].seq < recoverAt, `${reg.project}: 首试应在恢复前`);
+    assert.equal(mine[1].ok, true);
+    assert.ok(mine[1].seq > recoverAt, `${reg.project}: 补试成功应在恢复后`);
+    assert.equal(mine[1].url, hostUrl, '补试仍指向原 Host URL');
+  }
+  await link.dispose();
+  assert.equal(events.filter((event) => event.type === 'revoke').length, 14, '重复 dispose 不重复注销');
+});
+
+/* ───────────────── 用例 9：注销调度上限（并发 / 累计尝试 / 持续故障有限退出） ───────────────── */
+
+test('ADV-003: 持续失败时每条注册最多尝试 3 次、并发不超过 4、未确认释放不计成功且关闭有限退出', async (t) => {
+  const mock = schedulingMock({ failRevokes: () => true, revokeDelayMs: 10, tokenBase: 600 });
+  const link = injectedLink({ client: mock.client });
+  const projects = Array.from({ length: 8 }, (_, index) => `adv003-cap-${index}`);
+  const results = await Promise.all(projects.map((project) => link.callTool('debug_session', { project, action: 'probes' })));
+  assert.equal(results.every((result) => result.ok === true), true);
+  assert.equal(mock.events.filter((event) => event.type === 'revoke').length, 0);
+
+  const startedAt = Date.now();
+  const d1 = link.dispose();
+  const d2 = link.dispose();
+  await Promise.all([d1, d2]);
+  const elapsedMs = Date.now() - startedAt;
+  assert.equal(d1, d2);
+  assert.ok(elapsedMs < 2500, `持续失败关闭应在有限时间退出，实际 ${elapsedMs}ms`);
+  assert.ok(mock.maxActive() <= 4, `并发注销不得超过 4，实际 ${mock.maxActive()}`);
+  assert.equal(mock.maxActive(), 4, '并发应达到上限 4（不是串行/无界）');
+  const revokes = mock.events.filter((event) => event.type === 'revoke');
+  assert.equal(revokes.length, 24, '8 条注册 × 每条累计尝试上限 3 次');
+  assert.equal(revokes.filter((event) => event.ok === true).length, 0);
+  for (const reg of mock.events.filter((event) => event.type === 'register')) {
+    const mine = revokes.filter((event) => event.token === reg.token);
+    assert.equal(mine.length, 3, `${reg.project}: 每条注册累计尝试上限 3`);
+    assert.equal(mine.every((event) => event.ok === false), true, `${reg.project}: 未确认释放不得计为成功`);
+  }
+  await link.dispose();
+  assert.equal(mock.events.filter((event) => event.type === 'revoke').length, 24, '再次 dispose 不追加尝试');
+});
+
+test('ADV-003: 待处理注销记录超过上限时停止追踪最旧记录，恢复后关闭只补试保留范围内注册', async (t) => {
+  let fail = true;
+  const mock = schedulingMock({
+    failRevokes: () => fail,
+    dropProject: (project) => project.startsWith('adv003-pending-'),
+    tokenBase: 700,
+  });
+  const link = injectedLink({ client: mock.client });
+  const hostUrl = 'http://127.0.0.1:9';
+  const rootToken = tokenForSeed(93);
+  const rounds = 70;
+  for (let round = 0; round < rounds; round += 1) {
+    assert.equal(link.primeLink({ url: hostUrl, token: rootToken, pid: 4242 }), true);
+    const result = await link.callTool('debug_session', { project: `adv003-pending-${round}`, action: 'probes' });
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'host-not-running');
+  }
+  const initialRevokes = mock.events.filter((event) => event.type === 'revoke');
+  assert.equal(initialRevokes.length, rounds, '断流期间每条新注册只首试一次，不重扫历史');
+  assert.equal(initialRevokes.every((event) => event.ok === false), true);
+
+  fail = false;
+  const recoverAt = mock.events.length;
+  mock.events.push({ type: 'recover', seq: mock.events.length });
+  await link.dispose();
+  const revokes = mock.events.filter((event) => event.type === 'revoke');
+  const successes = revokes.filter((event) => event.ok === true);
+  assert.equal(successes.length, 64, '待处理记录上限 64：只补试并成功保留范围内的 64 条');
+  assert.ok(successes.length <= 64);
+  assert.equal(successes.every((event) => event.seq > recoverAt), true);
+  assert.equal(revokes.length, rounds + 64, '被丢弃的最旧 6 条不再重试，保留记录各补试一次');
+  assert.equal(revokes.every((event) => event.url === hostUrl), true, '所有尝试保留原 Host URL');
+});
+
+test('ADV-003: 注销请求挂起时关闭预算内有限退出，未确认释放不计成功', { timeout: 15_000 }, async (t) => {
+  const mock = schedulingMock({ hangRevoke: true, tokenBase: 800 });
+  const link = injectedLink({ client: mock.client });
+  const results = await Promise.all([
+    link.callTool('debug_session', { project: 'adv003-hang-0', action: 'probes' }),
+    link.callTool('debug_session', { project: 'adv003-hang-1', action: 'probes' }),
+  ]);
+  assert.equal(results.every((result) => result.ok === true), true);
+  const startedAt = Date.now();
+  await link.dispose();
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs >= 1000, `应等待在途尝试到预算约束，实际 ${elapsedMs}ms`);
+  assert.ok(elapsedMs <= 4500, `挂起注销也应在关闭预算内退出，实际 ${elapsedMs}ms`);
+  const revokes = mock.events.filter((event) => event.type === 'revoke');
+  assert.equal(revokes.filter((event) => event.ok === true).length, 0);
+  for (const reg of mock.events.filter((event) => event.type === 'register')) {
+    const mine = revokes.filter((event) => event.token === reg.token);
+    assert.ok(mine.length >= 1 && mine.length <= 3, `${reg.project}: 尝试次数应在 1..3，实际 ${mine.length}`);
+    assert.equal(mine.every((event) => event.ok === false), true);
   }
 });
