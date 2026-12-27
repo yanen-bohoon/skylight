@@ -409,6 +409,140 @@ export function persistentRoundSummary(round) {
   };
 }
 
+
+/** 快照结构与历史完整性校验：任何畸形/缺件都返回问题（调用方保留原件并降级），绝不静默丢记录。 */
+function snapshotDocumentProblem(document, {
+  requireV2 = false,
+  expectedSeq = null,
+  expectedSessionCount = null,
+} = {}) {
+  const invalid = (reason, message) => ({ reason, message });
+  if (document === null || typeof document !== 'object' || Array.isArray(document)) {
+    return invalid('snapshot-invalid', '快照根必须是 JSON 对象');
+  }
+  const { version } = document;
+  if (version !== 1 && version !== 2) {
+    return invalid('snapshot-invalid', `不支持的快照版本 ${JSON.stringify(version)}`);
+  }
+  if (requireV2 && version !== PERSISTENT_SESSIONS_VERSION) {
+    return invalid('snapshot-invalid', '落盘验真的新快照必须是当前版本');
+  }
+  if (!Array.isArray(document.sessions)) {
+    return invalid('snapshot-invalid', '快照 sessions 必须是数组');
+  }
+  if (version === 2) {
+    if (!Number.isInteger(document.seq) || document.seq < 0) {
+      return invalid('snapshot-invalid', 'v2 快照 seq 必须是非负整数');
+    }
+  } else if (document.seq !== undefined && (!Number.isInteger(document.seq) || document.seq < 0)) {
+    return invalid('snapshot-invalid', '旧快照 seq 必须是非负整数');
+  }
+  if (requireV2 && expectedSeq !== null && document.seq !== expectedSeq) {
+    return invalid('snapshot-invalid', '新快照 seq 与内存提交序号不一致');
+  }
+  if (requireV2 && expectedSessionCount !== null && document.sessions.length !== expectedSessionCount) {
+    return invalid('snapshot-invalid', '新快照会话数量与内存不一致');
+  }
+  if (version === 2 && document.seq > 0 && document.sessions.length === 0) {
+    return invalid('snapshot-history-missing', '快照已有提交序号但会话历史为空');
+  }
+  const seenSessions = new Set();
+  const seenRounds = new Set();
+  for (const raw of document.sessions) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      return invalid('snapshot-invalid', '快照会话条目必须是对象');
+    }
+    if (typeof raw.devSessionId !== 'string' || raw.devSessionId === '') {
+      return invalid('snapshot-invalid', '快照会话缺少 devSessionId');
+    }
+    if (seenSessions.has(raw.devSessionId)) {
+      return invalid('snapshot-invalid', `快照会话重复：${raw.devSessionId}`);
+    }
+    seenSessions.add(raw.devSessionId);
+    if (typeof raw.projectKey !== 'string' || raw.projectKey.trim() === '') {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 缺少 projectKey`);
+    }
+    const hasTopicFields = typeof raw.topicId === 'string';
+    if (!hasTopicFields && version === 2) {
+      return invalid('snapshot-invalid', `v2 快照会话 ${raw.devSessionId} 缺少 topicId`);
+    }
+    if (raw.objectKey !== undefined && (typeof raw.objectKey !== 'string' || raw.objectKey === '')) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 objectKey 非法`);
+    }
+    if (version === 2 && (typeof raw.objectKey !== 'string' || raw.objectKey === '')) {
+      return invalid('snapshot-invalid', `v2 快照会话 ${raw.devSessionId} 缺少 objectKey`);
+    }
+    if (raw.role !== undefined && !ROLES.includes(raw.role)) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 role 非法`);
+    }
+    if (raw.isDefault !== undefined && typeof raw.isDefault !== 'boolean') {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 isDefault 非法`);
+    }
+    if (raw.topicName !== undefined && raw.topicName !== null && typeof raw.topicName !== 'string') {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 topicName 非法`);
+    }
+    if (raw.display !== undefined && (raw.display === null || typeof raw.display !== 'object' || Array.isArray(raw.display))) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 display 非法`);
+    }
+    if (raw.createdAt !== undefined && !Number.isFinite(raw.createdAt)) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 createdAt 非法`);
+    }
+    if (raw.updatedAt !== undefined && !Number.isFinite(raw.updatedAt)) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 updatedAt 非法`);
+    }
+    if (raw.gapCount !== undefined && (!Number.isInteger(raw.gapCount) || raw.gapCount < 0)) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 gapCount 非法`);
+    }
+    if (!Array.isArray(raw.rounds)) {
+      return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 rounds 必须是数组`);
+    }
+    for (const round of raw.rounds) {
+      if (round === null || typeof round !== 'object' || Array.isArray(round)) {
+        return invalid('snapshot-invalid', '快照轮次条目必须是对象');
+      }
+      if (typeof round.roundId !== 'string' || round.roundId === '') {
+        return invalid('snapshot-invalid', '快照轮次缺少 roundId');
+      }
+      if (seenRounds.has(round.roundId)) {
+        return invalid('snapshot-invalid', `快照轮次重复：${round.roundId}`);
+      }
+      seenRounds.add(round.roundId);
+      if (round.devSessionId !== undefined && round.devSessionId !== raw.devSessionId) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 归属会话不一致`);
+      }
+      if (round.state !== undefined && !['active', 'closed', 'interrupted'].includes(round.state)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 state 非法`);
+      }
+      if (round.openedAt !== undefined && !Number.isFinite(round.openedAt)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 openedAt 非法`);
+      }
+      if (round.closedAt !== undefined && round.closedAt !== null && !Number.isFinite(round.closedAt)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 closedAt 非法`);
+      }
+      if (round.roundNumber !== undefined && (!Number.isInteger(round.roundNumber) || round.roundNumber < 1)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 roundNumber 非法`);
+      }
+      if (round.events !== undefined && !Array.isArray(round.events)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 events 非法`);
+      }
+      if (round.operators !== undefined && !Array.isArray(round.operators)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 operators 非法`);
+      }
+      if (round.gaps !== undefined && !Array.isArray(round.gaps)) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 gaps 非法`);
+      }
+      if (round.display !== undefined && (round.display === null || typeof round.display !== 'object' || Array.isArray(round.display))) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 display 非法`);
+      }
+      if (round.archive !== undefined && round.archive !== null
+        && (typeof round.archive !== 'object' || Array.isArray(round.archive))) {
+        return invalid('snapshot-invalid', `快照轮次 ${round.roundId} 的 archive 非法`);
+      }
+    }
+  }
+  return null;
+}
+
 export class PersistentSessionStore {
   #filePath;
   #journalPath;
@@ -427,6 +561,10 @@ export class PersistentSessionStore {
   #seq = 0;
   #journalBytes = 0;
   #journalNeedsSeparator = false;
+  /** 读/校验/历史缺件等不可确认时的降级状态；非 null 时禁止任何写入/压缩/清理。 */
+  #degraded = null;
+  /** 日志末尾存在可证未提交的坏尾；下次写入前必须先落盘验真新快照再退役旧日志。 */
+  #journalTailUncommitted = false;
 
   constructor({
     filePath = null,
@@ -446,6 +584,57 @@ export class PersistentSessionStore {
 
   get filePath() {
     return this.#filePath;
+  }
+
+  /** 降级状态（供上层感知）：null 表示可读写；非 null 时原件已被保留且所有写入被拒绝。 */
+  get degraded() {
+    return this.#degraded;
+  }
+
+  get degradedState() {
+    return this.#degraded;
+  }
+
+  get isDegraded() {
+    return this.#degraded !== null;
+  }
+
+  getStatus() {
+    return Object.freeze({
+      status: this.#degraded === null ? 'ready' : 'degraded',
+      degraded: this.#degraded !== null,
+      writable: this.#degraded === null,
+      reason: this.#degraded?.reason ?? null,
+      message: this.#degraded?.message ?? null,
+      sequence: this.#seq,
+      journalTailUncommitted: this.#journalTailUncommitted,
+    });
+  }
+
+  get status() {
+    return this.getStatus();
+  }
+
+  #setDegraded(reason, message, details = {}) {
+    if (this.#degraded !== null) return;
+    this.#degraded = Object.freeze({
+      degraded: true,
+      status: 'degraded',
+      writable: false,
+      code: 'session/persistent-degraded',
+      reason,
+      message,
+      ...details,
+    });
+  }
+
+  #assertWritable(operation) {
+    if (this.#degraded === null) return;
+    throw new PersistentSessionError(
+      'session/persistent-degraded',
+      `持久会话存储已降级（${this.#degraded.reason}），已保留原始文件并禁止写入/压缩/清理`,
+      { degraded: true, reason: this.#degraded.reason, operation },
+    );
   }
 
   /* ─────────────────────────── 读口 ─────────────────────────── */
@@ -602,6 +791,7 @@ export class PersistentSessionStore {
     generation = 0,
     at = undefined,
   } = {}) {
+    this.#assertWritable('openRound');
     if (typeof projectKey !== 'string' || projectKey.trim() === '') {
       throw new PersistentSessionError('session/validation-failed', 'persistent session requires projectKey');
     }
@@ -730,6 +920,7 @@ export class PersistentSessionStore {
     topicId = null,
     at = undefined,
   } = {}) {
+    this.#assertWritable('createTopicSession');
     if (typeof projectKey !== 'string' || projectKey.trim() === '') {
       throw new PersistentSessionError('session/validation-failed', 'persistent topic requires projectKey');
     }
@@ -789,6 +980,7 @@ export class PersistentSessionStore {
     actionName = null,
     at = undefined,
   } = {}) {
+    this.#assertWritable('attachRound');
     const attachedAt = Number.isFinite(at) ? at : this.#now();
     const found = this.#findActiveRound({ devSessionId, runtimeSessionId, projectKey });
     if (found === null) return null;
@@ -828,6 +1020,7 @@ export class PersistentSessionStore {
     at = undefined,
     detail = null,
   } = {}) {
+    this.#assertWritable('onRuntimeState');
     const found = this.#findActiveRound({ runtimeSessionId });
     if (found === null) {
       return { accepted: false, reason: 'not-active', stale: true };
@@ -954,6 +1147,7 @@ export class PersistentSessionStore {
     reason = 'closed',
     at = undefined,
   } = {}) {
+    this.#assertWritable('endRound');
     const closedAt = Number.isFinite(at) ? at : this.#now();
     let session = null;
     let round = null;
@@ -1042,6 +1236,7 @@ export class PersistentSessionStore {
   /** 原始归档目录被裁剪后，只在对应轮次追加 gap 标记与事件，不删除任何摘要。 */
   markArchivePruned({ projectKey = null, removed = [], dryRun = false, at = undefined } = {}) {
     if (dryRun === true || !Array.isArray(removed) || removed.length === 0) return 0;
+    this.#assertWritable('markArchivePruned');
     const markedAt = Number.isFinite(at) ? at : this.#now();
     let marked = 0;
     for (const entry of removed) {
@@ -1088,6 +1283,7 @@ export class PersistentSessionStore {
 
   /** 读归档失败时补记一次缺口（幂等）。 */
   markArchiveMissing({ devSessionId, roundId, reason = 'log-missing', at = undefined } = {}) {
+    this.#assertWritable('markArchiveMissing');
     const session = this.#sessions.get(devSessionId);
     if (session === undefined) return false;
     const location = this.#roundById.get(roundId);
@@ -1124,9 +1320,23 @@ export class PersistentSessionStore {
 
   /** 维护入口：把当前内存快照原子写入主文件并清空增量日志（压缩）。 */
   compact() {
+    this.#assertWritable('compact');
     if (this.#filePath === null) return false;
-    this.#writeSnapshot();
-    this.#truncateJournal();
+    try {
+      this.#writeSnapshotVerified();
+      this.#retireCoveredJournal();
+      this.#journalTailUncommitted = false;
+    } catch (error) {
+      const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
+        ? 'snapshot-verify-failed'
+        : 'snapshot-write-failed';
+      this.#setDegraded(reason, '快照落盘/验真失败，已保留原件并禁止后续写入');
+      throw error instanceof PersistentSessionError
+        ? error
+        : new PersistentSessionError('session/persistent-save-failed', '持久会话快照写入失败', {
+          cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
+        });
+    }
     return true;
   }
 
@@ -1368,31 +1578,51 @@ export class PersistentSessionStore {
   /* ─────────────────────────── 内部：持久化（增量日志 + 原子快照） ─────────────────────────── */
 
   #commitJournal(fields) {
+    this.#assertWritable(`commit:${fields.t}`);
+    if (this.#filePath !== null) {
+      if (this.#journalTailUncommitted) {
+        try {
+          this.#writeSnapshotVerified();
+          this.#retireCoveredJournal();
+          this.#journalTailUncommitted = false;
+        } catch (error) {
+          const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
+            ? 'snapshot-verify-failed'
+            : 'snapshot-write-failed';
+          this.#setDegraded(reason, '隔离坏尾后写新快照失败，已保留原件并禁止后续写入');
+          throw error instanceof PersistentSessionError
+            ? error
+            : new PersistentSessionError('session/persistent-save-failed', '持久会话快照写入失败', {
+              cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
+            });
+        }
+      }
+      if (!this.#fs.existsSync(this.#filePath)) {
+        this.#setDegraded('snapshot-history-missing', '主快照缺失，禁止把现有库当新库重新初始化');
+        throw new PersistentSessionError(
+          'session/persistent-degraded',
+          '持久会话主快照缺失，已保留原件并禁止写入',
+          { degraded: true, reason: 'snapshot-history-missing', operation: fields.t },
+        );
+      }
+    }
     const seq = this.#seq + 1;
     const entry = { v: JOURNAL_VERSION, seq, ...fields };
     if (this.#filePath !== null) this.#appendJournal(entry);
     this.#seq = seq;
     const applied = this.#applyJournalEntry(entry);
     if (!applied) {
+      this.#setDegraded('journal-apply-failed', '增量记录应用失败，已保留原件并禁止后续写入');
       throw new PersistentSessionError('session/persistent-save-failed', '持久会话增量记录无法应用', {
         cause: 'journal-apply-failed',
         operation: fields.t,
       });
     }
-    if (this.#filePath !== null) {
-      if (!this.#fs.existsSync(this.#filePath)) {
-        try {
-          this.#writeSnapshot();
-          this.#truncateJournal();
-        } catch {
-          // 主快照尚未建立时仍以增量日志为准；下次启动会从日志恢复。
-        }
-      } else if (this.#journalBytes >= this.#compactThresholdBytes) {
-        try {
-          this.compact();
-        } catch {
-          // 压缩失败不丢增量日志；旧快照与日志仍可恢复，后续变更继续追加。
-        }
+    if (this.#filePath !== null && this.#journalBytes >= this.#compactThresholdBytes) {
+      try {
+        this.compact();
+      } catch {
+        // 压缩失败已置降级且保留原件；本次增量已落日志，后续写入会被降级拒绝。
       }
     }
     return entry;
@@ -1430,15 +1660,22 @@ export class PersistentSessionStore {
     this.#journalNeedsSeparator = false;
   }
 
-  #truncateJournal() {
+  /** 仅在新快照已持久落盘并验真之后调用：退役被新快照覆盖的旧日志；失败则降级并停写。 */
+  #retireCoveredJournal() {
     if (this.#journalPath === null) return;
     try {
       if (this.#fs.existsSync(this.#journalPath)) this.#fs.unlinkSync(this.#journalPath);
-    } catch {
-      // 删不掉旧日志也安全：快照 seq 会跳过旧条目。
+    } catch (error) {
+      this.#setDegraded('journal-retire-failed', '新快照已验真但旧增量日志退役失败，已保留原件并禁止继续写入', {
+        errorCode: typeof error?.code === 'string' ? error.code : null,
+      });
+      throw new PersistentSessionError('session/persistent-save-failed', '旧增量日志退役失败，已保留原件并停止写入', {
+        cause: 'journal-retire-failed',
+      });
     }
     this.#journalBytes = 0;
     this.#journalNeedsSeparator = false;
+    this.#journalTailUncommitted = false;
   }
 
   #renameSnapshotWithRetry(temporary, target) {
@@ -1456,10 +1693,10 @@ export class PersistentSessionStore {
   }
 
   /**
-   * 原子快照替换：临时文件 + 写盘 + fsync + 原子 rename。
+   * 原子快照替换：临时文件 + 写盘 + fsync + 读回验真 + 原子 rename + 落盘后复核。
    * 失败只清理临时文件，绝不 unlink 唯一有效的旧主文件；旧版本继续可读。
    */
-  #writeSnapshot() {
+  #writeSnapshotVerified() {
     if (this.#filePath === null) return;
     this.#fs.mkdirSync(dirname(this.#filePath), { recursive: true });
     const document = {
@@ -1467,10 +1704,60 @@ export class PersistentSessionStore {
       seq: this.#seq,
       sessions: [...this.#sessions.values()],
     };
+    const problem = snapshotDocumentProblem(document, {
+      requireV2: true,
+      expectedSeq: this.#seq,
+      expectedSessionCount: this.#sessions.size,
+    });
+    if (problem !== null) {
+      throw new PersistentSessionError('session/persistent-save-failed', '待落盘快照结构校验失败', {
+        cause: 'snapshot-verify-failed',
+        detail: problem.message,
+      });
+    }
     const text = JSON.stringify(document, null, 2);
     const buffer = Buffer.from(text, 'utf8');
     const temporary = `${this.#filePath}.tmp-${process.pid}-${randomBytes(4).toString('hex')}`;
     let fd = null;
+    const verifyText = (path, stage) => {
+      let readBack;
+      try {
+        readBack = this.#fs.readFileSync(path, 'utf8');
+      } catch (error) {
+        throw new PersistentSessionError('session/persistent-save-failed', '新快照验真读取失败', {
+          cause: 'snapshot-verify-failed',
+          stage,
+          errorCode: typeof error?.code === 'string' ? error.code : null,
+        });
+      }
+      if (readBack !== text) {
+        throw new PersistentSessionError('session/persistent-save-failed', '新快照验真内容不一致', {
+          cause: 'snapshot-verify-failed',
+          stage,
+        });
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(readBack);
+      } catch {
+        throw new PersistentSessionError('session/persistent-save-failed', '新快照验真 JSON 解析失败', {
+          cause: 'snapshot-verify-failed',
+          stage,
+        });
+      }
+      const verifiedProblem = snapshotDocumentProblem(parsed, {
+        requireV2: true,
+        expectedSeq: this.#seq,
+        expectedSessionCount: this.#sessions.size,
+      });
+      if (verifiedProblem !== null) {
+        throw new PersistentSessionError('session/persistent-save-failed', '新快照验真结构不一致', {
+          cause: 'snapshot-verify-failed',
+          stage,
+          detail: verifiedProblem.message,
+        });
+      }
+    };
     try {
       fd = this.#fs.openSync(temporary, 'wx', 0o600);
       let offset = 0;
@@ -1482,7 +1769,9 @@ export class PersistentSessionStore {
       this.#fs.fsyncSync(fd);
       this.#fs.closeSync(fd);
       fd = null;
+      verifyText(temporary, 'temporary');
       this.#renameSnapshotWithRetry(temporary, this.#filePath);
+      verifyText(this.#filePath, 'target');
     } catch (error) {
       if (fd !== null) {
         try {
@@ -1494,7 +1783,7 @@ export class PersistentSessionStore {
       try {
         this.#fs.unlinkSync(temporary);
       } catch {
-        // 临时文件可能未创建或已被清理；绝不触碰主文件。
+        // 临时文件可能未创建、已清理或已被 rename 移走；绝不触碰主文件。
       }
       throw error instanceof PersistentSessionError
         ? error
@@ -1657,146 +1946,249 @@ export class PersistentSessionStore {
 
   /* ─────────────────────────── 内部：加载/迁移 ─────────────────────────── */
 
-  #load() {
-    let changed = false;
-    let baseSeq = 0;
-    let snapshotLoaded = false;
-    if (this.#fs.existsSync(this.#filePath)) {
-      let document = null;
-      try {
-        document = JSON.parse(this.#fs.readFileSync(this.#filePath, 'utf8'));
-      } catch {
-        // 损坏文件不覆盖读取流程：按空库启动；文件本身留待下次成功写入时原子替换。
-        document = null;
+  #buildSessionsFromSnapshot(document, now) {
+    const version = Number.isInteger(document.version) ? document.version : 1;
+    let changed = version !== PERSISTENT_SESSIONS_VERSION;
+    const sessions = [];
+    const defaultObjects = new Set();
+    for (const raw of document.sessions) {
+      const projectKey = raw.projectKey.trim();
+      const objectKey = typeof raw.objectKey === 'string' && raw.objectKey !== ''
+        ? raw.objectKey
+        : `legacy:${raw.devSessionId}`;
+      const role = ROLES.includes(raw.role) ? raw.role : 'serial';
+      const hasTopicFields = typeof raw.topicId === 'string';
+      const objectIdKey = `${projectKey}\u0000${objectKey}`;
+      let isDefault;
+      let topicId;
+      let topicName;
+      if (typeof raw.isDefault === 'boolean') {
+        isDefault = raw.isDefault;
+        topicId = typeof raw.topicId === 'string' && raw.topicId !== ''
+          ? raw.topicId
+          : (isDefault ? 'default' : `legacy:${raw.devSessionId}`);
+        topicName = isDefault
+          ? null
+          : (typeof raw.topicName === 'string' ? raw.topicName : (raw.name ?? null));
+        if (!hasTopicFields) changed = true;
+      } else {
+        isDefault = !defaultObjects.has(objectIdKey);
+        topicId = isDefault ? 'default' : `legacy:${raw.devSessionId}`;
+        topicName = isDefault
+          ? null
+          : (typeof raw.topicName === 'string' && raw.topicName !== '' ? raw.topicName : (typeof raw.name === 'string' ? raw.name : null));
+        changed = true;
       }
-      if (document !== null && typeof document === 'object') {
-        snapshotLoaded = true;
-        baseSeq = Number.isInteger(document.seq) && document.seq >= 0 ? document.seq : 0;
-        const rawSessions = Array.isArray(document.sessions) ? document.sessions : [];
-        const version = Number.isInteger(document.version) ? document.version : 1;
-        changed = version !== PERSISTENT_SESSIONS_VERSION;
-        const now = this.#now();
-        for (const raw of rawSessions) {
-          if (raw === null || typeof raw !== 'object'
-            || typeof raw.devSessionId !== 'string' || raw.devSessionId === '') {
-            changed = true;
-            continue;
-          }
-          if (this.#sessions.has(raw.devSessionId)) {
-            changed = true;
-            continue;
-          }
-          const projectKey = typeof raw.projectKey === 'string' && raw.projectKey.trim() !== ''
-            ? raw.projectKey.trim()
-            : null;
-          if (projectKey === null) {
-            changed = true;
-            continue;
-          }
-          const objectKey = typeof raw.objectKey === 'string' && raw.objectKey !== ''
-            ? raw.objectKey
-            : `legacy:${raw.devSessionId}`;
-          const role = ROLES.includes(raw.role) ? raw.role : 'serial';
-          const hasTopicFields = typeof raw.topicId === 'string';
-          let isDefault;
-          let topicId;
-          let topicName;
-          if (typeof raw.isDefault === 'boolean') {
-            isDefault = raw.isDefault;
-            topicId = typeof raw.topicId === 'string' && raw.topicId !== ''
-              ? raw.topicId
-              : (isDefault ? 'default' : `legacy:${raw.devSessionId}`);
-            topicName = isDefault ? null : (typeof raw.topicName === 'string' ? raw.topicName : (raw.name ?? null));
-          } else {
-            const hasDefault = this.#findDefault(projectKey, objectKey) !== undefined;
-            isDefault = !hasDefault;
-            topicId = isDefault ? 'default' : `legacy:${raw.devSessionId}`;
-            topicName = isDefault
-              ? null
-              : (typeof raw.topicName === 'string' && raw.topicName !== '' ? raw.topicName : (typeof raw.name === 'string' ? raw.name : null));
-          }
-          if (!hasTopicFields) changed = true;
-          const sessionStub = {
-            devSessionId: raw.devSessionId,
-            role,
-            createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
-          };
-          const rounds = Array.isArray(raw.rounds)
-            ? raw.rounds.map((round) => normalizeRound(round, { session: sessionStub, projectKey, topicId }))
-            : [];
-          for (let index = 0; index < rounds.length; index += 1) {
-            if (!Number.isInteger(rounds[index].roundNumber) || rounds[index].roundNumber < 1) {
-              rounds[index].roundNumber = index + 1;
-              changed = true;
-            }
-          }
-          const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : now;
-          const computedGapCount = rounds.reduce((sum, round) => sum + round.gaps.length, 0);
-          const gapCount = Number.isInteger(raw.gapCount) && raw.gapCount >= 0 ? raw.gapCount : computedGapCount;
-          if (!Number.isInteger(raw.gapCount)) changed = true;
-          const session = {
-            devSessionId: raw.devSessionId,
-            projectKey,
-            objectKey,
-            topicId,
-            topicName: isDefault ? null : topicName,
-            isDefault,
-            identityKind: typeof raw.identityKind === 'string' && raw.identityKind !== ''
-              ? raw.identityKind
-              : (role === 'ssh' ? 'ssh-account' : 'serial-stable'),
-            identityTrusted: raw.identityTrusted !== false,
-            role,
-            targetDeviceId: raw.targetDeviceId ?? null,
-            executionHostId: raw.executionHostId ?? null,
-            name: typeof raw.name === 'string' && raw.name.trim() !== ''
-              ? raw.name.trim()
-              : (isDefault ? '默认会话' : (topicName ?? '未命名主题')),
-            display: raw.display !== null && typeof raw.display === 'object' ? { ...raw.display } : {},
-            createdAt,
-            updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt,
-            lastDshSessionId: typeof raw.lastDshSessionId === 'string' ? raw.lastDshSessionId : null,
-            gapCount,
-            rounds,
-          };
-          this.#sessions.set(session.devSessionId, session);
-          this.#indexObject(session);
-          for (const round of session.rounds) this.#indexRound(session, round);
+      if (isDefault) defaultObjects.add(objectIdKey);
+      const sessionStub = {
+        devSessionId: raw.devSessionId,
+        role,
+        createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : now,
+      };
+      let rounds;
+      try {
+        rounds = raw.rounds.map((round) => normalizeRound(round, { session: sessionStub, projectKey, topicId }));
+      } catch (error) {
+        return { ok: false, reason: 'snapshot-invalid', message: `快照轮次归一化失败：${error instanceof Error ? error.message : String(error)}` };
+      }
+      for (let index = 0; index < rounds.length; index += 1) {
+        if (!Number.isInteger(rounds[index].roundNumber) || rounds[index].roundNumber < 1) {
+          rounds[index].roundNumber = index + 1;
+          changed = true;
         }
       }
+      const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : now;
+      const computedGapCount = rounds.reduce((sum, round) => sum + round.gaps.length, 0);
+      const gapCount = Number.isInteger(raw.gapCount) && raw.gapCount >= 0 ? raw.gapCount : computedGapCount;
+      if (!Number.isInteger(raw.gapCount)) changed = true;
+      sessions.push({
+        devSessionId: raw.devSessionId,
+        projectKey,
+        objectKey,
+        topicId,
+        topicName: isDefault ? null : topicName,
+        isDefault,
+        identityKind: typeof raw.identityKind === 'string' && raw.identityKind !== ''
+          ? raw.identityKind
+          : (role === 'ssh' ? 'ssh-account' : 'serial-stable'),
+        identityTrusted: raw.identityTrusted !== false,
+        role,
+        targetDeviceId: raw.targetDeviceId ?? null,
+        executionHostId: raw.executionHostId ?? null,
+        name: typeof raw.name === 'string' && raw.name.trim() !== ''
+          ? raw.name.trim()
+          : (isDefault ? '默认会话' : (topicName ?? '未命名主题')),
+        display: raw.display !== null && typeof raw.display === 'object' ? { ...raw.display } : {},
+        createdAt,
+        updatedAt: Number.isFinite(raw.updatedAt) ? raw.updatedAt : createdAt,
+        lastDshSessionId: typeof raw.lastDshSessionId === 'string' ? raw.lastDshSessionId : null,
+        gapCount,
+        rounds,
+      });
+    }
+    return {
+      ok: true,
+      sessions,
+      baseSeq: Number.isInteger(document.seq) && document.seq >= 0 ? document.seq : 0,
+      changed,
+    };
+  }
+
+  #load() {
+    if (this.#filePath === null) return;
+    const now = this.#now();
+    let snapshotExists = false;
+    let journalExists = false;
+    try {
+      snapshotExists = this.#fs.existsSync(this.#filePath);
+    } catch (error) {
+      this.#setDegraded('snapshot-read-failed', '检查持久快照失败，已保留原件并禁止写入', {
+        errorCode: typeof error?.code === 'string' ? error.code : null,
+      });
+      return;
+    }
+    try {
+      journalExists = this.#fs.existsSync(this.#journalPath);
+    } catch (error) {
+      this.#setDegraded('journal-read-failed', '检查持久日志失败，已保留原件并禁止写入', {
+        errorCode: typeof error?.code === 'string' ? error.code : null,
+      });
+      return;
     }
 
-    // 增量日志重放：seq <= 快照 seq 的旧条目一律跳过（快照已包含），坏行/半行忽略。
-    let maxSeq = baseSeq;
-    if (this.#journalPath !== null && this.#fs.existsSync(this.#journalPath)) {
-      let text = null;
+    // 仅当快照与日志都不存在（确认是新库）才允许初始化。
+    if (!snapshotExists && !journalExists) {
+      this.#seq = 0;
       try {
-        text = this.#fs.readFileSync(this.#journalPath, 'utf8');
-      } catch {
-        text = null;
+        this.#writeSnapshotVerified();
+        this.#retireCoveredJournal();
+      } catch (error) {
+        const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
+          ? 'snapshot-verify-failed'
+          : 'snapshot-write-failed';
+        this.#setDegraded(reason, '新库初始化快照写入/验真失败，已保留原件并禁止写入');
       }
-      if (typeof text === 'string') {
-        this.#journalBytes = Buffer.byteLength(text, 'utf8');
-        this.#journalNeedsSeparator = text.length > 0 && !text.endsWith('\n');
-        for (const rawLine of text.split('\n')) {
-          const line = rawLine.trim();
+      return;
+    }
+    if (!snapshotExists && journalExists) {
+      this.#setDegraded('journal-history-missing', '只有增量日志而缺少主快照（历史缺件），已保留原件并禁止写入');
+      return;
+    }
+
+    let snapshotText;
+    try {
+      snapshotText = this.#fs.readFileSync(this.#filePath, 'utf8');
+    } catch (error) {
+      this.#setDegraded('snapshot-read-failed', '读取持久快照失败，已保留原件并禁止写入', {
+        errorCode: typeof error?.code === 'string' ? error.code : null,
+      });
+      return;
+    }
+    let snapshotDocument;
+    try {
+      snapshotDocument = JSON.parse(snapshotText);
+    } catch {
+      this.#setDegraded('snapshot-corrupt', '持久快照 JSON 解析失败，已保留原件并禁止写入');
+      return;
+    }
+    const snapshotProblem = snapshotDocumentProblem(snapshotDocument);
+    if (snapshotProblem !== null) {
+      this.#setDegraded(snapshotProblem.reason, snapshotProblem.message);
+      return;
+    }
+    const built = this.#buildSessionsFromSnapshot(snapshotDocument, now);
+    if (!built.ok) {
+      this.#setDegraded(built.reason, built.message);
+      return;
+    }
+    for (const session of built.sessions) {
+      this.#sessions.set(session.devSessionId, session);
+      this.#indexObject(session);
+      for (const round of session.rounds) this.#indexRound(session, round);
+    }
+    const baseSeq = built.baseSeq;
+    let changed = built.changed;
+    let maxSeq = baseSeq;
+
+    if (journalExists) {
+      let journalText = null;
+      try {
+        journalText = this.#fs.readFileSync(this.#journalPath, 'utf8');
+      } catch (error) {
+        this.#setDegraded('journal-read-failed', '读取持久增量日志失败，已保留原件并禁止写入', {
+          errorCode: typeof error?.code === 'string' ? error.code : null,
+        });
+      }
+      if (this.#degraded === null && typeof journalText === 'string' && journalText !== '') {
+        this.#journalBytes = Buffer.byteLength(journalText, 'utf8');
+        const endsWithNewline = journalText.endsWith('\n');
+        this.#journalNeedsSeparator = !endsWithNewline;
+        const rawLines = journalText.split('\n');
+        let tail = null;
+        if (!endsWithNewline) tail = rawLines.pop();
+        // 仅文件末尾没有换行终止符的残行可证未提交：逻辑隔离，但加载期不改动/不清理原件。
+        this.#journalTailUncommitted = tail !== null && tail.length > 0;
+        for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
+          const line = rawLines[lineIndex].trim();
           if (line === '') continue;
           let entry;
           try {
             entry = JSON.parse(line);
           } catch {
+            this.#setDegraded('journal-corrupt', `增量日志第 ${lineIndex + 1} 行 JSON 损坏，已保留原件并禁止写入`, {
+              line: lineIndex + 1,
+            });
+            break;
+          }
+          if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
+            || entry.v !== JOURNAL_VERSION || !Number.isInteger(entry.seq) || entry.seq < 1
+            || typeof entry.t !== 'string'
+            || !['open', 'topic', 'attach', 'state', 'end', 'gap'].includes(entry.t)) {
+            this.#setDegraded('journal-corrupt', `增量日志第 ${lineIndex + 1} 行记录结构非法，已保留原件并禁止写入`, {
+              line: lineIndex + 1,
+            });
+            break;
+          }
+          if (entry.seq <= baseSeq) {
+            if (maxSeq > baseSeq) {
+              this.#setDegraded('journal-boundary-unknown', '增量日志旧条目出现在新条目之后，提交边界不明', {
+                line: lineIndex + 1,
+              });
+              break;
+            }
             continue;
           }
-          if (entry === null || typeof entry !== 'object') continue;
-          if (entry.v !== JOURNAL_VERSION || !Number.isInteger(entry.seq) || entry.seq <= maxSeq) continue;
-          this.#applyJournalEntry(entry);
+          if (entry.seq > maxSeq + 1) {
+            this.#setDegraded('journal-history-missing',
+              `增量日志缺少提交记录（期望 seq ${maxSeq + 1}，实际 ${entry.seq}），已保留原件并禁止写入`, {
+                expected: maxSeq + 1,
+                actual: entry.seq,
+                line: lineIndex + 1,
+              });
+            break;
+          }
+          if (entry.seq <= maxSeq) {
+            this.#setDegraded('journal-boundary-unknown', `增量日志 seq ${entry.seq} 重复或乱序，提交边界不明`, {
+              line: lineIndex + 1,
+            });
+            break;
+          }
+          if (!this.#applyJournalEntry(entry)) {
+            this.#setDegraded('journal-history-missing', `增量日志 seq ${entry.seq} 无法应用（历史缺件），已保留原件并禁止写入`, {
+              sequence: entry.seq,
+              line: lineIndex + 1,
+            });
+            break;
+          }
           maxSeq = entry.seq;
         }
       }
     }
     this.#seq = maxSeq;
 
+    if (this.#degraded !== null) return;
+
     // Host 重启：所有未完成轮次标 interrupted（只补一次事件），历史摘要保留。
-    const now = this.#now();
     for (const session of this.#sessions.values()) {
       for (const round of session.rounds) {
         if (round.state !== 'active') continue;
@@ -1815,13 +2207,16 @@ export class PersistentSessionStore {
         changed = true;
       }
     }
-    if (changed && snapshotLoaded !== false) {
+    // 有可证未提交坏尾时不在此刻改写/清理原件；下次写入前先落盘并验真新快照，再退役旧日志。
+    if (changed && !this.#journalTailUncommitted) {
       try {
-        this.#writeSnapshot();
-        this.#truncateJournal();
-      } catch {
-        // 迁移快照写入失败：保留主文件与增量日志（旧版本仍可读），下次启动重试迁移；
-        // 内存里保留已迁移状态继续服务，不因迁移落盘失败崩溃。
+        this.#writeSnapshotVerified();
+        this.#retireCoveredJournal();
+      } catch (error) {
+        const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
+          ? 'snapshot-verify-failed'
+          : 'snapshot-write-failed';
+        this.#setDegraded(reason, '迁移/中断标记快照写入或验真失败，已保留原件并禁止写入');
       }
     }
   }

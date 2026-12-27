@@ -573,8 +573,52 @@ export class SerialLogService {
     this.#persistentRoundByRuntime.set(runtimeSessionId, {
       roundId: result.roundId,
       devSessionId: result.devSessionId,
+      projectKey: result.session?.projectKey ?? projectKey ?? null,
+      generation: Number.isInteger(result.round?.generation)
+        ? result.round.generation
+        : (Number.isInteger(generation) ? generation : 0),
     });
     return result;
+  }
+
+  /** 公开 sessions.close / 上层诊断用：按可信作用域返回待补封轮描述（跨项目与不存在同形）。 */
+  pendingPersistentCloseOf(devSessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof devSessionId !== 'string' || devSessionId === '') return null;
+    const pending = this.#pendingPersistentSeals.get(devSessionId);
+    if (pending === undefined || !this.#scopeAllowsPendingProject(resolved, pending)) return null;
+    return Object.freeze({
+      runtimeSessionId: pending.runtimeSessionId,
+      projectKey: pending.projectKey,
+      devSessionId: pending.devSessionId,
+      roundId: pending.roundId,
+      generation: pending.generation,
+      requestedAt: pending.at,
+    });
+  }
+
+  /** 持久存储降级状态（供上层感知）；不可用时返回明确的 unavailable 状态。 */
+  persistentStorageStatus() {
+    if (this.#persistent !== null && typeof this.#persistent?.getStatus === 'function') {
+      return this.#persistent.getStatus();
+    }
+    return Object.freeze({
+      status: 'unavailable',
+      degraded: false,
+      writable: false,
+      reason: 'persistent-status-unavailable',
+      message: null,
+      sequence: null,
+      journalTailUncommitted: false,
+    });
+  }
+
+  #scopeAllowsPendingProject(scope, pending) {
+    if (pending === null || typeof pending !== 'object') return false;
+    if (typeof pending.projectKey !== 'string' || pending.projectKey.trim() === '') return false;
+    if (scope !== null && typeof scope === 'object' && scope.level === 'global') return true;
+    return scope !== null && typeof scope === 'object'
+      && scope.level === 'project' && scope.projectKey === pending.projectKey;
   }
 
   /**
@@ -618,17 +662,40 @@ export class SerialLogService {
     });
   }
 
-  #sealPersistentRound(runtimeSessionId, { actor, agent, kind, clientId, at, reason = 'closed', fallbackMeta = null } = {}) {
+  #sealPersistentRound(runtimeSessionId, {
+    actor,
+    agent,
+    kind,
+    clientId,
+    at,
+    reason = 'closed',
+    fallbackMeta = null,
+    target = null,
+    expectedGeneration = undefined,
+  } = {}) {
     const mapping = this.#persistentRoundByRuntime.get(runtimeSessionId);
-    if (mapping === undefined) return null;
+    const identity = target ?? (mapping === undefined
+      ? null
+      : {
+        runtimeSessionId,
+        projectKey: mapping.projectKey ?? fallbackMeta?.projectKey ?? null,
+        devSessionId: mapping.devSessionId,
+        roundId: mapping.roundId,
+        generation: mapping.generation,
+      });
+    if (identity === null) return null;
     const fallbackActor = fallbackMeta?.origin === 'ai' ? 'agent' : 'human';
     const resolvedActor = actor === 'agent' || actor === 'human' ? actor : fallbackActor;
     let result;
     try {
       result = this.#persistent.endRound({
-        devSessionId: mapping.devSessionId,
-        roundId: mapping.roundId,
+        devSessionId: identity.devSessionId,
+        roundId: identity.roundId,
         runtimeSessionId,
+        // 补封轮必须钉住原连接代次；迟到/重开后的新轮代次若已推进会被 store 拒绝。
+        ...Number.isInteger(expectedGeneration)
+          ? { expectedGeneration }
+          : {},
         actor: resolvedActor,
         agent: agent ?? fallbackMeta?.agent ?? null,
         kind: kind ?? (resolvedActor === 'agent' ? 'tool' : 'panel'),
@@ -637,12 +704,22 @@ export class SerialLogService {
         at,
       });
     } catch (error) {
-      // 落盘失败：保留 runtime → 轮次映射，等 close 重试补封轮，绝不丢归属。
+      // 落盘失败：保留 runtime → 轮次映射与待办，等公开 close 重试补封轮，绝不丢归属。
       throw error;
     }
-    if (result?.ok === true || result?.reason === 'not-active' || result?.reason === 'not-found') {
-      this.#persistentRoundByRuntime.delete(runtimeSessionId);
-      this.#pendingPersistentSeals.delete(runtimeSessionId);
+    const pending = this.#pendingPersistentSeals.get(runtimeSessionId);
+    const mappingMatches = mapping !== undefined
+      && mapping.roundId === identity.roundId
+      && mapping.devSessionId === identity.devSessionId;
+    if (result?.ok === true) {
+      if (mappingMatches) this.#persistentRoundByRuntime.delete(runtimeSessionId);
+      if (pending !== undefined
+        && pending.roundId === identity.roundId
+        && pending.devSessionId === identity.devSessionId) {
+        this.#pendingPersistentSeals.delete(runtimeSessionId);
+      }
+    } else if (pending === undefined && (result?.reason === 'not-active' || result?.reason === 'not-found')) {
+      if (mappingMatches) this.#persistentRoundByRuntime.delete(runtimeSessionId);
     }
     return result;
   }
@@ -650,30 +727,43 @@ export class SerialLogService {
   #wrapPersistentCloseError(error) {
     if (error instanceof SerialSessionError) return error;
     const reason = error instanceof PersistentSessionError ? error.code : 'session/persistent-save-failed';
+    const degraded = error instanceof PersistentSessionError && error.details?.degraded === true;
     return new SerialSessionError(
       'session/close-failed',
-      '硬件已关闭并完成收尾，但持久轮次摘要写入失败；可调用 close 重试封轮',
-      { reason, cause: error instanceof Error ? error.message : String(error) },
+      degraded
+        ? '硬件已关闭并完成收尾，但持久会话存储已降级；原件已保留，修复存储后重启并重试 close'
+        : '硬件已关闭并完成收尾，但持久轮次摘要写入失败；可调用 close 重试封轮',
+      {
+        reason,
+        cause: error instanceof Error ? error.message : String(error),
+        ...degraded ? { degraded: true, storageReason: error.details?.reason ?? null } : {},
+      },
     );
   }
 
-  #retryPendingPersistentSeal(sessionId) {
-    const pending = this.#pendingPersistentSeals.get(sessionId);
+  #retryPendingPersistentSeal(sessionId, pending) {
     if (pending === undefined) return false;
     try {
       const result = this.#sealPersistentRound(sessionId, {
         ...pending.closeMeta,
         at: pending.at,
         reason: 'closed',
-        fallbackMeta: pending.fallbackMeta,
+        fallbackMeta: pending.fallbackMeta ?? null,
+        target: {
+          runtimeSessionId: sessionId,
+          projectKey: pending.projectKey,
+          devSessionId: pending.devSessionId,
+          roundId: pending.roundId,
+          generation: pending.generation,
+        },
+        expectedGeneration: pending.generation,
       });
-      if (result === null) {
-        // 映射已在别处清理：没有可补的轮次，但待恢复记录必须清掉以免卡死后续 close。
+      if (result?.ok === true) {
+        // 只有持久封轮成功才清待办；失败/not-active 均保留待办，绝不伪造完成。
         this.#pendingPersistentSeals.delete(sessionId);
-        return false;
+        return true;
       }
-      this.#pendingPersistentSeals.delete(sessionId);
-      return true;
+      return false;
     } catch (error) {
       throw this.#wrapPersistentCloseError(error);
     }
@@ -684,7 +774,7 @@ export class SerialLogService {
     if (mapping === undefined) return;
     if (typeof frame?.state !== 'string' || frame.state === '') return;
     try {
-      this.#persistent.onRuntimeState({
+      const result = this.#persistent.onRuntimeState({
         runtimeSessionId,
         roundId: mapping.roundId,
         state: frame.state,
@@ -692,6 +782,12 @@ export class SerialLogService {
         at: this.#now(),
         detail: frame.code ?? null,
       });
+      if (result?.accepted === true && Number.isInteger(result.generation)) {
+        const current = this.#persistentRoundByRuntime.get(runtimeSessionId);
+        if (current !== undefined && current.roundId === mapping.roundId) {
+          current.generation = result.generation;
+        }
+      }
     } catch {
       // 持久摘要记账失败不阻断会话状态主流程。
     }
@@ -2150,6 +2246,15 @@ export class SerialLogService {
         this.#detachLineTap(sessionId);
         // 打开失败：写入器要收尾，否则它会留在活动表里、永远挡着清理。
         await this.#archive.close(sessionId);
+        // 持久降级等打开后失败也必须释放已经打开的硬件（硬件生命周期不依赖持久成功）。
+        const failedState = typeof session.getState === 'function' ? session.getState() : null;
+        if (failedState !== null && failedState !== 'disconnected' && typeof session.close === 'function') {
+          try {
+            await session.close();
+          } catch {
+            // 失败打开收尾尽力释放硬件，不覆盖原始错误。
+          }
+        }
         // 失败打开也要给事件面一个终点：树只按 E7 删行，少了这一帧，失败会话的
         // opening/error 投影会在树上留一行红点残影，而注册表已删、sessions.close 也找不到它。
         this.#publish('session.closed', closedData);
@@ -2648,6 +2753,14 @@ export class SerialLogService {
       this.#announceError(sessionId, error);
       this.#endClosing(sessionId);
       this.#registry.remove(sessionId);
+      const sshFailedState = typeof session.getState === 'function' ? session.getState() : null;
+      if (sshFailedState !== null && sshFailedState !== 'disconnected' && typeof session.close === 'function') {
+        try {
+          await session.close();
+        } catch {
+          // 持久降级等打开失败时仍须释放 SSH 硬件，不覆盖原始错误。
+        }
+      }
       await this.#archive.close(sessionId);
       throw error;
     }
@@ -2996,7 +3109,11 @@ export class SerialLogService {
   async #closeOnce(sessionId, scope, closeMeta = {}) {
     const entry = this.#registry.get(sessionId, { scope });
     if (entry === null) {
-      return this.#retryPendingPersistentSeal(sessionId) ? true : false;
+      const pending = this.#pendingPersistentSeals.get(sessionId);
+      if (pending === undefined) return false;
+      // 按原可信项目复核调用作用域：跨项目与不存在同形，拒绝且零改动。
+      if (!this.#scopeAllowsPendingProject(scope, pending)) return false;
+      return this.#retryPendingPersistentSeal(sessionId, pending);
     }
     // G4：debug Channel 的业务清理（断点/trace 台账/session.close）在 debug-tool-service；
     // 公开 sessions.close / SerialLogService.close 不得直接关掉 DebugSession 绕过清理并留 busy 脏状态。
@@ -3051,6 +3168,37 @@ export class SerialLogService {
     // 关闭只释放对应连接并封对应轮次：摘要卡保留；迟到旧 close 由映射/runtime/roundId 拒绝。
     // 硬件生命周期收尾（注销、解绑、事件、closing）无条件执行：持久摘要落盘失败绝不跳过清理，
     // 映射保留并记入待恢复表，再次 close 只补封轮，不重复关硬件，也不重复发 closed 事件。
+    const mappingForClose = this.#persistentRoundByRuntime.get(sessionId);
+    let closeGeneration = Number.isInteger(mappingForClose?.generation)
+      ? mappingForClose.generation
+      : (Number.isInteger(entry.generation) ? entry.generation : 0);
+    if (mappingForClose !== undefined
+      && typeof this.#persistent?.getRoundContext === 'function') {
+      try {
+        const roundContext = this.#persistent.getRoundContext(
+          mappingForClose.devSessionId,
+          mappingForClose.roundId,
+          { scope: GLOBAL_SCOPE },
+        );
+        if (roundContext?.round !== null && Number.isInteger(roundContext?.round?.generation)) {
+          closeGeneration = roundContext.round.generation;
+        }
+      } catch {
+        // 读取当前轮代次失败时沿用映射/注册表权威代次，不阻断硬件关闭。
+      }
+    }
+    const trustedProjectKey = typeof mappingForClose?.projectKey === 'string' && mappingForClose.projectKey !== ''
+      ? mappingForClose.projectKey
+      : (typeof entry.meta?.projectKey === 'string' && entry.meta.projectKey !== '' ? entry.meta.projectKey : null);
+    const closeTarget = mappingForClose === undefined
+      ? null
+      : {
+        runtimeSessionId: sessionId,
+        projectKey: trustedProjectKey,
+        devSessionId: mappingForClose.devSessionId,
+        roundId: mappingForClose.roundId,
+        generation: closeGeneration,
+      };
     let persistentError = null;
     try {
       this.#sealPersistentRound(sessionId, {
@@ -3058,15 +3206,24 @@ export class SerialLogService {
         at: closedAt,
         reason: 'closed',
         fallbackMeta: entry.meta ?? null,
+        target: closeTarget,
       });
-      this.#pendingPersistentSeals.delete(sessionId);
+      const existingPending = this.#pendingPersistentSeals.get(sessionId);
+      if (existingPending !== undefined && closeTarget !== null
+        && existingPending.roundId === closeTarget.roundId
+        && existingPending.devSessionId === closeTarget.devSessionId) {
+        this.#pendingPersistentSeals.delete(sessionId);
+      }
     } catch (error) {
       persistentError = error;
-      this.#pendingPersistentSeals.set(sessionId, {
-        closeMeta: { ...closeMeta },
-        at: closedAt,
-        fallbackMeta: entry.meta ?? null,
-      });
+      if (closeTarget !== null) {
+        this.#pendingPersistentSeals.set(sessionId, {
+          ...closeTarget,
+          closeMeta: { ...closeMeta },
+          at: closedAt,
+          fallbackMeta: entry.meta ?? null,
+        });
+      }
     } finally {
       this.#registry.remove(sessionId);
       this.#detachLineTap(sessionId);

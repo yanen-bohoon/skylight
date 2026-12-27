@@ -41,6 +41,7 @@ class FakeTransport {
   constructor() {
     this.opened = false;
     this.closed = false;
+    this.closeCalls = 0;
     this.dataListener = null;
     this.errorListener = null;
     this.closeListener = null;
@@ -48,7 +49,7 @@ class FakeTransport {
   }
 
   async open() { this.opened = true; }
-  async close() { this.closed = true; this.closeListener?.(); }
+  async close() { this.closeCalls += 1; this.closed = true; this.closeListener?.(); }
   onData(listener) { this.dataListener = listener; return () => { this.dataListener = null; }; }
   onError(listener) { this.errorListener = listener; return () => { this.errorListener = null; }; }
   onClose(listener) { this.closeListener = listener; return () => { this.closeListener = null; }; }
@@ -1353,11 +1354,42 @@ function instrumentedFileSystem(state = {}) {
     tempUnlinks: 0,
     journalWrites: 0,
     snapshotTemps: 0,
+    snapshotReads: 0,
+    journalReads: 0,
+    tempReads: 0,
+    journalUnlinks: 0,
   };
   const fdPaths = new Map();
   const fs = {
     existsSync: (target) => nodeFs.existsSync(target),
-    readFileSync: (...args) => nodeFs.readFileSync(...args),
+    readFileSync(target, ...args) {
+      const name = String(target);
+      if (state.snapshotPath !== undefined && target === state.snapshotPath) {
+        counts.snapshotReads += 1;
+        if (state.failReadSnapshot === true) {
+          const error = new Error('injected EIO on snapshot read');
+          error.code = 'EIO';
+          throw error;
+        }
+      }
+      if (state.journalPath !== undefined && target === state.journalPath) {
+        counts.journalReads += 1;
+        if (state.failReadJournal === true) {
+          const error = new Error('injected EIO on journal read');
+          error.code = 'EIO';
+          throw error;
+        }
+      }
+      if (name.includes('.tmp-')) {
+        counts.tempReads += 1;
+        if (state.failReadTemp === true) {
+          const error = new Error('injected EIO on temp verify read');
+          error.code = 'EIO';
+          throw error;
+        }
+      }
+      return nodeFs.readFileSync(target, ...args);
+    },
     mkdirSync: (...args) => nodeFs.mkdirSync(...args),
     openSync(target, flags, mode) {
       if (state.failJournalOpen === true && String(target).endsWith('.journal')) {
@@ -1397,6 +1429,7 @@ function instrumentedFileSystem(state = {}) {
     },
     unlinkSync(target) {
       if (state.targetPath !== undefined && target === state.targetPath) counts.targetUnlinks += 1;
+      else if (state.journalPath !== undefined && target === state.journalPath) counts.journalUnlinks += 1;
       else counts.tempUnlinks += 1;
       return nodeFs.unlinkSync(target);
     },
@@ -1955,4 +1988,599 @@ test('DOT-004 跨对象主题归属：SSH 跨主机/账号负例零触碰/零改
   assert.equal(harness.service.listSessions({ scope: GLOBAL }).length, sessionsBefore, '注册表零新增');
   assert.equal(JSON.stringify(harness.service.listPersistentSessions({ scope: GLOBAL })), cardsBefore, '持久卡/轮次/主题零改动');
   assert.equal(store.getSummary(topicId, { scope: GLOBAL }).roundCount, 0);
+});
+
+
+/* ───────────────────────── 第 2 轮 DOT 回归测试 ───────────────────────── */
+
+function seedRoundsOnStore(filePath, { rounds = 2, nowStart = 10_000 } = {}) {
+  let tick = nowStart;
+  const now = () => (tick += 1);
+  const store = new PersistentSessionStore({ filePath, now });
+  const roundIds = [];
+  let devSessionId = null;
+  for (let index = 0; index < rounds; index += 1) {
+    const opened = store.openRound({
+      projectKey: PROJECT_A,
+      objectKey: `serial:stable:${BOARD_A}`,
+      role: 'serial',
+      runtimeSessionId: `rt-r2-${nowStart}-${index}`,
+      channelId: `rt-r2-${nowStart}-${index}:serial`,
+      display: { path: 'COM18', baudRate: 115200, stableId: BOARD_A },
+      operator: { actor: 'agent', kind: 'tool', agent: 'codex' },
+      at: now(),
+    });
+    devSessionId = opened.devSessionId;
+    roundIds.push(opened.roundId);
+    const ended = store.endRound({
+      devSessionId,
+      roundId: opened.roundId,
+      runtimeSessionId: `rt-r2-${nowStart}-${index}`,
+      actor: 'agent',
+      kind: 'tool',
+      agent: 'codex',
+      reason: 'closed',
+      at: now(),
+    });
+    assert.equal(ended.ok, true);
+  }
+  return { store, devSessionId, roundIds, now };
+}
+
+function rawRoundArgs(runtimeSessionId = 'rt-r2-direct') {
+  return {
+    projectKey: PROJECT_A,
+    objectKey: `serial:stable:${BOARD_A}`,
+    role: 'serial',
+    runtimeSessionId,
+    display: { path: 'COM18' },
+    at: 20_000,
+  };
+}
+
+test('DOT-001 R2 降级：注入快照真实读错保留全部原件、禁写禁压缩、恢复重启历史不丢不重', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const { store: seeded, devSessionId, roundIds } = seedRoundsOnStore(filePath, { rounds: 2, nowStart: 11_000 });
+  seeded.compact();
+  // compact 后再追加一轮，让快照与增量日志同时存在。
+  const extra = seeded.openRound({
+    projectKey: PROJECT_A,
+    objectKey: `serial:stable:${BOARD_A}`,
+    role: 'serial',
+    runtimeSessionId: 'rt-r2-extra',
+    display: { path: 'COM18' },
+    at: 11_100,
+  });
+  seeded.endRound({
+    devSessionId: extra.devSessionId,
+    roundId: extra.roundId,
+    runtimeSessionId: 'rt-r2-extra',
+    actor: 'agent', kind: 'tool', agent: 'codex', reason: 'closed', at: 11_101,
+  });
+  const allRoundIds = [...roundIds, extra.roundId];
+  const journalPath = `${filePath}.journal`;
+  const snapshotBefore = nodeFs.readFileSync(filePath);
+  const journalBefore = nodeFs.readFileSync(journalPath);
+
+  const disk = instrumentedFileSystem({ snapshotPath: filePath, journalPath });
+  disk.state.failReadSnapshot = true;
+  const degraded = new PersistentSessionStore({ filePath, now: () => 11_200, fileSystem: disk.fs });
+  assert.equal(degraded.isDegraded, true, '快照读错必须进入降级状态');
+  assert.equal(degraded.degraded?.reason, 'snapshot-read-failed');
+  const status = degraded.getStatus();
+  assert.equal(status.degraded, true);
+  assert.equal(status.writable, false);
+  assert.equal(status.reason, 'snapshot-read-failed');
+  assert.equal(nodeFs.readFileSync(filePath).equals(snapshotBefore), true, '失败期快照字节不变');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(journalBefore), true, '失败期日志字节不变');
+  assert.equal(disk.counts.renameAttempts, 0, '降级期不得写快照');
+  assert.equal(disk.counts.journalWrites, 0, '降级期不得写日志');
+  assert.equal(disk.counts.targetUnlinks, 0);
+  assert.equal(disk.counts.journalUnlinks, 0);
+  assert.throws(
+    () => degraded.openRound(rawRoundArgs('rt-degraded-open')),
+    (error) => error?.code === 'session/persistent-degraded' && error?.details?.degraded === true,
+  );
+  assert.throws(
+    () => degraded.compact(),
+    (error) => error?.code === 'session/persistent-degraded',
+  );
+  assert.equal(nodeFs.readFileSync(filePath).equals(snapshotBefore), true, '拒绝写入后快照仍不变');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(journalBefore), true, '拒绝写入后日志仍不变');
+  assert.equal(disk.counts.renameAttempts, 0);
+  assert.equal(disk.counts.journalWrites, 0);
+  assert.equal(disk.counts.journalUnlinks, 0);
+
+  const recovered = new PersistentSessionStore({ filePath, now: () => 11_300 });
+  assert.equal(recovered.isDegraded, false);
+  const rounds = recovered.getRoundsPage(devSessionId, { scope: GLOBAL, offset: 0, limit: 20 });
+  assert.deepEqual(rounds.rounds.map((round) => round.roundId).reverse(), allRoundIds, '恢复后已提交历史不丢');
+  assert.equal(new Set(rounds.rounds.map((round) => round.roundId)).size, allRoundIds.length, '恢复后轮次不重复');
+  assert.equal(rounds.rounds.every((round) => round.state === 'closed'), true);
+});
+
+test('DOT-001 R2 降级：注入日志真实读错保留全部原件、禁写禁压缩、恢复重启历史不丢不重', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const { store: seeded, devSessionId, roundIds } = seedRoundsOnStore(filePath, { rounds: 2, nowStart: 12_000 });
+  seeded.compact();
+  const extra = seeded.openRound({
+    projectKey: PROJECT_A,
+    objectKey: `serial:stable:${BOARD_A}`,
+    role: 'serial',
+    runtimeSessionId: 'rt-r2-journal-extra',
+    display: { path: 'COM18' },
+    at: 12_100,
+  });
+  seeded.endRound({
+    devSessionId: extra.devSessionId,
+    roundId: extra.roundId,
+    runtimeSessionId: 'rt-r2-journal-extra',
+    actor: 'agent', kind: 'tool', agent: 'codex', reason: 'closed', at: 12_101,
+  });
+  const allRoundIds = [...roundIds, extra.roundId];
+  const journalPath = `${filePath}.journal`;
+  const snapshotBefore = nodeFs.readFileSync(filePath);
+  const journalBefore = nodeFs.readFileSync(journalPath);
+
+  const disk = instrumentedFileSystem({ snapshotPath: filePath, journalPath });
+  disk.state.failReadJournal = true;
+  const degraded = new PersistentSessionStore({ filePath, now: () => 12_200, fileSystem: disk.fs });
+  assert.equal(degraded.isDegraded, true);
+  assert.equal(degraded.degraded?.reason, 'journal-read-failed');
+  assert.equal(degraded.getStatus().writable, false);
+  assert.equal(nodeFs.readFileSync(filePath).equals(snapshotBefore), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(journalBefore), true);
+  assert.equal(disk.counts.renameAttempts, 0);
+  assert.equal(disk.counts.journalWrites, 0);
+  assert.equal(disk.counts.journalUnlinks, 0);
+  assert.throws(
+    () => degraded.openRound(rawRoundArgs('rt-degraded-journal')),
+    (error) => error?.code === 'session/persistent-degraded',
+  );
+  assert.throws(() => degraded.compact(), (error) => error?.code === 'session/persistent-degraded');
+  assert.equal(nodeFs.readFileSync(filePath).equals(snapshotBefore), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(journalBefore), true);
+  assert.equal(disk.counts.renameAttempts, 0);
+  assert.equal(disk.counts.journalWrites, 0);
+
+  const recovered = new PersistentSessionStore({ filePath, now: () => 12_300 });
+  assert.equal(recovered.isDegraded, false);
+  const rounds = recovered.getRoundsPage(devSessionId, { scope: GLOBAL, offset: 0, limit: 20 });
+  assert.deepEqual(rounds.rounds.map((round) => round.roundId).reverse(), allRoundIds);
+  assert.equal(new Set(rounds.rounds.map((round) => round.roundId)).size, allRoundIds.length);
+});
+
+test('DOT-001 R2 失败保留原件：快照截尾/中段损坏、日志中段损坏、快照缺件均降级禁写，恢复重启不丢不重', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const { store: seeded, devSessionId, roundIds } = seedRoundsOnStore(filePath, { rounds: 2, nowStart: 13_000 });
+  seeded.compact();
+  const extraRoundIds = [];
+  for (let index = 0; index < 2; index += 1) {
+    const extra = seeded.openRound({
+      projectKey: PROJECT_A,
+      objectKey: `serial:stable:${BOARD_A}`,
+      role: 'serial',
+      runtimeSessionId: `rt-r2-corrupt-extra-${index}`,
+      display: { path: 'COM18' },
+      at: 13_100 + (index * 2),
+    });
+    seeded.endRound({
+      devSessionId: extra.devSessionId,
+      roundId: extra.roundId,
+      runtimeSessionId: `rt-r2-corrupt-extra-${index}`,
+      actor: 'agent', kind: 'tool', agent: 'codex', reason: 'closed', at: 13_101 + (index * 2),
+    });
+    extraRoundIds.push(extra.roundId);
+  }
+  const allRoundIds = [...roundIds, ...extraRoundIds];
+  const healthySnapshot = nodeFs.readFileSync(filePath);
+  const healthyJournal = nodeFs.readFileSync(journalPath);
+
+  const assertDegradedReadOnly = (store, bytesSnapshot, bytesJournal, reason) => {
+    assert.equal(store.isDegraded, true);
+    assert.equal(store.degraded?.reason, reason);
+    assert.equal(store.getStatus().writable, false);
+    if (bytesSnapshot === null) {
+      assert.equal(nodeFs.existsSync(filePath), false, `${reason}: 不得重建缺失快照`);
+    } else {
+      assert.equal(nodeFs.readFileSync(filePath).equals(bytesSnapshot), true, `${reason}: 快照字节不变`);
+    }
+    assert.equal(nodeFs.readFileSync(journalPath).equals(bytesJournal), true, `${reason}: 日志字节不变`);
+    assert.throws(
+      () => store.openRound(rawRoundArgs(`rt-${reason}`)),
+      (error) => error?.code === 'session/persistent-degraded',
+    );
+    assert.throws(() => store.compact(), (error) => error?.code === 'session/persistent-degraded');
+    if (bytesSnapshot === null) {
+      assert.equal(nodeFs.existsSync(filePath), false, `${reason}: 拒绝写入后仍不重建快照`);
+    } else {
+      assert.equal(nodeFs.readFileSync(filePath).equals(bytesSnapshot), true);
+    }
+    assert.equal(nodeFs.readFileSync(journalPath).equals(bytesJournal), true);
+  };
+
+  // ① 快照截尾（JSON 不完整）。
+  const truncatedSnapshot = healthySnapshot.subarray(0, Math.max(1, Math.floor(healthySnapshot.length / 2)));
+  writeFileSync(filePath, truncatedSnapshot);
+  assertDegradedReadOnly(
+    new PersistentSessionStore({ filePath, now: () => 13_200 }),
+    truncatedSnapshot,
+    healthyJournal,
+    'snapshot-corrupt',
+  );
+
+  // ② 快照中段损坏（仍是合法 JSON，但历史结构被破坏）。
+  const corruptDoc = JSON.parse(healthySnapshot.toString('utf8'));
+  corruptDoc.sessions[0].rounds = 'not-an-array';
+  const corruptSnapshot = Buffer.from(JSON.stringify(corruptDoc), 'utf8');
+  writeFileSync(filePath, corruptSnapshot);
+  assertDegradedReadOnly(
+    new PersistentSessionStore({ filePath, now: () => 13_300 }),
+    corruptSnapshot,
+    healthyJournal,
+    'snapshot-invalid',
+  );
+
+  // 恢复健康快照后重启：完整历史回来且不重复。
+  writeFileSync(filePath, healthySnapshot);
+  const afterSnapshotRestore = new PersistentSessionStore({ filePath, now: () => 13_400 });
+  assert.equal(afterSnapshotRestore.isDegraded, false);
+  const restoredRounds = afterSnapshotRestore.getRoundsPage(devSessionId, { scope: GLOBAL, offset: 0, limit: 20 });
+  assert.deepEqual(restoredRounds.rounds.map((round) => round.roundId).reverse(), allRoundIds);
+  assert.equal(new Set(restoredRounds.rounds.map((round) => round.roundId)).size, allRoundIds.length);
+
+  // ③ 日志中段损坏：保留快照与损坏日志原件，不得跳过中间坏行继续写入。
+  const journalText = healthyJournal.toString('utf8');
+  const lines = journalText.split('\n').filter((line) => line !== '');
+  assert.equal(lines.length >= 4, true);
+  const corruptedLines = [...lines];
+  corruptedLines[1] = '{"v":1,"seq":2,"t":"end","roundId":"corrupted-middle"'; // 中间行损坏且保留换行
+  const corruptJournal = Buffer.from(`${corruptedLines.join('\n')}\n`, 'utf8');
+  writeFileSync(journalPath, corruptJournal);
+  assertDegradedReadOnly(
+    new PersistentSessionStore({ filePath, now: () => 13_500 }),
+    healthySnapshot,
+    corruptJournal,
+    'journal-corrupt',
+  );
+
+  // ④ 快照缺件但日志存在：不可只凭残余日志初始化，保留日志原件并降级。
+  nodeFs.unlinkSync(filePath);
+  assertDegradedReadOnly(
+    new PersistentSessionStore({ filePath, now: () => 13_600 }),
+    null,
+    corruptJournal,
+    'journal-history-missing',
+  );
+  assert.equal(nodeFs.existsSync(filePath), false);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(corruptJournal), true);
+
+  // 恢复健康快照与健康日志后重启：已提交历史全部回来且不重复。
+  writeFileSync(filePath, healthySnapshot);
+  writeFileSync(journalPath, healthyJournal);
+  const fullyRecovered = new PersistentSessionStore({ filePath, now: () => 13_700 });
+  assert.equal(fullyRecovered.isDegraded, false);
+  const allRounds = fullyRecovered.getRoundsPage(devSessionId, { scope: GLOBAL, offset: 0, limit: 20 });
+  assert.deepEqual(allRounds.rounds.map((round) => round.roundId).reverse(), allRoundIds);
+  assert.equal(new Set(allRounds.rounds.map((round) => round.roundId)).size, allRoundIds.length);
+});
+
+test('DOT-001 R2 bad tail：仅隔离可证未提交坏尾、原件不动；新快照验真失败不退役日志，恢复后重启不丢不重', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const { store: seeded, devSessionId, roundIds } = seedRoundsOnStore(filePath, { rounds: 2, nowStart: 14_000 });
+  assert.equal(seeded.isDegraded, false);
+  // 追加一条没有换行的半截日志（可证未提交坏尾）。
+  nodeFs.appendFileSync(journalPath, '{"v":1,"seq":99,"t":"open","round":');
+  const tailSnapshotBytes = nodeFs.readFileSync(filePath);
+  const tailJournalBytes = nodeFs.readFileSync(journalPath);
+
+  const disk = instrumentedFileSystem({ snapshotPath: filePath, journalPath });
+  const loaded = new PersistentSessionStore({ filePath, now: () => 14_100, fileSystem: disk.fs });
+  assert.equal(loaded.isDegraded, false, '可证未提交坏尾隔离不降级');
+  assert.equal(loaded.getStatus().journalTailUncommitted, true);
+  assert.equal(nodeFs.readFileSync(filePath).equals(tailSnapshotBytes), true, '加载时不得改写快照');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(tailJournalBytes), true, '加载时不得清理坏尾');
+  const beforeTailRounds = loaded.getRoundsPage(devSessionId, { scope: GLOBAL, offset: 0, limit: 20 });
+  assert.deepEqual(beforeTailRounds.rounds.map((round) => round.roundId).reverse(), roundIds);
+
+  // 下次写入前必须先落盘新快照并验真；验真读失败时不得退役日志/不得改写原件。
+  disk.state.failReadTemp = true;
+  assert.throws(
+    () => loaded.openRound(rawRoundArgs('rt-r2-tail-verify-fail')),
+    (error) => error?.code === 'session/persistent-save-failed',
+  );
+  assert.equal(loaded.isDegraded, true, '新快照验真失败进入降级');
+  assert.equal(loaded.degraded?.reason, 'snapshot-verify-failed');
+  assert.equal(nodeFs.readFileSync(filePath).equals(tailSnapshotBytes), true, '验真失败时旧快照字节不变');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(tailJournalBytes), true, '验真失败时日志（含坏尾）字节不变');
+  assert.equal(disk.counts.journalUnlinks, 0);
+  assert.equal(disk.counts.targetUnlinks, 0);
+  assert.equal(disk.counts.renameAttempts, 0, '验真在 rename 之前失败');
+
+  // 恢复后重启：先隔离坏尾继续写新轮，新快照验真通过后才退役旧日志；最终重启历史不丢不重。
+  const recovered = new PersistentSessionStore({ filePath, now: () => 14_200 });
+  assert.equal(recovered.isDegraded, false);
+  assert.equal(recovered.getStatus().journalTailUncommitted, true);
+  assert.equal(nodeFs.existsSync(journalPath), true);
+  const third = recovered.openRound(rawRoundArgs('rt-r2-tail-new'));
+  recovered.endRound({
+    devSessionId: third.devSessionId,
+    roundId: third.roundId,
+    runtimeSessionId: 'rt-r2-tail-new',
+    actor: 'human', kind: 'panel', reason: 'closed', at: 14_201,
+  });
+  const afterWriteSnapshot = JSON.parse(nodeFs.readFileSync(filePath, 'utf8'));
+  assert.equal(afterWriteSnapshot.seq >= 4, true, '写前已把已提交历史持久进新快照');
+  assert.equal(afterWriteSnapshot.sessions[0].rounds.length, 2, '新快照覆盖原 journal 已提交的两轮');
+
+  const final = new PersistentSessionStore({ filePath, now: () => 14_300 });
+  const finalRounds = final.getRoundsPage(devSessionId, { scope: GLOBAL, offset: 0, limit: 20 });
+  assert.deepEqual(
+    finalRounds.rounds.map((round) => round.roundId).reverse(),
+    [...roundIds, third.roundId],
+  );
+  assert.equal(new Set(finalRounds.rounds.map((round) => round.roundId)).size, 3, '重启后不丢不重');
+  assert.equal(finalRounds.rounds.every((round) => round.state === 'closed'), true);
+});
+
+test('DOT-001 R2 降级仍释放硬件：持久存储降级导致打开失败时串口传输必须关闭', async (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  nodeFs.mkdirSync(join(root, 'logs'), { recursive: true });
+  writeFileSync(filePath, '{"version":2, "seq": 4, "sessions": [');
+  const corrupted = nodeFs.readFileSync(filePath);
+  const store = new PersistentSessionStore({ filePath, now: () => 15_000 });
+  assert.equal(store.isDegraded, true);
+  const harness = createHarness({
+    root,
+    store,
+    withArchive: false,
+    ports: [{ path: 'COM18', pnpId: BOARD_A }],
+  });
+  t.after(() => harness.service.dispose());
+  await assert.rejects(
+    () => openSerial(harness.service, { projectKey: PROJECT_A }),
+    (error) => error?.code === 'session/validation-failed' || error?.code === 'session/open-failed',
+  );
+  assert.equal(harness.transports.length, 1);
+  assert.equal(harness.transports[0].closed, true, '持久降级导致打开失败时仍须释放已打开的硬件');
+  assert.equal(harness.transports[0].closeCalls >= 1, true);
+  assert.deepEqual(harness.service.listSessions({ scope: GLOBAL }), []);
+  assert.equal(nodeFs.readFileSync(filePath).equals(corrupted), true, '降级期不得覆盖损坏原件');
+});
+
+function wrapStoreWithFailOnce(base, control) {
+  return new Proxy(base, {
+    get(target, prop, receiver) {
+      if (prop === 'endRound') {
+        return (...args) => {
+          control.endRoundCalls += 1;
+          if (control.failEndRoundOnce === true) {
+            control.failEndRoundOnce = false;
+            throw new PersistentSessionError(
+              control.failCode ?? 'session/persistent-save-failed',
+              'injected endRound failure',
+              { cause: 'injected' },
+            );
+          }
+          return target.endRound(...args);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function createPendingCloseFixture(t, { projectKey = PROJECT_A } = {}) {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  let tick = 16_000;
+  const now = () => (tick += 1);
+  const base = new PersistentSessionStore({ filePath, now });
+  const control = { failEndRoundOnce: true, endRoundCalls: 0, failCode: undefined };
+  const store = wrapStoreWithFailOnce(base, control);
+  const harness = createHarness({
+    root,
+    store,
+    now,
+    withArchive: false,
+    ports: [{ path: 'COM18', pnpId: BOARD_A }],
+  });
+  const actions = actionHarness({ services: { sessions: harness.service }, now });
+  const tokenA = actions.tokenForProject(PROJECT_A, 'cli');
+  const tokenB = actions.tokenForProject(PROJECT_B, 'cli');
+  return { root, filePath, base, control, store, harness, actions, tokenA, tokenB, now };
+}
+
+test('DOT-002 R2 公开 sessions.close 待补记项：同项目重试成功、跨项目拒绝不泄露、硬件只关一次', async (t) => {
+  const fx = createPendingCloseFixture(t);
+  t.after(() => fx.harness.service.dispose());
+  const session = await openSerial(fx.harness.service, { projectKey: PROJECT_A });
+  const runtimeId = session.getInfo().id;
+  assert.equal(fx.harness.transports.length, 1);
+  const cardBefore = fx.harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = cardBefore.devSessionId;
+  const roundId = cardBefore.activeRoundId;
+  const generation = cardBefore.generation;
+
+  const first = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.equal(first.ok, false);
+  assert.equal(first.error.code, 'session/close-failed');
+  assert.equal(fx.harness.transports[0].closeCalls, 1, '首次关闭硬件只关一次');
+  assert.deepEqual(fx.harness.service.listSessions({ scope: GLOBAL }), []);
+  assert.deepEqual(fx.harness.service.closingSessionIds, []);
+  assert.equal(fx.control.endRoundCalls, 1);
+
+  const pendingA = fx.harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_A) });
+  assert.equal(pendingA !== null, true, '同项目可见待补记项');
+  assert.equal(pendingA.projectKey, PROJECT_A);
+  assert.equal(pendingA.runtimeSessionId, runtimeId);
+  assert.equal(pendingA.devSessionId, devSessionId);
+  assert.equal(pendingA.roundId, roundId);
+  assert.equal(pendingA.generation, generation);
+  assert.equal(fx.harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_B) }), null, '跨项目查询不泄露');
+  assert.equal(fx.base.getSummary(devSessionId, { scope: GLOBAL }).activeRounds.length, 1, '待补记项保持活跃轮');
+
+  const cross = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenB });
+  assert.deepEqual(cross, {
+    ok: false,
+    error: { code: 'session/not-found', message: `No active session ${runtimeId}` },
+  }, '跨项目与不存在同形，不泄露待补记项');
+  const crossText = JSON.stringify(cross);
+  assert.equal(crossText.includes(PROJECT_A), false);
+  assert.equal(crossText.includes(roundId), false);
+  assert.equal(crossText.includes(devSessionId), false);
+  assert.equal(fx.control.endRoundCalls, 1, '跨项目拒绝不得触发补封轮');
+  assert.equal(fx.base.getSummary(devSessionId, { scope: GLOBAL }).activeRounds.length, 1);
+  assert.equal(fx.harness.transports[0].closeCalls, 1);
+  assert.equal(fx.harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_A) }) !== null, true);
+
+  const missing = await fx.actions.call('sessions.close', { devSessionId: 'serial-log-404' }, { token: fx.tokenA });
+  assert.equal(cross.error.code, missing.error.code, '跨项目错误码与随机不存在一致');
+  assert.equal(missing.error.message, 'No active session serial-log-404');
+  assert.deepEqual(Object.keys(cross), Object.keys(missing), '跨项目错误形状与随机不存在一致');
+
+  const retried = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.deepEqual(retried, { ok: true, value: { sessionId: runtimeId, closed: true } });
+  assert.equal(fx.control.endRoundCalls, 2, '同项目重试只补封轮一次');
+  assert.equal(fx.harness.transports[0].closeCalls, 1, '重试不重复关硬件');
+  assert.equal(fx.harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_A) }), null);
+  const summary = fx.base.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(summary.roundCount, 1, '重试不新增轮次');
+  assert.equal(summary.activeRounds.length, 0);
+  assert.equal(summary.latest.state, 'closed');
+  const events = fx.base.getRoundContext(devSessionId, roundId, { scope: GLOBAL }).round.events;
+  assert.equal(events.filter((event) => event.kind === 'closed').length, 1, '只产生一条 closed 事件');
+
+  const again = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.deepEqual(again, {
+    ok: false,
+    error: { code: 'session/not-found', message: `No active session ${runtimeId}` },
+  });
+  assert.equal(fx.control.endRoundCalls, 2);
+  assert.equal(fx.harness.transports[0].closeCalls, 1);
+});
+
+test('DOT-002 R2 并发重复补封轮：不重复封轮/不重复关硬件', async (t) => {
+  const fx = createPendingCloseFixture(t);
+  t.after(() => fx.harness.service.dispose());
+  const session = await openSerial(fx.harness.service, { projectKey: PROJECT_A });
+  const runtimeId = session.getInfo().id;
+  const card = fx.harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const oldRoundId = card.activeRoundId;
+  const failed = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.equal(failed.ok, false);
+  assert.equal(fx.harness.transports[0].closeCalls, 1);
+
+  const results = await Promise.all(Array.from({ length: 8 }, () => (
+    fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA })
+  )));
+  const successes = results.filter((result) => result.ok === true);
+  const notFounds = results.filter((result) => result.ok === false
+    && result.error?.code === 'session/not-found'
+    && result.error?.message === `No active session ${runtimeId}`);
+  assert.equal(successes.length >= 1, true, '并发重复至少一次成功补封轮');
+  assert.equal(successes.length + notFounds.length, results.length, '其余重复只能幂等 not-found');
+  assert.equal(fx.control.endRoundCalls, 2, '并发重复只调用一次补封轮');
+  assert.equal(fx.harness.transports[0].closeCalls, 1, '并发重复不重复关硬件');
+  const summary = fx.base.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(summary.roundCount, 1);
+  assert.equal(summary.activeRounds.length, 0);
+  const events = fx.base.getRoundContext(devSessionId, oldRoundId, { scope: GLOBAL }).round.events;
+  assert.equal(events.filter((event) => event.kind === 'closed').length, 1);
+});
+
+test('DOT-002 R2 重开（新轮）后迟到关闭：只补封原轮，不关闭新轮硬件也不污染新轮', async (t) => {
+  const fx = createPendingCloseFixture(t);
+  t.after(() => fx.harness.service.dispose());
+  const session = await openSerial(fx.harness.service, { projectKey: PROJECT_A });
+  const runtimeId = session.getInfo().id;
+  const card = fx.harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const oldRoundId = card.activeRoundId;
+  const failed = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.equal(failed.ok, false);
+  assert.equal(fx.harness.transports[0].closeCalls, 1);
+
+  // 旧轮待补记尚未完成时直接重开（新轮），随后旧 runtimeSessionId 的迟到关闭只能补封原轮。
+  const secondSession = await openSerial(fx.harness.service, { projectKey: PROJECT_A, channel: 'tool', agent: 'codex' });
+  const newRuntimeId = secondSession.getInfo().id;
+  assert.notEqual(newRuntimeId, runtimeId);
+  assert.equal(fx.harness.transports.length, 2);
+  const beforeLate = fx.base.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(beforeLate.roundCount, 2);
+  assert.equal(beforeLate.activeRounds.length, 2, '旧轮仍未完成且新轮活跃');
+  const newRoundId = beforeLate.latestRoundId;
+  assert.notEqual(newRoundId, oldRoundId);
+
+  const lateOld = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.deepEqual(lateOld, { ok: true, value: { sessionId: runtimeId, closed: true } });
+  const afterLate = fx.base.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(afterLate.roundCount, 2);
+  assert.equal(afterLate.activeRounds.length, 1, '新轮不被旧轮迟到关闭污染');
+  assert.equal(afterLate.activeRoundId, newRoundId);
+  assert.equal(fx.base.getRoundContext(devSessionId, oldRoundId, { scope: GLOBAL }).round.state, 'closed');
+  assert.equal(fx.base.getRoundContext(devSessionId, newRoundId, { scope: GLOBAL }).round.state, 'active');
+  assert.equal(fx.harness.transports[1].closed, false, '旧轮补封不得关闭新轮硬件');
+  assert.equal(fx.harness.transports[1].closeCalls, 0);
+  assert.equal(fx.harness.service.listSessions({ scope: GLOBAL }).length, 1);
+
+  const closeNew = await fx.actions.call('sessions.close', { devSessionId: newRuntimeId }, { token: fx.tokenA });
+  assert.deepEqual(closeNew, { ok: true, value: { sessionId: newRuntimeId, closed: true } });
+  assert.equal(fx.harness.transports[1].closeCalls, 1);
+  const finalSummary = fx.base.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(finalSummary.roundCount, 2);
+  assert.equal(finalSummary.activeRounds.length, 0);
+});
+
+test('DOT-002 R2 重启无完成凭据：待补记项不落盘，重启后未完成轮按 interrupted 处理且无 closed 事件', async (t) => {
+  const fx = createPendingCloseFixture(t);
+  const session = await openSerial(fx.harness.service, { projectKey: PROJECT_A });
+  const runtimeId = session.getInfo().id;
+  const card = fx.harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const roundId = card.activeRoundId;
+  const failed = await fx.actions.call('sessions.close', { devSessionId: runtimeId }, { token: fx.tokenA });
+  assert.equal(failed.ok, false);
+  assert.equal(fx.harness.transports[0].closeCalls, 1);
+  assert.equal(fx.harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_A) }) !== null, true);
+
+  // 模拟 Host 重启：进程内待补记凭据丢失，只保留落盘文件。
+  await fx.harness.service.dispose();
+  assert.equal(fx.base.getSummary(devSessionId, { scope: GLOBAL }).activeRounds.length, 1, '失败归档后落盘仍是 active 轮');
+  const restartedStore = new PersistentSessionStore({ filePath: fx.filePath, now: () => 17_000 });
+  assert.equal(restartedStore.isDegraded, false);
+  const summary = restartedStore.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(summary.roundCount, 1);
+  assert.equal(summary.activeRounds.length, 0);
+  assert.equal(summary.latest.state, 'interrupted', '重启无完成凭据按中断处理');
+  assert.equal(summary.latest.closeReason, 'host-restart');
+  const round = restartedStore.getRoundContext(devSessionId, roundId, { scope: GLOBAL }).round;
+  assert.equal(round.events.some((event) => event.kind === 'closed'), false, '不得伪造 completed 凭据');
+  assert.equal(round.events.some((event) => event.kind === 'interrupted' && event.detail === 'host-restart'), true);
+
+  const restartedHarness = createHarness({
+    root: fx.root,
+    store: restartedStore,
+    now: () => 17_100,
+    withArchive: false,
+    ports: [],
+  });
+  t.after(() => restartedHarness.service.dispose());
+  const restartedActions = actionHarness({ services: { sessions: restartedHarness.service } });
+  const restartedTokenA = restartedActions.tokenForProject(PROJECT_A, 'cli');
+  const retryAfterRestart = await restartedActions.call('sessions.close', { devSessionId: runtimeId }, { token: restartedTokenA });
+  assert.deepEqual(retryAfterRestart, {
+    ok: false,
+    error: { code: 'session/not-found', message: `No active session ${runtimeId}` },
+  }, '重启后无待补记凭据，不得把 interrupted 轮补成 closed');
+  assert.equal(restartedStore.getSummary(devSessionId, { scope: GLOBAL }).latest.state, 'interrupted');
 });

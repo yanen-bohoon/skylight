@@ -1109,7 +1109,23 @@ async function runSessionsClose(ctx) {
     return failure('session/close-failed', '会话服务不可用');
   }
   const projection = sessionProjection(ctx.services, sessionId, ctx.scope);
-  if (projection === null) return notFound(sessionId);
+  if (projection === null) {
+    // 公开关闭通路也负责补记：会话/硬件已关闭但持久封轮落盘失败时，注册表里已没有投影；
+    // 服务按原可信项目、会话、轮次与连接代次定位待办并复核本次令牌作用域，只幂等补封轮。
+    // 跨项目与不存在都返回同一个 session/not-found，不泄露待办存在性。
+    try {
+      const recovered = await service.close(sessionId, {
+        scope: ctx.scope,
+        actor: ctx.identity?.actor,
+        agent: clientAgent(ctx),
+        kind: ctx.identity?.kind,
+      });
+      if (recovered === true) return ok({ sessionId, closed: true });
+      return notFound(sessionId);
+    } catch (error) {
+      return serviceFailure(error, 'session/close-failed', ERROR_CODE_FAMILIES.session);
+    }
+  }
   // G4：debug Channel 的生命周期由 debug 业务服务统一收尾（断点/trace 清理 + 台账摘除）；
   // 公开 sessions.close 明确拒绝并引导专用 close，绝不直接关 DebugSession 留 busy 脏状态。
   if (projection.sessionType === 'debug') {
@@ -2341,6 +2357,9 @@ function runSessionsList(ctx) {
   const persistentSessions = typeof service?.listPersistentSessions === 'function'
     ? service.listPersistentSessions({ scope: ctx.scope })
     : null;
+  const persistentStorage = typeof service?.persistentStorageStatus === 'function'
+    ? service.persistentStorageStatus()
+    : null;
   if (ctx.params.groupByWorkspace === true) {
     const groups = new Map();
     for (const row of active) {
@@ -2379,6 +2398,7 @@ function runSessionsList(ctx) {
       projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
       sessions: active,
       ...persistentSessions === null ? {} : { persistentSessions },
+      ...persistentStorage === null ? {} : { persistentStorage },
       workspaces: [...groups.values()],
     });
   }
@@ -2387,6 +2407,7 @@ function runSessionsList(ctx) {
     projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
     sessions: withActive(service, ctx.scope, sessions),
     ...persistentSessions === null ? {} : { persistentSessions },
+    ...persistentStorage === null ? {} : { persistentStorage },
   });
 }
 
