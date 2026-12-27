@@ -1387,10 +1387,22 @@ test('P4: 故障与写失败——fail-closed、解除故障前核对同实例/�
         assert.equal(documentStore.state.mode, mode, '故障注入解除前先完成三路观测');
         assert.equal(documentStore.state.writes, 1);
 
-        // 同实例读回：只作为观测记录（已知 DeviceClaimStore 写失败缓存缺陷由独立单列项跟踪，
-        // 不把内存缓存读回当作持久化成功证据，也不在本 PR 中修复产品代码）。
-        const sameInstance = await claimStore.get(PROJECT_A, DEVICE_A);
-        if (sameInstance !== null) assert.equal(sameInstance.firstClaimedAt, T0);
+        const readFailure = (error) => error?.code === 'host/internal'
+          && error?.message === '设备认领存储不可用'
+          && error?.details?.reason === 'device-claim-read-failed';
+
+        // 同实例读回：写失败后缓存必须回到持久化存储（PR #22 修复），不得暴露未落盘认领；
+        // partial-write 损坏必须与冷启动一致 fail-closed。
+        if (mode === 'write-throw') {
+          assert.equal(await claimStore.get(PROJECT_A, DEVICE_A), null,
+            '写抛错后同实例读回必须为 null，不得返回未落盘认领');
+        } else {
+          await assert.rejects(
+            claimStore.get(PROJECT_A, DEVICE_A),
+            readFailure,
+            '部分写损坏后同实例读回必须与冷启动一致 fail-closed',
+          );
+        }
 
         // 原始存储：写失败不得留下完整可读的认领文档。
         if (mode === 'write-throw') {
@@ -1408,13 +1420,26 @@ test('P4: 故障与写失败——fail-closed、解除故障前核对同实例/�
         } else {
           await assert.rejects(
             cold.get(PROJECT_A, DEVICE_A),
-            (error) => error?.code === 'host/internal' && error?.details?.reason === 'device-claim-read-failed',
+            readFailure,
             '冷启动读取部分写文档必须 fail-closed',
           );
         }
 
-        // 解除故障后重试：新请求真实执行一次并建立完整持久认领；冷启动可读回首连时间。
+        // 解除故障后重试：partial-write 的损坏原文尚未修复时，必须先按持久化 fail-closed，
+        // 不能凭旧缓存绕过损坏；显式恢复故障前最后成功持久化内容（本例空库 text=null）
+        // 后重试才允许真实执行并建立完整持久认领；冷启动可读回首连时间。
         documentStore.arm('none');
+        if (mode === 'partial-write') {
+          const corruptRetry = await openWith(`${mode}-corrupt-retry`);
+          assert.equal(corruptRetry.ok, false, JSON.stringify(corruptRetry));
+          assert.equal(corruptRetry.error?.code, 'permission_denied', JSON.stringify(corruptRetry));
+          assert.equal(corruptRetry.error?.details?.reason, 'device-claim-read-failed', JSON.stringify(corruptRetry));
+          assert.equal(corruptRetry.executed, false, '损坏原文未修复时重试必须在驱动提交前拒绝执行');
+          assert.deepEqual(host.driver.methods(), ['open'], '损坏原文未修复时重试不得新增驱动执行');
+          assert.equal(host.driver.snapshot().adapterCreations, 1);
+          assert.equal(documentStore.state.writes, 1, '损坏原文未修复时重试不得写入存储');
+          documentStore.state.text = null;
+        }
         const retry = await openWith(`${mode}-retry`);
         assert.equal(retry.ok, true, JSON.stringify(retry));
         assert.deepEqual(host.driver.methods(), ['open', 'open'], '故障恢复重试应真实执行第二次驱动');
