@@ -322,8 +322,8 @@ export async function queryWindowsPnp(interfaceIds, {
 
 function resolveCompositeRecord(candidate, record, errors) {
   const { port, path, pnpId, parsed } = candidate;
-  // 多个互相冲突的父 MAC 视为归属未确认，仅单一定位身份才交给服务层做项目授权判断。
-  const identityMacs = candidate.trustedMacs?.size === 1 ? [...candidate.trustedMacs] : [];
+  // 归属线索初始为空：父子关系矛盾或身份不完整时不得凭父 MAC 放行定位明细。
+  let identityMacs = [];
   const fail = (code, reason, message) => {
     errors.push(structuredError(code, reason, message, { path, interfaceInstanceId: pnpId, identityMacs }));
     return null;
@@ -388,6 +388,9 @@ function resolveCompositeRecord(candidate, record, errors) {
   if (serialInterfaces[0].raw.toUpperCase() !== pnpId.toUpperCase()) {
     return fail('probe-parent-mismatch', 'serial-interface-mismatch', '同父 MI_00 接口与串口枚举接口不一致');
   }
+  // 只有串口接口经父节点同父列表确认确实归属该复合父节点后，才把父 MAC 交给服务层
+  // 做项目授权判断；换板/父子归属矛盾等错误不得凭当前父设备获授权而回显旧接口定位。
+  identityMacs = [parsedParent.suffix.toUpperCase()];
   if (jtagInterfaces.length === 0) {
     return fail('probe-interface-missing', 'jtag-interface-missing', '复合父节点下缺少 MI_02 USB JTAG 接口');
   }
@@ -424,11 +427,7 @@ function addRecordIdentityEvidence(item, record) {
   if (!isPlainObject(record)) return;
   for (const value of [record.parent, record.parentInfo?.instanceId, record.instanceId]) {
     const mac = parentMacOfInstance(value);
-    if (mac !== null) {
-      item.macs.add(mac);
-      // 只有当前存在的 PnP 记录才可作为本项目授权归属依据；未在线记录的残留属性不授信。
-      if (record.exists === true) item.trustedMacs.add(mac);
-    }
+    if (mac !== null) item.macs.add(mac);
   }
 }
 
@@ -464,7 +463,7 @@ export async function resolveWindowsProbePlan({
     const path = textOf(port.path);
     const serialNumber = textOf(port.serialNumber);
     const pnpId = textOf(port.pnpId);
-    const item = { port, path, pnpId, parsed: null, macs: new Set(), trustedMacs: new Set() };
+    const item = { port, path, pnpId, parsed: null, macs: new Set() };
     if (serialNumber !== null && MAC_PATTERN.test(serialNumber)) {
       item.macs.add(serialNumber.toUpperCase());
     }

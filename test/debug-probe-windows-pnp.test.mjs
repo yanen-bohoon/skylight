@@ -1821,3 +1821,70 @@ test('ADV-001: exists!==true PnP records never authorize locator details through
     assertCleanReservation(harness.debugTools, `ADV-001 ${label}`);
   }
 });
+
+test('ADV-001: board-swap parent mismatch redacts stale interface locators on probes and open miss', async (t) => {
+  const oldFragment = '7&0000OLD&0&0000';
+  const oldInterfaceId = `USB\\VID_303A&PID_1001&MI_00\\${oldFragment}`;
+  const authorizer = projectDeviceAuthorizer({
+    [PROJECT]: new Set([`esp32s3:${MAC}`]),
+  });
+  const harness = makeHarness(t, {
+    ports: [makePort({ serialNumber: oldFragment, pnpId: oldInterfaceId })],
+    pnpQuery: async () => [makeRecord({
+      interfaceId: oldInterfaceId,
+      serialInterfaceId: SERIAL_INTERFACE_ID,
+      jtagInterfaceId: JTAG_INTERFACE_ID,
+    })],
+    controlAuthorizer: authorizer,
+  });
+  const staleSecrets = [
+    'COM20',
+    oldInterfaceId,
+    oldFragment,
+    SERIAL_INTERFACE_ID,
+    JTAG_INTERFACE_ID,
+    PARENT_ID,
+  ];
+  const assertRedacted = (entry, label) => {
+    assert.equal(entry?.code, 'probe-parent-mismatch', `${label}: ${JSON.stringify(entry)}`);
+    assert.equal(entry?.reason, 'interface-not-in-parent-bus-relations', label);
+    assert.deepEqual(
+      Object.keys(entry ?? {}).sort(),
+      ['code', 'reason'],
+      `${label}: 换板父子归属矛盾仅保留 code/reason`,
+    );
+    for (const locator of ['path', 'interfaceInstanceId', 'message']) {
+      assert.equal(Object.hasOwn(entry ?? {}, locator), false, `${label}: 不得保留 ${locator}`);
+    }
+  };
+
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.state, 'no-probe');
+  assert.equal(probes.value.enumeration.matched, 0);
+  assert.equal(probes.value.enumeration.unrecognized, 1);
+  assert.equal(probes.value.enumeration.authorized, 0);
+  assert.deepEqual(probes.value.enumeration.unauthorizedProbes, []);
+  assert.equal(probes.value.enumeration.errors.length, 1);
+  assertRedacted(probes.value.enumeration.errors[0], 'probes');
+  const probesBody = JSON.stringify(probes);
+  for (const secret of staleSecrets) {
+    assert.equal(probesBody.includes(secret), false, `probes 换板脱敏不得泄露 ${secret}`);
+  }
+
+  const miss = await harness.call('debug.session', openParams('adv-001-board-swap-open-miss'));
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'permission_denied');
+  assert.equal(miss.error.details?.reason, 'probe-ref-not-found', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.enumerated, 0);
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false);
+  const missErrors = miss.error.details?.enumerationErrors ?? [];
+  assert.equal(missErrors.length, 1);
+  assertRedacted(missErrors[0], 'open-miss');
+  const missBody = JSON.stringify(miss);
+  for (const secret of staleSecrets) {
+    assert.equal(missBody.includes(secret), false, `open 未命中换板脱敏不得泄露 ${secret}`);
+  }
+  assert.equal(harness.created.length, 0, '换板未命中 open 不得构造适配器');
+  assertCleanReservation(harness.debugTools, 'ADV-001 board swap');
+});
