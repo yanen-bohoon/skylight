@@ -407,6 +407,7 @@ export function createDebugToolService({
   const plans = new Map();
   const experiments = new Map();
   const requestCache = new Map();
+  const discoveredProbeIdentities = new Map();
   const generationByTarget = new Map();
   const sourceTraces = new Map();
   let adapterSequence = 0;
@@ -1972,6 +1973,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               serialInterfaceId: composite.serialInterfaceId,
               jtagInterfaceId: composite.jtagInterfaceId,
               containerId: composite.containerId,
+              parentHubPnpId: composite.parentHubPnpId ?? null,
               interfaceSerialNumber: port.serialNumber ?? null,
             }),
           };
@@ -2095,6 +2097,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const parts = enumerationParts(result);
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
+    if (!failed) {
+      // 绑定本次发现的每个已授权探针身份；后续 open 初查与最终提交都必须与此快照一致，
+      // 变化后必须先重新 probes 发现稳定目标才能连接。
+      const discovered = new Map();
+      for (const probe of authorized) {
+        const probeRef = textOf(probe?.probeRef);
+        if (probeRef !== null) discovered.set(probeRef, probeIdentityFieldsOf(probe));
+      }
+      discoveredProbeIdentities.set(scope.projectKey, discovered);
+    }
     const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed && parts.errors.length === 0
       ? offlineTargetOf(scope)
       : null;
@@ -2177,7 +2189,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 没有枚举命中、重复候选、身份无法无损确认、与 deviceRef 不一致或目标不唯一时，
    * 都在 spawn/连接/目标干预前明确拒绝；适配器另行用 adapter serial 选中该探针。
    */
-  async function resolveProbeBinding(ctx, params, scope, target) {
+  async function resolveProbeBinding(ctx, params, scope, target, phase = 'probe-check') {
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
     let result = null;
@@ -2242,6 +2254,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         failure: debugEnvelopeError('permission_denied', `目标 ${target.mac} 对应多个候选探针，目标不唯一`, {
           stage: 'preflight', executed: false,
           details: { reason: 'target-ambiguous', deviceId: target.deviceId, candidates: sameTarget.map((entry) => textOf(entry?.probeRef)) },
+        }),
+      };
+    }
+    const discoveredIdentity = discoveredProbeIdentities.get(scope.projectKey)?.get(probeRef) ?? null;
+    if (discoveredIdentity !== null && probeIdentityChanged(discoveredIdentity, probe)) {
+      return {
+        failure: debugEnvelopeError('permission_denied', `probeRef ${probeRef} 的物理身份自发现后已变化，拒绝连接；请重新发现稳定目标`, {
+          stage: 'authorize', executed: false,
+          details: { reason: 'probe-identity-changed', phase, probeRef },
         }),
       };
     }
@@ -2434,6 +2455,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       parentPnpId: textOf(raw.parentPnpId)?.toUpperCase() ?? null,
       serialInterfaceId: textOf(raw.serialInterfaceId)?.toUpperCase() ?? null,
       jtagInterfaceId: textOf(raw.jtagInterfaceId)?.toUpperCase() ?? null,
+      containerId: textOf(raw.containerId)?.toUpperCase() ?? null,
+      parentHubPnpId: textOf(raw.parentHubPnpId)?.toUpperCase() ?? null,
       stableId: textOf(raw.stableId)?.toUpperCase() ?? null,
     };
   }
@@ -2986,7 +3009,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
-    const probeBinding = await resolveProbeBinding(ctx, params, scope, target);
+    const probeBinding = await resolveProbeBinding(ctx, params, scope, target, 'open-initial');
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
         reason: probeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
@@ -3082,7 +3105,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // 核对设备认领身份与项目令牌活体，再做一次不再有 await 的统一同步校验，然后才提交驱动。
     auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
-    const freshProbeBinding = await resolveProbeBinding(ctx, params, scope, target);
+    const freshProbeBinding = await resolveProbeBinding(ctx, params, scope, target, 'open-final');
     if (freshProbeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', freshProbeBinding.failure.error.code, {
         reason: freshProbeBinding.failure.error.details?.reason ?? 'probe-binding-failed',
@@ -3169,7 +3192,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return debugEnvelopeError('permission_denied', '最终提交前新鲜枚举的探针物理身份已变化，拒绝构造驱动', {
         stage: 'authorize',
         executed: false,
-        details: { reason },
+        details: { reason, phase: 'open-final' },
       });
     }
     probe = finalProbe;
@@ -7365,6 +7388,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     }
     requestCache.clear();
+    discoveredProbeIdentities.clear();
     if (ownsLedger) {
       persistRequestLedger();
       ownsLedger = false;

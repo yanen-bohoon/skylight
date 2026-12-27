@@ -72,11 +72,17 @@ const WINDOWS_PNP_SCRIPT = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$ids = @(ConvertFrom-Json ([string]$env:SKYLIGHT_PNP_INTERFACES))
+$parsedIds = ConvertFrom-Json ([string]$env:SKYLIGHT_PNP_INTERFACES)
+$ids = @()
+if ($null -ne $parsedIds) {
+  if ($parsedIds -is [System.Array]) { $ids = $parsedIds } else { $ids = @($parsedIds) }
+}
 $results = New-Object System.Collections.ArrayList
 foreach ($id in $ids) {
-  $entry = [ordered]@{ instanceId = [string]$id; exists = $false }
-  $props = @(Get-PnpDeviceProperty -InstanceId ([string]$id) -ErrorAction SilentlyContinue)
+  if ($id -is [System.Array]) { throw 'SKYLIGHT_PNP_INTERFACES requires scalar ids' }
+  $idText = [string]$id
+  $entry = [ordered]@{ instanceId = $idText; exists = $false }
+  $props = @(Get-PnpDeviceProperty -InstanceId $idText -ErrorAction SilentlyContinue)
   if ($props.Count -eq 0) { [void]$results.Add($entry); continue }
   $map = @{}
   foreach ($p in $props) { $map[[string]$p.KeyName] = $p.Data }
@@ -271,18 +277,37 @@ function resolveCompositeRecord(candidate, record, errors) {
       serialInterfaceId: pnpId.toUpperCase(),
       jtagInterfaceId: jtagInterfaces[0].raw.toUpperCase(),
       containerId: textOf(parentInfo.containerId),
+      parentHubPnpId: textOf(parentInfo.parent),
     },
   };
+}
+
+function parentMacOfInstance(value) {
+  const parsed = parseUsbInstanceId(value);
+  if (parsed === null || parsed.isInterface
+    || parsed.vendorId !== WINDOWS_ESP32S3_VENDOR_ID
+    || parsed.productId !== WINDOWS_ESP32S3_PRODUCT_ID) return null;
+  return MAC_PATTERN.test(parsed.suffix) ? parsed.suffix.toUpperCase() : null;
+}
+
+function addRecordIdentityEvidence(item, record) {
+  if (!isPlainObject(record)) return;
+  for (const value of [record.parent, record.parentInfo?.instanceId, record.instanceId]) {
+    const mac = parentMacOfInstance(value);
+    if (mac !== null) item.macs.add(mac);
+  }
 }
 
 /**
  * Windows 探针解析计划。
  *
- * - 复合设备（pnpId 带 MI_）必须经 PnP 解析唯一父节点，父序列号严格匹配 MAC 格式，
- *   并确认同父 MI_00/MI_02 唯一；
- * - 已是 MAC 的 `serialNumber`（无 pnpId 或父节点形态 pnpId）按既有直连路径保留；
+ * - Windows 下 ESP32-S3 探针必须带可信的 MI_00 接口级 PnP 身份；即使 `serialNumber`
+ *   恰为合法 MAC，也不跳过父节点与同父 MI_00/MI_02 核验；
+ * - 复合设备必须经 PnP 解析唯一父节点，父序列号严格匹配 MAC 格式，并确认同父
+ *   MI_00/MI_02 唯一；
  * - 任一身份不完整/歧义/父节点不一致/接口缺失只记结构化错误，不产出探针；
- * - 跨候选重复路径或 MAC 一律拒绝（不选第一台匹配）。
+ * - 路径与身份冲突证据在过滤不完整候选之前保留：任一候选（含解析失败的候选）与已解析
+ *   候选同路径或同 MAC 时，拒绝受影响目标；独立无冲突设备仍可解析。
  *
  * @param {{ ports?: Array<object>, queryPnp?: Function }} options
  * @returns {Promise<{ resolved: Array<object>, errors: Array<object>, unrecognized: number, failed: boolean }>}
@@ -293,27 +318,32 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
     && String(port.productId) === WINDOWS_ESP32S3_PRODUCT_ID
     && textOf(port.path) !== null);
   const errors = [];
-  const legacyResolved = [];
+  const prepared = [];
   const compositeCandidates = [];
 
   for (const port of candidates) {
     const path = textOf(port.path);
     const serialNumber = textOf(port.serialNumber);
     const pnpId = textOf(port.pnpId);
+    const item = { port, path, pnpId, parsed: null, macs: new Set() };
+    if (serialNumber !== null && MAC_PATTERN.test(serialNumber)) {
+      item.macs.add(serialNumber.toUpperCase());
+    }
+    prepared.push(item);
     if (pnpId === null) {
-      if (serialNumber !== null && MAC_PATTERN.test(serialNumber)) {
-        legacyResolved.push({ port, path, mac: serialNumber.toUpperCase(), identitySource: 'usb-serial-number', composite: null });
-      } else {
-        errors.push(structuredError(
-          'probe-identity-incomplete',
-          'pnp-interface-id-missing',
-          'Windows 复合设备缺少 PnP 接口实例，无法确认探针身份',
-          { path, interfaceInstanceId: null },
-        ));
-      }
+      errors.push(structuredError(
+        'probe-identity-incomplete',
+        'pnp-interface-id-missing',
+        'Windows 复合设备缺少 PnP 接口实例，无法确认探针身份',
+        { path, interfaceInstanceId: null },
+      ));
       continue;
     }
     const parsed = parseUsbInstanceId(pnpId);
+    item.parsed = parsed;
+    if (parsed !== null && MAC_PATTERN.test(parsed.suffix)) {
+      item.macs.add(parsed.suffix.toUpperCase());
+    }
     if (parsed === null || parsed.vendorId !== WINDOWS_ESP32S3_VENDOR_ID || parsed.productId !== WINDOWS_ESP32S3_PRODUCT_ID) {
       errors.push(structuredError(
         'probe-identity-incomplete',
@@ -324,25 +354,12 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
       continue;
     }
     if (!parsed.isInterface) {
-      if (serialNumber !== null && MAC_PATTERN.test(serialNumber)) {
-        if (parsed.suffix.toUpperCase() !== serialNumber.toUpperCase()) {
-          errors.push(structuredError(
-            'probe-parent-mismatch',
-            'pnp-serial-number-mismatch',
-            'PnP 实例序列号与串口枚举序列号不一致',
-            { path, interfaceInstanceId: pnpId },
-          ));
-        } else {
-          legacyResolved.push({ port, path, mac: serialNumber.toUpperCase(), identitySource: 'usb-serial-number', composite: null });
-        }
-      } else {
-        errors.push(structuredError(
-          'probe-identity-incomplete',
-          'parent-serial-not-mac',
-          'PnP 实例序列号不是合法的 MAC 格式',
-          { path, interfaceInstanceId: pnpId },
-        ));
-      }
+      errors.push(structuredError(
+        'probe-identity-incomplete',
+        'pnp-interface-id-missing',
+        'Windows 探针缺少接口级 PnP 实例，不能以序列号 MAC 跳过同父核验',
+        { path, interfaceInstanceId: pnpId },
+      ));
       continue;
     }
     if (parsed.mi !== '00') {
@@ -363,7 +380,7 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
       ));
       continue;
     }
-    compositeCandidates.push({ port, path, pnpId, parsed });
+    compositeCandidates.push(item);
   }
 
   const compositeResolved = [];
@@ -400,14 +417,22 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
           ));
         }
       } else {
-        const byId = new Map();
+        const recordsById = new Map();
         const duplicateRecordIds = new Set();
         for (const record of records) {
           const instanceId = textOf(record.instanceId);
           if (instanceId === null) continue;
           const key = instanceId.toUpperCase();
-          if (byId.has(key)) duplicateRecordIds.add(key);
-          else byId.set(key, record);
+          const list = recordsById.get(key);
+          if (list === undefined) recordsById.set(key, [record]);
+          else {
+            duplicateRecordIds.add(key);
+            list.push(record);
+          }
+        }
+        for (const candidate of compositeCandidates) {
+          const recordsForId = recordsById.get(candidate.pnpId.toUpperCase()) ?? [];
+          for (const record of recordsForId) addRecordIdentityEvidence(candidate, record);
         }
         const portCounts = new Map();
         for (const candidate of compositeCandidates) {
@@ -434,26 +459,31 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
             ));
             continue;
           }
-          const outcome = resolveCompositeRecord(candidate, byId.get(key), errors);
-          if (outcome !== null) compositeResolved.push(outcome);
+          const outcome = resolveCompositeRecord(candidate, recordsById.get(key)?.[0] ?? null, errors);
+          if (outcome !== null) compositeResolved.push({ item: candidate, entry: outcome });
         }
       }
     }
   }
 
-  const combined = [...legacyResolved, ...compositeResolved];
   const pathCounts = new Map();
-  const macCounts = new Map();
-  for (const entry of combined) {
-    const pathKey = entry.path.toUpperCase();
+  for (const item of prepared) {
+    const pathKey = item.path.toUpperCase();
     pathCounts.set(pathKey, (pathCounts.get(pathKey) ?? 0) + 1);
-    macCounts.set(entry.mac, (macCounts.get(entry.mac) ?? 0) + 1);
+  }
+  const macCounts = new Map();
+  for (const item of prepared) {
+    for (const mac of item.macs) {
+      macCounts.set(mac, (macCounts.get(mac) ?? 0) + 1);
+    }
   }
   const resolved = [];
-  for (const entry of combined) {
+  for (const { item, entry } of compositeResolved) {
     const pathKey = entry.path.toUpperCase();
-    const duplicatePath = pathCounts.get(pathKey) > 1;
-    const duplicateMac = macCounts.get(entry.mac) > 1;
+    const duplicatePath = (pathCounts.get(pathKey) ?? 0) > 1;
+    const duplicateMac = item.macs.has(entry.mac)
+      ? (macCounts.get(entry.mac) ?? 0) > 1
+      : [...item.macs].some((mac) => (macCounts.get(mac) ?? 0) > 1);
     if (duplicatePath || duplicateMac) {
       errors.push(structuredError(
         'probe-ambiguous',

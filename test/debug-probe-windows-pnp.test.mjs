@@ -11,6 +11,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +20,7 @@ import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { parseWindowsPnpJson, queryWindowsPnp } from '../host/debug-probe-pnp.js';
+import { PhysicalPortLock, physicalPortResourceKeys } from '../host/physical-port-lock.js';
 import { actionHarness } from './action-harness.mjs';
 
 const FIXTURE_PATH = fileURLToPath(new URL('./fixtures/windows-pnp-probe.json', import.meta.url));
@@ -92,7 +94,24 @@ function makePort(overrides = {}) {
   };
 }
 
-function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = null } = {}) {
+const openParams = (requestId, overrides = {}) => ({
+  action: 'open',
+  requestId,
+  deviceRef: `esp32s3:${MAC}`,
+  probeRef: 'usb-serial:COM20',
+  profileRef: 'esp32s3',
+  ...overrides,
+});
+
+const assertCleanReservation = (debugTools, label) => {
+  const stats = debugTools.stats();
+  assert.equal(stats.reservations, 0, `${label}: 不得残留预占`);
+  assert.equal(stats.reservationStates.opening, 0, `${label}: 不得残留 opening 预占`);
+  assert.equal(stats.reservationStates.unknown, 0, `${label}: 不得残留 unknown 预占`);
+  assert.equal(stats.sessions, 0, `${label}: 不得创建会话`);
+};
+
+function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = null, physicalPortLock = null } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'skylight-win-pnp-'));
   const devices = createDeviceService({ now: () => T0 });
   const pnpCalls = [];
@@ -100,6 +119,7 @@ function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = 
   const debugTools = createDebugToolService({
     enabled: true,
     devices,
+    ...(physicalPortLock === null ? {} : { physicalPortLock }),
     env: {
       SKYLIGHT_DEBUG_OPENOCD: '1',
       SKYLIGHT_HOME: home,
@@ -467,4 +487,276 @@ test('Windows PnP query layer: parses sanitized real stdout and runs PowerShell 
     () => parseWindowsPnpJson('{not-json'),
     (error) => error.code === 'pnp-output-invalid',
   );
+});
+
+test('Windows PnP: production PowerShell 5.1 script handles scalar IDs for single and dual boards', { skip: process.platform !== 'win32' ? 'Windows PowerShell 5.1 only' : false }, async () => {
+  const secondInterface = 'USB\\VID_303A&PID_1001&MI_00\\7&ABCDEF01&0&0000';
+  const ids = [SERIAL_INTERFACE_ID, secondInterface];
+  for (const count of [1, 2]) {
+    const requested = ids.slice(0, count);
+    let runs = 0;
+    const records = await queryWindowsPnp(requested, {
+      run: (command, args, options) => {
+        runs += 1;
+        const index = args.indexOf('-EncodedCommand');
+        assert.ok(index >= 0);
+        const script = Buffer.from(args[index + 1], 'base64').toString('utf16le');
+        assert.match(script, /ConvertFrom-Json/);
+        assert.doesNotMatch(script, /\$ids = @\(ConvertFrom-Json/, 'Windows PowerShell 5.1 不得把 JSON 数组包成单个嵌套对象');
+        const patched = `function Read-SkylightFakeProperty { param($InstanceId, $ErrorAction) }\n${script.replaceAll('Get-PnpDeviceProperty', 'Read-SkylightFakeProperty')}`;
+        const nextArgs = [...args];
+        nextArgs[index + 1] = Buffer.from(patched, 'utf16le').toString('base64');
+        const stdout = execFileSync(command, nextArgs, { ...options, encoding: 'utf8' });
+        return { stdout, stderr: '' };
+      },
+    });
+    assert.equal(runs, 1);
+    assert.equal(records.length, count, `count=${count}: ${JSON.stringify(records)}`);
+    assert.deepEqual(records.map((entry) => entry.instanceId), requested);
+    assert.equal(records.every((entry) => entry.exists === false), true);
+  }
+});
+
+test('Windows PnP: two valid composite boards allow explicit target selection with same-parent identity', async (t) => {
+  const macB = 'AA:BB:CC:DD:EE:02';
+  const interfaceB = 'USB\\VID_303A&PID_1001&MI_00\\7&2B84EADD&0&0000';
+  const jtagB = 'USB\\VID_303A&PID_1001&MI_02\\7&2B84EADD&0&0002';
+  const portB = makePort({ path: 'COM21', serialNumber: '7&2B84EADD&0&0000', pnpId: interfaceB });
+  const recordB = makeRecord({
+    interfaceId: interfaceB,
+    serialInterfaceId: interfaceB,
+    jtagInterfaceId: jtagB,
+    parentMac: macB,
+  });
+  const { call, created, debugTools } = makeHarness(t, {
+    ports: [makePort(), portB],
+    pnpQuery: async () => [clone(FIXTURE_RECORDS[0]), recordB],
+  });
+  const probes = await call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.matched, 2);
+  assert.equal(probes.value.enumeration.authorized, 2);
+  const open = await call('debug.session', openParams('win-pnp-two-select', {
+    deviceRef: `esp32s3:${macB}`,
+    probeRef: 'usb-serial:COM21',
+  }));
+  assert.equal(open.ok, true, JSON.stringify(open));
+  assert.equal(created.length, 1);
+  assert.equal(created[0].probe.probeRef, 'usb-serial:COM21');
+  assert.equal(created[0].expectedSerial, macB);
+  assert.equal(created[0].adapterSerial, macB);
+  assert.equal(created[0].probe.rawProbe.parentPnpId, `USB\\VID_303A&PID_1001\\${macB}`);
+  assert.equal(created[0].probe.rawProbe.jtagInterfaceId.toUpperCase(), jtagB.toUpperCase());
+  const close = await call('debug.session', {
+    action: 'close',
+    sessionId: open.value.session.sessionId,
+    generation: open.value.session.generation,
+    reason: 'win-pnp-two-select-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(debugTools, 'after two-board close');
+});
+
+test('Windows PnP: container or parent-hub drift across discovery/open/final is rejected without adapter or reservation', async (t) => {
+  const newGuid = '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}';
+  const cases = [
+    { label: 'container-changed-at-open-initial', start: 2, mutate: 'container' },
+    { label: 'container-changed-at-final', start: 3, mutate: 'container' },
+    { label: 'container-lost-at-final', start: 3, mutate: 'containerMissing' },
+    { label: 'parent-hub-changed-at-final', start: 3, mutate: 'hub' },
+  ];
+  for (const { label, start, mutate } of cases) {
+    let calls = 0;
+    const harness = makeHarness(t, {
+      pnpQuery: async () => {
+        const index = ++calls;
+        const changed = index >= start;
+        const record = makeRecord(changed && mutate === 'container'
+          ? { containerId: newGuid }
+          : changed && mutate === 'containerMissing'
+            ? { containerId: null }
+            : {});
+        if (changed && mutate === 'hub') record.parentInfo.parent = 'USB\\ROOT_HUB30\\5&00000002&0&0';
+        return [record];
+      },
+    });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${label}: ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 1, label);
+    const open = await harness.call('debug.session', openParams(`win-pnp-${label}`));
+    assert.equal(open.ok, false, `${label}: ${JSON.stringify(open)}`);
+    assert.equal(open.error.code, 'permission_denied', `${label}: ${JSON.stringify(open.error)}`);
+    assert.equal(open.error.executed, false, label);
+    assert.equal(open.error.details?.reason, 'probe-identity-changed', `${label}: ${JSON.stringify(open.error)}`);
+    assert.equal(harness.created.length, 0, `${label}: 零适配器`);
+    assertCleanReservation(harness.debugTools, label);
+  }
+});
+
+test('Windows PnP: MI_02 replacement after discovery rejects open, then rediscovery of stable target connects', async (t) => {
+  const newJtag = `${JTAG_INTERFACE_ID}A`;
+  let calls = 0;
+  const harness = makeHarness(t, {
+    pnpQuery: async () => {
+      const index = ++calls;
+      return [makeRecord(index >= 2 ? { jtagInterfaceId: newJtag } : {})];
+    },
+  });
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.matched, 1);
+  const rejected = await harness.call('debug.session', openParams('win-pnp-jtag-replaced'));
+  assert.equal(rejected.ok, false, JSON.stringify(rejected));
+  assert.equal(rejected.error.code, 'permission_denied');
+  assert.equal(rejected.error.details?.reason, 'probe-identity-changed', JSON.stringify(rejected.error));
+  assert.equal(harness.created.length, 0, '接口替换被拒绝时零适配器');
+  assertCleanReservation(harness.debugTools, 'jtag replaced reject');
+  assert.equal(harness.pnpCalls.length, 2, 'open 初查即拒绝，不进入驱动');
+
+  const rediscovered = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(rediscovered.ok, true, JSON.stringify(rediscovered));
+  assert.equal(rediscovered.value.enumeration.matched, 1);
+  assert.equal(rediscovered.value.probes[0].jtagInterfaceId.toUpperCase(), newJtag.toUpperCase());
+  const open = await harness.call('debug.session', openParams('win-pnp-jtag-rediscovered'));
+  assert.equal(open.ok, true, JSON.stringify(open));
+  assert.equal(harness.created.length, 1);
+  assert.equal(harness.created[0].expectedSerial, MAC);
+  assert.equal(harness.created[0].adapterSerial, MAC);
+  assert.equal(harness.created[0].probe.rawProbe.jtagInterfaceId.toUpperCase(), newJtag.toUpperCase());
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: open.value.session.sessionId,
+    generation: open.value.session.generation,
+    reason: 'win-pnp-jtag-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'after rediscovered close');
+
+  let lateCalls = 0;
+  const lateHarness = makeHarness(t, {
+    pnpQuery: async () => {
+      const index = ++lateCalls;
+      return [makeRecord(index >= 3 ? { jtagInterfaceId: newJtag } : {})];
+    },
+  });
+  assert.equal((await lateHarness.call('debug.session', { action: 'probes' })).value.enumeration.matched, 1);
+  const lateRejected = await lateHarness.call('debug.session', openParams('win-pnp-jtag-final-replaced'));
+  assert.equal(lateRejected.ok, false, JSON.stringify(lateRejected));
+  assert.equal(lateRejected.error.details?.reason, 'probe-identity-changed', JSON.stringify(lateRejected.error));
+  assert.equal(lateHarness.created.length, 0, '最终提交前接口替换零适配器');
+  assertCleanReservation(lateHarness.debugTools, 'jtag final replaced reject');
+});
+
+test('Windows PnP: conflict evidence from incomplete candidates rejects affected target while independent device opens', async (t) => {
+  const fragment = '7&ABCDEF01&0&0000';
+  const conflictInterface = SERIAL_INTERFACE_ID.replace('7&1B84EADD&0&0000', fragment);
+  const conflictJtag = JTAG_INTERFACE_ID.replace('7&1B84EADD&0&0002', '7&ABCDEF01&0&0002');
+  const independentMac = '11:22:33:44:55:66';
+  const independentInterface = 'USB\\VID_303A&PID_1001&MI_00\\7&3B84EADD&0&0000';
+  const independentJtag = 'USB\\VID_303A&PID_1001&MI_02\\7&3B84EADD&0&0002';
+  for (const variant of ['same-com', 'same-mac']) {
+    const conflictPath = variant === 'same-com' ? 'COM20' : 'COM21';
+    const conflictRecord = makeRecord({
+      interfaceId: conflictInterface,
+      serialInterfaceId: conflictInterface,
+      jtagInterfaceId: conflictJtag,
+      parentMac: variant === 'same-com' ? 'AA:BB:CC:DD:EE:FF' : MAC,
+      busRelations: [conflictInterface],
+    });
+    const independentRecord = makeRecord({
+      interfaceId: independentInterface,
+      serialInterfaceId: independentInterface,
+      jtagInterfaceId: independentJtag,
+      parentMac: independentMac,
+    });
+    const independentPort = makePort({
+      path: 'COM22',
+      serialNumber: '7&3B84EADD&0&0000',
+      pnpId: independentInterface,
+    });
+    const harness = makeHarness(t, {
+      ports: [
+        makePort(),
+        makePort({ path: conflictPath, serialNumber: fragment, pnpId: conflictInterface }),
+        independentPort,
+      ],
+      pnpQuery: async () => [clone(FIXTURE_RECORDS[0]), conflictRecord, independentRecord],
+    });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${variant}: ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 1, `${variant}: 仅独立无冲突设备可用`);
+    assert.equal(probes.value.probes.length, 1);
+    assert.equal(probes.value.probes[0].probeRef, 'usb-serial:COM22');
+    assert.equal(probes.value.probes[0].mac, independentMac);
+    const expectedConflict = variant === 'same-com' ? 'duplicate-port-path' : 'duplicate-mac-identity';
+    const reasons = probes.value.enumeration.errors.map((entry) => entry.reason);
+    assert.ok(reasons.includes(expectedConflict), `${variant}: ${JSON.stringify(reasons)}`);
+    assert.ok(reasons.includes('jtag-interface-missing'), `${variant}: ${JSON.stringify(reasons)}`);
+    const rejectedOpen = await harness.call('debug.session', openParams(`win-pnp-conflict-${variant}`));
+    assert.equal(rejectedOpen.ok, false, `${variant}: ${JSON.stringify(rejectedOpen)}`);
+    assert.equal(rejectedOpen.error.code, 'permission_denied');
+    assert.equal(rejectedOpen.error.details?.reason, 'probe-ref-not-found');
+    assert.ok(
+      rejectedOpen.error.details?.enumerationErrors?.some((entry) => entry.reason === expectedConflict),
+      `${variant}: ${JSON.stringify(rejectedOpen.error.details)}`,
+    );
+    assert.equal(harness.created.length, 0, `${variant}: 受影响目标不得构造适配器`);
+    assertCleanReservation(harness.debugTools, `conflict-${variant}-rejected`);
+    const independentOpen = await harness.call('debug.session', openParams(`win-pnp-conflict-${variant}-independent`, {
+      deviceRef: `esp32s3:${independentMac}`,
+      probeRef: 'usb-serial:COM22',
+    }));
+    assert.equal(independentOpen.ok, true, `${variant}: ${JSON.stringify(independentOpen)}`);
+    assert.equal(harness.created.length, 1);
+    assert.equal(harness.created[0].probe.probeRef, 'usb-serial:COM22');
+    assert.equal(harness.created[0].expectedSerial, independentMac);
+    assert.equal(harness.created[0].adapterSerial, independentMac);
+    const close = await harness.call('debug.session', {
+      action: 'close',
+      sessionId: independentOpen.value.session.sessionId,
+      generation: independentOpen.value.session.generation,
+      reason: `win-pnp-conflict-${variant}-close`,
+    });
+    assert.equal(close.ok, true, JSON.stringify(close));
+    assertCleanReservation(harness.debugTools, `conflict-${variant}-closed`);
+  }
+});
+
+test('Windows PnP: serialNumber that looks like MAC does not bypass trusted interface association or same-parent verification', async (t) => {
+  for (const [label, pnpId] of [['missing', undefined], ['parent-shaped', PARENT_ID]]) {
+    const harness = makeHarness(t, {
+      ports: [makePort({ pnpId, serialNumber: MAC })],
+    });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${label}: ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 0, label);
+    assert.equal(probes.value.enumeration.state, 'no-probe', label);
+    assert.equal(probes.value.enumeration.unrecognized, 1, label);
+    assert.equal(probes.value.enumeration.errors.length, 1, label);
+    assert.equal(probes.value.enumeration.errors[0].code, 'probe-identity-incomplete', label);
+    assert.equal(probes.value.enumeration.errors[0].reason, 'pnp-interface-id-missing', label);
+    assert.equal(harness.pnpCalls.length, 0, `${label}: 不得跳过同父核验却调用或接受`);
+    const open = await harness.call('debug.session', openParams(`win-pnp-mac-without-interface-${label}`));
+    assert.equal(open.ok, false, `${label}: ${JSON.stringify(open)}`);
+    assert.equal(open.error.code, 'permission_denied', label);
+    assert.equal(open.error.details?.reason, 'probe-ref-not-found', label);
+    assert.equal(harness.created.length, 0, `${label}: 零适配器`);
+    assertCleanReservation(harness.debugTools, `mac-without-interface-${label}`);
+  }
+});
+
+test('Windows PnP: shared physical port lock blocks composite open with zero adapter and no residual reservation', async (t) => {
+  const lock = new PhysicalPortLock();
+  const harness = makeHarness(t, { physicalPortLock: lock });
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.matched, 1);
+  const token = lock.acquire(physicalPortResourceKeys({ path: 'COM20' }), { ownerId: 'serial-owner', projectKey: PROJECT });
+  assert.notEqual(token, null);
+  const open = await harness.call('debug.session', openParams('win-pnp-locked'));
+  assert.equal(open.ok, false, JSON.stringify(open));
+  assert.equal(open.error.code, 'busy', JSON.stringify(open.error));
+  assert.equal(harness.created.length, 0, '共享锁占用时零适配器');
+  assertCleanReservation(harness.debugTools, 'locked open');
+  assert.equal(lock.release('serial-owner', token), true);
 });
