@@ -1,0 +1,35 @@
+{
+  "description": "脱敏后的 Windows 实机原始输出：COM20 ESP32-S3 复合设备（报告实例编号 7&1B84EADD&0&0000）；父 MAC 与容器 GUID 已替换为夹具合成值。",
+  "mac": "CC:68:C7:8D:B4:0C",
+  "serialPortListRaw": "[\n  {\n    \"path\": \"COM20\",\n    \"manufacturer\": \"Microsoft\",\n    \"serialNumber\": \"7&1B84EADD&0&0000\",\n    \"pnpId\": \"USB\\\\VID_303A&PID_1001&MI_00\\\\7&1B84EADD&0&0000\",\n    \"locationId\": \"0001.0000.0000.001.000.000.000.000.000\",\n    \"friendlyName\": \"USB 串行设备 (COM20)\",\n    \"vendorId\": \"303A\",\n    \"productId\": \"1001\"\n  }\n]",
+  "pnpQueryStdout": "[{\"instanceId\":\"USB\\\\VID_303A\\u0026PID_1001\\u0026MI_00\\\\7\\u00261B84EADD\\u00260\\u00260000\",\"exists\":true,\"reportedInstanceId\":\"USB\\\\VID_303A\\u0026PID_1001\\u0026MI_00\\\\7\\u00261B84EADD\\u00260\\u00260000\",\"parent\":\"USB\\\\VID_303A\\u0026PID_1001\\\\CC:68:C7:8D:B4:0C\",\"containerId\":\"{11111111-2222-4333-8444-555555555555}\",\"busReportedDeviceDesc\":\"USB JTAG/serial debug unit\",\"hardwareIds\":[\"USB\\\\VID_303A\\u0026PID_1001\\u0026REV_0101\\u0026MI_00\",\"USB\\\\VID_303A\\u0026PID_1001\\u0026MI_00\"],\"locationInfo\":\"0001.0000.0000.001.000.000.000.000.000\",\"parentInfo\":{\"instanceId\":\"USB\\\\VID_303A\\u0026PID_1001\\\\CC:68:C7:8D:B4:0C\",\"parent\":\"USB\\\\ROOT_HUB30\\\\5\\u00260000000\\u00260\\u00260\",\"containerId\":\"{11111111-2222-4333-8444-555555555555}\",\"busRelations\":[\"USB\\\\VID_303A\\u0026PID_1001\\u0026MI_00\\\\7\\u00261b84eadd\\u00260\\u00260000\",\"USB\\\\VID_303A\\u0026PID_1001\\u0026MI_02\\\\7\\u00261b84eadd\\u00260\\u00260002\"],\"hardwareIds\":[\"USB\\\\VID_303A\\u0026PID_1001\\u0026REV_0101\",\"USB\\\\VID_303A\\u0026PID_1001\"],\"busReportedDeviceDesc\":\"USB JTAG/serial debug unit\"}}]",
+  "pnpInterfaces": [
+    {
+      "instanceId": "USB\\VID_303A&PID_1001&MI_00\\7&1B84EADD&0&0000",
+      "exists": true,
+      "reportedInstanceId": "USB\\VID_303A&PID_1001&MI_00\\7&1B84EADD&0&0000",
+      "parent": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+      "containerId": "{11111111-2222-4333-8444-555555555555}",
+      "busReportedDeviceDesc": "USB JTAG/serial debug unit",
+      "hardwareIds": [
+        "USB\\VID_303A&PID_1001&REV_0101&MI_00",
+        "USB\\VID_303A&PID_1001&MI_00"
+      ],
+      "locationInfo": "0001.0000.0000.001.000.000.000.000.000",
+      "parentInfo": {
+        "instanceId": "USB\\VID_303A&PID_1001\\CC:68:C7:8D:B4:0C",
+        "parent": "USB\\ROOT_HUB30\\5&0000000&0&0",
+        "containerId": "{11111111-2222-4333-8444-555555555555}",
+        "busRelations": [
+          "USB\\VID_303A&PID_1001&MI_00\\7&1b84eadd&0&0000",
+          "USB\\VID_303A&PID_1001&MI_02\\7&1b84eadd&0&0002"
+        ],
+        "hardwareIds": [
+          "USB\\VID_303A&PID_1001&REV_0101",
+          "USB\\VID_303A&PID_1001"
+        ],
+        "busReportedDeviceDesc": "USB JTAG/serial debug unit"
+      }
+    }
+  ]
+}

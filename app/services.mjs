@@ -138,6 +138,7 @@ export function createHostServices({
   debugAdapterFactory = null,
   debugEnumerateProbes = null,
   debugListSerialPorts = null,
+  debugPnpQuery = null,
   serialSessionFactory = null,
   sshSessionFactory = null,
   flashToolOptions = null,
@@ -353,6 +354,7 @@ export function createHostServices({
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
+    ...typeof debugPnpQuery === 'function' ? { pnpQuery: debugPnpQuery } : {},
   });
   return {
     controlAuthorizer,
