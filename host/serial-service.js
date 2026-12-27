@@ -18,7 +18,7 @@ import {
   targetDeviceIdProblem,
 } from './devsession-contract.js';
 import { readSshArchiveView } from './ssh-terminal-archive.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { normalizeSshOptions } from './ssh-options.js';
 import { SshTerminalSession, SshTerminalError } from './ssh-terminal-session.js';
 import { Ssh2PtyTransport } from './ssh-pty.js';
@@ -559,6 +559,8 @@ export class SerialLogService {
         operator,
         dshSessionId,
         generation,
+        // 每次真实连接建立都是一次独立调用；显式随机操作标识避免 Host 重启复用 runtime id 时误去重。
+        operationKey: `serial-open-${randomBytes(16).toString('hex')}`,
         at: this.#now(),
       });
     } catch (error) {
@@ -1322,6 +1324,8 @@ export class SerialLogService {
     kind = 'shell',
     clientId = null,
     at = undefined,
+    operationKey = null,
+    operationId = null,
   } = {}) {
     const resolved = requireScope(scope);
     const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
@@ -1335,6 +1339,8 @@ export class SerialLogService {
       eventKind: 'attached',
       actionName: 'attach',
       at: Number.isFinite(at) ? at : this.#now(),
+      operationKey,
+      operationId,
     });
     if (result === null) return null;
     return { devSessionId: result.devSessionId, roundId: result.roundId, created: false };

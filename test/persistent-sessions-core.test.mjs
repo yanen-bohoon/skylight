@@ -3337,3 +3337,270 @@ test('DOT-001 R3 重启重放：完整但回包不明的重复记录按稳定操
   assert.equal(secondRestart.getRoundContext(seeded.devSessionId, seeded.roundIds[0], { scope: GLOBAL })
     .round.events.filter((event) => event.kind === 'closed').length, 1);
 });
+
+/* ───────────────────────── 去重误吞修复回归测试 ───────────────────────── */
+
+test('去重修复：同毫秒不同客户端 attach 都成功且各自保留事件，不按时间戳/内容吞并', async (t) => {
+  const root = tempRoot(t);
+  const fixedNow = () => 61_010;
+  const store = new PersistentSessionStore({
+    filePath: persistentSessionFilePath({ logsDir: join(root, 'logs') }),
+    now: fixedNow,
+  });
+  const harness = createHarness({
+    root,
+    store,
+    now: fixedNow,
+    withArchive: false,
+    ports: [{ path: 'COM18', pnpId: BOARD_A }],
+  });
+  t.after(() => harness.service.dispose());
+  const session = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  const card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const first = harness.service.attachPersistentSession(card.devSessionId, {
+    scope: GLOBAL,
+    actor: 'human',
+    agent: null,
+    kind: 'shell',
+    clientId: 'client-a',
+    at: 61_010,
+  });
+  const second = harness.service.attachPersistentSession(card.devSessionId, {
+    scope: GLOBAL,
+    actor: 'human',
+    agent: null,
+    kind: 'shell',
+    clientId: 'client-b',
+    at: 61_010,
+  });
+  assert.equal(first?.roundId, card.activeRoundId, '客户端 A 挂接成功');
+  assert.equal(second?.roundId, card.activeRoundId, '客户端 B 挂接成功');
+  const timeline = await harness.service.readPersistentRoundTimeline(card.devSessionId, card.activeRoundId, {
+    scope: GLOBAL,
+  });
+  const attached = timeline.events.items.filter((event) => event.kind === 'attached');
+  assert.equal(attached.length, 2, '同毫秒两个独立客户端都必须留下 attach 事件');
+  assert.deepEqual(attached.map((event) => event.clientId), ['client-a', 'client-b']);
+  assert.equal(new Set(attached.map((event) => event.seq)).size, 2, '两条事件序号独立');
+  assert.equal(timeline.round.operators.filter((operator) => operator.actor === 'human').length, 2,
+    '两个客户端都是独立操作者');
+  await harness.service.close(session.getInfo().id, { scope: GLOBAL });
+});
+
+test('去重修复：同轮 generation=0 的 error/connected 重复转换按顺序落盘，不得报成功却保持旧断线状态', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const store = new PersistentSessionStore({ filePath, now: () => 62_000 });
+  const opened = store.openRound({
+    projectKey: PROJECT_A,
+    objectKey: `serial:stable:${BOARD_A}`,
+    role: 'serial',
+    runtimeSessionId: 'rt-state-repeat',
+    at: 62_000,
+  });
+  const seqAfterOpen = store.getStatus().sequence;
+  const results = [
+    store.onRuntimeState({ runtimeSessionId: 'rt-state-repeat', state: 'error', generation: 0, at: 3 }),
+    store.onRuntimeState({ runtimeSessionId: 'rt-state-repeat', state: 'connected', generation: 0, at: 4 }),
+    store.onRuntimeState({ runtimeSessionId: 'rt-state-repeat', state: 'error', generation: 0, at: 5 }),
+    store.onRuntimeState({ runtimeSessionId: 'rt-state-repeat', state: 'connected', generation: 0, at: 6 }),
+  ];
+  assert.equal(results.every((result) => result.accepted === true), true, '四次状态帧都被接受');
+  assert.equal(results[1].reconnected, true, '第一次恢复真正生效');
+  assert.equal(results[3].reconnected, true, '第二次恢复也必须真正生效');
+  const round = store.getRoundContext(opened.devSessionId, opened.roundId, { scope: GLOBAL }).round;
+  assert.equal(round.disconnectedAt, null, '第二次恢复后不能停留在 disconnectedAt=5');
+  assert.equal(round.reconnects, 2, '两次恢复各累计一次 reconnects');
+  assert.equal(round.events.filter((event) => event.kind === 'disconnected').length, 2);
+  assert.equal(round.events.filter((event) => event.kind === 'reconnected').length, 2);
+  assert.equal(store.getStatus().sequence, seqAfterOpen + 4, '每次真实状态迁移都写入连续新序号');
+  const second = new PersistentSessionStore({ filePath, now: () => 62_100 });
+  const restored = second.getRoundContext(opened.devSessionId, opened.roundId, { scope: GLOBAL }).round;
+  assert.equal(restored.reconnects, 2);
+  assert.equal(restored.disconnectedAt, null);
+});
+
+test('去重修复：旧格式无操作键日志按连续序号全量回放，压缩并二次重启仍逐条保留', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  // 先取当前 open/end 记录的结构作为旧格式模板，再剥掉 operationKey（模拟 3150442d）。
+  const templateRoot = tempRoot(t);
+  const templateFile = persistentSessionFilePath({ logsDir: join(templateRoot, 'logs') });
+  const template = new PersistentSessionStore({ filePath: templateFile, now: () => 1 });
+  const opened = template.openRound({
+    projectKey: PROJECT_A,
+    objectKey: `serial:stable:${BOARD_A}`,
+    role: 'serial',
+    runtimeSessionId: 'rt-old-format',
+    at: 1,
+  });
+  template.endRound({
+    devSessionId: opened.devSessionId,
+    roundId: opened.roundId,
+    runtimeSessionId: 'rt-old-format',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 7,
+  });
+  const templateLines = readJournalLines(`${templateFile}.journal`);
+  const openEntry = { ...JSON.parse(JSON.stringify(templateLines[0])) };
+  delete openEntry.operationKey;
+  const endEntry = { ...JSON.parse(JSON.stringify(templateLines[1])) };
+  delete endEntry.operationKey;
+  const base = { devSessionId: opened.devSessionId, roundId: opened.roundId };
+  const attach = (seq, clientId) => ({
+    v: 1,
+    seq,
+    t: 'attach',
+    ...base,
+    at: 61_010,
+    updatedAt: 61_010,
+    operator: { actor: 'human', kind: 'shell', clientId },
+    actionName: 'attach',
+    event: { kind: 'attached', at: 61_010, generation: 0, detail: null },
+  });
+  const disconnected = (seq, at, reconnects) => ({
+    v: 1,
+    seq,
+    t: 'state',
+    ...base,
+    generation: 0,
+    reconnects,
+    disconnectedAt: at,
+    connected: false,
+    updatedAt: at,
+    event: { kind: 'disconnected', at, generation: 0, detail: null },
+  });
+  const reconnected = (seq, at, reconnects) => ({
+    v: 1,
+    seq,
+    t: 'state',
+    ...base,
+    generation: 0,
+    reconnects,
+    disconnectedAt: null,
+    connected: true,
+    updatedAt: at,
+    event: { kind: 'reconnected', at, generation: 0, detail: null },
+  });
+  const oldEntries = [
+    openEntry,
+    attach(2, 'client-a'),
+    attach(3, 'client-b'),
+    disconnected(4, 3, 0),
+    reconnected(5, 4, 1),
+    disconnected(6, 5, 1),
+    reconnected(7, 6, 2),
+    { ...endEntry, seq: 8 },
+  ];
+  assert.equal(oldEntries.every((entry) => entry.operationKey === undefined), true);
+  writeFileSync(filePath, JSON.stringify({ version: 2, seq: 0, sessions: [] }));
+  writeFileSync(journalPath, `${oldEntries.map((entry) => JSON.stringify(entry)).join('\n')}\n`);
+
+  const expectedKinds = ['opened', 'attached', 'attached', 'disconnected', 'reconnected', 'disconnected', 'reconnected', 'closed'];
+  const expectedClients = [null, 'client-a', 'client-b', null, null, null, null, null];
+  const loaded = new PersistentSessionStore({ filePath, now: () => 100 });
+  assert.equal(loaded.isDegraded, false, '旧日志不得被误判降级');
+  assert.equal(loaded.getStatus().sequence, 8, '八条旧记录序号全部消费');
+  const first = loaded.getRoundContext(opened.devSessionId, opened.roundId, { scope: GLOBAL }).round;
+  assert.equal(first.state, 'closed');
+  assert.equal(first.reconnects, 2, '旧日志重复转换不得被内容键吞掉');
+  assert.equal(first.disconnectedAt, null);
+  assert.deepEqual(first.events.map((event) => event.kind), expectedKinds, '旧日志事件逐条保留');
+  assert.deepEqual(first.events.map((event) => event.clientId), expectedClients);
+  assert.deepEqual(first.events.map((event) => event.at), [1, 61_010, 61_010, 3, 4, 5, 6, 7]);
+  assert.equal(first.operators.filter((operator) => operator.actor === 'human').length, 3);
+
+  loaded.compact();
+  assert.equal(nodeFs.existsSync(journalPath), false, '压缩后增量日志退役');
+  const afterCompact = new PersistentSessionStore({ filePath, now: () => 200 });
+  assert.equal(afterCompact.isDegraded, false);
+  const second = afterCompact.getRoundContext(opened.devSessionId, opened.roundId, { scope: GLOBAL }).round;
+  assert.equal(second.state, 'closed');
+  assert.equal(second.reconnects, 2);
+  assert.equal(second.disconnectedAt, null);
+  assert.deepEqual(second.events.map((event) => event.kind), expectedKinds, '压缩并二次重启后逐条一致');
+  assert.deepEqual(second.events.map((event) => event.clientId), expectedClients);
+  assert.deepEqual(second.events.map((event) => event.at), [1, 61_010, 61_010, 3, 4, 5, 6, 7]);
+  assert.deepEqual(
+    second.events.map((event) => event.seq),
+    first.events.map((event) => event.seq),
+    '事件序号在压缩重启后不重排',
+  );
+});
+
+test('去重修复：显式操作标识绑定项目/轮次/调用身份，同步回包不明后同操作换时间戳重试只记一次，不同调用身份不互相吞并', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const disk = instrumentedFileSystem({ snapshotPath: filePath, journalPath });
+  const store = new PersistentSessionStore({ filePath, now: () => 70_000, fileSystem: disk.fs });
+  const openArgs = {
+    projectKey: PROJECT_A,
+    objectKey: `serial:stable:${BOARD_A}`,
+    role: 'serial',
+    runtimeSessionId: 'rt-explicit-op',
+    at: 70_001,
+    operationKey: 'ui-connect-0001',
+  };
+  disk.state.journalInjectMode = 'after-line-sync';
+  disk.state.journalInjectArmed = true;
+  assert.throws(
+    () => store.openRound(openArgs),
+    (error) => error?.code === 'session/persistent-save-failed' && error?.details?.degraded === true,
+    '整行落盘后回包不明必须失败冻结',
+  );
+  const recovered = new PersistentSessionStore({ filePath, now: () => 70_100 });
+  assert.equal(recovered.isDegraded, false);
+  const before = recovered.listSummaries({ scope: GLOBAL })[0];
+  assert.equal(before.roundCount, 1);
+  const recoveredRoundId = before.latestRoundId;
+  const sequenceBeforeRetry = recovered.getStatus().sequence;
+
+  // 同一逻辑操作重试：换了 at（重试时刻），但 operationKey 与调用身份相同 → 必须命中同一次，不新增轮次。
+  const retried = recovered.openRound({ ...openArgs, at: 70_109 });
+  assert.equal(retried?.deduplicated, true, '同一操作重试按显式标识幂等');
+  assert.equal(retried?.roundId, recoveredRoundId, '返回原轮次');
+  assert.equal(recovered.getSummary(before.devSessionId, { scope: GLOBAL }).roundCount, 1, '重试不得新增轮次');
+  assert.equal(recovered.getStatus().sequence, sequenceBeforeRetry, '重试不消耗新序号');
+
+  // 新开一个活跃轮做 attach（重启后旧轮已按 interrupted 收口）。
+  const active = recovered.openRound({
+    ...openArgs,
+    runtimeSessionId: 'rt-explicit-op-2',
+    operationKey: 'ui-connect-0002',
+    at: 70_150,
+  });
+  assert.equal(active.created, true);
+  // 同一 operationKey 但不同调用者：操作身份绑定调用身份，必须是独立操作（同毫秒 attach 也要保留）。
+  const base = { devSessionId: active.devSessionId, actionName: 'attach' };
+  recovered.attachRound({
+    ...base, actor: 'human', kind: 'shell', clientId: 'client-a', at: 70_201, operationKey: 'ui-attach-0001',
+  });
+  const attachRetry = recovered.attachRound({
+    ...base, actor: 'human', kind: 'shell', clientId: 'client-a', at: 70_209, operationKey: 'ui-attach-0001',
+  });
+  assert.equal(attachRetry?.deduplicated, true, 'attach 同操作重试换时间戳仍幂等');
+  recovered.attachRound({
+    ...base, actor: 'human', kind: 'shell', clientId: 'client-b', at: 70_210, operationKey: 'ui-attach-0001',
+  });
+  let round = recovered.getRoundContext(active.devSessionId, active.roundId, { scope: GLOBAL }).round;
+  const attached = round.events.filter((event) => event.kind === 'attached');
+  assert.equal(attached.length, 2, '不同调用身份独立留存');
+  assert.deepEqual(attached.map((event) => event.clientId), ['client-a', 'client-b']);
+  recovered.endRound({
+    devSessionId: active.devSessionId,
+    roundId: active.roundId,
+    runtimeSessionId: 'rt-explicit-op-2',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 70_300,
+  });
+  const restarted = new PersistentSessionStore({ filePath, now: () => 70_400 });
+  assert.equal(restarted.isDegraded, false);
+  round = restarted.getRoundContext(active.devSessionId, active.roundId, { scope: GLOBAL }).round;
+  assert.equal(round.events.filter((event) => event.kind === 'attached').length, 2);
+});

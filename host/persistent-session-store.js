@@ -103,112 +103,116 @@ export class PersistentSessionError extends Error {
   }
 }
 
-/** 稳定操作键：同一业务操作重试（含回包不明后重启重放）必须命中同一键并幂等去重。 */
+/**
+ * 稳定操作键：仅对可证明属于同一逻辑操作的重试去重。
+ *
+ *  - 操作键必须绑定项目、轮次与调用身份，跨重试稳定、独立操作可区分；
+ *  - 不得仅凭时间戳/内容推断操作键；旧日志/旧快照无可靠操作键时按连续序号逐条回放；
+ *  - 新格式统一使用 op2 前缀，旧版从内容推导的 operationKey 不再作为去重依据。
+ */
 const OPERATION_KEY_SEPARATOR = '\u0000';
+const OPERATION_KEY_PREFIX = 'op2';
 
 function operationKeyJoin(...parts) {
   return parts.map((part) => (part === null || part === undefined ? '' : String(part)))
     .join(OPERATION_KEY_SEPARATOR);
 }
 
-function openOperationKey(projectKey, runtimeSessionId, openedAt) {
+function isTrustedOperationKey(key) {
+  return typeof key === 'string' && key.startsWith(`${OPERATION_KEY_PREFIX}${OPERATION_KEY_SEPARATOR}`);
+}
+
+function normalizeOperationId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
+}
+
+function callerIdentityKey(caller) {
+  if (caller === null || caller === undefined || typeof caller !== 'object') return '';
+  return JSON.stringify([
+    caller.actor ?? '',
+    caller.agent ?? '',
+    caller.kind ?? '',
+    caller.clientId ?? '',
+  ]);
+}
+
+function scopedOperationKey(kind, {
+  projectKey = '',
+  devSessionId = '',
+  roundId = '',
+  caller = null,
+  operationId = null,
+  bindings = [],
+} = {}) {
+  const normalizedId = normalizeOperationId(operationId);
+  if (normalizedId === null) return null;
+  return operationKeyJoin(
+    OPERATION_KEY_PREFIX,
+    kind,
+    projectKey ?? '',
+    devSessionId ?? '',
+    roundId ?? '',
+    callerIdentityKey(caller),
+    normalizedId,
+    ...bindings,
+  );
+}
+
+function openOperationKey({ projectKey, objectKey, topicSessionId, runtimeSessionId, caller = null }) {
   if (typeof runtimeSessionId !== 'string' || runtimeSessionId === '') return null;
-  return operationKeyJoin('open', projectKey ?? '', runtimeSessionId, openedAt ?? '');
+  return operationKeyJoin(
+    OPERATION_KEY_PREFIX,
+    'open',
+    projectKey ?? '',
+    objectKey ?? '',
+    topicSessionId ?? '',
+    runtimeSessionId,
+    callerIdentityKey(caller),
+  );
 }
 
-function topicOperationKey(devSessionId) {
+function topicOperationKey({ projectKey, devSessionId, operationId = null }) {
   if (typeof devSessionId !== 'string' || devSessionId === '') return null;
-  return operationKeyJoin('topic', devSessionId);
-}
-
-function attachOperationKey({ devSessionId, roundId, actionName, at }) {
-  if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === '') {
-    return null;
+  const normalizedId = normalizeOperationId(operationId);
+  if (normalizedId !== null) {
+    return operationKeyJoin(OPERATION_KEY_PREFIX, 'topic', projectKey ?? '', devSessionId, normalizedId);
   }
-  return operationKeyJoin('attach', devSessionId, roundId, actionName ?? '', at ?? '');
+  return operationKeyJoin(OPERATION_KEY_PREFIX, 'topic', projectKey ?? '', devSessionId);
 }
 
-function stateOperationKey({ devSessionId, roundId, generation, connected, disconnectedAt }) {
+function endOperationKey({ projectKey, devSessionId, roundId, reason, generation, caller = null }) {
   if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === '') {
     return null;
   }
   return operationKeyJoin(
-    'state',
+    OPERATION_KEY_PREFIX,
+    'end',
+    projectKey ?? '',
     devSessionId,
     roundId,
+    callerIdentityKey(caller),
+    reason ?? '',
     generation ?? '',
-    connected === true ? 'connected' : 'disconnected',
-    disconnectedAt ?? '',
   );
 }
 
-function endOperationKey({ devSessionId, roundId, reason, generation }) {
-  if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === '') {
-    return null;
-  }
-  return operationKeyJoin('end', devSessionId, roundId, reason ?? '', generation ?? '');
-}
-
-function gapOperationKey({ devSessionId, roundId, gap }) {
+function gapOperationKey({ projectKey, devSessionId, roundId, gap }) {
   if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === ''
     || gap === null || typeof gap !== 'object') {
     return null;
   }
   return operationKeyJoin(
+    OPERATION_KEY_PREFIX,
     'gap',
+    projectKey ?? '',
     devSessionId,
     roundId,
     gap.reason ?? '',
     gap.directoryName ?? '',
     gap.pruneReason ?? '',
   );
-}
-
-function operationKeyForEntry(entry) {
-  if (entry === null || typeof entry !== 'object') return null;
-  if (typeof entry.operationKey === 'string' && entry.operationKey !== '') return entry.operationKey;
-  if (entry.t === 'open') {
-    const projectKey = entry.round?.projectKey ?? entry.session?.projectKey ?? '';
-    return openOperationKey(
-      projectKey,
-      entry.round?.runtimeSessionId ?? entry.runtimeSessionId,
-      entry.round?.openedAt ?? entry.openedAt,
-    );
-  }
-  if (entry.t === 'topic') return topicOperationKey(entry.devSessionId);
-  if (entry.t === 'attach') {
-    return attachOperationKey({
-      devSessionId: entry.devSessionId,
-      roundId: entry.roundId,
-      actionName: entry.actionName,
-      at: entry.at,
-    });
-  }
-  if (entry.t === 'state') {
-    return stateOperationKey({
-      devSessionId: entry.devSessionId,
-      roundId: entry.roundId,
-      generation: entry.generation,
-      connected: entry.connected === true,
-      disconnectedAt: entry.disconnectedAt,
-    });
-  }
-  if (entry.t === 'end') {
-    return endOperationKey({
-      devSessionId: entry.devSessionId,
-      roundId: entry.roundId,
-      reason: entry.closeReason,
-      generation: entry.generation,
-    });
-  }
-  if (entry.t === 'gap') {
-    return gapOperationKey({
-      devSessionId: entry.devSessionId,
-      roundId: entry.roundId,
-      gap: entry.gap,
-    });
-  }
-  return null;
 }
 
 /**
@@ -803,7 +807,7 @@ export class PersistentSessionStore {
   }
 
   #rememberOperation(operationKey, entry) {
-    if (typeof operationKey !== 'string' || operationKey === '') return;
+    if (!isTrustedOperationKey(operationKey)) return;
     this.#operationIndex.set(operationKey, Object.freeze({
       key: operationKey,
       seq: entry.seq,
@@ -968,6 +972,8 @@ export class PersistentSessionStore {
     dshSessionId = null,
     generation = 0,
     at = undefined,
+    operationKey: operationKeyOption = null,
+    operationId = null,
   } = {}) {
     this.#assertWritable('openRound');
     if (typeof projectKey !== 'string' || projectKey.trim() === '') {
@@ -977,7 +983,17 @@ export class PersistentSessionStore {
       throw new PersistentSessionError('session/validation-failed', 'persistent round requires runtimeSessionId');
     }
     const openedAt = Number.isFinite(at) ? at : this.#now();
-    const operationKey = openOperationKey(projectKey, runtimeSessionId, openedAt);
+    const explicitOperationId = normalizeOperationId(operationKeyOption) ?? normalizeOperationId(operationId);
+    const operationKey = explicitOperationId !== null
+      ? scopedOperationKey('open', {
+        projectKey,
+        devSessionId: '',
+        roundId: '',
+        caller: operator,
+        operationId: explicitOperationId,
+        bindings: [runtimeSessionId, objectKey ?? '', topicSessionId ?? ''],
+      })
+      : openOperationKey({ projectKey, objectKey, topicSessionId, runtimeSessionId, caller: operator });
     const priorOperation = this.#operationApplied(operationKey);
     if (priorOperation !== null && priorOperation.roundId !== null) {
       const location = this.#roundById.get(priorOperation.roundId);
@@ -1113,6 +1129,8 @@ export class PersistentSessionStore {
     name,
     topicId = null,
     at = undefined,
+    operationKey: operationKeyOption = null,
+    operationId = null,
   } = {}) {
     this.#assertWritable('createTopicSession');
     if (typeof projectKey !== 'string' || projectKey.trim() === '') {
@@ -1139,7 +1157,8 @@ export class PersistentSessionStore {
       ? topicId.trim()
       : `topic_${randomBytes(6).toString('hex')}`;
     const devSessionId = derivePersistentSessionId(projectKey, resolvedObjectKey, resolvedTopicId);
-    const operationKey = topicOperationKey(devSessionId);
+    const explicitOperationId = normalizeOperationId(operationKeyOption) ?? normalizeOperationId(operationId);
+    const operationKey = topicOperationKey({ projectKey, devSessionId, operationId: explicitOperationId });
     const priorOperation = this.#operationApplied(operationKey);
     if (priorOperation !== null) {
       const priorSession = this.#sessions.get(priorOperation.devSessionId);
@@ -1179,6 +1198,8 @@ export class PersistentSessionStore {
     eventKind = 'attached',
     actionName = null,
     at = undefined,
+    operationKey: operationKeyOption = null,
+    operationId = null,
   } = {}) {
     this.#assertWritable('attachRound');
     const attachedAt = Number.isFinite(at) ? at : this.#now();
@@ -1187,13 +1208,18 @@ export class PersistentSessionStore {
     const { session, round } = found;
     const operator = { actor, agent, kind, clientId };
     const action = actionName ?? eventKind;
-    const operationKey = attachOperationKey({
-      devSessionId: session.devSessionId,
-      roundId: round.roundId,
-      actionName: action,
-      at: attachedAt,
-    });
-    if (this.#operationApplied(operationKey) !== null) {
+    const explicitOperationId = normalizeOperationId(operationKeyOption) ?? normalizeOperationId(operationId);
+    const operationKey = explicitOperationId === null
+      ? null
+      : scopedOperationKey('attach', {
+        projectKey: session.projectKey,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        caller: operator,
+        operationId: explicitOperationId,
+        bindings: [action],
+      });
+    if (operationKey !== null && this.#operationApplied(operationKey) !== null) {
       return {
         created: false,
         deduplicated: true,
@@ -1236,6 +1262,8 @@ export class PersistentSessionStore {
     generation,
     at = undefined,
     detail = null,
+    operationKey = null,
+    operationId = null,
   } = {}) {
     this.#assertWritable('onRuntimeState');
     const found = this.#findActiveRound({ runtimeSessionId });
@@ -1264,17 +1292,31 @@ export class PersistentSessionStore {
     }
     const atValue = Number.isFinite(at) ? at : this.#now();
     const eventGeneration = generation;
+    const explicitOperationId = normalizeOperationId(operationKey) ?? normalizeOperationId(operationId);
+    const requestOperationKey = explicitOperationId === null
+      ? null
+      : scopedOperationKey('state', {
+        projectKey: session.projectKey,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        caller: null,
+        operationId: explicitOperationId,
+        bindings: [state, generation, detail ?? ''],
+      });
+    if (requestOperationKey !== null && this.#operationApplied(requestOperationKey) !== null) {
+      return {
+        accepted: true,
+        duplicate: true,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        generation: round.generation,
+      };
+    }
     if (state === 'connected') {
       if (generation > round.generation) {
         this.#commitJournal({
           t: 'state',
-          operationKey: stateOperationKey({
-            devSessionId: session.devSessionId,
-            roundId: round.roundId,
-            generation,
-            connected: true,
-            disconnectedAt: null,
-          }),
+          ...requestOperationKey !== null ? { operationKey: requestOperationKey } : {},
           devSessionId: session.devSessionId,
           roundId: round.roundId,
           generation,
@@ -1295,13 +1337,7 @@ export class PersistentSessionStore {
       if (round.disconnectedAt !== null) {
         this.#commitJournal({
           t: 'state',
-          operationKey: stateOperationKey({
-            devSessionId: session.devSessionId,
-            roundId: round.roundId,
-            generation: round.generation,
-            connected: true,
-            disconnectedAt: null,
-          }),
+          ...requestOperationKey !== null ? { operationKey: requestOperationKey } : {},
           devSessionId: session.devSessionId,
           roundId: round.roundId,
           generation: round.generation,
@@ -1329,14 +1365,8 @@ export class PersistentSessionStore {
     if (state === 'reconnecting' || state === 'waiting-device' || state === 'error') {
       const nextGeneration = generation > round.generation ? generation : round.generation;
       const nextDisconnectedAt = round.disconnectedAt === null ? atValue : round.disconnectedAt;
-      const operationKey = stateOperationKey({
-        devSessionId: session.devSessionId,
-        roundId: round.roundId,
-        generation: nextGeneration,
-        connected: false,
-        disconnectedAt: nextDisconnectedAt,
-      });
-      if (this.#operationApplied(operationKey) !== null) {
+      // 已处于同一代次的断线态：重复断线帧保持幂等（不重复写事件）。
+      if (round.disconnectedAt !== null && nextGeneration === round.generation) {
         return {
           accepted: true,
           disconnected: false,
@@ -1354,7 +1384,7 @@ export class PersistentSessionStore {
       }
       this.#commitJournal({
         t: 'state',
-        operationKey,
+        ...requestOperationKey !== null ? { operationKey: requestOperationKey } : {},
         devSessionId: session.devSessionId,
         roundId: round.roundId,
         generation: nextGeneration,
@@ -1396,6 +1426,8 @@ export class PersistentSessionStore {
     clientId,
     reason = 'closed',
     at = undefined,
+    operationKey: operationKeyOption = null,
+    operationId = null,
   } = {}) {
     this.#assertWritable('endRound');
     const closedAt = Number.isFinite(at) ? at : this.#now();
@@ -1444,13 +1476,26 @@ export class PersistentSessionStore {
         roundId: round.roundId,
       };
     }
-    const operationKey = endOperationKey({
-      devSessionId: session.devSessionId,
-      roundId: round.roundId,
-      reason,
-      generation: round.generation,
-    });
-    if (this.#operationApplied(operationKey) !== null) {
+    const caller = { actor, agent, kind, clientId };
+    const explicitOperationId = normalizeOperationId(operationKeyOption) ?? normalizeOperationId(operationId);
+    const operationKey = explicitOperationId !== null
+      ? scopedOperationKey('end', {
+        projectKey: session.projectKey,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        caller,
+        operationId: explicitOperationId,
+        bindings: [reason, round.generation],
+      })
+      : endOperationKey({
+        projectKey: session.projectKey,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        reason,
+        generation: round.generation,
+        caller,
+      });
+    if (operationKey !== null && this.#operationApplied(operationKey) !== null) {
       return {
         ok: true,
         deduplicated: true,
@@ -1527,6 +1572,7 @@ export class PersistentSessionStore {
           directoryName: entry.directoryName,
         };
         const operationKey = gapOperationKey({
+          projectKey: session.projectKey,
           devSessionId: session.devSessionId,
           roundId: round.roundId,
           gap,
@@ -1573,6 +1619,7 @@ export class PersistentSessionStore {
       directoryName: round.archive.directoryName ?? null,
     };
     const operationKey = gapOperationKey({
+      projectKey: session.projectKey,
       devSessionId: session.devSessionId,
       roundId: round.roundId,
       gap,
@@ -1861,9 +1908,8 @@ export class PersistentSessionStore {
 
   #commitJournal(fields) {
     const { operationKey: providedOperationKey, ...entryFields } = fields;
-    const operationKey = typeof providedOperationKey === 'string' && providedOperationKey !== ''
-      ? providedOperationKey
-      : operationKeyForEntry(fields);
+    // 只接受上层显式构造的可信操作键；绝不从事件内容/时间戳推断去重键。
+    const operationKey = isTrustedOperationKey(providedOperationKey) ? providedOperationKey : null;
     const entry = this.#withWriteLock(`commit:${fields.t}`, () => {
       const priorOperation = this.#operationApplied(operationKey);
       if (priorOperation !== null) {
@@ -2461,6 +2507,8 @@ export class PersistentSessionStore {
     const baseSeq = built.baseSeq;
     if (Array.isArray(snapshotDocument.operations)) {
       for (const operation of snapshotDocument.operations) {
+        // 旧版（c7c48491 及更早）快照里的 operations 键由内容推导，不可信，直接忽略。
+        if (!isTrustedOperationKey(operation.key)) continue;
         this.#operationIndex.set(operation.key, Object.freeze({
           key: operation.key,
           seq: operation.seq,
@@ -2468,55 +2516,6 @@ export class PersistentSessionStore {
           devSessionId: operation.devSessionId ?? null,
           roundId: operation.roundId ?? null,
         }));
-      }
-    }
-    // 旧快照没有 operations 表时，从轮次状态重建可推导的稳定操作键（open/end/gap），
-    // 保证跨重启/再次重启仍能识别回包不明的已完成操作。
-    for (const session of built.sessions) {
-      for (const round of session.rounds) {
-        const openKey = openOperationKey(session.projectKey, round.runtimeSessionId, round.openedAt);
-        if (openKey !== null && !this.#operationIndex.has(openKey)) {
-          this.#operationIndex.set(openKey, Object.freeze({
-            key: openKey,
-            seq: baseSeq,
-            t: 'open',
-            devSessionId: session.devSessionId,
-            roundId: round.roundId,
-          }));
-        }
-        if (round.state === 'closed') {
-          const endKey = endOperationKey({
-            devSessionId: session.devSessionId,
-            roundId: round.roundId,
-            reason: round.closeReason,
-            generation: round.generation,
-          });
-          if (endKey !== null && !this.#operationIndex.has(endKey)) {
-            this.#operationIndex.set(endKey, Object.freeze({
-              key: endKey,
-              seq: baseSeq,
-              t: 'end',
-              devSessionId: session.devSessionId,
-              roundId: round.roundId,
-            }));
-          }
-        }
-        for (const gap of round.gaps) {
-          const gapKey = gapOperationKey({
-            devSessionId: session.devSessionId,
-            roundId: round.roundId,
-            gap,
-          });
-          if (gapKey !== null && !this.#operationIndex.has(gapKey)) {
-            this.#operationIndex.set(gapKey, Object.freeze({
-              key: gapKey,
-              seq: baseSeq,
-              t: 'gap',
-              devSessionId: session.devSessionId,
-              roundId: round.roundId,
-            }));
-          }
-        }
       }
     }
     let changed = built.changed;
@@ -2594,7 +2593,7 @@ export class PersistentSessionStore {
             });
             break;
           }
-          const entryOperationKey = operationKeyForEntry(entry);
+          const entryOperationKey = isTrustedOperationKey(entry.operationKey) ? entry.operationKey : null;
           if (entryOperationKey !== null && this.#operationIndex.has(entryOperationKey)) {
             // 完整记录按稳定操作键去重：序号连续消费，但不重复应用已确认操作。
             maxSeq = entry.seq;
