@@ -804,6 +804,7 @@ export class DevSessionIndex {
         if (current.targetDeviceId !== null) {
           const activeKey = `${current.projectKey}\u0000${current.targetDeviceId}`;
           if (this.#activeByTarget.get(activeKey) === workspaceDevSessionId) this.#activeByTarget.delete(activeKey);
+          this.#releaseTargetOwnerIfIdle(current.targetDeviceId);
         }
       }
       return { ok: true, removed: true, workspaceClosed: true };
@@ -843,7 +844,6 @@ export class DevSessionIndex {
       if (owner !== undefined && owner !== current.projectKey) {
         return { ok: false, code: 'session/scope-required', problem: `targetDeviceId ${nextTarget} belongs to another project` };
       }
-      if ('targetDeviceId' in current) this.#targetOwners.delete(current.targetDeviceId);
       if (nextTarget !== null) this.#targetOwners.set(nextTarget, current.projectKey);
     }
     const nextState = state === undefined ? current.state : state;
@@ -862,7 +862,9 @@ export class DevSessionIndex {
     if (current.targetDeviceId !== null && current.targetDeviceId !== nextTarget) {
       const oldKey = `${current.projectKey}\u0000${current.targetDeviceId}`;
       if (this.#activeByTarget.get(oldKey) === devSessionId) this.#activeByTarget.delete(oldKey);
+      this.#releaseTargetOwnerIfIdle(current.targetDeviceId);
     }
+    if (nextTarget !== null && nextState === 'closed') this.#releaseTargetOwnerIfIdle(nextTarget);
     return { ok: true, code: null, problem: null };
   }
 
@@ -914,6 +916,20 @@ export class DevSessionIndex {
 
   activeDevSessionForTarget(projectKey, targetDeviceId) {
     return this.#activeByTarget.get(`${projectKey}\u0000${targetDeviceId}`) ?? null;
+  }
+
+  /**
+   * DOT-007：目标归属只约束当前活跃/打开中的 DevSession，不再永久绑死首个项目。
+   * 当目标上不再有任何未关闭会话或打开的通道时释放归属，显式分配给多个项目的
+   * 同一设备才能在前一项目关闭后由另一项目使用；同时并发期间仍保留跨项目保护。
+   */
+  #releaseTargetOwnerIfIdle(targetDeviceId) {
+    if (targetDeviceId === null) return;
+    for (const [devSessionId, session] of this.#devSessions) {
+      if (session.targetDeviceId !== targetDeviceId) continue;
+      if (session.state !== 'closed' || this.channelsOfWorkspace(devSessionId).length > 0) return;
+    }
+    this.#targetOwners.delete(targetDeviceId);
   }
 
   /** 测试/组合根 teardown 一次性复位；运行期封闭终态仍不可复活。 */

@@ -25,6 +25,7 @@ import { createActionDispatcher, FLASH_LIVE_AUTH } from '../host/actions.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { createHostServer } from '../host/host-server.js';
 import { actionHarness } from './action-harness.mjs';
+import { seedHostDeviceAccess } from './device-access-fixture.mjs';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 import { TOOLS } from '../host/mcp-face.js';
 import { createHash } from 'node:crypto';
@@ -137,6 +138,10 @@ test('zero-approval direct path: serial + SSH + debug + flash with no UI and no 
     },
   });
   t.after(() => root.dispose().catch(() => {}));
+  await seedHostDeviceAccess(root, PROJECT_A, [{
+    probeRef: PROBE_REF, kind: 'usb-jtag', locator: `usb-jtag://303A:1001/${MAC}`,
+    serial: MAC, serialNumber: MAC, mac: MAC,
+  }]);
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A, agent: 'codex-full-access', pid: 71 }).token;
   const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B, agent: 'codex-full-access', pid: 72 }).token;
@@ -262,6 +267,14 @@ test('DOT-001: default probe enumeration passes authenticated ctx; injected list
     },
   });
   t.after(() => root.dispose().catch(() => {}));
+  await seedHostDeviceAccess(root, PROJECT_A, ports.map((port) => ({
+    probeRef: `usb-serial:${port.path}`,
+    kind: 'usb-serial-function',
+    locator: port.path,
+    serialNumber: port.serialNumber,
+    vendorId: port.vendorId,
+    productId: port.productId,
+  })));
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A }).token;
   const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B }).token;

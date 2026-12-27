@@ -30,6 +30,11 @@ import {
   interfacePresenceOf,
 } from './session-state.js';
 import { DEVICE_WAIT_CODES } from './device-wait.js';
+import {
+  PhysicalPortLock,
+  canonicalPortPath,
+  physicalPortResourceKeys,
+} from './physical-port-lock.js';
 
 /**
  * Owns every open serial or SSH session for the Host plugin. Sessions are kept
@@ -166,7 +171,7 @@ function sameIdentityValue(left, right) {
 }
 
 function normalizedPathOf(value) {
-  return typeof value === 'string' && value.trim().length > 0 ? value.trim().toUpperCase() : null;
+  return canonicalPortPath(value);
 }
 
 function identityOf(session) {
@@ -239,8 +244,13 @@ export class SerialLogService {
   #disposed = false;
   #openReservations = new Map();
   #openTargets = new Map();
+  /** 物理端口互斥（item195 唯一实现；组合根可注入同一实例供调试跨角色共享）。 */
+  #portLock;
+  #portLockTokens = new Map();
+  #ownsPortLock = true;
 
   constructor({
+    physicalPortLock,
     createSession,
     sessionFactory,
     createSshTerminalSession,
@@ -277,6 +287,13 @@ export class SerialLogService {
     if (registry !== undefined && registry !== null && typeof registry.nameOf !== 'function') {
       throw new TypeError('registry must provide nameOf()');
     }
+    if (physicalPortLock !== undefined && (physicalPortLock === null
+      || typeof physicalPortLock.acquire !== 'function'
+      || typeof physicalPortLock.release !== 'function')) {
+      throw new TypeError('physicalPortLock must provide acquire()/release()');
+    }
+    this.#ownsPortLock = physicalPortLock === undefined;
+    this.#portLock = physicalPortLock ?? new PhysicalPortLock();
 
     this.catalog = catalog ?? null;
     this.createSession = createSession ?? sessionFactory ?? ((options) => new SerialSession({
@@ -1118,12 +1135,12 @@ export class SerialLogService {
     if (this.#disposed) {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
     }
-    const requestedPath = hasPath ? path.trim().toUpperCase() : null;
+    const requestedPath = hasPath ? canonicalPortPath(path) : null;
     const requestedStableId = requestedStableIdOf(stableIdValue);
     const catalogMatches = requestedPath === null
       ? []
       : catalogPorts.filter((port) => port !== null && typeof port === 'object'
-        && typeof port.path === 'string' && port.path.trim().toUpperCase() === requestedPath);
+        && typeof port.path === 'string' && canonicalPortPath(port.path) === requestedPath);
     if (requestedPath !== null && catalogMatches.length > 1) {
       throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, `端口 ${path} 匹配到多个设备，无法自动选择`);
     }
@@ -1237,12 +1254,17 @@ export class SerialLogService {
 
     if (hasPath) {
       const stale = [];
-      for (const { id: existingId, session: existing } of candidateEntries) {
+      for (const entry of candidateEntries) {
+        const { id: existingId, session: existing } = entry;
         const info = identityOf(existing);
         if (info.path === null || info.path !== requestedPath) continue;
         if (this.#projectedStateOf(existingId) === 'closed') {
           stale.push(existingId);
           continue;
+        }
+        if (resolveProjectKey(entry.projectKey) !== projectKeyResolved) {
+          // 跨项目冲突只报结构化 busy，不泄露持有者项目/会话/名字等任何细节。
+          throw new SerialSessionError('port/busy', 'Serial port is busy', { reason: 'port-busy' });
         }
         throw new SerialSessionError(
           'session/already-active',
@@ -1314,48 +1336,70 @@ export class SerialLogService {
     if (reconnectDelaysMs !== undefined) sessionOptions.reconnectDelaysMs = [...reconnectDelaysMs];
     if (waitForDeviceMs !== undefined) sessionOptions.waitForDeviceMs = waitForDeviceMs;
 
-    const session = this.createSession(sessionOptions);
-    const sessionMeta = normalizeSessionMeta({
-      channel,
-      origin,
-      dshSessionId,
+    // 在创建会话/调用驱动 open 之前，按物理端口（含别名与目录强身份）原子占位：
+    // 跨项目/跨角色并发或顺序打开同一物理口只有一个能通过；失败方不建会话、不碰驱动。
+    const portLockKeys = physicalPortResourceKeys({
+      path: requestedPath,
+      stableId: requestedStableIdOf(stableIdValue),
+      strongStableId,
+      catalogIdentity,
+      effectiveStableId,
+    });
+    const portLockToken = this.#acquirePortLock(portLockKeys, {
+      sessionId,
       projectKey: projectKeyResolved,
-      createdAt,
-      agent,
-    }, this.#now);
-    const localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
-    const serialTargetDeviceId = serialTargetDeviceIdOf({
-      explicit: requestedTargetDeviceId,
-      projectKey: sessionMeta.projectKey,
-      stableId: effectiveStableId,
     });
-    const separationProblem = identitySeparationProblem({
-      targetDeviceId: serialTargetDeviceId,
-      executionHostId: localHostId,
-    });
-    if (separationProblem !== null) {
-      throw new SerialSessionError('session/validation-failed', separationProblem);
+
+    let session;
+    let sessionMeta;
+    let serialTargetDeviceId;
+    try {
+      session = this.createSession(sessionOptions);
+      sessionMeta = normalizeSessionMeta({
+        channel,
+        origin,
+        dshSessionId,
+        projectKey: projectKeyResolved,
+        createdAt,
+        agent,
+      }, this.#now);
+      const localHostId = executionHostDigest('local-host', sessionMeta.projectKey);
+      serialTargetDeviceId = serialTargetDeviceIdOf({
+        explicit: requestedTargetDeviceId,
+        projectKey: sessionMeta.projectKey,
+        stableId: effectiveStableId,
+      });
+      const separationProblem = identitySeparationProblem({
+        targetDeviceId: serialTargetDeviceId,
+        executionHostId: localHostId,
+      });
+      if (separationProblem !== null) {
+        throw new SerialSessionError('session/validation-failed', separationProblem);
+      }
+      const initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
+        ? session.getGeneration()
+        : 0;
+      this.#registry.add({
+        devSessionId: sessionId,
+        channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
+        role: CHANNEL_ROLE.SERIAL,
+        projectKey: sessionMeta.projectKey,
+        targetDeviceId: serialTargetDeviceId,
+        executionHostId: localHostId,
+        generation: initialGeneration,
+        state: 'opening',
+        session,
+        meta: sessionMeta,
+        ...workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId },
+      });
+      // 串口也一样：给了名字就存进注册表，没给就按 §3.5 在打开时补 `${path} #${n}`。
+      const requestedName = cleanName(name);
+      if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
+      else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
+    } catch (error) {
+      this.#releasePortLock(sessionId, portLockToken);
+      throw error;
     }
-    const initialGeneration = typeof session.getGeneration === 'function' && Number.isInteger(session.getGeneration())
-      ? session.getGeneration()
-      : 0;
-    this.#registry.add({
-      devSessionId: sessionId,
-      channelId: `${sessionId}:${CHANNEL_ROLE.SERIAL}`,
-      role: CHANNEL_ROLE.SERIAL,
-      projectKey: sessionMeta.projectKey,
-      targetDeviceId: serialTargetDeviceId,
-      executionHostId: localHostId,
-      generation: initialGeneration,
-      state: 'opening',
-      session,
-      meta: sessionMeta,
-      ...workspaceDevSessionId === undefined ? {} : { workspaceDevSessionId },
-    });
-    // 串口也一样：给了名字就存进注册表，没给就按 §3.5 在打开时补 `${path} #${n}`。
-    const requestedName = cleanName(name);
-    if (requestedName !== null) this.#registry.setName(sessionId, requestedName);
-    else this.#assignFallbackName(sessionId, 'serial', sessionOptions.path || 'serial');
 
     // 每个等待点后都复核：占位仍在、注册仍是这条、没有被关闭/销毁。
     const openAborted = () => this.#disposed
@@ -1404,6 +1448,8 @@ export class SerialLogService {
       this.#announceOpened(sessionId);
       return session;
     } catch (error) {
+      // 打开失败必须立刻释放占位，让其他项目/重试可以重新尝试同一个物理口。
+      this.#releasePortLock(sessionId, portLockToken);
       const stillRegistered = this.#registry.session(sessionId, { scope: GLOBAL_SCOPE }) === session;
       const closing = this.#closingFor.has(sessionId);
       if (stillRegistered && !closing && !this.#disposed) {
@@ -1532,6 +1578,27 @@ export class SerialLogService {
    * 优先按项目作用域 + 历史身份复用已有会话。身份不明或冲突时禁止自动接管，
    * 返回结构化错误让调用方显式选择，绝不静默挑一条。
    */
+  #acquirePortLock(keys, { sessionId, projectKey }) {
+    const token = this.#portLock.acquire(keys, { ownerId: sessionId, projectKey });
+    if (token === null) {
+      if (!Array.isArray(keys) || keys.length === 0) return null;
+      // 冲突只返回结构化 busy，不带任何持有者（项目/会话/路径）信息。
+      throw new SerialSessionError('port/busy', 'Serial port is busy', { reason: 'port-busy' });
+    }
+    this.#portLockTokens.set(sessionId, token);
+    return token;
+  }
+
+  #releasePortLock(sessionId, token = undefined) {
+    const stored = this.#portLockTokens.get(sessionId);
+    const effective = token ?? stored;
+    if (effective === undefined) return false;
+    if (stored !== undefined && token !== undefined && stored !== token) return false;
+    const released = this.#portLock.release(sessionId, effective);
+    if (released) this.#portLockTokens.delete(sessionId);
+    return released;
+  }
+
   #findReusableSession({ entries, stableId, path, catalogIdentity, scope, projectKey }) {
     const candidates = entries.filter(({ id, session, meta }) =>
       this.#projectedStateOf(id) !== 'closed'
@@ -2160,6 +2227,11 @@ export class SerialLogService {
     return view;
   }
 
+  /** item195 共享物理端口锁实例（组合根注入同一实例供调试跨角色共享）。 */
+  get physicalPortLock() {
+    return this.#portLock;
+  }
+
   /** 读取一个 SSH 终端归档视图（活跃或已关闭），无归档返回 null。只读，不写索引/时间线。 */
   async getSshTerminalArchive(sessionId) {
     if (!this.#archive.available) return null;
@@ -2259,6 +2331,8 @@ export class SerialLogService {
     const closedAt = this.#now();
     const closedData = this.#closedEventData(sessionId, closedAt, { entry, detail: endDetail });
     this.#registry.remove(sessionId);
+    // 只有真正成功关闭当前会话才释放它自己的 token 占位；迟到的旧 id close 不会走到这里。
+    this.#releasePortLock(sessionId);
     this.#detachLineTap(sessionId);
     this.#emitSessionEnd(sessionId, endDetail);
     this.#endClosing(sessionId);
@@ -3096,6 +3170,11 @@ export class SerialLogService {
     this.#scanner?.dispose();
     this.#openReservations.clear();
     this.#openTargets.clear();
+    // 自己持有的物理端口占位只释放自己的 owner/token；若共享锁由组合根注入，
+    // 不能 clear() 掉其它角色（debug）仍持有的锁。
+    for (const [ownerId, token] of [...this.#portLockTokens]) this.#releasePortLock(ownerId, token);
+    this.#portLockTokens.clear();
+    if (this.#ownsPortLock) this.#portLock.clear();
     const entries = this.#registry.entries({ scope: GLOBAL_SCOPE });
     const endDetails = new Map();
     for (const entry of entries) {

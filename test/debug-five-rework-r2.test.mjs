@@ -18,6 +18,7 @@ import { DEBUG_LIMITS, DEBUG_ACTIONS } from '../host/debug-tools-contract.js';
 import { summarizeExperiment, intervalsFromEvents } from '../host/debug-experiment-math.js';
 import { TOOLS, TOOL_NAMES, toolArgumentProblem } from '../host/mcp-face.js';
 import { actionHarness } from './action-harness.mjs';
+import { createTestDeviceAccess, jtagAccessRef } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const PROJECT = 'project-a';
@@ -92,10 +93,12 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     SKYLIGHT_DEBUG_OPENOCD: '1', SKYLIGHT_HOME: isolated, SKYLIGHT_OPENOCD_PATH: process.execPath,
   };
   const devices = createDeviceService({ now });
+  const deviceAccess = createTestDeviceAccess({ devices, now, grants: [{ projectKey: PROJECT, refs: [jtagAccessRef(MAC)] }] });
   const created = [];
   const debugTools = createDebugToolService({
     enabled,
     devices,
+    deviceAccess,
     serial,
     audit,
     env,

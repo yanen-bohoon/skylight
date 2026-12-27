@@ -19,6 +19,7 @@ import { DRIVER_REGISTRY, DRIVERS } from '../host/driver-catalog.js';
 import { ACTION_LIST } from '../host/protocol.js';
 import { TOOL_NAMES } from '../host/mcp-face.js';
 import { actionHarness } from './action-harness.mjs';
+import { createTestDeviceAccess, jtagAccessRef } from './device-access-fixture.mjs';
 
 /**
  * v1.3 item 131：旧 D4 debug.openocd 壳入口清理 + 五工具仍可用的防回归。
@@ -125,11 +126,13 @@ function makeFiveHarness({ controlAuthorizer = null,
   const home = tempHome();
   const resolvedEnv = env ?? gateEnv(home);
   const devices = createDeviceService({ now });
+  const deviceAccess = createTestDeviceAccess({ devices, now, grants: [{ projectKey: PROJECT, refs: [jtagAccessRef(MAC)] }] });
   const created = [];
   const grantsList = grants ?? [defaultGrant()];
   const debugTools = createDebugToolService({
     enabled,
     devices,
+    deviceAccess,
     serial: null,
     audit: null,
     env: resolvedEnv,

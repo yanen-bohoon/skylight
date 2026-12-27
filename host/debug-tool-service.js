@@ -71,6 +71,16 @@ import { evaluateGrant, isCleanupGrant } from './debug-grants.js';
 import { authorizeHostAction } from './actions.js';
 import { loadElfFile } from './debug-elf.js';
 import { CHANNEL_ROLE } from './session-registry.js';
+import {
+  PhysicalPortLock,
+  PHYSICAL_PORT_BUSY_REASON,
+  physicalPortResourceKeys,
+} from './physical-port-lock.js';
+import {
+  accessRefMatchesProbe,
+  accessRefMatchesTarget,
+  createDeviceAccessRegistry,
+} from './device-access-registry.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -324,6 +334,8 @@ export function createDebugToolService({
   registry = null,
   sessionBudget = null,
   portGroupBudget = null,
+  deviceAccess = null,
+  physicalPortLock = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
@@ -407,6 +419,26 @@ export function createDebugToolService({
   const sessionRegistry = registry !== null && typeof registry?.add === 'function' ? registry : null;
   const registeredDebugChannels = new Set();
 
+  // DOT-007：共享物理端口互斥（item195 唯一实现）与 Host 私有项目设备访问表。
+  if (physicalPortLock !== null && (physicalPortLock === undefined
+    || typeof physicalPortLock?.acquire !== 'function'
+    || typeof physicalPortLock?.release !== 'function')) {
+    throw new TypeError('createDebugToolService physicalPortLock 必须提供 acquire()/release()');
+  }
+  const sharedPortLock = physicalPortLock ?? new PhysicalPortLock();
+  const debugPhysicalLocks = new Map();
+  const memoryDeviceAccessDocument = { value: { version: 1, projects: {} } };
+  const deviceAccessRegistry = deviceAccess ?? (devices !== null
+    ? createDeviceAccessRegistry({
+      documentStore: {
+        async read() { return memoryDeviceAccessDocument.value; },
+        async write(document) { memoryDeviceAccessDocument.value = document; },
+      },
+      devices,
+      now,
+    })
+    : null);
+
   /**
    * G4 / G5 单卡多通道：debug 会话优先以显式 `workspaceDevSessionId`（或同目标已打开的串口会话 id）
    * 作为同一 DevSession 工作区下的 `role:'debug'` Channel 登记；没有可挂接工作区时沿用自身 sessionId。
@@ -481,6 +513,48 @@ export function createDebugToolService({
     } catch (error) {
       return { ok: false, problem: error instanceof Error ? error.message : String(error) };
     }
+  }
+
+  /**
+   * DOT-007：open 若显式挂接既有工作区，在驱动提交前复核该工作区仍存在且
+   * 代次/通道身份未变化；已关闭、换绑或代次推进都按 stale_session 结构化拒绝。
+   */
+  function workspaceBindingAtOpen(params, scope) {
+    const workspaceId = typeof params?.workspaceDevSessionId === 'string'
+      && params.workspaceDevSessionId.trim() !== ''
+      ? params.workspaceDevSessionId.trim()
+      : null;
+    if (workspaceId === null || sessionRegistry === null || typeof sessionRegistry.resolveByWorkspace !== 'function') {
+      return { ok: true, workspaceId, entry: null };
+    }
+    let entry = null;
+    try { entry = sessionRegistry.resolveByWorkspace(workspaceId, { scope }); } catch { entry = null; }
+    if (entry === null || entry.projectKey !== scope.projectKey || entry.devSessionState === 'closed') {
+      return {
+        ok: false,
+        failure: debugEnvelopeError('stale_session', '工作区不存在、已关闭或不属于当前项目', {
+          stage: 'validate', executed: false,
+          details: { reason: 'workspace-unavailable', workspaceDevSessionId: workspaceId },
+        }),
+      };
+    }
+    return { ok: true, workspaceId, entry, channelId: entry.channelId, generation: entry.generation };
+  }
+
+  function workspaceBindingProblem(initial, scope) {
+    if (initial.ok !== true) return initial.failure;
+    if (initial.entry === null) return null;
+    let current = null;
+    try { current = sessionRegistry.resolveByWorkspace(initial.workspaceId, { scope }); } catch { current = null; }
+    if (current === null || current.projectKey !== scope.projectKey
+      || current.devSessionState === 'closed'
+      || current.channelId !== initial.channelId || current.generation !== initial.generation) {
+      return debugEnvelopeError('stale_session', '工作区代次已变化或已关闭，旧现场失效', {
+        stage: 'validate', executed: false,
+        details: { reason: 'workspace-generation-changed', workspaceDevSessionId: initial.workspaceId },
+      });
+    }
+    return null;
   }
 
   function unregisterDebugChannel(key) {
@@ -1973,7 +2047,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     } catch (error) {
       failure = error;
     }
-    const parts = enumerationParts(result);
+    const parts = await filterEnumerationByAccess(scope, enumerationParts(result));
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
     const offlineTarget = authorized.length === 0 && parts.matched.length === 0 && !failed
@@ -2011,13 +2085,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         unauthorized: parts.unauthorized.length,
         unrecognized: parts.unrecognized,
         target: offlineTarget,
-        unauthorizedProbes: state === 'unauthorized'
-          ? parts.unauthorized.slice(0, 8).map((probe) => ({
-            probeRef: typeof probe?.probeRef === 'string' ? probe.probeRef : null,
-            kind: typeof probe?.kind === 'string' ? probe.kind : null,
-            locator: typeof probe?.locator === 'string' ? probe.locator : null,
-          }))
-          : [],
+        // 越权拒绝不泄露其他项目/设备绑定细节：未授权探针只计数，不回显定位器。
+        unauthorizedProbes: [],
         ...(failure === null ? {} : { error: failure?.message ?? String(failure) }),
       },
     });
@@ -2142,6 +2211,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         serial: mac,
         availableProbes: list.length,
         availablePortGroups,
+        rawProbe: probe,
       },
     };
   }
@@ -2176,6 +2246,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           details: { reason: live?.reason ?? 'audit-unavailable', grantAction: action },
           next: 'verify the project token scope, session generation and target device; no human approval is available',
         }) };
+      }
+    }
+    if (auth.ok === true && deviceAccessRegistry !== null && typeof deviceId === 'string' && deviceId !== '') {
+      const allowed = await deviceAccessRegistry.isDeviceAllowed(scope.projectKey, deviceId);
+      if (!allowed) {
+        recordAudit(ctx, auditAction, 'blocked', 'permission_denied', {
+          reason: 'device-not-authorized',
+          stage: 'authorize',
+          deviceId,
+          ...sessionId === null ? {} : { sessionId },
+          ...runId === null ? {} : { runId },
+          ...requestId === null ? {} : { requestId },
+        });
+        return { failure: deviceNotAuthorizedFailure('authorize') };
       }
     }
     const grant = auth.ok ? auth.grant : null;
@@ -2216,6 +2300,87 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       ...textOf(grantRef) === null ? {} : { grantId: textOf(grantRef) },
       grantResult: 'used',
     };
+  }
+
+  /** 项目令牌无权决定允许集合：所有拒绝文案/细节保持通用，不带其他项目或绑定细节。 */
+  function deviceNotAuthorizedFailure(stage = 'authorize', reason = 'device-not-authorized') {
+    return debugEnvelopeError('permission_denied', '设备不在本项目 Host 受信允许集合中，拒绝连接', {
+      stage,
+      executed: false,
+      details: { reason },
+    });
+  }
+
+  async function filterEnumerationByAccess(scope, parts) {
+    if (deviceAccessRegistry === null) {
+      return {
+        ...parts,
+        authorized: [],
+        unauthorized: [...parts.authorized, ...parts.unauthorized],
+        accessDenied: parts.authorized.length,
+      };
+    }
+    const snapshot = await deviceAccessRegistry.snapshot(scope.projectKey);
+    const authorized = [];
+    const denied = [];
+    for (const probe of parts.authorized) {
+      const allowed = snapshot.devices.some((ref) => accessRefMatchesProbe(ref, probe));
+      (allowed ? authorized : denied).push(probe);
+    }
+    return {
+      matched: parts.matched,
+      authorized,
+      unauthorized: [...parts.unauthorized, ...denied],
+      unrecognized: parts.unrecognized,
+      accessDenied: denied.length,
+    };
+  }
+
+  // item195 同一资源键规范：按探针 locator/路径 + 强身份生成跨角色共享键。
+  function physicalPortKeysOfProbe(probe) {
+    const raw = isPlainObject(probe) ? probe : {};
+    const locator = textOf(raw.locator) ?? textOf(raw.path) ?? null;
+    const path = textOf(raw.path) ?? locator;
+    return physicalPortResourceKeys({
+      path,
+      stableId: textOf(raw.stableId) ?? textOf(raw.pnpId),
+      strongStableId: textOf(raw.pnpId) ?? textOf(raw.stableId),
+      effectiveStableId: textOf(raw.serialNumber) ?? textOf(raw.serial) ?? textOf(raw.mac),
+      catalogIdentity: {
+        path: locator,
+        stableId: textOf(raw.stableId) ?? null,
+        pnpId: textOf(raw.pnpId) ?? null,
+        serialNumber: textOf(raw.serialNumber) ?? textOf(raw.serial) ?? textOf(raw.mac) ?? null,
+      },
+    });
+  }
+
+  function acquirePhysicalPortLock(reservation, probe) {
+    const keys = physicalPortKeysOfProbe(probe);
+    if (keys.length === 0) return { ok: false, reason: 'port-identity-unavailable' };
+    const ownerId = reservation.id;
+    const token = sharedPortLock.acquire(keys, { ownerId, projectKey: reservation.projectKey });
+    if (token === null) return { ok: false, reason: PHYSICAL_PORT_BUSY_REASON };
+    const lock = { ownerId, token, keys };
+    reservation.physicalLock = lock;
+    debugPhysicalLocks.set(ownerId, lock);
+    return { ok: true, lock };
+  }
+
+  function releasePhysicalPortLock(lock) {
+    if (lock === null || lock === undefined) return false;
+    const released = sharedPortLock.release(lock.ownerId, lock.token);
+    if (released) debugPhysicalLocks.delete(lock.ownerId);
+    return released;
+  }
+
+  function physicalPortBusyFailure() {
+    return debugEnvelopeError('busy', '物理端口/探针已被其他会话占用；不同物理资源可并发', {
+      stage: 'preflight',
+      executed: false,
+      retryable: true,
+      details: { reason: PHYSICAL_PORT_BUSY_REASON, resource: 'physical-port' },
+    });
   }
 
   // 跨会话互斥按实际物理资源（目标 deviceId / 探针 probeRef / probeSerial / probeLocator /
@@ -2346,6 +2511,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function releaseReservation(reservation, reason = null) {
     if (reservation === null || reservation === undefined) return;
     if (reservations.get(reservation.id) === reservation) reservations.delete(reservation.id);
+    // 只有确认释放占用（打开失败已清理/关闭成功）才释放共享物理端口锁；unknown 保留占用。
+    if (reservation.physicalLock !== undefined && reservation.physicalLock !== null) {
+      releasePhysicalPortLock(reservation.physicalLock);
+      reservation.physicalLock = null;
+    }
     reservation.releasedAt = now();
     reservation.releaseReason = reason;
   }
@@ -2651,6 +2821,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
+    const workspaceBinding = workspaceBindingAtOpen(params, scope);
+    if (workspaceBinding.ok !== true) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'stale_session', {
+        reason: workspaceBinding.failure.error.details?.reason ?? 'workspace-unavailable',
+        stage: 'preflight', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return workspaceBinding.failure;
+    }
     // 启动前同步原子预占唯一资源（目标/探针/端口组）与 Host 资源预算名额：
     // 活跃与在途按唯一预占去重，同资源第二个 open（含并发）在 spawn 前拒绝。
     const initialKeys = resourceKeysOf({ deviceId: target.deviceId, probeRef: textOf(params.probeRef) });
@@ -2662,19 +2840,35 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     }
     try {
-      return await openSessionReserved(ctx, params, scope, target, reservation);
+      return await openSessionReserved(ctx, params, scope, target, reservation, workspaceBinding);
     } finally {
       if (reservation.state === 'opening') releaseReservation(reservation, 'open-finished');
     }
   }
 
-  async function openSessionReserved(ctx, params, scope, target, reservation) {
+  async function openSessionReserved(ctx, params, scope, target, reservation, workspaceBinding) {
     const authorizeConnect = () => requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_session,
       action: 'connect', deviceId: target.deviceId, impact: 'control',
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
+    // DOT-007：先由 Host 项目设备访问表判断允许集合（项目令牌/请求 MAC/历史空闲都不授予控制权）。
+    if (deviceAccessRegistry === null) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
+        reason: 'device-not-authorized', stage: 'authorize', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return deviceNotAuthorizedFailure();
+    }
+    const accessSnapshot = await deviceAccessRegistry.snapshot(scope.projectKey);
+    const allowedTargetRefs = accessSnapshot.devices.filter((ref) => accessRefMatchesTarget(ref, target.deviceId, target.mac));
+    if (allowedTargetRefs.length === 0) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
+        reason: 'device-not-authorized', stage: 'authorize', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return deviceNotAuthorizedFailure();
+    }
+    const expectedAccessRevision = accessSnapshot.revision;
     const probeBinding = await resolveProbeBinding(ctx, params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
@@ -2686,6 +2880,21 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     const probe = probeBinding.binding;
+    const rawProbe = probe.rawProbe ?? probe;
+    // 目标允许集合之外/探针与受信引用不一致/绑定版本已变，都在构造驱动前结构化拒绝。
+    const probeAccess = await deviceAccessRegistry.verifyForOpen({
+      projectKey: scope.projectKey,
+      target: { deviceId: target.deviceId, mac: target.mac },
+      probe: rawProbe,
+      expectedRevision: expectedAccessRevision,
+    });
+    if (probeAccess.ok !== true) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
+        reason: probeAccess.reason ?? 'device-not-authorized',
+        stage: 'authorize', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return deviceNotAuthorizedFailure('authorize', probeAccess.reason ?? 'device-not-authorized');
+    }
     // 枚举解析后拿到真实探针 serial/locator/portGroup，再按完整物理资源键二次核验互斥，
     // 并把这些键并入本预占（同一预占只计一次名额）。
     const fullKeys = resourceKeysOf({
@@ -2711,7 +2920,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     reservation.probeSerial = probe.mac;
     reservation.probeLocator = probe.locator;
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
-    const auth = await authorizeConnect();
+    let auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
@@ -2756,6 +2965,39 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     }
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
+    // DOT-007 最终 pre-driver 复核：令牌活体有效性、访问表绑定版本/探针关系、跨角色物理端口锁。
+    auth = await authorizeConnect();
+    if (auth.failure !== undefined) return auth.failure;
+    const finalAccess = await deviceAccessRegistry.verifyForOpen({
+      projectKey: scope.projectKey,
+      target: { deviceId: target.deviceId, mac: target.mac },
+      probe: rawProbe,
+      expectedRevision: expectedAccessRevision,
+    });
+    if (finalAccess.ok !== true) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
+        reason: finalAccess.reason ?? 'device-not-authorized',
+        stage: 'authorize', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return deviceNotAuthorizedFailure('authorize', finalAccess.reason ?? 'device-not-authorized');
+    }
+    if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
+    const workspaceProblem = workspaceBindingProblem(workspaceBinding, scope);
+    if (workspaceProblem !== null) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'stale_session', {
+        reason: workspaceProblem.error.details?.reason ?? 'workspace-generation-changed',
+        stage: 'validate', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return workspaceProblem;
+    }
+    const portLock = acquirePhysicalPortLock(reservation, rawProbe);
+    if (portLock.ok !== true) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'busy', {
+        reason: portLock.reason ?? PHYSICAL_PORT_BUSY_REASON,
+        stage: 'preflight', requestId: params.requestId, deviceId: target.deviceId,
+      });
+      return physicalPortBusyFailure();
+    }
     const operationId = textOf(ctx?.operationId);
     let adapter;
     const toolPath = textOf(env?.SKYLIGHT_OPENOCD_PATH);
@@ -2882,7 +3124,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     let registered;
     try {
-      registered = registerDevice(scope, evidence, deviceId);
+      registered = await registerDevice(scope, evidence, deviceId, probe, finalAccess);
     } catch (error) {
       const cleanup = await closeFailedOpen(session, reservation, 'register-failed');
       const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
@@ -3083,41 +3325,64 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
   }
 
-  function registerDevice(scope, evidence, deviceId) {
+  async function registerDevice(scope, evidence, deviceId, probe, access) {
     const mac = textOf(evidence.mac)?.toUpperCase();
-    let existing = null;
-    try {
-      existing = devices.deviceState({ scope, deviceId, now: now() });
-    } catch (error) {
-      if (error?.code !== 'device/not-found') throw error;
+    // DOT-007：禁止首次 open 自动占有/登记设备；只从受信访问表按当前 revision 投影。
+    if (deviceAccessRegistry === null) {
+      return { failure: deviceNotAuthorizedFailure('connect') };
     }
-    if (existing === null) {
-      devices.addDevice({
-        projectKey: scope.projectKey,
-        deviceId,
-        alias: `ESP32-S3 ${mac}`,
-        identityEvidence: [{ kind: 'device-identity', value: mac, source: DEBUG_OPENOCD_SOURCE, observedAt: now() }],
-        createdAt: now(),
-      });
-    }
-    const endpoint = devices.observeEndpoint({
+    const rawProbe = probe?.rawProbe ?? probe;
+    const projected = await deviceAccessRegistry.projectForControl({
       projectKey: scope.projectKey,
-      endpointId: `usb-jtag:${mac}`,
-      kind: 'probe',
-      locator: `usb-jtag://303A:1001/${mac}`,
-      generation: 1,
-      deviceId,
-      bindingEvidence: [{ kind: 'device-identity', value: mac, source: DEBUG_OPENOCD_SOURCE, observedAt: now() }],
-      present: true,
-      observedAt: now(),
-      source: DEBUG_OPENOCD_SOURCE,
+      target: { deviceId, mac },
+      probe: rawProbe,
+      expectedRevision: access?.revision ?? null,
     });
-    if (endpoint.binding !== 'confirmed') {
+    if (projected.ok !== true) {
+      return {
+        failure: debugEnvelopeError('permission_denied', '设备访问/绑定复核失败，未登记设备', {
+          stage: 'connect',
+          executed: true,
+          details: { reason: projected.reason ?? 'device-not-authorized' },
+        }),
+      };
+    }
+    let state;
+    try {
+      state = devices.deviceState({ scope, deviceId, now: now() });
+    } catch (error) {
+      return {
+        failure: debugEnvelopeError('permission_denied', `设备投影不存在：${error?.message ?? error}`, {
+          stage: 'connect',
+          executed: true,
+          details: { reason: 'binding-not-projected' },
+        }),
+      };
+    }
+    const identityMatches = Array.isArray(state.identityEvidence)
+      && state.identityEvidence.some((item) => (item.kind === 'device-identity' || item.kind === 'board-id')
+        && item.value === mac);
+    if (!identityMatches) {
+      return {
+        failure: debugEnvelopeError('permission_denied', '设备身份与投影证据不一致', {
+          stage: 'connect',
+          executed: true,
+          details: { reason: 'binding-not-confirmed' },
+        }),
+      };
+    }
+    const endpoint = state.endpoints.find((candidate) => candidate.endpointId === projected.endpointId) ?? null;
+    if (endpoint === null || endpoint.binding !== 'confirmed') {
       return {
         failure: debugEnvelopeError('permission_denied', 'USB-JTAG 端点没有与设备身份形成确定绑定', {
           stage: 'connect',
           executed: true,
-          details: { reason: 'binding-not-confirmed', deviceId, endpointId: endpoint.endpointId, binding: endpoint.binding },
+          details: {
+            reason: 'binding-not-confirmed',
+            deviceId,
+            endpointId: projected.endpointId,
+            binding: endpoint?.binding ?? 'missing',
+          },
         }),
       };
     }
@@ -6791,6 +7056,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     // Host 关闭收尾：已关闭的预占已在 performClose 归还；仍保留的 unknown/在途条目随实例销毁清空。
     reservations.clear();
+    for (const lock of [...debugPhysicalLocks.values()]) releasePhysicalPortLock(lock);
+    debugPhysicalLocks.clear();
     for (const trace of traces.values()) stopTrace(trace, 'host-shutdown');
     for (const experiment of experiments.values()) cancelExperiment(experiment, 'host-shutdown');
     for (const plan of plans.values()) {

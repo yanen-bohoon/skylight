@@ -539,6 +539,7 @@ function createSecretStore({ dir, fileSystem }) {
  *   audit: object,
  *   hostAudit: object,
  *   projects: object,
+ *   deviceAccess: object,
  *   secrets: object,
  * }}
  */
@@ -568,6 +569,8 @@ export function createSshStorage({
     // 第三阶段跨周期证据（DeviceTimeline）：同目录、独立文件，Host 重启后可读。
     deviceTimeline: documentAt('deviceTimeline', 'device-timeline.json', { p5SwitchAware: true }),
     projects: documentAt('projects', 'projects.json'),
+    // DOT-007：Host 私有项目设备访问表（允许集合，空集合即撤销；与物理端口锁分开）。
+    deviceAccess: documentAt('deviceAccess', 'device-access.json'),
     secrets: secretStore ?? createSecretStore({ dir, fileSystem }),
   };
 }

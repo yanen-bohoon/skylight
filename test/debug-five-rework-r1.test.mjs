@@ -20,6 +20,7 @@ import {
   normalizeGrant,
 } from '../host/debug-grants.js';
 import { actionHarness } from './action-harness.mjs';
+import { createTestDeviceAccess, jtagAccessRef } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const GRANT_CLI = fileURLToPath(new URL('../scripts/debug-five/grant.mjs', import.meta.url));
@@ -136,11 +137,13 @@ function makeHarness({ controlAuthorizer = null,
   const isolatedHome = home ?? tempHome();
   const effectiveEnv = env ?? { ...ENV, SKYLIGHT_HOME: isolatedHome };
   const devices = createDeviceService({ now });
+  const deviceAccess = createTestDeviceAccess({ devices, now, grants: [{ projectKey: PROJECT, refs: [jtagAccessRef(MAC)] }] });
   const created = [];
   const grantList = grants === undefined ? [DEFAULT_GRANT] : grants;
   const debugTools = createDebugToolService({
     enabled,
     devices,
+    deviceAccess,
     serial,
     audit,
     env: effectiveEnv,
@@ -222,7 +225,8 @@ test('S1: open requires connect/control grant before spawn; no grant/read-only/w
   const wrongDevice = await h.call('debug.session', {
     ...OPEN_ARGS, requestId: 's1-wrong-device', deviceRef: 'esp32s3:00:00:00:00:00:00',
   });
-  deny(wrongDevice, 'permission_denied', 'device-mismatch');
+  // DOT-007：未在 Host 受信允许集合内的目标统一按 device-not-authorized 拒绝，不泄露已有绑定。
+  deny(wrongDevice, 'permission_denied', 'device-not-authorized');
   assert.equal(h.created.length, 0);
 
   const wrongProbe = await h.call('debug.session', {

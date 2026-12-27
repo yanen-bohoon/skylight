@@ -11,6 +11,7 @@ import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { actionHarness } from './action-harness.mjs';
+import { createTestDeviceAccess, jtagAccessRef } from './device-access-fixture.mjs';
 import { TOOLS } from '../host/mcp-face.js';
 
 /**
@@ -73,6 +74,7 @@ after(async () => {
 function makeHarness({ mode = 'normal', fakeEnv = {}, connectionLogSettleMs = 100, requestTimeoutMs = 600, closeTimeoutMs = 1000 } = {}) {
   const home = mkdtempSync(join(HOME, 'inst-'));
   const devices = createDeviceService({ now: () => T0 });
+  const deviceAccess = createTestDeviceAccess({ devices, now: () => T0, grants: [{ projectKey: PROJECT, refs: [jtagAccessRef(MAC)] }] });
   const created = [];
   const defaultGrant = {
     id: 'g-item117-all',
@@ -87,6 +89,7 @@ function makeHarness({ mode = 'normal', fakeEnv = {}, connectionLogSettleMs = 10
   const debugTools = createDebugToolService({
     enabled: true,
     devices,
+    deviceAccess,
     env: { ...ENV, SKYLIGHT_HOME: home },
     now: () => T0,
     grants: [defaultGrant],

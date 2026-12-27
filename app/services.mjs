@@ -38,6 +38,8 @@ import { SshProfileStore } from '../host/ssh-profile-store.js';
 import { HostKeyVerifier } from '../host/host-key-verifier.js';
 import { createSshStorage, JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { ProjectRegistry } from '../host/project-registry.js';
+import { createDeviceAccessRegistry } from '../host/device-access-registry.js';
+import { PhysicalPortLock } from '../host/physical-port-lock.js';
 
 /**
  * 端口目录：壳端口目录与串口打开时的身份识别都只经它（`listPorts` 是唯一枚举入口）。
@@ -143,6 +145,8 @@ export function createHostServices({
   }
 
   const portCatalog = catalog ?? createProductionPortCatalog();
+  // DOT-007：跨角色（串口/调试）共享同一物理端口互斥实例（item195 唯一实现）。
+  const physicalPortLock = new PhysicalPortLock();
   // G4：唯一共享注册表（含唯一 DevSessionIndex），串口/SSH/debug Channel 同一份登记。
   const sharedRegistry = registry ?? new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
 
@@ -154,6 +158,7 @@ export function createHostServices({
     now,
     transportFactory,
     registry: sharedRegistry,
+    physicalPortLock,
     ...(typeof serialSessionFactory === 'function' ? { createSession: serialSessionFactory } : {}),
     ...(typeof sshSessionFactory === 'function' ? { createSshTerminalSession: sshSessionFactory } : {}),
     ...(typeof transportFactory === 'function' ? { transportFactory } : {}),
@@ -265,6 +270,12 @@ export function createHostServices({
   // ⑥ 批次 1A：最小设备/端点/运行目录。内部动作（devices.* / runs.*）从这里取模型；
   //    不新增 MCP 工具，也不改变 41 个公开动作。
   const devices = createDeviceService({ now });
+  // DOT-007：Host 私有项目设备访问表（允许集合）；受信入口仅 root+shell，DeviceService 做运行时投影。
+  const deviceAccess = createDeviceAccessRegistry({
+    documentStore: storage.deviceAccess,
+    devices,
+    now,
+  });
   // N3：会话关闭 / 串口断开（presence offline）直接驱动设备模型失效；只读动作的名单同步
   // 仍然保留（DeviceService #syncSessions），两条路都到位。
   devices.attachSessionService(serial);
@@ -322,6 +333,8 @@ export function createHostServices({
     now,
     registry: sharedRegistry,
     controlAuthorizer,
+    deviceAccess,
+    physicalPortLock,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
@@ -340,6 +353,7 @@ export function createHostServices({
     audit: hostAudit,
     devices,
     projects,
+    deviceAccess,
     debugTools,
     // 空数组 = 全部装配成功；有内容就是"哪一项没造出来、为什么"，由调用方决定怎么报。
     unavailable: [],

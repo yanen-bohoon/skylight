@@ -1223,6 +1223,10 @@ async function runSerialOpen(ctx) {
     // 第二条迁移路径——内部重连不经过 handler，那条路径会永远缺事件。
     return ok({ session: openedSession(ctx, session) });
   } catch (error) {
+    // 物理端口互斥冲突：结构化 busy，信封里只留固定 reason，不带持有者项目/会话/路径。
+    if (error?.code === 'port/busy' && error?.details?.reason === 'port-busy') {
+      return failure('port/busy', 'Serial port is busy', { details: { reason: 'port-busy' } });
+    }
     return serviceFailure(error, 'session/open-failed');
   }
 }

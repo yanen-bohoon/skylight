@@ -30,6 +30,7 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { resolveScope } from '../host/project-scope.js';
 import { actionHarness } from './action-harness.mjs';
+import { seedHostDeviceAccess } from './device-access-fixture.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const ROOT_TOKEN = Buffer.alloc(32, 9).toString('base64url');
@@ -123,6 +124,7 @@ async function createDebugHost(t, { wrapRegistry = null } = {}) {
     debugAdapterFactory: adapterFactory,
     debugEnumerateProbes: async () => [debugProbe],
   });
+  await seedHostDeviceAccess(root, PROJECT_A, [debugProbe]);
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const harness = actionHarness({ services: root, clients, now: () => clock.value, controlAuthorizer: root.controlAuthorizer });
   const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A }).token;
