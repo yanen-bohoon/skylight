@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
+import { SerialPortTransport } from '../host/serial-transport.js';
 import {
   PhysicalPortLock,
   canonicalPortPath,
@@ -548,4 +550,303 @@ test('DOT-001 shared PhysicalPortLock: atomic rekey rejects occupied target and 
   assert.equal(lock.acquire(['path:COM10'], { ownerId: 'owner-x' }), null);
   lock.clear();
   assert.notEqual(lock.acquire(['path:COM10'], { ownerId: 'owner-x' }), null);
+});
+
+
+class DriverPort extends EventEmitter {
+  constructor(options, driver) {
+    super();
+    // Late driver errors after transport detach must be harmless, like a native
+    // driver swallowing events from a handle that was already released.
+    this.on('error', () => {});
+    this.options = options;
+    this.driver = driver;
+    this.path = options.path;
+    this.isOpen = false;
+    this.handleHeld = false;
+    this.openCalls = 0;
+    this.closeCalls = 0;
+    this.flushCalls = 0;
+    this.pendingCloseCallback = null;
+    this.pendingOpenCallback = null;
+  }
+  get config() { return this.driver.configFor(this.path); }
+  open(callback) {
+    this.openCalls += 1;
+    this.driver.record(this.path, 'open');
+    const finish = () => {
+      if (this.config.openError !== null && this.config.openError !== undefined) {
+        callback(this.config.openError);
+        return;
+      }
+      this.isOpen = true;
+      this.handleHeld = true;
+      callback(null);
+    };
+    if (this.config.openGate !== null && this.config.openGate !== undefined) {
+      this.pendingOpenCallback = finish;
+      this.driver.openStarted.resolve(this);
+      return;
+    }
+    finish();
+  }
+  releaseOpen() {
+    const finish = this.pendingOpenCallback;
+    this.pendingOpenCallback = null;
+    finish?.();
+  }
+  set(_options, callback) {
+    this.driver.record(this.path, 'set');
+    const error = this.config.setError ?? null;
+    if (error !== null) callback(error);
+    else callback(null);
+  }
+  flush(callback) {
+    this.flushCalls += 1;
+    callback(null);
+  }
+  close(callback) {
+    this.closeCalls += 1;
+    this.driver.record(this.path, 'close');
+    this.lastCloseCallback = callback;
+    const mode = this.config.closeMode ?? 'ok';
+    if (mode === 'hang') {
+      this.pendingCloseCallback = callback;
+      return;
+    }
+    if (mode === 'reject') {
+      const error = this.config.closeError
+        ?? Object.assign(new Error('CloseHandle failed'), { code: 'session/close-failed' });
+      callback(error);
+      return;
+    }
+    this.releaseHandle();
+  }
+  releaseHandle() {
+    this.pendingCloseCallback = null;
+    if (!this.handleHeld && !this.isOpen) return;
+    this.handleHeld = false;
+    this.isOpen = false;
+    const callback = this.lastCloseCallback;
+    this.lastCloseCallback = null;
+    if (typeof callback === 'function') callback(null);
+    this.emit('close');
+  }
+  destroy() {}
+}
+
+class FakeNativeDriver {
+  constructor(initial = {}) {
+    this.configs = new Map();
+    for (const [path, config] of Object.entries(initial)) this.configs.set(path.toUpperCase(), { ...config });
+    this.ports = new Map();
+    this.calls = new Map();
+    this.openStarted = Promise.withResolvers();
+  }
+  configFor(path) {
+    return this.configs.get(String(path).toUpperCase()) ?? { setError: null, closeMode: 'ok' };
+  }
+  setConfig(path, config) {
+    this.configs.set(String(path).toUpperCase(), { ...config });
+  }
+  createPort(options) {
+    const port = new DriverPort(options, this);
+    const key = String(options.path).toUpperCase();
+    const list = this.ports.get(key) ?? [];
+    list.push(port);
+    this.ports.set(key, list);
+    return port;
+  }
+  record(path, method) {
+    const key = String(path).toUpperCase();
+    const calls = this.calls.get(key) ?? { open: 0, set: 0, close: 0 };
+    calls[method] = (calls[method] ?? 0) + 1;
+    this.calls.set(key, calls);
+  }
+  callsFor(path) {
+    return this.calls.get(String(path).toUpperCase()) ?? { open: 0, set: 0, close: 0 };
+  }
+  latestPort(path) {
+    const list = this.ports.get(String(path).toUpperCase()) ?? [];
+    return list.at(-1) ?? null;
+  }
+}
+
+function makeRealService(driver, getPorts) {
+  return new SerialLogService({
+    catalog: { list: async () => getPorts() },
+    discoveryScanIntervalMs: 0,
+    transportFactory: (options) => new SerialPortTransport({
+      ...options,
+      closeTimeoutMs: 35,
+      nativePurge: () => false,
+      portFactory: (openOptions) => driver.createPort(openOptions),
+    }),
+  });
+}
+
+test('DOT-005 real service: set failure + rejected close quarantines keys until the driver releases the handle', async () => {
+  const driver = new FakeNativeDriver({
+    COM7: {
+      setError: Object.assign(new Error('SetCommState failed'), { code: 'port/configure-failed' }),
+      closeMode: 'reject',
+    },
+  });
+  const ports = [{ path: 'COM7', pnpId: PNP, stableId: PNP }];
+  const service = makeRealService(driver, () => ports);
+  try {
+    await assert.rejects(
+      service.open({ projectKey: PROJECT_A, scope: scopeOf(PROJECT_A), path: 'COM7', stableId: PNP, baudRate: 115200 }),
+      (error) => error.code === 'session/close-failed',
+    );
+    assert.equal(driver.callsFor('COM7').open, 1);
+    assert.equal(driver.callsFor('COM7').close, 1);
+    const firstPort = driver.latestPort('COM7');
+    assert.equal(firstPort.handleHeld, true, 'driver handle is still held after rejected close');
+
+    await assert.rejects(
+      service.open({ projectKey: PROJECT_B, scope: scopeOf(PROJECT_B), path: 'COM7', baudRate: 115200 }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+    );
+    assert.equal(driver.callsFor('COM7').open, 1, 'other project must make zero driver calls while handle is held');
+
+    // Driver eventually hands the handle back through the late close completion.
+    driver.setConfig('COM7', { setError: null, closeMode: 'ok' });
+    firstPort.releaseHandle();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const retried = await service.open({
+      projectKey: PROJECT_A, scope: scopeOf(PROJECT_A), path: 'COM7', stableId: PNP, baudRate: 115200,
+    });
+    assert.equal(retried.getState(), 'connected');
+    assert.equal(driver.callsFor('COM7').open, 2, 'retry is allowed only after confirmed release');
+  } finally {
+    await service.dispose();
+  }
+});
+
+test('DOT-005 real service: cancel during open with a hanging close shares the failure and never releases the lock early', async () => {
+  const driver = new FakeNativeDriver({
+    COM7: { setError: null, closeMode: 'hang', openGate: Promise.resolve() },
+  });
+  const openGate = Promise.withResolvers();
+  driver.setConfig('COM7', { setError: null, closeMode: 'hang', openGate: openGate.promise });
+  const ports = [{ path: 'COM7', pnpId: PNP, stableId: PNP }];
+  const service = makeRealService(driver, () => ports);
+  try {
+    const opening = service.open({
+      projectKey: PROJECT_A, scope: scopeOf(PROJECT_A), path: 'COM7', baudRate: 115200,
+    });
+    opening.catch(() => {});
+    await Promise.race([
+      driver.openStarted.promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('driver open did not start')), 500)),
+    ]);
+    const openingRows = service.listSessions({ scope: scopeOf(PROJECT_A) });
+    assert.equal(openingRows.length, 1);
+    const id = openingRows[0].id;
+    const closing = service.close(id, { scope: scopeOf(PROJECT_A) });
+    closing.catch(() => {});
+
+    // Let open finish while close is already requested; the close itself hangs in the driver.
+    driver.latestPort('COM7').releaseOpen();
+    await assert.rejects(opening, (error) => error.code === 'session/close-timeout');
+    await assert.rejects(closing, (error) => error.code === 'session/close-timeout');
+
+    const port = driver.latestPort('COM7');
+    assert.equal(port.handleHeld, true);
+    assert.equal(port.closeCalls, 1, 'shared close must issue one driver close');
+    await assert.rejects(
+      service.open({ projectKey: PROJECT_B, scope: scopeOf(PROJECT_B), path: 'COM7', baudRate: 115200 }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+    );
+    assert.equal(driver.callsFor('COM7').open, 1, 'blocked project makes zero driver calls');
+
+    // Drive subsequent retries only after the old handle is actually released.
+    driver.setConfig('COM7', { setError: null, closeMode: 'ok' });
+    port.releaseHandle();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const retried = await service.open({
+      projectKey: PROJECT_A, scope: scopeOf(PROJECT_A), path: 'COM7', baudRate: 115200,
+    });
+    assert.equal(retried.getState(), 'connected');
+  } finally {
+    await service.dispose();
+  }
+});
+
+test('DOT-005 real service: COM7→COM9 migration retires the old COM7 key only after the old handle is released; late events stay dead', async () => {
+  const stable = 'USB\\VID_303A&PID_1001\\MIGRATE-A';
+  const driver = new FakeNativeDriver({
+    COM7: { setError: null, closeMode: 'hang' },
+    COM9: { setError: null, closeMode: 'ok' },
+  });
+  let ports = [{ path: 'COM7', pnpId: stable, stableId: stable }];
+  const service = makeRealService(driver, () => ports);
+  try {
+    const session = await service.open({
+      projectKey: PROJECT_A,
+      scope: scopeOf(PROJECT_A),
+      path: 'COM7',
+      stableId: stable,
+      baudRate: 115200,
+      reconnectDelaysMs: [5],
+      waitForDeviceMs: 0,
+    });
+    const oldPort = driver.latestPort('COM7');
+    assert.equal(session.getState(), 'connected');
+
+    // Device moves to COM9 while the old COM7 handle refuses to close.
+    ports = [{ path: 'COM9', pnpId: stable, stableId: stable }];
+    oldPort.emit('error', new Error('device lost during migration'));
+    await waitFor(() => session.getState() === 'connected' && session.getInfo().path === 'COM9', 3000);
+    assert.equal(oldPort.handleHeld, true, 'old COM7 driver handle is still held');
+    assert.equal(driver.callsFor('COM9').open, 1);
+
+    // Other projects are blocked from COM7 while the old handle is unresolved (zero driver calls).
+    await assert.rejects(
+      service.open({ projectKey: PROJECT_B, scope: scopeOf(PROJECT_B), path: 'COM7', baudRate: 115200 }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+    );
+    assert.equal(driver.callsFor('COM7').open, 1, 'unreleased old port must take zero new driver opens');
+
+    // COM9 is owned by the migrated session too.
+    await assert.rejects(
+      service.open({ projectKey: PROJECT_C, scope: scopeOf(PROJECT_C), path: 'COM9', baudRate: 115200 }),
+      (error) => error.code === 'port/busy' && error.details?.reason === 'port-busy',
+    );
+    assert.equal(driver.callsFor('COM9').open, 1);
+
+    // Late data from the old port must not enter the migrated session or resurrect old evidence.
+    oldPort.emit('data', Buffer.from('late COM7 bytes\n'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(session.getState(), 'connected');
+    assert.equal(session.getInfo().path, 'COM9');
+    assert.equal(session.getSnapshot().lines.some((line) => line.text.includes('late COM7')), false);
+
+    // Release the old COM7 handle; the old key is now retired and project B can retry COM7.
+    driver.setConfig('COM7', { setError: null, closeMode: 'ok' });
+    oldPort.releaseHandle();
+    ports = [
+      { path: 'COM9', pnpId: stable, stableId: stable },
+      { path: 'COM7', pnpId: PNP_B, stableId: PNP_B },
+    ];
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const sessionB = await service.open({
+      projectKey: PROJECT_B, scope: scopeOf(PROJECT_B), path: 'COM7', stableId: PNP_B, baudRate: 115200,
+    });
+    assert.equal(sessionB.getState(), 'connected');
+    assert.equal(driver.callsFor('COM7').open, 2);
+
+    // Late close/error events from the old port cannot touch the new owner or A's state.
+    oldPort.emit('close');
+    oldPort.emit('error', new Error('late old error'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(session.getState(), 'connected');
+    assert.equal(session.getInfo().path, 'COM9');
+    assert.equal(sessionB.getState(), 'connected');
+    assert.equal(sessionB.getInfo().path, 'COM7');
+  } finally {
+    await service.dispose();
+  }
 });

@@ -42,6 +42,7 @@ export class LogRingBuffer {
       if (line !== null && typeof line === 'object' && line.eventKind !== undefined) entry.eventKind = line.eventKind;
       if (line !== null && typeof line === 'object' && line.direction !== undefined) entry.direction = line.direction;
       if (line !== null && typeof line === 'object' && line.truncated === true) entry.truncated = true;
+      if (line !== null && typeof line === 'object' && line.echo === true) entry.echo = true;
       // Optional audit metadata used by AI input events (`source: 'agent'`).
       // Stored explicitly so transcript readers can identify the session,
       // actor, time and key names without parsing the display text.
@@ -84,6 +85,7 @@ export class LogRingBuffer {
         ...line.eventKind === undefined ? {} : { eventKind: line.eventKind },
         ...line.direction === undefined ? {} : { direction: line.direction },
         ...line.truncated === true ? { truncated: true } : {},
+        ...line.echo === true ? { echo: true } : {},
         ...line.sessionId === undefined ? {} : { sessionId: line.sessionId },
         ...line.actor === undefined ? {} : { actor: line.actor },
         ...line.at === undefined ? {} : { at: line.at },

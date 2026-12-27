@@ -6,6 +6,7 @@ import {
   isSleepEnterEvidenceLine,
   isWakeBootEvidenceLine,
 } from '../host/device-evidence.js';
+import { SerialLogService } from '../host/serial-service.js';
 
 const PROJECT = 'proj-sleep-feedback';
 const STABLE_ID = 'USB\\VID_303A&PID_1001\\SLEEP-SAMPLE';
@@ -291,4 +292,188 @@ test('DOT-003: TX echo matching expires after a short time window and is cleared
   h2.line(declaration);
   assert.equal(h2.timelineEvents().filter((event) => event.kind === 'sleep-enter').length, 1,
     'offline/reconnect generation cleanup must discard unconsumed TX echo entries');
+});
+
+
+test('DOT-005: negated wake wording never counts as positive deep-sleep evidence', async () => {
+  for (const text of [
+    'I (15) boot: not a wake up from deep sleep',
+    'I (15) boot: no wakeup from deep sleep',
+    'I (15) boot: wake up from deep sleep failed',
+    'I (15) boot: not woke up from deep sleep',
+    'I (15) boot: deep sleep wakeup disabled',
+  ]) {
+    assert.equal(isWakeBootEvidenceLine({ text }), false, text);
+  }
+  assert.equal(isWakeBootEvidenceLine({ text: 'I (15) boot: wake up from deep sleep' }), true);
+  assert.equal(isWakeBootEvidenceLine({ text: 'rst:0x5 (DEEPSLEEP_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)' }), true);
+
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('I (1) boot: RX ready');
+  h.line('I (2900) deep_sleep: Entering deep sleep for 300 seconds');
+  h.line('I (2999) boot: not a wake up from deep sleep');
+  const report = await h.report();
+  assert.equal(report.cycles.wakeups, 0, 'negated wake text must not confirm a wake');
+  assert.equal(report.cycles.complete, 0);
+  assert.equal(h.timelineEvents().some((event) => event.kind === 'wake-boot'), false);
+});
+
+test('DOT-005: pre-online evidence survives generation advance without an extra offline event', async () => {
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('ESP-ROM:esp32s3-20210327');
+  h.line('I (2900) deep_sleep: Entering deep sleep for 300 seconds');
+  h.offline();
+  h.nextGeneration(); // generation 2: reconnect open-window lines arrive before online
+  h.line('rst:0x5 (DEEPSLEEP_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)', { generation: 2 });
+  h.nextGeneration(); // generation 3: online presence adopts the new connection generation
+  h.online();
+  const report = await h.report();
+  assert.equal(report.cycles.wakeups, 1, 'pre-online wake line must flush after generation advance without another offline');
+  assert.equal(report.cycles.complete, 1);
+  assert.equal(report.cycles.items[0].wakeupConfirmed, true);
+  assert.equal(h.timelineEvents().some((event) => event.kind === 'wake-boot'), true);
+});
+
+test('DOT-005: multiple deep-sleep rounds staged before online are flushed in order without merging', async () => {
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('I (1) boot: RX ready');
+  h.offline();
+  h.nextGeneration();
+  const gen = 2;
+  h.line('ESP-ROM:esp32s3-20210327', { generation: gen });
+  for (let cycle = 1; cycle <= 2; cycle += 1) {
+    h.line(`I (${2900 + cycle}) deep_sleep: Entering deep sleep for 300 seconds`, { generation: gen });
+    h.line(`I (${15 + cycle}) boot: wake up from deep sleep`, { generation: gen });
+  }
+  assert.equal(h.timelineEvents().some((event) => event.kind === 'sleep-enter'), false, 'pre-online lines stay staged');
+  h.online();
+  const report = await h.report();
+  assert.equal(report.cycles.wakeups, 2, 'both pre-online rounds must survive in order');
+  const completed = report.cycles.items.filter((item) => item.complete === true);
+  assert.equal(completed.length, 2);
+  for (const item of completed) {
+    assert.equal(item.wakeupConfirmed, true);
+    assert.equal(item.sleepEnterObserved, true);
+    assert.equal(item.closedBy, 'wake-boot');
+  }
+});
+
+test('DOT-005: generation advance while online and without offline never completes a deep-sleep cycle', async () => {
+  const h = createEvidenceHarness();
+  h.online();
+  h.line('I (1) boot: RX ready');
+  h.line('I (2900) deep_sleep: Entering deep sleep for 300 seconds');
+  h.nextGeneration();
+  h.online(); // same presence online, new generation, no offline event
+  const report = await h.report();
+  assert.equal(report.cycles.wakeups, 0);
+  assert.equal(report.cycles.items.some((item) => item.complete === true && item.wakeupConfirmed === true), false);
+});
+
+class EchoBeforeAckTransport {
+  constructor() {
+    this.opened = false;
+    this.closed = false;
+    this.dataListener = null;
+    this.errorListener = null;
+    this.closeListener = null;
+    this.pending = [];
+    this.sent = [];
+  }
+  async open() { this.opened = true; }
+  async close() {
+    this.closed = true;
+    this.closeListener?.();
+  }
+  onData(listener) { this.dataListener = listener; return () => { if (this.dataListener === listener) this.dataListener = null; }; }
+  onError(listener) { this.errorListener = listener; return () => { if (this.errorListener === listener) this.errorListener = null; }; }
+  onClose(listener) { this.closeListener = listener; return () => { if (this.closeListener === listener) this.closeListener = null; }; }
+  async setSignals() {}
+  write(data) {
+    this.sent.push(Buffer.isBuffer(data) ? data.toString('utf8') : String(data));
+    // Full-line echo reaches the read side before the write callback settles.
+    this.dataListener?.(Buffer.from(Buffer.isBuffer(data) ? data : Buffer.from(String(data), 'utf8')));
+    const deferred = Promise.withResolvers();
+    this.pending.push(deferred);
+    return deferred.promise;
+  }
+  ackNext() {
+    const deferred = this.pending.shift();
+    deferred?.resolve({ bytesWritten: 1 });
+  }
+  emitData(text) { this.dataListener?.(Buffer.from(text, 'utf8')); }
+}
+
+function createEchoTimeline(clock) {
+  const events = [];
+  const timeline = {
+    async appendBestEffort(projectKey, deviceId, event) {
+      const stored = { ...event, seq: events.length + 1, projectKey, deviceId };
+      events.push(stored);
+      return stored;
+    },
+    async flush() {},
+    async newestSeq() { return events.length; },
+    async listDevices() { return [{ projectKey: PROJECT, deviceId: STABLE_ID }]; },
+    async query({ projectKey, deviceId }) {
+      const list = events.filter((event) => event.projectKey === projectKey && event.deviceId === deviceId);
+      return {
+        events: list, newestSeq: events.length, earliestSeq: 1, expiredThroughSeq: null,
+        expiredCount: 0, expired: false, truncated: false, known: true, bootEpoch: 1,
+      };
+    },
+  };
+  return { events, timeline, clock };
+}
+
+test('DOT-005: full-line echo arriving before the write callback is held behind TX and never becomes RX evidence', async () => {
+  const clock = { value: 1_800_000_000_000 };
+  const { events, timeline } = createEchoTimeline(clock);
+  const transport = new EchoBeforeAckTransport();
+  const service = new SerialLogService({
+    catalog: { list: async () => [{ path: 'COM7', pnpId: STABLE_ID, stableId: STABLE_ID }] },
+    transportFactory: () => transport,
+    now: () => clock.value,
+  });
+  const evidence = new DeviceEvidenceService({ timeline, sessions: service, now: () => clock.value });
+  const session = await service.open({
+    projectKey: PROJECT,
+    scope: { level: 'project', projectKey: PROJECT },
+    path: 'COM7',
+    stableId: STABLE_ID,
+    baudRate: 115200,
+  });
+  const declaration = 'I (2900) deep_sleep: Entering deep sleep for 300 seconds';
+  const writing = session.write(`${declaration}\n`);
+  await Promise.resolve();
+  await Promise.resolve();
+  session.flushPendingData();
+  assert.equal(events.some((event) => event.kind === 'sleep-enter'), false, 'echo before write callback must not be evidence');
+  transport.ackNext();
+  await writing;
+  session.flushPendingData();
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const lines = session.getSnapshot().lines;
+  assert.deepEqual(lines.map((line) => ({ text: line.text, kind: line.kind, source: line.source })), [
+    { text: declaration, kind: 'tx', source: 'human' },
+    { text: declaration, kind: undefined, source: undefined },
+  ]);
+  assert.equal(lines[1].echo, true, 'pre-ack echo is marked as echo rather than a genuine RX line');
+  let report = await evidence.report({ projectKey: PROJECT, deviceIds: [STABLE_ID] });
+  assert.equal(report.cycles.wakeups, 0);
+  assert.equal(events.some((event) => event.kind === 'sleep-enter'), false, 'TX echo must not count as deep-sleep evidence');
+
+  // The looped-back TX entry was consumed by that echo; a genuine identical RX line afterwards is recorded.
+  transport.emitData(`${declaration}\n`);
+  session.flushPendingData();
+  await new Promise((resolve) => setImmediate(resolve));
+  report = await evidence.report({ projectKey: PROJECT, deviceIds: [STABLE_ID] });
+  assert.equal(events.filter((event) => event.kind === 'sleep-enter').length, 1);
+  assert.equal(report.cycles.items.some((item) => item.sleepEnterObserved === true), true);
+
+  await service.dispose();
 });

@@ -5881,29 +5881,11 @@ fn history_viewer(s: &State, t: &tokens::Tokens) -> El {
         );
     }
     for (index, line) in s.history.lines.iter().take(1600).enumerate() {
-        let source = line.s.as_str();
-        let is_agent = source == "agent";
-        let is_human = source == "human";
+        let (source_label, source_color, row_fill) = history_source_view(line, t);
         // 旧 renderHistorySerialLog：剥离 ANSI/控制符，换行压成空格。
         let body = history_plain_text(&line.x);
         let shown = if hex_on { format_hex_bytes(&body) } else { body };
-        let msg_color = if hex_on {
-            t.accent_ink
-        } else if is_agent {
-            t.agent
-        } else if is_human {
-            t.warn_ink
-        } else {
-            // Device output reads green, matching RX in the live view.
-            t.success_ink
-        };
-        let row_fill = if is_agent {
-            t.agent.alpha(0.09)
-        } else if is_human {
-            t.warn.alpha(0.10)
-        } else {
-            Color::TRANSPARENT
-        };
+        let msg_color = if hex_on { t.accent_ink } else { source_color };
         box_ = box_.child(
             row()
                 .key(format!("history-line-{index}"))
@@ -5919,6 +5901,12 @@ fn history_viewer(s: &State, t: &tokens::Tokens) -> El {
                         .color(t.text2),
                 )
                 .child(
+                    text(source_label)
+                        .font(tokens::MONO_11)
+                        .color(source_color)
+                        .w(92.0),
+                )
+                .child(
                     text(shown)
                         .font(tokens::MONO_12)
                         .color(msg_color)
@@ -5930,6 +5918,30 @@ fn history_viewer(s: &State, t: &tokens::Tokens) -> El {
         );
     }
     right.child(box_)
+}
+
+/// 历史日志行的可见来源标签与配色（主日志与完整日志查看器共用同一判据）。
+pub(crate) fn history_source_view(
+    line: &crate::history::HistoryLine,
+    t: &tokens::Tokens,
+) -> (String, Color, Color) {
+    let label = line.display_source();
+    let is_tx = line.s == "tx" || line.direction == "tx";
+    let (color, fill) = if is_tx {
+        match line.actor.as_str() {
+            "human" => (t.warn_ink, t.warn.alpha(0.10)),
+            "agent" => (t.agent, t.agent.alpha(0.09)),
+            // 旧记录缺 actor：明确显示 unknown，无来源底色且不要冒充 human/agent。
+            _ => (t.text1, Color::TRANSPARENT),
+        }
+    } else if line.s == "rx" || line.direction == "rx" {
+        (t.success_ink, Color::TRANSPARENT)
+    } else if line.s == "flash" {
+        (t.text2, Color::TRANSPARENT)
+    } else {
+        (t.text1, Color::TRANSPARENT)
+    };
+    (label, color, fill)
 }
 
 /// 旧 renderHistorySerialLog 的文本清理：ANSI、残余 `[..m` 与控制符，换行压成空格。
@@ -5997,8 +6009,7 @@ fn log_viewer_sheet(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El
     }
     for (i, line) in lines.iter().enumerate() {
         has_rows = true;
-        let source = line.s.to_uppercase();
-        let msg_color = if source == "RX" { t.success_ink } else { t.text1 };
+        let (source_label, source_color, row_fill) = history_source_view(line, t);
         body = body.child(
             row()
                 .key(format!("log-viewer-row-{i}"))
@@ -6007,6 +6018,7 @@ fn log_viewer_sheet(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El
                 .px(8.0)
                 .py(1.0)
                 .items_start()
+                .fill(row_fill)
                 // 旧 .dsl-log-index：faint 11、右对齐、tabular-nums。
                 .child(
                     row()
@@ -6025,16 +6037,16 @@ fn log_viewer_sheet(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El
                         .w(88.0),
                 )
                 .child(
-                    text(source)
+                    text(source_label)
                         .font(tokens::MONO_12)
-                        .color(t.text2)
-                        .w(42.0),
+                        .color(source_color)
+                        .w(92.0),
                 )
                 // 旧 dsl-log-msg.dsl-log-clip：nowrap + 省略号，DOM 里是全文。
                 .child(
                     text(line.x.trim_end_matches('\n').to_string())
                         .font(tokens::MONO_12)
-                        .color(msg_color)
+                        .color(source_color)
                         .grow(1.0)
                         .min_w(0.0)
                         .max_lines(1)
@@ -9532,5 +9544,46 @@ mod p2_tests {
         assert_eq!(stats.ssh_misses, 25 + 401, "400x1000 仅重建变化行");
         assert_eq!(stats.ssh_hits, 47 + 400 + 399);
         assert!(s.vt_row_cache.borrow().len() <= crate::rows::VT_ROW_CACHE_CAPACITY);
+    }
+    #[test]
+    fn history_source_view_distinguishes_same_text_human_agent_and_legacy_unknown() {
+        use base64::Engine as _;
+        let human = r#"{"t":1000,"s":"tx","x":"same\n","direction":"tx","actor":"human"}"#;
+        let agent = r#"{"t":1001,"s":"tx","x":"same\n","direction":"tx","actor":"agent"}"#;
+        let legacy = r#"{"t":1002,"s":"tx","x":"same\n"}"#;
+        let raw = format!("{human}\n{agent}\n{legacy}\n");
+        let encoded = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        let payload = format!(
+            r#"{{"bytes":"{encoded}","eof":true,"nextOffsetBytes":{},"badLines":0}}"#,
+            raw.len()
+        );
+        let mut s = crate::State::default();
+        s.history.read_req = Some(9);
+        crate::history::apply_result(
+            &mut s,
+            9,
+            crate::host_source::B6Outcome::Value(
+                crate::host_source::parse_json(&payload).expect("logs.read payload"),
+            ),
+        );
+        let t = tokens::dark();
+        let views: Vec<_> = s
+            .history
+            .lines
+            .iter()
+            .map(|line| history_source_view(line, &t))
+            .collect();
+        assert_eq!(views[0].0, "TX · human");
+        assert_eq!(views[1].0, "TX · agent");
+        assert_eq!(views[2].0, "TX · unknown");
+        assert_ne!(views[0].1, views[1].1, "human/agent TX must have distinct colors");
+        assert_ne!(views[0].1, views[2].1);
+        assert_ne!(views[0].2, views[1].2, "human/agent TX must have distinct row fills");
+        assert_eq!(views[2].2, Color::TRANSPARENT, "legacy TX has no actor fill");
+
+        s.history.selected_session = Some("serial-log-1".to_string());
+        s.history.selected_name = Some("COM7".to_string());
+        let _ = history_viewer(&s, &t);
+        let _ = log_viewer_sheet(&s, &t, 1200.0, 800.0);
     }
 }

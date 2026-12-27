@@ -515,7 +515,7 @@ export class SerialLogService {
     // 实际重连/迁移到新路径后按已连接帧的 path 再次核对锁键（作为未经过
     // resolvePort 换键路径的兜底）。换键冲突意味着物理占用状态无法确认，隔离保留。
     if (frame.state === 'connected' && typeof frame.path === 'string') {
-      if (!this.#rekeyPortLockOnPath(sessionId, frame.path, entry?.session ?? null)) {
+      if (!this.#handleConnectedPortPath(sessionId, frame.path, entry?.session ?? null, frame.generation)) {
         this.#quarantinePortLock(sessionId);
       }
     }
@@ -1309,8 +1309,10 @@ export class SerialLogService {
       // 共享一次扫描；显式注入的 resolvePort（测试桩）原样保留。强身份与纯路径
       // 走同一份双向唯一判据（resolveUniquePort）：身份全目录唯一且所在端口唯一，
       // 打开、离线恢复、断线重连与烧录恢复期间一个答案。
-      sessionOptions.resolvePort = async (generation) => {
+      sessionOptions.resolvePort = async (generation, context = {}) => {
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         const ports = await this.#discover({ fresh: true });
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         const resolution = resolveUniquePort(
           ports,
           effectiveStableId !== null ? { stableId: effectiveStableId } : { path: requestedPath },
@@ -1321,9 +1323,9 @@ export class SerialLogService {
         }
         const port = resolution.port;
         // 目录解析出的目标可能因重连/迁移改到另一个物理端口：在驱动 open 之前把
-        // 本会话持有的整组物理键原子换到新目标；目标已被其他持有者占用时返回 null，
-        // 让会话继续等待而不是在锁外触碰驱动。初始打开同样走这里，因此从一开始就
-        // 保护真实解析出的路径与目录别名，而不只保护请求时的占位。
+        // 本会话持有的整组物理键扩展/占住新目标，但不删除旧键——旧句柄可能在驱动
+        // 里仍未释放，要等 release 被确认且 connected 帧代次有效后再退旧键。
+        // 目标已被其他持有者占用时返回 null，让会话继续等待而不是在锁外触碰驱动。
         const resolvedKeys = physicalPortResourceKeys({
           path: port.path,
           stableId: effectiveStableId,
@@ -1331,18 +1333,21 @@ export class SerialLogService {
           effectiveStableId,
           catalogIdentity: port,
         });
-        if (!this.#rekeyPortLock(sessionId, resolvedKeys)) return null;
+        if (!this.#extendPortLock(sessionId, resolvedKeys, { targetKeys: true })) return null;
         return { path: port.path, ...typeof port.baudRate === 'number' ? { baudRate: port.baudRate } : {} };
       };
     } else if (typeof sessionOptions.resolvePort === 'function') {
-      // 调用方注入的 resolvePort 也必须经过同一物理锁：重连/迁移返回新目标时先原子换键，
-      // 目标被占用就返回 null 阻止驱动 open，而不是等 connected 帧事后补救。
+      // 调用方注入的 resolvePort 也必须经过同一物理锁：重连/迁移返回新目标时先扩展占位，
+      // 目标被占用就返回 null 阻止驱动 open；旧键保留到 release 确认后再退。
       const injectedResolvePort = sessionOptions.resolvePort;
-      sessionOptions.resolvePort = async (generation) => {
-        const resolved = await injectedResolvePort(generation);
+      sessionOptions.resolvePort = async (generation, context = {}) => {
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
+        const resolved = await injectedResolvePort(generation, context);
+        if (typeof context?.isCurrent === 'function' && !context.isCurrent()) return null;
         if (resolved !== null && typeof resolved === 'object' && resolved.ambiguous !== true
           && typeof resolved.path === 'string' && resolved.path.trim() !== '') {
-          if (!this.#rekeyPortLockToResolvedPath(sessionId, resolved.path, effectiveStableId)) return null;
+          const keys = this.#keysForResolvedPath(sessionId, resolved.path, effectiveStableId);
+          if (keys === null || !this.#extendPortLock(sessionId, keys, { targetKeys: true })) return null;
         }
         return resolved;
       };
@@ -1378,6 +1383,8 @@ export class SerialLogService {
     let serialTargetDeviceId;
     try {
       session = this.createSession(sessionOptions);
+      const heldLock = this.#portLockTokens.get(sessionId);
+      if (heldLock !== undefined && heldLock.token === portLockToken) heldLock.session = session;
       sessionMeta = normalizeSessionMeta({
         channel,
         origin,
@@ -1498,6 +1505,8 @@ export class SerialLogService {
           this.#releasePortLock(sessionId, portLockToken);
         } else {
           this.#quarantinePortLock(sessionId, portLockToken);
+          const quarantined = this.#portLockTokens.get(sessionId);
+          if (quarantined !== undefined && quarantined.token === portLockToken) quarantined.abandoned = true;
         }
       }
       if (stillRegistered && !closing && !this.#disposed) {
@@ -1619,7 +1628,56 @@ export class SerialLogService {
    * 优先按项目作用域 + 历史身份复用已有会话。身份不明或冲突时禁止自动接管，
    * 返回结构化错误让调用方显式选择，绝不静默挑一条。
    */
+  #transportReleaseStateOf(session) {
+    if (typeof session?.getTransportReleaseState !== 'function') return null;
+    try {
+      const state = session.getTransportReleaseState();
+      if (state !== null && typeof state === 'object' && typeof state.released === 'boolean') return state;
+    } catch {
+      // Unknown release state must never be treated as released.
+    }
+    return null;
+  }
+
+  /**
+   * Only handles whose close is confirmed can free or shrink a physical lock:
+   * abandoned open-failure quarantines are removed once their session reports
+   * the failed transport released; live sessions retire stale path keys once
+   * their retired transports are confirmed released.
+   */
+  #reapReleasedPortLocks() {
+    for (const [sessionId, held] of [...this.#portLockTokens]) {
+      const session = held?.session ?? null;
+      if (session === null || session === undefined) continue;
+      const release = this.#transportReleaseStateOf(session);
+      if (release === null || release.released !== true) continue;
+      if (this.#portLock.isQuarantined(sessionId)) {
+        if (held.abandoned === true) {
+          const released = this.#portLock.releaseQuarantined(sessionId, held.token);
+          if (released) this.#portLockTokens.delete(sessionId);
+        }
+        continue;
+      }
+      if (Array.isArray(held.targetKeys)) this.#retireStalePortLockKeys(sessionId, held);
+    }
+  }
+
+  #retireStalePortLockKeys(sessionId, held = this.#portLockTokens.get(sessionId)) {
+    if (held === undefined || !Array.isArray(held.targetKeys)) return true;
+    const stale = held.keys.filter((key) => !held.targetKeys.includes(key));
+    if (stale.length === 0) return true;
+    const session = held.session ?? null;
+    const release = this.#transportReleaseStateOf(session);
+    if (release === null || release.released !== true) return false;
+    const ok = this.#portLock.retire(sessionId, held.token, stale);
+    if (!ok) return false;
+    const staleSet = new Set(stale);
+    held.keys = held.keys.filter((key) => !staleSet.has(key));
+    return true;
+  }
+
   #acquirePortLock(keys, { sessionId, projectKey }) {
+    this.#reapReleasedPortLocks();
     const token = this.#portLock.acquire(keys, { ownerId: sessionId, projectKey });
     if (token === null) {
       if (!Array.isArray(keys) || keys.length === 0) return null;
@@ -1627,7 +1685,14 @@ export class SerialLogService {
       throw new SerialSessionError('port/busy', 'Serial port is busy', { reason: 'port-busy' });
     }
     const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
-    this.#portLockTokens.set(sessionId, { token, projectKey, keys: uniqueKeys });
+    this.#portLockTokens.set(sessionId, {
+      token,
+      projectKey,
+      keys: uniqueKeys,
+      targetKeys: uniqueKeys,
+      session: null,
+      abandoned: false,
+    });
     return token;
   }
 
@@ -1648,25 +1713,27 @@ export class SerialLogService {
     return this.#portLock.quarantine(sessionId, actual);
   }
 
-  #rekeyPortLock(sessionId, keys) {
+  #extendPortLock(sessionId, keys, { targetKeys = false } = {}) {
     const held = this.#portLockTokens.get(sessionId);
     if (held === undefined) return true;
     const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
     if (uniqueKeys.length === 0) return false;
-    const ok = this.#portLock.rekey(sessionId, held.token, uniqueKeys);
-    if (ok) held.keys = uniqueKeys;
+    const ok = this.#portLock.extend(sessionId, held.token, uniqueKeys);
+    if (ok) {
+      held.keys = [...new Set([...held.keys, ...uniqueKeys])];
+      if (targetKeys) held.targetKeys = uniqueKeys;
+    }
     return ok;
   }
 
-  #rekeyPortLockToResolvedPath(sessionId, path, stableId = null) {
+  #keysForResolvedPath(sessionId, path, stableId = null) {
     const held = this.#portLockTokens.get(sessionId);
-    if (held === undefined) return true;
+    if (held === undefined) return null;
     const canonical = canonicalPortPath(path);
-    if (canonical === null) return true;
-    if (held.keys.includes(`path:${canonical}`)) return true;
+    if (canonical === null) return null;
     const effectiveStableId = typeof stableId === 'string' && stableId !== '' ? stableId : null;
     const preservedIdentity = held.keys.filter((key) => key.startsWith('id:'));
-    const keys = [
+    return [...new Set([
       ...preservedIdentity,
       ...physicalPortResourceKeys({
         path,
@@ -1674,14 +1741,25 @@ export class SerialLogService {
         strongStableId: effectiveStableId,
         effectiveStableId,
       }),
-    ];
-    return this.#rekeyPortLock(sessionId, keys);
+    ])];
   }
 
-  #rekeyPortLockOnPath(sessionId, path, session) {
+  #handleConnectedPortPath(sessionId, path, session, generation = undefined) {
+    const held = this.#portLockTokens.get(sessionId);
+    if (held === undefined) return true;
+    if (Number.isInteger(generation)) {
+      const entry = this.#registry.get(sessionId, { scope: GLOBAL_SCOPE });
+      if (entry === null || entry.generation !== generation) return false;
+    }
     const info = typeof session?.getInfo === 'function' ? session.getInfo() : {};
     const stableId = typeof info?.stableId === 'string' && info.stableId !== '' ? info.stableId : null;
-    return this.#rekeyPortLockToResolvedPath(sessionId, path, stableId);
+    const keys = this.#keysForResolvedPath(sessionId, path, stableId);
+    if (keys === null || !this.#extendPortLock(sessionId, keys, { targetKeys: true })) return false;
+    // Retire is attempted now when release is already confirmed; if the old
+    // handle is still held the old keys stay locked and a later reap retires
+    // them only after the session reports the real release.
+    this.#retireStalePortLockKeys(sessionId, held);
+    return true;
   }
 
   /** 等待 session.close() 证实 transport 已释放；任何异常/缺失都视为未知状态。 */
@@ -1690,10 +1768,11 @@ export class SerialLogService {
     if (typeof session.close === 'function') {
       try {
         await session.close();
-        return true;
       } catch {
         return false;
       }
+      const release = this.#transportReleaseStateOf(session);
+      return release === null || release.released === true;
     }
     try {
       return typeof session.getState === 'function' && session.getState() === 'disconnected';
@@ -2402,6 +2481,10 @@ export class SerialLogService {
     const endDetail = this.#endTimelineDetailOf(sessionId, session, entry);
     try {
       await session.close();
+      const release = this.#transportReleaseStateOf(session);
+      if (release !== null && release.released !== true) {
+        throw new SerialSessionError('session/close-failed', '串口句柄尚未确认释放，物理锁保持占用');
+      }
       // 关闭顺序是硬要求：先让会话把尾巴行刷进写队列（session.close 里的 #flush），
       // 再排空队列 + fsync + 关文件，最后才记 closedAt。
       await this.#archive.close(sessionId);

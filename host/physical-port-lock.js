@@ -176,6 +176,75 @@ export class PhysicalPortLock {
   }
 
   /**
+   * 增量加键：保留已有全部物理键，再原子加入新目标键。用于重连/迁移在驱动 open 前先保护新目标，
+   * 但尚不能确认旧句柄释放时绝不提前删除旧键。新键任一被其他持有者占用则整次失败、原键不变。
+   *
+   * @param {string} ownerId
+   * @param {symbol} token
+   * @param {Iterable<string>} keys
+   * @returns {boolean}
+   */
+  extend(ownerId, token, keys) {
+    if (this.#quarantined.has(ownerId)) return false;
+    const owned = this.#owners.get(ownerId);
+    if (owned === undefined || token === undefined || owned.token !== token) return false;
+    const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
+    for (const key of uniqueKeys) {
+      const holder = this.#locks.get(key);
+      if (holder !== undefined && holder.token !== owned.token) return false;
+    }
+    for (const key of uniqueKeys) {
+      if (!owned.keys.includes(key)) owned.keys.push(key);
+      this.#locks.set(key, { token: owned.token, ownerId, projectKey: owned.projectKey ?? null });
+    }
+    return true;
+  }
+
+  /**
+   * 原子退掉同一持有者的指定旧键：只有集合内的键被释放，当前目标键继续保留。
+   * 用于旧句柄已确认释放且代次有效后的延迟退键；隔离中的持有者拒绝退键。
+   *
+   * @param {string} ownerId
+   * @param {symbol} token
+   * @param {Iterable<string>} keys
+   * @returns {boolean}
+   */
+  retire(ownerId, token, keys) {
+    if (this.#quarantined.has(ownerId)) return false;
+    const owned = this.#owners.get(ownerId);
+    if (owned === undefined || token === undefined || owned.token !== token) return false;
+    const uniqueKeys = [...new Set(Array.from(keys ?? []).filter((key) => typeof key === 'string' && key !== ''))];
+    if (uniqueKeys.length === 0) return true;
+    for (const key of uniqueKeys) {
+      if (!owned.keys.includes(key)) return false;
+    }
+    const remove = new Set(uniqueKeys);
+    owned.keys = owned.keys.filter((key) => !remove.has(key));
+    for (const key of uniqueKeys) {
+      if (this.#locks.get(key)?.token === owned.token) this.#locks.delete(key);
+    }
+    if (owned.keys.length === 0) this.#owners.delete(ownerId);
+    return true;
+  }
+
+  /**
+   * 仅在服务已独立确认旧句柄真正释放后，解除隔离并释放该持有者的全部键。
+   * 普通失败保持隔离；clear() 仍是服务销毁的兜底。
+   */
+  releaseQuarantined(ownerId, token = undefined) {
+    if (!this.#quarantined.has(ownerId)) return false;
+    const owned = this.#owners.get(ownerId);
+    if (owned === undefined) return false;
+    if (token !== undefined && owned.token !== token) return false;
+    for (const key of owned.keys) {
+      if (this.#locks.get(key)?.token === owned.token) this.#locks.delete(key);
+    }
+    this.#owners.delete(ownerId);
+    this.#quarantined.delete(ownerId);
+    return true;
+  }
+
+  /**
    * 隔离一个持有者：保留它当前占用的全部物理键，并拒绝之后的 release/rekey。
    * 用于 transport 状态无法确认已关闭的失败收尾；只有 clear()（服务销毁）能清除。
    */

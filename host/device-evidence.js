@@ -42,13 +42,25 @@ const WAKE_BOOT_LINE_PATTERN = /\brst\s*:\s*0x5\b[^\r\n]*\bDEEPSLEEP_RESET\b|\bw
 const TX_ECHO_WINDOW_MS = 1000;
 const MAX_RECENT_TX = 16;
 
-function matchesSleepDeclaration(text) {
-  const match = SLEEP_ENTER_LINE_PATTERN.exec(text);
-  if (match === null) return false;
+function hasNegationContext(text, match) {
   const before = text.slice(Math.max(0, match.index - 32), match.index);
   const afterRaw = text.slice(match.index + match[0].length, match.index + match[0].length + 24);
   const after = afterRaw.split(/[,;.]/, 1)[0];
-  return !SLEEP_ENTER_NEGATION_PATTERN.test(`${before}${after}`);
+  return SLEEP_ENTER_NEGATION_PATTERN.test(`${before}${after}`);
+}
+
+function matchesSleepDeclaration(text) {
+  const match = SLEEP_ENTER_LINE_PATTERN.exec(text);
+  if (match === null) return false;
+  return !hasNegationContext(text, match);
+}
+
+function matchesWakeDeclaration(text) {
+  const match = WAKE_BOOT_LINE_PATTERN.exec(text);
+  if (match === null) return false;
+  // A negated/failed wake sentence ("not a wake up from deep sleep",
+  // "wakeup from deep sleep disabled") is never positive wake evidence.
+  return !hasNegationContext(text, match);
 }
 
 function isTxLine(line) {
@@ -242,7 +254,7 @@ export function isSleepEnterEvidenceLine(line) {
 /** 设备侧深睡唤醒启动证据：ROM `rst:0x5 (...DEEPSLEEP_RESET...)` 或明确 `wakeup from deep sleep`。 */
 export function isWakeBootEvidenceLine(line) {
   if (!isDeviceRxLine(line)) return false;
-  return WAKE_BOOT_LINE_PATTERN.test(line.text.trim());
+  return matchesWakeDeclaration(line.text.trim());
 }
 
 function detailOf(event) {
@@ -1235,44 +1247,53 @@ export class DeviceEvidenceService {
   #flushPreOnline(detail, state) {
     const pre = state.preOnlineBoot;
     state.preOnlineBoot = null;
-    // 只认同一会话、同一代次且同一打开尝试在 open 期间捕获的证据行；上个失败打开/上一次重连或初开重试尝试
-    // 遗留的缓存不得冒充本次 boot/证据。
+    // 只认同一会话、同一打开尝试在 open 期间捕获的证据行；上个失败打开/上一次重连或初开重试尝试
+    // 遗留的缓存不得冒充本次 boot/证据。open 窗口行按 open 时的代次落盘，而会话在真正 connected
+    // 时才推进到新代次，所以只需拒绝「比 online 更新」的未来缓存，允许 pre.generation <= online。
     if (pre === null || pre === undefined || pre.sessionId !== detail.sessionId) return;
-    if (pre.generation !== null && detail.generation !== null && pre.generation !== detail.generation) return;
+    if (pre.generation !== null && detail.generation !== null && pre.generation > detail.generation) return;
     if (pre.attempt !== null && pre.attempt !== undefined
       && detail.attempt !== null && detail.attempt !== undefined && pre.attempt !== detail.attempt) return;
-    const epoch = state.bootEpoch;
-    const base = {
-      sessionId: pre.sessionId,
-      port: pre.port ?? state.path,
-      bootEpoch: epoch,
-      validity: 'observed',
-    };
-    if (pre.boot === true && Array.isArray(pre.refs) && pre.refs.length > 0 && state.bootRecordedForEpoch !== epoch) {
-      state.bootRecordedForEpoch = epoch;
-      this.#append(detail.projectKey, detail.stableId, {
-        ...base,
-        kind: 'boot',
-        at: pre.at,
-        evidenceRefs: pre.refs,
-      });
-    }
-    if (pre.sleepEnter === true && Array.isArray(pre.sleepRefs) && pre.sleepRefs.length > 0) {
-      state.sleepEnterInSegment = true;
-      this.#append(detail.projectKey, detail.stableId, {
-        ...base,
-        kind: 'sleep-enter',
-        at: pre.sleepAt ?? pre.at,
-        evidenceRefs: pre.sleepRefs,
-      });
-    }
-    if (pre.wakeBoot === true && Array.isArray(pre.wakeRefs) && pre.wakeRefs.length > 0) {
-      this.#append(detail.projectKey, detail.stableId, {
-        ...base,
-        kind: 'wake-boot',
-        at: pre.wakeAt ?? pre.at,
-        evidenceRefs: pre.wakeRefs,
-      });
+    const entries = Array.isArray(pre.entries) ? pre.entries : [];
+    for (const entry of entries) {
+      if (entry === null || entry === undefined || !Array.isArray(entry.refs) || entry.refs.length === 0) continue;
+      if (entry.kind === 'wake-boot' && state.sleepEnterInSegment === true) {
+        state.sleepEnterInSegment = false;
+        state.bootEpoch += 1;
+        state.bootRecordedForEpoch = null;
+      }
+      const epoch = state.bootEpoch;
+      const base = {
+        sessionId: pre.sessionId,
+        port: entry.port ?? pre.port ?? state.path,
+        bootEpoch: epoch,
+        validity: 'observed',
+      };
+      if (entry.kind === 'boot') {
+        if (state.bootRecordedForEpoch === epoch) continue;
+        state.bootRecordedForEpoch = epoch;
+        this.#append(detail.projectKey, detail.stableId, {
+          ...base,
+          kind: 'boot',
+          at: entry.at,
+          evidenceRefs: entry.refs,
+        });
+      } else if (entry.kind === 'sleep-enter') {
+        state.sleepEnterInSegment = true;
+        this.#append(detail.projectKey, detail.stableId, {
+          ...base,
+          kind: 'sleep-enter',
+          at: entry.at,
+          evidenceRefs: entry.refs,
+        });
+      } else if (entry.kind === 'wake-boot') {
+        this.#append(detail.projectKey, detail.stableId, {
+          ...base,
+          kind: 'wake-boot',
+          at: entry.at,
+          evidenceRefs: entry.refs,
+        });
+      }
     }
   }
 
@@ -1443,6 +1464,12 @@ export class DeviceEvidenceService {
       this.#noteTxLine(detail, line);
       return;
     }
+    // Echo tagged by the session before the write callback settled is TX loopback,
+    // never genuine device RX evidence; consume the matching TX entry once.
+    if (line?.echo === true) {
+      this.#consumeTxEcho(detail, line);
+      return;
+    }
     // 注意：普通日志行绝不闭合 catalog 枚举缺口（目录 gap 只由下一次成功扫描闭合）。
     const bootLine = isBootEvidenceLine(line);
     const sleepEnter = isSleepEnterEvidenceLine(line);
@@ -1491,43 +1518,39 @@ export class DeviceEvidenceService {
       // 失败打开的陈旧缓存会被新会话/新尝试的首条证据行替换，绝不冒充后来会话的 boot。
       const pre = state.preOnlineBoot;
       const sameSession = pre !== null && pre !== undefined && pre.sessionId === detail.sessionId;
-      const generationDiffers = sameSession
-        && pre.generation !== null && detail.generation !== null && pre.generation !== detail.generation;
+      const preGeneration = sameSession ? pre.generation : null;
+      const generationRegressed = sameSession
+        && preGeneration !== null && detail.generation !== null && preGeneration > detail.generation;
       const attemptBoth = sameSession && pre.attempt !== null && pre.attempt !== undefined
         && detail.attempt !== null && detail.attempt !== undefined;
-      if (attemptBoth && !generationDiffers && detail.attempt < pre.attempt) return; // 迟到的更早失败尝试行
+      if (attemptBoth && !generationRegressed && detail.attempt < pre.attempt) return; // 迟到的更早失败尝试行
+      if (sameSession && generationRegressed) return; // 迟到旧代次行不得覆盖当前暂存
       const attemptDiffers = attemptBoth && detail.attempt !== pre.attempt;
-      if (pre === undefined || pre === null || !sameSession || generationDiffers || attemptDiffers) {
+      const makeEntry = (kind) => ({
+        kind,
+        refs,
+        at: atIso,
+        port: detail.path ?? state.path,
+      });
+      if (pre === undefined || pre === null || !sameSession || attemptDiffers) {
+        const entries = [];
+        if (bootLine) entries.push(makeEntry('boot'));
+        if (sleepEnter) entries.push(makeEntry('sleep-enter'));
+        if (wakeBoot) entries.push(makeEntry('wake-boot'));
         state.preOnlineBoot = {
-          refs: bootLine ? refs : null,
-          at: atIso,
+          entries,
           sessionId: detail.sessionId,
           generation: detail.generation,
           attempt: detail.attempt,
           port: detail.path ?? state.path,
-          boot: bootLine,
-          sleepEnter,
-          sleepRefs: sleepEnter ? refs : null,
-          sleepAt: sleepEnter ? atIso : null,
-          wakeBoot,
-          wakeRefs: wakeBoot ? refs : null,
-          wakeAt: wakeBoot ? atIso : null,
         };
       } else {
-        if (bootLine && pre.boot !== true) {
-          pre.boot = true;
-          if (pre.refs === null) { pre.refs = refs; pre.at = atIso; }
+        if (pre.generation !== null && detail.generation !== null && detail.generation > pre.generation) {
+          pre.generation = detail.generation;
         }
-        if (sleepEnter && pre.sleepRefs === null) {
-          pre.sleepEnter = true;
-          pre.sleepRefs = refs;
-          pre.sleepAt = atIso;
-        }
-        if (wakeBoot && pre.wakeRefs === null) {
-          pre.wakeBoot = true;
-          pre.wakeRefs = refs;
-          pre.wakeAt = atIso;
-        }
+        if (bootLine) pre.entries.push(makeEntry('boot'));
+        if (sleepEnter) pre.entries.push(makeEntry('sleep-enter'));
+        if (wakeBoot) pre.entries.push(makeEntry('wake-boot'));
       }
       return;
     }
