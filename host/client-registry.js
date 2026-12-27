@@ -26,6 +26,48 @@ export const TOKEN_SCOPE_LEVELS = Object.freeze(['global', 'project']);
 
 const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/;
 
+/**
+ * 客户端注销观察者（供发现选择等按可信 clientId 归属的缓存随注销回收）。
+ * 不改写注册表公开面（实例方法仍只有 register/scopeOf/revoke）；观察者失败不影响撤销结果。
+ */
+const revocationObservers = new WeakMap();
+
+function notifyClientRevoked(registry, clientIds) {
+  const observers = revocationObservers.get(registry);
+  if (observers === undefined || observers.size === 0) return;
+  const uniqueIds = Object.freeze([...new Set(clientIds.filter((id) => Number.isInteger(id)))]);
+  if (uniqueIds.length === 0) return;
+  for (const observer of [...observers]) {
+    try {
+      observer(uniqueIds);
+    } catch {
+      // 观察者回收失败不得改变令牌撤销结果。
+    }
+  }
+}
+
+/**
+ * 订阅“可信客户端注销”（revoke 或 root 轮换清空项目令牌）事件。
+ * @returns {() => void} 取消订阅函数（幂等）
+ */
+export function observeClientRevocations(registry, observer) {
+  if (!(registry instanceof ClientRegistry)) throw new TypeError('observeClientRevocations needs a ClientRegistry');
+  if (typeof observer !== 'function') throw new TypeError('observer must be a function');
+  let observers = revocationObservers.get(registry);
+  if (observers === undefined) {
+    observers = new Set();
+    revocationObservers.set(registry, observers);
+  }
+  observers.add(observer);
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    observers.delete(observer);
+    if (observers.size === 0) revocationObservers.delete(registry);
+  };
+}
+
 /** 带 `code` 的错误，与 `host/operation-result.js` 的 `failure()` 信封同形（动作层 catch 后原样包）。 */
 const codedError = (code, message, details = null) => Object.assign(
   new Error(message),
@@ -154,11 +196,14 @@ export class ClientRegistry {
     if (typeof token !== 'string' || token === '') return false;
     // 用等长比较定位而不是 `Map.has`：后者是 `===`，"前缀对不上"的耗时能读出来。
     let dropped = 0;
-    for (const known of [...this.#byToken.keys()]) {
+    const removedClientIds = [];
+    for (const [known, entry] of [...this.#byToken.entries()]) {
       if (!equalToken(token, known, this.#timingSafeEqual)) continue;
       this.#byToken.delete(known);
+      removedClientIds.push(entry.clientId);
       dropped++;
     }
+    if (removedClientIds.length > 0) notifyClientRevoked(this, removedClientIds);
     return dropped > 0;
   }
 
@@ -169,9 +214,11 @@ export class ClientRegistry {
    * @returns {string} 新的 root token
    */
   rotateRootToken() {
+    const removedClientIds = [...this.#byToken.values()].map((entry) => entry.clientId);
     this.#rootToken = generateToken();
     this.#byToken.clear();
     this.#nextClientId = 1;
+    if (removedClientIds.length > 0) notifyClientRevoked(this, removedClientIds);
     return this.#rootToken;
   }
 

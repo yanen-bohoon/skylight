@@ -41,6 +41,154 @@ const SNAPSHOT_RENAME_ATTEMPTS = 3;
 const SNAPSHOT_RENAME_RETRY_MS = 10;
 const DEFAULT_COMPACT_THRESHOLD_BYTES = 64 * 1024 * 1024;
 
+/**
+ * ADV-006 容量可观测预算（预期运行周期口径：item 201 量化 10 万 / 100 万次操作）：
+ *  - 启动时调用方按默认值计算预警/严重阈值；snapshot 上限 512 MiB 是 Node 单字符串天花板。
+ *  - 10 万显式操作实测：state 显式快照约 62.6 MiB / 索引约 24.4 MiB；open/end 显式快照
+ *    约 119 MiB / 索引约 26.8 MiB（均低于 warn 阈值）。100 万 state 隐式快照约 336 MiB，
+ *    跨过 snapshot warn (256 MiB) 但未到 critical (384 MiB)，压缩/重启均低于 30s 预算。
+ *  - 幂等索引预算 64 MiB（item 201 约定）：仅在实测超过该预算时才收敛索引保留策略；
+ *    当前 10 万显式操作实测低于 warn/critical，不预先裁剪。
+ *  - journal warn 取 compactThreshold 的 75%，critical 取 compactThreshold（默认 64 MiB 自动压缩）。
+ */
+export const PERSISTENT_CAPACITY_BUDGET = Object.freeze({
+  expectedRuntimeCycleOperations: 100_000,
+  snapshotCeilingBytes: 512 * 1024 * 1024,
+  snapshotWarnBytes: 256 * 1024 * 1024,
+  snapshotCriticalBytes: 384 * 1024 * 1024,
+  operationIndexWarnBytes: 48 * 1024 * 1024,
+  operationIndexCriticalBytes: 64 * 1024 * 1024,
+  journalWarnRatio: 0.75,
+});
+
+function normalizeCapacityBudget(custom) {
+  if (custom === null || custom === undefined) return PERSISTENT_CAPACITY_BUDGET;
+  if (typeof custom !== 'object' || Array.isArray(custom)) {
+    throw new TypeError('capacityBudget must be an object');
+  }
+  const budget = { ...PERSISTENT_CAPACITY_BUDGET, ...custom };
+  for (const name of [
+    'expectedRuntimeCycleOperations',
+    'snapshotCeilingBytes',
+    'snapshotWarnBytes',
+    'snapshotCriticalBytes',
+    'operationIndexWarnBytes',
+    'operationIndexCriticalBytes',
+  ]) {
+    if (!Number.isInteger(budget[name]) || budget[name] < 1) {
+      throw new TypeError(`capacityBudget.${name} must be a positive integer`);
+    }
+  }
+  if (!Number.isFinite(budget.journalWarnRatio) || budget.journalWarnRatio <= 0 || budget.journalWarnRatio > 1) {
+    throw new TypeError('capacityBudget.journalWarnRatio must be in (0, 1]');
+  }
+  if (budget.snapshotWarnBytes > budget.snapshotCriticalBytes) {
+    throw new TypeError('capacityBudget.snapshotWarnBytes must not exceed snapshotCriticalBytes');
+  }
+  if (budget.operationIndexWarnBytes > budget.operationIndexCriticalBytes) {
+    throw new TypeError('capacityBudget.operationIndexWarnBytes must not exceed operationIndexCriticalBytes');
+  }
+  if (budget.snapshotCriticalBytes > budget.snapshotCeilingBytes) {
+    throw new TypeError('capacityBudget.snapshotCriticalBytes must not exceed snapshotCeilingBytes');
+  }
+  return Object.freeze(budget);
+}
+
+function operationIndexRecordOf(operationKey, entry) {
+  return Object.freeze({
+    key: operationKey,
+    seq: Number.isInteger(entry.seq) ? entry.seq : 0,
+    t: entry.t,
+    devSessionId: typeof entry.devSessionId === 'string' ? entry.devSessionId : null,
+    roundId: typeof entry.roundId === 'string'
+      ? entry.roundId
+      : (typeof entry.round?.roundId === 'string' ? entry.round.roundId : null),
+  });
+}
+
+function operationIndexRecordBytes(record) {
+  return Buffer.byteLength(JSON.stringify(record), 'utf8');
+}
+
+function capacityStatusOf({
+  budget,
+  compactThresholdBytes,
+  snapshotBytes,
+  journalBytes,
+  operationIndexEntries,
+  operationIndexRecordBytes,
+  degraded,
+}) {
+  // 幂等索引字节按快照 operations 紧凑数组口径（记录字节 + 逗号/括号），空索引为 0。
+  const operationIndexBytes = operationIndexEntries === 0
+    ? 0
+    : operationIndexRecordBytes + operationIndexEntries + 1;
+  const thresholds = Object.freeze({
+    snapshotCeilingBytes: budget.snapshotCeilingBytes,
+    snapshotWarnBytes: budget.snapshotWarnBytes,
+    snapshotCriticalBytes: budget.snapshotCriticalBytes,
+    operationIndexWarnBytes: budget.operationIndexWarnBytes,
+    operationIndexCriticalBytes: budget.operationIndexCriticalBytes,
+    journalWarnBytes: Math.max(0, Math.floor(compactThresholdBytes * budget.journalWarnRatio)),
+    journalCriticalBytes: compactThresholdBytes,
+  });
+  const warnings = [];
+  const addWarning = (metric, level, actualBytes, thresholdBytes, code, extra = {}) => {
+    warnings.push(Object.freeze({
+      code,
+      metric,
+      level,
+      actualBytes,
+      thresholdBytes,
+      expectedRuntimeCycleOperations: budget.expectedRuntimeCycleOperations,
+      ...extra,
+      message: `${metric} ${actualBytes} B 达到${level === 'critical' ? '严重' : '预警'}阈值 ${thresholdBytes} B`
+        + `（${code}；预期运行周期 ${budget.expectedRuntimeCycleOperations} 次操作）`,
+    }));
+  };
+  if (snapshotBytes >= thresholds.snapshotCriticalBytes) {
+    addWarning('snapshotBytes', 'critical', snapshotBytes, thresholds.snapshotCriticalBytes,
+      'persistent-snapshot-capacity-critical');
+  } else if (snapshotBytes >= thresholds.snapshotWarnBytes) {
+    addWarning('snapshotBytes', 'warning', snapshotBytes, thresholds.snapshotWarnBytes,
+      'persistent-snapshot-capacity-warning');
+  }
+  if (operationIndexEntries > 0) {
+    if (operationIndexBytes >= thresholds.operationIndexCriticalBytes) {
+      addWarning('operationIndexBytes', 'critical', operationIndexBytes, thresholds.operationIndexCriticalBytes,
+        'persistent-operation-index-critical', { entries: operationIndexEntries });
+    } else if (operationIndexBytes >= thresholds.operationIndexWarnBytes) {
+      addWarning('operationIndexBytes', 'warning', operationIndexBytes, thresholds.operationIndexWarnBytes,
+        'persistent-operation-index-warning', { entries: operationIndexEntries });
+    }
+  }
+  if (journalBytes > 0 && journalBytes >= thresholds.journalCriticalBytes) {
+    addWarning('journalBytes', 'critical', journalBytes, thresholds.journalCriticalBytes,
+      'persistent-journal-capacity-critical');
+  } else if (journalBytes > 0 && journalBytes >= thresholds.journalWarnBytes) {
+    addWarning('journalBytes', 'warning', journalBytes, thresholds.journalWarnBytes,
+      'persistent-journal-capacity-warning');
+  }
+  const level = warnings.some((warning) => warning.level === 'critical')
+    ? 'critical'
+    : (warnings.length > 0 ? 'warning' : 'ok');
+  return Object.freeze({
+    level,
+    status: level,
+    degraded,
+    snapshotBytes,
+    journalBytes,
+    operationIndexEntries,
+    operationIndexBytes,
+    thresholds,
+    expectedRuntimeCycle: Object.freeze({
+      operations: budget.expectedRuntimeCycleOperations,
+      basis: 'item-201-quantified-100k-1000000-ops',
+    }),
+    warnings: Object.freeze(warnings),
+  });
+}
+
 const DEFAULT_FILE_SYSTEM = Object.freeze({
   existsSync,
   mkdirSync,
@@ -704,6 +852,9 @@ export class PersistentSessionStore {
   #seq = 0;
   #journalBytes = 0;
   #journalNeedsSeparator = false;
+  #snapshotBytes = 0;
+  #operationIndexBytes = 0;
+  #capacityBudget;
   /** 读/校验/历史缺件/写失败等不可确认时的降级状态；非 null 时禁止任何写入/压缩/清理。 */
   #degraded = null;
   /** 日志末尾存在可证未提交的坏尾；下次写入前必须先落盘验真新快照再退役旧日志。 */
@@ -718,6 +869,7 @@ export class PersistentSessionStore {
     now = Date.now,
     fileSystem = null,
     compactThresholdBytes = DEFAULT_COMPACT_THRESHOLD_BYTES,
+    capacityBudget = null,
   } = {}) {
     this.#filePath = typeof filePath === 'string' && filePath.trim() !== '' ? filePath : null;
     this.#journalPath = this.#filePath === null ? null : `${this.#filePath}.journal`;
@@ -726,6 +878,7 @@ export class PersistentSessionStore {
     this.#compactThresholdBytes = Number.isInteger(compactThresholdBytes) && compactThresholdBytes >= 0
       ? compactThresholdBytes
       : DEFAULT_COMPACT_THRESHOLD_BYTES;
+    this.#capacityBudget = normalizeCapacityBudget(capacityBudget);
     if (this.#filePath !== null) this.#load();
   }
 
@@ -755,6 +908,15 @@ export class PersistentSessionStore {
       message: this.#degraded?.message ?? null,
       sequence: this.#seq,
       journalTailUncommitted: this.#journalTailUncommitted,
+      capacity: capacityStatusOf({
+        budget: this.#capacityBudget,
+        compactThresholdBytes: this.#compactThresholdBytes,
+        snapshotBytes: this.#snapshotBytes,
+        journalBytes: this.#journalBytes,
+        operationIndexEntries: this.#operationIndex.size,
+        operationIndexRecordBytes: this.#operationIndexBytes,
+        degraded: this.#degraded !== null,
+      }),
     });
   }
 
@@ -806,17 +968,16 @@ export class PersistentSessionStore {
     return this.#operationIndex.get(operationKey) ?? null;
   }
 
+  #storeOperationRecord(operationKey, record) {
+    const previous = this.#operationIndex.get(operationKey);
+    if (previous !== undefined) this.#operationIndexBytes -= operationIndexRecordBytes(previous);
+    this.#operationIndex.set(operationKey, record);
+    this.#operationIndexBytes += operationIndexRecordBytes(record);
+  }
+
   #rememberOperation(operationKey, entry) {
     if (!isTrustedOperationKey(operationKey)) return;
-    this.#operationIndex.set(operationKey, Object.freeze({
-      key: operationKey,
-      seq: entry.seq,
-      t: entry.t,
-      devSessionId: typeof entry.devSessionId === 'string' ? entry.devSessionId : null,
-      roundId: typeof entry.roundId === 'string'
-        ? entry.roundId
-        : (typeof entry.round?.roundId === 'string' ? entry.round.roundId : null),
-    }));
+    this.#storeOperationRecord(operationKey, operationIndexRecordOf(operationKey, entry));
   }
 
   /* ─────────────────────────── 读口 ─────────────────────────── */
@@ -2170,6 +2331,7 @@ export class PersistentSessionStore {
       verifyText(temporary, 'temporary');
       this.#renameSnapshotWithRetry(temporary, this.#filePath);
       verifyText(this.#filePath, 'target');
+      this.#snapshotBytes = buffer.length;
     } catch (error) {
       if (fd !== null) {
         try {
@@ -2476,6 +2638,7 @@ export class PersistentSessionStore {
     let snapshotText;
     try {
       snapshotText = this.#fs.readFileSync(this.#filePath, 'utf8');
+      this.#snapshotBytes = Buffer.byteLength(snapshotText, 'utf8');
     } catch (error) {
       this.#setDegraded('snapshot-read-failed', '读取持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
@@ -2509,13 +2672,7 @@ export class PersistentSessionStore {
       for (const operation of snapshotDocument.operations) {
         // 旧版（c7c48491 及更早）快照里的 operations 键由内容推导，不可信，直接忽略。
         if (!isTrustedOperationKey(operation.key)) continue;
-        this.#operationIndex.set(operation.key, Object.freeze({
-          key: operation.key,
-          seq: operation.seq,
-          t: operation.t,
-          devSessionId: operation.devSessionId ?? null,
-          roundId: operation.roundId ?? null,
-        }));
+        this.#storeOperationRecord(operation.key, operationIndexRecordOf(operation.key, operation));
       }
     }
     let changed = built.changed;
