@@ -470,7 +470,7 @@ test('CONTRACT-5: 工作区代次/并发互斥/跨角色物理端口锁不退化
   });
 });
 
-test('CONTRACT-6: 换板/身份变化视为新对象并返回结构化错误，旧认领不被覆盖', async (t) => {
+test('CONTRACT-6: 换板/身份变化视为新对象并返回结构化错误，旧认领不被覆盖；成功重连才登记首连', async (t) => {
   const h = await createConnectionHost(t, { probes: [jtagProbe(MAC_A)] });
   // 初始只枚举设备 A。
   const first = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'contract-swap-a'));
@@ -480,6 +480,7 @@ test('CONTRACT-6: 换板/身份变化视为新对象并返回结构化错误，�
   });
   const before = await claimsDocOf(h.dataDir);
   assert.ok(before.projects?.[PROJECT_A]?.[DEVICE_A]);
+  const claimA = before.projects[PROJECT_A][DEVICE_A];
 
   // 同探针标识上出现新的稳定设备身份（MAC_B），应视为新对象并返回结构化 identity-changed。
   h.probeList.splice(0, h.probeList.length, jtagProbe(MAC_B, { probeRef: PROBE_A }));
@@ -489,18 +490,77 @@ test('CONTRACT-6: 换板/身份变化视为新对象并返回结构化错误，�
   assert.equal(changed.error.details?.reason, 'identity-changed', JSON.stringify(changed.error));
   assert.equal(changed.error.details?.previousDeviceId, DEVICE_A);
   assert.equal(changed.error.details?.deviceId, DEVICE_B);
-  assert.equal(h.adapterState.created, 1, 'identity-changed 必须早于驱动提交');
+  assert.equal(h.adapterState.created, 1, 'identity-changed 必须早于驱动提交且不得产生二次连接');
   const after = await claimsDocOf(h.dataDir);
   assert.ok(after.projects?.[PROJECT_A]?.[DEVICE_A], '旧设备认领不得被覆盖/删除');
-  assert.ok(after.projects?.[PROJECT_A]?.[DEVICE_B], '新设备作为新对象建立认领');
+  assert.deepEqual(after.projects[PROJECT_A][DEVICE_A], claimA, '旧认领内容不得被预检改写');
+  assert.equal(Object.hasOwn(after.projects?.[PROJECT_A] ?? {}, DEVICE_B), false,
+    '换板预检被拒不得登记首次连接认领');
+  const pending = Array.isArray(after.pending)
+    ? after.pending.find((entry) => entry.projectKey === PROJECT_A
+      && entry.deviceId === DEVICE_B && entry.probeRef === PROBE_A) ?? null
+    : null;
+  assert.ok(pending, '换板预检必须留下 observed/pending 证据');
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.observed, true);
+  assert.equal(pending.source, 'host:identity-precheck');
+  assert.equal(Object.hasOwn(pending, 'firstClaimedAt'), false, '预检不得写 firstClaimedAt');
+  assert.equal(JSON.stringify(pending).includes('host:first-connect'), false, '预检不得冒充首次连接');
 
+  // 显式重试作为新对象连接，只有实际 open 成功后才登记首次连接。
   const retry = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_B, PROBE_A, 'contract-swap-b-2'));
   assert.equal(retry.ok, true, JSON.stringify(retry));
   assert.equal(h.adapterState.created, 2);
   assert.equal(retry.value.session.deviceId, DEVICE_B);
+  const claimed = await claimsDocOf(h.dataDir);
+  const claimB = claimed.projects?.[PROJECT_A]?.[DEVICE_B];
+  assert.ok(claimB, '实际 open 成功后才建立首次连接认领');
+  assert.equal(claimB.stableIdentity, MAC_B);
+  assert.equal(typeof claimB.firstClaimedAt, 'number');
+  assert.equal(claimB.identityEvidence?.[0]?.source, 'host:first-connect');
+  assert.equal((claimed.pending ?? []).some((entry) => entry.projectKey === PROJECT_A
+    && entry.deviceId === DEVICE_B), false, '成功认领后必须消费 pending 预检证据');
   await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', {
     action: 'close', devSessionId: retry.value.session.sessionId, generation: retry.value.session.generation,
   });
+});
+
+test('CONTRACT-6b: 换板预检被拒且无二次连接，只记 observed/pending 不登记首次连接', async (t) => {
+  const h = await createConnectionHost(t, { probes: [jtagProbe(MAC_A)] });
+  const first = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_A, PROBE_A, 'contract-swap-only-a'));
+  assert.equal(first.ok, true, JSON.stringify(first));
+  await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', {
+    action: 'close', devSessionId: first.value.session.sessionId, generation: first.value.session.generation,
+  });
+  const before = await claimsDocOf(h.dataDir);
+  const claimA = before.projects?.[PROJECT_A]?.[DEVICE_A];
+  assert.ok(claimA);
+
+  h.probeList.splice(0, h.probeList.length, jtagProbe(MAC_B, { probeRef: PROBE_A }));
+  const changed = await h.callDebug(h.tokenA, PROJECT_A, 'debug.session', openParams(MAC_B, PROBE_A, 'contract-swap-only-b'));
+  assert.equal(changed.ok, false, JSON.stringify(changed));
+  assert.equal(changed.error.code, 'permission_denied', JSON.stringify(changed.error));
+  assert.equal(changed.error.details?.reason, 'identity-changed');
+  assert.equal(h.adapterState.created, 1, '被拒的换板预检不得创建第二次驱动连接');
+  assert.equal(h.adapterState.adapters.length, 1, '被拒的换板预检不得留下第二个适配器');
+
+  const after = await claimsDocOf(h.dataDir);
+  assert.deepEqual(after.projects?.[PROJECT_A]?.[DEVICE_A], claimA, '旧认领保持原样');
+  assert.equal(Object.hasOwn(after.projects?.[PROJECT_A] ?? {}, DEVICE_B), false,
+    '未发生实际 open 成功时不得写新设备首次连接认领');
+  const pending = Array.isArray(after.pending)
+    ? after.pending.find((entry) => entry.projectKey === PROJECT_A
+      && entry.deviceId === DEVICE_B && entry.probeRef === PROBE_A) ?? null
+    : null;
+  assert.ok(pending, '被拒换板必须只留下 observed/pending 预检证据');
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.observed, true);
+  assert.equal(pending.source, 'host:identity-precheck');
+  assert.equal(Object.hasOwn(pending, 'firstClaimedAt'), false);
+  assert.equal(JSON.stringify(pending).includes('host:first-connect'), false);
+  const projected = h.root.devices.listDevices({ scope: scopeOf(PROJECT_A) }).devices;
+  assert.equal(projected.some((device) => device.deviceId === DEVICE_B), false,
+    '没有二次连接时不得投影新设备');
 });
 
 test('CONTRACT-7: 未授权连接零驱动且不泄露；请求参数/枚举/历史不能自行授权；启动器面不再存在', async (t) => {

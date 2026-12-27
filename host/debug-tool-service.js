@@ -2390,6 +2390,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               previousDeviceId: result?.previousDeviceId ?? null,
               deviceId: result?.deviceId ?? target.deviceId,
               newObject: true,
+              observed: result?.observed === true,
+              pending: result?.pending === true,
             },
           }),
         };

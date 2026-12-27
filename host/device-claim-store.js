@@ -6,8 +6,9 @@
  * 这里从不返回授权结论。
  *
  * - 认领文档由 `host/ssh-storage.js` 的 `deviceClaims` 槽位提供（`device-claims.json`）；
- * - 同一探针标识上出现新的稳定设备身份时，旧认领保持不动，新设备作为新对象建立
- *   认领并返回结构化 `identity-changed`；
+ * - 同一探针标识上出现新的稳定设备身份时，预检只记录 observed/pending 观察并返回
+ *   结构化 `identity-changed`，旧认领保持不动；只有实际 open 成功后 `claimDevice`
+ *   才建立首次连接认领（含 firstClaimedAt / source=host:first-connect）；
  * - 不保存令牌、请求体或宿主路径。
  */
 
@@ -35,7 +36,7 @@ const macOfDeviceId = (deviceId) => {
   return match === null ? null : match[1].toUpperCase();
 };
 
-const emptyDocument = () => ({ version: DEVICE_CLAIMS_VERSION, nextClaimSeq: 1, projects: {} });
+const emptyDocument = () => ({ version: DEVICE_CLAIMS_VERSION, nextClaimSeq: 1, projects: {}, pending: [] });
 
 function normalizeStoredEndpoint(endpoint) {
   if (!isPlainObject(endpoint)) return null;
@@ -97,6 +98,33 @@ function normalizeStoredClaim(projectKey, deviceId, raw) {
   };
 }
 
+function normalizePendingEntry(raw) {
+  if (!isPlainObject(raw)) return null;
+  const projectKey = textOf(raw.projectKey);
+  const deviceId = textOf(raw.deviceId);
+  const mac = macOfDeviceId(deviceId);
+  const stableIdentity = textOf(raw.stableIdentity)?.toUpperCase() ?? null;
+  const probeRef = textOf(raw.probeRef);
+  if (projectKey === null || projectKey !== projectKey.trim() || mac === null
+    || stableIdentity !== mac || probeRef === null || !Number.isFinite(raw.observedAt)) return null;
+  const source = textOf(raw.source) ?? 'host:identity-precheck';
+  if (source === 'host:first-connect') return null;
+  const previousDeviceId = textOf(raw.previousDeviceId);
+  return {
+    projectKey,
+    deviceId,
+    stableIdentity,
+    probeRef,
+    kind: 'device-identity',
+    value: mac,
+    source,
+    status: 'pending',
+    observed: true,
+    observedAt: raw.observedAt,
+    ...(previousDeviceId === null ? {} : { previousDeviceId }),
+  };
+}
+
 function normalizeDocument(raw) {
   if (raw === undefined || raw === null) return emptyDocument();
   if (!isPlainObject(raw) || raw.version !== DEVICE_CLAIMS_VERSION || !isPlainObject(raw.projects)) {
@@ -115,7 +143,17 @@ function normalizeDocument(raw) {
       projects[projectKey][deviceId] = claim;
     }
   }
-  return { version: DEVICE_CLAIMS_VERSION, nextClaimSeq: nextSeq, projects };
+  const pending = [];
+  if (raw.pending !== undefined && raw.pending !== null) {
+    if (!Array.isArray(raw.pending)) {
+      throw new DeviceClaimError('host/internal', 'device-claims.json 格式损坏');
+    }
+    for (const item of raw.pending) {
+      const normalized = normalizePendingEntry(item);
+      if (normalized !== null) pending.push(normalized);
+    }
+  }
+  return { version: DEVICE_CLAIMS_VERSION, nextClaimSeq: nextSeq, projects, pending };
 }
 
 const cloneClaim = (claim) => ({
@@ -123,6 +161,23 @@ const cloneClaim = (claim) => ({
   identityEvidence: claim.identityEvidence.map((item) => ({ ...item })),
   endpoints: claim.endpoints.map((endpoint) => ({ ...endpoint })),
 });
+
+const clonePending = (entry) => ({ ...entry });
+
+function upsertPending(document, observation) {
+  if (!Array.isArray(document.pending)) document.pending = [];
+  const index = document.pending.findIndex((item) => item.projectKey === observation.projectKey
+    && item.deviceId === observation.deviceId && item.probeRef === observation.probeRef);
+  if (index >= 0) document.pending[index] = observation;
+  else document.pending.push(observation);
+  if (document.pending.length > 64) document.pending.splice(0, document.pending.length - 64);
+}
+
+function removePendingForDevice(document, projectKey, deviceId) {
+  if (!Array.isArray(document.pending) || document.pending.length === 0) return;
+  document.pending = document.pending.filter((item) => !(item.projectKey === projectKey
+    && item.deviceId === deviceId));
+}
 
 function endpointOfProbe(probe, at) {
   if (!isPlainObject(probe)) {
@@ -250,8 +305,9 @@ export class DeviceClaimStore {
 
   /**
    * 驱动提交前检查：“同一探针标识上出现不同稳定设备身份”= 换板/身份变化。
-   * 旧认领保持不动，新设备按新对象建立认领，并返回结构化 identity-changed；
-   * 下一次使用新设备身份连接时即可继续（不是授权门）。
+   * 旧认领保持不动；预检只记录 observed/pending 观察并返回结构化 identity-changed，
+   * 绝不写 firstClaimedAt/source=host:first-connect。下一次使用新设备身份显式重试
+   * 时按新对象继续，实际 open 成功后才由 claimDevice 登记首次连接（不是授权门）。
    */
   checkProbeIdentity({ projectKey, deviceId, probe, at = undefined } = {}) {
     const project = textOf(projectKey);
@@ -281,24 +337,33 @@ export class DeviceClaimStore {
         if (latest === null || claim.claimSeq > latest.claimSeq) latest = claim;
       }
       if (latest === null) return { ok: true, identityChanged: false, claim: null };
-      document.projects[project] ??= {};
-      const created = {
+      const pendingMatch = (document.pending ?? []).find((item) => item.projectKey === project
+        && item.deviceId === deviceId && item.probeRef === endpoint.probeRef
+        && item.stableIdentity === mac && item.previousDeviceId === latest.deviceId) ?? null;
+      if (pendingMatch !== null) {
+        return {
+          ok: true,
+          identityChanged: false,
+          observed: true,
+          pending: true,
+          claim: null,
+          evidence: clonePending(pendingMatch),
+        };
+      }
+      const observation = {
         projectKey: project,
         deviceId,
         stableIdentity: mac,
-        claimSeq: document.nextClaimSeq,
-        firstClaimedAt: moment,
-        lastSeenAt: moment,
-        identityEvidence: [{
-          kind: 'device-identity',
-          value: mac,
-          source: 'host:first-connect',
-          observedAt: moment,
-        }],
-        endpoints: [endpoint],
+        probeRef: endpoint.probeRef,
+        kind: 'device-identity',
+        value: mac,
+        source: 'host:identity-precheck',
+        status: 'pending',
+        observed: true,
+        observedAt: moment,
+        previousDeviceId: latest.deviceId,
       };
-      document.nextClaimSeq += 1;
-      document.projects[project][deviceId] = created;
+      upsertPending(document, observation);
       await this.#save(document);
       return {
         ok: false,
@@ -307,7 +372,10 @@ export class DeviceClaimStore {
         previousDeviceId: latest.deviceId,
         deviceId,
         newObject: true,
-        claim: cloneClaim(created),
+        observed: true,
+        pending: true,
+        claim: null,
+        evidence: clonePending(observation),
       };
     });
   }
@@ -347,6 +415,7 @@ export class DeviceClaimStore {
         }
         existing.lastSeenAt = moment;
         upsertEndpoint(existing, endpoint);
+        removePendingForDevice(document, project, deviceId);
         await this.#save(document);
         return { ok: true, created: false, claim: cloneClaim(existing) };
       }
@@ -367,6 +436,7 @@ export class DeviceClaimStore {
       };
       document.nextClaimSeq += 1;
       document.projects[project][deviceId] = created;
+      removePendingForDevice(document, project, deviceId);
       await this.#save(document);
       return { ok: true, created: true, claim: cloneClaim(created) };
     });
