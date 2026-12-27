@@ -21,6 +21,10 @@ import { canonicalPortPath } from './physical-port-lock.js';
 export const WINDOWS_ESP32S3_VENDOR_ID = '303A';
 export const WINDOWS_ESP32S3_PRODUCT_ID = '1001';
 export const WINDOWS_PNP_IDENTITY_SOURCE = 'windows-pnp-composite-parent-mac';
+export const WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS = 20_000;
+export const WINDOWS_PNP_QUERY_TIMEOUT_ENV = 'SKYLIGHT_PNP_QUERY_TIMEOUT_MS';
+export const WINDOWS_PNP_QUERY_STAGE = 'windows-pnp-query';
+export const WINDOWS_PNP_QUERY_STAGE_DESCRIPTION = 'Windows PowerShell Get-PnpDeviceProperty 只读属性查询（串口接口及复合父节点）';
 export const MAC_PATTERN = /^[0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5}$/;
 
 const USB_INSTANCE_PATTERN = /^USB\\VID_([0-9A-Fa-f]{4})&PID_([0-9A-Fa-f]{4})(?:&MI_([0-9A-Fa-f]{2}))?\\([^\\]+)$/i;
@@ -47,10 +51,102 @@ export function parseUsbInstanceId(value) {
   };
 }
 
-function pnpQueryError(code, message) {
+function pnpQueryError(code, message, details = null) {
   const error = new Error(message);
   error.code = code;
+  error.reason = code;
+  if (isPlainObject(details)) {
+    error.details = { ...details };
+    if (typeof details.stage === 'string') error.stage = details.stage;
+    if (typeof details.stageDescription === 'string') error.stageDescription = details.stageDescription;
+    if (Number.isInteger(details.timeoutMs)) error.timeoutMs = details.timeoutMs;
+    if (typeof details.retryable === 'boolean') error.retryable = details.retryable;
+  }
   return error;
+}
+
+function parsePositiveTimeoutMs(value) {
+  if (Number.isInteger(value) && value > 0) return value;
+  if (typeof value === 'string' && /^[1-9][0-9]*$/.test(value.trim())) {
+    const parsed = Number(value.trim());
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+/** 解析 Windows PnP 查询预算：显式 timeoutMs 优先，其次环境变量，最后 20000ms 默认值。 */
+export function resolveWindowsPnpQueryTimeoutMs({ timeoutMs = undefined, env = process.env } = {}) {
+  if (timeoutMs !== undefined && timeoutMs !== null) {
+    const explicit = parsePositiveTimeoutMs(timeoutMs);
+    if (explicit === null) {
+      throw pnpQueryError('pnp-input-invalid', 'Windows PnP 查询 timeoutMs 必须是正整数毫秒');
+    }
+    return explicit;
+  }
+  return parsePositiveTimeoutMs(env?.[WINDOWS_PNP_QUERY_TIMEOUT_ENV])
+    ?? WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS;
+}
+
+function windowsPnpTimeoutError(timeoutMs, { interfaceCount = 0, cause = null } = {}) {
+  const details = {
+    reason: 'pnp-query-timeout',
+    stage: WINDOWS_PNP_QUERY_STAGE,
+    stageDescription: WINDOWS_PNP_QUERY_STAGE_DESCRIPTION,
+    timeoutMs,
+    interfaceCount,
+    retryable: true,
+  };
+  const error = pnpQueryError(
+    'pnp-query-timeout',
+    `Windows PnP 查询超时（${timeoutMs}ms）：阶段 ${WINDOWS_PNP_QUERY_STAGE}（${WINDOWS_PNP_QUERY_STAGE_DESCRIPTION}）未在预算内完成，可重试`,
+    details,
+  );
+  if (cause !== null && cause !== undefined) error.cause = cause;
+  return error;
+}
+
+function isTimeoutFailure(error) {
+  if (error === null || typeof error !== 'object') return false;
+  return error.timedOut === true
+    || error.code === 'ETIMEDOUT'
+    || error.name === 'TimeoutError'
+    || (error.killed === true && (error.signal === 'SIGTERM' || error.signal === 'SIGKILL' || error.code === null || error.code === undefined));
+}
+
+/**
+ * 给查询（含注入替身）套上统一预算。真实 execFile 还有自身 timeout 负责杀子进程；
+ * 该计时器保证任意慢查询替身/未及时返回的实现都按同一结构化超时拒绝。
+ */
+function runWithPnpBudget(invoke, timeoutMs, timeoutDetails = {}) {
+  let timer = null;
+  let settled = false;
+  return new Promise((resolve, reject) => {
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(windowsPnpTimeoutError(timeoutMs, timeoutDetails));
+    }, timeoutMs);
+    let pending;
+    try {
+      pending = Promise.resolve(invoke());
+    } catch (error) {
+      pending = Promise.reject(error);
+    }
+    pending.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
 }
 
 function shortError(error) {
@@ -58,14 +154,26 @@ function shortError(error) {
   return text.length > 200 ? `${text.slice(0, 200)}…` : text;
 }
 
-function structuredError(code, reason, message, { path = null, interfaceInstanceId = null } = {}) {
-  return {
+function structuredError(code, reason, message, {
+  path = null,
+  interfaceInstanceId = null,
+  timeoutMs = null,
+  stage = null,
+  stageDescription = null,
+  retryable = null,
+} = {}) {
+  const error = {
     code,
     reason,
     message,
     path,
     interfaceInstanceId,
   };
+  if (Number.isInteger(timeoutMs)) error.timeoutMs = timeoutMs;
+  if (typeof stage === 'string') error.stage = stage;
+  if (typeof stageDescription === 'string') error.stageDescription = stageDescription;
+  if (typeof retryable === 'boolean') error.retryable = retryable;
+  return error;
 }
 
 /** Windows PnP 查询脚本。接口实例 ID 走环境变量 JSON，不拼进命令行；只读属性查询。 */
@@ -157,12 +265,14 @@ export function parseWindowsPnpJson(stdout) {
 
 /**
  * 生产 Windows PnP 查询：一次 PowerShell 进程批量查接口实例及其父节点属性。
- * `run` 可注入用于离线测试；命令参数不经 shell，`windowsHide: true` 不开窗。
+ * `run` 可注入用于离线测试；`timeoutMs`/环境变量可覆盖默认 20000ms 预算；
+ * 命令参数不经 shell，`windowsHide: true` 不开窗。
  */
 export async function queryWindowsPnp(interfaceIds, {
   run = runExecFile,
   powershellPath = defaultPowerShellPath(),
-  timeoutMs = 5_000,
+  timeoutMs = undefined,
+  env = process.env,
   maxBuffer = 1024 * 1024,
 } = {}) {
   if (!Array.isArray(interfaceIds)) {
@@ -172,24 +282,33 @@ export async function queryWindowsPnp(interfaceIds, {
   if (ids.some((id) => id === null) || ids.length > 64) {
     throw pnpQueryError('pnp-input-invalid', 'Windows PnP 查询接口实例 ID 为空或数量超限');
   }
+  const budgetMs = resolveWindowsPnpQueryTimeoutMs({ timeoutMs, env });
   if (ids.length === 0) return [];
   let result;
   try {
-    result = await run(
-      powershellPath,
-      [
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-EncodedCommand', ENCODED_WINDOWS_PNP_SCRIPT,
-      ],
-      {
-        env: { ...process.env, SKYLIGHT_PNP_INTERFACES: JSON.stringify(ids) },
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        maxBuffer,
-        windowsHide: true,
-      },
+    result = await runWithPnpBudget(
+      () => run(
+        powershellPath,
+        [
+          '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+          '-EncodedCommand', ENCODED_WINDOWS_PNP_SCRIPT,
+        ],
+        {
+          env: { ...process.env, SKYLIGHT_PNP_INTERFACES: JSON.stringify(ids) },
+          encoding: 'utf8',
+          timeout: budgetMs,
+          maxBuffer,
+          windowsHide: true,
+        },
+      ),
+      budgetMs,
+      { interfaceCount: ids.length },
     );
   } catch (error) {
+    if (error?.code === 'pnp-query-timeout') throw error;
+    if (isTimeoutFailure(error)) {
+      throw windowsPnpTimeoutError(budgetMs, { interfaceCount: ids.length, cause: error });
+    }
     throw pnpQueryError('pnp-query-failed', `Windows PnP 查询失败：${shortError(error)}`);
   }
   return parseWindowsPnpJson(result?.stdout);
@@ -312,10 +431,15 @@ function addRecordIdentityEvidence(item, record) {
  * - 路径与身份冲突证据在过滤不完整候选之前保留：任一候选（含解析失败的候选）与已解析
  *   候选同路径或同 MAC 时，拒绝受影响目标；独立无冲突设备仍可解析。
  *
- * @param {{ ports?: Array<object>, queryPnp?: Function }} options
+ * @param {{ ports?: Array<object>, queryPnp?: Function | null, queryTimeoutMs?: number, env?: object }} options
  * @returns {Promise<{ resolved: Array<object>, errors: Array<object>, unrecognized: number, failed: boolean }>}
  */
-export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
+export async function resolveWindowsProbePlan({
+  ports,
+  queryPnp = null,
+  queryTimeoutMs = undefined,
+  env = process.env,
+} = {}) {
   const candidates = (Array.isArray(ports) ? ports : []).filter((port) => isPlainObject(port)
     && String(port.vendorId).toUpperCase() === WINDOWS_ESP32S3_VENDOR_ID
     && String(port.productId) === WINDOWS_ESP32S3_PRODUCT_ID
@@ -390,18 +514,38 @@ export async function resolveWindowsProbePlan({ ports, queryPnp = null } = {}) {
   let queryFailed = false;
   if (compositeCandidates.length > 0) {
     const ids = [...new Set(compositeCandidates.map((candidate) => candidate.pnpId))];
+    const queryBudgetMs = resolveWindowsPnpQueryTimeoutMs({ timeoutMs: queryTimeoutMs, env });
     let rawRecords = null;
     try {
       const query = typeof queryPnp === 'function' ? queryPnp : queryWindowsPnp;
-      rawRecords = await query(ids);
+      rawRecords = await runWithPnpBudget(
+        () => query(ids, { timeoutMs: queryBudgetMs }),
+        queryBudgetMs,
+        { interfaceCount: ids.length },
+      );
     } catch (error) {
       queryFailed = true;
       const reason = textOf(error?.code) ?? 'pnp-query-failed';
-      const message = `Windows PnP 查询失败：${shortError(error)}`;
+      const errorDetails = isPlainObject(error?.details) ? error.details : {};
+      const timeoutMs = Number.isInteger(error?.timeoutMs)
+        ? error.timeoutMs
+        : (Number.isInteger(errorDetails.timeoutMs) ? errorDetails.timeoutMs : null);
+      const stage = textOf(error?.stage) ?? textOf(errorDetails.stage);
+      const stageDescription = textOf(error?.stageDescription) ?? textOf(errorDetails.stageDescription);
+      const retryable = reason === 'pnp-query-timeout'
+        ? error?.retryable !== false
+        : (error?.retryable === true || errorDetails.retryable === true);
+      const message = reason === 'pnp-query-timeout' && textOf(error?.message) !== null
+        ? textOf(error.message)
+        : `Windows PnP 查询失败：${shortError(error)}`;
       for (const candidate of compositeCandidates) {
         errors.push(structuredError('probe-pnp-query-failed', reason, message, {
           path: candidate.path,
           interfaceInstanceId: candidate.pnpId,
+          timeoutMs,
+          stage,
+          stageDescription,
+          retryable: retryable ? true : null,
         }));
       }
     }

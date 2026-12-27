@@ -15,11 +15,18 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
-import { parseWindowsPnpJson, queryWindowsPnp } from '../host/debug-probe-pnp.js';
+import {
+  WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS,
+  WINDOWS_PNP_QUERY_TIMEOUT_ENV,
+  parseWindowsPnpJson,
+  queryWindowsPnp,
+  resolveWindowsProbePlan,
+} from '../host/debug-probe-pnp.js';
 import { PhysicalPortLock, physicalPortResourceKeys } from '../host/physical-port-lock.js';
 import { actionHarness } from './action-harness.mjs';
 
@@ -35,6 +42,7 @@ const SERIAL_INTERFACE_ID = 'USB\\VID_303A&PID_1001&MI_00\\7&1B84EADD&0&0000';
 const JTAG_INTERFACE_ID = 'USB\\VID_303A&PID_1001&MI_02\\7&1B84EADD&0&0002';
 const PARENT_ID = `USB\\VID_303A&PID_1001\\${MAC}`;
 const CONTAINER_ID = '{11111111-2222-4333-8444-555555555555}';
+const REAL_PNP_TIMING_ENV = 'SKYLIGHT_RUN_REAL_PNP_TIMING';
 
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const withDevSessionId = (params) => {
@@ -111,7 +119,14 @@ const assertCleanReservation = (debugTools, label) => {
   assert.equal(stats.sessions, 0, `${label}: 不得创建会话`);
 };
 
-function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = null, physicalPortLock = null } = {}) {
+function makeHarness(t, {
+  platform = 'win32',
+  ports = FIXTURE_PORTS,
+  pnpQuery = null,
+  pnpQueryTimeoutMs = null,
+  env = null,
+  physicalPortLock = null,
+} = {}) {
   const home = mkdtempSync(join(tmpdir(), 'skylight-win-pnp-'));
   const devices = createDeviceService({ now: () => T0 });
   const pnpCalls = [];
@@ -120,17 +135,19 @@ function makeHarness(t, { platform = 'win32', ports = FIXTURE_PORTS, pnpQuery = 
     enabled: true,
     devices,
     ...(physicalPortLock === null ? {} : { physicalPortLock }),
+    ...(pnpQueryTimeoutMs === null ? {} : { pnpQueryTimeoutMs }),
     env: {
       SKYLIGHT_DEBUG_OPENOCD: '1',
       SKYLIGHT_HOME: home,
       SKYLIGHT_OPENOCD_PATH: process.execPath,
+      ...(env ?? {}),
     },
     now: () => T0,
     platform,
     listSerialPorts: async () => (typeof ports === 'function' ? ports() : ports),
-    pnpQuery: async (interfaceIds) => {
+    pnpQuery: async (interfaceIds, queryOptions) => {
       pnpCalls.push([...interfaceIds]);
-      return typeof pnpQuery === 'function' ? pnpQuery(interfaceIds) : clone(FIXTURE_RECORDS);
+      return typeof pnpQuery === 'function' ? pnpQuery(interfaceIds, queryOptions) : clone(FIXTURE_RECORDS);
     },
     adapterFactory: (adapterOptions) => {
       created.push(adapterOptions);
@@ -458,6 +475,7 @@ test('Windows PnP query layer: parses sanitized real stdout and runs PowerShell 
 
   const calls = [];
   const records = await queryWindowsPnp([SERIAL_INTERFACE_ID], {
+    env: {},
     run: async (command, args, options) => {
       calls.push({ command, args, options });
       return { stdout: fixture.pnpQueryStdout, stderr: '' };
@@ -466,6 +484,8 @@ test('Windows PnP query layer: parses sanitized real stdout and runs PowerShell 
   assert.equal(records.length, 1);
   assert.equal(records[0].parent, PARENT_ID);
   assert.equal(calls.length, 1);
+  assert.equal(WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS, 20_000);
+  assert.equal(calls[0].options.timeout, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
   assert.match(calls[0].command, /powershell(?:\.exe)?$/i);
   assert.equal(calls[0].options.windowsHide, true);
   assert.equal(calls[0].options.env.SKYLIGHT_PNP_INTERFACES, JSON.stringify([SERIAL_INTERFACE_ID]));
@@ -488,6 +508,263 @@ test('Windows PnP query layer: parses sanitized real stdout and runs PowerShell 
     () => parseWindowsPnpJson('{not-json'),
     (error) => error.code === 'pnp-output-invalid',
   );
+});
+
+test('Windows PnP query: timeout override, env config, structured timeout error and output-invalid stay distinguishable', async () => {
+  const overrideCalls = [];
+  const overrideRecords = await queryWindowsPnp([SERIAL_INTERFACE_ID], {
+    timeoutMs: 1234,
+    env: {},
+    run: async (command, args, options) => {
+      overrideCalls.push(options);
+      return { stdout: fixture.pnpQueryStdout, stderr: '' };
+    },
+  });
+  assert.equal(overrideRecords.length, 1);
+  assert.equal(overrideCalls[0].timeout, 1234);
+
+  const envRecords = await queryWindowsPnp([SERIAL_INTERFACE_ID], {
+    env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: '4321' },
+    run: async (command, args, options) => {
+      assert.equal(options.timeout, 4321);
+      return { stdout: fixture.pnpQueryStdout, stderr: '' };
+    },
+  });
+  assert.equal(envRecords.length, 1);
+
+  await assert.rejects(
+    () => queryWindowsPnp([SERIAL_INTERFACE_ID], {
+      env: {},
+      run: async () => {
+        const error = new Error('Command failed');
+        error.killed = true;
+        error.signal = 'SIGTERM';
+        error.code = null;
+        throw error;
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'pnp-query-timeout');
+      assert.equal(error.reason, 'pnp-query-timeout');
+      assert.equal(error.timeoutMs, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+      assert.equal(error.stage, 'windows-pnp-query');
+      assert.equal(error.retryable, true);
+      assert.match(error.stageDescription, /Get-PnpDeviceProperty/);
+      assert.match(error.message, /20000/);
+      assert.equal(error.details?.timeoutMs, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+      assert.equal(error.details?.retryable, true);
+      assert.notEqual(error.code, 'pnp-output-invalid');
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => queryWindowsPnp([SERIAL_INTERFACE_ID], {
+      timeoutMs: 25,
+      env: {},
+      run: () => new Promise(() => {}),
+    }),
+    (error) => {
+      assert.equal(error.code, 'pnp-query-timeout');
+      assert.equal(error.timeoutMs, 25);
+      assert.equal(error.stage, 'windows-pnp-query');
+      assert.equal(error.retryable, true);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => queryWindowsPnp([SERIAL_INTERFACE_ID], {
+      timeoutMs: 0,
+      env: {},
+      run: async () => ({ stdout: fixture.pnpQueryStdout, stderr: '' }),
+    }),
+    (error) => error.code === 'pnp-input-invalid',
+  );
+});
+
+test('Windows PnP query: default 20s budget accepts 6s/19s slow runs and rejects over budget with structured timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const delayMs of [6_000, 19_000]) {
+    let seenOptions = null;
+    const pending = queryWindowsPnp([SERIAL_INTERFACE_ID], {
+      env: {},
+      run: (command, args, options) => {
+        seenOptions = options;
+        return new Promise((resolve) => {
+          setTimeout(() => resolve({ stdout: fixture.pnpQueryStdout, stderr: '' }), delayMs);
+        });
+      },
+    });
+    t.mock.timers.tick(delayMs);
+    const records = await pending;
+    assert.equal(records.length, 1, `delay=${delayMs}ms 应在默认 20s 预算内成功`);
+    assert.equal(seenOptions.timeout, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+  }
+
+  let runCalls = 0;
+  const pending = queryWindowsPnp([SERIAL_INTERFACE_ID], {
+    env: {},
+    run: () => {
+      runCalls += 1;
+      return new Promise(() => {});
+    },
+  });
+  t.mock.timers.tick(WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS + 1);
+  await assert.rejects(pending, (error) => {
+    assert.equal(error.code, 'pnp-query-timeout');
+    assert.equal(error.timeoutMs, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+    assert.equal(error.stage, 'windows-pnp-query');
+    assert.equal(error.retryable, true);
+    assert.equal(error.details?.reason, 'pnp-query-timeout');
+    return true;
+  });
+  assert.equal(runCalls, 1);
+});
+
+test('Windows PnP plan: default 20s budget accepts 6s/19s slow query stand-ins and rejects over budget without driver work', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const delayMs of [6_000, 19_000]) {
+    let seenOptions = null;
+    const pending = resolveWindowsProbePlan({
+      ports: FIXTURE_PORTS,
+      env: {},
+      queryPnp: (interfaceIds, options) => {
+        seenOptions = options;
+        return new Promise((resolve) => {
+          setTimeout(() => resolve(clone(FIXTURE_RECORDS)), delayMs);
+        });
+      },
+    });
+    t.mock.timers.tick(delayMs);
+    const plan = await pending;
+    assert.equal(plan.resolved.length, 1, `delay=${delayMs}ms 探针计划应在默认预算内成功`);
+    assert.equal(plan.failed, false);
+    assert.equal(plan.errors.length, 0);
+    assert.equal(seenOptions.timeoutMs, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+  }
+
+  const pending = resolveWindowsProbePlan({
+    ports: FIXTURE_PORTS,
+    env: {},
+    queryPnp: () => new Promise(() => {}),
+  });
+  t.mock.timers.tick(WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS + 1);
+  const plan = await pending;
+  assert.equal(plan.resolved.length, 0);
+  assert.equal(plan.failed, true);
+  const error = plan.errors[0];
+  assert.equal(error.code, 'probe-pnp-query-failed');
+  assert.equal(error.reason, 'pnp-query-timeout');
+  assert.equal(error.timeoutMs, WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS);
+  assert.equal(error.stage, 'windows-pnp-query');
+  assert.equal(error.retryable, true);
+  assert.match(error.message, /20000/);
+});
+
+test('Windows PnP service: timeout config override rejects with structured error, zero adapter and zero reservation', async (t) => {
+  let seenTimeout = null;
+  const harness = makeHarness(t, {
+    pnpQueryTimeoutMs: 25,
+    pnpQuery: (interfaceIds, options) => {
+      seenTimeout = options?.timeoutMs ?? null;
+      return new Promise(() => {});
+    },
+  });
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.state, 'no-probe');
+  assert.equal(probes.value.enumeration.reason, 'enumeration-failed');
+  assert.equal(probes.value.enumeration.matched, 0);
+  const error = probes.value.enumeration.errors[0];
+  assert.equal(error.code, 'probe-pnp-query-failed');
+  assert.equal(error.reason, 'pnp-query-timeout');
+  assert.equal(error.timeoutMs, 25);
+  assert.equal(error.stage, 'windows-pnp-query');
+  assert.equal(error.retryable, true);
+  assert.match(error.stageDescription ?? '', /Get-PnpDeviceProperty/);
+  assert.match(error.message, /25/);
+  assert.equal(seenTimeout, 25, '配置预算应透传给可注入查询入口');
+  assert.equal(harness.created.length, 0, '超预算零适配器');
+  assertCleanReservation(harness.debugTools, '超预算探针枚举');
+
+  const open = await harness.call('debug.session', openParams('win-pnp-timeout-open'));
+  assert.equal(open.ok, false, JSON.stringify(open));
+  assert.equal(open.error.code, 'permission_denied');
+  assert.equal(open.error.details?.reason, 'probe-ref-not-found');
+  assert.equal(open.error.details?.enumerationErrors?.[0]?.reason, 'pnp-query-timeout');
+  assert.equal(open.error.details?.enumerationErrors?.[0]?.timeoutMs, 25);
+  assert.equal(harness.created.length, 0, '超预算 open 零适配器');
+  assertCleanReservation(harness.debugTools, '超预算 open');
+});
+
+test('Windows PnP service: env timeout override reaches query seam; default registry path still configurable', async (t) => {
+  let seenTimeout = null;
+  const harness = makeHarness(t, {
+    env: { [WINDOWS_PNP_QUERY_TIMEOUT_ENV]: '4321' },
+    pnpQuery: async (interfaceIds, options) => {
+      seenTimeout = options?.timeoutMs ?? null;
+      return clone(FIXTURE_RECORDS);
+    },
+  });
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.state, 'connectable');
+  assert.equal(probes.value.enumeration.matched, 1);
+  assert.equal(seenTimeout, 4321);
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'env override');
+});
+
+test('Windows PnP: timeout enumeration preserves caller selection/identity snapshot until rediscovery', async (t) => {
+  let current = makeRecord();
+  let mode = 'ok';
+  const harness = makeHarness(t, {
+    pnpQuery: async (interfaceIds) => {
+      if (mode === 'timeout') {
+        return queryWindowsPnp(interfaceIds, {
+          timeoutMs: 25,
+          env: {},
+          run: () => new Promise(() => {}),
+        });
+      }
+      return [clone(current)];
+    },
+  });
+  const initial = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(initial.value.enumeration.matched, 1);
+
+  current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  mode = 'timeout';
+  const timeoutProbes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(timeoutProbes.ok, true, JSON.stringify(timeoutProbes));
+  assert.equal(timeoutProbes.value.enumeration.state, 'no-probe');
+  assert.equal(timeoutProbes.value.enumeration.reason, 'enumeration-failed');
+  assert.equal(timeoutProbes.value.enumeration.errors[0].reason, 'pnp-query-timeout');
+  assert.equal(timeoutProbes.value.enumeration.errors[0].timeoutMs, 25);
+
+  mode = 'ok';
+  const afterTimeout = await harness.call('debug.session', openParams('win-pnp-timeout-selection'));
+  assert.equal(afterTimeout.ok, false, JSON.stringify(afterTimeout));
+  assert.equal(afterTimeout.error.code, 'permission_denied');
+  assert.equal(afterTimeout.error.details?.reason, 'probe-identity-changed');
+  assert.equal(harness.created.length, 0, '超时不得清空旧身份快照');
+  assertCleanReservation(harness.debugTools, 'timeout 后旧选择保留');
+
+  const rediscovered = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(rediscovered.value.enumeration.matched, 1);
+  const opened = await harness.call('debug.session', openParams('win-pnp-timeout-rediscovered'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(harness.created.length, 1);
+  assert.equal(harness.created[0].adapterSerial, MAC);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: opened.value.session.sessionId,
+    generation: opened.value.session.generation,
+    reason: 'win-pnp-timeout-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'timeout recovery close');
 });
 
 test('Windows PnP: production PowerShell 5.1 script handles scalar IDs for single and dual boards', { skip: process.platform !== 'win32' ? 'Windows PowerShell 5.1 only' : false }, async () => {
@@ -516,6 +793,22 @@ test('Windows PnP: production PowerShell 5.1 script handles scalar IDs for singl
     assert.deepEqual(records.map((entry) => entry.instanceId), requested);
     assert.equal(records.every((entry) => entry.exists === false), true);
   }
+});
+
+test('Windows PnP: real production PowerShell query fits default 20s budget (opt-in)', {
+  skip: process.platform !== 'win32' ? 'Windows PowerShell 5.1 only'
+    : (process.env[REAL_PNP_TIMING_ENV] === '1' ? false : `set ${REAL_PNP_TIMING_ENV}=1 to run the local Windows PnP timing check`),
+}, async (t) => {
+  const started = performance.now();
+  const records = await queryWindowsPnp([SERIAL_INTERFACE_ID], { env: {} });
+  const elapsedMs = performance.now() - started;
+  t.diagnostic(`real Windows PnP query elapsed=${elapsedMs.toFixed(1)}ms budget=${WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS}ms records=${records.length}`);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].instanceId, SERIAL_INTERFACE_ID);
+  assert.ok(
+    elapsedMs >= 0 && elapsedMs < WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS,
+    `实机 PnP 查询耗时 ${elapsedMs.toFixed(1)}ms 超出默认预算 ${WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS}ms`,
+  );
 });
 
 test('Windows PnP: two valid composite boards allow explicit target selection with same-parent identity', async (t) => {

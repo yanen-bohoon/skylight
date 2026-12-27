@@ -73,6 +73,7 @@ import { loadElfFile } from './debug-elf.js';
 import {
   MAC_PATTERN,
   queryWindowsPnp,
+  resolveWindowsPnpQueryTimeoutMs,
   resolveWindowsProbePlan,
 } from './debug-probe-pnp.js';
 import { CHANNEL_ROLE } from './session-registry.js';
@@ -309,6 +310,7 @@ function loadElfRegistry(env, elfs) {
  *   listSerialPorts?: Function | null,
  *   platform?: string,
  *   pnpQuery?: Function | null,
+ *   pnpQueryTimeoutMs?: number | string | null,
  *   grants?: Array<object>,
  *   elfs?: object | null,
  *   closeTimeoutMs?: number,
@@ -331,6 +333,7 @@ export function createDebugToolService({
   listSerialPorts = null,
   platform = process.platform,
   pnpQuery = null,
+  pnpQueryTimeoutMs = null,
   grants = null,
   deferLedger = false,
   elfs = null,
@@ -357,6 +360,10 @@ export function createDebugToolService({
     }
     return null;
   };
+  const resolvedPnpQueryTimeoutMs = resolveWindowsPnpQueryTimeoutMs({
+    timeoutMs: pnpQueryTimeoutMs ?? undefined,
+    env,
+  });
   const resolveSessionBudget = () => {
     const configured = positiveBudget(sessionBudget)
       ?? positiveBudget(env?.[DEBUG_RESOURCE_ADMISSION.sessionBudgetEnv]);
@@ -1951,6 +1958,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         const plan = await resolveWindowsProbePlan({
           ports,
           queryPnp: typeof pnpQuery === 'function' ? pnpQuery : queryWindowsPnp,
+          queryTimeoutMs: resolvedPnpQueryTimeoutMs,
         });
         const matched = [];
         const authorized = [];
