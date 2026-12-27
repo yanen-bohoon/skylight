@@ -395,11 +395,13 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
     { path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\REAL1', serialNumber: 'REAL1', stableId: 'USB\\VID_303A&PID_1001\\REAL1' },
     ...(secondProject ? [{ path: 'COM8', pnpId: 'USB\\VID_303A&PID_1001\\REAL2', serialNumber: 'REAL2', stableId: 'USB\\VID_303A&PID_1001\\REAL2' }] : []),
   ];
+  const catalog = { rows, async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {} };
+  let fileBytes = Buffer.alloc(16, 1);
   const root = createHostServices({
     env: { SKYLIGHT_HOME: home },
     dataDir: join(workDir, 'data'), logsDir: join(workDir, 'logs'), warn: () => {},
     now: () => clock.value,
-    catalog: { rows, async list() { return this.rows; }, async discover() { return this.rows; }, dispose() {} },
+    catalog,
     transportFactory: () => ({
       async open() {}, async close() {},
       onClose() { return () => {}; }, onError() { return () => {}; }, onData() { return () => {}; },
@@ -416,8 +418,8 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
         return { exitCode: 0, stdout: 'Chip is ESP32-S3 (QFN56)\nWrote 16 bytes\nHash of data verified.\n', stderr: '' };
       },
       fileSystem: {
-        async readFile() { return Buffer.alloc(16, 1); },
-        async stat() { return { size: 16, isFile: () => true }; },
+        async readFile() { return Buffer.from(fileBytes); },
+        async stat() { return { size: fileBytes.byteLength, isFile: () => true }; },
         async mkdir() {}, async unlink() {},
       },
     },
@@ -471,9 +473,129 @@ async function createRealFlashHost(t, { auditHook = null, secondProject = false,
     baselineBinding, baselineIdentity, processCalls, hardResetCalls, sha256, clock,
     setOverrideBinding(value) { overrideBinding = value; },
     setOverrideIdentity(value) { overrideIdentity = value; },
+    setCatalogRows(next) { catalog.rows = next; },
+    setFileBytes(next) { fileBytes = Buffer.from(next); },
     originalIdentity,
   };
 }
+
+test('DOT-002-A: board swapped on COM7 during final audit without registry propagation never writes or resets', async (t) => {
+  let released;
+  const gate = new Promise((resolve) => { released = resolve; });
+  let reached;
+  const seen = new Promise((resolve) => { reached = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // index 1 = dispatcher entry audit; index 2 = write beforeHardware audit (no expectedChip probe).
+      if (index === 2) { reached(); await gate; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\swap.bin', offset: '0x10000',
+    sha256: h.sha256, resetAfter: 'hard', resetTimeoutMs: 200, bootLogMs: 0,
+  });
+  await seen;
+  // 物理目录中 COM7 已被另一块板占用；会话缓存与注册表尚未收到事件（换板未传播）。
+  h.setCatalogRows([{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\NEW9', serialNumber: 'NEW9', stableId: 'USB\\VID_303A&PID_1001\\NEW9' }]);
+  released();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string', '必须向 Agent 返回失败阶段');
+  assert.equal(result.retry?.auto, false, '结果未知/拒绝不得自动重试');
+  assert.equal(result.error?.details?.reason, 'identity-changed', JSON.stringify(result.error));
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, '换板后零写入');
+  assert.equal(h.hardResetCalls.length, 0, '换板后零复位');
+});
+
+test('DOT-002-A: same board reconnect advancing generation during final audit stops write without replay', async (t) => {
+  let released;
+  const gate = new Promise((resolve) => { released = resolve; });
+  let reached;
+  const seen = new Promise((resolve) => { reached = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 2) { reached(); await gate; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\reconnect.bin', offset: '0x10000',
+    sha256: h.sha256,
+  });
+  await seen;
+  // 同一块板断开重连：stableId/端点未变，但连接代次已推进（会话缓存尚未更新）。
+  const nextGen = (h.baselineIdentity.generation ?? 1) + 2;
+  h.setOverrideBinding({ ...h.baselineBinding, generation: nextGen });
+  if (h.baselineIdentity !== null) h.setOverrideIdentity({ ...h.baselineIdentity, generation: nextGen });
+  released();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string');
+  assert.equal(result.retry?.auto, false);
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, '代次变化后禁止自动换板或重放写入');
+});
+
+test('DOT-002-A: image content mutated during final audit rejects before write_flash and writes nothing', async (t) => {
+  let released;
+  const gate = new Promise((resolve) => { released = resolve; });
+  let reached;
+  const seen = new Promise((resolve) => { reached = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      if (index === 2) { reached(); await gate; }
+    },
+  });
+  const pending = h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\mutable.bin', offset: '0x10000',
+    sha256: h.sha256,
+  });
+  await seen;
+  h.setFileBytes(Buffer.alloc(16, 0xee));
+  released();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string');
+  assert.equal(h.processCalls.filter((args) => args.includes('write_flash')).length, 0, '源内容变更后必须零写入');
+});
+
+test('DOT-002-A: normal flash writes immutable verified bytes and reset uses same target verification', async (t) => {
+  const h = await createRealFlashHost(t, {});
+  const result = await h.flash({
+    action: 'flash', devSessionId: h.devSessionId, firmwarePath: 'C:\\fw\\ok.bin', offset: '0x10000',
+    sha256: h.sha256, resetAfter: 'hard', resetTimeoutMs: 300, bootLogMs: 0,
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.executed, true, JSON.stringify(result));
+  assert.equal(result.reset?.applied, true, JSON.stringify(result.reset));
+  const writes = h.processCalls.filter((args) => args.includes('write_flash'));
+  assert.equal(writes.length, 1);
+  // flash write + probe? expectedChip omitted so only resetAfter pulses RTS once; baseline expects at least one reset.
+  assert.ok(h.hardResetCalls.length >= 1);
+});
+
+test('DOT-002-A: standalone reset rejects physical board swap during audit before hardReset', async (t) => {
+  let released;
+  const gate = new Promise((resolve) => { released = resolve; });
+  let reached;
+  const seen = new Promise((resolve) => { reached = resolve; });
+  const h = await createRealFlashHost(t, {
+    auditHook: async ({ index }) => {
+      // reset: index 1 entry audit, index 2 beforeHardware audit.
+      if (index === 2) { reached(); await gate; }
+    },
+  });
+  const pending = h.flash({ action: 'reset', devSessionId: h.devSessionId, resetTimeoutMs: 200, bootLogMs: 0 });
+  await seen;
+  h.setCatalogRows([{ path: 'COM7', pnpId: 'USB\\VID_303A&PID_1001\\SWAP9', serialNumber: 'SWAP9', stableId: 'USB\\VID_303A&PID_1001\\SWAP9' }]);
+  released();
+  const result = await pending;
+  assert.equal(result.ok, false, JSON.stringify(result));
+  assert.equal(result.executed, false, JSON.stringify(result));
+  assert.equal(typeof result.stage, 'string', JSON.stringify(result));
+  assert.equal(h.hardResetCalls.length, 0, '物理目标变化后 standalone reset 必须零复位');
+});
 
 test('DOT-002: binding change during audit wait is rejected before any driver submission', async (t) => {
   let releaseBarrier;

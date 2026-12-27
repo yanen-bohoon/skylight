@@ -209,7 +209,12 @@ function elfFixture({
 
 function makeElfRunner({ fs, calls = [], image = IMAGE, convert = null, write = null, chip = 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n' } = {}) {
   return async (command, args, options) => {
-    calls.push({ command, args: [...args], options, at: Date.now() });
+    const entry = { command, args: [...args], options, at: Date.now() };
+    const wIdx = args.indexOf('write_flash');
+    if (wIdx !== -1) {
+      try { entry.snapshotSha256 = sha256(fs ? (await fs.readFile(args[wIdx + 2]) ?? Buffer.alloc(0)) : readFileSync(args[wIdx + 2])); } catch { try { entry.snapshotSha256 = sha256(readFileSync(args[wIdx + 2])); } catch { /* snapshot unreadable */ } }
+    }
+    calls.push(entry);
     if (args.includes('elf2image')) {
       if (typeof convert === 'function') return await convert({ args, fs, calls });
       if (convert !== null) return convert;
@@ -301,10 +306,11 @@ test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 →
   keep = setInterval(() => {}, 1000);
   await session.noteDeviceLost('deep-sleep');
   const calls = [];
+  const writeShas = [];
   const runner = async (_command, args) => {
     calls.push({ args: [...args], at: Date.now() });
     if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' };
-    if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+    if (args.includes('write_flash')) { writeShas.push(sha256(readFileSync(args[args.indexOf('write_flash') + 2]))); return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' }; }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const { tool } = createToolFor(service, { processRunner: runner, now: () => Date.now() });
@@ -360,7 +366,8 @@ test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 →
   const writes = calls.filter((entry) => entry.args.includes('write_flash'));
   assert.equal(writes.length, 1);
   const writeOffset = writes[0].args.indexOf('write_flash');
-  assert.deepEqual(writes[0].args.slice(writeOffset, writeOffset + 3), ['write_flash', '0x10000', firmwarePath]);
+  assert.deepEqual(writes[0].args.slice(writeOffset, writeOffset + 2), ['write_flash', '0x10000']);
+  assert.deepEqual(writeShas, [sha256(BIN)]);
   assert.equal(writes[0].args[writes[0].args.indexOf('--port') + 1], 'COM9');
   const writeElapsed = writes[0].at - BASE;
   assert.ok(writeElapsed >= 300000 && writeElapsed < 303000, `烧录必须发生在深睡 300s 后的 3s 在线窗口内，实际虚拟时刻 ${writeElapsed}ms`);
@@ -443,7 +450,7 @@ test('S2-02 ELF 直烧：多加载段 → 仅一项完整应用镜像写入已�
   assert.ok(converts[0].args.includes('--flash_size') && converts[0].args.includes('4MB'));
   const writeIndex = writes[0].args.indexOf('write_flash');
   assert.equal(writes[0].args[writeIndex + 1], '0x10000', '写入偏移是已确认应用分区 offset，不是 ELF 段地址');
-  assert.equal(writes[0].args[writeIndex + 2], converts[0].args[converts[0].args.indexOf('--output') + 1]);
+  assert.equal(writes[0].snapshotSha256, result.fingerprint.imageSha256);
   const serialized = JSON.stringify(result);
   for (const forbidden of ['0x3c000000', '0x42000000', '3c000000', '42000000']) {
     assert.equal(serialized.includes(forbidden), false, `段地址 ${forbidden} 不得作为 flash 偏移出现`);
@@ -803,7 +810,7 @@ test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信�
     assert.equal(calls.some((entry) => entry.args.includes('elf2image')), false, '可信清单核对通过时复用已有 BIN，不再跑 elf2image');
     const writes = calls.filter((entry) => entry.args.includes('write_flash'));
     assert.equal(writes.length, 1);
-    assert.equal(writes[0].args[writes[0].args.indexOf('write_flash') + 2], 'C:/proj/build/app.bin');
+    assert.equal(writes[0].snapshotSha256, sha256(existingImage));
   }
 
   // ② esptool 缺席且无清单/清单不符：无法核实即拒绝，零进程、零设备、已有文件保留。
@@ -843,7 +850,7 @@ test('S2-02 ELF 复用已有构建产物：只与同参数生成镜像或可信�
     assert.equal(result.fingerprint.imageSha256, sha256(existingImage));
     assert.equal(calls.filter((entry) => entry.args.includes('elf2image')).length, 1);
     const write = calls.find((entry) => entry.args.includes('write_flash'));
-    assert.equal(write.args[write.args.indexOf('write_flash') + 2], 'C:/proj/build/app.bin');
+    assert.equal(write.snapshotSha256, sha256(existingImage));
   }
 });
 
@@ -852,7 +859,9 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
   const session = await openSession(service);
   const calls = [];
   const runner = async (_command, args) => {
-    calls.push({ args: [...args] });
+    const entry = { args: [...args] };
+    if (args.includes('write_flash')) entry.snapshotSha256 = sha256(readFileSync(args[args.indexOf('write_flash') + 2]));
+    calls.push(entry);
     if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' };
     if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
     return { exitCode: 0, stdout: '', stderr: '' };
@@ -876,7 +885,7 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
   assert.equal(result.fingerprint.offset, '0x10000');
   const write = calls.find((entry) => entry.args.includes('write_flash'));
   assert.equal(write.args[write.args.indexOf('write_flash') + 1], '0x10000');
-  assert.equal(write.args[write.args.indexOf('write_flash') + 2], binPath);
+  assert.equal(write.snapshotSha256, sha256(BIN));
   assert.equal(calls.some((entry) => entry.args.includes('elf2image')), false, '独立 BIN 不调用 ELF 流程');
   const history = await tool.execute({ action: 'history' }, { scope: SCOPE });
   assert.equal(history.records.length, 1);

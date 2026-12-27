@@ -4159,6 +4159,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const record = pre.record;
     const resetType = textOf(debugControlValue('reset', params, 'resetType'));
     const expectedState = params.expectedState === undefined ? null : textOf(params.expectedState);
+    // 写入、复位与调试控制共用目标校验：先核验当前调试会话记录归属（record 会话/通道/代次/run/stop 未变），
+    // 再经同一 beforeHardware 活体目标授权（审计严格 true + TTL/撤权 + 实时绑定）才下发硬复位。
+    const controlTargetProblem = registryIdentityProblem(record);
+    if (controlTargetProblem !== null) {
+      return debugEnvelopeError('stale_session', '调试复位前会话目标或通道代次已变化', {
+        stage: 'validate', executed: false,
+        details: { reason: controlTargetProblem },
+      });
+    }
     const auth = await requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_control, action: 'reset', deviceId: record.deviceId, impact: 'reset',
       sessionId: record.session.sessionId, runId: record.runId, requestId: params.requestId,

@@ -2,6 +2,9 @@ import { FLASH_LIVE_AUTH } from './actions.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+const nodeFsAdapter = { readFile, stat, writeFile, mkdir, readdir, unlink };
+import path from 'node:path';
+import os from 'node:os';
 import {
   ERROR_CODE_FAMILIES,
   cancelledResult,
@@ -466,6 +469,7 @@ function hardwareCheckOf({ action, impacts, contextAction = null, resolve }) {
       deviceId: resolved.expected.targetDeviceId,
       sessionId: resolved.expected.sessionId,
       expected: resolved.expected,
+      ...resolved.checkImage === undefined ? {} : { checkImage: resolved.checkImage },
     };
   };
 }
@@ -475,6 +479,134 @@ function targetUnavailableFailure(reason = 'identity-unknown', message = '设备
     return lockVerdictFailure({ code: 'stale_session', reason });
   }
   return notExecutedFailure(DEVICE_WAIT_CODES.ambiguous, message, { reason });
+}
+
+const LOCAL_PHYSICAL_LOCKS = new Map();
+
+async function withTargetPhysicalLock(service, sessionId, fn) {
+  if (typeof service?.withPhysicalTargetLock === 'function') {
+    return service.withPhysicalTargetLock(`session:${sessionId}`, fn);
+  }
+  while (LOCAL_PHYSICAL_LOCKS.has(sessionId)) await LOCAL_PHYSICAL_LOCKS.get(sessionId);
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  LOCAL_PHYSICAL_LOCKS.set(sessionId, gate);
+  try {
+    return await fn();
+  } finally {
+    LOCAL_PHYSICAL_LOCKS.delete(sessionId);
+    release();
+  }
+}
+
+function stageOfAction(action, fallback = 'write') {
+  if (action === 'reset') return 'reset';
+  if (action === 'probe') return 'probe';
+  if (action === 'erase') return 'erase';
+  return fallback;
+}
+
+function physicalReasonForTarget(reason) {
+  switch (reason) {
+    case 'identity-changed':
+    case 'ambiguous':
+      return 'identity-changed';
+    case 'offline':
+      return 'device-offline';
+    case 'session-changed':
+      return 'session-generation-changed';
+    case 'scan-failed':
+      return 'catalog-scan-failed';
+    case 'weak':
+    case 'unverified':
+      return 'identity-unknown';
+    default:
+      return typeof reason === 'string' && reason !== '' ? reason : 'identity-unknown';
+  }
+}
+
+/** 物理实时目录核验：不复用会话缓存；服务未提供新鲜物理核验入口时 fail-closed。 */
+async function verifyPhysicalTarget({ service, scope, sessionId, expected }) {
+  if (typeof service?.resolvePhysicalSerialTarget !== 'function') {
+    return { ok: false, reason: 'identity-unverifiable', message: '会话服务不支持实时物理目录核验' };
+  }
+  try {
+    const checked = await service.resolvePhysicalSerialTarget({
+      sessionId, scope, strict: true, portHint: expected?.endpoint ?? null,
+    });
+    if (checked?.ok !== true) {
+      const reason = physicalReasonForTarget(checked?.reason);
+      return { ok: false, reason, message: `实时物理目标核验失败（${reason}）` };
+    }
+    const liveBinding = operationBindingOf(service, sessionId, scope);
+    if (Number.isInteger(liveBinding?.generation) && Number.isInteger(checked.generation)
+      && liveBinding.generation !== checked.generation) {
+      return { ok: false, reason: 'session-generation-changed', message: '物理核验期间会话代次变化' };
+    }
+    if (physicalPortOf(checked.path) !== physicalPortOf(expected?.endpoint)) {
+      return { ok: false, reason: 'identity-changed', message: '稳定身份所在物理端口与目标会话端点不一致' };
+    }
+    return { ok: true, physical: checked };
+  } catch (error) {
+    return { ok: false, reason: 'catalog-scan-failed', message: error?.message ?? '物理目录扫描异常' };
+  }
+}
+
+/** 把已授权且核验过的固件字节写成独占临时文件；返回路径与清理函数。 */
+async function materializeVerifiedImage({ fileSystem, buffer, sha256, size }) {
+  const tempPath = path.join(os.tmpdir(), `skylight-flash-${process.pid}-${Date.now()}-${randomUUID()}.bin`);
+  await writeFile(tempPath, buffer, { flag: 'wx', mode: 0o600 });
+  return {
+    path: tempPath,
+    sha256,
+    size,
+    cleanup: async () => { try { await unlink(tempPath); } catch { /* best effort */ } },
+  };
+}
+
+function makeImageSourceCheck({ fileSystem, sourcePath, expectedSha256, expectedSize, materialized }) {
+  return async () => {
+    const source = await readFirmware(fileSystem, sourcePath);
+    if (!source.ok || source.value.sha256 !== expectedSha256 || source.value.size !== expectedSize) {
+      return { ok: false, reason: 'firmware-mismatch' };
+    }
+    if (materialized !== null) {
+      const snap = await readFirmware(nodeFsAdapter, materialized.path);
+      if (!snap.ok || snap.value.sha256 !== expectedSha256 || snap.value.size !== expectedSize) {
+        return { ok: false, reason: 'firmware-mismatch' };
+      }
+    }
+    return { ok: true };
+  };
+}
+
+function physicalPortOf(value) {
+  return typeof value === 'string' && value.trim() !== '' ? value.trim().toUpperCase() : null;
+}
+
+function preSubmitDeniedResult({ reason, message, stage, action }) {
+  const verdictReason = reason ?? 'identity-unknown';
+  const failureResult = lockVerdictFailure(
+    { code: 'stale_session', reason: verdictReason },
+    { executed: false, exitCode: null, verification: 'skipped' },
+  );
+  const result = {
+    ...failureResult,
+    stage,
+    message,
+    retry: { auto: false },
+  };
+  result.error = {
+    ...result.error,
+    message: message ?? result.error?.message ?? '目标或镜像复核未通过，已拒绝',
+    details: {
+      ...(result.error?.details ?? {}),
+      reason: verdictReason,
+      stage,
+      action: action ?? stage,
+    },
+  };
+  return result;
 }
 
 /** 计划摘要：把动作、目标、固件与执行参数规范化后取 SHA-256；缺任一计划字段不可放行。 */
@@ -855,7 +987,7 @@ function resultIsDeviceLost(result) {
   return isDeviceLostOutput(`${result.stdout ?? ''}\n${result.stderr ?? ''}`);
 }
 
-async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe, beforeHardware = null, hardwareCheck = null }) {
+async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs, onStdout, onStderr, observe, beforeHardware = null, hardwareCheck = null, submitOptions = undefined }) {
   let stdoutStreamed = false;
   let stderrStreamed = false;
   // F3：外围只留与内层同口径的 64 KiB 尾巴；完整块只实时转发，不再无界拼接。
@@ -893,31 +1025,69 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
     denied.details = { reason: check?.deniedReason ?? 'target-unknown' };
     throw denied;
   }
-  const live = await beforeHardware(check);
-  if (live?.ok !== true) {
-    const denied = new Error('authorization-revoked');
-    denied.authorizationDenied = true;
-    denied.details = { reason: live?.reason ?? 'authorization-revoked' };
-    throw denied;
+  let live;
+  let result = null;
+  let processThrew = null;
+  let processStartedInFinal = false;
+  if (submitOptions?.finalSubmit === true || typeof submitOptions?.finalSubmit === 'function') {
+    let launchPromise = null;
+    live = await beforeHardware({ ...check, checkImage: submitOptions.checkImage ?? check.checkImage ?? null }, {
+      skipLock: true,
+      finalSubmit: (verifiedLive) => {
+        // 同步发出子进程 spawn（processRunner 调用点在首个 await 之前），此后无任何异步间隙。
+        const launch = (() => {
+          try {
+            return Promise.resolve(processRunner.length >= 2
+              ? processRunner(esptool.command, [...esptool.args, ...extraArgs], options)
+              : processRunner({ command: esptool.command, args: [...esptool.args, ...extraArgs], ...options }))
+              .then((raw) => ({ ok: true, raw }), (err) => ({ ok: false, err }));
+          } catch (err) {
+            return Promise.resolve({ ok: false, err });
+          }
+        })();
+        launchPromise = launch;
+        submitOptions.onSubmitted?.(verifiedLive);
+        return launch;
+      },
+    });
+    if (launchPromise !== null) {
+      const settled = await launchPromise;
+      if (settled?.ok) result = finishProcessResult(processResult(settled.raw));
+      else processThrew = settled?.err ?? new Error('processRunner failed');
+    } else if (live?.ok !== true) {
+      const denied = new Error('authorization-revoked');
+      denied.authorizationDenied = true;
+      denied.details = { reason: live?.reason ?? 'authorization-revoked', ...(live?.stage ? { stage: live.stage } : {}) };
+      throw denied;
+    } else {
+      try {
+        const raw = processRunner.length >= 2
+          ? await processRunner(esptool.command, [...esptool.args, ...extraArgs], options)
+          : await processRunner({ command: esptool.command, args: [...esptool.args, ...extraArgs], ...options });
+        result = finishProcessResult(processResult(raw));
+      } catch (err) {
+        processThrew = err;
+      }
+    }
+  } else {
+    live = await beforeHardware({ ...check, checkImage: submitOptions?.checkImage ?? check.checkImage ?? null }, submitOptions ?? null);
+    if (live?.ok !== true) {
+      const denied = new Error('authorization-revoked');
+      denied.authorizationDenied = true;
+      denied.details = { reason: live?.reason ?? 'authorization-revoked', ...(live?.stage ? { stage: live.stage } : {}) };
+      throw denied;
+    }
+    try {
+      const raw = processRunner.length >= 2
+        ? await processRunner(esptool.command, [...esptool.args, ...extraArgs], options)
+        : await processRunner({ command: esptool.command, args: [...esptool.args, ...extraArgs], ...options });
+      result = finishProcessResult(processResult(raw));
+    } catch (error) {
+      processThrew = error;
+    }
   }
-  try {
-    const raw = processRunner.length >= 2
-      ? await processRunner(esptool.command, [...esptool.args, ...extraArgs], options)
-      : await processRunner({ command: esptool.command, args: [...esptool.args, ...extraArgs], ...options });
-    const result = processResult(raw);
-    // `:299–300` 的空输出回填语义不变：runner 自己没给 stdout/stderr 时，用流式尾巴补上。
-    if (result.stdout === '' && streamedStdout.text() !== '') result.stdout = streamedStdout.text();
-    if (result.stderr === '' && streamedStderr.text() !== '') result.stderr = streamedStderr.text();
-    return {
-      ...result,
-      stdoutStreamed,
-      stderrStreamed,
-      // 外围省略的字符数（相对每个流 64 KiB 尾巴）；与最终 8 KiB 回包尾巴的省略在 boundedProcess 合并。
-      streamedOmittedChars: streamedStdout.omitted() + streamedStderr.omitted(),
-      // 外围实际保留的字符数（每个流总计）：诊断/测试用它证明"保存上限"真的生效。
-      streamedRetainedChars: streamedStdout.text().length + streamedStderr.text().length,
-    };
-  } catch (error) {
+  if (processThrew !== null) {
+    const error = processThrew;
     if (error?.code === 'ENOENT' || error?.name === 'AbortError' || error?.code === 'ETIMEDOUT' || error?.name === 'TimeoutError') {
       return {
         exitCode: null,
@@ -933,6 +1103,21 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
       };
     }
     throw error;
+  }
+  return result;
+  function finishProcessResult(result) {
+    // `:299–300` 的空输出回填语义不变：runner 自己没给 stdout/stderr 时，用流式尾巴补上。
+    if (result.stdout === '' && streamedStdout.text() !== '') result.stdout = streamedStdout.text();
+    if (result.stderr === '' && streamedStderr.text() !== '') result.stderr = streamedStderr.text();
+    return {
+      ...result,
+      stdoutStreamed,
+      stderrStreamed,
+      // 外围省略的字符数（相对每个流 64 KiB 尾巴）；与最终 8 KiB 回包尾巴的省略在 boundedProcess 合并。
+      streamedOmittedChars: streamedStdout.omitted() + streamedStderr.omitted(),
+      // 外围实际保留的字符数（每个流总计）：诊断/测试用它证明"保存上限"真的生效。
+      streamedRetainedChars: streamedStdout.text().length + streamedStderr.text().length,
+    };
   }
 }
 
@@ -1375,7 +1560,7 @@ function chipsMatch(actual, expected) {
   return normalize(actual) === normalize(expected);
 }
 
-async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null, beforeHardware = null, hardwareCheck = null }) {
+async function runProbe({ args, processRunner, resolveEsptool, signal, output = null, beforeRun = null, beforeHardware = null, hardwareCheck = null, submitOptions = undefined }) {
   const port = args.portPath ?? args.activePort;
   if (port === null) return failure('flash/invalid-plan', 'probe requires portPath or an active session');
   const esptool = await resolveEsptoolSafe(resolveEsptool);
@@ -1403,6 +1588,7 @@ async function runProbe({ args, processRunner, resolveEsptool, signal, output = 
       esptool,
       beforeHardware,
       hardwareCheck,
+      submitOptions,
       extraArgs: ['--port', port, 'chip_id'],
       signal,
       timeoutMs: args.timeoutMs,
@@ -1538,7 +1724,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
   if (!probeLock.ok) return probeLock.result;
 
   try {
-    return await service.withFlashSuspended('probe', async (flash) => {
+    return await withTargetPhysicalLock(service, identity.id, () => service.withFlashSuspended('probe', async (flash) => {
       if (cancelled()) return cancelledResult({ operationId, reason: 'caller' });
       const windowPlanned = {
         ...probePlanned,
@@ -1595,7 +1781,7 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
       identity,
       planned: probePlanned,
       currentPlanDigest: probeDigest,
-    });
+    }));
   } catch (error) {
     if (error?.authorizationDenied === true) throw error;
     const code = error?.code === 'session/not-found'
@@ -1801,7 +1987,24 @@ async function performFlashAction({
     if (!liveCheck.ok || liveCheck.value.sha256 !== authorized.sha256 || liveCheck.value.size !== authorized.size) {
       return ensureNotExecutedShape(notExecutedFailure('flash/firmware-mismatch', 'Authorized image changed before execution'));
     }
-    authorizedImage = authorized;
+    // DOT-002：立即把已核验字节物化为独占不可变快照，驱动只消费该快照，
+    // 同时在提交前复核源文件与快照哈希均未变化。
+    let snapshotMaterialized = null;
+    try {
+      snapshotMaterialized = await materializeVerifiedImage({
+        fileSystem: undefined, buffer: liveCheck.value.buffer, sha256: authorized.sha256, size: authorized.size,
+      });
+      const verifiedSnapshot = await readFirmware(nodeFsAdapter, snapshotMaterialized.path);
+      if (!verifiedSnapshot.ok || verifiedSnapshot.value.sha256 !== authorized.sha256
+        || verifiedSnapshot.value.size !== authorized.size) {
+        await snapshotMaterialized.cleanup();
+        return ensureNotExecutedShape(notExecutedFailure('flash/firmware-mismatch', 'Immutable firmware snapshot verification failed'));
+      }
+    } catch {
+      if (snapshotMaterialized !== null) await snapshotMaterialized.cleanup();
+      return ensureNotExecutedShape(notExecutedFailure('flash/firmware-mismatch', 'Cannot materialize immutable firmware snapshot'));
+    }
+    authorizedImage = { ...authorized, sourcePath: authorized.path, snapshotPath: snapshotMaterialized.path, snapshotCleanup: snapshotMaterialized.cleanup };
     const built = await buildPlan({
       args: operationArgs,
       fileSystem: undefined,
@@ -1812,7 +2015,7 @@ async function performFlashAction({
     });
     if (!built.ok) return ensureNotExecutedShape(built.result);
     plan = built.value.plan;
-    execPlan = built.value.exec;
+    execPlan = { ...built.value.exec, writeFile: snapshotMaterialized.path };
     workflowEvent(
       service,
       execPlan.format === 'elf'
@@ -1842,7 +2045,9 @@ async function performFlashAction({
 
   let commandExecuted = false;
   try {
-    const flashResult = await service.withFlashSuspended(action, async (flash) => {
+    let flashResult = null;
+    try {
+    flashResult = await service.withFlashSuspended(action, async (flash) => {
       let operationResult = null;
       if (isCancelled(exec)) {
         return notExecutedCancelled(exec?.operationId);
@@ -1874,7 +2079,7 @@ async function performFlashAction({
 
       let probeExecuted = false;
       if (canWrite && args.expectedChip !== null) {
-        const probe = await runProbe({
+        const probe = await withTargetPhysicalLock(service, identity.id, () => runProbe({
           args: { ...operationArgs, activePort: confirmedPort },
           processRunner,
           resolveEsptool,
@@ -1883,12 +2088,21 @@ async function performFlashAction({
           hardwareCheck: hardwareCheckOf({
             action: 'probe',
             impacts: ['read'],
-            resolve: () => resolveHardwareTarget({
-              service, scope, session, identity, port: confirmedPort,
-              baseline: targetBaseline,
-              expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
-            }),
+            resolve: () => {
+              const targetResolved = resolveHardwareTarget({
+                service, scope, session, identity, port: confirmedPort,
+                baseline: targetBaseline,
+                expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
+              });
+              if (!targetResolved.ok) return { deniedReason: targetResolved.reason };
+              const imageSourceCheck = authorizedImage === null ? null : makeImageSourceCheck({
+                fileSystem, sourcePath: authorizedImage.sourcePath, expectedSha256: authorizedImage.sha256,
+                expectedSize: authorizedImage.size, materialized: { path: authorizedImage.snapshotPath },
+              });
+              return { ...targetResolved, ...(imageSourceCheck !== null ? { checkImage: imageSourceCheck } : {}) };
+            },
           }),
+
           output: flash.output,
           beforeRun: async () => {
             const lock = lockCheckAgainst(service, {
@@ -1903,7 +2117,7 @@ async function performFlashAction({
             }
             return { ok: true };
           },
-        });
+        }));
         if (!probe.ok) {
           operationResult = probe;
           if (resultIsDeviceLost(probe)) flash.markDeviceLost('烧录期间设备离线，等待重新出现');
@@ -1974,21 +2188,30 @@ async function performFlashAction({
         const scanner = createVerificationScanner();
         let result;
         let commandStarted = false;
+        const checkImageSource = authorizedImage === null ? null : makeImageSourceCheck({
+          fileSystem, sourcePath: authorizedImage.sourcePath, expectedSha256: authorizedImage.sha256,
+          expectedSize: authorizedImage.size, materialized: { path: authorizedImage.snapshotPath },
+        });
         try {
           commandStarted = true;
-          result = await runEsptool({
+          result = await withTargetPhysicalLock(service, identity.id, () => runEsptool({
             processRunner,
             esptool,
             beforeHardware,
+            submitOptions: { finalSubmit: true, ...(checkImageSource !== null ? { checkImage: checkImageSource } : {}) },
             hardwareCheck: hardwareCheckOf({
               action,
               impacts: action === 'flash' && args.resetAfter === 'hard' ? ['write', 'reset'] : ['write'],
               contextAction: action === 'flash' && args.resetAfter === 'hard' ? 'flash:hard-reset' : null,
-              resolve: () => resolveHardwareTarget({
-                service, scope, session, identity, port: confirmedPort,
-                baseline: targetBaseline,
-                expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
-              }),
+              resolve: () => {
+                const targetResolved = resolveHardwareTarget({
+                  service, scope, session, identity, port: confirmedPort,
+                  baseline: targetBaseline,
+                  expectedGeneration: Number.isInteger(flash?.generation) ? flash.generation : null,
+                });
+                if (!targetResolved.ok) return { deniedReason: targetResolved.reason };
+                return { ...targetResolved, ...(checkImageSource !== null ? { checkImage: checkImageSource } : {}) };
+              },
             }),
             extraArgs: commandArgs.slice(esptool.args.length),
             signal: exec?.signal,
@@ -2001,16 +2224,18 @@ async function performFlashAction({
               scanner.push(text);
               flash.output(text);
             },
-          });
+          }));
         } catch (error) {
           if (error?.authorizationDenied === true) throw error;
           const notFound = error?.code === 'ENOENT';
           commandExecuted = commandStarted && !notFound;
+          const reason = notFound ? 'esptool-missing' : (error?.details?.reason ?? 'write-failed');
           operationResult = ensureNotExecutedShape(failure(
             notFound ? 'flash/esptool-missing' : 'flash/write-failed',
             error instanceof Error ? error.message : String(error),
-            { executed: commandExecuted, exitCode: null },
+            { executed: commandExecuted, exitCode: null, details: { reason, stage: 'write' } },
           ));
+          operationResult = { ...operationResult, stage: 'write' };
           flash.event(`${action} failed: ${operationResult.error.message}`, 'failure');
         }
 
@@ -2090,8 +2315,16 @@ async function performFlashAction({
       planned,
       currentPlanDigest,
     });
+    } finally {
+      if (authorizedImage !== null && typeof authorizedImage.snapshotCleanup === 'function') {
+        await authorizedImage.snapshotCleanup();
+      }
+    }
 
     let result = ensureNotExecutedShape(flashResult);
+    if (result?.executed !== true && result?.ok === false && typeof result.stage !== 'string') {
+      result = { ...result, stage: result.error?.details?.stage ?? (action === 'erase' ? 'erase' : 'write') };
+    }
     if (result.executed === true) {
       result = await finalizeFlashResult({
         result,
@@ -3002,9 +3235,10 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       });
     } catch (error) {
       if (error?.authorizationDenied === true) {
-        return ensureNotExecutedShape(failure('session/scope-required', error.message, {
-          details: { reason: error.details?.reason ?? 'authorization-revoked', action: values.action },
+        const denied = ensureNotExecutedShape(failure('session/scope-required', error.message, {
+          details: { reason: error.details?.reason ?? 'authorization-revoked', action: values.action, stage: stageOfAction(values.action) },
         }));
+        return { ...denied, stage: stageOfAction(values.action), retry: { auto: false } };
       }
       const code = mapThrownErrorCode(error);
       const executed = code === 'outcome_unknown' || error?.details?.executed === true;
@@ -3420,29 +3654,50 @@ async function resetAndCaptureBootLog({
       captureAborted = true;
       return { reset, bootLog: settleCapture(boot, resetSentAt) };
     }
-    const live = await beforeHardware(check);
-    if (live?.ok !== true) {
-      const reason = live?.reason ?? 'authorization-revoked';
-      reset.aborted = true;
-      reset.skipped = true;
-      reset.denied = true;
-      reset.denialReason = reason;
-      reset.error = `hard reset denied: ${reason}`;
-      boot.aborted = true;
-      captureAborted = true;
-      return { reset, bootLog: settleCapture(boot, resetSentAt) };
-    }
     const localAbort = new AbortController();
     const onOuterAbort = () => localAbort.abort();
     signal?.addEventListener?.('abort', onOuterAbort, { once: true });
     let resetOutcome;
     try {
-      const resetPromise = Promise.resolve().then(() => session.hardReset({
-        holdMs: RESET_HOLD_MS,
-        signal: localAbort.signal,
-      }));
-      resetSentAt = Date.now();
-      const observed = resetPromise.then((value) => ({ value }), (error) => ({ error }));
+      const startHardReset = () => {
+        resetSentAt = Date.now();
+        return Promise.resolve()
+          .then(() => session.hardReset({ holdMs: RESET_HOLD_MS, signal: localAbort.signal }))
+          .then((value) => ({ value }), (error) => ({ error }));
+      };
+      const live = await withTargetPhysicalLock(service, sessionId, async () => {
+        let launchPromise = null;
+        const out = await beforeHardware(check, {
+          skipLock: true,
+          finalSubmit: () => {
+            launchPromise = startHardReset();
+            return launchPromise;
+          },
+        });
+        if (launchPromise !== null) return { ...out, __launchPromise: launchPromise };
+        if (out?.ok === true) {
+          // 授权替身未执行 finalSubmit：在同一物理锁内补做新鲜物理核验与再次授权后复位。
+          const phys = await verifyPhysicalTarget({ service, scope, sessionId, expected: check?.expected });
+          if (!phys.ok) return { ok: false, reason: phys.reason };
+          const relive = await beforeHardware(check);
+          if (relive?.ok !== true) return { ...relive, stage: relive?.stage ?? 'reset' };
+          launchPromise = startHardReset();
+        }
+        return { ...out, __launchPromise: launchPromise };
+      });
+      if (live?.ok !== true) {
+        const reason = live?.reason ?? 'authorization-revoked';
+        reset.aborted = true;
+        reset.skipped = true;
+        reset.denied = true;
+        reset.denialReason = reason;
+        reset.error = `hard reset denied: ${reason}`;
+        reset.stage = 'reset';
+        boot.aborted = true;
+        captureAborted = true;
+        return { reset, bootLog: settleCapture(boot, resetSentAt) };
+      }
+      const observed = live?.__launchPromise ?? startHardReset();
       let timer = null;
       const timeout = new Promise((resolve) => {
         timer = setTimeout(() => resolve({ timedOut: true }), remaining());

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { createSerialFlashTool } from './flash-tool-live-auth.mjs';
 import { createSerialFlashTool as createRawSerialFlashTool } from '../host/flash-tool.js';
 import { SerialLogService } from '../host/serial-service.js';
@@ -35,15 +36,18 @@ function createFileSystem(files = { 'C:\\firmware.bin': FIRMWARE }) {
 
 function createProcessRunner() {
   const calls = [];
+  const writePayloads = [];
   const queue = [];
   const runner = async (command, args, options) => {
     calls.push({ command, args, options });
+    const wIdx = args.indexOf('write_flash');
+    if (wIdx !== -1) writePayloads.push(readFileSync(args[wIdx + 2]));
     if (queue.length === 0) return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
     const next = queue.shift();
     if (next instanceof Error) throw next;
     return next;
   };
-  return { runner, calls, queue };
+  return { runner, calls, queue, writePayloads };
 }
 
 function createService() {
@@ -266,15 +270,17 @@ test('serial_flash flash: executes directly without approval, closes/suspends th
   assert.ok(service.events.some((event) => event.startsWith('workflow:plan:')));
   assert.ok(service.events.some((event) => event.startsWith('workflow:success:')));
   const writeCall = process.calls.at(-1);
-  assert.deepEqual(writeCall.args, [
+  assert.deepEqual(writeCall.args.slice(0, -1), [
     '-m', 'esptool',
     '--chip', 'esp32',
     '--port', 'COM7',
     '--baud', '115200',
     'write_flash',
     '0x10000',
-    'C:\\firmware.bin',
   ]);
+  // 驱动消费已核验的不可变快照文件，内容与发起固件逐字节一致。
+  assert.equal(process.writePayloads.length, 1);
+  assert.deepEqual(process.writePayloads[0], FIRMWARE);
 });
 
 test('serial_flash flash: refuses without an active Host session and never opens a port', async () => {
@@ -712,7 +718,8 @@ test('serial_flash verify:false: omit --verify, never emit invalid --no-verify, 
   assert.equal(flashed.plan.verify, false);
   const writeCall = process.calls.at(-1);
   const writeIndex = writeCall.args.indexOf('write_flash');
-  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 3), ['write_flash', '0x10000', 'C:\\firmware.bin']);
+  assert.deepEqual(writeCall.args.slice(writeIndex, writeIndex + 2), ['write_flash', '0x10000']);
+  assert.deepEqual(process.writePayloads.at(-1), FIRMWARE);
   assert.equal(writeCall.args.includes('--no-verify'), false);
   assert.equal(writeCall.args.includes('--verify'), false);
   assert.equal(process.calls.length, 1);

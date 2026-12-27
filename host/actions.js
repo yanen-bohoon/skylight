@@ -1474,6 +1474,71 @@ export function authorizeHostAction(ctx, { action, impacts, deviceId, aliases = 
 
 /** 活体鉴权回调的内部传递键（不进入任何对外契约/冻结 exec 形状）。 */
 export const FLASH_LIVE_AUTH = Symbol('flash.liveAuth');
+export const FLASH_FINAL_SUBMIT = Symbol('flash.finalSubmit');
+
+function physicalReasonMap(reason) {
+  switch (reason) {
+    case 'identity-changed':
+      return 'identity-changed';
+    case 'ambiguous':
+      return 'identity-ambiguous';
+    case 'offline':
+      return 'identity-offline';
+    case 'session-changed':
+      return 'session-generation-changed';
+    case 'scan-failed':
+      return 'catalog-scan-failed';
+    case 'weak':
+    case 'unverified':
+      return 'identity-unknown';
+    default:
+      return typeof reason === 'string' && reason !== '' ? reason : 'identity-unknown';
+  }
+}
+
+function stageForHardwareAction(action) {
+  if (action === 'reset') return 'reset';
+  if (action === 'probe') return 'probe';
+  if (action === 'erase') return 'erase';
+  return 'write';
+}
+
+async function checkPhysicalSerialBinding(services, scope, sessionId, expected, { strict = true } = {}) {
+  const sessions = services?.sessions;
+  if (sessions === null || sessions === undefined || typeof sessions.resolvePhysicalSerialTarget !== 'function') {
+    return { ok: false, reason: 'identity-unverifiable' };
+  }
+  const physical = await sessions.resolvePhysicalSerialTarget({
+    sessionId, scope, strict, portHint: expected?.endpoint ?? null,
+  });
+  if (physical?.ok !== true) {
+    return { ok: false, reason: physicalReasonMap(physical?.reason) };
+  }
+  const liveBinding = typeof sessions.operationBindingOf === 'function'
+    ? sessions.operationBindingOf(sessionId, { scope }) : physical.binding ?? null;
+
+  if (expected !== null && Number.isInteger(expected.generation) && Number.isInteger(liveBinding?.generation)
+    && liveBinding.generation !== expected.generation) {
+    return { ok: false, reason: 'binding-mismatch' };
+  }
+  if (physical.path === null || typeof expected?.endpoint !== 'string'
+    || physical.path.toUpperCase() !== expected.endpoint.toUpperCase()) {
+    return { ok: false, reason: 'identity-changed' };
+  }
+  return {
+    ok: true,
+    targetDeviceId: physical.targetDeviceId ?? liveBinding?.targetDeviceId ?? null,
+    physicalStableId: physical.stableId,
+  };
+}
+
+async function withSerialPhysicalLock(services, scope, sessionId, fn) {
+  const sessions = services?.sessions;
+  if (sessions !== null && sessions !== undefined && typeof sessions.withPhysicalTargetLock === 'function') {
+    return sessions.withPhysicalTargetLock(`session:${sessionId}`, fn);
+  }
+  return fn();
+}
 
 /** 烧录自动判定：项目级令牌 + 真实会话目标绑定 + 动作影响 + 有效期/撤权。 */
 function authorizeFlashGrant(ctx) {
@@ -1551,6 +1616,28 @@ async function recordFlashBlocked(ctx, auth) {
  * （`{ok, ...}` / `{ok:false,error}`），所以这里既不包 `{value}`、也不重造失败信封——
  * 再包一层就是动作面自造的第二套烧录结果。只有"根本没接上烧录面"才补 `flash/unavailable`。
  */
+
+function withFlashStage(result, action) {
+  if (result === null || typeof result !== 'object') return result;
+  const fallback = action === 'reset' ? 'reset' : action === 'erase' ? 'erase' : action === 'probe' ? 'probe' : 'write';
+  const detailStage = result.error?.details?.stage;
+  const stage = typeof result.stage === 'string' && result.stage !== ''
+    ? result.stage
+    : typeof detailStage === 'string' && detailStage !== ''
+      ? detailStage
+      : fallback;
+  const reason = result.error?.details?.reason ?? result.reset?.denialReason ?? null;
+  const executed = result.executed === true;
+  return {
+    ...result,
+    stage,
+    executed,
+    outcome: typeof result.outcome === 'string' ? result.outcome : executed ? 'unknown' : 'not-executed',
+    retry: result.retry ?? { auto: false },
+    ...(reason !== null && result.error?.details?.reason === undefined ? {} : {}),
+  };
+}
+
 async function runSerialFlash(ctx) {
   const tool = ctx.services.flash;
   if (tool === null || typeof tool?.execute !== 'function') {
@@ -1604,7 +1691,7 @@ async function runSerialFlash(ctx) {
     throw error;
   }
   await recordFlashAudit(ctx, result, result?.sessionId);
-  return result;
+  return withFlashStage(result, ctx.params?.action);
 }
 
 /** 等待类失败保留服务层给出的完整 details（session/closed、cursor-expired 都要靠它）。 */
@@ -2519,7 +2606,8 @@ export function createActionDispatcher({
     // 请求级活体核验：绑定本次令牌/主体/项目/动作、实时会话目标绑定（项目/会话/通道/代次/
     // 稳定身份/端点）与锁归属，重验可信 registry、authorizer（含撤权/TTL）与审计严格 true；
     // 异步审计后再做同一套完整复核，任何变化都 fail-closed。
-    beforeHardware: async ({ action, impacts, deviceId, contextAction = null, sessionId = null, expected = null } = {}) => {
+    beforeHardware: async (request = {}, options = null) => {
+      const { action, impacts, deviceId, contextAction = null, sessionId = null, expected = null, checkImage = null } = request ?? {};
       const checkLive = () => {
         const live = typeof liveAuthorize === 'function' ? liveAuthorize() : null;
         if (live === null || live.scope?.level !== 'project' || live.scope.projectKey !== scope.projectKey) {
@@ -2603,7 +2691,28 @@ export function createActionDispatcher({
       const auditProbe = await ensureAuditWritable(services);
       if (auditProbe !== true) return { ok: false, reason: 'audit-unavailable' };
       // 异步审计后再次完整复核令牌、绑定/锁归属与授权，防止等待期间换绑/撤权/TTL 到期。
-      return checkLive();
+      // 若调用方要执行驱动提交（finalSubmit），必须在同一物理目标互斥临界区内完成
+      // 新鲜物理目录核验 + 固件源镜像核验 + checkLive + 驱动提交，临界区内禁止任何 await。
+      const finalSubmit = typeof options?.finalSubmit === 'function' ? options.finalSubmit : null;
+      if (finalSubmit === null) return checkLive();
+      const hwStage = stageForHardwareAction(action);
+      const runCritical = async () => {
+        if (sessionId !== null) {
+          const phys = await checkPhysicalSerialBinding(services, scope, sessionId, expected, { strict: true });
+          if (!phys.ok) return { ok: false, reason: phys.reason, stage: hwStage };
+        }
+        if (typeof checkImage === 'function') {
+          const img = await checkImage();
+          if (img?.ok !== true) return { ok: false, reason: img?.reason ?? 'firmware-mismatch', stage: hwStage };
+        }
+        const after = checkLive();
+        if (!after.ok) return after;
+        // 从 after-checkLive 到 finalSubmit() 返回之间没有任何 await；processRunner 在本同步段内同步 spawn 子进程。
+        return { ...after, finalResult: finalSubmit(after) };
+      };
+      return options?.skipLock === true
+        ? runCritical()
+        : withSerialPhysicalLock(services, scope, expected?.sessionId ?? sessionId, runCritical);
     },
     // F2：每个动作（含内部动作）都拿得到同一个取消上下文，不再是"处理器读 ctx.signal、
     // 上下文却没这个字段"的占位状态。
