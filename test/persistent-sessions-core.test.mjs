@@ -1353,6 +1353,7 @@ function instrumentedFileSystem(state = {}) {
     targetUnlinks: 0,
     tempUnlinks: 0,
     journalWrites: 0,
+    journalFsyncs: 0,
     snapshotTemps: 0,
     snapshotReads: 0,
     journalReads: 0,
@@ -1403,20 +1404,48 @@ function instrumentedFileSystem(state = {}) {
       return fd;
     },
     writeSync(fd, buffer, offset, length, position) {
-      if (state.failJournalWrite === true && fdPaths.get(fd)?.endsWith('.journal')) {
+      const isJournal = fdPaths.get(fd)?.endsWith('.journal') === true;
+      if (state.failJournalWrite === true && isJournal) {
         const error = new Error('injected EIO on journal write');
         error.code = 'EIO';
         throw error;
       }
+      if (isJournal && state.journalInjectArmed === true
+        && (state.journalInjectMode === 'json-mid'
+          || state.journalInjectMode === 'before-newline'
+          || state.journalInjectMode === 'short-write')) {
+        state.journalInjectArmed = false;
+        const prefix = state.journalInjectMode === 'before-newline'
+          ? Math.max(0, length - 1)
+          : Math.max(1, Math.floor(length / 2));
+        if (prefix > 0) {
+          const partial = nodeFs.writeSync(fd, buffer, offset, prefix, position);
+          counts.journalWrites += 1;
+          if (state.journalInjectMode === 'short-write') return partial;
+        }
+        const error = new Error(`injected EIO at ${state.journalInjectMode} on journal write`);
+        error.code = 'EIO';
+        throw error;
+      }
       const written = nodeFs.writeSync(fd, buffer, offset, length, position);
-      if (fdPaths.get(fd)?.endsWith('.journal')) counts.journalWrites += 1;
+      if (isJournal) counts.journalWrites += 1;
       return written;
     },
     closeSync: (fd) => {
       fdPaths.delete(fd);
       return nodeFs.closeSync(fd);
     },
-    fsyncSync: (fd) => nodeFs.fsyncSync(fd),
+    fsyncSync(fd) {
+      const isJournal = fdPaths.get(fd)?.endsWith('.journal') === true;
+      if (isJournal) counts.journalFsyncs += 1;
+      if (isJournal && state.journalInjectMode === 'after-line-sync' && state.journalInjectArmed === true) {
+        state.journalInjectArmed = false;
+        const error = new Error('injected EIO on journal fsync after full line');
+        error.code = 'EIO';
+        throw error;
+      }
+      return nodeFs.fsyncSync(fd);
+    },
     renameSync(from, to) {
       counts.renameAttempts += 1;
       if (typeof state.failRename === 'function' && state.failRename(counts.renameAttempts, from, to)) {
@@ -1700,9 +1729,10 @@ test('DOT-002 关闭收尾：endRound 抛错也 finally 释放硬件/注册表�
   assert.equal(await harness.service.close(runtimeId, { scope: GLOBAL }), false);
 });
 
-test('DOT-002 关闭收尾：持久摘要写入失败仍 finally 释放硬件/注册表，保留轮次映射并可 close 重试恢复', async (t) => {
+test('DOT-002 关闭收尾：持久摘要写入失败仍释放硬件/注册表，冻结库拒绝同进程盲重试，重启不伪造完成', async (t) => {
   const root = tempRoot(t);
   const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
   const disk = instrumentedFileSystem({ failJournalOpen: false });
   const store = new PersistentSessionStore({
     filePath,
@@ -1723,35 +1753,56 @@ test('DOT-002 关闭收尾：持久摘要写入失败仍 finally 释放硬件/�
   disk.state.failJournalOpen = true;
   await assert.rejects(
     () => harness.service.close(runtimeId, { scope: GLOBAL, actor: 'human', kind: 'panel' }),
-    (error) => error?.code === 'session/close-failed' && error?.details?.reason === 'session/persistent-save-failed',
+    (error) => error?.code === 'session/close-failed' && error?.details?.reason === 'session/persistent-save-failed'
+      && error?.details?.degraded === true && error?.details?.storageReason === 'journal-write-failed',
   );
   // 硬件已关闭、注册表/closing 已清理，不能因持久化失败卡在 closing 或残留会话条目。
   assert.equal(harness.transports[0].closed, true, '会话关闭完成，硬件释放');
+  assert.equal(harness.transports[0].closeCalls, 1);
   assert.deepEqual(harness.service.listSessions({ scope: GLOBAL }), []);
   assert.deepEqual(harness.service.closingSessionIds, [], 'closing 收尾不能跳过');
   // 映射/轮次仍保留：轮次仍是同一 active 轮，不能被删或丢失。
+  assert.equal(store.isDegraded, true, '写失败立即冻结库');
+  assert.equal(store.degraded?.reason, 'journal-write-failed');
   const pendingSummary = store.getSummary(devSessionId, { scope: GLOBAL });
   assert.equal(pendingSummary.roundCount, 1);
   assert.equal(pendingSummary.activeRounds.length, 1, '持久失败保留活跃轮映射');
   assert.equal(pendingSummary.latest.roundId, before[0].activeRoundId);
+  assert.equal(harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_A) }) !== null, true);
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
 
   disk.state.failJournalOpen = false;
-  const retried = await harness.service.close(runtimeId, { scope: GLOBAL, actor: 'human', kind: 'panel' });
-  assert.equal(retried, true, '再次 close 补封轮成功');
-  const recovered = store.getSummary(devSessionId, { scope: GLOBAL });
-  assert.equal(recovered.roundCount, 1, '重试不新增重复轮次');
+  await assert.rejects(
+    () => harness.service.close(runtimeId, { scope: GLOBAL, actor: 'human', kind: 'panel' }),
+    (error) => error?.code === 'session/close-failed'
+      && (error?.details?.degraded === true || error?.details?.details?.degraded === true),
+    '同进程盲重试必须被冻结态拒绝，不得伪造封轮成功',
+  );
+  assert.equal(harness.transports[0].closeCalls, 1, '拒绝补封不得再次关闭硬件');
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true, '冻结期快照原件不变');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true, '冻结期日志原件不变');
+  const stillPending = store.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(stillPending.roundCount, 1);
+  assert.equal(stillPending.activeRounds.length, 1);
+
+  // 重启按已验证记录恢复：没有完整 end 记录，不得伪造 closed 成功。
+  await harness.service.dispose();
+  const restarted = new PersistentSessionStore({ filePath, now: () => 2100 });
+  assert.equal(restarted.isDegraded, false);
+  const recovered = restarted.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(recovered.roundCount, 1);
   assert.equal(recovered.activeRounds.length, 0);
-  assert.equal(recovered.latest.state, 'closed');
-  assert.equal(recovered.latest.roundId, before[0].activeRoundId, '轮次映射未丢失');
-  const card = harness.service.persistentSession(devSessionId, { scope: GLOBAL });
-  assert.equal(card.latestRoundId, before[0].activeRoundId);
-  assert.equal(card.roundCount, 1);
-  assert.equal(await harness.service.close(runtimeId, { scope: GLOBAL }), false, '恢复完成后再次 close 不重复封轮');
+  assert.equal(recovered.latest.state, 'interrupted');
+  assert.equal(recovered.latest.closeReason, 'host-restart');
+  const recoveredRound = restarted.getRoundContext(devSessionId, before[0].activeRoundId, { scope: GLOBAL }).round;
+  assert.equal(recoveredRound.events.some((event) => event.kind === 'closed'), false, '失败回包不得落成 closed 凭据');
 });
 
-test('DOT-002 关闭收尾：日志 write 失败也按同一路径收尾并保留映射可恢复', async (t) => {
+test('DOT-002 关闭收尾：日志 write 失败也按同一路径收尾，冻结后拒绝同进程补封且重启按中断恢复', async (t) => {
   const root = tempRoot(t);
   const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
   const disk = instrumentedFileSystem();
   const store = new PersistentSessionStore({
     filePath,
@@ -1762,22 +1813,40 @@ test('DOT-002 关闭收尾：日志 write 失败也按同一路径收尾并保�
   t.after(() => harness.service.dispose());
   const session = await openSerial(harness.service);
   const runtimeId = session.getInfo().id;
-  const devSessionId = harness.service.listPersistentSessions({ scope: GLOBAL })[0].devSessionId;
+  const card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
 
   disk.state.failJournalWrite = true;
   await assert.rejects(
     () => harness.service.close(runtimeId, { scope: GLOBAL }),
-    (error) => error?.code === 'session/close-failed',
+    (error) => error?.code === 'session/close-failed'
+      && (error?.details?.degraded === true || error?.details?.details?.degraded === true),
   );
   assert.equal(harness.transports[0].closed, true);
+  assert.equal(harness.transports[0].closeCalls, 1);
   assert.deepEqual(harness.service.listSessions({ scope: GLOBAL }), []);
   assert.deepEqual(harness.service.closingSessionIds, []);
+  assert.equal(store.isDegraded, true);
+  assert.equal(store.degraded?.reason, 'journal-write-failed');
   assert.equal(store.getSummary(devSessionId, { scope: GLOBAL }).activeRounds.length, 1);
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
 
   disk.state.failJournalWrite = false;
-  assert.equal(await harness.service.close(runtimeId, { scope: GLOBAL }), true);
-  const summary = store.getSummary(devSessionId, { scope: GLOBAL });
-  assert.equal(summary.latest.state, 'closed');
+  await assert.rejects(
+    () => harness.service.close(runtimeId, { scope: GLOBAL }),
+    (error) => error?.code === 'session/close-failed'
+      && (error?.details?.degraded === true || error?.details?.details?.degraded === true),
+    '写失败冻结后不得同进程盲重试成功',
+  );
+  assert.equal(harness.transports[0].closeCalls, 1);
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true);
+  await harness.service.dispose();
+  const restarted = new PersistentSessionStore({ filePath, now: () => 2600 });
+  const summary = restarted.getSummary(devSessionId, { scope: GLOBAL });
+  assert.equal(summary.latest.state, 'interrupted');
+  assert.equal(summary.latest.closeReason, 'host-restart');
   assert.equal(summary.roundCount, 1);
 });
 
@@ -1786,7 +1855,9 @@ test('DOT-003 万轮规模预算探针：摘要/列表/IPC 有界、分页索引
   const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
   let tick = 3_000_000_000_000;
   const now = () => (tick += 1);
-  const store = new PersistentSessionStore({ filePath, now });
+  // 万轮规模探针测摘要/IPC/增量日志线性增长；每次同步落盘的物理磁盘延迟由 DOT-001 R3
+  // 写失败注入用例覆盖，这里隔离 OS fsync 耗时，避免把磁盘性能混入规模预算。
+  const store = new PersistentSessionStore({ filePath, now, fileSystem: { fsyncSync: () => {} } });
   const totalRounds = 10_000;
   const started = Date.now();
   let devSessionId = null;
@@ -2583,4 +2654,686 @@ test('DOT-002 R2 重启无完成凭据：待补记项不落盘，重启后未完
     error: { code: 'session/not-found', message: `No active session ${runtimeId}` },
   }, '重启后无待补记凭据，不得把 interrupted 轮补成 closed');
   assert.equal(restartedStore.getSummary(devSessionId, { scope: GLOBAL }).latest.state, 'interrupted');
+});
+
+/* ───────────────────────── 第 3 轮 DOT-001 专项回归测试 ───────────────────────── */
+
+function readJournalLines(journalPath) {
+  const text = nodeFs.readFileSync(journalPath, 'utf8');
+  const raw = text.split('\n');
+  if (text.endsWith('\n')) raw.pop();
+  return raw.filter((line) => line !== '').map((line) => JSON.parse(line));
+}
+
+function assertJournalLinesContinuous(journalPath, { startSeq = null } = {}) {
+  const lines = readJournalLines(journalPath);
+  assert.equal(lines.length >= 1, true, '日志至少包含一条完整记录');
+  if (startSeq !== null) assert.equal(lines[0].seq, startSeq, '日志首条 seq 紧接快照序号');
+  for (let index = 1; index < lines.length; index += 1) {
+    assert.equal(lines[index].seq, lines[index - 1].seq + 1, '日志 seq 连续、无复用');
+  }
+  assert.equal(nodeFs.readFileSync(journalPath, 'utf8').endsWith('\n'), true, '完整记录必须以换行结束');
+  return lines;
+}
+
+function assertFsFrozen(disk, countsBefore) {
+  assert.deepEqual(
+    {
+      journalWrites: disk.counts.journalWrites,
+      journalFsyncs: disk.counts.journalFsyncs,
+      renameAttempts: disk.counts.renameAttempts,
+      tempUnlinks: disk.counts.tempUnlinks,
+      journalUnlinks: disk.counts.journalUnlinks,
+      targetUnlinks: disk.counts.targetUnlinks,
+      snapshotTemps: disk.counts.snapshotTemps,
+    },
+    {
+      journalWrites: countsBefore.journalWrites,
+      journalFsyncs: countsBefore.journalFsyncs,
+      renameAttempts: countsBefore.renameAttempts,
+      tempUnlinks: countsBefore.tempUnlinks,
+      journalUnlinks: countsBefore.journalUnlinks,
+      targetUnlinks: countsBefore.targetUnlinks,
+      snapshotTemps: countsBefore.snapshotTemps,
+    },
+    '冻结期不得再发生任何写/同步/重命名/清理',
+  );
+}
+
+function assertDegradedRejectsAllMutations(store, { devSessionId, roundId, runtimeSessionId, disk, faultSnapshot, faultJournal }) {
+  assert.equal(store.isDegraded, true);
+  const countsBefore = { ...disk.counts };
+  const expectDegraded = (error) => error?.code === 'session/persistent-degraded'
+    && error?.details?.degraded === true
+    && error?.details?.reason === store.degraded?.reason;
+  assert.throws(() => store.openRound(rawRoundArgs(runtimeSessionId)), expectDegraded, '同进程重试写入必须拒绝');
+  assert.throws(() => store.compact(), expectDegraded, '冻结后压缩必须拒绝');
+  assert.throws(
+    () => store.markArchivePruned({ projectKey: PROJECT_A, removed: [{ directoryName: 'archive-x', reason: 'retention' }] }),
+    expectDegraded,
+    '冻结后清理/缺口标记必须拒绝',
+  );
+  assert.throws(
+    () => store.markArchiveMissing({ devSessionId, roundId, reason: 'log-missing' }),
+    expectDegraded,
+    '冻结后清理/缺口补记必须拒绝',
+  );
+  assert.equal(nodeFs.readFileSync(store.filePath).equals(faultSnapshot), true, '冻结期快照原件字节不变');
+  const journalPath = `${store.filePath}.journal`;
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true, '冻结期日志原件字节不变');
+  assertFsFrozen(disk, countsBefore);
+}
+
+async function partialTailInjectionScenario(t, mode) {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const seeded = seedRoundsOnStore(filePath, { rounds: 2, nowStart: mode === 'json-mid' ? 30_000 : 31_000 });
+  const committedRoundIds = [...seeded.roundIds];
+  const committedEntries = readJournalLines(journalPath);
+  const committedMaxSeq = committedEntries.at(-1).seq;
+  const beforeSnapshot = nodeFs.readFileSync(filePath);
+  const beforeJournal = nodeFs.readFileSync(journalPath);
+
+  const disk = instrumentedFileSystem({
+    snapshotPath: filePath,
+    journalPath,
+    journalInjectMode: mode,
+    journalInjectArmed: true,
+  });
+  const store = new PersistentSessionStore({ filePath, now: () => 30_500, fileSystem: disk.fs });
+  assert.equal(store.isDegraded, false);
+  const runtimeId = `rt-r3-${mode}`;
+
+  let failure = null;
+  assert.throws(
+    () => store.openRound(rawRoundArgs(runtimeId)),
+    (error) => {
+      failure = error;
+      return error?.code === 'session/persistent-save-failed' && error?.details?.degraded === true;
+    },
+    `${mode}: 部分写/换行前失败必须抛出结构化降级错误，不得报成功`,
+  );
+  assert.equal(failure.details?.operation, 'open');
+  assert.equal(store.degraded?.reason, 'journal-write-failed');
+  assert.equal(store.getStatus().writable, false);
+  assert.equal(store.getStatus().sequence, committedMaxSeq, '失败前不得发布新序号');
+  assert.equal(store.listSummaries({ scope: GLOBAL })[0].roundCount, 2, '失败前不得发布内存状态');
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  assert.equal(faultSnapshot.equals(beforeSnapshot), true, '注入失败不得改动快照原件');
+  assert.equal(faultJournal.subarray(0, beforeJournal.length).equals(beforeJournal), true, '失败前已确认日志前缀不变');
+  assert.equal(faultJournal.length > beforeJournal.length, true, '注入确实写入真实文件部分字节');
+  assert.equal(faultJournal.at(-1) === 0x0a, false, `${mode}: 注入后日志尾部没有换行，属可证未提交尾部`);
+  if (mode === 'before-newline') {
+    const tail = faultJournal.subarray(beforeJournal.length).toString('utf8');
+    assert.equal(JSON.parse(tail).t, 'open', '换行前已写完整 JSON，但缺换行仍不可提交');
+    assert.equal(tail.endsWith('\n'), false);
+  }
+
+  assertDegradedRejectsAllMutations(store, {
+    devSessionId: seeded.devSessionId,
+    roundId: committedRoundIds[0],
+    runtimeSessionId: runtimeId,
+    disk,
+    faultSnapshot,
+    faultJournal,
+  });
+
+  // 重启 1：保留原件，仅逻辑隔离未提交尾部，恢复已确认历史且不出现失败轮。
+  const firstRestart = new PersistentSessionStore({ filePath, now: () => 30_600 });
+  assert.equal(firstRestart.isDegraded, false, '可证未提交尾部不判损坏');
+  assert.equal(firstRestart.getStatus().journalTailUncommitted, true);
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true, '加载期快照原件不变');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true, '加载期日志原件不变');
+  const recoveredSummary = firstRestart.getSummary(seeded.devSessionId, { scope: GLOBAL });
+  assert.equal(recoveredSummary.roundCount, 2, '已确认历史不丢');
+  assert.deepEqual(recoveredSummary.runIds.slice().sort(), committedRoundIds.slice().sort(), '已确认轮次不重');
+  assert.equal(firstRestart.getStatus().sequence > committedMaxSeq, true, '失败尾中的已落盘序号不得复用');
+
+  // 恢复写入：先写并验真覆盖已提交历史的新快照，再退役旧日志，无坏中段。
+  const recovered = firstRestart.openRound(rawRoundArgs('rt-r3-after-tail'));
+  const snapshotAfterRecovery = JSON.parse(nodeFs.readFileSync(filePath, 'utf8'));
+  assert.equal(snapshotAfterRecovery.seq >= committedMaxSeq + 1, true, '新快照覆盖已验证历史并跨过旧尾已落盘序号');
+  assert.equal(snapshotAfterRecovery.seq < firstRestart.getStatus().sequence, true, '新记录序号高于新快照');
+  assert.deepEqual(
+    snapshotAfterRecovery.sessions[0].rounds.map((round) => round.roundId),
+    committedRoundIds,
+    '新快照仅含已确认历史，不含失败尾',
+  );
+  const afterOpenLines = assertJournalLinesContinuous(journalPath, { startSeq: snapshotAfterRecovery.seq + 1 });
+  assert.equal(afterOpenLines.length, 1);
+  assert.equal(afterOpenLines[0].round.roundId, recovered.roundId);
+  firstRestart.endRound({
+    devSessionId: recovered.devSessionId,
+    roundId: recovered.roundId,
+    runtimeSessionId: 'rt-r3-after-tail',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 30_700,
+  });
+  const afterEndLines = assertJournalLinesContinuous(journalPath, { startSeq: snapshotAfterRecovery.seq + 1 });
+  assert.equal(afterEndLines.length, 2);
+
+  // 重启 2：历史完整连续、无坏中段、不丢不重。
+  const secondRestart = new PersistentSessionStore({ filePath, now: () => 30_800 });
+  assert.equal(secondRestart.isDegraded, false);
+  const finalSummary = secondRestart.getSummary(seeded.devSessionId, { scope: GLOBAL });
+  assert.equal(finalSummary.roundCount, 3);
+  const finalRounds = secondRestart.get(seeded.devSessionId, { scope: GLOBAL }).rounds;
+  assert.equal(new Set(finalRounds.map((round) => round.roundId)).size, 3, '再次重启后不重');
+  assert.equal(finalRounds.some((round) => round.runtimeSessionId === runtimeId), false, '失败操作不得混入历史');
+  assert.equal(finalRounds.every((round) => round.state === 'closed'), true);
+}
+
+test('DOT-001 R3 写失败冻结：JSON 中途部分写不报成功、禁同进程盲重试/压缩/清理，重启隔离坏尾且再次重启不丢不重', async (t) => {
+  await partialTailInjectionScenario(t, 'json-mid');
+});
+
+test('DOT-001 R3 写失败冻结：换行前部分写不报成功、禁同进程盲重试/压缩/清理，重启隔离坏尾且再次重启不丢不重', async (t) => {
+  await partialTailInjectionScenario(t, 'before-newline');
+});
+
+test('DOT-001 R3 写失败冻结：短写返回也必须立即冻结，不得继续拼完或盲重试', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const seeded = seedRoundsOnStore(filePath, { rounds: 1, nowStart: 32_000 });
+  const beforeSnapshot = nodeFs.readFileSync(filePath);
+  const beforeJournal = nodeFs.readFileSync(journalPath);
+  const disk = instrumentedFileSystem({
+    snapshotPath: filePath,
+    journalPath,
+    journalInjectMode: 'short-write',
+    journalInjectArmed: true,
+  });
+  const store = new PersistentSessionStore({ filePath, now: () => 32_500, fileSystem: disk.fs });
+  assert.throws(
+    () => store.openRound(rawRoundArgs('rt-r3-short-write')),
+    (error) => error?.code === 'session/persistent-save-failed' && error?.details?.degraded === true,
+  );
+  assert.equal(store.isDegraded, true);
+  assert.equal(store.degraded?.reason, 'journal-write-failed');
+  assert.equal(store.listSummaries({ scope: GLOBAL })[0].roundCount, 1);
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  assert.equal(faultSnapshot.equals(beforeSnapshot), true);
+  assert.equal(faultJournal.subarray(0, beforeJournal.length).equals(beforeJournal), true);
+  assert.equal(faultJournal.at(-1) === 0x0a, false, '短写留下无换行尾部');
+  assertDegradedRejectsAllMutations(store, {
+    devSessionId: seeded.devSessionId,
+    roundId: seeded.roundIds[0],
+    runtimeSessionId: 'rt-r3-short-write',
+    disk,
+    faultSnapshot,
+    faultJournal,
+  });
+  const restarted = new PersistentSessionStore({ filePath, now: () => 32_600 });
+  assert.equal(restarted.isDegraded, false);
+  assert.equal(restarted.getSummary(seeded.devSessionId, { scope: GLOBAL }).roundCount, 1);
+});
+
+test('DOT-001 R3 整行后同步失败：不报成功、并发排队/同进程重试全拒，重启按稳定操作键去重、不复用序号且再次重启不丢不重', async (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const seeded = seedRoundsOnStore(filePath, { rounds: 2, nowStart: 40_000 });
+  const committedRoundIds = [...seeded.roundIds];
+  const committedMaxSeq = readJournalLines(journalPath).at(-1).seq;
+  const beforeSnapshot = nodeFs.readFileSync(filePath);
+  const beforeJournal = nodeFs.readFileSync(journalPath);
+  const disk = instrumentedFileSystem({
+    snapshotPath: filePath,
+    journalPath,
+    journalInjectMode: 'after-line-sync',
+    journalInjectArmed: true,
+  });
+  const store = new PersistentSessionStore({ filePath, now: () => 40_500, fileSystem: disk.fs });
+
+  const unknownRuntime = 'rt-r3-unknown-open';
+  let failure = null;
+  assert.throws(
+    () => store.openRound(rawRoundArgs(unknownRuntime)),
+    (error) => {
+      failure = error;
+      return error?.code === 'session/persistent-save-failed' && error?.details?.degraded === true;
+    },
+    '整行写入后同步失败不得报成功',
+  );
+  assert.equal(failure.details?.operation, 'open');
+  assert.equal(store.degraded?.reason, 'journal-sync-failed');
+  assert.equal(store.getStatus().sequence, committedMaxSeq, '同步失败前不得发布序号');
+  assert.equal(store.listSummaries({ scope: GLOBAL })[0].roundCount, 2, '同步失败前不得发布内存状态');
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  assert.equal(faultSnapshot.equals(beforeSnapshot), true, '同步失败不改快照');
+  assert.equal(faultJournal.subarray(0, beforeJournal.length).equals(beforeJournal), true, '旧日志前缀不变');
+  const faultLines = assertJournalLinesContinuous(journalPath);
+  assert.equal(faultLines.length, committedMaxSeq + 1);
+  const unknownSeq = faultLines.at(-1).seq;
+  assert.equal(unknownSeq, committedMaxSeq + 1);
+  assert.equal(faultLines.at(-1).t, 'open', '整行（含换行）已真实落盘但回包不明');
+
+  // 并发排队与同进程重试：全部拒绝，且不得再触碰文件。
+  const countsBefore = { ...disk.counts };
+  const queued = await Promise.allSettled([
+    Promise.resolve().then(() => store.openRound(rawRoundArgs(unknownRuntime))),
+    Promise.resolve().then(() => store.openRound(rawRoundArgs('rt-r3-queued-1'))),
+    Promise.resolve().then(() => store.openRound(rawRoundArgs('rt-r3-queued-2'))),
+    Promise.resolve().then(() => store.compact()),
+    Promise.resolve().then(() => store.markArchivePruned({
+      projectKey: PROJECT_A,
+      removed: [{ directoryName: 'archive-q', reason: 'retention' }],
+    })),
+  ]);
+  assert.equal(queued.every((item) => item.status === 'rejected'), true, '排队与后续写入全部拒绝');
+  assert.equal(
+    queued.every((item) => item.reason?.code === 'session/persistent-degraded'
+      && item.reason?.details?.degraded === true),
+    true,
+    '拒绝必须是结构化降级错误',
+  );
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true);
+  assertFsFrozen(disk, countsBefore);
+
+  // 重启 1：完整但回包不明的记录被重放，宿主机重启把它标为 interrupted。
+  const firstRestart = new PersistentSessionStore({ filePath, now: () => 41_000 });
+  assert.equal(firstRestart.isDegraded, false);
+  const recoveredSummary = firstRestart.getSummary(seeded.devSessionId, { scope: GLOBAL });
+  assert.equal(recoveredSummary.roundCount, 3, '完整记录在重启后恢复，不因失败回包丢失');
+  const recoveredRoundId = recoveredSummary.latestRoundId;
+  assert.equal(recoveredSummary.latest.runtimeSessionId, unknownRuntime);
+  assert.equal(recoveredSummary.latest.state, 'interrupted');
+  assert.equal(recoveredSummary.latest.closeReason, 'host-restart');
+  const rewrittenSnapshot = JSON.parse(nodeFs.readFileSync(filePath, 'utf8'));
+  assert.equal(rewrittenSnapshot.seq, unknownSeq, '落盘序号被验证并保留');
+  assert.equal(nodeFs.existsSync(journalPath), false, '中断态快照验真后退役旧日志');
+  assert.equal(firstRestart.getStatus().sequence, unknownSeq);
+
+  // 稳定操作键去重：重启后重试同一 openRound 不新增轮次、不新增日志、不复用或错配序号。
+  const deduped = firstRestart.openRound(rawRoundArgs(unknownRuntime));
+  assert.equal(deduped.roundId, recoveredRoundId, '按稳定操作键返回原轮次');
+  assert.equal(deduped.created, false);
+  assert.equal(deduped.deduplicated, true);
+  assert.equal(firstRestart.getSummary(seeded.devSessionId, { scope: GLOBAL }).roundCount, 3);
+  assert.equal(firstRestart.getStatus().sequence, unknownSeq);
+  assert.equal(nodeFs.existsSync(journalPath), false, '去重不得追加新日志');
+
+  // 后续新操作必须使用未被占用的新序号；再次重启不丢不重。
+  const next = firstRestart.openRound(rawRoundArgs('rt-r3-after-unknown'));
+  assert.equal(next.created, true);
+  assert.equal(firstRestart.getStatus().sequence, unknownSeq + 1, '禁止复用已落盘序号');
+  const nextEnded = firstRestart.endRound({
+    devSessionId: next.devSessionId,
+    roundId: next.roundId,
+    runtimeSessionId: 'rt-r3-after-unknown',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 41_050,
+  });
+  assert.equal(nextEnded.ok, true);
+  assert.equal(firstRestart.getStatus().sequence, unknownSeq + 2);
+  assertJournalLinesContinuous(journalPath, { startSeq: unknownSeq + 1 });
+
+  const secondRestart = new PersistentSessionStore({ filePath, now: () => 42_000 });
+  assert.equal(secondRestart.isDegraded, false);
+  const finalSummary = secondRestart.getSummary(seeded.devSessionId, { scope: GLOBAL });
+  assert.equal(finalSummary.roundCount, 4);
+  assert.equal(finalSummary.latest.roundId, next.roundId);
+  assert.equal(finalSummary.latest.state, 'closed');
+  const finalRounds = secondRestart.get(seeded.devSessionId, { scope: GLOBAL }).rounds;
+  assert.equal(new Set(finalRounds.map((round) => round.roundId)).size, 4, '再次重启不丢不重');
+  assert.deepEqual(finalRounds.slice(0, 2).map((round) => round.roundId), committedRoundIds);
+  assert.equal(finalRounds[2].roundId, recoveredRoundId);
+  assert.equal(finalRounds[2].state, 'interrupted');
+  const retryAfterSecondRestart = secondRestart.openRound(rawRoundArgs(unknownRuntime));
+  assert.equal(retryAfterSecondRestart.roundId, recoveredRoundId, '再次重启后仍按稳定操作键去重');
+  assert.equal(retryAfterSecondRestart.deduplicated, true);
+  assert.equal(secondRestart.getSummary(seeded.devSessionId, { scope: GLOBAL }).roundCount, 4);
+});
+
+test('DOT-001 R3 整行后同步失败（封轮）：完整 end 记录回包不明，重启后同操作键幂等去重且不重复 closed 事件', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const disk = instrumentedFileSystem({ snapshotPath: filePath, journalPath });
+  const store = new PersistentSessionStore({ filePath, now: () => 50_000, fileSystem: disk.fs });
+  const opened = store.openRound(rawRoundArgs('rt-r3-end-sync'));
+  assert.equal(store.getStatus().sequence, 1);
+  const beforeSnapshot = nodeFs.readFileSync(filePath);
+  const beforeJournal = nodeFs.readFileSync(journalPath);
+
+  disk.state.journalInjectMode = 'after-line-sync';
+  disk.state.journalInjectArmed = true;
+  const closeArgs = {
+    devSessionId: opened.devSessionId,
+    roundId: opened.roundId,
+    runtimeSessionId: 'rt-r3-end-sync',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 50_002,
+  };
+  let failure = null;
+  assert.throws(
+    () => store.endRound(closeArgs),
+    (error) => {
+      failure = error;
+      return error?.code === 'session/persistent-save-failed' && error?.details?.degraded === true;
+    },
+    '封轮整行同步失败不得报成功',
+  );
+  assert.equal(failure.details?.operation, 'end');
+  assert.equal(store.isDegraded, true);
+  assert.equal(store.degraded?.reason, 'journal-sync-failed');
+  assert.equal(store.getStatus().sequence, 1, '失败前不得发布序号');
+  assert.equal(store.getSummary(opened.devSessionId, { scope: GLOBAL }).activeRounds.length, 1, '内存仍保持 active 未发布封轮');
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  assert.equal(faultSnapshot.equals(beforeSnapshot), true);
+  assert.equal(faultJournal.subarray(0, beforeJournal.length).equals(beforeJournal), true);
+  const faultLines = assertJournalLinesContinuous(journalPath);
+  assert.equal(faultLines.length, 2);
+  assert.equal(faultLines[1].t, 'end');
+
+  assertDegradedRejectsAllMutations(store, {
+    devSessionId: opened.devSessionId,
+    roundId: opened.roundId,
+    runtimeSessionId: 'rt-r3-end-sync',
+    disk,
+    faultSnapshot,
+    faultJournal,
+  });
+  assert.throws(
+    () => store.endRound(closeArgs),
+    (error) => error?.code === 'session/persistent-degraded' && error?.details?.degraded === true,
+  );
+
+  const firstRestart = new PersistentSessionStore({ filePath, now: () => 50_100 });
+  assert.equal(firstRestart.isDegraded, false);
+  const recoveredSummary = firstRestart.getSummary(opened.devSessionId, { scope: GLOBAL });
+  assert.equal(recoveredSummary.roundCount, 1);
+  assert.equal(recoveredSummary.activeRounds.length, 0);
+  assert.equal(recoveredSummary.latest.state, 'closed');
+  assert.equal(firstRestart.getStatus().sequence, 2);
+  const beforeDedupJournal = nodeFs.readFileSync(journalPath);
+  const deduped = firstRestart.endRound(closeArgs);
+  assert.equal(deduped.ok, true, '完整但回包不明的封轮记录重试按稳定操作键幂等成功');
+  assert.equal(deduped.deduplicated, true);
+  assert.equal(deduped.round.state, 'closed');
+  assert.equal(firstRestart.getRoundContext(opened.devSessionId, opened.roundId, { scope: GLOBAL })
+    .round.events.filter((event) => event.kind === 'closed').length, 1, '不得重复 closed 事件');
+  assert.equal(nodeFs.readFileSync(journalPath).equals(beforeDedupJournal), true, '去重不追加日志');
+  const lateDifferentReason = firstRestart.endRound({ ...closeArgs, reason: 'late-close', at: 50_101 });
+  assert.deepEqual(lateDifferentReason.ok, false, '不同操作键的迟到关闭仍被拒绝');
+  assert.equal(lateDifferentReason.reason, 'not-active');
+
+  const next = firstRestart.openRound(rawRoundArgs('rt-r3-after-end'));
+  assert.equal(firstRestart.getStatus().sequence, 3, '新操作使用新序号，不复用已落盘序号');
+  assert.equal(next.roundId !== opened.roundId, true);
+  firstRestart.endRound({
+    devSessionId: next.devSessionId,
+    roundId: next.roundId,
+    runtimeSessionId: 'rt-r3-after-end',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 50_102,
+  });
+  assertJournalLinesContinuous(journalPath, { startSeq: 1 });
+  const secondRestart = new PersistentSessionStore({ filePath, now: () => 50_200 });
+  assert.equal(secondRestart.isDegraded, false);
+  const finalSummary = secondRestart.getSummary(opened.devSessionId, { scope: GLOBAL });
+  assert.equal(finalSummary.roundCount, 2);
+  assert.equal(finalSummary.activeRounds.length, 0);
+  assert.equal(new Set(secondRestart.get(opened.devSessionId, { scope: GLOBAL }).rounds.map((round) => round.roundId)).size, 2);
+  const finalClosed = secondRestart.getRoundContext(opened.devSessionId, opened.roundId, { scope: GLOBAL })
+    .round.events.filter((event) => event.kind === 'closed').length;
+  assert.equal(finalClosed, 1, '再次重启后旧轮仍仅一条 closed 事件');
+});
+
+test('DOT-001 R3 写失败冻结仍释放硬件：打开期整行同步失败关闭串口，恢复重启按中断处理不丢记录', async (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const disk = instrumentedFileSystem({
+    snapshotPath: filePath,
+    journalPath,
+    journalInjectMode: 'after-line-sync',
+    journalInjectArmed: true,
+  });
+  const store = new PersistentSessionStore({ filePath, now: () => 60_000, fileSystem: disk.fs });
+  const harness = createHarness({
+    root,
+    store,
+    now: () => 60_010,
+    withArchive: false,
+    ports: [{ path: 'COM18', pnpId: BOARD_A }],
+  });
+  t.after(() => harness.service.dispose());
+  await assert.rejects(
+    () => openSerial(harness.service, { projectKey: PROJECT_A }),
+    (error) => error?.code === 'session/validation-failed' && error?.details?.degraded === true,
+    '打开时持久同步失败返回结构化降级错误',
+  );
+  assert.equal(store.isDegraded, true);
+  assert.equal(store.degraded?.reason, 'journal-sync-failed');
+  assert.equal(harness.transports.length, 1);
+  assert.equal(harness.transports[0].closed, true, '持久写失败不得阻塞硬件关闭');
+  assert.equal(harness.transports[0].closeCalls >= 1, true);
+  assert.deepEqual(harness.service.listSessions({ scope: GLOBAL }), []);
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  const countsBefore = { ...disk.counts };
+  await assert.rejects(
+    () => openSerial(harness.service, { projectKey: PROJECT_A }),
+    (error) => error?.code === 'session/validation-failed' && error?.details?.degraded === true,
+  );
+  assert.equal(harness.transports.length, 2);
+  assert.equal(harness.transports[1].closed, true, '冻结后再次打开也不能泄漏硬件');
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true);
+  assert.equal(disk.counts.journalWrites, countsBefore.journalWrites, '冻结后重试不得再写日志');
+  assert.equal(disk.counts.journalFsyncs, countsBefore.journalFsyncs);
+  const recovered = new PersistentSessionStore({ filePath, now: () => 60_100 });
+  assert.equal(recovered.isDegraded, false);
+  const summary = recovered.listSummaries({ scope: GLOBAL })[0];
+  assert.equal(summary.roundCount, 1, '完整 open 记录在重启后恢复');
+  assert.equal(summary.latest.state, 'interrupted');
+  assert.equal(summary.latest.closeReason, 'host-restart');
+});
+
+test('DOT-001 R3 写失败冻结仍释放硬件：关闭期整行同步失败关闭串口一次，同进程补封拒绝且不改原件，重启恢复完整封轮记录', async (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const disk = instrumentedFileSystem({ snapshotPath: filePath, journalPath });
+  const store = new PersistentSessionStore({ filePath, now: () => 61_000, fileSystem: disk.fs });
+  const harness = createHarness({
+    root,
+    store,
+    now: () => 61_010,
+    withArchive: false,
+    ports: [{ path: 'COM18', pnpId: BOARD_A }],
+  });
+  t.after(() => harness.service.dispose());
+  const session = await openSerial(harness.service, { projectKey: PROJECT_A });
+  const runtimeId = session.getInfo().id;
+  const card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  assert.equal(store.getStatus().sequence, 1);
+  disk.state.journalInjectMode = 'after-line-sync';
+  disk.state.journalInjectArmed = true;
+
+  await assert.rejects(
+    () => harness.service.close(runtimeId, { scope: GLOBAL }),
+    (error) => error?.code === 'session/close-failed'
+      && error?.details?.degraded === true
+      && error?.details?.storageReason === 'journal-sync-failed',
+    '关闭时持久同步失败返回结构化降级错误',
+  );
+  assert.equal(store.isDegraded, true);
+  assert.equal(store.degraded?.reason, 'journal-sync-failed');
+  assert.equal(store.getStatus().sequence, 1, '失败前不得发布序号');
+  assert.equal(store.getSummary(card.devSessionId, { scope: GLOBAL }).activeRounds.length, 1);
+  assert.equal(harness.transports[0].closed, true, '持久写失败仍释放串口硬件');
+  assert.equal(harness.transports[0].closeCalls, 1, '硬件只关闭一次');
+  assert.deepEqual(harness.service.listSessions({ scope: GLOBAL }), []);
+  assert.equal(harness.service.pendingPersistentCloseOf(runtimeId, { scope: scopeOf(PROJECT_A) }) !== null, true);
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  const faultLines = assertJournalLinesContinuous(journalPath);
+  assert.equal(faultLines.length, 2);
+  assert.equal(faultLines[1].t, 'end');
+
+  const countsBefore = { ...disk.counts };
+  await assert.rejects(
+    () => harness.service.close(runtimeId, { scope: GLOBAL }),
+    (error) => error?.code === 'session/close-failed'
+      && (error?.details?.degraded === true || error?.details?.details?.degraded === true),
+    '同进程补封轮不得盲重试成功',
+  );
+  assert.equal(harness.transports[0].closeCalls, 1, '拒绝补封也不得再次关闭硬件');
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true);
+  assertFsFrozen(disk, countsBefore);
+
+  await harness.service.dispose();
+  const recovered = new PersistentSessionStore({ filePath, now: () => 61_100 });
+  assert.equal(recovered.isDegraded, false);
+  const summary = recovered.getSummary(card.devSessionId, { scope: GLOBAL });
+  assert.equal(summary.roundCount, 1);
+  assert.equal(summary.activeRounds.length, 0);
+  assert.equal(summary.latest.state, 'closed');
+  assert.equal(summary.latest.closeReason, 'closed');
+});
+
+test('DOT-001 R3 写失败冻结仍释放硬件：SSH 打开期整行同步失败关闭 SSH 会话', async (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const disk = instrumentedFileSystem({
+    snapshotPath: filePath,
+    journalPath,
+    journalInjectMode: 'after-line-sync',
+    journalInjectArmed: true,
+  });
+  const store = new PersistentSessionStore({ filePath, now: () => 60_500, fileSystem: disk.fs });
+  const harness = createHarness({
+    root,
+    store,
+    now: () => 60_510,
+    withArchive: false,
+    ports: [],
+  });
+  t.after(() => harness.service.dispose());
+  await assert.rejects(
+    () => sshOpen(harness.service),
+    (error) => (error?.code === 'ssh/validation-failed' || error?.code === 'session/validation-failed')
+      && error?.details?.degraded === true,
+    'SSH 打开时持久同步失败返回结构化降级错误',
+  );
+  assert.equal(store.isDegraded, true);
+  assert.equal(store.degraded?.reason, 'journal-sync-failed');
+  assert.equal(harness.sshSessions.length, 1);
+  assert.equal(harness.sshSessions[0].closed, true, '持久写失败不得阻塞 SSH 会话释放');
+  assert.equal(harness.sshSessions[0].getState(), 'disconnected');
+  assert.deepEqual(harness.service.listSessions({ scope: GLOBAL }), []);
+  const faultSnapshot = nodeFs.readFileSync(filePath);
+  const faultJournal = nodeFs.readFileSync(journalPath);
+  const countsBefore = { ...disk.counts };
+  await assert.rejects(
+    () => sshOpen(harness.service),
+    (error) => error?.details?.degraded === true,
+  );
+  assert.equal(harness.sshSessions.length, 2);
+  assert.equal(harness.sshSessions[1].closed, true);
+  assert.equal(nodeFs.readFileSync(filePath).equals(faultSnapshot), true);
+  assert.equal(nodeFs.readFileSync(journalPath).equals(faultJournal), true);
+  assertFsFrozen(disk, countsBefore);
+  const recovered = new PersistentSessionStore({ filePath, now: () => 60_600 });
+  assert.equal(recovered.isDegraded, false);
+  const summary = recovered.listSummaries({ scope: GLOBAL }).find((item) => item.role === 'ssh');
+  assert.ok(summary !== undefined, '完整 SSH open 记录重启后恢复');
+  assert.equal(summary.roundCount, 1);
+  assert.equal(summary.latest.state, 'interrupted');
+  assert.equal(summary.latest.closeReason, 'host-restart');
+});
+
+test('DOT-001 R3 上层感知：sessions.list 透出持久存储 ready/degraded 状态，降级不掩盖只读历史', async (t) => {
+  const root = tempRoot(t);
+  const healthy = createHarness({ root, withArchive: false, ports: [] });
+  t.after(() => healthy.service.dispose());
+  const healthyActions = actionHarness({ services: { sessions: healthy.service } });
+  const healthyToken = healthyActions.tokenForProject(PROJECT_A, 'cli');
+  const healthyListed = await healthyActions.call('sessions.list', {}, { token: healthyToken });
+  assert.equal(healthyListed.ok, true);
+  assert.equal(healthyListed.value.persistentStorage.status, 'ready');
+  assert.equal(healthyListed.value.persistentStorage.degraded, false);
+  assert.equal(healthyListed.value.persistentStorage.writable, true);
+  assert.equal(healthyListed.value.persistentStorage.reason, null);
+
+  const brokenRoot = tempRoot(t);
+  const brokenFilePath = persistentSessionFilePath({ logsDir: join(brokenRoot, 'logs') });
+  nodeFs.mkdirSync(join(brokenRoot, 'logs'), { recursive: true });
+  writeFileSync(brokenFilePath, '{"version":2,"seq":1,"sessions":[');
+  const degradedStore = new PersistentSessionStore({ filePath: brokenFilePath, now: () => 62_000 });
+  assert.equal(degradedStore.isDegraded, true);
+  const degradedHarness = createHarness({ root: brokenRoot, store: degradedStore, withArchive: false, ports: [] });
+  t.after(() => degradedHarness.service.dispose());
+  const degradedActions = actionHarness({ services: { sessions: degradedHarness.service } });
+  const degradedToken = degradedActions.tokenForProject(PROJECT_A, 'cli');
+  const degradedListed = await degradedActions.call('sessions.list', {}, { token: degradedToken });
+  assert.equal(degradedListed.ok, true, '只读摘要仍可返回');
+  assert.equal(degradedListed.value.persistentStorage.status, 'degraded');
+  assert.equal(degradedListed.value.persistentStorage.degraded, true);
+  assert.equal(degradedListed.value.persistentStorage.writable, false);
+  assert.equal(degradedListed.value.persistentStorage.reason, 'snapshot-corrupt');
+  assert.equal(degradedListed.value.persistentSessions.length, 0);
+});
+
+test('DOT-001 R3 重启重放：完整但回包不明的重复记录按稳定操作键去重，序号连续消费且再次重启不重', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const journalPath = `${filePath}.journal`;
+  const seeded = seedRoundsOnStore(filePath, { rounds: 1, nowStart: 46_000 });
+  const original = readJournalLines(journalPath);
+  assert.equal(original.length, 2);
+  // 模拟回包不明 + 重启重试造成的两条完整重复操作记录（不同 seq、稳定操作键相同）。
+  nodeFs.appendFileSync(
+    journalPath,
+    `${JSON.stringify({ ...original[0], seq: 3 })}\n${JSON.stringify({ ...original[1], seq: 4 })}\n`,
+  );
+  const loaded = new PersistentSessionStore({ filePath, now: () => 46_100 });
+  assert.equal(loaded.isDegraded, false, '完整连续记录按操作键去重，不判坏中段');
+  const summary = loaded.getSummary(seeded.devSessionId, { scope: GLOBAL });
+  assert.equal(summary.roundCount, 1, '重复 open 记录不重复建轮');
+  assert.equal(summary.latest.state, 'closed');
+  assert.equal(summary.latest.roundId, seeded.roundIds[0]);
+  assert.equal(loaded.getStatus().sequence, 4, '重复记录仍消费各自连续序号');
+  const round = loaded.getRoundContext(seeded.devSessionId, seeded.roundIds[0], { scope: GLOBAL }).round;
+  assert.equal(round.events.filter((event) => event.kind === 'opened').length, 1);
+  assert.equal(round.events.filter((event) => event.kind === 'closed').length, 1, '重复 end 记录不重复 closed 事件');
+
+  const next = loaded.openRound(rawRoundArgs('rt-r3-after-dup'));
+  assert.equal(loaded.getStatus().sequence, 5, '新操作不复用已消费序号');
+  loaded.endRound({
+    devSessionId: next.devSessionId,
+    roundId: next.roundId,
+    runtimeSessionId: 'rt-r3-after-dup',
+    actor: 'human',
+    kind: 'panel',
+    reason: 'closed',
+    at: 46_102,
+  });
+  assertJournalLinesContinuous(journalPath, { startSeq: 1 });
+  const secondRestart = new PersistentSessionStore({ filePath, now: () => 46_200 });
+  assert.equal(secondRestart.isDegraded, false);
+  const finalSummary = secondRestart.getSummary(seeded.devSessionId, { scope: GLOBAL });
+  assert.equal(finalSummary.roundCount, 2);
+  assert.equal(new Set(secondRestart.get(seeded.devSessionId, { scope: GLOBAL }).rounds.map((item) => item.roundId)).size, 2);
+  assert.equal(secondRestart.getRoundContext(seeded.devSessionId, seeded.roundIds[0], { scope: GLOBAL })
+    .round.events.filter((event) => event.kind === 'closed').length, 1);
 });

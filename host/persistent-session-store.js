@@ -9,8 +9,9 @@
  *  - Host 重启把未结束（active）轮次标成 `interrupted`，历史与归档仍可读，不恢复控制权。
  *
  * 落盘格式：`<storageRoot>/persistent-sessions.json`（版本 2 快照，临时文件 + fsync + 原子 rename，
- * 失败绝不 unlink 唯一有效旧快照）+ 同目录 `.journal` 增量日志（逐轮/逐事件追加，重启按 seq 重放，
- * 坏尾半行忽略；达到阈值/compact 时原子压缩为新快照）。
+ * 失败绝不 unlink 唯一有效旧快照）+ 同目录 `.journal` 增量日志（串行写锁内整行含换行写入并 fsync
+ * 后才发布序号/内存/成功回包；写失败立即冻结库拒绝同进程盲重试；重启按连续记录重放、仅隔离
+ * 可证未提交尾部并按稳定操作键去重；达到阈值/compact 时原子压缩为新快照）。
  * 旧版（v1，无主题字段）加载时幂等迁移：保留原 devSessionId 与全部轮次/事件，不自动合并到同一对象，
  * 同对象第一条成为默认会话，其余保留为独立旧主题会话。
  *
@@ -100,6 +101,114 @@ export class PersistentSessionError extends Error {
     this.code = code;
     this.details = details;
   }
+}
+
+/** 稳定操作键：同一业务操作重试（含回包不明后重启重放）必须命中同一键并幂等去重。 */
+const OPERATION_KEY_SEPARATOR = '\u0000';
+
+function operationKeyJoin(...parts) {
+  return parts.map((part) => (part === null || part === undefined ? '' : String(part)))
+    .join(OPERATION_KEY_SEPARATOR);
+}
+
+function openOperationKey(projectKey, runtimeSessionId, openedAt) {
+  if (typeof runtimeSessionId !== 'string' || runtimeSessionId === '') return null;
+  return operationKeyJoin('open', projectKey ?? '', runtimeSessionId, openedAt ?? '');
+}
+
+function topicOperationKey(devSessionId) {
+  if (typeof devSessionId !== 'string' || devSessionId === '') return null;
+  return operationKeyJoin('topic', devSessionId);
+}
+
+function attachOperationKey({ devSessionId, roundId, actionName, at }) {
+  if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === '') {
+    return null;
+  }
+  return operationKeyJoin('attach', devSessionId, roundId, actionName ?? '', at ?? '');
+}
+
+function stateOperationKey({ devSessionId, roundId, generation, connected, disconnectedAt }) {
+  if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === '') {
+    return null;
+  }
+  return operationKeyJoin(
+    'state',
+    devSessionId,
+    roundId,
+    generation ?? '',
+    connected === true ? 'connected' : 'disconnected',
+    disconnectedAt ?? '',
+  );
+}
+
+function endOperationKey({ devSessionId, roundId, reason, generation }) {
+  if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === '') {
+    return null;
+  }
+  return operationKeyJoin('end', devSessionId, roundId, reason ?? '', generation ?? '');
+}
+
+function gapOperationKey({ devSessionId, roundId, gap }) {
+  if (typeof devSessionId !== 'string' || devSessionId === '' || typeof roundId !== 'string' || roundId === ''
+    || gap === null || typeof gap !== 'object') {
+    return null;
+  }
+  return operationKeyJoin(
+    'gap',
+    devSessionId,
+    roundId,
+    gap.reason ?? '',
+    gap.directoryName ?? '',
+    gap.pruneReason ?? '',
+  );
+}
+
+function operationKeyForEntry(entry) {
+  if (entry === null || typeof entry !== 'object') return null;
+  if (typeof entry.operationKey === 'string' && entry.operationKey !== '') return entry.operationKey;
+  if (entry.t === 'open') {
+    const projectKey = entry.round?.projectKey ?? entry.session?.projectKey ?? '';
+    return openOperationKey(
+      projectKey,
+      entry.round?.runtimeSessionId ?? entry.runtimeSessionId,
+      entry.round?.openedAt ?? entry.openedAt,
+    );
+  }
+  if (entry.t === 'topic') return topicOperationKey(entry.devSessionId);
+  if (entry.t === 'attach') {
+    return attachOperationKey({
+      devSessionId: entry.devSessionId,
+      roundId: entry.roundId,
+      actionName: entry.actionName,
+      at: entry.at,
+    });
+  }
+  if (entry.t === 'state') {
+    return stateOperationKey({
+      devSessionId: entry.devSessionId,
+      roundId: entry.roundId,
+      generation: entry.generation,
+      connected: entry.connected === true,
+      disconnectedAt: entry.disconnectedAt,
+    });
+  }
+  if (entry.t === 'end') {
+    return endOperationKey({
+      devSessionId: entry.devSessionId,
+      roundId: entry.roundId,
+      reason: entry.closeReason,
+      generation: entry.generation,
+    });
+  }
+  if (entry.t === 'gap') {
+    return gapOperationKey({
+      devSessionId: entry.devSessionId,
+      roundId: entry.roundId,
+      gap: entry.gap,
+    });
+  }
+  return null;
 }
 
 /**
@@ -540,6 +649,36 @@ function snapshotDocumentProblem(document, {
       }
     }
   }
+  if (document.operations !== undefined) {
+    if (!Array.isArray(document.operations)) {
+      return invalid('snapshot-invalid', '快照 operations 必须是数组');
+    }
+    const seenOperationKeys = new Set();
+    for (const operation of document.operations) {
+      if (operation === null || typeof operation !== 'object' || Array.isArray(operation)) {
+        return invalid('snapshot-invalid', '快照操作键条目必须是对象');
+      }
+      if (typeof operation.key !== 'string' || operation.key === '') {
+        return invalid('snapshot-invalid', '快照操作键缺少 key');
+      }
+      if (seenOperationKeys.has(operation.key)) {
+        return invalid('snapshot-invalid', `快照操作键重复：${operation.key}`);
+      }
+      seenOperationKeys.add(operation.key);
+      if (typeof operation.t !== 'string' || !['open', 'topic', 'attach', 'state', 'end', 'gap'].includes(operation.t)) {
+        return invalid('snapshot-invalid', `快照操作键 ${operation.key} 类型非法`);
+      }
+      if (!Number.isInteger(operation.seq) || operation.seq < 0) {
+        return invalid('snapshot-invalid', `快照操作键 ${operation.key} 的 seq 非法`);
+      }
+      if (operation.devSessionId !== null && typeof operation.devSessionId !== 'string') {
+        return invalid('snapshot-invalid', `快照操作键 ${operation.key} 的 devSessionId 非法`);
+      }
+      if (operation.roundId !== null && typeof operation.roundId !== 'string') {
+        return invalid('snapshot-invalid', `快照操作键 ${operation.key} 的 roundId 非法`);
+      }
+    }
+  }
   return null;
 }
 
@@ -561,10 +700,14 @@ export class PersistentSessionStore {
   #seq = 0;
   #journalBytes = 0;
   #journalNeedsSeparator = false;
-  /** 读/校验/历史缺件等不可确认时的降级状态；非 null 时禁止任何写入/压缩/清理。 */
+  /** 读/校验/历史缺件/写失败等不可确认时的降级状态；非 null 时禁止任何写入/压缩/清理。 */
   #degraded = null;
   /** 日志末尾存在可证未提交的坏尾；下次写入前必须先落盘验真新快照再退役旧日志。 */
   #journalTailUncommitted = false;
+  /** 串行写锁（同步 I/O 临界区）；写入失败必须在释放锁前置故障态。 */
+  #writeLockHeld = false;
+  /** 稳定操作键 → 已提交记录元数据；用于回包不明记录的去重与重启后幂等。 */
+  #operationIndex = new Map();
 
   constructor({
     filePath = null,
@@ -635,6 +778,41 @@ export class PersistentSessionStore {
       `持久会话存储已降级（${this.#degraded.reason}），已保留原始文件并禁止写入/压缩/清理`,
       { degraded: true, reason: this.#degraded.reason, operation },
     );
+  }
+
+  #withWriteLock(operation, action) {
+    this.#assertWritable(operation);
+    if (this.#writeLockHeld) {
+      throw new PersistentSessionError(
+        'session/persistent-write-busy',
+        '持久会话写入正忙，拒绝重入/并发写入',
+        { busy: true, operation },
+      );
+    }
+    this.#writeLockHeld = true;
+    try {
+      return action();
+    } finally {
+      this.#writeLockHeld = false;
+    }
+  }
+
+  #operationApplied(operationKey) {
+    if (typeof operationKey !== 'string' || operationKey === '') return null;
+    return this.#operationIndex.get(operationKey) ?? null;
+  }
+
+  #rememberOperation(operationKey, entry) {
+    if (typeof operationKey !== 'string' || operationKey === '') return;
+    this.#operationIndex.set(operationKey, Object.freeze({
+      key: operationKey,
+      seq: entry.seq,
+      t: entry.t,
+      devSessionId: typeof entry.devSessionId === 'string' ? entry.devSessionId : null,
+      roundId: typeof entry.roundId === 'string'
+        ? entry.roundId
+        : (typeof entry.round?.roundId === 'string' ? entry.round.roundId : null),
+    }));
   }
 
   /* ─────────────────────────── 读口 ─────────────────────────── */
@@ -799,6 +977,22 @@ export class PersistentSessionStore {
       throw new PersistentSessionError('session/validation-failed', 'persistent round requires runtimeSessionId');
     }
     const openedAt = Number.isFinite(at) ? at : this.#now();
+    const operationKey = openOperationKey(projectKey, runtimeSessionId, openedAt);
+    const priorOperation = this.#operationApplied(operationKey);
+    if (priorOperation !== null && priorOperation.roundId !== null) {
+      const location = this.#roundById.get(priorOperation.roundId);
+      const priorSession = location === undefined ? undefined : this.#sessions.get(location.devSessionId);
+      if (location !== undefined && priorSession !== undefined) {
+        return {
+          created: false,
+          deduplicated: true,
+          devSessionId: priorSession.devSessionId,
+          roundId: location.round.roundId,
+          session: this.#metaOf(priorSession),
+          round: clone(location.round),
+        };
+      }
+    }
     const cleanDisplay = display !== null && typeof display === 'object' ? { ...display } : {};
     const cleanDsh = typeof dshSessionId === 'string' && dshSessionId.trim() !== '' ? dshSessionId.trim() : null;
     let session = null;
@@ -883,7 +1077,7 @@ export class PersistentSessionStore {
         lastDshSessionId: cleanDsh,
         gapCount: 0,
       };
-      entry = this.#commitJournal({ t: 'open', devSessionId, session: meta, metaPatch: null, round });
+      entry = this.#commitJournal({ t: 'open', operationKey, devSessionId, session: meta, metaPatch: null, round });
     } else {
       const metaPatch = {
         display: { ...(session.display ?? {}), ...cleanDisplay },
@@ -893,7 +1087,7 @@ export class PersistentSessionStore {
         updatedAt: openedAt,
         ...cleanDsh === null ? {} : { lastDshSessionId: cleanDsh },
       };
-      entry = this.#commitJournal({ t: 'open', devSessionId, session: null, metaPatch, round });
+      entry = this.#commitJournal({ t: 'open', operationKey, devSessionId, session: null, metaPatch, round });
     }
     const applied = this.#sessions.get(entry.devSessionId);
     const appliedRound = this.#roundById.get(roundId)?.round ?? round;
@@ -945,6 +1139,12 @@ export class PersistentSessionStore {
       ? topicId.trim()
       : `topic_${randomBytes(6).toString('hex')}`;
     const devSessionId = derivePersistentSessionId(projectKey, resolvedObjectKey, resolvedTopicId);
+    const operationKey = topicOperationKey(devSessionId);
+    const priorOperation = this.#operationApplied(operationKey);
+    if (priorOperation !== null) {
+      const priorSession = this.#sessions.get(priorOperation.devSessionId);
+      if (priorSession !== undefined) return { created: false, session: this.#metaOf(priorSession) };
+    }
     const meta = {
       devSessionId,
       projectKey,
@@ -964,7 +1164,7 @@ export class PersistentSessionStore {
       lastDshSessionId: null,
       gapCount: 0,
     };
-    this.#commitJournal({ t: 'topic', devSessionId, session: meta });
+    this.#commitJournal({ t: 'topic', operationKey, devSessionId, session: meta });
     return { created: true, session: this.#metaOf(this.#sessions.get(devSessionId)) };
   }
 
@@ -987,8 +1187,25 @@ export class PersistentSessionStore {
     const { session, round } = found;
     const operator = { actor, agent, kind, clientId };
     const action = actionName ?? eventKind;
+    const operationKey = attachOperationKey({
+      devSessionId: session.devSessionId,
+      roundId: round.roundId,
+      actionName: action,
+      at: attachedAt,
+    });
+    if (this.#operationApplied(operationKey) !== null) {
+      return {
+        created: false,
+        deduplicated: true,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        session: this.#metaOf(session),
+        round: clone(this.#roundById.get(round.roundId)?.round ?? round),
+      };
+    }
     this.#commitJournal({
       t: 'attach',
+      operationKey,
       devSessionId: session.devSessionId,
       roundId: round.roundId,
       at: attachedAt,
@@ -1051,6 +1268,13 @@ export class PersistentSessionStore {
       if (generation > round.generation) {
         this.#commitJournal({
           t: 'state',
+          operationKey: stateOperationKey({
+            devSessionId: session.devSessionId,
+            roundId: round.roundId,
+            generation,
+            connected: true,
+            disconnectedAt: null,
+          }),
           devSessionId: session.devSessionId,
           roundId: round.roundId,
           generation,
@@ -1071,6 +1295,13 @@ export class PersistentSessionStore {
       if (round.disconnectedAt !== null) {
         this.#commitJournal({
           t: 'state',
+          operationKey: stateOperationKey({
+            devSessionId: session.devSessionId,
+            roundId: round.roundId,
+            generation: round.generation,
+            connected: true,
+            disconnectedAt: null,
+          }),
           devSessionId: session.devSessionId,
           roundId: round.roundId,
           generation: round.generation,
@@ -1097,6 +1328,24 @@ export class PersistentSessionStore {
     }
     if (state === 'reconnecting' || state === 'waiting-device' || state === 'error') {
       const nextGeneration = generation > round.generation ? generation : round.generation;
+      const nextDisconnectedAt = round.disconnectedAt === null ? atValue : round.disconnectedAt;
+      const operationKey = stateOperationKey({
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        generation: nextGeneration,
+        connected: false,
+        disconnectedAt: nextDisconnectedAt,
+      });
+      if (this.#operationApplied(operationKey) !== null) {
+        return {
+          accepted: true,
+          disconnected: false,
+          duplicate: true,
+          devSessionId: session.devSessionId,
+          roundId: round.roundId,
+          generation: nextGeneration,
+        };
+      }
       let disconnected = false;
       let event = null;
       if (round.disconnectedAt === null) {
@@ -1105,11 +1354,12 @@ export class PersistentSessionStore {
       }
       this.#commitJournal({
         t: 'state',
+        operationKey,
         devSessionId: session.devSessionId,
         roundId: round.roundId,
         generation: nextGeneration,
         reconnects: round.reconnects,
-        disconnectedAt: round.disconnectedAt === null ? atValue : round.disconnectedAt,
+        disconnectedAt: nextDisconnectedAt,
         connected: false,
         updatedAt: atValue,
         event,
@@ -1175,15 +1425,6 @@ export class PersistentSessionStore {
       }
     }
     if (session === null || round === null) return { ok: false, reason: 'not-found', stale: true };
-    if (round.state !== 'active') {
-      return {
-        ok: false,
-        reason: 'not-active',
-        stale: true,
-        devSessionId: session.devSessionId,
-        roundId: round.roundId,
-      };
-    }
     if (typeof runtimeSessionId === 'string' && runtimeSessionId !== ''
       && round.runtimeSessionId !== runtimeSessionId) {
       return {
@@ -1203,11 +1444,36 @@ export class PersistentSessionStore {
         roundId: round.roundId,
       };
     }
+    const operationKey = endOperationKey({
+      devSessionId: session.devSessionId,
+      roundId: round.roundId,
+      reason,
+      generation: round.generation,
+    });
+    if (this.#operationApplied(operationKey) !== null) {
+      return {
+        ok: true,
+        deduplicated: true,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+        round: clone(round),
+      };
+    }
+    if (round.state !== 'active') {
+      return {
+        ok: false,
+        reason: 'not-active',
+        stale: true,
+        devSessionId: session.devSessionId,
+        roundId: round.roundId,
+      };
+    }
     const operatorInput = (actor === undefined && agent === undefined && kind === undefined && clientId === undefined)
       ? null
       : { actor, agent, kind, clientId };
     this.#commitJournal({
       t: 'end',
+      operationKey,
       devSessionId: session.devSessionId,
       roundId: round.roundId,
       closedAt,
@@ -1260,8 +1526,15 @@ export class PersistentSessionStore {
           pruneReason,
           directoryName: entry.directoryName,
         };
+        const operationKey = gapOperationKey({
+          devSessionId: session.devSessionId,
+          roundId: round.roundId,
+          gap,
+        });
+        if (this.#operationApplied(operationKey) !== null) continue;
         this.#commitJournal({
           t: 'gap',
+          operationKey,
           devSessionId: session.devSessionId,
           roundId: round.roundId,
           updatedAt: markedAt,
@@ -1299,8 +1572,15 @@ export class PersistentSessionStore {
       pruneReason: null,
       directoryName: round.archive.directoryName ?? null,
     };
+    const operationKey = gapOperationKey({
+      devSessionId: session.devSessionId,
+      roundId: round.roundId,
+      gap,
+    });
+    if (this.#operationApplied(operationKey) !== null) return false;
     this.#commitJournal({
       t: 'gap',
+      operationKey,
       devSessionId: session.devSessionId,
       roundId: round.roundId,
       updatedAt: markedAt,
@@ -1322,22 +1602,24 @@ export class PersistentSessionStore {
   compact() {
     this.#assertWritable('compact');
     if (this.#filePath === null) return false;
-    try {
-      this.#writeSnapshotVerified();
-      this.#retireCoveredJournal();
-      this.#journalTailUncommitted = false;
-    } catch (error) {
-      const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
-        ? 'snapshot-verify-failed'
-        : 'snapshot-write-failed';
-      this.#setDegraded(reason, '快照落盘/验真失败，已保留原件并禁止后续写入');
-      throw error instanceof PersistentSessionError
-        ? error
-        : new PersistentSessionError('session/persistent-save-failed', '持久会话快照写入失败', {
-          cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
-        });
-    }
-    return true;
+    return this.#withWriteLock('compact', () => {
+      try {
+        this.#writeSnapshotVerified();
+        this.#retireCoveredJournal();
+        this.#journalTailUncommitted = false;
+      } catch (error) {
+        const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
+          ? 'snapshot-verify-failed'
+          : 'snapshot-write-failed';
+        this.#setDegraded(reason, '快照落盘/验真失败，已保留原件并禁止后续写入');
+        throw error instanceof PersistentSessionError
+          ? error
+          : new PersistentSessionError('session/persistent-save-failed', '持久会话快照写入失败', {
+            cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
+          });
+      }
+      return true;
+    });
   }
 
   /* ─────────────────────────── 内部：读/摘要/索引 ─────────────────────────── */
@@ -1578,47 +1860,82 @@ export class PersistentSessionStore {
   /* ─────────────────────────── 内部：持久化（增量日志 + 原子快照） ─────────────────────────── */
 
   #commitJournal(fields) {
-    this.#assertWritable(`commit:${fields.t}`);
-    if (this.#filePath !== null) {
-      if (this.#journalTailUncommitted) {
-        try {
-          this.#writeSnapshotVerified();
-          this.#retireCoveredJournal();
-          this.#journalTailUncommitted = false;
-        } catch (error) {
-          const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
-            ? 'snapshot-verify-failed'
-            : 'snapshot-write-failed';
-          this.#setDegraded(reason, '隔离坏尾后写新快照失败，已保留原件并禁止后续写入');
-          throw error instanceof PersistentSessionError
-            ? error
-            : new PersistentSessionError('session/persistent-save-failed', '持久会话快照写入失败', {
-              cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
-            });
+    const { operationKey: providedOperationKey, ...entryFields } = fields;
+    const operationKey = typeof providedOperationKey === 'string' && providedOperationKey !== ''
+      ? providedOperationKey
+      : operationKeyForEntry(fields);
+    const entry = this.#withWriteLock(`commit:${fields.t}`, () => {
+      const priorOperation = this.#operationApplied(operationKey);
+      if (priorOperation !== null) {
+        return {
+          v: JOURNAL_VERSION,
+          seq: Number.isInteger(priorOperation.seq) ? priorOperation.seq : this.#seq,
+          ...entryFields,
+          ...operationKey !== null ? { operationKey } : {},
+          deduplicated: true,
+        };
+      }
+      if (this.#filePath !== null) {
+        if (this.#journalTailUncommitted) {
+          try {
+            this.#writeSnapshotVerified();
+            this.#retireCoveredJournal();
+            this.#journalTailUncommitted = false;
+          } catch (error) {
+            const reason = error instanceof PersistentSessionError && error.details?.cause === 'snapshot-verify-failed'
+              ? 'snapshot-verify-failed'
+              : 'snapshot-write-failed';
+            this.#setDegraded(reason, '隔离坏尾后写新快照失败，已保留原件并禁止后续写入');
+            throw error instanceof PersistentSessionError
+              ? error
+              : new PersistentSessionError('session/persistent-save-failed', '持久会话快照写入失败', {
+                cause: typeof error?.code === 'string' ? error.code : 'snapshot-write-failed',
+              });
+          }
+        }
+        if (!this.#fs.existsSync(this.#filePath)) {
+          this.#setDegraded('snapshot-history-missing', '主快照缺失，禁止把现有库当新库重新初始化');
+          throw new PersistentSessionError(
+            'session/persistent-degraded',
+            '持久会话主快照缺失，已保留原件并禁止写入',
+            { degraded: true, reason: 'snapshot-history-missing', operation: fields.t },
+          );
         }
       }
-      if (!this.#fs.existsSync(this.#filePath)) {
-        this.#setDegraded('snapshot-history-missing', '主快照缺失，禁止把现有库当新库重新初始化');
-        throw new PersistentSessionError(
-          'session/persistent-degraded',
-          '持久会话主快照缺失，已保留原件并禁止写入',
-          { degraded: true, reason: 'snapshot-history-missing', operation: fields.t },
-        );
+      const seq = this.#seq + 1;
+      const nextEntry = {
+        v: JOURNAL_VERSION,
+        seq,
+        ...entryFields,
+        ...operationKey !== null ? { operationKey } : {},
+      };
+      // 串行写锁内：完整写含换行记录并同步落盘成功后，才发布序号、内存状态并返回成功。
+      if (this.#filePath !== null) this.#appendJournal(nextEntry);
+      let applied = false;
+      let applyError = null;
+      try {
+        applied = this.#applyJournalEntry(nextEntry);
+      } catch (error) {
+        applyError = error;
       }
-    }
-    const seq = this.#seq + 1;
-    const entry = { v: JOURNAL_VERSION, seq, ...fields };
-    if (this.#filePath !== null) this.#appendJournal(entry);
-    this.#seq = seq;
-    const applied = this.#applyJournalEntry(entry);
-    if (!applied) {
-      this.#setDegraded('journal-apply-failed', '增量记录应用失败，已保留原件并禁止后续写入');
-      throw new PersistentSessionError('session/persistent-save-failed', '持久会话增量记录无法应用', {
-        cause: 'journal-apply-failed',
-        operation: fields.t,
-      });
-    }
-    if (this.#filePath !== null && this.#journalBytes >= this.#compactThresholdBytes) {
+      this.#seq = seq;
+      if (!applied) {
+        const details = {
+          cause: 'journal-apply-failed',
+          reason: 'journal-apply-failed',
+          degraded: true,
+          operation: fields.t,
+          sequence: seq,
+          ...applyError instanceof Error ? { detail: applyError.message } : {},
+        };
+        this.#setDegraded('journal-apply-failed', '增量记录应用失败，已保留原件并禁止后续写入', details);
+        throw new PersistentSessionError('session/persistent-save-failed', '持久会话增量记录无法应用', details);
+      }
+      this.#rememberOperation(operationKey, nextEntry);
+      return nextEntry;
+    });
+    if (entry?.deduplicated !== true && this.#filePath !== null
+      && this.#journalBytes >= this.#compactThresholdBytes) {
       try {
         this.compact();
       } catch {
@@ -1632,29 +1949,54 @@ export class PersistentSessionStore {
     const line = `${this.#journalNeedsSeparator ? '\n' : ''}${JSON.stringify(entry)}\n`;
     const buffer = Buffer.from(line, 'utf8');
     let fd = null;
+    let stage = 'open';
+    let partialBytes = 0;
     try {
       this.#fs.mkdirSync(dirname(this.#filePath), { recursive: true });
       fd = this.#fs.openSync(this.#journalPath, 'a', 0o600);
-      let offset = 0;
-      while (offset < buffer.length) {
-        const written = this.#fs.writeSync(fd, buffer, offset, buffer.length - offset, null);
-        if (!Number.isInteger(written) || written <= 0) throw new Error('short journal write');
-        offset += written;
+      stage = 'write';
+      const written = this.#fs.writeSync(fd, buffer, 0, buffer.length, null);
+      if (!Number.isInteger(written) || written <= 0 || written !== buffer.length) {
+        if (Number.isInteger(written) && written > 0) partialBytes = written;
+        const error = new Error(`partial journal write ${partialBytes}/${buffer.length}`);
+        error.code = 'EIO';
+        throw error;
       }
-    } catch {
-      this.#journalNeedsSeparator = true;
-      throw new PersistentSessionError('session/persistent-save-failed', '持久会话增量日志写入失败', {
-        cause: 'journal-write-failed',
-        operation: entry.t,
-      });
-    } finally {
+      // 整行（含换行）已完整写入；同步落盘成功前不得发布序号/内存/成功回包。
+      stage = 'fsync';
+      this.#fs.fsyncSync(fd);
+      stage = 'close';
+      this.#fs.closeSync(fd);
+      fd = null;
+    } catch (error) {
       if (fd !== null) {
         try {
           this.#fs.closeSync(fd);
         } catch {
-          // 关闭失败不影响已写入字节；下次启动按行校验恢复。
+          // 失败收尾关闭错误不覆盖原始故障；原件保持故障时字节。
         }
       }
+      const reason = stage === 'fsync'
+        ? 'journal-sync-failed'
+        : (stage === 'close' ? 'journal-close-failed' : 'journal-write-failed');
+      const message = stage === 'fsync'
+        ? '持久会话增量日志同步落盘失败，已冻结该库并禁止同进程盲重试'
+        : (stage === 'close'
+          ? '持久会话增量日志关闭提交结果不明，已冻结该库并禁止同进程盲重试'
+          : '持久会话增量日志写入失败（可能部分写入），已冻结该库并禁止同进程盲重试');
+      const details = {
+        cause: reason,
+        reason,
+        degraded: true,
+        operation: entry.t,
+        sequence: entry.seq,
+        stage,
+        ...partialBytes > 0 ? { partialBytes } : {},
+        ...typeof error?.code === 'string' ? { errorCode: error.code } : {},
+      };
+      // 在写锁释放前先置故障态：排队与后续写入/压缩/清理全部拒绝。
+      this.#setDegraded(reason, message, details);
+      throw new PersistentSessionError('session/persistent-save-failed', message, details);
     }
     this.#journalBytes += buffer.length;
     this.#journalNeedsSeparator = false;
@@ -1671,6 +2013,8 @@ export class PersistentSessionStore {
       });
       throw new PersistentSessionError('session/persistent-save-failed', '旧增量日志退役失败，已保留原件并停止写入', {
         cause: 'journal-retire-failed',
+        reason: 'journal-retire-failed',
+        degraded: true,
       });
     }
     this.#journalBytes = 0;
@@ -1699,10 +2043,18 @@ export class PersistentSessionStore {
   #writeSnapshotVerified() {
     if (this.#filePath === null) return;
     this.#fs.mkdirSync(dirname(this.#filePath), { recursive: true });
+    const operations = [...this.#operationIndex.values()].map((operation) => ({
+      key: operation.key,
+      seq: Number.isInteger(operation.seq) ? operation.seq : 0,
+      t: operation.t,
+      devSessionId: operation.devSessionId ?? null,
+      roundId: operation.roundId ?? null,
+    }));
     const document = {
       version: PERSISTENT_SESSIONS_VERSION,
       seq: this.#seq,
       sessions: [...this.#sessions.values()],
+      ...operations.length > 0 ? { operations } : {},
     };
     const problem = snapshotDocumentProblem(document, {
       requireV2: true,
@@ -2107,8 +2459,69 @@ export class PersistentSessionStore {
       for (const round of session.rounds) this.#indexRound(session, round);
     }
     const baseSeq = built.baseSeq;
+    if (Array.isArray(snapshotDocument.operations)) {
+      for (const operation of snapshotDocument.operations) {
+        this.#operationIndex.set(operation.key, Object.freeze({
+          key: operation.key,
+          seq: operation.seq,
+          t: operation.t,
+          devSessionId: operation.devSessionId ?? null,
+          roundId: operation.roundId ?? null,
+        }));
+      }
+    }
+    // 旧快照没有 operations 表时，从轮次状态重建可推导的稳定操作键（open/end/gap），
+    // 保证跨重启/再次重启仍能识别回包不明的已完成操作。
+    for (const session of built.sessions) {
+      for (const round of session.rounds) {
+        const openKey = openOperationKey(session.projectKey, round.runtimeSessionId, round.openedAt);
+        if (openKey !== null && !this.#operationIndex.has(openKey)) {
+          this.#operationIndex.set(openKey, Object.freeze({
+            key: openKey,
+            seq: baseSeq,
+            t: 'open',
+            devSessionId: session.devSessionId,
+            roundId: round.roundId,
+          }));
+        }
+        if (round.state === 'closed') {
+          const endKey = endOperationKey({
+            devSessionId: session.devSessionId,
+            roundId: round.roundId,
+            reason: round.closeReason,
+            generation: round.generation,
+          });
+          if (endKey !== null && !this.#operationIndex.has(endKey)) {
+            this.#operationIndex.set(endKey, Object.freeze({
+              key: endKey,
+              seq: baseSeq,
+              t: 'end',
+              devSessionId: session.devSessionId,
+              roundId: round.roundId,
+            }));
+          }
+        }
+        for (const gap of round.gaps) {
+          const gapKey = gapOperationKey({
+            devSessionId: session.devSessionId,
+            roundId: round.roundId,
+            gap,
+          });
+          if (gapKey !== null && !this.#operationIndex.has(gapKey)) {
+            this.#operationIndex.set(gapKey, Object.freeze({
+              key: gapKey,
+              seq: baseSeq,
+              t: 'gap',
+              devSessionId: session.devSessionId,
+              roundId: round.roundId,
+            }));
+          }
+        }
+      }
+    }
     let changed = built.changed;
     let maxSeq = baseSeq;
+    let tailSeqFloor = 0;
 
     if (journalExists) {
       let journalText = null;
@@ -2128,6 +2541,12 @@ export class PersistentSessionStore {
         if (!endsWithNewline) tail = rawLines.pop();
         // 仅文件末尾没有换行终止符的残行可证未提交：逻辑隔离，但加载期不改动/不清理原件。
         this.#journalTailUncommitted = tail !== null && tail.length > 0;
+        if (this.#journalTailUncommitted) {
+          // 未提交尾部若已带出 seq 字节，也抬高序号水位，后续写入绝不复用已落盘序号。
+          const tailSeqMatch = /"seq"\s*:\s*(\d+)/.exec(tail);
+          const tailSeq = tailSeqMatch === null ? null : Number(tailSeqMatch[1]);
+          if (Number.isSafeInteger(tailSeq) && tailSeq > tailSeqFloor) tailSeqFloor = tailSeq;
+        }
         for (let lineIndex = 0; lineIndex < rawLines.length; lineIndex += 1) {
           const line = rawLines[lineIndex].trim();
           if (line === '') continue;
@@ -2143,7 +2562,9 @@ export class PersistentSessionStore {
           if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
             || entry.v !== JOURNAL_VERSION || !Number.isInteger(entry.seq) || entry.seq < 1
             || typeof entry.t !== 'string'
-            || !['open', 'topic', 'attach', 'state', 'end', 'gap'].includes(entry.t)) {
+            || !['open', 'topic', 'attach', 'state', 'end', 'gap'].includes(entry.t)
+            || (entry.operationKey !== undefined
+              && (typeof entry.operationKey !== 'string' || entry.operationKey === ''))) {
             this.#setDegraded('journal-corrupt', `增量日志第 ${lineIndex + 1} 行记录结构非法，已保留原件并禁止写入`, {
               line: lineIndex + 1,
             });
@@ -2173,6 +2594,12 @@ export class PersistentSessionStore {
             });
             break;
           }
+          const entryOperationKey = operationKeyForEntry(entry);
+          if (entryOperationKey !== null && this.#operationIndex.has(entryOperationKey)) {
+            // 完整记录按稳定操作键去重：序号连续消费，但不重复应用已确认操作。
+            maxSeq = entry.seq;
+            continue;
+          }
           if (!this.#applyJournalEntry(entry)) {
             this.#setDegraded('journal-history-missing', `增量日志 seq ${entry.seq} 无法应用（历史缺件），已保留原件并禁止写入`, {
               sequence: entry.seq,
@@ -2180,11 +2607,16 @@ export class PersistentSessionStore {
             });
             break;
           }
+          this.#rememberOperation(entryOperationKey, entry);
           maxSeq = entry.seq;
+        }
+        if (this.#journalTailUncommitted) {
+          // 即便尾部截断得连 seq 字段都没写全，也已占用过下一序号，重启后不得复用。
+          tailSeqFloor = Math.max(tailSeqFloor, maxSeq + 1);
         }
       }
     }
-    this.#seq = maxSeq;
+    this.#seq = Math.max(maxSeq, tailSeqFloor);
 
     if (this.#degraded !== null) return;
 

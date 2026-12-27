@@ -563,8 +563,10 @@ export class SerialLogService {
       });
     } catch (error) {
       if (error instanceof PersistentSessionError) {
+        const degraded = error.details?.degraded === true;
         throw new SerialSessionError('session/validation-failed', error.message, {
           reason: error.code,
+          ...degraded ? { degraded: true, storageReason: error.details.reason ?? null } : {},
           details: error.details,
         });
       }
