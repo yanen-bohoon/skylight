@@ -7,10 +7,12 @@
  *   seed/caseIndex 与完整 replay 环境变量：
  *     FLASH_PROPERTY_ID=<propertyId> FLASH_PROPERTY_SEED=<seed> FLASH_PROPERTY_CASE_INDEX=<caseIndex> \
  *       node --test --test-isolation=none test/flash-property.test.mjs
- *   重放按原 caseIndex 执行同一场景；若只给 FLASH_PROPERTY_SEED（省略 caseIndex），则从该性质
- *   固定种子表反查 seed 对应索引。seed 不在该性质固定种子表内、索引越界或索引与 seed 不匹配时
- *   明确报错，不静默换场景。P1 真实样本先验分支绑定 caseIndex=0：默认首种子与 caseIndex=0 重放
- *   会执行；其他 caseIndex 重放与默认运行一致地跳过。
+ *   重放按原 caseIndex 执行同一场景；若只给 FLASH_PROPERTY_SEED（省略 ID/caseIndex），则从全部
+ *   性质固定种子表确定唯一性质与原索引（无匹配或有歧义明确拒绝），仅执行该性质该索引场景。
+ *   显式 ID 时 seed 不在该性质固定种子表内、索引越界或索引与 seed 不匹配时在加载期（测试筛选前）
+ *   明确报错；重放目标被 --test-name-pattern 等筛选排除而 0 场景执行时，after 守卫明确报错并非 0
+ *   退出。P1 真实样本先验分支绑定 caseIndex=0：默认首种子与 caseIndex=0 重放会执行；其他
+ *   caseIndex 重放与默认运行一致地跳过。
  * - 真实样本（REAL_RS_TABLE_HEX / REAL_C_TABLE_HEX）复用自 test/flash-capacity-probe.test.mjs
  *   已入库的脱敏样本（原 deliverables/evidence/debug-d0/s3，仓库瘦身时内联）；不接硬件。
  *   ADV-004 真实 chip_id/flash_id 与换板样本待硬件验收采集，本文件的随机身份/容量输出均为
@@ -19,7 +21,7 @@
  * 性质与种子计数：10 个性质，共 280 个种子用例
  *   P1/P2/P3/P4/P9 各 32 seeds；P5/P6/P7/P8/P10 各 24 seeds。
  */
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -52,6 +54,7 @@ const SEED_COUNTS = Object.freeze({
   P9: 32,
   P10: 24,
 });
+const PROPERTY_IDS = Object.freeze(Object.keys(SEED_COUNTS));
 
 /* ---- 已入库脱敏真实样本（与 test/flash-capacity-probe.test.mjs 同源） ---- */
 const REAL_RS_TABLE_HEX = 'aa50010200900000006000006e76730000000000000000000000000000000000'
@@ -165,12 +168,98 @@ function resolveReplayCase(propertyId, seed, requestedCaseIndex) {
   return { seed, caseIndex };
 }
 
+function findUniqueSeedReplay(seed, entries) {
+  const tables = entries ?? PROPERTY_IDS.map((propertyId) => ({ propertyId, seeds: fixedSeedsFor(propertyId) }));
+  const matches = [];
+  for (const { propertyId, seeds } of tables) {
+    for (let caseIndex = 0; caseIndex < seeds.length; caseIndex += 1) {
+      if (seeds[caseIndex] === seed) matches.push({ propertyId, seed, caseIndex });
+    }
+  }
+  if (matches.length === 0) {
+    throw new Error(
+      `[replay] ${SEED_ENV}=${seed} 不在任何性质的固定种子表内 (no matching fixed seed table entry)；`
+      + '拒绝静默换场景',
+    );
+  }
+  if (matches.length > 1) {
+    const details = matches.map((match) => `${match.propertyId}[${match.caseIndex}]`).join(', ');
+    throw new Error(
+      `[replay] ${SEED_ENV}=${seed} 在固定种子表中不唯一 (ambiguous fixed seed table matches: ${details})；`
+      + '拒绝静默换场景',
+    );
+  }
+  return matches[0];
+}
+
+function buildReplayPlan() {
+  if (SEED_OVERRIDE === null) return null;
+  if (PROPERTY_ID_OVERRIDE !== null) {
+    const resolved = resolveReplayCase(PROPERTY_ID_OVERRIDE, SEED_OVERRIDE, CASE_INDEX_OVERRIDE);
+    return { propertyId: PROPERTY_ID_OVERRIDE, seed: SEED_OVERRIDE, caseIndex: resolved.caseIndex };
+  }
+  const unique = findUniqueSeedReplay(SEED_OVERRIDE);
+  if (CASE_INDEX_OVERRIDE === null) return unique;
+  const resolved = resolveReplayCase(unique.propertyId, SEED_OVERRIDE, CASE_INDEX_OVERRIDE);
+  return { propertyId: unique.propertyId, seed: unique.seed, caseIndex: resolved.caseIndex };
+}
+
+const PROPERTY_TEST_TITLES = Object.freeze({
+  P1: 'P1 属性：随机合法 BIN 分区表往返（偏移/类型/标签/标志/MD5 表长）',
+  P2: 'P2 属性：随机损坏 BIN 分区表全部拒绝（MD5/截断/非法项/超限）',
+  P3: 'P3 属性：随机 CSV 分区表空偏移按当前行类型对齐并拒绝非法行',
+  P4: 'P4 属性：随机分区布局与保留区边界（CSV/BIN 同一 oracle）',
+  P5: 'P5 属性：随机 ELF 映像布局、应用分区边界与单一写入计划',
+  P6: 'P6 属性：随机 BIN 写入范围/物理容量边界（精确末尾允许、越界/未知拒绝）',
+  P7: 'P7 属性：随机探测身份冲突、缺失与超时均拒绝写入（零 write_flash）',
+  P8: 'P8 属性：换板时机拒绝零写入与同板正例（含 EUI64/BASE MAC 与容量回退）',
+  P9: 'P9 属性：容量文本解析按二进制单位换算，未知/非法返回 null 不猜容量',
+  P10: 'P10 属性：ELF 声明容量与探测物理容量冲突拒绝、一致允许',
+});
+
+function readTestNamePatterns(execArgv = process.execArgv) {
+  const patterns = [];
+  for (let index = 0; index < execArgv.length; index += 1) {
+    const arg = execArgv[index];
+    if (arg === '--test-name-pattern') {
+      if (index + 1 < execArgv.length) patterns.push(execArgv[++index]);
+    } else if (arg.startsWith('--test-name-pattern=')) {
+      patterns.push(arg.slice('--test-name-pattern='.length));
+    }
+  }
+  return patterns;
+}
+
+function validateReplayTestFilter(plan, execArgv = process.execArgv) {
+  const patterns = readTestNamePatterns(execArgv);
+  if (patterns.length === 0) return;
+  const title = PROPERTY_TEST_TITLES[plan.propertyId];
+  if (typeof title !== 'string') return;
+  const matched = patterns.some((pattern) => {
+    try {
+      return new RegExp(pattern).test(title);
+    } catch {
+      return true;
+    }
+  });
+  if (matched) return;
+  throw new Error(
+    `[replay] 显式重放目标未执行 (target replay case did not run): `
+    + `${PROPERTY_ID_ENV}=${plan.propertyId} ${SEED_ENV}=${plan.seed} ${CASE_INDEX_ENV}=${plan.caseIndex}；`
+    + `被 --test-name-pattern=${patterns.join(' / ')} 排除，拒绝以 0 场景通过`,
+  );
+}
+
+const REPLAY_PLAN = buildReplayPlan();
+if (REPLAY_PLAN !== null) validateReplayTestFilter(REPLAY_PLAN);
+let replayTargetExecutedCount = 0;
+
 function seededCasesFor(propertyId) {
-  if (SEED_OVERRIDE === null) {
+  if (REPLAY_PLAN === null) {
     return fixedSeedsFor(propertyId).map((seed, caseIndex) => ({ seed, caseIndex }));
   }
-  if (PROPERTY_ID_OVERRIDE !== null && PROPERTY_ID_OVERRIDE !== propertyId) return [];
-  return [resolveReplayCase(propertyId, SEED_OVERRIDE, CASE_INDEX_OVERRIDE)];
+  if (REPLAY_PLAN.propertyId !== propertyId) return [];
+  return [{ seed: REPLAY_PLAN.seed, caseIndex: REPLAY_PLAN.caseIndex }];
 }
 
 const CASE_KINDS = Object.freeze({
@@ -236,6 +325,14 @@ function formatReplayFailure(propertyId, seed, caseIndex, caseCount, message) {
 async function runProperty(propertyId, body) {
   const cases = seededCasesFor(propertyId);
   for (const { seed, caseIndex } of cases) {
+    if (
+      REPLAY_PLAN !== null
+      && REPLAY_PLAN.propertyId === propertyId
+      && REPLAY_PLAN.seed === seed
+      && REPLAY_PLAN.caseIndex === caseIndex
+    ) {
+      replayTargetExecutedCount += 1;
+    }
     const rng = createRng(seed);
     traceCase(propertyId, seed, caseIndex, scenarioForCase(propertyId, caseIndex));
     try {
@@ -253,6 +350,16 @@ async function runProperty(propertyId, body) {
     }
   }
 }
+
+after(() => {
+  if (REPLAY_PLAN === null || replayTargetExecutedCount > 0) return;
+  process.stderr.write(
+    `[replay] 显式重放目标未执行 (target replay case did not run): `
+    + `${PROPERTY_ID_ENV}=${REPLAY_PLAN.propertyId} ${SEED_ENV}=${REPLAY_PLAN.seed} `
+    + `${CASE_INDEX_ENV}=${REPLAY_PLAN.caseIndex}；可能被 --test-name-pattern/测试文件筛选排除，拒绝以 0 场景通过\n`,
+  );
+  process.exitCode = 1;
+});
 
 function sha256Hex(buffer) {
   return createHash('sha256').update(buffer).digest('hex');
@@ -1667,27 +1774,37 @@ test('P10 属性：ELF 声明容量与探测物理容量冲突拒绝、一致允
  * Replay 元测试：使用子进程按失败信息中的环境变量重放，断言执行同一场景
  * ===================================================================== */
 const TEST_FILE = fileURLToPath(import.meta.url);
+const RUN_REPLAY_META_TESTS = SEED_OVERRIDE === null && CASE_INDEX_OVERRIDE === null && PROPERTY_ID_OVERRIDE === null;
 
-function runReplaySubprocess(envOverrides, testPattern) {
+function registerReplayMetaTest(name, body) {
+  if (RUN_REPLAY_META_TESTS) test(name, body);
+}
+
+function runReplaySubprocess(envOverrides, testPattern = null) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.toUpperCase().startsWith('FLASH_PROPERTY_')) env[key] = value;
   }
   Object.assign(env, envOverrides);
-  const result = spawnSync(
-    process.execPath,
-    ['--test', '--test-isolation=none', `--test-name-pattern=${testPattern}`, TEST_FILE],
-    { encoding: 'utf8', env, timeout: 120000 },
-  );
+  const args = ['--test', '--test-isolation=none'];
+  if (testPattern !== null) args.push(`--test-name-pattern=${testPattern}`);
+  args.push(TEST_FILE);
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8', env, timeout: 120000 });
   const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
   return { result, output };
 }
 
-function hasTraceLine(output, expected) {
-  return output.split(/\r?\n/).some((line) => line.trim() === expected);
+function traceLines(output) {
+  return output.split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith('FLASH_PROPERTY_TRACE '));
 }
 
-test('M1 replay 元测试：P7 index=1 seed=1749384221 重放保持 eui64-tail-conflict', () => {
+function hasTraceLine(output, expected) {
+  return traceLines(output).includes(expected);
+}
+
+registerReplayMetaTest('M1 replay 元测试：P7 index=1 seed=1749384221 重放保持 eui64-tail-conflict', () => {
   const fixedSeeds = fixedSeedsFor('P7');
   assert.equal(fixedSeeds[1], 1749384221);
   const replayFailure = formatReplayFailure('P7', 1749384221, 1, 24, 'boom');
@@ -1721,7 +1838,7 @@ test('M1 replay 元测试：P7 index=1 seed=1749384221 重放保持 eui64-tail-c
   assert.ok(hasTraceLine(lookedUp.output, expected), `missing derived-index trace: ${expected}\n${lookedUp.output}`);
 });
 
-test('M2 replay 元测试：P10 index 奇偶与种子绑定（index=1 重放保持 capacity-match）', () => {
+registerReplayMetaTest('M2 replay 元测试：P10 index 奇偶与种子绑定（index=1 重放保持 capacity-match）', () => {
   const fixedSeeds = fixedSeedsFor('P10');
   assert.equal(fixedSeeds[0], 3152512220);
   assert.equal(fixedSeeds[1], 2540824003);
@@ -1754,7 +1871,7 @@ test('M2 replay 元测试：P10 index 奇偶与种子绑定（index=1 重放保�
   );
 });
 
-test('M3 replay 元测试：P1 真实样本先验仅绑定 caseIndex=0，重放语义与默认一致', () => {
+registerReplayMetaTest('M3 replay 元测试：P1 真实样本先验仅绑定 caseIndex=0，重放语义与默认一致', () => {
   const fixedSeeds = fixedSeedsFor('P1');
   assert.equal(fixedSeeds[0], 3199544134);
   assert.equal(fixedSeeds[1], 567716011);
@@ -1794,7 +1911,7 @@ test('M3 replay 元测试：P1 真实样本先验仅绑定 caseIndex=0，重放�
   );
 });
 
-test('M4 replay 元测试：seed 不在该性质固定种子表内时明确报错而非静默换场景', () => {
+registerReplayMetaTest('M4 replay 元测试：seed 不在该性质固定种子表内时明确报错而非静默换场景', () => {
   const mismatch = runReplaySubprocess({
     [PROPERTY_ID_ENV]: 'P7',
     [SEED_ENV]: '2540824003',
@@ -1808,4 +1925,76 @@ test('M4 replay 元测试：seed 不在该性质固定种子表内时明确报�
   assert.throws(() => resolveReplayCase('P7', 2540824003, null), /not in .*fixed seed table/);
   assert.throws(() => resolveReplayCase('P7', 1749384221, 24), /超出固定种子表范围/);
   assert.deepEqual(resolveReplayCase('P7', 1749384221, null), { seed: 1749384221, caseIndex: 1 });
+  assert.throws(() => findUniqueSeedReplay(123456), /不在任何性质|no matching/);
+  assert.throws(
+    () => findUniqueSeedReplay(7, [
+      { propertyId: 'P7', seeds: [1, 7] },
+      { propertyId: 'P10', seeds: [7] },
+    ]),
+    /不唯一|ambiguous/,
+  );
+  assert.deepEqual(findUniqueSeedReplay(1749384221), { propertyId: 'P7', seed: 1749384221, caseIndex: 1 });
+});
+
+registerReplayMetaTest('M5 replay 元测试：旧单 seed 命令唯一分发 P7 index=1 且只执行该场景', () => {
+  const legacy = runReplaySubprocess({
+    [SEED_ENV]: '1749384221',
+    [TRACE_ENV]: '1',
+  });
+  assert.equal(legacy.result.status, 0, legacy.output);
+  assert.deepEqual(
+    traceLines(legacy.output),
+    ['FLASH_PROPERTY_TRACE property=P7 seed=1749384221 caseIndex=1 scenario=eui64-tail-conflict'],
+    legacy.output,
+  );
+  assert.equal(
+    hasTraceLine(legacy.output, 'FLASH_PROPERTY_TRACE property=P7 seed=1749384221 caseIndex=0 scenario=mac6-conflict'),
+    false,
+    legacy.output,
+  );
+});
+
+registerReplayMetaTest('M6 replay 元测试：显式重放被 --test-name-pattern 排除时明确失败（0 场景不得通过）', () => {
+  const conflict = runReplaySubprocess({
+    [PROPERTY_ID_ENV]: 'P7',
+    [SEED_ENV]: '1749384221',
+    [CASE_INDEX_ENV]: '1',
+    [TRACE_ENV]: '1',
+  }, '^P6');
+  assert.notEqual(conflict.result.status, 0, conflict.output);
+  assert.deepEqual(traceLines(conflict.output), [], conflict.output);
+  assert.match(conflict.output, /显式重放目标未执行|target replay case did not run/);
+  assert.match(conflict.output, /FLASH_PROPERTY_ID=P7/);
+  assert.match(conflict.output, /FLASH_PROPERTY_SEED=1749384221/);
+  assert.match(conflict.output, /FLASH_PROPERTY_CASE_INDEX=1/);
+});
+
+registerReplayMetaTest('M7 replay 元测试：越界 caseIndex 在测试筛选前明确失败', () => {
+  const outOfRange = runReplaySubprocess({
+    [PROPERTY_ID_ENV]: 'P7',
+    [SEED_ENV]: '1749384221',
+    [CASE_INDEX_ENV]: '24',
+    [TRACE_ENV]: '1',
+  }, '^P6');
+  assert.notEqual(outOfRange.result.status, 0, outOfRange.output);
+  assert.deepEqual(traceLines(outOfRange.output), [], outOfRange.output);
+  assert.match(outOfRange.output, /FLASH_PROPERTY_CASE_INDEX=24/);
+  assert.match(outOfRange.output, /超出固定种子表范围|out of range/);
+  assert.match(outOfRange.output, /FLASH_PROPERTY_ID=P7/);
+  assert.match(outOfRange.output, /FLASH_PROPERTY_SEED=1749384221/);
+});
+
+registerReplayMetaTest('M8 replay 元测试：正常匹配 --test-name-pattern 正例执行目标场景', () => {
+  const matched = runReplaySubprocess({
+    [PROPERTY_ID_ENV]: 'P7',
+    [SEED_ENV]: '1749384221',
+    [CASE_INDEX_ENV]: '1',
+    [TRACE_ENV]: '1',
+  }, '^P7[^0-9]');
+  assert.equal(matched.result.status, 0, matched.output);
+  assert.deepEqual(
+    traceLines(matched.output),
+    ['FLASH_PROPERTY_TRACE property=P7 seed=1749384221 caseIndex=1 scenario=eui64-tail-conflict'],
+    matched.output,
+  );
 });
