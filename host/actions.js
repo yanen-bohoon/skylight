@@ -1240,7 +1240,10 @@ async function runSerialWrite(ctx) {
     return validationFailure('serial.write 只接受串行会话');
   }
   try {
-    const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope });
+    // TX 来源只认验证后的调用身份/能力（root shell 才是 human）；请求体自报的
+    // source/actor/client.kind 一律不参与判定，既不能把 Agent 写标成 human，也不能反向伪造。
+    const source = ctx.capabilities?.humanTerminalInput === true ? 'human' : 'agent';
+    const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope, source });
     if (result === false) return notFound(sessionId);
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
     // §6：agent 发起的串口写入成功后落一行主机级审计（数据本身不进文件）。

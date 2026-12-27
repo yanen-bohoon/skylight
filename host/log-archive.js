@@ -263,9 +263,11 @@ function readEnvInteger(env, name, fallback, { min = Number.NEGATIVE_INFINITY, m
  * 事件带 `source: 'agent'`，其余都是串口收到的 RX。
  */
 export function recordKindOf(line) {
+  // TX 是线上的方向事实：Agent 发出的 TX 也是 TX，不能因为 source==='agent' 就被归档成
+  // 工作流 sys；只有无 TX 方向的 agent 工作流事件才归 sys。
+  if (line?.kind === 'tx' || line?.direction === 'tx' || line?.source === 'human') return 'tx';
   if (line?.source === 'agent') return 'sys';
   if (line?.source === 'flash') return 'flash';
-  if (line?.kind === 'tx' || line?.direction === 'tx' || line?.source === 'human') return 'tx';
   return 'rx';
 }
 
