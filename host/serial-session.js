@@ -456,7 +456,8 @@ export class SerialSession {
         failed = true;
       }
     }
-    return { released, pending, failed };
+    this.#pruneRetiredTransports();
+    return { released, pending, failed, retired: this.#retiredTransports.length };
   }
 
   /** 独立状态轴（Channel.state / reachability / interfacePresence），不合成 connected 布尔。 */
@@ -1994,8 +1995,19 @@ export class SerialSession {
     return release;
   }
 
+  /**
+   * 终态清理（ADV-005）：只保留尚未确认交还句柄的 retired 条目；关闭已确认
+   * 交还（released）的条目立即删除，避免长期反复重连时条目/被引用传输/锁扫描
+   * 耗时线性增长。关闭失败且句柄仍被占用（未 released）的条目继续保留以便重试。
+   */
+  #pruneRetiredTransports() {
+    if (!this.#retiredTransports.some((entry) => entry.released)) return;
+    this.#retiredTransports = this.#retiredTransports.filter((entry) => !entry.released);
+  }
+
   #retireTransport(transport) {
     if (transport === null || transport === undefined) return null;
+    this.#pruneRetiredTransports();
     const existing = this.#retiredTransports.find((entry) => entry.transport === transport);
     if (existing !== undefined) return existing;
     const entry = { transport, released: false, settled: false, error: null, promise: null };
@@ -2003,6 +2015,7 @@ export class SerialSession {
     if (typeof transport.close !== 'function') {
       entry.released = true;
       entry.settled = true;
+      this.#pruneRetiredTransports();
       return entry;
     }
     let closing;
@@ -2019,6 +2032,7 @@ export class SerialSession {
         entry.error = normalizeError(error, CLOSE_FAILED);
         entry.released = transport.isOpen === false;
       }
+      this.#pruneRetiredTransports();
       return entry;
     }
     const run = Promise.resolve(closing);
@@ -2028,6 +2042,7 @@ export class SerialSession {
         entry.released = true;
         entry.settled = true;
         entry.error = null;
+        this.#pruneRetiredTransports();
       },
       (error) => {
         entry.settled = true;
@@ -2038,24 +2053,28 @@ export class SerialSession {
           entry.error = normalizeError(error, CLOSE_FAILED);
           entry.released = transport.isOpen === false;
         }
+        this.#pruneRetiredTransports();
       },
     );
     return entry;
   }
 
   #hasPendingRetiredTransports() {
-    return this.#retiredTransports.some((entry) => {
+    const pending = this.#retiredTransports.some((entry) => {
       if (entry.released) return false;
       if (entry.transport?.isOpen === false) {
         entry.released = true;
+        entry.error = null;
         return false;
       }
       return true;
     });
+    this.#pruneRetiredTransports();
+    return pending;
   }
 
   async #releaseRetiredTransports() {
-    for (const entry of this.#retiredTransports) {
+    for (const entry of [...this.#retiredTransports]) {
       if (entry.released) continue;
       const transport = entry.transport;
       if (transport === null || transport === undefined || transport.isOpen === false) {
@@ -2082,10 +2101,12 @@ export class SerialSession {
         } else {
           entry.error = normalizeError(error, CLOSE_FAILED);
           entry.released = transport.isOpen === false;
+          this.#pruneRetiredTransports();
           throw entry.error;
         }
       }
     }
+    this.#pruneRetiredTransports();
   }
 
   #createTransport() {
