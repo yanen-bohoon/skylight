@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createDeviceService } from '../host/device-service.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
@@ -97,7 +97,7 @@ function fakeAdapter(mode = 'normal', options = {}) {
   };
 }
 
-function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null, adapterFactory = null, sessionBudget = null, portGroupBudget = null } = {}) {
+function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null, adapterFactory = null, sessionBudget = null, portGroupBudget = null, home = null, closeTimeoutMs = 500, openTimeoutMs = 20_000 } = {}) {
   const devices = createDeviceService({ now });
   const created = [];
   const defaultGrant = {
@@ -115,14 +115,15 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     devices,
     serial,
     audit,
-    env: ENV,
+    env: home === null ? ENV : { ...ENV, SKYLIGHT_HOME: home },
     now,
     elfs,
     enumerateProbes: enumerator ?? defaultProbeEnumerator,
     ...(sessionBudget === null ? {} : { sessionBudget }),
     ...(portGroupBudget === null ? {} : { portGroupBudget }),
     requestTimeoutMs: 300,
-    closeTimeoutMs: 500,
+    closeTimeoutMs,
+    openTimeoutMs,
     adapterFactory: adapterFactory ?? ((adapterOptions) => {
       const fake = fakeAdapter(mode, adapterOptions);
       created.push(fake);
@@ -2179,11 +2180,418 @@ test('DOT-005: concurrent cancel during open releases reservation so the next ta
   const cancelled = await pending;
   assert.equal(cancelled.ok, false, JSON.stringify(cancelled));
   assert.equal(cancelled.error?.code, 'cancelled', JSON.stringify(cancelled));
-  assert.equal(cancelled.executed, false, JSON.stringify(cancelled));
+  // DOT-006：open 已提交驱动后取消，不能再报未执行/false；真实执行事实保留且关闭确认后才归还容量。
+  assert.equal(cancelled.executed, true, JSON.stringify(cancelled));
+  assert.equal(cancelled.outcome, 'cancelled', JSON.stringify(cancelled));
+  assert.equal(cancelled.error?.retryable, false, JSON.stringify(cancelled));
+  assert.equal(cancelled.cleanup?.closed, true, JSON.stringify(cancelled));
   assert.equal(h.debugTools.stats().opening, false, '取消后不得残留 opening 预占');
   assert.equal(h.debugTools.stats().reservations, 0, '并发取消后必须归还预占');
   const next = await h.call('debug.session', dot005OpenParams(DOT005_MACS[1], 'dot005-cancel-next'));
   assert.equal(next.ok, true, `取消归还后下一目标应在同一预算内打开：${JSON.stringify(next)}`);
   assert.equal(spawned.length, 2);
   assert.equal(h.debugTools.stats().reservations, 1);
+});
+
+
+/* ───────────────────────── DOT-006: driver-submission boundary and cleanup honesty ───────────────────────── */
+
+function dot006AuditSink() {
+  const rows = [];
+  return {
+    rows,
+    audit: {
+      recordBestEffort(row) { rows.push(row); return row; },
+    },
+  };
+}
+async function dot006TempHome(t, prefix) {
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  t.after(() => rm(dir, { recursive: true, force: true }).catch(() => {}));
+  return dir;
+}
+function dot006LedgerRow(home, requestId) {
+  const file = join(home, 'debug-request-ledger.json');
+  if (!existsSync(file)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(file, 'utf8'));
+    return (Array.isArray(parsed?.entries) ? parsed.entries : []).find((entry) => entry.requestId === requestId) ?? null;
+  } catch {
+    return null;
+  }
+}
+function dot006AbortableOpen(mac, signal, onStarted) {
+  onStarted?.();
+  return new Promise((resolve) => {
+    const fail = () => resolve({ ok: false, error: { code: 'session/aborted', message: 'open aborted by caller' } });
+    if (signal?.aborted === true) { fail(); return; }
+    signal?.addEventListener?.('abort', fail, { once: true });
+  });
+}
+function dot006OpenAuditRow(rows, requestId) {
+  return rows.filter((row) => row.action === 'debug.session' && row.details?.requestId === requestId).at(-1) ?? null;
+}
+
+test('DOT-006: pre-submit cancel reports not-executed with zero driver submission, audit and no unknown ledger', async (t) => {
+  const home = await dot006TempHome(t, 'dot006-pre-cancel-');
+  const { rows, audit } = dot006AuditSink();
+  let releaseEnum;
+  const enumGate = new Promise((resolve) => { releaseEnum = resolve; });
+  let enumStarted;
+  const enumSeen = new Promise((resolve) => { enumStarted = resolve; });
+  let adapterFactories = 0;
+  const h = makeHarness({
+    home,
+    audit,
+    enumerator: async () => {
+      enumStarted();
+      await enumGate;
+      return [dot005Probe(DOT005_MACS[0])];
+    },
+    adapterFactory: ({ expectedSerial }) => {
+      adapterFactories += 1;
+      return dot005StubAdapter(expectedSerial);
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const params = dot005OpenParams(DOT005_MACS[0], 'dot006-pre-cancel');
+    const pending = h.call('debug.session', params, { signal: controller.signal, operationId: 'op-dot006-pre-cancel' });
+    await enumSeen;
+    controller.abort();
+    releaseEnum();
+    const result = await pending;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error?.code, 'cancelled', JSON.stringify(result));
+    assert.equal(result.executed, false, JSON.stringify(result));
+    assert.equal(result.error?.executed, false, JSON.stringify(result));
+    assert.equal(result.outcome, 'not-executed', JSON.stringify(result));
+    assert.equal(result.error?.retryable, true, JSON.stringify(result));
+    assert.equal(result.cleanup?.noSideEffect, true, JSON.stringify(result));
+    assert.equal(adapterFactories, 0, '提交前取消不得构造适配器/启动驱动');
+    assert.equal(h.debugTools.stats().sessions, 0);
+    assert.equal(h.debugTools.stats().reservations, 0);
+    assert.equal(h.debugTools.stats().opening, false);
+    const auditRow = dot006OpenAuditRow(rows, 'dot006-pre-cancel');
+    assert.ok(auditRow !== null, JSON.stringify(rows));
+    assert.equal(auditRow.outcome, 'blocked', JSON.stringify(auditRow));
+    assert.equal(auditRow.code, 'cancelled', JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.executed, false, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.driverSubmitted, false, JSON.stringify(auditRow));
+    assert.equal(dot006LedgerRow(home, 'dot006-pre-cancel'), null, '提交前确认无副作用不得留下未知台账');
+    const replay = await h.call('debug.session', params);
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.executed, false, JSON.stringify(replay));
+    assert.equal(adapterFactories, 0, '重复请求也不得启动驱动');
+  } finally {
+    await dot005Dispose(h.debugTools);
+  }
+});
+
+test('DOT-006: post-submit cancel with confirmed close reports executed+cancelled, cleanup, releases capacity and never relaunches on replay', async (t) => {
+  const home = await dot006TempHome(t, 'dot006-post-ok-');
+  const { rows, audit } = dot006AuditSink();
+  let openStarted;
+  const openSeen = new Promise((resolve) => { openStarted = resolve; });
+  let factories = 0;
+  let openCalls = 0;
+  let openMode = 'abort';
+  const h = makeHarness({
+    home,
+    audit,
+    enumerator: async () => [dot005Probe(DOT005_MACS[0])],
+    adapterFactory: ({ expectedSerial }) => {
+      factories += 1;
+      return dot005StubAdapter(expectedSerial, {
+        openImpl: ({ mac, signal }) => {
+          openCalls += 1;
+          if (openMode === 'abort') return dot006AbortableOpen(mac, signal, openStarted);
+          return Promise.resolve({ ok: true, value: dot005OpenEvidence(mac) });
+        },
+        closeImpl: () => ({ ok: true, value: { closed: true } }),
+      });
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const params = dot005OpenParams(DOT005_MACS[0], 'dot006-post-ok');
+    const pending = h.call('debug.session', params, { signal: controller.signal, operationId: 'op-dot006-post-ok' });
+    await openSeen;
+    controller.abort();
+    const result = await pending;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error?.code, 'cancelled', JSON.stringify(result));
+    assert.equal(result.executed, true, '已提交驱动后取消必须保留真实执行事实');
+    assert.equal(result.error?.executed, true, JSON.stringify(result));
+    assert.equal(result.outcome, 'cancelled', JSON.stringify(result));
+    assert.equal(result.error?.retryable, false, JSON.stringify(result));
+    assert.equal(result.retryable, false, JSON.stringify(result));
+    assert.equal(result.isolated, false, JSON.stringify(result));
+    assert.equal(result.driverSubmitted, true, JSON.stringify(result));
+    assert.equal(result.cleanup?.attempted, true, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.closed, true, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.ok, true, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.isolated, false, JSON.stringify(result.cleanup));
+    assert.equal(result.error?.details?.cleanup?.closed, true, JSON.stringify(result.error));
+    assert.equal(openCalls, 1, '驱动只提交一次');
+    assert.equal(factories, 1);
+    assert.equal(h.debugTools.stats().sessions, 0);
+    assert.equal(h.debugTools.stats().reservations, 0, '关闭确认成功后才归还容量');
+    assert.equal(h.debugTools.stats().reservationStates?.unknown, 0);
+    const auditRow = dot006OpenAuditRow(rows, 'dot006-post-ok');
+    assert.ok(auditRow !== null, JSON.stringify(rows));
+    assert.equal(auditRow.outcome, 'failed', JSON.stringify(auditRow));
+    assert.equal(auditRow.code, 'cancelled', JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.executed, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.driverSubmitted, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupClosed, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.isolated, false, JSON.stringify(auditRow));
+    const ledger = dot006LedgerRow(home, 'dot006-post-ok');
+    assert.ok(ledger !== null, '已提交后取消须保留幂等台账防止重放再启动');
+    assert.equal(ledger.state, 'unknown', JSON.stringify(ledger));
+    assert.equal(ledger.outcome, 'cancelled', JSON.stringify(ledger));
+    assert.equal(ledger.executed, true, JSON.stringify(ledger));
+    assert.equal(ledger.cleanup?.closed, true, JSON.stringify(ledger));
+    const replay = await h.call('debug.session', params);
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.executed, true, JSON.stringify(replay));
+    assert.equal(replay.outcome, 'cancelled', JSON.stringify(replay));
+    assert.equal(openCalls, 1, '同 requestId 重放不得再次启动驱动');
+    assert.equal(factories, 1, '同 requestId 重放不得再次构造适配器');
+    openMode = 'success';
+    const next = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot006-post-ok-new'));
+    assert.equal(next.ok, true, `确认关闭后容量已归还，新请求可打开：${JSON.stringify(next)}`);
+    assert.equal(openCalls, 2);
+    assert.equal(factories, 2);
+  } finally {
+    await dot005Dispose(h.debugTools);
+  }
+});
+
+test('DOT-006: post-submit cancel with close failure returns outcome unknown, isolated, retains capacity and blocks same target only', async (t) => {
+  const home = await dot006TempHome(t, 'dot006-post-fail-');
+  const { rows, audit } = dot006AuditSink();
+  let openStarted;
+  const openSeen = new Promise((resolve) => { openStarted = resolve; });
+  let factories = 0;
+  const openCounts = new Map();
+  const h = makeHarness({
+    home,
+    audit,
+    sessionBudget: 2,
+    portGroupBudget: 2,
+    enumerator: async () => [dot005Probe(DOT005_MACS[0], { portGroup: 'pg-a' }), dot005Probe(DOT005_MACS[1], { portGroup: 'pg-b' })],
+    adapterFactory: ({ expectedSerial }) => {
+      factories += 1;
+      const isA = expectedSerial === DOT005_MACS[0];
+      return dot005StubAdapter(expectedSerial, {
+        openImpl: ({ mac, signal }) => {
+          openCounts.set(mac, (openCounts.get(mac) ?? 0) + 1);
+          if (isA) return dot006AbortableOpen(mac, signal, openStarted);
+          return Promise.resolve({ ok: true, value: dot005OpenEvidence(mac) });
+        },
+        closeImpl: isA ? () => ({ ok: false, reason: 'close-failed' }) : undefined,
+      });
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const params = dot005OpenParams(DOT005_MACS[0], 'dot006-post-fail');
+    const pending = h.call('debug.session', params, { signal: controller.signal, operationId: 'op-dot006-post-fail' });
+    await openSeen;
+    controller.abort();
+    const result = await pending;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, true, JSON.stringify(result));
+    assert.equal(result.error?.executed, true, JSON.stringify(result));
+    assert.equal(result.outcome, 'unknown', JSON.stringify(result));
+    assert.equal(result.error?.retryable, false, JSON.stringify(result));
+    assert.equal(result.retryable, false, JSON.stringify(result));
+    assert.equal(result.isolated, true, JSON.stringify(result));
+    assert.equal(result.restartRequired, true, JSON.stringify(result));
+    assert.equal(result.cleanup?.attempted, true, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.closed, false, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.ok, false, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.isolated, true, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.reason, 'close-failed', JSON.stringify(result.cleanup));
+    assert.equal(result.error?.details?.cleanup?.reason, 'close-failed', JSON.stringify(result.error));
+    assert.equal(openCounts.get(DOT005_MACS[0]), 1);
+    assert.equal(factories, 1);
+    const stats = h.debugTools.stats();
+    assert.equal(stats.sessions, 0);
+    assert.equal(stats.reservations, 1, '关闭失败/结果不明必须继续保留唯一预占');
+    assert.equal(stats.reservationStates?.unknown, 1);
+    assert.equal(stats.reservationStates?.active, 0);
+    assert.equal(stats.admission?.used, 1, '未知占用继续计入在用容量');
+    const auditRow = dot006OpenAuditRow(rows, 'dot006-post-fail');
+    assert.ok(auditRow !== null, JSON.stringify(rows));
+    assert.equal(auditRow.outcome, 'failed', JSON.stringify(auditRow));
+    assert.equal(auditRow.code, 'cancelled', JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.executed, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupClosed, false, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupReason, 'close-failed', JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.isolated, true, JSON.stringify(auditRow));
+    const ledger = dot006LedgerRow(home, 'dot006-post-fail');
+    assert.ok(ledger !== null, '关闭结果不明必须保留幂等台账');
+    assert.equal(ledger.state, 'unknown', JSON.stringify(ledger));
+    assert.equal(ledger.executed, true, JSON.stringify(ledger));
+    assert.equal(ledger.isolated, true, JSON.stringify(ledger));
+    assert.equal(ledger.cleanup?.closed, false, JSON.stringify(ledger));
+    const replay = await h.call('debug.session', params);
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.executed, true, JSON.stringify(replay));
+    assert.equal(replay.outcome, 'unknown', JSON.stringify(replay));
+    assert.equal(replay.isolated, true, JSON.stringify(replay));
+    assert.equal(openCounts.get(DOT005_MACS[0]), 1, '同 requestId 重放不得再次启动驱动');
+    const sameTarget = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot006-post-fail-new'));
+    assert.equal(sameTarget.ok, false, JSON.stringify(sameTarget));
+    assert.equal(sameTarget.error?.code, 'busy', JSON.stringify(sameTarget));
+    assert.equal(sameTarget.error?.details?.reason, 'resource-unknown', JSON.stringify(sameTarget.error));
+    assert.equal(sameTarget.error?.retryable, false, JSON.stringify(sameTarget.error));
+    assert.equal(openCounts.get(DOT005_MACS[0]), 1, '新请求不得抢占未知资源，也不得启动驱动');
+    assert.equal(factories, 1);
+    const independent = await h.call('debug.session', dot005OpenParams(DOT005_MACS[1], 'dot006-post-fail-independent'));
+    assert.equal(independent.ok, true, `未知占用不得阻塞独立资源：${JSON.stringify(independent)}`);
+    assert.equal(factories, 2);
+    assert.equal(h.debugTools.stats().sessions, 1);
+    assert.equal(h.debugTools.stats().reservations, 2);
+    assert.equal(h.debugTools.stats().reservationStates?.unknown, 1);
+  } finally {
+    await dot005Dispose(h.debugTools);
+  }
+});
+
+test('DOT-006: post-submit cancel with close timeout returns outcome unknown, isolated, timedOut cleanup and retains capacity', async (t) => {
+  const home = await dot006TempHome(t, 'dot006-post-timeout-');
+  const { rows, audit } = dot006AuditSink();
+  let openStarted;
+  const openSeen = new Promise((resolve) => { openStarted = resolve; });
+  let factories = 0;
+  let openCalls = 0;
+  const h = makeHarness({
+    home,
+    audit,
+    closeTimeoutMs: 100,
+    enumerator: async () => [dot005Probe(DOT005_MACS[0])],
+    adapterFactory: ({ expectedSerial }) => {
+      factories += 1;
+      return dot005StubAdapter(expectedSerial, {
+        openImpl: ({ mac, signal }) => {
+          openCalls += 1;
+          return dot006AbortableOpen(mac, signal, openStarted);
+        },
+        closeImpl: () => new Promise(() => {}),
+      });
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const params = dot005OpenParams(DOT005_MACS[0], 'dot006-post-timeout');
+    const pending = h.call('debug.session', params, { signal: controller.signal, operationId: 'op-dot006-post-timeout' });
+    await openSeen;
+    controller.abort();
+    const result = await pending;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, true, JSON.stringify(result));
+    assert.equal(result.outcome, 'unknown', JSON.stringify(result));
+    assert.equal(result.error?.retryable, false, JSON.stringify(result));
+    assert.equal(result.retryable, false, JSON.stringify(result));
+    assert.equal(result.isolated, true, JSON.stringify(result));
+    assert.equal(result.cleanup?.closed, false, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.timedOut, true, JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.reason, 'close-timeout', JSON.stringify(result.cleanup));
+    assert.equal(result.cleanup?.sessionState, 'isolated', JSON.stringify(result.cleanup));
+    assert.equal(result.error?.details?.cleanup?.timedOut, true, JSON.stringify(result.error));
+    assert.equal(openCalls, 1);
+    assert.equal(factories, 1);
+    const stats = h.debugTools.stats();
+    assert.equal(stats.sessions, 0);
+    assert.equal(stats.reservations, 1);
+    assert.equal(stats.reservationStates?.unknown, 1);
+    const auditRow = dot006OpenAuditRow(rows, 'dot006-post-timeout');
+    assert.ok(auditRow !== null, JSON.stringify(rows));
+    assert.equal(auditRow.details?.executed, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupClosed, false, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupTimedOut, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupReason, 'close-timeout', JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.isolated, true, JSON.stringify(auditRow));
+    const ledger = dot006LedgerRow(home, 'dot006-post-timeout');
+    assert.ok(ledger !== null, JSON.stringify(ledger));
+    assert.equal(ledger.state, 'unknown', JSON.stringify(ledger));
+    assert.equal(ledger.executed, true, JSON.stringify(ledger));
+    assert.equal(ledger.isolated, true, JSON.stringify(ledger));
+    assert.equal(ledger.cleanup?.timedOut, true, JSON.stringify(ledger.cleanup));
+    const sameTarget = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot006-post-timeout-new'));
+    assert.equal(sameTarget.ok, false, JSON.stringify(sameTarget));
+    assert.equal(sameTarget.error?.code, 'busy', JSON.stringify(sameTarget));
+    assert.equal(sameTarget.error?.details?.reason, 'resource-unknown', JSON.stringify(sameTarget.error));
+    assert.equal(openCalls, 1, '超时隔离后新请求不得启动驱动');
+    assert.equal(factories, 1);
+  } finally {
+    await dot005Dispose(h.debugTools);
+  }
+});
+
+test('DOT-006: post-submit cancel with late open acknowledgement keeps executed fact, cleans up and prevents replay relaunch', async (t) => {
+  const home = await dot006TempHome(t, 'dot006-late-ack-');
+  const { rows, audit } = dot006AuditSink();
+  let openStarted;
+  const openSeen = new Promise((resolve) => { openStarted = resolve; });
+  let releaseLate;
+  const lateGate = new Promise((resolve) => { releaseLate = resolve; });
+  let factories = 0;
+  let openCalls = 0;
+  const h = makeHarness({
+    home,
+    audit,
+    enumerator: async () => [dot005Probe(DOT005_MACS[0])],
+    adapterFactory: ({ expectedSerial }) => {
+      factories += 1;
+      return dot005StubAdapter(expectedSerial, {
+        openImpl: async ({ mac }) => {
+          openCalls += 1;
+          openStarted();
+          await lateGate;
+          return { ok: true, value: dot005OpenEvidence(mac) };
+        },
+        closeImpl: () => ({ ok: true, value: { closed: true } }),
+      });
+    },
+  });
+  try {
+    const controller = new AbortController();
+    const params = dot005OpenParams(DOT005_MACS[0], 'dot006-late-ack');
+    const pending = h.call('debug.session', params, { signal: controller.signal, operationId: 'op-dot006-late-ack' });
+    await openSeen;
+    controller.abort();
+    await sleep(60);
+    releaseLate();
+    const result = await pending;
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error?.code, 'cancelled', JSON.stringify(result));
+    assert.equal(result.executed, true, '迟到确认仍属于已提交驱动，不得写成未执行');
+    assert.equal(result.outcome, 'cancelled', JSON.stringify(result));
+    assert.equal(result.error?.retryable, false, JSON.stringify(result));
+    assert.equal(result.isolated, false, JSON.stringify(result));
+    assert.equal(result.cleanup?.closed, true, JSON.stringify(result.cleanup));
+    assert.equal(openCalls, 1);
+    assert.equal(factories, 1);
+    assert.equal(h.debugTools.stats().reservations, 0);
+    const auditRow = dot006OpenAuditRow(rows, 'dot006-late-ack');
+    assert.ok(auditRow !== null, JSON.stringify(rows));
+    assert.equal(auditRow.details?.executed, true, JSON.stringify(auditRow));
+    assert.equal(auditRow.details?.cleanupClosed, true, JSON.stringify(auditRow));
+    const ledger = dot006LedgerRow(home, 'dot006-late-ack');
+    assert.ok(ledger !== null, JSON.stringify(ledger));
+    assert.equal(ledger.state, 'unknown', JSON.stringify(ledger));
+    assert.equal(ledger.executed, true, JSON.stringify(ledger));
+    const replay = await h.call('debug.session', params);
+    assert.equal(replay.ok, false, JSON.stringify(replay));
+    assert.equal(replay.executed, true, JSON.stringify(replay));
+    assert.equal(replay.outcome, 'cancelled', JSON.stringify(replay));
+    assert.equal(openCalls, 1, '迟到确认后的同请求重放不得再次启动');
+    assert.equal(factories, 1);
+  } finally {
+    await dot005Dispose(h.debugTools);
+  }
 });

@@ -136,7 +136,11 @@ export const HOST_AUDIT_DETAIL_KEYS = Object.freeze(['rule', 'usage', 'command',
  */
 export const INTERNAL_AUDIT_DETAIL_KEYS = Object.freeze(['deviceId', 'endpointId', 'runId', 'binding']);
 /** v2.0 五工具的审计明细键：只放不透明 id、核号、阶段与原因，不放参数值/数据内容。 */
-export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze(['snapshotId', 'stopId', 'core', 'stage', 'requestId', 'grantId', 'grantResult', 'elfRef', 'resetType', 'operationId']);
+export const DEBUG_AUDIT_DETAIL_KEYS = Object.freeze([
+  'snapshotId', 'stopId', 'core', 'stage', 'requestId', 'grantId', 'grantResult', 'elfRef', 'resetType', 'operationId',
+  'executed', 'driverSubmitted', 'receiptOutcome', 'cleanupStatus', 'cleanupClosed', 'cleanupReason', 'cleanupTimedOut',
+  'isolated', 'restartRequired',
+]);
 
 /**
  * 第二阶段烧录四轴审计明细键：flashId、固件/源 ELF 摘要与四轴结论（不含宿主路径）。
@@ -295,8 +299,8 @@ function sanitizeDetails(details, keys = HOST_AUDIT_DETAIL_KEYS) {
     if (typeof value === 'number' && Number.isFinite(value)) {
       out[key] = value;
     }
-    // 四轴里的 executed 等布尔字段只允许出现在烧录白名单键上；其余键仍只收字符串/数字。
-    if (typeof value === 'boolean' && FLASH_AUDIT_DETAIL_KEYS.includes(key)) {
+    // 四轴里的 executed 等布尔字段只允许出现在烧录/调试白名单键上；其余键仍只收字符串/数字。
+    if (typeof value === 'boolean' && (FLASH_AUDIT_DETAIL_KEYS.includes(key) || DEBUG_AUDIT_DETAIL_KEYS.includes(key))) {
       out[key] = value;
     }
   }

@@ -654,6 +654,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ...textOf(details.grantResult) === null ? {} : { grantResult: textOf(details.grantResult) },
           ...textOf(details.elfRef) === null ? {} : { elfRef: textOf(details.elfRef) },
           ...textOf(details.resetType) === null ? {} : { resetType: textOf(details.resetType) },
+          ...typeof details.executed === 'boolean' ? { executed: details.executed } : {},
+          ...typeof details.driverSubmitted === 'boolean' ? { driverSubmitted: details.driverSubmitted } : {},
+          ...textOf(details.receiptOutcome) === null ? {} : { receiptOutcome: textOf(details.receiptOutcome) },
+          ...textOf(details.cleanupStatus) === null ? {} : { cleanupStatus: textOf(details.cleanupStatus) },
+          ...typeof details.cleanupClosed === 'boolean' ? { cleanupClosed: details.cleanupClosed } : {},
+          ...textOf(details.cleanupReason) === null ? {} : { cleanupReason: textOf(details.cleanupReason) },
+          ...typeof details.cleanupTimedOut === 'boolean' ? { cleanupTimedOut: details.cleanupTimedOut } : {},
+          ...typeof details.isolated === 'boolean' ? { isolated: details.isolated } : {},
+          ...typeof details.restartRequired === 'boolean' ? { restartRequired: details.restartRequired } : {},
           ...textOf(ctx?.operationId) === null ? {} : { operationId: textOf(ctx.operationId) },
         },
       });
@@ -786,6 +795,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         after: textOf(row.after) ?? null,
         captureStatus: textOf(row.captureStatus) ?? null,
         warning: textOf(row.warning) ?? null,
+        executed: typeof row.executed === 'boolean' ? row.executed : null,
+        driverSubmitted: typeof row.driverSubmitted === 'boolean' ? row.driverSubmitted : null,
+        isolated: typeof row.isolated === 'boolean' ? row.isolated : null,
+        restartRequired: typeof row.restartRequired === 'boolean' ? row.restartRequired : null,
+        cleanup: isPlainObject(row.cleanup) ? row.cleanup : null,
         createdAt: Number.isInteger(row.createdAt) ? row.createdAt : now(),
         reconciledAt: Number.isInteger(row.reconciledAt) ? row.reconciledAt : now(),
         reconcileReason: textOf(row.reconcileReason)
@@ -803,11 +817,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function reconcileLedgerEntry(entry, id) {
+    const cleanup = isPlainObject(entry.cleanup) ? entry.cleanup : null;
+    const isolated = entry.isolated === true || (cleanup !== null && cleanup.ok === false);
     return debugEnvelopeError('state_unknown', `请求 ${id} 在进程重启/上一实例中未确认，需先对账，不自动重放`, {
       stage: 'operation',
-      executed: true,
+      executed: entry.executed === false ? false : true,
       retryable: false,
       reference: entry.reference ?? entry.operationId ?? null,
+      ...cleanup !== null ? { cleanup } : {},
+      ...isolated ? { isolated: true, restartRequired: true } : {},
+      ...cleanup !== null && typeof entry.outcome === 'string' ? { outcome: entry.outcome } : {},
       details: {
         reason: 'operation-reconciliation-required',
         requestId: id,
@@ -819,6 +838,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         recordedReason: entry.reason ?? null,
         reconcileReason: entry.reconcileReason ?? 'unknown-operation',
         action: entry.action ?? null,
+        ...entry.executed === undefined || entry.executed === null ? {} : { executed: entry.executed },
+        ...entry.driverSubmitted === undefined || entry.driverSubmitted === null ? {} : { driverSubmitted: entry.driverSubmitted },
+        ...entry.isolated === undefined || entry.isolated === null ? {} : { isolated: entry.isolated },
+        ...entry.restartRequired === undefined || entry.restartRequired === null ? {} : { restartRequired: entry.restartRequired },
+        ...cleanup === null ? {} : { cleanup },
         ...entry.restore == null ? {} : { restore: entry.restore },
         ...entry.after == null ? {} : { after: entry.after },
         ...entry.captureStatus == null ? {} : { captureStatus: entry.captureStatus },
@@ -860,6 +884,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const error = isPlainObject(result?.error) ? result.error : null;
     const details = isPlainObject(error?.details) ? error.details : {};
     const value = isPlainObject(result?.value) ? result.value : {};
+    const cleanup = isPlainObject(result?.cleanup) ? result.cleanup
+      : (isPlainObject(details.cleanup) ? details.cleanup : null);
     const restore = restoreStateOf(result, details, value);
     const rawAfter = typeof details.after === 'string' ? details.after
       : typeof result?.after === 'string' ? result.after
@@ -880,6 +906,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const reason = typeof details.reason === 'string' ? details.reason : null;
     const reference = textOf(error?.reference) ?? textOf(result?.reference)
       ?? textOf(result?.operationId) ?? textOf(details.operationId) ?? null;
+    const executed = error?.executed === true || result?.executed === true;
+    const driverSubmitted = details.driverSubmitted === true || result?.driverSubmitted === true
+      || (executed && result?.driverSubmitted !== false);
+    const isolated = result?.isolated === true || details.isolated === true
+      || (cleanup !== null && cleanup.ok === false);
+    const restartRequired = result?.restartRequired === true || details.restartRequired === true || isolated;
+    // 提交前取消且确认无副作用：不启动过驱动/不触碰硬件，不是待对账的未知副作用。
+    const preSubmitNoSideEffect = result?.ok !== true && executed === false && driverSubmitted === false
+      && (cleanup?.noSideEffect === true
+        || (result?.driverSubmitted === false && details.receiptOutcome === 'not-executed'));
+    const metadata = { executed, driverSubmitted, isolated, restartRequired, cleanup };
     if (result?.ok === true) {
       if (!uncertain) return { retain: false };
       return {
@@ -893,15 +930,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         after,
         captureStatus,
         warning,
+        ...metadata,
       };
     }
-    const executed = error?.executed === true;
+    if (preSubmitNoSideEffect) return { retain: false };
     const uncertainCode = code !== null && UNCERTAIN_OUTCOME_CODES.has(code);
     if (!uncertain && !executed && !uncertainCode) return { retain: false };
     let outcome;
     if (partial) outcome = 'partial';
     else if (reason === 'operation-threw' || reason === 'adapter-threw') outcome = 'exception';
     else if (restoreFailed) outcome = 'restore_failed';
+    else if (cleanup !== null && cleanup.ok === false) outcome = 'unknown';
     else if (code === 'timeout') outcome = 'timeout';
     else if (code === 'cancelled') outcome = 'cancelled';
     else if (code === 'disconnected') outcome = 'disconnected';
@@ -917,6 +956,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       after,
       captureStatus,
       warning,
+      ...metadata,
     };
   }
 
@@ -999,6 +1039,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       instanceId, pid: process.pid, state: 'running',
       outcome: 'in-flight', code: null, reason: null, reference: operationId ?? null,
       restore: null, after: null, captureStatus: null, warning: null,
+      executed: null, driverSubmitted: null, isolated: null, restartRequired: null, cleanup: null,
       createdAt: now(), reconciledAt: null, reconcileReason: null,
     };
     ledgerEntries.set(key, stored);
@@ -1051,6 +1092,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         after: outcome.after ?? null,
         captureStatus: outcome.captureStatus ?? null,
         warning: outcome.warning ?? null,
+        executed: outcome.executed ?? null,
+        driverSubmitted: outcome.driverSubmitted ?? null,
+        isolated: outcome.isolated ?? null,
+        restartRequired: outcome.restartRequired ?? null,
+        cleanup: outcome.cleanup ?? null,
         reconciledAt: null,
         reconcileReason: null,
       });
@@ -2332,29 +2378,250 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     reservation.activatedAt = now();
   }
 
-  // 启动失败回收：只有硬件关闭确认成功才归还预占；关闭失败/隔离/结果不明时保留占用。
+  // 提交前确认无副作用：没有构造适配器/调用 open，取消可如实报 not-executed。
+  function preSubmitCleanupSummary() {
+    return {
+      attempted: false,
+      closed: true,
+      ok: true,
+      isolated: false,
+      timedOut: false,
+      reason: null,
+      noSideEffect: true,
+      sessionState: null,
+    };
+  }
+
+  // 提交后清理结果独立成账：done 时汇报真实执行事实，不能覆盖为一个布尔值。
+  function cleanupSummaryOf(session, closed) {
+    const ok = closed?.ok === true;
+    const reason = ok
+      ? null
+      : (textOf(closed?.reason) ?? textOf(closed?.error?.code) ?? textOf(closed?.error?.message) ?? 'close-failed');
+    return {
+      attempted: true,
+      closed: ok,
+      ok,
+      isolated: !ok,
+      timedOut: !ok && reason === 'close-timeout',
+      reason,
+      noSideEffect: false,
+      sessionState: typeof session?.state === 'string' ? session.state : null,
+    };
+  }
+
+  // 启动失败回收：只有硬件关闭确认成功才归还预占；关闭失败/隔离/结果不明时保留占用，
+  // 并把清理结论原样返回给调用方（不能丢弃 close 失败后继续报未执行/可重试）。
   async function closeFailedOpen(session, reservation, reason) {
     let closed = null;
     try {
       closed = await session.close({ reason });
     } catch (error) {
-      closed = { ok: false, closed: false, reason: error?.message ?? 'close-threw' };
+      closed = { ok: false, closed: false, isolated: true, reason: error?.message ?? 'close-threw' };
     }
-    if (closed?.ok === true) releaseReservation(reservation, `open-failed:${reason}`);
-    else retainReservation(reservation, `open-failed:${reason}:${closed?.reason ?? 'close-not-ok'}`);
-    return closed;
+    const cleanup = cleanupSummaryOf(session, closed);
+    if (cleanup.ok === true) {
+      releaseReservation(reservation, `open-failed:${reason}`);
+    } else {
+      retainReservation(reservation, `open-failed:${reason}:${cleanup.reason ?? 'close-not-ok'}`);
+      if (reservation !== null && reservation !== undefined) {
+        reservation.isolated = true;
+        reservation.cleanup = cleanup;
+      }
+    }
+    return cleanup;
   }
 
   function openCancellationRequested(ctx) {
     return ctx?.cancelRequested?.() === true || ctx?.signal?.aborted === true;
   }
 
-  function cancelledOpenFailure(stage = 'preflight') {
+  function cancelledOpenFailure(stage = 'preflight', cleanup = preSubmitCleanupSummary()) {
     return debugEnvelopeError('cancelled', '调试会话打开被调用方取消', {
       stage,
       executed: false,
       retryable: true,
-      details: { reason: 'caller-cancelled' },
+      outcome: 'not-executed',
+      driverSubmitted: false,
+      isolated: false,
+      restartRequired: false,
+      cleanup,
+      details: {
+        reason: 'caller-cancelled',
+        stage,
+        executed: false,
+        driverSubmitted: false,
+        receiptOutcome: 'not-executed',
+        cleanup,
+      },
+    });
+  }
+
+  function recordPreSubmitCancelled(ctx, params, target, stage = 'preflight') {
+    const cleanup = preSubmitCleanupSummary();
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'cancelled', {
+      reason: 'caller-cancelled',
+      stage,
+      requestId: params.requestId,
+      deviceId: target?.deviceId,
+      executed: false,
+      driverSubmitted: false,
+      receiptOutcome: 'not-executed',
+      cleanupStatus: 'no-side-effect',
+      cleanupClosed: true,
+      cleanupReason: null,
+      cleanupTimedOut: false,
+      isolated: false,
+      restartRequired: false,
+    });
+    return cancelledOpenFailure(stage, cleanup);
+  }
+
+  // 驱动 open 已实际提交后的取消：执行事实恒为 true，是否 unknown/隔离由清理结果决定。
+  function postSubmitCancelledResult(cleanup, stage = 'connect') {
+    const closed = cleanup?.ok === true;
+    const isolated = !closed;
+    const envelope = debugEnvelopeError(closed ? 'cancelled' : 'state_unknown', closed
+      ? '调试会话打开在驱动提交后被调用方取消，清理已确认'
+      : '调试会话打开在驱动提交后被调用方取消，清理未确认，资源已隔离', {
+      stage,
+      executed: true,
+      retryable: false,
+      outcome: closed ? 'cancelled' : 'unknown',
+      next: closed
+        ? 'the submitted open was cancelled and cleaned up; use a new requestId for a new session'
+        : nextOf('state_unknown'),
+      driverSubmitted: true,
+      isolated,
+      restartRequired: isolated,
+      cleanup,
+      details: {
+        reason: 'caller-cancelled',
+        stage,
+        executed: true,
+        driverSubmitted: true,
+        receiptOutcome: closed ? 'cancelled' : 'unknown',
+        cleanup,
+        cleanupStatus: cleanup?.timedOut ? 'timed-out' : (closed ? 'closed' : 'failed'),
+        cleanupClosed: closed,
+        cleanupReason: cleanup?.reason ?? null,
+        cleanupTimedOut: cleanup?.timedOut === true,
+        isolated,
+        restartRequired: isolated,
+      },
+    });
+    return { ...envelope, retryable: false };
+  }
+
+  function recordPostSubmitCancelled(ctx, params, target, stage, cleanup) {
+    const closed = cleanup?.ok === true;
+    const isolated = !closed;
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'cancelled', {
+      reason: 'caller-cancelled',
+      stage,
+      requestId: params.requestId,
+      deviceId: target?.deviceId,
+      executed: true,
+      driverSubmitted: true,
+      receiptOutcome: closed ? 'cancelled' : 'unknown',
+      cleanupStatus: cleanup?.timedOut ? 'timed-out' : (closed ? 'closed' : 'failed'),
+      cleanupClosed: closed,
+      cleanupReason: cleanup?.reason ?? null,
+      cleanupTimedOut: cleanup?.timedOut === true,
+      isolated,
+      restartRequired: isolated,
+    });
+  }
+
+  function submittedCleanupUnknownFailure(stage, cleanup, causeDetails = {}) {
+    const envelope = debugEnvelopeError('state_unknown', '驱动已提交但清理未确认，资源继续占用并隔离', {
+      stage,
+      executed: true,
+      retryable: false,
+      outcome: 'unknown',
+      next: nextOf('state_unknown'),
+      driverSubmitted: true,
+      isolated: true,
+      restartRequired: true,
+      cleanup,
+      details: {
+        ...causeDetails,
+        reason: causeDetails.reason ?? 'open-cleanup-unconfirmed',
+        cleanupReason: cleanup?.reason ?? null,
+        driverSubmitted: true,
+        receiptOutcome: 'unknown',
+        cleanup,
+        cleanupStatus: cleanup?.timedOut ? 'timed-out' : 'failed',
+        cleanupClosed: false,
+        cleanupTimedOut: cleanup?.timedOut === true,
+        isolated: true,
+        restartRequired: true,
+      },
+    });
+    return { ...envelope, retryable: false };
+  }
+
+  // 非取消的提交后失败：清理确认成功时保留原业务错误但标记 executed=true；
+  // 清理失败/超时/结果不明时统一升级为 unknown + 隔离（不可自动重试）。
+  function adaptSubmittedOpenFailure(result, cleanup, stage, causeDetails = {}) {
+    if (cleanup?.ok !== true) {
+      return submittedCleanupUnknownFailure(stage, cleanup, {
+        ...(isPlainObject(result?.error?.details) ? result.error.details : {}),
+        ...causeDetails,
+      });
+    }
+    const base = isPlainObject(result) ? result : {};
+    const baseError = isPlainObject(base.error) ? base.error : {};
+    const cancelled = baseError.code === 'cancelled';
+    const outcome = typeof base.outcome === 'string' && base.outcome !== 'not-executed'
+      ? base.outcome
+      : (cancelled ? 'cancelled' : 'failed');
+    return {
+      ...base,
+      executed: true,
+      outcome,
+      driverSubmitted: true,
+      isolated: false,
+      restartRequired: false,
+      cleanup,
+      ...cancelled ? { retryable: false } : {},
+      error: {
+        ...baseError,
+        executed: true,
+        ...cancelled ? { retryable: false } : {},
+        details: {
+          ...(isPlainObject(baseError.details) ? baseError.details : {}),
+          driverSubmitted: true,
+          receiptOutcome: cancelled ? 'cancelled' : (outcome === 'unknown' ? 'unknown' : 'failed'),
+          cleanup,
+          cleanupStatus: 'closed',
+          cleanupClosed: true,
+          cleanupReason: null,
+          cleanupTimedOut: false,
+          isolated: false,
+          restartRequired: false,
+          ...causeDetails,
+        },
+      },
+    };
+  }
+
+  function recordSubmittedOpenFailure(ctx, params, target, stage, result, cleanup) {
+    const closed = cleanup?.ok === true;
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', result?.error?.code ?? 'state_unknown', {
+      reason: result?.error?.details?.reason ?? 'open-failed',
+      stage,
+      requestId: params.requestId,
+      deviceId: target?.deviceId,
+      executed: true,
+      driverSubmitted: true,
+      receiptOutcome: closed ? (result?.outcome === 'cancelled' ? 'cancelled' : 'failed') : 'unknown',
+      cleanupStatus: cleanup?.timedOut ? 'timed-out' : (closed ? 'closed' : 'failed'),
+      cleanupClosed: closed,
+      cleanupReason: cleanup?.reason ?? null,
+      cleanupTimedOut: cleanup?.timedOut === true,
+      isolated: !closed,
+      restartRequired: !closed,
     });
   }
 
@@ -2383,7 +2650,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
     }
-    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
+    if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     // 启动前同步原子预占唯一资源（目标/探针/端口组）与 Host 资源预算名额：
     // 活跃与在途按唯一预占去重，同资源第二个 open（含并发）在 spawn 前拒绝。
     const initialKeys = resourceKeysOf({ deviceId: target.deviceId, probeRef: textOf(params.probeRef) });
@@ -2392,7 +2659,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const reservation = admitted.reservation;
     if (openCancellationRequested(ctx)) {
       releaseReservation(reservation, 'cancelled-before-open');
-      return cancelledOpenFailure('preflight');
+      return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     }
     try {
       return await openSessionReserved(ctx, params, scope, target, reservation);
@@ -2407,7 +2674,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       action: 'connect', deviceId: target.deviceId, impact: 'control',
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
-    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
+    if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     const probeBinding = await resolveProbeBinding(ctx, params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
@@ -2417,7 +2684,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return probeBinding.failure;
     }
-    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
+    if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     const probe = probeBinding.binding;
     // 枚举解析后拿到真实探针 serial/locator/portGroup，再按完整物理资源键二次核验互斥，
     // 并把这些键并入本预占（同一预占只计一次名额）。
@@ -2446,7 +2713,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
     const auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
-    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
+    if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
     if (params.elfRef !== undefined) {
@@ -2488,7 +2755,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
       }
     }
-    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
+    if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     const operationId = textOf(ctx?.operationId);
     let adapter;
     const toolPath = textOf(env?.SKYLIGHT_OPENOCD_PATH);
@@ -2573,78 +2840,84 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       ctx?.signal?.removeEventListener?.('abort', onOuterAbort);
     }
     if (openCancellationRequested(ctx) || openAbort.signal.aborted) {
-      await closeFailedOpen(session, reservation, 'open-cancelled');
-      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'cancelled', {
-        reason: 'caller-cancelled',
-        stage: 'connect',
-        requestId: params.requestId,
-      });
-      return cancelledOpenFailure('connect');
+      const cleanup = await closeFailedOpen(session, reservation, 'open-cancelled');
+      recordPostSubmitCancelled(ctx, params, target, 'connect', cleanup);
+      return postSubmitCancelledResult(cleanup, 'connect');
     }
     if (opened?.ok !== true) {
-      await closeFailedOpen(session, reservation, 'open-failed');
+      const cleanup = await closeFailedOpen(session, reservation, 'open-failed');
       const mapped = mapFailure(opened, { stage: 'connect', executed: true, reference: operationId });
-      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', mapped.error.code, {
-        reason: 'open-failed',
-        stage: 'connect',
-        requestId: params.requestId,
-      });
-      return mapped;
+      // 保留适配器映射出的具体 reason（probe-not-found/tool-crashed/...），仅补充清理与提交事实。
+      const failed = adaptSubmittedOpenFailure(mapped, cleanup, 'connect');
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     const evidence = opened.value ?? {};
     const mac = textOf(evidence.mac);
     const deviceId = mac === null ? null : `esp32s3:${mac.toUpperCase()}`;
     if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
-      await closeFailedOpen(session, reservation, 'evidence-invalid');
-      return debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
+      const cleanup = await closeFailedOpen(session, reservation, 'evidence-invalid');
+      const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
         stage: 'connect',
         executed: true,
         details: { reason: 'open-evidence-invalid' },
-      });
+      }), cleanup, 'connect', { reason: 'open-evidence-invalid' });
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     const expectedDevice = target.deviceId;
     if (expectedDevice !== deviceId || mac.toUpperCase() !== probe.mac) {
-      await closeFailedOpen(session, reservation, 'device-mismatch');
-      return debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
+      const cleanup = await closeFailedOpen(session, reservation, 'device-mismatch');
+      const mismatchReason = mac.toUpperCase() === probe.mac ? 'device-mismatch' : 'probe-serial-mismatch';
+      const failed = adaptSubmittedOpenFailure(debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
         details: {
-          reason: mac.toUpperCase() === probe.mac ? 'device-mismatch' : 'probe-serial-mismatch',
+          reason: mismatchReason,
           expected: expectedDevice, actual: deviceId, expectedSerial: probe.mac, actualSerial: mac,
         },
-      });
+      }), cleanup, 'connect', { reason: mismatchReason });
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     let registered;
     try {
       registered = registerDevice(scope, evidence, deviceId);
     } catch (error) {
-      await closeFailedOpen(session, reservation, 'register-failed');
-      return debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
+      const cleanup = await closeFailedOpen(session, reservation, 'register-failed');
+      const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'device-register-failed' },
-      });
+      }), cleanup, 'connect', { reason: 'device-register-failed' });
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     if (registered.failure !== undefined) {
-      await closeFailedOpen(session, reservation, 'binding-failed');
-      return registered.failure;
+      const cleanup = await closeFailedOpen(session, reservation, 'binding-failed');
+      const failed = adaptSubmittedOpenFailure(registered.failure, cleanup, 'connect');
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     let run;
     try {
       run = devices.createRun({ scope, deviceId, bootEpoch: 0, startedAt: now(), now: now() });
     } catch (error) {
-      await closeFailedOpen(session, reservation, 'run-create-failed');
-      return debugEnvelopeError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
+      const cleanup = await closeFailedOpen(session, reservation, 'run-create-failed');
+      const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'run-create-failed' },
-      });
+      }), cleanup, 'connect', { reason: 'run-create-failed' });
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     const generation = nextGeneration(scope.projectKey, deviceId);
     const sessionId = session.sessionId;
     if (openCancellationRequested(ctx)) {
-      await closeFailedOpen(session, reservation, 'open-cancelled');
-      return cancelledOpenFailure('connect');
+      const cleanup = await closeFailedOpen(session, reservation, 'open-cancelled');
+      recordPostSubmitCancelled(ctx, params, target, 'connect', cleanup);
+      return postSubmitCancelledResult(cleanup, 'connect');
     }
     const record = {
       reservationId: reservation.id,
@@ -2717,14 +2990,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
     const channelRegistration = registerDebugChannel(record);
     if (!channelRegistration.ok) {
-      await closeFailedOpen(session, reservation, 'registry-rejected');
+      const cleanup = await closeFailedOpen(session, reservation, 'registry-rejected');
       completeRunSafe(record, 'failed');
-      return debugEnvelopeError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
+      const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
         stage: 'connect',
         executed: true,
         details: { reason: 'channel-registration-rejected', sessionId, generation },
         next: 'check the shared DevSession/Channel registry for an identity conflict',
-      });
+      }), cleanup, 'connect', { reason: 'channel-registration-rejected', sessionId, generation });
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
     }
     // G4：open 操作在登记成功后才拿到 devSessionId/channelId/generation/runId，回填 Operation 投影。
     if (typeof ctx?.recordBinding === 'function') {
