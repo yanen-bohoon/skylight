@@ -28,6 +28,7 @@ import {
   resolveWindowsProbePlan,
 } from '../host/debug-probe-pnp.js';
 import { PhysicalPortLock, physicalPortResourceKeys } from '../host/physical-port-lock.js';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { actionHarness } from './action-harness.mjs';
 
 const FIXTURE_PATH = fileURLToPath(new URL('./fixtures/windows-pnp-probe.json', import.meta.url));
@@ -37,6 +38,7 @@ const FIXTURE_PORTS = JSON.parse(fixture.serialPortListRaw);
 const FIXTURE_RECORDS = parseWindowsPnpJson(fixture.pnpQueryStdout);
 const MAC = fixture.mac;
 const PROJECT = 'project-a';
+const PROJECT_B = 'project-b';
 const T0 = 1_760_000_000_000;
 const SERIAL_INTERFACE_ID = 'USB\\VID_303A&PID_1001&MI_00\\7&1B84EADD&0&0000';
 const JTAG_INTERFACE_ID = 'USB\\VID_303A&PID_1001&MI_02\\7&1B84EADD&0&0002';
@@ -126,6 +128,7 @@ function makeHarness(t, {
   pnpQueryTimeoutMs = null,
   env = null,
   physicalPortLock = null,
+  controlAuthorizer = null,
 } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'skylight-win-pnp-'));
   const devices = createDeviceService({ now: () => T0 });
@@ -182,17 +185,22 @@ function makeHarness(t, {
     await debugTools.dispose().catch(() => {});
     rmSync(home, { recursive: true, force: true });
   });
-  const harness = actionHarness({ services: { devices, debugTools }, now: () => T0 });
+  const harness = actionHarness({
+    services: { devices, debugTools },
+    now: () => T0,
+    ...(controlAuthorizer === null ? {} : { controlAuthorizer }),
+  });
   const token = harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
-  const call = (action, params = {}) => harness.dispatcher.dispatchDebug(
+  const callFor = (callToken, projectKey, action, params = {}) => harness.dispatcher.dispatchDebug(
     {
       action,
-      params: { projectKey: PROJECT, ...withDevSessionId(params) },
+      params: { projectKey, ...withDevSessionId(params) },
       client: { kind: 'mcp', pid: 1 },
     },
-    { token },
+    { token: callToken },
   );
-  return { debugTools, pnpCalls, created, call, harness };
+  const call = (action, params = {}) => callFor(token, PROJECT, action, params);
+  return { debugTools, pnpCalls, created, call, callFor, harness, token };
 }
 
 test('Windows PnP: sanitized COM20 fixture resolves unique composite parent MAC and opens with adapter serial', async (t) => {
@@ -258,8 +266,8 @@ test('Windows PnP: identity incomplete returns structured error and zero device 
   assert.equal(missing.value.enumeration.errors.length, 1);
   assert.equal(missing.value.enumeration.errors[0].code, 'probe-identity-incomplete');
   assert.equal(missing.value.enumeration.errors[0].reason, 'pnp-interface-id-missing');
-  assert.equal(missing.value.enumeration.errors[0].path, 'COM20');
-  assert.equal(missing.value.enumeration.errors[0].interfaceInstanceId, null);
+  assert.deepEqual(Object.keys(missing.value.enumeration.errors[0]).sort(), ['code', 'reason']);
+  assert.equal(JSON.stringify(missing).includes('COM20'), false, '未知身份错误候选不得回显定位器');
   assert.equal(missingInterface.pnpCalls.length, 0);
   const openMissing = await missingInterface.call('debug.session', {
     action: 'open',
@@ -272,6 +280,8 @@ test('Windows PnP: identity incomplete returns structured error and zero device 
   assert.equal(openMissing.error.code, 'permission_denied');
   assert.equal(openMissing.error.details.reason, 'probe-ref-not-found');
   assert.equal(openMissing.error.details.enumerationErrors[0].reason, 'pnp-interface-id-missing');
+  assert.deepEqual(Object.keys(openMissing.error.details.enumerationErrors[0]).sort(), ['code', 'reason']);
+  assert.equal(JSON.stringify(openMissing).includes('COM20'), false, 'open 未命中不得回显未确认候选定位器');
   assert.equal(missingInterface.created.length, 0);
 
   const badParentMac = makeHarness(t, {
@@ -683,7 +693,14 @@ test('Windows PnP service: timeout config override rejects with structured error
   assert.equal(error.stage, 'windows-pnp-query');
   assert.equal(error.retryable, true);
   assert.match(error.stageDescription ?? '', /Get-PnpDeviceProperty/);
-  assert.match(error.message, /25/);
+  assert.deepEqual(
+    Object.keys(error).sort(),
+    ['code', 'reason', 'retryable', 'stage', 'stageDescription', 'timeoutMs'],
+    '超时错误脱敏后仍保留结构化诊断字段',
+  );
+  assert.equal(Object.hasOwn(error, 'path'), false);
+  assert.equal(Object.hasOwn(error, 'interfaceInstanceId'), false);
+  assert.equal(JSON.stringify(probes).includes('COM20'), false, '超时脱敏不得回显候选定位器');
   assert.equal(seenTimeout, 25, '配置预算应透传给可注入查询入口');
   assert.equal(harness.created.length, 0, '超预算零适配器');
   assertCleanReservation(harness.debugTools, '超预算探针枚举');
@@ -692,8 +709,17 @@ test('Windows PnP service: timeout config override rejects with structured error
   assert.equal(open.ok, false, JSON.stringify(open));
   assert.equal(open.error.code, 'permission_denied');
   assert.equal(open.error.details?.reason, 'probe-ref-not-found');
-  assert.equal(open.error.details?.enumerationErrors?.[0]?.reason, 'pnp-query-timeout');
-  assert.equal(open.error.details?.enumerationErrors?.[0]?.timeoutMs, 25);
+  const openTimeoutError = open.error.details?.enumerationErrors?.[0];
+  assert.equal(openTimeoutError?.reason, 'pnp-query-timeout');
+  assert.equal(openTimeoutError?.timeoutMs, 25);
+  assert.equal(openTimeoutError?.stage, 'windows-pnp-query');
+  assert.equal(openTimeoutError?.retryable, true);
+  assert.deepEqual(
+    Object.keys(openTimeoutError ?? {}).sort(),
+    ['code', 'reason', 'retryable', 'stage', 'stageDescription', 'timeoutMs'],
+    'open 未命中脱敏后仍保留超时诊断字段',
+  );
+  assert.equal(JSON.stringify(open).includes('COM20'), false, 'open 超时不得回显候选定位器');
   assert.equal(harness.created.length, 0, '超预算 open 零适配器');
   assertCleanReservation(harness.debugTools, '超预算 open');
 });
@@ -1524,4 +1550,341 @@ test('Windows PnP: mixed port alias spellings share one conflict equivalence cla
   });
   assert.equal(independentClose.ok, true, JSON.stringify(independentClose));
   assertCleanReservation(independentHarness.debugTools, 'independent alias closed');
+});
+
+const projectDeviceAuthorizer = (allowByProject) => {
+  const base = createControlAuthorizer({ now: () => T0 });
+  return {
+    authorize(request) {
+      const allowed = allowByProject[request?.scope?.projectKey];
+      if (!(allowed instanceof Set) || !allowed.has(request?.deviceId)) {
+        return { ok: false, reason: 'grant-action-mismatch' };
+      }
+      return base.authorize(request);
+    },
+    revoke: (...args) => base.revoke(...args),
+    isRevoked: (...args) => base.isRevoked(...args),
+    isExpired: (...args) => base.isExpired(...args),
+    stats: () => base.stats(),
+    canRegisterOwnedHalt: (...args) => base.canRegisterOwnedHalt(...args),
+    registerOwnedHalt: (...args) => base.registerOwnedHalt(...args),
+    hasOwnedHalt: (...args) => base.hasOwnedHalt(...args),
+    releaseOwnedHalt: (...args) => base.releaseOwnedHalt(...args),
+  };
+};
+
+test('ADV-001: error candidates redact COM/PnP locators per project while authorized targets keep details', async (t) => {
+  const macB = 'AA:BB:CC:DD:EE:02';
+  const errorMacB = 'AA:BB:CC:DD:EE:03';
+  const interfaceB = 'USB\\VID_303A&PID_1001&MI_00\\7&2B84EADD&0&0000';
+  const jtagB = 'USB\\VID_303A&PID_1001&MI_02\\7&2B84EADD&0&0002';
+  const errorFragment = '7&5B84EADD&0&0000';
+  const errorInterfaceB = `USB\\VID_303A&PID_1001&MI_00\\${errorFragment}`;
+  const errorJtagB = 'USB\\VID_303A&PID_1001&MI_02\\7&5B84EADD&0&0002';
+  const unknownFragment = '7&6B84EADD&0&0000';
+  const portB = makePort({
+    path: 'COM21',
+    serialNumber: '7&2B84EADD&0&0000',
+    pnpId: interfaceB,
+    friendlyName: 'USB 串行设备 (COM21)',
+  });
+  const errorPortB = makePort({
+    path: 'COM22',
+    serialNumber: errorFragment,
+    pnpId: errorInterfaceB,
+    friendlyName: 'USB 串行设备 (COM22)',
+  });
+  const unknownPort = makePort({
+    path: 'COM23',
+    serialNumber: unknownFragment,
+    pnpId: undefined,
+    friendlyName: 'USB 串行设备 (COM23)',
+  });
+  const recordB = makeRecord({
+    interfaceId: interfaceB,
+    serialInterfaceId: interfaceB,
+    jtagInterfaceId: jtagB,
+    parentMac: macB,
+  });
+  const errorRecordB = makeRecord({
+    interfaceId: errorInterfaceB,
+    serialInterfaceId: errorInterfaceB,
+    jtagInterfaceId: errorJtagB,
+    parentMac: errorMacB,
+    busRelations: [errorInterfaceB],
+  });
+  const authorizer = projectDeviceAuthorizer({
+    [PROJECT]: new Set([`esp32s3:${MAC}`]),
+    [PROJECT_B]: new Set([`esp32s3:${macB}`, `esp32s3:${errorMacB}`]),
+  });
+  const harness = makeHarness(t, {
+    ports: [makePort(), portB, errorPortB, unknownPort],
+    pnpQuery: async () => [clone(FIXTURE_RECORDS[0]), recordB, errorRecordB],
+    controlAuthorizer: authorizer,
+  });
+  const tokenB = harness.harness.clients.register({ kind: 'mcp', projectKey: PROJECT_B }).token;
+  const secretsOfA = [MAC, PARENT_ID, SERIAL_INTERFACE_ID, 'COM20'];
+  const secretsOfB = [macB, `USB\\VID_303A&PID_1001\\${macB}`, interfaceB, jtagB, 'COM21'];
+  const errorSecrets = ['COM22', errorInterfaceB, errorJtagB, errorFragment, 'COM23', unknownFragment, errorMacB];
+
+  const probesA = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probesA.ok, true, JSON.stringify(probesA));
+  assert.equal(probesA.value.probes.length, 1);
+  assert.equal(probesA.value.probes[0].probeRef, 'usb-serial:COM20');
+  assert.equal(probesA.value.probes[0].mac, MAC);
+  assert.equal(probesA.value.probes[0].pnpId, SERIAL_INTERFACE_ID);
+  assert.equal(probesA.value.probes[0].parentPnpId, PARENT_ID);
+  assert.equal(probesA.value.enumeration.matched, 2);
+  assert.equal(probesA.value.enumeration.authorized, 1);
+  assert.equal(probesA.value.enumeration.unauthorized, 1);
+  assert.equal(probesA.value.enumeration.unrecognized, 2);
+  assert.deepEqual(probesA.value.enumeration.unauthorizedProbes, []);
+  assert.equal(probesA.value.enumeration.errors.length, 2);
+  for (const entry of probesA.value.enumeration.errors) {
+    assert.deepEqual(Object.keys(entry).sort(), ['code', 'reason']);
+  }
+  const bodyA = JSON.stringify(probesA);
+  for (const secret of [...secretsOfB, ...errorSecrets]) {
+    assert.equal(bodyA.includes(secret), false, `project-a probes 不得泄露 ${secret}`);
+  }
+
+  const probesB = await harness.callFor(tokenB, PROJECT_B, 'debug.session', { action: 'probes' });
+  assert.equal(probesB.ok, true, JSON.stringify(probesB));
+  assert.equal(probesB.value.probes.length, 1);
+  assert.equal(probesB.value.probes[0].probeRef, 'usb-serial:COM21');
+  assert.equal(probesB.value.probes[0].mac, macB);
+  assert.equal(probesB.value.probes[0].pnpId, interfaceB);
+  assert.equal(probesB.value.enumeration.matched, 2);
+  assert.equal(probesB.value.enumeration.authorized, 1);
+  assert.equal(probesB.value.enumeration.unauthorized, 1);
+  assert.equal(probesB.value.enumeration.unrecognized, 2);
+  assert.deepEqual(probesB.value.enumeration.unauthorizedProbes, []);
+  assert.equal(probesB.value.enumeration.errors.length, 2);
+  const ownedErrorB = probesB.value.enumeration.errors.find((entry) => entry.reason === 'jtag-interface-missing');
+  assert.ok(ownedErrorB, JSON.stringify(probesB.value.enumeration.errors));
+  assert.equal(ownedErrorB.code, 'probe-interface-missing');
+  assert.equal(ownedErrorB.path, 'COM22', '本项目已授权目标保留必要定位明细');
+  assert.equal(ownedErrorB.interfaceInstanceId, errorInterfaceB);
+  const unknownErrorB = probesB.value.enumeration.errors.find((entry) => entry.reason === 'pnp-interface-id-missing');
+  assert.deepEqual(unknownErrorB, { code: 'probe-identity-incomplete', reason: 'pnp-interface-id-missing' });
+  const bodyB = JSON.stringify(probesB);
+  for (const secret of [...secretsOfA, 'COM23', unknownFragment]) {
+    assert.equal(bodyB.includes(secret), false, `project-b probes 不得泄露 ${secret}`);
+  }
+
+  for (const [label, probeRef, forbidden] of [
+    ['foreign-valid', 'usb-serial:COM21', [...secretsOfB, ...errorSecrets]],
+    ['foreign-error', 'usb-serial:COM22', [...errorSecrets, interfaceB, jtagB, 'COM21']],
+    ['unknown-identity', 'usb-serial:COM23', [...errorSecrets, interfaceB, 'COM21']],
+  ]) {
+    const miss = await harness.call('debug.session', openParams(`adv-001-open-${label}`, {
+      deviceRef: `esp32s3:${MAC}`,
+      probeRef,
+    }));
+    assert.equal(miss.ok, false, `${label}: ${JSON.stringify(miss)}`);
+    assert.equal(miss.error.code, 'permission_denied', label);
+    assert.equal(miss.error.details?.reason, 'probe-ref-not-found', `${label}: ${JSON.stringify(miss.error)}`);
+    assert.equal(miss.error.details?.enumerated, 1, label);
+    assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false, `${label}: 不得回显 probeRef`);
+    for (const entry of miss.error.details?.enumerationErrors ?? []) {
+      assert.deepEqual(Object.keys(entry).sort(), ['code', 'reason'], `${label}: ${JSON.stringify(entry)}`);
+    }
+    const body = JSON.stringify(miss);
+    for (const secret of forbidden) {
+      assert.equal(body.includes(secret), false, `${label}: open 未命中不得泄露 ${secret}`);
+    }
+  }
+  const missB = await harness.callFor(tokenB, PROJECT_B, 'debug.session', openParams('adv-001-open-b-foreign-a', {
+    deviceRef: `esp32s3:${macB}`,
+    probeRef: 'usb-serial:COM20',
+  }));
+  assert.equal(missB.ok, false, JSON.stringify(missB));
+  assert.equal(missB.error.code, 'permission_denied');
+  assert.equal(missB.error.details?.reason, 'probe-ref-not-found', JSON.stringify(missB.error));
+  assert.equal(missB.error.details?.enumerated, 1);
+  assert.equal(Object.hasOwn(missB.error.details ?? {}, 'probeRef'), false);
+  const missBErrors = missB.error.details?.enumerationErrors ?? [];
+  const missBOwned = missBErrors.find((entry) => entry.reason === 'jtag-interface-missing');
+  assert.equal(missBOwned?.path, 'COM22', 'project-b 已授权候选在 open 未命中仍保留必要明细');
+  assert.equal(missBOwned?.interfaceInstanceId, errorInterfaceB);
+  assert.deepEqual(
+    missBErrors.find((entry) => entry.reason === 'pnp-interface-id-missing'),
+    { code: 'probe-identity-incomplete', reason: 'pnp-interface-id-missing' },
+  );
+  const missBBody = JSON.stringify(missB);
+  for (const secret of [...secretsOfA, 'COM23', unknownFragment]) {
+    assert.equal(missBBody.includes(secret), false, `project-b open 未命中不得泄露 ${secret}`);
+  }
+  assert.equal(harness.created.length, 0, '未命中 open 不得构造适配器');
+  assertCleanReservation(harness.debugTools, 'adv-001 open misses');
+});
+
+test('ADV-001: redacted timeout diagnostics remain visible without candidate locators', async (t) => {
+  const harness = makeHarness(t, {
+    pnpQueryTimeoutMs: 25,
+    pnpQuery: async () => new Promise(() => {}),
+  });
+  const diagnostics = ['timeoutMs', 'stage', 'stageDescription', 'retryable'];
+  const expectedKeys = ['code', 'reason', ...diagnostics].sort();
+  const assertTimeoutDiagnostics = (entry, label) => {
+    assert.deepEqual(Object.keys(entry ?? {}).sort(), expectedKeys, `${label}: ${JSON.stringify(entry)}`);
+    assert.equal(entry.code, 'probe-pnp-query-failed', label);
+    assert.equal(entry.reason, 'pnp-query-timeout', label);
+    assert.equal(entry.timeoutMs, 25, label);
+    assert.equal(entry.stage, 'windows-pnp-query', label);
+    assert.match(entry.stageDescription ?? '', /Get-PnpDeviceProperty/, label);
+    assert.equal(entry.retryable, true, label);
+    for (const locator of ['path', 'interfaceInstanceId', 'message']) {
+      assert.equal(Object.hasOwn(entry, locator), false, `${label}: 脱敏后不得保留 ${locator}`);
+    }
+  };
+
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.state, 'no-probe');
+  assert.equal(probes.value.enumeration.reason, 'enumeration-failed');
+  assert.equal(probes.value.enumeration.errors.length, 1);
+  assertTimeoutDiagnostics(probes.value.enumeration.errors[0], 'probes');
+  const probesBody = JSON.stringify(probes);
+  for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+    assert.equal(probesBody.includes(secret), false, `probes 超时脱敏不得泄露 ${secret}`);
+  }
+
+  const miss = await harness.call('debug.session', openParams('adv-001-timeout-open-miss'));
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'permission_denied');
+  assert.equal(miss.error.details?.reason, 'probe-ref-not-found');
+  assert.equal(miss.error.details?.enumerated, 0);
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false);
+  const missErrors = miss.error.details?.enumerationErrors ?? [];
+  assert.equal(missErrors.length, 1);
+  assertTimeoutDiagnostics(missErrors[0], 'open-miss');
+  const missBody = JSON.stringify(miss);
+  for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+    assert.equal(missBody.includes(secret), false, `open 超时脱敏不得泄露 ${secret}`);
+  }
+  assert.equal(harness.created.length, 0, '超时脱敏零适配器');
+  assertCleanReservation(harness.debugTools, 'ADV-001 超时脱敏');
+});
+
+test('ADV-001: exists!==true PnP records never authorize locator details through identity gate', async (t) => {
+  const staleSource = clone(FIXTURE_RECORDS[0]);
+  const missingExists = clone(staleSource);
+  delete missingExists.exists;
+  const variants = [
+    ['exists-false', { ...staleSource, exists: false }],
+    ['exists-missing', missingExists],
+  ];
+  for (const [label, record] of variants) {
+    const harness = makeHarness(t, {
+      pnpQuery: async () => [clone(record)],
+    });
+    const probes = await harness.call('debug.session', { action: 'probes' });
+    assert.equal(probes.ok, true, `${label}: ${JSON.stringify(probes)}`);
+    assert.equal(probes.value.enumeration.matched, 0, label);
+    assert.equal(probes.value.enumeration.unrecognized, 1, label);
+    assert.equal(probes.value.enumeration.state, 'no-probe', label);
+    assert.equal(probes.value.enumeration.authorized, 0, label);
+    assert.deepEqual(probes.value.enumeration.unauthorizedProbes, [], label);
+    assert.equal(probes.value.enumeration.errors.length, 1, label);
+    const error = probes.value.enumeration.errors[0];
+    assert.equal(error.code, 'probe-interface-missing', label);
+    assert.equal(error.reason, 'interface-not-present', label);
+    assert.deepEqual(
+      Object.keys(error).sort(),
+      ['code', 'reason'],
+      `${label}: 未在线记录即使父 MAC 已授权也不得放行定位器明细`,
+    );
+    for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+      assert.equal(JSON.stringify(probes).includes(secret), false, `${label}: probes 不得泄露 ${secret}`);
+    }
+
+    const miss = await harness.call('debug.session', openParams(`adv-001-${label}-open-miss`));
+    assert.equal(miss.ok, false, `${label}: ${JSON.stringify(miss)}`);
+    assert.equal(miss.error.code, 'permission_denied', label);
+    assert.equal(miss.error.details?.reason, 'probe-ref-not-found', label);
+    assert.equal(miss.error.details?.enumerated, 0, label);
+    assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false, label);
+    const missErrors = miss.error.details?.enumerationErrors ?? [];
+    assert.equal(missErrors.length, 1, label);
+    assert.equal(missErrors[0].code, 'probe-interface-missing', label);
+    assert.equal(missErrors[0].reason, 'interface-not-present', label);
+    assert.deepEqual(
+      Object.keys(missErrors[0]).sort(),
+      ['code', 'reason'],
+      `${label}: open 未命中不得凭 identityMacs 授信放行定位器明细`,
+    );
+    for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+      assert.equal(JSON.stringify(miss).includes(secret), false, `${label}: open 不得泄露 ${secret}`);
+    }
+    assert.equal(harness.created.length, 0, `${label}: 零适配器`);
+    assertCleanReservation(harness.debugTools, `ADV-001 ${label}`);
+  }
+});
+
+test('ADV-001: board-swap parent mismatch redacts stale interface locators on probes and open miss', async (t) => {
+  const oldFragment = '7&0000OLD&0&0000';
+  const oldInterfaceId = `USB\\VID_303A&PID_1001&MI_00\\${oldFragment}`;
+  const authorizer = projectDeviceAuthorizer({
+    [PROJECT]: new Set([`esp32s3:${MAC}`]),
+  });
+  const harness = makeHarness(t, {
+    ports: [makePort({ serialNumber: oldFragment, pnpId: oldInterfaceId })],
+    pnpQuery: async () => [makeRecord({
+      interfaceId: oldInterfaceId,
+      serialInterfaceId: SERIAL_INTERFACE_ID,
+      jtagInterfaceId: JTAG_INTERFACE_ID,
+    })],
+    controlAuthorizer: authorizer,
+  });
+  const staleSecrets = [
+    'COM20',
+    oldInterfaceId,
+    oldFragment,
+    SERIAL_INTERFACE_ID,
+    JTAG_INTERFACE_ID,
+    PARENT_ID,
+  ];
+  const assertRedacted = (entry, label) => {
+    assert.equal(entry?.code, 'probe-parent-mismatch', `${label}: ${JSON.stringify(entry)}`);
+    assert.equal(entry?.reason, 'interface-not-in-parent-bus-relations', label);
+    assert.deepEqual(
+      Object.keys(entry ?? {}).sort(),
+      ['code', 'reason'],
+      `${label}: 换板父子归属矛盾仅保留 code/reason`,
+    );
+    for (const locator of ['path', 'interfaceInstanceId', 'message']) {
+      assert.equal(Object.hasOwn(entry ?? {}, locator), false, `${label}: 不得保留 ${locator}`);
+    }
+  };
+
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.state, 'no-probe');
+  assert.equal(probes.value.enumeration.matched, 0);
+  assert.equal(probes.value.enumeration.unrecognized, 1);
+  assert.equal(probes.value.enumeration.authorized, 0);
+  assert.deepEqual(probes.value.enumeration.unauthorizedProbes, []);
+  assert.equal(probes.value.enumeration.errors.length, 1);
+  assertRedacted(probes.value.enumeration.errors[0], 'probes');
+  const probesBody = JSON.stringify(probes);
+  for (const secret of staleSecrets) {
+    assert.equal(probesBody.includes(secret), false, `probes 换板脱敏不得泄露 ${secret}`);
+  }
+
+  const miss = await harness.call('debug.session', openParams('adv-001-board-swap-open-miss'));
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'permission_denied');
+  assert.equal(miss.error.details?.reason, 'probe-ref-not-found', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.enumerated, 0);
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false);
+  const missErrors = miss.error.details?.enumerationErrors ?? [];
+  assert.equal(missErrors.length, 1);
+  assertRedacted(missErrors[0], 'open-miss');
+  const missBody = JSON.stringify(miss);
+  for (const secret of staleSecrets) {
+    assert.equal(missBody.includes(secret), false, `open 未命中换板脱敏不得泄露 ${secret}`);
+  }
+  assert.equal(harness.created.length, 0, '换板未命中 open 不得构造适配器');
+  assertCleanReservation(harness.debugTools, 'ADV-001 board swap');
 });

@@ -157,6 +157,7 @@ function shortError(error) {
 function structuredError(code, reason, message, {
   path = null,
   interfaceInstanceId = null,
+  identityMacs = [],
   timeoutMs = null,
   stage = null,
   stageDescription = null,
@@ -173,6 +174,11 @@ function structuredError(code, reason, message, {
   if (typeof stage === 'string') error.stage = stage;
   if (typeof stageDescription === 'string') error.stageDescription = stageDescription;
   if (typeof retryable === 'boolean') error.retryable = retryable;
+  // 内部归属线索（不可枚举）：仅当错误候选能从可信 PnP 父节点证据得到 MAC 且由调用方确认已授权时，
+  // 服务层才保留定位明细；对外响应由服务层按项目作用域脱敏，直接序列化也不会带出该字段。
+  if (Array.isArray(identityMacs) && identityMacs.length > 0) {
+    Object.defineProperty(error, 'identityMacs', { value: [...identityMacs], enumerable: false });
+  }
   return error;
 }
 
@@ -316,8 +322,10 @@ export async function queryWindowsPnp(interfaceIds, {
 
 function resolveCompositeRecord(candidate, record, errors) {
   const { port, path, pnpId, parsed } = candidate;
+  // 归属线索初始为空：父子关系矛盾或身份不完整时不得凭父 MAC 放行定位明细。
+  let identityMacs = [];
   const fail = (code, reason, message) => {
-    errors.push(structuredError(code, reason, message, { path, interfaceInstanceId: pnpId }));
+    errors.push(structuredError(code, reason, message, { path, interfaceInstanceId: pnpId, identityMacs }));
     return null;
   };
   if (!isPlainObject(record)) return fail('probe-interface-missing', 'interface-not-present', 'Windows PnP 中找不到该串口接口实例');
@@ -380,6 +388,9 @@ function resolveCompositeRecord(candidate, record, errors) {
   if (serialInterfaces[0].raw.toUpperCase() !== pnpId.toUpperCase()) {
     return fail('probe-parent-mismatch', 'serial-interface-mismatch', '同父 MI_00 接口与串口枚举接口不一致');
   }
+  // 只有串口接口经父节点同父列表确认确实归属该复合父节点后，才把父 MAC 交给服务层
+  // 做项目授权判断；换板/父子归属矛盾等错误不得凭当前父设备获授权而回显旧接口定位。
+  identityMacs = [parsedParent.suffix.toUpperCase()];
   if (jtagInterfaces.length === 0) {
     return fail('probe-interface-missing', 'jtag-interface-missing', '复合父节点下缺少 MI_02 USB JTAG 接口');
   }
