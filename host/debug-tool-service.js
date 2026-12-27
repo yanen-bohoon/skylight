@@ -2550,7 +2550,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       if (reservation.id === ignoreReservationId) continue;
       const conflictKey = keys.find((key) => reservation.keys.has(key));
       if (conflictKey === undefined) continue;
-      const base = { resource: conflictKey, reservationId: reservation.id, requestId: reservation.requestId };
+      const base = {
+        resource: conflictKey,
+        reservationId: reservation.id,
+        requestId: reservation.requestId,
+        projectKey: reservation.projectKey,
+      };
       if (reservation.state === 'opening') return { ...base, scope: 'open-in-flight' };
       if (reservation.state === 'unknown') {
         return { ...base, scope: 'unknown', sessionId: reservation.sessionId, retainReason: reservation.retainReason };
@@ -2560,24 +2565,29 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return null;
   }
 
-  function busyPhysicalResource(conflict, keys) {
+  function busyPhysicalResource(conflict, keys, requesterProjectKey = undefined) {
     const resource = conflict?.resource ?? keys[0] ?? null;
     const portGroupConflict = typeof resource === 'string' && resource.startsWith('portGroup:');
     const reason = conflict?.scope === 'open-in-flight' ? 'open-in-flight'
       : conflict?.scope === 'unknown' ? 'resource-unknown'
         : portGroupConflict ? 'port-group-in-use' : 'resource-in-use';
+    const crossProject = typeof requesterProjectKey === 'string' && requesterProjectKey !== ''
+      && typeof conflict?.projectKey === 'string' && conflict.projectKey !== ''
+      && conflict.projectKey !== requesterProjectKey;
     return debugEnvelopeError('busy', portGroupConflict
       ? '同一独立控制端口组已有调试会话或在途 open；不同端口组可并发'
       : '同一物理目标/探针已有调试会话或在途 open；不同物理资源可并发', {
       stage: 'preflight',
       executed: false,
       retryable: conflict?.scope !== 'unknown',
-      reference: conflict?.sessionId ?? null,
+      ...(crossProject ? {} : { reference: conflict?.sessionId ?? null }),
       details: {
         reason,
         resource,
-        ...(conflict?.requestId ? { requestId: conflict.requestId } : {}),
-        ...(conflict?.scope === 'unknown' ? { retained: true, retainReason: conflict.retainReason ?? null } : {}),
+        ...(!crossProject && conflict?.requestId ? { requestId: conflict.requestId } : {}),
+        ...(conflict?.scope === 'unknown' && !crossProject
+          ? { retained: true, retainReason: conflict.retainReason ?? null }
+          : conflict?.scope === 'unknown' ? { retained: true } : {}),
       },
     });
   }
@@ -2601,7 +2611,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function reserveSession({ params, scope, target, initialKeys }) {
     // 同步检查互斥与预算并登记唯一预占：在首个 await 之前完成，活跃与在途按预占去重计数。
     const conflict = activeResourceConflict(initialKeys);
-    if (conflict !== null) return { failure: busyPhysicalResource(conflict, initialKeys) };
+    if (conflict !== null) return { failure: busyPhysicalResource(conflict, initialKeys, scope.projectKey) };
     const counts = reservationCounts();
     const sessionCap = admissionBudgets.sessionBudget;
     if (counts.total >= sessionCap.limit) {
@@ -3005,7 +3015,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       probeLocator: probe.locator, portGroup: probe.portGroup ?? null,
     });
     const conflict = activeResourceConflict(fullKeys, reservation.id);
-    if (conflict !== null) return busyPhysicalResource(conflict, fullKeys);
+    if (conflict !== null) return busyPhysicalResource(conflict, fullKeys, scope.projectKey);
     // 可用探针/独立端口组本身也是准入上限：枚举结果少于本次唯一预占总数时拒绝而非超卖。
     const bindingCounts = reservationCounts();
     if (Number.isInteger(probe.availableProbes) && probe.availableProbes > 0 && bindingCounts.total > probe.availableProbes) {
@@ -3097,7 +3107,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       probeLocator: finalProbe.locator, portGroup: finalProbe.portGroup ?? null,
     });
     const finalConflict = activeResourceConflict(finalFullKeys, reservation.id);
-    if (finalConflict !== null) return busyPhysicalResource(finalConflict, finalFullKeys);
+    if (finalConflict !== null) return busyPhysicalResource(finalConflict, finalFullKeys, scope.projectKey);
     const finalBindingCounts = reservationCounts();
     if (Number.isInteger(finalProbe.availableProbes) && finalProbe.availableProbes > 0
       && finalBindingCounts.total > finalProbe.availableProbes) {
