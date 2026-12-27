@@ -24,6 +24,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import os from 'node:os';
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { createDebugSession } from './debug-session.js';
@@ -36,6 +37,7 @@ import {
 } from './debug-openocd-adapter.js';
 import {
   DEBUG_LIMITS,
+  DEBUG_RESOURCE_ADMISSION,
   DEBUG_READ_RANGES,
   DEBUG_REGISTER_NAMES,
   DEBUG_ACTIONS,
@@ -298,6 +300,8 @@ function loadElfRegistry(env, elfs) {
  *   closeTimeoutMs?: number,
  *   openTimeoutMs?: number,
  *   requestTimeoutMs?: number,
+ *   sessionBudget?: number | null,
+ *   portGroupBudget?: number | null,
  * }} [options]
  */
 export function createDebugToolService({
@@ -318,6 +322,8 @@ export function createDebugToolService({
   openTimeoutMs = 20_000,
   requestTimeoutMs = 5_000,
   registry = null,
+  sessionBudget = null,
+  portGroupBudget = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
@@ -325,6 +331,55 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
+  const positiveBudget = (value) => {
+    if (Number.isInteger(value) && value > 0) return value;
+    if (typeof value === 'string' && /^[1-9][0-9]*$/.test(value.trim())) {
+      const parsed = Number(value.trim());
+      return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+    }
+    return null;
+  };
+  const resolveSessionBudget = () => {
+    const configured = positiveBudget(sessionBudget)
+      ?? positiveBudget(env?.[DEBUG_RESOURCE_ADMISSION.sessionBudgetEnv]);
+    if (configured !== null) return { limit: configured, source: 'configured' };
+    const parallelism = typeof os.availableParallelism === 'function'
+      ? os.availableParallelism()
+      : (typeof os.cpus === 'function' ? os.cpus().length : 0);
+    const totalMem = typeof os.totalmem === 'function' ? os.totalmem() : 0;
+    const perSessionBytes = positiveBudget(DEBUG_RESOURCE_ADMISSION.memoryBytesPerSession);
+    const cpuUnits = positiveBudget(parallelism);
+    const memoryUnits = totalMem > 0 && perSessionBytes !== null ? Math.floor(totalMem / perSessionBytes) : null;
+    const units = [cpuUnits, memoryUnits].filter((value) => value !== null && value > 0);
+    if (units.length > 0) {
+      return {
+        limit: Math.min(...units),
+        source: 'host-resources',
+        basis: {
+          parallelism: cpuUnits,
+          memoryUnits,
+          memoryBytesPerSession: perSessionBytes,
+          totalMemoryBytes: totalMem > 0 ? totalMem : null,
+        },
+      };
+    }
+    // 无法探测 Host 实际资源时仍保留显式可配置入口；默认只放行 1 个在途/活跃会话作为
+    // 保守安全底线，绝不把"预算未知"当成无限并发。
+    return { limit: 1, source: 'safety-fallback-explicit-configurable' };
+  };
+  const resolvePortGroupBudget = () => {
+    const configured = positiveBudget(portGroupBudget)
+      ?? positiveBudget(env?.[DEBUG_RESOURCE_ADMISSION.portGroupBudgetEnv]);
+    if (configured !== null) return { limit: configured, source: 'configured' };
+    // 每个调试会话由 OpenOCD 以 tcl_port 0 占用一个独立的本机控制端口组；Host 没有可靠的
+    // OS 端口组余额探测时，按同一会话预算推导端口组上限（一端口组/会话），并可显式覆盖。
+    const sessionCap = resolveSessionBudget();
+    return { limit: sessionCap.limit, source: 'derived-from-session-budget', basis: { sessionBudgetSource: sessionCap.source } };
+  };
+  const admissionBudgets = Object.freeze({
+    sessionBudget: Object.freeze(resolveSessionBudget()),
+    portGroupBudget: Object.freeze(resolvePortGroupBudget()),
+  });
   // 零人工审批：动作判定只由 Host 的项目令牌作用域、真实目标绑定、动作影响与撤销记录决定。
   // grants / approvedGrants / env / debug-grants.json / debug-approvals.json 不再是授权来源。
   const elfRegistry = loadElfRegistry(env, elfs);
@@ -338,7 +393,10 @@ export function createDebugToolService({
   const generationByTarget = new Map();
   const sourceTraces = new Map();
   let adapterSequence = 0;
-  const openingByResource = new Map();
+  // DOT-005：单一预占注册表（活跃 + 在途 + 资源不明保留占用），按唯一预占计数/互斥，
+  // 不再使用固定 maxSessions 台数上限。
+  const reservations = new Map();
+  let reservationSequence = 0;
   let haltLeaseSequence = 0;
   let sessionSequence = 0;
   let snapshotSequence = 0;
@@ -1033,6 +1091,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     }
     entry.result = result;
+    // 预检/资源准入的可重试 busy 拒绝未触碰硬件：不留在内存幂等缓存里，释放资源后
+    // 同一 requestId 可重试并成功；台账本身已按 ledgerOutcomeOf 删除该未执行项。
+    const admissionRejection = result?.ok === false && result?.executed !== true
+      && (result?.retryable === true || result?.error?.retryable === true)
+      && result?.error?.code === 'busy'
+      && ['resource-budget-exhausted', 'port-group-in-use', 'resource-in-use', 'open-in-flight'].includes(result?.error?.details?.reason);
+    if (admissionRejection && requestCache.get(key) === entry) requestCache.delete(key);
     return result;
   }
 
@@ -2015,6 +2080,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       };
     }
     const locator = textOf(probe.locator) ?? textOf(probe.serialNumber) ?? mac;
+    const portGroup = probePortGroupOf(probe) ?? locator.toUpperCase();
+    const availablePortGroups = new Set(
+      list.map((entry) => probePortGroupOf(entry)).filter((value) => value !== null),
+    ).size;
     return {
       ok: true,
       binding: {
@@ -2022,8 +2091,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         mac,
         adapterSerial: mac,
         locator,
+        portGroup,
         kind: textOf(probe.kind) ?? 'probe',
         serial: mac,
+        availableProbes: list.length,
+        availablePortGroups,
       },
     };
   }
@@ -2100,40 +2172,189 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
-  // 跨会话互斥只按物理资源（目标 deviceId / 探针 probeRef / probeSerial）：
-  // 同一物理目标不允许两个 OpenOCD；不同物理目标允许并发，互不阻塞。
-  function resourceKeysOf({ deviceId = null, probeRef = null, probeSerial = null, probeLocator = null }) {
+  // 跨会话互斥按实际物理资源（目标 deviceId / 探针 probeRef / probeSerial / probeLocator /
+  // 独立控制端口组 portGroup）：同一物理资源只允许一个调试实例，不同资源可并行。
+  function resourceKeysOf({ deviceId = null, probeRef = null, probeSerial = null, probeLocator = null, portGroup = null }) {
     const keys = [];
     if (typeof deviceId === 'string' && deviceId !== '') keys.push(`device:${deviceId.toUpperCase()}`);
     if (typeof probeRef === 'string' && probeRef !== '') keys.push(`probeRef:${probeRef}`);
     if (typeof probeSerial === 'string' && probeSerial !== '') keys.push(`probeSerial:${probeSerial.toUpperCase()}`);
     if (typeof probeLocator === 'string' && probeLocator !== '') keys.push(`probeLocator:${probeLocator}`);
+    if (typeof portGroup === 'string' && portGroup !== '') keys.push(`portGroup:${portGroup.toUpperCase()}`);
     return keys;
   }
 
-  function activeResourceConflict(keys, ignoreToken = null) {
-    for (const record of sessions.values()) {
-      const recordKeys = new Set(resourceKeysOf(record));
-      if (keys.some((key) => recordKeys.has(key))) {
-        return { scope: 'session', sessionId: record.session.sessionId, closing: record.closing === true };
-      }
+  // 独立端口组来自探针实际所在的端口/定位器（可显式给出 portGroup/portGroupRef），
+  // 缺省以探针 locator/serial 作为独立控制端口组键；同组互斥，不同组可并行。
+  function probePortGroupOf(probe) {
+    if (!isPlainObject(probe)) return null;
+    for (const key of ['portGroup', 'portGroupRef', 'portGroupId', 'portGroupKey']) {
+      const value = textOf(probe[key]);
+      if (value !== null) return value.toUpperCase();
     }
-    for (const pending of openingByResource.values()) {
-      if (pending === ignoreToken) continue;
-      if (keys.some((key) => pending.keys.has(key))) {
-        return { scope: 'open-in-flight', requestId: pending.requestId };
+    for (const key of ['locator', 'serialNumber', 'mac']) {
+      const value = textOf(probe[key]);
+      if (value !== null) return value.toUpperCase();
+    }
+    return null;
+  }
+
+  function reservationCounts() {
+    let activeCount = 0;
+    let openingCount = 0;
+    let unknownCount = 0;
+    for (const reservation of reservations.values()) {
+      if (reservation.state === 'active') activeCount += 1;
+      else if (reservation.state === 'opening') openingCount += 1;
+      else if (reservation.state === 'unknown') unknownCount += 1;
+    }
+    return { total: reservations.size, active: activeCount, opening: openingCount, unknown: unknownCount };
+  }
+
+  function activeResourceConflict(keys, ignoreReservationId = null) {
+    for (const reservation of reservations.values()) {
+      if (reservation.id === ignoreReservationId) continue;
+      const conflictKey = keys.find((key) => reservation.keys.has(key));
+      if (conflictKey === undefined) continue;
+      const base = { resource: conflictKey, reservationId: reservation.id, requestId: reservation.requestId };
+      if (reservation.state === 'opening') return { ...base, scope: 'open-in-flight' };
+      if (reservation.state === 'unknown') {
+        return { ...base, scope: 'unknown', sessionId: reservation.sessionId, retainReason: reservation.retainReason };
       }
+      return { ...base, scope: 'session', sessionId: reservation.sessionId, closing: reservation.record?.closing === true };
     }
     return null;
   }
 
   function busyPhysicalResource(conflict, keys) {
-    return debugEnvelopeError('busy', '同一物理目标/探针已有调试会话或在途 open；不同物理资源可并发', {
+    const resource = conflict?.resource ?? keys[0] ?? null;
+    const portGroupConflict = typeof resource === 'string' && resource.startsWith('portGroup:');
+    const reason = conflict?.scope === 'open-in-flight' ? 'open-in-flight'
+      : conflict?.scope === 'unknown' ? 'resource-unknown'
+        : portGroupConflict ? 'port-group-in-use' : 'resource-in-use';
+    return debugEnvelopeError('busy', portGroupConflict
+      ? '同一独立控制端口组已有调试会话或在途 open；不同端口组可并发'
+      : '同一物理目标/探针已有调试会话或在途 open；不同物理资源可并发', {
       stage: 'preflight',
       executed: false,
-      retryable: conflict?.scope === 'open-in-flight' || conflict?.closing === true,
+      retryable: conflict?.scope !== 'unknown',
       reference: conflict?.sessionId ?? null,
-      details: { reason: conflict?.scope === 'open-in-flight' ? 'open-in-flight' : 'resource-in-use', resource: keys[0] ?? null },
+      details: {
+        reason,
+        resource,
+        ...(conflict?.requestId ? { requestId: conflict.requestId } : {}),
+        ...(conflict?.scope === 'unknown' ? { retained: true, retainReason: conflict.retainReason ?? null } : {}),
+      },
+    });
+  }
+
+  function capacityExhausted(resource, { limit, used, source, unknown = 0 }) {
+    return debugEnvelopeError('busy', '调试并发资源不足；释放已有调试会话或资源后可重试', {
+      stage: 'preflight',
+      executed: false,
+      retryable: true,
+      details: {
+        reason: 'resource-budget-exhausted',
+        resource,
+        limit,
+        used,
+        source,
+        ...(unknown > 0 ? { unknown } : {}),
+      },
+    });
+  }
+
+  function reserveSession({ params, scope, target, initialKeys }) {
+    // 同步检查互斥与预算并登记唯一预占：在首个 await 之前完成，活跃与在途按预占去重计数。
+    const conflict = activeResourceConflict(initialKeys);
+    if (conflict !== null) return { failure: busyPhysicalResource(conflict, initialKeys) };
+    const counts = reservationCounts();
+    const sessionCap = admissionBudgets.sessionBudget;
+    if (counts.total >= sessionCap.limit) {
+      return { failure: capacityExhausted('host-session-budget', { limit: sessionCap.limit, used: counts.total, source: sessionCap.source, unknown: counts.unknown }) };
+    }
+    const portCap = admissionBudgets.portGroupBudget;
+    if (counts.total >= portCap.limit) {
+      return { failure: capacityExhausted('port-group-budget', { limit: portCap.limit, used: counts.total, source: portCap.source, unknown: counts.unknown }) };
+    }
+    const reservation = {
+      id: `res-${++reservationSequence}`,
+      requestId: textOf(params.requestId),
+      projectKey: scope.projectKey,
+      deviceId: target.deviceId,
+      probeRef: textOf(params.probeRef),
+      keys: new Set(initialKeys),
+      state: 'opening',
+      sessionId: null,
+      record: null,
+      createdAt: now(),
+      retainReason: null,
+      portGroup: null,
+      probeSerial: null,
+      probeLocator: null,
+    };
+    reservations.set(reservation.id, reservation);
+    return { reservation };
+  }
+
+  function releaseReservation(reservation, reason = null) {
+    if (reservation === null || reservation === undefined) return;
+    if (reservations.get(reservation.id) === reservation) reservations.delete(reservation.id);
+    reservation.releasedAt = now();
+    reservation.releaseReason = reason;
+  }
+
+  function retainReservation(reservation, reason) {
+    if (reservation === null || reservation === undefined) return;
+    if (reservations.get(reservation.id) !== reservation) return;
+    reservation.state = 'unknown';
+    reservation.retainReason = reason ?? 'resource-unknown';
+    reservation.retainedAt = now();
+  }
+
+  function reservationOfRecord(record) {
+    if (record === null || record === undefined) return null;
+    if (typeof record.reservationId === 'string') {
+      const byId = reservations.get(record.reservationId);
+      if (byId !== undefined) return byId;
+    }
+    for (const reservation of reservations.values()) {
+      if (reservation.record === record) return reservation;
+    }
+    return null;
+  }
+
+  function markReservationActive(reservation, sessionId, record) {
+    if (reservation === null || reservation === undefined) return;
+    reservation.state = 'active';
+    reservation.sessionId = sessionId;
+    reservation.record = record;
+    reservation.activatedAt = now();
+  }
+
+  // 启动失败回收：只有硬件关闭确认成功才归还预占；关闭失败/隔离/结果不明时保留占用。
+  async function closeFailedOpen(session, reservation, reason) {
+    let closed = null;
+    try {
+      closed = await session.close({ reason });
+    } catch (error) {
+      closed = { ok: false, closed: false, reason: error?.message ?? 'close-threw' };
+    }
+    if (closed?.ok === true) releaseReservation(reservation, `open-failed:${reason}`);
+    else retainReservation(reservation, `open-failed:${reason}:${closed?.reason ?? 'close-not-ok'}`);
+    return closed;
+  }
+
+  function openCancellationRequested(ctx) {
+    return ctx?.cancelRequested?.() === true || ctx?.signal?.aborted === true;
+  }
+
+  function cancelledOpenFailure(stage = 'preflight') {
+    return debugEnvelopeError('cancelled', '调试会话打开被调用方取消', {
+      stage,
+      executed: false,
+      retryable: true,
+      details: { reason: 'caller-cancelled' },
     });
   }
 
@@ -2162,28 +2383,31 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         details: { reason: 'device-ref-invalid', deviceRef: params.deviceRef ?? null },
       });
     }
-    // 同步占位物理资源（目标 deviceId / 探针 probeRef）：同一资源第二个 open（含并发）在
-    // spawn 前被拒绝；不同物理资源可同时持有，互不阻塞。锁在 openSession 结束（成功登记或失败）释放。
+    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
+    // 启动前同步原子预占唯一资源（目标/探针/端口组）与 Host 资源预算名额：
+    // 活跃与在途按唯一预占去重，同资源第二个 open（含并发）在 spawn 前拒绝。
     const initialKeys = resourceKeysOf({ deviceId: target.deviceId, probeRef: textOf(params.probeRef) });
-    const initialConflict = activeResourceConflict(initialKeys);
-    if (initialConflict !== null) return busyPhysicalResource(initialConflict, initialKeys);
-    const openToken = { requestId: params.requestId, keys: new Set(initialKeys), at: now() };
-    for (const key of initialKeys) openingByResource.set(key, openToken);
+    const admitted = reserveSession({ params, scope, target, initialKeys });
+    if (admitted.failure !== undefined) return admitted.failure;
+    const reservation = admitted.reservation;
+    if (openCancellationRequested(ctx)) {
+      releaseReservation(reservation, 'cancelled-before-open');
+      return cancelledOpenFailure('preflight');
+    }
     try {
-      return await openSessionReserved(ctx, params, scope, target, openToken);
+      return await openSessionReserved(ctx, params, scope, target, reservation);
     } finally {
-      for (const key of openToken.keys) {
-        if (openingByResource.get(key) === openToken) openingByResource.delete(key);
-      }
+      if (reservation.state === 'opening') releaseReservation(reservation, 'open-finished');
     }
   }
 
-  async function openSessionReserved(ctx, params, scope, target, openToken) {
+  async function openSessionReserved(ctx, params, scope, target, reservation) {
     const authorizeConnect = () => requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_session,
       action: 'connect', deviceId: target.deviceId, impact: 'control',
       actionAliases: ['open'], impactAliases: ['connect'], requestId: params.requestId,
     });
+    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
     const probeBinding = await resolveProbeBinding(ctx, params, scope, target);
     if (probeBinding.failure !== undefined) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', probeBinding.failure.error.code, {
@@ -2193,22 +2417,36 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return probeBinding.failure;
     }
+    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
     const probe = probeBinding.binding;
-    // 枚举解析后拿到真实探针 serial/locator，再按完整物理资源键二次核验互斥，并把这些键并入本 open 锁。
+    // 枚举解析后拿到真实探针 serial/locator/portGroup，再按完整物理资源键二次核验互斥，
+    // 并把这些键并入本预占（同一预占只计一次名额）。
     const fullKeys = resourceKeysOf({
-      deviceId: target.deviceId, probeRef: probe.probeRef, probeSerial: probe.mac, probeLocator: probe.locator,
+      deviceId: target.deviceId, probeRef: probe.probeRef, probeSerial: probe.mac,
+      probeLocator: probe.locator, portGroup: probe.portGroup ?? null,
     });
-    const conflict = activeResourceConflict(fullKeys, openToken);
+    const conflict = activeResourceConflict(fullKeys, reservation.id);
     if (conflict !== null) return busyPhysicalResource(conflict, fullKeys);
-    if (openToken !== null) {
-      for (const key of fullKeys) {
-        openToken.keys.add(key);
-        if (!openingByResource.has(key)) openingByResource.set(key, openToken);
-      }
+    // 可用探针/独立端口组本身也是准入上限：枚举结果少于本次唯一预占总数时拒绝而非超卖。
+    const bindingCounts = reservationCounts();
+    if (Number.isInteger(probe.availableProbes) && probe.availableProbes > 0 && bindingCounts.total > probe.availableProbes) {
+      return capacityExhausted('available-probes', {
+        limit: probe.availableProbes, used: bindingCounts.total, source: 'probe-enumeration', unknown: bindingCounts.unknown,
+      });
     }
+    if (Number.isInteger(probe.availablePortGroups) && probe.availablePortGroups > 0 && bindingCounts.total > probe.availablePortGroups) {
+      return capacityExhausted('available-port-groups', {
+        limit: probe.availablePortGroups, used: bindingCounts.total, source: 'probe-enumeration', unknown: bindingCounts.unknown,
+      });
+    }
+    for (const key of fullKeys) reservation.keys.add(key);
+    reservation.portGroup = probe.portGroup ?? null;
+    reservation.probeSerial = probe.mac;
+    reservation.probeLocator = probe.locator;
     // S1：连接可能暂停或复位，必须在 spawn/连接/目标干预之前核对 connect 动作与 control 影响授权。
     const auth = await authorizeConnect();
     if (auth.failure !== undefined) return auth.failure;
+    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
     if (params.elfRef !== undefined) {
@@ -2250,6 +2488,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         });
       }
     }
+    if (openCancellationRequested(ctx)) return cancelledOpenFailure('preflight');
     const operationId = textOf(ctx?.operationId);
     let adapter;
     const toolPath = textOf(env?.SKYLIGHT_OPENOCD_PATH);
@@ -2307,14 +2546,43 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         details: { reason: 'session-create-failed' },
       });
     }
-    const opened = await session.execute({
-      method: 'open',
-      operationId,
-      signal: ctx?.signal ?? null,
-      timeoutMs: openTimeoutMs,
-    });
+    // 并发取消：finish 类动作的外部取消只置 cancelRequested，不 abort ctx.signal；
+    // 这里把取消意图转成驱动的局部 AbortSignal，并在取消后关闭硬件、归还预占。
+    const openAbort = new AbortController();
+    const onOuterAbort = () => openAbort.abort();
+    if (ctx?.signal?.aborted === true) openAbort.abort();
+    else ctx?.signal?.addEventListener?.('abort', onOuterAbort, { once: true });
+    let cancelPoll = null;
+    if (ctx?.cancelRequested?.() === true) openAbort.abort();
+    else if (typeof ctx?.cancelRequested === 'function') {
+      cancelPoll = setInterval(() => {
+        if (ctx.cancelRequested?.() === true) openAbort.abort();
+      }, 20);
+      cancelPoll.unref?.();
+    }
+    let opened;
+    try {
+      opened = await session.execute({
+        method: 'open',
+        operationId,
+        signal: openAbort.signal,
+        timeoutMs: openTimeoutMs,
+      });
+    } finally {
+      if (cancelPoll !== null) clearInterval(cancelPoll);
+      ctx?.signal?.removeEventListener?.('abort', onOuterAbort);
+    }
+    if (openCancellationRequested(ctx) || openAbort.signal.aborted) {
+      await closeFailedOpen(session, reservation, 'open-cancelled');
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'cancelled', {
+        reason: 'caller-cancelled',
+        stage: 'connect',
+        requestId: params.requestId,
+      });
+      return cancelledOpenFailure('connect');
+    }
     if (opened?.ok !== true) {
-      await session.close({ reason: 'open-failed' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'open-failed');
       const mapped = mapFailure(opened, { stage: 'connect', executed: true, reference: operationId });
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', mapped.error.code, {
         reason: 'open-failed',
@@ -2327,7 +2595,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const mac = textOf(evidence.mac);
     const deviceId = mac === null ? null : `esp32s3:${mac.toUpperCase()}`;
     if (deviceId === null || evidence.cpu0Examined !== true || evidence.cpu0Reachable !== true) {
-      await session.close({ reason: 'evidence-invalid' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'evidence-invalid');
       return debugEnvelopeError('state_unknown', 'OpenOCD 打开证据不完整，未建立会话', {
         stage: 'connect',
         executed: true,
@@ -2336,7 +2604,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const expectedDevice = target.deviceId;
     if (expectedDevice !== deviceId || mac.toUpperCase() !== probe.mac) {
-      await session.close({ reason: 'device-mismatch' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'device-mismatch');
       return debugEnvelopeError('permission_denied', `打开到的设备 ${deviceId} 与预绑定 deviceRef/probeRef 不一致`, {
         stage: 'connect',
         executed: true,
@@ -2350,7 +2618,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     try {
       registered = registerDevice(scope, evidence, deviceId);
     } catch (error) {
-      await session.close({ reason: 'register-failed' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'register-failed');
       return debugEnvelopeError('state_unknown', `设备登记失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
@@ -2358,14 +2626,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     if (registered.failure !== undefined) {
-      await session.close({ reason: 'binding-failed' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'binding-failed');
       return registered.failure;
     }
     let run;
     try {
       run = devices.createRun({ scope, deviceId, bootEpoch: 0, startedAt: now(), now: now() });
     } catch (error) {
-      await session.close({ reason: 'run-create-failed' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'run-create-failed');
       return debugEnvelopeError('state_unknown', `运行记录创建失败：${error?.message ?? error}`, {
         stage: 'connect',
         executed: true,
@@ -2374,7 +2642,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const generation = nextGeneration(scope.projectKey, deviceId);
     const sessionId = session.sessionId;
+    if (openCancellationRequested(ctx)) {
+      await closeFailedOpen(session, reservation, 'open-cancelled');
+      return cancelledOpenFailure('connect');
+    }
     const record = {
+      reservationId: reservation.id,
       session,
       adapter,
       scope,
@@ -2444,7 +2717,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
     const channelRegistration = registerDebugChannel(record);
     if (!channelRegistration.ok) {
-      await session.close({ reason: 'registry-rejected' }).catch(() => {});
+      await closeFailedOpen(session, reservation, 'registry-rejected');
       completeRunSafe(record, 'failed');
       return debugEnvelopeError('state_unknown', `调试通道登记被拒绝：${channelRegistration.problem}`, {
         stage: 'connect',
@@ -2466,6 +2739,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     // `DebugSession` 在构造时绑定了占位 deviceId；会话摘要用会话自己的字段，记录用真实值。
     sessions.set(sessionId, record);
+    markReservationActive(reservation, sessionId, record);
     observe(scope, deviceId, 'interface', 'online');
     observe(scope, deviceId, 'probe', 'available');
     observe(scope, deviceId, 'target', 'reachable');
@@ -2900,6 +3174,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     // 清理核验动作（已取消等待、移除并读回、手动暂停策略）完成之后才 shutdown 进程。
     const closed = await record.session.close({ reason: closeReason });
+    // DOT-005：只有驱动确认硬件关闭成功才归还预占；关闭失败/隔离/结果不明保留占用。
+    const reservation = reservationOfRecord(record);
+    if (reservation !== null) {
+      if (closed?.ok === true) releaseReservation(reservation, 'session-closed');
+      else retainReservation(reservation, `close-failed:${closed?.reason ?? 'close-not-ok'}`);
+    }
     const adapterStats = typeof record.adapter.stats === 'function' ? record.adapter.stats() : {};
     const debugRegisterCleanupOk = cleanupErrors.length === 0;
     const finalStateUnknown = closed?.ok !== true || adapterStats.targetStateUnknown === true
@@ -6164,11 +6444,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const traceBytes = traceList.reduce((sum, trace) => sum + jsonBytesOf(trace.events), 0);
     const experimentBytes = experimentList.reduce((sum, experiment) => sum + jsonBytesOf({ events: experiment.events, result: experiment.result }), 0);
     const planBytes = planList.reduce((sum, plan) => sum + jsonBytesOf({ normalized: plan.normalized, missingConditions: plan.missingConditions, grant: plan.grant }), 0);
+    const reservationState = reservationCounts();
     return {
       enabled: active,
       gate: active ? 'enabled' : (gateProblem ?? 'enabled=false'),
-      opening: openingByResource.size > 0,
+      opening: reservationState.opening > 0,
       sessions: sessions.size,
+      reservations: reservationState.total,
+      reservationStates: reservationState,
+      admission: {
+        sessionBudget: { ...admissionBudgets.sessionBudget },
+        portGroupBudget: { ...admissionBudgets.portGroupBudget },
+        used: reservationState.total,
+      },
       closedSessions: closedSessions.size,
       snapshots: snapshots.size,
       traces: traceList.filter((trace) => trace.state === 'running').length,
@@ -6226,6 +6514,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       results.push(await pending);
     }
+    // Host 关闭收尾：已关闭的预占已在 performClose 归还；仍保留的 unknown/在途条目随实例销毁清空。
+    reservations.clear();
     for (const trace of traces.values()) stopTrace(trace, 'host-shutdown');
     for (const experiment of experiments.values()) cancelExperiment(experiment, 'host-shutdown');
     for (const plan of plans.values()) {

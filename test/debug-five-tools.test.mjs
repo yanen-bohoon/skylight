@@ -97,7 +97,7 @@ function fakeAdapter(mode = 'normal', options = {}) {
   };
 }
 
-function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null, adapterFactory = null } = {}) {
+function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants = null, elfs = null, serial = null, enumerator = null, audit = null, autoGrant = true, controlAuthorizer = null, adapterFactory = null, sessionBudget = null, portGroupBudget = null } = {}) {
   const devices = createDeviceService({ now });
   const created = [];
   const defaultGrant = {
@@ -119,6 +119,8 @@ function makeHarness({ enabled = true, mode = 'normal', now = () => T0, grants =
     now,
     elfs,
     enumerateProbes: enumerator ?? defaultProbeEnumerator,
+    ...(sessionBudget === null ? {} : { sessionBudget }),
+    ...(portGroupBudget === null ? {} : { portGroupBudget }),
     requestTimeoutMs: 300,
     closeTimeoutMs: 500,
     adapterFactory: adapterFactory ?? ((adapterOptions) => {
@@ -1837,4 +1839,351 @@ test('DOT-004: external breakpoint during halt-in-flight is never resumed even a
   } finally {
     await debugTools.dispose();
   }
+});
+
+
+/* ───────────────────────── DOT-005: resource-based bounded admission ───────────────────────── */
+
+const DOT005_MACS = ['CC:68:C7:8D:B4:0C', 'CC:68:C7:8D:B4:0D', 'CC:68:C7:8D:B4:0E', 'CC:68:C7:8D:B4:0F'];
+const dot005Probe = (mac, extra = {}) => ({
+  probeRef: `usb-jtag:${mac}`,
+  kind: 'usb-jtag',
+  locator: `usb-jtag://303A:1001/${mac}`,
+  serial: mac,
+  serialNumber: mac,
+  mac,
+  present: true,
+  recognized: true,
+  ...extra,
+});
+const dot005Device = (mac) => `esp32s3:${mac}`;
+const dot005OpenParams = (mac, requestId, extra = {}) => ({
+  action: 'open',
+  requestId,
+  deviceRef: dot005Device(mac),
+  probeRef: `usb-jtag:${mac}`,
+  profileRef: 'esp32s3',
+  ...extra,
+});
+const dot005OpenEvidence = (mac) => ({
+  source: 'openocd',
+  toolVersion: 'v0.12.0-esp32-20240318',
+  mac,
+  deviceId: dot005Device(mac),
+  endpointLocator: `usb-jtag://303A:1001/${mac}`,
+  targets: ['esp32s3.cpu0', 'esp32s3.cpu1'],
+  cpu0Reachable: true,
+  cpu0Examined: true,
+  cpu1Examination: 'failed',
+  resetCause: null,
+  haltedDuringConnect: false,
+  haltedPc: null,
+  firmware: { sha256: 'ab'.repeat(32) },
+});
+function dot005StubAdapter(mac, { openImpl = null, closeImpl = null } = {}) {
+  let closed = false;
+  return {
+    request({ method, signal } = {}) {
+      if (method === 'open') {
+        if (typeof openImpl === 'function') return openImpl({ mac, signal });
+        return Promise.resolve({ ok: true, value: dot005OpenEvidence(mac) });
+      }
+      if (method === 'state') {
+        return Promise.resolve({
+          ok: true,
+          value: { cores: [{ core: 0, state: 'running' }, { core: 1, state: 'unknown' }], firmware: { sha256: 'ab'.repeat(32) } },
+        });
+      }
+      if (method === 'close') {
+        closed = true;
+        return Promise.resolve({ ok: true, value: { closed: true } });
+      }
+      return Promise.resolve({ ok: false, error: { code: 'device/unsupported', message: 'not implemented' } });
+    },
+    close() {
+      closed = true;
+      if (typeof closeImpl === 'function') return Promise.resolve(closeImpl());
+      return Promise.resolve({ ok: true, value: { closed: true } });
+    },
+    stats: () => ({ processes: 0, timers: 0, listeners: 0, pending: 0, targetStateUnknown: false, closed }),
+  };
+}
+async function dot005Dispose(debugTools) {
+  try { await debugTools.dispose(); } catch { /* best effort */ }
+}
+
+test('DOT-005: contract removes fixed maxSessions and admission budget is configurable/resource-based', async () => {
+  const contract = await import('../host/debug-tools-contract.js');
+  assert.equal(Object.hasOwn(contract.DEBUG_LIMITS, 'maxSessions'), false, '契约不得保留固定会话台数上限');
+  const admission = contract.DEBUG_RESOURCE_ADMISSION ?? {};
+  assert.equal(Object.hasOwn(admission, 'maxSessions'), false);
+  assert.equal(typeof admission.sessionBudgetEnv, 'string');
+  assert.equal(typeof admission.portGroupBudgetEnv, 'string');
+  assert.ok(Number.isInteger(admission.memoryBytesPerSession) && admission.memoryBytesPerSession > 0);
+  const probes = DOT005_MACS.slice(0, 2).map((mac) => dot005Probe(mac));
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 2,
+    portGroupBudget: 2,
+    adapterFactory: ({ expectedSerial }) => dot005StubAdapter(expectedSerial),
+  });
+  try {
+    const stats = h.debugTools.stats();
+    assert.equal(stats.admission?.sessionBudget?.limit, 2, JSON.stringify(stats.admission));
+    assert.equal(stats.admission?.sessionBudget?.source, 'configured');
+    assert.equal(stats.admission?.portGroupBudget?.limit, 2, JSON.stringify(stats.admission));
+    assert.equal(stats.reservations, 0);
+  } finally {
+    await dot005Dispose(h.debugTools);
+  }
+});
+
+test('DOT-005: three targets on independent probes and port groups open concurrently under available resources', async (t) => {
+  const probes = DOT005_MACS.slice(0, 3).map((mac) => dot005Probe(mac, { portGroup: `hub-port-${mac.slice(-2)}` }));
+  const spawned = [];
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 3,
+    portGroupBudget: 3,
+    adapterFactory: ({ expectedSerial }) => {
+      spawned.push(expectedSerial);
+      return dot005StubAdapter(expectedSerial);
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const opened = await Promise.all(DOT005_MACS.slice(0, 3).map((mac, index) => h.call('debug.session', dot005OpenParams(mac, `dot005-three-open-${index}`))));
+  for (const [index, result] of opened.entries()) {
+    assert.equal(result.ok, true, `target ${index}: ${JSON.stringify(result)}`);
+  }
+  assert.equal(spawned.length, 3, '三个独立目标均在可用资源内 spawn 一次');
+  assert.equal(h.debugTools.stats().sessions, 3);
+  assert.equal(h.debugTools.stats().reservations, 3);
+  for (const [index, result] of opened.entries()) {
+    const closed = await h.call('debug.session', {
+      action: 'close', sessionId: result.value.session.sessionId, generation: result.value.session.generation,
+    });
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+  }
+  assert.equal(h.debugTools.stats().sessions, 0);
+  assert.equal(h.debugTools.stats().reservations, 0, '全部释放后预占归还');
+});
+
+test('DOT-005: host budget exhaustion rejects the third open before spawn with retryable structured reason; release and retry succeeds', async (t) => {
+  const probes = DOT005_MACS.slice(0, 3).map((mac) => dot005Probe(mac));
+  const spawned = [];
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 2,
+    portGroupBudget: 2,
+    adapterFactory: ({ expectedSerial }) => {
+      spawned.push(expectedSerial);
+      return dot005StubAdapter(expectedSerial);
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const first = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-cap-open-0'));
+  const second = await h.call('debug.session', dot005OpenParams(DOT005_MACS[1], 'dot005-cap-open-1'));
+  assert.equal(first.ok && second.ok, true, JSON.stringify({ first, second }));
+  const paramsThird = dot005OpenParams(DOT005_MACS[2], 'dot005-cap-open-2');
+  const third = await h.call('debug.session', paramsThird);
+  assert.equal(third.ok, false, JSON.stringify(third));
+  assert.equal(third.error?.code, 'busy', JSON.stringify(third));
+  assert.equal(third.executed, false, JSON.stringify(third));
+  assert.equal(third.error?.retryable, true, JSON.stringify(third));
+  assert.equal(third.error?.details?.reason, 'resource-budget-exhausted', JSON.stringify(third.error));
+  assert.equal(third.error?.details?.resource, 'host-session-budget', JSON.stringify(third.error));
+  assert.equal(third.error?.details?.limit, 2, JSON.stringify(third.error));
+  assert.equal(third.error?.details?.used, 2, JSON.stringify(third.error));
+  assert.equal(spawned.length, 2, '容量耗尽时第三个目标不得 spawn 适配器/进程');
+  const released = await h.call('debug.session', {
+    action: 'close', sessionId: first.value.session.sessionId, generation: first.value.session.generation,
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  assert.equal(h.debugTools.stats().reservations, 1);
+  const retried = await h.call('debug.session', paramsThird);
+  assert.equal(retried.ok, true, `释放后同一 requestId 重试应成功：${JSON.stringify(retried)}`);
+  assert.equal(spawned.length, 3);
+  assert.equal(h.debugTools.stats().sessions, 2);
+  assert.equal(h.debugTools.stats().reservations, 2);
+  await h.call('debug.session', {
+    action: 'close', sessionId: second.value.session.sessionId, generation: second.value.session.generation,
+  });
+  await h.call('debug.session', {
+    action: 'close', sessionId: retried.value.session.sessionId, generation: retried.value.session.generation,
+  });
+});
+
+test('DOT-005: probes sharing a port group are mutually exclusive while independent port groups run in parallel', async (t) => {
+  const probes = [
+    dot005Probe(DOT005_MACS[0], { portGroup: 'usb-hub-1-port-a' }),
+    dot005Probe(DOT005_MACS[1], { portGroup: 'usb-hub-1-port-a' }),
+    dot005Probe(DOT005_MACS[2], { portGroup: 'usb-hub-1-port-b' }),
+  ];
+  const spawned = [];
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 3,
+    portGroupBudget: 3,
+    adapterFactory: ({ expectedSerial }) => {
+      spawned.push(expectedSerial);
+      return dot005StubAdapter(expectedSerial);
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const first = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-pg-open-0'));
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const conflict = await h.call('debug.session', dot005OpenParams(DOT005_MACS[1], 'dot005-pg-open-1'));
+  assert.equal(conflict.ok, false, JSON.stringify(conflict));
+  assert.equal(conflict.error?.code, 'busy', JSON.stringify(conflict));
+  assert.equal(conflict.executed, false, JSON.stringify(conflict));
+  assert.equal(conflict.error?.details?.reason, 'port-group-in-use', JSON.stringify(conflict.error));
+  assert.match(String(conflict.error?.details?.resource ?? ''), /portGroup:usb-hub-1-port-a/i);
+  assert.equal(spawned.length, 1, '同端口组冲突不得 spawn 第二个适配器');
+  const parallel = await h.call('debug.session', dot005OpenParams(DOT005_MACS[2], 'dot005-pg-open-2'));
+  assert.equal(parallel.ok, true, `独立端口组可并行：${JSON.stringify(parallel)}`);
+  assert.equal(spawned.length, 2);
+  assert.equal(h.debugTools.stats().sessions, 2);
+});
+
+test('DOT-005: same target/probe in-flight open is mutually exclusive and rejects with zero extra spawn', async (t) => {
+  const probes = [dot005Probe(DOT005_MACS[0])];
+  let releaseOpen;
+  const openGate = new Promise((resolve) => { releaseOpen = resolve; });
+  let openStarted;
+  const seenOpen = new Promise((resolve) => { openStarted = resolve; });
+  const spawned = [];
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 2,
+    adapterFactory: ({ expectedSerial }) => {
+      spawned.push(expectedSerial);
+      return dot005StubAdapter(expectedSerial, {
+        openImpl: async ({ mac }) => {
+          openStarted();
+          await openGate;
+          return { ok: true, value: dot005OpenEvidence(mac) };
+        },
+      });
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const pending = h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-inflight-open-a'));
+  await seenOpen;
+  const conflicting = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-inflight-open-b'));
+  assert.equal(conflicting.ok, false, JSON.stringify(conflicting));
+  assert.equal(conflicting.error?.code, 'busy', JSON.stringify(conflicting));
+  assert.equal(conflicting.executed, false, JSON.stringify(conflicting));
+  assert.equal(conflicting.error?.retryable, true, JSON.stringify(conflicting));
+  assert.ok(['open-in-flight', 'resource-in-use'].includes(conflicting.error?.details?.reason), JSON.stringify(conflicting.error));
+  assert.equal(spawned.length, 1, '在途同目标/同探针拒绝不得再 spawn');
+  releaseOpen();
+  const opened = await pending;
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const second = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-inflight-open-c'));
+  assert.equal(second.ok, false, JSON.stringify(second));
+  assert.equal(second.error?.code, 'busy', JSON.stringify(second));
+  assert.equal(spawned.length, 1, '活跃会话同目标/同探针拒绝不得再 spawn');
+});
+
+test('DOT-005: startup failure recycles reservation; close failure retains unknown occupancy and blocks budget reuse', async (t) => {
+  const probes = DOT005_MACS.map((mac) => dot005Probe(mac));
+  const spawned = [];
+  let failClose = false;
+  let failOpenMac = DOT005_MACS[0];
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 1,
+    portGroupBudget: 1,
+    adapterFactory: ({ expectedSerial }) => {
+      spawned.push(expectedSerial);
+      if (expectedSerial === failOpenMac) {
+        return dot005StubAdapter(expectedSerial, {
+          openImpl: async () => ({ ok: false, error: { code: 'device/unsupported', message: 'open start failed' } }),
+        });
+      }
+      return dot005StubAdapter(expectedSerial, {
+        closeImpl: () => (failClose ? { ok: false, reason: 'close-failed' } : { ok: true, value: { closed: true } }),
+      });
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const failedStart = await h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-failopen-0'));
+  assert.equal(failedStart.ok, false, JSON.stringify(failedStart));
+  assert.equal(failedStart.executed, true, JSON.stringify(failedStart));
+  assert.equal(h.debugTools.stats().reservations, 0, '启动失败且硬件已关闭后预占必须回收');
+  assert.equal(h.debugTools.stats().sessions, 0);
+  const recovered = await h.call('debug.session', dot005OpenParams(DOT005_MACS[1], 'dot005-failopen-1'));
+  assert.equal(recovered.ok, true, `回收后预算可复用：${JSON.stringify(recovered)}`);
+  assert.equal(h.debugTools.stats().reservations, 1);
+  failOpenMac = null;
+  failClose = true;
+  const closeFailed = await h.call('debug.session', {
+    action: 'close', sessionId: recovered.value.session.sessionId, generation: recovered.value.session.generation,
+  });
+  assert.equal(closeFailed.ok, false, JSON.stringify(closeFailed));
+  assert.equal(closeFailed.error?.code, 'state_unknown', JSON.stringify(closeFailed));
+  assert.equal(closeFailed.isolated, true, JSON.stringify(closeFailed));
+  assert.equal(h.debugTools.stats().sessions, 0);
+  assert.equal(h.debugTools.stats().reservations, 1, '关闭失败/资源不明必须保留占用');
+  assert.equal(h.debugTools.stats().reservationStates?.unknown, 1);
+  const spawnedBefore = spawned.length;
+  const blocked = await h.call('debug.session', dot005OpenParams(DOT005_MACS[2], 'dot005-failclose-2'));
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error?.code, 'busy', JSON.stringify(blocked));
+  assert.equal(blocked.error?.retryable, true, JSON.stringify(blocked));
+  assert.equal(blocked.error?.details?.reason, 'resource-budget-exhausted', JSON.stringify(blocked.error));
+  assert.equal(blocked.error?.details?.used, 1, JSON.stringify(blocked.error));
+  assert.equal(blocked.error?.details?.unknown, 1, JSON.stringify(blocked.error));
+  assert.equal(spawned.length, spawnedBefore, '资源不明保留占用期间不得 spawn 新会话');
+});
+
+test('DOT-005: concurrent cancel during open releases reservation so the next target opens under the same budget', async (t) => {
+  const probes = DOT005_MACS.slice(0, 2).map((mac) => dot005Probe(mac));
+  const spawned = [];
+  let openStarted;
+  const seenOpen = new Promise((resolve) => { openStarted = resolve; });
+  const h = makeHarness({
+    enumerator: async () => probes,
+    sessionBudget: 1,
+    portGroupBudget: 1,
+    adapterFactory: ({ expectedSerial }) => {
+      spawned.push(expectedSerial);
+      return dot005StubAdapter(expectedSerial, {
+        openImpl: ({ mac, signal }) => new Promise((resolve) => {
+          openStarted();
+          let settled = false;
+          const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            signal?.removeEventListener?.('abort', onAbort);
+            resolve(value);
+          };
+          const onAbort = () => finish({ ok: false, error: { code: 'device/aborted', message: 'open aborted by caller' } });
+          if (signal?.aborted === true) { onAbort(); return; }
+          signal?.addEventListener?.('abort', onAbort, { once: true });
+          // 旧实现不向驱动传取消信号时，兜底在 150ms 后返回成功，便于在无修复版本上快速红灯而不是挂死。
+          const timer = setTimeout(() => finish({ ok: true, value: dot005OpenEvidence(mac) }), 150);
+        }),
+      });
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const controller = new AbortController();
+  const pending = h.call('debug.session', dot005OpenParams(DOT005_MACS[0], 'dot005-cancel-open'), {
+    signal: controller.signal,
+    operationId: 'dot005-cancel-open',
+  });
+  await seenOpen;
+  controller.abort();
+  const cancelled = await pending;
+  assert.equal(cancelled.ok, false, JSON.stringify(cancelled));
+  assert.equal(cancelled.error?.code, 'cancelled', JSON.stringify(cancelled));
+  assert.equal(cancelled.executed, false, JSON.stringify(cancelled));
+  assert.equal(h.debugTools.stats().opening, false, '取消后不得残留 opening 预占');
+  assert.equal(h.debugTools.stats().reservations, 0, '并发取消后必须归还预占');
+  const next = await h.call('debug.session', dot005OpenParams(DOT005_MACS[1], 'dot005-cancel-next'));
+  assert.equal(next.ok, true, `取消归还后下一目标应在同一预算内打开：${JSON.stringify(next)}`);
+  assert.equal(spawned.length, 2);
+  assert.equal(h.debugTools.stats().reservations, 1);
 });

@@ -65,9 +65,22 @@ export const DEBUG_ACTIONS = Object.freeze({
   debug_experiment: Object.freeze(['plan', 'start', 'status', 'result', 'cancel']),
 });
 
-/** 五个工具共用的上限；超过时在触碰硬件前拒绝。 */
+/**
+ * 调试并发不设固定会话台数上限：有界准入由实际可用探针、独立控制端口组与 Host
+ * 资源预算共同决定（见 debug-tool-service 的预占/准入实现）。这里只保留显式配置入口
+ * 与预算依据常量；构造参数 `sessionBudget` / `portGroupBudget` 可覆盖，未配置时按
+ * Host 实际资源推导，不拍脑袋写死台数。
+ */
+export const DEBUG_RESOURCE_ADMISSION = Object.freeze({
+  sessionBudgetEnv: 'SKYLIGHT_DEBUG_SESSION_BUDGET',
+  portGroupBudgetEnv: 'SKYLIGHT_DEBUG_PORT_GROUP_BUDGET',
+  // 每个调试会话对应一个 OpenOCD 子进程与独立的本机控制端口组；预算推导时按每会话
+  // 保守预留 256 MiB 内存与 1 个并行单元（CPU 并行度）计量。
+  memoryBytesPerSession: 256 * 1024 * 1024,
+});
+
+/** 五个工具共用的上限；超过时在触碰硬件前拒绝（不含固定调试会话台数上限）。 */
 export const DEBUG_LIMITS = Object.freeze({
-  maxSessions: 1,
   maxSnapshots: 16,
   snapshotTtlMs: 10 * 60 * 1000,
   maxItems: 32,
