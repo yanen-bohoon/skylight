@@ -11,7 +11,9 @@
  *   性质固定种子表确定唯一性质与原索引（无匹配或有歧义明确拒绝），仅执行该性质该索引场景。
  *   显式 ID 时 seed 不在该性质固定种子表内、索引越界或索引与 seed 不匹配时在加载期（测试筛选前）
  *   明确报错；重放目标被 --test-name-pattern 等筛选排除而 0 场景执行时，after 守卫明确报错并非 0
- *   退出。P1 真实样本先验分支绑定 caseIndex=0：默认首种子与 caseIndex=0 重放会执行；其他
+ *   退出。--test-name-pattern 与 --test-skip-pattern 的 Node 字符串正则形式（如 /^P7/i）按同一
+ *   语法解析：名称模式匹配目标时正常执行一次；skip 模式命中目标时在加载期明确报错并非 0 退出。
+ *   P1 真实样本先验分支绑定 caseIndex=0：默认首种子与 caseIndex=0 重放会执行；其他
  *   caseIndex 重放与默认运行一致地跳过。
  * - 真实样本（REAL_RS_TABLE_HEX / REAL_C_TABLE_HEX）复用自 test/flash-capacity-probe.test.mjs
  *   已入库的脱敏样本（原 deliverables/evidence/debug-d0/s3，仓库瘦身时内联）；不接硬件。
@@ -217,36 +219,70 @@ const PROPERTY_TEST_TITLES = Object.freeze({
   P10: 'P10 属性：ELF 声明容量与探测物理容量冲突拒绝、一致允许',
 });
 
-function readTestNamePatterns(execArgv = process.execArgv) {
-  const patterns = [];
+function readTestFilterOptions(execArgv = process.execArgv) {
+  const namePatterns = [];
+  const skipPatterns = [];
   for (let index = 0; index < execArgv.length; index += 1) {
     const arg = execArgv[index];
-    if (arg === '--test-name-pattern') {
-      if (index + 1 < execArgv.length) patterns.push(execArgv[++index]);
+    if (arg === '--test-name-pattern' || arg === '--test-skip-pattern') {
+      if (index + 1 < execArgv.length) {
+        const value = execArgv[++index];
+        if (arg === '--test-name-pattern') namePatterns.push(value);
+        else skipPatterns.push(value);
+      }
     } else if (arg.startsWith('--test-name-pattern=')) {
-      patterns.push(arg.slice('--test-name-pattern='.length));
+      namePatterns.push(arg.slice('--test-name-pattern='.length));
+    } else if (arg.startsWith('--test-skip-pattern=')) {
+      skipPatterns.push(arg.slice('--test-skip-pattern='.length));
     }
   }
-  return patterns;
+  return { namePatterns, skipPatterns };
+}
+
+function compileNodeTestPattern(pattern) {
+  if (typeof pattern !== 'string') return null;
+  try {
+    if (pattern.startsWith('/')) {
+      const lastSlash = pattern.lastIndexOf('/');
+      if (lastSlash > 0) {
+        const body = pattern.slice(1, lastSlash);
+        const flags = pattern.slice(lastSlash + 1);
+        if (/^[dgimsuvy]*$/.test(flags)) return new RegExp(body, flags);
+      }
+    }
+    return new RegExp(pattern);
+  } catch {
+    return null;
+  }
+}
+
+function patternMatchesTitle(pattern, title) {
+  const compiled = compileNodeTestPattern(pattern);
+  return compiled === null ? null : compiled.test(title);
 }
 
 function validateReplayTestFilter(plan, execArgv = process.execArgv) {
-  const patterns = readTestNamePatterns(execArgv);
-  if (patterns.length === 0) return;
+  const { namePatterns, skipPatterns } = readTestFilterOptions(execArgv);
   const title = PROPERTY_TEST_TITLES[plan.propertyId];
   if (typeof title !== 'string') return;
-  const matched = patterns.some((pattern) => {
-    try {
-      return new RegExp(pattern).test(title);
-    } catch {
-      return true;
-    }
+  const skippedBy = skipPatterns.filter((pattern) => patternMatchesTitle(pattern, title) === true);
+  if (skippedBy.length > 0) {
+    throw new Error(
+      `[replay] 显式重放目标被 --test-skip-pattern 跳过 (target replay case skipped by --test-skip-pattern): `
+      + `${PROPERTY_ID_ENV}=${plan.propertyId} ${SEED_ENV}=${plan.seed} ${CASE_INDEX_ENV}=${plan.caseIndex}；`
+      + `匹配 --test-skip-pattern=${skippedBy.join(' / ')}，拒绝以 0 场景通过`,
+    );
+  }
+  if (namePatterns.length === 0) return;
+  const matched = namePatterns.some((pattern) => {
+    const result = patternMatchesTitle(pattern, title);
+    return result === null ? true : result;
   });
   if (matched) return;
   throw new Error(
     `[replay] 显式重放目标未执行 (target replay case did not run): `
     + `${PROPERTY_ID_ENV}=${plan.propertyId} ${SEED_ENV}=${plan.seed} ${CASE_INDEX_ENV}=${plan.caseIndex}；`
-    + `被 --test-name-pattern=${patterns.join(' / ')} 排除，拒绝以 0 场景通过`,
+    + `被 --test-name-pattern=${namePatterns.join(' / ')} 排除，拒绝以 0 场景通过`,
   );
 }
 
@@ -356,7 +392,7 @@ after(() => {
   process.stderr.write(
     `[replay] 显式重放目标未执行 (target replay case did not run): `
     + `${PROPERTY_ID_ENV}=${REPLAY_PLAN.propertyId} ${SEED_ENV}=${REPLAY_PLAN.seed} `
-    + `${CASE_INDEX_ENV}=${REPLAY_PLAN.caseIndex}；可能被 --test-name-pattern/测试文件筛选排除，拒绝以 0 场景通过\n`,
+    + `${CASE_INDEX_ENV}=${REPLAY_PLAN.caseIndex}；可能被 --test-name-pattern/--test-skip-pattern/测试文件筛选排除，拒绝以 0 场景通过\n`,
   );
   process.exitCode = 1;
 });
@@ -1780,7 +1816,7 @@ function registerReplayMetaTest(name, body) {
   if (RUN_REPLAY_META_TESTS) test(name, body);
 }
 
-function runReplaySubprocess(envOverrides, testPattern = null) {
+function runReplaySubprocess(envOverrides, testPattern = null, testSkipPattern = null) {
   const env = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (!key.toUpperCase().startsWith('FLASH_PROPERTY_')) env[key] = value;
@@ -1788,6 +1824,7 @@ function runReplaySubprocess(envOverrides, testPattern = null) {
   Object.assign(env, envOverrides);
   const args = ['--test', '--test-isolation=none'];
   if (testPattern !== null) args.push(`--test-name-pattern=${testPattern}`);
+  if (testSkipPattern !== null) args.push(`--test-skip-pattern=${testSkipPattern}`);
   args.push(TEST_FILE);
   const result = spawnSync(process.execPath, args, { encoding: 'utf8', env, timeout: 120000 });
   const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
@@ -1997,4 +2034,35 @@ registerReplayMetaTest('M8 replay 元测试：正常匹配 --test-name-pattern �
     ['FLASH_PROPERTY_TRACE property=P7 seed=1749384221 caseIndex=1 scenario=eui64-tail-conflict'],
     matched.output,
   );
+});
+
+registerReplayMetaTest('M9 replay 元测试：--test-name-pattern=/^P7/i 字符串正则匹配重放执行一次', () => {
+  const matched = runReplaySubprocess({
+    [PROPERTY_ID_ENV]: 'P7',
+    [SEED_ENV]: '1749384221',
+    [CASE_INDEX_ENV]: '1',
+    [TRACE_ENV]: '1',
+  }, '/^P7/i');
+  assert.equal(matched.result.status, 0, matched.output);
+  assert.deepEqual(
+    traceLines(matched.output),
+    ['FLASH_PROPERTY_TRACE property=P7 seed=1749384221 caseIndex=1 scenario=eui64-tail-conflict'],
+    matched.output,
+  );
+});
+
+registerReplayMetaTest('M10 replay 元测试：--test-skip-pattern=/^P7/i 跳过目标时明确非零失败', () => {
+  const skipped = runReplaySubprocess({
+    [PROPERTY_ID_ENV]: 'P7',
+    [SEED_ENV]: '1749384221',
+    [CASE_INDEX_ENV]: '1',
+    [TRACE_ENV]: '1',
+  }, null, '/^P7/i');
+  assert.notEqual(skipped.result.status, 0, skipped.output);
+  assert.deepEqual(traceLines(skipped.output), [], skipped.output);
+  assert.match(skipped.output, /目标被 --test-skip-pattern 跳过|target replay case skipped by --test-skip-pattern/);
+  assert.match(skipped.output, /--test-skip-pattern=\/\^P7\/i/);
+  assert.match(skipped.output, /FLASH_PROPERTY_ID=P7/);
+  assert.match(skipped.output, /FLASH_PROPERTY_SEED=1749384221/);
+  assert.match(skipped.output, /FLASH_PROPERTY_CASE_INDEX=1/);
 });
