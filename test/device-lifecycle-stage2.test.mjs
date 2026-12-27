@@ -303,8 +303,11 @@ test('S2-01 显式离线会话等待：模拟 300s 深睡约 3s 在线窗口 →
   const calls = [];
   const runner = async (_command, args) => {
     calls.push({ args: [...args], at: Date.now() });
-    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' };
+    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
     if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const { tool } = createToolFor(service, { processRunner: runner, now: () => Date.now() });
@@ -853,7 +856,7 @@ test('S2-02 独立 BIN 兼容：显式 offset + SHA-256 + 格式/范围校验，
   const calls = [];
   const runner = async (_command, args) => {
     calls.push({ args: [...args] });
-    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' };
+    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
     if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
     return { exitCode: 0, stdout: '', stderr: '' };
   };
@@ -992,7 +995,7 @@ test('S2-03 身份冲突/换设备/目录不确定/跨项目/缺 sessionId/伪�
         tripped = true;
         catalog.error = new Error('scan failed');
       }
-      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nHash of data verified.\n', stderr: '' };
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\nHash of data verified.\n', stderr: '' };
     };
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: binFs });
     const result = await tool.execute(flashArgs(id), { scope: SCOPE });
@@ -1070,8 +1073,11 @@ test('S2-03 已知强身份离线迁移：等待上线后按新端口正常烧�
   const calls = [];
   const runner = async (_command, args) => {
     calls.push({ args: [...args] });
-    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\n', stderr: '' };
+    if (args.includes('chip_id')) return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
     if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
@@ -1148,6 +1154,9 @@ test('S2-04 执行超时：executed:true/exitCode:null/verification:unknown/outc
       await wait(10);
       return { exitCode: null, timedOut: true, stdout: 'partial write\n', stderr: '' };
     }
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
@@ -1217,6 +1226,9 @@ test('S2-04 执行前取消/执行中取消：执行前 not-executed 清理；�
           else options?.signal?.addEventListener('abort', onAbort, { once: true });
         });
       }
+      if (args.includes('chip_id') || args.includes('flash_id')) {
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+      }
       return { exitCode: 0, stdout: '', stderr: '' };
     };
     const { tool } = createToolFor(service, { processRunner: runner, fileSystem: fs });
@@ -1264,6 +1276,9 @@ test('S2-04 执行中掉线/换设备：按工具退出码报告，设备轴单�
           stderr: 'A fatal error occurred: Failed to connect to ESP32: Device disconnected',
         };
       }
+      if (args.includes('chip_id') || args.includes('flash_id')) {
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+      }
       return { exitCode: 0, stdout: '', stderr: '' };
     };
     const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
@@ -1300,6 +1315,9 @@ test('S2-04 执行中掉线/换设备：按工具退出码报告，设备轴单�
       if (args.includes('write_flash')) {
         catalog.ports = [pnp('A', 'COM7'), pnp('B', 'COM7')];
         return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
+      }
+      if (args.includes('chip_id') || args.includes('flash_id')) {
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
       }
       return { exitCode: 0, stdout: '', stderr: '' };
     };
@@ -1353,6 +1371,9 @@ test('S2-05 resetAfter:"hard" 重枚举换端口：session id 保留、device mi
   const runner = async (_command, args) => {
     calls.push({ args: [...args] });
     if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
   const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
@@ -1393,7 +1414,8 @@ test('S2-05 resetAfter:"hard" 重枚举换端口：session id 保留、device mi
   assert.ok(result.bootLog?.gapReasons?.includes('offline-during-capture'));
   assert.equal(result.bootLog?.complete, false, '有缺口不能当完整启动日志验证');
   assert.equal(calls.filter((entry) => entry.args.includes('write_flash')).length, 1, '只执行一次烧录，不重试');
-  assert.equal(calls.some((entry) => entry.args.includes('chip_id')), false, '复位不依赖 debug/OpenOCD 或额外探测');
+  assert.equal(calls.filter((entry) => entry.args.includes('chip_id')).length, 1, '复位本身不依赖额外探测；仅烧录前有一次芯片/容量探测');
+  assert.equal(calls.filter((entry) => entry.args.includes('erase_flash')).length, 0, '硬复位不调用 erase_flash');
   assert.ok(transports.length >= 2, '复位重枚举建立新传输');
   assert.equal(transports[0].closed, true, '旧传输已释放');
 });
@@ -1495,6 +1517,9 @@ test('S2-05 独立 reset：单独调用、独立 resetTimeoutMs、不启动 espt
     const runner = async (_command, args) => {
       calls.push({ args: [...args] });
       if (args.includes('write_flash')) return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+      if (args.includes('chip_id') || args.includes('flash_id')) {
+        return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+      }
       return { exitCode: 0, stdout: '', stderr: '' };
     };
     const fs = createFakeFs({ 'C:/fw/app.bin': BIN });
@@ -1573,6 +1598,9 @@ test('S2-06 并发两笔 flash：一笔成功一笔 flash/port-busy；烧录期�
       ready.resolve();
       await gate.promise;
       return { exitCode: 0, stdout: 'Wrote\nHash of data verified.\n', stderr: '' };
+    }
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
     }
     return { exitCode: 0, stdout: '', stderr: '' };
   };
@@ -1672,7 +1700,7 @@ async function createProductionHarness(t, { initialPorts = [pnp('A', 'COM7')] } 
       kill() {},
     });
     queueMicrotask(() => {
-      if (list.includes('chip_id')) child.stdout.emit('data', 'Chip is ESP32-S3\n');
+      if (list.includes('chip_id')) child.stdout.emit('data', 'Chip is ESP32-S3\nFlash size: 4MB\n');
       if (list.includes('write_flash')) child.stdout.emit('data', 'Wrote\nHash of data verified.\n');
       child.emit('close', 0);
     });

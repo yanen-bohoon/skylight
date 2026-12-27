@@ -142,7 +142,12 @@ test('F3 probe: small streamed output is not marked truncated and fields split a
 
 test('F3 flash: a runner returning static output still gets the bounded tail and omitted count', async () => {
   const staticStdout = `${'start'.repeat(5000)}${'END'}`; // 25 KB > 8 KiB
-  const runner = async () => ({ exitCode: 0, stdout: staticStdout, stderr: '' });
+  const runner = async (_command, args) => {
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nFlash size: 4MB\n', stderr: '' };
+    }
+    return { exitCode: 0, stdout: staticStdout, stderr: '' };
+  };
   const { tool } = harness(runner);
 
   const result = await tool.execute({

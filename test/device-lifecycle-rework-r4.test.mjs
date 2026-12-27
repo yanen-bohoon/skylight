@@ -97,7 +97,7 @@ function installSpawnStub(t) {
       } finally {
         const stdout = typeof outcome.stdout === 'string' && outcome.stdout !== ''
           ? outcome.stdout
-          : (action === 'chip_id' ? 'Chip is ESP32-S3\n' : '');
+          : (action === 'chip_id' ? 'Chip is ESP32-S3\nFlash size: 4MB\n' : '');
         if (stdout !== '') child.stdout.emit('data', stdout);
         if (typeof outcome.stderr === 'string' && outcome.stderr !== '') child.stderr.emit('data', outcome.stderr);
         child.emit('close', outcome.exitCode === undefined ? 0 : outcome.exitCode);
