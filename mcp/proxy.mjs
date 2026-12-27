@@ -251,6 +251,8 @@ export function createHostLink({
   warn = (message) => process.stderr.write(`${message}\n`),
   fetchImpl = fetch,
   client = createHostClient({ fetchImpl, warn }),
+  /** 仅独立 stdio 代理进程在退出时关闭全局 undici 连接池；进程内调用方传入的 link 不得破坏其全局 fetch。 */
+  closeGlobalDispatcher = false,
   project: legacyProject,
   agent,
   allowProjects,
@@ -273,53 +275,99 @@ export function createHostLink({
   let clientName = null;
 
   let link = null;
-  /** 项目级令牌缓存 `url + '\0' + project → token`（Map 插入序当 LRU）；主机换了整体作废。 */
+  /**
+   * 本进程发出的每一笔注册各自一条记录（按对象入 Set，不按 token 去重覆盖）：
+   * `{ token, url, project, uses, retired, revoked, revokePromise }`。
+   * 连接失效（forget）/ LRU 淘汰只改变生命周期状态，不丢原 Host URL；注销成功后移出。
+   */
+  const registrations = new Set();
+  /** 项目级令牌缓存 `url + '\0' + project → registration`（Map 插入序当 LRU）。 */
   const tokenCache = new Map();
-  /** 按项目去重的在飞注册 Promise，避免并发调用重复注册，也不阻塞其它项目。 */
+  /** 按项目去重的在飞注册 `key → { promise, waiters, record, result }`。 */
   const tokenInFlight = new Map();
   /** 缓存代数：forget() 递增，旧代在飞注册完成后不得回填新缓存。 */
   let cacheEpoch = 0;
+  let closing = false;
+  let activeCalls = 0;
+  let idleWaiters = [];
+  let disposePromise = null;
+
   /**
-   * 释放一把不再使用的项目级令牌（本地 LRU 淘汰 / 正常退出）：best-effort 通知主机走
+   * 释放一把不再使用的项目级令牌（本地 LRU 淘汰 / 连接失效 / 正常退出）：best-effort 通知主机走
    * 同一条可信注销路径回收注册、占用与发现选择；只注销这一把令牌，失败不抛不阻塞。
    */
   function releaseToken(url, token) {
-    if (typeof token !== 'string' || token === '' || typeof client?.revoke !== 'function') return Promise.resolve();
+    if (typeof token !== 'string' || token === '' || typeof client?.revoke !== 'function') {
+      return Promise.resolve({ ok: false, unsupported: true });
+    }
     try {
-      return Promise.resolve(client.revoke({ url, token })).then(() => {}, () => {});
+      return Promise.resolve(client.revoke({ url, token })).then(
+        // 替身/自定义客户端可能不留返回值：调用已兑现即视为回收完成，避免同一注册被重复注销。
+        (result) => (result !== null && typeof result === 'object' ? result : { ok: true }),
+        () => ({ ok: false }),
+      );
     } catch {
-      return Promise.resolve();
+      return Promise.resolve({ ok: false });
     }
   }
-  /** 每把令牌的在飞请求数：被 LRU 淘汰但仍有请求在飞的令牌延后注销，不打断自己的在途操作。 */
-  const tokenUses = new Map();
-  /** 已淘汰、等在飞请求收尾后再注销的令牌 → 所属主机 URL。 */
-  const deferredRelease = new Map();
-  function beginTokenUse(token) {
-    if (typeof token !== 'string' || token === '') return;
-    tokenUses.set(token, (tokenUses.get(token) ?? 0) + 1);
+
+  /** 注销一条注册记录：每条记录至多一次在飞注销；成功后移出待清理集合，失败可留待后续重试。 */
+  function revokeRecord(record) {
+    if (record.revokePromise !== null) return record.revokePromise;
+    if (typeof client?.revoke !== 'function') {
+      record.revoked = true;
+      record.revokePromise = Promise.resolve({ ok: false, unsupported: true });
+      registrations.delete(record);
+      return record.revokePromise;
+    }
+    const promise = releaseToken(record.url, record.token).then((result) => {
+      if (result?.ok === true) {
+        record.revoked = true;
+        registrations.delete(record);
+      } else if (record.revokePromise === promise) {
+        record.revokePromise = null;
+      }
+      return result;
+    }, () => {
+      if (record.revokePromise === promise) record.revokePromise = null;
+      return { ok: false };
+    });
+    record.revokePromise = promise;
+    return promise;
   }
-  function endTokenUse(token) {
-    if (typeof token !== 'string' || token === '') return;
-    const remaining = (tokenUses.get(token) ?? 0) - 1;
-    if (remaining > 0) {
-      tokenUses.set(token, remaining);
-      return;
-    }
-    tokenUses.delete(token);
-    if (deferredRelease.has(token)) {
-      const url = deferredRelease.get(token);
-      deferredRelease.delete(token);
-      void releaseToken(url, token);
-    }
+
+  /**
+   * 在途结束前不提前注销：`uses` 覆盖「已取得注册但还没发起 RPC」到「RPC/调用收尾」的完整区间。
+   * 关闭过程中只记 retired，由 dispose 等在飞清空后统一收尾。
+   */
+  function maybeRevoke(record) {
+    if (closing || record === null || record === undefined) return;
+    if (!record.retired || record.uses > 0) return;
+    void revokeRecord(record);
   }
-  function retireToken(url, token) {
-    if (typeof token !== 'string' || token === '') return;
-    if ((tokenUses.get(token) ?? 0) > 0) {
-      deferredRelease.set(token, url);
-      return;
-    }
-    void releaseToken(url, token);
+
+  function retireRecord(record) {
+    if (record === null || record === undefined) return;
+    record.retired = true;
+    maybeRevoke(record);
+  }
+
+  /** 每笔调用拿到一次租约；注册尚未返回时也先记等待者，解析时直接转成该记录的 uses。 */
+  function leaseOf(record) {
+    let released = false;
+    return {
+      ok: true,
+      token: record.token,
+      release() {
+        if (released) return;
+        released = true;
+        record.uses -= 1;
+        if (record.uses <= 0) {
+          record.uses = 0;
+          maybeRevoke(record);
+        }
+      },
+    };
   }
   let launched = false;
   let launchInFlight = null;
@@ -330,62 +378,88 @@ export function createHostLink({
 
   const notRunning = () => failure('host-not-running', NOT_RUNNING_MESSAGE);
 
-  /**
-   * 换某项目的项目级令牌（§5.4.2）：同一连接同一项目只注册一次，并发共享同一在飞 Promise；
-   * 不同项目各自注册、互不阻塞。root token 只用于 `/client/register`，绝不交给 `/rpc`。
-   */
-  function ensureProjectToken(target, project) {
+  /** 从缓存或共享注册拿到项目级令牌租约；失败回 `{ ok:false, error }`。 */
+  function acquireProjectToken(target, project) {
     const key = `${target.url}\0${project}`;
-    if (tokenCache.has(key)) {
-      const token = tokenCache.get(key);
+    const cached = tokenCache.get(key);
+    if (cached !== undefined) {
       tokenCache.delete(key);
-      tokenCache.set(key, token);
-      return Promise.resolve({ ok: true, token });
+      tokenCache.set(key, cached);
+      cached.uses += 1;
+      return Promise.resolve(leaseOf(cached));
     }
-    const pending = tokenInFlight.get(key);
-    if (pending !== undefined) return pending;
-    const epoch = cacheEpoch;
-    const promise = client.register({
-      url: target.url,
-      rootToken: target.token,
-      project,
-      agent: resolveAgent({ flag: agentFlag, env, clientInfoName: clientName }),
-      pid,
-    }).then((registered) => {
-      if (registered.ok !== true) {
-        warn(`[mcp] /client/register 被拒：${registered.error?.code} ${registered.error?.message ?? ''}`);
-        return registered;
-      }
-      if (epoch === cacheEpoch && typeof registered.token === 'string' && registered.token !== '') {
-        tokenCache.set(key, registered.token);
-        const evicted = [];
-        while (tokenCache.size > TOKEN_CACHE_LIMIT) {
-          const oldest = tokenCache.keys().next().value;
-          if (oldest === undefined) break;
-          const token = tokenCache.get(oldest);
-          tokenCache.delete(oldest);
-          if (typeof token === 'string' && token !== '') {
-            const cut = oldest.indexOf('\0');
-            evicted.push({ url: cut >= 0 ? oldest.slice(0, cut) : target.url, token });
-          }
+    let entry = tokenInFlight.get(key);
+    if (entry === undefined) {
+      const epoch = cacheEpoch;
+      entry = { waiters: 0, record: null, result: null, promise: null };
+      entry.promise = client.register({
+        url: target.url,
+        rootToken: target.token,
+        project,
+        agent: resolveAgent({ flag: agentFlag, env, clientInfoName: clientName }),
+        pid,
+      }).then((registered) => {
+        if (registered.ok !== true) {
+          warn(`[mcp] /client/register 被拒：${registered.error?.code} ${registered.error?.message ?? ''}`);
+          entry.result = registered;
+          return registered;
         }
-        for (const item of evicted) retireToken(item.url, item.token);
-      }
-      return registered;
-    }).finally(() => {
-      if (tokenInFlight.get(key) === promise) tokenInFlight.delete(key);
+        const token = registered.token;
+        if (typeof token !== 'string' || token === '') {
+          entry.result = failure('host/internal', '/client/register 的回包里没有令牌');
+          return entry.result;
+        }
+        const record = {
+          token,
+          url: target.url,
+          project,
+          // 先记账再入缓存/淘汰：所有已加入的调用在解析瞬间即受保护，不会被立刻注销。
+          uses: entry.waiters,
+          retired: false,
+          revoked: false,
+          revokePromise: null,
+        };
+        entry.record = record;
+        entry.result = registered;
+        registrations.add(record);
+        if (epoch === cacheEpoch) {
+          tokenCache.set(key, record);
+          const evicted = [];
+          while (tokenCache.size > TOKEN_CACHE_LIMIT) {
+            const oldest = tokenCache.keys().next().value;
+            if (oldest === undefined) break;
+            const evictedRecord = tokenCache.get(oldest);
+            tokenCache.delete(oldest);
+            if (evictedRecord !== undefined) evicted.push(evictedRecord);
+          }
+          for (const evictedRecord of evicted) retireRecord(evictedRecord);
+        } else {
+          // 注册期间连接已失效：不回到新代缓存，但记录保留原 Host URL，用完即注销。
+          retireRecord(record);
+        }
+        return registered;
+      }).finally(() => {
+        if (tokenInFlight.get(key) === entry) tokenInFlight.delete(key);
+      });
+      tokenInFlight.set(key, entry);
+    }
+    entry.waiters += 1;
+    return entry.promise.then((registered) => {
+      if (registered.ok !== true) return { ok: false, error: registered.error };
+      return leaseOf(entry.record);
     });
-    tokenInFlight.set(key, promise);
-    return promise;
   }
 
-  /** 清掉"这一台主机上的一切"：连接与全部项目令牌一起作废（主机重启即全部失效）。 */
+  /**
+   * 连接失效：只清连接归属与项目缓存（旧代在飞注册不得回填），**不清注册记录**。
+   * 已有记录保留原 Host URL 并标记 retired：可访问时按每把令牌的期限有界注销；否则留待 dispose 重试。
+   */
   function forget() {
     link = null;
     cacheEpoch += 1;
     tokenCache.clear();
     tokenInFlight.clear();
-    deferredRelease.clear();
+    for (const record of [...registrations]) retireRecord(record);
   }
 
   /** 主机回的 `host/unauthorized`：信封里的码，或 401 无信封被客户端归一成的同一个码。 */
@@ -601,18 +675,18 @@ export function createHostLink({
   async function attempt(toolName, request, project, signal = null, deadlineMs = undefined) {
     const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
     if (target.ok !== true) return { kind: 'refused', error: target.error };
-    const pass = await ensureProjectToken(target, project);
+    const pass = await acquireProjectToken(target, project);
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
     // §8.1：debug.* 不进入公开 /rpc 动作面；MCP 工具经 /mcp 的 tools/call 进入同一个 Host 服务。
+    // 租约从取得令牌（含注册返回前的等待者计数）一直占用到调用收尾，LRU/关闭不得提前注销。
     const options = deadlineMs === undefined ? { signal } : { signal, deadlineMs };
-    beginTokenUse(pass.token);
     try {
       if (toolName.startsWith('debug_')) {
         return await client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
       }
       return await client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
     } finally {
-      endTokenUse(pass.token);
+      pass.release();
     }
   }
 
@@ -662,40 +736,48 @@ export function createHostLink({
      * @param {{ signal?: AbortSignal | null }} [options]
      */
     async callTool(toolName, args = {}, options = {}) {
-      const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
-      const projectProblem = mcpProjectKeyProblem(source.project);
-      if (projectProblem !== null) {
-        const missing = !Object.hasOwn(source, 'project')
-          || source.project === undefined
-          || source.project === null;
-        return failure(
-          'tool/invalid-arguments',
-          missing ? 'missing required argument project' : `project: ${projectProblem}`,
-        );
+      // 关闭开始后不再接收新调用；已在飞（含等待注册返回 / 已拿令牌未发 RPC）的调用由 dispose 等完。
+      if (closing) return notRunning();
+      activeCalls += 1;
+      try {
+        const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+        const projectProblem = mcpProjectKeyProblem(source.project);
+        if (projectProblem !== null) {
+          const missing = !Object.hasOwn(source, 'project')
+            || source.project === undefined
+            || source.project === null;
+          return failure(
+            'tool/invalid-arguments',
+            missing ? 'missing required argument project' : `project: ${projectProblem}`,
+          );
+        }
+        const project = projectOf(source);
+        if (project === null) return failure('tool/invalid-arguments', 'project: projectKey must be a non-empty string');
+        if (allowSet.size > 0 && !allowSet.has(project)) {
+          return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
+        }
+        const debugTool = toolName.startsWith('debug_');
+        // debug 工具走 /mcp：/rpc 只保留既有 41 个公开动作面。参数仍做同样的身份剥离。
+        const request = debugTool
+          ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
+          : rpcRequest(toolName, withoutIdentity(source));
+        const deadlineMs = operationDeadlineMs(source);
+        const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
+        if (toolName !== 'serial_status' || result.ok !== true) return result;
+        const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+        // 第三阶段跨周期报告：带 asOf/cycles/devices 的报告原样透传（不加宿主路径，不丢字段）。
+        if (Object.hasOwn(value, 'asOf') || Object.hasOwn(value, 'cycles') || Object.hasOwn(value, 'devices')) {
+          return { ok: true, value: { ...value } };
+        }
+        // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
+        return {
+          ok: true,
+          value: { host: { running: true }, sessions: Array.isArray(value.sessions) ? value.sessions : [] },
+        };
+      } finally {
+        activeCalls -= 1;
+        if (activeCalls === 0) for (const resolve of idleWaiters.splice(0)) resolve();
       }
-      const project = projectOf(source);
-      if (project === null) return failure('tool/invalid-arguments', 'project: projectKey must be a non-empty string');
-      if (allowSet.size > 0 && !allowSet.has(project)) {
-        return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
-      }
-      const debugTool = toolName.startsWith('debug_');
-      // debug 工具走 /mcp：/rpc 只保留既有 41 个公开动作面。参数仍做同样的身份剥离。
-      const request = debugTool
-        ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
-        : rpcRequest(toolName, withoutIdentity(source));
-      const deadlineMs = operationDeadlineMs(source);
-      const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
-      if (toolName !== 'serial_status' || result.ok !== true) return result;
-      const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
-      // 第三阶段跨周期报告：带 asOf/cycles/devices 的报告原样透传（不加宿主路径，不丢字段）。
-      if (Object.hasOwn(value, 'asOf') || Object.hasOwn(value, 'cycles') || Object.hasOwn(value, 'devices')) {
-        return { ok: true, value: { ...value } };
-      }
-      // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
-      return {
-        ok: true,
-        value: { host: { running: true }, sessions: Array.isArray(value.sessions) ? value.sessions : [] },
-      };
     },
     /** MCP `initialize.clientInfo`：agent 身份的最后一档（§4.7），第一次工具调用前到达。 */
     noteClientInfo(info) {
@@ -716,27 +798,37 @@ export function createHostLink({
       if (link !== null) connectedOnce = true;
       return link !== null;
     },
-    /** 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。 */
-    async dispose() {
-      // 正常退出：先注销本进程缓存的项目级令牌，让主机回收注册/占用/发现选择；
-      // 每把令牌的等待都有上限，主机不在时连接失败会立即返回。
-      const targets = [...tokenCache.entries()].map(([key, token]) => {
-        const cut = key.indexOf('\0');
-        return { url: cut >= 0 ? key.slice(0, cut) : '', token };
-      });
-      for (const [token, url] of deferredRelease) targets.push({ url, token });
-      tokenCache.clear();
-      deferredRelease.clear();
-      await Promise.all(targets.map(({ url, token }) => releaseToken(url, token)));
-      if (spawnedChild !== null) {
-        try { spawnedChild.unref(); } catch {}
-        for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
-          try { stream?.destroy?.(); } catch {}
+    /**
+     * 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。
+     *
+     * 重复调用共享同一次收尾：先等在关闭开始前已进入的调用全部收尾（尚未返回的注册、已取得
+     * 注册但尚未发起 RPC、在飞 RPC 都算），在途结束前不提前注销；随后对本次进程发出的每条
+     * 未注销注册按原 Host URL 做有界注销；最后才释放管道与连接池。
+     */
+    dispose() {
+      if (disposePromise !== null) return disposePromise;
+      closing = true;
+      disposePromise = (async () => {
+        while (activeCalls > 0) await new Promise((resolve) => idleWaiters.push(resolve));
+        const pending = [];
+        for (const record of [...registrations]) {
+          record.retired = true;
+          pending.push(revokeRecord(record));
         }
-        spawnedChild = null;
-      }
-      const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.1')];
-      try { await dispatcher?.close?.(); } catch {}
+        await Promise.all(pending);
+        if (spawnedChild !== null) {
+          try { spawnedChild.unref(); } catch {}
+          for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
+            try { stream?.destroy?.(); } catch {}
+          }
+          spawnedChild = null;
+        }
+        if (closeGlobalDispatcher) {
+          const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.1')];
+          try { await dispatcher?.close?.(); } catch {}
+        }
+      })();
+      return disposePromise;
     },
   });
 }
@@ -907,7 +999,7 @@ export async function runStdioProxyProcess({
   const url = argValue('--url') ?? env.SKYLIGHT_MCP_HOST_URL ?? null;
   const rootToken = argValue('--root-token') ?? env.SKYLIGHT_MCP_ROOT_TOKEN ?? null;
   const pid = Number(argValue('--pid') ?? env.SKYLIGHT_MCP_HOST_PID ?? process.pid);
-  const host = createHostLink({ env });
+  const host = createHostLink({ env, closeGlobalDispatcher: true });
   if (url && rootToken && typeof host.primeLink === 'function') {
     host.primeLink({ url, token: rootToken, pid });
   }

@@ -13,6 +13,7 @@ import { createHostLiveness } from '../host/host-liveness.js';
 import { createHostServer } from '../host/host-server.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createDeviceService } from '../host/device-service.js';
+import { createHostLink } from '../mcp/proxy.mjs';
 import { TOKEN_HEADER } from '../host/protocol.js';
 
 /**
@@ -28,9 +29,10 @@ import { TOKEN_HEADER } from '../host/protocol.js';
  * 占用条目；其他活跃客户端（含同 pid 的其他项目令牌）与在途操作不受影响。
  *
  * 全程离线：临时 homedir / 临时 Host / 假探针，不接真机、不触碰已安装 Host。
- * 旧代码基线（无 `/client/revoke`）下两个用例均红：
- *   - 用例 1：`POST /client/revoke` 404，注册记录/发现选择不回收；
- *   - 用例 2：正常退出后令牌仍被 Host 接受（200），LRU 淘汰 4 把后占用仍是 38（36+1+1 残留）。
+ * 旧代码基线（无 `/client/revoke`）下用例 1–2 均红；旧版本 PR HEAD `a5711699` 下用例 3–6 均红
+ * （断流后 forget 丢注册导致 EOF 0 次注销；位移后先 revoke 后 RPC；重复 dispose 提前注销在途
+ * 33 条；暂扣注册响应时 dispose 提前返回导致 0 次注销）。用例 3–6 逐条注册按事件序列断言
+ * 注销次数与顺序，避免用 Map 以 token 为键覆盖重复记录。
  */
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -319,6 +321,112 @@ function createRecordingForwarder(upstreamUrl) {
       });
     },
   };
+}
+
+const tokenForSeed = (seed) => Buffer.from(Array.from({ length: 32 }, (_, index) => (index * 7 + seed) & 0xff))
+  .toString('base64url');
+
+/**
+ * 可定向断流的转发器：放在真实 stdio proxy 与真实 HTTP Host 之间；`armMcpDrop()` 后下一条
+ * `/mcp` 请求在转发给 Host 之前直接断开连接（Host 保持在线），并记录注册/注销请求。
+ */
+function createDropGateway(upstreamUrl) {
+  const records = { registers: [], revocations: [], mcpDrops: 0 };
+  let dropNextMcp = false;
+  const server = http.createServer(async (request, response) => {
+    if (request.method === 'POST' && request.url === '/mcp' && dropNextMcp) {
+      dropNextMcp = false;
+      records.mcpDrops += 1;
+      request.resume();
+      request.socket.destroy();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const raw = Buffer.concat(chunks);
+    const headers = {};
+    for (const [name, value] of Object.entries(request.headers)) {
+      if (name === 'host' || name === 'connection' || name === 'content-length') continue;
+      if (typeof value === 'string') headers[name] = value;
+    }
+    let upstream;
+    try {
+      upstream = await fetch(`${upstreamUrl}${request.url}`, {
+        method: request.method,
+        headers,
+        body: raw.length > 0 ? raw : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (error) {
+      response.writeHead(502, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ ok: false, error: { code: 'test/gateway', message: String(error) } }));
+      return;
+    }
+    const answer = Buffer.from(await upstream.arrayBuffer());
+    let parsed = null;
+    try {
+      parsed = JSON.parse(answer.toString('utf8'));
+    } catch {
+      parsed = null;
+    }
+    if (request.url === '/client/register' && upstream.status === 200 && typeof parsed?.token === 'string') {
+      let project = null;
+      try {
+        const requestBody = JSON.parse(raw.toString('utf8'));
+        project = requestBody?.project ?? requestBody?.projectKey ?? null;
+      } catch {
+        project = null;
+      }
+      records.registers.push({ token: parsed.token, clientId: parsed.clientId, project });
+    }
+    if (request.url === '/client/revoke') {
+      records.revocations.push({
+        token: request.headers[TOKEN_HEADER],
+        status: upstream.status,
+        body: parsed,
+      });
+    }
+    response.writeHead(upstream.status, {
+      'content-type': upstream.headers.get('content-type') ?? 'application/json',
+    });
+    response.end(answer);
+  });
+  return {
+    records,
+    armMcpDrop() { dropNextMcp = true; },
+    async listen() {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(0, '127.0.0.1', resolve);
+      });
+      return `http://127.0.0.1:${server.address().port}`;
+    },
+    async close() {
+      await new Promise((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      });
+    },
+  };
+}
+
+/** 进程内直连替身 link：跳过发现/拉起，注入 client 或 fetchImpl 精确控制注册/调用/注销时序。 */
+function injectedLink(options) {
+  const link = createHostLink({
+    directory: tmpdir(),
+    pipe: '\\\\.\\pipe\\adv003-injected-test',
+    lockFile: path.join(tmpdir(), 'adv003-injected-test.lock'),
+    argv: [],
+    env: {},
+    warn: () => {},
+    ...options,
+  });
+  assert.equal(link.primeLink({
+    url: 'http://127.0.0.1:9',
+    token: tokenForSeed(91),
+    pid: 4242,
+  }), true);
+  return link;
 }
 
 /* ───────────────── 用例 1：进程内真 HTTP Host（可信注销生命周期 / 发现选择 / 身份复核） ───────────────── */
@@ -732,4 +840,418 @@ test('ADV-003: 真隔离 Host 与真 MCP proxy——正常退出与令牌 LRU �
   const hostExit = await waitExit(host.child);
   assert.equal(hostExit.signal, null, `Host 应自然退出；stderr：\n${host.tail()}`);
   assert.equal(hostExit.code, 0, `Host 退出码应为 0；stderr：\n${host.tail()}`);
+});
+
+/* ───────────────── 用例 3：真实 stdio proxy 单次 /mcp 断流后正常 EOF 仍回收本进程注册 ───────────────── */
+
+test('ADV-003: 真实 stdio proxy 单次 /mcp 断流后正常 EOF 仍按原 Host 归属回收注册与其他客户端不受影响', { timeout: 30_000 }, async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'adv003-drop-'));
+  const rootToken = tokenForSeed(41);
+  const clients = new ClientRegistry({ rootToken, now: () => FIXED_T0 });
+  const liveness = createHostLiveness({ isProcessAlive: () => true, now: () => FIXED_T0 });
+  const devices = createDeviceService({ now: () => FIXED_T0 });
+  const currentProbe = {
+    probeRef: 'usb-serial:COM20',
+    kind: 'usb-serial-function',
+    locator: 'COM20',
+    mac: MAC_OLD,
+    serialNumber: MAC_OLD,
+    present: true,
+    recognized: true,
+  };
+  const debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    clientRegistry: clients,
+    env: {
+      SKYLIGHT_DEBUG_OPENOCD: '1',
+      SKYLIGHT_HOME: home,
+      SKYLIGHT_OPENOCD_PATH: process.execPath,
+    },
+    now: () => FIXED_T0,
+    enumerateProbes: async () => [{ ...currentProbe }],
+    adapterFactory: () => {
+      throw new Error('adapter factory must not be reached for probes-only drop test');
+    },
+  });
+  const dispatcher = createActionDispatcher({
+    clientRegistry: clients,
+    services: { devices, debugTools },
+    now: () => FIXED_T0,
+  });
+  const server = createHostServer({
+    dispatcher,
+    clientRegistry: clients,
+    liveness,
+    now: () => FIXED_T0,
+    version: '0.0.0-adv003',
+    log: () => {},
+  });
+  const port = await server.listen();
+  const base = `http://127.0.0.1:${port}`;
+  const gateway = createDropGateway(base);
+  const gatewayUrl = await gateway.listen();
+  const proxy = startProxy(t, {
+    url: gatewayUrl,
+    rootToken,
+    hostPid: process.pid,
+    env: isolatedEnv(home),
+  });
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await server.close().catch(() => {});
+    await debugTools.dispose().catch(() => {});
+    await rm(home, { recursive: true, force: true });
+  });
+  // A/B 用不同项目：同一 stdio proxy 的项目令牌会缓存复用，B 必须再注册一次才能验证“注册成功”。
+  const projectA = 'adv003-drop-a';
+  const projectB = 'adv003-drop-b';
+  const projectC = 'adv003-drop-c';
+  const probes = (token, project) => hostMcp(base, token, 'debug_session', { project, action: 'probes' });
+
+  // A 经真实 stdio proxy 完成 probes：注册 1 次，Host 产生 1 条发现选择与 1 条占用。
+  const calledA = await proxy.call('debug_session', { project: projectA, action: 'probes' });
+  assert.equal(calledA.payload.ok, true, JSON.stringify(calledA.payload));
+  assert.equal(gateway.records.registers.length, 1);
+  const regA = gateway.records.registers[0];
+  assert.equal(debugTools.stats().discoveredSelections, 1);
+  assert.equal(liveness.snapshot().clients.length, 1);
+
+  // 另一个活跃客户端 C 直接注册并完成 probes：后续 A/B 回收不得触碰它。
+  const registerC = await fetch(`${base}/client/register`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: rootToken },
+    body: JSON.stringify({ kind: 'mcp', projectKey: projectC, agent: 'agent-live-c', pid: 4243 }),
+    signal: AbortSignal.timeout(5000),
+  });
+  const bodyC = await registerC.json();
+  assert.equal(registerC.status, 200, JSON.stringify(bodyC));
+  const tokenC = bodyC.token;
+  const cProbe = await probes(tokenC, projectC);
+  assert.equal(cProbe.status, 200, JSON.stringify(cProbe.body));
+  assert.equal(cProbe.payload?.ok, true, JSON.stringify(cProbe.payload));
+  assert.equal(debugTools.stats().discoveredSelections, 2);
+  assert.equal(liveness.snapshot().clients.length, 2);
+
+  // B 经真实 stdio proxy：注册成功，但仅在转发 B 的 /mcp 请求前断开连接（Host 保持在线）。
+  gateway.armMcpDrop();
+  const calledB = await proxy.call('debug_session', { project: projectB, action: 'probes' });
+  assert.equal(calledB.payload.ok, false, `B 断流后应回失败信封：${JSON.stringify(calledB.payload)}`);
+  assert.equal(gateway.records.mcpDrops, 1);
+  assert.equal(gateway.records.registers.length, 2, 'A、B 各注册一次');
+  const regB = gateway.records.registers[1];
+  assert.notEqual(regA.token, regB.token);
+
+  // 断流只作废连接（forget），不得清掉注册归属：A/B 在原 Host 可访问时被有界回收，C 不受影响。
+  await waitFor(() => (gateway.records.revocations.length === 2 ? true : null), {
+    label: '断流后 A/B 注销',
+    tail: proxy.tail,
+  });
+  await waitFor(() => (liveness.snapshot().clients.length === 1 ? true : null), {
+    label: '断流后只剩活跃客户端 C 占用',
+  });
+  for (const reg of [regA, regB]) {
+    const mine = gateway.records.revocations.filter((entry) => entry.token === reg.token);
+    assert.equal(mine.length, 1, `${reg.project}: 每条注册恰好一次注销`);
+    assert.equal(mine[0].status, 200);
+    assert.deepEqual(mine[0].body, { ok: true, value: { revoked: true } });
+    assert.equal((await probes(reg.token, reg.project)).status, 401, '已回收令牌必须被 Host 拒绝');
+  }
+  assert.equal(clients.scopeOf(tokenC).level, 'project', '其他活跃客户端 C 不受影响');
+  assert.equal(debugTools.stats().discoveredSelections, 1, '只剩 C 的发现选择');
+  assert.equal(gateway.records.revocations.some((entry) => entry.token === tokenC), false);
+
+  // 随后 EOF 正常退出（退出码 0）：不得重复注销、不得留下本进程注册。
+  proxy.child.stdin.end();
+  const exited = await waitExit(proxy.child);
+  assert.equal(exited.signal, null, `proxy 应自然退出；stderr：\n${proxy.tail()}`);
+  assert.equal(exited.code, 0, `proxy 正常退出码应为 0；stderr：\n${proxy.tail()}`);
+  assert.equal(gateway.records.registers.length, 2);
+  assert.equal(gateway.records.revocations.length, 2, 'EOF 收尾不得重复注销已回收的注册');
+  assert.equal(debugTools.stats().discoveredSelections, 1);
+  assert.equal(liveness.snapshot().clients.length, 1);
+  assert.equal((await probes(tokenC, projectC)).status, 200, 'EOF 后其他活跃客户端仍可用');
+  assert.equal((await probes(regA.token, projectA)).status, 401);
+  assert.equal((await probes(regB.token, projectB)).status, 401);
+
+  // 收尾：显式注销活跃客户端 C，Host 恢复全空。
+  const revokeC = await fetch(`${base}/client/revoke`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', [TOKEN_HEADER]: tokenC },
+    body: '{}',
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(revokeC.status, 200);
+  assert.deepEqual(await revokeC.json(), { ok: true, value: { revoked: true } });
+  assert.equal(debugTools.stats().discoveredSelections, 0);
+  assert.equal(liveness.snapshot().clients.length, 0);
+});
+
+/* ───────────────── 用例 4：并发立即注册 + LRU 淘汰的逐注册顺序 ───────────────── */
+
+test('ADV-003: 36 个项目并发立即注册触发 LRU 时，每条注册先完成 RPC 再恰好注销一次', async (t) => {
+  const events = [];
+  let issued = 0;
+  const projects = Array.from({ length: 36 }, (_, index) => `adv003-burst-${index}`);
+  const client = {
+    async register({ url, project }) {
+      issued += 1;
+      const token = tokenForSeed(100 + issued);
+      events.push({ type: 'register', token, project, url, seq: events.length });
+      return { ok: true, token, scope: { level: 'project', projectKey: project } };
+    },
+    async rpc({ url, token }, action, params) {
+      events.push({ type: 'rpc', token, project: params.projectKey, action, url, seq: events.length });
+      return { kind: 'response', result: { ok: true, value: { sessions: [] } } };
+    },
+    async mcp({ url, token }, toolName, params) {
+      events.push({ type: 'mcp', token, project: params.projectKey, toolName, url, seq: events.length });
+      return { kind: 'response', result: { ok: true, value: {} } };
+    },
+    async revoke({ url, token }) {
+      events.push({ type: 'revoke', token, url, seq: events.length });
+      return { ok: true };
+    },
+  };
+  const link = injectedLink({ client });
+  const results = await Promise.all(projects.map((project) => link.callTool('serial_list', { project })));
+  assert.equal(results.every((result) => result.ok === true), true, JSON.stringify(results.find((result) => result.ok !== true)));
+
+  const regs = events.filter((event) => event.type === 'register');
+  const rpcs = events.filter((event) => event.type === 'rpc');
+  const revokes = events.filter((event) => event.type === 'revoke');
+  assert.equal(regs.length, 36);
+  assert.equal(rpcs.length, 36);
+  assert.equal(new Set(regs.map((event) => event.token)).size, 36, '每笔注册令牌唯一');
+  assert.equal(revokes.length, 4, `并发 36 项目只应淘汰最旧 4 把，实际 revoke ${revokes.length}`);
+
+  // 逐条注册核对：恰好一次 RPC；被淘汰的 4 条各恰好一次注销且晚于自己的 RPC。
+  for (const reg of regs) {
+    const mineReg = regs.filter((event) => event.token === reg.token);
+    const mineRpc = rpcs.filter((event) => event.token === reg.token);
+    const mineRevoke = revokes.filter((event) => event.token === reg.token);
+    assert.equal(mineReg.length, 1, `${reg.project}: 注册记录不应被覆盖`);
+    assert.equal(mineRpc.length, 1, `${reg.project}: RPC 次数`);
+    assert.ok(mineRpc[0].seq > reg.seq, `${reg.project}: RPC 必须在注册之后`);
+    if (mineRevoke.length > 0) {
+      assert.equal(mineRevoke.length, 1, `${reg.project}: 淘汰注销次数`);
+      assert.ok(mineRevoke[0].seq > mineRpc[0].seq, `${reg.project}: 不得先 revoke 后 RPC`);
+    }
+  }
+  const evictedProjects = revokes
+    .map((event) => regs.find((reg) => reg.token === event.token).project)
+    .sort();
+  assert.deepEqual(evictedProjects, projects.slice(0, 4).sort(), 'LRU 应淘汰最早注册的 4 个项目');
+
+  // 重复 dispose 共享同一收尾过程：剩余 32 条补注销一次、不重复注销任何一条。
+  const d1 = link.dispose();
+  const d2 = link.dispose();
+  await Promise.all([d1, d2, link.dispose()]);
+  assert.equal(d1, d2, '重复 dispose 必须返回同一次收尾 Promise');
+  const finalRevokes = events.filter((event) => event.type === 'revoke');
+  assert.equal(finalRevokes.length, 36);
+  for (const reg of regs) {
+    const mineRevoke = finalRevokes.filter((event) => event.token === reg.token);
+    const mineRpc = rpcs.filter((event) => event.token === reg.token);
+    assert.equal(mineRevoke.length, 1, `${reg.project}: 全部收尾后注销必须恰好一次`);
+    assert.ok(mineRevoke[0].seq > mineRpc[0].seq, `${reg.project}: 注销必须在 RPC 之后`);
+  }
+});
+
+/* ───────────────── 用例 5：共享注册在飞 + 32 项目 + 重复 dispose ───────────────── */
+
+test('ADV-003: 共享注册在飞 + 32 项目 + 重复 dispose——在途结束前不注销，之后每条恰好一次', async (t) => {
+  const events = [];
+  let issued = 0;
+  let releaseShared;
+  const sharedGate = new Promise((resolve) => { releaseShared = resolve; });
+  const sharedProject = 'adv003-shared';
+  const client = {
+    async register({ url, project }) {
+      issued += 1;
+      const token = tokenForSeed(200 + issued);
+      events.push({ type: 'register', token, project, url, seq: events.length });
+      return { ok: true, token, scope: { level: 'project', projectKey: project } };
+    },
+    async mcp({ url, token }, toolName, params) {
+      const project = params.project ?? params.projectKey;
+      events.push({ type: 'mcp', token, project, toolName, url, seq: events.length });
+      if (project === sharedProject) await sharedGate;
+      return { kind: 'response', result: { ok: true, value: {} } };
+    },
+    async rpc({ url, token }, action, params) {
+      events.push({ type: 'rpc', token, project: params.projectKey, action, url, seq: events.length });
+      return { kind: 'response', result: { ok: true, value: { sessions: [] } } };
+    },
+    async revoke({ url, token }) {
+      events.push({ type: 'revoke', token, url, seq: events.length });
+      return { ok: true };
+    },
+  };
+  const link = injectedLink({ client });
+  const sharedA = link.callTool('debug_session', { project: sharedProject, action: 'probes' });
+  const sharedB = link.callTool('debug_session', { project: sharedProject, action: 'probes' });
+  await waitFor(() => {
+    const calls = events.filter((event) => event.type === 'mcp' && event.project === sharedProject).length;
+    return calls === 2 ? true : null;
+  }, { label: '两个共享调用进入在飞枚举' });
+  const sharedToken = events.find((event) => event.type === 'register').token;
+  assert.equal(events.filter((event) => event.type === 'register').length, 1, '同项目共享一次注册');
+
+  const others = Array.from({ length: 32 }, (_, index) => `adv003-other-${index}`);
+  const otherResults = await Promise.all(others.map((project) => link.callTool('serial_list', { project })));
+  assert.equal(otherResults.every((result) => result.ok === true), true);
+  assert.equal(events.filter((event) => event.type === 'register').length, 33);
+  assert.equal(events.filter((event) => event.type === 'rpc').length, 32);
+  assert.equal(events.filter((event) => event.type === 'revoke').length, 0, '请求放行前不得提前注销');
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    releaseShared();
+  };
+  const d1 = link.dispose();
+  const d2 = link.dispose();
+  try {
+    await new Promise((resolve) => { setTimeout(resolve, 30); });
+    assert.equal(events.filter((event) => event.type === 'revoke').length, 0,
+      'dispose 等待在途期间不得提前注销任何注册');
+    let sharedSettled = false;
+    Promise.all([sharedA, sharedB]).then(() => { sharedSettled = true; });
+    await new Promise((resolve) => { setTimeout(resolve, 5); });
+    assert.equal(sharedSettled, false, '放行前共享请求不得被提前结束');
+
+    const marker = events.length;
+    events.push({ type: 'release', seq: events.length });
+    release();
+    const [aResult, bResult] = await Promise.all([sharedA, sharedB]);
+    assert.equal(aResult.ok, true, JSON.stringify(aResult.error));
+    assert.equal(bResult.ok, true, JSON.stringify(bResult.error));
+    await Promise.all([d1, d2]);
+    assert.equal(d1, d2, '重复 dispose 必须返回同一次收尾 Promise');
+
+    const regs = events.filter((event) => event.type === 'register');
+    const revokes = events.filter((event) => event.type === 'revoke');
+    assert.equal(regs.length, 33);
+    assert.equal(new Set(regs.map((event) => event.token)).size, 33, '每笔注册令牌唯一');
+    assert.equal(revokes.length, 33, '关闭收尾每条注册恰好注销一次');
+    for (const reg of regs) {
+      const mineReg = regs.filter((event) => event.token === reg.token);
+      assert.equal(mineReg.length, 1);
+      const mineRevoke = revokes.filter((event) => event.token === reg.token);
+      assert.equal(mineRevoke.length, 1, `${reg.project}: 注销恰好一次`);
+      assert.ok(mineRevoke[0].seq > marker, `${reg.project}: 注销必须在在途放行之后`);
+      const uses = events.filter((event) => (event.type === 'mcp' || event.type === 'rpc') && event.token === reg.token);
+      if (reg.token === sharedToken) {
+        assert.equal(uses.length, 2, '共享注册承载两次在飞调用');
+        assert.ok(mineRevoke[0].seq > Math.max(...uses.map((event) => event.seq)));
+      } else {
+        assert.equal(uses.length, 1, '每个项目各一次调用');
+        assert.ok(mineRevoke[0].seq > uses[0].seq);
+      }
+    }
+    await link.dispose();
+    assert.equal(events.filter((event) => event.type === 'revoke').length, 33, '再次 dispose 不得重复注销');
+  } finally {
+    release();
+    await Promise.allSettled([sharedA, sharedB]);
+  }
+});
+
+/* ───────────────── 用例 6：fetchImpl 暂扣已完成的注册响应 + 重复 dispose ───────────────── */
+
+test('ADV-003: 注册响应被暂扣时重复 dispose 共享收尾，放行后请求完成且晚到注册注销一次', async (t) => {
+  const events = [];
+  let issued = 0;
+  let releaseRegister;
+  let registerHeld = false;
+  const registerGate = new Promise((resolve) => { releaseRegister = resolve; });
+  const project = 'adv003-held';
+  const mockFetch = async (url, init = {}) => {
+    const pathname = new URL(url).pathname;
+    const tokenHeader = init.headers?.[TOKEN_HEADER];
+    if (pathname === '/client/register') {
+      const body = JSON.parse(String(init.body));
+      issued += 1;
+      const token = tokenForSeed(300 + issued);
+      events.push({ type: 'register', token, project: body.project, url, seq: events.length });
+      // 响应已经由“Host”完成，但暂扣到放行才交回代理（模拟注册在关闭期间晚到）。
+      const response = new Response(JSON.stringify({
+        clientId: 1,
+        token,
+        scope: { level: 'project', projectKey: body.project },
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+      registerHeld = true;
+      await registerGate;
+      events.push({ type: 'register-delivered', token, seq: events.length });
+      return response;
+    }
+    if (pathname === '/rpc') {
+      const body = JSON.parse(String(init.body));
+      events.push({ type: 'rpc', token: tokenHeader, project: body.params?.projectKey, action: body.action, url, seq: events.length });
+      return new Response(JSON.stringify({ ok: true, value: { sessions: [] } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    if (pathname === '/client/revoke') {
+      events.push({ type: 'revoke', token: tokenHeader, url, seq: events.length });
+      return new Response(JSON.stringify({ ok: true, value: { revoked: true } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: false, error: { code: 'host/not-found', message: 'not found' } }), {
+      status: 404,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+  const link = injectedLink({ fetchImpl: mockFetch, closeGlobalDispatcher: false });
+  const first = link.callTool('serial_list', { project });
+  const second = link.callTool('serial_list', { project });
+  await waitFor(() => (events.filter((event) => event.type === 'register').length === 1 ? true : null), {
+    label: '注册请求已发出并被暂扣',
+  });
+  assert.equal(registerHeld, true);
+  assert.equal(events.filter((event) => event.type === 'rpc').length, 0);
+
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    releaseRegister();
+  };
+  const d1 = link.dispose();
+  const d2 = link.dispose();
+  try {
+    await new Promise((resolve) => { setTimeout(resolve, 30); });
+    assert.equal(events.filter((event) => event.type === 'revoke').length, 0,
+      '注册响应尚未放行前不得注销或关闭连接池');
+    events.push({ type: 'release', seq: events.length });
+    release();
+    const [r1, r2] = await Promise.all([first, second]);
+    assert.equal(r1.ok, true, JSON.stringify(r1.error));
+    assert.equal(r2.ok, true, JSON.stringify(r2.error));
+    await Promise.all([d1, d2]);
+
+    const regs = events.filter((event) => event.type === 'register');
+    const delivered = events.filter((event) => event.type === 'register-delivered');
+    const rpcs = events.filter((event) => event.type === 'rpc');
+    const revokes = events.filter((event) => event.type === 'revoke');
+    assert.equal(regs.length, 1, '两个请求共享一次注册');
+    assert.equal(delivered.length, 1);
+    assert.equal(rpcs.length, 2);
+    assert.equal(revokes.length, 1, '晚到注册必须在关闭收尾中恰好注销一次');
+    assert.equal(rpcs.every((event) => event.token === regs[0].token), true);
+    assert.equal(revokes[0].token, regs[0].token);
+    assert.ok(revokes[0].seq > Math.max(...rpcs.map((event) => event.seq)), '注销必须在两个请求完成之后');
+    assert.ok(revokes[0].seq > delivered[0].seq);
+    assert.equal(d1, d2, '重复 dispose 必须返回同一次收尾 Promise');
+    await link.dispose();
+    assert.equal(events.filter((event) => event.type === 'revoke').length, 1, '再次 dispose 不得重复注销');
+  } finally {
+    release();
+    await Promise.allSettled([first, second]);
+  }
 });
