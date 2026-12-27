@@ -86,6 +86,7 @@ import {
   physicalPortResourceKeys,
 } from './physical-port-lock.js';
 import { createDeviceClaimStore } from './device-claim-store.js';
+import { observeClientRevocations } from './client-registry.js';
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 
@@ -320,6 +321,7 @@ function loadElfRegistry(env, elfs) {
  *   requestTimeoutMs?: number,
  *   sessionBudget?: number | null,
  *   portGroupBudget?: number | null,
+ *   clientRegistry?: object | null,
  * }} [options]
  */
 export function createDebugToolService({
@@ -347,6 +349,7 @@ export function createDebugToolService({
   portGroupBudget = null,
   deviceClaims = null,
   physicalPortLock = null,
+  clientRegistry = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
@@ -426,6 +429,8 @@ export function createDebugToolService({
   const experiments = new Map();
   const requestCache = new Map();
   const discoveredProbeIdentities = new Map();
+  const discoveryLookupStats = { lookups: 0, fallbackScans: 0, scannedEntries: 0, staleWritebacksRejected: 0 };
+  let stopClientRevocationObserver = null;
   const generationByTarget = new Map();
   const sourceTraces = new Map();
   let adapterSequence = 0;
@@ -442,6 +447,36 @@ export function createDebugToolService({
   let experimentSequence = 0;
   const sessionRegistry = registry !== null && typeof registry?.add === 'function' ? registry : null;
   const registeredDebugChannels = new Set();
+
+  /** ADV-003：随可信客户端注销回收其发现选择；只删该 clientId 的条目，不清存活选择、不绕过身份复核。 */
+  function reclaimClientDiscoverySelections(clientIds) {
+    if (!Array.isArray(clientIds) || clientIds.length === 0) return 0;
+    const markers = clientIds
+      .filter((clientId) => Number.isInteger(clientId))
+      .map((clientId) => `\u0000client:${clientId}\u0000`);
+    if (markers.length === 0) return 0;
+    let removed = 0;
+    for (const key of [...discoveredProbeIdentities.keys()]) {
+      for (const marker of markers) {
+        if (key.includes(marker)) {
+          discoveredProbeIdentities.delete(key);
+          removed += 1;
+          break;
+        }
+      }
+    }
+    return removed;
+  }
+
+  if (clientRegistry !== null && typeof clientRegistry === 'object') {
+    try {
+      stopClientRevocationObserver = observeClientRevocations(clientRegistry, (clientIds) => {
+        reclaimClientDiscoverySelections(clientIds);
+      });
+    } catch {
+      stopClientRevocationObserver = null;
+    }
+  }
 
   // PR #9：共享物理端口互斥（item195 唯一实现）保留；授权来源是宿主连接+项目令牌，
   // 设备认领仅用于归属/时间线，不参与放行。
@@ -2152,6 +2187,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   async function actionProbes(ctx, params, scope) {
     const unknown = unknownKeyProblem(params, []);
     if (unknown !== null) return debugEnvelopeError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
+    // 在挂起枚举之前记录发起请求的那次客户端注册：只比对可复用的 clientId 会把轮换后
+    // 重新注册复用的 ID 误认作同一调用方，导致旧请求回填或覆盖新选择。
+    const discoveryEpoch = typeof ctx?.discoveryEpoch === 'string' ? ctx.discoveryEpoch : null;
     const base = {
       source: 'system-enumeration',
       touchedHardware: false,
@@ -2195,7 +2233,20 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const errors = visibleProbeErrorsOf(ctx, parts.errors);
     const failed = failure !== null || (isPlainObject(result) && result.failed === true);
     const authorized = parts.authorized.slice(0, 32);
-    if (!failed) {
+    // 回填前重新确认：服务仍存活、调用方仍是发起请求的那次注册（不是仅 clientId 相同的复用号）。
+    // 注销、root 轮换或 dispose 后放行的旧枚举绝不重新写入选择缓存，也不覆盖新调用方的选择。
+    const liveDiscoveryCtx = active && discoveryEpoch !== null
+      && typeof ctx?.liveAuthorize === 'function'
+      ? ctx.liveAuthorize()
+      : null;
+    const discoveryStillValid = active && !disposing
+      && discoveryEpoch !== null
+      && liveDiscoveryCtx !== null
+      && liveDiscoveryCtx.discoveryEpoch === discoveryEpoch;
+    if (!discoveryStillValid && !failed && authorized.length > 0) {
+      discoveryLookupStats.staleWritebacksRejected += 1;
+    }
+    if (!failed && discoveryStillValid) {
       // 选择绑定到可信调用方与已确认的稳定目标：只更新本次成功发现且已授权的目标条目；
       // 空扫描、错误、无关目标或另一调用方的发现都不覆盖原选择。失效选择只能由原调用方
       // 成功重新发现同一稳定目标后刷新。
@@ -2602,14 +2653,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 再按规范化路径匹配同路径旧选择，防止相同路径换板后绕过复核。无匹配则保留首连行为。
    */
   function findDiscoveredProbeSelection(ctx, scope, probe) {
+    discoveryLookupStats.lookups += 1;
     const targetKey = probeStableTargetKeyOf(probe);
     if (targetKey !== null) {
       const direct = discoveredProbeIdentities.get(probeSelectionKeyOf(ctx, scope, targetKey));
       if (direct !== undefined) return direct;
     }
+    discoveryLookupStats.fallbackScans += 1;
     const current = probeIdentityFieldsOf(probe);
     const prefix = `${scope.projectKey}\u0000${discoveryCallerKeyOf(ctx)}\u0000`;
     for (const [key, fields] of discoveredProbeIdentities) {
+      discoveryLookupStats.scannedEntries += 1;
       if (!key.startsWith(prefix)) continue;
       const storedRef = canonicalProbeRefOf(fields?.probeRef);
       const storedLocator = canonicalPortPath(textOf(fields?.locator));
@@ -7472,6 +7526,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         total: historyBytes,
       },
       requests: requestCache.size,
+      discoveredSelections: discoveredProbeIdentities.size,
+      discoveryLookup: {
+        lookups: discoveryLookupStats.lookups,
+        fallbackScans: discoveryLookupStats.fallbackScans,
+        scannedEntries: discoveryLookupStats.scannedEntries,
+        staleWritebacksRejected: discoveryLookupStats.staleWritebacksRejected,
+      },
       // N5：所有经 DebugSession 的在途请求（含 state 刷新与 run 前 state/targets 复核）统一可观测；
       // close 清理自身的断点/观察点移除也算在内，close 完成后应回到 0。
       inFlightSessionCommands: [...sessions.values()].filter((record) => record.inFlight !== null).length,
@@ -7544,6 +7605,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     }
     requestCache.clear();
+    if (stopClientRevocationObserver !== null) {
+      try { stopClientRevocationObserver(); } catch { /* 取消订阅失败不阻塞关闭 */ }
+      stopClientRevocationObserver = null;
+    }
     discoveredProbeIdentities.clear();
     if (ownsLedger) {
       persistRequestLedger();

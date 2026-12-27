@@ -19,7 +19,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { entryVisible } from './project-scope.js';
@@ -41,6 +41,175 @@ const SNAPSHOT_RENAME_ATTEMPTS = 3;
 const SNAPSHOT_RENAME_RETRY_MS = 10;
 const DEFAULT_COMPACT_THRESHOLD_BYTES = 64 * 1024 * 1024;
 
+/**
+ * ADV-006 容量可观测预算（预期运行周期口径：item 201 量化 10 万 / 100 万次操作）：
+ *  - 启动时调用方按默认值计算预警/严重阈值；snapshot 上限 512 MiB 是 Node 单字符串天花板。
+ *  - 10 万显式操作实测：state 显式快照约 62.6 MiB / 索引约 24.4 MiB；open/end 显式快照
+ *    约 119 MiB / 索引约 26.8 MiB（均低于 warn 阈值）。100 万 state 隐式快照约 336 MiB，
+ *    跨过 snapshot warn (256 MiB) 但未到 critical (384 MiB)，压缩/重启均低于 30s 预算。
+ *  - 幂等索引预算 64 MiB（item 201 约定）：仅在实测超过该预算时才收敛索引保留策略；
+ *    当前 10 万显式操作实测低于 warn/critical，不预先裁剪。
+ *  - journal warn 取 compactThreshold 的 75%，critical 取 compactThreshold（默认 64 MiB 自动压缩）。
+ */
+export const PERSISTENT_CAPACITY_BUDGET = Object.freeze({
+  expectedRuntimeCycleOperations: 100_000,
+  snapshotCeilingBytes: 512 * 1024 * 1024,
+  snapshotWarnBytes: 256 * 1024 * 1024,
+  snapshotCriticalBytes: 384 * 1024 * 1024,
+  operationIndexWarnBytes: 48 * 1024 * 1024,
+  operationIndexCriticalBytes: 64 * 1024 * 1024,
+  journalWarnRatio: 0.75,
+});
+
+function normalizeCapacityBudget(custom) {
+  if (custom === null || custom === undefined) return PERSISTENT_CAPACITY_BUDGET;
+  if (typeof custom !== 'object' || Array.isArray(custom)) {
+    throw new TypeError('capacityBudget must be an object');
+  }
+  const budget = { ...PERSISTENT_CAPACITY_BUDGET, ...custom };
+  for (const name of [
+    'expectedRuntimeCycleOperations',
+    'snapshotCeilingBytes',
+    'snapshotWarnBytes',
+    'snapshotCriticalBytes',
+    'operationIndexWarnBytes',
+    'operationIndexCriticalBytes',
+  ]) {
+    if (!Number.isInteger(budget[name]) || budget[name] < 1) {
+      throw new TypeError(`capacityBudget.${name} must be a positive integer`);
+    }
+  }
+  if (!Number.isFinite(budget.journalWarnRatio) || budget.journalWarnRatio <= 0 || budget.journalWarnRatio > 1) {
+    throw new TypeError('capacityBudget.journalWarnRatio must be in (0, 1]');
+  }
+  if (budget.snapshotWarnBytes > budget.snapshotCriticalBytes) {
+    throw new TypeError('capacityBudget.snapshotWarnBytes must not exceed snapshotCriticalBytes');
+  }
+  if (budget.operationIndexWarnBytes > budget.operationIndexCriticalBytes) {
+    throw new TypeError('capacityBudget.operationIndexWarnBytes must not exceed operationIndexCriticalBytes');
+  }
+  if (budget.snapshotCriticalBytes > budget.snapshotCeilingBytes) {
+    throw new TypeError('capacityBudget.snapshotCriticalBytes must not exceed snapshotCeilingBytes');
+  }
+  return Object.freeze(budget);
+}
+
+function operationIndexRecordOf(operationKey, entry) {
+  return Object.freeze({
+    key: operationKey,
+    seq: Number.isInteger(entry.seq) ? entry.seq : 0,
+    t: entry.t,
+    devSessionId: typeof entry.devSessionId === 'string' ? entry.devSessionId : null,
+    roundId: typeof entry.roundId === 'string'
+      ? entry.roundId
+      : (typeof entry.round?.roundId === 'string' ? entry.round.roundId : null),
+  });
+}
+
+function operationIndexRecordBytes(record) {
+  return Buffer.byteLength(JSON.stringify(record), 'utf8');
+}
+
+function capacityStatusOf({
+  budget,
+  compactThresholdBytes,
+  snapshotBytes,
+  journalBytes,
+  operationIndexEntries,
+  operationIndexRecordBytes,
+  degraded,
+  snapshotUncertain = false,
+  journalUncertain = false,
+}) {
+  // 幂等索引字节按快照 operations 紧凑数组口径（记录字节 + 逗号/括号），空索引为 0。
+  const operationIndexBytes = operationIndexEntries === 0
+    ? 0
+    : operationIndexRecordBytes + operationIndexEntries + 1;
+  const thresholds = Object.freeze({
+    snapshotCeilingBytes: budget.snapshotCeilingBytes,
+    snapshotWarnBytes: budget.snapshotWarnBytes,
+    snapshotCriticalBytes: budget.snapshotCriticalBytes,
+    operationIndexWarnBytes: budget.operationIndexWarnBytes,
+    operationIndexCriticalBytes: budget.operationIndexCriticalBytes,
+    journalWarnBytes: Math.max(0, Math.floor(compactThresholdBytes * budget.journalWarnRatio)),
+    journalCriticalBytes: compactThresholdBytes,
+  });
+  const warnings = [];
+  const addWarning = (metric, level, actualBytes, thresholdBytes, code, extra = {}) => {
+    warnings.push(Object.freeze({
+      code,
+      metric,
+      level,
+      actualBytes,
+      thresholdBytes,
+      expectedRuntimeCycleOperations: budget.expectedRuntimeCycleOperations,
+      ...extra,
+      message: `${metric} ${actualBytes} B 达到${level === 'critical' ? '严重' : '预警'}阈值 ${thresholdBytes} B`
+        + `（${code}；预期运行周期 ${budget.expectedRuntimeCycleOperations} 次操作）`,
+    }));
+  };
+  if (snapshotBytes >= thresholds.snapshotCriticalBytes) {
+    addWarning('snapshotBytes', 'critical', snapshotBytes, thresholds.snapshotCriticalBytes,
+      'persistent-snapshot-capacity-critical');
+  } else if (snapshotBytes >= thresholds.snapshotWarnBytes) {
+    addWarning('snapshotBytes', 'warning', snapshotBytes, thresholds.snapshotWarnBytes,
+      'persistent-snapshot-capacity-warning');
+  }
+  if (operationIndexEntries > 0) {
+    if (operationIndexBytes >= thresholds.operationIndexCriticalBytes) {
+      addWarning('operationIndexBytes', 'critical', operationIndexBytes, thresholds.operationIndexCriticalBytes,
+        'persistent-operation-index-critical', { entries: operationIndexEntries });
+    } else if (operationIndexBytes >= thresholds.operationIndexWarnBytes) {
+      addWarning('operationIndexBytes', 'warning', operationIndexBytes, thresholds.operationIndexWarnBytes,
+        'persistent-operation-index-warning', { entries: operationIndexEntries });
+    }
+  }
+  if (journalBytes > 0 && journalBytes >= thresholds.journalCriticalBytes) {
+    addWarning('journalBytes', 'critical', journalBytes, thresholds.journalCriticalBytes,
+      'persistent-journal-capacity-critical');
+  } else if (journalBytes > 0 && journalBytes >= thresholds.journalWarnBytes) {
+    addWarning('journalBytes', 'warning', journalBytes, thresholds.journalWarnBytes,
+      'persistent-journal-capacity-warning');
+  }
+  // 故障后若未能核实文件实际占用，容量结论不得当作健康值：明确标示不确定并给出 warning。
+  const uncertainMetrics = [
+    ...snapshotUncertain ? ['snapshotBytes'] : [],
+    ...journalUncertain ? ['journalBytes'] : [],
+  ];
+  if (uncertainMetrics.length > 0) {
+    warnings.push(Object.freeze({
+      code: 'persistent-capacity-unverified',
+      metric: uncertainMetrics.join(','),
+      level: 'warning',
+      actualBytes: null,
+      thresholdBytes: null,
+      expectedRuntimeCycleOperations: budget.expectedRuntimeCycleOperations,
+      uncertain: true,
+      message: `${uncertainMetrics.join(',')} 在写入/压缩故障后无法核实实际文件占用，容量结果不确定`,
+    }));
+  }
+  const level = warnings.some((warning) => warning.level === 'critical')
+    ? 'critical'
+    : (warnings.length > 0 ? 'warning' : 'ok');
+  return Object.freeze({
+    level,
+    status: level,
+    degraded,
+    uncertain: uncertainMetrics.length > 0,
+    uncertainMetrics: Object.freeze(uncertainMetrics),
+    snapshotBytes,
+    journalBytes,
+    operationIndexEntries,
+    operationIndexBytes,
+    thresholds,
+    expectedRuntimeCycle: Object.freeze({
+      operations: budget.expectedRuntimeCycleOperations,
+      basis: 'item-201-quantified-100k-1000000-ops',
+    }),
+    warnings: Object.freeze(warnings),
+  });
+}
+
 const DEFAULT_FILE_SYSTEM = Object.freeze({
   existsSync,
   mkdirSync,
@@ -51,6 +220,7 @@ const DEFAULT_FILE_SYSTEM = Object.freeze({
   closeSync,
   renameSync,
   unlinkSync,
+  statSync,
 });
 
 function normalizeFileSystem(custom) {
@@ -704,6 +874,11 @@ export class PersistentSessionStore {
   #seq = 0;
   #journalBytes = 0;
   #journalNeedsSeparator = false;
+  #snapshotBytes = 0;
+  #operationIndexBytes = 0;
+  #capacityBudget;
+  #snapshotUncertain = false;
+  #journalUncertain = false;
   /** 读/校验/历史缺件/写失败等不可确认时的降级状态；非 null 时禁止任何写入/压缩/清理。 */
   #degraded = null;
   /** 日志末尾存在可证未提交的坏尾；下次写入前必须先落盘验真新快照再退役旧日志。 */
@@ -718,6 +893,7 @@ export class PersistentSessionStore {
     now = Date.now,
     fileSystem = null,
     compactThresholdBytes = DEFAULT_COMPACT_THRESHOLD_BYTES,
+    capacityBudget = null,
   } = {}) {
     this.#filePath = typeof filePath === 'string' && filePath.trim() !== '' ? filePath : null;
     this.#journalPath = this.#filePath === null ? null : `${this.#filePath}.journal`;
@@ -726,6 +902,7 @@ export class PersistentSessionStore {
     this.#compactThresholdBytes = Number.isInteger(compactThresholdBytes) && compactThresholdBytes >= 0
       ? compactThresholdBytes
       : DEFAULT_COMPACT_THRESHOLD_BYTES;
+    this.#capacityBudget = normalizeCapacityBudget(capacityBudget);
     if (this.#filePath !== null) this.#load();
   }
 
@@ -755,6 +932,17 @@ export class PersistentSessionStore {
       message: this.#degraded?.message ?? null,
       sequence: this.#seq,
       journalTailUncommitted: this.#journalTailUncommitted,
+      capacity: capacityStatusOf({
+        budget: this.#capacityBudget,
+        compactThresholdBytes: this.#compactThresholdBytes,
+        snapshotBytes: this.#snapshotBytes,
+        journalBytes: this.#journalBytes,
+        operationIndexEntries: this.#operationIndex.size,
+        operationIndexRecordBytes: this.#operationIndexBytes,
+        degraded: this.#degraded !== null,
+        snapshotUncertain: this.#snapshotUncertain,
+        journalUncertain: this.#journalUncertain,
+      }),
     });
   }
 
@@ -773,6 +961,61 @@ export class PersistentSessionStore {
       message,
       ...details,
     });
+  }
+
+  /** 故障后核实文件实际占用；无法核实返回 null，供容量状态区分“实占”与“不确定”。 */
+  #actualFileBytes(path) {
+    if (path === null || typeof this.#fs.statSync !== 'function') return null;
+    try {
+      const size = this.#fs.statSync(path)?.size;
+      return Number.isInteger(size) && size >= 0 ? size : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 启动诊断路径：按可核实实占预警，无法核实时明确标示不确定；正常新库（文件不存在）不误报。
+   * existsSync 本身也可能持续抛错，因此存在性检查容错为 null（未知），再尝试 stat 核实大小；
+   * 诊断路径自身绝不抛错打断原有只读降级。
+   */
+  #capLoadBytes(path, metric) {
+    try {
+      let exists = null;
+      if (typeof this.#fs.existsSync === 'function') {
+        try { exists = Boolean(this.#fs.existsSync(path)); } catch { exists = null; }
+      }
+      const actual = this.#actualFileBytes(path);
+      let bytes = null;
+      let uncertain = false;
+      if (exists === false) {
+        bytes = 0;
+        uncertain = false;
+      } else if (actual !== null) {
+        bytes = actual;
+        uncertain = false;
+      } else {
+        bytes = null;
+        uncertain = true;
+      }
+      if (metric === 'snapshotBytes') {
+        if (bytes !== null) this.#snapshotBytes = bytes;
+        this.#snapshotUncertain = uncertain;
+      } else {
+        if (bytes !== null) this.#journalBytes = bytes;
+        this.#journalUncertain = uncertain;
+      }
+    } catch {
+      // 诊断路径自身容错：不打断原有只读降级与原始降级原因。
+      if (metric === 'snapshotBytes') this.#snapshotUncertain = true;
+      else this.#journalUncertain = true;
+    }
+  }
+
+  /** 对未验证的一侧分别独立核实快照与日志，任一文件出错都不掩盖另一侧已知超限。 */
+  #capLoadAccounting(snapshotVerified, journalVerified) {
+    if (!snapshotVerified) this.#capLoadBytes(this.#filePath, 'snapshotBytes');
+    if (!journalVerified) this.#capLoadBytes(this.#journalPath, 'journalBytes');
   }
 
   #assertWritable(operation) {
@@ -806,17 +1049,16 @@ export class PersistentSessionStore {
     return this.#operationIndex.get(operationKey) ?? null;
   }
 
+  #storeOperationRecord(operationKey, record) {
+    const previous = this.#operationIndex.get(operationKey);
+    if (previous !== undefined) this.#operationIndexBytes -= operationIndexRecordBytes(previous);
+    this.#operationIndex.set(operationKey, record);
+    this.#operationIndexBytes += operationIndexRecordBytes(record);
+  }
+
   #rememberOperation(operationKey, entry) {
     if (!isTrustedOperationKey(operationKey)) return;
-    this.#operationIndex.set(operationKey, Object.freeze({
-      key: operationKey,
-      seq: entry.seq,
-      t: entry.t,
-      devSessionId: typeof entry.devSessionId === 'string' ? entry.devSessionId : null,
-      roundId: typeof entry.roundId === 'string'
-        ? entry.roundId
-        : (typeof entry.round?.roundId === 'string' ? entry.round.roundId : null),
-    }));
+    this.#storeOperationRecord(operationKey, operationIndexRecordOf(operationKey, entry));
   }
 
   /* ─────────────────────────── 读口 ─────────────────────────── */
@@ -2022,6 +2264,15 @@ export class PersistentSessionStore {
           // 失败收尾关闭错误不覆盖原始故障；原件保持故障时字节。
         }
       }
+      // 整行写盘后 fsync/close 失败时，日志实际占用已增长但尚未确认提交：
+      // 能 stat 到实占就按实占预警（而非守住旧值 0），不能则明确标示不确定。
+      const actualJournalBytes = this.#actualFileBytes(this.#journalPath);
+      if (actualJournalBytes !== null) {
+        this.#journalBytes = actualJournalBytes;
+        this.#journalUncertain = false;
+      } else {
+        this.#journalUncertain = true;
+      }
       const reason = stage === 'fsync'
         ? 'journal-sync-failed'
         : (stage === 'close' ? 'journal-close-failed' : 'journal-write-failed');
@@ -2044,7 +2295,8 @@ export class PersistentSessionStore {
       this.#setDegraded(reason, message, details);
       throw new PersistentSessionError('session/persistent-save-failed', message, details);
     }
-    this.#journalBytes += buffer.length;
+    this.#journalBytes = this.#actualFileBytes(this.#journalPath) ?? (this.#journalBytes + buffer.length);
+    this.#journalUncertain = false;
     this.#journalNeedsSeparator = false;
   }
 
@@ -2064,6 +2316,7 @@ export class PersistentSessionStore {
       });
     }
     this.#journalBytes = 0;
+    this.#journalUncertain = false;
     this.#journalNeedsSeparator = false;
     this.#journalTailUncommitted = false;
   }
@@ -2170,7 +2423,17 @@ export class PersistentSessionStore {
       verifyText(temporary, 'temporary');
       this.#renameSnapshotWithRetry(temporary, this.#filePath);
       verifyText(this.#filePath, 'target');
+      this.#snapshotBytes = buffer.length;
+      this.#snapshotUncertain = false;
     } catch (error) {
+      // rename 成功但目标验读失败时，主文件已被新快照替换：按实际占用预警，绝不继续报旧字节。
+      const actualSnapshotBytes = this.#actualFileBytes(this.#filePath);
+      if (actualSnapshotBytes !== null) {
+        this.#snapshotBytes = actualSnapshotBytes;
+        this.#snapshotUncertain = false;
+      } else {
+        this.#snapshotUncertain = true;
+      }
       if (fd !== null) {
         try {
           this.#fs.closeSync(fd);
@@ -2440,6 +2703,7 @@ export class PersistentSessionStore {
     try {
       snapshotExists = this.#fs.existsSync(this.#filePath);
     } catch (error) {
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('snapshot-read-failed', '检查持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2448,6 +2712,7 @@ export class PersistentSessionStore {
     try {
       journalExists = this.#fs.existsSync(this.#journalPath);
     } catch (error) {
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('journal-read-failed', '检查持久日志失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2456,6 +2721,7 @@ export class PersistentSessionStore {
 
     // 仅当快照与日志都不存在（确认是新库）才允许初始化。
     if (!snapshotExists && !journalExists) {
+      this.#capLoadAccounting(false, false);
       this.#seq = 0;
       try {
         this.#writeSnapshotVerified();
@@ -2469,6 +2735,7 @@ export class PersistentSessionStore {
       return;
     }
     if (!snapshotExists && journalExists) {
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('journal-history-missing', '只有增量日志而缺少主快照（历史缺件），已保留原件并禁止写入');
       return;
     }
@@ -2476,7 +2743,10 @@ export class PersistentSessionStore {
     let snapshotText;
     try {
       snapshotText = this.#fs.readFileSync(this.#filePath, 'utf8');
+      this.#snapshotBytes = Buffer.byteLength(snapshotText, 'utf8');
+      this.#snapshotUncertain = false;
     } catch (error) {
+      this.#capLoadAccounting(false, false);
       this.#setDegraded('snapshot-read-failed', '读取持久快照失败，已保留原件并禁止写入', {
         errorCode: typeof error?.code === 'string' ? error.code : null,
       });
@@ -2486,16 +2756,19 @@ export class PersistentSessionStore {
     try {
       snapshotDocument = JSON.parse(snapshotText);
     } catch {
+      this.#capLoadAccounting(true, false);
       this.#setDegraded('snapshot-corrupt', '持久快照 JSON 解析失败，已保留原件并禁止写入');
       return;
     }
     const snapshotProblem = snapshotDocumentProblem(snapshotDocument);
     if (snapshotProblem !== null) {
+      this.#capLoadAccounting(true, false);
       this.#setDegraded(snapshotProblem.reason, snapshotProblem.message);
       return;
     }
     const built = this.#buildSessionsFromSnapshot(snapshotDocument, now);
     if (!built.ok) {
+      this.#capLoadAccounting(true, false);
       this.#setDegraded(built.reason, built.message);
       return;
     }
@@ -2509,13 +2782,7 @@ export class PersistentSessionStore {
       for (const operation of snapshotDocument.operations) {
         // 旧版（c7c48491 及更早）快照里的 operations 键由内容推导，不可信，直接忽略。
         if (!isTrustedOperationKey(operation.key)) continue;
-        this.#operationIndex.set(operation.key, Object.freeze({
-          key: operation.key,
-          seq: operation.seq,
-          t: operation.t,
-          devSessionId: operation.devSessionId ?? null,
-          roundId: operation.roundId ?? null,
-        }));
+        this.#storeOperationRecord(operation.key, operationIndexRecordOf(operation.key, operation));
       }
     }
     let changed = built.changed;
@@ -2527,12 +2794,14 @@ export class PersistentSessionStore {
       try {
         journalText = this.#fs.readFileSync(this.#journalPath, 'utf8');
       } catch (error) {
+        this.#capLoadAccounting(true, false);
         this.#setDegraded('journal-read-failed', '读取持久增量日志失败，已保留原件并禁止写入', {
           errorCode: typeof error?.code === 'string' ? error.code : null,
         });
       }
       if (this.#degraded === null && typeof journalText === 'string' && journalText !== '') {
         this.#journalBytes = Buffer.byteLength(journalText, 'utf8');
+        this.#journalUncertain = false;
         const endsWithNewline = journalText.endsWith('\n');
         this.#journalNeedsSeparator = !endsWithNewline;
         const rawLines = journalText.split('\n');

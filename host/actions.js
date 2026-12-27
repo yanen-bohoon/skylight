@@ -2741,7 +2741,7 @@ export function createActionDispatcher({
   }
 
   let ctxRef = null;
-  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null) => (ctxRef = {
+  const context = (row, body, scope, client, clientRecord, identity, operation, clientId = null, liveAuthorize = null, highImpact = null, discoveryEpoch = null) => (ctxRef = {
     action: row.action,
     params: isPlainObject(body.params) ? body.params : {},
     // 请求体里的 `client` 只保留展示字段（name/pid/display kind）——不得用于权限或人机守卫。
@@ -2753,6 +2753,8 @@ export function createActionDispatcher({
     clientRecord: clientRecord ?? null,
     // 验证后的登记主体编号（root 为 null）：只用于幂等缓存/审计隔离，不是授权判据。
     clientId: Number.isInteger(clientId) ? clientId : null,
+    // 活体复核在途发现回填用的是"发起请求的那次注册"纪元，不是可复用的 clientId。
+    discoveryEpoch: typeof discoveryEpoch === 'string' ? discoveryEpoch : null,
     scope,
     services,
     bindings,
@@ -2844,14 +2846,6 @@ export function createActionDispatcher({
     const source = options !== null && typeof options === 'object' ? options : {};
     const { token } = source;
     const rawRequest = isPlainObject(body) ? body : {};
-    // 任一写/暂停前活体核验都从可信注册表现取令牌生命周期，绝不复用旧 ctx 快照。
-    const liveAuthorize = () => {
-      try {
-        return clientRegistry.authorize(token, hintOf(rawRequest.params));
-      } catch {
-        return null;
-      }
-    };
     const client = isPlainObject(rawRequest.client) ? rawRequest.client : {};
 
     // ① 令牌先于一切（含参数）：没有令牌的调用方不该从错误文案里读出参数规则。
@@ -2874,7 +2868,18 @@ export function createActionDispatcher({
     // ③a owner 2026-12-22：工具/RPC 的 `project`（映射为 projectKey 提示）若是已注册项目的源文件夹
     //     路径，统一在任何校验/授权/处理器之前解析成项目键；非路径/未命中保持原值。解析失败原样
     //     继续走既有授权，绝不放宽令牌作用域。
+    // 活体复核必须复用同一份解析后的提示；若沿用 rawRequest 的源码目录提示，
+    // 第 ⑤ 步解析后授过的请求会被活体复核误判为授权失效（选择缓存丢弃/换板漏检）。
+    // 解析放在令牌形状/客户端/动作校验之后，保持原有拒绝顺序。
     const request = await resolveProjectHints(rawRequest, services);
+    // 任一写/暂停前活体核验都从可信注册表现取令牌生命周期，绝不复用旧 ctx 快照。
+    const liveAuthorize = () => {
+      try {
+        return clientRegistry.authorize(token, hintOf(request.params));
+      } catch {
+        return null;
+      }
+    };
 
     // ④ 参数形状：只有一个码（B1）。Δ1 的级别白名单在这里，所以 `level:'session'` 先报形状错，
     //    不会被越权码盖住（"显式拒绝"与"级别不对"是两件事，壳要能分开排查）。
@@ -2890,7 +2895,7 @@ export function createActionDispatcher({
     } catch (error) {
       return authorizeFailure(error);
     }
-    const { scope, record, clientId } = authorized ?? {};
+    const { scope, record, clientId, discoveryEpoch } = authorized ?? {};
     if (scope === null || typeof scope !== 'object') {
       return failure('host/unauthorized', 'token is missing, unknown, or revoked');
     }
@@ -2990,7 +2995,8 @@ export function createActionDispatcher({
     // ⑦ 处理器执行 + 单一终态：取消/期限只在处理器没成功时覆盖结果（见 `finalResultOf`）。
     let result;
     try {
-      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact));
+      result = await row.run(context(row, request, scope, client, record, identity, operation, clientId, liveAuthorize, highImpact,
+        discoveryEpoch ?? null));
       if (result === null || typeof result !== 'object' || typeof result.ok !== 'boolean') {
         result = failure(INTERNAL, `动作 ${row.action} 的处理器没有给出结果信封`);
       }

@@ -757,7 +757,16 @@ export async function createMainHost({
   // 事件总线先造好再装配服务：状态迁移由服务在自己的迁移点发出（§4.5「事件与动作同源」），
   // 所以它必须比服务先生效，不能等服务建完再补挂。
   const wired = typeof services === 'function'
-    ? services({ warn, now, env, dataDir: resolvedDataDir, logsDir: resolvedLogsDir, events: host.events, registry: host.registry })
+    ? services({
+      warn,
+      now,
+      env,
+      dataDir: resolvedDataDir,
+      logsDir: resolvedLogsDir,
+      events: host.events,
+      registry: host.registry,
+      clientRegistry: clients,
+    })
     : (services ?? null);
   if (wired !== null) {
     host.services = wired;
