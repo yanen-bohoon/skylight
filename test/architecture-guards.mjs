@@ -892,7 +892,7 @@ export function nameTableViolations({ actionNames, eventNames, registryNames }) 
  * 以及属性/成员访问链（`ctx.signal`、`body.client.kind`、`import.meta.url`）——
  * 后者靠检查字面量前一个非空白字符是不是 `.` 或 `?.` 来识别。
  */
-const FILE_EXTENSION = /\.(json|ndjson|gz|js|mjs|css|html|htm|txt|md|svg|png|dll|exe|yml|yaml|lock|node)$/;
+const FILE_EXTENSION = /\.(json|ndjson|gz|js|mjs|css|html|htm|txt|md|svg|png|dll|exe|yml|yaml|lock|node|toml)$/;
 const ACTION_NAME_SHAPE = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$/;
 
 /** 形状像动作名但不是动作名的既有常量（参数标签、驱动名、调试目标、路径、dev 夹具动作）。

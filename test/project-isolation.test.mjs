@@ -542,7 +542,7 @@ test('project scope: flashing picks the session of the caller project', async ()
     service,
     processRunner: async (command, args) => {
       calls.push({ command, args });
-      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff', stderr: '' };
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: aa:bb:cc:dd:ee:ff\nFlash size: 4MB\n', stderr: '' };
     },
     fileSystem: { stat: async () => ({ isFile: () => true, size: 1 }), readFile: async () => Buffer.from('x') },
     resolveEsptool: async () => ({ command: 'python', args: ['-m', 'esptool'] }),
