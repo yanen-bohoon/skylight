@@ -73,6 +73,7 @@ import { loadElfFile } from './debug-elf.js';
 import {
   MAC_PATTERN,
   queryWindowsPnp,
+  resolveWindowsPnpQueryTimeoutMs,
   resolveWindowsProbePlan,
 } from './debug-probe-pnp.js';
 import { CHANNEL_ROLE } from './session-registry.js';
@@ -309,6 +310,7 @@ function loadElfRegistry(env, elfs) {
  *   listSerialPorts?: Function | null,
  *   platform?: string,
  *   pnpQuery?: Function | null,
+ *   pnpQueryTimeoutMs?: number | string | null,
  *   grants?: Array<object>,
  *   elfs?: object | null,
  *   closeTimeoutMs?: number,
@@ -331,6 +333,7 @@ export function createDebugToolService({
   listSerialPorts = null,
   platform = process.platform,
   pnpQuery = null,
+  pnpQueryTimeoutMs = null,
   grants = null,
   deferLedger = false,
   elfs = null,
@@ -357,6 +360,10 @@ export function createDebugToolService({
     }
     return null;
   };
+  const resolvedPnpQueryTimeoutMs = resolveWindowsPnpQueryTimeoutMs({
+    timeoutMs: pnpQueryTimeoutMs ?? undefined,
+    env,
+  });
   const resolveSessionBudget = () => {
     const configured = positiveBudget(sessionBudget)
       ?? positiveBudget(env?.[DEBUG_RESOURCE_ADMISSION.sessionBudgetEnv]);
@@ -1934,10 +1941,24 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * 歧义候选（probe-ambiguous）归属未确认，一律脱敏。
    */
   function probeErrorSummaryOf(entry) {
-    return {
+    const details = isPlainObject(entry?.details) ? entry.details : null;
+    const summary = {
       code: textOf(entry?.code) ?? 'probe-error',
       reason: textOf(entry?.reason) ?? 'unknown',
     };
+    const timeoutMs = Number.isInteger(entry?.timeoutMs)
+      ? entry.timeoutMs
+      : (Number.isInteger(details?.timeoutMs) ? details.timeoutMs : null);
+    if (timeoutMs !== null) summary.timeoutMs = timeoutMs;
+    const stage = textOf(entry?.stage) ?? textOf(details?.stage);
+    if (stage !== null) summary.stage = stage;
+    const stageDescription = textOf(entry?.stageDescription) ?? textOf(details?.stageDescription);
+    if (stageDescription !== null) summary.stageDescription = stageDescription;
+    const retryable = typeof entry?.retryable === 'boolean'
+      ? entry.retryable
+      : (typeof details?.retryable === 'boolean' ? details.retryable : null);
+    if (retryable !== null) summary.retryable = retryable;
+    return summary;
   }
 
   function probeErrorLocatorAllowed(ctx, entry) {
@@ -1994,6 +2015,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         const plan = await resolveWindowsProbePlan({
           ports,
           queryPnp: typeof pnpQuery === 'function' ? pnpQuery : queryWindowsPnp,
+          queryTimeoutMs: resolvedPnpQueryTimeoutMs,
         });
         const matched = [];
         const authorized = [];
