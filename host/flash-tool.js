@@ -2269,6 +2269,7 @@ async function performFlashAction({
     recordContext.sessionId = target.identity.id;
     recordContext.stableId = target.identity.stableId ?? null;
     recordContext.portAtStart = target.port ?? null;
+    recordContext.operator = exec?.operator ?? recordContext.operator ?? null;
   }
   if (isCancelled(exec)) return notExecutedCancelled(exec?.operationId);
   let { session, identity, port } = target;
@@ -2327,6 +2328,10 @@ async function performFlashAction({
   }
   // 操作计划绑定真实注册表：targetDeviceId + channelId + generation 与计划摘要一起进入锁内重验。
   const lockedBinding = operationBindingOf(service, identity.id, scope);
+  if (recordContext !== null && lockedBinding !== null) {
+    recordContext.channelId = lockedBinding.channelId ?? null;
+    recordContext.targetDeviceId = lockedBinding.targetDeviceId ?? null;
+  }
   if (lockedBinding === null) {
     if (typeof identity.stableId !== 'string' || identity.stableId === '') {
       return ensureNotExecutedShape(notExecutedFailure(DEVICE_WAIT_CODES.ambiguous, '设备身份不确定，禁止烧录/擦除'));
@@ -3096,6 +3101,38 @@ async function recordFlashOutcome({
     }),
   };
   await records.appendBestEffort(record);
+  if (service !== null && typeof service.recordPersistentOperation === 'function') {
+    try {
+      await service.recordPersistentOperation({
+        runtimeSessionId: sessionId,
+        kind: 'flash',
+        role: 'flash',
+        operationId: record.flashId,
+        state: record.outcome,
+        at: finishedAt,
+        operator: recordContext.operator ?? null,
+        channelId: recordContext.channelId ?? null,
+        detail: {
+          action: values.action,
+          flashId: record.flashId,
+          targetDeviceId: recordContext.targetDeviceId ?? null,
+          deviceId: record.deviceKey?.deviceId ?? null,
+          portAtStart: record.portAtStart,
+          firmwareSha256: record.firmware?.sha256 ?? null,
+          offset: record.offset,
+          executed: record.executed,
+          exitCode: record.exitCode,
+          verification: record.verification,
+          deviceAfter: record.deviceAfter,
+          outcome: record.outcome,
+          evidenceRefs: record.evidenceRefs,
+        },
+        evidenceRefs: record.evidenceRefs,
+      });
+    } catch {
+      // 持久会话存储降级由 getStatus 暴露；独立操作记账失败不改写已发生的烧录结果。
+    }
+  }
   if (timeline !== null && typeof timeline.recordFlashResult === 'function') {
     try {
       await timeline.recordFlashResult({ scope, record });

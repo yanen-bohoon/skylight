@@ -227,6 +227,19 @@ test('PR-2: 同设备串口 + Debug 共享唯一持久卡；窗口附着不增�
   const debugStill = await s.callDebug('debug.session', { action: 'state', devSessionId: firstId });
   assert.equal(debugStill.ok, true, JSON.stringify(debugStill));
 
+  // Debug 控制操作作为独立操作单列记录，不新开轮次。
+  const halt = await s.callDebug('debug.control', {
+    action: 'halt', devSessionId: firstId, generation: first.value.session.generation,
+    requestId: 'pr2-halt-1', core: 0,
+  }, 'op-pr2-debug-halt');
+  assert.equal(halt.ok, true, JSON.stringify(halt));
+  await waitUntil(() => s.cards()[0].operations.some((op) => op.kind === 'debug.control.halt'), 3000, 'debug halt operation');
+  const cardWithOp = s.cards()[0];
+  assert.equal(cardWithOp.roundCount, 2, 'Debug 控制操作不增轮');
+  const haltOp = cardWithOp.operations.find((op) => op.kind === 'debug.control.halt');
+  assert.equal(haltOp.state, 'succeeded');
+  assert.equal(haltOp.role, 'debug');
+
   const closedFirst = await s.callDebug('debug.session', {
     action: 'close', devSessionId: firstId, generation: first.value.session.generation, reason: 'first-close',
   }, 'op-first-close');
@@ -299,15 +312,16 @@ test('PR-2: 烧录作为独立操作记录关联到当前持久会话，不增�
   assert.equal(flashEvent.operationId, flash.flashId);
   assert.ok(Array.isArray(timeline.operations) && timeline.operations.some((op) => op.operationId === flash.flashId));
 
-  // 第二次独立烧录（擦除）仍是独立操作，不新开轮次。
-  const erase = await s.call('serial.flash', {
-    action: 'erase', devSessionId: serialId, timeoutMs: 8000,
+  // 第二次独立烧录仍是独立操作，不新开轮次。
+  const secondFlash = await s.call('serial.flash', {
+    action: 'flash', devSessionId: serialId, firmwarePath: 'C:\\fw\\channel.bin', offset: '0x10000',
+    expectedChip: 'esp32s3', sha256: FIRMWARE_SHA, timeoutMs: 8000,
   });
-  assert.equal(erase.ok, true, JSON.stringify(erase));
+  assert.equal(secondFlash.ok, true, JSON.stringify(secondFlash));
   await waitUntil(() => s.cards()[0].operationCount === 2, 3000, 'second flash operation');
   const afterErase = s.cards()[0];
   assert.equal(afterErase.roundCount, 1);
-  assert.deepEqual(afterErase.operations.map((op) => op.operationId).sort(), [flash.flashId, erase.flashId].sort());
+  assert.deepEqual(afterErase.operations.map((op) => op.operationId).sort(), [flash.flashId, secondFlash.flashId].sort());
 
   const closed = await s.call('sessions.close', { devSessionId: serialId });
   assert.equal(closed.ok, true, JSON.stringify(closed));
@@ -327,7 +341,72 @@ test('PR-2: 烧录作为独立操作记录关联到当前持久会话，不增�
   assert.ok(summary !== null, '重启后持久卡仍在');
   assert.equal(summary.roundCount, 1);
   assert.equal(summary.operationCount, 2);
-  assert.deepEqual(summary.operations.map((op) => op.operationId).sort(), [flash.flashId, erase.flashId].sort());
+  assert.deepEqual(summary.operations.map((op) => op.operationId).sort(), [flash.flashId, secondFlash.flashId].sort());
+});
+
+test('PR-2: 重启中断封存 Debug 活跃轮；独立操作跨重启保留且同操作标识幂等不重复', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'persistent-channel-restart-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = persistentSessionFilePath({ logsDir: join(dir, 'logs') });
+  const clock = { value: T0 };
+  const store = new PersistentSessionStore({ filePath, now: () => clock.value });
+  const identity = (await import('../host/persistent-session-store.js')).persistentDebugIdentity({ targetDeviceId: BOARD });
+  const opened = store.openRound({
+    projectKey: PROJECT,
+    objectKey: identity.objectKey,
+    identityKind: identity.identityKind,
+    identityTrusted: identity.identityTrusted,
+    role: 'debug',
+    targetDeviceId: BOARD,
+    runtimeSessionId: 'dbg-restart-1',
+    channelId: 'dbg-restart-1:debug',
+    generation: 1,
+    operationKey: 'debug-open-restart-1',
+    at: T0,
+  });
+  const operator = { actor: 'agent', kind: 'mcp', agent: 'worker-a', clientId: 7 };
+  const recorded = store.recordOperation({
+    devSessionId: opened.devSessionId,
+    roundId: opened.roundId,
+    runtimeSessionId: 'dbg-restart-1',
+    kind: 'flash',
+    role: 'flash',
+    operationId: 'flash-restart-1',
+    state: 'succeeded',
+    at: T0 + 20,
+    operator,
+    detail: { action: 'flash', outcome: 'succeeded' },
+    evidenceRefs: [{ kind: 'log', sessionId: 'serial-1' }],
+  });
+  assert.equal(recorded.ok, true);
+
+  clock.value = T0 + 100;
+  const restarted = new PersistentSessionStore({ filePath, now: () => clock.value });
+  const summary = restarted.getSummary(opened.devSessionId, { scope: SCOPE });
+  assert.ok(summary !== null);
+  assert.equal(summary.latest.state, 'interrupted', '重启后未结束 Debug 轮必须标 interrupted');
+  assert.equal(summary.latest.runtimeSessionId, 'dbg-restart-1');
+  assert.equal(summary.operationCount, 1, '独立操作摘要跨重启保留');
+  assert.equal(summary.operations[0].operationId, 'flash-restart-1');
+  assert.equal(summary.operations[0].actor, 'agent');
+  assert.equal(summary.operations[0].agent, 'worker-a');
+
+  const duplicate = restarted.recordOperation({
+    devSessionId: opened.devSessionId,
+    roundId: opened.roundId,
+    runtimeSessionId: 'dbg-restart-1',
+    kind: 'flash',
+    role: 'flash',
+    operationId: 'flash-restart-1',
+    state: 'succeeded',
+    at: T0 + 200,
+    operator,
+    detail: { action: 'flash', outcome: 'succeeded' },
+  });
+  assert.equal(duplicate.ok, true);
+  assert.equal(duplicate.deduplicated, true, '同一显式操作标识重试不得重复记账');
+  const afterDuplicate = restarted.getSummary(opened.devSessionId, { scope: SCOPE });
+  assert.equal(afterDuplicate.operationCount, 1);
 });
 
 test('PR-2: 已证实对象身份辅助：同目标跨通道同键、不明身份隔离且不猜合并', async () => {

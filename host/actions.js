@@ -1722,7 +1722,7 @@ async function runSerialFlash(ctx) {
       cleanupGrantRef: _cleanupGrantRef, ...flashParams
     } = ctx.params;
     const liveAuth = typeof ctx.beforeHardware === 'function' ? ctx.beforeHardware : null;
-    result = await tool.execute(flashParams, {
+    const execContext = {
       // 唯一可信作用域：来自验证后的令牌/授权点，不读 exec 里的任何项目提示。
       scope: ctx.scope,
       signal: ctx.signal,
@@ -1731,7 +1731,21 @@ async function runSerialFlash(ctx) {
       operationId: ctx.operationId,
       cancelRequested: ctx.cancelRequested,
       ...(liveAuth === null ? {} : { [FLASH_LIVE_AUTH]: liveAuth }),
+    };
+    // 持久会话独立操作标注操作者（来自已验证令牌/客户端身份，不读调用参数）。
+    // 非可枚举以保持既有 host-contract 的 exec 可枚举键集合不变，仅工具内部读取。
+    Object.defineProperty(execContext, 'operator', {
+      value: Object.freeze({
+        actor: ctx.identity?.actor ?? null,
+        kind: ctx.identity?.kind ?? null,
+        agent: clientAgent(ctx),
+        clientId: ctx.clientId ?? null,
+      }),
+      enumerable: false,
+      configurable: false,
+      writable: false,
     });
+    result = await tool.execute(flashParams, execContext);
   } catch (error) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
