@@ -2040,7 +2040,9 @@ export function createOpenOcdAdapter({
     if (selected !== null) return selected;
     const state = await targetStateOf({ operationId, signal, timeoutMs });
     if (state.ok !== true) return state.reply;
-    if (state.state === 'halted') return { ok: true, value: { changed: false, alreadyHalted: true, state: 'halted' } };
+    if (state.state === 'halted') {
+      return { ok: true, value: { changed: false, alreadyHalted: true, state: 'halted', before: 'halted' } };
+    }
     if (state.state !== 'running') {
       return failure('device/outcome-unknown', '目标状态未知，拒绝 halt', {
         details: { reason: 'state-unknown', stage: 'precheck', state: state.state },
@@ -2051,7 +2053,7 @@ export function createOpenOcdAdapter({
       targetStateUnknown = true;
       return halt;
     }
-    return { ok: true, value: { changed: true, alreadyHalted: false, state: 'halted' } };
+    return { ok: true, value: { changed: true, alreadyHalted: false, state: 'halted', before: state.state } };
   }
 
   /** 手动 resume：先读回，只有确认已停才恢复；原状态未知不盲目恢复。 */
