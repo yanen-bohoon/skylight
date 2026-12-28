@@ -506,6 +506,14 @@ impl SessionMeta {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ArchivePoolEntry {
+    /// 当前归档快照中该身份的已加载记录数。
+    pub(crate) loaded: u64,
+    /// 已回收并合并进归档索引的消费次数；同页重读时保留，避免已消费记录重新获得额度。
+    pub(crate) consumed: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct RoundState {
     pub(crate) summary: Option<PersistentRoundSummary>,
@@ -531,10 +539,11 @@ pub(crate) struct RoundState {
     pub(crate) archive_backfill_exhausted: bool,
     /// 实时淘汰发生时时间线正忙/尚未加载，完成后继续发起追补。
     pub(crate) archive_backfill_pending: bool,
-    /// 已加载归档行的身份计数总账（每条归档记录只计一次）；可用余量 = 总账 - `archive_consumed`。
-    pub(crate) archive_pool: HashMap<LineIdentity, u64>,
-    /// 已用于核销淘汰缺口的归档出现次数；归档范围重读时保留，避免同一记录重复抵扣。
-    /// 条目数由 `MAX_ARCHIVE_CONSUMED_ENTRIES` 有界约束，按入账顺序回收最旧条目。
+    /// 已加载归档行的身份索引（每条归档记录只计一次），并内嵌已回收合并的消费次数；
+    /// 可用余量 = `loaded - consumed - archive_consumed`，避免另存一份完整身份。
+    pub(crate) archive_pool: HashMap<LineIdentity, ArchivePoolEntry>,
+    /// 尚未回收的近期归档消费次数；归档范围重读时保留，避免同一记录重复抵扣。
+    /// 条目数由 `MAX_ARCHIVE_CONSUMED_ENTRIES` 有界约束，超出后把最旧条目并入 `archive_pool`。
     pub(crate) archive_consumed: HashMap<LineIdentity, u64>,
     archive_consumed_order: VecDeque<LineIdentity>,
     pub(crate) gaps: Vec<PersistentGap>,
@@ -905,7 +914,7 @@ fn request_archive_page(
             round.raw_pending.clear();
             round.raw_seq = 0;
             round.archive_bad_lines = 0;
-            round.archive_pool.clear();
+            reset_archive_pool_snapshot(round);
         }
     }
     request_timeline(
@@ -919,6 +928,14 @@ fn request_archive_page(
         false,
         request.3,
     )
+}
+
+/// 归档快照重读前把已加载计数归零，但保留已并入索引的消费次数，防止重读后恢复额度。
+fn reset_archive_pool_snapshot(round: &mut RoundState) {
+    for entry in round.archive_pool.values_mut() {
+        entry.loaded = 0;
+    }
+    round.archive_pool.retain(|_, entry| entry.consumed > 0);
 }
 
 fn request_next_archive(s: &mut State, dev_session_id: &str, round_id: &str) -> bool {
@@ -1411,7 +1428,7 @@ pub(crate) fn apply_timeline_result(
                         round.raw_seq = 0;
                         round.gaps.clear();
                         round.archive_bad_lines = 0;
-                        round.archive_pool.clear();
+                        reset_archive_pool_snapshot(round);
                     }
                     let raw_before = round.raw_lines.len();
                     round.events_total = timeline.events_total;
@@ -1455,7 +1472,7 @@ pub(crate) fn apply_timeline_result(
                             .map(archive_line_identity)
                             .collect();
                         for identity in new_identities {
-                            *round.archive_pool.entry(identity).or_insert(0) += 1;
+                            round.archive_pool.entry(identity).or_default().loaded += 1;
                         }
                     }
                     let archive_progress = decoded_archive > 0
@@ -1515,6 +1532,10 @@ pub(crate) fn apply_timeline_result(
                         && round.next_offset_bytes > offset_bytes
                     {
                         continue_archive = true;
+                    }
+                    // 快照完整加载到 EOF 后，清掉既未在本快照出现也无消费记录的陈旧索引条目。
+                    if timeline.archive_available && timeline.archive_eof && !continue_archive {
+                        round.archive_pool.retain(|_, entry| entry.loaded > 0 || entry.consumed > 0);
                     }
                     (reset, None)
                 }
@@ -1701,16 +1722,24 @@ fn apply_live_cap(live: &mut LiveRoundState) -> u64 {
     }
 }
 
+fn bake_archive_consumed(round: &mut RoundState, identity: LineIdentity) {
+    let Some(consumed) = round.archive_consumed.remove(&identity) else {
+        return;
+    };
+    let entry = round.archive_pool.entry(identity).or_default();
+    entry.consumed = entry.consumed.saturating_add(consumed);
+}
+
 fn reclaim_archive_consumed(round: &mut RoundState) {
     while round.archive_consumed.len() > MAX_ARCHIVE_CONSUMED_ENTRIES {
         let Some(identity) = round.archive_consumed_order.pop_front() else {
             let Some(identity) = round.archive_consumed.keys().next().cloned() else {
                 break;
             };
-            round.archive_consumed.remove(&identity);
+            bake_archive_consumed(round, identity);
             continue;
         };
-        round.archive_consumed.remove(&identity);
+        bake_archive_consumed(round, identity);
     }
 }
 
@@ -1727,9 +1756,12 @@ fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundSt
         if need == 0 {
             continue;
         }
-        let total = round.archive_pool.get(&key).copied().unwrap_or(0);
+        let (loaded, baked) = round
+            .archive_pool
+            .get(&key)
+            .map_or((0, 0), |entry| (entry.loaded, entry.consumed));
         let consumed = round.archive_consumed.get(&key).copied().unwrap_or(0);
-        let available = total.saturating_sub(consumed);
+        let available = loaded.saturating_sub(baked).saturating_sub(consumed);
         if available == 0 {
             continue;
         }
@@ -2356,11 +2388,16 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
             *archive_counts.entry(archive_line_identity(line)).or_insert(0) += 1;
             items.push((line.t.unwrap_or(0.0), 2, raw_seq, Item::Raw(line.clone())));
         }
-        // 已被淘汰补缺消费的归档出现仍作为归档行显示，但不能再次抵扣实时窗口中的
-        // 同身份行，否则跨淘汰边界会静默少显示一条仍在窗口内的记录。
-        for (identity, consumed) in &rs.archive_consumed {
-            if let Some(remaining) = archive_counts.get_mut(identity) {
-                *remaining = remaining.saturating_sub(*consumed);
+        // 已被淘汰补缺消费的归档出现（含已回收并入归档索引的）仍作为归档行显示，
+        // 但不能再次抵扣实时窗口中的同身份行，否则会静默少显示一条仍在窗口内的记录。
+        for (identity, entry) in &rs.archive_pool {
+            let consumed = entry
+                .consumed
+                .saturating_add(rs.archive_consumed.get(identity).copied().unwrap_or(0));
+            if consumed > 0 {
+                if let Some(remaining) = archive_counts.get_mut(identity) {
+                    *remaining = remaining.saturating_sub(consumed);
+                }
             }
         }
         // 所有归档页（含 >64 KiB 后页）与实时行做身份精确的一对多计数去重：
@@ -6738,7 +6775,14 @@ mod tests {
                     .find(|line| line.x.trim_end_matches(['\r', '\n']) == "dup")
                     .expect("same-page raw dup"),
             );
-            assert_eq!(round.archive_pool.get(&dup_identity), Some(&1));
+            assert_eq!(
+                round.archive_pool.get(&dup_identity).map(|entry| entry.loaded),
+                Some(1)
+            );
+            assert_eq!(
+                round.archive_pool.get(&dup_identity).map(|entry| entry.consumed),
+                Some(0)
+            );
             assert_eq!(round.archive_consumed.get(&dup_identity), Some(&1));
         }
         let rt = render(s, 1280.0, 800.0, 1.0);
@@ -6749,6 +6793,17 @@ mod tests {
         t: f64,
         s: String,
         x: String,
+    }
+
+    impl HostArchiveRecord {
+        fn raw_line(&self) -> RawLine<'_> {
+            RawLine {
+                t: self.t,
+                s: &self.s,
+                x: &self.x,
+                actor: None,
+            }
+        }
     }
 
     #[derive(Default)]
@@ -6765,13 +6820,7 @@ mod tests {
                 s: "rx".to_string(),
                 x: text.to_string(),
             };
-            let len = encode_raw(&[RawLine {
-                t: record.t,
-                s: &record.s,
-                x: &record.x,
-                actor: None,
-            }])
-            .1;
+            let len = encode_raw(&[record.raw_line()]).1;
             self.total += len;
             self.ends.push(self.total);
             self.records.push(record);
@@ -6795,12 +6844,7 @@ mod tests {
             }
             let lines: Vec<RawLine<'_>> = self.records[start..end]
                 .iter()
-                .map(|record| RawLine {
-                    t: record.t,
-                    s: &record.s,
-                    x: &record.x,
-                    actor: None,
-                })
+                .map(HostArchiveRecord::raw_line)
                 .collect();
             (lines, offset + bytes >= self.total, offset + bytes)
         }
@@ -6858,10 +6902,22 @@ mod tests {
     struct LedgerMeasurement {
         total_lines: usize,
         entries: usize,
-        approx_bytes: usize,
+        active_approx_bytes: usize,
+        fifo_entries: usize,
+        fifo_capacity: usize,
+        fifo_approx_bytes: usize,
+        baked_entries: usize,
         pool_entries: usize,
+        pool_consumed_extra_bytes: usize,
         raw_lines: usize,
         dropped: u64,
+    }
+
+    fn identity_string_heap(identity: &LineIdentity) -> usize {
+        identity.s.capacity()
+            + identity.direction.capacity()
+            + identity.actor.capacity()
+            + identity.x.capacity()
     }
 
     fn measure_archive_consumed_ledger(total_lines: usize) -> LedgerMeasurement {
@@ -6912,24 +6968,39 @@ mod tests {
         assert_eq!(live.dropped, 0, "归档已覆盖全部淘汰缺口");
         assert_eq!(live.missing_unverified, 0);
         let entries = round.archive_consumed.len();
-        let approx_bytes = round.archive_consumed.capacity()
+        let active_approx_bytes = round.archive_consumed.capacity()
             * (std::mem::size_of::<(LineIdentity, u64)>() + 1)
             + round
                 .archive_consumed
                 .keys()
-                .map(|key| {
-                    key.s.capacity()
-                        + key.direction.capacity()
-                        + key.actor.capacity()
-                        + key.x.capacity()
-                })
+                .map(identity_string_heap)
                 .sum::<usize>();
+        let fifo_entries = round.archive_consumed_order.len();
+        let fifo_capacity = round.archive_consumed_order.capacity();
+        let fifo_approx_bytes = fifo_capacity * std::mem::size_of::<LineIdentity>()
+            + round
+                .archive_consumed_order
+                .iter()
+                .map(identity_string_heap)
+                .sum::<usize>();
+        let baked_entries = round
+            .archive_pool
+            .values()
+            .filter(|entry| entry.consumed > 0)
+            .count();
+        let pool_consumed_extra_bytes = round.archive_pool.capacity()
+            * (std::mem::size_of::<ArchivePoolEntry>() - std::mem::size_of::<u64>());
         assert!(pages > 0);
         LedgerMeasurement {
             total_lines,
             entries,
-            approx_bytes,
+            active_approx_bytes,
+            fifo_entries,
+            fifo_capacity,
+            fifo_approx_bytes,
+            baked_entries,
             pool_entries: round.archive_pool.len(),
+            pool_consumed_extra_bytes,
             raw_lines: round.raw_lines.len(),
             dropped: live.dropped,
         }
@@ -6943,26 +7014,68 @@ mod tests {
             .collect();
         for m in &measurements {
             eprintln!(
-                "archive_consumed_ledger total_lines={} entries={} approx_bytes={} pool_entries={} raw_lines={} dropped={}",
-                m.total_lines, m.entries, m.approx_bytes, m.pool_entries, m.raw_lines, m.dropped
+                "archive_consumed_ledger total_lines={} entries={} active_approx_bytes={} fifo_entries={} fifo_capacity={} fifo_approx_bytes={} baked_entries={} pool_entries={} pool_consumed_extra_bytes={} raw_lines={} dropped={}",
+                m.total_lines,
+                m.entries,
+                m.active_approx_bytes,
+                m.fifo_entries,
+                m.fifo_capacity,
+                m.fifo_approx_bytes,
+                m.baked_entries,
+                m.pool_entries,
+                m.pool_consumed_extra_bytes,
+                m.raw_lines,
+                m.dropped
             );
         }
         assert_eq!(
             measurements[0].entries, 1_000,
             "未达上限前仍需逐条记录已消费归档出现"
         );
+        assert_eq!(measurements[0].fifo_entries, measurements[0].entries);
+        assert_eq!(
+            measurements[0].baked_entries, 0,
+            "未越界前不应并入归档索引"
+        );
         for m in &measurements {
             assert!(
                 m.entries <= MAX_ARCHIVE_CONSUMED_ENTRIES,
-                "消费账本必须有界：{} 行输出后 {} 条",
+                "消费映射必须有界：{} 行输出后 {} 条",
                 m.total_lines,
                 m.entries
             );
+            assert_eq!(
+                m.fifo_entries, m.entries,
+                "FIFO 队列必须与消费映射同界且同步：{} 行输出后",
+                m.total_lines
+            );
             assert!(
-                m.approx_bytes < 4_000_000,
-                "消费账本内存必须有界：{} 行输出后约 {} 字节",
+                m.fifo_capacity <= MAX_ARCHIVE_CONSUMED_ENTRIES * 2,
+                "FIFO 队列容量必须有界：{} 行输出后容量 {}",
                 m.total_lines,
-                m.approx_bytes
+                m.fifo_capacity
+            );
+            assert!(
+                m.active_approx_bytes < 3_000_000,
+                "消费映射含键字符串内存必须有界：{} 行输出后约 {} 字节",
+                m.total_lines,
+                m.active_approx_bytes
+            );
+            assert!(
+                m.fifo_approx_bytes < 2_000_000,
+                "FIFO 队列含克隆键字符串内存必须有界：{} 行输出后约 {} 字节",
+                m.total_lines,
+                m.fifo_approx_bytes
+            );
+            assert!(
+                m.pool_consumed_extra_bytes < 2_000_000,
+                "并入归档索引的消费字段增量必须有界：{} 行输出后约 {} 字节",
+                m.total_lines,
+                m.pool_consumed_extra_bytes
+            );
+            assert!(
+                m.baked_entries <= m.pool_entries,
+                "并入归档索引的消费条目不得超过索引条目"
             );
         }
         assert_eq!(
@@ -6973,6 +7086,268 @@ mod tests {
             measurements[2].entries, measurements[1].entries,
             "输出量增加 10 倍时账本条目数不得继续增长"
         );
+        assert_eq!(
+            measurements[2].fifo_entries, MAX_ARCHIVE_CONSUMED_ENTRIES,
+            "输出量增加 10 倍时 FIFO 队列条目数不得继续增长"
+        );
+        assert_eq!(
+            measurements[2].baked_entries,
+            measurements[2].total_lines - MAX_LIVE_LINES - MAX_ARCHIVE_CONSUMED_ENTRIES,
+            "超出有界映射的消费记录全部并入归档索引"
+        );
+    }
+
+    fn archive_raw_lines(texts: &[String]) -> Vec<RawLine<'_>> {
+        texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| raw(1_000.0 + index as f64, "rx", text.as_str()))
+            .collect()
+    }
+
+    fn setup_archive_consumed_over_cap(
+    ) -> (State, Receiver<HostCommand>, PersistentRoundSummary, Vec<String>) {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "越界核销", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let texts: Vec<String> = (0..=MAX_LIVE_LINES)
+            .map(|index| format!("arch-{index}\n"))
+            .collect();
+        let page = {
+            let raw_lines = archive_raw_lines(&texts);
+            timeline(
+                &r,
+                vec![event(1, now - 60_000.0, "opened", "agent", "")],
+                &raw_lines,
+                true,
+                "",
+                vec![],
+                true,
+                1,
+            )
+        };
+        respond_timeline(&mut s, &rx, page);
+        let initial_live: Vec<LogEntry> = texts[..MAX_LIVE_LINES]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                live_entry(index as u64 + 1, text, "device", 1_000.0 + index as f64)
+            })
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &initial_live);
+        for k in 0..=MAX_LIVE_LINES {
+            let (text, at) = if k == 0 {
+                (
+                    texts[MAX_LIVE_LINES].clone(),
+                    1_000.0 + MAX_LIVE_LINES as f64,
+                )
+            } else {
+                (format!("pad-{k}\n"), 2_000_000.0 + k as f64)
+            };
+            note_live_lines(
+                &mut s,
+                "serial-log-1",
+                &[live_entry(3_000_000 + k as u64, &text, "device", at)],
+            );
+        }
+        while rx.try_recv().is_ok() {}
+        (s, rx, r, texts)
+    }
+
+    fn evict_reclaimed_identity_without_new_archive(
+        s: &mut State,
+        rx: &Receiver<HostCommand>,
+        texts: &[String],
+    ) -> LineIdentity {
+        let mut window_lines = Vec::with_capacity(MAX_LIVE_LINES);
+        window_lines.push(live_entry(1, &texts[0], "device", 1_000.0));
+        for index in 1..MAX_LIVE_LINES {
+            let text = format!("window-{index}\n");
+            window_lines.push(live_entry(
+                index as u64 + 1,
+                &text,
+                "device",
+                4_000_000.0 + index as f64,
+            ));
+        }
+        on_log_reset(s, "serial-log-1", &window_lines);
+        note_live_lines(
+            s,
+            "serial-log-1",
+            &[live_entry(9_999_999, "trigger\n", "device", 5_000_000.0)],
+        );
+        while rx.try_recv().is_ok() {}
+        line_identity(Some(1_000.0), "rx", "rx", "", &texts[0])
+    }
+
+    #[test]
+    fn reclaimed_archive_consumption_survives_duplicate_eviction_reread_and_render() {
+        let (mut s, rx, r, texts) = setup_archive_consumed_over_cap();
+        let identity0 = line_identity(Some(1_000.0), "rx", "rx", "", &texts[0]);
+        let identity_last = line_identity(
+            Some(1_000.0 + MAX_LIVE_LINES as f64),
+            "rx",
+            "rx",
+            "",
+            &texts[MAX_LIVE_LINES],
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let round = &view.timelines["run_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 0, "越界前 5001 条同归档淘汰均已核销");
+            assert_eq!(round.archive_consumed.len(), MAX_ARCHIVE_CONSUMED_ENTRIES);
+            assert!(
+                round.archive_consumed.get(&identity0).is_none(),
+                "最旧消费条目已从近期映射回收"
+            );
+            let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
+            assert_eq!(
+                (entry0.loaded, entry0.consumed),
+                (1, 1),
+                "回收的消费次数必须并入归档索引，不得恢复额度"
+            );
+            assert_eq!(round.archive_consumed.get(&identity_last), Some(&1));
+        }
+
+        // 已并入索引的消费不得遮掉仍在实时窗口的同身份行。
+        on_log_reset(
+            &mut s,
+            "serial-log-1",
+            &[live_entry(1, &texts[0], "device", 1_000.0)],
+        );
+        {
+            let session = s
+                .host_sessions
+                .iter()
+                .find(|item| item.active)
+                .expect("selected session")
+                .clone();
+            let theme = crate::tokens::dark();
+            let rows = rows_for_session(&s, &session, now_epoch_ms(), &theme);
+            let arch0_rows = rows
+                .iter()
+                .filter(|row| matches!(&row.kind, RowKind::Raw { text, .. } if text == "arch-0"))
+                .count();
+            assert_eq!(
+                arch0_rows, 2,
+                "归档行 + 仍在实时窗口的同身份行都必须显示"
+            );
+        }
+
+        // 回收后再次淘汰首个同身份记录且不追加归档：必须保留明确缺口。
+        let identity0 = evict_reclaimed_identity_without_new_archive(&mut s, &rx, &texts);
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let round = &view.timelines["run_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(
+                live.dropped, 1,
+                "已消费的归档出现不得在回收后再次抵扣"
+            );
+            assert_eq!(live.missing.get(&identity0), Some(&1));
+            assert_eq!(live.missing_tracked, 1);
+            assert!(round.archive_consumed.get(&identity0).is_none());
+            let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
+            assert_eq!((entry0.loaded, entry0.consumed), (1, 1));
+        }
+
+        // 同页重读仍不得让已并入索引的消费重新获得额度。
+        retry_round_timeline(&mut s, "ps_1", "run_1");
+        let (request_id, dev_session_id, round_id, event_offset, offset_bytes, _) =
+            expect_timeline_command(&rx);
+        assert_eq!((event_offset, offset_bytes), (0, 0));
+        let page = {
+            let raw_lines = archive_raw_lines(&texts);
+            timeline(&r, Vec::new(), &raw_lines, true, "", Vec::new(), true, 1)
+        };
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id,
+                dev_session_id,
+                round_id,
+                event_offset,
+                offset_bytes,
+                outcome: Ok(page),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let round = &view.timelines["run_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(
+                live.dropped, 1,
+                "同页重读后已并入索引的消费不得重新获得额度"
+            );
+            assert_eq!(live.missing.get(&identity0), Some(&1));
+            assert_eq!(round.archive_consumed.len(), MAX_ARCHIVE_CONSUMED_ENTRIES);
+            let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
+            assert_eq!((entry0.loaded, entry0.consumed), (1, 1));
+            assert_eq!(round.archive_pool.len(), MAX_LIVE_LINES + 1);
+        }
+    }
+
+    #[test]
+    fn archive_reread_reconsumes_only_genuinely_new_same_identity_record() {
+        let (mut s, rx, r, texts) = setup_archive_consumed_over_cap();
+        let identity0 = evict_reclaimed_identity_without_new_archive(&mut s, &rx, &texts);
+        {
+            let live = &s.persistent.sessions["ps_1"].live_rounds["run_1"];
+            assert_eq!(live.dropped, 1);
+        }
+
+        // 归档真正新增一条同身份记录后才可再核销一次。
+        retry_round_timeline(&mut s, "ps_1", "run_1");
+        let (request_id, dev_session_id, round_id, event_offset, offset_bytes, _) =
+            expect_timeline_command(&rx);
+        let page = {
+            let mut raw_lines = archive_raw_lines(&texts);
+            raw_lines.push(raw(1_000.0, "rx", texts[0].as_str()));
+            timeline(&r, Vec::new(), &raw_lines, true, "", Vec::new(), true, 1)
+        };
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id,
+                dev_session_id,
+                round_id,
+                event_offset,
+                offset_bytes,
+                outcome: Ok(page),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let round = &view.timelines["run_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 0, "新增同身份归档记录可核销缺口");
+            assert!(live.missing.is_empty());
+            assert_eq!(round.archive_consumed.len(), MAX_ARCHIVE_CONSUMED_ENTRIES);
+            assert_eq!(round.archive_consumed.get(&identity0), Some(&1));
+            let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
+            assert_eq!(
+                (entry0.loaded, entry0.consumed),
+                (2, 1),
+                "新增记录计入 loaded，旧消费仍留在索引内"
+            );
+            let identity1 = line_identity(Some(1_001.0), "rx", "rx", "", &texts[1]);
+            let entry1 = round.archive_pool.get(&identity1).expect("identity1 in pool");
+            assert_eq!((entry1.loaded, entry1.consumed), (1, 1));
+        }
+
+        // 第二次淘汰同身份记录不再有新增归档可核销。
+        let identity0 = evict_reclaimed_identity_without_new_archive(&mut s, &rx, &texts);
+        {
+            let live = &s.persistent.sessions["ps_1"].live_rounds["run_1"];
+            assert_eq!(live.dropped, 1, "真正新增的一条归档只能再核销一次");
+            assert_eq!(live.missing.get(&identity0), Some(&1));
+        }
     }
 
 }
