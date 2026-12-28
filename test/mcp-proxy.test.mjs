@@ -852,10 +852,10 @@ test('tokens: concurrent calls for the same project share one in-flight registra
   const second = link.callTool('serial_list', { project: 'C:/work/same' });
   await waitForCondition(() => {
     if (host.registers.length > 1) return true;
-    const stats = link.revocationStats();
+    const stats = link.registrationStats();
     return host.registers.length === 1
-      && stats.inFlightRegistrations === 1
-      && stats.registrationWaiters === 2;
+      && stats.inFlight === 1
+      && stats.waiters === 2;
   }, { label: '首次注册到达且两个 callTool 都加入同一在飞注册' });
   assert.equal(host.registers.length, 1, '同一项目的并发调用只发一次注册');
   release();
