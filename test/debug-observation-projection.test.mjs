@@ -116,6 +116,7 @@ async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = nu
   const controlAuthorizer = createControlAuthorizer({ now });
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN, now });
   const rawAdapters = new Set();
+  const adapters = [];
   const adapterFactory = (options) => {
     const expectedSerial = options?.expectedSerial ?? MAC_A;
     const raw = createOpenOcdAdapter({
@@ -139,13 +140,15 @@ async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = nu
       killWaitMs: 2000,
     });
     rawAdapters.add(raw);
-    return {
+    const adapter = {
       request: (request) => raw.request(request),
       close: () => raw.close(),
       stats: () => raw.stats(),
       output: () => raw.output(),
       diagnostics: () => raw.diagnostics(),
     };
+    adapters.push(adapter);
+    return adapter;
   };
   let debugTools = null;
   const snapshotOf = (scope) => {
@@ -214,7 +217,7 @@ async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = nu
   });
   return {
     workDir, home, registry, sessions, debugTools, harness, events,
-    clients, tokenA, tokenB, tokenC, call, debug, debugAction, rawAdapters,
+    clients, tokenA, tokenB, tokenC, call, debug, debugAction, rawAdapters, adapters,
   };
 }
 
@@ -435,6 +438,16 @@ test('替身 debug 服务：观测接口缺失保持旧形状；有接口时按 
 
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
+const waitUntil = async (predicate, { timeoutMs = 4000, intervalMs = 25, label = 'condition' } = {}) => {
+  const startedAt = Date.now();
+  for (;;) {
+    const value = predicate();
+    if (value) return value;
+    if (Date.now() - startedAt > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await sleep(intervalMs);
+  }
+};
+
 const findDebugRow = (listed, sessionId) => {
   const observation = listed.value.debugSessions.find((entry) => entry.sessionId === sessionId);
   const row = listed.value.sessions.find((entry) => entry.id === sessionId);
@@ -497,6 +510,192 @@ test('断链/进程崩溃后观测投影离线且 stale（对齐 PR #30 F1 证�
     }, h.tokenA);
     assert.equal(closed.ok, true, JSON.stringify(closed));
   }
+});
+
+test('适配器看门狗：真实崩溃/断链无需 sessions.list/reset 即推送 offline/stale（旧红新绿）', async (t) => {
+  for (const scenario of [
+    { mode: 'crash-during-settle', reason: 'tcl-link-closed' },
+    { mode: 'link-drop-settle', reason: 'tcl-link-closed' },
+  ]) {
+    const h = await createObservedHost(t, {
+      adapterMode: scenario.mode,
+      settleFailMs: 850,
+      connectSettleMs: 100,
+    });
+    const stateFrames = [];
+    const unsubscribe = h.events.onFrame((frame) => {
+      if (frame.type === 'session.state') stateFrames.push(frame);
+    });
+    t.after(() => unsubscribe());
+    const opened = await h.debug('open', PROJECT_A, {
+      deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: `obs-watchdog-${scenario.mode}`,
+    }, h.tokenA);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const session = opened.value.session;
+
+    // 模拟已连接窗口：不调用 sessions.list / /events reset，只等看门狗主动发离线状态帧。
+    const offlineFrame = await waitUntil(() => stateFrames.find((frame) => (
+      frame.data.session?.id === session.sessionId
+      && frame.data.session?.link?.state === 'offline'
+    )), { timeoutMs: 6000, label: `${scenario.mode} watchdog offline session.state` });
+    const projected = offlineFrame.data.session;
+    assert.equal(offlineFrame.data.cause, scenario.reason, `${scenario.mode} cause`);
+    assert.equal(projected.state, 'open', `${scenario.mode} 不自动关闭会话`);
+    assert.equal(projected.presence, 'offline', `${scenario.mode} presence`);
+    assert.equal(projected.link?.state, 'offline', `${scenario.mode} link 离线`);
+    assert.equal(projected.link?.reason, scenario.reason, `${scenario.mode} link reason`);
+    assert.equal(projected.link?.source, 'openocd', `${scenario.mode} link source`);
+    assert.equal(projected.stale, true, `${scenario.mode} stale`);
+    assert.equal(projected.cpu?.state, 'unknown', `${scenario.mode} cpu unknown`);
+    assert.equal(projected.cpu?.stale, true, `${scenario.mode} cpu stale`);
+    assert.equal(projected.cpu?.reason, scenario.reason, `${scenario.mode} cpu reason`);
+    assert.equal(projected.cpuHalted, false, `${scenario.mode} 不得冒充 halted`);
+
+    // 窗口收到事件后重拉 sessions.list：与看门狗帧同一份 offline/stale 投影。
+    const listed = await h.call('sessions.list');
+    assert.equal(listed.ok, true, JSON.stringify(listed));
+    const { observation, row } = findDebugRow(listed, session.sessionId);
+    for (const [label, entry] of [['debugSessions', observation], ['sessions row', row]]) {
+      assert.equal(entry.state, 'open', `${scenario.mode} ${label} 保持 open`);
+      assert.equal(entry.stale, true, `${scenario.mode} ${label} stale`);
+      assert.equal(entry.link?.state, 'offline', `${scenario.mode} ${label} link 离线`);
+      assert.equal(entry.link?.reason, scenario.reason, `${scenario.mode} ${label} reason`);
+      assert.equal(entry.cpu?.state, 'unknown', `${scenario.mode} ${label} cpu unknown`);
+      assert.equal(entry.cpu?.stale, true, `${scenario.mode} ${label} cpu stale`);
+      assert.equal(entry.cpuHalted, false, `${scenario.mode} ${label} 不得冒充 halted`);
+    }
+
+    // 看门狗按签名去重：同一离线状态不重复推送。
+    const offlineFramesForSession = () => stateFrames.filter((frame) => (
+      frame.data.session?.id === session.sessionId && frame.data.session?.link?.state === 'offline'
+    )).length;
+    assert.equal(offlineFramesForSession(), 1, `${scenario.mode} 离线帧只推一次`);
+    const countAfterOffline = stateFrames.length;
+    await sleep(250);
+    assert.equal(stateFrames.length, countAfterOffline, `${scenario.mode} 无重复状态帧`);
+
+    // 关闭后看门狗停止，不再为已移除会话推送状态帧。
+    const closed = await h.debug('close', PROJECT_A, {
+      devSessionId: session.devSessionId, generation: session.generation, reason: `obs-watchdog-close-${scenario.mode}`,
+    }, h.tokenA);
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    const countAfterClose = stateFrames.length;
+    await sleep(250);
+    assert.equal(stateFrames.length, countAfterClose, `${scenario.mode} 关闭后看门狗不再发帧`);
+  }
+});
+
+test('适配器看门狗：人工 halt/resume 预检先记录离线后下一轮补推恰好一帧（tick 顺序回归）', async (t) => {
+  const h = await createObservedHost(t);
+  // 只接管 setInterval，用 tick 确定性控制看门狗轮询顺序；适配器/子进程仍走真实异步。
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.after(() => t.mock.timers.reset());
+  const stateFrames = [];
+  const unsubscribe = h.events.onFrame((frame) => {
+    if (frame.type === 'session.state') stateFrames.push(frame);
+  });
+  t.after(() => unsubscribe());
+
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'obs-preflight-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const takeOver = (op, requestId) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId: session.sessionId, generation: session.generation, requestId,
+  });
+  const acquired = await takeOver('acquire', 'obs-preflight-acquire');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  // 断链：适配器只暴露真实离线证据，不先走看门狗 tick，也不查 sessions.list/reset。
+  const adapter = h.adapters.at(-1);
+  assert.ok(adapter, '会话已装配适配器');
+  adapter.stats = () => ({ processes: 0, failed: true, linkFailed: 'tcl-link-closed' });
+  stateFrames.length = 0;
+
+  const offlineFramesForSession = () => stateFrames.filter((frame) => (
+    frame.data.session?.id === session.sessionId && frame.data.session?.link?.state === 'offline'
+  ));
+
+  // 断链后、下一轮 tick 前，人工控制预检先调 linkEvidenceOf：先把 offline/stale 写进 record 并直接
+  // 返回 disconnected，不发布 session.state；随后 resume 预检命中已记录离线，同样不发布。
+  for (const [op, requestId] of [['halt', 'obs-preflight-halt'], ['resume', 'obs-preflight-resume']]) {
+    const denied = await takeOver(op, requestId);
+    assert.equal(denied.ok, false, `${op}: ${JSON.stringify(denied)}`);
+    assert.equal(denied.error.code, 'disconnected', `${op} preflight code`);
+    assert.equal(denied.error.details.reason, 'link-offline', `${op} preflight reason`);
+    assert.equal(offlineFramesForSession().length, 0, `${op} 预检阶段不得发离线帧`);
+  }
+
+  // 下一轮 tick 必须按“待发布状态 vs 已送达签名”补发恰好一帧 offline/stale。
+  t.mock.timers.tick(100);
+  const offlineFrames = offlineFramesForSession();
+  assert.equal(offlineFrames.length, 1, '下一轮看门狗补推恰好一帧离线状态');
+  const frame = offlineFrames[0];
+  const projected = frame.data.session;
+  assert.equal(frame.data.cause, 'tcl-link-closed');
+  assert.equal(projected.state, 'open', '不自动关闭会话');
+  assert.equal(projected.presence, 'offline', 'presence');
+  assert.equal(projected.link?.state, 'offline', 'link 离线');
+  assert.equal(projected.link?.reason, 'tcl-link-closed', 'link reason');
+  assert.equal(projected.link?.source, 'openocd', 'link source');
+  assert.equal(projected.stale, true, 'stale');
+  assert.equal(projected.cpu?.state, 'unknown', 'cpu unknown');
+  assert.equal(projected.cpu?.stale, true, 'cpu stale');
+  assert.equal(projected.cpu?.reason, 'tcl-link-closed', 'cpu reason');
+  assert.equal(projected.cpuHalted, false, '不得冒充 halted');
+  assert.equal(stateFrames.length, 1, '离线状态只有一帧');
+
+  // 继续轮询同一离线状态不重复推送。
+  for (let i = 0; i < 5; i += 1) t.mock.timers.tick(100);
+  assert.equal(offlineFramesForSession().length, 1, '继续轮询不重复推送离线帧');
+  assert.equal(stateFrames.length, 1, '无额外状态帧');
+
+  const closed = await takeOver('close', 'obs-preflight-close');
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  const countAfterClose = stateFrames.length;
+  t.mock.timers.tick(500);
+  assert.equal(stateFrames.length, countAfterClose, '关闭后看门狗停止');
+});
+
+test('适配器看门狗：发布失败不推进已发签名，下一轮重试补推', async (t) => {
+  const h = await createObservedHost(t);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.after(() => t.mock.timers.reset());
+  const stateFrames = [];
+  const unsubscribe = h.events.onFrame((frame) => {
+    if (frame.type === 'session.state') stateFrames.push(frame);
+  });
+  t.after(() => unsubscribe());
+
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'obs-retry-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const adapter = h.adapters.at(-1);
+  adapter.stats = () => ({ processes: 0, failed: true, linkFailed: 'tcl-link-closed' });
+  stateFrames.length = 0;
+
+  // 第一次发布抛错被吞掉：不推进 lastEventSignature，下一轮 tick 再补发。
+  const originalPublish = h.events.publish;
+  h.events.publish = () => { throw new Error('injected publish failure'); };
+  t.mock.timers.tick(100);
+  assert.equal(stateFrames.length, 0, '发布失败当轮没有送达帧');
+  h.events.publish = originalPublish;
+  t.mock.timers.tick(100);
+  const offlineFrames = stateFrames.filter((frame) => (
+    frame.data.session?.id === session.sessionId && frame.data.session?.link?.state === 'offline'
+  ));
+  assert.equal(offlineFrames.length, 1, '失败后的下一轮重试补推一帧');
+  assert.equal(offlineFrames[0].data.cause, 'tcl-link-closed');
+  t.mock.timers.tick(100);
+  assert.equal(stateFrames.length, 1, '补推成功后再轮询不重复');
+
+  const closed = await h.debug('close', PROJECT_A, {
+    devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-retry-close',
+  }, h.tokenA);
+  assert.equal(closed.ok, true, JSON.stringify(closed));
 });
 
 test('已连接窗口：debug open/close/状态变更事件驱动实时增删行（旧红新绿）', async (t) => {

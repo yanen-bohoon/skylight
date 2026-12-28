@@ -100,6 +100,9 @@ const jsonBytesOf = (value) => {
 
 const DEBUG_UNCERTAIN_CODES = new Set(['state_unknown', 'restore_failed', 'timeout', 'outcome_unknown', 'device/outcome-unknown']);
 
+/** 调试适配器看门狗轮询间隔：真实崩溃/断链后尽快推送离线事件，不等下一次 list/reset。 */
+const DEBUG_ADAPTER_WATCHDOG_INTERVAL_MS = 100;
+
 /**
  * G4：debug 五工具信封在保留 error.executed / value 结构的同时，补齐顶层四轴字段
  * （executed / outcome / verification），供 Operation 结果与外部消费者直接读取。
@@ -1979,13 +1982,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     syncDebugStateEvent(record, { cause: 'state-change' });
   }
 
-  /** 事件总线通知失败不回滚已发生的会话/硬件状态迁移（与 SerialLogService 同口径）。 */
+  /** 事件总线通知失败不回滚已发生的会话/硬件状态迁移（与 SerialLogService 同口径）；返回是否真正送达。 */
   function publishEvent(type, data) {
-    if (eventBus === null) return;
+    if (eventBus === null) return false;
     try {
       eventBus.publish(type, data);
+      return true;
     } catch {
       // 通知失败不是状态迁移失败；壳会由下一次 reset/list 对账。
+      return false;
     }
   }
 
@@ -2085,15 +2090,64 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   /** 状态变化只在签名变化时发一帧 session.state；open/close 由各自迁移点发专用事件。 */
   function syncDebugStateEvent(record, { cause = null } = {}) {
-    if (eventBus === null) return;
-    if (record.eventHold === true) return;
-    if (!sessions.has(record.session.sessionId)) return;
-    if (record.closing === true) return;
+    if (eventBus === null) return false;
+    if (record.eventHold === true) return false;
+    if (!sessions.has(record.session.sessionId)) return false;
+    if (record.closing === true) return false;
     const signature = debugStateSignatureOf(record);
-    if (record.lastEventSignature === signature) return;
-    record.lastEventSignature = signature;
+    if (record.lastEventSignature === signature) return false;
     const session = debugEventProjectionOf(record);
-    publishEvent('session.state', cause === null ? { session } : { session, cause });
+    const published = publishEvent('session.state', cause === null ? { session } : { session, cause });
+    // 只有真正送达才推进已发签名：publishEvent 吞错后，下一轮看门狗/调用方还能重试同一待发状态，
+    // 不会因签名提前前进而永久漏推。
+    if (published) record.lastEventSignature = signature;
+    return published;
+  }
+
+  /** 看门狗定时器只属于仍打开且已接入事件总线的会话；关闭/移除或摘掉总线时立即停止。 */
+  function stopAdapterWatchdog(record) {
+    if (record === null || record === undefined) return;
+    if (record.watchdogTimer === null || record.watchdogTimer === undefined) return;
+    clearInterval(record.watchdogTimer);
+    record.watchdogTimer = null;
+  }
+
+  /**
+   * 适配器看门狗：周期性读取适配器 stats() 里的真实进程/链路证据。真实崩溃或断链时，
+   * linkEvidenceOf 以同一口径落 offline 并把核标 stale/unknown，syncDebugStateEvent
+   * 按“待发布状态签名 vs 上次已送达签名”去重后立即发 session.state，已连窗口无需等
+   * 下一次 sessions.list / sessions.reset 才看见离线。不把 record.link 已经是 offline
+   * 当作已通知证据：人工 halt/resume 预检等路径可能先调 linkEvidenceOf 记录离线后直接
+   * 返回，仍需由本看门狗在下一轮补发。健康时只读一次 stats()。
+   */
+  function checkAdapterWatchdog(record) {
+    if (record.closing === true || !sessions.has(record.session.sessionId)) {
+      stopAdapterWatchdog(record);
+      return;
+    }
+    if (eventBus === null) return;
+    let link;
+    try {
+      link = linkEvidenceOf(record);
+    } catch {
+      // stats() 读失败按未知处理，不把定时器异常抛给宿主；下一次 tick 或 list/reset 惰性对账重试。
+      return;
+    }
+    if (link?.state !== 'offline') return;
+    try {
+      syncDebugStateEvent(record, { cause: link.reason ?? 'link-offline' });
+    } catch {
+      // 通知失败不是状态迁移失败；未送达时签名不会推进，下一次 tick 会重试。
+    }
+  }
+
+  function startAdapterWatchdog(record) {
+    if (record === null || record === undefined) return;
+    if (eventBus === null) return;
+    if (record.watchdogTimer !== null && record.watchdogTimer !== undefined) return;
+    const timer = setInterval(() => checkAdapterWatchdog(record), DEBUG_ADAPTER_WATCHDOG_INTERVAL_MS);
+    if (typeof timer?.unref === 'function') timer.unref();
+    record.watchdogTimer = timer;
   }
 
   /**
@@ -4221,6 +4275,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       firmwareFingerprint: firmwareFingerprintOf(evidence),
       generation,
       closing: false,
+      watchdogTimer: null,
       closePromise: null,
       closeOutcome: null,
       inFlight: null,
@@ -4344,6 +4399,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     record.eventHold = false;
     record.lastEventSignature = debugStateSignatureOf(record);
     publishEvent('session.opened', { session: debugEventProjectionOf(record) });
+    startAdapterWatchdog(record);
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId,
       runId: run.runId,
@@ -4372,6 +4428,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         cpu0Reachable: true,
         cpu0Examined: true,
         cpu1Examination: evidence.cpu1Examination ?? 'unknown',
+        ...isPlainObject(evidence.cpu1NotStartedHint)
+          ? { cpu1NotStartedHint: { ...evidence.cpu1NotStartedHint } }
+          : {},
         dualCoreClaim: false,
       },
       pauseImpact: {
@@ -4842,6 +4901,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     record.closing = true;
+    stopAdapterWatchdog(record);
     const pending = performClose(ctx, params, scope, record);
     record.closePromise = pending;
     return pending;
@@ -4849,6 +4909,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   /** 业务 close 的单一实现：停止新命令→取消/等待在途采集与恢复→移除自有 bp/wp 并读回核验→释放→关进程→发布同一结论。 */
   async function performClose(ctx, params, scope, record) {
+    stopAdapterWatchdog(record);
     const id = record.session.sessionId;
     const operationId = textOf(ctx?.operationId);
     const closeReason = textOf(params?.reason) ?? 'caller';
@@ -8867,6 +8928,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   if (!deferLedger) acquireLedger();
   function setEvents(next) {
     eventBus = next !== null && typeof next === 'object' && typeof next.publish === 'function' ? next : null;
+    for (const record of sessions.values()) {
+      if (eventBus === null) stopAdapterWatchdog(record);
+      else startAdapterWatchdog(record);
+    }
   }
   if (persistentStore !== null && serial !== null && typeof serial?.setDebugObservationSource === 'function') {
     serial.setDebugObservationSource({ listSessionObservations });

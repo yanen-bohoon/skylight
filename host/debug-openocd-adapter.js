@@ -303,6 +303,8 @@ export function createOpenOcdAdapter({
     targets: [],
     cpu0Examined: false,
     cpu1Examination: 'not-observed',
+    // CPU1 日志出现 `Unexpected OCD_ID = 0...` 形态；只作诊断提示依据，不改 cpu1Examination。
+    cpu1OcdIdZero: false,
     resetCause: null,
     haltedDuringConnect: false,
     haltedPc: null,
@@ -707,7 +709,12 @@ export function createOpenOcdAdapter({
     }
     if (evidence.cpu1Examination === 'not-observed') {
       if (/\[esp32s3\.cpu1\] Examination succeed/.test(text)) evidence.cpu1Examination = 'succeeded';
-      else if (/\[esp32s3\.cpu1\] Examination failed|Unexpected OCD_ID/.test(text)) evidence.cpu1Examination = 'failed';
+      else if (/\[esp32s3\.cpu1\] (?:Examination failed|Unexpected OCD_ID)/.test(text)) evidence.cpu1Examination = 'failed';
+    }
+    // 必须看到完整字段的终止符（空白/逗号/分号）才判定零值：块尾的 0000 可能只是
+    // 00000001 的前半段，不能把块尾当边界锁存。
+    if (!evidence.cpu1OcdIdZero && /\[esp32s3\.cpu1\] Unexpected OCD_ID[ \t]*=[ \t]*0+(?=[\s,;])/.test(text)) {
+      evidence.cpu1OcdIdZero = true;
     }
     if (connectWindowOpen) {
       if (evidence.haltedDuringConnect !== true) {
@@ -1282,6 +1289,11 @@ export function createOpenOcdAdapter({
     if (problem !== null) return failOpen(problem, operationId);
     // 最后一次复核与置 opened 之间无 await：settle 结束瞬间死亡/断链也不会漏检。
     opened = true;
+    // item 227：cpu1 failed 且日志是 `[esp32s3.cpu1] Unexpected OCD_ID = 0...` 形态时，只附结构化诊断；
+    // cpu1Examination/dualCoreClaim/互斥判定一律不变。
+    const cpu1NotStartedHint = evidence.cpu1Examination === 'failed' && evidence.cpu1OcdIdZero === true
+      ? { reason: 'cpu1-ocd-id-zero', message: '固件可能未启动 CPU1，CPU0 调试不受影响' }
+      : null;
     return {
       ok: true,
       value: {
@@ -1295,6 +1307,7 @@ export function createOpenOcdAdapter({
         cpu0Reachable: true,
         cpu0Examined: true,
         cpu1Examination: evidence.cpu1Examination,
+        ...cpu1NotStartedHint === null ? {} : { cpu1NotStartedHint },
         dualCoreClaim: false,
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
         haltedDuringConnect: evidence.haltedDuringConnect,
