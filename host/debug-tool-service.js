@@ -451,6 +451,8 @@ export function createDebugToolService({
   const plans = new Map();
   const experiments = new Map();
   const requestCache = new Map();
+  // PR-1（item 243）：已交还交接摘要按 handoffId 去重；仅进程内有界保存。
+  const handoffArchive = new Map();
   const discoveredProbeIdentities = new Map();
   // 确认缺席后失效的调用方选择只移入身份约束墓碑，不丢掉原身份快照；
   // 下一次 open 仍须通过 probe-identity-changed 复核，原身份恢复可直接通过直到重新发现。
@@ -471,6 +473,7 @@ export function createDebugToolService({
   let traceSequence = 0;
   let planSequence = 0;
   let experimentSequence = 0;
+  let handoffSequence = 0;
   const sessionRegistry = registry !== null && typeof registry?.add === 'function' ? registry : null;
   const registeredDebugChannels = new Set();
 
@@ -1707,13 +1710,89 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
+  /** PR-1（item 243）：接管期临时断点台账；与 Agent 原有 record.breakpoints 分开保存。 */
+  function takeoverTempStateOf(record) {
+    if (!(record.takeoverTemporaryBreakpoints instanceof Map)) record.takeoverTemporaryBreakpoints = new Map();
+    if (!Array.isArray(record.takeoverTemporaryCreated)) record.takeoverTemporaryCreated = [];
+    if (!Array.isArray(record.takeoverTemporaryRemoved)) record.takeoverTemporaryRemoved = [];
+    if (!Number.isInteger(record.takeoverBreakpointSeq)) record.takeoverBreakpointSeq = 0;
+    return {
+      active: record.takeoverTemporaryBreakpoints,
+      created: record.takeoverTemporaryCreated,
+      removed: record.takeoverTemporaryRemoved,
+    };
+  }
+
+  /** PR-1 复审：交还清理重试期间保留同一次停机现场的临时断点归属证据。 */
+  function clearTakeoverCleanupOwnership(record) {
+    record.takeoverCleanupOwnership = null;
+  }
+
+  /** 有效清理归属快照只在同一现场（stopId/coreState 未变）时可用。 */
+  function validTakeoverCleanupOwnershipOf(record) {
+    const existing = record.takeoverCleanupOwnership;
+    if (existing === null || existing === undefined) return null;
+    const stopId = record.stop?.stopId ?? null;
+    const coreState = record.lastCores?.[0]?.state ?? 'unknown';
+    return existing.stopId === stopId && existing.coreState === coreState ? existing : null;
+  }
+
+  /**
+   * 清理前占用快照。首次 release 部分清理失败后重试仍沿用同一份归属（即使命中的
+   * 临时断点已从 active 移除）；单步/恢复/新停机现场会使旧快照失效并重新捕获。
+   */
+  function takeoverCleanupOwnershipFor(record, tempState) {
+    const existing = validTakeoverCleanupOwnershipOf(record);
+    if (existing !== null) return existing;
+    const ownership = {
+      stopId: record.stop?.stopId ?? null,
+      coreState: record.lastCores?.[0]?.state ?? 'unknown',
+      original: [...record.breakpoints.values()].map((item) => ({ ...item })),
+      temporary: [...tempState.active.values()].map((item) => ({ ...item })),
+      capturedAt: now(),
+    };
+    record.takeoverCleanupOwnership = ownership;
+    return ownership;
+  }
+
+  function rememberHandoff(entry) {
+    handoffArchive.set(entry.handoffId, entry);
+    while (handoffArchive.size > DEBUG_LIMITS.requestCacheSize) {
+      const oldestKey = handoffArchive.keys().next().value;
+      handoffArchive.delete(oldestKey);
+    }
+  }
+
+  function breakpointSummaryOf(item) {
+    return {
+      handle: item.handle,
+      address: item.address,
+      length: item.length,
+      type: item.type ?? 'hw',
+      ...item.temporary === true ? { temporary: true } : {},
+    };
+  }
+
   /** 记录一次停止并写入有界事件流（断点/观察点/step/reset 命中都带 stopId）。 */
   /** 运行→停止的原因只能从自有断点地址/观察点事实推断；推断不了就写 halted，不冒充命中。 */
-  function haltReasonFor(record, pc) {
-    const normalized = typeof pc === 'string' ? pc.toLowerCase() : null;
-    const breakpoint = [...record.breakpoints.values()].find((item) => normalized !== null && item.address === normalized);
+  function haltReasonFor(record, pc, { ownership = null } = {}) {
+    const normalized = typeof pc === 'string' && pc !== '' ? pc.toLowerCase() : null;
+    const originals = ownership?.original ?? [...record.breakpoints.values()];
+    const temporaries = ownership?.temporary ?? [...takeoverTempStateOf(record).active.values()];
+    const breakpoint = originals.find((item) => normalized !== null && item.address === normalized);
     if (breakpoint !== undefined) {
       return { reason: 'breakpoint_hit', handle: breakpoint.handle, address: breakpoint.address };
+    }
+    if (normalized !== null) {
+      const temporary = temporaries.find((item) => item.address === normalized);
+      if (temporary !== undefined) {
+        return {
+          reason: 'breakpoint_hit',
+          handle: temporary.handle,
+          address: temporary.address,
+          temporary: true,
+        };
+      }
     }
     if (record.watchpoints.size > 0) {
       return { reason: 'watchpoint_or_halt', watchpoints: [...record.watchpoints.keys()] };
@@ -1721,9 +1800,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return { reason: 'halted', pc: normalized };
   }
 
-  function recordHaltTransition(record, { before, after, pc, source = 'state' }) {
+  function recordHaltTransition(record, { before, after, pc, source = 'state', ownership = null }) {
     if (before !== 'running' || after !== 'halted') return null;
-    const reason = haltReasonFor(record, pc);
+    // 首次 running -> halted 统一选取有效清理归属快照（release 重试/只读 state
+    // 刷新/capture 预检同口径），先按本次有效 PC 归因，再由 recordStop 消费快照。
+    const effectiveOwnership = ownership ?? validTakeoverCleanupOwnershipOf(record);
+    const reason = haltReasonFor(record, pc, { ownership: effectiveOwnership });
     const stop = nextStop(reason.reason, reason.reason === 'halted' ? 'target' : 'hardware', 0, {
       before: 'running',
       after: 'halted',
@@ -1734,6 +1816,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function recordStop(record, stop, event = {}) {
+    // 新停机现场取代上一现场的清理归属证据，避免把旧断点误归给新现场。
+    clearTakeoverCleanupOwnership(record);
     record.stop = stop;
     record.stopEvents = record.stopEvents ?? [];
     record.stopEvents.push({
@@ -4353,6 +4437,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       // PR-B：前端人工主动接管。仅 root+shell 可写；与本会话 sessionId+generation 绑定，
       // 不替换原 owner（Agent 归属仍用于审计/观测），控制权由 takeover 表达。
       takeover: null,
+      takeoverTemporaryBreakpoints: new Map(),
+      takeoverTemporaryCreated: [],
+      takeoverTemporaryRemoved: [],
+      takeoverBreakpointSeq: 0,
+      takeoverCleanupOwnership: null,
       onClose: params.onClose ?? 'leave',
       lastCores: {
         0: {
@@ -4762,9 +4851,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         try {
           if (replyCore0 !== null) {
             const before = record.lastCores?.[0]?.state ?? 'unknown';
-            if (replyCore0.state === 'halted' && replyCore0.pc !== undefined) record.lastPc = replyCore0.pc;
+            const freshPc = replyCore0.state === 'halted' && typeof replyCore0.pc === 'string' && replyCore0.pc !== ''
+              ? replyCore0.pc
+              : null;
+            if (freshPc !== null) record.lastPc = freshPc;
             recordHaltTransition(record, {
-              before, after: replyCore0.state, pc: replyCore0.pc ?? record.lastPc, source: 'state',
+              before, after: replyCore0.state, pc: freshPc, source: 'state',
             });
             updateCore(record, 0, replyCore0.state, replyCore0.state === 'unknown'
               ? { reason: replyCore0.reason ?? 'state-unknown' }
@@ -5017,6 +5109,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     // 移除本会话自己的断点/观察点并读回核验；不删除别人的硬件调试资源。
     const breakpointsRemoved = [];
+    const takeoverBreakpointsRemoved = [];
     const watchpointsRemoved = [];
     for (const breakpoint of [...record.breakpoints.values()]) {
       let reply;
@@ -5036,6 +5129,27 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           ? (reply.value?.stillListed === true ? 'breakpoint-still-listed' : 'breakpoint-verification-missing')
           : (reply?.error?.details?.reason ?? 'remove-failed');
         cleanupErrors.push({ kind: 'breakpoint', handle: breakpoint.handle, address: breakpoint.address, reason });
+      }
+    }
+    // PR-1：接管期临时断点同样属于本会话资源；关闭时清理并核验，不留给后续会话/设备。
+    for (const breakpoint of [...takeoverTempStateOf(record).active.values()]) {
+      let reply;
+      try {
+        reply = await executeSessionCommand(record, {
+          method: 'breakpoint-remove', params: { address: breakpoint.address },
+          operationId, signal: null, timeoutMs: requestTimeoutMs,
+        }, { allowDuringClosing: true });
+      } catch (error) {
+        reply = { ok: false, error: { details: { reason: 'remove-threw', cause: error?.message ?? null } } };
+      }
+      if (reply?.ok === true && reply.value?.stillListed === false) {
+        record.takeoverTemporaryBreakpoints.delete(breakpoint.handle);
+        takeoverBreakpointsRemoved.push(breakpoint.handle);
+      } else {
+        const reason = reply?.ok === true
+          ? (reply.value?.stillListed === true ? 'breakpoint-still-listed' : 'breakpoint-verification-missing')
+          : (reply?.error?.details?.reason ?? 'remove-failed');
+        cleanupErrors.push({ kind: 'takeover-breakpoint', handle: breakpoint.handle, address: breakpoint.address, temporary: true, reason });
       }
     }
     for (const watchpoint of [...record.watchpoints.values()]) {
@@ -5114,6 +5228,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         observe(scope, record.deviceId, 'cpu', 'unknown', { unavailableReason: 'debug-closed' });
       }
     }
+    clearTakeoverCleanupOwnership(record);
     record.closedAt = now();
     record.observedAt = now();
     record.closing = true;
@@ -5125,7 +5240,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const repair = debugRegisterCleanupOk && closed?.ok === true ? null : {
       sessionId: id,
       sessionClosed: closed?.ok === true,
-      pendingBreakpoints: [...record.breakpoints.values()].map((item) => ({ handle: item.handle, address: item.address, length: item.length })),
+      pendingBreakpoints: [
+        ...record.breakpoints.values(),
+        ...takeoverTempStateOf(record).active.values(),
+      ].map((item) => ({
+        handle: item.handle,
+        address: item.address,
+        length: item.length,
+        ...item.temporary === true ? { temporary: true } : {},
+      })),
       pendingWatchpoints: [...record.watchpoints.values()].map((item) => ({ handle: item.handle, address: item.address, length: item.length, access: item.access })),
       errors: cleanupErrors,
       next: 'inspect the target state and repair owned hardware breakpoints/watchpoints by handle/address before retrying',
@@ -5150,6 +5273,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       tracesStopped: stoppedTraces,
       experimentsCancelled: cancelledExperiments,
       breakpointsRemoved,
+      takeoverBreakpointsRemoved,
       watchpointsRemoved,
       debugRegisterCleanup: { ok: debugRegisterCleanupOk, errors: cleanupErrors, verified: debugRegisterCleanupOk },
       subscriptionsReleased: stoppedTraces.length,
@@ -6112,8 +6236,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     const beforeCapture = record.lastCores?.[0]?.state ?? 'unknown';
-    if (core0.pc !== undefined) record.lastPc = core0.pc;
-    recordHaltTransition(record, { before: beforeCapture, after: core0.state, pc: core0.pc ?? record.lastPc, source: 'capture-precheck' });
+    const preflightPc = core0.state === 'halted' && typeof core0.pc === 'string' && core0.pc !== ''
+      ? core0.pc
+      : null;
+    if (preflightPc !== null) record.lastPc = preflightPc;
+    recordHaltTransition(record, { before: beforeCapture, after: core0.state, pc: preflightPc, source: 'capture-precheck' });
     updateCore(record, 0, core0.state, core0.state === 'unknown' ? { reason: 'state-unknown' } : {});
     // 锁内复核：真正下发 capture 前再次核对 run/stop 与关闭状态，迟到命令不得改绑到新现场。
     const captureClosing = closingProblem(record);
@@ -6396,12 +6523,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         const reply = await executeCancellable(record, { method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
         if (reply.value?.state === 'halted') {
-          const pc = reply.value?.pc ?? record.lastPc ?? null;
+          // 本次停止原因只按本次回读的 PC 判断，不回退历史 lastPc。
+          const pc = typeof reply.value?.pc === 'string' && reply.value.pc !== '' ? reply.value.pc : null;
           const hit = haltReasonFor(record, pc);
           const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
           recordStop(record, stop, { reason: hit.reason, source: 'resume', pc, ...hit });
           updateCore(record, 0, 'halted');
-          record.lastPc = pc;
+          if (pc !== null) record.lastPc = pc;
           recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, hit.reason === 'halted' ? 'failed' : 'succeeded',
             hit.reason === 'halted' ? 'state_unknown' : null, {
               sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
@@ -6450,11 +6578,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    * `shell.debug.takeover` 的处理器（root token + 已验证 shell 身份，actor=human）。
    *
    * 这是明窗对**已由 Agent 打开的调试会话**做人工暂停/恢复/断开/交还的唯一入口：
-   * - 只做 acquire / release / halt / resume / close 五个 op，不提供新建/重连/步进/断点/
-   *   寄存器/内存/复位/烧录/实验等入口；
+   * - op：acquire / release / halt / resume / close / step / breakpoint_temp_set /
+   *   run_to_breakpoint；不提供新建/重连/普通断点/寄存器/内存/复位/烧录/实验等入口；
    * - 每次请求绑定 sessionId + generation，会话关闭或代次变化立即 stale_session，旧接管失效；
    * - 复用 DebugSession 单在途、权限与清理路径；不实现第二条硬件执行路径；
-   * - 不停止/取消 Agent 任务；关窗或切换会话不改变会话/CPU 状态（本方法只由显式用户动作触发）。
+   * - PR-1（item 243）：临时断点独立台账，不覆盖原有断点；显式 release 只清本次临时断点，
+   *   回读 CPU/PC/停止原因/断点差异并返回结构化交接摘要（明确标注 Host 无通知/图片能力）；
+   * - 不停止/取消 Agent 任务；不自动恢复 CPU；关窗或切换会话不改变会话/CPU 状态。
    */
   async function shellTakeover({ ctx, params } = {}) {
     const source = isPlainObject(params) ? params : {};
@@ -6466,8 +6596,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     const op = textOf(source.op);
-    if (op === null || !['acquire', 'release', 'halt', 'resume', 'close'].includes(op)) {
-      return debugEnvelopeError('invalid_argument', '接管动作必须是 acquire / release / halt / resume / close', {
+    if (op === null || ![
+      'acquire', 'release', 'halt', 'resume', 'close',
+      'step', 'breakpoint_temp_set', 'run_to_breakpoint',
+    ].includes(op)) {
+      return debugEnvelopeError('invalid_argument', '接管动作必须是 acquire / release / halt / resume / close / step / breakpoint_temp_set / run_to_breakpoint', {
         stage: 'validate', executed: false, details: { reason: 'takeover-op-invalid' },
       });
     }
@@ -6475,6 +6608,29 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (requestId === null) {
       return debugEnvelopeError('invalid_argument', '接管动作必须提供 requestId', {
         stage: 'validate', executed: false, details: { reason: 'request-id-required' },
+      });
+    }
+    const requestedHandoffId = textOf(source.handoffId);
+    const measurementPoint = textOf(source.measurementPoint);
+    const measurementIntent = textOf(source.measurementIntent);
+    const requestedAddress = textOf(source.address);
+    const requestedLength = Number.isInteger(source.length) ? source.length : 4;
+    const waitTimeoutMs = Number.isInteger(source.waitTimeoutMs) ? source.waitTimeoutMs : null;
+    for (const [field, value] of [
+      ['handoffId', source.handoffId],
+      ['measurementPoint', source.measurementPoint],
+      ['measurementIntent', source.measurementIntent],
+      ['address', source.address],
+    ]) {
+      if (value !== undefined && textOf(value) === null) {
+        return debugEnvelopeError('invalid_argument', `${field} 必须是非空字符串`, {
+          stage: 'validate', executed: false, details: { reason: 'takeover-param-invalid', field },
+        });
+      }
+    }
+    if (source.length !== undefined && ![2, 4].includes(source.length)) {
+      return debugEnvelopeError('invalid_argument', 'length 必须是 2 或 4', {
+        stage: 'validate', executed: false, details: { reason: 'takeover-param-invalid', field: 'length' },
       });
     }
     const scoped = scopeOf(ctx, source);
@@ -6536,8 +6692,83 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // 旧接管若与当前代次不匹配，直接失效；不沿用旧授权。
     if (record.takeover !== null && activeTakeoverOf(record) === null) record.takeover = null;
 
+    // 已交还的 handoffId 幂等去重/跨代次与错任务拒绝：重复 release 消息直接回原交接摘要，
+    // 绑定到其它代次/项目/会话的 handoffId 一律拒绝，不重放交还。
+    const archivedHandoff = requestedHandoffId === null ? null : (handoffArchive.get(requestedHandoffId) ?? null);
+    if (archivedHandoff !== null) {
+      if (archivedHandoff.projectKey !== scope.projectKey) {
+        return debugEnvelopeError('permission_denied', 'handoffId 不属于当前项目', {
+          stage: 'authorize', executed: false,
+          details: { reason: 'handoff-project-mismatch', handoffId: requestedHandoffId },
+        });
+      }
+      if (archivedHandoff.generation !== record.generation) {
+        recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'stale_session', {
+          sessionId: record.session.sessionId, deviceId: record.deviceId, reason: 'handoff-stale',
+          stage: 'validate', requestId,
+        });
+        return debugEnvelopeError('stale_session', 'handoffId 属于旧代次，请勿重放', {
+          stage: 'validate', executed: false,
+          details: {
+            reason: 'handoff-stale',
+            handoffId: requestedHandoffId,
+            handoffGeneration: archivedHandoff.generation,
+            currentGeneration: record.generation,
+          },
+        });
+      }
+      if (archivedHandoff.sessionId !== record.session.sessionId) {
+        return debugEnvelopeError('request_conflict', 'handoffId 已绑定到其它调试任务', {
+          stage: 'validate', executed: false,
+          details: { reason: 'handoff-session-mismatch', handoffId: requestedHandoffId },
+        });
+      }
+      if (op === 'release') return archivedHandoff.result;
+      return debugEnvelopeError('request_conflict', 'handoffId 对应的交接已完成，不能重复用于新操作', {
+        stage: 'validate', executed: false,
+        details: { reason: 'handoff-consumed', handoffId: requestedHandoffId },
+      });
+    }
+
+    const currentTakeover = activeTakeoverOf(record);
+    if (currentTakeover !== null) {
+      const activeHandoffId = textOf(currentTakeover.handoffId);
+      if (requestedHandoffId !== null && activeHandoffId !== null && requestedHandoffId !== activeHandoffId) {
+        return debugEnvelopeError('request_conflict', 'handoffId 与当前接管不一致', {
+          stage: 'validate', executed: false,
+          details: { reason: 'handoff-mismatch', expected: activeHandoffId, received: requestedHandoffId },
+        });
+      }
+      if (op === 'acquire') {
+        if (measurementPoint !== null && textOf(currentTakeover.measurement?.point) !== null
+          && measurementPoint !== currentTakeover.measurement.point) {
+          return debugEnvelopeError('request_conflict', '测点与当前接管记录不一致', {
+            stage: 'validate', executed: false,
+            details: { reason: 'measurement-mismatch', field: 'measurementPoint' },
+          });
+        }
+        if (measurementIntent !== null && textOf(currentTakeover.measurement?.intent) !== null
+          && measurementIntent !== currentTakeover.measurement.intent) {
+          return debugEnvelopeError('request_conflict', '测量意图与当前接管记录不一致', {
+            stage: 'validate', executed: false,
+            details: { reason: 'measurement-mismatch', field: 'measurementIntent' },
+          });
+        }
+      }
+    }
+
     const targetKey = `device:${record.deviceId}:session:${record.session.sessionId}:gen:${record.generation}:human-takeover:${op}`;
-    const baseParams = { op, sessionId: record.session.sessionId, generation: record.generation };
+    const baseParams = {
+      op,
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      ...requestedHandoffId === null ? {} : { handoffId: requestedHandoffId },
+      ...measurementPoint === null ? {} : { measurementPoint },
+      ...measurementIntent === null ? {} : { measurementIntent },
+      ...requestedAddress === null ? {} : { address: requestedAddress },
+      ...source.length === undefined ? {} : { length: source.length },
+      ...waitTimeoutMs === null ? {} : { waitTimeoutMs },
+    };
     const idempotency = {
       ctx: auditCtx, projectKey: scope.projectKey, targetKey, requestId, params: baseParams,
     };
@@ -6576,6 +6807,74 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       source: 'real',
       simulated: false,
     });
+    /**
+     * 接管期临时断点统一分配入口：breakpoint_temp_set 与 run_to_breakpoint 共用，
+     * 保证同地址去重、原有断点保护、数量上限、适配器下发与台账登记口径一致。
+     */
+    const allocateTemporaryBreakpoint = async ({ address, length, reuseOriginal = false }) => {
+      const normalized = address.toLowerCase();
+      const tempState = takeoverTempStateOf(record);
+      const existing = [...tempState.active.values()].find((item) => item.address === normalized);
+      if (existing !== undefined) {
+        if (source.length !== undefined && existing.length !== length) {
+          return {
+            failure: debugEnvelopeError('request_conflict', '同一临时断点地址的 length 不一致', {
+              stage: 'validate', executed: false,
+              details: { reason: 'temp-breakpoint-length-mismatch', address: normalized, existingLength: existing.length },
+            }),
+          };
+        }
+        return { breakpoint: existing, alreadySet: true, temporary: true, tempState };
+      }
+      const original = [...record.breakpoints.values()].find((item) => item.address === normalized);
+      if (original !== undefined) {
+        if (reuseOriginal) {
+          return { breakpoint: { ...original, temporary: false }, alreadySet: true, temporary: false, tempState };
+        }
+        return {
+          failure: debugEnvelopeError('busy', `原有断点已占用 ${normalized}，临时断点不覆盖原有断点`, {
+            stage: 'preflight', executed: false,
+            details: { reason: 'breakpoint-exists', address: normalized, originalHandle: original.handle },
+          }),
+        };
+      }
+      if (record.breakpoints.size + tempState.active.size >= DEBUG_LIMITS.maxBreakpointsOwned) {
+        return {
+          failure: debugEnvelopeError('busy', '自有断点数量达到上限', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'owned-limit',
+              limit: DEBUG_LIMITS.maxBreakpointsOwned,
+              originalBreakpoints: record.breakpoints.size,
+              temporaryBreakpoints: tempState.active.size,
+            },
+          }),
+        };
+      }
+      const reply = await executeCancellable(record, {
+        method: 'breakpoint-set',
+        params: { address: normalized, length, type: 'hw' },
+        operationId: textOf(ctx?.operationId),
+        signal: ctx?.signal ?? null,
+        timeoutMs: requestTimeoutMs,
+      }, ctx);
+      if (reply?.ok !== true) return { failure: mapFailure(reply, { stage: 'breakpoint', executed: true }) };
+      const handle = `tbp-${++record.takeoverBreakpointSeq}`;
+      const breakpoint = {
+        handle,
+        kind: 'breakpoint',
+        temporary: true,
+        address: normalized,
+        length,
+        type: 'hw',
+        owner: identityOf(ctx),
+        createdAt: now(),
+        handoffId: activeTakeoverOf(record)?.handoffId ?? null,
+      };
+      tempState.active.set(handle, breakpoint);
+      tempState.created.push(breakpoint);
+      return { breakpoint, alreadySet: false, temporary: true, tempState };
+    };
 
     if (op === 'acquire') {
       if (record.closing === true || record.session.state === 'closing') {
@@ -6589,15 +6888,28 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         action: DEBUG_TOOL_ACTIONS.debug_session,
         run: async () => {
           if (activeTakeoverOf(record) === null) {
+            const handoffId = requestedHandoffId
+              ?? `handoff-${record.session.sessionId}-g${record.generation}-${++handoffSequence}`;
             record.takeover = Object.freeze({
               active: true,
               actor: 'human',
               kind: 'shell',
               sessionId: record.session.sessionId,
               generation: record.generation,
+              handoffId,
+              measurement: Object.freeze({
+                point: measurementPoint,
+                intent: measurementIntent,
+              }),
               acquiredAt: now(),
             });
+            // 新接管重置临时断点台账与旧清理归属；原 Agent 断点台账保持不动。
+            clearTakeoverCleanupOwnership(record);
+            record.takeoverTemporaryBreakpoints = new Map();
+            record.takeoverTemporaryCreated = [];
+            record.takeoverTemporaryRemoved = [];
           }
+          const activeState = activeTakeoverOf(record);
           recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
             sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
             reason: 'takeover-acquire', stage: 'complete', requestId,
@@ -6609,7 +6921,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             action: 'acquire',
             operationId: textOf(ctx?.operationId),
             takeoverActive: true,
-            acquiredAt: record.takeover?.acquiredAt ?? null,
+            handoffId: activeState?.handoffId ?? null,
+            measurementPoint: activeState?.measurement?.point ?? null,
+            measurementIntent: activeState?.measurement?.intent ?? null,
+            measurement: {
+              point: activeState?.measurement?.point ?? null,
+              intent: activeState?.measurement?.intent ?? null,
+            },
+            acquiredAt: activeState?.acquiredAt ?? null,
             observedAt: now(),
           }, observation));
         },
@@ -6623,20 +6942,284 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         run: async () => {
           const required = requireTakeover();
           if (required !== null) return required;
+          const activeTakeover = activeTakeoverOf(record);
+          const handoffId = textOf(activeTakeover?.handoffId)
+            ?? requestedHandoffId
+            ?? `handoff-${record.session.sessionId}-g${record.generation}-${++handoffSequence}`;
+          if (requestedHandoffId !== null && requestedHandoffId !== handoffId) {
+            return debugEnvelopeError('request_conflict', 'handoffId 与当前接管不一致', {
+              stage: 'validate', executed: false,
+              details: { reason: 'handoff-mismatch', expected: handoffId, received: requestedHandoffId },
+            });
+          }
+          const tempState = takeoverTempStateOf(record);
+          // 清理前归属快照：同一次停机现场跨部分清理失败重试保留（即使命中的临时
+          // 断点已从 active 移除）；实际删除只处理 active 中仍 pending 的断点。
+          const ownership = takeoverCleanupOwnershipFor(record, tempState);
+          // 历史 PC 只作为单列标注为旧的参考值，绝不用于本次读数或断点命中推断。
+          const historicalPc = typeof record.lastPc === 'string' && record.lastPc !== ''
+            ? record.lastPc
+            : null;
+          const cleanupErrors = [];
+          // 只清理本次接管创建的临时断点；record.breakpoints 中的原有断点原样保留。
+          for (const breakpoint of [...tempState.active.values()]) {
+            let reply;
+            try {
+              reply = await executeCancellable(record, {
+                method: 'breakpoint-remove',
+                params: { address: breakpoint.address },
+                operationId: textOf(ctx?.operationId),
+                signal: ctx?.signal ?? null,
+                timeoutMs: requestTimeoutMs,
+              }, ctx);
+            } catch (error) {
+              reply = { ok: false, error: { details: { reason: 'remove-threw', cause: error?.message ?? null } } };
+            }
+            if (reply?.ok === true && reply.value?.stillListed === false) {
+              tempState.active.delete(breakpoint.handle);
+              tempState.removed.push(breakpoint);
+            } else {
+              const reason = reply?.ok === true
+                ? (reply.value?.stillListed === true ? 'breakpoint-still-listed' : 'breakpoint-verification-missing')
+                : (reply?.error?.details?.reason ?? 'remove-failed');
+              cleanupErrors.push({
+                kind: 'takeover-breakpoint',
+                handle: breakpoint.handle,
+                address: breakpoint.address,
+                temporary: true,
+                reason,
+              });
+            }
+          }
+          if (cleanupErrors.length > 0) {
+            const pending = [...tempState.active.values()].map((item) => ({
+              ...breakpointSummaryOf(item),
+              temporary: true,
+            }));
+            recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'failed', 'state_unknown', {
+              sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+              reason: 'takeover-cleanup-failed', stage: 'release', requestId,
+            });
+            mark(record, DEBUG_TOOL_ACTIONS.debug_session, 'failed', textOf(ctx?.operationId), { reason: 'takeover-cleanup-failed' });
+            return debugEnvelopeError('state_unknown', `交还前清理本次临时断点未完成核验（${cleanupErrors.length} 项）`, {
+              stage: 'cleanup', executed: true, reference: handoffId,
+              details: {
+                reason: 'takeover-cleanup-failed',
+                handoffId,
+                cleanupErrors,
+                pendingTemporaryBreakpoints: pending,
+              },
+              next: 'inspect the target state and repair the residual temporary breakpoints by handle/address before retrying release',
+            });
+          }
+
+          // 回读 CPU/PC：只读 state，绝不自动 resume。本次 PC 仅来自本次成功回读的
+          // halted 核；离线/读取失败/运行中一律为 null，历史 PC 单独以 stale 列出。
+          let readback;
+          const link = linkEvidenceOf(record);
+          if (link?.state === 'offline') {
+            readback = {
+              ok: false,
+              source: 'recorded',
+              state: record.lastCores?.[0]?.state ?? 'unknown',
+              pc: null,
+              reason: 'link-offline',
+            };
+          } else {
+            const reply = await executeCancellable(record, {
+              method: 'state',
+              operationId: textOf(ctx?.operationId),
+              signal: ctx?.signal ?? null,
+              timeoutMs: requestTimeoutMs,
+            }, ctx);
+            if (reply?.ok === true) {
+              const cores = Array.isArray(reply.value?.cores) ? reply.value.cores : [];
+              const core0 = cores.find((core) => core?.core === 0) ?? null;
+              const state = typeof core0?.state === 'string' && core0.state !== '' ? core0.state : 'unknown';
+              const freshPc = state === 'halted' && typeof core0?.pc === 'string' && core0.pc !== ''
+                ? core0.pc
+                : null;
+              const previous = record.lastCores?.[0]?.state ?? 'unknown';
+              if (state !== 'unknown') {
+                if (freshPc !== null) record.lastPc = freshPc;
+                recordHaltTransition(record, {
+                  before: previous,
+                  after: state,
+                  pc: freshPc,
+                  source: 'takeover-release-readback',
+                  ownership,
+                });
+                updateCore(record, 0, state, state === 'halted' || state === 'running' ? {} : { reason: 'state-unknown' });
+              }
+              readback = {
+                ok: true,
+                source: DEBUG_OPENOCD_SOURCE,
+                state,
+                pc: freshPc,
+                ...state === 'halted' && freshPc === null ? { pcUnavailable: true } : {},
+              };
+            } else {
+              readback = {
+                ok: false,
+                source: 'recorded',
+                state: record.lastCores?.[0]?.state ?? 'unknown',
+                pc: null,
+                reason: reply?.error?.details?.reason ?? 'state-read-failed',
+              };
+            }
+          }
+          const cpuState = typeof readback.state === 'string' && readback.state !== '' ? readback.state : 'unknown';
+          const pc = typeof readback.pc === 'string' && readback.pc !== '' ? readback.pc : null;
+          const halted = cpuState === 'halted';
+          const stop = halted ? (record.stop ?? null) : null;
+          const stopReason = halted ? (stop?.reason ?? 'halted') : null;
+          const stopId = halted ? (stop?.stopId ?? null) : null;
+          const stopEvent = stop === null
+            ? null
+            : ([...(record.stopEvents ?? [])].reverse()
+              .find((event) => event.stopId === stop.stopId) ?? null);
+          const stopHit = stopEvent === null ? null : {
+            reason: stopEvent.reason ?? stop.reason,
+            ...typeof stopEvent.handle === 'string' && stopEvent.handle !== '' ? { handle: stopEvent.handle } : {},
+            ...typeof stopEvent.address === 'string' && stopEvent.address !== '' ? { address: stopEvent.address } : {},
+            ...stopEvent.temporary === true ? { temporary: true } : {},
+          };
+          const historicalPcInfo = historicalPc === null ? null : {
+            pc: historicalPc,
+            stale: true,
+            source: 'recorded',
+            superseded: pc !== null,
+            reason: pc === null ? 'no-fresh-pc-readback' : 'previous-last-known-pc',
+          };
+          const cpu = {
+            state: cpuState,
+            halted,
+            source: readback.source,
+            observedAt: now(),
+            ...readback.ok === true ? {} : { stale: true, reason: readback.reason ?? 'readback-unavailable' },
+          };
+          const originalPreserved = [...record.breakpoints.values()].map(breakpointSummaryOf);
+          const temporaryAdded = tempState.created.map((item) => ({ ...breakpointSummaryOf(item), temporary: true }));
+          const temporaryRemoved = tempState.removed.map((item) => ({ ...breakpointSummaryOf(item), temporary: true }));
+          const remainingTemporary = [...tempState.active.values()].map((item) => ({ ...breakpointSummaryOf(item), temporary: true }));
+          const breakpointDiff = {
+            added: temporaryAdded,
+            removed: temporaryRemoved,
+            temporaryAdded,
+            temporaryRemoved,
+            originalPreserved,
+            preserved: originalPreserved,
+            remainingTemporary,
+            changed: temporaryAdded.length > 0 || temporaryRemoved.length > 0,
+            preservedOriginal: true,
+            counts: {
+              added: temporaryAdded.length,
+              removed: temporaryRemoved.length,
+              preserved: originalPreserved.length,
+              remainingTemporary: remainingTemporary.length,
+            },
+          };
+          const measurement = {
+            point: textOf(activeTakeover?.measurement?.point) ?? measurementPoint ?? null,
+            intent: textOf(activeTakeover?.measurement?.intent) ?? measurementIntent ?? null,
+          };
+          const delivery = {
+            agentTaskNotified: false,
+            imageUploaded: false,
+            capabilities: { notifyAgentTask: false, uploadImage: false },
+            reason: 'host-capability-unavailable',
+            degradation: 'manual-paste-and-manual-continuation',
+            manualPasteBackRequired: true,
+            manualContinuationRequired: true,
+            message: 'Host 无原 Agent 任务通知与图片上传能力：原 Agent 任务未通知、图片未上传；请人工将本交接摘要与图片贴回原聊天并手动续接原任务。',
+          };
+          const continuation = {
+            mode: 'manual',
+            reason: 'host-no-notify-or-image-capability',
+            manualPasteBackRequired: true,
+            manualResumeRequired: true,
+          };
+          const handoff = {
+            handoffId,
+            sessionId: record.session.sessionId,
+            generation: record.generation,
+            projectKey: record.projectKey,
+            requestId,
+            operationId: textOf(ctx?.operationId),
+            stopId,
+            cpu,
+            cpuState,
+            pc,
+            historicalPc: historicalPcInfo,
+            hit: stopHit,
+            stop: stop === null ? { stopId: null, reason: null, owner: null, at: null, pc } : {
+              stopId: stop.stopId,
+              reason: stop.reason,
+              owner: stop.owner ?? null,
+              at: stop.at ?? null,
+              pc,
+              ...stopHit === null ? {} : {
+                ...typeof stopHit.handle === 'string' ? { handle: stopHit.handle } : {},
+                ...typeof stopHit.address === 'string' ? { address: stopHit.address } : {},
+                ...stopHit.temporary === true ? { temporary: true } : {},
+              },
+            },
+            stopReason,
+            breakpointDiff,
+            measurement,
+            measurementPoint: measurement.point,
+            measurementIntent: measurement.intent,
+            agentTaskNotified: false,
+            imageUploaded: false,
+            delivery,
+            continuation,
+            readback: {
+              ok: readback.ok === true,
+              source: readback.source,
+              state: readback.state,
+              pc: readback.pc ?? null,
+              ...readback.pcUnavailable === true ? { pcUnavailable: true } : {},
+              ...readback.reason === undefined ? {} : { reason: readback.reason },
+            },
+            createdAt: now(),
+            observedAt: now(),
+          };
           record.takeover = null;
+          clearTakeoverCleanupOwnership(record);
+          record.takeoverTemporaryBreakpoints = new Map();
+          record.takeoverTemporaryCreated = [];
+          record.takeoverTemporaryRemoved = [];
           recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
             sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
-            reason: 'takeover-release', stage: 'complete', requestId,
+            stopId, reason: 'takeover-release', stage: 'complete', requestId,
           });
           mark(record, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', textOf(ctx?.operationId), { reason: 'takeover-release' });
           const observation = debugSessionObservationOf(record);
           syncDebugStateEvent(record, { cause: 'takeover', observation });
-          return debugEnvelopeOk(takeoverEnvelope({
+          const result = debugEnvelopeOk(takeoverEnvelope({
             action: 'release',
             operationId: textOf(ctx?.operationId),
             takeoverActive: false,
+            handoffId,
+            handoff,
+            pc: handoff.pc,
+            historicalPc: handoff.historicalPc,
+            measurementPoint: handoff.measurementPoint,
+            measurementIntent: handoff.measurementIntent,
+            agentTaskNotified: false,
+            imageUploaded: false,
+            delivery,
+            continuation,
             observedAt: now(),
           }, observation));
+          rememberHandoff({
+            handoffId,
+            projectKey: scope.projectKey,
+            sessionId: record.session.sessionId,
+            generation: record.generation,
+            result,
+          });
+          return result;
         },
       });
     }
@@ -6677,18 +7260,21 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               observedAt: now(),
             }));
           }
+          // 恢复运行会离开旧停机现场，旧清理归属立即失效。
+          clearTakeoverCleanupOwnership(record);
           const before = record.lastCores?.[0]?.state ?? 'unknown';
           const reply = await executeCancellable(record, {
             method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
           }, ctx);
           if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
           if (reply.value?.state === 'halted') {
-            const pc = reply.value?.pc ?? record.lastPc ?? null;
+            // 本次 resume 停止原因只按本次回读的 PC 判断，不回退历史 lastPc。
+            const pc = typeof reply.value?.pc === 'string' && reply.value.pc !== '' ? reply.value.pc : null;
             const hit = haltReasonFor(record, pc);
             const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
             recordStop(record, stop, { reason: hit.reason, source: 'resume', pc, ...hit });
             updateCore(record, 0, 'halted');
-            record.lastPc = pc;
+            if (pc !== null) record.lastPc = pc;
             recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control,
               hit.reason === 'halted' ? 'failed' : 'succeeded',
               hit.reason === 'halted' ? 'state_unknown' : null, {
@@ -6725,6 +7311,271 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             changed: reply.value?.changed === true,
             alreadyRunning: reply.value?.alreadyRunning === true,
             after: 'running', stopId: record.stop?.stopId ?? null,
+            observedAt: now(),
+          }));
+        },
+      });
+    }
+
+    if (op === 'breakpoint_temp_set') {
+      const required = requireTakeover();
+      if (required !== null) return required;
+      const targetProblem = controlTargetProblem();
+      if (targetProblem !== null) return targetProblem;
+      const address = requestedAddress;
+      if (address === null) {
+        return debugEnvelopeError('invalid_argument', '临时断点必须提供 address', {
+          stage: 'validate', executed: false,
+          details: { reason: 'breakpoint-address-invalid', problem: 'address is required' },
+        });
+      }
+      const length = requestedLength;
+      const problem = breakpointAddressProblem(address, length);
+      if (problem !== null) {
+        return debugEnvelopeError('invalid_argument', `断点地址无效：${problem}`, {
+          stage: 'validate', executed: false,
+          details: { reason: 'breakpoint-address-invalid', problem },
+        });
+      }
+      const normalized = address.toLowerCase();
+      return idempotent({
+        ...idempotency,
+        action: DEBUG_TOOL_ACTIONS.debug_control,
+        run: async () => {
+          const allocated = await allocateTemporaryBreakpoint({ address: normalized, length });
+          if (allocated.failure !== undefined) return allocated.failure;
+          const breakpoint = allocated.breakpoint;
+          const tempState = allocated.tempState;
+          if (allocated.alreadySet === true) {
+            return debugEnvelopeOk(takeoverEnvelope({
+              action: 'breakpoint_temp_set',
+              operationId: textOf(ctx?.operationId),
+              handle: breakpoint.handle,
+              address: normalized,
+              length,
+              type: 'hw',
+              temporary: true,
+              alreadySet: true,
+              temporaryBreakpoints: tempState.active.size,
+              originalBreakpoints: record.breakpoints.size,
+              originalPreserved: true,
+              observedAt: now(),
+            }));
+          }
+          recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+            sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+            core: 0, reason: 'takeover-breakpoint-set', stage: 'complete', requestId,
+          });
+          mark(record, 'debug.control.breakpoint_set', 'succeeded', textOf(ctx?.operationId), { reason: 'takeover-breakpoint-set' }, identityOf(ctx));
+          return debugEnvelopeOk(takeoverEnvelope({
+            action: 'breakpoint_temp_set',
+            operationId: textOf(ctx?.operationId),
+            handle: breakpoint.handle,
+            address: normalized,
+            length,
+            type: 'hw',
+            temporary: true,
+            alreadySet: false,
+            slots: { used: record.breakpoints.size + tempState.active.size, total: 'unknown', observedAccepted: 6 },
+            temporaryBreakpoints: tempState.active.size,
+            originalBreakpoints: record.breakpoints.size,
+            originalPreserved: true,
+            observedAt: now(),
+          }));
+        },
+      });
+    }
+
+    if (op === 'step') {
+      const required = requireTakeover();
+      if (required !== null) return required;
+      const targetProblem = controlTargetProblem();
+      if (targetProblem !== null) return targetProblem;
+      return idempotent({
+        ...idempotency,
+        action: DEBUG_TOOL_ACTIONS.debug_control,
+        run: async () => {
+          // 单步进入新停机现场，旧清理归属立即失效（成功时 recordStop 也会清）。
+          clearTakeoverCleanupOwnership(record);
+          const reply = await executeCancellable(record, {
+            method: 'step',
+            operationId: textOf(ctx?.operationId),
+            signal: ctx?.signal ?? null,
+            timeoutMs: requestTimeoutMs,
+          }, ctx);
+          if (reply?.ok !== true) {
+            return mapFailure(reply, { stage: 'step', executed: true, reference: textOf(ctx?.operationId) });
+          }
+          const value = reply.value ?? {};
+          const beforePc = typeof value.beforePc === 'string' ? value.beforePc : null;
+          const afterPc = typeof value.afterPc === 'string' ? value.afterPc : null;
+          const stop = nextStop('step', 'host-step', 0, { before: 'halted', after: 'halted', haltedByUs: false });
+          recordStop(record, stop, { reason: 'step', pc: afterPc, source: 'takeover-step' });
+          updateCore(record, 0, 'halted');
+          if (afterPc !== null) record.lastPc = afterPc;
+          const tempState = takeoverTempStateOf(record);
+          recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+            sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+            stopId: stop.stopId, core: 0, reason: 'takeover-step', stage: 'complete', requestId,
+          });
+          mark(record, 'debug.control.step', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
+          return debugEnvelopeOk(takeoverEnvelope({
+            action: 'step',
+            operationId: textOf(ctx?.operationId),
+            core: 0,
+            level: 'instruction',
+            beforePc,
+            afterPc,
+            changed: value.changed === true,
+            after: 'halted',
+            stopId: stop.stopId,
+            stopReason: 'step',
+            pc: afterPc,
+            temporaryBreakpoints: tempState.active.size,
+            observedAt: now(),
+          }));
+        },
+      });
+    }
+
+    if (op === 'run_to_breakpoint') {
+      const required = requireTakeover();
+      if (required !== null) return required;
+      const targetProblem = controlTargetProblem();
+      if (targetProblem !== null) return targetProblem;
+      const normalizedRequested = requestedAddress === null ? null : requestedAddress.toLowerCase();
+      if (normalizedRequested !== null) {
+        const problem = breakpointAddressProblem(normalizedRequested, requestedLength);
+        if (problem !== null) {
+          return debugEnvelopeError('invalid_argument', `断点地址无效：${problem}`, {
+            stage: 'validate', executed: false,
+            details: { reason: 'breakpoint-address-invalid', problem },
+          });
+        }
+      }
+      return idempotent({
+        ...idempotency,
+        action: DEBUG_TOOL_ACTIONS.debug_control,
+        run: async () => {
+          const tempState = takeoverTempStateOf(record);
+          let target = null;
+          if (normalizedRequested !== null) {
+            const allocated = await allocateTemporaryBreakpoint({
+              address: normalizedRequested,
+              length: requestedLength,
+              reuseOriginal: true,
+            });
+            if (allocated.failure !== undefined) return allocated.failure;
+            target = allocated.breakpoint;
+          } else if (tempState.active.size === 0) {
+            return debugEnvelopeError('invalid_argument', '运行至断点前需先设置临时断点或提供 address', {
+              stage: 'validate', executed: false,
+              details: { reason: 'temp-breakpoint-required' },
+            });
+          }
+          // 运行至断点会离开旧停机现场，旧清理归属立即失效（新 stop 也会清）。
+          clearTakeoverCleanupOwnership(record);
+          const before = record.lastCores?.[0]?.state ?? 'unknown';
+          const reply = await executeCancellable(record, {
+            method: 'resume',
+            params: {
+              waitForHalt: true,
+              ...waitTimeoutMs === null ? {} : { waitTimeoutMs },
+            },
+            operationId: textOf(ctx?.operationId),
+            signal: ctx?.signal ?? null,
+            timeoutMs: requestTimeoutMs,
+          }, ctx);
+          if (reply?.ok !== true) {
+            if (reply?.error?.details?.reason === 'run-to-breakpoint-timeout') {
+              updateCore(record, 0, 'running');
+              if (record.stop?.cores?.[0] !== undefined) record.stop.cores[0].after = 'running';
+              return debugEnvelopeError('timeout', '运行至断点超时，目标仍可能在运行', {
+                stage: 'verify_resume', executed: true, retryable: true,
+                reference: textOf(ctx?.operationId),
+                details: reply.error.details,
+              });
+            }
+            return mapFailure(reply, { stage: 'run_to_breakpoint', executed: true, reference: textOf(ctx?.operationId) });
+          }
+          if (reply.value?.state !== 'halted') {
+            updateCore(record, 0, 'running');
+            if (record.stop?.cores?.[0] !== undefined) record.stop.cores[0].after = 'running';
+            return debugEnvelopeError('state_unknown', '运行至断点后未确认目标 halted', {
+              stage: 'verify_resume', executed: true,
+              reference: textOf(ctx?.operationId),
+              details: { reason: 'run-to-breakpoint-unconfirmed', after: reply.value?.state ?? 'unknown' },
+            });
+          }
+          // 本次停止原因只按本次回读的 PC 判断，绝不回退历史 lastPc 推断命中。
+          const pc = typeof reply.value?.pc === 'string' && reply.value.pc !== '' ? reply.value.pc : null;
+          const hit = haltReasonFor(record, pc);
+          const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
+          recordStop(record, stop, { reason: hit.reason, source: 'takeover-run-to-breakpoint', pc, ...hit });
+          updateCore(record, 0, 'halted');
+          if (pc !== null) record.lastPc = pc;
+          const targetRequested = normalizedRequested !== null;
+          const hitAddress = typeof hit.address === 'string' ? hit.address.toLowerCase() : null;
+          const pcNormalized = typeof pc === 'string' ? pc.toLowerCase() : null;
+          // 指定地址时仅真实命中该地址（且 PC 一致）才算到达；未指定地址时也必须
+          // 确实命中自有断点，watchpoint_or_halt/原因未知不算到达。
+          const targetReached = targetRequested
+            ? hit.reason === 'breakpoint_hit'
+              && hitAddress === normalizedRequested
+              && pcNormalized === normalizedRequested
+            : hit.reason === 'breakpoint_hit';
+          const targetSummary = target === null ? null : breakpointSummaryOf(target);
+          recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control,
+            targetReached ? 'succeeded' : 'failed', targetReached ? null : 'state_unknown', {
+              sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+              stopId: stop.stopId, core: 0, reason: 'takeover-run-to-breakpoint', stage: 'verify_resume', requestId,
+            });
+          mark(record, 'debug.control.resume', targetReached ? 'succeeded' : 'failed', textOf(ctx?.operationId), null, identityOf(ctx));
+          if (!targetReached) {
+            const missedTarget = targetRequested && hit.reason === 'breakpoint_hit';
+            const missReason = missedTarget
+              ? 'run-to-breakpoint-target-missed'
+              : (hit.reason === 'halted' ? 'halted-unknown' : 'run-to-breakpoint-unmatched-stop');
+            const message = missedTarget
+              ? '运行至断点前已停在其它停止点，未到达指定断点；已保留真实停机现场，未自动继续'
+              : (hit.reason === 'halted'
+                ? '运行至断点后目标 halted，但未匹配已知断点'
+                : '运行至断点后目标 halted，但停止原因不确定或未命中断点；已保留真实停机现场，未自动继续');
+            return debugEnvelopeError('state_unknown', message, {
+              stage: 'verify_resume', executed: true, reference: stop.stopId,
+              details: {
+                reason: missReason,
+                before,
+                pc,
+                requestedAddress: normalizedRequested,
+                reachedTarget: false,
+                target: targetSummary,
+                hit,
+                stopId: stop.stopId,
+                stopReason: hit.reason,
+              },
+              action: 'run_to_breakpoint', changed: true, after: 'halted',
+              stopId: stop.stopId, stopReason: hit.reason, pc, hit, target: targetSummary,
+              reachedTarget: false,
+              temporaryBreakpoints: tempState.active.size,
+              startedFromRunning: reply.value?.alreadyRunning === true,
+              source: 'real', simulated: false,
+            });
+          }
+          return debugEnvelopeOk(takeoverEnvelope({
+            action: 'run_to_breakpoint',
+            operationId: textOf(ctx?.operationId),
+            core: 0,
+            before,
+            after: 'halted',
+            stopId: stop.stopId,
+            stopReason: hit.reason,
+            pc,
+            hit,
+            target: targetSummary,
+            reachedTarget: true,
+            temporaryBreakpoints: tempState.active.size,
+            startedFromRunning: reply.value?.alreadyRunning === true,
             observedAt: now(),
           }));
         },
@@ -8662,6 +9513,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       kind: 'shell',
       sessionId: record.session.sessionId,
       generation: record.generation,
+      handoffId: typeof takeover.handoffId === 'string' && takeover.handoffId !== '' ? takeover.handoffId : null,
+      measurement: {
+        point: typeof takeover.measurement?.point === 'string' && takeover.measurement.point !== ''
+          ? takeover.measurement.point
+          : null,
+        intent: typeof takeover.measurement?.intent === 'string' && takeover.measurement.intent !== ''
+          ? takeover.measurement.intent
+          : null,
+      },
       acquiredAt: Number.isFinite(takeover.acquiredAt) ? takeover.acquiredAt : null,
     });
   }
@@ -8972,6 +9832,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
     }
     requestCache.clear();
+    handoffArchive.clear();
     if (stopClientRevocationObserver !== null) {
       try { stopClientRevocationObserver(); } catch { /* 取消订阅失败不阻塞关闭 */ }
       stopClientRevocationObserver = null;

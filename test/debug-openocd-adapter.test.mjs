@@ -769,6 +769,70 @@ test('item 117 N4 对照：未挂 Job 的脱离孙进程在父退出后确实存
   await until(async () => !(await pidReallyAlive(orphanPid)), 'manual cleanup of control orphan');
 });
 
+test('item 243 PR-1 适配器：resume waitForHalt 等待断点命中并回读 PC，step 保持 halted', async () => {
+  const adapter = adapterFor('bp-hit-delayed');
+  const opened = await adapter.request({ id: 'bp-open', operationId: 'op-bp-open', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const halted = await adapter.request({ id: 'bp-halt', operationId: 'op-bp-halt', method: 'halt' });
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+
+  const first = await adapter.request({
+    id: 'bp-first', operationId: 'op-bp-first', method: 'breakpoint-set',
+    params: { address: '0x42000000', length: 4, type: 'hw' },
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(first.value.listed, true);
+  const second = await adapter.request({
+    id: 'bp-second', operationId: 'op-bp-second', method: 'breakpoint-set',
+    params: { address: '0x42000040', length: 4, type: 'hw' },
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  const removedFirst = await adapter.request({
+    id: 'bp-remove-first', operationId: 'op-bp-remove-first', method: 'breakpoint-remove',
+    params: { address: '0x42000000' },
+  });
+  assert.equal(removedFirst.ok, true, JSON.stringify(removedFirst));
+  assert.equal(removedFirst.value.stillListed, false);
+
+  // 旧行为 resume 只确认 running；waitForHalt 必须等到目标在剩余断点处 halt 并读回 PC。
+  const ran = await adapter.request({
+    id: 'bp-run', operationId: 'op-bp-run', method: 'resume',
+    params: { waitForHalt: true, waitTimeoutMs: 1000 },
+  });
+  assert.equal(ran.ok, true, JSON.stringify(ran));
+  assert.equal(ran.value.state, 'halted');
+  assert.equal(ran.value.halted, true);
+  assert.equal(ran.value.pc, '0x42000040');
+
+  const stepped = await adapter.request({ id: 'bp-step', operationId: 'op-bp-step', method: 'step' });
+  assert.equal(stepped.ok, true, JSON.stringify(stepped));
+  assert.equal(stepped.value.beforePc, '0x42000040');
+  assert.equal(stepped.value.afterPc, '0x42000044');
+  assert.equal(stepped.value.state, 'halted');
+
+  const removedSecond = await adapter.request({
+    id: 'bp-remove-second', operationId: 'op-bp-remove-second', method: 'breakpoint-remove',
+    params: { address: '0x42000040' },
+  });
+  assert.equal(removedSecond.ok, true, JSON.stringify(removedSecond));
+  assert.equal(removedSecond.value.stillListed, false);
+  await adapter.close();
+
+  // 未命中且超时：结构化失败而不是冒充 running/halted。
+  const idle = adapterFor('normal');
+  const idleOpen = await idle.request({ id: 'bp-idle-open', operationId: 'op-bp-idle-open', method: 'open' });
+  assert.equal(idleOpen.ok, true, JSON.stringify(idleOpen));
+  const idleHalt = await idle.request({ id: 'bp-idle-halt', operationId: 'op-bp-idle-halt', method: 'halt' });
+  assert.equal(idleHalt.ok, true, JSON.stringify(idleHalt));
+  const timedOut = await idle.request({
+    id: 'bp-idle-run', operationId: 'op-bp-idle-run', method: 'resume',
+    params: { waitForHalt: true, waitTimeoutMs: 80 },
+  });
+  assert.equal(timedOut.ok, false, JSON.stringify(timedOut));
+  assert.equal(timedOut.error.details.reason, 'run-to-breakpoint-timeout');
+  await idle.close();
+});
+
 async function pidReallyAlive(pid) {
   if (process.platform !== 'win32') return pidAlive(pid);
   const { createWindowsJobApi } = await import('../host/debug-process-tree.js');
