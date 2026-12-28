@@ -782,3 +782,94 @@ test('G3 /events：保留首帧 sessions.reset/seq/环，按 devSessionId/channe
   assert.deepEqual(Object.keys(opened[0].data), ['session']);
   assert.equal(bus.head >= 3, true, 'seq 仍全局单调推进，过滤不影响序号');
 });
+
+test('G3 /events since 回放：同项目 serial/SSH closed 帧可达且跨项目隔离（旧红新绿）', async (t) => {
+  const rootToken = Buffer.alloc(32, 11).toString('base64url');
+  const clients = new ClientRegistry({ rootToken });
+  const tokenA = clients.register({ kind: 'shell', projectKey: 'proj-a' }).token;
+  const tokenB = clients.register({ kind: 'shell', projectKey: 'proj-b' }).token;
+  const fake = createFakeTerminalTransportFactory();
+  let sshSeq = 0;
+  let service = null;
+  let host = null;
+  const sockets = [];
+  try {
+    service = new SerialLogService({
+      createSession: (options) => new SerialSession({ ...options, transport: new PushTransport() }),
+      createSshTerminalSession: (options) => new SshTerminalSession({
+        ...options,
+        transportFactory: fake.factory,
+      }),
+      sshIdFactory: () => `ssh-closed-${++sshSeq}`,
+      now: () => 1_800_000_000_000,
+    });
+    const bus = new HostEvents({
+      snapshot: () => ({ sessions: [], projectKey: null }),
+      now: () => 1_800_000_000_000,
+    });
+    service.setEvents(bus);
+    host = createHostServer({ clientRegistry: clients, events: bus, service });
+
+    const serialA = await service.open({ projectKey: 'proj-a', path: 'COM7', baudRate: 115200 });
+    const sshA = await service.openSshTerminal({
+      host: 'buildbox-a.example', user: 'dev', port: 2222, cols: 100, rows: 30, origin: 'ai', projectKey: 'proj-a',
+    });
+    const sshB = await service.openSshTerminal({
+      host: 'buildbox-b.example', user: 'dev', port: 2222, cols: 100, rows: 30, origin: 'ai', projectKey: 'proj-b',
+    });
+    const idSerialA = serialA.getInfo().id;
+    const idSshA = sshA.getInfo().id;
+    const idSshB = sshB.getInfo().id;
+    for (const id of [idSerialA, idSshA, idSshB]) {
+      assert.equal(await service.close(id, { scope: GLOBAL_SCOPE }), true);
+    }
+    await waitFor(
+      () => bus.frames.filter((frame) => frame.type === 'session.closed').length === 3,
+      2000,
+      'three closed frames',
+    );
+    const closedFrames = bus.frames.filter((frame) => frame.type === 'session.closed');
+    assert.equal(closedFrames.find((frame) => frame.data.id === idSerialA)?.data.projectKey, 'proj-a');
+    assert.equal(closedFrames.find((frame) => frame.data.id === idSshA)?.data.projectKey, 'proj-a');
+    assert.equal(closedFrames.find((frame) => frame.data.id === idSshB)?.data.projectKey, 'proj-b');
+
+    const port = await host.listen();
+    const collect = (token) => new Promise((resolve, reject) => {
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${port}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${encodeURIComponent(token)}&since=1`,
+      );
+      sockets.push(ws);
+      const frames = [];
+      let timer = null;
+      const done = () => {
+        if (timer !== null) clearTimeout(timer);
+        resolve(frames);
+      };
+      ws.on('message', (raw) => {
+        frames.push(JSON.parse(String(raw)));
+        if (timer === null) timer = setTimeout(done, 150);
+      });
+      ws.on('error', reject);
+    });
+
+    const [framesRoot, framesA, framesB] = await Promise.all([
+      collect(rootToken), collect(tokenA), collect(tokenB),
+    ]);
+    for (const frames of [framesRoot, framesA, framesB]) {
+      assert.equal(frames[0]?.type, 'sessions.reset');
+    }
+    const closedIds = (frames) => frames
+      .filter((frame) => frame.type === 'session.closed')
+      .map((frame) => frame.data.id)
+      .sort();
+    assert.deepEqual(closedIds(framesRoot), [idSerialA, idSshA, idSshB].sort(), 'root 回放看到全部 closed');
+    assert.deepEqual(closedIds(framesA), [idSerialA, idSshA].sort(), '项目 A 回放看到自有 serial/SSH closed');
+    assert.deepEqual(closedIds(framesB), [idSshB].sort(), '项目 B 只看到自有 SSH closed，不能看到 A');
+  } finally {
+    for (const ws of sockets) {
+      try { ws.terminate(); } catch { /* closed */ }
+    }
+    await host?.close?.().catch(() => {});
+    await service?.dispose?.().catch(() => {});
+  }
+});

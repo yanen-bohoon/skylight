@@ -3960,7 +3960,26 @@ export class SerialLogService {
       : (typeof entry?.channelId === 'string' && entry.channelId !== ''
         ? entry.channelId
         : defaultChannelIdOf(sessionId, source));
-    return { id: sessionId, state: 'closed', closedAt, devSessionId, channelId };
+    // 注册表移除后 /events 无法再按 id 反查项目；发布前从可信注册条目/解析详情捕获
+    // projectKey，随 closed 帧带给项目级订阅过滤（缺失或非法则不写，按不可见处理）。
+    let projectKey = null;
+    for (const candidate of [entry?.meta?.projectKey, detail?.projectKey]) {
+      if (typeof candidate !== 'string' || candidate.trim() === '') continue;
+      try {
+        projectKey = resolveProjectKey(candidate);
+        break;
+      } catch {
+        // 非法/缺失项目键不阻断关闭，也不伪造归属。
+      }
+    }
+    return {
+      id: sessionId,
+      state: 'closed',
+      closedAt,
+      devSessionId,
+      channelId,
+      ...projectKey === null ? {} : { projectKey },
+    };
   }
 
   #timelineDetailOf(sessionId, session, entry = undefined) {

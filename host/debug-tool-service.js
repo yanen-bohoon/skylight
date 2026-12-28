@@ -4429,35 +4429,43 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         const replyCores = Array.isArray(reply.value?.cores) ? reply.value.cores : [];
         const replyCore0 = replyCores.find((core) => core?.core === 0) ?? null;
         const replyCore1 = replyCores.find((core) => core?.core === 1) ?? null;
-        if (replyCore0 !== null) {
-          const before = record.lastCores?.[0]?.state ?? 'unknown';
-          if (replyCore0.state === 'halted' && replyCore0.pc !== undefined) record.lastPc = replyCore0.pc;
-          recordHaltTransition(record, {
-            before, after: replyCore0.state, pc: replyCore0.pc ?? record.lastPc, source: 'state',
+        // 原子迁移：先把 link 与双核一次性更新完，再在分支外统一同步 session.state；
+        // 否则 updateCore 里的同步事件会按旧的 offline link 把刚恢复的核重新标回 stale。
+        const holdBefore = record.eventHold === true;
+        record.eventHold = true;
+        try {
+          if (replyCore0 !== null) {
+            const before = record.lastCores?.[0]?.state ?? 'unknown';
+            if (replyCore0.state === 'halted' && replyCore0.pc !== undefined) record.lastPc = replyCore0.pc;
+            recordHaltTransition(record, {
+              before, after: replyCore0.state, pc: replyCore0.pc ?? record.lastPc, source: 'state',
+            });
+            updateCore(record, 0, replyCore0.state, replyCore0.state === 'unknown'
+              ? { reason: replyCore0.reason ?? 'state-unknown' }
+              : {});
+          } else {
+            // 设备已确认在线但缺少 CPU0 读数时也不保留离线归因；回到 unknown 待下次明确观测。
+            updateCore(record, 0, 'unknown', { reason: 'state-unknown' });
+          }
+          // 在线恢复时统一重建两核观测对象，清除 stale/offlineObservedAt 等离线标记；
+          // CPU1 仍只报 examination 事实，不保留过期 unplugged 归因。
+          updateCore(record, 1, 'unknown', {
+            reason: textOf(replyCore1?.reason) ?? evidenceReasonForCpu1(record.evidence),
           });
-          updateCore(record, 0, replyCore0.state, replyCore0.state === 'unknown'
-            ? { reason: replyCore0.reason ?? 'state-unknown' }
-            : {});
-        } else {
-          // 设备已确认在线但缺少 CPU0 读数时也不保留离线归因；回到 unknown 待下次明确观测。
-          updateCore(record, 0, 'unknown', { reason: 'state-unknown' });
+          observe(record.scope, record.deviceId, 'interface', 'online');
+          observe(record.scope, record.deviceId, 'probe', 'available');
+          observe(record.scope, record.deviceId, 'target', 'reachable');
+          record.link = {
+            state: 'online',
+            reason: null,
+            source: DEBUG_OPENOCD_SOURCE,
+            probeRef: record.probeRef ?? null,
+            probePresent: true,
+            observedAt: now(),
+          };
+        } finally {
+          record.eventHold = holdBefore;
         }
-        // 在线恢复时统一重建两核观测对象，清除 stale/offlineObservedAt 等离线标记；
-        // CPU1 仍只报 examination 事实，不保留过期 unplugged 归因。
-        updateCore(record, 1, 'unknown', {
-          reason: textOf(replyCore1?.reason) ?? evidenceReasonForCpu1(record.evidence),
-        });
-        observe(record.scope, record.deviceId, 'interface', 'online');
-        observe(record.scope, record.deviceId, 'probe', 'available');
-        observe(record.scope, record.deviceId, 'target', 'reachable');
-        record.link = {
-          state: 'online',
-          reason: null,
-          source: DEBUG_OPENOCD_SOURCE,
-          probeRef: record.probeRef ?? null,
-          probePresent: true,
-          observedAt: now(),
-        };
         refreshed = true;
       }
     }

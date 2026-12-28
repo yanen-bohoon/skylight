@@ -10,6 +10,8 @@
  * - debug open/close/状态变更发布 session.* 观测事件，已连接窗口重拉后实时增删行；
  * - /events since 重连回放对非 reset 帧复用与 live 相同的 frameVisibleTo 过滤，跨项目不泄露；
  * - open 初始化先发 session.opened 再允许 state 事件，不把初始化 state 误认控制事件；
+ * - 挂总线首次重插/换回原板 refresh 原子更新 link 与双核，不残留 offline/stale；
+ * - 组合回归覆盖挂总线拔插/换板/项目 since 重连回放（debug/串口/SSH closed）。
  * - 项目令牌只看到本项目 debug 会话（global 才列全部），且投影不含宿主路径/探针定位器；
  * - 替身 debug 服务与旧桩：没有观测接口时保持旧形状；有接口时同步过滤并合成只读行。
  */
@@ -26,6 +28,8 @@ import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
 import { createDeviceService } from '../host/device-service.js';
 import { createControlAuthorizer } from '../host/control-authorizer.js';
 import { SerialLogService } from '../host/serial-service.js';
+import { SerialSession } from '../host/serial-session.js';
+import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { ClientRegistry } from '../host/client-registry.js';
@@ -36,6 +40,7 @@ import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 import { observeSessionsWithDebug } from '../host/session-observation.js';
 import { actionHarness, ROOT_TOKEN } from './action-harness.mjs';
 import { WebSocket } from 'ws';
+import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const T0 = 1_760_000_000_000;
@@ -64,6 +69,24 @@ after(async () => {
   for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
 });
 
+class SerialPushTransport {
+  constructor() {
+    this.opened = false;
+    this.closed = false;
+    this.dataListener = null;
+    this.errorListener = null;
+    this.closeListener = null;
+  }
+
+  async open() { this.opened = true; }
+  async close() { this.closed = true; this.closeListener?.(); }
+  async write() { return { bytesWritten: 0 }; }
+  async setSignals() {}
+  onData(listener) { this.dataListener = listener; return () => { this.dataListener = null; }; }
+  onError(listener) { this.errorListener = listener; return () => { this.errorListener = null; }; }
+  onClose(listener) { this.closeListener = listener; return () => { this.closeListener = null; }; }
+}
+
 async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = null, connectSettleMs = 100, probeSource = null } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-observation-'));
   tempDirs.push(workDir);
@@ -77,7 +100,18 @@ async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = nu
   const clock = { value: T0 };
   const now = () => clock.value;
   const registry = new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
-  const sessions = new SerialLogService({ registry, now });
+  const sshFake = createFakeTerminalTransportFactory();
+  let sshSeq = 0;
+  const sessions = new SerialLogService({
+    registry,
+    now,
+    createSession: (options) => new SerialSession({ ...options, transport: new SerialPushTransport() }),
+    createSshTerminalSession: (options) => new SshTerminalSession({
+      ...options,
+      transportFactory: sshFake.factory,
+    }),
+    sshIdFactory: () => `obs-ssh-${++sshSeq}`,
+  });
   const devices = createDeviceService({ now });
   const controlAuthorizer = createControlAuthorizer({ now });
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN, now });
@@ -129,6 +163,7 @@ async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = nu
     };
   };
   const events = new HostEvents({ now, snapshot: snapshotOf });
+  sessions.setEvents(events);
   debugTools = createDebugToolService({
     enabled: true,
     devices,
@@ -691,4 +726,248 @@ test('PR #30 协同：同口换板 state 刷新 offline/stale 同步到观测投
     devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-swap-close',
   }, h.tokenA);
   assert.equal(closed.ok, true, JSON.stringify(closed));
+});
+
+
+test('挂总线首次重插 refresh 原子更新 link/双核后再发状态事件（旧红新绿）', async (t) => {
+  let probes = [probeOf(MAC_A, PROBE_A)];
+  const h = await createObservedHost(t, { probeSource: async () => probes });
+  const frames = [];
+  const unsubscribe = h.events.onFrame((frame) => frames.push(frame));
+  t.after(() => unsubscribe());
+
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'obs-replug-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const refresh = () => h.debugAction('debug.session', PROJECT_A, {
+    action: 'state', devSessionId: session.devSessionId, generation: session.generation, refresh: true,
+  }, h.tokenA);
+
+  const baseline = await refresh();
+  assert.equal(baseline.ok, true, JSON.stringify(baseline));
+  assert.equal(baseline.value.link.state, 'online', JSON.stringify(baseline.value.link));
+
+  // 挂总线拔掉设备：离线事实落盘。
+  probes = [];
+  const offline = await refresh();
+  assert.equal(offline.ok, true, JSON.stringify(offline));
+  assert.equal(offline.value.link.state, 'offline', JSON.stringify(offline.value.link));
+  assert.equal(offline.value.stale, true, JSON.stringify(offline.value));
+  const offlineCore0 = offline.value.cores.find((core) => core.core === 0);
+  assert.equal(offlineCore0.state, 'unknown');
+  assert.equal(offlineCore0.stale, true);
+
+  // 挂总线首次重插：一次 refresh 必须原子完成 link + 双核恢复，不得被旧 offline 回写污染。
+  probes = [probeOf(MAC_A, PROBE_A)];
+  frames.length = 0;
+  const replug = await refresh();
+  assert.equal(replug.ok, true, JSON.stringify(replug));
+  assert.equal(replug.value.link.state, 'online', JSON.stringify(replug.value.link));
+  assert.equal(replug.value.stale, false, JSON.stringify(replug.value));
+  const core0 = replug.value.cores.find((core) => core.core === 0);
+  assert.notEqual(core0.state, 'unknown', `首次重插应恢复真实 CPU 状态: ${JSON.stringify(core0)}`);
+  assert.notEqual(core0.stale, true, `首次重插不得残留 stale: ${JSON.stringify(core0)}`);
+  assert.equal(Object.hasOwn(core0, 'reason'), false, `首次重插不得残留离线原因: ${JSON.stringify(core0)}`);
+
+  const listed = await h.call('sessions.list');
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  const { observation, row } = findDebugRow(listed, session.sessionId);
+  for (const [label, entry] of [['debugSessions', observation], ['sessions row', row]]) {
+    assert.equal(entry.stale, false, `${label} 首次重插 stale 必须清除`);
+    assert.equal(entry.link?.state, 'online', `${label} 首次重插 link 在线`);
+    assert.equal(entry.cpu?.state, core0.state, `${label} 首次重插 CPU 状态同步`);
+    assert.notEqual(entry.cpu?.stale, true, `${label} 首次重插 CPU 不得残留 stale`);
+    assert.equal(entry.cpu?.reason, undefined, `${label} 首次重插 CPU 不得残留 reason`);
+  }
+  const [reset] = h.events.subscribe({ scope: GLOBAL_SCOPE });
+  const resetObservation = reset.data.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+  assert.equal(resetObservation?.stale, false);
+  assert.equal(resetObservation?.link?.state, 'online');
+  assert.equal(resetObservation?.cpu?.state, core0.state);
+  assert.notEqual(resetObservation?.cpu?.stale, true);
+
+  // 事件发布顺序：这次 refresh 期间发出的 state 帧都必须是恢复后的 online，不得先发中间 offline 帧。
+  const stateFrames = frames.filter((frame) => frame.type === 'session.state' && frame.data.session?.id === session.sessionId);
+  assert.equal(stateFrames.length >= 1, true, `首次重插必须发 session.state: ${JSON.stringify(frames.map((f) => f.type))}`);
+  for (const frame of stateFrames) {
+    const projected = frame.data.session;
+    assert.equal(projected.link?.state, 'online', `事件不得先发中间离线态: ${JSON.stringify(projected)}`);
+    assert.equal(projected.stale, false, JSON.stringify(projected));
+    assert.equal(projected.cpu?.state, core0.state, JSON.stringify(projected));
+    assert.notEqual(projected.cpu?.stale, true, JSON.stringify(projected));
+  }
+
+  const closed = await h.debug('close', PROJECT_A, {
+    devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-replug-close',
+  }, h.tokenA);
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+});
+
+
+test('组合回归：挂总线拔插/换板 + 项目 since 重连回放（debug/串口/SSH closed）', async (t) => {
+  let probes = [probeOf(MAC_A, PROBE_A)];
+  const h = await createObservedHost(t, { probeSource: async () => probes });
+  const host = createHostServer({
+    clientRegistry: h.clients,
+    events: h.events,
+    service: h.sessions,
+    port: 0,
+  });
+  t.after(async () => {
+    await host.close().catch(() => {});
+  });
+  const port = await host.listen();
+  const busFrames = [];
+  const unsubscribe = h.events.onFrame((frame) => busFrames.push(frame));
+  t.after(() => unsubscribe());
+
+  // 哨兵帧占 floor=1，后续 since=1 能覆盖完整事件环；哨兵与跨项目帧均须被作用域过滤。
+  h.events.publish('session.unread', { id: 'combo-replay-seed', unread: false });
+  const since = h.events.head;
+
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'combo-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const refresh = () => h.debugAction('debug.session', PROJECT_A, {
+    action: 'state', devSessionId: session.devSessionId, generation: session.generation, refresh: true,
+  }, h.tokenA);
+
+  // 1) 挂总线拔插：offline 后首次 replug refresh 必须原子恢复 link/双核并只发 online 事件。
+  probes = [];
+  const offline = await refresh();
+  assert.equal(offline.ok, true, JSON.stringify(offline));
+  assert.equal(offline.value.link.state, 'offline');
+  assert.equal(offline.value.stale, true);
+  assert.equal(offline.value.cores.find((core) => core.core === 0).stale, true);
+
+  probes = [probeOf(MAC_A, PROBE_A)];
+  busFrames.length = 0;
+  const replug = await refresh();
+  assert.equal(replug.ok, true, JSON.stringify(replug));
+  assert.equal(replug.value.link.state, 'online', JSON.stringify(replug.value.link));
+  assert.equal(replug.value.stale, false, JSON.stringify(replug.value));
+  const replugCore0 = replug.value.cores.find((core) => core.core === 0);
+  assert.notEqual(replugCore0.state, 'unknown', JSON.stringify(replugCore0));
+  assert.notEqual(replugCore0.stale, true, JSON.stringify(replugCore0));
+  const replugStates = busFrames.filter((frame) => frame.type === 'session.state' && frame.data.session?.id === session.sessionId);
+  assert.equal(replugStates.length >= 1, true, `首次重插应发 state: ${JSON.stringify(busFrames.map((f) => f.type))}`);
+  for (const frame of replugStates) {
+    assert.equal(frame.data.session.link?.state, 'online', JSON.stringify(frame.data.session));
+    assert.equal(frame.data.session.stale, false, JSON.stringify(frame.data.session));
+    assert.equal(frame.data.session.cpu?.state, replugCore0.state);
+    assert.notEqual(frame.data.session.cpu?.stale, true);
+  }
+
+  // 2) 同口换板离线 → 换回原板首次 refresh 同样原子恢复在线。
+  probes = [probeOf(MAC_B, PROBE_A)];
+  const swapped = await refresh();
+  assert.equal(swapped.ok, true, JSON.stringify(swapped));
+  assert.equal(swapped.value.link.state, 'offline');
+  assert.equal(swapped.value.link.reason, 'identity-changed');
+  assert.equal(swapped.value.stale, true);
+  const swappedListed = await h.call('sessions.list');
+  const swappedRow = swappedListed.value.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+  assert.equal(swappedRow?.link?.reason, 'identity-changed');
+  assert.equal(swappedRow?.cpu?.stale, true);
+
+  probes = [probeOf(MAC_A, PROBE_A)];
+  busFrames.length = 0;
+  const back = await refresh();
+  assert.equal(back.ok, true, JSON.stringify(back));
+  assert.equal(back.value.link.state, 'online', JSON.stringify(back.value.link));
+  assert.equal(back.value.stale, false, JSON.stringify(back.value));
+  const backCore0 = back.value.cores.find((core) => core.core === 0);
+  assert.notEqual(backCore0.state, 'unknown', JSON.stringify(backCore0));
+  assert.notEqual(backCore0.stale, true, JSON.stringify(backCore0));
+  const backStates = busFrames.filter((frame) => frame.type === 'session.state' && frame.data.session?.id === session.sessionId);
+  assert.equal(backStates.length >= 1, true);
+  for (const frame of backStates) {
+    assert.equal(frame.data.session.link?.state, 'online', JSON.stringify(frame.data.session));
+    assert.equal(frame.data.session.stale, false, JSON.stringify(frame.data.session));
+    assert.equal(frame.data.session.cpu?.state, backCore0.state);
+    assert.notEqual(frame.data.session.cpu?.stale, true);
+  }
+
+  // 3) 同总线追加串口/SSH 会话（A/B 各一组），关闭后连同 debug 关闭一起进入回放环。
+  const serialA = await h.sessions.open({ projectKey: PROJECT_A, path: 'COM7', baudRate: 115200 });
+  const serialB = await h.sessions.open({ projectKey: PROJECT_B, path: 'COM8', baudRate: 115200 });
+  const sshA = await h.sessions.openSshTerminal({
+    host: 'combo-a.example', user: 'dev', port: 2222, cols: 100, rows: 30, origin: 'ai', projectKey: PROJECT_A,
+  });
+  const sshB = await h.sessions.openSshTerminal({
+    host: 'combo-b.example', user: 'dev', port: 2222, cols: 100, rows: 30, origin: 'ai', projectKey: PROJECT_B,
+  });
+  const closedIds = {
+    debugA: session.sessionId,
+    serialA: serialA.getInfo().id,
+    serialB: serialB.getInfo().id,
+    sshA: sshA.getInfo().id,
+    sshB: sshB.getInfo().id,
+  };
+  for (const id of [closedIds.serialA, closedIds.serialB, closedIds.sshA, closedIds.sshB]) {
+    assert.equal(await h.sessions.close(id, { scope: GLOBAL_SCOPE }), true);
+  }
+  const closedDebug = await h.debug('close', PROJECT_A, {
+    devSessionId: session.devSessionId, generation: session.generation, reason: 'combo-close',
+  }, h.tokenA);
+  assert.equal(closedDebug.ok, true, JSON.stringify(closedDebug));
+
+  const collectReplay = (token, replaySince) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${encodeURIComponent(token)}&since=${replaySince}`,
+    );
+    const frames = [];
+    let timer = null;
+    const finish = () => {
+      if (timer !== null) clearTimeout(timer);
+      try { ws.terminate(); } catch { /* closed */ }
+      resolve(frames);
+    };
+    ws.on('message', (raw) => {
+      frames.push(JSON.parse(String(raw)));
+      if (timer === null) timer = setTimeout(finish, 150);
+    });
+    ws.on('error', reject);
+  });
+  const [rootFrames, aFrames, bFrames] = await Promise.all([
+    collectReplay(ROOT_TOKEN, since),
+    collectReplay(h.tokenA, since),
+    collectReplay(h.tokenB, since),
+  ]);
+  for (const frames of [rootFrames, aFrames, bFrames]) {
+    assert.equal(frames[0]?.type, 'sessions.reset');
+  }
+  const closedOf = (frames) => frames
+    .filter((frame) => frame.type === 'session.closed')
+    .map((frame) => frame.data.id)
+    .sort();
+  const aExpected = [closedIds.debugA, closedIds.serialA, closedIds.sshA].sort();
+  const bExpected = [closedIds.serialB, closedIds.sshB].sort();
+  assert.deepEqual(
+    closedOf(rootFrames),
+    [...aExpected, ...bExpected].sort(),
+    'root 回放看到全部 debug/串口/SSH closed',
+  );
+  assert.deepEqual(closedOf(aFrames), aExpected, '项目 A 回放看到自有 debug/串口/SSH closed');
+  assert.deepEqual(closedOf(bFrames), bExpected, '项目 B 回放只看到自有串口/SSH closed');
+
+  const bBody = JSON.stringify(bFrames);
+  for (const secret of [
+    closedIds.debugA, closedIds.serialA, closedIds.sshA, MAC_A, MAC_B, PROBE_A, 'agent-alpha', PROJECT_A,
+  ]) {
+    assert.equal(bBody.includes(secret), false, `项目 B 回放不得泄露 A 的 ${secret}`);
+  }
+  assert.equal(
+    bFrames.some((frame) => frame.type === 'session.opened' || frame.type === 'session.state'
+      || frame.type === 'session.closed' || frame.type === 'sessions.reset'
+      ? (frame.data?.session?.project === PROJECT_A || frame.data?.projectKey === PROJECT_A
+        || frame.data?.id === closedIds.debugA)
+      : false),
+    false,
+    '项目 B 回放不得含 A 项目 debug 事件',
+  );
 });
