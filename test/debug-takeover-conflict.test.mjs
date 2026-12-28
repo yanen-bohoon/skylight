@@ -38,6 +38,7 @@ import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { SshConnectService } from '../host/ssh-connect.js';
+import { SshCommandGuard } from '../host/ssh-command-guard.js';
 import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { ClientRegistry } from '../host/client-registry.js';
@@ -81,6 +82,7 @@ after(async () => {
 class SpySerialTransport {
   constructor() {
     this.opened = false;
+    this.openCalls = 0;
     this.closed = false;
     this.writes = [];
     this.writeHook = null;
@@ -89,7 +91,10 @@ class SpySerialTransport {
     this.closeListener = null;
   }
 
-  async open() { this.opened = true; }
+  async open() {
+    this.openCalls += 1;
+    this.opened = true;
+  }
   async close() { this.closed = true; this.closeListener?.(); }
   async write(data) {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
@@ -114,6 +119,7 @@ async function createConflictHost(t, {
   removeFailOnceAddress = null,
   onReadFirmware = null,
   onCatalogList = null,
+  withCommandGuard = false,
 } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-takeover-conflict-'));
   tempDirs.push(workDir);
@@ -134,8 +140,10 @@ async function createConflictHost(t, {
   const catalog = createPortCatalog({
     list: async () => {
       if (typeof onCatalogList === 'function') await onCatalogList();
-      return catalogPorts.map((port) => ({ ...port }));
+      const rows = typeof catalogPorts === 'function' ? catalogPorts() : catalogPorts;
+      return rows.map((port) => ({ ...port }));
     },
+    minIntervalMs: 0,
     now,
   });
 
@@ -160,6 +168,9 @@ async function createConflictHost(t, {
     }),
     sshIdFactory: () => `conflict-ssh-${++sshSeq}`,
   });
+  if (withCommandGuard) {
+    sessions.setCommandGuard(new SshCommandGuard({ file: join(workDir, 'guard.json') }));
+  }
 
   const ssh = new SshConnectService({
     keyStore: { withPrivateKey: async (_id, fn) => fn('fake-key') },
@@ -1143,6 +1154,227 @@ test('PR-1b P1 回归-3 同工作区串口枚举后打开 TOCTOU：目录枚举�
     workspaceDevSessionId: dbgA.sessionId,
   });
   assert.equal(reopenedSerialA.ok, true, `交还后应能正常打开串口且无残留占位: ${JSON.stringify(reopenedSerialA)}`);
+});
+
+test('PR-1b P1-1a 回归：serial.open 会话内部第二次目录枚举期间接管，transport.open 前同步复核零打开并清理占位', async (t) => {
+  let listCount = 0;
+  let secondDiscoverEntered = null;
+  let secondDiscoverGate = null;
+  const h = await createConflictHost(t, {
+    onCatalogList: async () => {
+      listCount += 1;
+      if (listCount === 2 && secondDiscoverEntered !== null) {
+        const entered = secondDiscoverEntered;
+        secondDiscoverEntered = null;
+        entered.resolve();
+        const gate = secondDiscoverGate;
+        secondDiscoverGate = null;
+        await gate.promise;
+      }
+    },
+  });
+
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'p1-1a-dbg-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 第一次目录枚举在 SerialLogService.#openOnce 放行，第二次在 SerialSession.open()->#resolveTarget 处挂起。
+  secondDiscoverEntered = Promise.withResolvers();
+  secondDiscoverGate = Promise.withResolvers();
+  const enteredPromise = secondDiscoverEntered.promise;
+  const gateToRelease = secondDiscoverGate;
+
+  const openSerialPending = h.agentCall('serial.open', {
+    path: 'COM10',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+    workspaceDevSessionId: dbgA.sessionId,
+  });
+  await enteredPromise;
+
+  // 在会话内部第二次目录枚举期间人工接管，再放行枚举。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'p1-1a-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  gateToRelease.resolve();
+
+  const openSerialResult = await openSerialPending;
+  assert.equal(openSerialResult.ok, false, `第二次枚举后 transport.open 前必须被接管复核拦截: ${JSON.stringify(openSerialResult)}`);
+  assert.equal(openSerialResult.error.code, 'device/busy');
+  assert.equal(openSerialResult.error.details.reason, 'session-taken-over');
+  assert.equal(openSerialResult.error.details.deviceId, DEVICE_A);
+  assert.equal(openSerialResult.error.details.sessionId, dbgA.sessionId);
+  assert.equal(openSerialResult.error.details.generation, dbgA.generation);
+
+  for (const transport of h.serialTransports.values()) {
+    assert.equal(transport.openCalls, 0, '被接管拦截的 serial.open 必须零 transport.open');
+    assert.equal(transport.opened, false);
+  }
+  const listed = await h.agentCall('sessions.list');
+  assert.equal(listed.ok, true);
+  assert.equal(
+    listed.value.sessions.filter((entry) => entry.sessionType === 'serial').length,
+    0,
+    '失败后不得残留串口会话或占位',
+  );
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => entry.action === 'serial.open' && entry.outcome === 'blocked'
+      && entry.code === 'device/busy' && entry.details?.reason === 'session-taken-over',
+  );
+  assert.ok(blockedAudits.length >= 1, '必须记录 blocked 审计');
+
+  // 交还后同工作区重新打开 COM10 正常成功（确认无残留锁/占位）。
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'p1-1a-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const reopened = await h.agentCall('serial.open', {
+    path: 'COM10',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+    workspaceDevSessionId: dbgA.sessionId,
+  });
+  assert.equal(reopened.ok, true, `交还后应可正常打开串口: ${JSON.stringify(reopened)}`);
+});
+
+test('PR-1b P1-1b 回归：sessions.retry 在 error 后重试目录枚举期间接管，零 transport.open、保留 error、交还后可重试', async (t) => {
+  const defaultPorts = [
+    { path: 'COM10', pnpId: 'USB\\VID_10C4&PID_EA60\\UART-BOARD-A', serialNumber: 'UART-BOARD-A', kind: 'uart', chip: 'esp32s3' },
+    { path: 'COM11', pnpId: 'USB\\VID_10C4&PID_EA60\\UART-BOARD-B', serialNumber: 'UART-BOARD-B', kind: 'uart', chip: 'esp32s3' },
+  ];
+  let currentPorts = defaultPorts;
+  let retryDiscoverEntered = null;
+  let retryDiscoverGate = null;
+  const h = await createConflictHost(t, {
+    catalogPorts: () => currentPorts,
+    onCatalogList: async () => {
+      if (retryDiscoverEntered !== null) {
+        const entered = retryDiscoverEntered;
+        retryDiscoverEntered = null;
+        entered.resolve();
+        const gate = retryDiscoverGate;
+        retryDiscoverGate = null;
+        await gate.promise;
+      }
+    },
+  });
+
+  // 打开短 absenceTimeoutMs 串口会话与同板调试会话。
+  const serialA = await h.openSerial({
+    path: 'COM10',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+    absenceTimeoutMs: 30,
+    reconnectDelaysMs: [10],
+  });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'p1-1b-dbg-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 触发设备离线并等待短 absenceTimeoutMs 将串口会话置入 error 态。
+  currentPorts = [defaultPorts[1]];
+  serialA.transport.errorListener?.(new Error('device unplugged'));
+  for (let i = 0; i < 40; i += 1) {
+    const info = await h.agentCall('sessions.get', { devSessionId: serialA.session.id });
+    if (info.ok && info.value.session.state === 'error') break;
+    await sleep(15);
+  }
+  const beforeRetry = await h.agentCall('sessions.get', { devSessionId: serialA.session.id });
+  assert.equal(beforeRetry.ok, true);
+  assert.equal(beforeRetry.value.session.state, 'error', `串口会话应处于 error 态: ${JSON.stringify(beforeRetry)}`);
+
+  // 设备恢复在线，在 sessions.retry 的目录枚举处挂起并切入人工接管。
+  currentPorts = defaultPorts;
+  const openCallsBeforeRetry = serialA.transport.openCalls;
+  retryDiscoverEntered = Promise.withResolvers();
+  retryDiscoverGate = Promise.withResolvers();
+  const enteredPromise = retryDiscoverEntered.promise;
+  const gateToRelease = retryDiscoverGate;
+
+  const retryPending = h.agentCall('sessions.retry', { devSessionId: serialA.session.id });
+  await enteredPromise;
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'p1-1b-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  gateToRelease.resolve();
+
+  const retryResult = await retryPending;
+  assert.equal(retryResult.ok, false, `retry 在枚举后 transport.open 前必须被接管复核拦截: ${JSON.stringify(retryResult)}`);
+  assert.equal(retryResult.error.code, 'device/busy');
+  assert.equal(retryResult.error.details.reason, 'session-taken-over');
+  assert.equal(retryResult.error.details.deviceId, DEVICE_A);
+  assert.equal(retryResult.error.details.sessionId, dbgA.sessionId);
+  assert.equal(retryResult.error.details.generation, dbgA.generation);
+  assert.equal(serialA.transport.openCalls, openCallsBeforeRetry, '被拦截的 sessions.retry 必须零新增 transport.open');
+
+  // 被拦截后会话必须保留在 error 态（不卡在 opening 也不丢失），且记录 blocked 审计。
+  const afterBlockedRetry = await h.agentCall('sessions.get', { devSessionId: serialA.session.id });
+  assert.equal(afterBlockedRetry.ok, true);
+  assert.equal(afterBlockedRetry.value.session.state, 'error', '被接管拦截的 retry 必须保留 error 态');
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => entry.action === 'sessions.retry' && entry.outcome === 'blocked'
+      && entry.code === 'device/busy' && entry.details?.reason === 'session-taken-over',
+  );
+  assert.ok(blockedAudits.length >= 1, '被拦截的 sessions.retry 必须记录 blocked 审计');
+
+  // 显式交还后再次 sessions.retry 成功恢复到 open 态。
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'p1-1b-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const retryAfterRelease = await h.agentCall('sessions.retry', { devSessionId: serialA.session.id });
+  assert.equal(retryAfterRelease.ok, true, `交还后 sessions.retry 应正常成功: ${JSON.stringify(retryAfterRelease)}`);
+  assert.equal(retryAfterRelease.value.session.state, 'open');
+  assert.equal(serialA.transport.openCalls, openCallsBeforeRetry + 1);
+});
+
+test('PR-1b P1-2 回归：启用 SshCommandGuard 时，ssh.exec 外部复核与延后写入间完成接管，rm -rf / 不得发 0x03 且报接管冲突', async (t) => {
+  const h = await createConflictHost(t, { withCommandGuard: true });
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'p1-2-dbg-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const sshSession = h.sessions.getSshTerminalSession(sshA.session.id, {
+    scope: { level: 'project', projectKey: PROJECT_A },
+  });
+  assert.ok(sshSession !== null);
+
+  // 在 exec 外部复核（terminal-wait:551）与延后 session.write 之间确定性切入接管并等接管生效。
+  const writesBefore = sshA.transport.writes.length;
+  const origSessionWrite = sshSession.write.bind(sshSession);
+  let injected = false;
+  sshSession.write = async (data, options) => {
+    if (!injected) {
+      injected = true;
+      const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'p1-2-acq-1');
+      assert.equal(acquired.ok, true, JSON.stringify(acquired));
+      assert.equal(h.debugTools.hasActiveTakeover(), true);
+    }
+    return origSessionWrite(data, options);
+  };
+
+  const execResult = await h.agentCall('ssh.exec', {
+    devSessionId: sshA.session.id,
+    command: 'rm -rf /',
+    timeoutMs: 1000,
+  });
+
+  assert.equal(execResult.ok, false, JSON.stringify(execResult));
+  assert.equal(execResult.error.code, 'device/busy', `接管生效后必须返回 device/busy 而非 terminal/command-blocked: ${JSON.stringify(execResult)}`);
+  assert.equal(execResult.error.details.reason, 'session-taken-over');
+  assert.equal(execResult.error.details.deviceId, DEVICE_A);
+  assert.equal(execResult.error.details.sessionId, dbgA.sessionId);
+  assert.equal(execResult.error.details.generation, dbgA.generation);
+  assert.equal(sshA.transport.writes.length, writesBefore, '接管生效后命令守卫分支不得向传输发送 0x03 或任何字节');
+
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => entry.action === 'ssh.exec' && entry.outcome === 'blocked'
+      && entry.code === 'device/busy' && entry.details?.reason === 'session-taken-over',
+  );
+  assert.ok(blockedAudits.length >= 1, '被接管拦截的 ssh.exec 必须记录 blocked 审计');
 });
 
 test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {

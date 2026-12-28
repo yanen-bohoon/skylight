@@ -670,7 +670,7 @@ export class SshTerminalSession {
   }
 
   /** Start the SSH connection and remote shell. */
-  async open() {
+  async open({ beforeSubmit = null } = {}) {
     if (this.#closed) {
       throw new SshTerminalError('session/closed', `SSH terminal session ${this.id} is closed and cannot be reopened`);
     }
@@ -681,6 +681,7 @@ export class SshTerminalSession {
       throw new SshTerminalError('session/already-closing', `SSH terminal session ${this.id} is closing`);
     }
     if (this.#openPromise !== null) return this.#openPromise;
+    if (typeof beforeSubmit === 'function') beforeSubmit();
 
     const generation = ++this.#generation;
     this.#manualClose = false;
@@ -1135,6 +1136,10 @@ export class SshTerminalSession {
         return this.#writeToTransport(buffer, source);
       });
     }
+
+    // PR-1b P1-2：所有 Agent 来源控制/写入字节（含命令守卫拦截分支的清行 Ctrl+C 0x03）
+    // 发出前必须先同步复核设备接管状态；命中接管冲突时零发送并直接抛出冲突错误。
+    if (typeof beforeSubmit === 'function') beforeSubmit();
 
     if (sensitive !== true && control !== true) {
       const decision = this.#inspectAgentInput(buffer, { kind, keys });

@@ -2563,6 +2563,7 @@ export class SerialLogService {
     this.#announceOpening(sessionId);
 
     let transportOpenAttempted = false;
+    const attemptsBeforeOpen = typeof session.getAttempt === 'function' ? session.getAttempt() : 0;
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
       const writer = await this.#archive.attach({
@@ -2582,21 +2583,23 @@ export class SerialLogService {
       // 与落盘同理：先挂行观测钩子再 open()，打开瞬间到达的启动日志也进入证据时间线；
       // 此时行游标从当前 totalLines 起算、忽略 attach 时的历史 snapshot，不会重复也不会漏行。
       this.#attachLineTap(sessionId, session);
-      // PR-1b P1：归档 attach 异步等待之后、提交 session.open() 前最后一次同步复核设备接管状态；
-      // 若此时已被接管则直接抛错且 transportOpenAttempted 仍为 false，catch 立即释放物理锁并清理注册表。
-      if (typeof beforeSubmit === 'function') {
-        beforeSubmit({
-          path: sessionOptions.path || requestedPath || catalogIdentity?.path || null,
-          stableId: effectiveStableId ?? requestedStableIdOf(stableIdValue),
+      // PR-1b P1-1：归档 attach 异步等待之后、并下传到 SerialSession.open() 内每次
+      // #resolveTarget 枚举后、transport.open() 之前同步复核设备接管状态；
+      // 若在 transport.open() 前被拦截，session.getAttempt() 不递增，catch 立即释放物理锁并清理注册表。
+      const openBeforeSubmit = typeof beforeSubmit === 'function'
+        ? (resolvedTarget = null) => beforeSubmit({
+          path: resolvedTarget?.path ?? (sessionOptions.path || requestedPath || catalogIdentity?.path || null),
+          stableId: resolvedTarget?.stableId ?? effectiveStableId ?? requestedStableIdOf(stableIdValue),
           targetDeviceId: serialTargetDeviceId ?? requestedTargetDeviceId ?? null,
           workspaceDevSessionId,
           catalogIdentity,
-        });
-      }
+        })
+        : null;
+      if (openBeforeSubmit !== null) openBeforeSubmit();
       // 离线可建会话：open() 返回 preserved waiting-device 时仍算打开成功，
       // 保留 id、日志与订阅，由 Host 自动恢复。
       transportOpenAttempted = true;
-      await session.open();
+      await (openBeforeSubmit === null ? session.open() : session.open({ beforeSubmit: openBeforeSubmit }));
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
       }
@@ -2653,7 +2656,9 @@ export class SerialLogService {
       // 打开已尝试（session.open 被调用）时先等 session.close() 证实关闭；close 抛错
       // 或卡住期间锁必须继续持有，失败后隔离占用，绝不让其他项目在此期间触碰驱动。
       // 若是取消路径上已经有一个关闭在飞，直接共享它的结果，避免双重 close 误判状态。
-      if (!transportOpenAttempted) {
+      const actualTransportAttempted = transportOpenAttempted
+        && (typeof session.getAttempt !== 'function' || session.getAttempt() > attemptsBeforeOpen);
+      if (!actualTransportAttempted) {
         this.#releasePortLock(sessionId, portLockToken);
       } else {
         const inflightClose = closing ? this.#inflight.get(sessionId) : undefined;
@@ -3896,12 +3901,12 @@ export class SerialLogService {
    *
    * @returns {Promise<object|null>} 重开后的会话对象；不在作用域内或不是 `error` 态时 `null`
    */
-  async retry(sessionId, { scope } = {}) {
+  async retry(sessionId, { scope, beforeSubmit = null } = {}) {
     const resolved = requireScope(scope);
-    return this.#once(sessionId, () => this.#retryOnce(sessionId, resolved));
+    return this.#once(sessionId, () => this.#retryOnce(sessionId, resolved, beforeSubmit));
   }
 
-  async #retryOnce(sessionId, scope) {
+  async #retryOnce(sessionId, scope, beforeSubmit = null) {
     const entry = this.#registry.get(sessionId, { scope });
     if (entry === null) return null;
     const { session } = entry;
@@ -3909,10 +3914,11 @@ export class SerialLogService {
     const projection = this.#projectionOf(sessionId);
     if (projection === null || projection.state !== 'error') return null;
 
+    if (typeof beforeSubmit === 'function') beforeSubmit();
     // T9（error → opening）：受理即发，与 T1 同一个"打开中"语义。
     this.#announceOpening(sessionId);
     try {
-      await session.open();
+      await (typeof beforeSubmit === 'function' ? session.open({ beforeSubmit }) : session.open());
     } catch (error) {
       // 重开失败 = 另一条 T3：id/名字/缓冲都还在，只是又落回 error。
       this.#announceError(sessionId, error);

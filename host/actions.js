@@ -1324,14 +1324,27 @@ async function runSessionsRetry(ctx) {
       sessionType: projection.sessionType === 'ssh' ? 'ssh' : 'serial',
     });
   }
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, (resolved) => sessionTakeoverTarget(ctx, sessionId, {
+    ...(resolved?.path ? { path: resolved.path } : {}),
+    ...(resolved?.stableId ? { stableId: resolved.stableId } : {}),
+  }));
   try {
-    const reopened = await service.retry(sessionId, { scope: ctx.scope });
+    const reopened = await service.retry(sessionId, {
+      scope: ctx.scope,
+      ...beforeSubmit === null ? {} : { beforeSubmit },
+    });
     if (reopened === null) {
       // 服务判定不可重试（并发中状态变了）：与边表同义的参数错。
       return validationFailure('sessions.retry 只对 error 态的会话有效');
     }
     return ok({ session: openedSession(ctx, reopened) });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], {
+        sessionId,
+        sessionType: projection.sessionType === 'ssh' ? 'ssh' : 'serial',
+      });
+    }
     return serviceFailure(error, 'session/open-failed');
   }
 }
