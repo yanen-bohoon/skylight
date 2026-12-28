@@ -2829,9 +2829,12 @@ fn debug_confirm_value_row(
 
 fn debug_confirm_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> Option<El> {
     let confirm = s.debug_confirm.as_ref()?;
-    let session = host_session(s, &confirm.session_id)?;
+    let session = host_session(s, &confirm.key.session_id)?;
     let debug = session.debug.as_ref()?;
-    if confirm.generation != debug.generation || session.state != "open" {
+    if confirm.key.generation != debug.generation
+        || session.state != "open"
+        || crate::host_adapter::takeover_key_from_debug(&session.id, debug) != confirm.key
+    {
         return None;
     }
     let (title, consequence, submit_label) = match confirm.kind {
@@ -2850,7 +2853,7 @@ fn debug_confirm_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> Option<El> 
         .child(debug_confirm_value_row(
             "debug-confirm-generation",
             "代次",
-            confirm.generation.to_string(),
+            confirm.key.generation.to_string(),
             t,
         ));
     if matches!(confirm.kind, crate::DebugConfirmKind::Takeover) {

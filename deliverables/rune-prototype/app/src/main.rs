@@ -270,8 +270,8 @@ enum DebugConfirmKind {
 
 #[derive(Clone, Debug, PartialEq)]
 struct DebugConfirm {
-    session_id: String,
-    generation: u64,
+    /// 打开确认框时的完整接管目标键（会话 + 代次 + 接管 ID）。
+    key: debug_takeover::DebugTakeoverKey,
     kind: DebugConfirmKind,
 }
 
