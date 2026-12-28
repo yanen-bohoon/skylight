@@ -72,11 +72,45 @@ function flagValue(args, flag) {
   return args[index + 1];
 }
 
+const INHERITED_GIT_ENV_VARS = Object.freeze([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_COMMON_DIR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_CONFIG',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_ATTR_NOSYSTEM',
+]);
+
+function gitEnv(extraEnv = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      INHERITED_GIT_ENV_VARS.includes(key)
+      || key.startsWith('GIT_CONFIG_KEY_')
+      || key.startsWith('GIT_CONFIG_VALUE_')
+    ) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...extraEnv };
+}
+
 function git(cwd, args, extraEnv = {}) {
   const result = spawnSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
     windowsHide: true,
-    env: { ...process.env, ...extraEnv },
+    env: gitEnv(extraEnv),
   });
   assert.equal(result.status, 0, `git ${args.join(' ')} 失败：${result.stderr}`);
   return result.stdout;
@@ -278,22 +312,50 @@ test('CI rune-windows-release 上传保留点文件，构建步骤要求干净�
   assert.match(ps1, /sourceDirty=\$\(\$status\.Count -gt 0\)/, 'sourceDirty 必须继续来自真实 git status');
 });
 
+test('临时 git 仓库测试清除继承的 GIT_DIR/GIT_WORK_TREE 等变量，不污染主仓库', (t) => {
+  const sentinel = tempDir(t, 'fetch-release-git-env-');
+  const saved = {};
+  const injected = {
+    GIT_DIR: path.join(sentinel, 'gitdir'),
+    GIT_WORK_TREE: path.join(sentinel, 'worktree'),
+    GIT_INDEX_FILE: path.join(sentinel, 'index'),
+    GIT_OBJECT_DIRECTORY: path.join(sentinel, 'objects'),
+    GIT_COMMON_DIR: path.join(sentinel, 'common'),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(sentinel, 'alternates'),
+  };
+  for (const [key, value] of Object.entries(injected)) {
+    saved[key] = process.env[key];
+    process.env[key] = value;
+  }
+  try {
+    const source = createGitRepo(t);
+    assert.equal(git(source.repoRoot, ['rev-parse', '--is-inside-work-tree']).trim(), 'true');
+    assert.equal(existsSync(path.join(sentinel, 'gitdir')), false, '不得在主仓库或继承 GIT_DIR 下初始化临时仓库');
+    assert.equal(existsSync(path.join(sentinel, 'worktree')), false);
+  } finally {
+    for (const key of Object.keys(injected)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+});
+
 test('打包生成的 .rune 快照被仓库 .gitignore 忽略（干净 checkout 不再出现未跟踪生成物）', (t) => {
   const temp = tempDir(t, 'rune-gitignore-');
-  const init = spawnSync('git', ['init', '-q', temp], { encoding: 'utf8', windowsHide: true });
+  const init = spawnSync('git', ['init', '-q', temp], { encoding: 'utf8', windowsHide: true, env: gitEnv() });
   assert.equal(init.status, 0, init.stderr);
   copyFileSync(path.join(ROOT, '.gitignore'), path.join(temp, '.gitignore'));
   const ignored = spawnSync(
     'git',
     ['-C', temp, 'check-ignore', '-v', 'deliverables/rune-prototype/.rune/crates/rune/Cargo.toml'],
-    { encoding: 'utf8', windowsHide: true },
+    { encoding: 'utf8', windowsHide: true, env: gitEnv() },
   );
   assert.equal(ignored.status, 0, `生成 .rune 必须被 .gitignore 忽略：${ignored.stderr}`);
   assert.match(ignored.stdout, /\.gitignore:/);
   const source = spawnSync(
     'git',
     ['-C', temp, 'check-ignore', '-q', 'deliverables/rune-prototype/app/src/main.rs'],
-    { encoding: 'utf8', windowsHide: true },
+    { encoding: 'utf8', windowsHide: true, env: gitEnv() },
   );
   assert.equal(source.status, 1, '真实源码不得被误忽略');
 });
