@@ -12,6 +12,11 @@ import { purgeNativeSerialInput } from './serial-native-close.js';
 // Caps the pre-close receive purge: a wedged driver must not turn the purge
 // itself into the thing that delays the disconnect.
 const PURGE_TIMEOUT_MS = 300;
+// Internal (non-enumerable) hand-off of real driver write completion to callers.
+// `write()` still returns as soon as the OS accepts the bytes; this symbol lets
+// observation code keep an accepted write unsettled until the driver callback
+// proves the transfer actually finished.
+const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
 
 function toTransportError(error, fallbackCode = 'session/transport-failed') {
   let value;
@@ -173,6 +178,7 @@ export class SerialPortTransport extends SerialTransport {
   #errorListeners = new Set();
   #closeListeners = new Set();
   #portListeners = [];
+  #pendingWriteFailures = new Set();
   closeTimeoutMs;
 
   constructor({
@@ -334,6 +340,7 @@ export class SerialPortTransport extends SerialTransport {
     }
     const port = this.#port;
     if (port === null) return;
+    this.#failPendingWrites();
 
     if (this.#closeRun !== null) {
       // A close that timed out left the handle with the OS. Re-sending close is
@@ -614,7 +621,12 @@ export class SerialPortTransport extends SerialTransport {
     }
 
     const buffer = toChunk(data);
-    const onWriteError = (error) => {
+    const completion = Promise.withResolvers();
+    let writeDone = false;
+    let errorNotified = false;
+    const notifyWriteError = (error) => {
+      if (errorNotified) return;
+      errorNotified = true;
       const normalized = toTransportError(error, 'session/write-failed');
       // 写回调的失败一律归到 write 这一族：底层驱动可能给 EPIPE/EIO 之类的杂码，
       // 会话层只认 `session/write-failed` 才不会把一次 TX 误判成掉线（见
@@ -622,18 +634,65 @@ export class SerialPortTransport extends SerialTransport {
       normalized.code = 'session/write-failed';
       for (const listener of this.#errorListeners) listener(normalized);
     };
+    const finishWrite = (outcome) => {
+      if (writeDone) return;
+      writeDone = true;
+      completion.resolve(outcome);
+      this.#pendingWriteFailures.delete(failPending);
+    };
+    const failPending = (code, message) => {
+      if (writeDone) return;
+      const error = Object.assign(new Error(message), { code });
+      finishWrite({ ok: false, error });
+    };
+    const onWriteCallback = (error) => {
+      if (error === null || error === undefined) {
+        finishWrite({ ok: true, confirmed: true });
+        return;
+      }
+      const normalized = toTransportError(error, 'session/write-failed');
+      normalized.code = 'session/write-failed';
+      finishWrite({ ok: false, error: normalized });
+      notifyWriteError(error);
+    };
+    this.#pendingWriteFailures.add(failPending);
     try {
       // Acknowledge once the OS accepts the bytes. Waiting for serialport's
-      // flush callback hangs forever on ESP32 USB Serial/JTAG.
-      const result = port.write(buffer, onWriteError);
+      // flush callback hangs forever on ESP32 USB Serial/JTAG. The callback's
+      // eventual success or failure travels separately via the completion
+      // symbol so takeover observation never mistakes submit for completion.
+      const result = port.write(buffer, onWriteCallback);
       if (result !== null && result !== undefined && typeof result.then === 'function') {
-        result.catch(onWriteError);
+        result.then(
+          () => finishWrite({ ok: true, confirmed: true }),
+          (error) => {
+            const normalized = toTransportError(error, 'session/write-failed');
+            normalized.code = 'session/write-failed';
+            finishWrite({ ok: false, error: normalized });
+            notifyWriteError(error);
+          },
+        );
       }
     } catch (error) {
-      throw toTransportError(error, 'session/write-failed');
+      const normalized = toTransportError(error, 'session/write-failed');
+      failPending(normalized.code, normalized.message);
+      throw normalized;
     }
 
-    return { bytesWritten: buffer.length };
+    const result = { bytesWritten: buffer.length };
+    Object.defineProperty(result, SERIAL_WRITE_COMPLETION, {
+      value: completion.promise,
+      enumerable: false,
+      configurable: false,
+      writable: false,
+    });
+    return result;
+  }
+
+  #failPendingWrites() {
+    for (const fail of [...this.#pendingWriteFailures]) {
+      fail('session/write-unconfirmed', 'Serial port closed before the write callback confirmed the transfer');
+    }
   }
 
   #detachPortListeners(port) {

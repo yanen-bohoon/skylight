@@ -452,6 +452,20 @@ export function createDebugToolService({
   const plans = new Map();
   const experiments = new Map();
   const requestCache = new Map();
+  // item 253：接管相关只读状态里的已接受未结算操作台账（仅内存，不取消在途操作）。
+  // 操作在进入串口/SSH/烧录执行路径前登记，Promise 落定（成功或失败）后销账；
+  // 观测时按与冲突面相同的物理/会话键归属到对应设备，不把单板在途误算到另一块板。
+  const ACCEPTED_OPERATION_SOURCE = 'host-accepted-operation-ledger';
+  const ACCEPTED_OPERATION_LIMIT = 1024;
+  const ACCEPTED_OPERATION_GAP_LIMIT = 1024;
+  const acceptedOperations = new Map();
+  // 台账有界淘汰/记账异常留下的持久证据缺口：按受影响设备/范围汇总，命中即保持 unknown。
+  const acceptedOperationGaps = new Map();
+  // 已结算操作的完成证据级别（transport-confirmed / device-executed），按设备范围汇总，
+  // 供观测区分“仅本地传输确认”和“设备级完成证据”。
+  const settledOperationEvidence = new Map();
+  let acceptedOperationSequence = 0;
+  let acceptedOperationGlobalGap = null;
   // PR-1（item 243）：已交还交接摘要按 handoffId 去重；仅进程内有界保存。
   const handoffArchive = new Map();
   const discoveredProbeIdentities = new Map();
@@ -2229,6 +2243,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       cpuStale: current.cpu?.stale === true,
       generation: current.generation,
       takeover: current.takeover?.active === true ? current.takeover.generation : null,
+      takeoverSettled: current.takeover?.settled ?? null,
+      takeoverOperationsState: current.takeover?.acceptedOperations?.state ?? null,
+      takeoverOperationsEvidence: current.takeover?.acceptedOperations?.evidence ?? null,
+      takeoverPendingOperations: current.takeover?.acceptedOperations?.pending ?? null,
+      takeoverOperationsReason: current.takeover?.acceptedOperations?.reason ?? null,
     });
   }
 
@@ -6846,15 +6865,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       return null;
     };
-    const takeoverEnvelope = (value, observation = null) => ({
-      ...value,
-      sessionId: record.session.sessionId,
-      generation: record.generation,
-      takeover: takeoverObservationOf(record),
-      observation: observation ?? debugSessionObservationOf(record),
-      source: 'real',
-      simulated: false,
-    });
+    const takeoverEnvelope = (value, observation = null) => {
+      const currentObservation = observation ?? debugSessionObservationOf(record);
+      return {
+        ...value,
+        sessionId: record.session.sessionId,
+        generation: record.generation,
+        takeover: currentObservation.takeover,
+        observation: currentObservation,
+        source: 'real',
+        simulated: false,
+      };
+    };
     /**
      * 接管期临时断点统一分配入口：breakpoint_temp_set 与 run_to_breakpoint 共用，
      * 保证同地址去重、原有断点保护、数量上限、适配器下发与台账登记口径一致。
@@ -9820,10 +9842,422 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return takeover;
   }
 
+  function acceptedOperationSafeNow() {
+    try {
+      const value = now();
+      return Number.isFinite(value) ? value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function acceptedOperationScopeSignature(projectKey, physical, sessionIds) {
+    const physicalPart = [...(physical ?? [])].sort().join(',');
+    const sessionPart = [...(sessionIds ?? [])].sort().join(',');
+    return `${projectKey ?? '*'}|p:${physicalPart}|s:${sessionPart}`;
+  }
+
+  function acceptedOperationScopeMatches(scope, record, recordPhysical, recordSessions) {
+    if (scope.global === true) return true;
+    let matched = false;
+    if (scope.projectKey === null || scope.projectKey === record.projectKey) {
+      for (const id of scope.sessionIds) {
+        if (recordSessions.has(id)) { matched = true; break; }
+      }
+    }
+    if (!matched && scope.physical.size > 0) {
+      for (const key of scope.physical) {
+        if (recordPhysical.has(key)) { matched = true; break; }
+      }
+    }
+    return matched;
+  }
+
+  function addAcceptedOperationGlobalGap(reason) {
+    const at = acceptedOperationSafeNow();
+    if (acceptedOperationGlobalGap === null) {
+      acceptedOperationGlobalGap = { reason, count: 1, at };
+      return;
+    }
+    acceptedOperationGlobalGap.count += 1;
+    acceptedOperationGlobalGap.reason = reason;
+    acceptedOperationGlobalGap.at = at;
+  }
+
+  function addAcceptedOperationGap({
+    projectKey = null,
+    physical = null,
+    sessionIds = null,
+    reason = 'accepted-operation-ledger-overflow',
+    global = false,
+  } = {}) {
+    try {
+      const physicalKeys = physical instanceof Set ? physical : new Set(physical ?? []);
+      const sessionKeys = sessionIds instanceof Set ? sessionIds : new Set(sessionIds ?? []);
+      if (global || (physicalKeys.size === 0 && sessionKeys.size === 0)) {
+        addAcceptedOperationGlobalGap(reason);
+        return;
+      }
+      const signature = acceptedOperationScopeSignature(projectKey, physicalKeys, sessionKeys);
+      const existing = acceptedOperationGaps.get(signature);
+      if (existing !== undefined) {
+        existing.count += 1;
+        existing.reason = reason;
+        existing.at = acceptedOperationSafeNow();
+        return;
+      }
+      if (acceptedOperationGaps.size >= ACCEPTED_OPERATION_GAP_LIMIT) {
+        addAcceptedOperationGlobalGap('accepted-operation-ledger-gap-overflow');
+        return;
+      }
+      acceptedOperationGaps.set(signature, {
+        projectKey,
+        physical: new Set(physicalKeys),
+        sessionIds: new Set(sessionKeys),
+        reason,
+        count: 1,
+        at: acceptedOperationSafeNow(),
+      });
+    } catch {
+      addAcceptedOperationGlobalGap('accepted-operation-ledger-gap-write-failed');
+    }
+  }
+
+  /**
+   * 记账无法完成（trackAcceptedOperation / beginAcceptedOperation 异常、目标无法定位）时
+   * 必须留下证据缺口，不能把“没记上”当成“没有操作”。暴露给动作层兜底调用。
+   */
+  function noteAcceptedOperationGap(target = null, reason = 'accepted-operation-ledger-write-failed') {
+    try {
+      const raw = isPlainObject(target) ? target : {};
+      let keys = null;
+      try {
+        keys = takeoverKeysOfTarget(raw);
+      } catch {
+        keys = null;
+      }
+      if (keys === null || (keys.physical.size === 0 && keys.sessionIds.size === 0)) {
+        addAcceptedOperationGlobalGap(reason);
+        return false;
+      }
+      const projectKey = textOf(raw.projectKey)
+        ?? (raw.scope?.level === 'project' ? textOf(raw.scope.projectKey) : null);
+      addAcceptedOperationGap({
+        projectKey,
+        physical: keys.physical,
+        sessionIds: keys.sessionIds,
+        reason,
+        global: false,
+      });
+      return true;
+    } catch {
+      addAcceptedOperationGlobalGap('accepted-operation-ledger-gap-write-failed');
+      return false;
+    }
+  }
+
+  function recordSettledOperationEvidence(entry, evidence) {
+    if (evidence !== 'transport-confirmed' && evidence !== 'device-executed') return;
+    try {
+      const signature = acceptedOperationScopeSignature(entry.projectKey, entry.physical, entry.sessionIds);
+      const existing = settledOperationEvidence.get(signature);
+      if (existing !== undefined) {
+        // 同一范围里只要出现过仅传输确认，就保留较弱的完成证据级别，不冒充设备级完成。
+        if (existing.evidence !== 'transport-confirmed' && evidence === 'transport-confirmed') {
+          existing.evidence = 'transport-confirmed';
+        }
+        existing.at = acceptedOperationSafeNow();
+        return;
+      }
+      if (settledOperationEvidence.size >= ACCEPTED_OPERATION_LIMIT) {
+        addAcceptedOperationGap({
+          projectKey: entry.projectKey,
+          physical: entry.physical,
+          sessionIds: entry.sessionIds,
+          reason: 'accepted-operation-evidence-overflow',
+        });
+        return;
+      }
+      settledOperationEvidence.set(signature, {
+        projectKey: entry.projectKey,
+        physical: new Set(entry.physical),
+        sessionIds: new Set(entry.sessionIds),
+        evidence,
+        at: acceptedOperationSafeNow(),
+      });
+    } catch {
+      addAcceptedOperationGap({
+        projectKey: entry?.projectKey ?? null,
+        physical: entry?.physical ?? null,
+        sessionIds: entry?.sessionIds ?? null,
+        reason: 'accepted-operation-evidence-write-failed',
+      });
+    }
+  }
+
+  /**
+   * item 253：登记一笔已接受、尚未结算的设备操作（串口/SSH 写入与烧录等）。
+   * 返回幂等的结算控制器；操作在未确认完成/失败时保留证据，溢出淘汰会留下按设备归属的缺口。
+   * 只做可观测记账，不取消、不阻塞、不改变既有自然完成语义。
+   */
+  function trackAcceptedOperation(target = {}, meta = {}) {
+    let raw = null;
+    try {
+      raw = isPlainObject(target) ? target : {};
+      const keys = takeoverKeysOfTarget(raw);
+      if (keys.physical.size === 0 && keys.sessionIds.size === 0) {
+        // 目标范围都无法定位时不能静默当作无操作：留下全局未知缺口。
+        addAcceptedOperationGlobalGap('accepted-operation-ledger-target-unknown');
+        return null;
+      }
+      const id = ++acceptedOperationSequence;
+      const projectKey = textOf(raw.projectKey)
+        ?? (raw.scope?.level === 'project' ? textOf(raw.scope.projectKey) : null);
+      const entry = {
+        id,
+        kind: textOf(meta.kind) ?? textOf(meta.action) ?? 'operation',
+        action: textOf(meta.action) ?? null,
+        projectKey,
+        sessionId: textOf(meta.sessionId) ?? textOf(raw.sessionId) ?? textOf(raw.devSessionId) ?? null,
+        startedAt: Number.isFinite(meta.startedAt) ? meta.startedAt : now(),
+        physical: keys.physical,
+        sessionIds: keys.sessionIds,
+        phase: 'active',
+        evidence: 'accepted',
+        reason: null,
+        updatedAt: now(),
+      };
+      acceptedOperations.set(id, entry);
+      if (acceptedOperations.size > ACCEPTED_OPERATION_LIMIT) {
+        const oldestId = acceptedOperations.keys().next().value;
+        if (oldestId !== undefined && oldestId !== id) {
+          const evicted = acceptedOperations.get(oldestId);
+          acceptedOperations.delete(oldestId);
+          if (evicted !== undefined) {
+            // 淘汰未结算记录不得等同于已解决：为受影响设备范围留下持久缺口。
+            addAcceptedOperationGap({
+              projectKey: evicted.projectKey,
+              physical: evicted.physical,
+              sessionIds: evicted.sessionIds,
+              reason: 'accepted-operation-ledger-overflow',
+            });
+          }
+        }
+      }
+      let finalized = false;
+      const finalize = (phase, evidence, reason) => {
+        if (finalized) return;
+        finalized = true;
+        if (phase === 'settled') {
+          acceptedOperations.delete(id);
+          if (evidence !== 'not-submitted') recordSettledOperationEvidence(entry, evidence);
+          return;
+        }
+        entry.phase = phase;
+        entry.evidence = typeof evidence === 'string' && evidence !== '' ? evidence : 'unverified';
+        entry.reason = typeof reason === 'string' && reason !== '' ? reason : null;
+        entry.updatedAt = now();
+      };
+      const handle = {
+        /** 动作层是否仍处于在途（用于 finally 兜底，不覆盖已交接给完成证据的状态）。 */
+        isActive() {
+          return !finalized && entry.phase === 'active';
+        },
+        /** 全部结算且有真实完成证据：销账。 */
+        settle(evidence = 'device-executed') {
+          finalize('settled', evidence, null);
+        },
+        /** 尚未提交任何字节（排队被拒/守卫命中/未执行）：不留待结算记录。 */
+        abandon() {
+          finalize('settled', 'not-submitted', null);
+        },
+        /** 本地请求已返回，但缺少传输或设备执行完成确认：保留为未证实（未知），不得冒充静稳。 */
+        unconfirm(reason = 'completion-unverified', evidence = 'local-request') {
+          finalize('unconfirmed', evidence, reason);
+        },
+        /** 已提交后失败/超时/取消：保留失败证据，避免下一次观测误报静稳。 */
+        fail(reason = 'operation-failed', evidence = 'local-request') {
+          finalize('failed', evidence, reason);
+        },
+        /** 操作仍在途，但本地请求已返回且等待真实传输回调确认。 */
+        awaitingCompletion(reason = 'transport-confirmation-pending') {
+          if (finalized) return;
+          entry.phase = 'awaiting-transport';
+          entry.evidence = 'local-request';
+          entry.reason = reason;
+          entry.updatedAt = now();
+        },
+        /** 绑定真实传输完成 Promise：成功才销账，失败保留未结算证据。 */
+        trackCompletion(completion, { evidence = 'transport-confirmed' } = {}) {
+          if (completion === null || completion === undefined || typeof completion.then !== 'function') {
+            finalize('settled', evidence, null);
+            return;
+          }
+          handle.awaitingCompletion();
+          completion.then((outcome) => {
+            if (outcome?.ok === true) {
+              finalize('settled', evidence, null);
+              return;
+            }
+            const code = typeof outcome?.error?.code === 'string' && outcome.error.code !== ''
+              ? outcome.error.code
+              : 'transport-write-failed';
+            finalize('failed', 'transport-failed', code);
+          }, (error) => {
+            finalize(
+              'failed',
+              'transport-failed',
+              typeof error?.code === 'string' && error.code !== '' ? error.code : 'transport-write-failed',
+            );
+          });
+        },
+      };
+      return handle;
+    } catch {
+      // 记账失败不能反噬业务动作；留下同类证据缺口，观测保持 unknown，不冒充静稳。
+      noteAcceptedOperationGap(raw, 'accepted-operation-ledger-write-failed');
+      return null;
+    }
+  }
+
+  function takeoverEvidenceFreshnessOf(record) {
+    if (record?.session?.state !== 'open') return { fresh: false, reason: 'session-not-open' };
+    if (record.link?.state === 'offline') return { fresh: false, reason: 'link-offline' };
+    const observedAt = Number.isFinite(record.observedAt) ? record.observedAt : record.openedAt;
+    if (!Number.isFinite(observedAt)) return { fresh: false, reason: 'observation-missing' };
+    if (now() - observedAt > 5_000) return { fresh: false, reason: 'observation-stale' };
+    return { fresh: true, reason: null };
+  }
+
+  /** 当前设备冲突面仍未结算的已接受操作（只读、按项目/物理键归属）。 */
+  function acceptedOperationsObservationOf(record, freshness, observedAt) {
+    let unsettled = [];
+    let matchedGap = null;
+    let settledEvidence = null;
+    try {
+      const recordPhysical = takeoverPhysicalKeysOfRecord(record);
+      const recordSessions = takeoverSessionKeysOfRecord(record);
+      for (const operation of acceptedOperations.values()) {
+        if (!acceptedOperationScopeMatches(operation, record, recordPhysical, recordSessions)) continue;
+        unsettled.push(Object.freeze({
+          kind: operation.kind,
+          action: operation.action,
+          sessionId: operation.sessionId,
+          startedAt: Number.isFinite(operation.startedAt) ? operation.startedAt : null,
+          phase: operation.phase ?? 'active',
+          evidence: operation.evidence ?? 'accepted',
+          reason: operation.reason ?? null,
+        }));
+      }
+      if (acceptedOperationGlobalGap !== null) {
+        matchedGap = acceptedOperationGlobalGap;
+      } else {
+        for (const gap of acceptedOperationGaps.values()) {
+          if (acceptedOperationScopeMatches(gap, record, recordPhysical, recordSessions)) {
+            matchedGap = gap;
+            break;
+          }
+        }
+      }
+      for (const item of settledOperationEvidence.values()) {
+        if (!acceptedOperationScopeMatches(item, record, recordPhysical, recordSessions)) continue;
+        if (item.evidence === 'transport-confirmed') {
+          settledEvidence = 'transport-confirmed';
+          break;
+        }
+        if (item.evidence === 'device-executed') settledEvidence = 'device-executed';
+      }
+    } catch {
+      return Object.freeze({
+        state: 'unknown',
+        settled: null,
+        pending: null,
+        unsettled: Object.freeze([]),
+        evidence: null,
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: 'ledger-read-failed',
+      });
+    }
+    const pending = unsettled.length;
+    if (matchedGap !== null) {
+      const isGlobal = matchedGap === acceptedOperationGlobalGap;
+      return Object.freeze({
+        state: 'unknown',
+        settled: null,
+        pending,
+        unsettled: Object.freeze(unsettled),
+        evidence: null,
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: matchedGap.reason ?? 'accepted-operation-ledger-gap',
+        gap: Object.freeze({
+          reason: matchedGap.reason ?? null,
+          count: matchedGap.count ?? null,
+          at: matchedGap.at ?? null,
+          scope: isGlobal ? 'global' : 'target',
+        }),
+      });
+    }
+    if (pending > 0) {
+      const active = unsettled.some((operation) => operation.phase === 'active');
+      if (active) {
+        return Object.freeze({
+          state: 'pending',
+          settled: false,
+          pending,
+          unsettled: Object.freeze(unsettled),
+          evidence: null,
+          observedAt,
+          source: ACCEPTED_OPERATION_SOURCE,
+          reason: null,
+        });
+      }
+      const unconfirmed = unsettled.find((operation) => operation.reason !== null);
+      return Object.freeze({
+        state: 'unknown',
+        settled: null,
+        pending,
+        unsettled: Object.freeze(unsettled),
+        evidence: null,
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: unconfirmed?.reason ?? 'completion-unverified',
+      });
+    }
+    if (freshness.fresh === true && observedAt !== null) {
+      return Object.freeze({
+        state: 'settled',
+        settled: true,
+        pending: 0,
+        unsettled: Object.freeze([]),
+        evidence: settledEvidence ?? 'none',
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: null,
+      });
+    }
+    return Object.freeze({
+      state: 'unknown',
+      settled: null,
+      pending: 0,
+      unsettled: Object.freeze([]),
+      evidence: null,
+      observedAt,
+      source: ACCEPTED_OPERATION_SOURCE,
+      reason: freshness.reason ?? 'evidence-unverified',
+    });
+  }
+
   /** 观测/事件投影中的接管摘要（不含进程内私有字段）。 */
-  function takeoverObservationOf(record) {
+  function takeoverObservationOf(record, { fresh = undefined, reason = undefined } = {}) {
     const takeover = activeTakeoverOf(record);
     if (takeover === null) return null;
+    const freshness = fresh === undefined
+      ? takeoverEvidenceFreshnessOf(record)
+      : { fresh: fresh === true, reason: reason ?? null };
+    const observedAt = Number.isFinite(now()) ? now() : null;
+    const operations = acceptedOperationsObservationOf(record, freshness, observedAt);
     return Object.freeze({
       active: true,
       actor: 'human',
@@ -9840,6 +10274,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           : null,
       },
       acquiredAt: Number.isFinite(takeover.acquiredAt) ? takeover.acquiredAt : null,
+      settled: operations.settled,
+      acceptedOperations: operations,
     });
   }
 
@@ -9877,6 +10313,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         : (Number.isFinite(observedAt) ? observedAt : null),
     });
     const stale = offline || (Number.isFinite(observedAt) && now() - observedAt > 5_000);
+    const observationAgeStale = Number.isFinite(observedAt) && now() - observedAt > 5_000;
+    const takeoverEvidenceReason = offline
+      ? 'link-offline'
+      : (observationAgeStale ? 'observation-stale' : (Number.isFinite(observedAt) ? null : 'observation-missing'));
+    const takeoverEvidenceFresh = !offline && !stale && Number.isFinite(observedAt);
     const reservation = reservationOfRecord(record);
     const occupancy = reservation === null
       ? 'unknown'
@@ -9912,7 +10353,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       occupancy,
       agent,
       owner: Object.freeze({ ...record.owner }),
-      takeover: takeoverObservationOf(record),
+      takeover: takeoverObservationOf(record, {
+        fresh: takeoverEvidenceFresh,
+        reason: takeoverEvidenceReason,
+      }),
       openedAt: Number.isFinite(record.openedAt) ? record.openedAt : null,
       observedAt: Number.isFinite(record.observedAt) ? record.observedAt : null,
     });
@@ -10132,6 +10576,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     experiments.clear();
     snapshots.clear();
     closedSessions.clear();
+    acceptedOperations.clear();
+    acceptedOperationGaps.clear();
+    settledOperationEvidence.clear();
+    acceptedOperationGlobalGap = null;
     for (const devSessionId of [...registeredDebugChannels]) unregisterDebugChannel(devSessionId);
     // 未确认/部分/恢复失败台账跨重启保留：只把本实例仍在途项降级为 unknown，不删除未决项。
     for (const [key, entry] of [...ledgerEntries.entries()]) {
@@ -10177,7 +10625,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
   return Object.freeze({
     command, feedbackFor, operationsFor, listSessionObservations, shellTakeover,
-    findTakeoverConflict, hasActiveTakeover,
+    findTakeoverConflict, hasActiveTakeover, trackAcceptedOperation, noteAcceptedOperationGap,
     setEvents, stats, dispose, deviceClaims: claimStore,
   });
 }
