@@ -742,6 +742,7 @@ export function createOpenOcdFlashBackend({
       imageSize: validated.meta.size,
       expectedSourceElfSha256: request.sourceElfSha256,
       expectedChip: request.expectedChip,
+      expectedOffset: request.offset,
       scope: context?.scope ?? null,
     });
   }

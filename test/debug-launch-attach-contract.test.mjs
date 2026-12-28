@@ -269,6 +269,8 @@ test('launch/attach contract: flash outcome summary omits host paths, output and
     verification: 'failed',
     device: 'online',
     outcome: 'failed',
+    executionPhase: 'committed',
+    submitted: true,
     processesStarted: 1,
     flashId: 'flash-1',
     fingerprint: {
@@ -286,6 +288,9 @@ test('launch/attach contract: flash outcome summary omits host paths, output and
   assert.equal(summary.reason, 'backend-threw');
   assert.equal(summary.executed, true);
   assert.equal(summary.outcome, 'failed');
+  assert.equal(summary.executionPhase, 'committed');
+  assert.equal(summary.submitted, true);
+  assert.deepEqual(summary.retry, { auto: false });
   assert.equal(summary.flashId, 'flash-1');
   assert.equal(summary.fingerprint.imageSha256, FW_SHA);
   assert.equal(summary.cleanup.ok, false);

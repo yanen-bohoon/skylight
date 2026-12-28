@@ -104,6 +104,95 @@ const isPlainObject = (value) => value !== null && typeof value === 'object' && 
 
 const textOf = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
 
+const LAUNCH_FLASH_EXECUTION_PHASES = new Set([
+  'pre-submit',
+  'open-only',
+  'committed',
+  'phase-unknown',
+]);
+
+/**
+ * 从 flash 能力返回值/异常中提取真实执行证据（item 257 同口径的 executionPhase/
+ * executed/submitted/cleanup），不凭异常本身就是“未执行”。
+ */
+function flashThrownEvidenceOf(error) {
+  const evidence = {};
+  const copy = (source) => {
+    if (!isPlainObject(source)) return;
+    for (const key of [
+      'ok', 'error', 'executed', 'submitted', 'outcome', 'verification', 'device',
+      'exitCode', 'processesStarted', 'executionPhase', 'cleanup', 'flashId',
+      'fingerprint', 'backend', 'transport', 'action', 'deviceId', 'probeSerial',
+      'retry',
+    ]) {
+      if (source[key] !== undefined) evidence[key] = source[key];
+    }
+  };
+  copy(error?.result);
+  copy(error?.flashResult);
+  copy(error?.evidence);
+  copy(error?.cause);
+  if (isPlainObject(error?.details)) copy(error.details);
+  copy(error);
+  return Object.keys(evidence).length === 0 ? null : evidence;
+}
+
+function launchFlashExecutionPhaseOf(result) {
+  if (!isPlainObject(result)) return null;
+  const explicit = textOf(result.executionPhase)
+    ?? textOf(result.error?.details?.executionPhase);
+  if (explicit !== null && LAUNCH_FLASH_EXECUTION_PHASES.has(explicit)) return explicit;
+  const submitted = typeof result.submitted === 'boolean' ? result.submitted : null;
+  if (result.executed === true || submitted === true) return 'committed';
+  const started = Number.isInteger(result.processesStarted) ? result.processesStarted : 0;
+  if (result.executed === false && started > 0) return 'open-only';
+  if (result.executed === false && submitted !== true) return 'pre-submit';
+  if (result.outcome === 'not-executed') return 'pre-submit';
+  return null;
+}
+
+/**
+ * 归一化 launch 烧录层的执行证据：只有明确提交前（pre-submit/open-only）证据才保留
+ * 未执行；committed/phase-unknown 或证据缺失一律保守视为可能已写入，结局未知且禁止自动重试。
+ */
+function normalizeLaunchFlashEvidence(result) {
+  const evidence = isPlainObject(result) ? { ...result } : {};
+  let phase = launchFlashExecutionPhaseOf(evidence);
+  if (phase === null) phase = 'phase-unknown';
+  const submitted = typeof evidence.submitted === 'boolean' ? evidence.submitted : null;
+  let executed = evidence.executed === true || submitted === true
+    || phase === 'committed' || phase === 'phase-unknown';
+  let outcome = typeof evidence.outcome === 'string' && evidence.outcome !== '' ? evidence.outcome : null;
+  let verification = typeof evidence.verification === 'string'
+    ? evidence.verification
+    : (executed ? 'unknown' : 'skipped');
+  const device = typeof evidence.device === 'string' && evidence.device !== ''
+    ? evidence.device
+    : 'unverified';
+  if (phase === 'phase-unknown') {
+    executed = true;
+    outcome = 'unknown';
+    if (verification === 'skipped') verification = 'unknown';
+  } else if (phase === 'committed') {
+    if (outcome === null || outcome === 'not-executed') outcome = 'unknown';
+  } else if (phase === 'pre-submit' || phase === 'open-only') {
+    if (!executed) {
+      if (outcome === null || outcome === 'unknown' || outcome === 'succeeded') outcome = 'not-executed';
+      if (verification === 'unknown') verification = 'skipped';
+    }
+  }
+  return {
+    ...evidence,
+    executed,
+    outcome,
+    verification,
+    device,
+    executionPhase: phase,
+    ...(submitted === null ? {} : { submitted }),
+    retry: { auto: false },
+  };
+}
+
 const jsonBytesOf = (value) => {
   try { return Buffer.byteLength(JSON.stringify(value), 'utf8'); } catch { return 256; }
 };
@@ -3311,12 +3400,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       stage: phase === 'plan' ? 'preflight' : 'operation',
       executed,
       retryable: false,
+      retry: { auto: false },
       ...(summary.flashId === null ? {} : { reference: summary.flashId }),
       outcome,
       verification: phase === 'plan' ? 'skipped' : (summary.verification ?? 'unknown'),
       details: {
         reason: phase === 'plan' ? 'flash-plan-failed' : 'flash-not-confirmed',
         ...(flashCode === null ? {} : { flashCode }),
+        ...(summary.executionPhase === null ? {} : { executionPhase: summary.executionPhase }),
         flash: summary,
       },
     });
@@ -3651,24 +3742,77 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const flashExec = launchFlashExec(ctx, scope, { target, probe, rawProbe, workspaceId });
     let flashResult;
     try {
-      flashResult = await launchFlashCapability.execute(executeRequest, flashExec);
+      const returned = await launchFlashCapability.execute(executeRequest, flashExec);
+      flashResult = normalizeLaunchFlashEvidence(returned);
     } catch (error) {
-      const synthetic = {
-        ok: false,
-        executed: false,
-        exitCode: null,
-        verification: 'unknown',
-        device: 'unverified',
-        outcome: 'unknown',
-        error: { code: 'flash/outcome-unknown', message: error?.message ?? String(error) },
-      };
-      const summary = debugFlashOutcomeSummary(synthetic);
-      state.flashSummary = { ...summary, performed: false, phase: 'flash' };
+      const rawEvidence = flashThrownEvidenceOf(error);
+      const baseEvidence = rawEvidence === null
+        ? {
+          ok: false,
+          error: {
+            code: 'flash/outcome-unknown',
+            message: 'launch flash capability threw',
+            details: { reason: 'flash-outcome-unknown' },
+          },
+          executionPhase: 'phase-unknown',
+          executed: true,
+          outcome: 'unknown',
+          verification: 'unknown',
+          device: 'unverified',
+          processesStarted: 0,
+          action: executeRequest.action,
+          backend: executeRequest.backend,
+          transport: executeRequest.transport,
+          retry: { auto: false },
+        }
+        : {
+          ...rawEvidence,
+          ok: false,
+          ...(isPlainObject(rawEvidence.error)
+            ? {}
+            : {
+              error: {
+                code: 'flash/outcome-unknown',
+                message: 'launch flash capability threw',
+                details: { reason: 'flash-outcome-unknown' },
+              },
+            }),
+          action: rawEvidence.action ?? executeRequest.action,
+          backend: rawEvidence.backend ?? executeRequest.backend,
+          transport: rawEvidence.transport ?? executeRequest.transport,
+        };
+      const evidence = normalizeLaunchFlashEvidence(baseEvidence);
+      const preSubmit = evidence.executionPhase === 'pre-submit' || evidence.executionPhase === 'open-only';
+      if (!preSubmit) {
+        evidence.executed = true;
+        if (evidence.outcome === 'succeeded' || evidence.outcome === 'not-executed') evidence.outcome = 'unknown';
+        if (evidence.verification === 'skipped') evidence.verification = 'unknown';
+      }
+      evidence.ok = false;
+      const summary = debugFlashOutcomeSummary(evidence);
+      state.flashSummary = { ...summary, performed: evidence.executed === true, phase: 'flash' };
       return {
-        failure: debugEnvelopeError('state_unknown', 'launch 烧录执行异常，结果未知，拒绝打开调试', {
-          stage: 'operation', executed: false, retryable: false, outcome: 'unknown', verification: 'unknown',
-          details: { reason: 'flash-outcome-unknown', flash: summary },
-        }),
+        failure: debugEnvelopeError(
+          'state_unknown',
+          preSubmit
+            ? 'launch 烧录在提交前失败，未打开调试'
+            : 'launch 烧录执行异常，可能已写入且结果未知，拒绝打开调试，禁止自动重试',
+          {
+            stage: 'operation',
+            executed: evidence.executed === true,
+            retryable: false,
+            outcome: preSubmit ? 'not-executed' : 'unknown',
+            verification: summary.verification,
+            retry: { auto: false },
+            ...(summary.flashId === null ? {} : { reference: summary.flashId }),
+            details: {
+              reason: preSubmit ? 'flash-pre-submit-failed' : 'flash-outcome-unknown',
+              executionPhase: evidence.executionPhase,
+              ...(typeof evidence.submitted === 'boolean' ? { submitted: evidence.submitted } : {}),
+              flash: summary,
+            },
+          },
+        ),
       };
     }
     const summary = debugFlashOutcomeSummary(flashResult);
@@ -3682,8 +3826,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           failure: debugEnvelopeError('state_unknown', 'launch 烧录未确认本次写入校验通过，拒绝打开调试', {
             stage: 'operation', executed: true, retryable: false, outcome: 'unknown',
             verification: summary.verification,
+            retry: { auto: false },
             ...(summary.flashId === null ? {} : { reference: summary.flashId }),
-            details: { reason: 'flash-verification-not-passed', flash: summary },
+            details: {
+              reason: 'flash-verification-not-passed',
+              ...(summary.executionPhase === null ? {} : { executionPhase: summary.executionPhase }),
+              flash: summary,
+            },
           }),
         };
       }

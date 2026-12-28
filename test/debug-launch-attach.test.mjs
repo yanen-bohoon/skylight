@@ -917,6 +917,354 @@ test('review #2: plan image is pinned; same-length BIN replacement or binding dr
   }
 });
 
+test('review2 #1: trusted app mapping offset is enforced and rechecked before write; missing/ambiguous/conflict/drift reject with zero write/open', async () => {
+  const mutateConfig = (flash, mutate) => {
+    const config = JSON.parse(flash.fileSystem.files.get(normFsPath(FW_CONFIG_PATH)).toString('utf8'));
+    mutate(config);
+    flash.fileSystem.setFile(FW_CONFIG_PATH, Buffer.from(JSON.stringify(config)));
+  };
+
+  // 1) 请求偏移与配置 app.bin @ 0x10000 不符：launch 在烧录前拒绝，零适配器/零开调。
+  for (const offset of ['0x0', '0x20000']) {
+    const calls = [];
+    const flash = makeFlashFixture({ calls });
+    const h = makeHarness({
+      flashCapability: flash.capability,
+      readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+    });
+    try {
+      const result = await h.call('debug.session', {
+        action: 'launch', ...BASE, requestId: `review2-offset-${offset}`, flash: { ...FLASH_PARAMS, offset },
+      });
+      assert.equal(result.ok, false, `${offset}: ${JSON.stringify(result)}`);
+      assert.equal(result.executed, false);
+      assert.equal(result.error.code, 'invalid_argument');
+      assert.equal(result.error.details?.reason, 'flash-elf-binding-unproven');
+      assert.deepEqual(calls.map((entry) => entry.action), ['plan'], `${offset}: 偏移不符不得进入 flash`);
+      assert.equal(flash.flashAdapters.length, 0);
+      assert.equal(h.debugAdapters.length, 0);
+
+      const directPlan = await flash.backend.execute(
+        { ...DIRECT_FLASH_REQUEST, action: 'plan', offset },
+        { scope: { level: 'project', projectKey: PROJECT }, fileSystem: flash.fileSystem },
+      );
+      assert.equal(directPlan.ok, false, `${offset}: ${JSON.stringify(directPlan)}`);
+      assert.equal(directPlan.executed, false);
+      assert.equal(directPlan.error.details?.reason, 'elf-binding-unproven');
+      assert.equal(directPlan.error.details?.bindingReason, 'binding-offset-mismatch');
+      assert.equal(flash.flashAdapters.length, 0);
+    } finally {
+      await disposeHarness(h);
+    }
+  }
+
+  // 2) 板载已匹配时即使请求偏移与配置不符也不写板、照常免烧录打开。
+  const matchCalls = [];
+  const matchFlash = makeFlashFixture({ calls: matchCalls });
+  const hm = makeHarness({
+    flashCapability: matchFlash.capability,
+    readFirmwareIdentity: async () => ({ sourceElfSha256: ELF_SHA }),
+  });
+  try {
+    const result = await hm.call('debug.session', {
+      action: 'launch', ...BASE, requestId: 'review2-match-bad-offset',
+      flash: { ...FLASH_PARAMS, offset: '0x0' },
+    });
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.value.launch.comparison.status, 'match');
+    assert.equal(result.value.launch.flash.performed, false);
+    assert.deepEqual(matchCalls.map((entry) => entry.action), ['plan']);
+    assert.equal(matchFlash.flashAdapters.length, 0);
+    assert.equal(hm.debugAdapters.length, 1);
+    await closeIfOpen(hm, result);
+  } finally {
+    await disposeHarness(hm);
+  }
+
+  // 3) 映射缺失/歧义/冲突：plan 阶段拿不到可信应用映射，launch 零写入零打开。
+  const mappingCases = [
+    {
+      name: 'missing',
+      offset: '0x10000',
+      mutate(config) { config.flashFiles = [{ offset: '0x8000', file: 'partition-table.bin' }]; },
+    },
+    {
+      name: 'ambiguous',
+      offset: '0x10000',
+      mutate(config) {
+        config.flashFiles = [
+          { offset: '0x10000', file: 'app.bin' },
+          { offset: '0x20000', file: 'other/app.bin' },
+        ];
+      },
+    },
+    {
+      name: 'conflict',
+      offset: '0x20000',
+      mutate(config) {
+        config.app = { offset: 0x20000, file: 'other/app.bin' };
+        config.flashFiles = [
+          { offset: '0x10000', file: 'app.bin' },
+          { offset: '0x20000', file: 'other/app.bin' },
+        ];
+      },
+    },
+  ];
+  for (const entry of mappingCases) {
+    const calls = [];
+    const flash = makeFlashFixture({ calls });
+    mutateConfig(flash, entry.mutate);
+    const h = makeHarness({
+      flashCapability: flash.capability,
+      readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+    });
+    try {
+      const result = await h.call('debug.session', {
+        action: 'launch', ...BASE, requestId: `review2-mapping-${entry.name}`,
+        flash: { ...FLASH_PARAMS, offset: entry.offset },
+      });
+      assert.equal(result.ok, false, `${entry.name}: ${JSON.stringify(result)}`);
+      assert.equal(result.executed, false);
+      assert.equal(result.error.details?.reason, 'flash-elf-binding-unproven');
+      assert.deepEqual(calls.map((called) => called.action), ['plan'], `${entry.name}: 不得进入 flash`);
+      assert.equal(flash.flashAdapters.length, 0, entry.name);
+      assert.equal(h.debugAdapters.length, 0, entry.name);
+    } finally {
+      await disposeHarness(h);
+    }
+  }
+
+  // 4) plan 后、身份读取期间配置映射变到 0x20000：执行前重查映射失败，零适配器零开调。
+  const driftCalls = [];
+  const drift = makeFlashFixture({ calls: driftCalls });
+  let drifted = false;
+  const hd = makeHarness({
+    flashCapability: drift.capability,
+    readFirmwareIdentity: async () => {
+      if (!drifted) {
+        drifted = true;
+        mutateConfig(drift, (config) => { config.flashFiles = [{ offset: '0x20000', file: 'app.bin' }]; });
+      }
+      return { sourceElfSha256: OTHER_SHA };
+    },
+  });
+  try {
+    const result = await hd.call('debug.session', {
+      action: 'launch', ...BASE, requestId: 'review2-mapping-drift-1', flash: FLASH_PARAMS,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, false);
+    assert.equal(result.error.code, 'invalid_argument');
+    assert.equal(result.error.details?.flashCode, 'flash/firmware-mismatch');
+    assert.deepEqual(driftCalls.map((entry) => entry.action), ['plan', 'flash']);
+    assert.equal(drift.flashAdapters.length, 0, '配置映射漂移必须在创建烧录适配器/写入前拒绝');
+    assert.equal(hd.debugAdapters.length, 0, '配置映射漂移不得打开调试');
+  } finally {
+    await disposeHarness(hd);
+  }
+});
+
+test('review2 #2: launch propagates post-submit throw as possibly written/unknown with cleanup and no auto retry; only pre-submit evidence asserts not-executed', async () => {
+  // 1) capability 在 flash 已返回 succeeded 后抛裸错：不得报告未执行，嵌套/顶层保留可能已写入。
+  const calls = [];
+  const flash = makeFlashFixture({ calls });
+  let flashThrowAttempts = 0;
+  const wrapped = {
+    ...flash.capability,
+    execute: async (request, context) => {
+      const result = await flash.capability.execute(request, context);
+      if (request.action === 'flash') {
+        flashThrowAttempts += 1;
+        throw new Error('wrapper threw after succeeded');
+      }
+      return result;
+    },
+  };
+  const h = makeHarness({
+    flashCapability: wrapped,
+    readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+  });
+  try {
+    const result = await h.call('debug.session', {
+      action: 'launch', ...BASE, requestId: 'review2-throw-after-success', flash: FLASH_PARAMS,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'state_unknown');
+    assert.equal(result.executed, true, '顶层不得把可能已写入报告为未执行');
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(result.retry?.auto, false);
+    assert.equal(result.error.executed, true);
+    assert.equal(result.error.retryable, false);
+    assert.equal(result.error.details?.reason, 'flash-outcome-unknown');
+    assert.equal(result.error.details?.executionPhase, 'phase-unknown');
+    const nested = result.error.details?.launch?.flash;
+    assert.equal(nested?.performed, true);
+    assert.equal(nested?.executed, true);
+    assert.equal(nested?.outcome, 'unknown');
+    assert.equal(nested?.verification, 'unknown');
+    assert.equal(nested?.retry?.auto, false);
+    assert.equal(nested?.cleanup, null);
+    assert.equal(flashThrowAttempts, 1, '禁止自动重试');
+    assert.deepEqual(calls.map((entry) => entry.action), ['plan', 'flash']);
+    assert.equal(h.debugAdapters.length, 0, '写入结果未知不得打开调试');
+    const history = await flash.capability.execute(
+      { action: 'history' },
+      { scope: { level: 'project', projectKey: PROJECT } },
+    );
+    assert.equal(history.total, 1, '实际写入已发生，历史记录保留');
+  } finally {
+    await disposeHarness(h);
+  }
+
+  // 2) 抛错携带原结果与 cleanup 证据：保留清理与 flashId 引用，结局仍保守为 unknown。
+  const calls2 = [];
+  const flash2 = makeFlashFixture({ calls: calls2 });
+  const wrapped2 = {
+    ...flash2.capability,
+    execute: async (request, context) => {
+      const result = await flash2.capability.execute(request, context);
+      if (request.action !== 'flash') return result;
+      const error = new Error('wrapper threw with evidence');
+      error.result = result;
+      error.cleanup = { ok: false, adapterClosed: false, targetStateUnknown: true, reason: 'close-failed' };
+      throw error;
+    },
+  };
+  const h2 = makeHarness({
+    flashCapability: wrapped2,
+    readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+  });
+  try {
+    const result = await h2.call('debug.session', {
+      action: 'launch', ...BASE, requestId: 'review2-throw-cleanup', flash: FLASH_PARAMS,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(result.retry?.auto, false);
+    const nested = result.error.details?.launch?.flash;
+    assert.equal(nested?.performed, true);
+    assert.equal(nested?.executed, true);
+    assert.equal(nested?.outcome, 'unknown');
+    assert.deepEqual(nested?.cleanup, { ok: false, adapterClosed: false, targetStateUnknown: true });
+    assert.match(result.error.reference ?? '', /^flash-/);
+    assert.equal(nested?.flashId, result.error.reference);
+    assert.deepEqual(calls2.map((entry) => entry.action), ['plan', 'flash']);
+    assert.equal(h2.debugAdapters.length, 0);
+  } finally {
+    await disposeHarness(h2);
+  }
+
+  // 3) 返回条目携带 item 257 executionPhase=phase-unknown/executed=false 的旧式矛盾字段：
+  //    launch 层仍按真实阶段证据保守保留 executed:true/outcome:unknown/cleanup 与禁止重试。
+  const calls3 = [];
+  const flash3 = makeFlashFixture({ calls: calls3 });
+  const wrapped3 = {
+    ...flash3.capability,
+    execute: async (request, context) => {
+      const result = await flash3.capability.execute(request, context);
+      if (request.action !== 'flash') return result;
+      return {
+        ...result,
+        ok: false,
+        error: {
+          code: 'device/outcome-unknown',
+          message: 'execution phase unknown',
+          details: { reason: 'execution-phase-unknown', executionPhase: 'phase-unknown', submitted: null },
+        },
+        executed: false,
+        submitted: null,
+        executionPhase: 'phase-unknown',
+        outcome: 'not-executed',
+        verification: 'skipped',
+        cleanup: { ok: true, adapterClosed: true, targetStateUnknown: false },
+        retry: { auto: true },
+      };
+    },
+  };
+  const h3 = makeHarness({
+    flashCapability: wrapped3,
+    readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+  });
+  try {
+    const result = await h3.call('debug.session', {
+      action: 'launch', ...BASE, requestId: 'review2-phase-unknown-result', flash: FLASH_PARAMS,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.error.code, 'state_unknown');
+    assert.equal(result.executed, true);
+    assert.equal(result.outcome, 'unknown');
+    assert.equal(result.retry?.auto, false);
+    assert.equal(result.error.details?.executionPhase, 'phase-unknown');
+    const nested = result.error.details?.launch?.flash;
+    assert.equal(nested?.performed, true);
+    assert.equal(nested?.executed, true);
+    assert.equal(nested?.outcome, 'unknown');
+    assert.equal(nested?.executionPhase, 'phase-unknown');
+    assert.equal(nested?.retry?.auto, false);
+    assert.deepEqual(nested?.cleanup, { ok: true, adapterClosed: true, targetStateUnknown: false });
+    assert.equal(h3.debugAdapters.length, 0);
+  } finally {
+    await disposeHarness(h3);
+  }
+
+  // 4) 明确提交前证据（pre-submit）：只有此情形才断言未执行/未烧录，仍不自动重试。
+  const calls4 = [];
+  const flash4 = makeFlashFixture({ calls: calls4 });
+  let preSubmitThrowAttempts = 0;
+  const wrapped4 = {
+    ...flash4.capability,
+    execute: async (request, context) => {
+      if (request.action === 'flash') {
+        preSubmitThrowAttempts += 1;
+        const error = new Error('capability denied before submit');
+        Object.assign(error, {
+          executionPhase: 'pre-submit',
+          executed: false,
+          submitted: false,
+          processesStarted: 0,
+          outcome: 'not-executed',
+          verification: 'skipped',
+          device: 'unverified',
+          error: {
+            code: 'session/scope-required',
+            message: 'denied',
+            details: { reason: 'scope-required', executionPhase: 'pre-submit' },
+          },
+        });
+        throw error;
+      }
+      return flash4.capability.execute(request, context);
+    },
+  };
+  const h4 = makeHarness({
+    flashCapability: wrapped4,
+    readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+  });
+  try {
+    const result = await h4.call('debug.session', {
+      action: 'launch', ...BASE, requestId: 'review2-pre-submit-throw', flash: FLASH_PARAMS,
+    });
+    assert.equal(result.ok, false, JSON.stringify(result));
+    assert.equal(result.executed, false);
+    assert.equal(result.outcome, 'not-executed');
+    assert.equal(result.retry?.auto, false);
+    assert.equal(result.error.details?.reason, 'flash-pre-submit-failed');
+    assert.equal(result.error.details?.executionPhase, 'pre-submit');
+    const nested = result.error.details?.launch?.flash;
+    assert.equal(nested?.performed, false);
+    assert.equal(nested?.executed, false);
+    assert.equal(nested?.outcome, 'not-executed');
+    assert.equal(nested?.retry?.auto, false);
+    assert.equal(preSubmitThrowAttempts, 1);
+    assert.deepEqual(calls4.map((entry) => entry.action), ['plan']);
+    assert.equal(flash4.flashAdapters.length, 0);
+    assert.equal(h4.debugAdapters.length, 0);
+  } finally {
+    await disposeHarness(h4);
+  }
+});
+
 test('review #3: final re-enumeration onto a newly busy physical port rejects launch and attach and releases old reservation', async () => {
   const pathProbe = (portPath) => ({
     probeRef: PROBE,

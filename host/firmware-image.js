@@ -1456,11 +1456,77 @@ function trustedManifestProblem(manifest, { config, sourceElfSha256, imageSha256
 }
 
 /**
+ * 从可信构建配置推导当前 BIN 对应的应用映射，并按数值核对请求偏移。
+ *
+ * 只认配置里明确的 flash_files/app 映射：同一文件名命中多个条目（歧义）、显式
+ * app 映射与文件名映射冲突、映射缺失或请求偏移与配置数值不一致均拒绝。
+ */
+function trustedImageMappingOf(config, firmwarePath, expectedOffset = null) {
+  const flashFiles = Array.isArray(config?.flashFiles) ? config.flashFiles : [];
+  const fileName = normalizedFileName(firmwarePath);
+  const byName = flashFiles.filter((entry) => normalizedFileName(entry.file) === fileName);
+  const app = config?.app !== null && typeof config?.app === 'object' ? config.app : null;
+  let mapping = null;
+  if (app !== null && app.offset !== undefined) {
+    const byOffset = flashFiles.filter((entry) => entry.offset === app.offset);
+    if (byOffset.length !== 1) {
+      return { ok: false, reason: byOffset.length > 1 ? 'binding-mapping-ambiguous' : 'binding-mapping-missing' };
+    }
+    mapping = byOffset[0];
+    if (typeof app.file === 'string' && app.file.trim() !== ''
+      && normalizedComparablePath(mapping.file) !== normalizedComparablePath(app.file)) {
+      return { ok: false, reason: 'binding-mapping-conflict' };
+    }
+    if (byName.length > 0 && byName.some((entry) => entry.offset !== mapping.offset
+      || normalizedComparablePath(entry.file) !== normalizedComparablePath(mapping.file))) {
+      return { ok: false, reason: 'binding-mapping-conflict' };
+    }
+  } else if (app !== null && typeof app.file === 'string' && app.file.trim() !== '') {
+    const matches = flashFiles.filter((entry) => normalizedComparablePath(entry.file)
+      === normalizedComparablePath(app.file));
+    if (matches.length !== 1) {
+      return { ok: false, reason: matches.length > 1 ? 'binding-mapping-ambiguous' : 'binding-mapping-missing' };
+    }
+    mapping = matches[0];
+    if (byName.length > 0 && byName.some((entry) => entry.offset !== mapping.offset
+      || normalizedComparablePath(entry.file) !== normalizedComparablePath(mapping.file))) {
+      return { ok: false, reason: 'binding-mapping-conflict' };
+    }
+  } else {
+    if (byName.length === 0) return { ok: false, reason: 'binding-mapping-missing' };
+    if (byName.length > 1) return { ok: false, reason: 'binding-mapping-ambiguous' };
+    mapping = byName[0];
+  }
+  if (expectedOffset !== null && expectedOffset !== undefined) {
+    const parsedOffset = parseOffsetValue(expectedOffset);
+    if (parsedOffset === null) return { ok: false, reason: 'binding-offset-invalid' };
+    if (parsedOffset !== mapping.offset) {
+      return {
+        ok: false,
+        reason: 'binding-offset-mismatch',
+        expectedOffset: formatOffsetHex(parsedOffset),
+        mappingOffset: formatOffsetHex(mapping.offset),
+      };
+    }
+  }
+  return {
+    ok: true,
+    value: {
+      offset: mapping.offset,
+      offsetHex: formatOffsetHex(mapping.offset),
+      file: mapping.file,
+    },
+  };
+}
+
+/**
  * 校验受控 ELF 与独立 BIN 的可信绑定：只认现有可信构建清单口径。
  *
  * 必须存在可解析的构建配置与可信清单，清单同时绑定 sourceElfSha256、imageSha256、
  * imageSize 以及 chip/flashMode/flashSize/flashFreq，并与当前 BIN 摘要/大小一致；
- * 缺配置、缺清单、清单不符或绑定冲突一律失败。该函数只读文件系统，不启动进程。
+ * 当提供 expectedOffset 时还必须与配置中的可信应用映射按数值一致。
+ * 缺配置、缺清单、清单不符、映射缺失/歧义/冲突或偏移漂移一律失败。
+ * 该函数只读文件系统，不启动进程。
  */
 export async function resolveTrustedImageBinding({
   fileSystem = null,
@@ -1469,6 +1535,7 @@ export async function resolveTrustedImageBinding({
   imageSize,
   expectedSourceElfSha256 = null,
   expectedChip = null,
+  expectedOffset = null,
   scope = null,
 } = {}) {
   if (fileSystem === null || typeof fileSystem !== 'object'
@@ -1497,6 +1564,9 @@ export async function resolveTrustedImageBinding({
     && normalizeChipName(expectedChip) !== config.chipNormalized) {
     return { ok: false, reason: 'binding-chip-mismatch' };
   }
+  const mappingResult = trustedImageMappingOf(config, firmwarePath, expectedOffset);
+  if (!mappingResult.ok) return mappingResult;
+  const imageMapping = mappingResult.value;
   const directories = searchDirectories({ firmwarePath, scope });
   const manifests = await discoverManifests({ fileSystem, directories });
   if (manifests.length === 0) return { ok: false, reason: 'binding-manifest-missing' };
@@ -1533,6 +1603,9 @@ export async function resolveTrustedImageBinding({
       manifestName: manifest.name,
       configName: config.configName,
       configSha256: config.configSha256,
+      mappingOffset: imageMapping.offset,
+      mappingOffsetHex: imageMapping.offsetHex,
+      mappingFile: imageMapping.file,
     });
   }
   if (matches.length === 0) return { ok: false, reason: 'binding-manifest-untrusted' };

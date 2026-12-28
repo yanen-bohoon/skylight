@@ -341,8 +341,9 @@ export function debugFlashOutcomeSummary(result) {
     return {
       ok: false, errorCode: null, reason: null, executed: false, exitCode: null,
       verification: 'skipped', device: 'unverified', outcome: 'not-executed',
+      executionPhase: null, submitted: null,
       backend: null, transport: null, action: null, processesStarted: 0,
-      flashId: null, fingerprint: null, cleanup: null,
+      flashId: null, fingerprint: null, cleanup: null, retry: { auto: false },
     };
   }
   const fingerprint = isPlainObject(result.fingerprint)
@@ -367,6 +368,8 @@ export function debugFlashOutcomeSummary(result) {
     verification: typeof result.verification === 'string' ? result.verification : 'unknown',
     device: typeof result.device === 'string' ? result.device : 'unverified',
     outcome: typeof result.outcome === 'string' ? result.outcome : 'unknown',
+    executionPhase: trimmed(result.executionPhase),
+    submitted: typeof result.submitted === 'boolean' ? result.submitted : null,
     backend: trimmed(result.backend),
     transport: trimmed(result.transport),
     action: trimmed(result.action),
@@ -374,5 +377,6 @@ export function debugFlashOutcomeSummary(result) {
     flashId: trimmed(result.flashId),
     fingerprint,
     cleanup,
+    retry: { auto: false },
   };
 }
