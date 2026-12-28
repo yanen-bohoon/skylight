@@ -36,6 +36,7 @@ import { createPortCatalog } from '../host/port-catalog.js';
 import { PhysicalPortLock } from '../host/physical-port-lock.js';
 import { SerialLogService } from '../host/serial-service.js';
 import { SerialSession } from '../host/serial-session.js';
+import { SerialPortTransport } from '../host/serial-transport.js';
 import { SshTerminalSession } from '../host/ssh-terminal-session.js';
 import { SshConnectService } from '../host/ssh-connect.js';
 import { SshCommandGuard } from '../host/ssh-command-guard.js';
@@ -74,10 +75,75 @@ const probeOf = (mac, probeRef, extra = {}) => ({
 });
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitUntil(predicate, label, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(5);
+  }
+  throw new Error(`waitUntil timed out: ${label}`);
+}
 const tempDirs = [];
 after(async () => {
   for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
 });
+
+class DelayedWriteSerialPort {
+  static instances = [];
+
+  constructor(options) {
+    this.options = options;
+    this.isOpen = false;
+    this.handlers = new Map();
+    this.written = [];
+    this.callbacks = [];
+    this.setCalls = [];
+    DelayedWriteSerialPort.instances.push(this);
+  }
+
+  on(event, handler) {
+    const handlers = this.handlers.get(event) ?? [];
+    handlers.push(handler);
+    this.handlers.set(event, handlers);
+  }
+
+  off(event, handler) {
+    const handlers = this.handlers.get(event) ?? [];
+    this.handlers.set(event, handlers.filter((entry) => entry !== handler));
+  }
+
+  open(callback) {
+    this.isOpen = true;
+    callback(null);
+  }
+
+  set(options, callback) {
+    this.setCalls.push(options);
+    callback(null);
+  }
+
+  write(data, callback) {
+    this.written.push(data);
+    this.callbacks.push(callback);
+    return true;
+  }
+
+  flush(callback) {
+    callback(null);
+  }
+
+  close(callback) {
+    this.isOpen = false;
+    callback(null);
+    for (const handler of [...(this.handlers.get('close') ?? [])]) handler();
+  }
+
+  completeWrite(error = null) {
+    const callback = this.callbacks.shift();
+    assert.equal(typeof callback, 'function', 'delayed write callback must exist');
+    callback(error);
+  }
+}
 
 class SpySerialTransport {
   constructor() {
@@ -120,6 +186,7 @@ async function createConflictHost(t, {
   onReadFirmware = null,
   onCatalogList = null,
   withCommandGuard = false,
+  serialTransportFactory = null,
 } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-takeover-conflict-'));
   tempDirs.push(workDir);
@@ -156,7 +223,9 @@ async function createConflictHost(t, {
     physicalPortLock,
     now,
     createSession: (options) => {
-      const transport = new SpySerialTransport();
+      const transport = typeof serialTransportFactory === 'function'
+        ? serialTransportFactory(options)
+        : new SpySerialTransport();
       serialTransports.set(options.id, transport);
       return new SerialSession({ ...options, transport });
     },
@@ -298,8 +367,9 @@ async function createConflictHost(t, {
     portGroupBudget: 4,
   });
 
+  const actionServices = { sessions, ssh, flash, debugTools, devices, audit, catalog };
   const harness = actionHarness({
-    services: { sessions, ssh, flash, debugTools, devices, audit, catalog },
+    services: actionServices,
     clients,
     now,
     controlAuthorizer,
@@ -359,7 +429,7 @@ async function createConflictHost(t, {
   });
 
   return {
-    workDir, firmwarePath, clock, sessions, ssh, flash, debugTools, harness, clients,
+    workDir, firmwarePath, clock, sessions, ssh, flash, debugTools, actionServices, harness, clients,
     physicalPortLock,
     tokenA, tokenB, flashRunnerCalls, serialTransports, sshFake,
     agentCall, humanCall, debug, takeover, openSerial, openSsh, auditEntries,
@@ -1375,6 +1445,521 @@ test('PR-1b P1-2 回归：启用 SshCommandGuard 时，ssh.exec 外部复核与�
       && entry.code === 'device/busy' && entry.details?.reason === 'session-taken-over',
   );
   assert.ok(blockedAudits.length >= 1, '被接管拦截的 ssh.exec 必须记录 blocked 审计');
+});
+
+async function debugObservationOf(h, sessionId) {
+  const listed = await h.agentCall('sessions.list');
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  return listed.value.debugSessions.find((entry) => entry.sessionId === sessionId) ?? null;
+}
+
+test('item 253 静稳可观测（串口）：接管时首笔在途不得显示已静稳，结算后转静稳，拦截与多板隔离保持', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-ser-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 异板首笔同样在途：只影响异板自身，不得混入 Board A 的接管静稳判断。
+  const bStarted = Promise.withResolvers();
+  const bRelease = Promise.withResolvers();
+  serialB.transport.writeHook = async (text) => {
+    if (text === 'b-one\n') {
+      bStarted.resolve();
+      await bRelease.promise;
+    }
+  };
+  const bPending = h.agentCall('serial.write', { devSessionId: serialB.session.id, data: 'b-one\n' });
+  await bStarted.promise;
+
+  // Board A 首笔进入 transport.write 挂起（已接受未结算）。
+  const aStarted = Promise.withResolvers();
+  const aRelease = Promise.withResolvers();
+  serialA.transport.writeHook = async (text) => {
+    if (text === 'a-one\n') {
+      aStarted.resolve();
+      await aRelease.promise;
+    }
+  };
+  const aPending = h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'a-one\n' });
+  await aStarted.promise;
+
+  // 接管时已有首笔操作在途：接管成功，但观测必须如实暴露待完成操作，不得显示静稳。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-ser-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  assert.equal(acquired.value.observation.takeover.acceptedOperations.state, 'pending');
+  assert.equal(acquired.value.takeover.acceptedOperations.state, 'pending');
+  assert.equal(acquired.value.observation.takeover.settled, false);
+
+  const observedDuring = await debugObservationOf(h, dbgA.sessionId);
+  assert.ok(observedDuring !== null);
+  assert.equal(observedDuring.takeover.active, true);
+  assert.equal(observedDuring.takeover.settled, false);
+  assert.equal(observedDuring.takeover.acceptedOperations.state, 'pending');
+  assert.equal(observedDuring.takeover.acceptedOperations.settled, false);
+  assert.equal(observedDuring.takeover.acceptedOperations.pending, 1, '只计 Board A 本板在途，不混入 Board B');
+  assert.equal(observedDuring.takeover.acceptedOperations.unsettled.length, 1);
+  assert.equal(observedDuring.takeover.acceptedOperations.unsettled[0].kind, 'serial.write');
+  assert.equal(observedDuring.takeover.acceptedOperations.source, 'host-accepted-operation-ledger');
+  assert.ok(Number.isFinite(observedDuring.takeover.acceptedOperations.observedAt));
+  assert.equal(observedDuring.takeover.acceptedOperations.observedAt > 0, true);
+
+  // 同一接管不放行新的冲突写入（零发送）；异板写入不受影响。
+  const blocked = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'a-blocked\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+  assert.equal(blocked.error.details.reason, 'session-taken-over');
+  assert.equal(serialA.transport.writes.includes('a-blocked\n'), false, '接管期间新的冲突写入不得发送');
+  assert.equal(serialA.transport.writes.includes('a-one\n'), true, '已提交的首笔操作保留自然完成，不强制取消');
+
+  // 首笔正常结算后转为静稳（全部结算且有新鲜可核验证据）。
+  aRelease.resolve();
+  const aResult = await aPending;
+  assert.equal(aResult.ok, true, JSON.stringify(aResult));
+  const observedSettled = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedSettled.takeover.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedSettled.takeover.acceptedOperations.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.pending, 0);
+  assert.deepEqual(observedSettled.takeover.acceptedOperations.unsettled, []);
+  assert.equal(observedSettled.takeover.acceptedOperations.source, 'host-accepted-operation-ledger');
+  assert.ok(Number.isFinite(observedSettled.takeover.acceptedOperations.observedAt));
+  assert.equal(observedSettled.stale, false);
+  assert.equal(observedSettled.link.state, 'online');
+
+  // Board B 的在途操作仍不受 Board A 接管/静稳影响，且自然完成。
+  assert.equal(serialB.transport.writes.includes('b-one\n'), true);
+  bRelease.resolve();
+  const bResult = await bPending;
+  assert.equal(bResult.ok, true, JSON.stringify(bResult));
+
+  // 观测陈旧时即使台账无待办也不得报静稳。
+  h.clock.value += 6_000;
+  const observedStale = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedStale.stale, true);
+  assert.equal(observedStale.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedStale.takeover.acceptedOperations.settled, null);
+  assert.notEqual(observedStale.takeover.settled, true);
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-ser-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 静稳可观测（SSH）：首笔 SSH 写在途不得显示已静稳，本地流接受后仍未证实且新写入仍被拦截', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-ssh-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const firstStarted = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const origWrite = sshA.transport.write.bind(sshA.transport);
+  sshA.transport.write = async (data) => {
+    const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+    if (text === 'ssh-one\n') {
+      firstStarted.resolve();
+      await releaseFirst.promise;
+    }
+    return origWrite(data);
+  };
+
+  const firstPending = h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-one\n' });
+  await firstStarted.promise;
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-ssh-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observedDuring = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedDuring.takeover.settled, false);
+  assert.equal(observedDuring.takeover.acceptedOperations.state, 'pending');
+  assert.equal(observedDuring.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedDuring.takeover.acceptedOperations.unsettled[0].kind, 'ssh.write');
+
+  // 同一接管不放行新的冲突 SSH 写入。
+  const blocked = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-blocked\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+  assert.equal(blocked.error.details.reason, 'session-taken-over');
+
+  releaseFirst.resolve();
+  const firstResult = await firstPending;
+  assert.equal(firstResult.ok, true, JSON.stringify(firstResult));
+  const sentText = sshA.transport.writes.map((chunk) => Buffer.from(chunk).toString('utf8')).join('');
+  assert.equal(sentText.includes('ssh-one\n'), true);
+  assert.equal(sentText.includes('ssh-blocked'), false);
+
+  // 同一接管仍拦截新的冲突写入（本地流已接受，但远端执行尚未证实）。
+  const blockedAfterLocal = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-blocked-2\n' });
+  assert.equal(blockedAfterLocal.ok, false, JSON.stringify(blockedAfterLocal));
+  assert.equal(blockedAfterLocal.error.code, 'device/busy');
+
+  // SSH PTY 的 stream.write 回调只证明本地流接受，不代表远端命令已结束：保持未证实，不得静稳。
+  const observedAfterLocal = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observedAfterLocal.takeover.settled, true);
+  assert.notEqual(observedAfterLocal.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.settled, null);
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.unsettled[0].kind, 'ssh.write');
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.unsettled[0].phase, 'unconfirmed');
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.unsettled[0].evidence, 'local-stream-accepted');
+  assert.equal(observedAfterLocal.takeover.acceptedOperations.reason, 'device-execution-unverified');
+});
+
+test('item 253 P1 静稳可观测（生产 SerialPortTransport）：驱动写回调未返回前不得静稳，回调成功后转静稳', async (t) => {
+  DelayedWriteSerialPort.instances.length = 0;
+  const h = await createConflictHost(t, {
+    serialTransportFactory: (options) => new SerialPortTransport({
+      path: options.path,
+      baudRate: options.baudRate ?? 115200,
+      SerialPortClass: DelayedWriteSerialPort,
+    }),
+  });
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-prod-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+  const portA = DelayedWriteSerialPort.instances.find((port) => port.options.path === 'COM10');
+  assert.ok(portA, 'production SerialPortTransport must create the fake port');
+
+  // 生产 transport 在驱动回调前就返回 bytesWritten，动作也返回成功；台账不得因此销账。
+  const firstWrite = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'prod-one\n' });
+  assert.equal(firstWrite.ok, true, JSON.stringify(firstWrite));
+  assert.equal(firstWrite.value.bytesWritten, 9);
+  assert.equal(portA.callbacks.length, 1, 'driver write callback must still be pending');
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-prod-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  assert.notEqual(acquired.value.takeover.settled, true);
+  assert.notEqual(acquired.value.takeover.acceptedOperations.state, 'settled');
+
+  const observedPending = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observedPending.takeover.settled, true);
+  assert.notEqual(observedPending.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedPending.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedPending.takeover.acceptedOperations.settled, null);
+  assert.equal(observedPending.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedPending.takeover.acceptedOperations.unsettled[0].kind, 'serial.write');
+  assert.equal(observedPending.takeover.acceptedOperations.unsettled[0].phase, 'awaiting-transport');
+  assert.equal(observedPending.takeover.acceptedOperations.unsettled[0].evidence, 'local-request');
+  assert.equal(observedPending.takeover.acceptedOperations.reason, 'transport-confirmation-pending');
+
+  // 接管仍然阻断新的冲突写入，且不触达底层端口。
+  const blocked = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'prod-blocked\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+  assert.equal(portA.written.length, 1, 'blocked write must not reach the port');
+
+  // 只有驱动写回调成功确认后，操作才结算，观测才允许显示已静稳。
+  portA.completeWrite(null);
+  await sleep(0);
+  const observedSettled = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedSettled.takeover.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedSettled.takeover.acceptedOperations.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.evidence, 'transport-confirmed');
+  assert.equal(observedSettled.takeover.acceptedOperations.pending, 0);
+  assert.deepEqual(observedSettled.takeover.acceptedOperations.unsettled, []);
+  assert.equal(observedSettled.link.state, 'online');
+  assert.equal(observedSettled.stale, false);
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-prod-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 静稳可观测（生产 SerialPortTransport 回调晚失败）：失败后不得显示已静稳', async (t) => {
+  DelayedWriteSerialPort.instances.length = 0;
+  const h = await createConflictHost(t, {
+    serialTransportFactory: (options) => new SerialPortTransport({
+      path: options.path,
+      baudRate: options.baudRate ?? 115200,
+      SerialPortClass: DelayedWriteSerialPort,
+    }),
+  });
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-prod-fail-open',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+  const portA = DelayedWriteSerialPort.instances.find((port) => port.options.path === 'COM10');
+
+  const write = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'late-fail\n' });
+  assert.equal(write.ok, true, JSON.stringify(write));
+  assert.equal(portA.callbacks.length, 1);
+
+  // 驱动在动作返回后才报告写失败：会话仍在线新鲜，但台账必须保留失败证据，不得报静稳。
+  portA.completeWrite(new Error('driver write failed late'));
+  await sleep(0);
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-prod-fail-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observed = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observed.link.state, 'online');
+  assert.equal(observed.stale, false);
+  assert.notEqual(observed.takeover.settled, true);
+  assert.notEqual(observed.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observed.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observed.takeover.acceptedOperations.settled, null);
+  assert.equal(observed.takeover.acceptedOperations.pending, 1);
+  assert.equal(observed.takeover.acceptedOperations.unsettled[0].kind, 'serial.write');
+  assert.equal(observed.takeover.acceptedOperations.unsettled[0].phase, 'failed');
+  assert.equal(observed.takeover.acceptedOperations.unsettled[0].evidence, 'transport-failed');
+  assert.equal(observed.takeover.acceptedOperations.reason, 'session/write-failed');
+
+  const blocked = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'after-fail\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+  assert.equal(portA.written.length, 1);
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-prod-fail-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 静稳可观测（SSH 长命令）：命令提交后仍执行不得静稳，哨兵返回后才静稳', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-ssh-exec-open',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const execPending = h.agentCall('ssh.exec', {
+    devSessionId: sshA.session.id,
+    command: 'sleep 30',
+    sentinel: 'item253ok',
+    timeoutMs: 5000,
+  });
+  await waitUntil(() => sshA.transport.writtenText().includes('sleep 30'), 'ssh.exec command submitted to transport');
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-ssh-exec-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observedRunning = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observedRunning.takeover.settled, true);
+  assert.equal(observedRunning.takeover.acceptedOperations.state, 'pending');
+  assert.equal(observedRunning.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedRunning.takeover.acceptedOperations.unsettled[0].kind, 'ssh.exec');
+  assert.equal(observedRunning.takeover.acceptedOperations.unsettled[0].phase, 'active');
+
+  const blocked = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'blocked-during-exec\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+
+  // 远端命令看到完成哨兵并回到提示符后，动作成功且设备执行完成证据成立。
+  sshA.transport.emitData('output line\r\n__DSH_EXEC_item253ok_0__\r\n');
+  const execResult = await execPending;
+  assert.equal(execResult.ok, true, JSON.stringify(execResult));
+  assert.equal(execResult.value.completion, 'sentinel');
+
+  const observedSettled = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedSettled.takeover.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedSettled.takeover.acceptedOperations.evidence, 'device-executed');
+  assert.equal(observedSettled.takeover.acceptedOperations.pending, 0);
+  assert.deepEqual(observedSettled.takeover.acceptedOperations.unsettled, []);
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-ssh-exec-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 静稳可观测（SSH 长命令超时）：动作超时后远端命令仍可能执行，不得销账报静稳', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-ssh-timeout-open',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const execPending = h.agentCall('ssh.exec', {
+    devSessionId: sshA.session.id,
+    command: 'sleep 300',
+    sentinel: 'item253to',
+    timeoutMs: 150,
+  });
+  await waitUntil(() => sshA.transport.writtenText().includes('sleep 300'), 'ssh.exec command submitted to transport');
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-ssh-timeout-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const execResult = await execPending;
+  assert.equal(execResult.ok, false, JSON.stringify(execResult));
+  assert.equal(execResult.error.code, 'ssh/exec-timeout');
+
+  // 超时只代表 Host 不再等待；远端命令可能仍在执行，观测必须保持未证实而不是静稳。
+  const observedAfterTimeout = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedAfterTimeout.link.state, 'online');
+  assert.equal(observedAfterTimeout.stale, false);
+  assert.notEqual(observedAfterTimeout.takeover.settled, true);
+  assert.equal(observedAfterTimeout.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedAfterTimeout.takeover.acceptedOperations.settled, null);
+  assert.equal(observedAfterTimeout.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedAfterTimeout.takeover.acceptedOperations.unsettled[0].kind, 'ssh.exec');
+  assert.equal(observedAfterTimeout.takeover.acceptedOperations.unsettled[0].phase, 'failed');
+  assert.equal(observedAfterTimeout.takeover.acceptedOperations.reason, 'ssh/exec-timeout');
+
+  const blocked = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'after-timeout\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-ssh-timeout-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 台账溢出缺口：无关设备 1024 条未确认操作不得让 A 设备的旧失败证据变回已静稳', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-overflow-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-overflow-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  const targetA = { projectKey: PROJECT_A, targetDeviceId: DEVICE_A, sessionId: serialA.session.id };
+  const failedA = h.debugTools.trackAcceptedOperation(targetA, {
+    kind: 'serial.write', action: 'serial.write', sessionId: serialA.session.id,
+  });
+  assert.ok(failedA !== null && typeof failedA === 'object');
+  failedA.fail('driver-write-failed', 'transport-failed');
+
+  const beforeOverflow = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(beforeOverflow.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(beforeOverflow.takeover.acceptedOperations.settled, null);
+  assert.equal(beforeOverflow.takeover.acceptedOperations.pending, 1);
+  assert.equal(beforeOverflow.takeover.acceptedOperations.reason, 'driver-write-failed');
+
+  // 无关设备 B 持续新增未确认记录，超过 1024 条上限后会把 A 的旧记录挤出数组。
+  const targetB = { projectKey: PROJECT_B, targetDeviceId: DEVICE_B, sessionId: serialB.session.id };
+  for (let index = 0; index < 1024; index += 1) {
+    const operationB = h.debugTools.trackAcceptedOperation(targetB, {
+      kind: 'serial.write', action: 'serial.write', sessionId: serialB.session.id,
+    });
+    assert.ok(operationB !== null && typeof operationB === 'object', `B operation ${index} tracked`);
+    operationB.unconfirm('device-execution-unverified', 'local-stream-accepted');
+  }
+
+  // 旧记录被淘汰后不得无证据转回 settled：受影响设备 A 必须因持久缺口保持 unknown。
+  const afterOverflow = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(afterOverflow.link.state, 'online');
+  assert.equal(afterOverflow.stale, false);
+  assert.notEqual(afterOverflow.takeover.settled, true);
+  assert.notEqual(afterOverflow.takeover.acceptedOperations.state, 'settled');
+  assert.equal(afterOverflow.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(afterOverflow.takeover.acceptedOperations.settled, null);
+  assert.equal(afterOverflow.takeover.acceptedOperations.pending, 0);
+  assert.equal(afterOverflow.takeover.acceptedOperations.reason, 'accepted-operation-ledger-overflow');
+  assert.equal(afterOverflow.takeover.acceptedOperations.gap.reason, 'accepted-operation-ledger-overflow');
+  assert.equal(afterOverflow.takeover.acceptedOperations.gap.scope, 'target');
+  assert.ok(afterOverflow.takeover.acceptedOperations.gap.count >= 1);
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-overflow-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 台账溢出缺口：并发 1025 条同设备在途记录淘汰最旧项后仍保持 unknown', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-concurrent-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-concurrent-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  const targetA = { projectKey: PROJECT_A, targetDeviceId: DEVICE_A, sessionId: serialA.session.id };
+  const handles = [];
+  for (let index = 0; index < 1025; index += 1) {
+    const operation = h.debugTools.trackAcceptedOperation(targetA, {
+      kind: 'serial.write', action: 'serial.write', sessionId: serialA.session.id,
+    });
+    assert.ok(operation !== null && typeof operation === 'object', `A operation ${index} tracked`);
+    handles.push(operation);
+  }
+  assert.equal(handles.length, 1025);
+
+  // 仍在途记录被淘汰不能被当作已结算：缺口命中后仍是 unknown，而不是 settled。
+  const observed = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observed.takeover.settled, true);
+  assert.equal(observed.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observed.takeover.acceptedOperations.settled, null);
+  assert.equal(observed.takeover.acceptedOperations.pending, 1024, '有界台账只保留 1024 条记录');
+  assert.equal(observed.takeover.acceptedOperations.reason, 'accepted-operation-ledger-overflow');
+  assert.equal(observed.takeover.acceptedOperations.gap.scope, 'target');
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-concurrent-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 台账记账异常与未知范围留缺口，不得显示已静稳', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-errtrack-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // trackAcceptedOperation 抛错时 beginAcceptedOperation 必须留下同类设备缺口。
+  const originalDebugTools = h.actionServices.debugTools;
+  h.actionServices.debugTools = {
+    ...originalDebugTools,
+    trackAcceptedOperation: () => { throw new Error('ledger write unavailable'); },
+  };
+  const write = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'ledger-gap\n' });
+  assert.equal(write.ok, true, JSON.stringify(write));
+  h.actionServices.debugTools = originalDebugTools;
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-errtrack-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observed = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observed.link.state, 'online');
+  assert.equal(observed.stale, false);
+  assert.notEqual(observed.takeover.settled, true);
+  assert.equal(observed.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observed.takeover.acceptedOperations.settled, null);
+  assert.equal(observed.takeover.acceptedOperations.pending, 0);
+  assert.equal(observed.takeover.acceptedOperations.reason, 'accepted-operation-ledger-write-failed');
+  assert.equal(observed.takeover.acceptedOperations.gap.scope, 'target');
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-errtrack-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 P1 台账未知目标范围留全局缺口，不得显示已静稳', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-unknown-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 无法定位受影响设备的记账请求必须留下全局未知缺口而非静默忽略。
+  assert.equal(h.debugTools.trackAcceptedOperation({}, { kind: 'serial.write', action: 'serial.write' }), null);
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-unknown-acq');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observed = await debugObservationOf(h, dbgA.sessionId);
+  assert.notEqual(observed.takeover.settled, true);
+  assert.equal(observed.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observed.takeover.acceptedOperations.settled, null);
+  assert.equal(observed.takeover.acceptedOperations.reason, 'accepted-operation-ledger-target-unknown');
+  assert.equal(observed.takeover.acceptedOperations.gap.scope, 'global');
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-unknown-rel');
+  assert.equal(released.ok, true, JSON.stringify(released));
 });
 
 test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {

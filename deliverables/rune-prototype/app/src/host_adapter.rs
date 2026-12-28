@@ -2434,6 +2434,7 @@ mod tests {
             measurement_point: None,
             measurement_intent: None,
             acquired_at: 10.0,
+            accepted_operations: host_source::AcceptedOperationsInfo::default(),
         });
         row.debug = Some(host_source::DebugSessionInfo {
             session_id: "dbg-1".to_string(),
