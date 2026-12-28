@@ -203,6 +203,48 @@ test('item 227：CPU1 Examination failed 但无 OCD_ID=0 形态时不附 cpu1Not
   await adapter.close();
 });
 
+test('item 227 复审：OCD_ID 字段分块为 0000+0001（非零）时不附 cpu1NotStartedHint', async () => {
+  const adapter = adapterFor('cpu1-ocd-id-split', {
+    connectionLogSettleMs: 100,
+    env: { FAKE_OCD_ID_VALUE: '00000001' },
+  });
+  const opened = await adapter.request({ id: 'open-ocd-split-nonzero', operationId: 'op-ocd-split-nonzero', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.cpu1Examination, 'failed');
+  assert.equal(opened.value.dualCoreClaim, false);
+  assert.equal('cpu1NotStartedHint' in opened.value, false, '完整值 00000001 非零，不得在首块 0000 处误锁存');
+  assert.equal(adapter.diagnostics().evidence.cpu1OcdIdZero, false);
+  await adapter.close();
+});
+
+test('item 227 复审：OCD_ID 字段分块为 0000+0000（全零）时附 cpu1NotStartedHint', async () => {
+  const adapter = adapterFor('cpu1-ocd-id-split', {
+    connectionLogSettleMs: 100,
+    env: { FAKE_OCD_ID_VALUE: '00000000' },
+  });
+  const opened = await adapter.request({ id: 'open-ocd-split-zero', operationId: 'op-ocd-split-zero', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.cpu1Examination, 'failed');
+  assert.equal(opened.value.dualCoreClaim, false);
+  assert.deepEqual(opened.value.cpu1NotStartedHint, {
+    reason: 'cpu1-ocd-id-zero',
+    message: '固件可能未启动 CPU1，CPU0 调试不受影响',
+  });
+  assert.equal(adapter.diagnostics().evidence.cpu1OcdIdZero, true);
+  await adapter.close();
+});
+
+test('item 227 复审：单块非零 OCD_ID 不附 cpu1NotStartedHint', async () => {
+  const adapter = adapterFor('cpu1-ocd-id-single-nonzero', { connectionLogSettleMs: 100 });
+  const opened = await adapter.request({ id: 'open-ocd-single-nonzero', operationId: 'op-ocd-single-nonzero', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.cpu1Examination, 'failed');
+  assert.equal(opened.value.dualCoreClaim, false);
+  assert.equal('cpu1NotStartedHint' in opened.value, false);
+  assert.equal(adapter.diagnostics().evidence.cpu1OcdIdZero, false);
+  await adapter.close();
+});
+
 test('D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功', async () => {
   const adapter = adapterFor('late-halt', { requestTimeoutMs: 80, env: { FAKE_LATE_MS: '500' } });
   const opened = await adapter.request({ id: 'open-late', operationId: 'op-late-open', method: 'open' });

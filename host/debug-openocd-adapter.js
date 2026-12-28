@@ -711,7 +711,9 @@ export function createOpenOcdAdapter({
       if (/\[esp32s3\.cpu1\] Examination succeed/.test(text)) evidence.cpu1Examination = 'succeeded';
       else if (/\[esp32s3\.cpu1\] (?:Examination failed|Unexpected OCD_ID)/.test(text)) evidence.cpu1Examination = 'failed';
     }
-    if (!evidence.cpu1OcdIdZero && /\[esp32s3\.cpu1\] Unexpected OCD_ID\s*=\s*0+\b/.test(text)) {
+    // 必须看到完整字段的终止符（空白/逗号/分号）才判定零值：块尾的 0000 可能只是
+    // 00000001 的前半段，不能把块尾当边界锁存。
+    if (!evidence.cpu1OcdIdZero && /\[esp32s3\.cpu1\] Unexpected OCD_ID[ \t]*=[ \t]*0+(?=[\s,;])/.test(text)) {
       evidence.cpu1OcdIdZero = true;
     }
     if (connectWindowOpen) {
