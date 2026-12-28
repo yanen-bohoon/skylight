@@ -12745,6 +12745,8 @@ mod p2_tests {
             accepted_operations_info("settled", Some(0), Some(true), Some(100.0), ""),
             accepted_operations_info("settled", Some(0), Some(true), None, "host-accepted-operation-ledger"),
             accepted_operations_info("settled", None, Some(true), Some(100.0), "host-accepted-operation-ledger"),
+            accepted_operations_info("settled", Some(0), None, Some(100.0), "host-accepted-operation-ledger"),
+            accepted_operations_info("unknown", Some(1), None, Some(100.0), "host-accepted-operation-ledger"),
         ] {
             rt.update(|s, _| {
                 let debug = s.host_sessions[0].debug.as_mut().unwrap();

@@ -1146,6 +1146,8 @@ function sessionTakeoverTarget(ctx, sessionId, extra = {}) {
 }
 
 const TAKEOVER_CONFLICT_ERROR = Symbol('takeover-conflict');
+// Shared with serial-transport.js / serial-session.js: real driver write-completion evidence.
+const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
 
 function findAgentTakeoverConflict(ctx, target) {
   if (ctx?.capabilities?.humanTerminalInput === true) return null;
@@ -1185,13 +1187,13 @@ function beginAcceptedOperation(ctx, target, meta = {}) {
   if (debugTools === null || debugTools === undefined
     || typeof debugTools?.trackAcceptedOperation !== 'function') return null;
   try {
-    const finish = debugTools.trackAcceptedOperation(target, {
+    const operation = debugTools.trackAcceptedOperation(target, {
       action: ctx?.action ?? meta.action ?? null,
       kind: meta.kind ?? ctx?.action ?? 'operation',
       sessionId: meta.sessionId ?? target?.sessionId ?? null,
       ...meta.startedAt === undefined ? {} : { startedAt: meta.startedAt },
     });
-    return typeof finish === 'function' ? finish : null;
+    return operation !== null && typeof operation === 'object' ? operation : null;
   } catch {
     return null;
   }
@@ -1498,7 +1500,7 @@ async function runSerialWrite(ctx) {
     return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'serial' });
   }
   const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
-  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SERIAL[1], sessionId });
+  const operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SERIAL[1], sessionId });
   try {
     // TX 来源只认验证后的调用身份/能力（root shell 才是 human）；请求体自报的
     // source/actor/client.kind 一律不参与判定，既不能把 Agent 写标成 human，也不能反向伪造。
@@ -1508,18 +1510,39 @@ async function runSerialWrite(ctx) {
       source,
       ...beforeSubmit === null ? {} : { beforeSubmit },
     });
-    if (result === false) return notFound(sessionId);
+    if (result === false) {
+      operation?.abandon();
+      return notFound(sessionId);
+    }
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
     // §6：agent 发起的串口写入成功后落一行主机级审计（数据本身不进文件）。
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'serial' });
+    if (operation !== null) {
+      const completion = typeof result === 'object' && result !== null
+        ? result[SERIAL_WRITE_COMPLETION]
+        : undefined;
+      if (completion !== undefined && completion !== null && typeof completion.then === 'function') {
+        // 生产 SerialPortTransport 在驱动写回调前就返回：保持未结算，等真实回调确认。
+        operation.trackCompletion(completion);
+      } else {
+        // 其它 transport 只有在自己的 write Promise 完成时才返回，即可信传输确认。
+        operation.settle('transport-confirmed');
+      }
+    }
     return ok({ sessionId, bytesWritten });
   } catch (error) {
     if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      operation?.abandon();
       return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'serial' });
     }
+    operation?.fail(
+      typeof error?.code === 'string' && error.code !== '' ? error.code : 'session/write-failed',
+      'local-request',
+    );
     return serviceFailure(error, 'session/write-failed');
   } finally {
-    if (finishOperation !== null) finishOperation();
+    // 兜底：任何意外路径都不得把未结算操作留在 active 相位；已交接完成证据的不覆盖。
+    if (operation?.isActive?.()) operation.fail('session/write-interrupted', 'local-request');
   }
 }
 
@@ -1990,7 +2013,7 @@ async function runSerialFlash(ctx) {
   const flashAction = ctx.params?.action;
   const flashMutating = ctx.params?.dryRun !== true
     && (flashAction === 'flash' || flashAction === 'erase' || flashAction === 'reset' || flashAction === 'probe');
-  let finishFlashOperation = null;
+  let flashOperation = null;
   if (flashMutating) {
     const targetSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
     const flashTarget = sessionTakeoverTarget(ctx, targetSessionId, {
@@ -2005,12 +2028,13 @@ async function runSerialFlash(ctx) {
       });
       return withFlashStage(blocked, flashAction);
     }
-    finishFlashOperation = beginAcceptedOperation(ctx, flashTarget, {
+    flashOperation = beginAcceptedOperation(ctx, flashTarget, {
       kind: ACTION_NAMES.SERIAL[4],
       sessionId: targetSessionId !== '' ? targetSessionId : null,
     });
   }
   let result;
+  let flashError = null;
   try {
     // 作用域字段（projectKey/scope/agent）与授权引用只用于授权与提示，绝不作为烧录参数下传；
     // 工具层显式拒绝任何 scope 字段，避免调用方伪造或误传。
@@ -2044,11 +2068,25 @@ async function runSerialFlash(ctx) {
     });
     result = await tool.execute(flashParams, execContext);
   } catch (error) {
+    flashError = error;
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
     throw error;
   } finally {
-    if (finishFlashOperation !== null) finishFlashOperation();
+    if (flashOperation !== null) {
+      if (flashError !== null) {
+        flashOperation.fail('flash-outcome-unverified', 'device-unverified');
+      } else if (result?.executed !== true) {
+        flashOperation.abandon();
+      } else if (result?.outcome === 'succeeded') {
+        flashOperation.settle('device-executed');
+      } else {
+        const reason = typeof result?.outcome === 'string' && result.outcome !== ''
+          ? `flash-${result.outcome}`
+          : 'flash-outcome-unverified';
+        flashOperation.fail(reason, 'device-unverified');
+      }
+    }
   }
   await recordFlashAudit(ctx, result, result?.sessionId);
   return withFlashStage(result, ctx.params?.action);
@@ -2336,7 +2374,7 @@ async function runSshWrite(ctx) {
   }
   const bytes = writeBytes(ctx.params);
   const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
-  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[1], sessionId });
+  const operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[1], sessionId });
   try {
     let result;
     if (ctx.capabilities?.humanTerminalInput === true) {
@@ -2353,20 +2391,30 @@ async function runSshWrite(ctx) {
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : bytes.length;
     // §6：agent 写入成功落一行；守卫命中在上面已由 `recordGuardBlock` 记过，两行不叠加。
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
+    // SSH PTY 的 stream.write 回调只证明本地流接受了字节，不代表远端命令已结束；
+    // 没有远端执行完成证据时保留未证实，绝不报静稳。
+    operation?.unconfirm('device-execution-unverified', 'local-stream-accepted');
     return ok({ bytesWritten });
   } catch (error) {
     if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      operation?.abandon();
       return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'ssh' });
     }
     // 守卫命中：码与 details 原样透出（§4.6 M2），并补一行主机级审计（§6 守卫行）。
     // 判命令仍是会话 + `ssh-command-guard.js` 的事，这里只记它已经给出的结论。
     if (error?.code === GUARD_BLOCKED_CODE) {
+      operation?.abandon();
       await recordGuardBlock(ctx, {
         action: ctx.action,
         sessionId,
         rule: error.details?.rule,
         command: error.details?.command,
       });
+    } else {
+      operation?.fail(
+        typeof error?.code === 'string' && error.code !== '' ? error.code : 'ssh/terminal-write-failed',
+        'local-stream-accepted',
+      );
     }
     // terminal/*（仲裁的 busy、守卫的 command-blocked）整族透传（§4.6 M2），
     // ssh/session 两族本来就在默认前缀清单里；守卫的 details（规则、提示）原样带出，
@@ -2377,7 +2425,7 @@ async function runSshWrite(ctx) {
       error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
     );
   } finally {
-    if (finishOperation !== null) finishOperation();
+    if (operation?.isActive?.()) operation.fail('ssh/terminal-write-interrupted', 'local-stream-accepted');
   }
 }
 
@@ -2399,7 +2447,7 @@ async function runSshExec(ctx) {
   // 游标是单调序号，不是 `getBlockedNotices()` 的长度：环满 20 条后长度不再增长。
   const noticesBefore = guardNoticeMark(session);
   const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
-  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[2], sessionId });
+  const operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[2], sessionId });
   try {
     const outcome = await execCommand({
       session,
@@ -2412,6 +2460,13 @@ async function runSshExec(ctx) {
       signal: ctx.signal,
       ...beforeSubmit === null ? {} : { beforeSubmit },
     });
+    if (operation !== null) {
+      if (outcome.completion === 'sentinel' || outcome.completion === 'shell-integration' || outcome.completion === 'prompt') {
+        operation.settle('device-executed');
+      } else {
+        operation.unconfirm('exec-completion-unverified', 'local-stream-accepted');
+      }
+    }
     const screen = snapshotPayload(session, outcome.screen, { maxChars });
     // §6：agent 的 exec 成功落一行（命令全文不进文件——`details` 留空）。
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
@@ -2427,23 +2482,30 @@ async function runSshExec(ctx) {
     });
   } catch (error) {
     if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      operation?.abandon();
       return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'ssh' });
     }
     // 守卫命中会把这次写折成“取消”，所以「被拦」只能从会话记下的那条结论读出来。
     const blocked = guardBlockAfter(session, noticesBefore);
     if (blocked !== null) {
+      operation?.abandon();
       await recordGuardBlock(ctx, { action: ctx.action, sessionId, rule: blocked, command });
       return failure(GUARD_BLOCKED_CODE, `Blocked by ${blocked.id}: ${blocked.title}`, {
         details: { rule: blocked, command, hint: GUARD_HINT },
       });
     }
+    // 超时/取消/断链/写入失败：命令可能已经提交并在远端继续执行，不得销账报静稳。
+    operation?.fail(
+      typeof error?.code === 'string' && error.code !== '' ? error.code : 'ssh/exec-unconfirmed',
+      'local-stream-accepted',
+    );
     return failure(
       serviceErrorCode(error, 'ssh/exec-failed'),
       operationErrorMessage(error),
       error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
     );
   } finally {
-    if (finishOperation !== null) finishOperation();
+    if (operation?.isActive?.()) operation.fail('ssh/exec-interrupted', 'local-stream-accepted');
   }
 }
 
@@ -2532,7 +2594,7 @@ async function runSshInterrupt(ctx) {
   }
   const agentSide = ctx.capabilities?.humanTerminalInput !== true;
   const beforeSubmit = agentSide ? makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId)) : null;
-  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[6], sessionId });
+  const operation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[6], sessionId });
   try {
     await session.write(Buffer.from([0x03]), {
       ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
@@ -2541,18 +2603,25 @@ async function runSshInterrupt(ctx) {
       control: true,
       ...beforeSubmit === null ? {} : { beforeSubmit },
     });
+    // Ctrl+C 的本地流写入成功不等于远端命令已经结束；保留未证实。
+    operation?.unconfirm('device-execution-unverified', 'local-stream-accepted');
     return ok({ ctrlC: true });
   } catch (error) {
     if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      operation?.abandon();
       return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'ssh' });
     }
+    operation?.fail(
+      typeof error?.code === 'string' && error.code !== '' ? error.code : 'ssh/interrupt-failed',
+      'local-stream-accepted',
+    );
     return failure(
       serviceErrorCode(error, 'ssh/interrupt-failed'),
       operationErrorMessage(error),
       error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
     );
   } finally {
-    if (finishOperation !== null) finishOperation();
+    if (operation?.isActive?.()) operation.fail('ssh/interrupt-interrupted', 'local-stream-accepted');
   }
 }
 

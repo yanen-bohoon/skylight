@@ -146,11 +146,11 @@ impl AcceptedOperationsInfo {
         self.state == "pending" || self.pending.is_some_and(|count| count > 0)
     }
 
-    /// 只有 Host 明确给出已结算且有可核验证据（零待办、观察时间、来源）时才为真。
+    /// 只有 Host 明确给出已结算且有可核验证据（settled:true、零待办、观察时间、来源）时才为真。
     pub fn is_verifiably_settled(&self) -> bool {
         self.state == "settled"
             && self.pending == Some(0)
-            && self.settled != Some(false)
+            && self.settled == Some(true)
             && self.observed_at.is_some_and(|value| value.is_finite() && value > 0.0)
             && !self.source.trim().is_empty()
     }
@@ -216,6 +216,11 @@ impl DebugSessionInfo {
             return AcceptedOperationsVerdict::Unknown;
         };
         let operations = &takeover.accepted_operations;
+        // 未知/未证实（例如本地请求已返回但传输或远端执行尚未确认）优先按未知处理，
+        // 即使 Host 同时报告了未结算计数，也不能降级成“进行中”或静稳。
+        if operations.state == "unknown" {
+            return AcceptedOperationsVerdict::Unknown;
+        }
         if operations.is_pending() {
             return AcceptedOperationsVerdict::Pending;
         }
@@ -6104,6 +6109,11 @@ mod r1_review_fixes {
             r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":0,"source":"host-accepted-operation-ledger"}"#,
             r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"source":"host-accepted-operation-ledger"}"#,
             r#""acceptedOperations":{"state":"settled","settled":true,"pending":null,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            // P2：settled 缺失或为 null 时即使其余字段齐全也不得判静稳。
+            r#""acceptedOperations":{"state":"settled","pending":0,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            r#""acceptedOperations":{"state":"settled","settled":null,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            // 未证实状态即使带未结算计数，也按未知处理而不是静稳/进行中。
+            r#""acceptedOperations":{"state":"unknown","settled":null,"pending":1,"observedAt":100,"source":"host-accepted-operation-ledger","reason":"transport-confirmation-pending"}"#,
             r#""acceptedOperations":"settled""#,
         ] {
             let obs = accepted_operations_observation(extra, "online", false, false);

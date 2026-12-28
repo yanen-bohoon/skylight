@@ -2236,7 +2236,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       generation: current.generation,
       takeover: current.takeover?.active === true ? current.takeover.generation : null,
       takeoverSettled: current.takeover?.settled ?? null,
+      takeoverOperationsState: current.takeover?.acceptedOperations?.state ?? null,
       takeoverPendingOperations: current.takeover?.acceptedOperations?.pending ?? null,
+      takeoverOperationsReason: current.takeover?.acceptedOperations?.reason ?? null,
     });
   }
 
@@ -9840,11 +9842,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     try {
       const raw = isPlainObject(target) ? target : {};
       const keys = takeoverKeysOfTarget(raw);
-      if (keys.physical.size === 0 && keys.sessionIds.size === 0) return () => {};
+      if (keys.physical.size === 0 && keys.sessionIds.size === 0) return null;
       const id = ++acceptedOperationSequence;
       const projectKey = textOf(raw.projectKey)
         ?? (raw.scope?.level === 'project' ? textOf(raw.scope.projectKey) : null);
-      acceptedOperations.set(id, {
+      const entry = {
         id,
         kind: textOf(meta.kind) ?? textOf(meta.action) ?? 'operation',
         action: textOf(meta.action) ?? null,
@@ -9853,16 +9855,87 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         startedAt: Number.isFinite(meta.startedAt) ? meta.startedAt : now(),
         physical: keys.physical,
         sessionIds: keys.sessionIds,
-      });
-      let settled = false;
-      return () => {
-        if (settled) return;
-        settled = true;
-        acceptedOperations.delete(id);
+        phase: 'active',
+        evidence: 'accepted',
+        reason: null,
+        updatedAt: now(),
       };
+      acceptedOperations.set(id, entry);
+      if (acceptedOperations.size > 1024) {
+        const oldest = acceptedOperations.keys().next().value;
+        if (oldest !== undefined && oldest !== id) acceptedOperations.delete(oldest);
+      }
+      let finalized = false;
+      const finalize = (phase, evidence, reason) => {
+        if (finalized) return;
+        finalized = true;
+        if (phase === 'settled') {
+          acceptedOperations.delete(id);
+          return;
+        }
+        entry.phase = phase;
+        entry.evidence = typeof evidence === 'string' && evidence !== '' ? evidence : 'unverified';
+        entry.reason = typeof reason === 'string' && reason !== '' ? reason : null;
+        entry.updatedAt = now();
+      };
+      const handle = {
+        /** 动作层是否仍处于在途（用于 finally 兜底，不覆盖已交接给完成证据的状态）。 */
+        isActive() {
+          return !finalized && entry.phase === 'active';
+        },
+        /** 全部结算且有真实完成证据：销账。 */
+        settle(evidence = 'device-executed') {
+          finalize('settled', evidence, null);
+        },
+        /** 尚未提交任何字节（排队被拒/守卫命中/未执行）：不留待结算记录。 */
+        abandon() {
+          finalize('settled', 'not-submitted', null);
+        },
+        /** 本地请求已返回，但缺少传输或设备执行完成确认：保留为未证实（未知），不得冒充静稳。 */
+        unconfirm(reason = 'completion-unverified', evidence = 'local-request') {
+          finalize('unconfirmed', evidence, reason);
+        },
+        /** 已提交后失败/超时/取消：保留失败证据，避免下一次观测误报静稳。 */
+        fail(reason = 'operation-failed', evidence = 'local-request') {
+          finalize('failed', evidence, reason);
+        },
+        /** 操作仍在途，但本地请求已返回且等待真实传输回调确认。 */
+        awaitingCompletion(reason = 'transport-confirmation-pending') {
+          if (finalized) return;
+          entry.phase = 'awaiting-transport';
+          entry.evidence = 'local-request';
+          entry.reason = reason;
+          entry.updatedAt = now();
+        },
+        /** 绑定真实传输完成 Promise：成功才销账，失败保留未结算证据。 */
+        trackCompletion(completion, { evidence = 'transport-confirmed' } = {}) {
+          if (completion === null || completion === undefined || typeof completion.then !== 'function') {
+            finalize('settled', evidence, null);
+            return;
+          }
+          handle.awaitingCompletion();
+          completion.then((outcome) => {
+            if (outcome?.ok === true) {
+              finalize('settled', evidence, null);
+              return;
+            }
+            const code = typeof outcome?.error?.code === 'string' && outcome.error.code !== ''
+              ? outcome.error.code
+              : 'transport-write-failed';
+            finalize('failed', 'transport-failed', code);
+          }, (error) => {
+            finalize(
+              'failed',
+              'transport-failed',
+              typeof error?.code === 'string' && error.code !== '' ? error.code : 'transport-write-failed',
+            );
+          });
+        },
+      };
+      return handle;
     } catch {
       // 记账失败不能反噬业务动作；此时观测会按 ledger-read-failed 报 unknown，不冒充静稳。
-      return () => {};
+      return null;
     }
   }
 
@@ -9899,6 +9972,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           action: operation.action,
           sessionId: operation.sessionId,
           startedAt: Number.isFinite(operation.startedAt) ? operation.startedAt : null,
+          phase: operation.phase ?? 'active',
+          evidence: operation.evidence ?? 'accepted',
+          reason: operation.reason ?? null,
         }));
       }
     } catch {
@@ -9914,14 +9990,27 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const pending = unsettled.length;
     if (pending > 0) {
+      const active = unsettled.some((operation) => operation.phase === 'active');
+      if (active) {
+        return Object.freeze({
+          state: 'pending',
+          settled: false,
+          pending,
+          unsettled: Object.freeze(unsettled),
+          observedAt,
+          source: ACCEPTED_OPERATION_SOURCE,
+          reason: null,
+        });
+      }
+      const unconfirmed = unsettled.find((operation) => operation.reason !== null);
       return Object.freeze({
-        state: 'pending',
-        settled: false,
+        state: 'unknown',
+        settled: null,
         pending,
         unsettled: Object.freeze(unsettled),
         observedAt,
         source: ACCEPTED_OPERATION_SOURCE,
-        reason: null,
+        reason: unconfirmed?.reason ?? 'completion-unverified',
       });
     }
     if (freshness.fresh === true && observedAt !== null) {
