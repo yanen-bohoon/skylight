@@ -527,7 +527,36 @@ function ghCommandFailure(detail, { exitStatus = 1, stdout = '' } = {}) {
   });
 }
 
-test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job（默认执行器同型异常）', (t) => {
+test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job', (t) => {
+  const source = createGitRepo(t);
+  const outDir = path.join(tempDir(t, 'fetch-release-missing-artifact-'), 'download');
+  assert.throws(
+    () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir,
+      runGh: (args) => {
+        if (args[0] === 'run' && args[1] === 'list') {
+          return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
+        }
+        throw new Error('gh run download 失败 (exit 1): no valid artifacts found to download');
+      },
+      runValidator: () => {
+        throw new Error('validator must not run when artifact is missing');
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING');
+      assert.match(error.message, /rune-windows-release/);
+      assert.match(error.message, /重跑/);
+      assert.equal(error.details.attempt, 2);
+      assert.equal(error.details.artifactName, 'skylight-windows-release-52228414005-2');
+      return true;
+    },
+  );
+});
+
+test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：明确缺件仍归类 RELEASE_JOB_ARTIFACT_MISSING 并保留退出码与原始诊断（旧红新绿）', (t) => {
   const artifactsMissing = [
     'no valid artifacts found to download',
     'no valid artifacts found',
