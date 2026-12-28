@@ -27,6 +27,11 @@ import { dirname, resolve } from 'node:path';
 import { createProcessTreeTracker } from './debug-process-tree.js';
 import { createBoundedText } from './flash-tool.js';
 import {
+  formatOffsetHex,
+  parseOffsetValue,
+  parseSizeValue,
+} from './firmware-image.js';
+import {
   cancelledResult,
   deadlineExceededResult,
   failure,
@@ -47,6 +52,107 @@ export const DEBUG_OPENOCD_CONNECT_TIMEOUT_MS = 3_000;
 export const DEBUG_OPENOCD_CONNECTION_LOG_SETTLE_MS = 500;
 export const DEBUG_OPENOCD_CLOSE_GRACE_MS = 1_000;
 export const DEBUG_OPENOCD_KILL_WAIT_MS = 1_500;
+export const DEBUG_OPENOCD_FLASH_TIMEOUT_MS = 120_000;
+export const DEBUG_OPENOCD_FLASH_PATH_MAX_CHARS = 4096;
+export const DEBUG_OPENOCD_PROFILE_ESP32_JTAG = 'esp32-jtag';
+export const DEBUG_OPENOCD_PROFILE_SWD = 'swd';
+export const DEBUG_OPENOCD_SWD_TRANSPORT = 'swd';
+export const DEBUG_OPENOCD_SWD_INTERFACE_CONFIG = 'interface/cmsis-dap.cfg';
+export const DEBUG_OPENOCD_SWD_TARGET_CONFIG = 'target/stm32f4x.cfg';
+export const DEBUG_OPENOCD_SWD_TARGET_NAME = 'stm32f4x.cpu';
+export const DEBUG_OPENOCD_SWD_TARGET_CHIP = 'stm32f4x';
+export const DEBUG_OPENOCD_SWD_CHIP_ID_REGISTER = '0xe0042000';
+export const DEBUG_OPENOCD_SWD_CHIP_ID_MASK = 0xfff;
+// STM32F4 DBGMCU_IDCODE DEV_ID (bits 11:0) set from OpenOCD stm32f2x.c
+// (v0.12.0-esp32-20240318); STM32F2/F7 IDs (0x411/0x449/0x451/0x452) are excluded
+// because this profile identifies its target as stm32f4x.
+export const DEBUG_OPENOCD_SWD_CHIP_ID_IDS = Object.freeze({
+  '0x413': 'stm32f4x',
+  '0x419': 'stm32f4x',
+  '0x434': 'stm32f4x',
+  '0x423': 'stm32f4x',
+  '0x421': 'stm32f4x',
+  '0x431': 'stm32f4x',
+  '0x433': 'stm32f4x',
+  '0x441': 'stm32f4x',
+  '0x458': 'stm32f4x',
+  '0x463': 'stm32f4x',
+});
+export const DEBUG_OPENOCD_SWD_CHIP_IDENTITY = Object.freeze({
+  source: 'memory-register',
+  register: DEBUG_OPENOCD_SWD_CHIP_ID_REGISTER,
+  width: 32,
+  mask: '0xfff',
+  maskValue: DEBUG_OPENOCD_SWD_CHIP_ID_MASK,
+  ids: DEBUG_OPENOCD_SWD_CHIP_ID_IDS,
+});
+
+function parseHexWord(value, label) {
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new TypeError(`${label} must be a 32-bit unsigned integer`);
+    }
+    return value >>> 0;
+  }
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{1,8}$/.test(value.trim())) {
+    throw new TypeError(`${label} must be a 0x-prefixed 32-bit hex string or integer`);
+  }
+  return Number.parseInt(value.trim().slice(2), 16) >>> 0;
+}
+
+const canonicalHexId = (value) => `0x${(value >>> 0).toString(16)}`;
+const canonicalHexWord = (value) => `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
+
+/**
+ * 解析并校验 SWD 目标的硬件芯片标识描述；默认仅对 stm32f4x 提供 DBGMCU_IDCODE
+ * 期望表，其它自定义目标必须显式给出可核验的 register/mask/ids 映射。
+ */
+export function resolveOpenOcdChipIdentity({
+  chipIdentity = null,
+  profile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  targetChip = null,
+} = {}) {
+  if (profile !== DEBUG_OPENOCD_PROFILE_SWD) return null;
+  if (chipIdentity === null || chipIdentity === undefined) {
+    return typeof targetChip === 'string'
+      && targetChip.trim().toLowerCase() === DEBUG_OPENOCD_SWD_TARGET_CHIP
+      ? DEBUG_OPENOCD_SWD_CHIP_IDENTITY
+      : null;
+  }
+  if (typeof chipIdentity !== 'object' || Array.isArray(chipIdentity)) {
+    throw new TypeError('OpenOCD SWD chipIdentity must be an object or null');
+  }
+  const registerValue = parseHexWord(chipIdentity.register, 'OpenOCD SWD chipIdentity.register');
+  const maskValue = parseHexWord(chipIdentity.mask ?? '0xffffffff', 'OpenOCD SWD chipIdentity.mask');
+  if (maskValue === 0) throw new TypeError('OpenOCD SWD chipIdentity.mask must be non-zero');
+  if (chipIdentity.ids === null || typeof chipIdentity.ids !== 'object' || Array.isArray(chipIdentity.ids)) {
+    throw new TypeError('OpenOCD SWD chipIdentity.ids must map hardware device IDs to chip names');
+  }
+  const entries = Object.entries(chipIdentity.ids);
+  if (entries.length === 0) {
+    throw new TypeError('OpenOCD SWD chipIdentity.ids must not be empty');
+  }
+  const ids = {};
+  for (const [rawId, rawChip] of entries) {
+    if (typeof rawChip !== 'string' || rawChip.trim() === '') {
+      throw new TypeError('OpenOCD SWD chipIdentity.ids values must be non-empty chip names');
+    }
+    const idValue = parseHexWord(rawId, `OpenOCD SWD chipIdentity.ids key ${rawId}`);
+    const key = canonicalHexId(idValue);
+    if (Object.hasOwn(ids, key)) {
+      throw new TypeError(`OpenOCD SWD chipIdentity.ids duplicates hardware ID ${key}`);
+    }
+    ids[key] = rawChip.trim();
+  }
+  return Object.freeze({
+    source: 'memory-register',
+    register: canonicalHexWord(registerValue),
+    width: 32,
+    mask: canonicalHexId(maskValue),
+    maskValue,
+    ids: Object.freeze(ids),
+  });
+}
 
 /** Tcl RPC 的结果包一层 catch：错误和正常结果都以固定前缀回来，不靠猜。 */
 const TCL_OK = '##SKYLIGHT-OK:';
@@ -71,6 +177,10 @@ export function buildOpenOcdArgs({
   scriptsDir,
   boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
   adapterSerial = null,
+  profile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  transport = null,
+  interfaceConfig = null,
+  targetConfig = null,
 } = {}) {
   if (typeof scriptsDir !== 'string' || scriptsDir.trim() === '') {
     throw new TypeError('OpenOCD 适配器需要 scriptsDir');
@@ -78,12 +188,45 @@ export function buildOpenOcdArgs({
   if (adapterSerial !== null && (typeof adapterSerial !== 'string' || adapterSerial.trim() === '')) {
     throw new TypeError('OpenOCD adapterSerial 必须是非空字符串或 null');
   }
-  return [
+  if (profile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && profile !== DEBUG_OPENOCD_PROFILE_SWD) {
+    throw new TypeError(`OpenOCD profile must be ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG} or ${DEBUG_OPENOCD_PROFILE_SWD}`);
+  }
+  const serverArgs = [
     '-s', scriptsDir,
     '-c', 'gdb_port disabled',
     '-c', 'telnet_port disabled',
     '-c', 'tcl_port 0',
     '-c', 'bindto 127.0.0.1',
+  ];
+  if (profile === DEBUG_OPENOCD_PROFILE_SWD) {
+    if (transport !== null && transport !== DEBUG_OPENOCD_SWD_TRANSPORT) {
+      throw new TypeError(`OpenOCD SWD profile requires transport ${DEBUG_OPENOCD_SWD_TRANSPORT}`);
+    }
+    const resolvedInterface = typeof interfaceConfig === 'string' && interfaceConfig.trim() !== ''
+      ? interfaceConfig.trim()
+      : DEBUG_OPENOCD_SWD_INTERFACE_CONFIG;
+    const resolvedTarget = typeof targetConfig === 'string' && targetConfig.trim() !== ''
+      ? targetConfig.trim()
+      : DEBUG_OPENOCD_SWD_TARGET_CONFIG;
+    if (interfaceConfig !== null && (typeof interfaceConfig !== 'string' || interfaceConfig.trim() === '')) {
+      throw new TypeError('OpenOCD interfaceConfig must be a non-empty string or null');
+    }
+    if (targetConfig !== null && (typeof targetConfig !== 'string' || targetConfig.trim() === '')) {
+      throw new TypeError('OpenOCD targetConfig must be a non-empty string or null');
+    }
+    return [
+      ...serverArgs,
+      '-f', resolvedInterface,
+      ...adapterSerial === null ? [] : ['-c', `adapter serial ${adapterSerial.trim()}`],
+      '-c', `transport select ${DEBUG_OPENOCD_SWD_TRANSPORT}`,
+      '-f', resolvedTarget,
+    ];
+  }
+  if (typeof boardConfig !== 'string' || boardConfig.trim() === '') {
+    throw new TypeError('OpenOCD boardConfig must be a non-empty string');
+  }
+  return [
+    ...serverArgs,
     ...adapterSerial === null ? [] : ['-c', `adapter serial ${adapterSerial.trim()}`],
     '-f', boardConfig,
   ];
@@ -94,8 +237,208 @@ export function openOcdScriptsDirFor(command) {
   return resolve(dirname(command), '..', 'share', 'openocd', 'scripts');
 }
 
+function assertTclWordText(value, label) {
+  if (typeof value !== 'string') throw new TypeError(`${label} must be a string`);
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x1a || code < 0x20 || code === 0x7f) {
+      throw new TypeError(`${label} must not contain control characters`);
+    }
+  }
+  return value;
+}
+
+/**
+ * 把单个路径/参数编码成 Tcl 双引号词，转义反斜杠、双引号、$ 与方括号，
+ * 并拒绝控制字符（含 Tcl 帧分隔符 0x1A），避免命令注入或分帧破坏。
+ */
+export function quoteOpenOcdTclWord(value) {
+  const text = assertTclWordText(value, 'Tcl word');
+  return `"${text.replace(/[\\"$[\]]/g, (char) => `\\${char}`)}"`;
+}
+
+function validateFlashImagePath(imagePath) {
+  if (typeof imagePath !== 'string' || imagePath.trim() === '') {
+    throw new TypeError('OpenOCD flash imagePath must be a non-empty string');
+  }
+  const pathText = assertTclWordText(imagePath.trim(), 'OpenOCD flash imagePath');
+  if (pathText.length > DEBUG_OPENOCD_FLASH_PATH_MAX_CHARS) {
+    throw new TypeError('OpenOCD flash imagePath is too long');
+  }
+  return pathText;
+}
+
+/**
+ * OpenOCD/ESP32 官方 esp_common.cfg `program_esp <filename> [args]` 命令构造。
+ * 只有字面 `verify` 选项启用校验；关闭时必须省略该选项，绝不能传 1/0
+ * （官方 foreach 会把非选项词当作 address 覆盖目标偏移）。
+ */
+export function buildOpenOcdFlashProgramCommand({ imagePath, offset, verify = true } = {}) {
+  const pathText = validateFlashImagePath(imagePath);
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    throw new TypeError('OpenOCD flash offset must be a non-negative hex or decimal offset');
+  }
+  if (typeof verify !== 'boolean') throw new TypeError('OpenOCD flash verify must be a boolean');
+  const offsetHex = formatOffsetHex(parsedOffset);
+  return {
+    command: `program_esp ${quoteOpenOcdTclWord(pathText)} ${offsetHex}${verify ? ' verify' : ''}`,
+    offsetHex,
+    verify,
+  };
+}
+
+/** OpenOCD 通用 SWD 目标：`flash write_image erase <file> <offset> bin`。 */
+export function buildOpenOcdSwdWriteCommand({ imagePath, offset } = {}) {
+  const pathText = validateFlashImagePath(imagePath);
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    throw new TypeError('OpenOCD flash offset must be a non-negative hex or decimal offset');
+  }
+  const offsetHex = formatOffsetHex(parsedOffset);
+  return {
+    command: `flash write_image erase ${quoteOpenOcdTclWord(pathText)} ${offsetHex} bin`,
+    offsetHex,
+  };
+}
+
+/** OpenOCD 通用 SWD 目标：`flash verify_image <file> <offset> bin`。 */
+export function buildOpenOcdSwdVerifyCommand({ imagePath, offset } = {}) {
+  const pathText = validateFlashImagePath(imagePath);
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    throw new TypeError('OpenOCD flash offset must be a non-negative hex or decimal offset');
+  }
+  const offsetHex = formatOffsetHex(parsedOffset);
+  return {
+    command: `flash verify_image ${quoteOpenOcdTclWord(pathText)} ${offsetHex} bin`,
+    offsetHex,
+  };
+}
+
+/** OpenOCD `flash erase_address <address> <length>` 命令构造（显式范围，不猜整片）。 */
+export function buildOpenOcdFlashEraseCommand({ offset, size } = {}) {
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    throw new TypeError('OpenOCD erase offset must be a non-negative hex or decimal offset');
+  }
+  const parsedSize = parseSizeValue(size);
+  if (parsedSize === null || parsedSize <= 0) {
+    throw new TypeError('OpenOCD erase size must be a positive size');
+  }
+  const offsetHex = formatOffsetHex(parsedOffset);
+  const sizeHex = formatOffsetHex(parsedSize);
+  return {
+    command: `flash erase_address ${offsetHex} ${sizeHex}`,
+    offsetHex,
+    sizeHex,
+    size: parsedSize,
+  };
+}
+
 function macMatchOf(text) {
   return /esp_usb_jtag: serial \(([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})\)/.exec(text)?.[1] ?? null;
+}
+
+function swdSerialMatchOf(text) {
+  const match = /CMSIS-DAP: Serial#\s*=\s*([^\s,]+)/.exec(text)
+    ?? /Using CMSIS-DAPv2 interface[^\n]*serial=([^\s,]+)/.exec(text)
+    ?? /CMSIS-DAP[^\n]*serial[=:]\s*([^\s,]+)/i.exec(text);
+  return match?.[1]?.trim() || null;
+}
+
+function swdDpidrMatchOf(text) {
+  const match = /SWD DPIDR\s+(0x[0-9A-Fa-f]+)/.exec(text);
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
+/** 解析 `dap info` 的 AP/ROM table 输出；只有可识别的结构证据才算确认。 */
+function parseDapInfoOutput(raw) {
+  const text = String(raw ?? '');
+  const apId = /AP ID register\s+(0x[0-9a-fA-F]+)/i.exec(text)?.[1]?.toLowerCase() ?? null;
+  const memApBase = /MEM-AP BASE\s+(0x[0-9a-fA-F]+)/i.exec(text)?.[1]?.toLowerCase() ?? null;
+  const components = [...text.matchAll(/Component base address\s+(0x[0-9a-fA-F]+)/gi)]
+    .map((match) => match[1].toLowerCase());
+  const romTable = /Valid ROM table present|ROM table/i.test(text);
+  return {
+    apId,
+    memApBase,
+    romTable,
+    components,
+    recognized: apId !== null || memApBase !== null || components.length > 0 || /Type is MEM-AP/i.test(text),
+  };
+}
+
+/**
+ * 用实际读到的芯片标识寄存器值（不是构造配置）映射出观测芯片；证据缺失/畸形为
+ * 未确认，未命中期望表为器件不符。两者都在任何写/擦/复位命令前拒绝。
+ */
+function parseSwdChipIdentity(raw, spec, { expectedChip }) {
+  const text = String(raw ?? '').trim();
+  if (text === '') {
+    return {
+      ok: false,
+      failure: failure('device/unverified', 'OpenOCD 未返回 SWD 芯片标识，无法确认目标器件', {
+        details: {
+          reason: 'chip-identity-missing',
+          source: spec.source,
+          register: spec.register,
+          mask: spec.mask,
+          expectedChip,
+        },
+      }),
+    };
+  }
+  const tokens = [...text.matchAll(/0x[0-9a-fA-F]+/g)];
+  const compact = /^[{}0-9a-fA-Fx\s]+$/i.test(text);
+  if (tokens.length !== 1 || !compact || tokens[0][0].length > 10) {
+    return {
+      ok: false,
+      failure: failure('device/unverified', 'OpenOCD 返回的 SWD 芯片标识畸形，无法确认目标器件', {
+        details: {
+          reason: 'chip-identity-malformed',
+          source: spec.source,
+          register: spec.register,
+          mask: spec.mask,
+          expectedChip,
+          raw: text.slice(0, 128),
+        },
+      }),
+    };
+  }
+  const rawValue = Number.parseInt(tokens[0][0].slice(2), 16) >>> 0;
+  const deviceIdValue = (rawValue & spec.maskValue) >>> 0;
+  const deviceId = canonicalHexId(deviceIdValue);
+  const chip = spec.ids[deviceId] ?? null;
+  if (chip === null) {
+    return {
+      ok: false,
+      failure: failure('device/target-absent', `SWD 硬件芯片标识 ${deviceId} 与配置目标 ${expectedChip} 不符`, {
+        details: {
+          reason: 'chip-identity-mismatch',
+          source: spec.source,
+          register: spec.register,
+          mask: spec.mask,
+          expectedChip,
+          expectedDeviceIds: Object.keys(spec.ids),
+          observedDeviceId: deviceId,
+          rawIdcode: canonicalHexWord(rawValue),
+        },
+      }),
+    };
+  }
+  return {
+    ok: true,
+    value: Object.freeze({
+      source: spec.source,
+      register: spec.register,
+      width: 32,
+      mask: spec.mask,
+      rawValue: canonicalHexWord(rawValue),
+      deviceId,
+      chip,
+    }),
+  };
 }
 
 function classifyStartupFailure(text, exitCode) {
@@ -105,7 +448,7 @@ function classifyStartupFailure(text, exitCode) {
     });
   }
   if (/no device found|unable to open.*(?:device|libusb)|LIBUSB_ERROR|Failed to open.*device|no matching device/i.test(text)) {
-    return failure('device/unsupported', 'OpenOCD 没有找到可用的 USB JTAG 设备', {
+    return failure('device/unsupported', 'OpenOCD 没有找到可用的调试探针设备', {
       details: { reason: 'probe-not-found', exitCode },
     });
   }
@@ -158,15 +501,17 @@ function parseTargetsOutput(raw) {
   const text = String(raw ?? '');
   const names = [];
   const states = {};
+  const types = {};
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*(\d+)\*?\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*$/.exec(line);
     if (match === null) continue;
     names.push(match[2]);
+    types[match[2]] = match[3];
     states[match[2]] = parseTargetState(match[6]);
   }
-  if (names.length > 0) return { names, states };
+  if (names.length > 0) return { names, states, types };
   const bare = text.trim().split(/\s+/).filter(Boolean);
-  return { names: bare, states };
+  return { names: bare, states, types };
 }
 
 /** `read_memory <addr> 32 <count>` 的回包按 0x 词法拆；长度不合约按畸形处理。 */
@@ -253,6 +598,13 @@ export function createOpenOcdAdapter({
   expectedVersion = DEBUG_OPENOCD_EXPECTED_VERSION,
   expectedSerial = null,
   adapterSerial = expectedSerial,
+  profile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  transport = null,
+  interfaceConfig = null,
+  targetConfig = null,
+  targetName = DEBUG_OPENOCD_SWD_TARGET_NAME,
+  targetChip = DEBUG_OPENOCD_SWD_TARGET_CHIP,
+  chipIdentity = null,
   processTreeFactory = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
@@ -269,11 +621,36 @@ export function createOpenOcdAdapter({
   if (adapterSerial !== null && (typeof adapterSerial !== 'string' || adapterSerial.trim() === '')) {
     throw new TypeError('OpenOCD adapterSerial 必须是非空字符串或 null');
   }
+  if (profile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG && profile !== DEBUG_OPENOCD_PROFILE_SWD) {
+    throw new TypeError(`OpenOCD profile must be ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG} or ${DEBUG_OPENOCD_PROFILE_SWD}`);
+  }
+  const isSwdProfile = profile === DEBUG_OPENOCD_PROFILE_SWD;
+  if (isSwdProfile && (typeof targetName !== 'string' || targetName.trim() === '')) {
+    throw new TypeError('OpenOCD SWD profile requires a non-empty targetName');
+  }
+  if (isSwdProfile && (typeof targetChip !== 'string' || targetChip.trim() === '')) {
+    throw new TypeError('OpenOCD SWD profile requires a non-empty targetChip');
+  }
+  const activeTarget = isSwdProfile ? targetName.trim() : DEBUG_OPENOCD_CPU0;
+  const activeChip = isSwdProfile ? targetChip.trim() : 'esp32s3';
+  const resolvedChipIdentity = isSwdProfile
+    ? resolveOpenOcdChipIdentity({ chipIdentity, profile, targetChip: activeChip })
+    : null;
 
-  const args = [...prefixArgs, ...buildOpenOcdArgs({ scriptsDir, boardConfig, adapterSerial })];
+  const args = [...prefixArgs, ...buildOpenOcdArgs({
+    scriptsDir,
+    boardConfig,
+    adapterSerial,
+    profile,
+    transport,
+    interfaceConfig,
+    targetConfig,
+  })];
   let child = null;
   let startPromise = null;
   let startupTimer = null;
+  let startupSawOutput = false;
+  let startupPhaseSeq = 0;
   let exitInfo = null;
   let socket = null;
   let decoder = null;
@@ -300,6 +677,10 @@ export function createOpenOcdAdapter({
   const evidence = {
     toolVersion: null,
     serial: null,
+    dpidr: null,
+    swdTransport: null,
+    dapInfo: null,
+    chipIdentity: null,
     targets: [],
     cpu0Examined: false,
     cpu1Examination: 'not-observed',
@@ -518,6 +899,8 @@ export function createOpenOcdAdapter({
       evidence: {
         ...evidence,
         targets: [...evidence.targets],
+        dapInfo: evidence.dapInfo === null ? null : { ...evidence.dapInfo, components: [...evidence.dapInfo.components] },
+        chipIdentity: evidence.chipIdentity === null ? null : { ...evidence.chipIdentity },
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
       },
       counters: { ...counters },
@@ -703,7 +1086,8 @@ export function createOpenOcdAdapter({
       const version = /Open On-Chip Debugger ([^\s(]+)/.exec(text)?.[1] ?? null;
       if (version !== null) evidence.toolVersion = version;
     }
-    if (evidence.serial === null) evidence.serial = macMatchOf(text);
+    if (evidence.serial === null) evidence.serial = macMatchOf(text) ?? swdSerialMatchOf(text);
+    if (evidence.dpidr === null) evidence.dpidr = swdDpidrMatchOf(text);
     if (evidence.cpu0Examined !== true) {
       evidence.cpu0Examined = /\[esp32s3\.cpu0\] Examination succeed/.test(text);
     }
@@ -747,7 +1131,8 @@ export function createOpenOcdAdapter({
     if (evidence.toolVersion === null) {
       evidence.toolVersion = /Open On-Chip Debugger ([^\s(]+)/.exec(tail)?.[1] ?? null;
     }
-    if (evidence.serial === null) evidence.serial = macMatchOf(tail);
+    if (evidence.serial === null) evidence.serial = macMatchOf(tail) ?? swdSerialMatchOf(tail);
+    if (evidence.dpidr === null) evidence.dpidr = swdDpidrMatchOf(tail);
     if (evidence.cpu0Examined !== true) {
       evidence.cpu0Examined = /\[esp32s3\.cpu0\] Examination succeed/.test(tail);
     }
@@ -767,6 +1152,59 @@ export function createOpenOcdAdapter({
     resolveStart(result);
   }
 
+  function armStartupTimer(delayMs, stage) {
+    startupTimer = dropTimer(startupTimer);
+    startupPhaseSeq += 1;
+    const seq = startupPhaseSeq;
+    startupTimer = setTimer(() => onStartupTimeout(seq, stage, delayMs), delayMs);
+    timers += 1;
+  }
+
+  function onStartupTimeout(seq, stage, budgetMs) {
+    // 已清除/已切换到新阶段的旧计时器回调一律忽略，不得结算当前阶段。
+    if (seq !== startupPhaseSeq || startupTimer === null) return;
+    startupTimer = null;
+    timers -= 1;
+    // 期限到达时管道里可能已有尚未派发的输出（事件循环被占用时 timers 会先于 poll 运行）；
+    // 先让这一轮事件循环读走已到达的输出，首块输出到达会重新开启证据期限，再按最新证据判定。
+    setImmediate(() => {
+      if (startPromise === null || startPromise.resolve === null) return;
+      // 延后裁决期间阶段可能已切换（首块输出到达）：旧阶段的到期回调绝不能误结算新阶段。
+      if (seq !== startupPhaseSeq || startupTimer !== null) return;
+      // 端口/版本/串口都到齐但 examination 没到，才归 cpu0-not-examined；否则仍是端口超时。
+      // 诊断按实际触发的阶段报告生效预算（launch 为无输出兜底预算，evidence 为 startupTimeoutMs）。
+      let result;
+      if (tclPort === null) {
+        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
+          details: { reason: 'tcl-port-timeout', stage, timeoutMs: budgetMs },
+        });
+      } else if (evidence.serial === null) {
+        result = failure('device/outcome-unknown', isSwdProfile ? 'OpenOCD 未在期限内给出探针序列号' : 'OpenOCD 未在期限内给出设备 MAC', {
+          details: { reason: 'identity-missing', stage, timeoutMs: budgetMs, tclPort },
+        });
+      } else if (isSwdProfile && evidence.dpidr === null) {
+        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内给出 SWD DPIDR', {
+          details: { reason: 'swd-dpidr-missing', stage, timeoutMs: budgetMs, tclPort },
+        });
+      } else if (isSwdProfile) {
+        result = failure('device/target-absent', 'OpenOCD 未在期限内完成 SWD 目标识别', {
+          details: { reason: 'swd-target-not-ready', stage, timeoutMs: budgetMs, tclPort },
+        });
+      } else {
+        result = failure('device/target-absent', 'OpenOCD 未在期限内完成 CPU0 examination', {
+          details: {
+            reason: 'cpu0-not-examined',
+            stage,
+            timeoutMs: budgetMs,
+            tclPort,
+            cpu1: evidence.cpu1Examination,
+          },
+        });
+      }
+      finishStartup(result);
+    });
+  }
+
   function onOutput(chunk, tail) {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     tail.push(text);
@@ -775,6 +1213,12 @@ export function createOpenOcdAdapter({
     const scanText = scanCarry + text;
     scanCarry = scanText.slice(-4096);
     applyLogText(scanText);
+    if (startPromise !== null && startPromise.resolve !== null && !startupSawOutput) {
+      // 首块输出证明工具进程已真正开始运行：启动证据期限从此刻起算，
+      // 进程/运行时加载与调度耗时不再占用 OpenOCD 的启动证据预算。
+      startupSawOutput = true;
+      armStartupTimer(startupTimeoutMs, 'evidence');
+    }
     for (const notify of settleWatchers) notify();
     if (startPromise !== null && startPromise.resolve !== null
       && expectedSerial !== null && evidence.serial !== null
@@ -804,8 +1248,10 @@ export function createOpenOcdAdapter({
       }
     }
     // B1：真实 OpenOCD 的 Tcl 监听先于 init/examination；只看到端口和版本不能算启动完成。
-    if (tclPort !== null && evidence.toolVersion !== null
-      && evidence.serial !== null && evidence.cpu0Examined === true) {
+    // SWD profile 以探针序列号 + SWD DPIDR 作为启动身份证据（非 ESP examination）。
+    const startupIdentityReady = evidence.serial !== null
+      && (isSwdProfile ? evidence.dpidr !== null : evidence.cpu0Examined === true);
+    if (tclPort !== null && evidence.toolVersion !== null && startupIdentityReady) {
       finishStartup({
         ok: true,
         value: {
@@ -827,35 +1273,13 @@ export function createOpenOcdAdapter({
     if (startPromise !== null) return startPromise.promise;
     counters.starts += 1;
     startupStartedAt = now();
+    startupSawOutput = false;
     const holder = { resolve: null, promise: null };
     holder.promise = new Promise((resolveStart) => { holder.resolve = resolveStart; });
     startPromise = holder;
-    startupTimer = setTimer(() => {
-      startupTimer = null;
-      timers -= 1;
-      // 端口/版本/串口都到齐但 examination 没到，才归 cpu0-not-examined；否则仍是端口超时。
-      let result;
-      if (tclPort === null) {
-        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
-          details: { reason: 'tcl-port-timeout', timeoutMs: startupTimeoutMs },
-        });
-      } else if (evidence.serial === null) {
-        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内给出设备 MAC', {
-          details: { reason: 'identity-missing', timeoutMs: startupTimeoutMs, tclPort },
-        });
-      } else {
-        result = failure('device/target-absent', 'OpenOCD 未在期限内完成 CPU0 examination', {
-          details: {
-            reason: 'cpu0-not-examined',
-            timeoutMs: startupTimeoutMs,
-            tclPort,
-            cpu1: evidence.cpu1Examination,
-          },
-        });
-      }
-      finishStartup(result);
-    }, startupTimeoutMs);
-    timers += 1;
+    // 无输出兜底按默认启动上限计，不把进程启动/调度慢归进工具启动证据期限；
+    // 首块输出到达后立即转为 startupTimeoutMs。
+    armStartupTimer(Math.max(startupTimeoutMs, DEBUG_OPENOCD_STARTUP_TIMEOUT_MS), 'launch');
     try {
       child = spawn(command, args, {
         shell: false,
@@ -1233,7 +1657,142 @@ export function createOpenOcdAdapter({
     });
   }
 
-  async function openImpl({ operationId, signal, timeoutMs }) {
+  async function openSwdImpl({ operationId, signal, timeoutMs }) {
+    const transportReply = await sendCommand('transport select', { operationId, signal, timeoutMs });
+    if (transportReply.ok !== true) return failOpen(transportReply, operationId);
+    const selectedTransport = String(transportReply.value ?? '').trim().toLowerCase();
+    if (selectedTransport !== DEBUG_OPENOCD_SWD_TRANSPORT) {
+      return failOpen(failure('device/target-absent', 'OpenOCD 未选中 SWD 传输', {
+        details: {
+          reason: 'swd-not-selected',
+          expectedTransport: DEBUG_OPENOCD_SWD_TRANSPORT,
+          actualTransport: selectedTransport,
+          ...typeof operationId === 'string' ? { operationId } : {},
+        },
+      }), operationId);
+    }
+    evidence.swdTransport = selectedTransport;
+    const targetsReply = await sendCommand('targets', { operationId, signal, timeoutMs });
+    if (targetsReply.ok !== true) return failOpen(targetsReply, operationId);
+    const parsedTargets = parseTargetsOutput(targetsReply.value);
+    evidence.targets = [...parsedTargets.names];
+    const matches = parsedTargets.names.filter((name) => name === activeTarget);
+    if (matches.length === 0) {
+      return failOpen(failure('device/target-absent', `OpenOCD 未列出预期 SWD 目标 ${activeTarget}`, {
+        details: { reason: 'target-not-found', expectedTarget: activeTarget, targets: [...parsedTargets.names] },
+      }), operationId);
+    }
+    if (matches.length > 1) {
+      return failOpen(failure('device/target-absent', `OpenOCD 目标 ${activeTarget} 不唯一，拒绝猜选`, {
+        details: { reason: 'target-ambiguous', expectedTarget: activeTarget, targets: [...parsedTargets.names] },
+      }), operationId);
+    }
+    scanIdentityTail();
+    if (evidence.serial === null) {
+      return failOpen(failure('device/target-absent', 'OpenOCD 未报告探针序列号，无法绑定 SWD 探针', {
+        details: { reason: 'probe-serial-missing' },
+      }), operationId);
+    }
+    if (expectedSerial !== null && evidence.serial.toLowerCase() !== expectedSerial.trim().toLowerCase()) {
+      return failOpen(failure('device/target-absent', '打开到的探针身份与预绑定不一致', {
+        details: { reason: 'probe-serial-mismatch', expected: expectedSerial, actual: evidence.serial },
+      }), operationId);
+    }
+    if (evidence.dpidr === null) {
+      return failOpen(failure('device/target-absent', 'OpenOCD 未报告 SWD DPIDR，无法确认目标', {
+        details: { reason: 'swd-dpidr-missing' },
+      }), operationId);
+    }
+    if (resolvedChipIdentity === null) {
+      return failOpen(failure('device/unverified', 'SWD 自定义目标缺少可核验的硬件芯片标识描述，拒绝继续', {
+        details: {
+          reason: 'chip-identity-unconfigured',
+          targetChip: activeChip,
+          targetName: activeTarget,
+        },
+      }), operationId);
+    }
+    const selected = await sendCommand(`targets ${activeTarget}`, { operationId, signal, timeoutMs });
+    if (selected.ok !== true) return failOpen(selected, operationId);
+    // 真实 OpenOCD 的 `dap info` 默认读取“当前选中目标”的 AP/ROM table，必须在选中目标后查询。
+    const dapReply = await sendCommand('dap info', { operationId, signal, timeoutMs });
+    if (dapReply.ok !== true) return failOpen(dapReply, operationId);
+    const dapInfo = parseDapInfoOutput(dapReply.value);
+    evidence.dapInfo = dapInfo;
+    if (!dapInfo.recognized) {
+      return failOpen(failure('device/unverified', 'OpenOCD dap info 未返回可识别的 AP/ROM 证据，无法确认目标', {
+        details: {
+          reason: 'swd-dap-info-unrecognized',
+          target: activeTarget,
+          expectedRegister: resolvedChipIdentity.register,
+        },
+      }), operationId);
+    }
+    // 独立硬件识别：通过目标内存读取芯片标识寄存器（STM32F4 为 DBGMCU_IDCODE），
+    // 用实际读到的值映射观测芯片；不拿构造配置里的 targetChip 自证。
+    const identityRegister = resolvedChipIdentity.register;
+    const identityReply = await sendCommand(`read_memory ${identityRegister} 32 1`, { operationId, signal, timeoutMs });
+    if (identityReply.ok !== true) {
+      const tclError = identityReply.error?.details?.tclError
+        ?? identityReply.error?.message
+        ?? '';
+      return failOpen(failure('device/unverified', '无法读取 SWD 目标硬件芯片标识，证据不足，拒绝继续', {
+        details: {
+          reason: 'chip-identity-read-failed',
+          source: resolvedChipIdentity.source,
+          register: identityRegister,
+          target: activeTarget,
+          tclError: String(tclError).slice(0, 512),
+        },
+      }), operationId);
+    }
+    const chipIdentity = parseSwdChipIdentity(identityReply.value, resolvedChipIdentity, { expectedChip: activeChip });
+    if (!chipIdentity.ok) return failOpen(chipIdentity.failure, operationId);
+    evidence.chipIdentity = chipIdentity.value;
+    const stateReply = await targetStateOf({ operationId, signal, timeoutMs });
+    if (stateReply.ok !== true) return failOpen(stateReply.reply, operationId);
+    const problem = livenessFailure(operationId);
+    if (problem !== null) return failOpen(problem, operationId);
+    if (signal?.aborted === true) return failOpen(cancelledResult({ operationId, reason: 'caller' }), undefined);
+    opened = true;
+    return {
+      ok: true,
+      value: {
+        source: DEBUG_OPENOCD_SOURCE,
+        profile,
+        transport: DEBUG_OPENOCD_SWD_TRANSPORT,
+        toolVersion: evidence.toolVersion,
+        mac: evidence.serial,
+        probeSerial: evidence.serial,
+        deviceId: `${chipIdentity.value.chip}:${evidence.serial}`,
+        endpointLocator: `swd://${evidence.serial}`,
+        chip: chipIdentity.value.chip,
+        identity: { ...chipIdentity.value },
+        dapInfo: { ...dapInfo, components: [...dapInfo.components] },
+        target: activeTarget,
+        targetType: parsedTargets.types[activeTarget] ?? null,
+        targets: [...evidence.targets],
+        targetState: stateReply.state,
+        dpidr: evidence.dpidr,
+        swdTransport: evidence.swdTransport,
+        cpu0Reachable: true,
+        cpu0Examined: true,
+        dualCoreClaim: false,
+        startup: {
+          waitedForExam: false,
+          waitMs: null,
+          connectionLogSettleMs: 0,
+          connectionLogsObserved: false,
+        },
+        connectionEvidence: connectionEvidenceSnapshot(),
+        tclPort,
+        pid: child?.pid ?? null,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  async function openImpl({ operationId, signal, timeoutMs, params = {} }) {
     if (opened) {
       return failure('session/validation-failed', 'OpenOCD 会话已经打开', { details: { reason: 'already-open' } });
     }
@@ -1266,15 +1825,23 @@ export function createOpenOcdAdapter({
     if (connected.ok !== true) return failOpen(connected, operationId);
     problem = livenessFailure(operationId);
     if (problem !== null) return failOpen(problem, operationId);
+    if (isSwdProfile) {
+      return openSwdImpl({ operationId, signal, timeoutMs });
+    }
     const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
     if (targets.ok !== true) return failOpen(targets, operationId);
     problem = livenessFailure(operationId);
     if (problem !== null) return failOpen(problem, operationId);
     const parsedTargets = parseTargetsOutput(targets.value);
     const list = parsedTargets.names;
-    if (!list.includes(DEBUG_OPENOCD_CPU0)) {
-      return failOpen(failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
-        details: { reason: 'cpu0-target-missing', targets: list, ...typeof operationId === 'string' ? { operationId } : {} },
+    const cpu0Matches = list.filter((name) => name === DEBUG_OPENOCD_CPU0);
+    if (cpu0Matches.length !== 1) {
+      return failOpen(failure('device/target-absent', cpu0Matches.length > 1 ? 'OpenOCD 列出的 CPU0 目标不唯一' : 'OpenOCD 没有列出 CPU0 目标', {
+        details: {
+          reason: cpu0Matches.length > 1 ? 'target-ambiguous' : 'cpu0-target-missing',
+          targets: list,
+          ...typeof operationId === 'string' ? { operationId } : {},
+        },
       }), undefined);
     }
     evidence.targets = list;
@@ -1287,6 +1854,12 @@ export function createOpenOcdAdapter({
     if (settle.failure !== null) return failOpen(settle.failure, operationId);
     problem = livenessFailure(operationId) ?? scanEvidenceOrFailure();
     if (problem !== null) return failOpen(problem, operationId);
+    if (params.selectTarget === true) {
+      const selected = await sendCommand(`targets ${activeTarget}`, { operationId, signal, timeoutMs });
+      if (selected.ok !== true) return failOpen(selected, operationId);
+      problem = livenessFailure(operationId);
+      if (problem !== null) return failOpen(problem, operationId);
+    }
     // 最后一次复核与置 opened 之间无 await：settle 结束瞬间死亡/断链也不会漏检。
     opened = true;
     // item 227：cpu1 failed 且日志是 `[esp32s3.cpu1] Unexpected OCD_ID = 0...` 形态时，只附结构化诊断；
@@ -1298,9 +1871,13 @@ export function createOpenOcdAdapter({
       ok: true,
       value: {
         source: DEBUG_OPENOCD_SOURCE,
+        profile,
+        transport: 'jtag',
         toolVersion: evidence.toolVersion,
         mac: evidence.serial,
-        deviceId: `esp32s3:${evidence.serial}`,
+        probeSerial: evidence.serial,
+        chip: activeChip,
+        deviceId: `${activeChip}:${evidence.serial}`,
         endpointLocator: `usb-jtag://303A:1001/${evidence.serial}`,
         target: DEBUG_OPENOCD_CPU0,
         targets: [...evidence.targets],
@@ -1312,7 +1889,6 @@ export function createOpenOcdAdapter({
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
         haltedDuringConnect: evidence.haltedDuringConnect,
         haltedPc: evidence.haltedPc,
-        ...expectedSerial === null ? {} : { probeSerial: expectedSerial },
         startup: {
           waitedForExam: true,
           waitMs: started.value?.startupWaitMs ?? null,
@@ -1327,16 +1903,16 @@ export function createOpenOcdAdapter({
     };
   }
 
-  /** 选中 CPU0：真实 OpenOCD 的默认 target 可能是 cpu1，halt/reg/read_memory 都作用于当前 target。 */
+  /** 选中当前 profile 的绑定目标：ESP 默认可能是 cpu1；SWD 只选显式配置的目标名。 */
   async function selectCpu0({ operationId, signal, timeoutMs }) {
-    const selected = await sendCommand(`targets ${DEBUG_OPENOCD_CPU0}`, { operationId, signal, timeoutMs });
+    const selected = await sendCommand(`targets ${activeTarget}`, { operationId, signal, timeoutMs });
     if (selected.ok !== true) return selected;
     return null;
   }
 
-  /** 目标状态查询（真实 Tcl：`esp32s3.cpu0 curstate`）；读不到就回 unknown，不猜。 */
+  /** 目标状态查询（真实 Tcl：`<target> curstate`）；读不到就回 unknown，不猜。 */
   async function targetStateOf({ operationId, signal, timeoutMs }) {
-    const reply = await sendCommand(`${DEBUG_OPENOCD_CPU0} curstate`, { operationId, signal, timeoutMs });
+    const reply = await sendCommand(`${activeTarget} curstate`, { operationId, signal, timeoutMs });
     if (reply.ok !== true) {
       return { ok: false, state: 'unknown', reply };
     }
@@ -1346,7 +1922,7 @@ export function createOpenOcdAdapter({
   function coreEvidence(state, extra = {}) {
     return {
       core: 0,
-      target: DEBUG_OPENOCD_CPU0,
+      target: activeTarget,
       state,
       source: DEBUG_OPENOCD_SOURCE,
       ...extra,
@@ -1369,10 +1945,12 @@ export function createOpenOcdAdapter({
     if (params.canCapture?.() === false) return revokedCapture();
     const targets = await sendCommand('targets', { operationId, signal, timeoutMs });
     if (targets.ok !== true) return targets;
-    const list = parseTargetsOutput(targets.value).names;
-    if (!list.includes(DEBUG_OPENOCD_CPU0)) {
-      return failure('device/target-absent', 'OpenOCD 没有列出 CPU0 目标', {
-        details: { reason: 'cpu0-target-missing', targets: list },
+    const parsedTargets = parseTargetsOutput(targets.value);
+    const list = parsedTargets.names;
+    const matches = list.filter((name) => name === activeTarget);
+    if (matches.length !== 1) {
+      return failure('device/target-absent', matches.length > 1 ? 'OpenOCD 目标不唯一，拒绝猜选' : 'OpenOCD 没有列出预期目标', {
+        details: { reason: matches.length > 1 ? 'target-ambiguous' : 'target-not-found', expectedTarget: activeTarget, targets: list },
       });
     }
     if (params.canCapture?.() === false) return revokedCapture();
@@ -1387,11 +1965,12 @@ export function createOpenOcdAdapter({
         if (parsed !== null) pc = parsed.value;
       }
     }
-    return {
-      ok: true,
-      value: {
-        source: DEBUG_OPENOCD_SOURCE,
-        cores: [
+    const cores = isSwdProfile
+      ? [coreEvidence(current.state, {
+          ...current.state === 'unknown' ? { reason: 'target-state-unreadable' } : {},
+          ...pc === null ? {} : { pc },
+        })]
+      : [
           coreEvidence(current.state, {
             ...current.state === 'unknown' ? { reason: 'target-state-unreadable' } : {},
             ...pc === null ? {} : { pc },
@@ -1401,7 +1980,14 @@ export function createOpenOcdAdapter({
             target: 'esp32s3.cpu1',
             reason: evidence.cpu1Examination === 'failed' ? 'examination-failed' : 'not-examined',
           }),
-        ],
+        ];
+    return {
+      ok: true,
+      value: {
+        source: DEBUG_OPENOCD_SOURCE,
+        profile,
+        transport: isSwdProfile ? DEBUG_OPENOCD_SWD_TRANSPORT : 'jtag',
+        cores,
         targetStateUnknown,
         ...typeof operationId === 'string' ? { operationId } : {},
       },
@@ -2265,8 +2851,10 @@ export function createOpenOcdAdapter({
         details: { reason: 'reset-type-unsupported', stage: 'preflight' },
       });
     }
-    const selected = await selectCpu0({ operationId, signal, timeoutMs });
-    if (selected !== null) return selected;
+    if (params.targetSelected !== true) {
+      const selected = await selectCpu0({ operationId, signal, timeoutMs });
+      if (selected !== null) return selected;
+    }
     const reset = await sendCommand(`reset ${resetType}`, { operationId, signal, timeoutMs });
     if (reset.ok !== true) {
       targetStateUnknown = true;
@@ -2297,6 +2885,163 @@ export function createOpenOcdAdapter({
         targets: targets.names,
         observedTargetStates: targets.states,
         targetStateUnknown,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  function withFlashPhase(reply, phase) {
+    if (reply === null || typeof reply !== 'object' || reply.ok !== false) return reply;
+    return {
+      ...reply,
+      error: {
+        ...(reply.error ?? {}),
+        details: { ...(reply.error?.details ?? {}), flashPhase: phase },
+      },
+    };
+  }
+
+  /**
+   * OpenOCD Flash 编程。ESP32-S3 JTAG 走官方 `program_esp <file> <offset> [verify]`；
+   * 通用 SWD 目标走 `flash write_image erase <file> <offset> bin`，可选
+   * `flash verify_image <file> <offset> bin`。`targetSelected === true` 时不在命令前
+   * await 选择目标，保证最终提交点调用后同步发出写命令。ESP 的 `program_esp` 用 echo
+   * 输出日志并由后端按本次日志 delta 判定；SWD 的 `flash verify_image` 按真实 OpenOCD
+   * `command_print` 语义返回本次 Tcl 回执（后端同时兼容本次新增日志证据）。
+   */
+  async function flashProgramImpl({ operationId, signal, timeoutMs, params = {} }) {
+    if (params.timeoutMs !== undefined && (!Number.isInteger(params.timeoutMs) || params.timeoutMs <= 0)) {
+      return failure('session/validation-failed', 'timeoutMs must be a positive integer', {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    const limit = Number.isInteger(params.timeoutMs) && params.timeoutMs > 0 ? params.timeoutMs : DEBUG_OPENOCD_FLASH_TIMEOUT_MS;
+    if (!isSwdProfile) {
+      let built;
+      try {
+        built = buildOpenOcdFlashProgramCommand(params);
+      } catch (error) {
+        return failure('session/validation-failed', error instanceof Error ? error.message : String(error), {
+          details: { reason: 'flash-params-invalid', stage: 'preflight' },
+        });
+      }
+      if (params.targetSelected !== true) {
+        const selected = await selectCpu0({ operationId, signal, timeoutMs: limit });
+        if (selected !== null) return selected;
+      }
+      const outputBefore = output();
+      const reply = await sendCommand(built.command, { operationId, signal, timeoutMs: limit });
+      if (reply.ok !== true) {
+        targetStateUnknown = true;
+        return withFlashPhase(reply, 'write');
+      }
+      return {
+        ok: true,
+        value: {
+          profile,
+          offset: built.offsetHex,
+          verify: built.verify,
+          output: typeof reply.value === 'string' ? reply.value : String(reply.value ?? ''),
+          outputBefore,
+          ...typeof operationId === 'string' ? { operationId } : {},
+        },
+      };
+    }
+    if (params.verify !== undefined && typeof params.verify !== 'boolean') {
+      return failure('session/validation-failed', 'OpenOCD flash verify must be a boolean', {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    let writeBuilt;
+    let verifyBuilt = null;
+    try {
+      writeBuilt = buildOpenOcdSwdWriteCommand(params);
+      if (params.verify !== false) verifyBuilt = buildOpenOcdSwdVerifyCommand(params);
+    } catch (error) {
+      return failure('session/validation-failed', error instanceof Error ? error.message : String(error), {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    if (params.targetSelected !== true) {
+      const selected = await selectCpu0({ operationId, signal, timeoutMs: limit });
+      if (selected !== null) return selected;
+    }
+    const outputBefore = output();
+    const writeReply = await sendCommand(writeBuilt.command, { operationId, signal, timeoutMs: limit });
+    if (writeReply.ok !== true) {
+      targetStateUnknown = true;
+      return withFlashPhase(writeReply, 'write');
+    }
+    const writeOutput = typeof writeReply.value === 'string' ? writeReply.value : String(writeReply.value ?? '');
+    if (verifyBuilt === null) {
+      return {
+        ok: true,
+        value: {
+          profile,
+          offset: writeBuilt.offsetHex,
+          verify: false,
+          output: writeOutput,
+          outputBefore,
+          ...typeof operationId === 'string' ? { operationId } : {},
+        },
+      };
+    }
+    const verifyOutputBefore = output();
+    const verifyReply = await sendCommand(verifyBuilt.command, { operationId, signal, timeoutMs: limit });
+    if (verifyReply.ok !== true) {
+      targetStateUnknown = true;
+      return withFlashPhase(verifyReply, 'verify');
+    }
+    return {
+      ok: true,
+      value: {
+        profile,
+        offset: writeBuilt.offsetHex,
+        verify: true,
+        output: typeof verifyReply.value === 'string' ? verifyReply.value : String(verifyReply.value ?? ''),
+        writeOutput,
+        outputBefore,
+        verifyOutputBefore,
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  /** OpenOCD Flash 擦除：只按显式 address/size 发 `flash erase_address`，不猜整片范围。 */
+  async function flashEraseImpl({ operationId, signal, timeoutMs, params = {} }) {
+    let built;
+    try {
+      built = buildOpenOcdFlashEraseCommand(params);
+    } catch (error) {
+      return failure('session/validation-failed', error instanceof Error ? error.message : String(error), {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    if (params.timeoutMs !== undefined && (!Number.isInteger(params.timeoutMs) || params.timeoutMs <= 0)) {
+      return failure('session/validation-failed', 'timeoutMs must be a positive integer', {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    const limit = Number.isInteger(params.timeoutMs) && params.timeoutMs > 0 ? params.timeoutMs : DEBUG_OPENOCD_FLASH_TIMEOUT_MS;
+    if (params.targetSelected !== true) {
+      const selected = await selectCpu0({ operationId, signal, timeoutMs: limit });
+      if (selected !== null) return selected;
+    }
+    const outputBefore = output();
+    const reply = await sendCommand(built.command, { operationId, signal, timeoutMs: limit });
+    if (reply.ok !== true) {
+      targetStateUnknown = true;
+      return withFlashPhase(reply, 'erase');
+    }
+    return {
+      ok: true,
+      value: {
+        profile,
+        offset: built.offsetHex,
+        size: built.size,
+        sizeHex: built.sizeHex,
+        output: typeof reply.value === 'string' ? reply.value : String(reply.value ?? ''),
+        outputBefore,
         ...typeof operationId === 'string' ? { operationId } : {},
       },
     };
@@ -2463,23 +3208,19 @@ export function createOpenOcdAdapter({
     return { ok: true, value: { ...value, alreadyClosed: false } };
   }
 
+  let queuePending = 0;
+
   function enqueue(task) {
+    queuePending += 1;
     const next = queue.then(task, task);
     queue = next.then(() => undefined, () => undefined);
-    return next;
+    return next.then(
+      (value) => { queuePending -= 1; return value; },
+      (error) => { queuePending -= 1; throw error; },
+    );
   }
 
-  /**
-   * @param {{
-   *   id?: string | null,
-   *   operationId?: string | null,
-   *   method?: string,
-   *   params?: object,
-   *   signal?: AbortSignal | null,
-   *   timeoutMs?: number,
-   * }} request
-   */
-  function request({
+  function normalizeRequestInput({
     id = null,
     operationId = null,
     method = '',
@@ -2494,37 +3235,74 @@ export function createOpenOcdAdapter({
     const METHODS = [
       'open', 'state', 'capture', 'live-read', 'halt', 'resume',
       'step', 'reset', 'breakpoint-set', 'breakpoint-remove', 'watchpoint-set', 'watchpoint-remove',
+      'flash-program', 'flash-erase',
     ];
     if (!METHODS.includes(name)) {
-      return Promise.resolve(failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
-        details: { reason: 'unknown-method', method: name },
-      }));
+      return {
+        ok: false,
+        failure: failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
+          details: { reason: 'unknown-method', method: name },
+        }),
+      };
     }
-    return enqueue(async () => {
-      if (closing) return cancelledResult({ operationId: operationIdOf, reason: 'close' });
-      if (failed !== null) return failedFor(operationIdOf);
-      if (signal?.aborted === true) {
-        await forceKill();
-        return cancelledResult({ operationId: operationIdOf, reason: 'caller' });
-      }
-      if (name === 'open') return openImpl({ operationId: operationIdOf, signal, timeoutMs });
-      // R3：第一次发出可能 halt 目标的命令后关闭连接期证据窗口；此后日志里的 halt 只记 haltObserved。
-      if (CONNECT_WINDOW_END_METHODS.has(name)) connectWindowOpen = false;
-      if (!opened) {
-        return failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } });
-      }
-      if (name === 'state') return stateImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'capture') return captureImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'halt') return haltImpl({ operationId: operationIdOf, signal, timeoutMs });
-      if (name === 'resume') return resumeImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'step') return stepImpl({ operationId: operationIdOf, signal, timeoutMs });
-      if (name === 'reset') return resetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'breakpoint-set') return breakpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'breakpoint-remove') return breakpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      if (name === 'watchpoint-set') return watchpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-    });
+    return { ok: true, name, operationIdOf, params, signal, timeoutMs };
+  }
+
+  function executeNormalizedRequest({ name, operationIdOf, params, signal, timeoutMs }) {
+    if (closing) return Promise.resolve(cancelledResult({ operationId: operationIdOf, reason: 'close' }));
+    if (failed !== null) return Promise.resolve(failedFor(operationIdOf));
+    if (signal?.aborted === true) {
+      return forceKill().then(() => cancelledResult({ operationId: operationIdOf, reason: 'caller' }));
+    }
+    if (name === 'open') return openImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    // R3：第一次发出可能 halt 目标的命令后关闭连接期证据窗口；此后日志里的 halt 只记 haltObserved。
+    if (CONNECT_WINDOW_END_METHODS.has(name)) connectWindowOpen = false;
+    if (!opened) {
+      return Promise.resolve(failure('device/unsupported', 'OpenOCD 会话尚未打开', { details: { reason: 'session-not-open' } }));
+    }
+    if (name === 'state') return stateImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'capture') return captureImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'halt') return haltImpl({ operationId: operationIdOf, signal, timeoutMs });
+    if (name === 'resume') return resumeImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'step') return stepImpl({ operationId: operationIdOf, signal, timeoutMs });
+    if (name === 'reset') return resetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'breakpoint-set') return breakpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'breakpoint-remove') return breakpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'watchpoint-set') return watchpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'watchpoint-remove') return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    if (name === 'flash-program') return flashProgramImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+    return flashEraseImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+  }
+
+  /**
+   * 常规请求：进入串行队列。
+   *
+   * @param {{
+   *   id?: string | null,
+   *   operationId?: string | null,
+   *   method?: string,
+   *   params?: object,
+   *   signal?: AbortSignal | null,
+   *   timeoutMs?: number,
+   * }} input
+   */
+  function request(input = {}) {
+    const normalized = normalizeRequestInput(input);
+    if (!normalized.ok) return Promise.resolve(normalized.failure);
+    return enqueue(() => executeNormalizedRequest(normalized));
+  }
+
+  /**
+   * 最终设备提交点专用：队列空闲时同步开始执行请求（发送 Tcl 写命令发生在调用栈内、
+   * 返回 Promise 之前），确保 Host 互斥与操作权复核到 socket.write 之间无异步间隙。
+   * 队列忙时保守回落到普通串行 request。
+   */
+  function submit(input = {}) {
+    const normalized = normalizeRequestInput(input);
+    if (!normalized.ok) return Promise.resolve(normalized.failure);
+    if (queuePending > 0 || pending !== null) return request(input);
+    return executeNormalizedRequest(normalized);
   }
 
   /** 关闭只跑一份；openImpl 失败时也直接复用它，避免把自己排进同一条队列造成互等。 */
@@ -2541,5 +3319,5 @@ export function createOpenOcdAdapter({
     return child !== null && child.pid === pid;
   }
 
-  return Object.freeze({ request, close, stats, output, diagnostics, ownsPid });
+  return Object.freeze({ request, submit, close, stats, output, diagnostics, ownsPid });
 }
