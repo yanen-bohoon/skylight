@@ -1011,6 +1011,11 @@ export function createHostLink({
       active: revokeActive,
       cached: tokenCache.size,
     }),
+    /** 供测试与诊断观察：当前在飞项目注册数与等待者数量。 */
+    registrationStats: () => ({
+      inFlight: tokenInFlight.size,
+      waiters: [...tokenInFlight.values()].reduce((total, entry) => total + entry.waiters, 0),
+    }),
     /** 直连已运行 Host 的入口（子进程测试/诊断用）：跳过发现与拉起，仍走项目令牌注册。 */
     primeLink(target) {
       link = linkOf({
