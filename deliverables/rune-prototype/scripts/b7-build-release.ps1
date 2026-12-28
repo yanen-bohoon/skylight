@@ -6,7 +6,8 @@
   [string]$RuneSource = 'D:\rune-vendor',
   [string]$Cargo = '',
   [string]$Npm = 'npm.cmd',
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$RequireCleanSource
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -137,6 +138,10 @@ $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 
 $head = (& git -C $repo rev-parse HEAD).Trim()
 $status = @(& git -C $repo status --porcelain)
+if ($RequireCleanSource -and $status.Count -gt 0) {
+  $preview = ($status | Select-Object -First 10) -join '; '
+  throw "source tree is dirty and -RequireCleanSource is set: $($status.Count) path(s): $preview"
+}
 $versionText = @(
   "product=Skylight",
   "version=$($repoPkg.version)",

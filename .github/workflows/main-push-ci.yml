@@ -286,7 +286,7 @@ jobs:
           $outRoot = Join-Path $env:RUNNER_TEMP 'rune-release'
           $runeSource = Join-Path $env:RUNNER_TEMP 'rune-vendor'
           & powershell -NoProfile -ExecutionPolicy Bypass -File deliverables/rune-prototype/scripts/b7-build-release.ps1 `
-            -OutRoot $outRoot -TargetDir 'D:\rune-target' -NodeRuntime $nodeDir -RuneSource $runeSource
+            -OutRoot $outRoot -TargetDir 'D:\rune-target' -NodeRuntime $nodeDir -RuneSource $runeSource -RequireCleanSource
           if ($LASTEXITCODE -ne 0) { throw "b7-build-release failed with exit code $LASTEXITCODE" }
           Get-Content (Join-Path $outRoot 'b7-build.json') -Raw
       - name: Validate release package resources
@@ -307,6 +307,7 @@ jobs:
           path: ${{ runner.temp }}/rune-release
           retention-days: 7
           if-no-files-found: error
+          include-hidden-files: true
 
   mcp-budget:
     runs-on: windows-latest
