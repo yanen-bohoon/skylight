@@ -276,11 +276,11 @@ struct DebugConfirm {
 }
 
 /// 一次在途接管动作：所有按钮禁用 + 「请求中」徽标；不乐观更新任何会话字段。
+/// 绑定的完整隔离键（含发起时的接管 ID），迟到回执只能结算该精确目标。
 #[derive(Clone, Debug, PartialEq)]
 struct DebugPending {
     request_id: u64,
-    session_id: String,
-    generation: u64,
+    key: debug_takeover::DebugTakeoverKey,
     op: String,
 }
 

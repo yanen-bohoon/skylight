@@ -501,6 +501,37 @@ pub(crate) fn debug_request(s: &mut State, op: &str) -> bool {
     debug_request_with_options(s, op, options)
 }
 
+/// 从观测行构造隔离键：仅有效接管携带 handoffId，未接管/已交还视为无接管 ID。
+fn takeover_key_from_debug(
+    session_id: &str,
+    debug: &host_source::DebugSessionInfo,
+) -> crate::debug_takeover::DebugTakeoverKey {
+    let handoff_id = if debug.takeover_active() {
+        debug.takeover.as_ref().and_then(|takeover| takeover.handoff_id.clone())
+    } else {
+        None
+    };
+    crate::debug_takeover::DebugTakeoverKey::new(session_id, debug.generation, handoff_id)
+}
+
+/// 当前观测行（不要求处于接管中）的精确隔离键；代次不匹配返回 None。
+fn row_takeover_key_for(
+    s: &State,
+    session_id: &str,
+    generation: u64,
+) -> Option<crate::debug_takeover::DebugTakeoverKey> {
+    let debug = s
+        .host_sessions
+        .iter()
+        .find(|session| session.id == session_id && session.is_debug())?
+        .debug
+        .as_ref()?;
+    if debug.generation != generation {
+        return None;
+    }
+    Some(takeover_key_from_debug(session_id, debug))
+}
+
 /// 当前选中的接管目标隔离键（会话 + 代次 + 接管 ID）。
 fn selected_takeover_key(s: &State) -> Option<crate::debug_takeover::DebugTakeoverKey> {
     let id = s.host_selected.as_deref()?;
@@ -513,11 +544,7 @@ fn selected_takeover_key(s: &State) -> Option<crate::debug_takeover::DebugTakeov
     if !debug.takeover_active() {
         return None;
     }
-    Some(crate::debug_takeover::DebugTakeoverKey::new(
-        id,
-        debug.generation,
-        debug.takeover.as_ref().and_then(|takeover| takeover.handoff_id.clone()),
-    ))
+    Some(takeover_key_from_debug(id, debug))
 }
 
 fn takeover_key_for(
@@ -534,11 +561,7 @@ fn takeover_key_for(
     if debug.generation != generation || !debug.takeover_active() {
         return None;
     }
-    Some(crate::debug_takeover::DebugTakeoverKey::new(
-        session_id,
-        generation,
-        debug.takeover.as_ref().and_then(|takeover| takeover.handoff_id.clone()),
-    ))
+    Some(takeover_key_from_debug(session_id, debug))
 }
 
 fn selected_debug_generation(s: &State) -> Option<(String, u64)> {
@@ -727,6 +750,7 @@ pub(crate) fn debug_request_with_options(
     // 不会被 Host 旧请求号的幂等缓存冒充成功。
     s.debug_request_seq = s.debug_request_seq.wrapping_add(1);
     let request_id = s.debug_request_seq;
+    let pending_key = takeover_key_from_debug(&id, debug);
     let command = HostCommand::DebugTakeover {
         request_id,
         op: op.to_string(),
@@ -743,8 +767,7 @@ pub(crate) fn debug_request_with_options(
         Ok(()) => {
             s.debug_pending = Some(crate::DebugPending {
                 request_id,
-                session_id: id,
-                generation: debug.generation,
+                key: pending_key,
                 op: op.to_string(),
             });
             s.debug_error = None;
@@ -765,26 +788,51 @@ pub(crate) fn debug_request_with_options(
     }
 }
 
-fn apply_debug_observation(s: &mut State, observation: host_source::DebugSessionInfo) {
-    if let Some(session) = s
+fn apply_debug_observation(
+    s: &mut State,
+    observation: host_source::DebugSessionInfo,
+    expected_key: &crate::debug_takeover::DebugTakeoverKey,
+) -> bool {
+    let Some(session) = s
         .host_sessions
         .iter_mut()
         .find(|session| session.id == observation.session_id && session.is_debug())
+    else {
+        return false;
+    };
+    // 读回必须与发起动作的精确目标键一致：代次或同代次接管 ID 已变化时不得覆盖新接管。
+    if observation.session_id != expected_key.session_id
+        || observation.generation != expected_key.generation
     {
-        // 旧代次读回不得覆盖同 ID 的新代次行。
-        if session.debug.as_ref().map(|debug| debug.generation) != Some(observation.generation) {
-            return;
-        }
-        session.state = observation.state.clone();
-        // 生命周期与链路分离：presence 只跟 link.state，open 生命周期不因离线/stale 改写。
-        session.presence = match observation.link_state.as_str() {
-            "online" => "online".to_string(),
-            "offline" => "offline".to_string(),
-            _ => "unknown".to_string(),
-        };
-        session.agent = observation.agent.clone();
-        session.debug = Some(observation);
+        return false;
     }
+    let Some(current_debug) = session.debug.as_ref() else {
+        return false;
+    };
+    if takeover_key_from_debug(&observation.session_id, current_debug) != *expected_key {
+        return false;
+    }
+    if let Some(expected_handoff) = expected_key.handoff_id.as_deref() {
+        if observation.takeover_active()
+            && observation
+                .takeover
+                .as_ref()
+                .and_then(|takeover| takeover.handoff_id.as_deref())
+                != Some(expected_handoff)
+        {
+            return false;
+        }
+    }
+    session.state = observation.state.clone();
+    // 生命周期与链路分离：presence 只跟 link.state，open 生命周期不因离线/stale 改写。
+    session.presence = match observation.link_state.as_str() {
+        "online" => "online".to_string(),
+        "offline" => "offline".to_string(),
+        _ => "unknown".to_string(),
+    };
+    session.agent = observation.agent.clone();
+    session.debug = Some(observation);
+    true
 }
 
 /// 清理未确认：会话已离开工作区观测，但主区/侧栏保持该会话的未确认现场，
@@ -885,19 +933,28 @@ fn apply_debug_takeover_result(
     op: String,
     outcome: Result<host_source::Json, host_source::RpcFailure>,
 ) {
-    let matched = s.debug_pending.as_ref().is_some_and(|pending| {
-        pending.request_id == request_id
-            && pending.session_id == session_id
-            && pending.generation == generation
-            && pending.op == op
+    let pending_key = s.debug_pending.as_ref().and_then(|pending| {
+        (pending.request_id == request_id
+            && pending.key.session_id == session_id
+            && pending.key.generation == generation
+            && pending.op == op)
+            .then(|| pending.key.clone())
     });
-    if !matched {
+    let Some(pending_key) = pending_key else {
         return;
-    }
+    };
     s.debug_pending = None;
     let selected = s.host_selected.as_deref() == Some(session_id.as_str());
     let row_generation = debug_row_generation(s, &session_id);
     let row_matches = row_generation == Some(generation);
+    let row_key = row_takeover_key_for(s, &session_id, generation);
+    let exact_row_target = row_key.as_ref() == Some(&pending_key);
+    let close_row_gone = op == "close" && row_generation.is_none();
+    // 同一会话/代次内接管 ID 已切换（或代次已推进）：旧 pending 的迟到回执整体作废，
+    // 不得覆盖、写回或清理当前接管的行状态、草稿、台账与交接摘要。
+    if !exact_row_target && !close_row_gone {
+        return;
+    }
     match outcome {
         Ok(value) => {
             if op == "close" {
@@ -906,12 +963,6 @@ fn apply_debug_takeover_result(
                     .and_then(host_source::Json::as_bool)
                     .unwrap_or(false);
                 if final_state_unknown {
-                    // 同 ID 已是更新代次：旧代次的 finalStateUnknown 不得移除新行或造清理未确认。
-                    if row_generation.is_some_and(|current| current != generation) {
-                        clear_debug_confirm_for(s, &session_id, generation);
-                        s.mark_dirty(region::ALL);
-                        return;
-                    }
                     // close 响应 ok=true 但 finalStateUnknown=true（如恢复未核验）同样不得宣称已断开：
                     // 如实保留「清理未确认」现场与结构化码/原因，不自动恢复/重试。
                     let register_cleanup_failed = value
@@ -948,12 +999,9 @@ fn apply_debug_takeover_result(
                         "state_unknown".to_string(),
                         reason.clone(),
                     );
-                    s.debug_takeover
-                        .clear_session_state_for(&session_id, Some(generation));
-                    s.debug_takeover
-                        .clear_bp_drafts_for(&session_id, Some(generation));
-                    s.debug_takeover
-                        .clear_handoff_for(&session_id, Some(generation));
+                    s.debug_takeover.clear_session_state_for_key(&pending_key);
+                    s.debug_takeover.clear_bp_draft_for_key(&pending_key);
+                    s.debug_takeover.clear_handoff_for_key(&pending_key);
                     if selected {
                         s.debug_error = Some(crate::DebugError {
                             session_id: session_id.clone(),
@@ -965,15 +1013,12 @@ fn apply_debug_takeover_result(
                     s.mark_dirty(region::ALL);
                     return;
                 }
-                // 关闭成功：只移除与本次回执代次一致的调试行；旧代次回执不得移除新行。
+                // 关闭成功：只移除与本次回执精确目标一致的调试行。
                 if row_matches {
                     clear_debug_error_for(s, &session_id);
-                    s.debug_takeover
-                        .clear_session_state_for(&session_id, Some(generation));
-                    s.debug_takeover
-                        .clear_bp_drafts_for(&session_id, Some(generation));
-                    s.debug_takeover
-                        .clear_handoff_for(&session_id, Some(generation));
+                    s.debug_takeover.clear_session_state_for_key(&pending_key);
+                    s.debug_takeover.clear_bp_draft_for_key(&pending_key);
+                    s.debug_takeover.clear_handoff_for_key(&pending_key);
                     s.host_sessions.retain(|session| {
                         !(session.id == session_id
                             && session.is_debug()
@@ -1001,6 +1046,9 @@ fn apply_debug_takeover_result(
                     }
                 } else if row_generation.is_none() && selected {
                     // 行已在列表刷新中消失：仍按成功回执收尾，不把选中留在已不存在的会话上。
+                    s.debug_takeover.clear_session_state_for_key(&pending_key);
+                    s.debug_takeover.clear_bp_draft_for_key(&pending_key);
+                    s.debug_takeover.clear_handoff_for_key(&pending_key);
                     let next = s
                         .host_sessions
                         .iter()
@@ -1018,8 +1066,7 @@ fn apply_debug_takeover_result(
                 }
                 clear_debug_confirm_for(s, &session_id, generation);
             } else if row_matches {
-                clear_debug_error_for(s, &session_id);
-                let prior_takeover_key = takeover_key_for(s, &session_id, generation);
+                let mut observation_rejected = false;
                 if let Some(mut observation) = host_source::parse_debug_observation(&value) {
                     if observation.session_id == session_id && observation.generation == generation {
                         if op == "acquire" {
@@ -1057,9 +1104,17 @@ fn apply_debug_takeover_result(
                                 }
                             }
                         }
-                        apply_debug_observation(s, observation);
+                        if !apply_debug_observation(s, observation, &pending_key) {
+                            observation_rejected = true;
+                        }
                     }
                 }
+                if observation_rejected {
+                    clear_debug_confirm_for(s, &session_id, generation);
+                    s.mark_dirty(region::ALL);
+                    return;
+                }
+                clear_debug_error_for(s, &session_id);
                 match op.as_str() {
                     "acquire" => {
                         let handoff_id = takeover_key_for(s, &session_id, generation)
@@ -1071,27 +1126,20 @@ fn apply_debug_takeover_result(
                                     .map(str::trim)
                                     .filter(|text| !text.is_empty())
                                     .map(str::to_string)
-                            })
-                            .or_else(|| {
-                                prior_takeover_key
-                                    .as_ref()
-                                    .and_then(|key| key.handoff_id.clone())
                             });
                         let key = crate::debug_takeover::DebugTakeoverKey::new(
                             session_id.clone(),
                             generation,
                             handoff_id,
                         );
-                        s.debug_takeover.clear_handoff_for(&session_id, None);
-                        s.debug_takeover.clear_session_state_for(&session_id, None);
-                        s.debug_takeover.clear_bp_drafts_for(&session_id, None);
+                        s.debug_takeover.clear_handoff_for_key(&pending_key);
+                        s.debug_takeover.clear_session_state_for_key(&pending_key);
+                        s.debug_takeover.clear_bp_draft_for_key(&pending_key);
                         s.debug_takeover.ensure_ledger(&key);
                     }
                     "release" => {
-                        s.debug_takeover
-                            .clear_session_state_for(&session_id, Some(generation));
-                        s.debug_takeover
-                            .clear_bp_drafts_for(&session_id, Some(generation));
+                        s.debug_takeover.clear_session_state_for_key(&pending_key);
+                        s.debug_takeover.clear_bp_draft_for_key(&pending_key);
                         if let Some(handoff) = crate::debug_takeover::parse_handoff_summary(&value) {
                             if handoff.matches(&session_id, generation) {
                                 s.debug_takeover.put_handoff(handoff);
@@ -1102,16 +1150,7 @@ fn apply_debug_takeover_result(
                         let (action_result, bp_item) =
                             crate::debug_takeover::parse_action_result(&op, &value);
                         if action_result.is_some() || bp_item.is_some() {
-                            let key = takeover_key_for(s, &session_id, generation)
-                                .or(prior_takeover_key)
-                                .unwrap_or_else(|| {
-                                    crate::debug_takeover::DebugTakeoverKey::new(
-                                        session_id.clone(),
-                                        generation,
-                                        None,
-                                    )
-                                });
-                            let state = s.debug_takeover.ensure_ledger(&key);
+                            let state = s.debug_takeover.ensure_ledger(&pending_key);
                             if let Some(item) = bp_item {
                                 state.upsert_temp_breakpoint(item);
                             }
@@ -1130,7 +1169,7 @@ fn apply_debug_takeover_result(
                 }
                 clear_debug_confirm_for(s, &session_id, generation);
             } else {
-                // 旧代次/行已消失：不改写当前行，仅清确认（若仍属于同一绑定）。
+                // 行已消失：不改写当前行，仅清确认（若仍属于同一绑定）。
                 clear_debug_confirm_for(s, &session_id, generation);
             }
         }
@@ -1138,12 +1177,6 @@ fn apply_debug_takeover_result(
             let code = failure.code;
             let reason = failure.reason;
             if op == "close" && code == "state_unknown" {
-                if row_generation.is_some_and(|current| current != generation) {
-                    // 旧代次失败回执不得把新行移入清理未确认。
-                    clear_debug_confirm_for(s, &session_id, generation);
-                    s.mark_dirty(region::ALL);
-                    return;
-                }
                 mark_debug_cleanup_failure(
                     s,
                     &session_id,
@@ -1151,12 +1184,9 @@ fn apply_debug_takeover_result(
                     code.clone(),
                     reason.clone(),
                 );
-                s.debug_takeover
-                    .clear_session_state_for(&session_id, Some(generation));
-                s.debug_takeover
-                    .clear_bp_drafts_for(&session_id, Some(generation));
-                s.debug_takeover
-                    .clear_handoff_for(&session_id, Some(generation));
+                s.debug_takeover.clear_session_state_for_key(&pending_key);
+                s.debug_takeover.clear_bp_draft_for_key(&pending_key);
+                s.debug_takeover.clear_handoff_for_key(&pending_key);
                 if selected {
                     s.debug_error = Some(crate::DebugError { session_id: session_id.clone(), code, reason });
                 }
@@ -1173,13 +1203,14 @@ fn apply_debug_takeover_result(
                 }
                 clear_debug_confirm_for(s, &session_id, generation);
             } else {
-                // 旧代次失败回执：不得把错误挂到新代次行上。
+                // 目标已变化：不得把错误挂到新接管行上。
                 clear_debug_confirm_for(s, &session_id, generation);
             }
         }
     }
     s.mark_dirty(region::ALL);
 }
+
 
 pub(crate) fn host_open_rename(s: &mut State) {
     if !crate::startup::can_operate(s) {
@@ -1467,7 +1498,6 @@ fn note_log_attached(s: &mut State, session_id: &str, connection: u64) {
         ],
     );
 }
-
 fn note_first_log_line(s: &mut State, session_id: &str, lines: usize) {
     if !s.host_mode || s.startup_metrics_log_line || lines == 0 {
         return;
@@ -1497,33 +1527,34 @@ fn apply_sessions(s: &mut State, mut list: Vec<SessionInfo>) {
     let pending_close_session = closing_pending.as_ref().and_then(|pending| {
         s.host_sessions
             .iter()
-            .find(|session| session.id == pending.session_id && session.is_debug())
+            .find(|session| session.id == pending.key.session_id && session.is_debug())
             .filter(|session| {
-                session
-                    .debug
-                    .as_ref()
-                    .is_some_and(|debug| debug.generation == pending.generation)
+                session.debug.as_ref().is_some_and(|debug| {
+                    debug.generation == pending.key.generation
+                        && takeover_key_from_debug(&session.id, debug) == pending.key
+                })
             })
             .cloned()
     });
     s.host_optimistic
         .retain(|o| !list.iter().any(|session| session.name == o.name || session.path == o.name));
     if let (Some(pending), Some(previous_session)) = (closing_pending.as_ref(), pending_close_session.as_ref()) {
-        if !list.iter().any(|session| session.id == pending.session_id) {
+        if !list.iter().any(|session| session.id == pending.key.session_id) {
             list.push(previous_session.clone());
         }
     }
     s.host_sessions = list;
-    // pending 必须绑定当前观测的 sessionId+generation；列表已推进到新代次或行消失时
-    // 立即作废旧在途动作，迟到的旧回执不得再改新行。
+    // pending 必须绑定当前观测的完整隔离键（sessionId + generation + 接管 ID）：
+    // 代次推进、同代次 handoff 变化或行消失时立即作废旧在途动作，迟到的旧回执不得再改新行。
     if let Some(pending) = s.debug_pending.clone() {
         let still_current = s
             .host_sessions
             .iter()
-            .find(|session| session.id == pending.session_id && session.is_debug())
+            .find(|session| session.id == pending.key.session_id && session.is_debug())
             .is_some_and(|session| {
                 session.debug.as_ref().is_some_and(|debug| {
-                    debug.generation == pending.generation
+                    debug.generation == pending.key.generation
+                        && takeover_key_from_debug(&session.id, debug) == pending.key
                         && (pending.op == "close" || debug.state == "open")
                 })
             });
@@ -2529,6 +2560,188 @@ mod tests {
         row
     }
 
+    fn debug_handoff_row(
+        generation: u64,
+        handoff_id: Option<&str>,
+        cpu: &str,
+        halted: bool,
+    ) -> SessionInfo {
+        let mut row = debug_session_row(
+            generation,
+            "online",
+            cpu,
+            halted,
+            false,
+            Some((generation, "human")),
+        );
+        if let Some(takeover) = row
+            .debug
+            .as_mut()
+            .and_then(|debug| debug.takeover.as_mut())
+        {
+            takeover.handoff_id = handoff_id.map(str::to_string);
+        }
+        row
+    }
+
+    fn takeover_observation_json(
+        generation: u64,
+        cpu: &str,
+        halted: bool,
+        handoff_id: Option<&str>,
+    ) -> String {
+        let takeover = match handoff_id {
+            Some(handoff_id) => format!(
+                "{{\"active\":true,\"actor\":\"human\",\"kind\":\"shell\",\"sessionId\":\"dbg-1\",\"generation\":{generation},\"handoffId\":\"{handoff_id}\",\"acquiredAt\":10}}"
+            ),
+            None => "null".to_string(),
+        };
+        format!(
+            "{{\"sessionId\":\"dbg-1\",\"projectKey\":\"demo\",\"deviceRef\":\"esp32s3:AA\",\"probeRef\":\"usb-jtag:AA\",\"state\":\"open\",\"generation\":{generation},\"cpu\":{{\"state\":\"{cpu}\",\"halted\":{halted},\"source\":\"openocd\",\"stale\":false}},\"cpuHalted\":{halted},\"link\":{{\"state\":\"online\"}},\"stale\":false,\"occupancy\":\"busy\",\"agent\":\"agent-alpha\",\"takeover\":{takeover}}}"
+        )
+    }
+
+    fn handoff_summary_json(
+        session_id: &str,
+        generation: u64,
+        handoff_id: &str,
+        stop_id: &str,
+    ) -> host_source::Json {
+        host_source::parse_json(&format!(
+            r#"{{"action":"release","handoffId":"{handoff_id}","handoff":{{"handoffId":"{handoff_id}","sessionId":"{session_id}","generation":{generation},"stopId":"{stop_id}","cpu":{{"state":"halted","halted":true}},"measurement":{{"point":"P","intent":"I"}},"breakpointDiff":{{"counts":{{"added":0,"removed":0,"preserved":0,"remainingTemporary":0}}}}}}}}"#
+        ))
+        .expect("handoff summary json")
+    }
+
+    fn release_result_json(handoff_id: &str, stop_id: &str) -> host_source::Json {
+        let observation = takeover_observation_json(2, "halted", true, None);
+        host_source::parse_json(&format!(
+            r#"{{"action":"release","takeoverActive":false,"handoffId":"{handoff_id}","handoff":{{"handoffId":"{handoff_id}","sessionId":"dbg-1","generation":2,"stopId":"{stop_id}","cpu":{{"state":"halted","halted":true}},"measurement":{{"point":"P","intent":"I"}},"breakpointDiff":{{"counts":{{"added":0,"removed":0,"preserved":0,"remainingTemporary":0}}}}}},"observation":{observation}}}"#
+        ))
+        .expect("release result json")
+    }
+
+    fn seed_takeover_local_state(
+        s: &mut State,
+        key: &crate::debug_takeover::DebugTakeoverKey,
+        handoff_id: &str,
+        tag: &str,
+    ) {
+        {
+            let draft = s.debug_takeover.bp_draft_mut(key);
+            draft.address = TextEdit::new("0x4000BEEF");
+            draft.length = 2;
+            draft.wait_timeout_ms = TextEdit::new("777");
+        }
+        let step_json = host_source::parse_json(&format!(
+            r#"{{"action":"step","beforePc":"0x40001000","afterPc":"0x40001004","pc":"0x40001004","stopId":"stop-{tag}","stopReason":"step","temporaryBreakpoints":1}}"#
+        ))
+        .expect("seed step json");
+        let (action, _) = crate::debug_takeover::parse_action_result("step", &step_json);
+        let bp_json = host_source::parse_json(&format!(
+            r#"{{"action":"breakpoint_temp_set","handle":"tbp-{tag}","address":"0x4000beef","length":2,"temporary":true,"alreadySet":false,"temporaryBreakpoints":1,"originalBreakpoints":3}}"#
+        ))
+        .expect("seed bp json");
+        let (_, bp) = crate::debug_takeover::parse_action_result("breakpoint_temp_set", &bp_json);
+        {
+            let state = s.debug_takeover.ensure_ledger(key);
+            if let Some(item) = bp {
+                state.upsert_temp_breakpoint(item);
+            }
+            if let Some(res) = action {
+                state.original_count = Some(3);
+                state.last_action = Some(res);
+            }
+        }
+        let summary = crate::debug_takeover::parse_handoff_summary(&handoff_summary_json(
+            "dbg-1",
+            2,
+            handoff_id,
+            &format!("stop-{tag}"),
+        ))
+        .expect("seed handoff summary");
+        s.debug_takeover.put_handoff(summary);
+    }
+
+    fn assert_takeover_local_state(
+        s: &State,
+        key: &crate::debug_takeover::DebugTakeoverKey,
+        handoff_id: &str,
+        tag: &str,
+    ) {
+        let draft = s.debug_takeover.bp_draft(key);
+        assert_eq!(draft.address.text, "0x4000BEEF", "草稿地址被覆盖");
+        assert_eq!(draft.length, 2, "草稿长度被覆盖");
+        assert_eq!(draft.wait_timeout_ms.text, "777", "草稿超时被覆盖");
+        let expected_stop = format!("stop-{tag}");
+        let expected_bp = format!("tbp-{tag}");
+        let ledger = s.debug_takeover.ledger_for(key).expect("台账保留");
+        assert_eq!(
+            ledger
+                .last_action
+                .as_ref()
+                .and_then(|action| action.stop_id.as_deref()),
+            Some(expected_stop.as_str()),
+            "台账最近动作被覆盖"
+        );
+        assert!(
+            ledger.temp_breakpoints.iter().any(|bp| bp.handle == expected_bp),
+            "台账临时断点被覆盖"
+        );
+        assert_eq!(ledger.original_count, Some(3));
+        let (slot_key, slot) = s
+            .debug_takeover
+            .handoff_slot("dbg-1", 2)
+            .expect("交接摘要保留");
+        assert_eq!(slot_key, key, "交接摘要键被覆盖");
+        assert_eq!(slot.summary.handoff_id, handoff_id, "交接摘要接管 ID 被覆盖");
+        assert_eq!(
+            slot.summary.stop_id.as_deref(),
+            Some(expected_stop.as_str()),
+            "交接摘要 stopId 被覆盖"
+        );
+    }
+
+    fn rotated_h1_fixture() -> (
+        State,
+        std::sync::mpsc::Receiver<HostCommand>,
+        crate::debug_takeover::DebugTakeoverKey,
+        crate::debug_takeover::DebugTakeoverKey,
+    ) {
+        let mut s = host_state();
+        apply_sessions(
+            &mut s,
+            vec![
+                session("s1"),
+                debug_handoff_row(2, Some("handoff-h1"), "halted", true),
+            ],
+        );
+        select_host_session(&mut s, "dbg-1");
+        let (tx, rx) = sync_channel(16);
+        s.host_cmd = Some(tx);
+        let h1 = crate::debug_takeover::DebugTakeoverKey::new(
+            "dbg-1",
+            2,
+            Some("handoff-h1".to_string()),
+        );
+        let h2 = crate::debug_takeover::DebugTakeoverKey::new(
+            "dbg-1",
+            2,
+            Some("handoff-h2".to_string()),
+        );
+        (s, rx, h1, h2)
+    }
+
+    fn rotate_to_h2(s: &mut State) {
+        apply_sessions(
+            s,
+            vec![
+                session("s1"),
+                debug_handoff_row(2, Some("handoff-h2"), "running", false),
+            ],
+        );
+    }
+
     fn takeover_observation(generation: u64, cpu: &str, halted: bool, takeover_active: bool) -> host_source::Json {
         let takeover = if takeover_active {
             format!("{{\"active\":true,\"actor\":\"human\",\"kind\":\"shell\",\"sessionId\":\"dbg-1\",\"generation\":{generation},\"acquiredAt\":10}}")
@@ -2607,7 +2820,7 @@ mod tests {
         let pending = s.debug_pending.clone().expect("pending");
         assert_eq!(pending.request_id, acquire_request);
         assert_eq!(pending.op, "acquire");
-        assert_eq!(pending.generation, 2);
+        assert_eq!(pending.key.generation, 2);
         let row = s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap();
         assert!(!row.debug.as_ref().unwrap().takeover_active(), "Host 读回前不得乐观显示已接管");
         assert_eq!(row.debug.as_ref().unwrap().cpu_state, "halted");
@@ -3153,6 +3366,305 @@ mod tests {
             vec![session("s1"), debug_session_row(3, "online", "running", false, false, None)],
         );
         assert!(s.debug_takeover.handoff_slot("dbg-1", 2).is_none(), "代次推进必须作废旧代次交接摘要");
+    }
+
+    #[test]
+    fn debug_same_generation_handoff_rotation_rejects_stale_step_bp_and_run_results() {
+        // 1. 在途 step：同会话同代次 h1 -> h2 后旧 pending 立即作废，迟到 step + 旧 observation 不得覆盖 h2。
+        let (mut s, rx, h1, h2) = rotated_h1_fixture();
+        assert!(debug_request_step(&mut s));
+        let step_req = recv_debug_takeover(&rx, "step", "dbg-1", 2);
+        assert_eq!(s.debug_pending.as_ref().map(|pending| pending.key.clone()), Some(h1.clone()));
+        rotate_to_h2(&mut s);
+        assert!(s.debug_pending.is_none(), "同代次 handoff 变化必须立即作废旧 pending");
+        seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+        let stale_step = host_source::parse_json(&format!(
+            r#"{{"action":"step","beforePc":"0x403c8ab8","afterPc":"0x403c8abb","pc":"0x403c8abb","stopId":"stop-from-h1","stopReason":"step","temporaryBreakpoints":1,"observation":{}}}"#,
+            takeover_observation_json(2, "halted", true, Some("handoff-h1"))
+        ))
+        .expect("stale step json");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: step_req,
+            session_id: "dbg-1".into(),
+            generation: 2,
+            op: "step".into(),
+            outcome: Ok(stale_step),
+        });
+        let debug = s
+            .host_sessions
+            .iter()
+            .find(|item| item.id == "dbg-1")
+            .unwrap()
+            .debug
+            .as_ref()
+            .unwrap();
+        assert!(debug.takeover_active());
+        assert_eq!(debug.cpu_state, "running", "旧 observation 不得把 h2 行覆盖回 h1 状态");
+        assert_eq!(
+            debug.takeover.as_ref().unwrap().handoff_id.as_deref(),
+            Some("handoff-h2"),
+            "旧 observation 不得把 h2 接管 ID 覆盖成 h1"
+        );
+        assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        assert!(s.debug_takeover.ledger_for(&h1).is_none(), "旧 h1 回执不得写入台账");
+        assert!(s.debug_error.is_none());
+
+        // 2. 在途 breakpoint_temp_set：迟到旧回执不得写 h2 台账或清 h2 草稿。
+        let (mut s, rx, h1, h2) = rotated_h1_fixture();
+        s.debug_takeover.bp_draft_mut(&h1).address = TextEdit::new("0x40001234");
+        s.debug_takeover.bp_draft_mut(&h1).length = 4;
+        assert!(debug_request_temp_breakpoint(&mut s));
+        let bp_req = recv_debug_takeover(&rx, "breakpoint_temp_set", "dbg-1", 2);
+        assert_eq!(s.debug_pending.as_ref().map(|pending| pending.key.clone()), Some(h1.clone()));
+        rotate_to_h2(&mut s);
+        assert!(s.debug_pending.is_none());
+        seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+        let stale_bp = host_source::parse_json(&format!(
+            r#"{{"action":"breakpoint_temp_set","handle":"tbp-from-h1","address":"0x40001234","length":4,"temporary":true,"alreadySet":false,"temporaryBreakpoints":1,"originalBreakpoints":1,"observation":{}}}"#,
+            takeover_observation_json(2, "halted", true, Some("handoff-h1"))
+        ))
+        .expect("stale bp json");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: bp_req,
+            session_id: "dbg-1".into(),
+            generation: 2,
+            op: "breakpoint_temp_set".into(),
+            outcome: Ok(stale_bp),
+        });
+        let debug = s
+            .host_sessions
+            .iter()
+            .find(|item| item.id == "dbg-1")
+            .unwrap()
+            .debug
+            .as_ref()
+            .unwrap();
+        assert_eq!(debug.cpu_state, "running");
+        assert_eq!(debug.takeover.as_ref().unwrap().handoff_id.as_deref(), Some("handoff-h2"));
+        assert!(
+            !s.debug_takeover
+                .ledger_for(&h2)
+                .unwrap()
+                .temp_breakpoints
+                .iter()
+                .any(|bp| bp.handle == "tbp-from-h1"),
+            "旧断点回执不得污染 h2 台账"
+        );
+        assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        assert!(s.debug_takeover.ledger_for(&h1).is_none());
+
+        // 3. 在途 run_to_breakpoint：迟到旧回执不得改写 h2 动作/断点台账。
+        let (mut s, rx, h1, h2) = rotated_h1_fixture();
+        s.debug_takeover.bp_draft_mut(&h1).address = TextEdit::new("0x40001234");
+        s.debug_takeover.bp_draft_mut(&h1).length = 4;
+        s.debug_takeover.bp_draft_mut(&h1).wait_timeout_ms = TextEdit::new("2500");
+        assert!(debug_request_run_to_breakpoint(&mut s));
+        let run_req = recv_debug_takeover(&rx, "run_to_breakpoint", "dbg-1", 2);
+        assert_eq!(s.debug_pending.as_ref().map(|pending| pending.key.clone()), Some(h1.clone()));
+        rotate_to_h2(&mut s);
+        assert!(s.debug_pending.is_none());
+        seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+        let stale_run = host_source::parse_json(&format!(
+            r#"{{"action":"run_to_breakpoint","pc":"0x403c8ab8","stopId":"stop-from-h1","stopReason":"breakpoint_hit","reachedTarget":true,"hit":{{"reason":"breakpoint_hit","handle":"tbp-from-h1","address":"0x40001234","temporary":true}},"target":{{"handle":"tbp-from-h1","address":"0x40001234","length":4}},"temporaryBreakpoints":1,"observation":{}}}"#,
+            takeover_observation_json(2, "halted", true, Some("handoff-h1"))
+        ))
+        .expect("stale run json");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: run_req,
+            session_id: "dbg-1".into(),
+            generation: 2,
+            op: "run_to_breakpoint".into(),
+            outcome: Ok(stale_run),
+        });
+        let debug = s
+            .host_sessions
+            .iter()
+            .find(|item| item.id == "dbg-1")
+            .unwrap()
+            .debug
+            .as_ref()
+            .unwrap();
+        assert_eq!(debug.cpu_state, "running");
+        assert_eq!(debug.takeover.as_ref().unwrap().handoff_id.as_deref(), Some("handoff-h2"));
+        assert!(
+            !s.debug_takeover
+                .ledger_for(&h2)
+                .unwrap()
+                .temp_breakpoints
+                .iter()
+                .any(|bp| bp.handle == "tbp-from-h1"),
+            "旧运行回执不得污染 h2 临时断点台账"
+        );
+        assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        assert!(s.debug_takeover.ledger_for(&h1).is_none());
+    }
+
+    #[test]
+    fn debug_same_generation_handoff_rotation_rejects_stale_release_and_cleanup_failures() {
+        // 1. release 成功回执迟到：不得清 h2 台账/草稿，也不得把旧 h1 摘要顶到最新。
+        let (mut s, rx, h1, h2) = rotated_h1_fixture();
+        assert!(debug_request(&mut s, "release"));
+        let release_req = recv_debug_takeover(&rx, "release", "dbg-1", 2);
+        assert_eq!(s.debug_pending.as_ref().map(|pending| pending.key.clone()), Some(h1.clone()));
+        rotate_to_h2(&mut s);
+        assert!(s.debug_pending.is_none());
+        seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: release_req,
+            session_id: "dbg-1".into(),
+            generation: 2,
+            op: "release".into(),
+            outcome: Ok(release_result_json("handoff-h1", "stop-from-h1")),
+        });
+        let debug = s
+            .host_sessions
+            .iter()
+            .find(|item| item.id == "dbg-1")
+            .unwrap()
+            .debug
+            .as_ref()
+            .unwrap();
+        assert!(debug.takeover_active(), "旧 release 观察不得把 h2 行改为已交还");
+        assert_eq!(debug.cpu_state, "running");
+        assert_eq!(debug.takeover.as_ref().unwrap().handoff_id.as_deref(), Some("handoff-h2"));
+        assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        assert!(s.debug_takeover.ledger_for(&h1).is_none());
+
+        // 2. release 失败回执迟到：不得把错误挂到 h2 上或触碰 h2 状态。
+        let (mut s, rx, _h1, h2) = rotated_h1_fixture();
+        assert!(debug_request(&mut s, "release"));
+        let release_req = recv_debug_takeover(&rx, "release", "dbg-1", 2);
+        rotate_to_h2(&mut s);
+        assert!(s.debug_pending.is_none());
+        seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: release_req,
+            session_id: "dbg-1".into(),
+            generation: 2,
+            op: "release".into(),
+            outcome: Err(host_source::RpcFailure {
+                code: "busy".to_string(),
+                message: "stale".to_string(),
+                reason: "session-taken-over".to_string(),
+                status: Some(200),
+                transport: false,
+            }),
+        });
+        assert!(s.debug_error.is_none(), "旧 release 失败不得挂到 h2");
+        assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        let debug = s
+            .host_sessions
+            .iter()
+            .find(|item| item.id == "dbg-1")
+            .unwrap()
+            .debug
+            .as_ref()
+            .unwrap();
+        assert!(debug.takeover_active());
+        assert_eq!(debug.takeover.as_ref().unwrap().handoff_id.as_deref(), Some("handoff-h2"));
+
+        // 3. close 清理失败/finalStateUnknown 迟到：不得移除 h2 行、造清理未确认或清空 h2 状态。
+        for case in 0..2 {
+            let (mut s, rx, _h1, h2) = rotated_h1_fixture();
+            debug_confirm_open(&mut s, crate::DebugConfirmKind::Disconnect);
+            debug_confirm_accept(&mut s);
+            let close_req = recv_debug_takeover(&rx, "close", "dbg-1", 2);
+            rotate_to_h2(&mut s);
+            assert!(s.debug_pending.is_none());
+            seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+            let outcome = if case == 0 {
+                Ok(host_source::parse_json(
+                    "{\"action\":\"close\",\"closed\":true,\"finalStateUnknown\":true,\"cleanup\":{\"debugRegisterCleanup\":{\"ok\":true},\"manualPause\":\"left_halted_manual\"},\"finalCores\":[{\"state\":\"unknown\",\"reason\":\"outcome-unknown\"}]}",
+                )
+                .expect("final unknown close"))
+            } else {
+                Err(cleanup_failure_failure())
+            };
+            apply_host_event(&mut s, HostEvent::DebugTakeover {
+                request_id: close_req,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "close".into(),
+                outcome,
+            });
+            let debug = s
+                .host_sessions
+                .iter()
+                .find(|item| item.id == "dbg-1")
+                .expect("h2 行必须保留")
+                .debug
+                .as_ref()
+                .unwrap();
+            assert!(debug.takeover_active(), "case={case}");
+            assert_eq!(debug.cpu_state, "running", "case={case}");
+            assert_eq!(debug.takeover.as_ref().unwrap().handoff_id.as_deref(), Some("handoff-h2"));
+            assert_eq!(s.host_selected.as_deref(), Some("dbg-1"), "case={case}");
+            assert!(s.debug_cleanup_failed.is_none(), "case={case}: 旧 close 不得造清理未确认");
+            assert!(s.debug_error.is_none(), "case={case}: 旧 close 不得挂错误");
+            assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        }
+    }
+
+    #[test]
+    fn debug_same_generation_handoff_rotation_rejects_stale_acquire_receipt() {
+        let mut s = host_state();
+        apply_sessions(
+            &mut s,
+            vec![
+                session("s1"),
+                debug_session_row(2, "online", "running", false, false, None),
+            ],
+        );
+        select_host_session(&mut s, "dbg-1");
+        let (tx, rx) = sync_channel(16);
+        s.host_cmd = Some(tx);
+        assert!(debug_request(&mut s, "acquire"));
+        let acquire_req = recv_debug_takeover(&rx, "acquire", "dbg-1", 2);
+        let cold_key = crate::debug_takeover::DebugTakeoverKey::new("dbg-1", 2, None);
+        assert_eq!(s.debug_pending.as_ref().map(|pending| pending.key.clone()), Some(cold_key));
+        let h2 = crate::debug_takeover::DebugTakeoverKey::new(
+            "dbg-1",
+            2,
+            Some("handoff-h2".to_string()),
+        );
+        rotate_to_h2(&mut s);
+        assert!(s.debug_pending.is_none(), "同代次出现新 handoff 必须立即作废旧 acquire pending");
+        seed_takeover_local_state(&mut s, &h2, "handoff-h2", "h2");
+        let stale_acquire = host_source::parse_json(&format!(
+            r#"{{"action":"acquire","takeoverActive":true,"handoffId":"handoff-h1","measurement":{{"point":null,"intent":null}},"observation":{}}}"#,
+            takeover_observation_json(2, "halted", true, Some("handoff-h1"))
+        ))
+        .expect("stale acquire json");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: acquire_req,
+            session_id: "dbg-1".into(),
+            generation: 2,
+            op: "acquire".into(),
+            outcome: Ok(stale_acquire),
+        });
+        let debug = s
+            .host_sessions
+            .iter()
+            .find(|item| item.id == "dbg-1")
+            .unwrap()
+            .debug
+            .as_ref()
+            .unwrap();
+        assert!(debug.takeover_active());
+        assert_eq!(debug.cpu_state, "running", "旧 acquire observation 不得覆盖 h2 行");
+        assert_eq!(
+            debug.takeover.as_ref().unwrap().handoff_id.as_deref(),
+            Some("handoff-h2"),
+            "旧 acquire 回执不得把接管 ID 改回 h1"
+        );
+        assert_takeover_local_state(&s, &h2, "handoff-h2", "h2");
+        let h1 = crate::debug_takeover::DebugTakeoverKey::new(
+            "dbg-1",
+            2,
+            Some("handoff-h1".to_string()),
+        );
+        assert!(s.debug_takeover.ledger_for(&h1).is_none(), "旧 acquire 回执不得新建 h1 台账");
+        assert!(s.debug_error.is_none());
     }
 
 }

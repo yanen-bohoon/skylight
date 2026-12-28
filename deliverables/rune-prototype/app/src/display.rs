@@ -3204,7 +3204,7 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
     let pending_op = s
         .debug_pending
         .as_ref()
-        .filter(|pending| pending.session_id == id)
+        .filter(|pending| pending.key.session_id == id)
         .map(|pending| pending.op.clone());
     let pending = pending_op.is_some();
     let debug = session.as_ref().and_then(|session| session.debug.as_ref());

@@ -457,6 +457,10 @@ impl DebugTakeoverPanel {
             .retain(|key, _| !key.matches_session_generation(session_id, generation));
     }
 
+    pub(crate) fn clear_bp_draft_for_key(&mut self, key: &DebugTakeoverKey) {
+        self.bp_drafts.remove(key);
+    }
+
     pub(crate) fn ledger_for(&self, key: &DebugTakeoverKey) -> Option<&DebugTakeoverSessionState> {
         self.ledgers.get(key)
     }
@@ -475,6 +479,10 @@ impl DebugTakeoverPanel {
     pub(crate) fn clear_session_state_for(&mut self, session_id: &str, generation: Option<u64>) {
         self.ledgers
             .retain(|key, _| !key.matches_session_generation(session_id, generation));
+    }
+
+    pub(crate) fn clear_session_state_for_key(&mut self, key: &DebugTakeoverKey) {
+        self.ledgers.remove(key);
     }
 
     /// 保存一条交接摘要；按会话/代次/接管 ID 独立保存，复制状态不跨摘要共享。
@@ -542,6 +550,10 @@ impl DebugTakeoverPanel {
     pub(crate) fn clear_handoff_for(&mut self, session_id: &str, generation: Option<u64>) {
         self.handoffs
             .retain(|(key, _)| !key.matches_session_generation(session_id, generation));
+    }
+
+    pub(crate) fn clear_handoff_for_key(&mut self, key: &DebugTakeoverKey) {
+        self.handoffs.retain(|(existing, _)| existing != key);
     }
 
     pub(crate) fn invalidate_mismatched_generation(&mut self, session_id: &str, live_generation: u64) {
