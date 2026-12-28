@@ -4,7 +4,7 @@
 //! `sessions.persistent.timeline` 按轮懒加载事件 + 原始归档 NDJSON（base64）。
 //! 原始终端流在导出/渲染层转成原生 ANSI span（非整图、非审批 UI）。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,8 +27,6 @@ pub(crate) const ARCHIVE_PAGE_BYTES: u64 = 64 * 1024;
 const MAX_LIVE_LINES: usize = 5000;
 /// 淘汰缺口可核验行身份的有界证据容量；超出后明确累计为未核实缺口，不静默丢失。
 const MAX_TRACKED_MISSING: usize = MAX_LIVE_LINES;
-/// `archive_consumed` 消费账本条目上限；超出后按最旧消费顺序回收，避免长会话无界增长。
-const MAX_ARCHIVE_CONSUMED_ENTRIES: usize = MAX_TRACKED_MISSING;
 const ROW_HEIGHT: f32 = 30.0;
 
 /// 窄窗阈值（逻辑像素）：低于此宽度侧栏改为覆盖抽屉。
@@ -539,13 +537,9 @@ pub(crate) struct RoundState {
     pub(crate) archive_backfill_exhausted: bool,
     /// 实时淘汰发生时时间线正忙/尚未加载，完成后继续发起追补。
     pub(crate) archive_backfill_pending: bool,
-    /// 已加载归档行的身份索引（每条归档记录只计一次），并内嵌已回收合并的消费次数；
-    /// 可用余量 = `loaded - consumed - archive_consumed`，避免另存一份完整身份。
+    /// 已加载归档行的身份索引（每条归档记录只计一次）及该身份的消费次数；
+    /// 可用余量 = `loaded - consumed`，归档范围重读时保留 `consumed`，避免同一记录重复抵扣。
     pub(crate) archive_pool: HashMap<LineIdentity, ArchivePoolEntry>,
-    /// 尚未回收的近期归档消费次数；归档范围重读时保留，避免同一记录重复抵扣。
-    /// 条目数由 `MAX_ARCHIVE_CONSUMED_ENTRIES` 有界约束，超出后把最旧条目并入 `archive_pool`。
-    pub(crate) archive_consumed: HashMap<LineIdentity, u64>,
-    archive_consumed_order: VecDeque<LineIdentity>,
     pub(crate) gaps: Vec<PersistentGap>,
     pub(crate) request: Option<u64>,
     pub(crate) error: Option<String>,
@@ -1722,27 +1716,6 @@ fn apply_live_cap(live: &mut LiveRoundState) -> u64 {
     }
 }
 
-fn bake_archive_consumed(round: &mut RoundState, identity: LineIdentity) {
-    let Some(consumed) = round.archive_consumed.remove(&identity) else {
-        return;
-    };
-    let entry = round.archive_pool.entry(identity).or_default();
-    entry.consumed = entry.consumed.saturating_add(consumed);
-}
-
-fn reclaim_archive_consumed(round: &mut RoundState) {
-    while round.archive_consumed.len() > MAX_ARCHIVE_CONSUMED_ENTRIES {
-        let Some(identity) = round.archive_consumed_order.pop_front() else {
-            let Some(identity) = round.archive_consumed.keys().next().cloned() else {
-                break;
-            };
-            bake_archive_consumed(round, identity);
-            continue;
-        };
-        bake_archive_consumed(round, identity);
-    }
-}
-
 /// 用已加载归档记录的身份计数净额（总账 - 已核销）一对一核销缺失项；
 /// 同一归档出现只能消费一次，重读同一归档范围也不会重复核销。
 fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundState) -> u64 {
@@ -1756,22 +1729,15 @@ fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundSt
         if need == 0 {
             continue;
         }
-        let (loaded, baked) = round
-            .archive_pool
-            .get(&key)
-            .map_or((0, 0), |entry| (entry.loaded, entry.consumed));
-        let consumed = round.archive_consumed.get(&key).copied().unwrap_or(0);
-        let available = loaded.saturating_sub(baked).saturating_sub(consumed);
+        let Some(entry) = round.archive_pool.get_mut(&key) else {
+            continue;
+        };
+        let available = entry.loaded.saturating_sub(entry.consumed);
         if available == 0 {
             continue;
         }
         let take = need.min(available);
-        let value = round.archive_consumed.entry(key.clone()).or_insert(0);
-        let newly_consumed = *value == 0;
-        *value += take;
-        if newly_consumed {
-            round.archive_consumed_order.push_back(key.clone());
-        }
+        entry.consumed = entry.consumed.saturating_add(take);
         let remaining = need - take;
         if remaining == 0 {
             live.missing.remove(&key);
@@ -1782,7 +1748,6 @@ fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundSt
         live.dropped = live.dropped.saturating_sub(take);
         recovered += take;
     }
-    reclaim_archive_consumed(round);
     recovered
 }
 
@@ -2388,15 +2353,12 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
             *archive_counts.entry(archive_line_identity(line)).or_insert(0) += 1;
             items.push((line.t.unwrap_or(0.0), 2, raw_seq, Item::Raw(line.clone())));
         }
-        // 已被淘汰补缺消费的归档出现（含已回收并入归档索引的）仍作为归档行显示，
+        // 已被淘汰补缺消费的归档出现仍作为归档行显示，
         // 但不能再次抵扣实时窗口中的同身份行，否则会静默少显示一条仍在窗口内的记录。
         for (identity, entry) in &rs.archive_pool {
-            let consumed = entry
-                .consumed
-                .saturating_add(rs.archive_consumed.get(identity).copied().unwrap_or(0));
-            if consumed > 0 {
+            if entry.consumed > 0 {
                 if let Some(remaining) = archive_counts.get_mut(identity) {
-                    *remaining = remaining.saturating_sub(consumed);
+                    *remaining = remaining.saturating_sub(entry.consumed);
                 }
             }
         }
@@ -6781,9 +6743,8 @@ mod tests {
             );
             assert_eq!(
                 round.archive_pool.get(&dup_identity).map(|entry| entry.consumed),
-                Some(0)
+                Some(1)
             );
-            assert_eq!(round.archive_consumed.get(&dup_identity), Some(&1));
         }
         let rt = render(s, 1280.0, 800.0, 1.0);
         assert!(has_text(&rt, "已淘汰 3 条"));
@@ -6901,23 +6862,12 @@ mod tests {
 
     struct LedgerMeasurement {
         total_lines: usize,
-        entries: usize,
-        active_approx_bytes: usize,
-        fifo_entries: usize,
-        fifo_capacity: usize,
-        fifo_approx_bytes: usize,
-        baked_entries: usize,
+        consumed_entries: usize,
+        consumed_count: u64,
         pool_entries: usize,
         pool_consumed_extra_bytes: usize,
         raw_lines: usize,
         dropped: u64,
-    }
-
-    fn identity_string_heap(identity: &LineIdentity) -> usize {
-        identity.s.capacity()
-            + identity.direction.capacity()
-            + identity.actor.capacity()
-            + identity.x.capacity()
     }
 
     fn measure_archive_consumed_ledger(total_lines: usize) -> LedgerMeasurement {
@@ -6967,38 +6917,23 @@ mod tests {
         let live = &view.live_rounds["run_1"];
         assert_eq!(live.dropped, 0, "归档已覆盖全部淘汰缺口");
         assert_eq!(live.missing_unverified, 0);
-        let entries = round.archive_consumed.len();
-        let active_approx_bytes = round.archive_consumed.capacity()
-            * (std::mem::size_of::<(LineIdentity, u64)>() + 1)
-            + round
-                .archive_consumed
-                .keys()
-                .map(identity_string_heap)
-                .sum::<usize>();
-        let fifo_entries = round.archive_consumed_order.len();
-        let fifo_capacity = round.archive_consumed_order.capacity();
-        let fifo_approx_bytes = fifo_capacity * std::mem::size_of::<LineIdentity>()
-            + round
-                .archive_consumed_order
-                .iter()
-                .map(identity_string_heap)
-                .sum::<usize>();
-        let baked_entries = round
+        let consumed_entries = round
             .archive_pool
             .values()
             .filter(|entry| entry.consumed > 0)
             .count();
+        let consumed_count = round
+            .archive_pool
+            .values()
+            .map(|entry| entry.consumed)
+            .sum::<u64>();
         let pool_consumed_extra_bytes = round.archive_pool.capacity()
             * (std::mem::size_of::<ArchivePoolEntry>() - std::mem::size_of::<u64>());
         assert!(pages > 0);
         LedgerMeasurement {
             total_lines,
-            entries,
-            active_approx_bytes,
-            fifo_entries,
-            fifo_capacity,
-            fifo_approx_bytes,
-            baked_entries,
+            consumed_entries,
+            consumed_count,
             pool_entries: round.archive_pool.len(),
             pool_consumed_extra_bytes,
             raw_lines: round.raw_lines.len(),
@@ -7014,58 +6949,37 @@ mod tests {
             .collect();
         for m in &measurements {
             eprintln!(
-                "archive_consumed_ledger total_lines={} entries={} active_approx_bytes={} fifo_entries={} fifo_capacity={} fifo_approx_bytes={} baked_entries={} pool_entries={} pool_consumed_extra_bytes={} raw_lines={} dropped={}",
+                "archive_consumed_ledger total_lines={} consumed_entries={} consumed_count={} separate_entries=0 separate_approx_bytes=0 fifo_entries=0 fifo_capacity=0 fifo_approx_bytes=0 pool_entries={} pool_consumed_extra_bytes={} raw_lines={} dropped={}",
                 m.total_lines,
-                m.entries,
-                m.active_approx_bytes,
-                m.fifo_entries,
-                m.fifo_capacity,
-                m.fifo_approx_bytes,
-                m.baked_entries,
+                m.consumed_entries,
+                m.consumed_count,
                 m.pool_entries,
                 m.pool_consumed_extra_bytes,
                 m.raw_lines,
                 m.dropped
             );
         }
-        assert_eq!(
-            measurements[0].entries, 1_000,
-            "未达上限前仍需逐条记录已消费归档出现"
-        );
-        assert_eq!(measurements[0].fifo_entries, measurements[0].entries);
-        assert_eq!(
-            measurements[0].baked_entries, 0,
-            "未越界前不应并入归档索引"
-        );
         for m in &measurements {
-            assert!(
-                m.entries <= MAX_ARCHIVE_CONSUMED_ENTRIES,
-                "消费映射必须有界：{} 行输出后 {} 条",
-                m.total_lines,
-                m.entries
+            assert_eq!(
+                m.consumed_entries as u64,
+                (m.total_lines - MAX_LIVE_LINES) as u64,
+                "被淘汰的归档出现全部直接计入归档索引的消费字段：{} 行输出后",
+                m.total_lines
             );
             assert_eq!(
-                m.fifo_entries, m.entries,
-                "FIFO 队列必须与消费映射同界且同步：{} 行输出后",
+                m.consumed_count,
+                (m.total_lines - MAX_LIVE_LINES) as u64,
+                "同一归档记录只核销一次：{} 行输出后",
+                m.total_lines
+            );
+            assert_eq!(
+                m.pool_entries, m.total_lines,
+                "归档索引逐条记录已加载归档出现：{} 行输出后",
                 m.total_lines
             );
             assert!(
-                m.fifo_capacity <= MAX_ARCHIVE_CONSUMED_ENTRIES * 2,
-                "FIFO 队列容量必须有界：{} 行输出后容量 {}",
-                m.total_lines,
-                m.fifo_capacity
-            );
-            assert!(
-                m.active_approx_bytes < 3_000_000,
-                "消费映射含键字符串内存必须有界：{} 行输出后约 {} 字节",
-                m.total_lines,
-                m.active_approx_bytes
-            );
-            assert!(
-                m.fifo_approx_bytes < 2_000_000,
-                "FIFO 队列含克隆键字符串内存必须有界：{} 行输出后约 {} 字节",
-                m.total_lines,
-                m.fifo_approx_bytes
+                m.consumed_entries <= m.pool_entries,
+                "归档索引内消费条目不得超过索引条目"
             );
             assert!(
                 m.pool_consumed_extra_bytes < 2_000_000,
@@ -7073,27 +6987,21 @@ mod tests {
                 m.total_lines,
                 m.pool_consumed_extra_bytes
             );
-            assert!(
-                m.baked_entries <= m.pool_entries,
-                "并入归档索引的消费条目不得超过索引条目"
-            );
+            assert_eq!(m.raw_lines, m.total_lines);
+            assert_eq!(m.dropped, 0);
         }
         assert_eq!(
-            measurements[1].entries, MAX_ARCHIVE_CONSUMED_ENTRIES,
-            "长会话到达上限后应保持有界"
+            measurements[0].consumed_entries, 1_000,
+            "长会话初期消费逐条计入归档索引"
         );
         assert_eq!(
-            measurements[2].entries, measurements[1].entries,
-            "输出量增加 10 倍时账本条目数不得继续增长"
+            measurements[1].consumed_entries, MAX_LIVE_LINES,
+            "输出两倍窗口后消费条目与淘汰数一致"
         );
         assert_eq!(
-            measurements[2].fifo_entries, MAX_ARCHIVE_CONSUMED_ENTRIES,
-            "输出量增加 10 倍时 FIFO 队列条目数不得继续增长"
-        );
-        assert_eq!(
-            measurements[2].baked_entries,
-            measurements[2].total_lines - MAX_LIVE_LINES - MAX_ARCHIVE_CONSUMED_ENTRIES,
-            "超出有界映射的消费记录全部并入归档索引"
+            measurements[2].consumed_entries,
+            measurements[2].total_lines - MAX_LIVE_LINES,
+            "输出量增加 10 倍时消费全部内嵌归档索引，不再另存重复账本"
         );
     }
 
@@ -7200,19 +7108,15 @@ mod tests {
             let view = &s.persistent.sessions["ps_1"];
             let round = &view.timelines["run_1"];
             let live = &view.live_rounds["run_1"];
-            assert_eq!(live.dropped, 0, "越界前 5001 条同归档淘汰均已核销");
-            assert_eq!(round.archive_consumed.len(), MAX_ARCHIVE_CONSUMED_ENTRIES);
-            assert!(
-                round.archive_consumed.get(&identity0).is_none(),
-                "最旧消费条目已从近期映射回收"
-            );
+            assert_eq!(live.dropped, 0, "5001 条同归档淘汰均已核销");
             let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
             assert_eq!(
                 (entry0.loaded, entry0.consumed),
                 (1, 1),
-                "回收的消费次数必须并入归档索引，不得恢复额度"
+                "消费次数直接计入归档索引，不得恢复额度"
             );
-            assert_eq!(round.archive_consumed.get(&identity_last), Some(&1));
+            let entry_last = round.archive_pool.get(&identity_last).expect("identity_last in pool");
+            assert_eq!((entry_last.loaded, entry_last.consumed), (1, 1));
         }
 
         // 已并入索引的消费不得遮掉仍在实时窗口的同身份行。
@@ -7252,7 +7156,6 @@ mod tests {
             );
             assert_eq!(live.missing.get(&identity0), Some(&1));
             assert_eq!(live.missing_tracked, 1);
-            assert!(round.archive_consumed.get(&identity0).is_none());
             let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
             assert_eq!((entry0.loaded, entry0.consumed), (1, 1));
         }
@@ -7286,10 +7189,13 @@ mod tests {
                 "同页重读后已并入索引的消费不得重新获得额度"
             );
             assert_eq!(live.missing.get(&identity0), Some(&1));
-            assert_eq!(round.archive_consumed.len(), MAX_ARCHIVE_CONSUMED_ENTRIES);
             let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
             assert_eq!((entry0.loaded, entry0.consumed), (1, 1));
             assert_eq!(round.archive_pool.len(), MAX_LIVE_LINES + 1);
+            assert_eq!(
+                round.archive_pool.values().filter(|entry| entry.consumed > 0).count(),
+                MAX_LIVE_LINES + 1
+            );
         }
     }
 
@@ -7328,13 +7234,11 @@ mod tests {
             let live = &view.live_rounds["run_1"];
             assert_eq!(live.dropped, 0, "新增同身份归档记录可核销缺口");
             assert!(live.missing.is_empty());
-            assert_eq!(round.archive_consumed.len(), MAX_ARCHIVE_CONSUMED_ENTRIES);
-            assert_eq!(round.archive_consumed.get(&identity0), Some(&1));
             let entry0 = round.archive_pool.get(&identity0).expect("identity0 in pool");
             assert_eq!(
                 (entry0.loaded, entry0.consumed),
-                (2, 1),
-                "新增记录计入 loaded，旧消费仍留在索引内"
+                (2, 2),
+                "新增记录计入 loaded，旧消费累计留在索引内"
             );
             let identity1 = line_identity(Some(1_001.0), "rx", "rx", "", &texts[1]);
             let entry1 = round.archive_pool.get(&identity1).expect("identity1 in pool");
