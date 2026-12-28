@@ -529,8 +529,10 @@ pub(crate) struct RoundState {
     pub(crate) archive_backfill_exhausted: bool,
     /// 实时淘汰发生时时间线正忙/尚未加载，完成后继续发起追补。
     pub(crate) archive_backfill_pending: bool,
-    /// 已加载归档行的可核验身份计数池；每一条归档记录只能核销一个缺失项。
+    /// 已加载归档行的身份计数总账（每条归档记录只计一次）；可用余量 = 总账 - `archive_consumed`。
     pub(crate) archive_pool: HashMap<LineIdentity, u64>,
+    /// 已用于核销淘汰缺口的归档出现次数；归档范围重读时保留，避免同一记录重复抵扣。
+    pub(crate) archive_consumed: HashMap<LineIdentity, u64>,
     pub(crate) gaps: Vec<PersistentGap>,
     pub(crate) request: Option<u64>,
     pub(crate) error: Option<String>,
@@ -1695,7 +1697,8 @@ fn apply_live_cap(live: &mut LiveRoundState) -> u64 {
     }
 }
 
-/// 用已加载归档记录的身份计数池一对一核销缺失项；同一条归档记录不会被消费两次。
+/// 用已加载归档记录的身份计数净额（总账 - 已核销）一对一核销缺失项；
+/// 同一归档出现只能消费一次，重读同一归档范围也不会重复核销。
 fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundState) -> u64 {
     if live.missing.is_empty() {
         return 0;
@@ -1707,14 +1710,14 @@ fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundSt
         if need == 0 {
             continue;
         }
-        let Some(available) = round.archive_pool.get_mut(&key) else {
-            continue;
-        };
-        if *available == 0 {
+        let total = round.archive_pool.get(&key).copied().unwrap_or(0);
+        let consumed = round.archive_consumed.get(&key).copied().unwrap_or(0);
+        let available = total.saturating_sub(consumed);
+        if available == 0 {
             continue;
         }
-        let take = need.min(*available);
-        *available -= take;
+        let take = need.min(available);
+        *round.archive_consumed.entry(key.clone()).or_insert(0) += take;
         let remaining = need - take;
         if remaining == 0 {
             live.missing.remove(&key);
@@ -2329,6 +2332,13 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
             raw_seq += 1;
             *archive_counts.entry(archive_line_identity(line)).or_insert(0) += 1;
             items.push((line.t.unwrap_or(0.0), 2, raw_seq, Item::Raw(line.clone())));
+        }
+        // 已被淘汰补缺消费的归档出现仍作为归档行显示，但不能再次抵扣实时窗口中的
+        // 同身份行，否则跨淘汰边界会静默少显示一条仍在窗口内的记录。
+        for (identity, consumed) in &rs.archive_consumed {
+            if let Some(remaining) = archive_counts.get_mut(identity) {
+                *remaining = remaining.saturating_sub(*consumed);
+            }
         }
         // 所有归档页（含 >64 KiB 后页）与实时行做身份精确的一对多计数去重：
         // 相同文本但方向/来源/操作者/精确时间不同的独立记录都保留。
@@ -6558,6 +6568,158 @@ mod tests {
         assert!(has_text(&rt, "已淘汰 5010 条"));
         assert!(has_text(&rt, "含 10 条未核实缺口"));
         assert!(has_text(&rt, "无法补齐"));
+    }
+
+    #[test]
+    fn live_eviction_consumed_archive_does_not_hide_still_live_duplicate() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "跨淘汰边界", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(1_000.0, "rx", "dup\n"), raw(1_002.0, "rx", "cap-2\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, page1);
+        let live_specs: Vec<(String, f64)> = (0..(MAX_LIVE_LINES as u64 + 1))
+            .map(|i| match i {
+                0 | 1 => ("dup\n".to_string(), 1_000.0),
+                2 => ("cap-2\n".to_string(), 1_002.0),
+                _ => (format!("cap-{i}\n"), 1_000.0 + i as f64),
+            })
+            .collect();
+        let live_lines: Vec<LogEntry> = live_specs
+            .iter()
+            .enumerate()
+            .map(|(i, (text, at))| live_entry(i as u64 + 1, text, "device", *at))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &live_lines);
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 0, "首条 dup 被既有归档核销");
+            assert_eq!(
+                live.lines.iter().filter(|line| line.x == "dup").count(),
+                1,
+                "第二条同身份 dup 仍在实时窗口"
+            );
+        }
+        let session = s.host_sessions.iter().find(|item| item.active).expect("selected session").clone();
+        let theme = crate::tokens::dark();
+        let rows = rows_for_session(&s, &session, now_epoch_ms(), &theme);
+        let dup_rows = rows
+            .iter()
+            .filter(|row| matches!(&row.kind, RowKind::Raw { text, .. } if text == "dup"))
+            .count();
+        assert_eq!(dup_rows, 2, "归档 dup + 仍在窗口的第二条 dup 必须渲染 2 行");
+    }
+
+    #[test]
+    fn archive_reread_same_page_keeps_eviction_gap_ledger_idempotent() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "同页重读", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(1_000.0, "rx", "dup\n"), raw(1_002.0, "rx", "cap-2\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        let old_eof = page1.next_offset_bytes;
+        respond_timeline(&mut s, &rx, page1.clone());
+        let live_specs: Vec<(String, f64)> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| match i {
+                0 | 1 => ("dup\n".to_string(), 1_000.0),
+                2 | 3 | 4 => (format!("cap-{i}\n"), 1_000.0 + i as f64),
+                _ => (format!("cap-{i}\n"), 1_000.0 + i as f64),
+            })
+            .collect();
+        let live_lines: Vec<LogEntry> = live_specs
+            .iter()
+            .enumerate()
+            .map(|(i, (text, at))| live_entry(i as u64 + 1, text, "device", *at))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &live_lines);
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 3, "既有归档核销一条 dup 和 cap-2 后剩 3 条");
+            assert_eq!(live.missing_tracked, 3);
+            assert_eq!(live.missing_unverified, 0);
+        }
+        let (breq, bdev, bround, bev, boff, _) = expect_timeline_command(&rx);
+        assert_eq!(boff, old_eof);
+        let mut empty = timeline(&r, vec![], &[], true, "", vec![], true, 1);
+        empty.next_offset_bytes = boff; // 旧 EOF 空页且偏移不变
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: breq,
+                dev_session_id: bdev,
+                round_id: bround,
+                event_offset: bev,
+                offset_bytes: boff,
+                outcome: Ok(empty),
+            },
+        );
+        assert_eq!(s.persistent.sessions["ps_1"].live_rounds["run_1"].dropped, 3);
+
+        retry_round_timeline(&mut s, "ps_1", "run_1");
+        let (rreq, rdev, rround, rev, roff, _) = expect_timeline_command(&rx);
+        assert_eq!(rev, 0);
+        assert_eq!(roff, 0, "retry 从 0 重读同一首屏");
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: rreq,
+                dev_session_id: rdev,
+                round_id: rround,
+                event_offset: rev,
+                offset_bytes: roff,
+                outcome: Ok(page1),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let round = &view.timelines["run_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(
+                live.dropped, 3,
+                "重读相同归档首屏不得让已消耗 dup 再次核销缺口"
+            );
+            assert_eq!(live.missing_tracked, 3);
+            assert_eq!(live.missing_unverified, 0);
+            let dup_identity = archive_line_identity(
+                round
+                    .raw_lines
+                    .iter()
+                    .find(|line| line.x.trim_end_matches(['\r', '\n']) == "dup")
+                    .expect("same-page raw dup"),
+            );
+            assert_eq!(round.archive_pool.get(&dup_identity), Some(&1));
+            assert_eq!(round.archive_consumed.get(&dup_identity), Some(&1));
+        }
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "已淘汰 3 条"));
     }
 
 }
