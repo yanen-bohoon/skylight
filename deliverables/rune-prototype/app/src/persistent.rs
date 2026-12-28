@@ -255,6 +255,10 @@ fn system_offset_ms(ms: f64) -> i64 {
         tm_wday: i32,
         tm_yday: i32,
         tm_isdst: i32,
+        // glibc/musl/macOS `struct tm` 在 9 个 int 之后还有 gmtoff/zone；
+        // 省略会让 localtime_r 越界写入栈上缓冲区。
+        tm_gmtoff: c_long,
+        tm_zone: *const std::os::raw::c_char,
     }
     unsafe extern "C" {
         fn tzset();
