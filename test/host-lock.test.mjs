@@ -335,7 +335,9 @@ test('takeover: all three conditions or host/already-running', async (t) => {
   // 三条件全满足才允许接管。
   {
     const paths = await lockDir(t);
-    await writeFile(paths.lockFile, JSON.stringify({ v: 1, pid: 888, pipe: paths.pipe, discoveryFile: 'd', startedAt: 1 }));
+    // 锁主人用本进程 pid：真实进程表里必然活着。只有注入的 isProcessAlive 真的生效才会判死；
+    // 旧实现忽略注入、直接查真实 pid 888，Windows runner 上偶发存在 pid 888 时这条会瞬态变红。
+    await writeFile(paths.lockFile, JSON.stringify({ v: 1, pid: process.pid, pipe: paths.pipe, discoveryFile: 'd', startedAt: 1 }));
     const health = await fakeHealth(t, { pid: 4321 });
     await writeFile(join(paths.directory, 'host-4321-dddd4444.json'), JSON.stringify({ v: 1, pid: 4321, url: health.url, token: token43(7) }));
     const result = await acquireInstance({
@@ -347,10 +349,62 @@ test('takeover: all three conditions or host/already-running', async (t) => {
       spawn: () => fakeChild({ emitOn: 'never' }),
       settle: async () => ({ ready: true, hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION }, url: health.url, discoveryFile: join(paths.directory, 'host-4321-dddd4444.json') }),
     });
-    assert.equal(result.ok, true);
+    assert.equal(result.ok, true, JSON.stringify(result.error ?? {}));
     assert.equal(result.mode, 'spawn');
     assert.equal(result.takeover, true);
   }
+});
+
+test('takeover: injected isProcessAlive decides pid death, not the real host pid', async (t) => {
+  const env = fixture();
+  const paths = await lockDir(t);
+  const base = {
+    now: env.now,
+    // 判死重试也走假钟：不再真等 150ms，测试只依赖注入的同步原语。
+    sleep: async (ms) => { env.clock.advance(ms); },
+    shellMode: 'never',
+    warn: env.warn,
+  };
+  const lockText = JSON.stringify({ v: 1, pid: process.pid, pipe: paths.pipe, discoveryFile: 'missing-discovery.json', startedAt: 1 });
+  let spawned = 0;
+
+  // 注入"活着"：真实 pid 是本进程，注入结果必须压过真实检查 → host/already-running。
+  await writeFile(paths.lockFile, lockText);
+  const alive = await acquireInstance({
+    ...base,
+    ...paths,
+    hello: async () => null,
+    isProcessAlive: () => true,
+    probeHealth: async () => ({ state: 'dead' }),
+    spawn: () => { spawned += 1; return fakeChild({ emitOn: 'never' }); },
+    settle: async () => assert.fail('owner-alive 不许进入 settle'),
+  });
+  assert.equal(alive.ok, false);
+  assert.equal(alive.error.code, 'host/already-running');
+  assert.equal(alive.error.details.reason, 'owner-alive');
+  assert.equal(existsSync(paths.lockFile), true, '不是我们的锁，不许删');
+  assert.equal(spawned, 0, '主人活着时不许 spawn');
+
+  // 注入"死了"：同样真实存活的 pid 必须按注入判死并接管——旧实现忽略注入会在这里稳定失败。
+  const dead = await acquireInstance({
+    ...base,
+    ...paths,
+    hello: async () => null,
+    isProcessAlive: () => false,
+    probeHealth: async () => ({ state: 'alive', pid: 4321 }),
+    spawn: () => { spawned += 1; return fakeChild({ emitOn: 'never' }); },
+    settle: async () => ({
+      ready: true,
+      hello: { pid: 4321, state: 'running', protocol: PROTOCOL_VERSION, devSessionModelVersion: DEV_SESSION_MODEL_VERSION },
+      url: 'http://127.0.0.1:1',
+      discoveryFile: join(paths.directory, 'host-4321-dddd4444.json'),
+    }),
+  });
+  assert.equal(dead.ok, true, JSON.stringify(dead.error ?? {}));
+  assert.equal(dead.mode, 'spawn');
+  assert.equal(dead.takeover, true);
+  assert.equal(spawned, 1);
+  assert.equal(existsSync(paths.lockFile), false, '接管前必须删掉旧 host.lock.json');
 });
 
 test('hello: never returns the token', async (t) => {
@@ -635,6 +689,15 @@ test('lock: a fake child process takes the real subscription path and reports ex
   // 时钟跟着轮询走：生产 `settleProcess` 的 60s 额度按传入的 `now` 刻度计（契约的时间口径）。
   const env = fixture();
   const child = fakeChild({ exitCode: 1, exitDelayMs: 5 });
+  // 订阅数在挂监听那一刻计数（event 触发后 once 订阅会自动移除，事后数 listenerCount 会受调度影响）。
+  let exitSubscriptions = 0;
+  let closeSubscriptions = 0;
+  const once = child.once.bind(child);
+  child.once = (event, listener) => {
+    if (event === 'exit') exitSubscriptions += 1;
+    if (event === 'close') closeSubscriptions += 1;
+    return once(event, listener);
+  };
   const result = await acquireInstance({
     ...(await takeoverForSpawn(t, { spawnUser: () => child })).args,
     now: env.now,
@@ -643,8 +706,8 @@ test('lock: a fake child process takes the real subscription path and reports ex
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'host/start-failed');
   assert.equal(result.error.details.reason, 'exit-1');
-  assert.equal(child.listenerCount('exit'), 1, '只挂一份 exit 订阅：没有双重订阅');
-  assert.equal(child.listenerCount('close'), 1, '只挂一份 close 订阅');
+  assert.equal(exitSubscriptions, 1, '只挂一份 exit 订阅：没有双重订阅');
+  assert.equal(closeSubscriptions, 1, '只挂一份 close 订阅');
 });
 
 test('lock: a child that emits nothing exits 1 with the stderr tail on the real path', async (t) => {
