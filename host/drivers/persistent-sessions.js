@@ -60,6 +60,7 @@ const rounds = defineCapability({
         projectKey: { type: 'string' },
         offset: { type: 'integer' },
         limit: { type: 'integer' },
+        cursor: { type: 'string' },
       },
       required: ['devSessionId'],
       additionalProperties: false,
@@ -69,6 +70,14 @@ const rounds = defineCapability({
       projectKey: (p) => optionalString(p, 'projectKey'),
       offset: optionalInt('offset', { min: 0 }),
       limit: optionalInt('limit', { min: 1, max: 200 }),
+      cursor: (p) => {
+        if (p?.cursor === undefined) return null;
+        if (p.offset !== undefined) return 'cursor 与 offset 只能给一个';
+        if (typeof p.cursor !== 'string' || p.cursor.trim() === '' || p.cursor.length > 4096) {
+          return 'cursor 必须是不透明非空字符串';
+        }
+        return null;
+      },
     },
   },
   result: RESULT_SCHEMA,
@@ -89,12 +98,13 @@ const rounds = defineCapability({
     } catch (error) {
       return failure('session/validation-failed', errorMessage(error));
     }
-    const { devSessionId, offset, limit } = ctx.params;
+    const { devSessionId, offset, limit, cursor } = ctx.params;
     try {
       const result = service.listPersistentSessionRounds(devSessionId.trim(), {
         scope,
         ...offset === undefined ? {} : { offset },
         ...limit === undefined ? {} : { limit },
+        ...cursor === undefined ? {} : { cursor },
       });
       if (result === null) {
         return failure('session/not-found', `没有持久会话 ${devSessionId}`);
@@ -119,6 +129,7 @@ const timeline = defineCapability({
         projectKey: { type: 'string' },
         eventOffset: { type: 'integer' },
         eventLimit: { type: 'integer' },
+        eventCursor: { type: 'string' },
         offsetBytes: { type: 'integer' },
         maxBytes: { type: 'integer' },
       },
@@ -131,6 +142,14 @@ const timeline = defineCapability({
       projectKey: (p) => optionalString(p, 'projectKey'),
       eventOffset: optionalInt('eventOffset', { min: 0 }),
       eventLimit: optionalInt('eventLimit', { min: 1, max: 200 }),
+      eventCursor: (p) => {
+        if (p?.eventCursor === undefined) return null;
+        if (p.eventOffset !== undefined) return 'eventCursor 与 eventOffset 只能给一个';
+        if (typeof p.eventCursor !== 'string' || p.eventCursor.trim() === '' || p.eventCursor.length > 4096) {
+          return 'eventCursor 必须是不透明非空字符串';
+        }
+        return null;
+      },
       offsetBytes: optionalInt('offsetBytes', { min: 0 }),
       maxBytes: optionalInt('maxBytes', { min: 1 }),
     },
@@ -153,12 +172,13 @@ const timeline = defineCapability({
     } catch (error) {
       return failure('session/validation-failed', errorMessage(error));
     }
-    const { devSessionId, roundId, eventOffset, eventLimit, offsetBytes, maxBytes } = ctx.params;
+    const { devSessionId, roundId, eventOffset, eventLimit, eventCursor, offsetBytes, maxBytes } = ctx.params;
     try {
       const result = await service.readPersistentRoundTimeline(devSessionId.trim(), roundId.trim(), {
         scope,
         ...eventOffset === undefined ? {} : { eventOffset },
         ...eventLimit === undefined ? {} : { eventLimit },
+        ...eventCursor === undefined ? {} : { eventCursor },
         ...offsetBytes === undefined ? {} : { offsetBytes },
         ...maxBytes === undefined ? {} : { maxBytes },
       });

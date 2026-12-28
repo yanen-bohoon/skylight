@@ -124,7 +124,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
     ['verifyEvidence', 'boolean', false], ['expectedFirmwareSha256', 'string', false]],
   'host.shutdown': [['reason', 'string', false]],
   'host.window.show': [],
-  'sessions.list': [['scope', 'object', false], ['groupByWorkspace', 'boolean', false]],
+  'sessions.list': [['scope', 'object', false], ['groupByWorkspace', 'boolean', false],
+    ['devSessionId', 'string', false], ['cursor', 'string', false], ['limit', 'integer', false]],
   'sessions.get': [['devSessionId', 'string', true], ['include', 'array', false]],
   'sessions.activate': [['devSessionId', 'string', true]],
   'sessions.rename': [['devSessionId', 'string', true], ['name', 'string', true]],
@@ -139,7 +140,8 @@ const SPEC_ACTION_PARAMS = Object.freeze({
   'serial.write': [['devSessionId', 'string', true], ['data', 'string', true], ['encoding', 'string|null', false]],
   'serial.read': [['devSessionId', 'string', true], ['cursor', 'integer', false], ['maxBytes', 'integer', false],
     ['offsetBytes', 'integer', false], ['maxLines', 'integer', false], ['waitMs', 'integer', false],
-    ['include', 'string', false]],
+    ['include', 'string', false], ['roundId', 'string', false], ['eventCursor', 'string', false],
+    ['eventLimit', 'integer', false]],
   'serial.snapshot': [['devSessionId', 'string', true], ['maxLines', 'integer', false]],
   // U15：`serial.flash` 的字段以 `flash-tool.PARAMETERS` 为唯一契约，这里手抄同一份字段名
   // （顺序同 `PARAMETERS.properties`）。动作层多收、少收、拼错任何一个都会在这里红。

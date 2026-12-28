@@ -49,6 +49,8 @@ import {
   CARD_OPERATOR_LIMIT,
   PersistentSessionError,
   PersistentSessionStore,
+  decodePersistentCursor,
+  encodePersistentCursor,
   persistentRoundSummary,
   persistentSerialIdentity,
   persistentSshIdentity,
@@ -1328,6 +1330,20 @@ export class SerialLogService {
     return sessions.map((session) => this.#buildPersistentCard(session, liveById));
   }
 
+  /** 持久会话/主题卡稳定游标分页（与 MCP/壳共用同一 Host 实现）。 */
+  listPersistentSessionsPage({ scope, cursor = null, limit = 50 } = {}) {
+    const resolved = requireScope(scope);
+    const page = this.#persistent.listSummariesPage({ scope: resolved, cursor, limit });
+    const liveById = this.#liveRowsById(resolved);
+    return {
+      total: page.total,
+      limit: page.limit,
+      items: page.items.map((session) => this.#buildPersistentCard(session, liveById)),
+      nextCursor: page.nextCursor,
+      hasMore: page.hasMore,
+    };
+  }
+
   persistentSession(devSessionId, { scope } = {}) {
     const resolved = requireScope(scope);
     const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
@@ -1408,12 +1424,12 @@ export class SerialLogService {
     return counts;
   }
 
-  /** 轮次摘要分页（最新在前；懒加载，不内联完整事件流）。 */
-  listPersistentSessionRounds(devSessionId, { scope, offset = 0, limit = 20 } = {}) {
+  /** 轮次摘要分页（最新在前；懒加载，不内联完整事件流；支持稳定游标）。 */
+  listPersistentSessionRounds(devSessionId, { scope, offset = 0, limit = 20, cursor = null } = {}) {
     const resolved = requireScope(scope);
     if (!Number.isInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit must be an integer between 1 and 200');
-    return this.#persistent.getRoundsPage(devSessionId, { scope: resolved, offset, limit });
+    return this.#persistent.getRoundsPage(devSessionId, { scope: resolved, offset, limit, cursor });
   }
 
   /** 单轮时间线懒加载：事件分页 + 原始归档分页；归档被裁剪时只返回 gap，不删摘要。 */
@@ -1421,6 +1437,7 @@ export class SerialLogService {
     scope,
     eventOffset = 0,
     eventLimit = 50,
+    eventCursor = null,
     offsetBytes = 0,
     maxBytes = undefined,
   } = {}) {
@@ -1430,6 +1447,18 @@ export class SerialLogService {
       throw new TypeError('eventLimit must be an integer between 1 and 200');
     }
     if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
+    let resolvedEventOffset = eventOffset;
+    if (eventCursor !== null && eventCursor !== undefined) {
+      if (eventOffset !== 0) {
+        throw new PersistentSessionError('session/validation-failed', '分页游标不能与 eventOffset 同时使用');
+      }
+      const decoded = decodePersistentCursor(eventCursor, 'events');
+      if (decoded.d !== devSessionId || decoded.r !== roundId
+        || !Number.isInteger(decoded.o) || decoded.o < 0) {
+        throw new PersistentSessionError('session/validation-failed', '分页游标无效');
+      }
+      resolvedEventOffset = decoded.o;
+    }
     const context = this.#persistent.getRoundContext(devSessionId, roundId, { scope: resolved });
     if (context === null) return null;
     const { session } = context;
@@ -1524,8 +1553,19 @@ export class SerialLogService {
       }
     }
     const items = round.events
-      .slice(eventOffset, eventOffset + eventLimit)
+      .slice(resolvedEventOffset, resolvedEventOffset + eventLimit)
       .map((event) => ({ ...event }));
+    const nextEventOffset = resolvedEventOffset + items.length;
+    const eventsHasMore = nextEventOffset < round.events.length;
+    const eventsNextCursor = eventsHasMore
+      ? encodePersistentCursor({
+        v: 1,
+        k: 'events',
+        d: session.devSessionId,
+        r: round.roundId,
+        o: nextEventOffset,
+      })
+      : null;
     return {
       devSessionId: session.devSessionId,
       projectKey: session.projectKey,
@@ -1533,9 +1573,11 @@ export class SerialLogService {
       round: persistentRoundSummary(round, roundOperations === null ? 0 : roundOperations.total),
       events: {
         total: round.events.length,
-        offset: eventOffset,
+        offset: resolvedEventOffset,
         limit: eventLimit,
         items,
+        nextCursor: eventsNextCursor,
+        hasMore: eventsHasMore,
       },
       operations: operationItems,
       operationsTruncated: roundOperations === null ? false : roundOperations.truncated === true,
