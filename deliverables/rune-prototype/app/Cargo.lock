@@ -600,6 +600,7 @@ name = "rune-skylight-prototype"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "libc",
  "rune",
  "vt100",
 ]

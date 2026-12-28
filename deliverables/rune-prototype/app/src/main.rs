@@ -20,6 +20,7 @@ mod guard;
 mod history;
 mod layout;
 mod observe;
+mod persistent;
 mod projects;
 mod rows;
 mod serial;
@@ -309,8 +310,10 @@ struct State {
     scene: Scene,
     dark: bool,
     sidebar_open: bool,
-    /// R1（item 4-5）：侧栏宽度（默认 302，可拖 240..560，双击复位）与拖动状态。
+    /// R1（item 4-5）PR-3：侧栏宽度（默认 320，可拖 248..440，双击复位）与拖动状态。
     sidebar_width: f32,
+    /// PR-3：窄窗侧栏抽屉（<960 逻辑像素时覆盖显示，不挤压主区）。
+    sidebar_drawer_open: bool,
     sidebar_resizing: bool,
     sidebar_resizer_hover: bool,
     sidebar_drag_base: f32,
@@ -352,6 +355,9 @@ struct State {
     preview_host_tree: bool,
     /// R1（item 18）：项目展开状态（缺省展开）。
     host_project_collapsed: std::collections::HashSet<String>,
+    /// PR-3：对象行展开/折叠（键 project\0objectKey；与选中路由分离）。
+    host_object_collapsed: std::collections::HashSet<String>,
+    host_object_expanded: std::collections::HashSet<String>,
     tree_hover_project: Option<String>,
     /// R1（item 20-22）：树行 hover / 悬停详情浮窗 / 右键菜单 / 行内改名。
     host_session_hover: Option<String>,
@@ -568,6 +574,8 @@ struct State {
     host_cmd: Option<std::sync::mpsc::SyncSender<host_source::HostCommand>>,
     host_action_error: Option<String>,
     host_rename: Option<(String, TextEdit)>,
+    /// PR-3：持久会话轮次/时间线懒加载与滚动跟随状态。
+    persistent: persistent::PersistentState,
     /// 当前日志流连接代次；旧连接事件丢弃。
     host_connection: u64,
     host_status: host_source::LogStatus,
@@ -947,10 +955,11 @@ impl Default for State {
             scene: Scene::LogActive,
             dark,
             sidebar_open: true,
-            sidebar_width: 302.0,
+            sidebar_width: 320.0,
+            sidebar_drawer_open: false,
             sidebar_resizing: false,
             sidebar_resizer_hover: false,
-            sidebar_drag_base: 302.0,
+            sidebar_drag_base: 320.0,
             host_sessions_loaded: false,
             host_stopped: false,
             ui_ready: false,
@@ -975,6 +984,8 @@ impl Default for State {
             host_retry: None,
             preview_host_tree: false,
             host_project_collapsed: std::collections::HashSet::new(),
+            host_object_collapsed: std::collections::HashSet::new(),
+            host_object_expanded: std::collections::HashSet::new(),
             tree_hover_project: None,
             host_session_hover: None,
             hovercard_show: None,
@@ -1146,6 +1157,7 @@ impl Default for State {
             host_cmd: None,
             host_action_error: None,
             host_rename: None,
+            persistent: persistent::PersistentState::default(),
             host_connection: 0,
             host_status: host_source::LogStatus::default(),
             host_dropped_lines: 0,
@@ -1218,6 +1230,8 @@ fn r1_scene_session(
         path: path.to_string(),
         baud,
         project: project.to_string(),
+        project_key: String::new(),
+        object_key: String::new(),
         session_type: session_type.to_string(),
         state: state.to_string(),
         presence: presence.to_string(),
@@ -1247,6 +1261,7 @@ fn r1_scene_session(
         active_round_id: String::new(),
         interrupted: false,
         gap_count: 0,
+        close_reason: String::new(),
         live_session_id: String::new(),
         object_name: String::new(),
         topic_count: 0,
@@ -3023,6 +3038,8 @@ mod tests {
             path: format!("COM-{id}"),
             baud: 115200,
             project: "demo".to_string(),
+            project_key: String::new(),
+            object_key: String::new(),
             session_type: session_type.to_string(),
             state: "open".to_string(),
             presence: "online".to_string(),
@@ -3052,6 +3069,7 @@ mod tests {
             active_round_id: String::new(),
             interrupted: false,
             gap_count: 0,
+            close_reason: String::new(),
             live_session_id: String::new(),
             object_name: String::new(),
             topic_count: 0,
@@ -3105,6 +3123,7 @@ mod tests {
                 text,
                 source: String::new(),
                 kind: String::new(),
+                direction: String::new(),
                 host_time: None,
             })
             .collect()
@@ -3671,6 +3690,7 @@ mod tests {
                 text: format!("{session}{seq}"),
                 source: String::new(),
                 kind: String::new(),
+                direction: String::new(),
                 host_time: None,
             }).collect(),
         }

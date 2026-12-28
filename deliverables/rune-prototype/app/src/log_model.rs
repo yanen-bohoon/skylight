@@ -379,14 +379,24 @@ pub(crate) fn ansi_segments(text: &str) -> Vec<(String, Option<u8>)> {
                 continue;
             }
             if next == ']' {
+                // OSC（窗口/终端标题、超链接等）可由 BEL 或 ST(ESC \) 终止；分别精确消费
+                // 终止符本身，不能多吞终止符后的正文（例如 BEL 后的首字符）。
                 let mut end = i + 2;
-                while end < chars.len() && chars[end] != '\u{7}' {
-                    if chars[end] == '\u{1b}' && end + 1 < chars.len() && chars[end + 1] == '\\' {
+                while end < chars.len() {
+                    if chars[end] == '\u{7}' {
+                        end += 1;
+                        break;
+                    }
+                    if chars[end] == '\u{1b}'
+                        && end + 1 < chars.len()
+                        && chars[end + 1] == '\\'
+                    {
+                        end += 2;
                         break;
                     }
                     end += 1;
                 }
-                i = (end + 2).min(chars.len());
+                i = end;
                 continue;
             }
             i += 2;
@@ -409,6 +419,14 @@ pub(crate) fn ansi_segments(text: &str) -> Vec<(String, Option<u8>)> {
     }
     out.retain(|(text, _)| !text.is_empty());
     out
+}
+
+/// 从原始终端文本剥离控制序列（与 `ansi_segments` 共用同一语义，供实时行与归档匹配）。
+pub(crate) fn strip_terminal_sequences(text: &str) -> String {
+    ansi_segments(text)
+        .into_iter()
+        .map(|(piece, _)| piece)
+        .collect()
 }
 
 /// R2 27：折行占几行（CJK 按 2 格、tab 按 8 格，与旧 log-view.js visualLength 一致）。
@@ -511,6 +529,30 @@ mod tests {
         assert_eq!(log_wrap_row_count("xxxx", 0), 1);
         assert_eq!(log_wrap_row_count("中中中", 4), 2);
         assert!((log_row_height("中中中", 4) - 46.8).abs() < 0.001);
+    }
+
+    #[test]
+    fn ansi_segments_and_strip_share_osc_bel_st_semantics() {
+        for raw in [
+            "\x1b]0;title\x07OK",
+            "\x1b]0;title\x1b\\OK",
+            "\x1b]2;window title\x07\x1b[31mOK\x1b[0m",
+            "\x1b]8;;https://example.com\x1b\\\x1b[32mOK\x1b[0m",
+        ] {
+            assert_eq!(strip_terminal_sequences(raw), "OK", "raw={raw:?}");
+            let plain: String = ansi_segments(raw).into_iter().map(|(piece, _)| piece).collect();
+            assert_eq!(plain, "OK", "ansi_segments 与 strip 同源: raw={raw:?}");
+        }
+        assert_eq!(
+            ansi_segments("\x1b]0;title\x07\x1b[31mOK\x1b[0m"),
+            vec![("OK".to_string(), Some(31))],
+            "BEL 终止 OSC 后正文与颜色保持",
+        );
+        assert_eq!(
+            ansi_segments("\x1b]0;title\x1b\\\x1b[32mOK\x1b[0m"),
+            vec![("OK".to_string(), Some(32))],
+            "ST 终止 OSC 后正文与颜色保持",
+        );
     }
 
     #[test]
