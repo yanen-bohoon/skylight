@@ -348,17 +348,73 @@ impl DebugTakeoverSessionState {
     }
 }
 
+/// 本地多调试目标缓存条目上限（与 Host `handoffArchive` 的 64 条同口径，保证有界）。
+pub(crate) const TAKEOVER_CACHE_LIMIT: usize = 64;
+
+/// 多调试目标隔离键：会话 + 代次 + 该轮接管 ID（Host `handoffId`）。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DebugTakeoverKey {
+    pub session_id: String,
+    pub generation: u64,
+    pub handoff_id: Option<String>,
+}
+
+impl DebugTakeoverKey {
+    pub(crate) fn new(session_id: impl Into<String>, generation: u64, handoff_id: Option<String>) -> Self {
+        Self { session_id: session_id.into(), generation, handoff_id }
+    }
+
+    pub(crate) fn for_handoff(summary: &DebugHandoffSummary) -> Self {
+        Self::new(summary.session_id.clone(), summary.generation, Some(summary.handoff_id.clone()))
+    }
+
+    fn matches_session_generation(&self, session_id: &str, generation: Option<u64>) -> bool {
+        self.session_id == session_id && generation.is_none_or(|g| self.generation == g)
+    }
+}
+
+/// 单个接管目标的断点输入草稿（地址/长度/超时按目标隔离）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DebugTakeoverBpDraft {
+    pub address: TextEdit,
+    pub length: u8,
+    pub wait_timeout_ms: TextEdit,
+}
+
+impl Default for DebugTakeoverBpDraft {
+    fn default() -> Self {
+        Self {
+            address: TextEdit::new(""),
+            length: 4,
+            wait_timeout_ms: TextEdit::new(""),
+        }
+    }
+}
+
+/// 单个已交还交接摘要（复制提示随摘要独立保存）。
+#[derive(Clone, Debug)]
+pub(crate) struct DebugHandoffSlot {
+    pub summary: DebugHandoffSummary,
+    pub copied_until: f64,
+}
+
+fn trim_keyed_cache<K: Ord + Clone, V>(map: &mut std::collections::BTreeMap<K, V>, keep: &K) {
+    while map.len() > TAKEOVER_CACHE_LIMIT {
+        let Some(oldest) = map.keys().find(|key| *key != keep).cloned() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
 /// 挂在 `State` 上的调试接管交互面板状态。
 #[derive(Clone, Debug)]
 pub(crate) struct DebugTakeoverPanel {
     pub measurement_point: TextEdit,
     pub measurement_intent: TextEdit,
-    pub bp_address: TextEdit,
-    pub bp_length: u8,
-    pub wait_timeout_ms: TextEdit,
-    pub session_state: Option<DebugTakeoverSessionState>,
-    pub handoff: Option<DebugHandoffSummary>,
-    pub handoff_copied_until: f64,
+    bp_drafts: std::collections::BTreeMap<DebugTakeoverKey, DebugTakeoverBpDraft>,
+    ledgers: std::collections::BTreeMap<DebugTakeoverKey, DebugTakeoverSessionState>,
+    handoffs: Vec<(DebugTakeoverKey, DebugHandoffSlot)>,
 }
 
 impl Default for DebugTakeoverPanel {
@@ -366,12 +422,9 @@ impl Default for DebugTakeoverPanel {
         Self {
             measurement_point: TextEdit::new(""),
             measurement_intent: TextEdit::new(""),
-            bp_address: TextEdit::new(""),
-            bp_length: 4,
-            wait_timeout_ms: TextEdit::new(""),
-            session_state: None,
-            handoff: None,
-            handoff_copied_until: 0.0,
+            bp_drafts: std::collections::BTreeMap::new(),
+            ledgers: std::collections::BTreeMap::new(),
+            handoffs: Vec::new(),
         }
     }
 }
@@ -382,43 +435,126 @@ impl DebugTakeoverPanel {
         self.measurement_intent = TextEdit::new("");
     }
 
-    pub(crate) fn toggle_bp_length(&mut self) {
-        self.bp_length = if self.bp_length == 2 { 4 } else { 2 };
+    pub(crate) fn bp_draft(&self, key: &DebugTakeoverKey) -> DebugTakeoverBpDraft {
+        self.bp_drafts.get(key).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn bp_draft_mut(&mut self, key: &DebugTakeoverKey) -> &mut DebugTakeoverBpDraft {
+        if !self.bp_drafts.contains_key(key) {
+            self.bp_drafts.insert(key.clone(), DebugTakeoverBpDraft::default());
+            trim_keyed_cache(&mut self.bp_drafts, key);
+        }
+        self.bp_drafts.get_mut(key).expect("inserted bp draft")
+    }
+
+    pub(crate) fn toggle_bp_length_for(&mut self, key: &DebugTakeoverKey) {
+        let draft = self.bp_draft_mut(key);
+        draft.length = if draft.length == 2 { 4 } else { 2 };
+    }
+
+    pub(crate) fn clear_bp_drafts_for(&mut self, session_id: &str, generation: Option<u64>) {
+        self.bp_drafts
+            .retain(|key, _| !key.matches_session_generation(session_id, generation));
+    }
+
+    pub(crate) fn ledger_for(&self, key: &DebugTakeoverKey) -> Option<&DebugTakeoverSessionState> {
+        self.ledgers.get(key)
+    }
+
+    pub(crate) fn ensure_ledger(&mut self, key: &DebugTakeoverKey) -> &mut DebugTakeoverSessionState {
+        if !self.ledgers.contains_key(key) {
+            self.ledgers.insert(
+                key.clone(),
+                DebugTakeoverSessionState::new(key.session_id.clone(), key.generation),
+            );
+            trim_keyed_cache(&mut self.ledgers, key);
+        }
+        self.ledgers.get_mut(key).expect("inserted ledger")
     }
 
     pub(crate) fn clear_session_state_for(&mut self, session_id: &str, generation: Option<u64>) {
-        if self.session_state.as_ref().is_some_and(|state| {
-            state.session_id == session_id && generation.is_none_or(|g| state.generation == g)
-        }) {
-            self.session_state = None;
+        self.ledgers
+            .retain(|key, _| !key.matches_session_generation(session_id, generation));
+    }
+
+    /// 保存一条交接摘要；按会话/代次/接管 ID 独立保存，复制状态不跨摘要共享。
+    pub(crate) fn put_handoff(&mut self, summary: DebugHandoffSummary) {
+        let key = DebugTakeoverKey::for_handoff(&summary);
+        self.handoffs.retain(|(existing, _)| existing != &key);
+        self.handoffs.push((
+            key,
+            DebugHandoffSlot { summary, copied_until: 0.0 },
+        ));
+        while self.handoffs.len() > TAKEOVER_CACHE_LIMIT {
+            self.handoffs.remove(0);
         }
+    }
+
+    /// 当前选中目标对应的最新一条交接摘要。
+    pub(crate) fn handoff_slot(
+        &self,
+        session_id: &str,
+        generation: u64,
+    ) -> Option<(&DebugTakeoverKey, &DebugHandoffSlot)> {
+        self.handoffs
+            .iter()
+            .rev()
+            .find(|(key, _)| key.session_id == session_id && key.generation == generation)
+            .map(|(key, slot)| (key, slot))
+    }
+
+    pub(crate) fn mark_handoff_copied(&mut self, key: &DebugTakeoverKey, until: f64) {
+        if let Some((_, slot)) = self.handoffs.iter_mut().find(|(existing, _)| existing == key) {
+            slot.copied_until = until;
+        }
+    }
+
+    pub(crate) fn dismiss_handoff_selected(&mut self, session_id: &str, generation: u64) -> bool {
+        if let Some(index) = self
+            .handoffs
+            .iter()
+            .rposition(|(key, _)| key.session_id == session_id && key.generation == generation)
+        {
+            self.handoffs.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 清理到期的复制提示并返回（是否有变化，下一个到期时刻）。
+    pub(crate) fn expire_handoff_copy(&mut self, now: f64) -> (bool, Option<f64>) {
+        let mut changed = false;
+        let mut next = None;
+        for (_, slot) in self.handoffs.iter_mut() {
+            if slot.copied_until > 0.0 {
+                if now >= slot.copied_until {
+                    slot.copied_until = 0.0;
+                    changed = true;
+                } else {
+                    next = Some(next.map_or(slot.copied_until, |value: f64| value.min(slot.copied_until)));
+                }
+            }
+        }
+        (changed, next)
     }
 
     pub(crate) fn clear_handoff_for(&mut self, session_id: &str, generation: Option<u64>) {
-        if self.handoff.as_ref().is_some_and(|handoff| {
-            handoff.session_id == session_id && generation.is_none_or(|g| handoff.generation == g)
-        }) {
-            self.handoff = None;
-            self.handoff_copied_until = 0.0;
-        }
+        self.handoffs
+            .retain(|(key, _)| !key.matches_session_generation(session_id, generation));
     }
 
     pub(crate) fn invalidate_mismatched_generation(&mut self, session_id: &str, live_generation: u64) {
-        if self
-            .session_state
-            .as_ref()
-            .is_some_and(|state| state.session_id == session_id && state.generation != live_generation)
-        {
-            self.session_state = None;
-        }
-        if self
-            .handoff
-            .as_ref()
-            .is_some_and(|handoff| handoff.session_id == session_id && handoff.generation != live_generation)
-        {
-            self.handoff = None;
-            self.handoff_copied_until = 0.0;
-        }
+        let stale = |key: &DebugTakeoverKey| key.session_id == session_id && key.generation != live_generation;
+        self.bp_drafts.retain(|key, _| !stale(key));
+        self.ledgers.retain(|key, _| !stale(key));
+        self.handoffs.retain(|(key, _)| !stale(key));
+    }
+
+    pub(crate) fn retain_sessions(&mut self, present: impl Fn(&str) -> bool) {
+        self.bp_drafts.retain(|key, _| present(&key.session_id));
+        self.ledgers.retain(|key, _| present(&key.session_id));
+        self.handoffs.retain(|(key, _)| present(&key.session_id));
     }
 }
 
@@ -1053,5 +1189,93 @@ mod tests {
             );
             assert!(case.cpu_display().starts_with("未知"), "{label}: {}", case.cpu_display());
         }
+    }
+
+    fn handoff_summary_fixture(session_id: &str, generation: u64, handoff_id: &str) -> DebugHandoffSummary {
+        let json = parse_json(&format!(
+            r#"{{
+                "action":"release","handoffId":"{handoff_id}",
+                "handoff":{{
+                    "handoffId":"{handoff_id}","sessionId":"{session_id}","generation":{generation},
+                    "cpu":{{"state":"halted","halted":true}},
+                    "measurement":{{"point":"P","intent":"I"}},
+                    "breakpointDiff":{{"counts":{{"added":0,"removed":0,"preserved":0,"remainingTemporary":0}}}}
+                }}
+            }}"#
+        ))
+        .expect("handoff json");
+        parse_handoff_summary(&json).expect("handoff summary")
+    }
+
+    #[test]
+    fn panel_isolates_target_drafts_ledgers_and_handoffs_and_bounds_cache() {
+        let mut panel = DebugTakeoverPanel::default();
+        let a = DebugTakeoverKey::new("dbg-a", 2, Some("handoff-a-g2".into()));
+        let b = DebugTakeoverKey::new("dbg-b", 2, Some("handoff-b-g2".into()));
+        {
+            let draft = panel.bp_draft_mut(&a);
+            draft.address = TextEdit::new("0x403c8ab8");
+            draft.length = 2;
+            draft.wait_timeout_ms = TextEdit::new("1500");
+        }
+        assert_eq!(panel.bp_draft(&a).address.text, "0x403c8ab8");
+        let fresh_b = panel.bp_draft(&b);
+        assert_eq!(fresh_b.address.text, "", "B 草稿地址独立为空");
+        assert_eq!(fresh_b.length, 4, "B 草稿长度独立默认 4");
+        assert_eq!(fresh_b.wait_timeout_ms.text, "", "B 草稿超时独立为空");
+        panel.toggle_bp_length_for(&b);
+        panel.toggle_bp_length_for(&b);
+        assert_eq!(panel.bp_draft(&a).length, 2, "切换 B 长度不得改 A");
+        assert_eq!(panel.bp_draft(&b).length, 4);
+
+        panel.ensure_ledger(&a).temporary_count = 1;
+        panel.ensure_ledger(&b).temporary_count = 2;
+        assert_eq!(panel.ledger_for(&a).map(|st| st.temporary_count), Some(1));
+        assert_eq!(panel.ledger_for(&b).map(|st| st.temporary_count), Some(2));
+        panel.clear_session_state_for("dbg-a", Some(2));
+        assert!(panel.ledger_for(&a).is_none(), "只清 A 台账");
+        assert!(panel.ledger_for(&b).is_some(), "B 台账保留");
+
+        panel.put_handoff(handoff_summary_fixture("dbg-a", 2, "handoff-a-g2"));
+        panel.put_handoff(handoff_summary_fixture("dbg-b", 2, "handoff-b-g2"));
+        let key_a = panel.handoff_slot("dbg-a", 2).expect("A summary").0.clone();
+        let key_b = panel.handoff_slot("dbg-b", 2).expect("B summary").0.clone();
+        panel.mark_handoff_copied(&key_a, 2.5);
+        assert_eq!(panel.handoff_slot("dbg-a", 2).expect("A").1.copied_until, 2.5);
+        assert_eq!(panel.handoff_slot("dbg-b", 2).expect("B").1.copied_until, 0.0, "复制状态不串");
+        assert!(panel.dismiss_handoff_selected("dbg-b", 2));
+        assert!(panel.handoff_slot("dbg-b", 2).is_none(), "只收起 B 摘要");
+        assert!(panel.handoff_slot("dbg-a", 2).is_some(), "A 摘要保留");
+        assert!(panel.handoff_slot("dbg-a", 2).expect("A").0 == &key_a);
+        let _ = key_b;
+        let (changed, next) = panel.expire_handoff_copy(3.0);
+        assert!(changed, "到期复制提示应清除");
+        assert_eq!(next, None);
+        assert_eq!(panel.handoff_slot("dbg-a", 2).expect("A").1.copied_until, 0.0);
+
+        // 本地缓存有界：超出上限后仍保留最新写入项，且各缓存不超过上限。
+        let mut latest = None;
+        for index in 0..(TAKEOVER_CACHE_LIMIT + 12) {
+            let key = DebugTakeoverKey::new(
+                format!("board-{index}"),
+                1,
+                Some(format!("handoff-{index}")),
+            );
+            panel.bp_draft_mut(&key).address = TextEdit::new(format!("0x{index:x}"));
+            panel.ensure_ledger(&key).temporary_count = index as u64;
+            panel.put_handoff(handoff_summary_fixture(
+                &format!("board-{index}"),
+                1,
+                &format!("handoff-{index}"),
+            ));
+            latest = Some(key);
+        }
+        assert!(panel.bp_drafts.len() <= TAKEOVER_CACHE_LIMIT);
+        assert!(panel.ledgers.len() <= TAKEOVER_CACHE_LIMIT);
+        assert!(panel.handoffs.len() <= TAKEOVER_CACHE_LIMIT);
+        let latest = latest.expect("latest key");
+        assert!(panel.bp_drafts.contains_key(&latest), "最新草稿不被自身写入淘汰");
+        assert!(panel.ledgers.contains_key(&latest), "最新台账不被自身写入淘汰");
+        assert!(panel.handoff_slot(&latest.session_id, 1).is_some(), "最新摘要保留");
     }
 }

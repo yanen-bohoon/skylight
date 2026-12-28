@@ -2197,14 +2197,14 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             tx.wake_at(s.copy_deadline);
         }
     }
-    if s.debug_takeover.handoff_copied_until > 0.0 {
-        if now >= s.debug_takeover.handoff_copied_until {
-            s.debug_takeover.handoff_copied_until = 0.0;
-            s.mark_dirty(region::LOG | region::OBSERVE);
-            changed = true;
-        } else {
-            tx.wake_at(s.debug_takeover.handoff_copied_until);
-        }
+    let (handoff_copy_changed, handoff_copy_next) =
+        s.debug_takeover.expire_handoff_copy(now);
+    if handoff_copy_changed {
+        s.mark_dirty(region::LOG | region::OBSERVE);
+        changed = true;
+    }
+    if let Some(deadline) = handoff_copy_next {
+        tx.wake_at(deadline);
     }
     // R1（item 21）：悬停详情浮窗 0.8s 延迟 / 200ms 宽限。
     if let Some((id, due)) = s.hovercard_pending.clone() {
