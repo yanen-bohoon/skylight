@@ -810,3 +810,283 @@ test('PR-1 item243：交还清理失败如实 state_unknown 且保留接管；�
   assert.equal(staleBinding.ok, false, JSON.stringify(staleBinding));
   assert.equal(staleBinding.error.code, 'stale_session');
 });
+
+test('PR-1 item243 复审 P1-1：运行中交还的本次 PC 为 null，旧单步 PC 仅单列标旧', async (t) => {
+  const h = await createTakeoverHost(t, { adapterMode: 'normal' });
+  const session = await openSession(h, 'pr1-pc-running-open');
+  const { sessionId, generation } = session;
+  const callTakeover = (op, extra = {}) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId, generation, requestId: `pr1run-${op}-${Math.random()}`, ...extra,
+  });
+
+  const acquired = await callTakeover('acquire', {
+    requestId: 'pr1run-acquire', handoffId: 'handoff-pr1-running',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const halted = await callTakeover('halt', { requestId: 'pr1run-halt' });
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+  const stepped = await callTakeover('step', { requestId: 'pr1run-step' });
+  assert.equal(stepped.ok, true, JSON.stringify(stepped));
+  assert.equal(stepped.value.after, 'halted');
+  assert.match(stepped.value.afterPc, /^0x[0-9a-f]+$/);
+  const resumed = await callTakeover('resume', { requestId: 'pr1run-resume' });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.value.after, 'running');
+
+  // 目标运行中交还：本次回读状态为 running，没有本次 halted PC 读数。
+  const released = await callTakeover('release', {
+    requestId: 'pr1run-release', handoffId: 'handoff-pr1-running',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const handoff = released.value.handoff;
+  assert.equal(handoff.cpu.state, 'running');
+  assert.equal(handoff.cpuState, 'running');
+  assert.equal(handoff.pc, null, '运行中交还不得返回旧单步 PC 充当本次读数');
+  assert.equal(released.value.pc, null);
+  assert.equal(handoff.stopId, null);
+  assert.equal(handoff.stopReason, null);
+  assert.equal(handoff.stop.reason, null);
+  assert.equal(handoff.stop.pc, null);
+  assert.equal(handoff.hit, null);
+  assert.equal(handoff.readback.ok, true);
+  assert.equal(handoff.readback.source, 'openocd');
+  assert.equal(handoff.readback.state, 'running');
+  assert.equal(handoff.readback.pc, null);
+  assert.equal(handoff.historicalPc.pc, stepped.value.afterPc);
+  assert.equal(handoff.historicalPc.stale, true);
+  assert.equal(handoff.historicalPc.superseded, false);
+  assert.equal(handoff.historicalPc.reason, 'no-fresh-pc-readback');
+  assert.equal(released.value.historicalPc.pc, stepped.value.afterPc);
+  assert.equal(released.value.historicalPc.stale, true);
+
+  // 交还不自动改变 CPU 状态：运行中交还后仍为 running。
+  await sleep(70);
+  const observed = await h.observed(sessionId);
+  assert.equal(observed.takeover, null);
+  assert.equal(observed.state, 'open');
+  assert.equal(observed.cpu.state, 'running');
+  assert.equal(observed.cpu.halted, false);
+});
+
+test('PR-1 item243 复审 P1-1：暂停但 reg pc 读取失败时本次 PC 为 null，不据历史 PC 推断断点命中', async (t) => {
+  const h = await createTakeoverHost(t, { adapterMode: 'bp-hit-delayed-pc-fail' });
+  const session = await openSession(h, 'pr1-pc-fail-open');
+  const { sessionId, generation } = session;
+  const callTakeover = (op, extra = {}) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId, generation, requestId: `pr1pcf-${op}-${Math.random()}`, ...extra,
+  });
+  // 连接期证据给出的历史 PC；特意把临时断点放在该地址，验证不会拿历史 PC 冒充命中。
+  const historicalPc = '0x42015a50';
+
+  const acquired = await callTakeover('acquire', {
+    requestId: 'pr1pcf-acquire', handoffId: 'handoff-pr1-pc-fail',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const temp = await callTakeover('breakpoint_temp_set', {
+    requestId: 'pr1pcf-temp-bp', address: historicalPc, length: 4,
+  });
+  assert.equal(temp.ok, true, JSON.stringify(temp));
+  const resumed = await callTakeover('resume', { requestId: 'pr1pcf-resume' });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.value.after, 'running');
+  // 假 OpenOCD 稍后在临时断点处 halted，但 reg pc 读取失败。
+  await sleep(120);
+
+  const released = await callTakeover('release', {
+    requestId: 'pr1pcf-release', handoffId: 'handoff-pr1-pc-fail',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const handoff = released.value.handoff;
+  assert.equal(handoff.cpu.state, 'halted');
+  assert.equal(handoff.cpuState, 'halted');
+  assert.equal(handoff.pc, null, 'reg pc 读取失败时本次 PC 必须为 null');
+  assert.equal(released.value.pc, null);
+  assert.equal(handoff.readback.ok, true);
+  assert.equal(handoff.readback.source, 'openocd');
+  assert.equal(handoff.readback.state, 'halted');
+  assert.equal(handoff.readback.pc, null);
+  assert.equal(handoff.readback.pcUnavailable, true);
+  assert.equal(handoff.stopReason, 'halted', '不得用历史 PC 推断为 breakpoint_hit');
+  assert.equal(handoff.stop.reason, 'halted');
+  assert.equal(handoff.hit.reason, 'halted');
+  assert.equal(handoff.hit.handle, undefined);
+  assert.equal(handoff.stop.handle, undefined);
+  assert.equal(handoff.historicalPc.pc, historicalPc);
+  assert.equal(handoff.historicalPc.stale, true);
+  assert.equal(handoff.historicalPc.superseded, false);
+  assert.equal(handoff.breakpointDiff.temporaryRemoved.length, 1);
+  assert.equal(handoff.breakpointDiff.temporaryRemoved[0].handle, temp.value.handle);
+  assert.equal(handoff.breakpointDiff.remainingTemporary.length, 0);
+
+  // 暂停态交还后保持 halted，不自动恢复。
+  await sleep(70);
+  const observed = await h.observed(sessionId);
+  assert.equal(observed.takeover, null);
+  assert.equal(observed.cpu.state, 'halted');
+  assert.equal(observed.cpu.halted, true);
+});
+
+test('PR-1 item243 复审 P1-2：交还清理临时断点后回读仍保留清理前命中归属与真实停止原因', async (t) => {
+  const h = await createTakeoverHost(t, { adapterMode: 'bp-hit-delayed' });
+  const session = await openSession(h, 'pr1-stop-owner-open');
+  const { sessionId, generation } = session;
+  const callTakeover = (op, extra = {}) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId, generation, requestId: `pr1so-${op}-${Math.random()}`, ...extra,
+  });
+
+  const acquired = await callTakeover('acquire', {
+    requestId: 'pr1so-acquire', handoffId: 'handoff-pr1-stop-owner',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const halted = await callTakeover('halt', { requestId: 'pr1so-halt' });
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+  const stepped = await callTakeover('step', { requestId: 'pr1so-step' });
+  assert.equal(stepped.ok, true, JSON.stringify(stepped));
+  const temp = await callTakeover('breakpoint_temp_set', {
+    requestId: 'pr1so-temp-bp', address: '0x42000040', length: 4,
+  });
+  assert.equal(temp.ok, true, JSON.stringify(temp));
+  const resumed = await callTakeover('resume', { requestId: 'pr1so-resume' });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.value.after, 'running');
+  // 假 OpenOCD 稍后在临时断点处命中；交还前没有额外的服务层状态轮询。
+  await sleep(120);
+
+  const released = await callTakeover('release', {
+    requestId: 'pr1so-release', handoffId: 'handoff-pr1-stop-owner',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const handoff = released.value.handoff;
+  assert.equal(handoff.cpu.state, 'halted');
+  assert.equal(handoff.pc, '0x42000040');
+  assert.equal(handoff.stopReason, 'breakpoint_hit', '清理临时断点后不得退化成 halted');
+  assert.match(handoff.stopId, /^stop-/);
+  assert.equal(handoff.stop.stopId, handoff.stopId);
+  assert.equal(handoff.stop.reason, 'breakpoint_hit');
+  assert.equal(handoff.stop.pc, '0x42000040');
+  assert.equal(handoff.stop.handle, temp.value.handle);
+  assert.equal(handoff.stop.address, '0x42000040');
+  assert.equal(handoff.stop.temporary, true);
+  assert.equal(handoff.hit.reason, 'breakpoint_hit');
+  assert.equal(handoff.hit.handle, temp.value.handle);
+  assert.equal(handoff.hit.address, '0x42000040');
+  assert.equal(handoff.hit.temporary, true);
+  assert.equal(handoff.readback.ok, true);
+  assert.equal(handoff.readback.state, 'halted');
+  assert.equal(handoff.readback.pc, '0x42000040');
+  assert.equal(handoff.breakpointDiff.temporaryRemoved.length, 1);
+  assert.equal(handoff.breakpointDiff.temporaryRemoved[0].handle, temp.value.handle);
+  assert.equal(handoff.breakpointDiff.remainingTemporary.length, 0);
+
+  // 交还后保持 halted（未自动恢复 CPU），真实停止现场保留在状态/事件中。
+  await sleep(80);
+  const observed = await h.observed(sessionId);
+  assert.equal(observed.takeover, null);
+  assert.equal(observed.cpu.state, 'halted');
+  assert.equal(observed.cpu.halted, true);
+  const state = await h.debug('state', { devSessionId: sessionId, generation });
+  assert.equal(state.ok, true, JSON.stringify(state));
+  assert.equal(state.value.stop.reason, 'breakpoint_hit');
+  const stopEvent = state.value.stopEvents.find((event) => event.stopId === handoff.stopId);
+  assert.ok(stopEvent, JSON.stringify(state.value.stopEvents));
+  assert.equal(stopEvent.reason, 'breakpoint_hit');
+  assert.equal(stopEvent.handle, temp.value.handle);
+  assert.equal(stopEvent.temporary, true);
+});
+
+test('PR-1 item243 复审 P1-3：run_to_breakpoint 指定地址仅确切命中算到达，提前停在别处或原因不确定不报成功', async (t) => {
+  // 双断点：先设置 0x42000040，运行至 0x42000080 时会提前停在 0x42000040。
+  const h = await createTakeoverHost(t, { adapterMode: 'bp-hit-delayed' });
+  const session = await openSession(h, 'pr1-target-open');
+  const { sessionId, generation } = session;
+  const callTakeover = (op, extra = {}) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId, generation, requestId: `pr1t-${op}-${Math.random()}`, ...extra,
+  });
+  const acquired = await callTakeover('acquire', {
+    requestId: 'pr1t-acquire', handoffId: 'handoff-pr1-target',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const halted = await callTakeover('halt', { requestId: 'pr1t-halt' });
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+  const first = await callTakeover('breakpoint_temp_set', {
+    requestId: 'pr1t-temp-first', address: '0x42000040', length: 4,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const missed = await callTakeover('run_to_breakpoint', {
+    requestId: 'pr1t-run-missed', address: '0x42000080', waitTimeoutMs: 1500,
+  });
+  assert.equal(missed.ok, false, JSON.stringify(missed));
+  assert.equal(missed.error.code, 'state_unknown');
+  assert.equal(missed.error.details.reason, 'run-to-breakpoint-target-missed');
+  assert.equal(missed.error.details.reachedTarget, false);
+  assert.equal(missed.error.details.pc, '0x42000040');
+  assert.equal(missed.error.details.stopReason, 'breakpoint_hit');
+  assert.match(missed.error.details.stopId, /^stop-/);
+  assert.equal(missed.error.details.hit.reason, 'breakpoint_hit');
+  assert.equal(missed.error.details.hit.handle, first.value.handle);
+  assert.equal(missed.error.details.hit.address, '0x42000040');
+  assert.equal(missed.error.details.target.address, '0x42000080');
+  assert.match(missed.error.details.target.handle, /^tbp-/);
+  assert.notEqual(missed.error.details.target.handle, first.value.handle);
+
+  // 保留真实停机现场，不自动继续：等待后仍 halted，且停止事件记录提前命中的第一个断点。
+  await sleep(70);
+  const observedAfterMiss = await h.observed(sessionId);
+  assert.equal(observedAfterMiss.takeover.active, true);
+  assert.equal(observedAfterMiss.cpu.state, 'halted');
+  assert.equal(observedAfterMiss.cpu.halted, true);
+  const stateAfterMiss = await h.debug('state', { devSessionId: sessionId, generation });
+  assert.equal(stateAfterMiss.ok, true, JSON.stringify(stateAfterMiss));
+  const missedEvent = stateAfterMiss.value.stopEvents.find((event) => event.stopId === missed.error.details.stopId);
+  assert.ok(missedEvent, JSON.stringify(stateAfterMiss.value.stopEvents));
+  assert.equal(missedEvent.reason, 'breakpoint_hit');
+  assert.equal(missedEvent.handle, first.value.handle);
+  assert.equal(missedEvent.temporary, true);
+  const released = await callTakeover('release', {
+    requestId: 'pr1t-release', handoffId: 'handoff-pr1-target',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  assert.deepEqual(
+    released.value.handoff.breakpointDiff.temporaryRemoved.map((item) => item.address).sort(),
+    ['0x42000040', '0x42000080'],
+  );
+
+  // 不确定停止原因（观察点触发但 PC 不匹配任何已知断点）不得算作到达断点。
+  const uncertainHost = await createTakeoverHost(t, { adapterMode: 'watchpoint-halt-delayed' });
+  const uncertainSession = await openSession(uncertainHost, 'pr1-wp-open');
+  const uncertainId = uncertainSession.sessionId;
+  const uncertainGen = uncertainSession.generation;
+  const callUncertain = (op, extra = {}) => uncertainHost.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId: uncertainId, generation: uncertainGen,
+    requestId: `pr1u-${op}-${Math.random()}`, ...extra,
+  });
+  const watchpoint = await uncertainHost.debugAction('debug.control', {
+    action: 'watchpoint_set', devSessionId: uncertainId, generation: uncertainGen,
+    requestId: 'pr1u-wp', address: '0x3fc88000', length: 4, access: 'w',
+  });
+  assert.equal(watchpoint.ok, true, JSON.stringify(watchpoint));
+  const uncertainAcquired = await callUncertain('acquire', {
+    requestId: 'pr1u-acquire', handoffId: 'handoff-pr1-uncertain',
+  });
+  assert.equal(uncertainAcquired.ok, true, JSON.stringify(uncertainAcquired));
+  const uncertain = await callUncertain('run_to_breakpoint', {
+    requestId: 'pr1u-run', address: '0x42000080', waitTimeoutMs: 1500,
+  });
+  assert.equal(uncertain.ok, false, JSON.stringify(uncertain));
+  assert.equal(uncertain.error.code, 'state_unknown');
+  assert.equal(uncertain.error.details.reason, 'run-to-breakpoint-unmatched-stop');
+  assert.equal(uncertain.error.details.reachedTarget, false);
+  assert.equal(uncertain.error.details.stopReason, 'watchpoint_or_halt');
+  assert.equal(uncertain.error.details.hit.reason, 'watchpoint_or_halt');
+  assert.equal(uncertain.error.details.target.address, '0x42000080');
+  assert.equal(uncertain.error.details.pc, '0x42015a2b');
+  await sleep(70);
+  const uncertainObserved = await uncertainHost.observed(uncertainId);
+  assert.equal(uncertainObserved.takeover.active, true);
+  assert.equal(uncertainObserved.cpu.state, 'halted');
+  const uncertainState = await uncertainHost.debug('state', { devSessionId: uncertainId, generation: uncertainGen });
+  assert.equal(uncertainState.ok, true, JSON.stringify(uncertainState));
+  const uncertainEvent = uncertainState.value.stopEvents.find((event) => event.stopId === uncertain.error.details.stopId);
+  assert.ok(uncertainEvent, JSON.stringify(uncertainState.value.stopEvents));
+  assert.equal(uncertainEvent.reason, 'watchpoint_or_halt');
+});

@@ -17,7 +17,8 @@
  *   split-race-reset / split-race-chunked / split-race-stdout /
  *   external-stop-precheck / reset-during-capture / fault-during-capture /
  *   restop-during-read / disconnect-on-read / remove-fail / remove-still-listed /
- *   bp-hit-delayed / crash-during-settle / link-drop-settle / orphan-grandchild /
+ *   bp-hit-delayed / bp-hit-delayed-pc-fail / watchpoint-halt-delayed /
+ *   crash-during-settle / link-drop-settle / orphan-grandchild /
  *   cpu0-ocd-id-decoy / cpu1-exam-failed-only /
  *   cpu1-ocd-id-split / cpu1-ocd-id-single-nonzero
  *
@@ -150,6 +151,7 @@ function scheduleExamination() {
 
 let halted = mode === 'initially-halted';
 let delayedBpHitPending = false;
+let delayedWatchpointPending = false;
 const scheduleDelayedBpHit = () => {
   if (delayedBpHitPending || breakpoints.size === 0) return;
   delayedBpHitPending = true;
@@ -158,6 +160,15 @@ const scheduleDelayedBpHit = () => {
     halted = true;
     pcValue = [...breakpoints][0];
     say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+  }, 30);
+};
+const scheduleDelayedWatchpointHalt = () => {
+  if (delayedWatchpointPending) return;
+  delayedWatchpointPending = true;
+  setTimeout(() => {
+    delayedWatchpointPending = false;
+    halted = true;
+    say(`Info : [esp32s3.cpu0] Target halted due to watchpoint, PC=${pcValue}`);
   }, 30);
 };
 let targetsCalls = 0;
@@ -293,7 +304,13 @@ async function executeCommand(inner) {
   if (inner === 'esp32s3.cpu0 curstate') {
     if (mode === 'state-unknown') return { ok: true, value: 'unknown' };
     // bp-hit-delayed：目标若已在运行且设置了断点，轮询期间也会在 30ms 后命中。
-    if (mode === 'bp-hit-delayed' && !halted) scheduleDelayedBpHit();
+    if ((mode === 'bp-hit-delayed' || mode === 'bp-hit-delayed-pc-fail') && !halted) {
+      scheduleDelayedBpHit();
+    }
+    // watchpoint-halt-delayed：观察点触发后停在默认 PC（故意不对应任何断点地址）。
+    if (mode === 'watchpoint-halt-delayed' && !halted && watchpoints.size > 0) {
+      scheduleDelayedWatchpointHalt();
+    }
     return { ok: true, value: halted ? 'halted' : 'running' };
   }
   if (inner.startsWith('read_memory ')) {
@@ -470,11 +487,18 @@ async function executeCommand(inner) {
       await sleep(8);
       return { ok: true, value: '' };
     }
-    if (mode === 'bp-hit-delayed' && breakpoints.size > 0) {
+    if ((mode === 'bp-hit-delayed' || mode === 'bp-hit-delayed-pc-fail') && breakpoints.size > 0) {
       // 真实硬件语义：resume 立即返回 running，稍后才在断点处 halt。
       halted = false;
       say('Info : [esp32s3.cpu0] Target resumed');
       scheduleDelayedBpHit();
+      return { ok: true, value: '' };
+    }
+    if (mode === 'watchpoint-halt-delayed') {
+      // 观察点触发：resume 后稍晚 halt，但当前 PC 不对应任何断点。
+      halted = false;
+      say('Info : [esp32s3.cpu0] Target resumed');
+      scheduleDelayedWatchpointHalt();
       return { ok: true, value: '' };
     }
     halted = false;
@@ -583,6 +607,9 @@ async function executeCommand(inner) {
       await sleep(15);
     }
     if (mode === 'reg-error' && inner === 'reg ps') return { ok: false, error: 'register ps unavailable' };
+    if ((mode === 'bp-hit-delayed-pc-fail' || mode === 'reg-pc-fail') && inner === 'reg pc') {
+      return { ok: false, error: 'register pc unavailable (fake)' };
+    }
     if (mode === 'hang-read' && inner === 'reg pc') return new Promise(() => {});
     const name = inner.slice(4);
     const values = {

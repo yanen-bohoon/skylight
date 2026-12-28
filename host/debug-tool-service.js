@@ -1687,15 +1687,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   /** 记录一次停止并写入有界事件流（断点/观察点/step/reset 命中都带 stopId）。 */
   /** 运行→停止的原因只能从自有断点地址/观察点事实推断；推断不了就写 halted，不冒充命中。 */
-  function haltReasonFor(record, pc) {
-    const normalized = typeof pc === 'string' ? pc.toLowerCase() : null;
-    const breakpoint = [...record.breakpoints.values()].find((item) => normalized !== null && item.address === normalized);
+  function haltReasonFor(record, pc, { ownership = null } = {}) {
+    const normalized = typeof pc === 'string' && pc !== '' ? pc.toLowerCase() : null;
+    const originals = ownership?.original ?? [...record.breakpoints.values()];
+    const temporaries = ownership?.temporary ?? [...takeoverTempStateOf(record).active.values()];
+    const breakpoint = originals.find((item) => normalized !== null && item.address === normalized);
     if (breakpoint !== undefined) {
       return { reason: 'breakpoint_hit', handle: breakpoint.handle, address: breakpoint.address };
     }
     if (normalized !== null) {
-      const temporary = [...takeoverTempStateOf(record).active.values()]
-        .find((item) => item.address === normalized);
+      const temporary = temporaries.find((item) => item.address === normalized);
       if (temporary !== undefined) {
         return {
           reason: 'breakpoint_hit',
@@ -1711,9 +1712,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return { reason: 'halted', pc: normalized };
   }
 
-  function recordHaltTransition(record, { before, after, pc, source = 'state' }) {
+  function recordHaltTransition(record, { before, after, pc, source = 'state', ownership = null }) {
     if (before !== 'running' || after !== 'halted') return null;
-    const reason = haltReasonFor(record, pc);
+    const reason = haltReasonFor(record, pc, { ownership });
     const stop = nextStop(reason.reason, reason.reason === 'halted' ? 'target' : 'hardware', 0, {
       before: 'running',
       after: 'halted',
@@ -4754,9 +4755,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         try {
           if (replyCore0 !== null) {
             const before = record.lastCores?.[0]?.state ?? 'unknown';
-            if (replyCore0.state === 'halted' && replyCore0.pc !== undefined) record.lastPc = replyCore0.pc;
+            const freshPc = replyCore0.state === 'halted' && typeof replyCore0.pc === 'string' && replyCore0.pc !== ''
+              ? replyCore0.pc
+              : null;
+            if (freshPc !== null) record.lastPc = freshPc;
             recordHaltTransition(record, {
-              before, after: replyCore0.state, pc: replyCore0.pc ?? record.lastPc, source: 'state',
+              before, after: replyCore0.state, pc: freshPc, source: 'state',
             });
             updateCore(record, 0, replyCore0.state, replyCore0.state === 'unknown'
               ? { reason: replyCore0.reason ?? 'state-unknown' }
@@ -6135,8 +6139,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     const beforeCapture = record.lastCores?.[0]?.state ?? 'unknown';
-    if (core0.pc !== undefined) record.lastPc = core0.pc;
-    recordHaltTransition(record, { before: beforeCapture, after: core0.state, pc: core0.pc ?? record.lastPc, source: 'capture-precheck' });
+    const preflightPc = core0.state === 'halted' && typeof core0.pc === 'string' && core0.pc !== ''
+      ? core0.pc
+      : null;
+    if (preflightPc !== null) record.lastPc = preflightPc;
+    recordHaltTransition(record, { before: beforeCapture, after: core0.state, pc: preflightPc, source: 'capture-precheck' });
     updateCore(record, 0, core0.state, core0.state === 'unknown' ? { reason: 'state-unknown' } : {});
     // 锁内复核：真正下发 capture 前再次核对 run/stop 与关闭状态，迟到命令不得改绑到新现场。
     const captureClosing = closingProblem(record);
@@ -6419,12 +6426,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         const reply = await executeCancellable(record, { method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
         if (reply.value?.state === 'halted') {
-          const pc = reply.value?.pc ?? record.lastPc ?? null;
+          // 本次停止原因只按本次回读的 PC 判断，不回退历史 lastPc。
+          const pc = typeof reply.value?.pc === 'string' && reply.value.pc !== '' ? reply.value.pc : null;
           const hit = haltReasonFor(record, pc);
           const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
           recordStop(record, stop, { reason: hit.reason, source: 'resume', pc, ...hit });
           updateCore(record, 0, 'halted');
-          record.lastPc = pc;
+          if (pc !== null) record.lastPc = pc;
           recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, hit.reason === 'halted' ? 'failed' : 'succeeded',
             hit.reason === 'halted' ? 'state_unknown' : null, {
               sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
@@ -6702,6 +6710,74 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       source: 'real',
       simulated: false,
     });
+    /**
+     * 接管期临时断点统一分配入口：breakpoint_temp_set 与 run_to_breakpoint 共用，
+     * 保证同地址去重、原有断点保护、数量上限、适配器下发与台账登记口径一致。
+     */
+    const allocateTemporaryBreakpoint = async ({ address, length, reuseOriginal = false }) => {
+      const normalized = address.toLowerCase();
+      const tempState = takeoverTempStateOf(record);
+      const existing = [...tempState.active.values()].find((item) => item.address === normalized);
+      if (existing !== undefined) {
+        if (source.length !== undefined && existing.length !== length) {
+          return {
+            failure: debugEnvelopeError('request_conflict', '同一临时断点地址的 length 不一致', {
+              stage: 'validate', executed: false,
+              details: { reason: 'temp-breakpoint-length-mismatch', address: normalized, existingLength: existing.length },
+            }),
+          };
+        }
+        return { breakpoint: existing, alreadySet: true, temporary: true, tempState };
+      }
+      const original = [...record.breakpoints.values()].find((item) => item.address === normalized);
+      if (original !== undefined) {
+        if (reuseOriginal) {
+          return { breakpoint: { ...original, temporary: false }, alreadySet: true, temporary: false, tempState };
+        }
+        return {
+          failure: debugEnvelopeError('busy', `原有断点已占用 ${normalized}，临时断点不覆盖原有断点`, {
+            stage: 'preflight', executed: false,
+            details: { reason: 'breakpoint-exists', address: normalized, originalHandle: original.handle },
+          }),
+        };
+      }
+      if (record.breakpoints.size + tempState.active.size >= DEBUG_LIMITS.maxBreakpointsOwned) {
+        return {
+          failure: debugEnvelopeError('busy', '自有断点数量达到上限', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'owned-limit',
+              limit: DEBUG_LIMITS.maxBreakpointsOwned,
+              originalBreakpoints: record.breakpoints.size,
+              temporaryBreakpoints: tempState.active.size,
+            },
+          }),
+        };
+      }
+      const reply = await executeCancellable(record, {
+        method: 'breakpoint-set',
+        params: { address: normalized, length, type: 'hw' },
+        operationId: textOf(ctx?.operationId),
+        signal: ctx?.signal ?? null,
+        timeoutMs: requestTimeoutMs,
+      }, ctx);
+      if (reply?.ok !== true) return { failure: mapFailure(reply, { stage: 'breakpoint', executed: true }) };
+      const handle = `tbp-${++record.takeoverBreakpointSeq}`;
+      const breakpoint = {
+        handle,
+        kind: 'breakpoint',
+        temporary: true,
+        address: normalized,
+        length,
+        type: 'hw',
+        owner: identityOf(ctx),
+        createdAt: now(),
+        handoffId: activeTakeoverOf(record)?.handoffId ?? null,
+      };
+      tempState.active.set(handle, breakpoint);
+      tempState.created.push(breakpoint);
+      return { breakpoint, alreadySet: false, temporary: true, tempState };
+    };
 
     if (op === 'acquire') {
       if (record.closing === true || record.session.state === 'closing') {
@@ -6778,6 +6854,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             });
           }
           const tempState = takeoverTempStateOf(record);
+          // 清理前快照本次归属：清理会移除临时断点，但本次回读的停止原因仍须按
+          // 清理前的临时/原有断点归属解释，避免命中原因退化成 halted。
+          const ownership = {
+            original: [...record.breakpoints.values()].map((item) => ({ ...item })),
+            temporary: [...tempState.active.values()].map((item) => ({ ...item })),
+          };
+          // 历史 PC 只作为单列标注为旧的参考值，绝不用于本次读数或断点命中推断。
+          const historicalPc = typeof record.lastPc === 'string' && record.lastPc !== ''
+            ? record.lastPc
+            : null;
           const cleanupErrors = [];
           // 只清理本次接管创建的临时断点；record.breakpoints 中的原有断点原样保留。
           for (const breakpoint of [...tempState.active.values()]) {
@@ -6831,7 +6917,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             });
           }
 
-          // 回读 CPU/PC：只读 state，绝不自动 resume；离线/读取失败时退回落盘在记录的现场并标记 stale。
+          // 回读 CPU/PC：只读 state，绝不自动 resume。本次 PC 仅来自本次成功回读的
+          // halted 核；离线/读取失败/运行中一律为 null，历史 PC 单独以 stale 列出。
           let readback;
           const link = linkEvidenceOf(record);
           if (link?.state === 'offline') {
@@ -6839,7 +6926,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               ok: false,
               source: 'recorded',
               state: record.lastCores?.[0]?.state ?? 'unknown',
-              pc: record.lastPc ?? null,
+              pc: null,
               reason: 'link-offline',
             };
           } else {
@@ -6853,35 +6940,61 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               const cores = Array.isArray(reply.value?.cores) ? reply.value.cores : [];
               const core0 = cores.find((core) => core?.core === 0) ?? null;
               const state = typeof core0?.state === 'string' && core0.state !== '' ? core0.state : 'unknown';
-              const pc = typeof core0?.pc === 'string' ? core0.pc : (record.lastPc ?? null);
+              const freshPc = state === 'halted' && typeof core0?.pc === 'string' && core0.pc !== ''
+                ? core0.pc
+                : null;
               const previous = record.lastCores?.[0]?.state ?? 'unknown';
               if (state !== 'unknown') {
-                if (state === 'halted' && typeof core0?.pc === 'string') record.lastPc = core0.pc;
+                if (freshPc !== null) record.lastPc = freshPc;
                 recordHaltTransition(record, {
                   before: previous,
                   after: state,
-                  pc: pc ?? record.lastPc,
+                  pc: freshPc,
                   source: 'takeover-release-readback',
+                  ownership,
                 });
                 updateCore(record, 0, state, state === 'halted' || state === 'running' ? {} : { reason: 'state-unknown' });
               }
-              readback = { ok: true, source: DEBUG_OPENOCD_SOURCE, state, pc };
+              readback = {
+                ok: true,
+                source: DEBUG_OPENOCD_SOURCE,
+                state,
+                pc: freshPc,
+                ...state === 'halted' && freshPc === null ? { pcUnavailable: true } : {},
+              };
             } else {
               readback = {
                 ok: false,
                 source: 'recorded',
                 state: record.lastCores?.[0]?.state ?? 'unknown',
-                pc: record.lastPc ?? null,
+                pc: null,
                 reason: reply?.error?.details?.reason ?? 'state-read-failed',
               };
             }
           }
           const cpuState = typeof readback.state === 'string' && readback.state !== '' ? readback.state : 'unknown';
-          const pc = readback.pc ?? record.lastPc ?? null;
+          const pc = typeof readback.pc === 'string' && readback.pc !== '' ? readback.pc : null;
           const halted = cpuState === 'halted';
           const stop = halted ? (record.stop ?? null) : null;
           const stopReason = halted ? (stop?.reason ?? 'halted') : null;
           const stopId = halted ? (stop?.stopId ?? null) : null;
+          const stopEvent = stop === null
+            ? null
+            : ([...(record.stopEvents ?? [])].reverse()
+              .find((event) => event.stopId === stop.stopId) ?? null);
+          const stopHit = stopEvent === null ? null : {
+            reason: stopEvent.reason ?? stop.reason,
+            ...typeof stopEvent.handle === 'string' && stopEvent.handle !== '' ? { handle: stopEvent.handle } : {},
+            ...typeof stopEvent.address === 'string' && stopEvent.address !== '' ? { address: stopEvent.address } : {},
+            ...stopEvent.temporary === true ? { temporary: true } : {},
+          };
+          const historicalPcInfo = historicalPc === null ? null : {
+            pc: historicalPc,
+            stale: true,
+            source: 'recorded',
+            superseded: pc !== null,
+            reason: pc === null ? 'no-fresh-pc-readback' : 'previous-last-known-pc',
+          };
           const cpu = {
             state: cpuState,
             halted,
@@ -6941,12 +7054,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             cpu,
             cpuState,
             pc,
+            historicalPc: historicalPcInfo,
+            hit: stopHit,
             stop: stop === null ? { stopId: null, reason: null, owner: null, at: null, pc } : {
               stopId: stop.stopId,
               reason: stop.reason,
               owner: stop.owner ?? null,
               at: stop.at ?? null,
               pc,
+              ...stopHit === null ? {} : {
+                ...typeof stopHit.handle === 'string' ? { handle: stopHit.handle } : {},
+                ...typeof stopHit.address === 'string' ? { address: stopHit.address } : {},
+                ...stopHit.temporary === true ? { temporary: true } : {},
+              },
             },
             stopReason,
             breakpointDiff,
@@ -6962,6 +7082,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               source: readback.source,
               state: readback.state,
               pc: readback.pc ?? null,
+              ...readback.pcUnavailable === true ? { pcUnavailable: true } : {},
               ...readback.reason === undefined ? {} : { reason: readback.reason },
             },
             createdAt: now(),
@@ -6983,6 +7104,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             takeoverActive: false,
             handoffId,
             handoff,
+            pc: handoff.pc,
+            historicalPc: handoff.historicalPc,
             measurementPoint: handoff.measurementPoint,
             measurementIntent: handoff.measurementIntent,
             agentTaskNotified: false,
@@ -7045,12 +7168,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           }, ctx);
           if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
           if (reply.value?.state === 'halted') {
-            const pc = reply.value?.pc ?? record.lastPc ?? null;
+            // 本次 resume 停止原因只按本次回读的 PC 判断，不回退历史 lastPc。
+            const pc = typeof reply.value?.pc === 'string' && reply.value.pc !== '' ? reply.value.pc : null;
             const hit = haltReasonFor(record, pc);
             const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
             recordStop(record, stop, { reason: hit.reason, source: 'resume', pc, ...hit });
             updateCore(record, 0, 'halted');
-            record.lastPc = pc;
+            if (pc !== null) record.lastPc = pc;
             recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control,
               hit.reason === 'halted' ? 'failed' : 'succeeded',
               hit.reason === 'halted' ? 'state_unknown' : null, {
@@ -7118,28 +7242,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         ...idempotency,
         action: DEBUG_TOOL_ACTIONS.debug_control,
         run: async () => {
-          const tempState = takeoverTempStateOf(record);
-          const original = [...record.breakpoints.values()]
-            .find((item) => item.address === normalized);
-          if (original !== undefined) {
-            return debugEnvelopeError('busy', `原有断点已占用 ${normalized}，临时断点不覆盖原有断点`, {
-              stage: 'preflight', executed: false,
-              details: { reason: 'breakpoint-exists', address: normalized, originalHandle: original.handle },
-            });
-          }
-          const existing = [...tempState.active.values()]
-            .find((item) => item.address === normalized);
-          if (existing !== undefined) {
-            if (source.length !== undefined && existing.length !== length) {
-              return debugEnvelopeError('request_conflict', '同一临时断点地址的 length 不一致', {
-                stage: 'validate', executed: false,
-                details: { reason: 'temp-breakpoint-length-mismatch', address: normalized, existingLength: existing.length },
-              });
-            }
+          const allocated = await allocateTemporaryBreakpoint({ address: normalized, length });
+          if (allocated.failure !== undefined) return allocated.failure;
+          const breakpoint = allocated.breakpoint;
+          const tempState = allocated.tempState;
+          if (allocated.alreadySet === true) {
             return debugEnvelopeOk(takeoverEnvelope({
               action: 'breakpoint_temp_set',
               operationId: textOf(ctx?.operationId),
-              handle: existing.handle,
+              handle: breakpoint.handle,
               address: normalized,
               length,
               type: 'hw',
@@ -7151,39 +7262,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               observedAt: now(),
             }));
           }
-          if (record.breakpoints.size + tempState.active.size >= DEBUG_LIMITS.maxBreakpointsOwned) {
-            return debugEnvelopeError('busy', '自有断点数量达到上限', {
-              stage: 'preflight', executed: false,
-              details: {
-                reason: 'owned-limit',
-                limit: DEBUG_LIMITS.maxBreakpointsOwned,
-                originalBreakpoints: record.breakpoints.size,
-                temporaryBreakpoints: tempState.active.size,
-              },
-            });
-          }
-          const reply = await executeCancellable(record, {
-            method: 'breakpoint-set',
-            params: { address: normalized, length, type: 'hw' },
-            operationId: textOf(ctx?.operationId),
-            signal: ctx?.signal ?? null,
-            timeoutMs: requestTimeoutMs,
-          }, ctx);
-          if (reply?.ok !== true) return mapFailure(reply, { stage: 'breakpoint', executed: true });
-          const handle = `tbp-${++record.takeoverBreakpointSeq}`;
-          const breakpoint = {
-            handle,
-            kind: 'breakpoint',
-            temporary: true,
-            address: normalized,
-            length,
-            type: 'hw',
-            owner: identityOf(ctx),
-            createdAt: now(),
-            handoffId: activeTakeoverOf(record)?.handoffId ?? null,
-          };
-          tempState.active.set(handle, breakpoint);
-          tempState.created.push(breakpoint);
           recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
             sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
             core: 0, reason: 'takeover-breakpoint-set', stage: 'complete', requestId,
@@ -7192,7 +7270,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           return debugEnvelopeOk(takeoverEnvelope({
             action: 'breakpoint_temp_set',
             operationId: textOf(ctx?.operationId),
-            handle,
+            handle: breakpoint.handle,
             address: normalized,
             length,
             type: 'hw',
@@ -7280,58 +7358,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           const tempState = takeoverTempStateOf(record);
           let target = null;
           if (normalizedRequested !== null) {
-            const existingTemp = [...tempState.active.values()]
-              .find((item) => item.address === normalizedRequested);
-            if (existingTemp !== undefined) {
-              if (source.length !== undefined && existingTemp.length !== requestedLength) {
-                return debugEnvelopeError('request_conflict', '同一临时断点地址的 length 不一致', {
-                  stage: 'validate', executed: false,
-                  details: { reason: 'temp-breakpoint-length-mismatch', address: normalizedRequested, existingLength: existingTemp.length },
-                });
-              }
-              target = existingTemp;
-            } else {
-              const original = [...record.breakpoints.values()]
-                .find((item) => item.address === normalizedRequested);
-              if (original !== undefined) {
-                target = { ...original, temporary: false };
-              } else {
-                if (record.breakpoints.size + tempState.active.size >= DEBUG_LIMITS.maxBreakpointsOwned) {
-                  return debugEnvelopeError('busy', '自有断点数量达到上限', {
-                    stage: 'preflight', executed: false,
-                    details: {
-                      reason: 'owned-limit',
-                      limit: DEBUG_LIMITS.maxBreakpointsOwned,
-                      originalBreakpoints: record.breakpoints.size,
-                      temporaryBreakpoints: tempState.active.size,
-                    },
-                  });
-                }
-                const setReply = await executeCancellable(record, {
-                  method: 'breakpoint-set',
-                  params: { address: normalizedRequested, length: requestedLength, type: 'hw' },
-                  operationId: textOf(ctx?.operationId),
-                  signal: ctx?.signal ?? null,
-                  timeoutMs: requestTimeoutMs,
-                }, ctx);
-                if (setReply?.ok !== true) return mapFailure(setReply, { stage: 'breakpoint', executed: true });
-                const handle = `tbp-${++record.takeoverBreakpointSeq}`;
-                const breakpoint = {
-                  handle,
-                  kind: 'breakpoint',
-                  temporary: true,
-                  address: normalizedRequested,
-                  length: requestedLength,
-                  type: 'hw',
-                  owner: identityOf(ctx),
-                  createdAt: now(),
-                  handoffId: activeTakeoverOf(record)?.handoffId ?? null,
-                };
-                tempState.active.set(handle, breakpoint);
-                tempState.created.push(breakpoint);
-                target = breakpoint;
-              }
-            }
+            const allocated = await allocateTemporaryBreakpoint({
+              address: normalizedRequested,
+              length: requestedLength,
+              reuseOriginal: true,
+            });
+            if (allocated.failure !== undefined) return allocated.failure;
+            target = allocated.breakpoint;
           } else if (tempState.active.size === 0) {
             return debugEnvelopeError('invalid_argument', '运行至断点前需先设置临时断点或提供 address', {
               stage: 'validate', executed: false,
@@ -7370,24 +7403,58 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               details: { reason: 'run-to-breakpoint-unconfirmed', after: reply.value?.state ?? 'unknown' },
             });
           }
-          const pc = typeof reply.value?.pc === 'string' ? reply.value.pc : (record.lastPc ?? null);
+          // 本次停止原因只按本次回读的 PC 判断，绝不回退历史 lastPc 推断命中。
+          const pc = typeof reply.value?.pc === 'string' && reply.value.pc !== '' ? reply.value.pc : null;
           const hit = haltReasonFor(record, pc);
           const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
           recordStop(record, stop, { reason: hit.reason, source: 'takeover-run-to-breakpoint', pc, ...hit });
           updateCore(record, 0, 'halted');
           if (pc !== null) record.lastPc = pc;
-          const hitMatched = hit.reason !== 'halted';
+          const targetRequested = normalizedRequested !== null;
+          const hitAddress = typeof hit.address === 'string' ? hit.address.toLowerCase() : null;
+          const pcNormalized = typeof pc === 'string' ? pc.toLowerCase() : null;
+          // 指定地址时仅真实命中该地址（且 PC 一致）才算到达；未指定地址时也必须
+          // 确实命中自有断点，watchpoint_or_halt/原因未知不算到达。
+          const targetReached = targetRequested
+            ? hit.reason === 'breakpoint_hit'
+              && hitAddress === normalizedRequested
+              && pcNormalized === normalizedRequested
+            : hit.reason === 'breakpoint_hit';
+          const targetSummary = target === null ? null : breakpointSummaryOf(target);
           recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control,
-            hitMatched ? 'succeeded' : 'failed', hitMatched ? null : 'state_unknown', {
+            targetReached ? 'succeeded' : 'failed', targetReached ? null : 'state_unknown', {
               sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
               stopId: stop.stopId, core: 0, reason: 'takeover-run-to-breakpoint', stage: 'verify_resume', requestId,
             });
-          mark(record, 'debug.control.resume', hitMatched ? 'succeeded' : 'failed', textOf(ctx?.operationId), null, identityOf(ctx));
-          if (!hitMatched) {
-            return debugEnvelopeError('state_unknown', '运行至断点后目标 halted，但未匹配已知断点', {
+          mark(record, 'debug.control.resume', targetReached ? 'succeeded' : 'failed', textOf(ctx?.operationId), null, identityOf(ctx));
+          if (!targetReached) {
+            const missedTarget = targetRequested && hit.reason === 'breakpoint_hit';
+            const missReason = missedTarget
+              ? 'run-to-breakpoint-target-missed'
+              : (hit.reason === 'halted' ? 'halted-unknown' : 'run-to-breakpoint-unmatched-stop');
+            const message = missedTarget
+              ? '运行至断点前已停在其它停止点，未到达指定断点；已保留真实停机现场，未自动继续'
+              : (hit.reason === 'halted'
+                ? '运行至断点后目标 halted，但未匹配已知断点'
+                : '运行至断点后目标 halted，但停止原因不确定或未命中断点；已保留真实停机现场，未自动继续');
+            return debugEnvelopeError('state_unknown', message, {
               stage: 'verify_resume', executed: true, reference: stop.stopId,
-              details: { reason: 'halted-unknown', before, pc },
-              action: 'run_to_breakpoint', changed: true, after: 'halted', stopId: stop.stopId,
+              details: {
+                reason: missReason,
+                before,
+                pc,
+                requestedAddress: normalizedRequested,
+                reachedTarget: false,
+                target: targetSummary,
+                hit,
+                stopId: stop.stopId,
+                stopReason: hit.reason,
+              },
+              action: 'run_to_breakpoint', changed: true, after: 'halted',
+              stopId: stop.stopId, stopReason: hit.reason, pc, hit, target: targetSummary,
+              reachedTarget: false,
+              temporaryBreakpoints: tempState.active.size,
+              startedFromRunning: reply.value?.alreadyRunning === true,
               source: 'real', simulated: false,
             });
           }
@@ -7401,7 +7468,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             stopReason: hit.reason,
             pc,
             hit,
-            target: target === null ? null : breakpointSummaryOf(target),
+            target: targetSummary,
+            reachedTarget: true,
             temporaryBreakpoints: tempState.active.size,
             startedFromRunning: reply.value?.alreadyRunning === true,
             observedAt: now(),
