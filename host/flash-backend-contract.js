@@ -509,6 +509,7 @@ export function flashBackendNotExecuted(code, message, details = undefined, extr
   return {
     ...failure(code, message, details === undefined ? {} : { details }),
     executed: false,
+    submitted: false,
     exitCode: null,
     verification: 'skipped',
     processesStarted: 0,
@@ -565,6 +566,7 @@ export function normalizeFlashBackendResult(result, { backend = null, transport 
       ? {}
       : { action: typeof result.action === 'string' && result.action !== '' ? result.action : action }),
     executed,
+    submitted: executionPhase === 'committed' ? true : (executionPhase === 'phase-unknown' ? null : false),
     exitCode,
     verification,
     device,

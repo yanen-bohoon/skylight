@@ -1377,6 +1377,7 @@ test('Flash 能力垂直切片：openocd-jtag 烧录写入 FlashRecord 白名单
   assert.equal(flashed.backend, 'openocd-jtag');
   assert.equal(flashed.transport, 'jtag');
   assert.match(flashed.flashId, /^flash-[0-9a-f-]+$/);
+  assert.equal(flashed.submitted, true);
   assert.equal(authCalls.length, 2);
   assert.equal(flashed.cleanup.ok, true);
   assert.equal(fixture.created[0].stats().processes, 0);
@@ -1402,6 +1403,8 @@ test('Flash 能力垂直切片：openocd-jtag 烧录写入 FlashRecord 白名单
   assert.equal(record.verification, 'passed');
   assert.equal(record.deviceAfter, 'online');
   assert.equal(record.outcome, 'succeeded');
+  assert.equal(record.submitted, true);
+  assert.equal(record.submitted, flashed.submitted, '正常成功回包与历史 submitted 必须一致');
   assert.deepEqual(record.evidenceRefs, []);
   const serialized = JSON.stringify(record);
   assert.equal(serialized.includes('firmware.bin'), false, '记录不得含宿主固件路径');
@@ -1481,4 +1484,165 @@ test('Flash 能力：提交后授权回调异常的上层回包与历史记录�
   assert.equal(record.retry?.auto ?? false, false);
   assert.equal(JSON.stringify(record).includes('firmware.bin'), false, '记录不得含宿主固件路径');
   assert.equal(JSON.stringify(record).includes('skylight-flash-'), false, '记录不得含临时快照路径');
+});
+
+test('Flash 能力：包装后端在 open-only 结果后抛错时保留仅打开证据/指纹/清理，不误报已提交且历史一致', async () => {
+  const { backend, adapters } = scriptedBackend();
+  const renderedCleanup = {
+    ok: true,
+    adapterClosed: true,
+    targetStateUnknown: false,
+    snapshotRemoved: true,
+  };
+  const wrapped = {
+    ...backend,
+    async execute(request, context) {
+      const result = await backend.execute(request, context);
+      throw Object.assign(new Error('after backend'), { result });
+    },
+  };
+  const records = createFlashRecordStore();
+  const capability = createFlashCapability({
+    backends: [wrapped],
+    records,
+    fileSystem: createFileSystem(),
+    now: () => 1_800_000_000_000,
+  });
+  let authCalls = 0;
+  const flashed = await capability.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x10000',
+    timeoutMs: 1000,
+  }, {
+    scope: SCOPE,
+    operationId: 'op-wrapped-open-only',
+    beforeHardware: async (request, options) => {
+      authCalls += 1;
+      if (authCalls === 2) return { ok: false, reason: 'authorization-revoked' };
+      const finalResult = options.finalSubmit({ ok: true });
+      return { ok: true, finalResult };
+    },
+  });
+  assert.equal(authCalls, 2);
+  assert.equal(flashed.ok, false);
+  assert.equal(flashed.error.code, 'session/scope-required');
+  assert.equal(flashed.error.details.reason, 'authorization-revoked');
+  assert.equal(flashed.executionPhase, 'open-only');
+  assert.equal(flashed.executed, false);
+  assert.equal(flashed.submitted, false);
+  assert.equal(flashed.outcome, 'not-executed');
+  assert.equal(flashed.device, 'unverified');
+  assert.equal(flashed.processesStarted, 1);
+  assert.equal(flashed.retry.auto, false);
+  assert.equal(flashed.fingerprint.imageSha256, FIRMWARE_SHA);
+  assert.equal(flashed.fingerprint.imageSize, FIRMWARE.byteLength);
+  assert.equal(flashed.fingerprint.offset, '0x10000');
+  assert.deepEqual(flashed.cleanup, renderedCleanup);
+  assert.match(flashed.flashId, /^flash-[0-9a-f-]+$/);
+  assert.equal(adapters[0].commands.length, 0, '仅打开不得发写命令');
+  assert.equal(adapters[0].closeCalls, 1);
+  assert.equal(JSON.stringify(flashed).includes('after backend'), false, '回包不得回传原始异常');
+
+  const history = await capability.execute({ action: 'history' }, { scope: SCOPE });
+  assert.equal(history.ok, true, JSON.stringify(history));
+  assert.equal(history.total, 1);
+  const record = history.records[0];
+  assert.equal(record.flashId, flashed.flashId);
+  assert.equal(record.executed, flashed.executed);
+  assert.equal(record.submitted, flashed.submitted);
+  assert.equal(record.outcome, flashed.outcome);
+  assert.equal(record.executionPhase, flashed.executionPhase);
+  assert.equal(record.deviceAfter, flashed.device);
+  assert.equal(record.exitCode, flashed.exitCode);
+  assert.equal(record.verification, flashed.verification);
+  assert.equal(record.errorCode, flashed.error.code);
+  assert.equal(record.errorReason, flashed.error.details.reason);
+  assert.deepEqual(record.cleanup, renderedCleanup);
+  assert.equal(record.firmware.imageSha256, FIRMWARE_SHA);
+  assert.equal(record.firmware.imageSize, FIRMWARE.byteLength);
+  assert.equal(record.firmware.offset, '0x10000');
+  assert.equal(record.offset, '0x10000');
+  assert.equal(record.retry.auto, false);
+  const serializedRecord = JSON.stringify(record);
+  assert.equal(serializedRecord.includes('after backend'), false, '记录不得含原始异常');
+  assert.equal(serializedRecord.includes('firmware.bin'), false, '记录不得含宿主固件路径');
+  assert.equal(serializedRecord.includes('skylight-flash-'), false, '记录不得含临时快照路径');
+});
+
+test('Flash 能力：包装后端在已提交结果后抛错时保留指纹/清理并保持未知结局，历史与回包一致', async () => {
+  const { backend, adapters } = scriptedBackend();
+  const expectedCleanup = {
+    ok: true,
+    adapterClosed: true,
+    targetStateUnknown: false,
+    snapshotRemoved: true,
+  };
+  const wrapped = {
+    ...backend,
+    async execute(request, context) {
+      const result = await backend.execute(request, context);
+      throw Object.assign(new Error('after backend'), { result });
+    },
+  };
+  const records = createFlashRecordStore();
+  const capability = createFlashCapability({
+    backends: [wrapped],
+    records,
+    fileSystem: createFileSystem(),
+    now: () => 1_800_000_000_000,
+  });
+  const flashed = await capability.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x10000',
+    timeoutMs: 1000,
+  }, {
+    scope: SCOPE,
+    operationId: 'op-wrapped-committed',
+    beforeHardware: allowHardware(),
+  });
+  assert.equal(flashed.ok, false);
+  assert.equal(flashed.error.code, 'device/outcome-unknown');
+  assert.equal(flashed.error.details.reason, 'post-submit-exception');
+  assert.match(flashed.error.message, /禁止自动重试/);
+  assert.equal(flashed.executionPhase, 'committed');
+  assert.equal(flashed.executed, true);
+  assert.equal(flashed.submitted, true);
+  assert.equal(flashed.outcome, 'unknown');
+  assert.equal(flashed.retry.auto, false);
+  assert.equal(flashed.fingerprint.imageSha256, FIRMWARE_SHA);
+  assert.equal(flashed.fingerprint.imageSize, FIRMWARE.byteLength);
+  assert.equal(flashed.fingerprint.offset, '0x10000');
+  assert.deepEqual(flashed.cleanup, expectedCleanup);
+  assert.match(flashed.flashId, /^flash-[0-9a-f-]+$/);
+  assert.equal(adapters[0].commands.filter((entry) => entry.method === 'flash-program').length, 1);
+  assert.equal(adapters[0].closeCalls, 1);
+  assert.equal(JSON.stringify(flashed).includes('after backend'), false, '回包不得回传原始异常');
+
+  const history = await capability.execute({ action: 'history' }, { scope: SCOPE });
+  assert.equal(history.ok, true, JSON.stringify(history));
+  assert.equal(history.total, 1);
+  const record = history.records[0];
+  assert.equal(record.flashId, flashed.flashId);
+  assert.equal(record.executed, flashed.executed);
+  assert.equal(record.submitted, flashed.submitted);
+  assert.equal(record.outcome, flashed.outcome);
+  assert.equal(record.outcome, 'unknown');
+  assert.equal(record.executionPhase, flashed.executionPhase);
+  assert.equal(record.deviceAfter, flashed.device);
+  assert.equal(record.exitCode, flashed.exitCode);
+  assert.equal(record.verification, flashed.verification);
+  assert.equal(record.errorCode, flashed.error.code);
+  assert.equal(record.errorReason, flashed.error.details.reason);
+  assert.deepEqual(record.cleanup, expectedCleanup);
+  assert.equal(record.firmware.imageSha256, FIRMWARE_SHA);
+  assert.equal(record.firmware.imageSize, FIRMWARE.byteLength);
+  assert.equal(record.firmware.offset, '0x10000');
+  assert.equal(record.offset, '0x10000');
+  assert.equal(record.retry.auto, false);
+  const serializedRecord = JSON.stringify(record);
+  assert.equal(serializedRecord.includes('after backend'), false, '记录不得含原始异常');
+  assert.equal(serializedRecord.includes('firmware.bin'), false, '记录不得含宿主固件路径');
+  assert.equal(serializedRecord.includes('skylight-flash-'), false, '记录不得含临时快照路径');
 });

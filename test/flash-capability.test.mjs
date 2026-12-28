@@ -312,6 +312,7 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   }, EXEC_PLAN);
   assert.equal(flashed.ok, true, JSON.stringify(flashed));
   assert.match(flashed.flashId, /^flash-[0-9a-f-]+$/);
+  assert.equal(flashed.submitted, true);
   assert.deepEqual(flashed.fingerprint, fingerprint);
   assert.deepEqual(flashed.retry, { auto: false });
   assert.equal(calls.length, 1);
@@ -341,6 +342,8 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   assert.equal(record.verification, 'passed');
   assert.equal(record.deviceAfter, 'online');
   assert.equal(record.outcome, 'succeeded');
+  assert.equal(record.submitted, true);
+  assert.equal(record.submitted, flashed.submitted, '回包与历史从同一归一化结果取 submitted');
   assert.deepEqual(record.evidenceRefs, []);
   assert.equal(Number.isNaN(Date.parse(record.startedAt)), false);
   assert.equal(Number.isNaN(Date.parse(record.finishedAt)), false);
@@ -366,7 +369,7 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   assert.equal(listed.records[0].flashId, flashed.flashId);
 });
 
-test('Flash 能力：通用后端 finalSubmit 提交后抛错保留已提交/未知结局，不误报未执行且不自动重试', async () => {
+test('Flash 能力：通用后端仅有 finalSubmit 回调调用而无阶段证据时归类 phase-unknown，不补造 online/进程数且禁止自动重试', async () => {
   let submits = 0;
   let execCalls = 0;
   const capability = createFlashCapability({
@@ -390,14 +393,17 @@ test('Flash 能力：通用后端 finalSubmit 提交后抛错保留已提交/未
   }, EXEC_PLAN);
   assert.equal(result.ok, false);
   assert.equal(result.error.code, 'device/outcome-unknown');
-  assert.equal(result.error.details.reason, 'post-submit-exception');
-  assert.equal(result.error.details.submitted, true);
+  assert.equal(result.error.details.reason, 'post-submit-phase-unknown');
+  assert.equal(result.error.details.submitted, null);
+  assert.match(result.error.message, /禁止自动重试/);
   assert.equal(result.executed, true);
-  assert.equal(result.submitted, true);
-  assert.equal(result.executionPhase, 'committed');
+  assert.equal(result.submitted, null);
+  assert.equal(result.executionPhase, 'phase-unknown');
   assert.equal(result.outcome, 'unknown');
+  assert.equal(result.device, 'unverified', '不得凭回调次数补造在线设备');
+  assert.equal(result.processesStarted, 0, '不得凭回调次数补造进程数');
   assert.deepEqual(result.retry, { auto: false });
-  assert.equal(submits, 1, '提交事实必须保留');
+  assert.equal(submits, 1, '回调调用事实必须保留');
   assert.equal(execCalls, 1, '禁止自动重试');
 });
 

@@ -351,6 +351,7 @@ test('多后端契约：执行阶段分类区分提交前/仅打开/变更已提
   assert.deepEqual([...FLASH_EXECUTION_PHASES], ['pre-submit', 'open-only', 'committed', 'phase-unknown']);
   const denied = flashBackendNotExecuted('flash/invalid-plan', 'bad plan');
   assert.equal(denied.executionPhase, 'pre-submit');
+  assert.equal(denied.submitted, false);
   assert.equal(flashExecutionPhaseOf({ executed: false, processesStarted: 0 }), 'pre-submit');
   assert.equal(flashExecutionPhaseOf({ executed: false, processesStarted: 1 }), 'open-only');
   assert.equal(flashExecutionPhaseOf({ executed: true }), 'committed');
@@ -372,6 +373,7 @@ test('多后端契约：执行阶段分类区分提交前/仅打开/变更已提
   }, { backend: 'openocd', transport: 'swd', action: 'flash' });
   assert.equal(phaseUnknown.executionPhase, 'phase-unknown');
   assert.equal(phaseUnknown.executed, true, '阶段不明不得被归一化成未执行');
+  assert.equal(phaseUnknown.submitted, null);
   assert.equal(phaseUnknown.outcome, 'unknown');
   assert.deepEqual(phaseUnknown.retry, { auto: false });
   assert.deepEqual(phaseUnknown.cleanup, { ok: true, adapterClosed: true, targetStateUnknown: false });
@@ -386,6 +388,7 @@ test('多后端契约：执行阶段分类区分提交前/仅打开/变更已提
   }, { backend: 'openocd', transport: 'swd', action: 'flash' });
   assert.equal(committed.executionPhase, 'committed');
   assert.equal(committed.executed, true, '已提交变更必须保留 executed:true');
+  assert.equal(committed.submitted, true);
   assert.notEqual(committed.outcome, 'not-executed');
   assert.equal(committed.outcome, 'unknown');
   assert.equal(committed.device, 'unverified');
@@ -402,6 +405,7 @@ test('多后端契约：执行阶段分类区分提交前/仅打开/变更已提
   }, { backend: 'openocd', transport: 'swd', action: 'flash' });
   assert.equal(openOnly.executionPhase, 'open-only');
   assert.equal(openOnly.executed, false);
+  assert.equal(openOnly.submitted, false);
   assert.equal(openOnly.outcome, 'not-executed');
   assert.deepEqual(openOnly.cleanup, { ok: true, adapterClosed: true, targetStateUnknown: false });
 });
