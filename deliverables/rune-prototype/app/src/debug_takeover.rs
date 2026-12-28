@@ -144,27 +144,68 @@ pub(crate) struct DebugHandoffSummary {
     pub readback_reason: Option<String>,
 }
 
+/// 交接摘要对当前 CPU 状态的统一裁决（顶部状态芯片与正文 CPU 字段共用同一判据）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffCpuVerdict {
+    /// 本次回读成功且新鲜确认 CPU 处于 halted。
+    ConfirmedHalted,
+    /// 本次回读成功且新鲜确认 CPU 处于非 halted（如 running）。
+    ConfirmedOther,
+    /// CPU 状态陈旧、未知或本次 readback 失败，当前状态未确认。
+    Unconfirmed,
+}
+
 impl DebugHandoffSummary {
     pub(crate) fn matches(&self, session_id: &str, generation: u64) -> bool {
         self.session_id == session_id && self.generation == generation
     }
 
-    pub(crate) fn cpu_display(&self) -> String {
-        let base = if self.cpu_stale || self.cpu_state.is_empty() || self.cpu_state == "unknown" {
-            "未知".to_string()
+    pub(crate) fn cpu_verdict(&self) -> HandoffCpuVerdict {
+        if self.cpu_stale
+            || !self.readback_ok
+            || self.cpu_state.is_empty()
+            || self.cpu_state == "unknown"
+        {
+            HandoffCpuVerdict::Unconfirmed
         } else if self.cpu_halted || self.cpu_state == "halted" {
-            "halted（已暂停，未自动恢复）".to_string()
+            HandoffCpuVerdict::ConfirmedHalted
         } else {
-            self.cpu_state.clone()
-        };
-        if self.cpu_stale {
-            if let Some(reason) = self.cpu_reason.as_deref() {
-                format!("{base} · 陈旧（{reason}）")
-            } else {
-                format!("{base} · 陈旧")
+            HandoffCpuVerdict::ConfirmedOther
+        }
+    }
+
+    /// 交接摘要顶部状态芯片文案（与 `cpu_display` 共用 `cpu_verdict`，绝不互相矛盾）。
+    pub(crate) fn status_badge_label(&self) -> &'static str {
+        match self.cpu_verdict() {
+            HandoffCpuVerdict::ConfirmedHalted => "CPU 保持 halted · 未自动恢复",
+            HandoffCpuVerdict::ConfirmedOther => "已交还 · 未自动恢复",
+            HandoffCpuVerdict::Unconfirmed => "已交还 · CPU 状态未确认 · 未自动恢复",
+        }
+    }
+
+    pub(crate) fn cpu_display(&self) -> String {
+        match self.cpu_verdict() {
+            HandoffCpuVerdict::ConfirmedHalted => "halted（已暂停，未自动恢复）".to_string(),
+            HandoffCpuVerdict::ConfirmedOther => self.cpu_state.clone(),
+            HandoffCpuVerdict::Unconfirmed => {
+                let reason = self
+                    .cpu_reason
+                    .as_deref()
+                    .or(self.readback_reason.as_deref());
+                if self.cpu_stale {
+                    match reason {
+                        Some(reason) => format!("未知 · 陈旧（{reason}）"),
+                        None => "未知 · 陈旧".to_string(),
+                    }
+                } else if !self.readback_ok {
+                    match reason {
+                        Some(reason) => format!("未知 · 未确认（{reason}）"),
+                        None => "未知 · 未确认".to_string(),
+                    }
+                } else {
+                    "未知".to_string()
+                }
             }
-        } else {
-            base
         }
     }
 
@@ -960,5 +1001,57 @@ mod tests {
         assert!(res.summary.contains("已命中目标断点"));
         assert!(res.summary.contains("PC 0x403c8ab8"));
         assert!(res.summary.contains("stop-9"));
+    }
+
+    #[test]
+    fn handoff_cpu_verdict_and_status_badge_agree_across_stale_unknown_readback_failed_and_fresh() {
+        let make = |cpu_state: &str, cpu_halted: bool, cpu_stale: bool, readback_ok: bool| {
+            let reason = if cpu_stale || !readback_ok {
+                r#","reason":"state-read-failed""#
+            } else {
+                ""
+            };
+            let json = parse_json(&format!(
+                r#"{{
+                    "action":"release","handoffId":"h-1",
+                    "handoff":{{
+                        "handoffId":"h-1","sessionId":"dbg-1","generation":2,
+                        "cpu":{{"state":"{cpu_state}","halted":{cpu_halted},"stale":{cpu_stale}{reason}}},
+                        "readback":{{"ok":{readback_ok},"state":"{cpu_state}","pc":null{reason}}},
+                        "breakpointDiff":{{"counts":{{"added":0,"removed":0,"preserved":0,"remainingTemporary":0}}}}
+                    }}
+                }}"#
+            ))
+            .expect("handoff json");
+            parse_handoff_summary(&json).expect("parsed")
+        };
+
+        let fresh_halted = make("halted", true, false, true);
+        assert_eq!(fresh_halted.cpu_verdict(), HandoffCpuVerdict::ConfirmedHalted);
+        assert_eq!(fresh_halted.status_badge_label(), "CPU 保持 halted · 未自动恢复");
+        assert!(fresh_halted.cpu_display().contains("halted"));
+
+        let fresh_running = make("running", false, false, true);
+        assert_eq!(fresh_running.cpu_verdict(), HandoffCpuVerdict::ConfirmedOther);
+        assert_eq!(fresh_running.status_badge_label(), "已交还 · 未自动恢复");
+        assert_eq!(fresh_running.cpu_display(), "running");
+
+        for (label, case) in [
+            ("stale", make("halted", true, true, false)),
+            ("unknown", make("unknown", false, false, true)),
+            ("readback_failed", make("halted", true, false, false)),
+        ] {
+            assert_eq!(case.cpu_verdict(), HandoffCpuVerdict::Unconfirmed, "{label}");
+            assert_eq!(
+                case.status_badge_label(),
+                "已交还 · CPU 状态未确认 · 未自动恢复",
+                "{label}"
+            );
+            assert!(
+                !case.status_badge_label().contains("CPU 保持 halted"),
+                "{label}: 不得宣称 CPU 保持 halted"
+            );
+            assert!(case.cpu_display().starts_with("未知"), "{label}: {}", case.cpu_display());
+        }
     }
 }
