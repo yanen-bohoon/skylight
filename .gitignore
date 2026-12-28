@@ -5,6 +5,9 @@ dist/
 # 不允许把这些中间产物误提交（合入准备，item 134）。
 target/
 *.tsbuildinfo
+# dx12/prepare.ps1 把固定 Rune 快照导出到 crate 上级 .rune；它是生成构建输入而非仓库源码，
+# 必须在仓库内忽略，否则干净 checkout 会把它算成未跟踪文件并让正式包 sourceDirty=true。
+deliverables/rune-prototype/.rune/
 
 # Local logs and recordings
 *.log

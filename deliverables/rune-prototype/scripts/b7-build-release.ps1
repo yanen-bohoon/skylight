@@ -6,8 +6,12 @@
   [string]$RuneSource = 'D:\rune-vendor',
   [string]$Cargo = '',
   [string]$Npm = 'npm.cmd',
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$RequireCleanSource
 )
+if ($RequireCleanSource -and $SkipBuild) {
+  throw '-RequireCleanSource cannot be combined with -SkipBuild; a clean source package requires a fresh build'
+}
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
@@ -28,6 +32,55 @@ $repo = [IO.Path]::GetFullPath((Join-Path $scriptDir '..\..\..'))
 $appDir = Join-Path $repo 'deliverables\rune-prototype\app'
 $expectedNodeSha = '3331e1ffe19874215472217c5e94f5a0c6d8e18c4ac7111d3937aa0ad5e9b4a5'
 $expectedLicenseSha = '8efdacdc1cfa3460aeb7fe98e3c54337b971d5da70e6eee292b73b981acb220c'
+
+function Get-GitSourceState {
+  param([string]$RepoRoot)
+  $savedErrorAction = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $headErrPath = [IO.Path]::GetTempFileName()
+    try {
+      $headRaw = @(& git -C $RepoRoot rev-parse HEAD 2>$headErrPath)
+      $headExit = $LASTEXITCODE
+      $headErrText = [string](Get-Content -Raw -LiteralPath $headErrPath -ErrorAction SilentlyContinue)
+    } finally {
+      Remove-Item -LiteralPath $headErrPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($headExit -ne 0) {
+      $detail = ($headErrText -replace '\s+', ' ').Trim()
+      throw "git rev-parse HEAD failed with exit code $($headExit): $detail"
+    }
+    $head = (($headRaw | ForEach-Object { [string]$_ }) -join "`n").Trim()
+    if ($head -notmatch '^[0-9a-f]{40}$') {
+      throw "git rev-parse HEAD returned invalid revision: $head"
+    }
+
+    $statusErrPath = [IO.Path]::GetTempFileName()
+    try {
+      $statusRaw = @(& git -C $RepoRoot --no-optional-locks status --porcelain --untracked-files=all 2>$statusErrPath)
+      $statusExit = $LASTEXITCODE
+      $statusErrText = [string](Get-Content -Raw -LiteralPath $statusErrPath -ErrorAction SilentlyContinue)
+    } finally {
+      Remove-Item -LiteralPath $statusErrPath -Force -ErrorAction SilentlyContinue
+    }
+    if ($statusExit -ne 0) {
+      $detail = ($statusErrText -replace '\s+', ' ').Trim()
+      throw "git status failed with exit code $($statusExit): $detail"
+    }
+    $status = @($statusRaw | ForEach-Object { [string]$_ })
+    return @{ Head = $head; Status = $status; Dirty = ($status.Count -gt 0) }
+  } finally {
+    $ErrorActionPreference = $savedErrorAction
+  }
+}
+
+if ($RequireCleanSource) {
+  $preflight = Get-GitSourceState -RepoRoot $repo
+  if ($preflight.Dirty) {
+    $preview = ($preflight.Status | Select-Object -First 10) -join '; '
+    throw "source tree is dirty and -RequireCleanSource is set: $($preflight.Status.Count) path(s): $preview"
+  }
+}
 
 if ([string]::IsNullOrWhiteSpace($Cargo)) {
   $command = Get-Command cargo.exe -ErrorAction SilentlyContinue
@@ -135,8 +188,13 @@ $payloadPkg = [ordered]@{
 $utf8 = New-Object System.Text.UTF8Encoding -ArgumentList $false
 [IO.File]::WriteAllText((Join-Path $payload 'package.json'), ($payloadPkg | ConvertTo-Json -Depth 4), $utf8)
 
-$head = (& git -C $repo rev-parse HEAD).Trim()
-$status = @(& git -C $repo status --porcelain)
+$sourceState = Get-GitSourceState -RepoRoot $repo
+$head = $sourceState.Head
+$status = @($sourceState.Status)
+if ($RequireCleanSource -and $sourceState.Dirty) {
+  $preview = ($status | Select-Object -First 10) -join '; '
+  throw "source tree is dirty and -RequireCleanSource is set: $($status.Count) path(s): $preview"
+}
 $versionText = @(
   "product=Skylight",
   "version=$($repoPkg.version)",
