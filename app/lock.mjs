@@ -5,7 +5,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { failure } from '../host/operation-result.js';
 import { DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
-import { discoveryFileName, isProcessAlive, probeHostHealth, writeFileAtomically } from './announce.mjs';
+import { discoveryFileName, isProcessAlive as defaultIsProcessAlive, probeHostHealth, writeFileAtomically } from './announce.mjs';
 import { waitForHost, readDiscovery } from './launch.mjs';
 
 /**
@@ -129,7 +129,7 @@ export async function readLockFile(lockFile) {
  * `/health` 的 `unknown`（问了没回）永远不是证据——那是"拿不到"，拿不到就按"还活着"处理，
  * 宁可报 `host/already-running` 也不多开一个。
  */
-async function ownerIsDead(clues, probeHealth) {
+async function ownerIsDead(clues, probeHealth, isProcessAlive = defaultIsProcessAlive) {
   if (clues === undefined) return { dead: true, reason: 'no-clue' }; // 没有主人：没人可判
   // 主人只在发现文件里报 url，才值得打 /health；线索里没有可打的地址就只看 pid。
   const discovery = typeof clues.discoveryFile === 'string' && clues.discoveryFile !== ''
@@ -159,9 +159,18 @@ async function readDiscoveryFile(discoveryFile) {
  * @returns {Promise<{ outcome: 'attach', hello: object } | { outcome: 'takeover', clues: object | undefined }
  *   | { outcome: 'alive', reason: string }>}
  */
-export async function probeInstance({ pipe, lockFile, hello, probeHealth, readLock = readLockFile, retry = HELLO_RETRY_COUNT }) {
+export async function probeInstance({
+  pipe,
+  lockFile,
+  hello,
+  probeHealth,
+  readLock = readLockFile,
+  retry = HELLO_RETRY_COUNT,
+  sleep = sleepOf,
+  isProcessAlive = defaultIsProcessAlive,
+}) {
   for (let attempt = 0; attempt <= retry; attempt += 1) {
-    if (attempt > 0) await sleepOf(HELLO_RETRY_GAP_MS);
+    if (attempt > 0) await sleep(HELLO_RETRY_GAP_MS);
     const answer = await hello(pipe);
     // 门有人应，但答的 pid 与 /health 矛盾（条件 2）：两条证据只可能一来一假，
     // /health 是端点自己报的、必须真在服务，所以取 /health。
@@ -173,7 +182,7 @@ export async function probeInstance({ pipe, lockFile, hello, probeHealth, readLo
   const clues = await readLock(lockFile);
   // 条件 3：线索读不出来 = 不知道它是谁，不许按"死人"处理。
   if (clues.error !== undefined) return { outcome: 'alive', reason: 'lock-file-unreadable' };
-  const verdict = await ownerIsDead(clues.value, probeHealth);
+  const verdict = await ownerIsDead(clues.value, probeHealth, isProcessAlive);
   if (verdict.dead) return { outcome: 'takeover', clues: clues.value, reason: verdict.reason };
   return { outcome: 'alive', reason: 'owner-alive' };
 }
@@ -397,6 +406,7 @@ export async function acquireInstance({
   hello = helloOnPipe,
   probeHealth = probeHostHealth,
   readLock,
+  isProcessAlive = defaultIsProcessAlive,
   spawn,
   shellMode = 'auto',
   cwd,
@@ -410,7 +420,7 @@ export async function acquireInstance({
   if (typeof spawn !== 'function') throw new TypeError('acquireInstance needs a spawn function');
   const attach = (answer, extra = {}) => ({ ok: true, mode: 'attach', hello: answer, pid: answer.pid, ...extra });
 
-  const probe = await probeInstance({ pipe, lockFile, hello, probeHealth, readLock });
+  const probe = await probeInstance({ pipe, lockFile, hello, probeHealth, readLock, sleep, isProcessAlive });
   if (probe.outcome === 'attach') return attach(probe.hello, { state: probe.hello.state });
   if (probe.outcome === 'alive') {
     return failure('host/already-running', alreadyRunningCopy(probe.reason), {
