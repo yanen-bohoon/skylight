@@ -12,8 +12,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rune::{Color, Curve, Easing, El, GrowthSpec, ScrollSpec, Span, col, el, row, text};
 
 use crate::host_source::{
-    self, HostCommand, Json, LogEntry, PersistentGap, PersistentRoundsPage, PersistentRoundSummary,
-    PersistentTimeline, PersistentTimelineEvent, RpcFailure, SessionInfo,
+    self, HostCommand, Json, LogEntry, LogStatus, LogStreamState, PersistentGap, PersistentRoundsPage,
+    PersistentRoundSummary, PersistentTimeline, PersistentTimelineEvent, RpcFailure, SessionInfo,
 };
 use crate::rows::ansi_span_color;
 use crate::tokens;
@@ -25,7 +25,6 @@ const MAX_ROUNDS_PAGE: u64 = 200;
 pub(crate) const EVENTS_PAGE: u64 = 200;
 pub(crate) const ARCHIVE_PAGE_BYTES: u64 = 64 * 1024;
 const MAX_LIVE_LINES: usize = 5000;
-const MAX_ARCHIVE_LINES: usize = 20000;
 const ROW_HEIGHT: f32 = 30.0;
 
 /// 窄窗阈值（逻辑像素）：低于此宽度侧栏改为覆盖抽屉。
@@ -214,6 +213,16 @@ fn now_epoch_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
 fn days_since_epoch(ms: f64) -> i64 {
     (ms.floor() as i64).div_euclid(86_400_000)
 }
@@ -231,8 +240,118 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (y + i64::from(m <= 2), m as u32, d as u32)
 }
 
-fn month_day(ms: f64) -> (u32, u32) {
-    let (_, month, day) = civil_from_days(days_since_epoch(ms));
+/// 当前应用所在时区在给定 UTC 毫秒时间点的偏移（含 DST），配合可注入偏移的纯函数稳定测试。
+#[cfg(unix)]
+fn system_offset_ms(ms: f64) -> i64 {
+    use std::os::raw::c_long;
+    #[repr(C)]
+    struct Tm {
+        tm_sec: i32,
+        tm_min: i32,
+        tm_hour: i32,
+        tm_mday: i32,
+        tm_mon: i32,
+        tm_year: i32,
+        tm_wday: i32,
+        tm_yday: i32,
+        tm_isdst: i32,
+    }
+    unsafe extern "C" {
+        fn tzset();
+        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let secs = (ms / 1000.0).floor() as c_long;
+    unsafe {
+        use std::sync::Once;
+        static TZSET: Once = Once::new();
+        TZSET.call_once(|| tzset());
+        let mut tm: Tm = std::mem::zeroed();
+        if localtime_r(&secs, &mut tm).is_null() {
+            return 0;
+        }
+        let local_days = days_from_civil(
+            tm.tm_year as i64 + 1900,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+        );
+        let local_ms = local_days * 86_400_000
+            + tm.tm_hour as i64 * 3_600_000
+            + tm.tm_min as i64 * 60_000
+            + tm.tm_sec as i64 * 1000;
+        local_ms - (secs as i64) * 1000
+    }
+}
+
+#[cfg(windows)]
+fn system_offset_ms(ms: f64) -> i64 {
+    #[repr(C)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SystemTimeToTzSpecificLocalTime(
+            time_zone: *const core::ffi::c_void,
+            universal: *const SystemTime,
+            local: *mut SystemTime,
+        ) -> i32;
+    }
+    let total_ms = if ms.is_finite() { ms.floor() as i64 } else { 0 };
+    let utc_secs = total_ms.div_euclid(1000);
+    let utc_days = utc_secs.div_euclid(86_400);
+    let rem = utc_secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(utc_days);
+    let utc = SystemTime {
+        year: year as u16,
+        month: month as u16,
+        day_of_week: 0,
+        day: day as u16,
+        hour: (rem / 3600) as u16,
+        minute: ((rem % 3600) / 60) as u16,
+        second: (rem % 60) as u16,
+        milliseconds: total_ms.rem_euclid(1000) as u16,
+    };
+    let mut local: SystemTime = unsafe { std::mem::zeroed() };
+    let okay = unsafe {
+        SystemTimeToTzSpecificLocalTime(core::ptr::null(), &utc, &mut local)
+    };
+    if okay == 0 {
+        return 0;
+    }
+    let local_days = days_from_civil(local.year as i64, local.month as u32, local.day as u32);
+    let local_ms = local_days * 86_400_000
+        + local.hour as i64 * 3_600_000
+        + local.minute as i64 * 60_000
+        + local.second as i64 * 1000;
+    local_ms - utc_secs * 1000
+}
+
+#[cfg(not(any(unix, windows)))]
+fn system_offset_ms(_ms: f64) -> i64 {
+    0
+}
+
+fn local_offset_for(ms: f64) -> i64 {
+    if ms.is_finite() && ms > 0.0 {
+        system_offset_ms(ms)
+    } else {
+        0
+    }
+}
+
+fn local_day_at(ms: f64, offset_ms: i64) -> i64 {
+    days_since_epoch(ms + offset_ms as f64)
+}
+
+fn month_day_at(ms: f64, offset_ms: i64) -> (u32, u32) {
+    let (_, month, day) = civil_from_days(local_day_at(ms, offset_ms));
     (month, day)
 }
 
@@ -241,20 +360,26 @@ fn weekday_cn(day: i64) -> &'static str {
     NAMES[day.rem_euclid(7) as usize]
 }
 
-pub(crate) fn format_hm(ms: f64) -> String {
+pub(crate) fn format_hm_with_offset(ms: f64, offset_ms: i64) -> String {
     if !ms.is_finite() || ms <= 0.0 {
         return "--:--".to_string();
     }
-    let day_ms = (ms.floor() as i64).rem_euclid(86_400_000);
+    let local = ms + offset_ms as f64;
+    let day_ms = (local.floor() as i64).rem_euclid(86_400_000);
     let secs = day_ms / 1000;
     format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
-pub(crate) fn format_event_time(ms: f64) -> String {
+pub(crate) fn format_hm(ms: f64) -> String {
+    format_hm_with_offset(ms, local_offset_for(ms))
+}
+
+pub(crate) fn format_event_time_with_offset(ms: f64, offset_ms: i64) -> String {
     if !ms.is_finite() || ms <= 0.0 {
         return "--:--:--".to_string();
     }
-    let day_ms = (ms.floor() as i64).rem_euclid(86_400_000);
+    let local = ms + offset_ms as f64;
+    let day_ms = (local.floor() as i64).rem_euclid(86_400_000);
     let secs = day_ms / 1000;
     format!(
         "{:02}:{:02}:{:02}",
@@ -264,46 +389,84 @@ pub(crate) fn format_event_time(ms: f64) -> String {
     )
 }
 
-pub(crate) fn relative_time_label(at_ms: f64) -> String {
+pub(crate) fn format_event_time(ms: f64) -> String {
+    format_event_time_with_offset(ms, local_offset_for(ms))
+}
+
+fn relative_time_label_at(at_ms: f64, now_ms: f64, at_offset_ms: i64, now_offset_ms: i64) -> String {
     if !at_ms.is_finite() || at_ms <= 0.0 {
         return String::new();
     }
-    let now = now_epoch_ms();
-    if now <= 0.0 {
-        return format_hm(at_ms);
+    if !now_ms.is_finite() || now_ms <= 0.0 {
+        return format_hm_with_offset(at_ms, at_offset_ms);
     }
-    let diff = days_since_epoch(now) - days_since_epoch(at_ms);
+    let diff = local_day_at(now_ms, now_offset_ms) - local_day_at(at_ms, at_offset_ms);
     if diff <= 0 {
-        format_hm(at_ms)
+        format_hm_with_offset(at_ms, at_offset_ms)
     } else if diff == 1 {
         "昨天".to_string()
     } else if (2..7).contains(&diff) {
-        weekday_cn(days_since_epoch(at_ms)).to_string()
+        weekday_cn(local_day_at(at_ms, at_offset_ms)).to_string()
     } else {
-        let (m, d) = month_day(at_ms);
+        let (m, d) = month_day_at(at_ms, at_offset_ms);
         format!("{m}月{d}日")
     }
 }
 
-pub(crate) fn format_round_label(round_number: u64, opened_at: f64, now_ms: f64) -> String {
+pub(crate) fn relative_time_label_at_fixed(at_ms: f64, now_ms: f64, offset_ms: i64) -> String {
+    relative_time_label_at(at_ms, now_ms, offset_ms, offset_ms)
+}
+
+pub(crate) fn relative_time_label(at_ms: f64) -> String {
+    let now = now_epoch_ms();
+    relative_time_label_at(at_ms, now, local_offset_for(at_ms), local_offset_for(now))
+}
+
+fn format_round_label_with_offsets(
+    round_number: u64,
+    opened_at: f64,
+    now_ms: f64,
+    opened_offset_ms: i64,
+    now_offset_ms: i64,
+) -> String {
     let number = if round_number == 0 { 1 } else { round_number };
     if !opened_at.is_finite() || opened_at <= 0.0 {
         return format!("第 {number} 轮");
     }
-    let hm = format_hm(opened_at);
-    let now = if now_ms > 0.0 { now_ms } else { now_epoch_ms() };
-    let diff = days_since_epoch(now) - days_since_epoch(opened_at);
+    let hm = format_hm_with_offset(opened_at, opened_offset_ms);
+    let now = if now_ms.is_finite() && now_ms > 0.0 { now_ms } else { now_epoch_ms() };
+    let diff = local_day_at(now, now_offset_ms) - local_day_at(opened_at, opened_offset_ms);
     let prefix = if diff <= 0 {
         "今天".to_string()
     } else if diff == 1 {
         "昨天".to_string()
     } else if (2..7).contains(&diff) {
-        weekday_cn(days_since_epoch(opened_at)).to_string()
+        weekday_cn(local_day_at(opened_at, opened_offset_ms)).to_string()
     } else {
-        let (m, d) = month_day(opened_at);
+        let (m, d) = month_day_at(opened_at, opened_offset_ms);
         format!("{m}月{d}日")
     };
     format!("第 {number} 轮 · {prefix} {hm}")
+}
+
+pub(crate) fn format_round_label_fixed(
+    round_number: u64,
+    opened_at: f64,
+    now_ms: f64,
+    offset_ms: i64,
+) -> String {
+    format_round_label_with_offsets(round_number, opened_at, now_ms, offset_ms, offset_ms)
+}
+
+pub(crate) fn format_round_label(round_number: u64, opened_at: f64, now_ms: f64) -> String {
+    let now = if now_ms.is_finite() && now_ms > 0.0 { now_ms } else { now_epoch_ms() };
+    format_round_label_with_offsets(
+        round_number,
+        opened_at,
+        now,
+        local_offset_for(opened_at),
+        local_offset_for(now),
+    )
 }
 
 /* ────────────────────────────── 懒加载模型 ────────────────────────────── */
@@ -388,6 +551,28 @@ impl RoundState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryKind {
+    Pending,
+    Success,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct RecoveryBanner {
+    text: String,
+    kind: RecoveryKind,
+}
+
+/// 按会话 + 轮次独立维护实时日志记录（选中/后台 LogReset、Append、LogState 都写入同一视图）。
+#[derive(Default)]
+pub(crate) struct LiveRoundState {
+    pub(crate) lines: Vec<ArchiveLine>,
+    pub(crate) seq: u64,
+    pub(crate) dropped: u64,
+    pub(crate) status: Option<LogStatus>,
+}
+
 #[derive(Default)]
 pub(crate) struct SessionViewState {
     pub(crate) meta: SessionMeta,
@@ -399,16 +584,19 @@ pub(crate) struct SessionViewState {
     pub(crate) rounds_error: Option<String>,
     pub(crate) rounds_request: Option<u64>,
     pub(crate) rounds_refresh_latest: bool,
+    /// Host #44 稳定游标与显式 hasMore（旧 Host 缺省时按 offset/total 回落）。
+    pub(crate) rounds_next_cursor: Option<String>,
+    pub(crate) rounds_has_more: bool,
     pub(crate) timelines: HashMap<String, RoundState>,
-    pub(crate) live_lines: Vec<ArchiveLine>,
-    live_seq: u64,
+    pub(crate) live_rounds: HashMap<String, LiveRoundState>,
     pub(crate) live_round_id: String,
     pub(crate) pin_bottom: bool,
     pub(crate) follow_suspended: bool,
     pub(crate) at_bottom: Option<bool>,
     pub(crate) show_back_to_bottom: bool,
     pub(crate) near_top: bool,
-    pub(crate) recovered_banner: Option<String>,
+    recovery: Option<RecoveryBanner>,
+    recovery_await_round: Option<String>,
 }
 
 impl SessionViewState {
@@ -421,13 +609,15 @@ impl SessionViewState {
     }
 
     pub(crate) fn has_more_rounds(&self) -> bool {
-        self.rounds_loaded
-            && !self.rounds_loading
-            && (self.rounds.len() as u64) < self.rounds_total
+        self.rounds_loaded && !self.rounds_loading && self.rounds_has_more
     }
 
     pub(crate) fn latest_round(&self) -> Option<&PersistentRoundSummary> {
         self.rounds.first()
+    }
+
+    fn set_recovery(&mut self, text: impl Into<String>, kind: RecoveryKind) {
+        self.recovery = Some(RecoveryBanner { text: text.into(), kind });
     }
 }
 
@@ -469,10 +659,20 @@ fn enqueue(s: &mut State, command: HostCommand) -> bool {
 }
 
 pub(crate) fn request_rounds(s: &mut State, dev_session_id: &str, offset: u64, limit: u64) -> bool {
+    request_rounds_page(s, dev_session_id, offset, limit, None)
+}
+
+fn request_rounds_page(
+    s: &mut State,
+    dev_session_id: &str,
+    offset: u64,
+    limit: u64,
+    cursor: Option<String>,
+) -> bool {
     let Some(view) = s.persistent.sessions.get(dev_session_id) else {
         return false;
     };
-    if view.rounds_loading && offset > 0 {
+    if view.rounds_loading && (offset > 0 || cursor.is_some()) {
         return false;
     }
     let had_channel = s.host_cmd.is_some();
@@ -484,6 +684,7 @@ pub(crate) fn request_rounds(s: &mut State, dev_session_id: &str, offset: u64, l
             dev_session_id: dev_session_id.to_string(),
             offset,
             limit,
+            cursor: cursor.clone(),
         },
     );
     if let Some(view) = s.persistent.sessions.get_mut(dev_session_id) {
@@ -530,7 +731,7 @@ fn request_timeline(
         let round = view.timelines.entry(round_id.to_string()).or_default();
         round.request = if sent { Some(request_id) } else { None };
         round.events_loading = sent;
-        round.archive_loading = sent && offset_bytes == 0;
+        round.archive_loading = sent;
         if sent {
             round.events_error = None;
             round.archive_error = None;
@@ -551,25 +752,32 @@ fn request_timeline(
 }
 
 pub(crate) fn retry_rounds(s: &mut State, dev_session_id: &str) {
-    let (offset, limit) = s
+    let limit = s
         .persistent
         .sessions
         .get(dev_session_id)
         .map(|view| {
             let loaded = view.rounds.len() as u64;
-            if loaded == 0 { (0, ROUNDS_PAGE) } else { (0, loaded.clamp(ROUNDS_PAGE, MAX_ROUNDS_PAGE)) }
+            if loaded == 0 { ROUNDS_PAGE } else { loaded.clamp(ROUNDS_PAGE, MAX_ROUNDS_PAGE) }
         })
-        .unwrap_or((0, ROUNDS_PAGE));
-    let _ = request_rounds(s, dev_session_id, offset, limit);
+        .unwrap_or(ROUNDS_PAGE);
+    let _ = request_rounds(s, dev_session_id, 0, limit);
 }
 
 pub(crate) fn load_more_rounds(s: &mut State, dev_session_id: &str) {
-    let Some(view) = s.persistent.sessions.get(dev_session_id) else { return };
-    if view.rounds_loading || !view.has_more_rounds() {
-        return;
+    let request = s.persistent.sessions.get(dev_session_id).and_then(|view| {
+        if view.rounds_loading || !view.has_more_rounds() {
+            return None;
+        }
+        if let Some(cursor) = view.rounds_next_cursor.clone() {
+            Some((0, ROUNDS_PAGE, Some(cursor)))
+        } else {
+            Some((view.rounds.len() as u64, ROUNDS_PAGE, None))
+        }
+    });
+    if let Some((offset, limit, cursor)) = request {
+        let _ = request_rounds_page(s, dev_session_id, offset, limit, cursor);
     }
-    let offset = view.rounds.len() as u64;
-    let _ = request_rounds(s, dev_session_id, offset, ROUNDS_PAGE);
 }
 
 pub(crate) fn load_round_timeline(s: &mut State, dev_session_id: &str, round_id: &str) {
@@ -633,9 +841,6 @@ fn request_next_archive(s: &mut State, dev_session_id: &str, round_id: &str) {
     if round.busy() || !round.archive_available || round.archive_eof {
         return;
     }
-    if round.raw_lines.len() >= MAX_ARCHIVE_LINES {
-        return;
-    }
     let offset_bytes = round.next_offset_bytes;
     if offset_bytes == 0 {
         return;
@@ -671,7 +876,8 @@ pub(crate) fn sync_selected(s: &mut State, force: bool) {
     if !is_persistent_session(&session) {
         return;
     }
-    let key = session.id.clone();
+    // 持久视图键始终是稳定的 dev_session_id，运行期 session.id/live_session_id 只用于日志订阅匹配。
+    let key = session.dev_session_id.clone();
     let meta = SessionMeta::from_session(&session);
     let mut initial = false;
     let mut refresh = false;
@@ -697,11 +903,17 @@ pub(crate) fn sync_selected(s: &mut State, force: bool) {
             limit = (view.rounds.len() as u64).clamp(ROUNDS_PAGE, MAX_ROUNDS_PAGE);
             view.meta = meta.clone();
             if recovered {
-                view.recovered_banner = Some(if meta.online {
-                    "连接已恢复 · 已重新加载最新轮次".to_string()
+                view.recovery_await_round = None;
+                if meta.online {
+                    // 成功文案必须等实际刷新回包后再显示。
+                    view.set_recovery("连接已恢复 · 正在刷新最新轮次", RecoveryKind::Pending);
                 } else {
-                    "会话中断 · 等待恢复".to_string()
-                });
+                    view.set_recovery("会话中断 · 等待恢复", RecoveryKind::Failed);
+                }
+            } else if meta.interrupted || (old.online && !meta.online) {
+                // 新一轮中断/断线：清除或替换旧恢复横幅，避免成功横幅残留。
+                view.recovery_await_round = None;
+                view.set_recovery("会话中断 · 等待恢复", RecoveryKind::Failed);
             }
         } else if force {
             refresh = true;
@@ -720,13 +932,12 @@ pub(crate) fn sync_selected(s: &mut State, force: bool) {
         if refresh {
             view.rounds_refresh_latest = true;
         }
-        if view.live_round_id.is_empty() && !meta.active_round_id.is_empty() {
+        if !meta.active_round_id.is_empty() {
             view.live_round_id = meta.active_round_id.clone();
         }
     }
     if initial || refresh {
-        let offset = 0;
-        let _ = request_rounds(s, &key, offset, limit);
+        let _ = request_rounds(s, &key, 0, limit);
     }
     if recovered {
         s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
@@ -739,6 +950,20 @@ pub(crate) fn on_host_status(s: &mut State, running: bool) {
     s.persistent.last_host_running = running;
     if running && !previous {
         sync_selected(s, true);
+    } else if !running {
+        let mut changed = false;
+        for view in s.persistent.sessions.values_mut() {
+            if view.recovery.is_some() {
+                // Host 断链：不得保留旧的恢复成功横幅。
+                view.recovery_await_round = None;
+                view.set_recovery("连接中断 · 等待恢复", RecoveryKind::Failed);
+                changed = true;
+            }
+        }
+        if changed {
+            s.persistent.bump();
+            s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
+        }
     }
 }
 
@@ -747,10 +972,13 @@ pub(crate) fn apply_rounds_result(
     request_id: u64,
     dev_session_id: &str,
     offset: u64,
+    cursor: Option<String>,
     outcome: Result<PersistentRoundsPage, RpcFailure>,
 ) {
     let mut request_latest: Option<String> = None;
     let mut next_archive: Option<String> = None;
+    let mut head_refresh_limit: Option<u64> = None;
+    let is_head = offset == 0 && cursor.is_none();
     {
         let Some(view) = s.persistent.sessions.get_mut(dev_session_id) else {
             return;
@@ -762,18 +990,46 @@ pub(crate) fn apply_rounds_result(
         view.rounds_loading = false;
         match outcome {
             Ok(page) => {
-                if offset == 0 {
-                    view.rounds = page.rounds.clone();
+                let previous_total = view.rounds_total;
+                let had_loaded_window = view.rounds_loaded && !view.rounds.is_empty();
+                if is_head {
+                    let existing_older: Vec<PersistentRoundSummary> = view
+                        .rounds
+                        .iter()
+                        .filter(|existing| {
+                            !page.rounds.iter().any(|incoming| incoming.round_id == existing.round_id)
+                        })
+                        .cloned()
+                        .collect();
+                    if had_loaded_window && !existing_older.is_empty() {
+                        // 头部刷新不丢弃已加载的更早页；旧游标仍锚定旧边界，保持有效。
+                        let mut merged = page.rounds.clone();
+                        merged.extend(existing_older);
+                        view.rounds = merged;
+                    } else {
+                        view.rounds = page.rounds.clone();
+                        view.rounds_has_more = page.has_more;
+                        view.rounds_next_cursor = page.next_cursor.clone();
+                    }
                 } else {
                     for round in page.rounds.iter() {
                         if !view.rounds.iter().any(|existing| existing.round_id == round.round_id) {
                             view.rounds.push(round.clone());
                         }
                     }
+                    view.rounds_has_more = page.has_more;
+                    view.rounds_next_cursor = page.next_cursor.clone();
                 }
                 view.rounds_total = page.total.max(view.rounds.len() as u64);
                 view.rounds_loaded = true;
                 view.rounds_error = None;
+                let loaded_after_page = view.rounds.len() as u64;
+                let total_grew = page.total > previous_total && previous_total > 0;
+                let has_unseen_newer = !page.has_more && page.total > loaded_after_page;
+                if !is_head && (total_grew || has_unseen_newer) {
+                    // 翻页期间头部插入新轮：旧游标仍定位旧页，但新轮只能经头部窗口刷新进入。
+                    head_refresh_limit = Some(loaded_after_page.clamp(ROUNDS_PAGE, MAX_ROUNDS_PAGE));
+                }
                 // 摘要刷新同步到已加载轮次，保留事件/原始流，避免重连时闪空。
                 for round in view.rounds.clone() {
                     if let Some(tl) = view.timelines.get_mut(&round.round_id) {
@@ -782,7 +1038,7 @@ pub(crate) fn apply_rounds_result(
                 }
                 let newest = view.rounds.first().cloned();
                 if let Some(newest) = newest {
-                    let refresh_latest = view.rounds_refresh_latest || offset == 0;
+                    let refresh_latest = view.rounds_refresh_latest || is_head;
                     let busy = view
                         .timelines
                         .get(&newest.round_id)
@@ -807,14 +1063,59 @@ pub(crate) fn apply_rounds_result(
                 } else {
                     view.rounds_refresh_latest = false;
                 }
+                if is_head {
+                    let pending_recovery = view
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|banner| banner.kind == RecoveryKind::Pending);
+                    if pending_recovery {
+                        if let Some(round_id) = &request_latest {
+                            view.recovery_await_round = Some(round_id.clone());
+                            view.set_recovery("连接已恢复 · 正在加载最新轮次", RecoveryKind::Pending);
+                        } else if let Some(newest) = view.rounds.first().map(|round| round.round_id.clone()) {
+                            let busy = view.timelines.get(&newest).is_some_and(RoundState::busy)
+                                || view.rounds_refresh_latest;
+                            if busy {
+                                view.recovery_await_round = Some(newest);
+                                view.set_recovery("连接已恢复 · 正在加载最新轮次", RecoveryKind::Pending);
+                            } else {
+                                view.recovery_await_round = None;
+                                view.set_recovery("连接已恢复 · 已重新加载最新轮次", RecoveryKind::Success);
+                            }
+                        } else {
+                            view.recovery_await_round = None;
+                            view.set_recovery("连接已恢复 · 已重新加载最新轮次", RecoveryKind::Success);
+                        }
+                    }
+                }
             }
             Err(failure) => {
-                view.rounds_error = Some(failure_text(&failure));
+                let message = failure_text(&failure);
+                view.rounds_error = Some(message.clone());
                 view.rounds_loaded = true;
+                view.recovery_await_round = None;
+                let should_mark_failure = view.recovery.as_ref().is_some_and(|banner| {
+                    banner.kind == RecoveryKind::Pending || banner.kind == RecoveryKind::Success
+                });
+                if should_mark_failure {
+                    let recovered_text = view
+                        .recovery
+                        .as_ref()
+                        .is_some_and(|banner| banner.text.starts_with("连接已恢复"));
+                    let text = if recovered_text {
+                        format!("连接已恢复 · 刷新失败：{message}")
+                    } else {
+                        format!("刷新失败：{message}")
+                    };
+                    view.set_recovery(text, RecoveryKind::Failed);
+                }
             }
         }
     }
     s.persistent.bump();
+    if let Some(limit) = head_refresh_limit {
+        let _ = request_rounds(s, dev_session_id, 0, limit);
+    }
     if let Some(round_id) = request_latest {
         if let Some(view) = s.persistent.sessions.get(dev_session_id) {
             if let Some(tl) = view.timelines.get(&round_id) {
@@ -952,127 +1253,115 @@ pub(crate) fn apply_timeline_result(
     outcome: Result<PersistentTimeline, RpcFailure>,
 ) {
     let mut continue_archive = false;
-    let mut reset = false;
-    let mut archive_for_live_dedup: Vec<(Option<f64>, String)> = Vec::new();
     {
         let Some(view) = s.persistent.sessions.get_mut(dev_session_id) else { return };
-        let Some(round) = view.timelines.get_mut(round_id) else { return };
-        if round.request != Some(request_id) {
-            return;
-        }
-        round.request = None;
-        round.events_loading = false;
-        round.archive_loading = false;
-        match outcome {
-            Ok(timeline) => {
-                reset = event_offset == 0 && offset_bytes == 0;
-                if reset {
-                    round.events.clear();
-                    round.raw_lines.clear();
-                    round.raw_pending.clear();
-                    round.raw_seq = 0;
-                    round.gaps.clear();
-                    round.archive_bad_lines = 0;
-                }
-                round.events_total = timeline.events_total;
-                for event in timeline.events {
-                    if !round.events.iter().any(|existing| existing.seq == event.seq) {
-                        round.events.push(event);
-                    }
-                }
-                round.events.sort_by_key(|event| event.seq);
-                round.events_loaded = true;
-                round.events_error = None;
-                round.summary = Some(timeline.round.clone());
-                if let Some(summary) = view.rounds.iter_mut().find(|item| item.round_id == round_id) {
-                    *summary = timeline.round.clone();
-                }
-                round.archive_available = timeline.archive_available;
-                round.archive_reason = timeline.archive_reason.clone();
-                round.archive_eof = timeline.archive_eof;
-                if offset_bytes == 0 {
-                    round.next_offset_bytes = timeline.next_offset_bytes;
-                    round.archive_bad_lines = 0;
-                } else if timeline.next_offset_bytes > round.next_offset_bytes {
-                    round.next_offset_bytes = timeline.next_offset_bytes;
-                }
-                if timeline.archive_available {
-                    let bad = decode_archive_page(round, &timeline.archive_bytes_base64, timeline.archive_eof);
-                    round.archive_bad_lines = round
-                        .archive_bad_lines
-                        .saturating_add(timeline.archive_bad_lines)
-                        .saturating_add(bad);
+        let await_recovery = view.recovery_await_round.as_deref() == Some(round_id);
+        let (reset, recovery_failure) = {
+            let Some(round) = view.timelines.get_mut(round_id) else { return };
+            if round.request != Some(request_id) {
+                return;
+            }
+            round.request = None;
+            round.events_loading = false;
+            round.archive_loading = false;
+            let reset = event_offset == 0 && offset_bytes == 0;
+            match outcome {
+                Ok(timeline) => {
                     if reset {
-                        archive_for_live_dedup = round
-                            .raw_lines
-                            .iter()
-                            .map(|line| {
-                                (
-                                    line.t,
-                                    line.x.trim_end_matches(['\r', '\n']).to_string(),
-                                )
-                            })
-                            .collect();
+                        round.events.clear();
+                        round.raw_lines.clear();
+                        round.raw_pending.clear();
+                        round.raw_seq = 0;
+                        round.gaps.clear();
+                        round.archive_bad_lines = 0;
                     }
-                } else if timeline.archive_reason != "no-archive" && !timeline.archive_reason.is_empty() {
-                    let reason = timeline.archive_reason.as_str();
-                    let already_marked = timeline.gaps.iter().any(|gap| gap.reason == reason)
-                        || timeline.round.gaps.iter().any(|gap| gap.reason == reason)
-                        || round.gaps.iter().any(|gap| gap.reason == reason);
-                    if !already_marked {
-                        let synthetic = PersistentGap {
-                            at: timeline.round.opened_at,
-                            reason: timeline.archive_reason.clone(),
-                            detail: String::new(),
-                            directory_name: timeline.round.archive_directory_name.clone(),
-                        };
-                        let mut incoming = timeline.gaps.clone();
-                        incoming.push(synthetic);
-                        merge_gaps(&mut round.gaps, &incoming);
-                    } else {
-                        merge_gaps(&mut round.gaps, &timeline.gaps);
-                    }
-                }
-                merge_gaps(&mut round.gaps, &timeline.gaps);
-                merge_gaps(&mut round.gaps, &timeline.round.gaps);
-                round.archive_loaded = true;
-                round.archive_error = None;
-                round.error = None;
-                if timeline.archive_available
-                    && !timeline.archive_eof
-                    && round.next_offset_bytes > offset_bytes
-                    && round.raw_lines.len() < MAX_ARCHIVE_LINES
-                {
-                    continue_archive = true;
-                }
-            }
-            Err(failure) => {
-                let message = failure_text(&failure);
-                if reset {
-                    round.events_error = Some(message.clone());
-                    round.archive_error = Some(message.clone());
-                } else {
-                    round.events_error = Some(message.clone());
-                    round.archive_error = Some(message);
-                }
-                round.error = Some(failure_text(&failure));
-            }
-        }
-    }
-    // 初始/刷新回包不丢并发到达的实时行：仅去掉归档里已经包含的重复行。
-    if reset && !archive_for_live_dedup.is_empty() {
-        if let Some(view) = s.persistent.sessions.get_mut(dev_session_id) {
-            view.live_lines.retain(|live| {
-                let live_x = live.x.trim_end_matches(['\r', '\n']);
-                !archive_for_live_dedup.iter().any(|(at, x)| {
-                    x == live_x
-                        && match (at, live.t) {
-                            (Some(a), Some(b)) => (a - b).abs() <= 2_000.0,
-                            (None, None) => true,
-                            _ => false,
+                    round.events_total = timeline.events_total;
+                    for event in timeline.events {
+                        if !round.events.iter().any(|existing| existing.seq == event.seq) {
+                            round.events.push(event);
                         }
-                })
-            });
+                    }
+                    round.events.sort_by_key(|event| event.seq);
+                    round.events_loaded = true;
+                    round.events_error = None;
+                    round.summary = Some(timeline.round.clone());
+                    if let Some(summary) = view.rounds.iter_mut().find(|item| item.round_id == round_id) {
+                        *summary = timeline.round.clone();
+                    }
+                    round.archive_available = timeline.archive_available;
+                    round.archive_reason = timeline.archive_reason.clone();
+                    round.archive_eof = timeline.archive_eof;
+                    if offset_bytes == 0 {
+                        round.next_offset_bytes = timeline.next_offset_bytes;
+                        round.archive_bad_lines = 0;
+                    } else if timeline.next_offset_bytes > round.next_offset_bytes {
+                        round.next_offset_bytes = timeline.next_offset_bytes;
+                    }
+                    if timeline.archive_available {
+                        let bad = decode_archive_page(round, &timeline.archive_bytes_base64, timeline.archive_eof);
+                        round.archive_bad_lines = round
+                            .archive_bad_lines
+                            .saturating_add(timeline.archive_bad_lines)
+                            .saturating_add(bad);
+                    } else {
+                        round.archive_bad_lines = round
+                            .archive_bad_lines
+                            .saturating_add(timeline.archive_bad_lines);
+                    }
+                    if !timeline.archive_available && timeline.archive_reason != "no-archive" && !timeline.archive_reason.is_empty() {
+                        let reason = timeline.archive_reason.as_str();
+                        let already_marked = timeline.gaps.iter().any(|gap| gap.reason == reason)
+                            || timeline.round.gaps.iter().any(|gap| gap.reason == reason)
+                            || round.gaps.iter().any(|gap| gap.reason == reason);
+                        if !already_marked {
+                            let synthetic = PersistentGap {
+                                at: timeline.round.opened_at,
+                                reason: timeline.archive_reason.clone(),
+                                detail: String::new(),
+                                directory_name: timeline.round.archive_directory_name.clone(),
+                            };
+                            let mut incoming = timeline.gaps.clone();
+                            incoming.push(synthetic);
+                            merge_gaps(&mut round.gaps, &incoming);
+                        } else {
+                            merge_gaps(&mut round.gaps, &timeline.gaps);
+                        }
+                    }
+                    merge_gaps(&mut round.gaps, &timeline.gaps);
+                    merge_gaps(&mut round.gaps, &timeline.round.gaps);
+                    round.archive_loaded = true;
+                    round.archive_error = None;
+                    round.error = None;
+                    // 不再按 20000 行硬截断：Host 仍有归档时持续翻页直到 EOF。
+                    if timeline.archive_available
+                        && !timeline.archive_eof
+                        && round.next_offset_bytes > offset_bytes
+                    {
+                        continue_archive = true;
+                    }
+                    (reset, None)
+                }
+                Err(failure) => {
+                    let message = failure_text(&failure);
+                    if reset {
+                        round.events_error = Some(message.clone());
+                        round.archive_error = Some(message.clone());
+                    } else {
+                        round.events_error = Some(message.clone());
+                        round.archive_error = Some(message);
+                    }
+                    round.error = Some(failure_text(&failure));
+                    (reset, Some(failure_text(&failure)))
+                }
+            }
+        };
+        if reset && await_recovery {
+            view.recovery_await_round = None;
+            if let Some(message) = recovery_failure {
+                view.set_recovery(format!("连接已恢复 · 刷新失败：{message}"), RecoveryKind::Failed);
+            } else {
+                view.set_recovery("连接已恢复 · 已重新加载最新轮次", RecoveryKind::Success);
+            }
         }
     }
     s.persistent.bump();
@@ -1121,61 +1410,146 @@ pub(crate) fn apply_timeline_result(
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
 
+fn archive_line_from_entry(seq: u64, line: &LogEntry) -> ArchiveLine {
+    let source = line.source.as_str();
+    let (s_code, actor) = match source {
+        "agent" => ("tx", "agent".to_string()),
+        "human" => ("tx", "human".to_string()),
+        "flash" => ("flash", String::new()),
+        "device" | "serial" => ("rx", String::new()),
+        _ => ("sys", String::new()),
+    };
+    ArchiveLine {
+        t: line.host_time,
+        s: s_code.to_string(),
+        x: line.text.trim_end_matches(['\r', '\n']).to_string(),
+        direction: if s_code == "rx" {
+            "rx".into()
+        } else if s_code == "tx" {
+            "tx".into()
+        } else {
+            "unknown".into()
+        },
+        actor,
+        seq,
+    }
+}
+
+fn persistent_session_for_runtime(s: &State, runtime_id: &str) -> Option<SessionInfo> {
+    s.host_sessions
+        .iter()
+        .find(|session| {
+            is_persistent_session(session)
+                && (session.live_session_id == runtime_id || session.id == runtime_id)
+        })
+        .cloned()
+}
+
+fn view_for_session_mut<'a>(
+    persistent: &'a mut PersistentState,
+    session: &SessionInfo,
+) -> Option<&'a mut SessionViewState> {
+    let key = session.dev_session_id.clone();
+    if key.is_empty() {
+        return None;
+    }
+    let view = persistent.sessions.entry(key).or_insert_with(|| {
+        let mut view = SessionViewState::new(SessionMeta::from_session(session));
+        if !session.active_round_id.is_empty() {
+            view.live_round_id = session.active_round_id.clone();
+        }
+        view
+    });
+    if view.live_round_id.is_empty() && !session.active_round_id.is_empty() {
+        view.live_round_id = session.active_round_id.clone();
+    }
+    Some(view)
+}
+
+fn live_round_key(session: &SessionInfo, view: &SessionViewState) -> String {
+    if !session.active_round_id.is_empty() {
+        return session.active_round_id.clone();
+    }
+    if !view.meta.active_round_id.is_empty() {
+        return view.meta.active_round_id.clone();
+    }
+    view.live_round_id.clone()
+}
+
+fn apply_live_cap(live: &mut LiveRoundState) {
+    if live.lines.len() > MAX_LIVE_LINES {
+        let drop = live.lines.len() - MAX_LIVE_LINES;
+        live.lines.drain(..drop);
+        live.dropped = live.dropped.saturating_add(drop as u64);
+    }
+}
+
 pub(crate) fn note_live_lines(s: &mut State, session_id: &str, lines: &[LogEntry]) {
-    let Some(selected) = s.host_selected.clone() else { return };
-    let Some(session) = s.host_sessions.iter().find(|sess| sess.id == selected).cloned() else { return };
-    if !is_persistent_session(&session) {
+    let Some(session) = persistent_session_for_runtime(s, session_id) else {
         return;
-    }
-    if session.live_session_id != session_id && session.id != session_id {
+    };
+    let Some(view) = view_for_session_mut(&mut s.persistent, &session) else {
         return;
-    }
-    let Some(view) = s.persistent.sessions.get_mut(&selected) else { return };
+    };
+    let round_id = live_round_key(&session, view);
+    let live = view.live_rounds.entry(round_id).or_default();
     for line in lines {
-        let source = line.source.as_str();
-        let (s_code, actor) = match source {
-            "agent" => ("tx", "agent".to_string()),
-            "human" => ("tx", "human".to_string()),
-            "flash" => ("flash", String::new()),
-            "device" | "serial" => ("rx", String::new()),
-            _ => ("sys", String::new()),
-        };
-        let x = line
-            .text
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        view.live_seq += 1;
-        let seq = view.live_seq;
-        view.live_lines.push(ArchiveLine {
-            t: line.host_time,
-            s: s_code.to_string(),
-            x,
-            direction: if s_code == "rx" { "rx".into() } else if s_code == "tx" { "tx".into() } else { "unknown".into() },
-            actor,
-            seq,
-        });
+        live.seq += 1;
+        let seq = live.seq;
+        live.lines.push(archive_line_from_entry(seq, line));
     }
-    if view.live_lines.len() > MAX_LIVE_LINES {
-        let drop = view.live_lines.len() - MAX_LIVE_LINES;
-        view.live_lines.drain(..drop);
-    }
+    apply_live_cap(live);
     s.persistent.bump();
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
 
-pub(crate) fn on_log_reset(s: &mut State, session_id: &str) {
-    let Some(selected) = s.host_selected.clone() else { return };
-    let Some(session) = s.host_sessions.iter().find(|sess| sess.id == selected).cloned() else { return };
-    if !is_persistent_session(&session) {
+/// LogReset：清理旧实时缓冲并灌入重置快照（单次原子替换，后台会话同样生效）。
+pub(crate) fn on_log_reset(s: &mut State, session_id: &str, lines: &[LogEntry]) {
+    let Some(session) = persistent_session_for_runtime(s, session_id) else {
+        return;
+    };
+    let Some(view) = view_for_session_mut(&mut s.persistent, &session) else {
+        return;
+    };
+    let round_id = live_round_key(&session, view);
+    let live = view.live_rounds.entry(round_id).or_default();
+    live.lines.clear();
+    live.seq = 0;
+    live.dropped = 0;
+    for line in lines {
+        live.seq += 1;
+        let seq = live.seq;
+        live.lines.push(archive_line_from_entry(seq, line));
+    }
+    apply_live_cap(live);
+    s.persistent.bump();
+    s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
+}
+
+/// 运行期日志流状态（断线/重连/缺行）：后台与选中会话都记入其当前轮次视图。
+pub(crate) fn note_log_state(s: &mut State, session_id: &str, status: &LogStatus) {
+    let Some(session) = persistent_session_for_runtime(s, session_id) else {
+        return;
+    };
+    let Some(view) = view_for_session_mut(&mut s.persistent, &session) else {
+        return;
+    };
+    let round_id = live_round_key(&session, view);
+    let live = view.live_rounds.entry(round_id).or_default();
+    if live.status.as_ref() == Some(status) {
         return;
     }
-    if session.live_session_id != session_id && session.id != session_id {
-        return;
+    live.status = Some(status.clone());
+    if status.state == LogStreamState::Reconnecting && view.recovery.is_some() {
+        view.recovery_await_round = None;
+        view.set_recovery("实时流中断 · 等待恢复", RecoveryKind::Failed);
+    } else if status.state == LogStreamState::Streaming
+        && view.recovery.as_ref().is_some_and(|banner| banner.text.starts_with("实时流中断"))
+    {
+        view.recovery = None;
     }
-    if let Some(view) = s.persistent.sessions.get_mut(&selected) {
-        view.live_lines.clear();
-        view.live_seq = 0;
-    }
+    s.persistent.bump();
+    s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
 
 /* ────────────────────────────── 视图渲染 ────────────────────────────── */
@@ -1229,6 +1603,7 @@ enum RowKind {
     Loading { text: String },
     Error { text: String, retry_round: Option<String>, key: String },
     LoadMoreEvents { round_id: String, label: String },
+    LoadMoreArchive { round_id: String, label: String },
     Empty { text: String },
 }
 
@@ -1433,8 +1808,37 @@ fn badge_el(badge: &Badge, t: &tokens::Tokens) -> El {
         .child(text(badge.label.clone()).font(tokens::UI_10_STRONG).color(fg))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct LineIdentity {
+    t: Option<i64>,
+    s: String,
+    direction: String,
+    actor: String,
+    x: String,
+}
+
+fn line_identity(
+    t: Option<f64>,
+    s: &str,
+    direction: &str,
+    actor: &str,
+    x: &str,
+) -> LineIdentity {
+    LineIdentity {
+        t: t.filter(|value| value.is_finite()).map(|value| value.round() as i64),
+        s: s.to_string(),
+        direction: direction.to_string(),
+        actor: actor.to_string(),
+        x: x.trim_end_matches(['\r', '\n']).to_string(),
+    }
+}
+
+fn archive_line_identity(line: &ArchiveLine) -> LineIdentity {
+    line_identity(line.t, &line.s, &line.direction, &line.actor, &line.x)
+}
+
 fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::Tokens) -> Vec<TimelineRow> {
-    let Some(view) = s.persistent.sessions.get(&session.id) else {
+    let Some(view) = s.persistent.sessions.get(&session.dev_session_id) else {
         return vec![TimelineRow {
             key: "persistent-empty".into(),
             copy: "正在加载会话…".into(),
@@ -1442,7 +1846,7 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
         }];
     };
     let mut rows: Vec<TimelineRow> = Vec::new();
-    let has_more = view.rounds_total > view.rounds.len() as u64;
+    let has_more = view.rounds_loaded && view.rounds_has_more;
     if !view.rounds_loaded && view.rounds_loading {
         rows.push(TimelineRow {
             key: "persistent-rounds-loading".into(),
@@ -1483,22 +1887,17 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
             kind: RowKind::Empty { text: "暂无轮次".into() },
         });
     }
-    // 恢复横幅（重连/重启恢复后显示；保留旧内容直到新回包）。
-    if let Some(banner) = &view.recovered_banner {
+    // 恢复横幅：待刷新/失败用提示样式，只有实际刷新成功后才用成功样式。
+    if let Some(banner) = &view.recovery {
         rows.push(TimelineRow {
             key: "persistent-recovered-banner".into(),
-            copy: banner.clone(),
+            copy: banner.text.clone(),
             kind: RowKind::Meta {
-                text: banner.clone(),
-                tone: Tone::Success,
+                text: banner.text.clone(),
+                tone: if banner.kind == RecoveryKind::Success { Tone::Success } else { Tone::Warn },
             },
         });
     }
-    let live_round_id = if !view.meta.active_round_id.is_empty() {
-        view.meta.active_round_id.clone()
-    } else {
-        view.live_round_id.clone()
-    };
     let is_ssh = session.session_type == "ssh";
     // 轮次按时间升序（旧→新）：Host 返回最新在前。
     for round in view.rounds.iter().rev() {
@@ -1615,15 +2014,29 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
             items.push((event.at, 1, event.seq, Item::Event(event.clone())));
         }
         let mut raw_seq = 0u64;
+        let mut archive_counts: HashMap<LineIdentity, u64> = HashMap::new();
         for line in &rs.raw_lines {
             raw_seq += 1;
+            *archive_counts.entry(archive_line_identity(line)).or_insert(0) += 1;
             items.push((line.t.unwrap_or(0.0), 2, raw_seq, Item::Raw(line.clone())));
         }
-        if !live_round_id.is_empty() && live_round_id == round.round_id {
-            for line in &view.live_lines {
+        // 所有归档页（含 >64 KiB 后页）与实时行做身份精确的一对多计数去重：
+        // 相同文本但方向/来源/操作者/精确时间不同的独立记录都保留。
+        let live_bucket = view.live_rounds.get(&round.round_id);
+        let mut rendered_live_count = 0usize;
+        if let Some(live_bucket) = live_bucket {
+            for line in &live_bucket.lines {
+                let identity = line_identity(line.t, &line.s, &line.direction, &line.actor, &line.x);
+                if let Some(remaining) = archive_counts.get_mut(&identity) {
+                    if *remaining > 0 {
+                        *remaining -= 1;
+                        continue;
+                    }
+                }
                 raw_seq += 1;
                 let mut line = line.clone();
                 line.seq = 1_000_000 + line.seq;
+                rendered_live_count += 1;
                 items.push((line.t.unwrap_or(0.0), 3, raw_seq, Item::Raw(line)));
             }
         }
@@ -1727,7 +2140,78 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
                 });
             }
         }
-        if rs.loaded() && rs.events.is_empty() && rs.raw_lines.is_empty() && merged_gaps.is_empty() && rs.archive_available && rs.archive_eof && rs.events_total == 0 {
+        if rs.archive_bad_lines > 0 {
+            let text = format!("归档含 {} 行损坏记录（已跳过）", rs.archive_bad_lines);
+            rows.push(TimelineRow {
+                key: format!("persistent-archive-bad-{}", round.round_id),
+                copy: text.clone(),
+                kind: RowKind::Gap { text },
+            });
+        }
+        if let Some(live_bucket) = live_bucket {
+            if live_bucket.dropped > 0 {
+                let text = format!(
+                    "实时缓冲超出上限，已淘汰 {} 条较旧行（归档可继续补齐）",
+                    live_bucket.dropped
+                );
+                rows.push(TimelineRow {
+                    key: format!("persistent-live-dropped-{}", round.round_id),
+                    copy: text.clone(),
+                    kind: RowKind::Gap { text },
+                });
+            }
+            if let Some(status) = &live_bucket.status {
+                let mut parts: Vec<String> = Vec::new();
+                if status.state != LogStreamState::Streaming {
+                    let reason = if status.reason.trim().is_empty() {
+                        "连接中断"
+                    } else {
+                        status.reason.trim()
+                    };
+                    parts.push(format!("实时流中断：{reason}"));
+                }
+                if status.reconnects > 0 {
+                    parts.push(format!("重连 {} 次", status.reconnects));
+                }
+                if status.gap_lines > 0 {
+                    parts.push(format!("缺行 {}", status.gap_lines));
+                }
+                if status.server_dropped_lines > 0 {
+                    parts.push(format!("服务端丢弃 {}", status.server_dropped_lines));
+                }
+                if status.snapshot_truncated_lines > 0 {
+                    parts.push(format!("快照截断 {}", status.snapshot_truncated_lines));
+                }
+                if !parts.is_empty() {
+                    let text = format!("实时流状态 · {}", parts.join(" · "));
+                    rows.push(TimelineRow {
+                        key: format!("persistent-live-status-{}", round.round_id),
+                        copy: text.clone(),
+                        kind: RowKind::Gap { text },
+                    });
+                }
+            }
+        }
+        if rs.archive_available
+            && !rs.archive_eof
+            && !rs.archive_loading
+            && !rs.busy()
+            && rs.next_offset_bytes > 0
+        {
+            let label = format!(
+                "加载更多原始流（已加载 {} 行）",
+                rs.raw_lines.len() + rendered_live_count
+            );
+            rows.push(TimelineRow {
+                key: format!("persistent-load-more-archive-{}", round.round_id),
+                copy: label.clone(),
+                kind: RowKind::LoadMoreArchive {
+                    round_id: round.round_id.clone(),
+                    label,
+                },
+            });
+        }
+        if rs.loaded() && rs.events.is_empty() && rs.raw_lines.is_empty() && rendered_live_count == 0 && merged_gaps.is_empty() && rs.archive_available && rs.archive_eof && rs.events_total == 0 {
             let marker = "本轮暂无记录".to_string();
             rows.push(TimelineRow {
                 key: format!("persistent-round-empty-{}", round.round_id),
@@ -1953,6 +2437,19 @@ fn build_timeline_row(item: &TimelineRow, theme: &tokens::Tokens, dev_session_id
                 .child(text(label.clone()).font(tokens::UI_12).color(theme.accent_ink))
                 .child(el().grow(1.0))
         }
+        RowKind::LoadMoreArchive { round_id, label } => {
+            let rid = round_id.clone();
+            let dev = dev_session_id.to_string();
+            base.pl(48.0)
+                .focusable(true)
+                .role("button")
+                .label(label.clone())
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    request_next_archive(s, &dev, &rid);
+                })
+                .child(text(label.clone()).font(tokens::UI_12).color(theme.accent_ink))
+                .child(el().grow(1.0))
+        }
         RowKind::Empty { text: label } => base
             .justify_center()
             .child(
@@ -2131,7 +2628,7 @@ fn host_error_banner(s: &State, t: &tokens::Tokens) -> Option<El> {
 }
 
 fn timeline_view(s: &State, session: &SessionInfo, t: &tokens::Tokens) -> El {
-    let dev_session_id = session.id.clone();
+    let dev_session_id = session.dev_session_id.clone();
     let now_ms = now_epoch_ms();
     let rows = Rc::new(rows_for_session(s, session, now_ms, t));
     let copy_texts: Rc<Vec<String>> = Rc::new(rows.iter().map(|row| row.copy.clone()).collect());
@@ -2471,7 +2968,8 @@ mod tests {
     fn expect_rounds_command(rx: &Receiver<HostCommand>) -> (u64, String, u64, u64) {
         loop {
             match rx.try_recv().expect("rounds command") {
-                HostCommand::PersistentRounds { request_id, dev_session_id, offset, limit } => {
+                HostCommand::PersistentRounds { request_id, dev_session_id, offset, limit, cursor } => {
+                    assert!(cursor.is_none(), "legacy offset helper 不应收到 cursor: {cursor:?}");
                     return (request_id, dev_session_id, offset, limit);
                 }
                 HostCommand::Activate(_) => continue,
@@ -2628,12 +3126,15 @@ mod tests {
         rounds: Vec<PersistentRoundSummary>,
     ) -> (u64, String) {
         let (request_id, dev, offset, limit) = expect_rounds_command(rx);
+        let has_more = total > offset.saturating_add(rounds.len() as u64);
         let page = PersistentRoundsPage {
             dev_session_id: dev.clone(),
             total,
             offset,
             limit,
             rounds,
+            next_cursor: None,
+            has_more,
         };
         apply_host_event(
             s,
@@ -2641,6 +3142,7 @@ mod tests {
                 request_id,
                 dev_session_id: dev.clone(),
                 offset,
+                cursor: None,
                 outcome: Ok(page),
             },
         );
@@ -2716,17 +3218,50 @@ mod tests {
 
     #[test]
     fn time_labels_are_pure_and_stable() {
-        let now = 1_700_000_000_000.0; // 2023-11-14 22:13:20 UTC
+        let shanghai = 8 * 3_600_000;
+        let now = 1_700_000_000_000.0; // 2023-11-14 22:13:20 UTC = 2023-11-15 06:13:20 Asia/Shanghai
         let yesterday = now - 86_400_000.0;
-        assert!(format_round_label(23, yesterday, now).starts_with("第 23 轮 · 昨天 "));
-        assert!(format_round_label(24, now, now).starts_with("第 24 轮 · 今天 "));
-        assert_eq!(format_event_time(now), "22:13:20");
-        assert!(format_round_label(1, 0.0, now).contains("第 1 轮"));
+        assert!(format_round_label_fixed(23, yesterday, now, shanghai).starts_with("第 23 轮 · 昨天 "));
+        assert!(format_round_label_fixed(24, now, now, shanghai).starts_with("第 24 轮 · 今天 06:13"));
+        assert_eq!(format_event_time_with_offset(now, shanghai), "06:13:20");
+        assert_eq!(format_hm_with_offset(now, shanghai), "06:13");
+        assert!(format_round_label_fixed(1, 0.0, now, shanghai).contains("第 1 轮"));
         let t = tokens::dark();
         let (display, spans) = ansi_spans_for("\x1b[31m红灯\x1b[0m 正常", t.text1, &t);
         assert_eq!(display, "红灯 正常");
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].color, Some(t.danger));
+    }
+
+    #[test]
+    fn time_labels_follow_local_timezone_across_midnight_year_and_weekday_boundaries() {
+        let shanghai = 8 * 3_600_000;
+        // 本地 2024-01-01 00:00:00（UTC 2023-12-31 16:00:00）
+        let local_new_year = 1_704_038_400_000.0;
+        let now = local_new_year + 1_800_000.0; // 本地 00:30
+        let one_second_before = local_new_year - 1_000.0; // 本地 2023-12-31 23:59:59
+        assert_eq!(format_event_time_with_offset(local_new_year, shanghai), "00:00:00");
+        assert_eq!(format_event_time_with_offset(one_second_before, shanghai), "23:59:59");
+        assert_eq!(format_hm_with_offset(one_second_before, shanghai), "23:59");
+        // 跨年、昨天/今天边界不能按 UTC 日界（UTC 下两者仍在同一天 2023-12-31）。
+        assert_eq!(format_event_time_with_offset(one_second_before, 0), "15:59:59");
+        assert_eq!(
+            format_round_label_fixed(3, one_second_before, now, shanghai),
+            "第 3 轮 · 昨天 23:59"
+        );
+        assert!(format_round_label_fixed(4, local_new_year, now, shanghai).starts_with("第 4 轮 · 今天 00:00"));
+        // 星期按本地日期计算：本地 2023-12-30 23:00 为周六，距本地周一 2024-01-01 00:30 两天。
+        let saturday_night = local_new_year - 3_600_000.0 - 86_400_000.0;
+        assert_eq!(
+            format_round_label_fixed(5, saturday_night, now, shanghai),
+            "第 5 轮 · 周六 23:00"
+        );
+        assert_eq!(relative_time_label_at_fixed(one_second_before, now, shanghai), "昨天");
+        assert_eq!(relative_time_label_at_fixed(saturday_night, now, shanghai), "周六");
+        assert_eq!(relative_time_label_at_fixed(local_new_year, now, shanghai), "00:00");
+        // 超过 7 天回落到本地月日（跨年样本是 12 月 31 日，不是 UTC 01 月 01 日）。
+        let jan10 = local_new_year + 9.0 * 86_400_000.0 + 1_800_000.0;
+        assert!(format_round_label_fixed(6, one_second_before, jan10, shanghai).contains("12月31日 23:59"));
     }
 
     #[test]
@@ -3011,12 +3546,15 @@ mod tests {
                     request_id,
                     dev_session_id: dev,
                     offset,
+                    cursor: None,
                     outcome: Ok(PersistentRoundsPage {
                         dev_session_id: "ps_1".into(),
                         total: 100,
                         offset,
                         limit,
                         rounds: page2,
+                        next_cursor: None,
+                        has_more: 100 > offset + 20,
                     }),
                 },
             );
@@ -3116,12 +3654,15 @@ mod tests {
                     request_id: rreq,
                     dev_session_id: rdev,
                     offset: roffset,
+                    cursor: None,
                     outcome: Ok(PersistentRoundsPage {
                         dev_session_id: "ps_1".into(),
                         total: 2,
                         offset: roffset,
                         limit: ROUNDS_PAGE,
                         rounds: vec![r2.clone(), r1_after],
+                        next_cursor: None,
+                        has_more: false,
                     }),
                 },
             );
@@ -3487,12 +4028,15 @@ mod tests {
                     request_id: req,
                     dev_session_id: dev,
                     offset,
+                    cursor: None,
                     outcome: Ok(PersistentRoundsPage {
                         dev_session_id: "ps_1".into(),
                         total: 2,
                         offset,
                         limit,
                         rounds: vec![r2.clone(), r1b],
+                        next_cursor: None,
+                        has_more: false,
                     }),
                 },
             );
@@ -3719,7 +4263,1005 @@ mod tests {
         assert_eq!(old_count, 1, "归档和实时重复行只显示一次");
         assert!(has_text(&rt, "live-before"), "回包前到达的新实时行不丢");
     }
+
+    fn realistic_persistent_session(
+        dev_id: &str,
+        runtime_id: &str,
+        object_key: &str,
+        topic: &str,
+        state: &str,
+        presence: &str,
+        active_round_id: &str,
+    ) -> SessionInfo {
+        let mut session = persistent_session(
+            dev_id,
+            "proj-a",
+            object_key,
+            "ESP32-S3",
+            topic,
+            false,
+            state,
+            presence,
+            runtime_id,
+            "COM3",
+            1,
+            1,
+            active_round_id,
+            state == "interrupted",
+            0,
+            if state == "open" { "" } else { "closed" },
+        );
+        session.id = if runtime_id.is_empty() {
+            dev_id.to_string()
+        } else {
+            runtime_id.to_string()
+        };
+        session.live_session_id = runtime_id.to_string();
+        session.dev_session_id = dev_id.to_string();
+        session
+    }
+
+    fn live_entry(seq: u64, text: &str, source: &str, at: f64) -> LogEntry {
+        LogEntry {
+            seq,
+            text: text.to_string(),
+            source: source.to_string(),
+            kind: "data".to_string(),
+            host_time: Some(at),
+        }
+    }
+
+    fn expect_rounds_command_full(
+        rx: &Receiver<HostCommand>,
+    ) -> (u64, String, u64, u64, Option<String>) {
+        loop {
+            match rx.try_recv().expect("rounds command") {
+                HostCommand::PersistentRounds { request_id, dev_session_id, offset, limit, cursor } => {
+                    return (request_id, dev_session_id, offset, limit, cursor);
+                }
+                HostCommand::Activate(_) => continue,
+                other => panic!("expected PersistentRounds, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn real_parser_online_card_uses_dev_session_id_for_persistent_rpcs_and_runtime_id_for_live_lines() {
+        let now = now_epoch_ms();
+        let value = crate::host_source::parse_json(r#"{
+            "sessions":[
+                {"id":"serial-log-1","name":"COM18","path":"COM18","baudRate":115200,"sessionType":"serial","state":"open","presence":"online"}
+            ],
+            "persistentSessions":[
+                {"devSessionId":"ps_live","projectKey":"proj-a","project":"demo","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"serial","role":"serial","name":"COM18","objectName":"ESP32-S3","state":"open","presence":"online","live":true,"connected":true,"liveSessionId":"serial-log-1","activeRoundId":"run_1","latestRoundId":"run_1","roundCount":1,"latestRoundNumber":1,"path":"COM18","baudRate":115200,"createdAt":1000,"updatedAt":2000,"lastOpenedAt":1500}
+            ]
+        }"#).expect("json");
+        let list = crate::host_source::parse_sessions_value(&value).expect("parse sessions");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "serial-log-1", "真实解析器在线卡运行期 id 是 liveSessionId");
+        assert_eq!(list[0].dev_session_id, "ps_live");
+        assert_eq!(list[0].live_session_id, "serial-log-1");
+        let (mut s, rx) = state_with(list, "serial-log-1");
+        let (req, dev, offset, limit) = expect_rounds_command(&rx);
+        assert_eq!(dev, "ps_live", "持久轮次 RPC 必须使用 devSessionId，而不是运行期 serial-log-1");
+        assert_eq!(offset, 0);
+        let mut r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        r.dev_session_id = "ps_live".to_string();
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req,
+                dev_session_id: dev,
+                offset,
+                cursor: None,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_live".into(),
+                    total: 1,
+                    offset,
+                    limit,
+                    rounds: vec![r.clone()],
+                    next_cursor: None,
+                    has_more: false,
+                }),
+            },
+        );
+        let (treq, tdev, tround, tevent, toffset, _max) = expect_timeline_command(&rx);
+        assert_eq!(tdev, "ps_live", "持久时间线 RPC 必须使用 devSessionId");
+        assert_eq!(tround, "run_1");
+        let tl = timeline(
+            &r,
+            vec![event(1, now - 59_000.0, "opened", "agent", "")],
+            &[raw(now - 58_000.0, "rx", "real-fixture-line\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: treq,
+                dev_session_id: tdev,
+                round_id: tround,
+                event_offset: tevent,
+                offset_bytes: toffset,
+                outcome: Ok(tl),
+            },
+        );
+        let mut rt = render(s, 1280.0, 800.0, 1.0);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("serial-log-1"));
+        assert!(find_key(&rt, "host-session-serial-log-1").is_some());
+        assert!(has_text(&rt, "real-fixture-line"), "选中真实解析器在线卡后可渲染时间线");
+        rt.update(|s, _| {
+            note_live_lines(
+                s,
+                "serial-log-1",
+                &[live_entry(2, "runtime-live-line\n", "device", now - 1_000.0)],
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "runtime-live-line"));
+    }
+
+    #[test]
+    fn background_append_reset_and_disconnect_reach_persistent_view_and_reset_snapshot_survives_empty_archive() {
+        let now = now_epoch_ms();
+        let a = realistic_persistent_session(
+            "ps_a",
+            "serial-a",
+            "serial:a",
+            "后台主题",
+            "open",
+            "online",
+            "run_a",
+        );
+        let b = realistic_persistent_session(
+            "ps_b",
+            "serial-b",
+            "serial:b",
+            "当前主题",
+            "open",
+            "online",
+            "run_b",
+        );
+        let (mut s, rx) = state_with(vec![a, b], "serial-a");
+        s.host_subscriptions.insert("serial-a".to_string(), 1);
+        s.host_subscriptions.insert("serial-b".to_string(), 1);
+        let mut r_a = round("run_a", 1, now - 60_000.0, "open", "", 0, vec![]);
+        r_a.dev_session_id = "ps_a".into();
+        respond_rounds(&mut s, &rx, 1, vec![r_a.clone()]);
+        let tl_a = timeline(
+            &r_a,
+            vec![event(1, now - 59_000.0, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, tl_a);
+
+        assert!(select_host_session(&mut s, "serial-b"));
+        let (breq, bdev, boffset, blimit) = expect_rounds_command(&rx);
+        assert_eq!(bdev, "ps_b");
+        let mut r_b = round("run_b", 1, now - 50_000.0, "open", "", 0, vec![]);
+        r_b.dev_session_id = "ps_b".into();
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: breq,
+                dev_session_id: bdev,
+                offset: boffset,
+                cursor: None,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_b".into(),
+                    total: 1,
+                    offset: boffset,
+                    limit: blimit,
+                    rounds: vec![r_b.clone()],
+                    next_cursor: None,
+                    has_more: false,
+                }),
+            },
+        );
+        let (btreq, btdev, btround, btevent, btoffset, _) = expect_timeline_command(&rx);
+        assert_eq!(btdev, "ps_b");
+        let tl_b = timeline(
+            &r_b,
+            vec![event(1, now - 49_000.0, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: btreq,
+                dev_session_id: btdev,
+                round_id: btround,
+                event_offset: btevent,
+                offset_bytes: btoffset,
+                outcome: Ok(tl_b),
+            },
+        );
+
+        // A 在后台继续输出 + 断线 + 重订阅 LogReset 快照（归档为空）。
+        apply_host_event(
+            &mut s,
+            HostEvent::LogAppend {
+                session_id: "serial-a".into(),
+                generation: 1,
+                connection: 1,
+                lines: vec![live_entry(1, "bg-before-reset\n", "device", now - 5_000.0)],
+            },
+        );
+        let mut status = LogStatus::default();
+        status.state = LogStreamState::Reconnecting;
+        status.reason = "连接断开".into();
+        status.reconnects = 1;
+        apply_host_event(
+            &mut s,
+            HostEvent::LogState {
+                session_id: "serial-a".into(),
+                generation: 1,
+                connection: 1,
+                status,
+            },
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::LogReset {
+                session_id: "serial-a".into(),
+                generation: 1,
+                connection: 2,
+                lines: vec![live_entry(2, "reset-snapshot\n", "device", now - 1_000.0)],
+            },
+        );
+
+        assert!(select_host_session(&mut s, "serial-a"));
+        let (areq, adev, aoffset, alimit) = expect_rounds_command(&rx);
+        assert_eq!(adev, "ps_a", "切回 A 时轮次刷新使用其 devSessionId");
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: areq,
+                dev_session_id: adev,
+                offset: aoffset,
+                cursor: None,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_a".into(),
+                    total: 1,
+                    offset: aoffset,
+                    limit: alimit,
+                    rounds: vec![r_a.clone()],
+                    next_cursor: None,
+                    has_more: false,
+                }),
+            },
+        );
+        let (atreq, atdev, atround, atevent, atoffset, _) = expect_timeline_command(&rx);
+        assert_eq!(atdev, "ps_a");
+        assert_eq!(atround, "run_a");
+        let tl_a_empty = timeline(
+            &r_a,
+            vec![event(1, now - 59_000.0, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: atreq,
+                dev_session_id: atdev,
+                round_id: atround,
+                event_offset: atevent,
+                offset_bytes: atoffset,
+                outcome: Ok(tl_a_empty),
+            },
+        );
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(
+            has_text(&rt, "reset-snapshot"),
+            "归档为空且重订阅后无新输出时仍显示 LogReset 快照"
+        );
+        assert!(!has_text(&rt, "bg-before-reset"), "LogReset 原子替换掉旧实时行");
+        assert!(has_text(&rt, "实时流中断"), "后台断线事件进入对应持久视图");
+    }
+
+    #[test]
+    fn live_dedup_is_one_to_one_by_direction_source_actor_and_exact_time() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1",
+            "proj-a",
+            "serial:esp32",
+            "ESP32-S3",
+            "去重语义",
+            false,
+            "open",
+            "online",
+            "serial-log-1",
+            "COM3",
+            1,
+            1,
+            "run_1",
+            false,
+            0,
+            "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let req = expect_timeline_command(&rx);
+        let t0 = now - 50_000.0;
+        let t2 = now - 48_000.0;
+        note_live_lines(
+            &mut s,
+            "serial-log-1",
+            &[
+                live_entry(1, "OK\n", "device", t0),
+                live_entry(2, "OK\n", "device", t0 + 1_000.0),
+                live_entry(3, "AT\n", "agent", t2),
+                live_entry(4, "AT\n", "device", t2),
+            ],
+        );
+        let tl = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(t0, "rx", "OK\n"), raw(t2, "rx", "AT\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: req.0,
+                dev_session_id: req.1,
+                round_id: req.2,
+                event_offset: req.3,
+                offset_bytes: req.4,
+                outcome: Ok(tl),
+            },
+        );
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        let ok_count = texts(&rt).iter().filter(|text| text.as_str() == "OK").count();
+        let at_count = texts(&rt).iter().filter(|text| text.as_str() == "AT").count();
+        assert_eq!(ok_count, 2, "同文但不同精确时间的独立日志不能被归档误删");
+        assert_eq!(at_count, 2, "设备回显与 Agent 发送同文同时间仍按方向/来源独立保留");
+    }
+
+    #[test]
+    fn archive_continuation_beyond_64kib_participates_in_same_dedup_set() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1",
+            "proj-a",
+            "serial:esp32",
+            "ESP32-S3",
+            "分页去重",
+            false,
+            "open",
+            "online",
+            "serial-log-1",
+            "COM3",
+            1,
+            1,
+            "run_1",
+            false,
+            0,
+            "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let (req1, dev1, round1, ev1, off1, _max1) = expect_timeline_command(&rx);
+        assert_eq!(off1, 0);
+        let page1_texts: Vec<String> = (0..700)
+            .map(|i| format!("page-one-{i:04}-{}\n", "x".repeat(60)))
+            .collect();
+        let page1_raw: Vec<RawLine<'_>> = page1_texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| raw(now - 55_000.0 + i as f64, "rx", text.as_str()))
+            .collect();
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &page1_raw,
+            true,
+            "",
+            vec![],
+            false,
+            1,
+        );
+        assert!(
+            page1.next_offset_bytes > 64 * 1024,
+            "第一页应超过 64 KiB 以触发后续页: {}",
+            page1.next_offset_bytes
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: req1,
+                dev_session_id: dev1,
+                round_id: round1,
+                event_offset: ev1,
+                offset_bytes: off1,
+                outcome: Ok(page1.clone()),
+            },
+        );
+        let (req2, dev2, round2, ev2, off2, _max2) = expect_timeline_command(&rx);
+        assert_eq!(off2, page1.next_offset_bytes);
+        assert!(off2 > 64 * 1024);
+        let t_b = now - 1_000.0;
+        note_live_lines(
+            &mut s,
+            "serial-log-1",
+            &[live_entry(1, "page-b\n", "device", t_b)],
+        );
+        let mut page2 = timeline(
+            &r,
+            vec![event(2, now - 30_000.0, "closed", "agent", "")],
+            &[raw(t_b, "rx", "page-b\n")],
+            true,
+            "",
+            vec![],
+            true,
+            2,
+        );
+        page2.next_offset_bytes = page1.next_offset_bytes + page2.next_offset_bytes;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: req2,
+                dev_session_id: dev2,
+                round_id: round2,
+                event_offset: ev2,
+                offset_bytes: off2,
+                outcome: Ok(page2),
+            },
+        );
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        let b_count = texts(&rt).iter().filter(|text| text.as_str() == "page-b").count();
+        assert_eq!(b_count, 1, "后页归档行也必须参与同一去重集合");
+    }
+
+    #[test]
+    fn archive_bad_lines_are_visible_and_archive_paging_has_no_20k_dead_end() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1",
+            "proj-a",
+            "serial:esp32",
+            "ESP32-S3",
+            "坏行与上限",
+            false,
+            "open",
+            "online",
+            "serial-log-1",
+            "COM3",
+            1,
+            1,
+            "run_1",
+            false,
+            0,
+            "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let (req1, dev1, round1, ev1, off1, _max1) = expect_timeline_command(&rx);
+        let mut page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(now - 50_000.0, "rx", "bad-lines-page\n")],
+            true,
+            "",
+            vec![],
+            false,
+            1,
+        );
+        page1.archive_bad_lines = 3;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: req1,
+                dev_session_id: dev1,
+                round_id: round1,
+                event_offset: ev1,
+                offset_bytes: off1,
+                outcome: Ok(page1.clone()),
+            },
+        );
+        let (req2, dev2, round2, ev2, off2, _max2) = expect_timeline_command(&rx);
+        assert_eq!(off2, page1.next_offset_bytes);
+        if let Some(round) = s
+            .persistent
+            .sessions
+            .get_mut("ps_1")
+            .and_then(|view| view.timelines.get_mut("run_1"))
+        {
+            let dummy = ArchiveLine {
+                t: Some(now - 40_000.0),
+                s: "rx".into(),
+                x: "dummy".into(),
+                direction: "rx".into(),
+                actor: String::new(),
+                seq: 0,
+            };
+            round.raw_lines = vec![dummy; 20_000];
+            round.raw_seq = 20_000;
+        }
+        let mut page2 = timeline(
+            &r,
+            vec![event(2, now - 20_000.0, "closed", "agent", "")],
+            &[raw(now - 19_000.0, "rx", "after-20k\n")],
+            true,
+            "",
+            vec![],
+            false,
+            2,
+        );
+        page2.next_offset_bytes = page1.next_offset_bytes + page2.next_offset_bytes;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: req2,
+                dev_session_id: dev2,
+                round_id: round2,
+                event_offset: ev2,
+                offset_bytes: off2,
+                outcome: Ok(page2),
+            },
+        );
+        let (_req3, _dev3, round3, _ev3, off3, _max3) = expect_timeline_command(&rx);
+        assert_eq!(round3, "run_1");
+        assert!(off3 > off2, "达到 20k 后仍继续发下一页 offset: {off3} > {off2}");
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "归档含 3 行损坏记录"), "坏行数必须可见");
+    }
+
+    #[test]
+    fn max_live_lines_eviction_is_observable_and_keeps_latest_lines() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1",
+            "proj-a",
+            "serial:esp32",
+            "ESP32-S3",
+            "实时上限",
+            false,
+            "open",
+            "online",
+            "serial-log-1",
+            "COM3",
+            1,
+            1,
+            "run_1",
+            false,
+            0,
+            "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let tl = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, tl);
+        let lines: Vec<LogEntry> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| live_entry(i + 1, &format!("live-cap-{i}\n"), "device", now - 10_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &lines);
+        let dropped = s
+            .persistent
+            .sessions
+            .get("ps_1")
+            .and_then(|view| view.live_rounds.get("run_1"))
+            .map_or(0, |live| live.dropped);
+        assert_eq!(dropped, 5, "淘汰最旧行数量可观察");
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "已淘汰 5 条"), "淘汰提示必须渲染给用户");
+        assert!(has_text(&rt, &format!("live-cap-{}", MAX_LIVE_LINES + 4)));
+    }
+
+    #[test]
+    fn rounds_pagination_uses_host_cursor_and_head_refresh_absorbs_inserted_round() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1",
+            "proj-a",
+            "serial:esp32",
+            "ESP32-S3",
+            "游标分页",
+            false,
+            "open",
+            "online",
+            "serial-log-1",
+            "COM3",
+            24,
+            24,
+            "run_24",
+            false,
+            0,
+            "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let make_round = |number: u64| {
+            let mut r = round(
+                &format!("run_{number}"),
+                number,
+                now - (number as f64) * 60_000.0,
+                if number == 24 { "open" } else { "closed" },
+                if number == 24 { "" } else { "closed" },
+                0,
+                vec![],
+            );
+            r.dev_session_id = "ps_1".into();
+            r
+        };
+        let (req1, dev1, off1, _lim1) = expect_rounds_command(&rx);
+        assert_eq!(off1, 0);
+        let page1: Vec<PersistentRoundSummary> = (5..=24).rev().map(make_round).collect();
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req1,
+                dev_session_id: dev1,
+                offset: off1,
+                cursor: None,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_1".into(),
+                    total: 24,
+                    offset: 0,
+                    limit: ROUNDS_PAGE,
+                    rounds: page1,
+                    next_cursor: Some("host-cursor-1".into()),
+                    has_more: true,
+                }),
+            },
+        );
+        let (treq1, tdev1, tround1, tev1, toff1, _) = expect_timeline_command(&rx);
+        assert_eq!(tround1, "run_24");
+        let tl24 = timeline(
+            &make_round(24),
+            vec![event(1, now - 50_000.0, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: treq1,
+                dev_session_id: tdev1,
+                round_id: tround1,
+                event_offset: tev1,
+                offset_bytes: toff1,
+                outcome: Ok(tl24),
+            },
+        );
+        assert!(s.persistent.sessions["ps_1"].has_more_rounds());
+        load_more_rounds(&mut s, "ps_1");
+        let (req2, dev2, off2, _lim2, cursor2) = expect_rounds_command_full(&rx);
+        assert_eq!(dev2, "ps_1");
+        assert_eq!(cursor2.as_deref(), Some("host-cursor-1"), "翻页必须回传 Host 稳定游标");
+        assert_eq!(off2, 0, "cursor 模式不再发 offset");
+        let page2: Vec<PersistentRoundSummary> = (1..=4).rev().map(make_round).collect();
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req2,
+                dev_session_id: dev2,
+                offset: off2,
+                cursor: cursor2,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_1".into(),
+                    total: 25,
+                    offset: 3,
+                    limit: ROUNDS_PAGE,
+                    rounds: page2,
+                    next_cursor: None,
+                    has_more: false,
+                }),
+            },
+        );
+        assert_eq!(s.persistent.sessions["ps_1"].rounds.len(), 24);
+        let (req3, dev3, off3, _lim3, cursor3) = expect_rounds_command_full(&rx);
+        assert_eq!(dev3, "ps_1");
+        assert_eq!(cursor3, None, "头部刷新回到第一页");
+        assert_eq!(off3, 0);
+        let mut head_rounds = vec![make_round(25)];
+        for number in (2..=24).rev() {
+            head_rounds.push(make_round(number));
+        }
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req3,
+                dev_session_id: dev3,
+                offset: off3,
+                cursor: cursor3,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_1".into(),
+                    total: 25,
+                    offset: 0,
+                    limit: 24,
+                    rounds: head_rounds,
+                    next_cursor: None,
+                    has_more: false,
+                }),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            assert_eq!(view.rounds.len(), 25, "新轮与全部旧轮均在本地");
+            assert_eq!(view.rounds.first().map(|r| r.round_id.as_str()), Some("run_25"));
+            assert_eq!(view.rounds.last().map(|r| r.round_id.as_str()), Some("run_1"));
+            assert!(!view.has_more_rounds(), "hasMore 采用 Host 显式值不再卡在 24/25");
+        }
+        let (treq25, tdev25, tround25, tev25, toff25, _) = expect_timeline_command(&rx);
+        assert_eq!(tround25, "run_25");
+        let tl25 = timeline(
+            &make_round(25),
+            vec![event(1, now, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: treq25,
+                dev_session_id: tdev25,
+                round_id: tround25,
+                event_offset: tev25,
+                offset_bytes: toff25,
+                outcome: Ok(tl25),
+            },
+        );
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "第 25 轮"), "新插入的轮次经头部刷新进入时间线");
+    }
+
+    #[test]
+    fn recovery_banner_waits_for_refresh_success_and_clears_on_failure_or_new_interruption() {
+        let now = now_epoch_ms();
+        let online_session = persistent_session(
+            "ps_1",
+            "proj-a",
+            "serial:esp32",
+            "ESP32-S3",
+            "恢复横幅",
+            false,
+            "open",
+            "online",
+            "serial-log-1",
+            "COM3",
+            1,
+            1,
+            "run_1",
+            false,
+            0,
+            "",
+        );
+        let (mut s, rx) = state_with(vec![online_session.clone()], "ps_1");
+        let r1 = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r1.clone()]);
+        let tl1 = timeline(
+            &r1,
+            vec![event(1, now - 59_000.0, "opened", "agent", "")],
+            &[],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, tl1);
+        let mut rt = render(s, 1280.0, 800.0, 1.0);
+
+        let mut offline = online_session.clone();
+        offline.state = "interrupted".into();
+        offline.presence = "offline".into();
+        offline.live_session_id = String::new();
+        offline.interrupted = true;
+        offline.close_reason = "host-restart".into();
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![offline.clone()])));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (tx2, rx2) = sync_channel(32);
+        rt.state.host_cmd = Some(tx2);
+        let mut online = offline.clone();
+        online.state = "open".into();
+        online.presence = "online".into();
+        online.live_session_id = "serial-log-1".into();
+        online.interrupted = false;
+        online.close_reason = String::new();
+        online.round_count = 2;
+        online.latest_round_number = 2;
+        online.active_round_id = "run_2".into();
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![online.clone()])));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "正在刷新最新轮次"));
+        assert!(!has_text(&rt, "已重新加载最新轮次"), "回包前不得提前宣称成功");
+        let (req_fail, dev_fail, off_fail, _lim_fail) = expect_rounds_command(&rx2);
+        rt.update(|s, _| {
+            apply_host_event(
+                s,
+                HostEvent::PersistentRounds {
+                    request_id: req_fail,
+                    dev_session_id: dev_fail,
+                    offset: off_fail,
+                    cursor: None,
+                    outcome: Err(RpcFailure {
+                        code: "host/fail".into(),
+                        message: "boom".into(),
+                        reason: String::new(),
+                        status: None,
+                        transport: false,
+                    }),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "刷新失败"), "失败横幅替换待刷新提示");
+        assert!(!has_text(&rt, "已重新加载最新轮次"));
+
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![offline.clone()])));
+        rt.frame(0.0);
+        let (tx3, rx3) = sync_channel(32);
+        rt.state.host_cmd = Some(tx3);
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![online.clone()])));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (req_ok, dev_ok, off_ok, lim_ok) = expect_rounds_command(&rx3);
+        let r2 = round("run_2", 2, now - 10_000.0, "open", "", 1, vec![]);
+        let r1b = round("run_1", 1, now - 60_000.0, "interrupted", "host-restart", 0, vec![]);
+        rt.update(|s, _| {
+            apply_host_event(
+                s,
+                HostEvent::PersistentRounds {
+                    request_id: req_ok,
+                    dev_session_id: dev_ok,
+                    offset: off_ok,
+                    cursor: None,
+                    outcome: Ok(PersistentRoundsPage {
+                        dev_session_id: "ps_1".into(),
+                        total: 2,
+                        offset: off_ok,
+                        limit: lim_ok,
+                        rounds: vec![r2.clone(), r1b],
+                        next_cursor: None,
+                        has_more: false,
+                    }),
+                },
+            );
+        });
+        rt.frame(0.0);
+        let (treq_fail, tdev_fail, tround_fail, tev_fail, toff_fail, _) =
+            expect_timeline_command(&rx3);
+        assert_eq!(tround_fail, "run_2");
+        assert!(has_text(&rt, "正在加载最新轮次"));
+        assert!(!has_text(&rt, "已重新加载最新轮次"));
+        rt.update(|s, _| {
+            apply_host_event(
+                s,
+                HostEvent::PersistentTimeline {
+                    request_id: treq_fail,
+                    dev_session_id: tdev_fail,
+                    round_id: tround_fail,
+                    event_offset: tev_fail,
+                    offset_bytes: toff_fail,
+                    outcome: Err(RpcFailure {
+                        code: "host/fail".into(),
+                        message: "timeline-boom".into(),
+                        reason: String::new(),
+                        status: None,
+                        transport: false,
+                    }),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "刷新失败"));
+        assert!(!has_text(&rt, "已重新加载最新轮次"));
+
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![offline.clone()])));
+        rt.frame(0.0);
+        let (tx4, rx4) = sync_channel(32);
+        rt.state.host_cmd = Some(tx4);
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![online.clone()])));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let (req_ok2, dev_ok2, off_ok2, lim_ok2) = expect_rounds_command(&rx4);
+        rt.update(|s, _| {
+            apply_host_event(
+                s,
+                HostEvent::PersistentRounds {
+                    request_id: req_ok2,
+                    dev_session_id: dev_ok2,
+                    offset: off_ok2,
+                    cursor: None,
+                    outcome: Ok(PersistentRoundsPage {
+                        dev_session_id: "ps_1".into(),
+                        total: 2,
+                        offset: off_ok2,
+                        limit: lim_ok2,
+                        rounds: vec![
+                            r2.clone(),
+                            round("run_1", 1, now - 60_000.0, "interrupted", "host-restart", 0, vec![]),
+                        ],
+                        next_cursor: None,
+                        has_more: false,
+                    }),
+                },
+            );
+        });
+        rt.frame(0.0);
+        let (treq_ok, tdev_ok, tround_ok, tev_ok, toff_ok, _) = expect_timeline_command(&rx4);
+        let tl2 = timeline(
+            &r2,
+            vec![
+                event(1, now - 9_000.0, "reconnected", "system", ""),
+                event(2, now - 8_000.0, "opened", "agent", ""),
+            ],
+            &[raw(now - 7_000.0, "rx", "after-recovery\n")],
+            true,
+            "",
+            vec![],
+            true,
+            2,
+        );
+        rt.update(|s, _| {
+            apply_host_event(
+                s,
+                HostEvent::PersistentTimeline {
+                    request_id: treq_ok,
+                    dev_session_id: tdev_ok,
+                    round_id: tround_ok,
+                    event_offset: tev_ok,
+                    offset_bytes: toff_ok,
+                    outcome: Ok(tl2),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(has_text(&rt, "已重新加载最新轮次"), "实际刷新成功后才显示成功横幅");
+        rt.update(|s, _| apply_host_event(s, HostEvent::Sessions(vec![offline])));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(!has_text(&rt, "已重新加载最新轮次"), "再次中断后成功横幅不得残留");
+        assert!(has_text(&rt, "等待恢复"));
+    }
 }
-
-
-

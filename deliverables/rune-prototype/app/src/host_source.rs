@@ -505,6 +505,7 @@ pub enum HostEvent {
         request_id: u64,
         dev_session_id: String,
         offset: u64,
+        cursor: Option<String>,
         outcome: Result<PersistentRoundsPage, RpcFailure>,
     },
     /// PR-3：持久会话单轮时间线懒加载结果（事件 + 原始归档分页）。
@@ -619,12 +620,13 @@ pub(crate) enum HostCommand {
         session_id: String,
         generation: u64,
     },
-    /// PR-3：持久会话轮次摘要懒加载。
+    /// PR-3：持久会话轮次摘要懒加载（Host 稳定游标优先于 offset）。
     PersistentRounds {
         request_id: u64,
         dev_session_id: String,
         offset: u64,
         limit: u64,
+        cursor: Option<String>,
     },
     /// PR-3：持久会话单轮时间线懒加载（含原始归档分页）。
     PersistentTimeline {
@@ -729,6 +731,7 @@ enum PersistentCommand {
         dev_session_id: String,
         offset: u64,
         limit: u64,
+        cursor: Option<String>,
     },
     Timeline {
         request_id: u64,
@@ -838,14 +841,15 @@ fn run_commands(
         let events = tx.clone();
         thread::spawn(move || while let Ok((ep, command)) = persistent_rx.recv() {
             match command {
-                PersistentCommand::Rounds { request_id, dev_session_id, offset, limit } => {
+                PersistentCommand::Rounds { request_id, dev_session_id, offset, limit, cursor } => {
                     let outcome = persistent_rounds_page_rpc(
-                        &ep.host, ep.port, &ep.token, &dev_session_id, offset, limit,
+                        &ep.host, ep.port, &ep.token, &dev_session_id, offset, limit, cursor.as_deref(),
                     );
                     send_main(&events, HostEvent::PersistentRounds {
                         request_id,
                         dev_session_id,
                         offset,
+                        cursor,
                         outcome,
                     });
                 }
@@ -1064,7 +1068,7 @@ fn run_commands(
             }
             continue;
         }
-        if let HostCommand::PersistentRounds { request_id, dev_session_id, offset, limit } = command {
+        if let HostCommand::PersistentRounds { request_id, dev_session_id, offset, limit, cursor } = command {
             let failure = |code: &str, message: &str| RpcFailure {
                 code: code.to_string(),
                 message: message.to_string(),
@@ -1075,12 +1079,13 @@ fn run_commands(
             match current {
                 Some(ep) => {
                     if persistent_tx.try_send((ep, PersistentCommand::Rounds {
-                        request_id, dev_session_id: dev_session_id.clone(), offset, limit,
+                        request_id, dev_session_id: dev_session_id.clone(), offset, limit, cursor: cursor.clone(),
                     })).is_err() {
                         send_main(&tx, HostEvent::PersistentRounds {
                             request_id,
                             dev_session_id,
                             offset,
+                            cursor,
                             outcome: Err(failure("window/busy", "轮次请求队列已满")),
                         });
                     }
@@ -1089,6 +1094,7 @@ fn run_commands(
                     request_id,
                     dev_session_id,
                     offset,
+                    cursor,
                     outcome: Err(failure("host/not-ready", "Host 尚未就绪")),
                 }),
             }
@@ -2707,6 +2713,10 @@ pub struct PersistentRoundsPage {
     pub offset: u64,
     pub limit: u64,
     pub rounds: Vec<PersistentRoundSummary>,
+    /// Host #44 稳定游标：原样回传给下一轮 `sessions.persistent.rounds`。
+    pub next_cursor: Option<String>,
+    /// 是否还有更早轮次：Host #44 显式 `hasMore` 优先，旧 Host 按 total/offset/len 回落。
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2796,20 +2806,32 @@ pub fn parse_persistent_rounds_page(value: &Json) -> Option<PersistentRoundsPage
     let parsed: Vec<PersistentRoundSummary> = rounds.iter().map(parse_round_summary).collect();
     let offset = value.get("offset").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64;
     let limit = value.get("limit").and_then(Json::as_f64).unwrap_or(parsed.len() as f64).max(0.0) as u64;
+    let total = value
+        .get("total")
+        .and_then(Json::as_f64)
+        .unwrap_or(parsed.len() as f64)
+        .max(0.0) as u64;
+    let next_cursor = value
+        .get("nextCursor")
+        .and_then(Json::as_str)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_string);
+    let has_more = value
+        .get("hasMore")
+        .and_then(Json::as_bool)
+        .unwrap_or_else(|| next_cursor.is_some() || offset.saturating_add(parsed.len() as u64) < total);
     Some(PersistentRoundsPage {
         dev_session_id: value
             .get("devSessionId")
             .and_then(Json::as_str)
             .unwrap_or("")
             .to_string(),
-        total: value
-            .get("total")
-            .and_then(Json::as_f64)
-            .unwrap_or(parsed.len() as f64)
-            .max(0.0) as u64,
+        total,
         offset,
         limit,
         rounds: parsed,
+        next_cursor,
+        has_more,
     })
 }
 
@@ -2905,12 +2927,26 @@ fn fetch_persistent_rounds(
     offset: u64,
     limit: u64,
 ) -> Result<Vec<PersistentRoundSummary>, String> {
-    let params = persistent_rounds_params(dev_session_id, offset, limit);
+    let params = persistent_rounds_params(dev_session_id, offset, limit, None);
     let value = rpc(host, port, token, "sessions.persistent.rounds", &params)?;
     Ok(parse_persistent_rounds(&value))
 }
 
-fn persistent_rounds_params(dev_session_id: &str, offset: u64, limit: u64) -> String {
+fn persistent_rounds_params(
+    dev_session_id: &str,
+    offset: u64,
+    limit: u64,
+    cursor: Option<&str>,
+) -> String {
+    if let Some(cursor) = cursor {
+        // Host #44 校验 cursor 与 offset 不能同时给出；游标模式省略 offset。
+        return format!(
+            "{{\"devSessionId\":\"{}\",\"limit\":{},\"cursor\":\"{}\"}}",
+            json_escape(dev_session_id),
+            limit,
+            json_escape(cursor)
+        );
+    }
     format!(
         "{{\"devSessionId\":\"{}\",\"offset\":{},\"limit\":{}}}",
         json_escape(dev_session_id),
@@ -2926,8 +2962,9 @@ fn persistent_rounds_page_rpc(
     dev_session_id: &str,
     offset: u64,
     limit: u64,
+    cursor: Option<&str>,
 ) -> Result<PersistentRoundsPage, RpcFailure> {
-    let params = persistent_rounds_params(dev_session_id, offset, limit);
+    let params = persistent_rounds_params(dev_session_id, offset, limit, cursor);
     let value = rpc_envelope(
         host,
         port,
@@ -5303,6 +5340,27 @@ mod r1_review_fixes {
         assert_eq!(timeline_req.get("action").and_then(Json::as_str), Some("sessions.persistent.timeline"));
         assert_eq!(timeline_req.get("params").and_then(|p| p.get("roundId")).and_then(Json::as_str), Some("run_1"));
         assert_eq!(timeline_req.get("params").and_then(|p| p.get("eventLimit")).and_then(Json::as_f64), Some(10.0));
+    }
+
+    #[test]
+    fn persistent_rounds_page_parses_host_cursor_and_cursor_params_omit_offset() {
+        let value = parse_json(r#"{
+            "devSessionId":"ps_1","total":24,"offset":0,"limit":20,"nextCursor":"opaque-cursor","hasMore":true,
+            "rounds":[{"roundId":"run_24","runId":"run_24","roundNumber":24,"devSessionId":"ps_1","state":"open","openedAt":2000,"closedAt":null,"closeReason":null,"generation":1,"reconnects":0,"eventCount":1,"gapCount":0,"archive":null,"gaps":[]}]
+        }"#).expect("json");
+        let page = super::parse_persistent_rounds_page(&value).expect("page");
+        assert_eq!(page.next_cursor.as_deref(), Some("opaque-cursor"));
+        assert!(page.has_more);
+        assert_eq!(page.rounds.len(), 1);
+        let cursor_params = super::persistent_rounds_params("ps_1", 0, 20, Some("opaque-cursor"));
+        let parsed = parse_json(&cursor_params).expect("params json");
+        assert_eq!(parsed.get("cursor").and_then(Json::as_str), Some("opaque-cursor"));
+        assert_eq!(parsed.get("limit").and_then(Json::as_f64), Some(20.0));
+        assert!(parsed.get("offset").is_none(), "Host #44 禁止 cursor 与 offset 同时提交");
+        let legacy = parse_json(r#"{"devSessionId":"ps_1","total":24,"offset":24,"limit":20,"rounds":[]}"#).expect("legacy");
+        let legacy_page = super::parse_persistent_rounds_page(&legacy).expect("legacy page");
+        assert_eq!(legacy_page.next_cursor, None);
+        assert!(!legacy_page.has_more);
     }
 
     #[test]
