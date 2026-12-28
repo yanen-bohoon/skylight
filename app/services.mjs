@@ -141,6 +141,10 @@ export function createHostServices({
   debugListSerialPorts = null,
   debugPnpQuery = null,
   debugPnpQueryTimeoutMs = null,
+  debugFlashCapability = null,
+  debugReadFirmwareIdentity = null,
+  flashCapability = null,
+  readFirmwareIdentity = null,
   serialSessionFactory = null,
   sshSessionFactory = null,
   flashToolOptions = null,
@@ -363,6 +367,12 @@ export function createHostServices({
     ...(debugPnpQueryTimeoutMs === null || debugPnpQueryTimeoutMs === undefined
       ? {}
       : { pnpQueryTimeoutMs: debugPnpQueryTimeoutMs }),
+    ...((debugFlashCapability ?? flashCapability) === null || (debugFlashCapability ?? flashCapability) === undefined
+      ? {}
+      : { flashCapability: debugFlashCapability ?? flashCapability }),
+    ...((debugReadFirmwareIdentity ?? readFirmwareIdentity) === null || (debugReadFirmwareIdentity ?? readFirmwareIdentity) === undefined
+      ? {}
+      : { readFirmwareIdentity: debugReadFirmwareIdentity ?? readFirmwareIdentity }),
   });
   // Debug 持久卡实时状态叠加：只读观测来源接到串口服务（不改变 listSessions 形状）。
   if (typeof serial.setDebugObservationSource === 'function') serial.setDebugObservationSource(debugTools);

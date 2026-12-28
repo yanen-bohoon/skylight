@@ -70,6 +70,14 @@ import { createSerialEventSource, serialTraceEventOf } from './debug-event-sourc
 import { evaluateGrant, isCleanupGrant } from './debug-grants.js';
 import { authorizeHostAction } from './actions.js';
 import { loadElfFile } from './debug-elf.js';
+import {
+  compareDebugElfWithFirmware,
+  debugFlashOutcomeSummary,
+  debugLaunchAttachWarnings,
+  normalizeDebugLaunchAttachRequest,
+  normalizeFirmwareIdentity,
+} from './debug-launch-attach-contract.js';
+import { flashChipKey } from './flash-backend-contract.js';
 import { PersistentSessionError, persistentDebugIdentity } from './persistent-session-store.js';
 import {
   MAC_PATTERN,
@@ -338,6 +346,10 @@ function loadElfRegistry(env, elfs) {
  *   sessionBudget?: number | null,
  *   portGroupBudget?: number | null,
  *   clientRegistry?: object | null,
+ *   flashCapability?: object | null,
+ *   flash?: object | null,
+ *   readFirmwareIdentity?: Function | null,
+ *   inspectFirmware?: Function | null,
  * }} [options]
  */
 export function createDebugToolService({
@@ -368,6 +380,10 @@ export function createDebugToolService({
   physicalPortLock = null,
   clientRegistry = null,
   persistentSessions = null,
+  flashCapability = null,
+  flash = null,
+  readFirmwareIdentity = null,
+  inspectFirmware = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
   if (persistentSessions !== null && (typeof persistentSessions?.openRound !== 'function'
@@ -375,6 +391,13 @@ export function createDebugToolService({
     throw new TypeError('createDebugToolService persistentSessions 必须提供 openRound()/endRound()');
   }
   const persistentStore = persistentSessions;
+  const launchFlashCapability = flashCapability ?? flash ?? null;
+  if (launchFlashCapability !== null && typeof launchFlashCapability?.execute !== 'function') {
+    throw new TypeError('createDebugToolService flashCapability 必须提供 execute()');
+  }
+  const firmwareIdentityReader = typeof readFirmwareIdentity === 'function'
+    ? readFirmwareIdentity
+    : (typeof inspectFirmware === 'function' ? inspectFirmware : null);
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
     throw new TypeError('createDebugToolService 启用时需要 DeviceService');
   }
@@ -3087,6 +3110,527 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return null;
   }
 
+
+  /** 只从受控 ELF 配置表读取 ELF 事实；不接任意路径，解析失败在连接/烧录前拒绝。 */
+  function loadControlledElfForOpen(ctx, params, scope) {
+    if (params.elfRef === undefined) return { loadedElf: null };
+    const elfRef = textOf(params.elfRef);
+    const elfPath = elfRef === null ? null : textOf(elfRegistry[elfRef]);
+    if (elfRef === null || elfPath === null) {
+      recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
+        reason: 'elf-ref-not-found', stage: 'preflight', requestId: params.requestId,
+        ...elfRef === null ? {} : { elfRef },
+      });
+      return {
+        failure: debugEnvelopeError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
+          stage: 'preflight', executed: false, details: { reason: 'elf-ref-not-found' },
+        }),
+      };
+    }
+    try {
+      const parsed = loadElfFile(resolve(elfPath));
+      const symbols = new Map();
+      for (const symbol of parsed.symbols) {
+        if (!symbols.has(symbol.name)) symbols.set(symbol.name, symbol);
+      }
+      return {
+        loadedElf: {
+          ref: elfRef,
+          sha256: parsed.sha256,
+          size: parsed.size,
+          machine: parsed.machineName,
+          buildId: parsed.buildId,
+          symbolCount: symbols.size,
+          symbols,
+          match: {
+            verified: false,
+            basis: `ELF ref ${elfRef} loaded; device firmware build-id/ELF was not read from the target`,
+          },
+        },
+      };
+    } catch (error) {
+      return {
+        failure: debugEnvelopeError('unsupported', `ELF 无法解析：${error?.message ?? error}`, {
+          stage: 'preflight',
+          executed: false,
+          details: { reason: 'elf-invalid', elfRef },
+        }),
+      };
+    }
+  }
+
+  function macInText(value) {
+    const match = /([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/.exec(typeof value === 'string' ? value : '');
+    return match === null ? null : match[1].toUpperCase();
+  }
+
+  /**
+   * launch 的 flash 请求必须绑定到本次 debug 的同一目标/探针：
+   * 芯片必须与 esp32s3 profile 一致；显式探针序列号必须匹配已绑定探针；
+   * 串口会话必须属于同项目且目标 MAC 一致。任何一项无法证明都拒绝在烧录前。
+   */
+  function launchFlashTargetProblem(flashRequest, { target, probe, scope, workspaceId = null }) {
+    if (flashRequest.expectedChip !== null) {
+      if (flashChipKey(flashRequest.expectedChip) !== 'esp32s3') {
+        return {
+          code: 'invalid_argument',
+          reason: 'flash-target-chip-mismatch',
+          message: 'launch flash expectedChip 与 debug profile esp32s3 不一致',
+          argument: 'flash',
+        };
+      }
+    }
+    const boundSerial = flashRequest.probeSerial ?? flashRequest.expectedSerial;
+    if (boundSerial !== null) {
+      const provided = boundSerial.toUpperCase();
+      const candidates = [probe?.mac, probe?.adapterSerial, target?.mac, target?.deviceId]
+        .map((value) => (typeof value === 'string' ? value.toUpperCase() : null))
+        .filter((value) => value !== null);
+      if (!candidates.includes(provided)) {
+        return {
+          code: 'permission_denied',
+          reason: 'flash-target-mismatch',
+          message: 'launch flash 绑定的探针/设备序列号与本次 debug 目标不一致',
+          argument: 'flash',
+        };
+      }
+    }
+    if (flashRequest.devSessionId !== null) {
+      if (serial === null || typeof serial.getSession !== 'function') {
+        return {
+          code: 'permission_denied',
+          reason: 'flash-session-target-unverified',
+          message: 'launch flash 的 devSessionId 无法验证是否指向同一目标设备',
+          argument: 'flash',
+        };
+      }
+      let session = null;
+      try {
+        session = serial.getSession(flashRequest.devSessionId, { scope });
+      } catch {
+        session = null;
+      }
+      if (session === null) {
+        return {
+          code: 'permission_denied',
+          reason: 'flash-session-not-found',
+          message: 'launch flash 的 devSessionId 不在当前项目作用域内',
+          argument: 'flash',
+        };
+      }
+      const info = typeof session.getInfo === 'function' ? session.getInfo() : null;
+      const sessionMac = macInText(info?.targetDeviceId) ?? macInText(info?.deviceId) ?? macInText(info?.stableId);
+      const targetMac = macInText(target?.mac) ?? macInText(target?.deviceId);
+      if (sessionMac === null || targetMac === null || sessionMac !== targetMac) {
+        return {
+          code: 'permission_denied',
+          reason: 'flash-session-target-mismatch',
+          message: 'launch flash 的串口会话目标与本次 debug 设备不一致或无法证明',
+          argument: 'flash',
+        };
+      }
+    }
+    return null;
+  }
+
+  /** flash 活体授权：每次真正启动 OpenOCD/驱动前复核令牌、撤销、接管冲突与项目作用域。 */
+  function launchFlashExec(ctx, scope, { target, probe, rawProbe, workspaceId = null }) {
+    const beforeHardware = async (request = {}, options = null) => {
+      const finalSubmit = typeof options?.finalSubmit === 'function' ? options.finalSubmit : null;
+      if (finalSubmit === null) return { ok: false, reason: 'final-submit-required' };
+      if (openCancellationRequested(ctx)) return { ok: false, reason: 'cancelled' };
+      if (typeof ctx?.verifyLiveAuthorization === 'function') {
+        let live;
+        try {
+          live = await ctx.verifyLiveAuthorization({
+            action: 'flash',
+            impacts: ['write'],
+            deviceId: target.deviceId,
+            contextAction: null,
+            sessionId: null,
+          });
+        } catch {
+          return { ok: false, reason: 'audit-unavailable' };
+        }
+        if (live?.ok !== true) return { ok: false, reason: live?.reason ?? 'authorization-revoked' };
+      }
+      if (openCancellationRequested(ctx)) return { ok: false, reason: 'cancelled' };
+      const auth = authorizeHostAction(ctx, {
+        action: 'flash',
+        impacts: ['write'],
+        deviceId: target.deviceId,
+      });
+      if (auth.ok !== true) return { ok: false, reason: auth.reason ?? 'authorization-revoked' };
+      const takeover = findTakeoverConflictInternal({
+        projectKey: scope.projectKey,
+        scope,
+        deviceId: target.deviceId,
+        probeRef: probe.probeRef,
+        probeSerial: probe.mac,
+        probeLocator: probe.locator,
+        physicalKeys: physicalPortKeysOfProbe(rawProbe),
+        workspaceDevSessionId: workspaceId,
+      });
+      if (takeover !== null) {
+        return {
+          ok: false,
+          code: 'device/busy',
+          reason: 'session-taken-over',
+          conflictDetails: takeover.details,
+        };
+      }
+      // 从最终同步复核到 finalSubmit() 之间不得再有 await；驱动必须在此同步段启动。
+      const submitted = finalSubmit({ ok: true });
+      return { ok: true, finalResult: submitted };
+    };
+    return {
+      scope,
+      beforeHardware,
+      operationId: textOf(ctx?.operationId),
+      signal: ctx?.signal ?? null,
+      cancelRequested: () => openCancellationRequested(ctx),
+    };
+  }
+
+  function flashResultFailureEnvelope({ result, phase, message }) {
+    const summary = debugFlashOutcomeSummary(result);
+    const executed = result?.executed === true;
+    const flashOutcome = typeof result?.outcome === 'string' ? result.outcome : 'unknown';
+    const flashCode = typeof result?.error?.code === 'string' ? result.error.code : null;
+    let code = 'unsupported';
+    if (flashCode === 'device/busy' || flashCode === 'flash/port-busy') code = 'busy';
+    else if (flashCode === 'session/scope-required') code = 'permission_denied';
+    else if (executed || flashOutcome === 'unknown') code = 'state_unknown';
+    else if (flashCode !== null && [
+      'flash/invalid-plan', 'flash/firmware-missing', 'flash/firmware-mismatch',
+      'flash/format-invalid', 'flash/chip-mismatch',
+    ].includes(flashCode)) code = 'invalid_argument';
+    const outcome = executed ? (flashOutcome === 'unknown' ? 'unknown' : 'failed') : 'not-executed';
+    return debugEnvelopeError(code, message, {
+      stage: phase === 'plan' ? 'preflight' : 'operation',
+      executed,
+      retryable: false,
+      ...(summary.flashId === null ? {} : { reference: summary.flashId }),
+      outcome,
+      verification: phase === 'plan' ? 'skipped' : (summary.verification ?? 'unknown'),
+      details: {
+        reason: phase === 'plan' ? 'flash-plan-failed' : 'flash-not-confirmed',
+        ...(flashCode === null ? {} : { flashCode }),
+        flash: summary,
+      },
+    });
+  }
+
+  /**
+   * launch 的 flash 请求与本次 debug 目标/探针强制绑定：
+   * - 未显式 expectedChip 时按 profile 补 esp32s3（PR-1 后端仍会复核实际打开的芯片）；
+   * - openocd/openocd-jtag 或 jtag/swd 未显式给探针序列号时补本次已绑定探针序列号，
+   *   避免后端配置里的旧序列号把烧录打到另一块板；请求显式给了不同序列号则由
+   *   launchFlashTargetProblem 在硬件前拒绝。
+   */
+  function effectiveLaunchFlashRequest(flashRequest, { target, probe }) {
+    const next = { ...flashRequest };
+    if (next.expectedChip === null) next.expectedChip = 'esp32s3';
+    let resolvedTransport = next.transport;
+    if (resolvedTransport === null && launchFlashCapability !== null
+      && typeof launchFlashCapability.resolve === 'function') {
+      try {
+        const resolved = launchFlashCapability.resolve({ backend: next.backend, transport: next.transport });
+        if (resolved?.ok === true) resolvedTransport = resolved.backend?.transport ?? null;
+      } catch {
+        resolvedTransport = null;
+      }
+    }
+    const probeBound = next.backend === 'openocd' || next.backend === 'openocd-jtag'
+      || resolvedTransport === 'jtag' || resolvedTransport === 'swd';
+    if (probeBound && next.probeSerial === null && next.expectedSerial === null) {
+      const boundSerial = textOf(probe?.adapterSerial) ?? textOf(probe?.mac) ?? textOf(target?.mac);
+      if (boundSerial !== null) {
+        next.probeSerial = boundSerial;
+        next.expectedSerial = boundSerial;
+      }
+    }
+    return next;
+  }
+
+  /**
+   * launch/attach 在既有 open 预占与物理端口锁内执行的前置步骤：
+   * - launch：先经 PR-1 flash 契约做无硬件 plan 校验，再读取板载身份；不一致/未知时
+   *   以 Host 活体授权执行 flash，只有确认成功且目标/ELF 绑定一致才允许继续开调；
+   * - attach：只读取板载身份并比较，绝不调用 flash 能力；不一致/未知只产生告警。
+   */
+  async function prepareLaunchAttachPreOpen({
+    ctx, params, scope, target, probe, rawProbe, reservation, workspaceId, loadedElf, mode, normalized, state,
+  }) {
+    const flashSpec = normalized.flash;
+    const planRequest = flashSpec === null
+      ? null
+      : effectiveLaunchFlashRequest(flashSpec.planRequest, { target, probe });
+    const executeRequest = flashSpec === null
+      ? null
+      : effectiveLaunchFlashRequest(flashSpec.executeRequest, { target, probe });
+    let planned = null;
+    if (mode === 'launch' && flashSpec !== null) {
+      if (launchFlashCapability === null) {
+        return {
+          failure: debugEnvelopeError('unsupported', 'launch 烧录对齐缺少多后端 flash 能力', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-unavailable' },
+          }),
+        };
+      }
+      const bindingProblem = launchFlashTargetProblem(planRequest, { target, probe, scope, workspaceId });
+      if (bindingProblem !== null) {
+        return {
+          failure: debugEnvelopeError(bindingProblem.code, bindingProblem.message, {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: bindingProblem.reason,
+              ...(bindingProblem.argument === undefined ? {} : { argument: bindingProblem.argument }),
+            },
+          }),
+        };
+      }
+      if (openCancellationRequested(ctx)) {
+        return {
+          failure: debugEnvelopeError('cancelled', '取消发生在烧录校验前', {
+            stage: 'preflight', executed: false, details: { reason: 'cancelled-before-flash' },
+          }),
+        };
+      }
+      const planExec = launchFlashExec(ctx, scope, { target, probe, rawProbe, workspaceId });
+      let planResult;
+      try {
+        planResult = await launchFlashCapability.execute(planRequest, planExec);
+      } catch (error) {
+        return {
+          failure: debugEnvelopeError('unsupported', `launch 烧录前校验失败：${error?.message ?? error}`, {
+            stage: 'preflight', executed: false, details: { reason: 'flash-plan-failed' },
+          }),
+        };
+      }
+      const planSummary = debugFlashOutcomeSummary(planResult);
+      state.plan = { ...planSummary, performed: false, phase: 'plan' };
+      if (planResult?.ok !== true || planResult?.action !== 'plan' || planResult?.executed === true) {
+        return {
+          failure: flashResultFailureEnvelope({ result: planResult, phase: 'plan', message: 'launch 烧录前校验失败，未进入烧录或调试' }),
+        };
+      }
+      planned = planResult.fingerprint ?? planResult.plan?.fingerprint ?? planResult.plan ?? null;
+      const plannedIdentity = normalizeFirmwareIdentity(planned);
+      if (plannedIdentity.sourceElfSha256 !== null && plannedIdentity.sourceElfSha256 !== loadedElf.sha256) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划固件指纹绑定的源 ELF 与本次 ELF 不一致', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'flash-elf-mismatch',
+              expected: { elfSha256: loadedElf.sha256 },
+              actual: { sourceElfSha256: plannedIdentity.sourceElfSha256 },
+            },
+          }),
+        };
+      }
+    }
+
+    let firmwareRaw = null;
+    let readFailed = false;
+    if (firmwareIdentityReader !== null) {
+      try {
+        firmwareRaw = await firmwareIdentityReader({
+          ctx,
+          scope,
+          mode,
+          target: { deviceId: target.deviceId, mac: target.mac },
+          probe: {
+            probeRef: probe.probeRef,
+            mac: probe.mac,
+            locator: probe.locator,
+            adapterSerial: probe.adapterSerial ?? null,
+          },
+          elf: { ref: loadedElf.ref, sha256: loadedElf.sha256, buildId: loadedElf.buildId },
+        });
+      } catch {
+        readFailed = true;
+        firmwareRaw = null;
+      }
+    }
+    const comparison = compareDebugElfWithFirmware({
+      elf: { sha256: loadedElf.sha256, buildId: loadedElf.buildId },
+      firmware: firmwareRaw,
+      plannedFirmware: planned,
+    });
+    state.comparison = comparison;
+    state.readFailed = readFailed;
+    const warnings = debugLaunchAttachWarnings({ mode, comparison, readFailed });
+    state.warnings = warnings;
+
+    if (mode === 'attach') {
+      state.flashSummary = null;
+      loadedElf.match = comparison.status === 'match'
+        ? { verified: true, basis: comparison.basis }
+        : {
+          verified: false,
+          basis: `attach: ${comparison.basis}${comparison.reason === null ? '' : ` (${comparison.reason})`}; attach never flashes`,
+        };
+      return { ok: true, comparison, warnings, flash: null, readFailed };
+    }
+
+    if (comparison.status === 'match') {
+      state.flashSummary = null;
+      loadedElf.match = { verified: true, basis: comparison.basis };
+      return { ok: true, comparison, warnings, flash: null, readFailed };
+    }
+    if (flashSpec === null) {
+      return {
+        failure: debugEnvelopeError('unsupported', 'ELF 与板载固件不一致或无法证明一致，launch 需要 flash 配置按需烧录对齐', {
+          stage: 'preflight', executed: false,
+          details: { reason: 'flash-config-required', comparison },
+        }),
+      };
+    }
+    if (openCancellationRequested(ctx)) {
+      return {
+        failure: debugEnvelopeError('cancelled', '取消发生在烧录前', {
+          stage: 'preflight', executed: false, details: { reason: 'cancelled-before-flash' },
+        }),
+      };
+    }
+    const flashExec = launchFlashExec(ctx, scope, { target, probe, rawProbe, workspaceId });
+    let flashResult;
+    try {
+      flashResult = await launchFlashCapability.execute(executeRequest, flashExec);
+    } catch (error) {
+      const synthetic = {
+        ok: false,
+        executed: false,
+        exitCode: null,
+        verification: 'unknown',
+        device: 'unverified',
+        outcome: 'unknown',
+        error: { code: 'flash/outcome-unknown', message: error?.message ?? String(error) },
+      };
+      const summary = debugFlashOutcomeSummary(synthetic);
+      state.flashSummary = { ...summary, performed: false, phase: 'flash' };
+      return {
+        failure: debugEnvelopeError('state_unknown', 'launch 烧录执行异常，结果未知，拒绝打开调试', {
+          stage: 'operation', executed: false, retryable: false, outcome: 'unknown', verification: 'unknown',
+          details: { reason: 'flash-outcome-unknown', flash: summary },
+        }),
+      };
+    }
+    const summary = debugFlashOutcomeSummary(flashResult);
+    state.flashSummary = { ...summary, performed: flashResult?.executed === true, phase: 'flash' };
+    if (!(flashResult?.ok === true && flashResult?.executed === true
+      && flashResult?.outcome === 'succeeded' && flashResult?.cleanup?.ok !== false)) {
+      return {
+        failure: flashResultFailureEnvelope({
+          result: flashResult,
+          phase: 'flash',
+          message: 'launch 烧录对齐未确认成功，拒绝打开调试',
+        }),
+      };
+    }
+    if (typeof flashResult.deviceId === 'string' && flashResult.deviceId !== ''
+      && flashResult.deviceId.toUpperCase() !== target.deviceId.toUpperCase()) {
+      return {
+        failure: debugEnvelopeError('state_unknown', '烧录回执目标设备与 launch 目标不一致，拒绝打开调试', {
+          stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+          reference: summary.flashId ?? undefined,
+          details: { reason: 'flash-target-mismatch', flash: summary },
+        }),
+      };
+    }
+    if (typeof flashResult.probeSerial === 'string' && flashResult.probeSerial !== '') {
+      const observedSerial = flashResult.probeSerial.toUpperCase();
+      const candidates = [probe?.mac, probe?.adapterSerial, target?.mac, target?.deviceId]
+        .map((value) => (typeof value === 'string' ? value.toUpperCase() : null))
+        .filter((value) => value !== null);
+      if (!candidates.includes(observedSerial)) {
+        return {
+          failure: debugEnvelopeError('state_unknown', '烧录回执探针身份与 launch 绑定不一致，拒绝打开调试', {
+            stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+            reference: summary.flashId ?? undefined,
+            details: { reason: 'flash-probe-target-mismatch', flash: summary },
+          }),
+        };
+      }
+    }
+    const flashFingerprint = normalizeFirmwareIdentity(flashResult.fingerprint ?? flashResult.plan?.fingerprint ?? null);
+    if (flashFingerprint.sourceElfSha256 !== null && flashFingerprint.sourceElfSha256 !== loadedElf.sha256) {
+      return {
+        failure: debugEnvelopeError('state_unknown', '烧录固件指纹绑定的源 ELF 与本次 ELF 不一致，拒绝打开调试', {
+          stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+          reference: summary.flashId ?? undefined,
+          details: {
+            reason: 'flash-elf-mismatch',
+            expected: { elfSha256: loadedElf.sha256 },
+            actual: { sourceElfSha256: flashFingerprint.sourceElfSha256 },
+            flash: summary,
+          },
+        }),
+      };
+    }
+    if (openCancellationRequested(ctx)) {
+      return {
+        failure: debugEnvelopeError('cancelled', '取消发生在烧录完成后、打开调试前', {
+          stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+          reference: summary.flashId ?? undefined,
+          details: { reason: 'cancelled-after-flash', flash: summary },
+        }),
+      };
+    }
+    loadedElf.match = {
+      verified: false,
+      basis: `launch flashed aligned firmware (${comparison.status}); onboard firmware readback not performed`,
+    };
+    return { ok: true, comparison, warnings, flash: summary, readFailed };
+  }
+
+  function decorateLaunchAttachResult(result, mode, state) {
+    const warnings = Array.isArray(state.warnings) ? state.warnings : [];
+    const launchInfo = mode === 'launch'
+      ? {
+        mode: 'launch',
+        comparison: state.comparison ?? null,
+        ...(state.plan === undefined || state.plan === null ? {} : { plan: state.plan }),
+        flash: state.flashSummary === null || state.flashSummary === undefined
+          ? { performed: false, phase: 'not-needed' }
+          : state.flashSummary,
+        warnings,
+      }
+      : {
+        mode: 'attach',
+        comparison: state.comparison ?? null,
+        neverFlashes: true,
+        warnings,
+      };
+    if (isPlainObject(result) && result.ok === true) {
+      const value = isPlainObject(result.value) ? { ...result.value } : {};
+      value.mode = mode;
+      value.warnings = warnings;
+      if (mode === 'launch') value.launch = launchInfo;
+      else value.attach = launchInfo;
+      return { ...result, value, warnings };
+    }
+    if (isPlainObject(result) && isPlainObject(result.error)) {
+      const details = { ...(isPlainObject(result.error.details) ? result.error.details : {}) };
+      if (mode === 'launch') details.launch = launchInfo;
+      else details.attach = launchInfo;
+      details.warnings = warnings;
+      const error = { ...result.error, details };
+      const decorated = { ...result, error, warnings };
+      if (mode === 'launch' && state.flashSummary?.executed === true) {
+        decorated.executed = true;
+        error.executed = true;
+        if (decorated.outcome === undefined || decorated.outcome === 'not-executed') {
+          decorated.outcome = state.flashSummary.outcome === 'unknown' ? 'unknown' : 'failed';
+        }
+      }
+      return decorated;
+    }
+    return result;
+  }
+
   const MAC_IN_TEXT = /([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})/;
 
   function parseDeviceRefOf(deviceRef) {
@@ -4010,6 +4554,65 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
   }
 
+  async function actionLaunchAttach(ctx, params, scope, mode) {
+    const contractInput = { ...params };
+    delete contractInput.projectKey;
+    delete contractInput.action;
+    const normalized = normalizeDebugLaunchAttachRequest({ ...contractInput, mode });
+    if (normalized.ok !== true) {
+      return debugEnvelopeError(normalized.code ?? 'invalid_argument', normalized.message, {
+        stage: normalized.reason === 'flash-request-invalid' ? 'preflight' : 'validate',
+        executed: false,
+        details: {
+          reason: normalized.reason,
+          action: 'debug_session',
+          ...(normalized.argument === undefined ? {} : { argument: normalized.argument }),
+        },
+      });
+    }
+    if (!active) return disabledFailure();
+    const { mode: _mode, flash: _flash, ...normalizedOpen } = normalized.value;
+    const { flash: _rawFlash, ...baseParams } = params;
+    const openParams = { ...baseParams, ...normalizedOpen, action: mode };
+    const state = {
+      mode,
+      plan: null,
+      flashSummary: null,
+      comparison: null,
+      warnings: [],
+    };
+    return await idempotent({
+      ctx,
+      projectKey: scope.projectKey,
+      targetKey: `device:${textOf(openParams.deviceRef) ?? 'unknown'}:probe:${textOf(openParams.probeRef) ?? 'unknown'}`,
+      requestId: openParams.requestId,
+      action: DEBUG_TOOL_ACTIONS.debug_session,
+      params: { action: mode, ...contractInput },
+      run: async () => {
+        // 先校验受控 ELF，再进入 openSession 预占/烧录/连接；同 requestId 重试命中幂等缓存。
+        const preloaded = loadControlledElfForOpen(ctx, openParams, scope);
+        if (preloaded.failure !== undefined) return preloaded.failure;
+        const result = await openSession(ctx, openParams, scope, {
+          launchAttach: {
+            mode,
+            normalized: normalized.value,
+            preloadedElf: preloaded.loadedElf,
+            state,
+          },
+        });
+        return decorateLaunchAttachResult(result, mode, state);
+      },
+    });
+  }
+
+  async function actionLaunch(ctx, params, scope) {
+    return await actionLaunchAttach(ctx, params, scope, 'launch');
+  }
+
+  async function actionAttach(ctx, params, scope) {
+    return await actionLaunchAttach(ctx, params, scope, 'attach');
+  }
+
   async function actionOpen(ctx, params, scope) {
     const problem = validateOpenParams(params);
     if (problem !== null) return problem;
@@ -4027,7 +4630,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
   }
 
-  async function openSession(ctx, params, scope) {
+  async function openSession(ctx, params, scope, internal = null) {
     const target = parseDeviceRefOf(params.deviceRef);
     if (target === null) {
       return debugEnvelopeError('invalid_argument', 'deviceRef 必须是 esp32s3:<MAC>', {
@@ -4067,13 +4670,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     }
     try {
-      return await openSessionReserved(ctx, params, scope, target, reservation, workspaceBinding);
+      return await openSessionReserved(ctx, params, scope, target, reservation, workspaceBinding, internal);
     } finally {
       if (reservation.state === 'opening') releaseReservation(reservation, 'open-finished');
     }
   }
 
-  async function openSessionReserved(ctx, params, scope, target, reservation, workspaceBinding) {
+  async function openSessionReserved(ctx, params, scope, target, reservation, workspaceBinding, internal = null) {
     const authorizeConnect = () => requireGrant(ctx, params, scope, {
       auditAction: DEBUG_TOOL_ACTIONS.debug_session,
       action: 'connect', deviceId: target.deviceId, impact: 'control',
@@ -4145,44 +4748,40 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     // ELF 只接受受控引用（配置表里的 key），不接任意路径；解析失败在连接前拒绝。
     let loadedElf = null;
-    if (params.elfRef !== undefined) {
-      const elfRef = textOf(params.elfRef);
-      const elfPath = elfRef === null ? null : textOf(elfRegistry[elfRef]);
-      if (elfRef === null || elfPath === null) {
-        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'permission_denied', {
-          reason: 'elf-ref-not-found', stage: 'preflight', requestId: params.requestId,
-          ...elfRef === null ? {} : { elfRef },
+    if (internal?.launchAttach !== undefined) {
+      // launch/attach 已在预占前完成受控 ELF 校验；这里复用同一解析结果，避免二次读文件。
+      loadedElf = internal.launchAttach.preloadedElf;
+    } else {
+      const elfLoaded = loadControlledElfForOpen(ctx, params, scope);
+      if (elfLoaded.failure !== undefined) return elfLoaded.failure;
+      loadedElf = elfLoaded.loadedElf;
+    }
+    if (internal?.launchAttach !== undefined) {
+      // 烧录/读取板载固件期间先持有本次预占的物理端口锁，避免串口会话在间隙抢占同一设备；
+      // 后续最终探针复核与调试打开复用这把锁，失败由 outer finally 的 releaseReservation 释放。
+      const earlyPortLock = acquirePhysicalPortLock(reservation, rawProbe);
+      if (earlyPortLock.ok !== true) {
+        recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'busy', {
+          reason: earlyPortLock.reason ?? PHYSICAL_PORT_BUSY_REASON,
+          stage: 'preflight', requestId: params.requestId, deviceId: target.deviceId,
         });
-        return debugEnvelopeError('permission_denied', 'elfRef 不在受控 ELF 配置里', {
-          stage: 'preflight', executed: false, details: { reason: 'elf-ref-not-found' },
-        });
+        return physicalPortBusyFailure();
       }
-      try {
-        const parsed = loadElfFile(resolve(elfPath));
-        const symbols = new Map();
-        for (const symbol of parsed.symbols) {
-          if (!symbols.has(symbol.name)) symbols.set(symbol.name, symbol);
-        }
-        loadedElf = {
-          ref: elfRef,
-          sha256: parsed.sha256,
-          size: parsed.size,
-          machine: parsed.machineName,
-          buildId: parsed.buildId,
-          symbolCount: symbols.size,
-          symbols,
-          match: {
-            verified: false,
-            basis: `ELF ref ${elfRef} loaded; device firmware build-id/ELF was not read from the target`,
-          },
-        };
-      } catch (error) {
-        return debugEnvelopeError('unsupported', `ELF 无法解析：${error?.message ?? error}`, {
-          stage: 'preflight',
-          executed: false,
-          details: { reason: 'elf-invalid', elfRef },
-        });
-      }
+      const prepared = await prepareLaunchAttachPreOpen({
+        ctx,
+        params,
+        scope,
+        target,
+        probe,
+        rawProbe,
+        reservation,
+        workspaceId: workspaceBinding.workspaceId ?? null,
+        loadedElf,
+        mode: internal.launchAttach.mode,
+        normalized: internal.launchAttach.normalized,
+        state: internal.launchAttach.state,
+      });
+      if (prepared.failure !== undefined) return prepared.failure;
     }
     if (openCancellationRequested(ctx)) return recordPreSubmitCancelled(ctx, params, target, 'preflight');
     // DOT-007 P0 最终 pre-driver 复核：所有可等待步骤之后重新枚举实际探针、按新鲜探针证据
@@ -4256,7 +4855,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return workspaceProblem;
     }
-    const portLock = acquirePhysicalPortLock(reservation, finalRawProbe);
+    const portLock = reservation.physicalLock !== undefined && reservation.physicalLock !== null
+      ? { ok: true, lock: reservation.physicalLock }
+      : acquirePhysicalPortLock(reservation, finalRawProbe);
     if (portLock.ok !== true) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'busy', {
         reason: portLock.reason ?? PHYSICAL_PORT_BUSY_REASON,
@@ -9321,6 +9922,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         case 'debug_session':
           if (verb === 'probes') return await actionProbes(ctx, source, scoped.scope);
           if (verb === 'open') return await actionOpen(ctx, source, scoped.scope);
+          if (verb === 'launch') return await actionLaunch(ctx, source, scoped.scope);
+          if (verb === 'attach') return await actionAttach(ctx, source, scoped.scope);
           if (verb === 'state') return await actionState(ctx, source, scoped.scope);
           if (verb === 'capabilities') return await actionCapabilities(ctx, source, scoped.scope);
           return await actionClose(ctx, source, scoped.scope);

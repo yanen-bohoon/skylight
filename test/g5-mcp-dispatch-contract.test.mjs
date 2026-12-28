@@ -291,6 +291,15 @@ test('G5 MCP 分派契约：tools/list 17 工具不变且 ≤ 18432 B；逐动�
 
   // ② 五工具（tools/list 逐 action 分支）
   await callViaProxy('debug_session', { project: PROJECT, action: 'probes' });
+  // launch/attach 分支同样必须到达 Host 分派口；本栈无受控 ELF，按既有权限规则在硬件前拒绝。
+  await callViaProxy('debug_session', {
+    project: PROJECT, action: 'launch', requestId: 'g5-mcp-launch', deviceRef: BOARD, probeRef: PROBE_REF,
+    profileRef: 'esp32s3', elfRef: 'g5-elf', flash: { firmwarePath: 'C:\\fw\\g5.bin', offset: '0x10000' },
+  }, { expect: 'any' });
+  await callViaProxy('debug_session', {
+    project: PROJECT, action: 'attach', requestId: 'g5-mcp-attach', deviceRef: BOARD, probeRef: PROBE_REF,
+    profileRef: 'esp32s3', elfRef: 'g5-elf',
+  }, { expect: 'any' });
   const openedDebug = await callViaProxy('debug_session', {
     project: PROJECT, action: 'open', requestId: 'g5-mcp-open', deviceRef: BOARD, probeRef: PROBE_REF, profileRef: 'esp32s3',
   });
