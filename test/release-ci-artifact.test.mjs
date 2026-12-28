@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   RUN_LIST_FIELDS,
+  ReleasePackageError,
   artifactNameFor,
   fetchReleasePackage,
   normalizeSha,
@@ -71,11 +72,45 @@ function flagValue(args, flag) {
   return args[index + 1];
 }
 
+const INHERITED_GIT_ENV_VARS = Object.freeze([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_COMMON_DIR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_CONFIG',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_ATTR_NOSYSTEM',
+]);
+
+function gitEnv(extraEnv = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      INHERITED_GIT_ENV_VARS.includes(key)
+      || key.startsWith('GIT_CONFIG_KEY_')
+      || key.startsWith('GIT_CONFIG_VALUE_')
+    ) {
+      delete env[key];
+    }
+  }
+  return { ...env, ...extraEnv };
+}
+
 function git(cwd, args, extraEnv = {}) {
   const result = spawnSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
     windowsHide: true,
-    env: { ...process.env, ...extraEnv },
+    env: gitEnv(extraEnv),
   });
   assert.equal(result.status, 0, `git ${args.join(' ')} 失败：${result.stderr}`);
   return result.stdout;
@@ -277,22 +312,50 @@ test('CI rune-windows-release 上传保留点文件，构建步骤要求干净�
   assert.match(ps1, /sourceDirty=\$\(\$status\.Count -gt 0\)/, 'sourceDirty 必须继续来自真实 git status');
 });
 
+test('临时 git 仓库测试清除继承的 GIT_DIR/GIT_WORK_TREE 等变量，不污染主仓库', (t) => {
+  const sentinel = tempDir(t, 'fetch-release-git-env-');
+  const saved = {};
+  const injected = {
+    GIT_DIR: path.join(sentinel, 'gitdir'),
+    GIT_WORK_TREE: path.join(sentinel, 'worktree'),
+    GIT_INDEX_FILE: path.join(sentinel, 'index'),
+    GIT_OBJECT_DIRECTORY: path.join(sentinel, 'objects'),
+    GIT_COMMON_DIR: path.join(sentinel, 'common'),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(sentinel, 'alternates'),
+  };
+  for (const [key, value] of Object.entries(injected)) {
+    saved[key] = process.env[key];
+    process.env[key] = value;
+  }
+  try {
+    const source = createGitRepo(t);
+    assert.equal(git(source.repoRoot, ['rev-parse', '--is-inside-work-tree']).trim(), 'true');
+    assert.equal(existsSync(path.join(sentinel, 'gitdir')), false, '不得在主仓库或继承 GIT_DIR 下初始化临时仓库');
+    assert.equal(existsSync(path.join(sentinel, 'worktree')), false);
+  } finally {
+    for (const key of Object.keys(injected)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+});
+
 test('打包生成的 .rune 快照被仓库 .gitignore 忽略（干净 checkout 不再出现未跟踪生成物）', (t) => {
   const temp = tempDir(t, 'rune-gitignore-');
-  const init = spawnSync('git', ['init', '-q', temp], { encoding: 'utf8', windowsHide: true });
+  const init = spawnSync('git', ['init', '-q', temp], { encoding: 'utf8', windowsHide: true, env: gitEnv() });
   assert.equal(init.status, 0, init.stderr);
   copyFileSync(path.join(ROOT, '.gitignore'), path.join(temp, '.gitignore'));
   const ignored = spawnSync(
     'git',
     ['-C', temp, 'check-ignore', '-v', 'deliverables/rune-prototype/.rune/crates/rune/Cargo.toml'],
-    { encoding: 'utf8', windowsHide: true },
+    { encoding: 'utf8', windowsHide: true, env: gitEnv() },
   );
   assert.equal(ignored.status, 0, `生成 .rune 必须被 .gitignore 忽略：${ignored.stderr}`);
   assert.match(ignored.stdout, /\.gitignore:/);
   const source = spawnSync(
     'git',
     ['-C', temp, 'check-ignore', '-q', 'deliverables/rune-prototype/app/src/main.rs'],
-    { encoding: 'utf8', windowsHide: true },
+    { encoding: 'utf8', windowsHide: true, env: gitEnv() },
   );
   assert.equal(source.status, 1, '真实源码不得被误忽略');
 });
@@ -517,6 +580,15 @@ test('构建结果 sourceHead 不匹配或校验失败都失败，非空输出�
   );
 });
 
+function ghCommandFailure(detail, { exitStatus = 1, stdout = '' } = {}) {
+  return new ReleasePackageError('GH_COMMAND_FAILED', `gh run download 失败 (exit ${exitStatus})：${detail || stdout}`, {
+    args: ['run', 'download', '52228414005', '--name', 'skylight-windows-release-52228414005-1', '--dir', '/tmp/out'],
+    exitStatus,
+    stderr: detail,
+    stdout,
+  });
+}
+
 test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job', (t) => {
   const source = createGitRepo(t);
   const outDir = path.join(tempDir(t, 'fetch-release-missing-artifact-'), 'download');
@@ -544,6 +616,119 @@ test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release j
       return true;
     },
   );
+});
+
+test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：明确缺件仍归类 RELEASE_JOB_ARTIFACT_MISSING 并保留退出码与原始诊断（旧红新绿）', (t) => {
+  const artifactsMissing = [
+    'no valid artifacts found to download',
+    'no valid artifacts found',
+    'artifact skylight-windows-release-52228414005-2 not found',
+    'could not find artifact skylight-windows-release-52228414005-2',
+  ];
+  for (const detail of artifactsMissing) {
+    const source = createGitRepo(t);
+    const outDir = path.join(tempDir(t, 'fetch-release-missing-artifact-'), 'download');
+    assert.throws(
+      () => fetchReleasePackage({
+        repoRoot: source.repoRoot,
+        commit: source.sha,
+        outDir,
+        runGh: (args) => {
+          if (args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
+          }
+          throw ghCommandFailure(detail);
+        },
+        runValidator: () => {
+          throw new Error('validator must not run when artifact is missing');
+        },
+      }),
+      (error) => {
+        assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING', detail);
+        assert.match(error.message, /rune-windows-release/);
+        assert.match(error.message, /重跑/);
+        assert.equal(error.details.attempt, 2);
+        assert.equal(error.details.artifactName, 'skylight-windows-release-52228414005-2');
+        assert.equal(error.details.exitStatus, 1);
+        assert.equal(error.details.stderr, detail);
+        return true;
+      },
+      detail,
+    );
+  }
+});
+
+test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：权限/鉴权/run 不存在归一为 GH_RUN_DOWNLOAD_FAILED（旧红新绿）', (t) => {
+  const cases = [
+    { label: '私有仓库/权限不足 404', detail: 'gh: Not Found (HTTP 404)' },
+    { label: 'API 403 权限不足', detail: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/yanen-bohoon/skylight/actions/runs/52228414005/artifacts)' },
+    { label: 'run 不存在 404', detail: 'HTTP 404: Not Found (https://api.github.com/repos/yanen-bohoon/skylight/actions/runs/52228414005/artifacts)' },
+    { label: 'run 不存在描述', detail: 'run 52228414005 not found' },
+    { label: '缺少鉴权', detail: 'gh: To get started with GitHub CLI, please run: gh auth login' },
+  ];
+  for (const entry of cases) {
+    const source = createGitRepo(t);
+    const outDir = path.join(tempDir(t, 'fetch-release-gh-error-'), 'download');
+    assert.throws(
+      () => fetchReleasePackage({
+        repoRoot: source.repoRoot,
+        commit: source.sha,
+        outDir,
+        runGh: (args) => {
+          if (args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([runEntry(source.sha)]);
+          }
+          throw ghCommandFailure(entry.detail);
+        },
+        runValidator: () => {
+          throw new Error('validator must not run on gh download error');
+        },
+      }),
+      (error) => {
+        assert.equal(error.code, 'GH_RUN_DOWNLOAD_FAILED', `${entry.label}：${entry.detail}`);
+        assert.equal(error.details.exitStatus, 1, entry.label);
+        assert.equal(error.details.stderr, entry.detail, entry.label);
+        assert.match(error.message, /gh run download 失败 \(exit 1\)/, entry.label);
+        assert.ok(error.message.includes(entry.detail), `${entry.label} 应保留原始诊断`);
+        assert.doesNotMatch(error.message, /RELEASE_JOB_ARTIFACT_MISSING|缺少发布产物|重跑/, `${entry.label} 不应给出重跑发布 job 指引`);
+        return true;
+      },
+      entry.label,
+    );
+  }
+});
+
+test('git worktree add 因 post-checkout 钩子失败时清理 worktree 登记，不残留 prunable（旧红新绿）', (t) => {
+  const source = createGitRepo(t);
+  const hookPath = path.join(source.repoRoot, '.git', 'hooks', 'post-checkout');
+  mkdirSync(path.dirname(hookPath), { recursive: true });
+  writeFileSync(hookPath, '#!/bin/sh\nexit 1\n');
+  chmodSync(hookPath, 0o755);
+
+  const outDir = path.join(tempDir(t, 'fetch-release-hook-'), 'download');
+  let validatorCalled = false;
+  assert.throws(
+    () => fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir,
+      runGh: fakeGh({ sha: source.sha, observed: [] }),
+      runValidator: () => {
+        validatorCalled = true;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    }),
+    (error) => {
+      assert.equal(error.code, 'SOURCE_TREE_UNAVAILABLE');
+      assert.equal(error.details.exitStatus, 1, '应由 post-checkout 钩子导致 worktree add 退出 1');
+      return true;
+    },
+  );
+  assert.equal(validatorCalled, false);
+  const worktrees = git(source.repoRoot, ['worktree', 'list', '--porcelain']);
+  const entries = worktrees.split(/\r?\n/).filter((line) => line.startsWith('worktree '));
+  assert.equal(entries.length, 1, `失败后只应保留主 worktree：\n${worktrees}`);
+  assert.doesNotMatch(worktrees, /prunable/, `失败后不得残留 prunable 登记：\n${worktrees}`);
 });
 
 test('CLI：--json 失败输出结构化错误 JSON，非 --json 保持纯文本错误', () => {

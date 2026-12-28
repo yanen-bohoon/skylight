@@ -251,6 +251,34 @@ function errorText(error) {
   ].filter(Boolean).join(' ');
 }
 
+function ghFailureDetails(error) {
+  const details = error instanceof ReleasePackageError && error.details && typeof error.details === 'object'
+    ? error.details
+    : {};
+  return {
+    exitStatus: Number.isInteger(details.exitStatus) ? details.exitStatus : null,
+    stderr: String(details.stderr ?? '').trim(),
+    stdout: String(details.stdout ?? '').trim(),
+  };
+}
+
+const GH_PERMISSION_ERROR_RE = /(?:HTTP(?:\/\d(?:\.\d)?)?\s*40[13]\b|\b40[13]\s+(?:Forbidden|Unauthorized)\b|permission\s+denied|permissions?\b|forbidden|unauthori[sz]ed|not authorized|access denied|authentication\s+(?:required|failed)|bad credentials|gh auth login|resource not accessible|must have (?:admin|write|read)\b)/i;
+const GH_RUN_MISSING_ERROR_RE = /(?:could not resolve to an? (?:workflow )?run|no such (?:workflow )?run|run\s+(?:\d+|#[^\s]+)\s+(?:was\s+)?not found|run\s+not\s+found|workflow run[^\n]*not found|actions\/runs\/\d+[^\n]*\b404\b|http\s*404[^\n]*\/actions\/runs\/\d+)/i;
+const GH_ARTIFACT_MISSING_ERROR_RE = /(?:no valid artifacts?\b|no artifacts? found|no artifacts? (?:named|with (?:the )?name|matching)\b|could not find artifact|artifact\b[^\n]*\b(?:not found|does not exist|missing|not available)\b)/i;
+
+function isMissingArtifactError(detail) {
+  if (GH_PERMISSION_ERROR_RE.test(detail) || GH_RUN_MISSING_ERROR_RE.test(detail)) return false;
+  return GH_ARTIFACT_MISSING_ERROR_RE.test(detail);
+}
+
+function removeWorktree(repoRoot, treeDir) {
+  return spawnSync('git', ['-C', repoRoot, 'worktree', 'remove', '--force', treeDir], {
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+}
+
 function defaultRunGhFactory(ghCommand) {
   return (args, { cwd }) => {
     const result = spawnSync(ghCommand, args, {
@@ -321,13 +349,37 @@ function exportTargetSourceTree(repoRoot, sha) {
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error || result.status !== 0) {
-    rmSync(baseDir, { recursive: true, force: true });
     const stderr = String(result.stderr ?? '').trim();
     const detail = result.error ? result.error.message : (stderr || String(result.stdout ?? '').trim());
+    const cleanup = removeWorktree(repoRoot, treeDir);
+    const cleanupStderr = String(cleanup.stderr ?? '').trim();
+    const cleanupStdout = String(cleanup.stdout ?? '').trim();
+    const cleanupBenign = !cleanup.error && cleanup.status !== 0 && /is not a working tree/i.test(cleanupStderr);
+    if (cleanup.error || (cleanup.status !== 0 && !cleanupBenign)) {
+      const cleanupDetail = cleanup.error
+        ? cleanup.error.message
+        : (cleanupStderr || cleanupStdout || `exit ${cleanup.status}`);
+      fail('SOURCE_TREE_CLEANUP_FAILED', `无法导出目标提交 ${sha} 的干净源码树，且清理临时 worktree 失败（${treeDir}）：${detail}；清理：${cleanupDetail}`, {
+        sha,
+        exitStatus: result.status ?? null,
+        stderr,
+        treeDir,
+        cleanup: {
+          exitStatus: cleanup.status ?? null,
+          stderr: cleanupStderr,
+          stdout: cleanupStdout,
+        },
+      });
+    }
+    rmSync(baseDir, { recursive: true, force: true });
     fail('SOURCE_TREE_UNAVAILABLE', `无法导出目标提交 ${sha} 的干净源码树（如本地缺少该提交请先 git fetch origin ${sha}）：${detail}`, {
       sha,
       exitStatus: result.status ?? null,
       stderr,
+      cleanup: {
+        removed: !cleanupBenign,
+        exitStatus: cleanup.status ?? null,
+      },
     });
   }
   return { baseDir, treeDir };
@@ -336,11 +388,7 @@ function exportTargetSourceTree(repoRoot, sha) {
 function removeTargetSourceTree(repoRoot, exported) {
   if (exported === null || exported === undefined) return;
   try {
-    spawnSync('git', ['-C', repoRoot, 'worktree', 'remove', '--force', exported.treeDir], {
-      encoding: 'utf8',
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-    });
+    removeWorktree(repoRoot, exported.treeDir);
   } catch {
     // cleanup best effort
   }
@@ -388,8 +436,12 @@ export function fetchReleasePackage({
       { cwd: root },
     );
   } catch (error) {
-    const detail = errorText(error);
-    if (/no valid artifacts|artifact.*not found|not found|404/i.test(detail)) {
+    const ghFailure = ghFailureDetails(error);
+    const isGhCommandFailure = error instanceof ReleasePackageError && error.code === 'GH_COMMAND_FAILED';
+    const detail = isGhCommandFailure && (ghFailure.stderr || ghFailure.stdout)
+      ? [ghFailure.stderr, ghFailure.stdout].filter(Boolean).join(' ')
+      : errorText(error);
+    if (isMissingArtifactError(detail)) {
       fail(
         'RELEASE_JOB_ARTIFACT_MISSING',
         `run ${run.runId} 的当前 attempt ${run.attempt} 缺少发布产物 ${artifactName}（通常只重跑了其他 job，未重跑 rune-windows-release）；请重跑该 run 的 rune-windows-release job 后重试${run.url ? `：${run.url}` : ''}`,
@@ -398,14 +450,22 @@ export function fetchReleasePackage({
           attempt: run.attempt,
           artifactName,
           runUrl: run.url ?? null,
+          exitStatus: ghFailure.exitStatus,
+          stderr: ghFailure.stderr,
+          stdout: ghFailure.stdout,
           cause: error?.message ?? String(error),
         },
       );
     }
-    if (error instanceof ReleasePackageError) throw error;
-    fail('GH_RUN_DOWNLOAD_FAILED', `gh run download 失败：${detail}`, {
+    if (error instanceof ReleasePackageError && !isGhCommandFailure) throw error;
+    const exitText = ghFailure.exitStatus === null ? '' : ` (exit ${ghFailure.exitStatus})`;
+    fail('GH_RUN_DOWNLOAD_FAILED', `gh run download 失败${exitText}：${detail}`, {
       runId: run.runId,
+      attempt: run.attempt,
       artifactName,
+      exitStatus: ghFailure.exitStatus,
+      stderr: ghFailure.stderr,
+      stdout: ghFailure.stdout,
       cause: detail,
     });
   }
