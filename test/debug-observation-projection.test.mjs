@@ -1170,3 +1170,60 @@ test('组合回归：挂总线拔插/换板 + 项目 since 重连回放（debug/
     '项目 B 回放不得含 A 项目 debug 事件',
   );
 });
+
+test('item 243 PR-1 观测：接管期临时断点/单步后交还，takeover 清空但 CPU 保持 halted，摘要标注未通知/未上传', async (t) => {
+  const h = await createObservedHost(t);
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'pr1-obs-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const takeOver = (op, extra = {}) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId: session.sessionId, generation: session.generation,
+    requestId: `pr1-obs-${op}-${Math.random()}`, ...extra,
+  });
+
+  const acquired = await takeOver('acquire', {
+    requestId: 'pr1-obs-acquire', handoffId: 'handoff-obs-1',
+    measurementPoint: 'TP2', measurementIntent: '测复位脚脉宽',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const listedTaken = await h.call('sessions.list', { projectKey: PROJECT_A }, h.tokenA);
+  const rowTaken = listedTaken.value.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+  assert.equal(rowTaken.takeover.active, true);
+  assert.equal(rowTaken.takeover.handoffId, 'handoff-obs-1');
+  assert.equal(rowTaken.takeover.measurement.point, 'TP2');
+  assert.equal(rowTaken.takeover.measurement.intent, '测复位脚脉宽');
+  // 关窗/重拉观测不释放接管：只有显式 release 才交还控制权。
+  const listedAgain = await h.call('sessions.list', { projectKey: PROJECT_A }, h.tokenA);
+  const rowAgain = listedAgain.value.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+  assert.equal(rowAgain.takeover.active, true, '只读重拉观测不得隐式释放接管');
+  assert.equal(rowAgain.takeover.handoffId, 'handoff-obs-1');
+
+  const halted = await takeOver('halt', { requestId: 'pr1-obs-halt' });
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+  const tempBp = await takeOver('breakpoint_temp_set', {
+    requestId: 'pr1-obs-temp-bp', address: '0x42000060', length: 4,
+  });
+  assert.equal(tempBp.ok, true, JSON.stringify(tempBp));
+  const stepped = await takeOver('step', { requestId: 'pr1-obs-step' });
+  assert.equal(stepped.ok, true, JSON.stringify(stepped));
+
+  const released = await takeOver('release', {
+    requestId: 'pr1-obs-release', handoffId: 'handoff-obs-1',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  assert.equal(released.value.handoff.delivery.agentTaskNotified, false);
+  assert.equal(released.value.handoff.delivery.imageUploaded, false);
+  assert.equal(released.value.handoff.delivery.manualContinuationRequired, true);
+
+  const listed = await h.call('sessions.list', { projectKey: PROJECT_A }, h.tokenA);
+  const row = listed.value.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+  assert.ok(row, '交还后会话仍在观测列表');
+  assert.equal(row.takeover, null, '交还后 takeover 清空');
+  assert.equal(row.state, 'open');
+  assert.equal(row.cpu.state, 'halted', '继续分析不自动恢复 CPU');
+  assert.equal(row.cpu.halted, true);
+  // 临时断点已清理，不占用后续观测/会话。
+  assert.equal(released.value.handoff.breakpointDiff.remainingTemporary.length, 0);
+});

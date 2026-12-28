@@ -2074,13 +2074,102 @@ export function createOpenOcdAdapter({
     return { ok: true, value: { changed: true, alreadyHalted: false, state: 'halted', before: state.state } };
   }
 
+  /** 可取消的等待计时：计入 stats.timers/signalListeners，完成后不滞留句柄。 */
+  function waitDelay(ms, signal) {
+    if (signal?.aborted === true) return Promise.resolve(false);
+    return new Promise((done) => {
+      let settled = false;
+      let timer = null;
+      let listener = null;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) timer = dropTimer(timer);
+        if (listener !== null) {
+          signal?.removeEventListener?.('abort', listener);
+          listener = null;
+          signalListeners -= 1;
+        }
+        done(value);
+      };
+      timer = setTimer(() => finish(true), Math.max(1, ms));
+      timers += 1;
+      if (signal !== null && signal !== undefined && typeof signal.addEventListener === 'function') {
+        listener = () => finish(false);
+        signal.addEventListener('abort', listener, { once: true });
+        signalListeners += 1;
+      }
+    });
+  }
+
+  /** 运行至断点：resume 已确认 running 后等待目标 halt 并读回 PC。 */
+  async function waitForHaltedResult({ operationId, signal, timeoutMs, waitTimeoutMs, initialRunning }) {
+    const limit = Number.isInteger(waitTimeoutMs) && waitTimeoutMs > 0
+      ? waitTimeoutMs
+      : (Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : requestTimeoutMs);
+    const deadline = now() + limit;
+    for (;;) {
+      if (signal?.aborted === true) return cancelledResult({ operationId, reason: 'caller' });
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      const polled = await targetStateOf({
+        operationId,
+        signal: signal?.aborted === true ? null : signal,
+        timeoutMs: Math.max(1, Math.min(Number.isInteger(timeoutMs) && timeoutMs > 0 ? timeoutMs : requestTimeoutMs, remaining)),
+      });
+      if (polled.ok !== true) {
+        targetStateUnknown = true;
+        return failure('device/outcome-unknown', 'resume 后未能读回状态', {
+          details: { reason: 'resume-unconfirmed', stage: 'verify_resume' },
+        });
+      }
+      if (polled.state === 'halted') {
+        let pc = null;
+        const pcReply = await sendCommand('reg pc', { operationId, signal: null, timeoutMs });
+        if (pcReply.ok === true) {
+          const parsed = parseRegister(pcReply.value, 'pc');
+          if (parsed !== null) pc = parsed.value;
+        }
+        return {
+          ok: true,
+          value: {
+            changed: true,
+            alreadyRunning: initialRunning === true,
+            state: 'halted',
+            halted: true,
+            pc,
+            waitedForHalt: true,
+          },
+        };
+      }
+      if (polled.state !== 'running') {
+        targetStateUnknown = true;
+        return failure('device/outcome-unknown', 'resume 后未能读回 running', {
+          details: { reason: 'resume-unconfirmed', stage: 'verify_resume' },
+        });
+      }
+      const waited = await waitDelay(Math.min(10, Math.max(1, deadline - now())), signal);
+      if (!waited) return cancelledResult({ operationId, reason: 'caller' });
+    }
+    return failure('device/outcome-unknown', '运行至断点超时', {
+      details: { reason: 'run-to-breakpoint-timeout', stage: 'verify_resume', after: 'running' },
+    });
+  }
+
   /** 手动 resume：先读回，只有确认已停才恢复；原状态未知不盲目恢复。 */
-  async function resumeImpl({ operationId, signal, timeoutMs }) {
+  async function resumeImpl({ operationId, signal, timeoutMs, params = {} }) {
+    const waitForHalt = params?.waitForHalt === true;
+    const waitTimeoutMs = params?.waitTimeoutMs;
     const selected = await selectCpu0({ operationId, signal, timeoutMs });
     if (selected !== null) return selected;
     const state = await targetStateOf({ operationId, signal, timeoutMs });
     if (state.ok !== true) return state.reply;
-    if (state.state === 'running') return { ok: true, value: { changed: false, alreadyRunning: true, state: 'running' } };
+    if (state.state === 'running') {
+      if (waitForHalt) {
+        return waitForHaltedResult({ operationId, signal, timeoutMs, waitTimeoutMs, initialRunning: true });
+      }
+      return { ok: true, value: { changed: false, alreadyRunning: true, state: 'running' } };
+    }
     if (state.state !== 'halted') {
       return failure('device/outcome-unknown', '目标状态未知，拒绝 resume', {
         details: { reason: 'state-unknown', stage: 'precheck', state: state.state },
@@ -2116,6 +2205,9 @@ export function createOpenOcdAdapter({
       return failure('device/outcome-unknown', 'resume 后未能读回 running', {
         details: { reason: 'resume-unconfirmed', stage: 'verify_resume' },
       });
+    }
+    if (waitForHalt) {
+      return waitForHaltedResult({ operationId, signal, timeoutMs, waitTimeoutMs, initialRunning: false });
     }
     return { ok: true, value: { changed: true, alreadyRunning: false, state: 'running' } };
   }
@@ -2425,7 +2517,7 @@ export function createOpenOcdAdapter({
       if (name === 'capture') return captureImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'live-read') return liveReadImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'halt') return haltImpl({ operationId: operationIdOf, signal, timeoutMs });
-      if (name === 'resume') return resumeImpl({ operationId: operationIdOf, signal, timeoutMs });
+      if (name === 'resume') return resumeImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'step') return stepImpl({ operationId: operationIdOf, signal, timeoutMs });
       if (name === 'reset') return resetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'breakpoint-set') return breakpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });

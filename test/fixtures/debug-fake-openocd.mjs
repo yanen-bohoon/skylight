@@ -17,7 +17,7 @@
  *   split-race-reset / split-race-chunked / split-race-stdout /
  *   external-stop-precheck / reset-during-capture / fault-during-capture /
  *   restop-during-read / disconnect-on-read / remove-fail / remove-still-listed /
- *   crash-during-settle / link-drop-settle / orphan-grandchild /
+ *   bp-hit-delayed / crash-during-settle / link-drop-settle / orphan-grandchild /
  *   cpu0-ocd-id-decoy / cpu1-exam-failed-only /
  *   cpu1-ocd-id-split / cpu1-ocd-id-single-nonzero
  *
@@ -149,6 +149,17 @@ function scheduleExamination() {
 }
 
 let halted = mode === 'initially-halted';
+let delayedBpHitPending = false;
+const scheduleDelayedBpHit = () => {
+  if (delayedBpHitPending || breakpoints.size === 0) return;
+  delayedBpHitPending = true;
+  setTimeout(() => {
+    delayedBpHitPending = false;
+    halted = true;
+    pcValue = [...breakpoints][0];
+    say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
+  }, 30);
+};
 let targetsCalls = 0;
 const targetsDelayFrom = Math.max(1, Number(process.env.FAKE_TARGETS_DELAY_FROM ?? 1) || 1);
 const targetsDelayMs = Number(process.env.FAKE_TARGETS_DELAY_MS ?? 0) || 0;
@@ -281,6 +292,8 @@ async function executeCommand(inner) {
   }
   if (inner === 'esp32s3.cpu0 curstate') {
     if (mode === 'state-unknown') return { ok: true, value: 'unknown' };
+    // bp-hit-delayed：目标若已在运行且设置了断点，轮询期间也会在 30ms 后命中。
+    if (mode === 'bp-hit-delayed' && !halted) scheduleDelayedBpHit();
     return { ok: true, value: halted ? 'halted' : 'running' };
   }
   if (inner.startsWith('read_memory ')) {
@@ -455,6 +468,13 @@ async function executeCommand(inner) {
       pcValue = [...breakpoints][0];
       say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
       await sleep(8);
+      return { ok: true, value: '' };
+    }
+    if (mode === 'bp-hit-delayed' && breakpoints.size > 0) {
+      // 真实硬件语义：resume 立即返回 running，稍后才在断点处 halt。
+      halted = false;
+      say('Info : [esp32s3.cpu0] Target resumed');
+      scheduleDelayedBpHit();
       return { ok: true, value: '' };
     }
     halted = false;
