@@ -2073,6 +2073,7 @@ export class SerialLogService {
     targetDeviceId,
     workspaceDevSessionId = undefined,
     topicSessionId = undefined,
+    beforeSubmit = null,
   } = {}) {
     let requestedTopicSessionId = null;
     if (topicSessionId !== undefined && topicSessionId !== null) {
@@ -2123,6 +2124,15 @@ export class SerialLogService {
     const pending = this.#openReservations.get(reservationKey);
     if (pending !== undefined) {
       const session = await pending;
+      if (typeof beforeSubmit === 'function') {
+        const info = identityOf(session);
+        beforeSubmit({
+          path: info.path ?? (hasPath ? canonicalPortPath(path) : null),
+          stableId: info.stableId ?? requestedStableIdOf(stableIdValue),
+          targetDeviceId,
+          workspaceDevSessionId,
+        });
+      }
       this.#settleSerialPersistentReuse({
         session,
         topicSessionId: requestedTopicSessionId,
@@ -2138,6 +2148,7 @@ export class SerialLogService {
       channel, origin, dshSessionId, projectKey, createdAt, name, agent,
       scope: guardScope, projectKeyResolved: requestedProjectKey, hasPath,
       targetDeviceId, workspaceDevSessionId, topicSessionId: requestedTopicSessionId,
+      beforeSubmit,
     }))();
     this.#openReservations.set(reservationKey, reservation);
     try {
@@ -2156,6 +2167,7 @@ export class SerialLogService {
     channel, origin, dshSessionId, projectKey, createdAt, name, agent,
     scope: guardScope, projectKeyResolved, hasPath, targetDeviceId, workspaceDevSessionId,
     topicSessionId,
+    beforeSubmit = null,
   }) {
     // 没有目录时不制造异步边界：T1（session.opening）必须在受理时同步发出（§4.2）。
     let catalogPorts;
@@ -2221,6 +2233,16 @@ export class SerialLogService {
         throw new SerialSessionError(DEVICE_WAIT_CODES.ambiguous, `设备身份 ${effectiveStableId} 存在冲突，无法自动选择`);
       }
     }
+    // PR-1b P1：目录枚举等异步等待结束后、占位/建会话/打开串口前同步复核设备接管状态。
+    if (typeof beforeSubmit === 'function') {
+      beforeSubmit({
+        path: requestedPath ?? catalogIdentity?.path ?? (hasPath ? path : null),
+        stableId: effectiveStableId ?? requestedStableId,
+        targetDeviceId,
+        workspaceDevSessionId,
+        catalogIdentity,
+      });
+    }
 
     // 并发打开按解析后的规范目标占位：COM7、COM7+A、仅 A 指向同一台设备时只产出一个
     // 会话；原始参数不同（是否带 path/stableId）不再各开一条。目录未确认端口、只带
@@ -2231,6 +2253,16 @@ export class SerialLogService {
     const existingTarget = this.#openTargets.get(targetKey);
     if (existingTarget !== undefined) {
       const session = await existingTarget;
+      if (typeof beforeSubmit === 'function') {
+        const info = identityOf(session);
+        beforeSubmit({
+          path: info.path ?? requestedPath ?? catalogIdentity?.path ?? null,
+          stableId: info.stableId ?? effectiveStableId ?? requestedStableId,
+          targetDeviceId,
+          workspaceDevSessionId,
+          catalogIdentity,
+        });
+      }
       this.#settleSerialPersistentReuse({
         session,
         topicSessionId: topicSessionId ?? null,
@@ -2248,6 +2280,7 @@ export class SerialLogService {
       catalogPorts, catalogIdentity, strongStableId, effectiveStableId,
       targetDeviceId, workspaceDevSessionId,
       topicSessionId: topicSessionId ?? null,
+      beforeSubmit,
     });
     this.#openTargets.set(targetKey, targetPromise);
     try {
@@ -2267,6 +2300,7 @@ export class SerialLogService {
     targetDeviceId: requestedTargetDeviceId,
     workspaceDevSessionId,
     topicSessionId = null,
+    beforeSubmit = null,
   }) {
     if (this.#disposed) {
       throw new SerialSessionError('session/closed', 'service was disposed while opening');
@@ -2317,6 +2351,16 @@ export class SerialLogService {
             { sessionId: info.id, path: info.path },
           );
         }
+      }
+      if (typeof beforeSubmit === 'function') {
+        const info = identityOf(reuse.session);
+        beforeSubmit({
+          path: info.path ?? requestedPath ?? catalogIdentity?.path ?? null,
+          stableId: info.stableId ?? effectiveStableId ?? requestedStableIdOf(stableIdValue),
+          targetDeviceId: requestedTargetDeviceId ?? null,
+          workspaceDevSessionId,
+          catalogIdentity,
+        });
       }
       this.#settleSerialPersistentReuse({
         session: reuse.session,
@@ -2519,6 +2563,7 @@ export class SerialLogService {
     this.#announceOpening(sessionId);
 
     let transportOpenAttempted = false;
+    const attemptsBeforeOpen = typeof session.getAttempt === 'function' ? session.getAttempt() : 0;
     try {
       // 先挂落盘，再开端口：打开瞬间的 boot log 也必须进文件。
       const writer = await this.#archive.attach({
@@ -2538,10 +2583,23 @@ export class SerialLogService {
       // 与落盘同理：先挂行观测钩子再 open()，打开瞬间到达的启动日志也进入证据时间线；
       // 此时行游标从当前 totalLines 起算、忽略 attach 时的历史 snapshot，不会重复也不会漏行。
       this.#attachLineTap(sessionId, session);
+      // PR-1b P1-1：归档 attach 异步等待之后、并下传到 SerialSession.open() 内每次
+      // #resolveTarget 枚举后、transport.open() 之前同步复核设备接管状态；
+      // 若在 transport.open() 前被拦截，session.getAttempt() 不递增，catch 立即释放物理锁并清理注册表。
+      const openBeforeSubmit = typeof beforeSubmit === 'function'
+        ? (resolvedTarget = null) => beforeSubmit({
+          path: resolvedTarget?.path ?? (sessionOptions.path || requestedPath || catalogIdentity?.path || null),
+          stableId: resolvedTarget?.stableId ?? effectiveStableId ?? requestedStableIdOf(stableIdValue),
+          targetDeviceId: serialTargetDeviceId ?? requestedTargetDeviceId ?? null,
+          workspaceDevSessionId,
+          catalogIdentity,
+        })
+        : null;
+      if (openBeforeSubmit !== null) openBeforeSubmit();
       // 离线可建会话：open() 返回 preserved waiting-device 时仍算打开成功，
       // 保留 id、日志与订阅，由 Host 自动恢复。
       transportOpenAttempted = true;
-      await session.open();
+      await (openBeforeSubmit === null ? session.open() : session.open({ beforeSubmit: openBeforeSubmit }));
       if (openAborted()) {
         throw new SerialSessionError('session/closed', `Session ${sessionId} was closed or disposed while opening`);
       }
@@ -2598,7 +2656,9 @@ export class SerialLogService {
       // 打开已尝试（session.open 被调用）时先等 session.close() 证实关闭；close 抛错
       // 或卡住期间锁必须继续持有，失败后隔离占用，绝不让其他项目在此期间触碰驱动。
       // 若是取消路径上已经有一个关闭在飞，直接共享它的结果，避免双重 close 误判状态。
-      if (!transportOpenAttempted) {
+      const actualTransportAttempted = transportOpenAttempted
+        && (typeof session.getAttempt !== 'function' || session.getAttempt() > attemptsBeforeOpen);
+      if (!actualTransportAttempted) {
         this.#releasePortLock(sessionId, portLockToken);
       } else {
         const inflightClose = closing ? this.#inflight.get(sessionId) : undefined;
@@ -2714,6 +2774,36 @@ export class SerialLogService {
       targetDeviceId: entry.targetDeviceId,
       channelId: entry.channelId,
       generation: entry.generation,
+    });
+  }
+
+  /**
+   * 只读设备/工作区归属摘要（供跨传输接管冲突面判定使用）。
+   * 必须显式带 scope，越界或不存在返回 null，不泄露跨项目会话。
+   */
+  sessionDeviceIdentity(sessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    const entry = this.#registry.get(sessionId, { scope: resolved });
+    if (entry === null) return null;
+    const session = entry.session;
+    const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+    const identity = typeof session?.getIdentity === 'function' ? session.getIdentity() : null;
+    const stableId = info?.stableId ?? identity?.stableId ?? null;
+    const path = typeof info?.path === 'string' && info.path !== ''
+      ? info.path
+      : (typeof session?.path === 'string' && session.path !== '' ? session.path : null);
+    const physicalKeys = this.#portLock.keysOf(sessionId);
+    return Object.freeze({
+      sessionId: entry.id,
+      devSessionId: entry.devSessionId,
+      workspaceDevSessionId: entry.workspaceDevSessionId ?? entry.devSessionId,
+      projectKey: entry.projectKey,
+      role: entry.role,
+      targetDeviceId: entry.targetDeviceId ?? null,
+      path,
+      stableId: typeof stableId === 'string' && stableId.trim() !== '' ? stableId.trim() : null,
+      physicalKeys: Object.freeze(physicalKeys),
     });
   }
 
@@ -3259,6 +3349,8 @@ export class SerialLogService {
           });
         }
       }
+      // PR-1b P1：归档 attach/updateMeta 异步等待结束后、提交 session.open() 前同步复核接管状态。
+      if (typeof options.beforeSubmit === 'function') options.beforeSubmit();
       await session.open();
       const resolvedSshHost = sshInfo.host ?? normalized.host;
       const resolvedSshUser = sshInfo.user ?? normalized.user;
@@ -3809,12 +3901,12 @@ export class SerialLogService {
    *
    * @returns {Promise<object|null>} 重开后的会话对象；不在作用域内或不是 `error` 态时 `null`
    */
-  async retry(sessionId, { scope } = {}) {
+  async retry(sessionId, { scope, beforeSubmit = null } = {}) {
     const resolved = requireScope(scope);
-    return this.#once(sessionId, () => this.#retryOnce(sessionId, resolved));
+    return this.#once(sessionId, () => this.#retryOnce(sessionId, resolved, beforeSubmit));
   }
 
-  async #retryOnce(sessionId, scope) {
+  async #retryOnce(sessionId, scope, beforeSubmit = null) {
     const entry = this.#registry.get(sessionId, { scope });
     if (entry === null) return null;
     const { session } = entry;
@@ -3822,10 +3914,11 @@ export class SerialLogService {
     const projection = this.#projectionOf(sessionId);
     if (projection === null || projection.state !== 'error') return null;
 
+    if (typeof beforeSubmit === 'function') beforeSubmit();
     // T9（error → opening）：受理即发，与 T1 同一个"打开中"语义。
     this.#announceOpening(sessionId);
     try {
-      await session.open();
+      await (typeof beforeSubmit === 'function' ? session.open({ beforeSubmit }) : session.open());
     } catch (error) {
       // 重开失败 = 另一条 T3：id/名字/缓冲都还在，只是又落回 error。
       this.#announceError(sessionId, error);
@@ -3866,7 +3959,7 @@ export class SerialLogService {
    * @param {{ scope: object, source?: string }} options
    * @returns {Promise<{bytesWritten: number}>}
    */
-  async write(sessionId, data, { scope, source = 'human' } = {}) {
+  async write(sessionId, data, { scope, source = 'human', beforeSubmit = null } = {}) {
     const resolved = requireScope(scope);
     const entry = this.#registry.get(sessionId, { scope: resolved });
     const session = entry?.session ?? null;
@@ -3887,10 +3980,12 @@ export class SerialLogService {
     }
     const generation = typeof session.getGeneration === 'function' ? session.getGeneration() : undefined;
     const previous = this.#writeQueues.get(sessionId) ?? Promise.resolve();
-    const run = previous.then(
-      () => session.write(data, { source, ...generation === undefined ? {} : { generation } }),
-      () => session.write(data, { source, ...generation === undefined ? {} : { generation } }),
-    );
+    const submit = () => {
+      // PR-1b P1：排队出队后、同步提交给 session.write/transport.write 前复核设备接管状态。
+      if (typeof beforeSubmit === 'function') beforeSubmit();
+      return session.write(data, { source, ...generation === undefined ? {} : { generation } });
+    };
+    const run = previous.then(submit, submit);
     this.#writeQueues.set(sessionId, run.then(() => undefined, () => undefined));
     return run;
   }

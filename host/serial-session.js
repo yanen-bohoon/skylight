@@ -1133,7 +1133,7 @@ export class SerialSession {
    * and rejects with `device/timeout` if it never does. Multiple matches are
    * never guessed (the session enters `ambiguous`).
    */
-  async open() {
+  async open({ beforeSubmit = null } = {}) {
     if (this.#closed || this.#closing) {
       throw new SerialSessionError('session/closed', `Session ${this.id} was closed`);
     }
@@ -1171,6 +1171,21 @@ export class SerialSession {
       if (resolved?.ambiguous === true) {
         this.#enterAmbiguous(resolved);
         throw new SerialSessionError(DEVICE_AMBIGUOUS, this.#ambiguousMessage(resolved));
+      }
+
+      // PR-1b P1-1：每次 #resolveTarget 枚举/等待结束后、提交底层 transport.open() 前同步复核接管状态；
+      // 命中接管冲突时保持零 transport.open、不递增 #attempt、并将状态落回 error（供 retry 保留 error 态）。
+      if (typeof beforeSubmit === 'function') {
+        try {
+          beforeSubmit({
+            path: resolved?.path ?? (this.path || null),
+            stableId: this.#stableId ?? null,
+          });
+        } catch (error) {
+          this.#lastErrorCode = typeof error?.code === 'string' ? error.code : null;
+          this.#setState('error', error instanceof Error ? error.message : String(error), this.#lastErrorCode);
+          throw error;
+        }
       }
 
       if (resolved !== null) {

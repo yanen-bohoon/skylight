@@ -1113,6 +1113,106 @@ function sessionStateOf(services, sessionId, scope) {
 }
 
 /**
+ * PR-1b：跨传输设备级接管冲突面查询（只阻断 Agent 侧写/控制，不阻断只读观测与验证后人类壳输入）。
+ * 冲突面由 debugTools 统一维护，按项目/设备/会话/代次及物理身份键匹配，跨项目严格脱敏。
+ */
+function sessionTakeoverTarget(ctx, sessionId, extra = {}) {
+  const service = ctx?.services?.sessions;
+  const identity = typeof sessionId === 'string' && sessionId !== ''
+    && typeof service?.sessionDeviceIdentity === 'function'
+    ? service.sessionDeviceIdentity(sessionId, { scope: ctx.scope })
+    : null;
+  const projection = typeof sessionId === 'string' && sessionId !== ''
+    ? sessionProjection(ctx.services, sessionId, ctx.scope)
+    : null;
+  const binding = typeof sessionId === 'string' && sessionId !== ''
+    && typeof service?.operationBindingOf === 'function'
+    ? service.operationBindingOf(sessionId, { scope: ctx.scope })
+    : null;
+  const session = identity === null && typeof sessionId === 'string' && sessionId !== ''
+    ? resolveSession(ctx, sessionId)
+    : null;
+  const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+  return {
+    scope: ctx.scope,
+    projectKey: ctx.scope?.level === 'project' ? ctx.scope.projectKey : (extra.projectKey ?? projection?.projectKey ?? null),
+    ...(typeof sessionId === 'string' && sessionId !== '' ? { sessionId, devSessionId: sessionId } : {}),
+    workspaceDevSessionId: extra.workspaceDevSessionId ?? identity?.workspaceDevSessionId ?? projection?.workspaceDevSessionId ?? null,
+    targetDeviceId: extra.targetDeviceId ?? identity?.targetDeviceId ?? binding?.targetDeviceId ?? projection?.targetDeviceId ?? null,
+    path: extra.path ?? identity?.path ?? projection?.path ?? info?.path ?? null,
+    stableId: extra.stableId ?? identity?.stableId ?? projection?.stableId ?? info?.stableId ?? null,
+    physicalKeys: identity?.physicalKeys ?? extra.physicalKeys ?? [],
+  };
+}
+
+const TAKEOVER_CONFLICT_ERROR = Symbol('takeover-conflict');
+
+function findAgentTakeoverConflict(ctx, target) {
+  if (ctx?.capabilities?.humanTerminalInput === true) return null;
+  const debugTools = ctx?.services?.debugTools;
+  if (debugTools === null || typeof debugTools?.findTakeoverConflict !== 'function') return null;
+  return debugTools.findTakeoverConflict(target);
+}
+
+/**
+ * PR-1b P1：为异步排队/仲裁/目录枚举之后的最终提交点生成同步复核守卫。
+ * 仅在非人类壳身份且装配了 debugTools 时返回闭包；复核命中时抛出携带冲突摘要的
+ * `device/busy` 错误，交由动作处理器统一记 blocked 审计并返回结构化拒绝信封。
+ */
+function makeTakeoverSubmitGuard(ctx, targetFactory) {
+  if (ctx?.capabilities?.humanTerminalInput === true) return null;
+  const debugTools = ctx?.services?.debugTools;
+  if (debugTools === null || typeof debugTools?.findTakeoverConflict !== 'function') return null;
+  return (dynamicTarget = null) => {
+    const target = typeof targetFactory === 'function' ? targetFactory(dynamicTarget) : targetFactory;
+    const conflict = findAgentTakeoverConflict(ctx, target);
+    if (conflict === null) return;
+    const error = new Error('物理设备正处于人工调试接管状态，Agent 写入/控制请求已拒绝');
+    error.code = 'device/busy';
+    error.details = { ...conflict.details, action: ctx.action };
+    error[TAKEOVER_CONFLICT_ERROR] = conflict;
+    throw error;
+  };
+}
+
+async function rejectOnTakeoverConflict(ctx, conflict, { sessionId = null, sessionType = 'serial', extra = {} } = {}) {
+  if (conflict === null || conflict === undefined) return null;
+  const audit = ctx?.services?.audit;
+  if (audit !== null && typeof audit?.recordBestEffort === 'function') {
+    const project = auditProjectOf(ctx, sessionId);
+    await audit.recordBestEffort({
+      client: auditClient(ctx),
+      sessionId: typeof sessionId === 'string' && sessionId !== '' ? sessionId : ctx.action,
+      sessionType,
+      ...(project === null ? {} : { project }),
+      action: ctx.action,
+      outcome: 'blocked',
+      code: 'device/busy',
+      details: {
+        reason: 'session-taken-over',
+        conflictScope: 'device',
+        ...(conflict.crossProject ? { crossProject: true } : {
+          ...(typeof conflict.deviceId === 'string' ? { deviceId: conflict.deviceId } : {}),
+          ...(typeof conflict.sessionId === 'string' ? { takeoverSessionId: conflict.sessionId } : {}),
+          ...(Number.isInteger(conflict.generation) ? { generation: conflict.generation } : {}),
+        }),
+      },
+    });
+  }
+  return failure(
+    'device/busy',
+    '物理设备正处于人工调试接管状态，Agent 写入/控制请求已拒绝',
+    {
+      ...extra,
+      details: {
+        ...conflict.details,
+        action: ctx.action,
+      },
+    },
+  );
+}
+
+/**
  * `sessions.close`（§4.4 B"单飞"）：状态迁移与单飞都在服务里（§4.1 通则 2）。
  *
  * **动作层不发任何事件**（§4.5「事件与动作同源」）：T4/T8/T8b 的 `session.closing` 在
@@ -1173,6 +1273,13 @@ async function runSessionsClose(ctx) {
   if (verdict.ok === false) {
     return validationFailure(`sessions.close 不能从 ${projection.state} 状态受理`);
   }
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, {
+      sessionId,
+      sessionType: projection.sessionType === 'ssh' ? 'ssh' : 'serial',
+    });
+  }
   try {
     const closed = await service.close(sessionId, {
       scope: ctx.scope,
@@ -1210,14 +1317,34 @@ async function runSessionsRetry(ctx) {
   if (projection.state !== 'error' || verdict.ok === false) {
     return validationFailure(`sessions.retry 只对 error 态的会话有效（当前 ${projection.state}）`);
   }
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, {
+      sessionId,
+      sessionType: projection.sessionType === 'ssh' ? 'ssh' : 'serial',
+    });
+  }
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, (resolved) => sessionTakeoverTarget(ctx, sessionId, {
+    ...(resolved?.path ? { path: resolved.path } : {}),
+    ...(resolved?.stableId ? { stableId: resolved.stableId } : {}),
+  }));
   try {
-    const reopened = await service.retry(sessionId, { scope: ctx.scope });
+    const reopened = await service.retry(sessionId, {
+      scope: ctx.scope,
+      ...beforeSubmit === null ? {} : { beforeSubmit },
+    });
     if (reopened === null) {
       // 服务判定不可重试（并发中状态变了）：与边表同义的参数错。
       return validationFailure('sessions.retry 只对 error 态的会话有效');
     }
     return ok({ session: openedSession(ctx, reopened) });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], {
+        sessionId,
+        sessionType: projection.sessionType === 'ssh' ? 'ssh' : 'serial',
+      });
+    }
     return serviceFailure(error, 'session/open-failed');
   }
 }
@@ -1250,6 +1377,54 @@ async function runSerialOpen(ctx) {
   } catch (error) {
     return validationFailure(operationErrorMessage(error));
   }
+  let openConflict = findAgentTakeoverConflict(ctx, {
+    scope: ctx.scope,
+    projectKey: effectiveProjectKey,
+    path: parsed.options.path ?? null,
+    stableId: parsed.options.stableId ?? null,
+    targetDeviceId: ctx.params.targetDeviceId ?? null,
+    workspaceDevSessionId: ctx.params.workspaceDevSessionId ?? null,
+  });
+  if (openConflict === null
+    && ctx.capabilities?.humanTerminalInput !== true
+    && typeof ctx.services?.debugTools?.hasActiveTakeover === 'function'
+    && ctx.services.debugTools.hasActiveTakeover() === true
+    && typeof parsed.options.path === 'string' && parsed.options.path.trim() !== ''
+    && typeof ctx.services?.catalog?.list === 'function') {
+    try {
+      const ports = await ctx.services.catalog.list();
+      const targetPath = parsed.options.path.trim().replace(/^\\\\[.?]\\/, '').toUpperCase();
+      const matchedPort = Array.isArray(ports)
+        ? ports.find((port) => typeof port?.path === 'string'
+          && port.path.trim().replace(/^\\\\[.?]\\/, '').toUpperCase() === targetPath) ?? null
+        : null;
+      if (matchedPort !== null) {
+        openConflict = findAgentTakeoverConflict(ctx, {
+          scope: ctx.scope,
+          projectKey: effectiveProjectKey,
+          path: parsed.options.path,
+          stableId: parsed.options.stableId ?? null,
+          targetDeviceId: ctx.params.targetDeviceId ?? null,
+          workspaceDevSessionId: ctx.params.workspaceDevSessionId ?? null,
+          catalogIdentity: matchedPort,
+        });
+      }
+    } catch {
+      // 仅用于补充物理身份；目录枚举异常时不阻断正常 serial.open 流程。
+    }
+  }
+  if (openConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, openConflict, { sessionType: 'serial' });
+  }
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, (resolved) => ({
+    scope: ctx.scope,
+    projectKey: effectiveProjectKey,
+    path: resolved?.path ?? parsed.options.path ?? null,
+    stableId: resolved?.stableId ?? parsed.options.stableId ?? null,
+    targetDeviceId: resolved?.targetDeviceId ?? ctx.params.targetDeviceId ?? null,
+    workspaceDevSessionId: resolved?.workspaceDevSessionId ?? ctx.params.workspaceDevSessionId ?? null,
+    ...(resolved?.catalogIdentity ? { catalogIdentity: resolved.catalogIdentity } : {}),
+  }));
   try {
     const session = await service.open({
       ...parsed.options,
@@ -1267,12 +1442,16 @@ async function runSerialOpen(ctx) {
       // 冲突判定必须与调用方可见范围一致：否则“看不见、也关不掉”的旧会话会
       // 把新打开挡在 already-active 上（串口同一端口本来就是互斥的资源）。
       scope: ctx.scope,
+      ...beforeSubmit === null ? {} : { beforeSubmit },
     });
     // T1/T2 **不在这里发**：`SerialLogService.open` 在 `session.open()` 成功之后、按同一份
     // 投影依次发 `session.opening` / `session.opened`（`#announceOpened`）。handler 补发就是
     // 第二条迁移路径——内部重连不经过 handler，那条路径会永远缺事件。
     return ok({ session: openedSession(ctx, session) });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionType: 'serial' });
+    }
     // 物理端口互斥冲突：结构化 busy，信封里只留固定 reason，不带持有者项目/会话/路径。
     if (error?.code === 'port/busy' && error?.details?.reason === 'port-busy') {
       return failure('port/busy', 'Serial port is busy', { details: { reason: 'port-busy' } });
@@ -1291,17 +1470,29 @@ async function runSerialWrite(ctx) {
   if (writeSessionType !== 'serial') {
     return validationFailure('serial.write 只接受串行会话');
   }
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'serial' });
+  }
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
   try {
     // TX 来源只认验证后的调用身份/能力（root shell 才是 human）；请求体自报的
     // source/actor/client.kind 一律不参与判定，既不能把 Agent 写标成 human，也不能反向伪造。
     const source = ctx.capabilities?.humanTerminalInput === true ? 'human' : 'agent';
-    const result = await service.write(sessionId, writeBytes(ctx.params), { scope: ctx.scope, source });
+    const result = await service.write(sessionId, writeBytes(ctx.params), {
+      scope: ctx.scope,
+      source,
+      ...beforeSubmit === null ? {} : { beforeSubmit },
+    });
     if (result === false) return notFound(sessionId);
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : writeBytes(ctx.params).length;
     // §6：agent 发起的串口写入成功后落一行主机级审计（数据本身不进文件）。
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'serial' });
     return ok({ sessionId, bytesWritten });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'serial' });
+    }
     return serviceFailure(error, 'session/write-failed');
   }
 }
@@ -1769,6 +1960,24 @@ async function runSerialFlash(ctx) {
     await recordFlashBlocked(ctx, authorization);
     return denied;
   }
+  // PR-1b：仅拦截有硬件写/复位/探测副作用的烧录动作；plan / history / dryRun 为只读零副作用，照常放行。
+  const flashAction = ctx.params?.action;
+  const flashMutating = ctx.params?.dryRun !== true
+    && (flashAction === 'flash' || flashAction === 'erase' || flashAction === 'reset' || flashAction === 'probe');
+  if (flashMutating) {
+    const targetSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
+    const flashConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, targetSessionId, {
+      path: typeof ctx.params?.portPath === 'string' && ctx.params.portPath.trim() !== '' ? ctx.params.portPath.trim() : null,
+    }));
+    if (flashConflict !== null) {
+      const blocked = await rejectOnTakeoverConflict(ctx, flashConflict, {
+        sessionId: targetSessionId !== '' ? targetSessionId : null,
+        sessionType: 'serial',
+        extra: { executed: false, outcome: 'not-executed' },
+      });
+      return withFlashStage(blocked, flashAction);
+    }
+  }
   let result;
   try {
     // 作用域字段（projectKey/scope/agent）与授权引用只用于授权与提示，绝不作为烧录参数下传；
@@ -2022,6 +2231,21 @@ async function runSshOpen(ctx) {
   } catch (error) {
     return validationFailure(operationErrorMessage(error));
   }
+  const sshOpenConflict = findAgentTakeoverConflict(ctx, {
+    scope: ctx.scope,
+    projectKey: effectiveProjectKey,
+    targetDeviceId: ctx.params.targetDeviceId ?? null,
+    workspaceDevSessionId: ctx.params.workspaceDevSessionId ?? null,
+  });
+  if (sshOpenConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, sshOpenConflict, { sessionType: 'ssh' });
+  }
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => ({
+    scope: ctx.scope,
+    projectKey: effectiveProjectKey,
+    targetDeviceId: ctx.params.targetDeviceId ?? null,
+    workspaceDevSessionId: ctx.params.workspaceDevSessionId ?? null,
+  }));
   const request = {
     ...host === undefined ? {} : { host },
     ...port === undefined ? {} : { port },
@@ -2041,11 +2265,15 @@ async function runSshOpen(ctx) {
     ...typeof ctx.params.topicSessionId === 'string' && ctx.params.topicSessionId.trim() !== ''
       ? { topicSessionId: ctx.params.topicSessionId.trim() }
       : {},
+    ...beforeSubmit === null ? {} : { beforeSubmit },
   };
   try {
     const session = await connect.open(request);
     return ok({ session: openedSession(ctx, session), ...session?.profile === undefined ? {} : { profile: session.profile } });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionType: 'ssh' });
+    }
     return failure(sshCode(error, 'ssh/terminal-open-failed'), errorMessage(error));
   }
 }
@@ -2067,19 +2295,33 @@ async function runSshWrite(ctx) {
   }
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
+  }
   const bytes = writeBytes(ctx.params);
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
   try {
     let result;
     if (ctx.capabilities?.humanTerminalInput === true) {
       result = await service.writeTerminalInput(sessionId, bytes, { capabilities: ctx.capabilities });
     } else {
-      result = await session.write(bytes, { source: 'agent', actor: 'agent', kind: 'input', operation: 'write' });
+      result = await session.write(bytes, {
+        source: 'agent',
+        actor: 'agent',
+        kind: 'input',
+        operation: 'write',
+        ...beforeSubmit === null ? {} : { beforeSubmit },
+      });
     }
     const bytesWritten = Number.isInteger(result?.bytesWritten) ? result.bytesWritten : bytes.length;
     // §6：agent 写入成功落一行；守卫命中在上面已由 `recordGuardBlock` 记过，两行不叠加。
     await recordAgentWriteAudit(ctx, { sessionId, sessionType: 'ssh' });
     return ok({ bytesWritten });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'ssh' });
+    }
     // 守卫命中：码与 details 原样透出（§4.6 M2），并补一行主机级审计（§6 守卫行）。
     // 判命令仍是会话 + `ssh-command-guard.js` 的事，这里只记它已经给出的结论。
     if (error?.code === GUARD_BLOCKED_CODE) {
@@ -2109,10 +2351,15 @@ async function runSshExec(ctx) {
   const { devSessionId: sessionId, command } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
+  }
   const maxChars = ctx.params.maxChars ?? TIMEOUTS.SSH_EXEC_MAX_CHARS;
   // 守卫是否命中由会话自己的迁移点记下（动作层不判命令）；先取游标，跑完只看增量。
   // 游标是单调序号，不是 `getBlockedNotices()` 的长度：环满 20 条后长度不再增长。
   const noticesBefore = guardNoticeMark(session);
+  const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
   try {
     const outcome = await execCommand({
       session,
@@ -2123,6 +2370,7 @@ async function runSshExec(ctx) {
       maxRows: DEFAULT_MAX_ROWS,
       maxChars,
       signal: ctx.signal,
+      ...beforeSubmit === null ? {} : { beforeSubmit },
     });
     const screen = snapshotPayload(session, outcome.screen, { maxChars });
     // §6：agent 的 exec 成功落一行（命令全文不进文件——`details` 留空）。
@@ -2138,6 +2386,9 @@ async function runSshExec(ctx) {
       screen,
     });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'ssh' });
+    }
     // 守卫命中会把这次写折成“取消”，所以「被拦」只能从会话记下的那条结论读出来。
     const blocked = guardBlockAfter(session, noticesBefore);
     if (blocked !== null) {
@@ -2232,16 +2483,25 @@ async function runSshInterrupt(ctx) {
   const { devSessionId: sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
+  }
   const agentSide = ctx.capabilities?.humanTerminalInput !== true;
+  const beforeSubmit = agentSide ? makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId)) : null;
   try {
     await session.write(Buffer.from([0x03]), {
       ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
       kind: 'key',
       keys: ['Ctrl+C'],
       control: true,
+      ...beforeSubmit === null ? {} : { beforeSubmit },
     });
     return ok({ ctrlC: true });
   } catch (error) {
+    if (error?.[TAKEOVER_CONFLICT_ERROR] !== undefined) {
+      return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'ssh' });
+    }
     return failure(
       serviceErrorCode(error, 'ssh/interrupt-failed'),
       operationErrorMessage(error),
@@ -2258,6 +2518,10 @@ function runSshResize(ctx) {
     return failure('ssh/resize-failed', 'No SSH terminal service is available');
   }
   if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
+  }
   try {
     const result = service.resizeTerminal(sessionId, cols, rows);
     return ok({
@@ -2365,6 +2629,10 @@ async function runSshArchiveNow(ctx) {
     return failure('ssh/archive-unavailable', 'No SSH terminal archive service is available');
   }
   if (resolveSshSession(ctx, sessionId) === null) return notFound(sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  if (takeoverConflict !== null) {
+    return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
+  }
   try {
     const archive = await service.archiveSshTerminal(sessionId);
     return ok({
@@ -2938,6 +3206,22 @@ export function createActionDispatcher({
         if (sessionId !== null) {
           const phys = await checkPhysicalSerialBinding(services, scope, sessionId, expected, { strict: true });
           if (!phys.ok) return { ok: false, reason: phys.reason, stage: hwStage };
+          // PR-1b TOCTOU 复核：在资源锁内、finalSubmit 之前再次确认目标物理设备未处于人工接管状态。
+          const hwCtx = { capabilities: identity.capabilities, services, scope };
+          const hwTakeover = findAgentTakeoverConflict(hwCtx, sessionTakeoverTarget(hwCtx, sessionId, {
+            targetDeviceId: phys.targetDeviceId ?? expected?.targetDeviceId ?? request?.deviceId ?? null,
+            stableId: phys.physicalStableId ?? expected?.stableId ?? null,
+            path: expected?.endpoint ?? null,
+          }));
+          if (hwTakeover !== null) {
+            return {
+              ok: false,
+              code: 'device/busy',
+              reason: 'session-taken-over',
+              conflictDetails: hwTakeover.details,
+              stage: hwStage,
+            };
+          }
         }
         const after = checkLive();
         if (!after.ok) return { ...after, stage: after.stage ?? hwStage };
