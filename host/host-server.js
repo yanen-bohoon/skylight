@@ -392,6 +392,15 @@ export function createHostServer({
     }
   }
 
+  /** 请求入口惰性清扫空闲超租约的项目令牌；清扫失败不得影响本次请求。 */
+  function sweepIdleClients() {
+    try {
+      clientRegistry?.sweepIdleTokens?.();
+    } catch {
+      // 生命周期清扫是 best-effort；授权判定仍只由 scopeOf 负责。
+    }
+  }
+
   /** 新连接闸门：停止受理后所有业务入口一律 409，避免新客户端抢入。 */
   function gateFailure() {
     return {
@@ -960,6 +969,7 @@ export function createHostServer({
   /* ── 路由 ── */
 
   async function route(request, response) {
+    sweepIdleClients();
     const pathname = pathnameOf(request);
     if (request.method === 'GET' && pathname === ENDPOINTS.HEALTH) return handleHealth(response);
     if (request.method === 'POST' && pathname === ENDPOINTS.RPC) return handleRpc(request, response);
