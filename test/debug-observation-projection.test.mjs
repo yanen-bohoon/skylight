@@ -435,6 +435,16 @@ test('替身 debug 服务：观测接口缺失保持旧形状；有接口时按 
 
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 
+const waitUntil = async (predicate, { timeoutMs = 4000, intervalMs = 25, label = 'condition' } = {}) => {
+  const startedAt = Date.now();
+  for (;;) {
+    const value = predicate();
+    if (value) return value;
+    if (Date.now() - startedAt > timeoutMs) throw new Error(`timed out waiting for ${label}`);
+    await sleep(intervalMs);
+  }
+};
+
 const findDebugRow = (listed, sessionId) => {
   const observation = listed.value.debugSessions.find((entry) => entry.sessionId === sessionId);
   const row = listed.value.sessions.find((entry) => entry.id === sessionId);
@@ -496,6 +506,79 @@ test('断链/进程崩溃后观测投影离线且 stale（对齐 PR #30 F1 证�
       devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-offline-close',
     }, h.tokenA);
     assert.equal(closed.ok, true, JSON.stringify(closed));
+  }
+});
+
+test('适配器看门狗：真实崩溃/断链无需 sessions.list/reset 即推送 offline/stale（旧红新绿）', async (t) => {
+  for (const scenario of [
+    { mode: 'crash-during-settle', reason: 'tcl-link-closed' },
+    { mode: 'link-drop-settle', reason: 'tcl-link-closed' },
+  ]) {
+    const h = await createObservedHost(t, {
+      adapterMode: scenario.mode,
+      settleFailMs: 850,
+      connectSettleMs: 100,
+    });
+    const stateFrames = [];
+    const unsubscribe = h.events.onFrame((frame) => {
+      if (frame.type === 'session.state') stateFrames.push(frame);
+    });
+    t.after(() => unsubscribe());
+    const opened = await h.debug('open', PROJECT_A, {
+      deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: `obs-watchdog-${scenario.mode}`,
+    }, h.tokenA);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const session = opened.value.session;
+
+    // 模拟已连接窗口：不调用 sessions.list / /events reset，只等看门狗主动发离线状态帧。
+    const offlineFrame = await waitUntil(() => stateFrames.find((frame) => (
+      frame.data.session?.id === session.sessionId
+      && frame.data.session?.link?.state === 'offline'
+    )), { timeoutMs: 6000, label: `${scenario.mode} watchdog offline session.state` });
+    const projected = offlineFrame.data.session;
+    assert.equal(offlineFrame.data.cause, scenario.reason, `${scenario.mode} cause`);
+    assert.equal(projected.state, 'open', `${scenario.mode} 不自动关闭会话`);
+    assert.equal(projected.presence, 'offline', `${scenario.mode} presence`);
+    assert.equal(projected.link?.state, 'offline', `${scenario.mode} link 离线`);
+    assert.equal(projected.link?.reason, scenario.reason, `${scenario.mode} link reason`);
+    assert.equal(projected.link?.source, 'openocd', `${scenario.mode} link source`);
+    assert.equal(projected.stale, true, `${scenario.mode} stale`);
+    assert.equal(projected.cpu?.state, 'unknown', `${scenario.mode} cpu unknown`);
+    assert.equal(projected.cpu?.stale, true, `${scenario.mode} cpu stale`);
+    assert.equal(projected.cpu?.reason, scenario.reason, `${scenario.mode} cpu reason`);
+    assert.equal(projected.cpuHalted, false, `${scenario.mode} 不得冒充 halted`);
+
+    // 窗口收到事件后重拉 sessions.list：与看门狗帧同一份 offline/stale 投影。
+    const listed = await h.call('sessions.list');
+    assert.equal(listed.ok, true, JSON.stringify(listed));
+    const { observation, row } = findDebugRow(listed, session.sessionId);
+    for (const [label, entry] of [['debugSessions', observation], ['sessions row', row]]) {
+      assert.equal(entry.state, 'open', `${scenario.mode} ${label} 保持 open`);
+      assert.equal(entry.stale, true, `${scenario.mode} ${label} stale`);
+      assert.equal(entry.link?.state, 'offline', `${scenario.mode} ${label} link 离线`);
+      assert.equal(entry.link?.reason, scenario.reason, `${scenario.mode} ${label} reason`);
+      assert.equal(entry.cpu?.state, 'unknown', `${scenario.mode} ${label} cpu unknown`);
+      assert.equal(entry.cpu?.stale, true, `${scenario.mode} ${label} cpu stale`);
+      assert.equal(entry.cpuHalted, false, `${scenario.mode} ${label} 不得冒充 halted`);
+    }
+
+    // 看门狗按签名去重：同一离线状态不重复推送。
+    const offlineFramesForSession = () => stateFrames.filter((frame) => (
+      frame.data.session?.id === session.sessionId && frame.data.session?.link?.state === 'offline'
+    )).length;
+    assert.equal(offlineFramesForSession(), 1, `${scenario.mode} 离线帧只推一次`);
+    const countAfterOffline = stateFrames.length;
+    await sleep(250);
+    assert.equal(stateFrames.length, countAfterOffline, `${scenario.mode} 无重复状态帧`);
+
+    // 关闭后看门狗停止，不再为已移除会话推送状态帧。
+    const closed = await h.debug('close', PROJECT_A, {
+      devSessionId: session.devSessionId, generation: session.generation, reason: `obs-watchdog-close-${scenario.mode}`,
+    }, h.tokenA);
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+    const countAfterClose = stateFrames.length;
+    await sleep(250);
+    assert.equal(stateFrames.length, countAfterClose, `${scenario.mode} 关闭后看门狗不再发帧`);
   }
 });
 
