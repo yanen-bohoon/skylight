@@ -3,7 +3,8 @@
 use super::*;
 use crate::SessionBuffer;
 use crate::host_adapter::{
-    activate_host_session, host_cancel_rename, host_close_session,
+    activate_host_session, debug_confirm_accept, debug_confirm_cancel, debug_confirm_open,
+    debug_request, host_cancel_rename, host_close_session, select_host_session,
     host_submit_rename, host_toggle_split,
 };
 use crate::log_model::{
@@ -104,6 +105,10 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     // 会话编辑模态（右键会话「编辑」）。
     if s.session_edit.is_some() {
         root = root.child(session_edit_modal(s, &t, cx.window_size().1));
+    }
+    // PR-B：人工接管/断开的二次确认（只有字段 + 一句后果）。
+    if let Some(modal) = debug_confirm_modal(s, &t, cx.window_size().1) {
+        root = root.child(modal);
     }
     // R2 39：过滤弹层（dialog 30）。
     if s.filter_open {
@@ -1649,8 +1654,13 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
         }
         return tree;
     }
-    if s.host_sessions.is_empty() && s.host_projects.is_empty() {
-        // 只有 Host 确认「确实没有会话」才显示空态。
+    let cleanup_visible = s.debug_cleanup_failed.as_ref().filter(|failure| {
+        !s.host_sessions
+            .iter()
+            .any(|session| session.id == failure.session_id && session.is_debug())
+    });
+    if s.host_sessions.is_empty() && s.host_projects.is_empty() && cleanup_visible.is_none() {
+        // 只有 Host 确认「确实没有会话」且无本地清理未确认现场时才显示空态。
         return tree.child(tree_empty(s, t));
     }
     let query = if s.tree_search_open { s.tree_search.text.trim().to_lowercase() } else { String::new() };
@@ -1662,6 +1672,23 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
         }
         let label = crate::projects::project_display_name(&session.project, &s.host_projects);
         format!("{} {} {} {}", session.title(), session.endpoint(), label, session.agent)
+            .to_lowercase()
+            .contains(&query)
+    };
+    let cleanup_matches = |failure: &crate::DebugCleanupFailure| {
+        if query.is_empty() {
+            return true;
+        }
+        let label = crate::projects::project_display_name(&failure.project, &s.host_projects);
+        format!(
+            "{} {} {} {} {} {}",
+            failure.name,
+            failure.session_id,
+            failure.device_ref,
+            failure.code,
+            failure.reason,
+            label
+        )
             .to_lowercase()
             .contains(&query)
     };
@@ -1678,10 +1705,21 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
             keys.push(key);
         }
     }
-    // 注册项目始终显示（含 0 会话）；未分组只在有会话时才占一行（旧版树口径）。
+    if let Some(failure) = cleanup_visible {
+        if cleanup_matches(failure) {
+            let key = crate::projects::project_group_key(&failure.project);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    // 注册项目始终显示（含 0 会话）；未分组只在有会话/本地现场时才占一行（旧版树口径）。
     let has_ungrouped = s.host_sessions.iter().any(|session| {
         crate::projects::project_group_key(&session.project) == crate::projects::UNCATEGORIZED_KEY
             && matches(session)
+    }) || cleanup_visible.is_some_and(|failure| {
+        crate::projects::project_group_key(&failure.project) == crate::projects::UNCATEGORIZED_KEY
+            && cleanup_matches(failure)
     });
     if has_ungrouped && !keys.iter().any(|key| key == crate::projects::UNCATEGORIZED_KEY) {
         keys.push(crate::projects::UNCATEGORIZED_KEY.to_string());
@@ -1697,16 +1735,29 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
             .iter()
             .filter(|session| crate::projects::project_group_key(&session.project) == key && matches(session))
             .collect();
-        let count = in_project.len();
+        let cleanup_in_project: Vec<&crate::DebugCleanupFailure> = cleanup_visible
+            .filter(|failure| {
+                crate::projects::project_group_key(&failure.project) == key
+                    && cleanup_matches(failure)
+            })
+            .into_iter()
+            .collect();
+        let count = in_project.len() + cleanup_in_project.len();
         // 旧 tree.js:961：搜索时全展开（SEARCH_EXPANDED_MEMORY），不藏命中行。
         let expanded = searching || !s.host_project_collapsed.contains(&key);
         let child_active = in_project
             .iter()
-            .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()));
+            .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()))
+            || cleanup_in_project
+                .iter()
+                .any(|failure| s.host_selected.as_deref() == Some(failure.session_id.as_str()));
         tree = tree.child(host_project_row(s, t, &key, &label, count, expanded, child_active));
         if expanded {
             for session in in_project {
                 tree = tree.child(host_session_row(s, session, t));
+            }
+            for failure in cleanup_in_project {
+                tree = tree.child(host_cleanup_failure_row(s, failure, t));
             }
         }
     }
@@ -1848,7 +1899,7 @@ fn host_project_row(
 
 fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
     if session.is_debug() {
-        return host_debug_session_row(session, t);
+        return host_debug_session_row(s, session, t);
     }
     let selected = s.host_selected.as_deref() == Some(session.id.as_str());
     let hovered = s.host_session_hover.as_deref() == Some(session.id.as_str());
@@ -2099,22 +2150,43 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
     )
 }
 
-/// debug 会话的只读观测行：沿用会话行的尺寸/缩进/排版权重，不挂任何点击、右键、
-/// 拖拽、重命名或操作按钮；状态摘要来自 Host 观测投影（deviceRef/probeRef/CPU/链路/占用/Agent）。
-fn host_debug_session_row(session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
-    let (origin_label, origin_bg, origin_fg) = origin_badge(session, t);
-    let dot = match session.state.as_str() {
+/// 调试行状态点只按 link.state 选色（online 绿 / offline 警示 / 未知灰），
+/// 不按生命周期 state 或 presence 选绿；session open 仍是独立生命周期。
+fn debug_row_dot_color(
+    debug: Option<&host_source::DebugSessionInfo>,
+    state: &str,
+    t: &tokens::Tokens,
+) -> Color {
+    if let Some(debug) = debug {
+        return match debug.link_state.as_str() {
+            "online" => t.success,
+            "offline" => t.warn,
+            _ => t.text3,
+        };
+    }
+    match state {
         "open" => t.success,
         "opening" => t.warn,
         "error" => t.danger,
         _ => t.text3,
-    };
-    let accessibility = format!("只读调试会话 {}（{}）", session.title(), session.endpoint());
-    let summary = session
-        .debug
-        .as_ref()
+    }
+}
+
+/// debug 会话行：默认只读但可被选中查看；无内联动作按钮、无右键/拖拽/重命名。
+/// 接管期间常驻 `已接管` 徽标（即使切换到其他会话也保留，提醒 Agent 控制已被阻塞）。
+fn host_debug_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
+    let (origin_label, origin_bg, origin_fg) = origin_badge(session, t);
+    let debug = session.debug.as_ref();
+    let taken_over = debug.is_some_and(|debug| debug.takeover_active());
+    let dot = debug_row_dot_color(debug, session.state.as_str(), t);
+    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
+    let hovered = s.host_session_hover.as_deref() == Some(session.id.as_str());
+    let accessibility = format!("调试会话 {}（{}）", session.title(), session.endpoint());
+    let summary = debug
         .map(|debug| debug.summary())
         .unwrap_or_else(|| session.endpoint());
+    let click_id = session.id.clone();
+    let hover_id = session.id.clone();
     col()
         .key(format!("host-debug-session-{}", session.id))
         .w_full()
@@ -2124,11 +2196,27 @@ fn host_debug_session_row(session: &host_source::SessionInfo, t: &tokens::Tokens
         .py(3.0)
         .radius(12.0)
         .border_sides([0.0, 3.0, 0.0, 3.0], Color::TRANSPARENT)
-        .fill(Color::TRANSPARENT)
+        .fill(if selected || hovered { t.hover } else { Color::TRANSPARENT })
+        .hover_fill(t.hover)
         .justify_center()
         .gap(1.0)
+        .focusable(true)
         .role("treeitem")
         .label(accessibility)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            select_host_session(s, &click_id);
+            s.host_menu = None;
+            s.project_menu = None;
+            s.host_rename_inline = None;
+            s.rename_failed = None;
+        })
+        .on_hover_change(move |s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.host_session_hover = Some(hover_id.clone());
+            } else if s.host_session_hover.as_deref() == Some(hover_id.as_str()) {
+                s.host_session_hover = None;
+            }
+        })
         .child(
             row()
                 .h(20.0)
@@ -2145,19 +2233,599 @@ fn host_debug_session_row(session: &host_source::SessionInfo, t: &tokens::Tokens
                         .center()
                         .child(text(origin_label).font(tokens::UI_10_STRONG).color(origin_fg)),
                 )
-                .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, dot)))
+                .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, dot).key("debug-row-dot")))
                 .child(text(session.title()).font(tokens::UI_14_MED).color(t.text1).truncate().grow(1.0))
                 .child(
                     el().key("debug-readonly-badge")
                         .h(18.0)
                         .px(6.0)
                         .radius(9.0)
-                        .fill(t.bg3)
+                        .fill(if taken_over { t.human_soft } else { t.bg3 })
                         .center()
-                        .child(text("只读").font(tokens::UI_11).color(t.text3)),
+                        .child(
+                            text(if taken_over { "已接管" } else { "只读" })
+                                .font(tokens::UI_11)
+                                .color(if taken_over { t.human } else { t.text3 }),
+                        ),
                 ),
         )
         .child(text(summary).font(tokens::UI_12).color(t.text3).truncate())
+}
+
+/// 清理未确认的调试会话行：即使已切到其它会话或 Host 列表不再返回该行，
+/// 仍在侧栏保留可重新选中的本地现场行；无内联动作按钮。
+fn host_cleanup_failure_row(
+    s: &State,
+    failure: &crate::DebugCleanupFailure,
+    t: &tokens::Tokens,
+) -> El {
+    let selected = s.host_selected.as_deref() == Some(failure.session_id.as_str());
+    let hovered = s.host_session_hover.as_deref() == Some(failure.session_id.as_str());
+    let title = if failure.name.trim().is_empty() {
+        failure.session_id.clone()
+    } else {
+        failure.name.clone()
+    };
+    let detail = if failure.reason.is_empty() {
+        failure.code.clone()
+    } else {
+        format!("{} · {}", failure.code, failure.reason)
+    };
+    let summary = if failure.device_ref.is_empty() {
+        detail.clone()
+    } else {
+        format!("{} · {}", failure.device_ref, detail)
+    };
+    let accessibility = format!("调试会话 {}（清理未确认：{}）", title, detail);
+    let click_id = failure.session_id.clone();
+    let hover_id = failure.session_id.clone();
+    col()
+        .key(format!("host-debug-session-{}", failure.session_id))
+        .w_full()
+        .h(46.0)
+        .pl(31.0)
+        .pr(5.0)
+        .py(3.0)
+        .radius(12.0)
+        .border_sides([0.0, 3.0, 0.0, 3.0], Color::TRANSPARENT)
+        .fill(if selected || hovered { t.hover } else { Color::TRANSPARENT })
+        .hover_fill(t.hover)
+        .justify_center()
+        .gap(1.0)
+        .focusable(true)
+        .role("treeitem")
+        .label(accessibility)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            select_host_session(s, &click_id);
+            s.host_menu = None;
+            s.project_menu = None;
+            s.host_rename_inline = None;
+            s.rename_failed = None;
+        })
+        .on_hover_change(move |s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.host_session_hover = Some(hover_id.clone());
+            } else if s.host_session_hover.as_deref() == Some(hover_id.as_str()) {
+                s.host_session_hover = None;
+            }
+        })
+        .child(
+            row()
+                .h(20.0)
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().key("origin-badge")
+                        .h(16.0)
+                        .min_w(16.0)
+                        .px(5.0)
+                        .radius(5.0)
+                        .fill(t.bg3)
+                        .center()
+                        .child(text("调试").font(tokens::UI_10_STRONG).color(t.text2)),
+                )
+                .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, t.warn).key("debug-row-dot")))
+                .child(text(title).font(tokens::UI_14_MED).color(t.text1).truncate().grow(1.0))
+                .child(
+                    el().key("debug-cleanup-badge")
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(9.0)
+                        .fill(t.danger_soft)
+                        .center()
+                        .child(text("清理未确认").font(tokens::UI_11).color(t.danger)),
+                ),
+        )
+        .child(text(summary).font(tokens::UI_12).color(t.text3).truncate())
+}
+
+fn debug_badge(key: &'static str, label: &'static str, fg: Color, bg: Color, _t: &tokens::Tokens) -> El {
+    el()
+        .key(key)
+        .h(22.0)
+        .px(8.0)
+        .radius(999.0)
+        .fill(bg)
+        .center()
+        .child(text(label).font(tokens::UI_11).color(fg))
+}
+
+fn debug_status_chip(key: &'static str, label: String, fg: Color, bg: Color, _t: &tokens::Tokens) -> El {
+    el()
+        .key(key)
+        .h(22.0)
+        .px(8.0)
+        .radius(999.0)
+        .fill(bg)
+        .center()
+        .child(text(label).font(tokens::UI_11).color(fg))
+}
+
+/// PR-B 动作按钮：tone 0 次按钮 / 1 主按钮 / 2 危险按钮；禁用时保留原标签。
+fn debug_action_button(
+    key: &'static str,
+    label: &'static str,
+    tone: u8,
+    enabled: bool,
+    t: &tokens::Tokens,
+    action: fn(&mut State),
+) -> El {
+    let mut button = el()
+        .key(key)
+        .h(28.0)
+        .px(10.0)
+        .radius(8.0)
+        .center()
+        .focusable(enabled)
+        .role("button")
+        .label(label);
+    button = match tone {
+        1 => button.fill(if enabled { t.accent } else { t.bg3 }).border(0.5, t.accent),
+        2 => button.fill(if enabled { t.danger_soft } else { t.bg3 }).border(0.5, if enabled { t.danger } else { t.border4 }),
+        _ => button.fill(t.bg1).border(0.5, t.border4),
+    };
+    if enabled {
+        button = match tone {
+            1 => button.hover_fill(t.accent_hover).hover_border(t.accent_hover),
+            2 => button.hover_fill(t.danger_soft),
+            _ => button.hover_fill(t.bg2),
+        };
+    } else {
+        button = button.disabled(true).opacity(0.55);
+    }
+    let color = if tone == 1 && enabled {
+        Color::WHITE
+    } else if !enabled {
+        t.text3
+    } else if tone == 2 {
+        t.danger
+    } else {
+        t.text1
+    };
+    button
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            if enabled {
+                action(s);
+            }
+        })
+        .child(text(label).font(tokens::UI_12).color(color))
+}
+
+fn debug_field_value(key: &'static str, value: String, t: &tokens::Tokens) -> El {
+    row()
+        .key(key)
+        .grow(1.0)
+        .h(29.0)
+        .px(8.0)
+        .radius(8.0)
+        .border(0.5, t.border4)
+        .fill(t.bg1)
+        .items_center()
+        .child(
+            text(value)
+                .font(tokens::MONO_12)
+                .color(t.text1)
+                .max_lines(1)
+                .truncate(),
+        )
+}
+
+fn debug_confirm_value_row(
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    t: &tokens::Tokens,
+) -> El {
+    modal_field(label, debug_field_value(key, value, t), t)
+}
+
+fn debug_confirm_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> Option<El> {
+    let confirm = s.debug_confirm.as_ref()?;
+    let session = host_session(s, &confirm.session_id)?;
+    let debug = session.debug.as_ref()?;
+    if confirm.generation != debug.generation || session.state != "open" {
+        return None;
+    }
+    let (title, consequence, submit_label) = match confirm.kind {
+        crate::DebugConfirmKind::Takeover => ("接管调试会话", "接管后 Agent 控制将被拒绝", "确认接管"),
+        crate::DebugConfirmKind::Disconnect => ("断开调试会话", "断开后保持当前 CPU 状态", "确认断开"),
+    };
+    let body = col()
+        .key("debug-confirm-body")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .child(debug_confirm_value_row("debug-confirm-session", "会话", session.id.clone(), t))
+        .child(debug_confirm_value_row("debug-confirm-device", "设备", debug.device_ref.clone(), t))
+        .child(debug_confirm_value_row("debug-confirm-probe", "探针", debug.probe_ref.clone(), t))
+        .child(debug_confirm_value_row(
+            "debug-confirm-generation",
+            "代次",
+            confirm.generation.to_string(),
+            t,
+        ))
+        .child(
+            text(consequence)
+                .key("debug-confirm-consequence")
+                .font(tokens::UI_12)
+                .color(t.text1)
+                .max_lines(2),
+        );
+    Some(
+        col()
+            .key("debug-confirm-overlay")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(t.bg0.alpha(0.72))
+            .backdrop_blur(2.0)
+            .items_center()
+            .pt((win_h * 0.12).max(12.0))
+            .on_press(|s: &mut State, _tx: &mut rune::Tx| debug_confirm_cancel(s))
+            .on_escape(|s: &mut State, _tx: &mut rune::Tx| debug_confirm_cancel(s))
+            .child(
+                col()
+                    .key("debug-confirm-modal")
+                    .w(420.0)
+                    .radius(28.0)
+                    .fill(t.bg2)
+                    .box_shadow(shutdown_card_shadow(t)[0])
+                    .box_shadow(shutdown_card_shadow(t)[1])
+                    .box_shadow(shutdown_card_shadow(t)[2])
+                    .child(
+                        row()
+                            .key("debug-confirm-head")
+                            .w_full()
+                            .h(48.0)
+                            .pl(16.0)
+                            .pr(16.0)
+                            .gap(8.0)
+                            .items_center()
+                            .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                            .child(text(title).font(tokens::UI_16_MED).color(t.text1)),
+                    )
+                    .child(body)
+                    .child(
+                        row()
+                            .key("debug-confirm-foot")
+                            .w_full()
+                            .h(52.0)
+                            .pl(16.0)
+                            .pr(16.0)
+                            .gap(8.0)
+                            .justify_end()
+                            .items_center()
+                            .border_sides([0.5, 0.0, 0.0, 0.0], t.border1)
+                            .child(new_session_action_state(
+                                "debug-confirm-cancel",
+                                "取消",
+                                false,
+                                true,
+                                t,
+                                |s| debug_confirm_cancel(s),
+                            ))
+                            .child(new_session_action_state(
+                                "debug-confirm-submit",
+                                submit_label,
+                                true,
+                                true,
+                                t,
+                                |s| debug_confirm_accept(s),
+                            )),
+                    ),
+            ),
+    )
+}
+
+/// PR-B：选中的调试会话主区。只消费 #31 观测投影与人工接管读回；不提供
+/// 新建/重连/步进/断点/寄存器/内存/复位/烧录/实验等入口，也不停止 Agent 任务。
+fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
+    let selected = s.host_selected.as_deref()?;
+    let live_session = host_session(s, selected)
+        .filter(|session| session.is_debug())
+        .cloned();
+    // 同 ID 新代次已回到观测列表时显示新行；否则才消费清理未确认快照。
+    let cleanup = if live_session.is_none() {
+        s.debug_cleanup_failed
+            .as_ref()
+            .filter(|failure| failure.session_id == selected)
+            .cloned()
+    } else {
+        None
+    };
+    let session = if cleanup.is_some() { None } else { live_session };
+    if cleanup.is_none() && session.is_none() {
+        return None;
+    }
+    let id = selected.to_string();
+    let cleanup_active = cleanup.is_some();
+    let pending_op = s
+        .debug_pending
+        .as_ref()
+        .filter(|pending| pending.session_id == id)
+        .map(|pending| pending.op.clone());
+    let pending = pending_op.is_some();
+    let debug = session.as_ref().and_then(|session| session.debug.as_ref());
+    let error = s
+        .debug_error
+        .as_ref()
+        .filter(|error| error.session_id == id)
+        .map(|error| (error.code.clone(), error.reason.clone()))
+        .or_else(|| cleanup.as_ref().map(|failure| (failure.code.clone(), failure.reason.clone())));
+    let generation = cleanup
+        .as_ref()
+        .map(|failure| failure.generation)
+        .or_else(|| debug.map(|debug| debug.generation))
+        .unwrap_or(0);
+    let device_ref = cleanup
+        .as_ref()
+        .map(|failure| failure.device_ref.clone())
+        .or_else(|| debug.map(|debug| debug.device_ref.clone()))
+        .unwrap_or_default();
+    let probe_ref = cleanup
+        .as_ref()
+        .map(|failure| failure.probe_ref.clone())
+        .or_else(|| debug.map(|debug| debug.probe_ref.clone()))
+        .unwrap_or_default();
+    let agent = cleanup
+        .as_ref()
+        .map(|failure| failure.agent.clone())
+        .or_else(|| debug.map(|debug| debug.agent.clone()))
+        .unwrap_or_default();
+    let state = session.as_ref().map(|session| session.state.as_str()).unwrap_or("open");
+    let link_state = debug.map(|debug| debug.link_state.as_str()).unwrap_or("unknown");
+    let stale = !cleanup_active && debug.is_some_and(|debug| debug.stale_marker());
+    let takeover_active = debug.is_some_and(|debug| debug.takeover_active());
+    let cpu_state = debug.map(|debug| debug.cpu_state.as_str()).unwrap_or("unknown");
+    let cpu_halted = debug.is_some_and(|debug| debug.cpu_halted || debug.cpu_state == "halted");
+    let occupancy = debug.map(|debug| debug.occupancy.as_str()).unwrap_or("unknown");
+    let cpu_unknown = cleanup_active || stale || cpu_state.is_empty() || cpu_state == "unknown";
+    let (cpu_label, cpu_fg, cpu_bg) = if cpu_unknown {
+        ("CPU 未知", t.text3, t.bg3)
+    } else if cpu_halted {
+        ("CPU 已暂停", t.warn_ink, t.warn_soft)
+    } else if cpu_state == "running" {
+        ("CPU 运行中", t.success_ink, t.success_soft)
+    } else {
+        ("CPU 未知", t.text3, t.bg3)
+    };
+    let (occupancy_label, occupancy_fg, occupancy_bg) = if !cleanup_active && occupancy == "busy" {
+        ("占用中", t.warn_ink, t.warn_soft)
+    } else {
+        ("占用未知", t.text3, t.bg3)
+    };
+    let online_clean = !cleanup_active
+        && state == "open"
+        && link_state == "online"
+        && !stale
+        && debug.is_none_or(|debug| !debug.stale_marker());
+    let (origin_label, origin_bg, origin_fg) = match &session {
+        Some(session) => origin_badge(session, t),
+        None => ("调试".to_string(), t.bg3, t.text2),
+    };
+    let (badge_label, badge_fg, badge_bg) = if cleanup_active {
+        ("清理未确认", t.danger, t.danger_soft)
+    } else if pending && pending_op.as_deref() == Some("close") {
+        ("断开中", t.warn_ink, t.warn_soft)
+    } else if takeover_active {
+        ("已接管", t.human, t.human_soft)
+    } else {
+        ("只读", t.text3, t.bg3)
+    };
+
+    let mut head = row()
+        .key("debug-pane-head")
+        .w_full()
+        .h(40.0)
+        .fill(t.sidebar)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .pl(10.0)
+        .pr(10.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().key("origin-badge")
+                .h(16.0)
+                .min_w(16.0)
+                .px(5.0)
+                .radius(5.0)
+                .fill(origin_bg)
+                .center()
+                .child(text(origin_label).font(tokens::UI_10_STRONG).color(origin_fg)),
+        )
+        .child(
+            text(format!("调试会话 {id}"))
+                .key("debug-pane-title")
+                .font(tokens::UI_14_MED)
+                .color(t.text1)
+                .max_lines(1),
+        )
+        .child(debug_badge("debug-state-badge", badge_label, badge_fg, badge_bg, t));
+    if pending {
+        head = head.child(debug_badge("debug-pending-badge", "请求中", t.warn_ink, t.warn_soft, t));
+    }
+    head = head.child(el().grow(1.0));
+    if !cleanup_active && !takeover_active {
+        let can_open = !pending && state == "open" && generation > 0;
+        head = head.child(debug_action_button(
+            "debug-takeover-open",
+            "主动接管…",
+            1,
+            can_open,
+            t,
+            |s| debug_confirm_open(s, crate::DebugConfirmKind::Takeover),
+        ));
+    }
+
+    let mut status = row()
+        .key("debug-status-strip")
+        .w_full()
+        .min_h(34.0)
+        .px(10.0)
+        .py(4.0)
+        .gap(6.0)
+        .flex_wrap()
+        .items_center()
+        .fill(t.bg2)
+        .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+        .child(debug_status_chip("debug-cpu-badge", cpu_label.to_string(), cpu_fg, cpu_bg, t));
+    if link_state == "online" {
+        status = status.child(debug_status_chip("debug-link-badge", "在线".to_string(), t.success_ink, t.success_soft, t));
+    } else if link_state == "offline" {
+        status = status.child(debug_status_chip("debug-link-badge", "离线".to_string(), t.danger, t.danger_soft, t));
+    }
+    if stale {
+        status = status.child(debug_status_chip("debug-stale-badge", "陈旧".to_string(), t.warn_ink, t.warn_soft, t));
+    }
+    status = status
+        .child(debug_status_chip("debug-occupancy-badge", occupancy_label.to_string(), occupancy_fg, occupancy_bg, t))
+        .child(debug_status_chip(
+            "debug-generation-label",
+            format!("代次 {generation}"),
+            t.text2,
+            t.bg1,
+            t,
+        ));
+    if !device_ref.is_empty() {
+        status = status.child(debug_status_chip(
+            "debug-device-label",
+            format!("设备 {device_ref}"),
+            t.text2,
+            t.bg1,
+            t,
+        ));
+    }
+    if !probe_ref.is_empty() {
+        status = status.child(debug_status_chip(
+            "debug-probe-label",
+            format!("探针 {probe_ref}"),
+            t.text2,
+            t.bg1,
+            t,
+        ));
+    }
+    if !agent.is_empty() {
+        status = status.child(debug_status_chip(
+            "debug-agent-label",
+            format!("Agent {agent}"),
+            t.text2,
+            t.bg1,
+            t,
+        ));
+    }
+
+    let mut page = col()
+        .key("debug-pane")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(t.bg0)
+        .child(head)
+        .child(status);
+    if takeover_active && !cleanup_active {
+        let halt_enabled = !pending && online_clean && !cpu_halted;
+        let resume_enabled = !pending && online_clean && cpu_halted;
+        let close_enabled = !pending;
+        let release_enabled = !pending;
+        let mut bar = row()
+            .key("debug-takeover-bar")
+            .w_full()
+            .min_h(46.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .flex_wrap()
+            .items_center()
+            .fill(t.human_soft)
+            .border_sides([0.0, 0.0, 0.5, 0.0], t.human)
+            .child(debug_badge("debug-takeover-badge", "已接管", Color::WHITE, t.human, t))
+            .child(text("控制方 Human").font(tokens::UI_12_STRONG).color(t.text1));
+        if pending {
+            bar = bar.child(debug_badge("debug-takeover-pending", "请求中", t.warn_ink, t.warn_soft, t));
+        }
+        bar = bar
+            .child(el().grow(1.0))
+            .child(debug_action_button("debug-halt", "暂停 CPU", 0, halt_enabled, t, |s| {
+                let _ = debug_request(s, "halt");
+            }))
+            .child(debug_action_button("debug-resume", "恢复运行", 0, resume_enabled, t, |s| {
+                let _ = debug_request(s, "resume");
+            }))
+            .child(debug_action_button("debug-disconnect", "断开", 2, close_enabled, t, |s| {
+                debug_confirm_open(s, crate::DebugConfirmKind::Disconnect);
+            }))
+            .child(debug_action_button("debug-release", "交还 Agent", 0, release_enabled, t, |s| {
+                let _ = debug_request(s, "release");
+            }));
+        page = page.child(bar);
+    }
+    if let Some((code, reason)) = error {
+        let message = if reason.is_empty() { code } else { format!("{code} · {reason}") };
+        page = page.child(
+            row()
+                .key("debug-error")
+                .w_full()
+                .min_h(28.0)
+                .px(10.0)
+                .py(4.0)
+                .gap(7.0)
+                .items_center()
+                .fill(t.danger_soft)
+                .border_sides([0.0, 0.0, 0.5, 0.0], t.border1.mix(t.danger, 0.35))
+                .role("alert")
+                .child(icons::dot(6.0, t.danger))
+                .child(
+                    text(message)
+                        .key("debug-error-text")
+                        .font(tokens::MONO_12)
+                        .color(t.danger)
+                        .max_lines(2)
+                        .grow(1.0),
+                ),
+        );
+    }
+    if !cleanup_active {
+        if let Some(chip) = observe_chip(s, &id, t) {
+            page = page.child(
+                row()
+                    .key("debug-observe-bar")
+                    .w_full()
+                    .min_h(34.0)
+                    .px(10.0)
+                    .gap(6.0)
+                    .items_center()
+                    .fill(t.bg2)
+                    .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
+                    .child(chip),
+            );
+        }
+        if let Some(block) = observation_block(s, &id, t, false) {
+            page = page.child(block);
+        }
+    }
+    Some(page.child(el().grow(1.0)))
 }
 
 fn host_optimistic_row(optimistic: &OptimisticOpen, t: &tokens::Tokens) -> El {
@@ -3534,6 +4202,10 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
         .fill(t.bg0)
         .corners([16.0, 0.0, 0.0, 0.0])
         .clip_corners([16.0, 0.0, 0.0, 0.0]);
+    // PR-B：选中的调试会话（或清理未确认现场）占用主区，不建 tab / 日志 buffer。
+    if let Some(pane) = debug_pane(s, t) {
+        return body.child(pane);
+    }
     // R2 36：SSH 草稿卡回侧栏（ssh_form_card）。
     if s.selected || s.tab_open {
         let mut page = body.child(tabs(s, t));
@@ -9667,7 +10339,7 @@ mod p2_tests {
         let mut session = host_source::SessionInfo {
             id: id.into(),
             name: id.into(),
-            path: String::new(),
+            path: "esp32s3:AA".into(),
             baud: 0,
             project: "demo".into(),
             session_type: "debug".into(),
@@ -9715,20 +10387,507 @@ mod p2_tests {
             cpu_state: "halted".into(),
             cpu_halted: true,
             cpu_source: "openocd".into(),
+            cpu_stale: false,
             link_state: "online".into(),
             occupancy: "busy".into(),
             agent: "agent-alpha".into(),
+            stale: false,
+            takeover: None,
         });
         session
     }
 
     fn debug_row_view(s: &State, _: &mut rune::Cx<State>) -> El {
         let session = s.host_sessions.iter().find(|item| item.id == "dbg-1").expect("debug session");
-        host_debug_session_row(session, &tokens::dark())
+        host_debug_session_row(s, session, &tokens::dark())
+    }
+
+    fn debug_host_state(session: host_source::SessionInfo) -> State {
+        let mut s = crate::State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        s.host_sessions = vec![session];
+        s.host_selected = Some("dbg-1".into());
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s
+    }
+
+    fn debug_takeover_info(generation: u64) -> host_source::DebugTakeoverInfo {
+        host_source::DebugTakeoverInfo {
+            active: true,
+            actor: "human".into(),
+            kind: "shell".into(),
+            session_id: "dbg-1".into(),
+            generation,
+            acquired_at: 10.0,
+        }
+    }
+
+    fn takeover_event_json(generation: u64, cpu_state: &str, halted: bool, active: bool) -> host_source::Json {
+        let takeover = if active {
+            format!("{{\"active\":true,\"actor\":\"human\",\"kind\":\"shell\",\"sessionId\":\"dbg-1\",\"generation\":{generation},\"acquiredAt\":10}}")
+        } else {
+            "null".to_string()
+        };
+        host_source::parse_json(&format!(
+            "{{\"observation\":{{\"sessionId\":\"dbg-1\",\"projectKey\":\"demo\",\"deviceRef\":\"esp32s3:AA\",\"probeRef\":\"usb-jtag:AA\",\"state\":\"open\",\"generation\":{generation},\"cpu\":{{\"state\":\"{cpu_state}\",\"halted\":{halted},\"source\":\"openocd\",\"stale\":false}},\"cpuHalted\":{halted},\"link\":{{\"state\":\"online\"}},\"stale\":false,\"occupancy\":\"busy\",\"agent\":\"agent-alpha\",\"takeover\":{takeover}}}}}"
+        )).expect("takeover observation")
+    }
+
+    fn element_texts(rt: &rune::Runtime<State>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .collect()
+    }
+
+    fn element_disabled(rt: &rune::Runtime<State>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .disabled
+    }
+
+    fn debug_row_dot_fill(rt: &rune::Runtime<State>) -> Color {
+        rt.elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("debug-row-dot"))
+            .expect("debug row dot")
+            .fill
+    }
+
+    fn settle_animations(rt: &mut rune::Runtime<State>) {
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+    }
+
+    fn recv_debug_takeover(
+        rx: &std::sync::mpsc::Receiver<crate::host_source::HostCommand>,
+        op: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> u64 {
+        match rx.try_recv().expect("debug takeover command") {
+            crate::host_source::HostCommand::DebugTakeover {
+                request_id,
+                op: got_op,
+                project_key,
+                session_id: got_session,
+                generation: got_generation,
+            } => {
+                assert_eq!(got_op, op);
+                assert_eq!(project_key, "demo");
+                assert_eq!(got_session, session_id);
+                assert_eq!(got_generation, generation);
+                request_id
+            }
+            other => panic!("expected DebugTakeover, got {other:?}"),
+        }
     }
 
     #[test]
-    fn debug_session_row_is_readonly_observation_without_actions() {
+    fn debug_pane_default_readonly_has_no_inline_actions_and_minimal_takeover_confirm() {
+        let mut session = debug_session_info("dbg-1");
+        session.debug.as_mut().unwrap().generation = 2;
+        let mut s = debug_host_state(session);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("debug sidebar row");
+        assert_eq!(row.role, "treeitem");
+        assert!(row.focusable, "调试行可选中");
+        // 默认只读主区：头部 `只读` + 顶部 `主动接管…`，没有接管动作条。
+        let joined = element_texts(&rt).join(" | ");
+        assert!(joined.contains("调试会话 dbg-1"), "joined={joined}");
+        assert!(joined.contains("只读"), "joined={joined}");
+        assert!(joined.contains("主动接管…"), "joined={joined}");
+        for absent in ["暂停 CPU", "恢复运行", "交还 Agent", "已接管", "控制方 Human"] {
+            assert!(!joined.contains(absent), "只读态不得出现 {absent}: {joined}");
+        }
+        // 侧栏调试行内不得出现内联动作按钮（祖先链无 button）。
+        let row_index = elements
+            .iter()
+            .position(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .unwrap();
+        for element in elements.iter().filter(|e| !e.exiting && e.role == "button") {
+            let mut parent = element.parent;
+            while let Some(index) = parent {
+                assert_ne!(index, row_index, "调试行内出现内联按钮 {:?}", element.key);
+                parent = elements.get(index).and_then(|e| e.parent);
+            }
+        }
+        assert!(rx.try_recv().is_err(), "只读观测不发任何请求");
+
+        // 主动接管… → 二次确认（只有字段 + 一句后果，无解释段落）。
+        rt.click("debug-takeover-open");
+        assert!(rx.try_recv().is_err(), "打开确认框不发请求");
+        let modal_texts = element_texts(&rt).join(" | ");
+        for expected in [
+            "接管调试会话",
+            "会话",
+            "设备",
+            "探针",
+            "代次",
+            "dbg-1",
+            "esp32s3:AA",
+            "usb-jtag:AA",
+            "2",
+            "接管后 Agent 控制将被拒绝",
+            "取消",
+            "确认接管",
+        ] {
+            assert!(modal_texts.contains(expected), "确认框缺少 {expected}: {modal_texts}");
+        }
+        for removed in ["不会开放", "不影响", "只读观测会话", "本机", "等待确认", "修复"] {
+            assert!(!modal_texts.contains(removed), "确认框不应含 {removed}: {modal_texts}");
+        }
+        rt.click("debug-confirm-cancel");
+        assert!(rx.try_recv().is_err(), "取消不发请求");
+        let texts = element_texts(&rt).join(" | ");
+        assert!(!texts.contains("确认接管"), "取消后关闭确认框");
+
+        // 再次打开并确认：发送 acquire；请求中保留原按钮标签并禁用，不乐观显示已接管。
+        rt.click("debug-takeover-open");
+        rt.click("debug-confirm-submit");
+        let acquire_request = recv_debug_takeover(&rx, "acquire", "dbg-1", 2);
+        let pending_texts = element_texts(&rt).join(" | ");
+        assert!(pending_texts.contains("请求中"), "pending badge: {pending_texts}");
+        assert!(!pending_texts.contains("已接管"), "未读回不得乐观显示已接管: {pending_texts}");
+        let open_button = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("debug-takeover-open"))
+            .expect("takeover button");
+        assert_eq!(open_button.label.as_deref(), Some("主动接管…"), "按钮保留原标签");
+        assert!(open_button.disabled, "请求中按钮禁用");
+        assert!(!pending_texts.contains("等待确认…"), "不用等待确认…按钮文案");
+        assert!(rt.state.debug_pending.is_some());
+        assert!(!rt.state.host_sessions[0].debug.as_ref().unwrap().takeover_active());
+
+        // Host 读回后才进入接管态：常驻徽标 + 控制方 Human + 四个允许动作。
+        rt.update(|s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: acquire_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "acquire".into(),
+                outcome: Ok(takeover_event_json(2, "halted", true, true)),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let active_texts = element_texts(&rt).join(" | ");
+        for expected in ["已接管", "控制方 Human", "暂停 CPU", "恢复运行", "断开", "交还 Agent", "CPU 已暂停", "在线", "占用中", "代次 2", "设备 esp32s3:AA", "探针 usb-jtag:AA", "Agent agent-alpha"] {
+            assert!(active_texts.contains(expected), "接管态缺少 {expected}: {active_texts}");
+        }
+        assert!(!active_texts.contains("（本机）"), "不得出现（本机）: {active_texts}");
+        assert_eq!(rt.find_all_by_role("button", "暂停 CPU").len(), 1);
+        let halt = rt.find_by_role("button", "暂停 CPU").unwrap();
+        let resume = rt.find_by_role("button", "恢复运行").unwrap();
+        assert!(halt.disabled, "已暂停时暂停禁用");
+        assert!(!resume.disabled, "已暂停时可恢复");
+
+        // 恢复运行 → 请求中保留原按钮标签并禁用；读回运行后暂停可用/恢复禁用。
+        rt.click("debug-resume");
+        let resume_request = recv_debug_takeover(&rx, "resume", "dbg-1", 2);
+        assert_ne!(resume_request, acquire_request);
+        let resume_pending = element_texts(&rt).join(" | ");
+        assert!(resume_pending.contains("请求中"));
+        assert!(!resume_pending.contains("等待确认…"));
+        let resume_button = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("debug-resume"))
+            .expect("resume button");
+        assert_eq!(resume_button.label.as_deref(), Some("恢复运行"));
+        assert!(resume_button.disabled);
+        assert!(element_disabled(&rt, "debug-disconnect"));
+        assert!(element_disabled(&rt, "debug-release"));
+        rt.update(|s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: resume_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "resume".into(),
+                outcome: Ok(takeover_event_json(2, "running", false, true)),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let running_texts = element_texts(&rt).join(" | ");
+        assert!(running_texts.contains("CPU 运行中"), "running={running_texts}");
+        assert!(rt.find_by_role("button", "暂停 CPU").unwrap().disabled == false);
+        assert!(rt.find_by_role("button", "恢复运行").unwrap().disabled);
+
+        // 断开二次确认：只有字段 + 一句后果；确认后请求中保留 `断开` 标签与 `断开中`/`请求中` 徽标。
+        rt.click("debug-disconnect");
+        let disconnect_modal = element_texts(&rt).join(" | ");
+        for expected in ["断开调试会话", "会话", "设备", "探针", "代次", "断开后保持当前 CPU 状态", "取消", "确认断开"] {
+            assert!(disconnect_modal.contains(expected), "断开确认缺少 {expected}: {disconnect_modal}");
+        }
+        assert!(!disconnect_modal.contains("不自动恢复 CPU"), "用定稿后果句: {disconnect_modal}");
+        rt.click("debug-confirm-cancel");
+        rt.click("debug-disconnect");
+        rt.click("debug-confirm-submit");
+        let close_request = recv_debug_takeover(&rx, "close", "dbg-1", 2);
+        assert_ne!(close_request, resume_request);
+        let closing_texts = element_texts(&rt).join(" | ");
+        assert!(closing_texts.contains("断开中"), "closing={closing_texts}");
+        assert!(closing_texts.contains("请求中"));
+        let disconnect_button = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("debug-disconnect"))
+            .expect("disconnect button");
+        assert_eq!(disconnect_button.label.as_deref(), Some("断开"));
+        assert!(disconnect_button.disabled);
+        assert!(!closing_texts.contains("等待清理确认…"));
+
+        // 清理失败：会话行保留为本地清理未确认现场（侧栏仍可见），主区保持现场，
+        // 仅展示 code · reason 与未知徽标，无修复指引/按钮。
+        rt.update(|s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: close_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "close".into(),
+                outcome: Err(crate::host_source::RpcFailure {
+                    code: "state_unknown".into(),
+                    message: "debug register cleanup".into(),
+                    reason: "debug-register-cleanup-failed".into(),
+                    status: Some(200),
+                    transport: false,
+                }),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let cleanup_texts = element_texts(&rt).join(" | ");
+        for expected in [
+            "清理未确认",
+            "CPU 未知",
+            "占用未知",
+            "调试会话 dbg-1",
+            "state_unknown · debug-register-cleanup-failed",
+        ] {
+            assert!(cleanup_texts.contains(expected), "清理未确认缺少 {expected}: {cleanup_texts}");
+        }
+        for removed in ["修复", "重试", "检查目标", "不自动", "已断开"] {
+            assert!(!cleanup_texts.contains(removed), "清理未确认不得含 {removed}: {cleanup_texts}");
+        }
+        for key in ["debug-halt", "debug-resume", "debug-disconnect", "debug-release", "debug-takeover-open"] {
+            assert!(
+                rt.elements().iter().all(|e| e.exiting || e.key.as_deref() != Some(key)),
+                "清理未确认不得显示动作 {key}"
+            );
+        }
+        let cleanup_row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("清理未确认现场行保留在侧栏");
+        assert_eq!(cleanup_row.role, "treeitem");
+        let row_label = cleanup_row.label.as_deref().unwrap_or("");
+        assert!(row_label.contains("清理未确认"), "row label={row_label}");
+        assert!(row_label.contains("debug-register-cleanup-failed"), "row label={row_label}");
+        assert!(cleanup_texts.contains("清理未确认"));
+        assert!(rx.try_recv().is_err(), "清理失败不自动重试/恢复/重连");
+    }
+
+    #[test]
+    fn debug_takeover_offline_stale_disables_cpu_controls_and_keeps_disconnect_release() {
+        let mut session = debug_session_info("dbg-1");
+        let debug = session.debug.as_mut().unwrap();
+        debug.generation = 2;
+        debug.link_state = "offline".into();
+        debug.cpu_state = "unknown".into();
+        debug.cpu_halted = false;
+        debug.cpu_stale = true;
+        debug.stale = true;
+        debug.takeover = Some(debug_takeover_info(2));
+        let mut s = debug_host_state(session);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let texts = element_texts(&rt).join(" | ");
+        for expected in ["已接管", "离线", "陈旧", "CPU 未知", "占用中", "暂停 CPU", "恢复运行", "断开", "交还 Agent"] {
+            assert!(texts.contains(expected), "离线/陈旧缺少 {expected}: {texts}");
+        }
+        assert!(element_disabled(&rt, "debug-halt"), "离线/陈旧暂停不可用");
+        assert!(element_disabled(&rt, "debug-resume"), "离线/陈旧恢复不可用");
+        assert!(!element_disabled(&rt, "debug-disconnect"), "离线/陈旧仍可断开");
+        assert!(!element_disabled(&rt, "debug-release"), "离线/陈旧仍可交还 Agent");
+        // 点击禁用按钮不得发请求。
+        let _ = rt.try_click("debug-halt");
+        let _ = rt.try_click("debug-resume");
+        assert!(rx.try_recv().is_err(), "离线/陈旧不得发暂停/恢复");
+    }
+
+    #[test]
+    fn debug_row_open_offline_uses_link_warn_dot_and_independent_stale_marker() {
+        // open+offline：session 仍 open，但状态点按 link.state 取警示色（不是 open 绿点），
+        // stale CPU 独立标 `陈旧`+`CPU 未知`，不把 lastKnownState 当当前事实。
+        let mut session = debug_session_info("dbg-1");
+        session.state = "open".into();
+        session.presence = "offline".into();
+        let debug = session.debug.as_mut().unwrap();
+        debug.state = "open".into();
+        debug.link_state = "offline".into();
+        debug.cpu_state = "unknown".into();
+        debug.cpu_halted = false;
+        debug.cpu_stale = true;
+        debug.stale = true;
+        let s = debug_host_state(session);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let t = tokens::dark();
+        let dot = debug_row_dot_fill(&rt);
+        assert_eq!(dot, t.warn, "open+offline 状态点不得取 open 绿点");
+        assert_ne!(dot, t.success, "离线行不得出现绿点");
+        let joined = element_texts(&rt).join(" | ");
+        for expected in ["CPU 未知", "离线", "陈旧", "主动接管…"] {
+            assert!(joined.contains(expected), "open+offline 缺少 {expected}: {joined}");
+        }
+        assert!(!joined.contains("CPU 已暂停"), "stale 不得显示为当前暂停: {joined}");
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("debug row");
+        let label = row.label.as_deref().unwrap_or("");
+        assert!(label.contains("CPU 未知"), "row label={label}");
+        assert!(label.contains("链路 离线"), "row label={label}");
+        assert!(label.contains("陈旧"), "row label={label}");
+        assert_eq!(rt.state.host_sessions[0].state, "open", "session 生命周期仍为 open");
+    }
+
+    #[test]
+    fn debug_row_first_replug_flips_dot_warn_to_success_and_clears_stale_marker() {
+        // 首次重插（离线转在线）：状态点从警示色变绿，陈旧标记清除，session 生命周期保持 open。
+        let mut session = debug_session_info("dbg-1");
+        session.state = "open".into();
+        session.presence = "offline".into();
+        let debug = session.debug.as_mut().unwrap();
+        debug.state = "open".into();
+        debug.link_state = "offline".into();
+        debug.cpu_state = "unknown".into();
+        debug.cpu_halted = false;
+        debug.cpu_stale = true;
+        debug.stale = true;
+        let s = debug_host_state(session);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let t = tokens::dark();
+        assert_eq!(debug_row_dot_fill(&rt), t.warn);
+        assert!(element_texts(&rt).join(" | ").contains("陈旧"));
+
+        rt.update(|s, _| {
+            let session = &mut s.host_sessions[0];
+            session.presence = "online".into();
+            let debug = session.debug.as_mut().unwrap();
+            debug.link_state = "online".into();
+            debug.cpu_state = "running".into();
+            debug.cpu_halted = false;
+            debug.cpu_stale = false;
+            debug.stale = false;
+        });
+        rt.frame(0.0);
+        settle_animations(&mut rt);
+        let dot = debug_row_dot_fill(&rt);
+        assert_eq!(dot, t.success, "首次重插在线后状态点恢复在线色");
+        let joined = element_texts(&rt).join(" | ");
+        for expected in ["CPU 运行中", "在线"] {
+            assert!(joined.contains(expected), "重插后缺少 {expected}: {joined}");
+        }
+        assert!(!joined.contains("陈旧"), "重插后陈旧标记清除: {joined}");
+        assert!(!joined.contains("离线"), "重插后离线清除: {joined}");
+        assert_eq!(rt.state.host_sessions[0].state, "open", "session 生命周期仍为 open");
+    }
+
+    #[test]
+    fn debug_row_click_opens_readonly_pane_with_selected_state_and_no_host_activate() {
+        // item 241：点击侧栏 debug 观测行 → 主区显示该会话详情、行进入选中态；
+        // 同时保留离线/stale 的真实呈现，且点击只做本地选择，不向 Host 发 activate。
+        let mut normal = debug_session_info("s1");
+        normal.session_type = "serial".into();
+        normal.name = "COM7".into();
+        normal.path = "COM7".into();
+        normal.debug = None;
+        let mut debug = debug_session_info("dbg-1");
+        debug.state = "open".into();
+        debug.presence = "offline".into();
+        let info = debug.debug.as_mut().unwrap();
+        info.state = "open".into();
+        info.link_state = "offline".into();
+        info.cpu_state = "unknown".into();
+        info.cpu_halted = false;
+        info.cpu_stale = true;
+        info.stale = true;
+        let mut s = crate::State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        s.host_sessions = vec![normal, debug];
+        s.host_selected = Some("s1".into());
+        s.selected = true;
+        s.tab_open = true;
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let before = element_texts(&rt).join(" | ");
+        assert!(!before.contains("调试会话 dbg-1"), "点击前主区不显示 debug 详情: {before}");
+        rt.click("host-debug-session-dbg-1");
+        rt.frame(0.0);
+        settle_animations(&mut rt);
+        let joined = element_texts(&rt).join(" | ");
+        for expected in ["调试会话 dbg-1", "只读", "离线", "陈旧", "CPU 未知", "主动接管…"] {
+            assert!(joined.contains(expected), "点击后主区缺少 {expected}: {joined}");
+        }
+        for forbidden in ["暂停 CPU", "恢复运行", "交还 Agent", "控制方 Human"] {
+            assert!(!joined.contains(forbidden), "只读详情不得出现 {forbidden}: {joined}");
+        }
+        assert_eq!(rt.state.host_selected.as_deref(), Some("dbg-1"));
+        assert!(rt.state.selected && rt.state.tab_open);
+        assert!(
+            rt.state.host_tabs.iter().all(|tab| tab != "dbg-1"),
+            "debug 选中不得进入顶部 tab: {:?}",
+            rt.state.host_tabs
+        );
+        let t = tokens::dark();
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("debug row");
+        assert_eq!(row.fill, t.hover, "选中态行高亮");
+        assert_eq!(debug_row_dot_fill(&rt), t.warn, "选中后仍按 link.state 取警示色");
+        assert!(rx.try_recv().is_err(), "点击 debug 行只做本地选择，不得发 Host activate");
+    }
+
+    #[test]
+    fn debug_session_row_is_selectable_readonly_observation_without_inline_actions() {
         let mut s = crate::State::default();
         s.host_sessions = vec![debug_session_info("dbg-1")];
         let mut rt = rune::Runtime::new(
@@ -9745,9 +10904,9 @@ mod p2_tests {
             .find(|e| e.key.as_deref() == Some("host-debug-session-dbg-1") && !e.exiting)
             .expect("debug 观测行");
         assert_eq!(row.role, "treeitem");
-        assert!(!row.focusable, "只读观测行不进入键盘操作入口");
+        assert!(row.focusable, "debug 行可聚焦选中");
         let label = row.label.as_deref().unwrap_or("");
-        assert!(label.starts_with("只读调试会话 dbg-1"), "label={label}");
+        assert!(label.starts_with("调试会话 dbg-1"), "label={label}");
         assert!(label.contains("esp32s3:AA"), "label={label}");
         assert!(label.contains("CPU 已暂停"), "label={label}");
         let texts: Vec<String> = elements.iter().filter_map(|e| e.text.clone()).collect();
@@ -9756,13 +10915,237 @@ mod p2_tests {
         assert!(joined.contains("CPU 已暂停"), "joined={joined}");
         assert!(joined.contains("Agent agent-alpha"), "joined={joined}");
         assert!(
-            elements.iter().all(|e| e.role != "button" && !e.focusable),
-            "只读 debug 行内不得出现按钮或可聚焦操作入口"
+            elements.iter().all(|e| e.role != "button"),
+            "debug 行内不得出现内联动作按钮"
         );
         assert!(
             elements.iter().all(|e| e.key.as_deref() != Some("host-session-dbg-1")),
-            "debug 行不得走可操作会话行"
+            "debug 行不得走普通可操作会话行"
         );
+    }
+
+
+    #[test]
+    fn debug_cleanup_failure_remains_visible_in_sidebar_after_switch_and_refresh() {
+        let mut normal = debug_session_info("s1");
+        normal.session_type = "serial".into();
+        normal.name = "COM7".into();
+        normal.path = "COM7".into();
+        normal.debug = None;
+        let normal_for_refresh = normal.clone();
+        let mut debug = debug_session_info("dbg-1");
+        debug.state = "open".into();
+        let info = debug.debug.as_mut().unwrap();
+        info.generation = 2;
+        info.takeover = Some(debug_takeover_info(2));
+        let mut s = debug_host_state(debug);
+        s.host_sessions.insert(0, normal);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.click("debug-disconnect");
+        rt.click("debug-confirm-submit");
+        let close_request = recv_debug_takeover(&rx, "close", "dbg-1", 2);
+
+        // 断开 A 在途切到 B。
+        rt.update(|s, _| {
+            assert!(crate::host_adapter::select_host_session(s, "s1"));
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("s1"));
+
+        // A 清理未确认：B 保持主区，A 的现场行与原因在侧栏仍可见。
+        rt.update(|s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: close_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "close".into(),
+                outcome: Err(crate::host_source::RpcFailure {
+                    code: "state_unknown".into(),
+                    message: "debug register cleanup".into(),
+                    reason: "debug-register-cleanup-failed".into(),
+                    status: Some(200),
+                    transport: false,
+                }),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        settle_animations(&mut rt);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("s1"), "已选的 B 不被抢切");
+        assert!(
+            rt.elements().iter().all(|e| e.exiting || e.key.as_deref() != Some("debug-pane")),
+            "主区仍是 B，不抢显示 A 的清理现场"
+        );
+        let texts = element_texts(&rt).join(" | ");
+        for expected in ["清理未确认", "debug-register-cleanup-failed", "dbg-1"] {
+            assert!(texts.contains(expected), "切到 B 后侧栏缺少 {expected}: {texts}");
+        }
+        let t = tokens::dark();
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("A cleanup row visible");
+        let label = row.label.as_deref().unwrap_or("");
+        assert!(label.contains("清理未确认"), "label={label}");
+        assert!(label.contains("debug-register-cleanup-failed"), "label={label}");
+        assert_eq!(debug_row_dot_fill(&rt), t.warn, "清理未确认行状态点警示色");
+
+        // 后续 Host 列表刷新不吞掉 A 的清理未确认。
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::Sessions(vec![normal_for_refresh.clone()]));
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let refreshed = element_texts(&rt).join(" | ");
+        for expected in ["清理未确认", "debug-register-cleanup-failed", "dbg-1"] {
+            assert!(refreshed.contains(expected), "刷新后缺少 {expected}: {refreshed}");
+        }
+        assert!(
+            rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1")),
+            "刷新后清理未确认行仍在"
+        );
+
+        // 点击 A 的清理未确认行可重新查看现场与原因，无动作按钮。
+        rt.click("host-debug-session-dbg-1");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("dbg-1"));
+        let cleanup = element_texts(&rt).join(" | ");
+        for expected in [
+            "调试会话 dbg-1",
+            "清理未确认",
+            "CPU 未知",
+            "占用未知",
+            "state_unknown · debug-register-cleanup-failed",
+        ] {
+            assert!(cleanup.contains(expected), "清理现场缺少 {expected}: {cleanup}");
+        }
+        for key in ["debug-halt", "debug-resume", "debug-disconnect", "debug-release", "debug-takeover-open"] {
+            assert!(
+                rt.elements().iter().all(|e| e.exiting || e.key.as_deref() != Some(key)),
+                "清理未确认不得显示动作 {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn persistent_pure_debug_dual_list_refresh_keeps_takeover_and_release_returns_readonly_without_duplicates() {
+        let persistent = r#"{
+            "devSessionId":"ps_debug","projectKey":"demo","project":"demo","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"debug","role":"debug","channelRoles":["debug"],"targetDeviceId":"esp32s3:AA","sessionId":"dbg-1","deviceId":"esp32s3:AA","probeRef":"usb-jtag:AA","deviceRef":"esp32s3:AA","name":"dbg-1","objectName":"esp32s3:AA","state":"open","presence":"online","live":true,"connected":true,"channelId":"dbg-1:debug","liveSessionId":"dbg-1","activeRoundId":"run_debug","latestRoundId":"run_debug","roundCount":1,"generation":2,"cpu":{"state":"running","halted":false,"source":"openocd","observedAt":1},"cpuHalted":false,"link":{"state":"online"},"occupancy":"idle","agent":"agent-stale","owner":{"actor":"agent","agent":"agent-stale"},"createdAt":10,"updatedAt":10,"lastOpenedAt":10
+        }"#;
+        let active_json = format!(r#"{{
+            "sessions":[],
+            "persistentSessions":[{persistent}],
+            "debugSessions":[{{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"demo",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,
+                "cpu":{{"state":"halted","halted":true,"source":"openocd","observedAt":10}},"cpuHalted":true,
+                "link":{{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"}},
+                "occupancy":"busy","agent":"agent-alpha","owner":{{"actor":"agent","kind":"mcp","agent":"agent-alpha","clientId":7}},
+                "takeover":{{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-1","generation":2,"acquiredAt":10}},
+                "openedAt":10
+            }}]
+        }}"#);
+        let released_json = format!(r#"{{
+            "sessions":[],
+            "persistentSessions":[{persistent}],
+            "debugSessions":[{{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"demo",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,
+                "cpu":{{"state":"running","halted":false,"source":"openocd","observedAt":20}},"cpuHalted":false,
+                "link":{{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"}},
+                "occupancy":"busy","agent":"agent-alpha","takeover":null,"openedAt":10
+            }}]
+        }}"#);
+        let parse_list = |text: &str| {
+            let value = crate::host_source::parse_json(text).expect("sessions.list json");
+            crate::host_source::parse_sessions_value(&value).expect("sessions.list parse")
+        };
+
+        let mut s = debug_host_state(debug_session_info("dbg-1"));
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        crate::host_adapter::apply_host_event(
+            &mut s,
+            crate::host_source::HostEvent::Sessions(parse_list(&active_json)),
+        );
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let row_count = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+                .count()
+        };
+        assert_eq!(rt.state.host_sessions.len(), 1, "双列表同 ID 解析后无重复行");
+        assert_eq!(row_count(&rt), 1, "侧栏同 ID 只渲染一条 Debug 行");
+        let active_texts = element_texts(&rt).join(" | ");
+        for expected in ["调试会话 dbg-1", "已接管", "控制方 Human", "交还 Agent", "代次 2"] {
+            assert!(active_texts.contains(expected), "接管态缺少 {expected}: {active_texts}");
+        }
+        assert!(!element_disabled(&rt, "debug-release"), "交还入口可用");
+
+        // Host 刷新（同一双列表）不丢已接管标识、不产生重复行。
+        crate::host_adapter::apply_host_event(
+            &mut rt.state,
+            crate::host_source::HostEvent::Sessions(parse_list(&active_json)),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_sessions.len(), 1);
+        assert_eq!(row_count(&rt), 1);
+        let refreshed_texts = element_texts(&rt).join(" | ");
+        for expected in ["已接管", "控制方 Human", "交还 Agent"] {
+            assert!(refreshed_texts.contains(expected), "刷新后缺少 {expected}: {refreshed_texts}");
+        }
+
+        // 显式交还并收到 Host 读回：回只读、交还入口消失，行仍唯一。
+        rt.click("debug-release");
+        let release_request = recv_debug_takeover(&rx, "release", "dbg-1", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: release_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "release".into(),
+                outcome: Ok(takeover_event_json(2, "running", false, false)),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let readonly_texts = element_texts(&rt).join(" | ");
+        for expected in ["调试会话 dbg-1", "只读", "主动接管…"] {
+            assert!(readonly_texts.contains(expected), "交还后只读态缺少 {expected}: {readonly_texts}");
+        }
+        for absent in ["已接管", "控制方 Human", "交还 Agent", "暂停 CPU", "恢复运行"] {
+            assert!(!readonly_texts.contains(absent), "交还后不得残留 {absent}: {readonly_texts}");
+        }
+        assert_eq!(row_count(&rt), 1, "交还后仍只有一条 Debug 行");
+
+        // 交还后的权威双列表刷新同样保持只读、无重复行。
+        crate::host_adapter::apply_host_event(
+            &mut rt.state,
+            crate::host_source::HostEvent::Sessions(parse_list(&released_json)),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_sessions.len(), 1);
+        assert_eq!(row_count(&rt), 1);
+        let after_refresh = element_texts(&rt).join(" | ");
+        for expected in ["只读", "主动接管…"] {
+            assert!(after_refresh.contains(expected), "交还刷新后缺少 {expected}: {after_refresh}");
+        }
+        for absent in ["已接管", "交还 Agent"] {
+            assert!(!after_refresh.contains(absent), "交还刷新后不得残留 {absent}: {after_refresh}");
+        }
+        assert!(rx.try_recv().is_err(), "只读刷新不自动发请求");
     }
 
 }

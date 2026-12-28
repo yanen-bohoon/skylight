@@ -53,6 +53,7 @@ function debugFieldsOf(observation, baseAgent = null) {
     stale: observation.stale === true,
     agent: observation.agent ?? baseAgent ?? null,
     owner: observation.owner ?? null,
+    takeover: observation.takeover ?? null,
   };
 }
 

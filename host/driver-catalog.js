@@ -20,6 +20,7 @@ import { projectRegistryDriver } from './drivers/project-registry.js';
 import { serialConfigureDriver } from './drivers/serial-configure.js';
 import { shellSshDriver } from './drivers/shell-ssh.js';
 import { persistentSessionsDriver } from './drivers/persistent-sessions.js';
+import { debugTakeoverDriver } from './drivers/debug-takeover.js';
 
 /** 参与 Host 装配的驱动。新增驱动只在这里加一行（测试/生成文件另列）。 */
 export const DRIVERS = Object.freeze([
@@ -35,6 +36,8 @@ export const DRIVERS = Object.freeze([
   shellSshDriver,
   // 明窗 PR-1：持久会话轮次/时间线懒加载与命名主题创建（仅壳入口，零 MCP 预算增量）。
   persistentSessionsDriver,
+  // PR-B：已由 Agent 打开的调试会话，本机人类经壳入口暂停/恢复/断开/交还。
+  debugTakeoverDriver,
   // v1.3 起旧 D1 sim.debug / D4 debug.openocd 壳能力已删除；真实调试只经 v2.0 五工具。
 ]);
 

@@ -756,6 +756,7 @@ mod tests {
         let failure = RpcFailure {
             code: "ssh/archive-not-found".to_string(),
             message: "no archive".to_string(),
+            reason: String::new(),
             status: Some(200),
             transport: false,
         };
@@ -763,6 +764,7 @@ mod tests {
         let failure = RpcFailure {
             code: "logs/read".to_string(),
             message: "session/log-not-found".to_string(),
+            reason: String::new(),
             status: Some(200),
             transport: false,
         };

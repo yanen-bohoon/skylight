@@ -71,7 +71,7 @@ test('device reads: 不进公开 30、不走 dispatchInternal，只经壳专用�
   assert.equal(ACTION_LIST.length, 30, '公开动作仍是 30 个');
   assert.equal(dispatcher.actions().length, 30);
   assert.deepEqual(dispatcher.internalActions(), ['runs.create', 'runs.evidence']);
-  assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard', 'sessions.persistent.rounds', 'sessions.persistent.timeline', 'sessions.persistent.topic.create'], '壳能力包含设备投影、项目注册表、端口目录、串口配置与明确的 SSH 只读能力；旧 11 个 RETIRED 入口已删除');
+  assert.deepEqual(dispatcher.shellActions(), ['shell.ports', 'devices.list', 'devices.state', 'projects.list', 'projects.create', 'projects.delete', 'projects.rename', 'serial.configure', 'shell.ssh.profiles', 'shell.ssh.guard', 'sessions.persistent.rounds', 'sessions.persistent.timeline', 'sessions.persistent.topic.create', 'shell.debug.takeover'], '壳能力包含设备投影、项目注册表、端口目录、串口配置与明确的 SSH 只读能力；旧 11 个 RETIRED 入口已删除');
 
   const viaPublic = await call('devices.list', {});
   assert.equal(viaPublic.ok, false);

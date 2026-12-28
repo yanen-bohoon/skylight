@@ -2065,6 +2065,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       occupancy: observation.occupancy,
       agent: observation.agent,
       owner: observation.owner,
+      takeover: observation.takeover,
     };
   }
 
@@ -2078,6 +2079,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       cpu: observation.cpu?.state ?? null,
       cpuStale: observation.cpu?.stale === true,
       generation: observation.generation,
+      takeover: observation.takeover?.active === true ? observation.takeover.generation : null,
     });
   }
 
@@ -2139,6 +2141,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       cores: coresOf(record),
       onClose: record.onClose,
       owner: { ...record.owner },
+      takeover: takeoverObservationOf(record),
     };
   }
 
@@ -4235,6 +4238,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       },
       evidence,
       owner: identityOf(ctx),
+      // PR-B：前端人工主动接管。仅 root+shell 可写；与本会话 sessionId+generation 绑定，
+      // 不替换原 owner（Agent 归属仍用于审计/观测），控制权由 takeover 表达。
+      takeover: null,
       onClose: params.onClose ?? 'leave',
       lastCores: {
         0: {
@@ -6319,6 +6325,303 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
   }
 
+  /* ───────────────────────── PR-B：前端人工主动接管（仅壳专用入口） ───────────────────────── */
+
+  /**
+   * `shell.debug.takeover` 的处理器（root token + 已验证 shell 身份，actor=human）。
+   *
+   * 这是明窗对**已由 Agent 打开的调试会话**做人工暂停/恢复/断开/交还的唯一入口：
+   * - 只做 acquire / release / halt / resume / close 五个 op，不提供新建/重连/步进/断点/
+   *   寄存器/内存/复位/烧录/实验等入口；
+   * - 每次请求绑定 sessionId + generation，会话关闭或代次变化立即 stale_session，旧接管失效；
+   * - 复用 DebugSession 单在途、权限与清理路径；不实现第二条硬件执行路径；
+   * - 不停止/取消 Agent 任务；关窗或切换会话不改变会话/CPU 状态（本方法只由显式用户动作触发）。
+   */
+  async function shellTakeover({ ctx, params } = {}) {
+    const source = isPlainObject(params) ? params : {};
+    const identity = isPlainObject(ctx?.identity) ? ctx.identity : {};
+    if (identity.actor !== 'human' || identity.kind !== 'shell' || ctx?.capabilities?.humanTerminalInput !== true) {
+      return debugEnvelopeError('permission_denied', '仅本机壳身份可主动接管', {
+        stage: 'authorize', executed: false,
+        details: { reason: 'human-shell-required' },
+      });
+    }
+    const op = textOf(source.op);
+    if (op === null || !['acquire', 'release', 'halt', 'resume', 'close'].includes(op)) {
+      return debugEnvelopeError('invalid_argument', '接管动作必须是 acquire / release / halt / resume / close', {
+        stage: 'validate', executed: false, details: { reason: 'takeover-op-invalid' },
+      });
+    }
+    const requestId = textOf(source.requestId);
+    if (requestId === null) {
+      return debugEnvelopeError('invalid_argument', '接管动作必须提供 requestId', {
+        stage: 'validate', executed: false, details: { reason: 'request-id-required' },
+      });
+    }
+    const scoped = scopeOf(ctx, source);
+    if (scoped.failure !== undefined) return scoped.failure;
+    const scope = scoped.scope;
+    const auditCtx = { ...ctx, scope };
+
+    const sessionId = textOf(source.sessionId);
+    const generation = Number.isInteger(source.generation) ? source.generation : null;
+    if (sessionId === null || generation === null || generation < 1) {
+      return debugEnvelopeError('invalid_argument', '接管必须绑定 sessionId 与 generation', {
+        stage: 'validate', executed: false, details: { reason: 'takeover-binding-required' },
+      });
+    }
+    let record = sessions.get(sessionId) ?? null;
+    if (record === null) {
+      record = [...sessions.values()].find((candidate) => (
+        candidate.workspaceDevSessionId === sessionId || candidate.devSessionId === sessionId
+      )) ?? null;
+    }
+    if (record === null) {
+      recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'stale_session', {
+        sessionId, deviceId: null, reason: 'takeover-stale', stage: 'validate', requestId,
+      });
+      return debugEnvelopeError('stale_session', '调试会话已结束或不存在，请刷新后重新确认', {
+        stage: 'validate', executed: false,
+        details: { reason: 'takeover-stale', sessionId, generation },
+      });
+    }
+    if (record.projectKey !== scope.projectKey) {
+      return debugEnvelopeError('permission_denied', '调试会话不属于当前项目', {
+        stage: 'authorize', executed: false,
+        details: { reason: 'session-project-mismatch', sessionId },
+      });
+    }
+    if (record.generation !== generation) {
+      recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'stale_session', {
+        sessionId: record.session.sessionId, deviceId: record.deviceId, reason: 'takeover-stale',
+        stage: 'validate', requestId,
+      });
+      return debugEnvelopeError('stale_session', '代次已变化，请重新确认接管', {
+        stage: 'validate', executed: false,
+        details: { reason: 'takeover-stale', sessionId, generation, currentGeneration: record.generation },
+      });
+    }
+    if (record.session.state !== 'open') {
+      return debugEnvelopeError('stale_session', '调试会话已结束', {
+        stage: 'validate', executed: false,
+        details: { reason: 'session-closed', sessionId, generation },
+      });
+    }
+    const registryProblem = registryIdentityProblem(record);
+    if (registryProblem !== null) {
+      return debugEnvelopeError('stale_session', '调试通道身份或代次已变化，请刷新后重新确认', {
+        stage: 'validate', executed: false,
+        details: { reason: registryProblem, sessionId, generation },
+      });
+    }
+    // 旧接管若与当前代次不匹配，直接失效；不沿用旧授权。
+    if (record.takeover !== null && activeTakeoverOf(record) === null) record.takeover = null;
+
+    const targetKey = `device:${record.deviceId}:session:${record.session.sessionId}:gen:${record.generation}:human-takeover:${op}`;
+    const baseParams = { op, sessionId: record.session.sessionId, generation: record.generation };
+    const idempotency = {
+      ctx: auditCtx, projectKey: scope.projectKey, targetKey, requestId, params: baseParams,
+    };
+    const requireTakeover = () => {
+      if (activeTakeoverOf(record) !== null) return null;
+      return debugEnvelopeError('permission_denied', '请先主动接管该调试会话', {
+        stage: 'authorize', executed: false,
+        details: { reason: 'takeover-required', sessionId: record.session.sessionId, generation: record.generation },
+      });
+    };
+    const controlTargetProblem = () => {
+      if (!active) return disabledFailure();
+      const closing = closingProblem(record);
+      if (closing !== null) return closing;
+      const link = linkEvidenceOf(record);
+      if (link?.state === 'offline') {
+        return debugEnvelopeError('disconnected', '链路离线，CPU 控制不可用', {
+          stage: 'preflight', executed: false, retryable: true,
+          details: { reason: 'link-offline', sessionId: record.session.sessionId, generation: record.generation },
+        });
+      }
+      if (record.lastCores?.[0]?.stale === true) {
+        return debugEnvelopeError('busy', 'CPU 状态陈旧，请等待状态刷新', {
+          stage: 'preflight', executed: false, retryable: true,
+          details: { reason: 'state-stale', sessionId: record.session.sessionId, generation: record.generation },
+        });
+      }
+      return null;
+    };
+    const takeoverEnvelope = (value) => ({
+      ...value,
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      takeover: takeoverObservationOf(record),
+      observation: debugSessionObservationOf(record),
+      source: 'real',
+      simulated: false,
+    });
+
+    if (op === 'acquire') {
+      if (record.closing === true || record.session.state === 'closing') {
+        return debugEnvelopeError('stale_session', '会话正在关闭，不能接管', {
+          stage: 'validate', executed: false,
+          details: { reason: 'session-closing', sessionId: record.session.sessionId, generation: record.generation },
+        });
+      }
+      return idempotent({
+        ...idempotency,
+        action: DEBUG_TOOL_ACTIONS.debug_session,
+        run: async () => {
+          if (activeTakeoverOf(record) === null) {
+            record.takeover = Object.freeze({
+              active: true,
+              actor: 'human',
+              kind: 'shell',
+              sessionId: record.session.sessionId,
+              generation: record.generation,
+              acquiredAt: now(),
+            });
+          }
+          recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
+            sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+            reason: 'takeover-acquire', stage: 'complete', requestId,
+          });
+          mark(record, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', textOf(ctx?.operationId), { reason: 'takeover-acquire' });
+          syncDebugStateEvent(record, { cause: 'takeover' });
+          return debugEnvelopeOk(takeoverEnvelope({
+            action: 'acquire',
+            operationId: textOf(ctx?.operationId),
+            takeoverActive: true,
+            acquiredAt: record.takeover?.acquiredAt ?? null,
+            observedAt: now(),
+          }));
+        },
+      });
+    }
+
+    if (op === 'release') {
+      return idempotent({
+        ...idempotency,
+        action: DEBUG_TOOL_ACTIONS.debug_session,
+        run: async () => {
+          const required = requireTakeover();
+          if (required !== null) return required;
+          record.takeover = null;
+          recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
+            sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+            reason: 'takeover-release', stage: 'complete', requestId,
+          });
+          mark(record, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', textOf(ctx?.operationId), { reason: 'takeover-release' });
+          syncDebugStateEvent(record, { cause: 'takeover' });
+          return debugEnvelopeOk(takeoverEnvelope({
+            action: 'release',
+            operationId: textOf(ctx?.operationId),
+            takeoverActive: false,
+            observedAt: now(),
+          }));
+        },
+      });
+    }
+
+    if (op === 'halt' || op === 'resume') {
+      const required = requireTakeover();
+      if (required !== null) return required;
+      const targetProblem = controlTargetProblem();
+      if (targetProblem !== null) return targetProblem;
+      return idempotent({
+        ...idempotency,
+        action: DEBUG_TOOL_ACTIONS.debug_control,
+        run: async () => {
+          if (op === 'halt') {
+            const reply = await executeCancellable(record, {
+              method: 'halt', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
+            }, ctx);
+            if (reply?.ok !== true) return mapFailure(reply, { stage: 'halt', executed: true });
+            const before = typeof reply.value?.before === 'string' && reply.value.before !== ''
+              ? reply.value.before
+              : (record.lastCores?.[0]?.state ?? 'unknown');
+            if (reply.value?.changed === true) {
+              recordStop(record, nextStop('manual_halt', 'manual', 0, {
+                before, after: 'halted', haltedByUs: true,
+              }), { reason: 'manual_halt' });
+            }
+            updateCore(record, 0, 'halted');
+            recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+              sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+              stopId: record.stop?.stopId ?? null, core: 0, reason: 'halt', stage: 'complete', requestId,
+            });
+            mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
+            return debugEnvelopeOk(takeoverEnvelope({
+              action: 'halt', operationId: textOf(ctx?.operationId), core: 0,
+              changed: reply.value?.changed === true,
+              alreadyHalted: reply.value?.alreadyHalted === true,
+              before, after: 'halted', stopId: record.stop?.stopId ?? null,
+              observedAt: now(),
+            }));
+          }
+          const before = record.lastCores?.[0]?.state ?? 'unknown';
+          const reply = await executeCancellable(record, {
+            method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
+          }, ctx);
+          if (reply?.ok !== true) return mapFailure(reply, { stage: 'resume', executed: true });
+          if (reply.value?.state === 'halted') {
+            const pc = reply.value?.pc ?? record.lastPc ?? null;
+            const hit = haltReasonFor(record, pc);
+            const stop = nextStop(hit.reason, 'hardware', 0, { before, after: 'halted', haltedByUs: false });
+            recordStop(record, stop, { reason: hit.reason, source: 'resume', pc, ...hit });
+            updateCore(record, 0, 'halted');
+            record.lastPc = pc;
+            recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control,
+              hit.reason === 'halted' ? 'failed' : 'succeeded',
+              hit.reason === 'halted' ? 'state_unknown' : null, {
+                sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+                stopId: stop.stopId, core: 0, reason: 'resume-halted', stage: 'verify_resume', requestId,
+              });
+            mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
+            if (hit.reason === 'halted') {
+              return debugEnvelopeError('state_unknown', 'resume 后目标 halted，原因未知', {
+                stage: 'verify_resume', executed: true, reference: stop.stopId,
+                details: { reason: 'halted-unknown', before, pc },
+                action: 'resume', changed: true, after: 'halted', stopId: stop.stopId,
+                source: 'real', simulated: false,
+              });
+            }
+            return debugEnvelopeOk(takeoverEnvelope({
+              action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
+              changed: reply.value?.changed === true,
+              alreadyRunning: false,
+              after: 'halted', stopId: stop.stopId,
+              hit, warning: 'resume-halted-by-debug-event',
+              observedAt: now(),
+            }));
+          }
+          updateCore(record, 0, 'running');
+          if (record.stop?.cores?.[0] !== undefined) record.stop.cores[0].after = 'running';
+          mark(record, 'debug.control.resume', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
+          recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
+            sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+            stopId: record.stop?.stopId ?? null, core: 0, reason: 'resume', stage: 'complete', requestId,
+          });
+          return debugEnvelopeOk(takeoverEnvelope({
+            action: 'resume', operationId: textOf(ctx?.operationId), core: 0,
+            changed: reply.value?.changed === true,
+            alreadyRunning: reply.value?.alreadyRunning === true,
+            after: 'running', stopId: record.stop?.stopId ?? null,
+            observedAt: now(),
+          }));
+        },
+      });
+    }
+
+    // op === 'close'：必须已人工接管；沿用调试服务同一清理路径（人工暂停保持 manual_halt）。
+    const required = requireTakeover();
+    if (required !== null) return required;
+    return idempotent({
+      ...idempotency,
+      action: DEBUG_TOOL_ACTIONS.debug_session,
+      run: async () => actionClose(auditCtx, {
+        action: 'close', devSessionId: record.session.sessionId, generation: record.generation, reason: 'human-takeover',
+      }, scope),
+    });
+  }
+
   function parseControlTarget(params, scope, { action, verb } = {}) {
     const problem = controlProblemOf(params);
     if (problem !== null) return { failure: problem };
@@ -7632,6 +7935,55 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return record?.deviceId ?? null;
   }
 
+  /**
+   * PR-B：人工接管期间拒绝 Agent 的控制类调试请求（只读查询继续）。
+   * 目标会话由参数/计划/实验/追踪身份解析；接管与 sessionId+generation 绑定。
+   */
+  function takeoverTargetRecord(scope, toolName, source) {
+    let id = textOf(source?.devSessionId);
+    if (id === null && toolName === 'debug_experiment') {
+      const experiment = textOf(source.experimentId) === null ? null : experiments.get(textOf(source.experimentId));
+      const plan = textOf(source.planId) === null ? null : plans.get(textOf(source.planId));
+      id = experiment?.sessionId ?? plan?.normalized?.sessionId ?? null;
+    }
+    if (id === null && toolName === 'debug_trace') {
+      const trace = textOf(source.traceId) === null ? null : traces.get(textOf(source.traceId));
+      id = trace?.sessionId ?? null;
+    }
+    if (id === null) return null;
+    const record = sessions.get(id)
+      ?? [...sessions.values()].find((candidate) => candidate.workspaceDevSessionId === id || candidate.devSessionId === id)
+      ?? null;
+    if (record === null || record.projectKey !== scope.projectKey) return null;
+    return record;
+  }
+
+  function agentTakeoverRejection(ctx, toolName, verb, source, scope) {
+    const mutating = (toolName === 'debug_control' && verb !== 'plan')
+      || (toolName === 'debug_trace' && (verb === 'start' || verb === 'stop'))
+      || (toolName === 'debug_experiment' && (verb === 'start' || verb === 'cancel'))
+      || (toolName === 'debug_session' && verb === 'close');
+    if (!mutating) return null;
+    const record = takeoverTargetRecord(scope, toolName, source);
+    if (record === null) return null;
+    const takeover = activeTakeoverOf(record);
+    if (takeover === null) return null;
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS[toolName], 'blocked', 'busy', {
+      sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
+      reason: 'session-taken-over', stage: 'authorize', requestId: textOf(source?.requestId),
+    });
+    return debugEnvelopeError('busy', '调试会话已由人工接管，Agent 控制请求已拒绝', {
+      stage: 'authorize', executed: false, retryable: false,
+      details: {
+        reason: 'session-taken-over',
+        sessionId: record.session.sessionId,
+        generation: record.generation,
+        takeover: takeoverObservationOf(record),
+      },
+      next: 'wait for the human operator to return control',
+    });
+  }
+
   async function command({ ctx, action, params } = {}) {
     const source = isPlainObject(params) ? params : {};
     const toolEntry = Object.entries(DEBUG_TOOL_ACTIONS).find(([, value]) => value === action) ?? null;
@@ -7652,6 +8004,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       return scoped.failure;
     }
     pruneHistory();
+    const takeoverRejection = agentTakeoverRejection(ctx, toolName, verb, source, scoped.scope);
+    if (takeoverRejection !== null) return takeoverRejection;
     try {
       switch (toolName) {
         case 'debug_session':
@@ -8167,6 +8521,31 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   /**
+   * PR-B：当前有效的本机人工接管。绑定 sessionId + generation；会话关闭/代次变化后旧接管
+   * 自动视为失效，调用方必须重新确认（stale_session），不沿用旧授权。
+   */
+  function activeTakeoverOf(record) {
+    const takeover = record?.takeover;
+    if (!isPlainObject(takeover) || takeover.active !== true) return null;
+    if (takeover.sessionId !== record.session?.sessionId || takeover.generation !== record.generation) return null;
+    return takeover;
+  }
+
+  /** 观测/事件投影中的接管摘要（不含进程内私有字段）。 */
+  function takeoverObservationOf(record) {
+    const takeover = activeTakeoverOf(record);
+    if (takeover === null) return null;
+    return Object.freeze({
+      active: true,
+      actor: 'human',
+      kind: 'shell',
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      acquiredAt: Number.isFinite(takeover.acquiredAt) ? takeover.acquiredAt : null,
+    });
+  }
+
+  /**
    * 只读观测投影：把调试会话的内部状态压成可序列化摘要，供 sessions.list / /events
    * sessions.reset 与后续只读「列出调试会话」入口共用同一份数据源。
    *
@@ -8235,6 +8614,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       occupancy,
       agent,
       owner: Object.freeze({ ...record.owner }),
+      takeover: takeoverObservationOf(record),
       openedAt: Number.isFinite(record.openedAt) ? record.openedAt : null,
       observedAt: Number.isFinite(record.observedAt) ? record.observedAt : null,
     });
@@ -8491,7 +8871,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   if (persistentStore !== null && serial !== null && typeof serial?.setDebugObservationSource === 'function') {
     serial.setDebugObservationSource({ listSessionObservations });
   }
-  return Object.freeze({ command, feedbackFor, operationsFor, listSessionObservations, setEvents, stats, dispose, deviceClaims: claimStore });
+  return Object.freeze({
+    command, feedbackFor, operationsFor, listSessionObservations, shellTakeover,
+    setEvents, stats, dispose, deviceClaims: claimStore,
+  });
 }
 
 /** 供测试直接验证样本口径（A6 的纯计算部分）。 */
