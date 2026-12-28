@@ -252,6 +252,19 @@ test('SWD flash：真实 CMSIS-DAP 参数、flash write_image/verify_image、本
   assert.equal(result.stdout.includes('program_esp'), false);
   assert.equal(result.stderr.includes('esp32s3'), false, 'SWD 不伪装成 ESP32-S3 JTAG');
   assert.equal(result.stderr.includes('board/esp32s3-builtin.cfg'), false);
+  assert.match(result.stderr, /cmd dap info/);
+  assert.match(result.stderr, /cmd read_memory 0xe0042000 32 1/);
+  assert.equal(fixture.created[0].diagnostics().evidence.dapInfo.recognized, true);
+  assert.equal(fixture.created[0].diagnostics().evidence.dapInfo.apId, '0x24770011');
+  assert.deepEqual(fixture.created[0].diagnostics().evidence.chipIdentity, {
+    source: 'memory-register',
+    register: '0xe0042000',
+    width: 32,
+    mask: '0xfff',
+    rawValue: '0x10036413',
+    deviceId: '0x413',
+    chip: 'stm32f4x',
+  });
   assert.equal(JSON.stringify(result).includes('firmware-swd.bin'), false, '结果不得带宿主固件路径');
   assert.equal(JSON.stringify(result).includes('skylight-flash-'), false, '结果不得带临时快照路径');
 
@@ -393,6 +406,15 @@ test('SWD probe/erase/reset：真实目标的识别字段、授权、输出与�
   assert.equal(probed.targetState, 'running');
   assert.equal(probed.dpidr, '0x2ba01477');
   assert.equal(probed.swdTransport, 'swd');
+  assert.deepEqual(probed.chipIdentity, {
+    source: 'memory-register',
+    register: '0xe0042000',
+    width: 32,
+    mask: '0xfff',
+    rawValue: '0x10036413',
+    deviceId: '0x413',
+    chip: 'stm32f4x',
+  });
   assert.equal(probed.cpu0Examined, true);
   assert.equal(probed.dualCoreClaim, false);
   assert.equal(probed.toolVersion, 'v0.12.0-esp32-20240318');
@@ -406,6 +428,7 @@ test('SWD probe/erase/reset：真实目标的识别字段、授权、输出与�
   assert.match(probed.stderr, /SWD DPIDR 0x2ba01477/);
   assert.match(probed.stderr, /cmd transport select/);
   assert.match(probed.stderr, /cmd dap info/);
+  assert.match(probed.stderr, /cmd read_memory 0xe0042000 32 1/);
   assert.equal(probed.stderr.includes('esp32s3'), false);
   assert.equal(probeFixture.created[0].stats().processes, 0);
 
@@ -507,6 +530,11 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
     interfaceConfig: 'interface/cmsis-dap-custom.cfg',
     targetConfig: 'target/custom.cfg',
     targetName: 'custom.cpu',
+    chipIdentity: {
+      register: '0xE0042000',
+      mask: '0xfff',
+      ids: { '0x413': 'custom' },
+    },
     env: {
       FAKE_SWD_EXPECT_INTERFACE: 'interface/cmsis-dap-custom.cfg',
       FAKE_SWD_EXPECT_TARGET: 'target/custom.cfg',
@@ -544,6 +572,11 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
     targetConfig: 'target/custom.cfg',
     targetName: 'custom.cpu',
     targetChip: 'customchip',
+    chipIdentity: {
+      register: '0xe0042000',
+      mask: '0xfff',
+      ids: { '0x413': 'customchip' },
+    },
     env: {
       FAKE_SWD_EXPECT_INTERFACE: 'interface/cmsis-dap-custom.cfg',
       FAKE_SWD_EXPECT_TARGET: 'target/custom.cfg',
@@ -564,6 +597,128 @@ test('SWD 配置可选：自定义 CMSIS-DAP 接口/目标配置/目标名/芯�
   assert.match(flashed.stderr, /cmd flash write_image erase "<firmware>" 0x8000000 bin/);
   assert.match(flashed.stdout, /verified \d+ bytes from file <firmware>/);
   assert.equal(flashFixture.created[0].stats().processes, 0);
+
+  const unconfiguredFixture = swdFixtureBackend({
+    mode: 'normal',
+    interfaceConfig: 'interface/cmsis-dap-custom.cfg',
+    targetConfig: 'target/custom.cfg',
+    targetName: 'custom.cpu',
+    targetChip: 'customchip',
+    env: {
+      FAKE_SWD_EXPECT_INTERFACE: 'interface/cmsis-dap-custom.cfg',
+      FAKE_SWD_EXPECT_TARGET: 'target/custom.cfg',
+      FAKE_SWD_TARGET_NAME: 'custom.cpu',
+    },
+  });
+  const unconfigured = await unconfiguredFixture.backend.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x08000000',
+    expectedChip: 'customchip',
+    timeoutMs: 3000,
+  }, { beforeHardware: allowHardware() });
+  assert.equal(unconfigured.ok, false);
+  assert.equal(unconfigured.error.code, 'device/unverified');
+  assert.equal(unconfigured.error.details.reason, 'chip-identity-unconfigured');
+  assert.equal(unconfigured.executed, false);
+  assert.equal(unconfigured.outcome, 'not-executed');
+  assert.equal(unconfigured.device, 'unverified');
+  assert.equal(/cmd flash/.test(unconfigured.stderr ?? ''), false);
+  assert.equal(/cmd read_memory/.test(unconfigured.stderr ?? ''), false, '无硬件识别描述时不得猜读或自证');
+  assert.equal(unconfiguredFixture.created[0].stats().processes, 0);
+});
+
+test('SWD 独立硬件识别：同探针/通用 DPIDR、配置仍为 stm32f4x 但实际器件不同，在写擦复位前拒绝', async () => {
+  const actions = [
+    { action: 'probe', expectedChip: 'stm32f4x' },
+    { action: 'flash', firmwarePath: FIRMWARE_PATH, offset: '0x08000000', expectedChip: 'stm32f4x' },
+    { action: 'erase', offset: '0x08000000', size: '0x1000', expectedChip: 'stm32f4x' },
+    { action: 'reset', expectedChip: 'stm32f4x' },
+  ];
+  for (const request of actions) {
+    const fixture = swdFixtureBackend({ mode: 'chip-id-mismatch' });
+    const result = await fixture.backend.execute({
+      ...request,
+      timeoutMs: 3000,
+    }, { beforeHardware: allowHardware() });
+    assert.equal(result.ok, false, request.action);
+    assert.equal(result.backend, 'openocd', request.action);
+    assert.equal(result.transport, 'swd', request.action);
+    assert.equal(result.error.code, 'device/target-absent', request.action);
+    assert.equal(result.error.details.reason, 'chip-identity-mismatch', request.action);
+    assert.equal(result.error.details.expectedChip, 'stm32f4x', request.action);
+    assert.equal(result.error.details.observedDeviceId, '0x410', request.action);
+    assert.equal(result.error.details.rawIdcode, '0x10036410', request.action);
+    assert.equal(result.error.details.source, 'memory-register', request.action);
+    assert.equal(result.error.details.register, '0xe0042000', request.action);
+    assert.equal(result.error.details.expectedDeviceIds.includes('0x413'), true, request.action);
+    assert.equal(result.executed, false, request.action);
+    assert.equal(result.outcome, 'not-executed', request.action);
+    assert.equal(result.verification, 'skipped', request.action);
+    assert.equal(result.device, 'unverified', request.action);
+    assert.deepEqual(result.retry, { auto: false }, request.action);
+    assert.equal(result.cleanup.ok, true, request.action);
+    assert.match(result.stderr, /CMSIS-DAP: Serial# = SN-SWD-0001/);
+    assert.match(result.stderr, /SWD DPIDR 0x2ba01477/);
+    assert.match(result.stderr, /cmd read_memory 0xe0042000 32 1/);
+    assert.equal(/cmd flash write_image|cmd flash verify_image|cmd flash erase_address|cmd reset/.test(result.stderr ?? ''), false, `${request.action}: 实际器件不符不得写擦或复位`);
+    assert.equal(fixture.factoryOptions[0].profile, DEBUG_OPENOCD_PROFILE_SWD);
+    assert.equal(fixture.factoryOptions[0].targetChip, 'stm32f4x');
+    assert.equal(fixture.created[0].stats().processes, 0, request.action);
+  }
+
+  const zeroFixture = swdFixtureBackend({ mode: 'chip-id-zero' });
+  const zero = await zeroFixture.backend.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x08000000',
+    expectedChip: 'stm32f4x',
+    timeoutMs: 3000,
+  }, { beforeHardware: allowHardware() });
+  assert.equal(zero.ok, false);
+  assert.equal(zero.error.code, 'device/target-absent');
+  assert.equal(zero.error.details.reason, 'chip-identity-mismatch');
+  assert.equal(zero.error.details.observedDeviceId, '0x0');
+  assert.equal(zero.error.details.rawIdcode, '0x00000000');
+  assert.equal(zero.executed, false);
+  assert.equal(zero.outcome, 'not-executed');
+  assert.equal(/cmd flash write_image|cmd flash verify_image|cmd flash erase_address|cmd reset/.test(zero.stderr ?? ''), false);
+  assert.equal(zeroFixture.created[0].stats().processes, 0);
+});
+
+test('SWD 硬件识别证据不足：读失败/空回包/畸形/dap 无可识别证据均保持零写擦', async () => {
+  const cases = [
+    ['chip-id-read-fail', 'chip-identity-read-failed'],
+    ['chip-id-missing', 'chip-identity-missing'],
+    ['chip-id-malformed', 'chip-identity-malformed'],
+    ['dap-empty', 'swd-dap-info-unrecognized'],
+  ];
+  for (const [mode, expectedReason] of cases) {
+    const fixture = swdFixtureBackend({ mode });
+    const result = await fixture.backend.execute({
+      action: 'flash',
+      firmwarePath: FIRMWARE_PATH,
+      offset: '0x08000000',
+      expectedChip: 'stm32f4x',
+      timeoutMs: 3000,
+    }, { beforeHardware: allowHardware() });
+    assert.equal(result.ok, false, mode);
+    assert.equal(result.error.code, 'device/unverified', mode);
+    assert.equal(result.error.details.reason, expectedReason, `${mode}: ${JSON.stringify(result.error)}`);
+    assert.equal(result.executed, false, mode);
+    assert.equal(result.outcome, 'not-executed', mode);
+    assert.equal(result.verification, 'skipped', mode);
+    assert.equal(result.device, 'unverified', mode);
+    assert.deepEqual(result.retry, { auto: false }, mode);
+    assert.equal(result.cleanup.ok, true, mode);
+    assert.equal(/cmd flash write_image|cmd flash verify_image|cmd flash erase_address|cmd reset/.test(result.stderr ?? ''), false, `${mode}: 证据不足不得写擦或复位`);
+    if (mode === 'dap-empty') {
+      assert.equal(/cmd read_memory/.test(result.stderr ?? ''), false, mode);
+    } else {
+      assert.match(result.stderr, /cmd read_memory 0xe0042000 32 1/, mode);
+    }
+    assert.equal(fixture.created[0].stats().processes, 0, mode);
+  }
 });
 
 test('SWD 绑定：缺序列号/冲突绑定零适配器；目标与预期不符在 open 后零命令拒绝', async () => {

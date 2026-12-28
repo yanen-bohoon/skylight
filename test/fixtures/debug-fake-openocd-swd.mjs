@@ -12,7 +12,8 @@
  * 用于验证配置可实际选择而不是写死 ESP32-S3 JTAG。
  *
  * 模式：normal / wrong-transport / no-serial / no-dpidr / serial-mismatch /
- * target-missing / target-multi / target-duplicate / dap-fail /
+ * target-missing / target-multi / target-duplicate / dap-fail / dap-empty /
+ * chip-id-mismatch / chip-id-read-fail / chip-id-missing / chip-id-malformed / chip-id-zero /
  * flash-error / flash-verify-fail / flash-verify-missing / flash-verify-wrong-count /
  * flash-hang / flash-noisy / flash-stale-verify / erase-error / reset-fail /
  * no-shutdown / bind-fail
@@ -26,6 +27,7 @@ const serial = process.env.FAKE_SWD_LOG_SERIAL ?? 'SN-SWD-0001';
 const expectedInterface = process.env.FAKE_SWD_EXPECT_INTERFACE ?? 'interface/cmsis-dap.cfg';
 const expectedTarget = process.env.FAKE_SWD_EXPECT_TARGET ?? 'target/stm32f4x.cfg';
 const targetName = process.env.FAKE_SWD_TARGET_NAME ?? 'stm32f4x.cpu';
+const chipIdcode = process.env.FAKE_SWD_CHIP_IDCODE ?? '0x10036413';
 const FRAME = '\x1a';
 const say = (line) => process.stderr.write(`${line}\n`);
 
@@ -237,7 +239,26 @@ async function executeCommand(inner) {
   if (inner === 'dap info') {
     if (currentTarget === null) return { ok: false, error: 'no target selected for dap info' };
     if (mode === 'dap-fail') return { ok: false, error: 'dap info failed (fake SWD)' };
+    if (mode === 'dap-empty') return { ok: true, value: '' };
     return { ok: true, value: 'AP ID register 0x24770011\n    Type is MEM-AP AHB3\nMEM-AP BASE 0xe00ff003' };
+  }
+  if (inner.startsWith('read_memory ')) {
+    if (currentTarget === null) return { ok: false, error: 'no target selected for read_memory' };
+    const match = /^read_memory (0x[0-9a-fA-F]+) 32 1$/.exec(inner);
+    if (match === null) return { ok: false, error: 'invalid read_memory arguments' };
+    if (Number.parseInt(match[1].slice(2), 16) >>> 0 !== 0xE0042000) {
+      return { ok: false, error: `unexpected read_memory address ${match[1]}` };
+    }
+    if (mode === 'chip-id-read-fail') {
+      return { ok: false, error: 'Failed to read memory at 0xe0042000 (fake SWD)' };
+    }
+    if (mode === 'chip-id-missing') return { ok: true, value: '' };
+    if (mode === 'chip-id-malformed') return { ok: true, value: 'not-a-hex-word' };
+    if (mode === 'chip-id-zero') return { ok: true, value: '0x00000000' };
+    if (mode === 'chip-id-mismatch') {
+      return { ok: true, value: process.env.FAKE_SWD_CHIP_IDCODE ?? '0x10036410' };
+    }
+    return { ok: true, value: chipIdcode };
   }
   if (inner === 'targets') {
     const state = halted ? 'halted' : 'running';

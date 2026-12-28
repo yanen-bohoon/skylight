@@ -32,6 +32,7 @@ const SCOPE = Object.freeze({ level: 'project', projectKey: 'proj-openocd-flash'
 const ELF_BUFFER = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 const ESP_SERIAL = 'CC:68:C7:8D:B4:0C';
 const ESP_PROFILE = 'esp32-jtag';
+const SWD_SERIAL = 'SN-SWD-0001';
 
 const createdAdapters = new Set();
 after(async () => {
@@ -160,10 +161,43 @@ function inputOfClose(adapter) {
   return { openCalls: adapter.openCalls, commands: adapter.commands };
 }
 
-function scriptedBackend({ expectedSerial = ESP_SERIAL, adapterOptions = null, fs = createFileSystem(), ...overrides } = {}) {
+function swdOpenValue(overrides = {}) {
+  return {
+    probeSerial: SWD_SERIAL,
+    mac: SWD_SERIAL,
+    target: 'stm32f4x.cpu',
+    targets: ['stm32f4x.cpu'],
+    chip: 'stm32f4x',
+    deviceId: `stm32f4x:${SWD_SERIAL}`,
+    identity: {
+      source: 'memory-register',
+      register: '0xe0042000',
+      width: 32,
+      mask: '0xfff',
+      rawValue: '0x10036413',
+      deviceId: '0x413',
+      chip: 'stm32f4x',
+    },
+    dpidr: '0x2ba01477',
+    swdTransport: 'swd',
+    toolVersion: 'v0.12.0-esp32-20240318',
+    endpointLocator: `swd://${SWD_SERIAL}`,
+    cpu0Examined: true,
+    dualCoreClaim: false,
+    ...overrides,
+  };
+}
+
+function scriptedBackend({
+  expectedSerial = ESP_SERIAL,
+  adapterOptions = null,
+  fs = createFileSystem(),
+  profile = ESP_PROFILE,
+  ...overrides
+} = {}) {
   const adapters = [];
   const backend = createOpenOcdFlashBackend({
-    profile: ESP_PROFILE,
+    profile,
     expectedSerial,
     fileSystem: fs,
     adapterFactory: (options) => {
@@ -690,6 +724,141 @@ test('目标绑定：请求 expectedChip 与 open 实际芯片不符，在写/�
     assert.equal(adapters[0].closeCalls, 1, request.action);
     assert.equal(result.cleanup.ok, true, request.action);
   }
+});
+
+test('SWD 后端独立复核硬件识别证据：不信配置芯片字段/标签，同配置不同器件与证据不足均零命令拒绝', async () => {
+  const cases = [
+    {
+      name: 'same config but forged label without raw identity',
+      openValue: swdOpenValue({ identity: undefined }),
+      code: 'device/unverified',
+      reason: 'chip-identity-missing',
+    },
+    {
+      name: 'same config stm32f4x but actual hardware device id differs',
+      openValue: swdOpenValue({
+        identity: {
+          source: 'memory-register',
+          register: '0xe0042000',
+          width: 32,
+          mask: '0xfff',
+          rawValue: '0x10036410',
+          deviceId: '0x410',
+          chip: 'stm32f4x',
+        },
+      }),
+      code: 'device/target-absent',
+      reason: 'chip-identity-mismatch',
+      observedDeviceId: '0x410',
+      rawIdcode: '0x10036410',
+    },
+    {
+      name: 'hardware raw identity differs but chip label stays stm32f4x',
+      openValue: swdOpenValue({
+        identity: {
+          source: 'memory-register',
+          register: '0xe0042000',
+          width: 32,
+          mask: '0xfff',
+          rawValue: '0x10000000',
+          deviceId: '0x0',
+          chip: 'stm32f4x',
+        },
+      }),
+      code: 'device/target-absent',
+      reason: 'chip-identity-mismatch',
+      observedDeviceId: '0x0',
+      rawIdcode: '0x10000000',
+    },
+    {
+      name: 'raw identity is malformed',
+      openValue: swdOpenValue({
+        identity: {
+          source: 'memory-register',
+          register: '0xe0042000',
+          width: 32,
+          mask: '0xfff',
+          rawValue: 'not-a-word',
+          deviceId: '0x413',
+          chip: 'stm32f4x',
+        },
+      }),
+      code: 'device/unverified',
+      reason: 'chip-identity-malformed',
+    },
+    {
+      name: 'identity register differs from bound descriptor',
+      openValue: swdOpenValue({
+        identity: {
+          source: 'memory-register',
+          register: '0xe0042004',
+          width: 32,
+          mask: '0xfff',
+          rawValue: '0x10036413',
+          deviceId: '0x413',
+          chip: 'stm32f4x',
+        },
+      }),
+      code: 'device/unverified',
+      reason: 'chip-identity-register-mismatch',
+    },
+    {
+      name: 'chip label contradicts hardware device id',
+      openValue: swdOpenValue({ chip: 'esp32s3' }),
+      code: 'device/unverified',
+      reason: 'chip-identity-label-mismatch',
+    },
+  ];
+  for (const entry of cases) {
+    const { backend, adapters } = scriptedBackend({
+      profile: 'swd',
+      expectedSerial: SWD_SERIAL,
+      adapterOptions: { open: { ok: true, value: entry.openValue } },
+    });
+    const result = await backend.execute({
+      action: 'erase',
+      offset: '0x08000000',
+      size: '0x1000',
+      timeoutMs: 1000,
+    }, { beforeHardware: allowHardware() });
+    assert.equal(result.ok, false, entry.name);
+    assert.equal(result.backend, 'openocd', entry.name);
+    assert.equal(result.transport, 'swd', entry.name);
+    assert.equal(result.error.code, entry.code, `${entry.name}: ${JSON.stringify(result.error)}`);
+    assert.equal(result.error.details.reason, entry.reason, entry.name);
+    if (entry.observedDeviceId !== undefined) {
+      assert.equal(result.error.details.observedDeviceId, entry.observedDeviceId, entry.name);
+      assert.equal(result.error.details.rawIdcode, entry.rawIdcode, entry.name);
+      assert.equal(result.error.details.expectedChip, 'stm32f4x', entry.name);
+    }
+    assert.equal(result.executed, false, entry.name);
+    assert.equal(result.outcome, 'not-executed', entry.name);
+    assert.equal(result.verification, 'skipped', entry.name);
+    assert.equal(result.device, 'unverified', entry.name);
+    assert.deepEqual(result.retry, { auto: false }, entry.name);
+    assert.equal(result.cleanup.ok, true, entry.name);
+    assert.equal(adapters.length, 1, entry.name);
+    assert.equal(adapters[0].commands.length, 0, `${entry.name}: 不得发 state/flash-erase/reset`);
+    assert.equal(adapters[0].closeCalls, 1, entry.name);
+  }
+
+  const matching = scriptedBackend({
+    profile: 'swd',
+    expectedSerial: SWD_SERIAL,
+    adapterOptions: { open: { ok: true, value: swdOpenValue() } },
+  });
+  const probed = await matching.backend.execute({ action: 'probe', timeoutMs: 1000 }, {
+    beforeHardware: allowHardware(),
+  });
+  assert.equal(probed.ok, true, JSON.stringify(probed));
+  assert.equal(probed.chip, 'stm32f4x');
+  assert.equal(probed.deviceId, `stm32f4x:${SWD_SERIAL}`);
+  assert.equal(probed.chipIdentity.source, 'memory-register');
+  assert.equal(probed.chipIdentity.register, '0xe0042000');
+  assert.equal(probed.chipIdentity.rawValue, '0x10036413');
+  assert.equal(probed.chipIdentity.deviceId, '0x413');
+  assert.equal(matching.adapters[0].options.chipIdentity.register, '0xe0042000');
+  assert.equal(matching.adapters[0].options.chipIdentity.ids['0x413'], 'stm32f4x');
 });
 
 test('openocd-jtag probe/erase/reset 走同一授权、二次提交复核、输出与回收边界', async () => {

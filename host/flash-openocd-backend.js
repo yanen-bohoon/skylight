@@ -40,6 +40,7 @@ import {
   DEBUG_OPENOCD_SWD_TARGET_NAME,
   createOpenOcdAdapter,
   openOcdScriptsDirFor,
+  resolveOpenOcdChipIdentity,
 } from './debug-openocd-adapter.js';
 import {
   ESP32_FLASH_LIMITS,
@@ -369,6 +370,8 @@ function targetFromOpen(openValue) {
 
 function chipFromOpen(openValue) {
   if (openValue === null || typeof openValue !== 'object') return null;
+  const identityChip = normalizedSerial(openValue.identity?.chip);
+  if (identityChip !== null) return identityChip;
   const direct = normalizedSerial(openValue.chip);
   if (direct !== null) return direct;
   if (typeof openValue.deviceId === 'string' && openValue.deviceId.includes(':')) {
@@ -376,6 +379,142 @@ function chipFromOpen(openValue) {
     return prefix === '' ? null : prefix;
   }
   return null;
+}
+
+/**
+ * SWD 后端独立复核 open 回执中的硬件识别证据：只认读取到的 register/rawValue，
+ * 由硬件 DEV_ID 映射出观测芯片；openValue.chip 只是标签，不能作为识别依据。
+ */
+function verifySwdHardwareIdentity({ openValue, spec, configuredChip }) {
+  if (spec === null || spec === undefined) {
+    return {
+      ok: false,
+      code: 'device/unverified',
+      message: 'SWD 目标未配置可核验的硬件芯片标识描述，无法确认器件',
+      details: {
+        reason: 'chip-identity-unconfigured',
+        configuredChip: normalizeChipName(configuredChip),
+      },
+    };
+  }
+  const identity = openValue?.identity;
+  if (identity === null || typeof identity !== 'object' || Array.isArray(identity)) {
+    return {
+      ok: false,
+      code: 'device/unverified',
+      message: 'OpenOCD open 回执缺少独立的硬件芯片识别证据，拒绝继续',
+      details: {
+        reason: 'chip-identity-missing',
+        configuredChip: normalizeChipName(configuredChip),
+        expectedRegister: spec.register,
+        expectedChip: normalizeChipName(configuredChip),
+      },
+    };
+  }
+  if (identity.source !== spec.source) {
+    return {
+      ok: false,
+      code: 'device/unverified',
+      message: 'OpenOCD open 回执的硬件芯片识别来源无效，拒绝继续',
+      details: {
+        reason: 'chip-identity-source-invalid',
+        expectedSource: spec.source,
+        observedSource: typeof identity.source === 'string' ? identity.source : null,
+      },
+    };
+  }
+  const register = typeof identity.register === 'string' ? identity.register.trim().toLowerCase() : '';
+  if (register !== spec.register) {
+    return {
+      ok: false,
+      code: 'device/unverified',
+      message: `OpenOCD 硬件芯片识别寄存器 ${register || '<missing>'} 与绑定描述 ${spec.register} 不一致`,
+      details: {
+        reason: 'chip-identity-register-mismatch',
+        expectedRegister: spec.register,
+        observedRegister: register || null,
+      },
+    };
+  }
+  const rawText = typeof identity.rawValue === 'string' ? identity.rawValue.trim() : '';
+  if (!/^0x[0-9a-fA-F]{1,8}$/.test(rawText)) {
+    return {
+      ok: false,
+      code: 'device/unverified',
+      message: 'OpenOCD 回执缺少可解析的硬件芯片标识原始读数，拒绝继续',
+      details: {
+        reason: 'chip-identity-malformed',
+        register,
+        raw: typeof identity.rawValue === 'string' ? identity.rawValue.slice(0, 128) : null,
+      },
+    };
+  }
+  const rawValue = Number.parseInt(rawText.slice(2), 16) >>> 0;
+  const deviceIdValue = (rawValue & spec.maskValue) >>> 0;
+  const deviceId = `0x${deviceIdValue.toString(16)}`;
+  const rawIdcode = `0x${rawValue.toString(16).padStart(8, '0')}`;
+  const mappedChip = spec.ids[deviceId] ?? null;
+  if (mappedChip === null) {
+    return {
+      ok: false,
+      code: 'device/target-absent',
+      message: `SWD 硬件芯片标识 ${deviceId} 与绑定目标 ${configuredChip} 不符`,
+      details: {
+        reason: 'chip-identity-mismatch',
+        source: spec.source,
+        register: spec.register,
+        mask: spec.mask,
+        expectedChip: normalizeChipName(configuredChip),
+        expectedDeviceIds: Object.keys(spec.ids),
+        observedDeviceId: deviceId,
+        rawIdcode,
+      },
+    };
+  }
+  if (typeof identity.deviceId === 'string') {
+    const suppliedDeviceId = identity.deviceId.trim().toLowerCase();
+    if (suppliedDeviceId !== deviceId) {
+      return {
+        ok: false,
+        code: 'device/unverified',
+        message: 'OpenOCD 回执的硬件芯片标识与原始读数不一致，拒绝继续',
+        details: {
+          reason: 'chip-identity-inconsistent',
+          rawIdcode,
+          derivedDeviceId: deviceId,
+          suppliedDeviceId: suppliedDeviceId === '' ? null : suppliedDeviceId,
+        },
+      };
+    }
+  }
+  const mappedChipNormalized = normalizeChipName(mappedChip);
+  for (const [label, candidate] of [['identity-chip', identity.chip], ['open-chip', openValue.chip]]) {
+    if (candidate === undefined || candidate === null) continue;
+    if (typeof candidate !== 'string' || candidate.trim() === ''
+      || normalizeChipName(candidate) !== mappedChipNormalized) {
+      return {
+        ok: false,
+        code: 'device/unverified',
+        message: 'OpenOCD 回执中的芯片标签与硬件标识原始读数不一致，拒绝继续',
+        details: {
+          reason: 'chip-identity-label-mismatch',
+          label,
+          rawIdcode,
+          observedDeviceId: deviceId,
+          mappedChip: mappedChipNormalized,
+          reportedChip: typeof candidate === 'string' ? candidate : null,
+        },
+      };
+    }
+  }
+  return {
+    ok: true,
+    observedChip: mappedChip,
+    observedDeviceId: deviceId,
+    rawIdcode,
+    identitySource: spec.source,
+    register: spec.register,
+  };
 }
 
 function cancellationRequested(context) {
@@ -455,6 +594,7 @@ function applyCleanup(result, cleanup) {
  *   targetConfig?: string,
  *   targetName?: string,
  *   targetChip?: string,
+ *   chipIdentity?: {register: string|number, mask?: string|number, ids: Record<string, string>}|null,
  *   env?: object,
  *   adapterFactory?: Function|null,
  *   expectedSerial?: string|null,
@@ -480,6 +620,7 @@ export function createOpenOcdFlashBackend({
   targetConfig = DEBUG_OPENOCD_SWD_TARGET_CONFIG,
   targetName = DEBUG_OPENOCD_SWD_TARGET_NAME,
   targetChip = undefined,
+  chipIdentity = null,
   env = process.env,
   adapterFactory = null,
   expectedSerial = null,
@@ -550,6 +691,9 @@ export function createOpenOcdFlashBackend({
     ? targetChip.trim()
     : (isSwd ? (targetNameChip !== '' ? targetNameChip : DEBUG_OPENOCD_SWD_TARGET_CHIP) : 'esp32s3');
   const activeTarget = isSwd ? resolvedTargetName : DEBUG_OPENOCD_CPU0;
+  const resolvedChipIdentity = isSwd
+    ? resolveOpenOcdChipIdentity({ chipIdentity, profile: requestedProfile, targetChip: resolvedTargetChip })
+    : null;
   const profileContext = Object.freeze({
     isSwd,
     profile: requestedProfile,
@@ -557,6 +701,7 @@ export function createOpenOcdFlashBackend({
     transport,
     targetName: activeTarget,
     targetChip: resolvedTargetChip,
+    chipIdentity: resolvedChipIdentity,
   });
 
   function resolveBinding(request) {
@@ -612,6 +757,7 @@ export function createOpenOcdFlashBackend({
         targetConfig: targetConfig.trim(),
         targetName: resolvedTargetName,
         targetChip: resolvedTargetChip,
+        chipIdentity: resolvedChipIdentity,
       } : {}),
     };
     if (adapterFactory !== null) return adapterFactory(adapterOptions);
@@ -683,17 +829,37 @@ export function createOpenOcdFlashBackend({
         };
       }
     }
-    const observedChip = chipFromOpen(openValue);
-    if (observedChip === null) {
-      return {
-        ok: false,
-        code: 'device/target-not-found',
-        message: 'OpenOCD open 回执缺少芯片识别信息',
-        details: {
-          reason: 'chip-missing',
-          ...(expectedChip === null ? {} : { expectedChip: normalizeChipName(expectedChip) }),
-        },
-      };
+    let observedChip;
+    let identityEvidence = null;
+    if (isSwd) {
+      const identityCheck = verifySwdHardwareIdentity({
+        openValue,
+        spec: resolvedChipIdentity,
+        configuredChip: resolvedTargetChip,
+      });
+      if (!identityCheck.ok) {
+        return {
+          ok: false,
+          code: identityCheck.code,
+          message: identityCheck.message,
+          details: identityCheck.details,
+        };
+      }
+      observedChip = identityCheck.observedChip;
+      identityEvidence = identityCheck;
+    } else {
+      observedChip = chipFromOpen(openValue);
+      if (observedChip === null) {
+        return {
+          ok: false,
+          code: 'device/target-not-found',
+          message: 'OpenOCD open 回执缺少芯片识别信息',
+          details: {
+            reason: 'chip-missing',
+            ...(expectedChip === null ? {} : { expectedChip: normalizeChipName(expectedChip) }),
+          },
+        };
+      }
     }
     const expectedChipNormalized = normalizeChipName(expectedChip ?? resolvedTargetChip);
     if (normalizeChipName(observedChip) !== expectedChipNormalized) {
@@ -706,10 +872,25 @@ export function createOpenOcdFlashBackend({
           expectedChip: expectedChipNormalized,
           observedChip,
           ...(expectedChip === null ? { configuredChip: normalizeChipName(resolvedTargetChip) } : {}),
+          ...(identityEvidence === null ? {} : {
+            observedDeviceId: identityEvidence.observedDeviceId,
+            rawIdcode: identityEvidence.rawIdcode,
+            identitySource: identityEvidence.identitySource,
+            register: identityEvidence.register,
+          }),
         },
       };
     }
-    return { ok: true, observedSerial, observedTarget, observedChip };
+    return {
+      ok: true,
+      observedSerial,
+      observedTarget,
+      observedChip,
+      ...(identityEvidence === null ? {} : {
+        observedDeviceId: identityEvidence.observedDeviceId,
+        rawIdcode: identityEvidence.rawIdcode,
+      }),
+    };
   }
 
   function newOpenedSession() {
@@ -1015,12 +1196,12 @@ export function createOpenOcdFlashBackend({
       processesStarted: 1,
       exitCode: null,
       verification: 'skipped',
-      device: 'online',
+      device: isSwd ? 'unverified' : 'online',
       outcome: flashBackendOutcomeOf({
         executed: false,
         exitCode: null,
         verification: 'skipped',
-        device: 'online',
+        device: isSwd ? 'unverified' : 'online',
       }),
       ...adapterOutputFields(adapterOutput),
       stage,
@@ -1323,6 +1504,7 @@ export function createOpenOcdFlashBackend({
       dualCoreClaim: open.dualCoreClaim === true,
       ...(open.dpidr ? { dpidr: open.dpidr } : {}),
       ...(open.swdTransport ? { swdTransport: open.swdTransport } : {}),
+      ...(open.identity && typeof open.identity === 'object' ? { chipIdentity: { ...open.identity } } : {}),
       executed: true,
       processesStarted: 1,
       exitCode: 0,

@@ -61,6 +61,98 @@ export const DEBUG_OPENOCD_SWD_INTERFACE_CONFIG = 'interface/cmsis-dap.cfg';
 export const DEBUG_OPENOCD_SWD_TARGET_CONFIG = 'target/stm32f4x.cfg';
 export const DEBUG_OPENOCD_SWD_TARGET_NAME = 'stm32f4x.cpu';
 export const DEBUG_OPENOCD_SWD_TARGET_CHIP = 'stm32f4x';
+export const DEBUG_OPENOCD_SWD_CHIP_ID_REGISTER = '0xe0042000';
+export const DEBUG_OPENOCD_SWD_CHIP_ID_MASK = 0xfff;
+// STM32F4 DBGMCU_IDCODE DEV_ID (bits 11:0) set from OpenOCD stm32f2x.c
+// (v0.12.0-esp32-20240318); STM32F2/F7 IDs (0x411/0x449/0x451/0x452) are excluded
+// because this profile identifies its target as stm32f4x.
+export const DEBUG_OPENOCD_SWD_CHIP_ID_IDS = Object.freeze({
+  '0x413': 'stm32f4x',
+  '0x419': 'stm32f4x',
+  '0x434': 'stm32f4x',
+  '0x423': 'stm32f4x',
+  '0x421': 'stm32f4x',
+  '0x431': 'stm32f4x',
+  '0x433': 'stm32f4x',
+  '0x441': 'stm32f4x',
+  '0x458': 'stm32f4x',
+  '0x463': 'stm32f4x',
+});
+export const DEBUG_OPENOCD_SWD_CHIP_IDENTITY = Object.freeze({
+  source: 'memory-register',
+  register: DEBUG_OPENOCD_SWD_CHIP_ID_REGISTER,
+  width: 32,
+  mask: '0xfff',
+  maskValue: DEBUG_OPENOCD_SWD_CHIP_ID_MASK,
+  ids: DEBUG_OPENOCD_SWD_CHIP_ID_IDS,
+});
+
+function parseHexWord(value, label) {
+  if (typeof value === 'number') {
+    if (!Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+      throw new TypeError(`${label} must be a 32-bit unsigned integer`);
+    }
+    return value >>> 0;
+  }
+  if (typeof value !== 'string' || !/^0x[0-9a-fA-F]{1,8}$/.test(value.trim())) {
+    throw new TypeError(`${label} must be a 0x-prefixed 32-bit hex string or integer`);
+  }
+  return Number.parseInt(value.trim().slice(2), 16) >>> 0;
+}
+
+const canonicalHexId = (value) => `0x${(value >>> 0).toString(16)}`;
+const canonicalHexWord = (value) => `0x${(value >>> 0).toString(16).padStart(8, '0')}`;
+
+/**
+ * 解析并校验 SWD 目标的硬件芯片标识描述；默认仅对 stm32f4x 提供 DBGMCU_IDCODE
+ * 期望表，其它自定义目标必须显式给出可核验的 register/mask/ids 映射。
+ */
+export function resolveOpenOcdChipIdentity({
+  chipIdentity = null,
+  profile = DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  targetChip = null,
+} = {}) {
+  if (profile !== DEBUG_OPENOCD_PROFILE_SWD) return null;
+  if (chipIdentity === null || chipIdentity === undefined) {
+    return typeof targetChip === 'string'
+      && targetChip.trim().toLowerCase() === DEBUG_OPENOCD_SWD_TARGET_CHIP
+      ? DEBUG_OPENOCD_SWD_CHIP_IDENTITY
+      : null;
+  }
+  if (typeof chipIdentity !== 'object' || Array.isArray(chipIdentity)) {
+    throw new TypeError('OpenOCD SWD chipIdentity must be an object or null');
+  }
+  const registerValue = parseHexWord(chipIdentity.register, 'OpenOCD SWD chipIdentity.register');
+  const maskValue = parseHexWord(chipIdentity.mask ?? '0xffffffff', 'OpenOCD SWD chipIdentity.mask');
+  if (maskValue === 0) throw new TypeError('OpenOCD SWD chipIdentity.mask must be non-zero');
+  if (chipIdentity.ids === null || typeof chipIdentity.ids !== 'object' || Array.isArray(chipIdentity.ids)) {
+    throw new TypeError('OpenOCD SWD chipIdentity.ids must map hardware device IDs to chip names');
+  }
+  const entries = Object.entries(chipIdentity.ids);
+  if (entries.length === 0) {
+    throw new TypeError('OpenOCD SWD chipIdentity.ids must not be empty');
+  }
+  const ids = {};
+  for (const [rawId, rawChip] of entries) {
+    if (typeof rawChip !== 'string' || rawChip.trim() === '') {
+      throw new TypeError('OpenOCD SWD chipIdentity.ids values must be non-empty chip names');
+    }
+    const idValue = parseHexWord(rawId, `OpenOCD SWD chipIdentity.ids key ${rawId}`);
+    const key = canonicalHexId(idValue);
+    if (Object.hasOwn(ids, key)) {
+      throw new TypeError(`OpenOCD SWD chipIdentity.ids duplicates hardware ID ${key}`);
+    }
+    ids[key] = rawChip.trim();
+  }
+  return Object.freeze({
+    source: 'memory-register',
+    register: canonicalHexWord(registerValue),
+    width: 32,
+    mask: canonicalHexId(maskValue),
+    maskValue,
+    ids: Object.freeze(ids),
+  });
+}
 
 /** Tcl RPC 的结果包一层 catch：错误和正常结果都以固定前缀回来，不靠猜。 */
 const TCL_OK = '##SKYLIGHT-OK:';
@@ -260,6 +352,95 @@ function swdDpidrMatchOf(text) {
   return match?.[1]?.toLowerCase() ?? null;
 }
 
+/** 解析 `dap info` 的 AP/ROM table 输出；只有可识别的结构证据才算确认。 */
+function parseDapInfoOutput(raw) {
+  const text = String(raw ?? '');
+  const apId = /AP ID register\s+(0x[0-9a-fA-F]+)/i.exec(text)?.[1]?.toLowerCase() ?? null;
+  const memApBase = /MEM-AP BASE\s+(0x[0-9a-fA-F]+)/i.exec(text)?.[1]?.toLowerCase() ?? null;
+  const components = [...text.matchAll(/Component base address\s+(0x[0-9a-fA-F]+)/gi)]
+    .map((match) => match[1].toLowerCase());
+  const romTable = /Valid ROM table present|ROM table/i.test(text);
+  return {
+    apId,
+    memApBase,
+    romTable,
+    components,
+    recognized: apId !== null || memApBase !== null || components.length > 0 || /Type is MEM-AP/i.test(text),
+  };
+}
+
+/**
+ * 用实际读到的芯片标识寄存器值（不是构造配置）映射出观测芯片；证据缺失/畸形为
+ * 未确认，未命中期望表为器件不符。两者都在任何写/擦/复位命令前拒绝。
+ */
+function parseSwdChipIdentity(raw, spec, { expectedChip }) {
+  const text = String(raw ?? '').trim();
+  if (text === '') {
+    return {
+      ok: false,
+      failure: failure('device/unverified', 'OpenOCD 未返回 SWD 芯片标识，无法确认目标器件', {
+        details: {
+          reason: 'chip-identity-missing',
+          source: spec.source,
+          register: spec.register,
+          mask: spec.mask,
+          expectedChip,
+        },
+      }),
+    };
+  }
+  const tokens = [...text.matchAll(/0x[0-9a-fA-F]+/g)];
+  const compact = /^[{}0-9a-fA-Fx\s]+$/i.test(text);
+  if (tokens.length !== 1 || !compact || tokens[0][0].length > 10) {
+    return {
+      ok: false,
+      failure: failure('device/unverified', 'OpenOCD 返回的 SWD 芯片标识畸形，无法确认目标器件', {
+        details: {
+          reason: 'chip-identity-malformed',
+          source: spec.source,
+          register: spec.register,
+          mask: spec.mask,
+          expectedChip,
+          raw: text.slice(0, 128),
+        },
+      }),
+    };
+  }
+  const rawValue = Number.parseInt(tokens[0][0].slice(2), 16) >>> 0;
+  const deviceIdValue = (rawValue & spec.maskValue) >>> 0;
+  const deviceId = canonicalHexId(deviceIdValue);
+  const chip = spec.ids[deviceId] ?? null;
+  if (chip === null) {
+    return {
+      ok: false,
+      failure: failure('device/target-absent', `SWD 硬件芯片标识 ${deviceId} 与配置目标 ${expectedChip} 不符`, {
+        details: {
+          reason: 'chip-identity-mismatch',
+          source: spec.source,
+          register: spec.register,
+          mask: spec.mask,
+          expectedChip,
+          expectedDeviceIds: Object.keys(spec.ids),
+          observedDeviceId: deviceId,
+          rawIdcode: canonicalHexWord(rawValue),
+        },
+      }),
+    };
+  }
+  return {
+    ok: true,
+    value: Object.freeze({
+      source: spec.source,
+      register: spec.register,
+      width: 32,
+      mask: spec.mask,
+      rawValue: canonicalHexWord(rawValue),
+      deviceId,
+      chip,
+    }),
+  };
+}
+
 function classifyStartupFailure(text, exitCode) {
   if (/couldn't bind tcp server|Address already in use|bind.*failed|already listening/i.test(text)) {
     return failure('device/busy', 'OpenOCD 的 Tcl 控制口绑定失败（端口占用或 bindto 被拒）', {
@@ -423,6 +604,7 @@ export function createOpenOcdAdapter({
   targetConfig = null,
   targetName = DEBUG_OPENOCD_SWD_TARGET_NAME,
   targetChip = DEBUG_OPENOCD_SWD_TARGET_CHIP,
+  chipIdentity = null,
   processTreeFactory = null,
   setTimer = setTimeout,
   clearTimer = clearTimeout,
@@ -451,6 +633,9 @@ export function createOpenOcdAdapter({
   }
   const activeTarget = isSwdProfile ? targetName.trim() : DEBUG_OPENOCD_CPU0;
   const activeChip = isSwdProfile ? targetChip.trim() : 'esp32s3';
+  const resolvedChipIdentity = isSwdProfile
+    ? resolveOpenOcdChipIdentity({ chipIdentity, profile, targetChip: activeChip })
+    : null;
 
   const args = [...prefixArgs, ...buildOpenOcdArgs({
     scriptsDir,
@@ -492,6 +677,8 @@ export function createOpenOcdAdapter({
     serial: null,
     dpidr: null,
     swdTransport: null,
+    dapInfo: null,
+    chipIdentity: null,
     targets: [],
     cpu0Examined: false,
     cpu1Examination: 'not-observed',
@@ -710,6 +897,8 @@ export function createOpenOcdAdapter({
       evidence: {
         ...evidence,
         targets: [...evidence.targets],
+        dapInfo: evidence.dapInfo === null ? null : { ...evidence.dapInfo, components: [...evidence.dapInfo.components] },
+        chipIdentity: evidence.chipIdentity === null ? null : { ...evidence.chipIdentity },
         resetCause: evidence.resetCause === null ? null : { ...evidence.resetCause },
       },
       counters: { ...counters },
@@ -1483,11 +1672,52 @@ export function createOpenOcdAdapter({
         details: { reason: 'swd-dpidr-missing' },
       }), operationId);
     }
+    if (resolvedChipIdentity === null) {
+      return failOpen(failure('device/unverified', 'SWD 自定义目标缺少可核验的硬件芯片标识描述，拒绝继续', {
+        details: {
+          reason: 'chip-identity-unconfigured',
+          targetChip: activeChip,
+          targetName: activeTarget,
+        },
+      }), operationId);
+    }
     const selected = await sendCommand(`targets ${activeTarget}`, { operationId, signal, timeoutMs });
     if (selected.ok !== true) return failOpen(selected, operationId);
     // 真实 OpenOCD 的 `dap info` 默认读取“当前选中目标”的 AP/ROM table，必须在选中目标后查询。
     const dapReply = await sendCommand('dap info', { operationId, signal, timeoutMs });
     if (dapReply.ok !== true) return failOpen(dapReply, operationId);
+    const dapInfo = parseDapInfoOutput(dapReply.value);
+    evidence.dapInfo = dapInfo;
+    if (!dapInfo.recognized) {
+      return failOpen(failure('device/unverified', 'OpenOCD dap info 未返回可识别的 AP/ROM 证据，无法确认目标', {
+        details: {
+          reason: 'swd-dap-info-unrecognized',
+          target: activeTarget,
+          expectedRegister: resolvedChipIdentity.register,
+        },
+      }), operationId);
+    }
+    // 独立硬件识别：通过目标内存读取芯片标识寄存器（STM32F4 为 DBGMCU_IDCODE），
+    // 用实际读到的值映射观测芯片；不拿构造配置里的 targetChip 自证。
+    const identityRegister = resolvedChipIdentity.register;
+    const identityReply = await sendCommand(`read_memory ${identityRegister} 32 1`, { operationId, signal, timeoutMs });
+    if (identityReply.ok !== true) {
+      const tclError = identityReply.error?.details?.tclError
+        ?? identityReply.error?.message
+        ?? '';
+      return failOpen(failure('device/unverified', '无法读取 SWD 目标硬件芯片标识，证据不足，拒绝继续', {
+        details: {
+          reason: 'chip-identity-read-failed',
+          source: resolvedChipIdentity.source,
+          register: identityRegister,
+          target: activeTarget,
+          tclError: String(tclError).slice(0, 512),
+        },
+      }), operationId);
+    }
+    const chipIdentity = parseSwdChipIdentity(identityReply.value, resolvedChipIdentity, { expectedChip: activeChip });
+    if (!chipIdentity.ok) return failOpen(chipIdentity.failure, operationId);
+    evidence.chipIdentity = chipIdentity.value;
     const stateReply = await targetStateOf({ operationId, signal, timeoutMs });
     if (stateReply.ok !== true) return failOpen(stateReply.reply, operationId);
     const problem = livenessFailure(operationId);
@@ -1503,9 +1733,11 @@ export function createOpenOcdAdapter({
         toolVersion: evidence.toolVersion,
         mac: evidence.serial,
         probeSerial: evidence.serial,
-        deviceId: `${activeChip}:${evidence.serial}`,
+        deviceId: `${chipIdentity.value.chip}:${evidence.serial}`,
         endpointLocator: `swd://${evidence.serial}`,
-        chip: activeChip,
+        chip: chipIdentity.value.chip,
+        identity: { ...chipIdentity.value },
+        dapInfo: { ...dapInfo, components: [...dapInfo.components] },
         target: activeTarget,
         targetType: parsedTargets.types[activeTarget] ?? null,
         targets: [...evidence.targets],
