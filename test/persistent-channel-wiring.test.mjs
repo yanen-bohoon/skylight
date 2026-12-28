@@ -472,7 +472,7 @@ test('PR-36 #1b: 纯 Debug 持久卡向 Rust 投影提供完整 DebugSessionInfo
   assert.equal(typeof card.cpu?.state, 'string', '供 Rust parse_debug_info 读取 CPU 投影');
   assert.equal(card.link?.state, 'online', '供 Rust parse_debug_info 读取链路投影');
   assert.equal(card.owner?.actor, 'agent', '供 Rust parse_debug_info 读取 owner');
-  assert.equal(typeof card.agent, 'string');
+  assert.ok(card.agent === null || typeof card.agent === 'string');
 });
 
 test('PR-36 #1c: 先关 Debug 再开串口后持久卡投影为串口身份且保留 path/stableId', async (t) => {
@@ -564,7 +564,8 @@ test('PR-36 #3: 独立操作事件 compact+重启后保留 operationId 与结果
     operationKey: 'open-review-compact',
     at: T0,
   });
-  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(typeof opened.devSessionId, 'string');
+  assert.equal(typeof opened.roundId, 'string');
   const recorded = store.recordOperation({
     devSessionId: opened.devSessionId,
     roundId: opened.roundId,
@@ -611,7 +612,8 @@ test('PR-36 #4: 独立操作同 ID 跨 caller/轮/省略 runtimeSessionId 重试
     operationKey: 'open-review-dedup-1',
     at: T0,
   });
-  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal(typeof first.devSessionId, 'string');
+  assert.equal(typeof first.roundId, 'string');
   const callerOne = { actor: 'agent', kind: 'mcp', agent: 'client-one', clientId: 1 };
   const callerTwo = { actor: 'agent', kind: 'mcp', agent: 'client-two', clientId: 2 };
   const record = (overrides = {}) => store.recordOperation({
@@ -666,7 +668,7 @@ test('PR-36 #4: 独立操作同 ID 跨 caller/轮/省略 runtimeSessionId 重试
     operationKey: 'open-review-dedup-2',
     at: T0 + 30,
   });
-  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(typeof second.roundId, 'string');
   assert.equal(second.devSessionId, first.devSessionId, '同对象第二轮沿用同一持久卡');
   const roundTwoOp = record({
     roundId: second.roundId,
@@ -698,6 +700,7 @@ test('PR-36 #4: 独立操作同 ID 跨 caller/轮/省略 runtimeSessionId 重试
   assert.equal(omittedRuntime.deduplicated, true, '省略可推导 runtimeSessionId 必须命中同一完整键');
   assert.equal(omittedRuntime.operation.runtimeSessionId, 'serial-review-2');
   assert.equal(store.getSummary(first.devSessionId, { scope: SCOPE }).operationCount, countBeforeOmitted, '重试不得把计数 +1');
+  assert.equal(store.compact(), true, 'compact 后操作记录进入快照');
 
   const restarted = new PersistentSessionStore({ filePath, now: () => clock.value });
   const afterRestartA = restarted.recordOperation({

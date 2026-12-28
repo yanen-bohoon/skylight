@@ -1096,12 +1096,9 @@ export class SerialLogService {
     const runIds = Array.isArray(session.runIds) ? session.runIds : [];
     const gaps = Array.isArray(session.gaps) ? session.gaps : [];
     const roundCount = Number.isInteger(session.roundCount) ? session.roundCount : runIds.length;
-    const liveRounds = activeRounds
+    const allLiveRounds = activeRounds
       .map((round) => ({ round, row: liveById.get(round.runtimeSessionId) ?? null }))
       .filter((entry) => entry.row !== null);
-    const latestLive = liveRounds.length > 0 ? liveRounds[liveRounds.length - 1] : null;
-    const latestActive = activeRounds.length > 0 ? activeRounds[activeRounds.length - 1] : null;
-    const primaryRound = latestLive?.round ?? latestActive ?? latest;
     const channelRoles = [];
     for (const role of [
       session.role,
@@ -1110,17 +1107,37 @@ export class SerialLogService {
     ]) {
       if (typeof role === 'string' && role !== '' && !channelRoles.includes(role)) channelRoles.push(role);
     }
+    // 持久叠加不得让 Debug 观测改写串口/SSH 卡的运行时身份与通道类型（Rust #31 投影契约）：
+    // 含非 Debug 通道的卡只投影该通道的实时轮，Debug 仍由独立 debugSessions 观测行提供；
+    // 纯 Debug 持久卡才投影 Debug 轮并补齐其特征字段。
+    const hasNonDebugChannel = session.role !== CHANNEL_ROLE.DEBUG
+      || (latest !== null && latest.role !== CHANNEL_ROLE.DEBUG)
+      || activeRounds.some((round) => round.role !== CHANNEL_ROLE.DEBUG);
+    const liveRounds = hasNonDebugChannel
+      ? allLiveRounds.filter(({ round }) => round.role !== CHANNEL_ROLE.DEBUG)
+      : allLiveRounds;
+    const latestLive = liveRounds.length > 0 ? liveRounds[liveRounds.length - 1] : null;
+    const latestActive = activeRounds.length > 0 ? activeRounds[activeRounds.length - 1] : null;
+    const nonDebugActive = [...activeRounds].reverse().find((round) => round.role !== CHANNEL_ROLE.DEBUG) ?? null;
+    const nonDebugLatest = latest !== null && latest.role !== CHANNEL_ROLE.DEBUG ? latest : null;
+    const primaryRound = latestLive?.round
+      ?? (hasNonDebugChannel ? (nonDebugActive ?? nonDebugLatest ?? null) : (latestActive ?? latest));
+    const primaryRole = primaryRound?.role
+      ?? (hasNonDebugChannel && session.role === CHANNEL_ROLE.DEBUG
+        ? (channelRoles.find((role) => role !== CHANNEL_ROLE.DEBUG) ?? session.role)
+        : session.role);
     const live = latestLive !== null;
     const liveRow = latestLive?.row ?? null;
-    const state = live ? liveRow.state : (latest?.state === 'interrupted' ? 'interrupted' : 'closed');
+    const stateSource = primaryRound ?? latest;
+    const state = live ? liveRow.state : (stateSource?.state === 'interrupted' ? 'interrupted' : 'closed');
     const presence = live ? liveRow.presence : 'offline';
     const display = { ...(session.display ?? {}), ...(primaryRound?.display ?? {}) };
     if (liveRow !== null) {
-      if (session.role === CHANNEL_ROLE.SSH) {
+      if (primaryRole === CHANNEL_ROLE.SSH) {
         for (const key of ['host', 'user', 'port', 'label']) {
           if (liveRow[key] !== undefined) display[key] = liveRow[key];
         }
-      } else if (session.role === CHANNEL_ROLE.DEBUG) {
+      } else if (primaryRole === CHANNEL_ROLE.DEBUG) {
         for (const key of ['deviceId', 'probeRef']) {
           if (liveRow[key] !== undefined) display[key] = liveRow[key];
         }
@@ -1130,8 +1147,8 @@ export class SerialLogService {
         }
       }
     }
-    const isSsh = session.role === CHANNEL_ROLE.SSH;
-    const isDebug = session.role === CHANNEL_ROLE.DEBUG;
+    const isSsh = primaryRole === CHANNEL_ROLE.SSH;
+    const isDebug = primaryRole === CHANNEL_ROLE.DEBUG;
     const name = session.isDefault === true
       ? (liveRow?.name ?? display.name ?? session.name ?? '默认会话')
       : (session.topicName ?? session.name ?? '未命名主题');
@@ -1156,11 +1173,11 @@ export class SerialLogService {
       topicId: session.topicId,
       topicName: session.isDefault === true ? null : session.topicName,
       isDefault: session.isDefault === true,
-      sessionType: session.role,
-      role: session.role,
+      sessionType: primaryRole,
+      role: primaryRole,
       channelRoles,
       roles: [...channelRoles],
-      latestRole: primaryRound?.role ?? session.role,
+      latestRole: primaryRound?.role ?? primaryRole,
       identityKind: session.identityKind,
       identityTrusted: session.identityTrusted === true,
       targetDeviceId: liveRow?.targetDeviceId ?? session.targetDeviceId ?? null,
@@ -1184,7 +1201,7 @@ export class SerialLogService {
       runIds,
       runIdsTruncated: session.runIdsTruncated === true,
       generation: liveRow?.generation ?? latestActive?.generation ?? latest?.generation ?? 0,
-      interrupted: latest?.state === 'interrupted',
+      interrupted: stateSource?.state === 'interrupted',
       closeReason: latest?.closeReason ?? null,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
@@ -1217,6 +1234,18 @@ export class SerialLogService {
       ...isDebug ? {
         deviceId: display.deviceId ?? session.targetDeviceId ?? null,
         probeRef: display.probeRef ?? null,
+        // Rust host_source.rs parse_persistent_session/debug_info 读取的 Debug 投影字段；
+        // 保持与 debugSessions 行同形，避免纯 Debug 持久卡把 Some(DebugSessionInfo) 丢成 None。
+        sessionId: primaryRound?.runtimeSessionId ?? latest?.runtimeSessionId ?? null,
+        deviceRef: display.deviceId ?? liveRow?.deviceRef ?? session.targetDeviceId ?? null,
+        ...(liveRow === null ? {} : {
+          cpu: liveRow.cpu ?? null,
+          cpuHalted: liveRow.cpuHalted === true,
+          link: liveRow.link ?? null,
+          occupancy: liveRow.occupancy ?? 'unknown',
+          agent: liveRow.agent ?? null,
+          owner: liveRow.owner ?? null,
+        }),
       } : {},
     };
   }
@@ -1258,6 +1287,7 @@ export class SerialLogService {
           : (observation.state === 'closed' ? 'offline' : 'unknown');
         rows.set(observation.sessionId, {
           id: observation.sessionId,
+          sessionId: observation.sessionId,
           devSessionId: observation.devSessionId ?? observation.sessionId,
           channelId: observation.channelId ?? `${observation.sessionId}:debug`,
           source: 'debug',
@@ -1272,7 +1302,16 @@ export class SerialLogService {
           targetDeviceId: observation.deviceRef ?? null,
           executionHostId: null,
           deviceId: observation.deviceRef ?? null,
+          deviceRef: observation.deviceRef ?? null,
           probeRef: observation.probeRef ?? null,
+          cpu: observation.cpu ?? null,
+          cpuHalted: observation.cpuHalted === true,
+          link: observation.link ?? null,
+          occupancy: observation.occupancy ?? 'unknown',
+          agent: observation.agent ?? null,
+          owner: observation.owner ?? null,
+          openedAt: observation.openedAt ?? null,
+          observedAt: observation.observedAt ?? null,
         });
       }
     }

@@ -550,6 +550,14 @@ function normalizeEvent(raw, index) {
   };
   if (typeof raw?.pruneReason === 'string') event.pruneReason = raw.pruneReason;
   if (typeof raw?.directoryName === 'string') event.directoryName = raw.directoryName;
+  // 独立操作事件：快照压缩/重启回放必须保全操作标识与终态结果，不能只剩 kind/detail。
+  if (raw !== null && raw !== undefined && Object.hasOwn(raw, 'operationId')
+    && (typeof raw.operationId === 'string' || raw.operationId === null)) {
+    event.operationId = raw.operationId;
+  }
+  if (typeof raw?.operationState === 'string' && raw.operationState !== '') {
+    event.operationState = raw.operationState;
+  }
   return event;
 }
 
@@ -1977,18 +1985,27 @@ export class PersistentSessionStore {
         roundId: targetRoundId ?? '',
         caller: cleanOperator,
         operationId: explicitOperationId,
-        bindings: [cleanKind, runtimeSessionId ?? ''],
+        // 使用归一后的有效 runtimeSessionId（省略时由轮次推导），保证显式/推导写法命中同一键。
+        bindings: [cleanKind, operation.runtimeSessionId ?? ''],
       });
     const prior = this.#operationApplied(operationKey);
     if (prior !== null) {
-      const existing = session.operations.filter((item) => item.kind === cleanKind
-        && (operation.operationId === null || item.operationId === operation.operationId));
+      // 取回必须与去重键使用同一完整身份：kind + operationId + 轮次 + runtime + caller，
+      // 不得只按 kind/id 取末条而跨 caller/轮返回错误记录。
+      const exact = session.operations.filter((item) => item.kind === cleanKind
+        && item.operationId === operation.operationId
+        && item.roundId === (targetRoundId ?? null)
+        && item.runtimeSessionId === (operation.runtimeSessionId ?? null)
+        && item.actor === operation.actor
+        && item.actorKind === operation.actorKind
+        && item.agent === operation.agent
+        && item.clientId === operation.clientId);
       return {
         ok: true,
         deduplicated: true,
         devSessionId: session.devSessionId,
         roundId: targetRoundId,
-        operation: existing.length > 0 ? clone(existing[existing.length - 1]) : clone(operation),
+        operation: exact.length > 0 ? clone(exact[exact.length - 1]) : clone(operation),
       };
     }
     this.#commitJournal({
