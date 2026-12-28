@@ -1455,6 +1455,92 @@ function trustedManifestProblem(manifest, { config, sourceElfSha256, imageSha256
   return null;
 }
 
+/**
+ * 校验受控 ELF 与独立 BIN 的可信绑定：只认现有可信构建清单口径。
+ *
+ * 必须存在可解析的构建配置与可信清单，清单同时绑定 sourceElfSha256、imageSha256、
+ * imageSize 以及 chip/flashMode/flashSize/flashFreq，并与当前 BIN 摘要/大小一致；
+ * 缺配置、缺清单、清单不符或绑定冲突一律失败。该函数只读文件系统，不启动进程。
+ */
+export async function resolveTrustedImageBinding({
+  fileSystem = null,
+  firmwarePath,
+  imageSha256,
+  imageSize,
+  expectedSourceElfSha256 = null,
+  expectedChip = null,
+  scope = null,
+} = {}) {
+  if (fileSystem === null || typeof fileSystem !== 'object'
+    || typeof fileSystem.stat !== 'function' || typeof fileSystem.readFile !== 'function') {
+    return { ok: false, reason: 'binding-fs-unavailable' };
+  }
+  if (typeof firmwarePath !== 'string' || firmwarePath.trim() === '') {
+    return { ok: false, reason: 'firmware-path-invalid' };
+  }
+  const imageSha = typeof imageSha256 === 'string' && /^[0-9a-f]{64}$/i.test(imageSha256.trim())
+    ? imageSha256.trim().toLowerCase()
+    : null;
+  if (imageSha === null || !Number.isInteger(imageSize) || imageSize <= 0) {
+    return { ok: false, reason: 'binding-image-invalid' };
+  }
+  const expectedSource = typeof expectedSourceElfSha256 === 'string' && expectedSourceElfSha256.trim() !== ''
+    ? (String(expectedSourceElfSha256).trim().toLowerCase())
+    : null;
+  if (expectedSource !== null && !/^[0-9a-f]{64}$/.test(expectedSource)) {
+    return { ok: false, reason: 'binding-source-invalid' };
+  }
+  const configResult = await discoverConfigs({ fileSystem, firmwarePath, scope });
+  if (!configResult.ok) return { ok: false, reason: 'binding-config-unavailable' };
+  const config = configResult.value.config;
+  if (typeof expectedChip === 'string' && expectedChip.trim() !== ''
+    && normalizeChipName(expectedChip) !== config.chipNormalized) {
+    return { ok: false, reason: 'binding-chip-mismatch' };
+  }
+  const directories = searchDirectories({ firmwarePath, scope });
+  const manifests = await discoverManifests({ fileSystem, directories });
+  if (manifests.length === 0) return { ok: false, reason: 'binding-manifest-missing' };
+  const mapping = { file: baseName(firmwarePath) };
+  const matches = [];
+  for (const manifest of manifests) {
+    if (typeof manifest.text !== 'string') continue;
+    let document;
+    try {
+      document = JSON.parse(manifest.text);
+    } catch {
+      continue;
+    }
+    if (document === null || typeof document !== 'object' || Array.isArray(document)) continue;
+    const source = typeof document.sourceElfSha256 === 'string'
+      && /^[0-9a-f]{64}$/i.test(document.sourceElfSha256.trim())
+      ? document.sourceElfSha256.trim().toLowerCase()
+      : null;
+    if (source === null) continue;
+    if (expectedSource !== null && source !== expectedSource) continue;
+    const problem = trustedManifestProblem(manifest, {
+      config,
+      sourceElfSha256: source,
+      imageSha256: imageSha,
+      imageSize,
+      mapping,
+    });
+    if (problem !== null) continue;
+    matches.push({
+      sourceElfSha256: source,
+      sourceElfSize: Number.isInteger(document.sourceElfSize) && document.sourceElfSize > 0
+        ? document.sourceElfSize
+        : null,
+      manifestName: manifest.name,
+      configName: config.configName,
+      configSha256: config.configSha256,
+    });
+  }
+  if (matches.length === 0) return { ok: false, reason: 'binding-manifest-untrusted' };
+  const hashes = new Set(matches.map((entry) => entry.sourceElfSha256));
+  if (hashes.size !== 1) return { ok: false, reason: 'binding-manifest-ambiguous' };
+  return { ok: true, value: matches[0] };
+}
+
 const PARTITION_MAGIC = 0x50aa;
 const PARTITION_MD5_MAGIC = 0xeb;
 const PARTITION_MD5_OFFSET = 0xb0;

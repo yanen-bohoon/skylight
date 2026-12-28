@@ -9,20 +9,19 @@
  * - 本模块不接触进程、文件、探针或真实固件，只提供可由单测直接驱动的纯契约。
  */
 
-import { debugFiveToolActionProblem } from './debug-tools-contract.js';
+import {
+  DEBUG_FIVE_TOOL_ACTIONS,
+  debugFiveToolActionProblem,
+  debugFiveToolValue,
+} from './debug-tools-contract.js';
 import { normalizeFlashBackendRequest } from './flash-backend-contract.js';
 
 export const DEBUG_LAUNCH_ATTACH_MODES = Object.freeze(['launch', 'attach']);
 
-export const DEBUG_LAUNCH_ATTACH_OPEN_FIELDS = Object.freeze([
-  'requestId',
-  'deviceRef',
-  'probeRef',
-  'profileRef',
-  'elfRef',
-  'onClose',
-  'workspaceDevSessionId',
-]);
+/** 调试会话公共字段直接从五工具同源动作表派生，不在本模块另维护白名单。 */
+export const DEBUG_LAUNCH_ATTACH_OPEN_FIELDS = Object.freeze(
+  DEBUG_FIVE_TOOL_ACTIONS.debug_session.open.allowed.filter((key) => key !== 'flash'),
+);
 
 export const DEBUG_LAUNCH_ATTACH_MATCH_STATUSES = Object.freeze(['match', 'mismatch', 'unknown']);
 
@@ -227,11 +226,8 @@ export function normalizeDebugLaunchAttachRequest(input) {
   if (mode === 'attach' && Object.hasOwn(input, 'flash') && input.flash !== undefined) {
     return failure('invalid_argument', 'attach-never-flashes', 'attach 绝不烧录，不接受 flash 参数', 'flash');
   }
-  const allowed = new Set([
-    'mode',
-    ...DEBUG_LAUNCH_ATTACH_OPEN_FIELDS,
-    ...(mode === 'launch' ? ['flash'] : []),
-  ]);
+  const actionDefinition = DEBUG_FIVE_TOOL_ACTIONS.debug_session[mode];
+  const allowed = new Set(['mode', ...actionDefinition.allowed]);
   for (const key of Object.keys(input)) {
     if (!allowed.has(key)) {
       return failure('invalid_argument', 'unknown-argument', `argument ${key} is not supported by debug_session action ${mode}`, key);
@@ -249,7 +245,7 @@ export function normalizeDebugLaunchAttachRequest(input) {
     probeRef: trimmed(openInput.probeRef),
     profileRef: trimmed(openInput.profileRef),
     elfRef: trimmed(openInput.elfRef),
-    onClose: trimmed(openInput.onClose) ?? 'leave',
+    onClose: trimmed(debugFiveToolValue('debug_session', mode, openInput, 'onClose')),
     ...(trimmed(openInput.workspaceDevSessionId) === null
       ? {}
       : { workspaceDevSessionId: trimmed(openInput.workspaceDevSessionId) }),
@@ -270,6 +266,9 @@ export function normalizeDebugLaunchAttachRequest(input) {
     const normalizedFlash = normalizeFlashBackendRequest(flashInput);
     if (!normalizedFlash.ok) {
       return failure('invalid_argument', 'flash-request-invalid', normalizedFlash.message, 'flash');
+    }
+    if (normalizedFlash.value.sourceElfSha256 !== null) {
+      return failure('invalid_argument', 'flash-request-invalid', 'sourceElfSha256 只由受控 ELF 绑定提供，不接受 flash 请求自带', 'flash');
     }
     flash = {
       planRequest: Object.freeze({ ...normalizedFlash.value, action: 'plan', dryRun: false }),

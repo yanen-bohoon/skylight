@@ -5,6 +5,7 @@ import {
   DEBUG_FIVE_TOOL_ACTIONS,
 } from '../host/debug-tools-contract.js';
 import {
+  DEBUG_LAUNCH_ATTACH_OPEN_FIELDS,
   DEBUG_LAUNCH_ATTACH_WARNING_CODES,
   compareDebugElfWithFirmware,
   debugFlashOutcomeSummary,
@@ -102,6 +103,20 @@ test('launch/attach contract: launch reuses PR-1 flash normalization; attach rej
   });
   assert.equal(dryRunFlash.ok, false);
   assert.equal(dryRunFlash.reason, 'flash-request-invalid');
+
+  const spoofedBinding = normalizeDebugLaunchAttachRequest({
+    mode: 'launch', ...OPEN, flash: { ...FLASH, sourceElfSha256: ELF_SHA },
+  });
+  assert.equal(spoofedBinding.ok, false);
+  assert.equal(spoofedBinding.reason, 'flash-request-invalid');
+  assert.match(spoofedBinding.message, /sourceElfSha256/);
+
+  // 公共字段白名单与 onClose 默认值只从五工具动作表派生。
+  const actionFields = DEBUG_FIVE_TOOL_ACTIONS.debug_session.open.allowed;
+  for (const field of actionFields) {
+    assert.equal(DEBUG_LAUNCH_ATTACH_OPEN_FIELDS.includes(field), true, `open field ${field}`);
+  }
+  assert.equal(DEBUG_FIVE_TOOL_ACTIONS.debug_session.launch.defaults.onClose, launch.value.onClose);
 
   const attachWithFlash = normalizeDebugLaunchAttachRequest({ mode: 'attach', ...OPEN, flash: FLASH });
   assert.equal(attachWithFlash.ok, false);

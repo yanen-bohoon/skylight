@@ -76,6 +76,7 @@ import {
   debugLaunchAttachWarnings,
   normalizeDebugLaunchAttachRequest,
   normalizeFirmwareIdentity,
+  normalizePlannedFirmware,
 } from './debug-launch-attach-contract.js';
 import { flashChipKey } from './flash-backend-contract.js';
 import { PersistentSessionError, persistentDebugIdentity } from './persistent-session-store.js';
@@ -3366,16 +3367,28 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const planRequest = flashSpec === null
       ? null
       : effectiveLaunchFlashRequest(flashSpec.planRequest, { target, probe });
-    const executeRequest = flashSpec === null
-      ? null
-      : effectiveLaunchFlashRequest(flashSpec.executeRequest, { target, probe });
-    let planned = null;
+    let plannedImageSha = null;
+    let plannedImageSize = null;
+    let plannedOffset = null;
+    let plannedChipKey = null;
+    let plannedBackend = null;
+    let plannedTransport = null;
+    let plannedBinding = null;
+    let planResult = null;
     if (mode === 'launch' && flashSpec !== null) {
       if (launchFlashCapability === null) {
         return {
           failure: debugEnvelopeError('unsupported', 'launch 烧录对齐缺少多后端 flash 能力', {
             stage: 'preflight', executed: false,
             details: { reason: 'flash-unavailable' },
+          }),
+        };
+      }
+      if (planRequest.verify !== true) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', 'launch 烧录对齐必须启用写入校验（verify:true），拒绝未校验写入', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-verify-required', argument: 'flash' },
           }),
         };
       }
@@ -3399,7 +3412,6 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         };
       }
       const planExec = launchFlashExec(ctx, scope, { target, probe, rawProbe, workspaceId });
-      let planResult;
       try {
         planResult = await launchFlashCapability.execute(planRequest, planExec);
       } catch (error) {
@@ -3416,8 +3428,111 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           failure: flashResultFailureEnvelope({ result: planResult, phase: 'plan', message: 'launch 烧录前校验失败，未进入烧录或调试' }),
         };
       }
-      planned = planResult.fingerprint ?? planResult.plan?.fingerprint ?? planResult.plan ?? null;
-      const plannedIdentity = normalizeFirmwareIdentity(planned);
+      const planDoc = isPlainObject(planResult.plan) ? planResult.plan : planResult;
+      const plannedIdentity = normalizePlannedFirmware(planResult);
+      plannedImageSha = plannedIdentity.imageSha256;
+      plannedImageSize = Number.isInteger(planDoc.size)
+        ? planDoc.size
+        : (Number.isInteger(planDoc.firmware?.size)
+          ? planDoc.firmware.size
+          : (Number.isInteger(plannedIdentity.imageSize) ? plannedIdentity.imageSize : null));
+      plannedOffset = textOf(planDoc.offset)
+        ?? textOf(isPlainObject(planDoc.firmware) ? planDoc.firmware.offset : null);
+      plannedChipKey = flashChipKey(
+        planDoc.chip ?? (isPlainObject(planDoc.firmware) ? planDoc.firmware.chip : null),
+      );
+      plannedBackend = textOf(planResult.backend) ?? textOf(planDoc.backend);
+      plannedTransport = textOf(planResult.transport) ?? textOf(planDoc.transport);
+      if (plannedImageSha === null) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', 'launch 烧录计划缺少镜像摘要，拒绝写入或开调', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-plan-invalid' },
+          }),
+        };
+      }
+      if (planRequest.sha256 !== null && planRequest.sha256 !== plannedImageSha) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划镜像摘要与请求固定值不一致，拒绝写入', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'flash-plan-mismatch',
+              expected: { imageSha256: planRequest.sha256 },
+              actual: { imageSha256: plannedImageSha },
+            },
+          }),
+        };
+      }
+      if (plannedImageSize === null) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', 'launch 烧录计划缺少镜像大小，拒绝写入或开调', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-plan-invalid' },
+          }),
+        };
+      }
+      if (planRequest.size !== null && planRequest.size !== plannedImageSize) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划镜像大小与请求固定值不一致，拒绝写入', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'flash-plan-mismatch',
+              expected: { imageSize: planRequest.size },
+              actual: { imageSize: plannedImageSize },
+            },
+          }),
+        };
+      }
+      if (planRequest.offset !== null && plannedOffset !== null
+        && planRequest.offset.toLowerCase() !== plannedOffset.toLowerCase()) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划写入偏移与请求不一致，拒绝写入', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'flash-plan-mismatch',
+              expected: { offset: planRequest.offset },
+              actual: { offset: plannedOffset },
+            },
+          }),
+        };
+      }
+      if (planRequest.expectedChip !== null && plannedChipKey !== null
+        && plannedChipKey !== flashChipKey(planRequest.expectedChip)) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划芯片与本次 debug 目标不一致，拒绝写入', {
+            stage: 'preflight', executed: false,
+            details: {
+              reason: 'flash-target-chip-mismatch',
+              expected: { chip: flashChipKey(planRequest.expectedChip) },
+              actual: { chip: plannedChipKey },
+            },
+          }),
+        };
+      }
+      if (planRequest.backend !== null && plannedBackend !== null && plannedBackend !== planRequest.backend) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划后端与请求不一致，拒绝写入', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-plan-mismatch', expected: { backend: planRequest.backend }, actual: { backend: plannedBackend } },
+          }),
+        };
+      }
+      if (planRequest.transport !== null && plannedTransport !== null && plannedTransport !== planRequest.transport) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划传输与请求不一致，拒绝写入', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-plan-mismatch', expected: { transport: planRequest.transport }, actual: { transport: plannedTransport } },
+          }),
+        };
+      }
+      if (planDoc.verify === false) {
+        return {
+          failure: debugEnvelopeError('invalid_argument', '烧录计划关闭了写入校验，拒绝进入烧录', {
+            stage: 'preflight', executed: false,
+            details: { reason: 'flash-verify-required', argument: 'flash' },
+          }),
+        };
+      }
       if (plannedIdentity.sourceElfSha256 !== null && plannedIdentity.sourceElfSha256 !== loadedElf.sha256) {
         return {
           failure: debugEnvelopeError('invalid_argument', '烧录计划固件指纹绑定的源 ELF 与本次 ELF 不一致', {
@@ -3430,6 +3545,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           }),
         };
       }
+      plannedBinding = plannedIdentity.sourceElfSha256 === null
+        ? null
+        : { sourceElfSha256: plannedIdentity.sourceElfSha256 };
     }
 
     let firmwareRaw = null;
@@ -3457,7 +3575,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const comparison = compareDebugElfWithFirmware({
       elf: { sha256: loadedElf.sha256, buildId: loadedElf.buildId },
       firmware: firmwareRaw,
-      plannedFirmware: planned,
+      plannedFirmware: planResult?.plan ?? planResult ?? null,
     });
     state.comparison = comparison;
     state.readFailed = readFailed;
@@ -3488,6 +3606,26 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }),
       };
     }
+    if (plannedBinding === null || plannedBinding.sourceElfSha256 !== loadedElf.sha256) {
+      return {
+        failure: debugEnvelopeError('invalid_argument', '缺少可信 ELF→镜像绑定（无法证明待写入 BIN 来自受控 ELF），拒绝写入', {
+          stage: 'preflight', executed: false,
+          details: {
+            reason: 'flash-elf-binding-unproven',
+            expected: { elfSha256: loadedElf.sha256 },
+            actual: { sourceElfSha256: plannedBinding?.sourceElfSha256 ?? null },
+          },
+        }),
+      };
+    }
+    if (plannedImageSha === null || plannedImageSize === null) {
+      return {
+        failure: debugEnvelopeError('invalid_argument', '烧录计划缺少可固定的镜像指纹，拒绝写入', {
+          stage: 'preflight', executed: false,
+          details: { reason: 'flash-plan-invalid' },
+        }),
+      };
+    }
     if (openCancellationRequested(ctx)) {
       return {
         failure: debugEnvelopeError('cancelled', '取消发生在烧录前', {
@@ -3495,6 +3633,21 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }),
       };
     }
+    // 固定计划对应的镜像摘要/大小/偏移/芯片/后端/探针绑定；执行请求只认这份快照。
+    const executeRequest = Object.freeze({
+      ...planRequest,
+      action: 'flash',
+      dryRun: false,
+      backend: plannedBackend ?? planRequest.backend ?? null,
+      transport: plannedTransport ?? planRequest.transport ?? null,
+      sha256: plannedImageSha,
+      expectedSha256: plannedImageSha,
+      sourceElfSha256: loadedElf.sha256,
+      verify: true,
+      size: plannedImageSize,
+      ...(plannedOffset === null ? {} : { offset: plannedOffset }),
+      ...(plannedChipKey === null ? {} : { expectedChip: plannedChipKey }),
+    });
     const flashExec = launchFlashExec(ctx, scope, { target, probe, rawProbe, workspaceId });
     let flashResult;
     try {
@@ -3521,7 +3674,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const summary = debugFlashOutcomeSummary(flashResult);
     state.flashSummary = { ...summary, performed: flashResult?.executed === true, phase: 'flash' };
     if (!(flashResult?.ok === true && flashResult?.executed === true
-      && flashResult?.outcome === 'succeeded' && flashResult?.cleanup?.ok !== false)) {
+      && flashResult?.outcome === 'succeeded' && flashResult?.verification === 'passed'
+      && flashResult?.cleanup?.ok !== false)) {
+      if (flashResult?.ok === true && flashResult?.executed === true
+        && flashResult?.outcome === 'succeeded' && flashResult?.verification !== 'passed') {
+        return {
+          failure: debugEnvelopeError('state_unknown', 'launch 烧录未确认本次写入校验通过，拒绝打开调试', {
+            stage: 'operation', executed: true, retryable: false, outcome: 'unknown',
+            verification: summary.verification,
+            ...(summary.flashId === null ? {} : { reference: summary.flashId }),
+            details: { reason: 'flash-verification-not-passed', flash: summary },
+          }),
+        };
+      }
       return {
         failure: flashResultFailureEnvelope({
           result: flashResult,
@@ -3555,8 +3720,22 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         };
       }
     }
-    const flashFingerprint = normalizeFirmwareIdentity(flashResult.fingerprint ?? flashResult.plan?.fingerprint ?? null);
-    if (flashFingerprint.sourceElfSha256 !== null && flashFingerprint.sourceElfSha256 !== loadedElf.sha256) {
+    const flashIdentity = normalizePlannedFirmware(flashResult);
+    if (flashIdentity.sourceElfSha256 === null) {
+      return {
+        failure: debugEnvelopeError('state_unknown', '烧录回执缺少可信 ELF→镜像绑定证据，拒绝交付调试', {
+          stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+          reference: summary.flashId ?? undefined,
+          details: {
+            reason: 'flash-elf-binding-unproven',
+            expected: { elfSha256: loadedElf.sha256 },
+            actual: { sourceElfSha256: null },
+            flash: summary,
+          },
+        }),
+      };
+    }
+    if (flashIdentity.sourceElfSha256 !== loadedElf.sha256) {
       return {
         failure: debugEnvelopeError('state_unknown', '烧录固件指纹绑定的源 ELF 与本次 ELF 不一致，拒绝打开调试', {
           stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
@@ -3564,7 +3743,39 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           details: {
             reason: 'flash-elf-mismatch',
             expected: { elfSha256: loadedElf.sha256 },
-            actual: { sourceElfSha256: flashFingerprint.sourceElfSha256 },
+            actual: { sourceElfSha256: flashIdentity.sourceElfSha256 },
+            flash: summary,
+          },
+        }),
+      };
+    }
+    const flashImageSha = flashIdentity.imageSha256;
+    if (flashImageSha === null || flashImageSha !== plannedImageSha) {
+      return {
+        failure: debugEnvelopeError('state_unknown', '烧录回执镜像指纹与已固定计划不一致，拒绝打开调试', {
+          stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+          reference: summary.flashId ?? undefined,
+          details: {
+            reason: 'flash-image-mismatch',
+            expected: { imageSha256: plannedImageSha },
+            actual: { imageSha256: flashImageSha },
+            flash: summary,
+          },
+        }),
+      };
+    }
+    const flashChipKeyValue = flashChipKey(
+      flashResult.chip ?? flashResult.plan?.chip ?? (isPlainObject(flashResult.plan?.firmware) ? flashResult.plan.firmware.chip : null),
+    );
+    if (plannedChipKey !== null && flashChipKeyValue !== null && flashChipKeyValue !== plannedChipKey) {
+      return {
+        failure: debugEnvelopeError('state_unknown', '烧录回执芯片与已固定计划不一致，拒绝打开调试', {
+          stage: 'operation', executed: true, retryable: false, outcome: 'unknown', verification: summary.verification,
+          reference: summary.flashId ?? undefined,
+          details: {
+            reason: 'flash-target-chip-mismatch',
+            expected: { chip: plannedChipKey },
+            actual: { chip: flashChipKeyValue },
             flash: summary,
           },
         }),
@@ -3580,8 +3791,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       };
     }
     loadedElf.match = {
-      verified: false,
-      basis: `launch flashed aligned firmware (${comparison.status}); onboard firmware readback not performed`,
+      verified: true,
+      basis: `launch flashed firmware verified and bound to controlled ELF (${comparison.status}; ${comparison.basis})`,
     };
     return { ok: true, comparison, warnings, flash: summary, readFailed };
   }
@@ -4099,6 +4310,30 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     reservation.physicalLock = lock;
     debugPhysicalLocks.set(ownerId, lock);
     return { ok: true, lock };
+  }
+
+  /**
+   * 最终提交前确保本次预占的共享物理锁覆盖所有新枚举物理键。
+   * 早期锁（launch/attach 烧录/读取间隙）可能只覆盖首次枚举路径；复枚举迁移到
+   * 新路径时必须原子扩锁，新键被他人占用则拒绝（外层 finally 释放原预占与旧锁）。
+   */
+  function ensurePhysicalPortLockCovers(reservation, probe) {
+    const keys = physicalPortKeysOfProbe(probe);
+    if (keys.length === 0) return { ok: false, reason: 'port-identity-unavailable' };
+    const existing = reservation.physicalLock;
+    if (existing === undefined || existing === null) {
+      return acquirePhysicalPortLock(reservation, probe);
+    }
+    const missing = keys.filter((key) => !existing.keys.includes(key));
+    if (missing.length === 0) return { ok: true, lock: existing };
+    if (typeof sharedPortLock.extend !== 'function') {
+      return { ok: false, reason: PHYSICAL_PORT_BUSY_REASON };
+    }
+    const extended = sharedPortLock.extend(existing.ownerId, existing.token, keys);
+    if (!extended) return { ok: false, reason: PHYSICAL_PORT_BUSY_REASON };
+    existing.keys = [...new Set([...existing.keys, ...keys])];
+    debugPhysicalLocks.set(existing.ownerId, existing);
+    return { ok: true, lock: existing };
   }
 
   function releasePhysicalPortLock(lock) {
@@ -4855,9 +5090,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return workspaceProblem;
     }
-    const portLock = reservation.physicalLock !== undefined && reservation.physicalLock !== null
-      ? { ok: true, lock: reservation.physicalLock }
-      : acquirePhysicalPortLock(reservation, finalRawProbe);
+    const portLock = ensurePhysicalPortLockCovers(reservation, finalRawProbe);
     if (portLock.ok !== true) {
       recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'busy', {
         reason: portLock.reason ?? PHYSICAL_PORT_BUSY_REASON,
