@@ -490,6 +490,7 @@ test('protocol: envelope keys and failure shape', () => {
       HEALTH: '/health',
       RPC: '/rpc',
       CLIENT_REGISTER: '/client/register',
+      CLIENT_REVOKE: '/client/revoke',
       EVENTS: '/events',
       MCP: '/mcp',
     },

@@ -34,6 +34,9 @@ const LOCAL_CODE_PREFIXES = Object.freeze(['cli/']);
  */
 const STATUS_UNAUTHORIZED = 401;
 
+/** 自行注销的等待上限：正常退出与 LRU 淘汰都只是 best-effort 回收，不能拖住调用方/退出。 */
+const REVOKE_DEADLINE_MS = 1500;
+
 /**
  * 一块"已知码"：只认 `HOST_CODES` 与 `cli/` 两支，其余一律不知道（返回 null）。
  *
@@ -168,6 +171,33 @@ export function createHostClient({
         return failure('host/internal', '/client/register 的回包里没有令牌');
       }
       return { ok: true, token: answer.payload.token, scope: answer.payload.scope ?? null };
+    },
+
+    /**
+     * `POST /client/revoke`：项目级令牌持有者自行注销该令牌（ADV-003：正常退出 / 本地 LRU 淘汰）。
+     *
+     * 只注销请求头里那把令牌本身，不需要 root token；令牌已失效（401）也视为已释放，幂等。
+     * 任何失败都不抛——回收是 best-effort，不能反过来打断工具调用或进程退出。
+     *
+     * @param {{ url: string, token: string, deadlineMs?: number }} input
+     * @returns {Promise<{ ok: boolean, revoked?: boolean, alreadyGone?: boolean }>}
+     */
+    async revoke({ url, token, deadlineMs: revokeDeadlineMs = REVOKE_DEADLINE_MS }) {
+      if (typeof token !== 'string' || token === '') return { ok: false };
+      const answer = await postJson(fetchImpl, url, ENDPOINTS.CLIENT_REVOKE, {
+        token,
+        body: {},
+        deadlineMs: revokeDeadlineMs,
+      });
+      if (answer.kind !== 'response') return { ok: false };
+      if (answer.status === STATUS_UNAUTHORIZED || answer.payload?.error?.code === 'host/unauthorized') {
+        return { ok: true, alreadyGone: true };
+      }
+      if (answer.payload?.ok === true && answer.payload.value?.revoked === true) {
+        return { ok: true, revoked: true };
+      }
+      // HTTP 200 + ok:true 但缺 value / value.revoked 不为 true 都不能证明主机确认释放，按未确认失败处理。
+      return { ok: false };
     },
 
     /**

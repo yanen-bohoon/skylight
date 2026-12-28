@@ -59,6 +59,18 @@ const IDENTITY_ARGUMENTS = Object.freeze(['projectKey', 'agent', 'scope']);
 /** 项目级令牌缓存上限（§5.4.2：LRU 32，防随机项目键耗尽内存）。 */
 const TOKEN_CACHE_LIMIT = 32;
 
+/**
+ * 注销收尾统一上限：每条注册累计最多尝试 3 次（普通退役首试一次，关闭阶段在剩余预算内补试），
+ * 同时在飞最多 4 笔；待处理上限 64 只约束“已尝试且失败、尚未释放”的积压记录，不淘汰尚未
+ * 首次尝试的注册（健康 Host 下排队首试必须全部发出）。关闭阶段总预算 3s，在在途调用全部
+ * 收尾之后才开始计时。单次尝试另受 1.5s 期限约束（host-client 的 /client/revoke 默认期限同口径）。
+ */
+const REVOKE_MAX_ATTEMPTS = 3;
+const REVOKE_MAX_CONCURRENT = 4;
+const REVOKE_MAX_FAILED_PENDING = 64;
+const REVOKE_ATTEMPT_TIMEOUT_MS = 1500;
+const CLOSE_REVOKE_BUDGET_MS = 3000;
+
 /** 一个旗标的值：`--name value` 与 `--name=value` 两种写法都认，取第一个。 */
 function flagValue(argv, name) {
   const list = Array.isArray(argv) ? argv : [];
@@ -251,6 +263,8 @@ export function createHostLink({
   warn = (message) => process.stderr.write(`${message}\n`),
   fetchImpl = fetch,
   client = createHostClient({ fetchImpl, warn }),
+  /** 仅独立 stdio 代理进程在退出时关闭全局 undici 连接池；进程内调用方传入的 link 不得破坏其全局 fetch。 */
+  closeGlobalDispatcher = false,
   project: legacyProject,
   agent,
   allowProjects,
@@ -273,12 +287,296 @@ export function createHostLink({
   let clientName = null;
 
   let link = null;
-  /** 项目级令牌缓存 `url + '\0' + project → token`（Map 插入序当 LRU）；主机换了整体作废。 */
+  /**
+   * 本进程发出的每一笔注册各自一条记录（按对象入 Set，不按 token 去重覆盖）：
+   * `{ token, url, project, uses, attempts, retired, revoked, dropped, queued, rawPending, failedSettled, revokePromise, cancelAttempt }`。
+   * 连接失效（forget）/ LRU 淘汰只改变生命周期状态，不丢原 Host URL；确认注销成功后移出。
+   */
+  const registrations = new Set();
+  /** 项目级令牌缓存 `url + '\0' + project → registration`（Map 插入序当 LRU）。 */
   const tokenCache = new Map();
-  /** 按项目去重的在飞注册 Promise，避免并发调用重复注册，也不阻塞其它项目。 */
+  /** 按项目去重的在飞注册 `key → { promise, waiters, record, result }`。 */
   const tokenInFlight = new Map();
   /** 缓存代数：forget() 递增，旧代在飞注册完成后不得回填新缓存。 */
   let cacheEpoch = 0;
+  let closing = false;
+  let activeCalls = 0;
+  let idleWaiters = [];
+  let disposePromise = null;
+  /** 注销调度：FIFO + 并发上限，attempts 累计在记录上；关闭阶段共用同一 closeDeadlineAt 预算。 */
+  const revokeQueue = [];
+  let revokeActive = 0;
+  let revokeCloseDeadlineAt = null;
+  const revokeChangeWaiters = [];
+  let overflowWarned = false;
+
+  /** 注销是否确认释放：必须 ok:true，并显式给出 revoked:true（或 host-client 的 alreadyGone）；裸 ok:true 不算。 */
+  const revokeConfirmed = (result) => (
+    result !== null && typeof result === 'object'
+    && result.ok === true
+    && (result.alreadyGone === true || result.revoked === true || result.value?.revoked === true)
+  );
+
+  function notifyRevokeChange() {
+    for (const resolve of revokeChangeWaiters.splice(0)) resolve();
+  }
+
+  function waitForRevokeChange(timeoutMs) {
+    if (timeoutMs <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (timer !== null) clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(done, timeoutMs);
+      revokeChangeWaiters.push(done);
+    });
+  }
+
+  function pumpRevokeQueue() {
+    while (revokeActive < REVOKE_MAX_CONCURRENT && revokeQueue.length > 0) {
+      const item = revokeQueue.shift();
+      const record = item?.record;
+      if (record === undefined) continue;
+      if (record.revokePromise !== null || record.rawPending > 0 || record.dropped || record.revoked) {
+        record.queued = false;
+        continue;
+      }
+      if (record.attempts >= REVOKE_MAX_ATTEMPTS) {
+        record.queued = false;
+        continue;
+      }
+      const deadlineAt = item.deadlineAt ?? (closing ? revokeCloseDeadlineAt : null);
+      if (deadlineAt !== null && Date.now() >= deadlineAt) {
+        record.queued = false;
+        continue;
+      }
+      startRevokeAttempt(record, deadlineAt);
+    }
+  }
+
+  /** 同步移除队列里已丢弃/已注销记录的引用，避免仍排队的首次请求被悄悄释放。 */
+  function removeQueuedRecord(record) {
+    if (record === null || record === undefined) return;
+    for (let index = revokeQueue.length - 1; index >= 0; index -= 1) {
+      if (revokeQueue[index]?.record === record) revokeQueue.splice(index, 1);
+    }
+    record.queued = false;
+  }
+
+  /**
+   * 一次有界注销尝试：只有 `revoked:true`（或 host-client 的 `alreadyGone`）才算确认释放；
+   * 裸 `{ok:true}`、`value.revoked:false`、异常/超时都保留记录、累计 attempts，不伪装成功。
+   *
+   * 并发槽位按“底层 client.revoke 真正兑现”计数（rawPending/revokeActive）：即使注入替身
+   * 忽略 deadline、不理会取消，也不能在旧请求仍挂起时再放 4 笔导致实际并发翻倍；同一条记录
+   * 同样在旧请求收益前不重叠重试。关闭截止时由 cancelAttempt 结束本轮等待并保留未确认状态。
+   */
+  function startRevokeAttempt(record, deadlineAt) {
+    record.queued = false;
+    if (record.rawPending > 0) return null;
+    record.attempts += 1;
+    record.rawPending += 1;
+    revokeActive += 1;
+    let timeoutMs = REVOKE_ATTEMPT_TIMEOUT_MS;
+    if (deadlineAt !== null && deadlineAt !== undefined) {
+      timeoutMs = Math.min(timeoutMs, Math.max(1, deadlineAt - Date.now()));
+    }
+    let settled = false;
+    let resolveAttempt;
+    const attempt = new Promise((resolve) => { resolveAttempt = resolve; });
+    const cancel = () => {
+      if (settled) return;
+      settled = true;
+      if (record.cancelAttempt === cancel) record.cancelAttempt = null;
+      resolveAttempt({ ok: false, timedOut: true });
+    };
+    record.cancelAttempt = cancel;
+    const releaseRaw = (normalized, late) => {
+      if (record.rawPending > 0) record.rawPending -= 1;
+      if (revokeActive > 0) revokeActive -= 1;
+      if (!late) return;
+      // 关闭截止后原请求才兑现：成功也要如实回收，失败则重新计入失败积压并唤醒收尾。
+      if (revokeConfirmed(normalized) && !record.revoked && !record.dropped) {
+        record.revoked = true;
+        registrations.delete(record);
+        removeQueuedRecord(record);
+      } else if (!revokeConfirmed(normalized)) {
+        record.failedSettled = true;
+        trimFailedPendingRevocations();
+      }
+      pumpRevokeQueue();
+      notifyRevokeChange();
+    };
+    const finish = (normalized) => {
+      if (settled) return false;
+      settled = true;
+      if (record.cancelAttempt === cancel) record.cancelAttempt = null;
+      resolveAttempt(normalized);
+      return true;
+    };
+    const promise = attempt.then((result) => {
+      if (record.revokePromise === promise) record.revokePromise = null;
+      if (revokeConfirmed(result)) {
+        record.revoked = true;
+        registrations.delete(record);
+        removeQueuedRecord(record);
+      } else {
+        if (result?.timedOut !== true) record.failedSettled = true;
+        trimFailedPendingRevocations();
+      }
+      pumpRevokeQueue();
+      notifyRevokeChange();
+      return result;
+    });
+    record.revokePromise = promise;
+    let raw;
+    try {
+      raw = client.revoke({ url: record.url, token: record.token, deadlineMs: timeoutMs });
+    } catch {
+      releaseRaw({ ok: false }, false);
+      finish({ ok: false });
+      return promise;
+    }
+    Promise.resolve(raw).then(
+      (result) => {
+        const normalized = result !== null && typeof result === 'object' ? result : { ok: false };
+        const wasPending = finish(normalized);
+        releaseRaw(normalized, !wasPending);
+      },
+      () => {
+        const wasPending = finish({ ok: false });
+        releaseRaw({ ok: false }, !wasPending);
+      },
+    );
+    return promise;
+  }
+
+  function enqueueRevoke(record, deadlineAt = null) {
+    if (record === null || record === undefined || record.dropped || record.revoked) return false;
+    if (record.queued || record.revokePromise !== null || record.rawPending > 0) return false;
+    if (record.attempts >= REVOKE_MAX_ATTEMPTS) return false;
+    if (typeof client?.revoke !== 'function') {
+      record.dropped = true;
+      registrations.delete(record);
+      removeQueuedRecord(record);
+      return false;
+    }
+    record.queued = true;
+    revokeQueue.push({ record, deadlineAt });
+    pumpRevokeQueue();
+    return true;
+  }
+
+  /**
+   * 仅对 failedSettled（至少一次尝试已真正结算为失败）、尚未确认释放的退役记录执行上限 64：
+   * 在途首试尚未结算不计入，等它结算为失败时先置 failedSettled 再计入；尚未首次尝试的注册
+   * 也不参与。已结算失败记录即便正在补试也计入积压总数，挑选丢弃对象时跳过当前在途条目并
+   * 同步清掉其队列引用。
+   */
+  function trimFailedPendingRevocations() {
+    const failed = [...registrations].filter((record) => (
+      record.retired && !record.revoked && !record.dropped
+      && record.failedSettled === true
+      && record.uses === 0
+    ));
+    let excess = failed.length - REVOKE_MAX_FAILED_PENDING;
+    if (excess <= 0) return;
+    for (const record of failed) {
+      if (excess <= 0) break;
+      if (record.revokePromise !== null || record.rawPending > 0) continue;
+      record.dropped = true;
+      registrations.delete(record);
+      removeQueuedRecord(record);
+      excess -= 1;
+      if (!overflowWarned) {
+        overflowWarned = true;
+        warn(`[mcp] 失败待注销注册超过 ${REVOKE_MAX_FAILED_PENDING} 条上限，已停止追踪最旧记录`);
+      }
+    }
+  }
+
+  /**
+   * 在途结束前不提前注销：`uses` 覆盖「已取得注册但还没发起 RPC」到「RPC/调用收尾」的完整区间。
+   * 普通阶段每条记录只在退役且无在途调用时首试一次，后续断流不重扫历史；补试留给关闭预算。
+   */
+  function maybeRevoke(record) {
+    if (closing || record === null || record === undefined) return;
+    if (!record.retired || record.uses > 0) return;
+    if (record.attempts === 0) enqueueRevoke(record, null);
+  }
+
+  function retireRecord(record) {
+    if (record === null || record === undefined) return;
+    if (record.retired) return;
+    record.retired = true;
+    trimFailedPendingRevocations();
+    maybeRevoke(record);
+  }
+
+  /** 每笔调用拿到一次租约；注册尚未返回时也先记等待者，解析时直接转成该记录的 uses。 */
+  function leaseOf(record) {
+    let released = false;
+    return {
+      ok: true,
+      token: record.token,
+      release() {
+        if (released) return;
+        released = true;
+        record.uses -= 1;
+        if (record.uses <= 0) {
+          record.uses = 0;
+          maybeRevoke(record);
+        }
+      },
+    };
+  }
+
+  /**
+   * 关闭阶段统一收尾：等待在飞注销结果，并在剩余预算内对仍未确认释放的注册补试（受每条累计
+   * 尝试上限与并发上限约束）；到预算仍未成功则取消在飞尝试并保留未确认状态，不当作已释放。
+   */
+  async function drainRevocations() {
+    const deadlineAt = revokeCloseDeadlineAt;
+    for (const record of [...registrations]) record.retired = true;
+    trimFailedPendingRevocations();
+    for (;;) {
+      if (deadlineAt !== null && Date.now() >= deadlineAt) {
+        const cancels = [];
+        for (const record of [...registrations]) {
+          if (record.revokePromise !== null && typeof record.cancelAttempt === 'function') {
+            const pendingAttempt = record.revokePromise;
+            record.cancelAttempt();
+            cancels.push(pendingAttempt);
+          }
+        }
+        if (cancels.length > 0) await Promise.allSettled(cancels);
+        for (const item of revokeQueue.splice(0)) {
+          if (item?.record !== undefined) item.record.queued = false;
+        }
+        break;
+      }
+      for (const record of [...registrations]) {
+        if (record.revoked || record.dropped) continue;
+        if (record.revokePromise !== null || record.rawPending > 0 || record.queued) continue;
+        if (record.attempts >= REVOKE_MAX_ATTEMPTS) continue;
+        if (deadlineAt !== null && Date.now() >= deadlineAt) break;
+        enqueueRevoke(record, deadlineAt);
+      }
+      let active = 0;
+      for (const record of [...registrations]) {
+        if (record.revokePromise !== null || record.rawPending > 0 || record.queued) active += 1;
+      }
+      if (active === 0) break;
+      const remaining = deadlineAt === null ? REVOKE_ATTEMPT_TIMEOUT_MS : deadlineAt - Date.now();
+      if (remaining <= 0) continue;
+      await waitForRevokeChange(remaining);
+    }
+  }
   let launched = false;
   let launchInFlight = null;
   let connectedOnce = false;
@@ -288,54 +586,94 @@ export function createHostLink({
 
   const notRunning = () => failure('host-not-running', NOT_RUNNING_MESSAGE);
 
-  /**
-   * 换某项目的项目级令牌（§5.4.2）：同一连接同一项目只注册一次，并发共享同一在飞 Promise；
-   * 不同项目各自注册、互不阻塞。root token 只用于 `/client/register`，绝不交给 `/rpc`。
-   */
-  function ensureProjectToken(target, project) {
+  /** 从缓存或共享注册拿到项目级令牌租约；失败回 `{ ok:false, error }`。 */
+  function acquireProjectToken(target, project) {
     const key = `${target.url}\0${project}`;
-    if (tokenCache.has(key)) {
-      const token = tokenCache.get(key);
+    const cached = tokenCache.get(key);
+    if (cached !== undefined) {
       tokenCache.delete(key);
-      tokenCache.set(key, token);
-      return Promise.resolve({ ok: true, token });
+      tokenCache.set(key, cached);
+      cached.uses += 1;
+      return Promise.resolve(leaseOf(cached));
     }
-    const pending = tokenInFlight.get(key);
-    if (pending !== undefined) return pending;
-    const epoch = cacheEpoch;
-    const promise = client.register({
-      url: target.url,
-      rootToken: target.token,
-      project,
-      agent: resolveAgent({ flag: agentFlag, env, clientInfoName: clientName }),
-      pid,
-    }).then((registered) => {
-      if (registered.ok !== true) {
-        warn(`[mcp] /client/register 被拒：${registered.error?.code} ${registered.error?.message ?? ''}`);
-        return registered;
-      }
-      if (epoch === cacheEpoch && typeof registered.token === 'string' && registered.token !== '') {
-        tokenCache.set(key, registered.token);
-        while (tokenCache.size > TOKEN_CACHE_LIMIT) {
-          const oldest = tokenCache.keys().next().value;
-          if (oldest === undefined) break;
-          tokenCache.delete(oldest);
+    let entry = tokenInFlight.get(key);
+    if (entry === undefined) {
+      const epoch = cacheEpoch;
+      entry = { waiters: 0, record: null, result: null, promise: null };
+      entry.promise = client.register({
+        url: target.url,
+        rootToken: target.token,
+        project,
+        agent: resolveAgent({ flag: agentFlag, env, clientInfoName: clientName }),
+        pid,
+      }).then((registered) => {
+        if (registered.ok !== true) {
+          warn(`[mcp] /client/register 被拒：${registered.error?.code} ${registered.error?.message ?? ''}`);
+          entry.result = registered;
+          return registered;
         }
-      }
-      return registered;
-    }).finally(() => {
-      if (tokenInFlight.get(key) === promise) tokenInFlight.delete(key);
+        const token = registered.token;
+        if (typeof token !== 'string' || token === '') {
+          entry.result = failure('host/internal', '/client/register 的回包里没有令牌');
+          return entry.result;
+        }
+        const record = {
+          token,
+          url: target.url,
+          project,
+          // 先记账再入缓存/淘汰：所有已加入的调用在解析瞬间即受保护，不会被立刻注销。
+          uses: entry.waiters,
+          attempts: 0,
+          retired: false,
+          revoked: false,
+          dropped: false,
+          queued: false,
+          failedSettled: false,
+          rawPending: 0,
+          revokePromise: null,
+          cancelAttempt: null,
+        };
+        entry.record = record;
+        entry.result = registered;
+        registrations.add(record);
+        if (epoch === cacheEpoch) {
+          tokenCache.set(key, record);
+          const evicted = [];
+          while (tokenCache.size > TOKEN_CACHE_LIMIT) {
+            const oldest = tokenCache.keys().next().value;
+            if (oldest === undefined) break;
+            const evictedRecord = tokenCache.get(oldest);
+            tokenCache.delete(oldest);
+            if (evictedRecord !== undefined) evicted.push(evictedRecord);
+          }
+          for (const evictedRecord of evicted) retireRecord(evictedRecord);
+        } else {
+          // 注册期间连接已失效：不回到新代缓存，但记录保留原 Host URL，用完即注销。
+          retireRecord(record);
+        }
+        return registered;
+      }).finally(() => {
+        if (tokenInFlight.get(key) === entry) tokenInFlight.delete(key);
+      });
+      tokenInFlight.set(key, entry);
+    }
+    entry.waiters += 1;
+    return entry.promise.then((registered) => {
+      if (registered.ok !== true) return { ok: false, error: registered.error };
+      return leaseOf(entry.record);
     });
-    tokenInFlight.set(key, promise);
-    return promise;
   }
 
-  /** 清掉"这一台主机上的一切"：连接与全部项目令牌一起作废（主机重启即全部失效）。 */
+  /**
+   * 连接失效：只清连接归属与项目缓存（旧代在飞注册不得回填），**不清注册记录**。
+   * 已有记录保留原 Host URL 并标记 retired：可访问时按每把令牌的期限有界注销；否则留待 dispose 重试。
+   */
   function forget() {
     link = null;
     cacheEpoch += 1;
     tokenCache.clear();
     tokenInFlight.clear();
+    for (const record of [...registrations]) retireRecord(record);
   }
 
   /** 主机回的 `host/unauthorized`：信封里的码，或 401 无信封被客户端归一成的同一个码。 */
@@ -551,14 +889,19 @@ export function createHostLink({
   async function attempt(toolName, request, project, signal = null, deadlineMs = undefined) {
     const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
     if (target.ok !== true) return { kind: 'refused', error: target.error };
-    const pass = await ensureProjectToken(target, project);
+    const pass = await acquireProjectToken(target, project);
     if (pass.ok !== true) return { kind: 'refused', error: pass.error };
     // §8.1：debug.* 不进入公开 /rpc 动作面；MCP 工具经 /mcp 的 tools/call 进入同一个 Host 服务。
+    // 租约从取得令牌（含注册返回前的等待者计数）一直占用到调用收尾，LRU/关闭不得提前注销。
     const options = deadlineMs === undefined ? { signal } : { signal, deadlineMs };
-    if (toolName.startsWith('debug_')) {
-      return client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
+    try {
+      if (toolName.startsWith('debug_')) {
+        return await client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
+      }
+      return await client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
+    } finally {
+      pass.release();
     }
-    return client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
   }
 
   /**
@@ -607,40 +950,48 @@ export function createHostLink({
      * @param {{ signal?: AbortSignal | null }} [options]
      */
     async callTool(toolName, args = {}, options = {}) {
-      const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
-      const projectProblem = mcpProjectKeyProblem(source.project);
-      if (projectProblem !== null) {
-        const missing = !Object.hasOwn(source, 'project')
-          || source.project === undefined
-          || source.project === null;
-        return failure(
-          'tool/invalid-arguments',
-          missing ? 'missing required argument project' : `project: ${projectProblem}`,
-        );
+      // 关闭开始后不再接收新调用；已在飞（含等待注册返回 / 已拿令牌未发 RPC）的调用由 dispose 等完。
+      if (closing) return notRunning();
+      activeCalls += 1;
+      try {
+        const source = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
+        const projectProblem = mcpProjectKeyProblem(source.project);
+        if (projectProblem !== null) {
+          const missing = !Object.hasOwn(source, 'project')
+            || source.project === undefined
+            || source.project === null;
+          return failure(
+            'tool/invalid-arguments',
+            missing ? 'missing required argument project' : `project: ${projectProblem}`,
+          );
+        }
+        const project = projectOf(source);
+        if (project === null) return failure('tool/invalid-arguments', 'project: projectKey must be a non-empty string');
+        if (allowSet.size > 0 && !allowSet.has(project)) {
+          return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
+        }
+        const debugTool = toolName.startsWith('debug_');
+        // debug 工具走 /mcp：/rpc 只保留既有 41 个公开动作面。参数仍做同样的身份剥离。
+        const request = debugTool
+          ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
+          : rpcRequest(toolName, withoutIdentity(source));
+        const deadlineMs = operationDeadlineMs(source);
+        const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
+        if (toolName !== 'serial_status' || result.ok !== true) return result;
+        const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
+        // 第三阶段跨周期报告：带 asOf/cycles/devices 的报告原样透传（不加宿主路径，不丢字段）。
+        if (Object.hasOwn(value, 'asOf') || Object.hasOwn(value, 'cycles') || Object.hasOwn(value, 'devices')) {
+          return { ok: true, value: { ...value } };
+        }
+        // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
+        return {
+          ok: true,
+          value: { host: { running: true }, sessions: Array.isArray(value.sessions) ? value.sessions : [] },
+        };
+      } finally {
+        activeCalls -= 1;
+        if (activeCalls === 0) for (const resolve of idleWaiters.splice(0)) resolve();
       }
-      const project = projectOf(source);
-      if (project === null) return failure('tool/invalid-arguments', 'project: projectKey must be a non-empty string');
-      if (allowSet.size > 0 && !allowSet.has(project)) {
-        return failure('session/scope-required', `project is not allowed by the proxy allowlist: ${project}`);
-      }
-      const debugTool = toolName.startsWith('debug_');
-      // debug 工具走 /mcp：/rpc 只保留既有 41 个公开动作面。参数仍做同样的身份剥离。
-      const request = debugTool
-        ? { action: rpcRequest(toolName, withoutIdentity(source)).action, params: withoutIdentity(source) }
-        : rpcRequest(toolName, withoutIdentity(source));
-      const deadlineMs = operationDeadlineMs(source);
-      const result = await exchange(toolName, request, project, false, options?.signal ?? null, deadlineMs);
-      if (toolName !== 'serial_status' || result.ok !== true) return result;
-      const value = result.value !== null && typeof result.value === 'object' ? result.value : {};
-      // 第三阶段跨周期报告：带 asOf/cycles/devices 的报告原样透传（不加宿主路径，不丢字段）。
-      if (Object.hasOwn(value, 'asOf') || Object.hasOwn(value, 'cycles') || Object.hasOwn(value, 'devices')) {
-        return { ok: true, value: { ...value } };
-      }
-      // §4.7 结果映射：`{ok, host:{running}, sessions}`；running 由 ensureLiveLink 的 /health 探活担保。
-      return {
-        ok: true,
-        value: { host: { running: true }, sessions: Array.isArray(value.sessions) ? value.sessions : [] },
-      };
     },
     /** MCP `initialize.clientInfo`：agent 身份的最后一档（§4.7），第一次工具调用前到达。 */
     noteClientInfo(info) {
@@ -649,6 +1000,13 @@ export function createHostLink({
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
+    /** 供测试与诊断观察：当前注销跟踪的映射/队列/在途与项目缓存数量。 */
+    revocationStats: () => ({
+      tracked: registrations.size,
+      queued: revokeQueue.length,
+      active: revokeActive,
+      cached: tokenCache.size,
+    }),
     /** 直连已运行 Host 的入口（子进程测试/诊断用）：跳过发现与拉起，仍走项目令牌注册。 */
     primeLink(target) {
       link = linkOf({
@@ -661,17 +1019,40 @@ export function createHostLink({
       if (link !== null) connectedOnce = true;
       return link !== null;
     },
-    /** 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。 */
-    async dispose() {
-      if (spawnedChild !== null) {
-        try { spawnedChild.unref(); } catch {}
-        for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
-          try { stream?.destroy?.(); } catch {}
+    /**
+     * 进程退出前收尾：不打断已拉起的主机，只释放本进程持有的管道与连接池。
+     *
+     * 重复调用共享同一次收尾：先等在关闭开始前已进入的调用全部收尾（尚未返回的注册、已取得
+     * 注册但尚未发起 RPC、在飞 RPC 都算），在途结束前不提前注销；随后等待在飞注销结果，并在
+     * 关闭预算内对仍未确认释放的注册按原 Host URL 补试（受每条累计尝试/并发/待处理上限与
+     * 剩余预算约束，未确认不当作成功）；最后才释放管道与连接池。
+     */
+    dispose() {
+      if (disposePromise !== null) return disposePromise;
+      closing = true;
+      disposePromise = (async () => {
+        while (activeCalls > 0) await new Promise((resolve) => idleWaiters.push(resolve));
+        // 注销预算从在途调用全部收尾之后才开始计时：晚完成的调用仍享有完整首次注销预算。
+        revokeCloseDeadlineAt = Date.now() + CLOSE_REVOKE_BUDGET_MS;
+        await drainRevocations();
+        // 关闭收尾完成后不再重试：一并释放未确认记录的映射/队列/缓存引用，不当作已释放。
+        registrations.clear();
+        revokeQueue.length = 0;
+        tokenCache.clear();
+        tokenInFlight.clear();
+        if (spawnedChild !== null) {
+          try { spawnedChild.unref(); } catch {}
+          for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
+            try { stream?.destroy?.(); } catch {}
+          }
+          spawnedChild = null;
         }
-        spawnedChild = null;
-      }
-      const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.1')];
-      try { await dispatcher?.close?.(); } catch {}
+        if (closeGlobalDispatcher) {
+          const dispatcher = globalThis[Symbol.for('undici.globalDispatcher.1')];
+          try { await dispatcher?.close?.(); } catch {}
+        }
+      })();
+      return disposePromise;
     },
   });
 }
@@ -842,7 +1223,7 @@ export async function runStdioProxyProcess({
   const url = argValue('--url') ?? env.SKYLIGHT_MCP_HOST_URL ?? null;
   const rootToken = argValue('--root-token') ?? env.SKYLIGHT_MCP_ROOT_TOKEN ?? null;
   const pid = Number(argValue('--pid') ?? env.SKYLIGHT_MCP_HOST_PID ?? process.pid);
-  const host = createHostLink({ env });
+  const host = createHostLink({ env, closeGlobalDispatcher: true });
   if (url && rootToken && typeof host.primeLink === 'function') {
     host.primeLink({ url, token: rootToken, pid });
   }

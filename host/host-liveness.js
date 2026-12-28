@@ -98,6 +98,23 @@ export function createHostLiveness({
   }
 
   /**
+   * 按可信 clientId 回收占用：只清这些注销客户端自己的条目，绝不按 pid 猜删同进程的其他
+   * 活跃客户端（同 pid 多令牌是正常场景，如一个 MCP proxy 的多个项目）。
+   */
+  function forgetClients(clientIds) {
+    if (!Array.isArray(clientIds) || clientIds.length === 0) return 0;
+    const dropped = new Set(clientIds.filter((id) => Number.isInteger(id)));
+    let removed = 0;
+    for (const [token, entry] of [...sessions.entries()]) {
+      if (!dropped.has(entry.clientId)) continue;
+      sessions.delete(token);
+      removed += 1;
+    }
+    if (removed > 0) notifyChange();
+    return removed;
+  }
+
+  /**
    * 巡检占用变化：客户端进程退出不会主动调用 leave，只能由定时巡检比对签名。
    * 先移除已退出进程的登记，再在签名变化时通知监听者（组合根据此发布 host.state，
    * 让已打开窗口重新拉取 host.status/occupancy 并刷新停止菜单）；纯读场景仍走 snapshot。
@@ -235,6 +252,7 @@ export function createHostLiveness({
   return Object.freeze({
     touch,
     leave,
+    forgetClients,
     refresh,
     operationBegin,
     operationEnd,

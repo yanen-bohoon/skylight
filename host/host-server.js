@@ -41,6 +41,7 @@ import {
 } from './mcp-face.js';
 import { mcpProjectKeyProblem, resolveProjectKey, entryVisible, GLOBAL_SCOPE } from './project-scope.js';
 import { registerChannelStream } from './stream.js';
+import { observeClientRevocations } from './client-registry.js';
 
 /** HTTP 状态（§4.1）：成功 200 / 领域失败 400 / 令牌不对 401 / 主机内部异常 500。 */
 export const STATUS_OK = 200;
@@ -321,6 +322,7 @@ export function createHostServer({
   const shellConnections = new Set();
   let attachedShell = null;
   let hostState = 'starting';
+  let stopClientRevocationObserver = null;
   let transientSeq = 0;
   let server = null;
   let listening = null;
@@ -394,11 +396,13 @@ export function createHostServer({
     };
   }
 
-  function registeredRecord(token) {
+  // 从唯一授权点取可信主体标识与登记记录（不比字符串、不查第二次）。
+  function authorizedIdentityOf(token) {
     try {
-      return clientRegistry?.authorize?.(token)?.record ?? null;
+      const { clientId = null, record = null } = clientRegistry?.authorize?.(token) ?? {};
+      return { clientId, record };
     } catch {
-      return null;
+      return { clientId: null, record: null };
     }
   }
 
@@ -412,6 +416,21 @@ export function createHostServer({
     return claimedKind === undefined || claimedKind === 'shell';
   }
 
+  /**
+   * 可信客户端注销回收：只清掉这批已注销 clientId 的占用条目；其余客户端（含同 pid 的
+   * 其他活跃项目令牌）一律不动，存活选择与身份复核也不受影响。
+   */
+  if (liveness !== null && typeof clientRegistry === 'object' && clientRegistry !== null
+    && typeof observeClientRevocations === 'function') {
+    try {
+      stopClientRevocationObserver = observeClientRevocations(clientRegistry, (clientIds) => {
+        liveness.forgetClients(clientIds);
+      });
+    } catch {
+      stopClientRevocationObserver = null;
+    }
+  }
+
   function touchClient(token, { record = undefined } = {}) {
     if (liveness === null || typeof token !== 'string' || token === '') return;
     // 只有通过注册表令牌校验的调用才允许改变占用：未知/非法 token 若先 touch 成
@@ -420,9 +439,10 @@ export function createHostServer({
     if (scope === null) return;
     // root token 不产生持久占用：shell 是本应用面板，cli/mcp 是瞬时请求（走 transient 操作）。
     if (scope.level === 'global') return;
-    const resolved = record === undefined ? registeredRecord(token) : record;
+    const identity = authorizedIdentityOf(token);
+    const resolved = record === undefined ? identity.record : record;
     if (resolved === null || resolved === undefined) return;
-    liveness.touch(token, { record: resolved });
+    liveness.touch(token, { clientId: identity.clientId, record: resolved });
   }
 
   function beginTransientOperation({ token, operationId, claimedKind }) {
@@ -701,6 +721,31 @@ export function createHostServer({
     }
   }
 
+  /**
+   * `/client/revoke`：项目级令牌持有者自行注销自己的令牌（ADV-003：正常退出 / 本地 LRU 淘汰
+   * 走同一条可信注册生命周期）。只认请求头里的那把令牌本身；root token 不在此注销，返回 400。
+   */
+  async function handleRevoke(request, response) {
+    const token = clientTokenOf(request);
+    const scope = scopeOfToken(token);
+    if (scope === null) {
+      return sendJson(response, STATUS_UNAUTHORIZED, unauthorizedFailure());
+    }
+    if (scope.level !== 'project') {
+      return sendJson(response, STATUS_BAD_REQUEST, failure(VALIDATION_FAILED_CODE, '只有项目级令牌可以自行注销'));
+    }
+    if (liveness !== null && !liveness.admitsNewConnection()) {
+      return sendJson(response, STATUS_CONFLICT, failure('host/shutting-down', '主机正在停止，拒绝新请求'));
+    }
+    let revoked = false;
+    try {
+      revoked = clientRegistry?.revoke?.(token) === true;
+    } catch {
+      revoked = false;
+    }
+    return sendJson(response, STATUS_OK, { ok: true, value: { revoked } });
+  }
+
   /** `/events`：WS upgrade，`?token=` 鉴权；首帧 reset 与回放由 U8 的 `subscribe()` 保证。 */
   async function handleEventsUpgrade(request, socket, head) {
     const token = clientTokenOf(request);
@@ -898,6 +943,7 @@ export function createHostServer({
     if (request.method === 'POST' && pathname === ENDPOINTS.RPC) return handleRpc(request, response);
     if (request.method === 'POST' && pathname === ENDPOINTS.MCP) return handleMcp(request, response);
     if (request.method === 'POST' && pathname === ENDPOINTS.CLIENT_REGISTER) return handleRegister(request, response);
+    if (request.method === 'POST' && pathname === ENDPOINTS.CLIENT_REVOKE) return handleRevoke(request, response);
     // `/events` 与两条流是 upgrade，不走这里。
     return sendJson(response, STATUS_NOT_FOUND, failure(INTERNAL, `没有这个路由：${request.method} ${pathname}`));
   }
@@ -940,6 +986,10 @@ export function createHostServer({
 
   /** 关服务器：先撤传输路由，再断连接，最后 close。幂等。 */
   async function close() {
+    if (stopClientRevocationObserver !== null) {
+      stopClientRevocationObserver();
+      stopClientRevocationObserver = null;
+    }
     for (const dispose of streamDisposers) {
       try {
         dispose();
