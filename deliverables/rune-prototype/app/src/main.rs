@@ -259,6 +259,50 @@ impl SessionEdit {
     }
 }
 
+/// PR-B：确认框种类（仅人工主动接管与断开需要二次确认）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DebugConfirmKind {
+    Takeover,
+    Disconnect,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct DebugConfirm {
+    session_id: String,
+    generation: u64,
+    kind: DebugConfirmKind,
+}
+
+/// 一次在途接管动作：所有按钮禁用 + 「请求中」徽标；不乐观更新任何会话字段。
+#[derive(Clone, Debug, PartialEq)]
+struct DebugPending {
+    request_id: u64,
+    session_id: String,
+    generation: u64,
+    op: String,
+}
+
+/// 结构化失败的最小展示：`{code} · {reason}`（reason 为空只显示 code）。
+#[derive(Clone, Debug, PartialEq)]
+struct DebugError {
+    session_id: String,
+    code: String,
+    reason: String,
+}
+
+/// 清理未确认快照：会话关闭失败/未核验后即使离开观测列表，主区仍如实显示
+/// 「清理未确认 / CPU 未知 / 占用未知」与原会话标识，不显示已断开、不自动重试。
+#[derive(Clone, Debug, PartialEq)]
+struct DebugCleanupFailure {
+    session_id: String,
+    generation: u64,
+    device_ref: String,
+    probe_ref: String,
+    agent: String,
+    code: String,
+    reason: String,
+}
+
 struct State {
     scene: Scene,
     dark: bool,
@@ -532,6 +576,12 @@ struct State {
     /// B6：Debug 只读观测缓存（只消费 shell-only `devices.list`/`devices.state` 的 `recent`；
     /// 窗口零 `debug.*`，场景展开只读本地缓存、不发请求）。
     observe: observe::Store,
+    /// PR-B：人工主动接管的本地交互状态（确认框/在途请求/失败/清理未确认快照）。
+    debug_confirm: Option<DebugConfirm>,
+    debug_pending: Option<DebugPending>,
+    debug_error: Option<DebugError>,
+    debug_cleanup_failed: Option<DebugCleanupFailure>,
+    debug_request_seq: u64,
     /// B6：每个会话当前展开的记录 key（本地 UI 状态；键为 sessionId；分栏各会话独立）。
     observe_reading: std::collections::HashMap<String, String>,
     /// B6：每个会话的记录面板是否展开（按需展开；纯本地切换，零请求）。
@@ -1082,6 +1132,11 @@ impl Default for State {
             host_dropped_lines: 0,
             host_stale_discarded: 0,
             observe: observe::Store::default(),
+            debug_confirm: None,
+            debug_pending: None,
+            debug_error: None,
+            debug_cleanup_failed: None,
+            debug_request_seq: 0,
             observe_reading: std::collections::HashMap::new(),
             observe_open: std::collections::HashMap::new(),
             history: history::HistoryState::default(),
@@ -4109,6 +4164,7 @@ mod tests {
         let failure = host_source::RpcFailure {
             code: "project/duplicate".into(),
             message: "项目名称已存在".into(),
+            reason: String::new(),
             status: Some(409),
             transport: false,
         };
@@ -4239,6 +4295,7 @@ mod tests {
         let failure = host_source::RpcFailure {
             code: "port/update-unsupported".into(),
             message: "已打开的串口会话仅支持在线修改波特率".into(),
+            reason: String::new(),
             status: Some(400),
             transport: false,
         };
@@ -4297,6 +4354,7 @@ mod tests {
         let failure = host_source::RpcFailure {
             code: "session/validation-failed".into(),
             message: "项目名称已存在：P2".into(),
+            reason: String::new(),
             status: Some(400),
             transport: false,
         };

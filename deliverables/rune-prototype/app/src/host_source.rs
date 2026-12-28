@@ -39,6 +39,8 @@ const ALLOWED_RPC_ACTIONS: &[&str] = &[
         "shell.ports",
         "projects.list", "projects.create", "projects.rename",
         "sessions.persistent.rounds", "sessions.persistent.timeline",
+    // PR-B：仅调试会话人工接管（壳专用能力；root+shell 身份）。窗口不调用调试五工具动作。
+    "shell.debug.takeover",
 ];
 
 /// B6：只读观测轮询间隔（与 Electron v1.3 `DEVICE_STATUS_POLL_MS` 同口径）。
@@ -108,6 +110,17 @@ pub struct SessionInfo {
     pub debug: Option<DebugSessionInfo>,
 }
 
+/// PR-B：本机人工主动接管的观测投影（与 sessionId + generation 绑定）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugTakeoverInfo {
+    pub active: bool,
+    pub actor: String,
+    pub kind: String,
+    pub session_id: String,
+    pub generation: u64,
+    pub acquired_at: f64,
+}
+
 /// debug-tool-service 的只读会话观测（与 Host `sessions.list`/`/events sessions.reset` 共用数据源）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugSessionInfo {
@@ -120,20 +133,44 @@ pub struct DebugSessionInfo {
     pub cpu_state: String,
     pub cpu_halted: bool,
     pub cpu_source: String,
+    pub cpu_stale: bool,
     pub link_state: String,
     pub occupancy: String,
     pub agent: String,
+    pub stale: bool,
+    pub takeover: Option<DebugTakeoverInfo>,
 }
 
 impl DebugSessionInfo {
-    /// 工作区树里的只读摘要：先放 CPU / 链路 / 占用等关键状态，再放 deviceRef /
+    /// 人工接管是否有效绑定到当前会话与代次。
+    pub fn takeover_active(&self) -> bool {
+        self.takeover.as_ref().is_some_and(|takeover| {
+            takeover.active && takeover.generation == self.generation && takeover.session_id == self.session_id
+        })
+    }
+
+    /// 与 #30 F1 同口径的陈旧判据：链路离线或 CPU 观测已被标 stale（不把空闲计时当陈旧）。
+    pub fn effectively_stale(&self) -> bool {
+        self.link_state == "offline" || self.cpu_stale
+    }
+
+    /// 需要独立展示 `陈旧` 的判据：上述链路/CPU 陈旧，或 Host 观测投影自身已过期。
+    pub fn stale_marker(&self) -> bool {
+        self.effectively_stale() || self.stale
+    }
+
+    /// 工作区树里的只读摘要：先放 CPU / 链路 / 陈旧 / 占用等关键状态，再放 deviceRef /
     /// probeRef / 持有 Agent，避免窄行单行截断时把 CPU 等关键字段遮住。
+    /// 陈旧观测不把 lastKnownState/cpu_state 冒充当前事实：显示 `CPU 未知` 并独立标 `陈旧`。
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        parts.push(if self.cpu_halted {
+        let stale = self.stale_marker();
+        parts.push(if stale || self.cpu_state.is_empty() || self.cpu_state == "unknown" {
+            "CPU 未知".to_string()
+        } else if self.cpu_halted {
             "CPU 已暂停".to_string()
         } else {
-            format!("CPU {}", if self.cpu_state.is_empty() { "unknown" } else { self.cpu_state.as_str() })
+            format!("CPU {}", self.cpu_state)
         });
         parts.push(format!(
             "链路 {}",
@@ -143,6 +180,9 @@ impl DebugSessionInfo {
                 _ => "未知",
             }
         ));
+        if stale {
+            parts.push("陈旧".to_string());
+        }
         parts.push(format!(
             "占用 {}",
             match self.occupancy.as_str() {
@@ -440,6 +480,14 @@ pub enum HostEvent {
     SessionEdit { request_id: u64, outcome: Result<Json, RpcFailure> },
     /// B6：某匹配设备的 `devices.state` 只读投影（含 `recent`）。
     DeviceState { device_id: String, json: Json, at: f64 },
+    /// PR-B：人工主动接管动作（acquire/release/halt/resume/close）的 Host 读回结果。
+    DebugTakeover {
+        request_id: u64,
+        session_id: String,
+        generation: u64,
+        op: String,
+        outcome: Result<Json, RpcFailure>,
+    },
     /// B6：单设备状态读取失败（保留上一拍数据并提示）。
     DeviceStateError { device_id: String, message: String, at: f64 },
     /// B6：设备列表轮询失败（保留上一拍数据并提示）。
@@ -477,6 +525,8 @@ fn log_host_time(row: &Json) -> Option<f64> {
 pub struct RpcFailure {
     pub code: String,
     pub message: String,
+    /// Host error.details.reason（结构化原因，如 session-taken-over / debug-register-cleanup-failed）。
+    pub reason: String,
     pub status: Option<u16>,
     pub transport: bool,
 }
@@ -538,6 +588,14 @@ pub(crate) enum HostCommand {
         session_id: String,
         name: Option<String>,
         serial: Option<SerialConfigPatch>,
+    },
+    /// PR-B：调试会话人工主动接管（壳专用 `shell.debug.takeover`）。
+    DebugTakeover {
+        request_id: u64,
+        op: String,
+        project_key: String,
+        session_id: String,
+        generation: u64,
     },
 }
 
@@ -647,6 +705,23 @@ fn run_commands(
             send_main(&events, HostEvent::B6 { request_id: request.request_id, outcome });
         });
     }
+    // PR-B：人工主动接管（acquire/release/halt/resume/close）经独立单槽线程，
+    // 不阻塞输入；Host 响应（含读回观测）由主线程按 request_id 核对。
+    let (takeover_tx, takeover_rx) = std::sync::mpsc::sync_channel::<(
+        Endpoint, u64, String, String, String, u64,
+    )>(2);
+    {
+        let events = tx.clone();
+        thread::spawn(move || while let Ok((ep, request_id, op, project_key, session_id, generation)) = takeover_rx.recv() {
+            let params = debug_takeover_params(&op, &project_key, &session_id, generation, request_id);
+            let outcome = rpc_envelope(
+                &ep.host, ep.port, &ep.token, "shell.debug.takeover", &params, Duration::from_secs(20),
+            );
+            send_main(&events, HostEvent::DebugTakeover {
+                request_id, session_id, generation, op, outcome,
+            });
+        });
+    }
     // R5 §5：端口目录轮询也走独立单槽线程；丢弃过期请求由主线程按 request_id 过滤。
     let (ports_tx, ports_rx) = std::sync::mpsc::sync_channel::<(Endpoint, u64)>(2);
     {
@@ -677,6 +752,7 @@ fn run_commands(
                     .and_then(|value| parse_project(&value).ok_or_else(|| RpcFailure {
                         code: "host/invalid-json".to_string(),
                         message: "projects.create 响应缺少 project".to_string(),
+                        reason: String::new(),
                         status: Some(200),
                         transport: false,
                     }));
@@ -690,6 +766,7 @@ fn run_commands(
                     .and_then(|value| parse_project(&value).ok_or_else(|| RpcFailure {
                         code: "host/invalid-json".to_string(),
                         message: "projects.rename 响应缺少 project".to_string(),
+                        reason: String::new(),
                         status: Some(200),
                         transport: false,
                     }));
@@ -713,6 +790,7 @@ fn run_commands(
                                 outcome: B6Outcome::Failure(RpcFailure {
                                     code: "window/busy".to_string(),
                                     message: "历史请求队列已满".to_string(),
+                                    reason: String::new(),
                                     status: None,
                                     transport: false,
                                 }),
@@ -727,6 +805,7 @@ fn run_commands(
                         outcome: B6Outcome::Failure(RpcFailure {
                             code: "host/not-ready".to_string(),
                             message: "Host 尚未就绪".to_string(),
+                            reason: String::new(),
                             status: None,
                             transport: false,
                         }),
@@ -735,9 +814,37 @@ fn run_commands(
             }
             continue;
         }
+        if let HostCommand::DebugTakeover { request_id, op, project_key, session_id, generation } = command {
+            let failure = |code: &str, message: &str| RpcFailure {
+                code: code.to_string(),
+                message: message.to_string(),
+                reason: String::new(),
+                status: None,
+                transport: false,
+            };
+            match current {
+                Some(ep) => {
+                    let queued = takeover_tx.try_send((
+                        ep, request_id, op.clone(), project_key, session_id.clone(), generation,
+                    ));
+                    if queued.is_err() {
+                        send_main(&tx, HostEvent::DebugTakeover {
+                            request_id, session_id, generation, op,
+                            outcome: Err(failure("window/busy", "接管请求队列已满")),
+                        });
+                    }
+                }
+                None => send_main(&tx, HostEvent::DebugTakeover {
+                    request_id, session_id, generation, op,
+                    outcome: Err(failure("host/not-ready", "Host 尚未就绪")),
+                }),
+            }
+            continue;
+        }
         let project_failure = |code: &str, message: &str| RpcFailure {
             code: code.to_string(),
             message: message.to_string(),
+            reason: String::new(),
             status: None,
             transport: false,
         };
@@ -822,6 +929,7 @@ fn run_commands(
                 None => Err(RpcFailure {
                     code: "host/not-ready".to_string(),
                     message: "Host 尚未就绪".to_string(),
+                    reason: String::new(),
                     status: None,
                     transport: false,
                 }),
@@ -841,6 +949,7 @@ fn run_commands(
                         outcome: Err(RpcFailure {
                             code: "host/not-ready".to_string(),
                             message: "Host 尚未就绪".to_string(),
+                            reason: String::new(),
                             status: None,
                             transport: false,
                         }),
@@ -905,7 +1014,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } | HostCommand::DebugTakeover { .. } => unreachable!(),
         HostCommand::Activate(id) => {
             let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(&id));
             rpc(&ep.host, ep.port, &ep.token, "sessions.activate", &params).map(|_| ())
@@ -1984,6 +2093,24 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
         .or_else(|| row.get("cpuHalted").and_then(Json::as_bool))
         .unwrap_or(cpu_state == "halted");
     let cpu_source = cpu.and_then(|v| v.get("source")).and_then(Json::as_str).unwrap_or("").to_string();
+    let cpu_stale = cpu.and_then(|v| v.get("stale")).and_then(Json::as_bool).unwrap_or(false);
+    let stale = row.get("stale").and_then(Json::as_bool).unwrap_or(false);
+    let generation = row.get("generation").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64;
+    let takeover = row
+        .get("takeover")
+        .filter(|value| value.get("active").and_then(Json::as_bool) == Some(true))
+        .map(|value| DebugTakeoverInfo {
+            active: true,
+            actor: value.get("actor").and_then(Json::as_str).unwrap_or("human").to_string(),
+            kind: value.get("kind").and_then(Json::as_str).unwrap_or("shell").to_string(),
+            session_id: value
+                .get("sessionId")
+                .and_then(Json::as_str)
+                .unwrap_or(session_id.as_str())
+                .to_string(),
+            generation: value.get("generation").and_then(Json::as_f64).unwrap_or(generation as f64).max(0.0) as u64,
+            acquired_at: value.get("acquiredAt").and_then(Json::as_f64).unwrap_or(0.0),
+        });
     let link_state = {
         let value = link.and_then(|v| v.get("state")).and_then(Json::as_str).unwrap_or("");
         if value.is_empty() { "unknown".to_string() } else { value.to_string() }
@@ -2010,14 +2137,22 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
         device_ref: text("deviceRef"),
         probe_ref: text("probeRef"),
         state: text("state"),
-        generation: row.get("generation").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        generation,
         cpu_state,
         cpu_halted,
         cpu_source,
+        cpu_stale,
         link_state,
         occupancy,
         agent,
+        stale,
+        takeover,
     })
+}
+
+/// PR-B：解析 `shell.debug.takeover` 读回信封里的 `value.observation`（与观测投影同形）。
+pub(crate) fn parse_debug_observation(value: &Json) -> Option<DebugSessionInfo> {
+    parse_debug_info(value.get("observation")?)
 }
 
 fn parse_debug_session(row: &Json) -> Option<SessionInfo> {
@@ -2029,9 +2164,10 @@ fn parse_debug_session(row: &Json) -> Option<SessionInfo> {
         if declared.trim().is_empty() { id.clone() } else { declared }
     };
     let state = if observation.state.is_empty() { "unknown".to_string() } else { observation.state.clone() };
-    let presence = match state.as_str() {
-        "open" => "online".to_string(),
-        "closed" => "offline".to_string(),
+    // 生命周期 state 与链路 presence 分开：session open 不因离线/stale 被改写，presence 只跟 link.state。
+    let presence = match observation.link_state.as_str() {
+        "online" => "online".to_string(),
+        "offline" => "offline".to_string(),
         _ => "unknown".to_string(),
     };
     let opened_by = row
@@ -2857,6 +2993,7 @@ fn rpc_envelope(
         return Err(RpcFailure {
             code: "guard/forbidden".to_string(),
             message: format!("只读守卫：不允许的 Host 动作 {action}"),
+            reason: String::new(),
             status: None,
             transport: false,
         });
@@ -2869,6 +3006,7 @@ fn rpc_envelope(
         .map_err(|error| RpcFailure {
             code: "host/transport".to_string(),
             message: error,
+            reason: String::new(),
             status: None,
             transport: true,
         })?;
@@ -2888,9 +3026,16 @@ fn rpc_envelope(
                     .and_then(Json::as_str)
                     .map(str::to_string)
                     .unwrap_or_else(|| text.chars().take(200).collect());
+                let reason = error
+                    .get("details")
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 return Err(RpcFailure {
                     code,
                     message,
+                    reason,
                     status: Some(status),
                     transport: false,
                 });
@@ -2898,6 +3043,7 @@ fn rpc_envelope(
             Err(RpcFailure {
                 code: if status == 200 { "host/error".to_string() } else { format!("http/{status}") },
                 message: text.chars().take(200).collect(),
+                reason: String::new(),
                 status: Some(status),
                 transport: false,
             })
@@ -2905,10 +3051,31 @@ fn rpc_envelope(
         Err(_) => Err(RpcFailure {
             code: if status == 200 { "host/invalid-json".to_string() } else { format!("http/{status}") },
             message: text.chars().take(200).collect(),
+            reason: String::new(),
             status: Some(status),
             transport: false,
         }),
     }
+}
+
+/// PR-B：`shell.debug.takeover` 参数（sessionId+generation 绑定 + 每次动作唯一 requestId）。
+fn debug_takeover_params(
+    op: &str,
+    project_key: &str,
+    session_id: &str,
+    generation: u64,
+    request_id: u64,
+) -> String {
+    format!(
+        "{{\"projectKey\":\"{}\",\"op\":\"{}\",\"sessionId\":\"{}\",\"generation\":{},\"requestId\":\"window-takeover-{}-{}-{}\"}}",
+        json_escape(project_key),
+        json_escape(op),
+        json_escape(session_id),
+        generation,
+        request_id,
+        op,
+        generation,
+    )
 }
 
 fn b6_project_params(project_key: &Option<String>) -> String {
@@ -3033,7 +3200,10 @@ fn device_poll_loop(
                 last_error.clear();
                 let list = crate::observe::parse_device_list(&value);
                 let mut wanted: Vec<String> = Vec::new();
-                for session in sessions.iter().filter(|session| session.session_type == "serial") {
+                for session in sessions
+                    .iter()
+                    .filter(|session| session.session_type == "serial" || session.is_debug())
+                {
                     if let Some(device) = crate::observe::device_for_session(&list, session) {
                         if !wanted.contains(&device.device_id) {
                             wanted.push(device.device_id.clone());
@@ -3543,6 +3713,7 @@ mod readonly_guard {
         "shell.ports",
         "projects.list", "projects.create", "projects.rename",
         "sessions.persistent.rounds", "sessions.persistent.timeline",
+        "shell.debug.takeover",
     ];
     /// host_source.rs 里静态出现的 rpc / rpc_envelope 调用点（sessions.get 由 Host 提供，当前 UI 未直接调用）。
     const EXPECTED_CALL_SITES: &[&str] = &[
@@ -3561,6 +3732,7 @@ mod readonly_guard {
         "shell.ports",
         "projects.list", "projects.create", "projects.rename",
         "sessions.persistent.rounds", "sessions.persistent.timeline",
+        "shell.debug.takeover",
     ];
 
     /// 写动作/写端点禁用词：在生产代码任何位置出现都算越界（注释里也别写全名）。
@@ -4801,6 +4973,83 @@ mod r1_review_fixes {
         assert_eq!(fallback_list.len(), 1);
         assert_eq!(fallback_list[0].debug.as_ref().map(|info| info.device_ref.as_str()), Some("esp32s3:BB"));
         assert!(super::plan_subscriptions(&[], &fallback_list).0.is_empty());
+    }
+
+    #[test]
+    fn debug_session_open_offline_keeps_lifecycle_and_marks_stale_cpu_independently() {
+        // open 生命周期与 link.state 分离：链路离线/stale 不得把 session 写成 closed；
+        // presence 只跟 link.state，summary 用独立的 `陈旧` + `CPU 未知`，不把 lastKnownState 当当前读数。
+        let offline = parse_json(r#"{
+            "sessionId":"dbg-1","projectKey":"p","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA",
+            "state":"open","generation":4,
+            "cpu":{"state":"unknown","halted":false,"source":"openocd","observedAt":10,"stale":true,"reason":"link-offline","lastKnownState":"halted","offlineObservedAt":20},
+            "cpuHalted":false,
+            "link":{"state":"offline","source":"openocd","reason":"device-lost","observedAt":20},
+            "stale":true,"occupancy":"busy","agent":"agent-alpha",
+            "owner":{"actor":"agent","agent":"agent-alpha"}
+        }"#).expect("offline debug json");
+        let row = super::parse_debug_session(&offline).expect("offline debug row");
+        assert_eq!(row.state, "open", "link 离线不关闭会话生命周期");
+        assert_eq!(row.presence, "offline", "presence 跟 link.state，不跟 open 映射");
+        assert!(!row.online(), "open+offline 不得被当成在线");
+        let info = row.debug.as_ref().expect("debug info");
+        assert_eq!(info.link_state, "offline");
+        assert_eq!(info.cpu_state, "unknown");
+        assert!(info.cpu_stale, "CPU 观测被标 stale");
+        assert!(info.stale, "观测投影 stale");
+        assert!(info.stale_marker(), "stale 独立标记生效");
+        assert!(!info.cpu_halted, "stale 观测不得冒充已暂停");
+        let summary = row.endpoint();
+        for part in ["CPU 未知", "链路 离线", "陈旧", "esp32s3:AA", "Agent agent-alpha"] {
+            assert!(summary.contains(part), "summary={summary} missing {part}");
+        }
+        assert!(!summary.contains("CPU 已暂停"), "不得把 lastKnownState 当当前事实: {summary}");
+        assert!(!summary.contains("halted"), "不得泄漏 lastKnownState 原文: {summary}");
+    }
+
+    #[test]
+    fn debug_session_first_replug_clears_stale_and_restores_link_online_without_closing_session() {
+        let offline = parse_json(r#"{
+            "sessionId":"dbg-1","projectKey":"p","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA",
+            "state":"open","generation":5,
+            "cpu":{"state":"unknown","halted":false,"source":"openocd","observedAt":10,"stale":true,"reason":"link-offline","lastKnownState":"running","offlineObservedAt":20},
+            "cpuHalted":false,
+            "link":{"state":"offline","source":"openocd","reason":"device-lost","observedAt":20},
+            "stale":true,"occupancy":"busy","agent":"agent-alpha",
+            "owner":{"actor":"agent","agent":"agent-alpha"}
+        }"#).expect("offline debug json");
+        let before = super::parse_debug_session(&offline).expect("offline debug row");
+        assert_eq!(before.state, "open");
+        assert_eq!(before.presence, "offline");
+        assert!(before.debug.as_ref().expect("info").stale_marker());
+        assert!(before.endpoint().contains("陈旧"));
+        assert!(before.endpoint().contains("CPU 未知"));
+
+        // 首次重插：Host 在线恢复后重建核观测并清除 stale/lastKnownState，session 仍保持 open。
+        let replug = parse_json(r#"{
+            "sessionId":"dbg-1","projectKey":"p","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA",
+            "state":"open","generation":5,
+            "cpu":{"state":"running","halted":false,"source":"openocd","observedAt":30},
+            "cpuHalted":false,
+            "link":{"state":"online","source":"openocd","observedAt":30},
+            "stale":false,"occupancy":"busy","agent":"agent-alpha",
+            "owner":{"actor":"agent","agent":"agent-alpha"}
+        }"#).expect("replug debug json");
+        let after = super::parse_debug_session(&replug).expect("replug debug row");
+        assert_eq!(after.state, "open", "重插不改变会话 open 生命周期");
+        assert_eq!(after.presence, "online", "重插后 presence 随 link.state 在线");
+        assert!(after.online());
+        let info = after.debug.as_ref().expect("replug info");
+        assert_eq!(info.link_state, "online");
+        assert!(!info.cpu_stale);
+        assert!(!info.stale);
+        assert!(!info.stale_marker(), "重插后陈旧标记清除");
+        let summary = after.endpoint();
+        for part in ["CPU running", "链路 在线", "占用 占用中"] {
+            assert!(summary.contains(part), "summary={summary} missing {part}");
+        }
+        assert!(!summary.contains("陈旧"), "summary={summary}");
+        assert!(!summary.contains("CPU 未知"), "summary={summary}");
     }
 
 }

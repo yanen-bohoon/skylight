@@ -354,19 +354,34 @@ pub fn device_for_devices<'a>(
     if keys.is_empty() {
         return None;
     }
-    let mut matches: Vec<&DeviceView> = devices
-        .iter()
-        .filter(|device| {
-            device.endpoints.iter().any(|endpoint| {
-                endpoint.kind == "serial"
-                    && (keys.contains(&endpoint.locator.as_str())
-                        || endpoint
-                            .binding_evidence
-                            .iter()
-                            .any(|clue| keys.contains(&clue.value.as_str())))
+    let mut matches: Vec<&DeviceView> = if session.is_debug() {
+        // PR-B：调试会话的观测投影只带 deviceRef；只与设备列表里的 deviceId /
+        // 端点 locator 字面匹配，不按名字或当前焦点猜测。
+        devices
+            .iter()
+            .filter(|device| {
+                keys.contains(&device.device_id.as_str())
+                    || device
+                        .endpoints
+                        .iter()
+                        .any(|endpoint| keys.contains(&endpoint.locator.as_str()))
             })
-        })
-        .collect();
+            .collect()
+    } else {
+        devices
+            .iter()
+            .filter(|device| {
+                device.endpoints.iter().any(|endpoint| {
+                    endpoint.kind == "serial"
+                        && (keys.contains(&endpoint.locator.as_str())
+                            || endpoint
+                                .binding_evidence
+                                .iter()
+                                .any(|clue| keys.contains(&clue.value.as_str())))
+                })
+            })
+            .collect()
+    };
     if matches.is_empty() && !session.stable_id.is_empty() {
         matches = devices
             .iter()
@@ -398,7 +413,10 @@ pub fn device_for_devices<'a>(
 pub fn apply_device_list(store: &mut Store, json: &Json, sessions: &[SessionInfo], at: f64) {
     let parsed = parse_device_list(json);
     let mut wanted: Vec<String> = Vec::new();
-    for session in sessions.iter().filter(|session| session.session_type == "serial") {
+    for session in sessions
+        .iter()
+        .filter(|session| session.session_type == "serial" || session.is_debug())
+    {
         if let Some(device) = device_for_session(&parsed, session) {
             if !wanted.contains(&device.device_id) {
                 wanted.push(device.device_id.clone());

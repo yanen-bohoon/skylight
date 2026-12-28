@@ -158,7 +158,13 @@ fn save_active_buffer(s: &mut State) {
     let Some(id) = s.host_selected.clone() else {
         return;
     };
-    if !s.host_sessions.iter().any(|session| session.id == id) {
+    // PR-B：debug 会话只显示 takeover 主区，不维护日志 buffer；切换离开时不得把 debug
+    // 选中态写进 host_buffers。
+    if !s
+        .host_sessions
+        .iter()
+        .any(|session| session.id == id && !session.is_debug())
+    {
         return;
     }
     let buffer = SessionBuffer {
@@ -266,9 +272,59 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
         s.tab_open = true;
         return true;
     }
-    if !s.host_sessions.iter().any(|session| session.id == id && !session.is_debug()) {
+    let Some(target) = s
+        .host_sessions
+        .iter()
+        .find(|session| session.id == id)
+        .cloned()
+    else {
         return false;
+    };
+    // PR-B：调试会话可以选中观测/接管，但不进 tab/buffer，选择本身也不向 Host 发写动作。
+    if target.is_debug() {
+        if s.host_selected.as_deref() == Some(id) {
+            s.selected = true;
+            s.tab_open = true;
+            return true;
+        }
+        let previous = s.host_selected.clone();
+        let previous_non_debug = previous.as_deref().is_some_and(|prev| {
+            s.host_sessions
+                .iter()
+                .any(|session| session.id == prev && !session.is_debug())
+        });
+        if previous_non_debug {
+            save_active_buffer(s);
+        }
+        if let Some(prev) = previous.as_deref() {
+            if previous_non_debug && !s.host_tabs.iter().any(|tab| tab == prev) {
+                s.host_tabs.push(prev.to_string());
+            }
+        }
+        s.host_split = None;
+        s.host_split_vertical = false;
+        s.host_selected = Some(id.to_string());
+        s.selected = true;
+        s.tab_open = true;
+        s.debug_confirm = None;
+        s.debug_error = None;
+        s.debug_cleanup_failed = None;
+        s.mark_dirty(
+            region::LOG
+                | region::SIDEBAR
+                | region::STATUS
+                | region::TERMINAL
+                | region::SEND
+                | region::OVERLAY
+                | region::TOPBAR
+                | region::SPLIT
+                | region::OBSERVE,
+        );
+        return true;
     }
+    s.debug_confirm = None;
+    s.debug_error = None;
+    s.debug_cleanup_failed = None;
     if s.host_selected.as_deref() == Some(id) {
         s.selected = true;
         s.tab_open = true;
@@ -303,7 +359,12 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
 /// 用户点击会话/ tab：选择并向 Host 发 `sessions.activate`（E12 的写入仍走这一条）。
 pub(crate) fn activate_host_session(s: &mut State, id: &str) -> bool {
     let ok = select_host_session(s, id);
-    if ok && s.host_mode {
+    // 调试会话是观测/接管目标：选择不触发 sessions.activate（零写动作）。
+    let debug = s
+        .host_sessions
+        .iter()
+        .any(|session| session.id == id && session.is_debug());
+    if ok && s.host_mode && !debug {
         let _ = send_command(s, HostCommand::Activate(id.to_string()));
     }
     ok
@@ -319,6 +380,316 @@ pub(crate) fn host_retry_session(s: &mut State, id: &str) {
     if s.host_mode {
         let _ = send_command(s, HostCommand::Retry { session_id: id.to_string() });
     }
+}
+
+/// PR-B：打开接管/断开的二次确认框（仅基于当前 Host 观测；请求中途不重复打开）。
+pub(crate) fn debug_confirm_open(s: &mut State, kind: crate::DebugConfirmKind) {
+    if s.debug_pending.is_some() {
+        return;
+    }
+    let Some(id) = s.host_selected.clone() else { return };
+    let Some(session) = s
+        .host_sessions
+        .iter()
+        .find(|session| session.id == id && session.is_debug())
+    else {
+        return;
+    };
+    let Some(debug) = session.debug.as_ref() else { return };
+    if debug.generation == 0 || session.state != "open" {
+        return;
+    }
+    if matches!(kind, crate::DebugConfirmKind::Disconnect) && !debug.takeover_active() {
+        return;
+    }
+    s.debug_confirm = Some(crate::DebugConfirm {
+        session_id: id,
+        generation: debug.generation,
+        kind,
+    });
+    s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::LOG | region::STATUS | region::OBSERVE);
+}
+
+pub(crate) fn debug_confirm_cancel(s: &mut State) {
+    if s.debug_confirm.take().is_some() {
+        s.mark_dirty(region::OVERLAY | region::SIDEBAR | region::LOG | region::STATUS | region::OBSERVE);
+    }
+}
+
+/// 确认框「确认接管 / 确认断开」：只在确认时发一次壳专用 Host 动作。
+pub(crate) fn debug_confirm_accept(s: &mut State) {
+    let Some(confirm) = s.debug_confirm.take() else { return };
+    let Some(session) = s
+        .host_sessions
+        .iter()
+        .find(|session| session.id == confirm.session_id && session.is_debug())
+    else {
+        return;
+    };
+    let Some(debug) = session.debug.as_ref() else { return };
+    if debug.generation != confirm.generation || session.state != "open" {
+        return;
+    }
+    let op = match confirm.kind {
+        crate::DebugConfirmKind::Takeover => "acquire",
+        crate::DebugConfirmKind::Disconnect => "close",
+    };
+    let _ = debug_request(s, op);
+}
+
+/// 发送一次人工接管动作：绑定当前 sessionId+generation；Host 读回前不乐观更新任何字段。
+pub(crate) fn debug_request(s: &mut State, op: &str) -> bool {
+    if s.debug_pending.is_some() {
+        return false;
+    }
+    let Some(id) = s.host_selected.clone() else { return false };
+    let Some(session) = s
+        .host_sessions
+        .iter()
+        .find(|session| session.id == id && session.is_debug())
+        .cloned()
+    else {
+        return false;
+    };
+    let Some(debug) = session.debug.as_ref() else { return false };
+    if debug.generation == 0 || session.state != "open" {
+        return false;
+    }
+    match op {
+        "acquire" => {
+            if debug.takeover_active() {
+                return false;
+            }
+        }
+        "release" | "halt" | "resume" | "close" => {
+            if !debug.takeover_active() {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    if matches!(op, "halt" | "resume") {
+        if debug.link_state == "offline" || debug.effectively_stale() {
+            return false;
+        }
+    }
+    let project_key = if debug.project_key.trim().is_empty() {
+        session.project.clone()
+    } else {
+        debug.project_key.clone()
+    };
+    if project_key.trim().is_empty() {
+        return false;
+    }
+    s.debug_request_seq = s.debug_request_seq.saturating_add(1);
+    let request_id = s.debug_request_seq;
+    let command = HostCommand::DebugTakeover {
+        request_id,
+        op: op.to_string(),
+        project_key,
+        session_id: id.clone(),
+        generation: debug.generation,
+    };
+    let sent = match &s.host_cmd {
+        Some(tx) => tx.try_send(command).map_err(|_| "window/busy"),
+        None => Err("host/not-ready"),
+    };
+    match sent {
+        Ok(()) => {
+            s.debug_pending = Some(crate::DebugPending {
+                request_id,
+                session_id: id,
+                generation: debug.generation,
+                op: op.to_string(),
+            });
+            s.debug_error = None;
+            s.debug_confirm = None;
+            s.mark_dirty(region::ALL);
+            true
+        }
+        Err(code) => {
+            s.debug_error = Some(crate::DebugError {
+                session_id: id,
+                code: code.to_string(),
+                reason: String::new(),
+            });
+            s.debug_confirm = None;
+            s.mark_dirty(region::ALL);
+            false
+        }
+    }
+}
+
+fn apply_debug_observation(s: &mut State, observation: host_source::DebugSessionInfo) {
+    if let Some(session) = s
+        .host_sessions
+        .iter_mut()
+        .find(|session| session.id == observation.session_id && session.is_debug())
+    {
+        session.state = observation.state.clone();
+        // 生命周期与链路分离：presence 只跟 link.state，open 生命周期不因离线/stale 改写。
+        session.presence = match observation.link_state.as_str() {
+            "online" => "online".to_string(),
+            "offline" => "offline".to_string(),
+            _ => "unknown".to_string(),
+        };
+        session.agent = observation.agent.clone();
+        session.debug = Some(observation);
+    }
+}
+
+/// 清理未确认：会话已离开工作区观测，但主区保持该会话的未确认现场，不显示已断开。
+fn mark_debug_cleanup_failure(
+    s: &mut State,
+    session_id: &str,
+    generation: u64,
+    code: String,
+    reason: String,
+) {
+    let (device_ref, probe_ref, agent) = s
+        .host_sessions
+        .iter()
+        .find(|session| session.id == session_id && session.is_debug())
+        .and_then(|session| session.debug.as_ref())
+        .map(|debug| (debug.device_ref.clone(), debug.probe_ref.clone(), debug.agent.clone()))
+        .unwrap_or_default();
+    s.debug_cleanup_failed = Some(crate::DebugCleanupFailure {
+        session_id: session_id.to_string(),
+        generation,
+        device_ref,
+        probe_ref,
+        agent,
+        code,
+        reason,
+    });
+    s.host_sessions.retain(|session| session.id != session_id);
+    if s.host_selected.as_deref() == Some(session_id) {
+        s.selected = true;
+        s.tab_open = true;
+    }
+}
+
+/// PR-B：处理人工接管动作的 Host 读回；只在 success 后更新观测，不应用乐观状态。
+fn apply_debug_takeover_result(
+    s: &mut State,
+    request_id: u64,
+    session_id: String,
+    generation: u64,
+    op: String,
+    outcome: Result<host_source::Json, host_source::RpcFailure>,
+) {
+    let matched = s
+        .debug_pending
+        .as_ref()
+        .is_some_and(|pending| pending.request_id == request_id);
+    if !matched {
+        return;
+    }
+    s.debug_pending = None;
+    let selected = s.host_selected.as_deref() == Some(session_id.as_str());
+    match outcome {
+        Ok(value) => {
+            s.debug_error = None;
+            s.debug_confirm = None;
+            if op == "close" {
+                let final_state_unknown = value
+                    .get("finalStateUnknown")
+                    .and_then(host_source::Json::as_bool)
+                    .unwrap_or(false);
+                if final_state_unknown {
+                    // close 响应 ok=true 但 finalStateUnknown=true（如恢复未核验）同样不得宣称已断开：
+                    // 如实保留「清理未确认」现场与结构化码/原因，不自动恢复/重试。
+                    let register_cleanup_failed = value
+                        .get("cleanup")
+                        .and_then(|cleanup| cleanup.get("debugRegisterCleanup"))
+                        .and_then(|cleanup| cleanup.get("ok"))
+                        .and_then(host_source::Json::as_bool)
+                        == Some(false);
+                    let reason = if register_cleanup_failed {
+                        "debug-register-cleanup-failed".to_string()
+                    } else {
+                        value
+                            .get("finalCores")
+                            .and_then(host_source::Json::as_array)
+                            .and_then(|cores| cores.first())
+                            .and_then(|core| core.get("reason"))
+                            .and_then(host_source::Json::as_str)
+                            .filter(|reason| !reason.is_empty())
+                            .map(str::to_string)
+                            .or_else(|| {
+                                value
+                                    .get("cleanup")
+                                    .and_then(|cleanup| cleanup.get("manualPause"))
+                                    .and_then(host_source::Json::as_str)
+                                    .filter(|value| *value == "resume_failed")
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| "final-state-unknown".to_string())
+                    };
+                    mark_debug_cleanup_failure(
+                        s,
+                        &session_id,
+                        generation,
+                        "state_unknown".to_string(),
+                        reason,
+                    );
+                    if selected {
+                        s.debug_error = Some(crate::DebugError {
+                            session_id,
+                            code: "state_unknown".to_string(),
+                            reason: s
+                                .debug_cleanup_failed
+                                .as_ref()
+                                .map(|failure| failure.reason.clone())
+                                .unwrap_or_default(),
+                        });
+                    }
+                    s.debug_confirm = None;
+                    s.mark_dirty(region::ALL);
+                    return;
+                }
+                // 关闭成功：行随 Host 观测移除；若当前选中则落到下一个普通会话或空态。
+                s.debug_cleanup_failed = None;
+                s.host_sessions.retain(|session| session.id != session_id);
+                if selected {
+                    let next = s
+                        .host_sessions
+                        .iter()
+                        .find(|session| session.active && !session.is_debug())
+                        .or_else(|| s.host_sessions.iter().find(|session| !session.is_debug()))
+                        .map(|session| session.id.clone());
+                    s.host_selected = None;
+                    s.selected = false;
+                    s.tab_open = false;
+                    if let Some(next) = next {
+                        select_host_session(s, &next);
+                    } else {
+                        clear_host_log(s);
+                    }
+                }
+            } else if let Some(observation) = host_source::parse_debug_observation(&value) {
+                apply_debug_observation(s, observation);
+            }
+        }
+        Err(failure) => {
+            let code = failure.code;
+            let reason = failure.reason;
+            if op == "close" && code == "state_unknown" {
+                mark_debug_cleanup_failure(
+                    s,
+                    &session_id,
+                    generation,
+                    code.clone(),
+                    reason.clone(),
+                );
+            }
+            if selected || s.debug_cleanup_failed.as_ref().is_some_and(|failure| failure.session_id == session_id) {
+                s.debug_error = Some(crate::DebugError { session_id, code, reason });
+            }
+            s.debug_confirm = None;
+        }
+    }
+    s.mark_dirty(region::ALL);
 }
 
 pub(crate) fn host_open_rename(s: &mut State) {
@@ -623,12 +994,32 @@ fn note_first_log_line(s: &mut State, session_id: &str, lines: usize) {
     );
 }
 
-fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
+fn apply_sessions(s: &mut State, mut list: Vec<SessionInfo>) {
     s.host_sessions_loaded = true;
     let previous = s.host_selected.clone();
-    // R1 item 20：真实会话到达后清掉对应乐观「打开中」行。
+    let previous_cleanup = s.debug_cleanup_failed.clone();
+    let previous_debug = previous.as_deref().and_then(|id| {
+        s.host_sessions
+            .iter()
+            .find(|session| session.id == id && session.is_debug())
+            .cloned()
+    });
+    // 断开请求在途时，session.closed 事件可能先于 /rpc 结果到达：暂时保留调试行，
+    // 待 Host 读回成功/清理未确认后再移出（避免在结果到达前错误切回其它会话）。
+    let closing_pending = previous.as_deref().is_some_and(|id| {
+        s.debug_pending
+            .as_ref()
+            .is_some_and(|pending| pending.session_id == id && pending.op == "close")
+    });
     s.host_optimistic
         .retain(|o| !list.iter().any(|session| session.name == o.name || session.path == o.name));
+    if closing_pending {
+        if let Some(previous_session) = previous_debug.as_ref() {
+            if !list.iter().any(|session| session.id == previous_session.id) {
+                list.push(previous_session.clone());
+            }
+        }
+    }
     s.host_sessions = list;
     // R3 51：改名回执（新名到达）→ 清 pending / 旧失败；失败经 ActionError 或 3s 超时。
     if let Some(id) = s.rename_pending.clone() {
@@ -640,7 +1031,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
             s.rename_failed = None;
         }
     }
-    // debug 会话是只读观测条目：留在 host_sessions 供工作区树呈现，但不进 tab/选择/buffer。
+    // debug 会话留在 host_sessions 供工作区树与主区选中观测；不进 tab/buffer/日志订阅。
     let ids: Vec<String> = s
         .host_sessions
         .iter()
@@ -655,51 +1046,98 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
     }
     s.host_buffers.retain(|id, _| ids.contains(id));
     s.host_queue_drops.retain(|id, _| ids.contains(id));
-    s.observe_reading.retain(|id, _| ids.contains(id));
+    let observe_ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
+    s.observe_reading.retain(|id, _| observe_ids.contains(id));
     s.host_action_error = None;
 
-    let host_active = s
-        .host_sessions
-        .iter()
-        .find(|session| session.active && !session.is_debug())
-        .map(|session| session.id.clone());
-    let previous_present = previous.as_ref().is_some_and(|id| ids.contains(id));
-    let desired = if previous_present {
-        previous.clone()
-    } else {
-        host_active
-            .or_else(|| {
-                s.host_sessions
-                    .iter()
-                    .find(|session| session.session_type == "serial")
-                    .map(|session| session.id.clone())
-            })
-            .or_else(|| ids.first().cloned())
-    };
-    match desired {
-        Some(id) => {
-            if previous.as_deref() != Some(id.as_str()) {
-                if previous_present {
-                    save_active_buffer(s);
-                    if let Some(prev) = previous.as_deref() {
-                        if !s.host_tabs.iter().any(|tab| tab == prev) {
-                            s.host_tabs.push(prev.to_string());
-                        }
-                    }
-                } else {
-                    clear_host_log(s);
-                }
-                s.host_selected = Some(id.clone());
-                load_active_buffer(s, &id);
-            }
-            s.selected = true;
-            s.tab_open = true;
+    let debug_selected_present = previous.as_deref().is_some_and(|id| {
+        s.host_sessions
+            .iter()
+            .any(|session| session.id == id && session.is_debug())
+    });
+    let cleanup_selected = previous_cleanup
+        .as_ref()
+        .is_some_and(|failure| Some(failure.session_id.as_str()) == previous.as_deref());
+    // 二次确认必须始终绑定当前观测的会话 + 代次；代次变化/会话关闭或移除立即失效。
+    if let Some(confirm) = s.debug_confirm.clone() {
+        let valid = s
+            .host_sessions
+            .iter()
+            .find(|session| session.id == confirm.session_id && session.is_debug())
+            .and_then(|session| session.debug.as_ref())
+            .is_some_and(|debug| debug.generation == confirm.generation && debug.state == "open");
+        if !valid {
+            s.debug_confirm = None;
         }
-        None => {
-            clear_host_log(s);
-            s.host_selected = None;
-            s.selected = false;
-            s.tab_open = false;
+    }
+    if !debug_selected_present {
+        if let Some(error) = s.debug_error.clone() {
+            let keep = cleanup_selected
+                || s
+                    .host_sessions
+                    .iter()
+                    .any(|session| session.id == error.session_id && session.is_debug());
+            if !keep {
+                s.debug_error = None;
+            }
+        }
+    }
+    if let Some(failure) = s.debug_cleanup_failed.clone() {
+        let keep = Some(failure.session_id.as_str()) == previous.as_deref()
+            || s.host_sessions.iter().any(|session| session.id == failure.session_id);
+        if !keep {
+            s.debug_cleanup_failed = None;
+        }
+    }
+
+    if debug_selected_present || cleanup_selected {
+        // 保持调试会话选中（观测/接管不受 sessions 列表刷新影响；关窗/切换不自动释放）。
+        s.selected = true;
+        s.tab_open = true;
+    } else {
+        let host_active = s
+            .host_sessions
+            .iter()
+            .find(|session| session.active && !session.is_debug())
+            .map(|session| session.id.clone());
+        let previous_present = previous.as_ref().is_some_and(|id| ids.contains(id));
+        let desired = if previous_present {
+            previous.clone()
+        } else {
+            host_active
+                .or_else(|| {
+                    s.host_sessions
+                        .iter()
+                        .find(|session| session.session_type == "serial")
+                        .map(|session| session.id.clone())
+                })
+                .or_else(|| ids.first().cloned())
+        };
+        match desired {
+            Some(id) => {
+                if previous.as_deref() != Some(id.as_str()) {
+                    if previous_present {
+                        save_active_buffer(s);
+                        if let Some(prev) = previous.as_deref() {
+                            if !s.host_tabs.iter().any(|tab| tab == prev) {
+                                s.host_tabs.push(prev.to_string());
+                            }
+                        }
+                    } else {
+                        clear_host_log(s);
+                    }
+                    s.host_selected = Some(id.clone());
+                    load_active_buffer(s, &id);
+                }
+                s.selected = true;
+                s.tab_open = true;
+            }
+            None => {
+                clear_host_log(s);
+                s.host_selected = None;
+                s.selected = false;
+                s.tab_open = false;
+            }
         }
     }
     normalize_split(s);
@@ -1041,6 +1479,9 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
         HostEvent::Serial(id, op, result) => {
             crate::serial::receive(s, id, op, result);
             s.mark_dirty(region::TERMINAL | region::STATUS | region::SEND | region::LOG | region::SIDEBAR | region::TOPBAR | region::OVERLAY);
+        }
+        HostEvent::DebugTakeover { request_id, session_id, generation, op, outcome } => {
+            apply_debug_takeover_result(s, request_id, session_id, generation, op, outcome);
         }
         HostEvent::ActionError(message) => {
             // R3 51 / AUD-0406：改名失败走底部 toast 列表 + 行左 danger 竖条（旧 rename.js:461-487）。
@@ -1448,21 +1889,283 @@ mod tests {
             cpu_state: "halted".to_string(),
             cpu_halted: true,
             cpu_source: "openocd".to_string(),
+            cpu_stale: false,
             link_state: "online".to_string(),
             occupancy: "busy".to_string(),
             agent: "agent-alpha".to_string(),
+            stale: false,
+            takeover: None,
         });
         apply_sessions(&mut s, vec![session("s1"), debug_row]);
         assert_eq!(s.host_sessions.len(), 2, "只读观测行留在工作区列表投影中");
         assert!(s.host_sessions.iter().any(|item| item.id == "dbg-1" && item.is_debug()));
         assert_eq!(s.host_tabs, vec!["s1".to_string()], "debug 观测行不得进入 tab");
-        assert_eq!(s.host_selected.as_deref(), Some("s1"), "debug 观测行不得被选中");
+        assert_eq!(s.host_selected.as_deref(), Some("s1"), "有普通会话时默认仍是普通会话");
         assert_eq!(s.host_buffers.contains_key("dbg-1"), false, "debug 观测行不得建日志 buffer");
-        assert!(!select_host_session(&mut s, "dbg-1"), "只读 debug 行不可选择/激活");
-        assert_eq!(s.host_selected.as_deref(), Some("s1"));
+        assert!(select_host_session(&mut s, "dbg-1"), "debug 行可被选中观测");
+        assert_eq!(s.host_selected.as_deref(), Some("dbg-1"));
+        assert_eq!(s.host_tabs, vec!["s1".to_string()], "选中 debug 仍不得进入 tab");
+        assert!(!s.host_buffers.contains_key("dbg-1"), "选中 debug 不得建日志 buffer");
+        let (tx, rx) = sync_channel(4);
+        s.host_cmd = Some(tx);
+        assert!(activate_host_session(&mut s, "dbg-1"));
+        assert!(rx.try_recv().is_err(), "选中/激活调试会话不得向 Host 发 sessions.activate");
+        assert_eq!(s.host_selected.as_deref(), Some("dbg-1"));
 
         apply_sessions(&mut s, vec![session("s1")]);
         assert!(!s.host_sessions.iter().any(|item| item.is_debug()), "关闭后观测行随列表消失");
+    }
+
+    fn debug_session_row(generation: u64, link: &str, cpu: &str, halted: bool, stale: bool, takeover: Option<(u64, &str)>) -> SessionInfo {
+        let mut row = session("dbg-1");
+        row.name = "dbg-1".to_string();
+        row.path = "esp32s3:AA".to_string();
+        row.session_type = "debug".to_string();
+        row.state = "open".to_string();
+        row.presence = if link == "offline" { "offline".to_string() } else { "online".to_string() };
+        row.opened_by = "agent".to_string();
+        row.agent = "agent-alpha".to_string();
+        let takeover_info = takeover.map(|(generation_id, actor)| host_source::DebugTakeoverInfo {
+            active: true,
+            actor: actor.to_string(),
+            kind: "shell".to_string(),
+            session_id: "dbg-1".to_string(),
+            generation: generation_id,
+            acquired_at: 10.0,
+        });
+        row.debug = Some(host_source::DebugSessionInfo {
+            session_id: "dbg-1".to_string(),
+            project_key: "demo".to_string(),
+            device_ref: "esp32s3:AA".to_string(),
+            probe_ref: "usb-jtag:AA".to_string(),
+            state: "open".to_string(),
+            generation,
+            cpu_state: cpu.to_string(),
+            cpu_halted: halted,
+            cpu_source: "openocd".to_string(),
+            cpu_stale: stale,
+            link_state: link.to_string(),
+            occupancy: "busy".to_string(),
+            agent: "agent-alpha".to_string(),
+            stale,
+            takeover: takeover_info,
+        });
+        row
+    }
+
+    fn takeover_observation(generation: u64, cpu: &str, halted: bool, takeover_active: bool) -> host_source::Json {
+        let takeover = if takeover_active {
+            format!("{{\"active\":true,\"actor\":\"human\",\"kind\":\"shell\",\"sessionId\":\"dbg-1\",\"generation\":{generation},\"acquiredAt\":10}}")
+        } else {
+            "null".to_string()
+        };
+        host_source::parse_json(&format!(
+            "{{\"observation\":{{\"sessionId\":\"dbg-1\",\"projectKey\":\"demo\",\"deviceRef\":\"esp32s3:AA\",\"probeRef\":\"usb-jtag:AA\",\"state\":\"open\",\"generation\":{generation},\"cpu\":{{\"state\":\"{cpu}\",\"halted\":{halted},\"source\":\"openocd\",\"stale\":false}},\"cpuHalted\":{halted},\"link\":{{\"state\":\"online\"}},\"stale\":false,\"occupancy\":\"busy\",\"agent\":\"agent-alpha\",\"takeover\":{takeover}}}}}"
+        )).expect("observation json")
+    }
+
+    fn cleanup_failure_failure() -> host_source::RpcFailure {
+        host_source::RpcFailure {
+            code: "state_unknown".to_string(),
+            message: "调试寄存器清理未完成核验".to_string(),
+            reason: "debug-register-cleanup-failed".to_string(),
+            status: Some(200),
+            transport: false,
+        }
+    }
+
+    #[test]
+    fn debug_takeover_confirm_request_response_never_optimistic_and_cleanup_snapshot() {
+        let mut s = host_state();
+        apply_sessions(&mut s, vec![session("s1"), debug_session_row(2, "online", "halted", true, false, None)]);
+        select_host_session(&mut s, "dbg-1");
+        let (tx, rx) = sync_channel(8);
+        s.host_cmd = Some(tx);
+
+        assert!(!debug_request(&mut s, "halt"), "未接管不能暂停 CPU");
+        assert!(rx.try_recv().is_err());
+        debug_confirm_open(&mut s, crate::DebugConfirmKind::Takeover);
+        assert!(rx.try_recv().is_err(), "打开确认框不得发请求");
+        assert_eq!(s.debug_confirm.as_ref().map(|c| c.kind), Some(crate::DebugConfirmKind::Takeover));
+        debug_confirm_cancel(&mut s);
+        assert!(s.debug_confirm.is_none());
+        assert!(rx.try_recv().is_err());
+
+        debug_confirm_open(&mut s, crate::DebugConfirmKind::Takeover);
+        debug_confirm_accept(&mut s);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            HostCommand::DebugTakeover {
+                request_id: 1,
+                op: "acquire".to_string(),
+                project_key: "demo".to_string(),
+                session_id: "dbg-1".to_string(),
+                generation: 2,
+            }
+        );
+        let pending = s.debug_pending.clone().expect("pending");
+        assert_eq!(pending.op, "acquire");
+        assert_eq!(pending.generation, 2);
+        let row = s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap();
+        assert!(!row.debug.as_ref().unwrap().takeover_active(), "Host 读回前不得乐观显示已接管");
+        assert_eq!(row.debug.as_ref().unwrap().cpu_state, "halted");
+        assert!(!debug_request(&mut s, "acquire"), "在途期间不重复发请求");
+
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: 1,
+            session_id: "dbg-1".to_string(),
+            generation: 2,
+            op: "acquire".to_string(),
+            outcome: Ok(takeover_observation(2, "halted", true, true)),
+        });
+        assert!(s.debug_pending.is_none());
+        let row = s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap();
+        assert!(row.debug.as_ref().unwrap().takeover_active(), "读回后显示已接管");
+        assert_eq!(row.debug.as_ref().unwrap().agent, "agent-alpha", "接管不替换原持有 Agent");
+        assert_eq!(row.debug.as_ref().unwrap().cpu_state, "halted");
+
+        // 切换到普通会话/再切回：不自动交还、不自动恢复 CPU、不自动断开。
+        assert!(select_host_session(&mut s, "s1"));
+        assert!(rx.try_recv().is_err(), "切换会话不得发 release/close/halt/resume");
+        assert!(s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap().debug.as_ref().unwrap().takeover_active());
+        assert!(select_host_session(&mut s, "dbg-1"));
+        assert!(rx.try_recv().is_err());
+
+        // 断开确认 → close 请求：在途时即便 sessions 列表先移除调试行也保留当前选中与现场。
+        debug_confirm_open(&mut s, crate::DebugConfirmKind::Disconnect);
+        assert_eq!(s.debug_confirm.as_ref().map(|c| c.kind), Some(crate::DebugConfirmKind::Disconnect));
+        debug_confirm_accept(&mut s);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            HostCommand::DebugTakeover {
+                request_id: 2,
+                op: "close".to_string(),
+                project_key: "demo".to_string(),
+                session_id: "dbg-1".to_string(),
+                generation: 2,
+            }
+        );
+        assert_eq!(s.debug_pending.as_ref().map(|p| p.op.as_str()), Some("close"));
+        apply_sessions(&mut s, vec![session("s1")]);
+        assert_eq!(s.host_selected.as_deref(), Some("dbg-1"), "close 在途时列表刷新不得错误切走");
+        assert!(s.host_sessions.iter().any(|item| item.id == "dbg-1"), "close 结果前保留调试行");
+        assert!(rx.try_recv().is_err(), "列表刷新不自动重试或恢复");
+
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: 2,
+            session_id: "dbg-1".to_string(),
+            generation: 2,
+            op: "close".to_string(),
+            outcome: Err(cleanup_failure_failure()),
+        });
+        assert!(s.debug_pending.is_none());
+        assert!(!s.host_sessions.iter().any(|item| item.is_debug()), "清理未确认后会话离开列表");
+        let failure = s.debug_cleanup_failed.as_ref().expect("cleanup snapshot");
+        assert_eq!(failure.session_id, "dbg-1");
+        assert_eq!(failure.device_ref, "esp32s3:AA");
+        assert_eq!(failure.probe_ref, "usb-jtag:AA");
+        assert_eq!(failure.code, "state_unknown");
+        assert_eq!(failure.reason, "debug-register-cleanup-failed");
+        assert_eq!(s.host_selected.as_deref(), Some("dbg-1"), "保持清理未确认现场");
+        assert!(s.selected && s.tab_open);
+        assert_eq!(
+            s.debug_error.as_ref().map(|e| (e.code.as_str(), e.reason.as_str())),
+            Some(("state_unknown", "debug-register-cleanup-failed"))
+        );
+        apply_sessions(&mut s, vec![session("s1")]);
+        assert!(s.debug_cleanup_failed.is_some(), "后续列表刷新不得吞掉清理未确认");
+        assert!(rx.try_recv().is_err(), "清理失败后不得自动重试/恢复/重连");
+    }
+
+    #[test]
+    fn debug_takeover_generation_change_invalidates_confirm_and_stale_errors_keep_observation() {
+        let mut s = host_state();
+        apply_sessions(&mut s, vec![session("s1"), debug_session_row(2, "online", "halted", true, false, Some((2, "human")))]);
+        select_host_session(&mut s, "dbg-1");
+        let (tx, rx) = sync_channel(8);
+        s.host_cmd = Some(tx);
+
+        debug_confirm_open(&mut s, crate::DebugConfirmKind::Disconnect);
+        assert!(s.debug_confirm.is_some());
+        // 代次变化：旧确认框作废，旧 takeover 绑定不再生效。
+        apply_sessions(&mut s, vec![session("s1"), debug_session_row(3, "online", "halted", true, false, Some((2, "human")))]);
+        assert!(s.debug_confirm.is_none(), "代次变化必须使旧确认失效");
+        assert!(!s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap().debug.as_ref().unwrap().takeover_active());
+        assert!(rx.try_recv().is_err());
+        assert!(!debug_request(&mut s, "release"), "新代次未重新接管，旧绑定不可交还");
+        assert!(rx.try_recv().is_err());
+
+        // 离线/陈旧：暂停/恢复不发请求；断开与交还仍可用。
+        apply_sessions(&mut s, vec![session("s1"), debug_session_row(3, "offline", "unknown", false, true, Some((3, "human")))]);
+        assert!(!debug_request(&mut s, "halt"));
+        assert!(!debug_request(&mut s, "resume"));
+        assert!(rx.try_recv().is_err(), "离线/陈旧时不得发暂停或恢复");
+        debug_confirm_open(&mut s, crate::DebugConfirmKind::Disconnect);
+        assert!(s.debug_confirm.is_some(), "离线/陈旧仍可确认断开");
+        debug_confirm_cancel(&mut s);
+        assert!(debug_request(&mut s, "release"));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            HostCommand::DebugTakeover {
+                request_id: 1,
+                op: "release".to_string(),
+                project_key: "demo".to_string(),
+                session_id: "dbg-1".to_string(),
+                generation: 3,
+            }
+        );
+
+        // 失败读回只展示 code · reason，不改观测或乐观改状态。
+        let before_cpu = s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap().debug.as_ref().unwrap().cpu_state.clone();
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: 1,
+            session_id: "dbg-1".to_string(),
+            generation: 3,
+            op: "release".to_string(),
+            outcome: Err(host_source::RpcFailure {
+                code: "busy".to_string(),
+                message: "in-flight".to_string(),
+                reason: "session-taken-over".to_string(),
+                status: Some(200),
+                transport: false,
+            }),
+        });
+        let row = s.host_sessions.iter().find(|item| item.id == "dbg-1").unwrap();
+        assert!(row.debug.as_ref().unwrap().takeover_active(), "失败不改变已观测代次/接管状态");
+        assert_eq!(row.debug.as_ref().unwrap().cpu_state, before_cpu);
+        assert_eq!(s.debug_error.as_ref().map(|e| (e.code.as_str(), e.reason.as_str())), Some(("busy", "session-taken-over")));
+    }
+
+    #[test]
+    fn debug_close_ok_with_final_state_unknown_still_shows_cleanup_unconfirmed() {
+        let mut s = host_state();
+        apply_sessions(&mut s, vec![session("s1"), debug_session_row(2, "online", "halted", true, false, Some((2, "human")))]);
+        select_host_session(&mut s, "dbg-1");
+        let (tx, rx) = sync_channel(8);
+        s.host_cmd = Some(tx);
+        debug_confirm_open(&mut s, crate::DebugConfirmKind::Disconnect);
+        debug_confirm_accept(&mut s);
+        let _ = rx.try_recv().expect("close request");
+        let value = host_source::parse_json(
+            "{\"action\":\"close\",\"closed\":true,\"finalStateUnknown\":true,\"cleanup\":{\"debugRegisterCleanup\":{\"ok\":true},\"manualPause\":\"left_halted_manual\"},\"finalCores\":[{\"state\":\"unknown\",\"reason\":\"outcome-unknown\"}]}"
+        ).expect("close json");
+        apply_host_event(&mut s, HostEvent::DebugTakeover {
+            request_id: 1,
+            session_id: "dbg-1".to_string(),
+            generation: 2,
+            op: "close".to_string(),
+            outcome: Ok(value),
+        });
+        assert!(!s.host_sessions.iter().any(|item| item.is_debug()), "行随 Host 观测移除");
+        let failure = s.debug_cleanup_failed.as_ref().expect("finalStateUnknown 必须显示清理未确认");
+        assert_eq!(failure.code, "state_unknown");
+        assert_eq!(failure.reason, "outcome-unknown");
+        assert_eq!(s.host_selected.as_deref(), Some("dbg-1"), "不得宣称已断开并切走");
+        assert_eq!(
+            s.debug_error.as_ref().map(|e| (e.code.as_str(), e.reason.as_str())),
+            Some(("state_unknown", "outcome-unknown"))
+        );
+        assert!(rx.try_recv().is_err(), "不得自动恢复/重试/重连");
     }
 
 }
