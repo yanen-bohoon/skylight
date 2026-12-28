@@ -531,6 +531,8 @@ pub struct LogEntry {
     pub text: String,
     pub source: String,
     pub kind: String,
+    /// Host 结构化方向字段（tx/rx，旧行可能为空）；归档 kind/source 判定需要它。
+    pub direction: String,
     /// 旧 log-view.js line.hostTime（Host 行时间戳，epoch ms）。
     pub host_time: Option<f64>,
 }
@@ -1809,13 +1811,13 @@ fn reconcile_subscriptions(
 
 // ────────────────────────────── 日志流帧与缺口统计（R1） ──────────────────────────────
 
-struct FrameResult {
-    snapshot: Option<Vec<LogEntry>>,
-    append: Vec<LogEntry>,
-    status_changed: bool,
+pub(crate) struct FrameResult {
+    pub(crate) snapshot: Option<Vec<LogEntry>>,
+    pub(crate) append: Vec<LogEntry>,
+    pub(crate) status_changed: bool,
 }
 
-struct StreamTracker {
+pub(crate) struct StreamTracker {
     max_lines: usize,
     status: LogStatus,
     next_seq: u64,
@@ -1832,7 +1834,7 @@ fn nonneg_u64(value: Option<&Json>) -> Option<u64> {
 }
 
 impl StreamTracker {
-    fn new(max_lines: usize) -> Self {
+    pub(crate) fn new(max_lines: usize) -> Self {
         Self {
             max_lines,
             status: LogStatus::default(),
@@ -1891,7 +1893,7 @@ impl StreamTracker {
         changed
     }
 
-    fn process(&mut self, frame: &Json) -> FrameResult {
+    pub(crate) fn process(&mut self, frame: &Json) -> FrameResult {
         let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
         match kind {
             "snapshot" => self.process_snapshot(frame),
@@ -1937,7 +1939,8 @@ impl StreamTracker {
             valid += 1;
             let source = row.get("source").and_then(Json::as_str).unwrap_or("");
             let kind = row.get("kind").and_then(Json::as_str).unwrap_or("");
-            retained.push_back((seq, text, source, kind, log_host_time(row)));
+            let direction = row.get("direction").and_then(Json::as_str).unwrap_or("");
+            retained.push_back((seq, text, source, kind, direction, log_host_time(row)));
             if retained.len() > self.max_lines { retained.pop_front(); }
         }
         let frame_dropped = nonneg_u64(frame.get("droppedLines")).unwrap_or(0);
@@ -1945,11 +1948,12 @@ impl StreamTracker {
         let trimmed = valid.saturating_sub(self.max_lines);
         let lines: Vec<LogEntry> = retained
             .into_iter()
-            .map(|(seq, text, source, kind, host_time)| LogEntry {
+            .map(|(seq, text, source, kind, direction, host_time)| LogEntry {
                 seq,
                 text: strip_ansi(text),
                 source: source.to_string(),
                 kind: kind.to_string(),
+                direction: direction.to_string(),
                 host_time,
             })
             .collect();
@@ -1997,11 +2001,13 @@ impl StreamTracker {
             }
             let source = row.get("source").and_then(Json::as_str).unwrap_or("");
             let kind = row.get("kind").and_then(Json::as_str).unwrap_or("");
+            let direction = row.get("direction").and_then(Json::as_str).unwrap_or("");
             out.push(LogEntry {
                 seq,
                 text: strip_ansi(text),
                 source: source.to_string(),
                 kind: kind.to_string(),
+                direction: direction.to_string(),
                 host_time: log_host_time(row),
             });
             last = Some(seq);
@@ -4735,7 +4741,7 @@ mod r1_review_fixes {
     }
 
     fn log_entry(seq: u64, text: &str) -> LogEntry {
-        LogEntry { seq, text: text.to_string(), source: String::new(), kind: String::new(), host_time: None }
+        LogEntry { seq, text: text.to_string(), source: String::new(), kind: String::new(), direction: String::new(), host_time: None }
     }
 
     fn data_json(lines: &[(Option<u64>, &str)], extra: &str) -> Json {

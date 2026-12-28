@@ -241,36 +241,16 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 /// 当前应用所在时区在给定 UTC 毫秒时间点的偏移（含 DST），配合可注入偏移的纯函数稳定测试。
+/// Unix 直接复用 libc 的平台 `tm`/`time_t` 定义，避免手写结构体随 libc/ABI 漂移。
 #[cfg(unix)]
 fn system_offset_ms(ms: f64) -> i64 {
-    use std::os::raw::c_long;
-    #[repr(C)]
-    struct Tm {
-        tm_sec: i32,
-        tm_min: i32,
-        tm_hour: i32,
-        tm_mday: i32,
-        tm_mon: i32,
-        tm_year: i32,
-        tm_wday: i32,
-        tm_yday: i32,
-        tm_isdst: i32,
-        // glibc/musl/macOS `struct tm` 在 9 个 int 之后还有 gmtoff/zone；
-        // 省略会让 localtime_r 越界写入栈上缓冲区。
-        tm_gmtoff: c_long,
-        tm_zone: *const std::os::raw::c_char,
-    }
-    unsafe extern "C" {
-        fn tzset();
-        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
-    }
-    let secs = (ms / 1000.0).floor() as c_long;
+    let secs = (ms / 1000.0).floor() as libc::time_t;
     unsafe {
         use std::sync::Once;
         static TZSET: Once = Once::new();
-        TZSET.call_once(|| tzset());
-        let mut tm: Tm = std::mem::zeroed();
-        if localtime_r(&secs, &mut tm).is_null() {
+        TZSET.call_once(|| libc::tzset());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&secs, &mut tm).is_null() {
             return 0;
         }
         let local_days = days_from_civil(
@@ -541,6 +521,12 @@ pub(crate) struct RoundState {
     pub(crate) archive_loading: bool,
     pub(crate) archive_loaded: bool,
     pub(crate) archive_error: Option<String>,
+    /// 当前在途时间线请求是否用于从旧 EOF 追补被淘汰的实时行。
+    pub(crate) archive_backfill_active: bool,
+    /// 尝试追补后 Host 已到 EOF 仍无法覆盖缺口（或归档不可用）。
+    pub(crate) archive_backfill_exhausted: bool,
+    /// 实时淘汰发生时时间线正忙/尚未加载，完成后继续发起追补。
+    pub(crate) archive_backfill_pending: bool,
     pub(crate) gaps: Vec<PersistentGap>,
     pub(crate) request: Option<u64>,
     pub(crate) error: Option<String>,
@@ -716,6 +702,7 @@ fn request_timeline(
     offset_bytes: u64,
     max_bytes: Option<u64>,
     initial_reset: bool,
+    backfill: bool,
 ) -> bool {
     let had_channel = s.host_cmd.is_some();
     let request_id = s.persistent.next_request();
@@ -736,6 +723,7 @@ fn request_timeline(
         round.request = if sent { Some(request_id) } else { None };
         round.events_loading = sent;
         round.archive_loading = sent;
+        round.archive_backfill_active = sent && backfill;
         if sent {
             round.events_error = None;
             round.archive_error = None;
@@ -776,7 +764,21 @@ pub(crate) fn load_more_rounds(s: &mut State, dev_session_id: &str) {
         if let Some(cursor) = view.rounds_next_cursor.clone() {
             Some((0, ROUNDS_PAGE, Some(cursor)))
         } else {
-            Some((view.rounds.len() as u64, ROUNDS_PAGE, None))
+            // 旧 Host 无游标时，offset 取从最新轮起连续无断口的窗口长度；头部刷新产生断口时
+            // 不能拿合并后的总长度当 offset（否则会跳过断口整段）。
+            let mut contiguous = 0u64;
+            let mut previous: Option<u64> = None;
+            for round in &view.rounds {
+                if let Some(prev) = previous {
+                    if round.round_number.saturating_add(1) != prev {
+                        break;
+                    }
+                }
+                contiguous += 1;
+                previous = Some(round.round_number);
+            }
+            let offset = contiguous.max(1).min(view.rounds.len() as u64);
+            Some((offset, ROUNDS_PAGE, None))
         }
     });
     if let Some((offset, limit, cursor)) = request {
@@ -803,6 +805,7 @@ pub(crate) fn load_round_timeline(s: &mut State, dev_session_id: &str, round_id:
         0,
         Some(ARCHIVE_PAGE_BYTES),
         true,
+        false,
     );
 }
 
@@ -816,6 +819,7 @@ pub(crate) fn retry_round_timeline(s: &mut State, dev_session_id: &str, round_id
         0,
         Some(ARCHIVE_PAGE_BYTES),
         true,
+        false,
     );
 }
 
@@ -836,35 +840,130 @@ pub(crate) fn load_more_events(s: &mut State, dev_session_id: &str, round_id: &s
         offset_bytes,
         Some(ARCHIVE_PAGE_BYTES),
         false,
+        false,
     );
 }
 
-fn request_next_archive(s: &mut State, dev_session_id: &str, round_id: &str) {
-    let Some(view) = s.persistent.sessions.get(dev_session_id) else { return };
-    let Some(round) = view.timelines.get(round_id) else { return };
-    if round.busy() || !round.archive_available || round.archive_eof {
-        return;
-    }
-    let offset_bytes = round.next_offset_bytes;
-    if offset_bytes == 0 {
-        return;
-    }
-    let event_offset = round.events.len() as u64;
-    let event_limit = if event_offset < round.events_total {
-        EVENTS_PAGE.min(round.events_total - event_offset).max(1)
-    } else {
-        1
+/// 请求一页归档；`allow_eof_tail` 允许从上次 EOF 的字节偏移继续追补实时淘汰缺口。
+fn request_archive_page(
+    s: &mut State,
+    dev_session_id: &str,
+    round_id: &str,
+    allow_eof_tail: bool,
+) -> bool {
+    let request = {
+        let Some(view) = s.persistent.sessions.get(dev_session_id) else { return false };
+        let Some(round) = view.timelines.get(round_id) else { return false };
+        if round.busy() || !round.archive_available {
+            return false;
+        }
+        let live_dropped = view.live_rounds.get(round_id).map_or(0, |live| live.dropped);
+        let tail_backfill = allow_eof_tail && live_dropped > 0;
+        let eof_blocked = round.archive_eof && !tail_backfill;
+        if eof_blocked || round.archive_backfill_exhausted {
+            return false;
+        }
+        let offset_bytes = round.next_offset_bytes;
+        // 常规续页不能 0 偏移空转；追补允许旧 EOF 就是 0（空归档后来追加）。
+        if offset_bytes == 0 && !tail_backfill {
+            return false;
+        }
+        let event_offset = round.events.len() as u64;
+        let event_limit = if event_offset < round.events_total {
+            EVENTS_PAGE.min(round.events_total - event_offset).max(1)
+        } else {
+            1
+        };
+        (offset_bytes, event_offset, event_limit, live_dropped > 0)
     };
-    let _ = request_timeline(
+    if request.0 == 0 && request.1 == 0 {
+        // offset 0 + event 0 会被 apply_timeline_result 视为 reset；追补空归档时重新读取首屏是正确语义，
+        // 但仍在请求前清掉旧原始行，保证后续整页来自同一快照。
+        if let Some(round) = s
+            .persistent
+            .sessions
+            .get_mut(dev_session_id)
+            .and_then(|view| view.timelines.get_mut(round_id))
+        {
+            round.raw_lines.clear();
+            round.raw_pending.clear();
+            round.raw_seq = 0;
+            round.archive_bad_lines = 0;
+        }
+    }
+    request_timeline(
         s,
         dev_session_id,
         round_id,
-        event_offset,
-        event_limit,
-        offset_bytes,
+        request.1,
+        request.2,
+        request.0,
         Some(ARCHIVE_PAGE_BYTES),
         false,
-    );
+        request.3,
+    )
+}
+
+fn request_next_archive(s: &mut State, dev_session_id: &str, round_id: &str) -> bool {
+    request_archive_page(s, dev_session_id, round_id, false)
+}
+
+/// 有归档且实时淘汰产生缺口时，从旧 EOF 追补；归档不可用或追补已到 EOF 仍缺则保留明确缺口。
+fn kick_live_backfill(s: &mut State, dev_session_id: &str, round_id: &str) -> bool {
+    let should_request = {
+        let Some(view) = s.persistent.sessions.get_mut(dev_session_id) else { return false };
+        let dropped = view.live_rounds.get(round_id).map_or(0, |live| live.dropped);
+        let Some(round) = view.timelines.get_mut(round_id) else { return false };
+        if dropped == 0 {
+            round.archive_backfill_exhausted = false;
+            round.archive_backfill_pending = false;
+            return false;
+        }
+        if !round.archive_loaded {
+            round.archive_backfill_pending = true;
+            return false;
+        }
+        if !round.archive_available {
+            round.archive_backfill_exhausted = true;
+            round.archive_backfill_pending = false;
+            return false;
+        }
+        if round.archive_backfill_exhausted {
+            round.archive_backfill_pending = false;
+            return false;
+        }
+        if round.busy() {
+            round.archive_backfill_pending = true;
+            return false;
+        }
+        true
+    };
+    if !should_request {
+        return false;
+    }
+    let sent = request_archive_page(s, dev_session_id, round_id, true);
+    if let Some(round) = s
+        .persistent
+        .sessions
+        .get_mut(dev_session_id)
+        .and_then(|view| view.timelines.get_mut(round_id))
+    {
+        round.archive_backfill_pending = !sent;
+    }
+    sent
+}
+
+fn retry_archive_gap(s: &mut State, dev_session_id: &str, round_id: &str) {
+    if let Some(round) = s
+        .persistent
+        .sessions
+        .get_mut(dev_session_id)
+        .and_then(|view| view.timelines.get_mut(round_id))
+    {
+        round.archive_backfill_exhausted = false;
+        round.archive_backfill_pending = false;
+    }
+    let _ = kick_live_backfill(s, dev_session_id, round_id);
 }
 
 /// 选中/列表刷新时同步当前选中的持久会话；相同元数据重复 apply 不发重复请求。
@@ -971,6 +1070,19 @@ pub(crate) fn on_host_status(s: &mut State, running: bool) {
     }
 }
 
+fn sort_rounds_newest_first(rounds: &mut [PersistentRoundSummary]) {
+    rounds.sort_by(|a, b| {
+        b.round_number
+            .cmp(&a.round_number)
+            .then_with(|| {
+                b.opened_at
+                    .partial_cmp(&a.opened_at)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.round_id.cmp(&a.round_id))
+    });
+}
+
 pub(crate) fn apply_rounds_result(
     s: &mut State,
     request_id: u64,
@@ -995,32 +1107,29 @@ pub(crate) fn apply_rounds_result(
         match outcome {
             Ok(page) => {
                 let previous_total = view.rounds_total;
-                let had_loaded_window = view.rounds_loaded && !view.rounds.is_empty();
                 if is_head {
-                    let existing_older: Vec<PersistentRoundSummary> = view
-                        .rounds
-                        .iter()
-                        .filter(|existing| {
-                            !page.rounds.iter().any(|incoming| incoming.round_id == existing.round_id)
-                        })
-                        .cloned()
-                        .collect();
-                    if had_loaded_window && !existing_older.is_empty() {
-                        // 头部刷新不丢弃已加载的更早页；旧游标仍锚定旧边界，保持有效。
-                        let mut merged = page.rounds.clone();
-                        merged.extend(existing_older);
-                        view.rounds = merged;
-                    } else {
-                        view.rounds = page.rounds.clone();
-                        view.rounds_has_more = page.has_more;
-                        view.rounds_next_cursor = page.next_cursor.clone();
+                    // 头部刷新按轮次区间合并：保留已加载旧窗口和顺序，但分页状态始终取新头页。
+                    // 新页可能与旧窗口重叠（连续）或隔着一整页/多页（断开）；沿用旧游标会在
+                    // 断开处漏掉整段轮次（旧页 even hasMore=false 时更会永久卡死），Host 重启后
+                    // 旧游标也会失效。新头页游标总是指向当前 Host 列表里紧邻新窗口的下一轮，
+                    // 旧窗口继续保留，后续翻页按轮次号去重补齐断口。
+                    let mut merged: Vec<PersistentRoundSummary> = page.rounds.clone();
+                    for existing in &view.rounds {
+                        if !merged.iter().any(|incoming| incoming.round_id == existing.round_id) {
+                            merged.push(existing.clone());
+                        }
                     }
+                    sort_rounds_newest_first(&mut merged);
+                    view.rounds = merged;
+                    view.rounds_has_more = page.has_more;
+                    view.rounds_next_cursor = page.next_cursor.clone();
                 } else {
                     for round in page.rounds.iter() {
                         if !view.rounds.iter().any(|existing| existing.round_id == round.round_id) {
                             view.rounds.push(round.clone());
                         }
                     }
+                    sort_rounds_newest_first(&mut view.rounds);
                     view.rounds_has_more = page.has_more;
                     view.rounds_next_cursor = page.next_cursor.clone();
                 }
@@ -1097,6 +1206,10 @@ pub(crate) fn apply_rounds_result(
                 let message = failure_text(&failure);
                 view.rounds_error = Some(message.clone());
                 view.rounds_loaded = true;
+                if cursor.is_some() {
+                    // Host 重启/游标密钥变化后旧游标失效：不要继续复用；重试会回到头部换取新游标。
+                    view.rounds_next_cursor = None;
+                }
                 view.recovery_await_round = None;
                 let should_mark_failure = view.recovery.as_ref().is_some_and(|banner| {
                     banner.kind == RecoveryKind::Pending || banner.kind == RecoveryKind::Success
@@ -1133,6 +1246,7 @@ pub(crate) fn apply_rounds_result(
                         EVENTS_PAGE,
                         0,
                         Some(ARCHIVE_PAGE_BYTES),
+                        false,
                         false,
                     );
                 } else {
@@ -1268,6 +1382,8 @@ pub(crate) fn apply_timeline_result(
             round.request = None;
             round.events_loading = false;
             round.archive_loading = false;
+            let was_backfill = round.archive_backfill_active;
+            round.archive_backfill_active = false;
             let reset = event_offset == 0 && offset_bytes == 0;
             match outcome {
                 Ok(timeline) => {
@@ -1279,6 +1395,7 @@ pub(crate) fn apply_timeline_result(
                         round.gaps.clear();
                         round.archive_bad_lines = 0;
                     }
+                    let raw_before = round.raw_lines.len();
                     round.events_total = timeline.events_total;
                     for event in timeline.events {
                         if !round.events.iter().any(|existing| existing.seq == event.seq) {
@@ -1311,6 +1428,36 @@ pub(crate) fn apply_timeline_result(
                         round.archive_bad_lines = round
                             .archive_bad_lines
                             .saturating_add(timeline.archive_bad_lines);
+                    }
+                    let decoded_archive = round.raw_lines.len().saturating_sub(raw_before) as u64;
+                    let archive_progress = decoded_archive > 0
+                        || timeline.next_offset_bytes > offset_bytes;
+                    let mut remaining_gap = 0u64;
+                    if let Some(live) = view.live_rounds.get_mut(round_id) {
+                        if was_backfill && live.dropped > 0 && decoded_archive > 0 {
+                            live.dropped = live.dropped.saturating_sub(decoded_archive);
+                        }
+                        remaining_gap = live.dropped;
+                    }
+                    if !timeline.archive_available {
+                        if remaining_gap > 0 {
+                            round.archive_backfill_exhausted = true;
+                        }
+                    } else if was_backfill {
+                        if remaining_gap == 0 {
+                            round.archive_backfill_exhausted = false;
+                            round.archive_backfill_pending = false;
+                        } else if timeline.archive_eof || !archive_progress {
+                            // 已从旧 EOF 追到当前归档末尾仍缺行，或 Host 不再推进偏移：
+                            // 明确保留缺口，不再谎称可恢复，也避免空转重发。
+                            round.archive_backfill_exhausted = true;
+                            round.archive_backfill_pending = false;
+                        } else {
+                            round.archive_backfill_exhausted = false;
+                        }
+                    } else if remaining_gap > 0 && timeline.archive_eof {
+                        // 新归档快照到 EOF 后仍存在淘汰缺口：再给一次从该 EOF 追补的机会。
+                        round.archive_backfill_exhausted = false;
                     }
                     if !timeline.archive_available && timeline.archive_reason != "no-archive" && !timeline.archive_reason.is_empty() {
                         let reason = timeline.archive_reason.as_str();
@@ -1355,6 +1502,12 @@ pub(crate) fn apply_timeline_result(
                         round.archive_error = Some(message);
                     }
                     round.error = Some(failure_text(&failure));
+                    if was_backfill
+                        && view.live_rounds.get(round_id).is_some_and(|live| live.dropped > 0)
+                    {
+                        round.archive_backfill_exhausted = true;
+                        round.archive_backfill_pending = false;
+                    }
                     (reset, Some(failure_text(&failure)))
                 }
             }
@@ -1372,6 +1525,8 @@ pub(crate) fn apply_timeline_result(
     if continue_archive {
         request_next_archive(s, dev_session_id, round_id);
     }
+    // 旧 EOF 追补或归档不可用时都要重新核算实时淘汰缺口。
+    let _ = kick_live_backfill(s, dev_session_id, round_id);
     // 若刷新请求在时间线繁忙期间到达，回包后补一拍最新轮刷新。
     let pending_latest = s
         .persistent
@@ -1406,6 +1561,7 @@ pub(crate) fn apply_timeline_result(
                 0,
                 Some(ARCHIVE_PAGE_BYTES),
                 false,
+                false,
             );
         } else {
             load_round_timeline(s, dev_session_id, &round_id);
@@ -1414,26 +1570,40 @@ pub(crate) fn apply_timeline_result(
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
 
+/// 对齐 `host/log-archive.js` 的 `recordKindOf`：TX 方向是线上事实；无 TX 标记的
+/// agent 工作流行是 sys；flash 是 flash；其余（含缺 source/kind 的 RX）都是 rx。
+fn archive_kind_of(source: &str, kind: &str, direction: &str) -> &'static str {
+    if kind == "tx" || direction == "tx" || source == "human" {
+        "tx"
+    } else if source == "agent" {
+        "sys"
+    } else if source == "flash" {
+        "flash"
+    } else {
+        "rx"
+    }
+}
+
+/// 把实时 `LogEntry` 投影成与归档 NDJSON 等价的记录字段，供去重身份一对一匹配。
+/// 只有可信来源的 TX 才写 direction/actor；sys/flash 的方向按 Host 读取规则为 unknown。
 fn archive_line_from_entry(seq: u64, line: &LogEntry) -> ArchiveLine {
     let source = line.source.as_str();
-    let (s_code, actor) = match source {
-        "agent" => ("tx", "agent".to_string()),
-        "human" => ("tx", "human".to_string()),
-        "flash" => ("flash", String::new()),
-        "device" | "serial" => ("rx", String::new()),
-        _ => ("sys", String::new()),
+    let s_code = archive_kind_of(source, line.kind.as_str(), line.direction.as_str());
+    let direction = match s_code {
+        "tx" => "tx",
+        "rx" => "rx",
+        _ => "unknown",
+    };
+    let actor = if s_code == "tx" && matches!(source, "agent" | "human") {
+        source.to_string()
+    } else {
+        String::new()
     };
     ArchiveLine {
         t: line.host_time,
         s: s_code.to_string(),
         x: line.text.trim_end_matches(['\r', '\n']).to_string(),
-        direction: if s_code == "rx" {
-            "rx".into()
-        } else if s_code == "tx" {
-            "tx".into()
-        } else {
-            "unknown".into()
-        },
+        direction: direction.to_string(),
         actor,
         seq,
     }
@@ -1480,11 +1650,14 @@ fn live_round_key(session: &SessionInfo, view: &SessionViewState) -> String {
     view.live_round_id.clone()
 }
 
-fn apply_live_cap(live: &mut LiveRoundState) {
+fn apply_live_cap(live: &mut LiveRoundState) -> u64 {
     if live.lines.len() > MAX_LIVE_LINES {
         let drop = live.lines.len() - MAX_LIVE_LINES;
         live.lines.drain(..drop);
         live.dropped = live.dropped.saturating_add(drop as u64);
+        drop as u64
+    } else {
+        0
     }
 }
 
@@ -1492,41 +1665,76 @@ pub(crate) fn note_live_lines(s: &mut State, session_id: &str, lines: &[LogEntry
     let Some(session) = persistent_session_for_runtime(s, session_id) else {
         return;
     };
+    let dev_session_id = session.dev_session_id.clone();
     let Some(view) = view_for_session_mut(&mut s.persistent, &session) else {
         return;
     };
     let round_id = live_round_key(&session, view);
-    let live = view.live_rounds.entry(round_id).or_default();
+    let live = view.live_rounds.entry(round_id.clone()).or_default();
     for line in lines {
         live.seq += 1;
         let seq = live.seq;
         live.lines.push(archive_line_from_entry(seq, line));
     }
-    apply_live_cap(live);
+    let dropped_now = apply_live_cap(live);
+    if dropped_now > 0 {
+        if let Some(round) = s
+            .persistent
+            .sessions
+            .get_mut(&dev_session_id)
+            .and_then(|view| view.timelines.get_mut(&round_id))
+        {
+            round.archive_backfill_exhausted = false;
+            round.archive_backfill_pending = false;
+        }
+    }
     s.persistent.bump();
+    if dropped_now > 0 {
+        // 有归档时立即从旧 EOF 追补（旧 archive_eof=true 也允许）；归档不可用则保留明确缺口。
+        let _ = kick_live_backfill(s, &dev_session_id, &round_id);
+    }
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
 
 /// LogReset：清理旧实时缓冲并灌入重置快照（单次原子替换，后台会话同样生效）。
+/// 尚未从归档补齐的淘汰缺口计数跨越 reset 保留，直到归档追补确认覆盖。
 pub(crate) fn on_log_reset(s: &mut State, session_id: &str, lines: &[LogEntry]) {
     let Some(session) = persistent_session_for_runtime(s, session_id) else {
         return;
     };
+    let dev_session_id = session.dev_session_id.clone();
     let Some(view) = view_for_session_mut(&mut s.persistent, &session) else {
         return;
     };
     let round_id = live_round_key(&session, view);
-    let live = view.live_rounds.entry(round_id).or_default();
+    let live = view.live_rounds.entry(round_id.clone()).or_default();
+    let carried_dropped = live.dropped;
     live.lines.clear();
     live.seq = 0;
-    live.dropped = 0;
+    // 保留 carried_dropped：归档不可用/尚未追补时，旧缺口不能被一次 reset 抹掉。
+    live.dropped = carried_dropped;
     for line in lines {
         live.seq += 1;
         let seq = live.seq;
         live.lines.push(archive_line_from_entry(seq, line));
     }
-    apply_live_cap(live);
+    let dropped_now = apply_live_cap(live);
+    let has_gap = live.dropped > 0;
+    if dropped_now > 0 {
+        if let Some(round) = s
+            .persistent
+            .sessions
+            .get_mut(&dev_session_id)
+            .and_then(|view| view.timelines.get_mut(&round_id))
+        {
+            round.archive_backfill_exhausted = false;
+            round.archive_backfill_pending = false;
+        }
+    }
     s.persistent.bump();
+    if has_gap {
+        let _ = kick_live_backfill(s, &dev_session_id, &round_id);
+    }
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
 
@@ -1821,6 +2029,16 @@ struct LineIdentity {
     x: String,
 }
 
+/// 去重匹配文本：实时流已 `strip_ansi`，归档保留原始转义码；两边先按渲染层同一条
+/// ANSI/控制符规则归一，再去掉行尾换行。原始归档 `x` 不做改动，继续供彩色 span 渲染。
+fn archive_match_text(text: &str) -> String {
+    let plain: String = crate::log_model::ansi_segments(text)
+        .into_iter()
+        .map(|(piece, _)| piece)
+        .collect();
+    plain.trim_end_matches(['\r', '\n']).to_string()
+}
+
 fn line_identity(
     t: Option<f64>,
     s: &str,
@@ -1833,7 +2051,7 @@ fn line_identity(
         s: s.to_string(),
         direction: direction.to_string(),
         actor: actor.to_string(),
-        x: x.trim_end_matches(['\r', '\n']).to_string(),
+        x: archive_match_text(x),
     }
 }
 
@@ -2154,8 +2372,19 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
         }
         if let Some(live_bucket) = live_bucket {
             if live_bucket.dropped > 0 {
+                let detail = if !rs.archive_available {
+                    "归档不可用，无法补齐"
+                } else if rs.archive_backfill_exhausted {
+                    "归档追补后仍缺行，无法补齐"
+                } else if rs.archive_loading {
+                    "正在从归档旧 EOF 追补"
+                } else if rs.archive_eof {
+                    "可从归档旧 EOF 追补"
+                } else {
+                    "归档可继续补齐"
+                };
                 let text = format!(
-                    "实时缓冲超出上限，已淘汰 {} 条较旧行（归档可继续补齐）",
+                    "实时缓冲超出上限，已淘汰 {} 条较旧行（{detail}）",
                     live_bucket.dropped
                 );
                 rows.push(TimelineRow {
@@ -2196,16 +2425,23 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
                 }
             }
         }
-        if rs.archive_available
+        let live_gap = live_bucket.map_or(0, |bucket| bucket.dropped);
+        let more_regular = rs.archive_available
             && !rs.archive_eof
-            && !rs.archive_loading
-            && !rs.busy()
-            && rs.next_offset_bytes > 0
-        {
-            let label = format!(
-                "加载更多原始流（已加载 {} 行）",
-                rs.raw_lines.len() + rendered_live_count
-            );
+            && rs.next_offset_bytes > 0;
+        let gap_tail = rs.archive_available
+            && rs.archive_eof
+            && live_gap > 0
+            && !rs.archive_backfill_exhausted;
+        if (more_regular || gap_tail) && !rs.archive_loading && !rs.busy() {
+            let label = if gap_tail {
+                format!("从归档旧 EOF 追补缺口（仍缺 {} 条）", live_gap)
+            } else {
+                format!(
+                    "加载更多原始流（已加载 {} 行）",
+                    rs.raw_lines.len() + rendered_live_count
+                )
+            };
             rows.push(TimelineRow {
                 key: format!("persistent-load-more-archive-{}", round.round_id),
                 copy: label.clone(),
@@ -2449,7 +2685,26 @@ fn build_timeline_row(item: &TimelineRow, theme: &tokens::Tokens, dev_session_id
                 .role("button")
                 .label(label.clone())
                 .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
-                    request_next_archive(s, &dev, &rid);
+                    let eof_gap = s
+                        .persistent
+                        .sessions
+                        .get(&dev)
+                        .and_then(|view| {
+                            let dropped = view
+                                .live_rounds
+                                .get(&rid)
+                                .map_or(0, |live| live.dropped);
+                            view.timelines
+                                .get(&rid)
+                                .filter(|round| round.archive_eof && dropped > 0)
+                                .map(|_| ())
+                        })
+                        .is_some();
+                    if eof_gap {
+                        retry_archive_gap(s, &dev, &rid);
+                    } else {
+                        request_next_archive(s, &dev, &rid);
+                    }
                 })
                 .child(text(label.clone()).font(tokens::UI_12).color(theme.accent_ink))
                 .child(el().grow(1.0))
@@ -3829,6 +4084,7 @@ mod tests {
                     text: format!("live-{i:03}\n"),
                     source: "device".to_string(),
                     kind: "data".to_string(),
+                    direction: String::new(),
                     host_time: Some(now + i as f64),
                 })
                 .collect();
@@ -3881,6 +4137,7 @@ mod tests {
                         text: "\x1b[31mERR\x1b[0m boot".to_string(),
                         source: "device".to_string(),
                         kind: "data".to_string(),
+                        direction: String::new(),
                         host_time: Some(1000.0),
                     },
                     LogEntry {
@@ -3888,6 +4145,7 @@ mod tests {
                         text: "second line".to_string(),
                         source: "device".to_string(),
                         kind: "data".to_string(),
+                        direction: String::new(),
                         host_time: Some(2000.0),
                     },
                 ],
@@ -4230,6 +4488,7 @@ mod tests {
                     text: "wifi-old\n".into(),
                     source: "device".into(),
                     kind: "data".into(),
+                    direction: String::new(),
                     host_time: Some(now - 50_000.0),
                 },
                 LogEntry {
@@ -4237,6 +4496,7 @@ mod tests {
                     text: "live-before\n".into(),
                     source: "device".into(),
                     kind: "data".into(),
+                    direction: String::new(),
                     host_time: Some(now - 1_000.0),
                 },
             ],
@@ -4306,11 +4566,23 @@ mod tests {
     }
 
     fn live_entry(seq: u64, text: &str, source: &str, at: f64) -> LogEntry {
+        live_entry_full(seq, text, source, "data", "", at)
+    }
+
+    fn live_entry_full(
+        seq: u64,
+        text: &str,
+        source: &str,
+        kind: &str,
+        direction: &str,
+        at: f64,
+    ) -> LogEntry {
         LogEntry {
             seq,
             text: text.to_string(),
             source: source.to_string(),
-            kind: "data".to_string(),
+            kind: kind.to_string(),
+            direction: direction.to_string(),
             host_time: Some(at),
         }
     }
@@ -5268,4 +5540,587 @@ mod tests {
         assert!(!has_text(&rt, "已重新加载最新轮次"), "再次中断后成功横幅不得残留");
         assert!(has_text(&rt, "等待恢复"));
     }
+
+    #[test]
+    fn real_frame_rx_workflow_and_ansi_dedup_matches_host_archive_rules() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "真实帧去重", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let (req, dev, round_id, ev_off, off_bytes, _max) = expect_timeline_command(&rx);
+        let archive_raw = [
+            raw(1_000.0, "rx", "OK\n"),
+            raw(2_001.0, "sys", "plan ready\n"),
+            raw(3_002.0, "rx", "\x1b[31mRED\x1b[0m\n"),
+            raw_actor(4_003.0, "tx", "[AI] go\n", "agent"),
+        ];
+        let tl = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &archive_raw,
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: req,
+                dev_session_id: dev,
+                round_id,
+                event_offset: ev_off,
+                offset_bytes: off_bytes,
+                outcome: Ok(tl),
+            },
+        );
+        // 真实 Host 帧：缺 source/kind 的 RX、"agent" 无 TX 方向的工作流、彩色 RX、
+        // 带 direction=tx 的 Agent TX，以及一条同文同时间的独立 RX。
+        let frame = host_source::parse_json(r#"{
+            "type":"snapshot",
+            "lines":[
+                {"seq":1,"text":"OK","hostTime":1000},
+                {"seq":2,"text":"plan ready","hostTime":2001,"source":"agent","kind":"plan"},
+                {"seq":3,"text":"\u001b[31mRED\u001b[0m","hostTime":3002},
+                {"seq":4,"text":"[AI] go","hostTime":4003,"source":"agent","kind":"input","direction":"tx"},
+                {"seq":5,"text":"OK","hostTime":1000}
+            ]
+        }"#).expect("frame json");
+        let mut tracker = crate::host_source::StreamTracker::new(2000);
+        let parsed = tracker.process(&frame).snapshot.expect("snapshot lines");
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].direction, "");
+        assert_eq!(parsed[2].text, "RED", "实时流完成 strip_ansi");
+        assert_eq!(parsed[3].direction, "tx");
+        note_live_lines(&mut s, "serial-log-1", &parsed);
+        {
+            let live = s
+                .persistent
+                .sessions
+                .get("ps_1")
+                .and_then(|view| view.live_rounds.get("run_1"))
+                .expect("live bucket");
+            assert_eq!(live.lines[0].s, "rx", "缺 source/kind 的 Host 行归档为 rx");
+            assert_eq!(live.lines[0].direction, "rx");
+            assert_eq!(live.lines[1].s, "sys", "无 TX 标记的 agent 工作流归档为 sys");
+            assert_eq!(live.lines[1].direction, "unknown");
+            assert_eq!(live.lines[2].s, "rx");
+            assert_eq!(live.lines[3].s, "tx");
+            assert_eq!(live.lines[3].actor, "agent");
+        }
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        let texts = texts(&rt);
+        let count = |needle: &str| texts.iter().filter(|text| text.as_str() == needle).count();
+        assert_eq!(count("OK"), 2, "一条归档只消费一条实时记录，同文独立 RX 仍保留");
+        assert_eq!(count("plan ready"), 1, "工作流行归档 sys 与实时 sys 一对一去重");
+        assert_eq!(count("RED"), 1, "实时 strip_ansi 与归档原始 ANSI 统一匹配文本");
+        assert_eq!(count("[AI] go"), 1, "direction=tx 的 Agent 行归档 tx/agent 对齐");
+        let raw = &rt
+            .state
+            .persistent
+            .sessions["ps_1"]
+            .timelines["run_1"]
+            .raw_lines;
+        assert!(
+            raw.iter().any(|line| line.x.contains('\x1b')),
+            "归档保留原始转义码供 ANSI 渲染"
+        );
+        assert!(has_text(&rt, "系统"), "工作流行使用系统标记");
+        assert!(has_text(&rt, "Agent"), "Agent TX 使用 Agent 标记");
+    }
+
+    #[test]
+    fn rounds_head_refresh_merges_disjoint_windows_and_old_has_more_false() {
+        for initial_has_more in [true, false] {
+            let now = now_epoch_ms();
+            let selected = persistent_session(
+                "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "跨页合并", false,
+                "open", "online", "serial-log-1", "COM3", 24, 24, "run_24", false, 0, "",
+            );
+            let (mut s, rx) = state_with(vec![selected], "ps_1");
+            let make_round = |number: u64| {
+                let mut r = round(
+                    &format!("run_{number}"),
+                    number,
+                    now - (number as f64) * 60_000.0,
+                    if number == 24 { "open" } else { "closed" },
+                    if number == 24 { "" } else { "closed" },
+                    0,
+                    vec![],
+                );
+                r.dev_session_id = "ps_1".into();
+                r
+            };
+            let (req1, dev1, off1, _lim1) = expect_rounds_command(&rx);
+            assert_eq!(off1, 0);
+            let page1: Vec<PersistentRoundSummary> = (5..=24).rev().map(make_round).collect();
+            apply_host_event(
+                &mut s,
+                HostEvent::PersistentRounds {
+                    request_id: req1,
+                    dev_session_id: dev1,
+                    offset: off1,
+                    cursor: None,
+                    outcome: Ok(PersistentRoundsPage {
+                        dev_session_id: "ps_1".into(),
+                        total: 24,
+                        offset: 0,
+                        limit: ROUNDS_PAGE,
+                        rounds: page1,
+                        next_cursor: if initial_has_more { Some("cursor-4".into()) } else { None },
+                        has_more: initial_has_more,
+                    }),
+                },
+            );
+            let (treq1, tdev1, tround1, tev1, toff1, _) = expect_timeline_command(&rx);
+            assert_eq!(tround1, "run_24");
+            let tl24 = timeline(&make_round(24), vec![], &[], true, "", vec![], true, 0);
+            apply_host_event(
+                &mut s,
+                HostEvent::PersistentTimeline {
+                    request_id: treq1,
+                    dev_session_id: tdev1,
+                    round_id: tround1,
+                    event_offset: tev1,
+                    offset_bytes: toff1,
+                    outcome: Ok(tl24),
+                },
+            );
+            crate::persistent::sync_selected(&mut s, true);
+            let (req2, dev2, off2, _lim2, cursor2) = expect_rounds_command_full(&rx);
+            assert_eq!(dev2, "ps_1");
+            assert_eq!(off2, 0);
+            assert_eq!(cursor2, None);
+            let page2: Vec<PersistentRoundSummary> = (26..=45).rev().map(make_round).collect();
+            apply_host_event(
+                &mut s,
+                HostEvent::PersistentRounds {
+                    request_id: req2,
+                    dev_session_id: dev2,
+                    offset: off2,
+                    cursor: cursor2,
+                    outcome: Ok(PersistentRoundsPage {
+                        dev_session_id: "ps_1".into(),
+                        total: 45,
+                        offset: 0,
+                        limit: ROUNDS_PAGE,
+                        rounds: page2,
+                        next_cursor: Some("cursor-25".into()),
+                        has_more: true,
+                    }),
+                },
+            );
+            let (treq2, tdev2, tround2, tev2, toff2, _) = expect_timeline_command(&rx);
+            assert_eq!(tround2, "run_45");
+            let tl45 = timeline(&make_round(45), vec![], &[], true, "", vec![], true, 0);
+            apply_host_event(
+                &mut s,
+                HostEvent::PersistentTimeline {
+                    request_id: treq2,
+                    dev_session_id: tdev2,
+                    round_id: tround2,
+                    event_offset: tev2,
+                    offset_bytes: toff2,
+                    outcome: Ok(tl45),
+                },
+            );
+            {
+                let view = &s.persistent.sessions["ps_1"];
+                assert_eq!(view.rounds.len(), 40, "旧窗口与新窗口均保留");
+                assert_eq!(view.rounds.first().map(|r| r.round_number), Some(45));
+                assert_eq!(view.rounds.last().map(|r| r.round_number), Some(5));
+                assert_eq!(
+                    view.rounds_next_cursor.as_deref(),
+                    Some("cursor-25"),
+                    "断开窗口必须改用新头页游标，不能沿用旧游标或旧 hasMore=false"
+                );
+                assert!(view.has_more_rounds());
+            }
+            load_more_rounds(&mut s, "ps_1");
+            let (req3, dev3, off3, _lim3, cursor3) = expect_rounds_command_full(&rx);
+            assert_eq!(dev3, "ps_1");
+            assert_eq!(off3, 0);
+            assert_eq!(cursor3.as_deref(), Some("cursor-25"));
+            let page3: Vec<PersistentRoundSummary> = (6..=25).rev().map(make_round).collect();
+            apply_host_event(
+                &mut s,
+                HostEvent::PersistentRounds {
+                    request_id: req3,
+                    dev_session_id: dev3,
+                    offset: off3,
+                    cursor: cursor3,
+                    outcome: Ok(PersistentRoundsPage {
+                        dev_session_id: "ps_1".into(),
+                        total: 45,
+                        offset: 19,
+                        limit: ROUNDS_PAGE,
+                        rounds: page3,
+                        next_cursor: Some("cursor-5".into()),
+                        has_more: true,
+                    }),
+                },
+            );
+            assert_eq!(s.persistent.sessions["ps_1"].rounds.len(), 41);
+            load_more_rounds(&mut s, "ps_1");
+            let (req4, dev4, off4, _lim4, cursor4) = expect_rounds_command_full(&rx);
+            assert_eq!(dev4, "ps_1");
+            assert_eq!(off4, 0);
+            assert_eq!(cursor4.as_deref(), Some("cursor-5"));
+            let page4: Vec<PersistentRoundSummary> = (1..=5).rev().map(make_round).collect();
+            apply_host_event(
+                &mut s,
+                HostEvent::PersistentRounds {
+                    request_id: req4,
+                    dev_session_id: dev4,
+                    offset: off4,
+                    cursor: cursor4,
+                    outcome: Ok(PersistentRoundsPage {
+                        dev_session_id: "ps_1".into(),
+                        total: 45,
+                        offset: 40,
+                        limit: ROUNDS_PAGE,
+                        rounds: page4,
+                        next_cursor: None,
+                        has_more: false,
+                    }),
+                },
+            );
+            let view = &s.persistent.sessions["ps_1"];
+            assert_eq!(view.rounds.len(), 45, "所有轮次最终可达且无重复");
+            let numbers: Vec<u64> = view.rounds.iter().map(|r| r.round_number).collect();
+            let expected: Vec<u64> = (1..=45).rev().collect();
+            assert_eq!(numbers, expected, "保持最新在前的完整顺序");
+            let mut ids: Vec<&str> = view.rounds.iter().map(|r| r.round_id.as_str()).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), 45);
+            assert!(!view.has_more_rounds());
+        }
+    }
+
+    #[test]
+    fn rounds_stale_cursor_after_host_restart_recovers_via_fresh_head_cursor() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "重启游标", false,
+            "open", "online", "serial-log-1", "COM3", 24, 24, "run_24", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let make_round = |number: u64| {
+            let mut r = round(
+                &format!("run_{number}"),
+                number,
+                now - (number as f64) * 60_000.0,
+                if number == 24 { "open" } else { "closed" },
+                if number == 24 { "" } else { "closed" },
+                0,
+                vec![],
+            );
+            r.dev_session_id = "ps_1".into();
+            r
+        };
+        let (req1, dev1, off1, _lim1) = expect_rounds_command(&rx);
+        let page1: Vec<PersistentRoundSummary> = (5..=24).rev().map(make_round).collect();
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req1,
+                dev_session_id: dev1,
+                offset: off1,
+                cursor: None,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_1".into(),
+                    total: 24,
+                    offset: 0,
+                    limit: ROUNDS_PAGE,
+                    rounds: page1.clone(),
+                    next_cursor: Some("old-key-cursor".into()),
+                    has_more: true,
+                }),
+            },
+        );
+        let (treq1, tdev1, tround1, tev1, toff1, _) = expect_timeline_command(&rx);
+        let tl24 = timeline(&make_round(24), vec![], &[], true, "", vec![], true, 0);
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: treq1,
+                dev_session_id: tdev1,
+                round_id: tround1,
+                event_offset: tev1,
+                offset_bytes: toff1,
+                outcome: Ok(tl24),
+            },
+        );
+        load_more_rounds(&mut s, "ps_1");
+        let (req_bad, dev_bad, _off_bad, _lim_bad, cursor_bad) = expect_rounds_command_full(&rx);
+        assert_eq!(cursor_bad.as_deref(), Some("old-key-cursor"));
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req_bad,
+                dev_session_id: dev_bad,
+                offset: 0,
+                cursor: cursor_bad,
+                outcome: Err(RpcFailure {
+                    code: "session/validation-failed".into(),
+                    message: "分页游标无效".into(),
+                    reason: String::new(),
+                    status: Some(200),
+                    transport: false,
+                }),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            assert_eq!(view.rounds.len(), 20, "游标失效不丢已加载窗口");
+            assert!(view.rounds_error.as_deref().is_some_and(|e| e.contains("分页游标无效")));
+            assert!(view.rounds_next_cursor.is_none(), "失效旧游标不得继续复用");
+        }
+        retry_rounds(&mut s, "ps_1");
+        let (req_retry, dev_retry, off_retry, _lim_retry, cursor_retry) =
+            expect_rounds_command_full(&rx);
+        assert_eq!(dev_retry, "ps_1");
+        assert_eq!(off_retry, 0);
+        assert_eq!(cursor_retry, None, "重试回到头部换取新游标");
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req_retry,
+                dev_session_id: dev_retry,
+                offset: 0,
+                cursor: None,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_1".into(),
+                    total: 24,
+                    offset: 0,
+                    limit: ROUNDS_PAGE,
+                    rounds: page1,
+                    next_cursor: Some("new-key-cursor".into()),
+                    has_more: true,
+                }),
+            },
+        );
+        let (treq_r, tdev_r, tround_r, tev_r, toff_r, _) = expect_timeline_command(&rx);
+        assert_eq!(tround_r, "run_24");
+        let tl24_refresh = timeline(&make_round(24), vec![], &[], true, "", vec![], true, 0);
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: treq_r,
+                dev_session_id: tdev_r,
+                round_id: tround_r,
+                event_offset: tev_r,
+                offset_bytes: toff_r,
+                outcome: Ok(tl24_refresh),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            assert_eq!(view.rounds_next_cursor.as_deref(), Some("new-key-cursor"));
+            assert!(view.rounds_error.is_none());
+        }
+        load_more_rounds(&mut s, "ps_1");
+        let (req_ok, dev_ok, _off_ok, _lim_ok, cursor_ok) = expect_rounds_command_full(&rx);
+        assert_eq!(cursor_ok.as_deref(), Some("new-key-cursor"));
+        let tail: Vec<PersistentRoundSummary> = (1..=4).rev().map(make_round).collect();
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentRounds {
+                request_id: req_ok,
+                dev_session_id: dev_ok,
+                offset: 20,
+                cursor: cursor_ok,
+                outcome: Ok(PersistentRoundsPage {
+                    dev_session_id: "ps_1".into(),
+                    total: 24,
+                    offset: 20,
+                    limit: ROUNDS_PAGE,
+                    rounds: tail,
+                    next_cursor: None,
+                    has_more: false,
+                }),
+            },
+        );
+        let view = &s.persistent.sessions["ps_1"];
+        assert_eq!(view.rounds.len(), 24, "新游标恢复后补齐全部旧轮且不重复");
+        let numbers: Vec<u64> = view.rounds.iter().map(|r| r.round_number).collect();
+        assert_eq!(numbers, (1..=24).rev().collect::<Vec<_>>());
+        assert!(!view.has_more_rounds());
+    }
+
+    #[test]
+    fn live_eviction_backfills_from_old_archive_eof_and_survives_unavailable_archive_reset() {
+        let now = now_epoch_ms();
+        // 场景一：上次归档已 EOF，追加超过实时上限后从旧 EOF 追补。
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "追补缺口", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected.clone()], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(500.0, "rx", "archive-old\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        let old_eof = page1.next_offset_bytes;
+        assert!(old_eof > 0);
+        respond_timeline(&mut s, &rx, page1);
+        let live_texts: Vec<String> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| format!("cap-{i}\n"))
+            .collect();
+        let live_lines: Vec<LogEntry> = live_texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| live_entry(i as u64 + 1, text, "device", 1_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &live_lines);
+        let evicted: Vec<RawLine<'_>> = live_texts[..5]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| raw(1_000.0 + i as f64, "rx", text.as_str()))
+            .collect();
+        let (breq, bdev, bround, bev, boff, _bmax) = expect_timeline_command(&rx);
+        assert_eq!(bround, "run_1");
+        assert_eq!(boff, old_eof, "即使 archive_eof=true 也必须从旧 EOF 发起追补");
+        let mut backfill = timeline(&r, vec![], &evicted, true, "", vec![], true, 1);
+        backfill.next_offset_bytes = old_eof + backfill.next_offset_bytes;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: breq,
+                dev_session_id: bdev,
+                round_id: bround,
+                event_offset: bev,
+                offset_bytes: boff,
+                outcome: Ok(backfill),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            assert_eq!(view.live_rounds["run_1"].dropped, 0, "归档追补覆盖后缺口归零");
+            assert!(
+                view.timelines["run_1"].raw_lines.iter().any(|line| line.x.contains("cap-0")),
+                "被淘汰旧行从旧 EOF 归档追回"
+            );
+        }
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(!has_text(&rt, "已淘汰 5 条"), "补齐后不再误报缺口");
+
+        // 场景二：归档不可用，淘汰缺口必须在 reset 后继续可见且明确不可恢复。
+        let (mut s2, rx2) = state_with(vec![selected], "ps_1");
+        s2.host_subscriptions.insert("serial-log-1".to_string(), 1);
+        respond_rounds(&mut s2, &rx2, 1, vec![r.clone()]);
+        let unavailable = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[],
+            false,
+            "log-archive-unavailable",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s2, &rx2, unavailable);
+        let live_lines2: Vec<LogEntry> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| live_entry(i + 1, &format!("gap-{i}\n"), "device", 2_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s2, "serial-log-1", &live_lines2);
+        assert!(rx2.try_recv().is_err(), "归档不可用时不得发无效追补请求");
+        assert_eq!(
+            s2.persistent.sessions["ps_1"].live_rounds["run_1"].dropped,
+            5
+        );
+        let mut rt2 = render(s2, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt2, "已淘汰 5 条"));
+        assert!(has_text(&rt2, "无法补齐"), "不得谎称归档可继续补齐");
+        assert!(!has_text(&rt2, "归档可继续补齐"));
+        rt2.update(|s, _| {
+            apply_host_event(
+                s,
+                HostEvent::LogReset {
+                    session_id: "serial-log-1".into(),
+                    generation: 1,
+                    connection: 1,
+                    lines: vec![live_entry(1, "after-reset\n", "device", 3_000.0)],
+                },
+            );
+        });
+        rt2.frame(0.0);
+        rt2.frame(0.0);
+        assert_eq!(
+            rt2.state.persistent.sessions["ps_1"].live_rounds["run_1"].dropped,
+            5,
+            "LogReset 不得清掉尚未补齐的淘汰缺口计数"
+        );
+        assert!(has_text(&rt2, "已淘汰 5 条"), "reset 后缺口仍可见");
+        assert!(has_text(&rt2, "无法补齐"));
+        assert!(has_text(&rt2, "after-reset"));
+    }
+
+    #[test]
+    fn live_eviction_tail_backfill_empty_eof_keeps_explicit_gap() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "空追补", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(500.0, "rx", "archive-old\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, page1.clone());
+        let lines: Vec<LogEntry> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| live_entry(i + 1, &format!("lost-{i}\n"), "device", 1_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &lines);
+        let (breq, bdev, bround, bev, boff, _) = expect_timeline_command(&rx);
+        assert_eq!(boff, page1.next_offset_bytes);
+        let mut empty = timeline(&r, vec![], &[], true, "", vec![], true, 1);
+        empty.next_offset_bytes = boff;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: breq,
+                dev_session_id: bdev,
+                round_id: bround,
+                event_offset: bev,
+                offset_bytes: boff,
+                outcome: Ok(empty),
+            },
+        );
+        let view = &s.persistent.sessions["ps_1"];
+        assert_eq!(view.live_rounds["run_1"].dropped, 5);
+        assert!(view.timelines["run_1"].archive_backfill_exhausted);
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "已淘汰 5 条"));
+        assert!(has_text(&rt, "无法补齐"));
+        assert!(!has_text(&rt, "归档可继续补齐"));
+        assert!(
+            find_key(&rt, "persistent-load-more-archive-run_1").is_none(),
+            "追补已到 EOF 仍缺行时不再提供误导性的可恢复入口"
+        );
+    }
+
 }

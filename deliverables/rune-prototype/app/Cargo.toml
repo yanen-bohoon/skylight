@@ -9,3 +9,6 @@ publish = false
 rune = { path = "../.rune/crates/rune", features = ["tooling", "native-file-dialog"] }
 vt100 = "0.16"
 base64 = "0.22"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

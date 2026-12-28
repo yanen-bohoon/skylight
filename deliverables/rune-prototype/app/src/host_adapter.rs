@@ -1935,6 +1935,7 @@ mod tests {
             text: text.to_string(),
             source: "serial".to_string(),
             kind: String::new(),
+            direction: String::new(),
             host_time: None,
         }
     }

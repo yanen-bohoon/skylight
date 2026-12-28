@@ -3123,6 +3123,7 @@ mod tests {
                 text,
                 source: String::new(),
                 kind: String::new(),
+                direction: String::new(),
                 host_time: None,
             })
             .collect()
@@ -3689,6 +3690,7 @@ mod tests {
                 text: format!("{session}{seq}"),
                 source: String::new(),
                 kind: String::new(),
+                direction: String::new(),
                 host_time: None,
             }).collect(),
         }
