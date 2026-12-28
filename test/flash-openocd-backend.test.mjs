@@ -983,6 +983,7 @@ test('提交后异常：已收到命令再抛错保留 executed/结果未知/禁
     assert.match(result.error.message, /禁止自动重试/, method);
     assert.equal(result.executed, true, method);
     assert.equal(result.submitted, true, method);
+    assert.equal(result.executionPhase, 'committed', method);
     assert.equal(result.exitCode, null, method);
     assert.equal(result.outcome, 'unknown', method);
     assert.equal(result.retry.auto, false, method);
@@ -992,6 +993,107 @@ test('提交后异常：已收到命令再抛错保留 executed/结果未知/禁
     assert.equal(adapters[0].closeCalls, 1, method);
     assert.match(result.stdout, /partial-output/, method);
   }
+});
+
+test('提交后授权回调异常：第二次 await finalSubmit 后抛错仍保留已提交/未知结局/清理证据，不报未执行', async () => {
+  const { backend, adapters } = scriptedBackend();
+  let authCalls = 0;
+  const result = await backend.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x10000',
+    timeoutMs: 1000,
+  }, {
+    beforeHardware: async (request, options) => {
+      authCalls += 1;
+      if (authCalls === 2) {
+        await options.finalSubmit({ ok: true });
+        throw new Error('authorization callback failed after submit');
+      }
+      const finalResult = options.finalSubmit({ ok: true });
+      return { ok: true, finalResult };
+    },
+  });
+  assert.equal(authCalls, 2);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'post-submit-exception');
+  assert.equal(result.error.details.submitted, true);
+  assert.equal(result.error.details.executionPhase, 'committed');
+  assert.match(result.error.message, /禁止自动重试/);
+  assert.equal(result.executed, true);
+  assert.equal(result.submitted, true);
+  assert.equal(result.executionPhase, 'committed');
+  assert.equal(result.outcome, 'unknown');
+  assert.equal(result.exitCode, null);
+  assert.equal(result.verification, 'unknown');
+  assert.equal(result.retry.auto, false);
+  assert.equal(result.cleanup.ok, true);
+  assert.equal(adapters[0].commands.filter((entry) => entry.method === 'flash-program').length, 1);
+  assert.equal(adapters[0].closeCalls, 1);
+});
+
+test('仅打开阶段授权回调异常：已打开但未提交变更，归类 open-only 并保留清理证据', async () => {
+  const { backend, adapters } = scriptedBackend();
+  let authCalls = 0;
+  const result = await backend.execute({
+    action: 'erase',
+    offset: '0x0',
+    size: '0x1000',
+    timeoutMs: 1000,
+  }, {
+    beforeHardware: async (request, options) => {
+      authCalls += 1;
+      await options.finalSubmit({ ok: true });
+      throw new Error('open authorization callback failed');
+    },
+  });
+  assert.equal(authCalls, 1);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'session/scope-required');
+  assert.equal(result.executed, false);
+  assert.equal(result.outcome, 'not-executed');
+  assert.equal(result.executionPhase, 'open-only');
+  assert.equal(result.processesStarted, 1);
+  assert.equal(result.retry.auto, false);
+  assert.equal(result.cleanup.ok, true);
+  assert.equal(adapters[0].commands.length, 0);
+  assert.equal(adapters[0].closeCalls, 1);
+});
+
+test('结果阶段分类：提交前拒绝为 pre-submit，open 成功后复核失败为 open-only 并保留清理证据', async () => {
+  const missing = scriptedBackend({ expectedSerial: null });
+  const denied = await missing.backend.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x10000',
+    timeoutMs: 1000,
+  }, { beforeHardware: allowHardware() });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.details.reason, 'probe-binding-required');
+  assert.equal(denied.executed, false);
+  assert.equal(denied.outcome, 'not-executed');
+  assert.equal(denied.executionPhase, 'pre-submit');
+  assert.equal(denied.retry.auto, false);
+
+  const { backend, adapters } = scriptedBackend({
+    adapterOptions: { open: { ok: true, value: espOpenValue({ chip: 'esp32c3', deviceId: 'esp32c3:CC:68:C7:8D:B4:0C' }) } },
+  });
+  const openOnly = await backend.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x10000',
+    timeoutMs: 1000,
+  }, { beforeHardware: allowHardware() });
+  assert.equal(openOnly.ok, false);
+  assert.equal(openOnly.error.code, 'flash/chip-mismatch');
+  assert.equal(openOnly.executed, false);
+  assert.equal(openOnly.outcome, 'not-executed');
+  assert.equal(openOnly.executionPhase, 'open-only');
+  assert.equal(openOnly.retry.auto, false);
+  assert.equal(openOnly.cleanup.ok, true);
+  assert.equal(adapters[0].commands.length, 0);
+  assert.equal(adapters[0].closeCalls, 1);
 });
 
 test('清理失败：close 返回 ok=false 或抛错时单独暴露，不得让已执行操作保持 succeeded', async () => {
@@ -1312,4 +1414,71 @@ test('Flash 能力垂直切片：openocd-jtag 烧录写入 FlashRecord 白名单
   assert.equal(otherProject.ok, true);
   assert.equal(otherProject.total, 0);
   assert.deepEqual(otherProject.records, []);
+});
+
+test('Flash 能力：提交后授权回调异常的上层回包与历史记录一致（executed/outcome/阶段/清理证据）', async () => {
+  const { backend, adapters } = scriptedBackend();
+  const records = createFlashRecordStore();
+  const capability = createFlashCapability({
+    backends: [backend],
+    records,
+    fileSystem: createFileSystem(),
+    now: () => 1_800_000_000_000,
+  });
+  let authCalls = 0;
+  const flashed = await capability.execute({
+    action: 'flash',
+    firmwarePath: FIRMWARE_PATH,
+    offset: '0x10000',
+    timeoutMs: 1000,
+  }, {
+    scope: SCOPE,
+    operationId: 'op-post-submit-auth',
+    beforeHardware: async (request, options) => {
+      authCalls += 1;
+      if (authCalls === 2) {
+        await options.finalSubmit({ ok: true });
+        throw new Error('authorization callback failed after submit');
+      }
+      const finalResult = options.finalSubmit({ ok: true });
+      return { ok: true, finalResult };
+    },
+  });
+  assert.equal(flashed.ok, false);
+  assert.equal(flashed.error.code, 'device/outcome-unknown');
+  assert.equal(flashed.error.details.reason, 'post-submit-exception');
+  assert.equal(flashed.executed, true);
+  assert.equal(flashed.submitted, true);
+  assert.equal(flashed.executionPhase, 'committed');
+  assert.equal(flashed.outcome, 'unknown');
+  assert.equal(flashed.verification, 'unknown');
+  assert.equal(flashed.retry.auto, false);
+  assert.equal(flashed.cleanup.ok, true);
+  assert.match(flashed.flashId, /^flash-[0-9a-f-]+$/);
+  assert.equal(adapters[0].commands.filter((entry) => entry.method === 'flash-program').length, 1);
+  assert.equal(adapters[0].closeCalls, 1);
+
+  const history = await capability.execute({ action: 'history' }, { scope: SCOPE });
+  assert.equal(history.ok, true, JSON.stringify(history));
+  assert.equal(history.records.length, 1);
+  const record = history.records[0];
+  assert.equal(record.flashId, flashed.flashId);
+  assert.equal(record.executed, flashed.executed);
+  assert.equal(record.exitCode, flashed.exitCode);
+  assert.equal(record.verification, flashed.verification);
+  assert.equal(record.deviceAfter, flashed.device);
+  assert.equal(record.outcome, flashed.outcome);
+  assert.equal(record.executionPhase, flashed.executionPhase);
+  assert.equal(record.submitted, flashed.submitted);
+  assert.equal(record.errorCode, flashed.error.code);
+  assert.equal(record.errorReason, flashed.error.details.reason);
+  assert.deepEqual(record.cleanup, {
+    ok: true,
+    adapterClosed: true,
+    targetStateUnknown: false,
+    snapshotRemoved: true,
+  });
+  assert.equal(record.retry?.auto ?? false, false);
+  assert.equal(JSON.stringify(record).includes('firmware.bin'), false, '记录不得含宿主固件路径');
+  assert.equal(JSON.stringify(record).includes('skylight-flash-'), false, '记录不得含临时快照路径');
 });

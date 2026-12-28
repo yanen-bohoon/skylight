@@ -16,6 +16,7 @@
  * @typedef {'run'|'halt'|'init'} FlashResetType
  * @typedef {'passed'|'failed'|'skipped'|'unknown'} FlashVerification
  * @typedef {'succeeded'|'failed'|'unknown'|'not-executed'} FlashOutcome
+ * @typedef {'pre-submit'|'open-only'|'committed'|'phase-unknown'} FlashExecutionPhase
  *
  * @typedef {object} FlashBackendRequest
  * @property {FlashCapabilityAction} action
@@ -73,6 +74,8 @@ export const FLASH_BACKEND_RESET_TYPES = Object.freeze(['run', 'halt', 'init']);
 export const FLASH_VERIFICATION_VALUES = Object.freeze(['passed', 'failed', 'skipped', 'unknown']);
 export const FLASH_DEVICE_AXIS_VALUES = Object.freeze(['online', 'migrated', 'reconnecting', 'offline', 'ambiguous', 'unverified']);
 export const FLASH_OUTCOME_VALUES = Object.freeze(['succeeded', 'failed', 'unknown', 'not-executed']);
+/** 执行阶段分类：提交前 / 仅打开（无变更提交）/ 变更已提交 / 阶段不明（无法确认是否提交）。 */
+export const FLASH_EXECUTION_PHASES = Object.freeze(['pre-submit', 'open-only', 'committed', 'phase-unknown']);
 /** 与既有 flash-tool 的 8 KiB 输出尾巴同口径；后端/能力层统一在此边界。 */
 export const FLASH_BACKEND_OUTPUT_LIMIT_CHARS = 8 * 1024;
 export const FLASH_BACKEND_DEFAULTS = Object.freeze({
@@ -486,6 +489,21 @@ export function flashBackendOutcomeOf({ executed, exitCode, verification, device
   return 'succeeded';
 }
 
+/** 由结果事实推导执行阶段；缺省或无效值才推导，显式分类以结果为准。 */
+export function flashExecutionPhaseOf(result = {}) {
+  if (isPlainObject(result) && FLASH_EXECUTION_PHASES.includes(result.executionPhase)) {
+    return result.executionPhase;
+  }
+  const executed = isPlainObject(result) ? result.executed === true : false;
+  const submitted = isPlainObject(result) ? result.submitted === true : false;
+  if (executed || submitted) return 'committed';
+  const processesStarted = isPlainObject(result) && Number.isInteger(result.processesStarted)
+    ? result.processesStarted
+    : 0;
+  if (processesStarted > 0) return 'open-only';
+  return 'pre-submit';
+}
+
 /** 统一的“未执行”失败信封：retry.auto 永远 false。 */
 export function flashBackendNotExecuted(code, message, details = undefined, extra = {}) {
   return {
@@ -495,19 +513,35 @@ export function flashBackendNotExecuted(code, message, details = undefined, extr
     verification: 'skipped',
     processesStarted: 0,
     outcome: 'not-executed',
+    executionPhase: 'pre-submit',
     retry: { auto: false },
     ...extra,
   };
 }
 
-/** 兜底归一化任意后端的返回：补 backend/transport/action、四轴字段与 retry.auto:false。 */
+/** 兜底归一化任意后端的返回：补 backend/transport/action、四轴字段、阶段分类与 retry.auto:false。 */
 export function normalizeFlashBackendResult(result, { backend = null, transport = null, action = null } = {}) {
   if (!isPlainObject(result)) {
     return flashBackendNotExecuted('flash/outcome-unknown', 'flash backend returned an invalid result', {
       reason: 'invalid-backend-result',
     });
   }
-  const executed = result.executed === true;
+  const explicitPhase = FLASH_EXECUTION_PHASES.includes(result.executionPhase)
+    ? result.executionPhase
+    : (FLASH_EXECUTION_PHASES.includes(result.error?.details?.executionPhase)
+      ? result.error.details.executionPhase
+      : null);
+  const processesStarted = Number.isInteger(result.processesStarted) && result.processesStarted >= 0
+    ? result.processesStarted
+    : 0;
+  let executed = result.executed === true;
+  const executionPhase = explicitPhase ?? flashExecutionPhaseOf({
+    executed,
+    submitted: result.submitted,
+    processesStarted,
+  });
+  // 已提交/阶段不明的操作可能已改变设备：保守保留 executed:true，绝不能归一化为未执行。
+  if (executionPhase === 'committed' || executionPhase === 'phase-unknown') executed = true;
   const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : null;
   const verification = FLASH_VERIFICATION_VALUES.includes(result.verification)
     ? result.verification
@@ -515,12 +549,14 @@ export function normalizeFlashBackendResult(result, { backend = null, transport 
   const device = FLASH_DEVICE_AXIS_VALUES.includes(result.device) ? result.device : 'unverified';
   const computedOutcome = flashBackendOutcomeOf({ executed, exitCode, verification, device });
   let outcome = FLASH_OUTCOME_VALUES.includes(result.outcome) ? result.outcome : computedOutcome;
-  // 不允许后端口径把 unknown/cleanup 失败伪装成已确认成功。
-  if (outcome === 'succeeded' && computedOutcome !== 'succeeded') outcome = computedOutcome;
-  if (outcome === 'succeeded' && isPlainObject(result.cleanup) && result.cleanup.ok === false) outcome = 'unknown';
-  const processesStarted = Number.isInteger(result.processesStarted) && result.processesStarted >= 0
-    ? result.processesStarted
-    : 0;
+  if (executionPhase === 'phase-unknown') {
+    outcome = 'unknown';
+  } else {
+    if (outcome === 'not-executed' && executed) outcome = computedOutcome === 'not-executed' ? 'unknown' : computedOutcome;
+    // 不允许后端口径把 unknown/cleanup 失败伪装成已确认成功。
+    if (outcome === 'succeeded' && computedOutcome !== 'succeeded') outcome = computedOutcome;
+    if (outcome === 'succeeded' && isPlainObject(result.cleanup) && result.cleanup.ok === false) outcome = 'unknown';
+  }
   const normalized = {
     ...result,
     ...(backend === null ? {} : { backend }),
@@ -534,6 +570,7 @@ export function normalizeFlashBackendResult(result, { backend = null, transport 
     device,
     processesStarted,
     outcome,
+    executionPhase,
     retry: { auto: false },
   };
   return normalized;

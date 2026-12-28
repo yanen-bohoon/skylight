@@ -16,13 +16,109 @@ import { trustedExecutionScope } from './operation-result.js';
 import { FLASH_LIVE_AUTH } from './actions.js';
 import {
   FLASH_BACKEND_OUTPUT_LIMIT_CHARS,
+  FLASH_EXECUTION_PHASES,
   boundFlashBackendOutput,
   createFlashBackendRegistry,
   flashBackendNotExecuted,
+  flashExecutionPhaseOf,
   normalizeFlashBackendRequest,
   normalizeFlashBackendResult,
 } from './flash-backend-contract.js';
 import { createFlashRecordStore } from './flash-records.js';
+
+const errorMessageOf = (error) => (error instanceof Error ? error.message : String(error));
+
+function wrapLiveAuthorization(beforeHardware, observation) {
+  return async (request, options) => {
+    if (typeof options?.finalSubmit !== 'function') return beforeHardware(request, options);
+    const originalSubmit = options.finalSubmit;
+    const wrappedOptions = {
+      ...options,
+      finalSubmit: (...args) => {
+        observation.finalSubmitCalls += 1;
+        let returned;
+        try {
+          returned = originalSubmit(...args);
+          observation.finalSubmitReturned = true;
+        } catch (error) {
+          observation.finalSubmitThrew = errorMessageOf(error);
+          throw error;
+        }
+        if (returned !== null && typeof returned === 'object' && typeof returned.then === 'function') {
+          observation.finalSubmitSettled = 'pending';
+          returned.then(
+            () => { observation.finalSubmitSettled = 'fulfilled'; },
+            (error) => {
+              observation.finalSubmitSettled = 'rejected';
+              observation.finalSubmitError = errorMessageOf(error);
+            },
+          );
+        } else {
+          observation.finalSubmitSettled = 'fulfilled';
+        }
+        return returned;
+      },
+    };
+    return beforeHardware(request, wrappedOptions);
+  };
+}
+
+function backendThrownResult({ error, action, request, backend, observation }) {
+  const message = errorMessageOf(error);
+  if (observation.finalSubmitCalls <= 0) {
+    return flashBackendNotExecuted(
+      'flash/write-failed',
+      message,
+      { reason: 'backend-threw', action, backend: backend.id, transport: backend.transport },
+    );
+  }
+  const phaseUnknown = observation.finalSubmitThrew !== null || observation.finalSubmitSettled === 'rejected';
+  const executionPhase = phaseUnknown ? 'phase-unknown' : 'committed';
+  const cause = phaseUnknown
+    ? (observation.finalSubmitThrew ?? observation.finalSubmitError ?? message)
+    : message;
+  const verification = request.verify === false ? 'skipped' : 'unknown';
+  return {
+    ok: false,
+    error: {
+      code: 'device/outcome-unknown',
+      message: phaseUnknown
+        ? `Flash 后端提交阶段无法确认，设备可能已执行，结果未知，禁止自动重试：${message}`
+        : `Flash 后端在设备提交后抛错，设备可能已执行，结果未知，禁止自动重试：${message}`,
+      details: {
+        reason: phaseUnknown ? 'post-submit-phase-unknown' : 'post-submit-exception',
+        submitted: phaseUnknown ? null : true,
+        cause,
+        backend: backend.id,
+        transport: backend.transport,
+        action,
+        executionPhase,
+      },
+    },
+    backend: backend.id,
+    transport: backend.transport,
+    action,
+    executed: true,
+    submitted: phaseUnknown ? null : true,
+    processesStarted: 1,
+    exitCode: null,
+    verification,
+    device: 'online',
+    outcome: 'unknown',
+    executionPhase,
+    retry: { auto: false },
+  };
+}
+
+function cleanupEvidenceOf(cleanup) {
+  if (cleanup === null || typeof cleanup !== 'object') return null;
+  const evidence = { ok: cleanup.ok === true };
+  for (const key of ['adapterClosed', 'targetStateUnknown', 'snapshotRemoved', 'noAdapter']) {
+    if (typeof cleanup[key] === 'boolean') evidence[key] = cleanup[key];
+  }
+  if (typeof cleanup.reason === 'string' && cleanup.reason !== '') evidence.reason = cleanup.reason;
+  return evidence;
+}
 
 /**
  * @param {{
@@ -88,6 +184,12 @@ export function createFlashCapability({
     const finishedIso = new Date(finishedAt).toISOString();
     const flashId = `flash-${randomUUID()}`;
     const firmware = { ...fingerprint, flashId, recordedAt: finishedIso };
+    const executionPhase = FLASH_EXECUTION_PHASES.includes(result.executionPhase)
+      ? result.executionPhase
+      : flashExecutionPhaseOf(result);
+    const submitted = result.submitted === true || executionPhase === 'committed'
+      ? true
+      : (executionPhase === 'phase-unknown' ? null : false);
     const record = {
       flashId,
       sessionId: typeof result.sessionId === 'string' && result.sessionId !== '' ? result.sessionId : null,
@@ -107,6 +209,14 @@ export function createFlashCapability({
       verification: typeof result.verification === 'string' ? result.verification : 'unknown',
       deviceAfter: typeof result.device === 'string' ? result.device : 'unverified',
       outcome: typeof result.outcome === 'string' ? result.outcome : 'not-executed',
+      executionPhase,
+      submitted,
+      errorCode: typeof result.error?.code === 'string' && result.error.code !== '' ? result.error.code : null,
+      errorReason: typeof result.error?.details?.reason === 'string' && result.error.details.reason !== ''
+        ? result.error.details.reason
+        : null,
+      cleanup: cleanupEvidenceOf(result.cleanup),
+      retry: { auto: false },
       startedAt: new Date(startedAt).toISOString(),
       finishedAt: finishedIso,
       evidenceRefs: [],
@@ -204,12 +314,22 @@ export function createFlashCapability({
         }
       }
       const startedAt = now();
+      const authObservation = {
+        finalSubmitCalls: 0,
+        finalSubmitReturned: false,
+        finalSubmitThrew: null,
+        finalSubmitSettled: null,
+        finalSubmitError: null,
+      };
+      const observedBeforeHardware = action === 'plan'
+        ? beforeHardware
+        : wrapLiveAuthorization(beforeHardware, authObservation);
       const context = {
         scope,
         signal: exec?.signal ?? null,
         operationId: typeof exec?.operationId === 'string' && exec.operationId !== '' ? exec.operationId : null,
         cancelRequested: typeof exec?.cancelRequested === 'function' ? exec.cancelRequested : null,
-        beforeHardware,
+        beforeHardware: observedBeforeHardware,
         fileSystem,
         output: typeof exec?.output === 'function' ? exec.output : null,
       };
@@ -225,11 +345,13 @@ export function createFlashCapability({
           context,
         );
       } catch (error) {
-        rawResult = flashBackendNotExecuted(
-          'flash/write-failed',
-          error instanceof Error ? error.message : String(error),
-          { reason: 'backend-threw', action, backend: backend.id, transport: backend.transport },
-        );
+        rawResult = backendThrownResult({
+          error,
+          action,
+          request,
+          backend,
+          observation: authObservation,
+        });
       }
       let result = normalizeFlashBackendResult(rawResult, {
         backend: backend.id,

@@ -365,3 +365,67 @@ test('Flash 能力：flash 记录只写白名单字段并可 history 按项目�
   assert.equal(listed.total, 1);
   assert.equal(listed.records[0].flashId, flashed.flashId);
 });
+
+test('Flash 能力：通用后端 finalSubmit 提交后抛错保留已提交/未知结局，不误报未执行且不自动重试', async () => {
+  let submits = 0;
+  let execCalls = 0;
+  const capability = createFlashCapability({
+    backends: [makeBackend({
+      execute: async (request, context) => {
+        execCalls += 1;
+        await context.beforeHardware(request, {
+          finalSubmit: () => {
+            submits += 1;
+            return Promise.resolve({ ok: true });
+          },
+        });
+        throw new Error('backend threw after submit');
+      },
+    })],
+  });
+  const result = await capability.execute({
+    action: 'flash',
+    firmwarePath: FW_PATH,
+    offset: '0x10000',
+  }, EXEC_PLAN);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'post-submit-exception');
+  assert.equal(result.error.details.submitted, true);
+  assert.equal(result.executed, true);
+  assert.equal(result.submitted, true);
+  assert.equal(result.executionPhase, 'committed');
+  assert.equal(result.outcome, 'unknown');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.equal(submits, 1, '提交事实必须保留');
+  assert.equal(execCalls, 1, '禁止自动重试');
+});
+
+test('Flash 能力：通用后端 finalSubmit 抛错后归类阶段不明，保守保留未知结局与禁止重试', async () => {
+  let execCalls = 0;
+  const capability = createFlashCapability({
+    backends: [makeBackend({
+      execute: async (request, context) => {
+        execCalls += 1;
+        await context.beforeHardware(request, {
+          finalSubmit: () => {
+            throw new Error('submit launch failed');
+          },
+        });
+      },
+    })],
+  });
+  const result = await capability.execute({
+    action: 'erase',
+    offset: '0x0',
+    size: '0x1000',
+  }, EXEC_PLAN);
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.match(result.error.details.reason, /phase-unknown/);
+  assert.equal(result.executed, true);
+  assert.equal(result.executionPhase, 'phase-unknown');
+  assert.equal(result.outcome, 'unknown');
+  assert.deepEqual(result.retry, { auto: false });
+  assert.equal(execCalls, 1, '阶段不明不得自动重试');
+});
