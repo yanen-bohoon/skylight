@@ -1973,9 +1973,15 @@ test('ADV-001: exists!==true PnP records never authorize locator details through
 
     const miss = await harness.call('debug.session', openParams(`adv-001-${label}-open-miss`));
     assert.equal(miss.ok, false, `${label}: ${JSON.stringify(miss)}`);
-    assert.equal(miss.error.code, 'permission_denied', label);
-    assert.equal(miss.error.details?.reason, 'probe-ref-not-found', label);
+    assert.equal(miss.error.code, 'disconnected', label);
+    assert.equal(miss.error.details?.reason, 'device-unplugged', label);
+    assert.equal(miss.error.details?.offline, true, label);
+    assert.equal(miss.error.details?.probeStatus?.present, false, label);
+    assert.equal(miss.error.details?.probeStatus?.state, 'offline', label);
     assert.equal(miss.error.details?.enumerated, 0, label);
+    assert.equal(miss.error.executed, false, label);
+    assert.equal(miss.executed, false, label);
+    assert.equal(miss.outcome, 'not-executed', label);
     assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false, label);
     const missErrors = miss.error.details?.enumerationErrors ?? [];
     assert.equal(missErrors.length, 1, label);
@@ -2116,4 +2122,208 @@ test('ADV-001 + timeout budget: invalid config is redacted like other error cand
   assert.equal(timeoutProbes.value.enumeration.errors[0].reason, 'pnp-query-timeout');
   assert.equal(timeoutProbes.value.enumeration.errors[0].timeoutMs, 25);
   assert.equal(timeoutProbes.value.enumeration.errors[0].retryable, true);
+});
+
+test('ADV-002 rework: PnP-confirmed absence invalidates discovery selection and same requestId open retries after reinsert', async (t) => {
+  let current = makeRecord();
+  const harness = makeHarness(t, { pnpQuery: async () => [clone(current)] });
+  const discover = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(discover.ok, true, JSON.stringify(discover));
+  assert.equal(discover.value.enumeration.matched, 1);
+  assert.equal(harness.debugTools.stats().discoveredSelections, 1, '成功发现后存在目标选择缓存');
+
+  current = makeRecord({ exists: false });
+  const callsBeforeAbsentOpen = harness.pnpCalls.length;
+  const requestId = 'adv-002-pnp-absent-retry';
+  const absentParams = openParams(requestId);
+  const miss = await harness.call('debug.session', absentParams);
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'disconnected', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.reason, 'device-unplugged', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.offline, true, JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.probeStatus?.present, false, JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.probeStatus?.state, 'offline', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.enumerated, 0, JSON.stringify(miss.error));
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false, 'PnP 缺席离线拒绝仍不回显定位器');
+  assert.equal(miss.error.executed, false);
+  assert.equal(miss.executed, false);
+  assert.equal(miss.outcome, 'not-executed');
+  assert.ok(harness.pnpCalls.length > callsBeforeAbsentOpen, '缺席预检实际调用 PnP 枚举');
+  assert.equal(harness.debugTools.stats().discoveredSelections, 0, '确认缺席后该调用方活动选择失效');
+  assert.equal(harness.created.length, 0, '缺席拒绝零适配器');
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp absent rejection');
+  for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+    assert.equal(JSON.stringify(miss).includes(secret), false, `PnP 缺席离线拒绝不得泄露 ${secret}`);
+  }
+
+  // 失效后的原身份约束仍保留：同 MAC 换 container 必须继续拒绝，直到重新发现。
+  current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  const staleIdentity = await harness.call('debug.session', openParams('adv-002-pnp-absent-stale-identity'));
+  assert.equal(staleIdentity.ok, false, JSON.stringify(staleIdentity));
+  assert.equal(staleIdentity.error.code, 'permission_denied', JSON.stringify(staleIdentity.error));
+  assert.equal(staleIdentity.error.details?.reason, 'probe-identity-changed', JSON.stringify(staleIdentity.error));
+  assert.equal(harness.created.length, 0, '缺席失效不得放行陈旧身份');
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp absent stale identity');
+
+  // 缺席失效不得放宽换板拒绝：确认缺席后同端口出现新 MAC，旧目标仍必须拒绝。
+  const swappedMac = 'AA:BB:CC:DD:EE:77';
+  current = makeRecord({ parentMac: swappedMac });
+  const swapped = await harness.call('debug.session', openParams('adv-002-pnp-swap-after-absent'));
+  assert.equal(swapped.ok, false, JSON.stringify(swapped));
+  assert.equal(swapped.error.code, 'permission_denied', JSON.stringify(swapped.error));
+  assert.equal(swapped.error.details?.reason, 'device-mismatch', JSON.stringify(swapped.error));
+  assert.equal(harness.created.length, 0, '缺席后换板仍拒绝，零适配器');
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp swap after absent');
+
+  // 插回原板后，同 requestId 的 open 不得命中旧拒绝缓存，必须重新枚举并成功。
+  current = makeRecord();
+  const callsBeforeRetry = harness.pnpCalls.length;
+  const retried = await harness.call('debug.session', absentParams);
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.ok(harness.pnpCalls.length > callsBeforeRetry, '同 requestId 重试重新核实 PnP 枚举');
+  assert.equal(harness.created.length, 1, '插回后同 requestId 成功创建适配器');
+  assert.equal(harness.created[0].expectedSerial, MAC);
+  assert.equal(harness.created[0].adapterSerial, MAC);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: retried.value.session.sessionId,
+    generation: retried.value.session.generation,
+    reason: 'adv-002-pnp-absent-retry-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp absent retry closed');
+});
+
+test('ADV-002 rework: absence invalidation is caller-scoped and preserves same-project stale-identity rejection', async (t) => {
+  let current = makeRecord();
+  const harness = makeHarness(t, { pnpQuery: async () => [clone(current)] });
+  const tokenB = harness.harness.clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+
+  const discoverA = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(discoverA.ok, true, JSON.stringify(discoverA));
+  assert.equal(discoverA.value.enumeration.matched, 1);
+  assert.equal(harness.debugTools.stats().discoveredSelections, 1, 'A 发现后存在 1 条选择');
+
+  // 同项目 B 在 PnP 确认缺席时 open，只能失效 B 自己的选择键，不得清空 A 的同项目选择。
+  current = makeRecord({ exists: false });
+  const missB = await harness.callFor(tokenB, PROJECT, 'debug.session', openParams('adv-002-b-absent-open'));
+  assert.equal(missB.ok, false, JSON.stringify(missB));
+  assert.equal(missB.error.code, 'disconnected', JSON.stringify(missB.error));
+  assert.equal(missB.error.details?.reason, 'device-unplugged', JSON.stringify(missB.error));
+  assert.equal(harness.created.length, 0, 'B 缺席拒绝零适配器');
+  assertCleanReservation(harness.debugTools, 'adv-002 B absent open');
+  assert.equal(harness.debugTools.stats().discoveredSelections, 1, 'B 缺席 open 后 A 的选择必须保留');
+
+  // A 未重新发现即 open 同 MAC 换 container，仍必须被原身份快照拒绝。
+  current = makeRecord({ containerId: '{AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE}' });
+  const rejectedA = await harness.call('debug.session', openParams('adv-002-a-changed-after-b-absent'));
+  assert.equal(rejectedA.ok, false, JSON.stringify(rejectedA));
+  assert.equal(rejectedA.error.code, 'permission_denied', JSON.stringify(rejectedA.error));
+  assert.equal(rejectedA.error.details?.reason, 'probe-identity-changed', JSON.stringify(rejectedA.error));
+  assert.equal(harness.created.length, 0, 'A 未重发现不得放行陈旧身份');
+  assertCleanReservation(harness.debugTools, 'adv-002 A rejected after B absence');
+  assert.equal(harness.debugTools.stats().discoveredSelections, 1, '身份拒绝后 A 的选择仍保留');
+
+  // 只有 A 成功重新发现同一（变化后的）身份后，open 才允许通过；旧失效约束被新发现替换。
+  const rediscoverA = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(rediscoverA.ok, true, JSON.stringify(rediscoverA));
+  assert.equal(rediscoverA.value.enumeration.matched, 1);
+  assert.equal(harness.debugTools.stats().discoveredSelections, 1);
+  const openedA = await harness.call('debug.session', openParams('adv-002-a-rediscovered-after-b-absent'));
+  assert.equal(openedA.ok, true, JSON.stringify(openedA));
+  assert.equal(harness.created.length, 1);
+  assert.equal(harness.created[0].expectedSerial, MAC);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: openedA.value.session.sessionId,
+    generation: openedA.value.session.generation,
+    reason: 'adv-002-a-rediscovered-after-b-absent-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'adv-002 A rediscovered closed');
+});
+
+test('ADV-002 rework: unauthorized board identity details are redacted across open miss, busy and state refresh', async (t) => {
+  const unauthorizedMac = 'AA:BB:CC:DD:EE:88';
+  let current = makeRecord();
+  const authorizer = projectDeviceAuthorizer({
+    [PROJECT]: new Set([`esp32s3:${MAC}`]),
+  });
+  const harness = makeHarness(t, {
+    pnpQuery: async () => [clone(current)],
+    controlAuthorizer: authorizer,
+  });
+  const secrets = [unauthorizedMac, unauthorizedMac.toLowerCase()];
+  const assertNoUnauthorizedIdentity = (value, label) => {
+    const body = JSON.stringify(value);
+    for (const secret of secrets) {
+      assert.equal(body.includes(secret), false, `${label}: 不得泄露未授权新板 MAC ${secret}`);
+    }
+  };
+
+  // 同口换成当前项目未授权的新板：probes 不应授权/回显新板。
+  current = makeRecord({ parentMac: unauthorizedMac });
+  const probes = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(probes.ok, true, JSON.stringify(probes));
+  assert.equal(probes.value.enumeration.matched, 1);
+  assert.equal(probes.value.enumeration.authorized, 0);
+  assertNoUnauthorizedIdentity(probes, 'probes unauthorized board');
+
+  // open 未命中（permission_denied）的 details/link 不含未授权 MAC 或身份定位字段。
+  const miss = await harness.call('debug.session', openParams('adv-002-unauth-open-miss'));
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'permission_denied', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.reason, 'probe-ref-not-found', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.offline, true, JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.link?.state, 'offline', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.link?.reason, 'identity-changed', JSON.stringify(miss.error));
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'observedMac'), false);
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'identityChanged'), false);
+  assert.equal(Object.hasOwn(miss.error.details?.link ?? {}, 'observedMac'), false);
+  assert.equal(Object.hasOwn(miss.error.details?.link ?? {}, 'identityChanged'), false);
+  assertNoUnauthorizedIdentity(miss, 'open miss');
+  assert.equal(harness.created.length, 0);
+  assertCleanReservation(harness.debugTools, 'adv-002 unauthorized open miss');
+
+  // 打开旧授权板后同口换未授权新板：busy details 与 state.link 均不得泄露新板 MAC。
+  current = makeRecord();
+  const opened = await harness.call('debug.session', openParams('adv-002-unauth-open-old'));
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(harness.created.length, 1);
+  const sessionId = opened.value.session.sessionId;
+  const generation = opened.value.session.generation;
+
+  current = makeRecord({ parentMac: unauthorizedMac });
+  const busy = await harness.call('debug.session', openParams('adv-002-unauth-busy'));
+  assert.equal(busy.ok, false, JSON.stringify(busy));
+  assert.equal(busy.error.code, 'busy', JSON.stringify(busy.error));
+  assert.equal(busy.error.reference, sessionId);
+  assert.equal(busy.error.details?.offline, true, JSON.stringify(busy.error));
+  assert.equal(busy.error.details?.link?.reason, 'identity-changed', JSON.stringify(busy.error));
+  assert.equal(Object.hasOwn(busy.error.details ?? {}, 'observedMac'), false);
+  assert.equal(Object.hasOwn(busy.error.details ?? {}, 'identityChanged'), false);
+  assert.equal(Object.hasOwn(busy.error.details?.link ?? {}, 'observedMac'), false);
+  assert.equal(Object.hasOwn(busy.error.details?.link ?? {}, 'identityChanged'), false);
+  assertNoUnauthorizedIdentity(busy, 'busy details');
+  assert.equal(harness.created.length, 1, 'busy 保护不放宽');
+
+  const refreshed = await harness.call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+  assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+  assert.equal(refreshed.value.link.state, 'offline', JSON.stringify(refreshed.value.link));
+  assert.equal(refreshed.value.link.reason, 'identity-changed', JSON.stringify(refreshed.value.link));
+  assert.equal(Object.hasOwn(refreshed.value.link, 'observedMac'), false);
+  assert.equal(Object.hasOwn(refreshed.value.link, 'identityChanged'), false);
+  assertNoUnauthorizedIdentity(refreshed, 'state refresh link');
+  const cached = await harness.call('debug.session', { action: 'state', sessionId, generation });
+  assert.equal(cached.ok, true, JSON.stringify(cached));
+  assertNoUnauthorizedIdentity(cached, 'state cached link');
+
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId,
+    generation,
+    reason: 'adv-002-unauth-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'adv-002 unauthorized closed');
 });

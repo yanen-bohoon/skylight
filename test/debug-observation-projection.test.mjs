@@ -64,7 +64,7 @@ after(async () => {
   for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
 });
 
-async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = null, connectSettleMs = 100 } = {}) {
+async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = null, connectSettleMs = 100, probeSource = null } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-observation-'));
   tempDirs.push(workDir);
   const home = join(workDir, 'home');
@@ -138,10 +138,12 @@ async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = nu
     clientRegistry: clients,
     controlAuthorizer,
     events,
-    enumerateProbes: async () => [
-      probeOf(MAC_A, PROBE_A),
-      probeOf(MAC_B, PROBE_B),
-    ],
+    enumerateProbes: typeof probeSource === 'function'
+      ? probeSource
+      : async () => [
+        probeOf(MAC_A, PROBE_A),
+        probeOf(MAC_B, PROBE_B),
+      ],
     adapterFactory,
     requestTimeoutMs: 2000,
     openTimeoutMs: 8000,
@@ -621,4 +623,72 @@ test('跨项目 since 重连回放复用作用域过滤：B 不得收到 A 的 d
   assert.equal(openedReplay.data.session.id, session.sessionId);
   const closedReplay = replayA.find((frame) => frame.type === 'session.closed');
   assert.equal(closedReplay.data.id, session.sessionId);
+});
+
+
+test('PR #30 协同：同口换板 state 刷新 offline/stale 同步到观测投影与 reset，且投影不泄露身份明细', async (t) => {
+  let probes = [probeOf(MAC_A, PROBE_A), probeOf(MAC_B, PROBE_B)];
+  const h = await createObservedHost(t, { probeSource: async () => probes });
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'obs-swap-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+
+  const online = await h.debugAction('debug.session', PROJECT_A, {
+    action: 'state', devSessionId: session.devSessionId, generation: session.generation, refresh: true,
+  }, h.tokenA);
+  assert.equal(online.ok, true, JSON.stringify(online));
+  assert.equal(online.value.link.state, 'online', JSON.stringify(online.value.link));
+
+  // PR #30 F1：同一 probeRef 换成另一块板（枚举 MAC 变化）→ 旧会话 refresh 必须 offline/stale。
+  probes = [probeOf(MAC_B, PROBE_A)];
+  const swapped = await h.debugAction('debug.session', PROJECT_A, {
+    action: 'state', devSessionId: session.devSessionId, generation: session.generation, refresh: true,
+  }, h.tokenA);
+  assert.equal(swapped.ok, true, JSON.stringify(swapped));
+  assert.equal(swapped.value.stale, true, JSON.stringify(swapped.value));
+  assert.equal(swapped.value.link.state, 'offline', JSON.stringify(swapped.value.link));
+  assert.equal(swapped.value.link.reason, 'identity-changed', JSON.stringify(swapped.value.link));
+  assert.equal(swapped.value.link.source, 'system-enumeration', JSON.stringify(swapped.value.link));
+  const swappedCore0 = swapped.value.cores.find((core) => core.core === 0);
+  assert.equal(swappedCore0.state, 'unknown', JSON.stringify(swappedCore0));
+  assert.equal(swappedCore0.stale, true, JSON.stringify(swappedCore0));
+  assert.equal(swappedCore0.reason, 'identity-changed', JSON.stringify(swappedCore0));
+
+  const listed = await h.call('sessions.list');
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  const { observation, row } = findDebugRow(listed, session.sessionId);
+  for (const [label, entry] of [['debugSessions', observation], ['sessions row', row]]) {
+    assert.equal(entry.state, 'open', `${label} 换板离线不自动关闭`);
+    assert.equal(entry.stale, true, `${label} 必须 stale`);
+    assert.equal(entry.link?.state, 'offline', `${label} link 仍须离线: ${JSON.stringify(entry.link)}`);
+    assert.equal(entry.link?.reason, 'identity-changed', `${label} link.reason`);
+    assert.equal(entry.link?.source, 'system-enumeration', `${label} link.source`);
+    assert.equal(entry.cpu?.state, 'unknown', `${label} cpu`);
+    assert.equal(entry.cpu?.stale, true, `${label} cpu.stale`);
+    assert.equal(entry.cpu?.reason, 'identity-changed', `${label} cpu.reason`);
+    assert.equal(entry.cpuHalted, false, `${label} 不得冒充 halted`);
+    // 7627–7643 白名单：观测投影不吃 #30 的 identityChanged/observedMac 明细。
+    assert.equal(Object.hasOwn(entry.link ?? {}, 'observedMac'), false, `${label} 不得透传 observedMac`);
+    assert.equal(Object.hasOwn(entry.link ?? {}, 'identityChanged'), false, `${label} 不得透传 identityChanged`);
+  }
+  assert.equal(JSON.stringify(listed.value).toLowerCase().includes(MAC_B.toLowerCase()), false, '观测投影不得泄露未授权/新板 MAC');
+
+  const [reset] = h.events.subscribe({ scope: GLOBAL_SCOPE });
+  const resetObservation = reset.data.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+  const resetRow = reset.data.sessions.find((entry) => entry.id === session.sessionId);
+  for (const [label, entry] of [['reset debugSessions', resetObservation], ['reset sessions row', resetRow]]) {
+    assert.equal(entry?.stale, true, `${label} 换板后 reset 必须 stale`);
+    assert.equal(entry?.link?.state, 'offline', `${label} 换板后 reset link 离线`);
+    assert.equal(entry?.link?.reason, 'identity-changed', `${label} 换板后 reset reason`);
+    assert.equal(entry?.cpu?.stale, true, `${label} 换板后 reset cpu stale`);
+    assert.equal(Object.hasOwn(entry?.link ?? {}, 'observedMac'), false, `${label} 不得透传 observedMac`);
+    assert.equal(Object.hasOwn(entry?.link ?? {}, 'identityChanged'), false, `${label} 不得透传 identityChanged`);
+  }
+
+  const closed = await h.debug('close', PROJECT_A, {
+    devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-swap-close',
+  }, h.tokenA);
+  assert.equal(closed.ok, true, JSON.stringify(closed));
 });
