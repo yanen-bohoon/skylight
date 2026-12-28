@@ -271,11 +271,46 @@ function isMissingArtifactError(detail) {
   return GH_ARTIFACT_MISSING_ERROR_RE.test(detail);
 }
 
+const INHERITED_GIT_ENV_VARS = Object.freeze([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_COMMON_DIR',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_CEILING_DIRECTORIES',
+  'GIT_DISCOVERY_ACROSS_FILESYSTEM',
+  'GIT_CONFIG',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_GLOBAL',
+  'GIT_CONFIG_SYSTEM',
+  'GIT_CONFIG_NOSYSTEM',
+  'GIT_ATTR_NOSYSTEM',
+]);
+
+function isolatedGitEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    if (
+      INHERITED_GIT_ENV_VARS.includes(key)
+      || key.startsWith('GIT_CONFIG_KEY_')
+      || key.startsWith('GIT_CONFIG_VALUE_')
+    ) {
+      delete env[key];
+    }
+  }
+  return env;
+}
+
 function removeWorktree(repoRoot, treeDir) {
   return spawnSync('git', ['-C', repoRoot, 'worktree', 'remove', '--force', treeDir], {
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
+    env: isolatedGitEnv(),
   });
 }
 
@@ -328,6 +363,7 @@ function resolveHeadSha(repoRoot) {
   const result = spawnSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
     windowsHide: true,
+    env: isolatedGitEnv(),
   });
   if (result.error) fail('GIT_HEAD_FAILED', `无法解析 HEAD：${result.error.message}`, { repoRoot });
   if (result.status !== 0) {
@@ -347,6 +383,7 @@ function exportTargetSourceTree(repoRoot, sha) {
     encoding: 'utf8',
     windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
+    env: isolatedGitEnv(),
   });
   if (result.error || result.status !== 0) {
     const stderr = String(result.stderr ?? '').trim();

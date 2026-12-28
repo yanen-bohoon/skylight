@@ -340,6 +340,78 @@ test('临时 git 仓库测试清除继承的 GIT_DIR/GIT_WORK_TREE 等变量，�
   }
 });
 
+test('继承的 GIT_DIR 指向另一仓库时仍从目标仓库完整导出并清理源码树（旧红新绿）', (t) => {
+  const source = createGitRepo(t, repoFixtureFiles('// target proxy\n'));
+  const sentinel = createGitRepo(t, repoFixtureFiles('// sentinel proxy\n'));
+  assert.notEqual(sentinel.sha, source.sha, '哨兵仓库与目标仓库提交必须不同');
+  const outDir = path.join(tempDir(t, 'fetch-release-gitdir-'), 'download');
+  const injected = {
+    GIT_DIR: path.join(sentinel.repoRoot, '.git'),
+    GIT_WORK_TREE: sentinel.repoRoot,
+    GIT_INDEX_FILE: path.join(sentinel.repoRoot, '.git', 'index'),
+    GIT_OBJECT_DIRECTORY: path.join(sentinel.repoRoot, '.git', 'objects'),
+    GIT_COMMON_DIR: path.join(sentinel.repoRoot, '.git'),
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: path.join(sentinel.repoRoot, '.git', 'objects'),
+  };
+  const saved = {};
+  let exportedTree = null;
+
+  try {
+    for (const [key, value] of Object.entries(injected)) {
+      saved[key] = process.env[key];
+      process.env[key] = value;
+    }
+    const result = fetchReleasePackage({
+      repoRoot: source.repoRoot,
+      commit: source.sha,
+      outDir,
+      runGh: fakeGh({ sha: source.sha, observed: [] }),
+      runValidator: (args) => {
+        assert.equal(flagValue(args, '--expected-head'), source.sha);
+        exportedTree = path.resolve(flagValue(args, '--repo'));
+        assert.notEqual(exportedTree, path.resolve(source.repoRoot));
+        assert.equal(existsSync(exportedTree), true, '校验前必须已导出目标源码树');
+        assert.equal(readFileSync(path.join(exportedTree, 'mcp/proxy.mjs'), 'utf8'), '// target proxy\n');
+        assert.equal(git(exportedTree, ['rev-parse', 'HEAD']).trim(), source.sha);
+        const sourceWorktreesDuring = git(source.repoRoot, ['worktree', 'list', '--porcelain'])
+          .split(/\r?\n/).filter((line) => line.startsWith('worktree '));
+        assert.equal(sourceWorktreesDuring.length, 2, '目标仓库应登记一个临时导出 worktree');
+        const sentinelWorktreesDuring = git(sentinel.repoRoot, ['worktree', 'list', '--porcelain'])
+          .split(/\r?\n/).filter((line) => line.startsWith('worktree '));
+        assert.equal(sentinelWorktreesDuring.length, 1, '哨兵仓库不得被创建临时 worktree');
+        return { status: 0, stdout: 'release package ok', stderr: '' };
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.headSha, source.sha);
+    assert.equal(result.validatedSourceHead, source.sha);
+    assert.equal(process.env.GIT_DIR, injected.GIT_DIR, '调用方父环境不得被修改');
+  } finally {
+    for (const key of Object.keys(injected)) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+
+  assert.ok(exportedTree, '校验器必须收到导出的目标源码树');
+  assert.equal(existsSync(exportedTree), false, '临时导出的目标源码树必须在校验后清理');
+  const sourceWorktrees = git(source.repoRoot, ['worktree', 'list', '--porcelain']);
+  assert.equal(
+    sourceWorktrees.split(/\r?\n/).filter((line) => line.startsWith('worktree ')).length,
+    1,
+    `清理后只应保留目标仓库主 worktree：\n${sourceWorktrees}`,
+  );
+  assert.doesNotMatch(sourceWorktrees, /prunable/, '清理后不得残留 prunable 登记');
+  const sentinelWorktrees = git(sentinel.repoRoot, ['worktree', 'list', '--porcelain']);
+  assert.equal(
+    sentinelWorktrees.split(/\r?\n/).filter((line) => line.startsWith('worktree ')).length,
+    1,
+    `哨兵仓库不得被误操作：\n${sentinelWorktrees}`,
+  );
+  assert.equal(git(sentinel.repoRoot, ['rev-parse', 'HEAD']).trim(), sentinel.sha);
+  assert.equal(git(source.repoRoot, ['rev-parse', 'HEAD']).trim(), source.sha);
+});
+
 test('打包生成的 .rune 快照被仓库 .gitignore 忽略（干净 checkout 不再出现未跟踪生成物）', (t) => {
   const temp = tempDir(t, 'rune-gitignore-');
   const init = spawnSync('git', ['init', '-q', temp], { encoding: 'utf8', windowsHide: true, env: gitEnv() });
