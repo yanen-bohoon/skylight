@@ -1245,6 +1245,7 @@ export class SerialLogService {
           occupancy: liveRow.occupancy ?? 'unknown',
           agent: liveRow.agent ?? null,
           owner: liveRow.owner ?? null,
+          takeover: liveRow.takeover ?? null,
         }),
       } : {},
     };
@@ -1310,6 +1311,7 @@ export class SerialLogService {
           occupancy: observation.occupancy ?? 'unknown',
           agent: observation.agent ?? null,
           owner: observation.owner ?? null,
+          takeover: observation.takeover ?? null,
           openedAt: observation.openedAt ?? null,
           observedAt: observation.observedAt ?? null,
         });

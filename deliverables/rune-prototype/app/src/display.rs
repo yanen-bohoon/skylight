@@ -11034,4 +11034,118 @@ mod p2_tests {
         }
     }
 
+    #[test]
+    fn persistent_pure_debug_dual_list_refresh_keeps_takeover_and_release_returns_readonly_without_duplicates() {
+        let persistent = r#"{
+            "devSessionId":"ps_debug","projectKey":"demo","project":"demo","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"debug","role":"debug","channelRoles":["debug"],"targetDeviceId":"esp32s3:AA","sessionId":"dbg-1","deviceId":"esp32s3:AA","probeRef":"usb-jtag:AA","deviceRef":"esp32s3:AA","name":"dbg-1","objectName":"esp32s3:AA","state":"open","presence":"online","live":true,"connected":true,"channelId":"dbg-1:debug","liveSessionId":"dbg-1","activeRoundId":"run_debug","latestRoundId":"run_debug","roundCount":1,"generation":2,"cpu":{"state":"running","halted":false,"source":"openocd","observedAt":1},"cpuHalted":false,"link":{"state":"online"},"occupancy":"idle","agent":"agent-stale","owner":{"actor":"agent","agent":"agent-stale"},"createdAt":10,"updatedAt":10,"lastOpenedAt":10
+        }"#;
+        let active_json = format!(r#"{{
+            "sessions":[],
+            "persistentSessions":[{persistent}],
+            "debugSessions":[{{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"demo",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,
+                "cpu":{{"state":"halted","halted":true,"source":"openocd","observedAt":10}},"cpuHalted":true,
+                "link":{{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"}},
+                "occupancy":"busy","agent":"agent-alpha","owner":{{"actor":"agent","kind":"mcp","agent":"agent-alpha","clientId":7}},
+                "takeover":{{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-1","generation":2,"acquiredAt":10}},
+                "openedAt":10
+            }}]
+        }}"#);
+        let released_json = format!(r#"{{
+            "sessions":[],
+            "persistentSessions":[{persistent}],
+            "debugSessions":[{{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"demo",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,
+                "cpu":{{"state":"running","halted":false,"source":"openocd","observedAt":20}},"cpuHalted":false,
+                "link":{{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"}},
+                "occupancy":"busy","agent":"agent-alpha","takeover":null,"openedAt":10
+            }}]
+        }}"#);
+        let parse_list = |text: &str| {
+            let value = crate::host_source::parse_json(text).expect("sessions.list json");
+            crate::host_source::parse_sessions_value(&value).expect("sessions.list parse")
+        };
+
+        let mut s = debug_host_state(debug_session_info("dbg-1"));
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        crate::host_adapter::apply_host_event(
+            &mut s,
+            crate::host_source::HostEvent::Sessions(parse_list(&active_json)),
+        );
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let row_count = |rt: &rune::Runtime<State>| {
+            rt.elements()
+                .iter()
+                .filter(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+                .count()
+        };
+        assert_eq!(rt.state.host_sessions.len(), 1, "双列表同 ID 解析后无重复行");
+        assert_eq!(row_count(&rt), 1, "侧栏同 ID 只渲染一条 Debug 行");
+        let active_texts = element_texts(&rt).join(" | ");
+        for expected in ["调试会话 dbg-1", "已接管", "控制方 Human", "交还 Agent", "代次 2"] {
+            assert!(active_texts.contains(expected), "接管态缺少 {expected}: {active_texts}");
+        }
+        assert!(!element_disabled(&rt, "debug-release"), "交还入口可用");
+
+        // Host 刷新（同一双列表）不丢已接管标识、不产生重复行。
+        crate::host_adapter::apply_host_event(
+            &mut rt.state,
+            crate::host_source::HostEvent::Sessions(parse_list(&active_json)),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_sessions.len(), 1);
+        assert_eq!(row_count(&rt), 1);
+        let refreshed_texts = element_texts(&rt).join(" | ");
+        for expected in ["已接管", "控制方 Human", "交还 Agent"] {
+            assert!(refreshed_texts.contains(expected), "刷新后缺少 {expected}: {refreshed_texts}");
+        }
+
+        // 显式交还并收到 Host 读回：回只读、交还入口消失，行仍唯一。
+        rt.click("debug-release");
+        let release_request = recv_debug_takeover(&rx, "release", "dbg-1", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: release_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "release".into(),
+                outcome: Ok(takeover_event_json(2, "running", false, false)),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let readonly_texts = element_texts(&rt).join(" | ");
+        for expected in ["调试会话 dbg-1", "只读", "主动接管…"] {
+            assert!(readonly_texts.contains(expected), "交还后只读态缺少 {expected}: {readonly_texts}");
+        }
+        for absent in ["已接管", "控制方 Human", "交还 Agent", "暂停 CPU", "恢复运行"] {
+            assert!(!readonly_texts.contains(absent), "交还后不得残留 {absent}: {readonly_texts}");
+        }
+        assert_eq!(row_count(&rt), 1, "交还后仍只有一条 Debug 行");
+
+        // 交还后的权威双列表刷新同样保持只读、无重复行。
+        crate::host_adapter::apply_host_event(
+            &mut rt.state,
+            crate::host_source::HostEvent::Sessions(parse_list(&released_json)),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_sessions.len(), 1);
+        assert_eq!(row_count(&rt), 1);
+        let after_refresh = element_texts(&rt).join(" | ");
+        for expected in ["只读", "主动接管…"] {
+            assert!(after_refresh.contains(expected), "交还刷新后缺少 {expected}: {after_refresh}");
+        }
+        for absent in ["已接管", "交还 Agent"] {
+            assert!(!after_refresh.contains(absent), "交还刷新后不得残留 {absent}: {after_refresh}");
+        }
+        assert!(rx.try_recv().is_err(), "只读刷新不自动发请求");
+    }
+
 }

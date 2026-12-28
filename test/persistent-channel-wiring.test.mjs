@@ -475,6 +475,52 @@ test('PR-36 #1b: 纯 Debug 持久卡向 Rust 投影提供完整 DebugSessionInfo
   assert.ok(card.agent === null || typeof card.agent === 'string');
 });
 
+test('PR-37 集成：纯 Debug 持久卡与实时观测双层投影都携带 takeover，交还后同步清空', async (t) => {
+  const s = await createStack(t);
+  const opened = await openDebug(s);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const debugId = opened.value.session.sessionId;
+  const generation = opened.value.session.generation;
+  await waitUntil(() => s.cards().length === 1, 3000, 'debug-only card');
+  const devSessionId = s.cards()[0].devSessionId;
+  assert.equal(s.cards()[0].takeover, null, '未接管时持久卡 takeover 为空');
+
+  const acquired = await s.callShell('shell.debug.takeover', {
+    projectKey: PROJECT, op: 'acquire', sessionId: debugId, generation, requestId: 'pr37-takeover-acquire',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const listed = await s.call('sessions.list');
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  const debugRow = listed.value.debugSessions.find((row) => row.sessionId === debugId);
+  assert.ok(debugRow, 'sessions.list 返回实时 debugSessions 行');
+  assert.equal(debugRow.takeover?.active, true);
+  assert.equal(debugRow.takeover?.generation, generation);
+  assert.equal(debugRow.takeover?.actor, 'human');
+  assert.equal(debugRow.takeover?.kind, 'shell');
+  const card = listed.value.persistentSessions.find((row) => row.devSessionId === devSessionId);
+  assert.ok(card, 'sessions.list 返回纯 Debug 持久卡');
+  assert.equal(card.sessionType, 'debug');
+  assert.equal(card.liveSessionId, debugId);
+  assert.equal(card.sessionId, debugId);
+  assert.deepEqual(card.takeover, debugRow.takeover, '持久卡投影必须携带与实时行一致的 takeover');
+  assert.equal(card.takeover?.active, true);
+  assert.equal(card.takeover?.generation, generation);
+
+  const released = await s.callShell('shell.debug.takeover', {
+    projectKey: PROJECT, op: 'release', sessionId: debugId, generation, requestId: 'pr37-takeover-release',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const listedAfter = await s.call('sessions.list');
+  assert.equal(listedAfter.ok, true, JSON.stringify(listedAfter));
+  const debugRowAfter = listedAfter.value.debugSessions.find((row) => row.sessionId === debugId);
+  assert.ok(debugRowAfter);
+  assert.equal(debugRowAfter.takeover, null, '交还后实时行 takeover 清空');
+  const cardAfter = listedAfter.value.persistentSessions.find((row) => row.devSessionId === devSessionId);
+  assert.ok(cardAfter);
+  assert.equal(cardAfter.liveSessionId, debugId, '交还后持久身份与 liveSessionId 保留');
+  assert.equal(cardAfter.takeover, null, '交还后持久卡 takeover 同步清空');
+});
+
 test('PR-36 #1c: 先关 Debug 再开串口后持久卡投影为串口身份且保留 path/stableId', async (t) => {
   const s = await createStack(t);
   const opened = await openDebug(s);

@@ -2032,37 +2032,77 @@ fn project_host_occupancy(value: &Json) -> (bool, Vec<String>) {
 /// 解析 `sessions.list` 的 `value`：有 `persistentSessions` 时以持久卡叠加层为准
 /// （离线/已关闭/已中断卡保留，实时状态/在线运行期 id 来自 Host 叠加字段）；
 /// 没有该字段（旧 Host / 桩）时退回旧 `sessions` 运行期行解析。
-fn parse_sessions_value(value: &Json) -> Result<Vec<SessionInfo>, String> {
+pub(crate) fn parse_sessions_value(value: &Json) -> Result<Vec<SessionInfo>, String> {
     let mut list: Vec<SessionInfo> = if let Some(rows) = value.get("persistentSessions").and_then(Json::as_array) {
         rows.iter().filter_map(parse_persistent_session).collect()
     } else {
         let rows = value.get("sessions").and_then(Json::as_array).ok_or("sessions.list missing sessions")?;
         rows.iter().filter_map(parse_runtime_session).collect()
     };
-    // 观测投影：debug 会话是只读运行期条目，不受持久卡叠加层影响；`debugSessions` 是权威列表，
-    // 旧 Host/桩只有合入 `sessions` 的 debug 行时从该行回退解析，按 sessionId 去重。
-    let mut push_debug = |session: SessionInfo| {
-        if !list.iter().any(|existing| existing.id == session.id) {
+    // 观测投影：debug 会话是只读运行期条目，不受持久卡叠加层影响；`debugSessions` 是权威列表。
+    // 纯 Debug 持久卡先用 liveSessionId 建行（id 可能与实时 sessionId 相同），不能因此丢弃
+    // 权威实时观测：同 ID 且同代次时用实时观测覆盖 debug 投影，同时保留持久身份字段；
+    // 代次不一致禁止跨代套用，也不生成重复行。
+    let mut absorb_debug = |list: &mut Vec<SessionInfo>, session: SessionInfo| {
+        if let Some(existing) = list.iter_mut().find(|existing| existing.id == session.id) {
+            if existing.is_debug() {
+                merge_authoritative_debug(existing, session);
+            }
+        } else {
             list.push(session);
         }
     };
+    let mut authoritative_debug_ids: Vec<String> = Vec::new();
     if let Some(rows) = value.get("debugSessions").and_then(Json::as_array) {
         for row in rows {
             if let Some(session) = parse_debug_session(row) {
-                push_debug(session);
+                authoritative_debug_ids.push(session.id.clone());
+                absorb_debug(&mut list, session);
             }
         }
     }
+    // 旧 Host/桩只有合入 `sessions` 的 debug 行时从该行回退解析；已有权威 debugSessions 的
+    // 同一 sessionId 不再被旧 `sessions` 行覆盖，仍按 sessionId 去重。
     if let Some(rows) = value.get("sessions").and_then(Json::as_array) {
         for row in rows {
             if is_debug_row(row) {
                 if let Some(session) = parse_debug_session(row) {
-                    push_debug(session);
+                    if !authoritative_debug_ids.iter().any(|id| id == &session.id) {
+                        absorb_debug(&mut list, session);
+                    }
                 }
             }
         }
     }
     Ok(list)
+}
+
+/// 把权威实时观测合并进同 ID 的持久 Debug 行：保留持久卡身份字段
+/// （devSessionId/topic/round/object 等），只替换实时状态与 debug 投影。
+/// 代次不同说明不是同一运行会话代次，禁止跨代套用（保留原持久行、不产生重复行）。
+fn merge_authoritative_debug(existing: &mut SessionInfo, live: SessionInfo) {
+    let Some(live_debug) = live.debug else {
+        return;
+    };
+    if let Some(current) = existing.debug.as_mut() {
+        if current.generation != live_debug.generation {
+            // 不同代次：不把实时观测套到旧持久行上，也不让旧代次接管在权威实时行前进下残留。
+            current.takeover = None;
+            return;
+        }
+    }
+    existing.state = live.state;
+    existing.presence = live.presence;
+    if !live.agent.is_empty() {
+        existing.agent = live.agent;
+    }
+    if existing.dev_session_id.is_empty() && !live.dev_session_id.is_empty() {
+        existing.dev_session_id = live.dev_session_id;
+    }
+    if existing.live_session_id.is_empty() && !live.live_session_id.is_empty() {
+        existing.live_session_id = live.live_session_id;
+    }
+    existing.debug = Some(live_debug);
 }
 
 fn is_debug_row(row: &Json) -> bool {
@@ -2098,7 +2138,27 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
     let generation = row.get("generation").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64;
     let takeover = row
         .get("takeover")
-        .filter(|value| value.get("active").and_then(Json::as_bool) == Some(true))
+        .filter(|value| {
+            if value.get("active").and_then(Json::as_bool) != Some(true) {
+                return false;
+            }
+            // 禁止跨代套用：接管摘要声明的代次/会话必须与当前观测绑定。
+            if value
+                .get("generation")
+                .and_then(Json::as_f64)
+                .is_some_and(|declared| declared.max(0.0) as u64 != generation)
+            {
+                return false;
+            }
+            if value
+                .get("sessionId")
+                .and_then(Json::as_str)
+                .is_some_and(|declared| declared != session_id)
+            {
+                return false;
+            }
+            true
+        })
         .map(|value| DebugTakeoverInfo {
             active: true,
             actor: value.get("actor").and_then(Json::as_str).unwrap_or("human").to_string(),
@@ -5160,6 +5220,156 @@ mod r1_review_fixes {
         assert!(other_window.contains("\"requestId\":\"window-takeover-2002-acquire-2\""), "other={other_window}");
         let other_action = super::debug_takeover_params("acquire", "p", "dbg-1", 2, 1002);
         assert_ne!(first, other_action, "同一窗口的新动作必须使用不同 requestId/key");
+    }
+
+    const PURE_DEBUG_PERSISTENT_NO_TAKEOVER: &str = r#"{
+        "devSessionId":"ps_debug","projectKey":"p","project":"p","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"debug","role":"debug","channelRoles":["debug"],"targetDeviceId":"esp32s3:AA","sessionId":"dbg-1","deviceId":"esp32s3:AA","probeRef":"usb-jtag:AA","deviceRef":"esp32s3:AA","name":"dbg-1","objectName":"esp32s3:AA","state":"open","presence":"online","live":true,"connected":true,"channelId":"dbg-1:debug","liveSessionId":"dbg-1","activeRoundId":"run_debug","latestRoundId":"run_debug","roundCount":1,"generation":2,"cpu":{"state":"running","halted":false,"source":"openocd","observedAt":1},"cpuHalted":false,"link":{"state":"online"},"occupancy":"idle","agent":"agent-stale","owner":{"actor":"agent","agent":"agent-stale"},"createdAt":10,"updatedAt":10,"lastOpenedAt":10
+    }"#;
+
+    #[test]
+    fn persistent_pure_debug_dual_list_uses_authoritative_takeover_and_keeps_identity_across_refresh_reopen() {
+        // 纯 Debug 持久卡先以 liveSessionId=dbg-1 建行；同 ID 同代次的权威 debugSessions
+        // 必须覆盖实时观测（含 takeover），同时保留持久卡身份字段，不得重复建行。
+        let active = parse_json(&format!(r#"{{
+            "sessions":[],
+            "persistentSessions":[{PURE_DEBUG_PERSISTENT_NO_TAKEOVER}],
+            "debugSessions":[{{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"p",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,
+                "cpu":{{"state":"halted","halted":true,"source":"openocd","observedAt":10}},"cpuHalted":true,
+                "link":{{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"}},
+                "occupancy":"busy","agent":"agent-alpha","owner":{{"actor":"agent","kind":"mcp","agent":"agent-alpha","clientId":7}},
+                "takeover":{{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-1","generation":2,"acquiredAt":10}},
+                "openedAt":10
+            }}]
+        }}"#)).expect("active dual list json");
+        for pass in ["首次解析", "刷新重解析"] {
+            let list = super::parse_sessions_value(&active).expect("active parse");
+            assert_eq!(list.len(), 1, "{pass}: 同 ID 不得重复建行");
+            let row = &list[0];
+            assert_eq!(row.id, "dbg-1");
+            assert_eq!(row.session_type, "debug");
+            assert_eq!(row.dev_session_id, "ps_debug", "{pass}: 保留持久卡身份");
+            assert_eq!(row.live_session_id, "dbg-1");
+            assert_eq!(row.round_count, 1, "{pass}: 保留持久轮次元数据");
+            assert_eq!(row.active_round_id, "run_debug");
+            assert_eq!(row.object_name, "esp32s3:AA");
+            assert!(row.is_default);
+            assert_eq!(row.agent, "agent-alpha", "{pass}: 权威实时观测覆盖旧持久投影");
+            let info = row.debug.as_ref().expect("debug info");
+            assert_eq!(info.generation, 2);
+            assert_eq!(info.cpu_state, "halted", "{pass}: 权威 CPU 观测生效");
+            assert!(info.cpu_halted);
+            assert_eq!(info.occupancy, "busy");
+            assert!(info.takeover_active(), "{pass}: 界面必须拿到已接管标识与交还入口");
+            let takeover = info.takeover.as_ref().expect("takeover");
+            assert_eq!(takeover.actor, "human");
+            assert_eq!(takeover.kind, "shell");
+            assert_eq!(takeover.generation, 2);
+            let (subscribe, unsubscribe) = super::plan_subscriptions(&[], &list);
+            assert!(subscribe.is_empty());
+            assert!(unsubscribe.is_empty());
+        }
+
+        // 交还后 Host 权威观测 takeover=null：刷新只回到只读，不残留已接管/交还入口。
+        let released = parse_json(&format!(r#"{{
+            "sessions":[],
+            "persistentSessions":[{PURE_DEBUG_PERSISTENT_NO_TAKEOVER}],
+            "debugSessions":[{{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"p",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,
+                "cpu":{{"state":"running","halted":false,"source":"openocd","observedAt":20}},"cpuHalted":false,
+                "link":{{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"}},
+                "occupancy":"busy","agent":"agent-alpha","takeover":null,"openedAt":10
+            }}]
+        }}"#)).expect("released dual list json");
+        let list = super::parse_sessions_value(&released).expect("released parse");
+        assert_eq!(list.len(), 1, "交还后仍只有一条持久卡行");
+        let row = &list[0];
+        assert_eq!(row.id, "dbg-1");
+        assert_eq!(row.dev_session_id, "ps_debug");
+        let info = row.debug.as_ref().expect("debug info");
+        assert!(!info.takeover_active(), "交还后回只读");
+        assert!(info.takeover.is_none());
+        assert_eq!(info.cpu_state, "running");
+
+        // 重开同一持久对象的新会话（新 liveSessionId + 新代次）：保留同一 devSessionId 的
+        // 持久卡身份并应用新会话的接管；不得套用旧代次 id/接管。
+        let reopened = parse_json(r#"{
+            "sessions":[],
+            "persistentSessions":[{
+                "devSessionId":"ps_debug","projectKey":"p","project":"p","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"debug","role":"debug","channelRoles":["debug"],"targetDeviceId":"esp32s3:AA","sessionId":"dbg-2","deviceId":"esp32s3:AA","probeRef":"usb-jtag:AA","deviceRef":"esp32s3:AA","name":"dbg-2","objectName":"esp32s3:AA","state":"open","presence":"online","live":true,"connected":true,"channelId":"dbg-2:debug","liveSessionId":"dbg-2","activeRoundId":"run_debug_2","latestRoundId":"run_debug_2","roundCount":2,"generation":3,"cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":30},"cpuHalted":true,"link":{"state":"online"},"occupancy":"idle","agent":"agent-stale","owner":{"actor":"agent","agent":"agent-stale"},"createdAt":10,"updatedAt":30,"lastOpenedAt":30
+            }],
+            "debugSessions":[{
+                "sessionId":"dbg-2","devSessionId":"ps_debug","channelId":"dbg-2:debug","projectKey":"p",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":3,
+                "cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":30},"cpuHalted":true,
+                "link":{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"},
+                "occupancy":"busy","agent":"agent-beta","owner":{"actor":"agent","kind":"mcp","agent":"agent-beta","clientId":8},
+                "takeover":{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-2","generation":3,"acquiredAt":30},
+                "openedAt":30
+            }]
+        }"#).expect("reopened dual list json");
+        let list = super::parse_sessions_value(&reopened).expect("reopened parse");
+        assert_eq!(list.len(), 1, "重开后同一持久对象仍只一条行");
+        let row = &list[0];
+        assert_eq!(row.id, "dbg-2");
+        assert_eq!(row.dev_session_id, "ps_debug");
+        assert_eq!(row.round_count, 2);
+        assert_eq!(row.active_round_id, "run_debug_2");
+        let info = row.debug.as_ref().expect("debug info");
+        assert_eq!(info.session_id, "dbg-2");
+        assert_eq!(info.generation, 3);
+        assert!(info.takeover_active(), "重开新代次的权威接管可见");
+    }
+
+    #[test]
+    fn persistent_pure_debug_dual_list_never_applies_cross_generation_takeover() {
+        // 持久卡 gen2 与实时行 gen3 同 ID 时不是同一运行会话代次：禁止跨代套用接管，
+        // 仍保留持久行与持久身份、不生成重复行。
+        let value = parse_json(r#"{
+            "sessions":[],
+            "persistentSessions":[{
+                "devSessionId":"ps_debug","projectKey":"p","project":"p","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"debug","role":"debug","channelRoles":["debug"],"targetDeviceId":"esp32s3:AA","sessionId":"dbg-1","deviceId":"esp32s3:AA","probeRef":"usb-jtag:AA","deviceRef":"esp32s3:AA","name":"dbg-1","objectName":"esp32s3:AA","state":"open","presence":"online","live":true,"connected":true,"channelId":"dbg-1:debug","liveSessionId":"dbg-1","activeRoundId":"run_debug","latestRoundId":"run_debug","roundCount":1,"generation":2,"cpu":{"state":"running","halted":false,"source":"openocd","observedAt":1},"cpuHalted":false,"link":{"state":"online"},"occupancy":"idle","agent":"agent-old","owner":{"actor":"agent","agent":"agent-old"},"createdAt":10,"updatedAt":10,"lastOpenedAt":10
+            }],
+            "debugSessions":[{
+                "sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"p",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":3,
+                "cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":30},"cpuHalted":true,
+                "link":{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"},
+                "occupancy":"busy","agent":"agent-beta","owner":{"actor":"agent","kind":"mcp","agent":"agent-beta","clientId":8},
+                "takeover":{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-1","generation":3,"acquiredAt":30},
+                "openedAt":30
+            }]
+        }"#).expect("cross-gen dual list json");
+        let list = super::parse_sessions_value(&value).expect("cross-gen parse");
+        assert_eq!(list.len(), 1, "跨代同 ID 不得重复行");
+        let row = &list[0];
+        assert_eq!(row.id, "dbg-1");
+        assert_eq!(row.dev_session_id, "ps_debug");
+        let info = row.debug.as_ref().expect("debug info");
+        assert_eq!(info.generation, 2, "不套用其它代次的观测");
+        assert!(info.takeover.is_none(), "不套用其它代次的接管");
+        assert!(!info.takeover_active());
+
+        // 即使同一观测内携带错配代次的 takeover 摘要也拒绝套用。
+        let mismatched = parse_json(r#"{
+            "sessions":[],
+            "persistentSessions":[],
+            "debugSessions":[{
+                "sessionId":"dbg-9","devSessionId":"ps_debug","channelId":"dbg-9:debug","projectKey":"p",
+                "deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":4,
+                "cpu":{"state":"halted","halted":true},"cpuHalted":true,"link":{"state":"online"},
+                "occupancy":"busy","agent":"agent-beta",
+                "takeover":{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-9","generation":3,"acquiredAt":30},
+                "openedAt":30
+            }]
+        }"#).expect("mismatched takeover json");
+        let list = super::parse_sessions_value(&mismatched).expect("mismatched parse");
+        let info = list[0].debug.as_ref().expect("debug info");
+        assert_eq!(info.generation, 4);
+        assert!(info.takeover.is_none(), "takeover 代次与观测代次不一致不得保留");
+        assert!(!info.takeover_active());
     }
 
 }
