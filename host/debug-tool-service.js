@@ -1923,7 +1923,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const observedAt = Number.isFinite(previous?.observedAt)
       ? previous.observedAt
       : (Number.isFinite(record.observedAt) ? record.observedAt : record.openedAt);
-    const lastKnownState = typeof previous?.state === 'string' && previous.state !== '' ? previous.state : 'unknown';
+    // 连续离线刷新时 previous.state 已是 unknown，优先沿用上次保存的真实 lastKnownState。
+    const lastKnownState = typeof previous?.lastKnownState === 'string' && previous.lastKnownState !== ''
+      ? previous.lastKnownState
+      : (typeof previous?.state === 'string' && previous.state !== '' ? previous.state : 'unknown');
     record.lastCores = record.lastCores ?? {};
     record.lastCores[core] = {
       core,

@@ -2684,6 +2684,69 @@ test('ADV-002 F1: unplugged state refresh reports offline link and stale unknown
   assert.equal(h.debugTools.stats().sessions, 0, '离线会话仍可显式 close');
 });
 
+test('ADV-002 F1 follow-up: two consecutive offline refreshes keep lastKnownState and observedAt', async (t) => {
+  let clock = T0;
+  let probeMode = 'present';
+  const h = makeHarness({
+    now: () => clock,
+    enumerator: async () => {
+      if (probeMode === 'present') return adv002Probe(true);
+      if (probeMode === 'absent') return [];
+      return adv002Probe(false);
+    },
+  });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const open = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+
+  clock += 1000;
+  const online = await h.call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+  assert.equal(online.ok, true, JSON.stringify(online));
+  assert.equal(online.value.link.state, 'online', JSON.stringify(online.value.link));
+  const onlineCore0 = online.value.cores.find((core) => core.core === 0);
+  assert.equal(onlineCore0.state, 'running', JSON.stringify(online));
+  const observedBefore = onlineCore0.observedAt;
+  assert.equal(observedBefore, clock, '在线刷新记录真实 observation 时间');
+  const adapterRequestsBefore = h.created[0].count();
+
+  probeMode = 'absent';
+  clock += 2000;
+  const firstOffline = await h.call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+  assert.equal(firstOffline.ok, true, JSON.stringify(firstOffline));
+  assert.equal(firstOffline.value.link.state, 'offline', JSON.stringify(firstOffline.value.link));
+  const firstOfflineCore0 = firstOffline.value.cores.find((core) => core.core === 0);
+  assert.equal(firstOfflineCore0.state, 'unknown', JSON.stringify(firstOfflineCore0));
+  assert.equal(firstOfflineCore0.stale, true, JSON.stringify(firstOfflineCore0));
+  assert.equal(firstOfflineCore0.observedAt, observedBefore, '第一次离线保留上次观测时间');
+  assert.equal(firstOfflineCore0.lastKnownState, 'running', JSON.stringify(firstOfflineCore0));
+
+  clock += 2000;
+  const secondOffline = await h.call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+  assert.equal(secondOffline.ok, true, JSON.stringify(secondOffline));
+  assert.equal(secondOffline.value.refreshed, true, JSON.stringify(secondOffline));
+  assert.equal(secondOffline.value.stale, true, JSON.stringify(secondOffline));
+  assert.equal(secondOffline.value.link.state, 'offline', JSON.stringify(secondOffline.value.link));
+  assert.equal(secondOffline.value.link.reason, 'probe-missing', JSON.stringify(secondOffline.value.link));
+  const secondOfflineCore0 = secondOffline.value.cores.find((core) => core.core === 0);
+  assert.equal(secondOfflineCore0.state, 'unknown', JSON.stringify(secondOfflineCore0));
+  assert.equal(secondOfflineCore0.stale, true, JSON.stringify(secondOfflineCore0));
+  assert.equal(secondOfflineCore0.reason, 'probe-missing', JSON.stringify(secondOfflineCore0));
+  assert.equal(secondOfflineCore0.observedAt, observedBefore, '第二次离线仍保留真正上次观测时间，不冒充当前值');
+  assert.equal(secondOfflineCore0.lastKnownState, 'running', JSON.stringify(secondOfflineCore0));
+  assert.equal(secondOfflineCore0.offlineObservedAt, clock, JSON.stringify(secondOfflineCore0));
+  assert.equal(secondOffline.value.session.cores[0].observedAt, observedBefore);
+  assert.equal(secondOffline.value.session.cores[0].lastKnownState, 'running', JSON.stringify(secondOffline.value.session.cores));
+  assert.equal(secondOffline.value.session.state, 'open', '连续离线刷新不自动关闭会话');
+  assert.equal(h.created[0].count(), adapterRequestsBefore, '连续离线刷新不调用适配器读当前状态');
+  assert.equal(h.debugTools.stats().sessions, 1, '会话保留');
+  assert.equal(h.debugTools.stats().reservations, 1, '占用/锁未被自动释放或夺取');
+
+  const close = await h.call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+});
+
 test('ADV-002 rework 1: same-port board swap makes old session refresh report identity-changed offline without auto-close', async (t) => {
   let clock = T0;
   let currentProbe = adv002Probe(true);
