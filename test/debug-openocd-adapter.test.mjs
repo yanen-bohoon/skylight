@@ -1,5 +1,7 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { spawn as nodeSpawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import {
@@ -442,6 +444,60 @@ test('D4 适配器：优雅退出后 Job 活跃计数瞬时滞留不得误走强
   assert.ok(activeChecks >= 2, '必须先复核 Job 活跃计数再决定是否强杀');
   assert.equal(adapter.stats().kills, 0, '根进程已优雅退出时瞬时滞留不得计入强杀');
   assert.equal(terminated, 0, '瞬时滞留不是真实残留进程，不得 terminate Job');
+});
+
+test('PR #23 派生：Job terminate 等待期间晚到根退出事件不得再对已退出 pid spawn taskkill', async () => {
+  // 回归：旧实现在 await processTree.terminate(1) 之前就固定了 knownExited；
+  // 若等待期间根进程的 exit 事件才到达，仍会以已退出 pid spawn taskkill /T /F 白等。
+  // 用 platform:'win32' + 真实假 OpenOCD（no-shutdown 不配合 shutdown）确定性触发该时序。
+  const taskkills = [];
+  let terminated = 0;
+  let rootPid = null;
+  let adapterRef = null;
+  const tree = {
+    async createForPid(pid) {
+      rootPid = pid;
+      return { ok: true, active: true };
+    },
+    async activeProcesses() { return 0; },
+    async terminate() {
+      terminated += 1;
+      if (Number.isInteger(rootPid)) {
+        try { process.kill(rootPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      await until(() => adapterRef.stats().processes === 0, 'root exit observed during Job terminate');
+      return true;
+    },
+    async disposeHandle() {},
+    async isPidAlive() { return false; },
+    stats() {
+      return { jobActive: false, jobAssignedRootPid: null, jobHandleOpen: false, jobLastError: null };
+    },
+  };
+  const adapter = adapterFor('no-shutdown', {
+    platform: 'win32',
+    closeGraceMs: 50,
+    killWaitMs: 500,
+    processTreeFactory: () => tree,
+    spawn: (cmd, args, options) => {
+      if (cmd === 'taskkill') {
+        taskkills.push(args);
+        const killer = new EventEmitter();
+        killer.kill = () => {};
+        setImmediate(() => killer.emit('close', 0));
+        return killer;
+      }
+      return nodeSpawn(cmd, args, options);
+    },
+  });
+  adapterRef = adapter;
+  const opened = await adapter.request({ id: 'open-forcekill-late-exit', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.equal(terminated, 1, '根进程未退出时必须先 terminate Job');
+  assert.equal(adapter.stats().kills, 1);
+  assert.deepEqual(taskkills, [], '根退出事件在 terminate 等待期间已到达，不得再 spawn taskkill');
 });
 
 test('五工具共享 DebugSession.execute：capture 在途 close 取消、cancel 两次幂等、关闭后归零', async () => {
