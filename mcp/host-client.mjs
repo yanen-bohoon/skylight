@@ -180,7 +180,7 @@ export function createHostClient({
      * 任何失败都不抛——回收是 best-effort，不能反过来打断工具调用或进程退出。
      *
      * @param {{ url: string, token: string, deadlineMs?: number }} input
-     * @returns {Promise<{ ok: boolean, alreadyGone?: boolean }>}
+     * @returns {Promise<{ ok: boolean, revoked?: boolean, alreadyGone?: boolean }>}
      */
     async revoke({ url, token, deadlineMs: revokeDeadlineMs = REVOKE_DEADLINE_MS }) {
       if (typeof token !== 'string' || token === '') return { ok: false };
@@ -193,14 +193,10 @@ export function createHostClient({
       if (answer.status === STATUS_UNAUTHORIZED || answer.payload?.error?.code === 'host/unauthorized') {
         return { ok: true, alreadyGone: true };
       }
-      if (answer.payload?.ok === true) {
-        // 200 + ok:true 但明确 value.revoked=false 表示主机没有确认释放这把令牌，不能算成功；
-        // 无 value 的旧式替身回包保持兼容，契约实现必须显式给出 value.revoked。
-        if (answer.payload.value !== undefined && answer.payload.value?.revoked !== true) {
-          return { ok: false };
-        }
-        return { ok: true };
+      if (answer.payload?.ok === true && answer.payload.value?.revoked === true) {
+        return { ok: true, revoked: true };
       }
+      // HTTP 200 + ok:true 但缺 value / value.revoked 不为 true 都不能证明主机确认释放，按未确认失败处理。
       return { ok: false };
     },
 

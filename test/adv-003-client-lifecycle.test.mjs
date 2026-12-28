@@ -36,8 +36,10 @@ import { TOKEN_HEADER } from '../host/protocol.js';
  * 且无每条尝试上限；70 条失败记录被重扫 2485 次；挂起注销使 dispose 超过 15s 不返回）。
  * 旧 HEAD `c3f18f58` 下用例 12–16 均红（健康 Host 70 项 EOF 只尝试 64 次、6 条从未首次注销；
  * 直接 dispose 等在途 3150ms 后预算已耗尽 0 次注销；HTTP 200 ok=true/value.revoked=false 被
- * 当作完成；注入 client 同名回包同理；忽略期限的注入替身实际并发 8）。用例 3–16 逐条注册按
- * 事件序列断言尝试/成功次数与顺序，避免用 Map 以 token 为键覆盖重复记录。
+ * 当作完成；注入 client 同名回包同理；忽略期限的注入替身实际并发 8）。旧 HEAD `8e0cdf9f` 下
+ * 用例 17–20 均红（HTTP 与注入 client 缺 value 的裸 ok:true 被当作成功仅 1 次尝试；100 项中
+ * 4 笔在途首试被计入 64 失败积压上限导致仅 96 条成功、0–3 号残留；关闭预算耗尽后映射未清理）。
+ * 用例 3–20 逐条注册按事件序列断言尝试/成功次数与顺序，避免用 Map 以 token 为键覆盖重复记录。
  */
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -348,10 +350,14 @@ function createDropGateway(upstreamUrl, {
   revokeFailDelayMs = 0,
   revokeDelayMs = 0,
   fakeNotRevokedFirst = 0,
+  fakeBareOkFirst = 0,
+  holdRevokesCount = 0,
 } = {}) {
   const records = { registers: [], revocations: [], revokeAttempts: [], mcpDrops: 0, events: [] };
   const revokeWaiters = [];
   let dropNextMcp = false;
+  let resolveHeldRevokes = null;
+  const heldRevokesGate = new Promise((resolve) => { resolveHeldRevokes = resolve; });
   const notifyRevokeWaiters = () => {
     for (let index = revokeWaiters.length - 1; index >= 0; index -= 1) {
       if (records.revokeAttempts.length < revokeWaiters[index].count) continue;
@@ -379,9 +385,10 @@ function createDropGateway(upstreamUrl, {
     if (request.method === 'POST' && request.url === '/client/revoke') {
       revokeAttempt = { token: request.headers[TOKEN_HEADER], outcome: 'pending' };
       records.revokeAttempts.push(revokeAttempt);
+      const attemptNumber = records.revokeAttempts.length;
       records.events.push({ type: 'revoke-attempt', token: revokeAttempt.token, seq: records.events.length });
       notifyRevokeWaiters();
-      if (records.revokeAttempts.length <= failFirstRevokes) {
+      if (attemptNumber <= failFirstRevokes) {
         await new Promise((resolve) => { setTimeout(resolve, revokeFailDelayMs); });
         // 转发前断开：本次注销失败（模拟瞬时故障），后续请求正常放行。
         revokeAttempt.outcome = 'failed-before-forward';
@@ -389,12 +396,25 @@ function createDropGateway(upstreamUrl, {
         request.socket.destroy();
         return;
       }
-      if (records.revokeAttempts.length <= fakeNotRevokedFirst) {
+      if (attemptNumber <= fakeNotRevokedFirst) {
         // 仅注入替身行为：HTTP 200 + ok:true 但 value.revoked:false，表示主机未确认释放。
         revokeAttempt.outcome = 'fake-not-revoked';
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(JSON.stringify({ ok: true, value: { revoked: false } }));
         return;
+      }
+      if (attemptNumber <= fakeBareOkFirst) {
+        // 缺 value 的裸 ok:true：没有任何确认释放凭据，同样必须按未确认处理。
+        revokeAttempt.outcome = 'fake-bare-ok';
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      if (holdRevokesCount > 0 && attemptNumber <= failFirstRevokes + holdRevokesCount) {
+        revokeAttempt.outcome = 'held';
+        revokeAttempt.held = true;
+        await heldRevokesGate;
+        revokeAttempt.outcome = 'released';
       }
       if (revokeDelayMs > 0) await new Promise((resolve) => { setTimeout(resolve, revokeDelayMs); });
     }
@@ -451,6 +471,7 @@ function createDropGateway(upstreamUrl, {
   return {
     records,
     armMcpDrop() { dropNextMcp = true; },
+    releaseHeldRevokes() { resolveHeldRevokes(); },
     waitForRevokeAttempts(count) {
       if (records.revokeAttempts.length >= count) return Promise.resolve();
       return new Promise((resolve) => { revokeWaiters.push({ count, resolve }); });
@@ -476,10 +497,12 @@ function schedulingMock({
   failRevokes = () => false,
   revokeDelayMs = 0,
   hangRevoke = false,
+  manualRevoke = false,
   dropProject = () => false,
   tokenBase = 500,
 } = {}) {
   const events = [];
+  const pendingRevokes = [];
   let issued = 0;
   let active = 0;
   let maxActive = 0;
@@ -508,15 +531,18 @@ function schedulingMock({
       const ok = hangRevoke ? false : !failRevokes(token);
       events.push({ type: 'revoke', token, url, ok, seq: events.length });
       try {
+        if (manualRevoke) {
+          return await new Promise((resolve) => { pendingRevokes.push({ token, url, resolve }); });
+        }
         if (hangRevoke) return await new Promise(() => {});
         if (revokeDelayMs > 0) await new Promise((resolve) => { setTimeout(resolve, revokeDelayMs); });
-        return { ok };
+        return ok ? { ok: true, revoked: true } : { ok: false };
       } finally {
         active -= 1;
       }
     },
   };
-  return { client, events, maxActive: () => maxActive };
+  return { client, events, pendingRevokes, maxActive: () => maxActive };
 }
 
 /** 进程内直连替身 link：跳过发现/拉起，注入 client 或 fetchImpl 精确控制注册/调用/注销时序。 */
@@ -536,6 +562,68 @@ function injectedLink(options) {
     pid: 4242,
   }), true);
   return link;
+}
+
+/**
+ * 第五轮失败积压上限时序场景：真隔离 Host + 转发器 + 顺序 probes 触发 LRU 淘汰。
+ * 前 `failFirst` 笔注销在转发前失败；随后 `hold` 笔首试暂扣到 `dispose()` 后放行并恢复转发，
+ * 其余首次/补试均转发成功。返回逐注册尝试/成功与实际 Host 残留。
+ */
+async function runR5BacklogScenario(t, { total, failFirst, hold = 0 }) {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base, { failFirstRevokes: failFirst, holdRevokesCount: hold });
+  const gatewayUrl = await gateway.listen();
+  const link = createHostLink({
+    directory: host.home,
+    argv: [],
+    env: isolatedEnv(host.home),
+    warn: () => {},
+  });
+  assert.equal(link.primeLink({ url: gatewayUrl, token: host.rootToken, pid: process.pid }), true);
+  try {
+    const projects = Array.from({ length: total }, (_, index) => `adv003-r5-cap-${String(index).padStart(3, '0')}`);
+    for (const project of projects) {
+      const result = await link.callTool('debug_session', { project, action: 'probes' });
+      assert.equal(result.ok, true, JSON.stringify(result.error));
+    }
+    if (hold > 0) {
+      await gateway.waitForRevokeAttempts(failFirst + hold);
+      assert.equal(
+        gateway.records.revokeAttempts.filter((entry) => entry.outcome === 'held').length,
+        hold,
+        '随后 4 笔首试应处于暂扣在途状态',
+      );
+      assert.equal(
+        gateway.records.revokeAttempts.length,
+        failFirst + hold,
+        '暂扣期间并发槽位占满，其余首试仍在等待',
+      );
+    }
+    const disposePromise = link.dispose();
+    if (hold > 0) {
+      await sleep(20);
+      gateway.releaseHeldRevokes();
+    }
+    await disposePromise;
+    const regs = gateway.records.registers;
+    assert.equal(regs.length, total, '每个项目各注册一次');
+    const perReg = regs.map((reg) => {
+      const attempts = gateway.records.revokeAttempts.filter((entry) => entry.token === reg.token);
+      const successes = gateway.records.revocations.filter((entry) => entry.token === reg.token);
+      return { reg, attempts, successes };
+    });
+    const unconfirmed = perReg.filter((entry) => entry.successes.length === 0).map((entry) => entry.reg.project);
+    return {
+      perReg,
+      unconfirmed,
+      residualClients: host.liveness.snapshot().clients.length,
+      residualSelections: host.debugTools.stats().discoveredSelections,
+      stats: typeof link.revocationStats === 'function' ? link.revocationStats() : null,
+    };
+  } finally {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  }
 }
 
 /* ───────────────── 用例 1：进程内真 HTTP Host（可信注销生命周期 / 发现选择 / 身份复核） ───────────────── */
@@ -1180,7 +1268,7 @@ test('ADV-003: 36 个项目并发立即注册触发 LRU 时，每条注册先完
     },
     async revoke({ url, token }) {
       events.push({ type: 'revoke', token, url, seq: events.length });
-      return { ok: true };
+      return { ok: true, revoked: true };
     },
   };
   const link = injectedLink({ client });
@@ -1255,7 +1343,7 @@ test('ADV-003: 共享注册在飞 + 32 项目 + 重复 dispose——在途结束
     },
     async revoke({ url, token }) {
       events.push({ type: 'revoke', token, url, seq: events.length });
-      return { ok: true };
+      return { ok: true, revoked: true };
     },
   };
   const link = injectedLink({ client });
@@ -1580,7 +1668,7 @@ test('ADV-003: 重复断流不重扫历史失败注册——每条累计尝试�
     async revoke({ url, token }) {
       const ok = !failRevokes;
       events.push({ type: 'revoke', token, url, ok, seq: events.length });
-      return { ok };
+      return ok ? { ok: true, revoked: true } : { ok: false };
     },
   };
   const link = injectedLink({ client });
@@ -1957,4 +2045,139 @@ test('ADV-003: 忽略期限的注入注销请求仍受真实并发上限 4 约�
     assert.ok(mine.length >= 1 && mine.length <= 3, `${reg.project}: 累计尝试应有界，实际 ${mine.length}`);
     assert.equal(mine.every((event) => event.ok === false), true);
   }
+});
+
+test('ADV-003: HTTP 200 但缺 value 的裸 ok:true 不算确认，关闭预算内补试成功', { timeout: 20_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base, { fakeBareOkFirst: 1 });
+  const gatewayUrl = await gateway.listen();
+  const link = createHostLink({
+    directory: host.home,
+    argv: [],
+    env: isolatedEnv(host.home),
+    warn: () => {},
+  });
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  assert.equal(link.primeLink({ url: gatewayUrl, token: host.rootToken, pid: 4242 }), true);
+  const result = await link.callTool('debug_session', { project: 'adv003-r5-http-bare', action: 'probes' });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+
+  await link.dispose();
+  const attempts = gateway.records.revokeAttempts;
+  assert.equal(attempts.length, 2, '缺 value 的 ok:true 不得当作完成，应在关闭预算内补试一次');
+  assert.equal(attempts[0].outcome, 'fake-bare-ok');
+  assert.equal(attempts[1].outcome, 'forwarded');
+  assert.equal(gateway.records.revocations.length, 1);
+  assert.deepEqual(gateway.records.revocations[0].body, { ok: true, value: { revoked: true } });
+  const token = gateway.records.registers[0].token;
+  assert.equal(host.liveness.snapshot().clients.length, 0);
+  assert.equal(host.debugTools.stats().discoveredSelections, 0);
+  assert.equal((await hostMcp(host.base, token, 'debug_session', { project: 'adv003-r5-http-bare', action: 'probes' })).status, 401);
+});
+
+test('ADV-003: 注入 client 返回缺 value 的裸 ok:true 也不计成功并补试', { timeout: 10_000 }, async (t) => {
+  const revokes = [];
+  const client = {
+    async register({ project }) {
+      return { ok: true, token: tokenForSeed(960), scope: { level: 'project', projectKey: project } };
+    },
+    async mcp() {
+      return { kind: 'response', result: { ok: true, value: {} } };
+    },
+    async rpc() {
+      return { kind: 'response', result: { ok: true, value: { sessions: [] } } };
+    },
+    async revoke({ url, token }) {
+      revokes.push({ url, token });
+      return revokes.length === 1 ? { ok: true } : { ok: true, revoked: true };
+    },
+  };
+  const link = injectedLink({ client });
+  const result = await link.callTool('debug_session', { project: 'adv003-r5-injected-bare', action: 'probes' });
+  assert.equal(result.ok, true, JSON.stringify(result.error));
+  await link.dispose();
+  assert.equal(revokes.length, 2, '裸 ok:true 必须保留记录并在关闭预算内补试');
+  assert.equal(revokes[1].url, revokes[0].url, '补试保留原 Host 归属');
+  await link.dispose();
+  assert.equal(revokes.length, 2, '获得 revoked:true 后不再重复注销');
+});
+
+test('ADV-003: 失败积压上限只统计已结算失败——100 项含 4 笔在途首试全清，对照 96/64 与 102/70', { timeout: 60_000 }, async (t) => {
+  const timing = await runR5BacklogScenario(t, { total: 100, failFirst: 64, hold: 4 });
+  assert.equal(timing.perReg.every((entry) => entry.attempts.length >= 1), true, '100 条都必须完成首次尝试');
+  assert.equal(
+    timing.perReg.filter((entry) => entry.successes.length === 1).length,
+    100,
+    '100 条最终各成功注销一次（不得提前停止追踪 0–3 号）',
+  );
+  const timingTwoAttempts = timing.perReg.filter((entry) => entry.attempts.length === 2);
+  const timingHeld = timing.perReg.filter((entry) => entry.attempts.some((attempt) => attempt.held === true));
+  const timingSingle = timing.perReg.filter((entry) => entry.attempts.length === 1);
+  assert.equal(timingTwoAttempts.length, 64, '前 64 条失败记录各补试一次');
+  assert.equal(timingTwoAttempts.every((entry) => (
+    entry.attempts[0].outcome === 'failed-before-forward'
+    && entry.attempts[1].outcome === 'forwarded'
+  )), true);
+  assert.equal(timingHeld.length, 4, '4 笔暂扣在途首试放行后成功');
+  assert.equal(timingHeld.every((entry) => entry.attempts.length === 1), true, '在途首试不得被提前丢弃重试');
+  assert.equal(timingSingle.length, 36, '4 笔暂扣 + 32 笔缓存收尾首试');
+  assert.deepEqual(timing.unconfirmed, [], '最早 0–3 号不得被误停止追踪');
+  assert.equal(timing.residualClients, 0, '100 项注册与活跃记录清零');
+  assert.equal(timing.residualSelections, 0, '100 项发现选择清零');
+  assert.deepEqual(
+    { tracked: timing.stats.tracked, queued: timing.stats.queued, cached: timing.stats.cached },
+    { tracked: 0, queued: 0, cached: 0 },
+  );
+
+  const exact = await runR5BacklogScenario(t, { total: 96, failFirst: 64 });
+  assert.equal(exact.perReg.every((entry) => entry.successes.length === 1), true);
+  assert.equal(exact.perReg.filter((entry) => entry.attempts.length === 2).length, 64);
+  assert.equal(exact.perReg.filter((entry) => entry.attempts.length === 1).length, 32);
+  assert.deepEqual(exact.unconfirmed, []);
+  assert.equal(exact.residualClients, 0);
+  assert.equal(exact.residualSelections, 0);
+
+  const boundary = await runR5BacklogScenario(t, { total: 102, failFirst: 70 });
+  const boundarySuccessCount = boundary.perReg.filter((entry) => entry.successes.length === 1).length;
+  assert.equal(boundarySuccessCount, 96, '失败上限 64：保留范围内 96 条成功');
+  assert.equal(boundary.perReg.filter((entry) => entry.attempts.length === 2 && entry.successes.length === 1).length, 64);
+  assert.equal(boundary.perReg.filter((entry) => entry.attempts.length === 1 && entry.successes.length === 0).length, 6, '最旧 6 条失败记录停止追踪');
+  assert.equal(boundary.perReg.filter((entry) => entry.attempts.length === 1 && entry.successes.length === 1).length, 32);
+  assert.equal(boundary.unconfirmed.length, 6);
+  assert.equal(boundary.residualClients, 6, '102/70 为失败上限设计边界：残留 6 条活跃记录');
+  assert.equal(boundary.residualSelections, 6, '102/70 为失败上限设计边界：残留 6 条选择');
+});
+
+test('ADV-003: 关闭预算耗尽后释放未确认注册映射引用，迟到兑现后归零', { timeout: 20_000 }, async (t) => {
+  const mock = schedulingMock({ manualRevoke: true, tokenBase: 1100 });
+  const link = injectedLink({ client: mock.client });
+  const projects = Array.from({ length: 100 }, (_, index) => `adv003-r5-hang-${index}`);
+  for (const project of projects) {
+    const result = await link.callTool('debug_session', { project, action: 'probes' });
+    assert.equal(result.ok, true, JSON.stringify(result.error));
+  }
+  assert.equal(mock.pendingRevokes.length, 4, '并发上限 4 笔首试在途挂起');
+  assert.equal(typeof link.revocationStats, 'function', '应提供关闭收尾诊断计数');
+  assert.equal(link.revocationStats().tracked, 100, '关闭前仍跟踪全部 100 条注册');
+
+  const startedAt = Date.now();
+  await link.dispose();
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs >= 2500 && elapsedMs <= 4500, `关闭预算内有限退出，实际 ${elapsedMs}ms`);
+  const afterDispose = link.revocationStats();
+  assert.equal(afterDispose.queued, 0, '关闭完成时队列引用清零');
+  assert.equal(afterDispose.tracked, 0, '关闭完成时释放 registrations 映射引用');
+  assert.equal(afterDispose.cached, 0, '关闭完成时释放项目缓存引用');
+  assert.equal(afterDispose.active, 4, '4 笔底层挂起请求尚未兑现');
+
+  for (const pending of mock.pendingRevokes) pending.resolve({ ok: true, revoked: true });
+  await waitFor(() => (link.revocationStats().active === 0 ? true : null), { label: '迟到 4 笔兑现归零' });
+  const afterLate = link.revocationStats();
+  assert.deepEqual(
+    { tracked: afterLate.tracked, queued: afterLate.queued, active: afterLate.active, cached: afterLate.cached },
+    { tracked: 0, queued: 0, active: 0, cached: 0 },
+  );
 });

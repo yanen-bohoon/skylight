@@ -289,7 +289,7 @@ export function createHostLink({
   let link = null;
   /**
    * 本进程发出的每一笔注册各自一条记录（按对象入 Set，不按 token 去重覆盖）：
-   * `{ token, url, project, uses, attempts, retired, revoked, dropped, queued, rawPending, revokePromise, cancelAttempt }`。
+   * `{ token, url, project, uses, attempts, retired, revoked, dropped, queued, rawPending, failedSettled, revokePromise, cancelAttempt }`。
    * 连接失效（forget）/ LRU 淘汰只改变生命周期状态，不丢原 Host URL；确认注销成功后移出。
    */
   const registrations = new Set();
@@ -310,11 +310,11 @@ export function createHostLink({
   const revokeChangeWaiters = [];
   let overflowWarned = false;
 
-  /** 注销是否确认释放：必须 ok:true；带 value 的回包还必须显式 revoked:true（或 host-client 的 alreadyGone）。 */
+  /** 注销是否确认释放：必须 ok:true，并显式给出 revoked:true（或 host-client 的 alreadyGone）；裸 ok:true 不算。 */
   const revokeConfirmed = (result) => (
     result !== null && typeof result === 'object'
     && result.ok === true
-    && (result.value === undefined || result.value?.revoked === true)
+    && (result.alreadyGone === true || result.revoked === true || result.value?.revoked === true)
   );
 
   function notifyRevokeChange() {
@@ -369,8 +369,8 @@ export function createHostLink({
   }
 
   /**
-   * 一次有界注销尝试：只有 `{ok:true}`（含 host-client 的 `alreadyGone`）才算确认释放；
-   * 其它返回/异常/超时都保留记录、累计 attempts，不伪装成功。
+   * 一次有界注销尝试：只有 `revoked:true`（或 host-client 的 `alreadyGone`）才算确认释放；
+   * 裸 `{ok:true}`、`value.revoked:false`、异常/超时都保留记录、累计 attempts，不伪装成功。
    *
    * 并发槽位按“底层 client.revoke 真正兑现”计数（rawPending/revokeActive）：即使注入替身
    * 忽略 deadline、不理会取消，也不能在旧请求仍挂起时再放 4 笔导致实际并发翻倍；同一条记录
@@ -406,6 +406,7 @@ export function createHostLink({
         registrations.delete(record);
         removeQueuedRecord(record);
       } else if (!revokeConfirmed(normalized)) {
+        record.failedSettled = true;
         trimFailedPendingRevocations();
       }
       pumpRevokeQueue();
@@ -425,6 +426,7 @@ export function createHostLink({
         registrations.delete(record);
         removeQueuedRecord(record);
       } else {
+        if (result?.timedOut !== true) record.failedSettled = true;
         trimFailedPendingRevocations();
       }
       pumpRevokeQueue();
@@ -471,19 +473,22 @@ export function createHostLink({
   }
 
   /**
-   * 仅对“已尝试且失败、尚未确认释放”的退役记录执行上限 64：超出时停止追踪最旧空闲记录并
-   * 同步清掉队列引用。尚未首次尝试（attempts === 0）的注册不在此列——健康 Host 的首次注销
-   * 必须全部发出，不能被失败积压上限淘汰。
+   * 仅对 failedSettled（至少一次尝试已真正结算为失败）、尚未确认释放的退役记录执行上限 64：
+   * 在途首试尚未结算不计入，等它结算为失败时先置 failedSettled 再计入；尚未首次尝试的注册
+   * 也不参与。已结算失败记录即便正在补试也计入积压总数，挑选丢弃对象时跳过当前在途条目并
+   * 同步清掉其队列引用。
    */
   function trimFailedPendingRevocations() {
     const failed = [...registrations].filter((record) => (
-      record.retired && !record.revoked && !record.dropped && record.attempts > 0
+      record.retired && !record.revoked && !record.dropped
+      && record.failedSettled === true
+      && record.uses === 0
     ));
     let excess = failed.length - REVOKE_MAX_FAILED_PENDING;
     if (excess <= 0) return;
     for (const record of failed) {
       if (excess <= 0) break;
-      if (record.uses > 0 || record.revokePromise !== null || record.rawPending > 0) continue;
+      if (record.revokePromise !== null || record.rawPending > 0) continue;
       record.dropped = true;
       registrations.delete(record);
       removeQueuedRecord(record);
@@ -623,6 +628,7 @@ export function createHostLink({
           revoked: false,
           dropped: false,
           queued: false,
+          failedSettled: false,
           rawPending: 0,
           revokePromise: null,
           cancelAttempt: null,
@@ -994,6 +1000,13 @@ export function createHostLink({
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
+    /** 供测试与诊断观察：当前注销跟踪的映射/队列/在途与项目缓存数量。 */
+    revocationStats: () => ({
+      tracked: registrations.size,
+      queued: revokeQueue.length,
+      active: revokeActive,
+      cached: tokenCache.size,
+    }),
     /** 直连已运行 Host 的入口（子进程测试/诊断用）：跳过发现与拉起，仍走项目令牌注册。 */
     primeLink(target) {
       link = linkOf({
@@ -1022,6 +1035,11 @@ export function createHostLink({
         // 注销预算从在途调用全部收尾之后才开始计时：晚完成的调用仍享有完整首次注销预算。
         revokeCloseDeadlineAt = Date.now() + CLOSE_REVOKE_BUDGET_MS;
         await drainRevocations();
+        // 关闭收尾完成后不再重试：一并释放未确认记录的映射/队列/缓存引用，不当作已释放。
+        registrations.clear();
+        revokeQueue.length = 0;
+        tokenCache.clear();
+        tokenInFlight.clear();
         if (spawnedChild !== null) {
           try { spawnedChild.unref(); } catch {}
           for (const stream of [spawnedChild.stdout, spawnedChild.stderr]) {
