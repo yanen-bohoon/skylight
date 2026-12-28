@@ -3900,23 +3900,8 @@ fn percent(text: &str) -> String {
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+    // 与归档渲染 `log_model::ansi_segments` 共用同一控制序列语义（SGR/OSC BEL/ST/控制符）。
+    crate::log_model::strip_terminal_sequences(text)
 }
 
 // ────────────────────────────── JSON ──────────────────────────────
@@ -5770,6 +5755,28 @@ mod r1_review_fixes {
         assert_eq!(info.generation, 4);
         assert!(info.takeover.is_none(), "takeover 代次与观测代次不一致不得保留");
         assert!(!info.takeover_active());
+    }
+
+
+    #[test]
+    fn strip_ansi_matches_archive_osc_bel_and_st_semantics() {
+        for raw in [
+            "\x1b]0;title\x07OK",
+            "\x1b]0;title\x1b\\OK",
+            "\x1b]0;title\x07\x1b[31mOK\x1b[0m",
+            "\x1b]0;title\x1b\\\x1b[32mOK\x1b[0m",
+        ] {
+            assert_eq!(strip_ansi(raw), "OK", "raw={raw:?}");
+            let archive_plain: String = crate::log_model::ansi_segments(raw)
+                .into_iter()
+                .map(|(piece, _)| piece)
+                .collect();
+            assert_eq!(
+                strip_ansi(raw),
+                archive_plain,
+                "实时剥离与归档解析必须同义: raw={raw:?}"
+            );
+        }
     }
 
 }

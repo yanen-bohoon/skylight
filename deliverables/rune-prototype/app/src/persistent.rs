@@ -25,6 +25,8 @@ const MAX_ROUNDS_PAGE: u64 = 200;
 pub(crate) const EVENTS_PAGE: u64 = 200;
 pub(crate) const ARCHIVE_PAGE_BYTES: u64 = 64 * 1024;
 const MAX_LIVE_LINES: usize = 5000;
+/// 淘汰缺口可核验行身份的有界证据容量；超出后明确累计为未核实缺口，不静默丢失。
+const MAX_TRACKED_MISSING: usize = MAX_LIVE_LINES;
 const ROW_HEIGHT: f32 = 30.0;
 
 /// 窄窗阈值（逻辑像素）：低于此宽度侧栏改为覆盖抽屉。
@@ -527,6 +529,8 @@ pub(crate) struct RoundState {
     pub(crate) archive_backfill_exhausted: bool,
     /// 实时淘汰发生时时间线正忙/尚未加载，完成后继续发起追补。
     pub(crate) archive_backfill_pending: bool,
+    /// 已加载归档行的可核验身份计数池；每一条归档记录只能核销一个缺失项。
+    pub(crate) archive_pool: HashMap<LineIdentity, u64>,
     pub(crate) gaps: Vec<PersistentGap>,
     pub(crate) request: Option<u64>,
     pub(crate) error: Option<String>,
@@ -559,7 +563,13 @@ struct RecoveryBanner {
 pub(crate) struct LiveRoundState {
     pub(crate) lines: Vec<ArchiveLine>,
     pub(crate) seq: u64,
+    /// 尚未核销的淘汰缺口总数（可核验缺失 + 超出有界证据容量的未核实缺口）。
     pub(crate) dropped: u64,
+    /// 可核验缺失行身份 → 出现次数；每条归档记录最多核销其中一次出现。
+    pub(crate) missing: HashMap<LineIdentity, u64>,
+    pub(crate) missing_tracked: u64,
+    /// 超出有界证据容量、无法靠归档记录自动核销的缺口计数。
+    pub(crate) missing_unverified: u64,
     pub(crate) status: Option<LogStatus>,
 }
 
@@ -889,6 +899,7 @@ fn request_archive_page(
             round.raw_pending.clear();
             round.raw_seq = 0;
             round.archive_bad_lines = 0;
+            round.archive_pool.clear();
         }
     }
     request_timeline(
@@ -1394,6 +1405,7 @@ pub(crate) fn apply_timeline_result(
                         round.raw_seq = 0;
                         round.gaps.clear();
                         round.archive_bad_lines = 0;
+                        round.archive_pool.clear();
                     }
                     let raw_before = round.raw_lines.len();
                     round.events_total = timeline.events_total;
@@ -1430,13 +1442,21 @@ pub(crate) fn apply_timeline_result(
                             .saturating_add(timeline.archive_bad_lines);
                     }
                     let decoded_archive = round.raw_lines.len().saturating_sub(raw_before) as u64;
+                    // 新解出的归档行进入身份计数池；既有页与后续页共用同一本账，严格一对一。
+                    if timeline.archive_available && raw_before < round.raw_lines.len() {
+                        let new_identities: Vec<LineIdentity> = round.raw_lines[raw_before..]
+                            .iter()
+                            .map(archive_line_identity)
+                            .collect();
+                        for identity in new_identities {
+                            *round.archive_pool.entry(identity).or_insert(0) += 1;
+                        }
+                    }
                     let archive_progress = decoded_archive > 0
                         || timeline.next_offset_bytes > offset_bytes;
                     let mut remaining_gap = 0u64;
                     if let Some(live) = view.live_rounds.get_mut(round_id) {
-                        if was_backfill && live.dropped > 0 && decoded_archive > 0 {
-                            live.dropped = live.dropped.saturating_sub(decoded_archive);
-                        }
+                        let _ = reconcile_missing_with_archive(round, live);
                         remaining_gap = live.dropped;
                     }
                     if !timeline.archive_available {
@@ -1650,15 +1670,62 @@ fn live_round_key(session: &SessionInfo, view: &SessionViewState) -> String {
     view.live_round_id.clone()
 }
 
+fn track_missing_line(live: &mut LiveRoundState, line: &ArchiveLine) {
+    live.dropped = live.dropped.saturating_add(1);
+    if live.missing_tracked < MAX_TRACKED_MISSING as u64 {
+        let identity = line_identity(line.t, &line.s, &line.direction, &line.actor, &line.x);
+        *live.missing.entry(identity).or_insert(0) += 1;
+        live.missing_tracked += 1;
+    } else {
+        // 有界证据策略：再多的淘汰只累计未核实缺口，不无限扩容也不把缺口冒充可核验。
+        live.missing_unverified = live.missing_unverified.saturating_add(1);
+    }
+}
+
 fn apply_live_cap(live: &mut LiveRoundState) -> u64 {
     if live.lines.len() > MAX_LIVE_LINES {
         let drop = live.lines.len() - MAX_LIVE_LINES;
-        live.lines.drain(..drop);
-        live.dropped = live.dropped.saturating_add(drop as u64);
+        let evicted: Vec<ArchiveLine> = live.lines.drain(..drop).collect();
+        for line in &evicted {
+            track_missing_line(live, line);
+        }
         drop as u64
     } else {
         0
     }
+}
+
+/// 用已加载归档记录的身份计数池一对一核销缺失项；同一条归档记录不会被消费两次。
+fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundState) -> u64 {
+    if live.missing.is_empty() {
+        return 0;
+    }
+    let keys: Vec<LineIdentity> = live.missing.keys().cloned().collect();
+    let mut recovered = 0u64;
+    for key in keys {
+        let need = live.missing.get(&key).copied().unwrap_or(0);
+        if need == 0 {
+            continue;
+        }
+        let Some(available) = round.archive_pool.get_mut(&key) else {
+            continue;
+        };
+        if *available == 0 {
+            continue;
+        }
+        let take = need.min(*available);
+        *available -= take;
+        let remaining = need - take;
+        if remaining == 0 {
+            live.missing.remove(&key);
+        } else {
+            live.missing.insert(key, remaining);
+        }
+        live.missing_tracked = live.missing_tracked.saturating_sub(take);
+        live.dropped = live.dropped.saturating_sub(take);
+        recovered += take;
+    }
+    recovered
 }
 
 pub(crate) fn note_live_lines(s: &mut State, session_id: &str, lines: &[LogEntry]) {
@@ -1692,6 +1759,18 @@ pub(crate) fn note_live_lines(s: &mut State, session_id: &str, lines: &[LogEntry
     if dropped_now > 0 {
         // 有归档时立即从旧 EOF 追补（旧 archive_eof=true 也允许）；归档不可用则保留明确缺口。
         let _ = kick_live_backfill(s, &dev_session_id, &round_id);
+        // 既有归档页已包含的缺失行立即按身份/次数一对一核销，无需等空追补页。
+        let recovered = {
+            let Some(view) = s.persistent.sessions.get_mut(&dev_session_id) else { return };
+            let (timelines, live_rounds) = (&mut view.timelines, &mut view.live_rounds);
+            match (timelines.get_mut(&round_id), live_rounds.get_mut(&round_id)) {
+                (Some(round), Some(live)) => reconcile_missing_with_archive(round, live),
+                _ => 0,
+            }
+        };
+        if recovered > 0 {
+            s.persistent.bump();
+        }
     }
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
@@ -1734,6 +1813,17 @@ pub(crate) fn on_log_reset(s: &mut State, session_id: &str, lines: &[LogEntry]) 
     s.persistent.bump();
     if has_gap {
         let _ = kick_live_backfill(s, &dev_session_id, &round_id);
+        let recovered = {
+            let Some(view) = s.persistent.sessions.get_mut(&dev_session_id) else { return };
+            let (timelines, live_rounds) = (&mut view.timelines, &mut view.live_rounds);
+            match (timelines.get_mut(&round_id), live_rounds.get_mut(&round_id)) {
+                (Some(round), Some(live)) => reconcile_missing_with_archive(round, live),
+                _ => 0,
+            }
+        };
+        if recovered > 0 {
+            s.persistent.bump();
+        }
     }
     s.mark_dirty(crate::region::LOG | crate::region::SIDEBAR | crate::region::STATUS);
 }
@@ -2032,11 +2122,9 @@ struct LineIdentity {
 /// 去重匹配文本：实时流已 `strip_ansi`，归档保留原始转义码；两边先按渲染层同一条
 /// ANSI/控制符规则归一，再去掉行尾换行。原始归档 `x` 不做改动，继续供彩色 span 渲染。
 fn archive_match_text(text: &str) -> String {
-    let plain: String = crate::log_model::ansi_segments(text)
-        .into_iter()
-        .map(|(piece, _)| piece)
-        .collect();
-    plain.trim_end_matches(['\r', '\n']).to_string()
+    crate::log_model::strip_terminal_sequences(text)
+        .trim_end_matches(['\r', '\n'])
+        .to_string()
 }
 
 fn line_identity(
@@ -2372,7 +2460,9 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
         }
         if let Some(live_bucket) = live_bucket {
             if live_bucket.dropped > 0 {
-                let detail = if !rs.archive_available {
+                let unverified = live_bucket.missing_unverified;
+                let tracked = live_bucket.missing_tracked;
+                let recoverability = if !rs.archive_available {
                     "归档不可用，无法补齐"
                 } else if rs.archive_backfill_exhausted {
                     "归档追补后仍缺行，无法补齐"
@@ -2382,6 +2472,23 @@ fn rows_for_session(s: &State, session: &SessionInfo, now_ms: f64, t: &tokens::T
                     "可从归档旧 EOF 追补"
                 } else {
                     "归档可继续补齐"
+                };
+                let detail = if !rs.archive_available {
+                    if unverified > 0 {
+                        format!("归档不可用，含 {unverified} 条未核实缺口，无法补齐")
+                    } else {
+                        recoverability.to_string()
+                    }
+                } else if unverified > 0 {
+                    if tracked > 0 {
+                        format!(
+                            "含 {unverified} 条未核实缺口，超出核验容量，无法自动核销；可核验 {tracked} 条：{recoverability}"
+                        )
+                    } else {
+                        format!("含 {unverified} 条未核实缺口，超出核验容量，无法自动核销")
+                    }
+                } else {
+                    recoverability.to_string()
                 };
                 let text = format!(
                     "实时缓冲超出上限，已淘汰 {} 条较旧行（{detail}）",
@@ -6121,6 +6228,336 @@ mod tests {
             find_key(&rt, "persistent-load-more-archive-run_1").is_none(),
             "追补已到 EOF 仍缺行时不再提供误导性的可恢复入口"
         );
+    }
+
+    #[test]
+    fn live_eviction_gap_does_not_clear_for_unrelated_tail_lines() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "无关追补", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(500.0, "rx", "archive-old\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        let old_eof = page1.next_offset_bytes;
+        respond_timeline(&mut s, &rx, page1);
+        let live_texts: Vec<String> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| format!("cap-{i}\n"))
+            .collect();
+        let live_lines: Vec<LogEntry> = live_texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| live_entry(i as u64 + 1, text, "device", 1_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &live_lines);
+        let (breq, bdev, bround, bev, boff, _) = expect_timeline_command(&rx);
+        assert_eq!(bround, "run_1");
+        assert_eq!(boff, old_eof);
+        // 旧 EOF 追补只返回仍留在实时窗口的 cap-5..9，根本不含已淘汰的 cap-0..4。
+        let tail: Vec<RawLine<'_>> = live_texts[5..10]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| raw(1_005.0 + i as f64, "rx", text.as_str()))
+            .collect();
+        let mut backfill = timeline(&r, vec![], &tail, true, "", vec![], true, 1);
+        backfill.next_offset_bytes = old_eof + backfill.next_offset_bytes;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: breq,
+                dev_session_id: bdev,
+                round_id: bround,
+                event_offset: bev,
+                offset_bytes: boff,
+                outcome: Ok(backfill),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 5, "相似页行数不得抵消 cap-0..4 的 5 条缺口");
+            assert_eq!(live.missing_tracked, 5);
+            let missing_texts: Vec<&str> = live.missing.keys().map(|key| key.x.as_str()).collect();
+            for i in 0..5 {
+                assert!(
+                    missing_texts.contains(&format!("cap-{i}").as_str()),
+                    "缺失身份应保留 cap-{i}"
+                );
+            }
+            assert!(
+                view.timelines["run_1"].raw_lines.iter().any(|line| line.x.contains("cap-5")),
+                "追补页确实已合并 cap-5..9"
+            );
+        }
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "已淘汰 5 条"), "用户仍需看到明确缺行提示");
+        assert!(has_text(&rt, "无法补齐"));
+    }
+
+    #[test]
+    fn live_eviction_gap_reconciles_existing_archive_and_empty_tail_eof() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "既有归档核销", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let live_texts: Vec<String> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| format!("cap-{i}\n"))
+            .collect();
+        let initial_archive: Vec<RawLine<'_>> = live_texts[..5]
+            .iter()
+            .enumerate()
+            .map(|(i, text)| raw(1_000.0 + i as f64, "rx", text.as_str()))
+            .collect();
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &initial_archive,
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        let old_eof = page1.next_offset_bytes;
+        respond_timeline(&mut s, &rx, page1);
+        let live_lines: Vec<LogEntry> = live_texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| live_entry(i as u64 + 1, text, "device", 1_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &live_lines);
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 0, "既有归档页已含 cap-0..4，应立即核销为 0");
+            assert!(live.missing.is_empty());
+            assert_eq!(live.missing_tracked, 0);
+        }
+        let (breq, bdev, bround, bev, boff, _) = expect_timeline_command(&rx);
+        assert_eq!(boff, old_eof);
+        let mut empty = timeline(&r, vec![], &[], true, "", vec![], true, 1);
+        empty.next_offset_bytes = boff;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: breq,
+                dev_session_id: bdev,
+                round_id: bround,
+                event_offset: bev,
+                offset_bytes: boff,
+                outcome: Ok(empty),
+            },
+        );
+        let view = &s.persistent.sessions["ps_1"];
+        assert_eq!(view.live_rounds["run_1"].dropped, 0, "空追补页不得把已核销缺口谎报为不可恢复");
+        assert!(!view.timelines["run_1"].archive_backfill_exhausted);
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(!has_text(&rt, "已淘汰 5 条"), "既有归档已覆盖缺口时不得显示缺行提示");
+        assert!(!has_text(&rt, "无法补齐"));
+    }
+
+    #[test]
+    fn live_gap_partial_archive_coverage_cancels_one_missing_per_record() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "一对一核销", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        // 既有归档只有一个 "dup" 记录和 cap-2；cap-0/cap-1 是两条同身份缺失项。
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[
+                raw(1_000.0, "rx", "dup\n"),
+                raw(1_002.0, "rx", "cap-2\n"),
+            ],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        let old_eof = page1.next_offset_bytes;
+        respond_timeline(&mut s, &rx, page1);
+        let live_specs: Vec<(String, f64)> = (0..(MAX_LIVE_LINES as u64 + 5))
+            .map(|i| match i {
+                0 | 1 => ("dup\n".to_string(), 1_000.0),
+                2 | 3 | 4 => (format!("cap-{i}\n"), 1_000.0 + i as f64),
+                _ => (format!("cap-{i}\n"), 1_000.0 + i as f64),
+            })
+            .collect();
+        let live_lines: Vec<LogEntry> = live_specs
+            .iter()
+            .enumerate()
+            .map(|(i, (text, at))| live_entry(i as u64 + 1, text, "device", *at))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &live_lines);
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(
+                live.dropped, 3,
+                "一条归档 dup 只能核销一条缺失；剩 1 dup + cap-3 + cap-4 = 3"
+            );
+            assert_eq!(
+                live.missing.values().sum::<u64>(),
+                3,
+                "缺失身份计数应保留一条尚未核销的 dup"
+            );
+            assert!(live.missing.keys().any(|key| key.x == "dup" && live.missing.get(key) == Some(&1)));
+        }
+        let (breq, bdev, bround, bev, boff, _) = expect_timeline_command(&rx);
+        assert_eq!(boff, old_eof);
+        // 后续追补页只部分覆盖：补到 dup 和 cap-3，cap-4 仍缺。
+        let mut backfill = timeline(
+            &r,
+            vec![],
+            &[raw(1_000.0, "rx", "dup\n"), raw(1_003.0, "rx", "cap-3\n")],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        backfill.next_offset_bytes = old_eof + backfill.next_offset_bytes;
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id: breq,
+                dev_session_id: bdev,
+                round_id: bround,
+                event_offset: bev,
+                offset_bytes: boff,
+                outcome: Ok(backfill),
+            },
+        );
+        {
+            let view = &s.persistent.sessions["ps_1"];
+            let live = &view.live_rounds["run_1"];
+            assert_eq!(live.dropped, 1, "部分追补后仅剩 cap-4");
+            assert_eq!(live.missing.len(), 1);
+            assert!(live.missing.keys().any(|key| key.x == "cap-4"));
+        }
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "已淘汰 1 条"));
+    }
+
+    #[test]
+    fn osc_bel_and_st_title_sequences_dedup_render_and_preserve_archive_color() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "OSC 去重", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let bel_raw = "\x1b]0;title\x07\x1b[31mOK\x1b[0m\n";
+        let st_raw = "\x1b]0;other\x1b\\\x1b[32mOK\x1b[0m\n";
+        let page1 = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[raw(1_000.0, "rx", bel_raw), raw(2_001.0, "rx", st_raw)],
+            true,
+            "",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, page1);
+        let frame = host_source::parse_json(r#"{
+            "type":"snapshot",
+            "lines":[
+                {"seq":1,"text":"\u001b]0;title\u0007\u001b[31mOK\u001b[0m","hostTime":1000},
+                {"seq":2,"text":"\u001b]0;other\u001b\\\u001b[32mOK\u001b[0m","hostTime":2001}
+            ]
+        }"#).expect("OSC frame json");
+        let mut tracker = crate::host_source::StreamTracker::new(2000);
+        let parsed = tracker.process(&frame).snapshot.expect("snapshot lines");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].text, "OK", "BEL 终止 OSC 标题剥离后正文为 OK");
+        assert_eq!(parsed[1].text, "OK", "ST 终止 OSC 标题剥离后正文为 OK");
+        note_live_lines(&mut s, "serial-log-1", &parsed);
+        assert_eq!(s.persistent.sessions["ps_1"].live_rounds["run_1"].lines.len(), 2);
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        let rendered = texts(&rt);
+        let ok_count = rendered.iter().filter(|text| text.as_str() == "OK").count();
+        assert_eq!(ok_count, 2, "BEL/ST 两行各只显示一次，不得同时显示归档与实时副本");
+        assert!(!rendered.iter().any(|text| text.contains("]0;") || text.contains("title") || text.contains("other")));
+        let raw_lines = &rt
+            .state
+            .persistent
+            .sessions["ps_1"]
+            .timelines["run_1"]
+            .raw_lines;
+        assert_eq!(raw_lines.len(), 2);
+        assert!(raw_lines[0].x.contains("\x1b]0;title\x07\x1b[31mOK\x1b[0m"));
+        assert!(raw_lines[1].x.contains("\x1b]0;other\x1b\\\x1b[32mOK\x1b[0m"));
+        assert_eq!(
+            crate::log_model::ansi_segments(&raw_lines[0].x),
+            vec![("OK".to_string(), Some(31)), ("\n".to_string(), None)],
+            "归档原始 BEL OSC 色彩码保留"
+        );
+        assert_eq!(
+            crate::log_model::ansi_segments(&raw_lines[1].x),
+            vec![("OK".to_string(), Some(32)), ("\n".to_string(), None)],
+            "归档原始 ST OSC 色彩码保留"
+        );
+    }
+
+    #[test]
+    fn live_gap_tracking_is_bounded_and_reports_unverified_excess() {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "有界缺口", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let unavailable = timeline(
+            &r,
+            vec![event(1, now - 60_000.0, "opened", "agent", "")],
+            &[],
+            false,
+            "log-archive-unavailable",
+            vec![],
+            true,
+            1,
+        );
+        respond_timeline(&mut s, &rx, unavailable);
+        let extra = 10usize;
+        let lines: Vec<LogEntry> = (0..(MAX_LIVE_LINES + MAX_TRACKED_MISSING + extra))
+            .map(|i| live_entry(i as u64 + 1, &format!("bounded-{i}\n"), "device", 1_000.0 + i as f64))
+            .collect();
+        note_live_lines(&mut s, "serial-log-1", &lines);
+        let live = &s.persistent.sessions["ps_1"].live_rounds["run_1"];
+        assert_eq!(live.missing.len(), MAX_TRACKED_MISSING, "缺失身份证据必须保持有界");
+        assert_eq!(live.missing_tracked, MAX_TRACKED_MISSING as u64);
+        assert_eq!(live.missing_unverified, extra as u64);
+        assert_eq!(live.dropped, (MAX_TRACKED_MISSING + extra) as u64);
+        let rt = render(s, 1280.0, 800.0, 1.0);
+        assert!(has_text(&rt, "已淘汰 5010 条"));
+        assert!(has_text(&rt, "含 10 条未核实缺口"));
+        assert!(has_text(&rt, "无法补齐"));
     }
 
 }
