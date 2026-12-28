@@ -19,7 +19,7 @@
 - **OpenOCD 硬件调试与人机接管**：提供独立五工具调试面（`debug_session` / `debug_inspect` / `debug_control` / `debug_trace` / `debug_experiment`），默认关闭真实硬件调试门以防误触；支持只读探针枚举、预算化停机快照采集、硬件断点/观察点管理及声明式串口事件追踪与实验；桌面壳通过专用 `shell.debug.takeover` 能力实现本机人工主动接管（暂停、单步、临时断点、运行至断点、交还并清理临时断点）。
 - **持久会话与轮次时间线**：按「项目 + 可信对象」维护默认会话与多主题持久会话（`persistent-sessions.json` 快照 + `.journal` 增量日志），支持稳定快照游标分页与按 `roundId` 懒加载单轮时间线；原始归档裁剪仅记录缺口（gap）而不丢失轮次摘要。
 - **MCP 接入与本地 CLI**：内置 17 个 MCP 工具，同时提供 Host 直连 `POST /mcp` 与 stdio 代理（`mcp/proxy.mjs`）；工具调用统一要求显式 `project` 参数并换取项目级令牌，主机未运行时代理最多自动拉起一次；另提供本地 CLI `scripts/serial-cli.mjs`。
-- **Rune 原生桌面壳**：基于 Rust + Rune 的 Windows 原生桌面客户端（`deliverables/rune-prototype/app`），无 Electron / 浏览器内核依赖；发布构建为独立 GUI 可执行文件 `明窗.exe`，直接订阅 Host `/events` 与通道流，支持深浅色主题、中英文界面与打包安装/回滚脚本。
+- **Rune 原生桌面壳**：基于 Rust + Rune 的 Windows 原生桌面客户端（`deliverables/rune-prototype/app`），无 Electron / 浏览器内核依赖；发布构建为独立 GUI 可执行文件 `明窗.exe`，直接订阅 Host `/events` 与通道流，支持浅色/深色/跟随系统主题与打包安装/回滚脚本。
 
 ## 架构与目录
 
@@ -37,7 +37,7 @@ Skylight 采用三进程协同架构：
 ├── mcp/                         MCP stdio 代理（proxy.mjs）与 Host HTTP 客户端
 ├── deliverables/rune-prototype/ Rune 原生桌面壳（Rust app/ 与打包/安装脚本 scripts/）
 ├── docs/                        产品文档（MCP-TOOLS.md 及界面示意资源）
-├── locale/                      中英文界面语言包（zh.json / en.json）
+├── locale/                      桌面应用元数据（zh.json / en.json，含 meta.title 与 meta.description）
 ├── demo/agent-loop/             无需硬件的隔离沙箱 Agent Loop 演示与 HTML 报告生成
 ├── scripts/                     本地 CLI（serial-cli.mjs）、CI 门禁、安全扫描与性能基线脚本
 ├── specs/                       调试五工具行为定义参考
