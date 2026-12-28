@@ -251,6 +251,17 @@ function errorText(error) {
   ].filter(Boolean).join(' ');
 }
 
+function ghFailureDetails(error) {
+  const details = error instanceof ReleasePackageError && error.details && typeof error.details === 'object'
+    ? error.details
+    : {};
+  return {
+    exitStatus: Number.isInteger(details.exitStatus) ? details.exitStatus : null,
+    stderr: String(details.stderr ?? '').trim(),
+    stdout: String(details.stdout ?? '').trim(),
+  };
+}
+
 const GH_PERMISSION_ERROR_RE = /(?:HTTP(?:\/\d(?:\.\d)?)?\s*40[13]\b|\b40[13]\s+(?:Forbidden|Unauthorized)\b|permission\s+denied|permissions?\b|forbidden|unauthori[sz]ed|not authorized|access denied|authentication\s+(?:required|failed)|bad credentials|gh auth login|resource not accessible|must have (?:admin|write|read)\b)/i;
 const GH_RUN_MISSING_ERROR_RE = /(?:could not resolve to an? (?:workflow )?run|no such (?:workflow )?run|run\s+(?:\d+|#[^\s]+)\s+(?:was\s+)?not found|run\s+not\s+found|workflow run[^\n]*not found|actions\/runs\/\d+[^\n]*\b404\b|http\s*404[^\n]*\/actions\/runs\/\d+)/i;
 const GH_ARTIFACT_MISSING_ERROR_RE = /(?:no valid artifacts?\b|no artifacts? found|no artifacts? (?:named|with (?:the )?name|matching)\b|could not find artifact|artifact\b[^\n]*\b(?:not found|does not exist|missing|not available)\b)/i;
@@ -425,7 +436,11 @@ export function fetchReleasePackage({
       { cwd: root },
     );
   } catch (error) {
-    const detail = errorText(error);
+    const ghFailure = ghFailureDetails(error);
+    const isGhCommandFailure = error instanceof ReleasePackageError && error.code === 'GH_COMMAND_FAILED';
+    const detail = isGhCommandFailure && (ghFailure.stderr || ghFailure.stdout)
+      ? [ghFailure.stderr, ghFailure.stdout].filter(Boolean).join(' ')
+      : errorText(error);
     if (isMissingArtifactError(detail)) {
       fail(
         'RELEASE_JOB_ARTIFACT_MISSING',
@@ -435,14 +450,22 @@ export function fetchReleasePackage({
           attempt: run.attempt,
           artifactName,
           runUrl: run.url ?? null,
+          exitStatus: ghFailure.exitStatus,
+          stderr: ghFailure.stderr,
+          stdout: ghFailure.stdout,
           cause: error?.message ?? String(error),
         },
       );
     }
-    if (error instanceof ReleasePackageError) throw error;
-    fail('GH_RUN_DOWNLOAD_FAILED', `gh run download 失败：${detail}`, {
+    if (error instanceof ReleasePackageError && !isGhCommandFailure) throw error;
+    const exitText = ghFailure.exitStatus === null ? '' : ` (exit ${ghFailure.exitStatus})`;
+    fail('GH_RUN_DOWNLOAD_FAILED', `gh run download 失败${exitText}：${detail}`, {
       runId: run.runId,
+      attempt: run.attempt,
       artifactName,
+      exitStatus: ghFailure.exitStatus,
+      stderr: ghFailure.stderr,
+      stdout: ghFailure.stdout,
       cause: detail,
     });
   }

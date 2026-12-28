@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   RUN_LIST_FIELDS,
+  ReleasePackageError,
   artifactNameFor,
   fetchReleasePackage,
   normalizeSha,
@@ -517,7 +518,16 @@ test('构建结果 sourceHead 不匹配或校验失败都失败，非空输出�
   );
 });
 
-test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job', (t) => {
+function ghCommandFailure(detail, { exitStatus = 1, stdout = '' } = {}) {
+  return new ReleasePackageError('GH_COMMAND_FAILED', `gh run download 失败 (exit ${exitStatus})：${detail || stdout}`, {
+    args: ['run', 'download', '52228414005', '--name', 'skylight-windows-release-52228414005-1', '--dir', '/tmp/out'],
+    exitStatus,
+    stderr: detail,
+    stdout,
+  });
+}
+
+test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job（默认执行器同型异常）', (t) => {
   const artifactsMissing = [
     'no valid artifacts found to download',
     'no valid artifacts found',
@@ -536,7 +546,7 @@ test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release j
           if (args[0] === 'run' && args[1] === 'list') {
             return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
           }
-          throw new Error(`gh run download 失败 (exit 1): ${detail}`);
+          throw ghCommandFailure(detail);
         },
         runValidator: () => {
           throw new Error('validator must not run when artifact is missing');
@@ -548,6 +558,8 @@ test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release j
         assert.match(error.message, /重跑/);
         assert.equal(error.details.attempt, 2);
         assert.equal(error.details.artifactName, 'skylight-windows-release-52228414005-2');
+        assert.equal(error.details.exitStatus, 1);
+        assert.equal(error.details.stderr, detail);
         return true;
       },
       detail,
@@ -555,7 +567,7 @@ test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release j
   }
 });
 
-test('gh 权限不足、鉴权失败或 run 不存在时不误报为缺件，也不给出重跑发布 job 指引（旧红新绿）', (t) => {
+test('默认 gh 执行器同型 GH_COMMAND_FAILED 异常：权限/鉴权/run 不存在归一为 GH_RUN_DOWNLOAD_FAILED（旧红新绿）', (t) => {
   const cases = [
     { label: '私有仓库/权限不足 404', detail: 'gh: Not Found (HTTP 404)' },
     { label: 'API 403 权限不足', detail: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/yanen-bohoon/skylight/actions/runs/52228414005/artifacts)' },
@@ -575,7 +587,7 @@ test('gh 权限不足、鉴权失败或 run 不存在时不误报为缺件，也
           if (args[0] === 'run' && args[1] === 'list') {
             return JSON.stringify([runEntry(source.sha)]);
           }
-          throw new Error(`gh run download 失败 (exit 1): ${entry.detail}`);
+          throw ghCommandFailure(entry.detail);
         },
         runValidator: () => {
           throw new Error('validator must not run on gh download error');
@@ -583,6 +595,10 @@ test('gh 权限不足、鉴权失败或 run 不存在时不误报为缺件，也
       }),
       (error) => {
         assert.equal(error.code, 'GH_RUN_DOWNLOAD_FAILED', `${entry.label}：${entry.detail}`);
+        assert.equal(error.details.exitStatus, 1, entry.label);
+        assert.equal(error.details.stderr, entry.detail, entry.label);
+        assert.match(error.message, /gh run download 失败 \(exit 1\)/, entry.label);
+        assert.ok(error.message.includes(entry.detail), `${entry.label} 应保留原始诊断`);
         assert.doesNotMatch(error.message, /RELEASE_JOB_ARTIFACT_MISSING|缺少发布产物|重跑/, `${entry.label} 不应给出重跑发布 job 指引`);
         return true;
       },
