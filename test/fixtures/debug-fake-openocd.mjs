@@ -25,7 +25,9 @@
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1、
  *          FAKE_SETTLE_FAIL_MS（crash-during-settle/link-drop-settle 在 targets 后多少 ms 触发，默认 100）、
- *          FAKE_HALT_READY_FILE / FAKE_HALT_RELEASE_FILE / FAKE_HALT_BARRIER_EXTERNAL（halt-barrier 确定性屏障）。
+ *          FAKE_HALT_READY_FILE / FAKE_HALT_RELEASE_FILE / FAKE_HALT_BARRIER_EXTERNAL（halt-barrier 确定性屏障）、
+ *          FAKE_REMOVE_FAIL_ONCE_ADDRESS（指定地址的首次 rbp 失败一次）、
+ *          FAKE_DELAYED_HALT_PC（bp-hit-delayed 延迟停机时使用的 PC）。
  */
 
 import { spawn } from 'node:child_process';
@@ -39,6 +41,9 @@ const delayMs = Number(process.env.FAKE_OPENOCD_DELAY_MS ?? 0) || 0;
 const lateMs = Number(process.env.FAKE_LATE_MS ?? 500) || 500;
 const examDelayMs = Number(process.env.FAKE_EXAMINE_DELAY_MS ?? 0) || 0;
 const lateLogsMs = Number(process.env.FAKE_LATE_LOGS_MS ?? 300) || 300;
+const removeFailOnceAddress = (process.env.FAKE_REMOVE_FAIL_ONCE_ADDRESS ?? '').trim().toLowerCase();
+const delayedHaltPc = (process.env.FAKE_DELAYED_HALT_PC ?? '').trim().toLowerCase();
+let removeFailOnceUsed = false;
 const FRAME = '\x1a';
 const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
 const say = (line) => process.stderr.write(`${line}\n`);
@@ -158,7 +163,7 @@ const scheduleDelayedBpHit = () => {
   setTimeout(() => {
     delayedBpHitPending = false;
     halted = true;
-    pcValue = [...breakpoints][0];
+    pcValue = delayedHaltPc !== '' ? delayedHaltPc : [...breakpoints][0];
     say(`Info : [esp32s3.cpu0] Target halted due to breakpoint, PC=${pcValue}`);
   }, 30);
 };
@@ -541,6 +546,11 @@ async function executeCommand(inner) {
     const address = inner.slice(4).trim().toLowerCase();
     if (mode === 'remove-fail' && breakpoints.has(address)) return { ok: false, error: 'failed to remove breakpoint (fake)' };
     if (mode === 'remove-still-listed' && breakpoints.has(address)) return { ok: true, value: '' };
+    if (removeFailOnceAddress !== '' && address === removeFailOnceAddress
+      && breakpoints.has(address) && !removeFailOnceUsed) {
+      removeFailOnceUsed = true;
+      return { ok: false, error: 'failed to remove breakpoint once (fake)' };
+    }
     if (!breakpoints.delete(address)) return { ok: false, error: `Error during removal of breakpoint at address ${address}` };
     return { ok: true, value: '' };
   }

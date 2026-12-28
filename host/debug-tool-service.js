@@ -1667,6 +1667,34 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
+  /** PR-1 复审：交还清理重试期间保留同一次停机现场的临时断点归属证据。 */
+  function clearTakeoverCleanupOwnership(record) {
+    record.takeoverCleanupOwnership = null;
+  }
+
+  /**
+   * 清理前占用快照。首次 release 部分清理失败后重试仍沿用同一份归属（即使命中的
+   * 临时断点已从 active 移除）；单步/恢复/新停机现场会使旧快照失效并重新捕获。
+   */
+  function takeoverCleanupOwnershipFor(record, tempState) {
+    const stopId = record.stop?.stopId ?? null;
+    const coreState = record.lastCores?.[0]?.state ?? 'unknown';
+    const existing = record.takeoverCleanupOwnership;
+    if (existing !== null && existing !== undefined
+      && existing.stopId === stopId && existing.coreState === coreState) {
+      return existing;
+    }
+    const ownership = {
+      stopId,
+      coreState,
+      original: [...record.breakpoints.values()].map((item) => ({ ...item })),
+      temporary: [...tempState.active.values()].map((item) => ({ ...item })),
+      capturedAt: now(),
+    };
+    record.takeoverCleanupOwnership = ownership;
+    return ownership;
+  }
+
   function rememberHandoff(entry) {
     handoffArchive.set(entry.handoffId, entry);
     while (handoffArchive.size > DEBUG_LIMITS.requestCacheSize) {
@@ -1725,6 +1753,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function recordStop(record, stop, event = {}) {
+    // 新停机现场取代上一现场的清理归属证据，避免把旧断点误归给新现场。
+    clearTakeoverCleanupOwnership(record);
     record.stop = stop;
     record.stopEvents = record.stopEvents ?? [];
     record.stopEvents.push({
@@ -4347,6 +4377,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       takeoverTemporaryCreated: [],
       takeoverTemporaryRemoved: [],
       takeoverBreakpointSeq: 0,
+      takeoverCleanupOwnership: null,
       onClose: params.onClose ?? 'leave',
       lastCores: {
         0: {
@@ -5132,6 +5163,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         observe(scope, record.deviceId, 'cpu', 'unknown', { unavailableReason: 'debug-closed' });
       }
     }
+    clearTakeoverCleanupOwnership(record);
     record.closedAt = now();
     record.observedAt = now();
     record.closing = true;
@@ -6806,7 +6838,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               }),
               acquiredAt: now(),
             });
-            // 新接管重置临时断点台账；原 Agent 断点台账保持不动。
+            // 新接管重置临时断点台账与旧清理归属；原 Agent 断点台账保持不动。
+            clearTakeoverCleanupOwnership(record);
             record.takeoverTemporaryBreakpoints = new Map();
             record.takeoverTemporaryCreated = [];
             record.takeoverTemporaryRemoved = [];
@@ -6854,12 +6887,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             });
           }
           const tempState = takeoverTempStateOf(record);
-          // 清理前快照本次归属：清理会移除临时断点，但本次回读的停止原因仍须按
-          // 清理前的临时/原有断点归属解释，避免命中原因退化成 halted。
-          const ownership = {
-            original: [...record.breakpoints.values()].map((item) => ({ ...item })),
-            temporary: [...tempState.active.values()].map((item) => ({ ...item })),
-          };
+          // 清理前归属快照：同一次停机现场跨部分清理失败重试保留（即使命中的临时
+          // 断点已从 active 移除）；实际删除只处理 active 中仍 pending 的断点。
+          const ownership = takeoverCleanupOwnershipFor(record, tempState);
           // 历史 PC 只作为单列标注为旧的参考值，绝不用于本次读数或断点命中推断。
           const historicalPc = typeof record.lastPc === 'string' && record.lastPc !== ''
             ? record.lastPc
@@ -7089,6 +7119,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             observedAt: now(),
           };
           record.takeover = null;
+          clearTakeoverCleanupOwnership(record);
           record.takeoverTemporaryBreakpoints = new Map();
           record.takeoverTemporaryCreated = [];
           record.takeoverTemporaryRemoved = [];
@@ -7162,6 +7193,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               observedAt: now(),
             }));
           }
+          // 恢复运行会离开旧停机现场，旧清理归属立即失效。
+          clearTakeoverCleanupOwnership(record);
           const before = record.lastCores?.[0]?.state ?? 'unknown';
           const reply = await executeCancellable(record, {
             method: 'resume', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs,
@@ -7295,6 +7328,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         ...idempotency,
         action: DEBUG_TOOL_ACTIONS.debug_control,
         run: async () => {
+          // 单步进入新停机现场，旧清理归属立即失效（成功时 recordStop 也会清）。
+          clearTakeoverCleanupOwnership(record);
           const reply = await executeCancellable(record, {
             method: 'step',
             operationId: textOf(ctx?.operationId),
@@ -7371,6 +7406,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               details: { reason: 'temp-breakpoint-required' },
             });
           }
+          // 运行至断点会离开旧停机现场，旧清理归属立即失效（新 stop 也会清）。
+          clearTakeoverCleanupOwnership(record);
           const before = record.lastCores?.[0]?.state ?? 'unknown';
           const reply = await executeCancellable(record, {
             method: 'resume',
