@@ -350,6 +350,35 @@ test('item 117 CPU1：Unexpected OCD_ID=0 / Examination failed 不误判 CPU0、
   await h.debugTools.dispose();
 });
 
+test('item 227：open 目标附 cpu1NotStartedHint 诊断字段，CPU1 仍 failed/unknown、互斥判定与 CPU0 调试不变', async () => {
+  const h = makeHarness({ mode: 'normal', connectionLogSettleMs: 100 });
+  const opened = await h.call('debug.session', { ...OPEN_ARGS, requestId: 'open-227' });
+  assert.equal(opened.ok, true, `open 应成功: ${JSON.stringify(opened)}`);
+  assert.equal(opened.value.target.cpu1Examination, 'failed');
+  assert.equal(opened.value.target.dualCoreClaim, false);
+  assert.deepEqual(opened.value.target.cpu1NotStartedHint, {
+    reason: 'cpu1-ocd-id-zero',
+    message: '固件可能未启动 CPU1，CPU0 调试不受影响',
+  });
+  const { sessionId, generation } = opened.value.session;
+  const state = await h.call('debug.session', { action: 'state', sessionId, generation });
+  assert.equal(state.ok, true, JSON.stringify(state));
+  assert.equal(state.value.cores[1].state, 'unknown');
+  assert.equal(state.value.cores[1].reason, 'examination-failed');
+  const denied = await h.call('debug.control', {
+    action: 'halt', sessionId, generation, requestId: 'cpu1-halt-227', core: 1,
+  });
+  assert.equal(denied.ok, false);
+  assert.equal(denied.error.code, 'unsupported');
+  const captured = await h.call('debug.control', {
+    action: 'capture', sessionId, generation, requestId: 'cpu0-capture-227', core: 0,
+    include: [{ kind: 'registers', names: ['pc'] }],
+  });
+  assert.equal(captured.ok, true, `CPU0 调试不受影响: ${JSON.stringify(captured)}`);
+  assert.equal(captured.value.after, 'running');
+  await h.debugTools.dispose();
+});
+
 /* ───────────────────────── N6 回环监听 OS 级断言（离线） ───────────────────────── */
 
 test('item 117 N6：本地 127.0.0.1 监听的 OS 级 LocalAddress 断言方法（用自起 TCP socket 验证断言本身可靠）', async () => {
