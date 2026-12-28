@@ -4,7 +4,7 @@
 //! `sessions.persistent.timeline` 按轮懒加载事件 + 原始归档 NDJSON（base64）。
 //! 原始终端流在导出/渲染层转成原生 ANSI span（非整图、非审批 UI）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,8 @@ pub(crate) const ARCHIVE_PAGE_BYTES: u64 = 64 * 1024;
 const MAX_LIVE_LINES: usize = 5000;
 /// 淘汰缺口可核验行身份的有界证据容量；超出后明确累计为未核实缺口，不静默丢失。
 const MAX_TRACKED_MISSING: usize = MAX_LIVE_LINES;
+/// `archive_consumed` 消费账本条目上限；超出后按最旧消费顺序回收，避免长会话无界增长。
+const MAX_ARCHIVE_CONSUMED_ENTRIES: usize = MAX_TRACKED_MISSING;
 const ROW_HEIGHT: f32 = 30.0;
 
 /// 窄窗阈值（逻辑像素）：低于此宽度侧栏改为覆盖抽屉。
@@ -532,7 +534,9 @@ pub(crate) struct RoundState {
     /// 已加载归档行的身份计数总账（每条归档记录只计一次）；可用余量 = 总账 - `archive_consumed`。
     pub(crate) archive_pool: HashMap<LineIdentity, u64>,
     /// 已用于核销淘汰缺口的归档出现次数；归档范围重读时保留，避免同一记录重复抵扣。
+    /// 条目数由 `MAX_ARCHIVE_CONSUMED_ENTRIES` 有界约束，按入账顺序回收最旧条目。
     pub(crate) archive_consumed: HashMap<LineIdentity, u64>,
+    archive_consumed_order: VecDeque<LineIdentity>,
     pub(crate) gaps: Vec<PersistentGap>,
     pub(crate) request: Option<u64>,
     pub(crate) error: Option<String>,
@@ -1697,6 +1701,19 @@ fn apply_live_cap(live: &mut LiveRoundState) -> u64 {
     }
 }
 
+fn reclaim_archive_consumed(round: &mut RoundState) {
+    while round.archive_consumed.len() > MAX_ARCHIVE_CONSUMED_ENTRIES {
+        let Some(identity) = round.archive_consumed_order.pop_front() else {
+            let Some(identity) = round.archive_consumed.keys().next().cloned() else {
+                break;
+            };
+            round.archive_consumed.remove(&identity);
+            continue;
+        };
+        round.archive_consumed.remove(&identity);
+    }
+}
+
 /// 用已加载归档记录的身份计数净额（总账 - 已核销）一对一核销缺失项；
 /// 同一归档出现只能消费一次，重读同一归档范围也不会重复核销。
 fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundState) -> u64 {
@@ -1717,7 +1734,12 @@ fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundSt
             continue;
         }
         let take = need.min(available);
-        *round.archive_consumed.entry(key.clone()).or_insert(0) += take;
+        let value = round.archive_consumed.entry(key.clone()).or_insert(0);
+        let newly_consumed = *value == 0;
+        *value += take;
+        if newly_consumed {
+            round.archive_consumed_order.push_back(key.clone());
+        }
         let remaining = need - take;
         if remaining == 0 {
             live.missing.remove(&key);
@@ -1728,6 +1750,7 @@ fn reconcile_missing_with_archive(round: &mut RoundState, live: &mut LiveRoundSt
         live.dropped = live.dropped.saturating_sub(take);
         recovered += take;
     }
+    reclaim_archive_consumed(round);
     recovered
 }
 
@@ -6720,6 +6743,236 @@ mod tests {
         }
         let rt = render(s, 1280.0, 800.0, 1.0);
         assert!(has_text(&rt, "已淘汰 3 条"));
+    }
+
+    struct HostArchiveRecord {
+        t: f64,
+        s: String,
+        x: String,
+    }
+
+    #[derive(Default)]
+    struct HostArchiveModel {
+        records: Vec<HostArchiveRecord>,
+        ends: Vec<u64>,
+        total: u64,
+    }
+
+    impl HostArchiveModel {
+        fn push_line(&mut self, t: f64, text: &str) {
+            let record = HostArchiveRecord {
+                t,
+                s: "rx".to_string(),
+                x: text.to_string(),
+            };
+            let len = encode_raw(&[RawLine {
+                t: record.t,
+                s: &record.s,
+                x: &record.x,
+                actor: None,
+            }])
+            .1;
+            self.total += len;
+            self.ends.push(self.total);
+            self.records.push(record);
+        }
+
+        fn page(&self, offset: u64) -> (Vec<RawLine<'_>>, bool, u64) {
+            let start = self.ends.partition_point(|end| *end <= offset);
+            if start >= self.records.len() {
+                return (Vec::new(), true, offset);
+            }
+            let mut end = start;
+            let mut bytes = 0u64;
+            while end < self.records.len() {
+                let prev = if end == 0 { 0 } else { self.ends[end - 1] };
+                let len = self.ends[end] - prev;
+                if end > start && bytes + len > ARCHIVE_PAGE_BYTES {
+                    break;
+                }
+                bytes += len;
+                end += 1;
+            }
+            let lines: Vec<RawLine<'_>> = self.records[start..end]
+                .iter()
+                .map(|record| RawLine {
+                    t: record.t,
+                    s: &record.s,
+                    x: &record.x,
+                    actor: None,
+                })
+                .collect();
+            (lines, offset + bytes >= self.total, offset + bytes)
+        }
+    }
+
+    fn drain_host_timeline_pages(
+        s: &mut State,
+        rx: &Receiver<HostCommand>,
+        archive: &HostArchiveModel,
+        round_summary: &PersistentRoundSummary,
+    ) -> usize {
+        let mut pages = 0usize;
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                HostCommand::PersistentTimeline {
+                    request_id,
+                    dev_session_id,
+                    round_id,
+                    event_offset,
+                    offset_bytes,
+                    ..
+                } => {
+                    let (raw_lines, eof, next_offset) = archive.page(offset_bytes);
+                    let mut page = timeline(
+                        round_summary,
+                        Vec::new(),
+                        &raw_lines,
+                        true,
+                        "",
+                        Vec::new(),
+                        eof,
+                        1,
+                    );
+                    page.next_offset_bytes = next_offset;
+                    apply_host_event(
+                        s,
+                        HostEvent::PersistentTimeline {
+                            request_id,
+                            dev_session_id,
+                            round_id,
+                            event_offset,
+                            offset_bytes,
+                            outcome: Ok(page),
+                        },
+                    );
+                    pages += 1;
+                }
+                HostCommand::Activate(_) => {}
+                other => panic!("long-session harness: unexpected host command {other:?}"),
+            }
+        }
+        pages
+    }
+
+    struct LedgerMeasurement {
+        total_lines: usize,
+        entries: usize,
+        approx_bytes: usize,
+        pool_entries: usize,
+        raw_lines: usize,
+        dropped: u64,
+    }
+
+    fn measure_archive_consumed_ledger(total_lines: usize) -> LedgerMeasurement {
+        let now = now_epoch_ms();
+        let selected = persistent_session(
+            "ps_1", "proj-a", "serial:esp32", "ESP32-S3", "长会话账本", false,
+            "open", "online", "serial-log-1", "COM3", 1, 1, "run_1", false, 0, "",
+        );
+        let (mut s, rx) = state_with(vec![selected], "ps_1");
+        let r = round("run_1", 1, now - 60_000.0, "open", "", 0, vec![]);
+        respond_rounds(&mut s, &rx, 1, vec![r.clone()]);
+        let (request_id, dev_session_id, round_id, event_offset, offset_bytes, _) =
+            expect_timeline_command(&rx);
+        let empty = timeline(&r, Vec::new(), &[], true, "", Vec::new(), true, 1);
+        apply_host_event(
+            &mut s,
+            HostEvent::PersistentTimeline {
+                request_id,
+                dev_session_id,
+                round_id,
+                event_offset,
+                offset_bytes,
+                outcome: Ok(empty),
+            },
+        );
+        let mut archive = HostArchiveModel::default();
+        let mut emitted = 0usize;
+        let mut pages = 0usize;
+        let mut next_chunk = MAX_LIVE_LINES;
+        while emitted < total_lines {
+            let want = next_chunk.min(total_lines - emitted);
+            let mut lines = Vec::with_capacity(want);
+            for index in 0..want {
+                let line_index = emitted + index;
+                let text = format!("long-session-{line_index}\n");
+                let at = 10_000.0 + line_index as f64;
+                archive.push_line(at, &text);
+                lines.push(live_entry(line_index as u64 + 1, &text, "device", at));
+            }
+            note_live_lines(&mut s, "serial-log-1", &lines);
+            pages += drain_host_timeline_pages(&mut s, &rx, &archive, &r);
+            emitted += want;
+            next_chunk = 500;
+        }
+        let view = &s.persistent.sessions["ps_1"];
+        let round = &view.timelines["run_1"];
+        let live = &view.live_rounds["run_1"];
+        assert_eq!(live.dropped, 0, "归档已覆盖全部淘汰缺口");
+        assert_eq!(live.missing_unverified, 0);
+        let entries = round.archive_consumed.len();
+        let approx_bytes = round.archive_consumed.capacity()
+            * (std::mem::size_of::<(LineIdentity, u64)>() + 1)
+            + round
+                .archive_consumed
+                .keys()
+                .map(|key| {
+                    key.s.capacity()
+                        + key.direction.capacity()
+                        + key.actor.capacity()
+                        + key.x.capacity()
+                })
+                .sum::<usize>();
+        assert!(pages > 0);
+        LedgerMeasurement {
+            total_lines,
+            entries,
+            approx_bytes,
+            pool_entries: round.archive_pool.len(),
+            raw_lines: round.raw_lines.len(),
+            dropped: live.dropped,
+        }
+    }
+
+    #[test]
+    fn archive_consumed_ledger_is_bounded_during_long_session_output() {
+        let measurements: Vec<LedgerMeasurement> = [6_000usize, 10_000usize, 100_000usize]
+            .into_iter()
+            .map(measure_archive_consumed_ledger)
+            .collect();
+        for m in &measurements {
+            eprintln!(
+                "archive_consumed_ledger total_lines={} entries={} approx_bytes={} pool_entries={} raw_lines={} dropped={}",
+                m.total_lines, m.entries, m.approx_bytes, m.pool_entries, m.raw_lines, m.dropped
+            );
+        }
+        assert_eq!(
+            measurements[0].entries, 1_000,
+            "未达上限前仍需逐条记录已消费归档出现"
+        );
+        for m in &measurements {
+            assert!(
+                m.entries <= MAX_ARCHIVE_CONSUMED_ENTRIES,
+                "消费账本必须有界：{} 行输出后 {} 条",
+                m.total_lines,
+                m.entries
+            );
+            assert!(
+                m.approx_bytes < 4_000_000,
+                "消费账本内存必须有界：{} 行输出后约 {} 字节",
+                m.total_lines,
+                m.approx_bytes
+            );
+        }
+        assert_eq!(
+            measurements[1].entries, MAX_ARCHIVE_CONSUMED_ENTRIES,
+            "长会话到达上限后应保持有界"
+        );
+        assert_eq!(
+            measurements[2].entries, measurements[1].entries,
+            "输出量增加 10 倍时账本条目数不得继续增长"
+        );
     }
 
 }
