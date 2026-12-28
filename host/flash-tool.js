@@ -1026,9 +1026,19 @@ async function runEsptool({ processRunner, esptool, extraArgs, signal, timeoutMs
       },
     });
     if (launchPromise === null) {
-      const denied = new Error(live?.ok === true ? '驱动提交入口未在最终核验内同步调用' : 'authorization-revoked');
+      const isTakeoverBusy = live?.ok !== true && live?.code === 'device/busy'
+        && live?.reason === 'session-taken-over';
+      const denied = new Error(
+        live?.ok === true
+          ? '驱动提交入口未在最终核验内同步调用'
+          : (isTakeoverBusy ? '物理设备正处于人工调试接管状态，已拦截写入操作' : 'authorization-revoked'),
+      );
       denied.authorizationDenied = true;
+      if (isTakeoverBusy) denied.code = 'device/busy';
       denied.details = {
+        ...(isTakeoverBusy && live?.conflictDetails !== null && typeof live?.conflictDetails === 'object'
+          ? live.conflictDetails
+          : {}),
         reason: live?.ok === true ? 'final-submit-not-invoked' : (live?.reason ?? 'authorization-revoked'),
         ...(live?.stage ? { stage: live.stage } : {}),
       };
@@ -2168,8 +2178,12 @@ async function runStandaloneProbe({ args, service, processRunner, resolveEsptool
     if (error?.authorizationDenied === true) {
       const reason = error?.details?.reason ?? 'authorization-revoked';
       const stage = error?.details?.stage ?? 'probe';
-      const denied = ensureNotExecutedShape(failure('session/scope-required', error instanceof Error ? error.message : String(error), {
-        details: { reason, action: 'probe', stage },
+      const code = error?.code === 'device/busy' ? 'device/busy' : 'session/scope-required';
+      const baseDetails = error?.code === 'device/busy' && error?.details !== null && typeof error?.details === 'object'
+        ? { ...error.details, reason, action: 'probe', stage }
+        : { reason, action: 'probe', stage };
+      const denied = ensureNotExecutedShape(failure(code, error instanceof Error ? error.message : String(error), {
+        details: baseDetails,
         executed: false, exitCode: null, verification: 'skipped',
       }));
       return { ...denied, stage, retry: { auto: false } };
@@ -2908,8 +2922,12 @@ async function performFlashAction({
       const stage = typeof error?.details?.stage === 'string' && error.details.stage !== ''
         ? error.details.stage
         : stageOfAction(action);
-      const denied = ensureNotExecutedShape(failure('session/scope-required', error.message, {
-        details: { reason: error.details?.reason ?? 'authorization-revoked', action, stage },
+      const code = error?.code === 'device/busy' ? 'device/busy' : 'session/scope-required';
+      const baseDetails = error?.code === 'device/busy' && error?.details !== null && typeof error?.details === 'object'
+        ? { ...error.details, reason: error.details?.reason ?? 'authorization-revoked', action, stage }
+        : { reason: error.details?.reason ?? 'authorization-revoked', action, stage };
+      const denied = ensureNotExecutedShape(failure(code, error.message, {
+        details: baseDetails,
         executed: false, exitCode: null, verification: 'skipped',
       }));
       return { ...denied, stage, retry: { auto: false } };
@@ -3311,8 +3329,14 @@ async function runResetAction({ values, service, exec, scope, startTime, now, ti
   }
   let base;
   if (reset.denied === true) {
-    base = ensureNotExecutedShape(failure('session/scope-required', `复位未通过活体授权/目标核验（${reset.denialReason ?? 'authorization-revoked'}）`, {
-      details: { reason: reset.denialReason ?? 'authorization-revoked', action: 'reset' },
+    const deniedCode = reset.denialCode === 'device/busy' ? 'device/busy' : 'session/scope-required';
+    const deniedDetails = reset.denialCode === 'device/busy' && reset.denialDetails !== null && typeof reset.denialDetails === 'object'
+      ? { ...reset.denialDetails, reason: reset.denialReason ?? 'session-taken-over', action: 'reset' }
+      : { reason: reset.denialReason ?? 'authorization-revoked', action: 'reset' };
+    base = ensureNotExecutedShape(failure(deniedCode, deniedCode === 'device/busy'
+      ? '物理设备正处于人工调试接管状态，已拦截复位操作'
+      : `复位未通过活体授权/目标核验（${reset.denialReason ?? 'authorization-revoked'}）`, {
+      details: deniedDetails,
       executed: false,
       exitCode: null,
       verification: 'skipped',
@@ -3703,8 +3727,12 @@ function buildTool({ service, processRunner, fileSystem, resolveEsptool, now, re
       });
     } catch (error) {
       if (error?.authorizationDenied === true) {
-        const denied = ensureNotExecutedShape(failure('session/scope-required', error.message, {
-          details: { reason: error.details?.reason ?? 'authorization-revoked', action: values.action, stage: stageOfAction(values.action) },
+        const code = error?.code === 'device/busy' ? 'device/busy' : 'session/scope-required';
+        const baseDetails = error?.code === 'device/busy' && error?.details !== null && typeof error?.details === 'object'
+          ? { ...error.details, reason: error.details?.reason ?? 'authorization-revoked', action: values.action, stage: stageOfAction(values.action) }
+          : { reason: error.details?.reason ?? 'authorization-revoked', action: values.action, stage: stageOfAction(values.action) };
+        const denied = ensureNotExecutedShape(failure(code, error.message, {
+          details: baseDetails,
         }));
         return { ...denied, stage: stageOfAction(values.action), retry: { auto: false } };
       }
@@ -4172,6 +4200,10 @@ async function resetAndCaptureBootLog({
         reset.skipped = true;
         reset.denied = true;
         reset.denialReason = reason;
+        if (live?.code === 'device/busy' && reason === 'session-taken-over') {
+          reset.denialCode = 'device/busy';
+          reset.denialDetails = live.conflictDetails ?? null;
+        }
         reset.error = `hard reset denied: ${reason}`;
         reset.stage = 'reset';
         boot.aborted = true;

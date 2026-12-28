@@ -473,6 +473,7 @@ export async function execCommand({
   maxChars = undefined,
   signal = null,
   now = Date.now,
+  beforeSubmit = null,
 } = {}) {
   if (typeof session?.write !== 'function' || typeof session?.getScreenSnapshot !== 'function') {
     throw new TerminalWaitError(
@@ -546,6 +547,8 @@ export async function execCommand({
 
   let outcome;
   try {
+    // PR-1b P1：获租约后、开始发命令前同步复核设备接管状态（若被拒由 catch 立即释放租约）。
+    if (typeof beforeSubmit === 'function') beforeSubmit();
     outcome = await new Promise((resolve, reject) => {
       let settled = false;
       let unsubscribe = null;
@@ -735,8 +738,17 @@ export async function execCommand({
           kind: 'input',
           transcriptText,
           ...lease === null ? {} : { lease },
+          ...typeof beforeSubmit === 'function' ? { beforeSubmit } : {},
         }))
         .catch((error) => {
+          if (error?.code === 'device/busy' && error?.details?.reason === 'session-taken-over') {
+            if (!settled) {
+              settled = true;
+              cleanup();
+              reject(error);
+            }
+            return;
+          }
           if (error?.code === 'terminal/busy') fail('terminal/busy', errorMessage(error), { reason: error.details?.reason });
           else fail('ssh/write-failed', errorMessage(error));
         });

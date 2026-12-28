@@ -60,6 +60,7 @@ function passthrough(request) {
   for (const name of ['workspaceDevSessionId', 'targetDeviceId', 'topicSessionId']) {
     if (request[name] !== undefined) options[name] = request[name];
   }
+  if (typeof request.beforeSubmit === 'function') options.beforeSubmit = request.beforeSubmit;
   return options;
 }
 

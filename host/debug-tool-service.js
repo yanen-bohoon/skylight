@@ -75,6 +75,7 @@ import {
   MAC_PATTERN,
   WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
   WINDOWS_PNP_QUERY_DEFAULT_TIMEOUT_MS,
+  parseUsbInstanceId,
   queryWindowsPnp,
   resolveWindowsPnpQueryTimeoutMs,
   resolveWindowsProbePlan,
@@ -1508,6 +1509,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const offlinePreflightRejection = result?.ok === false && result?.executed !== true
       && (result?.error?.details?.offline === true || result?.error?.details?.deviceOffline === true);
     const admissionRejection = offlinePreflightRejection
+      || (result?.ok === false && result?.executed !== true
+        && result?.error?.code === 'busy'
+        && result?.error?.details?.reason === 'session-taken-over')
       || (result?.ok === false && result?.executed !== true
         && (result?.retryable === true || result?.error?.retryable === true)
         && result?.error?.code === 'busy'
@@ -3612,6 +3616,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   function busyPhysicalResource(conflict, keys, requesterProjectKey = undefined) {
+    // PR-1b 纵深防线：若冲突预占关联的会话正处于活跃人工接管，直接报接管冲突而非普通 resource-in-use。
+    const conflictRecord = conflict?.reservationId ? reservations.get(conflict.reservationId)?.record ?? null : null;
+    if (conflictRecord !== null && activeTakeoverOf(conflictRecord) !== null) {
+      const details = takeoverConflictDetailsForRecord(conflictRecord, requesterProjectKey);
+      return debugEnvelopeError('busy', '物理设备正处于人工调试接管状态，拒绝新开调试会话', {
+        stage: 'authorize',
+        executed: false,
+        retryable: false,
+        ...(details.crossProject ? {} : { reference: conflictRecord.session.sessionId }),
+        details,
+        next: 'wait for the human operator to return control',
+      });
+    }
     const resource = conflict?.resource ?? keys[0] ?? null;
     const portGroupConflict = typeof resource === 'string' && resource.startsWith('portGroup:');
     const reason = conflict?.scope === 'open-in-flight' ? 'open-in-flight'
@@ -4008,6 +4025,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return workspaceBinding.failure;
     }
+    // PR-1b：先于资源预占检查设备级活跃接管冲突面（同设备/探针/工作区），明确报接管冲突并脱敏跨项目信息。
+    const preOpenTakeover = debugOpenTakeoverRejection(ctx, scope, {
+      requestId: params.requestId,
+      deviceId: target.deviceId,
+      probeRef: textOf(params.probeRef),
+      workspaceDevSessionId: workspaceBinding.workspaceId,
+    });
+    if (preOpenTakeover !== null) return preOpenTakeover;
     // 启动前同步原子预占唯一资源（目标/探针/端口组）与 Host 资源预算名额：
     // 活跃与在途按唯一预占去重，同资源第二个 open（含并发）在 spawn 前拒绝。
     const initialKeys = resourceKeysOf({ deviceId: target.deviceId, probeRef: textOf(params.probeRef) });
@@ -4058,8 +4083,19 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return initialIdentityCheck.failure;
     }
-    // 枚举解析后拿到真实探针 serial/locator/portGroup，再按完整物理资源键二次核验互斥，
+    // 枚举解析后拿到真实探针 serial/locator/portGroup，先复核设备级接管冲突面，再按完整物理资源键二次核验互斥，
     // 并把这些键并入本预占（同一预占只计一次名额）。
+    const probeTakeover = debugOpenTakeoverRejection(ctx, scope, {
+      requestId: params.requestId,
+      deviceId: target.deviceId,
+      probeRef: probe.probeRef,
+      probeSerial: probe.mac,
+      probeLocator: probe.locator,
+      portGroup: probe.portGroup ?? null,
+      physicalKeys: physicalPortKeysOfProbe(rawProbe),
+      workspaceDevSessionId: workspaceBinding.workspaceId,
+    });
+    if (probeTakeover !== null) return probeTakeover;
     const fullKeys = resourceKeysOf({
       deviceId: target.deviceId, probeRef: probe.probeRef, probeSerial: probe.mac,
       probeLocator: probe.locator, portGroup: probe.portGroup ?? null,
@@ -4153,7 +4189,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
       return finalIdentityCheck.failure;
     }
-    // 新鲜枚举的完整物理资源键再次核验互斥与容量，并并入同一预占。
+    // 新鲜枚举的完整物理资源键再次核验接管冲突面、互斥与容量，并并入同一预占。
+    const finalTakeover = debugOpenTakeoverRejection(ctx, scope, {
+      requestId: params.requestId,
+      deviceId: target.deviceId,
+      probeRef: finalProbe.probeRef,
+      probeSerial: finalProbe.mac,
+      probeLocator: finalProbe.locator,
+      portGroup: finalProbe.portGroup ?? null,
+      physicalKeys: physicalPortKeysOfProbe(finalRawProbe),
+      workspaceDevSessionId: workspaceBinding.workspaceId,
+    });
+    if (finalTakeover !== null) return finalTakeover;
     const finalFullKeys = resourceKeysOf({
       deviceId: target.deviceId, probeRef: finalProbe.probeRef, probeSerial: finalProbe.mac,
       probeLocator: finalProbe.locator, portGroup: finalProbe.portGroup ?? null,
@@ -4401,6 +4448,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       probeRef: probe.probeRef,
       probeSerial: probe.mac,
       probeLocator: probe.locator,
+      physicalPortKeys: Object.freeze(physicalPortKeysOfProbe(rawProbe)),
       endpointId: registered.endpoint.endpointId,
       endpointGeneration: registered.endpoint.generation,
       // PR #9：首次连接认领的持久归属摘要，仅用于会话归属/时间线，不作授权判据。
@@ -8907,6 +8955,279 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return record?.deviceId ?? null;
   }
 
+  function extractMacFromIdentity(value) {
+    const raw = textOf(value);
+    if (raw === null) return null;
+    if (MAC_PATTERN.test(raw)) return raw.toUpperCase();
+    const prefixed = /^(?:esp32s3|usb-jtag):([0-9a-f]{2}(?::[0-9a-f]{2}){5})$/i.exec(raw);
+    if (prefixed !== null) return prefixed[1].toUpperCase();
+    const usb = parseUsbInstanceId(raw);
+    if (usb !== null && MAC_PATTERN.test(usb.suffix)) return usb.suffix.toUpperCase();
+    return null;
+  }
+
+  function addNormalizedConflictKey(keys, prefix, value) {
+    const text = textOf(value);
+    if (text === null) return;
+    keys.add(`${prefix.toLowerCase()}:${text.toUpperCase()}`);
+  }
+
+  function addPhysicalConflictKeys(keys, value) {
+    const raw = textOf(value);
+    if (raw === null) return;
+    const colon = raw.indexOf(':');
+    if (colon > 0) {
+      const prefix = raw.slice(0, colon).toLowerCase();
+      const rest = raw.slice(colon + 1);
+      if (['path', 'id', 'device', 'mac', 'proberef', 'probeserial', 'probelocator', 'portgroup'].includes(prefix)) {
+        addNormalizedConflictKey(keys, prefix, rest);
+        const mac = extractMacFromIdentity(rest);
+        if (mac !== null) addNormalizedConflictKey(keys, 'mac', mac);
+        return;
+      }
+      if (prefix === 'usb-serial') {
+        const port = canonicalPortPath(rest);
+        if (port !== null) addNormalizedConflictKey(keys, 'path', port);
+      }
+    }
+    const mac = extractMacFromIdentity(raw);
+    if (mac !== null) addNormalizedConflictKey(keys, 'mac', mac);
+  }
+
+  function takeoverPhysicalKeysOfRecord(record) {
+    const keys = new Set();
+    if (typeof record.deviceId === 'string' && record.deviceId.trim() !== '') {
+      addNormalizedConflictKey(keys, 'device', record.deviceId);
+      addPhysicalConflictKeys(keys, record.deviceId);
+    }
+    const canonicalRef = canonicalProbeRefOf(record.probeRef);
+    if (canonicalRef !== null) {
+      addNormalizedConflictKey(keys, 'proberef', canonicalRef);
+      addPhysicalConflictKeys(keys, canonicalRef);
+    }
+    if (typeof record.probeSerial === 'string' && record.probeSerial.trim() !== '') {
+      addNormalizedConflictKey(keys, 'probeserial', record.probeSerial);
+      addPhysicalConflictKeys(keys, record.probeSerial);
+    }
+    const canonicalLocator = canonicalPortPath(record.probeLocator);
+    if (canonicalLocator !== null) {
+      addNormalizedConflictKey(keys, 'probelocator', canonicalLocator);
+      if (/^COM\d+$|^\/DEV\//i.test(canonicalLocator)) addNormalizedConflictKey(keys, 'path', canonicalLocator);
+    }
+    for (const key of Array.isArray(record.physicalPortKeys) ? record.physicalPortKeys : []) {
+      addPhysicalConflictKeys(keys, key);
+    }
+    if (typeof record.deviceClaim?.stableIdentity === 'string' && record.deviceClaim.stableIdentity.trim() !== '') {
+      for (const key of physicalPortResourceKeys({ stableId: record.deviceClaim.stableIdentity })) {
+        addPhysicalConflictKeys(keys, key);
+      }
+    }
+    const reservation = reservationOfRecord(record);
+    if (reservation !== null) {
+      for (const key of reservation.keys ?? []) addPhysicalConflictKeys(keys, key);
+      for (const key of reservation.physicalLock?.keys ?? []) addPhysicalConflictKeys(keys, key);
+    }
+    return keys;
+  }
+
+  function takeoverSessionKeysOfRecord(record) {
+    const keys = new Set();
+    for (const id of [
+      record.session?.sessionId,
+      record.devSessionId,
+      record.workspaceDevSessionId,
+      record.targetWorkspaceId,
+    ]) {
+      const text = textOf(id);
+      if (text !== null) keys.add(text);
+    }
+    return keys;
+  }
+
+  function takeoverKeysOfTarget(target = {}) {
+    const physical = new Set();
+    const sessionIds = new Set();
+    const raw = isPlainObject(target) ? target : {};
+    for (const id of [raw.deviceId, raw.targetDeviceId, raw.deviceRef]) {
+      const text = textOf(id);
+      if (text !== null) {
+        addNormalizedConflictKey(physical, 'device', text);
+        addPhysicalConflictKeys(physical, text);
+      }
+    }
+    const canonicalRef = canonicalProbeRefOf(raw.probeRef);
+    if (canonicalRef !== null) {
+      addNormalizedConflictKey(physical, 'proberef', canonicalRef);
+      addPhysicalConflictKeys(physical, canonicalRef);
+    }
+    for (const serialVal of [raw.probeSerial, raw.serial, raw.serialNumber, raw.mac]) {
+      const text = textOf(serialVal);
+      if (text !== null) {
+        addNormalizedConflictKey(physical, 'probeserial', text);
+        addPhysicalConflictKeys(physical, text);
+      }
+    }
+    for (const loc of [raw.probeLocator, raw.locator]) {
+      const canonical = canonicalPortPath(loc);
+      if (canonical !== null) {
+        addNormalizedConflictKey(physical, 'probelocator', canonical);
+        if (/^COM\d+$|^\/DEV\//i.test(canonical)) addNormalizedConflictKey(physical, 'path', canonical);
+      }
+    }
+    if (typeof raw.portGroup === 'string' && raw.portGroup.trim() !== '') {
+      addNormalizedConflictKey(physical, 'portgroup', raw.portGroup);
+    }
+    for (const key of physicalPortResourceKeys({
+      path: textOf(raw.path) ?? textOf(raw.portPath),
+      stableId: textOf(raw.stableId),
+      strongStableId: textOf(raw.pnpId) ?? textOf(raw.stableId),
+      effectiveStableId: textOf(raw.serialNumber) ?? textOf(raw.mac),
+      catalogIdentity: isPlainObject(raw.catalogIdentity) ? raw.catalogIdentity : null,
+    })) {
+      addPhysicalConflictKeys(physical, key);
+    }
+    for (const pnp of [raw.pnpId, raw.parentPnpId, raw.serialInterfaceId, raw.jtagInterfaceId]) {
+      const text = textOf(pnp);
+      if (text !== null) {
+        addNormalizedConflictKey(physical, 'id', text);
+        addPhysicalConflictKeys(physical, text);
+      }
+    }
+    for (const key of Array.isArray(raw.physicalKeys) ? raw.physicalKeys : []) {
+      addPhysicalConflictKeys(physical, key);
+    }
+    for (const id of [raw.sessionId, raw.devSessionId, raw.workspaceDevSessionId]) {
+      const text = textOf(id);
+      if (text !== null) sessionIds.add(text);
+    }
+    return { physical, sessionIds };
+  }
+
+  function takeoverConflictDetailsForRecord(record, requesterProjectKey = null) {
+    const takeover = activeTakeoverOf(record);
+    const crossProject = requesterProjectKey !== null && requesterProjectKey !== record.projectKey;
+    if (crossProject) {
+      return Object.freeze({
+        reason: 'session-taken-over',
+        conflictScope: 'device',
+        crossProject: true,
+        takeover: Object.freeze({ active: true, actor: 'human' }),
+      });
+    }
+    return Object.freeze({
+      reason: 'session-taken-over',
+      conflictScope: 'device',
+      projectKey: record.projectKey,
+      deviceId: record.deviceId,
+      sessionId: record.session.sessionId,
+      generation: record.generation,
+      ...(typeof takeover?.handoffId === 'string' && takeover.handoffId !== ''
+        ? { handoffId: takeover.handoffId }
+        : {}),
+      takeover: takeoverObservationOf(record),
+    });
+  }
+
+  /**
+   * PR-1b：设备级接管冲突面查询（内部版，附 record 供审计）。
+   * 同项目（或 global）按工作区/会话 + 物理设备键匹配；跨项目仅按物理设备键匹配并脱敏。
+   */
+  function findTakeoverConflictInternal(target = {}) {
+    const raw = isPlainObject(target) ? target : {};
+    const requesterProjectKey = textOf(raw.projectKey)
+      ?? (raw.scope?.level === 'project' ? textOf(raw.scope.projectKey) : null);
+    const { physical, sessionIds } = takeoverKeysOfTarget(raw);
+    if (physical.size === 0 && sessionIds.size === 0) return null;
+
+    for (const record of sessions.values()) {
+      if (record.session?.state !== 'open') continue;
+      const takeover = activeTakeoverOf(record);
+      if (takeover === null) continue;
+      const sameProject = requesterProjectKey === null || requesterProjectKey === record.projectKey;
+
+      let matched = false;
+      if (sameProject && sessionIds.size > 0) {
+        const recordSessions = takeoverSessionKeysOfRecord(record);
+        for (const id of sessionIds) {
+          if (recordSessions.has(id)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (!matched && physical.size > 0) {
+        const recordPhysical = takeoverPhysicalKeysOfRecord(record);
+        for (const key of physical) {
+          if (recordPhysical.has(key)) {
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (!matched) continue;
+
+      const crossProject = requesterProjectKey !== null && requesterProjectKey !== record.projectKey;
+      const details = takeoverConflictDetailsForRecord(record, requesterProjectKey);
+      return {
+        active: true,
+        crossProject,
+        record,
+        ...(crossProject ? {} : {
+          projectKey: record.projectKey,
+          deviceId: record.deviceId,
+          sessionId: record.session.sessionId,
+          generation: record.generation,
+          handoffId: typeof takeover.handoffId === 'string' && takeover.handoffId !== ''
+            ? takeover.handoffId
+            : null,
+        }),
+        details,
+      };
+    }
+    return null;
+  }
+
+  /** 是否存在任意处于活跃人工接管状态的 open 调试会话（O(n) 快速短路）。 */
+  function hasActiveTakeover() {
+    for (const record of sessions.values()) {
+      if (record.session?.state === 'open' && activeTakeoverOf(record) !== null) return true;
+    }
+    return false;
+  }
+
+  /** 对外只读冲突面查询（不暴露内部 record 句柄）。 */
+  function findTakeoverConflict(target = {}) {
+    const found = findTakeoverConflictInternal(target);
+    if (found === null) return null;
+    const { record: _ignored, ...publicView } = found;
+    return Object.freeze(publicView);
+  }
+
+  function debugOpenTakeoverRejection(ctx, scope, target) {
+    const found = findTakeoverConflictInternal({
+      ...target,
+      scope,
+      projectKey: scope?.projectKey ?? null,
+    });
+    if (found === null) return null;
+    recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'blocked', 'busy', {
+      sessionId: found.crossProject ? null : found.record.session.sessionId,
+      runId: found.crossProject ? null : found.record.runId,
+      deviceId: found.crossProject ? textOf(target?.deviceId) : found.record.deviceId,
+      reason: 'session-taken-over',
+      stage: 'authorize',
+      requestId: textOf(target?.requestId),
+    });
+    return debugEnvelopeError('busy', '物理设备正处于人工调试接管状态，拒绝新开调试会话', {
+      stage: 'authorize',
+      executed: false,
+      retryable: false,
+      ...(found.crossProject ? {} : { reference: found.record.session.sessionId }),
+      details: found.details,
+      next: 'wait for the human operator to return control',
+    });
+  }
+
   /**
    * PR-B：人工接管期间拒绝 Agent 的控制类调试请求（只读查询继续）。
    * 目标会话由参数/计划/实验/追踪身份解析；接管与 sessionId+generation 绑定。
@@ -8946,12 +9267,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     });
     return debugEnvelopeError('busy', '调试会话已由人工接管，Agent 控制请求已拒绝', {
       stage: 'authorize', executed: false, retryable: false,
-      details: {
-        reason: 'session-taken-over',
-        sessionId: record.session.sessionId,
-        generation: record.generation,
-        takeover: takeoverObservationOf(record),
-      },
+      details: takeoverConflictDetailsForRecord(record, scope.projectKey),
       next: 'wait for the human operator to return control',
     });
   }
@@ -9499,6 +9815,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function activeTakeoverOf(record) {
     const takeover = record?.takeover;
     if (!isPlainObject(takeover) || takeover.active !== true) return null;
+    if (record.session?.state !== 'open') return null;
     if (takeover.sessionId !== record.session?.sessionId || takeover.generation !== record.generation) return null;
     return takeover;
   }
@@ -9860,6 +10177,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
   return Object.freeze({
     command, feedbackFor, operationsFor, listSessionObservations, shellTakeover,
+    findTakeoverConflict, hasActiveTakeover,
     setEvents, stats, dispose, deviceClaims: claimStore,
   });
 }
