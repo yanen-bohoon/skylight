@@ -52,10 +52,10 @@ const TOOL_ACTIONS = {
 /** §4.7 表 1–9 加 v3 的 serial_flash / serial_wait；所有工具显式 `project` 排第一。 */
 const TOOL_PARAMETERS = {
   serial_status: ['project', 'deviceId', 'stableId', 'stableIds', 'from', 'to', 'sinceSeq', 'sinceCursor', 'verifyEvidence', 'expectedFirmwareSha256'],
-  serial_list: ['project', 'groupByWorkspace'],
+  serial_list: ['project', 'groupByWorkspace', 'devSessionId', 'cursor', 'limit'],
   serial_open: ['project', 'port', 'baudRate', 'dataBits', 'stopBits', 'parity', 'name', 'stableId', 'workspaceDevSessionId', 'targetDeviceId'],
   serial_write: ['project', 'devSessionId', 'text'],
-  serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include'],
+  serial_read: ['project', 'devSessionId', 'cursor', 'maxBytes', 'offsetBytes', 'maxLines', 'waitMs', 'include', 'roundId', 'eventCursor', 'eventLimit'],
   serial_close: ['project', 'devSessionId'],
   ssh_open: ['project', 'host', 'port', 'username', 'profileId', 'name', 'workspaceDevSessionId', 'targetDeviceId'],
   ssh_exec: ['project', 'devSessionId', 'command', 'timeoutMs'],
@@ -337,6 +337,67 @@ test('tools: serial_read maxLines must be a positive integer and stays optional'
   }
   assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1' }), null);
   assert.equal(face.toolArgumentProblem(tool, { project: PROJECT, devSessionId: 's1', maxLines: 1 }), null);
+});
+
+test('tools: persistent sessions/rounds/timeline paging params are validated and mapped', () => {
+  const list = byName().get('serial_list');
+  const l = (extra) => face.toolArgumentProblem(list, { project: PROJECT, ...extra });
+  assert.equal(l({}), null);
+  assert.equal(l({ devSessionId: 'ps_1', cursor: 'opaque-cursor', limit: 2 }), null);
+  assert.equal(l({ devSessionId: '   ' }), 'argument devSessionId must be a non-empty string');
+  assert.equal(l({ cursor: '   ' }), 'argument cursor must be a non-empty string');
+  for (const bad of [0, 201]) {
+    assert.equal(l({ limit: bad }), 'argument limit must be an integer between 1 and 200', `limit ${bad}`);
+  }
+  for (const bad of [1.5, '2']) {
+    assert.equal(l({ limit: bad }), 'argument limit must be integer', `limit ${JSON.stringify(bad)}`);
+  }
+
+  const read = byName().get('serial_read');
+  const r = (extra) => face.toolArgumentProblem(read, { project: PROJECT, devSessionId: 'ps_1', ...extra });
+  assert.equal(r({}), null);
+  assert.equal(r({ roundId: 'run_1', eventCursor: 'opaque-cursor', eventLimit: 2, offsetBytes: 0, maxBytes: 64 }), null);
+  assert.equal(r({ roundId: '   ' }), 'argument roundId must be a non-empty string');
+  assert.equal(r({ roundId: 'run_1', eventCursor: '   ' }), 'argument eventCursor must be a non-empty string');
+  for (const bad of [0, 201]) {
+    assert.equal(
+      r({ roundId: 'run_1', eventLimit: bad }),
+      'argument eventLimit must be an integer between 1 and 200',
+      `eventLimit ${bad}`,
+    );
+  }
+  for (const bad of [1.5, '2']) {
+    assert.equal(
+      r({ roundId: 'run_1', eventLimit: bad }),
+      'argument eventLimit must be integer',
+      `eventLimit ${JSON.stringify(bad)}`,
+    );
+  }
+  assert.equal(r({ eventCursor: 'opaque' }), 'arguments eventCursor/eventLimit require roundId');
+  assert.equal(r({ eventLimit: 1 }), 'arguments eventCursor/eventLimit require roundId');
+  assert.equal(
+    r({ roundId: 'run_1', cursor: 1 }),
+    'argument roundId cannot be combined with cursor/maxLines/waitMs/include',
+  );
+  assert.equal(
+    r({ roundId: 'run_1', include: 'events' }),
+    'argument roundId cannot be combined with cursor/maxLines/waitMs/include',
+  );
+
+  const listRpc = face.rpcRequest('serial_list', {
+    project: PROJECT, devSessionId: 'ps_1', cursor: 'opaque-cursor', limit: 2,
+  });
+  assert.equal(listRpc.action, 'sessions.list');
+  assert.deepEqual(listRpc.params, {
+    projectKey: PROJECT, devSessionId: 'ps_1', cursor: 'opaque-cursor', limit: 2,
+  });
+  const readRpc = face.rpcRequest('serial_read', {
+    project: PROJECT, devSessionId: 'ps_1', roundId: 'run_1', eventCursor: 'event-cursor', eventLimit: 1,
+  });
+  assert.equal(readRpc.action, 'serial.read');
+  assert.deepEqual(readRpc.params, {
+    projectKey: PROJECT, devSessionId: 'ps_1', roundId: 'run_1', eventCursor: 'event-cursor', eventLimit: 1,
+  });
 });
 
 test('tools: serial_wait requires explicit devSessionId and validates enum/ranges', () => {
