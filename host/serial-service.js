@@ -45,6 +45,7 @@ import {
 import { originForChannel } from './session-origin.js';
 import { basename } from 'node:path';
 import {
+  CARD_OPERATION_LIMIT,
   CARD_OPERATOR_LIMIT,
   PersistentSessionError,
   PersistentSessionStore,
@@ -260,6 +261,8 @@ export class SerialLogService {
   #persistentRoundByRuntime = new Map();
   /** 硬件已关闭但持久封轮落盘失败的待恢复记录：保留映射，close 重试时只补封轮。 */
   #pendingPersistentSeals = new Map();
+  /** Debug 运行期观测来源（组合根接线）；仅用于持久卡实时状态叠加，不改变 listSessions 形状。 */
+  #debugObservationSource = null;
   /** 物理端口互斥（item195 单一实现见 host/physical-port-lock.js，跨项目/角色共享；组合根可注入同一实例）。 */
   #portLock = new PhysicalPortLock();
   /** 每个物理锁持有者当前的 token/键集合，用于重连迁移换键与确认关闭后精确释放。 */
@@ -1093,20 +1096,49 @@ export class SerialLogService {
     const runIds = Array.isArray(session.runIds) ? session.runIds : [];
     const gaps = Array.isArray(session.gaps) ? session.gaps : [];
     const roundCount = Number.isInteger(session.roundCount) ? session.roundCount : runIds.length;
-    const liveRounds = activeRounds
+    const allLiveRounds = activeRounds
       .map((round) => ({ round, row: liveById.get(round.runtimeSessionId) ?? null }))
       .filter((entry) => entry.row !== null);
+    const channelRoles = [];
+    for (const role of [
+      session.role,
+      ...(latest === null ? [] : [latest.role]),
+      ...activeRounds.map((round) => round.role),
+    ]) {
+      if (typeof role === 'string' && role !== '' && !channelRoles.includes(role)) channelRoles.push(role);
+    }
+    // 持久叠加不得让 Debug 观测改写串口/SSH 卡的运行时身份与通道类型（Rust #31 投影契约）：
+    // 含非 Debug 通道的卡只投影该通道的实时轮，Debug 仍由独立 debugSessions 观测行提供；
+    // 纯 Debug 持久卡才投影 Debug 轮并补齐其特征字段。
+    const hasNonDebugChannel = session.role !== CHANNEL_ROLE.DEBUG
+      || (latest !== null && latest.role !== CHANNEL_ROLE.DEBUG)
+      || activeRounds.some((round) => round.role !== CHANNEL_ROLE.DEBUG);
+    const liveRounds = hasNonDebugChannel
+      ? allLiveRounds.filter(({ round }) => round.role !== CHANNEL_ROLE.DEBUG)
+      : allLiveRounds;
     const latestLive = liveRounds.length > 0 ? liveRounds[liveRounds.length - 1] : null;
     const latestActive = activeRounds.length > 0 ? activeRounds[activeRounds.length - 1] : null;
-    const primaryRound = latestLive?.round ?? latestActive ?? latest;
+    const nonDebugActive = [...activeRounds].reverse().find((round) => round.role !== CHANNEL_ROLE.DEBUG) ?? null;
+    const nonDebugLatest = latest !== null && latest.role !== CHANNEL_ROLE.DEBUG ? latest : null;
+    const primaryRound = latestLive?.round
+      ?? (hasNonDebugChannel ? (nonDebugActive ?? nonDebugLatest ?? null) : (latestActive ?? latest));
+    const primaryRole = primaryRound?.role
+      ?? (hasNonDebugChannel && session.role === CHANNEL_ROLE.DEBUG
+        ? (channelRoles.find((role) => role !== CHANNEL_ROLE.DEBUG) ?? session.role)
+        : session.role);
     const live = latestLive !== null;
     const liveRow = latestLive?.row ?? null;
-    const state = live ? liveRow.state : (latest?.state === 'interrupted' ? 'interrupted' : 'closed');
+    const stateSource = primaryRound ?? latest;
+    const state = live ? liveRow.state : (stateSource?.state === 'interrupted' ? 'interrupted' : 'closed');
     const presence = live ? liveRow.presence : 'offline';
     const display = { ...(session.display ?? {}), ...(primaryRound?.display ?? {}) };
     if (liveRow !== null) {
-      if (session.role === CHANNEL_ROLE.SSH) {
+      if (primaryRole === CHANNEL_ROLE.SSH) {
         for (const key of ['host', 'user', 'port', 'label']) {
+          if (liveRow[key] !== undefined) display[key] = liveRow[key];
+        }
+      } else if (primaryRole === CHANNEL_ROLE.DEBUG) {
+        for (const key of ['deviceId', 'probeRef']) {
           if (liveRow[key] !== undefined) display[key] = liveRow[key];
         }
       } else {
@@ -1115,7 +1147,8 @@ export class SerialLogService {
         }
       }
     }
-    const isSsh = session.role === CHANNEL_ROLE.SSH;
+    const isSsh = primaryRole === CHANNEL_ROLE.SSH;
+    const isDebug = primaryRole === CHANNEL_ROLE.DEBUG;
     const name = session.isDefault === true
       ? (liveRow?.name ?? display.name ?? session.name ?? '默认会话')
       : (session.topicName ?? session.name ?? '未命名主题');
@@ -1124,7 +1157,10 @@ export class SerialLogService {
       : session.objectTopicCount;
     const objectName = isSsh
       ? (display.label ?? (display.user && display.host ? `${display.user}@${display.host}` : (display.host ?? session.name ?? 'SSH 对象')))
-      : (display.name ?? display.path ?? session.name ?? '串口对象');
+      : (isDebug
+        ? (display.deviceId ?? session.targetDeviceId ?? display.name ?? session.name ?? '调试对象')
+        : (display.name ?? display.path ?? session.name ?? '串口对象'));
+    const operations = Array.isArray(session.operations) ? session.operations : [];
     return {
       devSessionId: session.devSessionId,
       projectKey: session.projectKey,
@@ -1137,8 +1173,11 @@ export class SerialLogService {
       topicId: session.topicId,
       topicName: session.isDefault === true ? null : session.topicName,
       isDefault: session.isDefault === true,
-      sessionType: session.role,
-      role: session.role,
+      sessionType: primaryRole,
+      role: primaryRole,
+      channelRoles,
+      roles: [...channelRoles],
+      latestRole: primaryRound?.role ?? primaryRole,
       identityKind: session.identityKind,
       identityTrusted: session.identityTrusted === true,
       targetDeviceId: liveRow?.targetDeviceId ?? session.targetDeviceId ?? null,
@@ -1150,6 +1189,7 @@ export class SerialLogService {
       interfacePresence: live ? (liveRow.interfacePresence ?? presence) : 'offline',
       live,
       connected: live ? liveRow.state === 'open' && liveRow.presence === 'online' : false,
+      channelId: primaryRound?.channelId ?? null,
       liveSessionId: latestLive?.round.runtimeSessionId ?? null,
       liveSessionIds: liveRounds.map(({ round }) => round.runtimeSessionId),
       liveRoundId: latestLive?.round.roundId ?? null,
@@ -1161,7 +1201,7 @@ export class SerialLogService {
       runIds,
       runIdsTruncated: session.runIdsTruncated === true,
       generation: liveRow?.generation ?? latestActive?.generation ?? latest?.generation ?? 0,
-      interrupted: latest?.state === 'interrupted',
+      interrupted: stateSource?.state === 'interrupted',
       closeReason: latest?.closeReason ?? null,
       createdAt: session.createdAt,
       updatedAt: session.updatedAt,
@@ -1180,20 +1220,100 @@ export class SerialLogService {
       gapCount: Number.isInteger(session.gapCount) ? session.gapCount : gaps.length,
       gaps,
       gapsTruncated: session.gapsTruncated === true,
-      path: isSsh ? null : (display.path ?? null),
-      baudRate: isSsh ? null : (display.baudRate ?? null),
-      stableId: isSsh ? null : (display.stableId ?? null),
+      operationCount: Number.isInteger(session.operationCount) ? session.operationCount : operations.length,
+      operations,
+      operationsTruncated: session.operationsTruncated === true,
+      latestOperation: session.latestOperation ?? (operations.length > 0 ? operations[operations.length - 1] : null),
+      path: isSsh || isDebug ? null : (display.path ?? null),
+      baudRate: isSsh || isDebug ? null : (display.baudRate ?? null),
+      stableId: isSsh || isDebug ? null : (display.stableId ?? null),
       host: isSsh ? (display.host ?? null) : null,
       user: isSsh ? (display.user ?? null) : null,
       port: isSsh ? (display.port ?? null) : null,
       label: isSsh ? (display.label ?? null) : null,
+      ...isDebug ? {
+        deviceId: display.deviceId ?? session.targetDeviceId ?? null,
+        probeRef: display.probeRef ?? null,
+        // Rust host_source.rs parse_persistent_session/debug_info 读取的 Debug 投影字段；
+        // 保持与 debugSessions 行同形，避免纯 Debug 持久卡把 Some(DebugSessionInfo) 丢成 None。
+        sessionId: primaryRound?.runtimeSessionId ?? latest?.runtimeSessionId ?? null,
+        deviceRef: display.deviceId ?? liveRow?.deviceRef ?? session.targetDeviceId ?? null,
+        ...(liveRow === null ? {} : {
+          cpu: liveRow.cpu ?? null,
+          cpuHalted: liveRow.cpuHalted === true,
+          link: liveRow.link ?? null,
+          occupancy: liveRow.occupancy ?? 'unknown',
+          agent: liveRow.agent ?? null,
+          owner: liveRow.owner ?? null,
+        }),
+      } : {},
     };
+  }
+
+  setDebugObservationSource(source) {
+    if (source === null || source === undefined) {
+      this.#debugObservationSource = null;
+      return;
+    }
+    if (typeof source !== 'function' && typeof source?.listSessionObservations !== 'function') {
+      throw new TypeError('debugObservationSource must be a function or provide listSessionObservations()');
+    }
+    this.#debugObservationSource = source;
   }
 
   #liveRowsById(scope) {
     const rows = new Map();
     for (const row of this.listSessions({ scope })) {
       if (typeof row?.id === 'string') rows.set(row.id, row);
+    }
+    const source = this.#debugObservationSource;
+    if (source !== null) {
+      let observations = [];
+      try {
+        observations = typeof source === 'function'
+          ? source({ scope })
+          : source.listSessionObservations({ scope });
+      } catch {
+        observations = [];
+      }
+      for (const observation of Array.isArray(observations) ? observations : []) {
+        if (observation === null || typeof observation !== 'object'
+          || typeof observation.sessionId !== 'string' || observation.sessionId === '') continue;
+        if (observation.projectKey !== undefined && observation.projectKey !== null && scope?.level === 'project'
+          && observation.projectKey !== scope.projectKey) continue;
+        const linkState = observation.link?.state ?? 'unknown';
+        const presence = observation.state === 'open'
+          ? (linkState === 'offline' ? 'offline' : 'online')
+          : (observation.state === 'closed' ? 'offline' : 'unknown');
+        rows.set(observation.sessionId, {
+          id: observation.sessionId,
+          sessionId: observation.sessionId,
+          devSessionId: observation.devSessionId ?? observation.sessionId,
+          channelId: observation.channelId ?? `${observation.sessionId}:debug`,
+          source: 'debug',
+          sessionType: 'debug',
+          projectKey: observation.projectKey ?? null,
+          name: observation.deviceRef ?? observation.sessionId,
+          state: observation.state,
+          presence,
+          reachability: linkState,
+          interfacePresence: linkState,
+          generation: observation.generation,
+          targetDeviceId: observation.deviceRef ?? null,
+          executionHostId: null,
+          deviceId: observation.deviceRef ?? null,
+          deviceRef: observation.deviceRef ?? null,
+          probeRef: observation.probeRef ?? null,
+          cpu: observation.cpu ?? null,
+          cpuHalted: observation.cpuHalted === true,
+          link: observation.link ?? null,
+          occupancy: observation.occupancy ?? 'unknown',
+          agent: observation.agent ?? null,
+          owner: observation.owner ?? null,
+          openedAt: observation.openedAt ?? null,
+          observedAt: observation.observedAt ?? null,
+        });
+      }
     }
     return rows;
   }
@@ -1211,6 +1331,70 @@ export class SerialLogService {
     const session = this.#persistent.getSummary(devSessionId, { scope: resolved });
     if (session === null) return null;
     return this.#buildPersistentCard(session, this.#liveRowsById(resolved));
+  }
+
+  /** 按运行期会话查其固定归属的持久会话（跨通道接线用；仅同项目可见调用方自行校验）。 */
+  persistentSessionForRuntime(runtimeSessionId, { scope = GLOBAL_SCOPE } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof runtimeSessionId !== 'string' || runtimeSessionId === '') return null;
+    const mapping = this.#persistentRoundByRuntime.get(runtimeSessionId);
+    if (mapping === undefined) return null;
+    const summary = this.#persistent.getSummary(mapping.devSessionId, { scope: resolved });
+    if (summary === null) return null;
+    return {
+      ...summary,
+      runtimeSessionId,
+      runtimeRoundId: mapping.roundId,
+    };
+  }
+
+  /** 独立操作（烧录等）挂到该运行期连接所属持久会话：不新开轮次，不依赖事件内容去重。 */
+  recordPersistentOperation({
+    runtimeSessionId = null,
+    devSessionId = null,
+    roundId = null,
+    kind,
+    role = 'flash',
+    operationId = null,
+    state = 'succeeded',
+    at = undefined,
+    operator = null,
+    detail = null,
+    evidenceRefs = [],
+    channelId = null,
+  } = {}) {
+    const mapping = typeof runtimeSessionId === 'string' && runtimeSessionId !== ''
+      ? this.#persistentRoundByRuntime.get(runtimeSessionId)
+      : undefined;
+    const resolvedSessionId = typeof devSessionId === 'string' && devSessionId !== ''
+      ? devSessionId
+      : (mapping?.devSessionId ?? null);
+    if (resolvedSessionId === null) return { ok: false, reason: 'not-found' };
+    return this.#persistent.recordOperation({
+      devSessionId: resolvedSessionId,
+      roundId: typeof roundId === 'string' && roundId !== '' ? roundId : (mapping?.roundId ?? null),
+      runtimeSessionId,
+      kind,
+      role,
+      operationId,
+      state,
+      at: Number.isFinite(at) ? at : this.#now(),
+      operator,
+      detail,
+      evidenceRefs,
+      channelId,
+    });
+  }
+
+  /** 独立操作分页读取（最新在前）。 */
+  listPersistentSessionOperations(devSessionId, { scope, roundId = null, offset = 0, limit = 20 } = {}) {
+    const resolved = requireScope(scope);
+    return this.#persistent.listOperations(devSessionId, {
+      scope: resolved,
+      roundId,
+      offset,
+      limit,
+    });
   }
 
   #objectTopicCounts(sessions) {
@@ -1248,6 +1432,10 @@ export class SerialLogService {
     if (context === null) return null;
     const { session } = context;
     let round = context.round;
+    const roundOperations = typeof this.#persistent.getOperationsForRound === 'function'
+      ? this.#persistent.getOperationsForRound(devSessionId, roundId, { scope: resolved, limit: CARD_OPERATION_LIMIT })
+      : null;
+    const operationItems = roundOperations === null ? [] : roundOperations.operations;
 
     let archive;
     if (round.archive === null) {
@@ -1340,13 +1528,16 @@ export class SerialLogService {
       devSessionId: session.devSessionId,
       projectKey: session.projectKey,
       topicId: session.topicId,
-      round: persistentRoundSummary(round),
+      round: persistentRoundSummary(round, roundOperations === null ? 0 : roundOperations.total),
       events: {
         total: round.events.length,
         offset: eventOffset,
         limit: eventLimit,
         items,
       },
+      operations: operationItems,
+      operationsTruncated: roundOperations === null ? false : roundOperations.truncated === true,
+      operationCount: roundOperations === null ? 0 : roundOperations.total,
       archive,
     };
   }
