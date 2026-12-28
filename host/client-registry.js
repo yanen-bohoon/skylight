@@ -133,6 +133,7 @@ export class ClientRegistry {
   #timingSafeEqual;
   #now;
   #idleTtlMs;
+  #lastSweepNow = null;
 
   /**
    * @param {{ rootToken?: string, timingSafeEqual?: Function, now?: () => number, idleTtlMs?: number }} [options]
@@ -246,13 +247,18 @@ export class ClientRegistry {
   #sweepIdle() {
     if (this.#byToken.size === 0 || !Number.isFinite(this.#idleTtlMs)) return 0;
     const now = this.#now();
-    const removedClientIds = [];
-    for (const [token, entry] of [...this.#byToken.entries()]) {
+    // 同一时刻的请求入口/scopeOf/register 共用一次清扫结果，避免重复遍历全表；
+    // 租约 > 0 且 lastUsedAt 只会由本时钟写入，同一 now 不可能有新的到期令牌。
+    if (this.#lastSweepNow === now) return 0;
+    this.#lastSweepNow = now;
+    let removedClientIds = null;
+    // Map 规范允许迭代中删除当前条目：不展开整表数组，避免每请求 O(n) 复制。
+    for (const [token, entry] of this.#byToken) {
       if (now - entry.lastUsedAt < this.#idleTtlMs) continue;
       this.#byToken.delete(token);
-      removedClientIds.push(entry.clientId);
+      (removedClientIds ??= []).push(entry.clientId);
     }
-    if (removedClientIds.length === 0) return 0;
+    if (removedClientIds === null) return 0;
     notifyClientRevoked(this, removedClientIds);
     return removedClientIds.length;
   }
