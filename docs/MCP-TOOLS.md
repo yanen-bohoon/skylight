@@ -301,11 +301,14 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 
 - **持久会话/主题分页**：不带 `devSessionId` 时在原有 `sessions` 之外仍返回 `persistentSessions` 卡列表；
   给出 `cursor` 或 `limit` 时按稳定快照游标分页，响应额外带 `total`/`persistentTotal`、`limit`、
-  `nextCursor`、`hasMore`，`persistentSessions` 为当前页。翻页期间新建的会话不会让旧游标重复或跳过旧项。
-  游标绑定项目作用域；跨项目或伪造游标返回 `session/validation-failed`。
+  `nextCursor`、`hasMore`，`persistentSessions` 为当前页。翻页期间新建的会话不会让旧游标重复或跳过旧项；
+  旧游标的 `total`/`persistentTotal` 只统计该游标快照上界内的会话，新增会话需重新从头页查询才计入。
+  游标由服务端签名并绑定 kind、项目作用域与快照边界；改写字段、跨项目或伪造游标返回
+  `session/validation-failed`。
 - **持久轮次分页**：给出 `devSessionId` 时返回 Host 同形的
   `{devSessionId,projectKey,topicId,topicName,isDefault,total,offset,limit,rounds,nextCursor,hasMore}`，
   只含轮次摘要（不内联事件/归档）；翻页期间追加的新轮次不会插入旧游标的后续页。
+  游标绑定项目、会话与真实轮次边界，改写/错绑返回 `session/validation-failed`。
   `devSessionId` 不能与 `groupByWorkspace` 同用。
 
 **返回**
@@ -452,8 +455,10 @@ serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n"
                "bytes": "<base64>", "eof": false, "badLines": 0, "nextOffsetBytes": 8192, "gaps": [] } }
 ```
 
-- 只返回该轮摘要与当前事件页/归档页；完整历史按 `roundId` 逐轮懒加载。`eventCursor` 翻页期间追加事件
-  不会让旧游标重复或跳页；跨轮/伪造游标返回 `session/validation-failed`。
+- 只返回该轮摘要与当前事件页/归档页；完整历史按 `roundId` 逐轮懒加载。`eventCursor` 由服务端签名并绑定
+  kind、项目、会话、轮次与真实事件偏移；翻页期间追加事件不会让旧游标重复或跳页，等待归档读取期间追加的
+  事件与封轮也计入同一最新快照。合法 JSON 改写、越界/任意改写偏移、错绑会话/轮次/项目均返回
+  `session/validation-failed`。
 - `roundId` 与活跃行模式的 `cursor`/`maxLines`/`waitMs`/`include` 互斥；`offsetBytes`/`maxBytes` 仍用于
   该轮归档分页，归档被裁剪只记 `archive.gaps` 不删轮次摘要。
 

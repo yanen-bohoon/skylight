@@ -18,7 +18,7 @@
  * L3：只 import L0–L3（project-scope / port-catalog）与 Node 标准库。
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
@@ -276,17 +276,37 @@ export class PersistentSessionError extends Error {
 }
 
 const PAGINATION_CURSOR_VERSION = 1;
+const PAGINATION_CURSOR_SIGNATURE_FIELD = 'sig';
+const PAGINATION_CURSOR_KEY_BYTES = 32;
+const PAGINATION_CURSOR_SERVER_KEY = randomBytes(PAGINATION_CURSOR_KEY_BYTES);
+const PAGINATION_CURSOR_LEGACY_KEY = randomBytes(PAGINATION_CURSOR_KEY_BYTES);
 
-/**
- * 持久会话分页游标：不透明 base64url(JSON)，只由查询返回、原样回传。
- * 会话/主题页用 `(createdAt, devSessionId)` 键集游标；轮次页用 session 内稳定边界轮 id；
- * 时间线事件页用已返回事件偏移。新增数据只追加在尾部/头部时旧游标不重不漏。
- */
-export function encodePersistentCursor(payload) {
-  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+function canonicalCursorValue(value) {
+  if (Array.isArray(value)) return `[${value.map(canonicalCursorValue).join(',')}]`;
+  if (value !== null && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalCursorValue(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
 }
 
-export function decodePersistentCursor(cursor, kind) {
+function cursorSignatureOf(payload, key) {
+  return createHmac('sha256', key)
+    .update(canonicalCursorValue(payload), 'utf8')
+    .digest('base64url');
+}
+
+function encodePersistentCursorWithKey(payload, key) {
+  const body = { ...payload };
+  delete body[PAGINATION_CURSOR_SIGNATURE_FIELD];
+  const signed = {
+    ...body,
+    [PAGINATION_CURSOR_SIGNATURE_FIELD]: cursorSignatureOf(body, key),
+  };
+  return Buffer.from(JSON.stringify(signed), 'utf8').toString('base64url');
+}
+
+function decodePersistentCursorWithKey(cursor, kind, key) {
   const invalid = () => new PersistentSessionError('session/validation-failed', '分页游标无效');
   if (typeof cursor !== 'string' || cursor === '' || cursor.length > 4096) throw invalid();
   let parsed;
@@ -295,11 +315,44 @@ export function decodePersistentCursor(cursor, kind) {
   } catch {
     throw invalid();
   }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)
-    || parsed.v !== PAGINATION_CURSOR_VERSION || parsed.k !== kind) {
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw invalid();
+  const signature = parsed[PAGINATION_CURSOR_SIGNATURE_FIELD];
+  if (typeof signature !== 'string' || signature === '') throw invalid();
+  const { [PAGINATION_CURSOR_SIGNATURE_FIELD]: _ignored, ...payload } = parsed;
+  const expected = Buffer.from(cursorSignatureOf(payload, key), 'base64url');
+  let actual;
+  try {
+    actual = Buffer.from(signature, 'base64url');
+  } catch {
     throw invalid();
   }
-  return parsed;
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw invalid();
+  if (payload.v !== PAGINATION_CURSOR_VERSION || payload.k !== kind) throw invalid();
+  return payload;
+}
+
+/**
+ * 持久会话分页游标：不透明 base64url(JSON + 服务端 HMAC 签名)，只由查询返回、原样回传。
+ * 会话/主题页用 `(createdAt, devSessionId)` 键集游标；轮次页用 session 内稳定边界轮 id；
+ * 时间线事件页用已返回事件偏移。签名绑定 kind、项目、会话、轮次与快照边界，
+ * 任何字段改写、越界或跨绑定复用都按 `session/validation-failed` 拒绝。
+ * Store 签发/校验使用进程级服务端密钥；导出的 encode 只保留兼容调用形状（使用独立密钥，
+ * 不能签发 Store 会接受的游标），decode 同时接受服务端与兼容格式，避免外部代码伪造有效游标。
+ */
+export function encodePersistentCursor(payload) {
+  return encodePersistentCursorWithKey(payload, PAGINATION_CURSOR_LEGACY_KEY);
+}
+
+export function decodePersistentCursor(cursor, kind) {
+  try {
+    return decodePersistentCursorWithKey(cursor, kind, PAGINATION_CURSOR_SERVER_KEY);
+  } catch (error) {
+    try {
+      return decodePersistentCursorWithKey(cursor, kind, PAGINATION_CURSOR_LEGACY_KEY);
+    } catch {
+      throw error;
+    }
+  }
 }
 
 /**
@@ -1065,6 +1118,14 @@ export class PersistentSessionStore {
     return this.#filePath;
   }
 
+  encodePaginationCursor(payload) {
+    return encodePersistentCursorWithKey(payload, PAGINATION_CURSOR_SERVER_KEY);
+  }
+
+  decodePaginationCursor(cursor, kind) {
+    return decodePersistentCursorWithKey(cursor, kind, PAGINATION_CURSOR_SERVER_KEY);
+  }
+
   /** 降级状态（供上层感知）：null 表示可读写；非 null 时原件已被保留且所有写入被拒绝。 */
   get degraded() {
     return this.#degraded;
@@ -1268,7 +1329,7 @@ export class PersistentSessionStore {
     let after = null;
     let upper = null;
     if (cursor !== null && cursor !== undefined) {
-      const decoded = decodePersistentCursor(cursor, 'sessions');
+      const decoded = this.decodePaginationCursor(cursor, 'sessions');
       if (decoded.p !== projectKey || !Number.isFinite(decoded.a)
         || typeof decoded.d !== 'string' || decoded.d === ''
         || !Number.isFinite(decoded.ua) || typeof decoded.ud !== 'string' || decoded.ud === '') {
@@ -1283,14 +1344,23 @@ export class PersistentSessionStore {
         || left.devSessionId.localeCompare(right.devSessionId));
     const compareKeys = (left, right) => (left.createdAt - right.createdAt)
       || left.devSessionId.localeCompare(right.devSessionId);
+    if (after !== null && upper !== null) {
+      const boundaryExists = (boundary) => all.some((session) => session.createdAt === boundary.createdAt
+        && session.devSessionId === boundary.devSessionId);
+      if (!boundaryExists(after) || !boundaryExists(upper) || compareKeys(after, upper) > 0) {
+        throw new PersistentSessionError('session/validation-failed', '分页游标无效');
+      }
+    }
     if (upper === null && all.length > 0) upper = all.at(-1);
-    const eligible = all.filter((session) => (after === null || compareKeys(session, after) > 0)
-      && (upper === null || compareKeys(session, upper) <= 0));
+    const snapshotSessions = upper === null
+      ? all
+      : all.filter((session) => compareKeys(session, upper) <= 0);
+    const eligible = snapshotSessions.filter((session) => after === null || compareKeys(session, after) > 0);
     const pageSessions = eligible.slice(0, limit);
     const last = pageSessions.at(-1);
     const hasMore = eligible.length > limit;
     const nextCursor = hasMore && last !== undefined && upper !== null
-      ? encodePersistentCursor({
+      ? this.encodePaginationCursor({
         v: PAGINATION_CURSOR_VERSION,
         k: 'sessions',
         p: projectKey,
@@ -1301,7 +1371,7 @@ export class PersistentSessionStore {
       })
       : null;
     return {
-      total: all.length,
+      total: snapshotSessions.length,
       limit,
       items: pageSessions.map((session) => this.#summary(session)),
       nextCursor,
@@ -1341,18 +1411,16 @@ export class PersistentSessionStore {
       if (offset !== 0) {
         throw new PersistentSessionError('session/validation-failed', '分页游标不能与 offset 同时使用');
       }
-      const decoded = decodePersistentCursor(cursor, 'rounds');
-      if (decoded.d !== devSessionId || !Number.isInteger(decoded.i)
-        || decoded.i < 0 || decoded.i >= total
+      const decoded = this.decodePaginationCursor(cursor, 'rounds');
+      if (decoded.d !== devSessionId || decoded.p !== session.projectKey
+        || !Number.isInteger(decoded.i) || decoded.i < 0 || decoded.i >= total
         || typeof decoded.r !== 'string' || decoded.r === '') {
         throw new PersistentSessionError('session/validation-failed', '分页游标无效');
       }
-      start = decoded.i;
-      if (session.rounds[start]?.roundId !== decoded.r) {
-        const found = session.rounds.findIndex((round) => round.roundId === decoded.r);
-        if (found < 0) throw new PersistentSessionError('session/validation-failed', '分页游标无效');
-        start = found;
+      if (session.rounds[decoded.i]?.roundId !== decoded.r) {
+        throw new PersistentSessionError('session/validation-failed', '分页游标无效');
       }
+      start = decoded.i;
     } else {
       start = total === 0 ? -1 : Math.max(0, total - 1 - offset);
     }
@@ -1364,9 +1432,10 @@ export class PersistentSessionStore {
     }
     const hasMore = index >= 0;
     const nextCursor = hasMore
-      ? encodePersistentCursor({
+      ? this.encodePaginationCursor({
         v: PAGINATION_CURSOR_VERSION,
         k: 'rounds',
+        p: session.projectKey,
         d: session.devSessionId,
         i: index,
         r: session.rounds[index]?.roundId ?? null,
@@ -1379,7 +1448,7 @@ export class PersistentSessionStore {
       devSessionId: session.devSessionId,
       projectKey: session.projectKey,
       topicId: session.topicId,
-      topicName: session.isDefault === true ? null : session.topicName,
+      topicName: session.topicName ?? null,
       isDefault: session.isDefault === true,
       total,
       offset: effectiveOffset,
@@ -2451,7 +2520,7 @@ export class PersistentSessionStore {
       projectKey: session.projectKey,
       objectKey: session.objectKey,
       topicId: session.topicId,
-      topicName: session.isDefault === true ? null : (session.topicName ?? null),
+      topicName: session.topicName ?? null,
       isDefault: session.isDefault === true,
       identityKind: session.identityKind,
       identityTrusted: session.identityTrusted !== false,
@@ -2475,7 +2544,7 @@ export class PersistentSessionStore {
       projectKey: meta.projectKey,
       objectKey: meta.objectKey,
       topicId: meta.topicId,
-      topicName: isDefault ? null : (meta.topicName ?? null),
+      topicName: meta.topicName ?? null,
       isDefault,
       identityKind: meta.identityKind,
       identityTrusted: meta.identityTrusted !== false,
@@ -3102,19 +3171,22 @@ export class PersistentSessionStore {
           ? raw.topicId
           : (isDefault ? 'default' : `legacy:${raw.devSessionId}`);
         topicName = isDefault
-          ? null
+          ? (typeof raw.topicName === 'string' && raw.topicName !== '' ? raw.topicName : null)
           : (typeof raw.topicName === 'string' ? raw.topicName : (raw.name ?? null));
         if (!hasTopicFields) changed = true;
       } else if (hasExplicitTopicId) {
         // 旧数据若已显式写出 topicId/topicName（未带 isDefault），必须原样保留身份映射：
         // 不擅自改 default、不把它并进默认会话，也不清空原主题名。
+        // 其中显式 topicId:"default" 的旧默认主题名是用户数据，同样保留而非写空。
         isDefault = raw.topicId === 'default';
         topicId = raw.topicId;
+        const explicitTopicName = typeof raw.topicName === 'string' && raw.topicName !== ''
+          ? raw.topicName
+          : null;
         topicName = isDefault
-          ? null
-          : (typeof raw.topicName === 'string' && raw.topicName !== ''
-            ? raw.topicName
-            : (typeof raw.name === 'string' && raw.name !== '' ? raw.name : null));
+          ? explicitTopicName
+          : (explicitTopicName
+            ?? (typeof raw.name === 'string' && raw.name !== '' ? raw.name : null));
         changed = true;
       } else {
         isDefault = !defaultObjects.has(objectIdKey);
@@ -3166,7 +3238,7 @@ export class PersistentSessionStore {
         projectKey,
         objectKey,
         topicId,
-        topicName: isDefault ? null : topicName,
+        topicName,
         isDefault,
         identityKind: hasIdentityKind
           ? raw.identityKind

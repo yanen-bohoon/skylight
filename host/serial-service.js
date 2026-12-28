@@ -1173,7 +1173,7 @@ export class SerialLogService {
         ? resolvedObjectTopicCount
         : 1,
       topicId: session.topicId,
-      topicName: session.isDefault === true ? null : session.topicName,
+      topicName: session.topicName ?? null,
       isDefault: session.isDefault === true,
       sessionType: primaryRole,
       role: primaryRole,
@@ -1447,29 +1447,33 @@ export class SerialLogService {
       throw new TypeError('eventLimit must be an integer between 1 and 200');
     }
     if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
+    const encodeCursor = typeof this.#persistent.encodePaginationCursor === 'function'
+      ? (payload) => this.#persistent.encodePaginationCursor(payload)
+      : encodePersistentCursor;
+    const decodeCursor = typeof this.#persistent.decodePaginationCursor === 'function'
+      ? (cursor, kind) => this.#persistent.decodePaginationCursor(cursor, kind)
+      : decodePersistentCursor;
     let resolvedEventOffset = eventOffset;
+    let eventCursorPayload = null;
     if (eventCursor !== null && eventCursor !== undefined) {
       if (eventOffset !== 0) {
         throw new PersistentSessionError('session/validation-failed', '分页游标不能与 eventOffset 同时使用');
       }
-      const decoded = decodePersistentCursor(eventCursor, 'events');
+      const decoded = decodeCursor(eventCursor, 'events');
       if (decoded.d !== devSessionId || decoded.r !== roundId
         || !Number.isInteger(decoded.o) || decoded.o < 0) {
         throw new PersistentSessionError('session/validation-failed', '分页游标无效');
       }
       resolvedEventOffset = decoded.o;
+      eventCursorPayload = decoded;
     }
     const context = this.#persistent.getRoundContext(devSessionId, roundId, { scope: resolved });
     if (context === null) return null;
-    const { session } = context;
-    let round = context.round;
-    const roundOperations = typeof this.#persistent.getOperationsForRound === 'function'
-      ? this.#persistent.getOperationsForRound(devSessionId, roundId, { scope: resolved, limit: CARD_OPERATION_LIMIT })
-      : null;
-    const operationItems = roundOperations === null ? [] : roundOperations.operations;
+    const initialSession = context.session;
+    const initialRound = context.round;
 
     let archive;
-    if (round.archive === null) {
+    if (initialRound.archive === null) {
       archive = {
         available: false,
         sessionId: null,
@@ -1480,11 +1484,11 @@ export class SerialLogService {
         badLines: 0,
         nextOffsetBytes: 0,
         reason: 'no-archive',
-        gaps: round.gaps.map((gap) => ({ ...gap })),
+        gaps: initialRound.gaps.map((gap) => ({ ...gap })),
       };
     } else {
-      const archiveInfo = round.archive;
-      const prunedGap = round.gaps.find((gap) => gap.reason === 'archive-pruned'
+      const archiveInfo = initialRound.archive;
+      const prunedGap = initialRound.gaps.find((gap) => gap.reason === 'archive-pruned'
         && (gap.directoryName === null || gap.directoryName === undefined
           || archiveInfo.directoryName === null || gap.directoryName === archiveInfo.directoryName));
       const liveArchive = this.#archive?.archive ?? null;
@@ -1499,12 +1503,12 @@ export class SerialLogService {
           badLines: 0,
           nextOffsetBytes: 0,
           reason: prunedGap ? 'archive-pruned' : 'log-archive-unavailable',
-          gaps: round.gaps.map((gap) => ({ ...gap })),
+          gaps: initialRound.gaps.map((gap) => ({ ...gap })),
         };
       } else {
         try {
           const page = await liveArchive.read({
-            projectKey: session.projectKey,
+            projectKey: initialSession.projectKey,
             sessionId: archiveInfo.sessionId,
             directoryName: archiveInfo.directoryName,
             offsetBytes,
@@ -1519,22 +1523,20 @@ export class SerialLogService {
             eof: page.eof,
             badLines: page.badLines,
             nextOffsetBytes: page.nextOffsetBytes,
-            gaps: round.gaps.map((gap) => ({ ...gap })),
+            gaps: [],
           };
         } catch (error) {
           if (!prunedGap) {
             try {
               this.#persistent.markArchiveMissing({
-                devSessionId: session.devSessionId,
-                roundId: round.roundId,
+                devSessionId: initialSession.devSessionId,
+                roundId: initialRound.roundId,
                 reason: typeof error?.code === 'string' ? error.code : 'log-missing',
                 at: this.#now(),
               });
             } catch {
               // 缺口记账失败不阻断时间线读取。
             }
-            const refreshed = this.#persistent.getRound(session.devSessionId, round.roundId, { scope: resolved });
-            if (refreshed !== null) round = refreshed;
           }
           archive = {
             available: false,
@@ -1547,20 +1549,36 @@ export class SerialLogService {
             nextOffsetBytes: 0,
             reason: prunedGap ? 'archive-pruned' : 'log-missing',
             errorCode: typeof error?.code === 'string' ? error.code : null,
-            gaps: round.gaps.map((gap) => ({ ...gap })),
+            gaps: [],
           };
         }
       }
     }
+    // 归档读取可能被异步挂起；等待结束后重新取得同一时刻的最新的会话/轮次快照，
+    // 事件页、计数、轮次摘要与续页游标必须全部来自这份快照，避免漏掉等待期间追加的事件或封轮。
+    const latestContext = this.#persistent.getRoundContext(devSessionId, roundId, { scope: resolved });
+    if (latestContext === null) return null;
+    const { session, round } = latestContext;
+    if (eventCursorPayload !== null) {
+      if (eventCursorPayload.p !== session.projectKey || resolvedEventOffset > round.events.length) {
+        throw new PersistentSessionError('session/validation-failed', '分页游标无效');
+      }
+    }
+    const roundOperations = typeof this.#persistent.getOperationsForRound === 'function'
+      ? this.#persistent.getOperationsForRound(devSessionId, roundId, { scope: resolved, limit: CARD_OPERATION_LIMIT })
+      : null;
+    const operationItems = roundOperations === null ? [] : roundOperations.operations;
+    archive = { ...archive, gaps: round.gaps.map((gap) => ({ ...gap })) };
     const items = round.events
       .slice(resolvedEventOffset, resolvedEventOffset + eventLimit)
       .map((event) => ({ ...event }));
     const nextEventOffset = resolvedEventOffset + items.length;
     const eventsHasMore = nextEventOffset < round.events.length;
     const eventsNextCursor = eventsHasMore
-      ? encodePersistentCursor({
+      ? encodeCursor({
         v: 1,
         k: 'events',
+        p: session.projectKey,
         d: session.devSessionId,
         r: round.roundId,
         o: nextEventOffset,

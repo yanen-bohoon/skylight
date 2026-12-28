@@ -4040,3 +4040,309 @@ test('PR-4 轮次/时间线稳定游标：按轮懒加载，MCP serial_list/seri
   assert.equal(crossProjectRounds.ok, false);
   assert.equal(crossProjectRounds.error.code, 'session/not-found');
 });
+
+function pr4DecodeCursor(cursor) {
+  return JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+}
+
+function pr4EncodeCursorPayload(payload) {
+  return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+async function pr4OpenClosedSession(service, { topicSessionId = undefined } = {}) {
+  const serial = await openSerial(service, {
+    channel: 'tool',
+    agent: 'codex',
+    ...topicSessionId === undefined ? {} : { topicSessionId },
+  });
+  const runtimeSessionId = serial.getInfo().id;
+  await service.close(runtimeSessionId, { scope: GLOBAL, actor: 'agent', agent: 'codex' });
+  return runtimeSessionId;
+}
+
+test('PR-4 游标不可伪造：合法 JSON 篡改被拒（旧红新绿）', async (t) => {
+  const harness = createHarness({ ports: [{ path: 'COM18', pnpId: BOARD_A }] });
+  t.after(() => harness.service.dispose());
+  const serial = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  const defaultCard = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  await harness.service.close(serial.getInfo().id, { scope: GLOBAL });
+  const baseAt = defaultCard.createdAt;
+  for (let index = 1; index <= 3; index += 1) {
+    createTopic(harness.service, defaultCard.devSessionId, `篡改主题 ${index}`, { at: baseAt + index * 10 });
+  }
+  const actions = actionHarness({ services: { sessions: harness.service } });
+  const mcp = pr4McpCaller(actions);
+  const page1 = await mcp.call('serial_list', PROJECT_A, { limit: 2 });
+  assert.equal(page1.ok, true, JSON.stringify(page1.error));
+  const forged = pr4DecodeCursor(page1.value.nextCursor);
+  const lastTopic = harness.service.listPersistentSessions({ scope: GLOBAL }).at(-1);
+  forged.ua = lastTopic.createdAt;
+  forged.ud = lastTopic.devSessionId;
+  forged.a = forged.ua;
+  forged.d = forged.ud;
+  const tampered = await mcp.call('serial_list', PROJECT_A, {
+    cursor: pr4EncodeCursorPayload(forged),
+    limit: 2,
+  });
+  assert.equal(tampered.ok, false, '合法 JSON 但被改写的游标边界不得被接受');
+  assert.equal(tampered.error.code, 'session/validation-failed');
+});
+
+test('PR-4 游标不可伪造：越界事件偏移被拒（旧红新绿）', async (t) => {
+  const harness = createHarness({ ports: [{ path: 'COM18', pnpId: BOARD_A }] });
+  t.after(() => harness.service.dispose());
+  const serial = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  const card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const roundId = card.activeRoundId;
+  await harness.service.attachPersistentSession(devSessionId, {
+    scope: GLOBAL, actor: 'human', agent: null, kind: 'shell', clientId: 'oob-a',
+  });
+  await harness.service.close(serial.getInfo().id, { scope: GLOBAL });
+  const actions = actionHarness({ services: { sessions: harness.service } });
+  const mcp = pr4McpCaller(actions);
+  const first = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId, eventLimit: 1,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.equal(first.value.events.total, 3);
+  const forged = pr4DecodeCursor(first.value.events.nextCursor);
+  forged.o = 999999;
+  const outOfRange = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId, eventCursor: pr4EncodeCursorPayload(forged), eventLimit: 1,
+  });
+  assert.equal(outOfRange.ok, false, '越界事件偏移不得静默返回空页');
+  assert.equal(outOfRange.error.code, 'session/validation-failed');
+});
+
+test('PR-4 游标不可伪造：范围内任意偏移被拒（旧红新绿）', async (t) => {
+  const harness = createHarness({ ports: [{ path: 'COM18', pnpId: BOARD_A }] });
+  t.after(() => harness.service.dispose());
+  const serial = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  const card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const roundId = card.activeRoundId;
+  await harness.service.attachPersistentSession(devSessionId, {
+    scope: GLOBAL, actor: 'human', agent: null, kind: 'shell', clientId: 'range-a',
+  });
+  await harness.service.close(serial.getInfo().id, { scope: GLOBAL });
+  const actions = actionHarness({ services: { sessions: harness.service } });
+  const mcp = pr4McpCaller(actions);
+  const first = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId, eventLimit: 1,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  const forged = pr4DecodeCursor(first.value.events.nextCursor);
+  forged.o = 2;
+  const arbitraryOffset = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId, eventCursor: pr4EncodeCursorPayload(forged), eventLimit: 1,
+  });
+  assert.equal(arbitraryOffset.ok, false, '范围内被改写的偏移不得跳过/重放事件');
+  assert.equal(arbitraryOffset.error.code, 'session/validation-failed');
+});
+
+test('PR-4 游标不可伪造：错误会话/轮次/项目绑定被拒（旧红新绿）', async (t) => {
+  const harness = createHarness({ ports: [{ path: 'COM18', pnpId: BOARD_A }] });
+  t.after(() => harness.service.dispose());
+  const serial1 = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  let card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const round1 = card.activeRoundId;
+  await harness.service.attachPersistentSession(devSessionId, {
+    scope: GLOBAL, actor: 'human', agent: null, kind: 'shell', clientId: 'bind-a',
+  });
+  await harness.service.close(serial1.getInfo().id, { scope: GLOBAL });
+
+  const serial2 = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const round2 = card.activeRoundId;
+  await harness.service.close(serial2.getInfo().id, { scope: GLOBAL });
+
+  const topic = createTopic(harness.service, devSessionId, '绑定主题', { at: card.createdAt + 50 });
+  await pr4OpenClosedSession(harness.service, { topicSessionId: topic.devSessionId });
+  const topicCard = harness.service.listPersistentSessions({ scope: GLOBAL })
+    .find((candidate) => candidate.devSessionId === topic.devSessionId);
+  assert.equal(topicCard.roundCount, 1);
+  const topicRoundId = topicCard.latestRoundId;
+
+  const actions = actionHarness({ services: { sessions: harness.service } });
+  const mcp = pr4McpCaller(actions);
+  const first = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId: round1, eventLimit: 1,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+
+  const wrongRound = pr4DecodeCursor(first.value.events.nextCursor);
+  wrongRound.r = round2;
+  const mismatchedRound = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId: round2, eventCursor: pr4EncodeCursorPayload(wrongRound), eventLimit: 1,
+  });
+  assert.equal(mismatchedRound.ok, false, '从其他轮次改写绑定字段的游标不得被接受');
+  assert.equal(mismatchedRound.error.code, 'session/validation-failed');
+
+  const wrongSession = pr4DecodeCursor(first.value.events.nextCursor);
+  wrongSession.d = topic.devSessionId;
+  wrongSession.r = topicRoundId;
+  const mismatchedSession = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId: topic.devSessionId,
+    roundId: topicRoundId,
+    eventCursor: pr4EncodeCursorPayload(wrongSession),
+    eventLimit: 1,
+  });
+  assert.equal(mismatchedSession.ok, false, '从其他会话改写绑定字段的游标不得被接受');
+  assert.equal(mismatchedSession.error.code, 'session/validation-failed');
+
+  const page1 = await mcp.call('serial_list', PROJECT_A, { limit: 1 });
+  assert.equal(page1.ok, true, JSON.stringify(page1.error));
+  assert.equal(typeof page1.value.nextCursor, 'string');
+  const wrongProject = pr4DecodeCursor(page1.value.nextCursor);
+  wrongProject.p = PROJECT_B;
+  const mismatchedProject = await mcp.call('serial_list', PROJECT_B, {
+    cursor: pr4EncodeCursorPayload(wrongProject),
+    limit: 2,
+  });
+  assert.equal(mismatchedProject.ok, false, '改写项目绑定的游标不得被接受');
+  assert.equal(mismatchedProject.error.code, 'session/validation-failed');
+});
+
+test('PR-4 serial_read 等待归档读取后使用最新轮次快照生成页（旧红新绿）', async (t) => {
+  const root = tempRoot(t);
+  const harness = createHarness({ root, ports: [{ path: 'COM18', pnpId: BOARD_A }] });
+  t.after(() => harness.service.dispose());
+  const serial = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  const runtimeSessionId = serial.getInfo().id;
+  harness.transports.at(-1).emitData(Buffer.from('suspended archive line\n'));
+  await pollArchiveText(harness.service, {
+    projectKey: PROJECT_A,
+    sessionId: runtimeSessionId,
+    needle: 'suspended archive line',
+  });
+  const card = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  const devSessionId = card.devSessionId;
+  const roundId = card.activeRoundId;
+  await harness.service.attachPersistentSession(devSessionId, {
+    scope: GLOBAL, actor: 'human', agent: null, kind: 'shell', clientId: 'suspend-a',
+  });
+  const actions = actionHarness({ services: { sessions: harness.service } });
+  const mcp = pr4McpCaller(actions);
+  const first = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId, eventLimit: 1, offsetBytes: 0, maxBytes: 32,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.equal(first.value.archive.available, true);
+  assert.equal(first.value.events.total, 2);
+  assert.equal(typeof first.value.events.nextCursor, 'string');
+
+  const originalRead = harness.archive.read.bind(harness.archive);
+  let enterRead;
+  let releaseRead;
+  const entered = new Promise((resolve) => { enterRead = resolve; });
+  const gate = new Promise((resolve) => { releaseRead = resolve; });
+  let suspended = false;
+  harness.archive.read = async (options) => {
+    if (!suspended) {
+      suspended = true;
+      enterRead();
+      await gate;
+    }
+    return originalRead(options);
+  };
+
+  const pending = mcp.call('serial_read', PROJECT_A, {
+    devSessionId,
+    roundId,
+    eventCursor: first.value.events.nextCursor,
+    eventLimit: 1,
+    offsetBytes: 0,
+    maxBytes: 32,
+  });
+  await entered;
+  await harness.service.attachPersistentSession(devSessionId, {
+    scope: GLOBAL, actor: 'human', agent: null, kind: 'shell', clientId: 'suspend-b',
+  });
+  await harness.service.close(runtimeSessionId, { scope: GLOBAL });
+  releaseRead();
+  const second = await pending;
+  assert.equal(second.ok, true, JSON.stringify(second.error));
+  assert.equal(second.value.events.total, 4, '等待期间的追加事件与封轮必须计入同一最新快照');
+  assert.equal(second.value.events.items.length, 1);
+  assert.equal(second.value.events.items[0].kind, 'attached');
+  assert.equal(second.value.events.items[0].clientId, 'suspend-a');
+  assert.equal(second.value.events.hasMore, true);
+  assert.equal(typeof second.value.events.nextCursor, 'string');
+
+  const third = await mcp.call('serial_read', PROJECT_A, {
+    devSessionId, roundId, eventCursor: second.value.events.nextCursor, eventLimit: 2,
+  });
+  assert.equal(third.ok, true, JSON.stringify(third.error));
+  assert.deepEqual(third.value.events.items.map((event) => event.kind), ['attached', 'closed']);
+  assert.equal(third.value.events.hasMore, false);
+  assert.equal(third.value.events.nextCursor, null);
+});
+
+test('PR-4 持久会话题分页 total 与旧游标快照同口径（旧红新绿）', async (t) => {
+  const harness = createHarness({ ports: [{ path: 'COM18', pnpId: BOARD_A }] });
+  t.after(() => harness.service.dispose());
+  const serial = await openSerial(harness.service, { channel: 'tool', agent: 'codex' });
+  const defaultCard = harness.service.listPersistentSessions({ scope: GLOBAL })[0];
+  await harness.service.close(serial.getInfo().id, { scope: GLOBAL });
+  const baseAt = defaultCard.createdAt;
+  for (let index = 1; index <= 3; index += 1) {
+    createTopic(harness.service, defaultCard.devSessionId, `总数主题 ${index}`, { at: baseAt + index * 10 });
+  }
+  const actions = actionHarness({ services: { sessions: harness.service } });
+  const mcp = pr4McpCaller(actions);
+  const page1 = await mcp.call('serial_list', PROJECT_A, { limit: 2 });
+  assert.equal(page1.ok, true, JSON.stringify(page1.error));
+  assert.equal(page1.value.persistentTotal, 4);
+  createTopic(harness.service, defaultCard.devSessionId, '总数后建主题', { at: baseAt + 999 });
+  const page2 = await mcp.call('serial_list', PROJECT_A, { cursor: page1.value.nextCursor, limit: 2 });
+  assert.equal(page2.ok, true, JSON.stringify(page2.error));
+  assert.equal(page2.value.persistentTotal, 4, '旧游标 total 只统计快照上界内会话，不吸收翻页期间新增');
+  assert.equal(page2.value.total, 4);
+  assert.equal(page2.value.persistentSessions.length, 2);
+  assert.equal(page2.value.hasMore, false);
+  const hostPage2 = harness.service.listPersistentSessionsPage({
+    scope: scopeOf(PROJECT_A), cursor: page1.value.nextCursor, limit: 2,
+  });
+  assert.equal(hostPage2.total, 4);
+  const fresh = await mcp.call('serial_list', PROJECT_A, { limit: 2 });
+  assert.equal(fresh.ok, true, JSON.stringify(fresh.error));
+  assert.equal(fresh.value.persistentTotal, 5);
+  assert.equal(fresh.value.total, 5);
+});
+
+test('PR-4 v1 显式默认主题名迁移保留（旧红新绿）', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const legacyDoc = {
+    version: 1,
+    sessions: [{
+      devSessionId: 'ps_legacy_explicit_default',
+      projectKey: PROJECT_A,
+      objectKey: `serial:stable:${BOARD_A}`,
+      role: 'serial',
+      name: '现场默认主题',
+      topicId: 'default',
+      topicName: '现场默认主题',
+      display: { name: 'COM18', path: 'COM18', baudRate: 115200, stableId: BOARD_A },
+      createdAt: 100,
+      updatedAt: 200,
+      rounds: [pr4LegacyRound('run_explicit_default_1', 100, 200, 'ps_legacy_explicit_default')],
+    }],
+  };
+  writeFileSync(filePath, JSON.stringify(legacyDoc, null, 2));
+  const store = new PersistentSessionStore({ filePath, now: () => 300 });
+  const [session] = store.list({ scope: GLOBAL });
+  assert.equal(session.isDefault, true);
+  assert.equal(session.topicId, 'default');
+  assert.equal(session.topicName, '现场默认主题', 'v1 显式默认主题名不得被迁移清空');
+  const summary = store.getSummary('ps_legacy_explicit_default', { scope: GLOBAL });
+  assert.equal(summary.topicName, '现场默认主题');
+  const rounds = store.getRoundsPage('ps_legacy_explicit_default', { scope: GLOBAL });
+  assert.equal(rounds.topicName, '现场默认主题');
+  const snapshot = JSON.parse(nodeFs.readFileSync(filePath, 'utf8'));
+  assert.equal(snapshot.sessions[0].topicName, '现场默认主题');
+  const reloaded = new PersistentSessionStore({ filePath, now: () => 400 });
+  assert.equal(reloaded.getSummary('ps_legacy_explicit_default', { scope: GLOBAL }).topicName, '现场默认主题');
+});
