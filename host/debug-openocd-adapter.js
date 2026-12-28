@@ -274,6 +274,8 @@ export function createOpenOcdAdapter({
   let child = null;
   let startPromise = null;
   let startupTimer = null;
+  let startupSawOutput = false;
+  let startupPhaseSeq = 0;
   let exitInfo = null;
   let socket = null;
   let decoder = null;
@@ -767,6 +769,51 @@ export function createOpenOcdAdapter({
     resolveStart(result);
   }
 
+  function armStartupTimer(delayMs, stage) {
+    startupTimer = dropTimer(startupTimer);
+    startupPhaseSeq += 1;
+    const seq = startupPhaseSeq;
+    startupTimer = setTimer(() => onStartupTimeout(seq, stage, delayMs), delayMs);
+    timers += 1;
+  }
+
+  function onStartupTimeout(seq, stage, budgetMs) {
+    // 已清除/已切换到新阶段的旧计时器回调一律忽略，不得结算当前阶段。
+    if (seq !== startupPhaseSeq || startupTimer === null) return;
+    startupTimer = null;
+    timers -= 1;
+    // 期限到达时管道里可能已有尚未派发的输出（事件循环被占用时 timers 会先于 poll 运行）；
+    // 先让这一轮事件循环读走已到达的输出，首块输出到达会重新开启证据期限，再按最新证据判定。
+    setImmediate(() => {
+      if (startPromise === null || startPromise.resolve === null) return;
+      // 延后裁决期间阶段可能已切换（首块输出到达）：旧阶段的到期回调绝不能误结算新阶段。
+      if (seq !== startupPhaseSeq || startupTimer !== null) return;
+      // 端口/版本/串口都到齐但 examination 没到，才归 cpu0-not-examined；否则仍是端口超时。
+      // 诊断按实际触发的阶段报告生效预算（launch 为无输出兜底预算，evidence 为 startupTimeoutMs）。
+      let result;
+      if (tclPort === null) {
+        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
+          details: { reason: 'tcl-port-timeout', stage, timeoutMs: budgetMs },
+        });
+      } else if (evidence.serial === null) {
+        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内给出设备 MAC', {
+          details: { reason: 'identity-missing', stage, timeoutMs: budgetMs, tclPort },
+        });
+      } else {
+        result = failure('device/target-absent', 'OpenOCD 未在期限内完成 CPU0 examination', {
+          details: {
+            reason: 'cpu0-not-examined',
+            stage,
+            timeoutMs: budgetMs,
+            tclPort,
+            cpu1: evidence.cpu1Examination,
+          },
+        });
+      }
+      finishStartup(result);
+    });
+  }
+
   function onOutput(chunk, tail) {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
     tail.push(text);
@@ -775,6 +822,12 @@ export function createOpenOcdAdapter({
     const scanText = scanCarry + text;
     scanCarry = scanText.slice(-4096);
     applyLogText(scanText);
+    if (startPromise !== null && startPromise.resolve !== null && !startupSawOutput) {
+      // 首块输出证明工具进程已真正开始运行：启动证据期限从此刻起算，
+      // 进程/运行时加载与调度耗时不再占用 OpenOCD 的启动证据预算。
+      startupSawOutput = true;
+      armStartupTimer(startupTimeoutMs, 'evidence');
+    }
     for (const notify of settleWatchers) notify();
     if (startPromise !== null && startPromise.resolve !== null
       && expectedSerial !== null && evidence.serial !== null
@@ -827,35 +880,13 @@ export function createOpenOcdAdapter({
     if (startPromise !== null) return startPromise.promise;
     counters.starts += 1;
     startupStartedAt = now();
+    startupSawOutput = false;
     const holder = { resolve: null, promise: null };
     holder.promise = new Promise((resolveStart) => { holder.resolve = resolveStart; });
     startPromise = holder;
-    startupTimer = setTimer(() => {
-      startupTimer = null;
-      timers -= 1;
-      // 端口/版本/串口都到齐但 examination 没到，才归 cpu0-not-examined；否则仍是端口超时。
-      let result;
-      if (tclPort === null) {
-        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内公布 Tcl 控制口', {
-          details: { reason: 'tcl-port-timeout', timeoutMs: startupTimeoutMs },
-        });
-      } else if (evidence.serial === null) {
-        result = failure('device/outcome-unknown', 'OpenOCD 未在期限内给出设备 MAC', {
-          details: { reason: 'identity-missing', timeoutMs: startupTimeoutMs, tclPort },
-        });
-      } else {
-        result = failure('device/target-absent', 'OpenOCD 未在期限内完成 CPU0 examination', {
-          details: {
-            reason: 'cpu0-not-examined',
-            timeoutMs: startupTimeoutMs,
-            tclPort,
-            cpu1: evidence.cpu1Examination,
-          },
-        });
-      }
-      finishStartup(result);
-    }, startupTimeoutMs);
-    timers += 1;
+    // 无输出兜底按默认启动上限计，不把进程启动/调度慢归进工具启动证据期限；
+    // 首块输出到达后立即转为 startupTimeoutMs。
+    armStartupTimer(Math.max(startupTimeoutMs, DEBUG_OPENOCD_STARTUP_TIMEOUT_MS), 'launch');
     try {
       child = spawn(command, args, {
         shell: false,

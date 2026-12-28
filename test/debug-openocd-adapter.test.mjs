@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import net from 'node:net';
 import {
   DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES,
+  DEBUG_OPENOCD_STARTUP_TIMEOUT_MS,
   buildOpenOcdArgs,
   createOpenOcdAdapter,
   tclScriptFor,
@@ -845,3 +846,180 @@ async function pidReallyAlive(pid) {
   api.CloseHandle(h);
   return ok === true && buf.readUInt32LE(0) === 259;
 }
+
+
+function createManualTimers() {
+  let nextId = 1;
+  const active = new Map();
+  const armed = [];
+  const setTimer = (fn, ms) => {
+    const id = nextId;
+    nextId += 1;
+    active.set(id, { fn, ms });
+    armed.push(ms);
+    return id;
+  };
+  const clearTimer = (id) => { active.delete(id); };
+  const activeOf = (ms) => [...active.entries()].filter(([, entry]) => entry.ms === ms);
+  const take = (ms) => {
+    const found = [...active.entries()].find(([, entry]) => entry.ms === ms);
+    if (found === undefined) throw new Error(`没有 ${ms}ms 活动计时器`);
+    active.delete(found[0]);
+    return found[1];
+  };
+  return { setTimer, clearTimer, armed, active, activeOf, take };
+}
+
+function createManualChild(pid) {
+  const child = new EventEmitter();
+  child.pid = pid;
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.kill = () => {};
+  return child;
+}
+
+function manualStartupAdapter(timers, children, options = {}) {
+  let currentChild = null;
+  const tree = {
+    async createForPid() { return { ok: true, active: true }; },
+    async activeProcesses() { return 0; },
+    async terminate() {
+      // 模拟 Job 终止：根进程随后退出，让 failOpen/close 的回收路径确定性收尾。
+      currentChild?.emit('exit', 0, null);
+      return true;
+    },
+    async disposeHandle() {},
+    async isPidAlive() { return false; },
+    stats() {
+      return { jobActive: false, jobAssignedRootPid: null, jobHandleOpen: false, jobLastError: null };
+    },
+  };
+  const adapter = createOpenOcdAdapter({
+    command: process.execPath,
+    prefixArgs: [],
+    scriptsDir: process.cwd(),
+    platform: 'win32',
+    spawn: (cmd) => {
+      if (cmd === 'taskkill') {
+        const killer = new EventEmitter();
+        killer.kill = () => {};
+        setImmediate(() => killer.emit('close', 0));
+        return killer;
+      }
+      const child = createManualChild(2_000_000 + children.length + 1);
+      children.push(child);
+      currentChild = child;
+      return child;
+    },
+    processTreeFactory: () => tree,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    startupTimeoutMs: 300,
+    requestTimeoutMs: 1_000,
+    connectTimeoutMs: 1_000,
+    closeGraceMs: 0,
+    killWaitMs: 0,
+    ...options,
+  });
+  created.add(adapter);
+  return adapter;
+}
+
+async function waitForManualSpawn(children) {
+  for (let i = 0; i < 50 && children.length === 0; i += 1) await Promise.resolve();
+  assert.equal(children.length, 1, 'spawn 必须被调用一次');
+  return children[0];
+}
+
+const flushImmediate = () => new Promise((resolve) => setImmediate(resolve));
+
+test('D4 适配器启动诊断：无输出兜底按实际生效的 launch 预算报告', async () => {
+  const timers = createManualTimers();
+  const children = [];
+  const adapter = manualStartupAdapter(timers, children, { startupTimeoutMs: 300 });
+  const resultPromise = adapter.request({ id: 'silent-open', operationId: 'op-silent', method: 'open' });
+  const child = await waitForManualSpawn(children);
+  assert.equal(DEBUG_OPENOCD_STARTUP_TIMEOUT_MS, 15_000);
+  assert.deepEqual(timers.armed, [DEBUG_OPENOCD_STARTUP_TIMEOUT_MS], '无输出兜底使用实际生效预算');
+  timers.take(DEBUG_OPENOCD_STARTUP_TIMEOUT_MS).fn();
+  await flushImmediate();
+  const result = await resultPromise;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'tcl-port-timeout');
+  assert.equal(result.error.details.stage, 'launch');
+  assert.equal(result.error.details.timeoutMs, DEBUG_OPENOCD_STARTUP_TIMEOUT_MS, '诊断不得把 15000ms 报成 300ms');
+  assert.equal(result.error.details.operationId, 'op-silent');
+  assert.equal(adapter.stats().timers, 0);
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.equal(adapter.stats().timers, 0);
+  assert.equal(adapter.stats().processes, 0);
+});
+
+test('D4 适配器启动诊断：首块迟到只切换一次证据期限，后续输出不续期', async () => {
+  const timers = createManualTimers();
+  const children = [];
+  const adapter = manualStartupAdapter(timers, children, { startupTimeoutMs: 300 });
+  const resultPromise = adapter.request({ id: 'late-first', operationId: 'op-late-first', method: 'open' });
+  const child = await waitForManualSpawn(children);
+  assert.deepEqual(timers.armed, [DEBUG_OPENOCD_STARTUP_TIMEOUT_MS]);
+  // 首块输出迟到到达（此前仍处于 launch 兜底阶段）：只切换一次到 300ms 证据期限。
+  child.stderr.emit('data', 'Info : late first output\n');
+  assert.deepEqual(timers.armed, [DEBUG_OPENOCD_STARTUP_TIMEOUT_MS, 300]);
+  assert.equal(timers.activeOf(300).length, 1);
+  assert.equal(adapter.stats().timers, 1);
+  // 后续输出不得再续期或重装计时器。
+  child.stderr.emit('data', 'Info : second line\n');
+  child.stdout.emit('data', 'Info : third line\n');
+  assert.deepEqual(timers.armed, [DEBUG_OPENOCD_STARTUP_TIMEOUT_MS, 300], '后续输出不得续期');
+  assert.equal(timers.activeOf(300).length, 1);
+  assert.equal(adapter.stats().timers, 1);
+  timers.take(300).fn();
+  await flushImmediate();
+  const result = await resultPromise;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'tcl-port-timeout');
+  assert.equal(result.error.details.stage, 'evidence');
+  assert.equal(result.error.details.timeoutMs, 300);
+  assert.equal(adapter.stats().timers, 0);
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.equal(adapter.stats().timers, 0);
+  assert.equal(adapter.stats().processes, 0);
+});
+
+test('D4 适配器启动诊断：已到期回调延后裁决不得误结算新阶段', async () => {
+  const timers = createManualTimers();
+  const children = [];
+  const adapter = manualStartupAdapter(timers, children, { startupTimeoutMs: 300 });
+  let settled = null;
+  const resultPromise = adapter.request({ id: 'stale-timeout', operationId: 'op-stale-timeout', method: 'open' });
+  resultPromise.then((value) => { settled = value; });
+  const child = await waitForManualSpawn(children);
+  // launch 兜底到期只排队延后裁决；在它执行前首块输出到达并切换到 evidence 阶段。
+  timers.take(DEBUG_OPENOCD_STARTUP_TIMEOUT_MS).fn();
+  child.stderr.emit('data', 'Info : first output after launch expiry\n');
+  assert.deepEqual(timers.armed, [DEBUG_OPENOCD_STARTUP_TIMEOUT_MS, 300]);
+  assert.equal(timers.activeOf(300).length, 1);
+  await flushImmediate();
+  await Promise.resolve();
+  assert.equal(settled, null, '旧 launch 到期回调不得误结算已切换的 evidence 阶段');
+  assert.equal(adapter.stats().timers, 1);
+  // 只有新的 evidence 计时器到期后才按 300ms 证据阶段报告。
+  timers.take(300).fn();
+  await flushImmediate();
+  const result = await resultPromise;
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'device/outcome-unknown');
+  assert.equal(result.error.details.reason, 'tcl-port-timeout');
+  assert.equal(result.error.details.stage, 'evidence');
+  assert.equal(result.error.details.timeoutMs, 300);
+  assert.deepEqual(timers.armed, [DEBUG_OPENOCD_STARTUP_TIMEOUT_MS, 300]);
+  const closed = await adapter.close();
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.equal(adapter.stats().timers, 0);
+  assert.equal(adapter.stats().processes, 0);
+});
