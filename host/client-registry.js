@@ -5,9 +5,11 @@
 // （注册时定死）。payload 里的 `scope`/`projectKey` 只是提示，加宽的提示在 `authorize()`
 // 里被拒成 `session/scope-required`（§4.1 K3 第 1、3 条）。
 //
-// 公开面只三件：`register` / `scopeOf` / `revoke`。`clientTokenOf` 是"只提取、不校验"的
+// 授权公开面只三件：`register` / `scopeOf` / `revoke`。`clientTokenOf` 是"只提取、不校验"的
 // 纯读取辅助函数（§4.1 v5-3），刻意**不**挂在实例上——它一旦成为注册表的方法，
 // "提取"与"校验"就会在下一个调用点合成一处，第二个授权判据就是这么长出来的。
+// 项目级令牌带空闲租约（默认 2 小时）：超时未使用即被惰性清扫，复用注销观察者回收占用
+// 与发现选择（不是第二套授权判据；`scopeOf` 仍唯一判有效/无效）。
 import { randomBytes, timingSafeEqual as nodeTimingSafeEqual } from 'node:crypto';
 // 令牌形状（字节数 / 43 字符 / base64url 判据）只在 `app/announce.mjs` 写一次——那是 root
 // token 的产地（§6）。这里 import 它，不复制第二份：两处各写一个 43，迟早差一。
@@ -23,6 +25,9 @@ export const TOKEN_LENGTH = ROOT_TOKEN_LENGTH;
  * 的 `SCOPE_LEVELS` 里供 `resolveScope` 用，但令牌永远解析不出它。
  */
 export const TOKEN_SCOPE_LEVELS = Object.freeze(['global', 'project']);
+
+/** 项目级令牌空闲租约：超过该时长未被 Host 授权使用即惰性回收（默认 2 小时）。 */
+export const PROJECT_TOKEN_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
 
 const BASE64URL_43 = /^[A-Za-z0-9_-]{43}$/;
 
@@ -127,14 +132,26 @@ export class ClientRegistry {
   #rootRotation = 1;
   #timingSafeEqual;
   #now;
+  #idleTtlMs;
+  #lastSweepNow = null;
 
   /**
-   * @param {{ rootToken?: string, timingSafeEqual?: Function, now?: () => number }} [options]
+   * @param {{ rootToken?: string, timingSafeEqual?: Function, now?: () => number, idleTtlMs?: number }} [options]
    *   `rootToken` 缺省时现生成一把（主机侧写法）；测试传入固定值，或注入比较器观察调用。
+   *   `idleTtlMs` 是项目令牌空闲租约（`Infinity` 关闭过期）；`now` 是唯一时钟来源，便于确定性测试。
    */
-  constructor({ rootToken, timingSafeEqual = nodeTimingSafeEqual, now = Date.now } = {}) {
+  constructor({
+    rootToken,
+    timingSafeEqual = nodeTimingSafeEqual,
+    now = Date.now,
+    idleTtlMs = PROJECT_TOKEN_IDLE_TTL_MS,
+  } = {}) {
+    if (typeof idleTtlMs !== 'number' || Number.isNaN(idleTtlMs) || idleTtlMs <= 0) {
+      throw new TypeError('idleTtlMs must be a positive number');
+    }
     this.#timingSafeEqual = timingSafeEqual;
     this.#now = now;
+    this.#idleTtlMs = idleTtlMs;
     this.#rootToken = assertRootToken(rootToken ?? generateToken(), 'rootToken');
   }
 
@@ -156,18 +173,20 @@ export class ClientRegistry {
   register({ kind, projectKey, agent = null, pid = null } = {}) {
     if (!CLIENT_KINDS.includes(kind)) throw new TypeError(`client kind must be one of ${CLIENT_KINDS.join('/')}`);
     if (typeof projectKey !== 'string' || projectKey.trim() === '') throw new TypeError('projectKey must be a non-empty string');
+    this.#sweepIdle();
+    const createdAt = this.#now();
     const record = Object.freeze({
       kind,
       projectKey: projectKey.trim(),
       agent: typeof agent === 'string' && agent.trim() !== '' ? agent.trim() : null,
       pid: Number.isInteger(pid) ? pid : null,
-      createdAt: this.#now(),
+      createdAt,
     });
     const token = generateToken();
     const clientId = this.#nextClientId++;
     // 每次注册唯一的活体纪元：root 轮换后 clientId 会复用，不能只凭 clientId 认定旧请求仍属同一调用方。
     const discoveryEpoch = `reg-${this.#nextDiscoveryEpoch++}`;
-    this.#byToken.set(token, Object.freeze({ clientId, discoveryEpoch, record }));
+    this.#byToken.set(token, { clientId, discoveryEpoch, record, lastUsedAt: createdAt });
     return { clientId, token, scope: Object.freeze(projectScopeOf(record)), record };
   }
 
@@ -181,6 +200,8 @@ export class ClientRegistry {
    * @returns {{ level: 'global' | 'project', projectKey?: string }} 冻结对象
    */
   scopeOf(token) {
+    // 请求入口的惰性生命周期清扫：先回收空闲超租约的项目令牌，再判本次令牌（不是第二授权点）。
+    this.#sweepIdle();
     // 形状不对等于"没带令牌"：不查表、不走比较，直接拒。
     const candidate = typeof token === 'string' && BASE64URL_43.test(token) ? token : null;
     // root 先比：壳每次请求都带它，命中即返回。
@@ -193,12 +214,15 @@ export class ClientRegistry {
       if (candidate !== null && equalToken(candidate, known, this.#timingSafeEqual)) match = entry;
     }
     if (match === null) throw codedError('host/unauthorized', 'token is missing, unknown, or revoked');
+    // 成功使用刷新空闲租约；过期由下一次 scopeOf/register/revoke 或请求入口惰性清扫回收。
+    match.lastUsedAt = this.#now();
     return Object.freeze(projectScopeOf(match.record));
   }
 
   /** 撤销一把令牌。幂等：已撤销/未知/非字符串都返回 false，不抛。 */
   revoke(token) {
     if (typeof token !== 'string' || token === '') return false;
+    this.#sweepIdle();
     // 用等长比较定位而不是 `Map.has`：后者是 `===`，"前缀对不上"的耗时能读出来。
     let dropped = 0;
     const removedClientIds = [];
@@ -210,6 +234,33 @@ export class ClientRegistry {
     }
     if (removedClientIds.length > 0) notifyClientRevoked(this, removedClientIds);
     return dropped > 0;
+  }
+
+  /**
+   * 惰性回收空闲超过租约的项目级令牌：与 `revoke` 走同一条 `notifyClientRevoked` 通知链，
+   * 由既有观察者回收 liveness 占用与发现选择；返回本拍回收的令牌数。
+   */
+  sweepIdleTokens() {
+    return this.#sweepIdle();
+  }
+
+  #sweepIdle() {
+    if (this.#byToken.size === 0 || !Number.isFinite(this.#idleTtlMs)) return 0;
+    const now = this.#now();
+    // 同一时刻的请求入口/scopeOf/register 共用一次清扫结果，避免重复遍历全表；
+    // 租约 > 0 且 lastUsedAt 只会由本时钟写入，同一 now 不可能有新的到期令牌。
+    if (this.#lastSweepNow === now) return 0;
+    this.#lastSweepNow = now;
+    let removedClientIds = null;
+    // Map 规范允许迭代中删除当前条目：不展开整表数组，避免每请求 O(n) 复制。
+    for (const [token, entry] of this.#byToken) {
+      if (now - entry.lastUsedAt < this.#idleTtlMs) continue;
+      this.#byToken.delete(token);
+      (removedClientIds ??= []).push(entry.clientId);
+    }
+    if (removedClientIds === null) return 0;
+    notifyClientRevoked(this, removedClientIds);
+    return removedClientIds.length;
   }
 
   /**
