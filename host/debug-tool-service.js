@@ -4428,6 +4428,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         cpu0Reachable: true,
         cpu0Examined: true,
         cpu1Examination: evidence.cpu1Examination ?? 'unknown',
+        ...isPlainObject(evidence.cpu1NotStartedHint)
+          ? { cpu1NotStartedHint: { ...evidence.cpu1NotStartedHint } }
+          : {},
         dualCoreClaim: false,
       },
       pauseImpact: {
