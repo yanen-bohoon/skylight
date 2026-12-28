@@ -31,6 +31,9 @@ const OPEN_FAILED = 'port/open-failed';
 const CLOSE_FAILED = 'session/close-failed';
 const STREAM_FAILED = 'session/stream-failed';
 const WRITE_FAILED = 'session/write-failed';
+// Shared with serial-transport.js: non-enumerable carrier of the driver's
+// eventual write-completion evidence (never part of the public write result).
+const SERIAL_WRITE_COMPLETION = Symbol.for('skylight.serial.writeCompletion');
 const DEVICE_OFFLINE = 'device/offline';
 const DEVICE_TIMEOUT = 'device/timeout';
 const DEVICE_AMBIGUOUS = 'device/ambiguous';
@@ -1078,6 +1081,7 @@ export class SerialSession {
     const buffer = normalizeWriteData(data);
     const pendingWrite = this.#beginPendingWrite(splitWriteLines(buffer));
     let writeTimer = null;
+    let transportResult = null;
     try {
       const timeout = new Promise((resolve, reject) => {
         writeTimer = setTimeout(() => {
@@ -1085,7 +1089,7 @@ export class SerialSession {
         }, this.#writeTimeoutMs);
         if (writeTimer !== null && typeof writeTimer.unref === 'function') writeTimer.unref();
       });
-      await Promise.race([transport.write(buffer), timeout]);
+      transportResult = await Promise.race([transport.write(buffer), timeout]);
     } catch (error) {
       const echoes = this.#finishPendingWrite(pendingWrite);
       if (writeGeneration !== this.#generation || this.#manualClose || this.#closing) {
@@ -1123,7 +1127,19 @@ export class SerialSession {
     // TX line precedes its pre-callback echo so evidence can consume the echo once.
     this.#appendWriteLines(buffer, sourceName);
     this.#appendHeldEchoLines(echoes);
-    return { bytesWritten: buffer.length };
+    const result = { bytesWritten: buffer.length };
+    const completion = transportResult !== null && typeof transportResult === 'object'
+      ? transportResult[SERIAL_WRITE_COMPLETION]
+      : undefined;
+    if (completion !== undefined && completion !== null && typeof completion.then === 'function') {
+      Object.defineProperty(result, SERIAL_WRITE_COMPLETION, {
+        value: completion,
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
+    }
+    return result;
   }
 
   /**

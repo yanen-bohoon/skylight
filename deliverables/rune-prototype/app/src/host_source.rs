@@ -116,6 +116,65 @@ pub struct SessionInfo {
     pub debug: Option<DebugSessionInfo>,
 }
 
+/// item 253：接管相关只读状态里尚未结算的已接受操作（Host 只读台账投影）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct AcceptedOperationsInfo {
+    /// `pending` / `settled` / `unknown`（缺失、陈旧、离线或读取失败时必须按 `unknown` 处理）。
+    pub state: String,
+    pub pending: Option<u64>,
+    pub settled: Option<bool>,
+    pub observed_at: Option<f64>,
+    pub source: String,
+    pub reason: Option<String>,
+    /// 已结算时的完成证据级别：`transport-confirmed`（仅本地驱动确认）或 `device-executed`（设备级完成）。
+    pub evidence: Option<String>,
+}
+
+impl Default for AcceptedOperationsInfo {
+    fn default() -> Self {
+        Self {
+            state: "unknown".to_string(),
+            pending: None,
+            settled: None,
+            observed_at: None,
+            source: String::new(),
+            reason: None,
+            evidence: None,
+        }
+    }
+}
+
+impl AcceptedOperationsInfo {
+    pub fn is_pending(&self) -> bool {
+        self.state == "pending" || self.pending.is_some_and(|count| count > 0)
+    }
+
+    /// 只有 Host 明确给出已结算且有可核验证据（settled:true、零待办、观察时间、来源、
+    /// 可识别的完成证据级别）时才为真。
+    pub fn is_verifiably_settled(&self) -> bool {
+        let evidence_known = matches!(
+            self.evidence.as_deref(),
+            None | Some("none") | Some("device-executed") | Some("transport-confirmed")
+        );
+        self.state == "settled"
+            && self.pending == Some(0)
+            && self.settled == Some(true)
+            && evidence_known
+            && self.observed_at.is_some_and(|value| value.is_finite() && value > 0.0)
+            && !self.source.trim().is_empty()
+    }
+}
+
+/// 接管面板的已接受操作静稳判据（证据缺失、陈旧、离线或未知一律不得报静稳）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptedOperationsVerdict {
+    Pending,
+    /// 仅有本地驱动/流写入确认证据，不能宣称设备级已静稳。
+    TransportConfirmed,
+    Settled,
+    Unknown,
+}
+
 /// PR-B / item 243：本机人工主动接管的观测投影（与 sessionId + generation 绑定）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugTakeoverInfo {
@@ -128,6 +187,7 @@ pub struct DebugTakeoverInfo {
     pub measurement_point: Option<String>,
     pub measurement_intent: Option<String>,
     pub acquired_at: f64,
+    pub accepted_operations: AcceptedOperationsInfo,
 }
 
 /// debug-tool-service 的只读会话观测（与 Host `sessions.list`/`/events sessions.reset` 共用数据源）。
@@ -156,6 +216,37 @@ impl DebugSessionInfo {
         self.takeover.as_ref().is_some_and(|takeover| {
             takeover.active && takeover.generation == self.generation && takeover.session_id == self.session_id
         })
+    }
+
+    /// item 253：接管面板的已接受操作状态裁决；离线/陈旧/未知/无接管绑定不得显示已静稳。
+    pub fn accepted_operations_verdict(&self) -> AcceptedOperationsVerdict {
+        if !self.takeover_active() {
+            return AcceptedOperationsVerdict::Unknown;
+        }
+        let Some(takeover) = self.takeover.as_ref() else {
+            return AcceptedOperationsVerdict::Unknown;
+        };
+        let operations = &takeover.accepted_operations;
+        // 未知/未证实（例如本地请求已返回但传输或远端执行尚未确认）优先按未知处理，
+        // 即使 Host 同时报告了未结算计数，也不能降级成“进行中”或静稳。
+        if operations.state == "unknown" {
+            return AcceptedOperationsVerdict::Unknown;
+        }
+        if operations.is_pending() {
+            return AcceptedOperationsVerdict::Pending;
+        }
+        if self.state != "open" || self.link_state != "online" || self.stale_marker() {
+            return AcceptedOperationsVerdict::Unknown;
+        }
+        if operations.is_verifiably_settled() {
+            match operations.evidence.as_deref() {
+                Some("transport-confirmed") => AcceptedOperationsVerdict::TransportConfirmed,
+                Some("device-executed") | Some("none") | None => AcceptedOperationsVerdict::Settled,
+                _ => AcceptedOperationsVerdict::Unknown,
+            }
+        } else {
+            AcceptedOperationsVerdict::Unknown
+        }
     }
 
     /// 与 #30 F1 同口径的陈旧判据：链路离线或 CPU 观测已被标 stale（不把空闲计时当陈旧）。
@@ -2381,6 +2472,49 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
                     .map(str::to_string)
             };
             let measurement = value.get("measurement");
+            let accepted_operations = value
+                .get("acceptedOperations")
+                .map(|ops| {
+                    let state = ops.get("state").and_then(Json::as_str).unwrap_or("").trim();
+                    let pending = ops
+                        .get("pending")
+                        .and_then(Json::as_f64)
+                        .filter(|count| count.is_finite() && *count >= 0.0)
+                        .map(|count| count as u64)
+                        .or_else(|| {
+                            ops.get("unsettled")
+                                .and_then(Json::as_array)
+                                .map(|items| items.len() as u64)
+                        });
+                    AcceptedOperationsInfo {
+                        state: if state.is_empty() { "unknown".to_string() } else { state.to_string() },
+                        pending,
+                        settled: ops.get("settled").and_then(Json::as_bool),
+                        observed_at: ops
+                            .get("observedAt")
+                            .and_then(Json::as_f64)
+                            .filter(|value| value.is_finite()),
+                        source: ops
+                            .get("source")
+                            .and_then(Json::as_str)
+                            .unwrap_or("")
+                            .trim()
+                            .to_string(),
+                        reason: ops
+                            .get("reason")
+                            .and_then(Json::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string),
+                        evidence: ops
+                            .get("evidence")
+                            .and_then(Json::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string),
+                    }
+                })
+                .unwrap_or_default();
             DebugTakeoverInfo {
                 active: true,
                 actor: value.get("actor").and_then(Json::as_str).unwrap_or("human").to_string(),
@@ -2399,6 +2533,7 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
                     .and_then(|m| opt_field(m, "intent"))
                     .or_else(|| opt_field(value, "measurementIntent")),
                 acquired_at: value.get("acquiredAt").and_then(Json::as_f64).unwrap_or(0.0),
+                accepted_operations,
             }
         });
     let link_state = {
@@ -5938,6 +6073,111 @@ mod r1_review_fixes {
         assert!(!info.takeover_active());
     }
 
+
+    fn accepted_operations_observation(takeover_extra: &str, link: &str, stale: bool, cpu_stale: bool) -> DebugSessionInfo {
+        let takeover = if takeover_extra.is_empty() {
+            r#""takeover":{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-1","generation":2,"acquiredAt":10}"#.to_string()
+        } else {
+            format!(r#""takeover":{{"active":true,"actor":"human","kind":"shell","sessionId":"dbg-1","generation":2,"acquiredAt":10,{takeover_extra}}}"#)
+        };
+        let json = parse_json(&format!(
+            r#"{{"observation":{{"sessionId":"dbg-1","projectKey":"demo","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":2,"cpu":{{"state":"halted","halted":true,"source":"openocd","stale":{cpu_stale}}},"cpuHalted":true,"link":{{"state":"{link}"}},"stale":{stale},"occupancy":"busy","agent":"agent-alpha",{takeover}}}}}"#
+        )).expect("accepted operations observation json");
+        parse_debug_observation(&json).expect("parsed observation")
+    }
+
+    #[test]
+    fn accepted_operations_pending_and_settled_verdicts_require_verifiable_evidence() {
+        use super::AcceptedOperationsVerdict;
+
+        // 已接受操作未结算：明确报待完成，不报静稳。
+        let pending = accepted_operations_observation(
+            r#""settled":false,"acceptedOperations":{"state":"pending","settled":false,"pending":1,"observedAt":100,"source":"host-accepted-operation-ledger","unsettled":[{"kind":"serial.write"}]}"#,
+            "online",
+            false,
+            false,
+        );
+        assert_eq!(pending.accepted_operations_verdict(), AcceptedOperationsVerdict::Pending);
+        assert!(pending.takeover.as_ref().unwrap().accepted_operations.is_pending());
+        assert!(!pending.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled());
+
+        // 全部结算且有新鲜可核验证据：才允许静稳。
+        let settled = accepted_operations_observation(
+            r#""settled":true,"acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","unsettled":[]}"#,
+            "online",
+            false,
+            false,
+        );
+        assert_eq!(settled.accepted_operations_verdict(), AcceptedOperationsVerdict::Settled);
+        assert!(settled.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled());
+        assert_eq!(settled.takeover.as_ref().unwrap().accepted_operations.pending, Some(0));
+
+        // 仅本地驱动写回调确认：不得宣称“已静稳”，单独归为“传输已确认”。
+        let transport_confirmed = accepted_operations_observation(
+            r#""settled":true,"acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","evidence":"transport-confirmed","unsettled":[]}"#,
+            "online",
+            false,
+            false,
+        );
+        assert_eq!(transport_confirmed.accepted_operations_verdict(), AcceptedOperationsVerdict::TransportConfirmed);
+        assert!(transport_confirmed.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled());
+
+        // 只有设备级完成证据才允许“已静稳”。
+        let device_executed = accepted_operations_observation(
+            r#""settled":true,"acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","evidence":"device-executed","unsettled":[]}"#,
+            "online",
+            false,
+            false,
+        );
+        assert_eq!(device_executed.accepted_operations_verdict(), AcceptedOperationsVerdict::Settled);
+    }
+
+    #[test]
+    fn accepted_operations_missing_stale_offline_or_unknown_never_claims_settled() {
+        use super::AcceptedOperationsVerdict;
+
+        // 旧版 Host 无 acceptedOperations 字段：按未知处理，不得静稳。
+        let legacy = accepted_operations_observation("", "online", false, false);
+        assert_eq!(legacy.accepted_operations_verdict(), AcceptedOperationsVerdict::Unknown);
+        assert_eq!(legacy.takeover.as_ref().unwrap().accepted_operations.state, "unknown");
+        assert!(!legacy.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled());
+
+        // 字段存在但状态未知或证据缺失（source / observedAt / pending）：不得静稳。
+        for extra in [
+            r#""acceptedOperations":{"state":"unknown","settled":null,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":""}"#,
+            r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":0,"source":"host-accepted-operation-ledger"}"#,
+            r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"source":"host-accepted-operation-ledger"}"#,
+            r#""acceptedOperations":{"state":"settled","settled":true,"pending":null,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            // P2：settled 缺失或为 null 时即使其余字段齐全也不得判静稳。
+            r#""acceptedOperations":{"state":"settled","pending":0,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            r#""acceptedOperations":{"state":"settled","settled":null,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
+            // 未证实状态即使带未结算计数，也按未知处理而不是静稳/进行中。
+            r#""acceptedOperations":{"state":"unknown","settled":null,"pending":1,"observedAt":100,"source":"host-accepted-operation-ledger","reason":"transport-confirmation-pending"}"#,
+            // 未识别的完成证据级别不得冒充静稳。
+            r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","evidence":"unsupported-level"}"#,
+            r#""acceptedOperations":"settled""#,
+        ] {
+            let obs = accepted_operations_observation(extra, "online", false, false);
+            assert_eq!(
+                obs.accepted_operations_verdict(),
+                AcceptedOperationsVerdict::Unknown,
+                "extra={extra}"
+            );
+            assert!(!obs.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled(), "extra={extra}");
+        }
+
+        let settled_extra = r#""settled":true,"acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","unsettled":[]}"#;
+        // 离线：即使台账报 settled 也不得显示静稳。
+        let offline = accepted_operations_observation(settled_extra, "offline", true, false);
+        assert_eq!(offline.accepted_operations_verdict(), AcceptedOperationsVerdict::Unknown);
+        // 观测陈旧：不得显示静稳。
+        let stale = accepted_operations_observation(settled_extra, "online", true, false);
+        assert_eq!(stale.accepted_operations_verdict(), AcceptedOperationsVerdict::Unknown);
+        // CPU 观测陈旧：按陈旧口径不得显示静稳。
+        let cpu_stale = accepted_operations_observation(settled_extra, "online", false, true);
+        assert_eq!(cpu_stale.accepted_operations_verdict(), AcceptedOperationsVerdict::Unknown);
+    }
 
     #[test]
     fn strip_ansi_matches_archive_osc_bel_and_st_semantics() {
