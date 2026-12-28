@@ -1325,3 +1325,106 @@ test('PR-1 item243 复审2 防误归：部分清理失败后恢复并进入新�
   assert.equal(observed.cpu.state, 'halted');
   assert.equal(observed.cpu.halted, true);
 });
+
+test('PR-1 item243 复审3：部分清理失败后只读 state refresh 不改变最终交接结论且无重复删除', async (t) => {
+  const h = await createTakeoverHost(t, {
+    adapterMode: 'bp-hit-delayed',
+    removeFailOnceAddress: '0x42000080',
+  });
+  const session = await openSession(h, 'pr1-r3-open');
+  const { sessionId, generation } = session;
+  const callTakeover = (op, extra = {}) => h.harness.callShell('shell.debug.takeover', {
+    projectKey: PROJECT_A, op, sessionId, generation, requestId: `pr1r3-${op}-${Math.random()}`, ...extra,
+  });
+
+  const acquired = await callTakeover('acquire', {
+    requestId: 'pr1r3-acquire', handoffId: 'handoff-pr1-cleanup-refresh',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  assert.equal((await callTakeover('halt', { requestId: 'pr1r3-halt' })).ok, true);
+  assert.equal((await callTakeover('step', { requestId: 'pr1r3-step' })).ok, true);
+  const temp1 = await callTakeover('breakpoint_temp_set', {
+    requestId: 'pr1r3-temp1', address: '0x42000040', length: 4,
+  });
+  assert.equal(temp1.ok, true, JSON.stringify(temp1));
+  const temp2 = await callTakeover('breakpoint_temp_set', {
+    requestId: 'pr1r3-temp2', address: '0x42000080', length: 4,
+  });
+  assert.equal(temp2.ok, true, JSON.stringify(temp2));
+  assert.equal(temp1.value.handle, 'tbp-1');
+  assert.equal(temp2.value.handle, 'tbp-2');
+  const resumed = await callTakeover('resume', { requestId: 'pr1r3-resume' });
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(resumed.value.after, 'running');
+  await sleep(120);
+
+  const firstRelease = await callTakeover('release', {
+    requestId: 'pr1r3-release-first', handoffId: 'handoff-pr1-cleanup-refresh',
+  });
+  assert.equal(firstRelease.ok, false, JSON.stringify(firstRelease));
+  assert.equal(firstRelease.error.code, 'state_unknown');
+  assert.equal(firstRelease.error.details.reason, 'takeover-cleanup-failed');
+  assert.equal(firstRelease.error.details.pendingTemporaryBreakpoints.length, 1);
+  assert.equal(firstRelease.error.details.pendingTemporaryBreakpoints[0].handle, temp2.value.handle);
+  assert.equal(firstRelease.error.details.pendingTemporaryBreakpoints[0].address, '0x42000080');
+
+  // 首次清理失败后，Agent 只读主动刷新：同一次停机首次被观测，仍须按清理前归属归因。
+  const refreshed = await h.debug('state', {
+    devSessionId: sessionId, generation, refresh: true,
+  });
+  assert.equal(refreshed.ok, true, JSON.stringify(refreshed));
+  const refreshStop = refreshed.value.stop;
+  assert.ok(refreshStop, JSON.stringify(refreshed.value));
+  assert.match(refreshStop.stopId, /^stop-/);
+  assert.equal(refreshStop.reason, 'breakpoint_hit', '只读刷新不得把命中临时断点改成 halted');
+  const refreshEvent = refreshed.value.stopEvents.find((event) => event.stopId === refreshStop.stopId);
+  assert.ok(refreshEvent, JSON.stringify(refreshed.value.stopEvents));
+  assert.equal(refreshEvent.reason, 'breakpoint_hit');
+  assert.equal(refreshEvent.handle, temp1.value.handle);
+  assert.equal(refreshEvent.address, '0x42000040');
+  assert.equal(refreshEvent.temporary, true);
+  const stillTaken = await h.observed(sessionId);
+  assert.equal(stillTaken.takeover.active, true, '只读刷新不得释放接管');
+
+  // 重试交还：仅删除仍 pending 的 tbp-2，刷新与最终交还的 stopId/原因/句柄一致。
+  const retried = await callTakeover('release', {
+    requestId: 'pr1r3-release-retry', handoffId: 'handoff-pr1-cleanup-refresh',
+  });
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  const handoff = retried.value.handoff;
+  assert.equal(handoff.cpu.state, 'halted');
+  assert.equal(handoff.pc, '0x42000040');
+  assert.equal(handoff.stopId, refreshStop.stopId, '刷新与最终交还必须保持同一 stopId');
+  assert.equal(handoff.stop.stopId, refreshStop.stopId);
+  assert.equal(handoff.stopReason, 'breakpoint_hit');
+  assert.equal(handoff.stop.reason, 'breakpoint_hit');
+  assert.equal(handoff.stop.handle, temp1.value.handle);
+  assert.equal(handoff.stop.address, '0x42000040');
+  assert.equal(handoff.stop.temporary, true);
+  assert.equal(handoff.hit.reason, 'breakpoint_hit');
+  assert.equal(handoff.hit.handle, temp1.value.handle);
+  assert.equal(handoff.hit.address, '0x42000040');
+  assert.equal(handoff.hit.temporary, true);
+  assert.equal(handoff.breakpointDiff.temporaryAdded.length, 2);
+  assert.equal(handoff.breakpointDiff.temporaryRemoved.length, 2);
+  assert.equal(handoff.breakpointDiff.remainingTemporary.length, 0);
+  assert.equal(handoff.breakpointDiff.counts.added, 2);
+  assert.equal(handoff.breakpointDiff.counts.removed, 2);
+  assert.equal(handoff.breakpointDiff.counts.remainingTemporary, 0);
+  assert.deepEqual(
+    handoff.breakpointDiff.temporaryRemoved.map((item) => item.handle).sort(),
+    [temp1.value.handle, temp2.value.handle].sort(),
+    '每个临时断点仅删除一次，不得重复删除',
+  );
+
+  // 交还后保持 halted，未自动继续。
+  await sleep(80);
+  const observed = await h.observed(sessionId);
+  assert.equal(observed.takeover, null);
+  assert.equal(observed.cpu.state, 'halted');
+  assert.equal(observed.cpu.halted, true);
+  const finalState = await h.debug('state', { devSessionId: sessionId, generation });
+  assert.equal(finalState.ok, true, JSON.stringify(finalState));
+  assert.equal(finalState.value.stop.stopId, refreshStop.stopId);
+  assert.equal(finalState.value.stop.reason, 'breakpoint_hit');
+});

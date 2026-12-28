@@ -1672,21 +1672,25 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     record.takeoverCleanupOwnership = null;
   }
 
+  /** 有效清理归属快照只在同一现场（stopId/coreState 未变）时可用。 */
+  function validTakeoverCleanupOwnershipOf(record) {
+    const existing = record.takeoverCleanupOwnership;
+    if (existing === null || existing === undefined) return null;
+    const stopId = record.stop?.stopId ?? null;
+    const coreState = record.lastCores?.[0]?.state ?? 'unknown';
+    return existing.stopId === stopId && existing.coreState === coreState ? existing : null;
+  }
+
   /**
    * 清理前占用快照。首次 release 部分清理失败后重试仍沿用同一份归属（即使命中的
    * 临时断点已从 active 移除）；单步/恢复/新停机现场会使旧快照失效并重新捕获。
    */
   function takeoverCleanupOwnershipFor(record, tempState) {
-    const stopId = record.stop?.stopId ?? null;
-    const coreState = record.lastCores?.[0]?.state ?? 'unknown';
-    const existing = record.takeoverCleanupOwnership;
-    if (existing !== null && existing !== undefined
-      && existing.stopId === stopId && existing.coreState === coreState) {
-      return existing;
-    }
+    const existing = validTakeoverCleanupOwnershipOf(record);
+    if (existing !== null) return existing;
     const ownership = {
-      stopId,
-      coreState,
+      stopId: record.stop?.stopId ?? null,
+      coreState: record.lastCores?.[0]?.state ?? 'unknown',
       original: [...record.breakpoints.values()].map((item) => ({ ...item })),
       temporary: [...tempState.active.values()].map((item) => ({ ...item })),
       capturedAt: now(),
@@ -1742,7 +1746,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function recordHaltTransition(record, { before, after, pc, source = 'state', ownership = null }) {
     if (before !== 'running' || after !== 'halted') return null;
-    const reason = haltReasonFor(record, pc, { ownership });
+    // 首次 running -> halted 统一选取有效清理归属快照（release 重试/只读 state
+    // 刷新/capture 预检同口径），先按本次有效 PC 归因，再由 recordStop 消费快照。
+    const effectiveOwnership = ownership ?? validTakeoverCleanupOwnershipOf(record);
+    const reason = haltReasonFor(record, pc, { ownership: effectiveOwnership });
     const stop = nextStop(reason.reason, reason.reason === 'halted' ? 'target' : 'hardware', 0, {
       before: 'running',
       after: 'halted',
