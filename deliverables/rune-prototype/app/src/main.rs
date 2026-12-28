@@ -13,6 +13,7 @@
 // R5 §1：release 是 GUI 子系统（PE subsystem=2），不弹控制台；debug/test 保持控制台可看日志。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod debug_takeover;
 mod display;
 mod event_hub;
 mod flash;
@@ -586,12 +587,13 @@ struct State {
     /// B6：Debug 只读观测缓存（只消费 shell-only `devices.list`/`devices.state` 的 `recent`；
     /// 窗口零 `debug.*`，场景展开只读本地缓存、不发请求）。
     observe: observe::Store,
-    /// PR-B：人工主动接管的本地交互状态（确认框/在途请求/失败/清理未确认快照）。
+    /// PR-B / item 243：人工主动接管的本地交互状态（确认框/在途请求/失败/清理未确认快照/扩展控制与交接摘要）。
     debug_confirm: Option<DebugConfirm>,
     debug_pending: Option<DebugPending>,
     debug_error: Option<DebugError>,
     debug_cleanup_failed: Option<DebugCleanupFailure>,
     debug_request_seq: u64,
+    debug_takeover: debug_takeover::DebugTakeoverPanel,
     /// B6：每个会话当前展开的记录 key（本地 UI 状态；键为 sessionId；分栏各会话独立）。
     observe_reading: std::collections::HashMap<String, String>,
     /// B6：每个会话的记录面板是否展开（按需展开；纯本地切换，零请求）。
@@ -1168,6 +1170,7 @@ impl Default for State {
             debug_error: None,
             debug_cleanup_failed: None,
             debug_request_seq: debug_request_seed(),
+            debug_takeover: debug_takeover::DebugTakeoverPanel::default(),
             observe_reading: std::collections::HashMap::new(),
             observe_open: std::collections::HashMap::new(),
             history: history::HistoryState::default(),
@@ -2192,6 +2195,15 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             changed = true;
         } else {
             tx.wake_at(s.copy_deadline);
+        }
+    }
+    if s.debug_takeover.handoff_copied_until > 0.0 {
+        if now >= s.debug_takeover.handoff_copied_until {
+            s.debug_takeover.handoff_copied_until = 0.0;
+            s.mark_dirty(region::LOG | region::OBSERVE);
+            changed = true;
+        } else {
+            tx.wake_at(s.debug_takeover.handoff_copied_until);
         }
     }
     // R1（item 21）：悬停详情浮窗 0.8s 延迟 / 200ms 宽限。

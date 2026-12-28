@@ -116,7 +116,7 @@ pub struct SessionInfo {
     pub debug: Option<DebugSessionInfo>,
 }
 
-/// PR-B：本机人工主动接管的观测投影（与 sessionId + generation 绑定）。
+/// PR-B / item 243：本机人工主动接管的观测投影（与 sessionId + generation 绑定）。
 #[derive(Clone, Debug, PartialEq)]
 pub struct DebugTakeoverInfo {
     pub active: bool,
@@ -124,6 +124,9 @@ pub struct DebugTakeoverInfo {
     pub kind: String,
     pub session_id: String,
     pub generation: u64,
+    pub handoff_id: Option<String>,
+    pub measurement_point: Option<String>,
+    pub measurement_intent: Option<String>,
     pub acquired_at: f64,
 }
 
@@ -614,13 +617,14 @@ pub(crate) enum HostCommand {
         name: Option<String>,
         serial: Option<SerialConfigPatch>,
     },
-    /// PR-B：调试会话人工主动接管（壳专用 `shell.debug.takeover`）。
+    /// PR-B / item 243：调试会话人工主动接管（壳专用 `shell.debug.takeover`）。
     DebugTakeover {
         request_id: u64,
         op: String,
         project_key: String,
         session_id: String,
         generation: u64,
+        options: crate::debug_takeover::DebugTakeoverOptions,
     },
     /// PR-3：持久会话轮次摘要懒加载（Host 稳定游标优先于 offset）。
     PersistentRounds {
@@ -767,17 +771,30 @@ fn run_commands(
             send_main(&events, HostEvent::B6 { request_id: request.request_id, outcome });
         });
     }
-    // PR-B：人工主动接管（acquire/release/halt/resume/close）经独立单槽线程，
-    // 不阻塞输入；Host 响应（含读回观测）由主线程按 request_id 核对。
+    // PR-B / item 243：人工主动接管（acquire/release/halt/resume/close/step/breakpoint_temp_set/run_to_breakpoint）
+    // 经独立单槽线程，不阻塞输入；Host 响应（含读回观测与交接摘要）由主线程按 request_id 核对。
     let (takeover_tx, takeover_rx) = std::sync::mpsc::sync_channel::<(
-        Endpoint, u64, String, String, String, u64,
+        Endpoint, u64, String, String, String, u64, crate::debug_takeover::DebugTakeoverOptions,
     )>(2);
     {
         let events = tx.clone();
-        thread::spawn(move || while let Ok((ep, request_id, op, project_key, session_id, generation)) = takeover_rx.recv() {
-            let params = debug_takeover_params(&op, &project_key, &session_id, generation, request_id);
+        thread::spawn(move || while let Ok((ep, request_id, op, project_key, session_id, generation, options)) = takeover_rx.recv() {
+            let params = debug_takeover_params_with_options(
+                &op,
+                &project_key,
+                &session_id,
+                generation,
+                request_id,
+                &options,
+            );
+            let timeout = if op == "run_to_breakpoint" {
+                let wait_ms = u64::from(options.wait_timeout_ms.unwrap_or(10_000));
+                Duration::from_millis(wait_ms.saturating_add(15_000).max(20_000))
+            } else {
+                Duration::from_secs(20)
+            };
             let outcome = rpc_envelope(
-                &ep.host, ep.port, &ep.token, "shell.debug.takeover", &params, Duration::from_secs(20),
+                &ep.host, ep.port, &ep.token, "shell.debug.takeover", &params, timeout,
             );
             send_main(&events, HostEvent::DebugTakeover {
                 request_id, session_id, generation, op, outcome,
@@ -926,7 +943,7 @@ fn run_commands(
             }
             continue;
         }
-        if let HostCommand::DebugTakeover { request_id, op, project_key, session_id, generation } = command {
+        if let HostCommand::DebugTakeover { request_id, op, project_key, session_id, generation, options } = command {
             let failure = |code: &str, message: &str| RpcFailure {
                 code: code.to_string(),
                 message: message.to_string(),
@@ -937,7 +954,7 @@ fn run_commands(
             match current {
                 Some(ep) => {
                     let queued = takeover_tx.try_send((
-                        ep, request_id, op.clone(), project_key, session_id.clone(), generation,
+                        ep, request_id, op.clone(), project_key, session_id.clone(), generation, options,
                     ));
                     if queued.is_err() {
                         send_main(&tx, HostEvent::DebugTakeover {
@@ -2355,17 +2372,34 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
             }
             true
         })
-        .map(|value| DebugTakeoverInfo {
-            active: true,
-            actor: value.get("actor").and_then(Json::as_str).unwrap_or("human").to_string(),
-            kind: value.get("kind").and_then(Json::as_str).unwrap_or("shell").to_string(),
-            session_id: value
-                .get("sessionId")
-                .and_then(Json::as_str)
-                .unwrap_or(session_id.as_str())
-                .to_string(),
-            generation: value.get("generation").and_then(Json::as_f64).unwrap_or(generation as f64).max(0.0) as u64,
-            acquired_at: value.get("acquiredAt").and_then(Json::as_f64).unwrap_or(0.0),
+        .map(|value| {
+            let opt_field = |obj: &Json, key: &str| {
+                obj.get(key)
+                    .and_then(Json::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_string)
+            };
+            let measurement = value.get("measurement");
+            DebugTakeoverInfo {
+                active: true,
+                actor: value.get("actor").and_then(Json::as_str).unwrap_or("human").to_string(),
+                kind: value.get("kind").and_then(Json::as_str).unwrap_or("shell").to_string(),
+                session_id: value
+                    .get("sessionId")
+                    .and_then(Json::as_str)
+                    .unwrap_or(session_id.as_str())
+                    .to_string(),
+                generation: value.get("generation").and_then(Json::as_f64).unwrap_or(generation as f64).max(0.0) as u64,
+                handoff_id: opt_field(value, "handoffId"),
+                measurement_point: measurement
+                    .and_then(|m| opt_field(m, "point"))
+                    .or_else(|| opt_field(value, "measurementPoint")),
+                measurement_intent: measurement
+                    .and_then(|m| opt_field(m, "intent"))
+                    .or_else(|| opt_field(value, "measurementIntent")),
+                acquired_at: value.get("acquiredAt").and_then(Json::as_f64).unwrap_or(0.0),
+            }
         });
     let link_state = {
         let value = link.and_then(|v| v.get("state")).and_then(Json::as_str).unwrap_or("");
@@ -3494,7 +3528,45 @@ fn rpc_envelope(
     }
 }
 
-/// PR-B：`shell.debug.takeover` 参数（sessionId+generation 绑定 + 每次动作唯一 requestId）。
+/// PR-B / item 243：`shell.debug.takeover` 参数（sessionId+generation 绑定 + 每次动作唯一 requestId + 可选扩展字段）。
+fn debug_takeover_params_with_options(
+    op: &str,
+    project_key: &str,
+    session_id: &str,
+    generation: u64,
+    request_id: u64,
+    options: &crate::debug_takeover::DebugTakeoverOptions,
+) -> String {
+    let mut parts = vec![
+        format!("\"projectKey\":\"{}\"", json_escape(project_key)),
+        format!("\"op\":\"{}\"", json_escape(op)),
+        format!("\"sessionId\":\"{}\"", json_escape(session_id)),
+        format!("\"generation\":{generation}"),
+        format!("\"requestId\":\"window-takeover-{request_id}-{op}-{generation}\""),
+    ];
+    if let Some(handoff_id) = options.handoff_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("\"handoffId\":\"{}\"", json_escape(handoff_id)));
+    }
+    if let Some(point) = options.measurement_point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("\"measurementPoint\":\"{}\"", json_escape(point)));
+    }
+    if let Some(intent) = options.measurement_intent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("\"measurementIntent\":\"{}\"", json_escape(intent)));
+    }
+    if let Some(address) = options.address.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("\"address\":\"{}\"", json_escape(address)));
+    }
+    if let Some(length) = options.length {
+        parts.push(format!("\"length\":{length}"));
+    }
+    if let Some(wait_timeout_ms) = options.wait_timeout_ms {
+        parts.push(format!("\"waitTimeoutMs\":{wait_timeout_ms}"));
+    }
+    format!("{{{}}}", parts.join(","))
+}
+
+/// PR-B：`shell.debug.takeover` 基础参数（无扩展字段）。
+#[cfg_attr(not(test), allow(dead_code))]
 fn debug_takeover_params(
     op: &str,
     project_key: &str,
@@ -3502,15 +3574,13 @@ fn debug_takeover_params(
     generation: u64,
     request_id: u64,
 ) -> String {
-    format!(
-        "{{\"projectKey\":\"{}\",\"op\":\"{}\",\"sessionId\":\"{}\",\"generation\":{},\"requestId\":\"window-takeover-{}-{}-{}\"}}",
-        json_escape(project_key),
-        json_escape(op),
-        json_escape(session_id),
+    debug_takeover_params_with_options(
+        op,
+        project_key,
+        session_id,
         generation,
         request_id,
-        op,
-        generation,
+        &crate::debug_takeover::DebugTakeoverOptions::default(),
     )
 }
 
@@ -5605,6 +5675,117 @@ mod r1_review_fixes {
         assert!(other_window.contains("\"requestId\":\"window-takeover-2002-acquire-2\""), "other={other_window}");
         let other_action = super::debug_takeover_params("acquire", "p", "dbg-1", 2, 1002);
         assert_ne!(first, other_action, "同一窗口的新动作必须使用不同 requestId/key");
+    }
+
+    #[test]
+    fn debug_takeover_extended_params_serialize_only_present_optional_fields() {
+        let acquire = super::debug_takeover_params_with_options(
+            "acquire",
+            "demo",
+            "dbg-1",
+            2,
+            101,
+            &crate::debug_takeover::DebugTakeoverOptions {
+                measurement_point: Some("TP12 / UART_TX".into()),
+                measurement_intent: Some("确认初始化寄存器".into()),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_json(&acquire).expect("acquire json");
+        assert_eq!(parsed.get("op").and_then(Json::as_str), Some("acquire"));
+        assert_eq!(parsed.get("measurementPoint").and_then(Json::as_str), Some("TP12 / UART_TX"));
+        assert_eq!(parsed.get("measurementIntent").and_then(Json::as_str), Some("确认初始化寄存器"));
+        assert!(parsed.get("address").is_none());
+        assert!(parsed.get("length").is_none());
+        assert!(parsed.get("waitTimeoutMs").is_none());
+
+        let temp_bp = super::debug_takeover_params_with_options(
+            "breakpoint_temp_set",
+            "demo",
+            "dbg-1",
+            2,
+            102,
+            &crate::debug_takeover::DebugTakeoverOptions {
+                address: Some("0x403c8ab8".into()),
+                length: Some(4),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_json(&temp_bp).expect("bp json");
+        assert_eq!(parsed.get("op").and_then(Json::as_str), Some("breakpoint_temp_set"));
+        assert_eq!(parsed.get("address").and_then(Json::as_str), Some("0x403c8ab8"));
+        assert_eq!(parsed.get("length").and_then(Json::as_f64), Some(4.0));
+
+        let run_bp = super::debug_takeover_params_with_options(
+            "run_to_breakpoint",
+            "demo",
+            "dbg-1",
+            2,
+            103,
+            &crate::debug_takeover::DebugTakeoverOptions {
+                address: Some("0x403c8ab8".into()),
+                length: Some(2),
+                wait_timeout_ms: Some(1500),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_json(&run_bp).expect("run json");
+        assert_eq!(parsed.get("op").and_then(Json::as_str), Some("run_to_breakpoint"));
+        assert_eq!(parsed.get("address").and_then(Json::as_str), Some("0x403c8ab8"));
+        assert_eq!(parsed.get("length").and_then(Json::as_f64), Some(2.0));
+        assert_eq!(parsed.get("waitTimeoutMs").and_then(Json::as_f64), Some(1500.0));
+
+        let release = super::debug_takeover_params_with_options(
+            "release",
+            "demo",
+            "dbg-1",
+            2,
+            104,
+            &crate::debug_takeover::DebugTakeoverOptions {
+                handoff_id: Some("handoff-dbg-1-g2-1".into()),
+                measurement_point: Some("TP12".into()),
+                measurement_intent: Some("核对波形".into()),
+                ..Default::default()
+            },
+        );
+        let parsed = parse_json(&release).expect("release json");
+        assert_eq!(parsed.get("op").and_then(Json::as_str), Some("release"));
+        assert_eq!(parsed.get("handoffId").and_then(Json::as_str), Some("handoff-dbg-1-g2-1"));
+        assert_eq!(parsed.get("measurementPoint").and_then(Json::as_str), Some("TP12"));
+        assert_eq!(parsed.get("measurementIntent").and_then(Json::as_str), Some("核对波形"));
+    }
+
+    #[test]
+    fn parse_debug_observation_preserves_handoff_id_and_measurement_metadata() {
+        let json = parse_json(r#"{
+            "observation":{
+                "sessionId":"dbg-1",
+                "projectKey":"demo",
+                "deviceRef":"esp32s3:AA",
+                "probeRef":"usb-jtag:AA",
+                "state":"open",
+                "generation":2,
+                "cpu":{"state":"halted","halted":true,"source":"openocd"},
+                "link":{"state":"online"},
+                "occupancy":"busy",
+                "agent":"agent-alpha",
+                "takeover":{
+                    "active":true,
+                    "actor":"human",
+                    "kind":"shell",
+                    "sessionId":"dbg-1",
+                    "generation":2,
+                    "handoffId":"handoff-dbg-1-g2-1",
+                    "measurement":{"point":"TP12 / UART_TX","intent":"测波特率分频"},
+                    "acquiredAt":100
+                }
+            }
+        }"#).expect("obs json");
+        let obs = super::parse_debug_observation(&json).expect("parsed obs");
+        let takeover = obs.takeover.expect("takeover");
+        assert_eq!(takeover.handoff_id.as_deref(), Some("handoff-dbg-1-g2-1"));
+        assert_eq!(takeover.measurement_point.as_deref(), Some("TP12 / UART_TX"));
+        assert_eq!(takeover.measurement_intent.as_deref(), Some("测波特率分频"));
     }
 
     const PURE_DEBUG_PERSISTENT_NO_TAKEOVER: &str = r#"{
