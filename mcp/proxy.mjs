@@ -680,6 +680,35 @@ export function createHostLink({
     for (const record of [...registrations]) retireRecord(record);
   }
 
+  /** 只有 URL、root token、pid、协议代次全部一致，才认为是同一 Host 实例（单令牌过期≠重启）。 */
+  function sameHostInstance(left, right) {
+    return left !== null && left !== undefined && right !== null && right !== undefined
+      && left.url === right.url
+      && left.token === right.token
+      && left.pid === right.pid
+      && left.protocol === right.protocol
+      && left.devSessionModelVersion === right.devSessionModelVersion;
+  }
+
+  /**
+   * 同一 Host 实例内单把项目令牌失效（空闲 TTL 清扫/单令牌撤销）：只剔除失败调用实际使用的
+   * 那把令牌及其注册记录，不碰其他项目的缓存、在途注册/调用、注销队列或连接归属。
+   * 若并发重注册已把缓存换成新令牌，按 token 匹配避免误删新令牌。
+   */
+  function invalidateProjectToken(url, project, usedToken) {
+    if (typeof url !== 'string' || typeof usedToken !== 'string' || usedToken === '') return;
+    const key = `${url}\0${project}`;
+    const cached = tokenCache.get(key);
+    if (cached !== undefined && cached.token === usedToken) tokenCache.delete(key);
+    const matching = [];
+    for (const record of registrations) {
+      if (record.url === url && record.project === project && record.token === usedToken && !record.retired) {
+        matching.push(record);
+      }
+    }
+    for (const record of matching) retireRecord(record);
+  }
+
   /** 主机回的 `host/unauthorized`：信封里的码，或 401 无信封被客户端归一成的同一个码。 */
   const tokenExpired = (outcome) => (outcome.kind === 'refused'
     ? outcome.error?.code === 'host/unauthorized'
@@ -893,16 +922,23 @@ export function createHostLink({
   async function attempt(toolName, request, project, signal = null, deadlineMs = undefined) {
     const target = toolName === 'serial_status' ? await ensureLiveLink() : await ensureLink();
     if (target.ok !== true) return { kind: 'refused', error: target.error };
+    const usedHost = {
+      url: target.url,
+      token: target.token,
+      pid: target.pid,
+      protocol: target.protocol,
+      devSessionModelVersion: target.devSessionModelVersion,
+    };
     const pass = await acquireProjectToken(target, project);
-    if (pass.ok !== true) return { kind: 'refused', error: pass.error };
+    if (pass.ok !== true) return { kind: 'refused', error: pass.error, usedHost };
     // §8.1：debug.* 不进入公开 /rpc 动作面；MCP 工具经 /mcp 的 tools/call 进入同一个 Host 服务。
     // 租约从取得令牌（含注册返回前的等待者计数）一直占用到调用收尾，LRU/关闭不得提前注销。
     const options = deadlineMs === undefined ? { signal } : { signal, deadlineMs };
     try {
-      if (toolName.startsWith('debug_')) {
-        return await client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options);
-      }
-      return await client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
+      const outcome = toolName.startsWith('debug_')
+        ? await client.mcp({ url: target.url, token: pass.token }, toolName, request.params, options)
+        : await client.rpc({ url: target.url, token: pass.token }, request.action, request.params, options);
+      return { ...outcome, usedHost, usedToken: pass.token };
     } finally {
       pass.release();
     }
@@ -911,8 +947,12 @@ export function createHostLink({
   /**
    * 一次工具调用落到主机。
    *
-   * `host/unauthorized` 说明主机重启过——两把令牌全失效（§4.1）。这时清缓存、**重读发现文件**
-   * 拿新 root token、重新注册，再试一次；只重试一次，绝不进循环（U20 评审 N2 的接手点）。
+   * `host/unauthorized` 先**重读发现文件**再判定：
+   * - 同一 Host 实例（URL/root token/pid/协议代次一致）：只是本次调用的项目令牌失效
+   *   （例如 Host 空闲租约清扫），仅剔除该令牌与对应注册记录，保留其他项目的有效令牌、
+   *   在途请求/注册与发现选择；
+   * - Host 确实重启过（身份变化）：按 §4.1 清全部项目缓存与注册，重新注册后再试一次。
+   * 两种情况都只重试一次，绝不进循环（U20 评审 N2 的接手点）。
    *
    * @param {string} toolName
    * @param {{ action: string, params: object }} request
@@ -932,15 +972,36 @@ export function createHostLink({
     }
     const result = outcome.kind === 'refused' ? { ok: false, error: outcome.error } : outcome.result;
     if (!tokenExpired(outcome) || retried) return result;
-    forget();
+    const failedHost = outcome.usedHost ?? link;
     const found = await discover();
     if (found === null) {
+      if (failedHost !== null && failedHost !== undefined && outcome.usedToken !== undefined) {
+        invalidateProjectToken(failedHost.url, project, outcome.usedToken);
+      }
       warn('[mcp] 令牌失效，但重读发现文件没有找回主机');
       return result;
     }
+    const sameHost = sameHostInstance(failedHost, found);
+    if (!sameHost) {
+      // 并发调用同时撞上重启时，可能已有另一笔调用清过旧代并切到新 Host；此时不能再次
+      // forget() 掉它刚注册的新令牌，只定向剔除本次失败调用使用的旧令牌。
+      if (sameHostInstance(link, found)) {
+        if (outcome.usedToken !== undefined) {
+          invalidateProjectToken(failedHost.url, project, outcome.usedToken);
+        }
+      } else {
+        forget();
+      }
+    } else if (outcome.usedToken !== undefined) {
+      invalidateProjectToken(failedHost.url, project, outcome.usedToken);
+    }
     link = found;
     connectedOnce = true;
-    warn(`[mcp] 令牌失效（主机重启过），已重读发现文件并重新注册（pid ${found.pid}）`);
+    if (sameHost) {
+      warn(`[mcp] 项目令牌失效（同一主机实例），仅刷新该令牌并重新注册（pid ${found.pid}）`);
+    } else {
+      warn(`[mcp] 令牌失效（主机重启过），已重读发现文件并重新注册（pid ${found.pid}）`);
+    }
     return exchange(toolName, request, project, true, signal, deadlineMs);
   }
 
