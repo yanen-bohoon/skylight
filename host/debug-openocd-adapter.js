@@ -27,6 +27,11 @@ import { dirname, resolve } from 'node:path';
 import { createProcessTreeTracker } from './debug-process-tree.js';
 import { createBoundedText } from './flash-tool.js';
 import {
+  formatOffsetHex,
+  parseOffsetValue,
+  parseSizeValue,
+} from './firmware-image.js';
+import {
   cancelledResult,
   deadlineExceededResult,
   failure,
@@ -47,6 +52,8 @@ export const DEBUG_OPENOCD_CONNECT_TIMEOUT_MS = 3_000;
 export const DEBUG_OPENOCD_CONNECTION_LOG_SETTLE_MS = 500;
 export const DEBUG_OPENOCD_CLOSE_GRACE_MS = 1_000;
 export const DEBUG_OPENOCD_KILL_WAIT_MS = 1_500;
+export const DEBUG_OPENOCD_FLASH_TIMEOUT_MS = 120_000;
+export const DEBUG_OPENOCD_FLASH_PATH_MAX_CHARS = 4096;
 
 /** Tcl RPC 的结果包一层 catch：错误和正常结果都以固定前缀回来，不靠猜。 */
 const TCL_OK = '##SKYLIGHT-OK:';
@@ -92,6 +99,68 @@ export function buildOpenOcdArgs({
 /** OpenOCD 安装树里的 scripts 目录：`<root>/bin/openocd.exe` → `<root>/share/openocd/scripts`。 */
 export function openOcdScriptsDirFor(command) {
   return resolve(dirname(command), '..', 'share', 'openocd', 'scripts');
+}
+
+function assertTclWordText(value, label) {
+  if (typeof value !== 'string') throw new TypeError(`${label} must be a string`);
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x1a || code < 0x20 || code === 0x7f) {
+      throw new TypeError(`${label} must not contain control characters`);
+    }
+  }
+  return value;
+}
+
+/**
+ * 把单个路径/参数编码成 Tcl 双引号词，转义反斜杠、双引号、$ 与方括号，
+ * 并拒绝控制字符（含 Tcl 帧分隔符 0x1A），避免命令注入或分帧破坏。
+ */
+export function quoteOpenOcdTclWord(value) {
+  const text = assertTclWordText(value, 'Tcl word');
+  return `"${text.replace(/[\\"$[\]]/g, (char) => `\\${char}`)}"`;
+}
+
+/** OpenOCD/ESP32 `program_esp <image_file> <offset> <verify>` 命令构造。 */
+export function buildOpenOcdFlashProgramCommand({ imagePath, offset, verify = true } = {}) {
+  if (typeof imagePath !== 'string' || imagePath.trim() === '') {
+    throw new TypeError('OpenOCD flash imagePath must be a non-empty string');
+  }
+  const pathText = assertTclWordText(imagePath.trim(), 'OpenOCD flash imagePath');
+  if (pathText.length > DEBUG_OPENOCD_FLASH_PATH_MAX_CHARS) {
+    throw new TypeError('OpenOCD flash imagePath is too long');
+  }
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    throw new TypeError('OpenOCD flash offset must be a non-negative hex or decimal offset');
+  }
+  if (typeof verify !== 'boolean') throw new TypeError('OpenOCD flash verify must be a boolean');
+  const offsetHex = formatOffsetHex(parsedOffset);
+  return {
+    command: `program_esp ${quoteOpenOcdTclWord(pathText)} ${offsetHex} ${verify ? 1 : 0}`,
+    offsetHex,
+    verify,
+  };
+}
+
+/** OpenOCD `flash erase_address <address> <length>` 命令构造（显式范围，不猜整片）。 */
+export function buildOpenOcdFlashEraseCommand({ offset, size } = {}) {
+  const parsedOffset = parseOffsetValue(offset);
+  if (parsedOffset === null) {
+    throw new TypeError('OpenOCD erase offset must be a non-negative hex or decimal offset');
+  }
+  const parsedSize = parseSizeValue(size);
+  if (parsedSize === null || parsedSize <= 0) {
+    throw new TypeError('OpenOCD erase size must be a positive size');
+  }
+  const offsetHex = formatOffsetHex(parsedOffset);
+  const sizeHex = formatOffsetHex(parsedSize);
+  return {
+    command: `flash erase_address ${offsetHex} ${sizeHex}`,
+    offsetHex,
+    sizeHex,
+    size: parsedSize,
+  };
 }
 
 function macMatchOf(text) {
@@ -2302,6 +2371,78 @@ export function createOpenOcdAdapter({
     };
   }
 
+  /**
+   * OpenOCD/ESP32 Flash 编程：发送 `program_esp <image> <offset> <verify>`。
+   * 只做 Tcl 命令边界与进程生命周期，不写 Flash 语义判定（由 Flash 后端解释输出）。
+   */
+  async function flashProgramImpl({ operationId, signal, timeoutMs, params = {} }) {
+    let built;
+    try {
+      built = buildOpenOcdFlashProgramCommand(params);
+    } catch (error) {
+      return failure('session/validation-failed', error instanceof Error ? error.message : String(error), {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    if (params.timeoutMs !== undefined && (!Number.isInteger(params.timeoutMs) || params.timeoutMs <= 0)) {
+      return failure('session/validation-failed', 'timeoutMs must be a positive integer', {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    const limit = Number.isInteger(params.timeoutMs) && params.timeoutMs > 0 ? params.timeoutMs : DEBUG_OPENOCD_FLASH_TIMEOUT_MS;
+    const selected = await selectCpu0({ operationId, signal, timeoutMs: limit });
+    if (selected !== null) return selected;
+    const reply = await sendCommand(built.command, { operationId, signal, timeoutMs: limit });
+    if (reply.ok !== true) {
+      targetStateUnknown = true;
+      return reply;
+    }
+    return {
+      ok: true,
+      value: {
+        offset: built.offsetHex,
+        verify: built.verify,
+        output: typeof reply.value === 'string' ? reply.value : String(reply.value ?? ''),
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
+  /** OpenOCD Flash 擦除：只按显式 address/size 发 `flash erase_address`，不猜整片范围。 */
+  async function flashEraseImpl({ operationId, signal, timeoutMs, params = {} }) {
+    let built;
+    try {
+      built = buildOpenOcdFlashEraseCommand(params);
+    } catch (error) {
+      return failure('session/validation-failed', error instanceof Error ? error.message : String(error), {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    if (params.timeoutMs !== undefined && (!Number.isInteger(params.timeoutMs) || params.timeoutMs <= 0)) {
+      return failure('session/validation-failed', 'timeoutMs must be a positive integer', {
+        details: { reason: 'flash-params-invalid', stage: 'preflight' },
+      });
+    }
+    const limit = Number.isInteger(params.timeoutMs) && params.timeoutMs > 0 ? params.timeoutMs : DEBUG_OPENOCD_FLASH_TIMEOUT_MS;
+    const selected = await selectCpu0({ operationId, signal, timeoutMs: limit });
+    if (selected !== null) return selected;
+    const reply = await sendCommand(built.command, { operationId, signal, timeoutMs: limit });
+    if (reply.ok !== true) {
+      targetStateUnknown = true;
+      return reply;
+    }
+    return {
+      ok: true,
+      value: {
+        offset: built.offsetHex,
+        size: built.size,
+        sizeHex: built.sizeHex,
+        output: typeof reply.value === 'string' ? reply.value : String(reply.value ?? ''),
+        ...typeof operationId === 'string' ? { operationId } : {},
+      },
+    };
+  }
+
   async function listDebugRegisters({ kind, operationId, signal, timeoutMs }) {
     const command = kind === 'watchpoint' ? 'wp' : 'bp';
     const reply = await sendCommand(command, { operationId, signal, timeoutMs });
@@ -2494,6 +2635,7 @@ export function createOpenOcdAdapter({
     const METHODS = [
       'open', 'state', 'capture', 'live-read', 'halt', 'resume',
       'step', 'reset', 'breakpoint-set', 'breakpoint-remove', 'watchpoint-set', 'watchpoint-remove',
+      'flash-program', 'flash-erase',
     ];
     if (!METHODS.includes(name)) {
       return Promise.resolve(failure('session/validation-failed', `未知 OpenOCD 调试方法 ${name}`, {
@@ -2523,7 +2665,9 @@ export function createOpenOcdAdapter({
       if (name === 'breakpoint-set') return breakpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'breakpoint-remove') return breakpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
       if (name === 'watchpoint-set') return watchpointSetImpl({ operationId: operationIdOf, signal, timeoutMs, params });
-      return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'watchpoint-remove') return watchpointRemoveImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      if (name === 'flash-program') return flashProgramImpl({ operationId: operationIdOf, signal, timeoutMs, params });
+      return flashEraseImpl({ operationId: operationIdOf, signal, timeoutMs, params });
     });
   }
 

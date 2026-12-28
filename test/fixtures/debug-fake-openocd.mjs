@@ -20,7 +20,8 @@
  *   bp-hit-delayed / bp-hit-delayed-pc-fail / watchpoint-halt-delayed /
  *   crash-during-settle / link-drop-settle / orphan-grandchild /
  *   cpu0-ocd-id-decoy / cpu1-exam-failed-only /
- *   cpu1-ocd-id-split / cpu1-ocd-id-single-nonzero
+ *   cpu1-ocd-id-split / cpu1-ocd-id-single-nonzero /
+ *   flash-error / flash-verify-fail / flash-hang / flash-noisy（Flash 命令边界夹具）
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1、
@@ -238,6 +239,22 @@ function parseWrapper(script) {
   const match = /^if \{\[catch \{([\s\S]*?)\} __skylight_err\]\} \{([\s\S]*?)\} else \{([\s\S]*?)\}$/.exec(text);
   if (match === null) return null;
   return { inner: match[1].trim(), errBranch: match[2].trim(), okBranch: match[3].trim() };
+}
+
+/** 解析适配器发出的 `program_esp "<escaped path>" <offset> <verify>`（双引号词还原转义）。 */
+function parseProgramEspCommand(inner) {
+  const match = /^program_esp (?:"((?:[^"\\]|\\.)*)"|(\S+)) (0x[0-9a-fA-F]+|\d+) ([01])$/.exec(inner);
+  if (match === null) return null;
+  const imagePath = match[1] !== undefined ? match[1].replace(/\\(.)/g, '$1') : match[2];
+  const offsetNumber = match[3].toLowerCase().startsWith('0x')
+    ? Number.parseInt(match[3].slice(2), 16)
+    : Number.parseInt(match[3], 10);
+  if (!Number.isSafeInteger(offsetNumber) || offsetNumber < 0) return null;
+  return {
+    imagePath,
+    offset: `0x${offsetNumber.toString(16)}`,
+    verify: match[4] === '1',
+  };
 }
 
 /** 执行 `set __skylight_ret "<pattern>"` 的变量替换；未定义变量按 Tcl 语义报错。 */
@@ -634,6 +651,35 @@ async function executeCommand(inner) {
     };
     if (!Object.hasOwn(values, name)) return { ok: false, error: `register ${name} not found in current target` };
     return { ok: true, value: `${name} (/32): ${values[name]}` };
+  }
+  if (inner.startsWith('program_esp')) {
+    const parsed = parseProgramEspCommand(inner);
+    if (parsed === null) return { ok: false, error: 'invalid program_esp arguments' };
+    if (mode === 'flash-hang') return new Promise(() => {});
+    if (mode === 'flash-error') return { ok: false, error: 'flash write failed (fake)' };
+    if (mode === 'flash-verify-fail') return { ok: false, error: `Verify failed at ${parsed.offset} (fake)` };
+    if (mode === 'flash-noisy') {
+      // 超过后端 8 KiB 输出边界的合成噪声：tail 末尾标记用于断言“保留最后 limit 字符”。
+      process.stderr.write(`noise-error-${'e'.repeat(12000)}\n`);
+      return { ok: true, value: `noise-output-${'o'.repeat(12000)}-TAIL-MARKER` };
+    }
+    const lines = [
+      '** Programming Started **',
+      `program_esp image=${parsed.imagePath} offset=${parsed.offset}`,
+      '** Programming Finished **',
+    ];
+    if (parsed.verify) lines.push('** Verify Started **', '** Verified OK **');
+    return { ok: true, value: lines.join('\n') };
+  }
+  if (inner.startsWith('flash erase_address')) {
+    const match = /^flash erase_address (0x[0-9a-fA-F]+|\d+) (0x[0-9a-fA-F]+|\d+)$/.exec(inner);
+    if (match === null) return { ok: false, error: 'invalid flash erase_address arguments' };
+    if (mode === 'flash-hang') return new Promise(() => {});
+    if (mode === 'flash-error') return { ok: false, error: 'flash erase failed (fake)' };
+    return {
+      ok: true,
+      value: `** Erasing flash **\nerase_address offset=${match[1]} size=${match[2]}\n** Erase Finished **`,
+    };
   }
   return { ok: false, error: `invalid command name "${inner}"` };
 }
