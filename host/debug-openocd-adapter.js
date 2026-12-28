@@ -219,6 +219,7 @@ function debugCommandFailure(reply, { address = null, kind = 'command' } = {}) {
  *   boardConfig?: string,
  *   env?: object,
  *   spawn?: Function,
+ *   platform?: string,
  *   now?: () => number,
  *   startupTimeoutMs?: number,
  *   requestTimeoutMs?: number,
@@ -240,6 +241,7 @@ export function createOpenOcdAdapter({
   boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
   env = process.env,
   spawn = nodeSpawn,
+  platform = process.platform,
   now = Date.now,
   startupTimeoutMs = DEBUG_OPENOCD_STARTUP_TIMEOUT_MS,
   requestTimeoutMs = DEBUG_OPENOCD_COMMAND_TIMEOUT_MS,
@@ -604,7 +606,7 @@ export function createOpenOcdAdapter({
     return new Promise((done) => {
       let killer = null;
       try {
-        killer = nodeSpawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
           windowsHide: true,
           stdio: 'ignore',
           shell: false,
@@ -637,12 +639,15 @@ export function createOpenOcdAdapter({
       return exitInfo !== null;
     }
     counters.kills += 1;
-    const knownExited = rootAlreadyExited || exitInfo !== null || (typeof child?.exitCode === 'number');
-    if (process.platform === 'win32') {
+    const rootExitObserved = () => rootAlreadyExited || exitInfo !== null || (typeof child?.exitCode === 'number');
+    let knownExited = rootExitObserved();
+    if (platform === 'win32') {
       // 先终止 Job 内成员：即使根进程已退出，脱离的孙进程仍在 Job 内会被一并终止。
       await processTree.terminate(1);
+      // Job terminate 是异步的，等待期间根进程的 exit 事件可能才到达；spawn taskkill 前复核，
       // 根进程已退出时 taskkill /PID 找不到任何子进程，只会白等一次进程启动；
       // 负载高时这会拖过上层关闭预算，因此仅在根进程仍可能存活时才兜底。
+      knownExited = rootExitObserved();
       if (!knownExited) await runTaskkill(pid);
     } else {
       try {
@@ -850,7 +855,7 @@ export function createOpenOcdAdapter({
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
         env,
-        detached: process.platform !== 'win32',
+        detached: platform !== 'win32',
       });
       if (Number.isInteger(child?.pid)) void processTree.createForPid(child.pid);
     } catch (error) {
