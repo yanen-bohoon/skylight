@@ -1267,10 +1267,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     entry.result = result;
     // 预检/资源准入的可重试 busy 拒绝未触碰硬件：不留在内存幂等缓存里，释放资源后
     // 同一 requestId 可重试并成功；台账本身已按 ledgerOutcomeOf 删除该未执行项。
-    const admissionRejection = result?.ok === false && result?.executed !== true
-      && (result?.retryable === true || result?.error?.retryable === true)
-      && result?.error?.code === 'busy'
-      && ['resource-budget-exhausted', 'port-group-in-use', 'resource-in-use', 'open-in-flight'].includes(result?.error?.details?.reason);
+    const offlinePreflightRejection = result?.ok === false && result?.executed !== true
+      && result?.error?.code === 'disconnected' && result?.error?.details?.offline === true;
+    const admissionRejection = offlinePreflightRejection
+      || (result?.ok === false && result?.executed !== true
+        && (result?.retryable === true || result?.error?.retryable === true)
+        && result?.error?.code === 'busy'
+        && ['resource-budget-exhausted', 'port-group-in-use', 'resource-in-use', 'open-in-flight'].includes(result?.error?.details?.reason));
     if (admissionRejection && requestCache.get(key) === entry) requestCache.delete(key);
     return result;
   }
@@ -1766,6 +1769,29 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
   }
 
+  /**
+   * ADV-002 F1：链路离线时把核状态标为 stale/unknown 并保留上次观测时间，
+   * 不把旧值冒充当前读数；不修改 record.observedAt（没有新的目标观测）。
+   */
+  function markCoreOffline(record, core, reason, offlineObservedAt) {
+    const previous = record.lastCores?.[core] ?? null;
+    const observedAt = Number.isFinite(previous?.observedAt)
+      ? previous.observedAt
+      : (Number.isFinite(record.observedAt) ? record.observedAt : record.openedAt);
+    const lastKnownState = typeof previous?.state === 'string' && previous.state !== '' ? previous.state : 'unknown';
+    record.lastCores = record.lastCores ?? {};
+    record.lastCores[core] = {
+      core,
+      state: 'unknown',
+      source: DEBUG_OPENOCD_SOURCE,
+      observedAt,
+      stale: true,
+      reason,
+      ...(lastKnownState === 'unknown' ? {} : { lastKnownState }),
+      ...(Number.isFinite(offlineObservedAt) ? { offlineObservedAt } : {}),
+    };
+  }
+
   function sessionValue(record) {
     return {
       sessionId: record.session.sessionId,
@@ -2184,6 +2210,153 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
   }
 
+  /**
+   * ADV-002：由已归一化的系统枚举结果判定探针在场/离线事实。
+   * 只认成功执行的枚举：枚举失败或存在未确认身份/歧义等错误时不冒充离线；
+   * PnP 明确报告 `interface-not-present` 视为设备已拔下，但仍保留原枚举错误供审计/脱敏。
+   */
+  function probePresenceOfParts(parts, {
+    probeRef = null,
+    mac = null,
+    failed = false,
+    errors = [],
+    scope = null,
+  } = {}) {
+    const normalizedRef = canonicalProbeRefOf(probeRef);
+    const normalizedMac = typeof mac === 'string' && MAC_PATTERN.test(mac) ? mac.toUpperCase() : null;
+    const candidates = parts.matched.filter((entry) => {
+      if (!isPlainObject(entry)) return false;
+      if (normalizedRef !== null && canonicalProbeRefOf(entry.probeRef) === normalizedRef) return true;
+      return normalizedMac !== null && probeMacOf(entry) === normalizedMac;
+    });
+    const present = candidates.some((entry) => entry.present !== false);
+    const pnpAbsent = candidates.length === 0 && errors.length > 0 && errors.every((entry) =>
+      textOf(entry?.code) === 'probe-interface-missing' && textOf(entry?.reason) === 'interface-not-present');
+    const absent = !failed && candidates.length === 0 && errors.length === 0;
+    const offline = !failed && ((candidates.length > 0 && !present) || absent || pnpAbsent);
+    const reason = offline
+      ? (pnpAbsent || (candidates.length > 0 && !present) ? 'device-unplugged' : 'probe-missing')
+      : null;
+    const observedAt = now();
+    return {
+      offline,
+      reason,
+      pnpAbsent,
+      probePresent: present,
+      probeRef: normalizedRef ?? textOf(probeRef),
+      mac: normalizedMac,
+      observedAt,
+      enumeration: {
+        executed: true,
+        matched: parts.matched.length,
+        authorized: parts.authorized.length,
+        unauthorized: parts.unauthorized.length,
+        unrecognized: parts.unrecognized,
+        errors: errors.length,
+        ...(failed ? { failed: true } : {}),
+      },
+      target: offline && scope !== null ? offlineTargetOf(scope) : null,
+    };
+  }
+
+  /** 只读探针在场证据（系统枚举/PnP present）：不启动 OpenOCD、不打开串口、不改锁。 */
+  async function probePresenceEvidence(ctx, scope, { probeRef = null, mac = null } = {}) {
+    if (!active) {
+      return {
+        offline: false, reason: 'debug-disabled', pnpAbsent: false, probePresent: null,
+        probeRef: textOf(probeRef), mac: typeof mac === 'string' ? mac.toUpperCase() : null,
+        observedAt: now(), enumeration: { executed: false, state: 'debug-disabled', errors: 0 }, target: null,
+      };
+    }
+    const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
+    let result = null;
+    let threw = false;
+    try {
+      result = await enumerator({ scope, ctx, now });
+    } catch {
+      threw = true;
+      result = null;
+    }
+    const parts = enumerationParts(result);
+    const errors = visibleProbeErrorsOf(ctx, parts.errors);
+    const failed = threw || result === null || result === undefined
+      || (isPlainObject(result) && result.failed === true);
+    return probePresenceOfParts(parts, { probeRef, mac, failed, errors, scope });
+  }
+
+  /** 离线拒绝/占用拒绝共用的结构化探针离线事实（不回显未授权候选定位器）。 */
+  function offlineFactsOf(presence) {
+    const probeStatus = {
+      state: 'offline',
+      present: false,
+      reason: presence.reason,
+      source: 'system-enumeration',
+      enumerated: presence.enumeration?.matched ?? 0,
+      authorized: presence.enumeration?.authorized ?? 0,
+      errors: presence.enumeration?.errors ?? 0,
+      observedAt: presence.observedAt,
+    };
+    return {
+      offline: true,
+      deviceOffline: true,
+      offlineReason: presence.reason,
+      probePresent: false,
+      probeStatus,
+      probe: { state: 'offline', present: false, reason: presence.reason, source: 'system-enumeration' },
+      enumeration: presence.enumeration,
+      link: {
+        state: 'offline',
+        reason: presence.reason,
+        source: 'system-enumeration',
+        observedAt: presence.observedAt,
+      },
+      ...(presence.target === null || presence.target === undefined ? {} : { target: presence.target }),
+    };
+  }
+
+  /** F2：open 预检的明确离线拒绝；未提交驱动、无副作用、不占用/不夺锁。 */
+  function offlineProbeFailure(presence) {
+    const cleanup = preSubmitCleanupSummary();
+    const facts = offlineFactsOf(presence);
+    return debugEnvelopeError('disconnected', `目标探针当前离线（${presence.reason}），拒绝连接`, {
+      stage: 'preflight',
+      executed: false,
+      retryable: true,
+      outcome: 'not-executed',
+      driverSubmitted: false,
+      cleanup,
+      details: {
+        reason: presence.reason,
+        ...facts,
+        ...(presence.probeRef === null || presence.probeRef === undefined ? {} : { probeRef: presence.probeRef }),
+        driverSubmitted: false,
+        receiptOutcome: 'not-executed',
+        cleanup,
+      },
+      next: 'reconnect or re-enumerate the probe/target, then retry debug_session open explicitly',
+    });
+  }
+
+  /** 既有互斥/占用拒绝保持原 code/reason/reference，仅在离线时补充离线事实与 probe 状态。 */
+  async function enrichBusyWithOffline(failure, { ctx, params, scope, target }) {
+    if (failure?.ok !== false || failure?.error?.code !== 'busy') return failure;
+    const presence = await probePresenceEvidence(ctx, scope, {
+      probeRef: textOf(params?.probeRef),
+      mac: target?.mac ?? null,
+    });
+    if (presence.offline !== true) return failure;
+    return {
+      ...failure,
+      error: {
+        ...failure.error,
+        details: {
+          ...(isPlainObject(failure.error.details) ? failure.error.details : {}),
+          ...offlineFactsOf(presence),
+        },
+      },
+    };
+  }
+
   async function actionProbes(ctx, params, scope) {
     const unknown = unknownKeyProblem(params, []);
     if (unknown !== null) return debugEnvelopeError('invalid_argument', `未知参数 ${unknown}`, { stage: 'validate', details: { reason: 'unknown-argument', argument: unknown } });
@@ -2342,19 +2515,29 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const probeRef = textOf(params.probeRef);
     const enumerator = typeof enumerateProbes === 'function' ? enumerateProbes : defaultEnumerateProbes;
     let result = null;
+    let threw = false;
     try {
       result = await enumerator({ scope, ctx, now });
     } catch {
+      threw = true;
       result = null;
     }
     const parts = enumerationParts(result);
     const errors = visibleProbeErrorsOf(ctx, parts.errors);
+    const failed = threw || result === null || result === undefined
+      || (isPlainObject(result) && result.failed === true);
     const list = parts.authorized;
     const canonicalRequestedProbeRef = canonicalProbeRefOf(probeRef);
     const matches = canonicalRequestedProbeRef === null
       ? []
       : list.filter((entry) => canonicalProbeRefOf(entry?.probeRef) === canonicalRequestedProbeRef);
     if (matches.length === 0) {
+      const presence = probePresenceOfParts(parts, {
+        probeRef, mac: target.mac, failed, errors, scope,
+      });
+      if (presence.offline && !presence.pnpAbsent) {
+        return { failure: offlineProbeFailure(presence) };
+      }
       return {
         failure: debugEnvelopeError('permission_denied', '请求的探针不在受控探针枚举里，拒绝连接', {
           stage: 'preflight', executed: false,
@@ -2362,6 +2545,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             reason: 'probe-ref-not-found',
             enumerated: list.length,
             ...(errors.length === 0 ? {} : { enumerationErrors: errors }),
+            ...(presence.offline ? offlineFactsOf(presence) : {}),
           },
         }),
       };
@@ -2376,12 +2560,13 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     }
     const probe = matches[0];
     if (probe.present === false) {
-      return {
-        failure: debugEnvelopeError('disconnected', `probeRef ${probeRef} 当前不在线`, {
-          stage: 'preflight', executed: false,
-          details: { reason: 'probe-absent', probeRef },
-        }),
+      const presence = {
+        ...probePresenceOfParts(parts, { probeRef, mac: target.mac, failed, errors, scope }),
+        offline: true,
+        reason: 'device-unplugged',
+        probePresent: false,
       };
+      return { failure: offlineProbeFailure(presence) };
     }
     const mac = probeMacOf(probe);
     if (mac === null) {
@@ -2844,7 +3029,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   function reserveSession({ params, scope, target, initialKeys }) {
     // 同步检查互斥与预算并登记唯一预占：在首个 await 之前完成，活跃与在途按预占去重计数。
     const conflict = activeResourceConflict(initialKeys);
-    if (conflict !== null) return { failure: busyPhysicalResource(conflict, initialKeys, scope.projectKey) };
+    if (conflict !== null) return { failure: busyPhysicalResource(conflict, initialKeys, scope.projectKey), conflict };
     const counts = reservationCounts();
     const sessionCap = admissionBudgets.sessionBudget;
     if (counts.total >= sessionCap.limit) {
@@ -3199,7 +3384,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // 活跃与在途按唯一预占去重，同资源第二个 open（含并发）在 spawn 前拒绝。
     const initialKeys = resourceKeysOf({ deviceId: target.deviceId, probeRef: textOf(params.probeRef) });
     const admitted = reserveSession({ params, scope, target, initialKeys });
-    if (admitted.failure !== undefined) return admitted.failure;
+    if (admitted.failure !== undefined) {
+      return admitted.conflict === undefined
+        ? admitted.failure
+        : await enrichBusyWithOffline(admitted.failure, { ctx, params, scope, target });
+    }
     const reservation = admitted.reservation;
     if (openCancellationRequested(ctx)) {
       releaseReservation(reservation, 'cancelled-before-open');
@@ -3248,7 +3437,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       probeLocator: probe.locator, portGroup: probe.portGroup ?? null,
     });
     const conflict = activeResourceConflict(fullKeys, reservation.id);
-    if (conflict !== null) return busyPhysicalResource(conflict, fullKeys, scope.projectKey);
+    if (conflict !== null) {
+      return await enrichBusyWithOffline(busyPhysicalResource(conflict, fullKeys, scope.projectKey), { ctx, params, scope, target });
+    }
     // 可用探针/独立端口组本身也是准入上限：枚举结果少于本次唯一预占总数时拒绝而非超卖。
     const bindingCounts = reservationCounts();
     if (Number.isInteger(probe.availableProbes) && probe.availableProbes > 0 && bindingCounts.total > probe.availableProbes) {
@@ -3340,7 +3531,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       probeLocator: finalProbe.locator, portGroup: finalProbe.portGroup ?? null,
     });
     const finalConflict = activeResourceConflict(finalFullKeys, reservation.id);
-    if (finalConflict !== null) return busyPhysicalResource(finalConflict, finalFullKeys, scope.projectKey);
+    if (finalConflict !== null) {
+      return await enrichBusyWithOffline(busyPhysicalResource(finalConflict, finalFullKeys, scope.projectKey), { ctx, params, scope, target });
+    }
     const finalBindingCounts = reservationCounts();
     if (Number.isInteger(finalProbe.availableProbes) && finalProbe.availableProbes > 0
       && finalBindingCounts.total > finalProbe.availableProbes) {
@@ -3602,6 +3795,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       haltLease: null,
       openedAt: now(),
       observedAt: now(),
+      link: {
+        state: 'online',
+        reason: null,
+        source: DEBUG_OPENOCD_SOURCE,
+        probeRef: probe.probeRef,
+        probePresent: true,
+        observedAt: now(),
+      },
       evidence,
       owner: identityOf(ctx),
       onClose: params.onClose ?? 'leave',
@@ -3927,46 +4128,107 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           });
         }
       }
-      // N5：state(refresh:true) 与 run 前的 state/targets 复核一样纳入 DebugSession 单在途、
-      // 取消与计数统计；关闭并发时由 executeSessionCommand 的同步守卫拒绝，不产生孤儿请求。
-      const reply = await executeCancellable(record, { method: 'state', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
-      if (reply?.ok !== true) return mapFailure(reply, { stage: 'observe', executed: true, reference: record.session.sessionId });
-      const observedFirmware = firmwareFingerprintOf(reply.value);
-      if (observedFirmware !== null) {
-        if (record.firmwareFingerprint !== null && observedFirmware !== record.firmwareFingerprint) {
-          try { rotateRun(record, 'firmware-change'); } catch { /* 运行切换失败不伪造新身份 */ }
+      // ADV-002 F1：刷新前先纳入系统枚举/PnP present 证据；设备不在时只报告离线事实，
+      // 不调用适配器冒充当前读数，也不自动关闭会话/释放占用/夺取锁。
+      const presence = await probePresenceEvidence(ctx, scope, {
+        probeRef: record.probeRef ?? null,
+        mac: record.probeSerial ?? null,
+      });
+      if (presence.offline === true) {
+        const stateClosing = closingProblem(record);
+        if (stateClosing !== null) return stateClosing;
+        for (const core of [0, 1]) markCoreOffline(record, core, presence.reason, presence.observedAt);
+        record.link = {
+          state: 'offline',
+          reason: presence.reason,
+          source: 'system-enumeration',
+          probeRef: record.probeRef ?? null,
+          probePresent: false,
+          enumerated: presence.enumeration?.matched ?? 0,
+          observedAt: presence.observedAt,
+          enumeration: presence.enumeration,
+          ...(presence.target === null || presence.target === undefined ? {} : { target: presence.target }),
+        };
+        observe(record.scope, record.deviceId, 'interface', 'offline', { unavailableReason: presence.reason });
+        observe(record.scope, record.deviceId, 'probe', 'absent', { unavailableReason: presence.reason });
+        observe(record.scope, record.deviceId, 'target', 'absent', { unavailableReason: presence.reason });
+        observe(record.scope, record.deviceId, 'cpu', 'unknown', { unavailableReason: presence.reason });
+        refreshed = true;
+      } else {
+        // N5：state(refresh:true) 与 run 前的 state/targets 复核一样纳入 DebugSession 单在途、
+        // 取消与计数统计；关闭并发时由 executeSessionCommand 的同步守卫拒绝，不产生孤儿请求。
+        const reply = await executeCancellable(record, { method: 'state', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
+        if (reply?.ok !== true) return mapFailure(reply, { stage: 'observe', executed: true, reference: record.session.sessionId });
+        const observedFirmware = firmwareFingerprintOf(reply.value);
+        if (observedFirmware !== null) {
+          if (record.firmwareFingerprint !== null && observedFirmware !== record.firmwareFingerprint) {
+            try { rotateRun(record, 'firmware-change'); } catch { /* 运行切换失败不伪造新身份 */ }
+          }
+          record.firmwareFingerprint = observedFirmware;
         }
-        record.firmwareFingerprint = observedFirmware;
+        for (const core of reply.value?.cores ?? []) {
+          if (core.core !== 0) continue;
+          const before = record.lastCores?.[0]?.state ?? 'unknown';
+          if (core.state === 'halted' && core.pc !== undefined) record.lastPc = core.pc;
+          recordHaltTransition(record, { before, after: core.state, pc: core.pc ?? record.lastPc, source: 'state' });
+          updateCore(record, 0, core.state, core.state === 'unknown' ? { reason: core.reason ?? 'state-unknown' } : {});
+        }
+        observe(record.scope, record.deviceId, 'interface', 'online');
+        observe(record.scope, record.deviceId, 'probe', 'available');
+        observe(record.scope, record.deviceId, 'target', 'reachable');
+        record.link = {
+          state: 'online',
+          reason: null,
+          source: DEBUG_OPENOCD_SOURCE,
+          probeRef: record.probeRef ?? null,
+          probePresent: true,
+          observedAt: now(),
+        };
+        refreshed = true;
       }
-      for (const core of reply.value?.cores ?? []) {
-        if (core.core !== 0) continue;
-        const before = record.lastCores?.[0]?.state ?? 'unknown';
-        if (core.state === 'halted' && core.pc !== undefined) record.lastPc = core.pc;
-        recordHaltTransition(record, { before, after: core.state, pc: core.pc ?? record.lastPc, source: 'state' });
-        updateCore(record, 0, core.state, core.state === 'unknown' ? { reason: core.reason ?? 'state-unknown' } : {});
-      }
-      refreshed = true;
     }
     const observedAt = record.observedAt ?? record.openedAt;
-    const stale = now() - observedAt > 5_000;
+    const link = isPlainObject(record.link)
+      ? { ...record.link }
+      : { state: 'online', reason: null, source: DEBUG_OPENOCD_SOURCE, probeRef: record.probeRef ?? null, probePresent: true, observedAt };
+    const linkOffline = link.state === 'offline';
+    const stale = linkOffline || now() - observedAt > 5_000;
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId: record.session.sessionId,
       runId: record.runId,
       deviceId: record.deviceId,
-      reason: refreshed ? 'state-refresh' : 'state-cached',
+      reason: refreshed ? (linkOffline ? 'state-refresh-offline' : 'state-refresh') : 'state-cached',
     });
     return debugEnvelopeOk({
       action: 'state',
       session: sessionValue(record),
       observedAt,
       stale,
-      reason: stale ? 'cache-older-than-5s' : 'cache',
+      reason: linkOffline ? link.reason : (stale ? 'cache-older-than-5s' : 'cache'),
       refreshed,
-      probe: { endpointId: record.endpointId, generation: record.endpointGeneration, link: 'online' },
-      link: { state: 'online', source: DEBUG_OPENOCD_SOURCE },
+      probe: {
+        endpointId: record.endpointId,
+        generation: record.endpointGeneration,
+        link: linkOffline ? 'offline' : 'online',
+        ...(linkOffline ? { present: false, reason: link.reason } : {}),
+      },
+      link: {
+        state: link.state,
+        source: link.source ?? DEBUG_OPENOCD_SOURCE,
+        reason: link.reason ?? null,
+        probeRef: link.probeRef ?? record.probeRef ?? null,
+        probePresent: linkOffline ? false : link.probePresent !== false,
+        observedAt: link.observedAt ?? observedAt,
+        ...(linkOffline ? {
+          enumerated: link.enumerated ?? null,
+          ...(link.enumeration === undefined ? {} : { enumeration: link.enumeration }),
+          ...(link.target === undefined || link.target === null ? {} : { target: link.target }),
+        } : {}),
+      },
       target: {
         deviceId: record.deviceId,
         mac: record.evidence.mac,
+        online: !linkOffline,
         cpu0Examined: true,
         cpu1Examination: record.evidence.cpu1Examination ?? 'unknown',
         dualCoreClaim: false,
@@ -5445,7 +5707,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       run: async () => {
         const reply = await executeCancellable(record, { method: 'halt', operationId: textOf(ctx?.operationId), signal: ctx?.signal ?? null, timeoutMs: requestTimeoutMs }, ctx);
         if (reply?.ok !== true) return mapFailure(reply, { stage: 'halt', executed: true });
-        const before = record.lastCores?.[0]?.state ?? 'unknown';
+        // F3：before 取适配器 halt 预检读到的真实原状态，不用可能滞后的会话缓存（否则与上一步 inspect 的 before 不一致）。
+        const before = typeof reply.value?.before === 'string' && reply.value.before !== ''
+          ? reply.value.before
+          : (record.lastCores?.[0]?.state ?? 'unknown');
         if (reply.value?.changed === true) {
           recordStop(record, nextStop('manual_halt', 'manual', 0, { before, after: 'halted', haltedByUs: true }), { reason: 'manual_halt' });
         }
