@@ -7,10 +7,11 @@
  *    核对 headSha 与 attempt；
  * 2. `gh run download <runId> --name skylight-windows-release-<runId>-<attempt> --dir <out>`；
  * 3. 拒绝 sourceDirty=true 的产物（b7-build.json / package-manifest.json / payload/VERSION）；
- * 4. `node scripts/ci/validate-release-package.mjs <packageRoot> --from-build-json <out>/b7-build.json
- *    --repo <repoRoot> --expected-head <sha>` 校验下载包并输出正式包路径。
+ * 4. 导出目标提交的干净源码树，按目标源码树执行
+ *    `node scripts/ci/validate-release-package.mjs <packageRoot> --from-build-json <out>/b7-build.json
+ *    --repo <导出的目标源码树> --expected-head <sha>` 校验下载包并输出正式包路径。
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,9 +27,22 @@ export const BUILD_JSON_NAME = 'b7-build.json';
 
 const SHA_RE = /^[0-9a-f]{40}$/;
 
+export class ReleasePackageError extends Error {
+  constructor(code, message, details = null) {
+    super(message);
+    this.name = 'ReleasePackageError';
+    this.code = code;
+    this.details = details;
+  }
+}
+
+function fail(code, message, details = null) {
+  throw new ReleasePackageError(code, message, details);
+}
+
 export function normalizeSha(value) {
   const sha = String(value ?? '').trim().toLowerCase();
-  if (!SHA_RE.test(sha)) throw new Error(`提交 SHA 必须是完整 40 位十六进制：${value ?? ''}`);
+  if (!SHA_RE.test(sha)) fail('INVALID_SHA', `提交 SHA 必须是完整 40 位十六进制：${value ?? ''}`, { value });
   return sha;
 }
 
@@ -39,19 +53,25 @@ export function parseArgs(argv) {
     outDir: null,
     ghCommand: 'gh',
     force: false,
+    json: false,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
-    if (arg === '--commit' || arg === '--sha') options.commit = argv[++index] ?? null;
-    else if (arg === '--out') options.outDir = argv[++index] ?? null;
-    else if (arg === '--repo') options.repoRoot = path.resolve(argv[++index] ?? '.');
-    else if (arg === '--gh') options.ghCommand = argv[++index] ?? null;
+    const takeValue = () => {
+      if (index + 1 >= argv.length) fail('INVALID_ARGUMENT', `${arg} 缺少参数值`, { arg });
+      index += 1;
+      return argv[index];
+    };
+    if (arg === '--commit' || arg === '--sha') options.commit = takeValue();
+    else if (arg === '--out') options.outDir = takeValue();
+    else if (arg === '--repo') options.repoRoot = path.resolve(takeValue());
+    else if (arg === '--gh') options.ghCommand = takeValue();
     else if (arg === '--force') options.force = true;
-    else if (arg === '--json') continue;
-    else throw new Error(`未知参数 ${arg}`);
+    else if (arg === '--json') options.json = true;
+    else fail('INVALID_ARGUMENT', `未知参数 ${arg}`, { arg });
   }
   if (options.ghCommand === null || String(options.ghCommand).trim() === '') {
-    throw new Error('--gh 不能为空');
+    fail('INVALID_ARGUMENT', '--gh 不能为空', { arg: '--gh' });
   }
   return options;
 }
@@ -71,14 +91,14 @@ export function buildRunListArgs(sha) {
 export function artifactNameFor(run) {
   const runId = String(run?.runId ?? run?.databaseId ?? '').trim();
   const attempt = Number(run?.attempt);
-  if (!/^\d+$/.test(runId)) throw new Error(`run databaseId 非法：${runId || '(空)'}`);
-  if (!Number.isInteger(attempt) || attempt < 1) throw new Error(`run ${runId} 的 attempt 非法：${run?.attempt}`);
+  if (!/^\d+$/.test(runId)) fail('INVALID_RUN', `run databaseId 非法：${runId || '(空)'}`, { runId });
+  if (!Number.isInteger(attempt) || attempt < 1) fail('INVALID_RUN', `run ${runId} 的 attempt 非法：${run?.attempt}`, { runId, attempt: run?.attempt });
   return `${ARTIFACT_PREFIX}${runId}-${attempt}`;
 }
 
 export function selectSuccessfulRun(runs, expectedSha, { branch = MAIN_BRANCH } = {}) {
   const sha = normalizeSha(expectedSha);
-  if (!Array.isArray(runs)) throw new Error('gh run list 输出不是数组');
+  if (!Array.isArray(runs)) fail('INVALID_GH_OUTPUT', 'gh run list 输出不是数组');
   const candidates = [];
   for (const run of runs) {
     if (run === null || typeof run !== 'object') continue;
@@ -87,15 +107,20 @@ export function selectSuccessfulRun(runs, expectedSha, { branch = MAIN_BRANCH } 
     if (!['success', 'completed'].includes(String(run.status ?? ''))) continue;
     if (run.conclusion !== 'success') continue;
     const runId = String(run.databaseId ?? '').trim();
-    if (!/^\d+$/.test(runId)) throw new Error(`匹配提交 ${sha} 的 run databaseId 非法：${run.databaseId}`);
+    if (!/^\d+$/.test(runId)) fail('INVALID_RUN', `匹配提交 ${sha} 的 run databaseId 非法：${run.databaseId}`, { sha, databaseId: run.databaseId });
     const attempt = Number(run.attempt);
     if (!Number.isInteger(attempt) || attempt < 1) {
-      throw new Error(`匹配提交 ${sha} 的 run ${runId} 缺少有效 attempt：${run.attempt}`);
+      fail('INVALID_RUN', `匹配提交 ${sha} 的 run ${runId} 缺少有效 attempt：${run.attempt}`, { sha, runId, attempt: run.attempt });
     }
     candidates.push({ ...run, runId, attempt });
   }
   if (candidates.length === 0) {
-    throw new Error(`未找到成功且匹配提交 ${sha} 的 ${WORKFLOW_FILE} @ ${branch} run`);
+    fail('NO_SUCCESSFUL_RUN', `未找到成功且匹配提交 ${sha} 的 ${WORKFLOW_FILE} @ ${branch} run`, {
+      sha,
+      branch,
+      workflow: WORKFLOW_FILE,
+      examined: runs.length,
+    });
   }
   candidates.sort((left, right) => {
     const leftTime = Date.parse(left.createdAt ?? '') || 0;
@@ -110,11 +135,13 @@ export function selectSuccessfulRun(runs, expectedSha, { branch = MAIN_BRANCH } 
 }
 
 function readJson(file, label) {
-  if (!existsSync(file) || !statSync(file).isFile()) throw new Error(`缺少 ${label}：${file}`);
+  if (!existsSync(file) || !statSync(file).isFile()) {
+    fail('MISSING_FILE', `缺少 ${label}：${file}`, { file, label });
+  }
   try {
     return JSON.parse(readFileSync(file, 'utf8'));
   } catch (error) {
-    throw new Error(`${label} 解析失败：${error.message}`);
+    fail('INVALID_JSON', `${label} 解析失败：${error.message}`, { file, label });
   }
 }
 
@@ -128,8 +155,8 @@ function findBuildJson(downloadRoot) {
     if (existsSync(candidate) && statSync(candidate).isFile()) nested.push(candidate);
   }
   if (nested.length === 1) return nested[0];
-  if (nested.length > 1) throw new Error(`下载产物存在多个 ${BUILD_JSON_NAME}：${nested.join(', ')}`);
-  throw new Error(`下载产物缺少 ${BUILD_JSON_NAME}：${downloadRoot}`);
+  if (nested.length > 1) fail('AMBIGUOUS_BUILD_JSON', `下载产物存在多个 ${BUILD_JSON_NAME}：${nested.join(', ')}`, { candidates: nested });
+  fail('MISSING_BUILD_JSON', `下载产物缺少 ${BUILD_JSON_NAME}：${downloadRoot}`, { downloadRoot });
 }
 
 export function resolvePackageRoot(downloadRoot, buildResult) {
@@ -151,10 +178,10 @@ export function resolvePackageRoot(downloadRoot, buildResult) {
     }
   }
   if (candidates.length === 0) {
-    throw new Error(`下载产物中找不到含 ${MANIFEST_NAME} 的正式包目录：${downloadRoot}`);
+    fail('MISSING_PACKAGE_ROOT', `下载产物中找不到含 ${MANIFEST_NAME} 的正式包目录：${downloadRoot}`, { downloadRoot });
   }
   if (candidates.length > 1) {
-    throw new Error(`下载产物中存在多个正式包目录，无法确定：${candidates.join(', ')}`);
+    fail('AMBIGUOUS_PACKAGE_ROOT', `下载产物中存在多个正式包目录，无法确定：${candidates.join(', ')}`, { candidates });
   }
   return candidates[0];
 }
@@ -162,7 +189,7 @@ export function resolvePackageRoot(downloadRoot, buildResult) {
 function checkVersionSourceDirty(packageRoot) {
   const versionPath = path.join(packageRoot, 'payload', 'VERSION');
   if (!existsSync(versionPath) || !statSync(versionPath).isFile()) {
-    throw new Error(`下载产物缺少 payload/VERSION：${versionPath}`);
+    fail('MISSING_FILE', `下载产物缺少 payload/VERSION：${versionPath}`, { file: versionPath });
   }
   const fields = new Map();
   for (const rawLine of readFileSync(versionPath, 'utf8').split(/\r?\n/)) {
@@ -170,13 +197,16 @@ function checkVersionSourceDirty(packageRoot) {
     const separator = rawLine.indexOf('=');
     if (separator <= 0) continue;
     const key = rawLine.slice(0, separator).trim();
-    if (fields.has(key)) throw new Error(`payload/VERSION 字段重复：${key}`);
+    if (fields.has(key)) fail('INVALID_VERSION', `payload/VERSION 字段重复：${key}`, { field: key });
     fields.set(key, rawLine.slice(separator + 1));
   }
-  if (!fields.has('sourceDirty')) throw new Error('payload/VERSION 缺少 sourceDirty');
+  if (!fields.has('sourceDirty')) fail('MISSING_VERSION_FIELD', 'payload/VERSION 缺少 sourceDirty', { field: 'sourceDirty' });
   const value = fields.get('sourceDirty').trim();
   if (value.toLowerCase() !== 'false') {
-    throw new Error(`拒绝使用 payload/VERSION sourceDirty=${value} 的产物`);
+    fail('SOURCE_DIRTY', `拒绝使用 payload/VERSION sourceDirty=${value} 的产物（必须来自干净源码）`, {
+      source: 'payload/VERSION',
+      value,
+    });
   }
 }
 
@@ -184,16 +214,16 @@ function assertSafeOutDir(outDir, repoRoot) {
   const resolved = path.resolve(outDir);
   const repoResolved = path.resolve(repoRoot);
   const root = path.parse(resolved).root;
-  if (resolved === root) throw new Error(`拒绝把文件系统根目录作为输出目录：${resolved}`);
-  if (resolved === path.resolve(os.homedir())) throw new Error(`拒绝把用户主目录作为输出目录：${resolved}`);
+  if (resolved === root) fail('UNSAFE_OUT_DIR', `拒绝把文件系统根目录作为输出目录：${resolved}`, { outDir: resolved });
+  if (resolved === path.resolve(os.homedir())) fail('UNSAFE_OUT_DIR', `拒绝把用户主目录作为输出目录：${resolved}`, { outDir: resolved });
   const fromOutToRepo = path.relative(resolved, repoResolved);
   if (fromOutToRepo === '' || (!fromOutToRepo.startsWith('..') && !path.isAbsolute(fromOutToRepo))) {
-    throw new Error(`输出目录不能是仓库根或其上级目录：${resolved}`);
+    fail('UNSAFE_OUT_DIR', `输出目录不能是仓库根或其上级目录：${resolved}`, { outDir: resolved });
   }
   const fromRepoToOut = path.relative(repoResolved, resolved);
   const insideRepo = fromRepoToOut !== '' && !fromRepoToOut.startsWith('..') && !path.isAbsolute(fromRepoToOut);
   if (insideRepo && fromRepoToOut.split(path.sep)[0] !== 'dist') {
-    throw new Error(`仓库内输出目录只允许 dist/ 下：${resolved}`);
+    fail('UNSAFE_OUT_DIR', `仓库内输出目录只允许 dist/ 下：${resolved}`, { outDir: resolved });
   }
   return resolved;
 }
@@ -201,14 +231,24 @@ function assertSafeOutDir(outDir, repoRoot) {
 function prepareOutDir(outDir, { force, repoRoot, owned }) {
   const resolved = assertSafeOutDir(outDir, repoRoot);
   if (existsSync(resolved)) {
-    if (!statSync(resolved).isDirectory()) throw new Error(`输出路径不是目录：${resolved}`);
+    if (!statSync(resolved).isDirectory()) fail('UNSAFE_OUT_DIR', `输出路径不是目录：${resolved}`, { outDir: resolved });
     if (readdirSync(resolved).length > 0) {
-      if (!force && !owned) throw new Error(`输出目录非空：${resolved}（传 --force 清除旧产物后重试）`);
+      if (!force && !owned) {
+        fail('OUT_DIR_NOT_EMPTY', `输出目录非空：${resolved}（传 --force 清除旧产物后重试）`, { outDir: resolved });
+      }
       rmSync(resolved, { recursive: true, force: true });
     }
   }
   mkdirSync(resolved, { recursive: true });
   return resolved;
+}
+
+function errorText(error) {
+  return [
+    error?.message,
+    error?.details?.stderr,
+    error?.details?.stdout,
+  ].filter(Boolean).join(' ');
 }
 
 function defaultRunGhFactory(ghCommand) {
@@ -219,10 +259,19 @@ function defaultRunGhFactory(ghCommand) {
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
     });
-    if (result.error) throw new Error(`无法启动 gh（${ghCommand}）：${result.error.message}`);
+    if (result.error) {
+      fail('GH_COMMAND_FAILED', `无法启动 gh（${ghCommand}）：${result.error.message}`, { command: ghCommand, args });
+    }
     if (result.status !== 0) {
-      const detail = String(result.stderr || result.stdout || '').trim();
-      throw new Error(`gh ${args.slice(0, 2).join(' ')} 失败 (exit ${result.status})：${detail}`);
+      const stderr = String(result.stderr ?? '').trim();
+      const stdout = String(result.stdout ?? '').trim();
+      const detail = stderr || stdout;
+      fail('GH_COMMAND_FAILED', `gh ${args.slice(0, 2).join(' ')} 失败 (exit ${result.status})：${detail}`, {
+        args,
+        exitStatus: result.status,
+        stderr,
+        stdout,
+      });
     }
     return result.stdout;
   };
@@ -232,7 +281,7 @@ function defaultRunValidatorFactory(repoRoot) {
   const script = path.join(repoRoot, 'scripts', 'ci', 'validate-release-package.mjs');
   return (args) => {
     if (!existsSync(script) || !statSync(script).isFile()) {
-      throw new Error(`缺少校验脚本：${script}`);
+      fail('MISSING_VALIDATOR', `缺少校验脚本：${script}`, { script });
     }
     const result = spawnSync(process.execPath, [script, ...args], {
       cwd: repoRoot,
@@ -240,7 +289,9 @@ function defaultRunValidatorFactory(repoRoot) {
       windowsHide: true,
       maxBuffer: 64 * 1024 * 1024,
     });
-    if (result.error) throw new Error(`无法启动节点校验脚本：${result.error.message}`);
+    if (result.error) {
+      fail('VALIDATOR_SPAWN_FAILED', `无法启动节点校验脚本：${result.error.message}`, { script });
+    }
     return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
   };
 }
@@ -250,9 +301,54 @@ function resolveHeadSha(repoRoot) {
     encoding: 'utf8',
     windowsHide: true,
   });
-  if (result.error) throw new Error(`无法解析 HEAD：${result.error.message}`);
-  if (result.status !== 0) throw new Error(`git rev-parse HEAD 失败：${String(result.stderr ?? '').trim()}`);
+  if (result.error) fail('GIT_HEAD_FAILED', `无法解析 HEAD：${result.error.message}`, { repoRoot });
+  if (result.status !== 0) {
+    fail('GIT_HEAD_FAILED', `git rev-parse HEAD 失败：${String(result.stderr ?? '').trim()}`, {
+      repoRoot,
+      exitStatus: result.status,
+      stderr: String(result.stderr ?? '').trim(),
+    });
+  }
   return normalizeSha(result.stdout);
+}
+
+function exportTargetSourceTree(repoRoot, sha) {
+  const baseDir = mkdtempSync(path.join(os.tmpdir(), 'skylight-release-src-'));
+  const treeDir = path.join(baseDir, 'tree');
+  const result = spawnSync('git', ['-C', repoRoot, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf', 'worktree', 'add', '--detach', '--force', treeDir, sha], {
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (result.error || result.status !== 0) {
+    rmSync(baseDir, { recursive: true, force: true });
+    const stderr = String(result.stderr ?? '').trim();
+    const detail = result.error ? result.error.message : (stderr || String(result.stdout ?? '').trim());
+    fail('SOURCE_TREE_UNAVAILABLE', `无法导出目标提交 ${sha} 的干净源码树（如本地缺少该提交请先 git fetch origin ${sha}）：${detail}`, {
+      sha,
+      exitStatus: result.status ?? null,
+      stderr,
+    });
+  }
+  return { baseDir, treeDir };
+}
+
+function removeTargetSourceTree(repoRoot, exported) {
+  if (exported === null || exported === undefined) return;
+  try {
+    spawnSync('git', ['-C', repoRoot, 'worktree', 'remove', '--force', exported.treeDir], {
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } catch {
+    // cleanup best effort
+  }
+  try {
+    rmSync(exported.baseDir, { recursive: true, force: true });
+  } catch {
+    // cleanup best effort
+  }
 }
 
 export function fetchReleasePackage({
@@ -275,7 +371,7 @@ export function fetchReleasePackage({
   try {
     runs = JSON.parse(listOutput);
   } catch (error) {
-    throw new Error(`gh run list 输出不是合法 JSON：${error.message}`);
+    fail('INVALID_GH_OUTPUT', `gh run list 输出不是合法 JSON：${error.message}`, { sha: targetSha });
   }
   const run = selectSuccessfulRun(runs, targetSha);
   const artifactName = artifactNameFor(run);
@@ -286,44 +382,88 @@ export function fetchReleasePackage({
     : path.resolve(outDir);
   const resolvedOutDir = prepareOutDir(requestedOutDir, { force, repoRoot: root, owned: ownedOutDir });
 
-  executeGh(
-    ['run', 'download', run.runId, '--name', artifactName, '--dir', resolvedOutDir],
-    { cwd: root },
-  );
+  try {
+    executeGh(
+      ['run', 'download', run.runId, '--name', artifactName, '--dir', resolvedOutDir],
+      { cwd: root },
+    );
+  } catch (error) {
+    const detail = errorText(error);
+    if (/no valid artifacts|artifact.*not found|not found|404/i.test(detail)) {
+      fail(
+        'RELEASE_JOB_ARTIFACT_MISSING',
+        `run ${run.runId} 的当前 attempt ${run.attempt} 缺少发布产物 ${artifactName}（通常只重跑了其他 job，未重跑 rune-windows-release）；请重跑该 run 的 rune-windows-release job 后重试${run.url ? `：${run.url}` : ''}`,
+        {
+          runId: run.runId,
+          attempt: run.attempt,
+          artifactName,
+          runUrl: run.url ?? null,
+          cause: error?.message ?? String(error),
+        },
+      );
+    }
+    if (error instanceof ReleasePackageError) throw error;
+    fail('GH_RUN_DOWNLOAD_FAILED', `gh run download 失败：${detail}`, {
+      runId: run.runId,
+      artifactName,
+      cause: detail,
+    });
+  }
 
   const buildJsonPath = findBuildJson(resolvedOutDir);
   const artifactRoot = path.dirname(buildJsonPath);
   const buildResult = readJson(buildJsonPath, BUILD_JSON_NAME);
   if (buildResult === null || typeof buildResult !== 'object') {
-    throw new Error(`${BUILD_JSON_NAME} 内容非法`);
+    fail('INVALID_BUILD_JSON', `${BUILD_JSON_NAME} 内容非法`, { file: buildJsonPath });
   }
   if (String(buildResult.sourceHead ?? '').toLowerCase() !== targetSha) {
-    throw new Error(`${BUILD_JSON_NAME} sourceHead=${buildResult.sourceHead ?? ''} 与期望提交 ${targetSha} 不一致`);
+    fail('SOURCE_HEAD_MISMATCH', `${BUILD_JSON_NAME} sourceHead=${buildResult.sourceHead ?? ''} 与期望提交 ${targetSha} 不一致`, {
+      sourceHead: buildResult.sourceHead ?? null,
+      expectedHead: targetSha,
+    });
   }
   if (buildResult.sourceDirty !== false) {
-    throw new Error(`拒绝使用 ${BUILD_JSON_NAME} sourceDirty=${String(buildResult.sourceDirty)} 的产物（必须来自干净源码）`);
+    fail('SOURCE_DIRTY', `拒绝使用 ${BUILD_JSON_NAME} sourceDirty=${String(buildResult.sourceDirty)} 的产物（必须来自干净源码）`, {
+      source: BUILD_JSON_NAME,
+      value: buildResult.sourceDirty,
+    });
   }
 
   const packageRoot = resolvePackageRoot(artifactRoot, buildResult);
   const manifest = readJson(path.join(packageRoot, MANIFEST_NAME), MANIFEST_NAME);
   if (manifest === null || typeof manifest !== 'object') {
-    throw new Error(`${MANIFEST_NAME} 内容非法`);
+    fail('INVALID_MANIFEST', `${MANIFEST_NAME} 内容非法`, { file: path.join(packageRoot, MANIFEST_NAME) });
   }
   if (manifest.sourceDirty !== false) {
-    throw new Error(`拒绝使用 ${MANIFEST_NAME} sourceDirty=${String(manifest.sourceDirty)} 的产物（必须来自干净源码）`);
+    fail('SOURCE_DIRTY', `拒绝使用 ${MANIFEST_NAME} sourceDirty=${String(manifest.sourceDirty)} 的产物（必须来自干净源码）`, {
+      source: MANIFEST_NAME,
+      value: manifest.sourceDirty,
+    });
   }
   checkVersionSourceDirty(packageRoot);
 
-  const validationArgs = [
-    packageRoot,
-    '--from-build-json', buildJsonPath,
-    '--repo', root,
-    '--expected-head', targetSha,
-  ];
-  const validation = executeValidator(validationArgs, { cwd: root, repoRoot: root });
+  const exported = exportTargetSourceTree(root, targetSha);
+  let validation;
+  try {
+    const validationArgs = [
+      packageRoot,
+      '--from-build-json', buildJsonPath,
+      '--repo', exported.treeDir,
+      '--expected-head', targetSha,
+    ];
+    validation = executeValidator(validationArgs, { cwd: root, repoRoot: root, sourceTree: exported.treeDir });
+  } finally {
+    removeTargetSourceTree(root, exported);
+  }
   if (validation === null || typeof validation !== 'object' || validation.status !== 0) {
-    const detail = [validation?.stderr, validation?.stdout].filter(Boolean).join('\n').trim();
-    throw new Error(`validate-release-package.mjs 校验失败 (exit ${validation?.status ?? 'unknown'})：${detail}`);
+    const stdout = String(validation?.stdout ?? '');
+    const stderr = String(validation?.stderr ?? '');
+    const detail = [stderr, stdout].filter(Boolean).join('\n').trim();
+    fail('VALIDATION_FAILED', `validate-release-package.mjs 校验失败 (exit ${validation?.status ?? 'unknown'})：${detail}`, {
+      exitStatus: validation?.status ?? null,
+      stdout,
+      stderr,
+    });
   }
 
   return {
@@ -338,6 +478,7 @@ export function fetchReleasePackage({
     packageRoot,
     sourceHead: manifest.sourceHead,
     sourceDirty: false,
+    validatedSourceHead: targetSha,
     fileCount: manifest.fileCount,
     totalBytes: manifest.totalBytes,
     validation: {
@@ -347,12 +488,22 @@ export function fetchReleasePackage({
   };
 }
 
+function errorPayload(error) {
+  const code = error instanceof ReleasePackageError ? error.code : 'FETCH_RELEASE_FAILED';
+  const message = error instanceof Error ? error.message : String(error);
+  const details = error instanceof ReleasePackageError ? error.details : null;
+  return { ok: false, error: { code, message, details } };
+}
+
 function main() {
+  const argv = process.argv.slice(2);
+  const explicitJson = argv.includes('--json');
   let options;
   try {
-    options = parseArgs(process.argv.slice(2));
+    options = parseArgs(argv);
   } catch (error) {
-    console.error(`fetch-release-package: ${error.message}`);
+    if (explicitJson) process.stdout.write(`${JSON.stringify(errorPayload(error), null, 2)}\n`);
+    else console.error(`fetch-release-package: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(2);
   }
   try {
@@ -365,7 +516,8 @@ function main() {
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {
-    console.error(`fetch-release-package: ${error.message}`);
+    if (options.json) process.stdout.write(`${JSON.stringify(errorPayload(error), null, 2)}\n`);
+    else console.error(`fetch-release-package: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
   }
 }
