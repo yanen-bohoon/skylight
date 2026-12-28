@@ -4346,3 +4346,150 @@ test('PR-4 v1 显式默认主题名迁移保留（旧红新绿）', (t) => {
   const reloaded = new PersistentSessionStore({ filePath, now: () => 400 });
   assert.equal(reloaded.getSummary('ps_legacy_explicit_default', { scope: GLOBAL }).topicName, '现场默认主题');
 });
+
+function createItem246Fixture(store, { projectKey = 'p', objectKey = 'serial:stable:X' } = {}) {
+  const topic1 = store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-1', name: 'Topic 1', at: 100,
+  });
+  const topic2 = store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-2', name: 'Topic 2', at: 200,
+  });
+  const topic3 = store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-3', name: 'Topic 3', at: 300,
+  });
+  return { topic1, topic2, topic3 };
+}
+
+test('item 246 分页快照成员固定：同毫秒（300）新建主题不插入旧游标下一页，不改真实创建时间', () => {
+  const store = new PersistentSessionStore();
+  const projectKey = 'p';
+  const objectKey = 'serial:stable:X';
+  const scope = scopeOf(projectKey);
+  const { topic1, topic2, topic3 } = createItem246Fixture(store, { projectKey, objectKey });
+
+  const page1 = store.listSummariesPage({ scope, limit: 2 });
+  assert.deepEqual(
+    page1.items.map((item) => item.devSessionId),
+    [topic1.session.devSessionId, topic2.session.devSessionId],
+  );
+  assert.equal(page1.total, 3);
+  assert.equal(page1.hasMore, true);
+  assert.equal(typeof page1.nextCursor, 'string');
+
+  const topic6 = store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-6', name: 'Topic 6', at: 300,
+  });
+  assert.equal(topic6.session.createdAt, 300, '不得篡改后建主题的真实创建时间');
+  assert.equal(topic3.session.createdAt, 300, '不得篡改既有主题的真实创建时间');
+
+  const page2 = store.listSummariesPage({ scope, cursor: page1.nextCursor, limit: 2 });
+  assert.deepEqual(page2.items.map((item) => item.topicId), ['topic-3']);
+  assert.deepEqual(page2.items.map((item) => item.devSessionId), [topic3.session.devSessionId]);
+  assert.equal(page2.total, 3, '同毫秒新建主题不得改变旧游标快照 total');
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, null);
+
+  const fresh = store.listSummariesPage({ scope, limit: 50 });
+  assert.equal(fresh.total, 4);
+  assert.equal(fresh.items.length, 4);
+  const freshTopic6 = fresh.items.find((item) => item.topicId === 'topic-6');
+  assert.ok(freshTopic6 !== undefined);
+  assert.equal(freshTopic6.createdAt, 300);
+});
+
+test('item 246 分页快照成员固定：时钟回拨（250/50）新建主题不插入旧游标下一页，不改真实创建时间', () => {
+  const store = new PersistentSessionStore();
+  const projectKey = 'p';
+  const objectKey = 'serial:stable:X';
+  const scope = scopeOf(projectKey);
+  const { topic1, topic2, topic3 } = createItem246Fixture(store, { projectKey, objectKey });
+
+  const page1 = store.listSummariesPage({ scope, limit: 2 });
+  assert.deepEqual(
+    page1.items.map((item) => item.devSessionId),
+    [topic1.session.devSessionId, topic2.session.devSessionId],
+  );
+  assert.equal(page1.total, 3);
+  assert.equal(page1.hasMore, true);
+
+  const topic6 = store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-6', name: 'Topic 6', at: 250,
+  });
+  assert.equal(topic6.session.createdAt, 250, '时钟回拨创建保留真实创建时间');
+
+  const page2 = store.listSummariesPage({ scope, cursor: page1.nextCursor, limit: 2 });
+  assert.deepEqual(page2.items.map((item) => item.topicId), ['topic-3']);
+  assert.deepEqual(page2.items.map((item) => item.devSessionId), [topic3.session.devSessionId]);
+  assert.equal(page2.total, 3, '时钟回拨新建主题不得改变旧游标快照 total');
+  assert.equal(page2.hasMore, false);
+  assert.equal(page2.nextCursor, null);
+
+  const fresh = store.listSummariesPage({ scope, limit: 50 });
+  assert.equal(fresh.total, 4);
+  assert.deepEqual(fresh.items.map((item) => item.topicId), ['topic-1', 'topic-2', 'topic-6', 'topic-3']);
+  assert.equal(fresh.items.find((item) => item.topicId === 'topic-6').createdAt, 250);
+
+  // 回拨到首页之前（50）也不得污染旧游标的 total 或成员集合。
+  store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-early', name: 'Topic Early', at: 50,
+  });
+  const page2Again = store.listSummariesPage({ scope, cursor: page1.nextCursor, limit: 2 });
+  assert.deepEqual(page2Again.items.map((item) => item.topicId), ['topic-3']);
+  assert.equal(page2Again.total, 3);
+  assert.equal(store.listSummariesPage({ scope, limit: 50 }).total, 5);
+});
+
+test('item 246 分页快照成员固定：项目隔离、游标校验与重启压缩后成员序号稳定不退化', (t) => {
+  const root = tempRoot(t);
+  const filePath = persistentSessionFilePath({ logsDir: join(root, 'logs') });
+  const store = new PersistentSessionStore({ filePath, now: () => 500 });
+  const projectKey = 'p';
+  const otherProject = 'q';
+  const objectKey = 'serial:stable:X';
+  const scope = scopeOf(projectKey);
+  createItem246Fixture(store, { projectKey, objectKey });
+  store.createTopicSession({
+    projectKey: otherProject, objectKey, topicId: 'other-1', name: 'Other 1', at: 150,
+  });
+
+  const page1 = store.listSummariesPage({ scope, limit: 2 });
+  assert.equal(page1.total, 3);
+  assert.equal(page1.hasMore, true);
+
+  // 跨项目与全局作用域复用游标一律拒绝。
+  assert.throws(
+    () => store.listSummariesPage({ scope: scopeOf(otherProject), cursor: page1.nextCursor, limit: 2 }),
+    (error) => error instanceof PersistentSessionError && error.code === 'session/validation-failed',
+  );
+  assert.throws(
+    () => store.listSummariesPage({ scope: GLOBAL, cursor: page1.nextCursor, limit: 2 }),
+    (error) => error instanceof PersistentSessionError && error.code === 'session/validation-failed',
+  );
+
+  // 篡改游标快照成员边界被拒。
+  const tampered = pr4DecodeCursor(page1.nextCursor);
+  tampered.m = 999;
+  assert.throws(
+    () => store.listSummariesPage({ scope, cursor: pr4EncodeCursorPayload(tampered), limit: 2 }),
+    (error) => error instanceof PersistentSessionError && error.code === 'session/validation-failed',
+  );
+
+  // 另建其他项目与本项目的同毫秒/回拨主题，再压缩重启后旧游标仍固定原快照成员。
+  store.createTopicSession({
+    projectKey: otherProject, objectKey, topicId: 'other-2', name: 'Other 2', at: 250,
+  });
+  store.createTopicSession({
+    projectKey, objectKey, topicId: 'topic-6', name: 'Topic 6', at: 250,
+  });
+  store.compact();
+  const reloaded = new PersistentSessionStore({ filePath, now: () => 600 });
+  const page2AfterReload = reloaded.listSummariesPage({ scope, cursor: page1.nextCursor, limit: 2 });
+  assert.deepEqual(page2AfterReload.items.map((item) => item.topicId), ['topic-3']);
+  assert.equal(page2AfterReload.total, 3);
+  assert.equal(page2AfterReload.hasMore, false);
+  const freshAfterReload = reloaded.listSummariesPage({ scope, limit: 50 });
+  assert.equal(freshAfterReload.total, 4);
+  assert.equal(freshAfterReload.items.find((item) => item.topicId === 'topic-6').createdAt, 250);
+  const otherFresh = reloaded.listSummariesPage({ scope: scopeOf(otherProject), limit: 50 });
+  assert.equal(otherFresh.total, 2);
+});
