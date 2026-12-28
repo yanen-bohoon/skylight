@@ -888,6 +888,9 @@ export function createHostServer({
       // 订阅参数原样透传；首帧 `sessions.reset`、回放窗口、256 KiB 截断都是 U8 的事。
       const backlog = events.subscribe({ since: query.since, scope });
       for (const frame of backlog) {
+        // reset 已按订阅 scope 生成；回放帧与 live 帧走同一套作用域过滤，
+        // 不能因 since 重连把别的项目的会话事件补发出去。
+        if (frame?.type !== 'sessions.reset' && !frameVisibleTo(scope, frame)) continue;
         if (!sendFrame(frame)) break;
       }
       streaming = true;

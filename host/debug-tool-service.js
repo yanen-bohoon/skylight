@@ -1919,6 +1919,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   /** 状态变化只在签名变化时发一帧 session.state；open/close 由各自迁移点发专用事件。 */
   function syncDebugStateEvent(record, { cause = null } = {}) {
     if (eventBus === null) return;
+    if (record.eventHold === true) return;
     if (!sessions.has(record.session.sessionId)) return;
     if (record.closing === true) return;
     const signature = debugStateSignatureOf(record);
@@ -3842,6 +3843,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       });
     }
     // `DebugSession` 在构造时绑定了占位 deviceId；会话摘要用会话自己的字段，记录用真实值。
+    // 初始化 updateCore 只落核状态，不得抢在 session.opened 前发 session.state。
+    record.eventHold = true;
     sessions.set(sessionId, record);
     markReservationActive(reservation, sessionId, record);
     observe(scope, deviceId, 'interface', 'online');
@@ -3852,6 +3855,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     updateCore(record, 0, record.lastCores[0].state, record.lastCores[0].reason === undefined ? {} : { reason: record.lastCores[0].reason });
     updateCore(record, 1, 'unknown', { reason: record.lastCores[1].reason });
     appendOperation(record, 'debug.session.open', 'succeeded', operationId, { open: true });
+    record.eventHold = false;
     record.lastEventSignature = debugStateSignatureOf(record);
     publishEvent('session.opened', { session: debugEventProjectionOf(record) });
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {

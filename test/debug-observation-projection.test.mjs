@@ -8,6 +8,8 @@
  * - 关闭后从 sessions.list 与 sessions.reset 消失；
  * - 断链/进程崩溃后投影按真实 link/进程证据标 offline/stale（对齐 PR #30 F1 字段口径）；
  * - debug open/close/状态变更发布 session.* 观测事件，已连接窗口重拉后实时增删行；
+ * - /events since 重连回放对非 reset 帧复用与 live 相同的 frameVisibleTo 过滤，跨项目不泄露；
+ * - open 初始化先发 session.opened 再允许 state 事件，不把初始化 state 误认控制事件；
  * - 项目令牌只看到本项目 debug 会话（global 才列全部），且投影不含宿主路径/探针定位器；
  * - 替身 debug 服务与旧桩：没有观测接口时保持旧形状；有接口时同步过滤并合成只读行。
  */
@@ -28,9 +30,12 @@ import { SessionRegistry } from '../host/session-registry.js';
 import { DevSessionIndex } from '../host/devsession-contract.js';
 import { ClientRegistry } from '../host/client-registry.js';
 import { HostEvents } from '../host/host-events.js';
+import { createHostServer } from '../host/host-server.js';
+import { ENDPOINTS, TOKEN_QUERY } from '../host/protocol.js';
 import { GLOBAL_SCOPE, resolveScope } from '../host/project-scope.js';
 import { observeSessionsWithDebug } from '../host/session-observation.js';
 import { actionHarness, ROOT_TOKEN } from './action-harness.mjs';
+import { WebSocket } from 'ws';
 
 const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
 const T0 = 1_760_000_000_000;
@@ -489,6 +494,11 @@ test('已连接窗口：debug open/close/状态变更事件驱动实时增删行
     windowState.frames.some((frame) => frame.type === 'session.opened' && frame.data.session?.id === session.sessionId),
     `open 必须发 session.opened: ${JSON.stringify(windowState.frames.map((frame) => frame.type))}`,
   );
+  assert.deepEqual(
+    windowState.frames.map((frame) => frame.type),
+    ['session.opened'],
+    'open 初始化只发 session.opened，updateCore 不得抢在 opened 前发 state',
+  );
   await flushWindow();
   const afterOpen = windowState.listed.value.sessions.find((entry) => entry.id === session.sessionId);
   assert.ok(afterOpen, '已连窗口在 debug open 后应出现该行');
@@ -522,4 +532,93 @@ test('已连接窗口：debug open/close/状态变更事件驱动实时增删行
   await flushWindow();
   assert.equal(windowState.listed.value.sessions.some((entry) => entry.id === session.sessionId), false, '已连窗口在 debug close 后应移除该行');
   assert.equal(windowState.listed.value.debugSessions.some((entry) => entry.sessionId === session.sessionId), false);
+});
+
+
+test('跨项目 since 重连回放复用作用域过滤：B 不得收到 A 的 debug 帧（旧红新绿）', async (t) => {
+  const h = await createObservedHost(t);
+  const host = createHostServer({
+    clientRegistry: h.clients,
+    events: h.events,
+    service: h.sessions,
+    port: 0,
+  });
+  t.after(async () => {
+    await host.close().catch(() => {});
+  });
+  const port = await host.listen();
+  // 先入一条不属于任何注册会话的哨兵帧，使 since 落在回放环范围内（floor=1）；
+  // 作用域过滤会把哨兵和 A 项目帧一起挡在项目 B 之外。
+  h.events.publish('session.unread', { id: 'replay-seed-outside-registry', unread: false });
+  const since = h.events.head;
+
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'obs-replay-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  const listed = await h.call('sessions.list');
+  const row = listed.value.sessions.find((entry) => entry.id === session.sessionId);
+  const firstAction = row?.cpu?.state === 'running' ? 'halt' : 'resume';
+  const secondAction = firstAction === 'halt' ? 'resume' : 'halt';
+  for (const [index, action] of [firstAction, secondAction].entries()) {
+    const control = await h.debugAction('debug.control', PROJECT_A, {
+      action,
+      devSessionId: session.devSessionId,
+      generation: session.generation,
+      requestId: `obs-replay-${action}-${index}`,
+    }, h.tokenA);
+    assert.equal(control.ok, true, `${action} failed: ${JSON.stringify(control)}`);
+  }
+  const closed = await h.debug('close', PROJECT_A, {
+    devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-replay-close',
+  }, h.tokenA);
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  assert.ok(h.events.head > since, 'A 的事件已入环，回放窗口必须覆盖');
+
+  const collectReplay = (token, replaySince) => new Promise((resolve, reject) => {
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}${ENDPOINTS.EVENTS}?${TOKEN_QUERY}=${encodeURIComponent(token)}&since=${replaySince}`,
+    );
+    const frames = [];
+    let timer = null;
+    const finish = () => {
+      if (timer !== null) clearTimeout(timer);
+      try { ws.terminate(); } catch { /* closed */ }
+      resolve(frames);
+    };
+    ws.on('message', (raw) => {
+      frames.push(JSON.parse(String(raw)));
+      if (timer === null) timer = setTimeout(finish, 150);
+    });
+    ws.on('error', (error) => {
+      if (timer !== null) clearTimeout(timer);
+      reject(error);
+    });
+  });
+
+  // 项目 B 带 since 重连：reset 后不得收到任何 A 项目的 debug 回放帧。
+  const framesB = await collectReplay(h.tokenB, since);
+  assert.equal(framesB[0]?.type, 'sessions.reset', `B 首帧必须 reset: ${JSON.stringify(framesB.map((f) => f.type))}`);
+  assert.equal(framesB.length, 1, `B 不得收到 A 的回放帧: ${JSON.stringify(framesB.map((f) => `${f.seq}:${f.type}`))}`);
+  assert.equal(framesB[0].data.debugSessions.some((entry) => entry.sessionId === session.sessionId), false);
+  assert.equal(framesB[0].data.sessions.some((entry) => entry.id === session.sessionId), false);
+  const leakedB = JSON.stringify(framesB);
+  for (const secret of [session.sessionId, MAC_A, PROBE_A, 'agent-alpha', PROJECT_A]) {
+    assert.equal(leakedB.includes(secret), false, `B 的 reset/回放不得泄露 ${secret}`);
+  }
+
+  // 项目 A 带同一 since 重连：应收到自己的 open/state/closed 回放，证明过滤不是一刀切。
+  const framesA = await collectReplay(h.tokenA, since);
+  assert.equal(framesA[0]?.type, 'sessions.reset');
+  const replayA = framesA.filter((frame) => frame.type !== 'sessions.reset');
+  const typesA = replayA.map((frame) => frame.type);
+  assert.ok(typesA.includes('session.opened'), `A 应收到 session.opened 回放: ${JSON.stringify(typesA)}`);
+  assert.ok(typesA.includes('session.state'), `A 应收到 session.state 回放: ${JSON.stringify(typesA)}`);
+  assert.ok(typesA.includes('session.closed'), `A 应收到 session.closed 回放: ${JSON.stringify(typesA)}`);
+  assert.equal(replayA.every((frame) => frame.seq > since), true, '回放帧 seq 必须在 since 之后');
+  const openedReplay = replayA.find((frame) => frame.type === 'session.opened');
+  assert.equal(openedReplay.data.session.id, session.sessionId);
+  const closedReplay = replayA.find((frame) => frame.type === 'session.closed');
+  assert.equal(closedReplay.data.id, session.sessionId);
 });
