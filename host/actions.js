@@ -280,6 +280,19 @@ const requiredString = (value, label) => (typeof value === 'string' ? null : `${
 
 const sessionIdProblem = (value) => nonEmptyString(value, 'devSessionId');
 
+const opaqueCursorProblem = (value, label = 'cursor') => (
+  value === undefined
+  || (typeof value === 'string' && value.trim() !== '' && value.length <= 4096)
+    ? null
+    : `${label} 必须是不透明非空字符串`
+);
+
+const persistentPageLimitProblem = (value, label = 'limit') => (
+  value === undefined || (Number.isInteger(value) && value >= 1 && value <= 200)
+    ? null
+    : `${label} 必须是 1–200 的整数`
+);
+
 const profileIdProblem = (value) => nonEmptyString(value, 'profileId');
 
 /**
@@ -510,6 +523,9 @@ const P_HOST_WINDOW_SHOW = {};
 const P_SESSIONS_LIST = {
   scope: (p) => hintProblem(p?.scope),
   groupByWorkspace: (p) => optionalBoolean(p?.groupByWorkspace, 'groupByWorkspace'),
+  devSessionId: (p) => (p?.devSessionId === undefined ? null : sessionIdProblem(p.devSessionId)),
+  cursor: (p) => opaqueCursorProblem(p?.cursor),
+  limit: (p) => persistentPageLimitProblem(p?.limit),
 };
 const P_SESSIONS_GET = {
   devSessionId: (p) => sessionIdProblem(p?.devSessionId),
@@ -572,6 +588,9 @@ const P_SERIAL_READ = {
   include: (p) => (p?.include === undefined || SERIAL_READ_INCLUDE_VALUES.includes(p.include)
     ? null
     : `include 必须是 ${SERIAL_READ_INCLUDE_VALUES.join('/')} 之一`),
+  roundId: (p) => (p?.roundId === undefined ? null : nonEmptyString(p.roundId, 'roundId')),
+  eventCursor: (p) => opaqueCursorProblem(p?.eventCursor, 'eventCursor'),
+  eventLimit: (p) => persistentPageLimitProblem(p?.eventLimit, 'eventLimit'),
 };
 const P_SERIAL_SNAPSHOT = {
   devSessionId: (p) => sessionIdProblem(p?.devSessionId),
@@ -1308,9 +1327,46 @@ function truncateUtf8ToBytes(text, maxBytes) {
 const SERIAL_READ_DEFAULT_MAX_BYTES = 8192;
 
 export async function runSerialRead(ctx) {
-  const { devSessionId: sessionId, cursor, maxLines, waitMs, include = 'both', offsetBytes } = ctx.params;
+  const {
+    devSessionId: sessionId,
+    cursor,
+    maxLines,
+    waitMs,
+    include = 'both',
+    offsetBytes,
+    roundId,
+    eventCursor,
+    eventLimit,
+  } = ctx.params;
   // 默认 maxBytes 与 schema/文档统一为 8192（活跃行模式与 offsetBytes 归档模式同口径）。
   const maxBytes = ctx.params.maxBytes === undefined ? SERIAL_READ_DEFAULT_MAX_BYTES : ctx.params.maxBytes;
+  if (roundId === undefined && (eventCursor !== undefined || eventLimit !== undefined)) {
+    return validationFailure('eventCursor/eventLimit 只能与 roundId 一起使用');
+  }
+  if (roundId !== undefined) {
+    if (cursor !== undefined || maxLines !== undefined || waitMs !== undefined || ctx.params.include !== undefined) {
+      return validationFailure('roundId 不能与 cursor/maxLines/waitMs/include 同时使用');
+    }
+    const service = ctx.services.sessions;
+    if (service === null || typeof service?.readPersistentRoundTimeline !== 'function') {
+      return failure('session/persistent-unavailable', '持久会话服务不可用');
+    }
+    try {
+      const value = await service.readPersistentRoundTimeline(sessionId.trim(), roundId.trim(), {
+        scope: ctx.scope,
+        ...eventCursor === undefined ? {} : { eventCursor },
+        ...eventLimit === undefined ? {} : { eventLimit },
+        ...offsetBytes === undefined ? {} : { offsetBytes },
+        ...ctx.params.maxBytes === undefined ? {} : { maxBytes },
+      });
+      if (value === null) {
+        return failure('session/not-found', `没有持久会话或轮次 ${sessionId}/${roundId}`);
+      }
+      return ok(value);
+    } catch (error) {
+      return serviceFailure(error, 'session/persistent-failed');
+    }
+  }
   // 第三阶段：按 EvidenceRef.offsetBytes 读归档 lines.ndjson（只读归档，不碰活跃会话/传输）。
   if (offsetBytes !== undefined) {
     const archive = ctx.services.logs?.archive;
@@ -2484,6 +2540,33 @@ function runSessionsList(ctx) {
   if (service === null || typeof service?.listSessions !== 'function') {
     return failure('session/list-failed', '会话服务不可用');
   }
+  const {
+    devSessionId,
+    cursor: persistentCursor,
+    limit: persistentLimit,
+    groupByWorkspace,
+  } = ctx.params;
+  if (devSessionId !== undefined) {
+    if (groupByWorkspace === true) {
+      return validationFailure('devSessionId 不能与 groupByWorkspace 同时使用');
+    }
+    if (typeof service?.listPersistentSessionRounds !== 'function') {
+      return failure('session/persistent-unavailable', '持久会话服务不可用');
+    }
+    try {
+      const page = service.listPersistentSessionRounds(devSessionId.trim(), {
+        scope: ctx.scope,
+        ...persistentCursor === undefined ? {} : { cursor: persistentCursor },
+        ...persistentLimit === undefined ? {} : { limit: persistentLimit },
+      });
+      if (page === null) {
+        return failure('session/not-found', `没有持久会话 ${devSessionId}`);
+      }
+      return ok(page);
+    } catch (error) {
+      return serviceFailure(error, 'session/persistent-failed');
+    }
+  }
   // 观测数据源：把 debug-tool-service 的只读会话状态并入同一份 sessions/reset 投影；
   // 老/桩服务没有该数据源时返回 null，保持旧返回形状不变。
   const observed = observeSessionsWithDebug(
@@ -2494,9 +2577,28 @@ function runSessionsList(ctx) {
   const { debugSessions } = observed;
   const active = withActive(service, ctx.scope, observed.sessions);
   // 明窗持久卡叠加层：真实服务提供 listPersistentSessions 时附加；桩服务保持旧严格形状。
-  const persistentSessions = typeof service?.listPersistentSessions === 'function'
-    ? service.listPersistentSessions({ scope: ctx.scope })
-    : null;
+  const persistentPaged = persistentCursor !== undefined || persistentLimit !== undefined;
+  let persistentSessions = null;
+  let persistentPage = null;
+  if (persistentPaged) {
+    if (typeof service?.listPersistentSessionsPage !== 'function') {
+      return failure('session/persistent-unavailable', '持久会话服务不可用');
+    }
+    try {
+      persistentPage = service.listPersistentSessionsPage({
+        scope: ctx.scope,
+        ...persistentCursor === undefined ? {} : { cursor: persistentCursor },
+        ...persistentLimit === undefined ? {} : { limit: persistentLimit },
+      });
+      persistentSessions = persistentPage.items;
+    } catch (error) {
+      return serviceFailure(error, 'session/persistent-failed');
+    }
+  } else {
+    persistentSessions = typeof service?.listPersistentSessions === 'function'
+      ? service.listPersistentSessions({ scope: ctx.scope })
+      : null;
+  }
   const persistentStorage = typeof service?.persistentStorageStatus === 'function'
     ? service.persistentStorageStatus()
     : null;
@@ -2539,6 +2641,13 @@ function runSessionsList(ctx) {
       sessions: active,
       ...debugSessions === null ? {} : { debugSessions },
       ...persistentSessions === null ? {} : { persistentSessions },
+      ...persistentPage === null ? {} : {
+        total: persistentPage.total,
+        limit: persistentPage.limit,
+        nextCursor: persistentPage.nextCursor,
+        hasMore: persistentPage.hasMore,
+        persistentTotal: persistentPage.total,
+      },
       ...persistentStorage === null ? {} : { persistentStorage },
       workspaces: [...groups.values()],
     });
@@ -2549,6 +2658,13 @@ function runSessionsList(ctx) {
     sessions: active,
     ...debugSessions === null ? {} : { debugSessions },
     ...persistentSessions === null ? {} : { persistentSessions },
+    ...persistentPage === null ? {} : {
+      total: persistentPage.total,
+      limit: persistentPage.limit,
+      nextCursor: persistentPage.nextCursor,
+      hasMore: persistentPage.hasMore,
+      persistentTotal: persistentPage.total,
+    },
     ...persistentStorage === null ? {} : { persistentStorage },
   });
 }

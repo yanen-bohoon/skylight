@@ -48,6 +48,8 @@ stdio 代理拿它去换项目级令牌，主机再用令牌绑定关系校验�
 
 `serial_read.cursor` 与 `serial_read.nextCursor` 是**不透明**的行游标：把上一次的 `nextCursor`
 原样作为下一次的 `cursor` 传回，只取新行；不要解析、比较或用其它工具的游标代替。
+`serial_list.cursor/nextCursor`、`serial_read.eventCursor/events.nextCursor` 是另一套持久会话分页游标
+（分别对应持久会话/主题页、轮次页、单轮事件页），同样不透明且只能原样回传到同一类查询；不要与行游标混用。
 `serial_wait.afterCursor` 是另一套 presence 事件游标，只能来自 `serial_wait` 的 `event.cursor`。
 `serial_wait` 的 `event:"line"` 改用**行游标** `afterCursor`（同样来自 `serial_read`/`serial_wait`
 的 `nextCursor` 或 `line.cursor`/`event.lineCursor`）；`serial_read.offsetBytes` 是归档字节偏移，
@@ -293,6 +295,21 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 |---|---|---|---|
 | `project` | string | 是 | 项目键，逐字匹配 |
 | `groupByWorkspace` | boolean | 否 | 为 `true` 时按单卡工作区聚合通道（`workspaces[]`） |
+| `devSessionId` | string | 否 | 持久会话/主题 id；给出时改为分页读取该会话的轮次摘要（最新在前） |
+| `cursor` | string | 否 | 不透明分页游标：持久会话/主题页或 `devSessionId` 轮次页的 `nextCursor` |
+| `limit` | integer | 否 | 分页大小 1..200（持久会话/主题页缺省 50，轮次页缺省 20） |
+
+- **持久会话/主题分页**：不带 `devSessionId` 时在原有 `sessions` 之外仍返回 `persistentSessions` 卡列表；
+  给出 `cursor` 或 `limit` 时按稳定快照游标分页，响应额外带 `total`/`persistentTotal`、`limit`、
+  `nextCursor`、`hasMore`，`persistentSessions` 为当前页。翻页期间新建的会话不会让旧游标重复或跳过旧项；
+  旧游标的 `total`/`persistentTotal` 只统计该游标快照上界内的会话，新增会话需重新从头页查询才计入。
+  游标由服务端签名并绑定 kind、项目作用域与快照边界；改写字段、跨项目或伪造游标返回
+  `session/validation-failed`。
+- **持久轮次分页**：给出 `devSessionId` 时返回 Host 同形的
+  `{devSessionId,projectKey,topicId,topicName,isDefault,total,offset,limit,rounds,nextCursor,hasMore}`，
+  只含轮次摘要（不内联事件/归档）；翻页期间追加的新轮次不会插入旧游标的后续页。
+  游标绑定项目、会话与真实轮次边界，改写/错绑返回 `session/validation-failed`。
+  `devSessionId` 不能与 `groupByWorkspace` 同用。
 
 **返回**
 
@@ -302,7 +319,8 @@ serial_status({ "project": "demo", "stableIds": ["USB\\VID_303A&PID_1001\\X", "U
 
 `projectKey` 是令牌实际绑定的项目；壳的全局令牌下为 `null`。
 
-**错误**：`session/list-failed`、`session/scope-required`。
+**错误**：`session/list-failed`、`session/scope-required`、`session/not-found`（轮次查询会话不存在或不可见）、
+`session/validation-failed`（游标无效/跨项目/参数组合非法）、`session/persistent-unavailable`。
 
 **示例**
 
@@ -389,7 +407,10 @@ serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n"
 | `maxLines` | integer | 否 | — | 最多返回行数（>0），先于 `maxBytes` 生效；仅活跃会话行模式 |
 | `waitMs` | integer | 否 | 0 | 无新行时最多等待多久，0..30000；仅活跃会话行模式 |
 | `include` | string | 否 | `"both"` | `"both"` / `"text"` / `"events"`；仅活跃会话行模式 |
-| `offsetBytes` | integer | 否 | — | 非负归档字节偏移（来自事件 `evidenceRefs[].offsetBytes`）；给了即走归档分页分支 |
+| `offsetBytes` | integer | 否 | — | 非负归档字节偏移（来自事件 `evidenceRefs[].offsetBytes`）；给了即走归档分页分支；`roundId` 模式作为归档页偏移 |
+| `roundId` | string | 否 | — | 持久轮次 id；给出时 `devSessionId` 为持久会话/主题 id，按轮懒加载该轮时间线（不读活跃行） |
+| `eventCursor` | string | 否 | — | 单轮事件页不透明游标（来自 `events.nextCursor`）；只能与 `roundId` 同用 |
+| `eventLimit` | integer | 否 | 50 | 单轮事件页大小 1..200；只能与 `roundId` 同用 |
 
 `maxBytes` 按整行预算（换行计入）：从第一行起返回完整行，下一行会超预算就停；**第一行自身超预算**时
 按 UTF-8 边界截断该行并标 `truncated: true`，保证调用方拿到一行且游标前进。活跃行模式与归档模式缺省
@@ -420,7 +441,28 @@ serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n"
 - `include: "text"` 去掉 `events`；`include: "events"` 去掉顶层 `text`（`events[].text` 仍带每行文本）；
   缺省 `"both"` 与旧回包逐字节相同。
 
-**返回（`offsetBytes` 归档分页）**
+**返回（`roundId` 单轮时间线懒加载）**
+
+与 Host 同形（`SerialLogService.readPersistentRoundTimeline`）：
+
+```json
+{ "ok": true, "devSessionId": "ps_...", "projectKey": "demo", "topicId": "default",
+  "round": { "roundId": "run_...", "roundNumber": 3, "state": "closed", "...": "..." },
+  "events": { "total": 4, "offset": 0, "limit": 2, "items": [ "..." ],
+              "nextCursor": "eyJ2IjoxLCJrIjoiZXZlbnRzIiwi...", "hasMore": true },
+  "operations": [], "operationsTruncated": false, "operationCount": 0,
+  "archive": { "available": true, "sessionId": "serial-1", "channelId": "...", "archiveId": "...",
+               "bytes": "<base64>", "eof": false, "badLines": 0, "nextOffsetBytes": 8192, "gaps": [] } }
+```
+
+- 只返回该轮摘要与当前事件页/归档页；完整历史按 `roundId` 逐轮懒加载。`eventCursor` 由服务端签名并绑定
+  kind、项目、会话、轮次与真实事件偏移；翻页期间追加事件不会让旧游标重复或跳页，等待归档读取期间追加的
+  事件与封轮也计入同一最新快照。合法 JSON 改写、越界/任意改写偏移、错绑会话/轮次/项目均返回
+  `session/validation-failed`。
+- `roundId` 与活跃行模式的 `cursor`/`maxLines`/`waitMs`/`include` 互斥；`offsetBytes`/`maxBytes` 仍用于
+  该轮归档分页，归档被裁剪只记 `archive.gaps` 不删轮次摘要。
+
+**返回（`offsetBytes` 归档分页，无 `roundId`）**
 
 ```json
 { "ok": true, "bytes": "<base64 的完整 ndjson 行>", "eof": false, "badLines": 0, "nextOffsetBytes": 8192 }
@@ -436,9 +478,9 @@ serial_write({ "project": "demo", "devSessionId": "serial-1", "text": "help\r\n"
   提供错误坐标（回放工具只读解析 `evidenceRef` 区间）。
 
 **错误**：MCP 工具层参数不合法（`maxBytes` 越界/非整数、`maxLines ≤ 0`、`offsetBytes < 0`、`include`
-非法）统一 `tool/invalid-arguments`；动作层另有 `session/not-found`、`session/validation-failed`、
-`session/cursor-expired`、`session/closed`、`session/aborted`；归档分支另有 `session/log-not-found`、
-`session/log-archive-unavailable`、`logs/read-failed`。
+非法、`eventLimit` 越界、`roundId` 组合冲突）统一 `tool/invalid-arguments`；动作层另有 `session/not-found`、
+`session/validation-failed`、`session/cursor-expired`、`session/closed`、`session/aborted`；归档分支另有
+`session/log-not-found`、`session/log-archive-unavailable`、`logs/read-failed`。
 
 **示例**
 

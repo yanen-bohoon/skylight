@@ -209,6 +209,9 @@ const TOOL_DEFINITIONS = [
       type: 'object',
       properties: {
         groupByWorkspace: { type: 'boolean' },
+        devSessionId: { type: 'string', description: 'Persistent session id to list rounds for.' },
+        cursor: { type: 'string', description: 'Opaque persistent page cursor.' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Persistent page size.' },
       },
       required: [],
     }),
@@ -280,6 +283,9 @@ const TOOL_DEFINITIONS = [
           default: 'both',
           description: '"both" (default) | "text" | "events".',
         },
+        roundId: { type: 'string', description: 'Persistent round id to lazy-load timeline.' },
+        eventCursor: { type: 'string', description: 'Opaque round events page cursor.' },
+        eventLimit: { type: 'integer', minimum: 1, maximum: 200, description: 'Round events page size.' },
       },
       required: ['devSessionId'],
     }),
@@ -833,6 +839,19 @@ export function toolArgumentProblem(tool, args) {
     const scalar = debugScalarProblem(tool.inputSchema, args);
     if (scalar !== null) return scalar;
   }
+  if (tool?.name === 'serial_list') {
+    if (args.devSessionId !== undefined
+      && (typeof args.devSessionId !== 'string' || args.devSessionId.trim() === '')) {
+      return 'argument devSessionId must be a non-empty string';
+    }
+    if (args.cursor !== undefined
+      && (typeof args.cursor !== 'string' || args.cursor.trim() === '' || args.cursor.length > 4096)) {
+      return 'argument cursor must be a non-empty string';
+    }
+    if (args.limit !== undefined && (!Number.isInteger(args.limit) || args.limit < 1 || args.limit > 200)) {
+      return 'argument limit must be an integer between 1 and 200';
+    }
+  }
   if (tool?.name === 'serial_read') {
     if (args.maxBytes !== undefined && (!Number.isInteger(args.maxBytes) || args.maxBytes < 1 || args.maxBytes > 1048576)) {
       return 'argument maxBytes must be an integer between 1 and 1048576';
@@ -845,6 +864,24 @@ export function toolArgumentProblem(tool, args) {
     }
     if (args.include !== undefined && !SERIAL_READ_INCLUDE_VALUES.includes(args.include)) {
       return `argument include must be one of ${SERIAL_READ_INCLUDE_VALUES.join(', ')}`;
+    }
+    if (args.roundId !== undefined && (typeof args.roundId !== 'string' || args.roundId.trim() === '')) {
+      return 'argument roundId must be a non-empty string';
+    }
+    if (args.eventCursor !== undefined
+      && (typeof args.eventCursor !== 'string' || args.eventCursor.trim() === '' || args.eventCursor.length > 4096)) {
+      return 'argument eventCursor must be a non-empty string';
+    }
+    if (args.eventLimit !== undefined
+      && (!Number.isInteger(args.eventLimit) || args.eventLimit < 1 || args.eventLimit > 200)) {
+      return 'argument eventLimit must be an integer between 1 and 200';
+    }
+    if (args.roundId === undefined && (args.eventCursor !== undefined || args.eventLimit !== undefined)) {
+      return 'arguments eventCursor/eventLimit require roundId';
+    }
+    if (args.roundId !== undefined
+      && (args.cursor !== undefined || args.maxLines !== undefined || args.waitMs !== undefined || args.include !== undefined)) {
+      return 'argument roundId cannot be combined with cursor/maxLines/waitMs/include';
     }
   }
   if (tool?.name === 'serial_raw_read') {
