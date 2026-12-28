@@ -53,23 +53,31 @@ pub(crate) fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_cursor(Cursor::Pointer);
     cx.disabled_cursor(Cursor::NotAllowed);
     let trailing = cx.chrome_insets().trailing.max(138.0);
+    let win_w = cx.window_size().0;
+    let win_h = cx.window_size().1;
+    let narrow = crate::persistent::is_narrow(win_w);
+    let mut body = row()
+        .key("body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        // R1 item 3：`.sh-main` 铺侧栏底色，内容区左上 16px 圆角缺口露出侧栏色。
+        .fill(t.sidebar);
+    if !narrow {
+        body = body.child(sidebar(s, &t, win_h, s.sidebar_open, s.sidebar_width, !s.sidebar_resizing));
+    }
+    body = body.child(content(s, &t));
     let mut root = col()
         .key("window")
         .w_full()
         .h_full()
         .fill(t.bg0)
-        .child(topbar(s, &t, trailing))
-        .child(
-            row()
-                .key("body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                // R1 item 3：`.sh-main` 铺侧栏底色，内容区左上 16px 圆角缺口露出侧栏色。
-                .fill(t.sidebar)
-                .child(sidebar(s, &t, cx.window_size().1))
-                .child(content(s, &t)),
-        );
+        .child(topbar(s, &t, trailing, narrow))
+        .child(body);
+    // PR-3 窄窗抽屉：覆盖主区，不挤压内容；点遮罩或选中主题关闭。
+    if narrow && s.sidebar_drawer_open {
+        root = root.child(sidebar_drawer(s, &t, win_w, win_h));
+    }
     // R1 F2：旧版 z token（tokens.mjs:154-158）menu20 < hovercard25 < context-menu28 < dialog30
     // < toast40。Rune 无 z-index，根视图的后加子节点在上——按旧 z 从低到高追加。
     if s.drawer_open {
@@ -936,7 +944,7 @@ fn dropdown_overlay(s: &State, t: &tokens::Tokens) -> Option<El> {
     )
 }
 
-fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
+fn topbar(s: &State, t: &tokens::Tokens, trailing: f32, narrow: bool) -> El {
     row()
         .key("sh-topbar")
         .w_full()
@@ -957,8 +965,16 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
                 .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
                 .focusable(true)
                 .role("button")
-                .label(if s.sidebar_open { "收起侧栏" } else { "展开侧栏" })
-                .on_press(|s: &mut State, _tx: &mut rune::Tx| s.sidebar_open = !s.sidebar_open)
+                .label(if narrow {
+                    if s.sidebar_drawer_open { "收起侧栏" } else { "展开侧栏" }
+                } else if s.sidebar_open { "收起侧栏" } else { "展开侧栏" })
+                .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                    if narrow {
+                        s.sidebar_drawer_open = !s.sidebar_drawer_open;
+                    } else {
+                        s.sidebar_open = !s.sidebar_open;
+                    }
+                })
                 .child(icons::icon_stroke(icons::TOGGLE, 17.0, t.text2, 1.7).group_color(t.text1)),
         )
         .child(
@@ -991,18 +1007,18 @@ fn topbar(s: &State, t: &tokens::Tokens, trailing: f32) -> El {
         .child(el().key("titlebar-system-inset").w(trailing).h_full())
 }
 
-fn sidebar(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
-    let width = if s.sidebar_open { s.sidebar_width } else { 0.0 };
+fn sidebar(s: &State, t: &tokens::Tokens, win_h: f32, open: bool, sidebar_width: f32, animate: bool) -> El {
+    let width = if open { sidebar_width } else { 0.0 };
     let mut sb = col()
         .key("sh-sidebar")
         .h_full()
         .min_h(0.0)
         .min_w(0.0)
         .fill(t.sidebar)
-        .border_sides([0.0, if s.sidebar_open { 0.5 } else { 0.0 }, 0.0, 0.0], t.border1)
+        .border_sides([0.0, if open { 0.5 } else { 0.0 }, 0.0, 0.0], t.border1)
         .clip_x();
     // R1 item 4：展开/收起 180ms 宽度过渡（拖动时直接跟手，不走动画）。
-    sb = if s.sidebar_resizing {
+    sb = if !animate {
         sb.w(width)
     } else {
         sb.animated_width(width, Curve::ease_in_out(0.18))
@@ -1012,9 +1028,9 @@ fn sidebar(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
         .h_full()
         .min_h(0.0)
         // R1 item 4：收起时子项 visibility:hidden。
-        .opacity(if s.sidebar_open { 1.0 } else { 0.0 })
+        .opacity(if open { 1.0 } else { 0.0 })
         .child(brand_row(s, t))
-        .child(new_session_button(s, t));
+        .child(new_session_button(s, t, sidebar_width));
     // 旧 window.html:886/537-539：#sh-sidebar-sheet-slot 位于新建会话按钮与树之间，
     // 容器 max-height 60% + overflow-y:auto；卡片叠放间距 8（卡自身 mb 8）。
     if s.new_session_open || s.ssh.form {
@@ -1047,13 +1063,59 @@ fn sidebar(s: &State, t: &tokens::Tokens, win_h: f32) -> El {
     inner = inner.child(body);
     inner = inner.child(sidebar_bottom(s, t));
     // R1 item 5：侧栏右缘 6px 拖宽带。
-    inner = inner.child(sidebar_resizer(s, t));
+    inner = inner.child(sidebar_resizer(s, t, sidebar_width));
     sb.child(inner)
 }
 
+/// PR-3 窄窗抽屉：覆盖主区的侧栏（高 = 窗口高 - 40 顶栏），带遮罩与右缘拖宽。
+fn sidebar_drawer(s: &State, t: &tokens::Tokens, win_w: f32, win_h: f32) -> El {
+    let height = (win_h - 40.0).max(0.0);
+    let drawer_w = s.sidebar_width.min((win_w - 36.0).max(220.0));
+    let mut panel = col()
+        .key("sidebar-drawer-panel")
+        .absolute(0.0, 0.0)
+        .w(drawer_w)
+        .h(height)
+        .fill(t.sidebar)
+        .clip_x();
+    let sidebar_el = sidebar(s, t, win_h, true, drawer_w, false);
+    panel = panel.child(sidebar_el);
+    el()
+        .key("sidebar-drawer-layer")
+        .absolute(0.0, 40.0)
+        .w(win_w)
+        .h(height)
+        .child(
+            el().key("sidebar-drawer-scrim")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(shell_scrim(t))
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.sidebar_drawer_open = false;
+                }),
+        )
+        .child(
+            col()
+                .key("sidebar-drawer-surface")
+                .absolute(0.0, 0.0)
+                .w(drawer_w)
+                .h(height)
+                .box_shadow(Shadow {
+                    x: 4.0,
+                    y: 0.0,
+                    blur: 18.0,
+                    spread: 0.0,
+                    color: Color::srgba(0x00000066),
+                    inset: false,
+                })
+                .child(panel),
+        )
+}
+
 /// R1 item 5：旧 `shell/window.html:513-535` 的 `.sh-sidebar-resizer`（6px 拖宽带，
-// 悬停/拖动露 1px accent 线，双击复位 302；拖动 240..560）。
-fn sidebar_resizer(s: &State, t: &tokens::Tokens) -> El {
+// 悬停/拖动露 1px accent 线，双击复位 320；拖动 248..440）。
+fn sidebar_resizer(s: &State, t: &tokens::Tokens, sidebar_width: f32) -> El {
     let visible = s.sidebar_resizer_hover || s.sidebar_resizing;
     // R1 F7：旧 ::after 是 absolute right:0 width:1（贴侧栏最右缘），并 80ms transition。
     let line = el()
@@ -1065,7 +1127,7 @@ fn sidebar_resizer(s: &State, t: &tokens::Tokens) -> El {
         .opacity(if visible { 1.0 } else { 0.0 })
         .opacity_motion(Curve::tween(0.08, Easing::EASE_OUT));
     el().key("sidebar-resizer")
-        .absolute((s.sidebar_width - 6.0).max(0.0), 0.0)
+        .absolute((sidebar_width - 6.0).max(0.0), 0.0)
         .w(6.0)
         .h_full()
         .cursor(Cursor::ResizeColumn)
@@ -1078,14 +1140,14 @@ fn sidebar_resizer(s: &State, t: &tokens::Tokens) -> El {
                 s.sidebar_resizing = true;
             }
             rune::Phase::Move => {
-                s.sidebar_width = (s.sidebar_drag_base + d.dx).clamp(240.0, 560.0).round();
+                s.sidebar_width = (s.sidebar_drag_base + d.dx).clamp(248.0, 440.0).round();
             }
             rune::Phase::Up => {
                 s.sidebar_resizing = false;
             }
         })
         .on_double_press(|s: &mut State, _tx: &mut rune::Tx| {
-            s.sidebar_width = 302.0;
+            s.sidebar_width = 320.0;
         })
         .child(line)
 }
@@ -1195,13 +1257,13 @@ fn open_new_session_card(s: &mut State) {
     s.tab_open = false;
 }
 
-fn new_session_button(s: &State, t: &tokens::Tokens) -> El {
+fn new_session_button(s: &State, t: &tokens::Tokens, sidebar_width: f32) -> El {
     let enabled = host_can_new_session(s);
     let fg = if enabled { t.text1 } else { t.text3 };
     // 旧 shell/window.html:399-430：`.sh-sidebar-new { margin: 6px 4px; }` + `.sh-new-session-btn { width: 100% }`。
-    // 壳侧栏自身左右内边距 8（--sh-space-4），故按钮宽 = 侧栏宽 - 8*2 - 4*2 = 侧栏宽 - 24（302 时 = 278）；
+    // 壳侧栏自身左右内边距 8（--sh-space-4），故按钮宽 = 侧栏宽 - 8*2 - 4*2 = 侧栏宽 - 24（320 时 = 296）；
     // 拖宽/收窄侧栏时按钮随侧栏伸缩（不再固定 278）。左右外边距 8+4=12 与旧布局同位置。
-    let width = (s.sidebar_width - 24.0).max(0.0);
+    let width = (sidebar_width - 24.0).max(0.0);
     let mut button = row()
         .key("new-session")
         .w(width)
@@ -1665,15 +1727,24 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
     }
     let query = if s.tree_search_open { s.tree_search.text.trim().to_lowercase() } else { String::new() };
     let searching = !query.is_empty();
-    // 旧 tree.js:204-210：displayName + endpointLabel + project + agent 四段匹配。
-    let matches = |session: &host_source::SessionInfo| {
+    // 旧 tree.js:204-210：displayName + endpointLabel + project + agent 四段匹配；
+    // PR-3 追加对象层与主题字段，且搜索保留命中的父级（项目/对象行不被过滤掉）。
+    let matches_legacy = |session: &host_source::SessionInfo| {
         if query.is_empty() {
             return true;
         }
-        let label = crate::projects::project_display_name(&session.project, &s.host_projects);
-        format!("{} {} {} {}", session.title(), session.endpoint(), label, session.agent)
-            .to_lowercase()
-            .contains(&query)
+        let label = crate::projects::project_display_name(&crate::persistent::project_key_of(session), &s.host_projects);
+        format!(
+            "{} {} {} {} {} {}",
+            session.title(),
+            session.endpoint(),
+            label,
+            session.agent,
+            crate::persistent::object_label(session),
+            crate::persistent::topic_label(session)
+        )
+        .to_lowercase()
+        .contains(&query)
     };
     let cleanup_matches = |failure: &crate::DebugCleanupFailure| {
         if query.is_empty() {
@@ -1697,43 +1768,79 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
         keys.push(project.key.clone());
     }
     for session in &s.host_sessions {
-        if !matches(session) {
-            continue;
-        }
-        let key = crate::projects::project_group_key(&session.project);
+        let key = crate::projects::project_group_key(&crate::persistent::project_key_of(session));
         if !keys.contains(&key) {
             keys.push(key);
         }
     }
     if let Some(failure) = cleanup_visible {
-        if cleanup_matches(failure) {
-            let key = crate::projects::project_group_key(&failure.project);
-            if !keys.contains(&key) {
-                keys.push(key);
-            }
+        let key = crate::projects::project_group_key(&failure.project);
+        if !keys.contains(&key) {
+            keys.push(key);
         }
     }
-    // 注册项目始终显示（含 0 会话）；未分组只在有会话/本地现场时才占一行（旧版树口径）。
-    let has_ungrouped = s.host_sessions.iter().any(|session| {
-        crate::projects::project_group_key(&session.project) == crate::projects::UNCATEGORIZED_KEY
-            && matches(session)
-    }) || cleanup_visible.is_some_and(|failure| {
-        crate::projects::project_group_key(&failure.project) == crate::projects::UNCATEGORIZED_KEY
-            && cleanup_matches(failure)
-    });
-    if has_ungrouped && !keys.iter().any(|key| key == crate::projects::UNCATEGORIZED_KEY) {
-        keys.push(crate::projects::UNCATEGORIZED_KEY.to_string());
+    if !keys.iter().any(|key| key == crate::projects::UNCATEGORIZED_KEY) {
+        let has_ungrouped = s.host_sessions.iter().any(|session| {
+            crate::projects::project_group_key(&crate::persistent::project_key_of(session))
+                == crate::projects::UNCATEGORIZED_KEY
+        }) || cleanup_visible.is_some_and(|failure| {
+            crate::projects::project_group_key(&failure.project) == crate::projects::UNCATEGORIZED_KEY
+        });
+        if has_ungrouped {
+            keys.push(crate::projects::UNCATEGORIZED_KEY.to_string());
+        }
     }
-    keys.retain(|key| !searching || key == crate::projects::UNCATEGORIZED_KEY || {
-        let label = crate::projects::project_display_name(key, &s.host_projects);
-        label.to_lowercase().contains(&query)
-    });
     for key in keys {
         let label = crate::projects::project_display_name(&key, &s.host_projects);
-        let in_project: Vec<&host_source::SessionInfo> = s
+        let project_hit = query.is_empty()
+            || label.to_lowercase().contains(&query)
+            || key.to_lowercase().contains(&query);
+        let sessions_in_project: Vec<&host_source::SessionInfo> = s
             .host_sessions
             .iter()
-            .filter(|session| crate::projects::project_group_key(&session.project) == key && matches(session))
+            .filter(|session| {
+                crate::projects::project_group_key(&crate::persistent::project_key_of(session)) == key
+            })
+            .collect();
+        // PR-3：项目 → 对象 → 主题；对象键为 Host objectKey（缺省按通道+对象名回落）。
+        let mut groups: Vec<(String, Vec<&host_source::SessionInfo>)> = Vec::new();
+        for session in sessions_in_project.iter().copied() {
+            if crate::persistent::is_persistent_session(session) {
+                let object_key = crate::persistent::object_key_of(session);
+                if let Some((_, items)) = groups.iter_mut().find(|(existing, _)| existing == &object_key) {
+                    items.push(session);
+                } else {
+                    groups.push((object_key, vec![session]));
+                }
+            }
+        }
+        struct ObjectRender<'a> {
+            key: String,
+            sessions: Vec<&'a host_source::SessionInfo>,
+        }
+        let mut objects: Vec<ObjectRender<'_>> = Vec::new();
+        for (object_key, items) in groups {
+            let object_text = crate::persistent::object_match_text(&items);
+            let object_hit = project_hit || object_text.contains(&query);
+            let topics: Vec<&host_source::SessionInfo> = items
+                .into_iter()
+                .filter(|session| {
+                    if !searching || object_hit {
+                        true
+                    } else {
+                        crate::persistent::topic_match_text(session).contains(&query)
+                    }
+                })
+                .collect();
+            if !topics.is_empty() {
+                objects.push(ObjectRender { key: object_key, sessions: topics });
+            }
+        }
+        let legacy_in_project: Vec<&host_source::SessionInfo> = sessions_in_project
+            .iter()
+            .copied()
+            .filter(|session| !crate::persistent::is_persistent_session(session))
+            .filter(|session| !searching || project_hit || matches_legacy(session))
             .collect();
         let cleanup_in_project: Vec<&crate::DebugCleanupFailure> = cleanup_visible
             .filter(|failure| {
@@ -1742,23 +1849,83 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
             })
             .into_iter()
             .collect();
-        let count = in_project.len() + cleanup_in_project.len();
+        let registered = s.host_projects.iter().any(|entry| entry.key == key);
+        if searching
+            && !project_hit
+            && objects.is_empty()
+            && legacy_in_project.is_empty()
+            && cleanup_in_project.is_empty()
+        {
+            continue;
+        }
+        if !searching && !registered && objects.is_empty() && legacy_in_project.is_empty() && cleanup_in_project.is_empty() {
+            continue;
+        }
+        let count = objects.iter().map(|object| object.sessions.len()).sum::<usize>()
+            + legacy_in_project.len()
+            + cleanup_in_project.len();
         // 旧 tree.js:961：搜索时全展开（SEARCH_EXPANDED_MEMORY），不藏命中行。
         let expanded = searching || !s.host_project_collapsed.contains(&key);
-        let child_active = in_project
+        let child_active = objects.iter().any(|object| {
+            object
+                .sessions
+                .iter()
+                .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()))
+        }) || legacy_in_project
             .iter()
             .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()))
             || cleanup_in_project
                 .iter()
                 .any(|failure| s.host_selected.as_deref() == Some(failure.session_id.as_str()));
         tree = tree.child(host_project_row(s, t, &key, &label, count, expanded, child_active));
-        if expanded {
-            for session in in_project {
-                tree = tree.child(host_session_row(s, session, t));
+        if !expanded {
+            continue;
+        }
+        for object in objects {
+            let Some(first) = object.sessions.first().copied() else { continue };
+            let toggle_key = format!("{key}\u{0}{}", object.key);
+            let default_expanded = object.sessions.len() > 1
+                || object
+                    .sessions
+                    .iter()
+                    .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()));
+            let object_expanded = if searching {
+                true
+            } else if s.host_object_collapsed.contains(&toggle_key) {
+                false
+            } else if s.host_object_expanded.contains(&toggle_key) {
+                true
+            } else {
+                default_expanded
+            };
+            let selected_inside = object
+                .sessions
+                .iter()
+                .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()));
+            let aggregate = object_aggregate_status(&object.sessions);
+            tree = tree.child(host_object_row(
+                s,
+                t,
+                &key,
+                &object.key,
+                first,
+                &object.sessions,
+                aggregate,
+                object_expanded,
+                selected_inside,
+                default_expanded,
+            ));
+            if object_expanded {
+                for session in &object.sessions {
+                    tree = tree.child(host_topic_row(s, session, t));
+                }
             }
-            for failure in cleanup_in_project {
-                tree = tree.child(host_cleanup_failure_row(s, failure, t));
-            }
+        }
+        for session in legacy_in_project {
+            tree = tree.child(host_session_row(s, session, t));
+        }
+        for failure in cleanup_in_project {
+            tree = tree.child(host_cleanup_failure_row(s, failure, t));
         }
     }
     // R1 item 20：乐观「打开中」行（旧 tree.js:1550,1573-1580）。
@@ -1766,6 +1933,225 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
         tree = tree.child(host_optimistic_row(optimistic, t));
     }
     tree
+}
+
+fn object_aggregate_status(sessions: &[&host_source::SessionInfo]) -> crate::persistent::TopicStatusKind {
+    use crate::persistent::TopicStatusKind::*;
+    let mut result = Offline;
+    for session in sessions {
+        let kind = crate::persistent::topic_status(session).kind;
+        result = match (result, kind) {
+            (_, Active) => Active,
+            (Active, _) => Active,
+            (_, Interrupted) | (Interrupted, _) => Interrupted,
+            (_, Opening) => Opening,
+            (Opening, _) => Opening,
+            (_, Error) => Error,
+            (Error, _) => Error,
+            _ => Offline,
+        };
+    }
+    result
+}
+
+fn host_object_row(
+    s: &State,
+    t: &tokens::Tokens,
+    project: &str,
+    object_key: &str,
+    first: &host_source::SessionInfo,
+    sessions: &[&host_source::SessionInfo],
+    aggregate: crate::persistent::TopicStatusKind,
+    expanded: bool,
+    selected_inside: bool,
+    default_expanded: bool,
+) -> El {
+    let toggle_key = format!("{project}\u{0}{object_key}");
+    let object_key_toggle = toggle_key.clone();
+    let object_key_hover = toggle_key.clone();
+    let hovered = s.tree_hover_project.as_deref() == Some(toggle_key.as_str());
+    let name = crate::persistent::object_label(first);
+    let hint = crate::persistent::object_endpoint_hint(first);
+    let accessibility = format!(
+        "{} {}（{} 个主题）",
+        name,
+        hint,
+        sessions.len()
+    );
+    let icon_color = if selected_inside { t.accent } else { t.text2 };
+    let dot_color = crate::persistent::status_dot_color(aggregate, t);
+    let icon_path = if first.session_type == "ssh" {
+        icons::SERVER_OBJECT
+    } else {
+        icons::CHIP_OBJECT
+    };
+    row()
+        .key(format!("host-object-{project}-{object_key}"))
+        .w_full()
+        .h(32.0)
+        .pl(20.0)
+        .pr(8.0)
+        .radius(10.0)
+        .fill(if hovered { t.hover } else { Color::TRANSPARENT })
+        .items_center()
+        .gap(6.0)
+        .hover_fill(t.hover)
+        .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
+        .focusable(true)
+        .role("treeitem")
+        .label(accessibility)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            // 浏览对象只切换展开/折叠，不改选中路由、不发 Host 命令。
+            let is_expanded = if s.host_object_collapsed.contains(&object_key_toggle) {
+                false
+            } else if s.host_object_expanded.contains(&object_key_toggle) {
+                true
+            } else {
+                default_expanded
+            };
+            if is_expanded {
+                s.host_object_expanded.remove(&object_key_toggle);
+                s.host_object_collapsed.insert(object_key_toggle.clone());
+            } else {
+                s.host_object_collapsed.remove(&object_key_toggle);
+                s.host_object_expanded.insert(object_key_toggle.clone());
+            }
+        })
+        .on_hover_change(move |s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.tree_hover_project = Some(object_key_hover.clone());
+            } else if s.tree_hover_project.as_deref() == Some(object_key_hover.as_str()) {
+                s.tree_hover_project = None;
+            }
+        })
+        .child(
+            el()
+                .w(14.0)
+                .h(20.0)
+                .center()
+                .child(if hovered {
+                    let tri = icons::tri_down(8.0, 7.0, t.text3);
+                    if expanded { tri } else { tri.rotate(-std::f32::consts::FRAC_PI_2) }
+                } else {
+                    icons::icon(icon_path, 13.0, icon_color)
+                }),
+        )
+        .child(
+            text(name)
+                .font(tokens::UI_14)
+                .color(if selected_inside { t.text1 } else { t.text2 })
+                .max_lines(1)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(crate::icons::dot(5.0, dot_color))
+                .child(
+                    text(hint)
+                        .font(tokens::MONO_11)
+                        .color(t.text3)
+                        .max_lines(1)
+                        .truncate(),
+                ),
+        )
+}
+
+fn host_topic_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
+    let selected = s.host_selected.as_deref() == Some(session.id.as_str());
+    let hovered = s.host_session_hover.as_deref() == Some(session.id.as_str());
+    let status = crate::persistent::topic_status(session);
+    let dot_color = crate::persistent::status_dot_color(status.kind, t);
+    let label_color = crate::persistent::status_label_color(status.kind, t);
+    let name = crate::persistent::topic_label(session);
+    let time_label = crate::persistent::relative_time_label(session.opened_at);
+    let status_text = if status.label.is_empty() {
+        time_label.clone()
+    } else {
+        status.label.clone()
+    };
+    let accessibility = format!(
+        "{}（{}）{}",
+        name,
+        crate::persistent::object_label(session),
+        if status.label.is_empty() { time_label.clone() } else { status.label.clone() }
+    );
+    let id = session.id.clone();
+    let id_hover = session.id.clone();
+    let id_menu = session.id.clone();
+    row()
+        .key(format!("host-session-{}", session.id))
+        .w_full()
+        .h(34.0)
+        .pl(38.0)
+        .pr(8.0)
+        .radius(10.0)
+        .border_sides([2.0, 0.0, 2.0, 0.0], if selected { t.accent } else { Color::TRANSPARENT })
+        .fill(if selected {
+            t.accent_soft
+        } else if hovered {
+            t.hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(t.hover)
+        .hover_motion(Curve::tween(0.08, Easing::EASE_OUT), Curve::tween(0.08, Easing::EASE_OUT))
+        .items_center()
+        .gap(6.0)
+        .focusable(true)
+        .role("treeitem")
+        .label(accessibility)
+        .opacity(if session.state == "opening" { 0.75 } else { 1.0 })
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            let _ = activate_host_session(s, &id);
+            s.sidebar_drawer_open = false;
+            s.host_menu = None;
+            s.project_menu = None;
+            s.host_rename_inline = None;
+            s.rename_failed = None;
+        })
+        .on_hover_change(move |s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.host_session_hover = Some(id_hover.clone());
+            } else if s.host_session_hover.as_deref() == Some(id_hover.as_str()) {
+                s.host_session_hover = None;
+            }
+        })
+        .on_secondary_press(move |s: &mut State, p: rune::PointerPress, _tx: &mut rune::Tx| {
+            s.project_menu = None;
+            s.rename_failed = None;
+            s.host_menu = Some((id_menu.clone(), p.x, p.y));
+        })
+        .child(
+            el()
+                .w(10.0)
+                .h(20.0)
+                .center()
+                .child(crate::icons::dot(6.0, dot_color).key(format!("topic-status-dot-{}", session.id))),
+        )
+        .child(
+            text(name)
+                .font(tokens::UI_14_MED)
+                .color(if selected { t.accent_ink } else { t.text1 })
+                .max_lines(1)
+                .truncate()
+                .grow(1.0),
+        )
+        .child(
+            text(status_text)
+                .key(format!("topic-status-label-{}", session.id))
+                .font(tokens::UI_11)
+                .color(if selected && status.kind == crate::persistent::TopicStatusKind::Active {
+                    label_color
+                } else if status.label.is_empty() {
+                    t.text3
+                } else {
+                    label_color
+                })
+                .max_lines(1),
+        )
 }
 
 fn host_project_row(
@@ -4205,6 +4591,23 @@ fn content(s: &State, t: &tokens::Tokens) -> El {
     // PR-B：选中的调试会话（或清理未确认现场）占用主区，不建 tab / 日志 buffer。
     if let Some(pane) = debug_pane(s, t) {
         return body.child(pane);
+    }
+    // PR-3：选中的持久会话使用固定标题 + 按轮时间线（无审批 UI；不显示 tab/发送栏）。
+    if s.host_mode {
+        if let Some(session) = s
+            .host_selected
+            .as_deref()
+            .and_then(|id| host_session(s, id))
+        {
+            if crate::persistent::is_persistent_session(session) {
+                let mut page = body;
+                if let Some(banner) = startup_banner(s, t) {
+                    page = page.child(banner);
+                }
+                page = page.child(crate::persistent::pane(s, session, t));
+                return page;
+            }
+        }
     }
     // R2 36：SSH 草稿卡回侧栏（ssh_form_card）。
     if s.selected || s.tab_open {
@@ -9623,6 +10026,8 @@ mod r5_tests {
             path: String::new(),
             baud: 0,
             project: project.into(),
+            project_key: String::new(),
+            object_key: String::new(),
             session_type: String::new(),
             state: String::new(),
             presence: String::new(),
@@ -9652,6 +10057,7 @@ mod r5_tests {
             active_round_id: String::new(),
             interrupted: false,
             gap_count: 0,
+            close_reason: String::new(),
             live_session_id: String::new(),
             object_name: String::new(),
             topic_count: 0,
@@ -10342,6 +10748,8 @@ mod p2_tests {
             path: "esp32s3:AA".into(),
             baud: 0,
             project: "demo".into(),
+            project_key: String::new(),
+            object_key: String::new(),
             session_type: "debug".into(),
             state: "open".into(),
             presence: "online".into(),
@@ -10371,6 +10779,7 @@ mod p2_tests {
             active_round_id: String::new(),
             interrupted: false,
             gap_count: 0,
+            close_reason: String::new(),
             live_session_id: String::new(),
             object_name: String::new(),
             topic_count: 0,

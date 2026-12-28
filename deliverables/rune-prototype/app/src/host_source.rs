@@ -61,6 +61,10 @@ pub struct SessionInfo {
     pub path: String,
     pub baud: u64,
     pub project: String,
+    /// PR-3：项目稳定键（Host `projectKey`；旧运行期行回落 `project`）。
+    pub project_key: String,
+    /// PR-3：对象层稳定键（Host `objectKey`），用于项目→对象→主题树分组。
+    pub object_key: String,
     pub session_type: String,
     pub state: String,
     pub presence: String,
@@ -100,6 +104,8 @@ pub struct SessionInfo {
     pub active_round_id: String,
     pub interrupted: bool,
     pub gap_count: u64,
+    /// 最近一轮关闭原因（如 host-restart/closed）。
+    pub close_reason: String,
     /// 当前实际在线的运行期会话 id（离线/已关闭卡为空，不参与日志订阅）。
     pub live_session_id: String,
     /// 视图树需要的对象层字段：对象展示名、同对象主题数（仅 1 条默认会话时可直接打开对象行）。
@@ -494,6 +500,23 @@ pub enum HostEvent {
     DevicePollError { message: String, at: f64 },
     /// B6：历史/归档只读请求的结果。
     B6 { request_id: u64, outcome: B6Outcome },
+    /// PR-3：持久会话轮次摘要分页结果（懒加载，最新在前）。
+    PersistentRounds {
+        request_id: u64,
+        dev_session_id: String,
+        offset: u64,
+        cursor: Option<String>,
+        outcome: Result<PersistentRoundsPage, RpcFailure>,
+    },
+    /// PR-3：持久会话单轮时间线懒加载结果（事件 + 原始归档分页）。
+    PersistentTimeline {
+        request_id: u64,
+        dev_session_id: String,
+        round_id: String,
+        event_offset: u64,
+        offset_bytes: u64,
+        outcome: Result<PersistentTimeline, RpcFailure>,
+    },
     /// R3 50：`host.stopping{done,total,failed}`（旧 shutdown.js 的退出中进度）。
     HostStopping { done: u32, total: u32, failed: u32 },
     /// 显式停止成功事件（`host.stopped{reason}`）：Rune 收到后自动关窗。
@@ -508,6 +531,8 @@ pub struct LogEntry {
     pub text: String,
     pub source: String,
     pub kind: String,
+    /// Host 结构化方向字段（tx/rx，旧行可能为空）；归档 kind/source 判定需要它。
+    pub direction: String,
     /// 旧 log-view.js line.hostTime（Host 行时间戳，epoch ms）。
     pub host_time: Option<f64>,
 }
@@ -597,6 +622,24 @@ pub(crate) enum HostCommand {
         session_id: String,
         generation: u64,
     },
+    /// PR-3：持久会话轮次摘要懒加载（Host 稳定游标优先于 offset）。
+    PersistentRounds {
+        request_id: u64,
+        dev_session_id: String,
+        offset: u64,
+        limit: u64,
+        cursor: Option<String>,
+    },
+    /// PR-3：持久会话单轮时间线懒加载（含原始归档分页）。
+    PersistentTimeline {
+        request_id: u64,
+        dev_session_id: String,
+        round_id: String,
+        event_offset: u64,
+        event_limit: u64,
+        offset_bytes: u64,
+        max_bytes: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -682,6 +725,25 @@ enum ProjectCommand {
     List { request_id: u64 },
     Create { request_id: u64, name: String, folders: Vec<String> },
     Rename { request_id: u64, key: String, name: String },
+}
+
+enum PersistentCommand {
+    Rounds {
+        request_id: u64,
+        dev_session_id: String,
+        offset: u64,
+        limit: u64,
+        cursor: Option<String>,
+    },
+    Timeline {
+        request_id: u64,
+        dev_session_id: String,
+        round_id: String,
+        event_offset: u64,
+        event_limit: u64,
+        offset_bytes: u64,
+        max_bytes: Option<u64>,
+    },
 }
 
 fn run_commands(
@@ -771,6 +833,56 @@ fn run_commands(
                         transport: false,
                     }));
                     send_main(&events, HostEvent::ProjectRenamed { request_id, outcome });
+                }
+            }
+        });
+    }
+    // PR-3：持久会话轮次/时间线懒加载走独立队列线程，不阻塞会话命令与输入。
+    let (persistent_tx, persistent_rx) = std::sync::mpsc::sync_channel::<(Endpoint, PersistentCommand)>(8);
+    {
+        let events = tx.clone();
+        thread::spawn(move || while let Ok((ep, command)) = persistent_rx.recv() {
+            match command {
+                PersistentCommand::Rounds { request_id, dev_session_id, offset, limit, cursor } => {
+                    let outcome = persistent_rounds_page_rpc(
+                        &ep.host, ep.port, &ep.token, &dev_session_id, offset, limit, cursor.as_deref(),
+                    );
+                    send_main(&events, HostEvent::PersistentRounds {
+                        request_id,
+                        dev_session_id,
+                        offset,
+                        cursor,
+                        outcome,
+                    });
+                }
+                PersistentCommand::Timeline {
+                    request_id,
+                    dev_session_id,
+                    round_id,
+                    event_offset,
+                    event_limit,
+                    offset_bytes,
+                    max_bytes,
+                } => {
+                    let outcome = persistent_timeline_rpc(
+                        &ep.host,
+                        ep.port,
+                        &ep.token,
+                        &dev_session_id,
+                        &round_id,
+                        event_offset,
+                        event_limit,
+                        offset_bytes,
+                        max_bytes,
+                    );
+                    send_main(&events, HostEvent::PersistentTimeline {
+                        request_id,
+                        dev_session_id,
+                        round_id,
+                        event_offset,
+                        offset_bytes,
+                        outcome,
+                    });
                 }
             }
         });
@@ -958,6 +1070,86 @@ fn run_commands(
             }
             continue;
         }
+        if let HostCommand::PersistentRounds { request_id, dev_session_id, offset, limit, cursor } = command {
+            let failure = |code: &str, message: &str| RpcFailure {
+                code: code.to_string(),
+                message: message.to_string(),
+                reason: String::new(),
+                status: None,
+                transport: false,
+            };
+            match current {
+                Some(ep) => {
+                    if persistent_tx.try_send((ep, PersistentCommand::Rounds {
+                        request_id, dev_session_id: dev_session_id.clone(), offset, limit, cursor: cursor.clone(),
+                    })).is_err() {
+                        send_main(&tx, HostEvent::PersistentRounds {
+                            request_id,
+                            dev_session_id,
+                            offset,
+                            cursor,
+                            outcome: Err(failure("window/busy", "轮次请求队列已满")),
+                        });
+                    }
+                }
+                None => send_main(&tx, HostEvent::PersistentRounds {
+                    request_id,
+                    dev_session_id,
+                    offset,
+                    cursor,
+                    outcome: Err(failure("host/not-ready", "Host 尚未就绪")),
+                }),
+            }
+            continue;
+        }
+        if let HostCommand::PersistentTimeline {
+            request_id,
+            dev_session_id,
+            round_id,
+            event_offset,
+            event_limit,
+            offset_bytes,
+            max_bytes,
+        } = command {
+            let failure = |code: &str, message: &str| RpcFailure {
+                code: code.to_string(),
+                message: message.to_string(),
+                reason: String::new(),
+                status: None,
+                transport: false,
+            };
+            match current {
+                Some(ep) => {
+                    if persistent_tx.try_send((ep, PersistentCommand::Timeline {
+                        request_id,
+                        dev_session_id: dev_session_id.clone(),
+                        round_id: round_id.clone(),
+                        event_offset,
+                        event_limit,
+                        offset_bytes,
+                        max_bytes,
+                    })).is_err() {
+                        send_main(&tx, HostEvent::PersistentTimeline {
+                            request_id,
+                            dev_session_id,
+                            round_id,
+                            event_offset,
+                            offset_bytes,
+                            outcome: Err(failure("window/busy", "时间线请求队列已满")),
+                        });
+                    }
+                }
+                None => send_main(&tx, HostEvent::PersistentTimeline {
+                    request_id,
+                    dev_session_id,
+                    round_id,
+                    event_offset,
+                    offset_bytes,
+                    outcome: Err(failure("host/not-ready", "Host 尚未就绪")),
+                }),
+            }
+            continue;
+        }
         if let HostCommand::Ssh(id,op)=command {
             use crate::ssh::Op;
             if let Op::Watch(generation)=op {
@@ -1014,7 +1206,7 @@ fn run_commands(
 
 fn run_one_command(ep: &Endpoint, command: HostCommand) -> Result<(), String> {
     match command {
-        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } | HostCommand::DebugTakeover { .. } => unreachable!(),
+        HostCommand::Ssh(..) | HostCommand::Serial(..) | HostCommand::B6(..) | HostCommand::PortsList { .. } | HostCommand::ProjectsList { .. } | HostCommand::ProjectCreate { .. } | HostCommand::ProjectRename { .. } | HostCommand::SessionEdit { .. } | HostCommand::DebugTakeover { .. } | HostCommand::PersistentRounds { .. } | HostCommand::PersistentTimeline { .. } => unreachable!(),
         HostCommand::Activate(id) => {
             let params = format!("{{\"devSessionId\":\"{}\"}}", json_escape(&id));
             rpc(&ep.host, ep.port, &ep.token, "sessions.activate", &params).map(|_| ())
@@ -1619,13 +1811,13 @@ fn reconcile_subscriptions(
 
 // ────────────────────────────── 日志流帧与缺口统计（R1） ──────────────────────────────
 
-struct FrameResult {
-    snapshot: Option<Vec<LogEntry>>,
-    append: Vec<LogEntry>,
-    status_changed: bool,
+pub(crate) struct FrameResult {
+    pub(crate) snapshot: Option<Vec<LogEntry>>,
+    pub(crate) append: Vec<LogEntry>,
+    pub(crate) status_changed: bool,
 }
 
-struct StreamTracker {
+pub(crate) struct StreamTracker {
     max_lines: usize,
     status: LogStatus,
     next_seq: u64,
@@ -1642,7 +1834,7 @@ fn nonneg_u64(value: Option<&Json>) -> Option<u64> {
 }
 
 impl StreamTracker {
-    fn new(max_lines: usize) -> Self {
+    pub(crate) fn new(max_lines: usize) -> Self {
         Self {
             max_lines,
             status: LogStatus::default(),
@@ -1701,7 +1893,7 @@ impl StreamTracker {
         changed
     }
 
-    fn process(&mut self, frame: &Json) -> FrameResult {
+    pub(crate) fn process(&mut self, frame: &Json) -> FrameResult {
         let kind = frame.get("type").and_then(Json::as_str).unwrap_or("");
         match kind {
             "snapshot" => self.process_snapshot(frame),
@@ -1747,7 +1939,8 @@ impl StreamTracker {
             valid += 1;
             let source = row.get("source").and_then(Json::as_str).unwrap_or("");
             let kind = row.get("kind").and_then(Json::as_str).unwrap_or("");
-            retained.push_back((seq, text, source, kind, log_host_time(row)));
+            let direction = row.get("direction").and_then(Json::as_str).unwrap_or("");
+            retained.push_back((seq, text, source, kind, direction, log_host_time(row)));
             if retained.len() > self.max_lines { retained.pop_front(); }
         }
         let frame_dropped = nonneg_u64(frame.get("droppedLines")).unwrap_or(0);
@@ -1755,11 +1948,12 @@ impl StreamTracker {
         let trimmed = valid.saturating_sub(self.max_lines);
         let lines: Vec<LogEntry> = retained
             .into_iter()
-            .map(|(seq, text, source, kind, host_time)| LogEntry {
+            .map(|(seq, text, source, kind, direction, host_time)| LogEntry {
                 seq,
                 text: strip_ansi(text),
                 source: source.to_string(),
                 kind: kind.to_string(),
+                direction: direction.to_string(),
                 host_time,
             })
             .collect();
@@ -1807,11 +2001,13 @@ impl StreamTracker {
             }
             let source = row.get("source").and_then(Json::as_str).unwrap_or("");
             let kind = row.get("kind").and_then(Json::as_str).unwrap_or("");
+            let direction = row.get("direction").and_then(Json::as_str).unwrap_or("");
             out.push(LogEntry {
                 seq,
                 text: strip_ansi(text),
                 source: source.to_string(),
                 kind: kind.to_string(),
+                direction: direction.to_string(),
                 host_time: log_host_time(row),
             });
             last = Some(seq);
@@ -2243,6 +2439,8 @@ fn parse_debug_session(row: &Json) -> Option<SessionInfo> {
         path: observation.device_ref.clone(),
         baud: 0,
         project: if observation.project_key.is_empty() { text("project") } else { observation.project_key.clone() },
+        project_key: observation.project_key.clone(),
+        object_key: String::new(),
         session_type: "debug".to_string(),
         state,
         presence,
@@ -2272,6 +2470,7 @@ fn parse_debug_session(row: &Json) -> Option<SessionInfo> {
         active_round_id: String::new(),
         interrupted: false,
         gap_count: 0,
+        close_reason: String::new(),
         live_session_id: String::new(),
         object_name: String::new(),
         topic_count: 0,
@@ -2285,12 +2484,26 @@ fn parse_runtime_session(row: &Json) -> Option<SessionInfo> {
     if id.is_empty() {
         return None;
     }
+    let project = {
+        let declared = row.get("project").and_then(Json::as_str).unwrap_or("");
+        if declared.is_empty() {
+            row.get("projectKey").and_then(Json::as_str).unwrap_or("").to_string()
+        } else {
+            declared.to_string()
+        }
+    };
+    let project_key = {
+        let declared = row.get("projectKey").and_then(Json::as_str).unwrap_or("");
+        if declared.is_empty() { project.clone() } else { declared.to_string() }
+    };
     Some(SessionInfo {
         id: id.clone(),
         name: row.get("name").and_then(Json::as_str).unwrap_or("").to_string(),
         path: row.get("path").and_then(Json::as_str).unwrap_or("").to_string(),
         baud: row.get("baudRate").and_then(Json::as_f64).unwrap_or(0.0) as u64,
-        project: row.get("project").and_then(Json::as_str).unwrap_or("").to_string(),
+        project,
+        project_key,
+        object_key: row.get("objectKey").and_then(Json::as_str).unwrap_or("").to_string(),
         session_type: row.get("sessionType").and_then(Json::as_str).unwrap_or("").to_string(),
         state: row.get("state").and_then(Json::as_str).unwrap_or("").to_string(),
         presence: row.get("presence").and_then(Json::as_str).unwrap_or("").to_string(),
@@ -2330,6 +2543,7 @@ fn parse_runtime_session(row: &Json) -> Option<SessionInfo> {
         active_round_id: String::new(),
         interrupted: false,
         gap_count: 0,
+        close_reason: String::new(),
         live_session_id: id,
         object_name: String::new(),
         topic_count: 0,
@@ -2395,7 +2609,15 @@ fn parse_persistent_session(row: &Json) -> Option<SessionInfo> {
         name,
         path,
         baud: row.get("baudRate").and_then(Json::as_f64).unwrap_or(0.0) as u64,
-        project: text("project"),
+        project: {
+            let declared = text("project");
+            if declared.is_empty() { text("projectKey") } else { declared }
+        },
+        project_key: {
+            let declared = text("projectKey");
+            if declared.is_empty() { text("project") } else { declared }
+        },
+        object_key: text("objectKey"),
         session_type,
         state,
         presence,
@@ -2445,6 +2667,7 @@ fn parse_persistent_session(row: &Json) -> Option<SessionInfo> {
             .to_string(),
         interrupted: row.get("interrupted").and_then(Json::as_bool).unwrap_or(false),
         gap_count: row.get("gapCount").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        close_reason: text("closeReason"),
         live_session_id,
         object_name: {
             let declared = text("objectName");
@@ -2487,6 +2710,19 @@ pub struct PersistentRoundSummary {
     pub archive_available: bool,
     pub archive_directory_name: String,
     pub gaps: Vec<PersistentGap>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PersistentRoundsPage {
+    pub dev_session_id: String,
+    pub total: u64,
+    pub offset: u64,
+    pub limit: u64,
+    pub rounds: Vec<PersistentRoundSummary>,
+    /// Host #44 稳定游标：原样回传给下一轮 `sessions.persistent.rounds`。
+    pub next_cursor: Option<String>,
+    /// 是否还有更早轮次：Host #44 显式 `hasMore` 优先，旧 Host 按 total/offset/len 回落。
+    pub has_more: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2568,6 +2804,41 @@ pub fn parse_persistent_rounds(value: &Json) -> Vec<PersistentRoundSummary> {
         .and_then(Json::as_array)
         .map(|rows| rows.iter().map(parse_round_summary).collect())
         .unwrap_or_default()
+}
+
+/// 解析 `sessions.persistent.rounds` 的完整分页信封（带 total/offset/limit）。
+pub fn parse_persistent_rounds_page(value: &Json) -> Option<PersistentRoundsPage> {
+    let rounds = value.get("rounds").and_then(Json::as_array)?;
+    let parsed: Vec<PersistentRoundSummary> = rounds.iter().map(parse_round_summary).collect();
+    let offset = value.get("offset").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64;
+    let limit = value.get("limit").and_then(Json::as_f64).unwrap_or(parsed.len() as f64).max(0.0) as u64;
+    let total = value
+        .get("total")
+        .and_then(Json::as_f64)
+        .unwrap_or(parsed.len() as f64)
+        .max(0.0) as u64;
+    let next_cursor = value
+        .get("nextCursor")
+        .and_then(Json::as_str)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_string);
+    let has_more = value
+        .get("hasMore")
+        .and_then(Json::as_bool)
+        .unwrap_or_else(|| next_cursor.is_some() || offset.saturating_add(parsed.len() as u64) < total);
+    Some(PersistentRoundsPage {
+        dev_session_id: value
+            .get("devSessionId")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string(),
+        total,
+        offset,
+        limit,
+        rounds: parsed,
+        next_cursor,
+        has_more,
+    })
 }
 
 /// 解析 `sessions.persistent.timeline` 的 `value`。
@@ -2662,14 +2933,59 @@ fn fetch_persistent_rounds(
     offset: u64,
     limit: u64,
 ) -> Result<Vec<PersistentRoundSummary>, String> {
-    let params = format!(
+    let params = persistent_rounds_params(dev_session_id, offset, limit, None);
+    let value = rpc(host, port, token, "sessions.persistent.rounds", &params)?;
+    Ok(parse_persistent_rounds(&value))
+}
+
+fn persistent_rounds_params(
+    dev_session_id: &str,
+    offset: u64,
+    limit: u64,
+    cursor: Option<&str>,
+) -> String {
+    if let Some(cursor) = cursor {
+        // Host #44 校验 cursor 与 offset 不能同时给出；游标模式省略 offset。
+        return format!(
+            "{{\"devSessionId\":\"{}\",\"limit\":{},\"cursor\":\"{}\"}}",
+            json_escape(dev_session_id),
+            limit,
+            json_escape(cursor)
+        );
+    }
+    format!(
         "{{\"devSessionId\":\"{}\",\"offset\":{},\"limit\":{}}}",
         json_escape(dev_session_id),
         offset,
         limit
-    );
-    let value = rpc(host, port, token, "sessions.persistent.rounds", &params)?;
-    Ok(parse_persistent_rounds(&value))
+    )
+}
+
+fn persistent_rounds_page_rpc(
+    host: &str,
+    port: u16,
+    token: &str,
+    dev_session_id: &str,
+    offset: u64,
+    limit: u64,
+    cursor: Option<&str>,
+) -> Result<PersistentRoundsPage, RpcFailure> {
+    let params = persistent_rounds_params(dev_session_id, offset, limit, cursor);
+    let value = rpc_envelope(
+        host,
+        port,
+        token,
+        "sessions.persistent.rounds",
+        &params,
+        Duration::from_secs(10),
+    )?;
+    parse_persistent_rounds_page(&value).ok_or_else(|| RpcFailure {
+        code: "host/invalid-json".to_string(),
+        message: "sessions.persistent.rounds 响应缺少 rounds".to_string(),
+        reason: String::new(),
+        status: Some(200),
+        transport: false,
+    })
 }
 
 /// 明窗 PR-1 懒加载：按持久会话 + 轮次读取事件时间线（含原始归档分页/gap）。
@@ -2682,15 +2998,75 @@ fn fetch_persistent_timeline(
     event_offset: u64,
     event_limit: u64,
 ) -> Result<PersistentTimeline, String> {
-    let params = format!(
-        "{{\"devSessionId\":\"{}\",\"roundId\":\"{}\",\"eventOffset\":{},\"eventLimit\":{}}}",
-        json_escape(dev_session_id),
-        json_escape(round_id),
+    let params = persistent_timeline_params(
+        dev_session_id,
+        round_id,
         event_offset,
-        event_limit
+        event_limit,
+        0,
+        None,
     );
     let value = rpc(host, port, token, "sessions.persistent.timeline", &params)?;
     parse_persistent_timeline(&value).ok_or_else(|| "sessions.persistent.timeline missing round".to_string())
+}
+
+fn persistent_timeline_params(
+    dev_session_id: &str,
+    round_id: &str,
+    event_offset: u64,
+    event_limit: u64,
+    offset_bytes: u64,
+    max_bytes: Option<u64>,
+) -> String {
+    let mut params = format!(
+        "{{\"devSessionId\":\"{}\",\"roundId\":\"{}\",\"eventOffset\":{},\"eventLimit\":{},\"offsetBytes\":{}",
+        json_escape(dev_session_id),
+        json_escape(round_id),
+        event_offset,
+        event_limit,
+        offset_bytes
+    );
+    if let Some(max_bytes) = max_bytes {
+        params.push_str(&format!(",\"maxBytes\":{max_bytes}"));
+    }
+    params.push('}');
+    params
+}
+
+fn persistent_timeline_rpc(
+    host: &str,
+    port: u16,
+    token: &str,
+    dev_session_id: &str,
+    round_id: &str,
+    event_offset: u64,
+    event_limit: u64,
+    offset_bytes: u64,
+    max_bytes: Option<u64>,
+) -> Result<PersistentTimeline, RpcFailure> {
+    let params = persistent_timeline_params(
+        dev_session_id,
+        round_id,
+        event_offset,
+        event_limit,
+        offset_bytes,
+        max_bytes,
+    );
+    let value = rpc_envelope(
+        host,
+        port,
+        token,
+        "sessions.persistent.timeline",
+        &params,
+        Duration::from_secs(20),
+    )?;
+    parse_persistent_timeline(&value).ok_or_else(|| RpcFailure {
+        code: "host/invalid-json".to_string(),
+        message: "sessions.persistent.timeline 响应缺少 round".to_string(),
+        reason: String::new(),
+        status: Some(200),
+        transport: false,
+    })
 }
 
 // ────────────────────────────── discovery 与隔离校验（R1） ──────────────────────────────
@@ -3524,23 +3900,8 @@ fn percent(text: &str) -> String {
 }
 
 pub(crate) fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                while let Some(next) = chars.next() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+    // 与归档渲染 `log_model::ansi_segments` 共用同一控制序列语义（SGR/OSC BEL/ST/控制符）。
+    crate::log_model::strip_terminal_sequences(text)
 }
 
 // ────────────────────────────── JSON ──────────────────────────────
@@ -4365,7 +4726,7 @@ mod r1_review_fixes {
     }
 
     fn log_entry(seq: u64, text: &str) -> LogEntry {
-        LogEntry { seq, text: text.to_string(), source: String::new(), kind: String::new(), host_time: None }
+        LogEntry { seq, text: text.to_string(), source: String::new(), kind: String::new(), direction: String::new(), host_time: None }
     }
 
     fn data_json(lines: &[(Option<u64>, &str)], extra: &str) -> Json {
@@ -4508,6 +4869,8 @@ mod r1_review_fixes {
             path: format!("COM-{id}"),
             baud: if kind == "serial" { 115200 } else { 0 },
             project: "demo".to_string(),
+            project_key: String::new(),
+            object_key: String::new(),
             session_type: kind.to_string(),
             state: "open".to_string(),
             presence: "online".to_string(),
@@ -4537,6 +4900,7 @@ mod r1_review_fixes {
             active_round_id: String::new(),
             interrupted: false,
             gap_count: 0,
+            close_reason: String::new(),
             live_session_id: String::new(),
             object_name: String::new(),
             topic_count: 0,
@@ -4970,6 +5334,27 @@ mod r1_review_fixes {
     }
 
     #[test]
+    fn persistent_rounds_page_parses_host_cursor_and_cursor_params_omit_offset() {
+        let value = parse_json(r#"{
+            "devSessionId":"ps_1","total":24,"offset":0,"limit":20,"nextCursor":"opaque-cursor","hasMore":true,
+            "rounds":[{"roundId":"run_24","runId":"run_24","roundNumber":24,"devSessionId":"ps_1","state":"open","openedAt":2000,"closedAt":null,"closeReason":null,"generation":1,"reconnects":0,"eventCount":1,"gapCount":0,"archive":null,"gaps":[]}]
+        }"#).expect("json");
+        let page = super::parse_persistent_rounds_page(&value).expect("page");
+        assert_eq!(page.next_cursor.as_deref(), Some("opaque-cursor"));
+        assert!(page.has_more);
+        assert_eq!(page.rounds.len(), 1);
+        let cursor_params = super::persistent_rounds_params("ps_1", 0, 20, Some("opaque-cursor"));
+        let parsed = parse_json(&cursor_params).expect("params json");
+        assert_eq!(parsed.get("cursor").and_then(Json::as_str), Some("opaque-cursor"));
+        assert_eq!(parsed.get("limit").and_then(Json::as_f64), Some(20.0));
+        assert!(parsed.get("offset").is_none(), "Host #44 禁止 cursor 与 offset 同时提交");
+        let legacy = parse_json(r#"{"devSessionId":"ps_1","total":24,"offset":24,"limit":20,"rounds":[]}"#).expect("legacy");
+        let legacy_page = super::parse_persistent_rounds_page(&legacy).expect("legacy page");
+        assert_eq!(legacy_page.next_cursor, None);
+        assert!(!legacy_page.has_more);
+    }
+
+    #[test]
     fn debug_observation_sessions_parse_and_stay_out_of_serial_subscriptions() {
         let value = parse_json(r#"{
             "sessions":[
@@ -5370,6 +5755,28 @@ mod r1_review_fixes {
         assert_eq!(info.generation, 4);
         assert!(info.takeover.is_none(), "takeover 代次与观测代次不一致不得保留");
         assert!(!info.takeover_active());
+    }
+
+
+    #[test]
+    fn strip_ansi_matches_archive_osc_bel_and_st_semantics() {
+        for raw in [
+            "\x1b]0;title\x07OK",
+            "\x1b]0;title\x1b\\OK",
+            "\x1b]0;title\x07\x1b[31mOK\x1b[0m",
+            "\x1b]0;title\x1b\\\x1b[32mOK\x1b[0m",
+        ] {
+            assert_eq!(strip_ansi(raw), "OK", "raw={raw:?}");
+            let archive_plain: String = crate::log_model::ansi_segments(raw)
+                .into_iter()
+                .map(|(piece, _)| piece)
+                .collect();
+            assert_eq!(
+                strip_ansi(raw),
+                archive_plain,
+                "实时剥离与归档解析必须同义: raw={raw:?}"
+            );
+        }
     }
 
 }

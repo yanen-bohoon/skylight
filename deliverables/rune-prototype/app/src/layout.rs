@@ -9,9 +9,9 @@ use std::path::PathBuf;
 use crate::host_source::Json;
 use crate::State;
 
-const DEFAULT_WIDTH: f32 = 302.0;
-const MIN_WIDTH: f32 = 240.0;
-const MAX_WIDTH: f32 = 560.0;
+const DEFAULT_WIDTH: f32 = 320.0;
+const MIN_WIDTH: f32 = 248.0;
+const MAX_WIDTH: f32 = 440.0;
 const DEFAULT_WINDOW: (f32, f32) = (1280.0, 820.0);
 const MIN_WINDOW: (f32, f32) = (1024.0, 640.0);
 const MAX_WINDOW: f32 = 8192.0;
@@ -42,7 +42,7 @@ impl Default for Layout {
 }
 
 impl Layout {
-    /// 归一化：宽度夹在 240..560；会话 id 去空/去重；选中会话必在 tab 中；
+    /// 归一化：宽度夹在 248..440；会话 id 去空/去重；选中会话必在 tab 中；
     /// 分栏不能等于选中会话且必须在 tab 中；无分栏时清掉方向；窗口尺寸非法则丢弃。
     pub(crate) fn sanitize(mut self) -> Self {
         if !self.sidebar_width.is_finite() {
@@ -355,7 +355,7 @@ mod tests {
         .unwrap();
         let loaded = load_from(&file).expect("object root");
         assert!(loaded.sidebar_open, "坏 bool 回落默认 true");
-        assert_eq!(loaded.sidebar_width, MAX_WIDTH, "宽度夹到 560");
+        assert_eq!(loaded.sidebar_width, MAX_WIDTH, "宽度夹到 440");
         assert_eq!(loaded.tabs, vec!["a".to_string()]);
         assert_eq!(loaded.selected.as_deref(), Some("a"), "空选中回落首个 tab");
         assert_eq!(loaded.split, None, "分栏等于选中会话时丢弃");

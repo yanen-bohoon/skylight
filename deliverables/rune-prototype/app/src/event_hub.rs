@@ -589,6 +589,7 @@ mod tests {
             text: format!("L{seq}"),
             source: String::new(),
             kind: String::new(),
+            direction: String::new(),
             host_time: None,
         }
     }
