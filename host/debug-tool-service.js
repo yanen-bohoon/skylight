@@ -103,6 +103,16 @@ const DEBUG_UNCERTAIN_CODES = new Set(['state_unknown', 'restore_failed', 'timeo
 /** 调试适配器看门狗轮询间隔：真实崩溃/断链后尽快推送离线事件，不等下一次 list/reset。 */
 const DEBUG_ADAPTER_WATCHDOG_INTERVAL_MS = 100;
 
+/** 持久状态记账失败后的有界退避：首次失败允许下一次观测立即补记，连续失败后指数退避并封顶，避免持续故障忙重试。 */
+const PERSISTENT_STATE_RETRY_BASE_MS = 250;
+const PERSISTENT_STATE_RETRY_MAX_MS = 5_000;
+
+function persistentStateRetryDelayMs(failures) {
+  if (!Number.isInteger(failures) || failures <= 1) return 0;
+  const shift = Math.min(failures - 2, 10);
+  return Math.min(PERSISTENT_STATE_RETRY_MAX_MS, PERSISTENT_STATE_RETRY_BASE_MS * (2 ** shift));
+}
+
 /**
  * G4：debug 五工具信封在保留 error.executed / value 结构的同时，补齐顶层四轴字段
  * （executed / outcome / verification），供 Operation 结果与外部消费者直接读取。
@@ -713,6 +723,7 @@ export function createDebugToolService({
       generation: Number.isInteger(result.round?.generation) ? result.round.generation : record.generation,
     };
     record.persistentRuntimeState = 'connected';
+    record.persistentRuntimeRetry = null;
     return result;
   }
 
@@ -773,23 +784,68 @@ export function createDebugToolService({
 
   function syncPersistentDebugState(record, observation) {
     if (persistentStore === null || record?.persistent === null || record?.persistent === undefined) return;
-    if (observation?.state !== 'open') return;
+    if (record.closing === true || observation?.state !== 'open') return;
     const linkState = observation?.link?.state ?? 'unknown';
     const next = linkState === 'offline' ? 'error' : 'connected';
-    if (record.persistentRuntimeState === next) return;
-    record.persistentRuntimeState = next;
+    if (record.persistentRuntimeState === next) {
+      record.persistentRuntimeRetry = null;
+      return;
+    }
+    const currentLogical = now();
+    const currentWall = Date.now();
+    const retry = record.persistentRuntimeRetry;
+    if (isPlainObject(retry) && retry.state === next) {
+      if (Number.isFinite(currentLogical) && currentLogical < retry.failedAtLogical) {
+        retry.failedAtLogical = currentLogical;
+      }
+      if (currentWall < retry.failedAtWall) {
+        retry.failedAtWall = currentWall;
+      }
+      const logicalElapsed = Number.isFinite(currentLogical) && Number.isFinite(retry.failedAtLogical)
+        ? Math.max(0, currentLogical - retry.failedAtLogical)
+        : 0;
+      const wallElapsed = Math.max(0, currentWall - retry.failedAtWall);
+      if (Math.max(logicalElapsed, wallElapsed) < retry.delayMs) return;
+    } else if (retry !== null && retry !== undefined) {
+      record.persistentRuntimeRetry = null;
+    }
+
+    let accepted = false;
+    let result = null;
     try {
-      persistentStore.onRuntimeState({
+      result = persistentStore.onRuntimeState({
         runtimeSessionId: record.session.sessionId,
         roundId: record.persistent.roundId,
         state: next,
         generation: record.generation,
-        at: now(),
+        at: currentLogical,
         detail: next === 'error' ? (observation?.link?.reason ?? 'link-offline') : null,
       });
+      accepted = result?.accepted === true;
     } catch {
-      // 持久摘要状态记账失败不阻断 Debug 观测主流程。
+      // 持久摘要状态记账失败不阻断 Debug 观测与实时事件主流程。
+      accepted = false;
     }
+
+    if (accepted) {
+      record.persistentRuntimeState = next;
+      record.persistentRuntimeRetry = null;
+      if (Number.isInteger(result?.generation) && record.persistent !== null && record.persistent !== undefined) {
+        record.persistent.generation = result.generation;
+      }
+      return;
+    }
+
+    const failures = isPlainObject(record.persistentRuntimeRetry) && record.persistentRuntimeRetry.state === next
+      ? record.persistentRuntimeRetry.failures + 1
+      : 1;
+    record.persistentRuntimeRetry = {
+      state: next,
+      failures,
+      delayMs: persistentStateRetryDelayMs(failures),
+      failedAtLogical: currentLogical,
+      failedAtWall: currentWall,
+    };
   }
 
   function registryIdentityProblem(record) {
@@ -2115,72 +2171,73 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return offline;
   }
 
-  function debugEventProjectionOf(record) {
-    const observation = debugSessionObservationOf(record);
-    const offline = observation.link?.state === 'offline';
-    const presence = observation.state === 'open'
+  function debugEventProjectionOf(record, observation = null) {
+    const current = observation ?? debugSessionObservationOf(record);
+    const offline = current.link?.state === 'offline';
+    const presence = current.state === 'open'
       ? (offline ? 'offline' : 'online')
-      : (observation.state === 'closed' ? 'offline' : 'suspended');
+      : (current.state === 'closed' ? 'offline' : 'suspended');
     return {
-      id: observation.sessionId,
-      sessionId: observation.sessionId,
-      devSessionId: observation.devSessionId,
-      workspaceDevSessionId: record.workspaceDevSessionId ?? observation.devSessionId,
-      channelId: observation.channelId,
+      id: current.sessionId,
+      sessionId: current.sessionId,
+      devSessionId: current.devSessionId,
+      workspaceDevSessionId: record.workspaceDevSessionId ?? current.devSessionId,
+      channelId: current.channelId,
       source: 'debug',
-      endpointId: `debug:${observation.sessionId}`,
-      targetDeviceId: observation.deviceRef ?? null,
+      endpointId: `debug:${current.sessionId}`,
+      targetDeviceId: current.deviceRef ?? null,
       executionHostId: null,
-      projectKey: observation.projectKey,
+      projectKey: current.projectKey,
       sessionType: 'debug',
-      name: observation.sessionId,
-      project: observation.projectKey ?? null,
+      name: current.sessionId,
+      project: current.projectKey ?? null,
       openedBy: record.owner?.actor === 'human' ? 'human' : 'agent',
-      openedAt: observation.openedAt,
-      state: observation.state,
+      openedAt: current.openedAt,
+      state: current.state,
       presence,
-      reachability: observation.link?.state ?? 'unknown',
-      interfacePresence: observation.link?.state ?? 'unknown',
+      reachability: current.link?.state ?? 'unknown',
+      interfacePresence: current.link?.state ?? 'unknown',
       active: false,
       unread: false,
       kind: 'unknown',
-      deviceRef: observation.deviceRef ?? null,
-      probeRef: observation.probeRef ?? null,
-      generation: observation.generation,
-      cpu: observation.cpu,
-      cpuHalted: observation.cpuHalted,
-      link: observation.link,
-      stale: observation.stale,
-      occupancy: observation.occupancy,
-      agent: observation.agent,
-      owner: observation.owner,
-      takeover: observation.takeover,
+      deviceRef: current.deviceRef ?? null,
+      probeRef: current.probeRef ?? null,
+      generation: current.generation,
+      cpu: current.cpu,
+      cpuHalted: current.cpuHalted,
+      link: current.link,
+      stale: current.stale,
+      occupancy: current.occupancy,
+      agent: current.agent,
+      owner: current.owner,
+      takeover: current.takeover,
     };
   }
 
-  function debugStateSignatureOf(record) {
-    const observation = debugSessionObservationOf(record);
+  function debugStateSignatureOf(record, observation = null) {
+    const current = observation ?? debugSessionObservationOf(record);
     return JSON.stringify({
-      state: observation.state,
-      link: observation.link?.state ?? null,
-      reason: observation.link?.reason ?? null,
-      stale: observation.stale === true,
-      cpu: observation.cpu?.state ?? null,
-      cpuStale: observation.cpu?.stale === true,
-      generation: observation.generation,
-      takeover: observation.takeover?.active === true ? observation.takeover.generation : null,
+      state: current.state,
+      link: current.link?.state ?? null,
+      reason: current.link?.reason ?? null,
+      stale: current.stale === true,
+      cpu: current.cpu?.state ?? null,
+      cpuStale: current.cpu?.stale === true,
+      generation: current.generation,
+      takeover: current.takeover?.active === true ? current.takeover.generation : null,
     });
   }
 
   /** 状态变化只在签名变化时发一帧 session.state；open/close 由各自迁移点发专用事件。 */
-  function syncDebugStateEvent(record, { cause = null } = {}) {
+  function syncDebugStateEvent(record, { cause = null, observation = null } = {}) {
     if (eventBus === null) return false;
     if (record.eventHold === true) return false;
     if (!sessions.has(record.session.sessionId)) return false;
     if (record.closing === true) return false;
-    const signature = debugStateSignatureOf(record);
+    const current = observation ?? debugSessionObservationOf(record);
+    const signature = debugStateSignatureOf(record, current);
     if (record.lastEventSignature === signature) return false;
-    const session = debugEventProjectionOf(record);
+    const session = debugEventProjectionOf(record, current);
     const published = publishEvent('session.state', cause === null ? { session } : { session, cause });
     // 只有真正送达才推进已发签名：publishEvent 吞错后，下一轮看门狗/调用方还能重试同一待发状态，
     // 不会因签名提前前进而永久漏推。
@@ -4486,8 +4543,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     updateCore(record, 1, 'unknown', { reason: record.lastCores[1].reason });
     appendOperation(record, 'debug.session.open', 'succeeded', operationId, { open: true });
     record.eventHold = false;
-    record.lastEventSignature = debugStateSignatureOf(record);
-    publishEvent('session.opened', { session: debugEventProjectionOf(record) });
+    const openedObservation = debugSessionObservationOf(record);
+    record.lastEventSignature = debugStateSignatureOf(record, openedObservation);
+    publishEvent('session.opened', { session: debugEventProjectionOf(record, openedObservation) });
     startAdapterWatchdog(record);
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId,
@@ -6740,12 +6798,12 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       return null;
     };
-    const takeoverEnvelope = (value) => ({
+    const takeoverEnvelope = (value, observation = null) => ({
       ...value,
       sessionId: record.session.sessionId,
       generation: record.generation,
       takeover: takeoverObservationOf(record),
-      observation: debugSessionObservationOf(record),
+      observation: observation ?? debugSessionObservationOf(record),
       source: 'real',
       simulated: false,
     });
@@ -6857,7 +6915,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             reason: 'takeover-acquire', stage: 'complete', requestId,
           });
           mark(record, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', textOf(ctx?.operationId), { reason: 'takeover-acquire' });
-          syncDebugStateEvent(record, { cause: 'takeover' });
+          const observation = debugSessionObservationOf(record);
+          syncDebugStateEvent(record, { cause: 'takeover', observation });
           return debugEnvelopeOk(takeoverEnvelope({
             action: 'acquire',
             operationId: textOf(ctx?.operationId),
@@ -6871,7 +6930,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             },
             acquiredAt: activeState?.acquiredAt ?? null,
             observedAt: now(),
-          }));
+          }, observation));
         },
       });
     }
@@ -7135,7 +7194,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             stopId, reason: 'takeover-release', stage: 'complete', requestId,
           });
           mark(record, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', textOf(ctx?.operationId), { reason: 'takeover-release' });
-          syncDebugStateEvent(record, { cause: 'takeover' });
+          const observation = debugSessionObservationOf(record);
+          syncDebugStateEvent(record, { cause: 'takeover', observation });
           const result = debugEnvelopeOk(takeoverEnvelope({
             action: 'release',
             operationId: textOf(ctx?.operationId),
@@ -7151,7 +7211,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
             delivery,
             continuation,
             observedAt: now(),
-          }));
+          }, observation));
           rememberHandoff({
             handoffId,
             projectKey: scope.projectKey,
@@ -9553,6 +9613,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       rows.push(observation);
       syncDebugStateEvent(record, {
         cause: observation.link?.state === 'offline' ? (observation.link.reason ?? 'link-offline') : null,
+        observation,
       });
     }
     return rows;

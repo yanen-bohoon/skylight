@@ -221,7 +221,7 @@ async function createTakeoverHost(t, {
     for (const raw of rawAdapters) await raw.close().catch(() => {});
   });
   return {
-    workDir, home, sessions, debugTools, harness, clients, tokenA, tokenB, audit, persistentSessions,
+    workDir, home, clock, events, sessions, debugTools, harness, clients, tokenA, tokenB, audit, persistentSessions,
     debug, debugAction, takeover, observed, auditEntries,
   };
 }
@@ -1427,4 +1427,210 @@ test('PR-1 item243 复审3：部分清理失败后只读 state refresh 不改变
   assert.equal(finalState.ok, true, JSON.stringify(finalState));
   assert.equal(finalState.value.stop.stopId, refreshStop.stopId);
   assert.equal(finalState.value.stop.reason, 'breakpoint_hit');
+});
+
+test('item 247 持久状态补记：withPersistent + crash-during-settle 首次 error 抛错后连续三次 offline 观测恢复补记且不重复写入，实时帧不受阻不重复', async (t) => {
+  // 场景 A：真实看门狗运行（与 debug-takeover 夹具默认一致）——首次 error 写入抛错后自动补记，
+  // 随后连续三次 observed 均为 offline 且不重复写入，实时离线帧只发一次。
+  {
+    const h = await createTakeoverHost(t, {
+      adapterMode: 'crash-during-settle',
+      settleFailMs: 850,
+      withPersistent: true,
+    });
+    const offlineFrames = [];
+    const unsubscribe = h.events.onFrame((frame) => {
+      if (frame.type === 'session.state' && frame.data.session?.link?.state === 'offline') {
+        offlineFrames.push(frame);
+      }
+    });
+    t.after(() => unsubscribe());
+
+    const session = await openSession(h, 'persist-offline-live-open');
+    let errorCalls = 0;
+    const originalOnRuntimeState = h.persistentSessions.onRuntimeState.bind(h.persistentSessions);
+    h.persistentSessions.onRuntimeState = (args) => {
+      if (args?.state === 'error') {
+        errorCalls += 1;
+        if (errorCalls === 1) throw new Error('injected first persistent error write failure');
+      }
+      return originalOnRuntimeState(args);
+    };
+
+    await sleep(1400);
+    const obs1 = await h.observed(session.sessionId);
+    const obs2 = await h.observed(session.sessionId);
+    const obs3 = await h.observed(session.sessionId);
+    for (const [label, obs] of [['obs1', obs1], ['obs2', obs2], ['obs3', obs3]]) {
+      assert.equal(obs?.link?.state, 'offline', `${label} 必须观测为 offline`);
+      assert.equal(obs?.stale, true, `${label} 必须标 stale`);
+    }
+
+    const persisted = h.persistentSessions.list();
+    assert.equal(persisted.length, 1);
+    const round = persisted[0].rounds[0];
+    assert.equal(errorCalls, 2, '首次失败后仅补记一次，成功后再观测不得重复写入');
+    assert.equal(typeof round.disconnectedAt, 'number', '补记成功后持久轮次必须记录 disconnectedAt');
+    assert.equal(round.events.filter((e) => e.kind === 'disconnected').length, 1, '断线事件只应落盘一次');
+    assert.equal(
+      offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+      1,
+      '实时离线帧不得被持久写入失败阻塞，也不得重复发送',
+    );
+    await sleep(250);
+    await h.observed(session.sessionId);
+    assert.equal(errorCalls, 2, '补记成功后后续看门狗与观测不得重复写入');
+    assert.equal(
+      offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+      1,
+      '补记成功后实时离线帧仍保持唯一',
+    );
+  }
+
+  // 场景 B：精确验证连续三次 observed 驱动的“首错不阻帧 → 二次补记 → 三次去重”，以及非 accepted 返回也不提前推进去重。
+  {
+    const h = await createTakeoverHost(t, {
+      adapterMode: 'crash-during-settle',
+      settleFailMs: 850,
+      withPersistent: true,
+    });
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    t.after(() => t.mock.timers.reset());
+    const offlineFrames = [];
+    const unsubscribe = h.events.onFrame((frame) => {
+      if (frame.type === 'session.state' && frame.data.session?.link?.state === 'offline') {
+        offlineFrames.push(frame);
+      }
+    });
+    t.after(() => unsubscribe());
+
+    const session = await openSession(h, 'persist-offline-obs-open');
+    let errorCalls = 0;
+    const originalOnRuntimeState = h.persistentSessions.onRuntimeState.bind(h.persistentSessions);
+    h.persistentSessions.onRuntimeState = (args) => {
+      if (args?.state === 'error') {
+        errorCalls += 1;
+        if (errorCalls === 1) throw new Error('injected first error write failure');
+      }
+      return originalOnRuntimeState(args);
+    };
+
+    await sleep(1400);
+    const obs1 = await h.observed(session.sessionId);
+    assert.equal(obs1?.link?.state, 'offline');
+    assert.equal(errorCalls, 1, '首次 observed 触发一次持久写入并抛错');
+    assert.equal(h.persistentSessions.list()[0].rounds[0].disconnectedAt, null, '首次抛错后尚未写入 disconnectedAt');
+    assert.equal(
+      offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+      1,
+      '首次持久写入抛错当轮，实时离线帧仍应立刻送达',
+    );
+
+    const obs2 = await h.observed(session.sessionId);
+    assert.equal(obs2?.link?.state, 'offline');
+    assert.equal(errorCalls, 2, '第二次相同 offline 观测必须恢复补记');
+    const roundAfterSecond = h.persistentSessions.list()[0].rounds[0];
+    assert.equal(typeof roundAfterSecond.disconnectedAt, 'number', '第二次观测补记后 disconnectedAt 必须落盘');
+    assert.equal(roundAfterSecond.events.filter((e) => e.kind === 'disconnected').length, 1, '断线事件仅记录一次');
+    assert.equal(
+      offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+      1,
+      '第二次观测补记不得重复发送实时离线帧',
+    );
+
+    const obs3 = await h.observed(session.sessionId);
+    assert.equal(obs3?.link?.state, 'offline');
+    assert.equal(errorCalls, 2, '第三次相同 offline 观测已去重，不再重复写入');
+    t.mock.timers.tick(500);
+    assert.equal(errorCalls, 2, '后续看门狗轮询也不重复写入');
+    assert.equal(
+      offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+      1,
+      '后续轮询实时离线帧仍保持唯一',
+    );
+  }
+});
+
+test('item 247 持续故障退避：持久写入持续失败时不忙重试，退避窗口后恢复可补记且非 accepted 不推进去重', async (t) => {
+  const h = await createTakeoverHost(t, {
+    adapterMode: 'crash-during-settle',
+    settleFailMs: 850,
+    withPersistent: true,
+  });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  t.after(() => t.mock.timers.reset());
+  const offlineFrames = [];
+  const unsubscribe = h.events.onFrame((frame) => {
+    if (frame.type === 'session.state' && frame.data.session?.link?.state === 'offline') {
+      offlineFrames.push(frame);
+    }
+  });
+  t.after(() => unsubscribe());
+
+  const session = await openSession(h, 'persist-backoff-open');
+  let errorCalls = 0;
+  let failureMode = 'throw'; // 'throw' | 'reject' | 'ok'
+  const originalOnRuntimeState = h.persistentSessions.onRuntimeState.bind(h.persistentSessions);
+  h.persistentSessions.onRuntimeState = (args) => {
+    if (args?.state === 'error') {
+      errorCalls += 1;
+      if (failureMode === 'throw') throw new Error('persistent storage unavailable');
+      if (failureMode === 'reject') return { accepted: false, reason: 'storage-busy', stale: false };
+    }
+    return originalOnRuntimeState(args);
+  };
+
+  await sleep(1400);
+
+  // 持续故障下连续 20 次高频 observed：必须触发节流/退避，不得每次观测都忙重试。
+  for (let i = 0; i < 20; i += 1) {
+    const obs = await h.observed(session.sessionId);
+    assert.equal(obs?.link?.state, 'offline');
+  }
+  assert.ok(errorCalls <= 2, `高频观测下持续故障不得忙重试，实际写入尝试 ${errorCalls} 次`);
+  assert.equal(h.persistentSessions.list()[0].rounds[0].disconnectedAt, null);
+  assert.equal(
+    offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+    1,
+    '持续持久故障期间实时离线帧不受阻且不重复',
+  );
+
+  // 模拟看门狗持续轮询 30 次（3000ms）：有界指数退避下重试次数显著低于轮询次数。
+  const callsBeforeWatchdog = errorCalls;
+  for (let i = 0; i < 30; i += 1) {
+    h.clock.value += 100;
+    t.mock.timers.tick(100);
+  }
+  const watchdogRetries = errorCalls - callsBeforeWatchdog;
+  assert.ok(watchdogRetries >= 1 && watchdogRetries <= 5, `30 次看门狗轮询下应呈指数退避而非忙重试，实际重试 ${watchdogRetries} 次`);
+  assert.equal(h.persistentSessions.list()[0].rounds[0].disconnectedAt, null);
+
+  // 非抛错但 accepted=false 返回也不得推进去重状态；随后存储恢复，越过封顶退避窗口后必须成功补记。
+  failureMode = 'reject';
+  h.clock.value += 5_000;
+  await h.observed(session.sessionId);
+  assert.equal(h.persistentSessions.list()[0].rounds[0].disconnectedAt, null, 'accepted=false 不得视为落盘成功');
+
+  const callsBeforeRecovery = errorCalls;
+  failureMode = 'ok';
+  h.clock.value += 5_000;
+  const recovered = await h.observed(session.sessionId);
+  assert.equal(recovered?.link?.state, 'offline');
+  assert.equal(errorCalls, callsBeforeRecovery + 1, '存储恢复并越过退避窗口后应恰好补记一次');
+  const finalRound = h.persistentSessions.list()[0].rounds[0];
+  assert.equal(typeof finalRound.disconnectedAt, 'number', '恢复补记后 disconnectedAt 必须落盘');
+  assert.equal(finalRound.events.filter((e) => e.kind === 'disconnected').length, 1, '恢复补记后仅记录一次断线事件');
+
+  // 补记成功后彻底去重，后续高频观测与看门狗都不再写入。
+  for (let i = 0; i < 5; i += 1) {
+    h.clock.value += 1000;
+    t.mock.timers.tick(1000);
+    await h.observed(session.sessionId);
+  }
+  assert.equal(errorCalls, callsBeforeRecovery + 1, '补记成功后不再重复写入');
+  assert.equal(
+    offlineFrames.filter((frame) => frame.data.session?.id === session.sessionId).length,
+    1,
+    '全程实时离线帧仍只发送一次',
+  );
 });

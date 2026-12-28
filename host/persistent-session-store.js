@@ -1071,6 +1071,9 @@ export class PersistentSessionStore {
   #now;
   #compactThresholdBytes;
   #sessions = new Map();
+  /** devSessionId → 单调成员序号（会话入库顺序，仅用于固定首屏分页快照成员，不改真实 createdAt） */
+  #sessionMemberSeq = new Map();
+  #nextSessionMemberSeq = 0;
   /** objectMapKey → Set<devSessionId> */
   #objects = new Map();
   #roundById = new Map();
@@ -1316,8 +1319,9 @@ export class PersistentSessionStore {
 
   /**
    * 持久会话/主题卡分页（稳定快照游标）：按 `(createdAt, devSessionId)` 升序；
-   * 游标同时记录上一页最后一项与首页快照上界，翻页期间新建的会话不进入旧游标后续页，
-   * 旧项不重不漏；重新从头页查询才会看到新增会话。
+   * 游标同时记录上一页最后一项与首页快照单调成员序号上界，翻页期间新建的会话
+   * （即使同毫秒或时钟回拨）均拥有更大成员序号、不进入旧游标后续页与 total，
+   * 旧项不重不漏且不改真实创建时间；重新从头页查询才会看到新增会话。
    */
   listSummariesPage({ scope = null, cursor = null, limit = 50 } = {}) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) {
@@ -1327,47 +1331,68 @@ export class PersistentSessionStore {
       ? scope.projectKey
       : null;
     let after = null;
-    let upper = null;
+    let snapshotMaxSeq = null;
+    let snapshotUpperId = null;
     if (cursor !== null && cursor !== undefined) {
       const decoded = this.decodePaginationCursor(cursor, 'sessions');
       if (decoded.p !== projectKey || !Number.isFinite(decoded.a)
         || typeof decoded.d !== 'string' || decoded.d === ''
-        || !Number.isFinite(decoded.ua) || typeof decoded.ud !== 'string' || decoded.ud === '') {
+        || !Number.isInteger(decoded.m) || decoded.m < 1 || decoded.m > this.#nextSessionMemberSeq
+        || typeof decoded.md !== 'string' || decoded.md === '') {
         throw new PersistentSessionError('session/validation-failed', '分页游标无效');
       }
       after = { createdAt: decoded.a, devSessionId: decoded.d };
-      upper = { createdAt: decoded.ua, devSessionId: decoded.ud };
+      snapshotMaxSeq = decoded.m;
+      snapshotUpperId = decoded.md;
     }
-    const all = [...this.#sessions.values()]
-      .filter((session) => this.#visible(session, scope))
-      .sort((left, right) => (left.createdAt - right.createdAt)
-        || left.devSessionId.localeCompare(right.devSessionId));
     const compareKeys = (left, right) => (left.createdAt - right.createdAt)
       || left.devSessionId.localeCompare(right.devSessionId);
-    if (after !== null && upper !== null) {
-      const boundaryExists = (boundary) => all.some((session) => session.createdAt === boundary.createdAt
-        && session.devSessionId === boundary.devSessionId);
-      if (!boundaryExists(after) || !boundaryExists(upper) || compareKeys(after, upper) > 0) {
+    const all = [...this.#sessions.values()]
+      .filter((session) => this.#visible(session, scope))
+      .sort(compareKeys);
+    if (after !== null && snapshotMaxSeq !== null && snapshotUpperId !== null) {
+      const afterSession = all.find((session) => session.createdAt === after.createdAt
+        && session.devSessionId === after.devSessionId);
+      const afterSeq = afterSession === undefined
+        ? null
+        : (this.#sessionMemberSeq.get(afterSession.devSessionId) ?? null);
+      const snapshotUpperExists = all.some((session) => session.devSessionId === snapshotUpperId
+        && this.#sessionMemberSeq.get(session.devSessionId) === snapshotMaxSeq);
+      if (afterSession === undefined || afterSeq === null || afterSeq > snapshotMaxSeq || !snapshotUpperExists) {
         throw new PersistentSessionError('session/validation-failed', '分页游标无效');
       }
     }
-    if (upper === null && all.length > 0) upper = all.at(-1);
-    const snapshotSessions = upper === null
+    if (snapshotMaxSeq === null && all.length > 0) {
+      let maxSeq = 0;
+      let upperId = null;
+      for (const session of all) {
+        const seq = this.#sessionMemberSeq.get(session.devSessionId) ?? 0;
+        if (seq > maxSeq) {
+          maxSeq = seq;
+          upperId = session.devSessionId;
+        }
+      }
+      if (maxSeq > 0 && upperId !== null) {
+        snapshotMaxSeq = maxSeq;
+        snapshotUpperId = upperId;
+      }
+    }
+    const snapshotSessions = snapshotMaxSeq === null
       ? all
-      : all.filter((session) => compareKeys(session, upper) <= 0);
+      : all.filter((session) => (this.#sessionMemberSeq.get(session.devSessionId) ?? Infinity) <= snapshotMaxSeq);
     const eligible = snapshotSessions.filter((session) => after === null || compareKeys(session, after) > 0);
     const pageSessions = eligible.slice(0, limit);
     const last = pageSessions.at(-1);
     const hasMore = eligible.length > limit;
-    const nextCursor = hasMore && last !== undefined && upper !== null
+    const nextCursor = hasMore && last !== undefined && snapshotMaxSeq !== null && snapshotUpperId !== null
       ? this.encodePaginationCursor({
         v: PAGINATION_CURSOR_VERSION,
         k: 'sessions',
         p: projectKey,
         a: last.createdAt,
         d: last.devSessionId,
-        ua: upper.createdAt,
-        ud: upper.devSessionId,
+        m: snapshotMaxSeq,
+        md: snapshotUpperId,
       })
       : null;
     return {
@@ -2405,6 +2430,13 @@ export class PersistentSessionStore {
     return `${projectKey}\u0000${objectKey}`;
   }
 
+  #registerSession(session) {
+    this.#sessions.set(session.devSessionId, session);
+    this.#nextSessionMemberSeq += 1;
+    this.#sessionMemberSeq.set(session.devSessionId, this.#nextSessionMemberSeq);
+    this.#indexObject(session);
+  }
+
   #indexObject(session) {
     const key = this.#objectMapKey(session.projectKey, session.objectKey);
     let ids = this.#objects.get(key);
@@ -2971,8 +3003,7 @@ export class PersistentSessionStore {
     if (this.#sessions.has(entry.devSessionId)) return false;
     const session = this.#sessionFromMeta(entry.session);
     if (session.devSessionId !== entry.devSessionId) return false;
-    this.#sessions.set(session.devSessionId, session);
-    this.#indexObject(session);
+    this.#registerSession(session);
     return true;
   }
 
@@ -2984,8 +3015,7 @@ export class PersistentSessionStore {
       if (entry.session === null || typeof entry.session !== 'object') return false;
       session = this.#sessionFromMeta(entry.session);
       if (session.devSessionId !== devSessionId) return false;
-      this.#sessions.set(session.devSessionId, session);
-      this.#indexObject(session);
+      this.#registerSession(session);
     } else {
       this.#applySessionMetaPatch(session, entry.session ?? entry.metaPatch);
     }
@@ -3345,8 +3375,7 @@ export class PersistentSessionStore {
       return;
     }
     for (const session of built.sessions) {
-      this.#sessions.set(session.devSessionId, session);
-      this.#indexObject(session);
+      this.#registerSession(session);
       for (const round of session.rounds) this.#indexRound(session, round);
     }
     const baseSeq = built.baseSeq;
