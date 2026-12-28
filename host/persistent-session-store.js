@@ -24,15 +24,17 @@ import { dirname, join } from 'node:path';
 
 import { entryVisible } from './project-scope.js';
 import { isStrongPortIdentity, normalizeRequestedIdentity } from './port-catalog.js';
+import { targetDeviceIdProblem } from './devsession-contract.js';
 
 export const PERSISTENT_SESSIONS_VERSION = 2;
 
-const ROLES = Object.freeze(['serial', 'ssh']);
+const ROLES = Object.freeze(['serial', 'ssh', 'debug', 'flash', 'observe']);
 
 /** 热路径 / IPC 有界列表：卡片只回最近 N 条轮次 id 与最近 M 条缺口，完整历史走分页查询。 */
 export const CARD_RUN_ID_LIMIT = 100;
 export const CARD_GAP_LIMIT = 50;
 export const CARD_OPERATOR_LIMIT = 20;
+export const CARD_OPERATION_LIMIT = 20;
 const CARD_ROUND_LIMIT = 100;
 
 /** 增量日志：每次变更只追加一条单轮/单事件 delta，不再同步重写全库。 */
@@ -402,10 +404,48 @@ export function persistentSessionFilePath({ logsDir } = {}) {
  *  - 强稳定身份（非 COM、非空）归一后成对象键（serial-stable）；COM 只作定位，不参与身份；
  *  - 身份不明 → 每次打开的独立临时键（ephemeral），不猜测合并、不跨读。
  */
+const ESP32S3_TARGET_PATTERN = /^esp32s3:([0-9a-f]{2}(?::[0-9a-f]{2}){5})$/i;
+
+/** 已证实逻辑目标身份归一：拒绝定位符形态，但保持已有显式 target 原值（ESP32-S3 MAC 大写归一）。 */
+function normalizeTrustedTargetDeviceId(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed === '' || targetDeviceIdProblem(trimmed) !== null) return null;
+  const mac = ESP32S3_TARGET_PATTERN.exec(trimmed);
+  return mac === null ? trimmed : `esp32s3:${mac[1].toUpperCase()}`;
+}
+
+/**
+ * 已证实逻辑目标（targetDeviceId）的对象键：与串口显式 targetDeviceId 共用同一个
+ * `serial:target:<target>` 键，Debug/烧录按已证实对象关联到同一持久会话；绝不按
+ * 端口/路径/COM 推断。缺可信目标时退化为独立临时键，不猜合并。
+ */
+export function persistentTargetIdentity({ targetDeviceId = null, role = 'serial' } = {}) {
+  const normalized = normalizeTrustedTargetDeviceId(targetDeviceId);
+  if (normalized !== null) {
+    return {
+      identityKind: role === 'serial' ? 'serial-target' : `${role}-target`,
+      identityTrusted: true,
+      objectKey: `serial:target:${normalized}`,
+    };
+  }
+  return {
+    identityKind: 'ephemeral',
+    identityTrusted: false,
+    objectKey: `temp:${role}:${randomBytes(8).toString('hex')}`,
+  };
+}
+
+export function persistentDebugIdentity({ targetDeviceId = null } = {}) {
+  return persistentTargetIdentity({ targetDeviceId, role: 'debug' });
+}
+
+export function persistentFlashIdentity({ targetDeviceId = null } = {}) {
+  return persistentTargetIdentity({ targetDeviceId, role: 'flash' });
+}
+
 export function persistentSerialIdentity({ stableId = null, targetDeviceId = null } = {}) {
-  const explicitTarget = typeof targetDeviceId === 'string' && targetDeviceId.trim() !== ''
-    ? targetDeviceId.trim()
-    : null;
+  const explicitTarget = normalizeTrustedTargetDeviceId(targetDeviceId);
   if (explicitTarget !== null) {
     return {
       identityKind: 'serial-target',
@@ -510,6 +550,14 @@ function normalizeEvent(raw, index) {
   };
   if (typeof raw?.pruneReason === 'string') event.pruneReason = raw.pruneReason;
   if (typeof raw?.directoryName === 'string') event.directoryName = raw.directoryName;
+  // 独立操作事件：快照压缩/重启回放必须保全操作标识与终态结果，不能只剩 kind/detail。
+  if (raw !== null && raw !== undefined && Object.hasOwn(raw, 'operationId')
+    && (typeof raw.operationId === 'string' || raw.operationId === null)) {
+    event.operationId = raw.operationId;
+  }
+  if (typeof raw?.operationState === 'string' && raw.operationState !== '') {
+    event.operationState = raw.operationState;
+  }
   return event;
 }
 
@@ -587,6 +635,47 @@ function normalizeRound(raw, { session, projectKey, topicId }) {
   };
 }
 
+function normalizeOperationRecord(raw) {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const kind = typeof raw.kind === 'string' && raw.kind.trim() !== '' ? raw.kind.trim() : null;
+  if (kind === null) return null;
+  const actor = raw.actor === 'human' || raw.actor === 'agent' ? raw.actor : null;
+  const evidenceRefs = Array.isArray(raw.evidenceRefs)
+    ? raw.evidenceRefs.filter((item) => item !== null && typeof item === 'object' && !Array.isArray(item)).map((item) => clone(item))
+    : [];
+  let detail = null;
+  if (raw.detail !== null && raw.detail !== undefined) {
+    try { detail = clone(raw.detail); } catch { detail = null; }
+  }
+  return {
+    operationId: typeof raw.operationId === 'string' && raw.operationId.trim() !== '' ? raw.operationId.trim() : null,
+    kind,
+    role: ROLES.includes(raw.role) ? raw.role : 'flash',
+    roundId: typeof raw.roundId === 'string' && raw.roundId !== '' ? raw.roundId : null,
+    runtimeSessionId: typeof raw.runtimeSessionId === 'string' && raw.runtimeSessionId !== ''
+      ? raw.runtimeSessionId
+      : null,
+    channelId: typeof raw.channelId === 'string' && raw.channelId !== '' ? raw.channelId : null,
+    state: typeof raw.state === 'string' && raw.state.trim() !== '' ? raw.state.trim() : 'unknown',
+    at: Number.isFinite(raw.at) ? raw.at : 0,
+    actor,
+    actorKind: typeof raw.actorKind === 'string' && raw.actorKind !== '' ? raw.actorKind : null,
+    agent: typeof raw.agent === 'string' && raw.agent !== '' ? raw.agent : null,
+    clientId: raw.clientId ?? null,
+    detail,
+    evidenceRefs,
+  };
+}
+
+function operationCountByRoundOf(session) {
+  const counts = new Map();
+  for (const operation of session.operations ?? []) {
+    if (typeof operation.roundId !== 'string' || operation.roundId === '') continue;
+    counts.set(operation.roundId, (counts.get(operation.roundId) ?? 0) + 1);
+  }
+  return counts;
+}
+
 function operatorKey(operator) {
   return `${operator.actor ?? ''}\u0000${operator.kind ?? ''}\u0000${operator.agent ?? ''}\u0000${operator.clientId ?? ''}`;
 }
@@ -652,7 +741,7 @@ function appendEvent(round, {
   return event;
 }
 
-export function persistentRoundSummary(round) {
+export function persistentRoundSummary(round, operationCount = 0) {
   return {
     roundId: round.roundId,
     runId: round.runId,
@@ -689,6 +778,7 @@ export function persistentRoundSummary(round) {
     display: round.display !== null && typeof round.display === 'object' ? { ...round.display } : {},
     gaps: round.gaps.map((gap) => ({ ...gap })),
     gapCount: round.gaps.length,
+    operationCount: Number.isInteger(operationCount) && operationCount > 0 ? operationCount : 0,
   };
 }
 
@@ -776,6 +866,30 @@ function snapshotDocumentProblem(document, {
     if (raw.gapCount !== undefined && (!Number.isInteger(raw.gapCount) || raw.gapCount < 0)) {
       return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 gapCount 非法`);
     }
+    if (raw.operations !== undefined) {
+      if (!Array.isArray(raw.operations)) {
+        return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 operations 必须是数组`);
+      }
+      for (const operation of raw.operations) {
+        if (operation === null || typeof operation !== 'object' || Array.isArray(operation)
+          || typeof operation.kind !== 'string' || operation.kind.trim() === '') {
+          return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 operation 非法`);
+        }
+        if (operation.at !== undefined && !Number.isFinite(operation.at)) {
+          return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 operation.at 非法`);
+        }
+        if (operation.role !== undefined && !ROLES.includes(operation.role)) {
+          return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 operation.role 非法`);
+        }
+        if (operation.roundId !== undefined && operation.roundId !== null
+          && (typeof operation.roundId !== 'string' || operation.roundId === '')) {
+          return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 operation.roundId 非法`);
+        }
+        if (operation.evidenceRefs !== undefined && !Array.isArray(operation.evidenceRefs)) {
+          return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 operation.evidenceRefs 非法`);
+        }
+      }
+    }
     if (!Array.isArray(raw.rounds)) {
       return invalid('snapshot-invalid', `快照会话 ${raw.devSessionId} 的 rounds 必须是数组`);
     }
@@ -839,7 +953,7 @@ function snapshotDocumentProblem(document, {
         return invalid('snapshot-invalid', `快照操作键重复：${operation.key}`);
       }
       seenOperationKeys.add(operation.key);
-      if (typeof operation.t !== 'string' || !['open', 'topic', 'attach', 'state', 'end', 'gap'].includes(operation.t)) {
+      if (typeof operation.t !== 'string' || !['open', 'topic', 'attach', 'state', 'end', 'gap', 'operation'].includes(operation.t)) {
         return invalid('snapshot-invalid', `快照操作键 ${operation.key} 类型非法`);
       }
       if (!Number.isInteger(operation.seq) || operation.seq < 0) {
@@ -1124,10 +1238,12 @@ export class PersistentSessionStore {
     const session = this.#sessions.get(devSessionId);
     if (session === undefined || !this.#visible(session, scope)) return null;
     const total = session.rounds.length;
+    const operationCounts = operationCountByRoundOf(session);
     const start = Math.max(0, total - 1 - offset);
     const rounds = [];
     for (let index = start; index >= 0 && rounds.length < limit; index -= 1) {
-      rounds.push(persistentRoundSummary(session.rounds[index]));
+      const round = session.rounds[index];
+      rounds.push(persistentRoundSummary(round, operationCounts.get(round.roundId) ?? 0));
     }
     return {
       devSessionId: session.devSessionId,
@@ -1156,7 +1272,7 @@ export class PersistentSessionStore {
       if (session.projectKey !== projectKey) {
         throw new PersistentSessionError('session/topic-not-found', `持久主题会话 ${topicSessionId} 属于其他项目`);
       }
-      if (role !== null && session.role !== role) {
+      if (role !== null && session.role !== role && !['debug', 'flash'].includes(role)) {
         throw new PersistentSessionError('session/topic-not-found', `持久主题会话 ${topicSessionId} 不是 ${role} 会话`);
       }
       if (typeof objectKey === 'string' && objectKey !== '' && session.objectKey !== objectKey) {
@@ -1784,6 +1900,172 @@ export class PersistentSessionStore {
     };
   }
 
+  /**
+   * 独立操作记录（Debug/烧录等非连接轮次动作）：挂在持久会话上单列保存，
+   * 同时在同一轮次时间线追加一条事件；不新增连接轮次、不受日志裁剪影响。
+   * 显式 operationId（如 flashId）或 operationKey 用于稳定去重，绝不按内容猜重。
+   */
+  recordOperation({
+    devSessionId = null,
+    roundId = null,
+    runtimeSessionId = null,
+    kind,
+    role = 'flash',
+    operationId = null,
+    state = 'succeeded',
+    at = undefined,
+    operator = null,
+    detail = null,
+    evidenceRefs = [],
+    channelId = null,
+    operationKey: operationKeyOption = null,
+  } = {}) {
+    this.#assertWritable('recordOperation');
+    const cleanKind = typeof kind === 'string' ? kind.trim() : '';
+    if (cleanKind === '') {
+      throw new PersistentSessionError('session/validation-failed', 'persistent operation requires kind');
+    }
+    let session = null;
+    let resolvedRound = null;
+    if (typeof devSessionId === 'string' && devSessionId !== '') {
+      session = this.#sessions.get(devSessionId) ?? null;
+    }
+    if (session === null && typeof runtimeSessionId === 'string' && runtimeSessionId !== '') {
+      const found = this.#findActiveRound({ runtimeSessionId });
+      if (found !== null) {
+        session = found.session;
+        resolvedRound = found.round;
+      }
+    }
+    if (session === null) return { ok: false, reason: 'not-found' };
+    let targetRoundId = typeof roundId === 'string' && roundId !== '' ? roundId : null;
+    if (targetRoundId !== null) {
+      const location = this.#roundById.get(targetRoundId);
+      if (location === undefined || location.devSessionId !== session.devSessionId) {
+        return { ok: false, reason: 'round-mismatch', devSessionId: session.devSessionId };
+      }
+      resolvedRound = location.round;
+    } else if (resolvedRound === null && typeof runtimeSessionId === 'string' && runtimeSessionId !== '') {
+      const found = this.#findActiveRound({ devSessionId: session.devSessionId, runtimeSessionId });
+      if (found !== null) {
+        resolvedRound = found.round;
+        targetRoundId = found.round.roundId;
+      }
+    } else if (resolvedRound !== null) {
+      targetRoundId = resolvedRound.roundId;
+    }
+    const recordedAt = Number.isFinite(at) ? at : this.#now();
+    const cleanOperator = cleanOperatorInput(operator);
+    const operation = normalizeOperationRecord({
+      operationId: typeof operationId === 'string' && operationId.trim() !== '' ? operationId.trim() : null,
+      kind: cleanKind,
+      role,
+      roundId: targetRoundId,
+      runtimeSessionId: typeof runtimeSessionId === 'string' && runtimeSessionId !== ''
+        ? runtimeSessionId
+        : (resolvedRound?.runtimeSessionId ?? null),
+      channelId: typeof channelId === 'string' && channelId !== ''
+        ? channelId
+        : (resolvedRound?.channelId ?? null),
+      state: typeof state === 'string' && state.trim() !== '' ? state.trim() : 'unknown',
+      at: recordedAt,
+      actor: cleanOperator?.actor ?? 'agent',
+      actorKind: cleanOperator?.kind ?? null,
+      agent: cleanOperator?.agent ?? null,
+      clientId: cleanOperator?.clientId ?? null,
+      detail,
+      evidenceRefs,
+    });
+    const explicitOperationId = normalizeOperationId(operationKeyOption) ?? normalizeOperationId(operationId);
+    const operationKey = explicitOperationId === null
+      ? null
+      : scopedOperationKey('operation', {
+        projectKey: session.projectKey,
+        devSessionId: session.devSessionId,
+        roundId: targetRoundId ?? '',
+        caller: cleanOperator,
+        operationId: explicitOperationId,
+        // 使用归一后的有效 runtimeSessionId（省略时由轮次推导），保证显式/推导写法命中同一键。
+        bindings: [cleanKind, operation.runtimeSessionId ?? ''],
+      });
+    const prior = this.#operationApplied(operationKey);
+    if (prior !== null) {
+      // 取回必须与去重键使用同一完整身份：kind + operationId + 轮次 + runtime + caller，
+      // 不得只按 kind/id 取末条而跨 caller/轮返回错误记录。
+      const exact = session.operations.filter((item) => item.kind === cleanKind
+        && item.operationId === operation.operationId
+        && item.roundId === (targetRoundId ?? null)
+        && item.runtimeSessionId === (operation.runtimeSessionId ?? null)
+        && item.actor === operation.actor
+        && item.actorKind === operation.actorKind
+        && item.agent === operation.agent
+        && item.clientId === operation.clientId);
+      return {
+        ok: true,
+        deduplicated: true,
+        devSessionId: session.devSessionId,
+        roundId: targetRoundId,
+        operation: exact.length > 0 ? clone(exact[exact.length - 1]) : clone(operation),
+      };
+    }
+    this.#commitJournal({
+      t: 'operation',
+      ...operationKey !== null ? { operationKey } : {},
+      devSessionId: session.devSessionId,
+      roundId: targetRoundId,
+      updatedAt: recordedAt,
+      operation,
+    });
+    const appliedSession = this.#sessions.get(session.devSessionId) ?? session;
+    const appliedOps = appliedSession.operations;
+    return {
+      ok: true,
+      devSessionId: appliedSession.devSessionId,
+      roundId: targetRoundId,
+      operation: appliedOps.length > 0 ? clone(appliedOps[appliedOps.length - 1]) : clone(operation),
+    };
+  }
+
+  /** 独立操作分页（最新在前）；可按 roundId 过滤。 */
+  listOperations(devSessionId, {
+    scope = null, roundId = null, offset = 0, limit = 20,
+  } = {}) {
+    if (typeof devSessionId !== 'string' || devSessionId === '') return null;
+    if (!Number.isInteger(offset) || offset < 0) throw new TypeError('offset must be a non-negative integer');
+    if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new TypeError('limit must be an integer between 1 and 200');
+    const session = this.#sessions.get(devSessionId);
+    if (session === undefined || !this.#visible(session, scope)) return null;
+    const all = (session.operations ?? []).filter((operation) => (
+      typeof roundId !== 'string' || roundId === '' || operation.roundId === roundId
+    ));
+    const newestFirst = [...all].reverse();
+    return {
+      devSessionId: session.devSessionId,
+      projectKey: session.projectKey,
+      roundId: typeof roundId === 'string' && roundId !== '' ? roundId : null,
+      total: all.length,
+      offset,
+      limit,
+      operations: newestFirst.slice(offset, offset + limit).map((operation) => clone(operation)),
+    };
+  }
+
+  /** 单轮独立操作（按发生顺序）供时间线懒加载读取。 */
+  getOperationsForRound(devSessionId, roundId, { scope = null, limit = CARD_OPERATION_LIMIT } = {}) {
+    if (typeof devSessionId !== 'string' || typeof roundId !== 'string') return null;
+    const session = this.#sessions.get(devSessionId);
+    if (session === undefined || !this.#visible(session, scope)) return null;
+    const location = this.#roundById.get(roundId);
+    if (location === undefined || location.devSessionId !== session.devSessionId) return null;
+    const all = (session.operations ?? []).filter((operation) => operation.roundId === roundId);
+    const cap = Number.isInteger(limit) && limit > 0 ? limit : CARD_OPERATION_LIMIT;
+    return {
+      total: all.length,
+      truncated: all.length > cap,
+      operations: all.slice(-cap).map((operation) => clone(operation)),
+    };
+  }
+
   /* ─────────────────────────── 缺口（日志裁剪不删摘要） ─────────────────────────── */
 
   /** 原始归档目录被裁剪后，只在对应轮次追加 gap 标记与事件，不删除任何摘要。 */
@@ -2077,6 +2359,7 @@ export class PersistentSessionStore {
       lastDshSessionId: typeof meta.lastDshSessionId === 'string' ? meta.lastDshSessionId : null,
       gapCount: Number.isInteger(meta.gapCount) && meta.gapCount >= 0 ? meta.gapCount : 0,
       rounds: [],
+      operations: [],
     };
   }
 
@@ -2102,11 +2385,16 @@ export class PersistentSessionStore {
     const limit = Number.isInteger(roundLimit) && roundLimit >= 0 ? roundLimit : CARD_ROUND_LIMIT;
     const total = session.rounds.length;
     const rounds = (limit === 0 ? [] : session.rounds.slice(-limit)).map((round) => clone(round));
+    const allOperations = Array.isArray(session.operations) ? session.operations : [];
+    const operations = allOperations.slice(-CARD_OPERATION_LIMIT).map((operation) => clone(operation));
     return {
       ...this.#metaOf(session),
       roundCount: total,
       roundsTruncated: total > rounds.length,
       rounds,
+      operationCount: allOperations.length,
+      operationsTruncated: allOperations.length > operations.length,
+      operations,
     };
   }
 
@@ -2127,7 +2415,12 @@ export class PersistentSessionStore {
     const gapEntries = this.#gapsBySession.get(session.devSessionId) ?? [];
     const gapCount = gapEntries.length;
     const gaps = gapEntries.slice(-CARD_GAP_LIMIT).map(({ roundId, gap }) => ({ roundId, ...gap }));
-    const latestSummary = latestRound === null ? null : persistentRoundSummary(latestRound);
+    const operationCounts = operationCountByRoundOf(session);
+    const allOperations = Array.isArray(session.operations) ? session.operations : [];
+    const operations = allOperations.slice(-CARD_OPERATION_LIMIT).map((operation) => clone(operation));
+    const latestSummary = latestRound === null
+      ? null
+      : persistentRoundSummary(latestRound, operationCounts.get(latestRound.roundId) ?? 0);
     return {
       ...this.#metaOf(session),
       objectTopicCount: this.#objectTopicCount(session.projectKey, session.objectKey),
@@ -2137,12 +2430,16 @@ export class PersistentSessionStore {
       latest: latestSummary,
       activeRoundId: boundedActive.length > 0 ? boundedActive[boundedActive.length - 1].roundId : null,
       activeRoundIds: boundedActive.map((round) => round.roundId),
-      activeRounds: boundedActive.map((round) => persistentRoundSummary(round)),
+      activeRounds: boundedActive.map((round) => persistentRoundSummary(round, operationCounts.get(round.roundId) ?? 0)),
       runIds,
       runIdsTruncated: total > runIds.length,
       gaps,
       gapsTruncated: gapCount > gaps.length,
       gapCount,
+      operationCount: allOperations.length,
+      operationsTruncated: allOperations.length > operations.length,
+      operations,
+      latestOperation: operations.length > 0 ? operations[operations.length - 1] : null,
     };
   }
 
@@ -2464,6 +2761,7 @@ export class PersistentSessionStore {
     if (entry.t === 'state') return this.#applyStateEntry(entry);
     if (entry.t === 'end') return this.#applyEndEntry(entry);
     if (entry.t === 'gap') return this.#applyGapEntry(entry);
+    if (entry.t === 'operation') return this.#applyOperationEntry(entry);
     return false;
   }
 
@@ -2578,6 +2876,47 @@ export class PersistentSessionStore {
     return true;
   }
 
+  #applyOperationEntry(entry) {
+    if (typeof entry.devSessionId !== 'string' || entry.operation === null || typeof entry.operation !== 'object') return false;
+    const session = this.#sessions.get(entry.devSessionId);
+    if (session === undefined) return false;
+    const operation = normalizeOperationRecord(entry.operation);
+    if (operation === null) return false;
+    if (operation.roundId !== null) {
+      const location = this.#roundById.get(operation.roundId);
+      if (location === undefined || location.devSessionId !== session.devSessionId) return false;
+      operation.roundId = location.round.roundId;
+    }
+    if (operation.runtimeSessionId === null && operation.roundId !== null) {
+      const location = this.#roundById.get(operation.roundId);
+      operation.runtimeSessionId = location?.round.runtimeSessionId ?? null;
+    }
+    session.operations.push(operation);
+    if (operation.roundId !== null) {
+      const location = this.#roundById.get(operation.roundId);
+      const round = location.round;
+      const eventOperator = operation.actor === null ? null : {
+        actor: operation.actor,
+        kind: operation.actorKind,
+        agent: operation.agent,
+        clientId: operation.clientId,
+      };
+      appendEvent(round, {
+        kind: operation.kind,
+        at: operation.at,
+        generation: round.generation,
+        operator: eventOperator,
+        detail: operation.detail,
+        extra: {
+          operationId: operation.operationId,
+          operationState: operation.state,
+        },
+      });
+    }
+    session.updatedAt = Number.isFinite(entry.updatedAt) ? entry.updatedAt : operation.at;
+    return true;
+  }
+
   #applyGapEntry(entry) {
     const found = this.#findRoundForEntry(entry);
     if (found === null) return false;
@@ -2658,6 +2997,18 @@ export class PersistentSessionStore {
           changed = true;
         }
       }
+      const operations = [];
+      for (const operation of Array.isArray(raw.operations) ? raw.operations : []) {
+        const normalizedOperation = normalizeOperationRecord(operation);
+        if (normalizedOperation === null) {
+          return { ok: false, reason: 'snapshot-invalid', message: `快照会话 ${raw.devSessionId} 的 operation 无法归一化` };
+        }
+        if (normalizedOperation.roundId !== null
+          && !rounds.some((round) => round.roundId === normalizedOperation.roundId)) {
+          return { ok: false, reason: 'snapshot-invalid', message: `快照会话 ${raw.devSessionId} 的 operation 指向不存在轮次` };
+        }
+        operations.push(normalizedOperation);
+      }
       const createdAt = Number.isFinite(raw.createdAt) ? raw.createdAt : now;
       const computedGapCount = rounds.reduce((sum, round) => sum + round.gaps.length, 0);
       const gapCount = Number.isInteger(raw.gapCount) && raw.gapCount >= 0 ? raw.gapCount : computedGapCount;
@@ -2685,6 +3036,7 @@ export class PersistentSessionStore {
         lastDshSessionId: typeof raw.lastDshSessionId === 'string' ? raw.lastDshSessionId : null,
         gapCount,
         rounds,
+        operations,
       });
     }
     return {
@@ -2830,7 +3182,7 @@ export class PersistentSessionStore {
           if (entry === null || typeof entry !== 'object' || Array.isArray(entry)
             || entry.v !== JOURNAL_VERSION || !Number.isInteger(entry.seq) || entry.seq < 1
             || typeof entry.t !== 'string'
-            || !['open', 'topic', 'attach', 'state', 'end', 'gap'].includes(entry.t)
+            || !['open', 'topic', 'attach', 'state', 'end', 'gap', 'operation'].includes(entry.t)
             || (entry.operationKey !== undefined
               && (typeof entry.operationKey !== 'string' || entry.operationKey === ''))) {
             this.#setDegraded('journal-corrupt', `增量日志第 ${lineIndex + 1} 行记录结构非法，已保留原件并禁止写入`, {

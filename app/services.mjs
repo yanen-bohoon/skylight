@@ -355,6 +355,7 @@ export function createHostServices({
     controlAuthorizer,
     deviceClaims,
     physicalPortLock,
+    persistentSessions,
     ...typeof debugAdapterFactory === 'function' ? { adapterFactory: debugAdapterFactory } : {},
     ...typeof debugEnumerateProbes === 'function' ? { enumerateProbes: debugEnumerateProbes } : {},
     ...typeof debugListSerialPorts === 'function' ? { listSerialPorts: debugListSerialPorts } : {},
@@ -363,9 +364,13 @@ export function createHostServices({
       ? {}
       : { pnpQueryTimeoutMs: debugPnpQueryTimeoutMs }),
   });
+  // Debug 持久卡实时状态叠加：只读观测来源接到串口服务（不改变 listSessions 形状）。
+  if (typeof serial.setDebugObservationSource === 'function') serial.setDebugObservationSource(debugTools);
+
   return {
     controlAuthorizer,
     sessions: serial,
+    persistentSessions,
     ssh,
     logs: { archive },
     profiles,
