@@ -235,7 +235,7 @@ test('Flash 能力：结果归一化覆盖后端口径/异常值，输出边界 
   assert.equal(result.backend, 'openocd');
   assert.equal(result.transport, 'swd');
   assert.equal(result.verification, 'unknown');
-  assert.equal(result.outcome, 'succeeded');
+  assert.equal(result.outcome, 'unknown');
   assert.equal(result.executed, true);
   assert.equal(result.exitCode, 0);
   assert.equal(result.device, 'online');

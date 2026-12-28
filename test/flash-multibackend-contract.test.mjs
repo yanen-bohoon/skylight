@@ -24,9 +24,9 @@ import {
 
 const SHA = 'a'.repeat(64);
 
-test('多后端契约：能力表冻结，openocd 声明 SWD/BIN，esptool 声明 serial/BIN+ELF', () => {
-  assert.deepEqual([...FLASH_BACKEND_IDS], ['esptool', 'openocd']);
-  assert.deepEqual([...FLASH_TRANSPORT_IDS], ['serial', 'swd']);
+test('多后端契约：能力表冻结，openocd 声明 SWD、openocd-jtag 声明 JTAG，esptool 声明 serial/BIN+ELF', () => {
+  assert.deepEqual([...FLASH_BACKEND_IDS], ['esptool', 'openocd', 'openocd-jtag']);
+  assert.deepEqual([...FLASH_TRANSPORT_IDS], ['serial', 'swd', 'jtag']);
   assert.deepEqual([...FLASH_BACKEND_ACTIONS], ['probe', 'plan', 'flash', 'erase', 'reset']);
   assert.deepEqual([...FLASH_MUTATING_ACTIONS], ['probe', 'flash', 'erase', 'reset']);
   assert.deepEqual([...FLASH_CAPABILITY_ACTIONS], ['probe', 'plan', 'flash', 'erase', 'reset', 'history']);
@@ -42,6 +42,7 @@ test('多后端契约：能力表冻结，openocd 声明 SWD/BIN，esptool 声�
 
   const esptool = FLASH_BACKEND_CAPABILITIES.esptool;
   const openocd = FLASH_BACKEND_CAPABILITIES.openocd;
+  const openocdJtag = FLASH_BACKEND_CAPABILITIES['openocd-jtag'];
   assert.equal(Object.isFrozen(FLASH_BACKEND_CAPABILITIES), true);
   assert.equal(Object.isFrozen(openocd), true);
   assert.equal(Object.isFrozen(openocd.actions), true);
@@ -52,6 +53,10 @@ test('多后端契约：能力表冻结，openocd 声明 SWD/BIN，esptool 声�
   assert.deepEqual([...openocd.formats], ['bin']);
   assert.deepEqual([...openocd.actions], [...FLASH_BACKEND_ACTIONS]);
   assert.equal(openocd.eraseNeedsRange, true);
+  assert.equal(openocdJtag.transport, 'jtag');
+  assert.equal(openocdJtag.targetBinding, 'probe-serial+target');
+  assert.deepEqual([...openocdJtag.formats], ['bin']);
+  assert.equal(openocdJtag.eraseNeedsRange, true);
   for (const field of ['action', 'backend', 'transport', 'firmwarePath', 'offset', 'size', 'format', 'dryRun', 'sha256', 'expectedSha256', 'expectedChip', 'verify', 'timeoutMs', 'devSessionId', 'probeSerial', 'expectedSerial', 'resetType']) {
     assert.equal(FLASH_BACKEND_REQUEST_FIELDS.includes(field), true, `request field ${field}`);
   }
@@ -176,8 +181,15 @@ test('多后端契约：后端描述校验与注册表只按显式 backend/trans
     },
     execute: async () => ({ ok: true }),
   };
+  const openocdJtag = {
+    ...openocd,
+    id: 'openocd-jtag',
+    transport: 'jtag',
+    capabilities: { ...openocd.capabilities, id: 'openocd-jtag', transport: 'jtag' },
+  };
   assert.equal(flashBackendProblem(openocd), null);
   assert.equal(flashBackendProblem(esptool), null);
+  assert.equal(flashBackendProblem(openocdJtag), null);
   assert.equal(assertFlashBackend(openocd), openocd);
   assert.match(String(flashBackendProblem(null)), /must be an object/);
   assert.match(String(flashBackendProblem({ ...openocd, transport: 'serial' })), /transport/);
@@ -205,10 +217,12 @@ test('多后端契约：后端描述校验与注册表只按显式 backend/trans
   })), /unsupported format/);
   assert.throws(() => assertFlashBackend({ ...openocd, transport: 'serial' }), TypeError);
 
-  const registry = createFlashBackendRegistry([openocd, esptool]);
-  assert.deepEqual(registry.list().map((entry) => entry.id), ['openocd', 'esptool']);
+  const registry = createFlashBackendRegistry([openocd, esptool, openocdJtag]);
+  assert.deepEqual(registry.list().map((entry) => entry.id), ['openocd', 'esptool', 'openocd-jtag']);
   assert.equal(registry.resolve({ backend: 'openocd' }).backend, openocd);
   assert.equal(registry.resolve({ transport: 'serial' }).backend, esptool);
+  assert.equal(registry.resolve({ transport: 'jtag' }).backend, openocdJtag);
+  assert.equal(registry.resolve({ backend: 'openocd-jtag', transport: 'swd' }).error.details.reason, 'backend-transport-mismatch');
   const mismatch = registry.resolve({ backend: 'openocd', transport: 'serial' });
   assert.equal(mismatch.ok, false);
   assert.equal(mismatch.error.code, 'flash/invalid-plan');
@@ -252,7 +266,10 @@ test('多后端契约：四轴结论、结果归一化与有界输出边界', ()
   assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: null, verification: 'passed', device: 'online' }), 'unknown');
   assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 1, verification: 'skipped', device: 'online' }), 'failed');
   assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'failed', device: 'online' }), 'failed');
-  assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'unknown', device: 'online' }), 'succeeded');
+  assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'unknown', device: 'online' }), 'unknown');
+  assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }), 'succeeded');
+  assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'passed', device: 'online' }), 'succeeded');
+  assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'unknown', device: 'unverified' }), 'unknown');
   assert.equal(flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'passed', device: 'migrated' }), 'succeeded');
 
   const denied = flashBackendNotExecuted('flash/invalid-plan', 'bad plan', { reason: 'bad' });
@@ -280,6 +297,28 @@ test('多后端契约：四轴结论、结果归一化与有界输出边界', ()
   assert.equal(normalized.processesStarted, 0);
   assert.equal(normalized.outcome, 'not-executed');
   assert.deepEqual(normalized.retry, { auto: false });
+
+  const unknownVerification = normalizeFlashBackendResult({
+    ok: true,
+    executed: true,
+    exitCode: 0,
+    verification: 'unknown',
+    device: 'online',
+    outcome: 'succeeded',
+  }, { backend: 'openocd', transport: 'swd', action: 'flash' });
+  assert.equal(unknownVerification.verification, 'unknown');
+  assert.equal(unknownVerification.outcome, 'unknown', '请求校验但无本次证据时不得伪装成功');
+
+  const cleanupFailed = normalizeFlashBackendResult({
+    ok: true,
+    executed: true,
+    exitCode: 0,
+    verification: 'passed',
+    device: 'online',
+    outcome: 'succeeded',
+    cleanup: { ok: false, reason: 'close-failed', adapterClosed: false, targetStateUnknown: true },
+  }, { backend: 'openocd', transport: 'swd', action: 'flash' });
+  assert.equal(cleanupFailed.outcome, 'unknown', '清理失败不得保留 succeeded');
 
   const invalidResult = normalizeFlashBackendResult(null, { backend: 'openocd', transport: 'swd', action: 'flash' });
   assert.equal(invalidResult.ok, false);

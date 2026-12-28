@@ -21,7 +21,7 @@
  *   crash-during-settle / link-drop-settle / orphan-grandchild /
  *   cpu0-ocd-id-decoy / cpu1-exam-failed-only /
  *   cpu1-ocd-id-split / cpu1-ocd-id-single-nonzero /
- *   flash-error / flash-verify-fail / flash-hang / flash-noisy（Flash 命令边界夹具）
+ *   flash-error / flash-verify-fail / flash-verify-missing / flash-empty-return / flash-stale-verify / flash-hang / flash-noisy（Flash 命令边界夹具）
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1、
@@ -89,6 +89,7 @@ if (adapterSerial !== null && adapterSerial.toLowerCase() !== mac.toLowerCase())
 
 say(`Open On-Chip Debugger ${version} (2024-03-18-18:26) (fake)`);
 say('Licensed under GNU GPL v2');
+if (mode === 'flash-stale-verify') say('** Verify OK **');
 
 if (mode === 'bind-fail') {
   say('Error: couldn\'t bind tcp server to port 4444');
@@ -241,19 +242,83 @@ function parseWrapper(script) {
   return { inner: match[1].trim(), errBranch: match[2].trim(), okBranch: match[3].trim() };
 }
 
-/** 解析适配器发出的 `program_esp "<escaped path>" <offset> <verify>`（双引号词还原转义）。 */
+/**
+ * 按 esp_common.cfg `proc program_esp {filename args}` 的真实参数语法解析：
+ * 只有字面 verify/reset/exit/compress/no_clock_boost/restore_clock/encrypt 是选项，
+ * 其余每个词（包括 1/0）都会覆盖 address；verify 只为字面 verify 打开。
+ * 双引号 Tcl word 按反斜杠转义还原。
+ */
+function tokenizeTclWords(text) {
+  const tokens = [];
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /\s/.test(text[index])) index += 1;
+    if (index >= text.length) break;
+    if (text[index] === '"') {
+      index += 1;
+      let value = '';
+      while (index < text.length && text[index] !== '"') {
+        if (text[index] === '\\' && index + 1 < text.length) {
+          value += text[index + 1];
+          index += 2;
+        } else {
+          value += text[index];
+          index += 1;
+        }
+      }
+      if (text[index] !== '"') return null;
+      index += 1;
+      tokens.push(value);
+    } else {
+      let value = '';
+      while (index < text.length && !/\s/.test(text[index])) {
+        if (text[index] === '\\' && index + 1 < text.length) {
+          value += text[index + 1];
+          index += 2;
+        } else {
+          value += text[index];
+          index += 1;
+        }
+      }
+      tokens.push(value);
+    }
+  }
+  return tokens;
+}
+
 function parseProgramEspCommand(inner) {
-  const match = /^program_esp (?:"((?:[^"\\]|\\.)*)"|(\S+)) (0x[0-9a-fA-F]+|\d+) ([01])$/.exec(inner);
-  if (match === null) return null;
-  const imagePath = match[1] !== undefined ? match[1].replace(/\\(.)/g, '$1') : match[2];
-  const offsetNumber = match[3].toLowerCase().startsWith('0x')
-    ? Number.parseInt(match[3].slice(2), 16)
-    : Number.parseInt(match[3], 10);
-  if (!Number.isSafeInteger(offsetNumber) || offsetNumber < 0) return null;
+  const match = /^program_esp(?:\s+([\s\S]*))?$/.exec(inner.trim());
+  if (match === null || match[1] === undefined) return null;
+  const tokens = tokenizeTclWords(match[1]);
+  if (tokens === null || tokens.length === 0) return null;
+  const imagePath = tokens[0];
+  if (imagePath === '') return null;
+  const args = tokens.slice(1);
+  let verify = false;
+  let addressToken = null;
+  for (const arg of args) {
+    if (arg === 'verify') verify = true;
+    else if (arg === 'reset' || arg === 'exit' || arg === 'compress'
+      || arg === 'no_clock_boost' || arg === 'restore_clock' || arg === 'encrypt') {
+      // 其余官方选项对 flash 地址/校验语义无影响，按官方分支识别避免误当 address。
+    } else {
+      addressToken = arg;
+    }
+  }
+  let offset = null;
+  if (addressToken !== null) {
+    const offsetNumber = /^0x[0-9a-fA-F]+$/.test(addressToken)
+      ? Number.parseInt(addressToken.slice(2), 16)
+      : (/^\d+$/.test(addressToken) ? Number.parseInt(addressToken, 10) : Number.NaN);
+    if (!Number.isSafeInteger(offsetNumber) || offsetNumber < 0) return null;
+    offset = `0x${offsetNumber.toString(16)}`;
+  }
   return {
     imagePath,
-    offset: `0x${offsetNumber.toString(16)}`,
-    verify: match[4] === '1',
+    args,
+    verify,
+    addressToken,
+    offset,
   };
 }
 
@@ -654,22 +719,30 @@ async function executeCommand(inner) {
   }
   if (inner.startsWith('program_esp')) {
     const parsed = parseProgramEspCommand(inner);
-    if (parsed === null) return { ok: false, error: 'invalid program_esp arguments' };
+    if (parsed === null || parsed.offset === null) return { ok: false, error: 'invalid program_esp arguments' };
+    // 官方 program_esp 用 echo 输出进度到 OpenOCD 日志（stderr），最终裸 return 返回空串。
+    say(`** program_esp input args <${parsed.args.join(' ')}> **`);
+    say(`Info : [fake] program_esp address=${parsed.offset} verify=${parsed.verify ? 1 : 0}`);
     if (mode === 'flash-hang') return new Promise(() => {});
-    if (mode === 'flash-error') return { ok: false, error: 'flash write failed (fake)' };
-    if (mode === 'flash-verify-fail') return { ok: false, error: `Verify failed at ${parsed.offset} (fake)` };
-    if (mode === 'flash-noisy') {
-      // 超过后端 8 KiB 输出边界的合成噪声：tail 末尾标记用于断言“保留最后 limit 字符”。
-      process.stderr.write(`noise-error-${'e'.repeat(12000)}\n`);
-      return { ok: true, value: `noise-output-${'o'.repeat(12000)}-TAIL-MARKER` };
+    if (mode === 'flash-empty-return') return { ok: true, value: '' };
+    say('** Programming Started **');
+    if (mode === 'flash-error') return { ok: false, error: '** Programming Failed **' };
+    say('** Programming Finished in 1 ms **');
+    if (parsed.verify) {
+      say('** Verify Started **');
+      if (mode === 'flash-verify-fail') return { ok: false, error: '** Verify Failed **' };
+      if (mode === 'flash-verify-missing' || mode === 'flash-stale-verify') return { ok: true, value: '' };
+      if (mode === 'flash-noisy') {
+        process.stdout.write(`noise-output-${'o'.repeat(12000)}-TAIL-MARKER\n`);
+        process.stderr.write(`noise-error-${'e'.repeat(12000)}-TAIL-MARKER\n`);
+        return { ok: true, value: '' };
+      }
+      say('** Verify OK **');
+    } else if (mode === 'flash-noisy') {
+      process.stdout.write(`noise-output-${'o'.repeat(12000)}-TAIL-MARKER\n`);
+      process.stderr.write(`noise-error-${'e'.repeat(12000)}-TAIL-MARKER\n`);
     }
-    const lines = [
-      '** Programming Started **',
-      `program_esp image=${parsed.imagePath} offset=${parsed.offset}`,
-      '** Programming Finished **',
-    ];
-    if (parsed.verify) lines.push('** Verify Started **', '** Verified OK **');
-    return { ok: true, value: lines.join('\n') };
+    return { ok: true, value: '' };
   }
   if (inner.startsWith('flash erase_address')) {
     const match = /^flash erase_address (0x[0-9a-fA-F]+|\d+) (0x[0-9a-fA-F]+|\d+)$/.exec(inner);

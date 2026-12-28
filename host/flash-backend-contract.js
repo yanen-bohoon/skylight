@@ -8,8 +8,8 @@
  * - 权限（Host 活体回调）、记录（FlashRecordStore 白名单）与有界输出语义在
  *   `flash-capability.js` / 各后端复用既有实现。
  *
- * @typedef {'esptool'|'openocd'|string} FlashBackendId
- * @typedef {'serial'|'swd'} FlashTransport
+ * @typedef {'esptool'|'openocd'|'openocd-jtag'|string} FlashBackendId
+ * @typedef {'serial'|'swd'|'jtag'} FlashTransport
  * @typedef {'probe'|'plan'|'flash'|'erase'|'reset'} FlashBackendAction
  * @typedef {'probe'|'plan'|'flash'|'erase'|'reset'|'history'} FlashCapabilityAction
  * @typedef {'auto'|'bin'|'elf'} FlashFormat
@@ -63,8 +63,8 @@ import {
 } from './firmware-image.js';
 import { createBoundedText } from './flash-tool.js';
 
-export const FLASH_BACKEND_IDS = Object.freeze(['esptool', 'openocd']);
-export const FLASH_TRANSPORT_IDS = Object.freeze(['serial', 'swd']);
+export const FLASH_BACKEND_IDS = Object.freeze(['esptool', 'openocd', 'openocd-jtag']);
+export const FLASH_TRANSPORT_IDS = Object.freeze(['serial', 'swd', 'jtag']);
 export const FLASH_BACKEND_ACTIONS = Object.freeze(['probe', 'plan', 'flash', 'erase', 'reset']);
 export const FLASH_CAPABILITY_ACTIONS = Object.freeze([...FLASH_ACTION_VALUES]);
 export const FLASH_MUTATING_ACTIONS = Object.freeze(['probe', 'flash', 'erase', 'reset']);
@@ -130,7 +130,16 @@ export const FLASH_BACKEND_CAPABILITIES = Object.freeze({
     transport: 'swd',
     actions: FLASH_BACKEND_ACTIONS,
     formats: ['bin'],
-    targetBinding: 'probe-serial',
+    targetBinding: 'probe-serial+target',
+    requiresOffsetForBin: true,
+    eraseNeedsRange: true,
+  }),
+  'openocd-jtag': freezeCapabilities({
+    id: 'openocd-jtag',
+    transport: 'jtag',
+    actions: FLASH_BACKEND_ACTIONS,
+    formats: ['bin'],
+    targetBinding: 'probe-serial+target',
     requiresOffsetForBin: true,
     eraseNeedsRange: true,
   }),
@@ -469,9 +478,11 @@ export function createFlashBackendRegistry(initialBackends = []) {
 export function flashBackendOutcomeOf({ executed, exitCode, verification, device } = {}) {
   if (executed !== true) return 'not-executed';
   if (device !== 'online' && device !== 'migrated') return 'unknown';
+  if (verification === 'failed') return 'failed';
   if (typeof exitCode !== 'number') return 'unknown';
   if (exitCode !== 0) return 'failed';
-  if (verification === 'failed') return 'failed';
+  // 请求校验时没有“本次调用可核验”的通过证据（unknown），不能判成已确认成功。
+  if (verification === 'unknown') return 'unknown';
   return 'succeeded';
 }
 
@@ -502,9 +513,11 @@ export function normalizeFlashBackendResult(result, { backend = null, transport 
     ? result.verification
     : (executed ? 'unknown' : 'skipped');
   const device = FLASH_DEVICE_AXIS_VALUES.includes(result.device) ? result.device : 'unverified';
-  const outcome = FLASH_OUTCOME_VALUES.includes(result.outcome)
-    ? result.outcome
-    : flashBackendOutcomeOf({ executed, exitCode, verification, device });
+  const computedOutcome = flashBackendOutcomeOf({ executed, exitCode, verification, device });
+  let outcome = FLASH_OUTCOME_VALUES.includes(result.outcome) ? result.outcome : computedOutcome;
+  // 不允许后端口径把 unknown/cleanup 失败伪装成已确认成功。
+  if (outcome === 'succeeded' && computedOutcome !== 'succeeded') outcome = computedOutcome;
+  if (outcome === 'succeeded' && isPlainObject(result.cleanup) && result.cleanup.ok === false) outcome = 'unknown';
   const processesStarted = Number.isInteger(result.processesStarted) && result.processesStarted >= 0
     ? result.processesStarted
     : 0;

@@ -1,16 +1,21 @@
 /**
- * OpenOCD/SWD Flash 后端（L4 外部工具适配器）。
+ * OpenOCD Flash 后端（L4 外部工具适配器）。
  *
- * 复用既有 `debug-openocd-adapter.js` 的进程/本机 Tcl 控制口/关闭回收边界，
- * 只新增两条明确的 Flash Tcl 命令边界（`program_esp` / `flash erase_address`）。
- * 本层不碰串口、不实现 MCP/UI、不接真实硬件；测试用既有假 OpenOCD fixture。
+ * 两个显式 profile 共享同一条进程/本机 Tcl 控制口/关闭回收边界，但传输与目标语义不同：
+ * - `openocd`（默认）：真实 SWD，使用可配置的 CMSIS-DAP 接口与 SWD 目标配置，
+ *   精确选择配置的目标名，用 `flash write_image` / `flash verify_image` 写校验；
+ * - `openocd-jtag`：ESP32-S3 内置 USB-JTAG，保留 `board/esp32s3-builtin.cfg` 与
+ *   `program_esp`（真实语法：`program_esp <file> <offset> [verify]`，绝不附加 1/0）。
  *
- * 边界语义与既有 `flash-tool.js` 对齐：
- * - plan 纯离线：读固件、校验 SHA-256/格式/偏移/芯片范围，零进程/零设备调用；
- * - 所有触达设备的动作（probe/flash/erase/reset）必须经 Host 活体授权回调，
- *   且回调必须在最终核验内同步调用 `finalSubmit`，否则 fail-closed；
- * - 固件字节先核验再物化为独占临时快照（0600），驱动只消费快照；结束后清理；
- * - 结果为后端无关归一化形状；输出经 8 KiB 尾巴边界，host 路径不进入结果。
+ * 安全边界：
+ * - plan 纯离线，零进程/零设备调用；设备动作先拒绝缺失或冲突的探针绑定；
+ * - 启动前经 Host 活体授权；open 后统一复核真实探针序列号、唯一目标与芯片预期；
+ * - 真正提交写/擦/复位前再次经 Host 活体授权与互斥复核，并检查取消信号；
+ *   提交后的异常保留“可能已执行、结果未知、禁止自动重试”，与启动失败分开归类；
+ * - close/快照清理结果单独暴露；清理失败时不得把已执行操作当成成功；
+ * - 校验结果只认可本次调用的日志证据（ESP 的 `** Verify OK **`；SWD 的
+ *   `verified N bytes from file` 且 N 与固件长度一致），缺证据为 unknown；
+ * - 输出经 8 KiB 尾巴边界，host/临时快照路径不进入结果。
  */
 
 import { createHash, randomUUID } from 'node:crypto';
@@ -23,9 +28,16 @@ import {
   DEBUG_OPENOCD_COMMAND_TIMEOUT_MS,
   DEBUG_OPENOCD_CONNECT_TIMEOUT_MS,
   DEBUG_OPENOCD_CONNECTION_LOG_SETTLE_MS,
+  DEBUG_OPENOCD_CPU0,
   DEBUG_OPENOCD_KILL_WAIT_MS,
+  DEBUG_OPENOCD_PROFILE_ESP32_JTAG,
+  DEBUG_OPENOCD_PROFILE_SWD,
   DEBUG_OPENOCD_RESPONSE_LIMIT_BYTES,
   DEBUG_OPENOCD_STARTUP_TIMEOUT_MS,
+  DEBUG_OPENOCD_SWD_INTERFACE_CONFIG,
+  DEBUG_OPENOCD_SWD_TARGET_CHIP,
+  DEBUG_OPENOCD_SWD_TARGET_CONFIG,
+  DEBUG_OPENOCD_SWD_TARGET_NAME,
   createOpenOcdAdapter,
   openOcdScriptsDirFor,
 } from './debug-openocd-adapter.js';
@@ -48,6 +60,8 @@ import {
 
 export const FLASH_OPENOCD_BACKEND_ID = 'openocd';
 export const FLASH_OPENOCD_TRANSPORT = 'swd';
+export const FLASH_OPENOCD_JTAG_BACKEND_ID = 'openocd-jtag';
+export const FLASH_OPENOCD_JTAG_TRANSPORT = 'jtag';
 
 const DEFAULT_FILE_SYSTEM = Object.freeze({ stat, readFile });
 const STAGE_BY_ACTION = Object.freeze({
@@ -112,6 +126,46 @@ function adapterOutputFields(adapterOutput, { replyText = '' } = {}) {
   };
 }
 
+function countOccurrences(text, marker) {
+  if (typeof text !== 'string' || text === '') return 0;
+  let count = 0;
+  let index = 0;
+  while ((index = text.indexOf(marker, index)) !== -1) {
+    count += 1;
+    index += marker.length;
+  }
+  return count;
+}
+
+function streamHasNewMarker(before, after, marker) {
+  for (const stream of ['stdout', 'stderr']) {
+    const beforeText = typeof before?.[stream] === 'string' ? before[stream] : '';
+    const afterText = typeof after?.[stream] === 'string' ? after[stream] : '';
+    if (countOccurrences(afterText, marker) > countOccurrences(beforeText, marker)) return true;
+  }
+  return false;
+}
+
+function verifiedBytesInText(text) {
+  if (typeof text !== 'string' || text === '') return null;
+  const matches = [...text.matchAll(/\bverified\s+(\d+)\s+bytes\s+from\s+file\b/gi)];
+  if (matches.length === 0) return null;
+  return Number(matches[matches.length - 1][1]);
+}
+
+function newVerifiedBytes(before, after) {
+  for (const stream of ['stdout', 'stderr']) {
+    const beforeText = typeof before?.[stream] === 'string' ? before[stream] : '';
+    const afterText = typeof after?.[stream] === 'string' ? after[stream] : '';
+    const beforeCount = [...beforeText.matchAll(/\bverified\s+(\d+)\s+bytes\s+from\s+file\b/gi)].length;
+    const afterMatches = [...afterText.matchAll(/\bverified\s+(\d+)\s+bytes\s+from\s+file\b/gi)];
+    if (afterMatches.length > beforeCount) {
+      return Number(afterMatches[afterMatches.length - 1][1]);
+    }
+  }
+  return null;
+}
+
 async function readFirmwareBytes(fileSystem, firmwarePath) {
   let info;
   try {
@@ -166,7 +220,33 @@ function buildFingerprint({ meta, offset, expectedChip }) {
   };
 }
 
-function validateOpenOcdFirmware({ request, meta }) {
+function validateProfileChip({ request, profileContext }) {
+  if (request.expectedChip === null) return { ok: true };
+  const expected = normalizeChipName(request.expectedChip);
+  if (profileContext.isSwd) {
+    const configured = normalizeChipName(profileContext.targetChip);
+    if (expected !== configured) {
+      return {
+        ok: false,
+        code: 'flash/chip-mismatch',
+        message: `Expected chip ${request.expectedChip} does not match configured SWD target ${profileContext.targetChip}`,
+        details: { reason: 'chip-mismatch', expectedChip: expected, configuredChip: configured },
+      };
+    }
+    return { ok: true };
+  }
+  if (!isSupportedEsp32Chip(request.expectedChip)) {
+    return {
+      ok: false,
+      code: 'flash/unsupported',
+      message: `Unsupported chip ${request.expectedChip}; only ESP32 series are supported`,
+      details: { reason: 'chip-unsupported' },
+    };
+  }
+  return { ok: true };
+}
+
+function validateOpenOcdFirmware({ request, meta, profileContext }) {
   const expectedSha = request.sha256 ?? request.expectedSha256;
   if (expectedSha !== null && expectedSha.toLowerCase() !== meta.sha256.toLowerCase()) {
     return {
@@ -189,7 +269,7 @@ function validateOpenOcdFirmware({ request, meta }) {
     return {
       ok: false,
       code: 'flash/unsupported',
-      message: 'OpenOCD/SWD 后端仅支持 BIN 固件；ELF 需要先转换或使用 esptool 后端',
+      message: 'OpenOCD 后端仅支持 BIN 固件；ELF 需要先转换或使用 esptool 后端',
       details: { reason: 'format-unsupported', format: classified.format },
     };
   }
@@ -200,13 +280,8 @@ function validateOpenOcdFirmware({ request, meta }) {
   if (offsetValue === null) {
     return { ok: false, code: 'flash/invalid-plan', message: 'offset must be a hex offset such as 0x10000' };
   }
-  if (request.expectedChip !== null && !isSupportedEsp32Chip(request.expectedChip)) {
-    return {
-      ok: false,
-      code: 'flash/unsupported',
-      message: `Unsupported chip ${request.expectedChip}; only ESP32 series are supported`,
-    };
-  }
+  const chipCheck = validateProfileChip({ request, profileContext });
+  if (!chipCheck.ok) return chipCheck;
   if (offsetValue + meta.size > 0x100000000) {
     return {
       ok: false,
@@ -215,7 +290,7 @@ function validateOpenOcdFirmware({ request, meta }) {
       details: { offset: request.offset, size: meta.size },
     };
   }
-  if (request.expectedChip !== null) {
+  if (!profileContext.isSwd && request.expectedChip !== null) {
     const chipLimit = ESP32_FLASH_LIMITS[normalizeChipName(request.expectedChip)];
     if (chipLimit !== undefined && offsetValue + meta.size > chipLimit) {
       return {
@@ -238,19 +313,26 @@ function validateOpenOcdFirmware({ request, meta }) {
   };
 }
 
-async function loadAndValidateFirmware({ request, fileSystem }) {
+async function loadAndValidateFirmware({ request, fileSystem, profileContext }) {
   const loaded = await readFirmwareBytes(fileSystem, request.firmwarePath);
   if (!loaded.ok) return loaded;
-  const checked = validateOpenOcdFirmware({ request, meta: loaded.value });
+  const checked = validateOpenOcdFirmware({ request, meta: loaded.value, profileContext });
   if (!checked.ok) return checked;
   return { ok: true, value: checked.value };
 }
 
-function buildPlanDescriptor({ request, validated }) {
+function buildPlanDescriptor({ request, validated, profileContext }) {
   const meta = validated.meta;
+  const writeCommand = profileContext.isSwd
+    ? `flash write_image erase "<firmware>" ${validated.offset} bin`
+    : `program_esp "<firmware>" ${validated.offset}${request.verify ? ' verify' : ''}`;
+  const verifyCommand = request.verify && profileContext.isSwd
+    ? `flash verify_image "<firmware>" ${validated.offset} bin`
+    : null;
   return {
-    backend: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
+    backend: profileContext.backendId,
+    transport: profileContext.transport,
+    profile: profileContext.profile,
     firmware: { format: 'bin', size: meta.size, sha256: meta.sha256 },
     size: meta.size,
     sha256: meta.sha256,
@@ -258,120 +340,121 @@ function buildPlanDescriptor({ request, validated }) {
     verify: request.verify,
     chip: request.expectedChip === null ? null : normalizeChipName(request.expectedChip),
     expectedChip: request.expectedChip,
-    commandPreview: `program_esp "<firmware>" ${validated.offset} ${request.verify ? 1 : 0}`,
+    commandPreview: writeCommand,
+    ...(verifyCommand === null ? {} : { verifyCommandPreview: verifyCommand }),
     dryRun: request.dryRun === true,
   };
 }
 
-function planFailure(result, action, extra = {}) {
-  return flashBackendNotExecuted(result.code, result.message, result.details, {
-    backend: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
-    action,
-    ...extra,
-  });
+function normalizedSerial(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed === '' ? null : trimmed;
 }
 
-function launchFailureBody(raw, { action, plan = null, fingerprint = null }) {
-  const stage = STAGE_BY_ACTION[action] ?? 'preflight';
-  const openError = raw.openReply !== null && typeof raw.openReply === 'object' && raw.openReply.ok === false
-    ? raw.openReply.error ?? null
-    : null;
-  const launchError = typeof raw.launchError === 'string' ? raw.launchError : null;
-  const code = launchError !== null ? 'flash/unsupported' : (openError?.code ?? 'device/outcome-unknown');
-  const message = launchError !== null
-    ? `OpenOCD 适配器创建失败：${launchError}`
-    : (openError?.message ?? 'OpenOCD 会话打开失败');
-  const details = {
-    ...(openError?.details ?? {}),
-    ...(launchError !== null
-      ? { reason: launchError === 'adapter-invalid' ? 'adapter-invalid' : 'adapter-create-failed' }
-      : {}),
-    backend: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
-    action,
-    stage,
-  };
-  const output = adapterOutputFields(raw.adapterOutput ?? null);
-  const processesStarted = launchError !== null ? 0 : 1;
+function serialKey(value) {
+  const serial = normalizedSerial(value);
+  return serial === null ? null : serial.toLowerCase();
+}
+
+function serialFromOpen(openValue) {
+  if (openValue === null || typeof openValue !== 'object') return null;
+  return normalizedSerial(openValue.probeSerial) ?? normalizedSerial(openValue.mac);
+}
+
+function targetFromOpen(openValue) {
+  if (openValue === null || typeof openValue !== 'object') return null;
+  return normalizedSerial(openValue.target);
+}
+
+function chipFromOpen(openValue) {
+  if (openValue === null || typeof openValue !== 'object') return null;
+  const direct = normalizedSerial(openValue.chip);
+  if (direct !== null) return direct;
+  if (typeof openValue.deviceId === 'string' && openValue.deviceId.includes(':')) {
+    const prefix = openValue.deviceId.split(':')[0].trim();
+    return prefix === '' ? null : prefix;
+  }
+  return null;
+}
+
+function cancellationRequested(context) {
+  if (context === null || context === undefined) return false;
+  if (context.signal?.aborted === true) return true;
+  if (context.cancelled === true) return true;
+  if (typeof context.cancelRequested === 'function') {
+    try { return context.cancelRequested() === true; } catch { return false; }
+  }
+  return false;
+}
+
+function cleanupSummaryOf(closeReply, { noAdapter = false } = {}) {
+  if (noAdapter) {
+    return {
+      ok: true,
+      adapterClosed: true,
+      targetStateUnknown: false,
+      noAdapter: true,
+    };
+  }
+  const closeOk = closeReply !== null && typeof closeReply === 'object' && closeReply.ok === true;
+  const adapterClosed = closeOk && closeReply?.value?.closed !== false;
+  const ok = closeOk && adapterClosed;
   return {
-    ok: false,
-    error: { code, message, details },
-    backend: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
-    action,
-    ...(plan === null ? {} : { ...plan, plan }),
-    ...(fingerprint === null ? {} : { fingerprint }),
-    executed: false,
-    processesStarted,
-    exitCode: null,
-    verification: 'skipped',
-    device: 'unverified',
-    outcome: flashBackendOutcomeOf({
-      executed: false,
-      exitCode: null,
-      verification: 'skipped',
-      device: 'unverified',
+    ok,
+    ...(ok ? {} : {
+      reason: typeof closeReply?.reason === 'string' && closeReply.reason !== ''
+        ? closeReply.reason
+        : 'close-failed',
     }),
-    ...output,
-    stage,
-    retry: { auto: false },
+    adapterClosed,
+    targetStateUnknown: ok ? closeReply?.value?.targetStateUnknown === true : (closeReply?.value?.targetStateUnknown !== false),
   };
 }
 
-function commandFailureBody({ reply, action, plan = null, fingerprint = null, verification = 'skipped', output = {}, deviceId = null, probeSerial = null }) {
-  const stage = STAGE_BY_ACTION[action] ?? 'write';
-  const code = typeof reply?.error?.code === 'string' ? reply.error.code : 'device/outcome-unknown';
-  const message = typeof reply?.error?.message === 'string' && reply.error.message !== ''
-    ? reply.error.message
-    : `OpenOCD ${action} 失败`;
-  const details = {
-    ...(reply?.error?.details ?? {}),
-    backend: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
-    action,
-    stage,
-  };
-  const body = {
-    ok: false,
-    error: { code, message, details },
-    backend: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
-    action,
-    ...(plan === null ? {} : { ...plan, plan }),
-    ...(fingerprint === null ? {} : { fingerprint }),
-    ...(deviceId === null ? {} : { deviceId }),
-    ...(probeSerial === null ? {} : { probeSerial }),
-    executed: true,
-    processesStarted: 1,
-    exitCode: null,
-    verification,
-    device: 'online',
-    outcome: flashBackendOutcomeOf({
-      executed: true,
-      exitCode: null,
-      verification,
-      device: 'online',
-    }),
-    ...output,
-    stage,
-    retry: { auto: false },
-  };
-  if (reply?.cancelled === true) body.cancelled = true;
-  if (reply?.timeout === true) body.timeout = true;
-  return body;
-}
-
-function stageForAction(action) {
-  return STAGE_BY_ACTION[action] ?? 'write';
+function applyCleanup(result, cleanup) {
+  let next = { ...result, cleanup };
+  if (cleanup.ok === false) {
+    if (next.executed === true) {
+      next = {
+        ...next,
+        ok: false,
+        error: {
+          code: 'device/outcome-unknown',
+          message: 'OpenOCD 会话清理失败，已提交操作不得按已确认成功继续',
+          details: {
+            ...(next.error?.details ?? {}),
+            reason: 'cleanup-failed',
+            cleanupReason: cleanup.reason ?? 'cleanup-failed',
+            previousErrorCode: next.error?.code ?? null,
+            backend: next.backend ?? null,
+            transport: next.transport ?? null,
+            action: next.action ?? null,
+            stage: next.stage ?? null,
+          },
+        },
+        outcome: 'unknown',
+        device: 'unverified',
+        retry: { auto: false },
+      };
+    } else if (next.outcome === 'succeeded') {
+      next = { ...next, ok: false, outcome: 'unknown' };
+    }
+  }
+  return next;
 }
 
 /**
  * @param {{
+ *   profile?: 'swd'|'esp32-jtag',
  *   command?: string|null,
  *   prefixArgs?: string[],
  *   scriptsDir?: string|null,
  *   boardConfig?: string,
+ *   interfaceConfig?: string,
+ *   targetConfig?: string,
+ *   targetName?: string,
+ *   targetChip?: string,
  *   env?: object,
  *   adapterFactory?: Function|null,
  *   expectedSerial?: string|null,
@@ -388,10 +471,15 @@ function stageForAction(action) {
  * }} [options]
  */
 export function createOpenOcdFlashBackend({
+  profile = DEBUG_OPENOCD_PROFILE_SWD,
   command = null,
   prefixArgs = [],
   scriptsDir = null,
   boardConfig = DEBUG_OPENOCD_BOARD_CONFIG,
+  interfaceConfig = DEBUG_OPENOCD_SWD_INTERFACE_CONFIG,
+  targetConfig = DEBUG_OPENOCD_SWD_TARGET_CONFIG,
+  targetName = DEBUG_OPENOCD_SWD_TARGET_NAME,
+  targetChip = undefined,
   env = process.env,
   adapterFactory = null,
   expectedSerial = null,
@@ -406,6 +494,25 @@ export function createOpenOcdFlashBackend({
   closeGraceMs = DEBUG_OPENOCD_CLOSE_GRACE_MS,
   killWaitMs = DEBUG_OPENOCD_KILL_WAIT_MS,
 } = {}) {
+  const requestedProfile = profile === FLASH_OPENOCD_JTAG_BACKEND_ID ? DEBUG_OPENOCD_PROFILE_ESP32_JTAG : profile;
+  if (requestedProfile !== DEBUG_OPENOCD_PROFILE_SWD && requestedProfile !== DEBUG_OPENOCD_PROFILE_ESP32_JTAG) {
+    throw new TypeError(`OpenOCD Flash profile must be ${DEBUG_OPENOCD_PROFILE_SWD} or ${DEBUG_OPENOCD_PROFILE_ESP32_JTAG}`);
+  }
+  const isSwd = requestedProfile === DEBUG_OPENOCD_PROFILE_SWD;
+  const backendId = isSwd ? FLASH_OPENOCD_BACKEND_ID : FLASH_OPENOCD_JTAG_BACKEND_ID;
+  const transport = isSwd ? FLASH_OPENOCD_TRANSPORT : FLASH_OPENOCD_JTAG_TRANSPORT;
+  if (typeof interfaceConfig !== 'string' || interfaceConfig.trim() === '') {
+    throw new TypeError('OpenOCD Flash SWD interfaceConfig must be a non-empty string');
+  }
+  if (typeof targetConfig !== 'string' || targetConfig.trim() === '') {
+    throw new TypeError('OpenOCD Flash SWD targetConfig must be a non-empty string');
+  }
+  if (typeof targetName !== 'string' || targetName.trim() === '') {
+    throw new TypeError('OpenOCD Flash targetName must be a non-empty string');
+  }
+  if (targetChip !== undefined && (typeof targetChip !== 'string' || targetChip.trim() === '')) {
+    throw new TypeError('OpenOCD Flash targetChip must be a non-empty string');
+  }
   if (prefixArgs !== null && (!Array.isArray(prefixArgs) || prefixArgs.some((arg) => typeof arg !== 'string'))) {
     throw new TypeError('OpenOCD Flash prefixArgs must be an array of strings');
   }
@@ -434,12 +541,54 @@ export function createOpenOcdFlashBackend({
     if (configuredCommand === '') throw new TypeError('OpenOCD Flash 后端需要 command 或 adapterFactory');
     if (configuredScriptsDir === '') throw new TypeError('OpenOCD Flash 后端需要 scriptsDir');
   }
-  const normalizedExpectedSerial = expectedSerial === null ? null : expectedSerial.trim();
+  const normalizedExpectedSerial = normalizedSerial(expectedSerial);
   const resolvedFileSystem = fileSystem ?? DEFAULT_FILE_SYSTEM;
-  const capabilities = FLASH_BACKEND_CAPABILITIES[FLASH_OPENOCD_BACKEND_ID];
+  const capabilities = FLASH_BACKEND_CAPABILITIES[backendId];
+  const resolvedTargetName = targetName.trim();
+  const targetNameChip = resolvedTargetName.split('.')[0]?.trim() ?? '';
+  const resolvedTargetChip = typeof targetChip === 'string'
+    ? targetChip.trim()
+    : (isSwd ? (targetNameChip !== '' ? targetNameChip : DEBUG_OPENOCD_SWD_TARGET_CHIP) : 'esp32s3');
+  const activeTarget = isSwd ? resolvedTargetName : DEBUG_OPENOCD_CPU0;
+  const profileContext = Object.freeze({
+    isSwd,
+    profile: requestedProfile,
+    backendId,
+    transport,
+    targetName: activeTarget,
+    targetChip: resolvedTargetChip,
+  });
 
-  function createAdapterForRequest(request) {
-    const serial = request.probeSerial ?? normalizedExpectedSerial;
+  function resolveBinding(request) {
+    const requestSerial = normalizedSerial(request.probeSerial);
+    if (normalizedExpectedSerial !== null && requestSerial !== null
+      && serialKey(normalizedExpectedSerial) !== serialKey(requestSerial)) {
+      return {
+        ok: false,
+        code: 'flash/invalid-plan',
+        message: 'Requested probe serial conflicts with the configured backend binding',
+        details: {
+          reason: 'probe-binding-conflict',
+          expectedSerial: normalizedExpectedSerial,
+          requestedSerial: requestSerial,
+          backend: backendId,
+          transport,
+        },
+      };
+    }
+    const serial = normalizedExpectedSerial ?? requestSerial;
+    if (serial === null) {
+      return {
+        ok: false,
+        code: 'flash/invalid-plan',
+        message: 'OpenOCD device action requires an explicit probe serial binding',
+        details: { reason: 'probe-binding-required', backend: backendId, transport },
+      };
+    }
+    return { ok: true, serial };
+  }
+
+  function createAdapterForBinding(bindingSerial) {
     const adapterOptions = {
       command: configuredCommand,
       prefixArgs: [...(prefixArgs ?? [])],
@@ -447,8 +596,8 @@ export function createOpenOcdFlashBackend({
       boardConfig,
       env,
       now,
-      expectedSerial: serial,
-      adapterSerial: serial,
+      expectedSerial: bindingSerial,
+      adapterSerial: bindingSerial,
       startupTimeoutMs,
       requestTimeoutMs,
       connectTimeoutMs,
@@ -456,114 +605,298 @@ export function createOpenOcdFlashBackend({
       responseLimitBytes,
       closeGraceMs,
       killWaitMs,
+      profile: requestedProfile,
+      ...(isSwd ? {
+        transport: DEBUG_OPENOCD_PROFILE_SWD,
+        interfaceConfig: interfaceConfig.trim(),
+        targetConfig: targetConfig.trim(),
+        targetName: resolvedTargetName,
+        targetChip: resolvedTargetChip,
+      } : {}),
     };
     if (adapterFactory !== null) return adapterFactory(adapterOptions);
     return createOpenOcdAdapter(adapterOptions);
   }
 
-  async function runAdapterSession({ request, context, run }) {
-    let adapter = null;
-    let result;
-    try {
-      adapter = createAdapterForRequest(request);
-      if (adapter === null || typeof adapter !== 'object'
-        || typeof adapter.request !== 'function' || typeof adapter.close !== 'function') {
-        result = { ok: false, launchError: 'adapter-invalid' };
-        return result;
-      }
-      const operationId = typeof context.operationId === 'string' && context.operationId !== ''
-        ? context.operationId
-        : null;
-      const open = await adapter.request({
-        operationId,
-        method: 'open',
-        signal: context.signal ?? null,
-        timeoutMs: request.timeoutMs,
-      });
-      if (open?.ok !== true) {
-        result = { ok: false, openReply: open };
-        return result;
-      }
-      result = await run({ adapter, openValue: open.value, operationId });
-      return result;
-    } catch (error) {
-      result = {
+  function verifyOpenBinding({ openValue, bindingSerial, expectedChip }) {
+    if (openValue === null || typeof openValue !== 'object') {
+      return {
         ok: false,
-        launchError: error instanceof Error ? error.message : String(error),
+        code: 'device/outcome-unknown',
+        message: 'OpenOCD open 回执缺少目标与探针身份信息',
+        details: { reason: 'open-evidence-missing' },
       };
-      return result;
-    } finally {
-      if (adapter !== null) {
-        if (result === undefined) result = { ok: false, launchError: 'session-aborted' };
-        result.adapterOutput = typeof adapter.output === 'function' ? adapter.output() : null;
-        if (typeof adapter.close === 'function') {
-          try { await adapter.close(); } catch { /* best effort close */ }
-        }
+    }
+    const observedSerial = serialFromOpen(openValue);
+    if (observedSerial === null) {
+      return {
+        ok: false,
+        code: 'device/probe-identity-missing',
+        message: 'OpenOCD open 回执缺少探针序列号，无法确认绑定',
+        details: { reason: 'probe-serial-missing', expectedSerial: bindingSerial },
+      };
+    }
+    if (serialKey(observedSerial) !== serialKey(bindingSerial)) {
+      return {
+        ok: false,
+        code: 'device/probe-identity-mismatch',
+        message: 'OpenOCD 打开到的探针身份与预绑定不一致',
+        details: { reason: 'probe-serial-mismatch', expectedSerial: bindingSerial, observedSerial },
+      };
+    }
+    const observedTarget = targetFromOpen(openValue);
+    if (observedTarget === null) {
+      return {
+        ok: false,
+        code: 'device/target-not-found',
+        message: 'OpenOCD open 回执缺少已选目标，拒绝继续',
+        details: { reason: 'target-missing', expectedTarget: activeTarget },
+      };
+    }
+    if (observedTarget !== activeTarget) {
+      return {
+        ok: false,
+        code: 'device/target-binding-mismatch',
+        message: `OpenOCD 选中目标 ${observedTarget} 与绑定目标 ${activeTarget} 不一致`,
+        details: { reason: 'target-binding-mismatch', expectedTarget: activeTarget, observedTarget },
+      };
+    }
+    const targetNames = Array.isArray(openValue.targets)
+      ? openValue.targets.map((entry) => (typeof entry === 'string' ? entry : entry?.name)).filter((name) => typeof name === 'string')
+      : null;
+    if (targetNames !== null) {
+      const matchingCount = targetNames.filter((name) => name === activeTarget).length;
+      if (matchingCount === 0) {
+        return {
+          ok: false,
+          code: 'device/target-not-found',
+          message: `OpenOCD 目标列表缺少绑定目标 ${activeTarget}`,
+          details: { reason: 'target-not-found', expectedTarget: activeTarget, targets: targetNames },
+        };
+      }
+      if (matchingCount > 1) {
+        return {
+          ok: false,
+          code: 'device/target-ambiguous',
+          message: `OpenOCD 目标 ${activeTarget} 不唯一，拒绝猜选`,
+          details: { reason: 'target-ambiguous', expectedTarget: activeTarget, matchingCount, targets: targetNames },
+        };
       }
     }
+    const observedChip = chipFromOpen(openValue);
+    if (observedChip === null) {
+      return {
+        ok: false,
+        code: 'device/target-not-found',
+        message: 'OpenOCD open 回执缺少芯片识别信息',
+        details: {
+          reason: 'chip-missing',
+          ...(expectedChip === null ? {} : { expectedChip: normalizeChipName(expectedChip) }),
+        },
+      };
+    }
+    const expectedChipNormalized = normalizeChipName(expectedChip ?? resolvedTargetChip);
+    if (normalizeChipName(observedChip) !== expectedChipNormalized) {
+      return {
+        ok: false,
+        code: 'flash/chip-mismatch',
+        message: `Expected chip ${expectedChip ?? resolvedTargetChip} but OpenOCD reported ${observedChip}`,
+        details: {
+          reason: 'chip-mismatch',
+          expectedChip: expectedChipNormalized,
+          observedChip,
+          ...(expectedChip === null ? { configuredChip: normalizeChipName(resolvedTargetChip) } : {}),
+        },
+      };
+    }
+    return { ok: true, observedSerial, observedTarget, observedChip };
+  }
+
+  function newOpenedSession() {
+    return { adapter: null, output: null, closeReply: null, closed: false };
+  }
+
+  async function closeOpened(opened) {
+    if (opened.closed) return { closeReply: opened.closeReply, output: opened.output };
+    opened.closed = true;
+    let closeReply;
+    if (opened.adapter === null || opened.adapter === undefined) {
+      closeReply = { ok: true, value: { closed: true, targetStateUnknown: false } };
+    } else {
+      try {
+        closeReply = await opened.adapter.close();
+      } catch (error) {
+        closeReply = {
+          ok: false,
+          reason: 'close-threw',
+          value: {
+            closed: false,
+            targetStateUnknown: true,
+            cause: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+      if (closeReply === null || typeof closeReply !== 'object') {
+        closeReply = {
+          ok: false,
+          reason: 'close-invalid',
+          value: { closed: false, targetStateUnknown: true },
+        };
+      }
+      if (typeof opened.adapter.diagnostics === 'function') {
+        await new Promise((resolve) => { setTimeout(resolve, 10); });
+      }
+    }
+    opened.closeReply = closeReply;
+    try {
+      opened.output = typeof opened.adapter?.output === 'function' ? opened.adapter.output() : null;
+    } catch {
+      opened.output = null;
+    }
+    return { closeReply, output: opened.output };
+  }
+
+  async function openAndPrepare({ request, context, bindingSerial }) {
+    let adapter;
+    try {
+      adapter = createAdapterForBinding(bindingSerial);
+    } catch (error) {
+      return {
+        ok: false,
+        adapter: null,
+        adapterCreated: false,
+        launchError: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (adapter === null || typeof adapter !== 'object'
+      || typeof adapter.request !== 'function' || typeof adapter.close !== 'function') {
+      return { ok: false, adapter: null, adapterCreated: false, launchError: 'adapter-invalid' };
+    }
+    const operationId = typeof context?.operationId === 'string' && context.operationId !== ''
+      ? context.operationId
+      : null;
+    let openReply;
+    try {
+      openReply = await adapter.request({
+        operationId,
+        method: 'open',
+        params: { targetName: activeTarget, selectTarget: true },
+        signal: context?.signal ?? null,
+        timeoutMs: request.timeoutMs,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        adapter,
+        adapterCreated: true,
+        openError: {
+          code: 'device/outcome-unknown',
+          message: 'OpenOCD open 调用异常，无法确认已连接设备状态',
+          details: {
+            reason: 'open-exception',
+            cause: error instanceof Error ? error.message : String(error),
+          },
+        },
+      };
+    }
+    if (openReply === null || typeof openReply !== 'object' || openReply.ok !== true) {
+      return {
+        ok: false,
+        adapter,
+        adapterCreated: true,
+        openReply: openReply ?? {
+          ok: false,
+          error: { code: 'device/outcome-unknown', message: 'OpenOCD open 返回为空' },
+        },
+      };
+    }
+    const bindingCheck = verifyOpenBinding({
+      openValue: openReply.value,
+      bindingSerial,
+      expectedChip: request.expectedChip,
+    });
+    if (!bindingCheck.ok) {
+      return {
+        ok: false,
+        adapter,
+        adapterCreated: true,
+        openValue: openReply.value,
+        preCommandFailure: bindingCheck,
+      };
+    }
+    return {
+      ok: true,
+      adapter,
+      adapterCreated: true,
+      openValue: openReply.value,
+      operationId,
+    };
   }
 
   async function runAuthorized({ request, context, action, requestPayload = {}, launch }) {
     const beforeHardware = context?.beforeHardware;
-    const stage = stageForAction(action);
+    const stage = STAGE_BY_ACTION[action] ?? 'preflight';
+    const makeDenied = (code, message, details = {}) => flashBackendNotExecuted(
+      code,
+      message,
+      {
+        ...details,
+        action,
+        backend: backendId,
+        transport,
+        stage,
+      },
+      { backend: backendId, transport, action, stage },
+    );
     if (typeof beforeHardware !== 'function') {
       return {
-        denied: flashBackendNotExecuted(
+        denied: makeDenied(
           'session/scope-required',
           '烧录/探测/擦除/复位缺少 Host 活体授权回调，已拒绝',
-          { reason: 'grant-source-unavailable', action, backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, stage },
-          { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action, stage },
+          { reason: 'grant-source-unavailable' },
         ),
       };
     }
     let launchPromise = null;
+    let launched = false;
     let live;
     try {
       live = await beforeHardware({
         action,
-        backend: FLASH_OPENOCD_BACKEND_ID,
-        transport: FLASH_OPENOCD_TRANSPORT,
+        backend: backendId,
+        transport,
         ...(request.probeSerial === null ? {} : { probeSerial: request.probeSerial }),
         ...requestPayload,
       }, {
-        skipLock: true,
         finalSubmit: () => {
-          launchPromise = launch();
+          launched = true;
+          try {
+            launchPromise = Promise.resolve(launch());
+          } catch (error) {
+            launchPromise = Promise.resolve({
+              launchThrew: error instanceof Error ? error.message : String(error),
+            });
+          }
           return launchPromise;
         },
       });
     } catch (error) {
       const code = error?.code === 'device/busy' ? 'device/busy' : 'session/scope-required';
-      const details = {
-        reason: error?.details?.reason ?? 'authorization-revoked',
-        action,
-        backend: FLASH_OPENOCD_BACKEND_ID,
-        transport: FLASH_OPENOCD_TRANSPORT,
-        stage,
-      };
       return {
-        denied: flashBackendNotExecuted(
+        denied: makeDenied(
           code,
           error instanceof Error ? error.message : String(error),
-          details,
-          { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action, stage },
+          { reason: error?.details?.reason ?? 'authorization-revoked' },
         ),
       };
     }
-    if (launchPromise === null) {
+    if (!launched || launchPromise === null) {
       if (live?.ok !== true && live?.reason === 'firmware-mismatch') {
         return {
-          denied: flashBackendNotExecuted(
+          denied: makeDenied(
             'flash/firmware-mismatch',
             'Authorized image changed before execution',
-            {
-              reason: 'firmware-mismatch',
-              action,
-              backend: FLASH_OPENOCD_BACKEND_ID,
-              transport: FLASH_OPENOCD_TRANSPORT,
-              stage,
-            },
-            { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action, stage },
+            { reason: 'firmware-mismatch' },
           ),
         };
       }
@@ -577,29 +910,293 @@ export function createOpenOcdFlashBackend({
           ? live.conflictDetails
           : {}),
         reason,
-        action,
-        backend: FLASH_OPENOCD_BACKEND_ID,
-        transport: FLASH_OPENOCD_TRANSPORT,
-        stage,
       };
       return {
-        denied: flashBackendNotExecuted(
+        denied: makeDenied(
           code,
           live?.ok === true ? '驱动提交入口未在最终核验内同步调用' : 'OpenOCD Flash 授权被拒绝',
           details,
-          { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action, stage },
         ),
       };
     }
-    const launchResult = await launchPromise;
+    let launchResult;
+    try {
+      launchResult = await launchPromise;
+    } catch (error) {
+      launchResult = { launchThrew: error instanceof Error ? error.message : String(error) };
+    }
     return { result: launchResult };
   }
 
+  async function submitAdapterCommand({ adapter, operationId, method, params, signal, timeoutMs }) {
+    const input = { operationId, method, params, signal: signal ?? null, timeoutMs };
+    try {
+      const call = typeof adapter.submit === 'function' ? adapter.submit(input) : adapter.request(input);
+      const reply = await call;
+      return { kind: 'reply', reply };
+    } catch (error) {
+      return { kind: 'post-submit-exception', error };
+    }
+  }
+
+  function launchFailureBody(raw, { action, plan = null, fingerprint = null, adapterOutput = null }) {
+    const stage = STAGE_BY_ACTION[action] ?? 'preflight';
+    const openError = raw.openReply !== null && typeof raw.openReply === 'object' && raw.openReply.ok === false
+      ? raw.openReply.error ?? null
+      : raw.openError ?? null;
+    const launchError = typeof raw.launchError === 'string' ? raw.launchError : null;
+    const code = launchError !== null ? 'flash/unsupported' : (openError?.code ?? 'device/outcome-unknown');
+    const message = launchError !== null
+      ? `OpenOCD 适配器创建失败：${launchError}`
+      : (openError?.message ?? 'OpenOCD 会话打开失败');
+    const details = {
+      ...(openError?.details ?? {}),
+      ...(launchError !== null
+        ? { reason: launchError === 'adapter-invalid' ? 'adapter-invalid' : 'adapter-create-failed' }
+        : {}),
+      backend: backendId,
+      transport,
+      action,
+      stage,
+    };
+    const processesStarted = launchError !== null ? 0 : 1;
+    return {
+      ok: false,
+      error: { code, message, details },
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      action,
+      ...(plan === null ? {} : { ...plan, plan }),
+      ...(fingerprint === null ? {} : { fingerprint }),
+      executed: false,
+      processesStarted,
+      exitCode: null,
+      verification: 'skipped',
+      device: 'unverified',
+      outcome: flashBackendOutcomeOf({
+        executed: false,
+        exitCode: null,
+        verification: 'skipped',
+        device: 'unverified',
+      }),
+      ...adapterOutputFields(adapterOutput),
+      stage,
+      retry: { auto: false },
+    };
+  }
+
+  function preCommandFailureBody({ failure, action, plan = null, fingerprint = null, openValue = null, adapterOutput = null }) {
+    const stage = STAGE_BY_ACTION[action] ?? 'write';
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    return {
+      ok: false,
+      error: {
+        code: failure.code,
+        message: failure.message,
+        details: {
+          ...(failure.details ?? {}),
+          backend: backendId,
+          transport,
+          action,
+          stage,
+        },
+      },
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      action,
+      ...(plan === null ? {} : { ...plan, plan }),
+      ...(fingerprint === null ? {} : { fingerprint }),
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
+      executed: false,
+      processesStarted: 1,
+      exitCode: null,
+      verification: 'skipped',
+      device: 'online',
+      outcome: flashBackendOutcomeOf({
+        executed: false,
+        exitCode: null,
+        verification: 'skipped',
+        device: 'online',
+      }),
+      ...adapterOutputFields(adapterOutput),
+      stage,
+      retry: { auto: false },
+    };
+  }
+
+  function cancelledPreSubmitBody({ action, plan = null, fingerprint = null, openValue = null, adapterOutput = null, reason = 'cancelled-before-submit' }) {
+    const stage = STAGE_BY_ACTION[action] ?? 'write';
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    return {
+      ok: false,
+      error: {
+        code: 'session/aborted',
+        message: '操作在设备提交前被取消，未发送写/擦/复位命令',
+        details: { reason, backend: backendId, transport, action, stage },
+      },
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      action,
+      ...(plan === null ? {} : { ...plan, plan }),
+      ...(fingerprint === null ? {} : { fingerprint }),
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
+      executed: false,
+      processesStarted: openValue === null ? 0 : 1,
+      exitCode: null,
+      verification: 'skipped',
+      device: openValue === null ? 'unverified' : 'online',
+      outcome: flashBackendOutcomeOf({
+        executed: false,
+        exitCode: null,
+        verification: 'skipped',
+        device: openValue === null ? 'unverified' : 'online',
+      }),
+      ...adapterOutputFields(adapterOutput),
+      cancelled: true,
+      stage,
+      retry: { auto: false },
+    };
+  }
+
+  function postSubmitExceptionBody({ action, plan = null, fingerprint = null, openValue = null, adapterOutput = null, error = null, verifyRequested = true }) {
+    const stage = STAGE_BY_ACTION[action] ?? 'write';
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    const verification = verifyRequested ? 'unknown' : 'skipped';
+    return {
+      ok: false,
+      error: {
+        code: 'device/outcome-unknown',
+        message: `OpenOCD ${action} 已提交后发生异常，设备可能已执行，结果未知，禁止自动重试`,
+        details: {
+          reason: 'post-submit-exception',
+          submitted: true,
+          cause: error instanceof Error ? error.message : String(error),
+          backend: backendId,
+          transport,
+          action,
+          stage,
+        },
+      },
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      action,
+      ...(plan === null ? {} : { ...plan, plan }),
+      ...(fingerprint === null ? {} : { fingerprint }),
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
+      executed: true,
+      submitted: true,
+      processesStarted: 1,
+      exitCode: null,
+      verification,
+      device: 'online',
+      outcome: flashBackendOutcomeOf({
+        executed: true,
+        exitCode: null,
+        verification,
+        device: 'online',
+      }),
+      ...adapterOutputFields(adapterOutput),
+      stage,
+      retry: { auto: false },
+    };
+  }
+
+  function commandFailureBody({ reply, action, plan = null, fingerprint = null, verification = 'skipped', adapterOutput = null, replyText = '', deviceId = null, probeSerial = null }) {
+    const stage = STAGE_BY_ACTION[action] ?? 'write';
+    const code = typeof reply?.error?.code === 'string' ? reply.error.code : 'device/outcome-unknown';
+    const message = typeof reply?.error?.message === 'string' && reply.error.message !== ''
+      ? reply.error.message
+      : `OpenOCD ${action} 失败`;
+    const details = {
+      ...(reply?.error?.details ?? {}),
+      backend: backendId,
+      transport,
+      action,
+      stage,
+    };
+    const body = {
+      ok: false,
+      error: { code, message, details },
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      action,
+      ...(plan === null ? {} : { ...plan, plan }),
+      ...(fingerprint === null ? {} : { fingerprint }),
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
+      executed: true,
+      processesStarted: 1,
+      exitCode: null,
+      verification,
+      device: 'online',
+      outcome: flashBackendOutcomeOf({
+        executed: true,
+        exitCode: null,
+        verification,
+        device: 'online',
+      }),
+      ...adapterOutputFields(adapterOutput, { replyText }),
+      stage,
+      retry: { auto: false },
+    };
+    if (reply?.cancelled === true) body.cancelled = true;
+    if (reply?.timeout === true) body.timeout = true;
+    return body;
+  }
+
+  function verificationFromLogs({ request, validated, adapterOutput, replyValue }) {
+    if (request.verify === false) return 'skipped';
+    const outputBefore = replyValue?.outputBefore ?? null;
+    if (isSwd) {
+      // 通用 OpenOCD `flash verify_image` 的 command_print 输出走本次 Tcl 回执；
+      // 若适配器回执为空，再以本次调用新增日志行作补充证据，仍只看本次调用。
+      let verifiedBytes = verifiedBytesInText(replyValue?.output);
+      if (verifiedBytes === null) {
+        const verifyBefore = replyValue?.verifyOutputBefore ?? outputBefore;
+        verifiedBytes = newVerifiedBytes(verifyBefore, adapterOutput);
+      }
+      if (verifiedBytes === null || !Number.isSafeInteger(verifiedBytes) || verifiedBytes <= 0) return 'unknown';
+      return verifiedBytes === validated.meta.size ? 'passed' : 'failed';
+    }
+    if (streamHasNewMarker(outputBefore, adapterOutput, '** Verify Failed **')) return 'failed';
+    if (streamHasNewMarker(outputBefore, adapterOutput, '** Verify OK **')) return 'passed';
+    return 'unknown';
+  }
+
+  function finishResult(result, action, redactionPaths) {
+    const normalized = normalizeFlashBackendResult(result, {
+      backend: backendId,
+      transport,
+      action,
+    });
+    const bounded = boundFlashBackendOutput(normalized, outputLimitChars);
+    return redactPathsDeep(bounded, redactionPaths);
+  }
+
   async function planAction({ request, action, activeFileSystem }) {
-    const loaded = await loadAndValidateFirmware({ request, fileSystem: activeFileSystem });
-    if (!loaded.ok) return planFailure(loaded, action);
+    const loaded = await loadAndValidateFirmware({ request, fileSystem: activeFileSystem, profileContext });
+    if (!loaded.ok) {
+      const failure = flashBackendNotExecuted(loaded.code, loaded.message, loaded.details, {
+        backend: backendId,
+        transport,
+        profile: requestedProfile,
+        action,
+      });
+      return failure;
+    }
     const validated = loaded.value;
-    const plan = buildPlanDescriptor({ request, validated });
+    const plan = buildPlanDescriptor({ request, validated, profileContext });
     return {
       ok: true,
       action: 'plan',
@@ -615,107 +1212,142 @@ export function createOpenOcdFlashBackend({
     };
   }
 
-  async function probeAction({ request, context, startedAt }) {
-    const auth = await runAuthorized({
-      request,
-      context,
-      action: 'probe',
-      launch: () => runAdapterSession({
-        request,
-        context,
-        run: async ({ adapter, openValue, operationId }) => {
-          const stateReply = await adapter.request({
-            operationId,
-            method: 'state',
-            params: {},
-            signal: context.signal ?? null,
-            timeoutMs: request.timeoutMs,
-          });
-          return { ok: true, openValue, stateReply };
-        },
-      }),
-    });
-    if (auth.denied !== undefined) return auth.denied;
+  async function probeAction({ request, context, startedAt, binding }) {
+    const opened = newOpenedSession();
+    const launch = async () => {
+      const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      opened.adapter = raw.adapter ?? null;
+      return raw;
+    };
+    const auth = await runAuthorized({ request, context, action: 'probe', launch });
+    if (auth.denied !== undefined) {
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return applyCleanup(
+          { ...auth.denied, processesStarted: 1, ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
+      }
+      return auth.denied;
+    }
     const raw = auth.result ?? { ok: false, launchError: 'launch-unavailable' };
-    if (raw.ok !== true) return launchFailureBody(raw, { action: 'probe' });
-    const open = raw.openValue ?? {};
-    const stateValue = raw.stateReply?.ok === true ? raw.stateReply.value : null;
+    if (raw.ok !== true) {
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      const body = raw.preCommandFailure !== undefined
+        ? preCommandFailureBody({
+          failure: raw.preCommandFailure,
+          action: 'probe',
+          openValue: raw.openValue ?? null,
+          adapterOutput: closed.output,
+        })
+        : launchFailureBody(raw, { action: 'probe', adapterOutput: closed.output });
+      return applyCleanup(body, cleanup);
+    }
+    if (cancellationRequested(context)) {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        cancelledPreSubmitBody({
+          action: 'probe',
+          openValue: raw.openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-during-open',
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const open = raw.openValue;
+    let stateReply;
+    try {
+      stateReply = await opened.adapter.request({
+        operationId: raw.operationId,
+        method: 'state',
+        params: { targetSelected: true },
+        signal: context.signal ?? null,
+        timeoutMs: request.timeoutMs,
+      });
+    } catch (error) {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        postSubmitExceptionBody({
+          action: 'probe',
+          openValue: open,
+          adapterOutput: closed.output,
+          error,
+          verifyRequested: false,
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const closed = await closeOpened(opened);
+    const cleanup = cleanupSummaryOf(closed.closeReply);
+    const replyText = typeof stateReply?.value?.output === 'string' ? stateReply.value.output : '';
+    if (stateReply === null || typeof stateReply !== 'object' || stateReply.ok !== true) {
+      const body = commandFailureBody({
+        reply: stateReply ?? {
+          ok: false,
+          error: { code: 'device/outcome-unknown', message: 'OpenOCD state 返回为空' },
+        },
+        action: 'probe',
+        verification: 'skipped',
+        adapterOutput: closed.output,
+        replyText,
+        deviceId: open?.deviceId ?? null,
+        probeSerial: serialFromOpen(open),
+      });
+      return applyCleanup(body, cleanup);
+    }
+    const stateValue = stateReply.value;
     const targetState = Array.isArray(stateValue?.cores) && typeof stateValue.cores[0]?.state === 'string'
       ? stateValue.cores[0].state
-      : 'unknown';
+      : (typeof stateValue?.targetState === 'string' ? stateValue.targetState : 'unknown');
     const deviceId = typeof open.deviceId === 'string' && open.deviceId !== '' ? open.deviceId : null;
-    const probeSerial = typeof open.mac === 'string' && open.mac !== '' ? open.mac : null;
-    const chip = deviceId === null ? null : deviceId.split(':')[0];
-    const output = adapterOutputFields(raw.adapterOutput ?? null);
-    if (request.expectedChip !== null
-      && (chip === null || normalizeChipName(chip) !== normalizeChipName(request.expectedChip))) {
-      return {
-        ok: false,
-        error: {
-          code: 'flash/chip-mismatch',
-          message: `Expected chip ${request.expectedChip} but probe reported ${chip ?? 'unknown'}`,
-          details: {
-            reason: 'chip-mismatch',
-            expectedChip: normalizeChipName(request.expectedChip),
-            observedChip: chip,
-            backend: FLASH_OPENOCD_BACKEND_ID,
-            transport: FLASH_OPENOCD_TRANSPORT,
-            action: 'probe',
-          },
-        },
-        backend: FLASH_OPENOCD_BACKEND_ID,
-        transport: FLASH_OPENOCD_TRANSPORT,
-        action: 'probe',
-        deviceId,
-        probeSerial,
-        chip,
-        toolVersion: open.toolVersion ?? null,
-        executed: true,
-        processesStarted: 1,
-        exitCode: 0,
-        verification: 'skipped',
-        device: 'online',
-        outcome: 'failed',
-        durationMs: now() - startedAt,
-        ...output,
-        retry: { auto: false },
-      };
-    }
-    const verification = 'skipped';
-    return {
+    const probeSerial = serialFromOpen(open);
+    const chip = chipFromOpen(open);
+    const body = {
       ok: true,
       action: 'probe',
-      backend: FLASH_OPENOCD_BACKEND_ID,
-      transport: FLASH_OPENOCD_TRANSPORT,
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
       deviceId,
       probeSerial,
       mac: probeSerial,
       chip,
       toolVersion: open.toolVersion ?? null,
       endpointLocator: open.endpointLocator ?? null,
-      target: open.target ?? null,
+      target: open.target ?? activeTarget,
+      targetType: open.targetType ?? null,
       targetState,
       cpu0Examined: open.cpu0Examined === true,
       dualCoreClaim: open.dualCoreClaim === true,
+      ...(open.dpidr ? { dpidr: open.dpidr } : {}),
+      ...(open.swdTransport ? { swdTransport: open.swdTransport } : {}),
       executed: true,
       processesStarted: 1,
       exitCode: 0,
-      verification,
+      verification: 'skipped',
       device: 'online',
-      outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification, device: 'online' }),
+      outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }),
       durationMs: now() - startedAt,
-      ...output,
+      ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
     };
+    return applyCleanup(body, cleanup);
   }
 
-  async function flashAction({ request, context, startedAt, redactionPaths, activeFileSystem }) {
-    const loaded = await loadAndValidateFirmware({ request, fileSystem: activeFileSystem });
+  async function flashAction({ request, context, startedAt, redactionPaths, activeFileSystem, binding }) {
+    const loaded = await loadAndValidateFirmware({ request, fileSystem: activeFileSystem, profileContext });
     if (!loaded.ok) {
-      return planFailure(loaded, 'flash');
+      return flashBackendNotExecuted(loaded.code, loaded.message, loaded.details, {
+        backend: backendId,
+        transport,
+        profile: requestedProfile,
+        action: 'flash',
+      });
     }
     const validated = loaded.value;
-    const plan = buildPlanDescriptor({ request, validated });
+    const plan = buildPlanDescriptor({ request, validated, profileContext });
     const fingerprint = validated.fingerprint;
     const sourceCheck = async () => {
       const fresh = await readFirmwareBytes(activeFileSystem, request.firmwarePath);
@@ -730,8 +1362,8 @@ export function createOpenOcdFlashBackend({
       return flashBackendNotExecuted(
         'flash/firmware-mismatch',
         'Authorized image changed before execution',
-        { reason: unchanged.reason, backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'flash' },
-        { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'flash', ...plan, plan, fingerprint },
+        { reason: unchanged.reason, backend: backendId, transport, action: 'flash' },
+        { backend: backendId, transport, action: 'flash', ...plan, plan, fingerprint },
       );
     }
 
@@ -746,116 +1378,225 @@ export function createOpenOcdFlashBackend({
       return flashBackendNotExecuted(
         'flash/firmware-mismatch',
         'Cannot materialize immutable firmware snapshot',
-        { reason: 'snapshot-failed', backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'flash' },
-        { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'flash', ...plan, plan, fingerprint },
+        { reason: 'snapshot-failed', backend: backendId, transport, action: 'flash' },
+        { backend: backendId, transport, action: 'flash', ...plan, plan, fingerprint },
       );
     }
     if (Array.isArray(redactionPaths)) redactionPaths.push(snapshotPath);
 
-    try {
-      const auth = await runAuthorized({
-        request,
-        context,
-        action: 'flash',
-        requestPayload: { checkImage: sourceCheck, plan },
-        launch: () => runAdapterSession({
-          request,
-          context,
-          run: async ({ adapter, openValue, operationId }) => {
-            const reply = await adapter.request({
-              operationId,
-              method: 'flash-program',
-              params: {
-                imagePath: snapshotPath,
-                offset: validated.offset,
-                verify: request.verify,
-                timeoutMs: request.timeoutMs,
-              },
-              signal: context.signal ?? null,
-              timeoutMs: request.timeoutMs,
-            });
-            return { ok: true, openValue, reply };
-          },
+    async function finishFlash(body, cleanup) {
+      let snapshotRemoved = false;
+      try {
+        await unlink(snapshotPath);
+        snapshotRemoved = true;
+      } catch {
+        snapshotRemoved = false;
+      }
+      const merged = cleanup === null || cleanup === undefined
+        ? cleanupSummaryOf(null, { noAdapter: true })
+        : { ...cleanup };
+      if (snapshotRemoved) {
+        merged.snapshotRemoved = true;
+      } else {
+        merged.ok = false;
+        merged.snapshotRemoved = false;
+        if (typeof merged.reason !== 'string' || merged.reason === '') merged.reason = 'snapshot-cleanup-failed';
+      }
+      return applyCleanup(body, merged);
+    }
+
+    const opened = newOpenedSession();
+    const openLaunch = async () => {
+      const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      opened.adapter = raw.adapter ?? null;
+      return raw;
+    };
+    const openAuth = await runAuthorized({
+      request,
+      context,
+      action: 'flash',
+      requestPayload: { plan, checkImage: sourceCheck },
+      launch: openLaunch,
+    });
+    if (openAuth.denied !== undefined) {
+      const body = { ...openAuth.denied, ...plan, plan, fingerprint };
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return finishFlash(
+          { ...body, processesStarted: 1, ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
+      }
+      return finishFlash(body, null);
+    }
+    const raw = openAuth.result ?? { ok: false, launchError: 'launch-unavailable' };
+    if (raw.ok !== true) {
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      const body = raw.preCommandFailure !== undefined
+        ? preCommandFailureBody({
+          failure: raw.preCommandFailure,
+          action: 'flash',
+          plan,
+          fingerprint,
+          openValue: raw.openValue ?? null,
+          adapterOutput: closed.output,
+        })
+        : launchFailureBody(raw, { action: 'flash', plan, fingerprint, adapterOutput: closed.output });
+      return finishFlash(body, cleanup);
+    }
+    const openValue = raw.openValue;
+    const operationId = raw.operationId;
+    if (cancellationRequested(context)) {
+      const closed = await closeOpened(opened);
+      return finishFlash(
+        cancelledPreSubmitBody({
+          action: 'flash',
+          plan,
+          fingerprint,
+          openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-during-open',
         }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    let committed = false;
+    const launchCommand = () => {
+      if (cancellationRequested(context)) {
+        return Promise.resolve({ kind: 'cancelled-pre-submit' });
+      }
+      committed = true;
+      return submitAdapterCommand({
+        adapter: opened.adapter,
+        operationId,
+        method: 'flash-program',
+        params: {
+          imagePath: snapshotPath,
+          offset: validated.offset,
+          verify: request.verify,
+          timeoutMs: request.timeoutMs,
+          targetSelected: true,
+        },
+        signal: context.signal ?? null,
+        timeoutMs: request.timeoutMs,
       });
-      if (auth.denied !== undefined) {
-        return { ...auth.denied, ...plan, plan, fingerprint };
-      }
-      const raw = auth.result ?? { ok: false, launchError: 'launch-unavailable' };
-      if (raw.ok !== true || raw.reply === undefined || raw.reply === null) {
-        if (raw.openReply !== undefined || raw.launchError !== undefined) {
-          return launchFailureBody(raw, { action: 'flash', plan, fingerprint });
-        }
-        return commandFailureBody({
-          reply: {
-            ok: false,
-            error: { code: 'device/outcome-unknown', message: 'OpenOCD flash 返回为空' },
-          },
+    };
+    const commitAuth = await runAuthorized({
+      request,
+      context,
+      action: 'flash',
+      requestPayload: { plan, checkImage: sourceCheck },
+      launch: launchCommand,
+    });
+    if (commitAuth.denied !== undefined) {
+      const closed = await closeOpened(opened);
+      return finishFlash(
+        { ...commitAuth.denied, processesStarted: 1, ...plan, plan, fingerprint, ...adapterOutputFields(closed.output) },
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const envelope = commitAuth.result ?? { kind: 'post-submit-exception', error: new Error('command launch missing') };
+    if (envelope.kind === 'cancelled-pre-submit' || (committed !== true && cancellationRequested(context))) {
+      const closed = await closeOpened(opened);
+      return finishFlash(
+        cancelledPreSubmitBody({
           action: 'flash',
           plan,
           fingerprint,
-          verification: request.verify === false ? 'skipped' : 'unknown',
-          output: adapterOutputFields(raw.adapterOutput ?? null),
-          deviceId: raw.openValue?.deviceId ?? null,
-          probeSerial: raw.openValue?.mac ?? null,
-        });
-      }
-      const reply = raw.reply;
-      const deviceId = raw.openValue?.deviceId ?? null;
-      const probeSerial = raw.openValue?.mac ?? null;
-      if (reply.ok !== true) {
-        const errorText = `${reply?.error?.message ?? ''} ${reply?.error?.details?.tclError ?? ''}`;
-        const verification = request.verify === false
-          ? 'skipped'
-          : (/verif/i.test(errorText) ? 'failed' : 'unknown');
-        return commandFailureBody({
-          reply,
+          openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-before-submit',
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    if (envelope.kind !== 'reply') {
+      const closed = await closeOpened(opened);
+      return finishFlash(
+        postSubmitExceptionBody({
           action: 'flash',
           plan,
           fingerprint,
-          verification,
-          output: adapterOutputFields(raw.adapterOutput ?? null),
-          deviceId,
-          probeSerial,
-        });
-      }
-      const replyText = typeof reply.value?.output === 'string' ? reply.value.output : '';
-      const verified = /verified OK/i.test(replyText) || /verification .*successful/i.test(replyText);
-      const verification = request.verify === false ? 'skipped' : (verified ? 'passed' : 'unknown');
-      const output = adapterOutputFields(raw.adapterOutput ?? null, { replyText });
-      return {
-        ok: true,
+          openValue,
+          adapterOutput: closed.output,
+          error: envelope.error,
+          verifyRequested: request.verify !== false,
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const reply = envelope.reply;
+    const closed = await closeOpened(opened);
+    const cleanup = cleanupSummaryOf(closed.closeReply);
+    const replyText = [
+      typeof reply?.value?.writeOutput === 'string' ? reply.value.writeOutput : '',
+      typeof reply?.value?.output === 'string' ? reply.value.output : '',
+    ].filter((part) => part !== '').join('\n');
+    if (reply === null || typeof reply !== 'object' || reply.ok !== true) {
+      const errorText = `${reply?.error?.message ?? ''} ${reply?.error?.details?.tclError ?? ''}`;
+      const phaseVerify = reply?.error?.details?.flashPhase === 'verify';
+      const explicitVerifyFailure = phaseVerify
+        || /\*\* Verify Failed \*\*|\bverify_image failed\b|\bverify failed\b|\bverification failed\b|mismatch in flash/i.test(errorText);
+      const verification = request.verify === false
+        ? 'skipped'
+        : (explicitVerifyFailure ? 'failed' : 'unknown');
+      const body = commandFailureBody({
+        reply: reply ?? {
+          ok: false,
+          error: { code: 'device/outcome-unknown', message: 'OpenOCD flash 返回为空' },
+        },
         action: 'flash',
-        backend: FLASH_OPENOCD_BACKEND_ID,
-        transport: FLASH_OPENOCD_TRANSPORT,
-        deviceId,
-        probeSerial,
-        ...plan,
         plan,
         fingerprint,
-        format: 'bin',
-        executed: true,
-        exitCode: 0,
         verification,
-        device: 'online',
-        processesStarted: 1,
-        outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification, device: 'online' }),
-        durationMs: now() - startedAt,
-        ...output,
-        retry: { auto: false },
-      };
-    } finally {
-      try { await unlink(snapshotPath); } catch { /* best effort cleanup */ }
+        adapterOutput: closed.output,
+        replyText,
+        deviceId: openValue?.deviceId ?? null,
+        probeSerial: serialFromOpen(openValue),
+      });
+      return finishFlash(body, cleanup);
     }
+    const verification = verificationFromLogs({
+      request,
+      validated,
+      adapterOutput: closed.output,
+      replyValue: reply.value,
+    });
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    const body = {
+      ok: true,
+      action: 'flash',
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
+      ...plan,
+      plan,
+      fingerprint,
+      format: 'bin',
+      executed: true,
+      exitCode: 0,
+      verification,
+      device: 'online',
+      processesStarted: 1,
+      outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification, device: 'online' }),
+      durationMs: now() - startedAt,
+      ...adapterOutputFields(closed.output, { replyText }),
+      retry: { auto: false },
+    };
+    return finishFlash(body, cleanup);
   }
 
-  async function eraseAction({ request, context, startedAt }) {
+  async function eraseAction({ request, context, startedAt, binding }) {
     if (request.offset === null || request.size === null) {
       return flashBackendNotExecuted(
         'flash/invalid-plan',
         'erase requires explicit offset and size',
-        { reason: 'erase-range-required', backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
-        { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
+        { reason: 'erase-range-required', backend: backendId, transport, action: 'erase' },
+        { backend: backendId, transport, profile: requestedProfile, action: 'erase' },
       );
     }
     const offsetValue = parseOffsetValue(request.offset);
@@ -863,19 +1604,20 @@ export function createOpenOcdFlashBackend({
       return flashBackendNotExecuted(
         'flash/invalid-plan',
         `Erase range ${request.offset} + ${request.size} bytes is outside the 32-bit address space`,
-        { reason: 'erase-range-invalid', backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
-        { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
+        { reason: 'erase-range-invalid', backend: backendId, transport, action: 'erase' },
+        { backend: backendId, transport, profile: requestedProfile, action: 'erase' },
       );
     }
-    if (request.expectedChip !== null) {
-      if (!isSupportedEsp32Chip(request.expectedChip)) {
-        return flashBackendNotExecuted(
-          'flash/unsupported',
-          `Unsupported chip ${request.expectedChip}; only ESP32 series are supported`,
-          { reason: 'chip-unsupported', backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
-          { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
-        );
-      }
+    const chipCheck = validateProfileChip({ request, profileContext });
+    if (!chipCheck.ok) {
+      return flashBackendNotExecuted(
+        chipCheck.code,
+        chipCheck.message,
+        { ...(chipCheck.details ?? {}), backend: backendId, transport, action: 'erase' },
+        { backend: backendId, transport, profile: requestedProfile, action: 'erase' },
+      );
+    }
+    if (!isSwd && request.expectedChip !== null) {
       const chipLimit = ESP32_FLASH_LIMITS[normalizeChipName(request.expectedChip)];
       if (chipLimit !== undefined && offsetValue + request.size > chipLimit) {
         return flashBackendNotExecuted(
@@ -886,85 +1628,169 @@ export function createOpenOcdFlashBackend({
             offset: request.offset,
             size: request.size,
             flashSizeBytes: chipLimit,
-            backend: FLASH_OPENOCD_BACKEND_ID,
-            transport: FLASH_OPENOCD_TRANSPORT,
+            backend: backendId,
+            transport,
             action: 'erase',
           },
-          { backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action: 'erase' },
+          { backend: backendId, transport, profile: requestedProfile, action: 'erase' },
         );
       }
     }
     const plan = {
-      backend: FLASH_OPENOCD_BACKEND_ID,
-      transport: FLASH_OPENOCD_TRANSPORT,
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
       offset: request.offset,
       size: request.size,
       chip: request.expectedChip === null ? null : normalizeChipName(request.expectedChip),
       expectedChip: request.expectedChip,
     };
-    const auth = await runAuthorized({
+    const opened = newOpenedSession();
+    const openLaunch = async () => {
+      const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      opened.adapter = raw.adapter ?? null;
+      return raw;
+    };
+    const openAuth = await runAuthorized({
       request,
       context,
       action: 'erase',
       requestPayload: { plan },
-      launch: () => runAdapterSession({
-        request,
-        context,
-        run: async ({ adapter, openValue, operationId }) => {
-          const reply = await adapter.request({
-            operationId,
-            method: 'flash-erase',
-            params: {
-              offset: request.offset,
-              size: request.size,
-              timeoutMs: request.timeoutMs,
-            },
-            signal: context.signal ?? null,
-            timeoutMs: request.timeoutMs,
-          });
-          return { ok: true, openValue, reply };
-        },
-      }),
+      launch: openLaunch,
     });
-    if (auth.denied !== undefined) return { ...auth.denied, plan };
-    const raw = auth.result ?? { ok: false, launchError: 'launch-unavailable' };
-    if (raw.ok !== true || raw.reply === undefined || raw.reply === null) {
-      if (raw.openReply !== undefined || raw.launchError !== undefined) {
-        return launchFailureBody(raw, { action: 'erase', plan });
+    if (openAuth.denied !== undefined) {
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return applyCleanup(
+          { ...openAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
       }
-      return commandFailureBody({
-        reply: { ok: false, error: { code: 'device/outcome-unknown', message: 'OpenOCD erase 返回为空' } },
-        action: 'erase',
-        plan,
-        verification: 'skipped',
-        output: adapterOutputFields(raw.adapterOutput ?? null),
-        deviceId: raw.openValue?.deviceId ?? null,
-        probeSerial: raw.openValue?.mac ?? null,
-      });
+      return { ...openAuth.denied, plan };
     }
-    const reply = raw.reply;
-    const deviceId = raw.openValue?.deviceId ?? null;
-    const probeSerial = raw.openValue?.mac ?? null;
-    if (reply.ok !== true) {
-      return commandFailureBody({
-        reply,
+    const raw = openAuth.result ?? { ok: false, launchError: 'launch-unavailable' };
+    if (raw.ok !== true) {
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      const body = raw.preCommandFailure !== undefined
+        ? preCommandFailureBody({
+          failure: raw.preCommandFailure,
+          action: 'erase',
+          plan,
+          openValue: raw.openValue ?? null,
+          adapterOutput: closed.output,
+        })
+        : launchFailureBody(raw, { action: 'erase', plan, adapterOutput: closed.output });
+      return applyCleanup(body, cleanup);
+    }
+    const openValue = raw.openValue;
+    const operationId = raw.operationId;
+    if (cancellationRequested(context)) {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        cancelledPreSubmitBody({
+          action: 'erase',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-during-open',
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const launchErase = () => {
+      if (cancellationRequested(context)) {
+        return Promise.resolve({ kind: 'cancelled-pre-submit' });
+      }
+      return submitAdapterCommand({
+        adapter: opened.adapter,
+        operationId,
+        method: 'flash-erase',
+        params: {
+          offset: request.offset,
+          size: request.size,
+          timeoutMs: request.timeoutMs,
+          targetSelected: true,
+        },
+        signal: context.signal ?? null,
+        timeoutMs: request.timeoutMs,
+      });
+    };
+    const commitAuth = await runAuthorized({
+      request,
+      context,
+      action: 'erase',
+      requestPayload: { plan },
+      launch: launchErase,
+    });
+    if (commitAuth.denied !== undefined) {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        { ...commitAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const envelope = commitAuth.result ?? { kind: 'post-submit-exception', error: new Error('command launch missing') };
+    if (envelope.kind === 'cancelled-pre-submit') {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        cancelledPreSubmitBody({
+          action: 'erase',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-before-submit',
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    if (envelope.kind !== 'reply') {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        postSubmitExceptionBody({
+          action: 'erase',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          error: envelope.error,
+          verifyRequested: false,
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const reply = envelope.reply;
+    const closed = await closeOpened(opened);
+    const cleanup = cleanupSummaryOf(closed.closeReply);
+    const replyText = [
+      typeof reply?.value?.writeOutput === 'string' ? reply.value.writeOutput : '',
+      typeof reply?.value?.output === 'string' ? reply.value.output : '',
+    ].filter((part) => part !== '').join('\n');
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    if (reply === null || typeof reply !== 'object' || reply.ok !== true) {
+      const body = commandFailureBody({
+        reply: reply ?? {
+          ok: false,
+          error: { code: 'device/outcome-unknown', message: 'OpenOCD erase 返回为空' },
+        },
         action: 'erase',
         plan,
         verification: 'skipped',
-        output: adapterOutputFields(raw.adapterOutput ?? null),
+        adapterOutput: closed.output,
+        replyText,
         deviceId,
         probeSerial,
       });
+      return applyCleanup(body, cleanup);
     }
-    const replyText = typeof reply.value?.output === 'string' ? reply.value.output : '';
-    const output = adapterOutputFields(raw.adapterOutput ?? null, { replyText });
-    return {
+    const body = {
       ok: true,
       action: 'erase',
-      backend: FLASH_OPENOCD_BACKEND_ID,
-      transport: FLASH_OPENOCD_TRANSPORT,
-      deviceId,
-      probeSerial,
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
       ...plan,
       plan,
       executed: true,
@@ -974,74 +1800,160 @@ export function createOpenOcdFlashBackend({
       processesStarted: 1,
       outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }),
       durationMs: now() - startedAt,
-      ...output,
+      ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
     };
+    return applyCleanup(body, cleanup);
   }
 
-  async function resetAction({ request, context, startedAt }) {
+  async function resetAction({ request, context, startedAt, binding }) {
     const plan = {
-      backend: FLASH_OPENOCD_BACKEND_ID,
-      transport: FLASH_OPENOCD_TRANSPORT,
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
       resetType: request.resetType,
     };
-    const auth = await runAuthorized({
+    const opened = newOpenedSession();
+    const openLaunch = async () => {
+      const raw = await openAndPrepare({ request, context, bindingSerial: binding.serial });
+      opened.adapter = raw.adapter ?? null;
+      return raw;
+    };
+    const openAuth = await runAuthorized({
       request,
       context,
       action: 'reset',
       requestPayload: { plan },
-      launch: () => runAdapterSession({
-        request,
-        context,
-        run: async ({ adapter, openValue, operationId }) => {
-          const reply = await adapter.request({
-            operationId,
-            method: 'reset',
-            params: { resetType: request.resetType },
-            signal: context.signal ?? null,
-            timeoutMs: request.timeoutMs,
-          });
-          return { ok: true, openValue, reply };
-        },
-      }),
+      launch: openLaunch,
     });
-    if (auth.denied !== undefined) return { ...auth.denied, plan };
-    const raw = auth.result ?? { ok: false, launchError: 'launch-unavailable' };
-    if (raw.ok !== true || raw.reply === undefined || raw.reply === null) {
-      if (raw.openReply !== undefined || raw.launchError !== undefined) {
-        return launchFailureBody(raw, { action: 'reset', plan });
+    if (openAuth.denied !== undefined) {
+      if (opened.adapter !== null) {
+        const closed = await closeOpened(opened);
+        return applyCleanup(
+          { ...openAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+          cleanupSummaryOf(closed.closeReply),
+        );
       }
-      return commandFailureBody({
-        reply: { ok: false, error: { code: 'device/outcome-unknown', message: 'OpenOCD reset 返回为空' } },
-        action: 'reset',
-        plan,
-        verification: 'skipped',
-        output: adapterOutputFields(raw.adapterOutput ?? null),
-        deviceId: raw.openValue?.deviceId ?? null,
-        probeSerial: raw.openValue?.mac ?? null,
-      });
+      return { ...openAuth.denied, plan };
     }
-    const reply = raw.reply;
-    const deviceId = raw.openValue?.deviceId ?? null;
-    const probeSerial = raw.openValue?.mac ?? null;
-    if (reply.ok !== true) {
-      return commandFailureBody({
-        reply,
+    const raw = openAuth.result ?? { ok: false, launchError: 'launch-unavailable' };
+    if (raw.ok !== true) {
+      const closed = await closeOpened(opened);
+      const cleanup = cleanupSummaryOf(closed.closeReply);
+      const body = raw.preCommandFailure !== undefined
+        ? preCommandFailureBody({
+          failure: raw.preCommandFailure,
+          action: 'reset',
+          plan,
+          openValue: raw.openValue ?? null,
+          adapterOutput: closed.output,
+        })
+        : launchFailureBody(raw, { action: 'reset', plan, adapterOutput: closed.output });
+      return applyCleanup(body, cleanup);
+    }
+    const openValue = raw.openValue;
+    const operationId = raw.operationId;
+    if (cancellationRequested(context)) {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        cancelledPreSubmitBody({
+          action: 'reset',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-during-open',
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const launchReset = () => {
+      if (cancellationRequested(context)) {
+        return Promise.resolve({ kind: 'cancelled-pre-submit' });
+      }
+      return submitAdapterCommand({
+        adapter: opened.adapter,
+        operationId,
+        method: 'reset',
+        params: { resetType: request.resetType, targetSelected: true },
+        signal: context.signal ?? null,
+        timeoutMs: request.timeoutMs,
+      });
+    };
+    const commitAuth = await runAuthorized({
+      request,
+      context,
+      action: 'reset',
+      requestPayload: { plan },
+      launch: launchReset,
+    });
+    if (commitAuth.denied !== undefined) {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        { ...commitAuth.denied, processesStarted: 1, plan, ...adapterOutputFields(closed.output) },
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const envelope = commitAuth.result ?? { kind: 'post-submit-exception', error: new Error('command launch missing') };
+    if (envelope.kind === 'cancelled-pre-submit') {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        cancelledPreSubmitBody({
+          action: 'reset',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          reason: 'cancelled-before-submit',
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    if (envelope.kind !== 'reply') {
+      const closed = await closeOpened(opened);
+      return applyCleanup(
+        postSubmitExceptionBody({
+          action: 'reset',
+          plan,
+          openValue,
+          adapterOutput: closed.output,
+          error: envelope.error,
+          verifyRequested: false,
+        }),
+        cleanupSummaryOf(closed.closeReply),
+      );
+    }
+    const reply = envelope.reply;
+    const closed = await closeOpened(opened);
+    const cleanup = cleanupSummaryOf(closed.closeReply);
+    const replyText = [
+      typeof reply?.value?.writeOutput === 'string' ? reply.value.writeOutput : '',
+      typeof reply?.value?.output === 'string' ? reply.value.output : '',
+    ].filter((part) => part !== '').join('\n');
+    const deviceId = typeof openValue?.deviceId === 'string' && openValue.deviceId !== '' ? openValue.deviceId : null;
+    const probeSerial = serialFromOpen(openValue);
+    if (reply === null || typeof reply !== 'object' || reply.ok !== true) {
+      const body = commandFailureBody({
+        reply: reply ?? {
+          ok: false,
+          error: { code: 'device/outcome-unknown', message: 'OpenOCD reset 返回为空' },
+        },
         action: 'reset',
         plan,
         verification: 'skipped',
-        output: adapterOutputFields(raw.adapterOutput ?? null),
+        adapterOutput: closed.output,
+        replyText,
         deviceId,
         probeSerial,
       });
+      return applyCleanup(body, cleanup);
     }
-    return {
+    const body = {
       ok: true,
       action: 'reset',
-      backend: FLASH_OPENOCD_BACKEND_ID,
-      transport: FLASH_OPENOCD_TRANSPORT,
-      deviceId,
-      probeSerial,
+      backend: backendId,
+      transport,
+      profile: requestedProfile,
+      ...(deviceId === null ? {} : { deviceId }),
+      ...(probeSerial === null ? {} : { probeSerial }),
       ...plan,
       plan,
       state: reply.value?.state ?? 'unknown',
@@ -1053,57 +1965,61 @@ export function createOpenOcdFlashBackend({
       processesStarted: 1,
       outcome: flashBackendOutcomeOf({ executed: true, exitCode: 0, verification: 'skipped', device: 'online' }),
       durationMs: now() - startedAt,
-      ...adapterOutputFields(raw.adapterOutput ?? null),
+      ...adapterOutputFields(closed.output, { replyText }),
       retry: { auto: false },
     };
+    return applyCleanup(body, cleanup);
   }
 
   async function execute(rawRequest = {}, context = {}) {
     const rawAction = typeof rawRequest?.action === 'string' ? rawRequest.action : null;
-    const finish = (result, action) => {
-      const normalized = normalizeFlashBackendResult(result, {
-        backend: FLASH_OPENOCD_BACKEND_ID,
-        transport: FLASH_OPENOCD_TRANSPORT,
-        action,
-      });
-      const bounded = boundFlashBackendOutput(normalized, outputLimitChars);
-      return redactPathsDeep(bounded, redactionPaths);
-    };
     const redactionPaths = [];
     const normalized = normalizeFlashBackendRequest(rawRequest);
     if (!normalized.ok) {
-      return finish(flashBackendNotExecuted('flash/invalid-plan', normalized.message), rawAction);
+      return finishResult(flashBackendNotExecuted('flash/invalid-plan', normalized.message), rawAction, redactionPaths);
     }
     const request = normalized.value;
     if (request.firmwarePath !== null) redactionPaths.push(request.firmwarePath);
-    if (request.backend !== null && request.backend !== FLASH_OPENOCD_BACKEND_ID) {
-      return finish(flashBackendNotExecuted(
+    if (request.backend !== null && request.backend !== backendId) {
+      return finishResult(flashBackendNotExecuted(
         'flash/invalid-plan',
-        `OpenOCD backend cannot execute request for backend ${request.backend}`,
-        { reason: 'backend-mismatch', backend: request.backend, expectedBackend: FLASH_OPENOCD_BACKEND_ID },
-      ), request.action);
+        `OpenOCD backend ${backendId} cannot execute request for backend ${request.backend}`,
+        { reason: 'backend-mismatch', backend: request.backend, expectedBackend: backendId },
+      ), request.action, redactionPaths);
     }
-    if (request.transport !== null && request.transport !== FLASH_OPENOCD_TRANSPORT) {
-      return finish(flashBackendNotExecuted(
+    if (request.transport !== null && request.transport !== transport) {
+      return finishResult(flashBackendNotExecuted(
         'flash/invalid-plan',
-        `OpenOCD backend uses transport ${FLASH_OPENOCD_TRANSPORT}, not ${request.transport}`,
-        { reason: 'transport-mismatch', transport: request.transport, expectedTransport: FLASH_OPENOCD_TRANSPORT },
-      ), request.action);
+        `OpenOCD backend ${backendId} uses transport ${transport}, not ${request.transport}`,
+        { reason: 'transport-mismatch', transport: request.transport, expectedTransport: transport },
+      ), request.action, redactionPaths);
     }
     if (request.action === 'history') {
-      return finish(flashBackendNotExecuted(
+      return finishResult(flashBackendNotExecuted(
         'flash/unsupported',
         'OpenOCD backend does not handle history; use the flash capability record store',
-        { reason: 'action-unsupported', action: 'history', backend: FLASH_OPENOCD_BACKEND_ID },
-      ), request.action);
+        { reason: 'action-unsupported', action: 'history', backend: backendId },
+      ), request.action, redactionPaths);
     }
     const action = request.dryRun === true ? 'plan' : request.action;
     if (action !== 'plan' && request.format === 'elf') {
-      return finish(flashBackendNotExecuted(
+      return finishResult(flashBackendNotExecuted(
         'flash/unsupported',
-        'OpenOCD/SWD 后端仅支持 BIN 固件；ELF 需要先转换或使用 esptool 后端',
-        { reason: 'format-unsupported', format: 'elf', backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action },
-      ), action);
+        'OpenOCD 后端仅支持 BIN 固件；ELF 需要先转换或使用 esptool 后端',
+        { reason: 'format-unsupported', format: 'elf', backend: backendId, transport, action },
+      ), action, redactionPaths);
+    }
+    let binding = null;
+    if (action !== 'plan') {
+      binding = resolveBinding(request);
+      if (!binding.ok) {
+        return finishResult(flashBackendNotExecuted(
+          binding.code,
+          binding.message,
+          binding.details,
+          { backend: backendId, transport, profile: requestedProfile, action },
+        ), action, redactionPaths);
+      }
     }
     const startedAt = now();
     const activeFileSystem = context.fileSystem ?? resolvedFileSystem;
@@ -1112,33 +2028,34 @@ export function createOpenOcdFlashBackend({
       if (action === 'plan') {
         result = await planAction({ request, action, activeFileSystem });
       } else if (action === 'probe') {
-        result = await probeAction({ request, context, startedAt });
+        result = await probeAction({ request, context, startedAt, binding });
       } else if (action === 'flash') {
-        result = await flashAction({ request, context, startedAt, redactionPaths, activeFileSystem });
+        result = await flashAction({ request, context, startedAt, redactionPaths, activeFileSystem, binding });
       } else if (action === 'erase') {
-        result = await eraseAction({ request, context, startedAt });
+        result = await eraseAction({ request, context, startedAt, binding });
       } else if (action === 'reset') {
-        result = await resetAction({ request, context, startedAt });
+        result = await resetAction({ request, context, startedAt, binding });
       } else {
         result = flashBackendNotExecuted(
           'flash/unsupported',
           `OpenOCD backend does not support action ${String(action)}`,
-          { reason: 'action-unsupported', action, backend: FLASH_OPENOCD_BACKEND_ID },
+          { reason: 'action-unsupported', action, backend: backendId },
         );
       }
     } catch (error) {
       result = flashBackendNotExecuted(
         'flash/write-failed',
         error instanceof Error ? error.message : String(error),
-        { reason: 'backend-threw', backend: FLASH_OPENOCD_BACKEND_ID, transport: FLASH_OPENOCD_TRANSPORT, action },
+        { reason: 'backend-threw', backend: backendId, transport, action },
       );
     }
-    return finish(result, action);
+    return finishResult(result, action, redactionPaths);
   }
 
   return Object.freeze({
-    id: FLASH_OPENOCD_BACKEND_ID,
-    transport: FLASH_OPENOCD_TRANSPORT,
+    id: backendId,
+    transport,
+    profile: requestedProfile,
     capabilities,
     execute,
   });
