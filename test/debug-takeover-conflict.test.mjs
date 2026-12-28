@@ -1377,6 +1377,160 @@ test('PR-1b P1-2 回归：启用 SshCommandGuard 时，ssh.exec 外部复核与�
   assert.ok(blockedAudits.length >= 1, '被接管拦截的 ssh.exec 必须记录 blocked 审计');
 });
 
+async function debugObservationOf(h, sessionId) {
+  const listed = await h.agentCall('sessions.list');
+  assert.equal(listed.ok, true, JSON.stringify(listed));
+  return listed.value.debugSessions.find((entry) => entry.sessionId === sessionId) ?? null;
+}
+
+test('item 253 静稳可观测（串口）：接管时首笔在途不得显示已静稳，结算后转静稳，拦截与多板隔离保持', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-ser-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 异板首笔同样在途：只影响异板自身，不得混入 Board A 的接管静稳判断。
+  const bStarted = Promise.withResolvers();
+  const bRelease = Promise.withResolvers();
+  serialB.transport.writeHook = async (text) => {
+    if (text === 'b-one\n') {
+      bStarted.resolve();
+      await bRelease.promise;
+    }
+  };
+  const bPending = h.agentCall('serial.write', { devSessionId: serialB.session.id, data: 'b-one\n' });
+  await bStarted.promise;
+
+  // Board A 首笔进入 transport.write 挂起（已接受未结算）。
+  const aStarted = Promise.withResolvers();
+  const aRelease = Promise.withResolvers();
+  serialA.transport.writeHook = async (text) => {
+    if (text === 'a-one\n') {
+      aStarted.resolve();
+      await aRelease.promise;
+    }
+  };
+  const aPending = h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'a-one\n' });
+  await aStarted.promise;
+
+  // 接管时已有首笔操作在途：接管成功，但观测必须如实暴露待完成操作，不得显示静稳。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-ser-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  assert.equal(acquired.value.observation.takeover.acceptedOperations.state, 'pending');
+  assert.equal(acquired.value.takeover.acceptedOperations.state, 'pending');
+  assert.equal(acquired.value.observation.takeover.settled, false);
+
+  const observedDuring = await debugObservationOf(h, dbgA.sessionId);
+  assert.ok(observedDuring !== null);
+  assert.equal(observedDuring.takeover.active, true);
+  assert.equal(observedDuring.takeover.settled, false);
+  assert.equal(observedDuring.takeover.acceptedOperations.state, 'pending');
+  assert.equal(observedDuring.takeover.acceptedOperations.settled, false);
+  assert.equal(observedDuring.takeover.acceptedOperations.pending, 1, '只计 Board A 本板在途，不混入 Board B');
+  assert.equal(observedDuring.takeover.acceptedOperations.unsettled.length, 1);
+  assert.equal(observedDuring.takeover.acceptedOperations.unsettled[0].kind, 'serial.write');
+  assert.equal(observedDuring.takeover.acceptedOperations.source, 'host-accepted-operation-ledger');
+  assert.ok(Number.isFinite(observedDuring.takeover.acceptedOperations.observedAt));
+  assert.equal(observedDuring.takeover.acceptedOperations.observedAt > 0, true);
+
+  // 同一接管不放行新的冲突写入（零发送）；异板写入不受影响。
+  const blocked = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'a-blocked\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+  assert.equal(blocked.error.details.reason, 'session-taken-over');
+  assert.equal(serialA.transport.writes.includes('a-blocked\n'), false, '接管期间新的冲突写入不得发送');
+  assert.equal(serialA.transport.writes.includes('a-one\n'), true, '已提交的首笔操作保留自然完成，不强制取消');
+
+  // 首笔正常结算后转为静稳（全部结算且有新鲜可核验证据）。
+  aRelease.resolve();
+  const aResult = await aPending;
+  assert.equal(aResult.ok, true, JSON.stringify(aResult));
+  const observedSettled = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedSettled.takeover.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedSettled.takeover.acceptedOperations.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.pending, 0);
+  assert.deepEqual(observedSettled.takeover.acceptedOperations.unsettled, []);
+  assert.equal(observedSettled.takeover.acceptedOperations.source, 'host-accepted-operation-ledger');
+  assert.ok(Number.isFinite(observedSettled.takeover.acceptedOperations.observedAt));
+  assert.equal(observedSettled.stale, false);
+  assert.equal(observedSettled.link.state, 'online');
+
+  // Board B 的在途操作仍不受 Board A 接管/静稳影响，且自然完成。
+  assert.equal(serialB.transport.writes.includes('b-one\n'), true);
+  bRelease.resolve();
+  const bResult = await bPending;
+  assert.equal(bResult.ok, true, JSON.stringify(bResult));
+
+  // 观测陈旧时即使台账无待办也不得报静稳。
+  h.clock.value += 6_000;
+  const observedStale = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedStale.stale, true);
+  assert.equal(observedStale.takeover.acceptedOperations.state, 'unknown');
+  assert.equal(observedStale.takeover.acceptedOperations.settled, null);
+  assert.notEqual(observedStale.takeover.settled, true);
+
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'i253-ser-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+});
+
+test('item 253 静稳可观测（SSH）：首笔 SSH 写在途不得显示已静稳，结算后转静稳且新写入仍被拦截', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'i253-ssh-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const firstStarted = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const origWrite = sshA.transport.write.bind(sshA.transport);
+  sshA.transport.write = async (data) => {
+    const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+    if (text === 'ssh-one\n') {
+      firstStarted.resolve();
+      await releaseFirst.promise;
+    }
+    return origWrite(data);
+  };
+
+  const firstPending = h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-one\n' });
+  await firstStarted.promise;
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'i253-ssh-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const observedDuring = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedDuring.takeover.settled, false);
+  assert.equal(observedDuring.takeover.acceptedOperations.state, 'pending');
+  assert.equal(observedDuring.takeover.acceptedOperations.pending, 1);
+  assert.equal(observedDuring.takeover.acceptedOperations.unsettled[0].kind, 'ssh.write');
+
+  // 同一接管不放行新的冲突 SSH 写入。
+  const blocked = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-blocked\n' });
+  assert.equal(blocked.ok, false, JSON.stringify(blocked));
+  assert.equal(blocked.error.code, 'device/busy');
+  assert.equal(blocked.error.details.reason, 'session-taken-over');
+
+  releaseFirst.resolve();
+  const firstResult = await firstPending;
+  assert.equal(firstResult.ok, true, JSON.stringify(firstResult));
+  const sentText = sshA.transport.writes.map((chunk) => Buffer.from(chunk).toString('utf8')).join('');
+  assert.equal(sentText.includes('ssh-one\n'), true);
+  assert.equal(sentText.includes('ssh-blocked'), false);
+
+  const observedSettled = await debugObservationOf(h, dbgA.sessionId);
+  assert.equal(observedSettled.takeover.settled, true);
+  assert.equal(observedSettled.takeover.acceptedOperations.state, 'settled');
+  assert.equal(observedSettled.takeover.acceptedOperations.pending, 0);
+  assert.deepEqual(observedSettled.takeover.acceptedOperations.unsettled, []);
+});
+
 test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {
   const { dispatcher } = actionHarness();
   assert.deepEqual(dispatcher.shellActions(), [

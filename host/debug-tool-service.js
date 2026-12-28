@@ -452,6 +452,12 @@ export function createDebugToolService({
   const plans = new Map();
   const experiments = new Map();
   const requestCache = new Map();
+  // item 253：接管相关只读状态里的已接受未结算操作台账（仅内存，不取消在途操作）。
+  // 操作在进入串口/SSH/烧录执行路径前登记，Promise 落定（成功或失败）后销账；
+  // 观测时按与冲突面相同的物理/会话键归属到对应设备，不把单板在途误算到另一块板。
+  const ACCEPTED_OPERATION_SOURCE = 'host-accepted-operation-ledger';
+  const acceptedOperations = new Map();
+  let acceptedOperationSequence = 0;
   // PR-1（item 243）：已交还交接摘要按 handoffId 去重；仅进程内有界保存。
   const handoffArchive = new Map();
   const discoveredProbeIdentities = new Map();
@@ -2229,6 +2235,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       cpuStale: current.cpu?.stale === true,
       generation: current.generation,
       takeover: current.takeover?.active === true ? current.takeover.generation : null,
+      takeoverSettled: current.takeover?.settled ?? null,
+      takeoverPendingOperations: current.takeover?.acceptedOperations?.pending ?? null,
     });
   }
 
@@ -6846,15 +6854,18 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       }
       return null;
     };
-    const takeoverEnvelope = (value, observation = null) => ({
-      ...value,
-      sessionId: record.session.sessionId,
-      generation: record.generation,
-      takeover: takeoverObservationOf(record),
-      observation: observation ?? debugSessionObservationOf(record),
-      source: 'real',
-      simulated: false,
-    });
+    const takeoverEnvelope = (value, observation = null) => {
+      const currentObservation = observation ?? debugSessionObservationOf(record);
+      return {
+        ...value,
+        sessionId: record.session.sessionId,
+        generation: record.generation,
+        takeover: currentObservation.takeover,
+        observation: currentObservation,
+        source: 'real',
+        simulated: false,
+      };
+    };
     /**
      * 接管期临时断点统一分配入口：breakpoint_temp_set 与 run_to_breakpoint 共用，
      * 保证同地址去重、原有断点保护、数量上限、适配器下发与台账登记口径一致。
@@ -9820,10 +9831,130 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return takeover;
   }
 
+  /**
+   * item 253：登记一笔已接受、尚未结算的设备操作（串口/SSH 写入与烧录等）。
+   * 返回幂等的销账函数；调用方必须在 Promise finally 中调用，成功或失败都算结算。
+   * 只做可观测记账，不取消、不阻塞、不改变既有自然完成语义。
+   */
+  function trackAcceptedOperation(target = {}, meta = {}) {
+    try {
+      const raw = isPlainObject(target) ? target : {};
+      const keys = takeoverKeysOfTarget(raw);
+      if (keys.physical.size === 0 && keys.sessionIds.size === 0) return () => {};
+      const id = ++acceptedOperationSequence;
+      const projectKey = textOf(raw.projectKey)
+        ?? (raw.scope?.level === 'project' ? textOf(raw.scope.projectKey) : null);
+      acceptedOperations.set(id, {
+        id,
+        kind: textOf(meta.kind) ?? textOf(meta.action) ?? 'operation',
+        action: textOf(meta.action) ?? null,
+        projectKey,
+        sessionId: textOf(meta.sessionId) ?? textOf(raw.sessionId) ?? textOf(raw.devSessionId) ?? null,
+        startedAt: Number.isFinite(meta.startedAt) ? meta.startedAt : now(),
+        physical: keys.physical,
+        sessionIds: keys.sessionIds,
+      });
+      let settled = false;
+      return () => {
+        if (settled) return;
+        settled = true;
+        acceptedOperations.delete(id);
+      };
+    } catch {
+      // 记账失败不能反噬业务动作；此时观测会按 ledger-read-failed 报 unknown，不冒充静稳。
+      return () => {};
+    }
+  }
+
+  function takeoverEvidenceFreshnessOf(record) {
+    if (record?.session?.state !== 'open') return { fresh: false, reason: 'session-not-open' };
+    if (record.link?.state === 'offline') return { fresh: false, reason: 'link-offline' };
+    const observedAt = Number.isFinite(record.observedAt) ? record.observedAt : record.openedAt;
+    if (!Number.isFinite(observedAt)) return { fresh: false, reason: 'observation-missing' };
+    if (now() - observedAt > 5_000) return { fresh: false, reason: 'observation-stale' };
+    return { fresh: true, reason: null };
+  }
+
+  /** 当前设备冲突面仍未结算的已接受操作（只读、按项目/物理键归属）。 */
+  function acceptedOperationsObservationOf(record, freshness, observedAt) {
+    let unsettled = [];
+    try {
+      const recordPhysical = takeoverPhysicalKeysOfRecord(record);
+      const recordSessions = takeoverSessionKeysOfRecord(record);
+      for (const operation of acceptedOperations.values()) {
+        let matched = false;
+        if (operation.projectKey === null || operation.projectKey === record.projectKey) {
+          for (const id of operation.sessionIds) {
+            if (recordSessions.has(id)) { matched = true; break; }
+          }
+        }
+        if (!matched && operation.physical.size > 0) {
+          for (const key of operation.physical) {
+            if (recordPhysical.has(key)) { matched = true; break; }
+          }
+        }
+        if (!matched) continue;
+        unsettled.push(Object.freeze({
+          kind: operation.kind,
+          action: operation.action,
+          sessionId: operation.sessionId,
+          startedAt: Number.isFinite(operation.startedAt) ? operation.startedAt : null,
+        }));
+      }
+    } catch {
+      return Object.freeze({
+        state: 'unknown',
+        settled: null,
+        pending: null,
+        unsettled: Object.freeze([]),
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: 'ledger-read-failed',
+      });
+    }
+    const pending = unsettled.length;
+    if (pending > 0) {
+      return Object.freeze({
+        state: 'pending',
+        settled: false,
+        pending,
+        unsettled: Object.freeze(unsettled),
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: null,
+      });
+    }
+    if (freshness.fresh === true && observedAt !== null) {
+      return Object.freeze({
+        state: 'settled',
+        settled: true,
+        pending: 0,
+        unsettled: Object.freeze([]),
+        observedAt,
+        source: ACCEPTED_OPERATION_SOURCE,
+        reason: null,
+      });
+    }
+    return Object.freeze({
+      state: 'unknown',
+      settled: null,
+      pending: 0,
+      unsettled: Object.freeze([]),
+      observedAt,
+      source: ACCEPTED_OPERATION_SOURCE,
+      reason: freshness.reason ?? 'evidence-unverified',
+    });
+  }
+
   /** 观测/事件投影中的接管摘要（不含进程内私有字段）。 */
-  function takeoverObservationOf(record) {
+  function takeoverObservationOf(record, { fresh = undefined, reason = undefined } = {}) {
     const takeover = activeTakeoverOf(record);
     if (takeover === null) return null;
+    const freshness = fresh === undefined
+      ? takeoverEvidenceFreshnessOf(record)
+      : { fresh: fresh === true, reason: reason ?? null };
+    const observedAt = Number.isFinite(now()) ? now() : null;
+    const operations = acceptedOperationsObservationOf(record, freshness, observedAt);
     return Object.freeze({
       active: true,
       actor: 'human',
@@ -9840,6 +9971,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           : null,
       },
       acquiredAt: Number.isFinite(takeover.acquiredAt) ? takeover.acquiredAt : null,
+      settled: operations.settled,
+      acceptedOperations: operations,
     });
   }
 
@@ -9877,6 +10010,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         : (Number.isFinite(observedAt) ? observedAt : null),
     });
     const stale = offline || (Number.isFinite(observedAt) && now() - observedAt > 5_000);
+    const observationAgeStale = Number.isFinite(observedAt) && now() - observedAt > 5_000;
+    const takeoverEvidenceReason = offline
+      ? 'link-offline'
+      : (observationAgeStale ? 'observation-stale' : (Number.isFinite(observedAt) ? null : 'observation-missing'));
+    const takeoverEvidenceFresh = !offline && !stale && Number.isFinite(observedAt);
     const reservation = reservationOfRecord(record);
     const occupancy = reservation === null
       ? 'unknown'
@@ -9912,7 +10050,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       occupancy,
       agent,
       owner: Object.freeze({ ...record.owner }),
-      takeover: takeoverObservationOf(record),
+      takeover: takeoverObservationOf(record, {
+        fresh: takeoverEvidenceFresh,
+        reason: takeoverEvidenceReason,
+      }),
       openedAt: Number.isFinite(record.openedAt) ? record.openedAt : null,
       observedAt: Number.isFinite(record.observedAt) ? record.observedAt : null,
     });
@@ -10132,6 +10273,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     experiments.clear();
     snapshots.clear();
     closedSessions.clear();
+    acceptedOperations.clear();
     for (const devSessionId of [...registeredDebugChannels]) unregisterDebugChannel(devSessionId);
     // 未确认/部分/恢复失败台账跨重启保留：只把本实例仍在途项降级为 unknown，不删除未决项。
     for (const [key, entry] of [...ledgerEntries.entries()]) {
@@ -10177,7 +10319,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
   return Object.freeze({
     command, feedbackFor, operationsFor, listSessionObservations, shellTakeover,
-    findTakeoverConflict, hasActiveTakeover,
+    findTakeoverConflict, hasActiveTakeover, trackAcceptedOperation,
     setEvents, stats, dispose, deviceClaims: claimStore,
   });
 }

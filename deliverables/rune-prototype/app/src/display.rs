@@ -3412,6 +3412,30 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
         if pending {
             bar = bar.child(debug_badge("debug-takeover-pending", "请求中", t.warn_ink, t.warn_soft, t));
         }
+        let operations_verdict = if crate::startup::confirmed(s) {
+            debug
+                .map(|debug| debug.accepted_operations_verdict())
+                .unwrap_or(host_source::AcceptedOperationsVerdict::Unknown)
+        } else {
+            // 读取失败/Host 未确认：不得沿用旧观测把已接受操作显示成静稳。
+            host_source::AcceptedOperationsVerdict::Unknown
+        };
+        let (ops_label, ops_fg, ops_bg) = match operations_verdict {
+            host_source::AcceptedOperationsVerdict::Pending => {
+                ("尚有已接受操作未结束", t.warn_ink, t.warn_soft)
+            }
+            host_source::AcceptedOperationsVerdict::Settled => {
+                ("已静稳", t.success_ink, t.success_soft)
+            }
+            host_source::AcceptedOperationsVerdict::Unknown => ("操作状态未知", t.text3, t.bg3),
+        };
+        bar = bar.child(debug_status_chip(
+            "debug-takeover-operations",
+            ops_label.to_string(),
+            ops_fg,
+            ops_bg,
+            t,
+        ));
         bar = bar
             .child(el().grow(1.0))
             .child(debug_action_button("debug-halt", "暂停 CPU", 0, halt_enabled, t, |s| {
@@ -11258,7 +11282,35 @@ mod p2_tests {
             measurement_point: None,
             measurement_intent: None,
             acquired_at: 10.0,
+            accepted_operations: host_source::AcceptedOperationsInfo::default(),
         }
+    }
+
+    fn accepted_operations_info(
+        state: &str,
+        pending: Option<u64>,
+        settled: Option<bool>,
+        observed_at: Option<f64>,
+        source: &str,
+    ) -> host_source::AcceptedOperationsInfo {
+        host_source::AcceptedOperationsInfo {
+            state: state.to_string(),
+            pending,
+            settled,
+            observed_at,
+            source: source.to_string(),
+            reason: None,
+        }
+    }
+
+    fn render_debug_takeover_texts(session: host_source::SessionInfo) -> (rune::Runtime<State>, String) {
+        let mut state = debug_host_state(session);
+        state.now = 0.0;
+        let mut rt = rune::Runtime::new(state, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let texts = element_texts(&rt).join(" | ");
+        (rt, texts)
     }
 
     fn takeover_event_json(generation: u64, cpu_state: &str, halted: bool, active: bool) -> host_source::Json {
@@ -12607,6 +12659,127 @@ mod p2_tests {
         let gen3_texts = element_texts(&rt).join(" | ");
         assert!(gen3_texts.contains("代次 3"), "应显示 gen3: {gen3_texts}");
         assert!(!gen3_texts.contains("handoff-dbg-1-g2-late"), "旧代次交接摘要不得污染 gen3: {gen3_texts}");
+    }
+
+
+    #[test]
+    fn debug_takeover_operations_chip_pending_settled_and_never_false_settled() {
+        let fresh_settled = accepted_operations_info(
+            "settled",
+            Some(0),
+            Some(true),
+            Some(100.0),
+            "host-accepted-operation-ledger",
+        );
+
+        // 接管时已有首笔操作在途：明确显示尚有已接受操作未结束，绝不显示已静稳。
+        let mut pending_session = debug_session_info("dbg-1");
+        let pending_debug = pending_session.debug.as_mut().unwrap();
+        pending_debug.generation = 2;
+        pending_debug.takeover = Some(host_source::DebugTakeoverInfo {
+            accepted_operations: accepted_operations_info(
+                "pending",
+                Some(1),
+                Some(false),
+                Some(100.0),
+                "host-accepted-operation-ledger",
+            ),
+            ..debug_takeover_info(2)
+        });
+        let (_rt, pending_texts) = render_debug_takeover_texts(pending_session);
+        assert!(
+            pending_texts.contains("尚有已接受操作未结束"),
+            "pending chip missing: {pending_texts}"
+        );
+        assert!(!pending_texts.contains("已静稳"), "pending must not show settled: {pending_texts}");
+
+        // 全部结算且有可核验证据 + 在线新鲜：显示已静稳。
+        let mut settled_session = debug_session_info("dbg-1");
+        let settled_debug = settled_session.debug.as_mut().unwrap();
+        settled_debug.generation = 2;
+        settled_debug.takeover = Some(host_source::DebugTakeoverInfo {
+            accepted_operations: fresh_settled.clone(),
+            ..debug_takeover_info(2)
+        });
+        let (mut rt, settled_texts) = render_debug_takeover_texts(settled_session);
+        assert!(settled_texts.contains("已静稳"), "settled chip missing: {settled_texts}");
+        assert!(!settled_texts.contains("尚有已接受操作未结束"), "settled must clear pending: {settled_texts}");
+
+        // 离线：不得显示已静稳。
+        rt.update(|s, _| {
+            let debug = s.host_sessions[0].debug.as_mut().unwrap();
+            debug.link_state = "offline".into();
+            debug.stale = true;
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let offline_texts = element_texts(&rt).join(" | ");
+        assert!(!offline_texts.contains("已静稳"), "offline must not show settled: {offline_texts}");
+        assert!(offline_texts.contains("操作状态未知"), "offline unknown chip: {offline_texts}");
+
+        // 陈旧：不得显示已静稳。
+        rt.update(|s, _| {
+            let debug = s.host_sessions[0].debug.as_mut().unwrap();
+            debug.link_state = "online".into();
+            debug.stale = true;
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let stale_texts = element_texts(&rt).join(" | ");
+        assert!(!stale_texts.contains("已静稳"), "stale must not show settled: {stale_texts}");
+
+        // CPU 陈旧：不得显示已静稳。
+        rt.update(|s, _| {
+            let debug = s.host_sessions[0].debug.as_mut().unwrap();
+            debug.stale = false;
+            debug.cpu_stale = true;
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let cpu_stale_texts = element_texts(&rt).join(" | ");
+        assert!(!cpu_stale_texts.contains("已静稳"), "cpu stale must not show settled: {cpu_stale_texts}");
+
+        // 未知/证据缺失：字段为空、缺来源、缺观察时间或 pending 未知均不得显示已静稳。
+        for missing in [
+            accepted_operations_info("unknown", None, None, None, ""),
+            accepted_operations_info("settled", Some(0), Some(true), Some(100.0), ""),
+            accepted_operations_info("settled", Some(0), Some(true), None, "host-accepted-operation-ledger"),
+            accepted_operations_info("settled", None, Some(true), Some(100.0), "host-accepted-operation-ledger"),
+        ] {
+            rt.update(|s, _| {
+                let debug = s.host_sessions[0].debug.as_mut().unwrap();
+                debug.cpu_stale = false;
+                debug.stale = false;
+                debug.link_state = "online".into();
+                debug.takeover = Some(host_source::DebugTakeoverInfo {
+                    accepted_operations: missing.clone(),
+                    ..debug_takeover_info(2)
+                });
+            });
+            rt.frame(0.0);
+            rt.frame(0.0);
+            let unknown_texts = element_texts(&rt).join(" | ");
+            assert!(!unknown_texts.contains("已静稳"), "missing evidence must not show settled: {unknown_texts}");
+            assert!(unknown_texts.contains("操作状态未知"), "unknown chip missing: {unknown_texts}");
+        }
+
+        // 读取失败/Host 未确认：即使旧观测仍是 settled，也不得显示已静稳。
+        rt.update(|s, _| {
+            let debug = s.host_sessions[0].debug.as_mut().unwrap();
+            debug.takeover = Some(host_source::DebugTakeoverInfo {
+                accepted_operations: fresh_settled.clone(),
+                ..debug_takeover_info(2)
+            });
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::Error("读取失败".into()),
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let failed_texts = element_texts(&rt).join(" | ");
+        assert!(!failed_texts.contains("已静稳"), "read failure must not show settled: {failed_texts}");
+        assert!(failed_texts.contains("操作状态未知"), "read failure unknown chip: {failed_texts}");
     }
 
 }

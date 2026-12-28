@@ -1175,6 +1175,28 @@ function makeTakeoverSubmitGuard(ctx, targetFactory) {
   };
 }
 
+/**
+ * item 253：在设备操作（串口/SSH 写入、烧录等）被动作层接受后登记到 Host 只读台账，
+ * 返回幂等销账函数；操作 Promise 落定（成功或失败）即结算。不取消、不改变既有提交语义。
+ * 未装配 debugTools 台账时返回 null（观测侧按证据缺失报 unknown，不冒充静稳）。
+ */
+function beginAcceptedOperation(ctx, target, meta = {}) {
+  const debugTools = ctx?.services?.debugTools;
+  if (debugTools === null || debugTools === undefined
+    || typeof debugTools?.trackAcceptedOperation !== 'function') return null;
+  try {
+    const finish = debugTools.trackAcceptedOperation(target, {
+      action: ctx?.action ?? meta.action ?? null,
+      kind: meta.kind ?? ctx?.action ?? 'operation',
+      sessionId: meta.sessionId ?? target?.sessionId ?? null,
+      ...meta.startedAt === undefined ? {} : { startedAt: meta.startedAt },
+    });
+    return typeof finish === 'function' ? finish : null;
+  } catch {
+    return null;
+  }
+}
+
 async function rejectOnTakeoverConflict(ctx, conflict, { sessionId = null, sessionType = 'serial', extra = {} } = {}) {
   if (conflict === null || conflict === undefined) return null;
   const audit = ctx?.services?.audit;
@@ -1470,11 +1492,13 @@ async function runSerialWrite(ctx) {
   if (writeSessionType !== 'serial') {
     return validationFailure('serial.write 只接受串行会话');
   }
-  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  const operationTarget = sessionTakeoverTarget(ctx, sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, operationTarget);
   if (takeoverConflict !== null) {
     return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'serial' });
   }
   const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
+  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SERIAL[1], sessionId });
   try {
     // TX 来源只认验证后的调用身份/能力（root shell 才是 human）；请求体自报的
     // source/actor/client.kind 一律不参与判定，既不能把 Agent 写标成 human，也不能反向伪造。
@@ -1494,6 +1518,8 @@ async function runSerialWrite(ctx) {
       return rejectOnTakeoverConflict(ctx, error[TAKEOVER_CONFLICT_ERROR], { sessionId, sessionType: 'serial' });
     }
     return serviceFailure(error, 'session/write-failed');
+  } finally {
+    if (finishOperation !== null) finishOperation();
   }
 }
 
@@ -1964,11 +1990,13 @@ async function runSerialFlash(ctx) {
   const flashAction = ctx.params?.action;
   const flashMutating = ctx.params?.dryRun !== true
     && (flashAction === 'flash' || flashAction === 'erase' || flashAction === 'reset' || flashAction === 'probe');
+  let finishFlashOperation = null;
   if (flashMutating) {
     const targetSessionId = typeof ctx.params?.devSessionId === 'string' ? ctx.params.devSessionId.trim() : '';
-    const flashConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, targetSessionId, {
+    const flashTarget = sessionTakeoverTarget(ctx, targetSessionId, {
       path: typeof ctx.params?.portPath === 'string' && ctx.params.portPath.trim() !== '' ? ctx.params.portPath.trim() : null,
-    }));
+    });
+    const flashConflict = findAgentTakeoverConflict(ctx, flashTarget);
     if (flashConflict !== null) {
       const blocked = await rejectOnTakeoverConflict(ctx, flashConflict, {
         sessionId: targetSessionId !== '' ? targetSessionId : null,
@@ -1977,6 +2005,10 @@ async function runSerialFlash(ctx) {
       });
       return withFlashStage(blocked, flashAction);
     }
+    finishFlashOperation = beginAcceptedOperation(ctx, flashTarget, {
+      kind: ACTION_NAMES.SERIAL[4],
+      sessionId: targetSessionId !== '' ? targetSessionId : null,
+    });
   }
   let result;
   try {
@@ -2015,6 +2047,8 @@ async function runSerialFlash(ctx) {
     // 工具抛出来也要留痕：一次"没能给出结论"的烧录同样是有人动了设备。
     await recordFlashAudit(ctx, { ok: false, error: { code: serviceErrorCode(error, 'flash/write-failed') } });
     throw error;
+  } finally {
+    if (finishFlashOperation !== null) finishFlashOperation();
   }
   await recordFlashAudit(ctx, result, result?.sessionId);
   return withFlashStage(result, ctx.params?.action);
@@ -2295,12 +2329,14 @@ async function runSshWrite(ctx) {
   }
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
-  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  const operationTarget = sessionTakeoverTarget(ctx, sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, operationTarget);
   if (takeoverConflict !== null) {
     return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
   }
   const bytes = writeBytes(ctx.params);
   const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
+  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[1], sessionId });
   try {
     let result;
     if (ctx.capabilities?.humanTerminalInput === true) {
@@ -2340,6 +2376,8 @@ async function runSshWrite(ctx) {
       operationErrorMessage(error),
       error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
     );
+  } finally {
+    if (finishOperation !== null) finishOperation();
   }
 }
 
@@ -2351,7 +2389,8 @@ async function runSshExec(ctx) {
   const { devSessionId: sessionId, command } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
-  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  const operationTarget = sessionTakeoverTarget(ctx, sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, operationTarget);
   if (takeoverConflict !== null) {
     return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
   }
@@ -2360,6 +2399,7 @@ async function runSshExec(ctx) {
   // 游标是单调序号，不是 `getBlockedNotices()` 的长度：环满 20 条后长度不再增长。
   const noticesBefore = guardNoticeMark(session);
   const beforeSubmit = makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId));
+  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[2], sessionId });
   try {
     const outcome = await execCommand({
       session,
@@ -2402,6 +2442,8 @@ async function runSshExec(ctx) {
       operationErrorMessage(error),
       error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
     );
+  } finally {
+    if (finishOperation !== null) finishOperation();
   }
 }
 
@@ -2483,12 +2525,14 @@ async function runSshInterrupt(ctx) {
   const { devSessionId: sessionId } = ctx.params;
   const session = resolveSshSession(ctx, sessionId);
   if (session === null) return notFound(sessionId);
-  const takeoverConflict = findAgentTakeoverConflict(ctx, sessionTakeoverTarget(ctx, sessionId));
+  const operationTarget = sessionTakeoverTarget(ctx, sessionId);
+  const takeoverConflict = findAgentTakeoverConflict(ctx, operationTarget);
   if (takeoverConflict !== null) {
     return rejectOnTakeoverConflict(ctx, takeoverConflict, { sessionId, sessionType: 'ssh' });
   }
   const agentSide = ctx.capabilities?.humanTerminalInput !== true;
   const beforeSubmit = agentSide ? makeTakeoverSubmitGuard(ctx, () => sessionTakeoverTarget(ctx, sessionId)) : null;
+  const finishOperation = beginAcceptedOperation(ctx, operationTarget, { kind: ACTION_NAMES.SSH[6], sessionId });
   try {
     await session.write(Buffer.from([0x03]), {
       ...agentSide ? { source: 'agent', actor: 'agent', transcriptText: '[AI] keys Ctrl+C' } : { source: 'human' },
@@ -2507,6 +2551,8 @@ async function runSshInterrupt(ctx) {
       operationErrorMessage(error),
       error?.details !== null && typeof error?.details === 'object' ? { details: error.details } : {},
     );
+  } finally {
+    if (finishOperation !== null) finishOperation();
   }
 }
 
