@@ -1115,6 +1115,7 @@ export class SshTerminalSession {
     lease = null,
     control = false,
     signal = null,
+    beforeSubmit = null,
   } = {}) {
     if (this.#state !== 'connected') {
       throw new SshTerminalError('session/not-connected', `SSH terminal session ${this.id} is not connected`);
@@ -1158,21 +1159,22 @@ export class SshTerminalSession {
       this.#recordAgentInput(buffer, { actor, kind, transcriptText, keys, sensitive });
     };
 
+    const commitAgentWrite = () => {
+      // PR-1b P1：获取仲裁/出队后、记录输入与提交底层 transport.write 前同步复核设备接管状态。
+      if (typeof beforeSubmit === 'function') beforeSubmit();
+      record();
+      return this.#writeToTransport(buffer, source);
+    };
+
     if (control === true) {
-      return this.#inputArbiter.writeControl(async () => {
-        record();
-        return this.#writeToTransport(buffer, source);
-      });
+      return this.#inputArbiter.writeControl(commitAgentWrite);
     }
 
     if (lease !== null && lease !== undefined) {
       if (typeof lease.write !== 'function') {
         throw new SshTerminalError('ssh/validation-failed', 'agent input lease must expose write(fn)');
       }
-      return lease.write(async () => {
-        record();
-        return this.#writeToTransport(buffer, source);
-      });
+      return lease.write(commitAgentWrite);
     }
 
     const acquired = await this.#inputArbiter.acquireAgent({
@@ -1185,10 +1187,7 @@ export class SshTerminalSession {
       signal,
     });
     try {
-      return await acquired.write(async () => {
-        record();
-        return this.#writeToTransport(buffer, source);
-      });
+      return await acquired.write(commitAgentWrite);
     } finally {
       acquired.release('completed');
     }

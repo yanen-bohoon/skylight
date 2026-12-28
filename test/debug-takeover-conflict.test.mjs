@@ -83,6 +83,7 @@ class SpySerialTransport {
     this.opened = false;
     this.closed = false;
     this.writes = [];
+    this.writeHook = null;
     this.dataListener = null;
     this.errorListener = null;
     this.closeListener = null;
@@ -92,7 +93,9 @@ class SpySerialTransport {
   async close() { this.closed = true; this.closeListener?.(); }
   async write(data) {
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
-    this.writes.push(buf.toString('utf8'));
+    const text = buf.toString('utf8');
+    this.writes.push(text);
+    if (typeof this.writeHook === 'function') await this.writeHook(text);
     return { bytesWritten: buf.byteLength };
   }
   async setSignals() {}
@@ -110,6 +113,7 @@ async function createConflictHost(t, {
   ],
   removeFailOnceAddress = null,
   onReadFirmware = null,
+  onCatalogList = null,
 } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-takeover-conflict-'));
   tempDirs.push(workDir);
@@ -128,7 +132,10 @@ async function createConflictHost(t, {
   const registry = new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
   const physicalPortLock = new PhysicalPortLock();
   const catalog = createPortCatalog({
-    list: async () => catalogPorts.map((port) => ({ ...port })),
+    list: async () => {
+      if (typeof onCatalogList === 'function') await onCatalogList();
+      return catalogPorts.map((port) => ({ ...port }));
+    },
     now,
   });
 
@@ -342,6 +349,7 @@ async function createConflictHost(t, {
 
   return {
     workDir, firmwarePath, clock, sessions, ssh, flash, debugTools, harness, clients,
+    physicalPortLock,
     tokenA, tokenB, flashRunnerCalls, serialTransports, sshFake,
     agentCall, humanCall, debug, takeover, openSerial, openSsh, auditEntries,
   };
@@ -918,6 +926,223 @@ test('PR-1b 烧录 TOCTOU 守卫：serial.flash 读取固件期间若人工接�
   assert.equal(flashed.executed, false);
   assert.equal(flashed.outcome, 'not-executed');
   assert.equal(h.flashRunnerCalls.length, 0, 'TOCTOU 拦截后不得启动 esptool');
+});
+
+test('PR-1b P1 回归-1 串口排队写 TOCTOU：首笔挂起时第二笔入队后人工接管，出队前同步复核阻断第二笔且零发送', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'p1-ser-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const firstStarted = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  serialA.transport.writeHook = async (text) => {
+    if (text === 'one\n') {
+      firstStarted.resolve();
+      await releaseFirst.promise;
+    }
+  };
+
+  // 首笔进入 transport.write 挂起，第二笔进入 SerialLogService 写队列等待。
+  const firstPending = h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'one\n' });
+  await firstStarted.promise;
+  const secondPending = h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'two\n' });
+  await sleep(15);
+
+  // 第二笔已在队列中等待时人工完成接管，随后放行首笔。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'p1-ser-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  releaseFirst.resolve();
+
+  const [firstResult, secondResult] = await Promise.all([firstPending, secondPending]);
+  assert.equal(firstResult.ok, true, `已交给驱动的首笔正常完成: ${JSON.stringify(firstResult)}`);
+  assert.equal(secondResult.ok, false, `排队的第二笔必须在出队提交前被接管复核拦截: ${JSON.stringify(secondResult)}`);
+  assert.equal(secondResult.error.code, 'device/busy');
+  assert.equal(secondResult.error.details.reason, 'session-taken-over');
+  assert.equal(secondResult.error.details.deviceId, DEVICE_A);
+  assert.equal(secondResult.error.details.sessionId, dbgA.sessionId);
+  assert.equal(secondResult.error.details.generation, dbgA.generation);
+  assert.deepEqual(serialA.transport.writes, ['one\n'], '第二笔必须零发送');
+
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => entry.action === 'serial.write' && entry.outcome === 'blocked'
+      && entry.code === 'device/busy' && entry.details?.reason === 'session-taken-over',
+  );
+  assert.ok(blockedAudits.length >= 1, '排队的第二笔被拦截后必须落 blocked 审计');
+
+  // 接管期间人类输入与异板写入均放行。
+  assert.equal((await h.humanCall('serial.write', { devSessionId: serialA.session.id, data: 'human\n' })).ok, true);
+  assert.equal((await h.agentCall('serial.write', { devSessionId: serialB.session.id, data: 'board-b\n' })).ok, true);
+
+  // 显式交还后新请求立即可用。
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'p1-ser-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const afterRelease = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'three\n' });
+  assert.equal(afterRelease.ok, true, JSON.stringify(afterRelease));
+  assert.deepEqual(serialA.transport.writes, ['one\n', 'human\n', 'three\n']);
+});
+
+test('PR-1b P1 回归-2 SSH 仲裁排队写 TOCTOU：首笔挂起时第二笔 ssh.write 与 ssh.exec 进仲裁后人工接管，获租约后零发送', async (t) => {
+  const h = await createConflictHost(t);
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const sshB = await h.openSsh({ workspaceDevSessionId: serialB.session.id, targetDeviceId: DEVICE_B });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'p1-ssh-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const firstStarted = Promise.withResolvers();
+  const releaseFirst = Promise.withResolvers();
+  const origWrite = sshA.transport.write.bind(sshA.transport);
+  sshA.transport.write = async (data) => {
+    const text = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+    if (text === 'ssh-one\n') {
+      firstStarted.resolve();
+      await releaseFirst.promise;
+    }
+    return origWrite(data);
+  };
+
+  // 首笔占住仲裁并在 transport.write 挂起，第二笔 ssh.write 与第三笔 ssh.exec 在仲裁队列等待。
+  const firstPending = h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-one\n' });
+  await firstStarted.promise;
+  const secondPending = h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-two\n' });
+  const execPending = h.agentCall('ssh.exec', { devSessionId: sshA.session.id, command: 'echo ssh-three', timeoutMs: 1000 });
+  await sleep(15);
+
+  // 接管成功后放行首笔。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'p1-ssh-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  releaseFirst.resolve();
+
+  const [firstResult, secondResult, execResult] = await Promise.all([firstPending, secondPending, execPending]);
+  assert.equal(firstResult.ok, true, `首笔 SSH 写正常完成: ${JSON.stringify(firstResult)}`);
+  assert.equal(secondResult.ok, false, `排队的第二笔 ssh.write 必须被拦截: ${JSON.stringify(secondResult)}`);
+  assert.equal(secondResult.error.code, 'device/busy');
+  assert.equal(secondResult.error.details.reason, 'session-taken-over');
+  assert.equal(secondResult.error.details.deviceId, DEVICE_A);
+  assert.equal(execResult.ok, false, `排队的 ssh.exec 必须被拦截: ${JSON.stringify(execResult)}`);
+  assert.equal(execResult.error.code, 'device/busy');
+  assert.equal(execResult.error.details.reason, 'session-taken-over');
+
+  const sentText = sshA.transport.writes.map((chunk) => Buffer.from(chunk).toString('utf8')).join('');
+  assert.equal(sentText.includes('ssh-one\n'), true);
+  assert.equal(sentText.includes('ssh-two'), false, `第二笔 ssh.write 必须零发送，收到: ${JSON.stringify(sentText)}`);
+  assert.equal(sentText.includes('ssh-three'), false, `排队的 ssh.exec 必须零发送，收到: ${JSON.stringify(sentText)}`);
+
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => (entry.action === 'ssh.write' || entry.action === 'ssh.exec')
+      && entry.outcome === 'blocked' && entry.code === 'device/busy'
+      && entry.details?.reason === 'session-taken-over',
+  );
+  assert.equal(blockedAudits.length, 2, `排队的 ssh.write 与 ssh.exec 均须记 blocked 审计，实际 ${blockedAudits.length}`);
+
+  // 接管期间人类 SSH 输入与异板 SSH 写入放行。
+  assert.equal((await h.humanCall('ssh.write', { devSessionId: sshA.session.id, data: 'human-ssh\n' })).ok, true);
+  assert.equal((await h.agentCall('ssh.write', { devSessionId: sshB.session.id, data: 'board-b-ssh\n' })).ok, true);
+  await sleep(30);
+
+  // 显式交还后新 SSH 请求立即可用（证明仲裁租约未死锁）。
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'p1-ssh-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const afterRelease = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'ssh-four\n' });
+  assert.equal(afterRelease.ok, true, JSON.stringify(afterRelease));
+});
+
+test('PR-1b P1 回归-3 同工作区串口枚举后打开 TOCTOU：目录枚举挂起期间人工接管，恢复后零打开且清理占位', async (t) => {
+  let discoverGate = null;
+  let discoverEntered = null;
+  const h = await createConflictHost(t, {
+    onCatalogList: async () => {
+      if (discoverEntered !== null) {
+        const enter = discoverEntered;
+        discoverEntered = null;
+        enter.resolve();
+      }
+      if (discoverGate !== null) {
+        const gate = discoverGate;
+        discoverGate = null;
+        await gate.promise;
+      }
+    },
+  });
+
+  // 先打开 Board A 调试会话（此时未接管）。
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'p1-open-dbg-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 带同设备 + 同工作区发起 serial.open，在 SerialLogService 目录枚举处挂起。
+  discoverEntered = Promise.withResolvers();
+  discoverGate = Promise.withResolvers();
+  const enteredPromise = discoverEntered.promise;
+  const gateToRelease = discoverGate;
+  const openSerialPending = h.agentCall('serial.open', {
+    path: 'COM10',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+    workspaceDevSessionId: dbgA.sessionId,
+  });
+  await enteredPromise;
+
+  // 目录枚举挂起期间人工接管 Board A，然后恢复枚举。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'p1-open-acq-1');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  gateToRelease.resolve();
+
+  const openSerialResult = await openSerialPending;
+  assert.equal(openSerialResult.ok, false, `枚举结束后必须在打开前被接管复核拦截: ${JSON.stringify(openSerialResult)}`);
+  assert.equal(openSerialResult.error.code, 'device/busy');
+  assert.equal(openSerialResult.error.details.reason, 'session-taken-over');
+  assert.equal(openSerialResult.error.details.deviceId, DEVICE_A);
+  assert.equal(openSerialResult.error.details.sessionId, dbgA.sessionId);
+  assert.equal(openSerialResult.error.details.generation, dbgA.generation);
+
+  // 串口 transport 必须零打开，且失败不残留会话或物理端口占位。
+  for (const transport of h.serialTransports.values()) {
+    assert.equal(transport.opened, false, '被接管拦截的 serial.open 不得打开底层串口 transport');
+  }
+  const listedDuringTakeover = await h.agentCall('sessions.list');
+  assert.equal(listedDuringTakeover.ok, true);
+  assert.equal(
+    listedDuringTakeover.value.sessions.filter((entry) => entry.sessionType === 'serial').length,
+    0,
+    '被拦截的 serial.open 不得在注册表残留串口会话',
+  );
+
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => entry.action === 'serial.open' && entry.outcome === 'blocked'
+      && entry.code === 'device/busy' && entry.details?.reason === 'session-taken-over',
+  );
+  assert.ok(blockedAudits.length >= 1, '枚举后被拦截的 serial.open 必须记录 blocked 审计');
+
+  // 接管期间异板 Board B 串口打开不受影响。
+  const openBoardB = await h.agentCall('serial.open', {
+    path: 'COM11',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_B,
+  });
+  assert.equal(openBoardB.ok, true, JSON.stringify(openBoardB));
+
+  // 显式交还后同工作区再次打开 COM10 成功（证明之前失败未残留任何占位或锁）。
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'p1-open-rel-1');
+  assert.equal(released.ok, true, JSON.stringify(released));
+  const reopenedSerialA = await h.agentCall('serial.open', {
+    path: 'COM10',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+    workspaceDevSessionId: dbgA.sessionId,
+  });
+  assert.equal(reopenedSerialA.ok, true, `交还后应能正常打开串口且无残留占位: ${JSON.stringify(reopenedSerialA)}`);
 });
 
 test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {
