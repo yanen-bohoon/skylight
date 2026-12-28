@@ -164,6 +164,45 @@ test('共享适配器：open 解析实际 Tcl 端口/MAC/targets；capture 完�
   await until(async () => (await connectResult(port)) !== 'open', 'tcl listener gone');
 });
 
+test('item 227：cpu0 Unexpected OCD_ID 日志不得污染 cpu1Examination 判定', async () => {
+  const adapter = adapterFor('cpu0-ocd-id-decoy', { connectionLogSettleMs: 100 });
+  const opened = await adapter.request({ id: 'open-cpu0-decoy', operationId: 'op-cpu0-decoy', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.cpu1Examination, 'not-observed', 'cpu0 的 Unexpected OCD_ID 不得把 cpu1 判成 failed');
+  assert.equal(opened.value.dualCoreClaim, false);
+  assert.equal('cpu1NotStartedHint' in opened.value, false);
+  const evidence = adapter.diagnostics().evidence;
+  assert.equal(evidence.cpu1Examination, 'not-observed');
+  assert.equal(evidence.cpu1OcdIdZero, false);
+  await adapter.close();
+});
+
+test('item 227：open 在 cpu1 failed 且 OCD_ID=0 形态时附 cpu1NotStartedHint，判定与双核声明不变', async () => {
+  const adapter = adapterFor('normal', { connectionLogSettleMs: 100 });
+  const opened = await adapter.request({ id: 'open-cpu1-hint', operationId: 'op-cpu1-hint', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.cpu1Examination, 'failed');
+  assert.equal(opened.value.dualCoreClaim, false);
+  assert.deepEqual(opened.value.cpu1NotStartedHint, {
+    reason: 'cpu1-ocd-id-zero',
+    message: '固件可能未启动 CPU1，CPU0 调试不受影响',
+  });
+  assert.equal(opened.value.connectionEvidence.cpu1Examination, 'failed');
+  assert.equal(adapter.diagnostics().evidence.cpu1OcdIdZero, true);
+  await adapter.close();
+});
+
+test('item 227：CPU1 Examination failed 但无 OCD_ID=0 形态时不附 cpu1NotStartedHint', async () => {
+  const adapter = adapterFor('cpu1-exam-failed-only', { connectionLogSettleMs: 100 });
+  const opened = await adapter.request({ id: 'open-cpu1-failed-only', operationId: 'op-cpu1-failed-only', method: 'open' });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  assert.equal(opened.value.cpu1Examination, 'failed');
+  assert.equal(opened.value.dualCoreClaim, false);
+  assert.equal('cpu1NotStartedHint' in opened.value, false);
+  assert.equal(adapter.diagnostics().evidence.cpu1OcdIdZero, false);
+  await adapter.close();
+});
+
 test('D4 适配器：halt 超时按统一期限终态返回，链路废弃、进程回收，晚到回应不会变成下一条的成功', async () => {
   const adapter = adapterFor('late-halt', { requestTimeoutMs: 80, env: { FAKE_LATE_MS: '500' } });
   const opened = await adapter.request({ id: 'open-late', operationId: 'op-late-open', method: 'open' });

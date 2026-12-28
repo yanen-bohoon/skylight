@@ -17,7 +17,8 @@
  *   split-race-reset / split-race-chunked / split-race-stdout /
  *   external-stop-precheck / reset-during-capture / fault-during-capture /
  *   restop-during-read / disconnect-on-read / remove-fail / remove-still-listed /
- *   crash-during-settle / link-drop-settle / orphan-grandchild
+ *   crash-during-settle / link-drop-settle / orphan-grandchild /
+ *   cpu0-ocd-id-decoy / cpu1-exam-failed-only
  *
  * 其它 env：FAKE_OPENOCD_MAC、FAKE_OPENOCD_VERSION、FAKE_OPENOCD_DELAY_MS、
  *          FAKE_EXAMINE_DELAY_MS、FAKE_LATE_MS、FAKE_LATE_LOGS_MS、FAKE_OPENOCD_PC/PS/A1、
@@ -110,8 +111,16 @@ function scheduleExamination() {
   setTimeout(() => {
     if (mode === 'no-examine') return;
     say('Info : [esp32s3.cpu0] Examination succeed');
-    say('Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000');
-    say('Error: [esp32s3.cpu1] Examination failed');
+    if (mode === 'cpu0-ocd-id-decoy') {
+      // item 227 回归：其他 target 的 Unexpected OCD_ID 不得被当成 CPU1 失败（CPU1 没有日志）。
+      say('Warn : [esp32s3.cpu0] Unexpected OCD_ID = 00000000');
+    } else if (mode === 'cpu1-exam-failed-only') {
+      // 只有 Examination failed、没有 OCD_ID=0 形态：不得附 cpu1NotStartedHint。
+      say('Error: [esp32s3.cpu1] Examination failed');
+    } else {
+      say('Warn : [esp32s3.cpu1] Unexpected OCD_ID = 00000000');
+      say('Error: [esp32s3.cpu1] Examination failed');
+    }
     examined = true;
     resolveExamined();
   }, examDelayMs);
