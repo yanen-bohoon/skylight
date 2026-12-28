@@ -135,7 +135,9 @@ async function createStack(t, { workDir = null } = {}) {
   });
   const clients = new ClientRegistry({ rootToken: ROOT_TOKEN });
   const harness = actionHarness({ services: root, clients, now: () => clock.value });
-  const token = clients.register({ kind: 'mcp', projectKey: PROJECT }).token;
+  const registered = clients.register({ kind: 'mcp', projectKey: PROJECT });
+  const token = registered.token;
+  const clientId = registered.clientId;
   let disposed = false;
   const dispose = async () => {
     if (disposed) return;
@@ -157,7 +159,10 @@ async function createStack(t, { workDir = null } = {}) {
   );
   const cards = () => root.sessions.listPersistentSessions({ scope: SCOPE });
   const callShell = (action, params = {}) => harness.callShell(action, { projectKey: PROJECT, ...params });
-  return { dir, home, clock, registry, root, harness, token, call, callDebug, callShell, cards, serialTransports, adapterFactory, dispose };
+  return {
+    dir, home, clock, registry, root, harness, clients, token, clientId,
+    call, callDebug, callShell, cards, serialTransports, adapterFactory, dispose,
+  };
 }
 
 const openDebug = (stack, extra = {}) => stack.callDebug('debug.session', {
@@ -421,4 +426,308 @@ test('PR-2: 已证实对象身份辅助：同目标跨通道同键、不明身�
   const tempB = module.persistentDebugIdentity({});
   assert.equal(tempA.identityTrusted, false);
   assert.notEqual(tempA.objectKey, tempB.objectKey, '不明身份使用独立临时键，不猜合并');
+});
+
+test('PR-36 #1a: 串口+Debug 共享卡保持串口运行时身份/通道类型与路径，Debug 观测独立保留', async (t) => {
+  const s = await createStack(t);
+  const serial = await s.call('serial.open', { path: 'COM7', stableId: DEVICE_ID, baudRate: 115200, targetDeviceId: BOARD });
+  assert.equal(serial.ok, true, JSON.stringify(serial));
+  const serialId = serial.value.session.id;
+
+  const opened = await openDebug(s);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const debugId = opened.value.session.sessionId;
+  await waitUntil(() => s.cards().length === 1 && s.cards()[0].roundCount === 2, 3000, 'shared serial+debug card');
+
+  const card = s.cards()[0];
+  assert.equal(card.sessionType, 'serial', '共享卡不得把通道类型改成 Debug');
+  assert.equal(card.role, 'serial');
+  assert.equal(card.live, true);
+  assert.equal(card.liveSessionId, serialId, 'liveSessionId 必须仍是串口运行期 id，不得被 Debug 覆盖');
+  assert.equal(card.path, 'COM7', '串口卡保留 path');
+  assert.equal(card.stableId, DEVICE_ID, '串口卡保留 stableId');
+  assert.deepEqual([...card.channelRoles].sort(), ['debug', 'serial']);
+
+  const debugObservation = s.root.debugTools.listSessionObservations({ scope: SCOPE })
+    .find((row) => row.sessionId === debugId);
+  assert.ok(debugObservation, 'Debug 观测行仍独立存在');
+  assert.equal(debugObservation.deviceRef, BOARD);
+  assert.equal(debugObservation.sessionId, debugId);
+});
+
+test('PR-36 #1b: 纯 Debug 持久卡向 Rust 投影提供完整 DebugSessionInfo 字段', async (t) => {
+  const s = await createStack(t);
+  const opened = await openDebug(s);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const debugId = opened.value.session.sessionId;
+  await waitUntil(() => s.cards().length === 1, 3000, 'debug-only card');
+
+  const [card] = s.cards();
+  assert.equal(card.sessionType, 'debug');
+  assert.equal(card.liveSessionId, debugId);
+  assert.equal(card.sessionId, debugId, '供 Rust parse_debug_info 读取会话 id');
+  assert.equal(card.deviceRef, BOARD, '供 Rust parse_debug_info 读取 deviceRef');
+  assert.equal(card.deviceId, BOARD);
+  assert.equal(card.probeRef, PROBE_REF);
+  assert.equal(typeof card.cpu?.state, 'string', '供 Rust parse_debug_info 读取 CPU 投影');
+  assert.equal(card.link?.state, 'online', '供 Rust parse_debug_info 读取链路投影');
+  assert.equal(card.owner?.actor, 'agent', '供 Rust parse_debug_info 读取 owner');
+  assert.equal(typeof card.agent, 'string');
+});
+
+test('PR-36 #1c: 先关 Debug 再开串口后持久卡投影为串口身份且保留 path/stableId', async (t) => {
+  const s = await createStack(t);
+  const opened = await openDebug(s);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const debugId = opened.value.session.sessionId;
+  await waitUntil(() => s.cards().length === 1, 3000, 'debug card before close');
+  const devSessionId = s.cards()[0].devSessionId;
+
+  const closed = await s.callDebug('debug.session', {
+    action: 'close', devSessionId: debugId, generation: opened.value.session.generation, reason: 'review-close',
+  }, 'op-pr36-debug-close');
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+
+  const serial = await s.call('serial.open', { path: 'COM7', stableId: DEVICE_ID, baudRate: 115200, targetDeviceId: BOARD });
+  assert.equal(serial.ok, true, JSON.stringify(serial));
+  const serialId = serial.value.session.id;
+  await waitUntil(() => {
+    const [card] = s.cards();
+    return card !== undefined && card.live && card.liveSessionId === serialId;
+  }, 3000, 'serial live on same persistent card');
+
+  const [card] = s.cards();
+  assert.equal(card.devSessionId, devSessionId, '同一已证实对象持久卡');
+  assert.equal(card.sessionType, 'serial');
+  assert.equal(card.role, 'serial');
+  assert.equal(card.liveSessionId, serialId);
+  assert.equal(card.path, 'COM7', '先 Debug 后串口也必须投影串口 path');
+  assert.equal(card.stableId, DEVICE_ID, '先 Debug 后串口也必须投影串口 stableId');
+  assert.equal(card.roundCount, 2);
+});
+
+test('PR-36 #2: 跨调用方 Debug 控制/采集独立操作按实际调用方归因', async (t) => {
+  const s = await createStack(t);
+  const opened = await openDebug(s);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const debugId = opened.value.session.sessionId;
+  const generation = opened.value.session.generation;
+  await waitUntil(() => s.cards().length === 1, 3000, 'debug card');
+  assert.equal(s.cards()[0].operations.length, 0);
+
+  const second = s.clients.register({ kind: 'mcp', projectKey: PROJECT, agent: 'caller-two', pid: 72 });
+  assert.notEqual(second.clientId, s.clientId);
+  const dispatchSecond = (action, params, operationId) => s.harness.dispatcher.dispatchDebug(
+    { action, params: { projectKey: PROJECT, ...params }, client: { kind: 'mcp', pid: 72 } },
+    { token: second.token, operationId },
+  );
+
+  const halt = await dispatchSecond('debug.control', {
+    action: 'halt', devSessionId: debugId, generation, requestId: 'pr36-cross-halt', core: 0,
+  }, 'op-pr36-cross-halt');
+  assert.equal(halt.ok, true, JSON.stringify(halt));
+  await waitUntil(() => s.cards()[0].operations.some((op) => op.operationId === 'op-pr36-cross-halt'), 3000, 'cross-caller halt operation');
+  const haltOp = s.cards()[0].operations.find((op) => op.operationId === 'op-pr36-cross-halt');
+  assert.equal(haltOp.kind, 'debug.control.halt');
+  assert.equal(haltOp.clientId, second.clientId, 'halt 必须归因实际调用方 client 2');
+  assert.notEqual(haltOp.clientId, s.clientId, '不得沿用开会话者 client 1');
+  assert.equal(haltOp.agent, 'caller-two');
+
+  const capture = await dispatchSecond('debug.control', {
+    action: 'capture', devSessionId: debugId, generation, requestId: 'pr36-cross-capture',
+    maxPauseMs: 1000, include: [{ kind: 'registers', names: ['pc', 'ps', 'a1'] }],
+  }, 'op-pr36-cross-capture');
+  assert.equal(capture.ok, true, JSON.stringify(capture));
+  await waitUntil(() => s.cards()[0].operations.some((op) => op.operationId === 'op-pr36-cross-capture'), 3000, 'cross-caller capture operation');
+  const captureOp = s.cards()[0].operations.find((op) => op.operationId === 'op-pr36-cross-capture');
+  assert.equal(captureOp.kind, 'debug.control.capture');
+  assert.equal(captureOp.clientId, second.clientId, 'capture 必须归因实际调用方 client 2');
+  assert.equal(captureOp.agent, 'caller-two');
+});
+
+test('PR-36 #3: 独立操作事件 compact+重启后保留 operationId 与结果状态', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'persistent-review-compact-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = persistentSessionFilePath({ logsDir: join(dir, 'logs') });
+  const clock = { value: T0 };
+  const store = new PersistentSessionStore({ filePath, now: () => clock.value });
+  const opened = store.openRound({
+    projectKey: PROJECT,
+    objectKey: 'serial:target:review-compact',
+    identityKind: 'serial-target',
+    identityTrusted: true,
+    role: 'serial',
+    targetDeviceId: BOARD,
+    runtimeSessionId: 'serial-compact-1',
+    channelId: 'serial-compact-1:serial',
+    generation: 1,
+    operationKey: 'open-review-compact',
+    at: T0,
+  });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const recorded = store.recordOperation({
+    devSessionId: opened.devSessionId,
+    roundId: opened.roundId,
+    runtimeSessionId: 'serial-compact-1',
+    kind: 'flash',
+    role: 'flash',
+    operationId: 'flash-review-compact-1',
+    state: 'succeeded',
+    at: T0 + 20,
+    operator: { actor: 'agent', kind: 'mcp', agent: 'review', clientId: 9 },
+    detail: { action: 'flash', outcome: 'succeeded' },
+  });
+  assert.equal(recorded.ok, true, JSON.stringify(recorded));
+  const before = store.getRoundContext(opened.devSessionId, opened.roundId, { scope: SCOPE }).round.events
+    .find((event) => event.kind === 'flash' && event.operationId === 'flash-review-compact-1');
+  assert.ok(before, 'compact 前 flash 事件存在');
+  assert.equal(before.operationState, 'succeeded');
+
+  assert.equal(store.compact(), true);
+  const restarted = new PersistentSessionStore({ filePath, now: () => clock.value });
+  const after = restarted.getRoundContext(opened.devSessionId, opened.roundId, { scope: SCOPE }).round.events
+    .find((event) => event.kind === 'flash' && event.operationId === 'flash-review-compact-1');
+  assert.ok(after, 'compact+重启后 flash 事件仍存在且可匹配 operationId');
+  assert.equal(after.operationId, 'flash-review-compact-1');
+  assert.equal(after.operationState, 'succeeded', '重启回放不得丢失独立操作结果状态');
+});
+
+test('PR-36 #4: 独立操作同 ID 跨 caller/轮/省略 runtimeSessionId 重试按完整键幂等取回', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'persistent-review-dedup-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const filePath = persistentSessionFilePath({ logsDir: join(dir, 'logs') });
+  const clock = { value: T0 };
+  const store = new PersistentSessionStore({ filePath, now: () => clock.value });
+  const first = store.openRound({
+    projectKey: PROJECT,
+    objectKey: 'serial:target:review-dedup',
+    identityKind: 'serial-target',
+    identityTrusted: true,
+    role: 'serial',
+    targetDeviceId: BOARD,
+    runtimeSessionId: 'serial-review-1',
+    channelId: 'serial-review-1:serial',
+    generation: 1,
+    operationKey: 'open-review-dedup-1',
+    at: T0,
+  });
+  assert.equal(first.ok, true, JSON.stringify(first));
+  const callerOne = { actor: 'agent', kind: 'mcp', agent: 'client-one', clientId: 1 };
+  const callerTwo = { actor: 'agent', kind: 'mcp', agent: 'client-two', clientId: 2 };
+  const record = (overrides = {}) => store.recordOperation({
+    devSessionId: first.devSessionId,
+    roundId: first.roundId,
+    runtimeSessionId: 'serial-review-1',
+    kind: 'flash',
+    role: 'flash',
+    operationId: 'same-review-op',
+    state: 'succeeded',
+    at: T0 + 10,
+    operator: callerOne,
+    detail: { call: 'a' },
+    ...overrides,
+  });
+  const a = record();
+  const b = record({ operator: callerTwo, detail: { call: 'b' } });
+  assert.equal(a.ok, true);
+  assert.equal(b.ok, true);
+  assert.equal(b.deduplicated, undefined, '跨 caller 同 ID 是独立操作，不得误去重');
+  assert.equal(a.operation.actor, 'agent');
+
+  const replayA = record();
+  assert.equal(replayA.deduplicated, true);
+  assert.equal(replayA.operation.clientId, 1, '同 caller 重试必须取回 client 1 的记录');
+  assert.equal(replayA.operation.detail.call, 'a');
+  const replayB = record({ operator: callerTwo, detail: { call: 'b' } });
+  assert.equal(replayB.deduplicated, true);
+  assert.equal(replayB.operation.clientId, 2, '同 caller 重试必须取回 client 2 的记录');
+  assert.equal(replayB.operation.detail.call, 'b');
+
+  // 第二轮同 session 同 ID：跨轮独立；回放第一轮仍取回第一轮记录。
+  const ended = store.endRound({
+    devSessionId: first.devSessionId,
+    roundId: first.roundId,
+    runtimeSessionId: 'serial-review-1',
+    expectedGeneration: 1,
+    reason: 'closed',
+    at: T0 + 20,
+  });
+  assert.equal(ended.ok, true, JSON.stringify(ended));
+  const second = store.openRound({
+    projectKey: PROJECT,
+    objectKey: 'serial:target:review-dedup',
+    identityKind: 'serial-target',
+    identityTrusted: true,
+    role: 'serial',
+    targetDeviceId: BOARD,
+    runtimeSessionId: 'serial-review-2',
+    channelId: 'serial-review-2:serial',
+    generation: 2,
+    operationKey: 'open-review-dedup-2',
+    at: T0 + 30,
+  });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(second.devSessionId, first.devSessionId, '同对象第二轮沿用同一持久卡');
+  const roundTwoOp = record({
+    roundId: second.roundId,
+    runtimeSessionId: 'serial-review-2',
+    detail: { call: 'round-2' },
+  });
+  assert.equal(roundTwoOp.ok, true);
+  assert.notEqual(roundTwoOp.roundId, first.roundId);
+  const replayRoundOne = record();
+  assert.equal(replayRoundOne.deduplicated, true);
+  assert.equal(replayRoundOne.operation.roundId, first.roundId, '跨轮同 ID 回放不得返回另一轮记录');
+  assert.equal(replayRoundOne.operation.detail.call, 'a');
+
+  // 显式 runtimeSessionId 记录后，省略可推导 runtimeSessionId 的重试仍命中同一完整键。
+  const explicitRuntime = record({
+    roundId: second.roundId,
+    runtimeSessionId: 'serial-review-2',
+    operationId: 'omit-runtime-review-op',
+    detail: { call: 'explicit-runtime' },
+  });
+  assert.equal(explicitRuntime.ok, true);
+  const countBeforeOmitted = store.getSummary(first.devSessionId, { scope: SCOPE }).operationCount;
+  const omittedRuntime = record({
+    roundId: second.roundId,
+    runtimeSessionId: undefined,
+    operationId: 'omit-runtime-review-op',
+    detail: { call: 'explicit-runtime' },
+  });
+  assert.equal(omittedRuntime.deduplicated, true, '省略可推导 runtimeSessionId 必须命中同一完整键');
+  assert.equal(omittedRuntime.operation.runtimeSessionId, 'serial-review-2');
+  assert.equal(store.getSummary(first.devSessionId, { scope: SCOPE }).operationCount, countBeforeOmitted, '重试不得把计数 +1');
+
+  const restarted = new PersistentSessionStore({ filePath, now: () => clock.value });
+  const afterRestartA = restarted.recordOperation({
+    devSessionId: first.devSessionId,
+    roundId: first.roundId,
+    runtimeSessionId: 'serial-review-1',
+    kind: 'flash',
+    role: 'flash',
+    operationId: 'same-review-op',
+    state: 'succeeded',
+    at: T0 + 50,
+    operator: callerOne,
+    detail: { call: 'a' },
+  });
+  assert.equal(afterRestartA.deduplicated, true);
+  assert.equal(afterRestartA.operation.clientId, 1, '重启后同 caller 同轮重试仍取回 client 1');
+  assert.equal(afterRestartA.operation.roundId, first.roundId);
+  assert.equal(afterRestartA.operation.detail.call, 'a');
+  const afterRestartOmitted = restarted.recordOperation({
+    devSessionId: first.devSessionId,
+    roundId: second.roundId,
+    kind: 'flash',
+    role: 'flash',
+    operationId: 'omit-runtime-review-op',
+    state: 'succeeded',
+    at: T0 + 60,
+    operator: callerOne,
+    detail: { call: 'explicit-runtime' },
+  });
+  assert.equal(afterRestartOmitted.deduplicated, true, '重启后省略 runtimeSessionId 仍幂等');
+  assert.equal(afterRestartOmitted.operation.runtimeSessionId, 'serial-review-2');
+  assert.equal(restarted.getSummary(first.devSessionId, { scope: SCOPE }).operationCount, countBeforeOmitted);
 });
