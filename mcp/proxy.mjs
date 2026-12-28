@@ -371,6 +371,8 @@ export function createHostLink({
   /**
    * 一次有界注销尝试：只有 `revoked:true`（或 host-client 的 `alreadyGone`）才算确认释放；
    * 裸 `{ok:true}`、`value.revoked:false`、异常/超时都保留记录、累计 attempts，不伪装成功。
+   * 注入 client 已兑现的 `{ok:false,timedOut:true}` 与普通失败同口径计入已结算失败；只有关闭
+   * 截止时 cancelAttempt 产生的本地 `timedOut` 占位不计，待底层请求真正兑现后按实际结果结算。
    *
    * 并发槽位按“底层 client.revoke 真正兑现”计数（rawPending/revokeActive）：即使注入替身
    * 忽略 deadline、不理会取消，也不能在旧请求仍挂起时再放 4 笔导致实际并发翻倍；同一条记录
@@ -387,11 +389,13 @@ export function createHostLink({
       timeoutMs = Math.min(timeoutMs, Math.max(1, deadlineAt - Date.now()));
     }
     let settled = false;
+    let cancelledByClose = false;
     let resolveAttempt;
     const attempt = new Promise((resolve) => { resolveAttempt = resolve; });
     const cancel = () => {
       if (settled) return;
       settled = true;
+      cancelledByClose = true;
       if (record.cancelAttempt === cancel) record.cancelAttempt = null;
       resolveAttempt({ ok: false, timedOut: true });
     };
@@ -426,7 +430,7 @@ export function createHostLink({
         registrations.delete(record);
         removeQueuedRecord(record);
       } else {
-        if (result?.timedOut !== true) record.failedSettled = true;
+        if (!cancelledByClose) record.failedSettled = true;
         trimFailedPendingRevocations();
       }
       pumpRevokeQueue();
