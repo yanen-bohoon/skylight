@@ -2609,6 +2609,16 @@ const adv002Probe = (present = true) => [{
   present,
   recognized: true,
 }];
+const adv002ProbeWithMac = (mac, present = true) => [{
+  probeRef: PROBE_REF,
+  kind: 'usb-jtag',
+  locator: `usb-jtag://303A:1001/${mac}`,
+  serial: mac,
+  serialNumber: mac,
+  mac,
+  present,
+  recognized: true,
+}];
 
 test('ADV-002 F1: unplugged state refresh reports offline link and stale unknown cores with preserved observedAt; session stays open', async (t) => {
   let clock = T0;
@@ -2672,6 +2682,64 @@ test('ADV-002 F1: unplugged state refresh reports offline link and stale unknown
   assert.equal(close.ok, true, JSON.stringify(close));
   assert.equal(close.value.closed, true);
   assert.equal(h.debugTools.stats().sessions, 0, '离线会话仍可显式 close');
+});
+
+test('ADV-002 rework 1: same-port board swap makes old session refresh report identity-changed offline without auto-close', async (t) => {
+  let clock = T0;
+  let currentProbe = adv002Probe(true);
+  const swappedMac = 'AA:BB:CC:DD:EE:42';
+  const h = makeHarness({ now: () => clock, enumerator: async () => currentProbe });
+  t.after(() => h.debugTools.dispose().catch(() => {}));
+  const open = await h.call('debug.session', OPEN_ARGS);
+  assert.equal(open.ok, true, JSON.stringify(open));
+  const sessionId = open.value.session.sessionId;
+  const generation = open.value.session.generation;
+
+  clock += 1000;
+  const online = await h.call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+  assert.equal(online.ok, true, JSON.stringify(online));
+  assert.equal(online.value.link.state, 'online', JSON.stringify(online.value.link));
+  const observedBefore = online.value.cores.find((core) => core.core === 0).observedAt;
+  const adapterRequestsBefore = h.created[0].count();
+
+  // 同一模拟端口/probeRef 换成另一块板（枚举 MAC 变化），旧会话必须识别身份变化而非继续报旧板在线。
+  currentProbe = adv002ProbeWithMac(swappedMac, true);
+  clock += 1000;
+  const swapped = await h.call('debug.session', { action: 'state', sessionId, generation, refresh: true });
+  assert.equal(swapped.ok, true, JSON.stringify(swapped));
+  assert.equal(swapped.value.refreshed, true, JSON.stringify(swapped));
+  assert.equal(swapped.value.stale, true, JSON.stringify(swapped));
+  assert.equal(swapped.value.link.state, 'offline', JSON.stringify(swapped.value.link));
+  assert.equal(swapped.value.link.reason, 'identity-changed', JSON.stringify(swapped.value.link));
+  assert.equal(swapped.value.link.identityChanged, true, JSON.stringify(swapped.value.link));
+  assert.equal(swapped.value.link.observedMac, swappedMac, JSON.stringify(swapped.value.link));
+  assert.equal(swapped.value.probe.link, 'offline', JSON.stringify(swapped.value.probe));
+  assert.equal(swapped.value.probe.reason, 'identity-changed', JSON.stringify(swapped.value.probe));
+  assert.equal(swapped.value.target.online, false, JSON.stringify(swapped.value.target));
+  for (const core of swapped.value.cores) {
+    assert.equal(core.state, 'unknown', JSON.stringify(core));
+    assert.equal(core.stale, true, JSON.stringify(core));
+    assert.equal(core.reason, 'identity-changed', JSON.stringify(core));
+    assert.equal(core.observedAt, observedBefore, '身份变化不冒充新观测，保留上次观测时间');
+  }
+  assert.equal(swapped.value.cores.find((core) => core.core === 0).lastKnownState, 'running');
+  assert.equal(h.created[0].count(), adapterRequestsBefore, '身份变化离线刷新不调用适配器读旧板状态');
+  assert.equal(swapped.value.session.state, 'open', '身份变化不自动关闭旧会话');
+  assert.equal(h.debugTools.stats().sessions, 1);
+  assert.equal(h.debugTools.stats().reservations, 1);
+
+  const close = await h.call('debug.session', { action: 'close', sessionId, generation });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  const rejectedSwapOpen = await h.call('debug.session', {
+    ...OPEN_ARGS,
+    requestId: 'adv002-swap-old-target-rejected',
+  });
+  assert.equal(rejectedSwapOpen.ok, false, JSON.stringify(rejectedSwapOpen));
+  assert.equal(rejectedSwapOpen.error.code, 'permission_denied', JSON.stringify(rejectedSwapOpen.error));
+  assert.equal(rejectedSwapOpen.error.details?.reason, 'device-mismatch', JSON.stringify(rejectedSwapOpen.error));
+  assert.equal(h.created.length, 1, '旧目标对新板仍拒绝，不构造第二个适配器');
+  assert.equal(h.debugTools.stats().sessions, 0);
+  assert.equal(h.debugTools.stats().reservations, 0);
 });
 
 test('ADV-002 F2: offline open preflight rejects explicitly with probe status; busy keeps reference and offline facts', async (t) => {
@@ -2773,8 +2841,15 @@ test('ADV-002 F1/F2 recovery: reinsert restores online refresh and explicit open
   assert.equal(offline.ok, true, JSON.stringify(offline));
   assert.equal(offline.value.link.state, 'offline', JSON.stringify(offline.value.link));
   assert.equal(offline.value.link.reason, 'device-unplugged', JSON.stringify(offline.value.link));
-  assert.equal(offline.value.cores[0].state, 'unknown');
-  assert.equal(offline.value.cores[0].observedAt, observedOnline);
+  const offlineCore0 = offline.value.cores.find((core) => core.core === 0);
+  const offlineCore1 = offline.value.cores.find((core) => core.core === 1);
+  assert.equal(offlineCore0.state, 'unknown');
+  assert.equal(offlineCore0.observedAt, observedOnline);
+  assert.equal(offlineCore0.stale, true, JSON.stringify(offlineCore0));
+  assert.equal(offlineCore1.state, 'unknown', JSON.stringify(offlineCore1));
+  assert.equal(offlineCore1.stale, true, JSON.stringify(offlineCore1));
+  assert.equal(offlineCore1.reason, 'device-unplugged', JSON.stringify(offlineCore1));
+  assert.ok(Number.isFinite(offlineCore1.offlineObservedAt), JSON.stringify(offlineCore1));
   const offlineOpen = await h.call('debug.session', { ...OPEN_ARGS, requestId: 'adv002-recovery-offline-open' });
   assert.equal(offlineOpen.ok, false, JSON.stringify(offlineOpen));
   assert.equal(offlineOpen.error.code, 'busy', JSON.stringify(offlineOpen.error));
@@ -2790,9 +2865,18 @@ test('ADV-002 F1/F2 recovery: reinsert restores online refresh and explicit open
   assert.equal(recovered.value.link.probePresent, true);
   assert.equal(recovered.value.stale, false);
   const core0 = recovered.value.cores.find((core) => core.core === 0);
+  const core1 = recovered.value.cores.find((core) => core.core === 1);
   assert.equal(core0.state, 'running', JSON.stringify(core0));
   assert.equal(core0.stale, undefined, JSON.stringify(core0));
+  assert.equal(core0.offlineObservedAt, undefined, JSON.stringify(core0));
+  assert.equal(core0.reason, undefined, JSON.stringify(core0));
   assert.equal(core0.observedAt, clock, '插回后刷新产生新的真实观测时间');
+  assert.equal(core1.state, 'unknown', JSON.stringify(core1));
+  assert.equal(core1.stale, undefined, '恢复在线后 CPU1 不保留 stale 离线标记', JSON.stringify(core1));
+  assert.equal(core1.offlineObservedAt, undefined, '恢复在线后 CPU1 不保留旧 offlineObservedAt', JSON.stringify(core1));
+  assert.notEqual(core1.reason, 'device-unplugged', JSON.stringify(core1));
+  assert.notEqual(core1.reason, 'probe-missing', JSON.stringify(core1));
+  assert.equal(core1.observedAt, clock, '恢复在线后双核观测时间一致更新');
   assert.equal(recovered.value.session.state, 'open');
 
   const close = await h.call('debug.session', { action: 'close', sessionId, generation });

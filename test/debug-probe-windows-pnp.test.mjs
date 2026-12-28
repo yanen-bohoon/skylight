@@ -1973,9 +1973,15 @@ test('ADV-001: exists!==true PnP records never authorize locator details through
 
     const miss = await harness.call('debug.session', openParams(`adv-001-${label}-open-miss`));
     assert.equal(miss.ok, false, `${label}: ${JSON.stringify(miss)}`);
-    assert.equal(miss.error.code, 'permission_denied', label);
-    assert.equal(miss.error.details?.reason, 'probe-ref-not-found', label);
+    assert.equal(miss.error.code, 'disconnected', label);
+    assert.equal(miss.error.details?.reason, 'device-unplugged', label);
+    assert.equal(miss.error.details?.offline, true, label);
+    assert.equal(miss.error.details?.probeStatus?.present, false, label);
+    assert.equal(miss.error.details?.probeStatus?.state, 'offline', label);
     assert.equal(miss.error.details?.enumerated, 0, label);
+    assert.equal(miss.error.executed, false, label);
+    assert.equal(miss.executed, false, label);
+    assert.equal(miss.outcome, 'not-executed', label);
     assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false, label);
     const missErrors = miss.error.details?.enumerationErrors ?? [];
     assert.equal(missErrors.length, 1, label);
@@ -2116,4 +2122,65 @@ test('ADV-001 + timeout budget: invalid config is redacted like other error cand
   assert.equal(timeoutProbes.value.enumeration.errors[0].reason, 'pnp-query-timeout');
   assert.equal(timeoutProbes.value.enumeration.errors[0].timeoutMs, 25);
   assert.equal(timeoutProbes.value.enumeration.errors[0].retryable, true);
+});
+
+test('ADV-002 rework: PnP-confirmed absence invalidates discovery selection and same requestId open retries after reinsert', async (t) => {
+  let current = makeRecord();
+  const harness = makeHarness(t, { pnpQuery: async () => [clone(current)] });
+  const discover = await harness.call('debug.session', { action: 'probes' });
+  assert.equal(discover.ok, true, JSON.stringify(discover));
+  assert.equal(discover.value.enumeration.matched, 1);
+  assert.equal(harness.debugTools.stats().discoveredSelections, 1, '成功发现后存在目标选择缓存');
+
+  current = makeRecord({ exists: false });
+  const callsBeforeAbsentOpen = harness.pnpCalls.length;
+  const requestId = 'adv-002-pnp-absent-retry';
+  const absentParams = openParams(requestId);
+  const miss = await harness.call('debug.session', absentParams);
+  assert.equal(miss.ok, false, JSON.stringify(miss));
+  assert.equal(miss.error.code, 'disconnected', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.reason, 'device-unplugged', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.offline, true, JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.probeStatus?.present, false, JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.probeStatus?.state, 'offline', JSON.stringify(miss.error));
+  assert.equal(miss.error.details?.enumerated, 0, JSON.stringify(miss.error));
+  assert.equal(Object.hasOwn(miss.error.details ?? {}, 'probeRef'), false, 'PnP 缺席离线拒绝仍不回显定位器');
+  assert.equal(miss.error.executed, false);
+  assert.equal(miss.executed, false);
+  assert.equal(miss.outcome, 'not-executed');
+  assert.ok(harness.pnpCalls.length > callsBeforeAbsentOpen, '缺席预检实际调用 PnP 枚举');
+  assert.equal(harness.debugTools.stats().discoveredSelections, 0, '确认缺席后失效该目标的选择缓存');
+  assert.equal(harness.created.length, 0, '缺席拒绝零适配器');
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp absent rejection');
+  for (const secret of ['COM20', SERIAL_INTERFACE_ID, JTAG_INTERFACE_ID, PARENT_ID]) {
+    assert.equal(JSON.stringify(miss).includes(secret), false, `PnP 缺席离线拒绝不得泄露 ${secret}`);
+  }
+
+  // 选择缓存失效不得放宽换板拒绝：确认缺席后同端口出现新 MAC，旧目标仍必须拒绝。
+  const swappedMac = 'AA:BB:CC:DD:EE:77';
+  current = makeRecord({ parentMac: swappedMac });
+  const swapped = await harness.call('debug.session', openParams('adv-002-pnp-swap-after-absent'));
+  assert.equal(swapped.ok, false, JSON.stringify(swapped));
+  assert.equal(swapped.error.code, 'permission_denied', JSON.stringify(swapped.error));
+  assert.equal(swapped.error.details?.reason, 'device-mismatch', JSON.stringify(swapped.error));
+  assert.equal(harness.created.length, 0, '缺席后换板仍拒绝，零适配器');
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp swap after absent');
+
+  // 插回原板后，同 requestId 的 open 不得命中旧拒绝缓存，必须重新枚举并成功。
+  current = makeRecord();
+  const callsBeforeRetry = harness.pnpCalls.length;
+  const retried = await harness.call('debug.session', absentParams);
+  assert.equal(retried.ok, true, JSON.stringify(retried));
+  assert.ok(harness.pnpCalls.length > callsBeforeRetry, '同 requestId 重试重新核实 PnP 枚举');
+  assert.equal(harness.created.length, 1, '插回后同 requestId 成功创建适配器');
+  assert.equal(harness.created[0].expectedSerial, MAC);
+  assert.equal(harness.created[0].adapterSerial, MAC);
+  const close = await harness.call('debug.session', {
+    action: 'close',
+    sessionId: retried.value.session.sessionId,
+    generation: retried.value.session.generation,
+    reason: 'adv-002-pnp-absent-retry-close',
+  });
+  assert.equal(close.ok, true, JSON.stringify(close));
+  assertCleanReservation(harness.debugTools, 'adv-002 pnp absent retry closed');
 });
