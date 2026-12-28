@@ -50,9 +50,16 @@ function debugFieldsOf(observation, baseAgent = null) {
     cpuHalted: observation.cpuHalted === true,
     link: observation.link ?? Object.freeze({ state: 'unknown' }),
     occupancy: observation.occupancy ?? 'unknown',
+    stale: observation.stale === true,
     agent: observation.agent ?? baseAgent ?? null,
     owner: observation.owner ?? null,
   };
+}
+
+function debugPresenceOf(observation, fallback = 'unknown') {
+  if (observation.state === 'open') return observation.link?.state === 'offline' ? 'offline' : 'online';
+  if (observation.state === 'closed') return 'offline';
+  return fallback;
 }
 
 /** 把观测投影合入已存在的 debug 运行期投影行，不丢原行已有的串口/SSH 公共字段。 */
@@ -60,8 +67,11 @@ function mergeDebugRow(row, observation) {
   return {
     ...row,
     ...debugFieldsOf(observation, row.agent ?? null),
-    // state/generation 以 debug 会话的权威记录为准；其余公共字段保持原样。
+    // state/generation/link 以 debug 会话的权威记录为准；其余公共字段保持原样。
     state: observation.state ?? row.state,
+    presence: debugPresenceOf(observation, row.presence ?? 'unknown'),
+    reachability: observation.link?.state ?? row.reachability,
+    interfacePresence: observation.link?.state ?? row.interfacePresence,
     ...observation.generation === undefined ? {} : { generation: observation.generation },
   };
 }
@@ -87,7 +97,9 @@ function synthesizedDebugRow(observation) {
     project: projectKey,
     openedBy: owner?.actor === 'human' ? 'human' : 'agent',
     openedAt: observation.openedAt ?? null,
-    presence: observation.state === 'open' ? 'online' : 'unknown',
+    presence: observation.state === 'open'
+      ? (linkState === 'offline' ? 'offline' : 'online')
+      : 'unknown',
     reachability: linkState,
     interfacePresence: linkState,
     active: false,

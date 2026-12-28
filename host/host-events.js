@@ -109,6 +109,9 @@ const DATA_SHAPE = Object.freeze({
       // `/events` 订阅过滤（只带 channelId 的订阅也能拒绝异 Channel 的 closed 帧）。
       if (typeof data.devSessionId === 'string' && data.devSessionId !== '') closed.devSessionId = data.devSessionId;
       if (typeof data.channelId === 'string' && data.channelId !== '') closed.channelId = data.channelId;
+      // debug 等不在串口注册表里的会话关闭后无法再查项目归属；发布前捕获的项目键
+      // 供项目级 /events 订阅过滤（global 订阅不受影响）。
+      if (typeof data.projectKey === 'string' && data.projectKey !== '') closed.projectKey = data.projectKey;
       return closed;
     },
   },

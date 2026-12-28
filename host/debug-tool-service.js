@@ -331,6 +331,7 @@ export function createDebugToolService({
   serial = null,
   evidence = null,
   audit = null,
+  events = null,
   env = process.env,
   now = Date.now,
   adapterFactory = null,
@@ -358,6 +359,7 @@ export function createDebugToolService({
   }
   const gateProblem = debugOpenOcdGateProblem(env);
   const active = enabled === true && gateProblem === null;
+  let eventBus = events !== null && typeof events === 'object' && typeof events.publish === 'function' ? events : null;
   const positiveBudget = (value) => {
     if (Number.isInteger(value) && value > 0) return value;
     if (typeof value === 'string' && /^[1-9][0-9]*$/.test(value.trim())) {
@@ -1786,6 +1788,144 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         ...state === 'halted' || state === 'running' ? {} : { unavailableReason: extra.reason ?? 'state-unknown' },
       });
     }
+    syncDebugStateEvent(record, { cause: 'state-change' });
+  }
+
+  /** 事件总线通知失败不回滚已发生的会话/硬件状态迁移（与 SerialLogService 同口径）。 */
+  function publishEvent(type, data) {
+    if (eventBus === null) return;
+    try {
+      eventBus.publish(type, data);
+    } catch {
+      // 通知失败不是状态迁移失败；壳会由下一次 reset/list 对账。
+    }
+  }
+
+  /**
+   * ADV-002 F1 同一口径（PR #30 对齐）：链路离线时把核状态标 stale/unknown 并保留上次
+   * 观测时间与 lastKnownState，不修改 record.observedAt（没有新的目标观测）。
+   */
+  function markCoreOffline(record, core, reason, offlineObservedAt) {
+    const previous = record.lastCores?.[core] ?? null;
+    const observedAt = Number.isFinite(previous?.observedAt)
+      ? previous.observedAt
+      : (Number.isFinite(record.observedAt) ? record.observedAt : record.openedAt);
+    const lastKnownState = typeof previous?.state === 'string' && previous.state !== '' ? previous.state : 'unknown';
+    record.lastCores = record.lastCores ?? {};
+    record.lastCores[core] = {
+      core,
+      state: 'unknown',
+      source: DEBUG_OPENOCD_SOURCE,
+      observedAt,
+      stale: true,
+      reason,
+      ...(lastKnownState === 'unknown' ? {} : { lastKnownState }),
+      ...(Number.isFinite(offlineObservedAt) ? { offlineObservedAt } : {}),
+    };
+  }
+
+  /**
+   * 同一份链路离线判定：优先复用 F1 写入的 record.link（探针枚举/刷新证据），
+   * 否则检查 OpenOCD 适配器的真实进程/链路状态（crash/link-drop 均在此归为 offline）。
+   * 返回的 link 对象保持 F1 证据形状（state/reason/source/probeRef/probePresent/observedAt）。
+   */
+  function linkEvidenceOf(record) {
+    const stored = isPlainObject(record.link) ? record.link : null;
+    if (stored?.state === 'offline') {
+      if (record.lastCores?.[0]?.stale !== true) {
+        for (const core of [0, 1]) {
+          markCoreOffline(record, core, stored.reason ?? 'link-offline', stored.observedAt ?? now());
+        }
+      }
+      return stored;
+    }
+    const stats = typeof record.adapter?.stats === 'function' ? record.adapter.stats() : null;
+    if (!isPlainObject(stats)) return stored;
+    const processGone = stats.processes === 0;
+    const linkDown = typeof stats.linkFailed === 'string' && stats.linkFailed !== '';
+    if (!processGone && !linkDown && stats.failed !== true) return stored;
+    const observedAt = now();
+    // 优先保留适配器锁存的具体 linkFailed 证据（进程退出时 OS 也可能先关 Tcl socket）；
+    // 仅有进程不在而无 link 原因时归为 tool-crashed。
+    const reason = linkDown ? stats.linkFailed : (processGone ? 'tool-crashed' : 'tool-failed');
+    const offline = {
+      state: 'offline',
+      reason,
+      source: DEBUG_OPENOCD_SOURCE,
+      probeRef: record.probeRef ?? null,
+      probePresent: stored?.probePresent !== false,
+      observedAt,
+    };
+    record.link = offline;
+    for (const core of [0, 1]) markCoreOffline(record, core, reason, observedAt);
+    return offline;
+  }
+
+  function debugEventProjectionOf(record) {
+    const observation = debugSessionObservationOf(record);
+    const offline = observation.link?.state === 'offline';
+    const presence = observation.state === 'open'
+      ? (offline ? 'offline' : 'online')
+      : (observation.state === 'closed' ? 'offline' : 'suspended');
+    return {
+      id: observation.sessionId,
+      sessionId: observation.sessionId,
+      devSessionId: observation.devSessionId,
+      workspaceDevSessionId: record.workspaceDevSessionId ?? observation.devSessionId,
+      channelId: observation.channelId,
+      source: 'debug',
+      endpointId: `debug:${observation.sessionId}`,
+      targetDeviceId: observation.deviceRef ?? null,
+      executionHostId: null,
+      projectKey: observation.projectKey,
+      sessionType: 'debug',
+      name: observation.sessionId,
+      project: observation.projectKey ?? null,
+      openedBy: record.owner?.actor === 'human' ? 'human' : 'agent',
+      openedAt: observation.openedAt,
+      state: observation.state,
+      presence,
+      reachability: observation.link?.state ?? 'unknown',
+      interfacePresence: observation.link?.state ?? 'unknown',
+      active: false,
+      unread: false,
+      kind: 'unknown',
+      deviceRef: observation.deviceRef ?? null,
+      probeRef: observation.probeRef ?? null,
+      generation: observation.generation,
+      cpu: observation.cpu,
+      cpuHalted: observation.cpuHalted,
+      link: observation.link,
+      stale: observation.stale,
+      occupancy: observation.occupancy,
+      agent: observation.agent,
+      owner: observation.owner,
+    };
+  }
+
+  function debugStateSignatureOf(record) {
+    const observation = debugSessionObservationOf(record);
+    return JSON.stringify({
+      state: observation.state,
+      link: observation.link?.state ?? null,
+      reason: observation.link?.reason ?? null,
+      stale: observation.stale === true,
+      cpu: observation.cpu?.state ?? null,
+      cpuStale: observation.cpu?.stale === true,
+      generation: observation.generation,
+    });
+  }
+
+  /** 状态变化只在签名变化时发一帧 session.state；open/close 由各自迁移点发专用事件。 */
+  function syncDebugStateEvent(record, { cause = null } = {}) {
+    if (eventBus === null) return;
+    if (!sessions.has(record.session.sessionId)) return;
+    if (record.closing === true) return;
+    const signature = debugStateSignatureOf(record);
+    if (record.lastEventSignature === signature) return;
+    record.lastEventSignature = signature;
+    const session = debugEventProjectionOf(record);
+    publishEvent('session.state', cause === null ? { session } : { session, cause });
   }
 
   function sessionValue(record) {
@@ -3624,6 +3764,14 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       haltLease: null,
       openedAt: now(),
       observedAt: now(),
+      link: {
+        state: 'online',
+        reason: null,
+        source: DEBUG_OPENOCD_SOURCE,
+        probeRef: probe.probeRef,
+        probePresent: true,
+        observedAt: now(),
+      },
       evidence,
       owner: identityOf(ctx),
       onClose: params.onClose ?? 'leave',
@@ -3704,6 +3852,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     updateCore(record, 0, record.lastCores[0].state, record.lastCores[0].reason === undefined ? {} : { reason: record.lastCores[0].reason });
     updateCore(record, 1, 'unknown', { reason: record.lastCores[1].reason });
     appendOperation(record, 'debug.session.open', 'succeeded', operationId, { open: true });
+    record.lastEventSignature = debugStateSignatureOf(record);
+    publishEvent('session.opened', { session: debugEventProjectionOf(record) });
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId,
       runId: run.runId,
@@ -3970,25 +4120,60 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       refreshed = true;
     }
     const observedAt = record.observedAt ?? record.openedAt;
-    const stale = now() - observedAt > 5_000;
+    const linkEvidence = linkEvidenceOf(record);
+    const link = linkEvidence ?? {
+      state: 'online',
+      reason: null,
+      source: DEBUG_OPENOCD_SOURCE,
+      probeRef: record.probeRef ?? null,
+      probePresent: true,
+      observedAt,
+    };
+    const linkOffline = link.state === 'offline';
+    const stale = linkOffline || now() - observedAt > 5_000;
+    syncDebugStateEvent(record, { cause: refreshed ? 'state-refresh' : null });
     recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_session, 'succeeded', null, {
       sessionId: record.session.sessionId,
       runId: record.runId,
       deviceId: record.deviceId,
-      reason: refreshed ? 'state-refresh' : 'state-cached',
+      reason: refreshed ? (linkOffline ? 'state-refresh-offline' : 'state-refresh') : 'state-cached',
     });
     return debugEnvelopeOk({
       action: 'state',
       session: sessionValue(record),
       observedAt,
       stale,
-      reason: stale ? 'cache-older-than-5s' : 'cache',
+      reason: linkOffline ? link.reason : (stale ? 'cache-older-than-5s' : 'cache'),
       refreshed,
-      probe: { endpointId: record.endpointId, generation: record.endpointGeneration, link: 'online' },
-      link: { state: 'online', source: DEBUG_OPENOCD_SOURCE },
+      probe: {
+        endpointId: record.endpointId,
+        generation: record.endpointGeneration,
+        link: linkOffline ? 'offline' : 'online',
+        ...(linkOffline ? { present: false, reason: link.reason } : {}),
+      },
+      link: {
+        state: link.state,
+        source: link.source ?? DEBUG_OPENOCD_SOURCE,
+        reason: link.reason ?? null,
+        probeRef: link.probeRef ?? record.probeRef ?? null,
+        probePresent: linkOffline ? false : link.probePresent !== false,
+        observedAt: link.observedAt ?? observedAt,
+        ...(linkOffline ? {
+          enumerated: link.enumerated ?? null,
+          ...(link.enumeration === undefined ? {} : { enumeration: link.enumeration }),
+          ...(link.identityChanged === true
+            ? {
+              identityChanged: true,
+              ...(link.observedMac === undefined ? {} : { observedMac: link.observedMac }),
+            }
+            : {}),
+          ...(link.target === undefined || link.target === null ? {} : { target: link.target }),
+        } : {}),
+      },
       target: {
         deviceId: record.deviceId,
         mac: record.evidence.mac,
+        online: !linkOffline,
         cpu0Examined: true,
         cpu1Examination: record.evidence.cpu1Examination ?? 'unknown',
         dualCoreClaim: false,
@@ -4266,7 +4451,15 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     };
     record.repair = repair;
     sessions.delete(id);
+    record.lastEventSignature = null;
     closedSessions.set(id, record);
+    publishEvent('session.closed', {
+      id,
+      closedAt: record.closedAt,
+      devSessionId: record.devSessionId ?? id,
+      channelId: record.channelId ?? `${id}:${CHANNEL_ROLE.DEBUG}`,
+      ...(typeof record.projectKey === 'string' && record.projectKey !== '' ? { projectKey: record.projectKey } : {}),
+    });
     while (closedSessions.size > DEBUG_LIMITS.closedSessionCacheSize) {
       const oldest = closedSessions.keys().next().value;
       closedSessions.delete(oldest);
@@ -7423,12 +7616,31 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
    */
   function debugSessionObservationOf(record) {
     const sessionId = record.session.sessionId;
+    const internal = record.session.state;
+    // 先取真实 link/进程证据（可能同步把核标 stale/unknown），再读 core 快照。
+    const linkEvidence = linkEvidenceOf(record);
     const core0 = record.lastCores?.[0] ?? {
       core: 0, state: 'unknown', source: DEBUG_OPENOCD_SOURCE, observedAt: null, reason: 'not-observed',
     };
     const cpuState = typeof core0.state === 'string' && core0.state !== '' ? core0.state : 'unknown';
-    const internal = record.session.state;
-    const linkState = internal === 'open' ? 'online' : (internal === 'closed' ? 'offline' : 'unknown');
+    const observedAt = Number.isFinite(record.observedAt) ? record.observedAt : record.openedAt;
+    const linkState = linkEvidence?.state === 'offline'
+      ? 'offline'
+      : (internal === 'open' ? 'online' : (internal === 'closed' ? 'offline' : 'unknown'));
+    const offline = linkState === 'offline';
+    const link = Object.freeze({
+      state: linkState,
+      source: linkEvidence?.source ?? DEBUG_OPENOCD_SOURCE,
+      reason: linkState === 'offline' ? (linkEvidence?.reason ?? null) : null,
+      probeRef: linkEvidence?.probeRef ?? record.probeRef ?? null,
+      probePresent: linkState === 'offline'
+        ? linkEvidence?.probePresent === true
+        : (internal === 'open' ? linkEvidence?.probePresent !== false : false),
+      observedAt: Number.isFinite(linkEvidence?.observedAt)
+        ? linkEvidence.observedAt
+        : (Number.isFinite(observedAt) ? observedAt : null),
+    });
+    const stale = offline || (Number.isFinite(observedAt) && now() - observedAt > 5_000);
     const reservation = reservationOfRecord(record);
     const occupancy = reservation === null
       ? 'unknown'
@@ -7438,6 +7650,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const agent = typeof record.owner?.agent === 'string' && record.owner.agent !== ''
       ? record.owner.agent
       : null;
+    const cpuStale = core0.stale === true;
     return Object.freeze({
       sessionId,
       devSessionId: record.devSessionId ?? sessionId,
@@ -7449,12 +7662,17 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       generation: record.generation,
       cpu: Object.freeze({
         state: cpuState,
-        halted: cpuState === 'halted',
+        halted: cpuState === 'halted' && !cpuStale,
         source: typeof core0.source === 'string' && core0.source !== '' ? core0.source : DEBUG_OPENOCD_SOURCE,
         observedAt: Number.isFinite(core0.observedAt) ? core0.observedAt : null,
+        ...(cpuStale ? { stale: true } : {}),
+        ...(typeof core0.reason === 'string' && core0.reason !== '' ? { reason: core0.reason } : {}),
+        ...(typeof core0.lastKnownState === 'string' ? { lastKnownState: core0.lastKnownState } : {}),
+        ...(Number.isFinite(core0.offlineObservedAt) ? { offlineObservedAt: core0.offlineObservedAt } : {}),
       }),
-      cpuHalted: cpuState === 'halted',
-      link: Object.freeze({ state: linkState, source: DEBUG_OPENOCD_SOURCE }),
+      cpuHalted: cpuState === 'halted' && !cpuStale,
+      link,
+      stale,
       occupancy,
       agent,
       owner: Object.freeze({ ...record.owner }),
@@ -7469,7 +7687,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     const rows = [];
     for (const record of sessions.values()) {
       if (!entryVisible({ projectKey: record.projectKey }, resolved)) continue;
-      rows.push(debugSessionObservationOf(record));
+      const observation = debugSessionObservationOf(record);
+      rows.push(observation);
+      syncDebugStateEvent(record, {
+        cause: observation.link?.state === 'offline' ? (observation.link.reason ?? 'link-offline') : null,
+      });
     }
     return rows;
   }
@@ -7701,7 +7923,10 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return { ok: failed.length === 0, sessions: results.length, results, failed: failed.length };
   }
   if (!deferLedger) acquireLedger();
-  return Object.freeze({ command, feedbackFor, operationsFor, listSessionObservations, stats, dispose, deviceClaims: claimStore });
+  function setEvents(next) {
+    eventBus = next !== null && typeof next === 'object' && typeof next.publish === 'function' ? next : null;
+  }
+  return Object.freeze({ command, feedbackFor, operationsFor, listSessionObservations, setEvents, stats, dispose, deviceClaims: claimStore });
 }
 
 /** 供测试直接验证样本口径（A6 的纯计算部分）。 */

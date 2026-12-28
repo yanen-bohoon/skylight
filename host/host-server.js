@@ -365,6 +365,10 @@ export function createHostServer({
     if (projection !== null) {
       return entryVisible({ projectKey: projection.project, dshSessionId: projection.dshSessionId }, scope);
     }
+    // 关闭帧可能自带发布前捕获的 projectKey（如不在串口注册表里的 debug 会话）。
+    if (typeof data.projectKey === 'string' && data.projectKey !== '') {
+      return entryVisible({ projectKey: data.projectKey }, scope);
+    }
     const id = typeof data.id === 'string' && data.id !== ''
       ? data.id
       : (typeof data.activeSessionId === 'string' && data.activeSessionId !== '' ? data.activeSessionId : null);

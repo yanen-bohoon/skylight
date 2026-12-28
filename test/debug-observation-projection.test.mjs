@@ -6,6 +6,8 @@
  *   增列 debugSessions 并合入 sessions 中同一条 debug 行（sessionId/deviceRef/probeRef/
  *   state/generation/cpu halt/link/占用/持有 agent）；
  * - 关闭后从 sessions.list 与 sessions.reset 消失；
+ * - 断链/进程崩溃后投影按真实 link/进程证据标 offline/stale（对齐 PR #30 F1 字段口径）；
+ * - debug open/close/状态变更发布 session.* 观测事件，已连接窗口重拉后实时增删行；
  * - 项目令牌只看到本项目 debug 会话（global 才列全部），且投影不含宿主路径/探针定位器；
  * - 替身 debug 服务与旧桩：没有观测接口时保持旧形状；有接口时同步过滤并合成只读行。
  */
@@ -57,7 +59,7 @@ after(async () => {
   for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
 });
 
-async function createObservedHost(t) {
+async function createObservedHost(t, { adapterMode = 'normal', settleFailMs = null, connectSettleMs = 100 } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-observation-'));
   tempDirs.push(workDir);
   const home = join(workDir, 'home');
@@ -84,15 +86,16 @@ async function createObservedHost(t) {
       env: {
         ...process.env,
         ...env,
-        FAKE_OPENOCD_MODE: 'normal',
+        FAKE_OPENOCD_MODE: adapterMode,
         FAKE_OPENOCD_MAC: expectedSerial,
+        ...settleFailMs === null ? {} : { FAKE_SETTLE_FAIL_MS: String(settleFailMs) },
       },
       expectedSerial,
       adapterSerial: expectedSerial,
       requestTimeoutMs: 2000,
       startupTimeoutMs: 5000,
       connectTimeoutMs: 1500,
-      connectionLogSettleMs: 100,
+      connectionLogSettleMs: connectSettleMs,
       closeGraceMs: 300,
       killWaitMs: 2000,
     });
@@ -105,7 +108,23 @@ async function createObservedHost(t) {
       diagnostics: () => raw.diagnostics(),
     };
   };
-  const debugTools = createDebugToolService({
+  let debugTools = null;
+  const snapshotOf = (scope) => {
+    let listed = [];
+    try {
+      listed = sessions.listSessions({ scope });
+    } catch {
+      listed = [];
+    }
+    const observed = observeSessionsWithDebug(listed, debugTools, scope);
+    return {
+      sessions: observed.sessions,
+      ...observed.debugSessions === null ? {} : { debugSessions: observed.debugSessions },
+      projectKey: scope.level === 'project' ? scope.projectKey : null,
+    };
+  };
+  const events = new HostEvents({ now, snapshot: snapshotOf });
+  debugTools = createDebugToolService({
     enabled: true,
     devices,
     env,
@@ -113,6 +132,7 @@ async function createObservedHost(t) {
     registry,
     clientRegistry: clients,
     controlAuthorizer,
+    events,
     enumerateProbes: async () => [
       probeOf(MAC_A, PROBE_A),
       probeOf(MAC_B, PROBE_B),
@@ -132,36 +152,27 @@ async function createObservedHost(t) {
   const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B, agent: 'agent-beta' }).token;
   const tokenC = clients.register({ kind: 'mcp', projectKey: PROJECT_C, agent: 'agent-gamma' }).token;
   const call = (action, params = {}, token = ROOT_TOKEN) => harness.call(action, params, { token });
-  const debug = (action, projectKey, params = {}, token = tokenA) => harness.dispatcher.dispatchDebug(
+  const debugAction = (toolAction, projectKey, params = {}, token = tokenA) => harness.dispatcher.dispatchDebug(
     {
-      action: 'debug.session',
-      params: { projectKey, action, ...params },
+      action: toolAction,
+      params: { projectKey, ...params },
       client: { kind: 'mcp', pid: 1 },
     },
     { token },
   );
-  const snapshotOf = (scope) => {
-    let listed = [];
-    try {
-      listed = sessions.listSessions({ scope });
-    } catch {
-      listed = [];
-    }
-    const observed = observeSessionsWithDebug(listed, debugTools, scope);
-    return {
-      sessions: observed.sessions,
-      ...observed.debugSessions === null ? {} : { debugSessions: observed.debugSessions },
-      projectKey: scope.level === 'project' ? scope.projectKey : null,
-    };
-  };
-  const events = new HostEvents({ now, snapshot: snapshotOf });
+  const debug = (action, projectKey, params = {}, token = tokenA) => debugAction(
+    'debug.session',
+    projectKey,
+    { action, ...params },
+    token,
+  );
   t.after(async () => {
     await debugTools.dispose().catch(() => {});
     for (const raw of rawAdapters) await raw.close().catch(() => {});
   });
   return {
     workDir, home, registry, sessions, debugTools, harness, events,
-    clients, tokenA, tokenB, tokenC, call, debug,
+    clients, tokenA, tokenB, tokenC, call, debug, debugAction, rawAdapters,
   };
 }
 
@@ -378,4 +389,137 @@ test('替身 debug 服务：观测接口缺失保持旧形状；有接口时按 
   const global = observeSessionsWithDebug([], stub, GLOBAL_SCOPE);
   assert.deepEqual(global.debugSessions.map((entry) => entry.sessionId), ['dbg-os-1', 'dbg-os-2']);
   assert.deepEqual(global.sessions.map((entry) => entry.id), ['dbg-os-1', 'dbg-os-2']);
+});
+
+const sleep = (ms) => new Promise((done) => { setTimeout(done, ms); });
+
+const findDebugRow = (listed, sessionId) => {
+  const observation = listed.value.debugSessions.find((entry) => entry.sessionId === sessionId);
+  const row = listed.value.sessions.find((entry) => entry.id === sessionId);
+  assert.ok(observation, `missing debug observation ${sessionId}`);
+  assert.ok(row, `missing merged debug row ${sessionId}`);
+  return { observation, row, reset: null };
+};
+
+test('断链/进程崩溃后观测投影离线且 stale（对齐 PR #30 F1 证据口径）', async (t) => {
+  for (const scenario of [
+    // 进程退出时 OS 可能先关闭 Tcl socket，适配器锁存的 linkFailed=tcl-link-closed 是同一离线证据；
+    // 断链例进程随后也被适配器回收，两者都以真实 link/进程 evidence 判 offline/stale。
+    { mode: 'crash-during-settle', reason: 'tcl-link-closed', adapterOffline: (stats) => stats.processes === 0 },
+    { mode: 'link-drop-settle', reason: 'tcl-link-closed', adapterOffline: (stats) => stats.linkFailed === 'tcl-link-closed' },
+  ]) {
+    const h = await createObservedHost(t, {
+      adapterMode: scenario.mode,
+      settleFailMs: 850,
+      connectSettleMs: 100,
+    });
+    const opened = await h.debug('open', PROJECT_A, {
+      deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: `obs-${scenario.mode}`,
+    }, h.tokenA);
+    assert.equal(opened.ok, true, JSON.stringify(opened));
+    const session = opened.value.session;
+
+    // 打开在 100ms settle 后成功；850ms 时注入故障；1400ms 时必须已被适配器观测到。
+    await sleep(1400);
+    const stats = [...h.rawAdapters][0].stats();
+    assert.equal(scenario.adapterOffline(stats), true, `${scenario.mode} fixture did not trip: ${JSON.stringify(stats)}`);
+
+    const listed = await h.call('sessions.list');
+    assert.equal(listed.ok, true, JSON.stringify(listed));
+    const { observation, row } = findDebugRow(listed, session.sessionId);
+    for (const [label, entry] of [['debugSessions', observation], ['sessions row', row]]) {
+      assert.equal(entry.state, 'open', `${scenario.mode} ${label} 不自动关闭会话`);
+      assert.equal(entry.stale, true, `${scenario.mode} ${label} 必须标 stale`);
+      assert.equal(entry.link?.state, 'offline', `${scenario.mode} ${label} link 必须离线: ${JSON.stringify(entry.link)}`);
+      assert.equal(entry.link?.reason, scenario.reason, `${scenario.mode} ${label} reason`);
+      assert.equal(entry.link?.source, 'openocd', `${scenario.mode} ${label} source`);
+      assert.equal(entry.cpu?.state, 'unknown', `${scenario.mode} ${label} cpu 必须 stale/unknown`);
+      assert.equal(entry.cpu?.stale, true, `${scenario.mode} ${label} cpu.stale`);
+      assert.equal(entry.cpu?.reason, scenario.reason, `${scenario.mode} ${label} cpu.reason`);
+      assert.equal(entry.cpuHalted, false, `${scenario.mode} ${label} 不得冒充 halted`);
+      assert.equal(typeof entry.cpu?.observedAt, 'number', `${scenario.mode} ${label} 保留上次观测时间`);
+    }
+
+    const [reset] = h.events.subscribe({ scope: GLOBAL_SCOPE });
+    const resetObservation = reset.data.debugSessions.find((entry) => entry.sessionId === session.sessionId);
+    const resetRow = reset.data.sessions.find((entry) => entry.id === session.sessionId);
+    assert.equal(resetObservation?.link?.state, 'offline', `${scenario.mode} reset debugSessions 离线`);
+    assert.equal(resetObservation?.link?.reason, scenario.reason, `${scenario.mode} reset reason`);
+    assert.equal(resetObservation?.stale, true, `${scenario.mode} reset stale`);
+    assert.equal(resetObservation?.cpu?.stale, true, `${scenario.mode} reset cpu stale`);
+    assert.equal(resetRow?.link?.state, 'offline', `${scenario.mode} reset sessions 行离线`);
+    assert.equal(resetRow?.stale, true, `${scenario.mode} reset sessions 行 stale`);
+
+    const closed = await h.debug('close', PROJECT_A, {
+      devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-offline-close',
+    }, h.tokenA);
+    assert.equal(closed.ok, true, JSON.stringify(closed));
+  }
+});
+
+test('已连接窗口：debug open/close/状态变更事件驱动实时增删行（旧红新绿）', async (t) => {
+  const h = await createObservedHost(t);
+  const windowState = { frames: [], listed: null, pending: [] };
+  const unsubscribe = h.events.onFrame((frame) => {
+    windowState.frames.push(frame);
+    if (frame.type === 'session.opened' || frame.type === 'session.closed' || frame.type === 'session.state') {
+      // 与 Rune host_source.rs 相同：任一 session.* 事件触发 sessions.list 重拉。
+      windowState.pending.push(h.call('sessions.list').then((listed) => {
+        windowState.listed = listed;
+      }));
+    }
+  });
+  t.after(() => unsubscribe());
+  const [initial] = h.events.subscribe({ scope: GLOBAL_SCOPE });
+  windowState.listed = { ok: true, value: initial.data };
+  assert.equal(initial.data.sessions.some((entry) => entry.sessionType === 'debug'), false);
+
+  const flushWindow = async () => {
+    const pending = windowState.pending.splice(0);
+    await Promise.all(pending);
+    assert.equal(windowState.listed.ok, true, JSON.stringify(windowState.listed));
+  };
+
+  const opened = await h.debug('open', PROJECT_A, {
+    deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'obs-window-open',
+  }, h.tokenA);
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const session = opened.value.session;
+  assert.ok(
+    windowState.frames.some((frame) => frame.type === 'session.opened' && frame.data.session?.id === session.sessionId),
+    `open 必须发 session.opened: ${JSON.stringify(windowState.frames.map((frame) => frame.type))}`,
+  );
+  await flushWindow();
+  const afterOpen = windowState.listed.value.sessions.find((entry) => entry.id === session.sessionId);
+  assert.ok(afterOpen, '已连窗口在 debug open 后应出现该行');
+  assert.equal(afterOpen.sessionType, 'debug');
+  assert.equal(windowState.listed.value.debugSessions.some((entry) => entry.sessionId === session.sessionId), true);
+
+  // 状态变更：halt/resume 后发 session.state，窗口重拉看到最新 cpu 状态。
+  const action = afterOpen.cpu?.state === 'running' ? 'halt' : 'resume';
+  const control = await h.debugAction('debug.control', PROJECT_A, {
+    action,
+    devSessionId: session.devSessionId,
+    generation: session.generation,
+    requestId: `obs-window-${action}`,
+  }, h.tokenA);
+  assert.equal(control.ok, true, JSON.stringify(control));
+  assert.ok(
+    windowState.frames.some((frame) => frame.type === 'session.state' && frame.data.session?.id === session.sessionId),
+    `状态变更必须发 session.state: ${JSON.stringify(windowState.frames.map((frame) => frame.type))}`,
+  );
+  await flushWindow();
+  const afterState = windowState.listed.value.sessions.find((entry) => entry.id === session.sessionId);
+  assert.equal(afterState.cpu?.state, control.value.after ?? (action === 'halt' ? 'halted' : 'running'));
+
+  const closed = await h.debug('close', PROJECT_A, {
+    devSessionId: session.devSessionId, generation: session.generation, reason: 'obs-window-close',
+  }, h.tokenA);
+  assert.equal(closed.ok, true, JSON.stringify(closed));
+  const closedFrame = windowState.frames.find((frame) => frame.type === 'session.closed' && frame.data.id === session.sessionId);
+  assert.ok(closedFrame, `close 必须发 session.closed: ${JSON.stringify(windowState.frames.map((frame) => frame.type))}`);
+  assert.equal(closedFrame.data.projectKey, PROJECT_A, '关闭帧保留项目归属供项目级订阅过滤');
+  await flushWindow();
+  assert.equal(windowState.listed.value.sessions.some((entry) => entry.id === session.sessionId), false, '已连窗口在 debug close 后应移除该行');
+  assert.equal(windowState.listed.value.debugSessions.some((entry) => entry.sessionId === session.sessionId), false);
 });

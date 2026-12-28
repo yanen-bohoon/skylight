@@ -126,14 +126,10 @@ pub struct DebugSessionInfo {
 }
 
 impl DebugSessionInfo {
-    /// 工作区树里的只读摘要：deviceRef / probeRef / CPU / 链路 / 占用 / 持有 Agent。
+    /// 工作区树里的只读摘要：先放 CPU / 链路 / 占用等关键状态，再放 deviceRef /
+    /// probeRef / 持有 Agent，避免窄行单行截断时把 CPU 等关键字段遮住。
     pub fn summary(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
-        let device = if self.device_ref.is_empty() { "设备未知" } else { self.device_ref.as_str() };
-        parts.push(device.to_string());
-        if !self.probe_ref.is_empty() {
-            parts.push(format!("探针 {}", self.probe_ref));
-        }
         parts.push(if self.cpu_halted {
             "CPU 已暂停".to_string()
         } else {
@@ -155,6 +151,11 @@ impl DebugSessionInfo {
                 _ => "未知",
             }
         ));
+        let device = if self.device_ref.is_empty() { "设备未知" } else { self.device_ref.as_str() };
+        parts.push(device.to_string());
+        if !self.probe_ref.is_empty() {
+            parts.push(format!("探针 {}", self.probe_ref));
+        }
         if !self.agent.is_empty() {
             parts.push(format!("Agent {}", self.agent));
         }
