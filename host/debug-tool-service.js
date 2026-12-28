@@ -6547,7 +6547,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
               stopId: record.stop?.stopId ?? null, core: 0, reason: 'halt', stage: 'complete', requestId,
             });
-            mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId));
+            mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
             return debugEnvelopeOk(takeoverEnvelope({
               action: 'halt', operationId: textOf(ctx?.operationId), core: 0,
               changed: reply.value?.changed === true,
@@ -6574,7 +6574,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
                 sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
                 stopId: stop.stopId, core: 0, reason: 'resume-halted', stage: 'verify_resume', requestId,
               });
-            mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId));
+            mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
             if (hit.reason === 'halted') {
               return debugEnvelopeError('state_unknown', 'resume 后目标 halted，原因未知', {
                 stage: 'verify_resume', executed: true, reference: stop.stopId,
@@ -6594,7 +6594,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           }
           updateCore(record, 0, 'running');
           if (record.stop?.cores?.[0] !== undefined) record.stop.cores[0].after = 'running';
-          mark(record, 'debug.control.resume', 'succeeded', textOf(ctx?.operationId));
+          mark(record, 'debug.control.resume', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
           recordAudit(auditCtx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
             sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
             stopId: record.stop?.stopId ?? null, core: 0, reason: 'resume', stage: 'complete', requestId,

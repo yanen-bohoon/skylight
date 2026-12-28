@@ -1654,8 +1654,13 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
         }
         return tree;
     }
-    if s.host_sessions.is_empty() && s.host_projects.is_empty() {
-        // 只有 Host 确认「确实没有会话」才显示空态。
+    let cleanup_visible = s.debug_cleanup_failed.as_ref().filter(|failure| {
+        !s.host_sessions
+            .iter()
+            .any(|session| session.id == failure.session_id && session.is_debug())
+    });
+    if s.host_sessions.is_empty() && s.host_projects.is_empty() && cleanup_visible.is_none() {
+        // 只有 Host 确认「确实没有会话」且无本地清理未确认现场时才显示空态。
         return tree.child(tree_empty(s, t));
     }
     let query = if s.tree_search_open { s.tree_search.text.trim().to_lowercase() } else { String::new() };
@@ -1667,6 +1672,23 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
         }
         let label = crate::projects::project_display_name(&session.project, &s.host_projects);
         format!("{} {} {} {}", session.title(), session.endpoint(), label, session.agent)
+            .to_lowercase()
+            .contains(&query)
+    };
+    let cleanup_matches = |failure: &crate::DebugCleanupFailure| {
+        if query.is_empty() {
+            return true;
+        }
+        let label = crate::projects::project_display_name(&failure.project, &s.host_projects);
+        format!(
+            "{} {} {} {} {} {}",
+            failure.name,
+            failure.session_id,
+            failure.device_ref,
+            failure.code,
+            failure.reason,
+            label
+        )
             .to_lowercase()
             .contains(&query)
     };
@@ -1683,10 +1705,21 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
             keys.push(key);
         }
     }
-    // 注册项目始终显示（含 0 会话）；未分组只在有会话时才占一行（旧版树口径）。
+    if let Some(failure) = cleanup_visible {
+        if cleanup_matches(failure) {
+            let key = crate::projects::project_group_key(&failure.project);
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    // 注册项目始终显示（含 0 会话）；未分组只在有会话/本地现场时才占一行（旧版树口径）。
     let has_ungrouped = s.host_sessions.iter().any(|session| {
         crate::projects::project_group_key(&session.project) == crate::projects::UNCATEGORIZED_KEY
             && matches(session)
+    }) || cleanup_visible.is_some_and(|failure| {
+        crate::projects::project_group_key(&failure.project) == crate::projects::UNCATEGORIZED_KEY
+            && cleanup_matches(failure)
     });
     if has_ungrouped && !keys.iter().any(|key| key == crate::projects::UNCATEGORIZED_KEY) {
         keys.push(crate::projects::UNCATEGORIZED_KEY.to_string());
@@ -1702,16 +1735,29 @@ fn host_tree(s: &State, t: &tokens::Tokens) -> El {
             .iter()
             .filter(|session| crate::projects::project_group_key(&session.project) == key && matches(session))
             .collect();
-        let count = in_project.len();
+        let cleanup_in_project: Vec<&crate::DebugCleanupFailure> = cleanup_visible
+            .filter(|failure| {
+                crate::projects::project_group_key(&failure.project) == key
+                    && cleanup_matches(failure)
+            })
+            .into_iter()
+            .collect();
+        let count = in_project.len() + cleanup_in_project.len();
         // 旧 tree.js:961：搜索时全展开（SEARCH_EXPANDED_MEMORY），不藏命中行。
         let expanded = searching || !s.host_project_collapsed.contains(&key);
         let child_active = in_project
             .iter()
-            .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()));
+            .any(|session| s.host_selected.as_deref() == Some(session.id.as_str()))
+            || cleanup_in_project
+                .iter()
+                .any(|failure| s.host_selected.as_deref() == Some(failure.session_id.as_str()));
         tree = tree.child(host_project_row(s, t, &key, &label, count, expanded, child_active));
         if expanded {
             for session in in_project {
                 tree = tree.child(host_session_row(s, session, t));
+            }
+            for failure in cleanup_in_project {
+                tree = tree.child(host_cleanup_failure_row(s, failure, t));
             }
         }
     }
@@ -2206,6 +2252,94 @@ fn host_debug_session_row(s: &State, session: &host_source::SessionInfo, t: &tok
         .child(text(summary).font(tokens::UI_12).color(t.text3).truncate())
 }
 
+/// 清理未确认的调试会话行：即使已切到其它会话或 Host 列表不再返回该行，
+/// 仍在侧栏保留可重新选中的本地现场行；无内联动作按钮。
+fn host_cleanup_failure_row(
+    s: &State,
+    failure: &crate::DebugCleanupFailure,
+    t: &tokens::Tokens,
+) -> El {
+    let selected = s.host_selected.as_deref() == Some(failure.session_id.as_str());
+    let hovered = s.host_session_hover.as_deref() == Some(failure.session_id.as_str());
+    let title = if failure.name.trim().is_empty() {
+        failure.session_id.clone()
+    } else {
+        failure.name.clone()
+    };
+    let detail = if failure.reason.is_empty() {
+        failure.code.clone()
+    } else {
+        format!("{} · {}", failure.code, failure.reason)
+    };
+    let summary = if failure.device_ref.is_empty() {
+        detail.clone()
+    } else {
+        format!("{} · {}", failure.device_ref, detail)
+    };
+    let accessibility = format!("调试会话 {}（清理未确认：{}）", title, detail);
+    let click_id = failure.session_id.clone();
+    let hover_id = failure.session_id.clone();
+    col()
+        .key(format!("host-debug-session-{}", failure.session_id))
+        .w_full()
+        .h(46.0)
+        .pl(31.0)
+        .pr(5.0)
+        .py(3.0)
+        .radius(12.0)
+        .border_sides([0.0, 3.0, 0.0, 3.0], Color::TRANSPARENT)
+        .fill(if selected || hovered { t.hover } else { Color::TRANSPARENT })
+        .hover_fill(t.hover)
+        .justify_center()
+        .gap(1.0)
+        .focusable(true)
+        .role("treeitem")
+        .label(accessibility)
+        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+            select_host_session(s, &click_id);
+            s.host_menu = None;
+            s.project_menu = None;
+            s.host_rename_inline = None;
+            s.rename_failed = None;
+        })
+        .on_hover_change(move |s: &mut State, over: bool, _tx: &mut rune::Tx| {
+            if over {
+                s.host_session_hover = Some(hover_id.clone());
+            } else if s.host_session_hover.as_deref() == Some(hover_id.as_str()) {
+                s.host_session_hover = None;
+            }
+        })
+        .child(
+            row()
+                .h(20.0)
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().key("origin-badge")
+                        .h(16.0)
+                        .min_w(16.0)
+                        .px(5.0)
+                        .radius(5.0)
+                        .fill(t.bg3)
+                        .center()
+                        .child(text("调试").font(tokens::UI_10_STRONG).color(t.text2)),
+                )
+                .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, t.warn).key("debug-row-dot")))
+                .child(text(title).font(tokens::UI_14_MED).color(t.text1).truncate().grow(1.0))
+                .child(
+                    el().key("debug-cleanup-badge")
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(9.0)
+                        .fill(t.danger_soft)
+                        .center()
+                        .child(text("清理未确认").font(tokens::UI_11).color(t.danger)),
+                ),
+        )
+        .child(text(summary).font(tokens::UI_12).color(t.text3).truncate())
+}
+
 fn debug_badge(key: &'static str, label: &'static str, fg: Color, bg: Color, _t: &tokens::Tokens) -> El {
     el()
         .key(key)
@@ -2409,18 +2543,19 @@ fn debug_confirm_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> Option<El> 
 /// 新建/重连/步进/断点/寄存器/内存/复位/烧录/实验等入口，也不停止 Agent 任务。
 fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
     let selected = s.host_selected.as_deref()?;
-    let cleanup = s
-        .debug_cleanup_failed
-        .as_ref()
-        .filter(|failure| failure.session_id == selected)
+    let live_session = host_session(s, selected)
+        .filter(|session| session.is_debug())
         .cloned();
-    let session = if cleanup.is_none() {
-        host_session(s, selected)
-            .filter(|session| session.is_debug())
+    // 同 ID 新代次已回到观测列表时显示新行；否则才消费清理未确认快照。
+    let cleanup = if live_session.is_none() {
+        s.debug_cleanup_failed
+            .as_ref()
+            .filter(|failure| failure.session_id == selected)
             .cloned()
     } else {
         None
     };
+    let session = if cleanup.is_some() { None } else { live_session };
     if cleanup.is_none() && session.is_none() {
         return None;
     }
@@ -10334,6 +10469,30 @@ mod p2_tests {
         }
     }
 
+    fn recv_debug_takeover(
+        rx: &std::sync::mpsc::Receiver<crate::host_source::HostCommand>,
+        op: &str,
+        session_id: &str,
+        generation: u64,
+    ) -> u64 {
+        match rx.try_recv().expect("debug takeover command") {
+            crate::host_source::HostCommand::DebugTakeover {
+                request_id,
+                op: got_op,
+                project_key,
+                session_id: got_session,
+                generation: got_generation,
+            } => {
+                assert_eq!(got_op, op);
+                assert_eq!(project_key, "demo");
+                assert_eq!(got_session, session_id);
+                assert_eq!(got_generation, generation);
+                request_id
+            }
+            other => panic!("expected DebugTakeover, got {other:?}"),
+        }
+    }
+
     #[test]
     fn debug_pane_default_readonly_has_no_inline_actions_and_minimal_takeover_confirm() {
         let mut session = debug_session_info("dbg-1");
@@ -10404,16 +10563,7 @@ mod p2_tests {
         // 再次打开并确认：发送 acquire；请求中保留原按钮标签并禁用，不乐观显示已接管。
         rt.click("debug-takeover-open");
         rt.click("debug-confirm-submit");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            crate::host_source::HostCommand::DebugTakeover {
-                request_id: 1,
-                op: "acquire".into(),
-                project_key: "demo".into(),
-                session_id: "dbg-1".into(),
-                generation: 2,
-            }
-        );
+        let acquire_request = recv_debug_takeover(&rx, "acquire", "dbg-1", 2);
         let pending_texts = element_texts(&rt).join(" | ");
         assert!(pending_texts.contains("请求中"), "pending badge: {pending_texts}");
         assert!(!pending_texts.contains("已接管"), "未读回不得乐观显示已接管: {pending_texts}");
@@ -10431,7 +10581,7 @@ mod p2_tests {
         // Host 读回后才进入接管态：常驻徽标 + 控制方 Human + 四个允许动作。
         rt.update(|s, _| {
             crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
-                request_id: 1,
+                request_id: acquire_request,
                 session_id: "dbg-1".into(),
                 generation: 2,
                 op: "acquire".into(),
@@ -10453,16 +10603,8 @@ mod p2_tests {
 
         // 恢复运行 → 请求中保留原按钮标签并禁用；读回运行后暂停可用/恢复禁用。
         rt.click("debug-resume");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            crate::host_source::HostCommand::DebugTakeover {
-                request_id: 2,
-                op: "resume".into(),
-                project_key: "demo".into(),
-                session_id: "dbg-1".into(),
-                generation: 2,
-            }
-        );
+        let resume_request = recv_debug_takeover(&rx, "resume", "dbg-1", 2);
+        assert_ne!(resume_request, acquire_request);
         let resume_pending = element_texts(&rt).join(" | ");
         assert!(resume_pending.contains("请求中"));
         assert!(!resume_pending.contains("等待确认…"));
@@ -10477,7 +10619,7 @@ mod p2_tests {
         assert!(element_disabled(&rt, "debug-release"));
         rt.update(|s, _| {
             crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
-                request_id: 2,
+                request_id: resume_request,
                 session_id: "dbg-1".into(),
                 generation: 2,
                 op: "resume".into(),
@@ -10501,16 +10643,8 @@ mod p2_tests {
         rt.click("debug-confirm-cancel");
         rt.click("debug-disconnect");
         rt.click("debug-confirm-submit");
-        assert_eq!(
-            rx.try_recv().unwrap(),
-            crate::host_source::HostCommand::DebugTakeover {
-                request_id: 3,
-                op: "close".into(),
-                project_key: "demo".into(),
-                session_id: "dbg-1".into(),
-                generation: 2,
-            }
-        );
+        let close_request = recv_debug_takeover(&rx, "close", "dbg-1", 2);
+        assert_ne!(close_request, resume_request);
         let closing_texts = element_texts(&rt).join(" | ");
         assert!(closing_texts.contains("断开中"), "closing={closing_texts}");
         assert!(closing_texts.contains("请求中"));
@@ -10523,10 +10657,11 @@ mod p2_tests {
         assert!(disconnect_button.disabled);
         assert!(!closing_texts.contains("等待清理确认…"));
 
-        // 清理失败：会话离开侧栏但主区保持现场，仅展示 code · reason 与未知徽标，无修复指引/按钮。
+        // 清理失败：会话行保留为本地清理未确认现场（侧栏仍可见），主区保持现场，
+        // 仅展示 code · reason 与未知徽标，无修复指引/按钮。
         rt.update(|s, _| {
             crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
-                request_id: 3,
+                request_id: close_request,
                 session_id: "dbg-1".into(),
                 generation: 2,
                 op: "close".into(),
@@ -10560,7 +10695,16 @@ mod p2_tests {
                 "清理未确认不得显示动作 {key}"
             );
         }
-        assert!(rt.elements().iter().all(|e| e.exiting || e.key.as_deref() != Some("host-debug-session-dbg-1")), "侧栏行随列表移除");
+        let cleanup_row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("清理未确认现场行保留在侧栏");
+        assert_eq!(cleanup_row.role, "treeitem");
+        let row_label = cleanup_row.label.as_deref().unwrap_or("");
+        assert!(row_label.contains("清理未确认"), "row label={row_label}");
+        assert!(row_label.contains("debug-register-cleanup-failed"), "row label={row_label}");
+        assert!(cleanup_texts.contains("清理未确认"));
         assert!(rx.try_recv().is_err(), "清理失败不自动重试/恢复/重连");
     }
 
@@ -10778,6 +10922,116 @@ mod p2_tests {
             elements.iter().all(|e| e.key.as_deref() != Some("host-session-dbg-1")),
             "debug 行不得走普通可操作会话行"
         );
+    }
+
+
+    #[test]
+    fn debug_cleanup_failure_remains_visible_in_sidebar_after_switch_and_refresh() {
+        let mut normal = debug_session_info("s1");
+        normal.session_type = "serial".into();
+        normal.name = "COM7".into();
+        normal.path = "COM7".into();
+        normal.debug = None;
+        let normal_for_refresh = normal.clone();
+        let mut debug = debug_session_info("dbg-1");
+        debug.state = "open".into();
+        let info = debug.debug.as_mut().unwrap();
+        info.generation = 2;
+        info.takeover = Some(debug_takeover_info(2));
+        let mut s = debug_host_state(debug);
+        s.host_sessions.insert(0, normal);
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.click("debug-disconnect");
+        rt.click("debug-confirm-submit");
+        let close_request = recv_debug_takeover(&rx, "close", "dbg-1", 2);
+
+        // 断开 A 在途切到 B。
+        rt.update(|s, _| {
+            assert!(crate::host_adapter::select_host_session(s, "s1"));
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("s1"));
+
+        // A 清理未确认：B 保持主区，A 的现场行与原因在侧栏仍可见。
+        rt.update(|s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::DebugTakeover {
+                request_id: close_request,
+                session_id: "dbg-1".into(),
+                generation: 2,
+                op: "close".into(),
+                outcome: Err(crate::host_source::RpcFailure {
+                    code: "state_unknown".into(),
+                    message: "debug register cleanup".into(),
+                    reason: "debug-register-cleanup-failed".into(),
+                    status: Some(200),
+                    transport: false,
+                }),
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        settle_animations(&mut rt);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("s1"), "已选的 B 不被抢切");
+        assert!(
+            rt.elements().iter().all(|e| e.exiting || e.key.as_deref() != Some("debug-pane")),
+            "主区仍是 B，不抢显示 A 的清理现场"
+        );
+        let texts = element_texts(&rt).join(" | ");
+        for expected in ["清理未确认", "debug-register-cleanup-failed", "dbg-1"] {
+            assert!(texts.contains(expected), "切到 B 后侧栏缺少 {expected}: {texts}");
+        }
+        let t = tokens::dark();
+        let row = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1"))
+            .expect("A cleanup row visible");
+        let label = row.label.as_deref().unwrap_or("");
+        assert!(label.contains("清理未确认"), "label={label}");
+        assert!(label.contains("debug-register-cleanup-failed"), "label={label}");
+        assert_eq!(debug_row_dot_fill(&rt), t.warn, "清理未确认行状态点警示色");
+
+        // 后续 Host 列表刷新不吞掉 A 的清理未确认。
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(s, crate::host_source::HostEvent::Sessions(vec![normal_for_refresh.clone()]));
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let refreshed = element_texts(&rt).join(" | ");
+        for expected in ["清理未确认", "debug-register-cleanup-failed", "dbg-1"] {
+            assert!(refreshed.contains(expected), "刷新后缺少 {expected}: {refreshed}");
+        }
+        assert!(
+            rt.elements().iter().any(|e| !e.exiting && e.key.as_deref() == Some("host-debug-session-dbg-1")),
+            "刷新后清理未确认行仍在"
+        );
+
+        // 点击 A 的清理未确认行可重新查看现场与原因，无动作按钮。
+        rt.click("host-debug-session-dbg-1");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert_eq!(rt.state.host_selected.as_deref(), Some("dbg-1"));
+        let cleanup = element_texts(&rt).join(" | ");
+        for expected in [
+            "调试会话 dbg-1",
+            "清理未确认",
+            "CPU 未知",
+            "占用未知",
+            "state_unknown · debug-register-cleanup-failed",
+        ] {
+            assert!(cleanup.contains(expected), "清理现场缺少 {expected}: {cleanup}");
+        }
+        for key in ["debug-halt", "debug-resume", "debug-disconnect", "debug-release", "debug-takeover-open"] {
+            assert!(
+                rt.elements().iter().all(|e| e.exiting || e.key.as_deref() != Some(key)),
+                "清理未确认不得显示动作 {key}"
+            );
+        }
     }
 
 }

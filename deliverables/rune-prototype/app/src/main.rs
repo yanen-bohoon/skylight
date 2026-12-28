@@ -295,6 +295,8 @@ struct DebugError {
 #[derive(Clone, Debug, PartialEq)]
 struct DebugCleanupFailure {
     session_id: String,
+    name: String,
+    project: String,
     generation: u64,
     device_ref: String,
     probe_ref: String,
@@ -897,6 +899,23 @@ fn entry_mode() -> EntryMode {
     entry_mode_from(&source, scene_requested, parse_perf_feed(raw_perf.as_deref()))
 }
 
+/// 窗口级请求序号种子：时间、进程与进程内计数混合，避免窗口/进程重启后序号归零
+/// 与同一 Host 的幂等台账撞键；同一待决动作重试沿用已生成的 request_id。
+fn debug_request_seed() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = std::process::id() as u64;
+    let count = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut mixed = now ^ pid.rotate_left(32) ^ count.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    mixed ^= mixed >> 31;
+    if mixed == 0 { 1 } else { mixed }
+}
+
 impl Default for State {
     fn default() -> Self {
         let perf_feed = parse_perf_feed(std::env::var("SKYLIGHT_PERF_FEED").ok().as_deref());
@@ -1136,7 +1155,7 @@ impl Default for State {
             debug_pending: None,
             debug_error: None,
             debug_cleanup_failed: None,
-            debug_request_seq: 0,
+            debug_request_seq: debug_request_seed(),
             observe_reading: std::collections::HashMap::new(),
             observe_open: std::collections::HashMap::new(),
             history: history::HistoryState::default(),

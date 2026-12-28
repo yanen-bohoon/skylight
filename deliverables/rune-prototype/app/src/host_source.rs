@@ -5148,4 +5148,18 @@ mod r1_review_fixes {
         assert!(subscribe.is_empty(), "已订阅串口 id 不重复订阅");
         assert!(unsubscribe.is_empty());
     }
+
+    #[test]
+    fn debug_takeover_request_params_keep_same_retry_key_and_differ_across_windows() {
+        let first = super::debug_takeover_params("acquire", "p", "dbg-1", 2, 1001);
+        let retry = super::debug_takeover_params("acquire", "p", "dbg-1", 2, 1001);
+        assert_eq!(first, retry, "同一次待决动作重试必须沿用原 requestId/key");
+        assert!(first.contains("\"requestId\":\"window-takeover-1001-acquire-2\""), "first={first}");
+        let other_window = super::debug_takeover_params("acquire", "p", "dbg-1", 2, 2002);
+        assert_ne!(first, other_window, "跨窗口的新动作必须使用不同 requestId/key");
+        assert!(other_window.contains("\"requestId\":\"window-takeover-2002-acquire-2\""), "other={other_window}");
+        let other_action = super::debug_takeover_params("acquire", "p", "dbg-1", 2, 1002);
+        assert_ne!(first, other_action, "同一窗口的新动作必须使用不同 requestId/key");
+    }
+
 }

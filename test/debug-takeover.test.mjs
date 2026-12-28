@@ -28,6 +28,7 @@ import { HostEvents } from '../host/host-events.js';
 import { HostAuditLog } from '../host/host-audit.js';
 import { DRIVER_REGISTRY } from '../host/driver-catalog.js';
 import { observeSessionsWithDebug } from '../host/session-observation.js';
+import { PersistentSessionStore, persistentSessionFilePath } from '../host/persistent-session-store.js';
 import { actionHarness, ROOT_TOKEN } from './action-harness.mjs';
 import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
 
@@ -72,7 +73,7 @@ class SerialPushTransport {
   onClose(listener) { this.closeListener = listener; return () => { this.closeListener = null; }; }
 }
 
-async function createTakeoverHost(t, { adapterMode = 'normal', settleFailMs = null, connectSettleMs = 100 } = {}) {
+async function createTakeoverHost(t, { adapterMode = 'normal', settleFailMs = null, connectSettleMs = 100, withPersistent = false } = {}) {
   const workDir = await mkdtemp(join(tmpdir(), 'debug-takeover-'));
   tempDirs.push(workDir);
   const home = join(workDir, 'home');
@@ -156,6 +157,12 @@ async function createTakeoverHost(t, { adapterMode = 'normal', settleFailMs = nu
   };
   const events = new HostEvents({ now, snapshot: snapshotOf });
   sessions.setEvents(events);
+  const persistentSessions = withPersistent
+    ? new PersistentSessionStore({
+      filePath: persistentSessionFilePath({ logsDir: join(workDir, 'logs') }),
+      now,
+    })
+    : null;
   debugTools = createDebugToolService({
     enabled: true,
     devices,
@@ -166,6 +173,7 @@ async function createTakeoverHost(t, { adapterMode = 'normal', settleFailMs = nu
     controlAuthorizer,
     audit,
     events,
+    persistentSessions,
     enumerateProbes: async () => [probeOf(MAC_A, PROBE_A)],
     adapterFactory,
     requestTimeoutMs: 2000,
@@ -204,7 +212,7 @@ async function createTakeoverHost(t, { adapterMode = 'normal', settleFailMs = nu
     for (const raw of rawAdapters) await raw.close().catch(() => {});
   });
   return {
-    workDir, home, sessions, debugTools, harness, clients, tokenA, tokenB, audit,
+    workDir, home, sessions, debugTools, harness, clients, tokenA, tokenB, audit, persistentSessions,
     debug, debugAction, takeover, observed, auditEntries,
   };
 }
@@ -426,4 +434,67 @@ test('PR-B 离线/清理失败：离线时暂停恢复不可用但可接管断�
   assert.equal(await failureHost.observed(session.sessionId), null, '清理失败会话已离开观测列表');
   const listed = await failureHost.harness.call('sessions.list');
   assert.equal(listed.value.debugSessions.some((entry) => entry.sessionId === session.sessionId), false);
+});
+
+test('PR-B 窗口重启幂等回归：复用旧 acquire requestId 只回旧成功但实际控制权仍在 Agent，新 requestId 才真正接管', async (t) => {
+  const h = await createTakeoverHost(t);
+  const session = await openSession(h, 'replay-open');
+  const { sessionId, generation } = session;
+
+  const first = await h.takeover('acquire', sessionId, generation, 'window-replay-acquire');
+  assert.equal(first.ok, true, JSON.stringify(first));
+  assert.equal((await h.observed(sessionId)).takeover.actor, 'human');
+  const released = await h.takeover('release', sessionId, generation, 'window-replay-release');
+  assert.equal(released.ok, true, JSON.stringify(released));
+  assert.equal((await h.observed(sessionId)).takeover, null);
+
+  // 旧窗口序号归零若复用首个 requestId，Host 幂等缓存会直接回旧成功；实际仍未接管。
+  const staleReplay = await h.takeover('acquire', sessionId, generation, 'window-replay-acquire');
+  assert.equal(staleReplay.ok, true, 'Host 幂等缓存应返回旧成功（复现跨窗口撞键风险）');
+  assert.equal((await h.observed(sessionId)).takeover, null, '实际控制权仍在 Agent，接管未生效');
+  const agentBefore = await h.debugAction('debug.control', {
+    action: 'halt', devSessionId: sessionId, generation, requestId: 'window-replay-agent-before',
+  });
+  assert.equal(agentBefore.ok, true, '撞键后 Agent 仍可控制：证明旧 requestId 未恢复人工接管');
+
+  // 跨窗口唯一的新 requestId 才会真正接管，并让 Agent 控制请求被结构化拒绝。
+  const fresh = await h.takeover('acquire', sessionId, generation, 'window-replay-acquire-new-window');
+  assert.equal(fresh.ok, true, JSON.stringify(fresh));
+  const observed = await h.observed(sessionId);
+  assert.equal(observed.takeover.active, true);
+  assert.equal(observed.takeover.actor, 'human');
+  assert.equal(observed.takeover.kind, 'shell');
+  const agentAfter = await h.debugAction('debug.control', {
+    action: 'resume', devSessionId: sessionId, generation, requestId: 'window-replay-agent-after',
+  });
+  assert.equal(agentAfter.ok, false);
+  assert.equal(agentAfter.error.code, 'busy');
+  assert.equal(agentAfter.error.details.reason, 'session-taken-over');
+});
+
+test('PR-B 持久记录：人工暂停/恢复的操作者记为 human/shell，不回退为开会话 Agent', async (t) => {
+  const h = await createTakeoverHost(t, { withPersistent: true });
+  const session = await openSession(h, 'persist-open');
+  const { sessionId, generation } = session;
+
+  const acquired = await h.takeover('acquire', sessionId, generation, 'persist-acquire');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const halted = await h.takeover('halt', sessionId, generation, 'persist-halt');
+  assert.equal(halted.ok, true, JSON.stringify(halted));
+  const resumed = await h.takeover('resume', sessionId, generation, 'persist-resume');
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+
+  const summaries = h.persistentSessions.listSummaries();
+  assert.equal(summaries.length, 1, JSON.stringify(summaries));
+  assert.equal(summaries[0].projectKey, PROJECT_A);
+  const operations = h.persistentSessions
+    .listOperations(summaries[0].devSessionId, { limit: 50 }).operations;
+  for (const kind of ['debug.control.halt', 'debug.control.resume']) {
+    const matching = operations.filter((op) => op.kind === kind && op.state === 'succeeded');
+    assert.ok(matching.length >= 1, `缺少 ${kind} 持久操作：${JSON.stringify(operations)}`);
+    for (const op of matching) {
+      assert.equal(op.actor, 'human', `${kind} actor 不得回退 Agent：${JSON.stringify(op)}`);
+      assert.equal(op.actorKind, 'shell', `${kind} actorKind 应为 shell：${JSON.stringify(op)}`);
+    }
+  }
 });
