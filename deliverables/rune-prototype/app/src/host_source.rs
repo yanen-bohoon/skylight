@@ -5052,4 +5052,100 @@ mod r1_review_fixes {
         assert!(!summary.contains("CPU 未知"), "summary={summary}");
     }
 
+    #[test]
+    fn persistent_overlay_serial_then_debug_keeps_serial_identity_and_debug_projection() {
+        let value = parse_json(r#"{
+            "sessions":[
+                {"id":"serial-log-1","name":"COM18","path":"COM18","baudRate":115200,"sessionType":"serial","state":"open","presence":"online"}
+            ],
+            "persistentSessions":[
+                {"devSessionId":"ps_shared","projectKey":"p","project":"demo","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"serial","role":"serial","channelRoles":["serial","debug"],"targetDeviceId":"esp32s3:AA","name":"COM18","objectName":"ESP32-S3","state":"open","presence":"online","live":true,"connected":true,"channelId":"serial-log-1:serial","liveSessionId":"serial-log-1","liveRoundId":"run_serial","activeRoundId":"run_serial","latestRoundId":"run_debug","roundCount":2,"runIds":["run_serial","run_debug"],"generation":1,"interrupted":false,"gapCount":0,"path":"COM18","baudRate":115200,"stableId":"USB\\VID_303A&PID_1001\\A","createdAt":1000,"updatedAt":2000,"lastOpenedAt":1500}
+            ],
+            "debugSessions":[
+                {"sessionId":"dbg-1","devSessionId":"ps_shared","channelId":"dbg-1:debug","projectKey":"p","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":3,"cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":10},"cpuHalted":true,"link":{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"},"occupancy":"busy","agent":"agent-alpha","owner":{"actor":"agent","kind":"mcp","agent":"agent-alpha","clientId":7},"openedAt":10}
+            ]
+        }"#).expect("json");
+        let list = super::parse_sessions_value(&value).expect("parse");
+        assert_eq!(list.len(), 2, "串口卡与独立 Debug 观测行都必须保留");
+        let serial = list.iter().find(|row| row.id == "serial-log-1").expect("serial card");
+        assert_eq!(serial.session_type, "serial");
+        assert_eq!(serial.dev_session_id, "ps_shared");
+        assert_eq!(serial.live_session_id, "serial-log-1");
+        assert_eq!(serial.path, "COM18");
+        assert_eq!(serial.stable_id, "USB\\VID_303A&PID_1001\\A");
+        assert!(serial.debug.is_none());
+        let debug = list.iter().find(|row| row.id == "dbg-1").expect("debug row");
+        assert_eq!(debug.session_type, "debug");
+        assert!(debug.is_debug());
+        let info = debug.debug.as_ref().expect("debug info");
+        assert_eq!(info.session_id, "dbg-1");
+        assert_eq!(info.device_ref, "esp32s3:AA");
+        assert_eq!(info.probe_ref, "usb-jtag:AA");
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&[], &list);
+        assert_eq!(subscribe, vec!["serial-log-1".to_string()], "只订阅串口 live id");
+        assert!(unsubscribe.is_empty());
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&["dbg-1".to_string()], &list);
+        assert_eq!(subscribe, vec!["serial-log-1".to_string()], "旧 Debug 订阅不得保留");
+        assert_eq!(unsubscribe, vec!["dbg-1".to_string()], "Debug 运行期 id 不得作为串口日志订阅");
+    }
+
+    #[test]
+    fn persistent_overlay_pure_debug_card_keeps_debug_projection_and_no_serial_subscription() {
+        let value = parse_json(r#"{
+            "sessions":[],
+            "persistentSessions":[
+                {"devSessionId":"ps_debug","projectKey":"p","project":"demo","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"debug","role":"debug","channelRoles":["debug"],"targetDeviceId":"esp32s3:AA","sessionId":"dbg-1","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","deviceId":"esp32s3:AA","name":"dbg-1","objectName":"esp32s3:AA","state":"open","presence":"online","live":true,"connected":true,"channelId":"dbg-1:debug","liveSessionId":"dbg-1","activeRoundId":"run_debug","latestRoundId":"run_debug","roundCount":1,"generation":3,"cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":10},"cpuHalted":true,"link":{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"},"occupancy":"busy","agent":"agent-alpha","owner":{"actor":"agent","kind":"mcp","agent":"agent-alpha","clientId":7},"createdAt":10,"updatedAt":10,"lastOpenedAt":10}
+            ],
+            "debugSessions":[
+                {"sessionId":"dbg-1","devSessionId":"ps_debug","channelId":"dbg-1:debug","projectKey":"p","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":3,"cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":10},"cpuHalted":true,"link":{"state":"online","source":"openocd","probeRef":"usb-jtag:AA"},"occupancy":"busy","agent":"agent-alpha","owner":{"actor":"agent","kind":"mcp","agent":"agent-alpha","clientId":7},"openedAt":10}
+            ]
+        }"#).expect("json");
+        let list = super::parse_sessions_value(&value).expect("parse");
+        assert_eq!(list.len(), 1, "同 id 的 Debug 持久卡与观测行去重为一条");
+        let row = &list[0];
+        assert_eq!(row.id, "dbg-1");
+        assert_eq!(row.session_type, "debug");
+        assert_eq!(row.dev_session_id, "ps_debug");
+        assert!(row.is_debug());
+        let info = row.debug.as_ref().expect("纯 Debug 持久卡必须保留 DebugSessionInfo");
+        assert_eq!(info.session_id, "dbg-1");
+        assert_eq!(info.device_ref, "esp32s3:AA");
+        assert_eq!(info.probe_ref, "usb-jtag:AA");
+        assert_eq!(info.cpu_state, "halted");
+        assert!(info.cpu_halted);
+        assert_eq!(info.link_state, "online");
+        assert_eq!(info.occupancy, "busy");
+        assert_eq!(info.agent, "agent-alpha");
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&[], &list);
+        assert!(subscribe.is_empty(), "纯 Debug 不得触发串口日志订阅");
+        assert!(unsubscribe.is_empty());
+    }
+
+    #[test]
+    fn persistent_overlay_debug_closed_then_serial_projects_serial_identity_path_and_subscription() {
+        let value = parse_json(r#"{
+            "sessions":[
+                {"id":"serial-log-1","name":"COM7","path":"COM7","baudRate":115200,"sessionType":"serial","state":"open","presence":"online"}
+            ],
+            "persistentSessions":[
+                {"devSessionId":"ps_debug_then_serial","projectKey":"p","project":"demo","objectKey":"serial:target:esp32s3:AA","topicId":"default","topicName":null,"isDefault":true,"sessionType":"serial","role":"serial","channelRoles":["debug","serial"],"targetDeviceId":"esp32s3:AA","name":"COM7","objectName":"COM7","state":"open","presence":"online","live":true,"connected":true,"channelId":"serial-log-1:serial","liveSessionId":"serial-log-1","activeRoundId":"run_serial","latestRoundId":"run_serial","roundCount":2,"runIds":["run_debug","run_serial"],"generation":1,"interrupted":false,"gapCount":0,"path":"COM7","baudRate":115200,"stableId":"USB\\VID_303A&PID_1001\\A","createdAt":1000,"updatedAt":2000,"lastOpenedAt":1500}
+            ],
+            "debugSessions":[]
+        }"#).expect("json");
+        let list = super::parse_sessions_value(&value).expect("parse");
+        assert_eq!(list.len(), 1);
+        let row = &list[0];
+        assert_eq!(row.id, "serial-log-1");
+        assert_eq!(row.session_type, "serial");
+        assert_eq!(row.path, "COM7");
+        assert_eq!(row.stable_id, "USB\\VID_303A&PID_1001\\A");
+        assert_eq!(row.live_session_id, "serial-log-1");
+        assert!(row.debug.is_none());
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&[], &list);
+        assert_eq!(subscribe, vec!["serial-log-1".to_string()], "先 Debug 后串口仍按串口 live id 订阅");
+        assert!(unsubscribe.is_empty());
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&["serial-log-1".to_string()], &list);
+        assert!(subscribe.is_empty(), "已订阅串口 id 不重复订阅");
+        assert!(unsubscribe.is_empty());
+    }
 }

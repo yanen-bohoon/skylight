@@ -70,6 +70,7 @@ import { createSerialEventSource, serialTraceEventOf } from './debug-event-sourc
 import { evaluateGrant, isCleanupGrant } from './debug-grants.js';
 import { authorizeHostAction } from './actions.js';
 import { loadElfFile } from './debug-elf.js';
+import { PersistentSessionError, persistentDebugIdentity } from './persistent-session-store.js';
 import {
   MAC_PATTERN,
   WINDOWS_PNP_QUERY_CONFIG_ERROR_CODE,
@@ -352,8 +353,14 @@ export function createDebugToolService({
   deviceClaims = null,
   physicalPortLock = null,
   clientRegistry = null,
+  persistentSessions = null,
 } = {}) {
   if (typeof now !== 'function') throw new TypeError('createDebugToolService now 必须是函数');
+  if (persistentSessions !== null && (typeof persistentSessions?.openRound !== 'function'
+    || typeof persistentSessions?.endRound !== 'function')) {
+    throw new TypeError('createDebugToolService persistentSessions 必须提供 openRound()/endRound()');
+  }
+  const persistentStore = persistentSessions;
   if (enabled && (devices === null || typeof devices?.listDevices !== 'function')) {
     throw new TypeError('createDebugToolService 启用时需要 DeviceService');
   }
@@ -637,6 +644,146 @@ export function createDebugToolService({
     if (sessionRegistry === null || typeof key !== 'string' || key === '') return;
     try { sessionRegistry.remove(key); } catch { /* host teardown best effort */ }
     registeredDebugChannels.delete(key);
+  }
+
+  function debugPersistentOperator(record, operator = null) {
+    const owner = operator ?? record?.owner ?? {};
+    return {
+      actor: owner.actor === 'human' ? 'human' : 'agent',
+      kind: typeof owner.kind === 'string' && owner.kind !== '' ? owner.kind : null,
+      agent: typeof owner.agent === 'string' && owner.agent !== '' ? owner.agent : null,
+      clientId: owner.clientId ?? null,
+    };
+  }
+
+  /** Debug 通道按已证实目标对象关联持久会话；显式挂接串口工作区时沿用其固定归属。 */
+  function openPersistentDebugRound(record) {
+    if (persistentStore === null) return null;
+    const identity = persistentDebugIdentity({ targetDeviceId: record.deviceId });
+    let objectKey = identity.objectKey;
+    let identityKind = identity.identityKind;
+    let identityTrusted = identity.identityTrusted;
+    let topicSessionId = null;
+    const workspaceId = record.targetWorkspaceId ?? null;
+    if (workspaceId !== null && typeof serial?.persistentSessionForRuntime === 'function') {
+      let owner = null;
+      try {
+        owner = serial.persistentSessionForRuntime(workspaceId, { scope: record.scope });
+      } catch {
+        owner = null;
+      }
+      if (owner !== null && typeof owner.objectKey === 'string' && owner.objectKey !== '') {
+        objectKey = owner.objectKey;
+        identityKind = owner.identityKind ?? identityKind;
+        identityTrusted = owner.identityTrusted !== false;
+        if (owner.isDefault !== true) topicSessionId = owner.devSessionId;
+      }
+    }
+    const result = persistentStore.openRound({
+      projectKey: record.projectKey,
+      objectKey,
+      topicSessionId,
+      identityKind,
+      identityTrusted,
+      role: 'debug',
+      targetDeviceId: record.deviceId,
+      executionHostId: null,
+      runtimeSessionId: record.session.sessionId,
+      channelId: record.channelId ?? `${record.session.sessionId}:${CHANNEL_ROLE.DEBUG}`,
+      archive: null,
+      display: {
+        deviceId: record.deviceId,
+        probeRef: record.probeRef ?? null,
+      },
+      operator: debugPersistentOperator(record),
+      generation: record.generation,
+      // 每次真实 Debug open 都是独立调用；显式随机操作键避免重启复用 dbg-N 时误去重。
+      operationKey: `debug-open-${randomBytes(16).toString('hex')}`,
+      at: record.openedAt,
+    });
+    record.persistent = {
+      devSessionId: result.devSessionId,
+      roundId: result.roundId,
+      generation: Number.isInteger(result.round?.generation) ? result.round.generation : record.generation,
+    };
+    record.persistentRuntimeState = 'connected';
+    return result;
+  }
+
+  function sealPersistentDebugRound(record, { reason = 'closed', at = undefined, operator = null } = {}) {
+    if (persistentStore === null || record?.persistent === null || record?.persistent === undefined) return null;
+    const persistent = record.persistent;
+    const caller = debugPersistentOperator(record, operator);
+    return persistentStore.endRound({
+      devSessionId: persistent.devSessionId,
+      roundId: persistent.roundId,
+      runtimeSessionId: record.session.sessionId,
+      expectedGeneration: persistent.generation,
+      actor: caller.actor,
+      agent: caller.agent,
+      kind: caller.kind,
+      clientId: caller.clientId,
+      reason,
+      at: Number.isFinite(at) ? at : now(),
+    });
+  }
+
+  function retryPendingDebugPersistentClose(record, operator = null) {
+    const pending = record?.persistentClosePending ?? null;
+    if (pending === null || persistentStore === null || record.persistent === null || record.persistent === undefined) return null;
+    try {
+      const result = sealPersistentDebugRound(record, {
+        reason: pending.reason,
+        at: pending.at,
+        operator: pending.operator ?? operator,
+      });
+      if (result?.ok === true || result?.reason === 'not-active') {
+        record.persistentClosePending = null;
+      }
+      return result;
+    } catch {
+      return null;
+    }
+  }
+
+  function recordDebugPersistentClose(record, { reason, at, operator = null }) {
+    if (persistentStore === null || record?.persistent === null || record?.persistent === undefined) return;
+    try {
+      const result = sealPersistentDebugRound(record, { reason, at, operator });
+      if (result?.ok === true || result?.reason === 'not-active') {
+        record.persistentClosePending = null;
+      } else if (result?.ok === false) {
+        record.persistentClosePending = { reason, at, operator };
+      }
+    } catch (error) {
+      record.persistentClosePending = {
+        reason,
+        at,
+        operator,
+        storageReason: error instanceof PersistentSessionError ? error.code : null,
+      };
+    }
+  }
+
+  function syncPersistentDebugState(record, observation) {
+    if (persistentStore === null || record?.persistent === null || record?.persistent === undefined) return;
+    if (observation?.state !== 'open') return;
+    const linkState = observation?.link?.state ?? 'unknown';
+    const next = linkState === 'offline' ? 'error' : 'connected';
+    if (record.persistentRuntimeState === next) return;
+    record.persistentRuntimeState = next;
+    try {
+      persistentStore.onRuntimeState({
+        runtimeSessionId: record.session.sessionId,
+        roundId: record.persistent.roundId,
+        state: next,
+        generation: record.generation,
+        at: now(),
+        detail: next === 'error' ? (observation?.link?.reason ?? 'link-offline') : null,
+      });
+    } catch {
+      // 持久摘要状态记账失败不阻断 Debug 观测主流程。
+    }
   }
 
   function registryIdentityProblem(record) {
@@ -1667,7 +1814,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return entry;
   }
 
-  function mark(record, action, phase, operationId = null, detail = null) {
+  function mark(record, action, phase, operationId = null, detail = null, operator = null) {
     record.lastAction = action;
     record.lastPhase = phase;
     record.lastOperationId = textOf(operationId) ?? record.lastOperationId ?? null;
@@ -1678,6 +1825,39 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       observedAt: record.lastAt,
     };
     appendOperation(record, action, phase, operationId, detail);
+    recordPersistentDebugOperation(record, action, phase, operationId, detail, operator);
+  }
+
+  /** Debug 控制/采集等独立操作单列写入持久会话（会话开关已由轮次自身表达，不重复记）。 */
+  function recordPersistentDebugOperation(record, action, phase, operationId, detail, operator = null) {
+    if (persistentStore === null || record?.persistent === null || record?.persistent === undefined) return;
+    if (typeof action !== 'string' || action === '' || action.startsWith('debug.session')) return;
+    if (!['succeeded', 'failed', 'cancelled', 'unknown'].includes(phase)) return;
+    const explicit = textOf(operationId);
+    const seq = Number.isInteger(record.persistentOperationSeq) ? record.persistentOperationSeq + 1 : 1;
+    record.persistentOperationSeq = seq;
+    const opId = explicit ?? `${record.session.sessionId}:${action}:${seq}`;
+    try {
+      persistentStore.recordOperation({
+        devSessionId: record.persistent.devSessionId,
+        roundId: record.persistent.roundId,
+        runtimeSessionId: record.session.sessionId,
+        kind: action,
+        role: 'debug',
+        operationId: opId,
+        state: phase,
+        at: record.lastAt,
+        operator: debugPersistentOperator(record, operator),
+        detail: {
+          action,
+          phase,
+          sessionId: record.session.sessionId,
+          ...isPlainObject(detail) ? detail : {},
+        },
+      });
+    } catch {
+      // 持久摘要记账失败不得改写 Debug 控制/采集主结果。
+    }
   }
 
   const TERMINAL_EXPERIMENT_STATES = ['completed', 'timed_out', 'cancelled', 'failed'];
@@ -4117,6 +4297,26 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
       return failed;
     }
+    try {
+      openPersistentDebugRound(record);
+    } catch (error) {
+      unregisterDebugChannel(record.registryEntryId ?? `${sessionId}:${CHANNEL_ROLE.DEBUG}`);
+      const cleanup = await closeFailedOpen(session, reservation, 'persistent-open-failed');
+      completeRunSafe(record, 'failed');
+      const failed = adaptSubmittedOpenFailure(debugEnvelopeError('state_unknown', `调试会话持久归属写入失败：${error?.message ?? error}`, {
+        stage: 'connect',
+        executed: true,
+        details: {
+          reason: 'persistent-open-failed',
+          storageReason: error instanceof PersistentSessionError ? error.code : null,
+          sessionId,
+          generation,
+        },
+        next: 'check persistent session storage status; repair storage and retry open',
+      }), cleanup, 'connect', { reason: 'persistent-open-failed', sessionId, generation });
+      recordSubmittedOpenFailure(ctx, params, target, 'connect', failed, cleanup);
+      return failed;
+    }
     // G4：open 操作在登记成功后才拿到 devSessionId/channelId/generation/runId，回填 Operation 投影。
     if (typeof ctx?.recordBinding === 'function') {
       const channelId = channelRegistration.channelId ?? `${sessionId}:${CHANNEL_ROLE.DEBUG}`;
@@ -4601,6 +4801,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     // 并发 close：入口同步标 closing 并共享同一清理 Promise；所有调用得到同一份已核验结论。
     if (record.closePromise !== null && sessions.has(id)) return record.closePromise;
     if (sessions.has(id) === false) {
+      retryPendingDebugPersistentClose(record, identityOf(ctx));
       if (record.closeOutcome !== null && record.closeOutcome !== undefined) {
         const prior = record.closeOutcome;
         if (prior.ok === true) {
@@ -4797,6 +4998,11 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     record.closedAt = now();
     record.observedAt = now();
     record.closing = true;
+    recordDebugPersistentClose(record, {
+      reason: closed?.ok === true ? closeReason : `close-failed:${closed?.reason ?? 'unknown'}`,
+      at: record.closedAt,
+      operator: identityOf(ctx),
+    });
     const repair = debugRegisterCleanupOk && closed?.ok === true ? null : {
       sessionId: id,
       sessionClosed: closed?.ok === true,
@@ -5892,7 +6098,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         stopId: stop?.stopId ?? record.stop?.stopId ?? null,
         warning,
         error: mapped.error.code ?? 'capture-failed',
-      });
+      }, identityOf(ctx));
       return {
         ...mapped,
         operationId,
@@ -5952,7 +6158,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       stopId: stop.stopId,
       warning: null,
       error: null,
-    });
+    }, identityOf(ctx));
     return debugEnvelopeOk({
       operationId,
       status: 'succeeded',
@@ -6029,7 +6235,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           stopId: record.stop?.stopId ?? null, core: 0, reason: 'halt', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.halt', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         return debugEnvelopeOk({
           action: 'halt', operationId: textOf(ctx?.operationId), core: 0,
           changed: reply.value?.changed === true,
@@ -6083,7 +6289,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
               stopId: stop.stopId, core: 0, reason: 'resume-halted', stage: 'verify_resume', requestId: params.requestId,
               ...grantUsed(auth.grant, params.grantRef),
             });
-          mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId));
+          mark(record, 'debug.control.resume', hit.reason === 'halted' ? 'failed' : 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
           if (hit.reason === 'halted') {
             return debugEnvelopeError('state_unknown', 'resume 后目标 halted，原因未知', {
               stage: 'verify_resume', executed: true, reference: stop.stopId,
@@ -6102,7 +6308,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         }
         updateCore(record, 0, 'running');
         if (record.stop?.cores?.[0] !== undefined) record.stop.cores[0].after = 'running';
-        mark(record, 'debug.control.resume', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.resume', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         recordAudit(ctx, DEBUG_TOOL_ACTIONS.debug_control, 'succeeded', null, {
           sessionId: record.session.sessionId, runId: record.runId, deviceId: record.deviceId,
           stopId: record.stop?.stopId ?? null, core: 0, reason: 'resume', stage: 'complete', requestId: params.requestId,
@@ -6484,7 +6690,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           stopId: stop.stopId, core: 0, reason: 'reset', stage: 'complete', requestId: params.requestId,
           resetType, ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.reset', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.reset', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         if (expectedState !== null && after !== expectedState) {
           return debugEnvelopeError('state_unknown', `reset 后状态 ${after} 与 expectedState ${expectedState} 不一致`, {
             stage: 'verify_reset', executed: true, reference: stop.stopId,
@@ -6545,7 +6751,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           stopId: stop.stopId, core: 0, reason: 'step', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.step', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.step', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         return debugEnvelopeOk({
           action: 'step', operationId: textOf(ctx?.operationId), level: 'instruction',
           beforePc: value.beforePc ?? null, afterPc: value.afterPc ?? null, changed: value.changed === true,
@@ -6603,7 +6809,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           core: 0, reason: 'breakpoint-set', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.breakpoint_set', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.breakpoint_set', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         return debugEnvelopeOk({
           action: 'breakpoint_set', handle, address: address.toLowerCase(), length, type: 'hw', owner,
           slots: { used: record.breakpoints.size, total: 'unknown', observedAccepted: 6 },
@@ -6645,7 +6851,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           core: 0, reason: 'breakpoint-remove', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.breakpoint_remove', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.breakpoint_remove', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         return debugEnvelopeOk({
           action: 'breakpoint_remove', handle, address: owned.address, removed: true,
           slots: { used: record.breakpoints.size, total: 'unknown', observedAccepted: 6 },
@@ -6693,7 +6899,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           core: 0, reason: 'watchpoint-set', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.watchpoint_set', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.watchpoint_set', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         return debugEnvelopeOk({
           action: 'watchpoint_set', handle, address: address.toLowerCase(), length, access, owner,
           slots: { used: record.watchpoints.size, total: 'unknown', observedAccepted: 2 },
@@ -6735,7 +6941,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
           core: 0, reason: 'watchpoint-remove', stage: 'complete', requestId: params.requestId,
           ...grantUsed(auth.grant, params.grantRef),
         });
-        mark(record, 'debug.control.watchpoint_remove', 'succeeded', textOf(ctx?.operationId));
+        mark(record, 'debug.control.watchpoint_remove', 'succeeded', textOf(ctx?.operationId), null, identityOf(ctx));
         return debugEnvelopeOk({
           action: 'watchpoint_remove', handle, address: owned.address, removed: true,
           slots: { used: record.watchpoints.size, total: 'unknown', observedAccepted: 2 },
@@ -7283,7 +7489,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
         verdict: result?.verdict ?? null,
         pass: result?.pass ?? null,
         cleanupError: cleanup.unsubscribeError ?? null,
-      });
+      }, exp.auditCtx?.identity ?? null);
     }
     return result;
   }
@@ -8383,7 +8589,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       ? record.owner.agent
       : null;
     const cpuStale = core0.stale === true;
-    return Object.freeze({
+    const projection = Object.freeze({
       sessionId,
       devSessionId: record.devSessionId ?? sessionId,
       channelId: record.channelId ?? `${sessionId}:${CHANNEL_ROLE.DEBUG}`,
@@ -8412,6 +8618,8 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
       openedAt: Number.isFinite(record.openedAt) ? record.openedAt : null,
       observedAt: Number.isFinite(record.observedAt) ? record.observedAt : null,
     });
+    syncPersistentDebugState(record, projection);
+    return projection;
   }
 
   /** 当前仍打开（未关闭）的调试会话观察列表；关闭后的会话不进此列表。 */
@@ -8659,6 +8867,9 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   if (!deferLedger) acquireLedger();
   function setEvents(next) {
     eventBus = next !== null && typeof next === 'object' && typeof next.publish === 'function' ? next : null;
+  }
+  if (persistentStore !== null && serial !== null && typeof serial?.setDebugObservationSource === 'function') {
+    serial.setDebugObservationSource({ listSessionObservations });
   }
   return Object.freeze({
     command, feedbackFor, operationsFor, listSessionObservations, shellTakeover,
