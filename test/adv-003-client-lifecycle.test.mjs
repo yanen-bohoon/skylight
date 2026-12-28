@@ -1,20 +1,20 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { ClientRegistry } from '../host/client-registry.js';
+import { ClientRegistry, PROJECT_TOKEN_IDLE_TTL_MS } from '../host/client-registry.js';
 import { createActionDispatcher } from '../host/actions.js';
 import { createHostLiveness } from '../host/host-liveness.js';
 import { createHostServer } from '../host/host-server.js';
 import { createDebugToolService } from '../host/debug-tool-service.js';
 import { createDeviceService } from '../host/device-service.js';
 import { createHostLink } from '../mcp/proxy.mjs';
-import { TOKEN_HEADER } from '../host/protocol.js';
+import { DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TOKEN_HEADER } from '../host/protocol.js';
 
 /**
  * ADV-003 P2（独立于 item 204）：MCP 正常退出 / 本地令牌 LRU 淘汰后的 Host 回收。
@@ -642,12 +642,13 @@ const R4_PROBE = {
 };
 
 /** 第四轮回归用的隔离 HTTP Host：假探针可控放行/延迟，所有状态都在本进程与临时 home 内。 */
-async function createR4Host(t, { enumerateProbes, seed = 131 } = {}) {
+async function createR4Host(t, { enumerateProbes, seed = 131, clock = { value: FIXED_T0 } } = {}) {
   const home = await mkdtemp(path.join(tmpdir(), 'adv003-r4-host-'));
   const rootToken = tokenForSeed(seed);
-  const clients = new ClientRegistry({ rootToken, now: () => FIXED_T0 });
-  const liveness = createHostLiveness({ isProcessAlive: () => true, now: () => FIXED_T0 });
-  const devices = createDeviceService({ now: () => FIXED_T0 });
+  const now = () => clock.value;
+  const clients = new ClientRegistry({ rootToken, now });
+  const liveness = createHostLiveness({ isProcessAlive: () => true, now });
+  const devices = createDeviceService({ now });
   const debugTools = createDebugToolService({
     enabled: true,
     devices,
@@ -657,7 +658,7 @@ async function createR4Host(t, { enumerateProbes, seed = 131 } = {}) {
       SKYLIGHT_HOME: home,
       SKYLIGHT_OPENOCD_PATH: process.execPath,
     },
-    now: () => FIXED_T0,
+    now,
     enumerateProbes: enumerateProbes ?? (async () => [{ ...R4_PROBE }]),
     adapterFactory: () => {
       throw new Error('adapter factory must not be reached in r4 probes-only tests');
@@ -666,13 +667,13 @@ async function createR4Host(t, { enumerateProbes, seed = 131 } = {}) {
   const dispatcher = createActionDispatcher({
     clientRegistry: clients,
     services: { devices, debugTools },
-    now: () => FIXED_T0,
+    now,
   });
   const server = createHostServer({
     dispatcher,
     clientRegistry: clients,
     liveness,
-    now: () => FIXED_T0,
+    now,
     version: '0.0.0-adv003',
     log: () => {},
   });
@@ -684,6 +685,7 @@ async function createR4Host(t, { enumerateProbes, seed = 131 } = {}) {
     liveness,
     debugTools,
     server,
+    clock,
     base: `http://127.0.0.1:${port}`,
     async close() {
       await server.close().catch(() => {});
@@ -2260,4 +2262,606 @@ test('ADV-003: 关闭预算耗尽后释放未确认注册映射引用，迟到�
     { tracked: afterLate.tracked, queued: afterLate.queued, active: afterLate.active, cached: afterLate.cached },
     { tracked: 0, queued: 0, active: 0, cached: 0 },
   );
+});
+
+/* ───────────── item 252：Host 项目令牌空闲租约/TTL + 请求入口惰性清扫 ───────────── */
+
+function r4Link(host, gatewayUrl) {
+  const link = createHostLink({
+    directory: host.home,
+    argv: [],
+    env: isolatedEnv(host.home),
+    warn: () => {},
+  });
+  assert.equal(link.primeLink({ url: gatewayUrl, token: host.rootToken, pid: process.pid }), true);
+  return link;
+}
+
+const retryUntil = (check, label, timeoutMs = 5000) => waitFor(() => (check() ? true : null), { label, timeoutMs });
+
+/** 真实 Host + 网关的发现文件代理：hello 每次重读同一份发现文件，供过期重发现/重启重注册用例复用。 */
+async function createDiscoveryFileLink(host, gatewayUrl, name) {
+  const discoveryFile = path.join(host.home, `${name}-discovery.json`);
+  const rewriteDiscovery = (token) => writeFile(discoveryFile, JSON.stringify({
+    v: 1,
+    pid: process.pid,
+    url: gatewayUrl,
+    token,
+    startedAt: 1,
+    protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
+  }), 'utf8');
+  await rewriteDiscovery(host.rootToken);
+  const hello = async () => ({
+    v: 1,
+    op: 'hello',
+    ok: true,
+    pid: process.pid,
+    state: 'running',
+    protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
+    startedAt: 1,
+    discoveryFile,
+  });
+  const link = createHostLink({
+    directory: host.home,
+    pipe: `\\\\.\\pipe\\${name}`,
+    lockFile: path.join(host.home, 'host.lock.json'),
+    hello,
+    argv: [],
+    env: isolatedEnv(host.home),
+    warn: () => {},
+  });
+  return { link, discoveryFile, rewriteDiscovery };
+}
+
+test('ADV-003 item252: 单轮 102/70 即时 residual=6 且令牌真实有效，推进时钟过 TTL 并触发清扫后 Host 各面清零', { timeout: 30_000 }, async (t) => {
+  const projects = Array.from({ length: 102 }, (_, index) => `item252-boundary-${String(index).padStart(3, '0')}`);
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base, { failFirstRevokes: 70 });
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const link = r4Link(host, gatewayUrl);
+  try {
+    let peakHostClients = 0;
+    let peakProxyCached = 0;
+    for (const project of projects) {
+      const result = await link.callTool('debug_session', { project, action: 'probes' });
+      assert.equal(result.ok, true, `${project}: ${JSON.stringify(result.error)}`);
+      peakHostClients = Math.max(peakHostClients, host.liveness.snapshot().clients.length);
+      peakProxyCached = Math.max(peakProxyCached, link.revocationStats().cached);
+    }
+    // 尚未到 TTL 的持续注册峰值量测：Host 占用随活跃注册到 102，代理缓存仍受 LRU 32 约束。
+    assert.equal(peakHostClients, 102, 'TTL 前持续注册的 Host 占用峰值为 102，不提前回收');
+    assert.equal(peakProxyCached, 32, 'TTL 前持续注册的代理缓存峰值受既有 LRU 上限 32 约束');
+    // 最后一次调用返回不等于异步首试注销已结算：有界等到 70 笔首试队列与在途请求全部收尾。
+    await waitFor(() => {
+      const stats = link.revocationStats();
+      return stats.queued === 0
+        && stats.active === 0
+        && gateway.records.revokeAttempts.length === 70
+        ? stats
+        : null;
+    }, { label: '102/70 首试注销全部结算', timeoutMs: 5000 });
+    assert.equal(link.revocationStats().tracked, 96, '失败积压 64 + 缓存 32 保持既有边界');
+    await link.dispose();
+    assert.deepEqual(
+      { tracked: link.revocationStats().tracked, queued: link.revocationStats().queued, cached: link.revocationStats().cached },
+      { tracked: 0, queued: 0, cached: 0 },
+    );
+    // 既有设计边界：单次 102/70 dispose 即时残留 6（不加任何时钟推进）。
+    assert.equal(host.liveness.snapshot().clients.length, 6, '单次 102/70 dispose 即时 residual=6');
+    assert.equal(host.debugTools.stats().discoveredSelections, 6, '单次 102/70 dispose 即时选择残留=6');
+    const validTokens = gateway.records.registers
+      .filter((entry) => {
+        try { host.clients.scopeOf(entry.token); return true; } catch { return false; }
+      })
+      .map((entry) => entry.token);
+    assert.equal(validTokens.length, 6, '即时残留的 6 把令牌在 Host 仍真实有效');
+    const sampleReg = gateway.records.registers.find((entry) => entry.token === validTokens[0]);
+    const sampleAttempts = gateway.records.revokeAttempts.filter((attempt) => attempt.token === validTokens[0]);
+    assert.equal(sampleAttempts.length, 1, '残留令牌只首试一次');
+    assert.equal(sampleAttempts[0].outcome, 'failed-before-forward');
+    assert.equal(gateway.records.revocations.some((entry) => entry.token === validTokens[0]), false, '从未成功注销');
+    const directBefore = await hostMcp(host.base, validTokens[0], 'debug_session', { project: sampleReg.project, action: 'probes' });
+    assert.equal(directBefore.status, 200, '残留令牌仍可被 Host 直接接受');
+    assert.equal(directBefore.payload?.ok, true);
+
+    // 推进时钟过空闲 TTL，再用普通请求入口触发惰性清扫（无需后台计时器/重启 Host）。
+    host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS + 1;
+    const status = await hostRpc(host.base, host.rootToken, {
+      action: 'host.status',
+      params: {},
+      client: { kind: 'shell' },
+    });
+    assert.equal(status.status, 200, JSON.stringify(status.body));
+    assert.equal(status.body.ok, true);
+    assert.equal(host.liveness.snapshot().clients.length, 0, '清扫后 liveness 占用归零');
+    assert.equal(host.debugTools.stats().discoveredSelections, 0, '清扫后发现选择归零');
+    for (const entry of gateway.records.registers) {
+      assert.throws(() => host.clients.scopeOf(entry.token), (error) => error?.code === 'host/unauthorized',
+        `${entry.project}: 过期令牌必须 host/unauthorized`);
+    }
+    const directAfter = await hostMcp(host.base, validTokens[0], 'debug_session', { project: sampleReg.project, action: 'probes' });
+    assert.equal(directAfter.status, 401, '过期残留令牌直接 /mcp 必须 401');
+    assert.equal(directAfter.body.error?.code, 'host/unauthorized');
+    assert.deepEqual(host.clients.scopeOf(host.rootToken), { level: 'global' }, 'root token 不随项目令牌租约过期');
+  } finally {
+    await link.dispose().catch(() => {});
+  }
+});
+
+test('ADV-003 item252: 持久 Host 重复 102/70 多轮，每轮过期清扫后不按轮增长', { timeout: 60_000 }, async (t) => {
+  const host = await createR4Host(t);
+  try {
+    for (let round = 0; round < 3; round += 1) {
+      const gateway = createDropGateway(host.base, { failFirstRevokes: 70 });
+      const gatewayUrl = await gateway.listen();
+      const link = r4Link(host, gatewayUrl);
+      try {
+        for (let index = 0; index < 102; index += 1) {
+          const project = `item252-repeat-${round}-${String(index).padStart(3, '0')}`;
+          const result = await link.callTool('debug_session', { project, action: 'probes' });
+          assert.equal(result.ok, true, `${project}: ${JSON.stringify(result.error)}`);
+        }
+        await link.dispose();
+        assert.equal(link.revocationStats().tracked, 0, `round ${round}: dispose 后本地映射清零`);
+        assert.equal(host.liveness.snapshot().clients.length, 6, `round ${round}: 即时残留仍为 6，不得累积`);
+        assert.equal(host.debugTools.stats().discoveredSelections, 6, `round ${round}: 选择残留仍为 6`);
+        const validTokens = gateway.records.registers.filter((entry) => {
+          try { host.clients.scopeOf(entry.token); return true; } catch { return false; }
+        });
+        assert.equal(validTokens.length, 6, `round ${round}: 仅本轮 6 把令牌有效`);
+
+        host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS + 1;
+        const swept = await hostRpc(host.base, host.rootToken, {
+          action: 'host.status',
+          params: {},
+          client: { kind: 'shell' },
+        });
+        assert.equal(swept.status, 200, JSON.stringify(swept.body));
+        assert.equal(host.liveness.snapshot().clients.length, 0, `round ${round}: 过期后占用归零`);
+        assert.equal(host.debugTools.stats().discoveredSelections, 0, `round ${round}: 过期后选择归零`);
+        for (const entry of gateway.records.registers) {
+          assert.throws(() => host.clients.scopeOf(entry.token), (error) => error?.code === 'host/unauthorized',
+            `round ${round} ${entry.project}: 所有过期令牌都必须失效`);
+        }
+      } finally {
+        await gateway.close().catch(() => {});
+      }
+    }
+  } finally {
+    await host.close();
+  }
+});
+
+test('ADV-003 item252: 慢 forward（300ms）dispose 预算耗尽后推进时钟清扫归零', { timeout: 40_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base, { revokeDelayMs: 300 });
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const link = r4Link(host, gatewayUrl);
+  for (let index = 0; index < 102; index += 1) {
+    const project = `item252-slow-fwd-${String(index).padStart(3, '0')}`;
+    const result = await link.callTool('debug_session', { project, action: 'probes' });
+    assert.equal(result.ok, true, `${project}: ${JSON.stringify(result.error)}`);
+  }
+  await link.dispose();
+  assert.equal(link.revocationStats().tracked, 0, 'dispose 已释放本地未确认记录');
+  const residualClients = host.liveness.snapshot().clients.length;
+  const residualSelections = host.debugTools.stats().discoveredSelections;
+  assert.ok(residualClients > 0, `慢 forward + 3s 退出预算应留下未确认 Host 残留，实际 ${residualClients}`);
+  assert.equal(residualSelections, residualClients, '选择残留与占用残留同源');
+  const validTokens = gateway.records.registers
+    .filter((entry) => {
+      try { host.clients.scopeOf(entry.token); return true; } catch { return false; }
+    })
+    .map((entry) => entry.token);
+  assert.equal(validTokens.length, residualClients, '残留必须对应 Host 真实有效令牌');
+  const sampleReg = gateway.records.registers.find((entry) => entry.token === validTokens[0]);
+  const before = await hostMcp(host.base, validTokens[0], 'debug_session', { project: sampleReg.project, action: 'probes' });
+  assert.equal(before.status, 200);
+  assert.equal(before.payload?.ok, true);
+
+  host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS + 1;
+  const status = await hostRpc(host.base, host.rootToken, { action: 'host.status', params: {}, client: { kind: 'shell' } });
+  assert.equal(status.status, 200, JSON.stringify(status.body));
+  assert.equal(host.liveness.snapshot().clients.length, 0, '过期后 liveness 占用归零');
+  assert.equal(host.debugTools.stats().discoveredSelections, 0, '过期后发现选择归零');
+  for (const entry of gateway.records.registers) {
+    assert.throws(() => host.clients.scopeOf(entry.token), (error) => error?.code === 'host/unauthorized',
+      `${entry.project}: 过期慢 forward 残留必须失效`);
+  }
+  const after = await hostMcp(host.base, validTokens[0], 'debug_session', { project: sampleReg.project, action: 'probes' });
+  assert.equal(after.status, 401);
+  await sleep(400);
+});
+
+test('ADV-003 item252: hold 注销 dispose 预算耗尽后推进时钟清扫归零', { timeout: 40_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base, { holdRevokesCount: 200 });
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const link = r4Link(host, gatewayUrl);
+  for (let index = 0; index < 102; index += 1) {
+    const project = `item252-hold-${String(index).padStart(3, '0')}`;
+    const result = await link.callTool('debug_session', { project, action: 'probes' });
+    assert.equal(result.ok, true, `${project}: ${JSON.stringify(result.error)}`);
+  }
+  await link.dispose();
+  assert.equal(link.revocationStats().tracked, 0, 'dispose 已释放本地未确认记录');
+  const residualClients = host.liveness.snapshot().clients.length;
+  assert.ok(residualClients > 0, `hold 注销 + 3s 退出预算应留下未确认 Host 残留，实际 ${residualClients}`);
+  assert.equal(host.debugTools.stats().discoveredSelections, residualClients);
+  const firstValid = gateway.records.registers.find((entry) => {
+    try { host.clients.scopeOf(entry.token); return true; } catch { return false; }
+  });
+  assert.ok(firstValid !== undefined, 'hold 残留令牌必须在 Host 真实有效');
+  assert.equal((await hostMcp(host.base, firstValid.token, 'debug_session', { project: firstValid.project, action: 'probes' })).status, 200);
+
+  host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS + 1;
+  const status = await hostRpc(host.base, host.rootToken, { action: 'host.status', params: {}, client: { kind: 'shell' } });
+  assert.equal(status.status, 200, JSON.stringify(status.body));
+  assert.equal(host.liveness.snapshot().clients.length, 0, '过期后 liveness 占用归零');
+  assert.equal(host.debugTools.stats().discoveredSelections, 0, '过期后发现选择归零');
+  for (const entry of gateway.records.registers) {
+    assert.throws(() => host.clients.scopeOf(entry.token), (error) => error?.code === 'host/unauthorized',
+      `${entry.project}: 过期 hold 残留必须失效`);
+  }
+  assert.equal((await hostMcp(host.base, firstValid.token, 'debug_session', { project: firstValid.project, action: 'probes' })).status, 401);
+});
+
+test('ADV-003 item252: 活跃令牌持续使用刷新空闲租约不过期', { timeout: 20_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base);
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const link = r4Link(host, gatewayUrl);
+  const project = 'item252-ttl-active';
+  const first = await link.callTool('debug_session', { project, action: 'probes' });
+  assert.equal(first.ok, true, JSON.stringify(first.error));
+  assert.equal(gateway.records.registers.length, 1);
+  const token = gateway.records.registers[0].token;
+  for (let index = 0; index < 4; index += 1) {
+    host.clock.value += Math.floor(PROJECT_TOKEN_IDLE_TTL_MS / 2);
+    const result = await link.callTool('debug_session', { project, action: 'probes' });
+    assert.equal(result.ok, true, `第 ${index + 1} 次续期调用失败：${JSON.stringify(result.error)}`);
+  }
+  assert.equal(gateway.records.registers.length, 1, '活跃令牌不得被重新注册');
+  assert.deepEqual(host.clients.scopeOf(token), { level: 'project', projectKey: project });
+  assert.equal(host.liveness.snapshot().clients.length, 1);
+  assert.equal(host.debugTools.stats().discoveredSelections, 1);
+  await link.dispose();
+  assert.equal(host.liveness.snapshot().clients.length, 0);
+  assert.equal(host.debugTools.stats().discoveredSelections, 0);
+});
+
+test('ADV-003 item252: 空闲过期后 proxy 经 host/unauthorized 自动重读发现并重注册成功', { timeout: 30_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base);
+  const gatewayUrl = await gateway.listen();
+  const discoveryFile = path.join(host.home, 'item252-discovery.json');
+  await writeFile(discoveryFile, JSON.stringify({
+    v: 1,
+    pid: process.pid,
+    url: gatewayUrl,
+    token: host.rootToken,
+    startedAt: 1,
+    protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
+  }), 'utf8');
+  const hello = async () => ({
+    v: 1,
+    op: 'hello',
+    ok: true,
+    pid: process.pid,
+    state: 'running',
+    protocol: PROTOCOL_VERSION,
+    devSessionModelVersion: DEV_SESSION_MODEL_VERSION,
+    startedAt: 1,
+    discoveryFile,
+  });
+  const link = createHostLink({
+    directory: host.home,
+    pipe: '\\\\.\\pipe\\item252-ttl-reregister',
+    lockFile: path.join(host.home, 'host.lock.json'),
+    hello,
+    argv: [],
+    env: isolatedEnv(host.home),
+    warn: () => {},
+  });
+  t.after(async () => {
+    await link.dispose().catch(() => {});
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const project = 'item252-ttl-reregister';
+  const first = await link.callTool('debug_session', { project, action: 'probes' });
+  assert.equal(first.ok, true, `首次调用失败：${JSON.stringify(first.error)}`);
+  assert.equal(gateway.records.registers.length, 1);
+  const firstToken = gateway.records.registers[0].token;
+  assert.equal(host.liveness.snapshot().clients.length, 1);
+  assert.equal(host.debugTools.stats().discoveredSelections, 1);
+
+  host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS + 1;
+  const second = await link.callTool('debug_session', { project, action: 'probes' });
+  assert.equal(second.ok, true, `空闲过期后自动重注册失败：${JSON.stringify(second.error)}`);
+  assert.equal(gateway.records.registers.length, 2, '过期后应经 host/unauthorized 自动重注册一次');
+  const secondToken = gateway.records.registers[1].token;
+  assert.notEqual(secondToken, firstToken);
+  assert.throws(() => host.clients.scopeOf(firstToken), (error) => error?.code === 'host/unauthorized');
+  assert.deepEqual(host.clients.scopeOf(secondToken), { level: 'project', projectKey: project });
+  assert.equal(host.liveness.snapshot().clients.length, 1, '只剩重注册后的新占用');
+  assert.equal(host.debugTools.stats().discoveredSelections, 1, '只剩重注册后的发现选择');
+  const stale = await hostMcp(host.base, firstToken, 'debug_session', { project, action: 'probes' });
+  assert.equal(stale.status, 401);
+  assert.equal(stale.body.error?.code, 'host/unauthorized');
+  const fresh = await hostMcp(host.base, secondToken, 'debug_session', { project, action: 'probes' });
+  assert.equal(fresh.status, 200);
+  assert.equal(fresh.payload?.ok, true);
+
+  await retryUntil(() => gateway.records.registers.length === 2, '重注册记录落盘');
+  await link.dispose();
+  assert.equal(host.liveness.snapshot().clients.length, 0);
+  assert.equal(host.debugTools.stats().discoveredSelections, 0);
+});
+
+test('ADV-003 item252: 同代理双项目 A 空闲过期仅刷新 A，保留 B 的活跃令牌、在途请求与发现选择', { timeout: 30_000 }, async (t) => {
+  let holdBProbe = false;
+  let signalBEntered = null;
+  let releaseBProbe = null;
+  const bProbeGate = new Promise((resolve) => { releaseBProbe = resolve; });
+  const host = await createR4Host(t, {
+    enumerateProbes: async () => {
+      if (holdBProbe) {
+        holdBProbe = false;
+        signalBEntered?.();
+        await bProbeGate;
+      }
+      return [{ ...R4_PROBE }];
+    },
+  });
+  const gateway = createDropGateway(host.base);
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const { link } = await createDiscoveryFileLink(host, gatewayUrl, 'item252-dual');
+  let bInFlight = null;
+  let releasedBProbe = false;
+  const releaseBProbesOnce = () => {
+    if (!releasedBProbe) {
+      releasedBProbe = true;
+      releaseBProbe();
+    }
+  };
+  try {
+    const projectA = 'item252-dual-A';
+    const projectB = 'item252-dual-B';
+    const firstA = await link.callTool('debug_session', { project: projectA, action: 'probes' });
+    assert.equal(firstA.ok, true, JSON.stringify(firstA.error));
+    host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS - 100;
+    const firstB = await link.callTool('debug_session', { project: projectB, action: 'probes' });
+    assert.equal(firstB.ok, true, JSON.stringify(firstB.error));
+    assert.equal(gateway.records.registers.length, 2);
+    const tokenA1 = gateway.records.registers[0].token;
+    const tokenB1 = gateway.records.registers[1].token;
+    assert.equal(gateway.records.registers[0].project, projectA);
+    assert.equal(gateway.records.registers[1].project, projectB);
+
+    // 距 A 最近使用已过 TTL，而 B 刚用过 101ms：B 的在途调用必须保持且不得被注销。
+    host.clock.value += 101;
+    let enteredB = null;
+    const bEntered = new Promise((resolve) => { enteredB = resolve; });
+    signalBEntered = enteredB;
+    holdBProbe = true;
+    bInFlight = link.callTool('debug_session', { project: projectB, action: 'probes' });
+    await bEntered;
+
+    const secondA = await link.callTool('debug_session', { project: projectA, action: 'probes' });
+    assert.equal(secondA.ok, true, JSON.stringify(secondA.error));
+    assert.equal(gateway.records.registers.length, 3, '只有 A 重注册一次');
+    const tokenA2 = gateway.records.registers[2].token;
+    assert.equal(gateway.records.registers[2].project, projectA);
+    assert.notEqual(tokenA2, tokenA1);
+    assert.throws(() => host.clients.scopeOf(tokenA1), (error) => error?.code === 'host/unauthorized');
+    assert.deepEqual(host.clients.scopeOf(tokenA2), { level: 'project', projectKey: projectA });
+    assert.deepEqual(host.clients.scopeOf(tokenB1), { level: 'project', projectKey: projectB }, 'B 令牌必须仍然有效');
+    assert.equal(
+      gateway.records.events.filter((event) => event.type === 'mcp-response' && event.token === tokenB1).length,
+      1,
+      'B 的在途调用仍在 Host 处理中（首次 B 调用已完成）',
+    );
+    await retryUntil(() => {
+      const stats = link.revocationStats();
+      return gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenA1)
+        && stats.queued === 0
+        && stats.active === 0
+        && stats.tracked === 2
+        && stats.cached === 2;
+    }, 'A 过期令牌注销结算且 B 保持缓存');
+    assert.equal(gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenB1), false, 'B 不得被误注销');
+    assert.equal(gateway.records.revocations.some((entry) => entry.token === tokenB1), false, 'Host 不得收到 B 注销');
+    assert.equal(host.liveness.snapshot().clients.length, 2, 'A 新令牌与 B 活跃令牌占用均在');
+    assert.equal(host.debugTools.stats().discoveredSelections, 2, 'A 新选择与 B 活跃选择均在');
+
+    releaseBProbesOnce();
+    const bResult = await bInFlight;
+    assert.equal(bResult.ok, true, JSON.stringify(bResult.error));
+    assert.equal(gateway.records.registers.length, 3, 'B 在途调用结束后仍使用原缓存令牌，不重注册');
+    assert.equal(
+      gateway.records.events.filter((event) => event.type === 'mcp-response' && event.token === tokenB1).length,
+      2,
+      'B 在途调用已完成且仍使用原令牌',
+    );
+    const thirdB = await link.callTool('debug_session', { project: projectB, action: 'probes' });
+    assert.equal(thirdB.ok, true, JSON.stringify(thirdB.error));
+    assert.equal(gateway.records.registers.length, 3, 'B 缓存保持命中');
+    assert.equal(
+      gateway.records.events.filter((event) => event.type === 'mcp-response' && event.token === tokenB1).length,
+      3,
+      'B 后续调用也未触发重注册',
+    );
+  } finally {
+    releaseBProbesOnce();
+    if (bInFlight !== null) await bInFlight.catch(() => {});
+    await link.dispose().catch(() => {});
+  }
+});
+
+test('ADV-003 item252: 同代理双项目并发过期各自只刷新自己的令牌，不互相误伤', { timeout: 30_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base);
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const { link } = await createDiscoveryFileLink(host, gatewayUrl, 'item252-concurrent');
+  try {
+    const projectA = 'item252-concurrent-A';
+    const projectB = 'item252-concurrent-B';
+    assert.equal((await link.callTool('debug_session', { project: projectA, action: 'probes' })).ok, true);
+    assert.equal((await link.callTool('debug_session', { project: projectB, action: 'probes' })).ok, true);
+    const tokenA1 = gateway.records.registers[0].token;
+    const tokenB1 = gateway.records.registers[1].token;
+
+    host.clock.value += PROJECT_TOKEN_IDLE_TTL_MS + 1;
+    const [resultA, resultB] = await Promise.all([
+      link.callTool('debug_session', { project: projectA, action: 'probes' }),
+      link.callTool('debug_session', { project: projectB, action: 'probes' }),
+    ]);
+    assert.equal(resultA.ok, true, JSON.stringify(resultA.error));
+    assert.equal(resultB.ok, true, JSON.stringify(resultB.error));
+    const regsA = gateway.records.registers.filter((entry) => entry.project === projectA);
+    const regsB = gateway.records.registers.filter((entry) => entry.project === projectB);
+    assert.equal(regsA.length, 2, 'A 并发过期只重注册一次');
+    assert.equal(regsB.length, 2, 'B 并发过期只重注册一次');
+    const tokenA2 = regsA.at(-1).token;
+    const tokenB2 = regsB.at(-1).token;
+    assert.notEqual(tokenA2, tokenA1);
+    assert.notEqual(tokenB2, tokenB1);
+    assert.throws(() => host.clients.scopeOf(tokenA1), (error) => error?.code === 'host/unauthorized');
+    assert.throws(() => host.clients.scopeOf(tokenB1), (error) => error?.code === 'host/unauthorized');
+    assert.deepEqual(host.clients.scopeOf(tokenA2), { level: 'project', projectKey: projectA });
+    assert.deepEqual(host.clients.scopeOf(tokenB2), { level: 'project', projectKey: projectB });
+    assert.equal(host.liveness.snapshot().clients.length, 2, '并发过期后只有两把新令牌占用');
+    assert.equal(host.debugTools.stats().discoveredSelections, 2, '并发过期后只有两个新选择');
+    await retryUntil(() => {
+      const stats = link.revocationStats();
+      return stats.queued === 0 && stats.active === 0 && stats.tracked === 2 && stats.cached === 2;
+    }, '并发过期旧令牌注销结算、两把新令牌仍在缓存');
+    assert.equal(gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenA2), false, 'A 新令牌不得被注销');
+    assert.equal(gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenB2), false, 'B 新令牌不得被注销');
+    assert.equal(gateway.records.revocations.some((entry) => entry.token === tokenA2 || entry.token === tokenB2), false);
+  } finally {
+    await link.dispose().catch(() => {});
+  }
+});
+
+test('ADV-003 item252: 真正 Host 重启（root 轮换清空全部令牌）仍清空整个代理缓存并各自重注册', { timeout: 30_000 }, async (t) => {
+  const host = await createR4Host(t);
+  const gateway = createDropGateway(host.base);
+  const gatewayUrl = await gateway.listen();
+  t.after(async () => {
+    await gateway.close().catch(() => {});
+    await host.close().catch(() => {});
+  });
+  const { link, rewriteDiscovery } = await createDiscoveryFileLink(host, gatewayUrl, 'item252-restart');
+  try {
+    const projectA = 'item252-restart-A';
+    const projectB = 'item252-restart-B';
+    assert.equal((await link.callTool('debug_session', { project: projectA, action: 'probes' })).ok, true);
+    assert.equal((await link.callTool('debug_session', { project: projectB, action: 'probes' })).ok, true);
+    const tokenA1 = gateway.records.registers[0].token;
+    const tokenB1 = gateway.records.registers[1].token;
+    assert.equal(gateway.records.events.filter((event) => event.type === 'mcp-response' && event.token === tokenB1).length, 1);
+
+    // Host 重启语义：root token 换新并清空所有项目令牌；发现文件同步新 root。
+    const newRoot = host.clients.rotateRootToken();
+    await rewriteDiscovery(newRoot);
+    assert.equal(host.liveness.snapshot().clients.length, 0, 'Host 重启清空全部占用');
+    assert.equal(host.debugTools.stats().discoveredSelections, 0, 'Host 重启清空全部发现选择');
+
+    const resultA = await link.callTool('debug_session', { project: projectA, action: 'probes' });
+    assert.equal(resultA.ok, true, JSON.stringify(resultA.error));
+    assert.equal(gateway.records.registers.length, 3, '重启后 A 重注册一次');
+    assert.equal(gateway.records.registers[2].project, projectA);
+    const tokenA2 = gateway.records.registers[2].token;
+
+    const resultB = await link.callTool('debug_session', { project: projectB, action: 'probes' });
+    assert.equal(resultB.ok, true, JSON.stringify(resultB.error));
+    assert.equal(gateway.records.registers.length, 4, '重启后 B 也必须重注册，不能拿旧缓存硬撞');
+    assert.equal(gateway.records.registers[3].project, projectB);
+    const tokenB2 = gateway.records.registers[3].token;
+    assert.notEqual(tokenA2, tokenA1);
+    assert.notEqual(tokenB2, tokenB1);
+    assert.equal(
+      gateway.records.events.filter((event) => event.type === 'mcp-response' && event.token === tokenB1).length,
+      1,
+      'B 的旧令牌不得在重启后再发一次 /mcp',
+    );
+    assert.equal(
+      gateway.records.events.filter((event) => event.type === 'mcp-response' && event.token === tokenB2).length,
+      1,
+      'B 直接用重注册后的新令牌调用',
+    );
+    assert.throws(() => host.clients.scopeOf(tokenA1), (error) => error?.code === 'host/unauthorized');
+    assert.throws(() => host.clients.scopeOf(tokenB1), (error) => error?.code === 'host/unauthorized');
+    assert.deepEqual(host.clients.scopeOf(tokenA2), { level: 'project', projectKey: projectA });
+    assert.deepEqual(host.clients.scopeOf(tokenB2), { level: 'project', projectKey: projectB });
+    assert.equal(host.liveness.snapshot().clients.length, 2);
+    assert.equal(host.debugTools.stats().discoveredSelections, 2);
+    await retryUntil(() => {
+      const stats = link.revocationStats();
+      return stats.queued === 0 && stats.active === 0 && stats.tracked === 2 && stats.cached === 2;
+    }, '重启后旧注册注销结算且新令牌仍在缓存');
+    assert.equal(gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenA2), false);
+    assert.equal(gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenB2), false);
+
+    // 再次真实重启，两个项目并发撞上 401：先处理重启的调用不得被后处理者再次 forget 误伤。
+    const newRoot2 = host.clients.rotateRootToken();
+    await rewriteDiscovery(newRoot2);
+    const [concurrentA, concurrentB] = await Promise.all([
+      link.callTool('debug_session', { project: projectA, action: 'probes' }),
+      link.callTool('debug_session', { project: projectB, action: 'probes' }),
+    ]);
+    assert.equal(concurrentA.ok, true, JSON.stringify(concurrentA.error));
+    assert.equal(concurrentB.ok, true, JSON.stringify(concurrentB.error));
+    assert.equal(gateway.records.registers.length, 6, '并发重启后两个项目各重注册一次');
+    const tokenA3 = gateway.records.registers.filter((entry) => entry.project === projectA).at(-1).token;
+    const tokenB3 = gateway.records.registers.filter((entry) => entry.project === projectB).at(-1).token;
+    assert.notEqual(tokenA3, tokenA2);
+    assert.notEqual(tokenB3, tokenB2);
+    assert.throws(() => host.clients.scopeOf(tokenA2), (error) => error?.code === 'host/unauthorized');
+    assert.throws(() => host.clients.scopeOf(tokenB2), (error) => error?.code === 'host/unauthorized');
+    assert.deepEqual(host.clients.scopeOf(tokenA3), { level: 'project', projectKey: projectA });
+    assert.deepEqual(host.clients.scopeOf(tokenB3), { level: 'project', projectKey: projectB });
+    assert.equal(host.liveness.snapshot().clients.length, 2, '并发重启后只有两把新令牌占用');
+    assert.equal(host.debugTools.stats().discoveredSelections, 2, '并发重启后只有两个新选择');
+    await retryUntil(() => {
+      const stats = link.revocationStats();
+      return stats.queued === 0 && stats.active === 0 && stats.tracked === 2 && stats.cached === 2;
+    }, '并发重启后旧注册注销结算且两把新令牌仍在缓存');
+    assert.equal(
+      gateway.records.revokeAttempts.some((attempt) => attempt.token === tokenA3 || attempt.token === tokenB3),
+      false,
+      '并发重启不得把另一笔刚注册的新令牌注销',
+    );
+  } finally {
+    await link.dispose().catch(() => {});
+  }
 });
