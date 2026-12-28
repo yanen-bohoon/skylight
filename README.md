@@ -89,7 +89,7 @@ node app/main.mjs --shell=never
 node mcp/proxy.mjs
 
 # 4. 通过本地 CLI 查看 Host 状态
-node scripts/serial-cli.mjs status
+node scripts/serial-cli.mjs host status
 
 # 5. 无硬件运行隔离沙箱 Agent Loop 演示
 npm run demo:agent-loop
