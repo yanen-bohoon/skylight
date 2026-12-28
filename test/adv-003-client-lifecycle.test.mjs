@@ -2151,6 +2151,86 @@ test('ADV-003: 失败积压上限只统计已结算失败——100 项含 4 笔�
   assert.equal(boundary.residualSelections, 6, '102/70 为失败上限设计边界：残留 6 条选择');
 });
 
+test('ADV-003: 注入 client 已兑现 timedOut:true 与普通失败同口径补试/计数', { timeout: 20_000 }, async () => {
+  const projects = Array.from({ length: 102 }, (_, index) => `adv003-r6-timedout-${String(index).padStart(3, '0')}`);
+
+  async function runScenario(failureResult) {
+    let issued = 0;
+    let revokeCalls = 0;
+    const revokes = [];
+    const client = {
+      async register({ project }) {
+        issued += 1;
+        return {
+          ok: true,
+          token: tokenForSeed(1200 + issued),
+          scope: { level: 'project', projectKey: project },
+        };
+      },
+      async mcp() {
+        return { kind: 'response', result: { ok: true, value: {} } };
+      },
+      async rpc() {
+        return { kind: 'response', result: { ok: true, value: { sessions: [] } } };
+      },
+      async revoke({ token }) {
+        revokeCalls += 1;
+        if (revokeCalls <= 70) {
+          revokes.push({ token, ok: false });
+          return { ...failureResult };
+        }
+        revokes.push({ token, ok: true });
+        return { ok: true, revoked: true };
+      },
+    };
+    const link = injectedLink({ client });
+    for (const project of projects) {
+      const result = await link.callTool('debug_session', { project, action: 'probes' });
+      assert.equal(result.ok, true, JSON.stringify(result.error));
+    }
+    await waitFor(() => {
+      const stats = link.revocationStats();
+      return stats.active === 0 && stats.queued === 0 ? stats : null;
+    }, { label: '70 次首试失败全部结算' });
+    const beforeDispose = link.revocationStats();
+    await link.dispose();
+    const afterDispose = link.revocationStats();
+    const byToken = new Map();
+    for (const entry of revokes) {
+      const bucket = byToken.get(entry.token) ?? { attempts: 0, successes: 0 };
+      bucket.attempts += 1;
+      if (entry.ok) bucket.successes += 1;
+      byToken.set(entry.token, bucket);
+    }
+    const perReg = [...byToken.values()];
+    return {
+      beforeDispose,
+      afterDispose,
+      totalAttempts: revokes.length,
+      successCount: revokes.filter((entry) => entry.ok).length,
+      retriedOnceThenSucceeded: perReg.filter((entry) => entry.attempts === 2 && entry.successes === 1).length,
+      firstAttemptSucceeded: perReg.filter((entry) => entry.attempts === 1 && entry.successes === 1).length,
+      neverRetried: perReg.filter((entry) => entry.attempts === 1 && entry.successes === 0).length,
+    };
+  }
+
+  const expected = {
+    beforeDispose: { tracked: 96, queued: 0, active: 0, cached: 32 },
+    afterDispose: { tracked: 0, queued: 0, active: 0, cached: 0 },
+    totalAttempts: 166,
+    successCount: 96,
+    retriedOnceThenSucceeded: 64,
+    firstAttemptSucceeded: 32,
+    neverRetried: 6,
+  };
+  assert.deepEqual(await runScenario({ ok: false }), expected, '普通失败对照');
+  assert.deepEqual(
+    await runScenario({ ok: false, timedOut: true }),
+    expected,
+    '注入 client 已兑现 timedOut:true 必须与普通失败同样计入已结算失败并按上限补试',
+  );
+});
+
 test('ADV-003: 关闭预算耗尽后释放未确认注册映射引用，迟到兑现后归零', { timeout: 20_000 }, async (t) => {
   const mock = schedulingMock({ manualRevoke: true, tokenBase: 1100 });
   const link = injectedLink({ client: mock.client });
