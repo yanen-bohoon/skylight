@@ -332,6 +332,7 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
     if s.host_selected.as_deref() == Some(id) {
         s.selected = true;
         s.tab_open = true;
+        crate::persistent::sync_selected(s, false);
         return true;
     }
     let previous = s.host_selected.clone();
@@ -356,6 +357,7 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
     load_active_buffer(s, id);
     s.selected = true;
     s.tab_open = true;
+    crate::persistent::sync_selected(s, false);
     s.mark_dirty(region::LOG | region::SIDEBAR | region::STATUS | region::TERMINAL | region::SEND | region::OVERLAY | region::TOPBAR | region::SPLIT);
     true
 }
@@ -1285,6 +1287,7 @@ fn apply_sessions(s: &mut State, mut list: Vec<SessionInfo>) {
     }
     normalize_split(s);
     crate::flash::sync(s);
+    crate::persistent::sync_selected(s, false);
     note_startup_confirmed(s);
     s.mark_dirty(region::SIDEBAR | region::TOPBAR | region::STATUS | region::LOG | region::SPLIT | region::TERMINAL | region::SEND | region::OBSERVE | region::OVERLAY);
 }
@@ -1392,6 +1395,7 @@ fn apply_log_reset(s: &mut State, session_id: &str, generation: u64, connection:
             s.host_stale_discarded += 1;
             return;
         }
+        crate::persistent::on_log_reset(s, session_id);
         s.host_connection = connection;
         let next_seq = lines.iter().fold(1u64, |acc, entry| acc.max(entry.seq.saturating_add(1)));
         let trimmed = lines.len().saturating_sub(MAX_LINES);
@@ -1439,6 +1443,7 @@ fn apply_log_append(s: &mut State, session_id: &str, generation: u64, connection
             s.host_stale_discarded += 1;
             return;
         }
+        crate::persistent::note_live_lines(s, session_id, &lines);
         s.host_connection = connection;
         let added = lines.len();
         for entry in lines {
@@ -1487,6 +1492,7 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             }
             s.host_running = running;
             s.host_version = version.clone();
+            crate::persistent::on_host_status(s, running);
             if running {
                 s.host_retrying.store(false, Ordering::SeqCst);
                 s.host_error = None;
@@ -1689,6 +1695,27 @@ pub(crate) fn apply_host_event(s: &mut State, event: HostEvent) {
             crate::history::apply_result(s, request_id, outcome);
             s.mark_dirty(region::OVERLAY | region::OBSERVE | region::SIDEBAR);
         }
+        HostEvent::PersistentRounds { request_id, dev_session_id, offset, outcome } => {
+            crate::persistent::apply_rounds_result(s, request_id, &dev_session_id, offset, outcome);
+        }
+        HostEvent::PersistentTimeline {
+            request_id,
+            dev_session_id,
+            round_id,
+            event_offset,
+            offset_bytes,
+            outcome,
+        } => {
+            crate::persistent::apply_timeline_result(
+                s,
+                request_id,
+                &dev_session_id,
+                &round_id,
+                event_offset,
+                offset_bytes,
+                outcome,
+            );
+        }
         HostEvent::ProjectsList { request_id, outcome } => {
             if request_id != s.projects_seq {
                 return;
@@ -1853,6 +1880,8 @@ mod tests {
             path: format!("COM-{id}"),
             baud: 115200,
             project: "demo".to_string(),
+            project_key: String::new(),
+            object_key: String::new(),
             session_type: "serial".to_string(),
             state: "open".to_string(),
             presence: "online".to_string(),
@@ -1882,6 +1911,7 @@ mod tests {
             active_round_id: String::new(),
             interrupted: false,
             gap_count: 0,
+            close_reason: String::new(),
             live_session_id: String::new(),
             object_name: String::new(),
             topic_count: 0,
