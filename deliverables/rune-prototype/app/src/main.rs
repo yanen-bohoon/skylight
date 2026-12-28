@@ -270,17 +270,17 @@ enum DebugConfirmKind {
 
 #[derive(Clone, Debug, PartialEq)]
 struct DebugConfirm {
-    session_id: String,
-    generation: u64,
+    /// 打开确认框时的完整接管目标键（会话 + 代次 + 接管 ID）。
+    key: debug_takeover::DebugTakeoverKey,
     kind: DebugConfirmKind,
 }
 
 /// 一次在途接管动作：所有按钮禁用 + 「请求中」徽标；不乐观更新任何会话字段。
+/// 绑定的完整隔离键（含发起时的接管 ID），迟到回执只能结算该精确目标。
 #[derive(Clone, Debug, PartialEq)]
 struct DebugPending {
     request_id: u64,
-    session_id: String,
-    generation: u64,
+    key: debug_takeover::DebugTakeoverKey,
     op: String,
 }
 
@@ -2197,14 +2197,14 @@ fn poll(s: &mut State, now: f64, tx: &mut rune::Tx) -> bool {
             tx.wake_at(s.copy_deadline);
         }
     }
-    if s.debug_takeover.handoff_copied_until > 0.0 {
-        if now >= s.debug_takeover.handoff_copied_until {
-            s.debug_takeover.handoff_copied_until = 0.0;
-            s.mark_dirty(region::LOG | region::OBSERVE);
-            changed = true;
-        } else {
-            tx.wake_at(s.debug_takeover.handoff_copied_until);
-        }
+    let (handoff_copy_changed, handoff_copy_next) =
+        s.debug_takeover.expire_handoff_copy(now);
+    if handoff_copy_changed {
+        s.mark_dirty(region::LOG | region::OBSERVE);
+        changed = true;
+    }
+    if let Some(deadline) = handoff_copy_next {
+        tx.wake_at(deadline);
     }
     // R1（item 21）：悬停详情浮窗 0.8s 延迟 / 200ms 宽限。
     if let Some((id, due)) = s.hovercard_pending.clone() {

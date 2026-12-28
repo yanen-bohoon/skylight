@@ -2829,9 +2829,12 @@ fn debug_confirm_value_row(
 
 fn debug_confirm_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> Option<El> {
     let confirm = s.debug_confirm.as_ref()?;
-    let session = host_session(s, &confirm.session_id)?;
+    let session = host_session(s, &confirm.key.session_id)?;
     let debug = session.debug.as_ref()?;
-    if confirm.generation != debug.generation || session.state != "open" {
+    if confirm.key.generation != debug.generation
+        || session.state != "open"
+        || crate::host_adapter::takeover_key_from_debug(&session.id, debug) != confirm.key
+    {
         return None;
     }
     let (title, consequence, submit_label) = match confirm.kind {
@@ -2850,7 +2853,7 @@ fn debug_confirm_modal(s: &State, t: &tokens::Tokens, win_h: f32) -> Option<El> 
         .child(debug_confirm_value_row(
             "debug-confirm-generation",
             "代次",
-            confirm.generation.to_string(),
+            confirm.key.generation.to_string(),
             t,
         ));
     if matches!(confirm.kind, crate::DebugConfirmKind::Takeover) {
@@ -2992,12 +2995,15 @@ fn debug_handoff_row(
 /// 支持一键复制结构化交接摘要，且绝不自动恢复 CPU。
 fn debug_handoff_card(
     s: &State,
-    handoff: &crate::debug_takeover::DebugHandoffSummary,
+    key: &crate::debug_takeover::DebugTakeoverKey,
+    slot: &crate::debug_takeover::DebugHandoffSlot,
     t: &tokens::Tokens,
 ) -> El {
-    let copied = s.debug_takeover.handoff_copied_until > s.now;
+    let handoff = &slot.summary;
+    let copied = slot.copied_until > s.now;
     let copy_label = if copied { "已复制交接摘要" } else { "复制交接摘要" };
     let copy_payload = handoff.format_clipboard_text();
+    let copy_key = key.clone();
     let status_label = handoff.status_badge_label();
     let (status_fg, status_bg) = match handoff.cpu_verdict() {
         crate::debug_takeover::HandoffCpuVerdict::ConfirmedHalted => (t.warn_ink, t.warn_soft),
@@ -3018,8 +3024,10 @@ fn debug_handoff_card(
         .label(copy_label)
         .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             tx.copy(copy_payload.clone());
-            s.debug_takeover.handoff_copied_until =
-                s.now + crate::debug_takeover::HANDOFF_COPY_TTL_SECS;
+            s.debug_takeover.mark_handoff_copied(
+                &copy_key,
+                s.now + crate::debug_takeover::HANDOFF_COPY_TTL_SECS,
+            );
             s.mark_dirty(region::LOG | region::OBSERVE);
         })
         .child(text(copy_label).font(tokens::UI_12).color(Color::WHITE));
@@ -3199,7 +3207,7 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
     let pending_op = s
         .debug_pending
         .as_ref()
-        .filter(|pending| pending.session_id == id)
+        .filter(|pending| pending.key.session_id == id)
         .map(|pending| pending.op.clone());
     let pending = pending_op.is_some();
     let debug = session.as_ref().and_then(|session| session.debug.as_ref());
@@ -3491,7 +3499,15 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
             }
         }
 
-        let len_label = if s.debug_takeover.bp_length == 2 { "2B" } else { "4B" };
+        let bp_key = crate::debug_takeover::DebugTakeoverKey::new(
+            id.clone(),
+            generation,
+            takeover_info.and_then(|info| info.handoff_id.clone()),
+        );
+        let bp_draft = s.debug_takeover.bp_draft(&bp_key);
+        let len_label = if bp_draft.length == 2 { "2B" } else { "4B" };
+        let address_edit_key = bp_key.clone();
+        let timeout_edit_key = bp_key.clone();
         let bp_bar = row()
             .key("debug-takeover-bp-bar")
             .w_full()
@@ -3505,12 +3521,14 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
             .border_sides([0.0, 0.0, 0.5, 0.0], t.border1)
             .child(text("临时断点").font(tokens::UI_12).color(t.text2))
             .child(
-                input_control(&s.debug_takeover.bp_address, tokens::MONO_12, t)
+                input_control(&bp_draft.address, tokens::MONO_12, t)
                     .key("debug-bp-address-input")
                     .label("临时断点地址")
                     .w(168.0)
                     .placeholder("地址 0x...", t.text3)
-                    .on_edit(|s: &mut State| &mut s.debug_takeover.bp_address),
+                    .on_edit(move |s: &mut State| {
+                        &mut s.debug_takeover.bp_draft_mut(&address_edit_key).address
+                    }),
             )
             .child(debug_action_button(
                 "debug-bp-length-toggle",
@@ -3518,18 +3536,17 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
                 0,
                 !pending,
                 t,
-                |s| {
-                    s.debug_takeover.toggle_bp_length();
-                    s.mark_dirty(region::LOG | region::OBSERVE);
-                },
+                |s| crate::host_adapter::debug_toggle_bp_length(s),
             ))
             .child(
-                input_control(&s.debug_takeover.wait_timeout_ms, tokens::MONO_12, t)
+                input_control(&bp_draft.wait_timeout_ms, tokens::MONO_12, t)
                     .key("debug-bp-timeout-input")
                     .label("临时断点等待超时（毫秒）")
                     .w(88.0)
                     .placeholder("超时 ms", t.text3)
-                    .on_edit(|s: &mut State| &mut s.debug_takeover.wait_timeout_ms),
+                    .on_edit(move |s: &mut State| {
+                        &mut s.debug_takeover.bp_draft_mut(&timeout_edit_key).wait_timeout_ms
+                    }),
             )
             .child(debug_action_button(
                 "debug-bp-temp-set",
@@ -3553,12 +3570,7 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
             ));
         page = page.child(bp_bar);
 
-        if let Some(session_state) = s
-            .debug_takeover
-            .session_state
-            .as_ref()
-            .filter(|st| st.matches(&id, generation))
-        {
+        if let Some(session_state) = s.debug_takeover.ledger_for(&bp_key) {
             let has_bps = !session_state.temp_breakpoints.is_empty() || session_state.temporary_count > 0;
             if has_bps || session_state.last_action.is_some() {
                 let mut activity = col()
@@ -3606,13 +3618,8 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
         }
     }
     if !cleanup_active && !takeover_active {
-        if let Some(handoff) = s
-            .debug_takeover
-            .handoff
-            .as_ref()
-            .filter(|h| h.matches(&id, generation))
-        {
-            page = page.child(debug_handoff_card(s, handoff, t));
+        if let Some((key, slot)) = s.debug_takeover.handoff_slot(&id, generation) {
+            page = page.child(debug_handoff_card(s, key, slot, t));
         }
     }
     if let Some((code, reason)) = error {
@@ -12156,7 +12163,12 @@ mod p2_tests {
         // 2. 设置临时断点（切换 4B -> 2B，填写十六进制地址）。
         rt.click("debug-bp-length-toggle");
         rt.update(|s, _| {
-            s.debug_takeover.bp_address = TextEdit::new("0x403C8AB8");
+            let key = crate::debug_takeover::DebugTakeoverKey::new(
+                "dbg-1",
+                2,
+                Some("handoff-dbg-1-g2-1".into()),
+            );
+            s.debug_takeover.bp_draft_mut(&key).address = TextEdit::new("0x403C8AB8");
         });
         rt.frame(0.0);
         assert!(element_texts(&rt).join(" | ").contains("2B"));
@@ -12215,7 +12227,12 @@ mod p2_tests {
 
         // 4. 运行至断点（run_to_breakpoint，带 waitTimeoutMs）。
         rt.update(|s, _| {
-            s.debug_takeover.wait_timeout_ms = TextEdit::new("1500");
+            let key = crate::debug_takeover::DebugTakeoverKey::new(
+                "dbg-1",
+                2,
+                Some("handoff-dbg-1-g2-1".into()),
+            );
+            s.debug_takeover.bp_draft_mut(&key).wait_timeout_ms = TextEdit::new("1500");
         });
         rt.frame(0.0);
         rt.click("debug-run-to-bp");
@@ -12576,7 +12593,8 @@ mod p2_tests {
             debug.cpu_halted = false;
             debug.cpu_stale = false;
             debug.stale = false;
-            s.debug_takeover.bp_address = TextEdit::new("0x403c8ab8");
+            let key = crate::debug_takeover::DebugTakeoverKey::new("dbg-1", 2, None);
+            s.debug_takeover.bp_draft_mut(&key).address = TextEdit::new("0x403c8ab8");
         });
         rt.frame(0.0);
         rt.frame(0.0);
@@ -12811,6 +12829,537 @@ mod p2_tests {
         let failed_texts = element_texts(&rt).join(" | ");
         assert!(!failed_texts.contains("已静稳"), "read failure must not show settled: {failed_texts}");
         assert!(failed_texts.contains("操作状态未知"), "read failure unknown chip: {failed_texts}");
+    }
+
+    fn debug_takeover_board(id: &str, generation: u64, handoff_id: &str) -> host_source::SessionInfo {
+        let mut session = debug_session_info(id);
+        session.path = format!("esp32s3:{id}");
+        let debug = session.debug.as_mut().unwrap();
+        debug.device_ref = format!("esp32s3:{id}");
+        debug.generation = generation;
+        debug.takeover = Some(host_source::DebugTakeoverInfo {
+            active: true,
+            actor: "human".into(),
+            kind: "shell".into(),
+            session_id: id.into(),
+            generation,
+            handoff_id: Some(handoff_id.into()),
+            measurement_point: None,
+            measurement_intent: None,
+            acquired_at: 10.0,
+            accepted_operations: host_source::AcceptedOperationsInfo::default(),
+        });
+        session
+    }
+
+    fn debug_multi_host_state(sessions: Vec<host_source::SessionInfo>, selected: &str) -> State {
+        let mut s = crate::State::default();
+        s.host_mode = true;
+        s.host_running = true;
+        s.host_sessions_loaded = true;
+        s.startup_epoch = 0.0;
+        s.now = 0.0;
+        s.host_sessions = sessions;
+        s.host_selected = Some(selected.into());
+        s.selected = true;
+        s.tab_open = true;
+        s.live = false;
+        s
+    }
+
+    fn paste_into(rt: &mut rune::Runtime<State>, key: &str, value: &str) {
+        rt.click(key);
+        rt.frame(0.0);
+        rt.paste(value);
+        rt.frame(0.0);
+        rt.frame(0.0);
+    }
+
+    fn debug_acquire_json(session_id: &str, generation: u64, handoff_id: &str) -> host_source::Json {
+        host_source::parse_json(&format!(r#"{{
+            "action":"acquire","takeoverActive":true,"handoffId":"{handoff_id}",
+            "measurement":{{"point":null,"intent":null}},
+            "observation":{{
+                "sessionId":"{session_id}","projectKey":"demo","deviceRef":"esp32s3:{session_id}","probeRef":"usb-jtag:AA",
+                "state":"open","generation":{generation},
+                "cpu":{{"state":"halted","halted":true,"source":"openocd","stale":false}},
+                "cpuHalted":true,"link":{{"state":"online"}},"stale":false,"occupancy":"busy","agent":"agent-alpha",
+                "takeover":{{"active":true,"actor":"human","kind":"shell","sessionId":"{session_id}","generation":{generation},"handoffId":"{handoff_id}","measurement":{{"point":null,"intent":null}},"acquiredAt":10}}
+            }}
+        }}"#)).expect("acquire json")
+    }
+
+    fn debug_release_json(session_id: &str, generation: u64, handoff_id: &str) -> host_source::Json {
+        host_source::parse_json(&format!(r#"{{
+            "action":"release","takeoverActive":false,"handoffId":"{handoff_id}",
+            "handoff":{{
+                "handoffId":"{handoff_id}","sessionId":"{session_id}","generation":{generation},"stopId":"stop-{handoff_id}",
+                "cpu":{{"state":"halted","halted":true,"source":"openocd"}},
+                "cpuState":"halted","pc":"0x403c8ab8",
+                "historicalPc":{{"pc":"0x403c8000","stale":true,"source":"recorded","superseded":true,"reason":"previous-last-known-pc"}},
+                "stopReason":"breakpoint_hit",
+                "hit":{{"reason":"breakpoint_hit","handle":"tbp-{session_id}","address":"0x403c8ab8","temporary":true}},
+                "breakpointDiff":{{"temporaryAdded":[],"temporaryRemoved":[],"originalPreserved":[],"remainingTemporary":[],"changed":false,"preservedOriginal":true,"counts":{{"added":0,"removed":0,"preserved":0,"remainingTemporary":0}}}},
+                "measurement":{{"point":"TP-{session_id}","intent":"INTENT-{session_id}"}},
+                "agentTaskNotified":false,"imageUploaded":false,
+                "delivery":{{"agentTaskNotified":false,"imageUploaded":false,"manualPasteBackRequired":true,"manualContinuationRequired":true,"message":"Host 无原 Agent 任务通知与图片上传能力"}},
+                "readback":{{"ok":true,"source":"openocd","state":"halted","pc":"0x403c8ab8"}}
+            }},
+            "observation":{{
+                "sessionId":"{session_id}","projectKey":"demo","deviceRef":"esp32s3:{session_id}","probeRef":"usb-jtag:AA",
+                "state":"open","generation":{generation},
+                "cpu":{{"state":"halted","halted":true,"source":"openocd","stale":false}},
+                "cpuHalted":true,"link":{{"state":"online"}},"stale":false,"occupancy":"busy","agent":"agent-alpha",
+                "takeover":null
+            }}
+        }}"#)).expect("release json")
+    }
+
+    fn debug_bp_result_json(handle: &str, address: &str, length: u64) -> host_source::Json {
+        host_source::parse_json(&format!(r#"{{
+            "action":"breakpoint_temp_set","handle":"{handle}","address":"{address}","length":{length},
+            "temporary":true,"alreadySet":false,"temporaryBreakpoints":1,"originalBreakpoints":1
+        }}"#)).expect("bp result json")
+    }
+
+    #[test]
+    fn debug_takeover_dual_board_draft_isolation_offscreen() {
+        let a = debug_takeover_board("dbg-a", 2, "handoff-dbg-a-g2-1");
+        let b = debug_takeover_board("dbg-b", 2, "handoff-dbg-b-g2-1");
+        let mut s = debug_multi_host_state(vec![a, b], "dbg-a");
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        paste_into(&mut rt, "debug-bp-address-input", "0x403C8AB8");
+        paste_into(&mut rt, "debug-bp-timeout-input", "1500");
+        rt.click("debug-bp-length-toggle");
+        rt.frame(0.0);
+        let a_texts = element_texts(&rt).join(" | ");
+        assert!(a_texts.contains("2B"), "A 断点长度应切换为 2B: {a_texts}");
+
+        // 切换目标到 B：A 的地址/长度/超时草稿不得沿用到 B。
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let b_texts = element_texts(&rt).join(" | ");
+        assert!(b_texts.contains("dbg-b"), "应切换到 B: {b_texts}");
+        assert!(b_texts.contains("4B") && !b_texts.contains("2B"), "B 不得沿用 A 的断点长度草稿: {b_texts}");
+        assert!(!b_texts.to_lowercase().contains("0x403c8ab8"), "B 不得显示 A 的地址草稿: {b_texts}");
+
+        rt.click("debug-bp-temp-set");
+        assert!(rx.try_recv().is_err(), "B 未填地址时不得沿用 A 的地址发请求");
+        let b_err = element_texts(&rt).join(" | ");
+        assert!(b_err.contains("breakpoint-address-invalid"), "B 空地址应本地拒绝: {b_err}");
+
+        rt.click("debug-run-to-bp");
+        let (b_run, b_run_opts) = recv_debug_takeover_with_options(&rx, "run_to_breakpoint", "dbg-b", 2);
+        assert_eq!(b_run_opts.handoff_id.as_deref(), Some("handoff-dbg-b-g2-1"));
+        assert_eq!(b_run_opts.address, None, "B 不得沿用 A 的地址");
+        assert_eq!(b_run_opts.length, None, "B 不得沿用 A 的长度");
+        assert_eq!(b_run_opts.wait_timeout_ms, None, "B 不得沿用 A 的超时");
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: b_run,
+                    session_id: "dbg-b".into(),
+                    generation: 2,
+                    op: "run_to_breakpoint".into(),
+                    outcome: Ok(debug_bp_result_json("tbp-b", "0x40001000", 4)),
+                },
+            );
+        });
+
+        // 切回 A：A 自己的草稿仍在（按会话/代次/接管 ID 隔离，而非全局共享）。
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.click("debug-run-to-bp");
+        let (_a_run, a_run_opts) = recv_debug_takeover_with_options(&rx, "run_to_breakpoint", "dbg-a", 2);
+        assert_eq!(a_run_opts.handoff_id.as_deref(), Some("handoff-dbg-a-g2-1"));
+        assert_eq!(a_run_opts.address.as_deref(), Some("0x403c8ab8"), "A 地址草稿应保留");
+        assert_eq!(a_run_opts.length, Some(2), "A 长度草稿应保留");
+        assert_eq!(a_run_opts.wait_timeout_ms, Some(1500), "A 超时草稿应保留");
+    }
+
+    #[test]
+    fn debug_takeover_dual_board_ledger_and_handoff_isolation_offscreen() {
+        let a = debug_takeover_board("dbg-a", 2, "handoff-dbg-a-g2-1");
+        let b = debug_takeover_board("dbg-b", 2, "handoff-dbg-b-g2-1");
+        let mut s = debug_multi_host_state(vec![a, b], "dbg-a");
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(tx);
+        let clipboard = rune::clipboard::memory();
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.use_clipboard(&clipboard);
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // A 台账。
+        paste_into(&mut rt, "debug-bp-address-input", "0x403C8AB8");
+        rt.click("debug-bp-temp-set");
+        let a_bp = recv_debug_takeover(&rx, "breakpoint_temp_set", "dbg-a", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_bp,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "breakpoint_temp_set".into(),
+                    outcome: Ok(debug_bp_result_json("tbp-a", "0x403c8ab8", 4)),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(element_texts(&rt).join(" | ").contains("tbp-a@0x403c8ab8(4B)"));
+
+        // B 台账与 A 独立。
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        paste_into(&mut rt, "debug-bp-address-input", "0x40001000");
+        rt.click("debug-bp-temp-set");
+        let b_bp = recv_debug_takeover(&rx, "breakpoint_temp_set", "dbg-b", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: b_bp,
+                    session_id: "dbg-b".into(),
+                    generation: 2,
+                    op: "breakpoint_temp_set".into(),
+                    outcome: Ok(debug_bp_result_json("tbp-b", "0x40001000", 4)),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let b_ledger_texts = element_texts(&rt).join(" | ");
+        assert!(b_ledger_texts.contains("tbp-b@0x40001000(4B)"), "B 台账缺失: {b_ledger_texts}");
+        assert!(!b_ledger_texts.contains("tbp-a@0x403c8ab8(4B)"), "B 不得显示 A 台账: {b_ledger_texts}");
+
+        // 交替切回 A：A 台账仍在。
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let a_ledger_texts = element_texts(&rt).join(" | ");
+        assert!(a_ledger_texts.contains("tbp-a@0x403c8ab8(4B)"), "切回 A 后 A 台账丢失: {a_ledger_texts}");
+        assert!(!a_ledger_texts.contains("tbp-b@0x40001000(4B)"), "A 不得显示 B 台账: {a_ledger_texts}");
+
+        // 切到 B 打开台账后切回 A，再交还 B：A 台账与 B 未复制摘要分开保存、互不覆盖。
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.click("debug-release");
+        let b_release = recv_debug_takeover(&rx, "release", "dbg-b", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: b_release,
+                    session_id: "dbg-b".into(),
+                    generation: 2,
+                    op: "release".into(),
+                    outcome: Ok(debug_release_json("dbg-b", 2, "handoff-dbg-b-g2-1")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let b_handoff_texts = element_texts(&rt).join(" | ");
+        assert!(b_handoff_texts.contains("handoff-dbg-b-g2-1"), "B 交接摘要缺失: {b_handoff_texts}");
+
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let a_with_b_handoff = element_texts(&rt).join(" | ");
+        assert!(
+            a_with_b_handoff.contains("tbp-a@0x403c8ab8(4B)"),
+            "B 交还后 A 台账不得被覆盖: {a_with_b_handoff}"
+        );
+        assert!(!a_with_b_handoff.contains("handoff-dbg-b-g2-1"), "A 视图不得显示 B 摘要: {a_with_b_handoff}");
+        rt.click("debug-release");
+        let a_release = recv_debug_takeover(&rx, "release", "dbg-a", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_release,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "release".into(),
+                    outcome: Ok(debug_release_json("dbg-a", 2, "handoff-dbg-a-g2-1")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // 两板摘要各自可复制、不串；复制状态与收起只作用于选中摘要。
+        assert!(element_texts(&rt).join(" | ").contains("handoff-dbg-a-g2-1"));
+        rt.click("debug-handoff-copy");
+        rt.frame(0.0);
+        let copied_a: String = clipboard.text().map(|value| (*value).clone()).unwrap_or_default();
+        assert!(copied_a.contains("handoff-dbg-a-g2-1"), "A 复制内容缺失: {copied_a}");
+        assert!(!copied_a.contains("handoff-dbg-b-g2-1"), "A 复制内容混入 B: {copied_a}");
+        assert!(element_texts(&rt).join(" | ").contains("已复制交接摘要"));
+
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let b_after_a_copy = element_texts(&rt).join(" | ");
+        assert!(b_after_a_copy.contains("handoff-dbg-b-g2-1"), "B 摘要应保留: {b_after_a_copy}");
+        assert!(!b_after_a_copy.contains("已复制交接摘要"), "A 的复制状态不得串到 B: {b_after_a_copy}");
+        rt.click("debug-handoff-copy");
+        rt.frame(0.0);
+        let copied_b: String = clipboard.text().map(|value| (*value).clone()).unwrap_or_default();
+        assert!(copied_b.contains("handoff-dbg-b-g2-1"), "B 复制内容缺失: {copied_b}");
+        assert!(!copied_b.contains("handoff-dbg-a-g2-1"), "B 复制内容混入 A: {copied_b}");
+
+        // 收起 B 只移除 B，A 摘要仍在。
+        rt.click("debug-handoff-dismiss");
+        rt.frame(0.0);
+        assert!(!element_texts(&rt).join(" | ").contains("handoff-dbg-b-g2-1"));
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(element_texts(&rt).join(" | ").contains("handoff-dbg-a-g2-1"), "收起 B 不得移除 A 摘要");
+        assert!(rx.try_recv().is_err(), "复制与收起不得发 Host 请求");
+    }
+
+    #[test]
+    fn debug_takeover_dual_board_new_round_and_stale_receipt_isolation_offscreen() {
+        let a = debug_takeover_board("dbg-a", 2, "handoff-dbg-a-g2-1");
+        let b = debug_takeover_board("dbg-b", 2, "handoff-dbg-b-g2-1");
+        let b_refresh = b.clone();
+        let mut s = debug_multi_host_state(vec![a, b], "dbg-a");
+        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        s.host_cmd = Some(tx);
+        let mut rt = rune::Runtime::new(s, view, (1280.0, 820.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.frame(0.0);
+
+        // B 预置台账与草稿，验证 A 新一轮/代次变化不影响 B。
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        paste_into(&mut rt, "debug-bp-address-input", "0x40002000");
+        rt.click("debug-bp-temp-set");
+        let b_bp = recv_debug_takeover(&rx, "breakpoint_temp_set", "dbg-b", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: b_bp,
+                    session_id: "dbg-b".into(),
+                    generation: 2,
+                    op: "breakpoint_temp_set".into(),
+                    outcome: Ok(debug_bp_result_json("tbp-b", "0x40002000", 4)),
+                },
+            );
+        });
+        rt.frame(0.0);
+
+        // A 第一轮：填写草稿后交还。
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        paste_into(&mut rt, "debug-bp-address-input", "0x403C8AB8");
+        paste_into(&mut rt, "debug-bp-timeout-input", "1550");
+        rt.click("debug-bp-length-toggle");
+        rt.frame(0.0);
+        rt.click("debug-release");
+        let _a_release = recv_debug_takeover(&rx, "release", "dbg-a", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: _a_release,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "release".into(),
+                    outcome: Ok(debug_release_json("dbg-a", 2, "handoff-dbg-a-g2-1")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(element_texts(&rt).join(" | ").contains("handoff-dbg-a-g2-1"));
+
+        // 同板同代次新一轮接管（新接管 ID）：不得沿用上一轮断点草稿。
+        rt.click("debug-takeover-open");
+        rt.frame(0.0);
+        rt.click("debug-confirm-submit");
+        let a_acquire = recv_debug_takeover(&rx, "acquire", "dbg-a", 2);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_acquire,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "acquire".into(),
+                    outcome: Ok(debug_acquire_json("dbg-a", 2, "handoff-dbg-a-g2-2")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let round2_texts = element_texts(&rt).join(" | ");
+        assert!(round2_texts.contains("handoff-dbg-a-g2-2"), "应显示新一轮接管 ID: {round2_texts}");
+        assert!(round2_texts.contains("4B") && !round2_texts.contains("2B"), "新一轮不沿用旧长度稿: {round2_texts}");
+        rt.click("debug-bp-temp-set");
+        assert!(rx.try_recv().is_err(), "新一轮空地址不得沿用上一轮地址发请求");
+        assert!(
+            element_texts(&rt).join(" | ").contains("breakpoint-address-invalid"),
+            "新一轮空地址应本地拒绝"
+        );
+        rt.click("debug-run-to-bp");
+        let (a_run, a_run_opts) = recv_debug_takeover_with_options(&rx, "run_to_breakpoint", "dbg-a", 2);
+        assert_eq!(a_run_opts.handoff_id.as_deref(), Some("handoff-dbg-a-g2-2"));
+        assert_eq!(a_run_opts.address, None, "新一轮不得沿用旧地址");
+        assert_eq!(a_run_opts.length, None, "新一轮不得沿用旧长度");
+        assert_eq!(a_run_opts.wait_timeout_ms, None, "新一轮不得沿用旧超时");
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_run,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "run_to_breakpoint".into(),
+                    outcome: Ok(debug_bp_result_json("tbp-a-r2", "0x403c8ab8", 4)),
+                },
+            );
+        });
+        rt.frame(0.0);
+
+        // 切到 B：B 草稿和台账仍在。
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let b_texts = element_texts(&rt).join(" | ");
+        assert!(b_texts.contains("tbp-b@0x40002000(4B)"), "B 台账应保留: {b_texts}");
+        rt.click("debug-run-to-bp");
+        let (_b_run2, b_run2_opts) = recv_debug_takeover_with_options(&rx, "run_to_breakpoint", "dbg-b", 2);
+        assert_eq!(b_run2_opts.handoff_id.as_deref(), Some("handoff-dbg-b-g2-1"));
+        assert_eq!(b_run2_opts.address.as_deref(), Some("0x40002000"), "B 地址草稿应保留");
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: _b_run2,
+                    session_id: "dbg-b".into(),
+                    generation: 2,
+                    op: "run_to_breakpoint".into(),
+                    outcome: Ok(debug_bp_result_json("tbp-b", "0x40002000", 4)),
+                },
+            );
+        });
+        rt.frame(0.0);
+
+        // A 发起单步请求后切到 B，迟到回执只能落到 A 自己的台账，不得污染 B。
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.click("debug-step");
+        let a_step = recv_debug_takeover(&rx, "step", "dbg-a", 2);
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_step,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "step".into(),
+                    outcome: Ok(host_source::parse_json(r#"{
+                        "action":"step","beforePc":"0x403c8ab8","afterPc":"0x403c8abb","pc":"0x403c8abb",
+                        "stopId":"stop-a-9","stopReason":"step","temporaryBreakpoints":1
+                    }"#).expect("step result")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        let b_after_a_step = element_texts(&rt).join(" | ");
+        assert!(!b_after_a_step.contains("stop-a-9"), "A 迟到回执不得污染 B: {b_after_a_step}");
+        assert!(b_after_a_step.contains("tbp-b@0x40002000(4B)"), "B 台账不得被 A 回执覆盖: {b_after_a_step}");
+        rt.click("host-debug-session-dbg-a");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        assert!(
+            element_texts(&rt).join(" | ").contains("stop-a-9"),
+            "A 自己的回执应落入 A 视图"
+        );
+
+        // A 再发一个在途单步，随后代次推进到 3；旧代次迟到回执不得污染 A 新代次或 B。
+        rt.click("debug-step");
+        let a_late = recv_debug_takeover(&rx, "step", "dbg-a", 2);
+        let a3 = debug_takeover_board("dbg-a", 3, "handoff-dbg-a-g3-1");
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::Sessions(vec![a3.clone(), b_refresh.clone()]),
+            );
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_late,
+                    session_id: "dbg-a".into(),
+                    generation: 2,
+                    op: "step".into(),
+                    outcome: Ok(host_source::parse_json(r#"{
+                        "action":"step","beforePc":"0x403c8abc","afterPc":"0x403c8abd","pc":"0x403c8abd",
+                        "stopId":"stop-a-late","stopReason":"step","temporaryBreakpoints":1
+                    }"#).expect("late step result")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let gen3_texts = element_texts(&rt).join(" | ");
+        assert!(gen3_texts.contains("代次 3"), "A 应显示新代次: {gen3_texts}");
+        assert!(gen3_texts.contains("handoff-dbg-a-g3-1"), "A 应显示新代次接管 ID: {gen3_texts}");
+        assert!(!gen3_texts.contains("stop-a-late"), "旧代次迟到回执不得污染新代次: {gen3_texts}");
+        assert!(gen3_texts.contains("4B") && !gen3_texts.contains("2B"), "新代次不得沿用旧长度草稿: {gen3_texts}");
+        rt.click("debug-run-to-bp");
+        let (a_gen3_run, a_gen3_run_opts) =
+            recv_debug_takeover_with_options(&rx, "run_to_breakpoint", "dbg-a", 3);
+        assert_eq!(a_gen3_run_opts.handoff_id.as_deref(), Some("handoff-dbg-a-g3-1"));
+        assert_eq!(a_gen3_run_opts.address, None, "新代次不得沿用旧地址草稿");
+        assert_eq!(a_gen3_run_opts.length, None, "新代次不得沿用旧长度草稿");
+        assert_eq!(a_gen3_run_opts.wait_timeout_ms, None, "新代次不得沿用旧超时草稿");
+        rt.update(move |s, _| {
+            crate::host_adapter::apply_host_event(
+                s,
+                crate::host_source::HostEvent::DebugTakeover {
+                    request_id: a_gen3_run,
+                    session_id: "dbg-a".into(),
+                    generation: 3,
+                    op: "run_to_breakpoint".into(),
+                    outcome: Ok(host_source::parse_json(r#"{
+                        "action":"run_to_breakpoint","pc":"0x403c8ab8","stopId":"stop-a-g3",
+                        "stopReason":"breakpoint_hit","temporaryBreakpoints":1
+                    }"#).expect("gen3 run result")),
+                },
+            );
+        });
+        rt.frame(0.0);
+        rt.click("host-debug-session-dbg-b");
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let b_after_gen_change = element_texts(&rt).join(" | ");
+        assert!(b_after_gen_change.contains("tbp-b@0x40002000(4B)"), "A 代次变化不得清除 B 台账: {b_after_gen_change}");
+        rt.click("debug-run-to-bp");
+        let (_b_run3, b_run3_opts) = recv_debug_takeover_with_options(&rx, "run_to_breakpoint", "dbg-b", 2);
+        assert_eq!(b_run3_opts.address.as_deref(), Some("0x40002000"), "A 代次变化不得清除 B 草稿");
     }
 
 }
