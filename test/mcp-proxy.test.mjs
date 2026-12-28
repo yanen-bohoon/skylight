@@ -266,6 +266,17 @@ const tempDir = async (t, prefix = 'u20-proxy-') => {
   return directory;
 };
 
+const sleepMs = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+/** 条件轮询（带超时上限）：不假设负载下的固定等待时长。 */
+async function waitForCondition(predicate, { label, timeoutMs = 10_000, intervalMs = 5 }) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error(`waitForCondition 超时（${timeoutMs}ms）：${label}`);
+    await sleepMs(intervalMs);
+  }
+}
+
 /**
  * 一次真的 stdio 会话：`initialize`（可带 `clientInfo`）→ 一次 `tools/call`，回的是那次响应的载荷。
  *
@@ -827,11 +838,25 @@ test('tokens: concurrent calls for the same project share one in-flight registra
   const gate = new Promise((resolve) => { release = resolve; });
   const host = await startFakeHost(t, { registerGate: () => gate });
   const discoveryFile = writeDiscovery(directory, { url: host.url });
-  const link = linkFor({ directory, hello: async () => helloFor(discoveryFile) });
+  // 注入调度延迟：旧实现固定等 30ms 后断言 registers.length===1 会读到 0（旧红）；
+  // 新实现等到首次注册到达且两个调用都加入同一在飞注册再断言，不受调度延迟影响（新绿）。
+  const link = linkFor({
+    directory,
+    hello: async () => {
+      await sleepMs(100);
+      return helloFor(discoveryFile);
+    },
+  });
 
   const first = link.callTool('serial_list', { project: 'C:/work/same' });
   const second = link.callTool('serial_list', { project: 'C:/work/same' });
-  await new Promise((resolve) => { setTimeout(resolve, 30); });
+  await waitForCondition(() => {
+    if (host.registers.length > 1) return true;
+    const stats = link.revocationStats();
+    return host.registers.length === 1
+      && stats.inFlightRegistrations === 1
+      && stats.registrationWaiters === 2;
+  }, { label: '首次注册到达且两个 callTool 都加入同一在飞注册' });
   assert.equal(host.registers.length, 1, '同一项目的并发调用只发一次注册');
   release();
   const [left, right] = await Promise.all([first, second]);

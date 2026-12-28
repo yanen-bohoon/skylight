@@ -1000,12 +1000,14 @@ export function createHostLink({
     },
     /** 供测试与诊断观察：这一次进程是否已经尝试过拉起。 */
     launched: () => launched,
-    /** 供测试与诊断观察：当前注销跟踪的映射/队列/在途与项目缓存数量。 */
+    /** 供测试与诊断观察：当前注销跟踪的映射/队列/在途、项目缓存、在飞注册与等待者数量。 */
     revocationStats: () => ({
       tracked: registrations.size,
       queued: revokeQueue.length,
       active: revokeActive,
       cached: tokenCache.size,
+      inFlightRegistrations: tokenInFlight.size,
+      registrationWaiters: [...tokenInFlight.values()].reduce((total, entry) => total + entry.waiters, 0),
     }),
     /** 直连已运行 Host 的入口（子进程测试/诊断用）：跳过发现与拉起，仍走项目令牌注册。 */
     primeLink(target) {
