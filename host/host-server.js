@@ -365,6 +365,10 @@ export function createHostServer({
     if (projection !== null) {
       return entryVisible({ projectKey: projection.project, dshSessionId: projection.dshSessionId }, scope);
     }
+    // 关闭帧可能自带发布前捕获的 projectKey（如不在串口注册表里的 debug 会话）。
+    if (typeof data.projectKey === 'string' && data.projectKey !== '') {
+      return entryVisible({ projectKey: data.projectKey }, scope);
+    }
     const id = typeof data.id === 'string' && data.id !== ''
       ? data.id
       : (typeof data.activeSessionId === 'string' && data.activeSessionId !== '' ? data.activeSessionId : null);
@@ -833,7 +837,22 @@ export function createHostServer({
             if (channelFilter.channelId !== null && item.channelId !== channelFilter.channelId) return false;
             return true;
           });
-          return { ...frame, data: { ...data, sessions: filtered } };
+          const debugRows = Array.isArray(data.debugSessions) ? data.debugSessions : null;
+          const filteredDebug = debugRows === null ? null : debugRows.filter((item) => {
+            if (item === null || typeof item !== 'object') return false;
+            const devSessionId = typeof item.devSessionId === 'string' ? item.devSessionId : item.sessionId;
+            if (channelFilter.devSessionId !== null && devSessionId !== channelFilter.devSessionId) return false;
+            if (channelFilter.channelId !== null && item.channelId !== channelFilter.channelId) return false;
+            return true;
+          });
+          return {
+            ...frame,
+            data: {
+              ...data,
+              sessions: filtered,
+              ...filteredDebug === null ? {} : { debugSessions: filteredDebug },
+            },
+          };
         }
         const identity = channelOfFrame(frame);
         if (channelFilter.devSessionId !== null && identity.devSessionId !== channelFilter.devSessionId) return null;
@@ -869,6 +888,9 @@ export function createHostServer({
       // 订阅参数原样透传；首帧 `sessions.reset`、回放窗口、256 KiB 截断都是 U8 的事。
       const backlog = events.subscribe({ since: query.since, scope });
       for (const frame of backlog) {
+        // reset 已按订阅 scope 生成；回放帧与 live 帧走同一套作用域过滤，
+        // 不能因 since 重连把别的项目的会话事件补发出去。
+        if (frame?.type !== 'sessions.reset' && !frameVisibleTo(scope, frame)) continue;
         if (!sendFrame(frame)) break;
       }
       streaming = true;

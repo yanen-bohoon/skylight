@@ -92,6 +92,7 @@ import { DEBUG_ROWS } from './debug-tool-actions.js';
 import { DEBUG_ACTION_LIST } from './debug-tools-contract.js';
 import { createControlAuthorizer } from './control-authorizer.js';
 import { ACTION_IMPACTS } from './host-policy.js';
+import { observeSessionsWithDebug } from './session-observation.js';
 
 /** Δ1：`host.status` / `sessions.list` 的提示级别只接受这两个（§4.4 B、§9.2 Δ1）。 */
 export const HINT_SCOPE_LEVELS = Object.freeze(['global', 'project']);
@@ -2469,8 +2470,15 @@ function runSessionsList(ctx) {
   if (service === null || typeof service?.listSessions !== 'function') {
     return failure('session/list-failed', '会话服务不可用');
   }
-  const sessions = service.listSessions({ scope: ctx.scope });
-  const active = withActive(service, ctx.scope, sessions);
+  // 观测数据源：把 debug-tool-service 的只读会话状态并入同一份 sessions/reset 投影；
+  // 老/桩服务没有该数据源时返回 null，保持旧返回形状不变。
+  const observed = observeSessionsWithDebug(
+    service.listSessions({ scope: ctx.scope }),
+    ctx.services.debugTools,
+    ctx.scope,
+  );
+  const { debugSessions } = observed;
+  const active = withActive(service, ctx.scope, observed.sessions);
   // 明窗持久卡叠加层：真实服务提供 listPersistentSessions 时附加；桩服务保持旧严格形状。
   const persistentSessions = typeof service?.listPersistentSessions === 'function'
     ? service.listPersistentSessions({ scope: ctx.scope })
@@ -2515,6 +2523,7 @@ function runSessionsList(ctx) {
     return ok({
       projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
       sessions: active,
+      ...debugSessions === null ? {} : { debugSessions },
       ...persistentSessions === null ? {} : { persistentSessions },
       ...persistentStorage === null ? {} : { persistentStorage },
       workspaces: [...groups.values()],
@@ -2523,7 +2532,8 @@ function runSessionsList(ctx) {
   return ok({
     // 解析后真正用的键：项目级 = 绑定键，壳 global = null（不是"全机列表"的借口）。
     projectKey: ctx.scope.level === 'project' ? ctx.scope.projectKey : null,
-    sessions: withActive(service, ctx.scope, sessions),
+    sessions: active,
+    ...debugSessions === null ? {} : { debugSessions },
     ...persistentSessions === null ? {} : { persistentSessions },
     ...persistentStorage === null ? {} : { persistentStorage },
   });

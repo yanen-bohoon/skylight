@@ -104,11 +104,74 @@ pub struct SessionInfo {
     pub object_name: String,
     pub topic_count: u64,
     pub latest_round_number: u64,
+    /// 观测投影：debug 会话的只读状态（`sessions.list.debugSessions` 或合入的 debug 行）。
+    pub debug: Option<DebugSessionInfo>,
+}
+
+/// debug-tool-service 的只读会话观测（与 Host `sessions.list`/`/events sessions.reset` 共用数据源）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct DebugSessionInfo {
+    pub session_id: String,
+    pub project_key: String,
+    pub device_ref: String,
+    pub probe_ref: String,
+    pub state: String,
+    pub generation: u64,
+    pub cpu_state: String,
+    pub cpu_halted: bool,
+    pub cpu_source: String,
+    pub link_state: String,
+    pub occupancy: String,
+    pub agent: String,
+}
+
+impl DebugSessionInfo {
+    /// 工作区树里的只读摘要：先放 CPU / 链路 / 占用等关键状态，再放 deviceRef /
+    /// probeRef / 持有 Agent，避免窄行单行截断时把 CPU 等关键字段遮住。
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(if self.cpu_halted {
+            "CPU 已暂停".to_string()
+        } else {
+            format!("CPU {}", if self.cpu_state.is_empty() { "unknown" } else { self.cpu_state.as_str() })
+        });
+        parts.push(format!(
+            "链路 {}",
+            match self.link_state.as_str() {
+                "online" => "在线",
+                "offline" => "离线",
+                _ => "未知",
+            }
+        ));
+        parts.push(format!(
+            "占用 {}",
+            match self.occupancy.as_str() {
+                "busy" => "占用中",
+                "idle" => "空闲",
+                _ => "未知",
+            }
+        ));
+        let device = if self.device_ref.is_empty() { "设备未知" } else { self.device_ref.as_str() };
+        parts.push(device.to_string());
+        if !self.probe_ref.is_empty() {
+            parts.push(format!("探针 {}", self.probe_ref));
+        }
+        if !self.agent.is_empty() {
+            parts.push(format!("Agent {}", self.agent));
+        }
+        parts.join(" · ")
+    }
 }
 
 impl SessionInfo {
+    pub fn is_debug(&self) -> bool {
+        self.session_type == "debug" || self.debug.is_some()
+    }
+
     pub fn endpoint(&self) -> String {
-        if self.session_type == "ssh" {
+        if let Some(debug) = &self.debug {
+            debug.summary()
+        } else if self.session_type == "ssh" {
             self.path.clone()
         } else if self.baud > 0 {
             format!("{} · {}", self.path, self.baud)
@@ -1861,11 +1924,164 @@ fn project_host_occupancy(value: &Json) -> (bool, Vec<String>) {
 /// （离线/已关闭/已中断卡保留，实时状态/在线运行期 id 来自 Host 叠加字段）；
 /// 没有该字段（旧 Host / 桩）时退回旧 `sessions` 运行期行解析。
 fn parse_sessions_value(value: &Json) -> Result<Vec<SessionInfo>, String> {
-    if let Some(rows) = value.get("persistentSessions").and_then(Json::as_array) {
-        return Ok(rows.iter().filter_map(parse_persistent_session).collect());
+    let mut list: Vec<SessionInfo> = if let Some(rows) = value.get("persistentSessions").and_then(Json::as_array) {
+        rows.iter().filter_map(parse_persistent_session).collect()
+    } else {
+        let rows = value.get("sessions").and_then(Json::as_array).ok_or("sessions.list missing sessions")?;
+        rows.iter().filter_map(parse_runtime_session).collect()
+    };
+    // 观测投影：debug 会话是只读运行期条目，不受持久卡叠加层影响；`debugSessions` 是权威列表，
+    // 旧 Host/桩只有合入 `sessions` 的 debug 行时从该行回退解析，按 sessionId 去重。
+    let mut push_debug = |session: SessionInfo| {
+        if !list.iter().any(|existing| existing.id == session.id) {
+            list.push(session);
+        }
+    };
+    if let Some(rows) = value.get("debugSessions").and_then(Json::as_array) {
+        for row in rows {
+            if let Some(session) = parse_debug_session(row) {
+                push_debug(session);
+            }
+        }
     }
-    let rows = value.get("sessions").and_then(Json::as_array).ok_or("sessions.list missing sessions")?;
-    Ok(rows.iter().filter_map(parse_runtime_session).collect())
+    if let Some(rows) = value.get("sessions").and_then(Json::as_array) {
+        for row in rows {
+            if is_debug_row(row) {
+                if let Some(session) = parse_debug_session(row) {
+                    push_debug(session);
+                }
+            }
+        }
+    }
+    Ok(list)
+}
+
+fn is_debug_row(row: &Json) -> bool {
+    row.get("sessionType").and_then(Json::as_str) == Some("debug")
+        || row.get("source").and_then(Json::as_str) == Some("debug")
+        || (row.get("cpu").is_some() && row.get("link").is_some())
+}
+
+fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
+    let text = |key: &str| row.get(key).and_then(Json::as_str).unwrap_or("").to_string();
+    let session_id = {
+        let declared = text("sessionId");
+        if declared.is_empty() { text("id") } else { declared }
+    };
+    if session_id.is_empty() {
+        return None;
+    }
+    let cpu = row.get("cpu");
+    let link = row.get("link");
+    let owner = row.get("owner");
+    let cpu_state = {
+        let value = cpu.and_then(|v| v.get("state")).and_then(Json::as_str).unwrap_or("");
+        if value.is_empty() { "unknown".to_string() } else { value.to_string() }
+    };
+    let cpu_halted = cpu
+        .and_then(|v| v.get("halted"))
+        .and_then(Json::as_bool)
+        .or_else(|| row.get("cpuHalted").and_then(Json::as_bool))
+        .unwrap_or(cpu_state == "halted");
+    let cpu_source = cpu.and_then(|v| v.get("source")).and_then(Json::as_str).unwrap_or("").to_string();
+    let link_state = {
+        let value = link.and_then(|v| v.get("state")).and_then(Json::as_str).unwrap_or("");
+        if value.is_empty() { "unknown".to_string() } else { value.to_string() }
+    };
+    let occupancy = {
+        let value = row.get("occupancy").and_then(Json::as_str).unwrap_or("");
+        if value.is_empty() { "unknown".to_string() } else { value.to_string() }
+    };
+    let agent = {
+        let declared = text("agent");
+        if !declared.is_empty() {
+            declared
+        } else {
+            owner.and_then(|v| v.get("agent")).and_then(Json::as_str).unwrap_or("").to_string()
+        }
+    };
+    let project_key = {
+        let declared = text("projectKey");
+        if declared.is_empty() { text("project") } else { declared }
+    };
+    Some(DebugSessionInfo {
+        session_id,
+        project_key,
+        device_ref: text("deviceRef"),
+        probe_ref: text("probeRef"),
+        state: text("state"),
+        generation: row.get("generation").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        cpu_state,
+        cpu_halted,
+        cpu_source,
+        link_state,
+        occupancy,
+        agent,
+    })
+}
+
+fn parse_debug_session(row: &Json) -> Option<SessionInfo> {
+    let observation = parse_debug_info(row)?;
+    let text = |key: &str| row.get(key).and_then(Json::as_str).unwrap_or("").to_string();
+    let id = observation.session_id.clone();
+    let name = {
+        let declared = text("name");
+        if declared.trim().is_empty() { id.clone() } else { declared }
+    };
+    let state = if observation.state.is_empty() { "unknown".to_string() } else { observation.state.clone() };
+    let presence = match state.as_str() {
+        "open" => "online".to_string(),
+        "closed" => "offline".to_string(),
+        _ => "unknown".to_string(),
+    };
+    let opened_by = row
+        .get("owner")
+        .and_then(|owner| owner.get("actor"))
+        .and_then(Json::as_str)
+        .filter(|actor| !actor.is_empty())
+        .unwrap_or("agent")
+        .to_string();
+    Some(SessionInfo {
+        id,
+        name,
+        path: observation.device_ref.clone(),
+        baud: 0,
+        project: if observation.project_key.is_empty() { text("project") } else { observation.project_key.clone() },
+        session_type: "debug".to_string(),
+        state,
+        presence,
+        active: false,
+        unread: false,
+        stable_id: String::new(),
+        user: String::new(),
+        host: String::new(),
+        opened_by,
+        agent: observation.agent.clone(),
+        opened_at: row.get("openedAt").and_then(Json::as_f64).unwrap_or(0.0),
+        data_bits: 8,
+        parity: "none".to_string(),
+        stop_bits: 1,
+        flow: "none".to_string(),
+        port: 0,
+        external: false,
+        error_code: String::new(),
+        error_message: String::new(),
+        host_key_notice: false,
+        key_status: String::new(),
+        dev_session_id: text("devSessionId"),
+        topic_id: String::new(),
+        topic_name: String::new(),
+        is_default: false,
+        round_count: 0,
+        active_round_id: String::new(),
+        interrupted: false,
+        gap_count: 0,
+        live_session_id: String::new(),
+        object_name: String::new(),
+        topic_count: 0,
+        latest_round_number: 0,
+        debug: Some(observation),
+    })
 }
 
 fn parse_runtime_session(row: &Json) -> Option<SessionInfo> {
@@ -1922,6 +2138,7 @@ fn parse_runtime_session(row: &Json) -> Option<SessionInfo> {
         object_name: String::new(),
         topic_count: 0,
         latest_round_number: 0,
+        debug: if is_debug_row(row) { parse_debug_info(row) } else { None },
     })
 }
 
@@ -2039,6 +2256,7 @@ fn parse_persistent_session(row: &Json) -> Option<SessionInfo> {
         },
         topic_count: row.get("objectTopicCount").and_then(Json::as_f64).unwrap_or(1.0).max(1.0) as u64,
         latest_round_number: row.get("latestRoundNumber").and_then(Json::as_f64).unwrap_or(0.0).max(0.0) as u64,
+        debug: if is_debug_row(row) { parse_debug_info(row) } else { None },
     })
 }
 
@@ -4091,6 +4309,7 @@ mod r1_review_fixes {
             object_name: String::new(),
             topic_count: 0,
             latest_round_number: 0,
+            debug: None,
         }
     }
 
@@ -4516,6 +4735,72 @@ mod r1_review_fixes {
         assert_eq!(timeline_req.get("action").and_then(Json::as_str), Some("sessions.persistent.timeline"));
         assert_eq!(timeline_req.get("params").and_then(|p| p.get("roundId")).and_then(Json::as_str), Some("run_1"));
         assert_eq!(timeline_req.get("params").and_then(|p| p.get("eventLimit")).and_then(Json::as_f64), Some(10.0));
+    }
+
+    #[test]
+    fn debug_observation_sessions_parse_and_stay_out_of_serial_subscriptions() {
+        let value = parse_json(r#"{
+            "sessions":[
+                {"id":"serial-log-1","name":"COM18","path":"COM18","baudRate":115200,"sessionType":"serial","state":"open","presence":"online"},
+                {"id":"dbg-1","devSessionId":"dbg-1","channelId":"dbg-1:debug","source":"debug","sessionType":"debug","name":"dbg-1","projectKey":"p","project":"p","state":"open","generation":3,"deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":10},"cpuHalted":true,"link":{"state":"online","source":"openocd"},"occupancy":"busy","agent":"agent-alpha","owner":{"actor":"agent","agent":"agent-alpha"},"openedAt":10}
+            ],
+            "persistentSessions":[
+                {"devSessionId":"ps_live","projectKey":"p","project":"demo","sessionType":"serial","role":"serial","name":"COM18","state":"open","presence":"online","live":true,"liveSessionId":"serial-log-1","path":"COM18","baudRate":115200}
+            ],
+            "debugSessions":[
+                {"sessionId":"dbg-1","devSessionId":"dbg-1","channelId":"dbg-1:debug","projectKey":"p","deviceRef":"esp32s3:AA","probeRef":"usb-jtag:AA","state":"open","generation":3,"cpu":{"state":"halted","halted":true,"source":"openocd","observedAt":10},"cpuHalted":true,"link":{"state":"online","source":"openocd"},"occupancy":"busy","agent":"agent-alpha","owner":{"actor":"agent","agent":"agent-alpha"},"openedAt":10}
+            ]
+        }"#).expect("json");
+        let list = super::parse_sessions_value(&value).expect("parse");
+        assert_eq!(list.len(), 2, "持久串口卡与只读 debug 会话各一条");
+        assert_eq!(list[0].id, "serial-log-1");
+        let debug_row = list.iter().find(|row| row.id == "dbg-1").expect("debug row");
+        assert!(debug_row.is_debug());
+        assert_eq!(debug_row.session_type, "debug");
+        assert_eq!(debug_row.project, "p");
+        assert_eq!(debug_row.state, "open");
+        assert_eq!(debug_row.agent, "agent-alpha");
+        assert_eq!(debug_row.opened_by, "agent");
+        assert_eq!(debug_row.live_session_id, "", "debug 观测行不参与串口日志订阅");
+        let info = debug_row.debug.as_ref().expect("debug info");
+        assert_eq!(info.session_id, "dbg-1");
+        assert_eq!(info.project_key, "p");
+        assert_eq!(info.device_ref, "esp32s3:AA");
+        assert_eq!(info.probe_ref, "usb-jtag:AA");
+        assert_eq!(info.generation, 3);
+        assert_eq!(info.cpu_state, "halted");
+        assert!(info.cpu_halted);
+        assert_eq!(info.link_state, "online");
+        assert_eq!(info.occupancy, "busy");
+        assert_eq!(info.agent, "agent-alpha");
+        let summary = debug_row.endpoint();
+        for part in ["esp32s3:AA", "usb-jtag:AA", "CPU 已暂停", "链路 在线", "占用 占用中", "Agent agent-alpha"] {
+            assert!(summary.contains(part), "summary={summary} missing {part}");
+        }
+        let (subscribe, unsubscribe) = super::plan_subscriptions(&[], &list);
+        assert_eq!(subscribe, vec!["serial-log-1".to_string()], "只订阅串口 live id，debug 行不进日志订阅");
+        assert!(unsubscribe.is_empty());
+
+        // 关闭后 debugSessions 为空：只剩持久串口卡，不再有 debug 行。
+        let closed = parse_json(r#"{
+            "sessions":[{"id":"serial-log-1","name":"COM18","path":"COM18","baudRate":115200,"sessionType":"serial","state":"open","presence":"online"}],
+            "persistentSessions":[{"devSessionId":"ps_live","projectKey":"p","project":"demo","sessionType":"serial","role":"serial","name":"COM18","state":"open","presence":"online","live":true,"liveSessionId":"serial-log-1","path":"COM18","baudRate":115200}],
+            "debugSessions":[]
+        }"#).expect("closed json");
+        let closed_list = super::parse_sessions_value(&closed).expect("closed parse");
+        assert_eq!(closed_list.len(), 1);
+        assert!(!closed_list.iter().any(|row| row.is_debug()));
+
+        // 旧 Host/桩只有合入 sessions 的 debug 行（没有 debugSessions 数组）时也从行解析。
+        let fallback = parse_json(r#"{
+            "sessions":[
+                {"id":"dbg-2","devSessionId":"dbg-2","channelId":"dbg-2:debug","source":"debug","sessionType":"debug","name":"dbg-2","projectKey":"p","project":"p","state":"open","generation":1,"deviceRef":"esp32s3:BB","probeRef":"usb-jtag:BB","cpu":{"state":"running","halted":false},"cpuHalted":false,"link":{"state":"online"},"occupancy":"idle","agent":"agent-beta","owner":{"actor":"agent","agent":"agent-beta"}}
+            ]
+        }"#).expect("fallback json");
+        let fallback_list = super::parse_sessions_value(&fallback).expect("fallback parse");
+        assert_eq!(fallback_list.len(), 1);
+        assert_eq!(fallback_list[0].debug.as_ref().map(|info| info.device_ref.as_str()), Some("esp32s3:BB"));
+        assert!(super::plan_subscriptions(&[], &fallback_list).0.is_empty());
     }
 
 }

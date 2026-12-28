@@ -347,6 +347,7 @@ export function createHostServices({
     devices,
     serial,
     audit: hostAudit,
+    events,
     env,
     now,
     registry: sharedRegistry,

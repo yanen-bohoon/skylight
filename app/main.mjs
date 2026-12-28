@@ -16,6 +16,7 @@ import { createHostServices } from './services.mjs';
 import { JsonFileDocumentStore } from '../host/ssh-storage.js';
 import { failure } from '../host/operation-result.js';
 import { HostEvents } from '../host/host-events.js';
+import { observeSessionsWithDebug } from '../host/session-observation.js';
 import { ACTION_NAMES, DEV_SESSION_MODEL_VERSION, PROTOCOL_VERSION, TIMEOUTS } from '../host/protocol.js';
 import { GLOBAL_SCOPE } from '../host/project-scope.js';
 import { LEASE_FILE, resolveLogArchiveDirectory } from '../host/log-archive.js';
@@ -478,11 +479,22 @@ function eventsSnapshotOf(host, scope) {
     // 首帧不因一次读失败而丢掉整条订阅：空投影比把 /events 直接打断更接近事实。
     sessions = [];
   }
+  // 观测数据源：debug-tool-service 的只读会话状态与 sessions.list 共用同一份投影；
+  // 服务未装配或旧替身没有该方法时保持 null，旧首帧三键形状不变。
+  let debugSessions = null;
+  try {
+    const observed = observeSessionsWithDebug(sessions, host.services?.debugTools, resolved);
+    sessions = observed.sessions;
+    debugSessions = observed.debugSessions;
+  } catch {
+    debugSessions = null;
+  }
   const active = typeof service?.activeSessions?.current === 'function' ? service.activeSessions.current(resolved) : null;
   return {
     sessions: active === null || active === undefined
       ? sessions
       : sessions.map((entry) => (entry?.id === active ? { ...entry, active: true } : entry)),
+    ...debugSessions === null ? {} : { debugSessions },
     projectKey: resolved.level === 'project' ? resolved.projectKey : null,
   };
 }

@@ -109,6 +109,9 @@ const DATA_SHAPE = Object.freeze({
       // `/events` 订阅过滤（只带 channelId 的订阅也能拒绝异 Channel 的 closed 帧）。
       if (typeof data.devSessionId === 'string' && data.devSessionId !== '') closed.devSessionId = data.devSessionId;
       if (typeof data.channelId === 'string' && data.channelId !== '') closed.channelId = data.channelId;
+      // debug 等不在串口注册表里的会话关闭后无法再查项目归属；发布前捕获的项目键
+      // 供项目级 /events 订阅过滤（global 订阅不受影响）。
+      if (typeof data.projectKey === 'string' && data.projectKey !== '') closed.projectKey = data.projectKey;
       return closed;
     },
   },
@@ -331,13 +334,20 @@ export class HostEvents {
   subscribe({ since, scope } = {}) {
     this.#expire();
     const head = this.#seq;
-    const { sessions, projectKey } = this.#snapshot(scope);
+    const snapshot = this.#snapshot(scope) ?? {};
+    const { sessions, projectKey, debugSessions } = snapshot;
     const reset = {
       v: EVENT_FRAME_VERSION,
       seq: head,
       at: this.#now(),
       type: RESET_EVENT_NAME,
-      data: { sessions, projectKey: projectKey ?? null, head },
+      data: {
+        sessions,
+        projectKey: projectKey ?? null,
+        // debug 观测列表只在装配方提供（含空数组）时出现；旧快照/桩保持既有三键形状。
+        ...Array.isArray(debugSessions) ? { debugSessions } : {},
+        head,
+      },
     };
 
     const wanted = typeof since === 'string' && since.trim() !== '' ? Number(since) : since;
