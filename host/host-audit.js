@@ -94,7 +94,18 @@ export const INTERNAL_AUDIT_ACTIONS = Object.freeze([
   ...DEBUG_ACTION_LIST,
 ]);
 
-const ALL_AUDIT_ACTIONS = Object.freeze([...HOST_AUDIT_ACTIONS, ...INTERNAL_AUDIT_ACTIONS]);
+/** PR-1b 接管冲突拦截涉及的其余控制类公开动作（不改动冻结的 HOST_AUDIT_ACTIONS 导出表）。 */
+const TAKEOVER_CONTROL_AUDIT_ACTIONS = Object.freeze([
+  ACTION_NAMES.SESSIONS[5],
+  ACTION_NAMES.SSH[6],
+  ACTION_NAMES.SSH[7],
+]);
+
+const ALL_AUDIT_ACTIONS = Object.freeze([
+  ...HOST_AUDIT_ACTIONS,
+  ...INTERNAL_AUDIT_ACTIONS,
+  ...TAKEOVER_CONTROL_AUDIT_ACTIONS,
+]);
 
 /** §3.8 的 client.kind → channel；`originForChannel` 是 openedBy 的唯一实现。 */
 const CHANNEL_BY_CLIENT_KIND = Object.freeze({ shell: 'panel', mcp: 'tool', cli: 'cli' });
