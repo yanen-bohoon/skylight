@@ -1064,6 +1064,144 @@ test('review2 #1: trusted app mapping offset is enforced and rechecked before wr
   }
 });
 
+test('review3 #1: explicit app mapping must point to the same BIN file; borrowed address or same-offset file swap rejects with zero write/open', async () => {
+  const mutateConfig = (flash, mutate) => {
+    const config = JSON.parse(flash.fileSystem.files.get(normFsPath(FW_CONFIG_PATH)).toString('utf8'));
+    mutate(config);
+    flash.fileSystem.setFile(FW_CONFIG_PATH, Buffer.from(JSON.stringify(config)));
+  };
+
+  // 1) 显式 app 映射（offset+file / 仅 offset / 仅 file）选中 different.bin @0x20000，
+  //    而请求与清单仍是 app.bin：不能借用不同文件的地址，零烧录适配器/零开调。
+  const borrowedCases = [
+    {
+      name: 'app-offset-file',
+      app: { offset: 0x20000, file: 'different.bin' },
+    },
+    {
+      name: 'app-offset-only',
+      app: { offset: 0x20000 },
+    },
+    {
+      name: 'app-file-only',
+      app: { file: 'different.bin' },
+    },
+  ];
+  for (const entry of borrowedCases) {
+    const calls = [];
+    const flash = makeFlashFixture({ calls });
+    mutateConfig(flash, (config) => {
+      config.app = entry.app;
+      config.flashFiles = [{ offset: '0x20000', file: 'different.bin' }];
+    });
+    const h = makeHarness({
+      flashCapability: flash.capability,
+      readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+    });
+    try {
+      const result = await h.call('debug.session', {
+        action: 'launch', ...BASE, requestId: `review3-borrow-${entry.name}`,
+        flash: { ...FLASH_PARAMS, offset: '0x20000' },
+      });
+      assert.equal(result.ok, false, `${entry.name}: ${JSON.stringify(result)}`);
+      assert.equal(result.executed, false);
+      assert.equal(result.error.details?.reason, 'flash-elf-binding-unproven');
+      assert.deepEqual(calls.map((called) => called.action), ['plan'], `${entry.name}: 不得进入 flash`);
+      assert.equal(flash.flashAdapters.length, 0, entry.name);
+      assert.equal(h.debugAdapters.length, 0, entry.name);
+
+      const directPlan = await flash.backend.execute(
+        { ...DIRECT_FLASH_REQUEST, action: 'plan', offset: '0x20000' },
+        { scope: { level: 'project', projectKey: PROJECT }, fileSystem: flash.fileSystem },
+      );
+      assert.equal(directPlan.ok, false, `${entry.name}: ${JSON.stringify(directPlan)}`);
+      assert.equal(directPlan.executed, false);
+      assert.equal(directPlan.error.details?.reason, 'elf-binding-unproven');
+      assert.equal(directPlan.error.details?.bindingReason, 'binding-mapping-conflict');
+    } finally {
+      await disposeHarness(h);
+    }
+  }
+
+  // 2) plan 后读取身份期间把配置应用文件换成 different.bin（同偏移 0x10000）：
+  //    执行前复核同偏移换文件失败，零烧录适配器/零写入/零开调。
+  for (const entry of [
+    {
+      name: 'implicit-file-swap',
+      mutate(config) {
+        config.flashFiles = [{ offset: '0x10000', file: 'different.bin' }];
+      },
+    },
+    {
+      name: 'explicit-app-file-swap',
+      mutate(config) {
+        config.app = { offset: 0x10000, file: 'different.bin' };
+        config.flashFiles = [{ offset: '0x10000', file: 'different.bin' }];
+      },
+    },
+  ]) {
+    const calls = [];
+    const flash = makeFlashFixture({ calls });
+    let mutated = false;
+    const h = makeHarness({
+      flashCapability: flash.capability,
+      readFirmwareIdentity: async () => {
+        if (!mutated) {
+          mutated = true;
+          mutateConfig(flash, entry.mutate);
+        }
+        return { sourceElfSha256: OTHER_SHA };
+      },
+    });
+    try {
+      const result = await h.call('debug.session', {
+        action: 'launch', ...BASE, requestId: `review3-swap-${entry.name}`, flash: FLASH_PARAMS,
+      });
+      assert.equal(result.ok, false, `${entry.name}: ${JSON.stringify(result)}`);
+      assert.equal(result.executed, false);
+      assert.equal(result.error.code, 'invalid_argument');
+      assert.equal(result.error.details?.flashCode, 'flash/firmware-mismatch');
+      assert.deepEqual(calls.map((called) => called.action), ['plan', 'flash']);
+      assert.equal(flash.flashAdapters.length, 0, `${entry.name}: 同偏移换文件必须在写入前拒绝`);
+      assert.equal(h.debugAdapters.length, 0, entry.name);
+    } finally {
+      await disposeHarness(h);
+    }
+  }
+
+  // 3) 合法显式 app 映射正例（offset+file 或仅 file，均指向当前 app.bin @0x10000）：
+  //    仍按原偏移烧录并打开调试。
+  for (const entry of [
+    { name: 'valid-offset-file', app: { offset: 0x10000, file: 'app.bin' } },
+    { name: 'valid-file-only', app: { file: 'app.bin' } },
+  ]) {
+    const calls = [];
+    const flash = makeFlashFixture({ calls });
+    mutateConfig(flash, (config) => {
+      config.app = entry.app;
+      config.flashFiles = [{ offset: '0x10000', file: 'app.bin' }];
+    });
+    const h = makeHarness({
+      flashCapability: flash.capability,
+      readFirmwareIdentity: async () => ({ sourceElfSha256: OTHER_SHA }),
+    });
+    try {
+      const result = await h.call('debug.session', {
+        action: 'launch', ...BASE, requestId: `review3-valid-${entry.name}`, flash: FLASH_PARAMS,
+      });
+      assert.equal(result.ok, true, `${entry.name}: ${JSON.stringify(result)}`);
+      assert.equal(result.value.launch.flash.performed, true);
+      assert.equal(result.value.launch.flash.verification, 'passed');
+      assert.deepEqual(calls.map((called) => called.action), ['plan', 'flash']);
+      assert.equal(flash.flashAdapters.length > 0, true, entry.name);
+      assert.equal(h.debugAdapters.length, 1, entry.name);
+      await closeIfOpen(h, result);
+    } finally {
+      await disposeHarness(h);
+    }
+  }
+});
+
 test('review2 #2: launch propagates post-submit throw as possibly written/unknown with cleanup and no auto retry; only pre-submit evidence asserts not-executed', async () => {
   // 1) capability 在 flash 已返回 succeeded 后抛裸错：不得报告未执行，嵌套/顶层保留可能已写入。
   const calls = [];

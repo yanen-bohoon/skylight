@@ -1456,10 +1456,23 @@ function trustedManifestProblem(manifest, { config, sourceElfSha256, imageSha256
 }
 
 /**
+ * 判断配置选中的应用条目是否确实指向请求中的 BIN 文件（路径按配置目录解析后比较）。
+ * 不能只看文件名 basename，否则不同目录/不同文件名可以借用同一写入地址。
+ */
+function mappingFileMatchesFirmware(mapping, config, firmwarePath) {
+  const relative = String(mapping?.file ?? '').replace(/^(?:\.\/|\.\\)/, '');
+  const configDir = typeof config?.configDir === 'string' ? config.configDir : '';
+  const resolved = configDir === '' ? relative : joinPath(configDir, relative);
+  return normalizedComparablePath(resolved) === normalizedComparablePath(firmwarePath)
+    && normalizedFileName(mapping?.file) === normalizedFileName(firmwarePath);
+}
+
+/**
  * 从可信构建配置推导当前 BIN 对应的应用映射，并按数值核对请求偏移。
  *
- * 只认配置里明确的 flash_files/app 映射：同一文件名命中多个条目（歧义）、显式
- * app 映射与文件名映射冲突、映射缺失或请求偏移与配置数值不一致均拒绝。
+ * 只认配置里明确的 flash_files/app 映射：配置选中的应用条目、请求的 BIN 文件必须
+ * 是同一可核验文件；同一文件名命中多个条目（歧义）、显式 app 映射与文件名映射冲突、
+ * 映射缺失或请求偏移与配置数值不一致均拒绝。
  */
 function trustedImageMappingOf(config, firmwarePath, expectedOffset = null) {
   const flashFiles = Array.isArray(config?.flashFiles) ? config.flashFiles : [];
@@ -1477,10 +1490,6 @@ function trustedImageMappingOf(config, firmwarePath, expectedOffset = null) {
       && normalizedComparablePath(mapping.file) !== normalizedComparablePath(app.file)) {
       return { ok: false, reason: 'binding-mapping-conflict' };
     }
-    if (byName.length > 0 && byName.some((entry) => entry.offset !== mapping.offset
-      || normalizedComparablePath(entry.file) !== normalizedComparablePath(mapping.file))) {
-      return { ok: false, reason: 'binding-mapping-conflict' };
-    }
   } else if (app !== null && typeof app.file === 'string' && app.file.trim() !== '') {
     const matches = flashFiles.filter((entry) => normalizedComparablePath(entry.file)
       === normalizedComparablePath(app.file));
@@ -1488,14 +1497,21 @@ function trustedImageMappingOf(config, firmwarePath, expectedOffset = null) {
       return { ok: false, reason: matches.length > 1 ? 'binding-mapping-ambiguous' : 'binding-mapping-missing' };
     }
     mapping = matches[0];
-    if (byName.length > 0 && byName.some((entry) => entry.offset !== mapping.offset
-      || normalizedComparablePath(entry.file) !== normalizedComparablePath(mapping.file))) {
-      return { ok: false, reason: 'binding-mapping-conflict' };
-    }
   } else {
     if (byName.length === 0) return { ok: false, reason: 'binding-mapping-missing' };
     if (byName.length > 1) return { ok: false, reason: 'binding-mapping-ambiguous' };
     mapping = byName[0];
+  }
+  // 配置选中的条目必须与请求 BIN 的文件映射唯一且指向同一文件；显式 app 分支
+  // 不允许在 byName 为空（借用其他文件名地址）或同名冲突时放行。
+  if (byName.length === 0) return { ok: false, reason: 'binding-mapping-conflict' };
+  if (byName.length > 1) return { ok: false, reason: 'binding-mapping-ambiguous' };
+  if (byName[0].offset !== mapping.offset
+    || normalizedComparablePath(byName[0].file) !== normalizedComparablePath(mapping.file)) {
+    return { ok: false, reason: 'binding-mapping-conflict' };
+  }
+  if (!mappingFileMatchesFirmware(mapping, config, firmwarePath)) {
+    return { ok: false, reason: 'binding-mapping-conflict' };
   }
   if (expectedOffset !== null && expectedOffset !== undefined) {
     const parsedOffset = parseOffsetValue(expectedOffset);
