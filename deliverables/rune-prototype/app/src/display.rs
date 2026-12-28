@@ -3424,6 +3424,9 @@ fn debug_pane(s: &State, t: &tokens::Tokens) -> Option<El> {
             host_source::AcceptedOperationsVerdict::Pending => {
                 ("尚有已接受操作未结束", t.warn_ink, t.warn_soft)
             }
+            host_source::AcceptedOperationsVerdict::TransportConfirmed => {
+                ("传输已确认", t.success_ink, t.success_soft)
+            }
             host_source::AcceptedOperationsVerdict::Settled => {
                 ("已静稳", t.success_ink, t.success_soft)
             }
@@ -11300,6 +11303,7 @@ mod p2_tests {
             observed_at,
             source: source.to_string(),
             reason: None,
+            evidence: None,
         }
     }
 
@@ -12764,6 +12768,31 @@ mod p2_tests {
             assert!(!unknown_texts.contains("已静稳"), "missing evidence must not show settled: {unknown_texts}");
             assert!(unknown_texts.contains("操作状态未知"), "unknown chip missing: {unknown_texts}");
         }
+
+        // 仅本地驱动传输确认：显示“传输已确认”，不得显示“已静稳”。
+        rt.update(|s, _| {
+            let debug = s.host_sessions[0].debug.as_mut().unwrap();
+            debug.cpu_stale = false;
+            debug.stale = false;
+            debug.link_state = "online".into();
+            let mut transport_confirmed = fresh_settled.clone();
+            transport_confirmed.evidence = Some("transport-confirmed".into());
+            debug.takeover = Some(host_source::DebugTakeoverInfo {
+                accepted_operations: transport_confirmed,
+                ..debug_takeover_info(2)
+            });
+        });
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let transport_texts = element_texts(&rt).join(" | ");
+        assert!(
+            transport_texts.contains("传输已确认"),
+            "transport-confirmed chip missing: {transport_texts}"
+        );
+        assert!(
+            !transport_texts.contains("已静稳"),
+            "transport-confirmed must not claim device settled: {transport_texts}"
+        );
 
         // 读取失败/Host 未确认：即使旧观测仍是 settled，也不得显示已静稳。
         rt.update(|s, _| {

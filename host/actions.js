@@ -1184,8 +1184,18 @@ function makeTakeoverSubmitGuard(ctx, targetFactory) {
  */
 function beginAcceptedOperation(ctx, target, meta = {}) {
   const debugTools = ctx?.services?.debugTools;
-  if (debugTools === null || debugTools === undefined
-    || typeof debugTools?.trackAcceptedOperation !== 'function') return null;
+  if (debugTools === null || debugTools === undefined) return null;
+  const noteGap = (reason) => {
+    try {
+      debugTools.noteAcceptedOperationGap?.(target ?? null, reason);
+    } catch {
+      // 缺口登记本身不可用时无法再做更多；后续观测至少不会拿到伪造的已结算证据。
+    }
+  };
+  if (typeof debugTools.trackAcceptedOperation !== 'function') {
+    noteGap('accepted-operation-ledger-unavailable');
+    return null;
+  }
   try {
     const operation = debugTools.trackAcceptedOperation(target, {
       action: ctx?.action ?? meta.action ?? null,
@@ -1193,8 +1203,12 @@ function beginAcceptedOperation(ctx, target, meta = {}) {
       sessionId: meta.sessionId ?? target?.sessionId ?? null,
       ...meta.startedAt === undefined ? {} : { startedAt: meta.startedAt },
     });
-    return operation !== null && typeof operation === 'object' ? operation : null;
+    if (operation !== null && typeof operation === 'object') return operation;
+    // 服务返回 null（记账未完成/目标无法定位）时也必须留下缺口，不能当作无操作。
+    noteGap('accepted-operation-ledger-unrecorded');
+    return null;
   } catch {
+    noteGap('accepted-operation-ledger-write-failed');
     return null;
   }
 }

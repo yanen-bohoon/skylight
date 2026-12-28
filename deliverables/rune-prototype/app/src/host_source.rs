@@ -126,6 +126,8 @@ pub struct AcceptedOperationsInfo {
     pub observed_at: Option<f64>,
     pub source: String,
     pub reason: Option<String>,
+    /// 已结算时的完成证据级别：`transport-confirmed`（仅本地驱动确认）或 `device-executed`（设备级完成）。
+    pub evidence: Option<String>,
 }
 
 impl Default for AcceptedOperationsInfo {
@@ -137,6 +139,7 @@ impl Default for AcceptedOperationsInfo {
             observed_at: None,
             source: String::new(),
             reason: None,
+            evidence: None,
         }
     }
 }
@@ -146,11 +149,17 @@ impl AcceptedOperationsInfo {
         self.state == "pending" || self.pending.is_some_and(|count| count > 0)
     }
 
-    /// 只有 Host 明确给出已结算且有可核验证据（settled:true、零待办、观察时间、来源）时才为真。
+    /// 只有 Host 明确给出已结算且有可核验证据（settled:true、零待办、观察时间、来源、
+    /// 可识别的完成证据级别）时才为真。
     pub fn is_verifiably_settled(&self) -> bool {
+        let evidence_known = matches!(
+            self.evidence.as_deref(),
+            None | Some("none") | Some("device-executed") | Some("transport-confirmed")
+        );
         self.state == "settled"
             && self.pending == Some(0)
             && self.settled == Some(true)
+            && evidence_known
             && self.observed_at.is_some_and(|value| value.is_finite() && value > 0.0)
             && !self.source.trim().is_empty()
     }
@@ -160,6 +169,8 @@ impl AcceptedOperationsInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptedOperationsVerdict {
     Pending,
+    /// 仅有本地驱动/流写入确认证据，不能宣称设备级已静稳。
+    TransportConfirmed,
     Settled,
     Unknown,
 }
@@ -228,7 +239,11 @@ impl DebugSessionInfo {
             return AcceptedOperationsVerdict::Unknown;
         }
         if operations.is_verifiably_settled() {
-            AcceptedOperationsVerdict::Settled
+            match operations.evidence.as_deref() {
+                Some("transport-confirmed") => AcceptedOperationsVerdict::TransportConfirmed,
+                Some("device-executed") | Some("none") | None => AcceptedOperationsVerdict::Settled,
+                _ => AcceptedOperationsVerdict::Unknown,
+            }
         } else {
             AcceptedOperationsVerdict::Unknown
         }
@@ -2487,6 +2502,12 @@ fn parse_debug_info(row: &Json) -> Option<DebugSessionInfo> {
                             .to_string(),
                         reason: ops
                             .get("reason")
+                            .and_then(Json::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                            .map(str::to_string),
+                        evidence: ops
+                            .get("evidence")
                             .and_then(Json::as_str)
                             .map(str::trim)
                             .filter(|text| !text.is_empty())
@@ -6090,6 +6111,25 @@ mod r1_review_fixes {
         assert_eq!(settled.accepted_operations_verdict(), AcceptedOperationsVerdict::Settled);
         assert!(settled.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled());
         assert_eq!(settled.takeover.as_ref().unwrap().accepted_operations.pending, Some(0));
+
+        // 仅本地驱动写回调确认：不得宣称“已静稳”，单独归为“传输已确认”。
+        let transport_confirmed = accepted_operations_observation(
+            r#""settled":true,"acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","evidence":"transport-confirmed","unsettled":[]}"#,
+            "online",
+            false,
+            false,
+        );
+        assert_eq!(transport_confirmed.accepted_operations_verdict(), AcceptedOperationsVerdict::TransportConfirmed);
+        assert!(transport_confirmed.takeover.as_ref().unwrap().accepted_operations.is_verifiably_settled());
+
+        // 只有设备级完成证据才允许“已静稳”。
+        let device_executed = accepted_operations_observation(
+            r#""settled":true,"acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","evidence":"device-executed","unsettled":[]}"#,
+            "online",
+            false,
+            false,
+        );
+        assert_eq!(device_executed.accepted_operations_verdict(), AcceptedOperationsVerdict::Settled);
     }
 
     #[test]
@@ -6114,6 +6154,8 @@ mod r1_review_fixes {
             r#""acceptedOperations":{"state":"settled","settled":null,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger"}"#,
             // 未证实状态即使带未结算计数，也按未知处理而不是静稳/进行中。
             r#""acceptedOperations":{"state":"unknown","settled":null,"pending":1,"observedAt":100,"source":"host-accepted-operation-ledger","reason":"transport-confirmation-pending"}"#,
+            // 未识别的完成证据级别不得冒充静稳。
+            r#""acceptedOperations":{"state":"settled","settled":true,"pending":0,"observedAt":100,"source":"host-accepted-operation-ledger","evidence":"unsupported-level"}"#,
             r#""acceptedOperations":"settled""#,
         ] {
             let obs = accepted_operations_observation(extra, "online", false, false);
