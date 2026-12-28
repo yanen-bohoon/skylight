@@ -1,0 +1,941 @@
+/**
+ * item 243 PR-1b：跨传输写拦截 / 设备级接管冲突面回归测试。
+ *
+ * 覆盖：
+ * 1. shell.debug.takeover 活跃接管期间，拦截 Agent 对同一物理设备的 serial.write、
+ *    serial.flash（flash/erase/reset/probe）、serial.open、sessions.close/retry、
+ *    关联同设备的 ssh.write/ssh.exec/ssh.interrupt/ssh.resize/ssh.open、以及对同设备
+ *    新开 debug_session open；返回明确的接管冲突错误码与结构化原因；
+ * 2. 不阻断只读观测（host.status / sessions.list / sessions.get / serial.read /
+ *    serial.snapshot / serial.flash(plan/history/dryRun) / ssh.snapshot / ssh.read /
+ *    debug_session(state/probes/capabilities) / debug_inspect(read) / debug_control(plan)）；
+ * 3. 多板隔离：仅锁冲突物理设备，另一块板的串口/烧录/SSH/调试采集与控制及无关 SSH 主机均不受影响；
+ * 4. 间接关联（workspaceDevSessionId、Windows 复合设备 PnP 接口、probeRef 别名）均准确命中；
+ * 5. 跨项目冲突拦截且严格脱敏（不泄露持有者项目/会话/handoffId/测点）；
+ * 6. 交还清理失败时冲突拦截保持有效；显式 release 交还后立即解除冲突拦截且不自动恢复 CPU；
+ *    会话关闭/代次切换后旧接管不留残余冲突；
+ * 7. serial.flash 在进入驱动前（beforeHardware）二次复核接管冲突（TOCTOU 拦截）；
+ * 8. 不改动 shellActions 精确清单断言。
+ */
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { createDebugToolService } from '../host/debug-tool-service.js';
+import { createOpenOcdAdapter } from '../host/debug-openocd-adapter.js';
+import { createDeviceService } from '../host/device-service.js';
+import { createControlAuthorizer } from '../host/control-authorizer.js';
+import { createSerialFlashTool } from '../host/flash-tool.js';
+import { createFlashRecordStore } from '../host/flash-records.js';
+import { createPortCatalog } from '../host/port-catalog.js';
+import { PhysicalPortLock } from '../host/physical-port-lock.js';
+import { SerialLogService } from '../host/serial-service.js';
+import { SerialSession } from '../host/serial-session.js';
+import { SshTerminalSession } from '../host/ssh-terminal-session.js';
+import { SshConnectService } from '../host/ssh-connect.js';
+import { SessionRegistry } from '../host/session-registry.js';
+import { DevSessionIndex } from '../host/devsession-contract.js';
+import { ClientRegistry } from '../host/client-registry.js';
+import { HostEvents } from '../host/host-events.js';
+import { HostAuditLog } from '../host/host-audit.js';
+import { observeSessionsWithDebug } from '../host/session-observation.js';
+import { actionHarness, ROOT_TOKEN } from './action-harness.mjs';
+import { createFakeTerminalTransportFactory } from './ssh-terminal-harness.mjs';
+
+const FIXTURE = fileURLToPath(new URL('./fixtures/debug-fake-openocd.mjs', import.meta.url));
+const T0 = 1_760_100_000_000;
+const PROJECT_A = 'takeover-conflict-a';
+const PROJECT_B = 'takeover-conflict-b';
+const MAC_A = 'CC:68:C7:8D:B4:0C';
+const MAC_B = 'CC:68:C7:8D:B4:0D';
+const DEVICE_A = `esp32s3:${MAC_A}`;
+const DEVICE_B = `esp32s3:${MAC_B}`;
+const PROBE_A = `usb-jtag:${MAC_A}`;
+const PROBE_B = `usb-jtag:${MAC_B}`;
+const FIRMWARE_BYTES = Buffer.from('ESP32S3-FAKE-FIRMWARE-IMAGE-FOR-PR1B');
+const FIRMWARE_SHA = createHash('sha256').update(FIRMWARE_BYTES).digest('hex');
+
+const probeOf = (mac, probeRef, extra = {}) => ({
+  probeRef,
+  kind: 'usb-jtag',
+  locator: `usb-jtag://303A:1001/${mac}`,
+  serial: mac,
+  serialNumber: mac,
+  mac,
+  present: true,
+  recognized: true,
+  ...extra,
+});
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const tempDirs = [];
+after(async () => {
+  for (const dir of tempDirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
+});
+
+class SpySerialTransport {
+  constructor() {
+    this.opened = false;
+    this.closed = false;
+    this.writes = [];
+    this.dataListener = null;
+    this.errorListener = null;
+    this.closeListener = null;
+  }
+
+  async open() { this.opened = true; }
+  async close() { this.closed = true; this.closeListener?.(); }
+  async write(data) {
+    const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    this.writes.push(buf.toString('utf8'));
+    return { bytesWritten: buf.byteLength };
+  }
+  async setSignals() {}
+  onData(listener) { this.dataListener = listener; return () => { this.dataListener = null; }; }
+  onError(listener) { this.errorListener = listener; return () => { this.errorListener = null; }; }
+  onClose(listener) { this.closeListener = listener; return () => { this.closeListener = null; }; }
+  emitLine(line) { this.dataListener?.(Buffer.from(`${line}\n`, 'utf8')); }
+}
+
+async function createConflictHost(t, {
+  probes = [probeOf(MAC_A, PROBE_A), probeOf(MAC_B, PROBE_B)],
+  catalogPorts = [
+    { path: 'COM10', pnpId: 'USB\\VID_10C4&PID_EA60\\UART-BOARD-A', serialNumber: 'UART-BOARD-A', kind: 'uart', chip: 'esp32s3' },
+    { path: 'COM11', pnpId: 'USB\\VID_10C4&PID_EA60\\UART-BOARD-B', serialNumber: 'UART-BOARD-B', kind: 'uart', chip: 'esp32s3' },
+  ],
+  removeFailOnceAddress = null,
+  onReadFirmware = null,
+} = {}) {
+  const workDir = await mkdtemp(join(tmpdir(), 'debug-takeover-conflict-'));
+  tempDirs.push(workDir);
+  const home = join(workDir, 'home');
+  mkdirSync(home, { recursive: true });
+  const firmwarePath = join(workDir, 'app.bin');
+  await writeFile(firmwarePath, FIRMWARE_BYTES);
+
+  const env = {
+    SKYLIGHT_DEBUG_OPENOCD: '1',
+    SKYLIGHT_HOME: home,
+    SKYLIGHT_OPENOCD_PATH: process.execPath,
+  };
+  const clock = { value: T0 };
+  const now = () => clock.value;
+  const registry = new SessionRegistry({ devSessionIndex: new DevSessionIndex() });
+  const physicalPortLock = new PhysicalPortLock();
+  const catalog = createPortCatalog({
+    list: async () => catalogPorts.map((port) => ({ ...port })),
+    now,
+  });
+
+  const serialTransports = new Map();
+  const sshFake = createFakeTerminalTransportFactory();
+  let sshSeq = 0;
+  const sessions = new SerialLogService({
+    catalog,
+    registry,
+    physicalPortLock,
+    now,
+    createSession: (options) => {
+      const transport = new SpySerialTransport();
+      serialTransports.set(options.id, transport);
+      return new SerialSession({ ...options, transport });
+    },
+    createSshTerminalSession: (options) => new SshTerminalSession({
+      ...options,
+      now,
+      humanIdleMs: 10,
+      transportFactory: sshFake.factory,
+    }),
+    sshIdFactory: () => `conflict-ssh-${++sshSeq}`,
+  });
+
+  const ssh = new SshConnectService({
+    keyStore: { withPrivateKey: async (_id, fn) => fn('fake-key') },
+    hostKeyVerifier: { verify: async () => ({ ok: true }) },
+    sessionCreator: sessions,
+  });
+
+  const flashRunnerCalls = [];
+  const flashRunner = async (command, args) => {
+    flashRunnerCalls.push({ command, args });
+    if (args.includes('chip_id') || args.includes('flash_id')) {
+      return { exitCode: 0, stdout: 'Chip is ESP32-S3\nMAC: cc:68:c7:8d:b4:0c\nFlash size: 4MB\n', stderr: '' };
+    }
+    return { exitCode: 0, stdout: 'Hash of data verified.\n', stderr: '' };
+  };
+  let flashRecordsDoc = { version: 1, records: [] };
+  const flashRecords = createFlashRecordStore({
+    documentStore: {
+      read: async () => flashRecordsDoc,
+      write: async (doc) => { flashRecordsDoc = doc; },
+    },
+  });
+  const baseFs = await import('node:fs/promises');
+  const flashFs = onReadFirmware === null
+    ? undefined
+    : {
+      stat: (p) => baseFs.stat(p),
+      readFile: async (p) => {
+        await onReadFirmware(p);
+        return baseFs.readFile(p);
+      },
+      writeFile: (p, d) => baseFs.writeFile(p, d),
+      mkdir: (p, o) => baseFs.mkdir(p, o),
+      readdir: (p) => baseFs.readdir(p),
+      unlink: (p) => baseFs.unlink(p),
+    };
+  const flash = createSerialFlashTool({
+    service: sessions,
+    now,
+    records: flashRecords,
+    processRunner: flashRunner,
+    resolveEsptool: async () => ({ command: 'esptool', args: [], version: '4.7.0', supportsVerify: true }),
+    ...(flashFs === undefined ? {} : { fileSystem: flashFs }),
+  });
+
+  const devices = createDeviceService({ now });
+  const controlAuthorizer = createControlAuthorizer({ now });
+  const clients = new ClientRegistry({ rootToken: ROOT_TOKEN, now });
+  const auditDocument = { version: 1, entries: [] };
+  const audit = new HostAuditLog({
+    documentStore: {
+      read: async () => auditDocument,
+      write: async (value) => {
+        auditDocument.version = value.version;
+        auditDocument.entries = value.entries;
+      },
+    },
+    now,
+  });
+
+  const rawAdapters = new Set();
+  const adapterFactory = (options) => {
+    const expectedSerial = options?.expectedSerial ?? MAC_A;
+    const raw = createOpenOcdAdapter({
+      command: process.execPath,
+      prefixArgs: [FIXTURE],
+      scriptsDir: process.cwd(),
+      env: {
+        ...process.env,
+        ...env,
+        FAKE_OPENOCD_MODE: 'normal',
+        FAKE_OPENOCD_MAC: expectedSerial,
+        ...(removeFailOnceAddress === null ? {} : { FAKE_REMOVE_FAIL_ONCE_ADDRESS: String(removeFailOnceAddress) }),
+      },
+      expectedSerial,
+      adapterSerial: expectedSerial,
+      requestTimeoutMs: 2000,
+      startupTimeoutMs: 5000,
+      connectTimeoutMs: 1500,
+      connectionLogSettleMs: 100,
+      closeGraceMs: 300,
+      killWaitMs: 2000,
+    });
+    rawAdapters.add(raw);
+    return {
+      request: (request) => raw.request(request),
+      close: () => raw.close(),
+      stats: () => raw.stats(),
+      output: () => raw.output(),
+      diagnostics: () => raw.diagnostics(),
+    };
+  };
+
+  let debugTools = null;
+  const snapshotOf = (scope) => {
+    let listed = [];
+    try { listed = sessions.listSessions({ scope }); } catch { listed = []; }
+    const observed = observeSessionsWithDebug(listed, debugTools, scope);
+    return {
+      sessions: observed.sessions,
+      ...(observed.debugSessions === null ? {} : { debugSessions: observed.debugSessions }),
+      projectKey: scope.level === 'project' ? scope.projectKey : null,
+    };
+  };
+  const events = new HostEvents({ now, snapshot: snapshotOf });
+  sessions.setEvents(events);
+  debugTools = createDebugToolService({
+    enabled: true,
+    devices,
+    serial: sessions,
+    env,
+    now,
+    registry,
+    physicalPortLock,
+    clientRegistry: clients,
+    controlAuthorizer,
+    audit,
+    events,
+    enumerateProbes: async () => (typeof probes === 'function' ? probes() : probes),
+    adapterFactory,
+    requestTimeoutMs: 2000,
+    openTimeoutMs: 8000,
+    closeTimeoutMs: 500,
+    sessionBudget: 4,
+    portGroupBudget: 4,
+  });
+
+  const harness = actionHarness({
+    services: { sessions, ssh, flash, debugTools, devices, audit, catalog },
+    clients,
+    now,
+    controlAuthorizer,
+  });
+
+  const tokenA = clients.register({ kind: 'mcp', projectKey: PROJECT_A, agent: 'agent-alpha' }).token;
+  const tokenB = clients.register({ kind: 'mcp', projectKey: PROJECT_B, agent: 'agent-beta' }).token;
+
+  const agentCall = (action, params = {}, { token = tokenA, projectKey = PROJECT_A, kind = 'mcp' } = {}) =>
+    harness.dispatcher.dispatch(
+      { action, params: { projectKey, ...params }, client: { kind, pid: 101 } },
+      { token },
+    );
+
+  const humanCall = (action, params = {}) =>
+    harness.dispatcher.dispatch(
+      { action, params, client: { kind: 'shell', pid: 1 } },
+      { token: ROOT_TOKEN },
+    );
+
+  const debug = (toolAction, params = {}, { token = tokenA, projectKey = PROJECT_A } = {}) =>
+    harness.dispatcher.dispatchDebug(
+      { action: toolAction, params: { projectKey, ...params }, client: { kind: 'mcp', pid: 101 } },
+      { token },
+    );
+
+  const takeover = (op, sessionId, generation, requestId, extra = {}, projectKey = PROJECT_A) =>
+    harness.callShell('shell.debug.takeover', {
+      projectKey, op, sessionId, generation, requestId, ...extra,
+    });
+
+  const openSsh = async (params = {}, { token = tokenA, projectKey = PROJECT_A } = {}) => {
+    const opened = await agentCall('ssh.open', {
+      host: '192.168.1.50', user: 'dev', password: 'pw', ...params,
+    }, { token, projectKey });
+    assert.equal(opened.ok, true, `ssh.open failed: ${JSON.stringify(opened)}`);
+    const transport = sshFake.transports[sshFake.transports.length - 1];
+    return { session: opened.value.session, transport };
+  };
+
+  const openSerial = async (params = {}, { token = tokenA, projectKey = PROJECT_A } = {}) => {
+    const opened = await agentCall('serial.open', params, { token, projectKey });
+    assert.equal(opened.ok, true, `serial.open failed: ${JSON.stringify(opened)}`);
+    const id = opened.value.session.id;
+    return { session: opened.value.session, transport: serialTransports.get(id) };
+  };
+
+  const auditEntries = async () => {
+    await sleep(10);
+    return auditDocument.entries.slice();
+  };
+
+  t.after(async () => {
+    await debugTools.dispose().catch(() => {});
+    for (const raw of rawAdapters) await raw.close().catch(() => {});
+    await sessions.dispose().catch(() => {});
+  });
+
+  return {
+    workDir, firmwarePath, clock, sessions, ssh, flash, debugTools, harness, clients,
+    tokenA, tokenB, flashRunnerCalls, serialTransports, sshFake,
+    agentCall, humanCall, debug, takeover, openSerial, openSsh, auditEntries,
+  };
+}
+
+test('PR-1b 跨传输写拦截：活跃接管阻断同设备 serial/flash/SSH/新开 debug，放行只读观测，显式交还后立即解除且不自动恢复 CPU', async (t) => {
+  const h = await createConflictHost(t);
+
+  // 打开 Board A 的串口会话、同卡 SSH 通道（workspaceDevSessionId + targetDeviceId 关联同设备）与调试会话。
+  const serialA = await h.openSerial({
+    path: 'COM10',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+  });
+  serialA.transport.emitLine('boot: ready');
+  const sshA = await h.openSsh({
+    workspaceDevSessionId: serialA.session.id,
+    targetDeviceId: DEVICE_A,
+  });
+  const dbgOpen = await h.debug('debug.session', {
+    action: 'open',
+    deviceRef: DEVICE_A,
+    probeRef: PROBE_A,
+    profileRef: 'esp32s3',
+    requestId: 'open-a-1',
+  });
+  assert.equal(dbgOpen.ok, true, JSON.stringify(dbgOpen));
+  const dbgA = dbgOpen.value.session;
+
+  // 接管前：Agent 串口写入与 SSH 写入正常。
+  const preSerialWrite = await h.agentCall('serial.write', {
+    devSessionId: serialA.session.id,
+    data: 'ping\n',
+  });
+  assert.equal(preSerialWrite.ok, true, JSON.stringify(preSerialWrite));
+  assert.deepEqual(serialA.transport.writes, ['ping\n']);
+
+  const preSshWrite = await h.agentCall('ssh.write', {
+    devSessionId: sshA.session.id,
+    data: 'echo pre\n',
+  });
+  assert.equal(preSshWrite.ok, true, JSON.stringify(preSshWrite));
+  const sshWritesBeforeTakeover = sshA.transport.writes.length;
+
+  // 人工显式接管 Board A 的调试会话并显式暂停 CPU。
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'tk-acq-1', {
+    handoffId: 'handoff-a-1',
+    measurementPoint: 'TP_VDD',
+    measurementIntent: 'measure ripple',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  const haltedByHuman = await h.takeover('halt', dbgA.sessionId, dbgA.generation, 'tk-halt-1');
+  assert.equal(haltedByHuman.ok, true, JSON.stringify(haltedByHuman));
+  assert.equal(haltedByHuman.value.observation.cpu.state, 'halted');
+
+  // 1) Agent serial.write 被拒（device/busy + session-taken-over + 冲突面元数据），传输零写入。
+  const blockedSerialWrite = await h.agentCall('serial.write', {
+    devSessionId: serialA.session.id,
+    data: 'agent-blocked\n',
+  });
+  assert.equal(blockedSerialWrite.ok, false, JSON.stringify(blockedSerialWrite));
+  assert.equal(blockedSerialWrite.error.code, 'device/busy');
+  assert.equal(blockedSerialWrite.error.details.reason, 'session-taken-over');
+  assert.equal(blockedSerialWrite.error.details.conflictScope, 'device');
+  assert.equal(blockedSerialWrite.error.details.projectKey, PROJECT_A);
+  assert.equal(blockedSerialWrite.error.details.deviceId, DEVICE_A);
+  assert.equal(blockedSerialWrite.error.details.sessionId, dbgA.sessionId);
+  assert.equal(blockedSerialWrite.error.details.generation, dbgA.generation);
+  assert.equal(blockedSerialWrite.error.details.handoffId, 'handoff-a-1');
+  assert.equal(blockedSerialWrite.error.details.takeover.active, true);
+  assert.deepEqual(serialA.transport.writes, ['ping\n'], '被拦截的串口写不得触达传输层');
+
+  // 2) Agent serial.flash（flash/erase/reset/probe）全部被拒，esptool 零调用。
+  for (const [label, flashParams] of [
+    ['flash', { action: 'flash', devSessionId: serialA.session.id, firmwarePath: h.firmwarePath, offset: '0x10000', sha256: FIRMWARE_SHA }],
+    ['erase', { action: 'erase', devSessionId: serialA.session.id }],
+    ['reset', { action: 'reset', devSessionId: serialA.session.id }],
+    ['probe', { action: 'probe', devSessionId: serialA.session.id }],
+  ]) {
+    const blockedFlash = await h.agentCall('serial.flash', flashParams);
+    assert.equal(blockedFlash.ok, false, `${label}: ${JSON.stringify(blockedFlash)}`);
+    assert.equal(blockedFlash.error.code, 'device/busy', `${label}: ${JSON.stringify(blockedFlash)}`);
+    assert.equal(blockedFlash.error.details.reason, 'session-taken-over', label);
+    assert.equal(blockedFlash.error.details.deviceId, DEVICE_A, label);
+    assert.equal(blockedFlash.error.details.sessionId, dbgA.sessionId, label);
+    assert.equal(blockedFlash.error.details.generation, dbgA.generation, label);
+    assert.equal(blockedFlash.executed, false, label);
+    assert.equal(blockedFlash.outcome, 'not-executed', label);
+  }
+  assert.equal(h.flashRunnerCalls.length, 0, '接管期间 esptool 不得被拉起');
+
+  // 3) Agent SSH 写/控制（ssh.write / ssh.exec / ssh.interrupt / ssh.resize）被拒，传输零新增写入。
+  const blockedSshWrite = await h.agentCall('ssh.write', {
+    devSessionId: sshA.session.id,
+    data: 'reboot\n',
+  });
+  assert.equal(blockedSshWrite.ok, false, JSON.stringify(blockedSshWrite));
+  assert.equal(blockedSshWrite.error.code, 'device/busy');
+  assert.equal(blockedSshWrite.error.details.reason, 'session-taken-over');
+  assert.equal(blockedSshWrite.error.details.deviceId, DEVICE_A);
+
+  const blockedSshExec = await h.agentCall('ssh.exec', {
+    devSessionId: sshA.session.id,
+    command: 'ls',
+    timeoutMs: 1000,
+  });
+  assert.equal(blockedSshExec.ok, false, JSON.stringify(blockedSshExec));
+  assert.equal(blockedSshExec.error.code, 'device/busy');
+  assert.equal(blockedSshExec.error.details.reason, 'session-taken-over');
+
+  const blockedSshInterrupt = await h.agentCall('ssh.interrupt', {
+    devSessionId: sshA.session.id,
+  });
+  assert.equal(blockedSshInterrupt.ok, false, JSON.stringify(blockedSshInterrupt));
+  assert.equal(blockedSshInterrupt.error.code, 'device/busy');
+  assert.equal(blockedSshInterrupt.error.details.reason, 'session-taken-over');
+
+  const blockedSshResize = await h.agentCall('ssh.resize', {
+    devSessionId: sshA.session.id,
+    cols: 120,
+    rows: 40,
+  });
+  assert.equal(blockedSshResize.ok, false, JSON.stringify(blockedSshResize));
+  assert.equal(blockedSshResize.error.code, 'device/busy');
+  assert.equal(blockedSshResize.error.details.reason, 'session-taken-over');
+  assert.equal(sshA.transport.writes.length, sshWritesBeforeTakeover, '被拦截的 SSH 写/控制不得触达传输层');
+
+  // 4) Agent 对同设备新开调试会话（debug_session open）被拒且明确报接管冲突。
+  const blockedDebugOpen = await h.debug('debug.session', {
+    action: 'open',
+    deviceRef: DEVICE_A,
+    probeRef: PROBE_A,
+    profileRef: 'esp32s3',
+    requestId: 'open-a-2-blocked',
+  });
+  assert.equal(blockedDebugOpen.ok, false, JSON.stringify(blockedDebugOpen));
+  assert.equal(blockedDebugOpen.error.code, 'busy');
+  assert.equal(blockedDebugOpen.error.details.reason, 'session-taken-over');
+  assert.equal(blockedDebugOpen.error.details.conflictScope, 'device');
+  assert.equal(blockedDebugOpen.error.details.projectKey, PROJECT_A);
+  assert.equal(blockedDebugOpen.error.details.deviceId, DEVICE_A);
+  assert.equal(blockedDebugOpen.error.details.sessionId, dbgA.sessionId);
+  assert.equal(blockedDebugOpen.error.details.generation, dbgA.generation);
+  assert.equal(blockedDebugOpen.executed, false);
+
+  // 5) Agent 对同设备 serial.open / sessions.close 被拒。
+  const blockedSerialOpen = await h.agentCall('serial.open', {
+    path: 'COM99',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+  });
+  assert.equal(blockedSerialOpen.ok, false, JSON.stringify(blockedSerialOpen));
+  assert.equal(blockedSerialOpen.error.code, 'device/busy');
+  assert.equal(blockedSerialOpen.error.details.reason, 'session-taken-over');
+
+  const blockedCloseSerial = await h.agentCall('sessions.close', {
+    devSessionId: serialA.session.id,
+  });
+  assert.equal(blockedCloseSerial.ok, false, JSON.stringify(blockedCloseSerial));
+  assert.equal(blockedCloseSerial.error.code, 'device/busy');
+  assert.equal(blockedCloseSerial.error.details.reason, 'session-taken-over');
+
+  // 6) 只读观测全部放行：status / sessions.list / sessions.get / serial.read / serial.snapshot /
+  //    serial.flash(plan/history/dryRun) / ssh.snapshot / ssh.read / debug.state / debug.probes /
+  //    debug.capabilities / debug.control(plan)。
+  assert.equal((await h.agentCall('host.status')).ok, true);
+  assert.equal((await h.agentCall('sessions.list')).ok, true);
+  assert.equal((await h.agentCall('sessions.get', { devSessionId: serialA.session.id })).ok, true);
+  assert.equal((await h.agentCall('serial.read', { devSessionId: serialA.session.id })).ok, true);
+  assert.equal((await h.agentCall('serial.snapshot', { devSessionId: serialA.session.id })).ok, true);
+  const flashPlan = await h.agentCall('serial.flash', {
+    action: 'plan',
+    devSessionId: serialA.session.id,
+    firmwarePath: h.firmwarePath,
+    offset: '0x10000',
+    sha256: FIRMWARE_SHA,
+  });
+  assert.equal(flashPlan.ok, true, `flash plan should be read-only: ${JSON.stringify(flashPlan)}`);
+  const flashDryRun = await h.agentCall('serial.flash', {
+    action: 'flash',
+    dryRun: true,
+    devSessionId: serialA.session.id,
+    firmwarePath: h.firmwarePath,
+    offset: '0x10000',
+    sha256: FIRMWARE_SHA,
+  });
+  assert.equal(flashDryRun.ok, true, `flash dryRun should be read-only: ${JSON.stringify(flashDryRun)}`);
+  assert.equal((await h.agentCall('serial.flash', { action: 'history' })).ok, true);
+  assert.equal((await h.agentCall('ssh.snapshot', { devSessionId: sshA.session.id })).ok, true);
+  assert.equal((await h.agentCall('ssh.read', { devSessionId: sshA.session.id })).ok, true);
+  assert.equal((await h.debug('debug.session', { action: 'state', devSessionId: dbgA.sessionId })).ok, true);
+  assert.equal((await h.debug('debug.session', { action: 'probes' })).ok, true);
+  assert.equal((await h.debug('debug.session', { action: 'capabilities' })).ok, true);
+  assert.equal((await h.debug('debug.control', { action: 'plan', devSessionId: dbgA.sessionId })).ok, true);
+
+  // 7) 人类壳终端输入（verified root+shell）不受 Agent 接管写拦截影响。
+  const humanSerialWrite = await h.humanCall('serial.write', {
+    devSessionId: serialA.session.id,
+    data: 'human-ok\n',
+  });
+  assert.equal(humanSerialWrite.ok, true, JSON.stringify(humanSerialWrite));
+  assert.deepEqual(serialA.transport.writes, ['ping\n', 'human-ok\n']);
+
+  const humanSshWrite = await h.humanCall('ssh.write', {
+    devSessionId: sshA.session.id,
+    data: 'whoami\n',
+  });
+  assert.equal(humanSshWrite.ok, true, JSON.stringify(humanSshWrite));
+  // 等待 SSH 人类输入仲裁保持窗口（10ms）过期：此时仍在调试接管期内，Agent SSH 写仍应因 session-taken-over 被拒。
+  await sleep(30);
+  const stillBlockedSsh = await h.agentCall('ssh.write', {
+    devSessionId: sshA.session.id,
+    data: 'still-blocked-ssh\n',
+  });
+  assert.equal(stillBlockedSsh.ok, false, JSON.stringify(stillBlockedSsh));
+  assert.equal(stillBlockedSsh.error.code, 'device/busy');
+  assert.equal(stillBlockedSsh.error.details.reason, 'session-taken-over');
+
+  // 8) 审计记录落盘了拦截记录且未泄露写入明文。
+  const blockedAudits = (await h.auditEntries()).filter(
+    (entry) => entry.outcome === 'blocked' && entry.details?.reason === 'session-taken-over',
+  );
+  assert.ok(blockedAudits.length >= 4, `应记录跨传输接管拦截审计，收到 ${blockedAudits.length}`);
+  assert.equal(JSON.stringify(blockedAudits).includes('agent-blocked'), false, '审计不得记录串口写入内容');
+  assert.equal(JSON.stringify(blockedAudits).includes('reboot'), false, '审计不得记录 SSH 写入内容');
+
+  // 9) 显式 release 交还后：立即解除拦截，且 CPU 仍保持 halted（绝不自动恢复 CPU）。
+  const released = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'tk-rel-1', {
+    handoffId: 'handoff-a-1',
+  });
+  assert.equal(released.ok, true, JSON.stringify(released));
+  assert.equal(released.value.takeoverActive, false);
+  assert.equal(released.value.observation.cpu.state, 'halted', '显式交还不得自动恢复 CPU');
+
+  const postSerialWrite = await h.agentCall('serial.write', {
+    devSessionId: serialA.session.id,
+    data: 'after-release\n',
+  });
+  assert.equal(postSerialWrite.ok, true, JSON.stringify(postSerialWrite));
+  assert.equal(serialA.transport.writes.includes('after-release\n'), true);
+
+  const postFlashProbe = await h.agentCall('serial.flash', {
+    action: 'probe',
+    devSessionId: serialA.session.id,
+  });
+  assert.equal(postFlashProbe.ok, true, JSON.stringify(postFlashProbe));
+  assert.ok(h.flashRunnerCalls.length >= 1, '交还后烧录探测可正常执行');
+
+  const postSshWrite = await h.agentCall('ssh.write', {
+    devSessionId: sshA.session.id,
+    data: 'echo ok\n',
+  });
+  assert.equal(postSshWrite.ok, true, JSON.stringify(postSshWrite));
+
+  const postSshInterrupt = await h.agentCall('ssh.interrupt', {
+    devSessionId: sshA.session.id,
+  });
+  assert.equal(postSshInterrupt.ok, true, JSON.stringify(postSshInterrupt));
+
+  // 交还后原调试会话仍打开，此时再开第二条调试会话应走普通 resource-in-use 而非 session-taken-over。
+  const openWhileStillOpen = await h.debug('debug.session', {
+    action: 'open',
+    deviceRef: DEVICE_A,
+    probeRef: PROBE_A,
+    profileRef: 'esp32s3',
+    requestId: 'open-a-2-blocked',
+  });
+  assert.equal(openWhileStillOpen.ok, false);
+  assert.equal(openWhileStillOpen.error.code, 'busy');
+  assert.notEqual(openWhileStillOpen.error.details.reason, 'session-taken-over');
+
+  // 关闭原调试会话后，复用之前因接管被拒的 requestId 重新打开也应成功。
+  const closedDbg = await h.debug('debug.session', {
+    action: 'close',
+    devSessionId: dbgA.sessionId,
+  });
+  assert.equal(closedDbg.ok, true, JSON.stringify(closedDbg));
+  const reopened = await h.debug('debug.session', {
+    action: 'open',
+    deviceRef: DEVICE_A,
+    probeRef: PROBE_A,
+    profileRef: 'esp32s3',
+    requestId: 'open-a-2-blocked',
+  });
+  assert.equal(reopened.ok, true, JSON.stringify(reopened));
+});
+
+test('PR-1b 多板隔离：仅锁 Board A 冲突面，Board B 串口/烧录/SSH/调试与无关 SSH 主机全部不受影响', async (t) => {
+  const h = await createConflictHost(t);
+
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const serialB = await h.openSerial({ path: 'COM11', baudRate: 115200, targetDeviceId: DEVICE_B });
+  const sshA = await h.openSsh({ workspaceDevSessionId: serialA.session.id, targetDeviceId: DEVICE_A });
+  const sshB = await h.openSsh({ workspaceDevSessionId: serialB.session.id, targetDeviceId: DEVICE_B });
+  const sshUnrelated = await h.openSsh({ host: '192.168.1.99', user: 'ops', password: 'pw' });
+
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'multi-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'multi-acq-a');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  // Board A 被拦截。
+  const blockedA = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'blocked-a\n' });
+  assert.equal(blockedA.ok, false);
+  assert.equal(blockedA.error.code, 'device/busy');
+  assert.equal(blockedA.error.details.reason, 'session-taken-over');
+
+  const blockedSshA = await h.agentCall('ssh.write', { devSessionId: sshA.session.id, data: 'blocked\n' });
+  assert.equal(blockedSshA.ok, false);
+  assert.equal(blockedSshA.error.details.reason, 'session-taken-over');
+
+  // Board B 全部操作放行：串口写、烧录探测、SSH 写、新开调试会话与调试控制。
+  const writeB = await h.agentCall('serial.write', { devSessionId: serialB.session.id, data: 'hello-b\n' });
+  assert.equal(writeB.ok, true, JSON.stringify(writeB));
+  assert.deepEqual(serialB.transport.writes, ['hello-b\n']);
+
+  const flashB = await h.agentCall('serial.flash', { action: 'probe', devSessionId: serialB.session.id });
+  assert.equal(flashB.ok, true, JSON.stringify(flashB));
+  assert.equal(h.flashRunnerCalls.length, 1);
+
+  const sshWriteB = await h.agentCall('ssh.write', { devSessionId: sshB.session.id, data: 'echo b\n' });
+  assert.equal(sshWriteB.ok, true, JSON.stringify(sshWriteB));
+
+  const openB = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_B, probeRef: PROBE_B, profileRef: 'esp32s3', requestId: 'multi-open-b',
+  });
+  assert.equal(openB.ok, true, JSON.stringify(openB));
+  const dbgB = openB.value.session;
+
+  const resumeB = await h.debug('debug.control', {
+    action: 'resume', devSessionId: dbgB.sessionId, requestId: 'multi-resume-b',
+  });
+  assert.equal(resumeB.ok, true, JSON.stringify(resumeB));
+
+  // 无关联设备的普通 SSH 主机完全不受影响。
+  const sshUnrelatedWrite = await h.agentCall('ssh.write', {
+    devSessionId: sshUnrelated.session.id,
+    data: 'uname -a\n',
+  });
+  assert.equal(sshUnrelatedWrite.ok, true, JSON.stringify(sshUnrelatedWrite));
+});
+
+test('PR-1b 间接设备归属关联：workspaceDevSessionId、复合 PnP 接口身份与 probeRef 别名均命中接管冲突面', async (t) => {
+  const compositeMi00 = 'USB\\VID_303A&PID_1001&MI_00\\COMP-BOARD-A';
+  const compositeParent = 'USB\\VID_303A&PID_1001\\COMP-PARENT-A';
+  let activeProbeList = [
+    probeOf(MAC_A, PROBE_A, {
+      parentPnpId: compositeParent,
+      serialInterfaceId: compositeMi00,
+    }),
+    probeOf(MAC_B, PROBE_B),
+  ];
+  const h = await createConflictHost(t, {
+    probes: () => activeProbeList,
+    catalogPorts: [
+      { path: 'COM12', kind: 'uart', chip: 'esp32s3' },
+      { path: 'COM13', pnpId: compositeMi00, serialNumber: 'COMP-SN-A', kind: 'usb-serial', chip: 'esp32s3' },
+    ],
+  });
+
+  // 1) 无显式 targetDeviceId 的串口会话 sW，通过 workspaceDevSessionId 与调试会话 + SSH 会话同卡绑定。
+  const serialW = await h.openSerial({ path: 'COM12', baudRate: 115200 });
+  const sshW = await h.openSsh({ workspaceDevSessionId: serialW.session.id });
+
+  const openA = await h.debug('debug.session', {
+    action: 'open',
+    deviceRef: DEVICE_A,
+    probeRef: PROBE_A,
+    profileRef: 'esp32s3',
+    workspaceDevSessionId: serialW.session.id,
+    requestId: 'indirect-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'indirect-acq-a');
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  // 同 workspace 的 serial.write 与 ssh.write 被拒。
+  const blockedW = await h.agentCall('serial.write', { devSessionId: serialW.session.id, data: 'w\n' });
+  assert.equal(blockedW.ok, false, JSON.stringify(blockedW));
+  assert.equal(blockedW.error.code, 'device/busy');
+  assert.equal(blockedW.error.details.reason, 'session-taken-over');
+
+  const blockedSshW = await h.agentCall('ssh.write', { devSessionId: sshW.session.id, data: 'w\n' });
+  assert.equal(blockedSshW.ok, false, JSON.stringify(blockedSshW));
+  assert.equal(blockedSshW.error.code, 'device/busy');
+  assert.equal(blockedSshW.error.details.reason, 'session-taken-over');
+
+  // 通过 Windows 复合设备 PnP 接口（MI_00）关联到同一块板的 serial.open 被拒并明确报 session-taken-over（而非普通 port/busy）。
+  const blockedP = await h.agentCall('serial.open', {
+    path: 'COM13',
+    baudRate: 115200,
+    stableId: compositeMi00,
+  });
+  assert.equal(blockedP.ok, false, JSON.stringify(blockedP));
+  assert.equal(blockedP.error.code, 'device/busy');
+  assert.equal(blockedP.error.details.reason, 'session-taken-over');
+
+  // 即使不传 stableId 仅按 COM13 路径打开，也可经端口目录补齐复合 PnP 身份命中接管冲突面。
+  const blockedPByPathOnly = await h.agentCall('serial.open', {
+    path: 'COM13',
+    baudRate: 115200,
+  });
+  assert.equal(blockedPByPathOnly.ok, false, JSON.stringify(blockedPByPathOnly));
+  assert.equal(blockedPByPathOnly.error.code, 'device/busy');
+  assert.equal(blockedPByPathOnly.error.details.reason, 'session-taken-over');
+
+  // 切换枚举返回同一块板的 usb-serial:COM7 别名探针，新开 debug_session 仍命中接管冲突面。
+  activeProbeList = [
+    {
+      ...probeOf(MAC_A, 'usb-serial:COM7'),
+      kind: 'usb-serial-function',
+      locator: 'COM7',
+      parentPnpId: compositeParent,
+      serialInterfaceId: compositeMi00,
+    },
+    probeOf(MAC_B, PROBE_B),
+  ];
+  const blockedAliasOpen = await h.debug('debug.session', {
+    action: 'open',
+    deviceRef: DEVICE_A,
+    probeRef: 'usb-serial:COM7',
+    profileRef: 'esp32s3',
+    requestId: 'indirect-alias-open',
+  });
+  assert.equal(blockedAliasOpen.ok, false, JSON.stringify(blockedAliasOpen));
+  assert.equal(blockedAliasOpen.error.code, 'busy');
+  assert.equal(blockedAliasOpen.error.details.reason, 'session-taken-over');
+});
+
+test('PR-1b 跨项目脱敏 + 交还失败保持拦截 + 关闭换代清除旧冲突', async (t) => {
+  const h = await createConflictHost(t, { removeFailOnceAddress: '0x40375500' });
+
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'xproj-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  const secretHandoff = 'handoff-secret-project-a';
+  const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'xproj-acq-a', {
+    handoffId: secretHandoff,
+    measurementPoint: 'SECRET_TP_9',
+  });
+  assert.equal(acquired.ok, true, JSON.stringify(acquired));
+
+  // 1) 跨项目 debug_session open 被拒且不泄露 Project A 的项目名/会话/handoffId/测点。
+  const crossOpen = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'xproj-open-b',
+  }, { token: h.tokenB, projectKey: PROJECT_B });
+  assert.equal(crossOpen.ok, false, JSON.stringify(crossOpen));
+  assert.equal(crossOpen.error.code, 'busy');
+  assert.equal(crossOpen.error.details.reason, 'session-taken-over');
+  assert.equal(crossOpen.error.details.crossProject, true);
+  const crossOpenJson = JSON.stringify(crossOpen);
+  for (const secret of [PROJECT_A, dbgA.sessionId, secretHandoff, 'SECRET_TP_9']) {
+    assert.equal(crossOpenJson.includes(secret), false, `跨项目 debug open 不得泄露 ${secret}: ${crossOpenJson}`);
+  }
+
+  // 2) 跨项目 serial.open / ssh.open 显式指向同物理设备也被拒且严格脱敏。
+  const crossSerialOpen = await h.agentCall('serial.open', {
+    path: 'COM98',
+    baudRate: 115200,
+    targetDeviceId: DEVICE_A,
+  }, { token: h.tokenB, projectKey: PROJECT_B });
+  assert.equal(crossSerialOpen.ok, false, JSON.stringify(crossSerialOpen));
+  assert.equal(crossSerialOpen.error.code, 'device/busy');
+  assert.equal(crossSerialOpen.error.details.reason, 'session-taken-over');
+  assert.equal(crossSerialOpen.error.details.crossProject, true);
+  const crossSerialJson = JSON.stringify(crossSerialOpen);
+  for (const secret of [PROJECT_A, dbgA.sessionId, secretHandoff, 'SECRET_TP_9']) {
+    assert.equal(crossSerialJson.includes(secret), false, `跨项目 serial.open 拦截不得泄露 ${secret}: ${crossSerialJson}`);
+  }
+
+  const crossSshOpen = await h.agentCall('ssh.open', {
+    host: '192.168.1.51',
+    user: 'dev',
+    password: 'pw',
+    targetDeviceId: DEVICE_A,
+  }, { token: h.tokenB, projectKey: PROJECT_B });
+  assert.equal(crossSshOpen.ok, false, JSON.stringify(crossSshOpen));
+  assert.equal(crossSshOpen.error.code, 'device/busy');
+  assert.equal(crossSshOpen.error.details.reason, 'session-taken-over');
+  assert.equal(crossSshOpen.error.details.crossProject, true);
+  const crossSshJson = JSON.stringify(crossSshOpen);
+  for (const secret of [PROJECT_A, dbgA.sessionId, secretHandoff, 'SECRET_TP_9']) {
+    assert.equal(crossSshJson.includes(secret), false, `跨项目 ssh.open 拦截不得泄露 ${secret}: ${crossSshJson}`);
+  }
+
+  // 3) 设置临时断点后首次 release 清理失败：接管仍保持有效，串口写继续被拦截。
+  const setTemp = await h.takeover('breakpoint_temp_set', dbgA.sessionId, dbgA.generation, 'xproj-bp-1', {
+    address: '0x40375500',
+  });
+  assert.equal(setTemp.ok, true, JSON.stringify(setTemp));
+
+  const failedRelease = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'xproj-rel-fail', {
+    handoffId: secretHandoff,
+  });
+  assert.equal(failedRelease.ok, false, JSON.stringify(failedRelease));
+  assert.equal(failedRelease.error.code, 'state_unknown');
+
+  const stillBlocked = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'still-blocked\n' });
+  assert.equal(stillBlocked.ok, false);
+  assert.equal(stillBlocked.error.code, 'device/busy');
+  assert.equal(stillBlocked.error.details.reason, 'session-taken-over');
+
+  // 重试 release 成功后，立即解除拦截。
+  const retryRelease = await h.takeover('release', dbgA.sessionId, dbgA.generation, 'xproj-rel-ok', {
+    handoffId: secretHandoff,
+  });
+  assert.equal(retryRelease.ok, true, JSON.stringify(retryRelease));
+
+  const unblocked = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'unblocked\n' });
+  assert.equal(unblocked.ok, true, JSON.stringify(unblocked));
+
+  // 4) 再次接管后直接关闭调试会话并重开新代次（未接管），旧代次接管不残留冲突。
+  const acq2 = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'xproj-acq-2');
+  assert.equal(acq2.ok, true);
+  const closedByTakeover = await h.takeover('close', dbgA.sessionId, dbgA.generation, 'xproj-close-2');
+  assert.equal(closedByTakeover.ok, true, JSON.stringify(closedByTakeover));
+
+  const openGen2 = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'xproj-open-gen2',
+  });
+  assert.equal(openGen2.ok, true, JSON.stringify(openGen2));
+  assert.equal(openGen2.value.session.generation, dbgA.generation + 1);
+
+  const gen2Write = await h.agentCall('serial.write', { devSessionId: serialA.session.id, data: 'gen2-ok\n' });
+  assert.equal(gen2Write.ok, true, JSON.stringify(gen2Write));
+});
+
+test('PR-1b 烧录 TOCTOU 守卫：serial.flash 读取固件期间若人工接管，beforeHardware 在启动 esptool 前阻断', async (t) => {
+  let injectTakeover = null;
+  const h = await createConflictHost(t, {
+    onReadFirmware: async () => {
+      if (typeof injectTakeover === 'function') {
+        const fn = injectTakeover;
+        injectTakeover = null;
+        await fn();
+      }
+    },
+  });
+
+  const serialA = await h.openSerial({ path: 'COM10', baudRate: 115200, targetDeviceId: DEVICE_A });
+  const openA = await h.debug('debug.session', {
+    action: 'open', deviceRef: DEVICE_A, probeRef: PROBE_A, profileRef: 'esp32s3', requestId: 'toctou-open-a',
+  });
+  assert.equal(openA.ok, true, JSON.stringify(openA));
+  const dbgA = openA.value.session;
+
+  // 在 flash-tool 读取固件文件期间切入人工接管。
+  injectTakeover = async () => {
+    const acquired = await h.takeover('acquire', dbgA.sessionId, dbgA.generation, 'toctou-acq-1');
+    assert.equal(acquired.ok, true, JSON.stringify(acquired));
+  };
+
+  const flashed = await h.agentCall('serial.flash', {
+    action: 'flash',
+    devSessionId: serialA.session.id,
+    firmwarePath: h.firmwarePath,
+    offset: '0x10000',
+    sha256: FIRMWARE_SHA,
+  });
+  assert.equal(flashed.ok, false, JSON.stringify(flashed));
+  assert.equal(flashed.error.code, 'device/busy');
+  assert.equal(flashed.error.details.reason, 'session-taken-over');
+  assert.equal(flashed.executed, false);
+  assert.equal(flashed.outcome, 'not-executed');
+  assert.equal(h.flashRunnerCalls.length, 0, 'TOCTOU 拦截后不得启动 esptool');
+});
+
+test('PR-1b 契约不漂移：shellActions 精确清单保持不变', () => {
+  const { dispatcher } = actionHarness();
+  assert.deepEqual(dispatcher.shellActions(), [
+    'shell.ports',
+    'devices.list',
+    'devices.state',
+    'projects.list',
+    'projects.create',
+    'projects.delete',
+    'projects.rename',
+    'serial.configure',
+    'shell.ssh.profiles',
+    'shell.ssh.guard',
+    'sessions.persistent.rounds',
+    'sessions.persistent.timeline',
+    'sessions.persistent.topic.create',
+    'shell.debug.takeover',
+  ]);
+});

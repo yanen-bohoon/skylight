@@ -2717,6 +2717,36 @@ export class SerialLogService {
     });
   }
 
+  /**
+   * 只读设备/工作区归属摘要（供跨传输接管冲突面判定使用）。
+   * 必须显式带 scope，越界或不存在返回 null，不泄露跨项目会话。
+   */
+  sessionDeviceIdentity(sessionId, { scope } = {}) {
+    const resolved = requireScope(scope);
+    if (typeof sessionId !== 'string' || sessionId === '') return null;
+    const entry = this.#registry.get(sessionId, { scope: resolved });
+    if (entry === null) return null;
+    const session = entry.session;
+    const info = typeof session?.getInfo === 'function' ? session.getInfo() : null;
+    const identity = typeof session?.getIdentity === 'function' ? session.getIdentity() : null;
+    const stableId = info?.stableId ?? identity?.stableId ?? null;
+    const path = typeof info?.path === 'string' && info.path !== ''
+      ? info.path
+      : (typeof session?.path === 'string' && session.path !== '' ? session.path : null);
+    const physicalKeys = this.#portLock.keysOf(sessionId);
+    return Object.freeze({
+      sessionId: entry.id,
+      devSessionId: entry.devSessionId,
+      workspaceDevSessionId: entry.workspaceDevSessionId ?? entry.devSessionId,
+      projectKey: entry.projectKey,
+      role: entry.role,
+      targetDeviceId: entry.targetDeviceId ?? null,
+      path,
+      stableId: typeof stableId === 'string' && stableId.trim() !== '' ? stableId.trim() : null,
+      physicalKeys: Object.freeze(physicalKeys),
+    });
+  }
+
   /** 按需读取某个稳定身份的上下线规律记录（有界），不触发端口扫描。 */
   getDiscoveryHistory(stableId) {
     if (typeof stableId !== 'string' || stableId === '') return null;
