@@ -79,6 +79,7 @@ import {
   resolveWindowsProbePlan,
 } from './debug-probe-pnp.js';
 import { CHANNEL_ROLE } from './session-registry.js';
+import { entryVisible, requireScope } from './project-scope.js';
 import {
   PhysicalPortLock,
   PHYSICAL_PORT_BUSY_REASON,
@@ -537,7 +538,14 @@ export function createDebugToolService({
           generation: record.generation,
           state: 'active',
           session: record.session,
-          meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
+          meta: {
+          projectKey: record.projectKey,
+          deviceId: record.deviceId,
+          openedAt: record.openedAt,
+          createdAt: record.openedAt,
+          origin: 'agent',
+          agent: record.owner?.agent ?? null,
+        },
         });
         record.registryEntryId = solo.id;
         record.workspaceDevSessionId = workspaceId;
@@ -556,7 +564,14 @@ export function createDebugToolService({
         generation: record.generation,
         state: 'active',
         session: record.session,
-        meta: { projectKey: record.projectKey, deviceId: record.deviceId, openedAt: record.openedAt, origin: 'agent' },
+        meta: {
+            projectKey: record.projectKey,
+            deviceId: record.deviceId,
+            openedAt: record.openedAt,
+            createdAt: record.openedAt,
+            origin: 'agent',
+            agent: record.owner?.agent ?? null,
+          },
       });
       record.registryEntryId = entry.id;
       record.workspaceDevSessionId = workspaceId;
@@ -743,9 +758,16 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
 
   function identityOf(ctx) {
     const identity = isPlainObject(ctx?.identity) ? ctx.identity : {};
+    const record = isPlainObject(ctx?.clientRecord) ? ctx.clientRecord : null;
+    const agent = record !== null && typeof record.agent === 'string' && record.agent.trim() !== ''
+      ? record.agent.trim()
+      : null;
+    const clientId = Number.isInteger(ctx?.clientId) ? ctx.clientId : null;
     return {
       actor: typeof identity.actor === 'string' ? identity.actor : 'agent',
       kind: typeof identity.kind === 'string' ? identity.kind : 'cli',
+      ...agent === null ? {} : { agent },
+      ...clientId === null ? {} : { clientId },
     };
   }
 
@@ -7393,6 +7415,66 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
   }
 
   /**
+   * 只读观测投影：把调试会话的内部状态压成可序列化摘要，供 sessions.list / /events
+   * sessions.reset 与后续只读「列出调试会话」入口共用同一份数据源。
+   *
+   * 只读内存记录，不触碰适配器、进程或目标；不含宿主绝对路径、探针定位器或适配器句柄。
+   * `scope` 是唯一可见性判据：项目级只返回本项目会话，global 才列全部。
+   */
+  function debugSessionObservationOf(record) {
+    const sessionId = record.session.sessionId;
+    const core0 = record.lastCores?.[0] ?? {
+      core: 0, state: 'unknown', source: DEBUG_OPENOCD_SOURCE, observedAt: null, reason: 'not-observed',
+    };
+    const cpuState = typeof core0.state === 'string' && core0.state !== '' ? core0.state : 'unknown';
+    const internal = record.session.state;
+    const linkState = internal === 'open' ? 'online' : (internal === 'closed' ? 'offline' : 'unknown');
+    const reservation = reservationOfRecord(record);
+    const occupancy = reservation === null
+      ? 'unknown'
+      : (reservation.state === 'active' || reservation.state === 'opening'
+        ? 'busy'
+        : (reservation.state === 'unknown' ? 'unknown' : 'idle'));
+    const agent = typeof record.owner?.agent === 'string' && record.owner.agent !== ''
+      ? record.owner.agent
+      : null;
+    return Object.freeze({
+      sessionId,
+      devSessionId: record.devSessionId ?? sessionId,
+      channelId: record.channelId ?? `${sessionId}:${CHANNEL_ROLE.DEBUG}`,
+      projectKey: record.projectKey,
+      deviceRef: record.deviceId,
+      probeRef: record.probeRef ?? null,
+      state: internal,
+      generation: record.generation,
+      cpu: Object.freeze({
+        state: cpuState,
+        halted: cpuState === 'halted',
+        source: typeof core0.source === 'string' && core0.source !== '' ? core0.source : DEBUG_OPENOCD_SOURCE,
+        observedAt: Number.isFinite(core0.observedAt) ? core0.observedAt : null,
+      }),
+      cpuHalted: cpuState === 'halted',
+      link: Object.freeze({ state: linkState, source: DEBUG_OPENOCD_SOURCE }),
+      occupancy,
+      agent,
+      owner: Object.freeze({ ...record.owner }),
+      openedAt: Number.isFinite(record.openedAt) ? record.openedAt : null,
+      observedAt: Number.isFinite(record.observedAt) ? record.observedAt : null,
+    });
+  }
+
+  /** 当前仍打开（未关闭）的调试会话观察列表；关闭后的会话不进此列表。 */
+  function listSessionObservations({ scope } = {}) {
+    const resolved = requireScope(scope);
+    const rows = [];
+    for (const record of sessions.values()) {
+      if (!entryVisible({ projectKey: record.projectKey }, resolved)) continue;
+      rows.push(debugSessionObservationOf(record));
+    }
+    return rows;
+  }
+
+  /**
    * 窗口同源摘要：只读本服务最近操作的结构化结果与真实观测时间，交给既有
    * `devices.state.recent.feedback` 显示；不新增调试卡/DOM/第二条日志。
    *
@@ -7619,7 +7701,7 @@ async function preflightOnlineWindow(ctx, scope, actionName, estimatedDurationMs
     return { ok: failed.length === 0, sessions: results.length, results, failed: failed.length };
   }
   if (!deferLedger) acquireLedger();
-  return Object.freeze({ command, feedbackFor, operationsFor, stats, dispose, deviceClaims: claimStore });
+  return Object.freeze({ command, feedbackFor, operationsFor, listSessionObservations, stats, dispose, deviceClaims: claimStore });
 }
 
 /** 供测试直接验证样本口径（A6 的纯计算部分）。 */

@@ -833,7 +833,22 @@ export function createHostServer({
             if (channelFilter.channelId !== null && item.channelId !== channelFilter.channelId) return false;
             return true;
           });
-          return { ...frame, data: { ...data, sessions: filtered } };
+          const debugRows = Array.isArray(data.debugSessions) ? data.debugSessions : null;
+          const filteredDebug = debugRows === null ? null : debugRows.filter((item) => {
+            if (item === null || typeof item !== 'object') return false;
+            const devSessionId = typeof item.devSessionId === 'string' ? item.devSessionId : item.sessionId;
+            if (channelFilter.devSessionId !== null && devSessionId !== channelFilter.devSessionId) return false;
+            if (channelFilter.channelId !== null && item.channelId !== channelFilter.channelId) return false;
+            return true;
+          });
+          return {
+            ...frame,
+            data: {
+              ...data,
+              sessions: filtered,
+              ...filteredDebug === null ? {} : { debugSessions: filteredDebug },
+            },
+          };
         }
         const identity = channelOfFrame(frame);
         if (channelFilter.devSessionId !== null && identity.devSessionId !== channelFilter.devSessionId) return null;

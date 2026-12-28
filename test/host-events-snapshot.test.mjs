@@ -28,7 +28,7 @@ const row = (id, overrides = {}) => ({
   ...overrides,
 });
 
-async function bootHost(t, sessions) {
+async function bootHost(t, sessions, debugTools = null) {
   const root = await mkdtemp(join(tmpdir(), 'events-snapshot-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const host = await createMainHost({
@@ -37,7 +37,7 @@ async function bootHost(t, sessions) {
     logsDir: join(root, 'logs'),
     shellMode: 'never',
     // 只换服务：事件的 snapshot 读的就是 `wired.sessions`（生产的 SerialLogService 同一接口）。
-    services: () => ({ sessions, unavailable: [] }),
+    services: () => ({ sessions, ...(debugTools === null ? {} : { debugTools }), unavailable: [] }),
     migrate: async () => ({ skipped: true, warnings: [] }),
     launcherMigration: null,
     acquire: async () => ({ ok: true, mode: 'spawn', pid: 1 }),
@@ -93,4 +93,57 @@ test('reset: with no services wired the first frame is an honest empty machine',
   const [reset] = host.events.subscribe({ scope: GLOBAL_SCOPE });
   assert.deepEqual(reset.data.sessions, []);
   assert.equal(reset.data.projectKey, null);
+});
+
+test('reset: composition root carries debug observation projection for the subscriber scope', async (t) => {
+  const seenDebugScopes = [];
+  const sessions = {
+    listSessions: () => [],
+    activeSessions: { current: () => null },
+  };
+  const observation = (sessionId, projectKey) => ({
+    sessionId,
+    devSessionId: sessionId,
+    channelId: `${sessionId}:debug`,
+    projectKey,
+    deviceRef: 'esp32s3:CC:68:C7:8D:B4:0C',
+    probeRef: 'usb-jtag:CC:68:C7:8D:B4:0C',
+    state: 'open',
+    generation: 1,
+    cpu: { state: 'halted', halted: true },
+    cpuHalted: true,
+    link: { state: 'online' },
+    occupancy: 'busy',
+    agent: 'agent-alpha',
+    owner: { actor: 'agent', agent: 'agent-alpha' },
+    openedAt: 1000,
+  });
+  const debugTools = {
+    listSessionObservations({ scope }) {
+      seenDebugScopes.push(scope);
+      const rows = [observation('dbg-a', 'p1'), observation('dbg-b', 'p2')];
+      return scope.level === 'global' ? rows : rows.filter((row) => row.projectKey === scope.projectKey);
+    },
+  };
+  const host = await bootHost(t, sessions, debugTools);
+
+  const [globalReset] = host.events.subscribe({ scope: GLOBAL_SCOPE });
+  assert.equal(globalReset.type, 'sessions.reset');
+  assert.deepEqual(globalReset.data.debugSessions.map((row) => row.sessionId), ['dbg-a', 'dbg-b']);
+  assert.deepEqual(globalReset.data.sessions.map((row) => row.id), ['dbg-a', 'dbg-b']);
+  assert.equal(globalReset.data.sessions.every((row) => row.sessionType === 'debug'), true);
+
+  const projectScope = { level: 'project', projectKey: 'p1' };
+  const [projectReset] = host.events.subscribe({ scope: projectScope });
+  assert.deepEqual(projectReset.data.debugSessions.map((row) => row.sessionId), ['dbg-a']);
+  assert.deepEqual(projectReset.data.sessions.map((row) => row.id), ['dbg-a']);
+  assert.deepEqual(seenDebugScopes, [GLOBAL_SCOPE, projectScope], 'debug 观测与 sessions 使用同一个订阅 scope');
+});
+
+test('reset: legacy services without debug observation keep the three-key reset shape', async (t) => {
+  const sessions = { listSessions: () => [], activeSessions: { current: () => null } };
+  const host = await bootHost(t, sessions);
+  const [reset] = host.events.subscribe({ scope: GLOBAL_SCOPE });
+  assert.deepEqual(Object.keys(reset.data).sort(), ['head', 'projectKey', 'sessions']);
+  assert.equal('debugSessions' in reset.data, false);
 });

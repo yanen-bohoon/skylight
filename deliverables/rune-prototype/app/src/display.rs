@@ -1847,6 +1847,9 @@ fn host_project_row(
 }
 
 fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
+    if session.is_debug() {
+        return host_debug_session_row(session, t);
+    }
     let selected = s.host_selected.as_deref() == Some(session.id.as_str());
     let hovered = s.host_session_hover.as_deref() == Some(session.id.as_str());
     // Host 确认前状态未知：点用 warn，不显示在线/失败/打开中等过期状态。
@@ -2094,6 +2097,67 @@ fn host_session_row(s: &State, session: &host_source::SessionInfo, t: &tokens::T
             .color(t.text3)
             .truncate(),
     )
+}
+
+/// debug 会话的只读观测行：沿用会话行的尺寸/缩进/排版权重，不挂任何点击、右键、
+/// 拖拽、重命名或操作按钮；状态摘要来自 Host 观测投影（deviceRef/probeRef/CPU/链路/占用/Agent）。
+fn host_debug_session_row(session: &host_source::SessionInfo, t: &tokens::Tokens) -> El {
+    let (origin_label, origin_bg, origin_fg) = origin_badge(session, t);
+    let dot = match session.state.as_str() {
+        "open" => t.success,
+        "opening" => t.warn,
+        "error" => t.danger,
+        _ => t.text3,
+    };
+    let accessibility = format!("只读调试会话 {}（{}）", session.title(), session.endpoint());
+    let summary = session
+        .debug
+        .as_ref()
+        .map(|debug| debug.summary())
+        .unwrap_or_else(|| session.endpoint());
+    col()
+        .key(format!("host-debug-session-{}", session.id))
+        .w_full()
+        .h(46.0)
+        .pl(31.0)
+        .pr(5.0)
+        .py(3.0)
+        .radius(12.0)
+        .border_sides([0.0, 3.0, 0.0, 3.0], Color::TRANSPARENT)
+        .fill(Color::TRANSPARENT)
+        .justify_center()
+        .gap(1.0)
+        .role("treeitem")
+        .label(accessibility)
+        .child(
+            row()
+                .h(20.0)
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    el().key("origin-badge")
+                        .h(16.0)
+                        .min_w(16.0)
+                        .px(5.0)
+                        .radius(5.0)
+                        .fill(origin_bg)
+                        .center()
+                        .child(text(origin_label).font(tokens::UI_10_STRONG).color(origin_fg)),
+                )
+                .child(el().w(16.0).h(20.0).center().child(icons::dot(6.0, dot)))
+                .child(text(session.title()).font(tokens::UI_14_MED).color(t.text1).truncate().grow(1.0))
+                .child(
+                    el().key("debug-readonly-badge")
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(9.0)
+                        .fill(t.bg3)
+                        .center()
+                        .child(text("只读").font(tokens::UI_11).color(t.text3)),
+                ),
+        )
+        .child(text(summary).font(tokens::UI_12).color(t.text3).truncate())
 }
 
 fn host_optimistic_row(optimistic: &OptimisticOpen, t: &tokens::Tokens) -> El {
@@ -8920,6 +8984,7 @@ mod r5_tests {
             object_name: String::new(),
             topic_count: 0,
             latest_round_number: 0,
+            debug: None,
         };
         s.host_sessions = vec![
             session("1", "zeta"),
@@ -9598,4 +9663,106 @@ mod p2_tests {
         let _ = history_viewer(&s, &t);
         let _ = log_viewer_sheet(&s, &t, 1200.0, 800.0);
     }
+    fn debug_session_info(id: &str) -> host_source::SessionInfo {
+        let mut session = host_source::SessionInfo {
+            id: id.into(),
+            name: id.into(),
+            path: String::new(),
+            baud: 0,
+            project: "demo".into(),
+            session_type: "debug".into(),
+            state: "open".into(),
+            presence: "online".into(),
+            active: false,
+            unread: false,
+            stable_id: String::new(),
+            user: String::new(),
+            host: String::new(),
+            opened_by: "agent".into(),
+            agent: "agent-alpha".into(),
+            opened_at: 0.0,
+            data_bits: 8,
+            parity: "none".to_string(),
+            stop_bits: 1,
+            flow: "none".to_string(),
+            port: 0,
+            external: false,
+            error_code: String::new(),
+            error_message: String::new(),
+            host_key_notice: false,
+            key_status: String::new(),
+            dev_session_id: String::new(),
+            topic_id: String::new(),
+            topic_name: String::new(),
+            is_default: false,
+            round_count: 0,
+            active_round_id: String::new(),
+            interrupted: false,
+            gap_count: 0,
+            live_session_id: String::new(),
+            object_name: String::new(),
+            topic_count: 0,
+            latest_round_number: 0,
+            debug: None,
+        };
+        session.debug = Some(host_source::DebugSessionInfo {
+            session_id: id.into(),
+            project_key: "demo".into(),
+            device_ref: "esp32s3:AA".into(),
+            probe_ref: "usb-jtag:AA".into(),
+            state: "open".into(),
+            generation: 2,
+            cpu_state: "halted".into(),
+            cpu_halted: true,
+            cpu_source: "openocd".into(),
+            link_state: "online".into(),
+            occupancy: "busy".into(),
+            agent: "agent-alpha".into(),
+        });
+        session
+    }
+
+    fn debug_row_view(s: &State, _: &mut rune::Cx<State>) -> El {
+        let session = s.host_sessions.iter().find(|item| item.id == "dbg-1").expect("debug session");
+        host_debug_session_row(session, &tokens::dark())
+    }
+
+    #[test]
+    fn debug_session_row_is_readonly_observation_without_actions() {
+        let mut s = crate::State::default();
+        s.host_sessions = vec![debug_session_info("dbg-1")];
+        let mut rt = rune::Runtime::new(
+            s,
+            debug_row_view,
+            (360.0, 60.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.0);
+        let elements = rt.elements();
+        let row = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("host-debug-session-dbg-1") && !e.exiting)
+            .expect("debug 观测行");
+        assert_eq!(row.role, "treeitem");
+        assert!(!row.focusable, "只读观测行不进入键盘操作入口");
+        let label = row.label.as_deref().unwrap_or("");
+        assert!(label.starts_with("只读调试会话 dbg-1"), "label={label}");
+        assert!(label.contains("esp32s3:AA"), "label={label}");
+        assert!(label.contains("CPU 已暂停"), "label={label}");
+        let texts: Vec<String> = elements.iter().filter_map(|e| e.text.clone()).collect();
+        let joined = texts.join(" | ");
+        assert!(joined.contains("只读"), "joined={joined}");
+        assert!(joined.contains("CPU 已暂停"), "joined={joined}");
+        assert!(joined.contains("Agent agent-alpha"), "joined={joined}");
+        assert!(
+            elements.iter().all(|e| e.role != "button" && !e.focusable),
+            "只读 debug 行内不得出现按钮或可聚焦操作入口"
+        );
+        assert!(
+            elements.iter().all(|e| e.key.as_deref() != Some("host-session-dbg-1")),
+            "debug 行不得走可操作会话行"
+        );
+    }
+
 }

@@ -331,13 +331,20 @@ export class HostEvents {
   subscribe({ since, scope } = {}) {
     this.#expire();
     const head = this.#seq;
-    const { sessions, projectKey } = this.#snapshot(scope);
+    const snapshot = this.#snapshot(scope) ?? {};
+    const { sessions, projectKey, debugSessions } = snapshot;
     const reset = {
       v: EVENT_FRAME_VERSION,
       seq: head,
       at: this.#now(),
       type: RESET_EVENT_NAME,
-      data: { sessions, projectKey: projectKey ?? null, head },
+      data: {
+        sessions,
+        projectKey: projectKey ?? null,
+        // debug 观测列表只在装配方提供（含空数组）时出现；旧快照/桩保持既有三键形状。
+        ...Array.isArray(debugSessions) ? { debugSessions } : {},
+        head,
+      },
     };
 
     const wanted = typeof since === 'string' && since.trim() !== '' ? Number(since) : since;

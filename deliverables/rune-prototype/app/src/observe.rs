@@ -1414,6 +1414,7 @@ mod tests {
             object_name: String::new(),
             topic_count: 0,
             latest_round_number: 0,
+            debug: None,
         }
     }
 

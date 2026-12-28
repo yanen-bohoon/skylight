@@ -266,7 +266,7 @@ pub(crate) fn select_host_session(s: &mut State, id: &str) -> bool {
         s.tab_open = true;
         return true;
     }
-    if !s.host_sessions.iter().any(|session| session.id == id) {
+    if !s.host_sessions.iter().any(|session| session.id == id && !session.is_debug()) {
         return false;
     }
     if s.host_selected.as_deref() == Some(id) {
@@ -640,7 +640,13 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
             s.rename_failed = None;
         }
     }
-    let ids: Vec<String> = s.host_sessions.iter().map(|session| session.id.clone()).collect();
+    // debug 会话是只读观测条目：留在 host_sessions 供工作区树呈现，但不进 tab/选择/buffer。
+    let ids: Vec<String> = s
+        .host_sessions
+        .iter()
+        .filter(|session| !session.is_debug())
+        .map(|session| session.id.clone())
+        .collect();
     s.host_tabs.retain(|id| ids.contains(id));
     for id in &ids {
         if !s.host_tabs.contains(id) {
@@ -655,7 +661,7 @@ fn apply_sessions(s: &mut State, list: Vec<SessionInfo>) {
     let host_active = s
         .host_sessions
         .iter()
-        .find(|session| session.active)
+        .find(|session| session.active && !session.is_debug())
         .map(|session| session.id.clone());
     let previous_present = previous.as_ref().is_some_and(|id| ids.contains(id));
     let desired = if previous_present {
@@ -1296,6 +1302,7 @@ mod tests {
             object_name: String::new(),
             topic_count: 0,
             latest_round_number: 0,
+            debug: None,
         }
     }
 
@@ -1425,4 +1432,37 @@ mod tests {
         assert!(s.host_rename.is_none());
         assert_eq!(s.rename_pending.as_deref(), Some("s1"));
     }
+    #[test]
+    fn debug_sessions_stay_in_tree_projection_but_never_become_tabs_or_selection() {
+        let mut s = host_state();
+        let mut debug_row = session("dbg-1");
+        debug_row.session_type = "debug".to_string();
+        debug_row.state = "open".to_string();
+        debug_row.debug = Some(crate::host_source::DebugSessionInfo {
+            session_id: "dbg-1".to_string(),
+            project_key: "demo".to_string(),
+            device_ref: "esp32s3:AA".to_string(),
+            probe_ref: "usb-jtag:AA".to_string(),
+            state: "open".to_string(),
+            generation: 2,
+            cpu_state: "halted".to_string(),
+            cpu_halted: true,
+            cpu_source: "openocd".to_string(),
+            link_state: "online".to_string(),
+            occupancy: "busy".to_string(),
+            agent: "agent-alpha".to_string(),
+        });
+        apply_sessions(&mut s, vec![session("s1"), debug_row]);
+        assert_eq!(s.host_sessions.len(), 2, "只读观测行留在工作区列表投影中");
+        assert!(s.host_sessions.iter().any(|item| item.id == "dbg-1" && item.is_debug()));
+        assert_eq!(s.host_tabs, vec!["s1".to_string()], "debug 观测行不得进入 tab");
+        assert_eq!(s.host_selected.as_deref(), Some("s1"), "debug 观测行不得被选中");
+        assert_eq!(s.host_buffers.contains_key("dbg-1"), false, "debug 观测行不得建日志 buffer");
+        assert!(!select_host_session(&mut s, "dbg-1"), "只读 debug 行不可选择/激活");
+        assert_eq!(s.host_selected.as_deref(), Some("s1"));
+
+        apply_sessions(&mut s, vec![session("s1")]);
+        assert!(!s.host_sessions.iter().any(|item| item.is_debug()), "关闭后观测行随列表消失");
+    }
+
 }
