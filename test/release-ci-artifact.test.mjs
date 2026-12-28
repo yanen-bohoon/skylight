@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -518,32 +518,110 @@ test('构建结果 sourceHead 不匹配或校验失败都失败，非空输出�
 });
 
 test('当前 attempt 缺发布产物时明确要求重跑 rune-windows-release job', (t) => {
+  const artifactsMissing = [
+    'no valid artifacts found to download',
+    'no valid artifacts found',
+    'artifact skylight-windows-release-52228414005-2 not found',
+    'could not find artifact skylight-windows-release-52228414005-2',
+  ];
+  for (const detail of artifactsMissing) {
+    const source = createGitRepo(t);
+    const outDir = path.join(tempDir(t, 'fetch-release-missing-artifact-'), 'download');
+    assert.throws(
+      () => fetchReleasePackage({
+        repoRoot: source.repoRoot,
+        commit: source.sha,
+        outDir,
+        runGh: (args) => {
+          if (args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
+          }
+          throw new Error(`gh run download 失败 (exit 1): ${detail}`);
+        },
+        runValidator: () => {
+          throw new Error('validator must not run when artifact is missing');
+        },
+      }),
+      (error) => {
+        assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING', detail);
+        assert.match(error.message, /rune-windows-release/);
+        assert.match(error.message, /重跑/);
+        assert.equal(error.details.attempt, 2);
+        assert.equal(error.details.artifactName, 'skylight-windows-release-52228414005-2');
+        return true;
+      },
+      detail,
+    );
+  }
+});
+
+test('gh 权限不足、鉴权失败或 run 不存在时不误报为缺件，也不给出重跑发布 job 指引（旧红新绿）', (t) => {
+  const cases = [
+    { label: '私有仓库/权限不足 404', detail: 'gh: Not Found (HTTP 404)' },
+    { label: 'API 403 权限不足', detail: 'HTTP 403: Resource not accessible by integration (https://api.github.com/repos/yanen-bohoon/skylight/actions/runs/52228414005/artifacts)' },
+    { label: 'run 不存在 404', detail: 'HTTP 404: Not Found (https://api.github.com/repos/yanen-bohoon/skylight/actions/runs/52228414005/artifacts)' },
+    { label: 'run 不存在描述', detail: 'run 52228414005 not found' },
+    { label: '缺少鉴权', detail: 'gh: To get started with GitHub CLI, please run: gh auth login' },
+  ];
+  for (const entry of cases) {
+    const source = createGitRepo(t);
+    const outDir = path.join(tempDir(t, 'fetch-release-gh-error-'), 'download');
+    assert.throws(
+      () => fetchReleasePackage({
+        repoRoot: source.repoRoot,
+        commit: source.sha,
+        outDir,
+        runGh: (args) => {
+          if (args[0] === 'run' && args[1] === 'list') {
+            return JSON.stringify([runEntry(source.sha)]);
+          }
+          throw new Error(`gh run download 失败 (exit 1): ${entry.detail}`);
+        },
+        runValidator: () => {
+          throw new Error('validator must not run on gh download error');
+        },
+      }),
+      (error) => {
+        assert.equal(error.code, 'GH_RUN_DOWNLOAD_FAILED', `${entry.label}：${entry.detail}`);
+        assert.doesNotMatch(error.message, /RELEASE_JOB_ARTIFACT_MISSING|缺少发布产物|重跑/, `${entry.label} 不应给出重跑发布 job 指引`);
+        return true;
+      },
+      entry.label,
+    );
+  }
+});
+
+test('git worktree add 因 post-checkout 钩子失败时清理 worktree 登记，不残留 prunable（旧红新绿）', (t) => {
   const source = createGitRepo(t);
-  const outDir = path.join(tempDir(t, 'fetch-release-missing-artifact-'), 'download');
+  const hookPath = path.join(source.repoRoot, '.git', 'hooks', 'post-checkout');
+  mkdirSync(path.dirname(hookPath), { recursive: true });
+  writeFileSync(hookPath, '#!/bin/sh\nexit 1\n');
+  chmodSync(hookPath, 0o755);
+
+  const outDir = path.join(tempDir(t, 'fetch-release-hook-'), 'download');
+  let validatorCalled = false;
   assert.throws(
     () => fetchReleasePackage({
       repoRoot: source.repoRoot,
       commit: source.sha,
       outDir,
-      runGh: (args) => {
-        if (args[0] === 'run' && args[1] === 'list') {
-          return JSON.stringify([runEntry(source.sha, { attempt: 2 })]);
-        }
-        throw new Error('gh run download 失败 (exit 1): no valid artifacts found to download');
-      },
+      runGh: fakeGh({ sha: source.sha, observed: [] }),
       runValidator: () => {
-        throw new Error('validator must not run when artifact is missing');
+        validatorCalled = true;
+        return { status: 0, stdout: '', stderr: '' };
       },
     }),
     (error) => {
-      assert.equal(error.code, 'RELEASE_JOB_ARTIFACT_MISSING');
-      assert.match(error.message, /rune-windows-release/);
-      assert.match(error.message, /重跑/);
-      assert.equal(error.details.attempt, 2);
-      assert.equal(error.details.artifactName, 'skylight-windows-release-52228414005-2');
+      assert.equal(error.code, 'SOURCE_TREE_UNAVAILABLE');
+      assert.equal(error.details.exitStatus, 1, '应由 post-checkout 钩子导致 worktree add 退出 1');
       return true;
     },
   );
+  assert.equal(validatorCalled, false);
+  const worktrees = git(source.repoRoot, ['worktree', 'list', '--porcelain']);
+  const entries = worktrees.split(/\r?\n/).filter((line) => line.startsWith('worktree '));
+  assert.equal(entries.length, 1, `失败后只应保留主 worktree：\n${worktrees}`);
+  assert.doesNotMatch(worktrees, /prunable/, `失败后不得残留 prunable 登记：\n${worktrees}`);
 });
 
 test('CLI：--json 失败输出结构化错误 JSON，非 --json 保持纯文本错误', () => {
