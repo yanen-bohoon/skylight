@@ -22,6 +22,7 @@ import { resolveStorageRoot } from '../../host/storage-paths.js';
 import {
   acquireUpdateActivityLease,
   handoffUpdateActivityLease,
+  isUpdateActivityLeaseHandedOff,
   isUpdateActivityLeaseOwnedBy,
   markUpdateActivityLease,
   readUpdateActivityLease,
@@ -872,8 +873,69 @@ export async function recoverPendingUpdate({
   timeoutMs = DEFAULT_INSTALL_TIMEOUT_MS,
 } = {}) {
   const txPath = transactionFileOf(updateRoot);
+  const leasePaths = leasePathsOf(updateRoot);
   const initialProbe = probeRegularFile(txPath);
-  if (!initialProbe.exists) return null;
+  if (!initialProbe.exists) {
+    // 若先前恢复留有针对本目标的交接中 recovering 租约且事务已确认 ENOENT，
+    // 原子接管并二次确认 ENOENT 后安全自清，避免交接租约永久阻塞 Host 与后续重试。
+    if (typeof installDir === 'string' && installDir.trim() !== '') {
+      const resolvedInstall = path.resolve(installDir);
+      const existingLease = readUpdateActivityLease(leasePaths);
+      if (existingLease.active
+        && existingLease.record !== null
+        && existingLease.record.state === 'recovering'
+        && isUpdateActivityLeaseHandedOff(existingLease.record)
+        && sameTargetPath(existingLease.record.target, resolvedInstall, { platform })) {
+        let cleanupTakeover;
+        try {
+          cleanupTakeover = takeoverUpdateActivityLease(leasePaths, {
+            state: 'recovering',
+            target: resolvedInstall,
+          });
+        } catch (error) {
+          return {
+            ok: true,
+            status: 'deferred',
+            reason: error?.code === 'update-lease-lock-busy' || error?.code === 'update-lease-lock-lost'
+              ? error.code
+              : 'host-operation-in-progress',
+            recovered: false,
+            pendingRecovery: true,
+            executed: false,
+          };
+        }
+        if (cleanupTakeover.ok !== true) {
+          return {
+            ok: true,
+            status: 'deferred',
+            reason: cleanupTakeover.reason ?? 'update-in-progress',
+            recovered: false,
+            pendingRecovery: true,
+            executed: false,
+          };
+        }
+        const cleanupOwnerId = cleanupTakeover.ownerId;
+        const confirmProbe = probeRegularFile(txPath);
+        if (!confirmProbe.exists) {
+          try { releaseUpdateActivityLease(leasePaths, { ownerId: cleanupOwnerId }); } catch { /* best effort */ }
+          return null;
+        }
+        try {
+          handoffUpdateActivityLease(leasePaths, 'recovering', {}, { ownerId: cleanupOwnerId });
+        } catch { /* keep lease as-is */ }
+        return {
+          ok: false,
+          status: 'rollback-failed',
+          reason: 'update-transaction-invalid',
+          detail: confirmProbe.error?.message ?? '自清复核期间发现事务仍存在或不可读',
+          restored: false,
+          rollbackInvoked: false,
+          executed: false,
+        };
+      }
+    }
+    return null;
+  }
   let tx;
   try {
     tx = readUpdateTransaction(updateRoot);
@@ -901,7 +963,6 @@ export async function recoverPendingUpdate({
       executed: false,
     };
   }
-  const leasePaths = leasePathsOf(updateRoot);
   // 在同一把锁内检查在途硬件操作与存活租约所有者，仅在无存活所有者时原子接管恢复租约。
   let takeover;
   try {

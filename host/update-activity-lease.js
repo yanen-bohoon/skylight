@@ -168,6 +168,17 @@ function tryEvictStaleLock(lockDir, aliveCheck) {
 function isLockOwnedBy(lock) {
   if (!lock || typeof lock.ownerFile !== 'string') return false;
   try {
+    const dirStat = statSync(lock.lockDir, { bigint: true });
+    if (lock.ino !== 0n && (dirStat.dev !== lock.dev || dirStat.ino !== lock.ino)) {
+      return false;
+    }
+    const entries = readdirSync(lock.lockDir);
+    const ownerEntries = entries.filter(
+      (entry) => entry.startsWith(LOCK_OWNER_PREFIX) && entry.endsWith(LOCK_OWNER_SUFFIX),
+    );
+    if (ownerEntries.length !== 1 || ownerEntries[0] !== lock.ownerName) {
+      return false;
+    }
     const parsed = JSON.parse(readFileSync(lock.ownerFile, 'utf8'));
     return parsed !== null
       && typeof parsed === 'object'
@@ -180,47 +191,90 @@ function isLockOwnedBy(lock) {
 
 function releaseLock(lock) {
   if (!lock) return;
+  try {
+    const dirStat = statSync(lock.lockDir, { bigint: true });
+    if (lock.ino !== 0n && (dirStat.dev !== lock.dev || dirStat.ino !== lock.ino)) {
+      return;
+    }
+  } catch {
+    return;
+  }
   try { unlinkSync(lock.ownerFile); } catch { /* ignore */ }
   // 非递归 rmdir：若目录已被继任者写入其 owner-<token>.json，则 ENOTEMPTY 失败，绝不误删继任者锁。
   try { rmdirSync(lock.lockDir); } catch { /* ignore */ }
 }
 
+function cleanupStagedLockDir(stagedDir, stagedOwnerFile) {
+  try { unlinkSync(stagedOwnerFile); } catch { /* ignore */ }
+  try { rmdirSync(stagedDir); } catch { /* ignore */ }
+}
+
 function acquireLock(lockDir, options = {}) {
   const aliveCheck = typeof options?.lockIsProcessAlive === 'function' ? options.lockIsProcessAlive : isProcessAlive;
-  mkdirSync(path.dirname(lockDir), { recursive: true });
-  const deadline = Date.now() + 2_000;
-  for (;;) {
+  const lockParent = path.dirname(lockDir);
+  mkdirSync(lockParent, { recursive: true });
+  const lockToken = createLeaseOwnerId();
+  const ownerName = `${LOCK_OWNER_PREFIX}${lockToken}${LOCK_OWNER_SUFFIX}`;
+  const stagedDir = path.join(lockParent, `.${path.basename(lockDir)}.stage-${lockToken}`);
+  const stagedOwnerFile = path.join(stagedDir, ownerName);
+
+  // 先在私有暂存目录内完整落盘所有者标记，再原子 rename 发布到 lockDir：
+  // 锁目录对外可见的瞬间已带存活所有者身份，消除 mkdir -> owner 落盘之间的空目录回收窗口。
+  mkdirSync(stagedDir);
+  let published = false;
+  try {
+    const fd = openSync(stagedOwnerFile, 'w');
     try {
-      mkdirSync(lockDir);
-    } catch (error) {
-      if (error?.code !== 'EEXIST') throw error;
-      if (tryEvictStaleLock(lockDir, aliveCheck)) continue;
-      if (Date.now() > deadline) {
-        const locked = new Error('update activity gate lock is busy');
-        locked.code = 'update-lease-lock-busy';
-        throw locked;
-      }
-      sleepSync(10);
-      continue;
+      writeSync(fd, `${JSON.stringify({ pid: process.pid, lockToken, acquiredAt: new Date().toISOString() })}\n`);
+    } finally {
+      closeSync(fd);
     }
-    const lockToken = createLeaseOwnerId();
-    const ownerFile = path.join(lockDir, `${LOCK_OWNER_PREFIX}${lockToken}${LOCK_OWNER_SUFFIX}`);
-    const tempOwner = `${ownerFile}.tmp-${process.pid}-${Date.now()}-${tokenSequence += 1}`;
-    try {
-      const fd = openSync(tempOwner, 'w');
+
+    const deadline = Date.now() + 2_000;
+    const contentionCodes = new Set(['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES']);
+    let missingAfterPermError = 0;
+    for (;;) {
       try {
-        writeSync(fd, `${JSON.stringify({ pid: process.pid, lockToken, acquiredAt: new Date().toISOString() })}\n`);
-      } finally {
-        closeSync(fd);
+        renameSync(stagedDir, lockDir);
+        published = true;
+      } catch (error) {
+        if (!contentionCodes.has(error?.code)) throw error;
+        if (existsSync(lockDir)) {
+          missingAfterPermError = 0;
+          if (tryEvictStaleLock(lockDir, aliveCheck)) continue;
+        } else if (error.code === 'EPERM' || error.code === 'EACCES') {
+          missingAfterPermError += 1;
+          if (missingAfterPermError > 5) throw error;
+        } else {
+          continue;
+        }
+        if (Date.now() > deadline) {
+          const locked = new Error('update activity gate lock is busy');
+          locked.code = 'update-lease-lock-busy';
+          throw locked;
+        }
+        sleepSync(10);
+        continue;
       }
-      renameSync(tempOwner, ownerFile);
-      return { lockDir, lockToken, ownerFile };
-    } catch (error) {
-      try { unlinkSync(tempOwner); } catch { /* ignore */ }
-      try { unlinkSync(ownerFile); } catch { /* ignore */ }
-      try { rmdirSync(lockDir); } catch { /* ignore */ }
-      throw error;
+      const lockStat = statSync(lockDir, { bigint: true });
+      const lock = {
+        lockDir,
+        lockToken,
+        ownerName,
+        ownerFile: path.join(lockDir, ownerName),
+        dev: lockStat.dev,
+        ino: lockStat.ino,
+      };
+      if (!isLockOwnedBy(lock)) {
+        releaseLock(lock);
+        const lost = new Error('update activity gate lock lost immediately after publish');
+        lost.code = 'update-lease-lock-lost';
+        throw lost;
+      }
+      return lock;
     }
+  } finally {
+    if (!published) cleanupStagedLockDir(stagedDir, stagedOwnerFile);
   }
 }
 
@@ -320,6 +374,14 @@ export function isUpdateActivityLeaseOwnedBy(paths, ownerOrOptions = null) {
   if (ownerId === null) return false;
   const lease = readUpdateActivityLease(paths);
   return lease.active && lease.record !== null && lease.record.ownerId === ownerId;
+}
+
+export function isUpdateActivityLeaseHandedOff(record) {
+  if (record === null || typeof record !== 'object') return false;
+  if (record.handoff === true) return true;
+  const ownerId = validOwnerId(record.ownerId);
+  const pid = validPid(record.pid);
+  return pid === process.pid && ownerId !== null && inProcessHandedOffOwners.has(ownerId);
 }
 
 /**
@@ -429,11 +491,7 @@ export function takeoverUpdateActivityLease(paths, record = {}, options = {}) {
       }
       previousOwnerId = validOwnerId(existing.record.ownerId);
       previousPid = validPid(existing.record.pid);
-      const handedOff = existing.record.handoff === true
-        || (previousPid === process.pid
-          && previousOwnerId !== null
-          && inProcessHandedOffOwners.has(previousOwnerId));
-      if (!handedOff) {
+      if (!isUpdateActivityLeaseHandedOff(existing.record)) {
         if (previousPid === null || !isConfirmedDead(previousPid, aliveCheck)) {
           return { ok: false, reason: 'update-in-progress', ownerId: previousOwnerId, pid: previousPid };
         }
