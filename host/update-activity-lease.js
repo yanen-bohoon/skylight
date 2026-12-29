@@ -8,19 +8,22 @@
 import { randomUUID } from 'node:crypto';
 import {
   closeSync,
+  constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
-  rmdirSync,
   statSync,
   unlinkSync,
   writeSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 
 export const UPDATE_ACTIVITY_DIR_NAME = 'update';
@@ -31,8 +34,26 @@ export const UPDATE_LEASE_STALE_LOCK_MS = 5_000;
 const UPDATE_LEASE_STATES = new Set(['applying', 'rolling-back', 'recovering']);
 const LOCK_OWNER_PREFIX = 'owner-';
 const LOCK_OWNER_SUFFIX = '.json';
-const STAGE_TOKEN_RE = /^([1-9]\d*)-([1-9]\d*)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+// 严格匹配 randomUUID() 产出的 RFC 4122 v4 UUID（版本位 4、变体位 8/9/a/b）。
+const STAGE_TOKEN_RE = /^([1-9]\d*)-([1-9]\d*)-([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
 const MAX_STAGE_OWNER_BYTES = 4096;
+const MAX_LOCK_ENTRY_BYTES = 64 * 1024;
+const WIN_DELETE = 0x00010000;
+const WIN_FILE_READ_DATA = 0x00000001;
+const WIN_FILE_READ_ATTRIBUTES = 0x00000080;
+const WIN_SYNCHRONIZE = 0x00100000;
+const WIN_SHARE_RW = 0x00000003;
+const WIN_SHARE_RWD = 0x00000007;
+const WIN_OPEN_EXISTING = 3;
+const WIN_FLAG_OPEN_REPARSE_POINT = 0x00200000;
+const WIN_FLAG_BACKUP_SEMANTICS = 0x02000000;
+const WIN_ATTR_DIRECTORY = 0x00000010;
+const WIN_ATTR_REPARSE_POINT = 0x00000400;
+const WIN_FILE_DISPOSITION_INFO = 4;
+const WIN_ERROR_FILE_NOT_FOUND = 2;
+const WIN_ERROR_PATH_NOT_FOUND = 3;
+const WIN_EPOCH_DIFF_MS = 11644473600000n;
+const WIN_INVALID_HANDLE_ADDR = process.arch === 'ia32' ? 0xffffffffn : 0xffffffffffffffffn;
 
 let tokenSequence = 0;
 const inProcessHandedOffOwners = new Set();
@@ -108,133 +129,389 @@ function normalizeRealPath(rawPath) {
   return process.platform === 'win32' ? value.toLowerCase() : value;
 }
 
-function isDirectNonLinkChildDir(parentReal, childPath, expectedName) {
-  let lstat;
-  try {
-    lstat = lstatSync(childPath, { bigint: true });
-  } catch {
-    return null;
-  }
-  if (lstat.isSymbolicLink() || !lstat.isDirectory()) return null;
-  let childReal;
-  try {
-    childReal = realpathNative(childPath);
-  } catch {
-    return null;
-  }
-  if (normalizeRealPath(path.dirname(childReal)) !== normalizeRealPath(parentReal)) return null;
-  if (normalizeRealPath(childReal) !== normalizeRealPath(path.join(parentReal, expectedName))) return null;
-  return { lstat, realPath: childReal };
+function sameHandleIdentity(expected, actual) {
+  if (!expected || !actual) return false;
+  if (expected.vol !== actual.vol) return false;
+  return expected.fileIndex === 0n || expected.fileIndex === actual.fileIndex;
 }
 
-function isDirectNonLinkChildFile(dirReal, filePath, expectedName) {
-  let lstat;
+let cachedHandleFs = null;
+let cachedHandleFsLoaded = false;
+
+/**
+ * 同步懒加载 OS 无跟随句柄删除原语：
+ * - Windows：kernel32 CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT) + GetFileInformationByHandle +
+ *   GetFinalPathNameByHandleW + ReadFile + SetFileInformationByHandle(FileDispositionInfo)；
+ * - POSIX：libc open/openat(O_DIRECTORY|O_NOFOLLOW) + fstat + read + unlinkat(dirfd)。
+ * 不可用时返回 null（调用方 fail-closed，不退回到可变路径 unlinkSync）。
+ */
+function loadHandleFs() {
+  if (cachedHandleFsLoaded) return cachedHandleFs;
+  cachedHandleFsLoaded = true;
+  let koffi;
   try {
-    lstat = lstatSync(filePath, { bigint: true });
+    const req = createRequire(import.meta.url);
+    const mod = req('koffi');
+    koffi = mod?.default ?? mod;
   } catch {
+    cachedHandleFs = null;
     return null;
   }
-  if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
-  let fileReal;
-  try {
-    fileReal = realpathNative(filePath);
-  } catch {
+  if (!koffi || typeof koffi.load !== 'function') {
+    cachedHandleFs = null;
     return null;
   }
-  if (normalizeRealPath(path.dirname(fileReal)) !== normalizeRealPath(dirReal)) return null;
-  if (normalizeRealPath(fileReal) !== normalizeRealPath(path.join(dirReal, expectedName))) return null;
-  return { lstat, realPath: fileReal };
+  if (process.platform === 'win32') {
+    const kernel32 = koffi.load('kernel32.dll');
+    const fn = (ret, name, types) => kernel32.func('__stdcall', name, ret, types);
+    const CreateFileW = fn('void*', 'CreateFileW', ['str16', 'uint32', 'uint32', 'void*', 'uint32', 'uint32', 'void*']);
+    const ReadFile = fn('bool', 'ReadFile', ['void*', 'uint8*', 'uint32', 'uint32*', 'void*']);
+    const CloseHandle = fn('bool', 'CloseHandle', ['void*']);
+    const GetLastError = fn('uint32', 'GetLastError', []);
+    const GetFileInformationByHandle = fn('bool', 'GetFileInformationByHandle', ['void*', 'uint8*']);
+    const GetFinalPathNameByHandleW = fn('uint32', 'GetFinalPathNameByHandleW', ['void*', 'uint16*', 'uint32', 'uint32']);
+    const SetFileInformationByHandle = fn('bool', 'SetFileInformationByHandle', ['void*', 'int', 'uint8*', 'uint32']);
+
+    const isInvalidHandle = (handle) => {
+      if (handle === null || handle === undefined) return true;
+      const addr = BigInt(koffi.address(handle));
+      return addr === 0n || addr === WIN_INVALID_HANDLE_ADDR;
+    };
+
+    const getHandleInfo = (handle) => {
+      const buf = new Uint8Array(52);
+      if (!GetFileInformationByHandle(handle, buf)) return null;
+      const dv = new DataView(buf.buffer);
+      const attrs = dv.getUint32(0, true);
+      const ftLow = BigInt(dv.getUint32(20, true));
+      const ftHigh = BigInt(dv.getUint32(24, true));
+      const mtimeMs = Number(((ftHigh << 32n) | ftLow) / 10000n - WIN_EPOCH_DIFF_MS);
+      const vol = BigInt(dv.getUint32(28, true));
+      const size = (BigInt(dv.getUint32(32, true)) << 32n) | BigInt(dv.getUint32(36, true));
+      const fileIndex = (BigInt(dv.getUint32(44, true)) << 32n) | BigInt(dv.getUint32(48, true));
+      return { attrs, mtimeMs, vol, size, fileIndex };
+    };
+
+    const getFinalPath = (handle) => {
+      let buf = new Uint16Array(512);
+      let len = GetFinalPathNameByHandleW(handle, buf, buf.length, 0);
+      if (len === 0) return null;
+      if (len >= buf.length) {
+        buf = new Uint16Array(len + 1);
+        len = GetFinalPathNameByHandleW(handle, buf, buf.length, 0);
+        if (len === 0 || len >= buf.length) return null;
+      }
+      return Buffer.from(buf.buffer, 0, len * 2).toString('utf16le');
+    };
+
+    const readHandleUtf8 = (handle, maxBytes) => {
+      const chunks = [];
+      let total = 0;
+      const chunk = new Uint8Array(Math.min(maxBytes + 1, 8192));
+      const bytesRead = new Uint32Array(1);
+      for (;;) {
+        const remaining = maxBytes + 1 - total;
+        if (remaining <= 0) return null;
+        const toRead = Math.min(chunk.length, remaining);
+        if (!ReadFile(handle, chunk, toRead, bytesRead, null)) return null;
+        const n = bytesRead[0];
+        if (n === 0) break;
+        total += n;
+        if (total > maxBytes) return null;
+        chunks.push(Buffer.from(chunk.subarray(0, n)));
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    };
+
+    const setDeleteDisposition = (handle) => SetFileInformationByHandle(
+      handle,
+      WIN_FILE_DISPOSITION_INFO,
+      new Uint8Array([1]),
+      1,
+    );
+
+    const openPinnedDir = (parentReal, dirPath, expectedName, { shareDelete = false, expectedIdentity = null } = {}) => {
+      const share = shareDelete ? WIN_SHARE_RWD : WIN_SHARE_RW;
+      const access = WIN_DELETE | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
+      const flags = WIN_FLAG_BACKUP_SEMANTICS | WIN_FLAG_OPEN_REPARSE_POINT;
+      const handle = CreateFileW(dirPath, access, share, null, WIN_OPEN_EXISTING, flags, null);
+      if (isInvalidHandle(handle)) {
+        const err = GetLastError();
+        return { ok: false, notFound: err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND };
+      }
+      const close = () => {
+        try { CloseHandle(handle); } catch { /* ignore */ }
+      };
+      const info = getHandleInfo(handle);
+      if (info === null
+        || (info.attrs & WIN_ATTR_REPARSE_POINT) !== 0
+        || (info.attrs & WIN_ATTR_DIRECTORY) === 0) {
+        close();
+        return { ok: false, notFound: false };
+      }
+      if (expectedIdentity !== null && !sameHandleIdentity(expectedIdentity, info)) {
+        close();
+        return { ok: false, notFound: false };
+      }
+      const finalPath = getFinalPath(handle);
+      const expectedDirPath = path.join(parentReal, expectedName);
+      if (finalPath === null || normalizeRealPath(finalPath) !== normalizeRealPath(expectedDirPath)) {
+        close();
+        return { ok: false, notFound: false };
+      }
+      return {
+        ok: true,
+        handle,
+        info,
+        finalPath,
+        expectedDirPath,
+        close,
+      };
+    };
+
+    const verifyPinnedDirAtPath = (pinnedDir) => {
+      const currentFinal = getFinalPath(pinnedDir.handle);
+      if (currentFinal === null) return false;
+      return normalizeRealPath(currentFinal) === normalizeRealPath(pinnedDir.expectedDirPath);
+    };
+
+    const inspectAndDeleteChildFile = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES, shareDelete = false, shouldDelete }) => {
+      if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false };
+      const childPath = path.join(pinnedDir.expectedDirPath, fileName);
+      const share = shareDelete ? WIN_SHARE_RWD : WIN_SHARE_RW;
+      const access = WIN_DELETE | WIN_FILE_READ_DATA | WIN_FILE_READ_ATTRIBUTES | WIN_SYNCHRONIZE;
+      const handle = CreateFileW(childPath, access, share, null, WIN_OPEN_EXISTING, WIN_FLAG_OPEN_REPARSE_POINT, null);
+      if (isInvalidHandle(handle)) {
+        const err = GetLastError();
+        return { ok: false, notFound: err === WIN_ERROR_FILE_NOT_FOUND || err === WIN_ERROR_PATH_NOT_FOUND, deleted: false };
+      }
+      try {
+        if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false };
+        const info = getHandleInfo(handle);
+        if (info === null
+          || (info.attrs & WIN_ATTR_REPARSE_POINT) !== 0
+          || (info.attrs & WIN_ATTR_DIRECTORY) !== 0) {
+          return { ok: false, notFound: false, deleted: false };
+        }
+        const finalPath = getFinalPath(handle);
+        const expectedFilePath = path.join(pinnedDir.finalPath, fileName);
+        if (finalPath === null || normalizeRealPath(finalPath) !== normalizeRealPath(expectedFilePath)) {
+          return { ok: false, notFound: false, deleted: false };
+        }
+        if (info.size > BigInt(maxBytes)) {
+          return { ok: false, notFound: false, deleted: false };
+        }
+        const text = readHandleUtf8(handle, maxBytes);
+        if (text === null) return { ok: false, notFound: false, deleted: false };
+        if (typeof shouldDelete === 'function' && shouldDelete({ text, info }) !== true) {
+          return { ok: true, notFound: false, deleted: false };
+        }
+        if (!verifyPinnedDirAtPath(pinnedDir)) return { ok: false, notFound: false, deleted: false };
+        const deleted = Boolean(setDeleteDisposition(handle));
+        return { ok: true, notFound: false, deleted };
+      } finally {
+        try { CloseHandle(handle); } catch { /* ignore */ }
+      }
+    };
+
+    const deletePinnedDir = (pinnedDir) => {
+      if (!verifyPinnedDirAtPath(pinnedDir)) return false;
+      return Boolean(setDeleteDisposition(pinnedDir.handle));
+    };
+
+    cachedHandleFs = { openPinnedDir, inspectAndDeleteChildFile, deletePinnedDir };
+    return cachedHandleFs;
+  }
+
+  if (process.platform === 'linux' || process.platform === 'darwin') {
+    const libName = process.platform === 'darwin' ? 'libSystem.B.dylib' : 'libc.so.6';
+    const libc = koffi.load(libName);
+    const cOpen = libc.func('int open(const char *path, int oflag)');
+    const cOpenAt = libc.func('int openat(int dirfd, const char *path, int oflag)');
+    const cUnlinkAt = libc.func('int unlinkat(int dirfd, const char *path, int flag)');
+    const AT_REMOVEDIR = process.platform === 'darwin' ? 0x80 : 0x200;
+    const O_DIR_NOFOLLOW = (fsConstants.O_RDONLY ?? 0)
+      | (fsConstants.O_DIRECTORY ?? 0)
+      | (fsConstants.O_NOFOLLOW ?? 0)
+      | (fsConstants.O_CLOEXEC ?? 0);
+    const O_FILE_NOFOLLOW = (fsConstants.O_RDONLY ?? 0)
+      | (fsConstants.O_NOFOLLOW ?? 0)
+      | (fsConstants.O_CLOEXEC ?? 0);
+    const ENOENT_ERRNO = Number(koffi.os?.errno?.ENOENT ?? 2);
+
+    const openPinnedDir = (parentReal, _dirPath, expectedName, { expectedIdentity = null } = {}) => {
+      const parentFd = cOpen(parentReal, (fsConstants.O_RDONLY ?? 0) | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_CLOEXEC ?? 0));
+      if (parentFd < 0) return { ok: false, notFound: koffi.errno() === ENOENT_ERRNO };
+      const dirFd = cOpenAt(parentFd, expectedName, O_DIR_NOFOLLOW);
+      if (dirFd < 0) {
+        const notFound = koffi.errno() === ENOENT_ERRNO;
+        try { closeSync(parentFd); } catch { /* ignore */ }
+        return { ok: false, notFound };
+      }
+      const close = () => {
+        try { closeSync(dirFd); } catch { /* ignore */ }
+        try { closeSync(parentFd); } catch { /* ignore */ }
+      };
+      let st;
+      try {
+        st = fstatSync(dirFd, { bigint: true });
+      } catch {
+        close();
+        return { ok: false, notFound: false };
+      }
+      if (!st.isDirectory()) {
+        close();
+        return { ok: false, notFound: false };
+      }
+      const info = { vol: st.dev, fileIndex: st.ino, mtimeMs: Number(st.mtimeMs), size: st.size };
+      if (expectedIdentity !== null && !sameHandleIdentity(expectedIdentity, info)) {
+        close();
+        return { ok: false, notFound: false };
+      }
+      return {
+        ok: true,
+        parentFd,
+        dirFd,
+        expectedName,
+        info,
+        finalPath: path.join(parentReal, expectedName),
+        expectedDirPath: path.join(parentReal, expectedName),
+        close,
+      };
+    };
+
+    const inspectAndDeleteChildFile = (pinnedDir, fileName, { maxBytes = MAX_LOCK_ENTRY_BYTES, shouldDelete }) => {
+      const childFd = cOpenAt(pinnedDir.dirFd, fileName, O_FILE_NOFOLLOW);
+      if (childFd < 0) {
+        return { ok: false, notFound: koffi.errno() === ENOENT_ERRNO, deleted: false };
+      }
+      try {
+        const st = fstatSync(childFd, { bigint: true });
+        if (!st.isFile() || st.size > BigInt(maxBytes)) {
+          return { ok: false, notFound: false, deleted: false };
+        }
+        const info = { vol: st.dev, fileIndex: st.ino, mtimeMs: Number(st.mtimeMs), size: st.size };
+        const buf = Buffer.alloc(Number(st.size));
+        let offset = 0;
+        while (offset < buf.length) {
+          const n = readSync(childFd, buf, offset, buf.length - offset, offset);
+          if (n <= 0) break;
+          offset += n;
+        }
+        const text = buf.subarray(0, offset).toString('utf8');
+        if (typeof shouldDelete === 'function' && shouldDelete({ text, info }) !== true) {
+          return { ok: true, notFound: false, deleted: false };
+        }
+      } catch {
+        return { ok: false, notFound: false, deleted: false };
+      } finally {
+        try { closeSync(childFd); } catch { /* ignore */ }
+      }
+      const deleted = cUnlinkAt(pinnedDir.dirFd, fileName, 0) === 0;
+      return { ok: true, notFound: false, deleted };
+    };
+
+    const deletePinnedDir = (pinnedDir) => {
+      const checkFd = cOpenAt(pinnedDir.parentFd, pinnedDir.expectedName, O_DIR_NOFOLLOW);
+      if (checkFd < 0) return false;
+      try {
+        const st = fstatSync(checkFd, { bigint: true });
+        if (!st.isDirectory() || !sameHandleIdentity(pinnedDir.info, { vol: st.dev, fileIndex: st.ino })) {
+          return false;
+        }
+      } catch {
+        return false;
+      } finally {
+        try { closeSync(checkFd); } catch { /* ignore */ }
+      }
+      return cUnlinkAt(pinnedDir.parentFd, pinnedDir.expectedName, AT_REMOVEDIR) === 0;
+    };
+
+    cachedHandleFs = { openPinnedDir, inspectAndDeleteChildFile, deletePinnedDir };
+    return cachedHandleFs;
+  }
+
+  cachedHandleFs = null;
+  return null;
 }
 
-function sameDirIdentity(before, after) {
-  if (!before || !after) return false;
-  if (before.dev !== after.dev) return false;
-  return before.ino === 0n || before.ino === after.ino;
+function captureDirIdentity(parentReal, dirPath, expectedName) {
+  const handleFs = loadHandleFs();
+  if (handleFs !== null) {
+    const opened = handleFs.openPinnedDir(parentReal, dirPath, expectedName, { shareDelete: true });
+    if (!opened.ok) return null;
+    const identity = { vol: opened.info.vol, fileIndex: opened.info.fileIndex };
+    opened.close();
+    return identity;
+  }
+  try {
+    const st = lstatSync(dirPath, { bigint: true });
+    if (st.isSymbolicLink() || !st.isDirectory()) return null;
+    return { vol: st.dev, fileIndex: st.ino };
+  } catch {
+    return null;
+  }
 }
 
 function tryEvictStaleLock(lockDir, aliveCheck) {
+  const handleFs = loadHandleFs();
+  if (handleFs === null) return false;
   let parentReal;
   try {
     parentReal = realpathNative(path.dirname(lockDir));
   } catch {
     return false;
   }
-  const checkedLock = isDirectNonLinkChildDir(parentReal, lockDir, path.basename(lockDir));
-  if (checkedLock === null) {
-    return !existsSync(lockDir);
-  }
-  let entries;
+  const lockDirName = path.basename(lockDir);
+  // 允许存活持有者并发释放，因此用 shareDelete:true；所有子项读删与目录删除均基于无跟随句柄与最终路径校验。
+  const opened = handleFs.openPinnedDir(parentReal, lockDir, lockDirName, { shareDelete: true });
+  if (!opened.ok) return opened.notFound;
   try {
-    entries = readdirSync(lockDir);
-  } catch (error) {
-    return error?.code === 'ENOENT';
-  }
-  if (entries.length === 0) {
+    let entries;
     try {
-      const age = Date.now() - Number(checkedLock.lstat.mtimeMs);
-      if (age <= UPDATE_LEASE_STALE_LOCK_MS) return false;
-      rmdirSync(lockDir);
-      return true;
+      entries = readdirSync(lockDir);
     } catch (error) {
       return error?.code === 'ENOENT';
     }
-  }
-  let evictedAny = false;
-  for (const entry of entries) {
-    const entryPath = path.join(lockDir, entry);
-    const checkedEntry = isDirectNonLinkChildFile(checkedLock.realPath, entryPath, entry);
-    if (checkedEntry === null) return false;
-    if (entry.startsWith(LOCK_OWNER_PREFIX) && entry.endsWith(LOCK_OWNER_SUFFIX)) {
-      let text;
-      try {
-        text = readFileSync(entryPath, 'utf8');
-      } catch (error) {
-        if (error?.code === 'ENOENT') continue;
-        return false;
-      }
-      let parsed = null;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = null;
-      }
-      const holderPid = parsed !== null && typeof parsed === 'object' ? validPid(parsed.pid) : null;
-      if (holderPid !== null) {
-        // 仅当持锁进程确认已退出（严格 false）才允许回收其锁文件；存活进程绝不因年龄被抢锁。
-        if (!isConfirmedDead(holderPid, aliveCheck)) return false;
-        try {
-          unlinkSync(entryPath);
-          evictedAny = true;
-        } catch (error) {
-          if (error?.code !== 'ENOENT') return false;
-        }
-      } else {
-        try {
-          const age = Date.now() - Number(checkedEntry.lstat.mtimeMs);
-          if (age <= UPDATE_LEASE_STALE_LOCK_MS) return false;
-          unlinkSync(entryPath);
-          evictedAny = true;
-        } catch (error) {
-          if (error?.code !== 'ENOENT') return false;
-        }
-      }
-    } else {
-      try {
-        const age = Date.now() - Number(checkedEntry.lstat.mtimeMs);
-        if (age <= UPDATE_LEASE_STALE_LOCK_MS) return false;
-        unlinkSync(entryPath);
-        evictedAny = true;
-      } catch (error) {
-        if (error?.code !== 'ENOENT') return false;
-      }
+    if (entries.length === 0) {
+      if (Date.now() - opened.info.mtimeMs <= UPDATE_LEASE_STALE_LOCK_MS) return false;
+      return handleFs.deletePinnedDir(opened);
     }
-  }
-  if (!evictedAny) return false;
-  try {
-    rmdirSync(lockDir);
-    return true;
-  } catch (error) {
-    return error?.code === 'ENOENT';
+    let evictedAny = false;
+    for (const entry of entries) {
+      let liveOwner = false;
+      const isOwnerFile = entry.startsWith(LOCK_OWNER_PREFIX) && entry.endsWith(LOCK_OWNER_SUFFIX);
+      const res = handleFs.inspectAndDeleteChildFile(opened, entry, {
+        maxBytes: MAX_LOCK_ENTRY_BYTES,
+        shareDelete: true,
+        shouldDelete: ({ text, info }) => {
+          if (isOwnerFile) {
+            let parsed = null;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              parsed = null;
+            }
+            const holderPid = parsed !== null && typeof parsed === 'object' ? validPid(parsed.pid) : null;
+            if (holderPid !== null) {
+              if (!isConfirmedDead(holderPid, aliveCheck)) {
+                liveOwner = true;
+                return false;
+              }
+              return true;
+            }
+          }
+          return Date.now() - info.mtimeMs > UPDATE_LEASE_STALE_LOCK_MS;
+        },
+      });
+      if (liveOwner) return false;
+      if (res.deleted) evictedAny = true;
+      else if (!res.notFound && !res.ok) return false;
+    }
+    if (!evictedAny) return false;
+    return handleFs.deletePinnedDir(opened);
+  } finally {
+    opened.close();
   }
 }
 
@@ -264,22 +541,76 @@ function isLockOwnedBy(lock) {
 
 function releaseLock(lock) {
   if (!lock) return;
+  const handleFs = loadHandleFs();
+  if (handleFs === null) return;
+  let parentReal;
   try {
-    const dirStat = statSync(lock.lockDir, { bigint: true });
-    if (lock.ino !== 0n && (dirStat.dev !== lock.dev || dirStat.ino !== lock.ino)) {
-      return;
-    }
+    parentReal = realpathNative(path.dirname(lock.lockDir));
   } catch {
     return;
   }
-  try { unlinkSync(lock.ownerFile); } catch { /* ignore */ }
-  // 非递归 rmdir：若目录已被继任者写入其 owner-<token>.json，则 ENOTEMPTY 失败，绝不误删继任者锁。
-  try { rmdirSync(lock.lockDir); } catch { /* ignore */ }
+  const opened = handleFs.openPinnedDir(parentReal, lock.lockDir, path.basename(lock.lockDir), {
+    shareDelete: true,
+    expectedIdentity: lock.identity,
+  });
+  if (!opened.ok) return;
+  try {
+    handleFs.inspectAndDeleteChildFile(opened, lock.ownerName, {
+      maxBytes: MAX_STAGE_OWNER_BYTES,
+      shareDelete: true,
+      shouldDelete: ({ text }) => {
+        try {
+          const parsed = JSON.parse(text);
+          return parsed !== null
+            && typeof parsed === 'object'
+            && parsed.lockToken === lock.lockToken
+            && parsed.pid === process.pid;
+        } catch {
+          return false;
+        }
+      },
+    });
+    handleFs.deletePinnedDir(opened);
+  } finally {
+    opened.close();
+  }
 }
 
-function cleanupStagedLockDir(stagedDir, stagedOwnerFile) {
-  try { unlinkSync(stagedOwnerFile); } catch { /* ignore */ }
-  try { rmdirSync(stagedDir); } catch { /* ignore */ }
+function cleanupStagedLockDir(lockParent, stagedDir, stagedDirName, ownerName, lockToken, expectedIdentity) {
+  const handleFs = loadHandleFs();
+  if (handleFs === null || expectedIdentity === null) return;
+  let parentReal;
+  try {
+    parentReal = realpathNative(lockParent);
+  } catch {
+    return;
+  }
+  const opened = handleFs.openPinnedDir(parentReal, stagedDir, stagedDirName, {
+    shareDelete: false,
+    expectedIdentity,
+  });
+  if (!opened.ok) return;
+  try {
+    handleFs.inspectAndDeleteChildFile(opened, ownerName, {
+      maxBytes: MAX_STAGE_OWNER_BYTES,
+      shareDelete: false,
+      shouldDelete: ({ text }) => {
+        if (text.trim() === '') return true;
+        try {
+          const parsed = JSON.parse(text);
+          return parsed !== null
+            && typeof parsed === 'object'
+            && parsed.lockToken === lockToken
+            && parsed.pid === process.pid;
+        } catch {
+          return true;
+        }
+      },
+    });
+    handleFs.deletePinnedDir(opened);
+  } finally {
+    opened.close();
+  }
 }
 
 function parseStageDirToken(entry, stagePrefix) {
@@ -291,38 +622,16 @@ function parseStageDirToken(entry, stagePrefix) {
   return { token, pid, expectedOwnerName: `${LOCK_OWNER_PREFIX}${token}${LOCK_OWNER_SUFFIX}` };
 }
 
-function isSafeSweepableStageOwnerFile(dirReal, ownerPath, expectedOwnerName, stageToken, aliveCheck) {
-  const checkedFile = isDirectNonLinkChildFile(dirReal, ownerPath, expectedOwnerName);
-  if (checkedFile === null) return false;
-  if (checkedFile.lstat.size > BigInt(MAX_STAGE_OWNER_BYTES)) return false;
-  let text;
-  try {
-    text = readFileSync(ownerPath, 'utf8');
-  } catch {
-    return false;
-  }
-  if (text.trim() === '') return true;
-  let parsed;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    // 仅允许已死进程写一半截断的小文件被清理；非对象/异常大文件已在上面拒绝。
-    return true;
-  }
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
-  const innerPid = validPid(parsed.pid);
-  if (innerPid !== null && !isConfirmedDead(innerPid, aliveCheck)) return false;
-  if (typeof parsed.lockToken === 'string' && parsed.lockToken !== stageToken) return false;
-  return true;
-}
-
 /**
  * 清理发布前异常退出遗留的过期私有 stage 目录：
- * - 先以 lstatSync 拒绝符号链接/Windows junction 与重解析点，并用 realpath 确认是 lockParent 直接子目录；
- * - 只接受精确匹配 stage-<pid>-<seq>-<uuid> 的目录，且目录内只能有 0 个或恰好 1 个同名 owner-<token>.json 普通文件；
- * - 绝不对任意目录条目全量 unlink，且通过原子 rename 隔离 + 二次 lstat/dev/ino/realpath 校验防护 stat→unlink 替换竞态。
+ * - 通过无跟随目录句柄（Windows FILE_FLAG_OPEN_REPARSE_POINT 且不共享 DELETE；POSIX O_DIRECTORY|O_NOFOLLOW）锁定目标，
+ *   并在句柄上直接核验非重解析点、最终路径为 lockParent 直接子目录与目录 mtime 年龄；
+ * - 只接受精确匹配 v4 UUID 的 stage-<pid>-<seq>-<uuid> 目录，且目录内只能有 0 个或恰好 1 个同名 owner-<token>.json 普通文件；
+ * - 子文件通过无跟随句柄读取并原句柄设删除位（或 POSIX unlinkat(dirfd)），无可变路径 unlink 与目录回迁。
  */
-function sweepStaleStagedLockDirs(lockParent, lockDirName, stagePrefix, aliveCheck, ownStagedDir) {
+function sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, ownStagedDir) {
+  const handleFs = loadHandleFs();
+  if (handleFs === null) return;
   let parentReal;
   let entries;
   try {
@@ -339,77 +648,43 @@ function sweepStaleStagedLockDirs(lockParent, lockDirName, stagePrefix, aliveChe
     const parsedStage = parseStageDirToken(entry, stagePrefix);
     if (parsedStage === null || !isConfirmedDead(parsedStage.pid, aliveCheck)) continue;
 
-    const checkedDir = isDirectNonLinkChildDir(parentReal, full, entry);
-    if (checkedDir === null) continue;
-    if (now - Number(checkedDir.lstat.mtimeMs) <= UPDATE_LEASE_STALE_LOCK_MS) continue;
-
-    let innerEntries;
+    const opened = handleFs.openPinnedDir(parentReal, full, entry, { shareDelete: false });
+    if (!opened.ok) continue;
     try {
-      innerEntries = readdirSync(full);
-    } catch {
-      continue;
-    }
-    if (innerEntries.length > 1) continue;
-    if (innerEntries.length === 1) {
-      if (innerEntries[0] !== parsedStage.expectedOwnerName) continue;
-      const innerPath = path.join(full, parsedStage.expectedOwnerName);
-      if (!isSafeSweepableStageOwnerFile(
-        checkedDir.realPath,
-        innerPath,
-        parsedStage.expectedOwnerName,
-        parsedStage.token,
-        aliveCheck,
-      )) {
+      if (now - opened.info.mtimeMs <= UPDATE_LEASE_STALE_LOCK_MS) continue;
+      let innerEntries;
+      try {
+        innerEntries = readdirSync(full);
+      } catch {
         continue;
       }
-    }
-
-    // 二次核验目录身份后再原子 rename 到不可预测隔离名，防 stat→unlink 目录替换竞态。
-    const preRenameCheck = isDirectNonLinkChildDir(parentReal, full, entry);
-    if (preRenameCheck === null || !sameDirIdentity(checkedDir.lstat, preRenameCheck.lstat)) continue;
-
-    const quarantineName = `.${lockDirName}.sweep-${createLeaseOwnerId()}`;
-    const quarantinePath = path.join(lockParent, quarantineName);
-    try {
-      renameSync(full, quarantinePath);
-    } catch {
-      continue;
-    }
-
-    const postRenameCheck = isDirectNonLinkChildDir(parentReal, quarantinePath, quarantineName);
-    if (postRenameCheck === null || !sameDirIdentity(checkedDir.lstat, postRenameCheck.lstat)) {
-      // 检测到替换竞态（如被换为 junction/其他目录）：绝不对其内部执行任何 unlink。
-      try { renameSync(quarantinePath, full); } catch { /* ignore */ }
-      continue;
-    }
-
-    let qEntries;
-    try {
-      qEntries = readdirSync(quarantinePath);
-    } catch {
-      continue;
-    }
-    if (qEntries.length > 1) continue;
-    if (qEntries.length === 1) {
-      if (qEntries[0] !== parsedStage.expectedOwnerName) continue;
-      const qInnerPath = path.join(quarantinePath, parsedStage.expectedOwnerName);
-      if (!isSafeSweepableStageOwnerFile(
-        postRenameCheck.realPath,
-        qInnerPath,
-        parsedStage.expectedOwnerName,
-        parsedStage.token,
-        aliveCheck,
-      )) {
-        continue;
+      if (innerEntries.length > 1) continue;
+      if (innerEntries.length === 1) {
+        if (innerEntries[0] !== parsedStage.expectedOwnerName) continue;
+        const delFile = handleFs.inspectAndDeleteChildFile(opened, parsedStage.expectedOwnerName, {
+          maxBytes: MAX_STAGE_OWNER_BYTES,
+          shareDelete: false,
+          shouldDelete: ({ text }) => {
+            if (text.trim() === '') return true;
+            let parsed;
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              return true;
+            }
+            if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+            const innerPid = validPid(parsed.pid);
+            if (innerPid !== null && !isConfirmedDead(innerPid, aliveCheck)) return false;
+            if (typeof parsed.lockToken === 'string' && parsed.lockToken !== parsedStage.token) return false;
+            return true;
+          },
+        });
+        if (!delFile.deleted && !delFile.notFound) continue;
       }
-      const preUnlinkDir = isDirectNonLinkChildDir(parentReal, quarantinePath, quarantineName);
-      if (preUnlinkDir === null || !sameDirIdentity(checkedDir.lstat, preUnlinkDir.lstat)) continue;
-      try { unlinkSync(qInnerPath); } catch { continue; }
+      handleFs.deletePinnedDir(opened);
+    } finally {
+      opened.close();
     }
-
-    const preRmdirDir = isDirectNonLinkChildDir(parentReal, quarantinePath, quarantineName);
-    if (preRmdirDir === null || !sameDirIdentity(checkedDir.lstat, preRmdirDir.lstat)) continue;
-    try { rmdirSync(quarantinePath); } catch { /* ignore */ }
   }
 }
 
@@ -421,13 +696,20 @@ function acquireLock(lockDir, options = {}) {
   const ownerName = `${LOCK_OWNER_PREFIX}${lockToken}${LOCK_OWNER_SUFFIX}`;
   const lockDirName = path.basename(lockDir);
   const stagePrefix = `.${lockDirName}.stage-`;
-  const stagedDir = path.join(lockParent, `${stagePrefix}${lockToken}`);
+  const stagedDirName = `${stagePrefix}${lockToken}`;
+  const stagedDir = path.join(lockParent, stagedDirName);
   const stagedOwnerFile = path.join(stagedDir, ownerName);
-  sweepStaleStagedLockDirs(lockParent, lockDirName, stagePrefix, aliveCheck, stagedDir);
+  sweepStaleStagedLockDirs(lockParent, stagePrefix, aliveCheck, stagedDir);
 
   // 先在私有暂存目录内完整落盘所有者标记，再原子 rename 发布到 lockDir：
   // 锁目录对外可见的瞬间已带存活所有者身份，消除 mkdir -> owner 落盘之间的空目录回收窗口。
   mkdirSync(stagedDir);
+  let stagedIdentity = null;
+  try {
+    stagedIdentity = captureDirIdentity(realpathNative(lockParent), stagedDir, stagedDirName);
+  } catch {
+    stagedIdentity = null;
+  }
   let published = false;
   try {
     const fd = openSync(stagedOwnerFile, 'w');
@@ -464,6 +746,7 @@ function acquireLock(lockDir, options = {}) {
         continue;
       }
       const lockStat = statSync(lockDir, { bigint: true });
+      const lockIdentity = stagedIdentity ?? captureDirIdentity(realpathNative(lockParent), lockDir, lockDirName);
       const lock = {
         lockDir,
         lockToken,
@@ -471,6 +754,7 @@ function acquireLock(lockDir, options = {}) {
         ownerFile: path.join(lockDir, ownerName),
         dev: lockStat.dev,
         ino: lockStat.ino,
+        identity: lockIdentity,
       };
       if (!isLockOwnedBy(lock)) {
         releaseLock(lock);
@@ -481,7 +765,9 @@ function acquireLock(lockDir, options = {}) {
       return lock;
     }
   } finally {
-    if (!published) cleanupStagedLockDir(stagedDir, stagedOwnerFile);
+    if (!published) {
+      cleanupStagedLockDir(lockParent, stagedDir, stagedDirName, ownerName, lockToken, stagedIdentity);
+    }
   }
 }
 

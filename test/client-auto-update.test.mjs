@@ -12,6 +12,7 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmdirSync,
   rmSync,
   symlinkSync,
@@ -3049,12 +3050,19 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   writeFileSync(extraOwner, JSON.stringify({ pid: deadApplyHolder.pid, lockToken: extraToken }), 'utf8');
   utimesSync(extraStageDir, oldTime, oldTime);
 
-  // P1 security guard 3: non-matching directory name / arbitrary owner filename must NOT be unlinked.
+  // P1 security guard 3: non-matching directory name / non-v4 UUID must NOT be swept.
   const oddStageDir = path.join(updateRoot, `.activity-lease.json.lock.stage-${deadApplyHolder.pid}-79-not-a-uuid`);
   mkdirSync(oddStageDir, { recursive: true });
   const oddFile = path.join(oddStageDir, 'anything.txt');
   writeFileSync(oddFile, 'keep-me', 'utf8');
   utimesSync(oddStageDir, oldTime, oldTime);
+
+  const nonV4Token = `${deadApplyHolder.pid}-79-55555555-5555-1555-8555-555555555555`;
+  const nonV4StageDir = path.join(updateRoot, `.activity-lease.json.lock.stage-${nonV4Token}`);
+  mkdirSync(nonV4StageDir, { recursive: true });
+  const nonV4Owner = path.join(nonV4StageDir, `owner-${nonV4Token}.json`);
+  writeFileSync(nonV4Owner, JSON.stringify({ pid: deadApplyHolder.pid, lockToken: nonV4Token }), 'utf8');
+  utimesSync(nonV4StageDir, oldTime, oldTime);
 
   // P1 security guard 4 (when OS permits file/dir symlinks): symlinked owner file inside a real dead stage dir
   // pointing outside must NOT be unlinked, and dir symlink must NOT be followed.
@@ -3084,13 +3092,52 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   assert.equal(existsSync(extraSentinel), true, 'extra sentinel file in stage dir must not be unlinked');
   assert.equal(existsSync(extraOwner), true, 'stage dir with extra files must be skipped completely');
   assert.equal(existsSync(oddFile), true, 'non-UUID stage dir must be skipped completely');
+  assert.equal(existsSync(nonV4Owner), true, 'non-v4 UUID stage dir must be skipped completely');
   if (fileSymlinkStageDir !== null) {
     assert.equal(existsSync(fileSymlinkVictim), true, 'file symlink target outside update dir must survive');
     assert.equal(lstatSync(path.join(fileSymlinkStageDir, `owner-${symToken}.json`)).isSymbolicLink(), true);
   }
 
-  // P1 security guard 5: stat -> unlink directory replacement race!
-  // Real dead stage dir passes initial lstat/readdir, then is swapped with a junction to victim right before quarantine rename.
+  // P1-1 race guard: swapping lockDir to a junction to outside victim right after readdirSync in tryEvictStaleLock
+  // must NEVER delete victim/secret.txt (handle-based final-path & dir-handle verification rejects it).
+  const evictWs = tempDir(t, 'update-evict-swap-');
+  const evictPaths = updateActivityPaths(path.join(evictWs, 'storage'));
+  const evictVictim = path.join(evictWs, 'evict-victim');
+  const evictSaved = path.join(evictWs, 'saved-lock');
+  mkdirSync(evictVictim, { recursive: true });
+  const evictVictimSecret = path.join(evictVictim, 'secret.txt');
+  writeFileSync(evictVictimSecret, 'keep-evict-victim', 'utf8');
+  utimesSync(evictVictimSecret, oldTime, oldTime);
+  mkdirSync(evictPaths.lockDir, { recursive: true });
+  const evictLockSecret = path.join(evictPaths.lockDir, 'secret.txt');
+  writeFileSync(evictLockSecret, 'stale-lock-entry', 'utf8');
+  utimesSync(evictLockSecret, oldTime, oldTime);
+  utimesSync(evictPaths.lockDir, oldTime, oldTime);
+
+  let evictSwapped = false;
+  assert.throws(
+    () => withPatchedFs((wrap) => {
+      wrap('readdirSync', (orig, dirPath, ...rest) => {
+        const res = orig(dirPath, ...rest);
+        if (!evictSwapped && path.resolve(String(dirPath)) === path.resolve(evictPaths.lockDir)) {
+          evictSwapped = true;
+          renameSync(evictPaths.lockDir, evictSaved);
+          symlinkSync(evictVictim, evictPaths.lockDir, process.platform === 'win32' ? 'junction' : 'dir');
+        }
+        return res;
+      });
+    }, () => acquireUpdateActivityLease(evictPaths, { state: 'applying', target })),
+    (error) => error?.code === 'update-lease-lock-busy',
+  );
+  assert.equal(evictSwapped, true, 'must inject lockDir junction swap during tryEvictStaleLock');
+  assert.equal(existsSync(evictVictimSecret), true, 'victim secret.txt must survive tryEvictStaleLock junction swap');
+  assert.equal(existsSync(path.join(evictSaved, 'secret.txt')), true);
+  try { unlinkSync(evictPaths.lockDir); } catch {
+    try { rmdirSync(evictPaths.lockDir); } catch { /* ignore */ }
+  }
+
+  // P1-2 race guard: attempting to swap stageDir to a junction right after readdirSync during sweepStaleStagedLockDirs
+  // is blocked on Windows by the pinned non-share-delete dir handle (and rejected by handle verification everywhere).
   const raceVictim = path.join(workspace, 'race-victim');
   mkdirSync(raceVictim, { recursive: true });
   const raceToken = `${deadApplyHolder.pid}-81-77777777-7777-4777-8777-777777777777`;
@@ -3108,17 +3155,21 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
   );
   utimesSync(raceStageDir, oldTime, oldTime);
 
-  let swappedToJunction = false;
+  let raceSwapAttempted = false;
+  let raceSwapBlockedCode = null;
   withPatchedFs((wrap) => {
-    wrap('renameSync', (orig, from, to) => {
-      if (!swappedToJunction
-        && path.resolve(String(from)) === path.resolve(raceStageDir)
-        && path.basename(String(to)).startsWith('.activity-lease.json.lock.sweep-')) {
-        swappedToJunction = true;
-        rmSync(raceStageDir, { recursive: true, force: true });
-        symlinkSync(raceVictim, raceStageDir, process.platform === 'win32' ? 'junction' : 'dir');
+    wrap('readdirSync', (orig, dirPath, ...rest) => {
+      const res = orig(dirPath, ...rest);
+      if (!raceSwapAttempted && path.resolve(String(dirPath)) === path.resolve(raceStageDir)) {
+        raceSwapAttempted = true;
+        try {
+          renameSync(raceStageDir, path.join(workspace, 'moved-race-stage'));
+          symlinkSync(raceVictim, raceStageDir, process.platform === 'win32' ? 'junction' : 'dir');
+        } catch (error) {
+          raceSwapBlockedCode = error?.code ?? 'blocked';
+        }
       }
-      return orig(from, to);
+      return res;
     });
   }, () => {
     const triggerRace = acquireUpdateActivityLease(paths, { state: 'applying', target });
@@ -3126,11 +3177,85 @@ test('update recovery crash-after-tx (P2-2) and stale stage sweep (P3): dead non
     assert.equal(releaseUpdateActivityLease(paths, { ownerId: triggerRace.ownerId }).released, true);
   });
 
-  assert.equal(swappedToJunction, true, 'must inject stat->unlink junction swap race');
-  assert.equal(existsSync(raceVictimSentinel), true, 'race victim sentinel must survive directory swap');
-  assert.equal(existsSync(raceVictimOwner), true, 'race victim matching owner file must survive directory swap');
+  assert.equal(raceSwapAttempted, true, 'must attempt stageDir swap during sweepStaleStagedLockDirs');
+  if (process.platform === 'win32') {
+    assert.ok(raceSwapBlockedCode !== null, 'Windows pinned dir handle without FILE_SHARE_DELETE must block stageDir swap');
+  }
+  assert.equal(existsSync(raceVictimSentinel), true, 'race victim sentinel must survive sweep swap attempt');
+  assert.equal(existsSync(raceVictimOwner), true, 'race victim matching owner file must survive sweep swap attempt');
+
+  // P2-2 race guard: cleanupStagedLockDir on failed acquireLock must NEVER follow a junction or mismatched dir identity.
+  const cleanWs = tempDir(t, 'update-cleanup-stage-swap-');
+  const cleanPaths = updateActivityPaths(path.join(cleanWs, 'storage'));
+  const cleanVictim = path.join(cleanWs, 'clean-victim');
+  mkdirSync(cleanVictim, { recursive: true });
+  const cleanVictimSentinel = path.join(cleanVictim, 'sentinel.txt');
+  writeFileSync(cleanVictimSentinel, 'keep-clean-victim', 'utf8');
+  let capturedVictimOwner = null;
+  let swappedOwnStage = false;
+  let ownStagePath = null;
+  assert.throws(
+    () => withPatchedFs((wrap) => {
+      wrap('renameSync', (orig, from, to) => {
+        if (!swappedOwnStage
+          && path.resolve(String(to)) === path.resolve(cleanPaths.lockDir)
+          && path.basename(String(from)).startsWith('.activity-lease.json.lock.stage-')) {
+          swappedOwnStage = true;
+          ownStagePath = String(from);
+          const token = path.basename(ownStagePath).slice('.activity-lease.json.lock.stage-'.length);
+          capturedVictimOwner = path.join(cleanVictim, `owner-${token}.json`);
+          writeFileSync(capturedVictimOwner, JSON.stringify({ pid: process.pid, lockToken: token }), 'utf8');
+          rmSync(ownStagePath, { recursive: true, force: true });
+          symlinkSync(cleanVictim, ownStagePath, process.platform === 'win32' ? 'junction' : 'dir');
+          const err = new Error('EIO: simulated publish failure');
+          err.code = 'EIO';
+          throw err;
+        }
+        return orig(from, to);
+      });
+    }, () => acquireUpdateActivityLease(cleanPaths, { state: 'applying', target })),
+    (error) => error?.code === 'EIO',
+  );
+  assert.equal(swappedOwnStage, true);
+  assert.equal(existsSync(cleanVictimSentinel), true, 'cleanupStagedLockDir must not touch victim sentinel');
+  assert.equal(existsSync(capturedVictimOwner), true, 'cleanupStagedLockDir must not delete victim owner file via junction');
+  assert.equal(lstatSync(ownStagePath).isSymbolicLink(), true, 'cleanupStagedLockDir must not unlink junction');
+
+  // P2-2b: replacing own stagedDir with a different real directory must also be rejected by directory identity check.
+  const cleanWs2 = tempDir(t, 'update-cleanup-stage-realdir-');
+  const cleanPaths2 = updateActivityPaths(path.join(cleanWs2, 'storage'));
+  let swappedRealDir = false;
+  let realSwapOwner = null;
+  assert.throws(
+    () => withPatchedFs((wrap) => {
+      wrap('renameSync', (orig, from, to) => {
+        if (!swappedRealDir
+          && path.resolve(String(to)) === path.resolve(cleanPaths2.lockDir)
+          && path.basename(String(from)).startsWith('.activity-lease.json.lock.stage-')) {
+          swappedRealDir = true;
+          const stageP = String(from);
+          const token = path.basename(stageP).slice('.activity-lease.json.lock.stage-'.length);
+          const replacement = path.join(cleanWs2, 'replacement-real-dir');
+          mkdirSync(replacement, { recursive: true });
+          realSwapOwner = path.join(stageP, `owner-${token}.json`);
+          writeFileSync(path.join(replacement, `owner-${token}.json`), JSON.stringify({ pid: process.pid, lockToken: token }), 'utf8');
+          rmSync(stageP, { recursive: true, force: true });
+          orig(replacement, stageP);
+          const err = new Error('EIO: simulated publish failure');
+          err.code = 'EIO';
+          throw err;
+        }
+        return orig(from, to);
+      });
+    }, () => acquireUpdateActivityLease(cleanPaths2, { state: 'applying', target })),
+    (error) => error?.code === 'EIO',
+  );
+  assert.equal(swappedRealDir, true);
+  assert.equal(existsSync(realSwapOwner), true, 'cleanupStagedLockDir must not delete owner file inside a replaced real directory');
+
   // Clean up test fixtures before tempDir teardown.
-  for (const linkPath of [junctionStagePath, raceStageDir]) {
+  for (const linkPath of [junctionStagePath, raceStageDir, ownStagePath]) {
+    if (!linkPath) continue;
     try { unlinkSync(linkPath); } catch {
       try { rmdirSync(linkPath); } catch { /* ignore */ }
     }
