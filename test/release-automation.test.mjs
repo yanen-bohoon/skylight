@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
   CHECKSUMS_NAME,
+  CONCURRENCY_SERIALIZATION_BOUNDARY,
   EXPECTED_MAIN_CI_JOBS,
   MANIFEST_NAME,
   MANIFEST_SIGNATURE_NAME,
@@ -20,11 +21,13 @@ import {
   assertNoConflictingRelease,
   assertRemoteTagTarget,
   assertTagOnMain,
+  buildAssetUploadUrl,
   buildReleaseManifest,
   buildReleaseNotes,
   createSignedReleaseArtifacts,
   createZipFromDirectory,
   formatUtcDate,
+  getReleaseById,
   nightlyChangeDecision,
   nightlyTag,
   nightlyVersion,
@@ -40,6 +43,7 @@ import {
   stageReleaseBundle,
   validateReleaseManifest,
   verifyMainCiGreen,
+  verifyPublishedRelease,
   verifyRelease,
 } from '../scripts/ci/release-automation.mjs';
 
@@ -150,18 +154,27 @@ function releaseFixture({
   draft = false,
   publishedAt = '2026-12-28T00:00:00Z',
   assets = [],
+  uploadUrl = undefined,
 }) {
-  return {
+  const record = {
     id,
     tag_name: tag,
-    target_commitish: targetCommitish,
     name,
     prerelease,
     draft,
     published_at: draft ? null : publishedAt,
     created_at: publishedAt,
-    assets: assets.map((asset) => (typeof asset === 'string' ? { name: asset } : { ...asset })),
+    assets: Array.isArray(assets)
+      ? assets.map((asset) => {
+        if (typeof asset === 'string') return { name: asset };
+        if (asset === null || typeof asset !== 'object') return asset;
+        return { ...asset };
+      })
+      : assets,
   };
+  if (targetCommitish !== undefined) record.target_commitish = targetCommitish;
+  if (uploadUrl !== undefined) record.upload_url = uploadUrl;
+  return record;
 }
 
 function makeGh({
@@ -228,14 +241,24 @@ function makeGh({
       const target = optionValue(args, '--target');
       if (!state.tagRefs.has(tag) && target) state.tagRefs.set(tag, { sha: target, type: 'commit' });
       const created = {
+        id: state.published.size + 1,
         tag_name: tag,
+        target_commitish: target ?? '',
         name: optionValue(args, '--title'),
         prerelease: args.includes('--prerelease'),
         draft: false,
         published_at: '2026-12-29T00:00:00Z',
         assets: args
           .filter((arg) => typeof arg === 'string' && path.isAbsolute(arg))
-          .map((arg) => ({ name: path.basename(arg) })),
+          .map((arg) => {
+            const bytes = readFileSync(arg);
+            return {
+              name: path.basename(arg),
+              state: 'uploaded',
+              size: bytes.length,
+              digest: `sha256:${sha256Hex(bytes)}`,
+            };
+          }),
       };
       state.published.set(tag, created);
       if (typeof mutateAfterReleaseCreate === 'function') {
@@ -1236,6 +1259,8 @@ function makeStatefulReleaseGh({
   tagRefs = {},
   runs = null,
   view = null,
+  onListReleases = null,
+  onGetReleaseById = null,
   onReleaseCreate = null,
   onReleaseUpload = null,
   onReleaseEdit = null,
@@ -1244,11 +1269,15 @@ function makeStatefulReleaseGh({
   const state = {
     releases: initialReleases.map((release) => ({
       ...release,
-      assets: (release.assets ?? []).map((asset) => ({ ...asset })),
+      assets: Array.isArray(release.assets)
+        ? release.assets.map((asset) => (asset !== null && typeof asset === 'object' ? { ...asset } : asset))
+        : release.assets,
     })),
     tagRefs: new Map(Object.entries(tagRefs).map(([tagName, ref]) => [tagName, { ...ref }])),
     recorded: [],
     uploadedBytes: new Map(),
+    listCalls: 0,
+    getByIdCalls: 0,
     createCalls: 0,
     uploadCalls: 0,
     editCalls: 0,
@@ -1258,11 +1287,28 @@ function makeStatefulReleaseGh({
     const index = args.indexOf(flag);
     return index === -1 ? null : args[index + 1];
   };
-  const boolOption = (args, prefix, fallback) => {
-    const match = args.find((arg) => arg === prefix || arg.startsWith(`${prefix}=`));
-    if (!match) return fallback;
-    if (match === prefix) return true;
-    return match.slice(prefix.length + 1) === 'true';
+  const apiFields = (args) => {
+    const fields = {};
+    for (let index = 0; index < args.length; index += 1) {
+      if (args[index] === '-f' || args[index] === '-F') {
+        const pair = String(args[index + 1] ?? '');
+        const eq = pair.indexOf('=');
+        if (eq !== -1) {
+          const key = pair.slice(0, eq);
+          const rawVal = pair.slice(eq + 1);
+          if (args[index] === '-F') {
+            if (rawVal === 'true') fields[key] = true;
+            else if (rawVal === 'false') fields[key] = false;
+            else if (rawVal === 'null') fields[key] = null;
+            else fields[key] = rawVal;
+          } else {
+            fields[key] = rawVal;
+          }
+        }
+        index += 1;
+      }
+    }
+    return fields;
   };
   const recordAsset = (release, filePath, overrides = {}) => {
     const name = path.basename(filePath);
@@ -1284,8 +1330,34 @@ function makeStatefulReleaseGh({
   const runGh = (args) => {
     state.recorded.push(args);
     if (args[0] === 'api') {
+      const method = optionValue(args, '--method') ?? 'GET';
+      const uploadTarget = args.find((arg) => typeof arg === 'string' && arg.startsWith('https://'));
+      if (method === 'POST' && uploadTarget) {
+        state.uploadCalls += 1;
+        const parsedUrl = new URL(uploadTarget);
+        const match = /^\/repos\/[^/]+\/[^/]+\/releases\/(\d+)\/assets$/.exec(parsedUrl.pathname);
+        if (!match) throw new Error(`unexpected upload url: ${uploadTarget}`);
+        const releaseId = Number(match[1]);
+        const assetName = parsedUrl.searchParams.get('name');
+        const inputPath = optionValue(args, '--input');
+        const release = state.releases.find((item) => item.id === releaseId);
+        if (!release) throw new Error(`release id not found for upload: ${releaseId}`);
+        if (typeof onReleaseUpload === 'function') {
+          const handled = onReleaseUpload({
+            state, release, releaseId, assetName, files: [inputPath], tag: release.tag_name, recordAsset, call: state.uploadCalls,
+          });
+          if (handled === true) return JSON.stringify({});
+        }
+        const createdAsset = recordAsset(release, inputPath, { name: assetName });
+        return JSON.stringify(createdAsset);
+      }
+
       const endpoint = args.find((arg) => typeof arg === 'string' && arg.startsWith('repos/')) ?? '';
       if (endpoint.includes('/releases?per_page=')) {
+        state.listCalls += 1;
+        if (typeof onListReleases === 'function') {
+          onListReleases({ state, call: state.listCalls });
+        }
         return JSON.stringify([state.releases]);
       }
       if (endpoint.includes('/git/matching-refs/tags/')) {
@@ -1308,7 +1380,44 @@ function makeStatefulReleaseGh({
         if (!published) throw new Error(`published release not found: ${tag}`);
         return JSON.stringify(published);
       }
-      throw new Error(`unexpected gh api endpoint: ${endpoint}`);
+      const byIdMatch = /\/releases\/(\d+)$/.exec(endpoint);
+      if (byIdMatch) {
+        const releaseId = Number(byIdMatch[1]);
+        if (method === 'GET') {
+          state.getByIdCalls += 1;
+          if (typeof onGetReleaseById === 'function') {
+            const override = onGetReleaseById({ state, releaseId, call: state.getByIdCalls });
+            if (override !== undefined) return JSON.stringify(override);
+          }
+          const release = state.releases.find((item) => item.id === releaseId);
+          if (!release) throw new Error(`release id not found: ${releaseId}`);
+          return JSON.stringify(release);
+        }
+        if (method === 'PATCH') {
+          state.editCalls += 1;
+          const release = state.releases.find((item) => item.id === releaseId);
+          if (!release) throw new Error(`release id not found for patch: ${releaseId}`);
+          const fields = apiFields(args);
+          if (typeof onReleaseEdit === 'function') {
+            const handled = onReleaseEdit({
+              state, release, releaseId, tag: release.tag_name, target: fields.target_commitish, fields, args, call: state.editCalls,
+            });
+            if (handled === true) return JSON.stringify(release);
+          }
+          if (fields.tag_name !== undefined) release.tag_name = fields.tag_name;
+          if (fields.target_commitish !== undefined) release.target_commitish = fields.target_commitish;
+          if (fields.name !== undefined) release.name = fields.name;
+          if (fields.prerelease !== undefined) release.prerelease = fields.prerelease;
+          const nextDraft = fields.draft !== undefined ? fields.draft : release.draft;
+          if (!nextDraft && !state.tagRefs.has(release.tag_name) && release.target_commitish) {
+            state.tagRefs.set(release.tag_name, { sha: release.target_commitish, type: 'commit' });
+          }
+          release.draft = nextDraft;
+          if (!nextDraft) release.published_at = '2026-12-29T00:05:00Z';
+          return JSON.stringify(release);
+        }
+      }
+      throw new Error(`unexpected gh api call (${method}): ${endpoint || uploadTarget || args.join(' ')}`);
     }
     if (args[0] === 'run' && args[1] === 'list') {
       return JSON.stringify(runs ?? [runFixture()]);
@@ -1328,10 +1437,12 @@ function makeStatefulReleaseGh({
         throw new Error(`tag not found: ${tag}`);
       }
       const files = args.filter((arg) => typeof arg === 'string' && path.isAbsolute(arg));
+      const releaseId = state.releases.length + 1;
       const release = {
-        id: state.releases.length + 1,
+        id: releaseId,
         tag_name: tag,
         target_commitish: target,
+        upload_url: `https://uploads.github.com/repos/${REPO}/releases/${releaseId}/assets{?name,label}`,
         name: optionValue(args, '--title') ?? tag,
         prerelease: args.includes('--prerelease'),
         draft: true,
@@ -1350,46 +1461,8 @@ function makeStatefulReleaseGh({
       release.published_at = '2026-12-29T00:00:00Z';
       return '';
     }
-    if (args[0] === 'release' && args[1] === 'upload') {
-      state.uploadCalls += 1;
-      const tag = args[2];
-      if (args.some((arg) => arg.includes('clobber'))) {
-        throw new Error('upload must never clobber existing assets');
-      }
-      const release = state.releases.find((item) => item.tag_name === tag);
-      if (!release) throw new Error(`release not found for upload: ${tag}`);
-      const files = args.filter((arg) => typeof arg === 'string' && path.isAbsolute(arg));
-      if (typeof onReleaseUpload === 'function') {
-        const handled = onReleaseUpload({ state, release, files, tag, recordAsset, call: state.uploadCalls });
-        if (handled === true) return '';
-      }
-      for (const file of files) recordAsset(release, file);
-      return '';
-    }
-    if (args[0] === 'release' && args[1] === 'edit') {
-      state.editCalls += 1;
-      const tag = args[2];
-      const release = state.releases.find((item) => item.tag_name === tag);
-      if (!release) throw new Error(`release not found for edit: ${tag}`);
-      const target = optionValue(args, '--target');
-      if (args.includes('--verify-tag') && !state.tagRefs.has(tag)) {
-        throw new Error(`tag not found for edit --verify-tag: ${tag}`);
-      }
-      if (typeof onReleaseEdit === 'function') {
-        const handled = onReleaseEdit({ state, release, tag, target, args, call: state.editCalls });
-        if (handled === true) return '';
-      }
-      if (target) release.target_commitish = target;
-      const title = optionValue(args, '--title');
-      if (title !== null) release.name = title;
-      release.prerelease = boolOption(args, '--prerelease', release.prerelease);
-      const nextDraft = boolOption(args, '--draft', release.draft);
-      if (!nextDraft && !state.tagRefs.has(tag) && release.target_commitish) {
-        state.tagRefs.set(tag, { sha: release.target_commitish, type: 'commit' });
-      }
-      release.draft = nextDraft;
-      if (!nextDraft) release.published_at = '2026-12-29T00:05:00Z';
-      return '';
+    if (args[0] === 'release' && (args[1] === 'upload' || args[1] === 'edit')) {
+      throw new Error(`recovery must write by release ID via gh api, not tag-based gh release ${args[1]}`);
     }
     throw new Error(`unexpected gh args: ${args.join(' ')}`);
   };
@@ -1484,10 +1557,12 @@ test('发布中断后重跑（stable）：草稿部分上传有界恢复、二�
   });
   assert.equal(recovered.ok, true);
   assert.equal(recovered.recovery.mode, 'resume_draft');
+  assert.equal(recovered.recovery.releaseId, 1);
   assert.equal(recovered.recovery.reusedAssets.length, 2);
   assert.equal(recovered.recovery.uploadedAssets.length, 2);
+  assert.equal(recovered.recovery.serializationBoundary.remoteAtomicCasSupported, false);
   assert.equal(gh.state.createCalls, 1);
-  assert.equal(gh.state.uploadCalls, 2);
+  assert.equal(gh.state.uploadCalls, 3);
   assert.equal(gh.state.editCalls, 1);
   assert.equal(gh.state.releases[0].draft, false);
   assert.deepEqual(recovered.readback.assets, [...allowedPublicAssets(VERSION)].sort());
@@ -1781,13 +1856,14 @@ test('发布中断后拒绝不安全恢复：已公开残缺、损坏/篡改/不
   });
   assert.equal(emptyDraftResult.ok, true);
   assert.equal(emptyDraftResult.recovery.mode, 'resume_draft');
+  assert.equal(emptyDraftResult.recovery.releaseId, 1);
   assert.deepEqual(emptyDraftResult.recovery.reusedAssets, []);
   assert.equal(emptyDraftResult.recovery.uploadedAssets.length, 4);
   assert.equal(emptyDraftGh.state.createCalls, 0);
-  assert.equal(emptyDraftGh.state.uploadCalls, 1);
+  assert.equal(emptyDraftGh.state.uploadCalls, 4);
   assert.equal(emptyDraftGh.state.editCalls, 1);
 
-  // 恢复补传期间远端标签被改指 -> 转正前复验拦截，edit 不得执行，草稿不得转正
+  // 恢复补传期间远端标签被改指 -> 后续补传/转正前复验拦截，edit 不得执行，草稿不得转正
   const tagMovedDuringRecoveryGh = makeStatefulReleaseGh({
     initialReleases: [releaseFixture({
       tag: 'v0.5.0',
@@ -1814,8 +1890,10 @@ test('发布中断后拒绝不安全恢复：已公开残缺、损坏/篡改/不
       publicKey: keys.publicKey,
       runGh: tagMovedDuringRecoveryGh.runGh,
     }),
-    (error) => error.code === 'TAG_TARGET_MISMATCH' && error.details.phase === 'publish-preflight',
+    (error) => error.code === 'TAG_TARGET_MISMATCH'
+      && (error.details.phase === 'recovery-before-upload' || error.details.phase === 'recovery-before-publish'),
   );
+  assert.equal(tagMovedDuringRecoveryGh.state.uploadCalls, 1);
   assert.equal(tagMovedDuringRecoveryGh.state.editCalls, 0);
   assert.equal(tagMovedDuringRecoveryGh.state.releases[0].draft, true);
 });
@@ -1971,4 +2049,650 @@ test('nightly 中断恢复与残缺防护：同 SHA 孤立标签/草稿可恢复
   });
   assert.equal(freshPlan.mode, 'create');
   assert.deepEqual(freshPlan.missingAssets, [...allowedPublicAssets(VERSION)]);
+});
+
+test('P1 回归：恢复期间草稿被公开改标题或被替换为另一 ID 时按 ID 锁拦截且后续零写（stable/nightly）', (t) => {
+  const keys = generateSigningKeys();
+  const stableBundle = makeBundle(t);
+  const nightlyBundle = makeBundle(t, {
+    channel: 'nightly',
+    version: NIGHTLY_VERSION,
+    packageVersion: VERSION,
+    sourceSha: SHA,
+    tag: NIGHTLY_TAG,
+    releaseName: `Skylight Nightly ${NIGHTLY_VERSION}`,
+    prerelease: true,
+  });
+
+  const channelConfigs = [
+    {
+      label: 'stable',
+      bundle: stableBundle,
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    },
+    {
+      label: 'nightly',
+      bundle: nightlyBundle,
+      tagRefs: {},
+    },
+  ];
+
+  for (const cfg of channelConfigs) {
+    const zipName = cfg.bundle.metadata.packageAsset.name;
+    const zipBytes = readFileSync(path.join(cfg.bundle.bundleDir, zipName));
+    const validZipAsset = {
+      name: zipName,
+      state: 'uploaded',
+      size: zipBytes.length,
+      digest: `sha256:${cfg.bundle.metadata.packageAsset.sha256}`,
+    };
+
+    // 1) 首次 listReleases 返回草稿 ID=1 后，草稿被转为公开并改标题 -> 后续零写，已公开对象不被改回
+    const publishedMutatedGh = makeStatefulReleaseGh({
+      initialReleases: [releaseFixture({
+        id: 1,
+        tag: cfg.bundle.metadata.tag,
+        name: cfg.bundle.metadata.releaseName,
+        targetCommitish: SHA,
+        draft: true,
+        prerelease: cfg.bundle.metadata.prerelease,
+        assets: [validZipAsset],
+      })],
+      tagRefs: cfg.tagRefs,
+      onListReleases: ({ state, call }) => {
+        if (call === 2) {
+          state.releases[0].draft = false;
+          state.releases[0].name = 'Manually Published Title';
+        }
+      },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: cfg.bundle.metadata,
+        bundleDir: cfg.bundle.bundleDir,
+        outDir: path.join(tempDir(t, `p1-pub-${cfg.label}-`), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: publishedMutatedGh.runGh,
+      }),
+      (error) => error.code === 'RELEASE_ALREADY_EXISTS',
+      `${cfg.label}: 草稿转为公开并改标题后必须拒绝`,
+    );
+    assert.equal(publishedMutatedGh.state.uploadCalls, 0);
+    assert.equal(publishedMutatedGh.state.editCalls, 0);
+    assert.equal(publishedMutatedGh.state.releases[0].draft, false);
+    assert.equal(publishedMutatedGh.state.releases[0].name, 'Manually Published Title');
+    assert.equal(publishedMutatedGh.state.releases[0].assets.length, 1);
+
+    // 2) 首次 listReleases 返回草稿 ID=1 后，被替换为同标签公开 Release ID=42 -> 后续零写，ID=42 不受影响
+    const replacedPublishedGh = makeStatefulReleaseGh({
+      initialReleases: [releaseFixture({
+        id: 1,
+        tag: cfg.bundle.metadata.tag,
+        name: cfg.bundle.metadata.releaseName,
+        targetCommitish: SHA,
+        draft: true,
+        prerelease: cfg.bundle.metadata.prerelease,
+        assets: [validZipAsset],
+      })],
+      tagRefs: cfg.tagRefs,
+      onListReleases: ({ state, call }) => {
+        if (call === 2) {
+          state.releases = [releaseFixture({
+            id: 42,
+            tag: cfg.bundle.metadata.tag,
+            name: cfg.bundle.metadata.releaseName,
+            targetCommitish: SHA,
+            draft: false,
+            prerelease: cfg.bundle.metadata.prerelease,
+            assets: [validZipAsset],
+          })];
+        }
+      },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: cfg.bundle.metadata,
+        bundleDir: cfg.bundle.bundleDir,
+        outDir: path.join(tempDir(t, `p1-rep-pub-${cfg.label}-`), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: replacedPublishedGh.runGh,
+      }),
+      (error) => error.code === 'INCOMPLETE_PUBLISHED_RELEASE' || error.code === 'RELEASE_ALREADY_EXISTS',
+      `${cfg.label}: 同标签替换为公开 ID=42 必须拒绝`,
+    );
+    assert.equal(replacedPublishedGh.state.uploadCalls, 0);
+    assert.equal(replacedPublishedGh.state.editCalls, 0);
+    assert.equal(replacedPublishedGh.state.releases[0].id, 42);
+    assert.equal(replacedPublishedGh.state.releases[0].assets.length, 1);
+
+    // 3) 首次 listReleases 返回草稿 ID=1 后，被替换为同标签新草稿 ID=42 -> 按 ID 锁拒绝，零写
+    const replacedDraftGh = makeStatefulReleaseGh({
+      initialReleases: [releaseFixture({
+        id: 1,
+        tag: cfg.bundle.metadata.tag,
+        name: cfg.bundle.metadata.releaseName,
+        targetCommitish: SHA,
+        draft: true,
+        prerelease: cfg.bundle.metadata.prerelease,
+        assets: [validZipAsset],
+      })],
+      tagRefs: cfg.tagRefs,
+      onListReleases: ({ state, call }) => {
+        if (call === 2) {
+          state.releases = [releaseFixture({
+            id: 42,
+            tag: cfg.bundle.metadata.tag,
+            name: cfg.bundle.metadata.releaseName,
+            targetCommitish: SHA,
+            draft: true,
+            prerelease: cfg.bundle.metadata.prerelease,
+            assets: [validZipAsset],
+          })];
+        }
+      },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: cfg.bundle.metadata,
+        bundleDir: cfg.bundle.bundleDir,
+        outDir: path.join(tempDir(t, `p1-rep-draft-${cfg.label}-`), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: replacedDraftGh.runGh,
+      }),
+      (error) => error.code === 'RELEASE_RECOVERY_REJECTED' && error.details.expectedReleaseId === 1,
+      `${cfg.label}: 草稿 ID 被替换后必须拒绝`,
+    );
+    assert.equal(replacedDraftGh.state.uploadCalls, 0);
+    assert.equal(replacedDraftGh.state.editCalls, 0);
+
+    // 4) 补传 1 件附件后、下一件补传前草稿被转为公开 -> 后续补传与转正均为零写
+    const midUploadPublishedGh = makeStatefulReleaseGh({
+      initialReleases: [releaseFixture({
+        id: 1,
+        tag: cfg.bundle.metadata.tag,
+        name: cfg.bundle.metadata.releaseName,
+        targetCommitish: SHA,
+        draft: true,
+        prerelease: cfg.bundle.metadata.prerelease,
+        assets: [validZipAsset],
+      })],
+      tagRefs: cfg.tagRefs,
+      onReleaseUpload: ({ state, release, files, assetName, recordAsset, call }) => {
+        recordAsset(release, files[0], { name: assetName });
+        if (call === 1) {
+          release.draft = false;
+          release.name = 'Published Mid Upload';
+        }
+        return true;
+      },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: cfg.bundle.metadata,
+        bundleDir: cfg.bundle.bundleDir,
+        outDir: path.join(tempDir(t, `p1-mid-upload-${cfg.label}-`), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: midUploadPublishedGh.runGh,
+      }),
+      (error) => error.code === 'RELEASE_ALREADY_EXISTS',
+      `${cfg.label}: 补传间隙草稿被公开后后续补传与转正必须中止`,
+    );
+    assert.equal(midUploadPublishedGh.state.uploadCalls, 1);
+    assert.equal(midUploadPublishedGh.state.editCalls, 0);
+    assert.equal(midUploadPublishedGh.state.releases[0].name, 'Published Mid Upload');
+    assert.equal(midUploadPublishedGh.state.releases[0].assets.length, 2);
+  }
+
+  assert.equal(CONCURRENCY_SERIALIZATION_BOUNDARY.remoteAtomicCasSupported, false);
+  assert.throws(
+    () => buildAssetUploadUrl({
+      repo: REPO,
+      releaseId: 1,
+      uploadUrl: `https://uploads.github.com/repos/${REPO}/releases/42/assets{?name,label}`,
+      assetName: CHECKSUMS_NAME,
+    }),
+    (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+  );
+  assert.throws(
+    () => getReleaseById({
+      repo: REPO,
+      releaseId: 999,
+      runGh: makeStatefulReleaseGh({ initialReleases: [] }).runGh,
+    }),
+    (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+  );
+});
+
+test('P1 回归：补传路径与 4 件免上传路径转正前均按 ID 严检 4 件附件，异常保留草稿且 edit=0，并保留发布后回读', (t) => {
+  const keys = generateSigningKeys();
+  const bundle = makeBundle(t);
+  const preSignedDir = path.join(tempDir(t, 'p1-presigned-'), 'assets');
+  createSignedReleaseArtifacts({
+    metadata: bundle.metadata,
+    bundleDir: bundle.bundleDir,
+    outDir: preSignedDir,
+    signingKey: keys.signingKey,
+    publicKey: keys.publicKey,
+  });
+  const makeAssetRecords = () => allowedPublicAssets(VERSION).map((name) => {
+    const bytes = readFileSync(path.join(preSignedDir, name));
+    return {
+      name,
+      state: 'uploaded',
+      size: bytes.length,
+      digest: `sha256:${sha256Hex(bytes)}`,
+    };
+  });
+
+  const anomalies = [
+    {
+      label: '删除签名文件',
+      mutate: (release) => {
+        release.assets = release.assets.filter((asset) => asset.name !== MANIFEST_SIGNATURE_NAME);
+      },
+    },
+    {
+      label: '删除 ZIP 主包',
+      mutate: (release) => {
+        release.assets = release.assets.filter((asset) => asset.name !== packageAssetName(VERSION));
+      },
+    },
+    {
+      label: '插入非白名单额外文件',
+      mutate: (release) => {
+        release.assets.push({ name: 'evil.exe', state: 'uploaded', size: 16, digest: `sha256:${'e'.repeat(64)}` });
+      },
+    },
+    {
+      label: '篡改清单摘要',
+      mutate: (release) => {
+        const target = release.assets.find((asset) => asset.name === MANIFEST_NAME);
+        target.digest = `sha256:${'f'.repeat(64)}`;
+      },
+    },
+    {
+      label: '上传状态退化为 starter',
+      mutate: (release) => {
+        const target = release.assets.find((asset) => asset.name === CHECKSUMS_NAME);
+        target.state = 'starter';
+      },
+    },
+    {
+      label: '附件大小异常',
+      mutate: (release) => {
+        const target = release.assets.find((asset) => asset.name === MANIFEST_NAME);
+        target.size += 1;
+      },
+    },
+  ];
+
+  // 路径 A：补传 3 件后，在转正前发生附件异常 -> 按 ID 拦截，保留草稿，edit=0
+  for (const anomaly of anomalies) {
+    const zipOnly = makeAssetRecords().filter((asset) => asset.name === packageAssetName(VERSION));
+    const gh = makeStatefulReleaseGh({
+      initialReleases: [releaseFixture({
+        id: 7,
+        tag: 'v0.5.0',
+        name: `Skylight ${VERSION}`,
+        targetCommitish: SHA,
+        draft: true,
+        prerelease: false,
+        assets: zipOnly,
+      })],
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+      onReleaseUpload: ({ release, files, assetName, recordAsset, call }) => {
+        recordAsset(release, files[0], { name: assetName });
+        if (call === 3) anomaly.mutate(release);
+        return true;
+      },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: bundle.metadata,
+        bundleDir: bundle.bundleDir,
+        outDir: path.join(tempDir(t, 'p1-upload-prepub-'), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: gh.runGh,
+      }),
+      (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+      `补传路径(${anomaly.label}): 转正前必须拦截`,
+    );
+    assert.equal(gh.state.editCalls, 0, `补传路径(${anomaly.label}): 不得先转正再报错`);
+    assert.equal(gh.state.releases[0].draft, true, `补传路径(${anomaly.label}): 必须保留草稿`);
+  }
+
+  // 路径 B：4 件齐全免上传路径，在转正前复读前发生异常 -> 按 ID 拦截，upload=0, edit=0, 保留草稿
+  for (const anomaly of anomalies) {
+    const gh = makeStatefulReleaseGh({
+      initialReleases: [releaseFixture({
+        id: 8,
+        tag: 'v0.5.0',
+        name: `Skylight ${VERSION}`,
+        targetCommitish: SHA,
+        draft: true,
+        prerelease: false,
+        assets: makeAssetRecords(),
+      })],
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+      onGetReleaseById: ({ state, call }) => {
+        if (call === 2) anomaly.mutate(state.releases[0]);
+        return undefined;
+      },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: bundle.metadata,
+        bundleDir: bundle.bundleDir,
+        outDir: path.join(tempDir(t, 'p1-skipupload-prepub-'), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: gh.runGh,
+      }),
+      (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+      `免上传路径(${anomaly.label}): 转正前必须拦截`,
+    );
+    assert.equal(gh.state.uploadCalls, 0);
+    assert.equal(gh.state.editCalls, 0, `免上传路径(${anomaly.label}): 不得先转正再报错`);
+    assert.equal(gh.state.releases[0].draft, true);
+  }
+
+  // 保留发布后回读：转正后若远端回读被篡改，仍报 POST_PUBLISH_READBACK_MISMATCH
+  const postDriftGh = makeStatefulReleaseGh({
+    initialReleases: [releaseFixture({
+      id: 9,
+      tag: 'v0.5.0',
+      name: `Skylight ${VERSION}`,
+      targetCommitish: SHA,
+      draft: true,
+      prerelease: false,
+      assets: makeAssetRecords(),
+    })],
+    tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    onReadback: ({ state }) => ({
+      ...state.releases[0],
+      assets: [
+        ...state.releases[0].assets.slice(0, 3),
+        { ...state.releases[0].assets[3], digest: `sha256:${'a'.repeat(64)}` },
+      ],
+    }),
+  });
+  assert.throws(
+    () => publishRelease({
+      metadata: bundle.metadata,
+      bundleDir: bundle.bundleDir,
+      outDir: path.join(tempDir(t, 'p1-post-readback-'), 'assets'),
+      repo: REPO,
+      signingKey: keys.signingKey,
+      publicKey: keys.publicKey,
+      runGh: postDriftGh.runGh,
+    }),
+    (error) => error.code === 'POST_PUBLISH_READBACK_MISMATCH',
+  );
+  assert.equal(postDriftGh.state.editCalls, 1);
+  assert.equal(postDriftGh.state.readbackCalls, 1);
+});
+
+test('P2 回归：证据缺失或字段类型错误必须明确拒绝（target_commitish、id、state、digest、size 及回读校验）', (t) => {
+  const keys = generateSigningKeys();
+  const stableBundle = makeBundle(t);
+  const nightlyBundle = makeBundle(t, {
+    channel: 'nightly',
+    version: NIGHTLY_VERSION,
+    packageVersion: VERSION,
+    sourceSha: SHA,
+    tag: NIGHTLY_TAG,
+    releaseName: `Skylight Nightly ${NIGHTLY_VERSION}`,
+    prerelease: true,
+  });
+  const stableZipSize = readFileSync(path.join(stableBundle.bundleDir, packageAssetName(VERSION))).length;
+  const validZip = {
+    name: packageAssetName(VERSION),
+    state: 'uploaded',
+    size: stableZipSize,
+    digest: `sha256:${stableBundle.metadata.packageAsset.sha256}`,
+  };
+
+  // 1) 缺 target_commitish 或类型错误的空草稿：stable 与无远端标签的 nightly 均必须明确拒绝
+  for (const badTarget of [undefined, '', null, 123, {}]) {
+    for (const cfg of [
+      { label: 'stable', bundle: stableBundle, tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } } },
+      { label: 'nightly(无远端标签)', bundle: nightlyBundle, tagRefs: {} },
+    ]) {
+      const gh = makeStatefulReleaseGh({
+        initialReleases: [releaseFixture({
+          id: 11,
+          tag: cfg.bundle.metadata.tag,
+          name: cfg.bundle.metadata.releaseName,
+          targetCommitish: badTarget,
+          draft: true,
+          prerelease: cfg.bundle.metadata.prerelease,
+          assets: [],
+        })],
+        tagRefs: cfg.tagRefs,
+      });
+      assert.throws(
+        () => publishRelease({
+          metadata: cfg.bundle.metadata,
+          bundleDir: cfg.bundle.bundleDir,
+          outDir: path.join(tempDir(t, 'p2-bad-target-'), 'assets'),
+          repo: REPO,
+          signingKey: keys.signingKey,
+          publicKey: keys.publicKey,
+          runGh: gh.runGh,
+        }),
+        (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+        `${cfg.label} target_commitish=${String(badTarget)}`,
+      );
+      assert.equal(gh.state.createCalls + gh.state.uploadCalls + gh.state.editCalls, 0);
+    }
+
+    // nightly verify 阶段也必须直接拒绝缺/错 target_commitish 草稿
+    assert.throws(
+      () => verifyRelease({
+        event: 'schedule',
+        sha: SHA,
+        repo: REPO,
+        outDir: path.join(tempDir(t, 'p2-nightly-verify-target-'), 'bundle'),
+        date: NIGHTLY_DATE,
+        repoRoot: makeRepoRoot(t),
+        runGh: makeGh({
+          releases: [releaseFixture({
+            id: 12,
+            tag: NIGHTLY_TAG,
+            name: `Skylight Nightly ${NIGHTLY_VERSION}`,
+            targetCommitish: badTarget,
+            draft: true,
+            prerelease: true,
+            assets: [],
+          })],
+        }),
+        fetchPackage: () => {
+          throw new Error('草稿 target_commitish 缺失时不得拉包');
+        },
+        collectCommits: () => ['must not collect'],
+      }),
+      (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+    );
+  }
+
+  // 2) 草稿缺失/错误类型的 id、size、state、digest 均拒绝且零写
+  const malformedCases = [
+    {
+      label: '草稿缺少 id',
+      release: releaseFixture({ id: null, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true }),
+    },
+    {
+      label: '草稿 id 为字符串',
+      release: releaseFixture({ id: '1', tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true }),
+    },
+    {
+      label: '已有 ZIP 缺少 size',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ name: validZip.name, state: 'uploaded', digest: validZip.digest }],
+      }),
+    },
+    {
+      label: '已有 ZIP size 为字符串',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ ...validZip, size: String(stableZipSize) }],
+      }),
+    },
+    {
+      label: '已有 ZIP size 为负数',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ ...validZip, size: -1 }],
+      }),
+    },
+    {
+      label: '已有 ZIP state 类型错误（数字）',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ ...validZip, state: 123 }],
+      }),
+    },
+    {
+      label: '已有 ZIP state 为 null',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ ...validZip, state: null }],
+      }),
+    },
+    {
+      label: '已有 ZIP digest 类型错误（数字）',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ ...validZip, digest: 456 }],
+      }),
+    },
+    {
+      label: '已有 ZIP digest 为空字符串',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [{ ...validZip, digest: '' }],
+      }),
+    },
+    {
+      label: '草稿 assets 包含结构非法条目',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: [null],
+      }),
+    },
+    {
+      label: '草稿 draft 字段为字符串类型错误',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: 'true',
+        assets: [],
+      }),
+    },
+    {
+      label: '草稿 assets 字段不是数组',
+      release: releaseFixture({
+        id: 1, tag: 'v0.5.0', name: `Skylight ${VERSION}`, targetCommitish: SHA, draft: true,
+        assets: 'not-an-array',
+      }),
+    },
+  ];
+  for (const entry of malformedCases) {
+    const gh = makeStatefulReleaseGh({
+      initialReleases: [entry.release],
+      tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+    });
+    assert.throws(
+      () => publishRelease({
+        metadata: stableBundle.metadata,
+        bundleDir: stableBundle.bundleDir,
+        outDir: path.join(tempDir(t, 'p2-malformed-'), 'assets'),
+        repo: REPO,
+        signingKey: keys.signingKey,
+        publicKey: keys.publicKey,
+        runGh: gh.runGh,
+      }),
+      (error) => error.code === 'RELEASE_RECOVERY_REJECTED',
+      entry.label,
+    );
+    assert.equal(gh.state.createCalls + gh.state.uploadCalls + gh.state.editCalls, 0, entry.label);
+  }
+
+  // 3) verifyPublishedRelease 回读遇到缺失或类型错误的 state/size/digest/target_commitish 必须拒绝
+  const signedDir = path.join(tempDir(t, 'p2-readback-signed-'), 'assets');
+  createSignedReleaseArtifacts({
+    metadata: stableBundle.metadata,
+    bundleDir: stableBundle.bundleDir,
+    outDir: signedDir,
+    signingKey: keys.signingKey,
+    publicKey: keys.publicKey,
+  });
+  const expectedDigests = {};
+  const validReadbackAssets = allowedPublicAssets(VERSION).map((name) => {
+    const bytes = readFileSync(path.join(signedDir, name));
+    expectedDigests[name] = { sha256: sha256Hex(bytes), size: bytes.length };
+    return { name, state: 'uploaded', size: bytes.length, digest: `sha256:${sha256Hex(bytes)}` };
+  });
+  const badReadbacks = [
+    {
+      label: '回读缺少 size',
+      mutate: (assets) => [{ name: assets[0].name, state: 'uploaded', digest: assets[0].digest }, ...assets.slice(1)],
+    },
+    {
+      label: '回读 size 为字符串',
+      mutate: (assets) => [{ ...assets[0], size: String(assets[0].size) }, ...assets.slice(1)],
+    },
+    {
+      label: '回读缺少 digest',
+      mutate: (assets) => [{ name: assets[0].name, state: 'uploaded', size: assets[0].size }, ...assets.slice(1)],
+    },
+    {
+      label: '回读 digest 类型错误',
+      mutate: (assets) => [{ ...assets[0], digest: 123 }, ...assets.slice(1)],
+    },
+    {
+      label: '回读 state 类型错误',
+      mutate: (assets) => [{ ...assets[0], state: null }, ...assets.slice(1)],
+    },
+    {
+      label: '回读包含非法 null 附件条目',
+      mutate: (assets) => [...assets, null],
+    },
+  ];
+  for (const item of badReadbacks) {
+    assert.throws(
+      () => verifyPublishedRelease({
+        repo: REPO,
+        tag: 'v0.5.0',
+        metadata: stableBundle.metadata,
+        expectedAssetDigests: expectedDigests,
+        runGh: makeGh({
+          tagRefs: { 'v0.5.0': { sha: SHA, type: 'commit' } },
+          releaseReadbacks: {
+            'v0.5.0': {
+              id: 1,
+              tag_name: 'v0.5.0',
+              target_commitish: SHA,
+              name: `Skylight ${VERSION}`,
+              draft: false,
+              prerelease: false,
+              assets: item.mutate(validReadbackAssets),
+            },
+          },
+        }),
+      }),
+      (error) => error.code === 'POST_PUBLISH_READBACK_MISMATCH',
+      item.label,
+    );
+  }
 });

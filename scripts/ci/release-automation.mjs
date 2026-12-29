@@ -188,35 +188,113 @@ export function assertAssetAllowlist(names, version, { exact = false } = {}) {
 /* ── GitHub Release 元数据 ──────────────────────────────────────────────── */
 
 const ASSET_DIGEST_SHA256_RE = /^sha256:([0-9a-f]{64})$/;
+const NORMALIZED_RELEASE = Symbol('normalizedRelease');
+
+/**
+ * 并发写入串行化边界说明：
+ * - 同仓库同一 (event_name, ref) 的自动化运行由 workflow concurrency (cancel-in-progress: false) 串行化；
+ * - GitHub Releases REST API 对 POST .../releases/{id}/assets 与 PATCH .../releases/{id}
+ *   不提供条件 ETag/CAS 写锁，因此即使锁定 Release ID 并在每次写入与转正前重读，
+ *   仍无法在协议层消除外部并发写入者在“重读→写入”间隙内的竞态；
+ * - 有界恢复以单写者串行化为前提，并在转正后强制执行 verifyPublishedRelease 回读以捕获漂移。
+ */
+export const CONCURRENCY_SERIALIZATION_BOUNDARY = Object.freeze({
+  workflowSerializedBy: 'release-automation-${github.event_name}-${github.ref} (cancel-in-progress: false)',
+  remoteAtomicCasSupported: false,
+  residualGap: 'Concurrent external mutations between pre-write GET and POST/PATCH cannot be prevented by GitHub Releases REST API without conditional write locks; post-publish readback detects drift.',
+});
+
+function isPositiveSafeInt(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+function isValidAssetSize(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function validateAssetEvidence(asset, expected = null, { requireEvidence = true } = {}) {
+  const issues = [];
+  const label = asset?.name ?? '(unknown)';
+  if (requireEvidence || asset.state !== undefined) {
+    if (typeof asset.state !== 'string' || asset.state !== 'uploaded') {
+      issues.push(`附件 ${label} state=${String(asset.state)} (${typeof asset.state})，预期 uploaded`);
+    }
+  }
+  if (requireEvidence || asset.size !== undefined) {
+    if (!isValidAssetSize(asset.size)) {
+      issues.push(`附件 ${label} size=${String(asset.size)} (${typeof asset.size}) 缺失或类型非法`);
+    } else if (expected !== null && expected.size !== undefined && asset.size !== expected.size) {
+      issues.push(`附件 ${label} size=${asset.size}，预期 ${expected.size}`);
+    }
+  }
+  if (requireEvidence || asset.digest !== undefined) {
+    if (typeof asset.digest !== 'string' || !ASSET_DIGEST_SHA256_RE.test(asset.digest)) {
+      issues.push(`附件 ${label} digest=${String(asset.digest)} (${typeof asset.digest}) 缺失或非法`);
+    } else if (expected !== null && expected.sha256 !== undefined) {
+      const expectedDigest = `sha256:${String(expected.sha256).toLowerCase()}`;
+      if (asset.digest !== expectedDigest) {
+        issues.push(`附件 ${label} digest=${asset.digest}，预期 ${expectedDigest}`);
+      }
+    }
+  }
+  return issues;
+}
 
 export function normalizeReleaseRecord(release) {
-  if (release === null || typeof release !== 'object') return null;
-  const assets = Array.isArray(release.assets) ? release.assets : [];
-  const targetCommitish = String(release.target_commitish ?? release.targetCommitish ?? '').trim();
-  return {
-    id: release.id ?? null,
-    tagName: String(release.tag_name ?? release.tagName ?? '').trim(),
-    targetCommitish,
-    name: String(release.name ?? '').trim(),
-    isPrerelease: Boolean(release.prerelease ?? release.isPrerelease ?? false),
-    isDraft: Boolean(release.draft ?? release.isDraft ?? false),
+  if (release === null || typeof release !== 'object' || Array.isArray(release)) return null;
+  if (release[NORMALIZED_RELEASE] === true) return release;
+  const rawTag = Object.hasOwn(release, 'tag_name') ? release.tag_name : release.tagName;
+  const rawName = release.name;
+  const rawPrerelease = Object.hasOwn(release, 'prerelease') ? release.prerelease : release.isPrerelease;
+  const rawDraft = Object.hasOwn(release, 'draft') ? release.draft : release.isDraft;
+  const hasTarget = Object.hasOwn(release, 'target_commitish') || Object.hasOwn(release, 'targetCommitish');
+  const rawTarget = Object.hasOwn(release, 'target_commitish') ? release.target_commitish : release.targetCommitish;
+  const hasUploadUrl = Object.hasOwn(release, 'upload_url') || Object.hasOwn(release, 'uploadUrl');
+  const rawUploadUrl = Object.hasOwn(release, 'upload_url') ? release.upload_url : release.uploadUrl;
+  const rawAssetsValid = Array.isArray(release.assets);
+  const rawAssets = rawAssetsValid ? release.assets : [];
+  let invalidAssetEntryCount = 0;
+  const normalizedAssets = [];
+  for (const asset of rawAssets) {
+    if (asset === null || typeof asset !== 'object' || Array.isArray(asset) || typeof asset.name !== 'string') {
+      invalidAssetEntryCount += 1;
+      continue;
+    }
+    const entry = { name: asset.name };
+    if (Object.hasOwn(asset, 'state')) {
+      entry.state = typeof asset.state === 'string' ? asset.state.trim() : asset.state;
+    }
+    if (Object.hasOwn(asset, 'size')) {
+      entry.size = asset.size;
+    }
+    if (Object.hasOwn(asset, 'digest')) {
+      entry.digest = typeof asset.digest === 'string' ? asset.digest.trim().toLowerCase() : asset.digest;
+    }
+    normalizedAssets.push(entry);
+  }
+  const normalized = {
+    id: Object.hasOwn(release, 'id') ? release.id : null,
+    tagName: typeof rawTag === 'string' ? rawTag.trim() : '',
+    rawTagValid: typeof rawTag === 'string' && rawTag.trim() !== '',
+    targetCommitish: hasTarget
+      ? (typeof rawTarget === 'string' ? rawTarget.trim() : rawTarget)
+      : undefined,
+    uploadUrl: hasUploadUrl
+      ? (typeof rawUploadUrl === 'string' ? rawUploadUrl.trim() : rawUploadUrl)
+      : undefined,
+    name: typeof rawName === 'string' ? rawName.trim() : '',
+    rawNameValid: typeof rawName === 'string',
+    isPrerelease: Boolean(rawPrerelease),
+    rawPrereleaseValid: typeof rawPrerelease === 'boolean',
+    isDraft: Boolean(rawDraft),
+    rawDraftValid: typeof rawDraft === 'boolean',
     publishedAt: String(release.published_at ?? release.publishedAt ?? release.created_at ?? release.createdAt ?? ''),
-    assets: assets
-      .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.name === 'string')
-      .map((asset) => {
-        const entry = { name: asset.name };
-        if (typeof asset.state === 'string' && asset.state.trim() !== '') {
-          entry.state = asset.state.trim();
-        }
-        if (typeof asset.size === 'number' && Number.isInteger(asset.size) && asset.size >= 0) {
-          entry.size = asset.size;
-        }
-        if (typeof asset.digest === 'string' && asset.digest.trim() !== '') {
-          entry.digest = asset.digest.trim().toLowerCase();
-        }
-        return entry;
-      }),
+    rawAssetsValid,
+    invalidAssetEntryCount,
+    assets: normalizedAssets,
   };
+  Object.defineProperty(normalized, NORMALIZED_RELEASE, { value: true });
+  return normalized;
 }
 
 function inspectNightlyReleaseAssets(release) {
@@ -238,8 +316,9 @@ function inspectNightlyReleaseAssets(release) {
       continue;
     }
     seen.add(asset.name);
-    if (asset.state !== undefined && asset.state !== 'uploaded') {
-      unreadyAssets.push(`${asset.name}:${asset.state}`);
+    const assetIssues = validateAssetEvidence(asset, null, { requireEvidence: false });
+    if (assetIssues.length > 0) {
+      unreadyAssets.push(...assetIssues);
     }
     if (zipPattern.test(asset.name)) {
       zipCount += 1;
@@ -253,7 +332,12 @@ function inspectNightlyReleaseAssets(release) {
   for (const required of [CHECKSUMS_NAME, MANIFEST_NAME, MANIFEST_SIGNATURE_NAME]) {
     if (!seen.has(required)) missingAssets.push(required);
   }
-  const complete = release.isPrerelease
+  const metadataValid = release.rawDraftValid !== false
+    && release.rawPrereleaseValid !== false
+    && release.rawAssetsValid !== false
+    && (release.invalidAssetEntryCount ?? 0) === 0;
+  const complete = metadataValid
+    && release.isPrerelease
     && !release.isDraft
     && unexpectedAssets.length === 0
     && duplicateAssets.length === 0
@@ -377,6 +461,8 @@ export function planReleaseRecovery(releases, {
   prerelease,
   payloadAssetNames = null,
   expectedAssets = null,
+  expectedReleaseId = null,
+  repo = null,
 } = {}) {
   const targetTag = requireTagName(tag);
   const targetVersion = requireVersion(version, 'version');
@@ -400,8 +486,21 @@ export function planReleaseRecovery(releases, {
   });
 
   if (sameTag.length === 0) {
+    if (expectedReleaseId !== null) {
+      fail(
+        'RELEASE_RECOVERY_REJECTED',
+        `锁定草稿 Release ID=${expectedReleaseId}（${targetTag}）已不存在，拒绝写入`,
+        {
+          tag: targetTag,
+          expectedReleaseId,
+          releaseState: 'missing_locked_draft',
+          recoveryAllowed: false,
+        },
+      );
+    }
     return {
       mode: 'create',
+      releaseId: null,
       existing: null,
       reusedAssets: [],
       missingAssets: [...allowlist],
@@ -430,27 +529,35 @@ export function planReleaseRecovery(releases, {
       continue;
     }
     seenNames.add(asset.name);
-    if (asset.state !== undefined && asset.state !== 'uploaded') {
-      unreadyAssets.push(`${asset.name}:${asset.state}`);
+    const nonStrictIssues = validateAssetEvidence(asset, null, { requireEvidence: false });
+    if (nonStrictIssues.length > 0) {
+      unreadyAssets.push(...nonStrictIssues);
     }
   }
   const missingAssets = allowlist.filter((name) => !seenNames.has(name));
-  const nameMatches = existing.name === targetName;
-  const prereleaseMatches = existing.isPrerelease === expectedPrerelease;
-  const targetMatches = existing.targetCommitish === ''
-    || existing.targetCommitish.toLowerCase() === targetSha;
+  const nameMatches = existing.rawNameValid && existing.name === targetName;
+  const prereleaseMatches = existing.rawPrereleaseValid && existing.isPrerelease === expectedPrerelease;
 
   if (!existing.isDraft) {
     if (nameMatches && prereleaseMatches
+      && existing.rawDraftValid && existing.rawAssetsValid && existing.invalidAssetEntryCount === 0
       && unexpectedAssets.length === 0 && duplicateAssets.length === 0
       && unreadyAssets.length === 0 && missingAssets.length === 0) {
       fail(
         'RELEASE_ALREADY_EXISTS',
         `已存在完整发布的 Release（${existing.tagName} ${existing.name}），禁止覆盖`,
-        { tag: targetTag, name: targetName, releaseState: 'complete', recoveryAllowed: false, existing },
+        {
+          tag: targetTag,
+          name: targetName,
+          releaseState: 'complete',
+          recoveryAllowed: false,
+          expectedReleaseId,
+          existing,
+        },
       );
     }
     if (nameMatches && prereleaseMatches
+      && existing.rawDraftValid && existing.rawAssetsValid && existing.invalidAssetEntryCount === 0
       && unexpectedAssets.length === 0 && duplicateAssets.length === 0
       && (missingAssets.length > 0 || unreadyAssets.length > 0)) {
       fail(
@@ -461,6 +568,7 @@ export function planReleaseRecovery(releases, {
           name: targetName,
           releaseState: 'incomplete_published',
           recoveryAllowed: false,
+          expectedReleaseId,
           missingAssets,
           unreadyAssets,
           existing,
@@ -475,6 +583,7 @@ export function planReleaseRecovery(releases, {
         name: targetName,
         releaseState: 'conflict',
         recoveryAllowed: false,
+        expectedReleaseId,
         existing,
         unexpectedAssets,
         duplicateAssets,
@@ -482,7 +591,22 @@ export function planReleaseRecovery(releases, {
     );
   }
 
-  if (!targetMatches) {
+  const issues = [];
+  if (!isPositiveSafeInt(existing.id)) {
+    issues.push(`草稿 Release id=${String(existing.id)} (${typeof existing.id}) 缺失或非法`);
+  } else if (expectedReleaseId !== null && existing.id !== expectedReleaseId) {
+    issues.push(`锁定草稿 Release ID=${expectedReleaseId} 已被替换为 ${existing.id}`);
+  }
+  if (!existing.rawDraftValid) issues.push('草稿 draft 字段类型非法');
+  if (!existing.rawPrereleaseValid) issues.push('草稿 prerelease 字段类型非法');
+  if (!existing.rawAssetsValid) issues.push('草稿 assets 字段不是数组');
+  if (existing.invalidAssetEntryCount > 0) {
+    issues.push(`草稿包含 ${existing.invalidAssetEntryCount} 个结构非法的附件条目`);
+  }
+
+  if (typeof existing.targetCommitish !== 'string' || existing.targetCommitish === '') {
+    issues.push(`草稿缺少有效的 target_commitish（收到 ${String(existing.targetCommitish)}）`);
+  } else if (existing.targetCommitish.toLowerCase() !== targetSha) {
     fail(
       'TAG_TARGET_MISMATCH',
       `草稿 Release ${targetTag} 的 target_commitish=${existing.targetCommitish} 与预期 ${targetSha} 不一致，拒绝恢复`,
@@ -496,31 +620,30 @@ export function planReleaseRecovery(releases, {
     );
   }
 
-  const issues = [];
   if (!nameMatches) issues.push(`name=${existing.name || '(empty)'} 预期 ${targetName}`);
   if (!prereleaseMatches) issues.push(`prerelease=${String(existing.isPrerelease)} 预期 ${expectedPrerelease}`);
   if (unexpectedAssets.length > 0) issues.push(`存在非白名单附件：${unexpectedAssets.join(',')}`);
   if (duplicateAssets.length > 0) issues.push(`存在重复附件：${duplicateAssets.join(',')}`);
 
+  if (existing.uploadUrl !== undefined && isPositiveSafeInt(existing.id) && repo !== null) {
+    try {
+      buildAssetUploadUrl({
+        repo: requireRepo(repo),
+        releaseId: existing.id,
+        uploadUrl: existing.uploadUrl,
+        assetName: allowlist[0],
+      });
+    } catch (error) {
+      issues.push(error.message);
+    }
+  }
+
   for (const asset of existing.assets) {
     if (!allowSet.has(asset.name)) continue;
-    if (asset.state !== 'uploaded') {
-      issues.push(`已有附件 ${asset.name} 状态为 ${asset.state ?? 'unknown'}（需 uploaded）`);
-    }
-    if (typeof asset.digest !== 'string' || !ASSET_DIGEST_SHA256_RE.test(asset.digest)) {
-      issues.push(`已有附件 ${asset.name} 缺少可校验的 sha256 摘要，无法证明与已验证构建一致`);
-      continue;
-    }
-    if (expectedAssets !== null && Object.hasOwn(expectedAssets, asset.name)) {
-      const expected = expectedAssets[asset.name];
-      const expectedDigest = `sha256:${String(expected.sha256).toLowerCase()}`;
-      if (asset.digest !== expectedDigest) {
-        issues.push(`已有附件 ${asset.name} 摘要不一致（远端 ${asset.digest}，预期 ${expectedDigest}）`);
-      }
-      if (asset.size !== undefined && expected.size !== undefined && asset.size !== expected.size) {
-        issues.push(`已有附件 ${asset.name} 大小不一致（远端 ${asset.size}，预期 ${expected.size}）`);
-      }
-    }
+    const expected = expectedAssets !== null && Object.hasOwn(expectedAssets, asset.name)
+      ? expectedAssets[asset.name]
+      : null;
+    issues.push(...validateAssetEvidence(asset, expected, { requireEvidence: true }));
   }
 
   if (issues.length > 0) {
@@ -529,6 +652,8 @@ export function planReleaseRecovery(releases, {
       `草稿 Release ${targetTag} 不满足同一已验证版本的有界恢复条件，拒绝自动恢复（请人工清理）：${issues.join('；')}`,
       {
         tag: targetTag,
+        expectedReleaseId,
+        releaseId: existing.id,
         releaseState: 'unrecoverable_draft',
         recoveryAllowed: false,
         issues,
@@ -539,6 +664,7 @@ export function planReleaseRecovery(releases, {
 
   return {
     mode: 'resume_draft',
+    releaseId: existing.id,
     existing,
     reusedAssets: [...seenNames].sort(),
     missingAssets,
@@ -713,6 +839,159 @@ export function assertRemoteTagTarget({
   return observed;
 }
 
+export function buildAssetUploadUrl({ repo, releaseId, uploadUrl = undefined, assetName }) {
+  const repository = requireRepo(repo);
+  if (!isPositiveSafeInt(releaseId)) {
+    fail('RELEASE_RECOVERY_REJECTED', `上传目标 Release ID 非法：${String(releaseId)}`, { releaseId });
+  }
+  if (!isSafeAssetName(assetName)) {
+    fail('ASSET_NOT_ALLOWED', `附件名非法：${assetName ?? ''}`, { assetName });
+  }
+  const expectedPath = `/repos/${repository}/releases/${releaseId}/assets`;
+  const encodedName = encodeURIComponent(assetName);
+  if (uploadUrl === undefined || uploadUrl === null) {
+    return `https://uploads.github.com${expectedPath}?name=${encodedName}`;
+  }
+  if (typeof uploadUrl !== 'string' || uploadUrl.trim() === '') {
+    fail('RELEASE_RECOVERY_REJECTED', `草稿 Release upload_url 类型非法`, { releaseId, uploadUrl });
+  }
+  const stripped = uploadUrl.trim().replace(/\{[^{}]*\}$/, '');
+  let parsed;
+  try {
+    parsed = new URL(stripped);
+  } catch (error) {
+    fail('RELEASE_RECOVERY_REJECTED', `草稿 Release upload_url 非法：${error.message}`, { releaseId, uploadUrl });
+  }
+  if (parsed.protocol !== 'https:' || parsed.pathname !== expectedPath) {
+    fail(
+      'RELEASE_RECOVERY_REJECTED',
+      `草稿 Release upload_url 路径 ${parsed.pathname} 与锁定 ID ${releaseId} 不一致`,
+      { releaseId, uploadUrl, expectedPath },
+    );
+  }
+  return `${parsed.origin}${parsed.pathname}?name=${encodedName}`;
+}
+
+export function getReleaseById({ repo, releaseId, runGh, cwd = ROOT }) {
+  const repository = requireRepo(repo);
+  if (!isPositiveSafeInt(releaseId)) {
+    fail('INVALID_ARGUMENT', `releaseId 必须为正整数：${String(releaseId)}`, { releaseId });
+  }
+  let raw;
+  try {
+    raw = parseGhJson(
+      runGh(['api', `repos/${repository}/releases/${releaseId}`], { cwd }),
+      'gh api release by id',
+    );
+  } catch (error) {
+    if (error instanceof ReleaseAutomationError && error.code === 'INVALID_GH_OUTPUT') throw error;
+    fail(
+      'RELEASE_RECOVERY_REJECTED',
+      `无法按 ID 读取锁定草稿 Release ${releaseId}：${error.message}`,
+      { releaseId, releaseState: 'locked_draft_unreachable', recoveryAllowed: false },
+    );
+  }
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('INVALID_GH_OUTPUT', 'gh api release by id 输出不是对象');
+  }
+  return normalizeReleaseRecord(raw);
+}
+
+function reverifyLockedDraftRelease({
+  repo,
+  releaseId,
+  metadata,
+  expectedAssetDigests,
+  requireExactAllAssets = false,
+  runGh,
+  cwd = ROOT,
+  phase = 'recovery-preflight',
+}) {
+  const repository = requireRepo(repo);
+  const requireExistingTag = metadata.channel === 'stable';
+  const latestReleases = listReleases({ repo: repository, runGh, cwd });
+  planReleaseRecovery(latestReleases, {
+    tag: metadata.tag,
+    version: metadata.version,
+    sourceSha: metadata.sourceSha,
+    releaseName: metadata.releaseName,
+    prerelease: metadata.prerelease,
+    payloadAssetNames: [metadata.packageAsset.name],
+    expectedAssets: expectedAssetDigests,
+    expectedReleaseId: releaseId,
+    repo: repository,
+  });
+
+  const byId = getReleaseById({ repo: repository, releaseId, runGh, cwd });
+  if (!byId.rawDraftValid) {
+    fail('RELEASE_RECOVERY_REJECTED', `[${phase}] 锁定 Release ${releaseId} 的 draft 字段类型非法，拒绝写入`, {
+      phase, releaseId, recoveryAllowed: false,
+    });
+  }
+  if (!byId.isDraft) {
+    fail(
+      'RELEASE_ALREADY_EXISTS',
+      `[${phase}] 锁定 Release ${releaseId}（${byId.tagName}）已被公开，禁止覆盖或改写`,
+      { phase, releaseId, tag: metadata.tag, releaseState: 'published_during_recovery', recoveryAllowed: false, existing: byId },
+    );
+  }
+
+  const byIdPlan = planReleaseRecovery([byId], {
+    tag: metadata.tag,
+    version: metadata.version,
+    sourceSha: metadata.sourceSha,
+    releaseName: metadata.releaseName,
+    prerelease: metadata.prerelease,
+    payloadAssetNames: [metadata.packageAsset.name],
+    expectedAssets: expectedAssetDigests,
+    expectedReleaseId: releaseId,
+    repo: repository,
+  });
+
+  const allowlist = allowedPublicAssets(metadata.version);
+  if (requireExactAllAssets) {
+    const prePublishIssues = [];
+    if (byId.assets.length !== allowlist.length) {
+      prePublishIssues.push(`附件数量=${byId.assets.length}，预期恰好 ${allowlist.length} 件`);
+    }
+    if (byIdPlan.missingAssets.length > 0) {
+      prePublishIssues.push(`缺少白名单附件：${byIdPlan.missingAssets.join(',')}`);
+    }
+    if (prePublishIssues.length > 0) {
+      fail(
+        'RELEASE_RECOVERY_REJECTED',
+        `[${phase}] 转正前按 ID=${releaseId} 核对草稿附件不完整，保留草稿拒绝转正：${prePublishIssues.join('；')}`,
+        {
+          phase,
+          releaseId,
+          tag: metadata.tag,
+          releaseState: 'incomplete_draft_before_publish',
+          recoveryAllowed: false,
+          missingAssets: byIdPlan.missingAssets,
+          issues: prePublishIssues,
+          existing: byId,
+        },
+      );
+    }
+  }
+
+  assertRemoteTagTarget({
+    repo: repository,
+    tag: metadata.tag,
+    expectedSha: metadata.sourceSha,
+    requireExists: requireExistingTag,
+    runGh,
+    cwd,
+    phase,
+  });
+
+  return {
+    release: byId,
+    reusedAssets: byIdPlan.reusedAssets,
+    missingAssets: byIdPlan.missingAssets,
+  };
+}
+
 export function verifyPublishedRelease({
   repo,
   tag,
@@ -720,6 +999,7 @@ export function verifyPublishedRelease({
   runGh,
   cwd = ROOT,
   expectedAssetDigests = null,
+  expectedReleaseId = null,
 }) {
   validateReleaseMetadata(metadata);
   const repository = requireRepo(repo);
@@ -743,43 +1023,50 @@ export function verifyPublishedRelease({
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
     fail('INVALID_GH_OUTPUT', 'gh api release readback 输出不是对象');
   }
+  const normalized = normalizeReleaseRecord(raw);
   const issues = [];
-  const actualTag = String(raw.tag_name ?? '').trim();
-  if (actualTag !== metadata.tag) issues.push(`tag_name=${actualTag || '(empty)'} 预期 ${metadata.tag}`);
-  const actualName = String(raw.name ?? '').trim();
-  if (actualName !== metadata.releaseName) issues.push(`name=${actualName || '(empty)'} 预期 ${metadata.releaseName}`);
-  if (raw.draft !== false) issues.push(`draft=${String(raw.draft)} 预期 false`);
-  if (raw.prerelease !== metadata.prerelease) {
+  if (expectedReleaseId !== null && normalized.id !== expectedReleaseId) {
+    issues.push(`id=${String(normalized.id)} 预期 ${expectedReleaseId}`);
+  }
+  if (!normalized.rawTagValid || normalized.tagName !== metadata.tag) {
+    issues.push(`tag_name=${normalized.tagName || '(empty)'} 预期 ${metadata.tag}`);
+  }
+  if (!normalized.rawNameValid || normalized.name !== metadata.releaseName) {
+    issues.push(`name=${normalized.name || '(empty)'} 预期 ${metadata.releaseName}`);
+  }
+  if (!normalized.rawDraftValid || normalized.isDraft !== false) {
+    issues.push(`draft=${String(raw.draft)} 预期 false`);
+  }
+  if (!normalized.rawPrereleaseValid || normalized.isPrerelease !== metadata.prerelease) {
     issues.push(`prerelease=${String(raw.prerelease)} 预期 ${metadata.prerelease}`);
   }
-  const rawAssets = (Array.isArray(raw.assets) ? raw.assets : [])
-    .filter((asset) => asset !== null && typeof asset === 'object' && typeof asset.name === 'string');
-  const assetNames = rawAssets.map((asset) => asset.name);
+  if (normalized.targetCommitish !== undefined) {
+    if (typeof normalized.targetCommitish !== 'string' || normalized.targetCommitish.toLowerCase() !== metadata.sourceSha) {
+      issues.push(`target_commitish=${String(normalized.targetCommitish)} 预期 ${metadata.sourceSha}`);
+    }
+  }
+  if (!normalized.rawAssetsValid) {
+    issues.push('assets 不是数组');
+  }
+  if (normalized.invalidAssetEntryCount > 0) {
+    issues.push(`存在 ${normalized.invalidAssetEntryCount} 个结构非法的附件条目`);
+  }
+  const assetNames = normalized.assets.map((asset) => asset.name);
   try {
     assertAssetAllowlist(assetNames, metadata.version, { exact: true });
   } catch (error) {
     issues.push(`assets=${assetNames.join(',') || '(empty)'} 非法：${error.message}`);
   }
-  for (const asset of rawAssets) {
-    if (typeof asset.state === 'string' && asset.state.trim() !== '' && asset.state.trim() !== 'uploaded') {
-      issues.push(`asset ${asset.name} state=${asset.state} 预期 uploaded`);
-    }
-    if (expectedAssetDigests !== null && Object.hasOwn(expectedAssetDigests, asset.name)) {
-      const expected = expectedAssetDigests[asset.name];
-      if (typeof asset.digest === 'string' && asset.digest.trim() !== '') {
-        const expectedDigest = `sha256:${String(expected.sha256).toLowerCase()}`;
-        if (asset.digest.trim().toLowerCase() !== expectedDigest) {
-          issues.push(`asset ${asset.name} digest=${asset.digest} 预期 ${expectedDigest}`);
-        }
-      }
-      if (typeof asset.size === 'number' && expected.size !== undefined && asset.size !== expected.size) {
-        issues.push(`asset ${asset.name} size=${asset.size} 预期 ${expected.size}`);
-      }
-    }
+  const requireEvidence = expectedAssetDigests !== null;
+  for (const asset of normalized.assets) {
+    const expected = expectedAssetDigests !== null && Object.hasOwn(expectedAssetDigests, asset.name)
+      ? expectedAssetDigests[asset.name]
+      : null;
+    issues.push(...validateAssetEvidence(asset, expected, { requireEvidence }));
   }
   if (issues.length > 0) {
     fail('POST_PUBLISH_READBACK_MISMATCH', `发布后回读 Release ${tagName} 与签名清单不一致：${issues.join('；')}`, {
-      tag: tagName, issues, actualTag, actualName, assetNames,
+      tag: tagName, issues, actualTag: normalized.tagName, actualName: normalized.name, assetNames,
     });
   }
   const tagTarget = assertRemoteTagTarget({
@@ -792,7 +1079,7 @@ export function verifyPublishedRelease({
     phase: 'publish-readback',
   });
   return {
-    release: normalizeReleaseRecord(raw),
+    release: normalized,
     tagTarget,
   };
 }
@@ -1576,8 +1863,19 @@ export function verifyRelease({
         }
       } else {
         const draftIssues = [];
+        if (!isPositiveSafeInt(existing.id)) {
+          draftIssues.push(`草稿 Release id=${String(existing.id)} (${typeof existing.id}) 缺失或非法`);
+        }
+        if (!existing.rawDraftValid) draftIssues.push('草稿 draft 字段类型非法');
+        if (!existing.rawPrereleaseValid) draftIssues.push('草稿 prerelease 字段类型非法');
+        if (!existing.rawAssetsValid) draftIssues.push('草稿 assets 字段不是数组');
+        if (existing.invalidAssetEntryCount > 0) {
+          draftIssues.push(`草稿包含 ${existing.invalidAssetEntryCount} 个结构非法的附件条目`);
+        }
         if (!existing.isPrerelease) draftIssues.push('prerelease=false 与 nightly 不一致');
-        if (existing.targetCommitish !== '' && existing.targetCommitish.toLowerCase() !== targetSha) {
+        if (typeof existing.targetCommitish !== 'string' || existing.targetCommitish === '') {
+          draftIssues.push(`草稿缺少有效的 target_commitish（收到 ${String(existing.targetCommitish)}）`);
+        } else if (existing.targetCommitish.toLowerCase() !== targetSha) {
           fail(
             'TAG_TARGET_MISMATCH',
             `草稿 Release ${plannedTag} 的 target_commitish=${existing.targetCommitish} 与预期 ${targetSha} 不一致，拒绝恢复`,
@@ -1598,12 +1896,7 @@ export function verifyRelease({
           draftIssues.push(`存在重复附件：${inspected.duplicateAssets.join(',')}`);
         }
         for (const asset of existing.assets) {
-          if (asset.state !== 'uploaded') {
-            draftIssues.push(`已有附件 ${asset.name} 状态为 ${asset.state ?? 'unknown'}（需 uploaded）`);
-          }
-          if (typeof asset.digest !== 'string' || !ASSET_DIGEST_SHA256_RE.test(asset.digest)) {
-            draftIssues.push(`已有附件 ${asset.name} 缺少可校验的 sha256 摘要`);
-          }
+          draftIssues.push(...validateAssetEvidence(asset, null, { requireEvidence: true }));
         }
         if (draftIssues.length > 0) {
           fail(
@@ -1844,6 +2137,11 @@ export function publishRelease({
   if (outDir === null || String(outDir).trim() === '') fail('INVALID_ARGUMENT', '必须提供 --out');
 
   const releases = listReleases({ repo: repository, runGh, cwd });
+  const sourceZipPath = path.join(path.resolve(bundleDir), metadata.packageAsset.name);
+  const preflightZipExpected = { sha256: metadata.packageAsset.sha256 };
+  if (existsSync(sourceZipPath) && statSync(sourceZipPath).isFile()) {
+    preflightZipExpected.size = statSync(sourceZipPath).size;
+  }
   const preflightPlan = planReleaseRecovery(releases, {
     tag: metadata.tag,
     version: metadata.version,
@@ -1852,8 +2150,9 @@ export function publishRelease({
     prerelease: metadata.prerelease,
     payloadAssetNames: [metadata.packageAsset.name],
     expectedAssets: {
-      [metadata.packageAsset.name]: { sha256: metadata.packageAsset.sha256 },
+      [metadata.packageAsset.name]: preflightZipExpected,
     },
+    repo: repository,
   });
   const requireExistingTag = metadata.channel === 'stable';
   assertRemoteTagTarget({
@@ -1886,35 +2185,21 @@ export function publishRelease({
     return assetPath;
   });
 
-  let plan = preflightPlan;
-  if (preflightPlan.mode === 'resume_draft') {
-    try {
-      plan = planReleaseRecovery(releases, {
-        tag: metadata.tag,
-        version: metadata.version,
-        sourceSha: metadata.sourceSha,
-        releaseName: metadata.releaseName,
-        prerelease: metadata.prerelease,
-        payloadAssetNames: [metadata.packageAsset.name],
-        expectedAssets: expectedAssetDigests,
-      });
-    } catch (error) {
-      rmSync(resolvedOut, { recursive: true, force: true });
-      throw error;
-    }
-  }
+  let recoveryMode = preflightPlan.mode;
+  let lockedReleaseId = preflightPlan.releaseId;
+  let reusedAssets = preflightPlan.reusedAssets;
+  let uploadedAssets = [];
 
-  assertRemoteTagTarget({
-    repo: repository,
-    tag: metadata.tag,
-    expectedSha: metadata.sourceSha,
-    requireExists: requireExistingTag,
-    runGh,
-    cwd,
-    phase: 'publish-preflight',
-  });
-
-  if (plan.mode === 'create') {
+  if (preflightPlan.mode === 'create') {
+    assertRemoteTagTarget({
+      repo: repository,
+      tag: metadata.tag,
+      expectedSha: metadata.sourceSha,
+      requireExists: requireExistingTag,
+      runGh,
+      cwd,
+      phase: 'publish-preflight',
+    });
     const args = [
       'release', 'create', metadata.tag,
       '--repo', repository,
@@ -1926,31 +2211,95 @@ export function publishRelease({
     if (metadata.prerelease) args.push('--prerelease');
     args.push(...assetPaths);
     runGh(args, { cwd });
+    uploadedAssets = [...artifacts.assets];
   } else {
-    if (plan.missingAssets.length > 0) {
-      const missingPaths = plan.missingAssets.map((name) => path.join(resolvedOut, name));
-      runGh(['release', 'upload', metadata.tag, ...missingPaths, '--repo', repository], { cwd });
-      assertRemoteTagTarget({
-        repo: repository,
+    let initialRecovery;
+    try {
+      planReleaseRecovery(releases, {
         tag: metadata.tag,
-        expectedSha: metadata.sourceSha,
-        requireExists: requireExistingTag,
+        version: metadata.version,
+        sourceSha: metadata.sourceSha,
+        releaseName: metadata.releaseName,
+        prerelease: metadata.prerelease,
+        payloadAssetNames: [metadata.packageAsset.name],
+        expectedAssets: expectedAssetDigests,
+        expectedReleaseId: lockedReleaseId,
+        repo: repository,
+      });
+      initialRecovery = reverifyLockedDraftRelease({
+        repo: repository,
+        releaseId: lockedReleaseId,
+        metadata,
+        expectedAssetDigests,
+        requireExactAllAssets: false,
         runGh,
         cwd,
-        phase: 'publish-preflight',
+        phase: 'recovery-before-upload',
       });
+    } catch (error) {
+      rmSync(resolvedOut, { recursive: true, force: true });
+      throw error;
     }
-    const editArgs = [
-      'release', 'edit', metadata.tag,
-      '--repo', repository,
-      '--draft=false',
-      '--target', metadata.sourceSha,
-      '--title', metadata.releaseName,
-      '--notes', metadata.notes,
-      `--prerelease=${metadata.prerelease ? 'true' : 'false'}`,
-    ];
-    if (metadata.channel === 'stable') editArgs.push('--verify-tag');
-    runGh(editArgs, { cwd });
+
+    reusedAssets = [...initialRecovery.reusedAssets];
+    let currentRecovery = initialRecovery;
+    for (const assetName of initialRecovery.missingAssets) {
+      if (uploadedAssets.length > 0) {
+        currentRecovery = reverifyLockedDraftRelease({
+          repo: repository,
+          releaseId: lockedReleaseId,
+          metadata,
+          expectedAssetDigests,
+          requireExactAllAssets: false,
+          runGh,
+          cwd,
+          phase: 'recovery-before-upload',
+        });
+        if (!currentRecovery.missingAssets.includes(assetName)) continue;
+      }
+      const uploadUrl = buildAssetUploadUrl({
+        repo: repository,
+        releaseId: lockedReleaseId,
+        uploadUrl: currentRecovery.release.uploadUrl,
+        assetName,
+      });
+      runGh([
+        'api',
+        '--method', 'POST',
+        '-H', 'Content-Type: application/octet-stream',
+        '--input', path.join(resolvedOut, assetName),
+        uploadUrl,
+      ], { cwd });
+      uploadedAssets.push(assetName);
+    }
+
+    try {
+      reverifyLockedDraftRelease({
+        repo: repository,
+        releaseId: lockedReleaseId,
+        metadata,
+        expectedAssetDigests,
+        requireExactAllAssets: true,
+        runGh,
+        cwd,
+        phase: 'recovery-before-publish',
+      });
+    } catch (error) {
+      if (uploadedAssets.length === 0) rmSync(resolvedOut, { recursive: true, force: true });
+      throw error;
+    }
+
+    runGh([
+      'api',
+      '--method', 'PATCH',
+      `repos/${repository}/releases/${lockedReleaseId}`,
+      '-f', `tag_name=${metadata.tag}`,
+      '-f', `target_commitish=${metadata.sourceSha}`,
+      '-f', `name=${metadata.releaseName}`,
+      '-f', `body=${metadata.notes}`,
+      '-F', 'draft=false',
+      '-F', `prerelease=${metadata.prerelease ? 'true' : 'false'}`,
+    ], { cwd });
   }
 
   const readback = verifyPublishedRelease({
@@ -1960,6 +2309,7 @@ export function publishRelease({
     runGh,
     cwd,
     expectedAssetDigests,
+    expectedReleaseId: lockedReleaseId,
   });
 
   return {
@@ -1973,9 +2323,11 @@ export function publishRelease({
     assets: artifacts.assets,
     manifest: artifacts.manifest,
     recovery: {
-      mode: plan.mode,
-      reusedAssets: plan.reusedAssets,
-      uploadedAssets: plan.missingAssets,
+      mode: recoveryMode,
+      releaseId: lockedReleaseId,
+      reusedAssets,
+      uploadedAssets,
+      serializationBoundary: CONCURRENCY_SERIALIZATION_BOUNDARY,
     },
     readback: {
       tag: readback.tagTarget.tag,
