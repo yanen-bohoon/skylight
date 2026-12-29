@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -23,10 +24,12 @@ async function waitFor(predicate, { timeoutMs = 2000, label = 'condition' } = {}
   assert.fail(`timed out waiting for ${label}`);
 }
 
-function createDeferredStreamPortFactory({ hangClose = false, asyncOpen = false } = {}) {
+function createDeferredStreamPortFactory({ hangClose = false, asyncOpen = false, throwAtWrite = 0 } = {}) {
   const heldWrites = [];
   const heldReads = [];
   const ports = [];
+  const bindings = [];
+  const originals = [];
   const factory = (options) => {
     const writeQueue = [];
     const readQueue = [];
@@ -56,9 +59,10 @@ function createDeferredStreamPortFactory({ hangClose = false, asyncOpen = false 
         });
       },
       write(buffer) {
-        return new Promise((resolve, reject) => {
-          writeQueue.push({ resolve, reject, length: buffer.length });
-        });
+        const deferred = Promise.withResolvers();
+        writeQueue.push({ resolve: deferred.resolve, reject: deferred.reject, length: buffer.length });
+        if (throwAtWrite === writeQueue.length) throw new Error('synchronous binding write failure');
+        return deferred.promise;
       },
     };
     const port = new SerialPort({
@@ -71,9 +75,11 @@ function createDeferredStreamPortFactory({ hangClose = false, asyncOpen = false 
       },
     });
     ports.push(port);
+    bindings.push(binding);
+    originals.push([port.write, port._write, port._writev, binding.read]);
     return port;
   };
-  return { factory, heldWrites, heldReads, ports };
+  return { factory, heldWrites, heldReads, ports, bindings, originals };
 }
 
 async function waitForHeldWrite(queue, index = 0) {
@@ -377,47 +383,51 @@ for (const canceled of [false, true]) {
 }
 
 for (const canceled of [false, true]) {
-  test(`item 276: queued writes sharing one binding failure notify once and settle each completion (canceled=${canceled})`, async () => {
-    const { factory, heldWrites, ports } = createDeferredStreamPortFactory();
-    const errors = [];
-    let closes = 0;
-    const transport = new SerialPortTransport({
-      path: 'FAKE276-BURST',
-      nativePurge: () => false,
-      portFactory: factory,
+  for (const readFirst of [false, true]) {
+    test(`item 276: queued writes sharing one binding failure notify once and settle each completion (canceled=${canceled}, readFirst=${readFirst})`, async () => {
+      const { factory, heldWrites, heldReads, ports } = createDeferredStreamPortFactory();
+      const errors = [];
+      let closes = 0;
+      const transport = new SerialPortTransport({
+        path: 'FAKE276-BURST',
+        nativePurge: () => false,
+        portFactory: factory,
+      });
+      transport.onError((error) => errors.push(error));
+      transport.onClose(() => { closes += 1; });
+
+      await transport.open();
+      const writes = await Promise.all(['w0', 'w1', 'w2', 'w3'].map((chunk) => transport.write(chunk)));
+      const pending = await waitForHeldWrite(heldWrites[0]);
+      const read = await waitForHeldRead(heldReads[0]);
+      const sharedError = Object.assign(
+        new Error(canceled ? 'queued binding write canceled' : 'queued binding write EIO'),
+        canceled ? { canceled: true } : { code: 'EIO' },
+      );
+      if (readFirst) read.reject(new Error('unplug'));
+      pending.reject(sharedError);
+      await drainTurns();
+
+      const outcomes = await Promise.all(writes.map((write) => write[SERIAL_WRITE_COMPLETION]));
+      assert.equal(outcomes.length, 4, 'every queued write receives its own settlement');
+      for (const outcome of outcomes) {
+        assert.equal(outcome.ok, false);
+        assert.equal(outcome.error.code, 'session/write-failed');
+        assert.equal(outcome.error.message, sharedError.message);
+      }
+      assert.equal(errors.length, 1, `shared failure must notify once, got ${errors.length}`);
+      assert.equal(errors[0], sharedError);
+      assert.equal(closes, readFirst ? 1 : 0);
+
+      const independent = new Error('independent error after queued failure');
+      ports[0].emit('error', independent);
+      assert.equal(errors.length, 2);
+      assert.equal(errors[1], independent);
+      assert.equal(closes, readFirst ? 1 : 0);
+
+      await transport.close().catch(() => {});
     });
-    transport.onError((error) => errors.push(error));
-    transport.onClose(() => { closes += 1; });
-
-    await transport.open();
-    const writes = await Promise.all(['w0', 'w1', 'w2', 'w3'].map((chunk) => transport.write(chunk)));
-    const pending = await waitForHeldWrite(heldWrites[0]);
-    const sharedError = Object.assign(
-      new Error(canceled ? 'queued binding write canceled' : 'queued binding write EIO'),
-      canceled ? { canceled: true } : { code: 'EIO' },
-    );
-    pending.reject(sharedError);
-    await drainTurns();
-
-    const outcomes = await Promise.all(writes.map((write) => write[SERIAL_WRITE_COMPLETION]));
-    assert.equal(outcomes.length, 4, 'every queued write receives its own settlement');
-    for (const outcome of outcomes) {
-      assert.equal(outcome.ok, false);
-      assert.equal(outcome.error.code, 'session/write-failed');
-      assert.equal(outcome.error.message, sharedError.message);
-    }
-    assert.equal(errors.length, 1, `shared failure must notify once, got ${errors.length}`);
-    assert.equal(errors[0], sharedError);
-    assert.equal(closes, 0);
-
-    const independent = new Error('independent error after queued failure');
-    ports[0].emit('error', independent);
-    assert.equal(errors.length, 2);
-    assert.equal(errors[1], independent);
-    assert.equal(closes, 0);
-
-    await transport.close().catch(() => {});
-  });
+  }
 }
 
 test('item 276: dedupe stays per connection so a reopened port still reports the same Error instance', async () => {
@@ -460,6 +470,175 @@ test('item 276: dedupe stays per connection so a reopened port still reports the
 
   assert.equal(ports.length, 2);
   await transport.close();
+});
+
+test('item 276: read-first disconnect with 513 queued rejected writes settles every completion and reports one error', async () => {
+  const { factory, heldWrites, heldReads } = createDeferredStreamPortFactory({ asyncOpen: true });
+  const errors = [];
+  let closes = 0;
+  const transport = new SerialPortTransport({
+    path: 'FAKE276-BURST-513',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  transport.onError((error) => errors.push(error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  const writes = [];
+  for (let i = 0; i < 513; i += 1) writes.push(await transport.write('A'));
+  const pending = await waitForHeldWrite(heldWrites[0]);
+  const read = await waitForHeldRead(heldReads[0]);
+  read.reject(new Error('unplug'));
+  pending.reject(Object.assign(new Error('queued binding write EIO'), { code: 'EIO' }));
+  await drainTurns();
+
+  const outcomes = await Promise.race([
+    Promise.all(writes.map((write) => write[SERIAL_WRITE_COMPLETION])),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('write completions pending at 250ms')), 250)),
+  ]);
+  const unconfirmed = outcomes.filter((outcome) => outcome.error?.code === 'session/write-unconfirmed');
+  const failed = outcomes.filter((outcome) => outcome.error?.code === 'session/write-failed');
+  assert.equal(unconfirmed.length, 1);
+  assert.equal(failed.length, 512);
+  assert.equal(errors.length, 1);
+  assert.equal(closes, 1);
+
+  await transport.close().catch(() => {});
+});
+
+test('item 276: normal close restores stream and binding functions and releases late-rejected buffered writes', async () => {
+  const { factory, heldWrites, ports, bindings, originals } = createDeferredStreamPortFactory();
+  const errors = [];
+  let closes = 0;
+  const transport = new SerialPortTransport({
+    path: 'FAKE276-RESTORE',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  transport.onError((error) => errors.push(error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  const writes = await Promise.all(Array.from({ length: 16 }, (_, index) => (
+    transport.write(Buffer.alloc(4096, index + 1))
+  )));
+  const pending = await waitForHeldWrite(heldWrites[0]);
+  await transport.close();
+  const port = ports[0];
+  const binding = bindings[0];
+  const original = originals[0];
+  assert.deepEqual(
+    [port.write, port._write, port._writev, binding.read],
+    original,
+    'normal close must restore the original stream and binding functions',
+  );
+
+  pending.reject(Object.assign(new Error('late write failure'), { code: 'EIO' }));
+  await drainTurns();
+  const outcomes = await Promise.all(writes.map((write) => write[SERIAL_WRITE_COMPLETION]));
+  for (const outcome of outcomes) {
+    assert.equal(outcome.error?.code, 'session/write-unconfirmed');
+  }
+  assert.equal(port.writableLength, 0);
+  assert.equal(port.writableNeedDrain, false);
+  assert.equal(port.listenerCount('open'), 0);
+  assert.equal(errors.length, 0);
+  assert.equal(closes, 1);
+});
+
+for (const mode of ['before', 'after', 'microtask', 'set']) {
+  test(`item 276: push-style injected port keeps first packets emitted on open (${mode})`, async () => {
+    const received = [];
+    class PushPort extends EventEmitter {
+      isOpen = false;
+
+      open(callback) {
+        this.isOpen = true;
+        if (mode === 'before') this.emit('data', Buffer.from('before'));
+        callback(null);
+        if (mode === 'after') this.emit('data', Buffer.from('after'));
+        if (mode === 'microtask') queueMicrotask(() => this.emit('data', Buffer.from('microtask')));
+      }
+
+      set(_options, callback) {
+        if (mode === 'set') this.emit('data', Buffer.from('set'));
+        callback(null);
+      }
+
+      close(callback) {
+        this.isOpen = false;
+        this.emit('close');
+        callback(null);
+      }
+    }
+    const transport = new SerialPortTransport({
+      path: 'FAKE276-PUSH',
+      nativePurge: () => false,
+      portFactory: () => new PushPort(),
+    });
+    transport.onData((chunk) => received.push(chunk.toString()));
+    await transport.open();
+    await drainTurns();
+    assert.deepEqual(received, [mode === 'set' ? 'set' : mode]);
+    await transport.close();
+  });
+}
+
+test('item 276: independent sequential write failures reusing one Error instance still notify each time', async () => {
+  const { factory, heldWrites } = createDeferredStreamPortFactory();
+  const errors = [];
+  let closes = 0;
+  const transport = new SerialPortTransport({
+    path: 'FAKE276-REUSED-ERROR',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  transport.onError((error) => errors.push(error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  const sharedError = Object.assign(new Error('reused independent failure'), { canceled: true });
+  for (let i = 0; i < 3; i += 1) {
+    const write = await transport.write(`a${i}`);
+    const pending = await waitForHeldWrite(heldWrites[0], i);
+    pending.reject(sharedError);
+    await drainTurns();
+    assert.equal((await write[SERIAL_WRITE_COMPLETION]).error.code, 'session/write-failed');
+  }
+  assert.equal(errors.length, 3, 'each independent failure must notify even when Error identity is reused');
+  for (const error of errors) assert.equal(error, sharedError);
+  assert.equal(closes, 0);
+  await transport.close().catch(() => {});
+});
+
+test('item 276: synchronous binding throw does not mark an earlier successful write as failed', async () => {
+  const { factory, heldWrites } = createDeferredStreamPortFactory({ throwAtWrite: 2 });
+  const errors = [];
+  let closes = 0;
+  const transport = new SerialPortTransport({
+    path: 'FAKE276-SYNC-THROW',
+    nativePurge: () => false,
+    portFactory: factory,
+  });
+  transport.onError((error) => errors.push(error));
+  transport.onClose(() => { closes += 1; });
+
+  await transport.open();
+  const writes = await Promise.all(['A', 'BC', 'D', 'EF'].map((chunk) => transport.write(chunk)));
+  const firstPending = await waitForHeldWrite(heldWrites[0]);
+  firstPending.resolve();
+  await drainTurns();
+
+  const outcomes = await Promise.all(writes.map((write) => write[SERIAL_WRITE_COMPLETION]));
+  assert.deepEqual(outcomes[0], { ok: true, confirmed: true });
+  for (const outcome of outcomes.slice(1)) {
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.error.code, 'session/write-failed');
+  }
+  assert.equal(errors.length, 1);
+  assert.equal(closes, 0);
+  await transport.close().catch(() => {});
 });
 
 test('item 276: pending driver write must not retain a closed transport', () => {
